@@ -41,7 +41,12 @@ from runtime import lead_loop as lead_loop_module
 from runtime import turn_config as turn_config_module
 from runtime.subagent import SubAgentRunner
 from runtime.turn_config import configure_turn
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.harness_factory import (
+    EmptyLeadInbox,
+    NullTeamMailbox,
+    make_agent_runtime,
+    make_subagent_runner,
+)
 from tests.fixtures.in_memory_session_store import InMemorySessionStore
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
 from tools import service as tool_service_module
@@ -201,7 +206,7 @@ class _FakeAgentDefinitionService:
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, str]) -> None:
-    """换掉 Agent 定义、Hook、任务基线、Skill 目录、队友、Plan、调用记录与权限规则的数据来源。
+    """换掉 Agent 定义、Hook、任务基线、Skill 目录、Plan、调用记录与权限规则的数据来源。
 
     rules 是按工具名给出的权限规则（allow / ask / deny）；没有规则的工具按策略默认值判定。
     """
@@ -246,9 +251,6 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     monkeypatch.setattr(
         agent_module, "TaskService", lambda db, bus: SimpleNamespace(emit_snapshot=_async(None))
     )
-    monkeypatch.setattr(
-        agent_module, "TeamService", lambda db: SimpleNamespace(list_members=_async([]))
-    )
     monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", _async(""))
     monkeypatch.setattr(ToolRepository, "start", _tool_start)
     monkeypatch.setattr(ToolRepository, "get", _tool_get)
@@ -273,8 +275,13 @@ def _main_runtime(
     *sources: FakeScopedSource,
     bus: _RecordingBus | None = None,
 ):
-    """经组装根装配主运行时：作用域来源、会话存储、模型与记忆换成替身，其余走真实实现。"""
-    harness = replace(default_harness(), scoped_tools=sources)
+    """经组装根装配主运行时：作用域来源、会话存储、模型、记忆与团队邮箱换成替身，其余走真实实现。"""
+    harness = replace(
+        default_harness(),
+        scoped_tools=sources,
+        team_mailbox=lambda harness: NullTeamMailbox(),
+        lead_inbox=EmptyLeadInbox,
+    )
     runtime = make_agent_runtime(
         _Db(),
         user_id=_USER_ID,
@@ -469,6 +476,7 @@ async def _configure(session: Any, resolved: ResolvedScope | None, monkeypatch: 
         models=SimpleNamespace(),  # type: ignore[arg-type]
         tools=_PLATFORM,
         subagents=None,
+        team=None,
         injected=_ScriptedLLM(),  # type: ignore[arg-type]
         resolved=resolved,
     )

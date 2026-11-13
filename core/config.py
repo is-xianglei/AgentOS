@@ -140,8 +140,11 @@ class Settings(BaseSettings):
     # 孤儿回收扫描间隔(启动时另执行一次)。
     run_reaper_interval_seconds: float = Field(default=15, gt=0)
 
-    # --- 调试 / 多实例隔离 ---------------------------------------------------
-    team_task_debug_isolation: bool = False
+    # --- Team 邮箱 -----------------------------------------------------------
+    # 没有用户发言时,队友消息最多连续触发几个 lead 自动回合;到上限后消息留在收件箱,等用户下次发言。
+    team_max_auto_turns: int = Field(default=5, ge=0)
+
+    # --- 调试 / 多实例 ---------------------------------------------------------
     instance_id: str | None = None
     create_tables: bool = False  # 启动时自动建表(仅开发用)
 

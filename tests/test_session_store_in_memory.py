@@ -119,13 +119,27 @@ class _EchoGateway:
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, gateway: _EchoGateway) -> None:
-    """把会话以外的协作者换成替身：回合配置的查库、Hook、任务基线、Skill 目录与队友唤醒。"""
+    """把会话以外的协作者换成替身：回合配置的查库、Hook、任务基线与 Skill 目录。
+
+    团队邮箱与 lead 收件箱沿用组装根工厂的不做 I/O 替身。
+    """
 
     async def _configure(
-        db: Any, session: Any, *, injected: Any, tools: Any, subagents: Any, **_: Any
+        db: Any,
+        session: Any,
+        *,
+        injected: Any,
+        tools: Any,
+        subagents: Any,
+        team: Any,
+        **_: Any,
     ) -> TurnConfiguration:
         configuration = TurnConfiguration.for_lead(
-            db, tools=tools, subagents=subagents, model=ResolvedModel.from_client(injected)
+            db,
+            tools=tools,
+            subagents=subagents,
+            team=team,
+            model=ResolvedModel.from_client(injected),
         )
         return replace(configuration, gateway=gateway)
 
@@ -133,11 +147,6 @@ def _install(monkeypatch: pytest.MonkeyPatch, gateway: _EchoGateway) -> None:
     monkeypatch.setattr(agent_module, "get_hook_registry", HookRegistry)
     monkeypatch.setattr(
         agent_module, "TaskService", lambda db, bus: SimpleNamespace(emit_snapshot=AsyncMock())
-    )
-    monkeypatch.setattr(
-        agent_module,
-        "TeamService",
-        lambda db: SimpleNamespace(list_members=AsyncMock(return_value=[])),
     )
     monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", AsyncMock(return_value=""))
 
@@ -182,11 +191,15 @@ async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.Monkey
     db = _Db()
     turn = await _start_turn(store, "北京天气怎么样？")
 
-    await _runtime(db, store, llm)._produce(_SESSION_ID, turn.id, "北京天气怎么样？")
+    runtime = _runtime(db, store, llm)
+    await runtime._produce(_SESSION_ID, turn.id, "北京天气怎么样？")
 
     assert store.session_messages(_SESSION_ID) == [
         ("user", "北京天气怎么样？"),
-        ("assistant", [{"kind": "tool_use", "id": "call-1", "name": "echo", "input": {"text": "北京"}}]),
+        (
+            "assistant",
+            [{"kind": "tool_use", "id": "call-1", "name": "echo", "input": {"text": "北京"}}],
+        ),
         (
             "tool",
             {
@@ -210,6 +223,9 @@ async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.Monkey
     assert len(llm.requests[1].messages) == 3
     # 提交时点不变：回合终态一次提交，工具阶段只 flush。
     assert db.ops == ["flush", "commit"]
+    # 每轮开始前排空 lead 收件箱；回合完成提交后唤醒 lead，处理最后一轮之后到达的队友消息。
+    assert runtime.lead_inbox.drained == [_SESSION_ID, _SESSION_ID]  # type: ignore[attr-defined]
+    assert runtime.team.woken == [_SESSION_ID]  # type: ignore[attr-defined]
 
 
 async def test_second_turn_compacts_history_into_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,6 +269,37 @@ async def test_second_turn_compacts_history_into_snapshot(monkeypatch: pytest.Mo
     assert history == [{"role": "user", "content": summary}]
     assert through == watermark
     assert [row["role"] for row in current] == ["user", "assistant"]
+
+
+async def test_in_memory_team_turn_follows_session_service_rules() -> None:
+    """自动回合：只在空闲、未绑定 Workflow、非极速且未达上限时能起；起始消息落库、计数加一，用户发言清零。"""
+    store = InMemorySessionStore()
+    session = store.create_session(_SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
+    assert await store.latest_turn_id(_SESSION_ID) is None
+
+    locked = await store.lock_for_team_turn(_SESSION_ID, 1)
+    assert locked is session
+    turn = await store.start_team_turn(locked, "<team-inbox>")
+
+    assert (turn.origin, turn.status, turn.user_id) == ("team", "running", _USER_ID)
+    assert store.session_messages(_SESSION_ID) == [("user", "<team-inbox>")]
+    assert (session.status, session.auto_turns_since_user) == ("running", 1)
+    assert await store.latest_turn_id(_SESSION_ID) == turn.id
+    # 与数据库实现一致：只有持有租约的自动回合才算执行中。
+    assert await store.running_team_turn(_SESSION_ID) is None
+    await store.claim_turn_lease(turn.id, "owner-a", 30)
+    assert await store.running_team_turn(_SESSION_ID) == turn.id
+
+    assert await store.lock_for_team_turn(_SESSION_ID, 5) is None
+    session.status = "idle"
+    assert await store.lock_for_team_turn(_SESSION_ID, 1) is None
+    session.mode_slug = "turbo"
+    assert await store.lock_for_team_turn(_SESSION_ID, 5) is None
+    session.mode_slug, session.workflow_id = "standard", 9
+    assert await store.lock_for_team_turn(_SESSION_ID, 5) is None
+    session.workflow_id = None
+    await store.prepare_for_message(_SESSION_ID, "继续", _USER_ID, _WORKSPACE_ID)
+    assert session.auto_turns_since_user == 0
 
 
 def test_runtimes_fall_back_to_session_service_and_keep_injected_store() -> None:
@@ -322,7 +369,9 @@ def test_session_service_signatures_match_port(port: type) -> None:
 def test_in_memory_store_signatures_match_port() -> None:
     """内存实现覆盖 SessionStore 的全部方法，签名与端口一致。"""
     for name in sorted(typing.get_protocol_members(SessionStore)):
-        assert _shape(getattr(InMemorySessionStore, name)) == _shape(getattr(SessionStore, name)), name
+        assert _shape(getattr(InMemorySessionStore, name)) == _shape(getattr(SessionStore, name)), (
+            name
+        )
 
 
 def _shape(method: Any) -> list[tuple[str, Any, Any]]:

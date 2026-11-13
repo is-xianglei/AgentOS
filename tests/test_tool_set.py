@@ -119,7 +119,7 @@ def test_builtin_provider_order_is_reproducible() -> None:
     names = [tool.name for tool in BuiltinToolProvider().list_tools()]
 
     assert names == [tool.name for tool in builtin_tool_set().tools]
-    assert len(names) == len(set(names)) == 26
+    assert len(names) == len(set(names)) == 25
 
 
 def test_unknown_tool_policy_cannot_bind_or_call() -> None:

@@ -22,18 +22,19 @@ from core.events import (
     ErrorInfo,
     RuntimeEvent,
     StreamEvent,
-    teammate_actor,
 )
 from harness.app.agent_service import ExecutionHandle
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
+    LeadInbox,
     ModelClient,
     ModelConnectionError,
     ModelResolver,
     ModelStatusError,
     ResolvedModel,
     SubAgentLauncher,
+    TeamMailbox,
     ToolCallReviewer,
 )
 from harness.app.session_port import SessionStore, StoredSession, StoredTurn
@@ -42,6 +43,7 @@ from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
 from harness.domain.memory import MemoryWriteTicket, TurnRef
+from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ToolScope
 from hooks import HookContext, HookEvent, get_hook_registry
@@ -49,7 +51,7 @@ from interaction.models import RuntimeSuspensionRecord
 from interaction.service import InteractionService
 from permission.service import PermissionService
 from plan.service import PlanService
-from runtime.execution import launch_turn_execution, lease_seconds, new_lease_owner
+from runtime.execution import cancel_turn, launch_turn_execution, lease_seconds, new_lease_owner
 from runtime.interaction_flow import (
     RESUME_CANCEL_QUESTION,
     RESUME_REPLAY_FINISHED,
@@ -58,11 +60,10 @@ from runtime.interaction_flow import (
     SuspendedInteraction,
 )
 from runtime.lead_loop import LeadLoopDeps, TurnLoopResult, run_lead_turn
-from runtime.subagent import SessionFactory, SubAgentRunnerFactory
+from runtime.subagent import SessionFactory, TeammateLaunch
 from runtime.tool_execution import LeadToolExecutor
 from runtime.turn_config import TurnConfiguration, configure_turn
 from task.service import TaskService
-from team.service import TeamService
 from tools.service import ToolService
 
 logger = logging.getLogger(__name__)
@@ -108,7 +109,8 @@ class AgentRuntime:
         tool_resolver: TurnToolResolver,
         compact_model: Callable[[], ResolvedModel],
         subagents: SubAgentLauncher,
-        teammates: SubAgentRunnerFactory,
+        team: TeamMailbox,
+        lead_inbox: LeadInbox,
         session_factory: SessionFactory,
         rebuild: Callable[[AsyncSession], AgentRuntime],
     ):
@@ -118,8 +120,9 @@ class AgentRuntime:
         reviewer 与 permission_service 共用同一份权限服务；models 按会话解析主模型与压缩模型；
         tools 是平台工具集，tool_resolver 在后台执行体里每回合解析一次作用域工具；
         compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
-        subagents 是 Agent 工具用的子代理启动器，teammates 为唤醒队友构造子代理运行器，
-        session_factory 为后台执行和队友打开独立数据库会话。rebuild 在独立会话里重建运行时：
+        subagents 是 Agent 工具用的子代理启动器，team 是团队邮箱（团队工具的写入与唤醒，回合完成后
+        据此唤醒 lead 处理回合期间到达的队友消息），lead_inbox 是绑定本数据库会话的 lead 收件箱，
+        session_factory 为后台执行打开独立数据库会话。rebuild 在独立会话里重建运行时：
         组装根只把构造时显式注入的客户端、记忆与会话存储带进去，默认实现绑定新会话重建。
         """
         self.db = db
@@ -137,7 +140,8 @@ class AgentRuntime:
         self.tools = tools
         self.tool_resolver = tool_resolver
         self.subagents = subagents
-        self._teammates = teammates
+        self.team = team
+        self.lead_inbox = lead_inbox
         self._session_factory = session_factory
         self._rebuild = rebuild
         # 只做调用记录的状态流转，与工具边界无关；工具执行经回合配置里的网关。
@@ -148,7 +152,7 @@ class AgentRuntime:
         if llm is not None:
             model = ResolvedModel.from_client(llm)
         self.configuration = TurnConfiguration.for_lead(
-            db, tools=tools, subagents=subagents, model=model
+            db, tools=tools, subagents=subagents, team=team, model=model
         )
         # 执行之外(准入、交互取消)没有订阅方,事件直接丢弃;执行内由 bind_execution 替换。
         self.bus: StreamBus = NullStreamBus()
@@ -177,6 +181,7 @@ class AgentRuntime:
             models=self.models,
             tools=self.tools,
             subagents=self.subagents,
+            team=self.team,
             injected=self.llm,
             resolved=resolved,
         )
@@ -236,6 +241,11 @@ class AgentRuntime:
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
+        if session_id is not None:
+            # 用户发言优先：执行中的自动回合按用户取消中断（保存半截回答、会话回到 idle），再正常准入。
+            running = await self.sessions.running_team_turn(session_id)
+            if running is not None:
+                await cancel_turn(self.db, session_id, running)
         # 没有模型选项时不传该参数，沿用会话当前设置。
         prepare_kwargs: dict[str, Any] = {}
         if model_options:
@@ -262,6 +272,58 @@ class AgentRuntime:
             target_session_id,
             turn_id,
             lambda runtime: runtime._produce(target_session_id, turn_id, user_content),
+        )
+
+    async def start_team_turn(
+        self,
+        session_id: int,
+        *,
+        max_auto_turns: int,
+    ) -> ExecutionHandle | None:
+        """队友消息触发的自动回合：会话空闲且有未读时，把未读排空成起始用户消息并启动后台执行。
+
+        运行时以会话所有者的身份构造（由团队运行时负责）。不满足条件或收件箱已被别的进程取走时
+        回滚并返回 None；起始消息的已读标记与新回合同一事务提交。
+        """
+        session = await self.sessions.lock_for_team_turn(session_id, max_auto_turns)
+        if session is None:
+            await self.db.rollback()
+            return None
+        mails = await self.lead_inbox.drain(session_id)
+        if not mails:
+            await self.db.rollback()
+            return None
+        content = render_lead_inbox(mails)
+        turn = await self.sessions.start_team_turn(session, content)
+        turn_id = turn.id
+        return await self._launch(
+            session_id,
+            turn_id,
+            lambda runtime: runtime._produce(session_id, turn_id, content, user_prompt=False),
+        )
+
+    async def teammate_launch(self, session_id: int, agent_type: AgentType) -> TeammateLaunch:
+        """队友一次激活的运行边界：按会话当前的 lead 配置解析，与 lead 回合继承给队友的规则一致。
+
+        工具名单取 lead 本回合的工具集（不按 Plan Mode 裁剪），作用域工具按成员规格继承；
+        极速模式没有工具，不能运行队友。
+        """
+        if self.user_id is None or self.workspace_id is None:
+            raise AgentException.message("缺少可信用户或工作区上下文")
+        session = await self.sessions.get_required(session_id)
+        await self._configure_agent(session, await self._resolve_scope())
+        if self.configuration.turbo:
+            raise AgentException.message("极速模式不能运行团队成员，请切换标准模式后再给它发消息")
+        spec = get_subagent_spec(agent_type)
+        parent_names = self.configuration.tools.names
+        return TeammateLaunch(
+            spec=spec,
+            user_id=self.user_id,
+            workspace_id=self.workspace_id,
+            parent_turn_id=await self.sessions.latest_turn_id(session_id),
+            parent_allowed_tool_names=parent_names,
+            allowed_skill_names=self.configuration.allowed_skill_names,
+            scoped=spec.inherit_scoped(self.configuration.gateway.scoped, parent_names),
         )
 
     async def _launch(
@@ -311,8 +373,13 @@ class AgentRuntime:
         session_id: int,
         turn_id: UUID,
         user_content: str,
+        *,
+        user_prompt: bool = True,
     ) -> None:
-        """后台执行体:准入已提交,跑完整流程并把事件 emit 到 bus;收尾由执行包装层负责。"""
+        """后台执行体:准入已提交,跑完整流程并把事件 emit 到 bus;收尾由执行包装层负责。
+
+        user_prompt 为 False 表示由队友消息触发的自动回合,起始消息不是用户输入,不触发 UserPromptSubmit。
+        """
         turn: StoredTurn | None = None
         suspension_committed = False
         try:
@@ -321,8 +388,8 @@ class AgentRuntime:
             await self._configure_agent(session, await self._resolve_scope())
 
             # Hook 只生成本次模型请求的临时上下文，绝不改写已保存的原始用户消息。
-            # 极速模式不触发 Hook。
-            if self.configuration.turbo:
+            # 极速模式与自动回合不触发 Hook。
+            if self.configuration.turbo or not user_prompt:
                 additional_context = None
             else:
                 additional_context = await self._apply_user_prompt_hooks(
@@ -361,8 +428,8 @@ class AgentRuntime:
             )
             if memory_ticket is not None:
                 await self.memory.after_commit(memory_ticket)
-            # 完成状态已提交，独立数据库会话中的队友才能读取到本轮最终回复。
-            await self._wake_team_members(session_id, turn)
+            # 会话已回到 idle 并提交：本回合最后一轮之后才到达的队友消息由自动回合接着处理。
+            await self.team.wake_lead(session_id)
         except LeaseLostError:
             # 已被用户取消或被回收:终态由清除租约的一方写入,这里只放弃未提交的修改。
             await self.db.rollback()
@@ -551,7 +618,7 @@ class AgentRuntime:
             )
             if memory_ticket is not None:
                 await self.memory.after_commit(memory_ticket)
-            await self._wake_team_members(session_id, turn)
+            await self.team.wake_lead(session_id)
         except LeaseLostError:
             await self.db.rollback()
             logger.info(
@@ -626,6 +693,7 @@ class AgentRuntime:
             compaction=self.compact_service,
             stop_hooks=self._apply_stop_hooks,
             workspace_id=self.workspace_id,
+            lead_inbox=self.lead_inbox,
         )
         return await run_lead_turn(deps, session_id, session, turn, additional_context, budget)
 
@@ -648,8 +716,9 @@ class AgentRuntime:
         )
         await self.sessions.set_status(session, "idle")
         memory_ticket: MemoryWriteTicket | None = None
-        # 极速模式不写入记忆；写入失败由 Provider 自行隔离，不影响下面提交的回合终态。
-        if not self.configuration.turbo:
+        # 极速模式与自动回合不写入记忆：自动回合的起始消息是队友消息摘要，不是用户的话；
+        # 写入失败由 Provider 自行隔离，不影响下面提交的回合终态。
+        if not self.configuration.turbo and turn.origin == "user":
             memory_ticket = await self.memory.on_turn_completed(
                 TurnRef(
                     workspace_id=turn.workspace_id,
@@ -758,61 +827,3 @@ class AgentRuntime:
                 return outcome.continuation
         return None
 
-    async def _wake_team_members(
-        self,
-        session_id: int,
-        turn: StoredTurn,
-    ) -> None:
-        """请求内单步唤醒队友。
-
-        lead 主循环结束后,把本会话所有 status=='working' 的队友各唤醒一次,
-        每人调一次 run_teammate 推进一步(单轮,不循环连锁唤醒;后台自动唤醒尚未实现)。
-        每个队友用独立数据库会话,共享 self.bus 让增量流式到前端 SSE。
-        任一队友异常用 try/except 包住,emit error 事件后继续,不中断主流程。
-        """
-        if self.configuration.turbo:
-            return
-        members = await TeamService(self.db).list_members(session_id)
-        working = [m for m in members if m.status == "working"]
-        parent_names = self.configuration.tools.names
-        for member in working:
-            try:
-                spec = get_subagent_spec(AgentType(member.agent_type or "general-purpose"))
-                # 作用域工具（如 MCP）按队友成员的规格继承，规则同一次性子代理。
-                scoped = spec.inherit_scoped(self.configuration.gateway.scoped, parent_names)
-                # 独立 session 避免与主会话共用连接;共享 bus 让队友增量冒泡到 SSE。
-                async with self._session_factory() as sub_db:
-                    await self._teammates(sub_db, bus=self.bus).run_teammate(
-                        session_id,
-                        member.name,
-                        spec,
-                        parent_turn_id=turn.id,
-                        user_id=turn.user_id,
-                        workspace_id=turn.workspace_id,
-                        parent_allowed_tool_names=parent_names,
-                        allowed_skill_names=self.configuration.allowed_skill_names,
-                        scoped=scoped,
-                    )
-            except Exception as exc:
-                # 单个队友失败隔离:发 error 事件后继续唤醒其余成员。
-                # 客户端断连时 SSE error 事件无人接收，服务端必须留下失败痕迹。
-                logger.exception(
-                    "唤醒队友失败，已隔离该队友并继续主流程",
-                    extra={
-                        "session_id": session_id,
-                        "turn_id": str(turn.id),
-                        "member_name": member.name,
-                    },
-                )
-                await self.bus.emit(
-                    StreamEvent.error_event(
-                        teammate_actor(member.name, run_id=f"wake-{member.id}"),
-                        session_id,
-                        ErrorInfo(
-                            code="TEAMMATE_WAKE_FAILED",
-                            message=str(exc),
-                            retriable=True,
-                            fatal=False,
-                        ),
-                    )
-                )

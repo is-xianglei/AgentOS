@@ -88,7 +88,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                   'TeamSpawn',
                                                   'TeamList',
                                                   'SendMessage',
-                                                  'ReadInbox',
                                                   'ListMessages',
                                                   'Agent',
                                                   'Weather',
@@ -364,7 +363,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                        'TeamSpawn',
                                                        'TeamList',
                                                        'SendMessage',
-                                                       'ReadInbox',
                                                        'ListMessages',
                                                        'Agent',
                                                        'Weather',
@@ -522,7 +520,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                       'TeamSpawn',
                                                       'TeamList',
                                                       'SendMessage',
-                                                      'ReadInbox',
                                                       'ListMessages',
                                                       'Agent',
                                                       'Weather',
@@ -684,7 +681,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                          'TeamSpawn',
                                                          'TeamList',
                                                          'SendMessage',
-                                                         'ReadInbox',
                                                          'ListMessages',
                                                          'Agent',
                                                          'Weather',
@@ -949,7 +945,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                           'TeamSpawn',
                                                           'TeamList',
                                                           'SendMessage',
-                                                          'ReadInbox',
                                                           'ListMessages',
                                                           'Agent',
                                                           'Weather',
@@ -1231,7 +1226,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                         'TeamSpawn',
                                                         'TeamList',
                                                         'SendMessage',
-                                                        'ReadInbox',
                                                         'ListMessages',
                                                         'Agent',
                                                         'Weather',
@@ -1566,7 +1560,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                       'TeamSpawn',
                                                       'TeamList',
                                                       'SendMessage',
-                                                      'ReadInbox',
                                                       'ListMessages',
                                                       'Agent',
                                                       'Weather',
@@ -1718,7 +1711,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                       'TeamSpawn',
                                                       'TeamList',
                                                       'SendMessage',
-                                                      'ReadInbox',
                                                       'ListMessages',
                                                       'Agent',
                                                       'Weather',
@@ -1901,7 +1893,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                              'TeamSpawn',
                                                              'TeamList',
                                                              'SendMessage',
-                                                             'ReadInbox',
                                                              'ListMessages',
                                                              'Agent',
                                                              'Weather',
@@ -2093,7 +2084,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                       'TeamSpawn',
                                                                       'TeamList',
                                                                       'SendMessage',
-                                                                      'ReadInbox',
                                                                       'ListMessages',
                                                                       'Agent',
                                                                       'Weather',
@@ -2284,7 +2274,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                             'TeamSpawn',
                                                             'TeamList',
                                                             'SendMessage',
-                                                            'ReadInbox',
                                                             'ListMessages',
                                                             'Agent',
                                                             'Weather',
@@ -2456,7 +2445,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                  'TeamSpawn',
                                                                  'TeamList',
                                                                  'SendMessage',
-                                                                 'ReadInbox',
                                                                  'ListMessages',
                                                                  'Agent',
                                                                  'Weather',
@@ -2645,7 +2633,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                    'TeamSpawn',
                                                    'TeamList',
                                                    'SendMessage',
-                                                   'ReadInbox',
                                                    'ListMessages',
                                                    'Agent',
                                                    'Weather',
@@ -2935,7 +2922,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                 'TeamSpawn',
                                                 'TeamList',
                                                 'SendMessage',
-                                                'ReadInbox',
                                                 'ListMessages',
                                                 'Agent',
                                                 'Weather',
@@ -3139,7 +3125,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                               'TeamSpawn',
                                                               'TeamList',
                                                               'SendMessage',
-                                                              'ReadInbox',
                                                               'ListMessages',
                                                               'Agent',
                                                               'Weather',
@@ -3799,12 +3784,15 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                     'agent_type': 'general-purpose',
                                                     'rounds': 1,
                                                     'duration_ms': '<ms>'}}]},
- 'subagent/teammate_inherits_skipping_identity': {'report': '子代理报告。',
+ 'subagent/teammate_inherits_skipping_identity': {'report': 'idle',
                                                   'requests': [{'model': 'claude-golden',
                                                                 'system': "你是团队成员 'writer',角色: "
                                                                           '写手,隶属会话 1 的团队。\n'
-                                                                          '你可以通过 Team '
-                                                                          '工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                                          'lead '
+                                                                          '和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                                          'SendMessage,也可以认领本会话的待办任务。\n'
+                                                                          '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                                          'lead,之后有新消息会再唤醒你。\n'
                                                                           '\n'
                                                                           '你是会话内的通用子代理,在与主代理隔离的上下文中执行一项聚焦任务。\n'
                                                                           '\n'
@@ -3875,7 +3863,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                           'TaskList',
                                                                           'TeamList',
                                                                           'SendMessage',
-                                                                          'ReadInbox',
                                                                           'ListMessages',
                                                                           'Weather',
                                                                           'Skill',
@@ -3886,8 +3873,10 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                'user_id': 3,
                                                                'turn_id': '00000000-0000-4000-8000-00000000e001',
                                                                'session_id': 1},
-                                                              {'op': 'team.save_member_history',
+                                                              {'op': 'team.finish_cycle',
                                                                'name': 'writer',
+                                                               'activation_id': '00000000-0000-4000-8000-00000000e005',
+                                                               'owner': 'owner-activation-golden',
                                                                'history': [{'role': 'user',
                                                                             'content': '<identity>You '
                                                                                        'are '
@@ -3909,27 +3898,35 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                                        '风险一节写两条即可'},
                                                                            {'role': 'assistant',
                                                                             'content': [{'kind': 'text',
-                                                                                         'text': '子代理报告。'}]}]},
-                                                              {'op': 'team.update_member_runtime',
-                                                               'name': 'writer',
-                                                               'status': 'idle'},
+                                                                                         'text': '子代理报告。'}]}],
+                                                               'heard_from_lead': True,
+                                                               'report': '子代理报告。'},
                                                               {'op': 'db.commit'}],
                                                   'logs': [{'level': 'INFO',
-                                                            'message': '唤醒 teammate,开始单次推进',
+                                                            'message': '队友激活开始',
                                                             'extra': {'session_id': 1,
-                                                                      'turn_id': '00000000-0000-4000-8000-00000000e001',
+                                                                      'activation_id': '00000000-0000-4000-8000-00000000e005',
                                                                       'member_name': 'writer'}},
                                                            {'level': 'INFO',
                                                             'message': 'LLM 流首个 token 到达',
                                                             'extra': {'session_id': 1,
-                                                                      'turn_id': '00000000-0000-4000-8000-00000000e001',
-                                                                      'ttft_ms': '<ms>'}}]},
- 'subagent/teammate_explore_spec_still_inherits': {'report': '子代理报告。',
+                                                                      'turn_id': '00000000-0000-4000-8000-00000000e005',
+                                                                      'ttft_ms': '<ms>'}},
+                                                           {'level': 'INFO',
+                                                            'message': '队友工作周期结束',
+                                                            'extra': {'session_id': 1,
+                                                                      'activation_id': '00000000-0000-4000-8000-00000000e005',
+                                                                      'member_name': 'writer',
+                                                                      'outcome': 'idle'}}]},
+ 'subagent/teammate_explore_spec_still_inherits': {'report': 'idle',
                                                    'requests': [{'model': 'claude-fast',
                                                                  'system': "你是团队成员 'writer',角色: "
                                                                            '写手,隶属会话 1 的团队。\n'
-                                                                           '你可以通过 Team '
-                                                                           '工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                                           'lead '
+                                                                           '和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                                           'SendMessage,也可以认领本会话的待办任务。\n'
+                                                                           '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                                           'lead,之后有新消息会再唤醒你。\n'
                                                                            '\n'
                                                                            '你是代码库检索专家,唯一职责是**快速**定位事实并回报,不做任何修改。\n'
                                                                            '\n'
@@ -4051,8 +4048,10 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                 'user_id': 3,
                                                                 'turn_id': '00000000-0000-4000-8000-00000000e001',
                                                                 'session_id': 1},
-                                                               {'op': 'team.save_member_history',
+                                                               {'op': 'team.finish_cycle',
                                                                 'name': 'writer',
+                                                                'activation_id': '00000000-0000-4000-8000-00000000e005',
+                                                                'owner': 'owner-activation-golden',
                                                                 'history': [{'role': 'user',
                                                                              'content': '<identity>You '
                                                                                         'are '
@@ -4075,25 +4074,33 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                                         '风险一节写两条即可'},
                                                                             {'role': 'assistant',
                                                                              'content': [{'kind': 'text',
-                                                                                          'text': '子代理报告。'}]}]},
-                                                               {'op': 'team.update_member_runtime',
-                                                                'name': 'writer',
-                                                                'status': 'idle'},
+                                                                                          'text': '子代理报告。'}]}],
+                                                                'heard_from_lead': True,
+                                                                'report': '子代理报告。'},
                                                                {'op': 'db.commit'}],
                                                    'logs': [{'level': 'INFO',
-                                                             'message': '唤醒 teammate,开始单次推进',
+                                                             'message': '队友激活开始',
                                                              'extra': {'session_id': 1,
-                                                                       'turn_id': '00000000-0000-4000-8000-00000000e001',
+                                                                       'activation_id': '00000000-0000-4000-8000-00000000e005',
                                                                        'member_name': 'writer'}},
                                                             {'level': 'INFO',
                                                              'message': 'LLM 流首个 token 到达',
                                                              'extra': {'session_id': 1,
-                                                                       'turn_id': '00000000-0000-4000-8000-00000000e001',
-                                                                       'ttft_ms': '<ms>'}}]},
- 'subagent/teammate_missing_scope': {'report': '子代理报告。',
+                                                                       'turn_id': '00000000-0000-4000-8000-00000000e005',
+                                                                       'ttft_ms': '<ms>'}},
+                                                            {'level': 'INFO',
+                                                             'message': '队友工作周期结束',
+                                                             'extra': {'session_id': 1,
+                                                                       'activation_id': '00000000-0000-4000-8000-00000000e005',
+                                                                       'member_name': 'writer',
+                                                                       'outcome': 'idle'}}]},
+ 'subagent/teammate_missing_scope': {'report': 'idle',
                                      'requests': [{'model': 'claude-golden',
                                                    'system': "你是团队成员 'writer',角色: 写手,隶属会话 1 的团队。\n"
-                                                             '你可以通过 Team 工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                             'lead 和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                             'SendMessage,也可以认领本会话的待办任务。\n'
+                                                             '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                             'lead,之后有新消息会再唤醒你。\n'
                                                              '\n'
                                                              '你是会话内的通用子代理,在与主代理隔离的上下文中执行一项聚焦任务。\n'
                                                              '\n'
@@ -4134,14 +4141,15 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                              'TaskList',
                                                              'TeamList',
                                                              'SendMessage',
-                                                             'ReadInbox',
                                                              'ListMessages',
                                                              'Weather',
                                                              'Skill',
                                                              'SkillResource',
                                                              'SkillRun']}],
-                                     'journal': [{'op': 'team.save_member_history',
+                                     'journal': [{'op': 'team.finish_cycle',
                                                   'name': 'writer',
+                                                  'activation_id': '00000000-0000-4000-8000-00000000e005',
+                                                  'owner': 'owner-activation-golden',
                                                   'history': [{'role': 'user',
                                                                'content': '<identity>You are '
                                                                           "'writer', role: 写手, "
@@ -4157,20 +4165,25 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                                'content': '[消息来自 lead] 风险一节写两条即可'},
                                                               {'role': 'assistant',
                                                                'content': [{'kind': 'text',
-                                                                            'text': '子代理报告。'}]}]},
-                                                 {'op': 'team.update_member_runtime',
-                                                  'name': 'writer',
-                                                  'status': 'idle'},
+                                                                            'text': '子代理报告。'}]}],
+                                                  'heard_from_lead': True,
+                                                  'report': '子代理报告。'},
                                                  {'op': 'db.commit'}],
                                      'logs': [{'level': 'INFO',
-                                               'message': '唤醒 teammate,开始单次推进',
+                                               'message': '队友激活开始',
                                                'extra': {'session_id': 1,
-                                                         'turn_id': '00000000-0000-4000-8000-00000000e001',
+                                                         'activation_id': '00000000-0000-4000-8000-00000000e005',
                                                          'member_name': 'writer'}},
                                               {'level': 'INFO',
                                                'message': 'LLM 流首个 token 到达',
                                                'extra': {'session_id': 1,
-                                                         'turn_id': '00000000-0000-4000-8000-00000000e001',
-                                                         'ttft_ms': '<ms>'}}]}}
+                                                         'turn_id': '00000000-0000-4000-8000-00000000e005',
+                                                         'ttft_ms': '<ms>'}},
+                                              {'level': 'INFO',
+                                               'message': '队友工作周期结束',
+                                               'extra': {'session_id': 1,
+                                                         'activation_id': '00000000-0000-4000-8000-00000000e005',
+                                                         'member_name': 'writer',
+                                                         'outcome': 'idle'}}]}}
 
-EXPECTED_SHA256 = "ce13e19187dd06e2a6d1507a2b503ac5908e0c9a59592b26a4809592e8d264c6"
+EXPECTED_SHA256 = "61a11d55ee61407907f4f1166ef84186559e1c17c71bc4abef9fdeab9cd34fb5"

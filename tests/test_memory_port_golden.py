@@ -1,7 +1,7 @@
 """记忆端口黄金测试：固化主 Agent 召回与回合结束写入、子代理继承父回合记忆的可观测行为。
 
 主 Agent 驱动真实的 AgentRuntime._produce 与 _produce_resume（含回合完成和提交后的就地提取），
-子代理驱动真实的 SubAgentRunner.run 与 run_teammate。记忆域只替换仓储、模型解析器和任务执行器，
+子代理驱动真实的 SubAgentRunner.run 与 run_activation。记忆域只替换仓储、模型解析器和任务执行器，
 召回渲染、会话预算、入队参数与 SAVEPOINT 用法都走真实代码。逐种情况记录：发给模型的系统指令与消息、
 记忆仓储与服务的调用参数（含 turn_memory_contexts 冻结与 memory_jobs 入队）、就地执行的认领范围、
 提交 / SAVEPOINT / 回滚与关键读写的先后顺序、会话写入与最终状态、日志（级别、正文与 extra，
@@ -49,11 +49,12 @@ from memory.repository import MemoryCatalogEntry, MemoryCatalogSnapshot, MemoryR
 from model_service.service import ModelService
 from plan.service import PlanService
 from runtime.interaction_flow import InteractionFlow
+from runtime.subagent import TeammateLaunch
 from session.repository import SessionRepository
 from session.service import SessionService
 from skill.service import SkillService
 from task.service import TaskService
-from team.service import TeamService
+from team.service import CycleOutcome, TeamService
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
 from tests.fixtures.memory_port_golden import EXPECTED, EXPECTED_SHA256
@@ -65,6 +66,8 @@ _USER_ID = 3
 _WORKSPACE_ID = 2
 _TURN_ID = UUID("00000000-0000-4000-8000-00000000e001")
 _JOB_ID = UUID("00000000-0000-4000-8000-00000000e002")
+_ACTIVATION_ID = UUID("00000000-0000-4000-8000-00000000e005")
+_ACTIVATION_OWNER = "owner-activation-golden"
 _STARTED_MESSAGE_ID = 41
 _SPACE_ID = 5
 _CATALOG_VERSION = 7
@@ -223,7 +226,7 @@ MAIN_CASES: dict[str, MainCase] = {
 class SubCase:
     """子代理的一种情况。
 
-    kind 为 run 时驱动一次性子代理，为 teammate 时驱动队友单次推进。frozen 是父回合冻结的结果：
+    kind 为 run 时驱动一次性子代理，为 teammate 时驱动队友的一次激活。frozen 是父回合冻结的结果：
     memories 有正文、empty 正文为空串、none 没有冻结记录。session_id 是子代理所在会话，
     与父回合所属会话不一致时按租户边界查不到。
     """
@@ -381,6 +384,7 @@ def _main_world(case: MainCase) -> _World:
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         status=status,
+        origin="user",
         started_message_id=_STARTED_MESSAGE_ID,
         completed_message_id=None,
         lease_owner=_OWNER,
@@ -530,6 +534,7 @@ class _Fakes:
     def __init__(self, world: _World, script: _MemoryScript) -> None:
         self.world = world
         self.script = script
+        self.inbox_claimed = False
 
     # ---- 记忆召回仓储 ----
 
@@ -865,20 +870,60 @@ class _Fakes:
             id=8, name=name, role="写手", team_id=None, prompt="起草周报", history=history
         )
 
-    async def read_inbox(self, session_id: int, recipient: str) -> list[SimpleNamespace]:
-        return [SimpleNamespace(sender="lead", content="风险一节写两条即可")]
+    async def claim_inbox(self, session_id: int, recipient: str) -> list[SimpleNamespace]:
+        """第一次排空取到 lead 的一条消息，之后为空。"""
+        if self.inbox_claimed:
+            return []
+        self.inbox_claimed = True
+        return [
+            SimpleNamespace(
+                sender="lead", message_type="message", content="风险一节写两条即可", request_id=None
+            )
+        ]
 
-    async def peek_inbox(self, session_id: int, recipient: str) -> list[Any]:
-        return []
+    async def member_status(self, session_id: int, name: str) -> str:
+        return "working"
 
     async def list_claimable_tasks(self, session_id: int) -> list[Any]:
         return []
 
-    async def save_member_history(self, session_id: int, name: str, history: str | None) -> None:
-        self.world.record("team.save_member_history", name=name, history=json.loads(history or "[]"))
+    async def finish_cycle(
+        self,
+        session_id: int,
+        name: str,
+        activation_id: UUID,
+        owner: str,
+        *,
+        history: str,
+        heard_from_lead: bool,
+        report: str,
+    ) -> CycleOutcome:
+        self.world.record(
+            "team.finish_cycle",
+            name=name,
+            activation_id=activation_id,
+            owner=owner,
+            history=json.loads(history),
+            heard_from_lead=heard_from_lead,
+            report=report,
+        )
+        return CycleOutcome.IDLE
 
-    async def update_member_runtime(self, session_id: int, name: str, **kwargs: Any) -> None:
-        self.world.record("team.update_member_runtime", name=name, **kwargs)
+    async def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
+        self.world.record(
+            "team.end_activation_for_handover", activation_id=activation_id, owner=owner
+        )
+
+    async def fail_activation(
+        self, session_id: int, name: str, activation_id: UUID, owner: str, error: str
+    ) -> None:
+        self.world.record(
+            "team.fail_activation",
+            name=name,
+            activation_id=activation_id,
+            owner=owner,
+            error=error,
+        )
 
     async def run_create(
         self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
@@ -941,7 +986,6 @@ def _install(
     monkeypatch.setattr("runtime.lead_loop.date", _FixedDate)
     monkeypatch.setattr("runtime.lead_loop.Path", SimpleNamespace(cwd=lambda: "/srv"))
     monkeypatch.setattr(hooks_module, "_registry", HookRegistry())
-    monkeypatch.setattr("runtime.subagent.new_team_task_instance_id", lambda: "run-golden")
 
     for name in (
         "get_context",
@@ -981,14 +1025,14 @@ def _install(
     monkeypatch.setattr(AgentDefinitionService, "list_delegate_catalog", _returning(()))
     monkeypatch.setattr(PlanService, "get_active", _returning(None))
     monkeypatch.setattr(TaskService, "emit_snapshot", _returning(None))
-    monkeypatch.setattr(TeamService, "list_members", _returning([]))
     for name in (
         "get_member",
-        "read_inbox",
-        "peek_inbox",
+        "claim_inbox",
+        "member_status",
         "list_claimable_tasks",
-        "save_member_history",
-        "update_member_runtime",
+        "finish_cycle",
+        "end_activation_for_handover",
+        "fail_activation",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     for name in ("get_request_required", "lock_suspension_required", "mark_suspension_resolved"):
@@ -1035,7 +1079,19 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
         if case.kind == "run":
             report = await runner.run(case.session_id, _SUB_PROMPT, spec, **scope)
         else:
-            report = await runner.run_teammate(case.session_id, "writer", spec, **scope)
+            # lead 的工具名单取平台工具全集，与不限制父边界等价；缺失作用域的情况原样传入 None。
+            launch = TeammateLaunch(
+                spec=spec,
+                parent_allowed_tool_names=runner.tools.names,
+                allowed_skill_names=None,
+                scoped=None,
+                **scope,
+            )
+            # 激活的返回值是结局（转空闲等），本周期的答复在 finish_cycle 的记录里。
+            end = await runner.run_activation(
+                case.session_id, "writer", _ACTIVATION_ID, _ACTIVATION_OWNER, launch
+            )
+            report = end.value
     return _sub_observation(world, logs, report)
 
 

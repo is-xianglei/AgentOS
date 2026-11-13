@@ -1,4 +1,5 @@
 from datetime import datetime
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -21,9 +22,10 @@ class TeamMemberResponse(BaseModel):
     team_id: int | None = Field(default=None, description="所属团队ID")
     name: str = Field(description="成员名称")
     role: str = Field(description="成员角色")
-    status: str = Field(description="成员状态")
+    status: str = Field(description="成员状态: working / idle / shutdown")
     agent_type: str | None = Field(default=None, description="成员对应的子代理类型")
     prompt: str | None = Field(default=None, description="成员初始任务提示")
+    activation_id: UUID | None = Field(default=None, description="最近一次激活ID")
     # 注意: history 是大文本对话历史,不放进默认 response 以免污染列表输出。
     created_at: datetime = Field(description="创建时间")
     updated_at: datetime = Field(description="更新时间")
@@ -38,9 +40,21 @@ class TeamMessageResponse(BaseModel):
     recipient: str = Field(description="接收方")
     message_type: str = Field(description="消息类型")
     content: str = Field(description="消息内容")
-    consumer_instance_id: str | None = Field(default=None, description="限定消费实例ID")
+    request_id: UUID | None = Field(default=None, description="关联的协议请求ID")
     read_at: datetime | None = Field(default=None, description="读取时间")
     created_at: datetime = Field(description="创建时间")
+
+    model_config = {"from_attributes": True}
+
+
+class TeamActivationResponse(BaseModel):
+    id: UUID = Field(description="激活ID,即该激活事件流的订阅键")
+    session_id: int = Field(description="所属会话ID")
+    member_id: int = Field(description="被激活的成员ID")
+    status: str = Field(description="激活状态: running / completed / failed / interrupted")
+    error_message: str | None = Field(default=None, description="激活失败原因")
+    created_at: datetime = Field(description="开始时间")
+    finished_at: datetime | None = Field(default=None, description="结束时间")
 
     model_config = {"from_attributes": True}
 

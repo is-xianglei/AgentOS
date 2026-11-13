@@ -69,9 +69,7 @@ def test_delegate_catalog_is_a_stable_section_after_skills() -> None:
 
 @pytest.mark.parametrize("catalog", [None, "", "  \n"])
 def test_empty_delegate_catalog_is_not_injected(catalog: str | None) -> None:
-    blocks = Assistant(
-        delegate_catalog=catalog, cwd="/srv", today=date(2026, 11, 4)
-    ).instruction()
+    blocks = Assistant(delegate_catalog=catalog, cwd="/srv", today=date(2026, 11, 4)).instruction()
 
     assert "可委派 Agent 目录" not in blocks[0].text
 
@@ -84,6 +82,7 @@ def _loop_runtime(llm: _FakeLLM, delegate_catalog: str | None) -> AgentRuntime:
         db,
         tools=platform_tools(),
         subagents=None,
+        team=None,
         delegate_catalog=delegate_catalog,
         model=runtime.configuration.model,
         database_model=True,

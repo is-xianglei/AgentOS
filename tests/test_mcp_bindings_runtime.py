@@ -24,7 +24,6 @@ from harness.bootstrap import default_harness
 from harness.domain.messages import ToolCall
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolOutput
-from runtime import agent as agent_module
 from runtime import turn_config as turn_config_module
 from runtime import workflow as workflow_module
 from runtime.subagent import SubAgentRunner
@@ -374,44 +373,28 @@ async def test_explore_hidden_mcp_call_is_reviewed_like_hidden_builtin(
 # ---------- 队友：按成员规格继承 ----------
 
 
-async def test_woken_teammates_inherit_scoped_by_member_spec(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("agent_type", "visible"),
+    [
+        (AgentType.GENERAL_PURPOSE, {_GH_ISSUE, _GH_PR, _JIRA, _SLACK}),
+        (AgentType.EXPLORE, set()),
+    ],
+    ids=["general-purpose", "Explore"],
+)
+async def test_teammate_launch_inherits_scoped_by_member_spec(
+    monkeypatch: pytest.MonkeyPatch, agent_type: AgentType, visible: set[str]
 ) -> None:
+    """队友激活开始时按会话当前的 lead 配置解析作用域工具，再按成员规格继承，规则同一次性子代理。"""
     world = _World()
     _install(monkeypatch, world, {})
-    members = [
-        SimpleNamespace(id=1, name="写手", status="working", agent_type="general-purpose"),
-        SimpleNamespace(id=2, name="侦察", status="working", agent_type="Explore"),
-        SimpleNamespace(id=3, name="闲人", status="idle", agent_type=None),
-    ]
-    monkeypatch.setattr(
-        agent_module, "TeamService", lambda db: SimpleNamespace(list_members=_returning(members))
-    )
-    woken: dict[str, ScopedGrant | None] = {}
-
-    class _Teammates:
-        def __init__(self, db: object, *, bus: object | None) -> None:
-            pass
-
-        async def run_teammate(self, session_id: int, name: str, spec: Any, **kwargs: Any) -> str:
-            woken[name] = kwargs["scoped"]
-            return "推进完成"
-
+    world.store.create_session(_SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
     tools = _tools()
-    llm = _StreamLLM(ModelTurnResult(text="好的。", stop_reason="end_turn"))
-    runtime = _main_runtime(world, llm, FakeScopedSource(*tools.values()))
-    # 队友运行器工厂与独立会话由组装根注入，这里换成记录替身。
-    runtime._teammates = _Teammates  # type: ignore[assignment]
-    runtime._session_factory = _NullScope  # type: ignore[assignment]
-    turn = await _start_turn(world, "推进")
+    runtime = _main_runtime(world, _StreamLLM(), FakeScopedSource(*tools.values()))
 
-    await runtime._produce(_SESSION_ID, turn.id, "推进")
+    launch = await runtime.teammate_launch(_SESSION_ID, agent_type)
 
-    every = tuple(tools.values())
-    assert woken == {
-        "写手": ScopedGrant(tools=every, visible=frozenset(tools)),
-        "侦察": ScopedGrant(tools=every, visible=frozenset()),
-    }
+    assert launch.spec.agent_type is agent_type
+    assert launch.scoped == ScopedGrant(tools=tuple(tools.values()), visible=frozenset(visible))
 
 
 class _NullScope:

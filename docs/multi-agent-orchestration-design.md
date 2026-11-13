@@ -175,7 +175,8 @@ team 唤醒全耦合在 `_produce` / `_run_llm_loop` / `_execute_tool_uses` 三�
 **障碍二:并行是假的。** `_execute_tool_uses`(runtime/agent.py:796)对同批 tool_use 是 `for`
 循环顺序 `await`,**没有 `asyncio.gather`**。`subagent_max_concurrency=3` 的信号量只在多个
 独立请求间生效。teammate 推进则是 `_wake_team_members`(L1661)在请求内顺序 for、每人单步,
-无后台常驻调度器。ParallelAgent 语义目前无法真实成立。
+无后台常驻调度器(此条已过时:Team 已改为邮箱机制,见 docs/team-mailbox-design.md)。
+ParallelAgent 语义目前无法真实成立。
 
 **障碍三:两套 Agent 体系互不相通。** `AgentRecord`(表 `agents`:`name` / `system_prompt` /
 `model_name` / 工具绑定表)是用户配置,**没有 agent 类型字段**;`SubAgentSpec` 是代码内建常量
@@ -645,8 +646,8 @@ workflow 模式的全部。真需要任意拓扑时再演进,届时组合子可�
 
 **不引入 `Ordered` 式魔数排序。** 中间件链用列表顺序显式表达。
 
-**不做 teammate 后台常驻调度器。** 它是独立议题(当前是请求内单步唤醒),与编排耦合会同时
-放大两处风险。编排要并行就用 `ParallelAgent`,不要借道 teammate。
+**编排不借道 teammate。** Team 已改为邮箱机制(队友各自独立激活、消息到达即唤醒,见
+docs/team-mailbox-design.md),它是开放式协作,不是确定性的控制流;编排要并行就用 `ParallelAgent`。
 
 ## 12. 待定问题
 

@@ -418,6 +418,53 @@ class SessionService:
         await self.repo.update_status(session, "running")
         return session
 
+    async def lock_for_team_turn(
+        self,
+        session_id: int,
+        max_auto_turns: int,
+    ) -> SessionRecord | None:
+        """加行锁判断能否起一个由队友消息触发的 lead 回合，不能起时返回 None。
+
+        只在会话空闲时起：运行中会在下一轮开始排空收件箱，等待人工交互或失败时等用户处理；
+        Workflow 会话没有团队，极速模式不收件；自动回合数到上限后消息留在收件箱，等用户下次发言时注入。
+        """
+        session = await self.repo.get_for_update(session_id)
+        if session is None:
+            return None
+        if session.status != "idle" or session.workflow_id is not None:
+            return None
+        if session.mode_slug == "turbo":
+            return None
+        if session.auto_turns_since_user >= max_auto_turns:
+            return None
+        return session
+
+    async def start_team_turn(self, session: SessionRecord, content: str) -> SessionTurnRecord:
+        """写入团队消息摘要作为起始用户消息，建 origin=team 的轮次，会话改 running，自动回合计数加一。"""
+        message = await self.add_message(session.id, "user", content)
+        turn = await self.repo.create_turn(
+            session_id=session.id,
+            user_id=session.user_id,
+            workspace_id=session.workspace_id,
+            started_message_id=message.id,
+            origin="team",
+        )
+        await self.repo.bind_message_to_turn(message, turn.id)
+        session.auto_turns_since_user += 1
+        await self.repo.update_status(session, "running")
+        return turn
+
+    async def running_team_turn(self, session_id: int) -> UUID | None:
+        """会话中执行中的自动回合;用户发言时据此先中断它。"""
+        return await self.repo.get_running_team_turn_id(session_id)
+
+    async def latest_turn_id(self, session_id: int) -> UUID | None:
+        """会话最新一轮 lead 回合;尚无轮次时返回 None。"""
+        found = await self.repo.get_latest_turn_lease_state(session_id)
+        if found is None:
+            return None
+        return found[0].id
+
     async def mark_finished(self, session: SessionRecord, status: str) -> SessionRecord:
         """会话执行结束(idle/failed)统一切状态并提交。"""
         await self.repo.update_status(session, status)
@@ -486,6 +533,8 @@ class SessionService:
             await WorkflowService(self.db).require_runnable(session.workflow_id, workspace_id)
         # mark_running 加行锁并校验会话状态，模型选项在持锁后写入。
         session = await self.mark_running(session_id)
+        # 用户发言后重新允许由队友消息触发的自动回合。
+        session.auto_turns_since_user = 0
         await self.apply_model_options(session, user_id, workspace_id, model_options or {})
         return session
 

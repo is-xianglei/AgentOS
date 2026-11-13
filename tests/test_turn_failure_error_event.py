@@ -24,7 +24,7 @@ from runtime import agent as agent_module
 from runtime.agent import AgentRuntime, TurnLoopResult
 from runtime.execution import run_end_status
 from runtime.turn_config import TurnConfiguration
-from tests.fixtures.harness_factory import platform_tools
+from tests.fixtures.harness_factory import NullTeamMailbox, platform_tools
 
 pytestmark = pytest.mark.anyio
 
@@ -48,7 +48,7 @@ class _Counter:
 
 
 class _Offsets:
-    """替身 TurnOffsets:按块预留,run_end 的 offset 一定排在已预留块之后。"""
+    """替身 RunOffsets:按块预留,run_end 的 offset 一定排在已预留块之后。"""
 
     def __init__(self, counter: _Counter) -> None:
         self._counter = counter
@@ -136,8 +136,9 @@ def _runtime(
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.db = _Db()
     runtime.sessions = sessions
+    runtime.team = NullTeamMailbox()
     runtime.configuration = TurnConfiguration.for_lead(
-        runtime.db, tools=platform_tools(), subagents=None
+        runtime.db, tools=platform_tools(), subagents=None, team=None
     )
     monkeypatch.setattr(runtime, "_resolve_scope", _noop)
     monkeypatch.setattr(runtime, "_configure_agent", _noop)
@@ -313,8 +314,9 @@ async def test_snapshot_keeps_turn_error_for_replay(monkeypatch: pytest.MonkeyPa
 
 
 async def test_no_error_when_turn_already_completed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """完成状态已提交后唤醒队友失败:终态是 completed,不能再补发 fatal error。"""
+    """完成状态已提交后唤醒 lead 失败:终态是 completed,不能再补发 fatal error。"""
     sessions = _Sessions()
+    woken: list[int] = []
 
     async def _loop(*args: Any, **kwargs: Any) -> TurnLoopResult:
         return TurnLoopResult(suspended=False, completed_message_id=1)
@@ -322,12 +324,18 @@ async def test_no_error_when_turn_already_completed(monkeypatch: pytest.MonkeyPa
     async def _complete(session: Any, turn: Any, message_id: int | None) -> None:
         turn.status = "completed"
 
+    async def _wake_lead(session_id: int) -> None:
+        woken.append(session_id)
+        raise RuntimeError("团队收件箱读取失败")
+
     runtime = _runtime(monkeypatch, sessions, _loop)
     monkeypatch.setattr(runtime, "_complete_turn", _complete)
-    monkeypatch.setattr(runtime, "_wake_team_members", _raise(RuntimeError("队友列表读取失败")))
+    monkeypatch.setattr(runtime.team, "wake_lead", _wake_lead)
 
     events, _ = await _drive(runtime, sessions)
 
+    # 回合完成并提交后才唤醒 lead,失败不改写已提交的终态。
+    assert woken == [_SID]
     assert _errors(events) == []
     assert events[-1]["status"] == "completed"
 

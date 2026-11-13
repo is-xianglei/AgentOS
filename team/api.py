@@ -1,11 +1,19 @@
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.deps import get_current_active_user, get_current_workspace_id, get_db
 from core.responses import ApiResponse, ok
-from team.schemas import SubAgentRunResponse, TeamMemberResponse, TeamMessageResponse
+from core.sse import sse_response
+from runtime.turn_follow import follow_team_notifications, subscribe_activation
+from team.schemas import (
+    SubAgentRunResponse,
+    TeamActivationResponse,
+    TeamMemberResponse,
+    TeamMessageResponse,
+)
 from team.service import TeamService
 from user.models import UserRecord
 
@@ -71,3 +79,66 @@ async def list_subagent_runs(
         workspace_id,
     )
     return ok([SubAgentRunResponse.model_validate(item) for item in runs], request)
+
+
+@router.get(
+    "/activations",
+    summary="查询队友激活记录",
+    response_model=ApiResponse[list[TeamActivationResponse]],
+)
+async def list_activations(
+    session_id: int,
+    request: Request,
+    db: DatabaseSession,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """最近的激活在前；前端重连时据此找回执行中的激活并订阅其事件流。"""
+    activations = await TeamService(db).list_activations_for_user(
+        session_id,
+        current_user.id,
+        workspace_id,
+        limit=limit,
+    )
+    return ok([TeamActivationResponse.model_validate(item) for item in activations], request)
+
+
+@router.get(
+    "/activations/{activation_id}/subscription",
+    summary="订阅队友激活的事件流(快照续播)",
+)
+async def subscribe_activation_events(
+    activation_id: UUID,
+    session_id: int,
+    db: DatabaseSession,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    await TeamService(db).require_activation_access(
+        session_id,
+        activation_id,
+        current_user.id,
+        workspace_id,
+    )
+    # 显式提交:鉴权只读事务到此结束,请求作用域的连接不随长时间 SSE 挂着事务。
+    await db.commit()
+    return sse_response(subscribe_activation(activation_id))
+
+
+@router.get("/stream", summary="订阅会话团队通知流(新激活、自动回合)")
+async def subscribe_team_stream(
+    session_id: int,
+    db: DatabaseSession,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    after: Annotated[
+        str | None,
+        Query(pattern=r"^\d+-\d+$", description="上次收到的 cursor,缺省从现存第一条开始"),
+    ] = None,
+):
+    """只推通知不推正文:team_activation 带 activation_id,team_lead_turn 带 turn_id,前端据此订阅对应事件流。"""
+    await TeamService(db).require_read_access(session_id, current_user.id, workspace_id)
+    # 显式提交:鉴权只读事务到此结束,请求作用域的连接不随长时间 SSE 挂着事务。
+    await db.commit()
+    return sse_response(follow_team_notifications(session_id, after))

@@ -36,7 +36,7 @@ from harness.domain.mcp import (
 from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput, ToolScope
 from hooks import HookContext, HookEvent, HookRegistry
-from tests.fixtures.harness_factory import make_agent_runtime
+from tests.fixtures.harness_factory import EmptyLeadInbox, NullTeamMailbox, make_agent_runtime
 from tests.fixtures.mcp_fake import FakeMcpServer, StaticServers, make_config, mcp_harness
 from tests.test_scoped_tools import (
     _SESSION_ID,
@@ -162,8 +162,13 @@ def _runtime(
     bus: _RecordingBus | None = None,
     user_id: int = _USER_ID,
 ):
-    """经组装根装配主运行时：作用域来源、会话存储、模型与记忆换成替身，其余走真实实现。"""
-    harness = replace(default_harness(), scoped_tools=sources)
+    """经组装根装配主运行时：作用域来源、会话存储、模型、记忆与团队邮箱换成替身，其余走真实实现。"""
+    harness = replace(
+        default_harness(),
+        scoped_tools=sources,
+        team_mailbox=lambda harness: NullTeamMailbox(),
+        lead_inbox=EmptyLeadInbox,
+    )
     runtime = make_agent_runtime(
         _Db(),
         user_id=user_id,

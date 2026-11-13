@@ -93,13 +93,14 @@ def _session(**overrides: Any) -> Any:
 
 
 async def _configure(db: Any, session: Any, **kwargs: Any) -> TurnConfiguration:
-    """按会话配置回合：模型解析器替身、完整内置工具集与空的子代理启动器由这里注入。"""
+    """按会话配置回合：模型解析器替身、完整内置工具集、空的子代理启动器与团队邮箱由这里注入。"""
     return await configure_turn(
         db,
         session,
         models=_FakeResolver(db),  # type: ignore[arg-type]
         tools=builtin_tool_set(),
         subagents=None,
+        team=None,
         **kwargs,
     )
 
@@ -119,7 +120,9 @@ async def test_default_agent_resolves_models_and_loads_delegate_catalog() -> Non
     assert configuration.tools.names == builtin_tool_set().names
     assert configuration.gateway.context.profile == "lead"
     assert configuration.gateway.context.principal_name == "lead"
-    assert configuration.model is _FakeResolver.main and configuration.llm is _FakeResolver.main.client
+    assert (
+        configuration.model is _FakeResolver.main and configuration.llm is _FakeResolver.main.client
+    )
     assert configuration.compact_model is _FakeResolver.compact
     assert configuration.compact_threshold == 6000
     assert configuration.database_model is True
@@ -201,7 +204,11 @@ async def test_injected_client_skips_model_resolution_but_still_binds_agent() ->
 
 async def test_injected_client_on_default_agent_overrides_with_session_model() -> None:
     configuration = await _configure(
-        _DB, _session(), user_id=3, workspace_id=2, injected=_Client()  # type: ignore[arg-type]
+        _DB,
+        _session(),
+        user_id=3,
+        workspace_id=2,
+        injected=_Client(),  # type: ignore[arg-type]
     )
 
     assert configuration.round_settings(_session()) == ModelSettings(model_id="session-model")
@@ -211,14 +218,17 @@ async def test_injected_client_on_default_agent_overrides_with_session_model() -
 
 
 def test_configuration_is_immutable_and_lead_tools_drop_plan_tools() -> None:
-    configuration = TurnConfiguration.for_lead(_DB, tools=builtin_tool_set(), subagents=None)
+    configuration = TurnConfiguration.for_lead(
+        _DB, tools=builtin_tool_set(), subagents=None, team=None
+    )
 
     with pytest.raises(FrozenInstanceError):
         configuration.mode_slug = "turbo"  # type: ignore[misc]
     assert "ExitPlanMode" not in configuration.tools_for_mode(False).names
     assert "WritePlan" not in configuration.tools_for_mode(False).names
-    assert configuration.tools_for_mode(True).names == configuration.tools.only(
-        *PLAN_MODE_ALLOWED_TOOLS
-    ).names
+    assert (
+        configuration.tools_for_mode(True).names
+        == configuration.tools.only(*PLAN_MODE_ALLOWED_TOOLS).names
+    )
     with pytest.raises(Exception, match="回合配置缺少模型"):
         configuration.require_model()

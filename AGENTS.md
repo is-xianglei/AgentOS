@@ -56,7 +56,8 @@ Agent 核心（harness）约定：
    覆盖项：注入时直接用它，不注入时经已注入的 ModelResolver 解析，而不是现建客户端。
    测试经 tests/fixtures/harness_factory.py 走组装根的同一套工厂，不直接构造运行时。
 3. 已有端口：ModelClient、ModelResolver、ToolProvider、ScopedToolProvider、ToolCallReviewer、
-   SubAgentLauncher 在 harness/app/ports.py；MemoryProvider 在 harness/app/memory_port.py；
+   SubAgentLauncher、TeamMailbox、LeadInbox 在 harness/app/ports.py；MemoryProvider 在
+   harness/app/memory_port.py；
    SessionStore 及 TurnContextStore、TurnStateStore、TurnLeaseStore 等窄端口在
    harness/app/session_port.py；McpServerConnector、McpServerRegistry（及窄接口 McpServerSource）
    在 harness/app/mcp_port.py。

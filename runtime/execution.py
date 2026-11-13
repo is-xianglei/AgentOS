@@ -1,5 +1,8 @@
 """后台执行:租约、心跳、offset 预留、run_end 收尾、进程内注册表与取消/关闭。
 
+两类执行共用本模块:lead 的回合(租约在 session_turns)与队友的激活(租约在 team_activations),
+差异只在租约存储(RunLeases)上;事件流的 key 分别是 turn_id 与 activation_id。
+
 生命周期:请求阶段完成准入并提交(轮次与租约同一事务)→ launch_turn_execution 启动后台任务
 → 任务用独立 AsyncSessionLocal 执行 body,事件经 RunStreamBus 写入事件流 → 收尾时
 刷出合并缓冲、在租约内为 run_end 分配 offset 并写入、设置 EXPIRE、最后清除租约。
@@ -20,6 +23,7 @@ import socket
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +39,7 @@ from harness.app.agent_service import ExecutionHandle
 from harness.app.session_port import MessageDraft, TurnLeaseStore, TurnTermination
 from runtime.cancel_partial import extract_unsaved_messages
 from session.service import SessionService
+from team.service import TeamService
 
 logger = logging.getLogger(__name__)
 
@@ -85,32 +90,152 @@ async def run_in_session[T](
         return result
 
 
-class TurnOffsets:
+class RunTermination(Protocol):
+    """持有者收尾的结果:执行的业务状态与为 run_end 分配的 offset。"""
+
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def offset(self) -> int: ...
+
+
+class RunLeases(Protocol):
+    """一类执行的租约存储:每个方法自开短会话,租约丢失时抛 LeaseLostError 或返回 False。"""
+
+    async def renew(self, run_id: UUID, owner: str, seconds: float) -> bool: ...
+
+    async def reserve_offsets(self, run_id: UUID, owner: str, count: int) -> int: ...
+
+    async def verify(self, run_id: UUID, owner: str) -> None: ...
+
+    async def finish(
+        self,
+        session_id: int,
+        run_id: UUID,
+        owner: str,
+        *,
+        partial: list[MessageDraft],
+        interrupted_session_status: str,
+    ) -> RunTermination: ...
+
+    async def release(self, run_id: UUID, owner: str) -> None: ...
+
+
+class TurnLeases:
+    """lead 回合的租约存储:session_turns 上的租约,经会话存储的租约端口读写。"""
+
+    async def renew(self, run_id: UUID, owner: str, seconds: float) -> bool:
+        return await run_in_session(
+            lambda store: store.renew_turn_lease(run_id, owner, seconds),
+            commit=True,
+        )
+
+    async def reserve_offsets(self, run_id: UUID, owner: str, count: int) -> int:
+        return await run_in_session(
+            lambda store: store.reserve_turn_offsets(run_id, owner, count),
+            commit=True,
+        )
+
+    async def verify(self, run_id: UUID, owner: str) -> None:
+        await run_in_session(lambda store: store.verify_turn_lease(run_id, owner))
+
+    async def finish(
+        self,
+        session_id: int,
+        run_id: UUID,
+        owner: str,
+        *,
+        partial: list[MessageDraft],
+        interrupted_session_status: str,
+    ) -> TurnTermination:
+        return await run_in_session(
+            lambda store: store.finish_turn_execution(
+                session_id,
+                run_id,
+                owner,
+                partial=partial,
+                interrupted_session_status=interrupted_session_status,
+            ),
+            commit=True,
+        )
+
+    async def release(self, run_id: UUID, owner: str) -> None:
+        await run_in_session(
+            lambda store: store.release_turn_lease(run_id, owner),
+            commit=True,
+        )
+
+
+class ActivationLeases:
+    """队友激活的租约存储:team_activations 上的租约,经团队服务读写。
+
+    中断时没有半截回答要补写:激活的长事务回滚后,本周期读过的消息重回未读,下次认领重做这个周期。
+    """
+
+    async def _run[T](self, action: Callable[[TeamService], Awaitable[T]], *, commit: bool) -> T:
+        async with AsyncSessionLocal() as db:
+            result = await action(TeamService(db))
+            if commit:
+                await db.commit()
+            return result
+
+    async def renew(self, run_id: UUID, owner: str, seconds: float) -> bool:
+        return await self._run(
+            lambda team: team.renew_activation_lease(run_id, owner, seconds), commit=True
+        )
+
+    async def reserve_offsets(self, run_id: UUID, owner: str, count: int) -> int:
+        return await self._run(
+            lambda team: team.reserve_activation_offsets(run_id, owner, count), commit=True
+        )
+
+    async def verify(self, run_id: UUID, owner: str) -> None:
+        await self._run(lambda team: team.verify_activation_lease(run_id, owner), commit=False)
+
+    async def finish(
+        self,
+        session_id: int,
+        run_id: UUID,
+        owner: str,
+        *,
+        partial: list[MessageDraft],
+        interrupted_session_status: str,
+    ) -> RunTermination:
+        return await self._run(
+            lambda team: team.finish_activation_execution(run_id, owner), commit=True
+        )
+
+    async def release(self, run_id: UUID, owner: str) -> None:
+        await self._run(lambda team: team.release_activation_lease(run_id, owner), commit=True)
+
+
+TURN_LEASES = TurnLeases()
+ACTIVATION_LEASES = ActivationLeases()
+
+
+class RunOffsets:
     """offset 分配:一次预留 OFFSET_RESERVATION 个,预留即带租约校验的写入;
     两次预留之间按 CANCEL_VISIBILITY_SECONDS 只读校验租约,让跨进程取消尽快可见。
     """
 
-    def __init__(self, turn_id: UUID, owner: str) -> None:
-        self._turn_id = turn_id
+    def __init__(self, run_id: UUID, owner: str, leases: RunLeases) -> None:
+        self._run_id = run_id
         self._owner = owner
+        self._leases = leases
         self._next = 0
         self._remaining = 0
         self._verified_at = 0.0
 
     async def take(self) -> int:
         if self._remaining == 0:
-            self._next = await run_in_session(
-                lambda store: store.reserve_turn_offsets(
-                    self._turn_id, self._owner, OFFSET_RESERVATION
-                ),
-                commit=True,
+            self._next = await self._leases.reserve_offsets(
+                self._run_id, self._owner, OFFSET_RESERVATION
             )
             self._remaining = OFFSET_RESERVATION
             self._verified_at = time.monotonic()
         elif time.monotonic() - self._verified_at >= CANCEL_VISIBILITY_SECONDS:
-            await run_in_session(
-                lambda store: store.verify_turn_lease(self._turn_id, self._owner)
-            )
+            await self._leases.verify(self._run_id, self._owner)
             self._verified_at = time.monotonic()
         offset = self._next
         self._next += 1
@@ -120,9 +245,11 @@ class TurnOffsets:
 
 @dataclass
 class _Execution:
+    # lead 回合是 turn_id,队友激活是 activation_id;同时也是事件流的 key。
     turn_id: UUID
     session_id: int
     owner: str
+    leases: RunLeases
     task: asyncio.Task[None] | None = None
     bus: RunStreamBus | None = None
     in_body: bool = False
@@ -132,12 +259,14 @@ class _Execution:
     # body 因取消而结束:收尾时需补写半截回答。
     interrupted: bool = False
     # 持有者收尾事务已提交的结果,取消接口据此直接返回。
-    termination: TurnTermination | None = None
+    termination: RunTermination | None = None
     heartbeat: asyncio.Task[None] | None = field(default=None, repr=False)
 
 
 # 进程内注册表:同一 turn 不重复启动,任务结束由 done 回调移除。
 _executions: dict[UUID, _Execution] = {}
+# 进程关闭开始后不再启动新执行:收尾中的执行体可能还会唤醒队友或 lead,它们的租约留给其他进程回收。
+_shutting_down = False
 
 
 async def launch_turn_execution(
@@ -148,14 +277,36 @@ async def launch_turn_execution(
     start_offset: int,
     body: Callable[[RunStreamBus], Awaitable[None]],
 ) -> ExecutionHandle:
-    """租约已提交后启动后台执行;body 负责业务执行,收尾由本模块统一完成。"""
+    """lead 回合的租约已提交后启动后台执行;body 负责业务执行,收尾由本模块统一完成。"""
+    return await _launch(turn_id, session_id, owner, start_offset, body, TURN_LEASES)
+
+
+async def launch_activation_execution(
+    *,
+    activation_id: UUID,
+    session_id: int,
+    owner: str,
+    body: Callable[[RunStreamBus], Awaitable[None]],
+) -> ExecutionHandle:
+    """队友激活的租约已提交后启动后台执行;新建的激活 offset 从 0 开始。"""
+    return await _launch(activation_id, session_id, owner, 0, body, ACTIVATION_LEASES)
+
+
+async def _launch(
+    turn_id: UUID,
+    session_id: int,
+    owner: str,
+    start_offset: int,
+    body: Callable[[RunStreamBus], Awaitable[None]],
+    leases: RunLeases,
+) -> ExecutionHandle:
+    if _shutting_down:
+        # 租约不清除:到期后由其他进程的孤儿回收收尾,队友随后被重新认领。
+        raise AgentException.message("服务正在关闭，请稍后重试", status_code=503)
     existing = _executions.get(turn_id)
     if existing is not None and existing.task is not None and not existing.task.done():
         # 调用方已为本次请求提交了新租约,拒绝前先清掉,不让它挂到过期。
-        await run_in_session(
-            lambda store: store.release_turn_lease(turn_id, owner),
-            commit=True,
-        )
+        await leases.release(turn_id, owner)
         raise AgentException.message("该轮次已有执行中的任务", status_code=409)
     store = get_run_event_store()
     try:
@@ -164,7 +315,7 @@ async def launch_turn_execution(
     except Exception:
         logger.exception("读取run事件流尾部游标失败，从头跟随", extra={"turn_id": str(turn_id)})
         start_cursor = START_CURSOR
-    execution = _Execution(turn_id=turn_id, session_id=session_id, owner=owner)
+    execution = _Execution(turn_id=turn_id, session_id=session_id, owner=owner, leases=leases)
     execution.task = asyncio.create_task(_run(execution, body), name=f"turn:{turn_id}")
     _executions[turn_id] = execution
     execution.task.add_done_callback(lambda task: _on_done(execution, task))
@@ -207,7 +358,7 @@ async def _run(execution: _Execution, body: Callable[[RunStreamBus], Awaitable[N
     bus = RunStreamBus(
         store,
         turn_key,
-        TurnOffsets(execution.turn_id, execution.owner),
+        RunOffsets(execution.turn_id, execution.owner, execution.leases),
         state,
         on_lease_lost=lambda: _lose_lease(execution),
     )
@@ -257,11 +408,8 @@ async def _heartbeat(execution: _Execution) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
-            renewed = await run_in_session(
-                lambda store: store.renew_turn_lease(
-                    execution.turn_id, execution.owner, lease_seconds()
-                ),
-                commit=True,
+            renewed = await execution.leases.renew(
+                execution.turn_id, execution.owner, lease_seconds()
             )
         except Exception:
             logger.exception("执行租约续约失败，稍后重试", extra={"turn_id": str(execution.turn_id)})
@@ -299,15 +447,12 @@ async def _finish(execution: _Execution) -> None:
     else:
         interrupted_session_status = "failed"
     try:
-        termination = await run_in_session(
-            lambda store: store.finish_turn_execution(
-                execution.session_id,
-                execution.turn_id,
-                execution.owner,
-                partial=partial,
-                interrupted_session_status=interrupted_session_status,
-            ),
-            commit=True,
+        termination = await execution.leases.finish(
+            execution.session_id,
+            execution.turn_id,
+            execution.owner,
+            partial=partial,
+            interrupted_session_status=interrupted_session_status,
         )
     except LeaseLostError:
         logger.info("执行收尾时租约已被清除，run_end由清除方负责", extra={"turn_id": turn_key})
@@ -325,10 +470,7 @@ async def _finish(execution: _Execution) -> None:
     except Exception:
         logger.exception("写入run_end失败", extra={"turn_id": turn_key})
     try:
-        await run_in_session(
-            lambda store: store.release_turn_lease(execution.turn_id, execution.owner),
-            commit=True,
-        )
+        await execution.leases.release(execution.turn_id, execution.owner)
     except Exception:
         logger.exception("清除执行租约失败，等待租约过期后回收", extra={"turn_id": turn_key})
     logger.info("后台执行已结束", extra={"turn_id": turn_key, "status": event.status})
@@ -341,9 +483,14 @@ def run_end_status(turn_status: str) -> str:
     return turn_status
 
 
-async def write_detached_run_end(termination: TurnTermination, *, cancelled: bool) -> None:
+async def write_detached_run_end(
+    run_id: UUID,
+    termination: RunTermination,
+    *,
+    cancelled: bool,
+) -> None:
     """清除租约的一方(取消、回收)补写 run_end 并设置 EXPIRE;失败只记日志。"""
-    turn_key = str(termination.turn_id)
+    turn_key = str(run_id)
     event = RunEvent.run_end(turn_key, run_end_status(termination.status), cancelled=cancelled)
     event.sequence = termination.offset
     store = get_run_event_store()
@@ -418,12 +565,18 @@ async def cancel_turn(db: AsyncSession, session_id: int, turn_id: UUID) -> TurnT
         _lose_lease(execution)
         # 等本地任务把残留写入落完,再写 run_end,保证 run_end 是本次执行的最后一条。
         await asyncio.wait({execution.task}, timeout=LOCAL_STOP_TIMEOUT_SECONDS)
-    await write_detached_run_end(termination, cancelled=True)
+    await write_detached_run_end(termination.turn_id, termination, cancelled=True)
     logger.info(
         "用户已取消执行",
         extra={"turn_id": str(turn_id), "session_id": session_id, "status": termination.status},
     )
     return termination
+
+
+def stop_accepting_executions() -> None:
+    """进程关闭开始:此后不再启动新执行,由 lifespan 在停止本进程执行之前调用。"""
+    global _shutting_down
+    _shutting_down = True
 
 
 async def shutdown_executions(timeout: float = LOCAL_STOP_TIMEOUT_SECONDS) -> None:

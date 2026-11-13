@@ -1,5 +1,5 @@
 """应用层端口：模型客户端、调用参数、模型解析器、工具来源（进程级与作用域）、工具调用审核员、
-子代理启动器，以及中立流事件与调用异常。
+子代理启动器、团队邮箱，以及中立流事件与调用异常。
 
 全部类型不含任何 provider 的 wire 形状；各家 SDK 的适配在 harness.adapters.models 内部完成。
 """
@@ -379,4 +379,67 @@ class SubAgentLauncher(Protocol):
     ) -> str:
         """按 spec 运行一次子代理并返回报告；scoped 是交给子代理的作用域工具，None 表示不给。
         子代理运行失败时原样上抛。"""
+        ...
+
+
+class TeamMailbox(Protocol):
+    """团队邮箱：团队工具经它写团队、成员与消息，并唤醒收件人。
+
+    每次写入在独立短事务里提交，提交后才唤醒收件人：不随调用方回合的长事务，
+    否则收件人要等整个回合结束才看得到消息，回合内对收件人成员行的锁也会一直挂着。
+    返回值是可直接序列化的 JSON 数据；业务校验失败抛中文 AgentException。
+    实现由组装根提供（runtime/team.py 的 TeamRuntime）。
+    """
+
+    async def create_team(
+        self,
+        session_id: int,
+        *,
+        team_name: str,
+        creator_id: str,
+    ) -> dict[str, Any]:
+        """创建或取回会话的团队（会话与团队 1:1）。"""
+        ...
+
+    async def spawn(
+        self,
+        session_id: int,
+        *,
+        name: str,
+        role: str,
+        prompt: str,
+        agent_type: str,
+        creator_id: str,
+    ) -> dict[str, Any]:
+        """派生持久队友并唤醒它；同名的空闲或已关停成员复活，新任务作为 lead 的消息投递。"""
+        ...
+
+    async def send(
+        self,
+        session_id: int,
+        *,
+        sender: str,
+        recipient: str,
+        content: str,
+        message_type: str,
+        request_id: UUID | None,
+        approve: bool | None,
+    ) -> dict[str, Any]:
+        """投递消息并唤醒收件人；recipient 为 "*" 表示广播，关停握手经 message_type 区分。"""
+        ...
+
+    async def wake_lead(self, session_id: int) -> None:
+        """lead 有未读消息且会话空闲时起一个自动回合；不满足条件时什么都不做，失败只记日志。"""
+        ...
+
+
+class LeadInbox(Protocol):
+    """lead 的收件箱：按数据库会话构造，取出未读的团队消息并渲染成注入上下文的文本。
+
+    已读标记随该数据库会话的事务提交：lead 回合被取消或失败回滚时，消息重回未读，
+    下一个回合或自动回合会再收到（至少一次）。实现由组装根提供（runtime/team.py 的 TeamLeadInbox）。
+    """
+
+    async def drain(self, session_id: int) -> list[str]:
+        """取出 lead 的全部未读消息并标已读，按到达顺序返回渲染后的文本；没有时返回空列表。"""
         ...

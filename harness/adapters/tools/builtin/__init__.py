@@ -20,7 +20,6 @@ from harness.adapters.tools.builtin.task import (
 )
 from harness.adapters.tools.builtin.team import (
     ListMessagesTool,
-    ReadInboxTool,
     SendMessageTool,
     TeamCreateTool,
     TeamListTool,
@@ -53,7 +52,6 @@ __all__ = [
     "TeamSpawnTool",
     "TeamListTool",
     "SendMessageTool",
-    "ReadInboxTool",
     "ListMessagesTool",
     "WeatherTool",
     "SkillTool",

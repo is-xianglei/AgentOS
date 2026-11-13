@@ -1,7 +1,7 @@
 """会话存储端口的内存实现：不连数据库，供测试替换 SessionService。
 
 实现运行时主路径用到的 SessionStore 方法：加载本轮上下文、追加消息、写压缩快照，会话与轮次的
-读写与状态流转，以及执行内认领、隔离租约的最小语义。租约的 offset、心跳与回收（TurnLeaseStore）
+读写与状态流转（含队友消息触发的自动回合），以及执行内认领、隔离租约的最小语义。租约的 offset、心跳与回收（TurnLeaseStore）
 属执行包装层，不在这里实现。语义对齐数据库实现：上下文是「最新快照 + 水位之后的消息」，
 记忆正文与附加上下文只拼进返回值，返回的消息内容都是副本，改写它们不影响已存的消息。
 传回的会话与轮次按 ID 换成本存储自己的记录再改写，所以入参只需满足端口视图。
@@ -31,6 +31,9 @@ class MemorySession:
     model_name: str | None = None
     system_prompt: str | None = None
     agent_id: int | None = None
+    workflow_id: int | None = None
+    # 自上次用户发言以来的自动回合数，用户发言时清零。
+    auto_turns_since_user: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -44,6 +47,8 @@ class MemoryTurn:
     workspace_id: int
     started_message_id: int
     status: str = "running"
+    # user 为用户发言，team 为队友消息自动触发。
+    origin: str = "user"
     completed_message_id: int | None = None
     lease_owner: str | None = None
 
@@ -205,6 +210,7 @@ class InMemorySessionStore:
                 "会话当前不可执行", {"status": session.status}, status_code=409
             )
         session.status = "running"
+        session.auto_turns_since_user = 0
         return session
 
     async def set_status(self, session: StoredSession, status: str) -> MemorySession:
@@ -232,6 +238,53 @@ class InMemorySessionStore:
         )
         self.turns[turn_id] = turn
         return turn, message
+
+    async def lock_for_team_turn(
+        self,
+        session_id: int,
+        max_auto_turns: int,
+    ) -> MemorySession | None:
+        """同数据库实现：会话空闲、未绑定 Workflow、非极速、自动回合数未达上限时才返回会话。"""
+        session = self.sessions.get(session_id)
+        if session is None:
+            return None
+        if session.status != "idle" or session.workflow_id is not None:
+            return None
+        if session.mode_slug == "turbo":
+            return None
+        if session.auto_turns_since_user >= max_auto_turns:
+            return None
+        return session
+
+    async def start_team_turn(self, session: StoredSession, content: str) -> MemoryTurn:
+        record = self.sessions[session.id]
+        turn_id = uuid4()
+        message = await self.add_message(record.id, "user", content, turn_id=turn_id)
+        turn = MemoryTurn(
+            id=turn_id,
+            session_id=record.id,
+            user_id=record.user_id,
+            workspace_id=record.workspace_id,
+            started_message_id=message.id,
+            origin="team",
+        )
+        self.turns[turn_id] = turn
+        record.auto_turns_since_user += 1
+        record.status = "running"
+        return turn
+
+    async def running_team_turn(self, session_id: int) -> UUID | None:
+        """最新的执行中自动回合；内存租约没有过期，持有者非空即视为租约有效。"""
+        for turn in reversed(self._session_turns(session_id)):
+            if turn.origin == "team" and turn.status == "running" and turn.lease_owner:
+                return turn.id
+        return None
+
+    async def latest_turn_id(self, session_id: int) -> UUID | None:
+        turns = self._session_turns(session_id)
+        if not turns:
+            return None
+        return turns[-1].id
 
     async def get_turn(self, turn_id: UUID) -> MemoryTurn | None:
         return self.turns.get(turn_id)
@@ -287,6 +340,11 @@ class InMemorySessionStore:
     ) -> TurnTermination:
         self.turns[turn.id].lease_owner = None
         return TurnTermination(turn.id, session.id, turn.status, session.status, 0)
+
+    def _session_turns(self, session_id: int) -> list[MemoryTurn]:
+        """会话的全部轮次，按起始消息 ID 升序，与数据库实现的排序键一致。"""
+        turns = [turn for turn in self.turns.values() if turn.session_id == session_id]
+        return sorted(turns, key=lambda turn: turn.started_message_id)
 
     def _latest_snapshot(self, session_id: int) -> MemorySnapshot | None:
         for snapshot in reversed(self.snapshots):

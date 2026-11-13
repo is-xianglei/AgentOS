@@ -140,7 +140,7 @@ async def test_injected_provider_drives_recall_and_turn_write(
     runtime._apply_stop_hooks = AsyncMock(return_value=None)
     runtime.bus = SimpleNamespace(emit=AsyncMock())
     monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", AsyncMock(return_value=""))
-    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2)
+    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, origin="user")
 
     session = SimpleNamespace(system_prompt=None, model_name=None)
     await runtime._run_llm_loop(1, session, turn, None)
@@ -164,11 +164,26 @@ async def test_turbo_mode_skips_injected_provider() -> None:
     runtime.sessions = SimpleNamespace(
         mark_turn_status=AsyncMock(), set_status=AsyncMock()
     )
-    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2)
+    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, origin="user")
 
     assert await runtime._complete_turn(SimpleNamespace(id=1), turn, 9) is None
     assert fake.calls == []
     assert db.ops == ["commit"]
+
+
+async def test_team_triggered_turn_skips_memory_write() -> None:
+    """队友消息触发的自动回合：起始消息是队友消息摘要，不是用户的话，回合完成不写记忆。"""
+    fake = _FakeMemory()
+    db = _Db()
+    runtime = make_agent_runtime(db, user_id=3, workspace_id=2, llm=object(), memory=fake)
+    runtime.sessions = SimpleNamespace(mark_turn_status=AsyncMock(), set_status=AsyncMock())
+    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, origin="team")
+
+    assert await runtime._complete_turn(SimpleNamespace(id=1), turn, 9) is None
+    assert fake.calls == []
+    # 终态照常提交，会话回到 idle。
+    assert db.ops == ["commit"]
+    runtime.sessions.set_status.assert_awaited_once()
 
 
 async def test_injected_provider_survives_background_rebuild(

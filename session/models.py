@@ -59,6 +59,12 @@ class SessionRecord(Base):
         comment="本会话指定的模型供应商ID",
     )
     mode_slug: Mapped[str] = mapped_column(String(20), default="standard", comment="对话模式")
+    auto_turns_since_user: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        comment="自上次用户发言以来由队友消息自动触发的 lead 回合数,用户发言时清零",
+    )
     thinking_effort: Mapped[str] = mapped_column(String(20), default="fast", comment="思考强度")
     system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="系统提示词")
     extra: Mapped[dict[str, Any]] = mapped_column(
@@ -209,6 +215,7 @@ class SessionTurnRecord(Base):
             "AND completed_at IS NULL)",
             name="ck_session_turns_completion",
         ),
+        CheckConstraint("origin IN ('user', 'team')", name="ck_session_turns_origin"),
         # 孤儿回收只扫持有租约的行,部分索引让扫描不随历史轮次增长。
         Index(
             "ix_session_turns_lease_expires_at",
@@ -244,6 +251,12 @@ class SessionTurnRecord(Base):
         default="running",
         index=True,
         comment="轮次状态",
+    )
+    origin: Mapped[str] = mapped_column(
+        String(16),
+        default="user",
+        server_default="user",
+        comment="轮次来源: user 用户发言 / team 队友消息自动触发",
     )
     started_message_id: Mapped[int] = mapped_column(
         ForeignKey(

@@ -1,13 +1,14 @@
 """ReAct 循环黄金测试：固化主 Agent、子代理与队友循环的事件序列、落库序列、日志与返回值。
 
 主 Agent 驱动真实的 AgentRuntime._produce 与 _produce_resume（准入提交之后的后台执行体，含挂起、
-恢复与回合完成），子代理驱动真实的 SubAgentRunner.run，队友驱动真实的 SubAgentRunner.run_teammate。
+恢复与回合完成），子代理驱动真实的 SubAgentRunner.run，队友驱动真实的 SubAgentRunner.run_activation
+（一次激活内的若干工作周期）。
 只替换仓储与外围服务：会话、工具调用记录与子代理运行记录换成按发生顺序记账的仓储替身，
 SessionService、ToolService、ToolGateway、TeamService 与审核规则链都走真实代码，工具只用无副作用的
 echo 与 Weather。逐种情况记录：发给模型的请求（调用参数、系统指令、消息、工具名）、bus 事件
 （to_dict()）、按顺序记下的落库与状态变化（会话消息、工具调用记录的状态流转、会话与轮次状态、
-压缩快照、交互暂停点、子代理运行记录、队友历史写回）以及 commit / flush / rollback 的先后、
-日志（级别、正文、extra 与异常，不含 logger 名，耗时字段归一化）、返回值（子代理与队友的报告；
+压缩快照、交互暂停点、子代理运行记录、队友收件与周期收尾）以及 commit / flush / rollback 的先后、
+日志（级别、正文、extra 与异常，不含 logger 名，耗时字段归一化）、返回值（子代理的报告与队友激活的结局；
 主 Agent 的执行体没有返回值，循环结果体现在轮次完成消息、挂起提交与交互事件上），
 与 tests/fixtures/react_loop_golden.py 的字面量逐项比对（含字典键序），并用 SHA-256 再校验字面量本身。
 字面量由阶段 6a 重构前的代码实际产出生成；此后只允许改动 import 与本文件「驱动」一节，
@@ -20,7 +21,7 @@ import logging
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from enum import Enum
 from types import SimpleNamespace
@@ -49,13 +50,16 @@ from hooks import HookEvent, HookOutcome, HookRegistry
 from interaction.service import InteractionService
 from permission.service import PermissionService
 from plan.service import PlanService
+from harness.bootstrap import default_harness
 from runtime.agent import AgentRuntime
+from runtime.subagent import TeammateLaunch
+from runtime.team import TeamLeadInbox
 from session.repository import SessionRepository
 from skill.service import SkillService
 from task.service import TaskService
-from team.service import TeamService
+from team.service import CycleOutcome, TeamService
 from team.subagent_run_repository import SubAgentRunRepository
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.harness_factory import NullTeamMailbox, make_agent_runtime, make_subagent_runner
 from tests.fixtures.react_loop_golden import EXPECTED, EXPECTED_SHA256
 from tools.models import ToolCallRecord
 from tools.repository import ToolCatalogRepository, ToolRepository
@@ -76,7 +80,9 @@ _CWD = "/srv/loop"
 _TODAY = date(2026, 5, 6)
 _USER_CONTENT = "查一下北京天气，再把结果回显一遍"
 _SUB_PROMPT = "查北京天气并汇报"
-_INSTANCE_ID = "inst-golden"
+_ACTIVATION_ID = UUID("00000000-0000-4000-8000-0000000b0004")
+_ACTIVATION_OWNER = "owner-activation-golden"
+_SHUTDOWN_REQUEST_ID = UUID("00000000-0000-4000-8000-0000000b0005")
 _ADDITIONAL = "审批已通过，可以继续。"
 
 # 固定与 .env 无关的配置；主 Agent 的轮次上限按情况另行设置。
@@ -99,6 +105,16 @@ class Reply:
     calls: tuple[ToolCall, ...] = ()
     thinking: str = ""
     stop_reason: str | None = "end_turn"
+
+
+@dataclass(frozen=True)
+class Mail:
+    """一条未读的团队消息：发送方、正文、类型与关停握手的请求 ID。"""
+
+    sender: str
+    content: str
+    message_type: str = "message"
+    request_id: UUID | None = None
 
 
 def _echo(call_id: str, text: str) -> ToolCall:
@@ -144,6 +160,7 @@ class MainCase:
     turbo_tools 是极速模式放行的工具（现状为空，这里放开 echo，才能观察到最后一轮收起工具）。
     resume 非空时走人工交互恢复：approve / deny 恢复工具审批，answer / cancel 恢复提问。
     bound 为 False 时运行时不绑定执行租约；compaction_threshold 非空时按该阈值触发压缩。
+    lead_mail 非空时装配真实的 lead 收件箱（第一次排空取到这些消息）并记录回合完成后的唤醒 lead。
     """
 
     replies: tuple[Reply, ...]
@@ -156,6 +173,7 @@ class MainCase:
     resume: str | None = None
     bound: bool = True
     compaction_threshold: int | None = None
+    lead_mail: tuple[Mail, ...] = ()
 
 
 _TOOL_ROUND = "tool_use"
@@ -242,6 +260,14 @@ MAIN_CASES: dict[str, MainCase] = {
         replies=(
             Reply(calls=(_echo("e1", "压缩前"),), stop_reason=_TOOL_ROUND),
             Reply(text="压缩后回答。"),
+        ),
+    ),
+    # 每轮开始前排空 lead 收件箱：第一轮注入队友的空闲通知，第二轮为空；回合提交后唤醒 lead。
+    "lead_inbox_injected": MainCase(
+        lead_mail=(Mail("writer", "北京晴，周报已起草。", "idle_notification"),),
+        replies=(
+            Reply(calls=(_echo("e1", "收到"),), stop_reason=_TOOL_ROUND),
+            Reply(text="队友已完成：北京晴。"),
         ),
     ),
 }
@@ -341,8 +367,11 @@ class SubCase:
     """子代理的一种情况。
 
     kind 为 run 时驱动内置档位的一次性子代理，为 delegate 时驱动被委派的自建 Agent，
-    为 teammate 时驱动队友单次推进。replies 用完后模型替身抛异常，用于观察失败收尾。
-    history 是队友已落库的历史（None 表示首次唤醒），inbox 是未读消息，claimable 表示有一条可认领任务。
+    为 teammate 时驱动队友的一次激活。replies 用完后模型替身抛异常，用于观察失败收尾。
+    history 是队友已落库的历史（None 表示首次激活），inbox 是激活开始时 lead 发来的未读消息，
+    later_mail 是之后每次排空收件箱依次取到的批次，claimable 表示有一条可认领任务。
+    outcomes 是每个工作周期收尾依次得到的去向；statuses 是每轮工具执行后依次读到的成员状态，
+    用完后为 working。
     """
 
     kind: str
@@ -352,6 +381,9 @@ class SubCase:
     history: tuple[dict[str, Any], ...] | None = None
     inbox: tuple[str, ...] = ()
     claimable: bool = False
+    later_mail: tuple[tuple[Mail, ...], ...] = ()
+    outcomes: tuple[CycleOutcome, ...] = (CycleOutcome.IDLE,)
+    statuses: tuple[str, ...] = ()
 
 
 _WRITE = ToolCall(
@@ -425,6 +457,39 @@ SUB_CASES: dict[str, SubCase] = {
         ),
     ),
     "teammate_model_error": SubCase(kind="teammate", history=_TEAMMATE_HISTORY, replies=()),
+    # 第一个周期的第二轮收到别的队友的消息；收尾时仍有未读，同一激活接着跑第二个周期后转空闲。
+    "teammate_continue_then_idle": SubCase(
+        kind="teammate",
+        inbox=("先查北京",),
+        later_mail=((Mail("reviewer", "顺便查上海"),), (Mail("reviewer", "补一句穿衣建议"),)),
+        outcomes=(CycleOutcome.CONTINUE, CycleOutcome.IDLE),
+        replies=(
+            Reply(calls=(_weather("w1", "北京"),), stop_reason=_TOOL_ROUND),
+            Reply(text="北京晴朗，上海稍后。"),
+            Reply(text="天冷多穿一件。"),
+        ),
+    ),
+    # 第二轮收到关停请求；工具执行后成员状态已是 shutdown（关停回应经团队邮箱另行提交），
+    # 本周期不再调模型，收尾得到 shutdown。
+    "teammate_shutdown": SubCase(
+        kind="teammate",
+        history=_TEAMMATE_HISTORY,
+        later_mail=((Mail("lead", "周报已够用", "shutdown_request", _SHUTDOWN_REQUEST_ID),),),
+        statuses=("working", "shutdown"),
+        outcomes=(CycleOutcome.SHUTDOWN,),
+        replies=(
+            Reply(calls=(_echo("e1", "收尾"),), stop_reason=_TOOL_ROUND),
+            Reply(calls=(_echo("e2", "同意关停"),), stop_reason=_TOOL_ROUND),
+        ),
+    ),
+    # 每个周期收尾都还有未读：一次激活跑满周期数上限后交给下一次认领。
+    "teammate_handover": SubCase(
+        kind="teammate",
+        inbox=("先查北京",),
+        later_mail=tuple((Mail("reviewer", f"再看第 {index} 条"),) for index in range(2, 6)),
+        outcomes=(CycleOutcome.CONTINUE,) * 5,
+        replies=tuple(Reply(text=f"第 {index} 个周期完成。") for index in range(1, 6)),
+    ),
 }
 
 _TEAM_TASK = SimpleNamespace(id=21, subject="查天气", description="查北京天气")
@@ -702,7 +767,9 @@ class _Fakes:
         self.permissions: dict[str, str] = {}
         self.continuations = 0
         self.member: SimpleNamespace | None = None
-        self.inbox: tuple[str, ...] = ()
+        self.mail_batches: list[tuple[Mail, ...]] = []
+        self.outcomes: list[CycleOutcome] = []
+        self.statuses: list[str] = []
         self.claimable = False
         self.resume: Resume | None = None
 
@@ -996,23 +1063,74 @@ class _Fakes:
         )
         return SimpleNamespace(id=suspension_id, status="cancelled"), [self._resume_request()]
 
-    # ---- 团队成员、收件箱与任务认领 ----
-
-    async def list_members(self, session_id: int) -> list[Any]:
-        self.world.record("team.list_members", session_id=session_id)
-        return []
+    # ---- 团队成员、收件箱、周期收尾与任务认领 ----
 
     async def get_member(self, session_id: int, name: str) -> SimpleNamespace | None:
         self.world.record("team.get_member", name=name)
         return self.member
 
-    async def read_inbox(self, session_id: int, recipient: str, *args: Any) -> list[Any]:
-        self.world.record("team.read_inbox", recipient=recipient)
-        return [SimpleNamespace(sender="lead", content=text) for text in self.inbox]
+    async def claim_inbox(self, session_id: int, recipient: str) -> list[Any]:
+        """取出未读即标已读：每次依次返回下一批，取完后为空。"""
+        self.world.record("team.claim_inbox", recipient=recipient)
+        batch: tuple[Mail, ...] = ()
+        if self.mail_batches:
+            batch = self.mail_batches.pop(0)
+        return [
+            SimpleNamespace(
+                sender=mail.sender,
+                message_type=mail.message_type,
+                content=mail.content,
+                request_id=mail.request_id,
+            )
+            for mail in batch
+        ]
 
-    async def peek_inbox(self, session_id: int, recipient: str, *args: Any) -> list[Any]:
-        self.world.record("team.peek_inbox", recipient=recipient)
-        return []
+    async def member_status(self, session_id: int, name: str) -> str:
+        self.world.record("team.member_status", name=name)
+        if self.statuses:
+            return self.statuses.pop(0)
+        return "working"
+
+    async def finish_cycle(
+        self,
+        session_id: int,
+        name: str,
+        activation_id: UUID,
+        owner: str,
+        *,
+        history: str,
+        heard_from_lead: bool,
+        report: str,
+    ) -> CycleOutcome:
+        """工作周期收尾：记下写回的历史与答复，历史写回成员供下个周期读取，按情况给出去向。"""
+        self.world.record(
+            "team.finish_cycle",
+            name=name,
+            activation_id=activation_id,
+            owner=owner,
+            history=json.loads(history),
+            heard_from_lead=heard_from_lead,
+            report=report,
+        )
+        assert self.member is not None
+        self.member.history = history
+        return self.outcomes.pop(0)
+
+    async def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
+        self.world.record(
+            "team.end_activation_for_handover", activation_id=activation_id, owner=owner
+        )
+
+    async def fail_activation(
+        self, session_id: int, name: str, activation_id: UUID, owner: str, error: str
+    ) -> None:
+        self.world.record(
+            "team.fail_activation",
+            name=name,
+            activation_id=activation_id,
+            owner=owner,
+            error=error,
+        )
 
     async def list_claimable_tasks(self, session_id: int) -> list[Any]:
         self.world.record("team.list_claimable_tasks", session_id=session_id)
@@ -1024,16 +1142,6 @@ class _Fakes:
     async def claim_task(self, session_id: int, task_id: int, owner: str) -> tuple[bool, str]:
         self.world.record("team.claim_task", task_id=task_id, owner=owner)
         return True, ""
-
-    async def save_member_history(
-        self, session_id: int, name: str, history: str | None
-    ) -> SimpleNamespace:
-        self.world.record("team.save_member_history", name=name, history=json.loads(history or ""))
-        return SimpleNamespace()
-
-    async def update_member_runtime(self, session_id: int, name: str, **kwargs: Any) -> Any:
-        self.world.record("team.update_member_runtime", name=name, **kwargs)
-        return SimpleNamespace()
 
     # ---- 外围读取与 Stop hook ----
 
@@ -1058,6 +1166,17 @@ class _Fakes:
             return None
         self.continuations -= 1
         return HookOutcome(continuation="[系统检查] 请补充穿衣建议")
+
+
+class _RecordingTeamMailbox(NullTeamMailbox):
+    """团队邮箱替身：写入类调用不会发生，唤醒 lead 记入 journal 以固化它与提交的先后。"""
+
+    def __init__(self, world: _World) -> None:
+        super().__init__()
+        self._world = world
+
+    async def wake_lead(self, session_id: int) -> None:
+        self._world.record("team.wake_lead", session_id=session_id)
 
 
 class _FixedDate(date):
@@ -1096,6 +1215,7 @@ def _main_world(case: MainCase) -> _World:
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         status=status,
+        origin="user",
         started_message_id=_STARTED_MESSAGE_ID,
         completed_message_id=None,
         lease_owner=_OWNER,
@@ -1175,7 +1295,6 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     registry = HookRegistry()
     registry.register(HookEvent.STOP, fakes.stop_hook)
     monkeypatch.setattr(hooks_module, "_registry", registry)
-    monkeypatch.setattr("runtime.subagent.new_team_task_instance_id", lambda: _INSTANCE_ID)
 
     session_methods = {
         "get": fakes.session_get,
@@ -1216,14 +1335,14 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     ):
         monkeypatch.setattr(InteractionService, name, getattr(fakes, name))
     for name in (
-        "list_members",
         "get_member",
-        "read_inbox",
-        "peek_inbox",
+        "claim_inbox",
+        "member_status",
         "list_claimable_tasks",
         "claim_task",
-        "save_member_history",
-        "update_member_runtime",
+        "finish_cycle",
+        "end_activation_for_handover",
+        "fail_activation",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     monkeypatch.setattr(SkillService, "get_catalog", fakes.get_catalog)
@@ -1235,10 +1354,20 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
 
 
 def _main_runtime(case: MainCase, world: _World) -> AgentRuntime:
+    harness = None
+    if case.lead_mail:
+        # 真实的 lead 收件箱经打桩的 TeamService.claim_inbox 取信并渲染；唤醒 lead 只记录。
+        harness = replace(
+            default_harness(),
+            scoped_tools=(),
+            team_mailbox=lambda _harness: _RecordingTeamMailbox(world),
+            lead_inbox=TeamLeadInbox,
+        )
     runtime = make_agent_runtime(
         _FakeDb(world),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
+        harness=harness,
         llm=_FakeLLM(world, "agent", "claude-loop", case.replies),  # type: ignore[arg-type]
         memory=_FakeMemory(world, _RECALL if case.recall else None),  # type: ignore[arg-type]
     )
@@ -1260,6 +1389,7 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     fakes.continuations = case.stop_continuations
     if case.resume is not None:
         fakes.resume = _RESUMES[case.resume]
+    fakes.mail_batches = [case.lead_mail]
     _install(monkeypatch, fakes, {"max_tool_iterations": case.max_tool_iterations})
     monkeypatch.setattr("runtime.turn_config.TURBO_ALLOWED_TOOLS", case.turbo_tools)
     runtime = _main_runtime(case, world)
@@ -1280,7 +1410,9 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     fakes = _Fakes(world)
     fakes.permissions = dict(case.permissions)
     fakes.member = _member(case)
-    fakes.inbox = case.inbox
+    fakes.mail_batches = [tuple(Mail("lead", text) for text in case.inbox), *case.later_mail]
+    fakes.outcomes = list(case.outcomes)
+    fakes.statuses = list(case.statuses)
     fakes.claimable = case.claimable
     _install(monkeypatch, fakes, {})
     runner = make_subagent_runner(
@@ -1301,7 +1433,10 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     with _capture_logs() as logs:
         try:
             if case.kind == "teammate":
-                result = await runner.run_teammate(_SESSION_ID, "writer", spec, **scope)
+                launch = TeammateLaunch(spec=spec, scoped=None, **scope)
+                result = await runner.run_activation(
+                    _SESSION_ID, "writer", _ACTIVATION_ID, _ACTIVATION_OWNER, launch
+                )
             else:
                 result = await runner.run(_SESSION_ID, _SUB_PROMPT, spec, **scope)
         except Exception as exc:  # noqa: BLE001  异常本身也是观测项

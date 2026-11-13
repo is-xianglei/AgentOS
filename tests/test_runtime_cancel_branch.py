@@ -60,7 +60,7 @@ async def test_agent_cancel_defers_terminal_state_when_bound(
     runtime.bus = NullStreamBus()
     runtime.lease_owner = owner
     runtime.configuration = TurnConfiguration.for_lead(
-        runtime.db, tools=platform_tools(), subagents=None
+        runtime.db, tools=platform_tools(), subagents=None, team=None
     )
     marked: list[str] = []
     monkeypatch.setattr(runtime, "_resolve_scope", _noop)

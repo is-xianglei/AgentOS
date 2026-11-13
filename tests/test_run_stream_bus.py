@@ -35,7 +35,7 @@ class _Counter:
 
 
 class _Offsets:
-    """替身 TurnOffsets:每次预留 4 个;lose_after 次后抛 LeaseLostError。"""
+    """替身 RunOffsets:每次预留 4 个;lose_after 次后抛 LeaseLostError。"""
 
     def __init__(self, counter: _Counter, *, lose_after: int | None = None) -> None:
         self._counter = counter
@@ -155,7 +155,7 @@ async def test_subscription_resends_snapshot_after_maxlen_trim(
         return TurnExecutionState(turn_id, _SID, "completed", not finished, counter.last)
 
     monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: store)
-    monkeypatch.setattr(turn_follow, "_execution", _execution)
+    monkeypatch.setattr(turn_follow, "_turn_execution", _execution)
     monkeypatch.setattr(turn_follow, "STREAM_BLOCK_MS", 200)
     await bus.emit(RunEvent.run_started(str(turn_id), _SID))
     await bus.emit(StreamEvent.turn_start(_LEAD, _SID))

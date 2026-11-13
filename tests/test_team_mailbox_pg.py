@@ -1,0 +1,719 @@
+"""Team 邮箱机制的真实 PostgreSQL 集成测试（团队服务的并发契约）。
+
+- 投递唤醒空闲成员，认领为每个待认领成员建一次执行中的激活，执行中的成员不会被重复认领；
+- 周期收尾：有未读则继续，没有则原子转空闲并给 lead 发空闲通知；租约不属于自己时什么都不写；
+- 投递与转空闲持同一把成员行锁，转空闲之后到达的消息会把成员改回 working，不会错过唤醒；
+- 收件的已读标记随事务提交，回滚则重回未读（至少一次）；
+- 自主周期用尽后只被 lead 唤醒；关停握手持久化，已关停成员拒收消息，重新派生可复活；
+- 激活租约：持有者收尾记 interrupted，过期租约可被回收；会话的自动回合准入条件与计数。
+
+语义类用例包在外层事务里结束回滚；并发用例需要两个真实连接，数据提交后在结束时物理删除。
+"""
+
+import asyncio
+import uuid
+from contextlib import asynccontextmanager
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import delete, func, update
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
+
+import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
+from core.config import settings
+from core.errors import AgentException, LeaseLostError
+from memory.recall.repository import MemoryRecallRepository
+from session.models import SessionRecord, SessionTurnRecord
+from session.service import SessionService
+from team.models import TeamActivationRecord, TeamMemberRecord, TeamRequestRecord
+from team.service import TEAMMATE_MAX_AUTONOMOUS_CYCLES, CycleOutcome, TeamService
+from user.models import UserRecord
+from workspace.models import WorkspaceRecord
+
+pytestmark = pytest.mark.anyio
+
+_LEASE = 60.0
+
+
+class _Shared:
+    """各会话以 create_savepoint 共享同一连接，commit 只释放 SAVEPOINT；锁保证同一连接上不并发执行语句。"""
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+        self.lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def session(self):
+        async with self.lock:
+            db = AsyncSession(
+                bind=self.conn,
+                expire_on_commit=False,
+                join_transaction_mode="create_savepoint",
+            )
+            try:
+                yield db
+            finally:
+                await db.close()
+
+
+async def _seed(db: AsyncSession, *, status: str = "idle") -> int:
+    suffix = uuid.uuid4().hex[:12]
+    user = UserRecord(email=f"team-{suffix}@test.local", username=f"team-{suffix}", password="x")
+    workspace = WorkspaceRecord(
+        name=f"team-{suffix}", slug=f"team-{suffix}", display_name="团队邮箱测试"
+    )
+    db.add_all([user, workspace])
+    await db.flush()
+    session = SessionRecord(title="团队", status=status, user_id=user.id, workspace_id=workspace.id)
+    db.add(session)
+    await db.flush()
+    return session.id
+
+
+@pytest.fixture
+async def pg():
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    try:
+        conn = await engine.connect()
+    except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过
+        await engine.dispose()
+        pytest.skip(f"PostgreSQL 不可达(AGENTOS_DATABASE_URL): {type(exc).__name__}")
+    transaction = await conn.begin()
+    shared = _Shared(conn)
+    async with shared.session() as db:
+        session_id = await _seed(db)
+        await db.commit()
+    try:
+        yield shared, session_id
+    finally:
+        await transaction.rollback()
+        await conn.close()
+        await engine.dispose()
+
+
+async def _team(shared: _Shared, action, *, commit: bool = True):
+    async with shared.session() as db:
+        result = await action(TeamService(db))
+        if commit:
+            await db.commit()
+        return result
+
+
+async def _spawn(shared: _Shared, session_id: int, name: str) -> None:
+    await _team(
+        shared,
+        lambda team: team.spawn_member(
+            session_id,
+            name=name,
+            role="写手",
+            prompt=f"{name} 的初始任务",
+            agent_type="general-purpose",
+            creator_type="agent",
+            creator_id="lead",
+        ),
+    )
+
+
+async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberRecord:
+    async with shared.session() as db:
+        member = await TeamService(db).repo.lock_member(session_id, name)
+        assert member is not None
+        return member
+
+
+async def _claim(shared: _Shared, session_id: int, owner: str = "owner-a"):
+    owners = iter([owner, f"{owner}-2", f"{owner}-3"])
+    return await _team(
+        shared, lambda team: team.claim_members(session_id, lambda: next(owners), _LEASE)
+    )
+
+
+async def _set_idle(shared: _Shared, session_id: int, name: str) -> None:
+    async with shared.session() as db:
+        await db.execute(
+            update(TeamMemberRecord)
+            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == name)
+            .values(status="idle")
+        )
+        await db.commit()
+
+
+async def _send(
+    shared: _Shared,
+    session_id: int,
+    sender: str,
+    recipient: str,
+    content: str,
+    *,
+    message_type: str = "message",
+    request_id: uuid.UUID | None = None,
+    approve: bool | None = None,
+):
+    return await _team(
+        shared,
+        lambda team: team.send(
+            session_id,
+            sender=sender,
+            recipient=recipient,
+            content=content,
+            message_type=message_type,
+            request_id=request_id,
+            approve=approve,
+        ),
+    )
+
+
+async def _finish(shared: _Shared, session_id: int, name: str, activation_id, owner: str, **kw):
+    return await _team(
+        shared,
+        lambda team: team.finish_cycle(
+            session_id,
+            name,
+            activation_id,
+            owner,
+            history="[]",
+            heard_from_lead=kw.get("heard_from_lead", False),
+            report=kw.get("report", "做完了"),
+        ),
+    )
+
+
+async def _lead_inbox(shared: _Shared, session_id: int) -> list[tuple[str, str, str]]:
+    mails = await _team(shared, lambda team: team.claim_inbox(session_id, "lead"))
+    return [(mail.sender, mail.message_type, mail.content) for mail in mails]
+
+
+async def _activation(shared: _Shared, activation_id) -> TeamActivationRecord:
+    async with shared.session() as db:
+        found = await TeamService(db).repo.get_activation(activation_id)
+        assert found is not None
+        return found
+
+
+# ---------- 派生、投递与认领 ----------
+
+
+async def test_spawn_then_claim_once_and_running_member_is_not_reclaimed(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+
+    claims = await _claim(shared, session_id)
+    again = await _claim(shared, session_id, owner="owner-b")
+
+    assert [(c.member_name, c.agent_type, c.owner) for c in claims] == [
+        ("writer", "general-purpose", "owner-a")
+    ]
+    assert again == []
+    member = await _member(shared, session_id, "writer")
+    assert (member.status, member.activation_id) == ("working", claims[0].activation_id)
+    activation = await _activation(shared, claims[0].activation_id)
+    assert (activation.status, activation.lease_owner) == ("running", "owner-a")
+
+
+async def test_spawning_a_working_member_again_is_rejected(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    with pytest.raises(AgentException, match="正在工作"):
+        await _spawn(shared, session_id, "writer")
+
+
+async def test_message_wakes_idle_member_and_claim_starts_new_activation(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    await _set_idle(shared, session_id, "writer")
+
+    delivery = await _send(shared, session_id, "lead", "writer", "再写一段")
+    claims = await _claim(shared, session_id)
+
+    assert (delivery.wake_members, delivery.wake_lead) == (True, False)
+    assert [c.member_name for c in claims] == ["writer"]
+    assert (await _member(shared, session_id, "writer")).status == "working"
+
+
+async def test_broadcast_skips_sender_and_shutdown_members(pg) -> None:
+    shared, session_id = pg
+    for name in ("a", "b", "c"):
+        await _spawn(shared, session_id, name)
+    async with shared.session() as db:
+        await db.execute(
+            update(TeamMemberRecord)
+            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "c")
+            .values(status="shutdown")
+        )
+        await db.commit()
+
+    delivery = await _send(shared, session_id, "a", "*", "大家注意")
+
+    assert [(m.recipient, m.message_type) for m in delivery.messages] == [("b", "broadcast")]
+
+
+async def test_invalid_sends_are_rejected(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    with pytest.raises(AgentException, match="不能给自己发消息"):
+        await _send(shared, session_id, "writer", "writer", "自言自语")
+    with pytest.raises(AgentException, match="接收方不存在"):
+        await _send(shared, session_id, "lead", "ghost", "在吗")
+    with pytest.raises(AgentException, match="发送方不存在"):
+        await _send(shared, session_id, "ghost", "lead", "在吗")
+    with pytest.raises(AgentException, match="广播只支持普通消息"):
+        await _send(shared, session_id, "lead", "*", "关停", message_type="shutdown_request")
+    with pytest.raises(AgentException, match="只有 lead"):
+        await _send(shared, session_id, "writer", "lead", "关停", message_type="shutdown_request")
+
+
+# ---------- 周期收尾与收件 ----------
+
+
+async def test_finish_cycle_continues_while_unread_then_goes_idle_and_notifies_lead(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
+    await _send(shared, session_id, "lead", "writer", "补充一点")
+
+    first = await _finish(shared, session_id, "writer", claim.activation_id, claim.owner)
+    await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
+    second = await _finish(
+        shared, session_id, "writer", claim.activation_id, claim.owner, report="写好了"
+    )
+
+    assert (first, second) == (CycleOutcome.CONTINUE, CycleOutcome.IDLE)
+    member = await _member(shared, session_id, "writer")
+    assert (member.status, member.history) == ("idle", "[]")
+    assert (await _activation(shared, claim.activation_id)).status == "completed"
+    assert await _lead_inbox(shared, session_id) == [("writer", "idle_notification", "写好了")]
+
+
+async def test_finish_cycle_with_lost_lease_writes_nothing(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
+
+    with pytest.raises(LeaseLostError):
+        await _finish(shared, session_id, "writer", claim.activation_id, "someone-else")
+
+    member = await _member(shared, session_id, "writer")
+    assert (member.status, member.history) == ("working", None)
+    assert await _lead_inbox(shared, session_id) == []
+
+
+async def test_claimed_mail_returns_to_unread_after_rollback(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    await _send(shared, session_id, "lead", "writer", "第一条")
+
+    rolled_back = await _team(
+        shared, lambda team: team.claim_inbox(session_id, "writer"), commit=False
+    )
+    redelivered = await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
+    drained = await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
+
+    assert [m.content for m in rolled_back] == ["第一条"]
+    assert [m.content for m in redelivered] == ["第一条"]
+    assert drained == []
+
+
+async def test_exhausted_autonomy_is_woken_only_by_lead(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "a")
+    await _spawn(shared, session_id, "b")
+    async with shared.session() as db:
+        await db.execute(
+            update(TeamMemberRecord)
+            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "b")
+            .values(status="idle", autonomous_cycles=TEAMMATE_MAX_AUTONOMOUS_CYCLES)
+        )
+        await db.commit()
+
+    await _send(shared, session_id, "a", "b", "再聊聊")
+    after_peer = (await _member(shared, session_id, "b")).status
+    await _send(shared, session_id, "lead", "b", "继续干活")
+    after_lead = (await _member(shared, session_id, "b")).status
+
+    assert (after_peer, after_lead) == ("idle", "working")
+
+
+async def test_cycle_reaching_autonomy_limit_goes_idle_with_notice(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "b")
+    (claim,) = await _claim(shared, session_id)
+    async with shared.session() as db:
+        await db.execute(
+            update(TeamMemberRecord)
+            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "b")
+            .values(autonomous_cycles=TEAMMATE_MAX_AUTONOMOUS_CYCLES - 1)
+        )
+        await db.commit()
+    await _spawn(shared, session_id, "a")
+    await _send(shared, session_id, "a", "b", "还有一个问题")
+
+    outcome = await _finish(shared, session_id, "b", claim.activation_id, claim.owner)
+
+    assert outcome is CycleOutcome.IDLE
+    ((sender, kind, content),) = await _lead_inbox(shared, session_id)
+    assert (sender, kind) == ("b", "idle_notification")
+    assert "等待 lead 指示" in content
+
+
+# ---------- 关停握手 ----------
+
+
+async def test_shutdown_handshake_is_persisted_and_blocks_further_messages(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    request = await _send(
+        shared, session_id, "lead", "writer", "收尾吧", message_type="shutdown_request"
+    )
+    (asked,) = request.messages
+    request_id = asked.request_id
+
+    with pytest.raises(AgentException, match="必须提供 request_id"):
+        await _send(shared, session_id, "writer", "lead", "好", message_type="shutdown_response")
+    response = await _send(
+        shared,
+        session_id,
+        "writer",
+        "lead",
+        "已收尾",
+        message_type="shutdown_response",
+        request_id=request_id,
+        approve=True,
+    )
+
+    assert request_id is not None
+    assert response.wake_lead is True
+    async with shared.session() as db:
+        record = await db.get(TeamRequestRecord, request_id)
+        assert (record.status, record.response) == ("approved", "已收尾")
+    assert (await _member(shared, session_id, "writer")).status == "shutdown"
+    assert await _lead_inbox(shared, session_id) == [
+        ("writer", "shutdown_response", "同意关停：已收尾")
+    ]
+    with pytest.raises(AgentException, match="已关停"):
+        await _send(shared, session_id, "lead", "writer", "还在吗")
+    with pytest.raises(AgentException, match="已回应过"):
+        await _send(
+            shared,
+            session_id,
+            "writer",
+            "lead",
+            "再回一次",
+            message_type="shutdown_response",
+            request_id=request_id,
+            approve=False,
+        )
+
+
+async def test_rejected_shutdown_keeps_member_and_respawn_revives_shutdown_member(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    first = await _send(shared, session_id, "lead", "writer", "停", message_type="shutdown_request")
+    await _send(
+        shared,
+        session_id,
+        "writer",
+        "lead",
+        "还没写完",
+        message_type="shutdown_response",
+        request_id=first.messages[0].request_id,
+        approve=False,
+    )
+    rejected_status = (await _member(shared, session_id, "writer")).status
+    async with shared.session() as db:
+        await db.execute(
+            update(TeamMemberRecord)
+            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "writer")
+            .values(status="shutdown", history='[{"role": "user", "content": "旧历史"}]')
+        )
+        await db.commit()
+
+    await _spawn(shared, session_id, "writer")
+
+    member = await _member(shared, session_id, "writer")
+    assert rejected_status == "working"
+    assert (member.status, member.history) == ("working", '[{"role": "user", "content": "旧历史"}]')
+    mails = await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
+    assert [(m.sender, m.message_type) for m in mails][-1] == ("lead", "message")
+    assert mails[-1].content == "writer 的初始任务"
+
+
+# ---------- 激活租约与回收 ----------
+
+
+async def test_holder_finish_marks_running_activation_interrupted(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
+
+    termination = await _team(
+        shared,
+        lambda team: team.finish_activation_execution(claim.activation_id, claim.owner),
+    )
+    await _team(
+        shared, lambda team: team.release_activation_lease(claim.activation_id, claim.owner)
+    )
+    reclaimed = await _claim(shared, session_id, owner="owner-b")
+
+    assert (termination.status, termination.offset) == ("interrupted", 1)
+    # 被中断的成员保持 working，下一次认领接着干。
+    assert [c.owner for c in reclaimed] == ["owner-b"]
+
+
+async def test_expired_activation_is_reaped_and_member_reclaimed(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
+    async with shared.session() as db:
+        await db.execute(
+            update(TeamActivationRecord)
+            .where(TeamActivationRecord.id == claim.activation_id)
+            .values(lease_expires_at=func.clock_timestamp() - timedelta(seconds=5))
+        )
+        await db.commit()
+
+    reapable = await _team(
+        shared,
+        lambda team: team.list_reapable_activation_ids(include_unleased_running=False),
+        commit=False,
+    )
+    termination = await _team(
+        shared,
+        lambda team: team.reap_activation(claim.activation_id, include_unleased_running=False),
+    )
+    reclaimed = await _claim(shared, session_id, owner="owner-b")
+
+    assert claim.activation_id in reapable
+    assert termination is not None and termination.status == "interrupted"
+    assert (await _activation(shared, claim.activation_id)).lease_owner is None
+    assert [c.member_name for c in reclaimed] == ["writer"]
+    # 已被续约或认领的激活不再回收。
+    again = await _team(
+        shared,
+        lambda team: team.reap_activation(
+            reclaimed[0].activation_id, include_unleased_running=False
+        ),
+    )
+    assert again is None
+
+
+async def test_failed_activation_turns_member_idle_and_notifies_lead(pg) -> None:
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
+
+    await _team(
+        shared,
+        lambda team: team.fail_activation(
+            session_id, "writer", claim.activation_id, claim.owner, "模型服务不可用"
+        ),
+    )
+
+    activation = await _activation(shared, claim.activation_id)
+    assert (activation.status, activation.error_message) == ("failed", "模型服务不可用")
+    assert (await _member(shared, session_id, "writer")).status == "idle"
+    assert await _lead_inbox(shared, session_id) == [
+        ("writer", "idle_notification", "[运行失败] 模型服务不可用")
+    ]
+
+
+# ---------- lead 自动回合的会话准入 ----------
+
+
+async def test_team_turn_admission_counts_and_user_message_resets(pg) -> None:
+    shared, session_id = pg
+
+    async def admit() -> uuid.UUID | None:
+        async with shared.session() as db:
+            service = SessionService(db)
+            session = await service.lock_for_team_turn(session_id, max_auto_turns=1)
+            if session is None:
+                return None
+            turn = await service.start_team_turn(session, "<team-inbox>…</team-inbox>")
+            await db.commit()
+            return turn.id
+
+    first = await admit()
+    busy = await admit()
+    async with shared.session() as db:
+        await SessionService(db).set_status(
+            await SessionService(db).get_required(session_id), "idle"
+        )
+        await db.commit()
+    limited = await admit()
+    async with shared.session() as db:
+        session = await SessionService(db).prepare_for_message(
+            session_id, "用户又说话了", *(await _owner(db, session_id))
+        )
+        counter = session.auto_turns_since_user
+        await db.commit()
+
+    assert first is not None
+    assert (busy, limited, counter) == (None, None, 0)
+    async with shared.session() as db:
+        turn = await db.get(SessionTurnRecord, first)
+        assert (turn.origin, turn.status) == ("team", "running")
+        assert await SessionService(db).latest_turn_id(session_id) == first
+
+
+async def test_recall_ignores_team_turn_starting_message(pg) -> None:
+    """记忆选择器只看用户原话：自动回合的起始消息是队友消息摘要，不算用户请求。"""
+    shared, session_id = pg
+    async with shared.session() as db:
+        service = SessionService(db)
+        session = await service.get_required(session_id)
+        user_turn, _ = await service.start_turn(
+            session, session.user_id, session.workspace_id, "帮我写一份周报"
+        )
+        session.status = "idle"
+        team_turn = await service.start_team_turn(session, "<team-inbox>写手已完成</team-inbox>")
+        await db.commit()
+        owner = (session.user_id, session.workspace_id)
+    async with shared.session() as db:
+        team_started = (await db.get(SessionTurnRecord, team_turn.id)).started_message_id
+        texts = await MemoryRecallRepository(db).list_recent_user_texts(
+            owner[1], owner[0], session_id, team_started, limit=3
+        )
+
+    assert user_turn.origin == "user"
+    assert texts == ["帮我写一份周报"]
+
+
+async def _owner(db: AsyncSession, session_id: int) -> tuple[int, int]:
+    session = await db.get(SessionRecord, session_id)
+    assert session is not None
+    return session.user_id, session.workspace_id
+
+
+async def test_team_turn_admission_skips_turbo_sessions(pg) -> None:
+    shared, session_id = pg
+    async with shared.session() as db:
+        await db.execute(
+            update(SessionRecord).where(SessionRecord.id == session_id).values(mode_slug="turbo")
+        )
+        await db.commit()
+    async with shared.session() as db:
+        assert await SessionService(db).lock_for_team_turn(session_id, max_auto_turns=5) is None
+
+
+# ---------- 并发：投递与转空闲互斥（两个真实连接） ----------
+
+
+@pytest.fixture
+async def committed():
+    """两个真实连接并发；数据真实提交，结束时删除会话（级联删团队数据）与用户、工作区。"""
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            session_id = await _seed(db)
+            owner = await _owner(db, session_id)
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过
+        await engine.dispose()
+        pytest.skip(f"PostgreSQL 不可达(AGENTOS_DATABASE_URL): {type(exc).__name__}")
+    try:
+        yield engine, session_id
+    finally:
+        async with AsyncSession(engine) as db:
+            await db.execute(delete(SessionRecord).where(SessionRecord.id == session_id))
+            await db.execute(delete(UserRecord).where(UserRecord.id == owner[0]))
+            await db.execute(delete(WorkspaceRecord).where(WorkspaceRecord.id == owner[1]))
+            await db.commit()
+        await engine.dispose()
+
+
+async def _prepare_running_member(engine, session_id: int):
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        team = TeamService(db)
+        await team.spawn_member(
+            session_id,
+            name="writer",
+            role="写手",
+            prompt="写",
+            agent_type="general-purpose",
+            creator_type="agent",
+            creator_id="lead",
+        )
+        (claim,) = await team.claim_members(session_id, lambda: "owner-a", _LEASE)
+        await db.commit()
+    return claim
+
+
+async def _deliver(engine, session_id: int, started: asyncio.Event) -> None:
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        started.set()
+        await TeamService(db).send(
+            session_id,
+            sender="lead",
+            recipient="writer",
+            content="又来一条",
+            message_type="message",
+        )
+        await db.commit()
+
+
+async def test_delivery_after_idle_transition_wakes_member_again(committed) -> None:
+    engine, session_id = committed
+    claim = await _prepare_running_member(engine, session_id)
+
+    async with AsyncSession(engine, expire_on_commit=False) as idle_db:
+        outcome = await TeamService(idle_db).finish_cycle(
+            session_id,
+            "writer",
+            claim.activation_id,
+            claim.owner,
+            history="[]",
+            heard_from_lead=True,
+            report="完成",
+        )
+        started = asyncio.Event()
+        sender = asyncio.create_task(_deliver(engine, session_id, started))
+        await started.wait()
+        await asyncio.sleep(0.3)
+        # 转空闲持有成员行锁期间，投递在锁上等待。
+        blocked = not sender.done()
+        await idle_db.commit()
+    await asyncio.wait_for(sender, timeout=5)
+
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        member = await TeamService(db).repo.lock_member(session_id, "writer")
+        reclaimed = await TeamService(db).claim_members(session_id, lambda: "owner-b", _LEASE)
+        await db.commit()
+    assert (outcome, blocked) == (CycleOutcome.IDLE, True)
+    assert member is not None and member.status == "working"
+    assert [c.owner for c in reclaimed] == ["owner-b"]
+
+
+async def test_delivery_before_idle_transition_keeps_member_working(committed) -> None:
+    engine, session_id = committed
+    claim = await _prepare_running_member(engine, session_id)
+
+    async with AsyncSession(engine, expire_on_commit=False) as send_db:
+        await TeamService(send_db).send(
+            session_id, sender="lead", recipient="writer", content="先到", message_type="message"
+        )
+
+        async def finish() -> CycleOutcome:
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                result = await TeamService(db).finish_cycle(
+                    session_id,
+                    "writer",
+                    claim.activation_id,
+                    claim.owner,
+                    history="[]",
+                    heard_from_lead=False,
+                    report="完成",
+                )
+                await db.commit()
+                return result
+
+        finisher = asyncio.create_task(finish())
+        await asyncio.sleep(0.3)
+        blocked = not finisher.done()
+        await send_db.commit()
+    outcome = await asyncio.wait_for(finisher, timeout=5)
+
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        status = (await TeamService(db).repo.lock_member(session_id, "writer")).status
+    # 投递先拿到锁并提交，转空闲锁后看到未读，同一激活继续工作。
+    assert (blocked, outcome, status) == (True, CycleOutcome.CONTINUE, "working")

@@ -26,6 +26,7 @@ from harness.app.ports import (
     ResolvedModel,
 )
 from harness.domain.prompts.lead import TURBO_PROMPT
+from harness.domain.roles.subagent import AgentType
 from model_service.models import ModelProviderRecord
 from model_service.service import ModelService
 from runtime.agent import AgentRuntime
@@ -185,12 +186,18 @@ async def test_environment_fast_does_not_emit_unverified_private_protocol(monkey
     assert client._thinking_kwargs(resolved.settings.effort) == {}
 
 
-async def test_turbo_never_wakes_existing_team():
+async def test_turbo_never_runs_teammates():
+    """极速模式没有工具，队友激活解析运行边界时直接拒绝，不会被唤醒干活。"""
     runtime = AgentRuntime.__new__(AgentRuntime)
+    runtime.user_id, runtime.workspace_id = 3, 2
     runtime.configuration = TurnConfiguration.for_lead(
-        object(), tools=platform_tools(), subagents=None, mode_slug="turbo"
+        object(), tools=platform_tools(), subagents=None, team=None, mode_slug="turbo"
     )
-    await runtime._wake_team_members(1, object())
+    runtime.sessions = SimpleNamespace(get_required=AsyncMock(return_value=_session()))
+    runtime._resolve_scope = AsyncMock()
+    runtime._configure_agent = AsyncMock()
+    with pytest.raises(AgentException, match="极速模式不能运行团队成员"):
+        await runtime.teammate_launch(1, AgentType.GENERAL_PURPOSE)
 
 
 async def test_subagent_rejects_turbo_before_resolving_client(monkeypatch):
@@ -332,6 +339,7 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
         db,
         tools=platform_tools(),
         subagents=None,
+        team=None,
         mode_slug="turbo",
         model=runtime.configuration.model,
         database_model=True,
@@ -345,6 +353,8 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
     runtime.plan_service = SimpleNamespace(get_active=AsyncMock())
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock())
     runtime._apply_stop_hooks = AsyncMock()
+    # 极速模式不收件：即使 lead 收件箱里有消息也不排空。
+    runtime.lead_inbox = SimpleNamespace(drain=AsyncMock(return_value=["[消息来自 alice] 完成"]))
     skill_catalog = AsyncMock()
     monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", skill_catalog)
     session = SimpleNamespace(system_prompt="原系统提示")
@@ -356,7 +366,7 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
     for call in (
         skill_catalog, runtime.memory.recall,
         runtime.plan_service.get_active, runtime.compact_service.maybe_compact,
-        runtime._apply_stop_hooks,
+        runtime._apply_stop_hooks, runtime.lead_inbox.drain,
     ):
         call.assert_not_awaited()
 
@@ -367,7 +377,7 @@ async def test_turbo_completes_without_enqueuing_memory(monkeypatch):
     monkeypatch.setattr("memory.jobs.service.MemoryJobService.enqueue_extract", enqueue)
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.configuration = TurnConfiguration.for_lead(
-        object(), tools=platform_tools(), subagents=None, mode_slug="turbo"
+        object(), tools=platform_tools(), subagents=None, team=None, mode_slug="turbo"
     )
     runtime._fence_lease = AsyncMock()
     runtime.db = SimpleNamespace(commit=AsyncMock(), begin_nested=AsyncMock())

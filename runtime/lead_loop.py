@@ -29,12 +29,13 @@ from harness.app.loop import (
     run_react_loop,
 )
 from harness.app.memory_port import MemoryProvider
-from harness.app.ports import ModelSettings
+from harness.app.ports import LeadInbox, ModelSettings
 from harness.app.session_port import StoredMessage, StoredSession, StoredTurn, TurnContextStore
 from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
+from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.assistant import Assistant
 from model_service.policy import TURBO_MAX_ITERATIONS
 from plan.service import PlanService
@@ -77,6 +78,7 @@ class LeadLoopDeps:
     compaction: ContextCompaction
     stop_hooks: StopHooks
     workspace_id: int | None
+    lead_inbox: LeadInbox
 
 
 class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
@@ -123,6 +125,31 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._context: list[dict[str, Any]] = []
         self._assistant_message: StoredMessage | None = None
         self._stop_reason: str | None = None
+
+    async def before_round(self, loop_round: LoopRound) -> None:
+        # 每轮开始前排空 lead 收件箱，合并成一条用户消息随本回合落库；已读标记随回合提交，
+        # 回合被取消或失败回滚时消息重回未读。极速模式不收件。
+        if self._turbo:
+            return
+        deps = self._deps
+        mails = await deps.lead_inbox.drain(self._session_id)
+        if not mails:
+            return
+        await deps.sessions.add_message(
+            self._session_id,
+            "user",
+            render_lead_inbox(mails),
+            turn_id=self._turn.id,
+        )
+        await deps.db.flush()
+        logger.info(
+            "lead 收到队友消息",
+            extra={
+                "session_id": self._session_id,
+                "turn_id": str(self._turn.id),
+                "count": len(mails),
+            },
+        )
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         # 极速模式不压缩；只压缩当前 Turn 之前的历史，原始请求和本轮工具轨迹始终完整保留。

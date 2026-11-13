@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.event_bus import StreamBus
 from core.events import Actor
-from harness.app.ports import SubAgentLauncher
+from harness.app.ports import SubAgentLauncher, TeamMailbox
 from harness.app.tool_set import ToolSet
 from harness.domain.tool import ScopedGrant, ShellAccess, ToolOutput, ToolProfile
 from tools.context import ToolExecutionContext
@@ -30,7 +30,8 @@ class ToolGateway:
     profile 再传给 ``ToolService``，因此即使调用方持有旧的工具名，也会在执行层
     再次经过策略检查。``policies`` 是本回合按名查策略的策略全集（不按可见集裁剪），
     构造期裁剪与执行层兜底都查它。``subagents`` 是运行时注入的子代理启动器，``scoped`` 是本执行的
-    作用域工具，两者都随每次执行放进工具上下文，供 Agent 工具交给子执行。
+    作用域工具，两者都随每次执行放进工具上下文，供 Agent 工具交给子执行；``team`` 是团队邮箱，
+    同样随每次执行放进工具上下文，供团队写工具使用。
     """
 
     db: AsyncSession
@@ -44,6 +45,7 @@ class ToolGateway:
     shell_tmp_root: Path | None = None
     subagents: SubAgentLauncher | None = None
     scoped: ScopedGrant | None = None
+    team: TeamMailbox | None = None
     context: ToolExecutionContext = field(init=False)
     service: ToolService = field(init=False)
 
@@ -107,6 +109,7 @@ class ToolGateway:
         shell_tmp_root: Path | None = None,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
+        team: TeamMailbox | None = None,
     ) -> ToolGateway:
         """创建网关并在构造期裁剪工具集合。
 
@@ -142,6 +145,7 @@ class ToolGateway:
             shell_tmp_root=shell_tmp_root,
             subagents=subagents,
             scoped=scoped,
+            team=team,
         )
 
     @classmethod
@@ -160,6 +164,7 @@ class ToolGateway:
         shell_tmp_root: Path | None = None,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
+        team: TeamMailbox | None = None,
     ) -> ToolGateway:
         """从已有注册表构造网关，并严格校验其能力边界。
 
@@ -190,6 +195,7 @@ class ToolGateway:
             shell_tmp_root=shell_tmp_root,
             subagents=subagents,
             scoped=scoped,
+            team=team,
         )
 
     @property
@@ -278,4 +284,5 @@ class ToolGateway:
             round_tool_names=round_tool_names,
             subagents=self.subagents,
             scoped=self.scoped,
+            team=self.team,
         )

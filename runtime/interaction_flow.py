@@ -422,7 +422,7 @@ class InteractionFlow:
         # 显式提交:数据库是事实来源,补写 run_end 必须在终态提交之后;
         # 与轮次取消接口一致,写事件流失败只记日志,不影响已提交的取消。
         await self._db.commit()
-        await write_detached_run_end(termination, cancelled=True)
+        await write_detached_run_end(termination.turn_id, termination, cancelled=True)
         logger.info(
             "人工交互已取消",
             extra={

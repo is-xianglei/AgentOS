@@ -8236,7 +8236,11 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                      'model': 'claude-sub',
                                                      'system': "你是团队成员 'writer',角色: 资料员,隶属会话 1 "
                                                                '的团队。\n'
-                                                               '你可以通过 Team 工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                               'lead '
+                                                               '和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                               'SendMessage,也可以认领本会话的待办任务。\n'
+                                                               '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                               'lead,之后有新消息会再唤醒你。\n'
                                                                '\n'
                                                                '你是会话内的通用子代理,在与主代理隔离的上下文中执行一项聚焦任务。\n'
                                                                '\n'
@@ -8269,10 +8273,14 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                              'user_id': 3,
                                                              'session_id': 1,
                                                              'turn_id': '00000000-0000-4000-8000-0000000f0002'}},
-                                                   {'op': 'team.read_inbox', 'recipient': 'writer'},
+                                                   {'op': 'team.get_member', 'name': 'writer'},
+                                                   {'op': 'team.claim_inbox',
+                                                    'recipient': 'writer'},
                                                    {'op': 'team.list_claimable_tasks'},
-                                                   {'op': 'team.save_member_history',
+                                                   {'op': 'team.finish_cycle',
                                                     'name': 'writer',
+                                                    'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                    'owner': 'owner-role-golden',
                                                     'history': [{'role': 'user',
                                                                  'content': '<identity>You are '
                                                                             "'writer', role: 资料员, "
@@ -8283,28 +8291,34 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                                  'content': '整理本周周报要点'},
                                                                 {'role': 'assistant',
                                                                  'content': [{'kind': 'text',
-                                                                              'text': '子代理报告。'}]}]},
-                                                   {'op': 'team.peek_inbox', 'recipient': 'writer'},
-                                                   {'op': 'team.list_claimable_tasks'},
-                                                   {'op': 'team.update_member_runtime',
-                                                    'name': 'writer',
-                                                    'status': 'idle'},
+                                                                              'text': '子代理报告。'}]}],
+                                                    'heard_from_lead': False,
+                                                    'report': '子代理报告。'},
                                                    {'op': 'db.commit'}],
-                                       'report': '子代理报告。',
+                                       'report': 'idle',
                                        'logs': [{'level': 'INFO',
-                                                 'message': '唤醒 teammate,开始单次推进',
+                                                 'message': '队友激活开始',
                                                  'extra': {'session_id': 1,
-                                                           'turn_id': '00000000-0000-4000-8000-0000000f0002',
+                                                           'activation_id': '00000000-0000-4000-8000-0000000f0003',
                                                            'member_name': 'writer'}},
                                                 {'level': 'INFO',
                                                  'message': 'LLM 流首个 token 到达',
                                                  'extra': {'session_id': 1,
-                                                           'turn_id': '00000000-0000-4000-8000-0000000f0002',
-                                                           'ttft_ms': '<ms>'}}]},
+                                                           'turn_id': '00000000-0000-4000-8000-0000000f0003',
+                                                           'ttft_ms': '<ms>'}},
+                                                {'level': 'INFO',
+                                                 'message': '队友工作周期结束',
+                                                 'extra': {'session_id': 1,
+                                                           'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                           'member_name': 'writer',
+                                                           'outcome': 'idle'}}]},
  'subagent/teammate/first/memory': {'requests': [{'client': 'subagent',
                                                   'model': 'claude-sub',
                                                   'system': "你是团队成员 'writer',角色: 资料员,隶属会话 1 的团队。\n"
-                                                            '你可以通过 Team 工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                            'lead 和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                            'SendMessage,也可以认领本会话的待办任务。\n'
+                                                            '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                            'lead,之后有新消息会再唤醒你。\n'
                                                             '\n'
                                                             '你是会话内的通用子代理,在与主代理隔离的上下文中执行一项聚焦任务。\n'
                                                             '\n'
@@ -8346,10 +8360,13 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                           'user_id': 3,
                                                           'session_id': 1,
                                                           'turn_id': '00000000-0000-4000-8000-0000000f0002'}},
-                                                {'op': 'team.read_inbox', 'recipient': 'writer'},
+                                                {'op': 'team.get_member', 'name': 'writer'},
+                                                {'op': 'team.claim_inbox', 'recipient': 'writer'},
                                                 {'op': 'team.list_claimable_tasks'},
-                                                {'op': 'team.save_member_history',
+                                                {'op': 'team.finish_cycle',
                                                  'name': 'writer',
+                                                 'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                 'owner': 'owner-role-golden',
                                                  'history': [{'role': 'user',
                                                               'content': '<identity>You are '
                                                                          "'writer', role: 资料员, "
@@ -8359,28 +8376,34 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                               'content': '整理本周周报要点'},
                                                              {'role': 'assistant',
                                                               'content': [{'kind': 'text',
-                                                                           'text': '子代理报告。'}]}]},
-                                                {'op': 'team.peek_inbox', 'recipient': 'writer'},
-                                                {'op': 'team.list_claimable_tasks'},
-                                                {'op': 'team.update_member_runtime',
-                                                 'name': 'writer',
-                                                 'status': 'idle'},
+                                                                           'text': '子代理报告。'}]}],
+                                                 'heard_from_lead': False,
+                                                 'report': '子代理报告。'},
                                                 {'op': 'db.commit'}],
-                                    'report': '子代理报告。',
+                                    'report': 'idle',
                                     'logs': [{'level': 'INFO',
-                                              'message': '唤醒 teammate,开始单次推进',
+                                              'message': '队友激活开始',
                                               'extra': {'session_id': 1,
-                                                        'turn_id': '00000000-0000-4000-8000-0000000f0002',
+                                                        'activation_id': '00000000-0000-4000-8000-0000000f0003',
                                                         'member_name': 'writer'}},
                                              {'level': 'INFO',
                                               'message': 'LLM 流首个 token 到达',
                                               'extra': {'session_id': 1,
-                                                        'turn_id': '00000000-0000-4000-8000-0000000f0002',
-                                                        'ttft_ms': '<ms>'}}]},
+                                                        'turn_id': '00000000-0000-4000-8000-0000000f0003',
+                                                        'ttft_ms': '<ms>'}},
+                                             {'level': 'INFO',
+                                              'message': '队友工作周期结束',
+                                              'extra': {'session_id': 1,
+                                                        'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                        'member_name': 'writer',
+                                                        'outcome': 'idle'}}]},
  'subagent/teammate/resume/memory': {'requests': [{'client': 'subagent',
                                                    'model': 'claude-sub',
                                                    'system': "你是团队成员 'writer',角色: 资料员,隶属会话 1 的团队。\n"
-                                                             '你可以通过 Team 工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                             'lead 和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                             'SendMessage,也可以认领本会话的待办任务。\n'
+                                                             '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                             'lead,之后有新消息会再唤醒你。\n'
                                                              '\n'
                                                              '你是会话内的通用子代理,在与主代理隔离的上下文中执行一项聚焦任务。\n'
                                                              '\n'
@@ -8430,13 +8453,16 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                            'user_id': 3,
                                                            'session_id': 1,
                                                            'turn_id': '00000000-0000-4000-8000-0000000f0002'}},
-                                                 {'op': 'team.read_inbox', 'recipient': 'writer'},
+                                                 {'op': 'team.get_member', 'name': 'writer'},
+                                                 {'op': 'team.claim_inbox', 'recipient': 'writer'},
                                                  {'op': 'team.list_claimable_tasks'},
                                                  {'op': 'team.claim_task',
                                                   'task_id': 21,
                                                   'owner': 'writer'},
-                                                 {'op': 'team.save_member_history',
+                                                 {'op': 'team.finish_cycle',
                                                   'name': 'writer',
+                                                  'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                  'owner': 'owner-role-golden',
                                                   'history': [{'role': 'user',
                                                                'content': '<identity>You are '
                                                                           "'writer', role: 资料员, "
@@ -8454,30 +8480,36 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                                'content': '[认领任务 #21] 补充风险\n写风险一节'},
                                                               {'role': 'assistant',
                                                                'content': [{'kind': 'text',
-                                                                            'text': '子代理报告。'}]}]},
-                                                 {'op': 'team.peek_inbox', 'recipient': 'writer'},
-                                                 {'op': 'team.list_claimable_tasks'},
-                                                 {'op': 'team.update_member_runtime',
-                                                  'name': 'writer',
-                                                  'status': 'idle'},
+                                                                            'text': '子代理报告。'}]}],
+                                                  'heard_from_lead': True,
+                                                  'report': '子代理报告。'},
                                                  {'op': 'db.commit'}],
-                                     'report': '子代理报告。',
+                                     'report': 'idle',
                                      'logs': [{'level': 'INFO',
-                                               'message': '唤醒 teammate,开始单次推进',
+                                               'message': '队友激活开始',
                                                'extra': {'session_id': 1,
-                                                         'turn_id': '00000000-0000-4000-8000-0000000f0002',
+                                                         'activation_id': '00000000-0000-4000-8000-0000000f0003',
                                                          'member_name': 'writer'}},
                                               {'level': 'INFO',
                                                'message': 'LLM 流首个 token 到达',
                                                'extra': {'session_id': 1,
-                                                         'turn_id': '00000000-0000-4000-8000-0000000f0002',
-                                                         'ttft_ms': '<ms>'}}]},
+                                                         'turn_id': '00000000-0000-4000-8000-0000000f0003',
+                                                         'ttft_ms': '<ms>'}},
+                                              {'level': 'INFO',
+                                               'message': '队友工作周期结束',
+                                               'extra': {'session_id': 1,
+                                                         'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                         'member_name': 'writer',
+                                                         'outcome': 'idle'}}]},
  'subagent/teammate/verification/memory': {'requests': [{'client': 'subagent',
                                                          'model': 'claude-sub',
                                                          'system': "你是团队成员 'writer',角色: 验收员,隶属会话 1 "
                                                                    '的团队。\n'
-                                                                   '你可以通过 Team '
-                                                                   '工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                                   'lead '
+                                                                   '和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                                   'SendMessage,也可以认领本会话的待办任务。\n'
+                                                                   '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                                   'lead,之后有新消息会再唤醒你。\n'
                                                                    '\n'
                                                                    '你是独立验收者。**你的职责不是确认实现能工作,而是尝试把它弄坏。**\n'
                                                                    '\n'
@@ -8614,11 +8646,14 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                                  'user_id': 3,
                                                                  'session_id': 1,
                                                                  'turn_id': '00000000-0000-4000-8000-0000000f0002'}},
-                                                       {'op': 'team.read_inbox',
+                                                       {'op': 'team.get_member', 'name': 'writer'},
+                                                       {'op': 'team.claim_inbox',
                                                         'recipient': 'writer'},
                                                        {'op': 'team.list_claimable_tasks'},
-                                                       {'op': 'team.save_member_history',
+                                                       {'op': 'team.finish_cycle',
                                                         'name': 'writer',
+                                                        'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                        'owner': 'owner-role-golden',
                                                         'history': [{'role': 'user',
                                                                      'content': '<identity>You are '
                                                                                 "'writer', role: "
@@ -8629,31 +8664,36 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                                      'content': '整理本周周报要点'},
                                                                     {'role': 'assistant',
                                                                      'content': [{'kind': 'text',
-                                                                                  'text': '子代理报告。'}]}]},
-                                                       {'op': 'team.peek_inbox',
-                                                        'recipient': 'writer'},
-                                                       {'op': 'team.list_claimable_tasks'},
-                                                       {'op': 'team.update_member_runtime',
-                                                        'name': 'writer',
-                                                        'status': 'idle'},
+                                                                                  'text': '子代理报告。'}]}],
+                                                        'heard_from_lead': False,
+                                                        'report': '子代理报告。'},
                                                        {'op': 'db.commit'}],
-                                           'report': '子代理报告。',
+                                           'report': 'idle',
                                            'logs': [{'level': 'INFO',
-                                                     'message': '唤醒 teammate,开始单次推进',
+                                                     'message': '队友激活开始',
                                                      'extra': {'session_id': 1,
-                                                               'turn_id': '00000000-0000-4000-8000-0000000f0002',
+                                                               'activation_id': '00000000-0000-4000-8000-0000000f0003',
                                                                'member_name': 'writer'}},
                                                     {'level': 'INFO',
                                                      'message': 'LLM 流首个 token 到达',
                                                      'extra': {'session_id': 1,
-                                                               'turn_id': '00000000-0000-4000-8000-0000000f0002',
-                                                               'ttft_ms': '<ms>'}}]},
+                                                               'turn_id': '00000000-0000-4000-8000-0000000f0003',
+                                                               'ttft_ms': '<ms>'}},
+                                                    {'level': 'INFO',
+                                                     'message': '队友工作周期结束',
+                                                     'extra': {'session_id': 1,
+                                                               'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                               'member_name': 'writer',
+                                                               'outcome': 'idle'}}]},
  'subagent/teammate/explore/no_memory': {'requests': [{'client': 'subagent',
                                                        'model': 'claude-fast',
                                                        'system': "你是团队成员 'writer',角色: 资料员,隶属会话 1 "
                                                                  '的团队。\n'
-                                                                 '你可以通过 Team '
-                                                                 '工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                                 'lead '
+                                                                 '和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                                 'SendMessage,也可以认领本会话的待办任务。\n'
+                                                                 '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                                 'lead,之后有新消息会再唤醒你。\n'
                                                                  '\n'
                                                                  '你是代码库检索专家,唯一职责是**快速**定位事实并回报,不做任何修改。\n'
                                                                  '\n'
@@ -8728,11 +8768,14 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                                'user_id': 3,
                                                                'session_id': 1,
                                                                'turn_id': '00000000-0000-4000-8000-0000000f0002'}},
-                                                     {'op': 'team.read_inbox',
+                                                     {'op': 'team.get_member', 'name': 'writer'},
+                                                     {'op': 'team.claim_inbox',
                                                       'recipient': 'writer'},
                                                      {'op': 'team.list_claimable_tasks'},
-                                                     {'op': 'team.save_member_history',
+                                                     {'op': 'team.finish_cycle',
                                                       'name': 'writer',
+                                                      'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                      'owner': 'owner-role-golden',
                                                       'history': [{'role': 'user',
                                                                    'content': '<identity>You are '
                                                                               "'writer', role: "
@@ -8743,31 +8786,36 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                                    'content': '整理本周周报要点'},
                                                                   {'role': 'assistant',
                                                                    'content': [{'kind': 'text',
-                                                                                'text': '子代理报告。'}]}]},
-                                                     {'op': 'team.peek_inbox',
-                                                      'recipient': 'writer'},
-                                                     {'op': 'team.list_claimable_tasks'},
-                                                     {'op': 'team.update_member_runtime',
-                                                      'name': 'writer',
-                                                      'status': 'idle'},
+                                                                                'text': '子代理报告。'}]}],
+                                                      'heard_from_lead': False,
+                                                      'report': '子代理报告。'},
                                                      {'op': 'db.commit'}],
-                                         'report': '子代理报告。',
+                                         'report': 'idle',
                                          'logs': [{'level': 'INFO',
-                                                   'message': '唤醒 teammate,开始单次推进',
+                                                   'message': '队友激活开始',
                                                    'extra': {'session_id': 1,
-                                                             'turn_id': '00000000-0000-4000-8000-0000000f0002',
+                                                             'activation_id': '00000000-0000-4000-8000-0000000f0003',
                                                              'member_name': 'writer'}},
                                                   {'level': 'INFO',
                                                    'message': 'LLM 流首个 token 到达',
                                                    'extra': {'session_id': 1,
-                                                             'turn_id': '00000000-0000-4000-8000-0000000f0002',
-                                                             'ttft_ms': '<ms>'}}]},
+                                                             'turn_id': '00000000-0000-4000-8000-0000000f0003',
+                                                             'ttft_ms': '<ms>'}},
+                                                  {'level': 'INFO',
+                                                   'message': '队友工作周期结束',
+                                                   'extra': {'session_id': 1,
+                                                             'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                             'member_name': 'writer',
+                                                             'outcome': 'idle'}}]},
  'subagent/teammate/resume/no_memory': {'requests': [{'client': 'subagent',
                                                       'model': 'claude-sub',
                                                       'system': "你是团队成员 'writer',角色: 资料员,隶属会话 1 "
                                                                 '的团队。\n'
-                                                                '你可以通过 Team '
-                                                                '工具与其他成员协作,并认领本会话的待办任务。\n'
+                                                                'lead '
+                                                                '和其他队友发给你的消息会自动出现在对话里;需要回复或协作时用 '
+                                                                'SendMessage,也可以认领本会话的待办任务。\n'
+                                                                '完成手头的工作后直接给出结论,系统会把它作为空闲通知转给 '
+                                                                'lead,之后有新消息会再唤醒你。\n'
                                                                 '\n'
                                                                 '你是会话内的通用子代理,在与主代理隔离的上下文中执行一项聚焦任务。\n'
                                                                 '\n'
@@ -8803,11 +8851,14 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                               'user_id': 3,
                                                               'session_id': 1,
                                                               'turn_id': '00000000-0000-4000-8000-0000000f0002'}},
-                                                    {'op': 'team.read_inbox',
+                                                    {'op': 'team.get_member', 'name': 'writer'},
+                                                    {'op': 'team.claim_inbox',
                                                      'recipient': 'writer'},
                                                     {'op': 'team.list_claimable_tasks'},
-                                                    {'op': 'team.save_member_history',
+                                                    {'op': 'team.finish_cycle',
                                                      'name': 'writer',
+                                                     'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                     'owner': 'owner-role-golden',
                                                      'history': [{'role': 'user',
                                                                   'content': '<identity>You are '
                                                                              "'writer', role: 资料员, "
@@ -8821,25 +8872,27 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                                                'text': '已整理两条。'}]},
                                                                  {'role': 'assistant',
                                                                   'content': [{'kind': 'text',
-                                                                               'text': '子代理报告。'}]}]},
-                                                    {'op': 'team.peek_inbox',
-                                                     'recipient': 'writer'},
-                                                    {'op': 'team.list_claimable_tasks'},
-                                                    {'op': 'team.update_member_runtime',
-                                                     'name': 'writer',
-                                                     'status': 'idle'},
+                                                                               'text': '子代理报告。'}]}],
+                                                     'heard_from_lead': False,
+                                                     'report': '子代理报告。'},
                                                     {'op': 'db.commit'}],
-                                        'report': '子代理报告。',
+                                        'report': 'idle',
                                         'logs': [{'level': 'INFO',
-                                                  'message': '唤醒 teammate,开始单次推进',
+                                                  'message': '队友激活开始',
                                                   'extra': {'session_id': 1,
-                                                            'turn_id': '00000000-0000-4000-8000-0000000f0002',
+                                                            'activation_id': '00000000-0000-4000-8000-0000000f0003',
                                                             'member_name': 'writer'}},
                                                  {'level': 'INFO',
                                                   'message': 'LLM 流首个 token 到达',
                                                   'extra': {'session_id': 1,
-                                                            'turn_id': '00000000-0000-4000-8000-0000000f0002',
-                                                            'ttft_ms': '<ms>'}}]},
+                                                            'turn_id': '00000000-0000-4000-8000-0000000f0003',
+                                                            'ttft_ms': '<ms>'}},
+                                                 {'level': 'INFO',
+                                                  'message': '队友工作周期结束',
+                                                  'extra': {'session_id': 1,
+                                                            'activation_id': '00000000-0000-4000-8000-0000000f0003',
+                                                            'member_name': 'writer',
+                                                            'outcome': 'idle'}}]},
  'compact/l1/keep_recent_only': {'requests': [],
                                  'journal': [],
                                  'output': [{'role': 'user', 'content': '排查一下报错'},
@@ -9295,7 +9348,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                      'TaskList',
                                                      'TeamList',
                                                      'SendMessage',
-                                                     'ReadInbox',
                                                      'ListMessages',
                                                      'Weather',
                                                      'Skill',
@@ -9875,4 +9927,4 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                          'output': '用户拒绝进入Plan Mode。\n\n用户反馈：先别规划',
                                          'is_error': True}]}}
 
-EXPECTED_SHA256 = "ffc663438ee7cb1be6582af328bb6bb59079f36616f684351210d6454ec9b428"
+EXPECTED_SHA256 = "7c56e562dbbd1ee87e8ccb494be5986d2b101bb40c89324ce07ba41719cb1b65"

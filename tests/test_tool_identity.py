@@ -1,7 +1,7 @@
 """工具执行时必须使用运行时身份,不能信任模型提交的身份字段。"""
 
-import json
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -16,73 +16,44 @@ from tools.service import ToolService
 pytestmark = pytest.mark.anyio
 
 
-def _ctx(principal_name: str = "alice") -> ToolContext:
-    return ToolContext(session_id=1, db=None, principal_name=principal_name)
+def _ctx(principal_name: str = "alice", team: Any = None) -> ToolContext:
+    return ToolContext(session_id=1, db=None, principal_name=principal_name, team=team)
 
 
-async def test_team_spawn_default_uses_canonical_agent_type(monkeypatch) -> None:
-    captured = {}
+class _RecordingMailbox:
+    """团队邮箱替身：记下团队写工具传入的关键字参数，不做 I/O。"""
 
-    class FakeTeamService:
-        def __init__(self, db):
-            pass
+    def __init__(self) -> None:
+        self.calls: dict[str, dict[str, Any]] = {}
 
-        async def spawn_member(self, session_id, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace()
+    async def spawn(self, session_id: int, **kwargs: Any) -> dict[str, Any]:
+        self.calls["spawn"] = kwargs
+        return {}
 
-    monkeypatch.setattr(team_tools, "TeamService", FakeTeamService)
-    monkeypatch.setattr(team_tools, "_member_data", lambda member: {})
+    async def send(self, session_id: int, **kwargs: Any) -> dict[str, Any]:
+        self.calls["send"] = kwargs
+        return {}
+
+
+async def test_team_spawn_default_uses_canonical_agent_type() -> None:
+    mailbox = _RecordingMailbox()
 
     args = team_tools.TeamSpawnInput(name="worker", role="执行", prompt="处理任务")
-    await team_tools.TeamSpawnTool().run(args, _ctx("lead"))
+    await team_tools.TeamSpawnTool().run(args, _ctx("lead", mailbox))
 
     assert args.agent_type == "general-purpose"
-    assert captured["agent_type"] == "general-purpose"
-    assert captured["creator_id"] == "lead"
+    assert mailbox.calls["spawn"]["agent_type"] == "general-purpose"
+    assert mailbox.calls["spawn"]["creator_id"] == "lead"
 
 
-async def test_send_message_ignores_forged_sender(monkeypatch) -> None:
-    captured = {}
+async def test_send_message_ignores_forged_sender() -> None:
+    mailbox = _RecordingMailbox()
 
-    class FakeTeamService:
-        def __init__(self, db):
-            pass
+    args = team_tools.SendMessageInput(sender="mallory", recipient="bob", content="hello")
+    await team_tools.SendMessageTool().run(args, _ctx("alice", mailbox))
 
-        async def send_message(self, session_id, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace()
-
-    monkeypatch.setattr(team_tools, "TeamService", FakeTeamService)
-    monkeypatch.setattr(team_tools, "_message_data", lambda message: {})
-
-    args = team_tools.SendMessageInput(
-        sender="mallory", recipient="bob", content="hello"
-    )
-    await team_tools.SendMessageTool().run(args, _ctx("alice"))
-
-    assert captured["sender"] == "alice"
-    assert captured["recipient"] == "bob"
-
-
-async def test_read_inbox_ignores_forged_recipient(monkeypatch) -> None:
-    captured = {}
-
-    class FakeTeamService:
-        def __init__(self, db):
-            pass
-
-        async def read_inbox(self, session_id, recipient):
-            captured["recipient"] = recipient
-            return []
-
-    monkeypatch.setattr(team_tools, "TeamService", FakeTeamService)
-
-    args = team_tools.ReadInboxInput(recipient="mallory")
-    result = await team_tools.ReadInboxTool().run(args, _ctx("alice"))
-
-    assert json.loads(result) == []
-    assert captured["recipient"] == "alice"
+    assert mailbox.calls["send"]["sender"] == "alice"
+    assert mailbox.calls["send"]["recipient"] == "bob"
 
 
 async def test_task_create_ignores_forged_owner(monkeypatch) -> None:
@@ -321,4 +292,3 @@ async def test_non_lead_skill_tools_require_explicit_allowlist(monkeypatch, prof
 
     assert not called
     assert "已绑定的 skill" in output.text
-

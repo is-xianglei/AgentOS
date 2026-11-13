@@ -43,8 +43,11 @@ uv run uvicorn main:app --reload
   `AGENTOS_OPENAI_API_KEY`、`AGENTOS_OPENAI_MODEL`。工作区里配置了模型时优先用工作区的，这组配置只作回退。
   Anthropic 的 base_url 不带 `/v1`，OpenAI 的必须带 `/v1`。
 - `AGENTOS_CREATE_TABLES`：开发时启动自动建表；正式环境用 Alembic。
-- `AGENTOS_TEAM_TASK_DEBUG_ISOLATION` 与 `AGENTOS_INSTANCE_ID`：多个实例连同一个库调试时开启，
-  本实例派发的团队任务只被 `AGENTOS_INSTANCE_ID` 相同的实例消费。
+- `AGENTOS_TEAM_MAX_AUTO_TURNS`：用户没有发言时，队友消息最多连续触发几个 lead 自动回合，默认 5，0 表示不自动触发。
+
+团队（Team）是邮箱机制：lead 用 TeamSpawn 派生的队友在各自的后台执行（激活）里独立工作，
+成员之间用 SendMessage 往收件箱投递，收件人被唤醒后自动收件；队友做完转空闲并把结论发给 lead，
+lead 空闲时会被这条消息触发一个自动回合。设计见 `docs/team-mailbox-design.md`。
 
 记忆的抽取、整理（dream）与保留清理由 Memory Worker 执行，它随 API 进程的 lifespan 启动，不需要单独起进程。
 多进程或多实例部署时每个进程各跑一个：Job 用 `SKIP LOCKED` 加租约认领，不会重复执行；
@@ -106,10 +109,15 @@ data: {"type":"text_delta","session_id":1,"actor":{"role":"orchestrator","name":
 
 相关接口：
 
-- `GET /api/sessions/{session_id}/active-turn`：查询最新轮次和执行状态。
+- `GET /api/sessions/{session_id}/active-turn`：查询最新轮次和执行状态（含队友消息触发的自动回合）。
 - `GET /api/sessions/{session_id}/turns/{turn_id}/subscription`：断线重连。先发一帧 `run_snapshot`，再接着推送后续事件。
 - `POST /api/sessions/{session_id}/turns/{turn_id}/cancel`：取消执行中的轮次。
 - `POST /api/interactions/sessions/{session_id}/requests/{request_id}/resolve`：答复人工交互，恢复执行。
+- `GET /api/teams/stream?session_id=`：会话团队通知流，推送 `team_activation`（队友开始一次激活，带
+  `activation_id`）与 `team_lead_turn`（队友消息触发的 lead 自动回合，带 `turn_id`），每帧带 `cursor`，
+  重连时用 `after` 续订。只推通知，正文从对应的事件流订阅。
+- `GET /api/teams/activations?session_id=`：最近的队友激活；
+  `GET /api/teams/activations/{activation_id}/subscription?session_id=`：订阅某次激活的事件流，语义与轮次订阅相同。
 
 客户端断开只会停止推送，后台执行不受影响。
 

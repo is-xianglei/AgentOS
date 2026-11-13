@@ -37,11 +37,13 @@ from harness.app.mcp_admin import McpAdminService
 from harness.app.mcp_port import McpServerConnector, OAuthStateStore
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
+    LeadInbox,
     ModelClient,
     ModelResolver,
     ResolvedModel,
     ScopedToolProvider,
     SubAgentLauncher,
+    TeamMailbox,
     ToolCallReviewer,
 )
 from harness.app.session_port import SessionStore, TurnTermination
@@ -55,6 +57,7 @@ from permission.service import PermissionService
 from runtime.agent import AgentRuntime
 from runtime.execution import cancel_turn
 from runtime.subagent import SessionFactory, SubAgentRunner
+from runtime.team import TeamLeadInbox, TeamRuntime
 from runtime.workflow import WorkflowRuntime
 from session.service import SessionService
 
@@ -173,12 +176,14 @@ class Harness:
     - tools：平台工具集（进程级），按档位裁剪以它为底；按名查策略查本回合的策略全集；
     - scoped_tools：作用域工具来源（如 MCP），主 Agent 运行时每回合经 TurnToolResolver 解析；
       为空时不做任何 I/O，策略全集就是 tools；
-    - session_factory：打开独立数据库会话，后台执行、队友唤醒、并发成员与子代理启动器用它；
+    - session_factory：打开独立数据库会话，后台执行、队友激活、并发成员与子代理启动器用它；
     - sessions、memory、models、permissions：按数据库会话构造会话存储、记忆、模型解析器与权限服务；
     - main_reviewer、subagent_reviewer：基于同一份权限服务构造主 Agent 与子代理的工具调用审核员；
     - compact_model：会话没有解析出压缩模型时现建的模型；
     - subagent_model：.env 端点上按子代理规格覆盖的模型名，None 表示沿用场景模型；
     - subagent_launcher：按本装配构造 Agent 工具用的子代理启动器；
+    - team_mailbox：按本装配构造团队邮箱（团队工具的写入与唤醒），内置实现是 team_runtime()；
+    - lead_inbox：按数据库会话构造 lead 收件箱，已读标记随该会话的事务提交；
     - mcp_connector：MCP 管理入口用的连接器工厂（探测、缓存失效），None 表示本装配不提供 MCP 管理。
     """
 
@@ -193,6 +198,8 @@ class Harness:
     compact_model: Callable[[], ResolvedModel]
     subagent_model: Callable[[SubAgentSpec], str | None]
     subagent_launcher: Callable[[Harness], SubAgentLauncher]
+    team_mailbox: Callable[[Harness], TeamMailbox]
+    lead_inbox: Callable[[AsyncSession], LeadInbox]
     scoped_tools: tuple[ScopedToolProvider, ...] = ()
     mcp_connector: Callable[[], McpServerConnector] | None = None
 
@@ -247,9 +254,27 @@ class Harness:
             tool_resolver=self.tool_resolver(),
             compact_model=self.compact_model,
             subagents=self.subagent_launcher(self),
-            teammates=self.subagent_runner,
+            team=self.team_mailbox(self),
+            lead_inbox=self.lead_inbox(db),
             session_factory=self.session_factory,
             rebuild=rebuild,
+        )
+
+    def team_runtime(self) -> TeamRuntime:
+        """团队邮箱运行时：团队工具的写入与唤醒、队友激活、lead 自动回合与周期兜底。
+
+        队友激活与自动回合以会话所有者的身份运行，lead 运行时与子代理运行器都按本装配现建；
+        无状态，每次现建即可。
+        """
+
+        def lead(db: AsyncSession, user_id: int, workspace_id: int) -> AgentRuntime:
+            return self.agent_runtime(db, user_id=user_id, workspace_id=workspace_id)
+
+        return TeamRuntime(
+            session_factory=self.session_factory,
+            runners=self.subagent_runner,
+            lead=lead,
+            max_auto_turns=settings.team_max_auto_turns,
         )
 
     def tool_resolver(self) -> TurnToolResolver:
@@ -293,6 +318,7 @@ class Harness:
             models=self.models(db),
             tools=self.tools,
             subagent_model=self.subagent_model,
+            team=self.team_mailbox(self),
         )
 
     def workflow_runtime(
@@ -439,6 +465,8 @@ def builtin_harness() -> Harness:
         compact_model=_env_compact_model,
         subagent_model=resolve_subagent_model,
         subagent_launcher=IsolatedSubAgentLauncher,
+        team_mailbox=Harness.team_runtime,
+        lead_inbox=TeamLeadInbox,
         scoped_tools=_scoped_tool_sources(),
         mcp_connector=mcp_connector,
     )

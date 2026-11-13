@@ -363,7 +363,10 @@ async def test_cross_process_cancel_restores_partial_from_snapshot(
         await db.commit()
     # 持有者在另一个进程:只有它写进事件流的事件,本进程注册表里没有它的任务。
     bus = execution.RunStreamBus(
-        store, str(turn_id), execution.TurnOffsets(turn_id, owner), restore(None, [])
+        store,
+        str(turn_id),
+        execution.RunOffsets(turn_id, owner, execution.TurnLeases()),
+        restore(None, []),
     )
     await bus.emit(RunEvent.run_started(str(turn_id), session_id))
     await bus.emit(StreamEvent.turn_start(_LEAD, session_id))
@@ -392,9 +395,7 @@ async def test_cross_process_cancel_restores_partial_from_snapshot(
     # 持有者随后提交终态时被隔离,不会再写消息或改状态。
     with pytest.raises(LeaseLostError):
         async with shared.session() as db:
-            await SessionService(db).finish_turn_execution(
-                session_id, turn_id, owner, partial=[]
-            )
+            await SessionService(db).finish_turn_execution(session_id, turn_id, owner, partial=[])
     assert len(await _rows(shared, session_id)) == 4
 
     frames = [frame async for frame in turn_follow.subscribe_turn(turn_id)]
@@ -609,7 +610,7 @@ def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
     runtime.bus = NullStreamBus()
     # 交互取消用不到审核、Plan、权限与回合模型，这里只给出流程组装需要的占位。
     runtime.configuration = TurnConfiguration.for_lead(
-        db, tools=builtin_tool_set(), subagents=None
+        db, tools=builtin_tool_set(), subagents=None, team=None
     )
     runtime.reviewer = None
     runtime.plan_service = None

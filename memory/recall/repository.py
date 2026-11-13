@@ -63,7 +63,8 @@ class MemoryRecallRepository:
         *,
         limit: int,
     ) -> list[str]:
-        """读取最近原始用户请求，不包含 Hook continuation 或 Recall 注入。"""
+        """读取最近原始用户请求，不包含 Hook continuation、Recall 注入，
+        也不包含队友消息触发的自动回合起始消息（那是队友消息摘要，不是用户的话）。"""
         stmt = (
             select(SessionMessage.content)
             .join(
@@ -74,6 +75,7 @@ class MemoryRecallRepository:
                 SessionTurnRecord.session_id == session_id,
                 SessionTurnRecord.workspace_id == workspace_id,
                 SessionTurnRecord.user_id == user_id,
+                SessionTurnRecord.origin == "user",
                 SessionTurnRecord.is_deleted.is_(False),
                 SessionMessage.session_id == session_id,
                 SessionMessage.turn_id == SessionTurnRecord.id,

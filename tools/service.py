@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.errors import AgentException
 from core.event_bus import StreamBus
 from core.events import ORCHESTRATOR_ACTOR, Actor
-from harness.app.ports import SubAgentLauncher
+from harness.app.ports import SubAgentLauncher, TeamMailbox
 from harness.app.tool_set import ToolSet, platform_tools
 from harness.domain.review import check_capability
 from harness.domain.tool import ScopedGrant, ShellAccess, ToolContext, ToolOutput, ToolProfile
@@ -360,6 +360,7 @@ class ToolService:
         round_tool_names: frozenset[str] | None = None,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
+        team: TeamMailbox | None = None,
     ) -> ToolOutput:
         """执行工具并记录调用状态。
 
@@ -496,6 +497,7 @@ class ToolService:
                 shell_tmp_root=shell_tmp_root,
                 subagents=subagents,
                 scoped=scoped,
+                team=team,
             )
             output = await tool.execute(input_args, ctx)
         except Exception as exc:

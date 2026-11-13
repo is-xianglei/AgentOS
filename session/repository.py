@@ -13,9 +13,11 @@ from session.models import SessionMessage, SessionRecord, SessionSnapshot, Sessi
 from task.models import TaskRecord
 from team.models import (
     SubAgentRunRecord,
+    TeamActivationRecord,
     TeamMemberRecord,
     TeamMessageRecord,
     TeamRecord,
+    TeamRequestRecord,
 )
 from tools.models import ToolCallRecord
 
@@ -30,6 +32,8 @@ _SESSION_CHILD_MODELS = (
     TeamRecord,
     TeamMemberRecord,
     TeamMessageRecord,
+    TeamActivationRecord,
+    TeamRequestRecord,
     SubAgentRunRecord,
     PermissionRuleRecord,
     RuntimeSuspensionRecord,
@@ -334,14 +338,16 @@ class SessionRepository:
         user_id: int,
         workspace_id: int,
         started_message_id: int,
+        origin: str = "user",
     ) -> SessionTurnRecord:
-        """创建运行中的交互轮次。"""
+        """创建运行中的交互轮次；origin=team 表示由队友消息自动触发。"""
         turn = SessionTurnRecord(
             session_id=session_id,
             user_id=user_id,
             workspace_id=workspace_id,
             status="running",
             started_message_id=started_message_id,
+            origin=origin,
         )
         self.db.add(turn)
         await self.db.flush()
@@ -531,6 +537,21 @@ class SessionRepository:
             )
         stmt = select(SessionTurnRecord.id).where(condition)
         return list((await self.db.execute(stmt)).scalars())
+
+    async def get_running_team_turn_id(self, session_id: int) -> UUID | None:
+        """执行中的自动回合:origin=team、仍是 running 且租约有效。"""
+        stmt = (
+            select(SessionTurnRecord.id)
+            .where(
+                SessionTurnRecord.session_id == session_id,
+                SessionTurnRecord.origin == "team",
+                SessionTurnRecord.status == "running",
+                _lease_active(),
+            )
+            .order_by(desc(SessionTurnRecord.started_message_id))
+            .limit(1)
+        )
+        return (await self.db.execute(stmt)).scalar_one_or_none()
 
     async def get_latest_turn_lease_state(
         self,

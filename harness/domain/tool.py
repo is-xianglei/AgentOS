@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from core.event_bus import StreamBus
-    from harness.app.ports import SubAgentLauncher
+    from harness.app.ports import SubAgentLauncher, TeamMailbox
 
 ToolProfile = Literal[
     "lead",
@@ -170,6 +170,8 @@ class ToolContext:
     subagents: SubAgentLauncher | None = None
     # 本执行的作用域工具，由运行时经工具网关注入，留给 Agent 工具交给子执行；None 表示没有。
     scoped: ScopedGrant | None = None
+    # 团队邮箱，由运行时经工具网关注入；只有团队写工具读取，缺失时报错而不回落。
+    team: TeamMailbox | None = None
 
 
 class Tool(ABC):

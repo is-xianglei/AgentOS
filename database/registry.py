@@ -45,9 +45,11 @@ from skill.models import SkillRecord  # noqa: F401
 from task.models import TaskRecord  # noqa: F401
 from team.models import (  # noqa: F401
     SubAgentRunRecord,
+    TeamActivationRecord,
     TeamMemberRecord,
     TeamMessageRecord,
     TeamRecord,
+    TeamRequestRecord,
 )
 from tools.models import ToolCallRecord, ToolRecord  # noqa: F401
 from user.models import UserRecord  # noqa: F401

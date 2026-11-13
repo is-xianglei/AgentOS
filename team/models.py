@@ -1,10 +1,30 @@
 from datetime import datetime
 from typing import ClassVar
+from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database.base import Base
+
+# 成员状态：working 有待处理的工作（正在激活或等待认领），idle 空闲等消息，shutdown 已关停。
+MEMBER_STATUSES = ("working", "idle", "shutdown")
+# 激活状态：running 执行中；completed 正常转空闲或关停；failed 出错；interrupted 被中断（进程关闭或失联）。
+ACTIVATION_STATUSES = ("running", "completed", "failed", "interrupted")
+# lead 是主 Agent 在团队里的固定名字，没有成员记录。
+LEAD_NAME = "lead"
 
 
 class TeamRecord(Base):
@@ -32,7 +52,13 @@ class TeamRecord(Base):
 
 class TeamMemberRecord(Base):
     __tablename__ = "team_members"
-    __table_args__: ClassVar[dict[str, str]] = {"comment": "会话团队成员"}
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('working', 'idle', 'shutdown')",
+            name="ck_team_members_status",
+        ),
+        {"comment": "会话团队成员"},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员ID")
     session_id: Mapped[int] = mapped_column(
@@ -48,7 +74,12 @@ class TeamMemberRecord(Base):
     )
     name: Mapped[str] = mapped_column(String(120), index=True, comment="成员名称")
     role: Mapped[str] = mapped_column(String(120), comment="成员角色")
-    status: Mapped[str] = mapped_column(String(32), default="idle", index=True, comment="成员状态")
+    status: Mapped[str] = mapped_column(
+        String(32),
+        default="idle",
+        index=True,
+        comment="成员状态: working 有待处理的工作 / idle 空闲等消息 / shutdown 已关停",
+    )
     agent_type: Mapped[str | None] = mapped_column(
         String(120),
         nullable=True,
@@ -60,11 +91,38 @@ class TeamMemberRecord(Base):
         nullable=True,
         comment="成员对话历史 JSON,用于跨请求恢复",
     )
+    activation_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        # 与 team_activations.member_id 互相引用，建表时外键须延后创建。
+        ForeignKey(
+            "team_activations.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_team_members_activation_id_team_activations",
+        ),
+        nullable=True,
+        comment="最近一次激活ID,该激活 running 且租约有效时成员不能再被认领",
+    )
+    autonomous_cycles: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        comment="自上次收到 lead 消息以来完成的工作周期数,达到上限后只转空闲不再续跑",
+    )
 
 
 class TeamMessageRecord(Base):
     __tablename__ = "team_messages"
-    __table_args__: ClassVar[dict[str, str]] = {"comment": "会话团队消息"}
+    __table_args__ = (
+        # 收件只扫未读，部分索引不随已读历史增长。
+        Index(
+            "ix_team_messages_unread",
+            "session_id",
+            "recipient",
+            postgresql_where=text("read_at IS NULL"),
+        ),
+        {"comment": "会话团队消息"},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="消息ID")
     session_id: Mapped[int] = mapped_column(
@@ -74,18 +132,131 @@ class TeamMessageRecord(Base):
     )
     sender: Mapped[str] = mapped_column(String(120), index=True, comment="发送方")
     recipient: Mapped[str] = mapped_column(String(120), index=True, comment="接收方")
-    message_type: Mapped[str] = mapped_column(String(64), default="direct", comment="消息类型")
+    message_type: Mapped[str] = mapped_column(
+        String(64),
+        default="message",
+        comment=(
+            "消息类型: message / broadcast / shutdown_request / shutdown_response / "
+            "plan_approval_response / idle_notification"
+        ),
+    )
     content: Mapped[str] = mapped_column(Text, comment="消息内容")
-    consumer_instance_id: Mapped[str | None] = mapped_column(
-        String(120),
+    request_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "team_requests.id",
+            ondelete="SET NULL",
+            name="fk_team_messages_request_id_team_requests",
+        ),
         nullable=True,
-        index=True,
-        comment="限定消费实例ID",
+        comment="关联的协议请求ID,仅关停请求与回应填写",
     )
     read_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
         comment="读取时间",
+    )
+
+
+class TeamActivationRecord(Base):
+    """队友的一次激活：相当于队友的回合，租约、事件流与收尾复用后台执行包装层。"""
+
+    __tablename__ = "team_activations"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'completed', 'failed', 'interrupted')",
+            name="ck_team_activations_status",
+        ),
+        # 孤儿回收只扫持有租约的行。
+        Index(
+            "ix_team_activations_lease_expires_at",
+            "lease_expires_at",
+            postgresql_where=text("lease_owner IS NOT NULL"),
+        ),
+        {"comment": "团队成员激活记录"},
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4, comment="激活ID"
+    )
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        index=True,
+        comment="所属会话ID",
+    )
+    member_id: Mapped[int] = mapped_column(
+        ForeignKey("team_members.id", ondelete="CASCADE"),
+        index=True,
+        comment="被激活的成员ID",
+    )
+    status: Mapped[str] = mapped_column(
+        String(32),
+        default="running",
+        comment="激活状态: running / completed / failed / interrupted",
+    )
+    lease_owner: Mapped[str | None] = mapped_column(
+        String(160),
+        nullable=True,
+        comment="执行租约持有者(进程实例ID加执行ID),为空表示没有执行中的任务",
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="执行租约到期时间,心跳续约,过期后可被回收",
+    )
+    last_event_offset: Mapped[int] = mapped_column(
+        BigInteger,
+        default=0,
+        server_default=text("0"),
+        comment="已分配的最大事件offset",
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="激活结束时间",
+    )
+    error_message: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="激活失败原因",
+    )
+
+
+class TeamRequestRecord(Base):
+    """团队协议请求：关停握手，状态持久化，回应按 request_id 关联。"""
+
+    __tablename__ = "team_requests"
+    __table_args__ = (
+        CheckConstraint("kind IN ('shutdown')", name="ck_team_requests_kind"),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')",
+            name="ck_team_requests_status",
+        ),
+        {"comment": "团队协议请求"},
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4, comment="请求ID"
+    )
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        index=True,
+        comment="所属会话ID",
+    )
+    kind: Mapped[str] = mapped_column(String(32), comment="请求类型: shutdown")
+    requester: Mapped[str] = mapped_column(String(120), comment="发起方")
+    target: Mapped[str] = mapped_column(String(120), index=True, comment="目标成员")
+    status: Mapped[str] = mapped_column(
+        String(16),
+        default="pending",
+        comment="请求状态: pending / approved / rejected",
+    )
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True, comment="请求附言")
+    response: Mapped[str | None] = mapped_column(Text, nullable=True, comment="回应附言")
+    responded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="回应时间",
     )
 
 

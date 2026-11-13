@@ -98,6 +98,11 @@ class StoredTurn(Protocol):
     def status(self) -> str: ...
 
     @property
+    def origin(self) -> str:
+        """轮次来源：user 用户发言 / team 队友消息自动触发。"""
+        ...
+
+    @property
     def started_message_id(self) -> int: ...
 
 
@@ -203,6 +208,28 @@ class TurnStateStore(SessionOptionsReader, Protocol):
         content: str,
     ) -> tuple[StoredTurn, StoredMessage]:
         """原样保存用户输入并创建轮次，返回轮次与起始用户消息。"""
+        ...
+
+    async def lock_for_team_turn(
+        self,
+        session_id: int,
+        max_auto_turns: int,
+    ) -> StoredSession | None:
+        """加行锁判断能否起一个由队友消息触发的 lead 回合：会话空闲、未绑定 Workflow、非极速模式、
+        自上次用户发言以来的自动回合数未达上限；不能起时返回 None。"""
+        ...
+
+    async def start_team_turn(self, session: StoredSession, content: str) -> StoredTurn:
+        """在已加锁的会话上写入团队消息摘要作为起始用户消息，建 origin=team 的轮次，
+        会话改为 running，自动回合计数加一。"""
+        ...
+
+    async def running_team_turn(self, session_id: int) -> UUID | None:
+        """会话中执行中的自动回合；用户发言时据此先中断它。"""
+        ...
+
+    async def latest_turn_id(self, session_id: int) -> UUID | None:
+        """会话最新一轮 lead 回合，队友激活据此继承冻结的记忆；尚无轮次时返回 None。"""
         ...
 
     async def get_turn(self, turn_id: UUID) -> StoredTurn | None: ...

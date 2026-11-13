@@ -2,10 +2,12 @@
 
 两条路径共用 _tail:XREAD BLOCK 等新事件;Stream 头部被裁剪越过游标时重发 run_snapshot;
 没有执行中的任务且迟迟等不到 run_end(写入方与回收方都失败)时,按数据库状态合成 run_end。
+lead 回合与队友激活的事件流形状相同,只是执行状态分别从 session_turns 与 team_activations 读取。
+会话团队流只承载通知(新激活、新的自动回合),按游标持续跟随,不会结束。
 """
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -18,9 +20,12 @@ from core.run_events import (
     get_run_event_store,
 )
 from core.run_state import TurnState, restore, snapshot_frame
+from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
 from harness.app.session_port import TurnExecutionState
 from runtime.execution import run_end_status, run_in_session
+from runtime.team import team_stream_key
+from team.service import TeamService
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +33,17 @@ logger = logging.getLogger(__name__)
 _ORPHAN_IDLE_POLLS = 3
 
 
-async def _execution(turn_id: UUID) -> TurnExecutionState | None:
+# 按执行 ID 读业务状态与是否有执行中的任务;lead 回合与队友激活各一个实现。
+type ExecutionProbe = Callable[[UUID], Awaitable[TurnExecutionState | None]]
+
+
+async def _turn_execution(turn_id: UUID) -> TurnExecutionState | None:
     return await run_in_session(lambda store: store.get_turn_execution(turn_id))
+
+
+async def _activation_execution(activation_id: UUID) -> TurnExecutionState | None:
+    async with AsyncSessionLocal() as db:
+        return await TeamService(db).get_activation_execution(activation_id)
 
 
 def _synth_run_end(
@@ -68,6 +82,7 @@ async def _tail(
     turn_id: UUID,
     cursor: str,
     last_seq: int,
+    probe: ExecutionProbe,
     ended: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """ended 是已折叠进快照、但尚未下发的最近一次 run_end(订阅时执行方正在清租约)。"""
@@ -77,7 +92,7 @@ async def _tail(
         if not batch:
             # 读超时：仍有执行中的任务就继续等；否则补发已知的 run_end，
             # 连续空等若干轮仍无结果时按数据库状态合成 run_end。
-            execution = await _execution(turn_id)
+            execution = await probe(turn_id)
             if execution is not None and execution.executing:
                 idle_polls = 0
                 continue
@@ -114,15 +129,43 @@ async def _tail(
 async def follow_execution(handle: ExecutionHandle) -> AsyncIterator[dict[str, Any]]:
     """流式接口:从本次执行起点跟随;第一帧是带 turn_id 的 run_started。"""
     store = get_run_event_store()
-    async for event in _tail(store, handle.turn_id, handle.start_cursor, handle.start_offset):
+    async for event in _tail(
+        store, handle.turn_id, handle.start_cursor, handle.start_offset, _turn_execution
+    ):
         yield event
 
 
 async def subscribe_turn(turn_id: UUID) -> AsyncIterator[dict[str, Any]]:
-    """订阅接口:先发 run_snapshot,再跟随;已无执行中任务且已有 run_end 时补发后结束。"""
+    """订阅 lead 回合:先发 run_snapshot,再跟随;已无执行中任务且已有 run_end 时补发后结束。"""
+    async for event in _subscribe(turn_id, _turn_execution):
+        yield event
+
+
+async def subscribe_activation(activation_id: UUID) -> AsyncIterator[dict[str, Any]]:
+    """订阅队友激活:语义与 subscribe_turn 相同,事件的 turn_id 字段即激活 ID。"""
+    async for event in _subscribe(activation_id, _activation_execution):
+        yield event
+
+
+async def follow_team_notifications(
+    session_id: int,
+    after: str | None,
+) -> AsyncIterator[dict[str, Any]]:
+    """跟随会话团队流:从 after 游标之后(缺省从流里现存的第一条)持续推送,每帧带 cursor 供续订。"""
+    store = get_run_event_store()
+    key = team_stream_key(session_id)
+    cursor = after or START_CURSOR
+    while True:
+        batch = await store.wait(key, cursor, timeout_ms=STREAM_BLOCK_MS)
+        for entry_cursor, event in batch:
+            cursor = entry_cursor
+            yield {**event, "cursor": entry_cursor}
+
+
+async def _subscribe(turn_id: UUID, probe: ExecutionProbe) -> AsyncIterator[dict[str, Any]]:
     store = get_run_event_store()
     state, cursor, exists = await _capture_state(store, turn_id)
-    execution = await _execution(turn_id)
+    execution = await probe(turn_id)
     executing = execution is not None and execution.executing
     if not exists and not executing:
         # key 已过期:明确告知客户端改用消息历史接口加载。
@@ -140,5 +183,5 @@ async def subscribe_turn(turn_id: UUID) -> AsyncIterator[dict[str, Any]]:
     if state.run_end is not None and not executing:
         yield state.run_end
         return
-    async for event in _tail(store, turn_id, cursor, state.last_offset, state.run_end):
+    async for event in _tail(store, turn_id, cursor, state.last_offset, probe, state.run_end):
         yield event

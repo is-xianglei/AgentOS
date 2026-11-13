@@ -17,6 +17,7 @@ from harness.app.ports import (
     ModelSettings,
     ResolvedModel,
     SubAgentLauncher,
+    TeamMailbox,
 )
 from harness.app.session_port import StoredSession
 from harness.app.tool_resolver import ResolvedScope
@@ -70,6 +71,7 @@ class TurnConfiguration:
         *,
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
+        team: TeamMailbox | None,
         resolved: ResolvedScope | None = None,
         mode_slug: str = "standard",
         delegate_catalog: str | None = None,
@@ -81,13 +83,15 @@ class TurnConfiguration:
         """默认 Agent（会话未绑定自建 Agent）：完整工具集，可以委派。
 
         tools 是组装根注入的平台工具集；subagents 是 Agent 工具用的子代理启动器，None 表示本回合
-        不能启动子代理（Agent 工具被调用时报错）；resolved 为 None 表示只用平台工具。
+        不能启动子代理（Agent 工具被调用时报错）；team 是团队邮箱，None 表示本回合不能写团队
+        （团队写工具被调用时报错）；resolved 为 None 表示只用平台工具。
         """
         return cls._assemble(
             db,
             tools=tools,
             resolved=resolved,
             subagents=subagents,
+            team=team,
             mode_slug=mode_slug,
             agent=None,
             delegate_catalog=delegate_catalog,
@@ -105,6 +109,7 @@ class TurnConfiguration:
         *,
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
+        team: TeamMailbox | None,
         resolved: ResolvedScope | None = None,
         mode_slug: str = "standard",
         model: ResolvedModel | None = None,
@@ -118,6 +123,7 @@ class TurnConfiguration:
             tools=tools,
             resolved=resolved,
             subagents=subagents,
+            team=team,
             mode_slug=mode_slug,
             agent=agent,
             delegate_catalog=None,
@@ -135,6 +141,7 @@ class TurnConfiguration:
         tools: ToolSet,
         resolved: ResolvedScope | None,
         subagents: SubAgentLauncher | None,
+        team: TeamMailbox | None,
         mode_slug: str,
         agent: AgentRuntimeConfig | None,
         delegate_catalog: str | None,
@@ -192,6 +199,7 @@ class TurnConfiguration:
             agent_id=agent_id,
             allowed_skill_names=allowed_skill_names,
             subagents=subagents,
+            team=team,
             scoped=grant,
         )
         return cls(
@@ -278,12 +286,14 @@ async def configure_turn(
     models: ModelResolver,
     tools: ToolSet,
     subagents: SubAgentLauncher | None,
+    team: TeamMailbox | None,
     injected: ModelClient | None = None,
     resolved: ResolvedScope | None = None,
 ) -> TurnConfiguration:
     """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
-    models、tools、subagents 由运行时转交组装根注入的模型解析器、平台工具集与子代理启动器。
+    models、tools、subagents、team 由运行时转交组装根注入的模型解析器、平台工具集、子代理启动器
+    与团队邮箱。
     injected 是构造运行时注入的客户端：此时不解析模型，模型参数取客户端自带的默认值，
     也不改压缩模型与阈值，但 Agent 绑定、委派目录与工具边界照常计算。
     resolved 是后台执行体本回合解析出的作用域工具；None 表示只用平台工具（请求路径不解析）。
@@ -305,6 +315,7 @@ async def configure_turn(
         "tools": tools,
         "resolved": resolved,
         "subagents": subagents,
+        "team": team,
         "mode_slug": mode_slug,
         "model": model,
         "compact_model": compact_model,
