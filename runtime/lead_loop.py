@@ -371,11 +371,13 @@ async def run_lead_turn(
         else:
             skill_ids = None
         skills_catalog = await SkillService(deps.db).get_catalog(deps.workspace_id, skill_ids)
-    # 可委派 Agent 目录已在回合配置的 lead 分支加载;极速模式没有 Agent 工具,不注入。
+    # 可委派 Agent 目录与 Team 名单已在回合配置的 lead 分支加载;极速模式没有 Agent 与团队工具,不注入。
     if turbo:
         delegate_catalog = None
+        team_roster = None
     else:
         delegate_catalog = configuration.delegate_catalog
+        team_roster = configuration.team_roster
 
     if turbo:
         memory_recall = None
@@ -413,6 +415,7 @@ async def run_lead_turn(
         today=date.today(),
         skills_catalog=skills_catalog,
         delegate_catalog=delegate_catalog,
+        team_roster=team_roster,
         session_prompt=session_prompt,
         memory=memory_recall,
         plan_content=active_plan.content if active_plan is not None else None,

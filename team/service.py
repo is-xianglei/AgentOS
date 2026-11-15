@@ -6,10 +6,11 @@
 本服务只 flush 不提交：工具写入由团队邮箱在短事务里提交，激活收尾由激活执行提交。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +37,8 @@ from team.subagent_run_repository import SubAgentRunRepository
 TEAMMATE_MAX_AUTONOMOUS_CYCLES = 8
 # 广播的收件人写法。
 BROADCAST_RECIPIENT = "*"
+# 运行时团队名的最大长度（teams.team_name）。
+TEAM_NAME_MAX_LENGTH = 120
 # 工具可以发送的消息类型；idle_notification 只由系统在队友转空闲时发出。
 SENDABLE_TYPES = frozenset(
     {"message", "shutdown_request", "shutdown_response", "plan_approval_response"}
@@ -50,15 +53,32 @@ class CycleOutcome(StrEnum):
     SHUTDOWN = "shutdown"
 
 
+class RosterEntry(Protocol):
+    """Team 名单里的一名成员；team_definition 域的 TeamRosterMember 天然满足。"""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def role(self) -> str: ...
+
+    @property
+    def agent_id(self) -> int: ...
+
+
 @dataclass(frozen=True)
 class ActivationClaim:
-    """认领到的一次激活：提交后由运行时据此启动后台执行。"""
+    """认领到的一次激活：提交后由运行时据此启动后台执行。
+
+    agent_id 非空表示 Team 名单里的自建 Agent，此时 agent_type 为空；否则按内置类型 agent_type 运行。
+    """
 
     activation_id: UUID
     session_id: int
     member_name: str
-    agent_type: str
+    agent_type: str | None
     owner: str
+    agent_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -205,8 +225,15 @@ class TeamService:
 
         新成员的初始任务作为历史首条；已空闲或已关停的同名成员复活，保留历史，
         新任务作为 lead 的消息投递；仍在工作的同名成员拒绝重复派生，应改用 SendMessage 追加任务。
+        Team 会话的成员由名单固定，一律拒绝（回合工具已去掉 TeamSpawn，这里是第二道防线）。
         """
-        await self.session_service.get_required(session_id)
+        session = await self.session_service.get_required(session_id)
+        if session.team_definition_id is not None:
+            raise AgentException.message(
+                "本会话的成员由 Team 名单固定，不能派生新队友；请用 SendMessage 给名单成员分派任务",
+                {"name": name},
+                status_code=409,
+            )
         self._validate_member_input(name, role, prompt)
         team = await self.get_or_create_team(
             session_id,
@@ -245,6 +272,41 @@ class TeamService:
         )
         return member, Delivery(messages=(message,), wake_lead=False, wake_members=True)
 
+    async def seed_roster(
+        self,
+        session_id: int,
+        *,
+        team_name: str,
+        members: Sequence[RosterEntry],
+        creator_id: str | None,
+    ) -> TeamRecord:
+        """新建 Team 会话时预建运行时团队与名单成员，与发消息准入同一事务，提交由调用方负责。
+
+        成员为 idle、带 agent_id、没有子代理类型与初始任务；lead 收件箱为空，周期兜底不会认领它们，
+        也不会起自动回合，lead 用 SendMessage 分派后才激活。会话刚由同一事务建出，不再复查存在性。
+        """
+        # teams.team_name 是 String(120)，Team 定义名最长 128，超出部分截掉，只作展示。
+        team = await self.repo.create_team(
+            session_id, team_name[:TEAM_NAME_MAX_LENGTH], "user", creator_id
+        )
+        for member in members:
+            await self.repo.create_member(
+                session_id,
+                team.id,
+                name=member.name,
+                role=member.role,
+                agent_type=None,
+                prompt=None,
+                agent_id=member.agent_id,
+                status="idle",
+            )
+        return team
+
+    async def list_roster(self, session_id: int) -> list[TeamMemberRecord]:
+        """Team 会话的名单成员（按预建顺序），供 lead 系统提示渲染；会话存在性由调用方保证。"""
+        members = await self.repo.list_members(session_id)
+        return [member for member in members if member.agent_id is not None]
+
     def _validate_member_input(self, name: str, role: str, prompt: str) -> None:
         if not name.strip():
             raise AgentException.message("成员名称不能为空")
@@ -269,7 +331,8 @@ class TeamService:
         approve: bool | None = None,
     ) -> Delivery:
         """团队工具的统一发送入口：普通消息、广播、计划批复、关停请求与关停回应。"""
-        await self.session_service.get_required(session_id)
+        session = await self.session_service.get_required(session_id)
+        team_session = session.team_definition_id is not None
         if message_type not in SENDABLE_TYPES:
             raise AgentException.message("消息类型无效", {"message_type": message_type})
         if not content.strip():
@@ -285,12 +348,16 @@ class TeamService:
         if recipient == sender:
             raise AgentException.message("不能给自己发消息")
         if message_type == "shutdown_request":
-            return await self._request_shutdown(session_id, sender, recipient, content)
+            return await self._request_shutdown(
+                session_id, sender, recipient, content, team_session=team_session
+            )
         if message_type == "shutdown_response":
             return await self._respond_shutdown(
                 session_id, sender, recipient, content, request_id, approve
             )
-        message = await self._deliver(session_id, sender, recipient, content, message_type)
+        message = await self._deliver(
+            session_id, sender, recipient, content, message_type, team_session=team_session
+        )
         return self._delivery((message,))
 
     async def notify_lead(self, session_id: int, sender: str, content: str) -> TeamMessageRecord:
@@ -311,17 +378,30 @@ class TeamService:
         content: str,
         message_type: str,
         request_id: UUID | None = None,
+        *,
+        team_session: bool = False,
     ) -> TeamMessageRecord:
-        """锁收件人成员行后写入，收件人空闲时改回 working；与转空闲互斥，不会错过唤醒。"""
+        """锁收件人成员行后写入，收件人空闲时改回 working；与转空闲互斥，不会错过唤醒。
+
+        已关停的收件人拒收；Team 会话没有 TeamSpawn，lead 发普通消息即让名单成员复活（改回 working）。
+        """
         if recipient != LEAD_NAME:
             member = await self.repo.lock_member(session_id, recipient)
             if member is None:
                 raise AgentException.message("接收方不存在", {"recipient": recipient})
             if member.status == "shutdown":
-                raise AgentException.message(
-                    "接收方已关停，如需继续请用 TeamSpawn 重新派生",
-                    {"recipient": recipient},
-                )
+                if not team_session:
+                    raise AgentException.message(
+                        "接收方已关停，如需继续请用 TeamSpawn 重新派生",
+                        {"recipient": recipient},
+                    )
+                if sender != LEAD_NAME or message_type != "message":
+                    raise AgentException.message(
+                        "接收方已关停，只有 lead 发普通消息才能让它重新开工",
+                        {"recipient": recipient},
+                    )
+                member.status = "working"
+                member.autonomous_cycles = 0
             # 自主周期用尽的队友只被 lead 唤醒，队友之间的消息留在收件箱里等它下次工作时处理。
             wakeable = (
                 sender == LEAD_NAME or member.autonomous_cycles < TEAMMATE_MAX_AUTONOMOUS_CYCLES
@@ -354,6 +434,8 @@ class TeamService:
         sender: str,
         recipient: str,
         reason: str,
+        *,
+        team_session: bool,
     ) -> Delivery:
         """关停握手第一步：只有 lead 能发起，建请求后带 request_id 投递给目标队友。"""
         if sender != LEAD_NAME:
@@ -368,7 +450,13 @@ class TeamService:
             reason=reason,
         )
         message = await self._deliver(
-            session_id, sender, recipient, reason, "shutdown_request", request.id
+            session_id,
+            sender,
+            recipient,
+            reason,
+            "shutdown_request",
+            request.id,
+            team_session=team_session,
         )
         return self._delivery((message,))
 
@@ -445,13 +533,18 @@ class TeamService:
         for member in await self.repo.lock_claimable_members(session_id):
             owner = new_owner()
             activation = await self.repo.create_activation(member, owner, lease_seconds)
+            # 名单成员按自建 Agent 运行；内置类型队友缺类型时回落 general-purpose。
+            agent_type = member.agent_type
+            if member.agent_id is None:
+                agent_type = agent_type or "general-purpose"
             claims.append(
                 ActivationClaim(
                     activation_id=activation.id,
                     session_id=session_id,
                     member_name=member.name,
-                    agent_type=member.agent_type or "general-purpose",
+                    agent_type=agent_type,
                     owner=owner,
+                    agent_id=member.agent_id,
                 )
             )
         return claims

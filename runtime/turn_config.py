@@ -22,10 +22,15 @@ from harness.app.ports import (
 from harness.app.session_port import StoredSession
 from harness.app.tool_resolver import ResolvedScope
 from harness.app.tool_set import ToolSet
+from harness.domain.prompts.team import render_team_roster
 from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from harness.domain.tool import ScopedGrant, ToolBinding, ToolProfile, select_scoped
 from model_service.policy import TURBO_ALLOWED_TOOLS
+from team.service import TeamService
 from tools.gateway import ToolGateway
+
+# Team 会话的成员由名单固定：本回合可见工具去掉建团队与派生队友，按名查策略的全集不裁。
+TEAM_SESSION_HIDDEN_TOOLS: tuple[str, ...] = ("TeamCreate", "TeamSpawn")
 
 
 @dataclass(frozen=True)
@@ -43,7 +48,9 @@ class TurnConfiguration:
     - scoped：本回合解析出的作用域工具与故障；请求路径和未解析时为 ResolvedScope.platform_only；
     - model：主模型，注入客户端时取客户端自带的默认参数，按会话配置之前为 None；
     - compact_model、compact_threshold：解析出的压缩模型与阈值，注入客户端时为 None，沿用压缩服务现值；
-    - database_model：模型来自工作区模型配置，此时端点自带模型名，不再用 Agent 或会话上的模型名覆盖。
+    - database_model：模型来自工作区模型配置，此时端点自带模型名，不再用 Agent 或会话上的模型名覆盖；
+    - team_roster：Team 会话的成员名单（已渲染），非空时本回合工具去掉 TeamCreate、TeamSpawn，
+      只有默认 Agent 的 Team 会话才有。
     """
 
     mode_slug: str
@@ -63,6 +70,7 @@ class TurnConfiguration:
     compact_model: ResolvedModel | None
     compact_threshold: int | None
     database_model: bool
+    team_roster: str | None = None
 
     @classmethod
     def for_lead(
@@ -79,12 +87,13 @@ class TurnConfiguration:
         compact_model: ResolvedModel | None = None,
         compact_threshold: int | None = None,
         database_model: bool = False,
+        team_roster: str | None = None,
     ) -> TurnConfiguration:
         """默认 Agent（会话未绑定自建 Agent）：完整工具集，可以委派。
 
         tools 是组装根注入的平台工具集；subagents 是 Agent 工具用的子代理启动器，None 表示本回合
         不能启动子代理（Agent 工具被调用时报错）；team 是团队邮箱，None 表示本回合不能写团队
-        （团队写工具被调用时报错）；resolved 为 None 表示只用平台工具。
+        （团队写工具被调用时报错）；resolved 为 None 表示只用平台工具；team_roster 非空表示 Team 会话。
         """
         return cls._assemble(
             db,
@@ -99,6 +108,7 @@ class TurnConfiguration:
             compact_model=compact_model,
             compact_threshold=compact_threshold,
             database_model=database_model,
+            team_roster=team_roster,
         )
 
     @classmethod
@@ -131,6 +141,7 @@ class TurnConfiguration:
             compact_model=compact_model,
             compact_threshold=compact_threshold,
             database_model=database_model,
+            team_roster=None,
         )
 
     @classmethod
@@ -149,6 +160,7 @@ class TurnConfiguration:
         compact_model: ResolvedModel | None,
         compact_threshold: int | None,
         database_model: bool,
+        team_roster: str | None,
     ) -> TurnConfiguration:
         if resolved is None:
             resolved = ResolvedScope.platform_only(tools)
@@ -177,6 +189,8 @@ class TurnConfiguration:
             skill_ids = agent.skill_ids
             allowed_skill_names = frozenset(agent.skill_names)
             tools = base_tools.only(*runtime_names)
+        if team_roster is not None:
+            tools = tools.without(*TEAM_SESSION_HIDDEN_TOOLS)
         if mode_slug == "turbo":
             tools = tools.only(*TURBO_ALLOWED_TOOLS)
             allowed_skill_names = frozenset()
@@ -220,6 +234,7 @@ class TurnConfiguration:
             compact_model=compact_model,
             compact_threshold=compact_threshold,
             database_model=database_model,
+            team_roster=team_roster,
         )
 
     @property
@@ -324,9 +339,15 @@ async def configure_turn(
     }
     session_agent_id = getattr(session, "agent_id", None)
     if session_agent_id is None:
-        # 只有默认 Agent 能委派,可委派目录只在这个分支加载。
+        # 只有默认 Agent 能委派,可委派目录只在这个分支加载;Team 会话的 lead 也是默认 Agent。
         delegate_catalog = await load_delegate_catalog(db, workspace_id)
-        return TurnConfiguration.for_lead(db, delegate_catalog=delegate_catalog, **model_fields)
+        team_roster = await load_team_roster(db, session)
+        return TurnConfiguration.for_lead(
+            db,
+            delegate_catalog=delegate_catalog,
+            team_roster=team_roster,
+            **model_fields,
+        )
     if workspace_id is None:
         raise AgentException.message("缺少可信工作区上下文")
     agent = await AgentDefinitionService(db).get_runtime_config(workspace_id, session_agent_id)
@@ -365,3 +386,14 @@ async def load_delegate_catalog(db: AsyncSession, workspace_id: int | None) -> s
     if not lines:
         return None
     return "\n".join(lines)
+
+
+async def load_team_roster(db: AsyncSession, session: StoredSession) -> str | None:
+    """渲染 Team 会话的成员名单：取自会话的运行时团队成员（建会话时的快照），不读 Team 定义。
+
+    非 Team 会话返回 None，回合工具与系统提示都不变；会话替身可能没有该属性，按未绑定处理。
+    """
+    if getattr(session, "team_definition_id", None) is None:
+        return None
+    members = await TeamService(db).list_roster(session.id)
+    return render_team_roster([(member.name, member.role) for member in members])

@@ -69,6 +69,7 @@ class SessionRepository:
         workspace_id: int | None = None,
         agent_id: int | None = None,
         workflow_id: int | None = None,
+        team_definition_id: int | None = None,
     ) -> SessionRecord:
         session = SessionRecord(
             title=title,
@@ -80,6 +81,7 @@ class SessionRepository:
             workspace_id=workspace_id,
             agent_id=agent_id,
             workflow_id=workflow_id,
+            team_definition_id=team_definition_id,
         )
         self.db.add(session)
         await self.db.flush()
@@ -213,10 +215,22 @@ class SessionRepository:
         return result.rowcount or 0
 
     async def get_for_update(self, session_id: int) -> SessionRecord | None:
+        # 持锁方只改普通列，用 FOR NO KEY UPDATE：FOR UPDATE 与外键检查加的 KEY SHARE 冲突，
+        # 往子表写数据的长事务（lead 回合、队友周期插 tool_calls）因此会挡住整个会话状态机。
         stmt = (
             select(SessionRecord)
             .where(SessionRecord.id == session_id)
-            .with_for_update()
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        return (await self.db.scalars(stmt)).first()
+
+    async def try_lock(self, session_id: int) -> SessionRecord | None:
+        """不等锁地取会话行（FOR NO KEY UPDATE SKIP LOCKED）：不存在或被别的事务锁着都返回 None。"""
+        stmt = (
+            select(SessionRecord)
+            .where(SessionRecord.id == session_id)
+            .with_for_update(key_share=True, skip_locked=True)
             .execution_options(populate_existing=True)
         )
         return (await self.db.scalars(stmt)).first()

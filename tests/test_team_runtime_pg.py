@@ -42,7 +42,14 @@ class _Lead:
         self.team_turns.append(session_id)
         return ExecutionHandle(uuid.uuid4(), session_id, 0, "0-0")
 
-    async def teammate_launch(self, session_id: int, agent_type: AgentType) -> TeammateLaunch:
+    async def teammate_launch(
+        self,
+        session_id: int,
+        agent_type: AgentType | None,
+        *,
+        agent_id: int | None = None,
+    ) -> TeammateLaunch:
+        assert agent_type is not None and agent_id is None
         if self.fail_launch:
             raise AgentException.message("极速模式不能运行团队成员")
         return TeammateLaunch(
@@ -135,8 +142,10 @@ async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberReco
 
 
 async def _wait_all(shared: _Shared, session_id: int) -> list[TeamActivationRecord]:
+    """等团队工具的后台唤醒与由此启动的激活全部结束（激活里再唤醒启动的激活也算）。"""
     seen: set[uuid.UUID] = set()
     while True:
+        await team_module.wait_pending_wakes()
         activations = await _activations(shared, session_id)
         ids = {a.id for a in activations}
         await _drain_executions(ids)

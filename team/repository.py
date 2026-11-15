@@ -114,8 +114,10 @@ class TeamRepository:
         *,
         name: str,
         role: str,
-        agent_type: str,
-        prompt: str,
+        agent_type: str | None,
+        prompt: str | None,
+        agent_id: int | None = None,
+        status: str = "working",
     ) -> TeamMemberRecord:
         member = TeamMemberRecord(
             session_id=session_id,
@@ -123,8 +125,9 @@ class TeamRepository:
             name=name,
             role=role,
             agent_type=agent_type,
+            agent_id=agent_id,
             prompt=prompt,
-            status="working",
+            status=status,
         )
         self.db.add(member)
         await self.db.flush()

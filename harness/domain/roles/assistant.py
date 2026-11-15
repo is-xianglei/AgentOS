@@ -1,7 +1,7 @@
 """主 Agent 角色：把一个回合的运行态组装成发给模型的 Context。
 
 系统提示的段序按易失性单调排列：恒定文案 → 环境 → Memory 规则 → skills 目录 →
-可委派 Agent 目录 → 会话指令 → Memory 目录 → Plan Mode 指令。最易失的段放在末尾，
+可委派 Agent 目录 → Team 成员名单 → 会话指令 → Memory 目录 → Plan Mode 指令。最易失的段放在末尾，
 其前的稳定前缀才能跨回合复用提示缓存。角色不做 I/O：目录、记忆、Plan 正文、工作目录与日期
 都由运行时读好后传进来。
 """
@@ -23,6 +23,7 @@ from harness.domain.prompts.lead import (
 )
 from harness.domain.prompts.memory import MEMORY_TRUST_RULES
 from harness.domain.prompts.plan_mode import render_plan_mode_instructions
+from harness.domain.prompts.team import TEAM_ROSTER_HEADER
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,8 @@ class Assistant:
     skills_catalog: str | None = None
     # 可委派的自建 Agent 目录；只有未绑定自建 Agent 的默认 Agent 会传入。
     delegate_catalog: str | None = None
+    # Team 会话的成员名单（成员名与角色）；整个会话不变，只有 Team 会话的非极速回合会传入。
+    team_roster: str | None = None
     session_prompt: str | None = None
     memory: MemoryRecall | None = None
     plan_content: str | None = None
@@ -79,7 +82,7 @@ class Assistant:
         return self.context(messages, ())
 
     def _stable_sections(self) -> list[str]:
-        """跨回合稳定的段：恒定文案、环境、Memory 规则、skills、可委派目录、会话指令。"""
+        """跨回合稳定的段：恒定文案、环境、Memory 规则、skills、可委派目录、Team 名单、会话指令。"""
         sections = [
             LEAD_SYSTEM_PROMPT,
             render_environment(self.cwd, self.today),
@@ -89,6 +92,8 @@ class Assistant:
             sections.append(f"{SKILLS_CATALOG_HEADER}\n{self.skills_catalog.strip()}")
         if self.delegate_catalog and self.delegate_catalog.strip():
             sections.append(f"{DELEGATE_CATALOG_HEADER}\n{self.delegate_catalog.strip()}")
+        if self.team_roster and self.team_roster.strip():
+            sections.append(f"{TEAM_ROSTER_HEADER}\n{self.team_roster.strip()}")
         if self.session_prompt and self.session_prompt.strip():
             sections.append(self.session_prompt.strip())
         return sections

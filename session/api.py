@@ -68,7 +68,11 @@ async def send_message(
     )
     if payload.agent_id is not None and payload.workflow_id is not None:
         raise AgentException.message("同一次请求不能同时指定Agent和Workflow")
-    # 已有会话：只有创建者能继续发消息，且不能借本次请求切换已绑定的 Agent / Workflow。
+    if payload.team_definition_id is not None and (
+        payload.agent_id is not None or payload.workflow_id is not None
+    ):
+        raise AgentException.message("同一次请求不能同时指定Team和Agent或Workflow", status_code=400)
+    # 已有会话：只有创建者能继续发消息，且不能借本次请求切换已绑定的 Agent / Workflow / Team。
     session = None
     if payload.session_id:
         session = await SessionService(db).require_write_access(
@@ -81,6 +85,12 @@ async def send_message(
         # 与 Agent 的规则同构；会话已锁定 Agent 时再带 workflow_id 同样视为切换。
         if payload.workflow_id is not None and payload.workflow_id != session.workflow_id:
             raise AgentException.message("已有会话不能切换Workflow", status_code=409)
+        # 只在请求带了 Team 时才读会话上的 Team：会话建立后不能再绑定或切换 Team。
+        if (
+            payload.team_definition_id is not None
+            and payload.team_definition_id != session.team_definition_id
+        ):
+            raise AgentException.message("已有会话不能切换Team", status_code=409)
     elif payload.workflow_id is not None:
         # 新建会话时前置校验 Workflow 可运行：让 404/409 走普通 JSON 错误响应，而不是进入
         # 流式生产者后只留日志、返回一条空 SSE 流。Service 内的复检会再读一次，属有意重复。
@@ -103,11 +113,13 @@ async def send_message(
 
     # 准入(建轮次、认领租约、提交)在返回 SSE 前完成:冲突与配置错误走普通 JSON 错误响应,
     # 后台执行与本次连接解耦,客户端断开只停止跟随,不取消执行。Agent / Workflow 由 AgentService 分发。
+    # 新建 Team 会话的定义校验与名单预建也在准入里,失败同样以 JSON 错误返回。
     handle = await agent_service.chat(
         payload.session_id,
         payload.content,
         agent_id=payload.agent_id,
         workflow_id=effective_workflow_id,
+        team_definition_id=payload.team_definition_id,
         model_options=model_options,
     )
     return sse_response(follow_execution(handle))

@@ -25,6 +25,7 @@ from market.presets import sync_official_presets
 from memory.jobs.worker import start_memory_worker, stop_memory_worker
 from runtime.execution import shutdown_executions, stop_accepting_executions
 from runtime.recovery import reap_orphan_activations, reap_orphan_turns, run_reaper_loop
+from runtime.team import wait_pending_wakes
 from tools.service import ToolCatalogService
 
 
@@ -69,6 +70,8 @@ async def lifespan(app: FastAPI):
         # 让它们走取消路径收尾并清除租约,之后才关闭连接池。
         stop_accepting_executions()
         await shutdown_executions()
+        # 团队工具留下的后台唤醒限时等完，超时取消；消息已在收件箱里，由其他进程或重启后的兜底补上。
+        await wait_pending_wakes()
         # 回合已全部收尾,不会再唤醒 Worker;限时等在途 Job,未完成的交还队列。
         await stop_memory_worker()
         # 执行已全部收尾、不会再借 MCP 连接;运行时没创建过就不创建。

@@ -2,6 +2,7 @@
 
 唤醒的正确性只依赖数据库（成员行锁与激活状态），不依赖任何跨进程通知：
 - 投递在短事务里提交，提交后认领本会话的待认领队友并启动激活，收件人是 lead 时尝试起自动回合；
+  团队工具触发的唤醒交给后台任务，调用方（lead 回合、队友周期）开着长事务，不能等另一个事务；
 - 队友转空闲与投递都持成员行锁，转空闲前锁后再看未读，所以不会错过消息；
 - 任何一步失败或进程崩溃，周期兜底（sweep，随孤儿回收循环）会补上认领与自动回合。
 会话团队流只做通知（新激活、新的自动回合），前端据此订阅对应的事件流，正文不经过它。
@@ -9,8 +10,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable
 from typing import Any, Protocol
 from uuid import UUID
@@ -22,7 +25,12 @@ from core.event_bus import RunStreamBus
 from core.run_events import get_run_event_store
 from harness.app.agent_service import ExecutionHandle
 from harness.domain.roles.subagent import AgentType
-from runtime.execution import launch_activation_execution, lease_seconds, new_lease_owner
+from runtime.execution import (
+    LOCAL_STOP_TIMEOUT_SECONDS,
+    launch_activation_execution,
+    lease_seconds,
+    new_lease_owner,
+)
 from runtime.subagent import (
     ActivationEnd,
     SessionFactory,
@@ -35,6 +43,46 @@ from team.schemas import TeamMemberResponse, TeamMessageResponse, TeamResponse
 from team.service import ActivationClaim, Delivery, TeamService
 
 logger = logging.getLogger(__name__)
+
+# 团队工具触发的后台唤醒：进程内登记，结束即移除，进程关停时限时等完。
+# TeamRuntime 由组装根按需现建，登记放在模块级，关停时才找得到全部。
+_pending_wakes: set[asyncio.Task[None]] = set()
+
+
+def _on_wake_done(task: asyncio.Task[None], session_id: int) -> None:
+    _pending_wakes.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        # wake_members / wake_lead 已兜住业务异常，走到这里属意外；
+        # 消息仍在收件箱里，由周期兜底补上。
+        logger.error(
+            "后台唤醒出现未处理异常，错误类型=%s",
+            type(exc).__name__,
+            exc_info=exc,
+            extra={"session_id": session_id},
+        )
+
+
+async def wait_pending_wakes(timeout: float = LOCAL_STOP_TIMEOUT_SECONDS) -> None:
+    """等本进程的后台唤醒全部结束（含等待期间新登记的），超时取消剩余的；进程关停与测试共用。
+
+    被取消的唤醒不丢消息：消息已提交在收件箱里，由周期兜底（其他进程或重启后）补上认领与自动回合。
+    """
+    deadline = time.monotonic() + timeout
+    while _pending_wakes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.wait(set(_pending_wakes), timeout=remaining)
+    if _pending_wakes:
+        pending = list(_pending_wakes)
+        for task in pending:
+            task.cancel()
+        logger.warning(
+            "后台唤醒未在时限内结束，已取消，等待周期兜底", extra={"count": len(pending)}
+        )
 
 
 def team_stream_key(session_id: int) -> str:
@@ -63,7 +111,15 @@ class LeadRuntime(Protocol):
         max_auto_turns: int,
     ) -> ExecutionHandle | None: ...
 
-    async def teammate_launch(self, session_id: int, agent_type: AgentType) -> TeammateLaunch: ...
+    async def teammate_launch(
+        self,
+        session_id: int,
+        agent_type: AgentType | None,
+        *,
+        agent_id: int | None = None,
+    ) -> TeammateLaunch:
+        """agent_id 非空时按该自建 Agent 的运行配置构造队友规格，此时不看 agent_type。"""
+        ...
 
 
 # 按数据库会话与会话所有者构造 lead 运行时，由组装根提供。
@@ -74,6 +130,7 @@ class TeamRuntime:
     """团队邮箱（TeamMailbox 端口）的实现，兼管队友激活与 lead 自动回合。
 
     无状态，组装根按需现建；进程内并发由数据库锁保证，多个进程同时唤醒同一会话也只会有一方认领成功。
+    团队工具触发的后台唤醒登记在模块级（见 wait_pending_wakes）。
     """
 
     def __init__(
@@ -89,7 +146,7 @@ class TeamRuntime:
         self._lead = lead
         self._max_auto_turns = max_auto_turns
 
-    # ----- TeamMailbox：团队工具的写入，短事务提交后唤醒 -----
+    # ----- TeamMailbox：团队工具的写入，短事务提交后在后台唤醒 -----
 
     async def create_team(
         self,
@@ -131,7 +188,7 @@ class TeamRuntime:
             )
             data = TeamMemberResponse.model_validate(member).model_dump(mode="json")
             await db.commit()
-        await self._after_delivery(session_id, delivery)
+        self._wake_in_background(session_id, delivery)
         return data
 
     async def send(
@@ -162,7 +219,7 @@ class TeamRuntime:
                     mode="json"
                 )
             await db.commit()
-        await self._after_delivery(session_id, delivery)
+        self._wake_in_background(session_id, delivery)
         return data
 
     async def wake_lead(self, session_id: int) -> None:
@@ -188,6 +245,22 @@ class TeamRuntime:
             session_id,
             {"type": "team_lead_turn", "session_id": session_id, "turn_id": str(handle.turn_id)},
         )
+
+    def _wake_in_background(self, session_id: int, delivery: Delivery) -> None:
+        """投递已提交：唤醒交给后台任务，团队工具立即返回。
+
+        调用方（lead 回合、队友工作周期）的长事务因外键检查对会话行持 KEY SHARE，唤醒 lead
+        要另开事务锁会话行；在调用方里同步等，等待环的一条边在 Python 里，数据库检测不到
+        （见 docs/team-wake-lead-deadlock.md）。
+        不推迟到调用方提交后再唤醒：lead 回合的事务贯穿整个回合，队友要等回合结束才开工。
+        """
+        if not (delivery.wake_members or delivery.wake_lead):
+            return
+        task = asyncio.create_task(
+            self._after_delivery(session_id, delivery), name=f"team-wake:{session_id}"
+        )
+        _pending_wakes.add(task)
+        task.add_done_callback(lambda done: _on_wake_done(done, session_id))
 
     async def _after_delivery(self, session_id: int, delivery: Delivery) -> None:
         """投递已提交：唤醒收件的队友与 lead；失败只记日志，消息已在收件箱里，由周期兜底补上。"""
@@ -246,7 +319,13 @@ class TeamRuntime:
             async with self._session_factory() as db:
                 user_id, workspace_id = await TeamService(db).session_owner(claim.session_id)
                 lead = self._lead(db, user_id, workspace_id)
-                launch = await lead.teammate_launch(claim.session_id, AgentType(claim.agent_type))
+                # Team 名单成员按自建 Agent 运行，只有内置类型队友才转换子代理类型。
+                agent_type: AgentType | None = None
+                if claim.agent_id is None:
+                    agent_type = AgentType(claim.agent_type)
+                launch = await lead.teammate_launch(
+                    claim.session_id, agent_type, agent_id=claim.agent_id
+                )
                 # 只读的配置解析到此结束，不让事务挂过整个激活。
                 await db.rollback()
         except Exception as exc:

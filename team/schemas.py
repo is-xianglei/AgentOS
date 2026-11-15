@@ -24,6 +24,10 @@ class TeamMemberResponse(BaseModel):
     role: str = Field(description="成员角色")
     status: str = Field(description="成员状态: working / idle / shutdown")
     agent_type: str | None = Field(default=None, description="成员对应的子代理类型")
+    agent_id: int | None = Field(
+        default=None,
+        description="Team名单成员对应的自建Agent ID，内置类型队友为空",
+    )
     prompt: str | None = Field(default=None, description="成员初始任务提示")
     activation_id: UUID | None = Field(default=None, description="最近一次激活ID")
     # 注意: history 是大文本对话历史,不放进默认 response 以免污染列表输出。

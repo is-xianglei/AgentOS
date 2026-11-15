@@ -21,6 +21,10 @@ class SessionSendMessageRequest(_StrictRequest):
         default=None,
         description="使用的Workflow ID，与agent_id互斥",
     )
+    team_definition_id: int | None = Field(
+        default=None,
+        description="新会话选用的Team ID，与agent_id、workflow_id互斥，会话建立后不能切换",
+    )
     content: str = Field(description="用户消息")
     model_provider_id: str | None = Field(
         default=None,
@@ -80,6 +84,10 @@ class SessionResponse(BaseModel):
     workflow_id: int | None = Field(
         default=None,
         description="锁定的Workflow ID，空表示普通Agent会话",
+    )
+    team_definition_id: int | None = Field(
+        default=None,
+        description="选用的Team ID，空表示未绑定Team",
     )
     visibility: str = Field(description="可见性")
     shared_with: list[int] = Field(default_factory=list, description="共享用户ID列表")

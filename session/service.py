@@ -52,6 +52,7 @@ class SessionService:
         workspace_id: int | None = None,
         agent_id: int | None = None,
         workflow_id: int | None = None,
+        team_definition_id: int | None = None,
     ) -> SessionRecord:
         """根据首条用户消息创建会话。"""
         title = self._summarize_title(content)
@@ -64,6 +65,7 @@ class SessionService:
             workspace_id=workspace_id,
             agent_id=agent_id,
             workflow_id=workflow_id,
+            team_definition_id=team_definition_id,
         )
 
     async def list(self) -> list[SessionRecord]:
@@ -315,6 +317,11 @@ class SessionService:
 
         if session.workflow_id is not None and mode == "turbo":
             raise AgentException.message("工作流包含多智能体执行，请使用标准模式", status_code=400)
+        # 队友激活在极速模式下解析失败，Team 会话只能用标准模式。
+        if getattr(session, "team_definition_id", None) is not None and mode == "turbo":
+            raise AgentException.message(
+                "Team会话包含多智能体协作，请使用标准模式", status_code=400
+            )
 
         if session.workflow_id is not None:
             scenario = "workflow"
@@ -423,12 +430,15 @@ class SessionService:
         session_id: int,
         max_auto_turns: int,
     ) -> SessionRecord | None:
-        """加行锁判断能否起一个由队友消息触发的 lead 回合，不能起时返回 None。
+        """不等锁地判断能否起一个由队友消息触发的 lead 回合，不能起时返回 None。
 
+        取锁用 SKIP LOCKED，行被别的事务锁着就放弃本次唤醒：这说明有人正在改会话状态；
+        锁持有者是 lead 回合收尾时，它提交后会再唤醒一次，其余情况由周期兜底（sweep）补上。
+        唤醒常由开着事务的执行流触发，等锁可能等到它自己头上（见 docs/team-wake-lead-deadlock.md）。
         只在会话空闲时起：运行中会在下一轮开始排空收件箱，等待人工交互或失败时等用户处理；
         Workflow 会话没有团队，极速模式不收件；自动回合数到上限后消息留在收件箱，等用户下次发言时注入。
         """
-        session = await self.repo.get_for_update(session_id)
+        session = await self.repo.try_lock(session_id)
         if session is None:
             return None
         if session.status != "idle" or session.workflow_id is not None:
@@ -487,11 +497,14 @@ class SessionService:
         agent_id: int | None = None,
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
+        team_definition_id: int | None = None,
     ) -> SessionRecord:
         """获取或创建本次消息所属会话，并标记为运行中。
 
         workflow_id 与 agent_id 语义互斥；会话一旦锁定 Workflow，后续每轮都复检其可运行性，
         且不允许切换（与 Agent 的锁定规则同构）。不涉及 Workflow 的请求不进入任何新分支。
+        team_definition_id 与另两者互斥，新会话只写入该列，不能切换：Team 名单的校验与预建由运行时
+        在同一事务里完成（这里引用 team_definition 域会成环），名单已快照，之后每轮不再复检定义。
         """
         # 局部导入：真实双向 Service 依赖，改顶层仍成环
         # agent.service -> tools.service -> harness.adapters.tools.builtin_provider
@@ -503,6 +516,11 @@ class SessionService:
 
         if agent_id is not None and workflow_id is not None:
             raise AgentException.message("同一次请求不能同时指定Agent和Workflow")
+        if team_definition_id is not None and (agent_id is not None or workflow_id is not None):
+            raise AgentException.message(
+                "同一次请求不能同时指定Team和Agent或Workflow",
+                status_code=400,
+            )
 
         # 新会话：先校验请求指定的 Agent / Workflow 可运行，再按首条消息建会话。
         if session_id is None:
@@ -516,6 +534,7 @@ class SessionService:
                 workspace_id,
                 agent_id,
                 workflow_id,
+                team_definition_id,
             )
             await self.repo.update_status(session, "running")
             await self.apply_model_options(session, user_id, workspace_id, model_options or {})
@@ -527,6 +546,8 @@ class SessionService:
             raise AgentException.message("已有会话不能切换Agent", status_code=409)
         if workflow_id is not None and workflow_id != session.workflow_id:
             raise AgentException.message("已有会话不能切换Workflow", status_code=409)
+        if team_definition_id is not None and team_definition_id != session.team_definition_id:
+            raise AgentException.message("已有会话不能切换Team", status_code=409)
         if session.agent_id is not None:
             await AgentDefinitionService(self.db).require_runnable(session.agent_id, workspace_id)
         if session.workflow_id is not None:

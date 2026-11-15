@@ -32,6 +32,7 @@ class MemorySession:
     system_prompt: str | None = None
     agent_id: int | None = None
     workflow_id: int | None = None
+    team_definition_id: int | None = None
     # 自上次用户发言以来的自动回合数，用户发言时清零。
     auto_turns_since_user: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
@@ -200,11 +201,17 @@ class InMemorySessionStore:
         agent_id: int | None = None,
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
+        team_definition_id: int | None = None,
     ) -> MemorySession:
-        """只支持已有会话的最小准入：校验可执行后标记运行中，不建会话、不校验 Agent 与模型选项。"""
+        """只支持已有会话的最小准入：校验可执行后标记运行中，不建会话、不校验 Agent 与模型选项。
+
+        同数据库实现，请求带的 Team 与会话不同时 409。
+        """
         if session_id is None:
             raise AgentException.message("内存会话存储不支持按首条消息建会话")
         session = await self.lock_required(session_id)
+        if team_definition_id is not None and team_definition_id != session.team_definition_id:
+            raise AgentException.message("已有会话不能切换Team", status_code=409)
         if session.status not in {"idle", "created", "failed"}:
             raise AgentException.message(
                 "会话当前不可执行", {"status": session.status}, status_code=409

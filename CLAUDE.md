@@ -96,6 +96,9 @@ Agent 核心（harness）约定：
     build_resolved_model）。memory job 由随 lifespan 启动的 Memory Worker 运行，改成注入要动
     Worker 的装配与生命周期，收益不抵风险（见 docs/agent-architecture.md 第 7 节）；
     不要以此为先例在别处直接引用适配器。
+14. 持有数据库事务的执行流（主 Agent 回合、队友工作周期、工具调用）不得 await 另一个事务或它的锁：
+    跨事务的副作用提交后执行或交给后台任务，唤醒类路径取锁用 SKIP LOCKED；只改普通列时对父表行
+    用 FOR NO KEY UPDATE（`with_for_update(key_share=True)`），不要用 FOR UPDATE 挡住外键检查。
 
 命名与类型：
 1. 文件、函数和变量使用 snake_case；类使用 PascalCase；常量使用 UPPER_SNAKE_CASE。

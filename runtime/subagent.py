@@ -1079,6 +1079,8 @@ class SubAgentRunner:
         history 为空时用 member.prompt 初始化首条 user 消息。历史里的每个元素都是
         中立消息(assistant 块由 to_dict() 产出,tool 结果由 to_content() 产出),
         均为 JSON 原生结构,可直接 round-trip 后继续发给任一 provider。
+        Team 名单预建的成员没有初始任务:历史与 prompt 都为空时返回空列表,不生成空 user 消息,
+        首个周期只有身份块与收件内容(它只会被 lead 的消息唤醒,收件箱里至少有那条消息)。
         """
         raw = (member.history or "").strip()
         if raw:
@@ -1086,6 +1088,8 @@ class SubAgentRunner:
             if isinstance(data, list):
                 return data
         prompt = member.prompt or ""
+        if not prompt.strip():
+            return []
         return [{"role": "user", "content": prompt}]
 
     def _ensure_identity(self, messages: list[dict[str, Any]], teammate: Teammate) -> None:

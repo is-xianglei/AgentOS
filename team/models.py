@@ -57,6 +57,11 @@ class TeamMemberRecord(Base):
             "status IN ('working', 'idle', 'shutdown')",
             name="ck_team_members_status",
         ),
+        # 成员要么是内置类型队友（agent_type），要么是 Team 名单里的自建 Agent（agent_id），不能两者都有。
+        CheckConstraint(
+            "agent_id IS NULL OR agent_type IS NULL",
+            name="ck_team_members_agent_source",
+        ),
         {"comment": "会话团队成员"},
     )
 
@@ -84,6 +89,12 @@ class TeamMemberRecord(Base):
         String(120),
         nullable=True,
         comment="成员对应的子代理类型",
+    )
+    agent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agents.id", ondelete="SET NULL", name="fk_team_members_agent_id_agents"),
+        nullable=True,
+        index=True,
+        comment="Team名单成员对应的自建Agent ID，内置类型队友为空",
     )
     prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="成员初始任务提示")
     history: Mapped[str | None] = mapped_column(

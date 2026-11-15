@@ -51,7 +51,10 @@ class CancelledTurn(Protocol):
 
 
 class AgentRunner(Protocol):
-    """主 Agent 运行时：准入并启动后台执行、保存人工响应后恢复执行、取消运行暂停点。"""
+    """主 Agent 运行时：准入并启动后台执行、保存人工响应后恢复执行、取消运行暂停点。
+
+    team_definition_id 只在新建 Team 会话或已有会话请求里带了 Team 时传入，否则不传。
+    """
 
     async def start(
         self,
@@ -59,6 +62,7 @@ class AgentRunner(Protocol):
         user_content: str,
         *,
         agent_id: int | None = None,
+        team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle: ...
 
@@ -99,7 +103,7 @@ type TurnCanceller = Callable[[int, UUID], Awaitable[CancelledTurn]]
 class AgentService:
     """对外的 Agent 入口：只做分发与运行时编排。
 
-    鉴权、会话写权限与「已有会话不能切换 Agent / Workflow」等会话级校验仍在 HTTP 层完成，
+    鉴权、会话写权限与「已有会话不能切换 Agent / Workflow / Team」等会话级校验仍在 HTTP 层完成，
     这里收到的参数都已可信。
     """
 
@@ -121,11 +125,14 @@ class AgentService:
         *,
         agent_id: int | None = None,
         workflow_id: int | None = None,
+        team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
-        """发一条用户消息：指定了 Workflow 走 Workflow 运行时，否则走主 Agent 运行时。"""
+        """发一条用户消息：指定了 Workflow 走 Workflow 运行时，否则走主 Agent 运行时（含 Team 会话）。"""
         if agent_id is not None and workflow_id is not None:
             raise ValueError("同一次请求不能同时指定Agent和Workflow")
+        if team_definition_id is not None and (agent_id is not None or workflow_id is not None):
+            raise ValueError("同一次请求不能同时指定Team和Agent或Workflow")
         if workflow_id is not None:
             # 没有模型选项时不传该参数，让运行时使用自己的默认值。
             workflow_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
@@ -134,6 +141,9 @@ class AgentService:
             return await self._workflow_runner().start(session_id, content, **workflow_kwargs)
 
         agent_kwargs: dict[str, Any] = {"agent_id": agent_id}
+        # 不带 Team 时不传该参数，普通会话的运行时入参保持原样。
+        if team_definition_id is not None:
+            agent_kwargs["team_definition_id"] = team_definition_id
         if model_options:
             agent_kwargs["model_options"] = model_options
         return await self._agent_runner().start(session_id, content, **agent_kwargs)

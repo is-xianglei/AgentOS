@@ -132,3 +132,34 @@ def build_agent_spec(
         model=config.model_name,
         tool_profile=tool_profile,
     )
+
+
+# 自建 Agent 当 Team 队友时自动补上的协作工具：回报 lead、查看名单与消息流、处理会话任务。
+TEAMMATE_COLLAB_TOOLS: tuple[str, ...] = (
+    "SendMessage",
+    "TeamList",
+    "ListMessages",
+    "TaskGet",
+    "TaskList",
+    "TaskUpdate",
+)
+# 自建 Agent 当队友时的运行标识前缀：避免与内置子代理同名时误命中其定向权限规则。
+TEAMMATE_DISPLAY_NAME_PREFIX = "teammate-"
+
+
+def build_teammate_spec(config: AgentRuntimeConfig) -> SubAgentSpec:
+    """把 Team 名单成员的自建 Agent 运行配置桥接成队友规格。
+
+    工具白名单为 Agent 绑定的工具并上协作工具，按 teammate 档位裁决，运行时还会与 lead 的工具名单
+    取交集；提示词与模型取 Agent 自身配置，模型是否生效由子代理运行器按会话模型选项决定。
+    """
+    allowed_tools = tuple(dict.fromkeys((*config.tool_runtime_names, *TEAMMATE_COLLAB_TOOLS)))
+    return SubAgentSpec(
+        agent_type=AgentType.GENERAL_PURPOSE,
+        display_name=f"{TEAMMATE_DISPLAY_NAME_PREFIX}{config.name}",
+        agent_id=config.agent_id,
+        system_prompt=config.system_prompt,
+        allowed_tools=allowed_tools,
+        model=config.model_name,
+        tool_profile="teammate",
+    )

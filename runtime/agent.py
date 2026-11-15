@@ -14,6 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent.service import AgentDefinitionService
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import NullStreamBus, RunStreamBus, StreamBus
 from core.events import (
@@ -38,14 +39,14 @@ from harness.app.ports import (
     ToolCallReviewer,
 )
 from harness.app.session_port import SessionStore, StoredSession, StoredTurn
-from harness.app.subagent_catalog import get_subagent_spec
+from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
 from harness.domain.memory import MemoryWriteTicket, TurnRef
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.subagent import AgentType
-from harness.domain.tool import ToolScope
+from harness.domain.tool import ScopedGrant, ToolScope
 from hooks import HookContext, HookEvent, get_hook_registry
 from interaction.models import RuntimeSuspensionRecord
 from interaction.service import InteractionService
@@ -64,6 +65,8 @@ from runtime.subagent import SessionFactory, TeammateLaunch
 from runtime.tool_execution import LeadToolExecutor
 from runtime.turn_config import TurnConfiguration, configure_turn
 from task.service import TaskService
+from team.service import TeamService
+from team_definition.service import TeamDefinitionService, TeamLaunchRoster
 from tools.service import ToolService
 
 logger = logging.getLogger(__name__)
@@ -233,11 +236,14 @@ class AgentRuntime:
         user_content: str,
         *,
         agent_id: int | None = None,
+        team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入:锁会话 → 校验可执行 → 按需建会话 → 写用户消息 → 建 Turn → 认领租约。
 
         准入失败直接以 HTTP 错误返回;成功后在推流前提交,再启动后台执行。
+        新建 Team 会话时先取 Team 名单(不可用时报错),建会话后预建运行时团队与 idle 成员,
+        与准入同一事务,任何一步失败都整体回滚,不留空会话。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
@@ -246,10 +252,18 @@ class AgentRuntime:
             running = await self.sessions.running_team_turn(session_id)
             if running is not None:
                 await cancel_turn(self.db, session_id, running)
-        # 没有模型选项时不传该参数，沿用会话当前设置。
+        # 编排放在运行时:session 域反向依赖 team_definition 会成环。已有会话只校验不能切换 Team。
+        roster: TeamLaunchRoster | None = None
+        if session_id is None and team_definition_id is not None:
+            roster = await TeamDefinitionService(self.db).require_launch_roster(
+                team_definition_id, self.workspace_id
+            )
+        # 没有模型选项、没有 Team 时不传对应参数，沿用会话当前设置。
         prepare_kwargs: dict[str, Any] = {}
         if model_options:
             prepare_kwargs["model_options"] = model_options
+        if team_definition_id is not None:
+            prepare_kwargs["team_definition_id"] = team_definition_id
         session = await self.sessions.prepare_for_message(
             session_id,
             user_content,
@@ -258,6 +272,14 @@ class AgentRuntime:
             agent_id,
             **prepare_kwargs,
         )
+        if roster is not None:
+            # 名单快照进运行时团队,之后修改或停用 Team 定义不影响本会话;回合配置据此渲染名单。
+            await TeamService(self.db).seed_roster(
+                session.id,
+                team_name=roster.name,
+                members=roster.members,
+                creator_id=str(self.user_id),
+            )
         # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。
         if self.llm is None:
             await self._configure_agent(session)
@@ -302,11 +324,19 @@ class AgentRuntime:
             lambda runtime: runtime._produce(session_id, turn_id, content, user_prompt=False),
         )
 
-    async def teammate_launch(self, session_id: int, agent_type: AgentType) -> TeammateLaunch:
+    async def teammate_launch(
+        self,
+        session_id: int,
+        agent_type: AgentType | None,
+        *,
+        agent_id: int | None = None,
+    ) -> TeammateLaunch:
         """队友一次激活的运行边界：按会话当前的 lead 配置解析，与 lead 回合继承给队友的规则一致。
 
         工具名单取 lead 本回合的工具集（不按 Plan Mode 裁剪），作用域工具按成员规格继承；
-        极速模式没有工具，不能运行队友。
+        极速模式没有工具，不能运行队友。agent_id 非空表示 Team 名单里的自建 Agent：规格由 Agent
+        运行配置构造（每次激活现读，Agent 修改后下次激活生效，停用或删除时按激活失败收尾），
+        Skill 白名单取 Agent 绑定，作用域工具取 Agent 绑定再收窄到 lead 名单，与委派自建 Agent 一致。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
@@ -314,16 +344,31 @@ class AgentRuntime:
         await self._configure_agent(session, await self._resolve_scope())
         if self.configuration.turbo:
             raise AgentException.message("极速模式不能运行团队成员，请切换标准模式后再给它发消息")
-        spec = get_subagent_spec(agent_type)
         parent_names = self.configuration.tools.names
+        grant = self.configuration.gateway.scoped
+        if agent_id is not None:
+            config = await AgentDefinitionService(self.db).get_runtime_config(
+                self.workspace_id, agent_id
+            )
+            spec = build_teammate_spec(config)
+            allowed_skill_names = frozenset(config.skill_names)
+            scoped: ScopedGrant | None = None
+            if grant is not None:
+                scoped = grant.bound(config.tool_binding()).narrowed(parent_names)
+        else:
+            if agent_type is None:
+                raise AgentException.message("团队成员缺少子代理类型")
+            spec = get_subagent_spec(agent_type)
+            allowed_skill_names = self.configuration.allowed_skill_names
+            scoped = spec.inherit_scoped(grant, parent_names)
         return TeammateLaunch(
             spec=spec,
             user_id=self.user_id,
             workspace_id=self.workspace_id,
             parent_turn_id=await self.sessions.latest_turn_id(session_id),
             parent_allowed_tool_names=parent_names,
-            allowed_skill_names=self.configuration.allowed_skill_names,
-            scoped=spec.inherit_scoped(self.configuration.gateway.scoped, parent_names),
+            allowed_skill_names=allowed_skill_names,
+            scoped=scoped,
         )
 
     async def _launch(

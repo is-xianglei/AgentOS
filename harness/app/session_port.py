@@ -73,6 +73,11 @@ class StoredSession(SessionModelOptions, Protocol):
     def agent_id(self) -> int | None: ...
 
     @property
+    def team_definition_id(self) -> int | None:
+        """新建会话时选用的 Team；非空时会话的名单固定，lead 不能再建团队或派生队友。"""
+        ...
+
+    @property
     def model_name(self) -> str | None: ...
 
     @property
@@ -194,8 +199,12 @@ class TurnStateStore(SessionOptionsReader, Protocol):
         agent_id: int | None = None,
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
+        team_definition_id: int | None = None,
     ) -> StoredSession:
-        """发消息的准入：取或建会话，校验可执行（冲突为 409），标记运行中并写入模型选项。"""
+        """发消息的准入：取或建会话，校验可执行（冲突为 409），标记运行中并写入模型选项。
+
+        team_definition_id 与 agent_id、workflow_id 互斥：新会话写入，已有会话不能切换（409）。
+        """
         ...
 
     async def set_status(self, session: StoredSession, status: str) -> StoredSession: ...
@@ -215,8 +224,8 @@ class TurnStateStore(SessionOptionsReader, Protocol):
         session_id: int,
         max_auto_turns: int,
     ) -> StoredSession | None:
-        """加行锁判断能否起一个由队友消息触发的 lead 回合：会话空闲、未绑定 Workflow、非极速模式、
-        自上次用户发言以来的自动回合数未达上限；不能起时返回 None。"""
+        """不等锁地加行锁，判断能否起一个由队友消息触发的 lead 回合：会话空闲、未绑定 Workflow、
+        非极速模式、自上次用户发言以来的自动回合数未达上限；不能起或行被别的事务锁着时返回 None。"""
         ...
 
     async def start_team_turn(self, session: StoredSession, content: str) -> StoredTurn:

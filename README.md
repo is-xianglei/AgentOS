@@ -48,6 +48,8 @@ uv run uvicorn main:app --reload
 团队（Team）是邮箱机制：lead 用 TeamSpawn 派生的队友在各自的后台执行（激活）里独立工作，
 成员之间用 SendMessage 往收件箱投递，收件人被唤醒后自动收件；队友做完转空闲并把结论发给 lead，
 lead 空闲时会被这条消息触发一个自动回合。设计见 `docs/team-mailbox-design.md`。
+也可以在工作区里预先定义 Team（`/api/team-definitions`，成员是带成员名和角色的自建 Agent），新建会话时选用：
+会话的主 Agent 担任 lead，名单成员预先就位，lead 用 SendMessage 给它们分派任务。设计见 `docs/team-definition-design.md`。
 
 记忆的抽取、整理（dream）与保留清理由 Memory Worker 执行，它随 API 进程的 lifespan 启动，不需要单独起进程。
 多进程或多实例部署时每个进程各跑一个：Job 用 `SKIP LOCKED` 加租约认领，不会重复执行；
@@ -83,7 +85,8 @@ curl -N -X POST http://127.0.0.1:8000/api/sessions/messages \
   -d '{"session_id":1,"content":"继续刚才的话题"}'
 ```
 
-请求体还支持 `agent_id` 或 `workflow_id`（二选一，会话建立后不能切换）、`model_provider_id`、
+请求体还支持 `agent_id`、`workflow_id` 或 `team_definition_id`（三选一，会话建立后不能切换；
+选了 Team 的会话不能用极速模式）、`model_provider_id`、
 `mode_slug`（standard / turbo）和 `thinking_effort`（fast / low / medium / high / xhigh / max），
 Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
@@ -118,6 +121,8 @@ data: {"type":"text_delta","session_id":1,"actor":{"role":"orchestrator","name":
   重连时用 `after` 续订。只推通知，正文从对应的事件流订阅。
 - `GET /api/teams/activations?session_id=`：最近的队友激活；
   `GET /api/teams/activations/{activation_id}/subscription?session_id=`：订阅某次激活的事件流，语义与轮次订阅相同。
+- `POST/GET /api/team-definitions`、`GET/PATCH/DELETE /api/team-definitions/{definition_id}`：工作区的 Team 定义
+  （写操作要求工作区 owner/admin），与 `/api/teams` 下按会话的运行时团队接口不是一回事。
 
 客户端断开只会停止推送，后台执行不受影响。
 

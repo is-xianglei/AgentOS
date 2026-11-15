@@ -25,6 +25,7 @@ from database.base import Base, json_type
 
 if TYPE_CHECKING:
     from agent.models import AgentRecord
+    from team_definition.models import TeamDefinitionRecord
     from user.models import UserRecord
     from workflow.models import WorkflowRecord
     from workspace.models import WorkspaceRecord
@@ -43,6 +44,11 @@ class SessionRecord(Base):
             "ix_sessions_shared_with_groups_gin",
             "shared_with_groups",
             postgresql_using="gin",
+        ),
+        # Team 会话的 lead 是默认主 Agent，不能同时绑定自建 Agent 或锁定 Workflow。
+        CheckConstraint(
+            "team_definition_id IS NULL OR (agent_id IS NULL AND workflow_id IS NULL)",
+            name="ck_sessions_team_definition_exclusive",
         ),
         {"comment": "会话主记录"},
     )
@@ -79,7 +85,7 @@ class SessionRecord(Base):
         comment="最后活跃时间",
     )
 
-    # 归属：创建者、工作区，以及会话绑定的 Agent 或锁定的 Workflow
+    # 归属：创建者、工作区，以及会话绑定的 Agent、锁定的 Workflow 或选用的 Team
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=True,
@@ -103,6 +109,16 @@ class SessionRecord(Base):
         nullable=True,
         index=True,
         comment="会话锁定的Workflow ID，空表示普通Agent会话",
+    )
+    team_definition_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "team_definitions.id",
+            ondelete="SET NULL",
+            name="fk_sessions_team_definition_id_team_definitions",
+        ),
+        nullable=True,
+        index=True,
+        comment="新建会话时选用的Team定义ID，空表示未绑定Team；名单已快照进运行时团队",
     )
 
     # 共享范围：只授予读取权，写操作仍只允许创建者
@@ -155,6 +171,10 @@ class SessionRecord(Base):
     workflow: Mapped[WorkflowRecord | None] = relationship(
         "WorkflowRecord",
         foreign_keys=[workflow_id],
+    )
+    team_definition: Mapped[TeamDefinitionRecord | None] = relationship(
+        "TeamDefinitionRecord",
+        foreign_keys=[team_definition_id],
     )
 
 
