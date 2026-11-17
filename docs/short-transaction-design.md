@@ -142,7 +142,7 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 全部由 `tests/test_import_isolation.py` 按 AST 检查，含函数体与 TYPE_CHECKING 内；写法沿用现有的进程状态调用检查器
 （`tests/test_import_isolation.py:686-757`）与 SessionService 构造计数器（`:944-993`）。
 
-| 编号 | 规则（作用于数据层模块，R6 作用于全仓） | 拦住什么 |
+| 编号 | 规则（作用于数据层模块，R6、R8 作用于全仓） | 拦住什么 |
 | --- | --- | --- |
 | R1 | 第三方导入白名单：`sqlalchemy`（不含 `sqlalchemy.ext.asyncio`、`sqlalchemy.util`）、`pydantic`；其余第三方一律禁止 | httpx、redis、anthropic、openai、mcp、greenlet、anyio 等任何库带来的网络 I/O 或手工 await（`sqlalchemy.util.await_only` 是同步代码里 await 任意协程的逃生口，`_concurrency_py3k.py:109-132`） |
 | R2 | 标准库黑名单：asyncio、threading、concurrent、multiprocessing、subprocess、socket、ssl、select、selectors、http、urllib、smtplib、ftplib、signal、shutil、tempfile、glob、importlib；pathlib 只许 PurePath 系列 | 事件循环原语（sleep、Event、Lock、to_thread、create_task）、线程、进程、网络、文件、动态导入 |
@@ -151,14 +151,20 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 | R5 | 不得 `except BaseException`、裸 `except:`、捕获 `CancelledError` / `GeneratorExit` | 吞掉 run_sync 抛进脚本的取消，让被取消的任务继续发 SQL（§4.1） |
 | R6 | 全仓只有 `database/uow.py` 可以导入 `sqlalchemy.ext.asyncio` 与 `database.engine`；例外：`database/engine.py` 建引擎要用前者，组装根可导入后者（它只把引擎交给网关） | 第二种数据库访问方式 |
 | R7 | 数据层模块里没有 `async def`、`await`、`async for`、`async with` | 「把数据层函数写回 async」，这是 I1 唯一的语法级缺口 |
-| R8 | 写脚本返回注解必须是 `Outcome[...]`；脚本与 Service 公开方法的返回注解里不得出现 ORM 实体（继承 `Base` 的类，含 SessionMessage 这类不带 Record 后缀的） | 在会话外读到未加载属性、误以为改了实例会落库（§4.1 最后一行） |
+| R8 | 只管交给网关的脚本：写脚本返回注解必须是 `Outcome[...]`，任何脚本的返回注解里不得出现 ORM 实体（继承 `Base` 的类，含 SessionMessage 这类不带 Record 后缀的）；网关在提交之前再查一遍实际交回的值（读脚本的返回值，写脚本的 `Outcome.value` 与事件），见到映射实例即抛 TypeError、事务回滚 | ORM 实例离开会话：网关关闭会话之后读到未加载属性、误以为改了实例会落库（§4.1 最后一行） |
 
 上线时按现状计数建白名单（`tests/fixtures/transaction_rule_allowlist.py`），计数只许减少，第 10 步清零（§18）。
+第 2 步的 `run_sync` 过渡写法由同一文件的过渡计数器登记：网关以外 `.run_sync(` 调用点的「模块 → 个数」，登记与实际必须相等，
+增减都要同步修改，第 10 步清零。
 
 - 事务型工具模块按「定义了继承 `TransactionalTool` 的类」识别，不靠登记。
-- R8 的写脚本按调用点识别：`.write(fence, script, …)` 的第二个实参能静态解析到的模块级函数（首参为同步 Session）；
-  解析不到的由网关在运行时校验返回值是 Outcome。
-- R8 不管 Service 的单下划线私有方法：它们只在本 Service 的同一个事务里用，返回实体供本域修改是数据层内部的正常写法。
+- R8 的脚本按调用点识别：`.write(fence, script, …)` 的第二个实参、`.read(script, …)` 的第一个实参能静态解析到的模块级函数
+  （首参为同步 Session），违规记在脚本所在的模块；解析不到的（lambda、partial 等）由网关在运行时检查。
+- R8 不管 Service 方法：同一事务内 Service 返回 ORM 给另一个 Service 取出再改，是 CLAUDE.md「架构与职责」第 14 条允许的
+  内部编排；实例只在会话关闭之后才不可靠，边界在「脚本 → 网关」。
+- 运行时检查遍历 tuple、list、set、frozenset、dict 的键与值、SQLAlchemy Row、dataclass 与 Pydantic 模型的字段，
+  下探至多 6 层、按对象身份去重防环，原子值走快速路径，只在发现时才拼位置；1 万个带嵌套字段的值对象约 30 毫秒。
+  由实例经 `from_attributes` 构造的 Pydantic 值对象照常通过。
 
 ### 3.3 运行时守卫
 
@@ -269,7 +275,7 @@ class UnitOfWork(Protocol):
 | 1 | 取会话；`await session.connection()` 立即检出连接；置工作单元标记（G1） | async |
 | 2 | `run_sync` 进入同步区 | — |
 | 3 | fence 非空：锁运行行，checkpoint 用 `FOR NO KEY UPDATE`、terminal 用 `FOR UPDATE`；校验 `lease_owner == owner`、`lease_expires_at > clock_timestamp()`、`status ∈ allow`，任一不满足抛 LeaseLostError（照 HugAgentOS `_locked_owned_run`，`src/backend/core/runs/journal.py:175-197`）。到期判断用加锁之后另取的 `clock_timestamp()`：加锁 SELECT 里算出的表达式可能早于等锁（持锁方没改这一行时不会重算），等锁期间到期的租约会被误判有效 | 同步 |
-| 4 | 执行脚本；校验返回值是 Outcome；flush | 同步 |
+| 4 | 执行脚本；校验返回值是 Outcome、value 与事件不含 ORM 实例（R8）；flush | 同步 |
 | 5 | commit；关闭会话、归还连接 | async |
 | 6 | 按序 `bus.emit(event)`；`scheduler.hint(wake)` | async |
 | 7 | 返回 `outcome.value` | — |
@@ -288,7 +294,7 @@ class UnitOfWork(Protocol):
   「快照 + 其后的消息」「目录 + 近期原话」这类多查询组合读到一致状态；误写由数据库拒绝。
 - 读脚本结束时网关 flush 一次：未 flush 的 ORM 改动同样被只读事务拒绝，而不是在关闭会话时被静默丢弃；读脚本返回 Outcome 直接报错。
 - 不校验租约：读没有副作用，失租后最多白读一次，紧接着的写或 offset 校验（`execution.py:230-243`）会发现。
-- 返回值是值对象，不是 Outcome；读脚本产生不了事件。
+- 返回值是值对象，不是 Outcome；读脚本产生不了事件。含 ORM 实例即抛 TypeError（R8）。
 
 ### 5.4 取消、超时与时限
 
@@ -850,7 +856,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | 第 5 条 | 流式 Agent、后台运行时可分步 commit | 删除例外：提交只发生在 `database/uow.py` |
 | 第 6 条 | 所有数据库、LLM、事件流和工具 I/O 使用 async/await | 数据库访问是同步脚本、经网关 await；LLM、事件流、工具 I/O 仍为 async；数据层不得出现 async（R7） |
 | 第 12 条 | 事件推送属数据所属域的 Service，调用方透传 bus | 所属域构造事件值经返回值交回，提交后由网关发出；数据层没有 bus |
-| 第 14 条 | 返回别域 ORM 实体仅限内部编排 | 脚本与 Service 的返回值不得是 ORM 实体（R8） |
+| 第 14 条 | 返回别域 ORM 实体仅限内部编排 | 保留；补「交给网关的脚本返回值不得含 ORM 实体（R8，静态检查加网关运行时检查）」 |
 | Agent 核心约定第 2 条 | 端口依赖由组装根注入，按会话构造的工厂 | 端口工厂不再收 AsyncSession；数据库只经 UnitOfWork 端口 |
 | 第 3 条 | 端口清单含 SessionStore 族、LeadInbox、TeamMailbox | 加 UnitOfWork（`harness/app/uow_port.py`）；删上述三项；MemoryProvider 新签名 |
 | 第 4 条 | 接外部记忆替换 memory 字段 | 补「on_turn_completed 是同步的事务内登记，可靠投递用 outbox」 |
@@ -900,7 +906,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | 步 | 内容 | 为什么排在这里 | 回归 |
 | --- | --- | --- | --- |
 | 1 网关与守卫 | `database/uow.py`、`harness/app/uow_port.py`、G1、G2；R1～R8 检查器按现状计数建白名单 | 纯新增，不改任何调用方 | 新 `tests/test_unit_of_work_pg.py`：围栏三项任一不满足抛 LeaseLostError 且脚本不执行；取消方持轮次 FOR UPDATE 时 checkpoint 等其提交后失租；提交后事件按序发出、回滚一条不发；读脚本写入被拒；外层取消时脚本跑完再重抛，之后本连接组无 idle in transaction；脚本内再开连接被 G1 拦；R1～R8 检查器的正反例自测 |
-| 2 数据层改同步 | 按域分多次提交：repository、service 改同步；F12 的 Service 拆出 actions；现有 async 调用方在原事务里 `await db.run_sync(...)` 过渡（过渡写法计入白名单，第 10 步清零）；Service 交回事件值，调用方暂在原位置 emit | 事务边界一处不动，只换函数颜色，可逐域验证 | 全量测试；三份黄金只换替身、EXPECTED 逐字不变（§17）；每个域提交后 R7 白名单计数下降 |
+| 2 数据层改同步 | 按域分多次提交：repository、service 改同步；F12 的 Service 拆出 actions；现有 async 调用方在原事务里 `await db.run_sync(...)` 过渡（过渡调用点由过渡计数器按「模块 → 个数」如实登记，第 10 步清零）；Service 交回事件值，调用方暂在原位置 emit | 事务边界一处不动，只换函数颜色，可逐域验证 | 全量测试；三份黄金只换替身、EXPECTED 逐字不变（§17）；每个域提交后 R7 白名单计数下降、过渡计数与实际相等 |
 | 3 结构迁移（加法） | 一个 Alembic 迁移，显式 upgrade / downgrade：运行表的 phase、attempt、end_reason、状态取值、写者槽与 queued 部分索引；tool_calls 新列与唯一索引；session_inputs；team_member_messages 并回填；session_messages.stream_offset；mcp_oauth_tokens 刷新租约列。代码开始写新列（账本、replay、队友历史双写） | 只加不删；写者槽索引建立前迁移先查违反行，有则失败并列出，不静默修数据 | 迁移在 PG 上 upgrade / downgrade 往返；同会话第二个活跃轮次插入被拒；tool_spec、mcp_tool 黄金重新生成 |
 | 4 MCP OAuth 刷新租约 | §12.1 | 与执行流无关，可独立上；必须早于第 11 步（现在的持锁刷新跨 HTTP，会被 idle 超时断开） | 两个并发刷新只发一次 HTTP；HTTP 期间本测试连接没有 idle in transaction；刷新者失联后租约过期由他人接手；授权服务器拒绝时软删 |
 | 5 队友激活与激活调度 | 激活走网关（§10.2）；团队写工具改事务型；收件限额；历史读追加表；激活终态建后继激活；调度器上线，先只认领激活；删 wake_members、激活回收与 sweep 的成员部分。lead 一侧暂由提示触发现有 wake_lead | 死锁现场所在的路径，先治；lead 不动，影响面只在队友 | 新 `tests/test_activation_uow_pg.py`：模型、工具替身里断言不在工作单元内且本连接无 idle in transaction；两个队友抢同一任务后到者 2 秒内得到 unavailable（F3）；周期中途杀掉执行并让租约过期，调度器按阶段续跑，历史保留、收件不重复投递；一次 25 条消息分两批入史；`test_team_wake_deadlock_pg.py`、`test_team_mailbox_pg.py`、`test_team_runtime_pg.py`、`test_team_seed_pg.py` 按新语义（已读不再回滚）调整断言后通过；react_loop、role_context 队友情况重新生成 |
@@ -909,7 +915,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | 7 输入队列、后继回合与回合调度 | session_inputs 与入队握手（§8.3）；终态脚本建后继回合；准入只建 queued 回合；调度器认领回合并按阶段回收（§6.3）；关停改交还租约；P1 定下的发言语义；删 wake_lead、`_pending_wakes`、sweep、run_reaper_loop、`AGENTOS_RUN_REAPER_INTERVAL_SECONDS` | 依赖第 6 步的阶段与账本；唤醒链路整体替换，一次切换 | 两条连接加栅栏分别构造「入队先 / 终态先」两种交错：输入都被认领、没有滞留；空闲会话两个并发入队只建一个回合；每个阶段各杀一次执行，回收动作符合 §6.3；attempt 到上限转 failed；21 条输入分两批；关停后另一进程 2 秒内续跑；agent_service 黄金按 P1 处理 |
 | 8 审批挂起与恢复 | §11：挂起脚本、决定脚本 CAS、恢复由调度器认领后锁外执行 | 依赖第 7 步的回合调度 | 执行已批准工具期间取消接口 2 秒内返回（F1）；工具执行中杀掉执行，never 工具不再执行、运行 needs_attention；同一决定并发提交两次只生效一次；重复插入意图撞唯一键 |
 | 9 子代理与 Workflow | 闸门前移、建记录即提交、子运行沿用根围栏、Agent 工具传 fence、Workflow 成员各走自己的写、路由与汇总脚本外调用 | 依赖第 6 步的工具账本与围栏 | 闸门占满时排队的子代理不占连接（F4）；顺序成员结束后回合没有未提交写入（F5）；根运行失租后子运行下一次写抛 LeaseLostError；子代理被取消后运行记录 interrupted；react_loop 的子代理、委派情况重新生成 |
-| 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法；R6、R7 白名单清零；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外） |
+| 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法（过渡计数器登记清空，含 main 建表开关 create_all 的既有 1 处）；R6、R7 白名单清零；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单、过渡计数为空通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外） |
 | 11 数据库兜底 | §14 的超时与连接池配置，三处同步 | 只有第 10 步之后才没有合法的长事务；早开 idle 超时会断开执行中的回合，早开 lock_timeout 会把现存的长锁等待变成报错 | 新连接上 `SHOW` 各项与配置一致；超过 idle 超时的假模型调用期间执行不受影响；故意持锁超过 5 秒的事务让等待方报错而不是挂起；确认 server_version 后再决定 transaction_timeout |
 | 12 删除旧结构 | 新迁移删除：sessions.status 的运行态取值（改存生命周期）、auto_turns_since_user、team_members.history、team_members.activation_id、working / idle 存储；删 `tests/fixtures/in_memory_session_store.py`；文档按 §16.3 同步 | 读路径都已切到派生值与新表 | 迁移往返；会话列表与详情的 status 取值与切换前一致；CLAUDE.md 按 §16.2 改写（由用户确认后另行提交） |
 

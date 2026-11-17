@@ -4,6 +4,7 @@
 - 取消方持轮次 FOR UPDATE 时，checkpoint 围栏等它提交后发现失租；检查点与 KEY SHARE 兼容、终态不兼容；
 - 事件与唤醒提示只在提交之后按序交出，回滚（脚本异常、提交失败）一条不发；
 - 读脚本跑在 REPEATABLE READ 只读事务里，任何写入都被数据库拒绝；
+- 脚本交回的值（直接、嵌在容器或 dataclass 里）含 ORM 实例即抛 TypeError 并回滚；由实例构造的值对象照常通过；
 - 调用方被取消时工作单元照常跑完再重抛，之后本测试的连接没有 idle in transaction；
 - 脚本里再检出连接被 G1 拦下；慢脚本记 G2 告警。
 数据真实提交，结束时物理删除；连接设 application_name 与 lock_timeout，pg_stat_activity 只看本测试的连接
@@ -14,11 +15,13 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import (
@@ -32,7 +35,7 @@ from sqlalchemy.pool import NullPool
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
 from core.errors import AgentException, LeaseLostError
-from core.events import BusEvent, RunEvent
+from core.events import BusEvent, RunEvent, RuntimeEvent
 from core.wake import RunKind, WakeHint
 from database.uow import NestedConnectionError, SqlUnitOfWork
 from harness.app.uow_port import Outcome, RunFence
@@ -476,6 +479,113 @@ async def test_read_script_cannot_write(env: SimpleNamespace, how: str):
 async def test_read_rejects_outcome(env: SimpleNamespace):
     with pytest.raises(TypeError, match="不得返回 Outcome"):
         await env.uow.read(_outcome_from_read)
+
+
+# ---- R8 运行时部分：ORM 实例不得离开会话 ----
+
+
+@dataclass(frozen=True)
+class _Holder:
+    label: str
+    item: Any
+
+
+class _TurnView(BaseModel):
+    """由 ORM 实例经 from_attributes 构造的值对象。"""
+
+    model_config = {"from_attributes": True}
+
+    id: uuid.UUID
+    status: str
+    last_event_offset: int
+
+
+# 把轮次实例放进各种形状：直接返回、嵌在容器里、嵌在 dataclass 里、多层混合。
+_ENTITY_SHAPES: dict[str, Callable[[SessionTurnRecord], Any]] = {
+    "direct": lambda turn: turn,
+    "list": lambda turn: [1, "a", turn],
+    "dict_value": lambda turn: {"turns": (turn,)},
+    "dict_key": lambda turn: {turn: 1},
+    "set": lambda turn: frozenset({turn}),
+    "dataclass": lambda turn: _Holder("x", turn),
+    "nested": lambda turn: {"page": [_Holder("x", [turn])]},
+}
+
+
+def _load_turn(db: Session, run_id: uuid.UUID) -> SessionTurnRecord:
+    turn = db.get(SessionTurnRecord, run_id)
+    assert turn is not None
+    return turn
+
+
+def _bump_returning(db: Session, run_id: uuid.UUID, shape: str) -> Outcome[Any]:
+    """写脚本：先改运行行，再按 shape 交回含实例的值；检查失败时这次改动随事务回滚。"""
+    turn = _load_turn(db, run_id)
+    turn.last_event_offset += 1
+    return Outcome(_ENTITY_SHAPES[shape](turn))
+
+
+def _bump_with_entity_event(db: Session, run_id: uuid.UUID) -> Outcome[None]:
+    turn = _load_turn(db, run_id)
+    turn.last_event_offset += 1
+    return Outcome(None, events=(RuntimeEvent("probe", data={"turn": turn}),))
+
+
+def _read_returning(db: Session, run_id: uuid.UUID, shape: str) -> Any:
+    return _ENTITY_SHAPES[shape](_load_turn(db, run_id))
+
+
+def _bump_returning_view(db: Session, run_id: uuid.UUID) -> Outcome[_TurnView]:
+    turn = _load_turn(db, run_id)
+    turn.last_event_offset += 1
+    db.flush()
+    return Outcome(_TurnView.model_validate(turn))
+
+
+def _read_views(db: Session, run_id: uuid.UUID) -> list[Any]:
+    """读脚本：值对象放进容器与 dataclass，再带一个自引用的列表，检查不得因环而不停。"""
+    view = _TurnView.model_validate(_load_turn(db, run_id))
+    cyclic: list[Any] = [view]
+    cyclic.append(cyclic)
+    return [view, {"views": (view,)}, _Holder("x", view), cyclic]
+
+
+@pytest.mark.parametrize("shape", sorted(_ENTITY_SHAPES))
+async def test_write_rejects_entity_in_value(env: SimpleNamespace, shape: str):
+    """写脚本的返回值含 ORM 实例：抛 TypeError（带脚本名与位置），写入回滚，事件与提示一条不发。"""
+    with pytest.raises(TypeError, match=r"_bump_returning 的返回值.* 是 ORM 实例 SessionTurnRecord"):
+        await env.uow.write(None, _bump_returning, env.run_ids["turn"], shape)
+
+    assert await _event_offset(env, "turn") == 0
+    assert env.bus.events == []
+    assert env.hints.wakes == []
+
+
+async def test_write_rejects_entity_in_events(env: SimpleNamespace):
+    with pytest.raises(TypeError, match=r"_bump_with_entity_event 的事件\[0\]\.data\['turn'\]"):
+        await env.uow.write(None, _bump_with_entity_event, env.run_ids["turn"])
+
+    assert await _event_offset(env, "turn") == 0
+    assert env.bus.events == []
+
+
+@pytest.mark.parametrize("shape", sorted(_ENTITY_SHAPES))
+async def test_read_rejects_entity_in_value(env: SimpleNamespace, shape: str):
+    with pytest.raises(TypeError, match=r"_read_returning 的返回值.* 是 ORM 实例 SessionTurnRecord"):
+        await env.uow.read(_read_returning, env.run_ids["turn"], shape)
+
+
+async def test_value_objects_built_from_entities_pass(env: SimpleNamespace):
+    """经 from_attributes 由实例构造的 Pydantic 值对象照常通过；容器里的环不让检查卡住。"""
+    turn_id = env.run_ids["turn"]
+
+    view = await env.uow.write(None, _bump_returning_view, turn_id)
+    values = await env.uow.read(_read_views, turn_id)
+
+    assert view == _TurnView(id=turn_id, status="running", last_event_offset=1)
+    assert await _event_offset(env, "turn") == 1
+    assert values[0] == view
+    assert values[3][1] is values[3]
 
 
 # ---- 取消延后到工作单元结束 ----

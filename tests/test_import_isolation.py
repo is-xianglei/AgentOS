@@ -21,7 +21,10 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures.transaction_rule_allowlist import TRANSACTION_RULE_ALLOWLIST
+from tests.fixtures.transaction_rule_allowlist import (
+    RUN_SYNC_TRANSITION_CALLS,
+    TRANSACTION_RULE_ALLOWLIST,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1973,33 +1976,6 @@ def _returns_outcome(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return name is not None and name.rsplit(".", 1)[-1] == "Outcome"
 
 
-def _r8_entity_returns(source: _Source, ctx: _RuleContext) -> list[str]:
-    """R8：脚本（首参是同步 Session 的模块级函数）与 *Service 公开方法的返回注解里不得出现 ORM 实体。
-
-    单下划线开头的私有方法只在本 Service 内部、同一个事务里使用，可以返回实体供本域修改。
-    """
-    aliases = _import_aliases(source.tree)
-    candidates: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
-    for node in source.tree.body:
-        if isinstance(node, ast.FunctionDef) and _takes_sync_session(node, aliases):
-            candidates.append((node.name, node))
-        elif isinstance(node, ast.ClassDef) and node.name.endswith("Service"):
-            candidates.extend(
-                (f"{node.name}.{item.name}", item)
-                for item in node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and not (item.name.startswith("_") and not item.name.startswith("__"))
-            )
-    found: list[str] = []
-    for label, func in candidates:
-        if func.returns is None:
-            continue
-        leaked = _annotation_identifiers(func.returns) & ctx.orm_entities
-        if leaked:
-            found.append(f"{label} -> {', '.join(sorted(leaked))}")
-    return found
-
-
 def _resolve_module_function(
     expr: ast.expr,
     module: str,
@@ -2017,10 +1993,18 @@ def _resolve_module_function(
     return None if func is None else (owner, func)
 
 
-def _write_scripts_without_outcome(sources: Mapping[str, _Source]) -> dict[str, list[str]]:
-    """R8：作为 ``x.write(fence, script, ...)`` 第二个实参的事务脚本，返回注解必须是 Outcome[...]。
+# 网关的两个入口与脚本所在的实参位置：write(fence, script, ...)、read(script, ...)。
+_GATEWAY_SCRIPT_ARGS = {"write": 1, "read": 0}
 
-    违规记在脚本所在的模块；解析不到模块级函数的实参不计（网关在运行时还会校验返回值）。
+
+def _gateway_script_violations(
+    sources: Mapping[str, _Source], orm_entities: frozenset[str]
+) -> dict[str, list[str]]:
+    """R8：交给网关的脚本返回注解里不得出现 ORM 实体，写脚本还必须返回 ``Outcome[...]``。
+
+    脚本按调用点识别：``x.write(fence, script, ...)`` 的第二个实参、``x.read(script, ...)`` 的第一个实参，
+    能静态解析到首参为同步 Session 的模块级函数。违规记在脚本所在的模块；解析不到的实参不计，
+    由网关在运行时检查返回值。Service 方法不在此列：同一事务内 Service 之间传 ORM 是正常的内部编排。
     """
     functions = {
         module: {node.name: node for node in source.tree.body if isinstance(node, ast.FunctionDef)}
@@ -2030,39 +2014,39 @@ def _write_scripts_without_outcome(sources: Mapping[str, _Source]) -> dict[str, 
     found: dict[str, set[str]] = {}
     for module, source in sources.items():
         for node in ast.walk(source.tree):
-            is_write = (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "write"
-                and len(node.args) >= 2
-            )
-            if not is_write:
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
                 continue
-            script = _resolve_module_function(node.args[1], module, aliases[module], functions)
-            if script is None:
+            position = _GATEWAY_SCRIPT_ARGS.get(node.func.attr)
+            if position is None or len(node.args) <= position:
+                continue
+            script = _resolve_module_function(
+                node.args[position], module, aliases[module], functions
+            )
+            if script is None or not _takes_sync_session(script[1], aliases[script[0]]):
                 continue
             owner, func = script
-            if _takes_sync_session(func, aliases[owner]) and not _returns_outcome(func):
-                found.setdefault(owner, set()).add(func.name)
-    return {module: sorted(names) for module, names in found.items()}
+            problems = found.setdefault(owner, set())
+            if node.func.attr == "write" and not _returns_outcome(func):
+                problems.add(f"写脚本 {func.name} 未返回 Outcome")
+            if func.returns is not None:
+                leaked = _annotation_identifiers(func.returns) & orm_entities
+                if leaked:
+                    problems.add(f"脚本 {func.name} -> {', '.join(sorted(leaked))}")
+    return {module: sorted(problems) for module, problems in found.items() if problems}
 
 
 @cache
-def _repo_write_scripts_without_outcome() -> dict[str, list[str]]:
-    return _write_scripts_without_outcome(_parsed_sources())
+def _repo_gateway_script_violations() -> dict[str, list[str]]:
+    return _gateway_script_violations(_parsed_sources(), _rule_context().orm_entities)
 
 
-def _r8_return_types(source: _Source, ctx: _RuleContext) -> list[str]:
-    scripts = _repo_write_scripts_without_outcome().get(source.name, [])
-    return [
-        *_r8_entity_returns(source, ctx),
-        *(f"写脚本 {name} 未返回 Outcome" for name in scripts),
-    ]
+def _r8_gateway_scripts(source: _Source, ctx: _RuleContext) -> list[str]:
+    return _repo_gateway_script_violations().get(source.name, [])
 
 
 type _RuleCheck = Callable[[_Source, _RuleContext], list[str]]
 
-# 规则编号 → (说明, 检查器, 是否作用于全仓)；除 R6 外只检查数据层模块。
+# 规则编号 → (说明, 检查器, 是否作用于全仓)；R6、R8 作用于全仓，其余只检查数据层模块。
 _TRANSACTION_RULES: dict[str, tuple[str, _RuleCheck, bool]] = {
     "R1": (
         "第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic",
@@ -2087,7 +2071,11 @@ _TRANSACTION_RULES: dict[str, tuple[str, _RuleCheck, bool]] = {
         True,
     ),
     "R7": ("数据层没有 async def、await、async for、async with", _r7_async_syntax, False),
-    "R8": ("写脚本返回 Outcome；脚本与 Service 不返回 ORM 实体", _r8_return_types, False),
+    "R8": (
+        "交给网关的脚本返回注解不含 ORM 实体，写脚本返回 Outcome",
+        _r8_gateway_scripts,
+        True,
+    ),
 }
 
 
@@ -2398,44 +2386,6 @@ _RULE_CHECKER_CASES: list[tuple[str, str, str, list[str]]] = [
         ["async def f", "推导式 async for"],
     ),
     ("R7", "session.service", "def f(db):\n    return db.execute(stmt)", []),
-    # R8 返回值：脚本与 Service 公开方法不返回 ORM 实体
-    (
-        "R8",
-        "session.service",
-        "class SessionService:\n    async def get(self) -> SessionRecord | None: ...",
-        ["SessionService.get -> SessionRecord"],
-    ),
-    (
-        "R8",
-        "session.service",
-        "class SessionService:\n    def list(self) -> list['SessionMessage']: ...",
-        ["SessionService.list -> SessionMessage"],
-    ),
-    (
-        "R8",
-        "session.service",
-        "from sqlalchemy.orm import Session\ndef load(db: Session) -> SessionRecord: ...",
-        ["load -> SessionRecord"],
-    ),
-    (
-        "R8",
-        "session.service",
-        "class SessionService:\n    def _locked(self) -> SessionRecord: ...",
-        [],
-    ),
-    (
-        "R8",
-        "session.service",
-        "class SessionRepository:\n    def get(self) -> SessionRecord: ...",
-        [],
-    ),
-    (
-        "R8",
-        "session.service",
-        "from sqlalchemy.orm import Session\ndef load(db: Session) -> View: ...",
-        [],
-    ),
-    ("R8", "session.service", "def helper(x: int) -> SessionRecord: ...", []),
 ]
 
 
@@ -2450,29 +2400,101 @@ def test_transaction_rule_checkers_report_violations(
     assert sorted(check(_source(module, source), ctx)) == sorted(expected)
 
 
-def test_write_script_outcome_checker() -> None:
-    """检查器自测：经 write 调用的脚本返回注解必须是 Outcome[...]；读脚本与解析不到的实参不计。"""
+def test_gateway_script_checker() -> None:
+    """检查器自测：只查交给网关的脚本；写脚本必须返回 Outcome，任何脚本的返回注解不得含 ORM 实体。
+
+    Service 方法与没交给网关的函数返回实体不计；解析不到的实参、非网关的 write / read 不计。
+    """
     service = (
         "from sqlalchemy.orm import Session\n"
         "from harness.app.uow_port import Outcome\n"
-        "def good(db: Session) -> Outcome[int]: ...\n"
+        "def good(db: Session) -> Outcome[View]: ...\n"
         "def bad(db: Session) -> int: ...\n"
         "def also_bad(db: Session) -> int: ...\n"
-        "def reader(db: Session) -> int: ...\n"
+        "def leaks(db: Session) -> Outcome[list[SessionRecord]]: ...\n"
+        "def reader(db: Session) -> View: ...\n"
+        "def leaky_reader(db: Session) -> 'SessionMessage | None': ...\n"
+        "def helper(db: Session) -> SessionRecord: ...\n"
+        "def not_a_script(x: int) -> SessionRecord: ...\n"
+        "class SessionService:\n"
+        "    def get(self) -> SessionRecord: ...\n"
     )
     actions = (
-        "from demo.service import bad, good, reader\n"
+        "from demo.service import bad, good, leaks, leaky_reader, not_a_script, reader\n"
         "from demo import service\n"
-        "async def run(uow, fence, stream, payload):\n"
+        "async def run(uow, fence, stream, payload, file):\n"
         "    await uow.write(fence, good)\n"
         "    await uow.write(fence, bad)\n"
         "    await uow.write(None, service.also_bad)\n"
+        "    await uow.write(None, leaks)\n"
         "    await uow.read(reader)\n"
+        "    await uow.read(leaky_reader, 1)\n"
+        "    await uow.read(not_a_script)\n"
+        "    await uow.read(lambda db: db.get(SessionRecord, 1))\n"
         "    stream.write(fence, payload)\n"
+        "    file.read()\n"
     )
     sources = {
         "demo.service": _source("demo.service", service),
         "demo.actions": _source("demo.actions", actions),
     }
 
-    assert _write_scripts_without_outcome(sources) == {"demo.service": ["also_bad", "bad"]}
+    assert _gateway_script_violations(sources, _rule_context().orm_entities) == {
+        "demo.service": [
+            "写脚本 also_bad 未返回 Outcome",
+            "写脚本 bad 未返回 Outcome",
+            "脚本 leaks -> SessionRecord",
+            "脚本 leaky_reader -> SessionMessage",
+        ]
+    }
+
+
+# ---- 第 2 步过渡写法计数（docs/short-transaction-design.md §18 第 2 步、第 10 步） ----
+# 数据层改同步后，尚未迁到网关的 async 调用方在原事务里 ``await db.run_sync(...)`` 调用同步代码。
+# 网关以外的调用点按「模块 → 个数」登记在 RUN_SYNC_TRANSITION_CALLS，登记数必须与实际相等，第 10 步清零。
+_RUN_SYNC_OWNER = "database.uow"
+
+
+def _run_sync_calls(tree: ast.Module) -> int:
+    """``.run_sync(`` 调用点个数，含函数体与 lambda 内。"""
+    return sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run_sync"
+    )
+
+
+def test_run_sync_transition_calls_match_registry() -> None:
+    """过渡调用点增减都要同步改登记：新增的如实登记，减少的及时下调，第 10 步清零。"""
+    actual = {
+        module: count
+        for module, source in _parsed_sources().items()
+        if module != _RUN_SYNC_OWNER and (count := _run_sync_calls(source.tree))
+    }
+    mismatched = [
+        f"  - {module}: 实际 {actual.get(module, 0)} 处，登记 {registered} 处"
+        for module in sorted(set(actual) | set(RUN_SYNC_TRANSITION_CALLS))
+        if actual.get(module, 0) != (registered := RUN_SYNC_TRANSITION_CALLS.get(module, 0))
+    ]
+    assert not mismatched, (
+        "run_sync 过渡调用点与 tests/fixtures/transaction_rule_allowlist.py 的登记不符:\n"
+        + "\n".join(mismatched)
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("async def f(db):\n    return await db.run_sync(load, 1)", 1),
+        ("async def f(db):\n    await db.run_sync(lambda s: S(s).get(1))", 1),
+        ("async def f(self):\n    await self.db.run_sync(a)\n    await self.db.run_sync(b)", 2),
+        ("x = [await db.run_sync(f) for f in fs]", 1),
+        ("handler = db.run_sync", 0),
+        ("from x import run_sync\nrun_sync(f)", 0),
+        ("async def f(db):\n    await asyncio.to_thread(load)", 0),
+    ],
+)
+def test_run_sync_call_counter(source: str, expected: int) -> None:
+    assert _run_sync_calls(ast.parse(source)) == expected

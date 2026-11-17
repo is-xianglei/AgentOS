@@ -4,20 +4,28 @@ write：开短会话并立即检出连接 → 置脚本作用域（G1）→ run_
 提交、关闭会话 → 按序发出脚本交回的事件，再交出唤醒提示。read：REPEATABLE READ 只读事务里执行读脚本。
 任何异常都回滚（关闭会话即回滚），事件与提示一条不发；围栏失租时回滚之后通知事件总线，再重抛。
 工作单元在内部任务里执行，调用方被取消时等它结束再重抛取消，取消只落在两个工作单元之间（§5.4）。
+脚本交回的值在提交之前检查，含 ORM 实例即抛 TypeError 并回滚（R8 的运行时部分，§3.2）。
 """
 
 import asyncio
+import dataclasses
 import logging
 import time
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from datetime import time as time_of_day
+from decimal import Decimal
+from functools import cache
 from typing import Any, Concatenate
+from uuid import UUID
 
-from sqlalchemy import event
-from sqlalchemy.engine import Engine
+from pydantic import BaseModel
+from sqlalchemy import event, inspect
+from sqlalchemy.engine import Engine, Row
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Mapper, Session
 from sqlalchemy.pool import Pool
 
 from core.errors import AgentException, LeaseLostError
@@ -31,6 +39,27 @@ logger = logging.getLogger(__name__)
 SLOW_SCRIPT_SECONDS = 0.1
 # 读脚本一个快照：多查询组合读到一致状态，误写由数据库拒绝（§5.3）。
 _READ_ONLY_OPTIONS = {"isolation_level": "REPEATABLE READ", "postgresql_readonly": True}
+# R8 运行时检查下探的层数上限：覆盖「列表 → 值对象 → 字段容器 → 嵌套值对象」这类形状，
+# 不展开更深的 JSON；原子值走快速路径，开销随元素个数线性增长。
+_ENTITY_SCAN_DEPTH = 6
+_ATOMIC_TYPES: frozenset[type] = frozenset(
+    {
+        str,
+        int,
+        float,
+        bool,
+        bytes,
+        type(None),
+        Decimal,
+        UUID,
+        date,
+        datetime,
+        time_of_day,
+        timedelta,
+    }
+)
+# 类型是否为映射类（其实例即 ORM 实例，含不继承项目 Base 的映射类），按类型缓存。
+_MAPPED_TYPES: dict[type, bool] = {}
 
 type SessionMaker = async_sessionmaker[AsyncSession]
 
@@ -114,6 +143,9 @@ class SqlUnitOfWork:
                 raise TypeError(
                     f"写脚本 {name} 必须返回 Outcome，实际返回 {type(outcome).__name__}"
                 )
+            # 返回值与事件都在会话关闭之后才被使用。
+            _reject_entities(name, "返回值", outcome.value)
+            _reject_entities(name, "事件", outcome.events)
             db.flush()
             return outcome
 
@@ -132,6 +164,7 @@ class SqlUnitOfWork:
             value = script(db, *args, **kwargs)
             if isinstance(value, Outcome):
                 raise TypeError(f"读脚本 {name} 不得返回 Outcome：只读事务产生不了事件与唤醒提示")
+            _reject_entities(name, "返回值", value)
             # 未 flush 的 ORM 改动同样交给只读事务拒绝，而不是在关闭会话时被静默丢弃。
             db.flush()
             return value
@@ -239,6 +272,76 @@ def _log_discarded_failure(task: asyncio.Task[Any]) -> None:
             type(error).__name__,
             exc_info=error,
         )
+
+
+def _reject_entities(name: str, what: str, value: object) -> None:
+    """R8：脚本交回的值里有 ORM 实例就抛 TypeError，在脚本内抛出因而整个事务回滚。
+
+    会话关闭后实例的未加载属性一访问就抛错，改了也不会落库，所以实体只能留在脚本里，交回值对象。
+    """
+    found = _find_entity(value, _ENTITY_SCAN_DEPTH, {})
+    if found is not None:
+        where, entity = found
+        raise TypeError(
+            f"事务脚本 {name} 的{what}{where} 是 ORM 实例 {entity}：会话关闭后不可用，请改为返回值对象"
+        )
+
+
+def _find_entity(value: object, budget: int, seen: dict[int, int]) -> tuple[str, str] | None:
+    """在 value 里找 ORM 实例，返回（相对 value 的位置，实体类名）。
+
+    budget 是还能下探的层数；同一对象已按不少于当前的余量查过就跳过，环与共享引用不会重复展开。
+    位置只在找到时才格式化，没有实例的大结果集只付遍历的开销。
+    """
+    kind = type(value)
+    if kind in _ATOMIC_TYPES:
+        return None
+    mapped = _MAPPED_TYPES.get(kind)
+    if mapped is None:
+        mapped = _MAPPED_TYPES[kind] = isinstance(inspect(kind, raiseerr=False), Mapper)
+    if mapped:
+        return "", kind.__name__
+    ident = id(value)
+    if budget == 0 or seen.get(ident, -1) >= budget:
+        return None
+    seen[ident] = budget
+    for template, members in _members(value, kind):
+        for locator, member in members:
+            if type(member) in _ATOMIC_TYPES:
+                continue
+            found = _find_entity(member, budget - 1, seen)
+            if found is not None:
+                return template.format(locator) + found[0], found[1]
+    return None
+
+
+def _members(value: Any, kind: type) -> tuple[tuple[str, Iterable[tuple[object, object]]], ...]:
+    """可能装着实例的成员，按（位置模板，(定位, 成员) 序列）分组：序列与集合的元素、dict 的值与键、
+    Pydantic 模型与 dataclass 的字段。Row 按序列展开，``select(实体)`` 的结果行里装的就是实例。
+    常见的精确类型先判，省掉抽象基类的 isinstance。
+    """
+    if kind is list or kind is tuple:
+        return (("[{}]", enumerate(value)),)
+    if kind is dict:
+        return ("[{!r}]", value.items()), ("[键 {!r}]", zip(value, value))
+    if isinstance(value, BaseModel):
+        extra = value.__pydantic_extra__ or {}
+        return (".{}", value.__dict__.items()), (".{}", extra.items())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        names = _dataclass_field_names(kind)
+        return ((".{}", ((name, getattr(value, name)) for name in names)),)
+    if isinstance(value, (list, tuple, Row)):
+        return (("[{}]", enumerate(value)),)
+    if isinstance(value, dict):
+        return ("[{!r}]", value.items()), ("[键 {!r}]", zip(value, value))
+    if isinstance(value, (set, frozenset)):
+        return (("{{元素}}", zip(value, value)),)
+    return ()
+
+
+@cache
+def _dataclass_field_names(kind: type) -> tuple[str, ...]:
+    return tuple(field.name for field in dataclasses.fields(kind))
 
 
 def _script_name(script: Callable[..., object]) -> str:

@@ -1,7 +1,11 @@
-"""事务脚本静态规则 R1～R8 的现状白名单（docs/short-transaction-design.md §3.2、§18）。
+"""事务脚本静态规则 R1～R8 的现状白名单与第 2 步过渡写法的登记（docs/short-transaction-design.md §3.2、§18）。
 
-键是规则编号，值是「模块 → 违规计数」，由 tests/test_import_isolation.py 的同名检查器统计。
-计数只许减少：实际计数小于白名单时测试要求同步下调，防止回涨；§18 第 10 步清零。
+TRANSACTION_RULE_ALLOWLIST：键是规则编号，值是「模块 → 违规计数」，由 tests/test_import_isolation.py 的
+同名检查器统计。计数只许减少：实际计数小于白名单时测试要求同步下调，防止回涨；§18 第 10 步清零。
+
+RUN_SYNC_TRANSITION_CALLS：网关（database/uow.py）以外 ``.run_sync(`` 调用点的「模块 → 个数」。
+第 2 步数据层改同步后，async 调用方在原事务里 ``await db.run_sync(...)`` 过渡调用同步代码；
+登记数必须与实际相等，增减都要同步修改，§18 第 10 步清零。
 """
 
 TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
@@ -243,28 +247,11 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "workspace.repository": 43,
         "workspace.service": 74,
     },
-    # 写脚本返回 Outcome；脚本与 Service 不返回 ORM 实体
-    "R8": {
-        "agent.service": 8,
-        "auth.service": 1,
-        "department.service": 10,
-        "group.service": 15,
-        "interaction.service": 10,
-        "market.service": 8,
-        "memory.jobs.service": 2,
-        "memory.recall.service": 2,
-        "memory.service": 1,
-        "model_service.service": 2,
-        "permission.service": 5,
-        "plan.service": 7,
-        "session.service": 32,
-        "skill.service": 7,
-        "task.service": 6,
-        "team.service": 17,
-        "team_definition.service": 3,
-        "tools.service": 7,
-        "user.service": 8,
-        "workflow.service": 4,
-        "workspace.service": 18,
-    },
+    # 交给网关的脚本返回注解不含 ORM 实体，写脚本返回 Outcome
+    "R8": {},
+}
+
+RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
+    # 建表开关的 create_all 是第 2 步之前就有的写法，第 10 步随 R6 的 main 一并收口。
+    "main": 1,
 }
