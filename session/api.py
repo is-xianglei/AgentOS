@@ -43,8 +43,9 @@ async def list_sessions(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    service = SessionService(db)
-    sessions = await service.list_accessible(current_user.id, workspace_id)
+    sessions = await db.run_sync(
+        lambda sync_db: SessionService(sync_db).list_accessible(current_user.id, workspace_id)
+    )
     return ok([SessionResponse.model_validate(item) for item in sessions], request)
 
 
@@ -75,10 +76,12 @@ async def send_message(
     # 已有会话：只有创建者能继续发消息，且不能借本次请求切换已绑定的 Agent / Workflow / Team。
     session = None
     if payload.session_id:
-        session = await SessionService(db).require_write_access(
-            payload.session_id,
-            current_user.id,
-            workspace_id,
+        session = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_write_access(
+                payload.session_id,
+                current_user.id,
+                workspace_id,
+            )
         )
         if payload.agent_id is not None and payload.agent_id != session.agent_id:
             raise AgentException.message("已有会话不能切换Agent", status_code=409)
@@ -142,9 +145,14 @@ async def get_active_turn(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    service = SessionService(db)
-    await service.require_read_access(session_id, current_user.id, workspace_id)
-    state = await service.get_active_turn(session_id)
+    await db.run_sync(
+        lambda sync_db: SessionService(sync_db).require_read_access(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
+    )
+    state = await db.run_sync(lambda sync_db: SessionService(sync_db).get_active_turn(session_id))
     # 会话还没有任何轮次时返回 data=null。
     if state is None:
         return ok(None, request)
@@ -166,9 +174,16 @@ async def subscribe_turn_events(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    service = SessionService(db)
-    await service.require_read_access(session_id, current_user.id, workspace_id)
-    await service.get_session_turn_execution(session_id, turn_id)
+    await db.run_sync(
+        lambda sync_db: SessionService(sync_db).require_read_access(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
+    )
+    await db.run_sync(
+        lambda sync_db: SessionService(sync_db).get_session_turn_execution(session_id, turn_id)
+    )
     # 显式提交:鉴权只读事务到此结束,请求作用域的连接不随长时间 SSE 挂着事务。
     await db.commit()
     return sse_response(subscribe_turn(turn_id))
@@ -188,7 +203,13 @@ async def cancel_turn_execution(
     workspace_id: CurrentWorkspaceId,
     agent_service: AgentServiceDep,
 ):
-    await SessionService(db).require_write_access(session_id, current_user.id, workspace_id)
+    await db.run_sync(
+        lambda sync_db: SessionService(sync_db).require_write_access(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
+    )
     termination = await agent_service.cancel_turn(session_id, turn_id)
     return ok(
         TurnCancelResponse(
@@ -212,10 +233,12 @@ async def batch_delete_sessions(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    deleted = await SessionService(db).delete_many(
-        payload.ids,
-        current_user.id,
-        workspace_id,
+    deleted = await db.run_sync(
+        lambda sync_db: SessionService(sync_db).delete_many(
+            payload.ids,
+            current_user.id,
+            workspace_id,
+        )
     )
     return ok(SessionDeleteResult(deleted=deleted), request)
 
@@ -232,9 +255,14 @@ async def list_messages(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    service = SessionService(db)
-    await service.require_read_access(session_id, current_user.id, workspace_id)
-    messages = await service.list_messages(session_id)
+    await db.run_sync(
+        lambda sync_db: SessionService(sync_db).require_read_access(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
+    )
+    messages = await db.run_sync(lambda sync_db: SessionService(sync_db).list_messages(session_id))
     return ok([SessionMessageResponse.model_validate(item) for item in messages], request)
 
 
@@ -248,7 +276,9 @@ async def archive_session(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    session = await SessionService(db).archive(session_id, current_user.id, workspace_id)
+    session = await db.run_sync(
+        lambda sync_db: SessionService(sync_db).archive(session_id, current_user.id, workspace_id)
+    )
     return ok(SessionResponse.model_validate(session), request)
 
 
@@ -261,11 +291,13 @@ async def rename_session(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    session = await SessionService(db).update_options(
-        session_id,
-        current_user.id,
-        workspace_id,
-        payload.model_dump(exclude_unset=True),
+    session = await db.run_sync(
+        lambda sync_db: SessionService(sync_db).update_options(
+            session_id,
+            current_user.id,
+            workspace_id,
+            payload.model_dump(exclude_unset=True),
+        )
     )
     return ok(SessionResponse.model_validate(session), request)
 
@@ -278,7 +310,9 @@ async def delete_session(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    await SessionService(db).delete(session_id, current_user.id, workspace_id)
+    await db.run_sync(
+        lambda sync_db: SessionService(sync_db).delete(session_id, current_user.id, workspace_id)
+    )
     return ok(SessionDeleteResult(deleted=1), request)
 
 
@@ -295,14 +329,16 @@ async def share_session(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    session = await SessionService(db).share(
-        session_id,
-        current_user.id,
-        workspace_id,
-        visibility=payload.visibility,
-        user_ids=payload.share_with.users,
-        department_ids=payload.share_with.departments,
-        group_ids=payload.share_with.groups,
+    session = await db.run_sync(
+        lambda sync_db: SessionService(sync_db).share(
+            session_id,
+            current_user.id,
+            workspace_id,
+            visibility=payload.visibility,
+            user_ids=payload.share_with.users,
+            department_ids=payload.share_with.departments,
+            group_ids=payload.share_with.groups,
+        )
     )
     return ok(
         SessionShareResponse(

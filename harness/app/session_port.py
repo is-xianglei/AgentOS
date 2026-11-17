@@ -4,8 +4,9 @@
 执行租约、offset、收尾与回收。端口按运行时实际用到的操作设计，不做整存整取；按职责拆成几个协议，
 每个运行时协作者只依赖自己用到的那一部分，SessionStore 把它们合在一起。
 
-数据库实现就是 session 域的 SessionService：端口方法与它的公开方法同名同参，靠结构化类型直接满足，
-不另写转发适配器；测试用的内存实现在 tests/fixtures/in_memory_session_store.py。
+数据库实现是 session/actions.py 的 DatabaseSessionStore：端口方法与同步 SessionService 的公开方法同名同参，
+经 AsyncSession.run_sync 原样转发（docs/short-transaction-design.md §18 第 2 步的过渡层，端口在第 10 步退役时
+一并删除）；测试用的内存实现在 tests/fixtures/in_memory_session_store.py。
 
 事务约定：存储只写不提交，提交时点由调用方决定（请求阶段的准入、执行体的挂起点与回合终态、
 执行包装层的独立短会话）。存储交出的会话、轮次与消息只承诺运行时读取的字段（StoredSession 等视图）；

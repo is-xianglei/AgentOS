@@ -21,7 +21,8 @@ from core.errors import AgentException, LeaseLostError
 from core.run_events import LocalRunEventStore
 from runtime import execution, recovery
 from session.models import SessionRecord, SessionTurnRecord
-from session.service import SessionService
+from session.actions import DatabaseSessionStore
+from session.repository import SessionRepository
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -85,7 +86,7 @@ async def _new_turn(
 ) -> tuple[int, uuid.UUID]:
     user_id, workspace_id = ids
     async with shared.session() as db:
-        service = SessionService(db)
+        service = DatabaseSessionStore(db)
         session = SessionRecord(
             title="t", status=session_status, user_id=user_id, workspace_id=workspace_id
         )
@@ -98,7 +99,7 @@ async def _new_turn(
 
 async def _call(shared: _Shared, action, *, commit: bool = True):
     async with shared.session() as db:
-        result = await action(SessionService(db))
+        result = await action(DatabaseSessionStore(db))
         if commit:
             await db.commit()
         return result
@@ -106,12 +107,14 @@ async def _call(shared: _Shared, action, *, commit: bool = True):
 
 async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
     async with shared.session() as db:
-        return await SessionService(db).repo.get_turn_for_update(turn_id)
+        return await db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).get_turn_for_update(turn_id)
+        )
 
 
 async def _session_status(shared: _Shared, session_id: int) -> str:
     async with shared.session() as db:
-        return (await SessionService(db).lock_required(session_id)).status
+        return (await DatabaseSessionStore(db).lock_required(session_id)).status
 
 
 async def _expire(shared: _Shared, turn_id) -> None:
@@ -187,7 +190,7 @@ async def test_cancel_rejects_idle_and_awaiting_turns_and_keeps_completed(pg) ->
 
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
     async with shared.session() as db:
-        service = SessionService(db)
+        service = DatabaseSessionStore(db)
         turn = await service.get_turn_required(turn_id)
         await service.mark_turn_status(turn, "awaiting_interaction")
         await db.commit()
@@ -203,11 +206,11 @@ async def test_cancel_rejects_idle_and_awaiting_turns_and_keeps_completed(pg) ->
 
 async def _complete(shared: _Shared, session_id: int, turn_id) -> None:
     async with shared.session() as db:
-        service = SessionService(db)
+        service = DatabaseSessionStore(db)
         turn = await service.get_turn_required(turn_id)
         message = await service.add_message(session_id, "assistant", [], turn_id=turn_id)
         await service.mark_turn_status(turn, "completed", completed_message_id=message.id)
-        await service.repo.update_status(await service.get_required(session_id), "idle")
+        await service.set_status(await service.get_required(session_id), "idle")
         await db.commit()
 
 
@@ -356,7 +359,7 @@ async def test_abnormal_end_does_not_override_user_cancel(pg) -> None:
     async with shared.session() as db:
         runtime = AgentRuntime.__new__(AgentRuntime)
         runtime.db = db
-        runtime.sessions = SessionService(db)
+        runtime.sessions = DatabaseSessionStore(db)
         runtime.lease_owner = "owner-a"
         await runtime._mark_abnormal_end(session_id, turn_id, "interrupted")
 
@@ -374,7 +377,7 @@ async def test_abnormal_end_still_applies_while_lease_is_owned(pg) -> None:
     async with shared.session() as db:
         runtime = AgentRuntime.__new__(AgentRuntime)
         runtime.db = db
-        runtime.sessions = SessionService(db)
+        runtime.sessions = DatabaseSessionStore(db)
         runtime.lease_owner = "owner-a"
         await runtime._mark_abnormal_end(session_id, turn_id, "interrupted")
 

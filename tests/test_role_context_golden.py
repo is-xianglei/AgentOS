@@ -55,8 +55,8 @@ from harness.domain.tool import ShellAccess
 from hooks import HookEvent, HookOutcome, HookRegistry
 from plan.service import PlanService
 from runtime.subagent import TeammateLaunch
+from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
-from session.service import SessionService
 from skill.service import SkillService
 from team.service import CycleOutcome, TeamService
 from team.subagent_run_repository import SubAgentRunRepository
@@ -671,11 +671,11 @@ class _Fakes:
 
     # ---- 会话仓储 ----
 
-    async def latest_snapshot(self, session_id: int) -> Any:
+    def latest_snapshot(self, session_id: int) -> Any:
         self.world.record("session.latest_snapshot", session_id=session_id)
         return deepcopy(self.snapshot)
 
-    async def list_messages_range(
+    def list_messages_range(
         self,
         session_id: int,
         *,
@@ -698,7 +698,7 @@ class _Fakes:
         ]
         return [_row(row.id, row.role, row.content, row.turn_id) for row in selected]
 
-    async def add_message(
+    def add_message(
         self,
         session_id: int,
         role: str,
@@ -721,7 +721,7 @@ class _Fakes:
         self.rows.append(row)
         return row
 
-    async def add_snapshot(
+    def add_snapshot(
         self,
         session_id: int,
         messages: list[Any],
@@ -1051,7 +1051,7 @@ async def _drive_compact(case: CompactCase, monkeypatch: pytest.MonkeyPatch) -> 
     fakes = _Fakes(world, [_row(1, "user", "占位")])
     _install(monkeypatch, fakes, {})
     service = ContextCompaction(
-        SessionService(_FakeDb(world)),  # type: ignore[arg-type]
+        DatabaseSessionStore(_FakeDb(world)),  # type: ignore[arg-type]
         llm=_compact_llm(world, case.summary),  # type: ignore[arg-type]
         threshold=case.threshold,
     )

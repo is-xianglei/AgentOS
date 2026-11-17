@@ -38,13 +38,20 @@ async def _require_session_access(
     write: bool = False,
 ) -> None:
     """校验当前用户对会话的读或写权限，无权限时返回 403。"""
-    service = SessionService(db)
-    session = await service.get_required(session_id)
+    session = await db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
     if write:
-        allowed = await service.check_write_access(session, user_id, workspace_id)
+        allowed = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).check_write_access(
+                session,
+                user_id,
+                workspace_id,
+            )
+        )
         message = "无权限修改该会话"
     else:
-        allowed = await service.check_access(session, user_id, workspace_id)
+        allowed = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).check_access(session, user_id, workspace_id)
+        )
         message = "无权限访问该会话"
     if not allowed:
         raise AgentException.message(message, status_code=403)

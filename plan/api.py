@@ -29,9 +29,10 @@ async def get_session_plan(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    session_service = SessionService(db)
-    session = await session_service.get_required(session_id)
-    if not await session_service.check_access(session, current_user.id, workspace_id):
+    session = await db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
+    if not await db.run_sync(
+        lambda sync_db: SessionService(sync_db).check_access(session, current_user.id, workspace_id)
+    ):
         raise AgentException.message("无权限访问该会话", status_code=403)
 
     # 会话从未进入过 Plan Mode 时返回 data=null。

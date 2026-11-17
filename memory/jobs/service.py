@@ -52,9 +52,12 @@ class MemoryJobService:
 
         会话与轮次经会话域按 ID 读取，须在提交回合终态的同一事务里调用，才能读到已完成的轮次。
         """
-        session_service = SessionService(self.db)
-        session = await session_service.get_required(session_id)
-        turn = await session_service.get_turn_required(turn_id)
+        session = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_required(session_id)
+        )
+        turn = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_turn_required(turn_id)
+        )
         if (
             turn.status != "completed"
             or turn.completed_message_id is None

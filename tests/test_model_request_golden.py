@@ -5,7 +5,8 @@ messages.create、chat.completions.create、chat.completions.parse 的全部 kwa
 与 tests/fixtures/model_request_golden.py 的字面量逐项比对（含嵌套字典键序）。
 字面量由阶段 2b 重构前的代码实际产出生成；此后只允许改动本文件「驱动」一节
 （如何解析客户端、如何组装调用参数），字面量一个都不许改；替身只在 docs/short-transaction-design.md
-§18 第 2 步按 §17 的原因替换（模型选择改同步、经 run_sync 过渡调用，连通性测试挪到 model_service/actions.py）。
+§18 第 2 步按 §17 的原因替换（模型选择与会话读取改同步、经 run_sync 过渡调用，连通性测试挪到
+model_service/actions.py）。
 重构前就抛异常的组合，固化的是异常类型、文案与详情。
 """
 
@@ -50,6 +51,7 @@ from runtime.agent import AgentRuntime
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.workflow import LlmRoutingOrchestrator, ParallelOrchestrator
+from session.repository import SessionRepository
 from session.service import SessionService
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
 from tests.fixtures.model_request_golden import EXPECTED
@@ -738,7 +740,7 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
     async def run(sdk: _Sdk, monkeypatch: pytest.MonkeyPatch) -> None:
         _world(monkeypatch, world)
         monkeypatch.setattr(
-            SessionService, "runtime_model_options", AsyncMock(return_value=_session(effort))
+            SessionService, "runtime_model_options", Mock(return_value=_session(effort))
         )
         spec = get_subagent_spec(agent_type)
         if spec_model is not None:
@@ -809,8 +811,10 @@ def _job(job_type: str, model: str | None, provider_id: str | None) -> SimpleNam
     )
 
 
-def _extraction_service(job: SimpleNamespace) -> MemoryExtractionService:
-    """prepare() 只读仓储，换成返回固定来源的替身。"""
+def _extraction_service(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> MemoryExtractionService:
+    """prepare() 只读仓储，换成返回固定来源的替身；会话仓储已改同步，经 run_sync 调用，按类替换。"""
     service = MemoryExtractionService(RunSyncSession())
     session = SimpleNamespace(id=1, user_id=3, workspace_id=2)
     turn = SimpleNamespace(
@@ -825,10 +829,10 @@ def _extraction_service(job: SimpleNamespace) -> MemoryExtractionService:
         ),
     ]
     service.job_repo = SimpleNamespace(get_owned_lease=AsyncMock(return_value=job))
-    service.session_repo = SimpleNamespace(
-        get=AsyncMock(return_value=session),
-        get_turn=AsyncMock(return_value=turn),
-        list_messages_for_extraction=AsyncMock(return_value=messages),
+    monkeypatch.setattr(SessionRepository, "get", Mock(return_value=session))
+    monkeypatch.setattr(SessionRepository, "get_turn", Mock(return_value=turn))
+    monkeypatch.setattr(
+        SessionRepository, "list_messages_for_extraction", Mock(return_value=messages)
     )
     snapshot = SimpleNamespace(space_id=5, catalog_version=3, entries=())
     service.memory_repo = SimpleNamespace(get_catalog_snapshot=AsyncMock(return_value=snapshot))
@@ -871,7 +875,7 @@ def _memory_job_case(world: str, job_type: str, model: str | None, provider_id: 
         job = _job(job_type, model, provider_id)
         if job_type == "extract":
             sdk.answers[:] = [_EXTRACTION_ANSWER]
-            prepared = await _extraction_service(job).prepare(_JOB_ID, "worker")
+            prepared = await _extraction_service(job, monkeypatch).prepare(_JOB_ID, "worker")
             await MemoryExtractionService.extract_with_llm(prepared)
         else:
             sdk.answers[:] = [{"operations": []}]

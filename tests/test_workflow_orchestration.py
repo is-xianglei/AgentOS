@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -930,17 +930,17 @@ class _FakeSessionRepo:
     session: _FakeSession | None = None
     created: list[dict[str, Any]] = field(default_factory=list)
 
-    async def get(self, session_id: int) -> _FakeSession | None:
+    def get(self, session_id: int) -> _FakeSession | None:
         return self.session
 
-    async def get_for_update(self, session_id: int) -> _FakeSession | None:
+    def get_for_update(self, session_id: int) -> _FakeSession | None:
         return self.session
 
-    async def update_status(self, session: _FakeSession, status: str) -> _FakeSession:
+    def update_status(self, session: _FakeSession, status: str) -> _FakeSession:
         session.status = status
         return session
 
-    async def create(self, **fields: Any) -> _FakeSession:
+    def create(self, **fields: Any) -> _FakeSession:
         self.created.append(fields)
         self.session = _FakeSession(
             id=100,
@@ -952,10 +952,10 @@ class _FakeSessionRepo:
 
 def _session_service(repo: _FakeSessionRepo) -> SessionService:
     service = SessionService.__new__(SessionService)
-    service.db = RunSyncSession()
+    service.db = object()
     service.repo = repo
     # 模型选项规则独立覆盖，本组仅验证既有工作流锁定与编排入口。
-    service.apply_model_options = AsyncMock()
+    service.apply_model_options = Mock()
     return service
 
 
@@ -992,7 +992,7 @@ async def test_prepare_new_session_with_workflow_checks_and_locks(
     repo = _FakeSessionRepo()
     service = _session_service(repo)
 
-    session = await service.prepare_for_message(
+    session = service.prepare_for_message(
         None, _QUESTION, _USER_ID, _WORKSPACE_ID, workflow_id=_WORKFLOW_ID
     )
 
@@ -1012,7 +1012,7 @@ async def test_prepare_existing_workflow_session_rechecks_without_workflow_id(
     repo = _FakeSessionRepo(session=_FakeSession(workflow_id=_WORKFLOW_ID))
     service = _session_service(repo)
 
-    session = await service.prepare_for_message(_SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID)
+    session = service.prepare_for_message(_SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID)
 
     assert calls.workflow == [_WORKFLOW_ID]
     assert session.status == "running"
@@ -1035,8 +1035,8 @@ async def test_prepare_plain_agent_request_never_touches_workflow(
     repo = _FakeSessionRepo(session=_FakeSession(agent_id=3))
     service = _session_service(repo)
 
-    await service.prepare_for_message(_SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID, agent_id=3)
-    await _session_service(_FakeSessionRepo()).prepare_for_message(
+    service.prepare_for_message(_SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID, agent_id=3)
+    _session_service(_FakeSessionRepo()).prepare_for_message(
         None, _QUESTION, _USER_ID, _WORKSPACE_ID
     )
 
@@ -1052,7 +1052,7 @@ async def test_prepare_rejects_agent_and_workflow_together(
     service = _session_service(_FakeSessionRepo())
 
     with pytest.raises(AgentException) as exc_info:
-        await service.prepare_for_message(
+        service.prepare_for_message(
             None, _QUESTION, _USER_ID, _WORKSPACE_ID, agent_id=1, workflow_id=_WORKFLOW_ID
         )
 
@@ -1070,7 +1070,7 @@ async def test_prepare_rejects_switching_workflow_on_existing_session(
 
     for service in (locked_workflow, locked_agent):
         with pytest.raises(AgentException) as exc_info:
-            await service.prepare_for_message(
+            service.prepare_for_message(
                 _SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID, workflow_id=_WORKFLOW_ID
             )
         assert exc_info.value.status_code == 409
@@ -1112,7 +1112,7 @@ def _install_api_fakes(
         def __init__(self, db: object) -> None:
             pass
 
-        async def require_write_access(self, session_id: int, user_id: int, ws: int):
+        def require_write_access(self, session_id: int, user_id: int, ws: int):
             return session
 
         resolve_effective_workflow_id = staticmethod(SessionService.resolve_effective_workflow_id)

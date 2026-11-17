@@ -24,7 +24,6 @@ class InteractionService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = InteractionRepository(db)
-        self.session_service = SessionService(db)
 
     async def create_suspension_with_requests(
         self,
@@ -56,8 +55,12 @@ class InteractionService:
         request: InteractionRequestCreate,
     ) -> tuple[RuntimeSuspensionRecord, InteractionRequestRecord]:
         """原子创建暂停点及单个交互请求，提交由调用方事务边界负责。"""
-        session = await self.session_service.get_required(session_id)
-        turn = await self.session_service.get_turn_required(turn_id)
+        session = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_required(session_id)
+        )
+        turn = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_turn_required(turn_id)
+        )
         if turn.session_id != session.id:
             raise AgentException.message("交互轮次不属于指定会话")
 
@@ -89,7 +92,7 @@ class InteractionService:
         self, session_id: int
     ) -> tuple[RuntimeSuspensionRecord, list[InteractionRequestRecord]] | None:
         """查询会话当前可响应的暂停点和待处理请求。"""
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         suspension = await self.repo.get_pending_by_session(session_id)
         if suspension is None:
             return None

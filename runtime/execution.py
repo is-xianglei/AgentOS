@@ -38,7 +38,7 @@ from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
 from harness.app.session_port import MessageDraft, TurnLeaseStore, TurnTermination
 from runtime.cancel_partial import extract_unsaved_messages
-from session.service import SessionService
+from session.actions import DatabaseSessionStore
 from team.service import TeamService
 
 logger = logging.getLogger(__name__)
@@ -69,12 +69,12 @@ def lease_seconds() -> float:
 
 
 def lease_store(db: AsyncSession) -> TurnLeaseStore:
-    """租约端口的数据库实现:SessionService 本身即满足 TurnLeaseStore,绑定传入的数据库会话。
+    """租约端口的数据库实现:DatabaseSessionStore 转发给同步的 SessionService,绑定传入的数据库会话。
 
     执行包装层的租约操作都是模块级函数、各开一个短会话,没有运行时实例可供注入,
     所以在这里集中构造;阶段 7 由组装根决定是否改为注入。
     """
-    return SessionService(db)
+    return DatabaseSessionStore(db)
 
 
 async def run_in_session[T](

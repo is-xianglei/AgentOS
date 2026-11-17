@@ -8,7 +8,7 @@
 （含字典键序），并用 SHA-256 再校验字面量本身。
 字面量由阶段 6b 重构前的代码实际产出生成；此后只允许改动 import 与本文件「驱动」一节，
 字面量、情况、观测与断言一个都不许改；替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换
-（Workflow 前置校验改同步、经 run_sync 过渡调用，替身随之改同步，记账口径不变）。
+（Workflow 前置校验与会话鉴权改同步、经 run_sync 过渡调用，替身随之改同步，记账口径不变）。
 """
 
 import hashlib
@@ -322,14 +322,14 @@ def _raise_case_error(error: tuple[str, int | None] | None) -> None:
 def _session_fakes(world: _World) -> dict[str, Any]:
     """会话与 Workflow 服务替身：按类替换，与谁来构造无关。"""
 
-    async def get_required(self: SessionService, session_id: int) -> Any:
+    def get_required(self: SessionService, session_id: int) -> Any:
         world.record("session.get_required", session_id=session_id)
         if world.case.session is None:
             raise AgentException.message("会话不存在")
         agent_id, workflow_id = world.case.session
         return SimpleNamespace(id=session_id, agent_id=agent_id, workflow_id=workflow_id)
 
-    async def check_write_access(
+    def check_write_access(
         self: SessionService, session: Any, user_id: int, workspace_id: int
     ) -> bool:
         world.record(

@@ -58,6 +58,10 @@ class _FakeDb:
     async def rollback(self) -> None:
         return None
 
+    async def run_sync(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """新路由经 run_sync 调同步的会话服务替身，替身不用数据库，传自身即可。"""
+        return fn(self, *args, **kwargs)
+
 
 class _Scope:
     async def __aenter__(self) -> _FakeDb:
@@ -67,18 +71,53 @@ class _Scope:
         return False
 
 
+def _turn_state(leases: _Leases, turn_id: UUID) -> TurnExecutionState | None:
+    turn = leases.turns.get(turn_id)
+    if turn is None:
+        return None
+    return TurnExecutionState(
+        turn_id, turn.session_id, turn.status, turn.owner is not None, turn.offset
+    )
+
+
+def _session_turn_state(leases: _Leases, session_id: int, turn_id: UUID) -> TurnExecutionState:
+    state = _turn_state(leases, turn_id)
+    if state is None or state.session_id != session_id:
+        raise AgentException.message("交互轮次不存在", status_code=404)
+    return state
+
+
 def _make_service(leases: _Leases) -> type:
-    """内存版 SessionService:只实现执行包装、跟随与新路由用到的方法。"""
+    """内存版 SessionService(同步):只实现新路由经 run_sync 调用的鉴权与读取方法。"""
 
     class _Service:
         def __init__(self, db: object) -> None:
             self.db = db
 
-        async def require_read_access(self, session_id, user_id, workspace_id):
+        def require_read_access(self, session_id, user_id, workspace_id):
             return SimpleNamespace(id=session_id)
 
         require_write_access = require_read_access
         resolve_effective_workflow_id = staticmethod(SessionService.resolve_effective_workflow_id)
+
+        def get_session_turn_execution(self, session_id, turn_id):
+            return _session_turn_state(leases, session_id, turn_id)
+
+        def get_active_turn(self, session_id):
+            for turn_id in reversed(list(leases.turns)):
+                if leases.turns[turn_id].session_id == session_id:
+                    return _turn_state(leases, turn_id)
+            return None
+
+    return _Service
+
+
+def _make_store(leases: _Leases) -> type:
+    """内存版会话存储:只实现执行包装与跟随用到的租约端口方法。"""
+
+    class _Store:
+        def __init__(self, db: object) -> None:
+            self.db = db
 
         async def claim_turn_lease(self, turn_id, owner, lease_seconds):
             turn = leases.turns[turn_id]
@@ -127,24 +166,10 @@ def _make_service(leases: _Leases) -> type:
                 leases.turns[turn_id].owner = None
 
         async def get_turn_execution(self, turn_id):
-            turn = leases.turns.get(turn_id)
-            if turn is None:
-                return None
-            return TurnExecutionState(
-                turn_id, turn.session_id, turn.status, turn.owner is not None, turn.offset
-            )
+            return _turn_state(leases, turn_id)
 
         async def get_session_turn_execution(self, session_id, turn_id):
-            state = await self.get_turn_execution(turn_id)
-            if state is None or state.session_id != session_id:
-                raise AgentException.message("交互轮次不存在", status_code=404)
-            return state
-
-        async def get_active_turn(self, session_id):
-            for turn_id in reversed(list(leases.turns)):
-                if leases.turns[turn_id].session_id == session_id:
-                    return await self.get_turn_execution(turn_id)
-            return None
+            return _session_turn_state(leases, session_id, turn_id)
 
         async def cancel_turn_execution(self, session_id, turn_id, *, partial_loader=None):
             turn = leases.turns[turn_id]
@@ -163,7 +188,7 @@ def _make_service(leases: _Leases) -> type:
                 turn_id, session_id, turn.status, leases.sessions[session_id], turn.offset
             )
 
-    return _Service
+    return _Store
 
 
 @dataclass
@@ -178,10 +203,9 @@ class _Env:
 async def env(monkeypatch: pytest.MonkeyPatch):
     leases = _Leases()
     store = LocalRunEventStore(maxlen=5000)
-    service = _make_service(leases)
     monkeypatch.setattr(execution, "AsyncSessionLocal", _Scope)
-    monkeypatch.setattr(execution, "SessionService", service)
-    monkeypatch.setattr(session_api, "SessionService", service)
+    monkeypatch.setattr(execution, "DatabaseSessionStore", _make_store(leases))
+    monkeypatch.setattr(session_api, "SessionService", _make_service(leases))
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: store)
     monkeypatch.setattr(turn_follow, "STREAM_BLOCK_MS", 100)
@@ -204,8 +228,8 @@ def _scripted_runtime(env: _Env) -> type:
             env.leases.turns[turn_id] = _Turn(session_id=sid)
             env.leases.sessions[sid] = "running"
             owner = execution.new_lease_owner()
-            service = execution.SessionService(self.db)
-            offset = await service.claim_turn_lease(turn_id, owner, 90)
+            store = execution.DatabaseSessionStore(self.db)
+            offset = await store.claim_turn_lease(turn_id, owner, 90)
             await self.db.commit()
 
             async def body(bus) -> None:

@@ -796,28 +796,28 @@ class _Fakes:
 
     # ---- 会话仓储 ----
 
-    async def session_get(self, session_id: int) -> SimpleNamespace:
+    def session_get(self, session_id: int) -> SimpleNamespace:
         self.world.record("session.get", session_id=session_id)
         return self.world.session
 
-    async def session_get_for_update(self, session_id: int) -> SimpleNamespace:
+    def session_get_for_update(self, session_id: int) -> SimpleNamespace:
         self.world.record("session.get_for_update", session_id=session_id)
         return self.world.session
 
-    async def get_turn(self, turn_id: UUID) -> SimpleNamespace:
+    def get_turn(self, turn_id: UUID) -> SimpleNamespace:
         self.world.record("session.get_turn", turn_id=turn_id)
         return self.world.turn
 
-    async def get_turn_for_update(self, turn_id: UUID) -> SimpleNamespace:
+    def get_turn_for_update(self, turn_id: UUID) -> SimpleNamespace:
         self.world.record("session.get_turn_for_update", turn_id=turn_id)
         return self.world.turn
 
-    async def update_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
+    def update_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
         self.world.record("session.update_status", status=status)
         session.status = status
         return session
 
-    async def update_turn_status(
+    def update_turn_status(
         self, turn: SimpleNamespace, status: str, completed_message_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record(
@@ -827,11 +827,11 @@ class _Fakes:
         turn.completed_message_id = completed_message_id
         return turn
 
-    async def latest_snapshot(self, session_id: int) -> SimpleNamespace | None:
+    def latest_snapshot(self, session_id: int) -> SimpleNamespace | None:
         self.world.record("session.latest_snapshot")
         return deepcopy(self.world.snapshot)
 
-    async def list_messages_range(
+    def list_messages_range(
         self,
         session_id: int,
         *,
@@ -853,7 +853,7 @@ class _Fakes:
             and (turn_id is None or row.turn_id == turn_id)
         ]
 
-    async def add_message(
+    def add_message(
         self,
         session_id: int,
         role: str,
@@ -877,7 +877,7 @@ class _Fakes:
         )
         return row
 
-    async def add_snapshot(
+    def add_snapshot(
         self,
         session_id: int,
         messages: list[Any],

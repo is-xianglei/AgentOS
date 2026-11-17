@@ -33,6 +33,7 @@ from runtime import execution
 from runtime import team as team_module
 from runtime.team import TeamLeadInbox, TeamRuntime, wait_pending_wakes
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
+from session.actions import DatabaseSessionStore
 from session.service import SessionService
 from team.models import TeamMemberRecord, TeamMessageRecord
 from team.service import TeamService
@@ -202,8 +203,10 @@ async def _execution_done(activation_id: uuid.UUID) -> None:
 async def _start_lead_turn(env: SimpleNamespace) -> uuid.UUID:
     """lead 回合执行中：会话 running，轮次持有租约，均已提交。"""
     async with env.sessions() as db:
-        store = SessionService(db)
-        session = await store.mark_running(env.session_id)
+        store = DatabaseSessionStore(db)
+        session = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).mark_running(env.session_id)
+        )
         turn, _ = await store.start_turn(session, env.user_id, env.workspace_id, "派活")
         await store.claim_turn_lease(turn.id, LEAD_OWNER, 60.0)
         await db.commit()
@@ -229,7 +232,7 @@ async def _lead_turn_until_reply(
 ) -> None:
     """模拟执行中的 lead 回合：长事务里写过消息（持 KEY SHARE），收到回信后收尾，提交后再唤醒。"""
     async with env.sessions() as db:
-        store = SessionService(db)
+        store = DatabaseSessionStore(db)
         reply = await store.add_message(
             env.session_id, "assistant", [{"kind": "text", "text": "等回信"}], turn_id=turn_id
         )
@@ -378,8 +381,8 @@ async def test_lead_message_inside_turn_wakes_member_in_background(env) -> None:
     # lead 回合仍在执行：队友转空闲后的通知留给回合自己收，不起自动回合。
     assert env.lead_turns == []
     async with env.sessions() as db:
-        assert (await SessionService(db).get_required(env.session_id)).status == "running"
-        assert await SessionService(db).latest_turn_id(env.session_id) == turn_id
+        assert (await DatabaseSessionStore(db).get_required(env.session_id)).status == "running"
+        assert await DatabaseSessionStore(db).latest_turn_id(env.session_id) == turn_id
 
 
 # ---------- 会话行加锁 ----------
@@ -395,14 +398,15 @@ async def test_team_turn_admission_skips_session_row_locked_elsewhere(env) -> No
         )
         async with env.sessions() as db:
             skipped = await _within(
-                SessionService(db).lock_for_team_turn(env.session_id, max_auto_turns=5),
+                DatabaseSessionStore(db).lock_for_team_turn(env.session_id, max_auto_turns=5),
                 LOCK_LIMIT_SECONDS,
                 "唤醒路径取会话行锁",
             )
             await db.rollback()
         await holder.rollback()
     async with env.sessions() as db:
-        admitted = await SessionService(db).lock_for_team_turn(env.session_id, max_auto_turns=5)
+        store = DatabaseSessionStore(db)
+        admitted = await store.lock_for_team_turn(env.session_id, max_auto_turns=5)
         admitted_id = admitted.id if admitted is not None else None
         await db.rollback()
 
@@ -420,7 +424,7 @@ async def test_child_row_insert_does_not_block_session_state_locks(env) -> None:
         )
         async with env.sessions() as db:
             locked = await _within(
-                SessionService(db).lock_required(env.session_id),
+                DatabaseSessionStore(db).lock_required(env.session_id),
                 LOCK_LIMIT_SECONDS,
                 "lock_required",
             )
@@ -428,7 +432,7 @@ async def test_child_row_insert_does_not_block_session_state_locks(env) -> None:
             await db.rollback()
         async with env.sessions() as db:
             _, owned = await _within(
-                SessionService(db).lock_owned_turn(env.session_id, turn_id, LEAD_OWNER),
+                DatabaseSessionStore(db).lock_owned_turn(env.session_id, turn_id, LEAD_OWNER),
                 LOCK_LIMIT_SECONDS,
                 "lock_owned_turn",
             )

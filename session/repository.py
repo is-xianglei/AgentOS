@@ -3,7 +3,6 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, DateTime, and_, desc, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import RunLease
@@ -57,37 +56,11 @@ def _lease_active() -> ColumnElement[bool]:
     )
 
 
-def lock_turn_lease(db: Session, turn_id: UUID, *, exclusive: bool) -> RunLease | None:
-    """围栏用：锁住轮次行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
-
-    exclusive 取 FOR UPDATE，否则取 FOR NO KEY UPDATE。数据库时钟在加锁之后另取：加锁 SELECT 里
-    算出的表达式可能早于等锁，等锁期间到期的租约会被误判为有效。
-    """
-    stmt = (
-        select(
-            SessionTurnRecord.status,
-            SessionTurnRecord.lease_owner,
-            SessionTurnRecord.lease_expires_at,
-        )
-        .where(SessionTurnRecord.id == turn_id)
-        .with_for_update(key_share=not exclusive)
-    )
-    row = db.execute(stmt).one_or_none()
-    if row is None:
-        return None
-    return RunLease(
-        status=row.status,
-        owner=row.lease_owner,
-        expires_at=row.lease_expires_at,
-        clock=db.execute(select(_db_clock())).scalar_one(),
-    )
-
-
 class SessionRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def create(
+    def create(
         self,
         title: str,
         model_name: str | None,
@@ -112,26 +85,26 @@ class SessionRepository:
             team_definition_id=team_definition_id,
         )
         self.db.add(session)
-        await self.db.flush()
-        await self.db.refresh(session)
+        self.db.flush()
+        self.db.refresh(session)
         return session
 
-    async def list(self) -> list[SessionRecord]:
+    def list(self) -> list[SessionRecord]:
         stmt = select(SessionRecord).order_by(
             desc(SessionRecord.last_active_at), desc(SessionRecord.id)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_by_user(self, user_id: int) -> list[SessionRecord]:
+    def list_by_user(self, user_id: int) -> list[SessionRecord]:
         """查询指定用户的会话列表。"""
         stmt = (
             select(SessionRecord)
             .where(SessionRecord.user_id == user_id)
             .order_by(desc(SessionRecord.last_active_at), desc(SessionRecord.id))
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_by_user_and_workspace(
+    def list_by_user_and_workspace(
         self,
         user_id: int,
         workspace_id: int,
@@ -145,9 +118,9 @@ class SessionRepository:
             )
             .order_by(desc(SessionRecord.last_active_at), desc(SessionRecord.id))
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_accessible(
+    def list_accessible(
         self,
         user_id: int,
         workspace_id: int,
@@ -179,12 +152,12 @@ class SessionRepository:
             )
             .order_by(desc(SessionRecord.last_active_at), desc(SessionRecord.id))
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def get(self, session_id: int) -> SessionRecord | None:
-        return await self.db.get(SessionRecord, session_id)
+    def get(self, session_id: int) -> SessionRecord | None:
+        return self.db.get(SessionRecord, session_id)
 
-    async def update_sharing(
+    def update_sharing(
         self,
         session: SessionRecord,
         *,
@@ -198,21 +171,21 @@ class SessionRepository:
         session.shared_with = user_ids
         session.shared_with_departments = department_ids
         session.shared_with_groups = group_ids
-        await self.db.flush()
-        await self.db.refresh(session)
+        self.db.flush()
+        self.db.refresh(session)
         return session
 
-    async def delete(self, session: SessionRecord) -> None:
+    def delete(self, session: SessionRecord) -> None:
         """软删除单个会话:标记会话本身并级联标记其所有子表记录。"""
-        await self._soft_delete_ids([session.id])
+        self._soft_delete_ids([session.id])
 
-    async def delete_by_ids(self, ids: list[int]) -> int:
+    def delete_by_ids(self, ids: list[int]) -> int:
         """按 id 批量软删除会话,返回实际标记的会话行数。级联同上。"""
         if not ids:
             return 0
-        return await self._soft_delete_ids(ids)
+        return self._soft_delete_ids(ids)
 
-    async def _soft_delete_ids(self, ids: list[int]) -> int:
+    def _soft_delete_ids(self, ids: list[int]) -> int:
         """把给定会话及其全部子表记录标记为已删除(is_deleted / deleted_at)。
 
         子表以 session_id 关联,逐表 bulk UPDATE;已删除的行跳过,避免覆盖首次删除时间。
@@ -220,7 +193,7 @@ class SessionRepository:
         """
         now = datetime.now(UTC)
         turn_ids = select(SessionTurnRecord.id).where(SessionTurnRecord.session_id.in_(ids))
-        await self.db.execute(
+        self.db.execute(
             update(TurnMemoryContextRecord)
             .where(
                 TurnMemoryContextRecord.turn_id.in_(turn_ids),
@@ -229,20 +202,20 @@ class SessionRepository:
             .values(is_deleted=True, deleted_at=now)
         )
         for model in _SESSION_CHILD_MODELS:
-            await self.db.execute(
+            self.db.execute(
                 update(model)
                 .where(model.session_id.in_(ids), model.is_deleted.is_(False))
                 .values(is_deleted=True, deleted_at=now)
             )
-        result = await self.db.execute(
+        result = self.db.execute(
             update(SessionRecord)
             .where(SessionRecord.id.in_(ids), SessionRecord.is_deleted.is_(False))
             .values(is_deleted=True, deleted_at=now)
         )
-        await self.db.flush()
+        self.db.flush()
         return result.rowcount or 0
 
-    async def get_for_update(self, session_id: int) -> SessionRecord | None:
+    def get_for_update(self, session_id: int) -> SessionRecord | None:
         # 持锁方只改普通列，用 FOR NO KEY UPDATE：FOR UPDATE 与外键检查加的 KEY SHARE 冲突，
         # 往子表写数据的长事务（lead 回合、队友周期插 tool_calls）因此会挡住整个会话状态机。
         stmt = (
@@ -251,9 +224,9 @@ class SessionRepository:
             .with_for_update(key_share=True)
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def try_lock(self, session_id: int) -> SessionRecord | None:
+    def try_lock(self, session_id: int) -> SessionRecord | None:
         """不等锁地取会话行（FOR NO KEY UPDATE SKIP LOCKED）：不存在或被别的事务锁着都返回 None。"""
         stmt = (
             select(SessionRecord)
@@ -261,16 +234,16 @@ class SessionRepository:
             .with_for_update(key_share=True, skip_locked=True)
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def update_status(self, session: SessionRecord, status: str) -> SessionRecord:
+    def update_status(self, session: SessionRecord, status: str) -> SessionRecord:
         session.status = status
         session.last_active_at = datetime.now(UTC)
-        await self.db.flush()
-        await self.db.refresh(session)
+        self.db.flush()
+        self.db.refresh(session)
         return session
 
-    async def add_message(
+    def add_message(
         self,
         session_id: int,
         role: str,
@@ -290,19 +263,19 @@ class SessionRepository:
             model=model,
         )
         self.db.add(message)
-        await self.db.flush()
-        await self.db.refresh(message)
+        self.db.flush()
+        self.db.refresh(message)
         return message
 
-    async def list_messages(self, session_id: int) -> list[SessionMessage]:
+    def list_messages(self, session_id: int) -> list[SessionMessage]:
         stmt = (
             select(SessionMessage)
             .where(SessionMessage.session_id == session_id)
             .order_by(SessionMessage.id)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_messages_range(
+    def list_messages_range(
         self,
         session_id: int,
         *,
@@ -319,9 +292,9 @@ class SessionRepository:
         if turn_id is not None:
             stmt = stmt.where(SessionMessage.turn_id == turn_id)
         stmt = stmt.order_by(SessionMessage.id)
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_messages_for_extraction(
+    def list_messages_for_extraction(
         self,
         session_id: int,
         *,
@@ -354,8 +327,8 @@ class SessionRepository:
         )
         recent: list[SessionMessage] = []
         if remaining > 0:
-            recent = list(await self.db.scalars(recent_stmt))
-        required = list(await self.db.scalars(required_stmt))
+            recent = list(self.db.scalars(recent_stmt))
+        required = list(self.db.scalars(required_stmt))
 
         # 两批合并后按消息 ID 升序返回，恢复对话的原始顺序。
         messages_by_id: dict[int, SessionMessage] = {}
@@ -363,18 +336,18 @@ class SessionRepository:
             messages_by_id[message.id] = message
         return [messages_by_id[message_id] for message_id in sorted(messages_by_id)]
 
-    async def bind_message_to_turn(
+    def bind_message_to_turn(
         self,
         message: SessionMessage,
         turn_id: UUID,
     ) -> SessionMessage:
         """在 Turn 创建后补齐首条消息的轮次外键。"""
         message.turn_id = turn_id
-        await self.db.flush()
-        await self.db.refresh(message)
+        self.db.flush()
+        self.db.refresh(message)
         return message
 
-    async def create_turn(
+    def create_turn(
         self,
         session_id: int,
         user_id: int,
@@ -392,15 +365,15 @@ class SessionRepository:
             origin=origin,
         )
         self.db.add(turn)
-        await self.db.flush()
-        await self.db.refresh(turn)
+        self.db.flush()
+        self.db.refresh(turn)
         return turn
 
-    async def get_turn(self, turn_id: UUID) -> SessionTurnRecord | None:
+    def get_turn(self, turn_id: UUID) -> SessionTurnRecord | None:
         """按 ID 查询交互轮次。"""
-        return await self.db.get(SessionTurnRecord, turn_id)
+        return self.db.get(SessionTurnRecord, turn_id)
 
-    async def update_turn_status(
+    def update_turn_status(
         self,
         turn: SessionTurnRecord,
         status: str,
@@ -414,11 +387,11 @@ class SessionRepository:
         else:
             turn.completed_message_id = None
             turn.completed_at = None
-        await self.db.flush()
-        await self.db.refresh(turn)
+        self.db.flush()
+        self.db.refresh(turn)
         return turn
 
-    async def add_snapshot(
+    def add_snapshot(
         self,
         session_id: int,
         messages: list[Any],
@@ -434,11 +407,11 @@ class SessionRepository:
             through_message_id=through_message_id,
         )
         self.db.add(snapshot)
-        await self.db.flush()
-        await self.db.refresh(snapshot)
+        self.db.flush()
+        self.db.refresh(snapshot)
         return snapshot
 
-    async def latest_snapshot(self, session_id: int) -> SessionSnapshot | None:
+    def latest_snapshot(self, session_id: int) -> SessionSnapshot | None:
         stmt = (
             select(SessionSnapshot)
             .where(
@@ -448,12 +421,37 @@ class SessionRepository:
             .order_by(desc(SessionSnapshot.id))
             .limit(1)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
     # ---- 执行租约(run 即 turn) ----
     # 批量 UPDATE 不同步 identity map:调用方需要新值时用 populate_existing 重新读取。
 
-    async def claim_turn_lease(
+    def lock_turn_lease(self, turn_id: UUID, *, exclusive: bool) -> RunLease | None:
+        """围栏用：锁住轮次行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
+
+        exclusive 取 FOR UPDATE，否则取 FOR NO KEY UPDATE。数据库时钟在加锁之后另取：加锁 SELECT 里
+        算出的表达式可能早于等锁，等锁期间到期的租约会被误判为有效。
+        """
+        stmt = (
+            select(
+                SessionTurnRecord.status,
+                SessionTurnRecord.lease_owner,
+                SessionTurnRecord.lease_expires_at,
+            )
+            .where(SessionTurnRecord.id == turn_id)
+            .with_for_update(key_share=not exclusive)
+        )
+        row = self.db.execute(stmt).one_or_none()
+        if row is None:
+            return None
+        return RunLease(
+            status=row.status,
+            owner=row.lease_owner,
+            expires_at=row.lease_expires_at,
+            clock=self.db.execute(select(_db_clock())).scalar_one(),
+        )
+
+    def claim_turn_lease(
         self,
         turn_id: UUID,
         owner: str,
@@ -474,9 +472,9 @@ class SessionRepository:
             .returning(SessionTurnRecord.last_event_offset)
             .execution_options(synchronize_session=False)
         )
-        return (await self.db.execute(stmt)).scalar_one_or_none()
+        return self.db.execute(stmt).scalar_one_or_none()
 
-    async def renew_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> bool:
+    def renew_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> bool:
         """仅当租约仍由 owner 持有时续约。"""
         stmt = (
             update(SessionTurnRecord)
@@ -484,11 +482,11 @@ class SessionRepository:
             .values(lease_expires_at=_db_clock() + timedelta(seconds=lease_seconds))
             .execution_options(synchronize_session=False)
         )
-        result = await self.db.execute(stmt)
+        result = self.db.execute(stmt)
         renewed_rows = result.rowcount or 0
         return renewed_rows > 0
 
-    async def reserve_turn_offsets(self, turn_id: UUID, owner: str, count: int) -> int | None:
+    def reserve_turn_offsets(self, turn_id: UUID, owner: str, count: int) -> int | None:
         """在租约内预留 count 个连续 offset,返回首个;租约不属于 owner 时返回 None。"""
         stmt = (
             update(SessionTurnRecord)
@@ -497,26 +495,26 @@ class SessionRepository:
             .returning(SessionTurnRecord.last_event_offset)
             .execution_options(synchronize_session=False)
         )
-        last_offset = (await self.db.execute(stmt)).scalar_one_or_none()
+        last_offset = self.db.execute(stmt).scalar_one_or_none()
         if last_offset is None:
             return None
         # 本次预留的区间是 [last_offset - count + 1, last_offset]。
         return last_offset - count + 1
 
-    async def get_turn_lease_owner(self, turn_id: UUID) -> str | None:
+    def get_turn_lease_owner(self, turn_id: UUID) -> str | None:
         stmt = select(SessionTurnRecord.lease_owner).where(SessionTurnRecord.id == turn_id)
-        return (await self.db.execute(stmt)).scalar_one_or_none()
+        return self.db.execute(stmt).scalar_one_or_none()
 
-    async def get_turn_for_update(self, turn_id: UUID) -> SessionTurnRecord | None:
+    def get_turn_for_update(self, turn_id: UUID) -> SessionTurnRecord | None:
         stmt = (
             select(SessionTurnRecord)
             .where(SessionTurnRecord.id == turn_id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_turn_lease_state(
+    def get_turn_lease_state(
         self,
         turn_id: UUID,
         *,
@@ -530,13 +528,13 @@ class SessionRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=SessionTurnRecord)
-        row = (await self.db.execute(stmt)).first()
+        row = self.db.execute(stmt).first()
         if row is None:
             return None
         turn, lease_active = row
         return turn, bool(lease_active)
 
-    async def clear_turn_lease(
+    def clear_turn_lease(
         self,
         turn_id: UUID,
         *,
@@ -560,9 +558,9 @@ class SessionRepository:
             .returning(SessionTurnRecord.last_event_offset)
             .execution_options(synchronize_session=False)
         )
-        return (await self.db.execute(stmt)).scalar_one_or_none()
+        return self.db.execute(stmt).scalar_one_or_none()
 
-    async def list_reapable_turn_ids(self, *, include_unleased_running: bool) -> list[UUID]:
+    def list_reapable_turn_ids(self, *, include_unleased_running: bool) -> list[UUID]:
         """租约已过期的轮次;启动时另含 running 且无租约的迁移前遗留轮次。"""
         expired = and_(
             SessionTurnRecord.lease_owner.is_not(None),
@@ -578,9 +576,9 @@ class SessionRepository:
                 ),
             )
         stmt = select(SessionTurnRecord.id).where(condition)
-        return list((await self.db.execute(stmt)).scalars())
+        return list(self.db.execute(stmt).scalars())
 
-    async def get_running_team_turn_id(self, session_id: int) -> UUID | None:
+    def get_running_team_turn_id(self, session_id: int) -> UUID | None:
         """执行中的自动回合:origin=team、仍是 running 且租约有效。"""
         stmt = (
             select(SessionTurnRecord.id)
@@ -593,9 +591,9 @@ class SessionRepository:
             .order_by(desc(SessionTurnRecord.started_message_id))
             .limit(1)
         )
-        return (await self.db.execute(stmt)).scalar_one_or_none()
+        return self.db.execute(stmt).scalar_one_or_none()
 
-    async def get_latest_turn_lease_state(
+    def get_latest_turn_lease_state(
         self,
         session_id: int,
     ) -> tuple[SessionTurnRecord, bool] | None:
@@ -607,7 +605,7 @@ class SessionRepository:
             .limit(1)
             .execution_options(populate_existing=True)
         )
-        row = (await self.db.execute(stmt)).first()
+        row = self.db.execute(stmt).first()
         if row is None:
             return None
         turn, lease_active = row

@@ -749,23 +749,23 @@ class _Fakes:
 
     # ---- 会话 ----
 
-    async def get_required(self, session_id: int) -> SimpleNamespace:
+    def get_required(self, session_id: int) -> SimpleNamespace:
         return self.world.session
 
-    async def lock_required(self, session_id: int) -> SimpleNamespace:
+    def lock_required(self, session_id: int) -> SimpleNamespace:
         self.world.record("session.lock_required", session_id=session_id)
         return self.world.session
 
-    async def get_turn_required(self, turn_id: UUID) -> SimpleNamespace:
+    def get_turn_required(self, turn_id: UUID) -> SimpleNamespace:
         return self.world.turn
 
-    async def lock_owned_turn(
+    def lock_owned_turn(
         self, session_id: int, turn_id: UUID, owner: str
     ) -> tuple[SimpleNamespace, SimpleNamespace]:
         self.world.record("session.lock_owned_turn", turn_id=turn_id, owner=owner)
         return self.world.session, self.world.turn
 
-    async def mark_turn_status(
+    def mark_turn_status(
         self, turn: SimpleNamespace, status: str, completed_message_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record(
@@ -776,12 +776,12 @@ class _Fakes:
             turn.completed_message_id = completed_message_id
         return turn
 
-    async def update_session_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
+    def update_session_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
         self.world.record("session.update_status", status=status)
         session.status = status
         return session
 
-    async def load_context_for_turn(
+    def load_context_for_turn(
         self,
         turn: SimpleNamespace,
         additional_context: str | None = None,
@@ -802,7 +802,7 @@ class _Fakes:
             content = f"{content}\n\n{additional_context}"
         return history, [{"role": "user", "content": content}], _HISTORY_ROWS[-1][0]
 
-    async def add_message(
+    def add_message(
         self,
         session_id: int,
         role: str,
@@ -823,7 +823,7 @@ class _Fakes:
         )
         return SimpleNamespace(id=self.world.next_message_id)
 
-    async def runtime_model_options(self, session_id: int) -> SimpleNamespace:
+    def runtime_model_options(self, session_id: int) -> SimpleNamespace:
         return self.world.session
 
     # ---- 人工交互（恢复路径） ----

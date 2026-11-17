@@ -35,7 +35,7 @@ from permission.service import PermissionService
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import WorkflowRuntime
-from session.service import SessionService
+from session.actions import DatabaseSessionStore
 
 pytestmark = pytest.mark.anyio
 
@@ -81,7 +81,7 @@ def test_agent_runtime_dependencies_are_builtin_implementations() -> None:
     runtime = default_harness().agent_runtime(_DB, user_id=1, workspace_id=2)
 
     assert isinstance(runtime, AgentRuntime)
-    assert isinstance(runtime.sessions, SessionService)
+    assert isinstance(runtime.sessions, DatabaseSessionStore)
     assert isinstance(runtime.memory, BuiltinMemoryProvider)
     assert isinstance(runtime.models, DatabaseModelResolver)
     assert isinstance(runtime.permission_service, PermissionService)
@@ -104,11 +104,11 @@ def test_subagent_runner_and_workflow_runtime_dependencies() -> None:
     assert isinstance(runner.reviewer, PolicyReviewer)
     assert type(runner.reviewer.rules[-1]) is NoApprovalChannelRule
     assert isinstance(runner.memory, BuiltinMemoryProvider)
-    assert isinstance(runner.sessions, SessionService)
+    assert isinstance(runner.sessions, DatabaseSessionStore)
     assert isinstance(runner.models, DatabaseModelResolver)
     assert runner.tools is platform_tool_set()
     assert isinstance(workflow, WorkflowRuntime)
-    assert isinstance(workflow.sessions, SessionService)
+    assert isinstance(workflow.sessions, DatabaseSessionStore)
     assert isinstance(workflow.models, DatabaseModelResolver)
 
 
@@ -139,7 +139,7 @@ def test_replacing_memory_only_changes_one_bootstrap_field() -> None:
     assert runtime.memory is fake
     assert runner.memory is fake
     # 其余依赖仍是内置实现。
-    assert isinstance(runtime.sessions, SessionService)
+    assert isinstance(runtime.sessions, DatabaseSessionStore)
     assert isinstance(runtime.reviewer, PolicyReviewer)
     assert isinstance(runtime.models, DatabaseModelResolver)
 

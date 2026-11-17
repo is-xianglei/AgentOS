@@ -942,29 +942,33 @@ def test_session_port_imports_only_app_domain_and_core() -> None:
     assert not failures, f"{_SESSION_PORT_MODULE} 导入了不该依赖的模块: {failures}"
 
 
-# runtime 只经会话存储端口使用会话，会话存储由组装根注入；SessionService 只剩执行包装层
-# 按短会话取租约端口的 lease_store 这一处构造。值是允许的构造次数。
+# runtime 只经会话存储端口使用会话，会话存储由组装根注入；会话存储的数据库实现（同步 SessionService 与
+# 转发给它的 DatabaseSessionStore）只剩执行包装层按短会话取租约端口的 lease_store 这一处构造。
+# 值是允许的构造次数，两个类名合计。
 _SESSION_SERVICE_CONSTRUCTION_ALLOWLIST: dict[str, int] = {
     "runtime.execution": 1,
 }
+_SESSION_STORE_IMPLEMENTATIONS = frozenset({"SessionService", "DatabaseSessionStore"})
 
 
 def _session_service_constructions(tree: ast.Module) -> int:
-    """统计模块中任何位置（含函数体）以 ``SessionService(...)`` 或 ``x.SessionService(...)`` 构造的次数。"""
+    """统计模块中任何位置（含函数体）以 ``X(...)`` 或 ``m.X(...)`` 构造会话存储数据库实现的次数。"""
     count = 0
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        direct = isinstance(func, ast.Name) and func.id == "SessionService"
-        qualified = isinstance(func, ast.Attribute) and func.attr == "SessionService"
+        direct = isinstance(func, ast.Name) and func.id in _SESSION_STORE_IMPLEMENTATIONS
+        qualified = (
+            isinstance(func, ast.Attribute) and func.attr in _SESSION_STORE_IMPLEMENTATIONS
+        )
         if direct or qualified:
             count += 1
     return count
 
 
 def test_runtime_constructs_session_service_only_in_allowlist() -> None:
-    """分层防线：runtime 只在白名单的默认实现处构造 SessionService，其余协作者只认端口。"""
+    """分层防线：runtime 只在白名单的默认实现处构造会话存储的数据库实现，其余协作者只认端口。"""
     files = _first_party_module_files()
     runtime_modules = sorted(
         m for m in files if m == _RUNTIME_PACKAGE or m.startswith(f"{_RUNTIME_PACKAGE}.")
@@ -979,8 +983,8 @@ def test_runtime_constructs_session_service_only_in_allowlist() -> None:
         found = _session_service_constructions(tree)
         allowed = _SESSION_SERVICE_CONSTRUCTION_ALLOWLIST.get(module, 0)
         if found != allowed:
-            failures.append(f"  - {module} 构造 SessionService {found} 次，白名单为 {allowed} 次")
-    assert not failures, "runtime 在白名单之外构造了 SessionService:\n" + "\n".join(failures)
+            failures.append(f"  - {module} 构造会话存储实现 {found} 次，白名单为 {allowed} 次")
+    assert not failures, "runtime 在白名单之外构造了会话存储实现:\n" + "\n".join(failures)
 
 
 @pytest.mark.parametrize(
@@ -993,6 +997,10 @@ def test_runtime_constructs_session_service_only_in_allowlist() -> None:
         ("from session.service import SessionService\nSessionService.get_required", 0),
         ("SessionServiceFactory(db)", 0),
         ("isinstance(x, SessionService)", 0),
+        ("DatabaseSessionStore(db)", 1),
+        ("import session.actions as a\na.DatabaseSessionStore(db)", 1),
+        ("DatabaseSessionStore(db)\nSessionService(sync_db)", 2),
+        ("isinstance(x, DatabaseSessionStore)", 0),
     ],
 )
 def test_session_service_construction_counter(source: str, expected: int) -> None:

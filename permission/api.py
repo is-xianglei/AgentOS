@@ -67,7 +67,13 @@ async def _require_session_owner(
     workspace_id: int,
 ) -> None:
     """会话级规则只允许会话创建者维护，避免共享读取者修改审批策略。"""
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
+    await db.run_sync(
+        lambda sync_db: SessionService(sync_db).require_write_access(
+            session_id,
+            user_id,
+            workspace_id,
+        )
+    )
 
 
 async def _authorize_scope(

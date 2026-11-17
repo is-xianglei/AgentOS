@@ -25,7 +25,7 @@ from core.config import settings
 from core.errors import AgentException, LeaseLostError
 from memory.recall.repository import MemoryRecallRepository
 from session.models import SessionRecord, SessionTurnRecord
-from session.service import SessionService
+from session.actions import DatabaseSessionStore
 from team.models import TeamActivationRecord, TeamMemberRecord, TeamRequestRecord
 from team.service import TEAMMATE_MAX_AUTONOMOUS_CYCLES, CycleOutcome, TeamService
 from user.models import UserRecord
@@ -525,7 +525,7 @@ async def test_team_turn_admission_counts_and_user_message_resets(pg) -> None:
 
     async def admit() -> uuid.UUID | None:
         async with shared.session() as db:
-            service = SessionService(db)
+            service = DatabaseSessionStore(db)
             session = await service.lock_for_team_turn(session_id, max_auto_turns=1)
             if session is None:
                 return None
@@ -536,13 +536,13 @@ async def test_team_turn_admission_counts_and_user_message_resets(pg) -> None:
     first = await admit()
     busy = await admit()
     async with shared.session() as db:
-        await SessionService(db).set_status(
-            await SessionService(db).get_required(session_id), "idle"
+        await DatabaseSessionStore(db).set_status(
+            await DatabaseSessionStore(db).get_required(session_id), "idle"
         )
         await db.commit()
     limited = await admit()
     async with shared.session() as db:
-        session = await SessionService(db).prepare_for_message(
+        session = await DatabaseSessionStore(db).prepare_for_message(
             session_id, "用户又说话了", *(await _owner(db, session_id))
         )
         counter = session.auto_turns_since_user
@@ -553,14 +553,14 @@ async def test_team_turn_admission_counts_and_user_message_resets(pg) -> None:
     async with shared.session() as db:
         turn = await db.get(SessionTurnRecord, first)
         assert (turn.origin, turn.status) == ("team", "running")
-        assert await SessionService(db).latest_turn_id(session_id) == first
+        assert await DatabaseSessionStore(db).latest_turn_id(session_id) == first
 
 
 async def test_recall_ignores_team_turn_starting_message(pg) -> None:
     """记忆选择器只看用户原话：自动回合的起始消息是队友消息摘要，不算用户请求。"""
     shared, session_id = pg
     async with shared.session() as db:
-        service = SessionService(db)
+        service = DatabaseSessionStore(db)
         session = await service.get_required(session_id)
         user_turn, _ = await service.start_turn(
             session, session.user_id, session.workspace_id, "帮我写一份周报"
@@ -593,7 +593,8 @@ async def test_team_turn_admission_skips_turbo_sessions(pg) -> None:
         )
         await db.commit()
     async with shared.session() as db:
-        assert await SessionService(db).lock_for_team_turn(session_id, max_auto_turns=5) is None
+        store = DatabaseSessionStore(db)
+        assert await store.lock_for_team_turn(session_id, max_auto_turns=5) is None
 
 
 # ---------- 并发：投递与转空闲互斥（两个真实连接） ----------

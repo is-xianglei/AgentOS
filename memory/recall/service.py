@@ -95,7 +95,9 @@ class MemoryRecallService:
         )
         catalog = await self.memory_service.get_rendered_catalog(workspace_id, user_id)
         # 选择器只看截至本轮起始消息的用户请求；起始消息记在会话域的轮次上。
-        turn = await SessionService(self.db).get_turn_required(turn_id)
+        turn = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_turn_required(turn_id)
+        )
         recent_texts = await self.repo.list_recent_user_texts(
             workspace_id,
             user_id,

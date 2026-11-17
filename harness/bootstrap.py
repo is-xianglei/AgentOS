@@ -62,7 +62,8 @@ from runtime.execution import cancel_turn
 from runtime.subagent import SessionFactory, SubAgentRunner
 from runtime.team import TeamLeadInbox, TeamRuntime
 from runtime.workflow import WorkflowRuntime
-from session.service import SessionService, fence_turn
+from session.actions import DatabaseSessionStore
+from session.service import fence_turn
 from team.service import fence_activation
 
 
@@ -475,7 +476,7 @@ def builtin_harness() -> Harness:
     return Harness(
         tools=tools,
         session_factory=AsyncSessionLocal,
-        sessions=SessionService,
+        sessions=DatabaseSessionStore,
         memory=BuiltinMemoryProvider,
         models=DatabaseModelResolver,
         permissions=PermissionService,

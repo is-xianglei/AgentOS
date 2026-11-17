@@ -1,7 +1,7 @@
 """上下文压缩编排测试：L1 → 阈值 → Compactor 的 Context 调模型 → 经会话域 Service 写快照。
 
-会话侧用真实 SessionService，只把它的仓储换成记录替身，确认快照经 Service 的公开方法写入，
-编排层不再持有 SessionRepository。
+会话侧用真实的 DatabaseSessionStore 与 SessionService，只把仓储换成记录替身，确认快照经会话存储端口、
+Service 的公开方法写入，编排层不再持有 SessionRepository。
 """
 
 from collections.abc import AsyncIterator
@@ -19,7 +19,9 @@ from harness.app.ports import (
     ModelTurnResult,
     ResolvedModel,
 )
-from session.service import SessionService
+from session.actions import DatabaseSessionStore
+from session.repository import SessionRepository
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -27,12 +29,12 @@ _HISTORY = [{"role": "user", "content": "这是一段足够长的历史上下文
 
 
 class _Repo:
-    """会话仓储替身：只记录快照写入。"""
+    """会话仓储替身：只记录快照写入；仓储是同步的，经端口实现的 run_sync 调用。"""
 
     def __init__(self) -> None:
         self.snapshots: list[dict[str, Any]] = []
 
-    async def add_snapshot(
+    def add_snapshot(
         self,
         session_id: int,
         messages: list[Any],
@@ -67,15 +69,21 @@ class _LLM:
             )
 
 
-def _sessions() -> tuple[SessionService, _Repo]:
-    service = SessionService.__new__(SessionService)
+def _sessions(monkeypatch: pytest.MonkeyPatch) -> tuple[DatabaseSessionStore, _Repo]:
     repo = _Repo()
-    service.repo = repo  # type: ignore[assignment]
-    return service, repo
+
+    def add_snapshot(self: SessionRepository, *args: Any, **kwargs: Any) -> SimpleNamespace:
+        return repo.add_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(SessionRepository, "add_snapshot", add_snapshot)
+    db: Any = RunSyncSession()
+    return DatabaseSessionStore(db), repo
 
 
-async def test_snapshot_is_written_through_session_service() -> None:
-    sessions, repo = _sessions()
+async def test_snapshot_is_written_through_session_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions, repo = _sessions(monkeypatch)
     llm = _LLM()
     compaction = ContextCompaction(sessions, llm=llm, threshold=1)  # type: ignore[arg-type]
 
@@ -96,8 +104,10 @@ async def test_snapshot_is_written_through_session_service() -> None:
     assert settings.model_id == "compact-model"
 
 
-async def test_no_snapshot_without_anchor_or_below_threshold() -> None:
-    sessions, repo = _sessions()
+async def test_no_snapshot_without_anchor_or_below_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions, repo = _sessions(monkeypatch)
     compaction = ContextCompaction(sessions, llm=_LLM(), threshold=1)  # type: ignore[arg-type]
     await compaction.maybe_compact(7, list(_HISTORY))
 
@@ -108,8 +118,10 @@ async def test_no_snapshot_without_anchor_or_below_threshold() -> None:
     assert result == _HISTORY
 
 
-async def test_resolved_model_is_writable_and_default_model_is_lazy() -> None:
-    sessions, _ = _sessions()
+async def test_resolved_model_is_writable_and_default_model_is_lazy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions, _ = _sessions(monkeypatch)
     built: list[str] = []
 
     def _default() -> ResolvedModel:
@@ -126,8 +138,8 @@ async def test_resolved_model_is_writable_and_default_model_is_lazy() -> None:
     assert built == ["default"]
 
 
-async def test_missing_turn_result_or_model_raises() -> None:
-    sessions, repo = _sessions()
+async def test_missing_turn_result_or_model_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions, repo = _sessions(monkeypatch)
     compaction = ContextCompaction(sessions, llm=_LLM(None), threshold=1)  # type: ignore[arg-type]
     with pytest.raises(AgentException, match="未产出终局结果"):
         await compaction.maybe_compact(7, list(_HISTORY), through_message_id=40)

@@ -113,20 +113,20 @@ class Delivery:
 class TeamService:
     def __init__(self, db: AsyncSession, bus: StreamBus | None = None):
         """bus 缺省为 None：只有认领任务需要把任务快照推给前端，由激活执行注入自身的 bus。"""
+        self.db = db
         self.repo = TeamRepository(db)
         self.run_repo = SubAgentRunRepository(db)
         # 任务认领属 task 域，跨域调用经其 service，不直接持有 repository。
         self.task_service = TaskService(db, bus=bus)
-        self.session_service = SessionService(db)
 
     # ----- 只读查询 -----
 
     async def list_members(self, session_id: int) -> list[TeamMemberRecord]:
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         return await self.repo.list_members(session_id)
 
     async def get_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         return await self.repo.get_member(session_id, name)
 
     async def list_members_for_user(
@@ -135,11 +135,17 @@ class TeamService:
         user_id: int,
         workspace_id: int,
     ) -> list[TeamMemberRecord]:
-        await self.session_service.require_read_access(session_id, user_id, workspace_id)
+        await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_read_access(
+                session_id,
+                user_id,
+                workspace_id,
+            )
+        )
         return await self.repo.list_members(session_id)
 
     async def list_messages(self, session_id: int) -> list[TeamMessageRecord]:
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         return await self.repo.list_messages(session_id)
 
     async def list_messages_for_user(
@@ -148,12 +154,24 @@ class TeamService:
         user_id: int,
         workspace_id: int,
     ) -> list[TeamMessageRecord]:
-        await self.session_service.require_read_access(session_id, user_id, workspace_id)
+        await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_read_access(
+                session_id,
+                user_id,
+                workspace_id,
+            )
+        )
         return await self.repo.list_messages(session_id)
 
     async def require_read_access(self, session_id: int, user_id: int, workspace_id: int) -> None:
         """会话读取权限，团队通知流订阅前校验。"""
-        await self.session_service.require_read_access(session_id, user_id, workspace_id)
+        await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_read_access(
+                session_id,
+                user_id,
+                workspace_id,
+            )
+        )
 
     async def list_activations_for_user(
         self,
@@ -164,7 +182,13 @@ class TeamService:
         limit: int,
     ) -> list[TeamActivationRecord]:
         """按会话读取权限列出最近的激活，前端据此订阅各激活的事件流。"""
-        await self.session_service.require_read_access(session_id, user_id, workspace_id)
+        await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_read_access(
+                session_id,
+                user_id,
+                workspace_id,
+            )
+        )
         return await self.repo.list_activations(session_id, limit)
 
     async def require_activation_access(
@@ -175,7 +199,13 @@ class TeamService:
         workspace_id: int,
     ) -> TurnExecutionState:
         """校验会话读取权限与激活归属，返回激活的执行状态；不属于该会话时按不存在处理。"""
-        await self.session_service.require_read_access(session_id, user_id, workspace_id)
+        await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_read_access(
+                session_id,
+                user_id,
+                workspace_id,
+            )
+        )
         state = await self.get_activation_execution(activation_id)
         if state is None or state.session_id != session_id:
             raise AgentException.message("团队成员激活不存在", status_code=404)
@@ -201,7 +231,9 @@ class TeamService:
 
     async def session_owner(self, session_id: int) -> tuple[int, int]:
         """会话所有者的用户与工作区：队友激活与 lead 自动回合以会话所有者的身份运行。"""
-        session = await self.session_service.get_required(session_id)
+        session = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_required(session_id)
+        )
         return session.user_id, session.workspace_id
 
     # ----- 团队与成员 -----
@@ -214,7 +246,7 @@ class TeamService:
         creator_type: str,
         creator_id: str | None,
     ) -> TeamRecord:
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         team = await self.repo.get_team(session_id)
         if team is not None:
             return team
@@ -237,7 +269,9 @@ class TeamService:
         新任务作为 lead 的消息投递；仍在工作的同名成员拒绝重复派生，应改用 SendMessage 追加任务。
         Team 会话的成员由名单固定，一律拒绝（回合工具已去掉 TeamSpawn，这里是第二道防线）。
         """
-        session = await self.session_service.get_required(session_id)
+        session = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_required(session_id)
+        )
         if session.team_definition_id is not None:
             raise AgentException.message(
                 "本会话的成员由 Team 名单固定，不能派生新队友；请用 SendMessage 给名单成员分派任务",
@@ -341,7 +375,9 @@ class TeamService:
         approve: bool | None = None,
     ) -> Delivery:
         """团队工具的统一发送入口：普通消息、广播、计划批复、关停请求与关停回应。"""
-        session = await self.session_service.get_required(session_id)
+        session = await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_required(session_id)
+        )
         team_session = session.team_definition_id is not None
         if message_type not in SENDABLE_TYPES:
             raise AgentException.message("消息类型无效", {"message_type": message_type})
@@ -753,7 +789,13 @@ class TeamService:
         user_id: int,
         workspace_id: int,
     ) -> list[SubAgentRunRecord]:
-        await self.session_service.require_read_access(session_id, user_id, workspace_id)
+        await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_read_access(
+                session_id,
+                user_id,
+                workspace_id,
+            )
+        )
         return await self.run_repo.list_by_session(session_id)
 
     async def create_subagent_run(

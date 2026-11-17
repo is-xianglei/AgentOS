@@ -38,7 +38,7 @@ from memory.repository import MemoryRepository
 from memory.service import MEMORY_CATALOG_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS, MemoryService
 from runtime import execution
 from session.models import SessionMessage, SessionRecord
-from session.service import SessionService
+from session.actions import DatabaseSessionStore
 from tests.fixtures.harness_factory import make_agent_runtime
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -206,7 +206,7 @@ async def _extract_turn(shared: _Shared, ids, session_id: int, llm: _FakeLLM) ->
     """按真实完成路径建一个已完成 Turn 并入队提取 Job，再用 Runner 走 prepare/extract/apply。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
-        service = SessionService(db)
+        service = DatabaseSessionStore(db)
         session = await service.get_required(session_id)
         turn, _ = await service.start_turn(session, user_id, workspace_id, "请记住团队发布约定")
         reply = await service.add_message(
@@ -324,7 +324,7 @@ async def _run_turn(
     shared, (user_id, workspace_id) = scenario.shared, scenario.ids
     owner = execution.new_lease_owner()
     async with shared.session() as db:
-        service = SessionService(db)
+        service = DatabaseSessionStore(db)
         session = await service.prepare_for_message(session_id, "继续", user_id, workspace_id)
         turn, _ = await service.start_turn(session, user_id, workspace_id, "继续")
         await service.claim_turn_lease(turn.id, owner, 60.0)
@@ -348,7 +348,7 @@ async def _run_turn(
     ]
 
     async with shared.session() as db:
-        service = SessionService(db)
+        service = DatabaseSessionStore(db)
         termination = await service.finish_turn_execution(session_id, turn_id, owner)
         await service.release_turn_lease(turn_id, owner)
         await db.commit()

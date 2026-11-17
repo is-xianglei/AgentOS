@@ -2,7 +2,7 @@
 
 第一轮「工具调用 → 回答」：准入、回合循环、工具执行与回合完成都只经 SessionStore 读写会话，
 断言内存里的消息序列与轮次、会话状态；第二轮的历史超过阈值，触发压缩并经同一端口写入快照。
-另外核对端口与数据库实现 SessionService 的方法签名逐一对齐（SessionService 不写适配器直接充当实现）。
+另外核对端口与数据库实现 DatabaseSessionStore（转发给同步的 SessionService）的方法签名逐一对齐。
 """
 
 import annotationlib
@@ -35,7 +35,7 @@ from runtime import agent as agent_module
 from runtime import lead_loop as lead_loop_module
 from runtime.agent import AgentRuntime
 from runtime.turn_config import TurnConfiguration
-from session.service import SessionService
+from session.actions import DatabaseSessionStore
 from tests.fixtures.harness_factory import (
     make_agent_runtime,
     make_subagent_runner,
@@ -307,24 +307,24 @@ async def test_in_memory_team_turn_follows_session_service_rules() -> None:
     assert session.auto_turns_since_user == 0
 
 
-def test_runtimes_fall_back_to_session_service_and_keep_injected_store() -> None:
+def test_runtimes_fall_back_to_database_store_and_keep_injected_store() -> None:
     """未注入时由组装根装配数据库实现；注入的存储贯穿运行时的各个协作者。"""
     db = object()
     store = InMemorySessionStore()
     default = make_agent_runtime(db, user_id=1, workspace_id=1, llm=object())
     injected = make_agent_runtime(db, user_id=1, workspace_id=1, llm=object(), sessions=store)
 
-    assert isinstance(default.sessions, SessionService)
+    assert isinstance(default.sessions, DatabaseSessionStore)
     # 默认实现不随后台执行传递：后台重建时绑定新的数据库会话另建一个。
     rebuilt_default = default._rebuild(object())
-    assert isinstance(rebuilt_default.sessions, SessionService)
+    assert isinstance(rebuilt_default.sessions, DatabaseSessionStore)
     assert rebuilt_default.sessions is not default.sessions
     assert injected.sessions is store
     assert injected._rebuild(object()).sessions is store
     assert injected.compact_service.snapshots is store
-    assert isinstance(make_workflow_runtime(db).sessions, SessionService)
+    assert isinstance(make_workflow_runtime(db).sessions, DatabaseSessionStore)
     assert make_workflow_runtime(db, sessions=store).sessions is store
-    assert isinstance(make_subagent_runner(db, llm=object()).sessions, SessionService)
+    assert isinstance(make_subagent_runner(db, llm=object()).sessions, DatabaseSessionStore)
     assert make_subagent_runner(db, llm=object(), sessions=store).sessions is store
 
 
@@ -361,14 +361,14 @@ async def test_injected_store_survives_background_rebuild(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("port", [SessionStore, TurnLeaseStore], ids=["store", "lease"])
-def test_session_service_signatures_match_port(port: type) -> None:
-    """SessionService 不经适配器直接充当数据库实现：端口每个方法都在，参数名、种类与默认值逐一一致。
+def test_database_store_signatures_match_port(port: type) -> None:
+    """数据库实现 DatabaseSessionStore：端口每个方法都在，参数名、种类与默认值逐一一致，且都是协程。
 
     ORM 实体的 Mapped 字段静态检查器认不成只读属性，所以这里按签名运行期核对，补静态检查的缺口。
     """
     for name in sorted(typing.get_protocol_members(port)):
-        assert _shape(getattr(SessionService, name)) == _shape(getattr(port, name)), name
-        assert inspect.iscoroutinefunction(getattr(SessionService, name)), name
+        assert _shape(getattr(DatabaseSessionStore, name)) == _shape(getattr(port, name)), name
+        assert inspect.iscoroutinefunction(getattr(DatabaseSessionStore, name)), name
 
 
 def test_in_memory_store_signatures_match_port() -> None:
@@ -382,8 +382,7 @@ def test_in_memory_store_signatures_match_port() -> None:
 def _shape(method: Any) -> list[tuple[str, Any, Any]]:
     """方法的参数名、种类与默认值。
 
-    注解按字符串读取、不求值：SessionService 自带名为 list 的方法，类体里的 list[...] 注解
-    在 3.14 惰性求值时会解析成该方法而报错，签名比对只需要形状。
+    注解按字符串读取、不求值：签名比对只需要形状，不必为求值导入各实现引用的类型。
     """
     signature = inspect.signature(method, annotation_format=annotationlib.Format.STRING)
     return [(p.name, p.kind, p.default) for p in signature.parameters.values()]

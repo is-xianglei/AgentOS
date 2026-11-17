@@ -7,7 +7,7 @@ AgentService 分发，以及主运行时在准入事务里取名单、建会话�
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -40,7 +40,7 @@ class _ChatRecorder:
 
 
 def _install_session_lookup(monkeypatch: pytest.MonkeyPatch, session: Any) -> None:
-    async def require_write_access(self: Any, session_id: int, user_id: int, workspace_id: int):
+    def require_write_access(self: Any, session_id: int, user_id: int, workspace_id: int):
         return session
 
     monkeypatch.setattr(SessionService, "require_write_access", require_write_access)
@@ -51,7 +51,10 @@ def _install_session_lookup(monkeypatch: pytest.MonkeyPatch, session: Any) -> No
 
 async def _send(body: dict[str, Any], chat: _ChatRecorder) -> Any:
     payload = SessionSendMessageRequest.model_validate(body)
-    return await session_api.send_message(payload, object(), _USER, _WORKSPACE_ID, chat)  # type: ignore[arg-type]
+    db: Any = RunSyncSession()
+    user: Any = _USER
+    agent_service: Any = chat
+    return await session_api.send_message(payload, db, user, _WORKSPACE_ID, agent_service)
 
 
 # ---------- 发消息接口 ----------
@@ -198,17 +201,17 @@ class _FakeSessionRepo:
     session: _FakeSession | None = None
     created: list[dict[str, Any]] = field(default_factory=list)
 
-    async def get(self, session_id: int) -> _FakeSession | None:
+    def get(self, session_id: int) -> _FakeSession | None:
         return self.session
 
-    async def get_for_update(self, session_id: int) -> _FakeSession | None:
+    def get_for_update(self, session_id: int) -> _FakeSession | None:
         return self.session
 
-    async def update_status(self, session: _FakeSession, status: str) -> _FakeSession:
+    def update_status(self, session: _FakeSession, status: str) -> _FakeSession:
         session.status = status
         return session
 
-    async def create(self, **fields: Any) -> _FakeSession:
+    def create(self, **fields: Any) -> _FakeSession:
         self.created.append(fields)
         self.session = _FakeSession(
             id=100,
@@ -224,14 +227,14 @@ def _session_service(repo: _FakeSessionRepo) -> SessionService:
     service.db = object()
     service.repo = repo
     # 模型选项规则在下面单独覆盖。
-    service.apply_model_options = AsyncMock()  # type: ignore[method-assign]
+    service.apply_model_options = Mock()  # type: ignore[method-assign]
     return service
 
 
 async def test_prepare_new_team_session_writes_team_definition_id() -> None:
     repo = _FakeSessionRepo()
 
-    session = await _session_service(repo).prepare_for_message(
+    session = _session_service(repo).prepare_for_message(
         None, "开工", 3, _WORKSPACE_ID, team_definition_id=5
     )
 
@@ -245,7 +248,7 @@ async def test_prepare_rejects_team_with_agent_or_workflow(kwargs: dict[str, Any
     repo = _FakeSessionRepo()
 
     with pytest.raises(AgentException) as exc_info:
-        await _session_service(repo).prepare_for_message(
+        _session_service(repo).prepare_for_message(
             None, "开工", 3, _WORKSPACE_ID, team_definition_id=5, **kwargs
         )
 
@@ -259,7 +262,7 @@ async def test_prepare_rejects_switching_team_on_existing_session(session_team: 
     repo = _FakeSessionRepo(_FakeSession(team_definition_id=session_team))
 
     with pytest.raises(AgentException) as exc_info:
-        await _session_service(repo).prepare_for_message(
+        _session_service(repo).prepare_for_message(
             10, "继续", 3, _WORKSPACE_ID, team_definition_id=5
         )
 
@@ -271,9 +274,9 @@ async def test_prepare_existing_team_session_runs_without_rechecking_definition(
     repo = _FakeSessionRepo(_FakeSession(team_definition_id=5))
     service = _session_service(repo)
 
-    first = await service.prepare_for_message(10, "继续", 3, _WORKSPACE_ID, team_definition_id=5)
+    first = service.prepare_for_message(10, "继续", 3, _WORKSPACE_ID, team_definition_id=5)
     first.status = "idle"
-    second = await service.prepare_for_message(10, "再继续", 3, _WORKSPACE_ID)
+    second = service.prepare_for_message(10, "再继续", 3, _WORKSPACE_ID)
 
     assert first.status == second.status == "running"
 
@@ -299,7 +302,7 @@ async def test_team_session_rejects_turbo_mode(
     service.db = object()
 
     with pytest.raises(AgentException) as exc_info:
-        await service.apply_model_options(session, 3, _WORKSPACE_ID, options)
+        service.apply_model_options(session, 3, _WORKSPACE_ID, options)
 
     assert exc_info.value.message == "Team会话包含多智能体协作，请使用标准模式"
     assert exc_info.value.status_code == 400

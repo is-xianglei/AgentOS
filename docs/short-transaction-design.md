@@ -145,7 +145,11 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   YAML 解析挪进 `market/actions.py`，`market/presets.py` 只剩同步写库。`mcp_server/source.py` 并入 `mcp_server/actions.py`：
   McpServerCatalog、McpOAuthCatalog 与新增的 McpServerRequestRegistry（McpServerRegistry 端口的实现，转发给同步的
   McpServerService）都是把 async 端口接到同步数据层的转发器；OAuth 刷新拆成 `lock_token_for_refresh` /
-  `finish_token_refresh` 两段，第 2 步仍在同一事务里持锁跨 HTTP，租约见 §12.1。
+  `finish_token_refresh` 两段，第 2 步仍在同一事务里持锁跨 HTTP，租约见 §12.1。会话存储端口（SessionStore、
+  TurnLeaseStore）同理由 `session/actions.py` 的 DatabaseSessionStore 转发给同步的 SessionService，组装根与
+  `runtime/execution.py` 的 `lease_store(db)` 改用它；用户取消的半截回答来自事件流，不能进数据层，取消拆成
+  `lock_turn_for_cancel`（加锁校验）/ `finish_turn_cancel`（补写、清租约、改终态）两段，转发器在两段之间读取，
+  仍在同一事务里持锁。轮次围栏 `fence_turn` 改调 `SessionRepository.lock_turn_lease`（原模块级函数并入仓储）。
 
 ### 3.2 静态规则
 

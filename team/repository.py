@@ -39,7 +39,7 @@ def lock_activation_lease(db: Session, activation_id: UUID, *, exclusive: bool) 
     """围栏用：锁住激活行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
 
     exclusive 取 FOR UPDATE，否则取 FOR NO KEY UPDATE；数据库时钟在加锁之后另取，理由同
-    session.repository.lock_turn_lease。
+    SessionRepository.lock_turn_lease（session/repository.py）。
     """
     stmt = (
         select(

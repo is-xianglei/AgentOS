@@ -33,6 +33,7 @@ from model_service.service import ModelService
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.turn_config import TurnConfiguration
+from session.actions import DatabaseSessionStore
 from session.schemas import SessionRenameRequest, SessionSendMessageRequest
 from session.service import SessionService
 from tests.fixtures.harness_factory import make_agent_runtime, platform_tools
@@ -54,11 +55,9 @@ def _record(provider="openai", extra=None):
     return ModelProviderRecord(**vars(_provider(provider, extra)))
 
 
-def _db() -> RunSyncSession:
-    """会话服务的数据库替身：模型选择经 run_sync 过渡调用，改写选项后 flush。"""
-    db = RunSyncSession()
-    db.flush = AsyncMock()
-    return db
+def _db() -> SimpleNamespace:
+    """同步会话服务的数据库替身：改写选项后 flush。"""
+    return SimpleNamespace(flush=Mock())
 
 
 def _session(**kwargs):
@@ -85,12 +84,12 @@ async def test_turbo_rejects_native_default_before_mutating_session(monkeypatch)
     db = _db()
     session = _session()
     with pytest.raises(AgentException, match="关闭思考"):
-        await SessionService(db).apply_model_options(
+        SessionService(db).apply_model_options(
             session, 3, 2, {"mode_slug": "turbo", "model_provider_id": "provider-a"},
         )
     assert session.mode_slug == "standard" and session.model_provider_id is None
     assert session.extra == {}
-    db.flush.assert_not_awaited()
+    db.flush.assert_not_called()
 
 
 async def test_turbo_locks_fast_and_keeps_explicit_provider(monkeypatch):
@@ -98,7 +97,7 @@ async def test_turbo_locks_fast_and_keeps_explicit_provider(monkeypatch):
         return_value=_provider(extra={"fast_reasoning_effort": "none"}),
     ))
     session = _session()
-    await SessionService(_db()).apply_model_options(
+    SessionService(_db()).apply_model_options(
         session, 3, 2, {"mode_slug": "turbo", "thinking_effort": "high",
                         "model_provider_id": "provider-a"},
     )
@@ -113,9 +112,9 @@ async def test_omitted_options_preserve_model_and_explicit_null_resets(monkeypat
     session.model_provider_id = "old"
     session.extra = {"model_provider_override": True}
     service = SessionService(_db())
-    await service.apply_model_options(session, 3, 2, {})
+    service.apply_model_options(session, 3, 2, {})
     assert selected.call_args.args[2] == "old"
-    await service.apply_model_options(session, 3, 2, {"model_provider_id": None})
+    service.apply_model_options(session, 3, 2, {"model_provider_id": None})
     assert selected.call_args.args[2] is None
     assert session.extra["model_provider_override"] is False
 
@@ -126,10 +125,10 @@ async def test_workflow_uses_role_and_rejects_turbo(monkeypatch):
     session = _session()
     session.workflow_id = 8
     service = SessionService(_db())
-    await service.apply_model_options(session, 3, 2, {})
+    service.apply_model_options(session, 3, 2, {})
     assert selected.call_args.args[3] == "workflow"
     with pytest.raises(AgentException, match="标准模式"):
-        await service.apply_model_options(session, 3, 2, {"mode_slug": "turbo"})
+        service.apply_model_options(session, 3, 2, {"mode_slug": "turbo"})
 
 
 def _resolved(client=None, provider_record_id=None):
@@ -212,11 +211,11 @@ async def test_turbo_never_runs_teammates():
 async def test_subagent_rejects_turbo_before_resolving_client(monkeypatch):
     session = _session()
     session.mode_slug = "turbo"
-    monkeypatch.setattr(SessionService, "runtime_model_options", AsyncMock(return_value=session))
+    monkeypatch.setattr(SessionService, "runtime_model_options", Mock(return_value=session))
     runner = SubAgentRunner.__new__(SubAgentRunner)
     runner._llm_injected = False
-    runner.db = object()
-    runner.sessions = SessionService(runner.db)
+    runner.db = RunSyncSession()
+    runner.sessions = DatabaseSessionStore(runner.db)
     runner.models = DatabaseModelResolver(runner.db)
     with pytest.raises(AgentException, match="极速模式"):
         await runner._configure_model(1, SimpleNamespace(), 2, 3)

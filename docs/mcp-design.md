@@ -116,8 +116,9 @@ MCP 接入不新开架构，只是在 harness 这个六边形上新增一个驱�
   starlette、uvicorn、httpx2，放进应用层或领域层会破坏现有的分层检查。
 - `mcp_server/` 是普通 feature 包，遵守 API → Service → Repository。它只做持久化和业务规则，
   不导入 SDK，也不导入 `harness.adapters`；需要网络的用例由应用层的 `McpAdminService` 编排。
-- `McpAdminService` 经 `McpServerRegistry` 端口读写 server 配置，`McpServerService` 结构化地满足该端口，
-  和 `SessionService` 满足 `SessionStore` 是同一种做法，不写转发器。设这个端口是为了让应用层测试可以换成内存替身。
+- `McpAdminService` 经 `McpServerRegistry` 端口读写 server 配置。第 2 步数据层改同步后，实现是 `mcp_server/actions.py`
+  的 `McpServerRequestRegistry`，经 run_sync 转发给同步的 `McpServerService`；`SessionStore` 同理由 `session/actions.py`
+  的 `DatabaseSessionStore` 转发给 `SessionService`。设这个端口是为了让应用层测试可以换成内存替身。
 - 适配器 `McpToolProvider` 不持有回合的数据库会话：每回合解析时，经组装根注入的 `session_factory` 开一个短会话，
   调用 `McpServerService` 读配置和凭证，读完立即关闭，不占用回合的事务。
   这和 `BuiltinMemoryProvider` 不同，后者直接用调用方传进来的 db。
@@ -384,7 +385,8 @@ class McpServerSource(Protocol):
 ```
 
   放在应用层而不是适配层：mcp_server 域不能导入 `harness.adapters`（12.1 节），而它要满足这个协议、构造 `McpServerEntry`。
-  这和 `SessionService` 结构化满足 `SessionStore` 是同一种做法。第 2 节说的「经 `session_factory` 开短会话」由实现方负责，
+  实现是 `mcp_server/actions.py` 的 `McpServerCatalog`，经 run_sync 转发给同步的 `McpServerService`，与 `SessionStore` 的
+  实现 `DatabaseSessionStore` 同一种做法。第 2 节说的「经 `session_factory` 开短会话」由实现方负责，
   适配器只认这个协议。
 
 M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：

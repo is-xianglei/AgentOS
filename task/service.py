@@ -18,8 +18,8 @@ class TaskService:
         bus 缺省为 None:REST 只读端点与 TaskGet/TaskList 不需要推送,不传即可。
         经 TaskCreate/TaskUpdate 工具调用时由 ctx.bus 注入,变更后 emit 全量快照。
         """
+        self.db = db
         self.repo = TaskRepository(db)
-        self.session_service = SessionService(db)
         self.bus = bus
 
     async def emit_snapshot(self, session_id: int, reason: str | None = None) -> None:
@@ -36,7 +36,7 @@ class TaskService:
 
     async def list_by_session(self, session_id: int) -> list[TaskRecord]:
         """查询指定会话下的任务列表。"""
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         return await self.repo.list_by_session(session_id)
 
     async def get(self, session_id: int, task_id: int) -> TaskRecord | None:
@@ -45,7 +45,7 @@ class TaskService:
         任务工具和其他跨域调用统一通过本 Service 访问任务表，避免绕过会话校验
         直接触碰 ``TaskRepository``。
         """
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         return await self.repo.get(session_id, task_id)
 
     async def list_by_session_for_user(
@@ -55,7 +55,13 @@ class TaskService:
         workspace_id: int,
     ) -> list[TaskRecord]:
         """按会话读取权限查询任务，供 HTTP API 使用。"""
-        await self.session_service.require_read_access(session_id, user_id, workspace_id)
+        await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).require_read_access(
+                session_id,
+                user_id,
+                workspace_id,
+            )
+        )
         return await self.repo.list_by_session(session_id)
 
     async def create(
@@ -67,7 +73,7 @@ class TaskService:
         blocked_by: list[int] | None = None,
     ) -> TaskRecord:
         """创建任务，初始状态固定为 pending。"""
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         self._validate_status("pending")
         normalized_blocked_by: list[int] = await self._validate_blocked_by(
             session_id, blocked_by or []
@@ -95,7 +101,7 @@ class TaskService:
         remove_blocked_by: list[int] | None = None,
     ) -> TaskRecord:
         """更新任务字段，传 None 的字段保持不变；任务完成时自动解除它对其他任务的阻塞。"""
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         task = await self.repo.get(session_id, task_id)
         if task is None:
             raise AgentException.message("任务不存在")
@@ -132,7 +138,7 @@ class TaskService:
 
     async def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
         """查本会话可认领的任务: 待处理、无负责人、无阻塞。"""
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         return await self.repo.list_claimable_tasks(session_id)
 
     async def claim_task(self, session_id: int, task_id: int, owner: str) -> tuple[bool, str]:
@@ -143,7 +149,7 @@ class TaskService:
         认领成功会把状态推进到 in_progress,故与 update() 一致 emit 一帧快照;
         失败不改数据,不推送。bus 缺省为 None 时 emit_snapshot 静默跳过。
         """
-        await self.session_service.get_required(session_id)
+        await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
         claimed, reason = await self.repo.claim_task(session_id, task_id, owner)
         if claimed:
             await self.emit_snapshot(session_id, "claimed")

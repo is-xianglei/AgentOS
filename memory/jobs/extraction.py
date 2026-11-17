@@ -225,7 +225,6 @@ class MemoryExtractionService:
         self.llm = llm
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
-        self.session_repo = SessionRepository(db)
 
     async def prepare(self, job_id: UUID, worker_id: str) -> PreparedMemoryExtraction:
         """从原始消息和当前 Catalog 构建不含 ORM 对象的提取输入。"""
@@ -235,17 +234,23 @@ class MemoryExtractionService:
         if job.job_type != "extract" or job.session_id is None or job.turn_id is None:
             raise MemoryExtractionFailure("invalid_job", "提取Job引用不完整", retryable=False)
 
-        session = await self.session_repo.get(job.session_id)
-        turn = await self.session_repo.get_turn(job.turn_id)
+        session = await self.db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).get(job.session_id)
+        )
+        turn = await self.db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).get_turn(job.turn_id)
+        )
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
         self._validate_job_scope(job.space_id, session, turn)
 
-        messages = await self.session_repo.list_messages_for_extraction(
-            session.id,
-            through_message_id=turn.completed_message_id,
-            required_message_ids=(turn.started_message_id, turn.completed_message_id),
-            limit=settings.memory_extractor_max_messages,
+        messages = await self.db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).list_messages_for_extraction(
+                session.id,
+                through_message_id=turn.completed_message_id,
+                required_message_ids=(turn.started_message_id, turn.completed_message_id),
+                limit=settings.memory_extractor_max_messages,
+            )
         )
         required_ids = {turn.started_message_id, turn.completed_message_id}
         if not required_ids.issubset({message.id for message in messages}):
@@ -392,16 +397,22 @@ class MemoryExtractionService:
         if job.job_type != "extract" or job.session_id is None or job.turn_id is None:
             raise MemoryExtractionFailure("invalid_job", "提取Job引用不完整", retryable=False)
 
-        session = await self.session_repo.get(job.session_id)
-        turn = await self.session_repo.get_turn(job.turn_id)
+        session = await self.db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).get(job.session_id)
+        )
+        turn = await self.db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).get_turn(job.turn_id)
+        )
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
         self._validate_job_scope(job.space_id, session, turn)
-        messages = await self.session_repo.list_messages_for_extraction(
-            session.id,
-            through_message_id=turn.completed_message_id,
-            required_message_ids=(turn.started_message_id, turn.completed_message_id),
-            limit=settings.memory_extractor_max_messages,
+        messages = await self.db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).list_messages_for_extraction(
+                session.id,
+                through_message_id=turn.completed_message_id,
+                required_message_ids=(turn.started_message_id, turn.completed_message_id),
+                limit=settings.memory_extractor_max_messages,
+            )
         )
         required_ids = {turn.started_message_id, turn.completed_message_id}
         raw_messages_by_id = {message.id: message for message in messages}
