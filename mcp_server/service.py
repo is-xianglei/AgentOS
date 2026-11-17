@@ -23,7 +23,6 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import AgentException
-from harness.app.uow_port import Outcome
 from harness.domain.mcp import (
     ApprovalMode,
     McpAuthType,
@@ -891,16 +890,16 @@ class McpServerService:
         return True
 
 
-# ---------- 事务脚本：mcp_server/actions.py 的 McpOAuthCatalog 经工作单元网关执行（§5、§12.1）----------
+# ---------- 事务脚本：mcp_server/actions.py 的 McpOAuthCatalog 经不属于任何执行的网关执行（§5、§12.1）----------
+# 写脚本直接返回值：OAuth 存储不属于任何执行，产生不了事件与唤醒提示。
 
 
 def read_oauth_client(db: Session, server_id: int) -> McpOAuthClient | None:
     return McpServerService(db).get_oauth_client(server_id)
 
 
-def write_oauth_client(db: Session, server_id: int, client: McpOAuthClient) -> Outcome[None]:
+def write_oauth_client(db: Session, server_id: int, client: McpOAuthClient) -> None:
     McpServerService(db).save_oauth_client(server_id, client)
-    return Outcome(None)
 
 
 def read_oauth_token(db: Session, server_id: int, user_id: int) -> McpOAuthToken | None:
@@ -914,27 +913,26 @@ def claim_oauth_refresh(
     stale_access_token: str,
     owner: str,
     lease_seconds: float,
-) -> Outcome[TokenRefreshClaim]:
-    claim = McpServerService(db).claim_token_refresh(
+) -> TokenRefreshClaim:
+    return McpServerService(db).claim_token_refresh(
         server_id,
         user_id,
         stale_access_token,
         owner,
         lease_seconds,
     )
-    return Outcome(claim)
 
 
 def finish_oauth_refresh(
     db: Session,
     lease: TokenRefreshLease,
     refreshed: McpOAuthToken | None,
-) -> Outcome[bool]:
-    return Outcome(McpServerService(db).finish_token_refresh(lease, refreshed))
+) -> bool:
+    return McpServerService(db).finish_token_refresh(lease, refreshed)
 
 
-def release_oauth_refresh(db: Session, lease: TokenRefreshLease) -> Outcome[bool]:
-    return Outcome(McpServerService(db).release_token_refresh(lease))
+def release_oauth_refresh(db: Session, lease: TokenRefreshLease) -> bool:
+    return McpServerService(db).release_token_refresh(lease)
 
 
 def expire_oauth_token(
@@ -942,8 +940,8 @@ def expire_oauth_token(
     server_id: int,
     user_id: int,
     access_token: str,
-) -> Outcome[bool]:
-    return Outcome(McpServerService(db).invalidate_oauth_token(server_id, user_id, access_token))
+) -> bool:
+    return McpServerService(db).invalidate_oauth_token(server_id, user_id, access_token)
 
 
 def write_tools_snapshot(
@@ -951,5 +949,5 @@ def write_tools_snapshot(
     server_id: int,
     config_rev: int,
     tools: Sequence[McpToolSummary],
-) -> Outcome[bool]:
-    return Outcome(McpServerService(db).record_tools_snapshot(server_id, config_rev, tools))
+) -> bool:
+    return McpServerService(db).record_tools_snapshot(server_id, config_rev, tools)

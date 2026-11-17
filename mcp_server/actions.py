@@ -19,7 +19,7 @@ from contextlib import AbstractAsyncContextManager
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
-from harness.app.uow_port import UnitOfWork
+from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.mcp import (
     McpProbeResult,
     McpServerConfig,
@@ -92,7 +92,7 @@ class McpOAuthCatalog:
 
     def __init__(
         self,
-        uow: UnitOfWork,
+        uow: DetachedUnitOfWork,
         *,
         refresh_timeout: float,
         lease_owner: Callable[[], str],
@@ -106,7 +106,7 @@ class McpOAuthCatalog:
         return await self._uow.read(read_oauth_client, server_id)
 
     async def save_client(self, server_id: int, client: McpOAuthClient) -> None:
-        await self._uow.write(None, write_oauth_client, server_id, client)
+        await self._uow.write(write_oauth_client, server_id, client)
 
     async def get_token(self, server_id: int, user_id: int) -> McpOAuthToken | None:
         return await self._uow.read(read_oauth_token, server_id, user_id)
@@ -132,7 +132,6 @@ class McpOAuthCatalog:
         refreshed: McpOAuthToken | None = None
         while True:
             claim = await self._uow.write(
-                None,
                 claim_oauth_refresh,
                 server_id,
                 user_id,
@@ -154,7 +153,7 @@ class McpOAuthCatalog:
             if not exchanged:
                 refreshed = await self._exchange(claim.lease, refresh)
                 exchanged = True
-            if await self._uow.write(None, finish_oauth_refresh, claim.lease, refreshed):
+            if await self._uow.write(finish_oauth_refresh, claim.lease, refreshed):
                 return refreshed
 
     async def _exchange(
@@ -180,7 +179,7 @@ class McpOAuthCatalog:
     async def _release(self, lease: TokenRefreshLease) -> None:
         """放手失败只记日志：租约到期后照样可以被接手，不能用它盖掉刷新本身的异常。"""
         try:
-            await self._uow.write(None, release_oauth_refresh, lease)
+            await self._uow.write(release_oauth_refresh, lease)
         except Exception as exc:  # noqa: BLE001  见上
             logger.warning(
                 "MCP OAuth 刷新租约放手失败，等它到期，server_id=%s，错误类型=%s",
@@ -191,7 +190,6 @@ class McpOAuthCatalog:
 
     async def invalidate_token(self, server_id: int, user_id: int, access_token: str) -> bool:
         return await self._uow.write(
-            None,
             expire_oauth_token,
             server_id,
             user_id,
@@ -204,7 +202,7 @@ class McpOAuthCatalog:
         config_rev: int,
         tools: Sequence[McpToolSummary],
     ) -> bool:
-        return await self._uow.write(None, write_tools_snapshot, server_id, config_rev, tools)
+        return await self._uow.write(write_tools_snapshot, server_id, config_rev, tools)
 
 
 class McpServerRequestRegistry:

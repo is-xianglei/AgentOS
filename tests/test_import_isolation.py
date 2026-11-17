@@ -2003,18 +2003,20 @@ def _resolve_module_function(
     return None if func is None else (owner, func)
 
 
-# 网关的两个入口与脚本所在的实参位置：write(fence, script, ...)、read(script, ...)。
-_GATEWAY_SCRIPT_ARGS = {"write": 1, "read": 0}
+# 网关入口与脚本所在的实参位置：执行网关 write(fence, script, ...)、独立网关 write(script, ...)、read(script, ...)。
+# 执行网关的第一个实参是围栏表达式，解析不到首参为同步 Session 的函数，两种 write 因此不会混淆。
+_GATEWAY_SCRIPT_ARGS = {"write": (1, 0), "read": (0,)}
 
 
 def _gateway_script_violations(
     sources: Mapping[str, _Source], orm_entities: frozenset[str]
 ) -> dict[str, list[str]]:
-    """R8：交给网关的脚本返回注解里不得出现 ORM 实体，写脚本还必须返回 ``Outcome[...]``。
+    """R8：交给网关的脚本返回注解里不得出现 ORM 实体；执行网关的写脚本必须返回 ``Outcome[...]``，
+    独立网关的写脚本不得返回 ``Outcome[...]``（它没有事件出口与调度器提示口）。
 
-    脚本按调用点识别：``x.write(fence, script, ...)`` 的第二个实参、``x.read(script, ...)`` 的第一个实参，
-    能静态解析到首参为同步 Session 的模块级函数。违规记在脚本所在的模块；解析不到的实参不计，
-    由网关在运行时检查返回值。Service 方法不在此列：同一事务内 Service 之间传 ORM 是正常的内部编排。
+    脚本按调用点识别：``x.write(fence, script, ...)`` 的第二个实参、``x.write(script, ...)`` 与
+    ``x.read(script, ...)`` 的第一个实参，能静态解析到首参为同步 Session 的模块级函数。违规记在脚本所在的模块；
+    解析不到的实参不计，由网关在运行时检查返回值。Service 方法不在此列：同一事务内 Service 之间传 ORM 是正常的内部编排。
     """
     functions = {
         module: {node.name: node for node in source.tree.body if isinstance(node, ast.FunctionDef)}
@@ -2026,18 +2028,27 @@ def _gateway_script_violations(
         for node in ast.walk(source.tree):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
                 continue
-            position = _GATEWAY_SCRIPT_ARGS.get(node.func.attr)
-            if position is None or len(node.args) <= position:
-                continue
-            script = _resolve_module_function(
-                node.args[position], module, aliases[module], functions
-            )
-            if script is None or not _takes_sync_session(script[1], aliases[script[0]]):
+            positions = _GATEWAY_SCRIPT_ARGS.get(node.func.attr, ())
+            script = None
+            for position in positions:
+                if len(node.args) <= position:
+                    continue
+                script = _resolve_module_function(
+                    node.args[position], module, aliases[module], functions
+                )
+                if script is not None and _takes_sync_session(script[1], aliases[script[0]]):
+                    break
+                script = None
+            if script is None:
                 continue
             owner, func = script
             problems = found.setdefault(owner, set())
-            if node.func.attr == "write" and not _returns_outcome(func):
-                problems.add(f"写脚本 {func.name} 未返回 Outcome")
+            if node.func.attr == "write":
+                detached = position == 0
+                if detached and _returns_outcome(func):
+                    problems.add(f"独立网关的写脚本 {func.name} 不得返回 Outcome")
+                elif not detached and not _returns_outcome(func):
+                    problems.add(f"写脚本 {func.name} 未返回 Outcome")
             if func.returns is not None:
                 leaked = _annotation_identifiers(func.returns) & orm_entities
                 if leaked:
@@ -2412,7 +2423,8 @@ def test_transaction_rule_checkers_report_violations(
 
 
 def test_gateway_script_checker() -> None:
-    """检查器自测：只查交给网关的脚本；写脚本必须返回 Outcome，任何脚本的返回注解不得含 ORM 实体。
+    """检查器自测：只查交给网关的脚本；执行网关的写脚本必须返回 Outcome，独立网关的写脚本不得返回 Outcome，
+    任何脚本的返回注解不得含 ORM 实体。
 
     Service 方法与没交给网关的函数返回实体不计；解析不到的实参、非网关的 write / read 不计。
     """
@@ -2426,14 +2438,18 @@ def test_gateway_script_checker() -> None:
         "def reader(db: Session) -> View: ...\n"
         "def leaky_reader(db: Session) -> 'SessionMessage | None': ...\n"
         "def helper(db: Session) -> SessionRecord: ...\n"
+        "def detached_ok(db: Session) -> int: ...\n"
+        "def detached_outcome(db: Session) -> Outcome[int]: ...\n"
+        "def detached_leaks(db: Session) -> SessionRecord: ...\n"
         "def not_a_script(x: int) -> SessionRecord: ...\n"
         "class SessionService:\n"
         "    def get(self) -> SessionRecord: ...\n"
     )
     actions = (
         "from demo.service import bad, good, leaks, leaky_reader, not_a_script, reader\n"
+        "from demo.service import detached_leaks, detached_ok, detached_outcome\n"
         "from demo import service\n"
-        "async def run(uow, fence, stream, payload, file):\n"
+        "async def run(uow, detached, fence, stream, payload, file):\n"
         "    await uow.write(fence, good)\n"
         "    await uow.write(fence, bad)\n"
         "    await uow.write(None, service.also_bad)\n"
@@ -2442,6 +2458,9 @@ def test_gateway_script_checker() -> None:
         "    await uow.read(leaky_reader, 1)\n"
         "    await uow.read(not_a_script)\n"
         "    await uow.read(lambda db: db.get(SessionRecord, 1))\n"
+        "    await detached.write(detached_ok, 1)\n"
+        "    await detached.write(detached_outcome)\n"
+        "    await detached.write(detached_leaks)\n"
         "    stream.write(fence, payload)\n"
         "    file.read()\n"
     )
@@ -2454,6 +2473,8 @@ def test_gateway_script_checker() -> None:
         "demo.service": [
             "写脚本 also_bad 未返回 Outcome",
             "写脚本 bad 未返回 Outcome",
+            "独立网关的写脚本 detached_outcome 不得返回 Outcome",
+            "脚本 detached_leaks -> SessionRecord",
             "脚本 leaks -> SessionRecord",
             "脚本 leaky_reader -> SessionMessage",
         ]

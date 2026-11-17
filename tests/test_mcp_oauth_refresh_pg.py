@@ -26,7 +26,7 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 import mcp_server.actions as actions_module
 from core.config import settings
 from harness.adapters.mcp.oauth import McpAuthRequired
-from harness.app.uow_port import UnitOfWork
+from harness.app.uow_port import DetachedUnitOfWork
 from harness.bootstrap import detached_unit_of_work
 from harness.domain.mcp_oauth import McpOAuthGrant, McpOAuthToken, OAuthCallback
 from mcp_server.actions import McpOAuthCatalog, McpTokenRefreshTimeout
@@ -81,13 +81,13 @@ class FakeTokenEndpoint:
 class CountingUow:
     """网关包装：按脚本名计数，用来确认另一个实例在轮询取租约，而不是卡在锁上。"""
 
-    def __init__(self, inner: UnitOfWork) -> None:
+    def __init__(self, inner: DetachedUnitOfWork) -> None:
         self._inner = inner
         self.calls: Counter[str] = Counter()
 
-    async def write(self, fence: Any, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+    async def write(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
         self.calls[script.__name__] += 1
-        return await self._inner.write(fence, script, *args, **kwargs)
+        return await self._inner.write(script, *args, **kwargs)
 
     async def read(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
         self.calls[script.__name__] += 1
@@ -338,7 +338,6 @@ async def test_rejected_refresh_soft_deletes_the_token(env) -> None:
 async def _claim_and_vanish(env: SimpleNamespace, owner: str, seconds: float) -> None:
     """另一个进程取了租约后失联：只跑取租约的脚本，永不写回。"""
     claim = await env.uow.write(
-        None,
         claim_oauth_refresh,
         env.server_id,
         env.user_id,

@@ -5,8 +5,11 @@ write：开短会话并立即检出连接 → 置脚本作用域（G1）→ run_
 任何异常都回滚（关闭会话即回滚），事件与提示一条不发；围栏失租时回滚之后通知事件总线，再重抛。
 工作单元在内部任务里执行，调用方被取消时等它结束再重抛取消，取消只落在两个工作单元之间（§5.4）。
 脚本交回的值在提交之前检查，含 ORM 实例即抛 TypeError 并回滚（R8 的运行时部分，§3.2）。
-不属于任何执行的网关（bus、hints 为 None，如进程级的 MCP OAuth 存储）没有事件出口与调度器提示口：
-脚本交回事件或唤醒提示、带围栏写入，一律在提交之前报错回滚，不静默丢弃。
+
+两种网关共用一份私有实现，公开端口分开（harness/app/uow_port.py）：
+- SqlUnitOfWork 属于一次执行：事件总线与调度器提示口必填，write 收围栏，写脚本返回 Outcome；
+- DetachedSqlUnitOfWork 不属于任何执行（调度器认领、进程级的 MCP OAuth 存储）：write 不收围栏，
+  写脚本直接返回值，产生不了事件与唤醒提示；交回 Outcome 在提交之前报错回滚。
 """
 
 import asyncio
@@ -105,58 +108,11 @@ def _count_script_rows(
         scope.rows += cursor.rowcount
 
 
-class SqlUnitOfWork:
-    """UnitOfWork 的 SQLAlchemy 实现：全仓唯一持有 AsyncSession 的地方，由组装根按执行构造。
+class _Gateway:
+    """两种网关共用的私有实现：开短会话并立即检出连接、置脚本作用域、提交或回滚、读脚本的只读事务。"""
 
-    fences 按运行种类注册所属域的围栏函数，网关因此不导入任何 feature 包；构造时即校验种类齐全。
-    bus、hints 为 None 表示网关不属于任何执行（见模块说明），不是回落到默认实现。
-    """
-
-    def __init__(
-        self,
-        sessions: SessionMaker,
-        *,
-        bus: RunBus | None,
-        hints: SchedulerHints | None,
-        fences: Mapping[RunKind, FenceCheck],
-    ) -> None:
-        missing = [kind for kind in RUN_KINDS if kind not in fences]
-        if missing:
-            raise AgentException.message(f"围栏注册表缺少运行种类：{'、'.join(missing)}")
+    def __init__(self, sessions: SessionMaker) -> None:
         self._sessions = sessions
-        self._bus = bus
-        self._hints = hints
-        self._fences = dict(fences)
-
-    async def write[**P, T](
-        self,
-        fence: RunFence | None,
-        script: Callable[Concatenate[Session, P], Outcome[T]],
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> T:
-        name = _script_name(script)
-        if fence is not None and self._bus is None:
-            # 失租要经事件总线通知执行体停写；不属于任何执行的网关没有总线，围栏无从生效。
-            raise TypeError(f"网关不属于任何执行，写脚本 {name} 不能带围栏")
-
-        def body(db: Session) -> Outcome[T]:
-            if fence is not None:
-                self._fences[fence.kind](db, fence)
-            outcome = script(db, *args, **kwargs)
-            if not isinstance(outcome, Outcome):
-                raise TypeError(
-                    f"写脚本 {name} 必须返回 Outcome，实际返回 {type(outcome).__name__}"
-                )
-            self._require_outlets(name, outcome)
-            # 返回值与事件都在会话关闭之后才被使用。
-            _reject_entities(name, "返回值", outcome.value)
-            _reject_entities(name, "事件", outcome.events)
-            db.flush()
-            return outcome
-
-        return await _finish_despite_cancel(self._write(name, body))
 
     async def read[**P, T](
         self,
@@ -178,57 +134,129 @@ class SqlUnitOfWork:
 
         return await _finish_despite_cancel(self._read(name, body))
 
-    async def _write[T](self, name: str, body: Callable[[Session], Outcome[T]]) -> T:
-        try:
-            async with self._sessions() as session:
-                await session.connection()
-                outcome = await _run_script(session, name, body)
-                await session.commit()
-        except LeaseLostError:
-            # 退出 async with 时会话已关闭、事务已回滚，此后才让事件总线停止写入。
-            if self._bus is not None:
-                self._bus.mark_lease_lost()
-            raise
-        await self._publish(name, outcome)
-        return outcome.value
-
     async def _read[T](self, name: str, body: Callable[[Session], T]) -> T:
         async with self._sessions() as session:
             await session.connection(execution_options=_READ_ONLY_OPTIONS)
             # 只读事务没有可提交的内容，关闭会话即回滚。
             return await _run_script(session, name, body)
 
-    def _require_outlets(self, name: str, outcome: Outcome[Any]) -> None:
-        """提交之前核对事件与唤醒提示有出口：没有出口就报错回滚，而不是提交后静默丢弃。"""
-        if outcome.events and self._bus is None:
-            raise TypeError(f"写脚本 {name} 交回了事件，但网关不属于任何执行，没有事件出口")
-        if outcome.wake and self._hints is None:
-            raise TypeError(f"写脚本 {name} 交回了唤醒提示，但网关没有调度器提示口")
+    async def _commit[T](self, name: str, body: Callable[[Session], T]) -> T:
+        """在一个短事务里执行 body 并提交；任何异常都随关闭会话回滚。"""
+        async with self._sessions() as session:
+            await session.connection()
+            value = await _run_script(session, name, body)
+            await session.commit()
+        return value
+
+
+class SqlUnitOfWork(_Gateway):
+    """UnitOfWork 的 SQLAlchemy 实现：属于一次执行，由组装根按执行构造。
+
+    fences 按运行种类注册所属域的围栏函数，网关因此不导入任何 feature 包；构造时即校验种类齐全。
+    bus 是本执行的事件出口（失租时据此停写），hints 是本进程调度器的提示口，两者都必填。
+    """
+
+    def __init__(
+        self,
+        sessions: SessionMaker,
+        *,
+        bus: RunBus,
+        hints: SchedulerHints,
+        fences: Mapping[RunKind, FenceCheck],
+    ) -> None:
+        missing = [kind for kind in RUN_KINDS if kind not in fences]
+        if missing:
+            raise AgentException.message(f"围栏注册表缺少运行种类：{'、'.join(missing)}")
+        super().__init__(sessions)
+        self._bus = bus
+        self._hints = hints
+        self._fences = dict(fences)
+
+    async def write[**P, T](
+        self,
+        fence: RunFence | None,
+        script: Callable[Concatenate[Session, P], Outcome[T]],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
+        name = _script_name(script)
+
+        def body(db: Session) -> Outcome[T]:
+            if fence is not None:
+                self._fences[fence.kind](db, fence)
+            outcome = script(db, *args, **kwargs)
+            if not isinstance(outcome, Outcome):
+                raise TypeError(
+                    f"写脚本 {name} 必须返回 Outcome，实际返回 {type(outcome).__name__}"
+                )
+            # 返回值与事件都在会话关闭之后才被使用。
+            _reject_entities(name, "返回值", outcome.value)
+            _reject_entities(name, "事件", outcome.events)
+            db.flush()
+            return outcome
+
+        return await _finish_despite_cancel(self._write(name, body))
+
+    async def _write[T](self, name: str, body: Callable[[Session], Outcome[T]]) -> T:
+        try:
+            outcome = await self._commit(name, body)
+        except LeaseLostError:
+            # 会话已关闭、事务已回滚，此后才让事件总线停止写入。
+            self._bus.mark_lease_lost()
+            raise
+        await self._publish(name, outcome)
+        return outcome.value
 
     async def _publish(self, name: str, outcome: Outcome[Any]) -> None:
         """提交之后按序发出事件、交出唤醒提示。
 
         数据已经提交，数据库是唯一事实来源：单条失败只记日志，不把一次成功的写变成异常，
-        免得调用方当作失败去重试非幂等的脚本。没有出口时 _require_outlets 已在提交前拒绝了非空的事件与提示。
+        免得调用方当作失败去重试非幂等的脚本。
         """
-        if self._bus is not None:
-            for bus_event in outcome.events:
-                try:
-                    await self._bus.emit(bus_event)
-                except Exception:
-                    logger.exception("提交后发出事件失败，脚本=%s", name, extra={"script": name})
-        if self._hints is not None:
-            for wake in outcome.wake:
-                try:
-                    self._hints.hint(wake)
-                except Exception:
-                    logger.exception(
-                        "提交后交出唤醒提示失败，脚本=%s，运行=%s:%s",
-                        name,
-                        wake.kind,
-                        wake.run_id,
-                        extra={"script": name},
-                    )
+        for bus_event in outcome.events:
+            try:
+                await self._bus.emit(bus_event)
+            except Exception:
+                logger.exception("提交后发出事件失败，脚本=%s", name, extra={"script": name})
+        for wake in outcome.wake:
+            try:
+                self._hints.hint(wake)
+            except Exception:
+                logger.exception(
+                    "提交后交出唤醒提示失败，脚本=%s，提示=%s",
+                    name,
+                    wake,
+                    extra={"script": name},
+                )
+
+
+class DetachedSqlUnitOfWork(_Gateway):
+    """DetachedUnitOfWork 的 SQLAlchemy 实现：不属于任何执行，没有围栏、事件出口与调度器提示口。
+
+    写脚本直接返回值；交回 Outcome 说明脚本想发事件或唤醒提示，这里没有出口，提交之前报错回滚，不静默丢弃。
+    """
+
+    async def write[**P, T](
+        self,
+        script: Callable[Concatenate[Session, P], T],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
+        name = _script_name(script)
+
+        def body(db: Session) -> T:
+            value = script(db, *args, **kwargs)
+            if isinstance(value, Outcome):
+                raise TypeError(
+                    f"写脚本 {name} 不得返回 Outcome：网关不属于任何执行，没有事件出口与调度器提示口"
+                )
+            _reject_entities(name, "返回值", value)
+            db.flush()
+            return value
+
+        return await _finish_despite_cancel(self._commit(name, body))
 
 
 async def _run_script[T](session: AsyncSession, name: str, body: Callable[[Session], T]) -> T:

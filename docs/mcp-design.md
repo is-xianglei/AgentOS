@@ -399,7 +399,7 @@ M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：
   - `McpOAuthStore`（`Protocol`）：`get_client` / `save_client` / `get_token` /
     `refresh_token_leased(server_id, user_id, stale_access_token, refresh)` / `invalidate_token(server_id, user_id, access_token) -> bool` /
     `record_tools_snapshot(server_id, config_rev, tools) -> bool`。实现是 `mcp_server/actions.py` 的
-    `McpOAuthCatalog(uow, *, refresh_timeout, lease_owner)`，经不属于任何执行的工作单元网关（组装根 `detached_unit_of_work`）
+    `McpOAuthCatalog(uow: DetachedUnitOfWork, *, refresh_timeout, lease_owner)`，经不属于任何执行的工作单元网关（组装根 `detached_unit_of_work`，脚本直接返回值）
     每次调用开独立短事务并提交；适配器只认这个协议。刷新租约见 8.2 节第 2 条。
   - `OAuthStateStore`（ABC）：`put(state, pending, *, ttl_seconds)`、`take(state)`（一次性读删）、`aclose()`。实现见 8.2 节末尾。
 - `McpServerRegistry` 新增 `require_oauth_server` / `save_oauth_token` / `revoke_oauth_token`（签名见第 7 节 M3 落地）。

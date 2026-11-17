@@ -687,33 +687,46 @@ async def test_gateway_requires_every_run_kind_fenced():
         )
 
 
-def _bump_quietly(db: Session, run_id: uuid.UUID) -> Outcome[str]:
-    """写脚本：轮次的 last_event_offset 加一，不交回事件与唤醒提示。"""
+def _bump_quietly(db: Session, run_id: uuid.UUID) -> str:
+    """独立网关的写脚本：轮次的 last_event_offset 加一，直接返回值。"""
     db.execute(
         update(SessionTurnRecord)
         .where(SessionTurnRecord.id == run_id)
         .values(last_event_offset=SessionTurnRecord.last_event_offset + 1)
     )
-    return Outcome("quiet")
+    return "quiet"
 
 
-async def test_detached_gateway_rejects_run_outputs(env):
-    """不属于任何执行的网关没有事件出口与提示口：交回事件或唤醒提示的脚本回滚，带围栏的写不执行脚本。"""
+def _bump_as_outcome(db: Session, run_id: uuid.UUID) -> Outcome[str]:
+    """误把执行网关的脚本交给独立网关：写入后交回 Outcome。"""
+    _bump_quietly(db, run_id)
+    return Outcome("loud")
+
+
+def _bump_returning_turn(db: Session, run_id: uuid.UUID) -> SessionTurnRecord:
+    _bump_quietly(db, run_id)
+    return db.get_one(SessionTurnRecord, run_id)
+
+
+async def test_detached_gateway_rejects_outcome_and_entities(env):
+    """不属于任何执行的网关：写脚本直接返回值；交回 Outcome 或 ORM 实例都在提交前报错回滚。"""
     detached = detached_unit_of_work(env.sessions)
     turn_id = env.run_ids["turn"]
     before = await _event_offset(env, "turn")
-    calls: list[str] = []
 
-    with pytest.raises(TypeError, match="事件出口"):
-        await detached.write(None, _bump_offset, "turn", turn_id, calls, events=1)
-    with pytest.raises(TypeError, match="调度器提示口"):
-        await detached.write(None, _bump_offset, "turn", turn_id, calls)
-    with pytest.raises(TypeError, match="不能带围栏"):
-        await detached.write(RunFence("turn", turn_id, OWNER), _bump_offset, "turn", turn_id, calls)
+    with pytest.raises(TypeError, match="不得返回 Outcome"):
+        await detached.write(_bump_as_outcome, turn_id)
+    with pytest.raises(TypeError, match="ORM 实例"):
+        await detached.write(_bump_returning_turn, turn_id)
     rejected = await _event_offset(env, "turn")
-    value = await detached.write(None, _bump_quietly, turn_id)
+    value = await detached.write(_bump_quietly, turn_id)
 
-    assert calls == ["turn", "turn"]
     assert rejected == before
     assert value == "quiet"
     assert await _event_offset(env, "turn") == before + 1
+    assert await detached.read(_read_offset, turn_id) == before + 1
+
+
+def _read_offset(db: Session, run_id: uuid.UUID) -> int:
+    stmt = select(SessionTurnRecord.last_event_offset).where(SessionTurnRecord.id == run_id)
+    return db.execute(stmt).scalar_one()

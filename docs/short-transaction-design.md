@@ -302,8 +302,11 @@ class UnitOfWork(Protocol):
   LeaseLostError 沿用 `core/errors.py`）；调度器提示口 `SchedulerHints.hint(wake)` 是同步方法，只置位；网关持有的事件出口
   是 `core.event_bus.RunBus`（emit 加 mark_lease_lost）。组装根的 `sql_unit_of_work(sessions, bus=, hints=)` 是唯一实例化
   SqlUnitOfWork 的地方，围栏注册表 `run_fences()` 进程级缓存，网关构造时校验运行种类齐全。
-- 不属于任何执行的进程级组件（第 4 步起：MCP OAuth 存储）用组装根的 `detached_unit_of_work(sessions)`：bus、hints 为 None，
-  脚本交回事件或唤醒提示、带围栏写入都在提交之前报错回滚，不静默丢弃。
+- 不属于任何执行的进程级组件（MCP OAuth 存储、调度器认领）用另一个端口 `DetachedUnitOfWork`（组装根 `detached_unit_of_work(sessions)`，
+  实现 `DetachedSqlUnitOfWork`）：`write(script, *args)` 不收围栏，写脚本 `def x(db: Session, *args) -> T` 直接返回值，产生不了事件与唤醒提示；
+  交回 Outcome 由 R8（独立网关的写脚本不得注解为 Outcome）与网关运行时检查（提交前报错回滚）双重拒绝。两种网关共用私有实现，
+  属于执行的 `SqlUnitOfWork` 的 bus、hints 必填：初稿（第 4 步）让 bus、hints 可空表示「不属于任何执行」，靠运行时检查拒绝围栏与事件，
+  一个本该属于执行的网关漏传 bus 只有运行到交回事件的脚本才报错，违反「不变量由结构保证」，第 5 步前拆成两个类型。
 - 设成端口是因为它是需要替身的 I/O：黄金测试用记账替身执行真实脚本（§17）。
 
 ### 5.2 一次 write
@@ -902,7 +905,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 
 | 项 | 现在 | 目标 |
 | --- | --- | --- |
-| UnitOfWork、Outcome、RunFence、RunLease、SchedulerHints；WakeHint | — | 新增，端口在 `harness/app/uow_port.py`，WakeHint 是 `core/wake.py` 的纯值；实现 `database/uow.py`，只在组装根实例化 |
+| UnitOfWork、DetachedUnitOfWork、Outcome、RunFence、RunLease、SchedulerHints；WakeHint | — | 新增，端口在 `harness/app/uow_port.py`，WakeHint 是 `core/wake.py` 的纯值；实现 `database/uow.py`（SqlUnitOfWork、DetachedSqlUnitOfWork），只在组装根实例化 |
 | SessionStore 及窄端口（`harness/app/session_port.py`） | 运行时经它读写会话，绑定 AsyncSession | 退役：运行时经网关执行 `runtime/scripts/` 的脚本，脚本直接用各域 Service；测试替身挪到网关层 |
 | LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具 |
 | MemoryProvider | 见 §12 | recall / inherited 自管；on_turn_completed 同步、在终态脚本里 |

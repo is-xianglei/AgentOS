@@ -23,7 +23,7 @@ from core.event_bus import RunBus, StreamBus
 from core.redis_client import build_redis_clients
 from core.wake import RunKind
 from database.engine import AsyncSessionLocal
-from database.uow import SessionMaker, SqlUnitOfWork
+from database.uow import DetachedSqlUnitOfWork, SessionMaker, SqlUnitOfWork
 from harness.adapters.mcp.connector import McpConnector
 from harness.adapters.mcp.http import McpHttpFactory, parse_allowed_hosts, system_resolver
 from harness.adapters.mcp.oauth import McpOAuth, OAuthClientSettings
@@ -52,7 +52,7 @@ from harness.app.ports import (
 from harness.app.session_port import SessionStore, TurnTermination
 from harness.app.tool_resolver import TurnToolResolver
 from harness.app.tool_set import ToolSet, register_platform_tools
-from harness.app.uow_port import FenceCheck, SchedulerHints, UnitOfWork
+from harness.app.uow_port import DetachedUnitOfWork, FenceCheck, SchedulerHints, UnitOfWork
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import ScopedGrant
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
@@ -92,12 +92,12 @@ def sql_unit_of_work(
     return SqlUnitOfWork(sessions, bus=bus, hints=hints, fences=run_fences())
 
 
-def detached_unit_of_work(sessions: SessionMaker) -> UnitOfWork:
+def detached_unit_of_work(sessions: SessionMaker) -> DetachedUnitOfWork:
     """不属于任何执行的网关：进程级组件（MCP OAuth 存储）执行与运行无关的短事务。
 
-    没有事件出口与调度器提示口：脚本交回事件、唤醒提示或带围栏写入都在提交前报错回滚，不静默丢弃。
+    没有围栏、事件出口与调度器提示口：写脚本直接返回值，交回 Outcome 在提交前报错回滚。
     """
-    return SqlUnitOfWork(sessions, bus=None, hints=None, fences=run_fences())
+    return DetachedSqlUnitOfWork(sessions)
 
 
 def _mcp_http() -> McpHttpFactory:
