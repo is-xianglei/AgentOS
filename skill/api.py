@@ -14,6 +14,7 @@ from skill.schemas import (
     SkillUpdateRequest,
     SkillValidateResult,
 )
+from skill import actions as skill_actions
 from skill.service import SkillService
 from user.models import UserRecord
 
@@ -51,13 +52,7 @@ async def upload_skill(
     file: SkillZipFile,
 ):
     data = _check_bundle_size(await file.read())
-    record = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).create_from_bundle(
-            workspace_id,
-            current_user.id,
-            data,
-        )
-    )
+    record = await skill_actions.create_from_zip(db, workspace_id, current_user.id, data)
     return ok(SkillResponse.model_validate(record), request)
 
 
@@ -74,8 +69,7 @@ async def validate_skill(
     file: ValidateZipFile,
 ):
     data = _check_bundle_size(await file.read())
-    result = await db.run_sync(lambda sync_db: SkillService(sync_db).validate(data))
-    return ok(result, request)
+    return ok(skill_actions.validate_zip(data), request)
 
 
 @router.post(
@@ -90,12 +84,11 @@ async def create_skill(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).create_from_fields(
-            workspace_id,
-            current_user.id,
-            **payload.model_dump(),
-        )
+    record = await skill_actions.create_from_fields(
+        db,
+        workspace_id,
+        current_user.id,
+        **payload.model_dump(),
     )
     return ok(SkillResponse.model_validate(record), request)
 
@@ -127,9 +120,7 @@ async def get_skill(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    detail = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).get_detail(workspace_id, skill_id)
-    )
+    detail = await skill_actions.get_detail(db, workspace_id, skill_id)
     return ok(detail, request)
 
 
@@ -146,13 +137,12 @@ async def update_skill(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).update_from_fields(
-            workspace_id,
-            skill_id,
-            current_user.id,
-            **payload.model_dump(),
-        )
+    record = await skill_actions.update_from_fields(
+        db,
+        workspace_id,
+        skill_id,
+        current_user.id,
+        **payload.model_dump(),
     )
     return ok(SkillResponse.model_validate(record), request)
 
@@ -171,13 +161,12 @@ async def replace_skill_bundle(
     file: SkillZipFile,
 ):
     data = _check_bundle_size(await file.read())
-    record = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).replace_bundle(
-            workspace_id,
-            skill_id,
-            current_user.id,
-            data,
-        )
+    record = await skill_actions.replace_from_zip(
+        db,
+        workspace_id,
+        skill_id,
+        current_user.id,
+        data,
     )
     return ok(SkillResponse.model_validate(record), request)
 
@@ -218,9 +207,7 @@ async def export_skill(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> Response:
-    archive = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).export_bundle(workspace_id, skill_id)
-    )
+    archive = await skill_actions.export_zip(db, workspace_id, skill_id)
     # 与 SSE 一样属于统一响应外壳的例外:二进制下载无法套 {data, error, request_id}。
     return Response(
         content=archive.data,

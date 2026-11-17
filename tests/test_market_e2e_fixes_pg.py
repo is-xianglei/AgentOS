@@ -27,11 +27,13 @@ from agent.service import AgentDefinitionService
 from api.deps import get_current_active_user, get_current_workspace_id, get_db
 from core.config import settings
 from core.errors import AgentException
+from market import actions as market_actions
 from market.repository import MarketRepository
 from market.schemas import MarketBrowseItem, MarketBrowsePage, MarketVersionResponse
 from market.service import MarketService
+from skill import actions as skill_actions
+from skill.actions import parse_skill_bundle
 from skill.models import SkillRecord
-from skill.parser import SkillBundle
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
@@ -157,7 +159,7 @@ async def _save_skill(
         workspace_id = env.publisher_ws
         user_id = env.author_id
     content = f"---\nname: {name}\ndescription: {name} 的描述\n---\n\n正文\n"
-    bundle = SkillBundle.from_content(content, {})
+    bundle = parse_skill_bundle(content, {})
     return await env.db.run_sync(
         lambda sync_db: SkillRepository(sync_db).save(
             None,
@@ -219,30 +221,28 @@ async def _submit(
 async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
     """提交并审核通过，返回条目 ID。同一个源对象再调用一次就是发布新版本。"""
     version = await _submit(env, kind, source_id)
-    await env.db.run_sync(
-        lambda sync_db: MarketService(sync_db).approve_version(
-            env.platform_admin_id,
-            version.id,
-            None,
-        )
+    await market_actions.approve_version(
+        env.db,
+        env.platform_admin_id,
+        version.id,
+        None,
     )
     return version.listing_id
 
 
 async def _publish_new_skill_version(env: SimpleNamespace, skill_id: int) -> None:
     """改掉源 Skill 的正文再发布一次，条目的当前版本号加 1。"""
-    await env.db.run_sync(
-        lambda sync_db: SkillService(sync_db).update_from_fields(
-            env.publisher_ws,
-            skill_id,
-            env.author_id,
-            name=None,
-            description="第二版描述",
-            body="第二版正文",
-            version=None,
-            compatibility=None,
-            metadata=None,
-        )
+    await skill_actions.update_from_fields(
+        env.db,
+        env.publisher_ws,
+        skill_id,
+        env.author_id,
+        name=None,
+        description="第二版描述",
+        body="第二版正文",
+        version=None,
+        compatibility=None,
+        metadata=None,
     )
     await _publish(env, "skill", skill_id)
 
@@ -258,9 +258,7 @@ async def _install(
     if workspace_id is None:
         workspace_id = env.installer_ws
         user_id = env.installer_id
-    return await env.db.run_sync(
-        lambda sync_db: MarketService(sync_db).install_listing(workspace_id, user_id, listing_id)
-    )
+    return await market_actions.install_listing(env.db, workspace_id, user_id, listing_id)
 
 
 async def _expect_error(
@@ -519,21 +517,19 @@ async def test_installed_workspace_sees_non_listed_detail_but_cannot_install(
     market = installed_market
     service = RunSyncProxy(pg.db, MarketService)
 
-    delisted = await pg.db.run_sync(
-        lambda sync_db: MarketService(sync_db).get_listing_detail(
-            pg.installer_ws,
-            pg.installer_id,
-            market.delisted,
-            is_platform_admin=False,
-        )
+    delisted = await market_actions.get_listing_detail(
+        pg.db,
+        pg.installer_ws,
+        pg.installer_id,
+        market.delisted,
+        is_platform_admin=False,
     )
-    removed = await pg.db.run_sync(
-        lambda sync_db: MarketService(sync_db).get_listing_detail(
-            pg.installer_ws,
-            pg.member_id,
-            market.removed,
-            is_platform_admin=False,
-        )
+    removed = await market_actions.get_listing_detail(
+        pg.db,
+        pg.installer_ws,
+        pg.member_id,
+        market.removed,
+        is_platform_admin=False,
     )
 
     assert (delisted.status, delisted.listing.status) == ("delisted", "delisted")
@@ -550,13 +546,15 @@ async def test_installed_workspace_sees_non_listed_detail_but_cannot_install(
     # 与条目无关的工作区看不到；装出来的 Skill 已删除的工作区不算有效安装，也看不到。
     outsider = await _expect_error(
         pg,
-        lambda: service.get_listing_detail(
+        lambda: market_actions.get_listing_detail(
+            pg.db,
             pg.other_ws, pg.outsider_id, market.delisted, is_platform_admin=False
         ),
     )
     target_deleted = await _expect_error(
         pg,
-        lambda: service.get_listing_detail(
+        lambda: market_actions.get_listing_detail(
+            pg.db,
             pg.second_ws, pg.second_installer_id, market.hidden, is_platform_admin=False
         ),
     )
@@ -565,16 +563,28 @@ async def test_installed_workspace_sees_non_listed_detail_but_cannot_install(
 
     # 能看到详情，但安装和升级照旧被拒。
     install_delisted = await _expect_error(
-        pg, lambda: service.install_listing(pg.installer_ws, pg.installer_id, market.delisted)
+        pg,
+        lambda: market_actions.install_listing(
+            pg.db, pg.installer_ws, pg.installer_id, market.delisted
+        ),
     )
     upgrade_delisted = await _expect_error(
-        pg, lambda: service.upgrade_listing(pg.installer_ws, pg.installer_id, market.delisted)
+        pg,
+        lambda: market_actions.upgrade_listing(
+            pg.db, pg.installer_ws, pg.installer_id, market.delisted
+        ),
     )
     install_removed = await _expect_error(
-        pg, lambda: service.install_listing(pg.installer_ws, pg.installer_id, market.removed)
+        pg,
+        lambda: market_actions.install_listing(
+            pg.db, pg.installer_ws, pg.installer_id, market.removed
+        ),
     )
     upgrade_removed = await _expect_error(
-        pg, lambda: service.upgrade_listing(pg.installer_ws, pg.installer_id, market.removed)
+        pg,
+        lambda: market_actions.upgrade_listing(
+            pg.db, pg.installer_ws, pg.installer_id, market.removed
+        ),
     )
     for error in (install_delisted, upgrade_delisted, install_removed, upgrade_removed):
         assert error.status_code == 409
@@ -637,13 +647,12 @@ async def test_install_count_drops_when_target_or_workspace_deleted(pg) -> None:
         counts: dict[int, int] = {}
         for item in page.items:
             counts[item.id] = item.install_count
-            detail = await pg.db.run_sync(
-                lambda sync_db: MarketService(sync_db).get_listing_detail(
-                    pg.other_ws,
-                    pg.outsider_id,
-                    item.id,
-                    is_platform_admin=False,
-                )
+            detail = await market_actions.get_listing_detail(
+                pg.db,
+                pg.other_ws,
+                pg.outsider_id,
+                item.id,
+                is_platform_admin=False,
             )
             assert detail.listing.install_count == item.install_count
         return counts

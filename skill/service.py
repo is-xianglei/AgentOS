@@ -6,21 +6,18 @@ from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from skill.models import SkillRecord
-from skill.parser import (
+from skill.bundle import (
     ENCODING_UTF8,
     SKILL_MD,
     SkillBundle,
-    build_skill_md,
-    build_skill_zip,
+    SkillMdParses,
     compute_skill_hash,
     decode_file,
     guess_mime,
     normalize_relative_path,
-    parse_skill_md,
-    parse_skill_zip,
 )
 from skill.repository import SkillRepository
-from skill.schemas import SkillDetailResponse, SkillResourceItem, SkillValidateResult
+from skill.schemas import SkillDetailResponse, SkillResourceItem
 from workspace.service import WorkspaceService
 
 _WRITE_ROLES = {"owner", "admin"}
@@ -37,19 +34,19 @@ class SkillResource:
 
 
 @dataclass(frozen=True)
-class SkillArchive:
-    """导出结果:name 用作下载文件名,data 为 zip 字节。"""
-
-    name: str
-    data: bytes
-
-
-@dataclass(frozen=True)
-class SkillScriptSource:
-    """执行脚本要物化的 bundle：名称、SKILL.md 原文与附属文件（编码后的存储形状）。"""
+class SkillSource:
+    """skill 的原文：名称、SKILL.md 原文与附属文件（编码后的存储形状），供动作层解析、导出与物化脚本。"""
 
     name: str
     content: str
+    extra_files: dict[str, dict[str, str]]
+
+
+@dataclass(frozen=True)
+class SkillFieldsDraft:
+    """JSON 更新合并出的 frontmatter 与沿用的附属文件，动作层据此拼 SKILL.md 并回解校验。"""
+
+    frontmatter: dict[str, Any]
     extra_files: dict[str, dict[str, str]]
 
 
@@ -72,42 +69,52 @@ class SkillInstallDecision:
 
 
 class SkillService:
-    """skill 上传 / JSON 写入 / 启停 / 读取 / 导出的业务编排层；脚本执行在动作层 skill/actions.py。"""
+    """skill 写入 / 启停 / 读取 / 快照安装的同步数据层。
+
+    SKILL.md 的 YAML 解析、zip 读写与脚本执行在动作层 skill/actions.py：上传与 JSON 写入收动作层解析好的
+    SkillBundle，需要解析库里原文的（详情正文、按快照安装）收动作层算好的 SkillMdParses。
+    """
 
     def __init__(self, db: Session) -> None:
         self.db = db
         self.repo = SkillRepository(db)
 
-    def create_from_bundle(
+    def require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+        """写操作仅限工作区 owner 和 admin；上传在解析 zip 之前先过这一关。"""
+        WorkspaceService(self.db).require_workspace_role(
+            workspace_id,
+            actor_user_id,
+            _WRITE_ROLES,
+        )
+
+    def require_writable_skill(
         self,
         workspace_id: int,
+        skill_id: int,
         actor_user_id: int,
-        file_bytes: bytes,
     ) -> SkillRecord:
-        """上传 zip 新建 skill;同名有效记录返回 409,同名软删记录原地复活。"""
-        self._require_write_access(workspace_id, actor_user_id)
-        return self._create(workspace_id, actor_user_id, parse_skill_zip(file_bytes))
+        """zip 覆盖的前置校验：写权限，再确认 skill 存在；通过后动作层才解析 zip。"""
+        self.require_write_access(workspace_id, actor_user_id)
+        return self._require_skill(workspace_id, skill_id)
 
-    def create_from_fields(
+    def prepare_fields_create(
         self,
         workspace_id: int,
         actor_user_id: int,
         *,
         name: str,
         description: str,
-        body: str,
         version: str | None,
         compatibility: str | None,
         metadata: dict[str, Any] | None,
-    ) -> SkillRecord:
-        """JSON 新建:服务端拼 SKILL.md;同名冲突规则与 zip 上传一致。"""
-        self._require_write_access(workspace_id, actor_user_id)
+    ) -> dict[str, Any]:
+        """JSON 新建的前置：校验写权限，给出要拼进 SKILL.md 的 frontmatter（可选字段为 None 时不出现）。"""
+        self.require_write_access(workspace_id, actor_user_id)
         frontmatter: dict[str, Any] = {"name": name, "description": description}
         _merge_optional_fields(frontmatter, version, compatibility, metadata)
-        bundle = SkillBundle.from_content(build_skill_md(frontmatter, body))
-        return self._create(workspace_id, actor_user_id, bundle)
+        return frontmatter
 
-    def update_from_fields(
+    def prepare_fields_update(
         self,
         workspace_id: int,
         skill_id: int,
@@ -115,13 +122,12 @@ class SkillService:
         *,
         name: str | None,
         description: str,
-        body: str,
         version: str | None,
         compatibility: str | None,
         metadata: dict[str, Any] | None,
-    ) -> SkillRecord:
-        """JSON 更新:name 不可改;可选字段为 None 时保留原值,非托管 frontmatter 键与附属文件保留。"""
-        self._require_write_access(workspace_id, actor_user_id)
+    ) -> SkillFieldsDraft:
+        """JSON 更新的前置：name 不可改；可选字段为 None 时保留原值，非托管 frontmatter 键与附属文件保留。"""
+        self.require_write_access(workspace_id, actor_user_id)
         record = self._require_skill(workspace_id, skill_id)
         if name is not None and name != record.name:
             raise AgentException.message(
@@ -132,20 +138,27 @@ class SkillService:
         frontmatter = dict(record.frontmatter)
         frontmatter.update(name=record.name, description=description)
         _merge_optional_fields(frontmatter, version, compatibility, metadata)
-        bundle = SkillBundle.from_content(build_skill_md(frontmatter, body), record.extra_files)
-        return self._update(workspace_id, actor_user_id, record, bundle)
+        return SkillFieldsDraft(frontmatter=frontmatter, extra_files=dict(record.extra_files))
 
-    def replace_bundle(
+    def create_bundle(
+        self,
+        workspace_id: int,
+        actor_user_id: int,
+        bundle: SkillBundle,
+    ) -> SkillRecord:
+        """用动作层解析好的 bundle 新建 skill（zip 上传与 JSON 新建）；同名有效记录返回 409，同名软删记录原地复活。"""
+        self.require_write_access(workspace_id, actor_user_id)
+        return self._create(workspace_id, actor_user_id, bundle)
+
+    def update_bundle(
         self,
         workspace_id: int,
         skill_id: int,
         actor_user_id: int,
-        file_bytes: bytes,
+        bundle: SkillBundle,
     ) -> SkillRecord:
-        """用 zip 覆盖指定 skill;SKILL.md 的 name 必须与记录一致,内容哈希不变时直接返回。"""
-        self._require_write_access(workspace_id, actor_user_id)
-        record = self._require_skill(workspace_id, skill_id)
-        bundle = parse_skill_zip(file_bytes)
+        """用动作层解析好的 bundle 覆盖指定 skill（zip 覆盖与 JSON 更新）；name 必须与记录一致，内容哈希不变时直接返回。"""
+        record = self.require_writable_skill(workspace_id, skill_id, actor_user_id)
         if bundle.name != record.name:
             raise AgentException.message(
                 f"bundle 的 name 与目标 skill 不一致: 目标为 {record.name},bundle 为 {bundle.name}",
@@ -204,14 +217,6 @@ class SkillService:
             actor_user_id=actor_user_id,
         )
 
-    def validate(self, file_bytes: bytes) -> SkillValidateResult:
-        """上传预检,不落库。"""
-        try:
-            bundle = parse_skill_zip(file_bytes)
-        except AgentException as exc:
-            return SkillValidateResult(ok=False, errors=[exc.message])
-        return SkillValidateResult(ok=True, name=bundle.name, description=bundle.description)
-
     def set_enabled(
         self,
         workspace_id: int,
@@ -220,7 +225,7 @@ class SkillService:
         enabled: bool,
     ) -> SkillRecord:
         """启用或禁用;agent 绑定保留,禁用期间由运行时过滤,重新启用后原绑定直接生效。"""
-        self._require_write_access(workspace_id, actor_user_id)
+        self.require_write_access(workspace_id, actor_user_id)
         record = self._require_skill(workspace_id, skill_id)
         if record.is_enabled == enabled:
             return record
@@ -241,8 +246,25 @@ class SkillService:
         """列表接口:全部未软删 skill(含禁用),按创建时间倒序。"""
         return self.repo.list_all(workspace_id)
 
-    def get_detail(self, workspace_id: int, skill_id: int) -> SkillDetailResponse:
-        """详情:元数据 + frontmatter + 附属文件清单 + 正文;禁用的 skill 同样可查看。"""
+    def get_source(self, workspace_id: int, skill_id: int) -> SkillSource:
+        """取 skill 原文供动作层解析与导出；禁用的 skill 同样可取。"""
+        record = self._require_skill(workspace_id, skill_id)
+        return SkillSource(
+            name=record.name,
+            content=record.content,
+            extra_files=dict(record.extra_files),
+        )
+
+    def get_detail(
+        self,
+        workspace_id: int,
+        skill_id: int,
+        parses: SkillMdParses,
+    ) -> SkillDetailResponse:
+        """详情:元数据 + frontmatter + 附属文件清单 + 正文;禁用的 skill 同样可查看。
+
+        正文取自动作层对 SKILL.md 原文的解析结果 parses。
+        """
         record = self._require_skill(workspace_id, skill_id)
         return SkillDetailResponse(
             id=record.id,
@@ -256,19 +278,12 @@ class SkillService:
             updated_at=record.updated_at,
             frontmatter=record.frontmatter or {},
             resources=_resource_items(record.extra_files),
-            body=parse_skill_md(record.content).body,
+            body=parses.parse(record.content).body,
         )
 
-    def export_bundle(self, workspace_id: int, skill_id: int) -> SkillArchive:
-        """导出 zip,结构与上传一致,可直接用于 zip 覆盖或删除后重新上传。"""
-        record = self._require_skill(workspace_id, skill_id)
-        bundle = SkillBundle.from_content(record.content, record.extra_files)
-        return SkillArchive(name=record.name, data=build_skill_zip(bundle))
-
-    def load_body(self, workspace_id: int, name: str) -> str:
-        """取 SKILL.md 正文,剥离 frontmatter(避免把 YAML 头喂给模型)。"""
-        record = self._require_enabled_skill(workspace_id, name)
-        return parse_skill_md(record.content).body
+    def get_enabled_content(self, workspace_id: int, name: str) -> str:
+        """取已启用 skill 的 SKILL.md 原文；正文由动作层解析剥离 frontmatter。"""
+        return self._require_enabled_skill(workspace_id, name).content
 
     def list_resources(self, workspace_id: int, name: str) -> list[SkillResourceItem]:
         """运行时列出已启用 skill 的附属文件清单，不含 SKILL.md 本身。"""
@@ -317,12 +332,12 @@ class SkillService:
         workspace_id: int,
         name: str,
         relative_path: str,
-    ) -> SkillScriptSource:
+    ) -> SkillSource:
         """执行脚本前读出已启用 skill 的内容；relative_path 已由动作层规范化并校验过扩展名。"""
         record = self._require_enabled_skill(workspace_id, name)
         if relative_path not in record.extra_files:
             raise AgentException.message(f"脚本不存在: {name}/{relative_path}", status_code=404)
-        return SkillScriptSource(
+        return SkillSource(
             name=record.name,
             content=record.content,
             extra_files=dict(record.extra_files),
@@ -367,9 +382,13 @@ class SkillService:
         self,
         workspace_id: int,
         snapshot: dict[str, Any],
+        parses: SkillMdParses,
     ) -> SkillInstallDecision:
-        """判定按快照安装时会怎么处理；只读，不写库也不加锁，安装预览只调这个方法。"""
-        bundle = _bundle_from_snapshot(snapshot)
+        """判定按快照安装时会怎么处理；只读，不写库也不加锁，安装预览只调这个方法。
+
+        parses 是动作层对快照 SKILL.md 原文的解析结果，下同。
+        """
+        bundle = _bundle_from_snapshot(snapshot, parses)
         existing = self.repo.get_by_name_including_deleted(workspace_id, bundle.name)
         return _decide_install(bundle, existing)
 
@@ -378,14 +397,15 @@ class SkillService:
         workspace_id: int,
         actor_user_id: int,
         snapshot: dict[str, Any],
+        parses: SkillMdParses,
     ) -> SkillInstallDecision:
         """按快照安装 Skill：新建或恢复时写库，复用时不写库，冲突时报 409。
 
         判定与预览用同一个 _decide_install，区别只是这里先加行锁再判定，
         防止判定之后、写库之前同名记录被并发请求改掉。
         """
-        self._require_write_access(workspace_id, actor_user_id)
-        bundle = _bundle_from_snapshot(snapshot)
+        self.require_write_access(workspace_id, actor_user_id)
+        bundle = _bundle_from_snapshot(snapshot, parses)
         existing = self.repo.lock_by_name(workspace_id, bundle.name)
         decision = _decide_install(bundle, existing)
         if decision.action == "conflict":
@@ -407,11 +427,12 @@ class SkillService:
         skill_id: int,
         actor_user_id: int,
         snapshot: dict[str, Any],
+        parses: SkillMdParses,
     ) -> SkillRecord:
         """用快照覆盖指定 Skill；名称必须与记录一致，内容哈希不变时不写库。"""
-        self._require_write_access(workspace_id, actor_user_id)
+        self.require_write_access(workspace_id, actor_user_id)
         record = self._require_skill(workspace_id, skill_id)
-        bundle = _bundle_from_snapshot(snapshot)
+        bundle = _bundle_from_snapshot(snapshot, parses)
         if bundle.name != record.name:
             raise AgentException.message(
                 f"快照的 name 与目标 skill 不一致: 目标为 {record.name},快照为 {bundle.name}",
@@ -443,7 +464,7 @@ class SkillService:
         actor_user_id: int,
     ) -> bool:
         """软删除并清理市场安装关联和 agent 绑定;记录不存在或属于别的工作区时返回 False。"""
-        self._require_write_access(workspace_id, actor_user_id)
+        self.require_write_access(workspace_id, actor_user_id)
         record = self.repo.get_by_id(workspace_id, skill_id)
         if record is None:
             return False
@@ -492,14 +513,6 @@ class SkillService:
             raise AgentException.message(f"skill 不存在或已禁用: {name}", status_code=404)
         return record
 
-    def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        """写操作仅限工作区 owner 和 admin。"""
-        WorkspaceService(self.db).require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            _WRITE_ROLES,
-        )
-
 
 def _merge_optional_fields(
     frontmatter: dict[str, Any],
@@ -522,9 +535,9 @@ def _name_conflict(name: str) -> AgentException:
     )
 
 
-def _bundle_from_snapshot(snapshot: dict[str, Any]) -> SkillBundle:
+def _bundle_from_snapshot(snapshot: dict[str, Any], parses: SkillMdParses) -> SkillBundle:
     """把 Skill 快照还原成 SkillBundle：走与上传相同的 SKILL.md 校验，并核对名称和哈希。"""
-    bundle = SkillBundle.from_content(snapshot["content"], snapshot["extra_files"])
+    bundle = SkillBundle.from_content(snapshot["content"], snapshot["extra_files"], parses)
     if bundle.name != snapshot["name"] or bundle.skill_hash != snapshot["skill_hash"]:
         raise AgentException.message(
             f"Skill 快照的名称或哈希与内容不一致: {snapshot['name']}",

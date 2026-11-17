@@ -21,8 +21,10 @@ from sqlalchemy.pool import NullPool
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
 from core.errors import AgentException
+from skill import actions as skill_actions
+from skill.actions import parse_skill_bundle
+from skill.bundle import SkillBundle, encode_file
 from skill.models import SkillRecord
-from skill.parser import SkillBundle, encode_file
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
@@ -87,7 +89,7 @@ async def _save(
 
 def _bundle(name: str = "demo", extra_files: dict | None = None) -> SkillBundle:
     content = f"---\nname: {name}\ndescription: 中文描述\nversion: 1.0.0\n---\n\n正文\n"
-    return SkillBundle.from_content(content, extra_files or {})
+    return parse_skill_bundle(content, extra_files or {})
 
 
 async def _add_owner(session: AsyncSession, workspace_id: int, user_id: int) -> None:
@@ -210,9 +212,7 @@ async def test_disabled_skill_is_filtered_from_runtime_paths(pg):
         ("disabled-one", False),
     }
     with pytest.raises(AgentException) as exc_info:
-        await session.run_sync(
-            lambda sync_db: SkillService(sync_db).load_body(workspace_id, "disabled-one")
-        )
+        await skill_actions.load_body(session, workspace_id, "disabled-one")
     assert exc_info.value.status_code == 404
 
 
@@ -228,17 +228,16 @@ async def test_concurrent_same_name_create_maps_unique_violation_to_409(pg, monk
     # 唯一约束失败会让事务进入 aborted 状态,包在 SAVEPOINT 内以便外层事务继续断言。
     nested = await session.begin_nested()
     with pytest.raises(AgentException) as exc_info:
-        await session.run_sync(
-            lambda sync_db: SkillService(sync_db).create_from_fields(
-                workspace_id,
-                user_id,
-                name="demo",
-                description="d",
-                body="正文",
-                version=None,
-                compatibility=None,
-                metadata=None,
-            )
+        await skill_actions.create_from_fields(
+            session,
+            workspace_id,
+            user_id,
+            name="demo",
+            description="d",
+            body="正文",
+            version=None,
+            compatibility=None,
+            metadata=None,
         )
     await nested.rollback()
 

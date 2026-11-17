@@ -26,8 +26,8 @@ from market.actions import load_presets, sync_official_presets
 from market.presets import REMOVED_REASON, PresetSyncOutcome
 from market.repository import MarketRepository
 from market.service import compute_snapshot_hash
-from skill.parser import SkillBundle, build_skill_zip
-from skill.service import SkillService
+from skill import actions as skill_actions
+from skill.actions import build_skill_zip, parse_skill_bundle
 from tools.repository import ToolCatalogRepository
 from tools.service import ToolCatalogService
 from user.models import UserRecord
@@ -287,13 +287,12 @@ async def test_agent_preset_snapshot_matches_community_snapshot(pg, tmp_path: Pa
 
     # 在工作区里用社区方式建一份同样内容的 Skill 和 Agent。
     skill_snapshot = presets[("skill", skill_name)].snapshot["skill"]
-    bundle = SkillBundle.from_content(skill_snapshot["content"], skill_snapshot["extra_files"])
-    skill = await pg.db.run_sync(
-        lambda sync_db: SkillService(sync_db).create_from_bundle(
-            pg.workspace_id,
-            pg.user_id,
-            build_skill_zip(bundle),
-        )
+    bundle = parse_skill_bundle(skill_snapshot["content"], skill_snapshot["extra_files"])
+    skill = await skill_actions.create_from_zip(
+        pg.db,
+        pg.workspace_id,
+        pg.user_id,
+        build_skill_zip(bundle),
     )
     agent_snapshot = preset_snapshot["agent"]
     agent = await pg.db.run_sync(

@@ -19,9 +19,11 @@ from agent.models import AgentRecord
 from agent.repository import AgentRepository
 from agent.service import AgentDefinitionService
 from core.config import settings
+from market import actions as market_actions
 from market.service import MarketService
+from skill import actions as skill_actions
+from skill.actions import parse_skill_bundle
 from skill.models import SkillRecord
-from skill.parser import SkillBundle
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
@@ -92,7 +94,7 @@ async def _save_skill(
 ) -> SkillRecord:
     """直接落一个 Skill；默认在发布工作区，同名同正文的两份内容哈希相同。"""
     content = f"---\nname: {name}\ndescription: {name} 的描述\n---\n\n{body}\n"
-    bundle = SkillBundle.from_content(content, {})
+    bundle = parse_skill_bundle(content, {})
     return await env.db.run_sync(
         lambda sync_db: SkillRepository(sync_db).save(
             None,
@@ -142,36 +144,32 @@ async def _publish(env: SimpleNamespace, agent_id: int) -> int:
             release_note=None,
         )
     )
-    await env.db.run_sync(
-        lambda sync_db: MarketService(sync_db).approve_version(env.admin_id, version.id, None)
-    )
+    await market_actions.approve_version(env.db, env.admin_id, version.id, None)
     return version.listing_id
 
 
 async def _edit_skill(env: SimpleNamespace, skill_id: int, body: str) -> None:
-    await env.db.run_sync(
-        lambda sync_db: SkillService(sync_db).update_from_fields(
-            env.publisher_ws,
-            skill_id,
-            env.author_id,
-            name=None,
-            description="新描述",
-            body=body,
-            version=None,
-            compatibility=None,
-            metadata=None,
-        )
+    await skill_actions.update_from_fields(
+        env.db,
+        env.publisher_ws,
+        skill_id,
+        env.author_id,
+        name=None,
+        description="新描述",
+        body=body,
+        version=None,
+        compatibility=None,
+        metadata=None,
     )
 
 
 async def _preview(env: SimpleNamespace, listing_id: int):
-    detail = await env.db.run_sync(
-        lambda sync_db: MarketService(sync_db).get_listing_detail(
-            env.installer_ws,
-            env.installer_id,
-            listing_id,
-            is_platform_admin=False,
-        )
+    detail = await market_actions.get_listing_detail(
+        env.db,
+        env.installer_ws,
+        env.installer_id,
+        listing_id,
+        is_platform_admin=False,
     )
     assert detail.install_preview is not None
     return detail.install_preview
@@ -206,12 +204,11 @@ async def test_reinstall_keeps_reused_managed_skill_and_upgrade_overwrites(pg) -
     own_local = await _save_skill(pg, local, workspace_id=pg.installer_ws)
     service = RunSyncProxy(pg.db, MarketService)
 
-    first = await pg.db.run_sync(
-        lambda sync_db: MarketService(sync_db).install_listing(
-            pg.installer_ws,
-            pg.installer_id,
-            listing_id,
-        )
+    first = await market_actions.install_listing(
+        pg.db,
+        pg.installer_ws,
+        pg.installer_id,
+        listing_id,
     )
 
     assert _outcomes(first.report) == {managed: "create", local: "reuse"}
@@ -230,12 +227,11 @@ async def test_reinstall_keeps_reused_managed_skill_and_upgrade_overwrites(pg) -
     assert (preview.mode, preview.can_proceed) == ("install", True)
     assert _outcomes(preview.report) == {managed: "reuse", local: "reuse"}
 
-    second = await pg.db.run_sync(
-        lambda sync_db: MarketService(sync_db).install_listing(
-            pg.installer_ws,
-            pg.installer_id,
-            listing_id,
-        )
+    second = await market_actions.install_listing(
+        pg.db,
+        pg.installer_ws,
+        pg.installer_id,
+        listing_id,
     )
 
     # 复用原来那条安装记录；原来托管的 Skill 被原样复用，仍算托管，本地原有的 local 仍不算。
@@ -251,12 +247,11 @@ async def test_reinstall_keeps_reused_managed_skill_and_upgrade_overwrites(pg) -
     assert (preview.mode, preview.can_proceed) == ("upgrade", True)
     assert _outcomes(preview.report) == {managed: "overwrite", local: "reuse"}
 
-    result = await pg.db.run_sync(
-        lambda sync_db: MarketService(sync_db).upgrade_listing(
-            pg.installer_ws,
-            pg.installer_id,
-            listing_id,
-        )
+    result = await market_actions.upgrade_listing(
+        pg.db,
+        pg.installer_ws,
+        pg.installer_id,
+        listing_id,
     )
 
     assert _outcomes(result.report) == _outcomes(preview.report)
@@ -284,12 +279,11 @@ async def test_upgrade_report_lists_every_skill_that_gets_unbound(pg) -> None:
     local_reused = await _save_skill(pg, reused, workspace_id=pg.installer_ws)
     local_shared = await _save_skill(pg, shared, workspace_id=pg.installer_ws)
     service = RunSyncProxy(pg.db, MarketService)
-    installed = await pg.db.run_sync(
-        lambda sync_db: MarketService(sync_db).install_listing(
-            pg.installer_ws,
-            pg.installer_id,
-            listing_id,
-        )
+    installed = await market_actions.install_listing(
+        pg.db,
+        pg.installer_ws,
+        pg.installer_id,
+        listing_id,
     )
     installed_ids = _skill_ids(installed.report)
     target_id = installed.install.target_agent_id
@@ -328,12 +322,11 @@ async def test_upgrade_report_lists_every_skill_that_gets_unbound(pg) -> None:
     assert preview.can_proceed is True
     assert _outcomes(preview.report) == expected
 
-    result = await pg.db.run_sync(
-        lambda sync_db: MarketService(sync_db).upgrade_listing(
-            pg.installer_ws,
-            pg.installer_id,
-            listing_id,
-        )
+    result = await market_actions.upgrade_listing(
+        pg.db,
+        pg.installer_ws,
+        pg.installer_id,
+        listing_id,
     )
 
     # 预览看到的就是实际发生的；报告里的解绑项与升级后的实际绑定一致。

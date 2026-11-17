@@ -28,7 +28,9 @@ from market.service import (
     dump_snapshot,
     is_credential_file,
     snapshot_display_fields,
+    snapshot_skill_texts,
 )
+from skill.actions import parse_skill_mds
 
 
 def _skill(name: str, extra_paths: tuple[str, ...] = ()) -> dict:
@@ -247,8 +249,11 @@ def test_display_fields_from_agent_and_skill_snapshots() -> None:
         "skills": [],
     }
 
-    assert snapshot_display_fields("agent", agent_snapshot) == ("分析师", "做分析")
-    assert snapshot_display_fields("skill", {"skill": _skill("alpha")}) == (
+    skill_snapshot = {"skill": _skill("alpha")}
+    parses = parse_skill_mds(snapshot_skill_texts(skill_snapshot))
+
+    assert snapshot_display_fields("agent", agent_snapshot, parses) == ("分析师", "做分析")
+    assert snapshot_display_fields("skill", skill_snapshot, parses) == (
         "alpha",
         "alpha 的描述",
     )

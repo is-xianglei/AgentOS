@@ -21,8 +21,9 @@ from agent.models import AgentRecord
 from agent.service import AgentDefinitionService
 from core.config import settings
 from core.errors import AgentException
+from skill.actions import parse_skill_bundle, parse_skill_mds
+from skill.bundle import SkillBundle, SkillMdParses, encode_file
 from skill.models import SkillRecord
-from skill.parser import SkillBundle, encode_file
 from skill.repository import SkillRepository
 from skill.service import SkillInstallDecision, SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
@@ -111,7 +112,7 @@ async def pg():
 def _bundle(name: str, body: str = "正文") -> SkillBundle:
     content = f"---\nname: {name}\ndescription: {name} 的描述\n---\n\n{body}\n"
     extra_files = {"scripts/run.py": encode_file(b"print('hi')\n")}
-    return SkillBundle.from_content(content, extra_files)
+    return parse_skill_bundle(content, extra_files)
 
 
 def _snapshot(bundle: SkillBundle) -> dict[str, Any]:
@@ -121,6 +122,11 @@ def _snapshot(bundle: SkillBundle) -> dict[str, Any]:
         "extra_files": bundle.extra_files,
         "skill_hash": bundle.skill_hash,
     }
+
+
+def _parses(snapshot: dict[str, Any]) -> SkillMdParses:
+    """动作层对快照 SKILL.md 原文的解析结果，按快照安装的数据层方法要用。"""
+    return parse_skill_mds([snapshot["content"]])
 
 
 async def _save_skill(
@@ -339,24 +345,28 @@ async def test_preview_install_covers_create_restore_reuse_conflict(pg) -> None:
         lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
             pg.workspace_id,
             _snapshot(_bundle("brand-new")),
+            _parses(_snapshot(_bundle("brand-new"))),
         )
     )
     restore = await pg.db.run_sync(
         lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
             pg.workspace_id,
             _snapshot(_bundle("restored")),
+            _parses(_snapshot(_bundle("restored"))),
         )
     )
     reuse = await pg.db.run_sync(
         lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
             pg.workspace_id,
             _snapshot(_bundle("reused")),
+            _parses(_snapshot(_bundle("reused"))),
         )
     )
     conflict = await pg.db.run_sync(
         lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
             pg.workspace_id,
             _snapshot(_bundle("conflicted")),
+            _parses(_snapshot(_bundle("conflicted"))),
         )
     )
 
@@ -388,6 +398,7 @@ async def test_install_from_snapshot_creates_restores_and_reuses(pg, monkeypatch
             pg.workspace_id,
             pg.owner_id,
             _snapshot(_bundle("brand-new")),
+            _parses(_snapshot(_bundle("brand-new"))),
         )
     )
     restore = await pg.db.run_sync(
@@ -395,6 +406,7 @@ async def test_install_from_snapshot_creates_restores_and_reuses(pg, monkeypatch
             pg.workspace_id,
             pg.owner_id,
             _snapshot(_bundle("restored")),
+            _parses(_snapshot(_bundle("restored"))),
         )
     )
     reuse = await pg.db.run_sync(
@@ -402,6 +414,7 @@ async def test_install_from_snapshot_creates_restores_and_reuses(pg, monkeypatch
             pg.workspace_id,
             pg.owner_id,
             _snapshot(_bundle("reused")),
+            _parses(_snapshot(_bundle("reused"))),
         )
     )
 
@@ -432,6 +445,7 @@ async def test_install_from_snapshot_rejects_conflict_without_writing(pg, monkey
                 pg.workspace_id,
                 pg.owner_id,
                 _snapshot(_bundle("conflicted")),
+                _parses(_snapshot(_bundle("conflicted"))),
             )
         )
 
@@ -451,6 +465,7 @@ async def test_install_from_snapshot_requires_write_access(pg) -> None:
                 pg.workspace_id,
                 pg.member_id,
                 _snapshot(_bundle("brand-new")),
+                _parses(_snapshot(_bundle("brand-new"))),
             )
         )
 
@@ -466,6 +481,7 @@ async def test_snapshot_with_mismatched_hash_is_rejected(pg) -> None:
             lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
                 pg.workspace_id,
                 snapshot,
+                _parses(snapshot),
             )
         )
 
@@ -483,6 +499,7 @@ async def test_overwrite_from_snapshot_replaces_content_and_is_idempotent(pg, mo
             record.id,
             pg.owner_id,
             _snapshot(new_bundle),
+            _parses(_snapshot(new_bundle)),
         )
     )
     saved_names = _count_skill_saves(monkeypatch)
@@ -492,6 +509,7 @@ async def test_overwrite_from_snapshot_replaces_content_and_is_idempotent(pg, mo
             record.id,
             pg.owner_id,
             _snapshot(new_bundle),
+            _parses(_snapshot(new_bundle)),
         )
     )
 
@@ -514,6 +532,7 @@ async def test_overwrite_from_snapshot_failure_paths(pg) -> None:
                 record.id,
                 pg.owner_id,
                 _snapshot(_bundle("other-name")),
+                _parses(_snapshot(_bundle("other-name"))),
             )
         )
     with pytest.raises(AgentException) as missing:
@@ -523,6 +542,7 @@ async def test_overwrite_from_snapshot_failure_paths(pg) -> None:
                 -1,
                 pg.owner_id,
                 _snapshot(_bundle("managed")),
+                _parses(_snapshot(_bundle("managed"))),
             )
         )
     with pytest.raises(AgentException) as no_access:
@@ -532,6 +552,7 @@ async def test_overwrite_from_snapshot_failure_paths(pg) -> None:
                 record.id,
                 pg.member_id,
                 _snapshot(_bundle("managed")),
+                _parses(_snapshot(_bundle("managed"))),
             )
         )
 

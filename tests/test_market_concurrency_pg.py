@@ -21,10 +21,11 @@ from sqlalchemy.pool import NullPool
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
 from core.errors import AgentException
+from market import actions as market_actions
 from market.models import MarketListingRecord
 from market.repository import MarketRepository
 from market.service import MarketService
-from skill.parser import SkillBundle
+from skill.actions import parse_skill_bundle
 from skill.repository import SkillRepository
 from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
@@ -94,7 +95,7 @@ async def env() -> AsyncIterator[SimpleNamespace]:
                 )
             )
             content = f"---\nname: race-{suffix}\ndescription: 并发测试\n---\n\n正文\n"
-            bundle = SkillBundle.from_content(content, {})
+            bundle = parse_skill_bundle(content, {})
             skill = await db.run_sync(
                 lambda sync_db: SkillRepository(sync_db).save(
                     None,
@@ -154,18 +155,17 @@ async def test_concurrent_reviews_only_one_takes_effect(env, second_action: str)
     second = AsyncSession(env.engine, expire_on_commit=False)
     try:
         # 先到者通过审核，持有条目行锁但还不提交。
-        await first.run_sync(
-            lambda sync_db: MarketService(sync_db).approve_version(
-                env.reviewer_id,
-                version_id,
-                None,
-            )
+        await market_actions.approve_version(
+            first,
+            env.reviewer_id,
+            version_id,
+            None,
         )
         second_pid = await _backend_pid(second)
 
         second_service = RunSyncProxy(second, MarketService)
         if second_action == "approve":
-            second_call = second_service.approve_version(env.reviewer_id, version_id, None)
+            second_call = market_actions.approve_version(second, env.reviewer_id, version_id, None)
         else:
             second_call = second_service.reject_version(env.reviewer_id, version_id, "并发驳回")
         second_task = asyncio.create_task(second_call)

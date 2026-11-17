@@ -38,7 +38,7 @@ from market.schemas import (
     MarketVersionDetailResponse,
     MarketVersionResponse,
 )
-from skill.parser import parse_skill_md
+from skill.bundle import SkillMdParses
 from skill.service import SkillService
 from tools.service import ToolCatalogService
 from workspace.service import WorkspaceService
@@ -147,14 +147,28 @@ def check_category(category: str) -> None:
         )
 
 
-def snapshot_display_fields(kind: str, snapshot: dict[str, Any]) -> tuple[str, str | None]:
-    """从快照取条目展示用的名称和简介：Agent 取 description，Skill 取 frontmatter 的 description。"""
+def snapshot_display_fields(
+    kind: str,
+    snapshot: dict[str, Any],
+    parses: SkillMdParses,
+) -> tuple[str, str | None]:
+    """从快照取条目展示用的名称和简介：Agent 取 description，Skill 取 frontmatter 的 description。
+
+    Skill 的 frontmatter 取自动作层对快照 SKILL.md 原文的解析结果 parses。
+    """
     if kind == "agent":
         agent = snapshot["agent"]
         return agent["name"], agent["description"]
     skill = snapshot["skill"]
-    frontmatter = parse_skill_md(skill["content"]).frontmatter
+    frontmatter = parses.parse(skill["content"]).frontmatter
     return skill["name"], frontmatter["description"]
+
+
+def snapshot_skill_texts(snapshot: dict[str, Any]) -> list[str]:
+    """快照里全部 Skill 的 SKILL.md 原文：Skill 条目只有一个 skill，Agent 条目带一组 skills。"""
+    if "skill" in snapshot:
+        return [snapshot["skill"]["content"]]
+    return [skill["content"] for skill in snapshot["skills"]]
 
 
 # ---------- 状态流转的合法性检查（纯函数，非法时报 409） ----------
@@ -476,8 +490,12 @@ class MarketService:
         reviewer_user_id: int,
         version_id: int,
         comment: str | None,
+        parses: SkillMdParses,
     ) -> MarketVersionRecord:
-        """审核通过：版本成为条目的当前版本，条目上架（原来是未上架、作者下架还是平台下架都一样）。"""
+        """审核通过：版本成为条目的当前版本，条目上架（原来是未上架、作者下架还是平台下架都一样）。
+
+        parses 是动作层对该版本快照里 SKILL.md 原文的解析结果（见 version_skill_texts）。
+        """
         listing, version = self._lock_listing_of_version(version_id)
         check_version_pending(version)
         version.status = "approved"
@@ -485,7 +503,7 @@ class MarketService:
         version.reviewed_at = datetime.now(UTC)
         version.review_comment = comment
         version = self.repo.update(version)
-        self.publish_version(listing, version)
+        self.publish_version(listing, version, parses)
         logger.info(
             "市场版本审核通过",
             extra={
@@ -540,12 +558,13 @@ class MarketService:
         self,
         listing: MarketListingRecord,
         version: MarketVersionRecord,
+        parses: SkillMdParses,
     ) -> MarketListingRecord:
         """把一个已通过的版本设为条目的当前版本，同步展示字段，并把条目改为已上架。
 
         审核通过和官方预置同步都用它；调用方负责先锁住条目。
         """
-        name, summary = snapshot_display_fields(listing.kind, version.snapshot)
+        name, summary = snapshot_display_fields(listing.kind, version.snapshot, parses)
         listing.current_version_number = version.version_number
         listing.name = name
         listing.summary = summary
@@ -608,6 +627,26 @@ class MarketService:
         items = self._build_browse_items(workspace_id, listings)
         return MarketBrowsePage(items=items, total=total, limit=limit, offset=offset)
 
+    def current_skill_texts(self, listing_id: int) -> list[str]:
+        """条目当前版本快照里全部 SKILL.md 原文，供动作层在详情、安装、升级之前先行解析。
+
+        不做权限与状态校验、也不报错（条目或版本不存在时为空）：校验与报错都留在随后的数据层调用里，先后不变。
+        """
+        listing = self.repo.get_listing(listing_id)
+        if listing is None or listing.current_version_number is None:
+            return []
+        version = self.repo.get_version_by_number(listing.id, listing.current_version_number)
+        if version is None:
+            return []
+        return snapshot_skill_texts(version.snapshot)
+
+    def version_skill_texts(self, version_id: int) -> list[str]:
+        """版本快照里全部 SKILL.md 原文，供动作层在审核通过之前先行解析；版本不存在时为空，不报错。"""
+        version = self.repo.get_version(version_id)
+        if version is None:
+            return []
+        return snapshot_skill_texts(version.snapshot)
+
     def get_listing_detail(
         self,
         workspace_id: int,
@@ -615,8 +654,12 @@ class MarketService:
         listing_id: int,
         *,
         is_platform_admin: bool,
+        parses: SkillMdParses,
     ) -> MarketListingDetailResponse:
-        """条目详情：当前版本的完整快照，加上当前工作区的安装或升级预览。"""
+        """条目详情：当前版本的完整快照，加上当前工作区的安装或升级预览。
+
+        parses 是动作层对当前版本快照里 SKILL.md 原文的解析结果（见 current_skill_texts），安装、升级同。
+        """
         WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
@@ -652,7 +695,7 @@ class MarketService:
         if listing.status != "listed":
             return detail
         plan = self._build_plan(
-            workspace_id, actor_user_id, listing, version, active_install
+            workspace_id, actor_user_id, listing, version, active_install, parses
         )
         detail.install_preview = _plan_preview(plan)
         return detail
@@ -735,6 +778,7 @@ class MarketService:
         workspace_id: int,
         actor_user_id: int,
         listing_id: int,
+        parses: SkillMdParses,
     ) -> MarketInstallResult:
         """把条目的当前版本安装到当前工作区。"""
         self._require_write_access(workspace_id, actor_user_id)
@@ -746,7 +790,7 @@ class MarketService:
         if active_install is not None:
             raise AgentException.message("已安装，请使用升级", status_code=409)
 
-        plan = self._build_plan(workspace_id, actor_user_id, listing, version, None)
+        plan = self._build_plan(workspace_id, actor_user_id, listing, version, None, parses)
         if plan.blockers:
             raise AgentException.message(
                 plan.blockers[0],
@@ -758,14 +802,14 @@ class MarketService:
         target_skill_id = None
         managed_skill_ids: list[int] = []
         if listing.kind == "skill":
-            target_skill_id = self._install_skill(workspace_id, actor_user_id, plan)
+            target_skill_id = self._install_skill(workspace_id, actor_user_id, plan, parses)
         else:
             # 原来装出来的 Agent 已被删除、复用旧记录重装时，旧记录里的托管 Skill 要传下去。
             previous_managed_ids: list[int] = []
             if install is not None:
                 previous_managed_ids = list(install.managed_skill_ids)
             target_agent_id, managed_skill_ids = self._install_agent(
-                workspace_id, actor_user_id, version.snapshot, plan, previous_managed_ids
+                workspace_id, actor_user_id, version.snapshot, plan, previous_managed_ids, parses
             )
 
         if install is None:
@@ -809,6 +853,7 @@ class MarketService:
         workspace_id: int,
         actor_user_id: int,
         listing_id: int,
+        parses: SkillMdParses,
     ) -> MarketInstallResult:
         """把已安装的条目原地升级到当前版本：直接覆盖，不检测本地改动。"""
         self._require_write_access(workspace_id, actor_user_id)
@@ -820,7 +865,7 @@ class MarketService:
             raise AgentException.message("尚未安装该条目，请先安装", status_code=409)
 
         plan = self._build_plan(
-            workspace_id, actor_user_id, listing, version, active_install
+            workspace_id, actor_user_id, listing, version, active_install, parses
         )
         if plan.blockers:
             raise AgentException.message(
@@ -834,11 +879,16 @@ class MarketService:
             # Skill 名称创建后不能改，同一个条目的 Skill 名称不会变，直接覆盖内容。
             step = plan.skill_steps[0]
             self.skill_service.overwrite_from_snapshot(
-                workspace_id, step.skill_id, actor_user_id, step.snapshot
+                workspace_id, step.skill_id, actor_user_id, step.snapshot, parses
             )
         else:
             managed_skill_ids = self._upgrade_agent(
-                workspace_id, actor_user_id, active_install.target_agent_id, version.snapshot, plan
+                workspace_id,
+                actor_user_id,
+                active_install.target_agent_id,
+                version.snapshot,
+                plan,
+                parses,
             )
 
         active_install.installed_version_number = version.version_number
@@ -864,6 +914,7 @@ class MarketService:
         listing: MarketListingRecord,
         version: MarketVersionRecord,
         active_install: MarketInstallRecord | None,
+        parses: SkillMdParses,
     ) -> InstallPlan:
         """判定安装或升级会发生什么，只读不写库。
 
@@ -879,10 +930,10 @@ class MarketService:
                 return plan
 
         if listing.kind == "skill":
-            self._plan_skill_listing(workspace_id, version.snapshot, active_install, plan)
+            self._plan_skill_listing(workspace_id, version.snapshot, active_install, plan, parses)
         else:
             self._plan_agent_listing(
-                workspace_id, actor_user_id, version.snapshot, active_install, plan
+                workspace_id, actor_user_id, version.snapshot, active_install, plan, parses
             )
         return plan
 
@@ -892,6 +943,7 @@ class MarketService:
         snapshot: dict[str, Any],
         active_install: MarketInstallRecord | None,
         plan: InstallPlan,
+        parses: SkillMdParses,
     ) -> None:
         skill_snapshot = snapshot["skill"]
         # 升级：用新快照覆盖已安装的 Skill。
@@ -908,7 +960,7 @@ class MarketService:
 
         # 安装：直接安装 Skill 条目时，本工作区只要有同名未删除的 Skill 就拒绝，内容相同也不复用。
         decision = self.skill_service.preview_install_from_snapshot(
-            workspace_id, skill_snapshot
+            workspace_id, skill_snapshot, parses
         )
         action = decision.action
         if action == "reuse" or action == "conflict":
@@ -930,6 +982,7 @@ class MarketService:
         snapshot: dict[str, Any],
         active_install: MarketInstallRecord | None,
         plan: InstallPlan,
+        parses: SkillMdParses,
     ) -> None:
         agent_snapshot = snapshot["agent"]
 
@@ -961,7 +1014,7 @@ class MarketService:
         overwritten_ids: set[int] = set()
         for skill_snapshot in snapshot["skills"]:
             decision = self.skill_service.preview_install_from_snapshot(
-                workspace_id, skill_snapshot
+                workspace_id, skill_snapshot, parses
             )
             action = decision.action
             # 同名记录就是仍存在的托管 Skill（判定结果只会是复用或冲突），升级时直接覆盖。
@@ -1005,12 +1058,13 @@ class MarketService:
         workspace_id: int,
         actor_user_id: int,
         plan: InstallPlan,
+        parses: SkillMdParses,
     ) -> int:
         """安装 Skill 条目，返回装出来的 Skill ID。"""
         step = plan.skill_steps[0]
         # skill 域在行锁内按同一个判定函数重新判定，冲突时直接报 409。
         decision = self.skill_service.install_from_snapshot(
-            workspace_id, actor_user_id, step.snapshot
+            workspace_id, actor_user_id, step.snapshot, parses
         )
         # 预览之后有并发请求建了同名同内容的 Skill：Skill 条目不复用同名 Skill，照样拒绝。
         if decision.action == "reuse":
@@ -1030,6 +1084,7 @@ class MarketService:
         snapshot: dict[str, Any],
         plan: InstallPlan,
         previous_managed_ids: list[int],
+        parses: SkillMdParses,
     ) -> tuple[int, list[int]]:
         """安装 Agent 条目：先处理自带的 Skill，再创建 Agent。
 
@@ -1041,7 +1096,7 @@ class MarketService:
         for step in plan.skill_steps:
             # skill 域在行锁内按同一个判定函数重新判定，冲突时直接报 409。
             decision = self.skill_service.install_from_snapshot(
-                workspace_id, actor_user_id, step.snapshot
+                workspace_id, actor_user_id, step.snapshot, parses
             )
             step.action = decision.action
             step.skill_id = decision.skill_id
@@ -1075,6 +1130,7 @@ class MarketService:
         agent_id: int | None,
         snapshot: dict[str, Any],
         plan: InstallPlan,
+        parses: SkillMdParses,
     ) -> list[int]:
         """升级 Agent 条目，返回升级后的托管 Skill ID。
 
@@ -1089,13 +1145,13 @@ class MarketService:
             # 托管 Skill 直接覆盖；绑定它的其他 Agent 也会受影响，这是原地升级的预期行为。
             if step.action == "overwrite":
                 self.skill_service.overwrite_from_snapshot(
-                    workspace_id, step.skill_id, actor_user_id, step.snapshot
+                    workspace_id, step.skill_id, actor_user_id, step.snapshot, parses
                 )
                 skill_ids.append(step.skill_id)
                 managed_skill_ids.append(step.skill_id)
                 continue
             decision = self.skill_service.install_from_snapshot(
-                workspace_id, actor_user_id, step.snapshot
+                workspace_id, actor_user_id, step.snapshot, parses
             )
             step.action = decision.action
             step.skill_id = decision.skill_id

@@ -8,7 +8,7 @@ import database.registry  # noqa: F401  构造 ORM 相关对象前需全部映�
 from core.errors import AgentException
 from market.actions import PRESETS_DIR, load_presets
 from market.presets import check_preset_tools
-from skill.parser import SkillBundle
+from skill.actions import parse_skill_bundle
 from tools.service import ToolKeyResolution
 
 
@@ -79,7 +79,7 @@ def test_load_presets_builds_snapshots_in_community_format(tmp_path: Path) -> No
     assert notes.category == "office"
     assert by_key[("skill", "alpha")].category == "other"
     skill_snapshot = notes.snapshot["skill"]
-    bundle = SkillBundle.from_content(skill_snapshot["content"], skill_snapshot["extra_files"])
+    bundle = parse_skill_bundle(skill_snapshot["content"], skill_snapshot["extra_files"])
     assert set(skill_snapshot) == {"name", "content", "extra_files", "skill_hash"}
     assert skill_snapshot["skill_hash"] == bundle.skill_hash
     assert skill_snapshot["extra_files"] == {

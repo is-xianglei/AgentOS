@@ -30,11 +30,12 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 from agent.service import AgentDefinitionService
 from api.deps import get_current_active_user, get_current_workspace_id, get_db
 from core.config import settings
+from market import actions as market_actions
 from market.models import MarketInstallRecord
 from market.schemas import MarketBrowseItem, MarketInstallResult
 from market.service import MarketService
+from skill.actions import parse_skill_bundle
 from skill.models import SkillRecord
-from skill.parser import SkillBundle
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
@@ -152,7 +153,7 @@ async def api(pg):
 async def _save_skill(env: SimpleNamespace, name: str) -> SkillRecord:
     """在发布工作区直接建一个 Skill，作为上架的源对象，或者作为 Agent 自带的 Skill。"""
     content = f"---\nname: {name}\ndescription: {name} 的描述\n---\n\n作者写的正文\n"
-    bundle = SkillBundle.from_content(content, {})
+    bundle = parse_skill_bundle(content, {})
     return await env.db.run_sync(
         lambda sync_db: SkillRepository(sync_db).save(
             None,
@@ -200,12 +201,11 @@ async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
             release_note=None,
         )
     )
-    await env.db.run_sync(
-        lambda sync_db: MarketService(sync_db).approve_version(
-            env.platform_admin_id,
-            version.id,
-            None,
-        )
+    await market_actions.approve_version(
+        env.db,
+        env.platform_admin_id,
+        version.id,
+        None,
     )
     return version.listing_id
 
@@ -221,9 +221,7 @@ async def _install(
     if workspace_id is None:
         workspace_id = env.installer_ws
         user_id = env.installer_id
-    return await env.db.run_sync(
-        lambda sync_db: MarketService(sync_db).install_listing(workspace_id, user_id, listing_id)
-    )
+    return await market_actions.install_listing(env.db, workspace_id, user_id, listing_id)
 
 
 async def _delete_skill(env: SimpleNamespace, skill_id: int) -> None:

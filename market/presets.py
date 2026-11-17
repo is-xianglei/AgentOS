@@ -1,7 +1,7 @@
 """官方预置同步进市场的数据层：把读完、校验完的预置写进市场条目与版本。
 
 读取代码仓库里的预置目录（文件 I/O 与 YAML 解析）在动作层 market/actions.py，启动时先读完、校验完全部预置，
-任何一处不合法都在写库之前失败；这里只做同步。
+任何一处不合法都在写库之前失败；这里只做同步，上架展示字段要的 SKILL.md 解析结果由动作层一并传入。
 同步是 market 域自己的业务，直接使用本域的 MarketRepository；跨域只调用 ToolCatalogService。
 这里只 flush 不 commit，由启动流程提交或回滚。
 """
@@ -16,7 +16,7 @@ from core.errors import AgentException
 from market.models import MarketListingRecord
 from market.repository import MarketRepository
 from market.service import TOOL_DROP_MESSAGES, MarketService, compute_snapshot_hash
-from skill.parser import SkillBundle
+from skill.bundle import SkillBundle, SkillMdParses
 from tools.service import ToolCatalogService
 
 logger = logging.getLogger(__name__)
@@ -94,8 +94,14 @@ def check_preset_tools(
 # ---------- 同步进市场 ----------
 
 
-def sync_presets(db: Session, presets: list[OfficialPreset]) -> list[PresetSyncOutcome]:
+def sync_presets(
+    db: Session,
+    presets: list[OfficialPreset],
+    parses: SkillMdParses,
+) -> list[PresetSyncOutcome]:
     """把已读完、校验完的预置同步进市场，返回每个官方条目的同步结果。只 flush 不 commit。
+
+    parses 是动作层对预置快照里全部 SKILL.md 原文的解析结果，上架新版本时取展示字段用。
 
     四种情况：代码里有、库里没有就新建；快照哈希不同就新增版本；哈希相同就不动，
     但之前因从代码中删除而 removed 的恢复上架；库里有、代码里已删除的改为 removed，
@@ -113,7 +119,7 @@ def sync_presets(db: Session, presets: list[OfficialPreset]) -> list[PresetSyncO
     outcomes: list[PresetSyncOutcome] = []
     synced_keys: set[tuple[str, str]] = set()
     for preset in presets:
-        outcome = _sync_preset(repo, service, preset)
+        outcome = _sync_preset(repo, service, preset, parses)
         outcomes.append(outcome)
         synced_keys.add((preset.kind, preset.key))
 
@@ -149,6 +155,7 @@ def _sync_preset(
     repo: MarketRepository,
     service: MarketService,
     preset: OfficialPreset,
+    parses: SkillMdParses,
 ) -> PresetSyncOutcome:
     """同步一个预置：新建、新增版本、从 removed 恢复上架，或者不动。"""
     snapshot_hash = compute_snapshot_hash(preset.snapshot)
@@ -167,7 +174,7 @@ def _sync_preset(
             source_skill_id=None,
             created_by_user_id=None,
         )
-        listing = _publish_new_version(repo, service, listing, preset, snapshot_hash)
+        listing = _publish_new_version(repo, service, listing, preset, snapshot_hash, parses)
         return _outcome(listing, "created")
 
     current_hash = None
@@ -176,7 +183,7 @@ def _sync_preset(
 
     # 内容变了：新增一个版本并设为当前版本；之前被标为 removed 的也随之重新上架。
     if current_hash != snapshot_hash:
-        listing = _publish_new_version(repo, service, listing, preset, snapshot_hash)
+        listing = _publish_new_version(repo, service, listing, preset, snapshot_hash, parses)
         return _outcome(listing, "updated")
 
     # 内容没变：不建新版本。之前从代码里删过、被标为 removed 的恢复上架。
@@ -194,6 +201,7 @@ def _publish_new_version(
     listing: MarketListingRecord,
     preset: OfficialPreset,
     snapshot_hash: str,
+    parses: SkillMdParses,
 ) -> MarketListingRecord:
     """新增一个已通过的版本并设为当前版本。官方内容不经审核，提交人和审核人都为空。"""
     version_number = repo.get_max_version_number(listing.id) + 1
@@ -209,7 +217,7 @@ def _publish_new_version(
         reviewed_by_user_id=None,
         reviewed_at=None,
     )
-    return service.publish_version(listing, version)
+    return service.publish_version(listing, version, parses)
 
 
 def _outcome(listing: MarketListingRecord, action: str) -> PresetSyncOutcome:

@@ -23,11 +23,13 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 from agent.service import AgentDefinitionService
 from api.deps import get_current_active_user, get_current_workspace_id, get_db
 from core.config import settings
+from market import actions as market_actions
 from market.repository import MarketRepository
 from market.schemas import MarketBrowsePage
-from market.service import MarketService, compute_snapshot_hash
+from market.service import MarketService, compute_snapshot_hash, snapshot_skill_texts
+from skill import actions as skill_actions
+from skill.actions import parse_skill_bundle, parse_skill_mds
 from skill.models import SkillRecord
-from skill.parser import SkillBundle
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
@@ -110,7 +112,7 @@ async def pg():
 async def _save_skill(env: SimpleNamespace, name: str) -> SkillRecord:
     """在发布工作区直接建一个 Skill 作为上架的源对象。"""
     content = f"---\nname: {name}\ndescription: {name} 的描述\n---\n\n正文\n"
-    bundle = SkillBundle.from_content(content, {})
+    bundle = parse_skill_bundle(content, {})
     return await env.db.run_sync(
         lambda sync_db: SkillRepository(sync_db).save(
             None,
@@ -158,30 +160,28 @@ async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
             release_note=None,
         )
     )
-    await env.db.run_sync(
-        lambda sync_db: MarketService(sync_db).approve_version(
-            env.platform_admin_id,
-            version.id,
-            None,
-        )
+    await market_actions.approve_version(
+        env.db,
+        env.platform_admin_id,
+        version.id,
+        None,
     )
     return version.listing_id
 
 
 async def _publish_new_skill_version(env: SimpleNamespace, skill_id: int) -> None:
     """改掉源 Skill 的正文再发布一次，条目的当前版本号加 1。"""
-    await env.db.run_sync(
-        lambda sync_db: SkillService(sync_db).update_from_fields(
-            env.publisher_ws,
-            skill_id,
-            env.author_id,
-            name=None,
-            description="第二版描述",
-            body="第二版正文",
-            version=None,
-            compatibility=None,
-            metadata=None,
-        )
+    await skill_actions.update_from_fields(
+        env.db,
+        env.publisher_ws,
+        skill_id,
+        env.author_id,
+        name=None,
+        description="第二版描述",
+        body="第二版正文",
+        version=None,
+        compatibility=None,
+        metadata=None,
     )
     await _publish(env, "skill", skill_id)
 
@@ -202,7 +202,7 @@ async def _create_official_listing(env: SimpleNamespace, skill_name: str) -> int
         )
     )
     content = f"---\nname: {skill_name}\ndescription: {skill_name} 的描述\n---\n\n正文\n"
-    bundle = SkillBundle.from_content(content, {})
+    bundle = parse_skill_bundle(content, {})
     snapshot = {
         "skill": {
             "name": bundle.name,
@@ -225,7 +225,10 @@ async def _create_official_listing(env: SimpleNamespace, skill_name: str) -> int
             reviewed_at=None,
         )
     )
-    await env.db.run_sync(lambda sync_db: MarketService(sync_db).publish_version(listing, version))
+    parses = parse_skill_mds(snapshot_skill_texts(version.snapshot))
+    await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).publish_version(listing, version, parses)
+    )
     return listing.id
 
 
@@ -236,12 +239,11 @@ async def market(pg):
     suffix = pg.suffix
 
     async def install(listing_id: int):
-        return await pg.db.run_sync(
-            lambda sync_db: MarketService(sync_db).install_listing(
-                pg.installer_ws,
-                pg.installer_id,
-                listing_id,
-            )
+        return await market_actions.install_listing(
+            pg.db,
+            pg.installer_ws,
+            pg.installer_id,
+            listing_id,
         )
 
     # 官方条目：一个装了最新版本，一个没装。

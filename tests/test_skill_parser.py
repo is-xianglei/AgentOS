@@ -1,4 +1,8 @@
-"""skill/parser.py 的纯函数测试:frontmatter 规则、zip 解析、序列化往返与哈希稳定性。"""
+"""SKILL.md 与 zip bundle 的解析与规则测试:frontmatter 规则、zip 解析、序列化往返与哈希稳定性。
+
+YAML 与 zip 的读写在动作层 skill/actions.py,值类型与纯规则在 skill/bundle.py;
+另覆盖数据层按动作层解析结果(SkillMdParses)校验时的报错先后。
+"""
 
 import io
 import zipfile
@@ -6,17 +10,23 @@ import zipfile
 import pytest
 
 from core.errors import AgentException
-from skill import parser
-from skill.parser import (
+from skill import actions as parser
+from skill.actions import (
+    build_skill_md,
+    build_skill_zip,
+    parse_skill_bundle,
+    parse_skill_md,
+    parse_skill_mds,
+    parse_skill_zip,
+)
+from skill.bundle import (
     ENCODING_BASE64,
     ENCODING_UTF8,
     SkillBundle,
-    build_skill_md,
-    build_skill_zip,
+    SkillMdParses,
     compute_skill_hash,
+    decode_file,
     normalize_relative_path,
-    parse_skill_md,
-    parse_skill_zip,
     validate_frontmatter,
 )
 
@@ -106,7 +116,7 @@ def test_validate_frontmatter_keeps_unknown_fields():
 
     validate_frontmatter(fm)
 
-    assert SkillBundle.from_content(build_skill_md(fm, "正文")).parsed.frontmatter == fm
+    assert parse_skill_bundle(build_skill_md(fm, "正文")).parsed.frontmatter == fm
 
 
 def test_parse_skill_zip_uses_shallowest_skill_md_as_root():
@@ -197,7 +207,7 @@ def test_parse_skill_zip_stores_binary_and_nul_text_as_base64():
     bundle = parse_skill_zip(data)
 
     assert bundle.extra_files["assets/logo.png"]["encoding"] == ENCODING_BASE64
-    assert parser.decode_file(bundle.extra_files["assets/logo.png"]) == png
+    assert decode_file(bundle.extra_files["assets/logo.png"]) == png
     assert bundle.extra_files["n.txt"]["encoding"] == ENCODING_BASE64
 
 
@@ -255,7 +265,7 @@ def test_build_skill_md_round_trips_through_parser():
     }
 
     content = build_skill_md(fm, "\n# 标题\n正文\n\n")
-    bundle = SkillBundle.from_content(content)
+    bundle = parse_skill_bundle(content)
 
     assert bundle.parsed.frontmatter == fm
     assert bundle.parsed.body == "# 标题\n正文"
@@ -266,13 +276,13 @@ def test_build_skill_md_output_is_validated_by_bundle():
     content = build_skill_md({"name": "Bad_Name", "description": "d"}, "正文")
 
     with pytest.raises(AgentException) as exc_info:
-        SkillBundle.from_content(content)
+        parse_skill_bundle(content)
     _assert_invalid(exc_info, "name")
 
 
 def test_skill_bundle_rejects_nul_in_skill_md():
     with pytest.raises(AgentException) as exc_info:
-        SkillBundle.from_content(SKILL_MD + "\x00")
+        parse_skill_bundle(SKILL_MD + "\x00")
     _assert_invalid(exc_info, "NUL")
 
 
@@ -301,3 +311,24 @@ def test_build_skill_zip_round_trips_to_same_bundle():
     assert reparsed.content == original.content
     assert reparsed.extra_files == original.extra_files
     assert reparsed.skill_hash == original.skill_hash
+
+
+def test_bundle_from_parses_raises_recorded_parse_error_after_nul_check():
+    """数据层按 SkillMdParses 校验：NUL 先于解析报错，解析报错按动作层记下的原样抛出。"""
+    broken = "---\nname: [\n---\n正文\n"
+    parses = parse_skill_mds([broken, broken + "\x00"])
+
+    with pytest.raises(AgentException) as nul_info:
+        SkillBundle.from_content(broken + "\x00", None, parses)
+    with pytest.raises(AgentException) as yaml_info:
+        SkillBundle.from_content(broken, None, parses)
+
+    _assert_invalid(nul_info, "NUL")
+    _assert_invalid(yaml_info, "YAML")
+
+
+def test_bundle_from_parses_reports_conflict_when_text_was_not_parsed():
+    with pytest.raises(AgentException) as exc_info:
+        SkillBundle.from_content(SKILL_MD, None, SkillMdParses())
+
+    assert exc_info.value.status_code == 409

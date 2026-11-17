@@ -16,6 +16,7 @@ from api.deps import (
     get_db,
 )
 from core.responses import ApiResponse, ok
+from market import actions as market_actions
 from market.schemas import (
     ListingKind,
     MarketApproveRequest,
@@ -232,9 +233,7 @@ async def approve_version(
     comment = None
     if payload is not None:
         comment = payload.comment
-    version = await db.run_sync(
-        lambda sync_db: MarketService(sync_db).approve_version(admin_user.id, version_id, comment)
-    )
+    version = await market_actions.approve_version(db, admin_user.id, version_id, comment)
     return ok(MarketVersionResponse.model_validate(version), request)
 
 
@@ -333,13 +332,12 @@ async def get_listing_detail(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    detail = await db.run_sync(
-        lambda sync_db: MarketService(sync_db).get_listing_detail(
-            workspace_id,
-            current_user.id,
-            listing_id,
-            is_platform_admin=current_user.is_platform_admin,
-        )
+    detail = await market_actions.get_listing_detail(
+        db,
+        workspace_id,
+        current_user.id,
+        listing_id,
+        is_platform_admin=current_user.is_platform_admin,
     )
     return ok(detail, request)
 
@@ -384,13 +382,7 @@ async def install_listing(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    result = await db.run_sync(
-        lambda sync_db: MarketService(sync_db).install_listing(
-            workspace_id,
-            current_user.id,
-            listing_id,
-        )
-    )
+    result = await market_actions.install_listing(db, workspace_id, current_user.id, listing_id)
     return ok(result, request)
 
 
@@ -406,11 +398,5 @@ async def upgrade_listing(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    result = await db.run_sync(
-        lambda sync_db: MarketService(sync_db).upgrade_listing(
-            workspace_id,
-            current_user.id,
-            listing_id,
-        )
-    )
+    result = await market_actions.upgrade_listing(db, workspace_id, current_user.id, listing_id)
     return ok(result, request)

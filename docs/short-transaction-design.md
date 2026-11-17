@@ -164,6 +164,13 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   `_try_claim_tasks`）在原位置发出任务快照；激活围栏的 `lock_activation_lease` 并入 `TeamRepository`，`fence_activation`
   改调它。team 数据层除 emit 外没有非数据库 I/O，不设 `team/actions.py`：TeamMailbox、LeadInbox 的实现（`runtime/team.py`
   的 TeamRuntime、TeamLeadInbox）本身在动作层，与队友运行器、租约存储（ActivationLeases）一样在原事务里 run_sync 调用。
+  `skill/parser.py` 拆开（R1：数据层不得导入 yaml，按 §3.4 解析在动作层算好再传入）：值类型与纯规则（SkillBundle、
+  validate_frontmatter、哈希、文件编码、路径规范化）留在数据层 `skill/bundle.py`，SKILL.md 的 YAML 解析与序列化、zip 读写
+  并入 `skill/actions.py`。上传与 JSON 写入拆成「数据层前置校验 → 动作层解析 → 数据层写入」，报错先后不变，写入时再校验一次
+  写权限；导出与 Skill 工具加载正文由数据层取原文、动作层解析。数据层仍要按库里原文取 frontmatter 的地方（详情正文、审核通过的
+  展示字段、详情预览、安装与升级的快照还原、官方预置上架）改收动作层算好的 `SkillMdParses`（原文 → 解析结果或解析报错）：
+  动作层先经只读方法（`current_skill_texts` / `version_skill_texts`）取出要解析的原文，数据层在原解析位置取用，解析失败在那里
+  抛出；NUL 检查与 frontmatter 规则仍在数据层的 `SkillBundle.from_content`。
 
 ### 3.2 静态规则
 

@@ -5,7 +5,7 @@
 - SkillRunTool(SkillRun):执行 scripts/ 下脚本,返回退出码 + 截断后的 stdout/stderr。
 
 均继承 harness.domain.tool.PydanticTool,run async 返回 str;读 Skill 经同步数据层 SkillService
-(第 2 步过渡期在 ctx.db 上 run_sync),脚本执行经动作层 skill.actions.run_script;
+(第 2 步过渡期在 ctx.db 上 run_sync),正文解析与脚本执行经动作层 skill.actions(load_body、run_script);
 领域错误在 run 内捕获转可读中文文本,不抛给框架。
 禁用的 skill 由 SkillService 拒绝访问,与不存在报同一条错误。
 """
@@ -21,7 +21,7 @@ from harness.domain.tool import (
     ToolProfile,
     tool_policy,
 )
-from skill.actions import run_script
+from skill.actions import load_body, run_script
 from skill.service import SkillService
 
 # Skill 工具由已绑定 Skill 自动注入；不允许普通 Agent 伪造基础工具绑定。
@@ -81,9 +81,7 @@ class SkillTool(PydanticTool):
         if ctx.workspace_id is None or not _can_access_skill(args.name, ctx):
             return _unknown_skill(args.name)
         try:
-            body = await ctx.db.run_sync(
-                lambda sync_db: SkillService(sync_db).load_body(ctx.workspace_id, args.name)
-            )
+            body = await load_body(ctx.db, ctx.workspace_id, args.name)
             resources = await ctx.db.run_sync(
                 lambda sync_db: SkillService(sync_db).list_resources(ctx.workspace_id, args.name)
             )

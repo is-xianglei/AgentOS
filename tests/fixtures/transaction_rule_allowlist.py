@@ -10,9 +10,7 @@ RUN_SYNC_TRANSITION_CALLS：网关（database/uow.py）以外 ``.run_sync(`` 调
 
 TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
     # 第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic
-    "R1": {
-        "skill.parser": 1,
-    },
+    "R1": {},
     # 不得导入事件循环、线程、进程、网络、文件与动态导入的标准库
     "R2": {},
     # 不得导入引擎、网关、运行时、适配层、Hook、事件总线与动作层
@@ -87,15 +85,15 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "harness.adapters.models.resolver": 1,
     "harness.adapters.tools.builtin.agent": 1,
     "harness.adapters.tools.builtin.plan_mode": 1,
-    "harness.adapters.tools.builtin.skill": 3,
+    "harness.adapters.tools.builtin.skill": 2,
     "harness.adapters.tools.builtin.task": 4,
     "harness.adapters.tools.builtin.team": 2,
     "interaction.actions": 9,
     "interaction.api": 4,
     # 1 处是建表开关的 create_all（第 2 步之前就有），其余是批次 A 的过渡写法。
     "main": 2,
-    "market.actions": 1,
-    "market.api": 15,
+    "market.actions": 7,
+    "market.api": 11,
     "mcp_server.actions": 19,
     "memory.actions": 2,
     "memory.api": 9,
@@ -119,8 +117,8 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "runtime.workflow": 3,
     "session.actions": 32,
     "session.api": 15,
-    "skill.actions": 1,
-    "skill.api": 10,
+    "skill.actions": 13,
+    "skill.api": 3,
     "task.actions": 1,
     "task.api": 1,
     "team.api": 6,

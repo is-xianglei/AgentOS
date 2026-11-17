@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
-from skill.parser import COMPATIBILITY_MAX_LENGTH, DESCRIPTION_MAX_LENGTH, VERSION_MAX_LENGTH
+from skill.bundle import COMPATIBILITY_MAX_LENGTH, DESCRIPTION_MAX_LENGTH, VERSION_MAX_LENGTH
 
 
 class SkillResourceItem(BaseModel):
@@ -76,7 +76,7 @@ class _SkillContentFields(BaseModel):
 class SkillCreateRequest(_SkillContentFields):
     """JSON 新建 skill;工作区内已有同名有效 skill 时返回 409。"""
 
-    # 名称规则由 parser.validate_frontmatter 统一校验,与 zip 上传报同样的 400。
+    # 名称规则由 bundle.validate_frontmatter 统一校验,与 zip 上传报同样的 400。
     name: str = Field(description="skill 名称(kebab-case),创建后不可修改")
 
 
