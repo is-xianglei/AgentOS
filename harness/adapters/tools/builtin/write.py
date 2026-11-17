@@ -7,6 +7,7 @@ from harness.domain.tool import (
     ALL_PROFILES,
     ALL_PROFILES_AND_DELEGATE,
     PydanticTool,
+    ReplayPolicy,
     ToolContext,
     tool_policy,
 )
@@ -28,6 +29,7 @@ class WriteTool(PydanticTool):
         bindable_profiles=ALL_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         requires_approval=True,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: WriteInput, ctx: ToolContext) -> str:

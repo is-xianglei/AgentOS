@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.errors import AgentException
-from harness.domain.tool import LEAD_ONLY, PydanticTool, ToolContext, tool_policy
+from harness.domain.tool import LEAD_ONLY, PydanticTool, ReplayPolicy, ToolContext, tool_policy
 from plan.service import PlanService
 
 
@@ -49,7 +49,7 @@ class EnterPlanModeTool(PydanticTool):
         "在执行复杂或需求不明确的实现任务前，请求用户允许进入只读的计划模式。"
     )
     input_model = EnterPlanModeInput
-    # 控制平面能力，只属于主 Agent/Orchestrator。
+    # 控制平面能力，只属于主 Agent/Orchestrator；不经执行路径而是挂起等人，重放策略取默认 never。
     policy = tool_policy(
         "EnterPlanMode",
         "interaction",
@@ -68,7 +68,7 @@ class ExitPlanModeTool(PydanticTool):
         "仅可在计划编写完成后调用。"
     )
     input_model = ExitPlanModeInput
-    # 控制平面能力，只属于主 Agent/Orchestrator。
+    # 控制平面能力，只属于主 Agent/Orchestrator；不经执行路径而是挂起等人，重放策略取默认 never。
     policy = tool_policy(
         "ExitPlanMode",
         "interaction",
@@ -93,6 +93,7 @@ class WritePlanTool(PydanticTool):
         "interaction",
         bindable_profiles=LEAD_ONLY,
         callable_profiles=LEAD_ONLY,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: BaseModel, ctx: ToolContext) -> str:

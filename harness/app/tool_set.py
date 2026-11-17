@@ -15,7 +15,14 @@ from typing import Any
 from core.errors import AgentException
 from harness.app.ports import ToolProvider
 from harness.domain.context import ToolSpec
-from harness.domain.tool import Tool, ToolPolicy, ToolProfile, unknown_tool_policy
+from harness.domain.tool import (
+    Reconcilable,
+    ReplayPolicy,
+    Tool,
+    ToolPolicy,
+    ToolProfile,
+    unknown_tool_policy,
+)
 
 
 class ToolSet:
@@ -28,6 +35,11 @@ class ToolSet:
             # 重名时无法确定模型调用的是哪一个，直接报错而不是静默覆盖。
             if tool.name in self._tools:
                 raise AgentException.message("工具名称重复", {"tool_name": tool.name})
+            # 声明可对账却没有对账实现的工具，恢复时无从判断是否已生效；在装配时就拒绝，不等到恢复才发现。
+            if tool.policy.replay is ReplayPolicy.RECONCILE and not isinstance(tool, Reconcilable):
+                raise AgentException.message(
+                    "声明 reconcile 重放策略的工具必须实现对账", {"tool_name": tool.name}
+                )
             self._tools[tool.name] = tool
 
     @classmethod

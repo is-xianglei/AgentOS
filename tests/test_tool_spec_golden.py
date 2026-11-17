@@ -1,6 +1,7 @@
 """工具描述与工具策略黄金测试：固化发给模型的内置工具描述，以及每个内置工具的能力策略。
 
 字面量在 tests/fixtures/tool_spec_golden.py，由阶段 3a 重构前的代码实际产出生成；
+docs/short-transaction-design.md §18 第 3 步 ToolPolicy 新增 replay，观测补该字段，字面量按改动后代码的实际产出重新生成；
 此后只允许改动本文件「驱动」一节（如何取得内置工具集、如何读取策略），字面量一个都不许改；
 替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（工具目录仓储随数据层改同步）。
 工具描述连同字典键序一起比对，并用 SHA-256 再校验一遍序列化字节。
@@ -92,6 +93,7 @@ def _policy_dict(policy: Any) -> dict[str, Any]:
         "callable_profiles": sorted(policy.callable_profiles),
         "requires_approval": policy.requires_approval,
         "requires_bound_skill": policy.requires_bound_skill,
+        "replay": policy.replay.value,
     }
 
 
@@ -138,7 +140,7 @@ def test_policy_fields_match_golden() -> None:
 
 
 def test_builtin_tool_policies_match_golden() -> None:
-    """每个内置工具都带策略，6 个字段取值与重构前的策略表逐项一致。"""
+    """每个内置工具都带策略，7 个字段取值与策略表逐项一致。"""
     actual = {name: _policy_dict(policy) for name, policy in _builtin_policies().items()}
 
     assert set(actual) == {item["name"] for item in EXPECTED_SPECS}

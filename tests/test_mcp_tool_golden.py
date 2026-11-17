@@ -4,8 +4,10 @@
 - 一组假 server 工具经命名、schema 预处理后，经两家客户端 _encode_tools 发给模型的 tools 字面量，
   以及被剔除工具的 fault；
 - 审批推导矩阵：三档审批模式 × 两项注解（各取 None / True / False）推导出的 requires_approval、
-  MCP 工具的能力策略，以及权限服务据此给出的默认判定；
+  MCP 工具的能力策略（含重放策略：一律 never，见 docs/short-transaction-design.md §7.2、P5），
+  以及权限服务据此给出的默认判定；
 - 结果转换：各类 CallToolResult 经 to_tool_output 转成的 (text, is_error)。
+§18 第 3 步审批矩阵补 replay 字段，字面量按改动后代码的实际产出重新生成；
 此后只允许改动本文件「驱动」一节，字面量与断言都不许改；工具描述连同字典键序一起比对，
 并用 SHA-256 再校验一遍序列化字节。
 """
@@ -145,6 +147,7 @@ def _approval_matrix() -> list[dict[str, Any]]:
                         "category": policy.category,
                         "bindable_profiles": sorted(policy.bindable_profiles),
                         "callable_profiles": sorted(policy.callable_profiles),
+                        "replay": policy.replay.value,
                         "default_behavior": permissions.default_behavior(
                             "mcp__github__tool", "lead", policy=policy
                         ),

@@ -1,13 +1,18 @@
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from core.errors import AgentException
 from harness.domain.tool import (
     ALL_PROFILES,
     ALL_PROFILES_AND_DELEGATE,
     PydanticTool,
+    Reconcilable,
+    Reconciliation,
+    ReplayPolicy,
     ToolContext,
+    ToolOutput,
     tool_policy,
 )
 
@@ -19,7 +24,7 @@ class EditInput(BaseModel):
     replace_all: bool = Field(default=False, description="是否替换所有匹配项")
 
 
-class EditTool(PydanticTool):
+class EditTool(PydanticTool, Reconcilable):
     name = "Edit"
     description = "精确字符串替换编辑文件。old_string 必须在文件中完全匹配且唯一(或 replace_all=true)。"
     input_model = EditInput
@@ -30,6 +35,7 @@ class EditTool(PydanticTool):
         bindable_profiles=ALL_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         requires_approval=True,
+        replay=ReplayPolicy.RECONCILE,
     )
 
     async def run(self, args: EditInput, ctx: ToolContext) -> str:
@@ -65,3 +71,28 @@ class EditTool(PydanticTool):
             raise
         except Exception as exc:
             raise AgentException.message(f"编辑文件失败: {exc}") from exc
+
+    async def reconcile(self, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
+        """按文件现状判断编辑是否已生效：只有 old_string 已不在、new_string 已在才算已生效。
+
+        new_string 包含 old_string（如在原文后追加）或两者都不在（文件被别人改过）时判断不了，
+        不重新执行：重复替换会把追加的内容写两遍。读不到文件同样判断不了。
+        """
+        try:
+            args = EditInput.model_validate(arguments)
+            content = Path(args.file_path).resolve().read_text(encoding="utf-8", errors="replace")
+        except (ValidationError, OSError):
+            return Reconciliation.unknown()
+        applied = Reconciliation.applied(
+            ToolOutput.ok(f"已编辑文件: {args.file_path} (恢复时核对确认已生效)")
+        )
+        old_present = args.old_string in content
+        # 删除（new_string 为空）只看 old_string 还在不在。
+        if not args.new_string:
+            return Reconciliation.not_applied() if old_present else applied
+        new_present = args.new_string in content
+        if not old_present and new_present:
+            return applied
+        if old_present and not new_present:
+            return Reconciliation.not_applied()
+        return Reconciliation.unknown()

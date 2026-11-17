@@ -14,7 +14,7 @@ from typing import Any
 
 from core.errors import AgentException
 from harness.domain.mcp_oauth import McpOAuthToken
-from harness.domain.tool import ALL_PROFILES_AND_DELEGATE, ToolPolicy
+from harness.domain.tool import ALL_PROFILES_AND_DELEGATE, ReplayPolicy, ToolPolicy
 
 SERVER_KEY_PATTERN = r"^[a-z](?:_?[a-z0-9])*$"  # 小写字母开头，不允许连续或结尾下划线
 SERVER_KEY_MAX = 24  # 工作区内唯一，不可修改；决定工具名前缀
@@ -192,10 +192,11 @@ def requires_approval(mode: ApprovalMode, annotations: McpToolAnnotations) -> bo
 
 
 def mcp_tool_policy(model_name: str, *, requires_approval: bool) -> ToolPolicy:
-    """MCP 工具的能力策略：全部 7 个档位可调，不可绑定。
+    """MCP 工具的能力策略：全部 7 个档位可调，不可绑定，一律不重放。
 
     哪些档位能看到 MCP 工具由 ToolBinding 决定，不靠档位策略；Agent 按 server 绑定，
-    不经 tools 表的 tool_id 绑定，所以不需要 bindable。
+    不经 tools 表的 tool_id 绑定，所以不需要 bindable。readOnlyHint、idempotentHint 等注解是 server
+    自报的提示，不作为重放依据，管理员也不能按 server 改（docs/short-transaction-design.md §7.2、P5）。
     """
     return ToolPolicy(
         name=model_name,
@@ -203,6 +204,7 @@ def mcp_tool_policy(model_name: str, *, requires_approval: bool) -> ToolPolicy:
         bindable_profiles=frozenset(),
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         requires_approval=requires_approval,
+        replay=ReplayPolicy.NEVER,
     )
 
 

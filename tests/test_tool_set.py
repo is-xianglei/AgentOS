@@ -12,6 +12,10 @@ from harness.app.tool_set import ToolSet
 from harness.domain.context import ToolSpec
 from harness.domain.tool import (
     PydanticTool,
+    Reconcilable,
+    Reconciliation,
+    ReconcileVerdict,
+    ReplayPolicy,
     Tool,
     ToolContext,
     ToolOutput,
@@ -194,3 +198,59 @@ def test_callable_and_bindable_names_keep_input_order_and_strict_mode() -> None:
         "TeamCreate",
         "missing",
     )
+
+
+def _replay_tool(tool_name: str, replay: ReplayPolicy, *, reconcilable: bool) -> PydanticTool:
+    """声明给定重放策略的工具；reconcilable 为真时实现对账。"""
+    bases: tuple[type, ...] = (PydanticTool, Reconcilable) if reconcilable else (PydanticTool,)
+
+    async def run(self: Any, args: BaseModel, ctx: ToolContext) -> str:
+        return "ok"
+
+    async def reconcile(self: Any, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
+        return Reconciliation.unknown()
+
+    namespace: dict[str, Any] = {
+        "name": tool_name,
+        "description": tool_name,
+        "input_model": _NamedInput,
+        "policy": tool_policy(tool_name, "leaf", replay=replay),
+        "run": run,
+    }
+    if reconcilable:
+        namespace["reconcile"] = reconcile
+    return type(f"_{tool_name}", bases, namespace)()
+
+
+def test_tool_set_rejects_reconcile_policy_without_reconcile_implementation() -> None:
+    """声明 reconcile 却没有对账实现的工具在装配时就被拒绝；safe、never 不需要实现对账。"""
+    with pytest.raises(AgentException) as exc_info:
+        ToolSet([_replay_tool("Lost", ReplayPolicy.RECONCILE, reconcilable=False)])
+
+    assert exc_info.value.details == {"tool_name": "Lost"}
+    tool_set = ToolSet(
+        [
+            _replay_tool("Checked", ReplayPolicy.RECONCILE, reconcilable=True),
+            _replay_tool("Again", ReplayPolicy.SAFE, reconcilable=False),
+            _replay_tool("Once", ReplayPolicy.NEVER, reconcilable=False),
+        ]
+    )
+    assert tool_set.policy_for("Checked").replay is ReplayPolicy.RECONCILE
+
+
+def test_replay_policy_defaults_to_never() -> None:
+    """不声明重放策略的工具、按名查不到的工具都按 never 处理（失败即关闭）。"""
+    assert tool_policy("NewTool", "leaf").replay is ReplayPolicy.NEVER
+    assert unknown_tool_policy("Missing").replay is ReplayPolicy.NEVER
+
+
+def test_reconciliation_carries_output_only_when_applied() -> None:
+    applied = Reconciliation.applied(ToolOutput.ok("已生效"))
+
+    assert applied.verdict is ReconcileVerdict.APPLIED
+    assert applied.output == ToolOutput.ok("已生效")
+    assert Reconciliation.not_applied().output is None
+    with pytest.raises(ValueError):
+        Reconciliation(ReconcileVerdict.UNKNOWN, ToolOutput.ok("x"))
+    with pytest.raises(ValueError):
+        Reconciliation(ReconcileVerdict.APPLIED)

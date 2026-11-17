@@ -9,7 +9,14 @@ from harness.app.ports import SubAgentLauncher
 from harness.app.subagent_catalog import build_agent_spec, get_subagent_spec, routing_catalog
 from harness.domain.roles.reports import validate_verification_report
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
-from harness.domain.tool import LEAD_ONLY, PydanticTool, ScopedGrant, ToolContext, tool_policy
+from harness.domain.tool import (
+    LEAD_ONLY,
+    PydanticTool,
+    ReplayPolicy,
+    ScopedGrant,
+    ToolContext,
+    tool_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +108,9 @@ class AgentTool(PydanticTool):
         "orchestration",
         bindable_profiles=LEAD_ONLY,
         callable_profiles=LEAD_ONLY,
+        # 设计目标是 reconcile（按子运行记录取回报告），但 subagent_runs 还没有指回父调用的列，
+        # 对账找不到子运行；补上关联前按 never 处理（docs/short-transaction-design.md §7.2）。
+        replay=ReplayPolicy.NEVER,
     )
 
     async def run(self, args: AgentToolInput, ctx: ToolContext) -> str:

@@ -18,6 +18,7 @@ from core.executor import get_executor
 from harness.domain.tool import (
     ALL_PROFILES_AND_DELEGATE,
     PydanticTool,
+    ReplayPolicy,
     ToolContext,
     ToolProfile,
     tool_policy,
@@ -76,6 +77,7 @@ class SkillTool(PydanticTool):
         bindable_profiles=_SKILL_BINDABLE_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         requires_bound_skill=True,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: SkillInput, ctx: ToolContext) -> str:
@@ -127,6 +129,7 @@ class SkillResourceTool(PydanticTool):
         bindable_profiles=_SKILL_BINDABLE_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         requires_bound_skill=True,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: SkillResourceInput, ctx: ToolContext) -> str:
@@ -177,6 +180,7 @@ class SkillRunTool(PydanticTool):
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         requires_approval=True,
         requires_bound_skill=True,
+        replay=ReplayPolicy.NEVER,
     )
 
     async def run(self, args: SkillRunInput, ctx: ToolContext) -> str:

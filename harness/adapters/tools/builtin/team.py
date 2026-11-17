@@ -19,7 +19,14 @@ from pydantic import BaseModel, Field, field_validator
 from core.errors import AgentException
 from harness.app.ports import TeamMailbox
 from harness.domain.roles.subagent import AgentType
-from harness.domain.tool import LEAD_AND_TEAM, LEAD_ONLY, PydanticTool, ToolContext, tool_policy
+from harness.domain.tool import (
+    LEAD_AND_TEAM,
+    LEAD_ONLY,
+    PydanticTool,
+    ReplayPolicy,
+    ToolContext,
+    tool_policy,
+)
 from team.schemas import TeamMemberResponse, TeamMessageResponse
 from team.service import TeamService
 
@@ -55,6 +62,7 @@ class TeamCreateTool(PydanticTool):
         "orchestration",
         bindable_profiles=LEAD_ONLY,
         callable_profiles=LEAD_ONLY,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: TeamCreateInput, ctx: ToolContext) -> str:
@@ -105,6 +113,7 @@ class TeamSpawnTool(PydanticTool):
         "orchestration",
         bindable_profiles=LEAD_ONLY,
         callable_profiles=LEAD_ONLY,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: TeamSpawnInput, ctx: ToolContext) -> str:
@@ -139,6 +148,7 @@ class TeamListTool(PydanticTool):
         "team_message",
         bindable_profiles=LEAD_AND_TEAM,
         callable_profiles=LEAD_AND_TEAM,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: TeamListInput, ctx: ToolContext) -> str:
@@ -203,6 +213,7 @@ class SendMessageTool(PydanticTool):
         "team_message",
         bindable_profiles=LEAD_AND_TEAM,
         callable_profiles=LEAD_AND_TEAM,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: SendMessageInput, ctx: ToolContext) -> str:
@@ -238,6 +249,7 @@ class ListMessagesTool(PydanticTool):
         "team_message",
         bindable_profiles=LEAD_AND_TEAM,
         callable_profiles=LEAD_AND_TEAM,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: ListMessagesInput, ctx: ToolContext) -> str:

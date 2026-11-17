@@ -9,7 +9,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -58,6 +58,20 @@ class ShellAccess(str, Enum):
     TMP_WRITABLE = "tmp_writable"
 
 
+class ReplayPolicy(StrEnum):
+    """工具效果的重放策略：执行中崩溃、结果未知时怎么处理（docs/short-transaction-design.md §7.2）。
+
+    值随意图快照进 tool_calls.replay，保持稳定。不声明即 NEVER，失败即关闭。
+    """
+
+    # 重复执行没有额外副作用：重新执行。
+    SAFE = "safe"
+    # 能查询外部状态判断是否已生效：先对账，工具须实现 Reconcilable。
+    RECONCILE = "reconcile"
+    # 不重放：账本记 unknown，运行转需要人工处理。
+    NEVER = "never"
+
+
 @dataclass(frozen=True)
 class ToolPolicy:
     """单个工具的能力边界。"""
@@ -70,6 +84,8 @@ class ToolPolicy:
     # Skill 工具还需要调用方提供已绑定的 skill 名称集合；仅靠 profile
     # 放行不足以阻止用户 Agent 通过旧配置或直接调用访问未绑定资产。
     requires_bound_skill: bool = False
+    # 重放策略是工具效果契约的一部分，与工具定义放在一起；声明 RECONCILE 的工具由 ToolSet 校验其实现。
+    replay: ReplayPolicy = ReplayPolicy.NEVER
 
     def can_bind(self, profile: ToolProfile) -> bool:
         return profile in self.bindable_profiles
@@ -105,8 +121,9 @@ def tool_policy(
     callable_profiles: frozenset[ToolProfile] = ALL_PROFILES,
     requires_approval: bool = False,
     requires_bound_skill: bool = False,
+    replay: ReplayPolicy = ReplayPolicy.NEVER,
 ) -> ToolPolicy:
-    """按默认档位构造工具策略；默认档位不含 delegate，见 ALL_PROFILES。"""
+    """按默认档位构造工具策略；默认档位不含 delegate，见 ALL_PROFILES；不声明重放策略即 NEVER。"""
     return ToolPolicy(
         name=name,
         category=category,
@@ -114,6 +131,7 @@ def tool_policy(
         callable_profiles=callable_profiles,
         requires_approval=requires_approval,
         requires_bound_skill=requires_bound_skill,
+        replay=replay,
     )
 
 
@@ -172,6 +190,52 @@ class ToolContext:
     scoped: ScopedGrant | None = None
     # 团队邮箱，由运行时经工具网关注入；只有团队写工具读取，缺失时报错而不回落。
     team: TeamMailbox | None = None
+
+
+class ReconcileVerdict(StrEnum):
+    """对账结论。"""
+
+    # 外部状态已是这次调用的结果：补写结果，不再执行。
+    APPLIED = "applied"
+    # 确定没有生效：可以重新执行。
+    NOT_APPLIED = "not_applied"
+    # 判断不了：不执行，运行转需要人工处理。
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    """一次对账的结果；只经 applied()、not_applied()、unknown() 构造，applied 必带补写的结果。"""
+
+    verdict: ReconcileVerdict
+    output: ToolOutput | None = None
+
+    def __post_init__(self) -> None:
+        if (self.verdict is ReconcileVerdict.APPLIED) != (self.output is not None):
+            raise ValueError("只有已生效的对账结果带补写的工具结果")
+
+    @classmethod
+    def applied(cls, output: ToolOutput) -> Reconciliation:
+        return cls(ReconcileVerdict.APPLIED, output)
+
+    @classmethod
+    def not_applied(cls) -> Reconciliation:
+        return cls(ReconcileVerdict.NOT_APPLIED)
+
+    @classmethod
+    def unknown(cls) -> Reconciliation:
+        return cls(ReconcileVerdict.UNKNOWN)
+
+
+class Reconcilable(ABC):
+    """声明 replay=RECONCILE 的工具必须实现：查询外部状态，判断一次结果未知的调用是否已生效（§7.2）。
+
+    ToolSet 构造时校验声明与实现一致；对账由恢复流程在事务外调用，只读外部状态，不产生副作用。
+    """
+
+    @abstractmethod
+    async def reconcile(self, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
+        """arguments 是记意图时落库的入参。"""
 
 
 class Tool(ABC):

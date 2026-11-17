@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from core.errors import AgentException
 from core.executor import get_executor
 from harness.adapters.tools.builtin.shell_policy import check_shell_command
-from harness.domain.tool import PydanticTool, ShellAccess, ToolContext, tool_policy
+from harness.domain.tool import PydanticTool, ReplayPolicy, ShellAccess, ToolContext, tool_policy
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ class BashTool(PydanticTool):
             }
         ),
         requires_approval=True,
+        replay=ReplayPolicy.NEVER,
     )
 
     @staticmethod

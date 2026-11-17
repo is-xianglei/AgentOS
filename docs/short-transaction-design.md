@@ -490,17 +490,20 @@ HugAgentOS 有只追加的 chat_run_operations（`(run_id, operation_seq)` 唯�
   契约的一部分，与工具定义放在一起，新工具不声明就是 never（失败即关闭）。HugAgentOS 用按工具名注册的独立表
   （`src/backend/core/runs/tool_effects/registry.py:1-36`），名字与定义分离会漂移。声明 reconcile 的工具必须实现 `reconcile`，
   ToolSet 构造时校验。tool_spec 黄金随之变化，按 CLAUDE.md 第 12 条重新生成（§17）。
-- MCP 工具恒为 never：注解（readOnlyHint、idempotentHint）是 server 自报的提示，不作为重放依据（P5）。
+- 已实现（§18 第 3 步）：`ReplayPolicy`（safe / reconcile / never，值随意图快照进 tool_calls.replay）；对账接口 `Reconcilable.reconcile(arguments, ctx)
+  -> Reconciliation`，结论三选一：`applied(output)` 带补写的结果、`not_applied()` 可重新执行、`unknown()` 判断不了；ToolSet 装配时
+  拒绝声明 reconcile 却没实现 `Reconcilable` 的工具。
+- MCP 工具恒为 never：注解（readOnlyHint、idempotentHint）是 server 自报的提示，不作为重放依据，管理员也不能按 server 改（P5，已定）。
 
 | 工具 | 类别 | replay | 理由 |
 | --- | --- | --- | --- |
 | TaskCreate、TaskGet、TaskUpdate、TaskList、WritePlan、TeamList、ListMessages、Skill、SkillResource、TeamCreate、TeamSpawn、SendMessage | 事务型 | safe（由类别决定，不可声明别的） | 业务写入与结果同一次提交：有结果 ⇔ 已生效 |
 | Read、Glob、Grep、echo、Weather | I/O 型 | safe | 只读 |
 | Write | I/O 型 | safe | 整文件覆盖，幂等 |
-| Edit | I/O 型 | reconcile | 读文件：new_string 已在且 old_string 不在 → 已生效 |
-| Agent | I/O 型 | reconcile | subagent_runs 已 completed → 取回报告；否则子运行账本（caller_key=subagent:{id}）里没有 safe 以外的已执行效果 → 重新执行，有则 needs_attention |
+| Edit | I/O 型 | reconcile | 读文件：old_string 已不在且 new_string 已在 → 已生效；old_string 在且 new_string 不在 → 未生效，重新执行；删除（new_string 为空）只看 old_string；其余（new_string 包含 old_string 的追加、两者都不在、读不到文件）判断不了 → needs_attention。原稿只写了「已生效」一条，追加式编辑在已生效后两者都在，按「未生效」重放会写两遍 |
+| Agent | I/O 型 | reconcile（目标）；第 3 步先声明 never | subagent_runs 已 completed → 取回报告；否则子运行账本（caller_key=subagent:{id}）里没有 safe 以外的已执行效果 → 重新执行，有则 needs_attention。前提是能从父调用找到子运行：subagent_runs 还没有指回父调用（run_id、caller_key、tool_use_id）的列，对账无从实现，补列（第 9 步）前按 never |
 | Bash、SkillRun、MCP 工具 | I/O 型 | never | 任意副作用 |
-| EnterPlanMode、ExitPlanMode、AskUserQuestion | 交互型 | — | 不执行，走挂起（§11） |
+| EnterPlanMode、ExitPlanMode、AskUserQuestion | 交互型 | never（默认，不声明） | 不执行，走挂起（§11）；账本里只会是 awaiting_interaction 或终态，不会悬空 |
 
 TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`runtime/team.py:151-263`）改为事务型：写入在结果脚本里，
 唤醒以 WakeHint 交回；TeamMailbox 端口与 `_wake_in_background` 随之删除。
@@ -983,7 +986,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 
 ## 20. 待拍板
 
-只列产品语义与外部契约；架构选择已在正文按正确性定下。
+只列产品语义与外部契约；架构选择已在正文按正确性定下。P5 已定，其余待拍板。
 
 | 编号 | 问题 | 推荐 | 理由 |
 | --- | --- | --- | --- |
@@ -991,7 +994,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | P2 | 「需要人工处理」怎么展示、提供哪些操作、是否挡住后续对话 | 不占写者槽，会话可以继续；回合上显示提示卡，列出结果未知的工具、参数摘要与开始时间；不提供一键重试 | 系统无法判断副作用是否发生，重试与否只能由人决定；模型已从配对结果得知「结果未知，未自动重试」 |
 | P3 | 消息列表与续播契约：`in_flight`、`stream_offset` 字段，`run_resumed` 事件，排队中的发言如何显示 | 按租约现算 in_flight；执行中的运行以订阅快照为准；收到 run_resumed 丢弃水位之后的流式内容；未认领的发言显示为排队中 | 字段只增不改；旧前端会把执行中运行显示两遍，需前端配合 |
 | P4 | 对外接口新增的状态取值：tool_calls 的 `unknown`，回合的 `queued`、`needs_attention`，会话派生的 failed 的含义扩大 | 接口原样暴露取值，文案由前端映射 | 取值是契约，文案是展示 |
-| P5 | MCP 工具能否由管理员按 server 声明为可重放 | 不能，一律 never | 注解是 server 自报的提示；重复执行外部写入的代价由用户承担 |
+| P5（已定，2026-11-17） | MCP 工具能否由管理员按 server 声明为可重放 | 不能，一律 never（用户拍板，§18 第 3 步已实现） | 注解是 server 自报的提示；重复执行外部写入的代价由用户承担 |
 
 ## 附 A. 旧稿编号去向
 

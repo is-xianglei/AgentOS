@@ -7,6 +7,7 @@ from harness.domain.tool import (
     ALL_PROFILES,
     ALL_PROFILES_AND_DELEGATE,
     PydanticTool,
+    ReplayPolicy,
     ToolContext,
     tool_policy,
 )
@@ -57,6 +58,7 @@ class TaskCreateTool(PydanticTool):
         "leaf",
         bindable_profiles=ALL_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: TaskCreateInput, ctx: ToolContext) -> str:
@@ -89,6 +91,7 @@ class TaskGetTool(PydanticTool):
         "leaf",
         bindable_profiles=ALL_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: TaskGetInput, ctx: ToolContext) -> str:
@@ -145,6 +148,7 @@ class TaskUpdateTool(PydanticTool):
         "leaf",
         bindable_profiles=ALL_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: TaskUpdateInput, ctx: ToolContext) -> str:
@@ -182,6 +186,7 @@ class TaskListTool(PydanticTool):
         "leaf",
         bindable_profiles=ALL_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: TaskListInput, ctx: ToolContext) -> str:

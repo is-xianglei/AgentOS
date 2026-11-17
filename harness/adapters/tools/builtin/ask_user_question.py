@@ -15,7 +15,7 @@ class AskUserQuestionTool(PydanticTool):
         "use ExitPlanMode rather than this tool to request plan approval."
     )
     input_model = AskUserQuestionInput
-    # 控制平面能力，只属于主 Agent/Orchestrator。
+    # 控制平面能力，只属于主 Agent/Orchestrator；不经执行路径而是挂起等人，重放策略取默认 never。
     policy = tool_policy(
         "AskUserQuestion",
         "interaction",

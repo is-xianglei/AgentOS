@@ -4,6 +4,7 @@ from harness.domain.tool import (
     ALL_PROFILES,
     ALL_PROFILES_AND_DELEGATE,
     PydanticTool,
+    ReplayPolicy,
     ToolContext,
     tool_policy,
 )
@@ -22,6 +23,7 @@ class WeatherTool(PydanticTool):
         "leaf",
         bindable_profiles=ALL_PROFILES,
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: WeatherInput, ctx: ToolContext) -> str:
