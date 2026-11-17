@@ -1,7 +1,20 @@
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -57,8 +70,33 @@ class ToolRecord(Base):
 
 
 class ToolCallRecord(Base):
+    """工具调用记录，兼作工具效果账本（docs/short-transaction-design.md §7.1）。
+
+    账本键 (run_id, caller_key, tool_use_id) 三者同时有值或同时为空；有值时唯一，同一 tool_use 至多一条记录。
+    """
+
     __tablename__ = "tool_calls"
-    __table_args__ = {"comment": "工具调用记录"}
+    __table_args__ = (
+        CheckConstraint(
+            "(run_id IS NULL) = (caller_key IS NULL) AND (run_id IS NULL) = (tool_use_id IS NULL)",
+            name="ck_tool_calls_ledger_key",
+        ),
+        CheckConstraint(
+            "replay IS NULL OR replay IN ('safe', 'reconcile', 'never')",
+            name="ck_tool_calls_replay",
+        ),
+        Index(
+            "uq_tool_calls_run_caller_tool_use",
+            "run_id",
+            "caller_key",
+            "tool_use_id",
+            unique=True,
+            postgresql_where=text(
+                "run_id IS NOT NULL AND caller_key IS NOT NULL AND tool_use_id IS NOT NULL"
+            ),
+        ),
+        {"comment": "工具调用记录"},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="工具调用ID")
     session_id: Mapped[int] = mapped_column(
@@ -97,7 +135,12 @@ class ToolCallRecord(Base):
         comment="输入参数",
     )
     output_data: Mapped[Any | None] = mapped_column(json_type(), nullable=True, comment="输出结果")
-    status: Mapped[str] = mapped_column(String(32), default="running", index=True, comment="调用状态")
+    status: Mapped[str] = mapped_column(
+        String(32),
+        default="running",
+        index=True,
+        comment="调用状态: awaiting_interaction / running / succeeded / failed / rejected / unknown",
+    )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True, comment="错误信息")
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -108,4 +151,32 @@ class ToolCallRecord(Base):
         DateTime(timezone=True),
         nullable=True,
         comment="结束时间",
+    )
+    # 工具效果账本（§7.1）：run_id 在两张运行表之间多态，不建外键，由围栏保证只写自己的运行。
+    run_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="根运行ID: lead / Workflow 回合ID或队友激活ID,子代理与Workflow成员取根运行",
+    )
+    caller_key: Mapped[str | None] = mapped_column(
+        String(160),
+        nullable=True,
+        comment="发起方: lead / subagent:{子代理运行ID} / teammate:{成员名}",
+    )
+    tool_use_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        comment="模型侧工具调用ID",
+    )
+    replay: Mapped[str | None] = mapped_column(
+        String(16),
+        nullable=True,
+        comment="记意图时的重放策略快照: safe / reconcile / never,空表示账本上线前的记录",
+    )
+    attempt: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        comment="执行次数,开始执行时加一(含审批后执行与 safe 重放)",
     )

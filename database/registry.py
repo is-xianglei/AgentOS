@@ -36,6 +36,7 @@ from model_service.models import ModelProviderRecord, ModelRoleRecord  # noqa: F
 from permission.models import PermissionRuleRecord  # noqa: F401
 from plan.models import SessionPlanRecord  # noqa: F401
 from session.models import (  # noqa: F401
+    SessionInputRecord,
     SessionMessage,
     SessionRecord,
     SessionSnapshot,
@@ -46,6 +47,7 @@ from task.models import TaskRecord  # noqa: F401
 from team.models import (  # noqa: F401
     SubAgentRunRecord,
     TeamActivationRecord,
+    TeamMemberMessageRecord,
     TeamMemberRecord,
     TeamMessageRecord,
     TeamRecord,

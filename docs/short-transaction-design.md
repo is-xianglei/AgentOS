@@ -384,6 +384,8 @@ class UnitOfWork(Protocol):
 
 - session_turns、team_activations 加同形的执行列：`phase`、`attempt`、`end_reason`，沿用已有的 lease_owner、lease_expires_at、
   last_event_offset；status 增加 `queued` 与 `needs_attention`（改 `ck_session_turns_status`、`ck_team_activations_status`）。
+  phase、end_reason 可空并各有 CHECK：迁移前的运行没有阶段记录，未结束的运行没有终态原因；取值常量在 `core/runs.py`
+  （迁移 0037，§18 第 3 步）。
 - 不合并成一张 runs 表：轮次带起止消息与记忆上下文，激活属成员，分属 session、team 两个域；执行列同形，围栏、租约、
   调度按 kind 分派给所属域。tool_calls.run_id 因此是多态 ID，不建外键（§7.1）。
 - 状态列进部分索引谓词不会让 UPDATE 升级成 FOR UPDATE（PostgreSQL 只把可被外键引用的非部分唯一索引列当键列），
@@ -467,7 +469,8 @@ HugAgentOS 有只追加的 chat_run_operations（`(run_id, operation_seq)` 唯�
 | `replay` | VARCHAR(16) | 记意图时的重放策略快照：safe / reconcile / never |
 | `attempt` | INT，默认 0 | 执行次数；safe 重放、审批后执行时加一 |
 
-- 唯一索引 `(run_id, caller_key, tool_use_id) WHERE 三者非空`。
+- 唯一索引 `(run_id, caller_key, tool_use_id) WHERE 三者非空`；另有 CHECK 要求三列同有同无（`ck_tool_calls_ledger_key`），
+  不会出现只写了一部分的账本键漏过唯一索引。replay 可空（账本上线前的记录），有值时只取三档（`ck_tool_calls_replay`）。
 - 键里要有 caller_key：子代理与 Workflow 并行成员共用根运行的 run_id，不同模型会话的 tool_use id 只在各自会话里唯一；
   部分 OpenAI 兼容网关给顺序 id（推断），测试替身也常复用固定 id，只按 `(run_id, tool_use_id)` 会误撞。
 - 状态：`awaiting_interaction` →（意图）`running` → `succeeded` / `failed` / `rejected` / `unknown`。新增 `unknown`：
@@ -736,7 +739,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | 4 写回 | `… SET token…, version=version+1, refresh_lease_owner=NULL WHERE id=? AND refresh_lease_owner=? AND version=?`；0 行 → 已失租，丢弃本次结果；授权服务器明确拒绝 → 同条件软删 |
 
 - ttl = HTTP 超时 + 余量，活着的刷新者不会失租。「按用户串行刷新，防 refresh_token 轮换互相作废」的语义不变，串行化从「持行锁」换成「持租约」。
-- mcp_oauth_tokens 新列：refresh_lease_owner、refresh_lease_expires_at、version；`REFRESH_LOCK_TIMEOUT_SECONDS` 与 `McpTokenLockTimeout` 删除。
+- mcp_oauth_tokens 新列：refresh_lease_owner、refresh_lease_expires_at、version（存量行取 1）；`REFRESH_LOCK_TIMEOUT_SECONDS` 与 `McpTokenLockTimeout` 删除。
 
 ## 13. 子运行、取消与失败语义
 

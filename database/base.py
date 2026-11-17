@@ -14,6 +14,12 @@ def json_type(*, none_as_null: bool = False) -> JSONB:
     return JSONB(none_as_null=none_as_null)
 
 
+def sql_in(column: str, values: tuple[str, ...]) -> str:
+    """渲染 CHECK 约束与部分索引谓词里的 ``column IN ('a', 'b')``；取值只能是代码里的常量。"""
+    quoted = ", ".join(f"'{value}'" for value in values)
+    return f"{column} IN ({quoted})"
+
+
 class Base(DeclarativeBase):
     """全部 ORM 实体的基类，统一提供审计时间与软删除字段。
 

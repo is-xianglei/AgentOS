@@ -21,7 +21,8 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type
+from core.runs import RUN_END_REASONS, RUN_PHASES
+from database.base import Base, json_type, sql_in
 
 if TYPE_CHECKING:
     from agent.models import AgentRecord
@@ -29,6 +30,20 @@ if TYPE_CHECKING:
     from user.models import UserRecord
     from workflow.models import WorkflowRecord
     from workspace.models import WorkspaceRecord
+
+# 轮次状态（docs/short-transaction-design.md §6.1）：queued 待认领；
+# needs_attention 是结果未知、需要人工处理的终态。
+TURN_STATUSES = (
+    "queued",
+    "running",
+    "awaiting_interaction",
+    "completed",
+    "failed",
+    "interrupted",
+    "needs_attention",
+)
+# 占写者槽的活跃状态：每会话至多一个，由部分唯一索引保证。
+TURN_ACTIVE_STATUSES = ("queued", "running", "awaiting_interaction")
 
 
 class SessionRecord(Base):
@@ -209,6 +224,11 @@ class SessionMessage(Base):
         nullable=True,
         comment="本次调用实际生效的模型ID，非模型产出的消息为空",
     )
+    stream_offset: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment="写入时事件流已折叠到的offset(落库水位),空表示写入时未记录",
+    )
 
     session: Mapped[SessionRecord] = relationship(back_populates="messages")
     turn: Mapped[SessionTurnRecord | None] = relationship(
@@ -224,9 +244,14 @@ class SessionTurnRecord(Base):
             "memory_context_id",
             name="uq_session_turns_memory_context_id",
         ),
+        CheckConstraint(sql_in("status", TURN_STATUSES), name="ck_session_turns_status"),
         CheckConstraint(
-            "status IN ('running', 'awaiting_interaction', 'completed', 'failed', 'interrupted')",
-            name="ck_session_turns_status",
+            f"phase IS NULL OR {sql_in('phase', RUN_PHASES)}",
+            name="ck_session_turns_phase",
+        ),
+        CheckConstraint(
+            f"end_reason IS NULL OR {sql_in('end_reason', RUN_END_REASONS)}",
+            name="ck_session_turns_end_reason",
         ),
         CheckConstraint(
             "(status = 'completed' AND completed_message_id IS NOT NULL "
@@ -241,6 +266,21 @@ class SessionTurnRecord(Base):
             "ix_session_turns_lease_expires_at",
             "lease_expires_at",
             postgresql_where=text("lease_owner IS NOT NULL"),
+        ),
+        # 写者槽：每会话至多一个活跃轮次，单写者由约束保证而不是靠锁会话行（§6.1）。
+        Index(
+            "uq_session_turns_active_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text(
+                f"{sql_in('status', TURN_ACTIVE_STATUSES)} AND is_deleted = false"
+            ),
+        ),
+        # 调度器按创建先后认领待执行的轮次（§9）。
+        Index(
+            "ix_session_turns_queued",
+            "created_at",
+            postgresql_where=text("status = 'queued'"),
         ),
         {"comment": "Agent交互轮次记录"},
     )
@@ -332,6 +372,29 @@ class SessionTurnRecord(Base):
         server_default=text("0"),
         comment="已分配的最大事件offset,跨多次执行连续递增、不复用",
     )
+    # 持久化执行：最后提交的阶段与它概括的数据同一次提交，孤儿回收据此决定续跑或收尾（§6.2、§6.3）。
+    phase: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        comment=(
+            "执行阶段: queued / preparing / model / tools / finalizing / awaiting_interaction,"
+            "空表示阶段记录上线前的轮次"
+        ),
+    )
+    attempt: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        comment="执行尝试次数,每次认领执行加一,到上限转 failed",
+    )
+    end_reason: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        comment=(
+            "终态原因: completed / user_cancelled / interaction_cancelled / failed / crash_loop / "
+            "needs_attention,未结束或阶段记录上线前为空"
+        ),
+    )
 
     session: Mapped[SessionRecord] = relationship(back_populates="turns")
     messages: Mapped[list[SessionMessage]] = relationship(
@@ -370,3 +433,49 @@ class SessionSnapshot(Base):
     summary: Mapped[str] = mapped_column(Text, comment="压缩摘要")
 
     session: Mapped[SessionRecord] = relationship(back_populates="snapshots")
+
+
+class SessionInputRecord(Base):
+    """运行中追加给 lead 的用户发言：在轮次边界认领即入史，认领后记下入史的轮次与消息（§8.1、§8.2）。"""
+
+    __tablename__ = "session_inputs"
+    __table_args__ = (
+        # 认领只扫未消费的输入，部分索引不随已入史的输入增长。
+        Index(
+            "ix_session_inputs_pending",
+            "session_id",
+            postgresql_where=text("consumed_at IS NULL"),
+        ),
+        {"comment": "会话待消费输入"},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="输入ID")
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        index=True,
+        comment="所属会话ID",
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        comment="发言用户ID",
+    )
+    content: Mapped[str] = mapped_column(Text, comment="发言原文")
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="认领入史时间,空表示待消费",
+    )
+    consumed_turn_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("session_turns.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="认领该输入的轮次ID",
+    )
+    consumed_message_id: Mapped[int | None] = mapped_column(
+        ForeignKey("session_messages.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="认领后写入历史的消息ID",
+    )

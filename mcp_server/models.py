@@ -234,3 +234,20 @@ class McpOAuthTokenRecord(Base):
         nullable=True,
         comment="授权的 scope，用于展示与排查",
     )
+    # 刷新租约（docs/short-transaction-design.md §12.1）：按用户串行刷新靠持租约而不是持行锁跨 HTTP。
+    refresh_lease_owner: Mapped[str | None] = mapped_column(
+        String(160),
+        nullable=True,
+        comment="刷新租约持有者，空表示没有进行中的刷新",
+    )
+    refresh_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="刷新租约到期时间，过期后其他进程可接手刷新",
+    )
+    version: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default=text("1"),
+        comment="token 版本，每次写回新 token 加一，刷新写回以它为条件",
+    )

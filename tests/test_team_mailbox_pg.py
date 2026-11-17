@@ -567,6 +567,8 @@ async def test_recall_ignores_team_turn_starting_message(pg) -> None:
         user_turn, _ = await service.start_turn(
             session, session.user_id, session.workspace_id, "帮我写一份周报"
         )
+        # 用户回合先结束、会话回到空闲，自动回合才能起（每会话至多一个活跃轮次）。
+        user_turn.status = "interrupted"
         session.status = "idle"
         team_turn = await service.start_team_turn(session, "<team-inbox>写手已完成</team-inbox>")
         await db.commit()
