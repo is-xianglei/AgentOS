@@ -3,7 +3,9 @@
 批量 UPDATE 不同步 identity map：调用方需要新值时用 populate_existing 重新读取。
 """
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, DateTime, and_, exists, func, or_, select, update
@@ -14,6 +16,7 @@ from session.models import SessionRecord
 from team.models import (
     LEAD_NAME,
     TeamActivationRecord,
+    TeamMemberMessageRecord,
     TeamMemberRecord,
     TeamMessageRecord,
     TeamRecord,
@@ -411,6 +414,53 @@ class TeamRepository:
             )
         stmt = select(TeamActivationRecord.id).where(condition)
         return list(self.db.scalars(stmt))
+
+    # ----- 队友历史追加表：与 team_members.history 双写，读路径在第 5 步切换 -----
+
+    def list_member_message_bodies(self, member_id: int) -> list[tuple[str, Any]]:
+        """成员已落库的历史消息 (role, content)，按写入顺序。"""
+        stmt = (
+            select(TeamMemberMessageRecord.role, TeamMemberMessageRecord.content)
+            .where(TeamMemberMessageRecord.member_id == member_id)
+            .order_by(TeamMemberMessageRecord.id)
+        )
+        return [(row.role, row.content) for row in self.db.execute(stmt)]
+
+    def add_member_messages(
+        self,
+        member: TeamMemberRecord,
+        activation_id: UUID | None,
+        messages: Sequence[tuple[str, Any]],
+    ) -> None:
+        """按顺序追加历史消息；token 估算口径与会话消息一致。"""
+        if not messages:
+            return
+        self.db.add_all(
+            [
+                TeamMemberMessageRecord(
+                    session_id=member.session_id,
+                    member_id=member.id,
+                    activation_id=activation_id,
+                    role=role,
+                    content=content,
+                    token_estimate=len(str(content)) // 4,
+                )
+                for role, content in messages
+            ]
+        )
+        self.db.flush()
+
+    def soft_delete_member_messages(self, member_id: int) -> None:
+        stmt = (
+            update(TeamMemberMessageRecord)
+            .where(
+                TeamMemberMessageRecord.member_id == member_id,
+                TeamMemberMessageRecord.is_deleted.is_(False),
+            )
+            .values(is_deleted=True, deleted_at=func.now(), updated_at=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        self.db.execute(stmt)
 
     # ----- 协议请求 -----
 

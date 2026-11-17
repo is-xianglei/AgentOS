@@ -650,6 +650,11 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
   （`team/models.py:100-104`）。整体重写的问题不只是 TOAST 开销：历史只能在周期末一次写回，与「每步提交」矛盾。
 - 读：按 `(member_id, id)` 顺序加载，读时修复配对（I8），还原复用 `messages_from_rows`。
 - 迁移回填现有 history JSON 为行，读路径切换后删列（§18 第 12 步）。
+- 第 3 步起双写（读仍走 history，第 5 步切换）：`TeamService.finish_cycle` 写回 history 的同一事务里，由数据层解析同一份
+  history 与追加表对齐——已落库的行是新历史的前缀则只追加其后的部分（记本次激活）；不是前缀（给缺身份块的旧历史补身份块）
+  则软删旧行整段重写、激活 ID 留空。双写在 SAVEPOINT 里，新表收不下（JSONB 不收 `\u0000`，TEXT 里的 history 收得下）时
+  回到 SAVEPOINT 记告警、旧字段照常写回；provider、model、stream_offset 双写期不填（history 里没有）。第 5 步改为每步追加时
+  要先定 `\u0000` 的处理，session_messages 同样存不下它。
 - 被续跑的激活从已落库的行接着跑；末尾已是不带工具调用的 assistant 文本且没有新收件时，直接以该文本收尾、不调模型
   （Anthropic 会把末尾的 assistant 消息当续写前缀）。
 

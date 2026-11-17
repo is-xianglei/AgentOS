@@ -7,13 +7,16 @@
 不持有事件总线，认领任务产生的任务快照随返回值交回，由调用方发出。
 """
 
+import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
+from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException, LeaseLostError
@@ -32,6 +35,8 @@ from team.models import (
 )
 from team.repository import TeamRepository
 from team.subagent_run_repository import SubAgentRunRepository
+
+logger = logging.getLogger(__name__)
 
 # 没有收到 lead 消息时最多连续完成的工作周期数；到达后只转空闲，队友之间的消息不再唤醒它，
 # 防止队友互相对话无限循环，等 lead 发话后清零。
@@ -52,6 +57,19 @@ def fence_activation(db: Session, fence: RunFence) -> None:
     由组装根注册到工作单元网关，在每次带 activation 围栏的写脚本之前执行；失租抛 LeaseLostError。
     """
     fence.verify(TeamRepository(db).lock_activation_lease(fence.run_id, exclusive=fence.exclusive))
+
+
+def parse_member_history(history: str) -> list[tuple[str, Any]]:
+    """队友历史 JSON → [(role, content)]；空串为空历史，其余必须是带 role 的消息对象数组。"""
+    text = history.strip()
+    if not text:
+        return []
+    data = json.loads(text)
+    if not isinstance(data, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("role"), str) for item in data
+    ):
+        raise AgentException.message("队友历史不是消息对象数组")
+    return [(item["role"], item.get("content")) for item in data]
 
 
 class CycleOutcome(StrEnum):
@@ -603,6 +621,7 @@ class TeamService:
             raise AgentException.message("团队成员不存在", {"name": name})
         self._fence(activation_id, owner)
         member.history = history
+        self._sync_member_messages(member, activation_id, history)
         if heard_from_lead:
             member.autonomous_cycles = 1
         else:
@@ -625,6 +644,47 @@ class TeamService:
             )
         self.notify_lead(session_id, name, notice)
         return CycleOutcome.IDLE
+
+    def _sync_member_messages(
+        self,
+        member: TeamMemberRecord,
+        activation_id: UUID,
+        history: str,
+    ) -> None:
+        """双写：让 team_member_messages 与刚写回的 history 逐条一致（§10.1，第 5 步读路径切换前的过渡）。
+
+        历史正常只在末尾追加：已落库的行是新历史的前缀时只追加其后的部分，记本次激活；不是前缀时
+        （如给缺身份块的旧历史在最前面补上身份块）软删旧行、整段重写，分不清哪些是本周期的，激活 ID 留空。
+        写在 SAVEPOINT 里：新表收不下（如 JSONB 不收的 \\u0000）时回到 SAVEPOINT、记告警，旧字段照常提交，
+        下个周期再按前缀对齐。history 由同一个调用方传来，在这里解析才能保证两份内容出自同一份数据。
+        """
+        messages = parse_member_history(history)
+        stored = self.repo.list_member_message_bodies(member.id)
+        appended = messages[: len(stored)] == stored
+        try:
+            with self.db.begin_nested():
+                if appended:
+                    self.repo.add_member_messages(member, activation_id, messages[len(stored) :])
+                else:
+                    self.repo.soft_delete_member_messages(member.id)
+                    self.repo.add_member_messages(member, None, messages)
+        except DataError as exc:
+            logger.warning(
+                "队友历史写入追加表失败，旧字段照常写回，成员 ID=%s",
+                member.id,
+                extra={
+                    "member_id": member.id,
+                    "activation_id": str(activation_id),
+                    "error_type": type(exc.orig).__name__,
+                },
+            )
+            return
+        if not appended:
+            logger.warning(
+                "队友历史不是在末尾追加，追加表已整段重写，成员 ID=%s",
+                member.id,
+                extra={"member_id": member.id, "activation_id": str(activation_id)},
+            )
 
     def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
         """单次激活的周期数用尽：激活结束、成员保持 working，由下一次认领接着干。"""
