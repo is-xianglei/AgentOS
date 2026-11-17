@@ -171,7 +171,7 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 - 阶段 5 起，L1 微压缩返回新列表而不是原地改写入参（主循环入参本就是副本，观测结果一致）；压缩日志的 logger 名从 runtime.compact 变为 harness.app.compaction，正文与 extra 不变。队友的系统提示不追加子代理规格的 critical_reminder，这是现状，已在黄金测试中固化。
 - 阶段 6b 起这些日志的 logger 名改变，正文与 extra 不变：「LLM调用开始/完成」「回合结束」→ runtime.lead_loop；工具权限策略相关 → runtime.tool_execution；人工交互挂起/取消 → runtime.interaction_flow。同时带 agent_id 和 workflow_id、会话不存在两种请求返回 500（AgentException 默认状态码），是现状，已在 HTTP 黄金测试中固化。
 - 静态类型缺口：pyright 不把 SQLAlchemy 的 `Mapped[T]` 视为只读属性，SessionService 无法被静态证明满足 StoredSession 等视图（原 SessionModelOptions 同样如此），由运行期签名比对测试兜底。SessionService 有一个名为 `list` 的方法，Python 3.14 惰性注解求值时会遮蔽类体里的 `list[...]`，对其部分方法调用 inspect.signature / get_type_hints 会抛 TypeError。
-- 已知依赖（有意保留）：memory/jobs/*、memory/recall/service.py、model_service/service.py 仍直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）。memory job 由 Memory Worker 运行（随 API 进程的 lifespan 启动，见 memory/jobs/worker.py），改成注入需要改 Worker 的装配与生命周期，收益不足以抵消风险；这些 feature 包属于外层业务域，不违反 runtime / app / domain 的分层检查。
+- 已知依赖（有意保留）：memory/jobs/*、memory/recall/service.py、model_service/actions.py（第 2 步由 model_service/service.py 拆出的动作层）仍直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）。memory job 由 Memory Worker 运行（随 API 进程的 lifespan 启动，见 memory/jobs/worker.py），改成注入需要改 Worker 的装配与生命周期，收益不足以抵消风险；这些 feature 包属于外层业务域，不违反 runtime / app / domain 的分层检查。
 
 ## 8. 阶段
 

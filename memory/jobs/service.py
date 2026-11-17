@@ -89,10 +89,12 @@ class MemoryJobService:
         # 由调用方的 SAVEPOINT 隔离,不影响主链路。
         from model_service.service import ModelService
 
-        provider = await ModelService(self.db).select_provider(
-            turn.workspace_id,
-            turn.user_id,
-            scenario="memory_extractor",
+        provider = await self.db.run_sync(
+            lambda sync_db: ModelService(sync_db).select_provider(
+                turn.workspace_id,
+                turn.user_id,
+                scenario="memory_extractor",
+            )
         )
         payload: dict[str, str] = {"mode": mode}
         if provider is not None:
@@ -186,10 +188,12 @@ class MemoryJobService:
         # Dream 直接按自身场景解析,不再继承 Extractor 的模型配置。
         from model_service.service import ModelService
 
-        provider = await ModelService(self.db).select_provider(
-            space.workspace_id,
-            space.user_id,
-            scenario="memory_dream",
+        provider = await self.db.run_sync(
+            lambda sync_db: ModelService(sync_db).select_provider(
+                space.workspace_id,
+                space.user_id,
+                scenario="memory_dream",
+            )
         )
         payload: dict[str, str] = {}
         if provider is not None:

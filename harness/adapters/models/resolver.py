@@ -40,8 +40,13 @@ class DatabaseModelResolver:
         工作区端点未指定思考强度时按 fast 处理；.env 端点未指定时沿用 {provider}_thinking_*。
         """
         if workspace_id is not None:
-            record = await ModelService(self.db).select_provider(
-                workspace_id, user_id, provider_id, scenario
+            record = await self.db.run_sync(
+                lambda sync_db: ModelService(sync_db).select_provider(
+                    workspace_id,
+                    user_id,
+                    provider_id,
+                    scenario,
+                )
             )
             if record is not None:
                 return build_resolved_model(record, effort)

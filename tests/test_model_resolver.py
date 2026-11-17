@@ -5,7 +5,7 @@
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import BaseModel
@@ -22,8 +22,10 @@ from harness.adapters.models.resolver import DatabaseModelResolver
 from harness.app.ports import Effort, ModelSettings, ResolvedModel
 from harness.domain.context import Context, PromptBlock, messages_from_rows
 from harness.domain.messages import AssistantMessage, ToolResult, UserMessage
+from model_service.actions import build_model
 from model_service.models import ModelProviderRecord
 from model_service.service import ModelService
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -156,7 +158,7 @@ def test_build_resolved_model_carries_endpoint_metadata() -> None:
 
 
 def test_model_service_build_model_delegates_to_builder() -> None:
-    resolved = ModelService.build_model(_record(), Effort.FAST)
+    resolved = build_model(_record(), Effort.FAST)
     assert resolved.settings.effort is Effort.FAST
     assert resolved.client._thinking_kwargs(Effort.FAST) == {
         "extra_body": {"thinking": {"type": "disabled"}}
@@ -164,16 +166,16 @@ def test_model_service_build_model_delegates_to_builder() -> None:
 
 
 async def test_resolver_database_path_uses_workspace_endpoint(monkeypatch) -> None:
-    select = AsyncMock(return_value=_record(context_length=4096))
+    select = Mock(return_value=_record(context_length=4096))
     monkeypatch.setattr(ModelService, "select_provider", select)
     env_factory = AsyncMock()
     monkeypatch.setattr(resolver_module, "create_model_client", env_factory)
 
-    resolved = await DatabaseModelResolver(object()).resolve(
+    resolved = await DatabaseModelResolver(RunSyncSession()).resolve(
         2, 3, "subagent", provider_id="provider-1", effort=Effort.MAX
     )
 
-    assert select.await_args.args == (2, 3, "provider-1", "subagent")
+    assert select.call_args.args == (2, 3, "provider-1", "subagent")
     assert resolved.provider_record_id == "provider-1"
     assert resolved.context_length == 4096
     assert resolved.settings == ModelSettings(model_id="db-model", effort=Effort.MAX)
@@ -181,13 +183,15 @@ async def test_resolver_database_path_uses_workspace_endpoint(monkeypatch) -> No
 
 
 async def test_resolver_env_path_keeps_client_unmodified(monkeypatch) -> None:
-    monkeypatch.setattr(ModelService, "select_provider", AsyncMock(return_value=None))
+    monkeypatch.setattr(ModelService, "select_provider", Mock(return_value=None))
     monkeypatch.setattr(app_settings, "llm_provider", "openai")
     monkeypatch.setattr(app_settings, "openai_api_key", "env-key")
     monkeypatch.setattr(app_settings, "openai_model", "gpt-env")
     monkeypatch.setattr(app_settings, "openai_compact_model", "gpt-compact")
 
-    resolved = await DatabaseModelResolver(object()).resolve(2, 3, "compact", effort=Effort.MAX)
+    resolved = await DatabaseModelResolver(RunSyncSession()).resolve(
+        2, 3, "compact", effort=Effort.MAX
+    )
 
     assert resolved.provider_record_id is None and resolved.context_length is None
     assert resolved.settings == ModelSettings(model_id="gpt-compact", effort=Effort.MAX)
@@ -198,20 +202,20 @@ async def test_resolver_env_path_keeps_client_unmodified(monkeypatch) -> None:
 
 
 async def test_resolver_without_workspace_skips_database(monkeypatch) -> None:
-    select = AsyncMock()
+    select = Mock()
     monkeypatch.setattr(ModelService, "select_provider", select)
     monkeypatch.setattr(
         resolver_module, "create_model_client", lambda **_: SimpleNamespace(model="m")
     )
-    resolved = await DatabaseModelResolver(object()).resolve(None, None, "agent")
+    resolved = await DatabaseModelResolver(RunSyncSession()).resolve(None, None, "agent")
     assert resolved.settings == ModelSettings(model_id="m")
-    select.assert_not_awaited()
+    select.assert_not_called()
 
 
 async def test_resolver_for_session_rejects_unknown_effort(monkeypatch) -> None:
-    monkeypatch.setattr(ModelService, "select_provider", AsyncMock(return_value=_record()))
+    monkeypatch.setattr(ModelService, "select_provider", Mock(return_value=_record()))
     session = SimpleNamespace(
         workspace_id=2, user_id=3, model_provider_id=None, extra={}, thinking_effort="off"
     )
     with pytest.raises(AgentException, match="未知的思考强度档位"):
-        await DatabaseModelResolver(object()).for_session(session, "agent")
+        await DatabaseModelResolver(RunSyncSession()).for_session(session, "agent")

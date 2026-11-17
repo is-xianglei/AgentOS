@@ -45,7 +45,7 @@ from memory.jobs.extraction import (
 )
 from memory.recall.service import MemoryRecallService
 from memory.repository import MemoryCatalogEntry
-from model_service.service import ModelService
+from model_service import actions as model_actions
 from tests.fixtures.model_calls import stream_messages, structured, thinking_off, thinking_on
 
 pytestmark = pytest.mark.anyio
@@ -590,13 +590,11 @@ async def test_model_ping_output_unchanged_for_every_sdk_error(
 ):
     sdk_exc = make_exc()
     client = _streaming_client(monkeypatch, provider, sdk_exc, open_fails=False)
-    monkeypatch.setattr(
-        ModelService, "build_model", staticmethod(lambda *_: ResolvedModel.from_client(client))
-    )
+    monkeypatch.setattr(model_actions, "build_model", lambda *_: ResolvedModel.from_client(client))
     expected_error, expected_type, expected_status = _legacy_ping_output(sdk_exc)
 
-    with caplog.at_level("WARNING", logger="model_service.service"):
-        result = await ModelService(None).ping(SimpleNamespace(provider_type="chat"))
+    with caplog.at_level("WARNING", logger="model_service.actions"):
+        result = await model_actions.ping(SimpleNamespace(provider_type="chat"))
 
     assert result.success is False
     assert result.error == expected_error

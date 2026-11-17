@@ -2,7 +2,7 @@
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
@@ -27,6 +27,7 @@ from harness.app.ports import (
 )
 from harness.domain.prompts.lead import TURBO_PROMPT
 from harness.domain.roles.subagent import AgentType
+from model_service.actions import build_model
 from model_service.models import ModelProviderRecord
 from model_service.service import ModelService
 from runtime.agent import AgentRuntime
@@ -36,6 +37,7 @@ from session.schemas import SessionRenameRequest, SessionSendMessageRequest
 from session.service import SessionService
 from tests.fixtures.harness_factory import make_agent_runtime, platform_tools
 from tests.fixtures.model_calls import structured, thinking_off, thinking_on
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -50,6 +52,13 @@ def _provider(provider="openai", extra=None):
 def _record(provider="openai", extra=None):
     """build_model 需要真实 ORM 实例（读取 provider_id 等字段），其余用例沿用 SimpleNamespace。"""
     return ModelProviderRecord(**vars(_provider(provider, extra)))
+
+
+def _db() -> RunSyncSession:
+    """会话服务的数据库替身：模型选择经 run_sync 过渡调用，改写选项后 flush。"""
+    db = RunSyncSession()
+    db.flush = AsyncMock()
+    return db
 
 
 def _session(**kwargs):
@@ -71,9 +80,9 @@ def test_patch_distinguishes_default_reset_and_missing_options():
 
 
 async def test_turbo_rejects_native_default_before_mutating_session(monkeypatch):
-    select = AsyncMock(return_value=_provider())
+    select = Mock(return_value=_provider())
     monkeypatch.setattr(ModelService, "select_provider", select)
-    db = SimpleNamespace(flush=AsyncMock())
+    db = _db()
     session = _session()
     with pytest.raises(AgentException, match="关闭思考"):
         await SessionService(db).apply_model_options(
@@ -85,11 +94,11 @@ async def test_turbo_rejects_native_default_before_mutating_session(monkeypatch)
 
 
 async def test_turbo_locks_fast_and_keeps_explicit_provider(monkeypatch):
-    monkeypatch.setattr(ModelService, "select_provider", AsyncMock(
+    monkeypatch.setattr(ModelService, "select_provider", Mock(
         return_value=_provider(extra={"fast_reasoning_effort": "none"}),
     ))
     session = _session()
-    await SessionService(SimpleNamespace(flush=AsyncMock())).apply_model_options(
+    await SessionService(_db()).apply_model_options(
         session, 3, 2, {"mode_slug": "turbo", "thinking_effort": "high",
                         "model_provider_id": "provider-a"},
     )
@@ -98,27 +107,27 @@ async def test_turbo_locks_fast_and_keeps_explicit_provider(monkeypatch):
 
 
 async def test_omitted_options_preserve_model_and_explicit_null_resets(monkeypatch):
-    selected = AsyncMock(return_value=_provider())
+    selected = Mock(return_value=_provider())
     monkeypatch.setattr(ModelService, "select_provider", selected)
     session = _session()
     session.model_provider_id = "old"
     session.extra = {"model_provider_override": True}
-    service = SessionService(SimpleNamespace(flush=AsyncMock()))
+    service = SessionService(_db())
     await service.apply_model_options(session, 3, 2, {})
-    assert selected.await_args.args[2] == "old"
+    assert selected.call_args.args[2] == "old"
     await service.apply_model_options(session, 3, 2, {"model_provider_id": None})
-    assert selected.await_args.args[2] is None
+    assert selected.call_args.args[2] is None
     assert session.extra["model_provider_override"] is False
 
 
 async def test_workflow_uses_role_and_rejects_turbo(monkeypatch):
-    selected = AsyncMock(return_value=_provider())
+    selected = Mock(return_value=_provider())
     monkeypatch.setattr(ModelService, "select_provider", selected)
     session = _session()
     session.workflow_id = 8
-    service = SessionService(SimpleNamespace(flush=AsyncMock()))
+    service = SessionService(_db())
     await service.apply_model_options(session, 3, 2, {})
-    assert selected.await_args.args[3] == "workflow"
+    assert selected.call_args.args[3] == "workflow"
     with pytest.raises(AgentException, match="标准模式"):
         await service.apply_model_options(session, 3, 2, {"mode_slug": "turbo"})
 
@@ -234,7 +243,7 @@ def test_openai_wire_mapping_preserves_protocol_and_value_type(
 
 
 def test_build_model_honors_native_fast_mapping():
-    resolved = ModelService.build_model(
+    resolved = build_model(
         _record(extra={"fast_reasoning_effort": "none"}), Effort.FAST
     )
     assert resolved.client._thinking_kwargs(resolved.settings.effort) == {

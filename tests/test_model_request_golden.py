@@ -4,8 +4,9 @@
 messages.create、chat.completions.create、chat.completions.parse 的全部 kwargs，
 与 tests/fixtures/model_request_golden.py 的字面量逐项比对（含嵌套字典键序）。
 字面量由阶段 2b 重构前的代码实际产出生成；此后只允许改动本文件「驱动」一节
-（如何解析客户端、如何组装调用参数），字面量一个都不许改。重构前就抛异常的组合，
-固化的是异常类型、文案与详情。
+（如何解析客户端、如何组装调用参数），字面量一个都不许改；替身只在 docs/short-transaction-design.md
+§18 第 2 步按 §17 的原因替换（模型选择改同步、经 run_sync 过渡调用，连通性测试挪到 model_service/actions.py）。
+重构前就抛异常的组合，固化的是异常类型、文案与详情。
 """
 
 from collections.abc import Awaitable, Callable
@@ -14,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import anthropic
@@ -42,6 +43,7 @@ from memory.jobs.dream import MemoryDreamService
 from memory.jobs.extraction import MemoryExtractionService
 from memory.recall.service import MemoryRecallService
 from memory.repository import MemoryCatalogEntry
+from model_service.actions import ping
 from model_service.models import ModelProviderRecord
 from model_service.service import ModelService
 from runtime.agent import AgentRuntime
@@ -51,6 +53,7 @@ from runtime.workflow import LlmRoutingOrchestrator, ParallelOrchestrator
 from session.service import SessionService
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
 from tests.fixtures.model_request_golden import EXPECTED
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -417,7 +420,7 @@ async def _resolve(
     effort: str | None,
 ) -> ResolvedModel:
     """经模型解析器拿到可调用的句柄（工作区数据库优先，回落 .env）。"""
-    return await DatabaseModelResolver(object()).resolve(
+    return await DatabaseModelResolver(RunSyncSession()).resolve(
         workspace_id, 3, scenario, effort=Effort.parse(effort)
     )
 
@@ -474,7 +477,7 @@ def _apply(monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]) -> None:
 def _use_endpoint(monkeypatch: pytest.MonkeyPatch, endpoint: _Endpoint | None) -> None:
     """让工作区模型选择返回给定端点；None 表示工作区没有可用配置，回落 .env。"""
     record = None if endpoint is None else _record(endpoint)
-    monkeypatch.setattr(ModelService, "select_provider", AsyncMock(return_value=record))
+    monkeypatch.setattr(ModelService, "select_provider", Mock(return_value=record))
 
 
 _ENV_SOURCES: dict[str, dict[str, Any]] = {
@@ -588,7 +591,7 @@ _register(
 
 async def _probe(record: ModelProviderRecord) -> None:
     """模型连通性测试：失败不抛出，只看发出去的请求。"""
-    await ModelService(None).ping(record)
+    await ping(record)
 
 
 def _probe_case(endpoint: _Endpoint):
@@ -693,7 +696,7 @@ class _FixedDate(date):
 
 async def _configured_agent(session: Any) -> AgentRuntime:
     """经真实 __init__ 与 _configure_agent 解析主 Agent 与压缩客户端，再换掉数据库依赖。"""
-    runtime = make_agent_runtime(object(), user_id=3, workspace_id=2)
+    runtime = make_agent_runtime(RunSyncSession(), user_id=3, workspace_id=2)
     await runtime._configure_agent(session)
     runtime.configuration = replace(runtime.configuration, tools=ToolSet([EchoTool()]))
     runtime.bus = SimpleNamespace(emit=AsyncMock())
@@ -740,7 +743,7 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
         spec = get_subagent_spec(agent_type)
         if spec_model is not None:
             spec = replace(spec, model=spec_model)
-        runner = make_subagent_runner(object())
+        runner = make_subagent_runner(RunSyncSession())
         settings = await runner._configure_model(1, spec, 2, 3)
         assembler = TurnEventAssembler(ORCHESTRATOR_ACTOR, 1, turn_id=_TURN_ID)
         role = SubAgent(spec=replace(spec, system_prompt="子代理系统提示", critical_reminder=""))
@@ -753,7 +756,7 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
 
 def _workflow_deps() -> dict[str, Any]:
     return {
-        "db": object(), "bus": SimpleNamespace(emit=AsyncMock()), "user_id": 3,
+        "db": RunSyncSession(), "bus": SimpleNamespace(emit=AsyncMock()), "user_id": 3,
         "workspace_id": 2, "session_id": 1, "turn_id": _TURN_ID, "workflow_id": 8,
         "members": (), "runners": make_subagent_runner, "session_factory": AsyncMock(),
     }
@@ -762,7 +765,7 @@ def _workflow_deps() -> dict[str, Any]:
 async def _workflow_model(world: str, effort: str) -> dict[str, Any]:
     """WorkflowRuntime._build_orchestrator 与准入阶段共用的会话级解析。"""
     session = _session(effort, workflow_id=8)
-    resolved = await DatabaseModelResolver(object()).for_session(session, "workflow")
+    resolved = await DatabaseModelResolver(RunSyncSession()).for_session(session, "workflow")
     return {"llm": resolved.client, "model_settings": resolved.settings}
 
 
@@ -790,7 +793,7 @@ def _selector_case(world: str):
         entry = MemoryCatalogEntry(
             id=1, version=1, memory_key="k", memory_type="user", name="偏好", description="简洁"
         )
-        selection = await MemoryRecallService(object())._select_memory_ids(
+        selection = await MemoryRecallService(RunSyncSession())._select_memory_ids(
             2, 3, (entry,), ["你好"]
         )
         return {"memory_ids": list(selection.memory_ids), "reason": selection.degraded_reason}
@@ -808,7 +811,7 @@ def _job(job_type: str, model: str | None, provider_id: str | None) -> SimpleNam
 
 def _extraction_service(job: SimpleNamespace) -> MemoryExtractionService:
     """prepare() 只读仓储，换成返回固定来源的替身。"""
-    service = MemoryExtractionService(object())
+    service = MemoryExtractionService(RunSyncSession())
     session = SimpleNamespace(id=1, user_id=3, workspace_id=2)
     turn = SimpleNamespace(
         id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, status="completed",
@@ -833,7 +836,7 @@ def _extraction_service(job: SimpleNamespace) -> MemoryExtractionService:
 
 
 def _dream_service(job: SimpleNamespace) -> MemoryDreamService:
-    service = MemoryDreamService(object())
+    service = MemoryDreamService(RunSyncSession())
     space = SimpleNamespace(id=5, workspace_id=2, user_id=3, catalog_version=4)
     entry = SimpleNamespace(
         item_id=1, revision_id=7, version=1, memory_key="tea", memory_type="user",

@@ -12,6 +12,7 @@ from api.deps import (
     get_db,
 )
 from core.responses import ApiResponse, ok
+from model_service import actions
 from model_service.schemas import (
     ModelPreferencesRequest,
     ModelProbeRequest,
@@ -39,7 +40,10 @@ async def schemas(request: Request, user: User, workspace_id: Workspace):
 
 @router.get("/providers", response_model=ApiResponse[list[ModelProviderResponse]])
 async def providers(request: Request, db: Database, user: Admin, workspace_id: Workspace):
-    return ok(await ModelService(db).list_providers(workspace_id), request)
+    return ok(
+        await db.run_sync(lambda sync_db: ModelService(sync_db).list_providers(workspace_id)),
+        request,
+    )
 
 
 @router.post("/providers", response_model=ApiResponse[ModelProviderResponse])
@@ -50,7 +54,7 @@ async def create_provider(
     user: Admin,
     workspace_id: Workspace,
 ):
-    return ok(await ModelService(db).save_provider(workspace_id, payload), request)
+    return ok(await actions.save_provider(db, workspace_id, payload), request)
 
 
 @router.put("/providers/{provider_id}", response_model=ApiResponse[ModelProviderResponse])
@@ -62,7 +66,7 @@ async def update_provider(
     user: Admin,
     workspace_id: Workspace,
 ):
-    return ok(await ModelService(db).save_provider(workspace_id, payload, provider_id), request)
+    return ok(await actions.save_provider(db, workspace_id, payload, provider_id), request)
 
 
 @router.delete("/providers/{provider_id}", response_model=ApiResponse[dict[str, bool]])
@@ -73,7 +77,9 @@ async def delete_provider(
     user: Admin,
     workspace_id: Workspace,
 ):
-    await ModelService(db).delete_provider(workspace_id, provider_id)
+    await db.run_sync(
+        lambda sync_db: ModelService(sync_db).delete_provider(workspace_id, provider_id)
+    )
     return ok({"deleted": True}, request)
 
 
@@ -85,7 +91,7 @@ async def test_provider(
     user: Admin,
     workspace_id: Workspace,
 ):
-    return ok(await ModelService(db).test_provider(workspace_id, provider_id), request)
+    return ok(await actions.test_provider(db, workspace_id, provider_id), request)
 
 
 @router.post("/providers/detect-context", response_model=ApiResponse[dict[str, Any]])
@@ -96,7 +102,7 @@ async def detect_context(
     user: Admin,
     workspace_id: Workspace,
 ):
-    return ok(await ModelService(db).detect_context(workspace_id, payload), request)
+    return ok(await actions.detect_context(db, workspace_id, payload), request)
 
 
 @router.post("/providers/detect-reasoning", response_model=ApiResponse[dict[str, Any]])
@@ -107,12 +113,15 @@ async def detect_reasoning(
     user: Admin,
     workspace_id: Workspace,
 ):
-    return ok(await ModelService(db).detect_reasoning(workspace_id, payload), request)
+    return ok(await actions.detect_reasoning(db, workspace_id, payload), request)
 
 
 @router.get("/roles", response_model=ApiResponse[list[ModelRoleResponse]])
 async def roles(request: Request, db: Database, user: Admin, workspace_id: Workspace):
-    return ok(await ModelService(db).list_roles(workspace_id), request)
+    return ok(
+        await db.run_sync(lambda sync_db: ModelService(sync_db).list_roles(workspace_id)),
+        request,
+    )
 
 
 @router.put("/roles/{role_key}", response_model=ApiResponse[dict[str, bool]])
@@ -124,7 +133,10 @@ async def assign_role(
     user: Admin,
     workspace_id: Workspace,
 ):
-    await ModelService(db).assign_role(workspace_id, role_key, payload.provider_id)
+    provider_id = payload.provider_id
+    await db.run_sync(
+        lambda sync_db: ModelService(sync_db).assign_role(workspace_id, role_key, provider_id)
+    )
     return ok({"assigned": True}, request)
 
 
@@ -136,13 +148,20 @@ async def unassign_role(
     user: Admin,
     workspace_id: Workspace,
 ):
-    await ModelService(db).assign_role(workspace_id, role_key, None)
+    await db.run_sync(
+        lambda sync_db: ModelService(sync_db).assign_role(workspace_id, role_key, None)
+    )
     return ok({"assigned": False}, request)
 
 
 @router.get("/preferences", response_model=ApiResponse[ModelPreferencesRequest])
 async def preferences(request: Request, db: Database, user: User, workspace_id: Workspace):
-    return ok(await ModelService(db).preferences(workspace_id, user.id), request)
+    return ok(
+        await db.run_sync(
+            lambda sync_db: ModelService(sync_db).preferences(workspace_id, user.id)
+        ),
+        request,
+    )
 
 
 @router.put("/preferences", response_model=ApiResponse[ModelPreferencesRequest])
@@ -153,15 +172,22 @@ async def update_preferences(
     user: User,
     workspace_id: Workspace,
 ):
-    preferences = await ModelService(db).preferences(
-        workspace_id,
-        user.id,
-        payload.default_model_provider_id,
-        update=True,
+    preferences = await db.run_sync(
+        lambda sync_db: ModelService(sync_db).preferences(
+            workspace_id,
+            user.id,
+            payload.default_model_provider_id,
+            update=True,
+        )
     )
     return ok(preferences, request)
 
 
 @router.get("/capabilities", response_model=ApiResponse[dict[str, Any]])
 async def capabilities(request: Request, db: Database, user: User, workspace_id: Workspace):
-    return ok(await ModelService(db).capabilities(workspace_id, user.id), request)
+    return ok(
+        await db.run_sync(
+            lambda sync_db: ModelService(sync_db).capabilities(workspace_id, user.id)
+        ),
+        request,
+    )

@@ -1,38 +1,27 @@
-"""模型服务业务规则与工作区隔离。"""
+"""模型服务的数据层：供应商与角色的业务规则与工作区隔离（docs/short-transaction-design.md §3.1）。
 
-import asyncio
-import io
-import logging
-import math
-import time
-import wave
-from contextlib import aclosing
-from dataclasses import replace
+连通性探测与上游元数据探测要发 HTTP 或调模型，在动作层 model_service/actions.py；
+这里只读写数据库，保存时的测试结果由动作层测完后交回。
+"""
+
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.errors import AgentException
-from harness.app.ports import Effort, ResolvedModel, error_type_name
-from harness.domain.context import Context
-from harness.domain.messages import UserMessage
 from model_service.models import ModelProviderRecord, ModelRoleRecord
 from model_service.policy import (
     MODES,
-    REASONING_KEYS,
     fast_capabilities,
     reasoning_capabilities,
-    validate_reasoning_config,
 )
 from model_service.repository import ModelServiceRepository
 from model_service.schemas import (
-    ModelProbeRequest,
     ModelProviderInput,
     ModelProviderResponse,
     ModelProviderUpdate,
-    ModelTestResponse,
 )
 from user.service import UserService
 
@@ -46,9 +35,6 @@ ROLE_LABELS = {
     "memory_dream": "记忆整理",
     "workflow": "工作流",
 }
-logger = logging.getLogger(__name__)
-# 对话模型连通性测试的输出上限：只需要一句极短回复。
-_PROBE_MAX_TOKENS = 32
 # 只声明项目现有适配器实际支持的协议，避免原生或云平台入口保存后才发现不能运行。
 # 每项依次为：供应商标识、显示名、默认服务地址、是否自动填充地址、是否必须填写密钥。
 _PROVIDERS = [
@@ -104,12 +90,31 @@ def public_provider(record: ModelProviderRecord) -> ModelProviderResponse:
     return ModelProviderResponse.model_validate(data)
 
 
+@dataclass(frozen=True)
+class ProviderSaveInput:
+    """保存供应商的完整输入：部分更新已用已保存的值补齐，key 是最终生效的密钥。"""
+
+    existing: ModelProviderRecord | None
+    payload: ModelProviderInput
+    key: str
+
+
+@dataclass(frozen=True)
+class ProviderSavePlan:
+    """通过校验的保存计划；needs_test 时动作层先用 candidate 做连通性测试，通过后再写库。"""
+
+    existing: ModelProviderRecord | None
+    candidate: ModelProviderRecord
+    values: dict[str, Any]
+    needs_test: bool
+
+
 class ModelService:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
         self.repo = ModelServiceRepository(db)
 
-    async def require_provider(
+    def require_provider(
         self,
         workspace_id: int,
         provider_id: str,
@@ -117,91 +122,26 @@ class ModelService:
         chat: bool = False,
     ) -> ModelProviderRecord:
         """按工作区查询供应商；chat=True 时还要求是已启用的对话模型。"""
-        record = await self.repo.get_provider(workspace_id, provider_id)
+        record = self.repo.get_provider(workspace_id, provider_id)
         if record is None or record.is_deleted:
             raise AgentException.message("模型供应商不存在或不属于当前工作区", status_code=404)
         if chat and (not record.is_active or record.provider_type != "chat"):
             raise AgentException.message("请选择已启用的对话模型", status_code=400)
         return record
 
-    async def list_providers(self, workspace_id: int) -> list[ModelProviderResponse]:
-        return [public_provider(row) for row in await self.repo.list_providers(workspace_id)]
+    def list_providers(self, workspace_id: int) -> list[ModelProviderResponse]:
+        return [public_provider(row) for row in self.repo.list_providers(workspace_id)]
 
-    def _validate_provider(self, payload: ModelProviderInput, key: str) -> None:
-        """保存或探测前的统一校验；key 为最终生效的密钥（可能沿用已保存的值）。"""
-        specs = {spec["id"]: spec for spec in provider_schemas()}
-        spec = specs.get(payload.provider)
-        if spec is None or payload.provider_type not in spec["supports_types"]:
-            raise AgentException.message("不支持该供应商协议或用途", status_code=400)
-        if not payload.display_name or not payload.model_name:
-            raise AgentException.message("显示名称和模型名不能为空", status_code=400)
-        if not payload.base_url:
-            raise AgentException.message("模型服务地址不能为空", status_code=400)
-
-        # 地址里不允许带凭据或查询参数，避免密钥混进地址后被保存、展示或写入日志。
-        url_error = "模型服务地址须为无凭据、查询参数的 HTTP 或 HTTPS 地址"
-        try:
-            url = httpx.URL(payload.base_url)
-            url_is_valid = (
-                url.scheme in {"http", "https"}
-                and bool(url.host)
-                and not url.userinfo
-                and not url.query
-                and not url.fragment
-            )
-        except (httpx.InvalidURL, ValueError) as exc:
-            raise AgentException.message(url_error, status_code=400) from exc
-        if not url_is_valid:
-            raise AgentException.message(url_error, status_code=400)
-
-        if spec["api_key_required"] and not key:
-            raise AgentException.message("请填写模型服务密钥", status_code=400)
-        if key.startswith("****"):
-            raise AgentException.message("密钥掩码不能用作模型服务密钥", status_code=400)
-        if payload.extra_config.get("api_protocol") not in {None, "chat_completions"}:
-            raise AgentException.message(
-                "当前支持 Chat Completions 或 Anthropic 原生消息协议", status_code=400
-            )
-        validate_reasoning_config(payload.extra_config, payload.provider_type)
-        if payload.extra_config.get("thinking_protocol") not in {
-            None, "openai", "deepseek", "chat_template",
-        }:
-            raise AgentException.message("不支持该思考参数协议", status_code=400)
-        if payload.provider == "anthropic":
-            from core.config import settings
-
-            # Anthropic 的思考预算按 token 计，须不少于 1024 且小于单次最大输出。
-            max_tokens = settings.llm_default_max_tokens
-            if "thinking_budget_tokens" in payload.extra_config:
-                budget = payload.extra_config["thinking_budget_tokens"]
-                if type(budget) is not int or not 1024 <= budget < max_tokens:
-                    raise AgentException.message(
-                        "Anthropic 思考预算须为至少1024且小于最大输出限制的整数",
-                        status_code=400,
-                    )
-            # 档位映射成整数时同样是思考预算，适用相同范围；字符串档位名不受此限。
-            levels = reasoning_capabilities(payload.extra_config)["reasoning_effort_levels"]
-            values = [row["value"] for row in levels]
-            for value in values:
-                if type(value) is int and not 1024 <= value < max_tokens:
-                    raise AgentException.message(
-                        "Anthropic 思考预算须至少为1024且小于最大输出限制",
-                        status_code=400,
-                    )
-        context = payload.extra_config.get("context_length")
-        if context is not None and (type(context) is not int or context <= 0):
-            raise AgentException.message("上下文窗口必须为正整数", status_code=400)
-
-    async def save_provider(
+    def resolve_save_input(
         self,
         workspace_id: int,
         payload: ModelProviderInput | ModelProviderUpdate,
         provider_id: str | None = None,
-    ) -> ModelProviderResponse:
-        """新建或更新供应商；连接参数变化时先做连通性测试，测试失败不落库。"""
+    ) -> ProviderSaveInput:
+        """保存第一步：读出已保存的供应商，部分更新用已保存的值补齐，算出最终生效的密钥。"""
         existing = None
         if provider_id:
-            existing = await self.require_provider(workspace_id, provider_id)
+            existing = self.require_provider(workspace_id, provider_id)
 
         # 部分更新：用已保存的值补齐未提交字段，再按完整输入统一校验。
         if isinstance(payload, ModelProviderUpdate):
@@ -221,12 +161,16 @@ class ModelService:
             key = payload.api_key.get_secret_value().strip()
         if not key and existing is not None:
             key = existing.api_key
-        self._validate_provider(payload, key)
+        return ProviderSaveInput(existing=existing, payload=payload, key=key)
 
+    def plan_save(self, workspace_id: int, save: ProviderSaveInput) -> ProviderSavePlan:
+        """保存第二步（输入已由动作层校验）：核对角色引用，算出要写的值与是否需要连通性测试。"""
+        existing = save.existing
+        payload = save.payload
         # 被模型角色引用的供应商不能停用或改用途，否则角色会指向不可用的模型。
         if existing and (existing.provider_type != payload.provider_type or not payload.is_active):
-            role_rows = await self.repo.list_roles(workspace_id)
-            roles = [row.role_key for row in role_rows if row.provider_id == provider_id]
+            role_rows = self.repo.list_roles(workspace_id)
+            roles = [row.role_key for row in role_rows if row.provider_id == existing.provider_id]
             if roles:
                 raise AgentException.message(
                     "请先解除模型角色指派，再停用或修改用途",
@@ -235,7 +179,7 @@ class ModelService:
                 )
         values = payload.model_dump(exclude={"api_key"})
         values["base_url"] = values["base_url"].rstrip("/")
-        values["api_key"] = key
+        values["api_key"] = save.key
         connection_fields = (
             "provider",
             "provider_type",
@@ -255,24 +199,33 @@ class ModelService:
             )
         # 用临时对象做连通性测试，测试失败时已保存的记录保持不变。
         candidate = ModelProviderRecord(workspace_id=workspace_id, **values)
-        if needs_test:
-            result = await self.ping(candidate)
-            if not result.success:
-                raise AgentException.message(
-                    "模型服务连通性校验失败", {"error": result.error}, status_code=400
-                )
-            values["last_tested_at"] = datetime.now(UTC)
+        return ProviderSavePlan(
+            existing=existing,
+            candidate=candidate,
+            values=values,
+            needs_test=needs_test,
+        )
+
+    def apply_save(
+        self,
+        plan: ProviderSavePlan,
+        tested_at: datetime | None,
+    ) -> ModelProviderResponse:
+        """保存第三步：按计划写库；tested_at 非空表示保存前的连通性测试已通过。"""
+        values = dict(plan.values)
+        if tested_at is not None:
+            values["last_tested_at"] = tested_at
             values["last_test_status"] = "success"
-        record = existing or candidate
+        record = plan.existing or plan.candidate
         for name, value in values.items():
             setattr(record, name, value)
-        await self.repo.save(record)
+        self.repo.save(record)
         return public_provider(record)
 
-    async def delete_provider(self, workspace_id: int, provider_id: str) -> None:
+    def delete_provider(self, workspace_id: int, provider_id: str) -> None:
         """软删除供应商，仍被模型角色引用时拒绝。"""
-        record = await self.require_provider(workspace_id, provider_id)
-        role_rows = await self.repo.list_roles(workspace_id)
+        record = self.require_provider(workspace_id, provider_id)
+        role_rows = self.repo.list_roles(workspace_id)
         roles = [row.role_key for row in role_rows if row.provider_id == provider_id]
         if roles:
             raise AgentException.message(
@@ -280,132 +233,21 @@ class ModelService:
                 {"roles": roles},
                 status_code=409,
             )
-        await self.repo.delete(record)
+        self.repo.delete(record)
 
-    async def ping(self, record: ModelProviderRecord) -> ModelTestResponse:
-        """用最小请求测试连通性；任何失败都转换为不含敏感信息的结果，不向上抛出。"""
-        started = time.perf_counter()
-        try:
-            if record.provider_type == "chat":
-                await self._probe_chat(record)
-            else:
-                await self._probe_http(record)
-            return ModelTestResponse(
-                success=True, latency_ms=round((time.perf_counter() - started) * 1000)
-            )
-        except Exception as exc:
-            # 上游异常可能包含密钥或连接串，只向客户端暴露分类后的安全信息。
-            status = getattr(exc, "status_code", None)
-            # 中立 LLM 异常取原始 SDK 类名,保持对外文案与日志字段口径不变。
-            exception_type = error_type_name(exc)
-            error = f"上游 HTTP {status}" if status else f"无法连接模型服务（{exception_type}）"
-            logger.warning(
-                "模型服务测试失败",
-                extra={"exception_type": exception_type, "upstream_status": status},
-            )
-            return ModelTestResponse(
-                success=False,
-                latency_ms=round((time.perf_counter() - started) * 1000),
-                error=error,
-            )
-
-    async def _probe_chat(self, record: ModelProviderRecord) -> None:
-        """对话模型：发一条极短消息，要求流式输出产出有效的终局结果。"""
-        resolved = self.build_model(record, Effort.FAST)
-        # 连通性测试只要很短的回复，输出上限按本次调用传入，不改客户端实例。
-        settings = replace(resolved.settings, max_tokens=_PROBE_MAX_TOKENS)
-        context: Context[None] = Context(
-            instruction=None, messages=(UserMessage(text="Reply OK"),)
-        )
-        result = None
-        async with (
-            asyncio.timeout(30),
-            aclosing(resolved.client.stream(context, settings)) as stream,
-        ):
-            async for event in stream:
-                if event.kind.value == "turn_result":
-                    result = event.result
-        if result is None or not (result.text or result.tool_calls):
-            raise ValueError("模型流未产出有效终局结果")
-
-    async def _probe_http(self, record: ModelProviderRecord) -> None:
-        """向量、重排和音频转写模型：直接调用对应接口，并校验返回结构。"""
-        headers: dict[str, str] = {}
-        if record.api_key:
-            headers = {"Authorization": f"Bearer {record.api_key}"}
-        async with httpx.AsyncClient(timeout=20) as client:
-            if record.provider_type == "audio":
-                # 生成 1 秒 16kHz 单声道静音 WAV，只用来确认转写接口可用。
-                sample = io.BytesIO()
-                with wave.open(sample, "wb") as audio:
-                    audio.setnchannels(1)
-                    audio.setsampwidth(2)
-                    audio.setframerate(16000)
-                    audio.writeframes(bytes(32000))
-                response = await client.post(
-                    f"{record.base_url}/audio/transcriptions",
-                    headers=headers,
-                    data={"model": record.model_name},
-                    files={"file": ("probe.wav", sample.getvalue(), "audio/wav")},
-                )
-            elif record.provider_type == "embedding":
-                body = {"model": record.model_name, "input": ["test"]}
-                response = await client.post(
-                    f"{record.base_url}/embeddings", headers=headers, json=body
-                )
-            else:
-                body = {"model": record.model_name, "query": "test", "documents": ["test"]}
-                response = await client.post(
-                    f"{record.base_url}/rerank", headers=headers, json=body
-                )
-            response.raise_for_status()
-            data = response.json()
-
-        if not isinstance(data, dict):
-            raise ValueError("上游响应须为对象")
-        if record.provider_type == "embedding":
-            rows = data.get("data")
-            vector = None
-            if isinstance(rows, list) and rows and isinstance(rows[0], dict):
-                vector = rows[0].get("embedding")
-            if not isinstance(vector, list) or not vector:
-                raise ValueError("上游未返回有效向量")
-            for value in vector:
-                if type(value) not in {int, float} or not math.isfinite(value):
-                    raise ValueError("上游未返回有效向量")
-        elif record.provider_type == "reranker":
-            rows = data.get("results")
-            if not isinstance(rows, list) or not rows:
-                raise ValueError("上游未返回有效重排结果")
-            # 只发送了一篇文档，每条结果都必须指向下标 0，且分数是有限数值。
-            for row in rows:
-                if (
-                    not isinstance(row, dict)
-                    or type(row.get("index")) is not int
-                    or row["index"] != 0
-                    or type(row.get("relevance_score")) not in {int, float}
-                    or not math.isfinite(row["relevance_score"])
-                ):
-                    raise ValueError("上游未返回有效重排结果")
-        elif not isinstance(data.get("text"), str):
-            raise ValueError("上游未返回转写结果")
-
-    async def test_provider(self, workspace_id: int, provider_id: str) -> ModelTestResponse:
-        """手动测试已保存的供应商，并记录本次测试时间与结果。"""
-        record = await self.require_provider(workspace_id, provider_id)
-        result = await self.ping(record)
+    def record_test_result(self, record: ModelProviderRecord, success: bool) -> None:
+        """记下手动测试已保存供应商的时间与结果。"""
         record.last_tested_at = datetime.now(UTC)
-        if result.success:
+        if success:
             record.last_test_status = "success"
         else:
             record.last_test_status = "failed"
-        await self.repo.save(record)
-        return result
+        self.repo.save(record)
 
-    async def list_roles(self, workspace_id: int) -> list[dict[str, Any]]:
+    def list_roles(self, workspace_id: int) -> list[dict[str, Any]]:
         """列出全部场景角色及其当前指派；未指派的角色 provider_id 为 None。"""
-        role_rows = await self.repo.list_roles(workspace_id)
-        provider_rows = await self.repo.list_providers(workspace_id)
+        role_rows = self.repo.list_roles(workspace_id)
+        provider_rows = self.repo.list_providers(workspace_id)
         provider_id_by_role = {row.role_key: row.provider_id for row in role_rows}
         provider_by_id = {row.provider_id: row for row in provider_rows}
 
@@ -426,25 +268,25 @@ class ModelService:
             )
         return result
 
-    async def assign_role(self, workspace_id: int, role_key: str, provider_id: str | None) -> None:
+    def assign_role(self, workspace_id: int, role_key: str, provider_id: str | None) -> None:
         """给场景角色指派对话模型；provider_id 为 None 表示取消指派。"""
         if role_key not in ROLE_LABELS:
             raise AgentException.message("模型角色不存在", status_code=404)
         # 唯一约束 (workspace_id, role_key) 包含软删除的行，所以重新指派时复用旧行。
-        row = await self.repo.get_role_including_deleted(workspace_id, role_key)
+        row = self.repo.get_role_including_deleted(workspace_id, role_key)
         if provider_id is None:
             if row is not None:
-                await self.repo.delete(row)
+                self.repo.delete(row)
             return
-        await self.require_provider(workspace_id, provider_id, chat=True)
+        self.require_provider(workspace_id, provider_id, chat=True)
         if row is None:
             row = ModelRoleRecord(workspace_id=workspace_id, role_key=role_key)
         row.provider_id = provider_id
         row.is_deleted = False
         row.deleted_at = None
-        await self.repo.save(row)
+        self.repo.save(row)
 
-    async def preferences(
+    def preferences(
         self,
         workspace_id: int,
         user_id: int,
@@ -456,19 +298,17 @@ class ModelService:
 
         偏好按工作区分别保存在用户 preferences 中；update 时 provider_id 为 None 表示清除。
         """
-        user = await self.db.run_sync(lambda sync_db: UserService(sync_db).get_user(user_id))
+        user = UserService(self.db).get_user(user_id)
         if update:
             if provider_id is not None:
-                await self.require_provider(workspace_id, provider_id, chat=True)
+                self.require_provider(workspace_id, provider_id, chat=True)
             new_preferences = dict(user.preferences or {})
             defaults = dict(new_preferences.get("model_defaults_by_workspace") or {})
             defaults[str(workspace_id)] = provider_id
             new_preferences["model_defaults_by_workspace"] = defaults
-            user = await self.db.run_sync(
-                lambda sync_db: UserService(sync_db).update_user(
-                    user_id,
-                    preferences=new_preferences,
-                )
+            user = UserService(self.db).update_user(
+                user_id,
+                preferences=new_preferences,
             )
 
         preferences = user.preferences or {}
@@ -477,12 +317,12 @@ class ModelService:
         value = defaults.get(str(workspace_id), preferences.get("default_model_provider_id"))
         # 偏好指向的模型已删除、停用或改了用途时，视为没有偏好。
         if value:
-            record = await self.repo.get_provider(workspace_id, value)
+            record = self.repo.get_provider(workspace_id, value)
             if record is None or not record.is_active or record.provider_type != "chat":
                 value = None
         return {"default_model_provider_id": value}
 
-    async def select_provider(
+    def select_provider(
         self,
         workspace_id: int,
         user_id: int | None,
@@ -495,33 +335,33 @@ class ModelService:
         > 工作区第一个启用的对话模型。返回 None 表示工作区没有可用配置。
         """
         if provider_id:
-            return await self.require_provider(workspace_id, provider_id, chat=True)
+            return self.require_provider(workspace_id, provider_id, chat=True)
 
         if user_id is not None and scenario == "agent":
-            user_preferences = await self.preferences(workspace_id, user_id)
+            user_preferences = self.preferences(workspace_id, user_id)
             preference = user_preferences["default_model_provider_id"]
             if preference:
-                row = await self.repo.get_provider(workspace_id, preference)
+                row = self.repo.get_provider(workspace_id, preference)
                 if row and row.is_active and row.provider_type == "chat":
                     return row
 
-        role_rows = await self.repo.list_roles(workspace_id)
+        role_rows = self.repo.list_roles(workspace_id)
         provider_id_by_role = {row.role_key: row.provider_id for row in role_rows}
         target = provider_id_by_role.get(scenario) or provider_id_by_role.get("agent")
         if target:
-            return await self.require_provider(workspace_id, target, chat=True)
+            return self.require_provider(workspace_id, target, chat=True)
 
-        for row in await self.repo.list_providers(workspace_id):
+        for row in self.repo.list_providers(workspace_id):
             if row.is_active and row.provider_type == "chat":
                 return row
         return None
 
-    async def capabilities(self, workspace_id: int, user_id: int) -> dict[str, Any]:
+    def capabilities(self, workspace_id: int, user_id: int) -> dict[str, Any]:
         """汇总前端模型选择器所需信息；顶层能力字段取当前主模型的配置。"""
-        provider_rows = await self.repo.list_providers(workspace_id)
+        provider_rows = self.repo.list_providers(workspace_id)
         rows = [row for row in provider_rows if row.is_active and row.provider_type == "chat"]
-        main = await self.select_provider(workspace_id, user_id)
-        workflow = await self.select_provider(workspace_id, user_id, scenario="workflow")
+        main = self.select_provider(workspace_id, user_id)
+        workflow = self.select_provider(workspace_id, user_id, scenario="workflow")
 
         models: list[dict[str, Any]] = []
         for row in rows:
@@ -555,125 +395,4 @@ class ModelService:
             "modes": MODES,
             **main_reasoning,
             **main_fast,
-        }
-
-    @staticmethod
-    def build_model(record: ModelProviderRecord, effort: Effort | None) -> ResolvedModel:
-        """按工作区配置构造模型客户端及其默认调用参数，effort 为请求的思考强度。
-
-        构造细节在模型适配层；此处局部导入，模型服务域的模块加载不依赖适配层（阶段 7 由组装根收拢）。
-        """
-        from harness.adapters.models.builder import build_resolved_model
-
-        return build_resolved_model(record, effort)
-
-    async def probe_metadata(self, workspace_id: int, payload: ModelProbeRequest) -> dict[str, Any]:
-        """读取上游 /models 中目标模型的元数据，找不到时返回空字典。"""
-        key = payload.api_key.get_secret_value().strip()
-        # 编辑已有供应商且未重新填写密钥时，沿用已保存的密钥。
-        if payload.provider_id:
-            record = await self.require_provider(workspace_id, payload.provider_id)
-            key = key or record.api_key
-        # 先校验地址再带密钥发请求，避免把已保存的密钥发往不合规的地址。
-        candidate = ModelProviderInput(
-            display_name="能力探测",
-            provider=payload.provider,
-            provider_type=payload.provider_type,
-            base_url=payload.base_url,
-            model_name=payload.model_name,
-        )
-        self._validate_provider(candidate, key)
-
-        base_url = payload.base_url.rstrip("/")
-        if payload.provider == "anthropic":
-            headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
-            endpoint = base_url + "/v1/models"
-        else:
-            headers = {}
-            if key:
-                headers = {"Authorization": f"Bearer {key}"}
-            endpoint = base_url + "/models"
-
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                response = await client.get(endpoint, headers=headers)
-                response.raise_for_status()
-                data = response.json()
-            if not isinstance(data, (dict, list)):
-                raise ValueError("模型元数据须为对象或列表")
-            # 兼容 {"data": [...]}、{"models": [...]} 和直接返回列表三种格式。
-            if isinstance(data, dict):
-                rows = data.get("data", data.get("models", []))
-            else:
-                rows = data
-            if not isinstance(rows, list):
-                raise ValueError("模型元数据列表格式错误")
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                if (row.get("id") or row.get("name")) == payload.model_name:
-                    return row
-            return {}
-        except httpx.HTTPStatusError as exc:
-            raise AgentException.message(
-                "模型元数据探测失败",
-                {"upstream_status": exc.response.status_code},
-                status_code=400,
-            ) from exc
-        except (httpx.HTTPError, ValueError, TypeError) as exc:
-            raise AgentException.message(
-                "无法读取模型元数据，请检查服务地址和密钥", status_code=400
-            ) from exc
-
-    async def detect_context(self, workspace_id: int, payload: ModelProbeRequest) -> dict[str, Any]:
-        """从模型元数据中识别上下文窗口；各家字段名不同，按顺序取第一个有效值。"""
-        metadata = await self.probe_metadata(workspace_id, payload)
-        for key in ("context_length", "max_model_len", "context_window", "max_context_length"):
-            value = metadata.get(key)
-            if type(value) is int and value > 0:
-                return {
-                    "context_length": value,
-                    "source": "models_endpoint",
-                    "source_label": "模型元数据",
-                    "confidence": "high",
-                    "notes": [],
-                }
-        return {
-            "context_length": 0,
-            "source": "none",
-            "source_label": "未知",
-            "confidence": "none",
-            "notes": ["上游未声明该模型的上下文窗口，请查阅供应商文档后手动填写。"],
-        }
-
-    async def detect_reasoning(
-        self, workspace_id: int, payload: ModelProbeRequest
-    ) -> dict[str, Any]:
-        """从模型元数据中识别支持的思考档位，只保留系统认识的档位名。"""
-        metadata = await self.probe_metadata(workspace_id, payload)
-        values = metadata.get("supported_reasoning_efforts", metadata.get("reasoning_efforts"))
-
-        levels: list[dict[str, str]] = []
-        if isinstance(values, list):
-            for key in REASONING_KEYS:
-                if key in values:
-                    levels.append({"key": key, "value": key})
-        if not levels:
-            return {
-                "levels": [],
-                "default": None,
-                "source": "unknown",
-                "complete": False,
-                "numeric_range": None,
-            }
-
-        default = metadata.get("default_reasoning_effort")
-        if default not in {row["key"] for row in levels}:
-            default = levels[0]["key"]
-        return {
-            "levels": levels,
-            "default": default,
-            "source": "model_metadata",
-            "complete": True,
-            "numeric_range": None,
         }

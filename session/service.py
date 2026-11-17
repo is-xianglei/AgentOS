@@ -356,11 +356,13 @@ class SessionService:
         else:
             scenario = "agent"
         # provider 为 None 表示工作区没有可用的模型服务配置，回落到 .env 的全局 provider。
-        provider = await ModelService(self.db).select_provider(
-            workspace_id,
-            user_id,
-            provider_id,
-            scenario,
+        provider = await self.db.run_sync(
+            lambda sync_db: ModelService(sync_db).select_provider(
+                workspace_id,
+                user_id,
+                provider_id,
+                scenario,
+            )
         )
 
         if mode == "turbo":

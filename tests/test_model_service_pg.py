@@ -10,6 +10,7 @@ from sqlalchemy.pool import NullPool
 import database.engine  # noqa: F401
 from core.config import settings
 from core.errors import AgentException
+from model_service import actions
 from model_service.schemas import ModelProviderInput, ModelProviderUpdate, ModelTestResponse
 from model_service.service import ModelService
 from user.models import UserRecord
@@ -49,56 +50,60 @@ def model_input(**overrides):
     return ModelProviderInput(**(values | overrides))
 
 
+async def _data(db: AsyncSession, call):
+    """在请求事务里经 run_sync 调用同步数据层 ModelService。"""
+    return await db.run_sync(lambda sync_db: call(ModelService(sync_db)))
+
+
 async def test_model_jsonb_roles_soft_delete_and_workspace_isolation(pg, monkeypatch):
     db, user, workspaces = pg
-    service = ModelService(db)
 
     async def ping(record):
         return ModelTestResponse(success=True, latency_ms=1)
 
-    monkeypatch.setattr(service, "ping", ping)
+    monkeypatch.setattr(actions, "ping", ping)
     extra = {"supports_reasoning_effort": True, "reasoning_effort_levels": [{"key": "high", "value": 8192}], "default_reasoning_effort": "high"}
-    created = await service.save_provider(workspaces[0].id, model_input(extra_config=extra))
+    created = await actions.save_provider(db, workspaces[0].id, model_input(extra_config=extra))
     assert created.api_key == "********"
-    record = await service.require_provider(workspaces[0].id, created.provider_id)
+    record = await _data(db, lambda s: s.require_provider(workspaces[0].id, created.provider_id))
     record.extra_config["context_length"] = 65536
     await db.flush()
     await db.refresh(record)
     assert record.extra_config["reasoning_effort_levels"][0]["value"] == 8192
     assert record.extra_config["context_length"] == 65536
-    assert await service.list_providers(workspaces[1].id) == []
+    assert await _data(db, lambda s: s.list_providers(workspaces[1].id)) == []
     with pytest.raises(AgentException) as error:
-        await service.require_provider(workspaces[1].id, created.provider_id)
+        await _data(db, lambda s: s.require_provider(workspaces[1].id, created.provider_id))
     assert error.value.status_code == 404
-    await service.assign_role(workspaces[0].id, "agent", created.provider_id)
+    await _data(db, lambda s: s.assign_role(workspaces[0].id, "agent", created.provider_id))
     with pytest.raises(AgentException):
-        await service.delete_provider(workspaces[0].id, created.provider_id)
-    await service.assign_role(workspaces[0].id, "agent", None)
-    await service.assign_role(workspaces[0].id, "agent", created.provider_id)
-    assert len(await service.repo.list_roles(workspaces[0].id)) == 1
-    await service.assign_role(workspaces[0].id, "agent", None)
-    await service.delete_provider(workspaces[0].id, created.provider_id)
-    assert await service.list_providers(workspaces[0].id) == []
+        await _data(db, lambda s: s.delete_provider(workspaces[0].id, created.provider_id))
+    await _data(db, lambda s: s.assign_role(workspaces[0].id, "agent", None))
+    await _data(db, lambda s: s.assign_role(workspaces[0].id, "agent", created.provider_id))
+    assert len(await _data(db, lambda s: s.repo.list_roles(workspaces[0].id))) == 1
+    await _data(db, lambda s: s.assign_role(workspaces[0].id, "agent", None))
+    await _data(db, lambda s: s.delete_provider(workspaces[0].id, created.provider_id))
+    assert await _data(db, lambda s: s.list_providers(workspaces[0].id)) == []
 
 
 async def test_personal_defaults_are_scoped_by_workspace(pg, monkeypatch):
     db, user, workspaces = pg
-    service = ModelService(db)
 
     async def ping(record):
         return ModelTestResponse(success=True, latency_ms=1)
 
-    monkeypatch.setattr(service, "ping", ping)
-    providers = [await service.save_provider(workspace.id, model_input()) for workspace in workspaces]
+    monkeypatch.setattr(actions, "ping", ping)
+    providers = [await actions.save_provider(db, workspace.id, model_input()) for workspace in workspaces]
     for workspace, provider in zip(workspaces, providers, strict=True):
-        await service.preferences(workspace.id, user.id, provider.provider_id, update=True)
+        await _data(db, lambda s: s.preferences(workspace.id, user.id, provider.provider_id, update=True))
     for workspace, provider in zip(workspaces, providers, strict=True):
-        assert (await service.preferences(workspace.id, user.id))["default_model_provider_id"] == provider.provider_id
+        preferences = await _data(db, lambda s: s.preferences(workspace.id, user.id))
+        assert preferences["default_model_provider_id"] == provider.provider_id
     with pytest.raises(AgentException):
-        await service.preferences(workspaces[1].id, user.id, providers[0].provider_id, update=True)
-    await service.save_provider(workspaces[0].id, ModelProviderUpdate(is_active=False), providers[0].provider_id)
-    assert (await service.preferences(workspaces[0].id, user.id))["default_model_provider_id"] is None
-    assert (await service.preferences(workspaces[1].id, user.id))["default_model_provider_id"] == providers[1].provider_id
+        await _data(db, lambda s: s.preferences(workspaces[1].id, user.id, providers[0].provider_id, update=True))
+    await actions.save_provider(db, workspaces[0].id, ModelProviderUpdate(is_active=False), providers[0].provider_id)
+    assert (await _data(db, lambda s: s.preferences(workspaces[0].id, user.id)))["default_model_provider_id"] is None
+    assert (await _data(db, lambda s: s.preferences(workspaces[1].id, user.id)))["default_model_provider_id"] == providers[1].provider_id
 
 
 async def test_http_provider_update_and_validation_do_not_leak_secrets(pg, monkeypatch):
@@ -107,10 +112,10 @@ async def test_http_provider_update_and_validation_do_not_leak_secrets(pg, monke
 
     db, user, workspaces = pg
 
-    async def ping(self, record):
+    async def ping(record):
         return ModelTestResponse(success=True, latency_ms=1)
 
-    monkeypatch.setattr(ModelService, "ping", ping)
+    monkeypatch.setattr(actions, "ping", ping)
     app = create_app()
 
     async def database():
@@ -128,7 +133,7 @@ async def test_http_provider_update_and_validation_do_not_leak_secrets(pg, monke
         provider_id = response.json()["data"]["provider_id"]
         response = await client.put(f"/api/models/providers/{provider_id}", json={"display_name": "修改名称"})
         assert response.status_code == 200
-        record = await ModelService(db).require_provider(workspaces[0].id, provider_id)
+        record = await _data(db, lambda s: s.require_provider(workspaces[0].id, provider_id))
         assert record.api_key == "private-test-key" and record.display_name == "修改名称"
         response = await client.get("/api/models/capabilities")
         assert response.status_code == 200

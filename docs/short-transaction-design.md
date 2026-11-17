@@ -139,7 +139,8 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   的网关、`tools/context.py` 的执行身份（数据层里只有这几处触达 Hook 与工具）挪进 `tools/actions.py`（ToolExecutor、
   ToolGateway），`tools/service.py` 只剩工具目录与调用记录的同步数据层（批次 A 已完成）。JWT 的签发与校验是认证边界的
   协议动作，不属于事务，挪进 `auth/actions.py`：调用方先验签再查库、查库后再签名，`auth/service.py` 只返回用户与工作区
-  （PyJWT 带发 HTTP 的 PyJWKClient，不能进 R1 白名单）。
+  （PyJWT 带发 HTTP 的 PyJWKClient，不能进 R1 白名单）。模型服务的供应商输入校验用 httpx 解析地址，随探测一起放进
+  `model_service/actions.py`，保存拆成「读出并补齐 → 校验 → 核对角色引用 → 探测 → 写回」，报错先后与拆分前一致。
 
 ### 3.2 静态规则
 
