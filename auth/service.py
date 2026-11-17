@@ -2,7 +2,7 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 
 import jwt
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import AgentException
@@ -26,7 +26,7 @@ def _pick_default_workspace(workspaces: list[WorkspaceRecord]) -> WorkspaceRecor
 class AuthService:
     """认证服务：注册、登录、刷新 Token 与切换工作区，负责签发和校验 JWT。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
         self.repo = UserRepository(db)
 
@@ -38,7 +38,7 @@ class AuthService:
         """验证密码"""
         return self._hash_password(password) == hashed_password
 
-    async def register(
+    def register(
         self,
         email: str,
         username: str,
@@ -46,16 +46,16 @@ class AuthService:
         full_name: str | None = None,
     ) -> dict:
         """用户注册：创建用户和个人工作区，并签发带该工作区的 Token。"""
-        existing_email = await self.repo.get_by_email(email)
+        existing_email = self.repo.get_by_email(email)
         if existing_email:
             raise AgentException.message("邮箱已被注册")
 
         # 平台首个注册用户自动成为平台管理员。判定规则属于 user 域，
         # 方法内会加咨询锁，必须在插入用户之前调用。
-        is_first_user = await UserService(self.db).lock_and_check_first_user()
+        is_first_user = UserService(self.db).lock_and_check_first_user()
 
         hashed_password = self._hash_password(password)
-        user = await self.repo.create(
+        user = self.repo.create(
             username=username,
             email=email,
             password=hashed_password,
@@ -67,7 +67,7 @@ class AuthService:
         # 若工作区创建失败则 user 一并回滚,避免孤儿用户。
 
         workspace_service = WorkspaceService(self.db)
-        workspace: WorkspaceRecord = await workspace_service.create_workspace(
+        workspace: WorkspaceRecord = workspace_service.create_workspace(
             creator_user_id=user.id,
             name=f"{username}_personal",
             slug=f"{username}-personal",
@@ -84,9 +84,9 @@ class AuthService:
             "refresh_token": tokens["refresh_token"],
         }
 
-    async def login(self, email: str, password: str) -> dict:
+    def login(self, email: str, password: str) -> dict:
         """邮箱密码登录，Token 绑定默认工作区（优先个人工作区）。"""
-        user = await self.repo.get_by_email(email)
+        user = self.repo.get_by_email(email)
         # 先验密码再查状态：不知道密码的人只能拿到同一句报错，无法探测邮箱是否注册或已停用。
         if not user or not self._verify_password(password, user.password):
             raise AgentException.message("用户名或密码错误")
@@ -100,7 +100,7 @@ class AuthService:
         user.last_login_at = datetime.now(UTC)
 
         workspace_service = WorkspaceService(self.db)
-        user_workspaces = await workspace_service.list_user_workspaces(user.id)
+        user_workspaces = workspace_service.list_user_workspaces(user.id)
         default_workspace = _pick_default_workspace(user_workspaces)
         workspace_id = None
         if default_workspace is not None:
@@ -119,7 +119,7 @@ class AuthService:
             "refresh_token": tokens["refresh_token"],
         }
 
-    async def verify_token(self, token: str) -> UserRecord:
+    def verify_token(self, token: str) -> UserRecord:
         """验证 Access Token"""
         try:
             payload = jwt.decode(
@@ -132,7 +132,7 @@ class AuthService:
                 raise AgentException.message("无效的 Token 类型")
 
             user_id = int(payload.get("sub"))
-            user = await self.repo.get_by_id(user_id)
+            user = self.repo.get_by_id(user_id)
 
             if not user or user.is_deleted or user.suspended:
                 raise AgentException.message("用户不存在或已被禁用")
@@ -144,7 +144,7 @@ class AuthService:
         except jwt.InvalidTokenError as exc:
             raise AgentException.message("无效的 Token") from exc
 
-    async def refresh_token(self, refresh_token: str) -> dict:
+    def refresh_token(self, refresh_token: str) -> dict:
         """用 Refresh Token 换新的 Access Token，Refresh Token 原样返回、不轮换。"""
         try:
             payload = jwt.decode(
@@ -157,7 +157,7 @@ class AuthService:
                 raise AgentException.message("无效的 Token 类型")
 
             user_id = int(payload.get("sub"))
-            user = await self.repo.get_by_id(user_id)
+            user = self.repo.get_by_id(user_id)
 
             if not user or user.is_deleted or user.suspended:
                 raise AgentException.message("用户不存在或已被禁用")
@@ -165,11 +165,11 @@ class AuthService:
             workspace_id = payload.get("workspace_id")
             if type(workspace_id) is int:
                 # 签发时的成员关系可能已失效，换发前重新校验。
-                await WorkspaceService(self.db).require_active_member(workspace_id, user.id)
+                WorkspaceService(self.db).require_active_member(workspace_id, user.id)
                 tokens = self._generate_tokens_with_workspace(user, workspace_id)
             else:
                 # 兼容升级前签发的 refresh token：只从实时有效成员关系中选择工作区。
-                workspaces = await WorkspaceService(self.db).list_user_workspaces(user.id)
+                workspaces = WorkspaceService(self.db).list_user_workspaces(user.id)
                 selected = _pick_default_workspace(workspaces)
                 if selected is not None:
                     tokens = self._generate_tokens_with_workspace(user, selected.id)
@@ -186,18 +186,18 @@ class AuthService:
         except jwt.InvalidTokenError as exc:
             raise AgentException.message("无效的 Refresh Token") from exc
 
-    async def switch_workspace(self, user_id: int, workspace_id: int) -> dict:
+    def switch_workspace(self, user_id: int, workspace_id: int) -> dict:
         """切换工作区并生成新的 Token。
 
         Token 的 workspace_id 是后续请求的可信作用域来源，签发前必须确认成员身份，
         否则任意登录用户都能凭任意 workspace_id 换到该工作区的访问权。
         成员与工作区状态校验由数据所属的 workspace 域负责。
         """
-        user = await self.repo.get_by_id(user_id)
+        user = self.repo.get_by_id(user_id)
         if not user or user.is_deleted or user.suspended:
             raise AgentException.message("用户不存在或已被禁用")
 
-        await WorkspaceService(self.db).require_active_member(workspace_id, user_id)
+        WorkspaceService(self.db).require_active_member(workspace_id, user_id)
 
         tokens = self._generate_tokens_with_workspace(user, workspace_id)
 

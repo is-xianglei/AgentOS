@@ -26,6 +26,7 @@ from harness.domain.mcp import (
 from harness.domain.mcp_config import McpServerDraft, plan_update
 from mcp_server.models import McpServerRecord, McpServerSecretRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.run_sync_session import RunSyncSession
 from workspace.service import WorkspaceService
 
 pytestmark = pytest.mark.anyio
@@ -175,18 +176,18 @@ class FakeRepository:
 def service(monkeypatch: pytest.MonkeyPatch) -> McpServerService:
     """角色按 _ROLES 给出；不在表里的用户不是成员。仓储换成内存替身。"""
 
-    async def membership(self: WorkspaceService, workspace_id: int, user_id: int) -> Any:
+    def membership(self: WorkspaceService, workspace_id: int, user_id: int) -> Any:
         if workspace_id != WORKSPACE_ID or user_id not in _ROLES:
             raise AgentException.message("当前用户不是该工作区的有效成员")
         return SimpleNamespace(role=_ROLES[user_id])
 
-    async def role(
+    def role(
         self: WorkspaceService,
         workspace_id: int,
         user_id: int,
         allowed: set[str],
     ) -> Any:
-        member = await membership(self, workspace_id, user_id)
+        member = membership(self, workspace_id, user_id)
         if member.role not in allowed:
             raise AgentException.message("无权执行该工作区操作", status_code=403)
         return member
@@ -199,7 +200,7 @@ def service(monkeypatch: pytest.MonkeyPatch) -> McpServerService:
     monkeypatch.setattr(WorkspaceService, "require_workspace_role", role)
     # 删除 server 时级联解除 Agent 绑定属 agent 域，这里只记下被解除的 server。
     monkeypatch.setattr(AgentDefinitionService, "unbind_mcp_server", unbind)
-    svc = McpServerService(db=None)  # type: ignore[arg-type]
+    svc = McpServerService(db=RunSyncSession())  # type: ignore[arg-type]
     svc.repo = FakeRepository()  # type: ignore[assignment]
     return svc
 

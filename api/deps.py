@@ -28,9 +28,8 @@ async def get_current_user(
     if credentials is None:
         raise AgentException.message("缺少认证凭据", status_code=401)
     token = credentials.credentials
-    auth_service = AuthService(db)
     try:
-        return await auth_service.verify_token(token)
+        return await db.run_sync(lambda sync_db: AuthService(sync_db).verify_token(token))
     except AgentException as exc:
         raise AgentException.message(
             exc.message,
@@ -79,7 +78,12 @@ async def get_current_workspace_id(
 
     # 已认证但不再是该工作区的有效成员，按无权访问返回 403。
     try:
-        await WorkspaceService(db).require_active_member(workspace_id, current_user.id)
+        await db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_member(
+                workspace_id,
+                current_user.id,
+            )
+        )
     except AgentException as exc:
         raise AgentException.message(
             exc.message,
@@ -95,10 +99,12 @@ async def get_current_admin_user(
     db: DatabaseSession,
 ) -> UserRecord:
     """校验当前用户是当前工作区的 owner 或 admin。"""
-    await WorkspaceService(db).require_workspace_role(
-        workspace_id,
-        current_user.id,
-        {"owner", "admin"},
+    await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+            workspace_id,
+            current_user.id,
+            {"owner", "admin"},
+        )
     )
     return current_user
 

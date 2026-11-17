@@ -36,7 +36,7 @@ from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService
 from team.models import TeamMemberRecord, TeamMessageRecord
 from team.service import TeamService
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner, platform_tools
+from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
 from tools.service import ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -349,8 +349,11 @@ async def test_lead_message_inside_turn_wakes_member_in_background(env) -> None:
 
     async with env.sessions() as lead_db:
         # lead 回合的事务里执行工具：先插入 tool_calls，对会话行持 KEY SHARE 直到回合提交。
-        tools = ToolService(lead_db, platform_tools(), platform_tools())
-        await tools.start_call(env.session_id, "SendMessage", {"recipient": "reviewer"})
+        await lead_db.run_sync(
+            lambda db: ToolService(db).start_call(
+                env.session_id, "SendMessage", {"recipient": "reviewer"}
+            )
+        )
         sent = await _within(
             runtime.send(
                 env.session_id,
@@ -412,8 +415,9 @@ async def test_child_row_insert_does_not_block_session_state_locks(env) -> None:
     turn_id = await _start_lead_turn(env)
     async with env.sessions() as holder:
         # 另一个事务插入子表行未提交：外键检查对会话行持 KEY SHARE（队友周期执行工具时即如此）。
-        tools = ToolService(holder, platform_tools(), platform_tools())
-        await tools.start_call(env.session_id, "Read", {"file_path": "a.txt"})
+        await holder.run_sync(
+            lambda db: ToolService(db).start_call(env.session_id, "Read", {"file_path": "a.txt"})
+        )
         async with env.sessions() as db:
             locked = await _within(
                 SessionService(db).lock_required(env.session_id),

@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -40,16 +41,16 @@ pytestmark = pytest.mark.anyio
 _TOOL_NAMES = ("Read", "Write", "Grep")
 
 
-async def _enabled_tool_ids(db: AsyncSession) -> dict[str, int]:
+def _enabled_tool_ids(db: Session) -> dict[str, int]:
     """取测试用内置工具的目录 ID；目录缺行时先同步，改动都随外层事务回滚。"""
     repo = ToolCatalogRepository(db)
-    records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+    records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     if len(records) < len(_TOOL_NAMES):
-        await ToolCatalogService(db).sync_builtins()
-        records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+        ToolCatalogService(db).sync_builtins()
+        records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     for record in records:
         record.is_enabled = True
-    await db.flush()
+    db.flush()
     return {record.runtime_name: record.id for record in records}
 
 
@@ -111,7 +112,7 @@ async def pg():
             publisher_ws=publisher.id,
             installer_ws=installer.id,
             other_ws=other.id,
-            tool_ids=await _enabled_tool_ids(session),
+            tool_ids=await session.run_sync(_enabled_tool_ids),
         )
     finally:
         await session.close()
@@ -679,7 +680,9 @@ async def test_agent_install_covers_create_restore_reuse_and_drops_tools(pg) -> 
     deleted = await _save_skill(pg, restored, body="旧正文", workspace_id=pg.installer_ws)
     await SkillRepository(pg.db).soft_delete(deleted)
     local_reused = await _save_skill(pg, reused, workspace_id=pg.installer_ws)
-    write = await ToolCatalogService(pg.db).get_required(pg.tool_ids["Write"])
+    write = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).get_required(pg.tool_ids["Write"])
+    )
     write.is_enabled = False
     await pg.db.flush()
 

@@ -7,6 +7,7 @@ import pytest
 from fastapi import Request
 
 from harness.adapters.tools.builtin_provider import builtin_tool_set
+from tests.fixtures.run_sync_session import RunSyncSession
 from tools import api
 from tools.schemas import ToolDetailResponse, ToolResponse
 
@@ -54,13 +55,13 @@ def test_detail_inherits_binding_metadata() -> None:
 
 
 async def test_list_endpoint_serializes_binding_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def list_tools(**_kwargs: object) -> SimpleNamespace:
+    def list_tools(**_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(items=[_record()], total=1, limit=50, offset=0)
 
     monkeypatch.setattr(api, "ToolCatalogService", lambda _db: SimpleNamespace(list_tools=list_tools))
     response = await api.list_tools(
         request=Request({"type": "http", "headers": []}),
-        db=None,
+        db=RunSyncSession(),
         current_user=None,
         workspace_id=1,
         keyword=None,
@@ -74,7 +75,7 @@ async def test_list_endpoint_serializes_binding_metadata(monkeypatch: pytest.Mon
 
 
 async def test_detail_endpoint_serializes_binding_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def get_required(tool_id: int) -> SimpleNamespace:
+    def get_required(tool_id: int) -> SimpleNamespace:
         assert tool_id == 1
         return _record("AskUserQuestion")
 
@@ -84,7 +85,7 @@ async def test_detail_endpoint_serializes_binding_metadata(monkeypatch: pytest.M
     response = await api.get_tool(
         tool_id=1,
         request=Request({"type": "http", "headers": []}),
-        db=None,
+        db=RunSyncSession(),
         current_user=None,
         workspace_id=1,
     )

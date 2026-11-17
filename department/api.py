@@ -52,16 +52,18 @@ async def create_department(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    department = await DepartmentService(db).create_department(
-        workspace_id=workspace_id,
-        actor_user_id=current_user.id,
-        name=payload.name,
-        parent_id=payload.parent_id,
-        code=payload.code,
-        description=payload.description,
-        manager_id=payload.manager_id,
-        sort_order=payload.sort_order,
-        is_active=payload.is_active,
+    department = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).create_department(
+            workspace_id=workspace_id,
+            actor_user_id=current_user.id,
+            name=payload.name,
+            parent_id=payload.parent_id,
+            code=payload.code,
+            description=payload.description,
+            manager_id=payload.manager_id,
+            sort_order=payload.sort_order,
+            is_active=payload.is_active,
+        )
     )
     return ok(DepartmentResponse.model_validate(department), request)
 
@@ -79,7 +81,9 @@ async def list_departments(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await DepartmentService(db).list_departments(workspace_id, current_user.id)
+    departments = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).list_departments(workspace_id, current_user.id)
+    )
     return ok([DepartmentResponse.model_validate(item) for item in departments], request)
 
 
@@ -96,7 +100,12 @@ async def get_department_tree(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    tree = await DepartmentService(db).get_department_tree(workspace_id, current_user.id)
+    tree = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).get_department_tree(
+            workspace_id,
+            current_user.id,
+        )
+    )
     return ok([_tree_response(node) for node in tree], request)
 
 
@@ -114,10 +123,12 @@ async def get_department(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    department = await DepartmentService(db).get_department(
-        workspace_id,
-        department_id,
-        current_user.id,
+    department = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).get_department(
+            workspace_id,
+            department_id,
+            current_user.id,
+        )
     )
     return ok(DepartmentResponse.model_validate(department), request)
 
@@ -142,11 +153,13 @@ async def update_department(
         DepartmentUpdateFields,
         payload.model_dump(exclude_unset=True),
     )
-    department = await DepartmentService(db).update_department(
-        workspace_id,
-        department_id,
-        current_user.id,
-        updates,
+    department = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).update_department(
+            workspace_id,
+            department_id,
+            current_user.id,
+            updates,
+        )
     )
     return ok(DepartmentResponse.model_validate(department), request)
 
@@ -165,10 +178,12 @@ async def delete_department(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    await DepartmentService(db).delete_department(
-        workspace_id,
-        department_id,
-        current_user.id,
+    await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).delete_department(
+            workspace_id,
+            department_id,
+            current_user.id,
+        )
     )
     return ok(DepartmentDeleteResult(deleted=True), request)
 
@@ -187,10 +202,12 @@ async def list_department_ancestors(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await DepartmentService(db).list_ancestors(
-        workspace_id,
-        department_id,
-        current_user.id,
+    departments = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).list_ancestors(
+            workspace_id,
+            department_id,
+            current_user.id,
+        )
     )
     return ok([DepartmentResponse.model_validate(item) for item in departments], request)
 
@@ -209,10 +226,12 @@ async def list_department_descendants(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await DepartmentService(db).list_descendants(
-        workspace_id,
-        department_id,
-        current_user.id,
+    departments = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).list_descendants(
+            workspace_id,
+            department_id,
+            current_user.id,
+        )
     )
     return ok([DepartmentResponse.model_validate(item) for item in departments], request)
 
@@ -232,11 +251,13 @@ async def list_department_members(
     include_descendants: bool = Query(default=False, description="是否包含子孙部门成员"),
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    members = await DepartmentService(db).list_members(
-        workspace_id,
-        department_id,
-        current_user.id,
-        include_descendants=include_descendants,
+    members = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).list_members(
+            workspace_id,
+            department_id,
+            current_user.id,
+            include_descendants=include_descendants,
+        )
     )
     response: list[DepartmentMemberResponse] = []
     for member, user in members:
@@ -280,11 +301,13 @@ async def set_member_department(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    member = await DepartmentService(db).set_member_department(
-        workspace_id=workspace_id,
-        user_id=user_id,
-        actor_user_id=current_user.id,
-        department_id=payload.department_id,
-        job_title=payload.job_title,
+    member = await db.run_sync(
+        lambda sync_db: DepartmentService(sync_db).set_member_department(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            actor_user_id=current_user.id,
+            department_id=payload.department_id,
+            job_title=payload.job_title,
+        )
     )
     return ok(DepartmentAssignmentResponse.model_validate(member), request)

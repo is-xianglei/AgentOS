@@ -107,7 +107,12 @@ class MemoryExportRunner:
                 isolation_level = (await connection.get_isolation_level()).upper()
                 if isolation_level != "REPEATABLE READ":
                     raise RuntimeError("Memory导出必须运行在REPEATABLE READ事务")
-                await WorkspaceService(db).require_active_member(workspace_id, user_id)
+                await db.run_sync(
+                    lambda sync_db: WorkspaceService(sync_db).require_active_member(
+                        workspace_id,
+                        user_id,
+                    )
+                )
                 result = await MemoryService(db).export_memories(workspace_id, user_id)
                 # rollback 会过期 Session 内的 ORM 状态，先分离已加载的导出投影，
                 # 使请求层在快照事务释放后仍可安全完成 Schema 转换。

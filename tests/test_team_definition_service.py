@@ -11,22 +11,33 @@ import pytest
 from pydantic import ValidationError
 
 from core.errors import AgentException
+from team_definition import service as service_module
 from team_definition.schemas import (
     TeamDefinitionCreateRequest,
     TeamDefinitionMemberItem,
     TeamDefinitionUpdateRequest,
 )
 from team_definition.service import TeamDefinitionMemberInput, TeamDefinitionService
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
 
 class _FakeWorkspaceService:
-    async def require_workspace_role(self, workspace_id, user_id, roles) -> None:
+    def __init__(self, db) -> None:
+        pass
+
+    def require_workspace_role(self, workspace_id, user_id, roles) -> None:
         return None
 
-    async def require_active_membership(self, workspace_id, user_id) -> None:
+    def require_active_membership(self, workspace_id, user_id) -> None:
         return None
+
+
+@pytest.fixture(autouse=True)
+def _fake_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """工作区成员与角色校验放行：被测 Service 经过渡写法 run_sync 调用 WorkspaceService。"""
+    monkeypatch.setattr(service_module, "WorkspaceService", _FakeWorkspaceService)
 
 
 class _FakeAgentDefinitionService:
@@ -90,9 +101,8 @@ class _FakeRepo:
 
 def _service(repo: _FakeRepo, agents: _FakeAgentDefinitionService) -> TeamDefinitionService:
     service = TeamDefinitionService.__new__(TeamDefinitionService)
-    service.db = None
+    service.db = RunSyncSession()
     service.repo = repo
-    service.workspace_service = _FakeWorkspaceService()
     service.agent_definition_service = agents
     return service
 

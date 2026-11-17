@@ -1,7 +1,8 @@
 """工具描述与工具策略黄金测试：固化发给模型的内置工具描述，以及每个内置工具的能力策略。
 
 字面量在 tests/fixtures/tool_spec_golden.py，由阶段 3a 重构前的代码实际产出生成；
-此后只允许改动本文件「驱动」一节（如何取得内置工具集、如何读取策略），字面量一个都不许改。
+此后只允许改动本文件「驱动」一节（如何取得内置工具集、如何读取策略），字面量一个都不许改；
+替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（工具目录仓储随数据层改同步）。
 工具描述连同字典键序一起比对，并用 SHA-256 再校验一遍序列化字节。
 """
 
@@ -173,17 +174,17 @@ class _RecordingCatalogRepository:
         self.synced: list[dict[str, Any]] = []
         self.kept_names: set[str] | None = None
 
-    async def sync_builtin(self, **kwargs: Any) -> None:
+    def sync_builtin(self, **kwargs: Any) -> None:
         self.synced.append(kwargs)
 
-    async def mark_missing_deleted(self, runtime_names: set[str]) -> None:
+    def mark_missing_deleted(self, runtime_names: set[str]) -> None:
         self.kept_names = runtime_names
 
 
-async def test_catalog_sync_writes_golden_metadata() -> None:
+def test_catalog_sync_writes_golden_metadata() -> None:
     """tools 表同步写入的 tool_key 与元数据，与发给模型的工具描述同源且顺序一致。"""
 
-    async def _flush() -> None:
+    def _flush() -> None:
         return None
 
     service = ToolCatalogService.__new__(ToolCatalogService)
@@ -191,7 +192,7 @@ async def test_catalog_sync_writes_golden_metadata() -> None:
     repo = _RecordingCatalogRepository()
     service.repo = repo
 
-    await service.sync_builtins()
+    service.sync_builtins()
 
     expected = [
         {

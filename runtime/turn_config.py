@@ -27,7 +27,7 @@ from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from harness.domain.tool import ScopedGrant, ToolBinding, ToolProfile, select_scoped
 from model_service.policy import TURBO_ALLOWED_TOOLS
 from team.service import TeamService
-from tools.gateway import ToolGateway
+from tools.actions import ToolGateway
 
 # Team 会话的成员由名单固定：本回合可见工具去掉建团队与派生队友，按名查策略的全集不裁。
 TEAM_SESSION_HIDDEN_TOOLS: tuple[str, ...] = ("TeamCreate", "TeamSpawn")

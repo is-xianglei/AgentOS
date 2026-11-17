@@ -1212,7 +1212,7 @@ def test_agent_tool_checker_reports_imports(source: str, expected: list[str]) ->
 # 工具集：MCP 这类按工作区解析的工具不在进程级工具集里，查它会被当成未知工具。platform_tools()
 # 只留给只有工具名、没有回合的管理场景（工具目录同步、绑定校验、权限规则配置等）。
 _PLATFORM_TOOLS_FREE_PACKAGES = ("runtime", "harness.adapters.reviewers")
-_PLATFORM_TOOLS_FREE_MODULES = ("tools.gateway",)
+_PLATFORM_TOOLS_FREE_MODULES = ("tools.actions",)
 # 这些模块里只有指定的类受限：同模块的其他类（如 ToolCatalogService）属于管理场景。
 _PLATFORM_TOOLS_FREE_CLASSES = {"tools.service": "ToolService"}
 
@@ -1250,7 +1250,7 @@ def _platform_tools_uses(tree: ast.Module, scope: ast.AST | None = None) -> list
 
 
 def test_platform_tools_only_used_outside_turn_paths() -> None:
-    """策略来源防线：runtime、工具网关、ToolService 与审核员任何位置都不得引用 platform_tools()。"""
+    """策略来源防线：runtime、工具执行与网关、ToolService 与审核员任何位置都不得引用 platform_tools()。"""
     files = _first_party_module_files()
     guarded = sorted(
         module
@@ -1268,7 +1268,7 @@ def test_platform_tools_only_used_outside_turn_paths() -> None:
         "runtime.tool_execution",
         "runtime.interaction_flow",
         "harness.adapters.reviewers.policy_reviewer",
-        "tools.gateway",
+        "tools.actions",
     }
     assert expected <= set(guarded), f"模块枚举未覆盖受限模块，仅发现: {guarded}"
     failures: list[str] = []

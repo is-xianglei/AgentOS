@@ -16,6 +16,7 @@ import database.registry  # noqa: F401  构造 ORM 实例前需全部映射在�
 from market.models import MarketInstallRecord, MarketListingRecord
 from market.repository import MarketRepository
 from market.service import MarketService
+from tests.fixtures.run_sync_session import RunSyncSession
 from workspace.service import WorkspaceService
 
 pytestmark = pytest.mark.anyio
@@ -51,15 +52,15 @@ async def client_factory(monkeypatch: pytest.MonkeyPatch):
     from main import create_app
 
     # 依赖覆盖后 get_current_workspace_id 不再校验成员，Service 里的成员和角色校验也放行。
-    async def allow(*args: Any, **kwargs: Any) -> None:
+    def allow(*args: Any, **kwargs: Any) -> None:
         return None
 
     monkeypatch.setattr(WorkspaceService, "require_active_membership", allow)
     monkeypatch.setattr(WorkspaceService, "require_workspace_role", allow)
 
-    # Service 和 Repository 构造时只保存会话引用，不会真正访问数据库。
-    async def fake_db() -> AsyncIterator[None]:
-        yield None
+    # Service 和 Repository 构造时只保存会话引用，不会真正访问数据库；过渡写法的 run_sync 交给替身。
+    async def fake_db() -> AsyncIterator[RunSyncSession]:
+        yield RunSyncSession()
 
     clients: list[httpx.AsyncClient] = []
 

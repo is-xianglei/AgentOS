@@ -88,8 +88,6 @@ class AgentDefinitionService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = AgentRepository(db)
-        self.workspace_service = WorkspaceService(db)
-        self.tool_catalog_service = ToolCatalogService(db)
         self.skill_service = SkillService(db)
         self.mcp_server_service = McpServerService(db)
 
@@ -108,9 +106,11 @@ class AgentDefinitionService:
     ) -> AgentRecord:
         await self._require_write_access(workspace_id, actor_user_id)
         await self._require_name_available(workspace_id, name)
-        normalized_tool_ids = await self.tool_catalog_service.require_bindable_tool_ids(
-            tool_ids,
-            profile="user_agent",
+        normalized_tool_ids = await self.db.run_sync(
+            lambda sync_db: ToolCatalogService(sync_db).require_bindable_tool_ids(
+                tool_ids,
+                profile="user_agent",
+            )
         )
         normalized_skill_ids = await self.skill_service.require_bindable_skill_ids(
             workspace_id,
@@ -144,7 +144,12 @@ class AgentDefinitionService:
         limit: int,
         offset: int,
     ) -> AgentPage:
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         records, total = await self.repo.list_and_count(
             workspace_id,
             keyword=keyword,
@@ -160,7 +165,12 @@ class AgentDefinitionService:
         agent_id: int,
         actor_user_id: int,
     ) -> AgentRecord:
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         return await self._get_required(workspace_id, agent_id)
 
     async def update_agent(
@@ -208,9 +218,11 @@ class AgentDefinitionService:
     ) -> AgentRecord:
         await self._require_write_access(workspace_id, actor_user_id)
         agent = await self._get_required_for_update(workspace_id, agent_id)
-        normalized_ids = await self.tool_catalog_service.require_bindable_tool_ids(
-            tool_ids,
-            profile="user_agent",
+        normalized_ids = await self.db.run_sync(
+            lambda sync_db: ToolCatalogService(sync_db).require_bindable_tool_ids(
+                tool_ids,
+                profile="user_agent",
+            )
         )
         await self.repo.replace_tool_bindings(agent.id, normalized_ids)
         return await self._get_required(workspace_id, agent.id)
@@ -303,17 +315,21 @@ class AgentDefinitionService:
         agent = await self.require_runnable(agent_id, workspace_id)
         tool_ids = sorted(binding.tool_id for binding in agent.tool_bindings)
         skill_ids = sorted(binding.skill_id for binding in agent.skill_bindings)
-        tool_names = await self.tool_catalog_service.get_runtime_names(
-            tool_ids,
-            profile="user_agent",
+        tool_names = await self.db.run_sync(
+            lambda sync_db: ToolCatalogService(sync_db).get_runtime_names(
+                tool_ids,
+                profile="user_agent",
+            )
         )
         # skill_ids 保留全部绑定(含禁用),skill_names 只含已启用的,作为运行时可调用白名单。
         skill_names = await self.skill_service.get_enabled_names_by_ids(workspace_id, skill_ids)
         # 有可用 Skill 时自动补上 Skill 系列工具，否则模型无法调用 Skill；
         # 合并时去重并保持原有顺序。
         if skill_names:
-            skill_tool_names = await self.tool_catalog_service.require_runtime_names(
-                ["Skill", "SkillResource", "SkillRun"]
+            skill_tool_names = await self.db.run_sync(
+                lambda sync_db: ToolCatalogService(sync_db).require_runtime_names(
+                    ["Skill", "SkillResource", "SkillRun"],
+                )
             )
             tool_names = tuple(dict.fromkeys((*tool_names, *skill_tool_names)))
         return AgentRuntimeConfig(
@@ -368,8 +384,8 @@ class AgentDefinitionService:
         for record in records:
             for binding in record.tool_bindings:
                 tool_ids.append(binding.tool_id)
-        tool_names_by_id = await self.tool_catalog_service.get_enabled_runtime_names_by_ids(
-            tool_ids
+        tool_names_by_id = await self.db.run_sync(
+            lambda sync_db: ToolCatalogService(sync_db).get_enabled_runtime_names_by_ids(tool_ids)
         )
         entries: list[DelegateCatalogEntry] = []
         for record in records:
@@ -427,7 +443,9 @@ class AgentDefinitionService:
         tool_ids: list[int] = []
         for binding in agent.tool_bindings:
             tool_ids.append(binding.tool_id)
-        tool_keys_by_id = await self.tool_catalog_service.get_tool_keys_by_ids(tool_ids)
+        tool_keys_by_id = await self.db.run_sync(
+            lambda sync_db: ToolCatalogService(sync_db).get_tool_keys_by_ids(tool_ids)
+        )
         tool_keys = sorted(tool_keys_by_id.values())
 
         skills: list[dict[str, Any]] = []
@@ -508,10 +526,12 @@ class AgentDefinitionService:
         return agent
 
     async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        await self.workspace_service.require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            {"owner", "admin"},
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                workspace_id,
+                actor_user_id,
+                {"owner", "admin"},
+            )
         )
 
     async def _require_name_available(

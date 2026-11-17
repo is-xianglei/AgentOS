@@ -64,10 +64,7 @@ from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from team.models import LEAD_NAME, TeamMessageRecord
 from team.service import CycleOutcome, TeamService
-from tools.gateway import ToolGateway
-
-# 兼容旧测试/扩展点(测试会替换本模块的 ToolService)；实际执行统一经 ToolGateway。
-from tools.service import ToolService  # noqa: F401
+from tools.actions import ToolGateway
 
 logger = logging.getLogger(__name__)
 

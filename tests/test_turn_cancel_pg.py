@@ -41,6 +41,7 @@ from runtime.cancel_partial import CANCELLED_TOOL_OUTPUT
 from runtime.turn_config import TurnConfiguration
 from session.models import SessionRecord, SessionTurnRecord
 from session.service import SessionService
+from tools.actions import ToolCallRecords
 from tools.service import ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -561,11 +562,12 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
                 AssistantMessage.from_turn("需要审批", [_use("w")]).to_content(),
                 turn_id=turn_id,
             )
-            tools = builtin_tool_set()
-            record = await ToolService(db, tools, tools).start_call(
-                session_id, "Read", {"path": "w.txt"}, message_id=message.id
+            record = await db.run_sync(
+                lambda sync_db: ToolService(sync_db).start_call(
+                    session_id, "Read", {"path": "w.txt"}, message_id=message.id
+                )
             )
-            await ToolService(db, tools, tools).tool_repo.mark_awaiting_interaction(record)
+            await db.run_sync(lambda sync_db: ToolService(sync_db).mark_call_awaiting(record))
             suspension, request = await InteractionService(db).create_suspension_with_request(
                 session_id,
                 turn_id,
@@ -606,7 +608,7 @@ def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
     runtime.user_id, runtime.workspace_id = ids
     runtime.sessions = SessionService(db)
     runtime.interaction_service = InteractionService(db)
-    runtime.tool_service = ToolService(db, builtin_tool_set(), builtin_tool_set())
+    runtime.tool_calls = ToolCallRecords(db)
     runtime.bus = NullStreamBus()
     # 交互取消用不到审核、Plan、权限与回合模型，这里只给出流程组装需要的占位。
     runtime.configuration = TurnConfiguration.for_lead(

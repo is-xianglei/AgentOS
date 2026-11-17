@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -37,16 +38,16 @@ pytestmark = pytest.mark.anyio
 _TOOL_NAMES = ("Read", "Write", "Grep", "SkillRun")
 
 
-async def _enabled_tool_ids(db: AsyncSession) -> dict[str, int]:
+def _enabled_tool_ids(db: Session) -> dict[str, int]:
     """取测试用内置工具的目录 ID；目录缺行时先同步，改动都随外层事务回滚。"""
     repo = ToolCatalogRepository(db)
-    records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+    records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     if len(records) < len(_TOOL_NAMES):
-        await ToolCatalogService(db).sync_builtins()
-        records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+        ToolCatalogService(db).sync_builtins()
+        records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     for record in records:
         record.is_enabled = True
-    await db.flush()
+    db.flush()
     return {record.runtime_name: record.id for record in records}
 
 
@@ -97,7 +98,7 @@ async def pg():
             member_id=member.id,
             workspace_id=workspaces[0].id,
             other_workspace_id=workspaces[1].id,
-            tool_ids=await _enabled_tool_ids(session),
+            tool_ids=await session.run_sync(_enabled_tool_ids),
         )
     finally:
         await session.close()
@@ -189,8 +190,9 @@ def _count_skill_saves(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 async def test_resolve_tool_keys_gives_reason_for_each_unavailable_tool(pg) -> None:
-    catalog = ToolCatalogService(pg.db)
-    write = await catalog.get_required(pg.tool_ids["Write"])
+    write = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).get_required(pg.tool_ids["Write"])
+    )
     write.is_enabled = False
     # 目录里有、代码注册表里没有实现的工具，与 require_bindable_tool_ids 一样视为不可用。
     legacy_key = f"legacy-{uuid.uuid4().hex[:8]}"
@@ -207,9 +209,11 @@ async def test_resolve_tool_keys_gives_reason_for_each_unavailable_tool(pg) -> N
     )
     await pg.db.flush()
 
-    resolution = await catalog.resolve_tool_keys(
-        ["Read", "Grep", "Write", "SkillRun", legacy_key, "NoSuchTool", "Read"],
-        profile="user_agent",
+    resolution = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).resolve_tool_keys(
+            ["Read", "Grep", "Write", "SkillRun", legacy_key, "NoSuchTool", "Read"],
+            profile="user_agent",
+        )
     )
 
     assert resolution.tool_ids == {"Read": pg.tool_ids["Read"], "Grep": pg.tool_ids["Grep"]}
@@ -223,35 +227,48 @@ async def test_resolve_tool_keys_gives_reason_for_each_unavailable_tool(pg) -> N
 
 async def test_resolve_tool_keys_agrees_with_require_bindable_tool_ids(pg) -> None:
     """可绑定的工具 require_bindable_tool_ids 放行，不可用的它逐个拒绝，两边口径一致。"""
-    catalog = ToolCatalogService(pg.db)
-    write = await catalog.get_required(pg.tool_ids["Write"])
+    write = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).get_required(pg.tool_ids["Write"])
+    )
     write.is_enabled = False
     await pg.db.flush()
 
-    resolution = await catalog.resolve_tool_keys(
-        ["Read", "Write", "SkillRun"],
-        profile="user_agent",
+    resolution = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).resolve_tool_keys(
+            ["Read", "Write", "SkillRun"],
+            profile="user_agent",
+        )
     )
 
-    bindable = await catalog.require_bindable_tool_ids(
-        list(resolution.tool_ids.values()),
-        profile="user_agent",
+    bindable = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).require_bindable_tool_ids(
+            list(resolution.tool_ids.values()),
+            profile="user_agent",
+        )
     )
     assert bindable == [pg.tool_ids["Read"]]
     assert set(resolution.unavailable) == {"Write", "SkillRun"}
     for tool_key in resolution.unavailable:
         with pytest.raises(AgentException):
-            await catalog.require_bindable_tool_ids([pg.tool_ids[tool_key]], profile="user_agent")
+            await pg.db.run_sync(
+                lambda sync_db: ToolCatalogService(sync_db).require_bindable_tool_ids(
+                    [pg.tool_ids[tool_key]],
+                    profile="user_agent",
+                )
+            )
 
 
 async def test_get_tool_keys_by_ids_includes_disabled_and_skips_missing(pg) -> None:
-    catalog = ToolCatalogService(pg.db)
-    write = await catalog.get_required(pg.tool_ids["Write"])
+    write = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).get_required(pg.tool_ids["Write"])
+    )
     write.is_enabled = False
     await pg.db.flush()
 
-    tool_keys = await catalog.get_tool_keys_by_ids(
-        [pg.tool_ids["Read"], pg.tool_ids["Write"], -1, pg.tool_ids["Read"]]
+    tool_keys = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).get_tool_keys_by_ids(
+            [pg.tool_ids["Read"], pg.tool_ids["Write"], -1, pg.tool_ids["Read"]],
+        )
     )
 
     assert tool_keys == {pg.tool_ids["Read"]: "Read", pg.tool_ids["Write"]: "Write"}
@@ -271,8 +288,10 @@ async def test_get_display_names_by_ids_skips_deleted_and_missing(pg) -> None:
     pg.db.add(deleted)
     await pg.db.flush()
 
-    names = await WorkspaceService(pg.db).get_display_names_by_ids(
-        [pg.workspace_id, pg.other_workspace_id, deleted.id, -1, pg.workspace_id]
+    names = await pg.db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).get_display_names_by_ids(
+            [pg.workspace_id, pg.other_workspace_id, deleted.id, -1, pg.workspace_id],
+        )
     )
 
     assert names == {pg.workspace_id: "市场测试0", pg.other_workspace_id: "市场测试1"}

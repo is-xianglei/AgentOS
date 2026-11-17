@@ -43,8 +43,9 @@ async def get_current_user_workspaces(
     db: DatabaseSession,
 ):
     """获取当前用户加入的所有工作区列表"""
-    workspace_service = WorkspaceService(db)
-    memberships = await workspace_service.list_user_workspace_memberships(current_user.id)
+    memberships = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).list_user_workspace_memberships(current_user.id)
+    )
     # 返回的是工作区信息，额外带上当前用户在该工作区中的角色。
     workspaces: list[WorkspaceResponse] = []
     for member in memberships:
@@ -61,10 +62,11 @@ async def update_current_user(
     db: DatabaseSession,
 ):
     """更新当前登录用户的信息"""
-    service = UserService(db)
-    user = await service.update_user(
-        user_id=current_user.id,
-        **payload.model_dump(exclude_unset=True),
+    user = await db.run_sync(
+        lambda sync_db: UserService(sync_db).update_user(
+            user_id=current_user.id,
+            **payload.model_dump(exclude_unset=True),
+        )
     )
     return ok(UserResponse.model_validate(user), request)
 
@@ -79,11 +81,12 @@ async def change_current_user_password(
     db: DatabaseSession,
 ):
     """修改当前登录用户的密码"""
-    service = UserService(db)
-    user = await service.change_password(
-        user_id=current_user.id,
-        old_password=payload.old_password,
-        new_password=payload.new_password,
+    user = await db.run_sync(
+        lambda sync_db: UserService(sync_db).change_password(
+            user_id=current_user.id,
+            old_password=payload.old_password,
+            new_password=payload.new_password,
+        )
     )
     return ok(UserResponse.model_validate(user), request)
 
@@ -95,8 +98,7 @@ async def delete_current_user(
     db: DatabaseSession,
 ):
     """删除当前登录用户（软删除）"""
-    service = UserService(db)
-    await service.delete_user(current_user.id)
+    await db.run_sync(lambda sync_db: UserService(sync_db).delete_user(current_user.id))
     return ok({"deleted": True}, request)
 
 
@@ -108,12 +110,13 @@ async def create_user(
     db: DatabaseSession,
 ):
     """由当前工作区管理员创建用户；普通注册走认证域的公开注册接口。"""
-    service = UserService(db)
-    user = await service.create_user(
-        username=payload.username,
-        email=payload.email,
-        password=payload.password,
-        full_name=payload.full_name,
+    user = await db.run_sync(
+        lambda sync_db: UserService(sync_db).create_user(
+            username=payload.username,
+            email=payload.email,
+            password=payload.password,
+            full_name=payload.full_name,
+        )
     )
     return ok(UserResponse.model_validate(user), request)
 
@@ -127,8 +130,9 @@ async def list_users(
     offset: int = Query(default=0, ge=0),
 ):
     """查询用户列表，仅当前工作区 owner/admin 可用。"""
-    service = UserService(db)
-    users = await service.list_users(limit=limit, offset=offset)
+    users = await db.run_sync(
+        lambda sync_db: UserService(sync_db).list_users(limit=limit, offset=offset)
+    )
     return ok([UserResponse.model_validate(user) for user in users], request)
 
 
@@ -140,8 +144,7 @@ async def get_user(
     db: DatabaseSession,
 ):
     """查询指定用户，仅当前工作区 owner/admin 可用。"""
-    service = UserService(db)
-    user = await service.get_user(user_id)
+    user = await db.run_sync(lambda sync_db: UserService(sync_db).get_user(user_id))
     return ok(UserResponse.model_validate(user), request)
 
 
@@ -154,10 +157,11 @@ async def update_user(
     db: DatabaseSession,
 ):
     """更新指定用户，仅当前工作区 owner/admin 可用。"""
-    service = UserService(db)
-    user = await service.update_user(
-        user_id=user_id,
-        **payload.model_dump(exclude_unset=True),
+    user = await db.run_sync(
+        lambda sync_db: UserService(sync_db).update_user(
+            user_id=user_id,
+            **payload.model_dump(exclude_unset=True),
+        )
     )
     return ok(UserResponse.model_validate(user), request)
 
@@ -175,11 +179,12 @@ async def change_password(
     db: DatabaseSession,
 ):
     """修改指定用户密码，仅当前工作区 owner/admin 可用。"""
-    service = UserService(db)
-    user = await service.change_password(
-        user_id=user_id,
-        old_password=payload.old_password,
-        new_password=payload.new_password,
+    user = await db.run_sync(
+        lambda sync_db: UserService(sync_db).change_password(
+            user_id=user_id,
+            old_password=payload.old_password,
+            new_password=payload.new_password,
+        )
     )
     return ok(UserResponse.model_validate(user), request)
 
@@ -192,6 +197,5 @@ async def delete_user(
     db: DatabaseSession,
 ):
     """删除指定用户，仅当前工作区 owner/admin 可用。"""
-    service = UserService(db)
-    await service.delete_user(user_id)
+    await db.run_sync(lambda sync_db: UserService(sync_db).delete_user(user_id))
     return ok({"deleted": True}, request)

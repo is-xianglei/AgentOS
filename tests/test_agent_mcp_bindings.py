@@ -30,7 +30,10 @@ from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolBinding, ToolContext
 from mcp_server.models import McpServerRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.run_sync_session import RunSyncSession
 from tests.fixtures.scoped_tools import FakeScopedTool
+from tools.service import ToolCatalogService
+from workspace.service import WorkspaceService
 
 pytestmark = pytest.mark.anyio
 
@@ -143,7 +146,7 @@ def _agent_service(
     """工作区角色放行；require_usable 记下收到的 server_ids，按 usable 返回或抛 error。"""
     checks: list[list[int]] = []
 
-    async def _role(*args: Any, **kwargs: Any) -> None:
+    def _role(*args: Any, **kwargs: Any) -> None:
         return None
 
     async def _require_usable(
@@ -154,10 +157,10 @@ def _agent_service(
             raise error
         return usable or {}
 
-    service = AgentDefinitionService(db=None)  # type: ignore[arg-type]
+    service = AgentDefinitionService(db=RunSyncSession())  # type: ignore[arg-type]
     repo = _FakeAgentRepo(agent)
     service.repo = repo  # type: ignore[assignment]
-    monkeypatch.setattr(service.workspace_service, "require_workspace_role", _role)
+    monkeypatch.setattr(WorkspaceService, "require_workspace_role", _role)
     monkeypatch.setattr(McpServerService, "require_usable", _require_usable)
     return service, repo, checks
 
@@ -249,12 +252,15 @@ async def test_runtime_config_keeps_usable_servers_as_sources_with_model_names(
         assert sorted(server_ids) == [11, 12, 13]
         return {11: "github", 13: "jira"}
 
-    async def _no_tools(*args: Any, **kwargs: Any) -> tuple[str, ...]:
+    def _no_tool_names(*args: Any, **kwargs: Any) -> tuple[str, ...]:
+        return ()
+
+    async def _no_skill_names(*args: Any, **kwargs: Any) -> tuple[str, ...]:
         return ()
 
     monkeypatch.setattr(McpServerService, "enabled_shared_keys", _keys)
-    monkeypatch.setattr(service.tool_catalog_service, "get_runtime_names", _no_tools)
-    monkeypatch.setattr(service.skill_service, "get_enabled_names_by_ids", _no_tools)
+    monkeypatch.setattr(ToolCatalogService, "get_runtime_names", _no_tool_names)
+    monkeypatch.setattr(service.skill_service, "get_enabled_names_by_ids", _no_skill_names)
 
     config = await service.get_runtime_config(_WORKSPACE_ID, 7)
 
@@ -289,10 +295,10 @@ async def test_market_snapshot_does_not_export_mcp_bindings(
 ) -> None:
     service, _, _ = _agent_service(monkeypatch, _agent((11, None)))
 
-    async def _keys(*args: Any, **kwargs: Any) -> dict[int, str]:
+    def _keys(*args: Any, **kwargs: Any) -> dict[int, str]:
         return {}
 
-    monkeypatch.setattr(service.tool_catalog_service, "get_tool_keys_by_ids", _keys)
+    monkeypatch.setattr(ToolCatalogService, "get_tool_keys_by_ids", _keys)
 
     snapshot = await service.build_snapshot(_WORKSPACE_ID, 7)
 

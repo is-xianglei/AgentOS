@@ -536,10 +536,12 @@ class SkillService:
 
     async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
         """写操作仅限工作区 owner 和 admin。"""
-        await WorkspaceService(self.db).require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            _WRITE_ROLES,
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                workspace_id,
+                actor_user_id,
+                _WRITE_ROLES,
+            )
         )
 
 

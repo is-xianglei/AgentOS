@@ -38,7 +38,8 @@ async def lifespan(app: FastAPI):
     # 启动阶段不经过 get_db，内置工具目录同步自行提交；失败则回滚并中止启动。
     async with AsyncSessionLocal() as db:
         try:
-            await ToolCatalogService(db).sync_builtins(platform_tool_set())
+            tool_set = platform_tool_set()
+            await db.run_sync(lambda sync_db: ToolCatalogService(sync_db).sync_builtins(tool_set))
             await db.commit()
         except Exception:
             await db.rollback()

@@ -66,10 +66,12 @@ async def create_group(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await GroupService(db).create_group(
-        workspace_id,
-        current_user.id,
-        **payload.model_dump(),
+    group = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).create_group(
+            workspace_id,
+            current_user.id,
+            **payload.model_dump(),
+        )
     )
     return ok(GroupResponse.model_validate(group), request)
 
@@ -89,11 +91,13 @@ async def list_groups(
     search: str | None = Query(default=None, max_length=128),
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    groups = await GroupService(db).list_groups(
-        workspace_id,
-        current_user.id,
-        group_type=group_type,
-        search=search,
+    groups = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).list_groups(
+            workspace_id,
+            current_user.id,
+            group_type=group_type,
+            search=search,
+        )
     )
     return ok([GroupResponse.model_validate(item) for item in groups], request)
 
@@ -112,7 +116,9 @@ async def get_group(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await GroupService(db).get_group(workspace_id, group_id, current_user.id)
+    group = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).get_group(workspace_id, group_id, current_user.id)
+    )
     return ok(GroupResponse.model_validate(group), request)
 
 
@@ -131,11 +137,13 @@ async def update_group(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await GroupService(db).update_group(
-        workspace_id,
-        group_id,
-        current_user.id,
-        payload.model_dump(exclude_unset=True),
+    group = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).update_group(
+            workspace_id,
+            group_id,
+            current_user.id,
+            payload.model_dump(exclude_unset=True),
+        )
     )
     return ok(GroupResponse.model_validate(group), request)
 
@@ -154,7 +162,9 @@ async def delete_group(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await GroupService(db).delete_group(workspace_id, group_id, current_user.id)
+    await db.run_sync(
+        lambda sync_db: GroupService(sync_db).delete_group(workspace_id, group_id, current_user.id)
+    )
     return ok({"deleted": True}, request)
 
 
@@ -173,11 +183,13 @@ async def list_group_members(
     include_pending: bool = Query(default=False),
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    members = await GroupService(db).list_members(
-        workspace_id,
-        group_id,
-        current_user.id,
-        include_pending=include_pending,
+    members = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).list_members(
+            workspace_id,
+            group_id,
+            current_user.id,
+            include_pending=include_pending,
+        )
     )
     return ok([_member_response(member, info) for member, info in members], request)
 
@@ -197,12 +209,14 @@ async def invite_group_member(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await GroupService(db).invite_member(
-        workspace_id,
-        group_id,
-        current_user.id,
-        payload.user_id,
-        payload.role,
+    member = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).invite_member(
+            workspace_id,
+            group_id,
+            current_user.id,
+            payload.user_id,
+            payload.role,
+        )
     )
     return ok(GroupJoinResponse.model_validate(member), request)
 
@@ -221,7 +235,9 @@ async def join_group(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await GroupService(db).join_group(workspace_id, group_id, current_user.id)
+    member = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).join_group(workspace_id, group_id, current_user.id)
+    )
     return ok(GroupJoinResponse.model_validate(member), request)
 
 
@@ -239,11 +255,13 @@ async def leave_group(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await GroupService(db).remove_member(
-        workspace_id,
-        group_id,
-        current_user.id,
-        current_user.id,
+    await db.run_sync(
+        lambda sync_db: GroupService(sync_db).remove_member(
+            workspace_id,
+            group_id,
+            current_user.id,
+            current_user.id,
+        )
     )
     return ok({"left": True}, request)
 
@@ -263,11 +281,13 @@ async def approve_group_member(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await GroupService(db).approve_member(
-        workspace_id,
-        group_id,
-        user_id,
-        current_user.id,
+    member = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).approve_member(
+            workspace_id,
+            group_id,
+            user_id,
+            current_user.id,
+        )
     )
     return ok(GroupJoinResponse.model_validate(member), request)
 
@@ -287,11 +307,13 @@ async def reject_group_member(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await GroupService(db).reject_member(
-        workspace_id,
-        group_id,
-        user_id,
-        current_user.id,
+    await db.run_sync(
+        lambda sync_db: GroupService(sync_db).reject_member(
+            workspace_id,
+            group_id,
+            user_id,
+            current_user.id,
+        )
     )
     return ok({"rejected": True}, request)
 
@@ -312,12 +334,14 @@ async def update_group_member_role(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await GroupService(db).update_member_role(
-        workspace_id,
-        group_id,
-        user_id,
-        payload.role,
-        current_user.id,
+    member = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).update_member_role(
+            workspace_id,
+            group_id,
+            user_id,
+            payload.role,
+            current_user.id,
+        )
     )
     return ok(GroupJoinResponse.model_validate(member), request)
 
@@ -337,11 +361,13 @@ async def remove_group_member(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await GroupService(db).remove_member(
-        workspace_id,
-        group_id,
-        user_id,
-        current_user.id,
+    await db.run_sync(
+        lambda sync_db: GroupService(sync_db).remove_member(
+            workspace_id,
+            group_id,
+            user_id,
+            current_user.id,
+        )
     )
     return ok({"removed": True}, request)
 
@@ -361,11 +387,13 @@ async def transfer_group_owner(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await GroupService(db).transfer_owner(
-        workspace_id,
-        group_id,
-        payload.user_id,
-        current_user.id,
+    group = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).transfer_owner(
+            workspace_id,
+            group_id,
+            payload.user_id,
+            current_user.id,
+        )
     )
     return ok(GroupResponse.model_validate(group), request)
 
@@ -381,5 +409,7 @@ async def list_my_groups(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    groups = await GroupService(db).list_user_groups(workspace_id, current_user.id)
+    groups = await db.run_sync(
+        lambda sync_db: GroupService(sync_db).list_user_groups(workspace_id, current_user.id)
+    )
     return ok([GroupResponse.model_validate(item) for item in groups], request)

@@ -7,7 +7,9 @@ import pytest
 from core.events import ORCHESTRATOR_ACTOR
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ShellAccess, ToolOutput
-from tools.gateway import ToolGateway
+from tests.fixtures.run_sync_session import RunSyncSession
+from tools.actions import ToolGateway
+from tools.service import ToolService
 
 pytestmark = pytest.mark.anyio
 
@@ -50,7 +52,7 @@ async def test_gateway_run_uses_its_fixed_profile_and_principal(monkeypatch) -> 
         captured.update(kwargs)
         return ToolOutput.ok("ok")
 
-    monkeypatch.setattr(gateway.service, "run", fake_run)
+    monkeypatch.setattr(gateway.executor, "run", fake_run)
 
     result = await gateway.run(
         1,
@@ -82,7 +84,7 @@ async def test_gateway_run_cannot_expand_frozen_resource_boundaries(monkeypatch,
         captured.update(kwargs)
         return ToolOutput.ok("ok")
 
-    monkeypatch.setattr(gateway.service, "run", fake_run)
+    monkeypatch.setattr(gateway.executor, "run", fake_run)
 
     result = await gateway.run(
         1,
@@ -103,7 +105,7 @@ async def test_gateway_run_cannot_expand_frozen_resource_boundaries(monkeypatch,
 
 async def test_gateway_start_call_cannot_forge_agent_id(monkeypatch) -> None:
     gateway = ToolGateway.create(
-        None,
+        RunSyncSession(),
         "user_agent",
         principal_name="agent:7",
         policies=builtin_tool_set(),
@@ -112,11 +114,11 @@ async def test_gateway_start_call_cannot_forge_agent_id(monkeypatch) -> None:
     )
     captured: dict[str, object] = {}
 
-    async def fake_start_call(*args, **kwargs):
+    def fake_start_call(self, *args, **kwargs):
         captured.update(kwargs)
         return object()
 
-    monkeypatch.setattr(gateway.service, "start_call", fake_start_call)
+    monkeypatch.setattr(ToolService, "start_call", fake_start_call)
 
     await gateway.start_call(
         1,

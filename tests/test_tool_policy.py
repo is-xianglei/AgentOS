@@ -138,7 +138,7 @@ class _FakeCatalogRepository:
     def __init__(self, records: list[SimpleNamespace]):
         self.records = records
 
-    async def list_by_ids(self, tool_ids: list[int]) -> list[SimpleNamespace]:
+    def list_by_ids(self, tool_ids: list[int]) -> list[SimpleNamespace]:
         return [record for record in self.records if record.id in tool_ids]
 
 
@@ -148,19 +148,19 @@ def _catalog_service(*records: SimpleNamespace) -> ToolCatalogService:
     return service
 
 
-async def test_catalog_rejects_control_plane_binding_for_user_agent() -> None:
+def test_catalog_rejects_control_plane_binding_for_user_agent() -> None:
     service = _catalog_service(
         SimpleNamespace(id=7, is_enabled=True, runtime_name="TeamCreate")
     )
 
     with pytest.raises(AgentException, match="不允许绑定") as exc_info:
-        await service.require_bindable_tool_ids([7], profile="user_agent")
+        service.require_bindable_tool_ids([7], profile="user_agent")
 
     assert exc_info.value.status_code == 403
     assert exc_info.value.details["tool_names"] == ["TeamCreate"]
 
 
-async def test_catalog_accepts_read_tool_binding_for_user_agent() -> None:
+def test_catalog_accepts_read_tool_binding_for_user_agent() -> None:
     service = _catalog_service(SimpleNamespace(id=8, is_enabled=True, runtime_name="Read"))
 
-    assert await service.require_bindable_tool_ids([8], profile="user_agent") == [8]
+    assert service.require_bindable_tool_ids([8], profile="user_agent") == [8]

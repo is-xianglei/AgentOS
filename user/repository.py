@@ -1,5 +1,5 @@
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from user.models import UserRecord
 
@@ -11,10 +11,10 @@ FIRST_USER_LOCK_ID = 1
 
 
 class UserRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def create(
+    def create(
         self,
         username: str,
         email: str,
@@ -40,33 +40,33 @@ class UserRepository:
             preferences=preferences or {},
         )
         self.db.add(user)
-        await self.db.flush()
-        await self.db.refresh(user)
+        self.db.flush()
+        self.db.refresh(user)
         return user
 
-    async def lock_first_user_check(self) -> None:
+    def lock_first_user_check(self) -> None:
         """加事务级咨询锁，锁在事务提交或回滚时自动释放。"""
-        await self.db.execute(
+        self.db.execute(
             select(func.pg_advisory_xact_lock(FIRST_USER_LOCK_NAMESPACE, FIRST_USER_LOCK_ID))
         )
 
-    async def has_any_user(self) -> bool:
+    def has_any_user(self) -> bool:
         """users 表里是否已有任意一行，软删除的也算。"""
         stmt = select(UserRecord.id).limit(1).execution_options(include_deleted=True)
-        return (await self.db.scalar(stmt)) is not None
+        return self.db.scalar(stmt) is not None
 
-    async def get_by_id(self, user_id: int) -> UserRecord | None:
-        return await self.db.get(UserRecord, user_id)
+    def get_by_id(self, user_id: int) -> UserRecord | None:
+        return self.db.get(UserRecord, user_id)
 
-    async def get_by_username(self, username: str) -> UserRecord | None:
+    def get_by_username(self, username: str) -> UserRecord | None:
         stmt = select(UserRecord).where(UserRecord.username == username)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_by_email(self, email: str) -> UserRecord | None:
+    def get_by_email(self, email: str) -> UserRecord | None:
         stmt = select(UserRecord).where(UserRecord.email == email)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_all(self, limit: int = 100, offset: int = 0) -> list[UserRecord]:
+    def list_all(self, limit: int = 100, offset: int = 0) -> list[UserRecord]:
         stmt = (
             select(UserRecord)
             .where(UserRecord.is_deleted.is_(False))
@@ -74,22 +74,22 @@ class UserRepository:
             .limit(limit)
             .offset(offset)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
+    def list_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
         """批量查询有效用户，供其他域通过 UserService 获取用户摘要。"""
         if not user_ids:
             return []
         stmt = select(UserRecord).where(UserRecord.id.in_(user_ids)).order_by(UserRecord.id)
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def update(self, user: UserRecord) -> UserRecord:
+    def update(self, user: UserRecord) -> UserRecord:
         """持久化调用方已在实体上做的修改，并刷新 updated_at 等数据库生成的列。"""
-        await self.db.flush()
-        await self.db.refresh(user)
+        self.db.flush()
+        self.db.refresh(user)
         return user
 
-    async def delete(self, user: UserRecord) -> None:
+    def delete(self, user: UserRecord) -> None:
         """软删除用户"""
         user.is_deleted = True
-        await self.db.flush()
+        self.db.flush()

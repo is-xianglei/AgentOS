@@ -10,7 +10,9 @@ from harness.adapters.tools.builtin import task as task_tools
 from harness.adapters.tools.builtin import team as team_tools
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ToolContext, ToolOutput
-from tools import service as tool_service_module
+from tests.fixtures.run_sync_session import RunSyncSession
+from tools import actions as tool_actions_module
+from tools.actions import ToolExecutor
 from tools.service import ToolService
 
 pytestmark = pytest.mark.anyio
@@ -18,6 +20,14 @@ pytestmark = pytest.mark.anyio
 
 def _ctx(principal_name: str = "alice", team: Any = None) -> ToolContext:
     return ToolContext(session_id=1, db=None, principal_name=principal_name, team=team)
+
+
+def _stub_call_records(monkeypatch: pytest.MonkeyPatch, failed: list[str] | None = None) -> None:
+    """调用记录换成替身：建记录得到空对象，失败原因记入 failed，成功收尾不落库。"""
+    reasons = failed if failed is not None else []
+    monkeypatch.setattr(ToolService, "open_call", lambda self, *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(ToolService, "fail_call", lambda self, record, msg: reasons.append(msg))
+    monkeypatch.setattr(ToolService, "finish_call", lambda self, record, output: None)
 
 
 class _RecordingMailbox:
@@ -96,7 +106,7 @@ async def test_task_update_ignores_forged_owner(monkeypatch) -> None:
     assert captured["owner"] == "alice"
 
 
-async def test_tool_service_injects_actor_identity(monkeypatch) -> None:
+async def test_tool_executor_injects_actor_identity(monkeypatch) -> None:
     captured = []
 
     class FakeHooks:
@@ -115,54 +125,28 @@ async def test_tool_service_injects_actor_identity(monkeypatch) -> None:
             assert name == "fake"
             return FakeTool()
 
-    class FakeDb:
-        async def flush(self):
-            pass
-
-    class FakeToolRepo:
-        async def succeed(self, record, output):
-            pass
-
-    monkeypatch.setattr(tool_service_module, "get_hook_registry", lambda: FakeHooks())
-    service = ToolService(FakeDb(), FakeRegistry(), builtin_tool_set())
-    service.tool_repo = FakeToolRepo()
-
-    async def fake_start_call(session_id, tool_name, input_args, **kwargs):
-        return SimpleNamespace()
-
-    service.start_call = fake_start_call
+    monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
+    _stub_call_records(monkeypatch)
+    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
     await service.run(1, "fake", {}, actor=ORCHESTRATOR_ACTOR)
     await service.run(1, "fake", {}, actor=teammate_actor("alice", run_id="run-1"))
 
     assert captured == ["lead", "alice"]
 
 
-async def test_tool_service_rejects_user_agent_control_plane_call(monkeypatch) -> None:
+async def test_tool_executor_rejects_user_agent_control_plane_call(monkeypatch) -> None:
     denied = []
 
     class FakeHooks:
         async def trigger(self, context):
             return []
 
-    class FakeDb:
-        async def flush(self):
-            pass
-
-    class FakeToolRepo:
-        async def fail(self, record, output):
-            denied.append(output)
-
     class FakeRegistry:
         names = frozenset({"TeamCreate"})
 
-    monkeypatch.setattr(tool_service_module, "get_hook_registry", lambda: FakeHooks())
-    service = ToolService(FakeDb(), FakeRegistry(), builtin_tool_set())
-    service.tool_repo = FakeToolRepo()
-
-    async def fake_start_call(session_id, tool_name, input_args, **kwargs):
-        return SimpleNamespace()
-
-    service.start_call = fake_start_call
+    monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
+    _stub_call_records(monkeypatch, denied)
+    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
     output = await service.run(
         1,
         "TeamCreate",
@@ -194,17 +178,6 @@ async def test_user_agent_skill_tools_require_bound_skill(
         async def trigger(self, context):
             return []
 
-    class FakeDb:
-        async def flush(self):
-            pass
-
-    class FakeToolRepo:
-        async def fail(self, record, output):
-            pass
-
-        async def succeed(self, record, output):
-            pass
-
     class FakeTool:
         async def execute(self, data, ctx):
             called.append(data)
@@ -217,14 +190,9 @@ async def test_user_agent_skill_tools_require_bound_skill(
             assert name == "SkillRun"
             return FakeTool()
 
-    monkeypatch.setattr(tool_service_module, "get_hook_registry", lambda: FakeHooks())
-    service = ToolService(FakeDb(), FakeRegistry(), builtin_tool_set())
-    service.tool_repo = FakeToolRepo()
-
-    async def fake_start_call(session_id, tool_name, input_args, **kwargs):
-        return SimpleNamespace()
-
-    service.start_call = fake_start_call
+    monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
+    _stub_call_records(monkeypatch)
+    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
     output = await service.run(
         1,
         "SkillRun",
@@ -251,17 +219,6 @@ async def test_non_lead_skill_tools_require_explicit_allowlist(monkeypatch, prof
         async def trigger(self, context):
             return []
 
-    class FakeDb:
-        async def flush(self):
-            pass
-
-    class FakeToolRepo:
-        async def fail(self, record, output):
-            pass
-
-        async def succeed(self, record, output):
-            pass
-
     class FakeTool:
         async def execute(self, data, ctx):
             called.append(data)
@@ -273,14 +230,9 @@ async def test_non_lead_skill_tools_require_explicit_allowlist(monkeypatch, prof
         def get(self, name):
             return FakeTool()
 
-    monkeypatch.setattr(tool_service_module, "get_hook_registry", lambda: FakeHooks())
-    service = ToolService(FakeDb(), FakeRegistry(), builtin_tool_set())
-    service.tool_repo = FakeToolRepo()
-
-    async def fake_start_call(session_id, tool_name, input_args, **kwargs):
-        return SimpleNamespace()
-
-    service.start_call = fake_start_call
+    monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
+    _stub_call_records(monkeypatch)
+    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
     output = await service.run(
         1,
         "SkillRun",

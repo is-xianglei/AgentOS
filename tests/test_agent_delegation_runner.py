@@ -23,7 +23,7 @@ from harness.domain.tool import ToolContext, ToolOutput
 from permission.service import PermissionService
 from runtime.subagent import SubAgentRunner
 from tests.fixtures.harness_factory import make_subagent_runner
-from tools.gateway import ToolGateway
+from tools.actions import ToolGateway
 
 pytestmark = pytest.mark.anyio
 

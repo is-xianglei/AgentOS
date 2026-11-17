@@ -212,7 +212,7 @@ def build_skill_snapshot(bundle: SkillBundle) -> dict[str, Any]:
     }
 
 
-async def check_preset_tools(
+def check_preset_tools(
     presets: list[OfficialPreset],
     tool_catalog_service: ToolCatalogService,
 ) -> None:
@@ -220,7 +220,7 @@ async def check_preset_tools(
     for preset in presets:
         if preset.kind != "agent":
             continue
-        resolution = await tool_catalog_service.resolve_tool_keys(
+        resolution = tool_catalog_service.resolve_tool_keys(
             preset.snapshot["agent"]["tool_keys"],
             profile="user_agent",
         )
@@ -256,7 +256,7 @@ async def sync_official_presets(
     await repo.lock_official_sync()
 
     # 3. 工具要对照库里的工具目录校验，所以启动时排在内置工具目录同步之后。
-    await check_preset_tools(presets, ToolCatalogService(db))
+    await db.run_sync(lambda sync_db: check_preset_tools(presets, ToolCatalogService(sync_db)))
 
     # 4. 逐个同步代码里的预置。
     service = MarketService(db)

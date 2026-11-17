@@ -12,13 +12,14 @@ echo 与 Weather。逐种情况记录：发给模型的请求（调用参数、�
 主 Agent 的执行体没有返回值，循环结果体现在轮次完成消息、挂起提交与交互事件上），
 与 tests/fixtures/react_loop_golden.py 的字面量逐项比对（含字典键序），并用 SHA-256 再校验字面量本身。
 字面量由阶段 6a 重构前的代码实际产出生成；此后只允许改动 import 与本文件「驱动」一节，
-字面量、情况、替身、观测与断言一个都不许改。
+字面量、情况、观测与断言一个都不许改；替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换
+（数据层改同步后，async 仓储替身无法再被同步 Service 调用，换成同步的按序记账替身，记账口径不变）。
 """
 
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -495,7 +496,7 @@ SUB_CASES: dict[str, SubCase] = {
 _TEAM_TASK = SimpleNamespace(id=21, subject="查天气", description="查北京天气")
 
 
-# ---------- 替身与记录（不许改） ----------
+# ---------- 替身与记录（只在设计稿 §18 第 2 步按 §17 的原因替换） ----------
 
 # 耗时类日志字段每次运行都不同，归一化后再比对。
 _TIMING_FIELDS = frozenset({"duration_ms", "ttft_ms"})
@@ -603,11 +604,31 @@ def _tool_row(call: ToolCall, output: str) -> dict[str, Any]:
     }
 
 
-class _FakeDb:
-    """数据库会话替身：记事务动作；按主键读取只服务工具调用记录。"""
+class _FakeSyncDb:
+    """同步会话替身：已改同步的数据层经它 flush 与按主键读取，记账与异步替身同口径。"""
 
     def __init__(self, world: _World) -> None:
         self._world = world
+
+    def flush(self) -> None:
+        self._world.record("db.flush")
+
+    def get(self, model: type, ident: Any) -> Any:
+        self._world.record("db.get", model=model.__name__, ident=ident)
+        if model is ToolCallRecord:
+            return self._world.tool_records.get(ident)
+        return None
+
+
+class _FakeDb:
+    """数据库会话替身：记事务动作；按主键读取只服务工具调用记录。
+
+    run_sync 是第 2 步过渡写法的替身：把同步替身交给同步数据层，自身不记账（不是事务动作）。
+    """
+
+    def __init__(self, world: _World) -> None:
+        self._world = world
+        self._sync = _FakeSyncDb(world)
 
     async def commit(self) -> None:
         self._world.record("db.commit")
@@ -616,13 +637,13 @@ class _FakeDb:
         self._world.record("db.rollback")
 
     async def flush(self) -> None:
-        self._world.record("db.flush")
+        self._sync.flush()
 
     async def get(self, model: type, ident: Any) -> Any:
-        self._world.record("db.get", model=model.__name__, ident=ident)
-        if model is ToolCallRecord:
-            return self._world.tool_records.get(ident)
-        return None
+        return self._sync.get(model, ident)
+
+    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return fn(self._sync, *args, **kwargs)
 
 
 class _FakeBus:
@@ -878,7 +899,7 @@ class _Fakes:
 
     # ---- 工具调用记录仓储 ----
 
-    async def tool_start(
+    def tool_start(
         self,
         session_id: int,
         tool_name: str,
@@ -907,22 +928,22 @@ class _Fakes:
         )
         return record
 
-    async def tool_succeed(self, record: SimpleNamespace, output_data: Any) -> SimpleNamespace:
+    def tool_succeed(self, record: SimpleNamespace, output_data: Any) -> SimpleNamespace:
         self.world.record("tool.succeed", id=record.id, output=output_data)
         record.status = "succeeded"
         return record
 
-    async def tool_fail(self, record: SimpleNamespace, error_message: str) -> SimpleNamespace:
+    def tool_fail(self, record: SimpleNamespace, error_message: str) -> SimpleNamespace:
         self.world.record("tool.fail", id=record.id, error_message=error_message)
         record.status = "failed"
         return record
 
-    async def tool_mark_awaiting(self, record: SimpleNamespace) -> SimpleNamespace:
+    def tool_mark_awaiting(self, record: SimpleNamespace) -> SimpleNamespace:
         self.world.record("tool.mark_awaiting_interaction", id=record.id)
         record.status = "awaiting_interaction"
         return record
 
-    async def tool_reject_awaiting(self, record: SimpleNamespace, message: str) -> SimpleNamespace:
+    def tool_reject_awaiting(self, record: SimpleNamespace, message: str) -> SimpleNamespace:
         self.world.record("tool.reject_awaiting", id=record.id, message=message)
         record.status = "rejected"
         return record
@@ -1311,7 +1332,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     for name, method in session_methods.items():
         monkeypatch.setattr(SessionRepository, name, method)
 
-    async def _no_catalog(self: Any, runtime_name: str) -> None:
+    def _no_catalog(self: Any, runtime_name: str) -> None:
         return None
 
     # 工具调用记录按主键读取不打桩：真实仓储经数据库会话替身的 get 读取，事务动作照常记账。

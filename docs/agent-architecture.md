@@ -125,8 +125,8 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 | tools/subagents/ | 已完成：规格类型放 domain/roles/subagent.py，四种内置规格（读配置）放 app/subagent_catalog.py，提示文案放 domain/prompts/subagents.py，输出协议放 domain/roles/reports.py，trigger 放 domain/roles/verification_trigger.py，按场景解析模型名放 adapters/models/factory.py 的 resolve_subagent_model |
 | tools/registry.py、tools/policy.py 的 ToolCapabilityResolver | app/tool_set.py + adapters/tools/builtin_provider.py（已完成） |
 | tools/policy_engine.py、runtime 里两份逐条审核 | adapters/reviewers/policy_reviewer.py（已完成，PolicyEngine 已删除；静态能力检查收进 domain/review.py 的 check_capability） |
-| tools/gateway.py | 待定：网关冻结执行身份并在执行层兜底，随 ToolService 迁往 app/tool_executor.py 时一并处理 |
-| tools/service.py 里的 ToolService | app/tool_executor.py（执行与钩子）；调用记录仍经 tools 域写入 |
+| tools/gateway.py、tools/context.py | 已并入 tools/actions.py（短事务设计稿 §3.1 的动作层）：ToolGateway 冻结执行身份并在执行层兜底，ToolExecutionContext 随之迁入 |
+| tools/service.py 里的 ToolService | 执行与钩子已拆到 tools/actions.py 的 ToolExecutor；tools/service.py 的 ToolService 只剩调用记录的同步数据层，异步调用方经 ToolCallRecords 过渡 |
 | tools/ 的 ToolCatalogService、models、repository、api | 留在 tools/，工具目录和调用记录属于平台数据 |
 | prompt/、plan/prompts.py、TURBO_PROMPT | 已完成：domain/prompts/，由角色负责组装 |
 | hooks/ | app/hooks.py |

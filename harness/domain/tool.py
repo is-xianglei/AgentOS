@@ -153,7 +153,7 @@ class ToolContext:
     turn_id: UUID | None = None
     user_id: int | None = None
     workspace_id: int | None = None
-    # 工具调用方的可信身份,由 ToolService 根据 actor 注入,不接受模型入参覆盖。
+    # 工具调用方的可信身份,由 ToolExecutor 根据 actor 注入,不接受模型入参覆盖。
     principal_name: str | None = None
     # 能力档位由运行时显式注入,不从模型输入或显示名称推断。
     profile: ToolProfile | None = None

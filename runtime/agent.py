@@ -67,7 +67,7 @@ from runtime.turn_config import TurnConfiguration, configure_turn
 from task.service import TaskService
 from team.service import TeamService
 from team_definition.service import TeamDefinitionService, TeamLaunchRoster
-from tools.service import ToolService
+from tools.actions import ToolCallRecords
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,7 @@ class AgentRuntime:
         self._session_factory = session_factory
         self._rebuild = rebuild
         # 只做调用记录的状态流转，与工具边界无关；工具执行经回合配置里的网关。
-        self.tool_service = ToolService(db, tools, tools)
+        self.tool_calls = ToolCallRecords(db)
         self.memory = memory
         # 按会话配置之前的回合配置：默认 Agent、标准模式；注入客户端时模型取客户端自带的默认参数。
         model = None
@@ -211,7 +211,7 @@ class AgentRuntime:
             reviewer=self.reviewer,
             plan_service=self.plan_service,
             messages=self.sessions,
-            tool_service=self.tool_service,
+            tool_calls=self.tool_calls,
             bus=self.bus,
             user_id=self.user_id,
             workspace_id=self.workspace_id,
@@ -224,7 +224,7 @@ class AgentRuntime:
             interaction_service=self.interaction_service,
             plan_service=self.plan_service,
             permission_service=self.permission_service,
-            tool_service=self.tool_service,
+            tool_calls=self.tool_calls,
             bus=self.bus,
             user_id=self.user_id,
             workspace_id=self.workspace_id,

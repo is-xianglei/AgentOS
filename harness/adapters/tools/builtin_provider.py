@@ -38,7 +38,7 @@ class BuiltinToolProvider(ToolProvider):
     def list_tools(self) -> list[Tool]:
         return [
             EchoTool(),
-            # 强制人工交互工具，仅主运行时处理，不进入普通 ToolService 执行路径。
+            # 强制人工交互工具，仅主运行时处理，不进入普通 ToolExecutor 执行路径。
             AskUserQuestionTool(),
             EnterPlanModeTool(),
             ExitPlanModeTool(),

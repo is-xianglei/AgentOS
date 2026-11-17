@@ -213,7 +213,7 @@ class _FakeToolCatalog:
     def __init__(self) -> None:
         self.profiles: list[str] = []
 
-    async def resolve_tool_keys(self, tool_keys: list[str], *, profile: str) -> ToolKeyResolution:
+    def resolve_tool_keys(self, tool_keys: list[str], *, profile: str) -> ToolKeyResolution:
         self.profiles.append(profile)
         tool_ids: dict[str, int] = {}
         unavailable: dict[str, str] = {}
@@ -225,15 +225,14 @@ class _FakeToolCatalog:
         return ToolKeyResolution(tool_ids=tool_ids, unavailable=unavailable)
 
 
-@pytest.mark.anyio
-async def test_check_preset_tools_rejects_unavailable_tool(tmp_path: Path) -> None:
+def test_check_preset_tools_rejects_unavailable_tool(tmp_path: Path) -> None:
     _write_agent(tmp_path, "ok", _agent_md(tools="[Read]"))
     _write_agent(tmp_path, "uses-missing", _agent_md(tools="[Read, NoSuchTool]"))
     presets = load_presets(tmp_path)
     catalog = _FakeToolCatalog()
 
     with pytest.raises(AgentException) as exc_info:
-        await check_preset_tools(presets, catalog)
+        check_preset_tools(presets, catalog)
 
     message = exc_info.value.message
     assert "agents/uses-missing" in message
@@ -243,8 +242,7 @@ async def test_check_preset_tools_rejects_unavailable_tool(tmp_path: Path) -> No
     assert set(catalog.profiles) == {"user_agent"}
 
 
-@pytest.mark.anyio
-async def test_check_preset_tools_passes_when_all_tools_available(tmp_path: Path) -> None:
+def test_check_preset_tools_passes_when_all_tools_available(tmp_path: Path) -> None:
     _write_agent(tmp_path, "ok", _agent_md(tools="[Read]"))
 
-    await check_preset_tools(load_presets(tmp_path), _FakeToolCatalog())
+    check_preset_tools(load_presets(tmp_path), _FakeToolCatalog())

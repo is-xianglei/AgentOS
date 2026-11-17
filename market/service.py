@@ -267,10 +267,8 @@ class MarketService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
         self.repo = MarketRepository(db)
-        self.workspace_service = WorkspaceService(db)
         self.agent_definition_service = AgentDefinitionService(db)
         self.skill_service = SkillService(db)
-        self.tool_catalog_service = ToolCatalogService(db)
 
     # ---------- 社区上架 ----------
 
@@ -577,7 +575,12 @@ class MarketService:
         默认只列已上架的条目；installed=true 时列出当前工作区有有效安装的全部条目，
         下架的也在内，让「已安装」页能显示「已下架」。多个条件之间是 AND。
         """
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
 
         # 按安装状态筛选时，先算出当前工作区「有效安装」和「有更新」的条目 ID，再交给分页查询。
         # 安装对象是否还在要请 agent 域、skill 域确认，不能在 market 的 SQL 里关联它们的表。
@@ -616,7 +619,12 @@ class MarketService:
         is_platform_admin: bool,
     ) -> MarketListingDetailResponse:
         """条目详情：当前版本的完整快照，加上当前工作区的安装或升级预览。"""
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         listing = await self.repo.get_listing(listing_id)
         if listing is None:
             raise _listing_not_found()
@@ -666,7 +674,12 @@ class MarketService:
         前端据此决定详情页显示「申请上架」还是「来自市场」。命中范围与上架时的拒绝规则相同，
         包括随 Agent 一起装来的托管 Skill。不是从市场装来的是正常情况，返回 None 而不是 404。
         """
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         installed_from = await self._find_install_of_target(workspace_id, kind, target_id)
         if installed_from is None:
             return None
@@ -934,9 +947,11 @@ class MarketService:
                 plan.blockers.append(f"本工作区已有同名 Agent: {agent_name}")
 
         # 2. 工具按 tool_key 解析，不可用的丢弃并记下原因，口径与绑定校验一致。
-        resolution = await self.tool_catalog_service.resolve_tool_keys(
-            agent_snapshot["tool_keys"],
-            profile="user_agent",
+        resolution = await self.db.run_sync(
+            lambda sync_db: ToolCatalogService(sync_db).resolve_tool_keys(
+                agent_snapshot["tool_keys"],
+                profile="user_agent",
+            )
         )
         for tool_key, tool_id in resolution.tool_ids.items():
             plan.bound_tool_keys.append(tool_key)
@@ -1111,10 +1126,12 @@ class MarketService:
     # ---------- 内部辅助 ----------
 
     async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        await self.workspace_service.require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            _WRITE_ROLES,
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                workspace_id,
+                actor_user_id,
+                _WRITE_ROLES,
+            )
         )
 
     async def _create_community_listing(
@@ -1292,7 +1309,9 @@ class MarketService:
                 agent_ids.append(row.target_agent_id)
             if row.target_skill_id is not None:
                 skill_ids.append(row.target_skill_id)
-        existing_workspace_ids = await self.workspace_service.filter_existing_ids(workspace_ids)
+        existing_workspace_ids = await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).filter_existing_ids(workspace_ids)
+        )
         existing_agent_ids = (
             await self.agent_definition_service.filter_existing_ids_across_workspaces(agent_ids)
         )
@@ -1322,7 +1341,9 @@ class MarketService:
         for listing in listings:
             if listing.publisher_workspace_id is not None:
                 workspace_ids.append(listing.publisher_workspace_id)
-        display_names = await self.workspace_service.get_display_names_by_ids(workspace_ids)
+        display_names = await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).get_display_names_by_ids(workspace_ids)
+        )
 
         names: dict[int, str | None] = {}
         for listing in listings:

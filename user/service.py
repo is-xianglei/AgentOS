@@ -1,6 +1,6 @@
 import hashlib
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from user.models import UserRecord
@@ -15,7 +15,7 @@ UNSET = _Unset()
 
 
 class UserService:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
         self.repo = UserRepository(db)
 
@@ -27,7 +27,7 @@ class UserService:
         """验证密码"""
         return self._hash_password(password) == hashed_password
 
-    async def create_user(
+    def create_user(
         self,
         username: str,
         email: str,
@@ -35,16 +35,16 @@ class UserService:
         full_name: str | None = None,
     ) -> UserRecord:
         """管理员创建用户，用户名和邮箱都必须未被占用。"""
-        existing_user = await self.repo.get_by_username(username)
+        existing_user = self.repo.get_by_username(username)
         if existing_user:
             raise AgentException.message("用户名已存在")
 
-        existing_email = await self.repo.get_by_email(email)
+        existing_email = self.repo.get_by_email(email)
         if existing_email:
             raise AgentException.message("邮箱已被注册")
 
         hashed_password = self._hash_password(password)
-        user = await self.repo.create(
+        user = self.repo.create(
             username=username,
             email=email,
             password=hashed_password,
@@ -52,40 +52,40 @@ class UserService:
         )
         return user
 
-    async def lock_and_check_first_user(self) -> bool:
+    def lock_and_check_first_user(self) -> bool:
         """判断即将注册的用户是否为平台首个用户，是则应设为平台管理员。
 
         必须在注册事务里、插入新用户之前调用。先取咨询锁再查表：并发注册会在锁上排队，
         后到者拿到锁时先到者已提交，能查到对方的用户，不会两人都被判成首个用户。
         软删除的用户也算已有用户，平台管理员不会因为删号而转给后来者。
         """
-        await self.repo.lock_first_user_check()
-        has_user = await self.repo.has_any_user()
+        self.repo.lock_first_user_check()
+        has_user = self.repo.has_any_user()
         return not has_user
 
-    async def get_user(self, user_id: int) -> UserRecord:
+    def get_user(self, user_id: int) -> UserRecord:
         """获取用户详情"""
-        user = await self.repo.get_by_id(user_id)
+        user = self.repo.get_by_id(user_id)
         if not user or user.is_deleted:
             raise AgentException.message("用户不存在")
         return user
 
-    async def get_user_by_email(self, email: str) -> UserRecord | None:
+    def get_user_by_email(self, email: str) -> UserRecord | None:
         """按邮箱查询有效用户，供其他业务域通过 Service 调用。"""
-        user = await self.repo.get_by_email(email)
+        user = self.repo.get_by_email(email)
         if user is None or user.is_deleted:
             return None
         return user
 
-    async def list_users(self, limit: int = 100, offset: int = 0) -> list[UserRecord]:
+    def list_users(self, limit: int = 100, offset: int = 0) -> list[UserRecord]:
         """获取用户列表"""
-        return await self.repo.list_all(limit=limit, offset=offset)
+        return self.repo.list_all(limit=limit, offset=offset)
 
-    async def list_users_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
+    def list_users_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
         """批量获取有效用户，供跨域编排使用。"""
-        return await self.repo.list_by_ids(user_ids)
+        return self.repo.list_by_ids(user_ids)
 
-    async def update_user(
+    def update_user(
         self,
         user_id: int,
         full_name: str | None | _Unset = UNSET,
@@ -94,7 +94,7 @@ class UserService:
         preferences: dict | None | _Unset = UNSET,
     ) -> UserRecord:
         """更新用户资料：未传的字段保持不变，显式传 None 表示清空。"""
-        user = await self.get_user(user_id)
+        user = self.get_user(user_id)
 
         if not isinstance(full_name, _Unset):
             user.full_name = full_name
@@ -106,30 +106,30 @@ class UserService:
             # preferences 列不允许为空，清空时存成空字典。
             user.preferences = preferences or {}
 
-        await self.repo.update(user)
+        self.repo.update(user)
         return user
 
-    async def change_password(
+    def change_password(
         self, user_id: int, old_password: str, new_password: str
     ) -> UserRecord:
         """修改密码，必须先校验旧密码；管理员代改他人密码时同样要求旧密码。"""
-        user = await self.get_user(user_id)
+        user = self.get_user(user_id)
 
         if not self._verify_password(old_password, user.password):
             raise AgentException.message("旧密码错误")
 
         user.password = self._hash_password(new_password)
-        await self.repo.update(user)
+        self.repo.update(user)
         return user
 
-    async def delete_user(self, user_id: int) -> None:
+    def delete_user(self, user_id: int) -> None:
         """删除用户（软删除）"""
-        user = await self.get_user(user_id)
-        await self.repo.delete(user)
+        user = self.get_user(user_id)
+        self.repo.delete(user)
 
-    async def authenticate(self, username: str, password: str) -> UserRecord | None:
+    def authenticate(self, username: str, password: str) -> UserRecord | None:
         """按用户名和密码认证：用户不存在、密码错误或已删除返回 None，密码正确但已停用则报错。"""
-        user = await self.repo.get_by_username(username)
+        user = self.repo.get_by_username(username)
         # 先验密码再查状态：不知道密码的人只能拿到 None，无法探测用户名是否存在或已停用。
         if not user or not self._verify_password(password, user.password):
             return None

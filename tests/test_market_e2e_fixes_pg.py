@@ -584,7 +584,12 @@ async def test_install_count_drops_when_target_or_workspace_deleted(pg) -> None:
     assert await install_counts() == {skill_listing: 1, agent_listing: 1}
 
     # 删掉第二个安装工作区：里面装出来的对象还在，但工作区没了，安装也不再算。
-    await WorkspaceService(pg.db).delete_workspace(pg.second_ws, pg.second_installer_id)
+    await pg.db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).delete_workspace(
+            pg.second_ws,
+            pg.second_installer_id,
+        )
+    )
     assert await install_counts() == {skill_listing: 0, agent_listing: 0}
 
 

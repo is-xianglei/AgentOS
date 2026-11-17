@@ -60,7 +60,6 @@ class TeamDefinitionService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = TeamDefinitionRepository(db)
-        self.workspace_service = WorkspaceService(db)
         self.agent_definition_service = AgentDefinitionService(db)
 
     async def create_definition(
@@ -100,7 +99,12 @@ class TeamDefinitionService:
         limit: int,
         offset: int,
     ) -> TeamDefinitionPage:
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         records, total = await self.repo.list_and_count(
             workspace_id,
             keyword=keyword,
@@ -116,7 +120,12 @@ class TeamDefinitionService:
         definition_id: int,
         actor_user_id: int,
     ) -> TeamDefinitionRecord:
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         return await self._get_required(workspace_id, definition_id)
 
     async def update_definition(
@@ -253,10 +262,12 @@ class TeamDefinitionService:
         return definition
 
     async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        await self.workspace_service.require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            {"owner", "admin"},
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                workspace_id,
+                actor_user_id,
+                {"owner", "admin"},
+            )
         )
 
     async def _require_name_available(

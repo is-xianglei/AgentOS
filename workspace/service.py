@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from user.service import UserService
@@ -21,13 +21,13 @@ UNSET = _Unset()
 class WorkspaceService:
     """维护工作区及其成员，是工作区角色与成员归属的唯一业务入口。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
         self.repo = WorkspaceRepository(db)
         self.member_repo = WorkspaceMemberRepository(db)
         self.user_service = UserService(db)
 
-    async def create_workspace(
+    def create_workspace(
         self,
         creator_user_id: int,
         name: str,
@@ -40,12 +40,12 @@ class WorkspaceService:
         billing_email: str | None = None,
     ) -> WorkspaceRecord:
         """创建工作区，并在同一事务中把创建者登记为 owner。"""
-        if await self.repo.get_by_name(name):
+        if self.repo.get_by_name(name):
             raise AgentException.message("工作区名称已存在")
-        if await self.repo.get_by_slug(slug):
+        if self.repo.get_by_slug(slug):
             raise AgentException.message("工作区标识已存在")
 
-        workspace = await self.repo.create(
+        workspace = self.repo.create(
             name=name,
             slug=slug,
             display_name=display_name,
@@ -55,7 +55,7 @@ class WorkspaceService:
             company_size=company_size,
             billing_email=billing_email,
         )
-        await self.member_repo.create(
+        self.member_repo.create(
             workspace_id=workspace.id,
             user_id=creator_user_id,
             joined_at=datetime.now(UTC),
@@ -63,38 +63,38 @@ class WorkspaceService:
         )
         return workspace
 
-    async def get_workspace(self, workspace_id: int) -> WorkspaceRecord:
-        workspace = await self.repo.get_by_id(workspace_id)
+    def get_workspace(self, workspace_id: int) -> WorkspaceRecord:
+        workspace = self.repo.get_by_id(workspace_id)
         if workspace is None or workspace.is_deleted:
             raise AgentException.message("工作区不存在")
         return workspace
 
-    async def filter_existing_ids(self, workspace_ids: list[int]) -> set[int]:
+    def filter_existing_ids(self, workspace_ids: list[int]) -> set[int]:
         """返回其中未删除的工作区 ID；不存在或已删除的不报错，直接不出现在结果中。"""
-        existing_ids = await self.repo.list_existing_ids(list(dict.fromkeys(workspace_ids)))
+        existing_ids = self.repo.list_existing_ids(list(dict.fromkeys(workspace_ids)))
         return set(existing_ids)
 
-    async def get_display_names_by_ids(self, workspace_ids: list[int]) -> dict[int, str]:
+    def get_display_names_by_ids(self, workspace_ids: list[int]) -> dict[int, str]:
         """按 ID 批量取工作区展示名；已删除或不存在的工作区不出现在结果中，由调用方决定怎么显示。"""
-        workspaces = await self.repo.list_by_ids(list(dict.fromkeys(workspace_ids)))
+        workspaces = self.repo.list_by_ids(list(dict.fromkeys(workspace_ids)))
         display_names: dict[int, str] = {}
         for workspace in workspaces:
             display_names[workspace.id] = workspace.display_name
         return display_names
 
-    async def list_workspaces(
+    def list_workspaces(
         self,
         limit: int = 100,
         offset: int = 0,
     ) -> list[WorkspaceRecord]:
-        return await self.repo.list_all(limit=limit, offset=offset)
+        return self.repo.list_all(limit=limit, offset=offset)
 
-    async def list_user_workspace_memberships(
+    def list_user_workspace_memberships(
         self,
         user_id: int,
     ) -> list[WorkspaceMemberRecord]:
         """返回已经正式加入且工作区仍可用的成员关系。"""
-        memberships = await self.member_repo.list_by_user(user_id)
+        memberships = self.member_repo.list_by_user(user_id)
         active_memberships: list[WorkspaceMemberRecord] = []
         for member in memberships:
             workspace = member.workspace
@@ -104,12 +104,12 @@ class WorkspaceService:
             active_memberships.append(member)
         return active_memberships
 
-    async def list_user_workspaces(self, user_id: int) -> list[WorkspaceRecord]:
+    def list_user_workspaces(self, user_id: int) -> list[WorkspaceRecord]:
         """仅返回已经正式加入且仍可用的工作区。"""
-        memberships = await self.list_user_workspace_memberships(user_id)
+        memberships = self.list_user_workspace_memberships(user_id)
         return [member.workspace for member in memberships]
 
-    async def update_workspace(
+    def update_workspace(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -124,8 +124,8 @@ class WorkspaceService:
 
         display_name 不可清空，传 None 时忽略；settings 传 None 时重置为空字典。
         """
-        await self.require_workspace_role(workspace_id, actor_user_id, {"owner", "admin"})
-        workspace = await self.get_workspace(workspace_id)
+        self.require_workspace_role(workspace_id, actor_user_id, {"owner", "admin"})
+        workspace = self.get_workspace(workspace_id)
         if not isinstance(display_name, _Unset) and display_name is not None:
             workspace.display_name = display_name
         if not isinstance(logo_url, _Unset):
@@ -138,78 +138,78 @@ class WorkspaceService:
             workspace.billing_email = billing_email
         if not isinstance(settings, _Unset):
             workspace.settings = settings or {}
-        return await self.repo.update(workspace)
+        return self.repo.update(workspace)
 
-    async def delete_workspace(self, workspace_id: int, actor_user_id: int) -> None:
+    def delete_workspace(self, workspace_id: int, actor_user_id: int) -> None:
         """软删除工作区，仅 owner 可操作。"""
-        await self.require_workspace_role(workspace_id, actor_user_id, {"owner"})
-        workspace = await self.get_workspace(workspace_id)
-        await self.repo.delete(workspace)
+        self.require_workspace_role(workspace_id, actor_user_id, {"owner"})
+        workspace = self.get_workspace(workspace_id)
+        self.repo.delete(workspace)
 
-    async def get_membership(
+    def get_membership(
         self,
         workspace_id: int,
         user_id: int,
     ) -> WorkspaceMemberRecord | None:
-        return await self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
+        return self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
 
-    async def require_active_membership(
+    def require_active_membership(
         self,
         workspace_id: int,
         user_id: int,
     ) -> WorkspaceMemberRecord:
         """要求工作区存在且未停用，用户已接受邀请正式加入；是各域成员校验的统一入口。"""
-        workspace = await self.repo.get_by_id(workspace_id)
+        workspace = self.repo.get_by_id(workspace_id)
         if workspace is None or workspace.is_deleted:
             raise AgentException.message("当前工作区不存在")
         if workspace.suspended:
             raise AgentException.message("当前工作区已被停用")
-        member = await self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
+        member = self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
         if member is None or member.joined_at is None:
             raise AgentException.message("当前用户不是该工作区的有效成员")
         return member
 
-    async def require_active_member(
+    def require_active_member(
         self,
         workspace_id: int,
         user_id: int,
     ) -> WorkspaceRecord:
         """兼容认证域的既有契约，校验后返回工作区。"""
-        await self.require_active_membership(workspace_id, user_id)
-        return await self.get_workspace(workspace_id)
+        self.require_active_membership(workspace_id, user_id)
+        return self.get_workspace(workspace_id)
 
-    async def require_workspace_role(
+    def require_workspace_role(
         self,
         workspace_id: int,
         user_id: int,
         allowed_roles: set[str],
     ) -> WorkspaceMemberRecord:
-        member = await self.require_active_membership(workspace_id, user_id)
+        member = self.require_active_membership(workspace_id, user_id)
         if member.role not in allowed_roles:
             raise AgentException.message("无权执行该工作区操作", status_code=403)
         return member
 
-    async def is_member(self, workspace_id: int, user_id: int) -> bool:
+    def is_member(self, workspace_id: int, user_id: int) -> bool:
         """只看成员记录是否已正式加入，不检查工作区是否已停用。"""
-        member = await self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
+        member = self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
         return member is not None and member.joined_at is not None
 
-    async def is_active_member(self, workspace_id: int, user_id: int) -> bool:
+    def is_active_member(self, workspace_id: int, user_id: int) -> bool:
         """require_active_membership 的布尔版本，同时检查工作区状态。"""
         try:
-            await self.require_active_membership(workspace_id, user_id)
+            self.require_active_membership(workspace_id, user_id)
         except AgentException:
             return False
         return True
 
-    async def require_active_user_ids(
+    def require_active_user_ids(
         self,
         workspace_id: int,
         user_ids: list[int],
     ) -> list[WorkspaceMemberRecord]:
         """校验一组用户都是当前工作区的有效成员，并返回去重后的成员记录。"""
         unique_ids = list(dict.fromkeys(user_ids))
-        members = await self.member_repo.list_by_user_ids(workspace_id, unique_ids)
+        members = self.member_repo.list_by_user_ids(workspace_id, unique_ids)
         found_ids = {member.user_id for member in members}
         missing_ids = [user_id for user_id in unique_ids if user_id not in found_ids]
         if missing_ids:
@@ -219,7 +219,7 @@ class WorkspaceService:
             )
         return members
 
-    async def invite_member(
+    def invite_member(
         self,
         workspace_id: int,
         inviter_user_id: int,
@@ -230,7 +230,7 @@ class WorkspaceService:
 
         邀请只写入 invited_at，用户调用 accept_invite 后才算正式加入。
         """
-        inviter = await self.require_workspace_role(
+        inviter = self.require_workspace_role(
             workspace_id,
             inviter_user_id,
             {"owner", "admin"},
@@ -240,17 +240,17 @@ class WorkspaceService:
         if role == "admin" and inviter.role != "owner":
             raise AgentException.message("只有工作区 owner 可以邀请管理员", status_code=403)
 
-        invited_user = await self.user_service.get_user_by_email(email)
+        invited_user = self.user_service.get_user_by_email(email)
         if invited_user is None:
             raise AgentException.message("被邀请的用户不存在")
         # 已加入或已有待接受的邀请都算已存在，不重复邀请。
-        existing = await self.member_repo.get_by_workspace_and_user(
+        existing = self.member_repo.get_by_workspace_and_user(
             workspace_id,
             invited_user.id,
         )
         if existing is not None:
             raise AgentException.message("用户已经有工作区成员或邀请记录")
-        return await self.member_repo.create(
+        return self.member_repo.create(
             workspace_id=workspace_id,
             user_id=invited_user.id,
             invited_by=inviter_user_id,
@@ -258,44 +258,44 @@ class WorkspaceService:
             role=role,
         )
 
-    async def accept_invite(
+    def accept_invite(
         self,
         workspace_id: int,
         user_id: int,
     ) -> WorkspaceMemberRecord:
         """被邀请人接受邀请，写入 joined_at 后才成为有效成员。"""
-        member = await self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
+        member = self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
         if member is None or member.invited_at is None:
             raise AgentException.message("邀请记录不存在")
         if member.joined_at is not None:
             raise AgentException.message("已经加入工作区")
         member.joined_at = datetime.now(UTC)
-        return await self.member_repo.update(member)
+        return self.member_repo.update(member)
 
-    async def list_members(
+    def list_members(
         self,
         workspace_id: int,
         actor_user_id: int,
     ) -> list[tuple[WorkspaceMemberRecord, dict[str, object]]]:
-        await self.require_active_membership(workspace_id, actor_user_id)
-        members = await self.member_repo.list_by_workspace(workspace_id)
-        return await self._attach_users(members)
+        self.require_active_membership(workspace_id, actor_user_id)
+        members = self.member_repo.list_by_workspace(workspace_id)
+        return self._attach_users(members)
 
-    async def list_members_by_department_ids(
+    def list_members_by_department_ids(
         self,
         workspace_id: int,
         department_ids: list[int],
     ) -> list[tuple[WorkspaceMemberRecord, dict[str, object]]]:
         """供 DepartmentService 在完成权限校验后读取部门成员。"""
-        members = await self.member_repo.list_by_department_ids(workspace_id, department_ids)
-        return await self._attach_users(members)
+        members = self.member_repo.list_by_department_ids(workspace_id, department_ids)
+        return self._attach_users(members)
 
-    async def _attach_users(
+    def _attach_users(
         self,
         members: list[WorkspaceMemberRecord],
     ) -> list[tuple[WorkspaceMemberRecord, dict[str, object]]]:
         """批量查出成员对应的用户摘要；用户已被软删除的成员不出现在结果中。"""
-        users = await self.user_service.list_users_by_ids([member.user_id for member in members])
+        users = self.user_service.list_users_by_ids([member.user_id for member in members])
         by_id = {user.id: user for user in users}
         result: list[tuple[WorkspaceMemberRecord, dict[str, object]]] = []
         for member in members:
@@ -315,19 +315,19 @@ class WorkspaceService:
             )
         return result
 
-    async def remove_member(
+    def remove_member(
         self,
         workspace_id: int,
         user_id: int,
         operator_user_id: int,
     ) -> None:
         """移除成员：owner 不可移除，管理员只能由 owner 移除；移除前先清理其群组关系。"""
-        operator = await self.require_workspace_role(
+        operator = self.require_workspace_role(
             workspace_id,
             operator_user_id,
             {"owner", "admin"},
         )
-        member = await self.get_member(workspace_id, user_id)
+        member = self.get_member(workspace_id, user_id)
         if member.role == "owner":
             raise AgentException.message("不能移除工作区 owner")
         if member.role == "admin" and operator.role != "owner":
@@ -336,16 +336,16 @@ class WorkspaceService:
         # 局部导入：真实双向 Service 依赖，改顶层仍成环 group.service -> workspace.service，待依赖倒置任务处理。
         from group.service import GroupService
 
-        await GroupService(self.db).remove_user_from_workspace_groups(workspace_id, user_id)
-        await self.member_repo.delete(member)
+        GroupService(self.db).remove_user_from_workspace_groups(workspace_id, user_id)
+        self.member_repo.delete(member)
 
-    async def get_member(self, workspace_id: int, user_id: int) -> WorkspaceMemberRecord:
-        member = await self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
+    def get_member(self, workspace_id: int, user_id: int) -> WorkspaceMemberRecord:
+        member = self.member_repo.get_by_workspace_and_user(workspace_id, user_id)
         if member is None:
             raise AgentException.message("成员不存在")
         return member
 
-    async def set_member_department(
+    def set_member_department(
         self,
         workspace_id: int,
         user_id: int,
@@ -353,22 +353,22 @@ class WorkspaceService:
         job_title: str | None,
     ) -> WorkspaceMemberRecord:
         """由 DepartmentService 校验组织规则后写入本域的成员记录。"""
-        member = await self.get_member(workspace_id, user_id)
+        member = self.get_member(workspace_id, user_id)
         if member.joined_at is None:
             raise AgentException.message("待接受邀请的用户不能分配部门")
         member.department_id = department_id
         member.job_title = job_title
-        return await self.member_repo.update(member)
+        return self.member_repo.update(member)
 
-    async def has_members_in_department_ids(
+    def has_members_in_department_ids(
         self,
         workspace_id: int,
         department_ids: list[int],
     ) -> bool:
-        members = await self.member_repo.list_by_department_ids(workspace_id, department_ids)
+        members = self.member_repo.list_by_department_ids(workspace_id, department_ids)
         return bool(members)
 
-    async def update_member_role(
+    def update_member_role(
         self,
         workspace_id: int,
         user_id: int,
@@ -376,9 +376,9 @@ class WorkspaceService:
         operator_user_id: int,
     ) -> WorkspaceMemberRecord:
         """仅 owner 可调整成员角色，且不能借此变更 owner 本身。"""
-        await self.require_workspace_role(workspace_id, operator_user_id, {"owner"})
-        member = await self.get_member(workspace_id, user_id)
+        self.require_workspace_role(workspace_id, operator_user_id, {"owner"})
+        member = self.get_member(workspace_id, user_id)
         if member.role == "owner":
             raise AgentException.message("不能通过成员角色接口变更 owner")
         member.role = role
-        return await self.member_repo.update(member)
+        return self.member_repo.update(member)

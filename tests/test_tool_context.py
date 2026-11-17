@@ -6,8 +6,7 @@ import pytest
 
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ShellAccess
-from tools.context import ToolExecutionContext
-from tools.gateway import ToolGateway
+from tools.actions import ToolExecutionContext, ToolGateway
 
 
 def test_execution_context_freezes_resource_boundaries(tmp_path: Path) -> None:

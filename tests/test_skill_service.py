@@ -23,6 +23,7 @@ from skill import service as skill_service_module
 from skill.models import SkillRecord
 from skill.parser import SkillBundle, encode_file, parse_skill_zip
 from skill.service import SkillService
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -66,7 +67,7 @@ class _FakeWorkspaceService:
     def __init__(self, db) -> None:
         pass
 
-    async def require_workspace_role(self, workspace_id, user_id, roles):
+    def require_workspace_role(self, workspace_id, user_id, roles):
         type(self).calls.append((workspace_id, user_id, set(roles)))
         if type(self).denied:
             raise AgentException.message("无权执行该工作区操作", status_code=403)
@@ -154,7 +155,7 @@ def _fake_workspace(monkeypatch):
 
 
 def _service(repo: _FakeRepo, executor: Executor | None = None) -> SkillService:
-    service = SkillService(db=None, executor=executor)
+    service = SkillService(db=RunSyncSession(), executor=executor)
     service.repo = repo
     return service
 

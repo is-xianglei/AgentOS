@@ -34,8 +34,8 @@ from runtime.tool_execution import (
     route_changed,
 )
 from runtime.turn_config import TurnConfiguration
+from tools.actions import ToolCallRecords
 from tools.models import ToolCallRecord
-from tools.service import ToolService
 from workspace.service import WorkspaceService
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ class InteractionFlow:
         interaction_service: InteractionService,
         plan_service: PlanService,
         permission_service: PermissionService,
-        tool_service: ToolService,
+        tool_calls: ToolCallRecords,
         bus: StreamBus,
         user_id: int | None,
         workspace_id: int | None,
@@ -90,7 +90,7 @@ class InteractionFlow:
         self._interaction_service = interaction_service
         self._plan_service = plan_service
         self._permission_service = permission_service
-        self._tool_service = tool_service
+        self._tool_calls = tool_calls
         self._bus = bus
         self._user_id = user_id
         self._workspace_id = workspace_id
@@ -169,7 +169,7 @@ class InteractionFlow:
             message_id=assistant_message_id,
             agent_id=self._configuration.agent_id,
         )
-        await self._tool_service.mark_call_awaiting(record)
+        await self._tool_calls.mark_call_awaiting(record)
         continuation = {
             "assistant_message_id": assistant_message_id,
             "pending": [
@@ -389,10 +389,10 @@ class InteractionFlow:
         """
         if self._user_id is None or self._workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        await WorkspaceService(self._db).require_workspace_role(
-            self._workspace_id,
-            self._user_id,
-            _GLOBAL_RULE_ROLES,
+        await self._db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                self._workspace_id, self._user_id, _GLOBAL_RULE_ROLES
+            )
         )
 
     async def cancel(self, session_id: int, suspension_id: UUID) -> RuntimeSuspensionRecord:
@@ -585,7 +585,7 @@ class InteractionFlow:
         record: ToolCallRecord | None = None
         tool_call_id = target_item.get("tool_call_id")
         if tool_call_id is not None:
-            record = await self._tool_service.get_call(tool_call_id)
+            record = await self._tool_calls.get_call(tool_call_id)
         if record is None or request.tool_call_id != record.id or request.tool_use_id != target.id:
             raise AgentException.message("人工交互与工具调用记录不匹配")
         response = request.response_payload
@@ -842,7 +842,7 @@ class InteractionFlow:
         """将取消投影到工具调用、Turn 与 Session，避免留下半挂起状态。"""
         for request in requests:
             if request.tool_call_id is not None:
-                record = await self._tool_service.get_interaction_call_required(
+                record = await self._tool_calls.get_interaction_call_required(
                     request.tool_call_id,
                     session.id,
                 )

@@ -37,17 +37,18 @@ async def create_workspace(
     db: DatabaseSession,
     current_user: CurrentUser,
 ):
-    service = WorkspaceService(db)
-    workspace = await service.create_workspace(
-        creator_user_id=current_user.id,
-        name=payload.name,
-        slug=payload.slug,
-        display_name=payload.display_name,
-        workspace_type=payload.workspace_type,
-        logo_url=payload.logo_url,
-        industry=payload.industry,
-        company_size=payload.company_size,
-        billing_email=payload.billing_email,
+    workspace = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).create_workspace(
+            creator_user_id=current_user.id,
+            name=payload.name,
+            slug=payload.slug,
+            display_name=payload.display_name,
+            workspace_type=payload.workspace_type,
+            logo_url=payload.logo_url,
+            industry=payload.industry,
+            company_size=payload.company_size,
+            billing_email=payload.billing_email,
+        )
     )
     return ok(WorkspaceResponse.model_validate(workspace), request)
 
@@ -60,7 +61,9 @@ async def list_workspaces(
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
 ):
-    memberships = await WorkspaceService(db).list_user_workspace_memberships(current_user.id)
+    memberships = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).list_user_workspace_memberships(current_user.id)
+    )
     # 不可用的工作区已在 Service 中过滤，这里直接在内存中分页。
     selected = memberships[offset : offset + limit]
     workspaces: list[WorkspaceResponse] = []
@@ -83,9 +86,15 @@ async def get_workspace(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    service = WorkspaceService(db)
-    await service.require_active_membership(workspace_id, current_user.id)
-    workspace = await service.get_workspace(workspace_id)
+    await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+            workspace_id,
+            current_user.id,
+        )
+    )
+    workspace = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).get_workspace(workspace_id)
+    )
     return ok(WorkspaceResponse.model_validate(workspace), request)
 
 
@@ -103,10 +112,12 @@ async def update_workspace(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    workspace = await WorkspaceService(db).update_workspace(
-        workspace_id=workspace_id,
-        actor_user_id=current_user.id,
-        **payload.model_dump(exclude_unset=True),
+    workspace = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).update_workspace(
+            workspace_id=workspace_id,
+            actor_user_id=current_user.id,
+            **payload.model_dump(exclude_unset=True),
+        )
     )
     return ok(WorkspaceResponse.model_validate(workspace), request)
 
@@ -120,7 +131,9 @@ async def delete_workspace(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await WorkspaceService(db).delete_workspace(workspace_id, current_user.id)
+    await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).delete_workspace(workspace_id, current_user.id)
+    )
     return ok({"deleted": True}, request)
 
 
@@ -137,7 +150,9 @@ async def list_members(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    members_data = await WorkspaceService(db).list_members(workspace_id, current_user.id)
+    members_data = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).list_members(workspace_id, current_user.id)
+    )
     members: list[WorkspaceMemberDetailResponse] = []
     for member, user_info in members_data:
         members.append(
@@ -175,11 +190,13 @@ async def invite_member(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await WorkspaceService(db).invite_member(
-        workspace_id=workspace_id,
-        inviter_user_id=current_user.id,
-        email=str(payload.email),
-        role=payload.role,
+    member = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).invite_member(
+            workspace_id=workspace_id,
+            inviter_user_id=current_user.id,
+            email=str(payload.email),
+            role=payload.role,
+        )
     )
     return ok(WorkspaceMemberResponse.model_validate(member), request)
 
@@ -195,7 +212,9 @@ async def accept_invite(
     db: DatabaseSession,
     current_user: CurrentUser,
 ):
-    member = await WorkspaceService(db).accept_invite(workspace_id, current_user.id)
+    member = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).accept_invite(workspace_id, current_user.id)
+    )
     return ok(WorkspaceMemberResponse.model_validate(member), request)
 
 
@@ -214,11 +233,13 @@ async def update_member_role(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await WorkspaceService(db).update_member_role(
-        workspace_id,
-        user_id,
-        payload.role,
-        current_user.id,
+    member = await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).update_member_role(
+            workspace_id,
+            user_id,
+            payload.role,
+            current_user.id,
+        )
     )
     return ok(WorkspaceMemberResponse.model_validate(member), request)
 
@@ -237,5 +258,11 @@ async def remove_member(
     current_workspace_id: CurrentWorkspaceId,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await WorkspaceService(db).remove_member(workspace_id, user_id, current_user.id)
+    await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).remove_member(
+            workspace_id,
+            user_id,
+            current_user.id,
+        )
+    )
     return ok({"removed": True}, request)

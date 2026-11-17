@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -33,16 +34,16 @@ pytestmark = pytest.mark.anyio
 _TOOL_NAMES = ("Read", "Write", "Grep")
 
 
-async def _enabled_tool_ids(db: AsyncSession) -> dict[str, int]:
+def _enabled_tool_ids(db: Session) -> dict[str, int]:
     """取测试用内置工具的目录 ID;目录缺行时先同步,改动都随外层事务回滚。"""
     repo = ToolCatalogRepository(db)
-    records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+    records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     if len(records) < len(_TOOL_NAMES):
-        await ToolCatalogService(db).sync_builtins()
-        records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+        ToolCatalogService(db).sync_builtins()
+        records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     for record in records:
         record.is_enabled = True
-    await db.flush()
+    db.flush()
     return {record.runtime_name: record.id for record in records}
 
 
@@ -74,7 +75,7 @@ async def pg():
             user_id=user.id,
             workspace_id=workspaces[0].id,
             other_workspace_id=workspaces[1].id,
-            tool_ids=await _enabled_tool_ids(session),
+            tool_ids=await session.run_sync(_enabled_tool_ids),
         )
     finally:
         await session.close()
@@ -163,7 +164,9 @@ async def test_catalog_lists_only_enabled_agents_of_current_workspace(pg) -> Non
 async def test_catalog_skips_disabled_tool_while_delegation_rejects_it(pg, monkeypatch) -> None:
     """个别绑定失效不拖垮整份目录;委派时由运行配置校验给出中文原因。"""
     searcher = await _agent(pg, "检索员", tools=("Grep", "Read"))
-    grep = await ToolCatalogRepository(pg.db).get_by_id(pg.tool_ids["Grep"])
+    grep = await pg.db.run_sync(
+        lambda sync_db: ToolCatalogRepository(sync_db).get_by_id(pg.tool_ids["Grep"])
+    )
     grep.is_enabled = False
     await pg.db.flush()
     _patch_dispatch(monkeypatch)

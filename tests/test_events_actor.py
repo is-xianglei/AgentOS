@@ -205,7 +205,6 @@ def _stub_runner(
 
     monkeypatch.setattr(runner, "_run_react_loop", _fake_loop)
     monkeypatch.setattr(runner, "_resolve_tools", lambda spec, parent: object())
-    monkeypatch.setattr("runtime.subagent.ToolService", lambda db, registry: object())
     monkeypatch.setattr("runtime.subagent.TurnEventAssembler", _FakeAssembler)
     return runner, repo, runner.bus  # type: ignore[return-value]
 

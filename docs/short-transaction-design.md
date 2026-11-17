@@ -135,7 +135,9 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 - 一个工作单元只执行一个脚本：需要原子组合多个操作时写一个组合脚本，而不是在动作层里串几次 write。
 - F12 的 Service 拆开：Skill 脚本执行（`skill/service.py:321-363`）、模型探测（`model_service/service.py:336`、`:593`）、
   记忆选择器（`memory/recall/service.py:198-281`）、OAuth 刷新（`mcp_server/service.py:707-750`）、Memory Job 的模型调用
-  挪进各自的 `actions.py`，数据部分留在 service.py。
+  挪进各自的 `actions.py`，数据部分留在 service.py。工具执行同理：`ToolService.run` 的 Hook 与调用工具、`tools/gateway.py`
+  的网关、`tools/context.py` 的执行身份（数据层里只有这几处触达 Hook 与工具）挪进 `tools/actions.py`（ToolExecutor、
+  ToolGateway），`tools/service.py` 只剩工具目录与调用记录的同步数据层（批次 A 已完成）。
 
 ### 3.2 静态规则
 

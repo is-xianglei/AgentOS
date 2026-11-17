@@ -48,9 +48,10 @@ from tests.fixtures.harness_factory import (
     make_subagent_runner,
 )
 from tests.fixtures.in_memory_session_store import InMemorySessionStore
+from tests.fixtures.run_sync_session import RunSyncSession
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
-from tools import service as tool_service_module
-from tools.gateway import ToolGateway
+from tools import actions as tool_actions_module
+from tools.actions import ToolGateway
 from tools.repository import ToolCatalogRepository, ToolRepository
 
 pytestmark = pytest.mark.anyio
@@ -95,11 +96,22 @@ class _NoMemory:
         return None
 
 
-class _Db:
-    """数据库会话替身：只计数事务动作，不连真实数据库。"""
+class _SyncDb:
+    """同步会话替身：已改同步的数据层经它 flush，记入同一份事务动作。"""
+
+    def __init__(self, ops: list[str]) -> None:
+        self.ops = ops
+
+    def flush(self) -> None:
+        self.ops.append("flush")
+
+
+class _Db(RunSyncSession):
+    """数据库会话替身：只计数事务动作，不连真实数据库；run_sync 把同步替身交给数据层。"""
 
     def __init__(self) -> None:
         self.ops: list[str] = []
+        super().__init__(_SyncDb(self.ops))
 
     async def commit(self) -> None:
         self.ops.append("commit")
@@ -211,7 +223,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     rules 是按工具名给出的权限规则（allow / ask / deny）；没有规则的工具按策略默认值判定。
     """
 
-    async def _tool_start(self: Any, session_id: int, tool_name: str, input_args: Any, **_: Any):
+    def _tool_start(self: Any, session_id: int, tool_name: str, input_args: Any, **_: Any):
         record = SimpleNamespace(
             id=len(world.tool_calls) + 1,
             session_id=session_id,
@@ -224,11 +236,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
         world.tool_calls[record.id] = record
         return record
 
-    async def _tool_get(self: Any, tool_call_id: int) -> Any:
+    def _tool_get(self: Any, tool_call_id: int) -> Any:
         return world.tool_calls.get(tool_call_id)
 
     def _set_status(status: str, field_name: str | None = None):
-        async def _apply(self: Any, record: Any, value: Any = None) -> Any:
+        def _apply(self: Any, record: Any, value: Any = None) -> Any:
             record.status = status
             if field_name is not None:
                 setattr(record, field_name, value)
@@ -236,7 +248,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
 
         return _apply
 
-    async def _no_catalog(self: Any, runtime_name: str) -> None:
+    def _no_catalog(self: Any, runtime_name: str) -> None:
         return None
 
     async def _find_match(self: Any, scope: str, session_id: Any, tool_name: str, *_: Any):
@@ -247,7 +259,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
 
     monkeypatch.setattr(turn_config_module, "AgentDefinitionService", _FakeAgentDefinitionService)
     monkeypatch.setattr(agent_module, "get_hook_registry", HookRegistry)
-    monkeypatch.setattr(tool_service_module, "get_hook_registry", HookRegistry)
+    monkeypatch.setattr(tool_actions_module, "get_hook_registry", HookRegistry)
     monkeypatch.setattr(
         agent_module, "TaskService", lambda db, bus: SimpleNamespace(emit_snapshot=_async(None))
     )

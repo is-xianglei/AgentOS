@@ -8,10 +8,12 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -173,21 +175,25 @@ async def rolled() -> AsyncIterator[tuple[AsyncSession, int, int]]:
 async def _seed_pair(engine: AsyncEngine, workspace_id: int, user_id: int) -> tuple[int, int]:
     """提交两个顶级部门 X、Y，作为反向移动的起点。"""
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        service = DepartmentService(db)
-        x = await service.create_department(workspace_id, user_id, "X")
-        y = await service.create_department(workspace_id, user_id, "Y")
+        x, y = await db.run_sync(
+            lambda sync_db: (
+                DepartmentService(sync_db).create_department(workspace_id, user_id, "X"),
+                DepartmentService(sync_db).create_department(workspace_id, user_id, "Y"),
+            )
+        )
         await db.commit()
         return x.id, y.id
 
 
-async def _move(
-    db: AsyncSession,
+def _move(
+    db: Session,
     workspace_id: int,
     user_id: int,
     department_id: int,
     parent_id: int | None,
 ) -> DepartmentRecord:
-    return await DepartmentService(db).update_department(
+    """部门域 Service 已改同步：经调用方会话的 run_sync 执行。"""
+    return DepartmentService(db).update_department(
         workspace_id,
         department_id,
         user_id,
@@ -251,11 +257,11 @@ async def test_concurrent_reverse_moves_are_serialized(committed) -> None:
         AsyncSession(engine, expire_on_commit=False) as db_b,
     ):
         # A：X 移到 Y 下，flush 但不提交，事务保持打开。
-        await _move(db_a, workspace_id, user_id, x_id, y_id)
+        await db_a.run_sync(_move, workspace_id, user_id, x_id, y_id)
         pid_a = await _backend_pid(db_a)
         pid_b = await _backend_pid(db_b)
         # B：Y 移到 X 下，应阻塞在 A 持有的同一工作区咨询锁上。
-        task_b = asyncio.create_task(_move(db_b, workspace_id, user_id, y_id, x_id))
+        task_b = asyncio.create_task(db_b.run_sync(_move, workspace_id, user_id, y_id, x_id))
         b_waited = await _waits_on_lock(
             engine,
             task_b,
@@ -296,11 +302,11 @@ async def test_tree_lock_does_not_block_other_workspace(committed) -> None:
         AsyncSession(engine, expire_on_commit=False) as db_a,
         AsyncSession(engine, expire_on_commit=False) as db_c,
     ):
-        await _move(db_a, ws1, user1, x1, y1)
+        await db_a.run_sync(_move, ws1, user1, x1, y1)
         pid_a = await _backend_pid(db_a)
         # A 未提交、仍持有工作区 1 的锁时，工作区 2 的移动不应等待。
         await asyncio.wait_for(
-            _move(db_c, ws2, user2, y2, x2),
+            db_c.run_sync(_move, ws2, user2, y2, x2),
             timeout=_LOCK_WAIT_WINDOW_SECONDS,
         )
         await db_c.commit()
@@ -314,68 +320,80 @@ async def test_tree_lock_does_not_block_other_workspace(committed) -> None:
     assert await _parents(engine, ws2) == {x2: None, y2: x2}
 
 
-async def test_reads_terminate_on_existing_cycle(rolled) -> None:
-    db, ws, uid = rolled
+def _read_on_existing_cycle(db: Session, ws: int, uid: int) -> dict[str, Any]:
     service = DepartmentService(db)
-    a = await service.create_department(ws, uid, "A")
-    b = await service.create_department(ws, uid, "B", parent_id=a.id)
-    c = await service.create_department(ws, uid, "C", parent_id=b.id)
-    d = await service.create_department(ws, uid, "D", parent_id=c.id)
+    a = service.create_department(ws, uid, "A")
+    b = service.create_department(ws, uid, "B", parent_id=a.id)
+    c = service.create_department(ws, uid, "C", parent_id=b.id)
+    d = service.create_department(ws, uid, "D", parent_id=c.id)
     # 模拟修复前竞态留下的历史环 A -> C -> B -> A（D 挂在环外）。Service 会拒绝成环，
     # 这是本文件唯一绕过 Service 直接写库的地方。
-    await db.execute(
-        update(DepartmentRecord).where(DepartmentRecord.id == a.id).values(parent_id=c.id)
-    )
+    db.execute(update(DepartmentRecord).where(DepartmentRecord.id == a.id).values(parent_id=c.id))
     # 修复前递归 CTE 在环上无限展开，超时让用例快速失败而不是一直挂着。
-    conn = await db.connection()
-    await conn.execute(text("SET LOCAL statement_timeout = '3s'"))
+    db.execute(text("SET LOCAL statement_timeout = '3s'"))
 
     ancestors = {}
     descendants = {}
     for department in (a, b, c, d):
-        ancestors[department.name] = _ids(await service.repo.list_ancestors(ws, department.id))
-        descendants[department.name] = _ids(
-            await service.repo.list_descendants(ws, department.id)
-        )
+        ancestors[department.name] = _ids(service.repo.list_ancestors(ws, department.id))
+        descendants[department.name] = _ids(service.repo.list_descendants(ws, department.id))
+    return {
+        "ids": (a.id, b.id, c.id, d.id),
+        "ancestors": ancestors,
+        "descendants": descendants,
+        "scope": service.get_department_scope_ids(ws, d.id),
+    }
+
+
+async def test_reads_terminate_on_existing_cycle(rolled) -> None:
+    db, ws, uid = rolled
+    result = await db.run_sync(_read_on_existing_cycle, ws, uid)
+    a_id, b_id, c_id, d_id = result["ids"]
+    ancestors = result["ancestors"]
+    descendants = result["descendants"]
 
     # 遇到已访问的部门即截断，每个部门在结果中只出现一次，且不包含起点自身。
     assert ancestors == {
-        "A": [c.id, b.id],
-        "B": [a.id, c.id],
-        "C": [b.id, a.id],
-        "D": [c.id, b.id, a.id],
+        "A": [c_id, b_id],
+        "B": [a_id, c_id],
+        "C": [b_id, a_id],
+        "D": [c_id, b_id, a_id],
     }
     assert descendants == {
-        "A": [b.id, c.id, d.id],
-        "B": [c.id, a.id, d.id],
-        "C": [a.id, d.id, b.id],
+        "A": [b_id, c_id, d_id],
+        "B": [c_id, a_id, d_id],
+        "C": [a_id, d_id, b_id],
         "D": [],
     }
     # 会话可见性判定依赖的范围解析同样能返回。
-    assert await service.get_department_scope_ids(ws, d.id) == [d.id, c.id, b.id, a.id]
+    assert result["scope"] == [d_id, c_id, b_id, a_id]
+
+
+def _acyclic_moves(db: Session, ws: int, uid: int) -> None:
+    service = DepartmentService(db)
+    root = service.create_department(ws, uid, "root")
+    a = service.create_department(ws, uid, "a", parent_id=root.id, sort_order=1)
+    b = service.create_department(ws, uid, "b", parent_id=root.id, sort_order=2)
+    a1 = service.create_department(ws, uid, "a1", parent_id=a.id)
+
+    moved = _move(db, ws, uid, b.id, a.id)
+    assert moved.parent_id == a.id
+    assert _ids(service.repo.list_descendants(ws, root.id)) == [a.id, a1.id, b.id]
+    assert _ids(service.repo.list_ancestors(ws, b.id)) == [a.id, root.id]
+
+    moved = _move(db, ws, uid, a1.id, None)
+    assert moved.parent_id is None
+    assert _ids(service.repo.list_ancestors(ws, a1.id)) == []
+    assert _ids(service.repo.list_descendants(ws, root.id)) == [a.id, b.id]
+
+    with pytest.raises(AgentException) as rejected:
+        _move(db, ws, uid, root.id, b.id)
+    assert rejected.value.message == _DESCENDANT_ERROR
+    assert rejected.value.status_code == AgentException.status_code
+    assert service.get_required(ws, root.id).parent_id is None
+    assert _ids(service.repo.list_ancestors(ws, b.id)) == [a.id, root.id]
 
 
 async def test_acyclic_moves_keep_previous_behavior(rolled) -> None:
     db, ws, uid = rolled
-    service = DepartmentService(db)
-    root = await service.create_department(ws, uid, "root")
-    a = await service.create_department(ws, uid, "a", parent_id=root.id, sort_order=1)
-    b = await service.create_department(ws, uid, "b", parent_id=root.id, sort_order=2)
-    a1 = await service.create_department(ws, uid, "a1", parent_id=a.id)
-
-    moved = await _move(db, ws, uid, b.id, a.id)
-    assert moved.parent_id == a.id
-    assert _ids(await service.repo.list_descendants(ws, root.id)) == [a.id, a1.id, b.id]
-    assert _ids(await service.repo.list_ancestors(ws, b.id)) == [a.id, root.id]
-
-    moved = await _move(db, ws, uid, a1.id, None)
-    assert moved.parent_id is None
-    assert _ids(await service.repo.list_ancestors(ws, a1.id)) == []
-    assert _ids(await service.repo.list_descendants(ws, root.id)) == [a.id, b.id]
-
-    with pytest.raises(AgentException) as rejected:
-        await _move(db, ws, uid, root.id, b.id)
-    assert rejected.value.message == _DESCENDANT_ERROR
-    assert rejected.value.status_code == AgentException.status_code
-    assert (await service.get_required(ws, root.id)).parent_id is None
-    assert _ids(await service.repo.list_ancestors(ws, b.id)) == [a.id, root.id]
+    await db.run_sync(_acyclic_moves, ws, uid)

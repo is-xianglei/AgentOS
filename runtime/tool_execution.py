@@ -21,8 +21,8 @@ from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.review import SOURCE_PERMISSION, ReviewRequest
 from plan.service import PlanService
 from runtime.turn_config import TurnConfiguration
+from tools.actions import ToolCallRecords
 from tools.models import ToolCallRecord
-from tools.service import ToolService
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +68,7 @@ class LeadToolExecutor:
         reviewer: ToolCallReviewer,
         plan_service: PlanService,
         messages: MessageWriter,
-        tool_service: ToolService,
+        tool_calls: ToolCallRecords,
         bus: StreamBus,
         user_id: int | None,
         workspace_id: int | None,
@@ -77,7 +77,7 @@ class LeadToolExecutor:
         self._reviewer = reviewer
         self._plan_service = plan_service
         self._messages = messages
-        self._tool_service = tool_service
+        self._tool_calls = tool_calls
         self._bus = bus
         self._user_id = user_id
         self._workspace_id = workspace_id
@@ -279,9 +279,9 @@ class LeadToolExecutor:
         """持久化不经过真实工具执行的合成 tool_result。"""
         if record is not None:
             if is_error:
-                await self._tool_service.reject_awaiting_call(record, output)
+                await self._tool_calls.reject_awaiting_call(record, output)
             else:
-                await self._tool_service.complete_call(record, output)
+                await self._tool_calls.complete_call(record, output)
         await self._bus.emit(
             StreamEvent.tool_result(
                 actor,

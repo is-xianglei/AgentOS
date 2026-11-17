@@ -1,30 +1,30 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import and_, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from group.models import GroupMemberRecord, GroupRecord
 
 
 class GroupRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def create(self, **values: object) -> GroupRecord:
+    def create(self, **values: object) -> GroupRecord:
         group = GroupRecord(**values)
         self.db.add(group)
-        await self.db.flush()
-        await self.db.refresh(group)
+        self.db.flush()
+        self.db.refresh(group)
         return group
 
-    async def get(self, workspace_id: int, group_id: int) -> GroupRecord | None:
+    def get(self, workspace_id: int, group_id: int) -> GroupRecord | None:
         stmt = select(GroupRecord).where(
             GroupRecord.id == group_id,
             GroupRecord.workspace_id == workspace_id,
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_for_update(self, workspace_id: int, group_id: int) -> GroupRecord | None:
+    def get_for_update(self, workspace_id: int, group_id: int) -> GroupRecord | None:
         """锁定群组并刷新状态，串行化负责人转让。"""
         stmt = (
             select(GroupRecord)
@@ -35,16 +35,16 @@ class GroupRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_by_slug(self, workspace_id: int, slug: str) -> GroupRecord | None:
+    def get_by_slug(self, workspace_id: int, slug: str) -> GroupRecord | None:
         stmt = select(GroupRecord).where(
             GroupRecord.workspace_id == workspace_id,
             GroupRecord.slug == slug,
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_visible(
+    def list_visible(
         self,
         workspace_id: int,
         user_id: int,
@@ -80,19 +80,19 @@ class GroupRepository:
         if search:
             stmt = stmt.where(GroupRecord.name.ilike(f"%{search}%"))
         stmt = stmt.distinct().order_by(GroupRecord.name, GroupRecord.id)
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def update(self, group: GroupRecord) -> GroupRecord:
-        await self.db.flush()
-        await self.db.refresh(group)
+    def update(self, group: GroupRecord) -> GroupRecord:
+        self.db.flush()
+        self.db.refresh(group)
         return group
 
-    async def soft_delete(self, group: GroupRecord) -> None:
+    def soft_delete(self, group: GroupRecord) -> None:
         """软删除群组，并在同一事务内批量软删除其全部有效成员记录。"""
         now = datetime.now(UTC)
         group.is_deleted = True
         group.deleted_at = now
-        await self.db.execute(
+        self.db.execute(
             update(GroupMemberRecord)
             .where(
                 GroupMemberRecord.group_id == group.id,
@@ -100,14 +100,14 @@ class GroupRepository:
             )
             .values(is_deleted=True, deleted_at=now)
         )
-        await self.db.flush()
+        self.db.flush()
 
 
 class GroupMemberRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def create_or_restore(
+    def create_or_restore(
         self,
         *,
         group_id: int,
@@ -120,15 +120,15 @@ class GroupMemberRepository:
 
         调用方负责先确认不存在有效记录，这里不再区分。
         """
-        existing = await self.get(group_id, user_id, include_deleted=True)
+        existing = self.get(group_id, user_id, include_deleted=True)
         if existing is not None:
             existing.role = role
             existing.invited_by = invited_by
             existing.joined_at = joined_at
             existing.is_deleted = False
             existing.deleted_at = None
-            await self.db.flush()
-            await self.db.refresh(existing)
+            self.db.flush()
+            self.db.refresh(existing)
             return existing
         member = GroupMemberRecord(
             group_id=group_id,
@@ -138,11 +138,11 @@ class GroupMemberRepository:
             joined_at=joined_at,
         )
         self.db.add(member)
-        await self.db.flush()
-        await self.db.refresh(member)
+        self.db.flush()
+        self.db.refresh(member)
         return member
 
-    async def get(
+    def get(
         self,
         group_id: int,
         user_id: int,
@@ -155,9 +155,9 @@ class GroupMemberRepository:
         )
         if include_deleted:
             stmt = stmt.execution_options(include_deleted=True)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_by_group(
+    def list_by_group(
         self,
         group_id: int,
         *,
@@ -166,9 +166,9 @@ class GroupMemberRepository:
         stmt = select(GroupMemberRecord).where(GroupMemberRecord.group_id == group_id)
         if not include_pending:
             stmt = stmt.where(GroupMemberRecord.joined_at.is_not(None))
-        return list(await self.db.scalars(stmt.order_by(GroupMemberRecord.id)))
+        return list(self.db.scalars(stmt.order_by(GroupMemberRecord.id)))
 
-    async def list_groups_for_user(
+    def list_groups_for_user(
         self,
         workspace_id: int,
         user_id: int,
@@ -184,9 +184,9 @@ class GroupMemberRepository:
             )
             .order_by(GroupMemberRecord.joined_at.desc(), GroupRecord.id)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def is_user_in_groups(
+    def is_user_in_groups(
         self,
         workspace_id: int,
         user_id: int,
@@ -206,25 +206,25 @@ class GroupMemberRepository:
             )
             .limit(1)
         )
-        return (await self.db.scalar(stmt)) is not None
+        return self.db.scalar(stmt) is not None
 
-    async def update(self, member: GroupMemberRecord) -> GroupMemberRecord:
-        await self.db.flush()
-        await self.db.refresh(member)
+    def update(self, member: GroupMemberRecord) -> GroupMemberRecord:
+        self.db.flush()
+        self.db.refresh(member)
         return member
 
-    async def soft_delete(self, member: GroupMemberRecord) -> None:
+    def soft_delete(self, member: GroupMemberRecord) -> None:
         member.is_deleted = True
         member.deleted_at = datetime.now(UTC)
-        await self.db.flush()
+        self.db.flush()
 
-    async def soft_delete_by_workspace_user(
+    def soft_delete_by_workspace_user(
         self,
         workspace_id: int,
         user_id: int,
     ) -> None:
         group_ids = select(GroupRecord.id).where(GroupRecord.workspace_id == workspace_id)
-        await self.db.execute(
+        self.db.execute(
             update(GroupMemberRecord)
             .where(
                 GroupMemberRecord.group_id.in_(group_ids),
@@ -233,9 +233,9 @@ class GroupMemberRepository:
             )
             .values(is_deleted=True, deleted_at=datetime.now(UTC))
         )
-        await self.db.flush()
+        self.db.flush()
 
-    async def list_user_groups_for_update(
+    def list_user_groups_for_update(
         self,
         workspace_id: int,
         user_id: int,
@@ -260,4 +260,4 @@ class GroupMemberRepository:
             .order_by(GroupRecord.id)
             .with_for_update(of=GroupRecord)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))

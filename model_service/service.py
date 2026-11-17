@@ -456,7 +456,7 @@ class ModelService:
 
         偏好按工作区分别保存在用户 preferences 中；update 时 provider_id 为 None 表示清除。
         """
-        user = await UserService(self.db).get_user(user_id)
+        user = await self.db.run_sync(lambda sync_db: UserService(sync_db).get_user(user_id))
         if update:
             if provider_id is not None:
                 await self.require_provider(workspace_id, provider_id, chat=True)
@@ -464,7 +464,12 @@ class ModelService:
             defaults = dict(new_preferences.get("model_defaults_by_workspace") or {})
             defaults[str(workspace_id)] = provider_id
             new_preferences["model_defaults_by_workspace"] = defaults
-            user = await UserService(self.db).update_user(user_id, preferences=new_preferences)
+            user = await self.db.run_sync(
+                lambda sync_db: UserService(sync_db).update_user(
+                    user_id,
+                    preferences=new_preferences,
+                )
+            )
 
         preferences = user.preferences or {}
         defaults = preferences.get("model_defaults_by_workspace") or {}

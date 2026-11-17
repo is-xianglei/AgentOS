@@ -27,12 +27,13 @@ async def register(
     db: DatabaseSession,
 ):
     """用户注册"""
-    auth_service = AuthService(db)
-    result = await auth_service.register(
-        email=payload.email,
-        username=payload.username,
-        password=payload.password,
-        full_name=payload.full_name,
+    result = await db.run_sync(
+        lambda sync_db: AuthService(sync_db).register(
+            email=payload.email,
+            username=payload.username,
+            password=payload.password,
+            full_name=payload.full_name,
+        )
     )
 
     return AuthResponse(
@@ -49,10 +50,8 @@ async def login(
     db: DatabaseSession,
 ):
     """用户登录"""
-    auth_service = AuthService(db)
-    result = await auth_service.login(
-        email=payload.email,
-        password=payload.password,
+    result = await db.run_sync(
+        lambda sync_db: AuthService(sync_db).login(email=payload.email, password=payload.password)
     )
 
     return AuthResponse(
@@ -69,8 +68,9 @@ async def refresh_token(
     db: DatabaseSession,
 ):
     """刷新 Access Token"""
-    auth_service = AuthService(db)
-    result = await auth_service.refresh_token(payload.refresh_token)
+    result = await db.run_sync(
+        lambda sync_db: AuthService(sync_db).refresh_token(payload.refresh_token)
+    )
 
     return TokenResponse(
         access_token=result["access_token"],
@@ -85,8 +85,9 @@ async def switch_workspace(
     db: DatabaseSession,
 ):
     """切换工作区并重新生成 Token"""
-    auth_service = AuthService(db)
-    result = await auth_service.switch_workspace(current_user.id, payload.workspace_id)
+    result = await db.run_sync(
+        lambda sync_db: AuthService(sync_db).switch_workspace(current_user.id, payload.workspace_id)
+    )
 
     return TokenResponse(
         access_token=result["access_token"],

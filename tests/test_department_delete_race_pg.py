@@ -7,12 +7,13 @@ FOR KEY SHARE 不冲突，不加锁时两边都能提交，留下挂在已删除
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -25,7 +26,8 @@ from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
 
-type DepartmentOp = Callable[[AsyncSession], Coroutine[object, object, object]]
+# 部门域 Service 已改同步：操作收同步 Session，经 run_sync 在调用方会话里执行。
+type DepartmentOp = Callable[[Session], object]
 
 _NOT_FOUND = ("部门不存在", 404)
 _NOT_LEAF = ("仅允许删除叶子部门", 409)
@@ -169,8 +171,12 @@ async def member_uid(tenant) -> AsyncIterator[int]:
 async def _seed_departments(engine: AsyncEngine, ws: int, uid: int, *names: str) -> dict[str, int]:
     """提交若干顶级部门作为并发起点，返回名称到 ID 的映射。"""
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        service = DepartmentService(db)
-        ids = {name: (await service.create_department(ws, uid, name)).id for name in names}
+        ids = await db.run_sync(
+            lambda sync_db: {
+                name: DepartmentService(sync_db).create_department(ws, uid, name).id
+                for name in names
+            }
+        )
         await db.commit()
         return ids
 
@@ -207,7 +213,7 @@ def _assign(
 async def _commit(engine: AsyncEngine, op: DepartmentOp) -> object:
     """在独立会话中执行并提交，返回操作结果。"""
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        result = await op(db)
+        result = await db.run_sync(op)
         await db.commit()
         return result
 
@@ -263,10 +269,10 @@ async def _race(
         AsyncSession(engine, expire_on_commit=False) as db_holder,
         AsyncSession(engine, expire_on_commit=False) as db_waiter,
     ):
-        await holder(db_holder)
+        await db_holder.run_sync(holder)
         holder_pid = await _backend_pid(db_holder)
         waiter_pid = await _backend_pid(db_waiter)
-        task = asyncio.create_task(waiter(db_waiter))
+        task = asyncio.create_task(db_waiter.run_sync(waiter))
         waited = await _waits_on_lock(
             engine,
             task,
@@ -389,11 +395,11 @@ async def test_create_top_level_does_not_wait_for_tree_lock(tenant) -> None:
         AsyncSession(engine, expire_on_commit=False) as db_a,
         AsyncSession(engine, expire_on_commit=False) as db_b,
     ):
-        await _delete(ws, uid, ids["L"])(db_a)
+        await db_a.run_sync(_delete(ws, uid, ids["L"]))
         pid_a = await _backend_pid(db_a)
         # A 未提交、仍持有部门树锁时，B 新建顶级部门不应等待。
         await asyncio.wait_for(
-            _create(ws, uid, "T", None)(db_b),
+            db_b.run_sync(_create(ws, uid, "T", None)),
             timeout=_LOCK_WAIT_WINDOW_SECONDS,
         )
         await db_b.commit()
@@ -461,11 +467,11 @@ async def test_unassign_member_does_not_wait_for_tree_lock(tenant, member_uid) -
         AsyncSession(engine, expire_on_commit=False) as db_a,
         AsyncSession(engine, expire_on_commit=False) as db_b,
     ):
-        await _delete(ws, uid, ids["L"])(db_a)
+        await db_a.run_sync(_delete(ws, uid, ids["L"]))
         pid_a = await _backend_pid(db_a)
         # A 未提交、仍持有部门树锁时，B 把 M 移出部门不应等待。
         await asyncio.wait_for(
-            _assign(ws, uid, member_uid, None)(db_b),
+            db_b.run_sync(_assign(ws, uid, member_uid, None)),
             timeout=_LOCK_WAIT_WINDOW_SECONDS,
         )
         await db_b.commit()

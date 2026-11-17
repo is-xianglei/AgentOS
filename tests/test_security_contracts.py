@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from api import deps
 from core.errors import AgentException
 from session.schemas import SessionRenameRequest, SessionSendMessageRequest
+from tests.fixtures.run_sync_session import RunSyncSession
 from user import api as user_api
 
 
@@ -52,13 +53,13 @@ async def test_admin_dependency_requires_owner_or_admin(monkeypatch: pytest.Monk
         def __init__(self, db):
             self.db = db
 
-        async def require_workspace_role(self, workspace_id, user_id, roles):
+        def require_workspace_role(self, workspace_id, user_id, roles):
             calls.append((workspace_id, user_id, set(roles)))
             raise AgentException.message("无权执行该工作区操作", status_code=403)
 
     monkeypatch.setattr(deps, "WorkspaceService", FakeWorkspaceService)
     with pytest.raises(AgentException) as exc_info:
-        await deps.get_current_admin_user(SimpleNamespace(id=7), 11, object())
+        await deps.get_current_admin_user(SimpleNamespace(id=7), 11, RunSyncSession())
 
     assert exc_info.value.status_code == 403
     assert calls == [(11, 7, {"owner", "admin"})]

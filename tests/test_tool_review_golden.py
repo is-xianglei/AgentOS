@@ -651,7 +651,7 @@ def _main_runtime(case: MainCase, recorder: _Recorder) -> AgentRuntime:
     async def _mark_awaiting(record: Any) -> None:
         recorder.awaiting.append(record.id)
 
-    runtime.tool_service = SimpleNamespace(mark_call_awaiting=_mark_awaiting)
+    runtime.tool_calls = SimpleNamespace(mark_call_awaiting=_mark_awaiting)
     return runtime
 
 

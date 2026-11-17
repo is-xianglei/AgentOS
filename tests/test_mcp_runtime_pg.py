@@ -28,6 +28,7 @@ from runtime.interaction_flow import InteractionFlow
 from session.models import SessionRecord
 from tests.fixtures.scoped_tools import FakeScopedTool
 from tools.models import ToolCallRecord
+from tools.actions import ToolExecutor
 from tools.service import ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
@@ -102,21 +103,25 @@ async def _hooks(*_: Any) -> list[Any]:
 
 
 async def test_tool_calls_source_and_error_persist(pg, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tools import service as tool_service_module
+    from tools import actions as tool_actions_module
 
     monkeypatch.setattr(
-        tool_service_module, "get_hook_registry", lambda: SimpleNamespace(trigger=_hooks)
+        tool_actions_module, "get_hook_registry", lambda: SimpleNamespace(trigger=_hooks)
     )
     failing = FakeScopedTool("mcp__github__fail", output=ToolOutput.error("远程报错"))
     ok = FakeScopedTool("mcp__github__ok", source="mcp:github")
     failing.source = "mcp:github"
     platform = default_harness().tools
     policies = ToolSet((*platform.tools, failing, ok))
-    service = ToolService(pg.db, policies, policies)
+    executor = ToolExecutor(pg.db, policies, policies)
 
-    await service.start_call(pg.session_id, "Read", {"file_path": "/a"})
-    await service.run(pg.session_id, failing.name, {"query": "x"}, profile="lead")
-    await service.run(pg.session_id, ok.name, {"query": "y"}, profile="lead")
+    await pg.db.run_sync(
+        lambda db: ToolService(db).start_call(
+            pg.session_id, "Read", {"file_path": "/a"}, source=policies.source_of("Read")
+        )
+    )
+    await executor.run(pg.session_id, failing.name, {"query": "x"}, profile="lead")
+    await executor.run(pg.session_id, ok.name, {"query": "y"}, profile="lead")
     await pg.db.flush()
     pg.db.expire_all()
 
@@ -158,7 +163,7 @@ def _flow(db: AsyncSession, *, user_id: int, workspace_id: int) -> InteractionFl
         interaction_service=unused,
         plan_service=unused,
         permission_service=unused,
-        tool_service=unused,
+        tool_calls=unused,
         bus=unused,
         user_id=user_id,
         workspace_id=workspace_id,

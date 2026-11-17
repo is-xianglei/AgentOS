@@ -350,7 +350,7 @@ async def test_explore_hidden_mcp_call_is_reviewed_like_hidden_builtin(
         return ToolOutput.ok("网关结果")
 
     # 网关的 run 换成记录替身：只比较审核结论与是否交给网关，不真正执行内置工具。
-    monkeypatch.setattr("tools.gateway.ToolGateway.run", _gateway_run)
+    monkeypatch.setattr("tools.actions.ToolGateway.run", _gateway_run)
     explore = get_subagent_spec(AgentType.EXPLORE)
     parent = ScopedGrant(tools=(hidden,), visible=frozenset({hidden.name}))
     grant = explore.inherit_scoped(parent, None)

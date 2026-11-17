@@ -51,7 +51,7 @@ from tests.test_scoped_tools import (
     _tool_names,
     _World,
 )
-from tools import service as tool_service_module
+from tools import actions as tool_actions_module
 from workspace.service import WorkspaceService
 
 pytestmark = pytest.mark.anyio
@@ -304,7 +304,7 @@ async def test_sse_and_tool_calls_carry_source_and_error(monkeypatch: pytest.Mon
 
     hooks = HookRegistry()
     hooks.register(HookEvent.POST_TOOL_USE, _observe)
-    monkeypatch.setattr(tool_service_module, "get_hook_registry", lambda: hooks)
+    monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: hooks)
     failing = _mcp_tool(
         "fail", requires_approval=False, output=ToolOutput.error("远程报错：参数不合法")
     )
@@ -491,7 +491,7 @@ class _Roles:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         roles = self
 
-        async def _require(self: Any, workspace_id: int, user_id: int, allowed: set[str]) -> Any:
+        def _require(self: Any, workspace_id: int, user_id: int, allowed: set[str]) -> Any:
             roles.checked.append((workspace_id, user_id, set(allowed)))
             if roles.roles.get(user_id) not in allowed:
                 raise AgentException.message("无权执行该工作区操作", status_code=403)

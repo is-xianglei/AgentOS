@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -37,16 +38,16 @@ pytestmark = pytest.mark.anyio
 _TOOL_NAMES = ("Read", "Grep", "Bash")
 
 
-async def _enabled_tool_ids(db: AsyncSession) -> dict[str, int]:
+def _enabled_tool_ids(db: Session) -> dict[str, int]:
     """取测试用到的内置工具的目录 ID；目录缺行时先同步，改动都随外层事务回滚。"""
     repo = ToolCatalogRepository(db)
-    records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+    records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     if len(records) < len(_TOOL_NAMES):
-        await ToolCatalogService(db).sync_builtins()
-        records = await repo.list_by_runtime_names(list(_TOOL_NAMES))
+        ToolCatalogService(db).sync_builtins()
+        records = repo.list_by_runtime_names(list(_TOOL_NAMES))
     for record in records:
         record.is_enabled = True
-    await db.flush()
+    db.flush()
     return {record.runtime_name: record.id for record in records}
 
 
@@ -84,7 +85,7 @@ async def pg():
             suffix=suffix,
             user_id=user.id,
             workspace_id=workspace.id,
-            tool_ids=await _enabled_tool_ids(session),
+            tool_ids=await session.run_sync(_enabled_tool_ids),
         )
     finally:
         await session.close()

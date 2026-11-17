@@ -76,7 +76,6 @@ class WorkflowService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = WorkflowRepository(db)
-        self.workspace_service = WorkspaceService(db)
         self.agent_definition_service = AgentDefinitionService(db)
 
     async def create_workflow(
@@ -119,7 +118,12 @@ class WorkflowService:
         limit: int,
         offset: int,
     ) -> WorkflowPage:
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         records, total = await self.repo.list_and_count(
             workspace_id,
             keyword=keyword,
@@ -135,7 +139,12 @@ class WorkflowService:
         workflow_id: int,
         actor_user_id: int,
     ) -> WorkflowRecord:
-        await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         return await self._get_required(workspace_id, workflow_id)
 
     async def update_workflow(
@@ -257,10 +266,12 @@ class WorkflowService:
         return workflow
 
     async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        await self.workspace_service.require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            {"owner", "admin"},
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                workspace_id,
+                actor_user_id,
+                {"owner", "admin"},
+            )
         )
 
     async def _require_name_available(

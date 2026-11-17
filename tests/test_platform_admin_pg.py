@@ -55,10 +55,12 @@ async def empty_users_db():
 
 
 async def _register(db: AsyncSession, name: str) -> UserRecord:
-    result = await AuthService(db).register(
-        email=f"{name}@test.local",
-        username=name,
-        password="secret123",
+    result = await db.run_sync(
+        lambda sync_db: AuthService(sync_db).register(
+            email=f"{name}@test.local",
+            username=name,
+            password="secret123",
+        )
     )
     return result["user"]
 
@@ -89,7 +91,9 @@ async def test_soft_deleted_user_still_counts_as_existing(empty_users_db) -> Non
 
 async def test_first_user_check_holds_advisory_lock(empty_users_db) -> None:
     """判定会先取固定键的事务级咨询锁，并发注册因此只能逐个判定。"""
-    is_first = await UserService(empty_users_db.db).lock_and_check_first_user()
+    is_first = await empty_users_db.db.run_sync(
+        lambda sync_db: UserService(sync_db).lock_and_check_first_user()
+    )
 
     held = await empty_users_db.db.scalar(
         text(

@@ -28,11 +28,13 @@ async def list_tools(
     limit: PageLimit = 50,
     offset: PageOffset = 0,
 ):
-    page = await ToolCatalogService(db).list_tools(
-        keyword=keyword,
-        is_enabled=is_enabled,
-        limit=limit,
-        offset=offset,
+    page = await db.run_sync(
+        lambda sync_db: ToolCatalogService(sync_db).list_tools(
+            keyword=keyword,
+            is_enabled=is_enabled,
+            limit=limit,
+            offset=offset,
+        )
     )
     data = ToolListResponse(
         items=[ToolResponse.model_validate(record) for record in page.items],
@@ -55,5 +57,5 @@ async def get_tool(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await ToolCatalogService(db).get_required(tool_id)
+    record = await db.run_sync(lambda sync_db: ToolCatalogService(sync_db).get_required(tool_id))
     return ok(ToolDetailResponse.model_validate(record), request)

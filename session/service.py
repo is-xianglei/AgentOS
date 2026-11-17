@@ -100,18 +100,24 @@ class SessionService:
         workspace_id: int,
     ) -> list[SessionRecord]:
         """查询当前工作区内由所有权、可见性或共享范围授予读取权的会话。"""
-        membership = await WorkspaceService(self.db).require_active_membership(
-            workspace_id,
-            user_id,
+        membership = await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                user_id,
+            )
         )
 
-        department_scope_ids = await DepartmentService(self.db).get_department_scope_ids(
-            workspace_id,
-            membership.department_id,
+        department_scope_ids = await self.db.run_sync(
+            lambda sync_db: DepartmentService(sync_db).get_department_scope_ids(
+                workspace_id,
+                membership.department_id,
+            )
         )
-        groups = await GroupService(self.db).list_groups_for_active_member(
-            workspace_id,
-            user_id,
+        groups = await self.db.run_sync(
+            lambda sync_db: GroupService(sync_db).list_groups_for_active_member(
+                workspace_id,
+                user_id,
+            )
         )
         return await self.repo.list_accessible(
             user_id,
@@ -141,9 +147,11 @@ class SessionService:
             return False
 
         try:
-            membership = await WorkspaceService(self.db).require_active_membership(
-                workspace_id,
-                user_id,
+            membership = await self.db.run_sync(
+                lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                    workspace_id,
+                    user_id,
+                )
             )
         except AgentException:
             return False
@@ -159,22 +167,24 @@ class SessionService:
 
         # 部门与群组判断需要额外查询，放在最后，且共享列表为空时直接跳过。
         if session.shared_with_departments:
-            in_shared_department = await DepartmentService(
-                self.db
-            ).is_department_in_shared_departments(
-                workspace_id,
-                membership.department_id,
-                session.shared_with_departments,
+            in_shared_department = await self.db.run_sync(
+                lambda sync_db: DepartmentService(sync_db).is_department_in_shared_departments(
+                    workspace_id,
+                    membership.department_id,
+                    session.shared_with_departments,
+                )
             )
             if in_shared_department:
                 return True
 
         if not session.shared_with_groups:
             return False
-        return await GroupService(self.db).is_user_in_groups(
-            workspace_id,
-            user_id,
-            session.shared_with_groups,
+        return await self.db.run_sync(
+            lambda sync_db: GroupService(sync_db).is_user_in_groups(
+                workspace_id,
+                user_id,
+                session.shared_with_groups,
+            )
         )
 
     async def check_write_access(
@@ -186,7 +196,9 @@ class SessionService:
         """共享仅授予读取权；写入、删除和恢复运行只允许会话创建者。"""
         if session.workspace_id != workspace_id or session.user_id != user_id:
             return False
-        return await WorkspaceService(self.db).is_active_member(workspace_id, user_id)
+        return await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).is_active_member(workspace_id, user_id)
+        )
 
     async def require_read_access(
         self,
@@ -233,12 +245,18 @@ class SessionService:
         departments = list(dict.fromkeys(department_ids))
         groups = list(dict.fromkeys(group_ids))
 
-        await WorkspaceService(self.db).require_active_user_ids(workspace_id, users)
-        await DepartmentService(self.db).require_department_ids(
-            workspace_id,
-            departments,
+        await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_user_ids(workspace_id, users)
         )
-        await GroupService(self.db).require_active_group_ids(workspace_id, groups)
+        await self.db.run_sync(
+            lambda sync_db: DepartmentService(sync_db).require_department_ids(
+                workspace_id,
+                departments,
+            )
+        )
+        await self.db.run_sync(
+            lambda sync_db: GroupService(sync_db).require_active_group_ids(workspace_id, groups)
+        )
         return await self.repo.update_sharing(
             session,
             visibility=visibility,

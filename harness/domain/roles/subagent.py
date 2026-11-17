@@ -73,7 +73,7 @@ class SubAgentSpec:
     model_scenario: str = "subagent"
     # ReAct 轮次上限。verification 需跑构建 + 测试 + 对抗探测，须显著放宽。
     max_rounds: int = 6
-    # shell 访问级别，由 ToolService 在执行边界强制，不依赖提示词自律。
+    # shell 访问级别，由 ToolExecutor 在执行边界强制，不依赖提示词自律。
     shell_access: ShellAccess = ShellAccess.READ_ONLY
     # 是否跳过注入父会话的 Memory 正文。只读检索不需要历史偏好，注入反而稀释任务。
     omit_inherited_memory: bool = False

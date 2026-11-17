@@ -157,13 +157,17 @@ class McpServerService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = McpServerRepository(db)
-        self.workspace_service = WorkspaceService(db)
 
     # ---------- 访问规则 ----------
 
     async def _is_admin(self, workspace_id: int, actor_user_id: int) -> bool:
         """校验活跃成员身份，返回是否是工作区 owner / admin。"""
-        member = await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+        member = await self.db.run_sync(
+            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                workspace_id,
+                actor_user_id,
+            )
+        )
         return member.role in _ADMIN_ROLES
 
     @staticmethod
@@ -274,13 +278,20 @@ class McpServerService:
         """探测前的业务校验：共享 server 要 owner / admin；私有 server 要活跃成员且没超过每人上限；
         server_key 共享和私有一起算，已被占用时只说「已被占用」，不透露是谁。"""
         if draft.private:
-            await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+            await self.db.run_sync(
+                lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                    workspace_id,
+                    actor_user_id,
+                )
+            )
             await self._require_private_quota(workspace_id, actor_user_id)
         else:
-            await self.workspace_service.require_workspace_role(
-                workspace_id,
-                actor_user_id,
-                set(_ADMIN_ROLES),
+            await self.db.run_sync(
+                lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                    workspace_id,
+                    actor_user_id,
+                    set(_ADMIN_ROLES),
+                )
             )
         if await self.repo.key_taken(workspace_id, draft.server_key):
             raise _key_taken(draft.server_key)
@@ -310,15 +321,22 @@ class McpServerService:
             raise AgentException.message("探测失败的 MCP server 不能写库", status_code=400)
         owner_user_id: int | None = None
         if draft.private:
-            await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
+            await self.db.run_sync(
+                lambda sync_db: WorkspaceService(sync_db).require_active_membership(
+                    workspace_id,
+                    actor_user_id,
+                )
+            )
             await self.repo.lock_private_quota(actor_user_id)
             await self._require_private_quota(workspace_id, actor_user_id)
             owner_user_id = actor_user_id
         else:
-            await self.workspace_service.require_workspace_role(
-                workspace_id,
-                actor_user_id,
-                set(_ADMIN_ROLES),
+            await self.db.run_sync(
+                lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+                    workspace_id,
+                    actor_user_id,
+                    set(_ADMIN_ROLES),
+                )
             )
         record = McpServerRecord(
             workspace_id=workspace_id,

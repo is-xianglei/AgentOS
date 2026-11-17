@@ -49,10 +49,12 @@ async def _require_global_admin(
     workspace_id: int,
 ) -> None:
     """全局规则会影响所有会话，只允许当前工作区管理员维护。"""
-    await WorkspaceService(db).require_workspace_role(
-        workspace_id,
-        user_id,
-        {"owner", "admin"},
+    await db.run_sync(
+        lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
+            workspace_id,
+            user_id,
+            {"owner", "admin"},
+        )
     )
 
 
