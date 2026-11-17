@@ -58,7 +58,7 @@ from harness.domain.tool import ScopedGrant
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
 from permission.actions import PermissionRules
 from runtime.agent import AgentRuntime
-from runtime.execution import cancel_turn
+from runtime.execution import cancel_turn, new_lease_owner
 from runtime.subagent import SessionFactory, SubAgentRunner
 from runtime.team import TeamLeadInbox, TeamRuntime
 from runtime.workflow import WorkflowRuntime
@@ -90,6 +90,14 @@ def sql_unit_of_work(
     会话工厂由调用方给出：生产路径在组装根内传 AsyncSessionLocal，测试传自己的引擎。
     """
     return SqlUnitOfWork(sessions, bus=bus, hints=hints, fences=run_fences())
+
+
+def detached_unit_of_work(sessions: SessionMaker) -> UnitOfWork:
+    """不属于任何执行的网关：进程级组件（MCP OAuth 存储）执行与运行无关的短事务。
+
+    没有事件出口与调度器提示口：脚本交回事件、唤醒提示或带围栏写入都在提交前报错回滚，不静默丢弃。
+    """
+    return SqlUnitOfWork(sessions, bus=None, hints=None, fences=run_fences())
 
 
 def _mcp_http() -> McpHttpFactory:
@@ -128,7 +136,8 @@ def mcp_oauth_state_store() -> OAuthStateStore:
 def mcp_runtime() -> McpRuntime:
     """进程级 MCP 运行时：连接池、共享响应缓存与 OAuth（token 缓存与刷新）。首次取用时惰性创建，不建任何连接。
 
-    OAuth 的持久化经 McpOAuthCatalog 自开短事务（会话来自 AsyncSessionLocal），state 存储惰性创建。
+    OAuth 的持久化经 McpOAuthCatalog 走不属于任何执行的网关（会话来自 AsyncSessionLocal），刷新租约的持有者
+    沿用运行租约的进程实例标识；state 存储惰性创建。
     """
     http = _mcp_http()
     return McpRuntime(
@@ -141,7 +150,11 @@ def mcp_runtime() -> McpRuntime:
         ),
         oauth=McpOAuth(
             http=http,
-            store=McpOAuthCatalog(AsyncSessionLocal),
+            store=McpOAuthCatalog(
+                detached_unit_of_work(AsyncSessionLocal),
+                refresh_timeout=settings.mcp_oauth_refresh_timeout_seconds,
+                lease_owner=new_lease_owner,
+            ),
             states=mcp_oauth_state_store,
             settings=OAuthClientSettings(
                 public_base_url=settings.public_base_url,

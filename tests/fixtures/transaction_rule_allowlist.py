@@ -94,7 +94,7 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "main": 2,
     "market.actions": 7,
     "market.api": 11,
-    "mcp_server.actions": 19,
+    "mcp_server.actions": 12,
     "memory.actions": 2,
     "memory.api": 9,
     "memory.jobs.actions": 9,

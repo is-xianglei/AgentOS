@@ -1,9 +1,10 @@
 """MCP server 域的数据访问：mcp_servers、mcp_server_secrets 与 OAuth 的两张表，事务由调用方边界提交。"""
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from sqlalchemy import Select, func, or_, select, text, update
+from sqlalchemy import ColumnElement, Select, Update, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from mcp_server.models import (
@@ -183,21 +184,141 @@ class McpServerRepository:
             .values(is_deleted=True, deleted_at=datetime.now(UTC)),
         )
 
-    def get_oauth_token(
-        self,
-        server_id: int,
-        user_id: int,
-        *,
-        for_update: bool = False,
-    ) -> McpOAuthTokenRecord | None:
-        """读一个用户的有效 token；for_update 时加行锁，持锁到事务结束，同一 token 的刷新因此串行。"""
+    def get_oauth_token(self, server_id: int, user_id: int) -> McpOAuthTokenRecord | None:
+        """读一个用户的有效 token，不加锁。"""
         stmt = select(McpOAuthTokenRecord).where(
             McpOAuthTokenRecord.server_id == server_id,
             McpOAuthTokenRecord.user_id == user_id,
         )
-        if for_update:
-            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.db.scalar(stmt)
+
+    def lock_oauth_token_skip_locked(
+        self,
+        server_id: int,
+        user_id: int,
+    ) -> McpOAuthTokenRecord | None:
+        """给有效 token 行加 FOR NO KEY UPDATE 锁；行正被别的事务锁着就返回 None，不等锁。"""
+        stmt = (
+            select(McpOAuthTokenRecord)
+            .where(
+                McpOAuthTokenRecord.server_id == server_id,
+                McpOAuthTokenRecord.user_id == user_id,
+            )
+            .with_for_update(key_share=True, skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return self.db.scalar(stmt)
+
+    def acquire_refresh_lease(
+        self,
+        token_id: int,
+        version: int,
+        owner: str,
+        seconds: float,
+    ) -> bool:
+        """CAS 取刷新租约：版本未变，且租约空闲、已过期或本就属于 owner；到期时间按数据库时钟算。"""
+        now = func.clock_timestamp()
+        stmt = (
+            update(McpOAuthTokenRecord)
+            .where(
+                McpOAuthTokenRecord.id == token_id,
+                McpOAuthTokenRecord.version == version,
+                McpOAuthTokenRecord.is_deleted.is_(False),
+                or_(
+                    McpOAuthTokenRecord.refresh_lease_owner.is_(None),
+                    McpOAuthTokenRecord.refresh_lease_owner == owner,
+                    McpOAuthTokenRecord.refresh_lease_expires_at < now,
+                ),
+            )
+            .values(
+                refresh_lease_owner=owner,
+                refresh_lease_expires_at=now + timedelta(seconds=seconds),
+            )
+        )
+        return self._applied(stmt)
+
+    def write_refreshed_token(
+        self,
+        token_id: int,
+        owner: str,
+        version: int,
+        columns: dict[str, Any],
+    ) -> bool:
+        """条件写回新 token：仍持租约、版本未变、未被软删；版本加一并清租约。"""
+        stmt = (
+            update(McpOAuthTokenRecord)
+            .where(*self._leased(token_id, owner, version))
+            .values(
+                **columns,
+                version=McpOAuthTokenRecord.version + 1,
+                refresh_lease_owner=None,
+                refresh_lease_expires_at=None,
+            )
+        )
+        return self._applied(stmt)
+
+    def soft_delete_leased_token(self, token_id: int, owner: str, version: int) -> bool:
+        """与写回同条件的软删：授权服务器明确拒绝刷新时把 token 标记为失效。"""
+        stmt = (
+            update(McpOAuthTokenRecord)
+            .where(*self._leased(token_id, owner, version))
+            .values(
+                is_deleted=True,
+                deleted_at=datetime.now(UTC),
+                refresh_lease_owner=None,
+                refresh_lease_expires_at=None,
+            )
+        )
+        return self._applied(stmt)
+
+    def release_refresh_lease(self, token_id: int, owner: str) -> bool:
+        """只清 owner 自己的租约，不动 token。"""
+        stmt = (
+            update(McpOAuthTokenRecord)
+            .where(
+                McpOAuthTokenRecord.id == token_id,
+                McpOAuthTokenRecord.refresh_lease_owner == owner,
+            )
+            .values(refresh_lease_owner=None, refresh_lease_expires_at=None)
+        )
+        return self._applied(stmt)
+
+    def soft_delete_token_unless_refreshing(
+        self,
+        server_id: int,
+        user_id: int,
+        access_token: str,
+    ) -> bool:
+        """库里仍是这份 access_token 且没有未过期的刷新租约时软删，返回是否软删了。"""
+        stmt = (
+            update(McpOAuthTokenRecord)
+            .where(
+                McpOAuthTokenRecord.server_id == server_id,
+                McpOAuthTokenRecord.user_id == user_id,
+                McpOAuthTokenRecord.is_deleted.is_(False),
+                McpOAuthTokenRecord.token["access_token"].astext == access_token,
+                or_(
+                    McpOAuthTokenRecord.refresh_lease_owner.is_(None),
+                    McpOAuthTokenRecord.refresh_lease_expires_at < func.clock_timestamp(),
+                ),
+            )
+            .values(is_deleted=True, deleted_at=datetime.now(UTC))
+        )
+        return self._applied(stmt)
+
+    @staticmethod
+    def _leased(token_id: int, owner: str, version: int) -> tuple[ColumnElement[bool], ...]:
+        return (
+            McpOAuthTokenRecord.id == token_id,
+            McpOAuthTokenRecord.refresh_lease_owner == owner,
+            McpOAuthTokenRecord.version == version,
+            McpOAuthTokenRecord.is_deleted.is_(False),
+        )
+
+    def _applied(self, stmt: Update) -> bool:
+        """执行单行条件更新，返回是否命中。条件里有数据库时钟，不回写会话里已加载的实例。"""
+        result = self.db.execute(stmt.execution_options(synchronize_session=False))
+        return int(result.rowcount or 0) == 1
 
     def list_oauth_tokens(
         self,
@@ -222,11 +343,6 @@ class McpServerRepository:
             stmt = stmt.where(McpOAuthTokenRecord.user_id == user_id)
         result = self.db.execute(stmt.values(is_deleted=True, deleted_at=datetime.now(UTC)))
         return int(result.rowcount or 0)
-
-    def set_lock_timeout(self, seconds: int) -> None:
-        """只对当前事务生效的锁等待上限；等锁超时报 LockNotAvailable（SQLSTATE 55P03）。"""
-        # SET LOCAL 不接受绑定参数，这里只拼接整数秒，不拼接任何外部输入。
-        self.db.execute(text(f"SET LOCAL lock_timeout = '{int(seconds)}s'"))
 
     def get_by_id_for_update(
         self,

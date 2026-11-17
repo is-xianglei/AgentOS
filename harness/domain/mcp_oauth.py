@@ -76,12 +76,11 @@ class McpOAuthToken:
 
 
 type McpTokenRefresh = Callable[[McpOAuthToken], Awaitable[McpOAuthToken | None]]
-"""持锁刷新的回调，由适配器给出（业务域不做网络 I/O）：拿锁内读到的当前 token，
+"""持租约刷新的回调，由适配器给出（业务域不做网络 I/O），在事务之外调用：拿租约内读到的当前 token，
 
-- 已被别处刷新过：原样返回它，不写库；
-- 否则向授权服务器换新 token 并返回，由调用方在锁内写回；
-- 授权服务器明确拒绝（或没有 refresh_token）：返回 None，由调用方在锁内把 token 标记为失效。
-网络错误等暂时性失败直接抛异常，事务回滚、不写库。
+- 向授权服务器换新 token 并返回，由调用方按租约条件写回；
+- 授权服务器明确拒绝（或没有 refresh_token）：返回 None，由调用方按同样的条件把 token 标记为失效。
+网络错误等暂时性失败直接抛异常：不写库，租约随即放手。
 """
 
 

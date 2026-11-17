@@ -7,20 +7,23 @@ mcp_server/actions.py 的转发器实现，经它们调用本类。
 - 别人的私有 server 一律按不存在处理（404），列表里也看不到；
 - 凭证表只在需要凭证的方法里读，列表与详情不读它；
 - OAuth：客户端注册按 server 一行，token 按 (server, 用户) 一行，都只经本类读写；列表与详情只附带
-  当前用户的授权状态（不含 token）。持锁刷新分加锁读与写回两段，由 mcp_server/actions.py 的 McpOAuthCatalog
-  在组装根注入的会话工厂开的短事务里串起来，HTTP 刷新夹在中间（见 lock_token_for_refresh）。
+  当前用户的授权状态（不含 token）。刷新按用户串行靠刷新租约（docs/short-transaction-design.md §12.1）：
+  取租约（claim_token_refresh）与条件写回（finish_token_refresh）是两个独立的短事务，HTTP 刷新在两者之间、
+  事务之外，由 mcp_server/actions.py 的 McpOAuthCatalog 经工作单元网关执行本模块末尾的事务脚本。
 """
 
 import logging
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import AgentException
+from harness.app.uow_port import Outcome
 from harness.domain.mcp import (
     ApprovalMode,
     McpAuthType,
@@ -101,22 +104,42 @@ def record_secret(record: McpServerSecretRecord | None) -> McpSecret | None:
     return McpSecret.from_headers(record.headers)
 
 
-# 持锁刷新等锁的上限：到期即判为需要重新授权，不无限等待（8.2 节）。
-REFRESH_LOCK_TIMEOUT_SECONDS = 5
+@dataclass(frozen=True)
+class TokenRefreshLease:
+    """一次刷新持有的租约与要刷新的那份 token；写回、软删与释放都以 token 行、持有者和取租约时的版本为条件。"""
 
-
-class McpTokenLockTimeout(AgentException):
-    """持锁刷新时等行锁超时：另一个实例正在刷新同一个 token，本次判为需要重新授权。"""
-
-    status_code = 409
+    token_id: int
+    server_id: int
+    user_id: int
+    owner: str
+    version: int
+    token: McpOAuthToken = field(repr=False)
 
 
 @dataclass(frozen=True)
-class LockedOAuthToken:
-    """持锁刷新第一段的结果：已加行锁的 token 行与锁内读到的 token，交给同一事务里的第二段写回。"""
+class TokenRefreshClaim:
+    """刷新第一段的结论，经工厂方法构造。
 
-    row: McpOAuthTokenRecord
-    token: McpOAuthToken
+    - leased：已取得租约（lease），要刷新的 token 在租约里；
+    - waiting：别人正在刷新（租约未过期，或 token 行正被别的事务锁着），调用方过一会儿重读；
+    - settled：不必刷新，token 就是结果：库里已不是调用方手里那份（别处刷新过或重新授权），或为 None（没有有效 token）。
+    """
+
+    token: McpOAuthToken | None = None
+    lease: TokenRefreshLease | None = None
+    busy: bool = False
+
+    @classmethod
+    def settled(cls, token: McpOAuthToken | None) -> TokenRefreshClaim:
+        return cls(token=token)
+
+    @classmethod
+    def waiting(cls) -> TokenRefreshClaim:
+        return cls(busy=True)
+
+    @classmethod
+    def leased(cls, lease: TokenRefreshLease) -> TokenRefreshClaim:
+        return cls(lease=lease)
 
 
 def record_token(record: McpOAuthTokenRecord | None) -> McpOAuthToken | None:
@@ -131,11 +154,19 @@ def record_token(record: McpOAuthTokenRecord | None) -> McpOAuthToken | None:
     )
 
 
+def _token_columns(token: McpOAuthToken) -> dict[str, Any]:
+    """token 落库的各列：payload 进 token 列，过期时间、issuer、scope 另存一列。"""
+    return {
+        "token": token.payload(),
+        "issuer": token.issuer,
+        "expires_at": token.expires_at,
+        "scope": token.scope,
+    }
+
+
 def _apply_token(record: McpOAuthTokenRecord, token: McpOAuthToken) -> None:
-    record.token = token.payload()
-    record.issuer = token.issuer
-    record.expires_at = token.expires_at
-    record.scope = token.scope
+    for column, value in _token_columns(token).items():
+        setattr(record, column, value)
 
 
 def _view(
@@ -722,55 +753,88 @@ class McpServerService:
     def get_oauth_token(self, server_id: int, user_id: int) -> McpOAuthToken | None:
         return record_token(self.repo.get_oauth_token(server_id, user_id))
 
-    def lock_token_for_refresh(self, server_id: int, user_id: int) -> LockedOAuthToken | None:
-        """持锁刷新第一段：SET LOCAL lock_timeout → SELECT ... FOR UPDATE 锁住这一行，返回锁内读到的 token。
+    def claim_token_refresh(
+        self,
+        server_id: int,
+        user_id: int,
+        stale_access_token: str,
+        owner: str,
+        lease_seconds: float,
+    ) -> TokenRefreshClaim:
+        """刷新第一段：读当前 token，库里仍是调用方手里那份才 CAS 取刷新租约（§12.1 第 2 步）。
 
-        必须在专用短事务里调用，HTTP 刷新与 finish_token_refresh 在同一事务里随后进行，由调用方提交
-        （见 mcp_server/actions.py 的 McpOAuthCatalog）。没有有效 token 返回 None；
-        等锁超时抛 McpTokenLockTimeout，不无限等待。
+        token 行正被别的事务锁着（别人在取租约、写回、撤销，或持有它的外层请求事务）不等锁，按「别人在刷」返回：
+        刷新路径因此不会被调用方自己的事务挡住，等待由调用方按上限轮询。
         """
-        self.repo.set_lock_timeout(REFRESH_LOCK_TIMEOUT_SECONDS)
-        try:
-            row = self.repo.get_oauth_token(server_id, user_id, for_update=True)
-        except DBAPIError as exc:
-            if getattr(exc.orig, "sqlstate", None) == "55P03":
-                raise McpTokenLockTimeout.message(
-                    "刷新 MCP 授权时等锁超时",
-                    {"server_id": server_id},
-                ) from exc
-            raise
+        row = self.repo.lock_oauth_token_skip_locked(server_id, user_id)
+        if row is None:
+            current = record_token(self.repo.get_oauth_token(server_id, user_id))
+            if current is None or current.access_token != stale_access_token:
+                return TokenRefreshClaim.settled(current)
+            return TokenRefreshClaim.waiting()
         current = record_token(row)
-        if row is None or current is None:
-            return None
-        return LockedOAuthToken(row=row, token=current)
+        if current is None or current.access_token != stale_access_token:
+            return TokenRefreshClaim.settled(current)
+        previous = row.refresh_lease_owner
+        if not self.repo.acquire_refresh_lease(row.id, row.version, owner, lease_seconds):
+            return TokenRefreshClaim.waiting()
+        if previous is not None and previous != owner:
+            logger.warning(
+                "MCP OAuth 刷新租约已过期，由本进程接手，server_id=%s，user_id=%s，原持有者=%s",
+                server_id,
+                user_id,
+                previous,
+                extra={"mcp_server_id": server_id, "user_id": user_id},
+            )
+        lease = TokenRefreshLease(
+            token_id=row.id,
+            server_id=server_id,
+            user_id=user_id,
+            owner=owner,
+            version=row.version,
+            token=current,
+        )
+        return TokenRefreshClaim.leased(lease)
 
     def finish_token_refresh(
         self,
-        locked: LockedOAuthToken,
+        lease: TokenRefreshLease,
         refreshed: McpOAuthToken | None,
-    ) -> McpOAuthToken | None:
-        """持锁刷新第二段：按回调结果在锁内写回。
+    ) -> bool:
+        """刷新第三段：仍持租约、版本未变、未被软删时写回，版本加一并清租约；返回是否写入（§12.1 第 4 步）。
 
-        refreshed 为 None 表示授权服务器明确拒绝，软删这一行（标记失效）；是锁内读到的同一个 token
-        表示已被别的实例刷新过，原样返回、不写库；否则写回新 token。
+        refreshed 为 None 表示授权服务器明确拒绝（或没有 refresh_token），同条件软删（标记失效）。
+        落空（租约被接手、token 已被更新或撤销）不写任何东西，由调用方丢弃本次结果、重读。
         """
-        row = locked.row
-        if refreshed is None:
-            row.is_deleted = True
-            row.deleted_at = datetime.now(UTC)
-            self.repo.save(row)
-            logger.info(
-                "MCP OAuth 刷新被授权服务器拒绝，token 已标记失效，server_id=%s，user_id=%s",
-                row.server_id,
-                row.user_id,
-                extra={"mcp_server_id": row.server_id, "user_id": row.user_id},
+        context = {"mcp_server_id": lease.server_id, "user_id": lease.user_id}
+        if refreshed is not None:
+            written = self.repo.write_refreshed_token(
+                lease.token_id,
+                lease.owner,
+                lease.version,
+                _token_columns(refreshed),
             )
-            return None
-        if refreshed is locked.token:
-            return locked.token
-        _apply_token(row, refreshed)
-        self.repo.save(row)
-        return refreshed
+        else:
+            written = self.repo.soft_delete_leased_token(lease.token_id, lease.owner, lease.version)
+            if written:
+                logger.info(
+                    "MCP OAuth 刷新被授权服务器拒绝，token 已标记失效，server_id=%s，user_id=%s",
+                    lease.server_id,
+                    lease.user_id,
+                    extra=context,
+                )
+        if not written:
+            logger.info(
+                "MCP OAuth 刷新写回落空（租约被接手或 token 已变），丢弃本次结果，server_id=%s，user_id=%s",
+                lease.server_id,
+                lease.user_id,
+                extra=context,
+            )
+        return written
+
+    def release_token_refresh(self, lease: TokenRefreshLease) -> bool:
+        """刷新没有结果（网络错误、超时、取消）时放手：只清自己的租约、不动 token，等待者随即可以接手。"""
+        return self.repo.release_refresh_lease(lease.token_id, lease.owner)
 
     def invalidate_oauth_token(
         self,
@@ -780,28 +844,22 @@ class McpServerService:
     ) -> bool:
         """把 token 标记为失效（软删），返回是否软删了。
 
-        只有库里仍是这个 access_token 时才软删：别的实例刚刷新出的新 token 不受影响。
-        加行锁并设等锁上限，与持锁刷新串行；等锁超时按未软删处理。
+        条件写：库里仍是这个 access_token、且没有未过期的刷新租约时才软删。别的实例刚刷新出的新 token 不受影响；
+        正在刷新的那一份交给刷新者处理（写回新 token，或被拒绝时由它软删）。
         """
-        self.repo.set_lock_timeout(REFRESH_LOCK_TIMEOUT_SECONDS)
-        try:
-            row = self.repo.get_oauth_token(server_id, user_id, for_update=True)
-        except DBAPIError as exc:
-            if getattr(exc.orig, "sqlstate", None) == "55P03":
-                return False
-            raise
-        if row is None or row.token.get("access_token") != access_token:
-            return False
-        row.is_deleted = True
-        row.deleted_at = datetime.now(UTC)
-        self.repo.save(row)
-        logger.info(
-            "MCP OAuth token 已标记失效，server_id=%s，user_id=%s",
+        invalidated = self.repo.soft_delete_token_unless_refreshing(
             server_id,
             user_id,
-            extra={"mcp_server_id": server_id, "user_id": user_id},
+            access_token,
         )
-        return True
+        if invalidated:
+            logger.info(
+                "MCP OAuth token 已标记失效，server_id=%s，user_id=%s",
+                server_id,
+                user_id,
+                extra={"mcp_server_id": server_id, "user_id": user_id},
+            )
+        return invalidated
 
     def record_tools_snapshot(
         self,
@@ -831,3 +889,67 @@ class McpServerService:
             extra=self._log_context(record),
         )
         return True
+
+
+# ---------- 事务脚本：mcp_server/actions.py 的 McpOAuthCatalog 经工作单元网关执行（§5、§12.1）----------
+
+
+def read_oauth_client(db: Session, server_id: int) -> McpOAuthClient | None:
+    return McpServerService(db).get_oauth_client(server_id)
+
+
+def write_oauth_client(db: Session, server_id: int, client: McpOAuthClient) -> Outcome[None]:
+    McpServerService(db).save_oauth_client(server_id, client)
+    return Outcome(None)
+
+
+def read_oauth_token(db: Session, server_id: int, user_id: int) -> McpOAuthToken | None:
+    return McpServerService(db).get_oauth_token(server_id, user_id)
+
+
+def claim_oauth_refresh(
+    db: Session,
+    server_id: int,
+    user_id: int,
+    stale_access_token: str,
+    owner: str,
+    lease_seconds: float,
+) -> Outcome[TokenRefreshClaim]:
+    claim = McpServerService(db).claim_token_refresh(
+        server_id,
+        user_id,
+        stale_access_token,
+        owner,
+        lease_seconds,
+    )
+    return Outcome(claim)
+
+
+def finish_oauth_refresh(
+    db: Session,
+    lease: TokenRefreshLease,
+    refreshed: McpOAuthToken | None,
+) -> Outcome[bool]:
+    return Outcome(McpServerService(db).finish_token_refresh(lease, refreshed))
+
+
+def release_oauth_refresh(db: Session, lease: TokenRefreshLease) -> Outcome[bool]:
+    return Outcome(McpServerService(db).release_token_refresh(lease))
+
+
+def expire_oauth_token(
+    db: Session,
+    server_id: int,
+    user_id: int,
+    access_token: str,
+) -> Outcome[bool]:
+    return Outcome(McpServerService(db).invalidate_oauth_token(server_id, user_id, access_token))
+
+
+def write_tools_snapshot(
+    db: Session,
+    server_id: int,
+    config_rev: int,
+    tools: Sequence[McpToolSummary],
+) -> Outcome[bool]:
+    return Outcome(McpServerService(db).record_tools_snapshot(server_id, config_rev, tools))

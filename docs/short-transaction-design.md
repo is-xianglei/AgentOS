@@ -144,8 +144,8 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   Skill 脚本执行（临时目录、写文件、子进程）挪进 `skill/actions.py`，数据层只给出要物化的 bundle；官方预置的读文件与
   YAML 解析挪进 `market/actions.py`，`market/presets.py` 只剩同步写库。`mcp_server/source.py` 并入 `mcp_server/actions.py`：
   McpServerCatalog、McpOAuthCatalog 与新增的 McpServerRequestRegistry（McpServerRegistry 端口的实现，转发给同步的
-  McpServerService）都是把 async 端口接到同步数据层的转发器；OAuth 刷新拆成 `lock_token_for_refresh` /
-  `finish_token_refresh` 两段，第 2 步仍在同一事务里持锁跨 HTTP，租约见 §12.1。会话存储端口（SessionStore、
+  McpServerService）都是把 async 端口接到同步数据层的转发器；OAuth 刷新第 2 步拆成加锁读与写回两段、仍在同一事务里
+  持锁跨 HTTP，第 4 步改为刷新租约，McpOAuthCatalog 改经网关（§12.1）。会话存储端口（SessionStore、
   TurnLeaseStore）同理由 `session/actions.py` 的 DatabaseSessionStore 转发给同步的 SessionService，组装根与
   `runtime/execution.py` 的 `lease_store(db)` 改用它；用户取消的半截回答来自事件流，不能进数据层，取消拆成
   `lock_turn_for_cancel`（加锁校验）/ `finish_turn_cancel`（补写、清租约、改终态）两段，转发器在两段之间读取，
@@ -302,6 +302,8 @@ class UnitOfWork(Protocol):
   LeaseLostError 沿用 `core/errors.py`）；调度器提示口 `SchedulerHints.hint(wake)` 是同步方法，只置位；网关持有的事件出口
   是 `core.event_bus.RunBus`（emit 加 mark_lease_lost）。组装根的 `sql_unit_of_work(sessions, bus=, hints=)` 是唯一实例化
   SqlUnitOfWork 的地方，围栏注册表 `run_fences()` 进程级缓存，网关构造时校验运行种类齐全。
+- 不属于任何执行的进程级组件（第 4 步起：MCP OAuth 存储）用组装根的 `detached_unit_of_work(sessions)`：bus、hints 为 None，
+  脚本交回事件或唤醒提示、带围栏写入都在提交之前报错回滚，不静默丢弃。
 - 设成端口是因为它是需要替身的 I/O：黄金测试用记账替身执行真实脚本（§17）。
 
 ### 5.2 一次 write
@@ -738,19 +740,33 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 
 ### 12.1 MCP OAuth 刷新
 
-现在 `McpServerService.refresh_token_locked` 持 token 行 FOR UPDATE 跨一次 OAuth HTTP 往返（`mcp_server/service.py:707-750`），违反 I1。
-第 2 步只换颜色：加锁读与写回拆成同步的 `lock_token_for_refresh`、`finish_token_refresh`，由 `mcp_server/actions.py` 的
-`McpOAuthCatalog.refresh_token_locked` 在同一事务里串起来，HTTP 夹在中间，持锁行为不变；下表是第 4 步的目标。
+第 4 步之前 `McpServerService.refresh_token_locked` 持 token 行 FOR UPDATE 跨一次 OAuth HTTP 往返（`mcp_server/service.py:707-750`），违反 I1；
+第 2 步只换颜色，把加锁读与写回拆成两段同步调用，仍在同一事务里持锁。第 4 步（已实现）改为刷新租约：`mcp_server/actions.py` 的
+`McpOAuthCatalog.refresh_token_leased` 经不属于任何执行的网关（`detached_unit_of_work`，§5.1）执行 `mcp_server/service.py` 末尾的脚本，
+下表每一段都是独立的短事务或事务外调用。
 
 | 步 | 内容 |
 | --- | --- |
-| 1 读 | token 未临近过期（`mcp_oauth_refresh_skew_seconds`）直接用 |
-| 2 取刷新租约 | `UPDATE mcp_oauth_tokens SET refresh_lease_owner=?, refresh_lease_expires_at=now()+ttl WHERE id=? AND version=? AND (refresh_lease_owner IS NULL OR refresh_lease_expires_at < clock_timestamp())`；0 行 → 别人在刷：脚本外每 200 毫秒读一次，version 变了就用新 token，租约过期则回到 2，总等待不超过 ttl |
-| 3 刷新 | 事务外 OAuth HTTP，超时小于 ttl |
-| 4 写回 | `… SET token…, version=version+1, refresh_lease_owner=NULL WHERE id=? AND refresh_lease_owner=? AND version=?`；0 行 → 已失租，丢弃本次结果；授权服务器明确拒绝 → 同条件软删 |
+| 1 读 | token 未临近过期（`mcp_oauth_refresh_skew_seconds`）直接用（适配层 TokenCell）；进入刷新后库里已不是调用方手里那份（别处刷新过、重新授权）直接用 |
+| 2 取刷新租约 | 脚本 `claim_oauth_refresh`：`SELECT … FOR NO KEY UPDATE SKIP LOCKED` 锁 token 行，再 `UPDATE mcp_oauth_tokens SET refresh_lease_owner=?, refresh_lease_expires_at=clock_timestamp()+ttl WHERE id=? AND version=? AND is_deleted=false AND (refresh_lease_owner IS NULL OR refresh_lease_owner=? OR refresh_lease_expires_at < clock_timestamp())`；行被锁着或 0 行 → 别人在刷：脚本外每 200 毫秒重读，token 变了就用新的，租约过期则接手，总等待不超过 ttl，超过抛 `McpTokenRefreshTimeout`（判为需要重新授权） |
+| 3 刷新 | 事务外 OAuth HTTP，限时 `AGENTOS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS`（默认 10 秒）；失败、超时、取消都放手租约（`release_oauth_refresh` 只清自己的租约） |
+| 4 写回 | 脚本 `finish_oauth_refresh`：`… SET token…, version=version+1, refresh_lease_owner=NULL, refresh_lease_expires_at=NULL WHERE id=? AND refresh_lease_owner=? AND version=? AND is_deleted=false`；0 行 → 丢弃本次结果、回到 2 重读；授权服务器明确拒绝 → 同条件软删 |
 
-- ttl = HTTP 超时 + 余量，活着的刷新者不会失租。「按用户串行刷新，防 refresh_token 轮换互相作废」的语义不变，串行化从「持行锁」换成「持租约」。
-- mcp_oauth_tokens 新列：refresh_lease_owner、refresh_lease_expires_at、version（存量行取 1）；`REFRESH_LOCK_TIMEOUT_SECONDS` 与 `McpTokenLockTimeout` 删除。
+- ttl = HTTP 时限 + 5 秒余量（`REFRESH_LEASE_MARGIN_SECONDS`），活着的刷新者不会失租。「按用户串行刷新，防 refresh_token 轮换互相作废」的语义不变，
+  串行化从「持行锁」换成「持租约」。
+- 删除 `REFRESH_LOCK_TIMEOUT_SECONDS`、`McpTokenLockTimeout`、`lock_token_for_refresh`；端口 `McpOAuthStore.refresh_token_locked` 改为
+  `refresh_token_leased(server_id, user_id, stale_access_token, refresh)`，回调 `McpTokenRefresh` 只做换 token，「已被别处刷新」由第 1、2 段判断。
+- 与初稿的出入（按正确性定）：
+  - 取租约先 `SKIP LOCKED`：初稿的 CAS 是单条 UPDATE，行被别的事务锁着时会等锁。完成授权的请求事务软删旧 token 行后、提交前还要拉快照
+    （夹着 MCP HTTP），刷新路径若在其中等这把锁，等待环有一条边在 Python 里；改为不等锁、按别人在刷轮询，等待由 ttl 封顶。
+  - 写回落空后重读，token 未变且租约空闲（接手者没拿到结果就放手了）时用已拿到的结果写回，不发第二次 HTTP：refresh_token 可能已被本次轮换，
+    再发一次只会被拒、把 token 软删。token 已变或已撤销时照初稿丢弃本次结果。
+  - 刷新没有结果时放手租约（初稿未写），等待者不必等到期；放手经网关，调用方被取消时也会跑完（§5.4）。
+  - 标记失效（调用中 401 且刷新失败，`invalidate_oauth_token`）改为条件写：库里仍是被拒那份、且没有未过期的刷新租约才软删，
+    不误删刷新者即将写回的那一行；不再持行锁、不再 `SET LOCAL lock_timeout`。
+  - 外层事务：调用方可能处在外层事务里（回合事务、请求事务），这几段短事务在另一条连接上，提交不依赖外层事务。回合事务不写 token 表；
+    完成授权的请求（`McpAdminService.complete_oauth`）请求事务持有本人旧 token 行锁时拉快照，快照改用 `GrantedToken`（只用刚换到的 token，
+    不读库、不刷新），刷新路径因此不在持有 token 行锁的外层事务里走。该请求本身「请求事务跨 MCP HTTP」属 §5.6，第 10 步处理。
 
 ## 13. 子运行、取消与失败语义
 
@@ -924,7 +940,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 ### 16.3 其他要同步的文档与注释
 
 `docs/agent-architecture.md` 第 1 节（Harness 字段、rebuild）、第 3 节端口表、第 5 节外部记忆；`docs/team-mailbox-design.md` 4.2～4.4、6、8 节；
-`docs/team-wake-lead-deadlock.md` 8.2（「lead 回合事务贯穿整个回合」的前提消失）；`docs/mcp-design.md` 的 OAuth 刷新；
+`docs/team-wake-lead-deadlock.md` 8.2（「lead 回合事务贯穿整个回合」的前提消失）；`docs/mcp-design.md` 的 OAuth 刷新（第 4 步已同步）；
 `database/engine.py:60-69`、`harness/app/session_port.py:10-12`、`harness/app/memory_port.py:6-8`、`runtime/team.py:93-101` 的事务说明。
 
 ## 17. 黄金测试影响

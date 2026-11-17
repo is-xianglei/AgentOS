@@ -14,7 +14,7 @@ from contextlib import AsyncExitStack
 import anyio
 
 from harness.adapters.mcp.http import McpAddressError
-from harness.adapters.mcp.oauth import McpOAuthError, McpTokenAuth, track_auth
+from harness.adapters.mcp.oauth import GrantedToken, McpOAuthError, McpTokenAuth, track_auth
 from harness.adapters.mcp.pool import McpConnectFailed, root_cause
 from harness.adapters.mcp.provider import (
     McpListError,
@@ -127,12 +127,15 @@ class McpConnector(McpServerConnector):
         user_id: int,
         token: McpOAuthToken,
     ) -> bool:
-        """授权成功后用新 token 建一条临时连接拉清单并回写快照；任何失败只记日志、返回 False。"""
+        """授权成功后用新 token 建一条临时连接拉清单并回写快照；任何失败只记日志、返回 False。
+
+        只用这份新 token（GrantedToken），不读库、不刷新：调用方的请求事务此时持有本人旧 token 行的锁，
+        刷新路径不能在它里面走。本进程的 token 缓存照常换成新 token。
+        """
         server_id = config.require_id()
         context = {"mcp_server_id": server_id, "mcp_server_key": config.server_key}
         oauth = self._runtime.oauth
-        cell = oauth.cell(config, user_id)
-        cell.seed(token)
+        oauth.cell(config, user_id).seed(token)
         try:
             with anyio.fail_after(self._probe_timeout), track_auth() as outcome:
                 async with AsyncExitStack() as stack:
@@ -141,7 +144,7 @@ class McpConnector(McpServerConnector):
                         config,
                         None,
                         cache=None,
-                        auth=McpTokenAuth(cell),
+                        auth=McpTokenAuth(GrantedToken(config, token)),
                     )
                     tools = await list_all_tools(client, refresh=True)
             if outcome.auth_required:

@@ -255,9 +255,9 @@ def host_router(apps: dict[str, Callable[[Scope, Receive, Send], Any]]) -> Calla
 
 
 class MemoryOAuthStore:
-    """McpOAuthStore 的内存替身：按 (server, 用户) 存 token，持锁刷新用 asyncio.Lock 模拟行锁。
+    """McpOAuthStore 的内存替身：按 (server, 用户) 存 token，刷新租约用 asyncio.Lock 模拟（跨实例的租约见 PG 测试）。
 
-    refresh_calls 记下进入锁的次数；snapshots 记下回写的快照；invalidated 记下被标记失效的 token。
+    snapshots 记下回写的快照；invalidated 记下被标记失效的 token。
     """
 
     def __init__(self) -> None:
@@ -281,18 +281,19 @@ class MemoryOAuthStore:
         self.token_reads += 1
         return self.tokens.get((server_id, user_id))
 
-    async def refresh_token_locked(
+    async def refresh_token_leased(
         self,
         server_id: int,
         user_id: int,
+        stale_access_token: str,
         refresh: Callable[[McpOAuthToken], Any],
     ) -> McpOAuthToken | None:
         key = (server_id, user_id)
         lock = self._locks.setdefault(key, self._asyncio.Lock())
         async with lock:
             current = self.tokens.get(key)
-            if current is None:
-                return None
+            if current is None or current.access_token != stale_access_token:
+                return current
             fresh = await refresh(current)
             if fresh is None:
                 self.tokens.pop(key, None)
@@ -325,12 +326,15 @@ class MemoryOAuthStore:
 
 @dataclass
 class OAuthHarness:
-    """一套 OAuth 测试装配：假 MCP server（带 PRM 与 Bearer 校验）、假授权服务器、内存 token 存储与运行时。"""
+    """一套 OAuth 测试装配：假 MCP server（带 PRM 与 Bearer 校验）、假授权服务器、token 存储与运行时。
+
+    store 默认是内存替身；PG 测试传入真实的 McpOAuthCatalog。
+    """
 
     fake: FakeMcpServer
     auth: FakeAuthServer
     protected: ProtectedMcp
-    store: MemoryOAuthStore
+    store: Any
     states: Any
     runtime: McpRuntime
     oauth: McpOAuth
@@ -348,6 +352,7 @@ async def oauth_harness(
     states: Any = None,
     refresh_skew_seconds: int = 300,
     jitter: float = 0.0,
+    store: Any = None,
 ) -> AsyncIterator[OAuthHarness]:
     """起假 MCP server（ASGI）与假授权服务器，装好带 McpOAuth 的 McpRuntime；退出时关闭。"""
     fake = fake or FakeMcpServer()
@@ -380,7 +385,7 @@ async def oauth_harness(
         resolver=resolve,
         inner_transport=lambda: httpx2.ASGITransport(app=router),
     )
-    store = MemoryOAuthStore()
+    store = store or MemoryOAuthStore()
     state_store = states or LocalOAuthStateStore(clock=lambda: clock[0])
     oauth = McpOAuth(
         http=http,

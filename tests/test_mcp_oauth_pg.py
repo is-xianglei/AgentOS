@@ -1,15 +1,13 @@
 """MCP OAuth 的真实 PostgreSQL 集成测试（库可达且已升到 0034 时执行，否则跳过）。
 
-覆盖：
-- 两个连接同时刷新同一个 token，只发出一次刷新请求（后到者等行锁，锁内读到新 token 直接用）；
-- lock_timeout 生效：行锁被别的事务占着时，5 秒内放弃并判为需要重新授权，不无限等待；
+覆盖（刷新租约见 tests/test_mcp_oauth_refresh_pg.py）：
+- 标记失效只动库里仍是被拒那份的 token；
 - 部分唯一索引：(server, 用户) 只有一份有效 token，撤销（软删）后可以重新授权；客户端注册同理；
 - 私有 server 的 OAuth 接口对别人一律 404；授权完成与撤销经真实 HTTP 接口与 McpServerService 写库；
 - 列表附带当前用户的授权状态、不含 token；快照回写只在清单变化且配置版本未变时写入。
-已提交的数据（并发与锁超时需要两个连接各自提交）在用例结束后物理删除。
+已提交的数据（McpOAuthCatalog 经网关在独立短事务里提交）在用例结束后物理删除。
 """
 
-import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -27,21 +25,17 @@ from sqlalchemy.pool import NullPool
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
 from core.errors import AgentException
+from harness.bootstrap import detached_unit_of_work
 from harness.domain.mcp import McpToolAnnotations, McpToolSummary
 from harness.domain.mcp_oauth import McpOAuthGrant, McpOAuthToken
 from mcp_server.actions import McpOAuthCatalog, McpServerRequestRegistry
 from mcp_server.models import McpOAuthTokenRecord, McpServerRecord
-from mcp_server.service import McpServerService, McpTokenLockTimeout
+from mcp_server.service import McpServerService
 from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
-
-_LOCK_WAIT_TIMEOUT_SECONDS = 5.0
-_IS_WAITING_FOR_LOCK_SQL = text(
-    "SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = :pid"
-)
 
 
 def _token(access: str, *, refresh: str | None = "rt-1", minutes: int = 60) -> McpOAuthToken:
@@ -152,6 +146,14 @@ async def _save(env: SimpleNamespace, server_id: int, user_id: int, token: McpOA
         await db.commit()
 
 
+def _catalog(env: SimpleNamespace) -> McpOAuthCatalog:
+    return McpOAuthCatalog(
+        detached_unit_of_work(env.factory),
+        refresh_timeout=5.0,
+        lease_owner=lambda: "catalog-test",
+    )
+
+
 async def _active_tokens(env: SimpleNamespace, server_id: int, user_id: int) -> list[Any]:
     async with env.factory() as db:
         rows = await db.scalars(
@@ -166,158 +168,9 @@ async def _active_tokens(env: SimpleNamespace, server_id: int, user_id: int) -> 
         return list(rows)
 
 
-# ---------- 并发刷新与锁超时 ----------
-
-
-async def test_concurrent_refresh_sends_one_request(env) -> None:
-    """两个实例（两个连接）同时发现同一个 token 过期：先到者持行锁刷新，后到者等锁后读到新 token 直接用。"""
-    await _save(env, env.shared_id, env.admin, _token("at-old", refresh="rt-old"))
-    sent: list[str] = []
-    first_inside = asyncio.Event()
-    release = asyncio.Event()
-    pids: dict[str, int] = {}
-
-    def tracking_factory(name: str):
-        """记下每个实例短事务所用连接的 backend pid，用来精确判断后到者是否在等锁。"""
-
-        @asynccontextmanager
-        async def factory() -> AsyncIterator[AsyncSession]:
-            async with env.factory() as db:
-                pids[name] = await db.scalar(text("SELECT pg_backend_pid()"))
-                yield db
-
-        return factory
-
-    def exchange_for(name: str):
-        async def exchange(current: McpOAuthToken) -> McpOAuthToken | None:
-            if current.access_token != "at-old":
-                return current  # 已被别的实例刷新过
-            sent.append(name)
-            first_inside.set()
-            await release.wait()  # 刷新的 HTTP 往返期间一直持锁
-            return _token("at-new", refresh="rt-new")
-
-        return exchange
-
-    first = asyncio.create_task(
-        McpOAuthCatalog(tracking_factory("a")).refresh_token_locked(
-            env.shared_id,
-            env.admin,
-            exchange_for("a"),
-        ),
-    )
-    second: asyncio.Task[Any] | None = None
-    try:
-        await asyncio.wait_for(first_inside.wait(), _LOCK_WAIT_TIMEOUT_SECONDS)
-        second = asyncio.create_task(
-            McpOAuthCatalog(tracking_factory("b")).refresh_token_locked(
-                env.shared_id,
-                env.admin,
-                exchange_for("b"),
-            ),
-        )
-        await _wait_until_blocked(env, pids, "b")
-    finally:
-        # 无论断言是否通过都放行先到者，否则它一直持锁，夹具清理会被挡住。
-        release.set()
-    a, b = await asyncio.gather(first, second)
-
-    assert sent == ["a"]
-    assert a is not None and b is not None
-    assert a.access_token == b.access_token == "at-new"
-    rows = await _active_tokens(env, env.shared_id, env.admin)
-    assert [(row.is_deleted, row.token["access_token"]) for row in rows] == [(False, "at-new")]
-    assert rows[0].token["refresh_token"] == "rt-new"
-
-
-async def _wait_until_blocked(env: SimpleNamespace, pids: dict[str, int], name: str) -> None:
-    """轮询 pg_stat_activity，直到指定实例的连接进入锁等待。"""
-    deadline = asyncio.get_running_loop().time() + _LOCK_WAIT_TIMEOUT_SECONDS
-    async with env.engine.connect() as probe:
-        while asyncio.get_running_loop().time() < deadline:
-            pid = pids.get(name)
-            if pid is not None and await probe.scalar(_IS_WAITING_FOR_LOCK_SQL, {"pid": pid}):
-                return
-            await asyncio.sleep(0.02)
-    raise AssertionError("后到的刷新没有进入锁等待")
-
-
-async def test_lock_timeout_gives_up_instead_of_waiting(env, monkeypatch) -> None:
-    """行锁被占着时 SET LOCAL lock_timeout 生效：到期抛 McpTokenLockTimeout，不无限等待。"""
-    import mcp_server.service as service_module
-
-    monkeypatch.setattr(service_module, "REFRESH_LOCK_TIMEOUT_SECONDS", 1)
-    await _save(env, env.shared_id, env.admin, _token("at-held"))
-    async with env.factory() as holder:
-        await holder.execute(
-            select(McpOAuthTokenRecord)
-            .where(
-                McpOAuthTokenRecord.server_id == env.shared_id,
-                McpOAuthTokenRecord.user_id == env.admin,
-            )
-            .with_for_update()
-        )
-        called: list[str] = []
-
-        async def exchange(current: McpOAuthToken) -> McpOAuthToken | None:
-            called.append(current.access_token)
-            return current
-
-        started = asyncio.get_running_loop().time()
-        with pytest.raises(McpTokenLockTimeout):
-            await McpOAuthCatalog(env.factory).refresh_token_locked(
-                env.shared_id,
-                env.admin,
-                exchange,
-            )
-        elapsed = asyncio.get_running_loop().time() - started
-        await holder.rollback()
-    assert called == []
-    assert 0.8 <= elapsed < 4
-
-
-async def test_lock_timeout_setting_is_transaction_local(env) -> None:
-    async with env.factory() as db:
-        locked = await db.run_sync(
-            lambda sync_db: McpServerService(sync_db).lock_token_for_refresh(
-                env.shared_id,
-                env.admin,
-            )
-        )
-        inside = await db.scalar(text("SHOW lock_timeout"))
-        await db.commit()
-        after = await db.scalar(text("SHOW lock_timeout"))
-    assert locked is None
-    assert inside == "5s"
-    assert after != "5s"
-    # 没有 token 时不调用刷新回调，直接返回 None。
-    catalog = McpOAuthCatalog(env.factory)
-    assert await catalog.refresh_token_locked(env.shared_id, env.admin, _never) is None
-
-
-async def _never(current: McpOAuthToken) -> McpOAuthToken | None:
-    raise AssertionError("没有 token 时不应调用刷新回调")
-
-
-async def test_rejected_refresh_invalidates_inside_the_lock(env) -> None:
-    await _save(env, env.shared_id, env.admin, _token("at-x"))
-
-    async def rejected(current: McpOAuthToken) -> McpOAuthToken | None:
-        return None
-
-    result = await McpOAuthCatalog(env.factory).refresh_token_locked(
-        env.shared_id,
-        env.admin,
-        rejected,
-    )
-    rows = await _active_tokens(env, env.shared_id, env.admin)
-    assert result is None
-    assert [row.is_deleted for row in rows] == [True]
-
-
 async def test_invalidate_only_touches_the_rejected_token(env) -> None:
     await _save(env, env.shared_id, env.admin, _token("at-current"))
-    catalog = McpOAuthCatalog(env.factory)
+    catalog = _catalog(env)
     assert await catalog.invalidate_token(env.shared_id, env.admin, "at-stale") is False
     assert (await catalog.get_token(env.shared_id, env.admin)) is not None
     assert await catalog.invalidate_token(env.shared_id, env.admin, "at-current") is True
@@ -377,7 +230,7 @@ async def test_client_registration_replaced_with_single_active_row(env) -> None:
     from harness.domain.mcp_oauth import McpOAuthClient
     from mcp_server.models import McpOAuthClientRecord
 
-    catalog = McpOAuthCatalog(env.factory)
+    catalog = _catalog(env)
     for client_id in ("c-1", "c-2"):
         await catalog.save_client(
             env.shared_id,
@@ -455,7 +308,7 @@ async def test_snapshot_written_only_when_changed_and_revision_matches(env) -> N
             annotations=McpToolAnnotations(read_only=True),
         )
     ]
-    catalog = McpOAuthCatalog(env.factory)
+    catalog = _catalog(env)
     first = await catalog.record_tools_snapshot(env.shared_id, 1, tools)
     same = await catalog.record_tools_snapshot(env.shared_id, 1, tools)
     stale = await catalog.record_tools_snapshot(env.shared_id, 7, [])

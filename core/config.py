@@ -116,6 +116,8 @@ class Settings(BaseSettings):
     mcp_max_private_servers_per_user: int = Field(default=10, ge=0)
     # OAuth 提前刷新的时间窗(秒):回合开始时离过期不到这么久就先刷新,另加 0~30 秒随机抖动。
     mcp_oauth_refresh_skew_seconds: int = Field(default=300, ge=0)
+    # 一次 OAuth 刷新请求(事务外)的总时限;刷新租约时长为它加 5 秒余量,活着的刷新者不会失租。
+    mcp_oauth_refresh_timeout_seconds: float = Field(default=10.0, gt=0)
 
     # --- 对外地址 ------------------------------------------------------------
     # 前端的对外访问地址(如 https://agentos.example.com),用来拼 MCP OAuth 回跳地址

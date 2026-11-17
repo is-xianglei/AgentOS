@@ -6,7 +6,8 @@
 - 读脚本跑在 REPEATABLE READ 只读事务里，任何写入都被数据库拒绝；
 - 脚本交回的值（直接、嵌在容器或 dataclass 里）含 ORM 实例即抛 TypeError 并回滚；由实例构造的值对象照常通过；
 - 调用方被取消时工作单元照常跑完再重抛，之后本测试的连接没有 idle in transaction；
-- 脚本里再检出连接被 G1 拦下；慢脚本记 G2 告警。
+- 脚本里再检出连接被 G1 拦下；慢脚本记 G2 告警；
+- 不属于任何执行的网关：脚本交回事件或唤醒提示、带围栏写入都报错回滚，不静默丢弃。
 数据真实提交，结束时物理删除；连接设 application_name 与 lock_timeout，pg_stat_activity 只看本测试的连接
 （共享开发库里另有无关的连接，按全局计数会误报）。
 """
@@ -39,7 +40,7 @@ from core.events import BusEvent, RunEvent, RuntimeEvent
 from core.wake import RunKind, WakeHint
 from database.uow import NestedConnectionError, SqlUnitOfWork
 from harness.app.uow_port import Outcome, RunFence
-from harness.bootstrap import sql_unit_of_work
+from harness.bootstrap import detached_unit_of_work, sql_unit_of_work
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from team.models import TeamActivationRecord, TeamMemberRecord
 from user.models import UserRecord
@@ -154,7 +155,13 @@ async def env():
     uow = sql_unit_of_work(sessions, bus=bus, hints=hints)
     try:
         yield SimpleNamespace(
-            engine=engine, app_name=app_name, uow=uow, bus=bus, hints=hints, **seeded
+            engine=engine,
+            app_name=app_name,
+            sessions=sessions,
+            uow=uow,
+            bus=bus,
+            hints=hints,
+            **seeded,
         )
     finally:
         # 会话删除时级联删掉消息、轮次、成员与激活，之后才能删用户与工作区。
@@ -678,3 +685,35 @@ async def test_gateway_requires_every_run_kind_fenced():
             hints=RecordingHints(),
             fences={"turn": fence_turn_only},
         )
+
+
+def _bump_quietly(db: Session, run_id: uuid.UUID) -> Outcome[str]:
+    """写脚本：轮次的 last_event_offset 加一，不交回事件与唤醒提示。"""
+    db.execute(
+        update(SessionTurnRecord)
+        .where(SessionTurnRecord.id == run_id)
+        .values(last_event_offset=SessionTurnRecord.last_event_offset + 1)
+    )
+    return Outcome("quiet")
+
+
+async def test_detached_gateway_rejects_run_outputs(env):
+    """不属于任何执行的网关没有事件出口与提示口：交回事件或唤醒提示的脚本回滚，带围栏的写不执行脚本。"""
+    detached = detached_unit_of_work(env.sessions)
+    turn_id = env.run_ids["turn"]
+    before = await _event_offset(env, "turn")
+    calls: list[str] = []
+
+    with pytest.raises(TypeError, match="事件出口"):
+        await detached.write(None, _bump_offset, "turn", turn_id, calls, events=1)
+    with pytest.raises(TypeError, match="调度器提示口"):
+        await detached.write(None, _bump_offset, "turn", turn_id, calls)
+    with pytest.raises(TypeError, match="不能带围栏"):
+        await detached.write(RunFence("turn", turn_id, OWNER), _bump_offset, "turn", turn_id, calls)
+    rejected = await _event_offset(env, "turn")
+    value = await detached.write(None, _bump_quietly, turn_id)
+
+    assert calls == ["turn", "turn"]
+    assert rejected == before
+    assert value == "quiet"
+    assert await _event_offset(env, "turn") == before + 1

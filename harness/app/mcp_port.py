@@ -109,14 +109,16 @@ class McpOAuthStore(Protocol):
 
     async def get_token(self, server_id: int, user_id: int) -> McpOAuthToken | None: ...
 
-    async def refresh_token_locked(
+    async def refresh_token_leased(
         self,
         server_id: int,
         user_id: int,
+        stale_access_token: str,
         refresh: McpTokenRefresh,
     ) -> McpOAuthToken | None:
-        """持行锁刷新：锁内再读一次，已被别处刷新过就直接返回新值，否则调 refresh 并写回；
-        没有有效 token 时返回 None。等锁超时、刷新失败都抛异常，调用方据此判为需要重新授权。"""
+        """持刷新租约刷新（同一用户跨实例串行）：库里已不是 stale_access_token 就直接返回库里的新值；
+        否则取租约，在事务外调 refresh，再按租约条件写回。没有有效 token 时返回 None。
+        等别处的刷新或本次刷新超过时限、刷新失败都抛异常，调用方据此判为需要重新授权。"""
         ...
 
     async def invalidate_token(self, server_id: int, user_id: int, access_token: str) -> bool:
