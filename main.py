@@ -22,7 +22,7 @@ from database.engine import AsyncSessionLocal, engine
 from harness.bootstrap import close_mcp_runtime, default_harness, platform_tool_set
 from hooks.builtin import register_builtin_hooks
 from market.actions import sync_official_presets
-from memory.jobs.worker import start_memory_worker, stop_memory_worker
+from memory.jobs.actions import start_memory_worker, stop_memory_worker
 from runtime.execution import shutdown_executions, stop_accepting_executions
 from runtime.recovery import reap_orphan_activations, reap_orphan_turns, run_reaper_loop
 from runtime.team import wait_pending_wakes

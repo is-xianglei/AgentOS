@@ -571,8 +571,10 @@ async def test_recall_ignores_team_turn_starting_message(pg) -> None:
         owner = (session.user_id, session.workspace_id)
     async with shared.session() as db:
         team_started = (await db.get(SessionTurnRecord, team_turn.id)).started_message_id
-        texts = await MemoryRecallRepository(db).list_recent_user_texts(
-            owner[1], owner[0], session_id, team_started, limit=3
+        texts = await db.run_sync(
+            lambda sync_db: MemoryRecallRepository(sync_db).list_recent_user_texts(
+                owner[1], owner[0], session_id, team_started, limit=3
+            )
         )
 
     assert user_turn.origin == "user"

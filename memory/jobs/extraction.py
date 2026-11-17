@@ -1,4 +1,3 @@
-import json
 import logging
 import math
 import re
@@ -7,27 +6,17 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sqlalchemy.orm import Session
 
 from core.config import settings
-from core.errors import AgentException
-from harness.adapters.models.factory import create_model_client, resolve_scenario_model
-from harness.app.ports import (
-    ModelClient,
-    ModelConnectionError,
-    ModelSettings,
-    ModelStatusError,
-    error_type_name,
-)
-from harness.domain.context import Context
-from harness.domain.messages import UserMessage
+from harness.app.ports import ModelClient
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryItemRecord
 from memory.repository import MemoryCatalogEntry, MemoryRepository
 from memory.service import MEMORY_BODY_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
-from session.repository import SessionRepository
+from session.service import SessionService
 
 _MEMORY_KEY_PATTERN = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$")
 # 英文凭据模式与中文敏感表述并列维护；中文模式匹配“密码是/为/：值”这类口语化泄露。
@@ -162,6 +151,52 @@ class PreparedMemoryExtraction:
 
 
 @dataclass(frozen=True)
+class ExtractionSource:
+    """提取输入的数据部分：Job 冻结的模型配置、来源轮次、脱敏消息窗口与 Catalog 快照，不含 ORM 对象。
+
+    模型端点由动作层按 job_model、provider_id 解析后经 prepared() 补齐（解析器属适配层，数据层不导入）。
+    """
+
+    job_id: UUID
+    space_id: int
+    session_id: int
+    turn_id: UUID
+    user_id: int
+    workspace_id: int
+    job_model: str | None
+    provider_id: str | None
+    prompt_version: str
+    mode: str
+    catalog_version: int
+    catalog_entries: tuple[MemoryCatalogEntry, ...]
+    messages: tuple[ExtractionMessage, ...]
+
+    def prepared(self, *, model: str, client: ModelClient) -> PreparedMemoryExtraction:
+        """补齐解析出的模型与客户端；Job 冻结的执行模式无效时抛不可重试失败。"""
+        if self.mode not in {"active", "shadow"}:
+            raise MemoryExtractionFailure(
+                "invalid_mode",
+                "提取Job执行模式无效",
+                retryable=False,
+            )
+        return PreparedMemoryExtraction(
+            job_id=self.job_id,
+            space_id=self.space_id,
+            session_id=self.session_id,
+            turn_id=self.turn_id,
+            user_id=self.user_id,
+            workspace_id=self.workspace_id,
+            model=model,
+            prompt_version=self.prompt_version,
+            mode=self.mode,
+            catalog_version=self.catalog_version,
+            catalog_entries=self.catalog_entries,
+            messages=self.messages,
+            client=client,
+        )
+
+
+@dataclass(frozen=True)
 class MemoryApplyResult:
     """一次提取 Apply 的非正文结果摘要。
 
@@ -199,58 +234,34 @@ class MemoryExtractionFailure(Exception):
         self.retryable = retryable
 
 
-def _classify_extractor_error(exc: Exception) -> tuple[str, bool]:
-    """把 Extractor 调用异常归一为 (失败码, 是否可重试)。
-
-    失败码会写入 Job 记录用于排障，故按传输不可用、HTTP 状态、输出不合规三类区分；
-    429 与 5xx 属于服务端瞬时问题可重试，输出不合规重试无意义。
-    SDK 异常已由各家客户端转成中立异常，此处不区分 provider。
-    """
-    match exc:
-        case ModelConnectionError() | ModelStatusError(status_code=429) | TimeoutError():
-            return "extractor_unavailable", True
-        case ModelStatusError():
-            return f"extractor_http_{exc.status_code}", exc.status_code >= 500
-        case ValidationError() | ValueError():
-            return "invalid_extractor_output", False
-        case _:
-            return "extractor_error", False
-
-
 class MemoryExtractionService:
-    """构建原始输入、调用 Extractor，并应用严格校验后的候选。"""
+    """读取提取来源，并应用严格校验后的候选；调用 Extractor 在动作层（memory/jobs/actions.py）。"""
 
-    def __init__(self, db: AsyncSession, llm: ModelClient | None = None):
+    def __init__(self, db: Session):
         self.db = db
-        self.llm = llm
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
 
-    async def prepare(self, job_id: UUID, worker_id: str) -> PreparedMemoryExtraction:
-        """从原始消息和当前 Catalog 构建不含 ORM 对象的提取输入。"""
-        job = await self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
+    def load_source(self, job_id: UUID, worker_id: str) -> ExtractionSource:
+        """从原始消息和当前 Catalog 构建不含 ORM 对象的提取输入（模型端点由动作层补齐）。"""
+        job = self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
         if job is None:
             raise MemoryExtractionFailure("lease_lost", "Memory Job Lease无效", retryable=True)
         if job.job_type != "extract" or job.session_id is None or job.turn_id is None:
             raise MemoryExtractionFailure("invalid_job", "提取Job引用不完整", retryable=False)
 
-        session = await self.db.run_sync(
-            lambda sync_db: SessionRepository(sync_db).get(job.session_id)
-        )
-        turn = await self.db.run_sync(
-            lambda sync_db: SessionRepository(sync_db).get_turn(job.turn_id)
-        )
+        sessions = SessionService(self.db)
+        session = sessions.get(job.session_id)
+        turn = sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
         self._validate_job_scope(job.space_id, session, turn)
 
-        messages = await self.db.run_sync(
-            lambda sync_db: SessionRepository(sync_db).list_messages_for_extraction(
-                session.id,
-                through_message_id=turn.completed_message_id,
-                required_message_ids=(turn.started_message_id, turn.completed_message_id),
-                limit=settings.memory_extractor_max_messages,
-            )
+        messages = sessions.list_messages_for_extraction(
+            session.id,
+            through_message_id=turn.completed_message_id,
+            required_message_ids=(turn.started_message_id, turn.completed_message_id),
+            limit=settings.memory_extractor_max_messages,
         )
         required_ids = {turn.started_message_id, turn.completed_message_id}
         if not required_ids.issubset({message.id for message in messages}):
@@ -279,7 +290,7 @@ class MemoryExtractionService:
 
         projected = tuple(self._project_message(message) for message in messages)
         projected = self._limit_message_chars(projected, required_ids)
-        catalog = await self.memory_repo.get_catalog_snapshot(
+        catalog = self.memory_repo.get_catalog_snapshot(
             turn.workspace_id,
             turn.user_id,
             limit=MEMORY_CATALOG_MAX_ITEMS + 1,
@@ -289,130 +300,44 @@ class MemoryExtractionService:
         if len(catalog.entries) > MEMORY_CATALOG_MAX_ITEMS:
             raise MemoryExtractionFailure("catalog_full", "Memory Catalog已满", retryable=False)
 
-        # 优先沿用 Job 冻结的模型;新入队 Job 按 memory_extractor 场景解析。
-        # 配置缺失属不可重试失败,转成 Job 语义错误而非让中文 AgentException 裸抛。
-        # 局部导入：模型解析器属适配层，阶段 7 由组装根注入。
-        from harness.adapters.models.resolver import DatabaseModelResolver
-
-        client = self.llm
-        if client is None:
-            try:
-                resolved = await DatabaseModelResolver(self.db).for_frozen_job(
-                    turn.workspace_id,
-                    turn.user_id,
-                    "memory_extractor",
-                    model=job.model,
-                    provider_id=(job.payload or {}).get("model_provider_id"),
-                )
-            except AgentException as exc:
-                raise MemoryExtractionFailure(
-                    "model_missing",
-                    exc.message,
-                    retryable=False,
-                ) from exc
-            client = resolved.client
-        model = job.model or getattr(client, "model", None)
-        if not model:
-            try:
-                model = resolve_scenario_model("memory_extractor")
-            except AgentException as exc:
-                raise MemoryExtractionFailure(
-                    "model_missing",
-                    exc.message,
-                    retryable=False,
-                ) from exc
-        mode = (job.payload or {}).get("mode", "active")
-        if mode not in {"active", "shadow"}:
-            raise MemoryExtractionFailure(
-                "invalid_mode",
-                "提取Job执行模式无效",
-                retryable=False,
-            )
-        return PreparedMemoryExtraction(
+        return ExtractionSource(
             job_id=job.id,
             space_id=job.space_id,
             session_id=session.id,
             turn_id=turn.id,
             user_id=turn.user_id,
             workspace_id=turn.workspace_id,
-            model=model,
+            job_model=job.model,
+            provider_id=(job.payload or {}).get("model_provider_id"),
             prompt_version=job.prompt_version or settings.memory_extractor_prompt_version,
-            mode=mode,
+            mode=(job.payload or {}).get("mode", "active"),
             catalog_version=catalog.catalog_version,
             catalog_entries=catalog.entries,
             messages=projected,
-            client=client,
         )
 
-    async def extract(self, prepared: PreparedMemoryExtraction) -> MemoryExtractionResult:
-        """在数据库事务外调用结构化输出模型。"""
-        return await self.extract_with_llm(prepared, self.llm)
-
-    @classmethod
-    async def extract_with_llm(
-        cls,
-        prepared: PreparedMemoryExtraction,
-        llm: ModelClient | None = None,
-    ) -> MemoryExtractionResult:
-        """不持有数据库 Session，调用模型并执行严格二次校验。"""
-        client = llm or prepared.client or create_model_client(scenario="memory_extractor")
-        payload = {
-            "messages": [message.to_dict() for message in prepared.messages],
-            "memory_catalog": [
-                {
-                    "memory_key": entry.memory_key,
-                    "type": entry.memory_type,
-                    "name": entry.name,
-                    "description": entry.description,
-                }
-                for entry in prepared.catalog_entries
-            ],
-        }
-        try:
-            # 模型名用入队时冻结的取值;思考强度沿用端点默认(工作区端点即 fast)。
-            return await client.complete_structured(
-                Context(
-                    instruction=cls._system_prompt(prepared.prompt_version),
-                    messages=(UserMessage(text=json.dumps(payload, ensure_ascii=False)),),
-                    output_type=MemoryExtractionResult,
-                ),
-                ModelSettings(
-                    model_id=prepared.model,
-                    max_tokens=settings.llm_memory_extractor_max_tokens,
-                    timeout=settings.memory_extractor_timeout_seconds,
-                ),
-            )
-        except Exception as exc:
-            code, retryable = _classify_extractor_error(exc)
-            raise MemoryExtractionFailure(code, error_type_name(exc), retryable=retryable) from exc
-
-    async def apply(
+    def apply(
         self,
         job_id: UUID,
         worker_id: str,
         result: MemoryExtractionResult,
     ) -> MemoryApplyResult:
         """重新校验 Lease 和来源后，在一个短事务内幂等应用整批候选。"""
-        job = await self.job_repo.require_owned_lease(job_id, worker_id)
+        job = self.job_repo.require_owned_lease(job_id, worker_id)
         if job.job_type != "extract" or job.session_id is None or job.turn_id is None:
             raise MemoryExtractionFailure("invalid_job", "提取Job引用不完整", retryable=False)
 
-        session = await self.db.run_sync(
-            lambda sync_db: SessionRepository(sync_db).get(job.session_id)
-        )
-        turn = await self.db.run_sync(
-            lambda sync_db: SessionRepository(sync_db).get_turn(job.turn_id)
-        )
+        sessions = SessionService(self.db)
+        session = sessions.get(job.session_id)
+        turn = sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
         self._validate_job_scope(job.space_id, session, turn)
-        messages = await self.db.run_sync(
-            lambda sync_db: SessionRepository(sync_db).list_messages_for_extraction(
-                session.id,
-                through_message_id=turn.completed_message_id,
-                required_message_ids=(turn.started_message_id, turn.completed_message_id),
-                limit=settings.memory_extractor_max_messages,
-            )
+        messages = sessions.list_messages_for_extraction(
+            session.id,
+            through_message_id=turn.completed_message_id,
+            required_message_ids=(turn.started_message_id, turn.completed_message_id),
+            limit=settings.memory_extractor_max_messages,
         )
         required_ids = {turn.started_message_id, turn.completed_message_id}
         raw_messages_by_id = {message.id: message for message in messages}
@@ -453,7 +378,7 @@ class MemoryExtractionService:
             accepted.append(candidate)
 
         # 锁顺序固定为 Space→Item，与用户 CRUD 一致，避免交叉死锁。
-        space = await self.memory_repo.get_space(
+        space = self.memory_repo.get_space(
             turn.workspace_id,
             turn.user_id,
             for_update=True,
@@ -461,7 +386,7 @@ class MemoryExtractionService:
         if space is None or space.id != job.space_id:
             raise MemoryExtractionFailure("space_scope_invalid", "Job目标空间无效", retryable=False)
 
-        active_count = await self.memory_repo.count_active_items(
+        active_count = self.memory_repo.count_active_items(
             turn.workspace_id,
             turn.user_id,
             space.id,
@@ -473,7 +398,7 @@ class MemoryExtractionService:
         catalog_changed = False
 
         for candidate in accepted:
-            item = await self.memory_repo.get_active_item_by_key(
+            item = self.memory_repo.get_active_item_by_key(
                 turn.workspace_id,
                 turn.user_id,
                 candidate.memory_key,
@@ -491,7 +416,7 @@ class MemoryExtractionService:
                         {"memory_key": candidate.memory_key, "reason": "catalog_full"}
                     )
                     continue
-                item = await self.memory_repo.create_item(
+                item = self.memory_repo.create_item(
                     turn.workspace_id,
                     turn.user_id,
                     space=space,
@@ -502,7 +427,7 @@ class MemoryExtractionService:
                     body=candidate.body,
                     source_kind="extracted",
                 )
-                revision = await self.memory_repo.create_revision(
+                revision = self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -519,7 +444,7 @@ class MemoryExtractionService:
                 # 必须先把旧项暂置 archived 释放唯一键，再创建新项并回填 superseded
                 # 指向；三步同处一个短事务且沿用 Space→Item 锁顺序，外部不可见中间态。
                 old_item = item
-                await self.memory_repo.update_item_state(
+                self.memory_repo.update_item_state(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -527,7 +452,7 @@ class MemoryExtractionService:
                     status="archived",
                     superseded_by_id=None,
                 )
-                item = await self.memory_repo.create_item(
+                item = self.memory_repo.create_item(
                     turn.workspace_id,
                     turn.user_id,
                     space=space,
@@ -538,7 +463,7 @@ class MemoryExtractionService:
                     body=candidate.body,
                     source_kind="extracted",
                 )
-                revision = await self.memory_repo.create_revision(
+                revision = self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -547,7 +472,7 @@ class MemoryExtractionService:
                     actor_id=worker_id,
                     run_id=job.id,
                 )
-                await self.memory_repo.update_item_state(
+                self.memory_repo.update_item_state(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -556,7 +481,7 @@ class MemoryExtractionService:
                     superseded_by_id=item.id,
                 )
                 # 与 Dream 状态迁移一致，为旧项追加审计 Revision 记录推翻动作。
-                await self.memory_repo.create_revision(
+                self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -569,7 +494,7 @@ class MemoryExtractionService:
                 superseded_ids.append(old_item.id)
                 catalog_changed = True
             elif action == "update":
-                item = await self.memory_repo.update_item(
+                item = self.memory_repo.update_item(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -579,7 +504,7 @@ class MemoryExtractionService:
                     description=candidate.description,
                     body=candidate.body,
                 )
-                revision = await self.memory_repo.create_revision(
+                revision = self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -591,7 +516,7 @@ class MemoryExtractionService:
                 updated_ids.append(item.id)
                 catalog_changed = True
             else:
-                revision = await self.memory_repo.get_current_revision(
+                revision = self.memory_repo.get_current_revision(
                     turn.workspace_id,
                     turn.user_id,
                     item,
@@ -607,7 +532,7 @@ class MemoryExtractionService:
             # 每条来源消息记一条来源证据；重复投递时幂等跳过，摘录含敏感信息时不保存。
             for source_message_id in candidate.source_message_ids:
                 source_message = messages_by_id[source_message_id]
-                await self.memory_repo.create_source_if_absent(
+                self.memory_repo.create_source_if_absent(
                     turn.workspace_id,
                     turn.user_id,
                     space=space,
@@ -621,7 +546,7 @@ class MemoryExtractionService:
                 )
 
         if catalog_changed:
-            catalog_version = await self.memory_repo.increment_catalog_version(
+            catalog_version = self.memory_repo.increment_catalog_version(
                 turn.workspace_id,
                 turn.user_id,
                 space,
@@ -811,15 +736,3 @@ class MemoryExtractionService:
     @staticmethod
     def _normalize_comparable(value: str) -> str:
         return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
-
-    @staticmethod
-    def _system_prompt(prompt_version: str) -> str:
-        return f"""你是长期 Memory 提取器，提示词版本 {prompt_version}。
-只提取跨轮次仍有价值、用户明确要求记住或稳定可复用的信息。
-四种类型固定为 user、feedback、project、reference。memory_key 必须稳定、简短，
-仅由小写字母、数字、连字符或下划线组成。对照现有 Catalog：相同主题必须复用
-既有 memory_key；无新信息时不要输出候选。当新事实明确推翻 Catalog 中同
-memory_key 的旧事实时，将 supersedes_existing 设为 true；仅是补充细节或
-无法确定是否矛盾时保持 false。不要保存密码、Token、API Key、私钥、
-Cookie、身份凭据、工具大输出、临时任务状态或召回到本轮的历史 Memory。
-source_message_ids 只能引用输入中真实支持该事实的消息 ID。不确定时返回空 memories。"""

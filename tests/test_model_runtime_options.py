@@ -381,7 +381,7 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
 
 async def test_turbo_completes_without_enqueuing_memory(monkeypatch):
     monkeypatch.setattr("core.config.settings.memory_extraction_enabled", True)
-    enqueue = AsyncMock()
+    enqueue = Mock()
     monkeypatch.setattr("memory.jobs.service.MemoryJobService.enqueue_extract", enqueue)
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.configuration = TurnConfiguration.for_lead(
@@ -394,7 +394,7 @@ async def test_turbo_completes_without_enqueuing_memory(monkeypatch):
         mark_turn_status=AsyncMock(), set_status=AsyncMock(),
     )
     assert await runtime._complete_turn(SimpleNamespace(id=1), SimpleNamespace(id=uuid4()), 99) is None
-    enqueue.assert_not_awaited()
+    enqueue.assert_not_called()
     runtime.db.begin_nested.assert_not_awaited()
     runtime.db.commit.assert_awaited_once()
 

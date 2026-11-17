@@ -23,7 +23,7 @@ from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.bootstrap import default_harness
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
 from memory.jobs.service import MemoryJobService
-from memory.recall.service import MemoryRecallService
+from memory.recall.actions import MemoryRecallRunner
 from runtime import agent as agent_module
 from runtime import lead_loop as lead_loop_module
 from runtime.agent import AgentRuntime
@@ -264,7 +264,7 @@ async def test_builtin_recall_maps_frozen_context(monkeypatch: pytest.MonkeyPatc
         calls.append((workspace_id, user_id, turn_id, kw))
         return _context("- [k](memory:1@1) - 目录", "<relevant_memories/>")
 
-    monkeypatch.setattr(MemoryRecallService, "get_or_create_context", _get_or_create)
+    monkeypatch.setattr(MemoryRecallRunner, "get_or_create_context", _get_or_create)
 
     recall = await BuiltinMemoryProvider(_Db()).recall(_TURN)  # type: ignore[arg-type]
 
@@ -278,7 +278,7 @@ async def test_builtin_recall_returns_none_when_not_frozen(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        MemoryRecallService, "get_or_create_context", AsyncMock(return_value=None)
+        MemoryRecallRunner, "get_or_create_context", AsyncMock(return_value=None)
     )
 
     assert await BuiltinMemoryProvider(_Db()).recall(_TURN) is None  # type: ignore[arg-type]
@@ -295,12 +295,12 @@ async def test_builtin_inherited_reads_frozen_context_only(
         return _context(memories="")
 
     create = AsyncMock()
-    monkeypatch.setattr(MemoryRecallService, "get_frozen_context", _get_frozen)
-    monkeypatch.setattr(MemoryRecallService, "get_or_create_context", create)
+    monkeypatch.setattr(MemoryRecallRunner, "get_frozen_context", _get_frozen)
+    monkeypatch.setattr(MemoryRecallRunner, "get_or_create_context", create)
     provider = BuiltinMemoryProvider(_Db())  # type: ignore[arg-type]
 
     recall = await provider.inherited(_TURN)
-    monkeypatch.setattr(MemoryRecallService, "get_frozen_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(MemoryRecallRunner, "get_frozen_context", AsyncMock(return_value=None))
     missing = await provider.inherited(_TURN)
 
     assert recall == MemoryRecall(instruction="目录", message_prefix="")
@@ -311,13 +311,13 @@ async def test_builtin_inherited_reads_frozen_context_only(
 
 async def test_builtin_turn_write_disabled_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_settings, "memory_extraction_enabled", False)
-    enqueue = AsyncMock()
+    enqueue = Mock()
     monkeypatch.setattr(MemoryJobService, "enqueue_extract", enqueue)
     db = _Db()
 
     assert await BuiltinMemoryProvider(db).on_turn_completed(_TURN) is None  # type: ignore[arg-type]
     assert db.ops == []
-    enqueue.assert_not_awaited()
+    enqueue.assert_not_called()
 
 
 async def test_builtin_turn_write_enqueues_inside_savepoint(
@@ -326,7 +326,7 @@ async def test_builtin_turn_write_enqueues_inside_savepoint(
     monkeypatch.setattr(app_settings, "memory_extraction_enabled", True)
     enqueued: list[tuple[int, UUID]] = []
 
-    async def _enqueue(self: Any, session_id: int, turn_id: UUID) -> Any:
+    def _enqueue(self: Any, session_id: int, turn_id: UUID, *, env_model: Any) -> Any:
         enqueued.append((session_id, turn_id))
         return SimpleNamespace(id=_JOB_ID, payload={"mode": "shadow"})
 
@@ -351,7 +351,7 @@ async def test_builtin_turn_write_failure_rolls_back_savepoint_only(
     monkeypatch.setattr(
         MemoryJobService,
         "enqueue_extract",
-        AsyncMock(side_effect=AgentException.message("只有归属一致且已完成的交互轮次才能创建提取Job")),
+        Mock(side_effect=AgentException.message("只有归属一致且已完成的交互轮次才能创建提取Job")),
     )
     db = _Db()
 

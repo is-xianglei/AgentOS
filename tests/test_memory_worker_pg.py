@@ -16,7 +16,7 @@ from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
-from memory.jobs.maintenance_lock import RedisRetentionCoordinator
+from memory.jobs.actions import RedisRetentionCoordinator
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryJobRecord, MemorySpaceRecord
 from user.models import UserRecord
@@ -129,9 +129,9 @@ async def test_release_returns_own_running_jobs_to_queue(pg_session: AsyncSessio
     finished = _job(space.id, status="succeeded", worker_id=None, lease_until=None)
     db.add_all([first_try, retried, expired_lease, other_worker, finished])
     await db.flush()
-    repo = MemoryJobRepository(db)
-
-    released = await repo.release_worker_leases("worker-a")
+    released = await db.run_sync(
+        lambda sync_db: MemoryJobRepository(sync_db).release_worker_leases("worker-a")
+    )
     # 批量 UPDATE 不同步会话里的对象，用 populate_existing 读回数据库里的真实值。
     reloaded = await db.scalars(
         select(MemoryJobRecord)
@@ -157,5 +157,9 @@ async def test_release_returns_own_running_jobs_to_queue(pg_session: AsyncSessio
     assert rows[finished.id].status == "succeeded"
 
     # 交还后立即可被其他 Worker 认领，available_at 用的是 DB 时钟。
-    claimed = await repo.claim_available(worker_id="worker-c", lease_seconds=60, limit=10)
+    claimed = await db.run_sync(
+        lambda sync_db: MemoryJobRepository(sync_db).claim_available(
+            worker_id="worker-c", lease_seconds=60, limit=10
+        )
+    )
     assert {job.id for job in claimed} == {first_try.id, retried.id, expired_lease.id}

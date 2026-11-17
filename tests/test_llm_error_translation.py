@@ -8,7 +8,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import anthropic
@@ -37,16 +37,15 @@ from harness.app.ports import (
     ModelStreamEvent,
     ResolvedModel,
 )
-from memory.jobs.dream import MemoryDreamFailure, MemoryDreamService, PreparedDream
-from memory.jobs.extraction import (
-    MemoryExtractionFailure,
-    MemoryExtractionService,
-    PreparedMemoryExtraction,
-)
+from memory.jobs.actions import dream_with_llm, extract_with_llm
+from memory.jobs.dream import MemoryDreamFailure, PreparedDream
+from memory.jobs.extraction import MemoryExtractionFailure, PreparedMemoryExtraction
+from memory.recall.actions import MemoryRecallRunner
 from memory.recall.service import MemoryRecallService
 from memory.repository import MemoryCatalogEntry
 from model_service import actions as model_actions
 from tests.fixtures.model_calls import stream_messages, structured, thinking_off, thinking_on
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -190,7 +189,7 @@ async def test_dream_classifies_sdk_errors_same_for_both_providers(
     client = _structured_client_raising(monkeypatch, provider, sdk_exc)
 
     with pytest.raises(MemoryDreamFailure) as caught:
-        await MemoryDreamService.complete_with_llm(_prepared_dream(client))
+        await dream_with_llm(_prepared_dream(client))
 
     assert (caught.value.code, caught.value.retryable) == (dream_code, retryable)
     # Job 记录的 last_error_message 取自 str(failure),须仍是原始 SDK 异常类名。
@@ -206,7 +205,7 @@ async def test_extraction_classifies_sdk_errors_same_for_both_providers(
     client = _structured_client_raising(monkeypatch, provider, sdk_exc)
 
     with pytest.raises(MemoryExtractionFailure) as caught:
-        await MemoryExtractionService.extract_with_llm(_prepared_extraction(client))
+        await extract_with_llm(_prepared_extraction(client))
 
     assert (caught.value.code, caught.value.retryable) == (extractor_code, retryable)
     assert str(caught.value) == type(sdk_exc).__name__
@@ -479,9 +478,9 @@ async def test_memory_jobs_classify_neutral_errors(
 ):
     llm = _RaisingLLM(make_exc())
     with pytest.raises(MemoryDreamFailure) as dream_failure:
-        await MemoryDreamService.complete_with_llm(_prepared_dream(None), llm)
+        await dream_with_llm(_prepared_dream(None), llm)
     with pytest.raises(MemoryExtractionFailure) as extraction_failure:
-        await MemoryExtractionService.extract_with_llm(_prepared_extraction(None), llm)
+        await extract_with_llm(_prepared_extraction(None), llm)
 
     dream, extraction = dream_failure.value, extraction_failure.value
     assert (dream.code, dream.retryable, str(dream)) == (dream_code, retryable, message)
@@ -608,13 +607,13 @@ async def test_recall_degraded_reason_unchanged_for_every_sdk_error(
 ):
     sdk_exc = make_exc()
     client = _structured_client_raising(monkeypatch, provider, sdk_exc)
-    monkeypatch.setattr(MemoryRecallService, "_fallback_select", AsyncMock(return_value=[]))
+    monkeypatch.setattr(MemoryRecallService, "fallback_select", Mock(return_value=[]))
     entry = MemoryCatalogEntry(
         id=1, version=1, memory_key="k", memory_type="user", name="n", description="d"
     )
 
-    selection = await MemoryRecallService(None, client)._select_memory_ids(
-        1, 1, (entry,), ["你好"]
+    selection = await MemoryRecallRunner(RunSyncSession(), client)._select_memory_ids(
+        1, 1, (entry,), ("你好",)
     )
 
     assert selection.degraded_reason == _legacy_degraded_reason(sdk_exc)
@@ -629,9 +628,9 @@ async def test_memory_job_classification_matches_legacy_for_every_sdk_error(
     client = _structured_client_raising(monkeypatch, provider, sdk_exc)
 
     with pytest.raises(MemoryDreamFailure) as dream_failure:
-        await MemoryDreamService.complete_with_llm(_prepared_dream(client))
+        await dream_with_llm(_prepared_dream(client))
     with pytest.raises(MemoryExtractionFailure) as extraction_failure:
-        await MemoryExtractionService.extract_with_llm(_prepared_extraction(client))
+        await extract_with_llm(_prepared_extraction(client))
 
     dream, extraction = dream_failure.value, extraction_failure.value
     message = type(sdk_exc).__name__

@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from memory.models import (
@@ -93,10 +93,10 @@ class MemoryPhysicalDeleteCounts:
 
 
 class MemoryRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def get_space(
+    def get_space(
         self,
         workspace_id: int,
         user_id: int,
@@ -111,9 +111,9 @@ class MemoryRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemorySpaceRecord)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_space_for_worker(
+    def get_space_for_worker(
         self,
         space_id: int,
         *,
@@ -126,9 +126,9 @@ class MemoryRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemorySpaceRecord)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_or_create_space_for_update(
+    def get_or_create_space_for_update(
         self,
         workspace_id: int,
         user_id: int,
@@ -152,13 +152,13 @@ class MemoryRepository:
                 index_where=text("is_deleted = false"),
             )
         )
-        await self.db.execute(stmt)
-        space = await self.get_space(workspace_id, user_id, for_update=True)
+        self.db.execute(stmt)
+        space = self.get_space(workspace_id, user_id, for_update=True)
         if space is None:
             raise RuntimeError("创建Memory空间后无法重新读取")
         return space
 
-    async def list_items(
+    def list_items(
         self,
         workspace_id: int,
         user_id: int,
@@ -181,7 +181,7 @@ class MemoryRepository:
             .join(MemorySpaceRecord, MemoryItemRecord.space_id == MemorySpaceRecord.id)
             .where(*conditions)
         )
-        total = int((await self.db.scalar(count_stmt)) or 0)
+        total = int(self.db.scalar(count_stmt) or 0)
         stmt = (
             select(MemoryItemRecord)
             .join(MemorySpaceRecord, MemoryItemRecord.space_id == MemorySpaceRecord.id)
@@ -190,9 +190,9 @@ class MemoryRepository:
             .limit(limit)
             .offset(offset)
         )
-        return list(await self.db.scalars(stmt)), total
+        return list(self.db.scalars(stmt)), total
 
-    async def search_items(
+    def search_items(
         self,
         workspace_id: int,
         user_id: int,
@@ -225,9 +225,9 @@ class MemoryRepository:
             .order_by(MemoryItemRecord.updated_at.desc(), MemoryItemRecord.id.desc())
             .limit(limit)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def get_item(
+    def get_item(
         self,
         workspace_id: int,
         user_id: int,
@@ -246,9 +246,9 @@ class MemoryRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemoryItemRecord)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_active_item_by_key(
+    def get_active_item_by_key(
         self,
         workspace_id: int,
         user_id: int,
@@ -268,9 +268,9 @@ class MemoryRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemoryItemRecord)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_current_revision(
+    def get_current_revision(
         self,
         workspace_id: int,
         user_id: int,
@@ -287,9 +287,9 @@ class MemoryRepository:
                 MemoryRevisionRecord.revision == item.version,
             )
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def count_active_items(
+    def count_active_items(
         self,
         workspace_id: int,
         user_id: int,
@@ -305,9 +305,9 @@ class MemoryRepository:
                 MemoryItemRecord.status == "active",
             )
         )
-        return int((await self.db.scalar(stmt)) or 0)
+        return int(self.db.scalar(stmt) or 0)
 
-    async def list_active_dream_entries(
+    def list_active_dream_entries(
         self,
         workspace_id: int,
         user_id: int,
@@ -348,7 +348,7 @@ class MemoryRepository:
             )
             .order_by(MemoryItemRecord.memory_key.asc(), MemoryItemRecord.id.asc())
         )
-        rows = (await self.db.execute(stmt)).all()
+        rows = self.db.execute(stmt).all()
         return [
             MemoryDreamEntry(
                 item_id=row[0],
@@ -366,7 +366,7 @@ class MemoryRepository:
             for row in rows
         ]
 
-    async def get_active_items_by_ids_for_update(
+    def get_active_items_by_ids_for_update(
         self,
         workspace_id: int,
         user_id: int,
@@ -391,9 +391,9 @@ class MemoryRepository:
             .order_by(MemoryItemRecord.id.asc())
             .with_for_update(of=MemoryItemRecord)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def get_revision_by_id_for_scope(
+    def get_revision_by_id_for_scope(
         self,
         workspace_id: int,
         user_id: int,
@@ -415,9 +415,9 @@ class MemoryRepository:
                 MemoryRevisionRecord.is_deleted.is_(False),
             )
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def create_item(
+    def create_item(
         self,
         workspace_id: int,
         user_id: int,
@@ -445,11 +445,11 @@ class MemoryRepository:
             use_count=0,
         )
         self.db.add(item)
-        await self.db.flush()
-        await self.db.refresh(item)
+        self.db.flush()
+        self.db.refresh(item)
         return item
 
-    async def update_item(
+    def update_item(
         self,
         workspace_id: int,
         user_id: int,
@@ -468,11 +468,11 @@ class MemoryRepository:
         item.description = description
         item.body = body
         item.version += 1
-        await self.db.flush()
-        await self.db.refresh(item)
+        self.db.flush()
+        self.db.refresh(item)
         return item
 
-    async def update_item_state(
+    def update_item_state(
         self,
         workspace_id: int,
         user_id: int,
@@ -505,17 +505,17 @@ class MemoryRepository:
                     MemoryItemRecord.is_deleted.is_(False),
                 )
             )
-            if (await self.db.scalar(replacement_stmt)) is None:
+            if self.db.scalar(replacement_stmt) is None:
                 raise RuntimeError("替代Memory不属于当前租户Space或不是active状态")
 
         item.status = status
         item.superseded_by_id = superseded_by_id
         item.version += 1
-        await self.db.flush()
-        await self.db.refresh(item)
+        self.db.flush()
+        self.db.refresh(item)
         return item
 
-    async def restore_item_from_revision(
+    def restore_item_from_revision(
         self,
         workspace_id: int,
         user_id: int,
@@ -525,7 +525,7 @@ class MemoryRepository:
     ) -> MemoryItemRecord:
         """按历史 Revision 恢复 Item 内容并以新版本重新激活。"""
         self._assert_item_scope(space, item, workspace_id, user_id)
-        scoped_revision = await self.get_revision_by_id_for_scope(
+        scoped_revision = self.get_revision_by_id_for_scope(
             workspace_id,
             user_id,
             space.id,
@@ -541,11 +541,11 @@ class MemoryRepository:
         item.status = "active"
         item.superseded_by_id = None
         item.version += 1
-        await self.db.flush()
-        await self.db.refresh(item)
+        self.db.flush()
+        self.db.refresh(item)
         return item
 
-    async def soft_delete_item(
+    def soft_delete_item(
         self,
         workspace_id: int,
         user_id: int,
@@ -558,9 +558,9 @@ class MemoryRepository:
         item.version += 1
         item.is_deleted = True
         item.deleted_at = datetime.now(UTC)
-        await self.db.flush()
+        self.db.flush()
 
-    async def create_revision(
+    def create_revision(
         self,
         workspace_id: int,
         user_id: int,
@@ -591,11 +591,11 @@ class MemoryRepository:
             run_id=run_id,
         )
         self.db.add(revision)
-        await self.db.flush()
-        await self.db.refresh(revision)
+        self.db.flush()
+        self.db.refresh(revision)
         return revision
 
-    async def create_source(
+    def create_source(
         self,
         workspace_id: int,
         user_id: int,
@@ -631,11 +631,11 @@ class MemoryRepository:
             source_excerpt=source_excerpt,
         )
         self.db.add(source)
-        await self.db.flush()
-        await self.db.refresh(source)
+        self.db.flush()
+        self.db.refresh(source)
         return source
 
-    async def create_source_if_absent(
+    def create_source_if_absent(
         self,
         workspace_id: int,
         user_id: int,
@@ -676,9 +676,9 @@ class MemoryRepository:
             )
             .returning(MemorySourceRecord)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_revisions(
+    def list_revisions(
         self,
         workspace_id: int,
         user_id: int,
@@ -695,9 +695,9 @@ class MemoryRepository:
             )
             .order_by(MemoryRevisionRecord.revision.desc())
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_sources(
+    def list_sources(
         self,
         workspace_id: int,
         user_id: int,
@@ -714,9 +714,9 @@ class MemoryRepository:
             )
             .order_by(MemorySourceRecord.id.desc())
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def get_export_bundle(
+    def get_export_bundle(
         self,
         workspace_id: int,
         user_id: int,
@@ -739,7 +739,7 @@ class MemoryRepository:
             .order_by(TurnMemoryContextRecord.created_at.asc(), TurnMemoryContextRecord.id.asc())
             .execution_options(include_deleted=True)
         )
-        contexts = tuple(await self.db.scalars(contexts_stmt))
+        contexts = tuple(self.db.scalars(contexts_stmt))
         if space is None:
             return MemoryExportBundle(None, (), (), (), (), contexts)
         self._assert_space_scope(space, workspace_id, user_id)
@@ -750,7 +750,7 @@ class MemoryRepository:
             .order_by(MemoryItemRecord.id.asc())
             .execution_options(include_deleted=True)
         )
-        items = tuple(await self.db.scalars(items_stmt))
+        items = tuple(self.db.scalars(items_stmt))
         item_ids = [item.id for item in items]
 
         revisions: tuple[MemoryRevisionRecord, ...] = ()
@@ -765,14 +765,14 @@ class MemoryRepository:
                 )
                 .execution_options(include_deleted=True)
             )
-            revisions = tuple(await self.db.scalars(revisions_stmt))
+            revisions = tuple(self.db.scalars(revisions_stmt))
             sources_stmt = (
                 select(MemorySourceRecord)
                 .where(MemorySourceRecord.memory_id.in_(item_ids))
                 .order_by(MemorySourceRecord.memory_id.asc(), MemorySourceRecord.id.asc())
                 .execution_options(include_deleted=True)
             )
-            sources = tuple(await self.db.scalars(sources_stmt))
+            sources = tuple(self.db.scalars(sources_stmt))
 
         jobs_stmt = (
             select(MemoryJobRecord)
@@ -780,7 +780,7 @@ class MemoryRepository:
             .order_by(MemoryJobRecord.created_at.asc(), MemoryJobRecord.id.asc())
             .execution_options(include_deleted=True)
         )
-        jobs = tuple(await self.db.scalars(jobs_stmt))
+        jobs = tuple(self.db.scalars(jobs_stmt))
         return MemoryExportBundle(
             space=space,
             items=items,
@@ -790,7 +790,7 @@ class MemoryRepository:
             contexts=contexts,
         )
 
-    async def get_catalog_version(
+    def get_catalog_version(
         self,
         workspace_id: int,
         user_id: int,
@@ -803,9 +803,9 @@ class MemoryRepository:
             MemorySpaceRecord.user_id == user_id,
             MemorySpaceRecord.is_deleted.is_(False),
         )
-        return await self.db.scalar(stmt)
+        return self.db.scalar(stmt)
 
-    async def purge_space(
+    def purge_space(
         self,
         workspace_id: int,
         user_id: int,
@@ -826,31 +826,31 @@ class MemoryRepository:
             .select_from(item_ids.subquery())
             .execution_options(include_deleted=True)
         )
-        item_count = int((await self.db.scalar(items_stmt)) or 0)
+        item_count = int(self.db.scalar(items_stmt) or 0)
         revisions_stmt = (
             select(func.count(MemoryRevisionRecord.id))
             .where(MemoryRevisionRecord.memory_id.in_(item_ids))
             .execution_options(include_deleted=True)
         )
-        revision_count = int((await self.db.scalar(revisions_stmt)) or 0)
+        revision_count = int(self.db.scalar(revisions_stmt) or 0)
         sources_stmt = (
             select(func.count(MemorySourceRecord.id))
             .where(MemorySourceRecord.memory_id.in_(item_ids))
             .execution_options(include_deleted=True)
         )
-        source_count = int((await self.db.scalar(sources_stmt)) or 0)
+        source_count = int(self.db.scalar(sources_stmt) or 0)
         jobs_stmt = (
             select(func.count(MemoryJobRecord.id))
             .where(MemoryJobRecord.space_id == space.id)
             .execution_options(include_deleted=True)
         )
-        job_count = int((await self.db.scalar(jobs_stmt)) or 0)
+        job_count = int(self.db.scalar(jobs_stmt) or 0)
         contexts_stmt = (
             select(func.count(TurnMemoryContextRecord.id))
             .where(TurnMemoryContextRecord.turn_id.in_(tenant_turn_ids))
             .execution_options(include_deleted=True)
         )
-        context_count = int((await self.db.scalar(contexts_stmt)) or 0)
+        context_count = int(self.db.scalar(contexts_stmt) or 0)
         counts = MemoryPhysicalDeleteCounts(
             spaces=1,
             items=item_count,
@@ -861,12 +861,12 @@ class MemoryRepository:
         )
 
         # 冻结上下文挂在 Turn 上，对 Space 的外键是 SET NULL，不会随 Space 级联删除。
-        await self.db.execute(
+        self.db.execute(
             delete(TurnMemoryContextRecord).where(
                 TurnMemoryContextRecord.turn_id.in_(tenant_turn_ids)
             )
         )
-        result = await self.db.execute(
+        result = self.db.execute(
             delete(MemorySpaceRecord).where(
                 MemorySpaceRecord.id == space.id,
                 MemorySpaceRecord.workspace_id == workspace_id,
@@ -876,10 +876,10 @@ class MemoryRepository:
         # 调用方已持有 Space 行锁，正常必删 1 行；否则按并发变更处理，整笔回滚。
         if result.rowcount != 1:
             raise RuntimeError("彻底删除Memory空间时检测到并发变更")
-        await self.db.flush()
+        self.db.flush()
         return counts
 
-    async def list_spaces_for_retention(
+    def list_spaces_for_retention(
         self,
         *,
         after_space_id: int,
@@ -899,9 +899,9 @@ class MemoryRepository:
             .order_by(MemorySpaceRecord.id.asc())
             .limit(limit)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def purge_archived_items_before(
+    def purge_archived_items_before(
         self,
         space_id: int,
         *,
@@ -925,7 +925,7 @@ class MemoryRepository:
             .with_for_update(of=MemoryItemRecord, skip_locked=True)
             .execution_options(include_deleted=True)
         )
-        item_ids = list(await self.db.scalars(ids_stmt))
+        item_ids = list(self.db.scalars(ids_stmt))
         if not item_ids:
             return MemoryPhysicalDeleteCounts()
 
@@ -935,22 +935,22 @@ class MemoryRepository:
             .where(MemoryRevisionRecord.memory_id.in_(item_ids))
             .execution_options(include_deleted=True)
         )
-        revision_count = int((await self.db.scalar(revisions_stmt)) or 0)
+        revision_count = int(self.db.scalar(revisions_stmt) or 0)
         sources_stmt = (
             select(func.count(MemorySourceRecord.id))
             .where(MemorySourceRecord.memory_id.in_(item_ids))
             .execution_options(include_deleted=True)
         )
-        source_count = int((await self.db.scalar(sources_stmt)) or 0)
-        await self.db.execute(delete(MemoryItemRecord).where(MemoryItemRecord.id.in_(item_ids)))
-        await self.db.flush()
+        source_count = int(self.db.scalar(sources_stmt) or 0)
+        self.db.execute(delete(MemoryItemRecord).where(MemoryItemRecord.id.in_(item_ids)))
+        self.db.flush()
         return MemoryPhysicalDeleteCounts(
             items=len(item_ids),
             revisions=revision_count,
             sources=source_count,
         )
 
-    async def purge_terminal_jobs_before(
+    def purge_terminal_jobs_before(
         self,
         space_id: int,
         *,
@@ -973,14 +973,14 @@ class MemoryRepository:
             .with_for_update(of=MemoryJobRecord, skip_locked=True)
             .execution_options(include_deleted=True)
         )
-        job_ids = list(await self.db.scalars(ids_stmt))
+        job_ids = list(self.db.scalars(ids_stmt))
         if not job_ids:
             return MemoryPhysicalDeleteCounts()
-        await self.db.execute(delete(MemoryJobRecord).where(MemoryJobRecord.id.in_(job_ids)))
-        await self.db.flush()
+        self.db.execute(delete(MemoryJobRecord).where(MemoryJobRecord.id.in_(job_ids)))
+        self.db.flush()
         return MemoryPhysicalDeleteCounts(jobs=len(job_ids))
 
-    async def increment_catalog_version(
+    def increment_catalog_version(
         self,
         workspace_id: int,
         user_id: int,
@@ -994,14 +994,14 @@ class MemoryRepository:
             .values(catalog_version=MemorySpaceRecord.catalog_version + 1)
             .returning(MemorySpaceRecord.catalog_version)
         )
-        new_version = await self.db.scalar(stmt)
+        new_version = self.db.scalar(stmt)
         if new_version is None:
             raise RuntimeError("递增Catalog版本时未找到目标Space")
         # 同步 ORM 对象，避免后续读到旧值
         space.catalog_version = new_version
         return new_version
 
-    async def touch_used_items(
+    def touch_used_items(
         self,
         workspace_id: int,
         user_id: int,
@@ -1031,9 +1031,9 @@ class MemoryRepository:
             )
             .execution_options(synchronize_session=False)
         )
-        await self.db.execute(stmt)
+        self.db.execute(stmt)
 
-    async def increment_sessions_since_dream(
+    def increment_sessions_since_dream(
         self,
         workspace_id: int,
         user_id: int,
@@ -1050,15 +1050,15 @@ class MemoryRepository:
             )
             .with_for_update(of=MemorySpaceRecord)
         )
-        space = (await self.db.scalars(stmt)).first()
+        space = self.db.scalars(stmt).first()
         if space is None:
             raise RuntimeError("Memory空间不属于当前用户或工作区")
         space.sessions_since_dream += 1
-        await self.db.flush()
-        await self.db.refresh(space)
+        self.db.flush()
+        self.db.refresh(space)
         return space.sessions_since_dream
 
-    async def finalize_dream(
+    def finalize_dream(
         self,
         workspace_id: int,
         user_id: int,
@@ -1083,7 +1083,7 @@ class MemoryRepository:
             .values(**values)
             .returning(MemorySpaceRecord.catalog_version)
         )
-        new_version = await self.db.scalar(stmt)
+        new_version = self.db.scalar(stmt)
         if new_version is None:
             raise RuntimeError("完成Dream时未找到目标Space")
         # 同步 ORM 对象，避免后续读到旧值
@@ -1092,7 +1092,7 @@ class MemoryRepository:
         space.catalog_version = new_version
         return new_version
 
-    async def mark_dream_scan(
+    def mark_dream_scan(
         self,
         workspace_id: int,
         user_id: int,
@@ -1103,9 +1103,9 @@ class MemoryRepository:
         """在持有 Space 行锁时记录一次通过基础门控的 Dream 扫描。"""
         self._assert_space_scope(space, workspace_id, user_id)
         space.last_scan_at = scanned_at
-        await self.db.flush()
+        self.db.flush()
 
-    async def get_catalog_snapshot(
+    def get_catalog_snapshot(
         self,
         workspace_id: int,
         user_id: int,
@@ -1139,7 +1139,7 @@ class MemoryRepository:
             .order_by(MemoryItemRecord.memory_key.asc(), MemoryItemRecord.id.asc())
             .limit(limit)
         )
-        rows = (await self.db.execute(stmt)).all()
+        rows = self.db.execute(stmt).all()
         # 没有行说明用户还没有 Space。
         if not rows:
             return MemoryCatalogSnapshot(space_id=None, catalog_version=0, entries=())

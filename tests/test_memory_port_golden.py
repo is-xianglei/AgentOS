@@ -44,8 +44,8 @@ from harness.app.subagent_catalog import get_subagent_spec
 from harness.domain.roles.subagent import AgentType
 from hooks import HookRegistry
 from interaction.service import InteractionService
+from memory.jobs.actions import MemoryJobRunner
 from memory.jobs.repository import MemoryJobRepository
-from memory.jobs.service import MemoryJobRunner
 from memory.recall.repository import MemoryRecallRepository
 from memory.repository import MemoryCatalogEntry, MemoryCatalogSnapshot, MemoryRepository
 from model_service.service import ModelService
@@ -417,14 +417,43 @@ class _FakeNested:
         self._world.record("savepoint.rollback")
 
 
+class _FakeSyncNested:
+    """同步数据层的 SAVEPOINT 替身：以上下文管理器收尾，记账口径与 _FakeNested 相同。"""
+
+    def __init__(self, world: _World) -> None:
+        self._world = world
+
+    def __enter__(self) -> _FakeSyncNested:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self._world.record("savepoint.rollback" if exc_type is not None else "savepoint.commit")
+        return False
+
+
+class _FakeSyncDb:
+    """交给已改同步的数据层的会话视图：事务动作的记账口径与 _FakeDb 相同。"""
+
+    def __init__(self, world: _World) -> None:
+        self._world = world
+
+    def flush(self) -> None:
+        self._world.record("db.flush")
+
+    def begin_nested(self) -> _FakeSyncNested:
+        self._world.record("db.begin_nested")
+        return _FakeSyncNested(self._world)
+
+
 class _FakeDb:
     """数据库会话替身：只记事务动作，读写都由打桩的仓储完成。
 
-    run_sync 是第 2 步过渡写法的替身：把自身交给已改同步的数据层，自身不记账（不是事务动作）。
+    run_sync 是第 2 步过渡写法的替身：把同步视图交给已改同步的数据层，自身不记账（不是事务动作）。
     """
 
     def __init__(self, world: _World) -> None:
         self._world = world
+        self._sync = _FakeSyncDb(world)
 
     async def commit(self) -> None:
         self._world.record("db.commit")
@@ -440,7 +469,7 @@ class _FakeDb:
         return _FakeNested(self._world)
 
     async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return fn(self, *args, **kwargs)
+        return fn(self._sync, *args, **kwargs)
 
 
 class _FakeBus:
@@ -546,7 +575,7 @@ class _Fakes:
 
     # ---- 记忆召回仓储 ----
 
-    async def get_context(
+    def get_context(
         self,
         workspace_id: int,
         user_id: int,
@@ -570,7 +599,7 @@ class _Fakes:
             return None
         return frozen
 
-    async def list_recent_user_texts(
+    def list_recent_user_texts(
         self,
         workspace_id: int,
         user_id: int,
@@ -589,7 +618,7 @@ class _Fakes:
         )
         return list(_RECENT_USER_TEXTS)
 
-    async def get_catalog_snapshot(
+    def get_catalog_snapshot(
         self, workspace_id: int, user_id: int, *, limit: int
     ) -> MemoryCatalogSnapshot:
         self.world.record(
@@ -599,7 +628,7 @@ class _Fakes:
             space_id=_SPACE_ID, catalog_version=_CATALOG_VERSION, entries=_CATALOG
         )
 
-    async def get_catalog_revisions(
+    def get_catalog_revisions(
         self, workspace_id: int, user_id: int, entries: list[MemoryCatalogEntry]
     ) -> list[SimpleNamespace]:
         self.world.record(
@@ -615,7 +644,7 @@ class _Fakes:
                 revisions.append(SimpleNamespace(**data))
         return revisions
 
-    async def list_surfaced_revision_ids(
+    def list_surfaced_revision_ids(
         self, workspace_id: int, user_id: int, session_id: int, *, exclude_turn_id: UUID
     ) -> list[int]:
         self.world.record(
@@ -627,7 +656,7 @@ class _Fakes:
         )
         return list(_SURFACED_REVISION_IDS)
 
-    async def get_revisions_by_ids(
+    def get_revisions_by_ids(
         self, workspace_id: int, user_id: int, revision_ids: list[int]
     ) -> list[SimpleNamespace]:
         self.world.record(
@@ -639,7 +668,7 @@ class _Fakes:
         by_id = {data["id"]: data for data in _REVISIONS.values()}
         return [SimpleNamespace(**by_id[i]) for i in revision_ids if i in by_id]
 
-    async def search_lexical_candidates(
+    def search_lexical_candidates(
         self,
         workspace_id: int,
         user_id: int,
@@ -665,7 +694,7 @@ class _Fakes:
             if i in by_id
         ]
 
-    async def freeze_context(
+    def freeze_context(
         self, workspace_id: int, user_id: int, turn_id: UUID, **values: Any
     ) -> SimpleNamespace:
         self.world.record(
@@ -686,7 +715,7 @@ class _Fakes:
         self.world.contexts[turn_id] = record
         return record
 
-    async def touch_used_items(self, workspace_id: int, user_id: int, item_ids: list[int]) -> None:
+    def touch_used_items(self, workspace_id: int, user_id: int, item_ids: list[int]) -> None:
         self.world.record(
             "memory.touch_used_items",
             workspace_id=workspace_id,
@@ -709,7 +738,7 @@ class _Fakes:
 
     # ---- 记忆任务 ----
 
-    async def get_or_create_space_for_update(
+    def get_or_create_space_for_update(
         self, workspace_id: int, user_id: int
     ) -> SimpleNamespace:
         self.world.record(
@@ -737,7 +766,7 @@ class _Fakes:
             return SimpleNamespace(provider_id="provider-extract", model_name="db-extractor")
         return None
 
-    async def enqueue_job(self, **kwargs: Any) -> SimpleNamespace:
+    def enqueue_job(self, **kwargs: Any) -> SimpleNamespace:
         self.world.record("jobs.enqueue_extract", **kwargs)
         return SimpleNamespace(id=_JOB_ID, payload=dict(kwargs["payload"]))
 

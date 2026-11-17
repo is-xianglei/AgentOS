@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from memory.models import MemoryJobRecord, MemorySpaceRecord
 
@@ -14,10 +14,10 @@ from memory.models import MemoryJobRecord, MemorySpaceRecord
 class MemoryJobRepository:
     """持久 Memory Job 的入队、认领和状态迁移。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def enqueue_extract(
+    def enqueue_extract(
         self,
         *,
         space_id: int,
@@ -60,19 +60,19 @@ class MemoryJobRepository:
             )
             .returning(MemoryJobRecord)
         )
-        job = (await self.db.scalars(stmt)).first()
+        job = self.db.scalars(stmt).first()
         if job is not None:
             return job
 
         existing_stmt = select(MemoryJobRecord).where(
             MemoryJobRecord.idempotency_key == idempotency_key,
         )
-        existing = (await self.db.scalars(existing_stmt)).first()
+        existing = self.db.scalars(existing_stmt).first()
         if existing is None:
             raise RuntimeError("幂等创建Memory Job后无法重新读取")
         return existing
 
-    async def enqueue_dream(
+    def enqueue_dream(
         self,
         *,
         space_id: int,
@@ -109,19 +109,19 @@ class MemoryJobRepository:
             )
             .returning(MemoryJobRecord)
         )
-        job = (await self.db.scalars(stmt)).first()
+        job = self.db.scalars(stmt).first()
         if job is not None:
             return job
 
         existing_stmt = select(MemoryJobRecord).where(
             MemoryJobRecord.idempotency_key == idempotency_key,
         )
-        existing = (await self.db.scalars(existing_stmt)).first()
+        existing = self.db.scalars(existing_stmt).first()
         if existing is None:
             raise RuntimeError("幂等创建Dream Job后无法重新读取")
         return existing
 
-    async def has_live_dream(self, space_id: int) -> bool:
+    def has_live_dream(self, space_id: int) -> bool:
         """判断 Space 是否已有仍可执行或正在执行的 Dream Job。"""
         stmt = (
             select(MemoryJobRecord.id)
@@ -134,9 +134,9 @@ class MemoryJobRepository:
             )
             .limit(1)
         )
-        return (await self.db.scalar(stmt)) is not None
+        return self.db.scalar(stmt) is not None
 
-    async def has_succeeded_extract_for_session_since(
+    def has_succeeded_extract_for_session_since(
         self,
         space_id: int,
         session_id: int,
@@ -156,9 +156,9 @@ class MemoryJobRepository:
             )
             .limit(1)
         )
-        return (await self.db.scalar(stmt)) is not None
+        return self.db.scalar(stmt) is not None
 
-    async def update_dream_snapshot(
+    def update_dream_snapshot(
         self,
         job: MemoryJobRecord,
         *,
@@ -170,22 +170,22 @@ class MemoryJobRepository:
             raise RuntimeError("只有Dream Job可以保存Dream快照")
         job.base_catalog_version = base_catalog_version
         job.payload = {**(job.payload or {}), "revision_ids": list(revision_ids)}
-        await self.db.flush()
-        await self.db.refresh(job)
+        self.db.flush()
+        self.db.refresh(job)
         return job
 
-    async def merge_payload(
+    def merge_payload(
         self,
         job: MemoryJobRecord,
         values: dict[str, Any],
     ) -> MemoryJobRecord:
         """合并只含引用和审计摘要的 Job Payload。"""
         job.payload = {**(job.payload or {}), **values}
-        await self.db.flush()
-        await self.db.refresh(job)
+        self.db.flush()
+        self.db.refresh(job)
         return job
 
-    async def get_by_id(
+    def get_by_id(
         self,
         job_id: UUID,
         *,
@@ -198,9 +198,9 @@ class MemoryJobRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemoryJobRecord)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_by_id_for_scope(
+    def get_by_id_for_scope(
         self,
         workspace_id: int,
         user_id: int,
@@ -222,9 +222,9 @@ class MemoryJobRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemoryJobRecord)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def claim_available(
+    def claim_available(
         self,
         *,
         worker_id: str,
@@ -269,7 +269,7 @@ class MemoryJobRepository:
 
         # 租约已过期且尝试次数已用完的 running Job 不会再被认领，先转为 dead，
         # 否则它会永远停在 running。
-        await self.db.execute(
+        self.db.execute(
             update(MemoryJobRecord)
             .where(
                 MemoryJobRecord.status == "running",
@@ -317,7 +317,7 @@ class MemoryJobRepository:
             .limit(limit)
             .with_for_update(of=MemoryJobRecord, skip_locked=True)
         )
-        jobs = list(await self.db.scalars(stmt))
+        jobs = list(self.db.scalars(stmt))
         lease_until = claimed_at + timedelta(seconds=lease_seconds)
         for job in jobs:
             job.status = "running"
@@ -330,20 +330,20 @@ class MemoryJobRepository:
             job.last_error_code = None
             job.last_error_message = None
 
-        await self.db.flush()
+        self.db.flush()
         # DB 时钟表达式在 flush 后过期，refresh 读回真实时间戳供进程内后续判断。
         for job in jobs:
-            await self.db.refresh(job)
+            self.db.refresh(job)
         return jobs
 
-    async def release_worker_leases(self, worker_id: str) -> int:
+    def release_worker_leases(self, worker_id: str) -> int:
         """把指定 Worker 认领中的 Job 交还队列，返回交还数量。
 
         只在该 Worker 的执行任务已经停止后调用（进程正常关闭）。这次尝试被打断不是 Job 本身的问题，
         所以退回认领时加的那次 attempts，状态回到 pending（从未失败过）或 retry，立即可被重新认领。
         租约是否已过期不影响交还：只要 worker_id 仍是自己，就没有别的 Worker 接手过。
         """
-        result = await self.db.execute(
+        result = self.db.execute(
             update(MemoryJobRecord)
             .where(
                 MemoryJobRecord.status == "running",
@@ -363,7 +363,7 @@ class MemoryJobRepository:
         )
         return result.rowcount or 0
 
-    async def get_owned_lease(
+    def get_owned_lease(
         self,
         job_id: UUID,
         worker_id: str,
@@ -381,20 +381,20 @@ class MemoryJobRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemoryJobRecord)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def require_owned_lease(
+    def require_owned_lease(
         self,
         job_id: UUID,
         worker_id: str,
     ) -> MemoryJobRecord:
         """锁定并校验 Lease；过期或易主时拒绝继续落库。"""
-        job = await self.get_owned_lease(job_id, worker_id, for_update=True)
+        job = self.get_owned_lease(job_id, worker_id, for_update=True)
         if job is None:
             raise RuntimeError("Memory Job Lease已过期或不属于当前Worker")
         return job
 
-    async def mark_succeeded(
+    def mark_succeeded(
         self,
         job: MemoryJobRecord,
         worker_id: str,
@@ -413,11 +413,11 @@ class MemoryJobRepository:
         job.last_error_message = None
         job.worker_id = None
         job.lease_until = None
-        await self.db.flush()
-        await self.db.refresh(job)
+        self.db.flush()
+        self.db.refresh(job)
         return job
 
-    async def mark_failed(
+    def mark_failed(
         self,
         job: MemoryJobRecord,
         worker_id: str,
@@ -447,8 +447,8 @@ class MemoryJobRepository:
         job.last_error_message = error_message
         job.worker_id = None
         job.lease_until = None
-        await self.db.flush()
-        await self.db.refresh(job)
+        self.db.flush()
+        self.db.refresh(job)
         return job
 
     @staticmethod

@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import func, literal, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from memory.models import (
     MemoryItemRecord,
@@ -23,10 +23,10 @@ class MemoryLexicalCandidate:
 
 
 class MemoryRecallRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def get_context(
+    def get_context(
         self,
         workspace_id: int,
         user_id: int,
@@ -52,9 +52,9 @@ class MemoryRecallRepository:
             )
             .where(*conditions)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_recent_user_texts(
+    def list_recent_user_texts(
         self,
         workspace_id: int,
         user_id: int,
@@ -86,10 +86,10 @@ class MemoryRecallRepository:
             .order_by(SessionMessage.id.desc())
             .limit(limit)
         )
-        values = list(await self.db.scalars(stmt))
+        values = list(self.db.scalars(stmt))
         return [value for value in reversed(values) if isinstance(value, str)]
 
-    async def get_catalog_revisions(
+    def get_catalog_revisions(
         self,
         workspace_id: int,
         user_id: int,
@@ -115,7 +115,7 @@ class MemoryRecallRepository:
             )
             .execution_options(include_deleted=True)
         )
-        records = list(await self.db.scalars(stmt))
+        records = list(self.db.scalars(stmt))
         # 按入参 entries 的顺序返回，查不到的条目直接跳过。
         by_pair = {(record.memory_id, record.revision): record for record in records}
         return [
@@ -124,7 +124,7 @@ class MemoryRecallRepository:
             if (entry.id, entry.version) in by_pair
         ]
 
-    async def list_surfaced_revision_ids(
+    def list_surfaced_revision_ids(
         self,
         workspace_id: int,
         user_id: int,
@@ -151,7 +151,7 @@ class MemoryRecallRepository:
         )
         # JSONB 内容不受列类型约束，只收正整数；type() 判断同时排除 bool。
         result: list[int] = []
-        for values in await self.db.scalars(stmt):
+        for values in self.db.scalars(stmt):
             if not isinstance(values, list):
                 continue
             for value in values:
@@ -159,7 +159,7 @@ class MemoryRecallRepository:
                     result.append(value)
         return result
 
-    async def get_revisions_by_ids(
+    def get_revisions_by_ids(
         self,
         workspace_id: int,
         user_id: int,
@@ -179,12 +179,12 @@ class MemoryRecallRepository:
             )
             .execution_options(include_deleted=True)
         )
-        records = list(await self.db.scalars(stmt))
+        records = list(self.db.scalars(stmt))
         # 按入参 revision_ids 的顺序返回，查不到的 ID 直接跳过。
         by_id = {record.id: record for record in records}
         return [by_id[revision_id] for revision_id in revision_ids if revision_id in by_id]
 
-    async def search_lexical_candidates(
+    def search_lexical_candidates(
         self,
         workspace_id: int,
         user_id: int,
@@ -224,7 +224,7 @@ class MemoryRecallRepository:
             .order_by(similarity.desc(), MemoryItemRecord.memory_key, MemoryItemRecord.id)
             .limit(limit)
         )
-        rows = (await self.db.execute(stmt)).all()
+        rows = self.db.execute(stmt).all()
         return [
             MemoryLexicalCandidate(
                 entry=MemoryCatalogEntry(
@@ -240,7 +240,7 @@ class MemoryRecallRepository:
             for row in rows
         ]
 
-    async def freeze_context(
+    def freeze_context(
         self,
         workspace_id: int,
         user_id: int,
@@ -266,12 +266,12 @@ class MemoryRecallRepository:
             )
             .with_for_update(of=SessionTurnRecord)
         )
-        turn = (await self.db.scalars(turn_stmt)).first()
+        turn = self.db.scalars(turn_stmt).first()
         if turn is None:
             raise RuntimeError("冻结Memory上下文时找不到可信交互轮次")
 
         # 持有 Turn 行锁后再查一次：并发冻结时后到者直接复用先写入的 Context。
-        existing = await self.get_context(workspace_id, user_id, turn_id)
+        existing = self.get_context(workspace_id, user_id, turn_id)
         if existing is not None:
             return existing
 
@@ -288,8 +288,8 @@ class MemoryRecallRepository:
         )
         self.db.add(context)
         # 第一次 flush 拿到 Context ID，再回填到 Turn 上。
-        await self.db.flush()
+        self.db.flush()
         turn.memory_context_id = context.id
-        await self.db.flush()
-        await self.db.refresh(context)
+        self.db.flush()
+        self.db.refresh(context)
         return context

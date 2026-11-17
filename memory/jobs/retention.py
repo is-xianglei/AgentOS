@@ -2,10 +2,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.config import settings
-from database.engine import AsyncSessionLocal
 from memory.repository import MemoryPhysicalDeleteCounts, MemoryRepository
 
 _ARCHIVED_ITEM_DAYS_KEY = "archived_item_retention_days"
@@ -25,10 +24,10 @@ class MemoryRetentionResult:
 class MemoryRetentionService:
     """按 Space 设置或全局默认值批量执行 Memory 保留策略。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.repo = MemoryRepository(db)
 
-    async def cleanup_batch(
+    def cleanup_batch(
         self,
         *,
         now: datetime | None = None,
@@ -54,7 +53,7 @@ class MemoryRetentionService:
         page_size = min(max(effective_batch_size, 100), 500)
 
         while remaining_items > 0 or remaining_jobs > 0:
-            spaces = await self.repo.list_spaces_for_retention(
+            spaces = self.repo.list_spaces_for_retention(
                 after_space_id=current_space_id,
                 limit=page_size,
                 space_id=space_id,
@@ -70,7 +69,7 @@ class MemoryRetentionService:
                         _ARCHIVED_ITEM_DAYS_KEY,
                         settings.memory_archived_item_retention_days,
                     )
-                    item_counts = await self.repo.purge_archived_items_before(
+                    item_counts = self.repo.purge_archived_items_before(
                         space.id,
                         cutoff=effective_now - timedelta(days=item_days),
                         limit=remaining_items,
@@ -83,7 +82,7 @@ class MemoryRetentionService:
                         _TERMINAL_JOB_DAYS_KEY,
                         settings.memory_terminal_job_retention_days,
                     )
-                    job_counts = await self.repo.purge_terminal_jobs_before(
+                    job_counts = self.repo.purge_terminal_jobs_before(
                         space.id,
                         cutoff=effective_now - timedelta(days=job_days),
                         limit=remaining_jobs,
@@ -126,26 +125,3 @@ class MemoryRetentionService:
         if not 0 <= value <= _MAX_RETENTION_DAYS:
             return default
         return value
-
-
-class MemoryRetentionRunner:
-    """为 Memory Worker 提供一次一事务的保留策略执行入口。
-
-    扫描游标由调用方保存：多个进程轮流执行清理，游标要跨进程共享（见 maintenance_lock.py）。
-    """
-
-    def __init__(self, *, session_factory: Any = AsyncSessionLocal) -> None:
-        self.session_factory = session_factory
-
-    async def run_once(self, *, after_space_id: int) -> MemoryRetentionResult:
-        """从 after_space_id 之后的 Space 清理一批并提交；返回值带下一批的起点。"""
-        async with self.session_factory() as db:
-            try:
-                result = await MemoryRetentionService(db).cleanup_batch(
-                    after_space_id=after_space_id,
-                )
-                await db.commit()
-                return result
-            except Exception:
-                await db.rollback()
-                raise

@@ -28,11 +28,13 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 from core.config import settings
 from core.errors import AgentException
 from core.events import BlockType
+from harness.adapters.models.factory import resolve_scenario_model
 from harness.app.ports import ModelEventKind, ModelSettings, ModelStreamEvent, ModelTurnResult
 from harness.domain.context import Context
 from harness.domain.messages import AssistantMessage
+from memory.jobs.actions import MemoryJobRunner
 from memory.jobs.dream import MemoryDreamService
-from memory.jobs.service import MemoryJobRunner, MemoryJobService
+from memory.jobs.service import MemoryJobService
 from memory.models import MemoryItemRecord, MemoryJobRecord
 from memory.repository import MemoryRepository
 from memory.service import MEMORY_CATALOG_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS, MemoryService
@@ -217,7 +219,11 @@ async def _extract_turn(shared: _Shared, ids, session_id: int, llm: _FakeLLM) ->
         )
         await service.mark_turn_status(turn, "completed", completed_message_id=reply.id)
         try:
-            job = await MemoryJobService(db).enqueue_extract(session.id, turn.id)
+            job = await db.run_sync(
+                lambda sync_db: MemoryJobService(sync_db).enqueue_extract(
+                    session.id, turn.id, env_model=resolve_scenario_model
+                )
+            )
         except AgentException as exc:
             raise _SetupError(f"提取 Job 入队失败: {exc.message}") from exc
         await db.commit()
@@ -267,10 +273,12 @@ async def _catalog_stats(shared: _Shared, ids) -> tuple[int, int]:
     """不经预算校验直接渲染 Catalog，返回 (active 条数, UTF-8 字节数)。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
-        snapshot = await MemoryRepository(db).get_catalog_snapshot(
-            workspace_id,
-            user_id,
-            limit=MEMORY_CATALOG_MAX_ITEMS + 1,
+        snapshot = await db.run_sync(
+            lambda sync_db: MemoryRepository(sync_db).get_catalog_snapshot(
+                workspace_id,
+                user_id,
+                limit=MEMORY_CATALOG_MAX_ITEMS + 1,
+            )
         )
         content = MemoryService._render_catalog(snapshot.entries)
         return len(snapshot.entries), len(content.encode("utf-8"))
@@ -338,7 +346,7 @@ async def _run_turn(
             runtime = make_agent_runtime(
                 db, user_id=user_id, workspace_id=workspace_id, llm=scenario.llm
             )
-            runtime.memory.recall_service.llm = scenario.llm
+            runtime.memory.recall_runner.llm = scenario.llm
             runtime.bind_execution(bus, owner)
             await runtime._produce(session_id, turn_id, "继续")
     failures = [
@@ -385,7 +393,9 @@ async def test_extraction_keeps_catalog_within_byte_budget(pg, monkeypatch) -> N
 
     user_id, workspace_id = ids
     async with shared.session() as db:
-        catalog = await MemoryService(db).get_rendered_catalog(workspace_id, user_id)
+        catalog = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).get_rendered_catalog(workspace_id, user_id)
+        )
     assert catalog.byte_count <= MEMORY_CATALOG_MAX_BYTES
 
 
@@ -433,7 +443,9 @@ async def _run_dream(shared: _Shared, ids, llm: _FakeLLM) -> MemoryJobRecord:
     """执行门控入队的唯一 Dream Job，返回其终态记录。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
-        space = await MemoryRepository(db).get_space(workspace_id, user_id)
+        space = await db.run_sync(
+            lambda sync_db: MemoryRepository(sync_db).get_space(workspace_id, user_id)
+        )
         jobs = (
             await db.scalars(
                 select(MemoryJobRecord).where(
@@ -494,7 +506,9 @@ async def test_dream_keeps_catalog_within_byte_budget(
 
     user_id, workspace_id = ids
     async with shared.session() as db:
-        catalog = await MemoryService(db).get_rendered_catalog(workspace_id, user_id)
+        catalog = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).get_rendered_catalog(workspace_id, user_id)
+        )
     assert catalog.byte_count <= MEMORY_CATALOG_MAX_BYTES
 
 
@@ -520,16 +534,21 @@ async def test_dream_rollback_restores_overflowed_catalog(pg, monkeypatch) -> No
         raise _SetupError(f"需要一次写穿上限的 Dream: status={job.status} bytes={after_bytes}")
 
     user_id, workspace_id = ids
+    after_catalog_version = job.payload["dream_audit"]["after_catalog_version"]
     async with shared.session() as db:
-        await MemoryDreamService(db).rollback_dream_for_api(
-            workspace_id,
-            user_id,
-            job.id,
-            expected_after_catalog_version=job.payload["dream_audit"]["after_catalog_version"],
+        await db.run_sync(
+            lambda sync_db: MemoryDreamService(sync_db).rollback_dream_for_api(
+                workspace_id,
+                user_id,
+                job.id,
+                expected_after_catalog_version=after_catalog_version,
+            )
         )
         await db.commit()
     async with shared.session() as db:
-        catalog = await MemoryService(db).get_rendered_catalog(workspace_id, user_id)
+        catalog = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).get_rendered_catalog(workspace_id, user_id)
+        )
     assert catalog.byte_count <= MEMORY_CATALOG_MAX_BYTES
     assert len(catalog.snapshot.entries) == 17
 
@@ -577,13 +596,15 @@ async def test_turbo_and_unsampled_turns_ignore_overflowed_catalog(
 async def _first_item(scenario: _Scenario) -> MemoryItemRecord:
     user_id, workspace_id = scenario.ids
     async with scenario.shared.session() as db:
-        page = await MemoryService(db).list_memories(
-            workspace_id,
-            user_id,
-            status="active",
-            memory_type=None,
-            limit=1,
-            offset=0,
+        page = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).list_memories(
+                workspace_id,
+                user_id,
+                status="active",
+                memory_type=None,
+                limit=1,
+                offset=0,
+            )
         )
         return page.items[0]
 
@@ -594,11 +615,13 @@ async def test_user_can_delete_memory_from_overflowed_catalog(over_limit) -> Non
     item = await _first_item(over_limit)
     user_id, workspace_id = over_limit.ids
     async with over_limit.shared.session() as db:
-        await MemoryService(db).delete_memory(
-            workspace_id,
-            user_id,
-            item.id,
-            expected_version=item.version,
+        await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).delete_memory(
+                workspace_id,
+                user_id,
+                item.id,
+                expected_version=item.version,
+            )
         )
         await db.commit()
     count, _ = await _catalog_stats(over_limit.shared, over_limit.ids)
@@ -612,12 +635,14 @@ async def test_user_can_shrink_memory_in_overflowed_catalog(over_limit) -> None:
     _, before_bytes = await _catalog_stats(over_limit.shared, over_limit.ids)
     user_id, workspace_id = over_limit.ids
     async with over_limit.shared.session() as db:
-        await MemoryService(db).update_memory(
-            workspace_id,
-            user_id,
-            item.id,
-            expected_version=item.version,
-            description="已精简的摘要",
+        await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).update_memory(
+                workspace_id,
+                user_id,
+                item.id,
+                expected_version=item.version,
+                description="已精简的摘要",
+            )
         )
         await db.commit()
     _, after_bytes = await _catalog_stats(over_limit.shared, over_limit.ids)
@@ -628,37 +653,54 @@ async def test_reads_export_and_purge_work_on_overflowed_catalog(over_limit) -> 
     """D：列表、搜索、详情、导出不读渲染后的 Catalog；彻底删除不重验 Catalog，可整体清空。"""
     user_id, workspace_id = over_limit.ids
     async with over_limit.shared.session() as db:
-        service = MemoryService(db)
-        page = await service.list_memories(
-            workspace_id,
-            user_id,
-            status="active",
-            memory_type=None,
-            limit=50,
-            offset=0,
+        page = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).list_memories(
+                workspace_id,
+                user_id,
+                status="active",
+                memory_type=None,
+                limit=50,
+                offset=0,
+            )
         )
         assert page.total == 20
-        found = await service.search_memories(
-            workspace_id,
-            user_id,
-            query="团队约定",
-            memory_type=None,
-            limit=50,
+        found = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).search_memories(
+                workspace_id,
+                user_id,
+                query="团队约定",
+                memory_type=None,
+                limit=50,
+            )
         )
         assert len(found) == 20
-        detail = await service.get_memory(workspace_id, user_id, page.items[0].id)
+        detail = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).get_memory(
+                workspace_id,
+                user_id,
+                page.items[0].id,
+            )
+        )
         assert detail.item.description == _LONG_DESC
-        exported = await service.export_memories(workspace_id, user_id)
+        exported = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).export_memories(workspace_id, user_id)
+        )
         assert len(exported.bundle.items) == 20
 
-        confirmation = await service.issue_purge_confirmation(workspace_id, user_id)
-        await service.purge_memories(
-            workspace_id,
-            user_id,
-            confirmation_token=confirmation.confirmation_token,
-            expected_catalog_version=confirmation.expected_catalog_version,
+        confirmation = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).issue_purge_confirmation(workspace_id, user_id)
+        )
+        await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).purge_memories(
+                workspace_id,
+                user_id,
+                confirmation_token=confirmation.confirmation_token,
+                expected_catalog_version=confirmation.expected_catalog_version,
+            )
         )
         await db.commit()
     async with over_limit.shared.session() as db:
-        catalog = await MemoryService(db).get_rendered_catalog(workspace_id, user_id)
+        catalog = await db.run_sync(
+            lambda sync_db: MemoryService(sync_db).get_rendered_catalog(workspace_id, user_id)
+        )
     assert catalog.snapshot.entries == ()

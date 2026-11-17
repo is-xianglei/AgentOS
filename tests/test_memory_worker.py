@@ -12,10 +12,9 @@ from dataclasses import dataclass, field
 import pytest
 
 from core.config import settings
-from memory.jobs import worker as worker_module
-from memory.jobs.maintenance_lock import LocalRetentionCoordinator
+from memory.jobs import actions as worker_module
+from memory.jobs.actions import LocalRetentionCoordinator, MemoryWorker
 from memory.jobs.retention import MemoryRetentionResult
-from memory.jobs.worker import MemoryWorker
 from memory.repository import MemoryPhysicalDeleteCounts
 
 pytestmark = pytest.mark.anyio
@@ -311,7 +310,7 @@ async def test_retention_disabled_never_touches_lock() -> None:
 
 async def test_local_coordinator_blocks_until_ttl_elapses(monkeypatch) -> None:
     clock = [100.0]
-    monkeypatch.setattr("memory.jobs.maintenance_lock.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("memory.jobs.actions.time.monotonic", lambda: clock[0])
     coordinator = LocalRetentionCoordinator()
 
     assert await coordinator.try_acquire(60) is True
@@ -354,7 +353,7 @@ async def test_module_start_stop_and_wake(monkeypatch, no_global_worker) -> None
 
 def test_build_coordinator_requires_redis_url(monkeypatch) -> None:
     from core.errors import AgentException
-    from memory.jobs.maintenance_lock import build_retention_coordinator
+    from memory.jobs.actions import build_retention_coordinator
 
     monkeypatch.setattr(settings, "disable_redis_events", False)
     monkeypatch.setattr(settings, "redis_url", "")

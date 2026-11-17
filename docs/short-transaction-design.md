@@ -150,6 +150,16 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   `runtime/execution.py` 的 `lease_store(db)` 改用它；用户取消的半截回答来自事件流，不能进数据层，取消拆成
   `lock_turn_for_cancel`（加锁校验）/ `finish_turn_cancel`（补写、清租约、改终态）两段，转发器在两段之间读取，
   仍在同一事务里持锁。轮次围栏 `fence_turn` 改调 `SessionRepository.lock_turn_lease`（原模块级函数并入仓储）。
+  批次 D：运行时持有的 InteractionService、PlanService、PermissionService 换成 interaction / plan / permission 的
+  `actions.py` 转发器（InteractionRecords、PlanRecords、PermissionRules，与 ToolCallRecords 同形，组装根的 permissions
+  字段改用 PermissionRules）。记忆召回拆成 MemoryRecallService 的 get_context / load_input / fallback_select / freeze
+  四个同步方法，`memory/recall/actions.py` 的 MemoryRecallRunner 在调用方事务里依次调用、选择器模型夹在中间；数据层的
+  SAVEPOINT 改用 `with db.begin_nested()`（R4 不许数据层调 `.commit()` / `.rollback()`）。Memory Job 的短事务边界
+  （MemoryJobRunner、MemoryRetentionRunner）、模型调用、读取段的端点解析（prepare_extraction / prepare_dream，解析器夹在
+  两段同步调用之间）以及 Memory Worker 与 Redis 周期锁（原 `worker.py`、`maintenance_lock.py`）并入
+  `memory/jobs/actions.py`，各段数据部分是 MemoryJobService 的同步方法；入队与 Dream 门控要的 .env 场景模型名由动作层传入
+  `resolve_scenario_model`（数据层不导入适配层，只在工作区没配模型服务时调用）。导出的独立 REPEATABLE READ 会话挪进
+  `memory/actions.py`。提取任务读会话改经 `SessionService` 的 get / get_turn / list_messages_for_extraction。
 
 ### 3.2 静态规则
 

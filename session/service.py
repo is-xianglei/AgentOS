@@ -656,6 +656,25 @@ class SessionService:
         self.get_required(session_id)
         return self.repo.list_messages(session_id)
 
+    def list_messages_for_extraction(
+        self,
+        session_id: int,
+        *,
+        through_message_id: int,
+        required_message_ids: tuple[int, int],
+        limit: int,
+    ) -> list[SessionMessage]:
+        """读取记忆提取窗口：水位之前最近的消息，固定保留本轮起止消息。
+
+        供 memory 域的提取任务跨域读取；会话与轮次的存在性和归属由调用方先行确认，这里不重复查询。
+        """
+        return self.repo.list_messages_for_extraction(
+            session_id,
+            through_message_id=through_message_id,
+            required_message_ids=required_message_ids,
+            limit=limit,
+        )
+
     def load_context(self, session_id: int) -> list[dict[str, Any]]:
         """按“有效快照 + 水位后消息”加载可恢复的会话上下文。"""
         self.get_required(session_id)

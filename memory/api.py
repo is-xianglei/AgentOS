@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from api.deps import DatabaseSession, get_current_active_user, get_current_workspace_id
 from core.responses import ApiResponse, ok
+from memory.actions import MemoryExportRunner
 from memory.jobs.dream import MemoryDreamService
 from memory.schemas import (
     MemoryCreateRequest,
@@ -36,7 +37,6 @@ from memory.schemas import (
 from memory.service import (
     MemoryDetail,
     MemoryExportResult,
-    MemoryExportRunner,
     MemoryService,
 )
 from user.models import UserRecord
@@ -139,14 +139,15 @@ async def list_memories(
     limit: PageLimit = 20,
     offset: PageOffset = 0,
 ):
-    service = MemoryService(db)
-    page = await service.list_memories(
-        workspace_id,
-        current_user.id,
-        status=status,
-        memory_type=memory_type,
-        limit=limit,
-        offset=offset,
+    page = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).list_memories(
+            workspace_id,
+            current_user.id,
+            status=status,
+            memory_type=memory_type,
+            limit=limit,
+            offset=offset,
+        )
     )
     response = MemoryListResponse(
         items=[MemoryItemSummaryResponse.model_validate(item) for item in page.items],
@@ -169,14 +170,16 @@ async def create_memory(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    detail = await MemoryService(db).create_memory(
-        workspace_id,
-        current_user.id,
-        memory_key=payload.memory_key,
-        memory_type=payload.memory_type,
-        name=payload.name,
-        description=payload.description,
-        body=payload.body,
+    detail = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).create_memory(
+            workspace_id,
+            current_user.id,
+            memory_key=payload.memory_key,
+            memory_type=payload.memory_type,
+            name=payload.name,
+            description=payload.description,
+            body=payload.body,
+        )
     )
     return ok(_to_detail_response(detail), request)
 
@@ -193,12 +196,14 @@ async def search_memories(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    items = await MemoryService(db).search_memories(
-        workspace_id,
-        current_user.id,
-        query=payload.query,
-        memory_type=payload.memory_type,
-        limit=payload.limit,
+    items = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).search_memories(
+            workspace_id,
+            current_user.id,
+            query=payload.query,
+            memory_type=payload.memory_type,
+            limit=payload.limit,
+        )
     )
     response = MemorySearchResponse(
         items=[MemoryItemSummaryResponse.model_validate(item) for item in items],
@@ -240,9 +245,11 @@ async def issue_purge_confirmation(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    confirmation = await MemoryService(db).issue_purge_confirmation(
-        workspace_id,
-        current_user.id,
+    confirmation = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).issue_purge_confirmation(
+            workspace_id,
+            current_user.id,
+        )
     )
     response = MemoryPurgeConfirmationResponse(
         confirmation_token=confirmation.confirmation_token,
@@ -264,11 +271,13 @@ async def purge_memories(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    counts = await MemoryService(db).purge_memories(
-        workspace_id,
-        current_user.id,
-        confirmation_token=payload.confirmation_token,
-        expected_catalog_version=payload.expected_catalog_version,
+    counts = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).purge_memories(
+            workspace_id,
+            current_user.id,
+            confirmation_token=payload.confirmation_token,
+            expected_catalog_version=payload.expected_catalog_version,
+        )
     )
     response = MemoryPurgeResponse(
         spaces_deleted=counts.spaces,
@@ -294,12 +303,14 @@ async def rollback_dream(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    result = await MemoryDreamService(db).rollback_dream_for_api(
-        workspace_id,
-        current_user.id,
-        dream_job_id,
-        expected_after_catalog_version=payload.expected_after_catalog_version,
-        actor_id=f"user:{current_user.id}",
+    result = await db.run_sync(
+        lambda sync_db: MemoryDreamService(sync_db).rollback_dream_for_api(
+            workspace_id,
+            current_user.id,
+            dream_job_id,
+            expected_after_catalog_version=payload.expected_after_catalog_version,
+            actor_id=f"user:{current_user.id}",
+        )
     )
     response = MemoryDreamRollbackResponse(
         dream_job_id=dream_job_id,
@@ -322,10 +333,8 @@ async def get_memory(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    detail = await MemoryService(db).get_memory(
-        workspace_id,
-        current_user.id,
-        memory_id,
+    detail = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).get_memory(workspace_id, current_user.id, memory_id)
     )
     return ok(_to_detail_response(detail), request)
 
@@ -343,15 +352,17 @@ async def update_memory(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    detail = await MemoryService(db).update_memory(
-        workspace_id,
-        current_user.id,
-        memory_id,
-        expected_version=payload.version,
-        memory_type=payload.memory_type,
-        name=payload.name,
-        description=payload.description,
-        body=payload.body,
+    detail = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).update_memory(
+            workspace_id,
+            current_user.id,
+            memory_id,
+            expected_version=payload.version,
+            memory_type=payload.memory_type,
+            name=payload.name,
+            description=payload.description,
+            body=payload.body,
+        )
     )
     return ok(_to_detail_response(detail), request)
 
@@ -369,11 +380,13 @@ async def delete_memory(
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
 ):
-    result = await MemoryService(db).delete_memory(
-        workspace_id,
-        current_user.id,
-        memory_id,
-        expected_version=payload.version,
+    result = await db.run_sync(
+        lambda sync_db: MemoryService(sync_db).delete_memory(
+            workspace_id,
+            current_user.id,
+            memory_id,
+            expected_version=payload.version,
+        )
     )
     response = MemoryDeleteResponse(
         id=result.memory_id,

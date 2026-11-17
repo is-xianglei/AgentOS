@@ -6,7 +6,7 @@ messages.create、chat.completions.create、chat.completions.parse 的全部 kwa
 字面量由阶段 2b 重构前的代码实际产出生成；此后只允许改动本文件「驱动」一节
 （如何解析客户端、如何组装调用参数），字面量一个都不许改；替身只在 docs/short-transaction-design.md
 §18 第 2 步按 §17 的原因替换（模型选择与会话读取改同步、经 run_sync 过渡调用，连通性测试挪到
-model_service/actions.py）。
+model_service/actions.py；记忆选择器、提取与 Dream 的模型调用挪到 memory 的 actions，仓储替身改同步、按类替换）。
 重构前就抛异常的组合，固化的是异常类型、文案与详情。
 """
 
@@ -40,10 +40,10 @@ from harness.app.tool_set import ToolSet
 from harness.domain.context import Context, PromptBlock, messages_from_rows
 from harness.domain.messages import AssistantMessage, ThinkingBlock, ToolCall, ToolResult
 from harness.domain.roles.subagent import AgentType, SubAgent
-from memory.jobs.dream import MemoryDreamService
-from memory.jobs.extraction import MemoryExtractionService
-from memory.recall.service import MemoryRecallService
-from memory.repository import MemoryCatalogEntry
+from memory.jobs.actions import dream_with_llm, extract_with_llm, prepare_dream, prepare_extraction
+from memory.jobs.repository import MemoryJobRepository
+from memory.recall.actions import MemoryRecallRunner
+from memory.repository import MemoryCatalogEntry, MemoryRepository
 from model_service.actions import ping
 from model_service.models import ModelProviderRecord
 from model_service.service import ModelService
@@ -795,8 +795,8 @@ def _selector_case(world: str):
         entry = MemoryCatalogEntry(
             id=1, version=1, memory_key="k", memory_type="user", name="偏好", description="简洁"
         )
-        selection = await MemoryRecallService(RunSyncSession())._select_memory_ids(
-            2, 3, (entry,), ["你好"]
+        selection = await MemoryRecallRunner(RunSyncSession())._select_memory_ids(
+            2, 3, (entry,), ("你好",)
         )
         return {"memory_ids": list(selection.memory_ids), "reason": selection.degraded_reason}
 
@@ -811,11 +811,8 @@ def _job(job_type: str, model: str | None, provider_id: str | None) -> SimpleNam
     )
 
 
-def _extraction_service(
-    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> MemoryExtractionService:
-    """prepare() 只读仓储，换成返回固定来源的替身；会话仓储已改同步，经 run_sync 调用，按类替换。"""
-    service = MemoryExtractionService(RunSyncSession())
+def _install_extraction_source(job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """读取提取来源只读仓储，换成返回固定来源的同步替身；数据层已改同步，经 run_sync 调用，按类替换。"""
     session = SimpleNamespace(id=1, user_id=3, workspace_id=2)
     turn = SimpleNamespace(
         id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, status="completed",
@@ -828,33 +825,28 @@ def _extraction_service(
             content=[{"kind": "text", "text": "好的"}],
         ),
     ]
-    service.job_repo = SimpleNamespace(get_owned_lease=AsyncMock(return_value=job))
+    monkeypatch.setattr(MemoryJobRepository, "get_owned_lease", Mock(return_value=job))
     monkeypatch.setattr(SessionRepository, "get", Mock(return_value=session))
     monkeypatch.setattr(SessionRepository, "get_turn", Mock(return_value=turn))
     monkeypatch.setattr(
         SessionRepository, "list_messages_for_extraction", Mock(return_value=messages)
     )
     snapshot = SimpleNamespace(space_id=5, catalog_version=3, entries=())
-    service.memory_repo = SimpleNamespace(get_catalog_snapshot=AsyncMock(return_value=snapshot))
-    return service
+    monkeypatch.setattr(MemoryRepository, "get_catalog_snapshot", Mock(return_value=snapshot))
 
 
-def _dream_service(job: SimpleNamespace) -> MemoryDreamService:
-    service = MemoryDreamService(RunSyncSession())
+def _install_dream_source(job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """读取 Dream 来源与冻结快照的仓储换成同步替身，按类替换。"""
     space = SimpleNamespace(id=5, workspace_id=2, user_id=3, catalog_version=4)
     entry = SimpleNamespace(
         item_id=1, revision_id=7, version=1, memory_key="tea", memory_type="user",
         name="喝茶", description="偏好", body="爱喝茶", source_kind="extract",
         last_used_at=None, use_count=0,
     )
-    service.job_repo = SimpleNamespace(
-        require_owned_lease=AsyncMock(return_value=job), update_dream_snapshot=AsyncMock()
-    )
-    service.memory_repo = SimpleNamespace(
-        get_space_for_worker=AsyncMock(return_value=space),
-        list_active_dream_entries=AsyncMock(return_value=[entry]),
-    )
-    return service
+    monkeypatch.setattr(MemoryJobRepository, "require_owned_lease", Mock(return_value=job))
+    monkeypatch.setattr(MemoryJobRepository, "update_dream_snapshot", Mock())
+    monkeypatch.setattr(MemoryRepository, "get_space_for_worker", Mock(return_value=space))
+    monkeypatch.setattr(MemoryRepository, "list_active_dream_entries", Mock(return_value=[entry]))
 
 
 _EXTRACTION_ANSWER = {
@@ -875,12 +867,14 @@ def _memory_job_case(world: str, job_type: str, model: str | None, provider_id: 
         job = _job(job_type, model, provider_id)
         if job_type == "extract":
             sdk.answers[:] = [_EXTRACTION_ANSWER]
-            prepared = await _extraction_service(job, monkeypatch).prepare(_JOB_ID, "worker")
-            await MemoryExtractionService.extract_with_llm(prepared)
+            _install_extraction_source(job, monkeypatch)
+            prepared = await prepare_extraction(RunSyncSession(), _JOB_ID, "worker")
+            await extract_with_llm(prepared)
         else:
             sdk.answers[:] = [{"operations": []}]
-            prepared = await _dream_service(job).prepare(_JOB_ID, "worker")
-            await MemoryDreamService.complete_with_llm(prepared)
+            _install_dream_source(job, monkeypatch)
+            prepared = await prepare_dream(RunSyncSession(), _JOB_ID, "worker")
+            await dream_with_llm(prepared)
         return {"prepared_model": prepared.model}
 
     return run

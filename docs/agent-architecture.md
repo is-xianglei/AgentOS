@@ -86,7 +86,7 @@ Agent 核心收进 `harness/` 包，内部按层分目录；其余业务域（se
 | models/ | AnthropicClient、OpenAIClient：构造参数只放端点配置（地址、密钥、重试、超时、思考协议、档位映射表），effort 按调用翻译成各家参数；factory 解析 .env；builder 按工作区模型配置建客户端；resolver 实现 ModelResolver |
 | stores/ | 不需要：SessionStore 的数据库实现是 session/actions.py 的 DatabaseSessionStore（转发给同步的 SessionService） |
 | tools/ | builtin/（全部内置工具，Bash 的 shell 校验也在这里）、builtin_provider.py |
-| memory/ | 已落地（阶段 4）。BuiltinMemoryProvider 包装 memory 域的召回和提取，提取开关、SAVEPOINT、就地执行开关和日志保留在这里；由组装根注入 AgentRuntime 与 SubAgentRunner（阶段 7 起构造参数必填，不再回落） |
+| memory/ | 已落地（阶段 4）。BuiltinMemoryProvider 包装 memory 域的召回和提取，提取开关、SAVEPOINT、就地执行开关和日志保留在这里；由组装根注入 AgentRuntime 与 SubAgentRunner（阶段 7 起构造参数必填，不再回落）。第 2 步 memory 数据层改同步后，它就是 MemoryProvider 端口到同步数据层的转发器：召回经 memory/recall/actions.py 的 MemoryRecallRunner（选择器模型夹在两段 run_sync 之间），入队在调用方会话的 SAVEPOINT 里 run_sync 调 MemoryJobService，事务与提交时点不变 |
 | reviewers/ | 已落地（阶段 3b）。`PolicyReviewer(rules)` 按序执行一组规则（每条规则本身也是 ToolCallReviewer），拒绝或挂起即终局，放行可改写入参交给下一条。`for_main_agent(permission_rules)`：BudgetRule → PlanModeToolsRule → ArgumentsRule → CapabilityRule → PlanModeAgentRule → InteractionToolRule → PermissionRule。`for_subagent(permission_rules)`：BudgetRule → NoApprovalChannelRule(CapabilityRule, PermissionRule)，后者把挂起合并为拒绝并换成子代理文案。AgentRuntime、SubAgentRunner 构造参数 `reviewer` 未注入时用对应组装入口。permission_rules 是 permission/actions.py 的 PermissionRules（组装根 permissions 字段），经 run_sync 转发给同步的 PermissionService（第 2 步过渡层） |
 
 HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：路由只把请求转成对 AgentService 的调用，
@@ -172,7 +172,7 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 - 阶段 5 起，L1 微压缩返回新列表而不是原地改写入参（主循环入参本就是副本，观测结果一致）；压缩日志的 logger 名从 runtime.compact 变为 harness.app.compaction，正文与 extra 不变。队友的系统提示不追加子代理规格的 critical_reminder，这是现状，已在黄金测试中固化。
 - 阶段 6b 起这些日志的 logger 名改变，正文与 extra 不变：「LLM调用开始/完成」「回合结束」→ runtime.lead_loop；工具权限策略相关 → runtime.tool_execution；人工交互挂起/取消 → runtime.interaction_flow。同时带 agent_id 和 workflow_id、会话不存在两种请求返回 500（AgentException 默认状态码），是现状，已在 HTTP 黄金测试中固化。
 - 静态类型缺口：pyright 不把 SQLAlchemy 的 `Mapped[T]` 视为只读属性，DatabaseSessionStore（返回 ORM 实体）无法被静态证明满足 StoredSession 等视图（原 SessionModelOptions 同样如此），由运行期签名比对测试兜底。SessionService 有一个名为 `list` 的方法，Python 3.14 惰性注解求值时会遮蔽类体里的 `list[...]`，对其部分方法调用 inspect.signature / get_type_hints 会抛 TypeError。
-- 已知依赖（有意保留）：memory/jobs/*、memory/recall/service.py、model_service/actions.py（第 2 步由 model_service/service.py 拆出的动作层）仍直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）。memory job 由 Memory Worker 运行（随 API 进程的 lifespan 启动，见 memory/jobs/worker.py），改成注入需要改 Worker 的装配与生命周期，收益不足以抵消风险；这些 feature 包属于外层业务域，不违反 runtime / app / domain 的分层检查。
+- 已知依赖（有意保留）：memory/jobs/actions.py、memory/recall/actions.py、model_service/actions.py（第 2 步由各自的 service.py 拆出的动作层）仍直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）；memory 的同步数据层不导入适配器，Job 入队与 Dream 门控需要的 .env 场景模型名由动作层传入 resolve_scenario_model。memory job 由 Memory Worker 运行（随 API 进程的 lifespan 启动，见 memory/jobs/actions.py），改成注入需要改 Worker 的装配与生命周期，收益不足以抵消风险；这些 feature 包属于外层业务域，不违反 runtime / app / domain 的分层检查。
 
 ## 8. 阶段
 
