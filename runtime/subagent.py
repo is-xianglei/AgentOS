@@ -54,7 +54,7 @@ from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
-from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
+from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, UserMessage
 from harness.domain.prompts.team import render_mail
 from harness.domain.review import SOURCE_BUDGET, ReviewRequest
 from harness.domain.roles.subagent import SubAgent, SubAgentSpec
@@ -150,8 +150,13 @@ class ActivationInbox:
         for mail in mails:
             if mail.sender == LEAD_NAME:
                 self.heard_from_lead = True
-            messages.append({"role": "user", "content": render_team_mail(mail)})
+            messages.append({"role": "user", "content": _user_content(render_team_mail(mail))})
         return len(mails)
+
+
+def _user_content(text: str) -> str:
+    """user 消息经领域消息进入历史：空字符换成替换字符，内存里的与落库的一致。"""
+    return UserMessage(text=text).to_content()
 
 
 def render_team_mail(mail: TeamMessageRecord) -> str:
@@ -872,7 +877,7 @@ class SubAgentRunner:
         policy = SubAgentLoopPolicy(
             self,
             run,
-            [{"role": "user", "content": prompt}],
+            [{"role": "user", "content": _user_content(prompt)}],
             role,
             denied_calls=denied_calls,
         )
@@ -1109,7 +1114,7 @@ class SubAgentRunner:
         prompt = member.prompt or ""
         if not prompt.strip():
             return []
-        return [{"role": "user", "content": prompt}]
+        return [{"role": "user", "content": _user_content(prompt)}]
 
     def _ensure_identity(self, messages: list[dict[str, Any]], teammate: Teammate) -> None:
         """在 messages 最前面注入 identity;若首条已是 identity 则跳过避免重复。"""
@@ -1118,7 +1123,7 @@ class SubAgentRunner:
             first_text = messages[0].get("content")
         if is_identity_block(first_text):
             return
-        messages.insert(0, {"role": "user", "content": teammate.identity_block()})
+        messages.insert(0, {"role": "user", "content": _user_content(teammate.identity_block())})
 
     async def _try_claim_tasks(
         self, session_id: int, name: str, messages: list[dict[str, Any]]
@@ -1140,6 +1145,8 @@ class SubAgentRunner:
                 messages.append(
                     {
                         "role": "user",
-                        "content": f"[认领任务 #{task.id}] {task.subject}\n{task.description or ''}",
+                        "content": _user_content(
+                            f"[认领任务 #{task.id}] {task.subject}\n{task.description or ''}"
+                        ),
                     }
                 )

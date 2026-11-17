@@ -9,6 +9,7 @@ from department.service import DepartmentService
 from group.service import GroupService
 from harness.app.session_port import MessageDraft, TurnExecutionState, TurnTermination
 from harness.app.uow_port import RunFence
+from harness.domain.messages import UserMessage
 from session.models import SessionMessage, SessionRecord, SessionSnapshot, SessionTurnRecord
 from session.repository import SessionRepository
 from workspace.service import WorkspaceService
@@ -453,7 +454,7 @@ class SessionService:
 
     def start_team_turn(self, session: SessionRecord, content: str) -> SessionTurnRecord:
         """写入团队消息摘要作为起始用户消息，建 origin=team 的轮次，会话改 running，自动回合计数加一。"""
-        message = self.add_message(session.id, "user", content)
+        message = self.add_message(session.id, "user", UserMessage(text=content).to_content())
         turn = self.repo.create_turn(
             session_id=session.id,
             user_id=session.user_id,
@@ -590,11 +591,14 @@ class SessionService:
         workspace_id: int,
         content: str,
     ) -> tuple[SessionTurnRecord, SessionMessage]:
-        """原样保存用户输入并创建 Turn，两阶段写入解决消息与 Turn 的双向引用。"""
+        """保存用户输入并创建 Turn，两阶段写入解决消息与 Turn 的双向引用。
+
+        用户输入经领域消息进入历史，空字符换成替换字符（JSONB 存不下，见 harness/domain/messages.py）。
+        """
         if session.user_id != user_id or session.workspace_id != workspace_id:
             raise AgentException.message("会话不属于当前用户或工作区")
 
-        message = self.add_message(session.id, "user", content)
+        message = self.add_message(session.id, "user", UserMessage(text=content).to_content())
         turn = self.repo.create_turn(
             session_id=session.id,
             user_id=user_id,

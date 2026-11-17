@@ -75,4 +75,5 @@ class Compactor:
 
     def summary_messages(self, summary: str) -> list[dict[str, Any]]:
         """摘要替换整段历史后的消息列表：一条带压缩标记的用户消息。"""
-        return [{"role": "user", "content": f"{COMPRESSED_PREFIX}{summary}"}]
+        content = UserMessage(text=f"{COMPRESSED_PREFIX}{summary}").to_content()
+        return [{"role": "user", "content": content}]

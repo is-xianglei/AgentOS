@@ -661,8 +661,9 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
 - 第 3 步起双写（读仍走 history，第 5 步切换）：`TeamService.finish_cycle` 写回 history 的同一事务里，由数据层解析同一份
   history 与追加表对齐——已落库的行是新历史的前缀则只追加其后的部分（记本次激活）；不是前缀（给缺身份块的旧历史补身份块）
   则软删旧行整段重写、激活 ID 留空。双写在 SAVEPOINT 里，新表收不下（JSONB 不收 `\u0000`，TEXT 里的 history 收得下）时
-  回到 SAVEPOINT 记告警、旧字段照常写回；provider、model、stream_offset 双写期不填（history 里没有）。第 5 步改为每步追加时
-  要先定 `\u0000` 的处理，session_messages 同样存不下它。
+  回到 SAVEPOINT 记告警、旧字段照常写回；provider、model、stream_offset 双写期不填（history 里没有）。`\u0000` 已定（第 5 步前）：
+  领域消息的值类型（`harness/domain/messages.py` 的 UserMessage、TextBlock、ThinkingBlock、ToolCall 入参、ToolResult）在构造时把
+  U+0000 换成 U+FFFD，入史的 user 文本一律经 UserMessage 构造；落库的与模型下一轮看到的是同一份，session_messages 同样适用。
 - 被续跑的激活从已落库的行接着跑；末尾已是不带工具调用的 assistant 文本且没有新收件时，直接以该文本收尾、不调模型
   （Anthropic 会把末尾的 assistant 消息当续写前缀）。
 

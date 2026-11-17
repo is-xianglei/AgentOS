@@ -306,3 +306,52 @@ def test_tool_missing_required_field_raises(content: dict[str, Any], missing: st
     assert excinfo.value.message == "tool 消息缺少必需字段"
     assert excinfo.value.details == {"field": missing}
     assert isinstance(excinfo.value.__cause__, KeyError)
+
+
+# ---------- 空字符：JSONB 存不下 \u0000，文本进入消息时换成 U+FFFD ----------
+
+_NUL = "\x00"
+_REPLACED = "�"
+
+
+def test_text_entering_messages_replaces_nul() -> None:
+    """工具结果、assistant 文本与思考、工具调用入参、user 文本在构造时就换掉空字符。"""
+    result = ToolResult(
+        tool_call_id="t1",
+        tool_name="Read",
+        arguments={"file_path": f"/srv/a{_NUL}b", "nested": [{f"k{_NUL}": _NUL}]},
+        content=f"bin{_NUL}ary",
+    )
+    message = AssistantMessage.from_turn(
+        f"答{_NUL}复",
+        [ToolCall(id="c1", tool_name="Write", arguments={"content": f"x{_NUL}y"})],
+        [ThinkingBlock(text=f"想{_NUL}想", signature="sig")],
+    )
+
+    assert result.content == f"bin{_REPLACED}ary"
+    assert result.arguments == {
+        "file_path": f"/srv/a{_REPLACED}b",
+        "nested": [{f"k{_REPLACED}": _REPLACED}],
+    }
+    assert message.text == f"答{_REPLACED}复"
+    assert message.thinking[0].text == f"想{_REPLACED}想"
+    assert message.thinking[0].signature == "sig"
+    assert message.tool_calls[0].arguments == {"content": f"x{_REPLACED}y"}
+    assert UserMessage(text=f"问{_NUL}").to_content() == f"问{_REPLACED}"
+
+
+def test_nul_free_content_round_trips_unchanged() -> None:
+    """落库内容在所有路径上都不含空字符；没有空字符的值原样保留（同一个对象），不复制。"""
+    arguments = {"file_path": "/srv/a.py", "lines": [1, 2]}
+    call = ToolCall(id="c1", tool_name="Read", arguments=arguments)
+    rows = [
+        ("user", f"问{_NUL}"),
+        ("assistant", [{"kind": "text", "text": f"a{_NUL}"}]),
+        ("tool", {"tool_use_id": "t1", "output": f"o{_NUL}", "input_args": {}}),
+    ]
+
+    assert call.arguments is arguments
+    for role, content in rows:
+        stored = message_from_row(role, content).to_content()
+        assert _NUL not in json.dumps(stored, ensure_ascii=False)
+        assert message_from_row(role, stored).to_content() == stored

@@ -4,6 +4,9 @@
 工具执行结果 ``ToolResult``，分别对应 session_messages 里 user / assistant / tool 三种
 content 形状（字符串、块数组、字典），经各类型的 ``to_content()`` 与 ``message_from_row()``
 往返。本模块只认中立形状，编成各家 provider 的 wire 形状是客户端出站翻译的私有职责。
+
+文本进入消息时把 U+0000 换成 U+FFFD（各值类型的 ``__post_init__``）：历史落在 JSONB 列里，PostgreSQL 的 JSONB
+存不下 ``\u0000``，工具读到二进制文件之类的输出会让整条写入失败。在构造入口替换，落库的与模型下一轮看到的是同一份。
 """
 
 from collections.abc import Sequence
@@ -18,6 +21,37 @@ from core.errors import AgentException
 _KIND_TEXT = "text"
 _KIND_TOOL_USE = "tool_use"
 _KIND_THINKING = "thinking"
+# JSONB 不收的空字符，与它的替换字符。
+_NUL = "\x00"
+_REPLACEMENT = "\ufffd"
+
+
+def _scrub_text(text: str) -> str:
+    """把空字符换成替换字符；没有空字符时原样返回同一个对象。"""
+    if _NUL in text:
+        return text.replace(_NUL, _REPLACEMENT)
+    return text
+
+
+def _has_nul(value: Any) -> bool:
+    if isinstance(value, str):
+        return _NUL in value
+    if isinstance(value, dict):
+        return any(_has_nul(key) or _has_nul(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(_has_nul(item) for item in value)
+    return False
+
+
+def _scrub_json(value: Any) -> Any:
+    """递归替换 JSON 值里字符串（含字典键）中的空字符；没有空字符时原样返回同一个对象。"""
+    if not _has_nul(value):
+        return value
+    if isinstance(value, str):
+        return _scrub_text(value)
+    if isinstance(value, dict):
+        return {_scrub_json(key): _scrub_json(item) for key, item in value.items()}
+    return [_scrub_json(item) for item in value]
 
 
 @dataclass(frozen=True)
@@ -35,6 +69,9 @@ class ThinkingBlock:
     text: str = ""
     signature: str | None = None
     redacted_data: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "text", _scrub_text(self.text))
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为落库/上下文的中立块。"""
@@ -61,6 +98,9 @@ class TextBlock:
 
     text: str
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "text", _scrub_text(self.text))
+
     def to_dict(self) -> dict[str, Any]:
         """序列化为落库/上下文的中立块。"""
         return {"kind": _KIND_TEXT, "text": self.text}
@@ -82,6 +122,10 @@ class ToolCall:
     id: str
     tool_name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # 入参随 assistant 消息落库，执行时用的也是这一份，工具拿到的与历史里的一致。
+        object.__setattr__(self, "arguments", _scrub_json(self.arguments))
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为落库/上下文的中立块。"""
@@ -125,6 +169,9 @@ class UserMessage:
     """用户消息。中立协议下只承载纯文本,工具结果走独立的 ToolResult。"""
 
     text: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "text", _scrub_text(self.text))
 
     def to_content(self) -> str:
         """序列化为落库/上下文的 content。"""
@@ -234,6 +281,10 @@ class ToolResult:
     arguments: dict[str, Any]
     content: str
     is_error: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "arguments", _scrub_json(self.arguments))
+        object.__setattr__(self, "content", _scrub_text(self.content))
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为落库的 content 字典。"""

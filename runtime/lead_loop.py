@@ -35,6 +35,7 @@ from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
+from harness.domain.messages import UserMessage
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.assistant import Assistant
 from model_service.policy import TURBO_MAX_ITERATIONS
@@ -138,7 +139,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         await deps.sessions.add_message(
             self._session_id,
             "user",
-            render_lead_inbox(mails),
+            UserMessage(text=render_lead_inbox(mails)).to_content(),
             turn_id=self._turn.id,
         )
         await deps.db.flush()
@@ -211,7 +212,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         await self._deps.sessions.add_message(
             self._session_id,
             "user",
-            continuation,
+            UserMessage(text=continuation).to_content(),
             turn_id=self._turn.id,
         )
         await self._deps.db.flush()
