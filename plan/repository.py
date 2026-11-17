@@ -2,16 +2,16 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import desc, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from plan.models import SessionPlanRecord
 
 
 class PlanRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def get_active(
+    def get_active(
         self,
         session_id: int,
         *,
@@ -25,9 +25,9 @@ class PlanRepository:
         )
         if for_update:
             stmt = stmt.with_for_update()
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_latest(self, session_id: int) -> SessionPlanRecord | None:
+    def get_latest(self, session_id: int) -> SessionPlanRecord | None:
         stmt = (
             select(SessionPlanRecord)
             .where(
@@ -37,9 +37,9 @@ class PlanRepository:
             .order_by(desc(SessionPlanRecord.created_at))
             .limit(1)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def create(
+    def create(
         self,
         session_id: int,
         turn_id: UUID,
@@ -52,22 +52,22 @@ class PlanRepository:
             status="active",
         )
         self.db.add(record)
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def update_content(
+    def update_content(
         self,
         record: SessionPlanRecord,
         content: str,
     ) -> SessionPlanRecord:
         record.content = content
         record.version += 1
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def record_feedback(
+    def record_feedback(
         self,
         record: SessionPlanRecord,
         feedback: str | None,
@@ -78,11 +78,11 @@ class PlanRepository:
             record.content = edited_plan
             record.version += 1
         record.feedback = feedback
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def approve(
+    def approve(
         self,
         record: SessionPlanRecord,
         turn_id: UUID,
@@ -92,7 +92,7 @@ class PlanRepository:
         edited_plan: str | None,
     ) -> SessionPlanRecord:
         """批准退出 Plan Mode：先按拒绝时的规则合入反馈与改稿，再记录批准信息。"""
-        await self.record_feedback(record, feedback, edited_plan)
+        self.record_feedback(record, feedback, edited_plan)
         # 批准即退出，两个时间点取同一时刻。
         now = datetime.now(UTC)
         record.status = "approved"
@@ -101,6 +101,6 @@ class PlanRepository:
         record.approved_by = user_id
         record.approved_at = now
         record.exited_at = now
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record

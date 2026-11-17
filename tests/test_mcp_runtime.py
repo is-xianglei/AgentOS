@@ -178,12 +178,12 @@ def _runtime(
         memory=_NoMemory(),
         sessions=world.store,
     )
-    runtime.interaction_service = world.interactions  # type: ignore[assignment]
+    runtime.interaction_records = world.interactions  # type: ignore[assignment]
 
     async def _no_plan(*args: Any) -> None:
         return None
 
-    runtime.plan_service = SimpleNamespace(get_active=_no_plan)  # type: ignore[assignment]
+    runtime.plan_records = SimpleNamespace(get_active=_no_plan)  # type: ignore[assignment]
     runtime.bus = bus or _RecordingBus()  # type: ignore[assignment]
     return runtime
 

@@ -33,8 +33,8 @@ from core.run_events import LocalRunEventStore
 from core.run_state import restore
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
+from interaction.actions import InteractionRecords
 from interaction.schemas import InteractionRequestCreate
-from interaction.service import InteractionService
 from runtime import execution, recovery, turn_follow
 from runtime.agent import AgentRuntime
 from runtime.cancel_partial import CANCELLED_TOOL_OUTPUT
@@ -579,7 +579,7 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
                 )
             )
             await db.run_sync(lambda sync_db: ToolService(sync_db).mark_call_awaiting(record))
-            suspension, request = await InteractionService(db).create_suspension_with_request(
+            suspension, request = await InteractionRecords(db).create_suspension_with_request(
                 session_id,
                 turn_id,
                 {"assistant_message_id": message.id, "pending": []},
@@ -618,7 +618,7 @@ def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
     runtime.db = db
     runtime.user_id, runtime.workspace_id = ids
     runtime.sessions = DatabaseSessionStore(db)
-    runtime.interaction_service = InteractionService(db)
+    runtime.interaction_records = InteractionRecords(db)
     runtime.tool_calls = ToolCallRecords(db)
     runtime.bus = NullStreamBus()
     # 交互取消用不到审核、Plan、权限与回合模型，这里只给出流程组装需要的占位。
@@ -626,8 +626,8 @@ def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
         db, tools=builtin_tool_set(), subagents=None, team=None
     )
     runtime.reviewer = None
-    runtime.plan_service = None
-    runtime.permission_service = None
+    runtime.plan_records = None
+    runtime.permission_rules = None
     return runtime
 
 

@@ -116,8 +116,7 @@ class TeamService:
         self.db = db
         self.repo = TeamRepository(db)
         self.run_repo = SubAgentRunRepository(db)
-        # 任务认领属 task 域，跨域调用经其 service，不直接持有 repository。
-        self.task_service = TaskService(db, bus=bus)
+        self.bus = bus
 
     # ----- 只读查询 -----
 
@@ -773,13 +772,22 @@ class TeamService:
         )
 
     # ----- 任务认领(委托 task 域 service,多实例安全) -----
+    # 任务认领属 task 域，跨域调用经其 service，不直接持有 repository。
     # 会话存在性校验由 TaskService 负责,此处不重复校验以免同一次认领查两遍。
 
     async def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
-        return await self.task_service.list_claimable_tasks(session_id)
+        return await self.db.run_sync(
+            lambda sync_db: TaskService(sync_db).list_claimable_tasks(session_id)
+        )
 
     async def claim_task(self, session_id: int, task_id: int, owner: str) -> tuple[bool, str]:
-        return await self.task_service.claim_task(session_id, task_id, owner)
+        """认领成功时把 task 域交回的任务快照推给前端；bus 缺省为 None 时不推送。"""
+        claim = await self.db.run_sync(
+            lambda sync_db: TaskService(sync_db).claim_task(session_id, task_id, owner)
+        )
+        if claim.snapshot is not None and self.bus is not None:
+            await self.bus.emit(claim.snapshot)
+        return claim.claimed, claim.reason
 
     # ----- 子代理运行记录：只 flush 不提交，提交由子代理运行器在收尾时负责 -----
 

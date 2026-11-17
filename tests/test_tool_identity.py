@@ -19,7 +19,9 @@ pytestmark = pytest.mark.anyio
 
 
 def _ctx(principal_name: str = "alice", team: Any = None) -> ToolContext:
-    return ToolContext(session_id=1, db=None, principal_name=principal_name, team=team)
+    return ToolContext(
+        session_id=1, db=RunSyncSession(), principal_name=principal_name, team=team
+    )
 
 
 def _stub_call_records(monkeypatch: pytest.MonkeyPatch, failed: list[str] | None = None) -> None:
@@ -70,12 +72,12 @@ async def test_task_create_ignores_forged_owner(monkeypatch) -> None:
     captured = {}
 
     class FakeTaskService:
-        def __init__(self, db, bus=None):
+        def __init__(self, db):
             pass
 
-        async def create(self, **kwargs):
+        def create(self, **kwargs):
             captured.update(kwargs)
-            return SimpleNamespace()
+            return SimpleNamespace(task=SimpleNamespace(), snapshot=None)
 
     monkeypatch.setattr(task_tools, "TaskService", FakeTaskService)
     monkeypatch.setattr(task_tools, "_task_data", lambda task: {})
@@ -90,12 +92,12 @@ async def test_task_update_ignores_forged_owner(monkeypatch) -> None:
     captured = {}
 
     class FakeTaskService:
-        def __init__(self, db, bus=None):
+        def __init__(self, db):
             pass
 
-        async def update(self, **kwargs):
+        def update(self, **kwargs):
             captured.update(kwargs)
-            return SimpleNamespace()
+            return SimpleNamespace(task=SimpleNamespace(), snapshot=None)
 
     monkeypatch.setattr(task_tools, "TaskService", FakeTaskService)
     monkeypatch.setattr(task_tools, "_task_data", lambda task: {})

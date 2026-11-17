@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import and_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from permission.models import PermissionRuleRecord
 
@@ -20,10 +20,10 @@ def matcher_agent_type(matcher: dict[str, Any] | None) -> str | None:
 class PermissionRepository:
     """工具权限规则持久化。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def list(
+    def list(
         self,
         scope: str | None = None,
         session_id: int | None = None,
@@ -39,12 +39,12 @@ class PermissionRepository:
         if workspace_id is not None:
             stmt = stmt.where(PermissionRuleRecord.workspace_id == workspace_id)
         stmt = stmt.order_by(PermissionRuleRecord.id)
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def get(self, rule_id: int) -> PermissionRuleRecord | None:
-        return await self.db.get(PermissionRuleRecord, rule_id)
+    def get(self, rule_id: int) -> PermissionRuleRecord | None:
+        return self.db.get(PermissionRuleRecord, rule_id)
 
-    async def find_candidates(
+    def find_candidates(
         self,
         scope: str,
         session_id: int | None,
@@ -78,9 +78,9 @@ class PermissionRepository:
             .where(and_(*conditions))
             .order_by(PermissionRuleRecord.id.desc())
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def find_match(
+    def find_match(
         self,
         scope: str,
         session_id: int | None,
@@ -92,7 +92,7 @@ class PermissionRepository:
 
         agent_type 为 None(主代理)时只认通用规则,不会误命中子代理的定向放行。
         """
-        candidates = await self.find_candidates(
+        candidates = self.find_candidates(
             scope,
             session_id,
             tool_name,
@@ -109,7 +109,7 @@ class PermissionRepository:
                 return rule
         return fallback
 
-    async def find_exact(
+    def find_exact(
         self,
         scope: str,
         session_id: int | None,
@@ -118,7 +118,7 @@ class PermissionRepository:
         workspace_id: int | None = None,
     ) -> PermissionRuleRecord | None:
         """精确匹配同一 agent_type 维度的规则,供 upsert 判定是否为同一条。"""
-        candidates = await self.find_candidates(
+        candidates = self.find_candidates(
             scope,
             session_id,
             tool_name,
@@ -129,7 +129,7 @@ class PermissionRepository:
                 return rule
         return None
 
-    async def upsert(
+    def upsert(
         self,
         scope: str,
         session_id: int | None,
@@ -144,7 +144,7 @@ class PermissionRepository:
         去重键为 (scope, session_id, tool_name, matcher.agent_type):
         定向规则与通用规则互不覆盖,否则给 verification 放行 Bash 会顺带改掉主代理的规则。
         """
-        existing = await self.find_exact(
+        existing = self.find_exact(
             scope,
             session_id,
             tool_name,
@@ -155,8 +155,8 @@ class PermissionRepository:
             existing.behavior = behavior
             existing.source = source
             existing.matcher = matcher
-            await self.db.flush()
-            await self.db.refresh(existing)
+            self.db.flush()
+            self.db.refresh(existing)
             return existing
         record = PermissionRuleRecord(
             scope=scope,
@@ -168,11 +168,11 @@ class PermissionRepository:
             workspace_id=workspace_id,
         )
         self.db.add(record)
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def delete(self, rule_id: int) -> int:
+    def delete(self, rule_id: int) -> int:
         """软删除一条规则:标记 is_deleted / deleted_at,返回实际标记行数。
 
         全局读过滤会自动排除已删除规则,故 find_match/list 无需改动。
@@ -186,6 +186,6 @@ class PermissionRepository:
             )
             .values(is_deleted=True, deleted_at=datetime.now(UTC))
         )
-        result = await self.db.execute(stmt)
-        await self.db.flush()
+        result = self.db.execute(stmt)
+        self.db.flush()
         return result.rowcount or 0

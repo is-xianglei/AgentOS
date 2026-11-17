@@ -252,7 +252,7 @@ async def test_lead_delegate_gets_binding_intersect_parent_round(
     runtime = _lead_with_launcher(world, lead_llm, launcher, FakeScopedSource(*tools.values()))
     if plan_mode:
         active = SimpleNamespace(content="只读方案")
-        runtime.plan_service = SimpleNamespace(  # type: ignore[assignment]
+        runtime.plan_records = SimpleNamespace(  # type: ignore[assignment]
             get_active=_returning(active)
         )
     await runtime._produce(_SESSION_ID, turn.id, "委派")

@@ -2,8 +2,6 @@
 
 from types import SimpleNamespace
 
-import pytest
-
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ToolPolicy
 from permission.service import PermissionService
@@ -32,13 +30,12 @@ def test_builtin_agent_default_can_override_risky_tool() -> None:
     assert service.default_behavior("Bash", "general-purpose", policy=_policy("Bash")) == "ask"
 
 
-@pytest.mark.anyio
-async def test_evaluate_prefers_session_rule_then_global_then_default() -> None:
+def test_evaluate_prefers_session_rule_then_global_then_default() -> None:
     service = PermissionService(None)
     calls: list[tuple[str, int | None, int | None]] = []
 
     class FakeRepository:
-        async def find_match(
+        def find_match(
             self,
             scope: str,
             session_id: int | None,
@@ -53,17 +50,16 @@ async def test_evaluate_prefers_session_rule_then_global_then_default() -> None:
 
     service.repo = FakeRepository()
 
-    assert await service.evaluate(42, "Write", workspace_id=7, policy=_policy("Write")) == "allow"
+    assert service.evaluate(42, "Write", workspace_id=7, policy=_policy("Write")) == "allow"
     assert calls == [("session", 42, 7)]
 
 
-@pytest.mark.anyio
-async def test_evaluate_uses_workspace_scoped_global_rule() -> None:
+def test_evaluate_uses_workspace_scoped_global_rule() -> None:
     service = PermissionService(None)
     calls: list[tuple[str, int | None, int | None]] = []
 
     class FakeRepository:
-        async def find_match(
+        def find_match(
             self,
             scope: str,
             session_id: int | None,
@@ -78,5 +74,5 @@ async def test_evaluate_uses_workspace_scoped_global_rule() -> None:
 
     service.repo = FakeRepository()
 
-    assert await service.evaluate(42, "Read", workspace_id=7, policy=_policy("Read")) == "deny"
+    assert service.evaluate(42, "Read", workspace_id=7, policy=_policy("Read")) == "deny"
     assert calls == [("session", 42, 7), ("global", None, 7)]

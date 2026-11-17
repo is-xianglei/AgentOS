@@ -151,7 +151,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, gateway: _EchoGateway) -> None:
     monkeypatch.setattr(agent_module, "configure_turn", _configure)
     monkeypatch.setattr(agent_module, "get_hook_registry", HookRegistry)
     monkeypatch.setattr(
-        agent_module, "TaskService", lambda db, bus: SimpleNamespace(emit_snapshot=AsyncMock())
+        agent_module, "TaskSnapshots", lambda db, bus: SimpleNamespace(emit_snapshot=AsyncMock())
     )
     monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", Mock(return_value=""))
 
@@ -172,7 +172,7 @@ def _runtime(
         memory=_NoMemory(),
         sessions=store,
     )
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=None))  # type: ignore[assignment]
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))  # type: ignore[assignment]
     return runtime
 
 

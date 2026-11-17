@@ -3,8 +3,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import Session, selectinload
 
 from interaction.models import (
     InteractionRequestRecord,
@@ -13,10 +12,10 @@ from interaction.models import (
 
 
 class InteractionRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def create_suspension(
+    def create_suspension(
         self,
         session_id: int,
         turn_id: UUID,
@@ -31,11 +30,11 @@ class InteractionRepository:
             status="pending",
         )
         self.db.add(record)
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def create_request(
+    def create_request(
         self,
         suspension: RuntimeSuspensionRecord,
         *,
@@ -59,19 +58,19 @@ class InteractionRepository:
             request_payload=request_payload,
         )
         self.db.add(record)
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def get_suspension(self, suspension_id: UUID) -> RuntimeSuspensionRecord | None:
+    def get_suspension(self, suspension_id: UUID) -> RuntimeSuspensionRecord | None:
         stmt = (
             select(RuntimeSuspensionRecord)
             .where(RuntimeSuspensionRecord.id == suspension_id)
             .options(selectinload(RuntimeSuspensionRecord.requests))
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_suspension_for_update(
+    def get_suspension_for_update(
         self, suspension_id: UUID
     ) -> RuntimeSuspensionRecord | None:
         """加行锁读取暂停点；populate_existing 让锁内读到库中最新状态而非会话缓存。"""
@@ -81,9 +80,9 @@ class InteractionRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_active_suspension_for_update(
+    def get_active_suspension_for_update(
         self, session_id: int
     ) -> RuntimeSuspensionRecord | None:
         """加锁读取会话最近一个未结束（pending 或 resuming）的暂停点。"""
@@ -97,9 +96,9 @@ class InteractionRepository:
             .limit(1)
             .with_for_update()
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_pending_by_session(
+    def get_pending_by_session(
         self, session_id: int
     ) -> RuntimeSuspensionRecord | None:
         stmt = (
@@ -112,9 +111,9 @@ class InteractionRepository:
             .order_by(RuntimeSuspensionRecord.created_at.desc())
             .limit(1)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_requests(
+    def list_requests(
         self,
         suspension_id: UUID,
         status: str | None = None,
@@ -129,12 +128,12 @@ class InteractionRepository:
         stmt = stmt.order_by(InteractionRequestRecord.sequence)
         if for_update:
             stmt = stmt.with_for_update()
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def get_request(self, request_id: UUID) -> InteractionRequestRecord | None:
-        return await self.db.get(InteractionRequestRecord, request_id)
+    def get_request(self, request_id: UUID) -> InteractionRequestRecord | None:
+        return self.db.get(InteractionRequestRecord, request_id)
 
-    async def lock_pending_request(
+    def lock_pending_request(
         self,
         request_id: UUID,
         session_id: int | None = None,
@@ -147,16 +146,16 @@ class InteractionRepository:
         if session_id is not None:
             stmt = stmt.where(InteractionRequestRecord.session_id == session_id)
         stmt = stmt.with_for_update()
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def count_pending_requests(self, suspension_id: UUID) -> int:
+    def count_pending_requests(self, suspension_id: UUID) -> int:
         stmt = select(func.count()).select_from(InteractionRequestRecord).where(
             InteractionRequestRecord.suspension_id == suspension_id,
             InteractionRequestRecord.status == "pending",
         )
-        return int((await self.db.scalar(stmt)) or 0)
+        return int(self.db.scalar(stmt) or 0)
 
-    async def resolve_request(
+    def resolve_request(
         self,
         request: InteractionRequestRecord,
         response_payload: dict[str, Any],
@@ -166,11 +165,11 @@ class InteractionRepository:
         request.response_payload = response_payload
         request.responded_by = responded_by
         request.responded_at = datetime.now(UTC)
-        await self.db.flush()
-        await self.db.refresh(request)
+        self.db.flush()
+        self.db.refresh(request)
         return request
 
-    async def cancel_request(
+    def cancel_request(
         self,
         request: InteractionRequestRecord,
         responded_by: int | None,
@@ -178,11 +177,11 @@ class InteractionRepository:
         request.status = "cancelled"
         request.responded_by = responded_by
         request.responded_at = datetime.now(UTC)
-        await self.db.flush()
-        await self.db.refresh(request)
+        self.db.flush()
+        self.db.refresh(request)
         return request
 
-    async def update_suspension_status(
+    def update_suspension_status(
         self,
         suspension: RuntimeSuspensionRecord,
         status: str,
@@ -193,17 +192,17 @@ class InteractionRepository:
         suspension.status = status
         suspension.version += 1
         suspension.resolved_at = datetime.now(UTC) if terminal else None
-        await self.db.flush()
-        await self.db.refresh(suspension)
+        self.db.flush()
+        self.db.refresh(suspension)
         return suspension
 
-    async def update_continuation(
+    def update_continuation(
         self,
         suspension: RuntimeSuspensionRecord,
         continuation_payload: dict[str, Any],
     ) -> RuntimeSuspensionRecord:
         suspension.continuation_payload = continuation_payload
         suspension.version += 1
-        await self.db.flush()
-        await self.db.refresh(suspension)
+        self.db.flush()
+        self.db.refresh(suspension)
         return suspension

@@ -707,7 +707,7 @@ async def _configured_agent(session: Any) -> AgentRuntime:
         add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
     )
     runtime.memory = SimpleNamespace(recall=AsyncMock(return_value=None))
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=None))
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime._apply_stop_hooks = AsyncMock(return_value=None)
     return runtime
 

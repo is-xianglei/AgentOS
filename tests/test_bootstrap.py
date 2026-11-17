@@ -31,7 +31,7 @@ from harness.bootstrap import (
 from harness.domain.memory import MemoryRecall, TurnRef
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.tool import ToolContext
-from permission.service import PermissionService
+from permission.actions import PermissionRules
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import WorkflowRuntime
@@ -84,11 +84,11 @@ def test_agent_runtime_dependencies_are_builtin_implementations() -> None:
     assert isinstance(runtime.sessions, DatabaseSessionStore)
     assert isinstance(runtime.memory, BuiltinMemoryProvider)
     assert isinstance(runtime.models, DatabaseModelResolver)
-    assert isinstance(runtime.permission_service, PermissionService)
+    assert isinstance(runtime.permission_rules, PermissionRules)
     assert isinstance(runtime.reviewer, PolicyReviewer)
     assert type(runtime.reviewer.rules[-1]) is PermissionRule
-    # 审核员的权限规则与运行时共用同一份权限服务。
-    assert runtime.reviewer.rules[-1]._permission_service is runtime.permission_service
+    # 审核员的权限规则与运行时共用同一份权限规则转发器。
+    assert runtime.reviewer.rules[-1]._permission_rules is runtime.permission_rules
     assert runtime.tools is platform_tool_set()
     assert isinstance(runtime.subagents, IsolatedSubAgentLauncher)
     # 工具执行网关带着同一个子代理启动器，Agent 工具经它启动子代理。

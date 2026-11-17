@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from harness.domain.tool import ToolPolicy
@@ -37,7 +37,7 @@ BUILTIN_AGENT_DEFAULTS: dict[tuple[str, str], Behavior] = {
 class PermissionService:
     """工具调用的 allow / ask / deny 判定与权限规则维护。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
         self.repo = PermissionRepository(db)
 
@@ -57,7 +57,7 @@ class PermissionService:
             return DEFAULT_ASK
         return DEFAULT_ALLOW
 
-    async def evaluate(
+    def evaluate(
         self,
         session_id: int,
         tool_name: str,
@@ -77,7 +77,7 @@ class PermissionService:
         policy 是调用方按本回合策略全集查到的工具策略，按工具默认值读它的 requires_approval。
         """
         # 按优先级逐层查找，命中即返回；会话级规则命中时不会再查询 global 规则。
-        session_rule = await self.repo.find_match(
+        session_rule = self.repo.find_match(
             "session",
             session_id,
             tool_name,
@@ -86,7 +86,7 @@ class PermissionService:
         )
         if session_rule is not None:
             return self._coerce(session_rule.behavior, tool_name, agent_type, policy=policy)
-        global_rule = await self.repo.find_match(
+        global_rule = self.repo.find_match(
             "global",
             None,
             tool_name,
@@ -97,7 +97,7 @@ class PermissionService:
             return self._coerce(global_rule.behavior, tool_name, agent_type, policy=policy)
         return self.default_behavior(tool_name, agent_type, policy=policy)
 
-    async def add_always_allow(
+    def add_always_allow(
         self,
         session_id: int,
         tool_name: str,
@@ -106,7 +106,7 @@ class PermissionService:
     ) -> PermissionRuleRecord:
         """审批时"始终允许":落一条 behavior=allow 规则(默认会话级)。"""
         target_session = session_id if scope == "session" else None
-        return await self.repo.upsert(
+        return self.repo.upsert(
             scope=scope,
             session_id=target_session,
             tool_name=tool_name,
@@ -115,27 +115,27 @@ class PermissionService:
             workspace_id=workspace_id,
         )
 
-    async def list_rules(
+    def list_rules(
         self,
         scope: str | None = None,
         session_id: int | None = None,
         workspace_id: int | None = None,
     ) -> list[PermissionRuleRecord]:
         """按可选 scope / session_id 过滤列出规则(REST 只读,不涉及事务)。"""
-        return await self.repo.list(
+        return self.repo.list(
             scope=scope,
             session_id=session_id,
             workspace_id=workspace_id,
         )
 
-    async def get_required(self, rule_id: int) -> PermissionRuleRecord:
+    def get_required(self, rule_id: int) -> PermissionRuleRecord:
         """读取规则；不存在或已软删除时统一返回业务错误。"""
-        rule = await self.repo.get(rule_id)
+        rule = self.repo.get(rule_id)
         if rule is None or rule.is_deleted:
             raise AgentException.message("权限规则不存在", status_code=404)
         return rule
 
-    async def upsert_rule(
+    def upsert_rule(
         self,
         scope: Scope,
         session_id: int | None,
@@ -146,7 +146,7 @@ class PermissionService:
     ) -> PermissionRuleRecord:
         """用户手动新增或更新一条规则；只 flush，提交交给请求边界统一处理。"""
         target_session = session_id if scope == "session" else None
-        return await self.repo.upsert(
+        return self.repo.upsert(
             scope=scope,
             session_id=target_session,
             tool_name=tool_name,
@@ -156,7 +156,7 @@ class PermissionService:
             workspace_id=workspace_id,
         )
 
-    async def upsert_agent_rule(
+    def upsert_agent_rule(
         self,
         agent_type: str,
         tool_name: str,
@@ -167,7 +167,7 @@ class PermissionService:
     ) -> PermissionRuleRecord:
         """为特定子代理类型落一条定向规则,覆盖 BUILTIN_AGENT_DEFAULTS。"""
         target_session = session_id if scope == "session" else None
-        return await self.repo.upsert(
+        return self.repo.upsert(
             scope=scope,
             session_id=target_session,
             tool_name=tool_name,
@@ -177,9 +177,9 @@ class PermissionService:
             workspace_id=workspace_id,
         )
 
-    async def delete_rule(self, rule_id: int) -> int:
+    def delete_rule(self, rule_id: int) -> int:
         """删除一条规则;规则不存在时抛 AgentException。提交交给请求边界统一处理。"""
-        deleted = await self.repo.delete(rule_id)
+        deleted = self.repo.delete(rule_id)
         if deleted == 0:
             raise AgentException.message("权限规则不存在")
         return deleted

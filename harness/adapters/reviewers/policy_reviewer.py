@@ -27,7 +27,7 @@ from harness.domain.review import (
     check_capability,
 )
 from harness.domain.tool import ToolPolicy
-from permission.service import PermissionService
+from permission.actions import PermissionRules
 
 # Plan 模式下 Agent 工具只能派发的只读子代理类型。
 PLAN_MODE_AGENT_TYPES = frozenset({"Explore", "Plan"})
@@ -48,7 +48,7 @@ class PolicyReviewer(ToolCallReviewer):
     @classmethod
     def for_main_agent(
         cls,
-        permission_service: PermissionService,
+        permission_rules: PermissionRules,
         *,
         policy_source: ToolPolicyLookup,
     ) -> PolicyReviewer:
@@ -65,14 +65,14 @@ class PolicyReviewer(ToolCallReviewer):
                 CapabilityRule(policy_source),
                 PlanModeAgentRule(),
                 InteractionToolRule(),
-                PermissionRule(permission_service, policy_source),
+                PermissionRule(permission_rules, policy_source),
             ]
         )
 
     @classmethod
     def for_subagent(
         cls,
-        permission_service: PermissionService,
+        permission_rules: PermissionRules,
         *,
         policy_source: ToolPolicyLookup,
     ) -> PolicyReviewer:
@@ -85,7 +85,7 @@ class PolicyReviewer(ToolCallReviewer):
                 BudgetRule(),
                 NoApprovalChannelRule(
                     CapabilityRule(policy_source),
-                    PermissionRule(permission_service, policy_source),
+                    PermissionRule(permission_rules, policy_source),
                 ),
             ]
         )
@@ -237,14 +237,14 @@ class PermissionRule(ToolCallReviewer):
 
     def __init__(
         self,
-        permission_service: PermissionService,
+        permission_rules: PermissionRules,
         policy_source: ToolPolicyLookup,
     ) -> None:
-        self._permission_service = permission_service
+        self._permission_rules = permission_rules
         self._policy_source = policy_source
 
     async def review(self, call: ToolCall, request: ReviewRequest) -> Decision:
-        behavior = await self._permission_service.evaluate(
+        behavior = await self._permission_rules.evaluate(
             request.session_id,
             call.tool_name,
             call.arguments,

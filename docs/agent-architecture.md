@@ -87,7 +87,7 @@ Agent 核心收进 `harness/` 包，内部按层分目录；其余业务域（se
 | stores/ | 不需要：SessionStore 的数据库实现是 session/actions.py 的 DatabaseSessionStore（转发给同步的 SessionService） |
 | tools/ | builtin/（全部内置工具，Bash 的 shell 校验也在这里）、builtin_provider.py |
 | memory/ | 已落地（阶段 4）。BuiltinMemoryProvider 包装 memory 域的召回和提取，提取开关、SAVEPOINT、就地执行开关和日志保留在这里；由组装根注入 AgentRuntime 与 SubAgentRunner（阶段 7 起构造参数必填，不再回落） |
-| reviewers/ | 已落地（阶段 3b）。`PolicyReviewer(rules)` 按序执行一组规则（每条规则本身也是 ToolCallReviewer），拒绝或挂起即终局，放行可改写入参交给下一条。`for_main_agent(permission_service)`：BudgetRule → PlanModeToolsRule → ArgumentsRule → CapabilityRule → PlanModeAgentRule → InteractionToolRule → PermissionRule。`for_subagent(permission_service)`：BudgetRule → NoApprovalChannelRule(CapabilityRule, PermissionRule)，后者把挂起合并为拒绝并换成子代理文案。AgentRuntime、SubAgentRunner 构造参数 `reviewer` 未注入时用对应组装入口 |
+| reviewers/ | 已落地（阶段 3b）。`PolicyReviewer(rules)` 按序执行一组规则（每条规则本身也是 ToolCallReviewer），拒绝或挂起即终局，放行可改写入参交给下一条。`for_main_agent(permission_rules)`：BudgetRule → PlanModeToolsRule → ArgumentsRule → CapabilityRule → PlanModeAgentRule → InteractionToolRule → PermissionRule。`for_subagent(permission_rules)`：BudgetRule → NoApprovalChannelRule(CapabilityRule, PermissionRule)，后者把挂起合并为拒绝并换成子代理文案。AgentRuntime、SubAgentRunner 构造参数 `reviewer` 未注入时用对应组装入口。permission_rules 是 permission/actions.py 的 PermissionRules（组装根 permissions 字段），经 run_sync 转发给同步的 PermissionService（第 2 步过渡层） |
 
 HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：路由只把请求转成对 AgentService 的调用，
 不再自己 new 运行时。
@@ -127,6 +127,7 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 | tools/policy_engine.py、runtime 里两份逐条审核 | adapters/reviewers/policy_reviewer.py（已完成，PolicyEngine 已删除；静态能力检查收进 domain/review.py 的 check_capability） |
 | tools/gateway.py、tools/context.py | 已并入 tools/actions.py（短事务设计稿 §3.1 的动作层）：ToolGateway 冻结执行身份并在执行层兜底，ToolExecutionContext 随之迁入 |
 | tools/service.py 里的 ToolService | 执行与钩子已拆到 tools/actions.py 的 ToolExecutor；tools/service.py 的 ToolService 只剩调用记录的同步数据层，异步调用方经 ToolCallRecords 过渡 |
+| runtime 里直接持有的 InteractionService、PlanService、TaskService.emit_snapshot | 第 2 步数据层改同步后，运行时经 interaction/actions.py 的 InteractionRecords、plan/actions.py 的 PlanRecords 在回合事务里 run_sync 转发；任务快照由 TaskService 交回事件值，task/actions.py 的 TaskSnapshots 在原位置发出（均为过渡层，运行时改走网关后删除） |
 | tools/ 的 ToolCatalogService、models、repository、api | 留在 tools/，工具目录和调用记录属于平台数据 |
 | prompt/、plan/prompts.py、TURBO_PROMPT | 已完成：domain/prompts/，由角色负责组装 |
 | hooks/ | app/hooks.py |

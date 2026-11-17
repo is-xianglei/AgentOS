@@ -146,7 +146,7 @@ def _runtime(
     monkeypatch.setattr(runtime, "_run_llm_loop", loop)
     monkeypatch.setattr(
         agent_module,
-        "TaskService",
+        "TaskSnapshots",
         lambda db, bus: SimpleNamespace(emit_snapshot=_noop),
     )
     return runtime

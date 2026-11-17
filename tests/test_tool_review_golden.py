@@ -6,7 +6,8 @@
 预算计数，与 tests/fixtures/tool_review_golden.py 的字面量逐项比对（含字典键序），
 并用 SHA-256 再校验一遍字面量本身。
 字面量由阶段 3b 重构前的代码实际产出生成；此后只允许改动本文件「驱动」一节
-（如何构造运行时与运行器、如何发起一批调用），字面量、观测与断言一个都不许改。
+（如何构造运行时与运行器、如何发起一批调用），字面量、观测与断言一个都不许改；
+替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（数据层改同步后换成同步替身，记账口径不变）。
 """
 
 import hashlib
@@ -35,6 +36,7 @@ from permission.service import PermissionService
 from runtime.agent import AgentRuntime
 from runtime.subagent import _render_denied_summary
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.run_sync_session import RunSyncSession
 from tests.fixtures.tool_review_golden import EXPECTED, EXPECTED_SHA256
 
 pytestmark = pytest.mark.anyio
@@ -597,7 +599,7 @@ def _install_permissions(
 ) -> None:
     """权限规则按工具名给出判定，未列出的工具判 allow；每次查询的参数都记下来。"""
 
-    async def _evaluate(
+    def _evaluate(
         self: Any,
         session_id: int,
         tool_name: str,
@@ -627,7 +629,7 @@ def _install_permissions(
 def _main_runtime(case: MainCase, recorder: _Recorder) -> AgentRuntime:
     """真实 __init__ 的主运行时；会话、交互、Plan、事件总线与工具网关换成记录替身。"""
     runtime = make_agent_runtime(
-        object(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID, llm=object()
+        RunSyncSession(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID, llm=object()
     )
     overrides: dict[str, Any] = {
         "profile": case.profile,
@@ -640,12 +642,12 @@ def _main_runtime(case: MainCase, recorder: _Recorder) -> AgentRuntime:
     if case.registry is not None:
         overrides["tools"] = builtin_tool_set().only(*case.registry)
     runtime.configuration = replace(runtime.configuration, **overrides)
-    runtime.plan_service = _FakePlanService(case.plans)
+    runtime.plan_records = _FakePlanService(case.plans)
     session_service = _FakeSessionService(recorder)
     # 会话状态改经 SessionService.set_status 写入，替身的记录方法挂在 repo 上，这里转接过去。
     session_service.set_status = session_service.repo.update_status  # type: ignore[attr-defined]
     runtime.sessions = session_service
-    runtime.interaction_service = _FakeInteractionService(recorder)
+    runtime.interaction_records = _FakeInteractionService(recorder)
     runtime.bus = _FakeBus(recorder)
 
     async def _mark_awaiting(record: Any) -> None:
@@ -692,7 +694,7 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     recorder = _Recorder()
     _install_permissions(monkeypatch, recorder, case.permissions)
     spec, profile, actor, denied_calls = _runner_identity(case.runner)
-    runner = make_subagent_runner(object(), bus=_FakeBus(recorder), llm=object())
+    runner = make_subagent_runner(RunSyncSession(), bus=_FakeBus(recorder), llm=object())
     gateway = _FakeGateway(recorder, profile, case.allowed_skill_names)
     budget = None
     if case.budget is not None:

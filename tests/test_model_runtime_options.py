@@ -358,7 +358,7 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
         add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
     )
     runtime.memory = SimpleNamespace(recall=AsyncMock())
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock())
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock())
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock())
     runtime._apply_stop_hooks = AsyncMock()
     # 极速模式不收件：即使 lead 收件箱里有消息也不排空。
@@ -373,7 +373,7 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
     assert requests[0]["system_prompt"][0].text == TURBO_PROMPT
     for call in (
         skill_catalog, runtime.memory.recall,
-        runtime.plan_service.get_active, runtime.compact_service.maybe_compact,
+        runtime.plan_records.get_active, runtime.compact_service.maybe_compact,
         runtime._apply_stop_hooks, runtime.lead_inbox.drain,
     ):
         call.assert_not_awaited()

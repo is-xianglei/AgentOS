@@ -48,10 +48,10 @@ from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolScope
 from hooks import HookContext, HookEvent, get_hook_registry
+from interaction.actions import InteractionRecords
 from interaction.models import RuntimeSuspensionRecord
-from interaction.service import InteractionService
-from permission.service import PermissionService
-from plan.service import PlanService
+from permission.actions import PermissionRules
+from plan.actions import PlanRecords
 from runtime.execution import cancel_turn, launch_turn_execution, lease_seconds, new_lease_owner
 from runtime.interaction_flow import (
     RESUME_CANCEL_QUESTION,
@@ -64,7 +64,7 @@ from runtime.lead_loop import LeadLoopDeps, TurnLoopResult, run_lead_turn
 from runtime.subagent import SessionFactory, TeammateLaunch
 from runtime.tool_execution import LeadToolExecutor
 from runtime.turn_config import TurnConfiguration, configure_turn
-from task.service import TaskService
+from task.actions import TaskSnapshots
 from team.service import TeamService
 from team_definition.service import TeamDefinitionService, TeamLaunchRoster
 from tools.actions import ToolCallRecords
@@ -106,7 +106,7 @@ class AgentRuntime:
         reviewer: ToolCallReviewer,
         memory: MemoryProvider,
         sessions: SessionStore,
-        permission_service: PermissionService,
+        permission_rules: PermissionRules,
         models: ModelResolver,
         tools: ToolSet,
         tool_resolver: TurnToolResolver,
@@ -120,7 +120,7 @@ class AgentRuntime:
         """初始化 Agent 主运行时依赖，具体实现全部由组装根（harness/bootstrap.py）注入。
 
         llm 是注入的模型客户端，注入后不再按会话解析模型，后台重建运行时时随之传递；
-        reviewer 与 permission_service 共用同一份权限服务；models 按会话解析主模型与压缩模型；
+        reviewer 与 permission_rules 共用同一份权限规则；models 按会话解析主模型与压缩模型；
         tools 是平台工具集，tool_resolver 在后台执行体里每回合解析一次作用域工具；
         compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
         subagents 是 Agent 工具用的子代理启动器，team 是团队邮箱（团队工具的写入与唤醒，回合完成后
@@ -135,10 +135,10 @@ class AgentRuntime:
         self.sessions = sessions
         # 压缩快照经会话存储写入；未解析出压缩模型时调用组装根给的工厂现建。
         self.compact_service = ContextCompaction(self.sessions, default_model=compact_model)
-        self.permission_service = permission_service
+        self.permission_rules = permission_rules
         self.reviewer = reviewer
-        self.interaction_service = InteractionService(db)
-        self.plan_service = PlanService(db)
+        self.interaction_records = InteractionRecords(db)
+        self.plan_records = PlanRecords(db)
         self.models = models
         self.tools = tools
         self.tool_resolver = tool_resolver
@@ -209,7 +209,7 @@ class AgentRuntime:
         executor = LeadToolExecutor(
             configuration=self.configuration,
             reviewer=self.reviewer,
-            plan_service=self.plan_service,
+            plan_records=self.plan_records,
             messages=self.sessions,
             tool_calls=self.tool_calls,
             bus=self.bus,
@@ -221,9 +221,9 @@ class AgentRuntime:
             configuration=self.configuration,
             executor=executor,
             sessions=self.sessions,
-            interaction_service=self.interaction_service,
-            plan_service=self.plan_service,
-            permission_service=self.permission_service,
+            interaction_records=self.interaction_records,
+            plan_records=self.plan_records,
+            permission_rules=self.permission_rules,
             tool_calls=self.tool_calls,
             bus=self.bus,
             user_id=self.user_id,
@@ -456,7 +456,7 @@ class AgentRuntime:
 
             # 首帧任务基线:多轮会话中上一轮建的任务此刻整体推给前端,建立看板基线;
             # 断线重连后前端也据此重建,无需额外轮询 GET /tasks。
-            await TaskService(self.db, bus=self.bus).emit_snapshot(session.id, "baseline")
+            await TaskSnapshots(self.db, self.bus).emit_snapshot(session.id, "baseline")
 
             loop_result = await self._run_llm_loop(
                 session_id,
@@ -739,7 +739,7 @@ class AgentRuntime:
             configuration=self.configuration,
             interactions=self._interactions(),
             memory=self.memory,
-            plan_service=self.plan_service,
+            plan_records=self.plan_records,
             sessions=self.sessions,
             compaction=self.compact_service,
             stop_hooks=self._apply_stop_hooks,

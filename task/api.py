@@ -23,9 +23,11 @@ async def list_tasks(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    tasks = await TaskService(db).list_by_session_for_user(
-        session_id,
-        current_user.id,
-        workspace_id,
+    tasks = await db.run_sync(
+        lambda sync_db: TaskService(sync_db).list_by_session_for_user(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
     )
     return ok([TaskResponse.model_validate(item) for item in tasks], request)

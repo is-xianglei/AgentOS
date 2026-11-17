@@ -138,7 +138,7 @@ async def test_injected_provider_drives_recall_and_turn_write(
         set_status=AsyncMock(),
     )
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock(return_value=[]))
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=None))
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime._apply_stop_hooks = AsyncMock(return_value=None)
     runtime.bus = SimpleNamespace(emit=AsyncMock())
     monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", Mock(return_value=""))

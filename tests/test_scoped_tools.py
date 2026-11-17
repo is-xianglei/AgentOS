@@ -251,7 +251,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     def _no_catalog(self: Any, runtime_name: str) -> None:
         return None
 
-    async def _find_match(self: Any, scope: str, session_id: Any, tool_name: str, *_: Any):
+    def _find_match(self: Any, scope: str, session_id: Any, tool_name: str, *_: Any):
         behavior = rules.get(tool_name)
         if scope != "session" or behavior is None:
             return None
@@ -261,7 +261,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     monkeypatch.setattr(agent_module, "get_hook_registry", HookRegistry)
     monkeypatch.setattr(tool_actions_module, "get_hook_registry", HookRegistry)
     monkeypatch.setattr(
-        agent_module, "TaskService", lambda db, bus: SimpleNamespace(emit_snapshot=_async(None))
+        agent_module, "TaskSnapshots", lambda db, bus: SimpleNamespace(emit_snapshot=_async(None))
     )
     monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", lambda *args: "")
     monkeypatch.setattr(ToolRepository, "start", _tool_start)
@@ -303,8 +303,8 @@ def _main_runtime(
         memory=_NoMemory(),
         sessions=world.store,
     )
-    runtime.interaction_service = world.interactions  # type: ignore[assignment]
-    runtime.plan_service = SimpleNamespace(get_active=_async(None))  # type: ignore[assignment]
+    runtime.interaction_records = world.interactions  # type: ignore[assignment]
+    runtime.plan_records = SimpleNamespace(get_active=_async(None))  # type: ignore[assignment]
     runtime.bus = bus or _RecordingBus()  # type: ignore[assignment]
     return runtime
 

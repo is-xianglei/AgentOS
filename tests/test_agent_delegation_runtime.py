@@ -95,7 +95,7 @@ def _loop_runtime(llm: _FakeLLM, delegate_catalog: str | None) -> AgentRuntime:
         add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
     )
     runtime.memory = SimpleNamespace(recall=AsyncMock(return_value=None))
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=None))
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock(return_value=[]))
     runtime._apply_stop_hooks = AsyncMock(return_value=None)
     return runtime
@@ -222,10 +222,10 @@ async def test_no_workspace_or_no_enabled_agent_means_no_catalog(
 def _tool_runtime(monkeypatch: pytest.MonkeyPatch, active_plan: Any) -> tuple[AgentRuntime, list]:
     """真实 __init__ 的 lead 运行时;Plan 状态、动态权限与工具执行打桩,返回网关调用记录。"""
     runtime = _configure_runtime(2)
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=active_plan))
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=active_plan))
     runtime.sessions = SimpleNamespace(add_message=AsyncMock())
     runtime.bus = SimpleNamespace(emit=AsyncMock())
-    runtime.permission_service.evaluate = AsyncMock(  # type: ignore[method-assign]
+    runtime.permission_rules.evaluate = AsyncMock(  # type: ignore[method-assign]
         return_value="allow"
     )
     gateway_calls: list[dict[str, Any]] = []

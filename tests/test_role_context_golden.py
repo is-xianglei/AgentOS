@@ -748,7 +748,7 @@ class _Fakes:
         self.world.record("skill.get_catalog", workspace_id=workspace_id, skill_ids=skill_ids)
         return self.skills
 
-    async def get_active(self, session_id: int) -> SimpleNamespace | None:
+    def get_active(self, session_id: int) -> SimpleNamespace | None:
         self.world.record("plan.get_active", session_id=session_id)
         if self.plan is None:
             return None
@@ -848,7 +848,7 @@ class _Fakes:
         self.continuations -= 1
         return HookOutcome(continuation=f"[系统检查] 请继续完善周报（剩余 {self.continuations} 次）")
 
-    async def plan_enter(self, session_id: int, turn_id: UUID) -> None:
+    def plan_enter(self, session_id: int, turn_id: UUID) -> None:
         self.world.record("plan.enter", session_id=session_id, turn_id=turn_id)
 
     async def record_tool_response(

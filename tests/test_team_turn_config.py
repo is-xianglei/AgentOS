@@ -190,7 +190,7 @@ def _loop_runtime(llm: _FakeLLM, *, team_roster: str | None, mode_slug: str) -> 
         add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
     )
     runtime.memory = SimpleNamespace(recall=AsyncMock(return_value=None))
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=None))
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock(return_value=[]))
     runtime._apply_stop_hooks = AsyncMock(return_value=None)
     return runtime

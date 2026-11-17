@@ -57,7 +57,7 @@ from runtime.subagent import TeammateLaunch
 from runtime.team import TeamLeadInbox
 from session.repository import SessionRepository
 from skill.service import SkillService
-from task.service import TaskService
+from task.actions import TaskSnapshots
 from team.service import CycleOutcome, TeamService
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import NullTeamMailbox, make_agent_runtime, make_subagent_runner
@@ -969,7 +969,7 @@ class _Fakes:
 
     # ---- 权限规则 ----
 
-    async def evaluate(
+    def evaluate(
         self,
         session_id: int,
         tool_name: str,
@@ -999,7 +999,7 @@ class _Fakes:
         )
         return SimpleNamespace(id=_SUSPENSION_ID), request
 
-    async def create_suspension_with_request(
+    def create_suspension_with_request(
         self,
         session_id: int,
         turn_id: UUID,
@@ -1016,7 +1016,7 @@ class _Fakes:
         )
         return self._created(request)
 
-    async def continue_suspension_with_request(
+    def continue_suspension_with_request(
         self, suspension_id: UUID, continuation_payload: dict[str, Any], request: Any
     ) -> tuple[SimpleNamespace, SimpleNamespace]:
         self.world.record(
@@ -1039,13 +1039,13 @@ class _Fakes:
             tool_use_id=self.resume.pending[0].id,
         )
 
-    async def get_request_required(
+    def get_request_required(
         self, request_id: UUID, *, session_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record("interaction.get_request_required", request_id=request_id)
         return self._resume_request()
 
-    async def lock_suspension_required(
+    def lock_suspension_required(
         self, suspension_id: UUID, *, session_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record("interaction.lock_suspension_required", suspension_id=suspension_id)
@@ -1072,11 +1072,11 @@ class _Fakes:
             },
         )
 
-    async def mark_suspension_resolved(self, suspension_id: UUID) -> SimpleNamespace:
+    def mark_suspension_resolved(self, suspension_id: UUID) -> SimpleNamespace:
         self.world.record("interaction.mark_suspension_resolved", suspension_id=suspension_id)
         return SimpleNamespace(id=suspension_id, status="resolved")
 
-    async def cancel_suspension(
+    def cancel_suspension(
         self, suspension_id: UUID, responded_by: int | None = None, *, session_id: int | None = None
     ) -> tuple[SimpleNamespace, list[SimpleNamespace]]:
         self.world.record(
@@ -1170,7 +1170,7 @@ class _Fakes:
         self.world.record("skill.get_catalog", workspace_id=workspace_id, skill_ids=skill_ids)
         return "- weather-report: 天气播报"
 
-    async def get_active(self, session_id: int) -> None:
+    def get_active(self, session_id: int) -> None:
         self.world.record("plan.get_active", session_id=session_id)
 
     async def emit_snapshot(self, session_id: int, reason: str | None = None) -> None:
@@ -1368,7 +1368,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     monkeypatch.setattr(SkillService, "get_catalog", fakes.get_catalog)
     monkeypatch.setattr(PlanService, "get_active", fakes.get_active)
-    monkeypatch.setattr(TaskService, "emit_snapshot", fakes.emit_snapshot)
+    monkeypatch.setattr(TaskSnapshots, "emit_snapshot", fakes.emit_snapshot)
     monkeypatch.setattr(
         AgentDefinitionService, "list_delegate_catalog", fakes.list_delegate_catalog
     )

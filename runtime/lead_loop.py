@@ -38,7 +38,7 @@ from harness.domain.memory import TurnRef
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.assistant import Assistant
 from model_service.policy import TURBO_MAX_ITERATIONS
-from plan.service import PlanService
+from plan.actions import PlanRecords
 from runtime.interaction_flow import InteractionFlow, SuspendedInteraction
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
@@ -73,7 +73,7 @@ class LeadLoopDeps:
     configuration: TurnConfiguration
     interactions: InteractionFlow
     memory: MemoryProvider
-    plan_service: PlanService
+    plan_records: PlanRecords
     sessions: TurnContextStore
     compaction: ContextCompaction
     stop_hooks: StopHooks
@@ -408,7 +408,7 @@ async def run_lead_turn(
     if turbo:
         active_plan = None
     else:
-        active_plan = await deps.plan_service.get_active(session_id)
+        active_plan = await deps.plan_records.get_active(session_id)
     active_tools = configuration.tools_for_mode(active_plan is not None)
     # 系统指令按回合冻结：块形式携带缓存断点，tools + 稳定段跨回合复用，
     # 完整指令供本回合内多轮工具迭代复用。工作目录与日期在这里读取，角色不读进程状态。

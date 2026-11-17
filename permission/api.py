@@ -124,11 +124,12 @@ async def list_rules(
             user_id=current_user.id,
             workspace_id=workspace_id,
         )
-    service = PermissionService(db)
-    rules = await service.list_rules(
-        scope=scope,
-        session_id=session_id,
-        workspace_id=workspace_id,
+    rules = await db.run_sync(
+        lambda sync_db: PermissionService(sync_db).list_rules(
+            scope=scope,
+            session_id=session_id,
+            workspace_id=workspace_id,
+        )
     )
     return ok([PermissionRuleResponse.model_validate(rule) for rule in rules], request)
 
@@ -153,14 +154,15 @@ async def upsert_rule(
         user_id=current_user.id,
         workspace_id=workspace_id,
     )
-    service = PermissionService(db)
-    rule = await service.upsert_rule(
-        scope=payload.scope,
-        session_id=payload.session_id,
-        tool_name=payload.tool_name,
-        behavior=payload.behavior,
-        matcher=payload.matcher,
-        workspace_id=workspace_id,
+    rule = await db.run_sync(
+        lambda sync_db: PermissionService(sync_db).upsert_rule(
+            scope=payload.scope,
+            session_id=payload.session_id,
+            tool_name=payload.tool_name,
+            behavior=payload.behavior,
+            matcher=payload.matcher,
+            workspace_id=workspace_id,
+        )
     )
     return ok(PermissionRuleResponse.model_validate(rule), request)
 
@@ -177,8 +179,7 @@ async def delete_rule(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    service = PermissionService(db)
-    rule = await service.get_required(rule_id)
+    rule = await db.run_sync(lambda sync_db: PermissionService(sync_db).get_required(rule_id))
     # 其他工作区的规则按不存在处理（404），不暴露规则是否存在；
     # 同工作区内 global 规则要求管理员，session 规则要求会话创建者。
     if rule.scope == "global":
@@ -198,5 +199,5 @@ async def delete_rule(
         )
     else:
         raise AgentException.message("权限规则作用域无效")
-    deleted = await service.delete_rule(rule_id)
+    deleted = await db.run_sync(lambda sync_db: PermissionService(sync_db).delete_rule(rule_id))
     return ok(PermissionRuleDeleteResult(deleted=deleted), request)

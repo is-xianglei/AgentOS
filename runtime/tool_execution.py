@@ -19,7 +19,7 @@ from harness.app.session_port import MessageWriter, StoredTurn
 from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.review import SOURCE_PERMISSION, ReviewRequest
-from plan.service import PlanService
+from plan.actions import PlanRecords
 from runtime.turn_config import TurnConfiguration
 from tools.actions import ToolCallRecords
 from tools.models import ToolCallRecord
@@ -66,7 +66,7 @@ class LeadToolExecutor:
         *,
         configuration: TurnConfiguration,
         reviewer: ToolCallReviewer,
-        plan_service: PlanService,
+        plan_records: PlanRecords,
         messages: MessageWriter,
         tool_calls: ToolCallRecords,
         bus: StreamBus,
@@ -75,7 +75,7 @@ class LeadToolExecutor:
     ) -> None:
         self._configuration = configuration
         self._reviewer = reviewer
-        self._plan_service = plan_service
+        self._plan_records = plan_records
         self._messages = messages
         self._tool_calls = tool_calls
         self._bus = bus
@@ -132,7 +132,7 @@ class LeadToolExecutor:
             if configuration.turbo:
                 active_plan = None
             else:
-                active_plan = await self._plan_service.get_active(session_id)
+                active_plan = await self._plan_records.get_active(session_id)
             plan_content = None
             if active_plan is not None:
                 plan_content = active_plan.content

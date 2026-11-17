@@ -56,7 +56,7 @@ from harness.app.uow_port import FenceCheck, SchedulerHints, UnitOfWork
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import ScopedGrant
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
-from permission.service import PermissionService
+from permission.actions import PermissionRules
 from runtime.agent import AgentRuntime
 from runtime.execution import cancel_turn
 from runtime.subagent import SessionFactory, SubAgentRunner
@@ -201,8 +201,8 @@ class Harness:
     - scoped_tools：作用域工具来源（如 MCP），主 Agent 运行时每回合经 TurnToolResolver 解析；
       为空时不做任何 I/O，策略全集就是 tools；
     - session_factory：打开独立数据库会话，后台执行、队友激活、并发成员与子代理启动器用它；
-    - sessions、memory、models、permissions：按数据库会话构造会话存储、记忆、模型解析器与权限服务；
-    - main_reviewer、subagent_reviewer：基于同一份权限服务构造主 Agent 与子代理的工具调用审核员；
+    - sessions、memory、models、permissions：按数据库会话构造会话存储、记忆、模型解析器与权限规则；
+    - main_reviewer、subagent_reviewer：基于同一份权限规则构造主 Agent 与子代理的工具调用审核员；
     - compact_model：会话没有解析出压缩模型时现建的模型；
     - subagent_model：.env 端点上按子代理规格覆盖的模型名，None 表示沿用场景模型；
     - subagent_launcher：按本装配构造 Agent 工具用的子代理启动器；
@@ -216,9 +216,9 @@ class Harness:
     sessions: Callable[[AsyncSession], SessionStore]
     memory: Callable[[AsyncSession], MemoryProvider]
     models: Callable[[AsyncSession], ModelResolver]
-    permissions: Callable[[AsyncSession], PermissionService]
-    main_reviewer: Callable[[PermissionService], ToolCallReviewer]
-    subagent_reviewer: Callable[[PermissionService], ToolCallReviewer]
+    permissions: Callable[[AsyncSession], PermissionRules]
+    main_reviewer: Callable[[PermissionRules], ToolCallReviewer]
+    subagent_reviewer: Callable[[PermissionRules], ToolCallReviewer]
     compact_model: Callable[[], ResolvedModel]
     subagent_model: Callable[[SubAgentSpec], str | None]
     subagent_launcher: Callable[[Harness], SubAgentLauncher]
@@ -243,10 +243,10 @@ class Harness:
         后台执行在独立数据库会话里重建运行时，只沿用这里显式传入的 llm、memory、sessions；
         没传的按新会话重新构造，与请求作用域的数据库会话脱钩。审核员不随后台执行传递。
         """
-        permission_service = self.permissions(db)
+        permission_rules = self.permissions(db)
         resolved_reviewer = reviewer
         if resolved_reviewer is None:
-            resolved_reviewer = self.main_reviewer(permission_service)
+            resolved_reviewer = self.main_reviewer(permission_rules)
         resolved_memory = memory
         if resolved_memory is None:
             resolved_memory = self.memory(db)
@@ -272,7 +272,7 @@ class Harness:
             reviewer=resolved_reviewer,
             memory=resolved_memory,
             sessions=resolved_sessions,
-            permission_service=permission_service,
+            permission_rules=permission_rules,
             models=self.models(db),
             tools=self.tools,
             tool_resolver=self.tool_resolver(),
@@ -479,7 +479,7 @@ def builtin_harness() -> Harness:
         sessions=DatabaseSessionStore,
         memory=BuiltinMemoryProvider,
         models=DatabaseModelResolver,
-        permissions=PermissionService,
+        permissions=PermissionRules,
         main_reviewer=lambda permissions: PolicyReviewer.for_main_agent(
             permissions, policy_source=tools
         ),

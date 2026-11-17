@@ -331,7 +331,8 @@ class UnitOfWork(Protocol):
 
 - 数据层没有 bus：产生通知的 Service 方法把事件值放进返回值交回（如 `TaskService.update` 返回带 task_snapshot 事件的结果），
   脚本汇总进 `Outcome.events`。CLAUDE.md「跨域事件推送责任属数据所属域」的实质不变：事件值仍由所属域构造，只是交回而不是 emit。
-- 现在 `TaskService.emit_snapshot` 推当前事务里未提交的数据（`task/service.py:25-35`），目标架构里快照一定在数据提交之后到达。
+- 第 2 步起 `TaskService` 的 create / update / claim_task 交回 `snapshot_event` 构造的快照（TaskChange、TaskClaim），调用方（任务工具、TeamService、`task/actions.py` 的 TaskSnapshots）
+  在原位置发出，推的仍是当前事务里未提交的数据；目标架构里快照随 Outcome.events 在数据提交之后到达。
 - 事件 offset 仍在 emit 时由 RunStreamBus 经独立短写预留（`runtime/execution.py:217-243`），emit 顺序就是 offset 顺序。
 - WakeHint 只 set 本进程调度器的 Event；丢了只多一个轮询周期的延迟（§9）。
 

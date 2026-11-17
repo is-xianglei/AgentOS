@@ -21,11 +21,11 @@ from harness.app.session_port import StoredSession, StoredTurn, TurnStateStore
 from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall
 from harness.domain.prompts.plan_mode import ENTER_PLAN_MODE_RESULT
+from interaction.actions import InteractionRecords
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
 from interaction.schemas import AskUserQuestionRequestPayload, InteractionRequestCreate
-from interaction.service import InteractionService
-from permission.service import PermissionService
-from plan.service import PlanService
+from permission.actions import PermissionRules
+from plan.actions import PlanRecords
 from runtime.execution import write_detached_run_end
 from runtime.tool_execution import (
     ROUTE_CHANGED_MESSAGE,
@@ -75,9 +75,9 @@ class InteractionFlow:
         configuration: TurnConfiguration,
         executor: LeadToolExecutor,
         sessions: TurnStateStore,
-        interaction_service: InteractionService,
-        plan_service: PlanService,
-        permission_service: PermissionService,
+        interaction_records: InteractionRecords,
+        plan_records: PlanRecords,
+        permission_rules: PermissionRules,
         tool_calls: ToolCallRecords,
         bus: StreamBus,
         user_id: int | None,
@@ -87,9 +87,9 @@ class InteractionFlow:
         self._configuration = configuration
         self._executor = executor
         self._sessions = sessions
-        self._interaction_service = interaction_service
-        self._plan_service = plan_service
-        self._permission_service = permission_service
+        self._interaction_records = interaction_records
+        self._plan_records = plan_records
+        self._permission_rules = permission_rules
         self._tool_calls = tool_calls
         self._bus = bus
         self._user_id = user_id
@@ -198,7 +198,7 @@ class InteractionFlow:
         )
 
         if existing_suspension is None:
-            suspension, request = await self._interaction_service.create_suspension_with_request(
+            suspension, request = await self._interaction_records.create_suspension_with_request(
                 session_id,
                 turn.id,
                 continuation,
@@ -207,7 +207,7 @@ class InteractionFlow:
             )
         else:
             suspension, request = (
-                await self._interaction_service.continue_suspension_with_request(
+                await self._interaction_records.continue_suspension_with_request(
                     existing_suspension.id,
                     continuation,
                     request_create,
@@ -288,7 +288,7 @@ class InteractionFlow:
         if kind == "enter_plan_mode":
             return {"message": "是否进入只读Plan Mode？"}
         if kind == "exit_plan_mode":
-            plan = await self._plan_service.get_active_required(session_id)
+            plan = await self._plan_records.get_active_required(session_id)
             return {
                 "plan_id": str(plan.id),
                 "plan": plan.content,
@@ -309,7 +309,7 @@ class InteractionFlow:
 
         session 是调用方已加锁读出的会话。返回暂停点所属轮次 ID,恢复执行沿用同一个轮次。
         """
-        current = await self._interaction_service.get_request_required(
+        current = await self._interaction_records.get_request_required(
             request_id,
             session_id=session_id,
         )
@@ -318,7 +318,7 @@ class InteractionFlow:
             raise AgentException.message("会话当前没有待处理的人工交互")
 
         normalized = await self._normalize_response(current, kind, response_payload)
-        request, suspension = await self._interaction_service.resolve_request(
+        request, suspension = await self._interaction_records.resolve_request(
             request_id,
             normalized,
             self._user_id,
@@ -402,7 +402,7 @@ class InteractionFlow:
         不再显示待处理交互;取消之后才订阅的客户端同样拿到该终态。
         """
         session = await self._sessions.ensure_interaction_resumable(session_id)
-        suspension = await self._interaction_service.get_suspension_required(
+        suspension = await self._interaction_records.get_suspension_required(
             suspension_id,
             session_id=session_id,
         )
@@ -412,7 +412,7 @@ class InteractionFlow:
         if turn.user_id != self._user_id or turn.workspace_id != self._workspace_id:
             raise AgentException.message("无权限取消该交互轮次", status_code=403)
 
-        suspension, requests = await self._interaction_service.cancel_suspension(
+        suspension, requests = await self._interaction_records.cancel_suspension(
             suspension_id,
             self._user_id,
             session_id=session_id,
@@ -440,11 +440,11 @@ class InteractionFlow:
         调用方先锁会话再调用：所有恢复者都按 Session -> Suspension 的顺序加锁，竞争者会在首个
         恢复事务提交后读取最新状态，不会重复应用工具或 Plan Mode 副作用。
         """
-        request = await self._interaction_service.get_request_required(
+        request = await self._interaction_records.get_request_required(
             request_id,
             session_id=session_id,
         )
-        suspension = await self._interaction_service.lock_suspension_required(
+        suspension = await self._interaction_records.lock_suspension_required(
             request.suspension_id,
             session_id=session_id,
         )
@@ -489,7 +489,7 @@ class InteractionFlow:
         point: ResumePoint,
     ) -> None:
         """用户取消提问：取消暂停点并把本轮中断，不再续跑。"""
-        _, requests = await self._interaction_service.cancel_suspension(
+        _, requests = await self._interaction_records.cancel_suspension(
             point.suspension.id,
             self._user_id,
             session_id=session_id,
@@ -511,13 +511,13 @@ class InteractionFlow:
         suspension: RuntimeSuspensionRecord,
     ) -> None:
         """同一批工具全部处理完：暂停点完结，会话与轮次回到 running，接着续跑主循环。"""
-        await self._interaction_service.mark_suspension_resolved(suspension.id)
+        await self._interaction_records.mark_suspension_resolved(suspension.id)
         await self._sessions.set_status(session, "running")
         await self._sessions.mark_turn_status(turn, "running")
 
     async def pending_interaction(self, session_id: int) -> SuspendedInteraction:
         """读取已提交的唯一待处理请求，用于幂等重放 SSE 通知。"""
-        pending = await self._interaction_service.get_pending(session_id)
+        pending = await self._interaction_records.get_pending(session_id)
         if pending is None:
             raise AgentException.message("会话没有可重放的人工交互")
         suspension, requests = pending
@@ -684,14 +684,14 @@ class InteractionFlow:
             target = replace(target, arguments=normalized)
             tool_calls[0] = target
         if decision == "always_allow":
-            await self._permission_service.add_always_allow(
+            await self._permission_rules.add_always_allow(
                 session_id,
                 target.tool_name,
                 response.get("always_scope", "session"),
                 workspace_id=self._workspace_id,
             )
         # 审批通过后执行的若是委派,同样按此刻的 Plan 状态计算本轮生效的工具名单。
-        active_plan = await self._plan_service.get_active(session_id)
+        active_plan = await self._plan_records.get_active(session_id)
         round_tool_names = self._configuration.tools_for_mode(active_plan is not None).names
         await self._executor.execute_one(
             session_id,
@@ -731,7 +731,7 @@ class InteractionFlow:
             )
             is_error = True
         else:
-            active_plan = await self._plan_service.get_active(turn.session_id)
+            active_plan = await self._plan_records.get_active(turn.session_id)
             if active_plan is None:
                 output = "只有Plan Mode中的规划访谈可以使用finish_plan_interview。"
             else:
@@ -760,7 +760,7 @@ class InteractionFlow:
         response: dict[str, Any],
     ) -> None:
         if response["decision"] == "approve":
-            await self._plan_service.enter(turn.session_id, turn.id)
+            await self._plan_records.enter(turn.session_id, turn.id)
             output = ENTER_PLAN_MODE_RESULT
             is_error = False
         else:
@@ -794,7 +794,7 @@ class InteractionFlow:
         feedback = response.get("feedback")
         if response["decision"] == "approve":
             allowed_prompts = request.request_payload.get("allowedPrompts") or []
-            plan = await self._plan_service.approve_exit(
+            plan = await self._plan_records.approve_exit(
                 turn.session_id,
                 turn.id,
                 self._user_id,
@@ -812,7 +812,7 @@ class InteractionFlow:
                 )
             is_error = False
         else:
-            plan = await self._plan_service.reject_exit(
+            plan = await self._plan_records.reject_exit(
                 turn.session_id,
                 feedback,
                 edited_plan,

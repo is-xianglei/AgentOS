@@ -55,7 +55,7 @@ from runtime.subagent import TeammateLaunch
 from session.repository import SessionRepository
 from session.service import SessionService
 from skill.service import SkillService
-from task.service import TaskService
+from task.actions import TaskSnapshots
 from team.service import CycleOutcome, TeamService
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
@@ -828,7 +828,7 @@ class _Fakes:
 
     # ---- 人工交互（恢复路径） ----
 
-    async def get_request_required(
+    def get_request_required(
         self, request_id: UUID, *, session_id: int | None = None
     ) -> SimpleNamespace:
         return SimpleNamespace(
@@ -838,7 +838,7 @@ class _Fakes:
             response_payload={"decision": "approve"},
         )
 
-    async def lock_suspension_required(
+    def lock_suspension_required(
         self, suspension_id: UUID, *, session_id: int | None = None
     ) -> SimpleNamespace:
         return SimpleNamespace(
@@ -851,7 +851,7 @@ class _Fakes:
             },
         )
 
-    async def mark_suspension_resolved(self, suspension_id: UUID) -> None:
+    def mark_suspension_resolved(self, suspension_id: UUID) -> None:
         self.world.record("interaction.mark_suspension_resolved", suspension_id=suspension_id)
 
     async def apply_interaction(self, *args: Any, **kwargs: Any) -> None:
@@ -1040,8 +1040,8 @@ def _install(
 
     monkeypatch.setattr(SkillService, "get_catalog", _returning_sync("- weekly-report: 周报写作指引"))
     monkeypatch.setattr(AgentDefinitionService, "list_delegate_catalog", _returning_sync(()))
-    monkeypatch.setattr(PlanService, "get_active", _returning(None))
-    monkeypatch.setattr(TaskService, "emit_snapshot", _returning(None))
+    monkeypatch.setattr(PlanService, "get_active", _returning_sync(None))
+    monkeypatch.setattr(TaskSnapshots, "emit_snapshot", _returning(None))
     for name in (
         "get_member",
         "claim_inbox",

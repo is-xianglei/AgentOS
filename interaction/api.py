@@ -85,7 +85,9 @@ async def get_pending_interaction(
     workspace_id: CurrentWorkspaceId,
 ):
     await _require_session_access(db, session_id, current_user.id, workspace_id)
-    pending = await InteractionService(db).get_pending_response(session_id)
+    pending = await db.run_sync(
+        lambda sync_db: InteractionService(sync_db).get_pending_response(session_id)
+    )
     return ok(pending, request)
 
 

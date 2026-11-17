@@ -90,7 +90,7 @@ class _RecordingBus:
         return {}
 
 
-class _FakeDb:
+class _FakeDb(RunSyncSession):
     async def commit(self) -> None:
         return None
 
@@ -253,7 +253,7 @@ def _script_permissions(
     evaluated_agent_types: list[str | None] = []
     executed: list[str] = []
 
-    async def _evaluate(
+    def _evaluate(
         self, session_id, tool_name, tool_input=None, agent_type=None, workspace_id=None, *, policy
     ):
         evaluated_agent_types.append(agent_type)

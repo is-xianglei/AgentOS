@@ -27,7 +27,7 @@ from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall
 from harness.domain.review import Decision, ReviewRequest, check_capability
 from harness.domain.tool import ToolOutput, ToolProfile
-from permission.service import PermissionService
+from permission.actions import PermissionRules
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
 
 pytestmark = pytest.mark.anyio
@@ -58,8 +58,8 @@ def _call(tool_name: str, arguments: dict[str, Any] | None = None) -> ToolCall:
     return ToolCall(id="t1", tool_name=tool_name, arguments=arguments or {})
 
 
-def _permission_service(behavior: str, calls: list[str] | None = None) -> PermissionService:
-    service = PermissionService(None)  # type: ignore[arg-type]
+def _permission_service(behavior: str, calls: list[str] | None = None) -> PermissionRules:
+    service = PermissionRules(None)  # type: ignore[arg-type]
 
     async def evaluate(_session_id, tool_name, _input=None, **_kwargs):
         if calls is not None:
@@ -70,12 +70,12 @@ def _permission_service(behavior: str, calls: list[str] | None = None) -> Permis
     return service
 
 
-def _main_reviewer(permission_service: PermissionService) -> PolicyReviewer:
+def _main_reviewer(permission_service: PermissionRules) -> PolicyReviewer:
     """主 Agent 规则链；平台工具集取内置工具集，与组装根注入的一致。"""
     return PolicyReviewer.for_main_agent(permission_service, policy_source=builtin_tool_set())
 
 
-def _subagent_reviewer(permission_service: PermissionService) -> PolicyReviewer:
+def _subagent_reviewer(permission_service: PermissionRules) -> PolicyReviewer:
     """子代理规则链；平台工具集同上。"""
     return PolicyReviewer.for_subagent(permission_service, policy_source=builtin_tool_set())
 
@@ -348,7 +348,7 @@ class _FakeReviewer(ToolCallReviewer):
 async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> None:
     reviewer = _FakeReviewer()
     runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=object(), reviewer=reviewer)
-    runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=None))
+    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime.sessions = SimpleNamespace(add_message=AsyncMock())
     runtime.bus = SimpleNamespace(emit=AsyncMock())
     executed: list[dict[str, Any]] = []

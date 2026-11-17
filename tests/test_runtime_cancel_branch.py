@@ -70,7 +70,7 @@ async def test_agent_cancel_defers_terminal_state_when_bound(
     monkeypatch.setattr(runtime, "_mark_abnormal_end", _spy(marked))
     monkeypatch.setattr(
         agent_module,
-        "TaskService",
+        "TaskSnapshots",
         lambda db, bus: SimpleNamespace(emit_snapshot=_noop),
     )
 

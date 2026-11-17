@@ -36,7 +36,7 @@ async def get_session_plan(
         raise AgentException.message("无权限访问该会话", status_code=403)
 
     # 会话从未进入过 Plan Mode 时返回 data=null。
-    plan = await PlanService(db).get_latest(session_id)
+    plan = await db.run_sync(lambda sync_db: PlanService(sync_db).get_latest(session_id))
     if plan is None:
         return ok(None, request)
     return ok(SessionPlanResponse.model_validate(plan), request)

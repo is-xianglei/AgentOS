@@ -11,7 +11,7 @@ from harness.domain.tool import (
     tool_policy,
 )
 from task.schemas import TaskResponse
-from task.service import TaskService
+from task.service import TaskChange, TaskService
 
 
 # ---------------------------------------------------------------------------
@@ -20,6 +20,12 @@ from task.service import TaskService
 def _task_data(task) -> dict[str, Any]:
     """将任务实体序列化为可直接 json.dumps 的字典。"""
     return TaskResponse.model_validate(task).model_dump(mode="json")
+
+
+async def _emit_snapshot(ctx: ToolContext, change: TaskChange) -> None:
+    """把任务服务交回的全量快照推给前端；没有事件流（ctx.bus 为空）时不推送。"""
+    if ctx.bus is not None:
+        await ctx.bus.emit(change.snapshot)
 
 
 # TaskList 文本中的状态标记;未知状态显示为 [?]。
@@ -54,15 +60,17 @@ class TaskCreateTool(PydanticTool):
     )
 
     async def run(self, args: TaskCreateInput, ctx: ToolContext) -> str:
-        service = TaskService(ctx.db, bus=ctx.bus)
-        task = await service.create(
-            session_id=ctx.session_id,
-            subject=args.subject,
-            description=args.description or "",
-            owner=ctx.principal_name or "lead",
-            blocked_by=args.blocked_by or [],
+        change = await ctx.db.run_sync(
+            lambda sync_db: TaskService(sync_db).create(
+                session_id=ctx.session_id,
+                subject=args.subject,
+                description=args.description or "",
+                owner=ctx.principal_name or "lead",
+                blocked_by=args.blocked_by or [],
+            )
         )
-        return json.dumps(_task_data(task), ensure_ascii=False)
+        await _emit_snapshot(ctx, change)
+        return json.dumps(_task_data(change.task), ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -84,8 +92,9 @@ class TaskGetTool(PydanticTool):
     )
 
     async def run(self, args: TaskGetInput, ctx: ToolContext) -> str:
-        service = TaskService(ctx.db)
-        task = await service.get(ctx.session_id, args.id)
+        task = await ctx.db.run_sync(
+            lambda sync_db: TaskService(sync_db).get(ctx.session_id, args.id)
+        )
         if task is None:
             return f"任务不存在: #{args.id}"
         return json.dumps(_task_data(task), ensure_ascii=False)
@@ -139,20 +148,22 @@ class TaskUpdateTool(PydanticTool):
     )
 
     async def run(self, args: TaskUpdateInput, ctx: ToolContext) -> str:
-        service = TaskService(ctx.db, bus=ctx.bus)
         # 调用方提交了 owner 才改负责人,且只能改成当前运行身份;未提交则不改。
-        task = await service.update(
-            session_id=ctx.session_id,
-            task_id=args.id,
-            subject=args.subject,
-            description=args.description,
-            status=args.status,
-            owner=ctx.principal_name if args.owner is not None else None,
-            blocked_by=args.blocked_by,
-            add_blocked_by=args.add_blocked_by,
-            remove_blocked_by=args.remove_blocked_by,
+        change = await ctx.db.run_sync(
+            lambda sync_db: TaskService(sync_db).update(
+                session_id=ctx.session_id,
+                task_id=args.id,
+                subject=args.subject,
+                description=args.description,
+                status=args.status,
+                owner=ctx.principal_name if args.owner is not None else None,
+                blocked_by=args.blocked_by,
+                add_blocked_by=args.add_blocked_by,
+                remove_blocked_by=args.remove_blocked_by,
+            )
         )
-        return json.dumps(_task_data(task), ensure_ascii=False)
+        await _emit_snapshot(ctx, change)
+        return json.dumps(_task_data(change.task), ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +185,9 @@ class TaskListTool(PydanticTool):
     )
 
     async def run(self, args: TaskListInput, ctx: ToolContext) -> str:
-        service = TaskService(ctx.db)
-        tasks = await service.list_by_session(ctx.session_id)
+        tasks = await ctx.db.run_sync(
+            lambda sync_db: TaskService(sync_db).list_by_session(ctx.session_id)
+        )
         if not tasks:
             return "(no tasks)"
 
