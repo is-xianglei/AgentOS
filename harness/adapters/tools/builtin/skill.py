@@ -4,7 +4,8 @@
 - SkillResourceTool(SkillResource):读取单个资源文件(文本内联,二进制只给描述)。
 - SkillRunTool(SkillRun):执行 scripts/ 下脚本,返回退出码 + 截断后的 stdout/stderr。
 
-均继承 harness.domain.tool.PydanticTool,run async 返回 str;经 ctx.db 构造 SkillService(ctx.db);
+均继承 harness.domain.tool.PydanticTool,run async 返回 str;读 Skill 经同步数据层 SkillService
+(第 2 步过渡期在 ctx.db 上 run_sync),脚本执行经动作层 skill.actions.run_script;
 领域错误在 run 内捕获转可读中文文本,不抛给框架。
 禁用的 skill 由 SkillService 拒绝访问,与不存在报同一条错误。
 """
@@ -12,6 +13,7 @@
 from pydantic import BaseModel, Field
 
 from core.errors import AgentException
+from core.executor import get_executor
 from harness.domain.tool import (
     ALL_PROFILES_AND_DELEGATE,
     PydanticTool,
@@ -19,6 +21,7 @@ from harness.domain.tool import (
     ToolProfile,
     tool_policy,
 )
+from skill.actions import run_script
 from skill.service import SkillService
 
 # Skill 工具由已绑定 Skill 自动注入；不允许普通 Agent 伪造基础工具绑定。
@@ -77,10 +80,13 @@ class SkillTool(PydanticTool):
     async def run(self, args: SkillInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.name, ctx):
             return _unknown_skill(args.name)
-        service = SkillService(ctx.db)
         try:
-            body = await service.load_body(ctx.workspace_id, args.name)
-            resources = await service.list_resources(ctx.workspace_id, args.name)
+            body = await ctx.db.run_sync(
+                lambda sync_db: SkillService(sync_db).load_body(ctx.workspace_id, args.name)
+            )
+            resources = await ctx.db.run_sync(
+                lambda sync_db: SkillService(sync_db).list_resources(ctx.workspace_id, args.name)
+            )
         except AgentException as exc:
             # skill 不存在、已禁用等领域错误统一转可读文本(不抛)。
             return f"错误:{exc.message}"
@@ -126,12 +132,13 @@ class SkillResourceTool(PydanticTool):
     async def run(self, args: SkillResourceInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.skill_name, ctx):
             return _unknown_skill(args.skill_name)
-        service = SkillService(ctx.db)
         try:
-            resource = await service.read_resource(
-                ctx.workspace_id,
-                args.skill_name,
-                args.relative_path,
+            resource = await ctx.db.run_sync(
+                lambda sync_db: SkillService(sync_db).read_resource(
+                    ctx.workspace_id,
+                    args.skill_name,
+                    args.relative_path,
+                )
             )
         except AgentException as exc:
             return f"错误:{exc.message}"
@@ -175,14 +182,15 @@ class SkillRunTool(PydanticTool):
     async def run(self, args: SkillRunInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.skill_name, ctx):
             return _unknown_skill(args.skill_name)
-        service = SkillService(ctx.db)
         try:
-            result = await service.run_script(
+            result = await run_script(
+                ctx.db,
                 ctx.workspace_id,
                 args.skill_name,
                 args.relative_path,
                 args.args,
                 args.stdin,
+                executor=get_executor(),
             )
         except AgentException as exc:
             return f"错误:{exc.message}"

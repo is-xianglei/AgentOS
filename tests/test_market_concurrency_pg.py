@@ -26,6 +26,7 @@ from market.repository import MarketRepository
 from market.service import MarketService
 from skill.parser import SkillBundle
 from skill.repository import SkillRepository
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -94,17 +95,19 @@ async def env() -> AsyncIterator[SimpleNamespace]:
             )
             content = f"---\nname: race-{suffix}\ndescription: 并发测试\n---\n\n正文\n"
             bundle = SkillBundle.from_content(content, {})
-            skill = await SkillRepository(db).save(
-                None,
-                workspace_id=workspace.id,
-                name=bundle.name,
-                description=bundle.description,
-                frontmatter=bundle.parsed.frontmatter,
-                version=bundle.version,
-                skill_hash=bundle.skill_hash,
-                content=bundle.content,
-                extra_files=bundle.extra_files,
-                actor_user_id=author.id,
+            skill = await db.run_sync(
+                lambda sync_db: SkillRepository(sync_db).save(
+                    None,
+                    workspace_id=workspace.id,
+                    name=bundle.name,
+                    description=bundle.description,
+                    frontmatter=bundle.parsed.frontmatter,
+                    version=bundle.version,
+                    skill_hash=bundle.skill_hash,
+                    content=bundle.content,
+                    extra_files=bundle.extra_files,
+                    actor_user_id=author.id,
+                )
             )
             await db.commit()
         yield SimpleNamespace(
@@ -128,13 +131,15 @@ async def env() -> AsyncIterator[SimpleNamespace]:
 
 
 async def _submit(session: AsyncSession, env: SimpleNamespace) -> int:
-    version = await MarketService(session).submit(
-        env.workspace_id,
-        env.author_id,
-        kind="skill",
-        source_id=env.skill_id,
-        category="data",
-        release_note=None,
+    version = await session.run_sync(
+        lambda sync_db: MarketService(sync_db).submit(
+            env.workspace_id,
+            env.author_id,
+            kind="skill",
+            source_id=env.skill_id,
+            category="data",
+            release_note=None,
+        )
     )
     return version.id
 
@@ -149,10 +154,16 @@ async def test_concurrent_reviews_only_one_takes_effect(env, second_action: str)
     second = AsyncSession(env.engine, expire_on_commit=False)
     try:
         # 先到者通过审核，持有条目行锁但还不提交。
-        await MarketService(first).approve_version(env.reviewer_id, version_id, None)
+        await first.run_sync(
+            lambda sync_db: MarketService(sync_db).approve_version(
+                env.reviewer_id,
+                version_id,
+                None,
+            )
+        )
         second_pid = await _backend_pid(second)
 
-        second_service = MarketService(second)
+        second_service = RunSyncProxy(second, MarketService)
         if second_action == "approve":
             second_call = second_service.approve_version(env.reviewer_id, version_id, None)
         else:
@@ -171,10 +182,14 @@ async def test_concurrent_reviews_only_one_takes_effect(env, second_action: str)
         await second.close()
 
     async with AsyncSession(env.engine, expire_on_commit=False) as check:
-        repo = MarketRepository(check)
-        version = await repo.get_version(version_id)
+        repo = RunSyncProxy(check, MarketRepository)
+        version = await check.run_sync(
+            lambda sync_db: MarketRepository(sync_db).get_version(version_id)
+        )
         assert version is not None
-        listing = await repo.get_listing(version.listing_id)
+        listing = await check.run_sync(
+            lambda sync_db: MarketRepository(sync_db).get_listing(version.listing_id)
+        )
         assert listing is not None
         assert (version.status, version.review_comment) == ("approved", None)
         assert (listing.status, listing.current_version_number) == ("listed", 1)
@@ -202,9 +217,18 @@ async def test_concurrent_first_submissions_one_gets_409(env) -> None:
         await second.close()
 
     async with AsyncSession(env.engine, expire_on_commit=False) as check:
-        repo = MarketRepository(check)
-        version = await repo.get_version(first_version_id)
+        repo = RunSyncProxy(check, MarketRepository)
+        version = await check.run_sync(
+            lambda sync_db: MarketRepository(sync_db).get_version(first_version_id)
+        )
         assert version is not None
-        listing = await repo.get_listing_by_source_for_update("skill", env.skill_id)
+        listing = await check.run_sync(
+            lambda sync_db: MarketRepository(sync_db).get_listing_by_source_for_update(
+                "skill",
+                env.skill_id,
+            )
+        )
         assert listing is not None and listing.id == version.listing_id
-        assert await repo.get_max_version_number(listing.id) == 1
+        assert await check.run_sync(
+            lambda sync_db: MarketRepository(sync_db).get_max_version_number(listing.id)
+        ) == 1

@@ -350,7 +350,12 @@ async def configure_turn(
         )
     if workspace_id is None:
         raise AgentException.message("缺少可信工作区上下文")
-    agent = await AgentDefinitionService(db).get_runtime_config(workspace_id, session_agent_id)
+    agent = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
+            workspace_id,
+            session_agent_id,
+        )
+    )
     return TurnConfiguration.for_agent(db, agent, **model_fields)
 
 
@@ -370,7 +375,9 @@ async def load_delegate_catalog(db: AsyncSession, workspace_id: int | None) -> s
     """
     if workspace_id is None:
         return None
-    entries = await AgentDefinitionService(db).list_delegate_catalog(workspace_id)
+    entries = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).list_delegate_catalog(workspace_id)
+    )
     lines: list[str] = []
     for entry in entries:
         # 描述可能含换行,压成一行,保证目录里一个 Agent 只占一行。

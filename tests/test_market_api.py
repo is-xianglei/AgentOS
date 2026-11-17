@@ -99,7 +99,7 @@ async def test_review_endpoints_reject_normal_user_with_403(client_factory) -> N
 async def test_review_list_is_open_to_platform_admin(client_factory, monkeypatch) -> None:
     calls: list[dict[str, Any]] = []
 
-    async def fake_list(self: MarketService, **kwargs: Any) -> dict[str, Any]:
+    def fake_list(self: MarketService, **kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
         return {"items": [], "total": 0, "limit": kwargs["limit"], "offset": kwargs["offset"]}
 
@@ -121,11 +121,11 @@ async def test_review_list_is_open_to_platform_admin(client_factory, monkeypatch
 async def test_detail_of_unlisted_listing_is_404_for_other_workspace(
     client_factory, monkeypatch, status: str
 ) -> None:
-    async def fake_get_listing(self: MarketRepository, listing_id: int) -> MarketListingRecord:
+    def fake_get_listing(self: MarketRepository, listing_id: int) -> MarketListingRecord:
         return _listing(status)
 
     # 当前工作区在这个条目上没有安装记录，也不是发布方：和这个条目无关。
-    async def fake_get_install(self: MarketRepository, listing_id: int, workspace_id: int) -> None:
+    def fake_get_install(self: MarketRepository, listing_id: int, workspace_id: int) -> None:
         return None
 
     monkeypatch.setattr(MarketRepository, "get_listing", fake_get_listing)
@@ -139,7 +139,7 @@ async def test_detail_of_unlisted_listing_is_404_for_other_workspace(
 
 
 async def test_install_of_delisted_listing_is_409(client_factory, monkeypatch) -> None:
-    async def fake_get_listing(self: MarketRepository, listing_id: int) -> MarketListingRecord:
+    def fake_get_listing(self: MarketRepository, listing_id: int) -> MarketListingRecord:
         return _listing("delisted")
 
     monkeypatch.setattr(MarketRepository, "get_listing", fake_get_listing)
@@ -179,20 +179,20 @@ async def test_unique_violation_on_submit_becomes_409_without_leaking(
 
     from skill.service import SkillService
 
-    async def fake_build_snapshot(self: SkillService, workspace_id: int, skill_id: int) -> dict:
+    def fake_build_snapshot(self: SkillService, workspace_id: int, skill_id: int) -> dict:
         content = "---\nname: data-cleaning\ndescription: 清洗\n---\n\n正文\n"
         return {"name": "data-cleaning", "content": content, "extra_files": {}, "skill_hash": "h"}
 
     # 当前工作区没有任何安装记录，源对象不是从市场装来的，提交才会走到锁定条目这一步。
-    async def fake_list_all_installs(
+    def fake_list_all_installs(
         self: MarketRepository, workspace_id: int
     ) -> list[MarketInstallRecord]:
         return []
 
-    async def fake_lock(self: MarketRepository, kind: str, source_id: int) -> None:
+    def fake_lock(self: MarketRepository, kind: str, source_id: int) -> None:
         return None
 
-    async def fake_create_listing(self: MarketRepository, **kwargs: Any) -> MarketListingRecord:
+    def fake_create_listing(self: MarketRepository, **kwargs: Any) -> MarketListingRecord:
         raise IntegrityError(
             "INSERT INTO market_listings SECRET-SQL", {}, Exception("uq_market_listings")
         )
@@ -217,7 +217,7 @@ async def test_unique_violation_on_submit_becomes_409_without_leaking(
 async def test_submit_rejects_unknown_category_with_400(client_factory, monkeypatch) -> None:
     from skill.service import SkillService
 
-    async def fake_build_snapshot(self: SkillService, workspace_id: int, skill_id: int) -> dict:
+    def fake_build_snapshot(self: SkillService, workspace_id: int, skill_id: int) -> dict:
         content = "---\nname: data-cleaning\ndescription: 清洗\n---\n\n正文\n"
         return {"name": "data-cleaning", "content": content, "extra_files": {}, "skill_hash": "h"}
 

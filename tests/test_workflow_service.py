@@ -39,7 +39,7 @@ class _FakeAgentDefinitionService:
         self.existing_ids = existing_ids
         self.calls: list[list[int]] = []
 
-    async def require_bindable_agent_ids(self, workspace_id, agent_ids):
+    def require_bindable_agent_ids(self, workspace_id, agent_ids):
         self.calls.append(list(agent_ids))
         missing = [agent_id for agent_id in agent_ids if agent_id not in self.existing_ids]
         if missing:
@@ -53,18 +53,18 @@ class _FakeRepo:
         self.created: list[dict] = []
         self.replaced: list[tuple[int, dict[int, int]]] = []
 
-    async def get_by_name(self, workspace_id, name, *, exclude_workflow_id=None):
+    def get_by_name(self, workspace_id, name, *, exclude_workflow_id=None):
         return None
 
-    async def create(self, **fields):
+    def create(self, **fields):
         self.created.append(fields)
         self.record = SimpleNamespace(id=7, agents=[], **fields)
         return self.record
 
-    async def replace_members(self, workflow_id, members):
+    def replace_members(self, workflow_id, members):
         self.replaced.append((workflow_id, members))
 
-    async def get(self, workspace_id, workflow_id):
+    def get(self, workspace_id, workflow_id):
         return self.record
 
 
@@ -79,8 +79,8 @@ def _build_service(
     return service
 
 
-async def _create(service: WorkflowService, members: list[WorkflowMemberInput]):
-    return await service.create_workflow(
+def _create(service: WorkflowService, members: list[WorkflowMemberInput]):
+    return service.create_workflow(
         workspace_id=1,
         actor_user_id=1,
         name="发布流程",
@@ -94,27 +94,27 @@ async def _create(service: WorkflowService, members: list[WorkflowMemberInput]):
 async def test_create_rejects_empty_members() -> None:
     service = _build_service(_FakeRepo(), _FakeAgentDefinitionService({1, 2}))
     with pytest.raises(AgentException, match="至少需要绑定1个成员"):
-        await _create(service, [])
+        _create(service, [])
 
 
 async def test_create_rejects_duplicated_agent() -> None:
     agent_definition_service = _FakeAgentDefinitionService({1, 2})
     service = _build_service(_FakeRepo(), agent_definition_service)
     with pytest.raises(AgentException, match="重复绑定"):
-        await _create(service, [WorkflowMemberInput(1, 0), WorkflowMemberInput(1, 1)])
+        _create(service, [WorkflowMemberInput(1, 0), WorkflowMemberInput(1, 1)])
     assert agent_definition_service.calls == []
 
 
 async def test_create_rejects_agent_outside_workspace() -> None:
     service = _build_service(_FakeRepo(), _FakeAgentDefinitionService({1}))
     with pytest.raises(AgentException, match="Agent不存在"):
-        await _create(service, [WorkflowMemberInput(1, 0), WorkflowMemberInput(9, 1)])
+        _create(service, [WorkflowMemberInput(1, 0), WorkflowMemberInput(9, 1)])
 
 
 async def test_create_persists_mode_value_and_members() -> None:
     repo = _FakeRepo()
     service = _build_service(repo, _FakeAgentDefinitionService({1, 2}))
-    record = await _create(service, [WorkflowMemberInput(2, 5), WorkflowMemberInput(1, 0)])
+    record = _create(service, [WorkflowMemberInput(2, 5), WorkflowMemberInput(1, 0)])
     assert record.id == 7
     assert repo.created[0]["mode"] == "sequential"
     assert repo.replaced == [(7, {2: 5, 1: 0})]
@@ -131,19 +131,19 @@ def _record(*, is_enabled: bool, members: list[tuple[int, int]]):
 async def test_require_runnable_rejects_disabled_and_missing() -> None:
     disabled = _build_service(_FakeRepo(_record(is_enabled=False, members=[])), None)
     with pytest.raises(AgentException, match="已停用") as exc_info:
-        await disabled.require_runnable(7, 1)
+        disabled.require_runnable(7, 1)
     assert exc_info.value.status_code == 409
 
     missing = _build_service(_FakeRepo(None), None)
     with pytest.raises(AgentException, match="不存在") as exc_info:
-        await missing.require_runnable(7, 1)
+        missing.require_runnable(7, 1)
     assert exc_info.value.status_code == 404
 
 
 async def test_get_run_members_sorted_by_sort_order_then_agent_id() -> None:
     record = _record(is_enabled=True, members=[(30, 1), (10, 1), (20, 0)])
     service = _build_service(_FakeRepo(record), None)
-    members = await service.get_run_members(7, 1)
+    members = service.get_run_members(7, 1)
     assert [(m.agent_id, m.sort_order) for m in members] == [(20, 0), (10, 1), (30, 1)]
 
 

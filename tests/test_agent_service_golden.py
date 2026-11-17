@@ -7,13 +7,14 @@
 以及 HTTP 状态码、关键响应头与响应体，与 tests/fixtures/agent_service_golden.py 的字面量逐项比对
 （含字典键序），并用 SHA-256 再校验字面量本身。
 字面量由阶段 6b 重构前的代码实际产出生成；此后只允许改动 import 与本文件「驱动」一节，
-字面量、情况、替身、观测与断言一个都不许改。
+字面量、情况、观测与断言一个都不许改；替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换
+（Workflow 前置校验改同步、经 run_sync 过渡调用，替身随之改同步，记账口径不变）。
 """
 
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -278,7 +279,7 @@ CASES: dict[str, Case] = {
 }
 
 
-# ---------- 替身与记录（不许改） ----------
+# ---------- 替身与记录（只在设计稿 §18 第 2 步按 §17 的原因替换） ----------
 
 
 class _World:
@@ -294,7 +295,10 @@ class _World:
 
 
 class _FakeDb:
-    """请求作用域的数据库会话替身：只记提交与回滚。"""
+    """请求作用域的数据库会话替身：只记提交与回滚。
+
+    run_sync 是第 2 步过渡写法的替身：把自身交给已改同步的数据层，自身不记账（不是事务动作）。
+    """
 
     def __init__(self, world: _World) -> None:
         self._world = world
@@ -304,6 +308,9 @@ class _FakeDb:
 
     async def rollback(self) -> None:
         self._world.record("db.rollback")
+
+    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return fn(self, *args, **kwargs)
 
 
 def _raise_case_error(error: tuple[str, int | None] | None) -> None:
@@ -333,7 +340,7 @@ def _session_fakes(world: _World) -> dict[str, Any]:
         )
         return not world.case.write_denied
 
-    async def require_runnable(self: Any, workflow_id: int, workspace_id: int) -> Any:
+    def require_runnable(self: Any, workflow_id: int, workspace_id: int) -> Any:
         world.record("workflow.require_runnable", workflow_id=workflow_id, workspace_id=workspace_id)
         _raise_case_error(world.case.workflow_error)
         return SimpleNamespace(id=workflow_id)

@@ -671,10 +671,10 @@ class _FakeAgentDefinitionService:
     def __init__(self, db: object) -> None:
         pass
 
-    async def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
+    def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
         return ()
 
-    async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+    def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
         return _agent_config(agent_id, "agent-model")
 
 
@@ -682,7 +682,7 @@ def _world(monkeypatch: pytest.MonkeyPatch, world: str) -> None:
     _apply(monkeypatch, _WORLD_SETTINGS[world])
     _use_endpoint(monkeypatch, _WORLD_ENDPOINTS[world])
     monkeypatch.setattr("runtime.turn_config.AgentDefinitionService", _FakeAgentDefinitionService)
-    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", AsyncMock(return_value=""))
+    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", Mock(return_value=""))
     # 环境段含工作目录与日期，固定下来，避免系统提示随运行目录或日期变化。
     monkeypatch.setattr("runtime.lead_loop.date", _FixedDate)
     monkeypatch.setattr("runtime.lead_loop.Path", SimpleNamespace(cwd=lambda: "/srv"))

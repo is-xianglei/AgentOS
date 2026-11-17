@@ -25,6 +25,7 @@ from skill.models import SkillRecord
 from skill.parser import SkillBundle, encode_file
 from skill.repository import SkillRepository
 from skill.service import SkillInstallDecision, SkillService
+from tests.fixtures.run_sync_session import RunSyncProxy
 from tools.models import ToolRecord
 from tools.repository import ToolCatalogRepository
 from tools.service import ToolCatalogService
@@ -129,21 +130,23 @@ async def _save_skill(
     workspace_id: int | None = None,
     enabled: bool = True,
 ) -> SkillRecord:
-    repo = SkillRepository(env.db)
-    record = await repo.save(
-        None,
-        workspace_id=workspace_id or env.workspace_id,
-        name=bundle.name,
-        description=bundle.description,
-        frontmatter=bundle.parsed.frontmatter,
-        version=bundle.version,
-        skill_hash=bundle.skill_hash,
-        content=bundle.content,
-        extra_files=bundle.extra_files,
-        actor_user_id=env.owner_id,
+    repo = RunSyncProxy(env.db, SkillRepository)
+    record = await env.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).save(
+            None,
+            workspace_id=workspace_id or env.workspace_id,
+            name=bundle.name,
+            description=bundle.description,
+            frontmatter=bundle.parsed.frontmatter,
+            version=bundle.version,
+            skill_hash=bundle.skill_hash,
+            content=bundle.content,
+            extra_files=bundle.extra_files,
+            actor_user_id=env.owner_id,
+        )
     )
     if not enabled:
-        await repo.set_enabled(record, False)
+        await env.db.run_sync(lambda sync_db: SkillRepository(sync_db).set_enabled(record, False))
     return record
 
 
@@ -160,16 +163,18 @@ async def _create_agent(
     tool_ids: list[int] = []
     for tool in tools:
         tool_ids.append(env.tool_ids[tool])
-    return await AgentDefinitionService(env.db).create_agent(
-        workspace_id=workspace_id or env.workspace_id,
-        actor_user_id=env.owner_id,
-        name=name,
-        description=f"{name}的描述",
-        system_prompt=f"你是{name}",
-        model_name=model_name,
-        is_enabled=is_enabled,
-        tool_ids=tool_ids,
-        skill_ids=list(skill_ids),
+    return await env.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).create_agent(
+            workspace_id=workspace_id or env.workspace_id,
+            actor_user_id=env.owner_id,
+            name=name,
+            description=f"{name}的描述",
+            system_prompt=f"你是{name}",
+            model_name=model_name,
+            is_enabled=is_enabled,
+            tool_ids=tool_ids,
+            skill_ids=list(skill_ids),
+        )
     )
 
 
@@ -178,9 +183,9 @@ def _count_skill_saves(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     saved_names: list[str] = []
     original_save = SkillRepository.save
 
-    async def counting_save(self: SkillRepository, record: Any, **kwargs: Any) -> SkillRecord:
+    def counting_save(self: SkillRepository, record: Any, **kwargs: Any) -> SkillRecord:
         saved_names.append(kwargs["name"])
-        return await original_save(self, record, **kwargs)
+        return original_save(self, record, **kwargs)
 
     monkeypatch.setattr(SkillRepository, "save", counting_save)
     return saved_names
@@ -304,7 +309,9 @@ async def test_build_skill_snapshot_has_bundle_fields_even_when_disabled(pg) -> 
     bundle = _bundle("data-cleaning")
     record = await _save_skill(pg, bundle, enabled=False)
 
-    snapshot = await SkillService(pg.db).build_snapshot(pg.workspace_id, record.id)
+    snapshot = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).build_snapshot(pg.workspace_id, record.id)
+    )
 
     assert snapshot == _snapshot(bundle)
 
@@ -313,30 +320,44 @@ async def test_build_skill_snapshot_rejects_other_workspace(pg) -> None:
     record = await _save_skill(pg, _bundle("outsider"), workspace_id=pg.other_workspace_id)
 
     with pytest.raises(AgentException) as exc_info:
-        await SkillService(pg.db).build_snapshot(pg.workspace_id, record.id)
+        await pg.db.run_sync(
+            lambda sync_db: SkillService(sync_db).build_snapshot(pg.workspace_id, record.id)
+        )
 
     assert exc_info.value.status_code == 404
 
 
 async def test_preview_install_covers_create_restore_reuse_conflict(pg) -> None:
-    service = SkillService(pg.db)
-    repo = SkillRepository(pg.db)
+    service = RunSyncProxy(pg.db, SkillService)
+    repo = RunSyncProxy(pg.db, SkillRepository)
     restored = await _save_skill(pg, _bundle("restored"))
-    await repo.soft_delete(restored)
+    await pg.db.run_sync(lambda sync_db: SkillRepository(sync_db).soft_delete(restored))
     reused = await _save_skill(pg, _bundle("reused"))
     conflicted = await _save_skill(pg, _bundle("conflicted", body="本地改过的正文"))
 
-    create = await service.preview_install_from_snapshot(
-        pg.workspace_id, _snapshot(_bundle("brand-new"))
+    create = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
+            pg.workspace_id,
+            _snapshot(_bundle("brand-new")),
+        )
     )
-    restore = await service.preview_install_from_snapshot(
-        pg.workspace_id, _snapshot(_bundle("restored"))
+    restore = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
+            pg.workspace_id,
+            _snapshot(_bundle("restored")),
+        )
     )
-    reuse = await service.preview_install_from_snapshot(
-        pg.workspace_id, _snapshot(_bundle("reused"))
+    reuse = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
+            pg.workspace_id,
+            _snapshot(_bundle("reused")),
+        )
     )
-    conflict = await service.preview_install_from_snapshot(
-        pg.workspace_id, _snapshot(_bundle("conflicted"))
+    conflict = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
+            pg.workspace_id,
+            _snapshot(_bundle("conflicted")),
+        )
     )
 
     assert create == SkillInstallDecision(name="brand-new", action="create", skill_id=None)
@@ -346,33 +367,53 @@ async def test_preview_install_covers_create_restore_reuse_conflict(pg) -> None:
         name="conflicted", action="conflict", skill_id=conflicted.id
     )
     # 预览只读：要新建的没有落库，软删的仍是软删。
-    assert await repo.get_by_name(pg.workspace_id, "brand-new") is None
-    assert await repo.get_by_name(pg.workspace_id, "restored") is None
+    assert await pg.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(pg.workspace_id, "brand-new")
+    ) is None
+    assert await pg.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(pg.workspace_id, "restored")
+    ) is None
 
 
 async def test_install_from_snapshot_creates_restores_and_reuses(pg, monkeypatch) -> None:
-    service = SkillService(pg.db)
-    repo = SkillRepository(pg.db)
+    service = RunSyncProxy(pg.db, SkillService)
+    repo = RunSyncProxy(pg.db, SkillRepository)
     restored = await _save_skill(pg, _bundle("restored", body="删除前的旧正文"))
-    await repo.soft_delete(restored)
+    await pg.db.run_sync(lambda sync_db: SkillRepository(sync_db).soft_delete(restored))
     reused = await _save_skill(pg, _bundle("reused"))
     saved_names = _count_skill_saves(monkeypatch)
 
-    create = await service.install_from_snapshot(
-        pg.workspace_id, pg.owner_id, _snapshot(_bundle("brand-new"))
+    create = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).install_from_snapshot(
+            pg.workspace_id,
+            pg.owner_id,
+            _snapshot(_bundle("brand-new")),
+        )
     )
-    restore = await service.install_from_snapshot(
-        pg.workspace_id, pg.owner_id, _snapshot(_bundle("restored"))
+    restore = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).install_from_snapshot(
+            pg.workspace_id,
+            pg.owner_id,
+            _snapshot(_bundle("restored")),
+        )
     )
-    reuse = await service.install_from_snapshot(
-        pg.workspace_id, pg.owner_id, _snapshot(_bundle("reused"))
+    reuse = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).install_from_snapshot(
+            pg.workspace_id,
+            pg.owner_id,
+            _snapshot(_bundle("reused")),
+        )
     )
 
-    created = await repo.get_by_name(pg.workspace_id, "brand-new")
+    created = await pg.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(pg.workspace_id, "brand-new")
+    )
     assert created is not None and created.is_enabled
     assert create == SkillInstallDecision(name="brand-new", action="create", skill_id=created.id)
     # 恢复沿用原 ID，内容换成快照里的。
-    revived = await repo.get_by_id(pg.workspace_id, restored.id)
+    revived = await pg.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_id(pg.workspace_id, restored.id)
+    )
     assert restore == SkillInstallDecision(name="restored", action="restore", skill_id=restored.id)
     assert revived is not None
     assert revived.skill_hash == _bundle("restored").skill_hash
@@ -386,21 +427,31 @@ async def test_install_from_snapshot_rejects_conflict_without_writing(pg, monkey
     saved_names = _count_skill_saves(monkeypatch)
 
     with pytest.raises(AgentException) as exc_info:
-        await SkillService(pg.db).install_from_snapshot(
-            pg.workspace_id, pg.owner_id, _snapshot(_bundle("conflicted"))
+        await pg.db.run_sync(
+            lambda sync_db: SkillService(sync_db).install_from_snapshot(
+                pg.workspace_id,
+                pg.owner_id,
+                _snapshot(_bundle("conflicted")),
+            )
         )
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.details == {"name": "conflicted"}
     assert saved_names == []
-    current = await SkillRepository(pg.db).get_by_name(pg.workspace_id, "conflicted")
+    current = await pg.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(pg.workspace_id, "conflicted")
+    )
     assert current is not None and current.skill_hash == local.skill_hash
 
 
 async def test_install_from_snapshot_requires_write_access(pg) -> None:
     with pytest.raises(AgentException) as exc_info:
-        await SkillService(pg.db).install_from_snapshot(
-            pg.workspace_id, pg.member_id, _snapshot(_bundle("brand-new"))
+        await pg.db.run_sync(
+            lambda sync_db: SkillService(sync_db).install_from_snapshot(
+                pg.workspace_id,
+                pg.member_id,
+                _snapshot(_bundle("brand-new")),
+            )
         )
 
     assert exc_info.value.status_code == 403
@@ -411,22 +462,37 @@ async def test_snapshot_with_mismatched_hash_is_rejected(pg) -> None:
     snapshot["skill_hash"] = "0" * 64
 
     with pytest.raises(AgentException) as exc_info:
-        await SkillService(pg.db).preview_install_from_snapshot(pg.workspace_id, snapshot)
+        await pg.db.run_sync(
+            lambda sync_db: SkillService(sync_db).preview_install_from_snapshot(
+                pg.workspace_id,
+                snapshot,
+            )
+        )
 
     assert exc_info.value.status_code == 400
 
 
 async def test_overwrite_from_snapshot_replaces_content_and_is_idempotent(pg, monkeypatch) -> None:
-    service = SkillService(pg.db)
+    service = RunSyncProxy(pg.db, SkillService)
     record = await _save_skill(pg, _bundle("managed", body="第一版"))
     new_bundle = _bundle("managed", body="第二版")
 
-    updated = await service.overwrite_from_snapshot(
-        pg.workspace_id, record.id, pg.owner_id, _snapshot(new_bundle)
+    updated = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).overwrite_from_snapshot(
+            pg.workspace_id,
+            record.id,
+            pg.owner_id,
+            _snapshot(new_bundle),
+        )
     )
     saved_names = _count_skill_saves(monkeypatch)
-    again = await service.overwrite_from_snapshot(
-        pg.workspace_id, record.id, pg.owner_id, _snapshot(new_bundle)
+    again = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).overwrite_from_snapshot(
+            pg.workspace_id,
+            record.id,
+            pg.owner_id,
+            _snapshot(new_bundle),
+        )
     )
 
     assert updated.id == record.id
@@ -438,20 +504,35 @@ async def test_overwrite_from_snapshot_replaces_content_and_is_idempotent(pg, mo
 
 
 async def test_overwrite_from_snapshot_failure_paths(pg) -> None:
-    service = SkillService(pg.db)
+    service = RunSyncProxy(pg.db, SkillService)
     record = await _save_skill(pg, _bundle("managed"))
 
     with pytest.raises(AgentException) as name_mismatch:
-        await service.overwrite_from_snapshot(
-            pg.workspace_id, record.id, pg.owner_id, _snapshot(_bundle("other-name"))
+        await pg.db.run_sync(
+            lambda sync_db: SkillService(sync_db).overwrite_from_snapshot(
+                pg.workspace_id,
+                record.id,
+                pg.owner_id,
+                _snapshot(_bundle("other-name")),
+            )
         )
     with pytest.raises(AgentException) as missing:
-        await service.overwrite_from_snapshot(
-            pg.workspace_id, -1, pg.owner_id, _snapshot(_bundle("managed"))
+        await pg.db.run_sync(
+            lambda sync_db: SkillService(sync_db).overwrite_from_snapshot(
+                pg.workspace_id,
+                -1,
+                pg.owner_id,
+                _snapshot(_bundle("managed")),
+            )
         )
     with pytest.raises(AgentException) as no_access:
-        await service.overwrite_from_snapshot(
-            pg.workspace_id, record.id, pg.member_id, _snapshot(_bundle("managed"))
+        await pg.db.run_sync(
+            lambda sync_db: SkillService(sync_db).overwrite_from_snapshot(
+                pg.workspace_id,
+                record.id,
+                pg.member_id,
+                _snapshot(_bundle("managed")),
+            )
         )
 
     assert name_mismatch.value.status_code == 400
@@ -463,11 +544,14 @@ async def test_skill_filter_existing_ids(pg) -> None:
     live = await _save_skill(pg, _bundle("live"))
     disabled = await _save_skill(pg, _bundle("disabled"), enabled=False)
     deleted = await _save_skill(pg, _bundle("deleted"))
-    await SkillRepository(pg.db).soft_delete(deleted)
+    await pg.db.run_sync(lambda sync_db: SkillRepository(sync_db).soft_delete(deleted))
     outsider = await _save_skill(pg, _bundle("outsider"), workspace_id=pg.other_workspace_id)
 
-    existing = await SkillService(pg.db).filter_existing_ids(
-        pg.workspace_id, [live.id, disabled.id, deleted.id, outsider.id, -1]
+    existing = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).filter_existing_ids(
+            pg.workspace_id,
+            [live.id, disabled.id, deleted.id, outsider.id, -1],
+        )
     )
 
     assert existing == {live.id, disabled.id}
@@ -487,7 +571,9 @@ async def test_build_agent_snapshot(pg) -> None:
         model_name="author-model",
     )
 
-    snapshot = await AgentDefinitionService(pg.db).build_snapshot(pg.workspace_id, agent.id)
+    snapshot = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).build_snapshot(pg.workspace_id, agent.id)
+    )
 
     # 不带 model_name；已禁用的 Skill 也在内；两个列表都排好序。
     assert snapshot == {
@@ -505,35 +591,63 @@ async def test_build_agent_snapshot_rejects_other_workspace(pg) -> None:
     outsider = await _create_agent(pg, "别家", workspace_id=pg.other_workspace_id)
 
     with pytest.raises(AgentException) as exc_info:
-        await AgentDefinitionService(pg.db).build_snapshot(pg.workspace_id, outsider.id)
+        await pg.db.run_sync(
+            lambda sync_db: AgentDefinitionService(sync_db).build_snapshot(
+                pg.workspace_id,
+                outsider.id,
+            )
+        )
 
     assert exc_info.value.status_code == 404
 
 
 async def test_is_name_taken_counts_disabled_but_not_deleted(pg) -> None:
-    service = AgentDefinitionService(pg.db)
+    service = RunSyncProxy(pg.db, AgentDefinitionService)
     await _create_agent(pg, "在用")
     await _create_agent(pg, "已停用", is_enabled=False)
     deleted = await _create_agent(pg, "已删除")
-    await service.delete_agent(pg.workspace_id, deleted.id, pg.owner_id)
+    await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).delete_agent(
+            pg.workspace_id,
+            deleted.id,
+            pg.owner_id,
+        )
+    )
     await _create_agent(pg, "别家", workspace_id=pg.other_workspace_id)
 
-    assert await service.is_name_taken(pg.workspace_id, "在用") is True
-    assert await service.is_name_taken(pg.workspace_id, "已停用") is True
-    assert await service.is_name_taken(pg.workspace_id, "已删除") is False
-    assert await service.is_name_taken(pg.workspace_id, "别家") is False
+    assert await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).is_name_taken(pg.workspace_id, "在用")
+    ) is True
+    assert await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).is_name_taken(pg.workspace_id, "已停用")
+    ) is True
+    assert await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).is_name_taken(pg.workspace_id, "已删除")
+    ) is False
+    assert await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).is_name_taken(pg.workspace_id, "别家")
+    ) is False
 
 
 async def test_agent_filter_existing_ids(pg) -> None:
-    service = AgentDefinitionService(pg.db)
+    service = RunSyncProxy(pg.db, AgentDefinitionService)
     live = await _create_agent(pg, "在用")
     disabled = await _create_agent(pg, "已停用", is_enabled=False)
     deleted = await _create_agent(pg, "已删除")
-    await service.delete_agent(pg.workspace_id, deleted.id, pg.owner_id)
+    await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).delete_agent(
+            pg.workspace_id,
+            deleted.id,
+            pg.owner_id,
+        )
+    )
     outsider = await _create_agent(pg, "别家", workspace_id=pg.other_workspace_id)
 
-    existing = await service.filter_existing_ids(
-        pg.workspace_id, [live.id, disabled.id, deleted.id, outsider.id, -1]
+    existing = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).filter_existing_ids(
+            pg.workspace_id,
+            [live.id, disabled.id, deleted.id, outsider.id, -1],
+        )
     )
 
     assert existing == {live.id, disabled.id}
@@ -551,14 +665,16 @@ async def test_overwrite_for_upgrade_keeps_local_settings(pg) -> None:
         is_enabled=False,
     )
 
-    upgraded = await AgentDefinitionService(pg.db).overwrite_for_upgrade(
-        pg.workspace_id,
-        agent.id,
-        pg.owner_id,
-        description="新描述",
-        system_prompt="新提示词",
-        tool_ids=[pg.tool_ids["Grep"], pg.tool_ids["Write"]],
-        skill_ids=[new_skill.id],
+    upgraded = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).overwrite_for_upgrade(
+            pg.workspace_id,
+            agent.id,
+            pg.owner_id,
+            description="新描述",
+            system_prompt="新提示词",
+            tool_ids=[pg.tool_ids["Grep"], pg.tool_ids["Write"]],
+            skill_ids=[new_skill.id],
+        )
     )
 
     assert upgraded.name == "本地名称"
@@ -573,24 +689,44 @@ async def test_overwrite_for_upgrade_keeps_local_settings(pg) -> None:
 
 
 async def test_overwrite_for_upgrade_failure_paths(pg) -> None:
-    service = AgentDefinitionService(pg.db)
+    service = RunSyncProxy(pg.db, AgentDefinitionService)
     agent = await _create_agent(pg, "被升级")
 
     with pytest.raises(AgentException) as no_access:
-        await service.overwrite_for_upgrade(
-            pg.workspace_id, agent.id, pg.member_id,
-            description="新描述", system_prompt="新提示词", tool_ids=[], skill_ids=[],
+        await pg.db.run_sync(
+            lambda sync_db: AgentDefinitionService(sync_db).overwrite_for_upgrade(
+                pg.workspace_id,
+                agent.id,
+                pg.member_id,
+                description="新描述",
+                system_prompt="新提示词",
+                tool_ids=[],
+                skill_ids=[],
+            )
         )
     with pytest.raises(AgentException) as missing:
-        await service.overwrite_for_upgrade(
-            pg.workspace_id, -1, pg.owner_id,
-            description="新描述", system_prompt="新提示词", tool_ids=[], skill_ids=[],
+        await pg.db.run_sync(
+            lambda sync_db: AgentDefinitionService(sync_db).overwrite_for_upgrade(
+                pg.workspace_id,
+                -1,
+                pg.owner_id,
+                description="新描述",
+                system_prompt="新提示词",
+                tool_ids=[],
+                skill_ids=[],
+            )
         )
     with pytest.raises(AgentException) as forbidden_tool:
-        await service.overwrite_for_upgrade(
-            pg.workspace_id, agent.id, pg.owner_id,
-            description="新描述", system_prompt="新提示词",
-            tool_ids=[pg.tool_ids["SkillRun"]], skill_ids=[],
+        await pg.db.run_sync(
+            lambda sync_db: AgentDefinitionService(sync_db).overwrite_for_upgrade(
+                pg.workspace_id,
+                agent.id,
+                pg.owner_id,
+                description="新描述",
+                system_prompt="新提示词",
+                tool_ids=[pg.tool_ids["SkillRun"]],
+                skill_ids=[],
+            )
         )
 
     assert no_access.value.status_code == 403

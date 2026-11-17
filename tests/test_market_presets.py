@@ -6,7 +6,8 @@ import pytest
 
 import database.registry  # noqa: F401  构造 ORM 相关对象前需全部映射在册
 from core.errors import AgentException
-from market.presets import PRESETS_DIR, check_preset_tools, load_presets
+from market.actions import PRESETS_DIR, load_presets
+from market.presets import check_preset_tools
 from skill.parser import SkillBundle
 from tools.service import ToolKeyResolution
 

@@ -2,8 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import Session, defer
 
 from skill.models import SkillRecord
 
@@ -17,26 +16,26 @@ def _metadata_only() -> tuple[Any, ...]:
 
 
 class SkillRepository:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
-    async def get_by_id(self, workspace_id: int, skill_id: int) -> SkillRecord | None:
+    def get_by_id(self, workspace_id: int, skill_id: int) -> SkillRecord | None:
         """按 ID 取未软删整行;带工作区条件,别的工作区的 ID 与不存在同样返回 None。"""
         stmt = select(SkillRecord).where(
             SkillRecord.workspace_id == workspace_id,
             SkillRecord.id == skill_id,
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_by_name(self, workspace_id: int, name: str) -> SkillRecord | None:
+    def get_by_name(self, workspace_id: int, name: str) -> SkillRecord | None:
         """按 name 取未软删整行(含正文与附属文件),供运行时按名访问。"""
         stmt = select(SkillRecord).where(
             SkillRecord.workspace_id == workspace_id,
             SkillRecord.name == name,
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_by_name_including_deleted(
+    def get_by_name_including_deleted(
         self,
         workspace_id: int,
         name: str,
@@ -48,9 +47,9 @@ class SkillRepository:
             .where(SkillRecord.workspace_id == workspace_id, SkillRecord.name == name)
             .execution_options(include_deleted=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def lock_by_name(self, workspace_id: int, name: str) -> SkillRecord | None:
+    def lock_by_name(self, workspace_id: int, name: str) -> SkillRecord | None:
         """按 name 加行锁读取,含已软删行;供新建前判重与复活。
 
         行锁让并发复活同一软删行串行化,后到者读到已复活的行而判为冲突;
@@ -64,9 +63,9 @@ class SkillRepository:
             # 复活需读到已软删行,故显式关闭本次过滤。
             .execution_options(include_deleted=True, populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_enabled(
+    def list_enabled(
         self,
         workspace_id: int,
         skill_ids: list[int] | None = None,
@@ -80,9 +79,9 @@ class SkillRepository:
         if skill_ids is not None:
             stmt = stmt.where(SkillRecord.id.in_(skill_ids))
         stmt = stmt.order_by(SkillRecord.created_at.desc())
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_all(self, workspace_id: int) -> list[SkillRecord]:
+    def list_all(self, workspace_id: int) -> list[SkillRecord]:
         """列出全部未软删 skill 元数据(含禁用),按创建时间倒序,供列表接口用。"""
         stmt = (
             select(SkillRecord)
@@ -90,9 +89,9 @@ class SkillRepository:
             .where(SkillRecord.workspace_id == workspace_id)
             .order_by(SkillRecord.created_at.desc())
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_by_ids(self, workspace_id: int, skill_ids: list[int]) -> list[SkillRecord]:
+    def list_by_ids(self, workspace_id: int, skill_ids: list[int]) -> list[SkillRecord]:
         """按 ID 取未软删 skill 元数据(含禁用)。"""
         if not skill_ids:
             return []
@@ -101,9 +100,9 @@ class SkillRepository:
             .options(*_metadata_only())
             .where(SkillRecord.workspace_id == workspace_id, SkillRecord.id.in_(skill_ids))
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_existing_ids(self, skill_ids: list[int]) -> list[int]:
+    def list_existing_ids(self, skill_ids: list[int]) -> list[int]:
         """不限工作区，返回其中未软删除的 Skill ID；只查 ID 列，不加载整行。"""
         if not skill_ids:
             return []
@@ -111,9 +110,9 @@ class SkillRepository:
             SkillRecord.id.in_(skill_ids),
             SkillRecord.is_deleted.is_(False),
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def save(
+    def save(
         self,
         record: SkillRecord | None,
         *,
@@ -153,18 +152,18 @@ class SkillRepository:
         record.skill_hash = skill_hash
         record.content = content
         record.extra_files = extra_files
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def set_enabled(self, record: SkillRecord, enabled: bool) -> SkillRecord:
+    def set_enabled(self, record: SkillRecord, enabled: bool) -> SkillRecord:
         record.is_enabled = enabled
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def soft_delete(self, record: SkillRecord) -> None:
+    def soft_delete(self, record: SkillRecord) -> None:
         """软删除:置 is_deleted=True/deleted_at=now。"""
         record.is_deleted = True
         record.deleted_at = datetime.now(UTC)
-        await self.db.flush()
+        self.db.flush()

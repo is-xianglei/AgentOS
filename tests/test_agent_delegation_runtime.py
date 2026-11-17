@@ -6,7 +6,7 @@
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -23,6 +23,7 @@ from harness.domain.tool import ToolOutput
 from runtime.agent import AgentRuntime
 from runtime.turn_config import TurnConfiguration
 from tests.fixtures.harness_factory import make_agent_runtime, platform_tools
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -76,7 +77,8 @@ def test_empty_delegate_catalog_is_not_injected(catalog: str | None) -> None:
 
 def _loop_runtime(llm: _FakeLLM, delegate_catalog: str | None) -> AgentRuntime:
     """真实 __init__ 的非极速运行时，换掉 _run_llm_loop 用到的数据库、会话、记忆与 Plan 依赖。"""
-    db: Any = SimpleNamespace(commit=AsyncMock())
+    db: Any = RunSyncSession()
+    db.commit = AsyncMock()
     runtime = make_agent_runtime(db, workspace_id=2, llm=llm)
     runtime.configuration = TurnConfiguration.for_lead(
         db,
@@ -104,7 +106,7 @@ async def test_run_llm_loop_injects_loaded_catalog_only(
     monkeypatch: pytest.MonkeyPatch,
     catalog: str | None,
 ) -> None:
-    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", AsyncMock(return_value=""))
+    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", Mock(return_value=""))
     llm = _FakeLLM()
     runtime = _loop_runtime(llm, catalog)
 
@@ -137,13 +139,13 @@ def _install_agent_definition_service(
         def __init__(self, db: object) -> None:
             pass
 
-        async def list_delegate_catalog(
+        def list_delegate_catalog(
             self, workspace_id: int
         ) -> tuple[DelegateCatalogEntry, ...]:
             catalog_requests.append(workspace_id)
             return entries
 
-        async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+        def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
             return AgentRuntimeConfig(
                 agent_id=agent_id,
                 system_prompt="你是审稿人",
@@ -166,7 +168,7 @@ _ENTRIES = (
 
 
 def _configure_runtime(workspace_id: int | None) -> AgentRuntime:
-    db: Any = object()
+    db: Any = RunSyncSession()
     llm: Any = _FakeLLM()
     return make_agent_runtime(db, user_id=1, workspace_id=workspace_id, llm=llm)
 

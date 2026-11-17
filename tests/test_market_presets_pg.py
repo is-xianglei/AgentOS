@@ -22,7 +22,8 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 from agent.service import AgentDefinitionService
 from core.config import settings
 from core.errors import AgentException
-from market.presets import REMOVED_REASON, PresetSyncOutcome, load_presets, sync_official_presets
+from market.actions import load_presets, sync_official_presets
+from market.presets import REMOVED_REASON, PresetSyncOutcome
 from market.repository import MarketRepository
 from market.service import compute_snapshot_hash
 from skill.parser import SkillBundle, build_skill_zip
@@ -151,19 +152,25 @@ async def test_sync_creates_updates_removes_and_restores(pg, tmp_path: Path) -> 
     for preset in load_presets(root):
         expected[(preset.kind, preset.key)] = preset.snapshot
     for key, outcome in first.items():
-        listing = await repo.get_listing(outcome.listing_id)
+        listing = await pg.db.run_sync(
+            lambda sync_db: MarketRepository(sync_db).get_listing(outcome.listing_id)
+        )
         assert listing is not None
         assert (listing.is_official, listing.official_key) == (True, key[1])
         assert listing.status == "listed"
         assert (listing.publisher_workspace_id, listing.created_by_user_id) == (None, None)
         assert (listing.current_version_number, listing.category) == (1, "office")
-        version = await repo.get_version_by_number(listing.id, 1)
+        version = await pg.db.run_sync(
+            lambda sync_db: MarketRepository(sync_db).get_version_by_number(listing.id, 1)
+        )
         assert version is not None
         assert version.status == "approved"
         assert (version.submitted_by_user_id, version.reviewed_by_user_id) == (None, None)
         assert version.snapshot == expected[key]
         assert version.snapshot_hash == compute_snapshot_hash(expected[key])
-    agent_listing = await repo.get_listing(first[agent_key_pair].listing_id)
+    agent_listing = await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_listing(first[agent_key_pair].listing_id)
+    )
     assert agent_listing is not None
     assert (agent_listing.name, agent_listing.summary) == (f"纪要助手{agent_key}", "整理会议纪要")
 
@@ -171,8 +178,16 @@ async def test_sync_creates_updates_removes_and_restores(pg, tmp_path: Path) -> 
     second = await _sync(pg, root)
 
     assert _actions(second) == {skill_key: "unchanged", agent_key_pair: "unchanged"}
-    assert await repo.get_max_version_number(first[skill_key].listing_id) == 1
-    assert await repo.get_max_version_number(first[agent_key_pair].listing_id) == 1
+    assert await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_max_version_number(
+            first[skill_key].listing_id,
+        )
+    ) == 1
+    assert await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_max_version_number(
+            first[agent_key_pair].listing_id,
+        )
+    ) == 1
 
     # 3. Skill 内容变了：Skill 条目新增版本 2；内嵌它的 Agent 快照也变了，同样新增版本 2。
     _write_skill(root, skill_name, "第二版正文")
@@ -181,7 +196,12 @@ async def test_sync_creates_updates_removes_and_restores(pg, tmp_path: Path) -> 
     assert _actions(third) == {skill_key: "updated", agent_key_pair: "updated"}
     assert third[skill_key].version_number == 2
     assert third[agent_key_pair].version_number == 2
-    agent_v2 = await repo.get_version_by_number(first[agent_key_pair].listing_id, 2)
+    agent_v2 = await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_version_by_number(
+            first[agent_key_pair].listing_id,
+            2,
+        )
+    )
     assert agent_v2 is not None
     assert "第二版正文" in agent_v2.snapshot["skills"][0]["content"]
 
@@ -190,7 +210,9 @@ async def test_sync_creates_updates_removes_and_restores(pg, tmp_path: Path) -> 
     fourth = await _sync(pg, root)
 
     assert _actions(fourth) == {skill_key: "unchanged", agent_key_pair: "removed"}
-    removed = await repo.get_listing(first[agent_key_pair].listing_id)
+    removed = await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_listing(first[agent_key_pair].listing_id)
+    )
     assert removed is not None
     assert (removed.status, removed.status_reason) == ("removed", REMOVED_REASON)
     # 已经是 removed 的，再同步一次不重复处理。
@@ -201,11 +223,15 @@ async def test_sync_creates_updates_removes_and_restores(pg, tmp_path: Path) -> 
     fifth = await _sync(pg, root)
 
     assert _actions(fifth) == {skill_key: "unchanged", agent_key_pair: "restored"}
-    restored = await repo.get_listing(first[agent_key_pair].listing_id)
+    restored = await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_listing(first[agent_key_pair].listing_id)
+    )
     assert restored is not None
     assert (restored.status, restored.status_reason) == ("listed", None)
     assert restored.current_version_number == 2
-    assert await repo.get_max_version_number(restored.id) == 2
+    assert await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_max_version_number(restored.id)
+    ) == 2
 
     # 6. 删除后改了内容再加回来：新增版本并重新上架。
     shutil.rmtree(root / "agents" / agent_key)
@@ -214,7 +240,9 @@ async def test_sync_creates_updates_removes_and_restores(pg, tmp_path: Path) -> 
     sixth = await _sync(pg, root)
 
     assert _actions(sixth) == {skill_key: "unchanged", agent_key_pair: "updated"}
-    relisted = await repo.get_listing(first[agent_key_pair].listing_id)
+    relisted = await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_listing(first[agent_key_pair].listing_id)
+    )
     assert relisted is not None
     assert (relisted.status, relisted.current_version_number) == ("listed", 3)
 
@@ -239,7 +267,12 @@ async def test_sync_rejects_unbindable_tool_without_writing(pg, tmp_path: Path) 
     assert "tools 字段" in message
     assert "Bash（自建 Agent 不允许绑定该工具）" in message
     assert "NoSuchTool（工具不存在）" in message
-    assert await MarketRepository(pg.db).get_official_listing_for_update("agent", agent_key) is None
+    assert await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_official_listing_for_update(
+            "agent",
+            agent_key,
+        )
+    ) is None
 
 
 async def test_agent_preset_snapshot_matches_community_snapshot(pg, tmp_path: Path) -> None:
@@ -255,24 +288,30 @@ async def test_agent_preset_snapshot_matches_community_snapshot(pg, tmp_path: Pa
     # 在工作区里用社区方式建一份同样内容的 Skill 和 Agent。
     skill_snapshot = presets[("skill", skill_name)].snapshot["skill"]
     bundle = SkillBundle.from_content(skill_snapshot["content"], skill_snapshot["extra_files"])
-    skill = await SkillService(pg.db).create_from_bundle(
-        pg.workspace_id, pg.user_id, build_skill_zip(bundle)
+    skill = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).create_from_bundle(
+            pg.workspace_id,
+            pg.user_id,
+            build_skill_zip(bundle),
+        )
     )
     agent_snapshot = preset_snapshot["agent"]
-    agent = await AgentDefinitionService(pg.db).create_agent(
-        workspace_id=pg.workspace_id,
-        actor_user_id=pg.user_id,
-        name=agent_snapshot["name"],
-        description=agent_snapshot["description"],
-        system_prompt=agent_snapshot["system_prompt"],
-        model_name=None,
-        is_enabled=True,
-        tool_ids=[pg.tool_ids["Read"], pg.tool_ids["Grep"]],
-        skill_ids=[skill.id],
+    agent = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).create_agent(
+            workspace_id=pg.workspace_id,
+            actor_user_id=pg.user_id,
+            name=agent_snapshot["name"],
+            description=agent_snapshot["description"],
+            system_prompt=agent_snapshot["system_prompt"],
+            model_name=None,
+            is_enabled=True,
+            tool_ids=[pg.tool_ids["Read"], pg.tool_ids["Grep"]],
+            skill_ids=[skill.id],
+        )
     )
 
-    community_snapshot = await AgentDefinitionService(pg.db).build_snapshot(
-        pg.workspace_id, agent.id
+    community_snapshot = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).build_snapshot(pg.workspace_id, agent.id)
     )
 
     assert community_snapshot == preset_snapshot

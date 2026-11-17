@@ -255,8 +255,11 @@ class AgentRuntime:
         # 编排放在运行时:session 域反向依赖 team_definition 会成环。已有会话只校验不能切换 Team。
         roster: TeamLaunchRoster | None = None
         if session_id is None and team_definition_id is not None:
-            roster = await TeamDefinitionService(self.db).require_launch_roster(
-                team_definition_id, self.workspace_id
+            roster = await self.db.run_sync(
+                lambda sync_db: TeamDefinitionService(sync_db).require_launch_roster(
+                    team_definition_id,
+                    self.workspace_id,
+                )
             )
         # 没有模型选项、没有 Team 时不传对应参数，沿用会话当前设置。
         prepare_kwargs: dict[str, Any] = {}
@@ -347,8 +350,11 @@ class AgentRuntime:
         parent_names = self.configuration.tools.names
         grant = self.configuration.gateway.scoped
         if agent_id is not None:
-            config = await AgentDefinitionService(self.db).get_runtime_config(
-                self.workspace_id, agent_id
+            config = await self.db.run_sync(
+                lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
+                    self.workspace_id,
+                    agent_id,
+                )
             )
             spec = build_teammate_spec(config)
             allowed_skill_names = frozenset(config.skill_names)

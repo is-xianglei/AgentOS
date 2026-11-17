@@ -32,7 +32,9 @@ async def _validate_tool_name(db: AsyncSession, tool_name: str, workspace_id: in
     按 server 前缀匹配）；私有 server 不参与，查不到时与未注册的工具报同一句话，不泄露它们的存在。
     """
     if tool_name.startswith(MCP_PREFIX):
-        known = await McpServerService(db).is_known_shared_tool(workspace_id, tool_name)
+        known = await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).is_known_shared_tool(workspace_id, tool_name)
+        )
     else:
         known = platform_tools().policy_for(tool_name).category != "unknown"
     if not known:

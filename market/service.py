@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from agent.service import AgentDefinitionService
 from core.errors import AgentException
@@ -264,7 +264,7 @@ class InstallPlan:
 class MarketService:
     """市场的业务入口。跨域只调用 agent、skill、tools、workspace 各域 Service 的公开方法。"""
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: Session) -> None:
         self.db = db
         self.repo = MarketRepository(db)
         self.agent_definition_service = AgentDefinitionService(db)
@@ -272,7 +272,7 @@ class MarketService:
 
     # ---------- 社区上架 ----------
 
-    async def submit(
+    def submit(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -286,13 +286,13 @@ class MarketService:
 
         快照在这一刻生成：审核人看到的就是最终上架的内容，作者之后再改源对象不影响这个版本。
         """
-        await self._require_write_access(workspace_id, actor_user_id)
+        self._require_write_access(workspace_id, actor_user_id)
 
         # 1. 生成快照；源对象不属于当前工作区或已删除时，由对应的域返回 404。
         if kind == "agent":
-            snapshot = await self.agent_definition_service.build_snapshot(workspace_id, source_id)
+            snapshot = self.agent_definition_service.build_snapshot(workspace_id, source_id)
         else:
-            skill_snapshot = await self.skill_service.build_snapshot(workspace_id, source_id)
+            skill_snapshot = self.skill_service.build_snapshot(workspace_id, source_id)
             snapshot = {"skill": skill_snapshot}
 
         # 2. 依次校验快照大小、凭据文件和分类。
@@ -303,7 +303,7 @@ class MarketService:
 
         # 3. 从市场装来的 Agent、Skill（含随 Agent 装来的托管 Skill）是别人的内容，
         #    不能当成自己的重新上架。口径与「按安装对象查条目」接口相同。
-        installed_from = await self._find_install_of_target(workspace_id, kind, source_id)
+        installed_from = self._find_install_of_target(workspace_id, kind, source_id)
         if installed_from is not None:
             install, _installed_with_agent = installed_from
             raise AgentException.message(
@@ -313,19 +313,19 @@ class MarketService:
             )
 
         # 4. 锁住源对象对应的条目，同一条目的提交、撤回和审核由这把行锁串行化。
-        listing = await self.repo.get_listing_by_source_for_update(kind, source_id)
+        listing = self.repo.get_listing_by_source_for_update(kind, source_id)
         if listing is None:
-            listing = await self._create_community_listing(
+            listing = self._create_community_listing(
                 workspace_id, actor_user_id, kind, source_id
             )
 
         # 5. 每个条目最多只有一个待审版本。
-        if await self.repo.has_pending_version(listing.id):
+        if self.repo.has_pending_version(listing.id):
             raise _pending_version_exists()
 
         # 6. 内容与当前上架版本完全相同，没有必要再审一次。
         if listing.current_version_number is not None:
-            current_hash = await self.repo.get_snapshot_hash(
+            current_hash = self.repo.get_snapshot_hash(
                 listing.id, listing.current_version_number
             )
             if current_hash == snapshot_hash:
@@ -333,9 +333,9 @@ class MarketService:
 
         # 7. 新建待审版本，版本号取现有最大版本号加 1。
         # 行锁之外还有「每个条目最多一个待审版本」的部分唯一索引兜底，撞上时同样按 409 处理。
-        version_number = await self.repo.get_max_version_number(listing.id) + 1
+        version_number = self.repo.get_max_version_number(listing.id) + 1
         try:
-            version = await self.repo.create_version(
+            version = self.repo.create_version(
                 listing_id=listing.id,
                 version_number=version_number,
                 status="pending",
@@ -362,22 +362,22 @@ class MarketService:
         )
         return version
 
-    async def withdraw_version(
+    def withdraw_version(
         self,
         workspace_id: int,
         actor_user_id: int,
         version_id: int,
     ) -> MarketVersionRecord:
         """撤回本工作区的待审版本。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        listing, version = await self._lock_listing_of_version(version_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        listing, version = self._lock_listing_of_version(version_id)
         if listing.publisher_workspace_id != workspace_id:
             raise _version_not_found()
         check_version_pending(version)
         version.status = "withdrawn"
-        return await self.repo.update(version)
+        return self.repo.update(version)
 
-    async def delist_listing(
+    def delist_listing(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -387,38 +387,38 @@ class MarketService:
 
         详情只对发布方、平台管理员和已有有效安装的工作区可见，已装出去的副本不受影响。
         """
-        await self._require_write_access(workspace_id, actor_user_id)
-        listing = await self._lock_listing_for_author(workspace_id, listing_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        listing = self._lock_listing_for_author(workspace_id, listing_id)
         check_can_delist(listing)
         listing.status = "delisted"
         listing.status_reason = None
-        return await self.repo.update(listing)
+        return self.repo.update(listing)
 
-    async def relist_listing(
+    def relist_listing(
         self,
         workspace_id: int,
         actor_user_id: int,
         listing_id: int,
     ) -> MarketListingRecord:
         """作者重新上架：只能从 delisted 恢复；被平台下架的只能提交新版本重新审核。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        listing = await self._lock_listing_for_author(workspace_id, listing_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        listing = self._lock_listing_for_author(workspace_id, listing_id)
         check_can_relist(listing)
         listing.status = "listed"
         listing.status_reason = None
-        return await self.repo.update(listing)
+        return self.repo.update(listing)
 
-    async def list_my_listings(
+    def list_my_listings(
         self,
         workspace_id: int,
         actor_user_id: int,
     ) -> list[MarketMyListingItem]:
         """当前工作区发布的全部条目，每个条目附带全部版本（含审核意见和驳回理由）。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        listings = await self.repo.list_listings_by_publisher(workspace_id)
-        return await self._build_my_listing_items(listings)
+        self._require_write_access(workspace_id, actor_user_id)
+        listings = self.repo.list_listings_by_publisher(workspace_id)
+        return self._build_my_listing_items(listings)
 
-    async def get_my_listing_by_source(
+    def get_my_listing_by_source(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -430,16 +430,16 @@ class MarketService:
 
         前端据此决定显示「申请上架」还是「提交新版本」，没有条目是正常情况，返回 None 而不是 404。
         """
-        await self._require_write_access(workspace_id, actor_user_id)
-        listing = await self.repo.get_listing_by_publisher_and_source(workspace_id, kind, source_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        listing = self.repo.get_listing_by_publisher_and_source(workspace_id, kind, source_id)
         if listing is None:
             return None
-        items = await self._build_my_listing_items([listing])
+        items = self._build_my_listing_items([listing])
         return items[0]
 
     # ---------- 平台管理员审核（权限由 API 层的 get_current_platform_admin 把关） ----------
 
-    async def list_versions_for_review(
+    def list_versions_for_review(
         self,
         *,
         status: str,
@@ -447,14 +447,14 @@ class MarketService:
         offset: int,
     ) -> MarketReviewPage:
         """按审核状态分页列出版本，带快照全文、所属条目和发布工作区名称。"""
-        versions, total = await self.repo.list_versions_by_status(
+        versions, total = self.repo.list_versions_by_status(
             status, limit=limit, offset=offset
         )
         listing_ids: list[int] = []
         for version in versions:
             listing_ids.append(version.listing_id)
-        listings = await self.repo.list_listings_by_ids(listing_ids)
-        publisher_names = await self._publisher_names(listings)
+        listings = self.repo.list_listings_by_ids(listing_ids)
+        publisher_names = self._publisher_names(listings)
         listings_by_id: dict[int, MarketListingRecord] = {}
         for listing in listings:
             listings_by_id[listing.id] = listing
@@ -471,21 +471,21 @@ class MarketService:
             )
         return MarketReviewPage(items=items, total=total, limit=limit, offset=offset)
 
-    async def approve_version(
+    def approve_version(
         self,
         reviewer_user_id: int,
         version_id: int,
         comment: str | None,
     ) -> MarketVersionRecord:
         """审核通过：版本成为条目的当前版本，条目上架（原来是未上架、作者下架还是平台下架都一样）。"""
-        listing, version = await self._lock_listing_of_version(version_id)
+        listing, version = self._lock_listing_of_version(version_id)
         check_version_pending(version)
         version.status = "approved"
         version.reviewed_by_user_id = reviewer_user_id
         version.reviewed_at = datetime.now(UTC)
         version.review_comment = comment
-        version = await self.repo.update(version)
-        await self.publish_version(listing, version)
+        version = self.repo.update(version)
+        self.publish_version(listing, version)
         logger.info(
             "市场版本审核通过",
             extra={
@@ -496,47 +496,47 @@ class MarketService:
         )
         return version
 
-    async def reject_version(
+    def reject_version(
         self,
         reviewer_user_id: int,
         version_id: int,
         reason: str,
     ) -> MarketVersionRecord:
         """驳回待审版本，理由写入审核意见；条目状态不变。"""
-        _listing, version = await self._lock_listing_of_version(version_id)
+        _listing, version = self._lock_listing_of_version(version_id)
         check_version_pending(version)
         version.status = "rejected"
         version.reviewed_by_user_id = reviewer_user_id
         version.reviewed_at = datetime.now(UTC)
         version.review_comment = reason
-        version = await self.repo.update(version)
+        version = self.repo.update(version)
         logger.info(
             "市场版本已驳回",
             extra={"version_id": version.id, "reviewer_user_id": reviewer_user_id},
         )
         return version
 
-    async def remove_listing(
+    def remove_listing(
         self,
         reviewer_user_id: int,
         listing_id: int,
         reason: str,
     ) -> MarketListingRecord:
         """平台强制下架：条目改为 removed，作者不能自行重新上架，只能提交新版本重新审核。"""
-        listing = await self.repo.get_listing_for_update(listing_id)
+        listing = self.repo.get_listing_for_update(listing_id)
         if listing is None:
             raise _listing_not_found()
         check_can_remove(listing)
         listing.status = "removed"
         listing.status_reason = reason
-        listing = await self.repo.update(listing)
+        listing = self.repo.update(listing)
         logger.info(
             "市场条目已被平台下架",
             extra={"listing_id": listing.id, "reviewer_user_id": reviewer_user_id},
         )
         return listing
 
-    async def publish_version(
+    def publish_version(
         self,
         listing: MarketListingRecord,
         version: MarketVersionRecord,
@@ -552,11 +552,11 @@ class MarketService:
         listing.category = version.category
         listing.status = "listed"
         listing.status_reason = None
-        return await self.repo.update(listing)
+        return self.repo.update(listing)
 
     # ---------- 浏览 ----------
 
-    async def list_listings(
+    def list_listings(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -575,11 +575,9 @@ class MarketService:
         默认只列已上架的条目；installed=true 时列出当前工作区有有效安装的全部条目，
         下架的也在内，让「已安装」页能显示「已下架」。多个条件之间是 AND。
         """
-        await self.db.run_sync(
-            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
-                workspace_id,
-                actor_user_id,
-            )
+        WorkspaceService(self.db).require_active_membership(
+            workspace_id,
+            actor_user_id,
         )
 
         # 按安装状态筛选时，先算出当前工作区「有效安装」和「有更新」的条目 ID，再交给分页查询。
@@ -587,15 +585,15 @@ class MarketService:
         installed_listing_ids: list[int] = []
         updatable_listing_ids: list[int] = []
         if installed is not None or has_update is not None:
-            installs = await self.repo.list_all_installs_of_workspace(workspace_id)
-            active_installs = await self._filter_active_installs(workspace_id, installs)
-            installed_listings = await self.repo.list_listings_by_ids(list(active_installs.keys()))
+            installs = self.repo.list_all_installs_of_workspace(workspace_id)
+            active_installs = self._filter_active_installs(workspace_id, installs)
+            installed_listings = self.repo.list_listings_by_ids(list(active_installs.keys()))
             for listing in installed_listings:
                 installed_listing_ids.append(listing.id)
                 if has_newer_version(listing, active_installs[listing.id]):
                     updatable_listing_ids.append(listing.id)
 
-        listings, total = await self.repo.list_for_browse(
+        listings, total = self.repo.list_for_browse(
             kind=kind,
             category=category,
             keyword=keyword,
@@ -607,10 +605,10 @@ class MarketService:
             limit=limit,
             offset=offset,
         )
-        items = await self._build_browse_items(workspace_id, listings)
+        items = self._build_browse_items(workspace_id, listings)
         return MarketBrowsePage(items=items, total=total, limit=limit, offset=offset)
 
-    async def get_listing_detail(
+    def get_listing_detail(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -619,17 +617,15 @@ class MarketService:
         is_platform_admin: bool,
     ) -> MarketListingDetailResponse:
         """条目详情：当前版本的完整快照，加上当前工作区的安装或升级预览。"""
-        await self.db.run_sync(
-            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
-                workspace_id,
-                actor_user_id,
-            )
+        WorkspaceService(self.db).require_active_membership(
+            workspace_id,
+            actor_user_id,
         )
-        listing = await self.repo.get_listing(listing_id)
+        listing = self.repo.get_listing(listing_id)
         if listing is None:
             raise _listing_not_found()
-        install = await self.repo.get_install(listing.id, workspace_id)
-        active_install = await self._get_active_install(workspace_id, install)
+        install = self.repo.get_install(listing.id, workspace_id)
+        active_install = self._get_active_install(workspace_id, install)
         # 不是 listed 的条目只有三类人能看：发布工作区的成员、平台管理员、有有效安装的工作区成员。
         # 最后一类是为了让装过的工作区在条目下架后，仍能从「已安装」点开它；其他人按不存在处理。
         if listing.status != "listed":
@@ -638,7 +634,7 @@ class MarketService:
             if not is_publisher and not is_platform_admin and not has_active_install:
                 raise _listing_not_found()
 
-        browse_items = await self._build_browse_items(workspace_id, [listing])
+        browse_items = self._build_browse_items(workspace_id, [listing])
         detail = MarketListingDetailResponse(
             listing=browse_items[0],
             status=listing.status,
@@ -647,7 +643,7 @@ class MarketService:
         # 还没有审核通过的版本时，没有快照可看。
         if listing.current_version_number is None:
             return detail
-        version = await self.repo.get_version_by_number(listing.id, listing.current_version_number)
+        version = self.repo.get_version_by_number(listing.id, listing.current_version_number)
         if version is None:
             return detail
         detail.current_version = MarketVersionDetailResponse.model_validate(version)
@@ -655,13 +651,13 @@ class MarketService:
         # 不是 listed 的条目不能安装也不能升级，没有预览。
         if listing.status != "listed":
             return detail
-        plan = await self._build_plan(
+        plan = self._build_plan(
             workspace_id, actor_user_id, listing, version, active_install
         )
         detail.install_preview = _plan_preview(plan)
         return detail
 
-    async def get_install_by_target(
+    def get_install_by_target(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -674,17 +670,15 @@ class MarketService:
         前端据此决定详情页显示「申请上架」还是「来自市场」。命中范围与上架时的拒绝规则相同，
         包括随 Agent 一起装来的托管 Skill。不是从市场装来的是正常情况，返回 None 而不是 404。
         """
-        await self.db.run_sync(
-            lambda sync_db: WorkspaceService(sync_db).require_active_membership(
-                workspace_id,
-                actor_user_id,
-            )
+        WorkspaceService(self.db).require_active_membership(
+            workspace_id,
+            actor_user_id,
         )
-        installed_from = await self._find_install_of_target(workspace_id, kind, target_id)
+        installed_from = self._find_install_of_target(workspace_id, kind, target_id)
         if installed_from is None:
             return None
         install, installed_with_agent = installed_from
-        listing = await self.repo.get_listing(install.listing_id)
+        listing = self.repo.get_listing(install.listing_id)
         # 安装记录随条目级联删除，条目一定在；这里只防御数据不一致。
         if listing is None:
             return None
@@ -698,7 +692,7 @@ class MarketService:
 
     # ---------- 供 skill 域调用 ----------
 
-    async def forget_deleted_skill(self, workspace_id: int, skill_id: int) -> None:
+    def forget_deleted_skill(self, workspace_id: int, skill_id: int) -> None:
         """Skill 被删除时，清除本工作区安装记录里指向它的关联；由 skill 域删除 Skill 时调用。
 
         skill 域新建同名 Skill 时会把软删行原地复活、沿用原 ID，而安装记录按 ID 认对象。
@@ -707,7 +701,7 @@ class MarketService:
         已软删除的安装记录也一并处理，免得日后被复用时带回旧关联。
         写权限已由调用方校验，这里不再重复检查。
         """
-        installs = await self.repo.list_installs_linked_to_skill_for_update(workspace_id, skill_id)
+        installs = self.repo.list_installs_linked_to_skill_for_update(workspace_id, skill_id)
         for install in installs:
             # 目标置空后，这条记录按现有口径视为未安装，重新安装时照旧复用这一行。
             if install.target_skill_id == skill_id:
@@ -719,7 +713,7 @@ class MarketService:
                     remaining_skill_ids.append(managed_skill_id)
             # 整体重新赋值一个新列表，让 JSONB 列的改动一定会被写回库。
             install.managed_skill_ids = remaining_skill_ids
-            await self.repo.update(install)
+            self.repo.update(install)
 
         if installs:
             install_ids: list[int] = []
@@ -736,23 +730,23 @@ class MarketService:
 
     # ---------- 安装与升级 ----------
 
-    async def install_listing(
+    def install_listing(
         self,
         workspace_id: int,
         actor_user_id: int,
         listing_id: int,
     ) -> MarketInstallResult:
         """把条目的当前版本安装到当前工作区。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        listing, version = await self._require_installable(listing_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        listing, version = self._require_installable(listing_id)
 
         # 锁住本工作区在这个条目上的安装记录，串行化同一工作区对同一条目的并发安装和升级。
-        install = await self.repo.get_install_for_update(listing.id, workspace_id)
-        active_install = await self._get_active_install(workspace_id, install)
+        install = self.repo.get_install_for_update(listing.id, workspace_id)
+        active_install = self._get_active_install(workspace_id, install)
         if active_install is not None:
             raise AgentException.message("已安装，请使用升级", status_code=409)
 
-        plan = await self._build_plan(workspace_id, actor_user_id, listing, version, None)
+        plan = self._build_plan(workspace_id, actor_user_id, listing, version, None)
         if plan.blockers:
             raise AgentException.message(
                 plan.blockers[0],
@@ -764,20 +758,20 @@ class MarketService:
         target_skill_id = None
         managed_skill_ids: list[int] = []
         if listing.kind == "skill":
-            target_skill_id = await self._install_skill(workspace_id, actor_user_id, plan)
+            target_skill_id = self._install_skill(workspace_id, actor_user_id, plan)
         else:
             # 原来装出来的 Agent 已被删除、复用旧记录重装时，旧记录里的托管 Skill 要传下去。
             previous_managed_ids: list[int] = []
             if install is not None:
                 previous_managed_ids = list(install.managed_skill_ids)
-            target_agent_id, managed_skill_ids = await self._install_agent(
+            target_agent_id, managed_skill_ids = self._install_agent(
                 workspace_id, actor_user_id, version.snapshot, plan, previous_managed_ids
             )
 
         if install is None:
             # 并发安装时安装记录可能被抢先建好，由部分唯一索引兜底并转成 409。
             try:
-                install = await self.repo.create_install(
+                install = self.repo.create_install(
                     listing_id=listing.id,
                     workspace_id=workspace_id,
                     installed_version_number=version.version_number,
@@ -795,7 +789,7 @@ class MarketService:
             install.target_skill_id = target_skill_id
             install.managed_skill_ids = managed_skill_ids
             install.installed_by_user_id = actor_user_id
-            install = await self.repo.update(install)
+            install = self.repo.update(install)
 
         logger.info(
             "市场条目安装完成",
@@ -810,22 +804,22 @@ class MarketService:
             report=_plan_report(plan),
         )
 
-    async def upgrade_listing(
+    def upgrade_listing(
         self,
         workspace_id: int,
         actor_user_id: int,
         listing_id: int,
     ) -> MarketInstallResult:
         """把已安装的条目原地升级到当前版本：直接覆盖，不检测本地改动。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        listing, version = await self._require_installable(listing_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        listing, version = self._require_installable(listing_id)
 
-        install = await self.repo.get_install_for_update(listing.id, workspace_id)
-        active_install = await self._get_active_install(workspace_id, install)
+        install = self.repo.get_install_for_update(listing.id, workspace_id)
+        active_install = self._get_active_install(workspace_id, install)
         if active_install is None:
             raise AgentException.message("尚未安装该条目，请先安装", status_code=409)
 
-        plan = await self._build_plan(
+        plan = self._build_plan(
             workspace_id, actor_user_id, listing, version, active_install
         )
         if plan.blockers:
@@ -839,17 +833,17 @@ class MarketService:
         if listing.kind == "skill":
             # Skill 名称创建后不能改，同一个条目的 Skill 名称不会变，直接覆盖内容。
             step = plan.skill_steps[0]
-            await self.skill_service.overwrite_from_snapshot(
+            self.skill_service.overwrite_from_snapshot(
                 workspace_id, step.skill_id, actor_user_id, step.snapshot
             )
         else:
-            managed_skill_ids = await self._upgrade_agent(
+            managed_skill_ids = self._upgrade_agent(
                 workspace_id, actor_user_id, active_install.target_agent_id, version.snapshot, plan
             )
 
         active_install.installed_version_number = version.version_number
         active_install.managed_skill_ids = managed_skill_ids
-        install = await self.repo.update(active_install)
+        install = self.repo.update(active_install)
         logger.info(
             "市场条目升级完成",
             extra={
@@ -863,7 +857,7 @@ class MarketService:
             report=_plan_report(plan),
         )
 
-    async def _build_plan(
+    def _build_plan(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -885,14 +879,14 @@ class MarketService:
                 return plan
 
         if listing.kind == "skill":
-            await self._plan_skill_listing(workspace_id, version.snapshot, active_install, plan)
+            self._plan_skill_listing(workspace_id, version.snapshot, active_install, plan)
         else:
-            await self._plan_agent_listing(
+            self._plan_agent_listing(
                 workspace_id, actor_user_id, version.snapshot, active_install, plan
             )
         return plan
 
-    async def _plan_skill_listing(
+    def _plan_skill_listing(
         self,
         workspace_id: int,
         snapshot: dict[str, Any],
@@ -913,7 +907,7 @@ class MarketService:
             return
 
         # 安装：直接安装 Skill 条目时，本工作区只要有同名未删除的 Skill 就拒绝，内容相同也不复用。
-        decision = await self.skill_service.preview_install_from_snapshot(
+        decision = self.skill_service.preview_install_from_snapshot(
             workspace_id, skill_snapshot
         )
         action = decision.action
@@ -929,7 +923,7 @@ class MarketService:
             )
         )
 
-    async def _plan_agent_listing(
+    def _plan_agent_listing(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -942,16 +936,14 @@ class MarketService:
         # 1. 安装时 Agent 不能同名；升级保留本地名称，不用检查。
         if active_install is None:
             agent_name = agent_snapshot["name"]
-            if await self.agent_definition_service.is_name_taken(workspace_id, agent_name):
+            if self.agent_definition_service.is_name_taken(workspace_id, agent_name):
                 plan.agent_name_conflict = True
                 plan.blockers.append(f"本工作区已有同名 Agent: {agent_name}")
 
         # 2. 工具按 tool_key 解析，不可用的丢弃并记下原因，口径与绑定校验一致。
-        resolution = await self.db.run_sync(
-            lambda sync_db: ToolCatalogService(sync_db).resolve_tool_keys(
-                agent_snapshot["tool_keys"],
-                profile="user_agent",
-            )
+        resolution = ToolCatalogService(self.db).resolve_tool_keys(
+            agent_snapshot["tool_keys"],
+            profile="user_agent",
         )
         for tool_key, tool_id in resolution.tool_ids.items():
             plan.bound_tool_keys.append(tool_key)
@@ -963,12 +955,12 @@ class MarketService:
         #    其余按安装规则新建、恢复，或在内容相同时复用；同名但内容不同就拒绝整个安装或升级。
         live_managed_ids: set[int] = set()
         if active_install is not None:
-            live_managed_ids = await self.skill_service.filter_existing_ids(
+            live_managed_ids = self.skill_service.filter_existing_ids(
                 workspace_id, list(active_install.managed_skill_ids)
             )
         overwritten_ids: set[int] = set()
         for skill_snapshot in snapshot["skills"]:
-            decision = await self.skill_service.preview_install_from_snapshot(
+            decision = self.skill_service.preview_install_from_snapshot(
                 workspace_id, skill_snapshot
             )
             action = decision.action
@@ -996,19 +988,19 @@ class MarketService:
             for step in plan.skill_steps:
                 if step.skill_id is not None:
                     new_skill_ids.add(step.skill_id)
-            agent = await self.agent_definition_service.get_agent(
+            agent = self.agent_definition_service.get_agent(
                 workspace_id, active_install.target_agent_id, actor_user_id
             )
             for binding in agent.skill_bindings:
                 if binding.skill_id not in new_skill_ids:
                     unbound_ids.add(binding.skill_id)
         for skill_id in sorted(unbound_ids):
-            unbound_snapshot = await self.skill_service.build_snapshot(workspace_id, skill_id)
+            unbound_snapshot = self.skill_service.build_snapshot(workspace_id, skill_id)
             plan.skill_steps.append(
                 SkillStep(name=unbound_snapshot["name"], action="unbind", skill_id=skill_id)
             )
 
-    async def _install_skill(
+    def _install_skill(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -1017,7 +1009,7 @@ class MarketService:
         """安装 Skill 条目，返回装出来的 Skill ID。"""
         step = plan.skill_steps[0]
         # skill 域在行锁内按同一个判定函数重新判定，冲突时直接报 409。
-        decision = await self.skill_service.install_from_snapshot(
+        decision = self.skill_service.install_from_snapshot(
             workspace_id, actor_user_id, step.snapshot
         )
         # 预览之后有并发请求建了同名同内容的 Skill：Skill 条目不复用同名 Skill，照样拒绝。
@@ -1031,7 +1023,7 @@ class MarketService:
         step.skill_id = decision.skill_id
         return decision.skill_id
 
-    async def _install_agent(
+    def _install_agent(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -1048,7 +1040,7 @@ class MarketService:
         managed_skill_ids: list[int] = []
         for step in plan.skill_steps:
             # skill 域在行锁内按同一个判定函数重新判定，冲突时直接报 409。
-            decision = await self.skill_service.install_from_snapshot(
+            decision = self.skill_service.install_from_snapshot(
                 workspace_id, actor_user_id, step.snapshot
             )
             step.action = decision.action
@@ -1063,7 +1055,7 @@ class MarketService:
 
         # 复用 create_agent 的全部校验；模型留空使用工作区默认模型，作者的模型在别的工作区多半不存在。
         agent_snapshot = snapshot["agent"]
-        agent = await self.agent_definition_service.create_agent(
+        agent = self.agent_definition_service.create_agent(
             workspace_id=workspace_id,
             actor_user_id=actor_user_id,
             name=agent_snapshot["name"],
@@ -1076,7 +1068,7 @@ class MarketService:
         )
         return agent.id, managed_skill_ids
 
-    async def _upgrade_agent(
+    def _upgrade_agent(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -1096,13 +1088,13 @@ class MarketService:
                 continue
             # 托管 Skill 直接覆盖；绑定它的其他 Agent 也会受影响，这是原地升级的预期行为。
             if step.action == "overwrite":
-                await self.skill_service.overwrite_from_snapshot(
+                self.skill_service.overwrite_from_snapshot(
                     workspace_id, step.skill_id, actor_user_id, step.snapshot
                 )
                 skill_ids.append(step.skill_id)
                 managed_skill_ids.append(step.skill_id)
                 continue
-            decision = await self.skill_service.install_from_snapshot(
+            decision = self.skill_service.install_from_snapshot(
                 workspace_id, actor_user_id, step.snapshot
             )
             step.action = decision.action
@@ -1112,7 +1104,7 @@ class MarketService:
                 managed_skill_ids.append(decision.skill_id)
 
         agent_snapshot = snapshot["agent"]
-        await self.agent_definition_service.overwrite_for_upgrade(
+        self.agent_definition_service.overwrite_for_upgrade(
             workspace_id,
             agent_id,
             actor_user_id,
@@ -1125,16 +1117,14 @@ class MarketService:
 
     # ---------- 内部辅助 ----------
 
-    async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        await self.db.run_sync(
-            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
-                workspace_id,
-                actor_user_id,
-                _WRITE_ROLES,
-            )
+    def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+        WorkspaceService(self.db).require_workspace_role(
+            workspace_id,
+            actor_user_id,
+            _WRITE_ROLES,
         )
 
-    async def _create_community_listing(
+    def _create_community_listing(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -1150,7 +1140,7 @@ class MarketService:
             source_skill_id = source_id
         # 条目还不存在时行锁锁不住任何行，并发的首次提交由源对象的部分唯一索引兜底，后到者转成 409。
         try:
-            return await self.repo.create_listing(
+            return self.repo.create_listing(
                 kind=kind,
                 status="unlisted",
                 is_official=False,
@@ -1166,7 +1156,7 @@ class MarketService:
                 status_code=409,
             ) from exc
 
-    async def _lock_listing_of_version(
+    def _lock_listing_of_version(
         self,
         version_id: int,
     ) -> tuple[MarketListingRecord, MarketVersionRecord]:
@@ -1175,24 +1165,24 @@ class MarketService:
         撤回、通过、驳回都要先拿这把锁，防止同一条目的版本被同时处理；
         等锁期间版本可能已被别的请求处理，所以拿到锁之后要重新读版本状态。
         """
-        version = await self.repo.get_version(version_id)
+        version = self.repo.get_version(version_id)
         if version is None:
             raise _version_not_found()
-        listing = await self.repo.get_listing_for_update(version.listing_id)
+        listing = self.repo.get_listing_for_update(version.listing_id)
         if listing is None:
             raise _version_not_found()
-        version = await self.repo.get_version(version_id)
+        version = self.repo.get_version(version_id)
         if version is None:
             raise _version_not_found()
         return listing, version
 
-    async def _lock_listing_for_author(
+    def _lock_listing_for_author(
         self,
         workspace_id: int,
         listing_id: int,
     ) -> MarketListingRecord:
         """作者下架、重新上架前锁住条目；别的工作区的社区条目按不存在处理。"""
-        listing = await self.repo.get_listing_for_update(listing_id)
+        listing = self.repo.get_listing_for_update(listing_id)
         if listing is None:
             raise _listing_not_found()
         # 官方条目没有发布工作区，留给后面的状态检查返回 409「不支持」。
@@ -1200,18 +1190,18 @@ class MarketService:
             raise _listing_not_found()
         return listing
 
-    async def _require_installable(
+    def _require_installable(
         self,
         listing_id: int,
     ) -> tuple[MarketListingRecord, MarketVersionRecord]:
         """取可以安装或升级的条目和它的当前版本。"""
-        listing = await self.repo.get_listing(listing_id)
+        listing = self.repo.get_listing(listing_id)
         if listing is None:
             raise _listing_not_found()
         check_listing_installable(listing)
         version = None
         if listing.current_version_number is not None:
-            version = await self.repo.get_version_by_number(
+            version = self.repo.get_version_by_number(
                 listing.id, listing.current_version_number
             )
         # listed 的条目一定有当前版本，走到这里说明数据不一致。
@@ -1219,7 +1209,7 @@ class MarketService:
             raise AgentException.message("条目的当前版本不存在", status_code=409)
         return listing, version
 
-    async def _get_active_install(
+    def _get_active_install(
         self,
         workspace_id: int,
         install: MarketInstallRecord | None,
@@ -1227,10 +1217,10 @@ class MarketService:
         """安装出来的对象还在时返回这条安装记录，否则视为未安装，返回 None。"""
         if install is None:
             return None
-        active_installs = await self._filter_active_installs(workspace_id, [install])
+        active_installs = self._filter_active_installs(workspace_id, [install])
         return active_installs.get(install.listing_id)
 
-    async def _filter_active_installs(
+    def _filter_active_installs(
         self,
         workspace_id: int,
         installs: list[MarketInstallRecord],
@@ -1246,10 +1236,10 @@ class MarketService:
                 agent_ids.append(install.target_agent_id)
             if install.target_skill_id is not None:
                 skill_ids.append(install.target_skill_id)
-        existing_agent_ids = await self.agent_definition_service.filter_existing_ids(
+        existing_agent_ids = self.agent_definition_service.filter_existing_ids(
             workspace_id, agent_ids
         )
-        existing_skill_ids = await self.skill_service.filter_existing_ids(workspace_id, skill_ids)
+        existing_skill_ids = self.skill_service.filter_existing_ids(workspace_id, skill_ids)
 
         active_installs: dict[int, MarketInstallRecord] = {}
         for install in installs:
@@ -1261,7 +1251,7 @@ class MarketService:
                 active_installs[install.listing_id] = install
         return active_installs
 
-    async def _find_install_of_target(
+    def _find_install_of_target(
         self,
         workspace_id: int,
         kind: str,
@@ -1272,8 +1262,8 @@ class MarketService:
         命中时返回 (安装记录, 是否随 Agent 装来的托管 Skill)；不是从市场装来的返回 None。
         上架时的拒绝规则和「按安装对象查条目」接口共用它，保证两边口径一致。
         """
-        installs = await self.repo.list_all_installs_of_workspace(workspace_id)
-        active_installs = await self._filter_active_installs(workspace_id, installs)
+        installs = self.repo.list_all_installs_of_workspace(workspace_id)
+        active_installs = self._filter_active_installs(workspace_id, installs)
 
         # 先找直接装出来的对象：同一个 Skill 既是 Skill 条目装出来的、又被某个 Agent 安装托管时，
         # 按直接安装算。
@@ -1290,7 +1280,7 @@ class MarketService:
                     return install, True
         return None
 
-    async def _count_active_installs(self, listing_ids: list[int]) -> dict[int, int]:
+    def _count_active_installs(self, listing_ids: list[int]) -> dict[int, int]:
         """按条目统计有效安装数；没有有效安装的条目不出现在结果中。
 
         有效安装要同时满足：安装记录未软删除、所在工作区未删除、安装出来的 Agent 或 Skill 仍存在。
@@ -1298,7 +1288,7 @@ class MarketService:
         所以先取出这些条目的全部安装记录，再请各域批量确认，最后在内存里计数。
         无论这一页有多少条目，都是一次安装记录查询加至多三次批量确认。
         """
-        install_rows = await self.repo.list_install_targets_by_listing_ids(listing_ids)
+        install_rows = self.repo.list_install_targets_by_listing_ids(listing_ids)
 
         workspace_ids: list[int] = []
         agent_ids: list[int] = []
@@ -1309,13 +1299,11 @@ class MarketService:
                 agent_ids.append(row.target_agent_id)
             if row.target_skill_id is not None:
                 skill_ids.append(row.target_skill_id)
-        existing_workspace_ids = await self.db.run_sync(
-            lambda sync_db: WorkspaceService(sync_db).filter_existing_ids(workspace_ids)
-        )
+        existing_workspace_ids = WorkspaceService(self.db).filter_existing_ids(workspace_ids)
         existing_agent_ids = (
-            await self.agent_definition_service.filter_existing_ids_across_workspaces(agent_ids)
+            self.agent_definition_service.filter_existing_ids_across_workspaces(agent_ids)
         )
-        existing_skill_ids = await self.skill_service.filter_existing_ids_across_workspaces(
+        existing_skill_ids = self.skill_service.filter_existing_ids_across_workspaces(
             skill_ids
         )
 
@@ -1332,7 +1320,7 @@ class MarketService:
             counts[row.listing_id] = counts.get(row.listing_id, 0) + 1
         return counts
 
-    async def _publisher_names(
+    def _publisher_names(
         self,
         listings: list[MarketListingRecord],
     ) -> dict[int, str | None]:
@@ -1341,9 +1329,7 @@ class MarketService:
         for listing in listings:
             if listing.publisher_workspace_id is not None:
                 workspace_ids.append(listing.publisher_workspace_id)
-        display_names = await self.db.run_sync(
-            lambda sync_db: WorkspaceService(sync_db).get_display_names_by_ids(workspace_ids)
-        )
+        display_names = WorkspaceService(self.db).get_display_names_by_ids(workspace_ids)
 
         names: dict[int, str | None] = {}
         for listing in listings:
@@ -1356,7 +1342,7 @@ class MarketService:
                 names[listing.id] = None
         return names
 
-    async def _build_my_listing_items(
+    def _build_my_listing_items(
         self,
         listings: list[MarketListingRecord],
     ) -> list[MarketMyListingItem]:
@@ -1364,7 +1350,7 @@ class MarketService:
         listing_ids: list[int] = []
         for listing in listings:
             listing_ids.append(listing.id)
-        versions = await self.repo.list_versions_by_listing_ids(listing_ids)
+        versions = self.repo.list_versions_by_listing_ids(listing_ids)
 
         versions_by_listing: dict[int, list[MarketVersionResponse]] = {}
         for version in versions:
@@ -1384,7 +1370,7 @@ class MarketService:
             )
         return items
 
-    async def _build_browse_items(
+    def _build_browse_items(
         self,
         workspace_id: int,
         listings: list[MarketListingRecord],
@@ -1396,10 +1382,10 @@ class MarketService:
         listing_ids: list[int] = []
         for listing in listings:
             listing_ids.append(listing.id)
-        install_counts = await self._count_active_installs(listing_ids)
-        workspace_installs = await self.repo.list_installs_of_workspace(workspace_id, listing_ids)
-        active_installs = await self._filter_active_installs(workspace_id, workspace_installs)
-        publisher_names = await self._publisher_names(listings)
+        install_counts = self._count_active_installs(listing_ids)
+        workspace_installs = self.repo.list_installs_of_workspace(workspace_id, listing_ids)
+        active_installs = self._filter_active_installs(workspace_id, workspace_installs)
+        publisher_names = self._publisher_names(listings)
 
         items: list[MarketBrowseItem] = []
         for listing in listings:

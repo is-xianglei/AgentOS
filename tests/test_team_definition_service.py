@@ -49,7 +49,7 @@ class _FakeAgentDefinitionService:
         self.bindable_calls: list[list[int]] = []
         self.runnable_calls: list[int] = []
 
-    async def require_bindable_agent_ids(self, workspace_id, agent_ids):
+    def require_bindable_agent_ids(self, workspace_id, agent_ids):
         self.bindable_calls.append(list(agent_ids))
         missing = [agent_id for agent_id in agent_ids if agent_id not in self.existing_ids]
         if missing:
@@ -58,7 +58,7 @@ class _FakeAgentDefinitionService:
             )
         return list(dict.fromkeys(agent_ids))
 
-    async def require_runnable(self, agent_id, workspace_id):
+    def require_runnable(self, agent_id, workspace_id):
         self.runnable_calls.append(agent_id)
         if agent_id not in self.existing_ids:
             raise AgentException.message("Agent不存在", status_code=404)
@@ -75,26 +75,26 @@ class _FakeRepo:
         self.replaced: list[tuple[int, list[Any]]] = []
         self.updated = 0
 
-    async def get_by_name(self, workspace_id, name, *, exclude_definition_id=None):
+    def get_by_name(self, workspace_id, name, *, exclude_definition_id=None):
         if name == self.taken_name:
             return SimpleNamespace(id=99, name=name)
         return None
 
-    async def create(self, **fields):
+    def create(self, **fields):
         self.created.append(fields)
         self.record = SimpleNamespace(id=7, members=[], **fields)
         return self.record
 
-    async def replace_members(self, definition_id, members):
+    def replace_members(self, definition_id, members):
         self.replaced.append((definition_id, list(members)))
 
-    async def get(self, workspace_id, definition_id):
+    def get(self, workspace_id, definition_id):
         return self.record
 
-    async def get_for_update(self, workspace_id, definition_id):
+    def get_for_update(self, workspace_id, definition_id):
         return self.record
 
-    async def update(self, record):
+    def update(self, record):
         self.updated += 1
         return record
 
@@ -113,8 +113,8 @@ def _member(agent_id: int, name: str, sort_order: int = 0) -> TeamDefinitionMemb
     )
 
 
-async def _create(service: TeamDefinitionService, members: list[TeamDefinitionMemberInput]):
-    return await service.create_definition(
+def _create(service: TeamDefinitionService, members: list[TeamDefinitionMemberInput]):
+    return service.create_definition(
         workspace_id=1,
         actor_user_id=1,
         name="周报小组",
@@ -132,7 +132,7 @@ async def test_create_rejects_taken_name_with_409() -> None:
     service = _service(_FakeRepo(taken_name="周报小组"), agents)
 
     with pytest.raises(AgentException) as exc_info:
-        await _create(service, [_member(1, "writer")])
+        _create(service, [_member(1, "writer")])
 
     assert (exc_info.value.message, exc_info.value.status_code) == ("Team名称已存在", 409)
     assert agents.bindable_calls == []
@@ -143,7 +143,7 @@ async def test_create_allows_same_agent_under_different_member_names() -> None:
     agents = _FakeAgentDefinitionService({1, 2})
     service = _service(repo, agents)
 
-    record = await _create(
+    record = _create(
         service, [_member(1, "writer", 1), _member(1, "reviewer", 0), _member(2, "editor")]
     )
 
@@ -176,7 +176,7 @@ async def test_create_rejects_invalid_members_with_422(
     service = _service(repo, agents)
 
     with pytest.raises(AgentException) as exc_info:
-        await _create(service, members)
+        _create(service, members)
 
     assert (exc_info.value.message, exc_info.value.status_code) == (message, 422)
     assert agents.bindable_calls == [] and repo.created == []
@@ -187,7 +187,7 @@ async def test_create_rejects_agent_outside_workspace_with_404() -> None:
     service = _service(repo, _FakeAgentDefinitionService({1}))
 
     with pytest.raises(AgentException) as exc_info:
-        await _create(service, [_member(1, "writer"), _member(9, "reviewer")])
+        _create(service, [_member(1, "writer"), _member(9, "reviewer")])
 
     assert exc_info.value.status_code == 404
     assert exc_info.value.details == {"agent_ids": [9]}
@@ -200,7 +200,7 @@ async def test_update_checks_members_before_touching_fields() -> None:
     service = _service(repo, _FakeAgentDefinitionService({1}))
 
     with pytest.raises(AgentException):
-        await service.update_definition(
+        service.update_definition(
             1, 7, 1, {"is_enabled": False}, members=[_member(1, "a"), _member(1, "a")]
         )
 
@@ -225,7 +225,7 @@ async def test_require_launch_roster_orders_members_and_checks_each_agent() -> N
     agents = _FakeAgentDefinitionService({1, 2})
     service = _service(_FakeRepo(_definition()), agents)
 
-    roster = await service.require_launch_roster(7, 1)
+    roster = service.require_launch_roster(7, 1)
 
     assert (roster.definition_id, roster.name) == (7, "周报小组")
     assert [(m.name, m.role, m.agent_id) for m in roster.members] == [
@@ -248,7 +248,7 @@ async def test_require_launch_roster_rejects_missing_or_disabled(
     service = _service(_FakeRepo(record), agents)
 
     with pytest.raises(AgentException) as exc_info:
-        await service.require_launch_roster(7, 1)
+        service.require_launch_roster(7, 1)
 
     assert (exc_info.value.message, exc_info.value.status_code) == (message, status)
     assert agents.runnable_calls == []
@@ -272,7 +272,7 @@ async def test_require_launch_roster_reports_member_name_when_agent_unavailable(
     service = _service(_FakeRepo(_definition()), agents)
 
     with pytest.raises(AgentException) as exc_info:
-        await service.require_launch_roster(7, 1)
+        service.require_launch_roster(7, 1)
 
     assert (exc_info.value.message, exc_info.value.status_code) == (message, status)
     assert exc_info.value.details == {"member": "editor", "agent_id": 2}

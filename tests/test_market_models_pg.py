@@ -43,14 +43,16 @@ async def pg():
     )
     session.add_all([user, workspace])
     await session.flush()
-    agent = await AgentRepository(session).create(
-        workspace_id=workspace.id,
-        name="源Agent",
-        description=None,
-        system_prompt="你是源Agent",
-        model_name=None,
-        is_enabled=True,
-        created_by_user_id=user.id,
+    agent = await session.run_sync(
+        lambda sync_db: AgentRepository(sync_db).create(
+            workspace_id=workspace.id,
+            name="源Agent",
+            description=None,
+            system_prompt="你是源Agent",
+            model_name=None,
+            is_enabled=True,
+            created_by_user_id=user.id,
+        )
     )
     try:
         yield SimpleNamespace(

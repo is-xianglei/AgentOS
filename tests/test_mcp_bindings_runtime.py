@@ -29,6 +29,7 @@ from runtime import workflow as workflow_module
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import SequentialOrchestrator
 from tests.fixtures.harness_factory import make_subagent_runner, make_workflow_runtime
+from tests.fixtures.run_sync_session import RunSyncSession
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
 from tests.test_scoped_tools import (
     _SCOPE,
@@ -85,10 +86,10 @@ def _install_agents(monkeypatch: pytest.MonkeyPatch, *modules: Any, **configs: A
         def __init__(self, db: object) -> None:
             pass
 
-        async def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
+        def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
             return ()
 
-        async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+        def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
             return by_id[agent_id]
 
     for module in modules:
@@ -415,10 +416,10 @@ def _install_workflow(monkeypatch: pytest.MonkeyPatch, *agent_ids: int) -> None:
         def __init__(self, db: object) -> None:
             pass
 
-        async def require_runnable(self, workflow_id: int, workspace_id: int) -> Any:
+        def require_runnable(self, workflow_id: int, workspace_id: int) -> Any:
             return SimpleNamespace(id=workflow_id, mode="sequential")
 
-        async def get_run_members(self, workflow_id: int, workspace_id: int) -> tuple[Any, ...]:
+        def get_run_members(self, workflow_id: int, workspace_id: int) -> tuple[Any, ...]:
             return tuple(
                 WorkflowRunMember(agent_id=agent_id, sort_order=index)
                 for index, agent_id in enumerate(agent_ids)
@@ -502,7 +503,7 @@ async def test_workflow_runtime_gets_resolver_from_harness() -> None:
 async def test_orchestrator_without_resolved_gives_members_no_scoped() -> None:
     """BaseOrchestrator 的 resolved 带默认值 None：直接构造（黄金测试的用法）时成员不收作用域工具。"""
     orchestrator = SequentialOrchestrator(
-        db=object(),
+        db=RunSyncSession(),
         bus=_RecordingBus(),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,

@@ -187,7 +187,12 @@ class BaseOrchestrator(Orchestrator):
         取消不是节点失败,不发 failed。
         """
         try:
-            return await AgentDefinitionService(db).get_runtime_config(self.workspace_id, agent_id)
+            return await db.run_sync(
+                lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
+                    self.workspace_id,
+                    agent_id,
+                )
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -854,9 +859,15 @@ class WorkflowRuntime:
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        workflow_service = WorkflowService(self.db)
-        workflow = await workflow_service.require_runnable(workflow_id, self.workspace_id)
-        members = await workflow_service.get_run_members(workflow_id, self.workspace_id)
+        workflow = await self.db.run_sync(
+            lambda sync_db: WorkflowService(sync_db).require_runnable(
+                workflow_id,
+                self.workspace_id,
+            )
+        )
+        members = await self.db.run_sync(
+            lambda sync_db: WorkflowService(sync_db).get_run_members(workflow_id, self.workspace_id)
+        )
         try:
             mode = WorkflowMode(workflow.mode)
         except ValueError as exc:

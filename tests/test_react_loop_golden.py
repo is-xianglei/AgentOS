@@ -1166,7 +1166,7 @@ class _Fakes:
 
     # ---- 外围读取与 Stop hook ----
 
-    async def get_catalog(self, workspace_id: int, skill_ids: list[int] | None = None) -> str:
+    def get_catalog(self, workspace_id: int, skill_ids: list[int] | None = None) -> str:
         self.world.record("skill.get_catalog", workspace_id=workspace_id, skill_ids=skill_ids)
         return "- weather-report: 天气播报"
 
@@ -1176,7 +1176,7 @@ class _Fakes:
     async def emit_snapshot(self, session_id: int, reason: str | None = None) -> None:
         self.world.record("task.emit_snapshot", session_id=session_id, reason=reason)
 
-    async def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
+    def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
         self.world.record("agent.list_delegate_catalog", workspace_id=workspace_id)
         return ()
 

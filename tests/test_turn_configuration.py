@@ -15,10 +15,11 @@ from harness.app.ports import ModelSettings, ResolvedModel
 from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from runtime import turn_config as turn_config_module
 from runtime.turn_config import TurnConfiguration, configure_turn
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
-_DB: Any = object()
+_DB: Any = RunSyncSession()
 _AGENT = AgentRuntimeConfig(
     agent_id=7,
     system_prompt="你是审稿人",
@@ -44,11 +45,11 @@ class _FakeAgentDefinitionService:
     def __init__(self, db: object) -> None:
         pass
 
-    async def list_delegate_catalog(self, workspace_id: int) -> tuple[DelegateCatalogEntry, ...]:
+    def list_delegate_catalog(self, workspace_id: int) -> tuple[DelegateCatalogEntry, ...]:
         self.calls.append(("catalog", workspace_id))
         return (DelegateCatalogEntry(agent_id=7, name="审稿人", description=None, tool_names=()),)
 
-    async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+    def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
         self.calls.append(("runtime_config", agent_id))
         return _AGENT
 

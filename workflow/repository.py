@@ -1,8 +1,7 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import Select, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import Session, selectinload
 
 from workflow.models import WorkflowAgentRecord, WorkflowRecord
 
@@ -10,7 +9,7 @@ from workflow.models import WorkflowAgentRecord, WorkflowRecord
 class WorkflowRepository:
     """Workflow 域持久化，仅操作 workflows 与 workflow_agents 两张表。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
     @staticmethod
@@ -22,7 +21,7 @@ class WorkflowRepository:
             selectinload(WorkflowRecord.agents).selectinload(WorkflowAgentRecord.agent),
         )
 
-    async def create(
+    def create(
         self,
         *,
         workspace_id: int,
@@ -41,11 +40,11 @@ class WorkflowRepository:
             created_by_user_id=created_by_user_id,
         )
         self.db.add(record)
-        await self.db.flush()
-        await self.db.refresh(record)
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def get(self, workspace_id: int, workflow_id: int) -> WorkflowRecord | None:
+    def get(self, workspace_id: int, workflow_id: int) -> WorkflowRecord | None:
         # populate_existing 让同一会话里刚替换过的成员重新加载，不复用身份映射里的旧集合。
         stmt = self._with_members(
             select(WorkflowRecord).where(
@@ -53,9 +52,9 @@ class WorkflowRepository:
                 WorkflowRecord.workspace_id == workspace_id,
             )
         ).execution_options(populate_existing=True)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_for_update(
+    def get_for_update(
         self,
         workspace_id: int,
         workflow_id: int,
@@ -69,9 +68,9 @@ class WorkflowRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_by_name(
+    def get_by_name(
         self,
         workspace_id: int,
         name: str,
@@ -84,9 +83,9 @@ class WorkflowRepository:
         )
         if exclude_workflow_id is not None:
             stmt = stmt.where(WorkflowRecord.id != exclude_workflow_id)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def list_and_count(
+    def list_and_count(
         self,
         workspace_id: int,
         *,
@@ -106,7 +105,7 @@ class WorkflowRepository:
             )
         if is_enabled is not None:
             filters.append(WorkflowRecord.is_enabled.is_(is_enabled))
-        total = await self.db.scalar(select(func.count(WorkflowRecord.id)).where(*filters))
+        total = self.db.scalar(select(func.count(WorkflowRecord.id)).where(*filters))
         stmt = self._with_members(
             select(WorkflowRecord)
             .where(*filters)
@@ -114,19 +113,19 @@ class WorkflowRepository:
             .limit(limit)
             .offset(offset)
         )
-        return list(await self.db.scalars(stmt)), int(total or 0)
+        return list(self.db.scalars(stmt)), int(total or 0)
 
-    async def update(self, record: WorkflowRecord) -> WorkflowRecord:
-        await self.db.flush()
-        await self.db.refresh(record)
+    def update(self, record: WorkflowRecord) -> WorkflowRecord:
+        self.db.flush()
+        self.db.refresh(record)
         return record
 
-    async def soft_delete(self, record: WorkflowRecord) -> None:
+    def soft_delete(self, record: WorkflowRecord) -> None:
         """软删除 Workflow，并用批量 UPDATE 同时软删除它的成员绑定。"""
         now = datetime.now(UTC)
         record.is_deleted = True
         record.deleted_at = now
-        await self.db.execute(
+        self.db.execute(
             update(WorkflowAgentRecord)
             .where(
                 WorkflowAgentRecord.workflow_id == record.id,
@@ -134,9 +133,9 @@ class WorkflowRepository:
             )
             .values(is_deleted=True, deleted_at=now)
         )
-        await self.db.flush()
+        self.db.flush()
 
-    async def replace_members(
+    def replace_members(
         self,
         workflow_id: int,
         members: dict[int, int],
@@ -151,7 +150,7 @@ class WorkflowRepository:
             .where(WorkflowAgentRecord.workflow_id == workflow_id)
             .execution_options(include_deleted=True)
         )
-        existing = list(await self.db.scalars(stmt))
+        existing = list(self.db.scalars(stmt))
         existing_by_agent = {item.agent_id: item for item in existing}
         now = datetime.now(UTC)
 
@@ -177,4 +176,4 @@ class WorkflowRepository:
             )
         if new_records:
             self.db.add_all(new_records)
-        await self.db.flush()
+        self.db.flush()

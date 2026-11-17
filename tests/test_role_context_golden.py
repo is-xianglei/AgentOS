@@ -7,14 +7,15 @@ cache_breakpoint，纯文本原样记）、消息与工具名；队友另记写�
 （含按场景解析模型）、子代理输出协议解析与路由目录、验收触发提示，以及进入 Plan Mode 的工具结果。
 与 tests/fixtures/role_context_golden.py 的字面量逐项比对（含字典键序），并用 SHA-256 再校验字面量本身。
 字面量由阶段 5 重构前的代码实际产出生成；此后只允许改动 import 与本文件「驱动」一节，
-字面量、情况、替身、观测与断言一个都不许改。
+字面量、情况、观测与断言一个都不许改；替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换
+（数据层改同步后，async 仓储替身无法再被同步 Service 调用，换成同步替身，记账口径不变）。
 """
 
 import hashlib
 import json
 import logging
 import tempfile
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
@@ -473,7 +474,7 @@ _TRIGGER_MESSAGES: dict[str, list[dict[str, Any]]] = {
 }
 
 
-# ---------- 替身与记录（不许改） ----------
+# ---------- 替身与记录（只在设计稿 §18 第 2 步按 §17 的原因替换） ----------
 
 # 耗时类日志字段每次运行都不同，归一化后再比对。
 _TIMING_FIELDS = frozenset({"duration_ms", "ttft_ms"})
@@ -609,7 +610,10 @@ class _FakeLLM:
 
 
 class _FakeDb:
-    """数据库会话替身：只记事务动作，读写都由打桩的仓储与服务完成。"""
+    """数据库会话替身：只记事务动作，读写都由打桩的仓储与服务完成。
+
+    run_sync 是第 2 步过渡写法的替身：把自身交给已改同步的数据层，自身不记账（不是事务动作）。
+    """
 
     def __init__(self, world: _World) -> None:
         self._world = world
@@ -622,6 +626,9 @@ class _FakeDb:
 
     async def flush(self) -> None:
         self._world.record("db.flush")
+
+    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return fn(self, *args, **kwargs)
 
 
 class _FakeMemory:
@@ -737,7 +744,7 @@ class _Fakes:
 
     # ---- skill 目录与 Plan ----
 
-    async def get_catalog(self, workspace_id: int, skill_ids: list[int] | None = None) -> str:
+    def get_catalog(self, workspace_id: int, skill_ids: list[int] | None = None) -> str:
         self.world.record("skill.get_catalog", workspace_id=workspace_id, skill_ids=skill_ids)
         return self.skills
 

@@ -395,7 +395,7 @@ M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：
   `refresh_oauth_snapshot(config, user_id, token) -> bool`（授权成功后拉清单回写快照）；`forget_user(server_id, user_id)`（撤销后本进程缓存作废）。
 - 新增两个端口：
   - `McpOAuthStore`（`Protocol`）：`get_client` / `save_client` / `get_token` / `refresh_token_locked` / `invalidate_token(server_id, user_id, access_token) -> bool` /
-    `record_tools_snapshot(server_id, config_rev, tools) -> bool`。实现是 `mcp_server/source.py` 的 `McpOAuthCatalog(session_factory)`，
+    `record_tools_snapshot(server_id, config_rev, tools) -> bool`。实现是 `mcp_server/actions.py` 的 `McpOAuthCatalog(session_factory)`，
     每次调用自开短事务并提交；适配器只认这个协议。
   - `OAuthStateStore`（ABC）：`put(state, pending, *, ttl_seconds)`、`take(state)`（一次性读删）、`aclose()`。实现见 8.2 节末尾。
 - `McpServerRegistry` 新增 `require_oauth_server` / `save_oauth_token` / `revoke_oauth_token`（签名见第 7 节 M3 落地）。
@@ -405,10 +405,11 @@ M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：
   `McpServerEntry` 新增 `oauth_token`（repr 不输出），`McpProbeResult` 新增 `tools_listed` 与工厂 `metadata_only()`，`McpServerView` 新增 `oauth`。
 
 M1b 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_config.py`）：
-- **`McpServerSource` 的生产实现**是 `mcp_server/source.py` 的 `McpServerCatalog(session_factory)`：每次 `list_servers(scope)`
+- **`McpServerSource` 的生产实现**是 `mcp_server/actions.py` 的 `McpServerCatalog(session_factory)`：每次 `list_servers(scope)`
   开一个短会话，调 `McpServerService.list_usable(workspace_id, user_id)` 读配置与凭证，读完即关。放在 mcp_server 包而不是组装根旁边：
   它只依赖本域 Service 和应用层端口，不碰适配器；组装根只负责注入 `AsyncSessionLocal`。
-- **`McpServerRegistry`** 是 `Protocol`，`McpServerService(db)` 结构化满足它。工作区和当前用户按参数传入，
+- **`McpServerRegistry`** 是 `Protocol`，实现是 `mcp_server/actions.py` 的 `McpServerRequestRegistry(db)`：数据层
+  `McpServerService` 已改同步（docs/short-transaction-design.md §18 第 2 步），转发器在请求会话上 run_sync 调它。工作区和当前用户按参数传入，
   与仓库里其他 Service 的写法一致；看不到的 server（别人的私有 server、别的工作区、已删除、普通成员眼里停用的共享 server）一律 404：
 
 ```python
@@ -1250,7 +1251,7 @@ M3 落地（`mcp_server/`，迁移 `alembic/versions/0034_mcp_oauth.py`，revisi
 | `revoke_oauth_token(workspace_id, actor_user_id, server_id) -> bool` | 看不到 404、不是 OAuth 400；停用的也能撤销；软删本人的有效 token，返回是否确有 token |
 | `get_oauth_client(server_id)` / `save_oauth_client(server_id, client)` | 读写客户端注册；写入是软删旧行再插新行 |
 | `get_oauth_token(server_id, user_id) -> McpOAuthToken \| None` | 读有效 token；payload 缺 `access_token` 按没有处理 |
-| `refresh_token_locked(server_id, user_id, refresh) -> McpOAuthToken \| None` | 8.2 节第 2 条：`SET LOCAL lock_timeout = '5s'` → `SELECT … FOR UPDATE`（`populate_existing`）→ 把锁内读到的 token 交给回调 → 回调原样返回（已被别处刷新）就不写，返回新 token 就写回，返回 None（授权服务器明确拒绝）就在锁内软删；等锁超时（SQLSTATE 55P03）抛 `McpTokenLockTimeout`（409）。不提交，由 `McpOAuthCatalog` 提交 |
+| `lock_token_for_refresh(server_id, user_id) -> LockedOAuthToken \| None`、`finish_token_refresh(locked, refreshed) -> McpOAuthToken \| None` | 8.2 节第 2 条，拆成两段同步数据层调用（short-transaction-design §18 第 2 步）：前段 `SET LOCAL lock_timeout = '5s'` → `SELECT … FOR UPDATE`（`populate_existing`），返回锁内读到的 token，等锁超时（SQLSTATE 55P03）抛 `McpTokenLockTimeout`（409）；`McpOAuthCatalog.refresh_token_locked` 在同一事务里把它交给回调；后段按回调结果写回：原样返回（已被别处刷新）就不写，返回新 token 就写回，返回 None（授权服务器明确拒绝）就在锁内软删。不提交，由 `McpOAuthCatalog` 提交 |
 | `invalidate_oauth_token(server_id, user_id, access_token) -> bool` | 调用中 401 且刷新失败时用。同样加行锁与等锁上限；只有库里仍是这份 `access_token` 才软删，别的实例刚刷新出的新 token 不受影响 |
 | `record_tools_snapshot(server_id, config_rev, tools) -> bool` | 第 7 节的快照回写：server 行 `FOR UPDATE SKIP LOCKED`（管理员正在改就跳过，下次再写）；不是 OAuth、`config_rev` 已变或清单与快照一致都不写 |
 

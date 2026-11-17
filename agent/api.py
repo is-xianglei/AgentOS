@@ -55,10 +55,12 @@ async def create_agent(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await AgentDefinitionService(db).create_agent(
-        workspace_id=workspace_id,
-        actor_user_id=current_user.id,
-        **payload.model_dump(),
+    record = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).create_agent(
+            workspace_id=workspace_id,
+            actor_user_id=current_user.id,
+            **payload.model_dump(),
+        )
     )
     return ok(_agent_response(record), request)
 
@@ -78,13 +80,15 @@ async def list_agents(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    page = await AgentDefinitionService(db).list_agents(
-        workspace_id,
-        current_user.id,
-        keyword=keyword,
-        is_enabled=is_enabled,
-        limit=limit,
-        offset=offset,
+    page = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).list_agents(
+            workspace_id,
+            current_user.id,
+            keyword=keyword,
+            is_enabled=is_enabled,
+            limit=limit,
+            offset=offset,
+        )
     )
     response = AgentListResponse(
         items=[_agent_response(record) for record in page.items],
@@ -107,7 +111,13 @@ async def get_agent(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await AgentDefinitionService(db).get_agent(workspace_id, agent_id, current_user.id)
+    record = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).get_agent(
+            workspace_id,
+            agent_id,
+            current_user.id,
+        )
+    )
     return ok(_agent_response(record), request)
 
 
@@ -125,11 +135,13 @@ async def update_agent(
     workspace_id: CurrentWorkspaceId,
 ):
     updates = cast(AgentUpdateFields, payload.model_dump(exclude_unset=True))
-    record = await AgentDefinitionService(db).update_agent(
-        workspace_id,
-        agent_id,
-        current_user.id,
-        updates,
+    record = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).update_agent(
+            workspace_id,
+            agent_id,
+            current_user.id,
+            updates,
+        )
     )
     return ok(_agent_response(record), request)
 
@@ -146,7 +158,13 @@ async def delete_agent(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    await AgentDefinitionService(db).delete_agent(workspace_id, agent_id, current_user.id)
+    await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).delete_agent(
+            workspace_id,
+            agent_id,
+            current_user.id,
+        )
+    )
     return ok(AgentDeleteResult(deleted=True), request)
 
 
@@ -163,11 +181,13 @@ async def replace_agent_tools(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await AgentDefinitionService(db).replace_tool_bindings(
-        workspace_id,
-        agent_id,
-        current_user.id,
-        payload.tool_ids,
+    record = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_tool_bindings(
+            workspace_id,
+            agent_id,
+            current_user.id,
+            payload.tool_ids,
+        )
     )
     return ok(_agent_response(record), request)
 
@@ -185,11 +205,13 @@ async def replace_agent_skills(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await AgentDefinitionService(db).replace_skill_bindings(
-        workspace_id,
-        agent_id,
-        current_user.id,
-        payload.skill_ids,
+    record = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_skill_bindings(
+            workspace_id,
+            agent_id,
+            current_user.id,
+            payload.skill_ids,
+        )
     )
     return ok(_agent_response(record), request)
 
@@ -214,10 +236,12 @@ async def replace_agent_mcp_servers(
         )
         for item in payload.servers
     ]
-    record = await AgentDefinitionService(db).replace_mcp_bindings(
-        workspace_id,
-        agent_id,
-        current_user.id,
-        bindings,
+    record = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_mcp_bindings(
+            workspace_id,
+            agent_id,
+            current_user.id,
+            bindings,
+        )
     )
     return ok(_agent_response(record), request)

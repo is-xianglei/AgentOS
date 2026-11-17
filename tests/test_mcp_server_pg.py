@@ -33,9 +33,10 @@ from harness.domain.mcp import (
 )
 from harness.domain.mcp_config import McpServerDraft, plan_update
 from harness.domain.tool import ToolScope
+from mcp_server.actions import McpServerCatalog
 from mcp_server.models import McpServerRecord, McpServerSecretRecord
 from mcp_server.service import McpServerService
-from mcp_server.source import McpServerCatalog
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -86,9 +87,18 @@ async def _create(
     draft: McpServerDraft,
     *tools: str,
 ) -> int:
-    service = McpServerService(db)
-    await service.prepare_create(workspace_id, user_id, draft)
-    view = await service.create_server(workspace_id, user_id, draft, _ok(*tools))
+    service = RunSyncProxy(db, McpServerService)
+    await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).prepare_create(workspace_id, user_id, draft)
+    )
+    view = await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).create_server(
+            workspace_id,
+            user_id,
+            draft,
+            _ok(*tools),
+        )
+    )
     return view.server_id
 
 
@@ -198,8 +208,10 @@ async def test_partial_unique_index_allows_recreating_key_after_soft_delete(pg) 
         _raw_server(pg.workspace_id, "github", owner_user_id=pg.member),
     )
 
-    service = McpServerService(db)
-    await service.delete_server(pg.workspace_id, pg.admin, first_id)
+    service = RunSyncProxy(db, McpServerService)
+    await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).delete_server(pg.workspace_id, pg.admin, first_id)
+    )
     second_id = await _create(db, pg.workspace_id, pg.member, _draft("github", private=True))
 
     assert second_id != first_id
@@ -228,10 +240,24 @@ async def _insert_violates_unique_secret(db: AsyncSession, server_id: int) -> bo
 async def test_secret_rows_follow_soft_delete_and_jsonb_round_trip(pg) -> None:
     db = pg.db
     server_id = await _create(db, pg.workspace_id, pg.admin, _draft("github"), "a")
-    service = McpServerService(db)
-    current = await service.load_for_write(pg.workspace_id, pg.admin, server_id)
+    service = RunSyncProxy(db, McpServerService)
+    current = await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).load_for_write(
+            pg.workspace_id,
+            pg.admin,
+            server_id,
+        )
+    )
     update = plan_update(current, {"headers": {"Authorization": "********", "X-Team": "t1"}})
-    view = await service.apply_update(pg.workspace_id, pg.admin, server_id, update, _ok("a"))
+    view = await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).apply_update(
+            pg.workspace_id,
+            pg.admin,
+            server_id,
+            update,
+            _ok("a"),
+        )
+    )
 
     rows = list(
         await db.scalars(
@@ -255,10 +281,12 @@ async def test_private_server_is_404_and_hidden_for_others(pg) -> None:
     db = pg.db
     private_id = await _create(db, pg.workspace_id, pg.member, _draft("mine", private=True), "x")
     shared_id = await _create(db, pg.workspace_id, pg.admin, _draft("shared"), "y")
-    service = McpServerService(db)
+    service = RunSyncProxy(db, McpServerService)
 
     for user_id in (pg.admin, pg.other):
-        listed = await service.list_servers(pg.workspace_id, user_id)
+        listed = await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).list_servers(pg.workspace_id, user_id)
+        )
         assert [view.server_id for view in listed] == [shared_id]
         for call in (
             service.get_server(pg.workspace_id, user_id, private_id),
@@ -270,7 +298,9 @@ async def test_private_server_is_404_and_hidden_for_others(pg) -> None:
             assert exc_info.value.status_code == 404
             assert exc_info.value.message == "MCP server 不存在"
 
-    own = await service.list_servers(pg.workspace_id, pg.member)
+    own = await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).list_servers(pg.workspace_id, pg.member)
+    )
     assert [view.server_id for view in own] == [shared_id, private_id]
     assert [view.writable for view in own] == [False, True]
 
@@ -278,14 +308,16 @@ async def test_private_server_is_404_and_hidden_for_others(pg) -> None:
 async def test_key_clash_with_someone_elses_private_server_is_409_without_owner(pg) -> None:
     db = pg.db
     await _create(db, pg.workspace_id, pg.other, _draft("secret_key", private=True))
-    service = McpServerService(db)
+    service = RunSyncProxy(db, McpServerService)
 
     for user_id, private in ((pg.admin, False), (pg.member, True)):
         with pytest.raises(AgentException) as exc_info:
-            await service.prepare_create(
-                pg.workspace_id,
-                user_id,
-                _draft("secret_key", private=private),
+            await db.run_sync(
+                lambda sync_db: McpServerService(sync_db).prepare_create(
+                    pg.workspace_id,
+                    user_id,
+                    _draft("secret_key", private=private),
+                )
             )
         assert exc_info.value.status_code == 409
         assert exc_info.value.message == "server_key 已被占用"
@@ -301,31 +333,57 @@ async def test_private_server_quota_per_user(pg, monkeypatch) -> None:
     # 共享 server 与别人的私有 server 不占名额；软删的私有 server 也不占。
     await _create(db, pg.workspace_id, pg.admin, _draft("shared"))
     await _create(db, pg.workspace_id, pg.other, _draft("o_one", private=True))
-    service = McpServerService(db)
+    service = RunSyncProxy(db, McpServerService)
 
     with pytest.raises(AgentException) as exc_info:
-        await service.prepare_create(pg.workspace_id, pg.member, _draft("p_three", private=True))
+        await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).prepare_create(
+                pg.workspace_id,
+                pg.member,
+                _draft("p_three", private=True),
+            )
+        )
     assert exc_info.value.status_code == 409
     assert exc_info.value.details == {"limit": 2}
 
     (first,) = [
         view
-        for view in await service.list_servers(pg.workspace_id, pg.member)
+        for view in await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).list_servers(pg.workspace_id, pg.member)
+        )
         if view.config.server_key == "p_one"
     ]
-    await service.delete_server(pg.workspace_id, pg.member, first.server_id)
+    await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).delete_server(
+            pg.workspace_id,
+            pg.member,
+            first.server_id,
+        )
+    )
     await _create(db, pg.workspace_id, pg.member, _draft("p_three", private=True))
 
 
 async def test_member_cannot_write_shared_server(pg) -> None:
     db = pg.db
     shared_id = await _create(db, pg.workspace_id, pg.admin, _draft("shared"))
-    service = McpServerService(db)
+    service = RunSyncProxy(db, McpServerService)
 
     with pytest.raises(AgentException) as create_error:
-        await service.prepare_create(pg.workspace_id, pg.member, _draft("another"))
+        await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).prepare_create(
+                pg.workspace_id,
+                pg.member,
+                _draft("another"),
+            )
+        )
     with pytest.raises(AgentException) as write_error:
-        await service.load_for_write(pg.workspace_id, pg.member, shared_id)
+        await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).load_for_write(
+                pg.workspace_id,
+                pg.member,
+                shared_id,
+            )
+        )
 
     assert create_error.value.status_code == 403
     assert write_error.value.status_code == 403
@@ -493,14 +551,35 @@ async def test_concurrent_create_same_key_one_succeeds_one_409(committed) -> Non
     second = AsyncSession(env.engine, expire_on_commit=False)
     try:
         # 两个请求都通过了重名预检查（都还没写库），然后各自探测成功、写库。
-        await McpServerService(first).prepare_create(env.workspace_id, env.owner, draft)
-        await McpServerService(second).prepare_create(env.workspace_id, env.owner, draft)
+        await first.run_sync(
+            lambda sync_db: McpServerService(sync_db).prepare_create(
+                env.workspace_id,
+                env.owner,
+                draft,
+            )
+        )
+        await second.run_sync(
+            lambda sync_db: McpServerService(sync_db).prepare_create(
+                env.workspace_id,
+                env.owner,
+                draft,
+            )
+        )
 
         # 先到者插入但不提交；后到者的插入被同 key 的未提交索引项挡住，进入锁等待。
-        await McpServerService(first).create_server(env.workspace_id, env.owner, draft, _ok("a"))
+        await first.run_sync(
+            lambda sync_db: McpServerService(sync_db).create_server(
+                env.workspace_id,
+                env.owner,
+                draft,
+                _ok("a"),
+            )
+        )
         second_pid = await second.scalar(text("SELECT pg_backend_pid()"))
         second_task = asyncio.create_task(
-            McpServerService(second).create_server(env.workspace_id, env.owner, draft, _ok("a")),
+            RunSyncProxy(second, McpServerService).create_server(
+                env.workspace_id, env.owner, draft, _ok("a")
+            ),
         )
         await _wait_until_blocked(env.engine, second_pid)
         await first.commit()

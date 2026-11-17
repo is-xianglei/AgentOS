@@ -55,8 +55,7 @@ from harness.app.tool_set import ToolSet, register_platform_tools
 from harness.app.uow_port import FenceCheck, SchedulerHints, UnitOfWork
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import ScopedGrant
-from mcp_server.service import McpServerService
-from mcp_server.source import McpOAuthCatalog, McpServerCatalog
+from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
 from permission.service import PermissionService
 from runtime.agent import AgentRuntime
 from runtime.execution import cancel_turn
@@ -414,11 +413,11 @@ class Harness:
         user_id: int,
         workspace_id: int,
     ) -> McpAdminService:
-        """按请求装配 MCP 管理入口：server 配置读写经 McpServerService，网络动作经 mcp_connector。"""
+        """按请求装配 MCP 管理入口：server 配置读写经 McpServerRequestRegistry，网络动作经 mcp_connector。"""
         if self.mcp_connector is None:
             raise AgentException.message("当前装配未提供 MCP 连接器，无法管理 MCP server")
         return McpAdminService(
-            registry=McpServerService(db),
+            registry=McpServerRequestRegistry(db),
             connector=self.mcp_connector(),
             workspace_id=workspace_id,
             user_id=user_id,

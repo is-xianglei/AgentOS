@@ -29,9 +29,10 @@ from core.config import settings
 from core.errors import AgentException
 from harness.domain.mcp import McpToolAnnotations, McpToolSummary
 from harness.domain.mcp_oauth import McpOAuthGrant, McpOAuthToken
+from mcp_server.actions import McpOAuthCatalog, McpServerRequestRegistry
 from mcp_server.models import McpOAuthTokenRecord, McpServerRecord
 from mcp_server.service import McpServerService, McpTokenLockTimeout
-from mcp_server.source import McpOAuthCatalog
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -141,7 +142,13 @@ async def env() -> AsyncIterator[SimpleNamespace]:
 async def _save(env: SimpleNamespace, server_id: int, user_id: int, token: McpOAuthToken) -> None:
     async with env.factory() as db:
         grant = McpOAuthGrant(server_id=server_id, config_rev=1, token=token)
-        await McpServerService(db).save_oauth_token(env.workspace_id, user_id, grant)
+        await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).save_oauth_token(
+                env.workspace_id,
+                user_id,
+                grant,
+            )
+        )
         await db.commit()
 
 
@@ -271,12 +278,21 @@ async def test_lock_timeout_gives_up_instead_of_waiting(env, monkeypatch) -> Non
 
 async def test_lock_timeout_setting_is_transaction_local(env) -> None:
     async with env.factory() as db:
-        await McpServerService(db).refresh_token_locked(env.shared_id, env.admin, _never)
+        locked = await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).lock_token_for_refresh(
+                env.shared_id,
+                env.admin,
+            )
+        )
         inside = await db.scalar(text("SHOW lock_timeout"))
         await db.commit()
         after = await db.scalar(text("SHOW lock_timeout"))
+    assert locked is None
     assert inside == "5s"
     assert after != "5s"
+    # 没有 token 时不调用刷新回调，直接返回 None。
+    catalog = McpOAuthCatalog(env.factory)
+    assert await catalog.refresh_token_locked(env.shared_id, env.admin, _never) is None
 
 
 async def _never(current: McpOAuthToken) -> McpOAuthToken | None:
@@ -329,15 +345,19 @@ async def test_partial_unique_index_and_reauthorize_after_revoke(env) -> None:
     await _save(env, env.shared_id, env.admin, _token("at-2"))
     await _save(env, env.shared_id, env.other, _token("at-other"))
     async with env.factory() as db:
-        revoked = await McpServerService(db).revoke_oauth_token(
-            env.workspace_id,
-            env.admin,
-            env.shared_id,
+        revoked = await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).revoke_oauth_token(
+                env.workspace_id,
+                env.admin,
+                env.shared_id,
+            )
         )
-        again = await McpServerService(db).revoke_oauth_token(
-            env.workspace_id,
-            env.admin,
-            env.shared_id,
+        again = await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).revoke_oauth_token(
+                env.workspace_id,
+                env.admin,
+                env.shared_id,
+            )
         )
         await db.commit()
     await _save(env, env.shared_id, env.admin, _token("at-3"))
@@ -388,27 +408,37 @@ async def test_save_token_rejects_changed_config_and_url_change_drops_tokens(env
     await _save(env, env.shared_id, env.other, _token("at-other"))
     async with env.factory() as db:
         with pytest.raises(AgentException) as exc_info:
-            await McpServerService(db).save_oauth_token(
-                env.workspace_id,
-                env.admin,
-                McpOAuthGrant(server_id=env.shared_id, config_rev=99, token=_token("x")),
+            await db.run_sync(
+                lambda sync_db: McpServerService(sync_db).save_oauth_token(
+                    env.workspace_id,
+                    env.admin,
+                    McpOAuthGrant(server_id=env.shared_id, config_rev=99, token=_token("x")),
+                )
             )
     assert exc_info.value.status_code == 409
 
     from harness.domain.mcp_config import plan_update
 
     async with env.factory() as db:
-        service = McpServerService(db)
-        current = await service.load_for_write(env.workspace_id, env.admin, env.shared_id)
+        service = RunSyncProxy(db, McpServerService)
+        current = await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).load_for_write(
+                env.workspace_id,
+                env.admin,
+                env.shared_id,
+            )
+        )
         update = plan_update(current, {"url": "https://jira2.example.com/mcp"})
         from harness.domain.mcp import McpProbeResult
 
-        await service.apply_update(
-            env.workspace_id,
-            env.admin,
-            env.shared_id,
-            update,
-            McpProbeResult.metadata_only(),
+        await db.run_sync(
+            lambda sync_db: McpServerService(sync_db).apply_update(
+                env.workspace_id,
+                env.admin,
+                env.shared_id,
+                update,
+                McpProbeResult.metadata_only(),
+            )
         )
         await db.commit()
     # 地址变了，旧 token 的受众已不是它：全部作废。
@@ -498,7 +528,7 @@ async def _client(
 
     async def admin_service(db: AsyncSession = Depends(deps.get_db)) -> McpAdminService:
         return McpAdminService(
-            registry=McpServerService(db),
+            registry=McpServerRequestRegistry(db),
             connector=connector,  # type: ignore[arg-type]
             workspace_id=env.workspace_id,
             user_id=user_id,

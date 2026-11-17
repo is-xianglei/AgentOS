@@ -93,16 +93,23 @@ async def _agent(
     tools: tuple[str, ...] = (),
 ) -> AgentRecord:
     repo = AgentRepository(env.db)
-    record = await repo.create(
-        workspace_id=workspace_id or env.workspace_id,
-        name=name,
-        description=f"{name}的描述",
-        system_prompt=f"你是{name}",
-        model_name=None,
-        is_enabled=enabled,
-        created_by_user_id=env.user_id,
+    record = await env.db.run_sync(
+        lambda sync_db: AgentRepository(sync_db).create(
+            workspace_id=workspace_id or env.workspace_id,
+            name=name,
+            description=f"{name}的描述",
+            system_prompt=f"你是{name}",
+            model_name=None,
+            is_enabled=enabled,
+            created_by_user_id=env.user_id,
+        )
     )
-    await repo.replace_tool_bindings(record.id, [env.tool_ids[tool] for tool in tools])
+    await env.db.run_sync(
+        lambda sync_db: AgentRepository(sync_db).replace_tool_bindings(
+            record.id,
+            [env.tool_ids[tool] for tool in tools],
+        )
+    )
     return record
 
 
@@ -147,11 +154,15 @@ async def test_catalog_lists_only_enabled_agents_of_current_workspace(pg) -> Non
     writer = await _agent(pg, "写手")
     await _agent(pg, "停用者", enabled=False, tools=("Read",))
     deleted = await _agent(pg, "已删除", tools=("Read",))
-    await AgentRepository(pg.db).soft_delete(deleted)
+    await pg.db.run_sync(lambda sync_db: AgentRepository(sync_db).soft_delete(deleted))
     outsider = await _agent(pg, "别家", workspace_id=pg.other_workspace_id, tools=("Read",))
 
-    entries = await AgentDefinitionService(pg.db).list_delegate_catalog(pg.workspace_id)
-    other_entries = await AgentDefinitionService(pg.db).list_delegate_catalog(pg.other_workspace_id)
+    entries = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).list_delegate_catalog(pg.workspace_id)
+    )
+    other_entries = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).list_delegate_catalog(pg.other_workspace_id)
+    )
 
     assert [entry.agent_id for entry in entries] == [reviewer.id, writer.id]
     assert entries[0].name == "审稿人"
@@ -171,7 +182,9 @@ async def test_catalog_skips_disabled_tool_while_delegation_rejects_it(pg, monke
     await pg.db.flush()
     _patch_dispatch(monkeypatch)
 
-    (entry,) = await AgentDefinitionService(pg.db).list_delegate_catalog(pg.workspace_id)
+    (entry,) = await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).list_delegate_catalog(pg.workspace_id)
+    )
     output = await AgentTool().run(AgentToolInput(agent_id=searcher.id, prompt="检索"), _ctx(pg))
 
     assert entry.tool_names == ("Read",)
@@ -248,7 +261,7 @@ async def test_delegation_rejects_unavailable_agent(pg, monkeypatch, target, mes
         agent_id = (await _agent(pg, "别家", workspace_id=pg.other_workspace_id)).id
     elif target == "soft_deleted":
         deleted = await _agent(pg, "已删除", tools=("Read",))
-        await AgentRepository(pg.db).soft_delete(deleted)
+        await pg.db.run_sync(lambda sync_db: AgentRepository(sync_db).soft_delete(deleted))
         agent_id = deleted.id
     else:
         agent_id = 2_000_000_000

@@ -141,6 +141,11 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   协议动作，不属于事务，挪进 `auth/actions.py`：调用方先验签再查库、查库后再签名，`auth/service.py` 只返回用户与工作区
   （PyJWT 带发 HTTP 的 PyJWKClient，不能进 R1 白名单）。模型服务的供应商输入校验用 httpx 解析地址，随探测一起放进
   `model_service/actions.py`，保存拆成「读出并补齐 → 校验 → 核对角色引用 → 探测 → 写回」，报错先后与拆分前一致。
+  Skill 脚本执行（临时目录、写文件、子进程）挪进 `skill/actions.py`，数据层只给出要物化的 bundle；官方预置的读文件与
+  YAML 解析挪进 `market/actions.py`，`market/presets.py` 只剩同步写库。`mcp_server/source.py` 并入 `mcp_server/actions.py`：
+  McpServerCatalog、McpOAuthCatalog 与新增的 McpServerRequestRegistry（McpServerRegistry 端口的实现，转发给同步的
+  McpServerService）都是把 async 端口接到同步数据层的转发器；OAuth 刷新拆成 `lock_token_for_refresh` /
+  `finish_token_refresh` 两段，第 2 步仍在同一事务里持锁跨 HTTP，租约见 §12.1。
 
 ### 3.2 静态规则
 
@@ -693,6 +698,8 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 ### 12.1 MCP OAuth 刷新
 
 现在 `McpServerService.refresh_token_locked` 持 token 行 FOR UPDATE 跨一次 OAuth HTTP 往返（`mcp_server/service.py:707-750`），违反 I1。
+第 2 步只换颜色：加锁读与写回拆成同步的 `lock_token_for_refresh`、`finish_token_refresh`，由 `mcp_server/actions.py` 的
+`McpOAuthCatalog.refresh_token_locked` 在同一事务里串起来，HTTP 夹在中间，持锁行为不变；下表是第 4 步的目标。
 
 | 步 | 内容 |
 | --- | --- |
@@ -900,6 +907,8 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 无法再被同步 Service 调用，网关成为新的 I/O 边界，所以替身必须换成：同步的按序记账仓储替身 + 记账网关（执行真实脚本，
 记下脚本名、围栏、提交与提交后事件）。第 2 步只换替身、观测口径不变，EXPECTED 应逐字不变，以此证明数据层改同步不改行为；
 之后各步才因行为变化重新生成。文件头的「替身不许改」随之改为「替身只在本设计第 2 步按上述原因替换」。
+替身触达已改同步的数据层的其他黄金同样在第 2 步只换替身、EXPECTED 逐字不变：tool_review、tool_spec（批次 A），
+model_request（模型选择与连通性测试）、agent_service（Workflow 前置校验，HTTP 契约不动）（批次 B）。
 `tests/fixtures/in_memory_session_store.py` 随会话存储端口退役删除，`tests/fixtures/harness_factory.py` 改为提供网关与调度器。
 
 ## 18. 分阶段上线

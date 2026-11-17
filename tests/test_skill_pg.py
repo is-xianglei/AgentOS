@@ -25,6 +25,7 @@ from skill.models import SkillRecord
 from skill.parser import SkillBundle, encode_file
 from skill.repository import SkillRepository
 from skill.service import SkillService
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -61,23 +62,26 @@ async def pg():
 
 
 async def _save(
-    repo: SkillRepository,
+    session: AsyncSession,
     record: SkillRecord | None,
     workspace_id: int,
     user_id: int,
     bundle: SkillBundle,
 ) -> SkillRecord:
-    return await repo.save(
-        record,
-        workspace_id=workspace_id,
-        name=bundle.name,
-        description=bundle.description,
-        frontmatter=bundle.parsed.frontmatter,
-        version=bundle.version,
-        skill_hash=bundle.skill_hash,
-        content=bundle.content,
-        extra_files=bundle.extra_files,
-        actor_user_id=user_id,
+    """skill 仓储已改同步：在调用方会话里经 run_sync 保存。"""
+    return await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).save(
+            record,
+            workspace_id=workspace_id,
+            name=bundle.name,
+            description=bundle.description,
+            frontmatter=bundle.parsed.frontmatter,
+            version=bundle.version,
+            skill_hash=bundle.skill_hash,
+            content=bundle.content,
+            extra_files=bundle.extra_files,
+            actor_user_id=user_id,
+        )
     )
 
 
@@ -106,17 +110,20 @@ def _zip_files(files: dict[str, str]) -> dict[str, tuple[str, bytes, str]]:
 
 async def test_extra_files_jsonb_round_trip_and_deferred_listing(pg):
     session, workspace_id, user_id, _ = pg
-    repo = SkillRepository(session)
     extra = {
         "references/中文.md": encode_file("# 参考\n".encode("utf-8")),
         "assets/a.bin": encode_file(b"\x00\xff\x01"),
     }
-    await _save(repo, None, workspace_id, user_id, _bundle(extra_files=extra))
+    await _save(session, None, workspace_id, user_id, _bundle(extra_files=extra))
     session.expunge_all()
 
-    (listed,) = await repo.list_all(workspace_id)
+    (listed,) = await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).list_all(workspace_id)
+    )
     unloaded = sa_inspect(listed).unloaded
-    loaded = await repo.get_by_name(workspace_id, "demo")
+    loaded = await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(workspace_id, "demo")
+    )
 
     assert {"content", "extra_files"} <= unloaded
     assert loaded is listed
@@ -126,37 +133,45 @@ async def test_extra_files_jsonb_round_trip_and_deferred_listing(pg):
 
 async def test_extra_files_in_place_mutation_is_persisted(pg):
     session, workspace_id, user_id, _ = pg
-    repo = SkillRepository(session)
-    record = await _save(repo, None, workspace_id, user_id, _bundle())
+    record = await _save(session, None, workspace_id, user_id, _bundle())
 
     record.extra_files["notes.md"] = encode_file(b"later")
     await session.flush()
     session.expunge_all()
 
-    reloaded = await repo.get_by_name(workspace_id, "demo")
+    reloaded = await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(workspace_id, "demo")
+    )
     assert reloaded.extra_files == {"notes.md": encode_file(b"later")}
 
 
 async def test_save_enable_rules_and_soft_delete_revival(pg):
     session, workspace_id, creator_id, other_id = pg
-    repo = SkillRepository(session)
-    created = await _save(repo, None, workspace_id, creator_id, _bundle())
+    created = await _save(session, None, workspace_id, creator_id, _bundle())
     assert (created.is_enabled, created.created_by_user_id) == (True, creator_id)
 
-    await repo.set_enabled(created, False)
+    await session.run_sync(lambda sync_db: SkillRepository(sync_db).set_enabled(created, False))
     updated = await _save(
-        repo, created, workspace_id, other_id, _bundle(extra_files={"a.txt": encode_file(b"a")})
+        session, created, workspace_id, other_id, _bundle(extra_files={"a.txt": encode_file(b"a")})
     )
     assert (updated.is_enabled, updated.created_by_user_id) == (False, creator_id)
 
-    await repo.soft_delete(updated)
-    assert await repo.get_by_name(workspace_id, "demo") is None
-    assert await repo.get_by_id(workspace_id, created.id) is None
-    assert await repo.list_all(workspace_id) == []
-    locked = await repo.lock_by_name(workspace_id, "demo")
+    await session.run_sync(lambda sync_db: SkillRepository(sync_db).soft_delete(updated))
+    assert await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(workspace_id, "demo")
+    ) is None
+    assert await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_id(workspace_id, created.id)
+    ) is None
+    assert await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).list_all(workspace_id)
+    ) == []
+    locked = await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).lock_by_name(workspace_id, "demo")
+    )
     assert locked is created and locked.is_deleted is True
 
-    revived = await _save(repo, locked, workspace_id, other_id, _bundle())
+    revived = await _save(session, locked, workspace_id, other_id, _bundle())
     assert revived.id == created.id
     assert (revived.is_deleted, revived.is_enabled) == (False, True)
     assert revived.created_by_user_id == other_id
@@ -165,24 +180,39 @@ async def test_save_enable_rules_and_soft_delete_revival(pg):
 
 async def test_disabled_skill_is_filtered_from_runtime_paths(pg):
     session, workspace_id, user_id, _ = pg
-    repo = SkillRepository(session)
-    enabled = await _save(repo, None, workspace_id, user_id, _bundle("enabled-one"))
-    disabled = await _save(repo, None, workspace_id, user_id, _bundle("disabled-one"))
-    await repo.set_enabled(disabled, False)
-    service = SkillService(session)
+    enabled = await _save(session, None, workspace_id, user_id, _bundle("enabled-one"))
+    disabled = await _save(session, None, workspace_id, user_id, _bundle("disabled-one"))
+    await session.run_sync(lambda sync_db: SkillRepository(sync_db).set_enabled(disabled, False))
+    service = RunSyncProxy(session, SkillService)
 
-    assert await service.get_catalog(workspace_id) == "- enabled-one: 中文描述"
-    assert await service.get_catalog(workspace_id, [disabled.id]) == "(当前没有可用的 skill)"
-    assert await service.get_enabled_names_by_ids(
-        workspace_id, [disabled.id, enabled.id]
+    assert await session.run_sync(
+        lambda sync_db: SkillService(sync_db).get_catalog(workspace_id)
+    ) == "- enabled-one: 中文描述"
+    assert await session.run_sync(
+        lambda sync_db: SkillService(sync_db).get_catalog(workspace_id, [disabled.id])
+    ) == "(当前没有可用的 skill)"
+    assert await session.run_sync(
+        lambda sync_db: SkillService(sync_db).get_enabled_names_by_ids(
+            workspace_id,
+            [disabled.id, enabled.id],
+        )
     ) == ("enabled-one",)
-    assert await service.require_bindable_skill_ids(workspace_id, [disabled.id]) == [disabled.id]
-    assert {(r.name, r.is_enabled) for r in await service.list_skills(workspace_id)} == {
+    assert await session.run_sync(
+        lambda sync_db: SkillService(sync_db).require_bindable_skill_ids(
+            workspace_id,
+            [disabled.id],
+        )
+    ) == [disabled.id]
+    assert {(r.name, r.is_enabled) for r in await session.run_sync(
+        lambda sync_db: SkillService(sync_db).list_skills(workspace_id)
+    )} == {
         ("enabled-one", True),
         ("disabled-one", False),
     }
     with pytest.raises(AgentException) as exc_info:
-        await service.load_body(workspace_id, "disabled-one")
+        await session.run_sync(
+            lambda sync_db: SkillService(sync_db).load_body(workspace_id, "disabled-one")
+        )
     assert exc_info.value.status_code == 404
 
 
@@ -190,26 +220,34 @@ async def test_concurrent_same_name_create_maps_unique_violation_to_409(pg, monk
     """模拟并发新建:判重时看不到对方刚提交的同名行,写入撞唯一约束后应转成 409。"""
     session, workspace_id, user_id, _ = pg
     await _add_owner(session, workspace_id, user_id)
-    original = await _save(SkillRepository(session), None, workspace_id, user_id, _bundle())
-    service = SkillService(session)
-
-    async def _miss(workspace_id: int, name: str) -> None:
+    original = await _save(session, None, workspace_id, user_id, _bundle())
+    def _miss(self: SkillRepository, workspace_id: int, name: str) -> None:
         return None
 
-    monkeypatch.setattr(service.repo, "lock_by_name", _miss)
+    monkeypatch.setattr(SkillRepository, "lock_by_name", _miss)
     # 唯一约束失败会让事务进入 aborted 状态,包在 SAVEPOINT 内以便外层事务继续断言。
     nested = await session.begin_nested()
     with pytest.raises(AgentException) as exc_info:
-        await service.create_from_fields(
-            workspace_id, user_id, name="demo", description="d", body="正文",
-            version=None, compatibility=None, metadata=None,
+        await session.run_sync(
+            lambda sync_db: SkillService(sync_db).create_from_fields(
+                workspace_id,
+                user_id,
+                name="demo",
+                description="d",
+                body="正文",
+                version=None,
+                compatibility=None,
+                metadata=None,
+            )
         )
     await nested.rollback()
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.message == "skill 名称已存在: demo"
     assert isinstance(exc_info.value.__cause__, IntegrityError)
-    assert (await SkillRepository(session).get_by_name(workspace_id, "demo")).id == original.id
+    assert (await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_name(workspace_id, "demo")
+    )).id == original.id
 
 
 async def test_skill_http_api_end_to_end(pg):
@@ -227,7 +265,7 @@ async def test_skill_http_api_end_to_end(pg):
     session.add(other_workspace)
     await session.flush()
     foreign = await _save(
-        SkillRepository(session), None, other_workspace.id, user_id, _bundle("foreign")
+        session, None, other_workspace.id, user_id, _bundle("foreign")
     )
 
     async def _db():
@@ -324,7 +362,9 @@ async def test_skill_http_api_end_to_end(pg):
         assert hit.status_code == 404
         assert hit.json()["error"]["message"] == f"skill 不存在: {foreign.id}"
     assert foreign_deleted == {"deleted": False}
-    assert (await SkillRepository(session).get_by_id(other_workspace.id, foreign.id)) is foreign
+    assert (await session.run_sync(
+        lambda sync_db: SkillRepository(sync_db).get_by_id(other_workspace.id, foreign.id)
+    )) is foreign
     assert deleted == {"deleted": True}
     assert missing.status_code == 404
     assert revived.status_code == 200

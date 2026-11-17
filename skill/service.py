@@ -1,17 +1,10 @@
-import asyncio
-import os
-import shutil
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
-from core.config import SKILL_EXEC_INTERPRETERS, settings
 from core.errors import AgentException
-from core.executor import ExecResult, Executor, get_executor
 from skill.models import SkillRecord
 from skill.parser import (
     ENCODING_UTF8,
@@ -51,6 +44,15 @@ class SkillArchive:
     data: bytes
 
 
+@dataclass(frozen=True)
+class SkillScriptSource:
+    """执行脚本要物化的 bundle：名称、SKILL.md 原文与附属文件（编码后的存储形状）。"""
+
+    name: str
+    content: str
+    extra_files: dict[str, dict[str, str]]
+
+
 # 按快照安装 Skill 时的处理方式：create 新建，restore 恢复同名的软删记录，
 # reuse 复用内容相同的同名记录，conflict 同名记录内容不同。
 SkillInstallAction = Literal["create", "restore", "reuse", "conflict"]
@@ -70,31 +72,23 @@ class SkillInstallDecision:
 
 
 class SkillService:
-    """skill 上传 / JSON 写入 / 启停 / 读取 / 导出 / 执行的业务编排层。"""
+    """skill 上传 / JSON 写入 / 启停 / 读取 / 导出的业务编排层；脚本执行在动作层 skill/actions.py。"""
 
-    def __init__(self, db: AsyncSession, executor: Executor | None = None) -> None:
+    def __init__(self, db: Session) -> None:
         self.db = db
         self.repo = SkillRepository(db)
-        self._executor = executor
 
-    @property
-    def executor(self) -> Executor:
-        """首次执行脚本时才获取执行器；测试可通过构造参数注入替身。"""
-        if self._executor is None:
-            self._executor = get_executor()
-        return self._executor
-
-    async def create_from_bundle(
+    def create_from_bundle(
         self,
         workspace_id: int,
         actor_user_id: int,
         file_bytes: bytes,
     ) -> SkillRecord:
         """上传 zip 新建 skill;同名有效记录返回 409,同名软删记录原地复活。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        return await self._create(workspace_id, actor_user_id, parse_skill_zip(file_bytes))
+        self._require_write_access(workspace_id, actor_user_id)
+        return self._create(workspace_id, actor_user_id, parse_skill_zip(file_bytes))
 
-    async def create_from_fields(
+    def create_from_fields(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -107,13 +101,13 @@ class SkillService:
         metadata: dict[str, Any] | None,
     ) -> SkillRecord:
         """JSON 新建:服务端拼 SKILL.md;同名冲突规则与 zip 上传一致。"""
-        await self._require_write_access(workspace_id, actor_user_id)
+        self._require_write_access(workspace_id, actor_user_id)
         frontmatter: dict[str, Any] = {"name": name, "description": description}
         _merge_optional_fields(frontmatter, version, compatibility, metadata)
         bundle = SkillBundle.from_content(build_skill_md(frontmatter, body))
-        return await self._create(workspace_id, actor_user_id, bundle)
+        return self._create(workspace_id, actor_user_id, bundle)
 
-    async def update_from_fields(
+    def update_from_fields(
         self,
         workspace_id: int,
         skill_id: int,
@@ -127,8 +121,8 @@ class SkillService:
         metadata: dict[str, Any] | None,
     ) -> SkillRecord:
         """JSON 更新:name 不可改;可选字段为 None 时保留原值,非托管 frontmatter 键与附属文件保留。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        record = await self._require_skill(workspace_id, skill_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        record = self._require_skill(workspace_id, skill_id)
         if name is not None and name != record.name:
             raise AgentException.message(
                 f"skill 名称创建后不可修改: 当前为 {record.name},请求为 {name}",
@@ -139,9 +133,9 @@ class SkillService:
         frontmatter.update(name=record.name, description=description)
         _merge_optional_fields(frontmatter, version, compatibility, metadata)
         bundle = SkillBundle.from_content(build_skill_md(frontmatter, body), record.extra_files)
-        return await self._update(workspace_id, actor_user_id, record, bundle)
+        return self._update(workspace_id, actor_user_id, record, bundle)
 
-    async def replace_bundle(
+    def replace_bundle(
         self,
         workspace_id: int,
         skill_id: int,
@@ -149,8 +143,8 @@ class SkillService:
         file_bytes: bytes,
     ) -> SkillRecord:
         """用 zip 覆盖指定 skill;SKILL.md 的 name 必须与记录一致,内容哈希不变时直接返回。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        record = await self._require_skill(workspace_id, skill_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        record = self._require_skill(workspace_id, skill_id)
         bundle = parse_skill_zip(file_bytes)
         if bundle.name != record.name:
             raise AgentException.message(
@@ -158,9 +152,9 @@ class SkillService:
                 {"name": record.name, "bundle_name": bundle.name},
                 status_code=400,
             )
-        return await self._update(workspace_id, actor_user_id, record, bundle)
+        return self._update(workspace_id, actor_user_id, record, bundle)
 
-    async def _create(
+    def _create(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -168,16 +162,16 @@ class SkillService:
     ) -> SkillRecord:
         """新建 skill：同名有效记录报 409，同名软删记录由 save 原地复活。"""
         # lock_by_name 会读到已软删的行，便于复活时沿用原 ID。
-        existing = await self.repo.lock_by_name(workspace_id, bundle.name)
+        existing = self.repo.lock_by_name(workspace_id, bundle.name)
         if existing is not None and not existing.is_deleted:
             raise _name_conflict(bundle.name)
         try:
-            return await self._save_bundle(workspace_id, actor_user_id, bundle, existing)
+            return self._save_bundle(workspace_id, actor_user_id, bundle, existing)
         except IntegrityError as exc:
             # 并发新建同名:行锁锁不住尚不存在的行,后到者在唯一约束上失败。
             raise _name_conflict(bundle.name) from exc
 
-    async def _update(
+    def _update(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -187,9 +181,9 @@ class SkillService:
         """覆盖已有 skill；内容哈希不变时不写库，重复提交保持幂等。"""
         if record.skill_hash == bundle.skill_hash:
             return record
-        return await self._save_bundle(workspace_id, actor_user_id, bundle, record)
+        return self._save_bundle(workspace_id, actor_user_id, bundle, record)
 
-    async def _save_bundle(
+    def _save_bundle(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -197,7 +191,7 @@ class SkillService:
         record: SkillRecord | None,
     ) -> SkillRecord:
         # 提交交给请求边界（get_db）统一处理
-        return await self.repo.save(
+        return self.repo.save(
             record,
             workspace_id=workspace_id,
             name=bundle.name,
@@ -210,7 +204,7 @@ class SkillService:
             actor_user_id=actor_user_id,
         )
 
-    async def validate(self, file_bytes: bytes) -> SkillValidateResult:
+    def validate(self, file_bytes: bytes) -> SkillValidateResult:
         """上传预检,不落库。"""
         try:
             bundle = parse_skill_zip(file_bytes)
@@ -218,7 +212,7 @@ class SkillService:
             return SkillValidateResult(ok=False, errors=[exc.message])
         return SkillValidateResult(ok=True, name=bundle.name, description=bundle.description)
 
-    async def set_enabled(
+    def set_enabled(
         self,
         workspace_id: int,
         skill_id: int,
@@ -226,30 +220,30 @@ class SkillService:
         enabled: bool,
     ) -> SkillRecord:
         """启用或禁用;agent 绑定保留,禁用期间由运行时过滤,重新启用后原绑定直接生效。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        record = await self._require_skill(workspace_id, skill_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        record = self._require_skill(workspace_id, skill_id)
         if record.is_enabled == enabled:
             return record
-        return await self.repo.set_enabled(record, enabled)
+        return self.repo.set_enabled(record, enabled)
 
-    async def get_catalog(
+    def get_catalog(
         self,
         workspace_id: int,
         skill_ids: list[int] | None = None,
     ) -> str:
         """渲染供发现用的 catalog 文本,只列已启用 skill;每行 `- {name}: {description}`。"""
-        records = await self.repo.list_enabled(workspace_id, skill_ids)
+        records = self.repo.list_enabled(workspace_id, skill_ids)
         if not records:
             return "(当前没有可用的 skill)"
         return "\n".join(f"- {r.name}: {r.description}" for r in records)
 
-    async def list_skills(self, workspace_id: int) -> list[SkillRecord]:
+    def list_skills(self, workspace_id: int) -> list[SkillRecord]:
         """列表接口:全部未软删 skill(含禁用),按创建时间倒序。"""
-        return await self.repo.list_all(workspace_id)
+        return self.repo.list_all(workspace_id)
 
-    async def get_detail(self, workspace_id: int, skill_id: int) -> SkillDetailResponse:
+    def get_detail(self, workspace_id: int, skill_id: int) -> SkillDetailResponse:
         """详情:元数据 + frontmatter + 附属文件清单 + 正文;禁用的 skill 同样可查看。"""
-        record = await self._require_skill(workspace_id, skill_id)
+        record = self._require_skill(workspace_id, skill_id)
         return SkillDetailResponse(
             id=record.id,
             workspace_id=record.workspace_id,
@@ -265,23 +259,23 @@ class SkillService:
             body=parse_skill_md(record.content).body,
         )
 
-    async def export_bundle(self, workspace_id: int, skill_id: int) -> SkillArchive:
+    def export_bundle(self, workspace_id: int, skill_id: int) -> SkillArchive:
         """导出 zip,结构与上传一致,可直接用于 zip 覆盖或删除后重新上传。"""
-        record = await self._require_skill(workspace_id, skill_id)
+        record = self._require_skill(workspace_id, skill_id)
         bundle = SkillBundle.from_content(record.content, record.extra_files)
         return SkillArchive(name=record.name, data=build_skill_zip(bundle))
 
-    async def load_body(self, workspace_id: int, name: str) -> str:
+    def load_body(self, workspace_id: int, name: str) -> str:
         """取 SKILL.md 正文,剥离 frontmatter(避免把 YAML 头喂给模型)。"""
-        record = await self._require_enabled_skill(workspace_id, name)
+        record = self._require_enabled_skill(workspace_id, name)
         return parse_skill_md(record.content).body
 
-    async def list_resources(self, workspace_id: int, name: str) -> list[SkillResourceItem]:
+    def list_resources(self, workspace_id: int, name: str) -> list[SkillResourceItem]:
         """运行时列出已启用 skill 的附属文件清单，不含 SKILL.md 本身。"""
-        record = await self._require_enabled_skill(workspace_id, name)
+        record = self._require_enabled_skill(workspace_id, name)
         return _resource_items(record.extra_files)
 
-    async def read_resource(
+    def read_resource(
         self,
         workspace_id: int,
         name: str,
@@ -289,7 +283,7 @@ class SkillService:
     ) -> SkillResource:
         """读取单个资源;SKILL.md 返回原文,base64 存储的资源只返回描述。"""
         rel = normalize_relative_path(relative_path)
-        record = await self._require_enabled_skill(workspace_id, name)
+        record = self._require_enabled_skill(workspace_id, name)
         # SKILL.md 不存放在 extra_files 中，单独返回含 frontmatter 的原文。
         if rel == SKILL_MD:
             text = record.content
@@ -318,82 +312,46 @@ class SkillService:
             text=None,
         )
 
-    async def run_script(
+    def get_script_source(
         self,
         workspace_id: int,
         name: str,
         relative_path: str,
-        args: list[str] | None = None,
-        stdin_text: str | None = None,
-    ) -> ExecResult:
-        """把整个 bundle 物化到临时目录后执行 scripts/ 下脚本,cwd 为 skill 根。"""
-        if not settings.skill_exec_enabled:
-            raise AgentException.message(
-                "skill 脚本执行已被禁用(AGENTOS_SKILL_EXEC_ENABLED=false)"
-            )
-        rel = normalize_relative_path(relative_path)
-        if not rel.startswith("scripts/"):
-            raise AgentException.message(f"脚本路径必须位于 scripts/ 下: {relative_path!r}")
-        _, ext = os.path.splitext(rel)
-        interpreter = SKILL_EXEC_INTERPRETERS.get(ext)
-        if not interpreter:
-            raise AgentException.message(f"脚本扩展名 {ext!r} 不在解释器白名单内,拒绝执行")
-        record = await self._require_enabled_skill(workspace_id, name)
-        if rel not in record.extra_files:
-            raise AgentException.message(f"脚本不存在: {name}/{rel}", status_code=404)
+    ) -> SkillScriptSource:
+        """执行脚本前读出已启用 skill 的内容；relative_path 已由动作层规范化并校验过扩展名。"""
+        record = self._require_enabled_skill(workspace_id, name)
+        if relative_path not in record.extra_files:
+            raise AgentException.message(f"脚本不存在: {name}/{relative_path}", status_code=404)
+        return SkillScriptSource(
+            name=record.name,
+            content=record.content,
+            extra_files=dict(record.extra_files),
+        )
 
-        workdir = tempfile.mkdtemp(prefix="skillrun-")
-        try:
-            skill_root = await asyncio.to_thread(
-                _materialize,
-                Path(workdir).resolve(),
-                record.name,
-                record.content,
-                record.extra_files,
-            )
-            argv = [*interpreter, str(skill_root / rel), *(args or [])]
-            stdin_bytes = None
-            if stdin_text is not None:
-                stdin_bytes = stdin_text.encode("utf-8")
-            # 最小 env 白名单:严禁下发 API Key、数据库连接串等敏感变量。
-            env = {
-                "PATH": os.environ.get("PATH", ""),
-                "LANG": os.environ.get("LANG", "C.UTF-8"),
-            }
-            return await self.executor.run(
-                workdir=str(skill_root),
-                argv=argv,
-                stdin=stdin_bytes,
-                timeout=settings.skill_exec_timeout,
-                env=env,
-            )
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
-
-    async def require_bindable_skill_ids(
+    def require_bindable_skill_ids(
         self,
         workspace_id: int,
         skill_ids: list[int],
     ) -> list[int]:
         """校验Skill均属于当前工作区且未删除，返回去重后的ID；允许绑定已禁用的Skill。"""
         normalized = list(dict.fromkeys(skill_ids))
-        await self._require_records_by_ids(workspace_id, normalized)
+        self._require_records_by_ids(workspace_id, normalized)
         return normalized
 
-    async def get_enabled_names_by_ids(
+    def get_enabled_names_by_ids(
         self,
         workspace_id: int,
         skill_ids: list[int],
     ) -> tuple[str, ...]:
         """按绑定顺序返回已启用Skill的名称；禁用的被过滤，保证运行时可调用集合不含禁用Skill。"""
         normalized = list(dict.fromkeys(skill_ids))
-        records = await self._require_records_by_ids(workspace_id, normalized)
+        records = self._require_records_by_ids(workspace_id, normalized)
         enabled = {record.id: record.name for record in records if record.is_enabled}
         return tuple(enabled[skill_id] for skill_id in normalized if skill_id in enabled)
 
-    async def build_snapshot(self, workspace_id: int, skill_id: int) -> dict[str, Any]:
+    def build_snapshot(self, workspace_id: int, skill_id: int) -> dict[str, Any]:
         """生成 Skill 快照，字段与 SkillBundle 一致；已禁用的也能生成，不含 ID 和启用状态。"""
-        record = await self._require_skill(workspace_id, skill_id)
+        record = self._require_skill(workspace_id, skill_id)
         extra_files: dict[str, dict[str, str]] = {}
         for relative_path, entry in record.extra_files.items():
             extra_files[relative_path] = dict(entry)
@@ -405,17 +363,17 @@ class SkillService:
             "skill_hash": compute_skill_hash(record.content, extra_files),
         }
 
-    async def preview_install_from_snapshot(
+    def preview_install_from_snapshot(
         self,
         workspace_id: int,
         snapshot: dict[str, Any],
     ) -> SkillInstallDecision:
         """判定按快照安装时会怎么处理；只读，不写库也不加锁，安装预览只调这个方法。"""
         bundle = _bundle_from_snapshot(snapshot)
-        existing = await self.repo.get_by_name_including_deleted(workspace_id, bundle.name)
+        existing = self.repo.get_by_name_including_deleted(workspace_id, bundle.name)
         return _decide_install(bundle, existing)
 
-    async def install_from_snapshot(
+    def install_from_snapshot(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -426,9 +384,9 @@ class SkillService:
         判定与预览用同一个 _decide_install，区别只是这里先加行锁再判定，
         防止判定之后、写库之前同名记录被并发请求改掉。
         """
-        await self._require_write_access(workspace_id, actor_user_id)
+        self._require_write_access(workspace_id, actor_user_id)
         bundle = _bundle_from_snapshot(snapshot)
-        existing = await self.repo.lock_by_name(workspace_id, bundle.name)
+        existing = self.repo.lock_by_name(workspace_id, bundle.name)
         decision = _decide_install(bundle, existing)
         if decision.action == "conflict":
             raise AgentException.message(
@@ -440,10 +398,10 @@ class SkillService:
             return decision
 
         # 新建和恢复都交给 _create：同名软删记录由 repo.save 原地复活，沿用原 ID。
-        record = await self._create(workspace_id, actor_user_id, bundle)
+        record = self._create(workspace_id, actor_user_id, bundle)
         return SkillInstallDecision(name=record.name, action=decision.action, skill_id=record.id)
 
-    async def overwrite_from_snapshot(
+    def overwrite_from_snapshot(
         self,
         workspace_id: int,
         skill_id: int,
@@ -451,8 +409,8 @@ class SkillService:
         snapshot: dict[str, Any],
     ) -> SkillRecord:
         """用快照覆盖指定 Skill；名称必须与记录一致，内容哈希不变时不写库。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        record = await self._require_skill(workspace_id, skill_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        record = self._require_skill(workspace_id, skill_id)
         bundle = _bundle_from_snapshot(snapshot)
         if bundle.name != record.name:
             raise AgentException.message(
@@ -460,33 +418,33 @@ class SkillService:
                 {"name": record.name, "snapshot_name": bundle.name},
                 status_code=400,
             )
-        return await self._update(workspace_id, actor_user_id, record, bundle)
+        return self._update(workspace_id, actor_user_id, record, bundle)
 
-    async def filter_existing_ids(self, workspace_id: int, skill_ids: list[int]) -> set[int]:
+    def filter_existing_ids(self, workspace_id: int, skill_ids: list[int]) -> set[int]:
         """返回其中仍存在（未软删除）的 Skill ID，已禁用的也算存在；不存在的不报错。"""
-        records = await self.repo.list_by_ids(workspace_id, list(dict.fromkeys(skill_ids)))
+        records = self.repo.list_by_ids(workspace_id, list(dict.fromkeys(skill_ids)))
         existing_ids: set[int] = set()
         for record in records:
             existing_ids.add(record.id)
         return existing_ids
 
-    async def filter_existing_ids_across_workspaces(self, skill_ids: list[int]) -> set[int]:
+    def filter_existing_ids_across_workspaces(self, skill_ids: list[int]) -> set[int]:
         """不限工作区，返回其中仍存在（未软删除）的 Skill ID，已禁用的也算存在。
 
         供市场统计安装次数：安装记录分布在各个工作区，要一次批量确认装出来的 Skill 还在。
         """
-        existing_ids = await self.repo.list_existing_ids(list(dict.fromkeys(skill_ids)))
+        existing_ids = self.repo.list_existing_ids(list(dict.fromkeys(skill_ids)))
         return set(existing_ids)
 
-    async def delete_skill(
+    def delete_skill(
         self,
         workspace_id: int,
         skill_id: int,
         actor_user_id: int,
     ) -> bool:
         """软删除并清理市场安装关联和 agent 绑定;记录不存在或属于别的工作区时返回 False。"""
-        await self._require_write_access(workspace_id, actor_user_id)
-        record = await self.repo.get_by_id(workspace_id, skill_id)
+        self._require_write_access(workspace_id, actor_user_id)
+        record = self.repo.get_by_id(workspace_id, skill_id)
         if record is None:
             return False
         # 先请市场清除指向这个 Skill 的安装关联：同名新建会原地复活这一行并沿用原 ID，
@@ -496,20 +454,20 @@ class SkillService:
         # 局部导入：market.service 顶层导入了 skill.service，改顶层会成环。
         from market.service import MarketService
 
-        await MarketService(self.db).forget_deleted_skill(workspace_id, record.id)
-        await self.repo.soft_delete(record)
+        MarketService(self.db).forget_deleted_skill(workspace_id, record.id)
+        self.repo.soft_delete(record)
         # 局部导入：真实双向 Service 依赖，改顶层仍成环 agent.service -> skill.service，待依赖倒置任务处理。
         from agent.service import AgentDefinitionService
 
-        await AgentDefinitionService(self.db).remove_skill_bindings(workspace_id, record.id)
+        AgentDefinitionService(self.db).remove_skill_bindings(workspace_id, record.id)
         return True
 
-    async def _require_records_by_ids(
+    def _require_records_by_ids(
         self,
         workspace_id: int,
         skill_ids: list[int],
     ) -> list[SkillRecord]:
-        records = await self.repo.list_by_ids(workspace_id, skill_ids)
+        records = self.repo.list_by_ids(workspace_id, skill_ids)
         existing_ids = {record.id for record in records}
         missing = [skill_id for skill_id in skill_ids if skill_id not in existing_ids]
         if missing:
@@ -520,28 +478,26 @@ class SkillService:
             )
         return records
 
-    async def _require_skill(self, workspace_id: int, skill_id: int) -> SkillRecord:
+    def _require_skill(self, workspace_id: int, skill_id: int) -> SkillRecord:
         """HTTP 管理入口:别的工作区的 ID 与不存在报同一条 404,不泄露存在性。"""
-        record = await self.repo.get_by_id(workspace_id, skill_id)
+        record = self.repo.get_by_id(workspace_id, skill_id)
         if record is None:
             raise AgentException.message(f"skill 不存在: {skill_id}", status_code=404)
         return record
 
-    async def _require_enabled_skill(self, workspace_id: int, name: str) -> SkillRecord:
+    def _require_enabled_skill(self, workspace_id: int, name: str) -> SkillRecord:
         """运行时入口:禁用与不存在对模型同样不可见,统一报同一条错误。"""
-        record = await self.repo.get_by_name(workspace_id, name)
+        record = self.repo.get_by_name(workspace_id, name)
         if record is None or not record.is_enabled:
             raise AgentException.message(f"skill 不存在或已禁用: {name}", status_code=404)
         return record
 
-    async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+    def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
         """写操作仅限工作区 owner 和 admin。"""
-        await self.db.run_sync(
-            lambda sync_db: WorkspaceService(sync_db).require_workspace_role(
-                workspace_id,
-                actor_user_id,
-                _WRITE_ROLES,
-            )
+        WorkspaceService(self.db).require_workspace_role(
+            workspace_id,
+            actor_user_id,
+            _WRITE_ROLES,
         )
 
 
@@ -600,25 +556,3 @@ def _resource_items(extra_files: dict[str, dict[str, str]]) -> list[SkillResourc
         )
         for rel, entry in sorted(extra_files.items())
     ]
-
-
-def _materialize(
-    workdir: Path,
-    name: str,
-    content: str,
-    extra_files: dict[str, dict[str, str]],
-) -> Path:
-    """把 bundle 解码写入 workdir/{name}/,返回 skill 根;写盘前逐个校验路径不越出根目录。"""
-    root = (workdir / normalize_relative_path(name)).resolve()
-    if not root.is_relative_to(workdir):
-        raise AgentException.message(f"skill 名称非法: {name!r}")
-    files: dict[str, bytes] = {SKILL_MD: content.encode("utf-8")}
-    for rel, entry in extra_files.items():
-        files[rel] = decode_file(entry)
-    for rel, data in files.items():
-        dest = (root / normalize_relative_path(rel)).resolve()
-        if not dest.is_relative_to(root):
-            raise AgentException.message(f"资源路径越出 skill 根目录: {rel!r}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-    return root

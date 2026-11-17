@@ -2,9 +2,10 @@
 
 只用领域值类型，不涉及 SDK 类型，也不认识 mcp_server 域的 ORM。
 - McpServerConnector 的实现在 harness/adapters/mcp/connector.py；
-- McpServerSource 的实现是 mcp_server/source.py 的 McpServerCatalog，供 McpToolProvider 每回合读取配置与凭证；
-- McpServerRegistry 由 mcp_server 域的 McpServerService 结构化满足，供 McpAdminService 编排管理操作；
-- McpOAuthStore 的实现是 mcp_server/source.py 的 McpOAuthCatalog，供 OAuth 适配器读写客户端注册与 token，
+- McpServerSource 的实现是 mcp_server/actions.py 的 McpServerCatalog，供 McpToolProvider 每回合读取配置与凭证；
+- McpServerRegistry 的实现是 mcp_server/actions.py 的 McpServerRequestRegistry（转发给同步的 McpServerService），
+  供 McpAdminService 编排管理操作；
+- McpOAuthStore 的实现是 mcp_server/actions.py 的 McpOAuthCatalog，供 OAuth 适配器读写客户端注册与 token，
   每次调用自开短事务，不借用回合或请求的会话；
 - OAuthStateStore 存授权进行中的 state，实现在 harness/adapters/mcp/oauth_state.py（Redis 与进程内两种）。
 """
@@ -160,9 +161,10 @@ class McpServerSource(Protocol):
 class McpServerRegistry(Protocol):
     """server 配置的读写：角色与可见性校验、重名检查、持久化与探测结果，不做网络 I/O。
 
-    mcp_server 域的 McpServerService 结构化满足它（同 SessionService 满足 SessionStore），不写转发器；
-    应用层测试换成内存实现。actor_user_id 是当前登录用户；看不到的 server（别人的私有 server、
-    别的工作区、已删除、普通成员眼里停用的共享 server）一律报 404，不区分原因。
+    实现是 mcp_server/actions.py 的 McpServerRequestRegistry：规则都在同步数据层 McpServerService，
+    转发器只把 async 端口接到它上面；应用层测试换成内存实现。actor_user_id 是当前登录用户；
+    看不到的 server（别人的私有 server、别的工作区、已删除、普通成员眼里停用的共享 server）一律报 404，
+    不区分原因。
     """
 
     async def list_servers(self, workspace_id: int, actor_user_id: int) -> list[McpServerView]:

@@ -41,6 +41,7 @@ from session import api as session_api
 from session.schemas import SessionSendMessageRequest
 from session.service import SessionService
 from tests.fixtures.harness_factory import install_runtime_classes, make_workflow_runtime
+from tests.fixtures.run_sync_session import RunSyncSession
 from workflow.service import WorkflowRunMember
 
 pytestmark = pytest.mark.anyio
@@ -162,7 +163,7 @@ class _Harness:
             def __init__(self, db: object) -> None:
                 pass
 
-            async def get_runtime_config(
+            def get_runtime_config(
                 self, workspace_id: int, agent_id: int
             ) -> AgentRuntimeConfig:
                 harness.config_requests.append(agent_id)
@@ -271,7 +272,7 @@ def _members(*agent_ids: int) -> tuple[WorkflowRunMember, ...]:
 
 def _deps(members: tuple[WorkflowRunMember, ...], bus: _RecordingBus | None = None) -> dict:
     return {
-        "db": object(),
+        "db": RunSyncSession(),
         "bus": bus or _RecordingBus(),
         "user_id": _USER_ID,
         "workspace_id": _WORKSPACE_ID,
@@ -951,7 +952,7 @@ class _FakeSessionRepo:
 
 def _session_service(repo: _FakeSessionRepo) -> SessionService:
     service = SessionService.__new__(SessionService)
-    service.db = object()
+    service.db = RunSyncSession()
     service.repo = repo
     # 模型选项规则独立覆盖，本组仅验证既有工作流锁定与编排入口。
     service.apply_model_options = AsyncMock()
@@ -966,7 +967,7 @@ def _install_domain_fakes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         def __init__(self, db: object) -> None:
             pass
 
-        async def require_runnable(self, workflow_id: int, workspace_id: int) -> object:
+        def require_runnable(self, workflow_id: int, workspace_id: int) -> object:
             calls.workflow.append(workflow_id)
             return SimpleNamespace(id=workflow_id)
 
@@ -974,7 +975,7 @@ def _install_domain_fakes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         def __init__(self, db: object) -> None:
             pass
 
-        async def require_runnable(self, agent_id: int, workspace_id: int) -> object:
+        def require_runnable(self, agent_id: int, workspace_id: int) -> object:
             calls.agent.append(agent_id)
             return SimpleNamespace(id=agent_id)
 
@@ -1120,7 +1121,7 @@ def _install_api_fakes(
         def __init__(self, db: object) -> None:
             pass
 
-        async def require_runnable(self, workflow_id: int, workspace_id: int) -> object:
+        def require_runnable(self, workflow_id: int, workspace_id: int) -> object:
             workflow_checks.append(workflow_id)
             return SimpleNamespace(id=workflow_id)
 
@@ -1136,7 +1137,7 @@ def _install_api_fakes(
 
 async def _call_send_message(payload: SessionSendMessageRequest) -> list[str]:
     """经真实的 get_agent_service 装配后直接调用路由函数,抽干 SSE 生成器,返回各帧文本。"""
-    db, user = object(), SimpleNamespace(id=_USER_ID)
+    db, user = RunSyncSession(), SimpleNamespace(id=_USER_ID)
     agent_service = await api_deps.get_agent_service(db, user, _WORKSPACE_ID)  # type: ignore[arg-type]
     response = await session_api.send_message(
         payload,

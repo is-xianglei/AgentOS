@@ -370,7 +370,9 @@ async def run_lead_turn(
             skill_ids = list(configuration.skill_ids)
         else:
             skill_ids = None
-        skills_catalog = await SkillService(deps.db).get_catalog(deps.workspace_id, skill_ids)
+        skills_catalog = await deps.db.run_sync(
+            lambda sync_db: SkillService(sync_db).get_catalog(deps.workspace_id, skill_ids)
+        )
     # 可委派 Agent 目录与 Team 名单已在回合配置的 lead 分支加载;极速模式没有 Agent 与团队工具,不注入。
     if turbo:
         delegate_catalog = None

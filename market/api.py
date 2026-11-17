@@ -69,13 +69,15 @@ async def submit(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    version = await MarketService(db).submit(
-        workspace_id,
-        current_user.id,
-        kind=payload.kind,
-        source_id=payload.source_id,
-        category=payload.category,
-        release_note=payload.release_note,
+    version = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).submit(
+            workspace_id,
+            current_user.id,
+            kind=payload.kind,
+            source_id=payload.source_id,
+            category=payload.category,
+            release_note=payload.release_note,
+        )
     )
     return ok(MarketVersionResponse.model_validate(version), request)
 
@@ -92,7 +94,13 @@ async def withdraw_version(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    version = await MarketService(db).withdraw_version(workspace_id, current_user.id, version_id)
+    version = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).withdraw_version(
+            workspace_id,
+            current_user.id,
+            version_id,
+        )
+    )
     return ok(MarketVersionResponse.model_validate(version), request)
 
 
@@ -108,7 +116,13 @@ async def delist_listing(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    listing = await MarketService(db).delist_listing(workspace_id, current_user.id, listing_id)
+    listing = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).delist_listing(
+            workspace_id,
+            current_user.id,
+            listing_id,
+        )
+    )
     return ok(MarketListingResponse.model_validate(listing), request)
 
 
@@ -124,7 +138,13 @@ async def relist_listing(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    listing = await MarketService(db).relist_listing(workspace_id, current_user.id, listing_id)
+    listing = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).relist_listing(
+            workspace_id,
+            current_user.id,
+            listing_id,
+        )
+    )
     return ok(MarketListingResponse.model_validate(listing), request)
 
 
@@ -139,7 +159,9 @@ async def list_my_listings(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    items = await MarketService(db).list_my_listings(workspace_id, current_user.id)
+    items = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).list_my_listings(workspace_id, current_user.id)
+    )
     return ok(items, request)
 
 
@@ -157,11 +179,13 @@ async def get_my_listing_by_source(
     source_id: Annotated[int, Query(gt=0)],
 ):
     # 没有条目是正常情况（前端据此显示「申请上架」），data 返回 null，不报 404。
-    item = await MarketService(db).get_my_listing_by_source(
-        workspace_id,
-        current_user.id,
-        kind=kind,
-        source_id=source_id,
+    item = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).get_my_listing_by_source(
+            workspace_id,
+            current_user.id,
+            kind=kind,
+            source_id=source_id,
+        )
     )
     return ok(item, request)
 
@@ -182,10 +206,12 @@ async def list_versions_for_review(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    page = await MarketService(db).list_versions_for_review(
-        status=status,
-        limit=limit,
-        offset=offset,
+    page = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).list_versions_for_review(
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
     )
     return ok(page, request)
 
@@ -206,7 +232,9 @@ async def approve_version(
     comment = None
     if payload is not None:
         comment = payload.comment
-    version = await MarketService(db).approve_version(admin_user.id, version_id, comment)
+    version = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).approve_version(admin_user.id, version_id, comment)
+    )
     return ok(MarketVersionResponse.model_validate(version), request)
 
 
@@ -222,7 +250,13 @@ async def reject_version(
     db: DatabaseSession,
     admin_user: PlatformAdmin,
 ):
-    version = await MarketService(db).reject_version(admin_user.id, version_id, payload.reason)
+    version = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).reject_version(
+            admin_user.id,
+            version_id,
+            payload.reason,
+        )
+    )
     return ok(MarketVersionResponse.model_validate(version), request)
 
 
@@ -238,7 +272,13 @@ async def remove_listing(
     db: DatabaseSession,
     admin_user: PlatformAdmin,
 ):
-    listing = await MarketService(db).remove_listing(admin_user.id, listing_id, payload.reason)
+    listing = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).remove_listing(
+            admin_user.id,
+            listing_id,
+            payload.reason,
+        )
+    )
     return ok(MarketListingResponse.model_validate(listing), request)
 
 
@@ -264,17 +304,19 @@ async def list_listings(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    page = await MarketService(db).list_listings(
-        workspace_id,
-        current_user.id,
-        kind=kind,
-        category=category,
-        keyword=keyword,
-        limit=limit,
-        offset=offset,
-        installed=installed,
-        has_update=has_update,
-        is_official=is_official,
+    page = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).list_listings(
+            workspace_id,
+            current_user.id,
+            kind=kind,
+            category=category,
+            keyword=keyword,
+            limit=limit,
+            offset=offset,
+            installed=installed,
+            has_update=has_update,
+            is_official=is_official,
+        )
     )
     return ok(page, request)
 
@@ -291,11 +333,13 @@ async def get_listing_detail(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    detail = await MarketService(db).get_listing_detail(
-        workspace_id,
-        current_user.id,
-        listing_id,
-        is_platform_admin=current_user.is_platform_admin,
+    detail = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).get_listing_detail(
+            workspace_id,
+            current_user.id,
+            listing_id,
+            is_platform_admin=current_user.is_platform_admin,
+        )
     )
     return ok(detail, request)
 
@@ -317,11 +361,13 @@ async def get_install_by_target(
     target_id: Annotated[int, Query(gt=0)],
 ):
     # 不是从市场装来的是正常情况（前端据此显示「申请上架」），data 返回 null，不报 404。
-    installed_from = await MarketService(db).get_install_by_target(
-        workspace_id,
-        current_user.id,
-        kind=kind,
-        target_id=target_id,
+    installed_from = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).get_install_by_target(
+            workspace_id,
+            current_user.id,
+            kind=kind,
+            target_id=target_id,
+        )
     )
     return ok(installed_from, request)
 
@@ -338,7 +384,13 @@ async def install_listing(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    result = await MarketService(db).install_listing(workspace_id, current_user.id, listing_id)
+    result = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).install_listing(
+            workspace_id,
+            current_user.id,
+            listing_id,
+        )
+    )
     return ok(result, request)
 
 
@@ -354,5 +406,11 @@ async def upgrade_listing(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    result = await MarketService(db).upgrade_listing(workspace_id, current_user.id, listing_id)
+    result = await db.run_sync(
+        lambda sync_db: MarketService(sync_db).upgrade_listing(
+            workspace_id,
+            current_user.id,
+            listing_id,
+        )
+    )
     return ok(result, request)

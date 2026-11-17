@@ -19,6 +19,7 @@ from runtime.agent import AgentRuntime
 from session import api as session_api
 from session.schemas import SessionSendMessageRequest
 from session.service import SessionService
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -337,8 +338,9 @@ class _Sessions:
         return 0
 
 
-class _Db:
+class _Db(RunSyncSession):
     def __init__(self, log: _Log) -> None:
+        super().__init__()
         self.log = log
 
     async def commit(self) -> None:
@@ -358,7 +360,7 @@ def _install_team_fakes(
         def __init__(self, db: Any) -> None:
             pass
 
-        async def require_launch_roster(self, definition_id: int, workspace_id: int) -> Any:
+        def require_launch_roster(self, definition_id: int, workspace_id: int) -> Any:
             log.calls.append(("roster", (definition_id, workspace_id)))
             if roster_error is not None:
                 raise roster_error

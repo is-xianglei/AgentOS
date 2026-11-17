@@ -106,16 +106,16 @@ class _FakeAgentRepo:
         self.replaced: list[tuple[int, list[McpBindingRow]]] = []
         self.unbound: list[int] = []
 
-    async def get(self, workspace_id: int, agent_id: int) -> Any:
+    def get(self, workspace_id: int, agent_id: int) -> Any:
         return self.agent
 
-    async def get_for_update(self, workspace_id: int, agent_id: int) -> Any:
+    def get_for_update(self, workspace_id: int, agent_id: int) -> Any:
         return self.agent
 
-    async def replace_mcp_bindings(self, agent_id: int, rows: list[McpBindingRow]) -> None:
+    def replace_mcp_bindings(self, agent_id: int, rows: list[McpBindingRow]) -> None:
         self.replaced.append((agent_id, rows))
 
-    async def soft_delete_mcp_bindings_for_server(self, server_id: int) -> None:
+    def soft_delete_mcp_bindings_for_server(self, server_id: int) -> None:
         self.unbound.append(server_id)
 
 
@@ -149,7 +149,7 @@ def _agent_service(
     def _role(*args: Any, **kwargs: Any) -> None:
         return None
 
-    async def _require_usable(
+    def _require_usable(
         self: McpServerService, workspace_id: int, server_ids: list[int], *, actor_user_id: int
     ) -> dict[int, str]:
         checks.append(list(server_ids))
@@ -169,7 +169,7 @@ async def test_empty_tool_allowlist_is_rejected(monkeypatch: pytest.MonkeyPatch)
     service, repo, checks = _agent_service(monkeypatch, _agent())
 
     with pytest.raises(AgentException) as exc_info:
-        await service.replace_mcp_bindings(
+        service.replace_mcp_bindings(
             _WORKSPACE_ID, 7, _USER_ID, [AgentMcpBindingInput(server_id=11, tool_names=())]
         )
 
@@ -184,7 +184,7 @@ async def test_duplicate_server_is_rejected(monkeypatch: pytest.MonkeyPatch) -> 
     service, repo, _ = _agent_service(monkeypatch, _agent())
 
     with pytest.raises(AgentException) as exc_info:
-        await service.replace_mcp_bindings(
+        service.replace_mcp_bindings(
             _WORKSPACE_ID,
             7,
             _USER_ID,
@@ -201,7 +201,7 @@ async def test_replace_checks_usable_then_writes_deduplicated_rows(
 ) -> None:
     service, repo, checks = _agent_service(monkeypatch, _agent(), usable={11: "github", 12: "jira"})
 
-    await service.replace_mcp_bindings(
+    service.replace_mcp_bindings(
         _WORKSPACE_ID,
         7,
         _USER_ID,
@@ -222,7 +222,7 @@ async def test_replace_propagates_require_usable_error(monkeypatch: pytest.Monke
     service, repo, _ = _agent_service(monkeypatch, _agent(), error=error)
 
     with pytest.raises(AgentException) as exc_info:
-        await service.replace_mcp_bindings(
+        service.replace_mcp_bindings(
             _WORKSPACE_ID, 7, _USER_ID, [AgentMcpBindingInput(server_id=11)]
         )
 
@@ -233,7 +233,7 @@ async def test_replace_propagates_require_usable_error(monkeypatch: pytest.Monke
 async def test_unbind_mcp_server_delegates_to_repository(monkeypatch: pytest.MonkeyPatch) -> None:
     service, repo, _ = _agent_service(monkeypatch, _agent())
 
-    await service.unbind_mcp_server(11)
+    service.unbind_mcp_server(11)
 
     assert repo.unbound == [11]
 
@@ -248,21 +248,21 @@ async def test_runtime_config_keeps_usable_servers_as_sources_with_model_names(
     agent = _agent((12, None), (11, ["create_issue", "a.b"]), (13, None))
     service, _, _ = _agent_service(monkeypatch, agent)
 
-    async def _keys(self: McpServerService, workspace_id: int, server_ids: list[int]):
+    def _keys(self: McpServerService, workspace_id: int, server_ids: list[int]):
         assert sorted(server_ids) == [11, 12, 13]
         return {11: "github", 13: "jira"}
 
     def _no_tool_names(*args: Any, **kwargs: Any) -> tuple[str, ...]:
         return ()
 
-    async def _no_skill_names(*args: Any, **kwargs: Any) -> tuple[str, ...]:
+    def _no_skill_names(*args: Any, **kwargs: Any) -> tuple[str, ...]:
         return ()
 
     monkeypatch.setattr(McpServerService, "enabled_shared_keys", _keys)
     monkeypatch.setattr(ToolCatalogService, "get_runtime_names", _no_tool_names)
     monkeypatch.setattr(service.skill_service, "get_enabled_names_by_ids", _no_skill_names)
 
-    config = await service.get_runtime_config(_WORKSPACE_ID, 7)
+    config = service.get_runtime_config(_WORKSPACE_ID, 7)
 
     github_names = model_tool_names("github", ["create_issue", "a.b"]).names.values()
     assert config.mcp_bindings == (
@@ -300,7 +300,7 @@ async def test_market_snapshot_does_not_export_mcp_bindings(
 
     monkeypatch.setattr(ToolCatalogService, "get_tool_keys_by_ids", _keys)
 
-    snapshot = await service.build_snapshot(_WORKSPACE_ID, 7)
+    snapshot = service.build_snapshot(_WORKSPACE_ID, 7)
 
     # server 是工作区私有的，地址和凭证不能跨工作区带走，快照里不出现任何 MCP 字段。
     assert snapshot == {
@@ -323,7 +323,7 @@ class _FakeServerRepo:
     def __init__(self, *rows: McpServerRecord) -> None:
         self.rows = {row.id: row for row in rows}
 
-    async def list_by_ids(self, workspace_id: int, server_ids: list[int]) -> list[McpServerRecord]:
+    def list_by_ids(self, workspace_id: int, server_ids: list[int]) -> list[McpServerRecord]:
         return [
             self.rows[server_id]
             for server_id in sorted(server_ids)
@@ -360,10 +360,10 @@ def _server_service() -> McpServerService:
 
 
 async def test_require_usable_returns_server_keys_for_enabled_shared_servers() -> None:
-    keys = await _server_service().require_usable(_WORKSPACE_ID, [11, 11], actor_user_id=_USER_ID)
+    keys = _server_service().require_usable(_WORKSPACE_ID, [11, 11], actor_user_id=_USER_ID)
 
     assert keys == {11: "github"}
-    assert await _server_service().require_usable(_WORKSPACE_ID, [], actor_user_id=_USER_ID) == {}
+    assert _server_service().require_usable(_WORKSPACE_ID, [], actor_user_id=_USER_ID) == {}
 
 
 @pytest.mark.parametrize(
@@ -383,7 +383,7 @@ async def test_require_usable_rejects_unbindable_servers(
     server_ids: list[int], status_code: int, message: str, details: list[int]
 ) -> None:
     with pytest.raises(AgentException) as exc_info:
-        await _server_service().require_usable(
+        _server_service().require_usable(
             _WORKSPACE_ID, server_ids, actor_user_id=_USER_ID
         )
 
@@ -393,7 +393,7 @@ async def test_require_usable_rejects_unbindable_servers(
 
 
 async def test_enabled_shared_keys_skips_unusable_servers_without_error() -> None:
-    keys = await _server_service().enabled_shared_keys(_WORKSPACE_ID, [11, 12, 13, 14, 15, 16, 17])
+    keys = _server_service().enabled_shared_keys(_WORKSPACE_ID, [11, 12, 13, 14, 15, 16, 17])
 
     assert keys == {11: "github"}
 
@@ -415,7 +415,7 @@ class _Launcher:
 def _tool_ctx(launcher: _Launcher, round_names: set[str], **overrides: Any) -> ToolContext:
     values: dict[str, Any] = {
         "session_id": 1,
-        "db": object(),
+        "db": RunSyncSession(),
         "workspace_id": _WORKSPACE_ID,
         "user_id": _USER_ID,
         "profile": "lead",
@@ -480,7 +480,7 @@ async def test_delegate_gets_binding_intersect_parent_round(
         def __init__(self, db: object) -> None:
             pass
 
-        async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+        def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
             return config
 
     monkeypatch.setattr("agent.service.AgentDefinitionService", _Agents)
@@ -500,7 +500,7 @@ async def test_no_parent_scoped_hands_none_to_launcher(monkeypatch: pytest.Monke
         def __init__(self, db: object) -> None:
             pass
 
-        async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+        def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
             return config
 
     monkeypatch.setattr("agent.service.AgentDefinitionService", _Agents)

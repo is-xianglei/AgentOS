@@ -18,6 +18,7 @@ from runtime import agent as agent_module
 from runtime import turn_config as turn_config_module
 from runtime.turn_config import TEAM_SESSION_HIDDEN_TOOLS
 from tests.fixtures.harness_factory import make_subagent_runner, platform_tools
+from tests.fixtures.run_sync_session import RunSyncSession
 from tests.fixtures.scoped_tools import FakeScopedSource
 from tests.test_mcp_bindings_runtime import (
     _GH_ISSUE,
@@ -88,7 +89,7 @@ def test_collab_tools_are_callable_in_teammate_profile() -> None:
 
 
 def test_resolved_tools_are_agent_whitelist_within_lead_names_plus_collab() -> None:
-    runner = make_subagent_runner(object())
+    runner = make_subagent_runner(RunSyncSession())
     # lead 名单里没有 Write：Agent 白名单里的 Write 被收窄掉，协作工具都在 lead 名单里。
     lead_names = platform_tools().names - {"Write", *TEAM_SESSION_HIDDEN_TOOLS}
 
@@ -99,7 +100,7 @@ def test_resolved_tools_are_agent_whitelist_within_lead_names_plus_collab() -> N
 
 async def test_teammate_model_follows_agent_config() -> None:
     llm: Any = SimpleNamespace(provider="anthropic", model="claude-default")
-    runner = make_subagent_runner(object(), llm=llm)
+    runner = make_subagent_runner(RunSyncSession(), llm=llm)
 
     settings = await runner._configure_model(_SESSION_ID, build_teammate_spec(_AGENT), None, None)
 
@@ -172,7 +173,7 @@ async def test_teammate_launch_fails_when_member_agent_unavailable(
         def __init__(self, db: object) -> None:
             pass
 
-        async def get_runtime_config(self, workspace_id: int, agent_id: int) -> Any:
+        def get_runtime_config(self, workspace_id: int, agent_id: int) -> Any:
             raise AgentException.message("Agent已停用", status_code=409)
 
     monkeypatch.setattr(agent_module, "AgentDefinitionService", _Disabled)
@@ -189,7 +190,7 @@ async def test_teammate_launch_fails_when_member_agent_unavailable(
 
 
 def test_member_without_task_starts_with_identity_then_inbox() -> None:
-    runner = make_subagent_runner(object())
+    runner = make_subagent_runner(RunSyncSession())
     member = SimpleNamespace(history=None, prompt=None)
     teammate = Teammate(
         spec=build_teammate_spec(_AGENT), session_id=_SESSION_ID, name="writer", role="写手"
@@ -205,7 +206,7 @@ def test_member_without_task_starts_with_identity_then_inbox() -> None:
 
 
 def test_member_with_task_keeps_prompt_as_first_message() -> None:
-    runner = make_subagent_runner(object())
+    runner = make_subagent_runner(RunSyncSession())
 
     assert runner._load_history(SimpleNamespace(history="", prompt="初始任务")) == [
         {"role": "user", "content": "初始任务"}

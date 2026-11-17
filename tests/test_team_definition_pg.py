@@ -282,13 +282,15 @@ async def test_service_replaces_members_and_reuses_name_after_soft_delete(pg) ->
     service = TeamDefinitionService(pg.db)
     create = {"workspace_id": pg.workspace_id, "actor_user_id": pg.user_id, "description": None}
 
-    record = await service.create_definition(
-        name="周报小组",
-        is_enabled=True,
-        members=_inputs(
-            pg, ("writer", "writer", 1), ("writer", "editor", 0), ("reviewer", "reviewer", 1)
-        ),
-        **create,
+    record = await pg.db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).create_definition(
+            name="周报小组",
+            is_enabled=True,
+            members=_inputs(
+                pg, ("writer", "writer", 1), ("writer", "editor", 0), ("reviewer", "reviewer", 1)
+            ),
+            **create,
+        )
     )
     assert [(m.name, m.agent_id) for m in record.members] == [
         ("editor", pg.agents["writer"]),
@@ -298,14 +300,25 @@ async def test_service_replaces_members_and_reuses_name_after_soft_delete(pg) ->
     assert record.members[0].agent is not None
 
     with pytest.raises(AgentException) as exc_info:
-        await service.create_definition(
-            name="周报小组", is_enabled=True, members=_inputs(pg, ("writer", "a", 0)), **create
+        await pg.db.run_sync(
+            lambda sync_db: TeamDefinitionService(sync_db).create_definition(
+                name="周报小组",
+                is_enabled=True,
+                members=_inputs(pg, ("writer", "a", 0)),
+                **create,
+            )
         )
     assert exc_info.value.status_code == 409
 
     # 整体替换：旧成员全部软删，同名成员换角色重新插入，不撞部分唯一索引。
-    updated = await service.update_definition(
-        pg.workspace_id, record.id, pg.user_id, {}, members=_inputs(pg, ("reviewer", "writer", 0))
+    updated = await pg.db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).update_definition(
+            pg.workspace_id,
+            record.id,
+            pg.user_id,
+            {},
+            members=_inputs(pg, ("reviewer", "writer", 0)),
+        )
     )
     assert [(m.name, m.agent_id, m.role) for m in updated.members] == [
         ("writer", pg.agents["reviewer"], "writer的角色")
@@ -315,26 +328,44 @@ async def test_service_replaces_members_and_reuses_name_after_soft_delete(pg) ->
     )
     assert await _scalar(pg.db, all_rows.execution_options(include_deleted=True)) == 4
 
-    await service.delete_definition(pg.workspace_id, record.id, pg.user_id)
-    again = await service.create_definition(
-        name="周报小组", is_enabled=False, members=_inputs(pg, ("writer", "writer", 0)), **create
+    await pg.db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).delete_definition(
+            pg.workspace_id,
+            record.id,
+            pg.user_id,
+        )
+    )
+    again = await pg.db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).create_definition(
+            name="周报小组",
+            is_enabled=False,
+            members=_inputs(pg, ("writer", "writer", 0)),
+            **create,
+        )
     )
     assert again.id != record.id
 
     with pytest.raises(AgentException) as exc_info:
-        await service.require_launch_roster(again.id, pg.workspace_id)
+        await pg.db.run_sync(
+            lambda sync_db: TeamDefinitionService(sync_db).require_launch_roster(
+                again.id,
+                pg.workspace_id,
+            )
+        )
     assert (exc_info.value.message, exc_info.value.status_code) == ("Team已停用", 409)
 
 
 async def test_service_rejects_agent_from_other_workspace(pg) -> None:
     with pytest.raises(AgentException) as exc_info:
-        await TeamDefinitionService(pg.db).create_definition(
-            workspace_id=pg.workspace_id,
-            actor_user_id=pg.user_id,
-            name="跨工作区",
-            description=None,
-            is_enabled=True,
-            members=_inputs(pg, ("writer", "writer", 0), ("outsider", "outsider", 0)),
+        await pg.db.run_sync(
+            lambda sync_db: TeamDefinitionService(sync_db).create_definition(
+                workspace_id=pg.workspace_id,
+                actor_user_id=pg.user_id,
+                name="跨工作区",
+                description=None,
+                is_enabled=True,
+                members=_inputs(pg, ("writer", "writer", 0), ("outsider", "outsider", 0)),
+            )
         )
 
     assert exc_info.value.status_code == 404

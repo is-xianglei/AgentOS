@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -42,6 +42,7 @@ from tests.fixtures.harness_factory import (
     make_workflow_runtime,
 )
 from tests.fixtures.in_memory_session_store import InMemorySessionStore, MemorySnapshot
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -82,10 +83,14 @@ class _NoMemory(MemoryProvider):
         return None
 
 
-class _Db:
-    """数据库会话替身：运行时只在挂起点与回合终态提交，这里只计数，不连真实数据库。"""
+class _Db(RunSyncSession):
+    """数据库会话替身：运行时只在挂起点与回合终态提交，这里只计数，不连真实数据库。
+
+    run_sync 把自身交给已改同步的数据层（第 2 步过渡写法）。
+    """
 
     def __init__(self) -> None:
+        super().__init__()
         self.ops: list[str] = []
 
     async def commit(self) -> None:
@@ -148,7 +153,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, gateway: _EchoGateway) -> None:
     monkeypatch.setattr(
         agent_module, "TaskService", lambda db, bus: SimpleNamespace(emit_snapshot=AsyncMock())
     )
-    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", AsyncMock(return_value=""))
+    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", Mock(return_value=""))
 
 
 def _runtime(

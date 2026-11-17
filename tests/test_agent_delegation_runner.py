@@ -23,6 +23,7 @@ from harness.domain.tool import ToolContext, ToolOutput
 from permission.service import PermissionService
 from runtime.subagent import SubAgentRunner
 from tests.fixtures.harness_factory import make_subagent_runner
+from tests.fixtures.run_sync_session import RunSyncSession
 from tools.actions import ToolGateway
 
 pytestmark = pytest.mark.anyio
@@ -352,7 +353,7 @@ async def test_plan_round_keeps_write_away_from_delegated_agent(
         def __init__(self, db: object) -> None:
             pass
 
-        async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+        def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
             return _config()
 
     async def _fake_loop(self: SubAgentRunner, *args: Any, **kwargs: Any) -> tuple[str, int]:
@@ -364,7 +365,7 @@ async def test_plan_round_keeps_write_away_from_delegated_agent(
     monkeypatch.setattr(SubAgentRunner, "_run_react_loop", _fake_loop)
     ctx = ToolContext(
         session_id=_SID,
-        db=object(),
+        db=RunSyncSession(),
         workspace_id=3,
         profile="lead",
         allowed_tool_names=builtin_tool_set().names,

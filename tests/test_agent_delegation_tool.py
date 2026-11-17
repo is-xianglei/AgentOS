@@ -16,6 +16,7 @@ from harness.adapters.tools.builtin.agent import AgentTool, AgentToolInput
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ToolContext
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -41,7 +42,7 @@ def _config(**overrides: Any) -> AgentRuntimeConfig:
 def _ctx(**overrides: Any) -> ToolContext:
     values: dict[str, Any] = {
         "session_id": 1,
-        "db": object(),
+        "db": RunSyncSession(),
         "workspace_id": _WORKSPACE_ID,
         "user_id": 2,
         "profile": "lead",
@@ -66,7 +67,7 @@ def _install_fakes(
         def __init__(self, db: object) -> None:
             pass
 
-        async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+        def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
             config_requests.append((workspace_id, agent_id))
             if error is not None:
                 raise error

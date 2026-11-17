@@ -31,7 +31,9 @@ from harness.domain.mcp import (
     McpToolSummary,
 )
 from harness.domain.mcp_config import McpServerView, McpToolDiff, list_server_tools
+from mcp_server.actions import McpServerRequestRegistry
 from mcp_server.service import McpServerService
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -288,8 +290,8 @@ async def test_dependency_builds_admin_service_from_bootstrap(monkeypatch) -> No
     service = await deps.get_mcp_admin_service(db, SimpleNamespace(id=USER_ID), WORKSPACE_ID)
 
     assert isinstance(service, McpAdminService)
-    assert isinstance(service._registry, McpServerService)
-    assert service._registry.db is db
+    assert isinstance(service._registry, McpServerRequestRegistry)
+    assert service._registry._db is db
     assert (service._workspace_id, service._user_id) == (WORKSPACE_ID, USER_ID)
 
 
@@ -340,7 +342,7 @@ def test_default_harness_keeps_scoped_tools_empty_but_wires_connector(monkeypatc
 def test_mcp_factories_share_lazy_runtime_and_read_settings(monkeypatch) -> None:
     from harness.adapters.mcp.connector import McpConnector
     from harness.adapters.mcp.provider import McpToolProvider
-    from mcp_server.source import McpServerCatalog
+    from mcp_server.actions import McpServerCatalog
 
     bootstrap.mcp_runtime.cache_clear()
     monkeypatch.setattr(settings, "mcp_allowed_private_hosts", "Intra.Local, ,mcp.corp")
@@ -390,12 +392,12 @@ async def test_permission_rule_tool_name_routes_mcp_names_to_mcp_service(monkeyp
 
     asked: list[tuple[int, str]] = []
 
-    async def known(self: McpServerService, workspace_id: int, tool_name: str) -> bool:
+    def known(self: McpServerService, workspace_id: int, tool_name: str) -> bool:
         asked.append((workspace_id, tool_name))
         return tool_name == "mcp__github__create_issue"
 
     monkeypatch.setattr(McpServerService, "is_known_shared_tool", known)
-    db: Any = object()
+    db: Any = RunSyncSession()
 
     await permission_api._validate_tool_name(db, "mcp__github__create_issue", WORKSPACE_ID)
     await permission_api._validate_tool_name(db, "Bash", WORKSPACE_ID)

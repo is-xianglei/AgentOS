@@ -957,6 +957,15 @@ def _returning(value: Any) -> Any:
     return _call
 
 
+def _returning_sync(value: Any) -> Any:
+    """返回固定值的同步替身，替换已改同步的数据层方法；挂到类上后忽略 self 与全部入参。"""
+
+    def _call(*args: Any, **kwargs: Any) -> Any:
+        return value
+
+    return _call
+
+
 class _FixedDate(date):
     @classmethod
     def today(cls) -> _FixedDate:
@@ -1029,8 +1038,8 @@ def _install(
         monkeypatch.setattr(SessionService, name, getattr(fakes, name))
     monkeypatch.setattr(SessionRepository, "update_status", fakes.update_session_status)
 
-    monkeypatch.setattr(SkillService, "get_catalog", _returning("- weekly-report: 周报写作指引"))
-    monkeypatch.setattr(AgentDefinitionService, "list_delegate_catalog", _returning(()))
+    monkeypatch.setattr(SkillService, "get_catalog", _returning_sync("- weekly-report: 周报写作指引"))
+    monkeypatch.setattr(AgentDefinitionService, "list_delegate_catalog", _returning_sync(()))
     monkeypatch.setattr(PlanService, "get_active", _returning(None))
     monkeypatch.setattr(TaskService, "emit_snapshot", _returning(None))
     for name in (

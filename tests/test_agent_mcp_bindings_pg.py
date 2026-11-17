@@ -30,6 +30,7 @@ from core.errors import AgentException
 from harness.domain.mcp import model_tool_names
 from mcp_server.models import McpServerRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -155,8 +156,13 @@ def _bind(server_id: int, *names: str) -> AgentMcpBindingInput:
 
 async def test_partial_unique_index_and_tool_names_check(pg) -> None:
     db, github = pg.db, pg.servers["github"]
-    await AgentDefinitionService(db).replace_mcp_bindings(
-        pg.workspace_id, pg.agent_id, pg.admin, [_bind(github, "create_issue")]
+    await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_mcp_bindings(
+            pg.workspace_id,
+            pg.agent_id,
+            pg.admin,
+            [_bind(github, "create_issue")],
+        )
     )
 
     # 同一 Agent 对同一 server 只能有一条有效绑定。
@@ -167,10 +173,22 @@ async def test_partial_unique_index_and_tool_names_check(pg) -> None:
     assert await _violates(db, empty)
 
     # 解除后可以重新绑定：旧行软删，新行插入。
-    service = AgentDefinitionService(db)
-    await service.replace_mcp_bindings(pg.workspace_id, pg.agent_id, pg.admin, [])
-    await AgentDefinitionService(db).replace_mcp_bindings(
-        pg.workspace_id, pg.agent_id, pg.admin, [_bind(github)]
+    service = RunSyncProxy(db, AgentDefinitionService)
+    await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_mcp_bindings(
+            pg.workspace_id,
+            pg.agent_id,
+            pg.admin,
+            [],
+        )
+    )
+    await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_mcp_bindings(
+            pg.workspace_id,
+            pg.agent_id,
+            pg.admin,
+            [_bind(github)],
+        )
     )
     rows = (
         await db.scalars(
@@ -196,18 +214,25 @@ async def test_partial_unique_index_and_tool_names_check(pg) -> None:
 
 async def test_runtime_config_converts_names_and_hides_disabled_server(pg) -> None:
     db = pg.db
-    service = AgentDefinitionService(db)
-    await service.replace_mcp_bindings(
-        pg.workspace_id,
-        pg.agent_id,
-        pg.admin,
-        [_bind(pg.servers["github"], "create_issue", "a.b"), _bind(pg.servers["jira"])],
+    service = RunSyncProxy(db, AgentDefinitionService)
+    await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_mcp_bindings(
+            pg.workspace_id,
+            pg.agent_id,
+            pg.admin,
+            [_bind(pg.servers["github"], "create_issue", "a.b"), _bind(pg.servers["jira"])],
+        )
     )
     jira = await db.get(McpServerRecord, pg.servers["jira"])
     jira.is_enabled = False
     await db.flush()
 
-    config = await service.get_runtime_config(pg.workspace_id, pg.agent_id)
+    config = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
+            pg.workspace_id,
+            pg.agent_id,
+        )
+    )
 
     expected = model_tool_names("github", ["create_issue", "a.b"]).names.values()
     assert config.mcp_bindings == (
@@ -216,20 +241,33 @@ async def test_runtime_config_converts_names_and_hides_disabled_server(pg) -> No
     # 停用的 server 只是暂时不可见，绑定保留，重新启用后恢复。
     jira.is_enabled = True
     await db.flush()
-    config = await service.get_runtime_config(pg.workspace_id, pg.agent_id)
+    config = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
+            pg.workspace_id,
+            pg.agent_id,
+        )
+    )
     assert [binding.source for binding in config.mcp_bindings] == ["mcp:github", "mcp:jira"]
 
 
 async def test_deleting_server_soft_deletes_bindings_in_same_transaction(pg) -> None:
     db = pg.db
-    await AgentDefinitionService(db).replace_mcp_bindings(
-        pg.workspace_id,
-        pg.agent_id,
-        pg.admin,
-        [_bind(pg.servers["github"]), _bind(pg.servers["jira"])],
+    await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).replace_mcp_bindings(
+            pg.workspace_id,
+            pg.agent_id,
+            pg.admin,
+            [_bind(pg.servers["github"]), _bind(pg.servers["jira"])],
+        )
     )
 
-    await McpServerService(db).delete_server(pg.workspace_id, pg.admin, pg.servers["github"])
+    await db.run_sync(
+        lambda sync_db: McpServerService(sync_db).delete_server(
+            pg.workspace_id,
+            pg.admin,
+            pg.servers["github"],
+        )
+    )
 
     rows = (
         await db.scalars(
@@ -241,10 +279,21 @@ async def test_deleting_server_soft_deletes_bindings_in_same_transaction(pg) -> 
     states = {row.server_id: row.is_deleted for row in rows}
     assert states == {pg.servers["github"]: True, pg.servers["jira"]: False}
     # 预加载的绑定关系同样经全局软删过滤，详情里只剩有效绑定。
-    agent = await AgentDefinitionService(db).get_agent(pg.workspace_id, pg.agent_id, pg.admin)
+    agent = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).get_agent(
+            pg.workspace_id,
+            pg.agent_id,
+            pg.admin,
+        )
+    )
     assert [binding.server_id for binding in agent.mcp_bindings] == [pg.servers["jira"]]
     # Agent 下一回合就看不到被删的 server。
-    config = await AgentDefinitionService(db).get_runtime_config(pg.workspace_id, pg.agent_id)
+    config = await db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
+            pg.workspace_id,
+            pg.agent_id,
+        )
+    )
     assert [binding.source for binding in config.mcp_bindings] == ["mcp:jira"]
 
 
@@ -262,8 +311,13 @@ async def test_binding_unusable_server_is_rejected(
     pg, server: str, status_code: int, message: str
 ) -> None:
     with pytest.raises(AgentException) as exc_info:
-        await AgentDefinitionService(pg.db).replace_mcp_bindings(
-            pg.workspace_id, pg.agent_id, pg.admin, [_bind(pg.servers[server])]
+        await pg.db.run_sync(
+            lambda sync_db: AgentDefinitionService(sync_db).replace_mcp_bindings(
+                pg.workspace_id,
+                pg.agent_id,
+                pg.admin,
+                [_bind(pg.servers[server])],
+            )
         )
 
     assert exc_info.value.status_code == status_code

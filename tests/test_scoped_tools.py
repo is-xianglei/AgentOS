@@ -201,10 +201,10 @@ class _FakeAgentDefinitionService:
     def __init__(self, db: object) -> None:
         pass
 
-    async def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
+    def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
         return ()
 
-    async def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+    def get_runtime_config(self, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
         return AgentRuntimeConfig(
             agent_id=agent_id,
             system_prompt="你是审稿人",
@@ -263,7 +263,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     monkeypatch.setattr(
         agent_module, "TaskService", lambda db, bus: SimpleNamespace(emit_snapshot=_async(None))
     )
-    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", _async(""))
+    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", lambda *args: "")
     monkeypatch.setattr(ToolRepository, "start", _tool_start)
     monkeypatch.setattr(ToolRepository, "get", _tool_get)
     monkeypatch.setattr(ToolRepository, "succeed", _set_status("succeeded", "output_data"))
@@ -481,7 +481,7 @@ async def test_resolver_cancels_sources_when_turn_is_cancelled() -> None:
 async def _configure(session: Any, resolved: ResolvedScope | None, monkeypatch: Any):
     monkeypatch.setattr(turn_config_module, "AgentDefinitionService", _FakeAgentDefinitionService)
     return await configure_turn(
-        object(),  # type: ignore[arg-type]
+        RunSyncSession(),  # type: ignore[arg-type]
         session,
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,

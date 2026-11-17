@@ -37,6 +37,7 @@ from skill.models import SkillRecord
 from skill.parser import SkillBundle
 from skill.repository import SkillRepository
 from skill.service import SkillService
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -152,48 +153,60 @@ async def _save_skill(env: SimpleNamespace, name: str) -> SkillRecord:
     """在发布工作区直接建一个 Skill，作为上架的源对象，或者作为 Agent 自带的 Skill。"""
     content = f"---\nname: {name}\ndescription: {name} 的描述\n---\n\n作者写的正文\n"
     bundle = SkillBundle.from_content(content, {})
-    return await SkillRepository(env.db).save(
-        None,
-        workspace_id=env.publisher_ws,
-        name=bundle.name,
-        description=bundle.description,
-        frontmatter=bundle.parsed.frontmatter,
-        version=bundle.version,
-        skill_hash=bundle.skill_hash,
-        content=bundle.content,
-        extra_files=bundle.extra_files,
-        actor_user_id=env.author_id,
+    return await env.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).save(
+            None,
+            workspace_id=env.publisher_ws,
+            name=bundle.name,
+            description=bundle.description,
+            frontmatter=bundle.parsed.frontmatter,
+            version=bundle.version,
+            skill_hash=bundle.skill_hash,
+            content=bundle.content,
+            extra_files=bundle.extra_files,
+            actor_user_id=env.author_id,
+        )
     )
 
 
 async def _create_agent(env: SimpleNamespace, name: str, skill_ids: list[int]) -> int:
     """在发布工作区建一个不绑工具的 Agent，返回 Agent ID。"""
-    agent = await AgentDefinitionService(env.db).create_agent(
-        workspace_id=env.publisher_ws,
-        actor_user_id=env.author_id,
-        name=name,
-        description=f"{name}的描述",
-        system_prompt=f"你是{name}",
-        model_name=None,
-        is_enabled=True,
-        tool_ids=[],
-        skill_ids=skill_ids,
+    agent = await env.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).create_agent(
+            workspace_id=env.publisher_ws,
+            actor_user_id=env.author_id,
+            name=name,
+            description=f"{name}的描述",
+            system_prompt=f"你是{name}",
+            model_name=None,
+            is_enabled=True,
+            tool_ids=[],
+            skill_ids=skill_ids,
+        )
     )
     return agent.id
 
 
 async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
     """以发布工作区的 owner 提交并审核通过，返回条目 ID。同一个源对象再调用一次就是发布新版本。"""
-    service = MarketService(env.db)
-    version = await service.submit(
-        env.publisher_ws,
-        env.author_id,
-        kind=kind,
-        source_id=source_id,
-        category="data",
-        release_note=None,
+    service = RunSyncProxy(env.db, MarketService)
+    version = await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).submit(
+            env.publisher_ws,
+            env.author_id,
+            kind=kind,
+            source_id=source_id,
+            category="data",
+            release_note=None,
+        )
     )
-    await service.approve_version(env.platform_admin_id, version.id, None)
+    await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).approve_version(
+            env.platform_admin_id,
+            version.id,
+            None,
+        )
+    )
     return version.listing_id
 
 
@@ -208,25 +221,35 @@ async def _install(
     if workspace_id is None:
         workspace_id = env.installer_ws
         user_id = env.installer_id
-    return await MarketService(env.db).install_listing(workspace_id, user_id, listing_id)
+    return await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).install_listing(workspace_id, user_id, listing_id)
+    )
 
 
 async def _delete_skill(env: SimpleNamespace, skill_id: int) -> None:
     """以安装工作区的 owner 走 SkillService 删除 Skill，与删除接口的路径相同。"""
-    deleted = await SkillService(env.db).delete_skill(env.installer_ws, skill_id, env.installer_id)
+    deleted = await env.db.run_sync(
+        lambda sync_db: SkillService(sync_db).delete_skill(
+            env.installer_ws,
+            skill_id,
+            env.installer_id,
+        )
+    )
     assert deleted is True
 
 
 async def _browse_items(env: SimpleNamespace) -> dict[int, MarketBrowseItem]:
     """以安装工作区的 owner 浏览，关键词固定为本用例的后缀，只看得到本用例建的条目。"""
-    page = await MarketService(env.db).list_listings(
-        env.installer_ws,
-        env.installer_id,
-        kind=None,
-        category=None,
-        keyword=env.suffix,
-        limit=100,
-        offset=0,
+    page = await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).list_listings(
+            env.installer_ws,
+            env.installer_id,
+            kind=None,
+            category=None,
+            keyword=env.suffix,
+            limit=100,
+            offset=0,
+        )
     )
     items: dict[int, MarketBrowseItem] = {}
     for item in page.items:
@@ -348,15 +371,19 @@ async def test_recreated_skill_is_not_market_managed(pg, recreated_skill) -> Non
 
 async def test_upgrade_does_not_overwrite_recreated_skill(pg, recreated_skill) -> None:
     case = recreated_skill
-    skill_service = SkillService(pg.db)
-    snapshot_before = await skill_service.build_snapshot(pg.installer_ws, case.skill_id)
+    skill_service = RunSyncProxy(pg.db, SkillService)
+    snapshot_before = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).build_snapshot(pg.installer_ws, case.skill_id)
+    )
 
     # 作者改了 Agent 的系统提示词，发布第二版；第二版自带的 Skill 仍是作者写的内容。
-    await AgentDefinitionService(pg.db).update_agent(
-        pg.publisher_ws,
-        case.agent_id,
-        pg.author_id,
-        {"system_prompt": "第二版提示词"},
+    await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).update_agent(
+            pg.publisher_ws,
+            case.agent_id,
+            pg.author_id,
+            {"system_prompt": "第二版提示词"},
+        )
     )
     await _publish(pg, "agent", case.agent_id)
     upgraded = await case.client.post(f"/api/market/listings/{case.agent_listing}/upgrade")
@@ -366,7 +393,9 @@ async def test_upgrade_does_not_overwrite_recreated_skill(pg, recreated_skill) -
     assert upgraded.json()["error"]["message"] == (
         f"本工作区已有同名但内容不同的 Skill: {case.name}"
     )
-    snapshot_after = await skill_service.build_snapshot(pg.installer_ws, case.skill_id)
+    snapshot_after = await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).build_snapshot(pg.installer_ws, case.skill_id)
+    )
     assert snapshot_after == snapshot_before
     install = await _load_install(pg, case.install_id)
     assert install.installed_version_number == 1
@@ -503,11 +532,13 @@ async def test_migration_clears_links_to_soft_deleted_skills(pg) -> None:
         managed_skill_ids=[deleted_managed_id, kept_managed_id],
     )
     # 修复前删除 Skill 不会通知市场：这里绕过 SkillService 直接软删，造出同样的存量旧关联。
-    skill_repo = SkillRepository(pg.db)
+    skill_repo = RunSyncProxy(pg.db, SkillRepository)
     for skill_id in (skill_install.install.target_skill_id, deleted_managed_id):
-        record = await skill_repo.get_by_id(pg.installer_ws, skill_id)
+        record = await pg.db.run_sync(
+            lambda sync_db: SkillRepository(sync_db).get_by_id(pg.installer_ws, skill_id)
+        )
         assert record is not None
-        await skill_repo.soft_delete(record)
+        await pg.db.run_sync(lambda sync_db: SkillRepository(sync_db).soft_delete(record))
 
     await _run_migration_upgrade(pg)
 

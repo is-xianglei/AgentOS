@@ -7,7 +7,7 @@
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -21,6 +21,7 @@ from runtime import turn_config as turn_config_module
 from runtime.agent import AgentRuntime
 from runtime.turn_config import TEAM_SESSION_HIDDEN_TOOLS, TurnConfiguration
 from tests.fixtures.harness_factory import make_agent_runtime, platform_tools
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -52,7 +53,7 @@ def _install_services(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         def __init__(self, db: object) -> None:
             pass
 
-        async def list_delegate_catalog(
+        def list_delegate_catalog(
             self, workspace_id: int
         ) -> tuple[DelegateCatalogEntry, ...]:
             return (
@@ -76,7 +77,7 @@ def _install_services(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 
 def _runtime(llm: _FakeLLM | None = None) -> AgentRuntime:
-    return make_agent_runtime(object(), user_id=1, workspace_id=2, llm=llm or _FakeLLM())
+    return make_agent_runtime(RunSyncSession(), user_id=1, workspace_id=2, llm=llm or _FakeLLM())
 
 
 def _session(**overrides: Any) -> SimpleNamespace:
@@ -170,7 +171,8 @@ def test_render_team_roster_lists_name_and_role_one_per_line() -> None:
 
 def _loop_runtime(llm: _FakeLLM, *, team_roster: str | None, mode_slug: str) -> AgentRuntime:
     """真实 __init__ 的运行时，换掉 _run_llm_loop 用到的数据库、会话、记忆与 Plan 依赖。"""
-    db: Any = SimpleNamespace(commit=AsyncMock())
+    db: Any = RunSyncSession()
+    db.commit = AsyncMock()
     runtime = make_agent_runtime(db, workspace_id=2, llm=llm)
     runtime.configuration = TurnConfiguration.for_lead(
         db,
@@ -206,7 +208,7 @@ async def _one_round(runtime: AgentRuntime) -> None:
 async def test_lead_round_sends_roster_and_hides_team_spawn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", AsyncMock(return_value=""))
+    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", Mock(return_value=""))
     llm = _FakeLLM()
 
     await _one_round(_loop_runtime(llm, team_roster=_ROSTER, mode_slug="standard"))

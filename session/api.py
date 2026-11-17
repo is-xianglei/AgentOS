@@ -94,7 +94,12 @@ async def send_message(
     elif payload.workflow_id is not None:
         # 新建会话时前置校验 Workflow 可运行：让 404/409 走普通 JSON 错误响应，而不是进入
         # 流式生产者后只留日志、返回一条空 SSE 流。Service 内的复检会再读一次，属有意重复。
-        await WorkflowService(db).require_runnable(payload.workflow_id, workspace_id)
+        await db.run_sync(
+            lambda sync_db: WorkflowService(sync_db).require_runnable(
+                payload.workflow_id,
+                workspace_id,
+            )
+        )
 
     # 分发判据是「请求体的 workflow_id 或会话已锁定的 workflow_id」：会话锁定后前端不再带
     # workflow_id，只看请求体会让第二轮静默退回普通 Agent 路径且不报错。

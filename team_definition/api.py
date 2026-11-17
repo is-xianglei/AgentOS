@@ -75,13 +75,15 @@ async def create_team_definition(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await TeamDefinitionService(db).create_definition(
-        workspace_id=workspace_id,
-        actor_user_id=current_user.id,
-        name=payload.name,
-        description=payload.description,
-        is_enabled=payload.is_enabled,
-        members=_member_inputs(payload.members),
+    record = await db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).create_definition(
+            workspace_id=workspace_id,
+            actor_user_id=current_user.id,
+            name=payload.name,
+            description=payload.description,
+            is_enabled=payload.is_enabled,
+            members=_member_inputs(payload.members),
+        )
     )
     return ok(_definition_response(record), request)
 
@@ -101,13 +103,15 @@ async def list_team_definitions(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    page = await TeamDefinitionService(db).list_definitions(
-        workspace_id,
-        current_user.id,
-        keyword=keyword,
-        is_enabled=is_enabled,
-        limit=limit,
-        offset=offset,
+    page = await db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).list_definitions(
+            workspace_id,
+            current_user.id,
+            keyword=keyword,
+            is_enabled=is_enabled,
+            limit=limit,
+            offset=offset,
+        )
     )
     return ok(
         TeamDefinitionListResponse(
@@ -132,10 +136,12 @@ async def get_team_definition(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await TeamDefinitionService(db).get_definition(
-        workspace_id,
-        definition_id,
-        current_user.id,
+    record = await db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).get_definition(
+            workspace_id,
+            definition_id,
+            current_user.id,
+        )
     )
     return ok(_definition_response(record), request)
 
@@ -161,12 +167,14 @@ async def update_team_definition(
     members = None
     if payload.members is not None:
         members = _member_inputs(payload.members)
-    record = await TeamDefinitionService(db).update_definition(
-        workspace_id,
-        definition_id,
-        current_user.id,
-        updates,
-        members=members,
+    record = await db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).update_definition(
+            workspace_id,
+            definition_id,
+            current_user.id,
+            updates,
+            members=members,
+        )
     )
     return ok(_definition_response(record), request)
 
@@ -183,5 +191,11 @@ async def delete_team_definition(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    await TeamDefinitionService(db).delete_definition(workspace_id, definition_id, current_user.id)
+    await db.run_sync(
+        lambda sync_db: TeamDefinitionService(sync_db).delete_definition(
+            workspace_id,
+            definition_id,
+            current_user.id,
+        )
+    )
     return ok(TeamDefinitionDeleteResult(deleted=True), request)

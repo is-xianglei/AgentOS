@@ -34,6 +34,7 @@ from skill.models import SkillRecord
 from skill.parser import SkillBundle
 from skill.repository import SkillRepository
 from skill.service import SkillService
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 from workspace.service import WorkspaceService
@@ -157,32 +158,36 @@ async def _save_skill(
         user_id = env.author_id
     content = f"---\nname: {name}\ndescription: {name} 的描述\n---\n\n正文\n"
     bundle = SkillBundle.from_content(content, {})
-    return await SkillRepository(env.db).save(
-        None,
-        workspace_id=workspace_id,
-        name=bundle.name,
-        description=bundle.description,
-        frontmatter=bundle.parsed.frontmatter,
-        version=bundle.version,
-        skill_hash=bundle.skill_hash,
-        content=bundle.content,
-        extra_files=bundle.extra_files,
-        actor_user_id=user_id,
+    return await env.db.run_sync(
+        lambda sync_db: SkillRepository(sync_db).save(
+            None,
+            workspace_id=workspace_id,
+            name=bundle.name,
+            description=bundle.description,
+            frontmatter=bundle.parsed.frontmatter,
+            version=bundle.version,
+            skill_hash=bundle.skill_hash,
+            content=bundle.content,
+            extra_files=bundle.extra_files,
+            actor_user_id=user_id,
+        )
     )
 
 
 async def _create_agent(env: SimpleNamespace, name: str, skill_ids: list[int]) -> int:
     """在发布工作区建一个不绑工具的 Agent，返回 Agent ID。"""
-    agent = await AgentDefinitionService(env.db).create_agent(
-        workspace_id=env.publisher_ws,
-        actor_user_id=env.author_id,
-        name=name,
-        description=f"{name}的描述",
-        system_prompt=f"你是{name}",
-        model_name=None,
-        is_enabled=True,
-        tool_ids=[],
-        skill_ids=skill_ids,
+    agent = await env.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).create_agent(
+            workspace_id=env.publisher_ws,
+            actor_user_id=env.author_id,
+            name=name,
+            description=f"{name}的描述",
+            system_prompt=f"你是{name}",
+            model_name=None,
+            is_enabled=True,
+            tool_ids=[],
+            skill_ids=skill_ids,
+        )
     )
     return agent.id
 
@@ -199,35 +204,45 @@ async def _submit(
     if workspace_id is None:
         workspace_id = env.publisher_ws
         user_id = env.author_id
-    return await MarketService(env.db).submit(
-        workspace_id,
-        user_id,
-        kind=kind,
-        source_id=source_id,
-        category="data",
-        release_note=None,
+    return await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).submit(
+            workspace_id,
+            user_id,
+            kind=kind,
+            source_id=source_id,
+            category="data",
+            release_note=None,
+        )
     )
 
 
 async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
     """提交并审核通过，返回条目 ID。同一个源对象再调用一次就是发布新版本。"""
     version = await _submit(env, kind, source_id)
-    await MarketService(env.db).approve_version(env.platform_admin_id, version.id, None)
+    await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).approve_version(
+            env.platform_admin_id,
+            version.id,
+            None,
+        )
+    )
     return version.listing_id
 
 
 async def _publish_new_skill_version(env: SimpleNamespace, skill_id: int) -> None:
     """改掉源 Skill 的正文再发布一次，条目的当前版本号加 1。"""
-    await SkillService(env.db).update_from_fields(
-        env.publisher_ws,
-        skill_id,
-        env.author_id,
-        name=None,
-        description="第二版描述",
-        body="第二版正文",
-        version=None,
-        compatibility=None,
-        metadata=None,
+    await env.db.run_sync(
+        lambda sync_db: SkillService(sync_db).update_from_fields(
+            env.publisher_ws,
+            skill_id,
+            env.author_id,
+            name=None,
+            description="第二版描述",
+            body="第二版正文",
+            version=None,
+            compatibility=None,
+            metadata=None,
+        )
     )
     await _publish(env, "skill", skill_id)
 
@@ -243,7 +258,9 @@ async def _install(
     if workspace_id is None:
         workspace_id = env.installer_ws
         user_id = env.installer_id
-    return await MarketService(env.db).install_listing(workspace_id, user_id, listing_id)
+    return await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).install_listing(workspace_id, user_id, listing_id)
+    )
 
 
 async def _expect_error(
@@ -270,8 +287,14 @@ async def _browse(
         user_id = env.installer_id
     query: dict[str, Any] = {"kind": None, "category": None, "keyword": env.suffix}
     query.update(filters)
-    return await MarketService(env.db).list_listings(
-        workspace_id, user_id, limit=100, offset=0, **query
+    return await env.db.run_sync(
+        lambda sync_db: MarketService(sync_db).list_listings(
+            workspace_id,
+            user_id,
+            limit=100,
+            offset=0,
+            **query,
+        )
     )
 
 
@@ -297,13 +320,25 @@ async def test_version_name_comes_from_snapshot(pg, api) -> None:
     agent_name = f"命名助手{pg.suffix}"
     skill = await _save_skill(pg, skill_name)
     agent_id = await _create_agent(pg, agent_name, [])
-    service = MarketService(pg.db)
+    service = RunSyncProxy(pg.db, MarketService)
 
     # Skill 版本提交后撤回，Agent 版本提交后被驳回：两个条目都没审核通过过，条目的 name 为空。
     skill_version = await _submit(pg, "skill", skill.id)
-    await service.withdraw_version(pg.publisher_ws, pg.author_id, skill_version.id)
+    await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).withdraw_version(
+            pg.publisher_ws,
+            pg.author_id,
+            skill_version.id,
+        )
+    )
     agent_version = await _submit(pg, "agent", agent_id)
-    await service.reject_version(pg.platform_admin_id, agent_version.id, "描述不清")
+    await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).reject_version(
+            pg.platform_admin_id,
+            agent_version.id,
+            "描述不清",
+        )
+    )
     skill_listing_id = skill_version.listing_id
     agent_listing_id = agent_version.listing_id
 
@@ -313,8 +348,10 @@ async def test_version_name_comes_from_snapshot(pg, api) -> None:
 
     # 从库里重新读版本列表：快照没有加载，名称照样在。
     pg.db.expunge_all()
-    versions = await MarketRepository(pg.db).list_versions_by_listing_ids(
-        [skill_listing_id, agent_listing_id]
+    versions = await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).list_versions_by_listing_ids(
+            [skill_listing_id, agent_listing_id],
+        )
     )
     assert len(versions) == 2
     for version in versions:
@@ -344,7 +381,13 @@ async def test_version_name_comes_from_snapshot(pg, api) -> None:
     assert agent_data["versions"][0]["name"] == agent_name
 
     # 审核队列里的版本详情（含快照全文）也带名称；驳回的按最近在前，本用例的在第一页。
-    queue = await service.list_versions_for_review(status="rejected", limit=100, offset=0)
+    queue = await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).list_versions_for_review(
+            status="rejected",
+            limit=100,
+            offset=0,
+        )
+    )
     queued_names: list[str] = []
     for review_item in queue.items:
         if review_item.version.listing_id == agent_listing_id:
@@ -359,7 +402,7 @@ async def test_version_name_comes_from_snapshot(pg, api) -> None:
 async def installed_market(pg):
     """安装工作区装了三个 Skill 条目，之后作者、平台各下架一个；另有一个已上架没装过的，
     以及一个作者下架、只被第二个工作区装过但装出来的 Skill 已删除的。"""
-    service = MarketService(pg.db)
+    service = RunSyncProxy(pg.db, MarketService)
     suffix = pg.suffix
 
     # 已上架：装了 v1 之后作者发布了 v2，已安装且有更新。
@@ -377,13 +420,25 @@ async def installed_market(pg):
     delisted = await _publish(pg, "skill", delisted_skill.id)
     await _install(pg, delisted)
     await _publish_new_skill_version(pg, delisted_skill.id)
-    await service.delist_listing(pg.publisher_ws, pg.author_id, delisted)
+    await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).delist_listing(
+            pg.publisher_ws,
+            pg.author_id,
+            delisted,
+        )
+    )
 
     # 平台下架：装了之后被平台管理员强制下架。
     removed_skill = await _save_skill(pg, f"removed-{suffix}")
     removed = await _publish(pg, "skill", removed_skill.id)
     await _install(pg, removed)
-    await service.remove_listing(pg.platform_admin_id, removed, "含违规内容")
+    await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).remove_listing(
+            pg.platform_admin_id,
+            removed,
+            "含违规内容",
+        )
+    )
 
     # 作者下架：安装工作区没装过；第二个工作区装过，但装出来的 Skill 已删除，不算有效安装。
     hidden_skill = await _save_skill(pg, f"hidden-{suffix}")
@@ -391,10 +446,16 @@ async def installed_market(pg):
     hidden_install = await _install(
         pg, hidden, workspace_id=pg.second_ws, user_id=pg.second_installer_id
     )
-    await SkillService(pg.db).delete_skill(
-        pg.second_ws, hidden_install.install.target_skill_id, pg.second_installer_id
+    await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).delete_skill(
+            pg.second_ws,
+            hidden_install.install.target_skill_id,
+            pg.second_installer_id,
+        )
     )
-    await service.delist_listing(pg.publisher_ws, pg.author_id, hidden)
+    await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).delist_listing(pg.publisher_ws, pg.author_id, hidden)
+    )
 
     return SimpleNamespace(
         outdated=outdated,
@@ -456,13 +517,23 @@ async def test_installed_workspace_sees_non_listed_detail_but_cannot_install(
     pg, installed_market
 ) -> None:
     market = installed_market
-    service = MarketService(pg.db)
+    service = RunSyncProxy(pg.db, MarketService)
 
-    delisted = await service.get_listing_detail(
-        pg.installer_ws, pg.installer_id, market.delisted, is_platform_admin=False
+    delisted = await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).get_listing_detail(
+            pg.installer_ws,
+            pg.installer_id,
+            market.delisted,
+            is_platform_admin=False,
+        )
     )
-    removed = await service.get_listing_detail(
-        pg.installer_ws, pg.member_id, market.removed, is_platform_admin=False
+    removed = await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).get_listing_detail(
+            pg.installer_ws,
+            pg.member_id,
+            market.removed,
+            is_platform_admin=False,
+        )
     )
 
     assert (delisted.status, delisted.listing.status) == ("delisted", "delisted")
@@ -558,7 +629,7 @@ async def test_install_count_drops_when_target_or_workspace_deleted(pg) -> None:
     installer_agent = await _install(pg, agent_listing)
     await _install(pg, skill_listing, workspace_id=pg.second_ws, user_id=pg.second_installer_id)
     await _install(pg, agent_listing, workspace_id=pg.second_ws, user_id=pg.second_installer_id)
-    service = MarketService(pg.db)
+    service = RunSyncProxy(pg.db, MarketService)
 
     async def install_counts() -> dict[int, int]:
         """以与两个安装工作区都无关的工作区浏览；详情里的安装次数必须与列表一致。"""
@@ -566,8 +637,13 @@ async def test_install_count_drops_when_target_or_workspace_deleted(pg) -> None:
         counts: dict[int, int] = {}
         for item in page.items:
             counts[item.id] = item.install_count
-            detail = await service.get_listing_detail(
-                pg.other_ws, pg.outsider_id, item.id, is_platform_admin=False
+            detail = await pg.db.run_sync(
+                lambda sync_db: MarketService(sync_db).get_listing_detail(
+                    pg.other_ws,
+                    pg.outsider_id,
+                    item.id,
+                    is_platform_admin=False,
+                )
             )
             assert detail.listing.install_count == item.install_count
         return counts
@@ -575,11 +651,19 @@ async def test_install_count_drops_when_target_or_workspace_deleted(pg) -> None:
     assert await install_counts() == {skill_listing: 2, agent_listing: 2}
 
     # 删掉安装工作区里装出来的 Skill 和 Agent：这两条安装不再算。
-    await SkillService(pg.db).delete_skill(
-        pg.installer_ws, installer_skill.install.target_skill_id, pg.installer_id
+    await pg.db.run_sync(
+        lambda sync_db: SkillService(sync_db).delete_skill(
+            pg.installer_ws,
+            installer_skill.install.target_skill_id,
+            pg.installer_id,
+        )
     )
-    await AgentDefinitionService(pg.db).delete_agent(
-        pg.installer_ws, installer_agent.install.target_agent_id, pg.installer_id
+    await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).delete_agent(
+            pg.installer_ws,
+            installer_agent.install.target_agent_id,
+            pg.installer_id,
+        )
     )
     assert await install_counts() == {skill_listing: 1, agent_listing: 1}
 
@@ -652,10 +736,25 @@ async def test_submit_rejects_copies_installed_from_market(pg, installed_copies)
         assert error.message == "从市场安装的内容不能上架"
         assert error.details == {"listing_id": listing_id}
     # 被拒的提交没有留下条目。
-    repo = MarketRepository(pg.db)
-    assert await repo.get_listing_by_source_for_update("agent", copies.agent_id) is None
-    assert await repo.get_listing_by_source_for_update("skill", copies.managed_skill_id) is None
-    assert await repo.get_listing_by_source_for_update("skill", copies.skill_id) is None
+    repo = RunSyncProxy(pg.db, MarketRepository)
+    assert await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_listing_by_source_for_update(
+            "agent",
+            copies.agent_id,
+        )
+    ) is None
+    assert await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_listing_by_source_for_update(
+            "skill",
+            copies.managed_skill_id,
+        )
+    ) is None
+    assert await pg.db.run_sync(
+        lambda sync_db: MarketRepository(sync_db).get_listing_by_source_for_update(
+            "skill",
+            copies.skill_id,
+        )
+    ) is None
 
     # 自己建的 Skill 照常可以上架。
     own_version = await _submit_from_installer(pg, "skill", copies.own_skill_id)
@@ -718,7 +817,13 @@ async def test_by_target_hits_installed_copies(pg, installed_copies, api) -> Non
     }
 
     # 条目下架后照样命中，状态跟着变。
-    await MarketService(pg.db).delist_listing(pg.publisher_ws, pg.author_id, copies.agent_listing)
+    await pg.db.run_sync(
+        lambda sync_db: MarketService(sync_db).delist_listing(
+            pg.publisher_ws,
+            pg.author_id,
+            copies.agent_listing,
+        )
+    )
     after_delist = await _by_target(client, "agent", copies.agent_id)
     assert after_delist.json()["data"]["listing_status"] == "delisted"
 
@@ -736,8 +841,12 @@ async def test_by_target_misses_and_validates_query(pg, installed_copies, api) -
     negative_target = await _by_target(client, "skill", -3)
     missing_target = await client.get("/api/market/installs/by-target", params={"kind": "agent"})
     # 装出来的 Agent 删除后，这条安装不再有效，按 Agent 查不再命中。
-    await AgentDefinitionService(pg.db).delete_agent(
-        pg.installer_ws, copies.agent_id, pg.installer_id
+    await pg.db.run_sync(
+        lambda sync_db: AgentDefinitionService(sync_db).delete_agent(
+            pg.installer_ws,
+            copies.agent_id,
+            pg.installer_id,
+        )
     )
     deleted_agent = await _by_target(client, "agent", copies.agent_id)
 

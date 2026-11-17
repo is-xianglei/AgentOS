@@ -64,14 +64,16 @@ async def create_workflow(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await WorkflowService(db).create_workflow(
-        workspace_id=workspace_id,
-        actor_user_id=current_user.id,
-        name=payload.name,
-        description=payload.description,
-        mode=payload.mode,
-        is_enabled=payload.is_enabled,
-        members=_member_inputs(payload.agents),
+    record = await db.run_sync(
+        lambda sync_db: WorkflowService(sync_db).create_workflow(
+            workspace_id=workspace_id,
+            actor_user_id=current_user.id,
+            name=payload.name,
+            description=payload.description,
+            mode=payload.mode,
+            is_enabled=payload.is_enabled,
+            members=_member_inputs(payload.agents),
+        )
     )
     return ok(_workflow_response(record), request)
 
@@ -91,13 +93,15 @@ async def list_workflows(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    page = await WorkflowService(db).list_workflows(
-        workspace_id,
-        current_user.id,
-        keyword=keyword,
-        is_enabled=is_enabled,
-        limit=limit,
-        offset=offset,
+    page = await db.run_sync(
+        lambda sync_db: WorkflowService(sync_db).list_workflows(
+            workspace_id,
+            current_user.id,
+            keyword=keyword,
+            is_enabled=is_enabled,
+            limit=limit,
+            offset=offset,
+        )
     )
     return ok(
         WorkflowListResponse(
@@ -137,7 +141,13 @@ async def get_workflow(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await WorkflowService(db).get_workflow(workspace_id, workflow_id, current_user.id)
+    record = await db.run_sync(
+        lambda sync_db: WorkflowService(sync_db).get_workflow(
+            workspace_id,
+            workflow_id,
+            current_user.id,
+        )
+    )
     return ok(_workflow_response(record), request)
 
 
@@ -162,12 +172,14 @@ async def update_workflow(
     members = None
     if payload.agents is not None:
         members = _member_inputs(payload.agents)
-    record = await WorkflowService(db).update_workflow(
-        workspace_id,
-        workflow_id,
-        current_user.id,
-        updates,
-        members=members,
+    record = await db.run_sync(
+        lambda sync_db: WorkflowService(sync_db).update_workflow(
+            workspace_id,
+            workflow_id,
+            current_user.id,
+            updates,
+            members=members,
+        )
     )
     return ok(_workflow_response(record), request)
 
@@ -184,5 +196,11 @@ async def delete_workflow(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    await WorkflowService(db).delete_workflow(workspace_id, workflow_id, current_user.id)
+    await db.run_sync(
+        lambda sync_db: WorkflowService(sync_db).delete_workflow(
+            workspace_id,
+            workflow_id,
+            current_user.id,
+        )
+    )
     return ok(WorkflowDeleteResult(deleted=True), request)

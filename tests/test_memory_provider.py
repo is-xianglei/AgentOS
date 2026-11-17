@@ -9,7 +9,7 @@ import logging
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -28,6 +28,7 @@ from runtime import agent as agent_module
 from runtime import lead_loop as lead_loop_module
 from runtime.agent import AgentRuntime
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -76,10 +77,11 @@ class _RecordingLLM:
         )
 
 
-class _Db:
-    """数据库会话替身：按序记下提交、回滚与 SAVEPOINT 动作。"""
+class _Db(RunSyncSession):
+    """数据库会话替身：按序记下提交、回滚与 SAVEPOINT 动作；run_sync 把自身交给已改同步的数据层。"""
 
     def __init__(self) -> None:
+        super().__init__()
         self.ops: list[str] = []
 
     async def commit(self) -> None:
@@ -139,7 +141,7 @@ async def test_injected_provider_drives_recall_and_turn_write(
     runtime.plan_service = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime._apply_stop_hooks = AsyncMock(return_value=None)
     runtime.bus = SimpleNamespace(emit=AsyncMock())
-    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", AsyncMock(return_value=""))
+    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", Mock(return_value=""))
     turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, origin="user")
 
     session = SimpleNamespace(system_prompt=None, model_name=None)
