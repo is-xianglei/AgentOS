@@ -8,7 +8,9 @@ from uuid import UUID
 
 from sqlalchemy import ColumnElement, DateTime, and_, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
+from harness.app.uow_port import RunLease
 from session.models import SessionRecord
 from team.models import (
     LEAD_NAME,
@@ -30,6 +32,32 @@ def _activation_lease_active() -> ColumnElement[bool]:
     return and_(
         TeamActivationRecord.lease_owner.is_not(None),
         TeamActivationRecord.lease_expires_at > _db_clock(),
+    )
+
+
+def lock_activation_lease(db: Session, activation_id: UUID, *, exclusive: bool) -> RunLease | None:
+    """围栏用：锁住激活行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
+
+    exclusive 取 FOR UPDATE，否则取 FOR NO KEY UPDATE；数据库时钟在加锁之后另取，理由同
+    session.repository.lock_turn_lease。
+    """
+    stmt = (
+        select(
+            TeamActivationRecord.status,
+            TeamActivationRecord.lease_owner,
+            TeamActivationRecord.lease_expires_at,
+        )
+        .where(TeamActivationRecord.id == activation_id)
+        .with_for_update(key_share=not exclusive)
+    )
+    row = db.execute(stmt).one_or_none()
+    if row is None:
+        return None
+    return RunLease(
+        status=row.status,
+        owner=row.lease_owner,
+        expires_at=row.lease_expires_at,
+        clock=db.execute(select(_db_clock())).scalar_one(),
     )
 
 

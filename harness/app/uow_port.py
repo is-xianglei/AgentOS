@@ -1,0 +1,129 @@
+"""工作单元端口：事务脚本的唯一执行入口与它的值类型（docs/short-transaction-design.md §5）。
+
+数据层是同步的事务脚本：写脚本 ``def x(db: Session, *args) -> Outcome[T]``，读脚本 ``def x(db: Session, *args) -> T``。
+动作层只经 ``UnitOfWork`` 执行脚本：write 先执行围栏（锁运行行、校验租约）再执行脚本并提交，
+提交后才按序发出脚本交回的事件与唤醒提示；read 在 REPEATABLE READ 只读事务里执行。
+实现在 database/uow.py，只在组装根实例化；Session 只作类型标注，本模块加载期不依赖 SQLAlchemy。
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Concatenate, Literal, Protocol
+from uuid import UUID
+
+from core.errors import LeaseLostError
+from core.events import BusEvent
+from core.wake import RUN_KINDS, RunKind, WakeHint
+
+if TYPE_CHECKING:
+    # 仅作类型标注：脚本收同步 Session，应用层加载期不导入 SQLAlchemy。
+    from sqlalchemy.orm import Session
+
+# checkpoint 只改运行行的普通列，terminal 要改键列（如 completed_message_id），锁级别不同（§5.2）。
+type FenceLock = Literal["checkpoint", "terminal"]
+_FENCE_LOCKS: tuple[FenceLock, ...] = ("checkpoint", "terminal")
+_KIND_LABELS: dict[RunKind, str] = {"turn": "轮次", "activation": "激活"}
+
+
+@dataclass(frozen=True)
+class Outcome[T]:
+    """写脚本的返回值：业务结果加提交后才发出的事件与唤醒提示，回滚时两者一并丢弃。"""
+
+    value: T
+    events: tuple[BusEvent, ...] = ()
+    wake: tuple[WakeHint, ...] = ()
+
+
+@dataclass(frozen=True)
+class RunLease:
+    """围栏锁住运行行后读到的租约状态；clock 是加锁之后取的数据库时钟。"""
+
+    status: str
+    owner: str | None
+    expires_at: datetime | None
+    clock: datetime
+
+
+@dataclass(frozen=True)
+class RunFence:
+    """一次写所代表的运行：网关在脚本之前锁运行行，校验租约属于 owner、未过期、状态在 allow 内。
+
+    子代理与 Workflow 成员用根运行的 run_id。
+    """
+
+    kind: RunKind
+    run_id: UUID
+    owner: str
+    lock: FenceLock = "checkpoint"
+    allow: frozenset[str] = frozenset({"running"})
+
+    def __post_init__(self) -> None:
+        if self.kind not in RUN_KINDS:
+            raise ValueError(f"未知的运行种类: {self.kind}")
+        if self.lock not in _FENCE_LOCKS:
+            raise ValueError(f"未知的围栏锁级别: {self.lock}")
+        if not self.allow:
+            raise ValueError("围栏允许的运行状态不能为空")
+
+    @property
+    def exclusive(self) -> bool:
+        """终态取 FOR UPDATE；检查点取 FOR NO KEY UPDATE，与外键检查和入队握手的 KEY SHARE 兼容。"""
+        return self.lock == "terminal"
+
+    def verify(self, lease: RunLease | None) -> None:
+        """在锁内校验租约，任一不满足抛 LeaseLostError；lease 为 None 表示运行行不存在。"""
+        violation = self._violation(lease)
+        if violation is None:
+            return
+        reason, text = violation
+        raise LeaseLostError.message(
+            f"{_KIND_LABELS[self.kind]} {self.run_id} 的执行租约已丢失：{text}",
+            {"kind": self.kind, "run_id": str(self.run_id), "reason": reason},
+        )
+
+    def _violation(self, lease: RunLease | None) -> tuple[str, str] | None:
+        if lease is None:
+            return "missing", "运行不存在"
+        if lease.owner != self.owner:
+            return "owner", "租约已不属于本执行"
+        if lease.expires_at is None or lease.expires_at <= lease.clock:
+            return "expired", "租约已过期"
+        if lease.status not in self.allow:
+            return "status", f"运行状态 {lease.status} 不允许本次写入"
+        return None
+
+
+# 所属域提供的围栏函数：按 fence.exclusive 锁运行行并调用 fence.verify；由组装根按运行种类注册。
+type FenceCheck = Callable[[Session, RunFence], None]
+
+
+class SchedulerHints(Protocol):
+    """调度器提示口：网关提交后逐个交出唤醒提示。只置位、不做 I/O、不建任务（§9）。"""
+
+    def hint(self, wake: WakeHint) -> None: ...
+
+
+class UnitOfWork(Protocol):
+    """事务脚本的唯一执行入口。一个工作单元只执行一个脚本，调用方被取消时工作单元照常跑完（§5.4）。"""
+
+    async def write[**P, T](
+        self,
+        fence: RunFence | None,
+        script: Callable[Concatenate[Session, P], Outcome[T]],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
+        """fence 为空表示不代表任何运行的写（HTTP、调度器认领、取消、回收），由脚本按业务规则自行加锁。"""
+        ...
+
+    async def read[**P, T](
+        self,
+        script: Callable[Concatenate[Session, P], T],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
+        """不校验租约；返回值是值对象，读脚本产生不了事件。"""
+        ...

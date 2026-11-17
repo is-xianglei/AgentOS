@@ -35,6 +35,12 @@ class StreamBus(Protocol):
     async def emit(self, event: BusEvent) -> None: ...
 
 
+class RunBus(StreamBus, Protocol):
+    """一次执行的事件出口：工作单元网关提交后经它 emit，围栏失租时调用 mark_lease_lost 停止写入。"""
+
+    def mark_lease_lost(self) -> None: ...
+
+
 class OffsetSource(Protocol):
     """offset 分配方;租约丢失时抛 LeaseLostError。"""
 

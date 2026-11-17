@@ -3,6 +3,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.errors import AgentException, LeaseLostError
 from department.service import DepartmentService
@@ -13,9 +14,18 @@ from harness.app.session_port import (
     TurnExecutionState,
     TurnTermination,
 )
+from harness.app.uow_port import RunFence
 from session.models import SessionMessage, SessionRecord, SessionSnapshot, SessionTurnRecord
-from session.repository import SessionRepository
+from session.repository import SessionRepository, lock_turn_lease
 from workspace.service import WorkspaceService
+
+
+def fence_turn(db: Session, fence: RunFence) -> None:
+    """轮次的围栏：锁住轮次行，在锁内校验租约（docs/short-transaction-design.md §5.2 第 3 步）。
+
+    由组装根注册到工作单元网关，在每次带 turn 围栏的写脚本之前执行；失租抛 LeaseLostError。
+    """
+    fence.verify(lock_turn_lease(db, fence.run_id, exclusive=fence.exclusive))
 
 
 class SessionService:

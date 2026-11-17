@@ -9,18 +9,21 @@
 数据库引擎惰性建连，模型客户端按调用现建，MCP 运行时首次取用时才创建、也不预先建连。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache
+from types import MappingProxyType
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
-from core.event_bus import StreamBus
+from core.event_bus import RunBus, StreamBus
 from core.redis_client import build_redis_clients
+from core.wake import RunKind
 from database.engine import AsyncSessionLocal
+from database.uow import SessionMaker, SqlUnitOfWork
 from harness.adapters.mcp.connector import McpConnector
 from harness.adapters.mcp.http import McpHttpFactory, parse_allowed_hosts, system_resolver
 from harness.adapters.mcp.oauth import McpOAuth, OAuthClientSettings
@@ -49,6 +52,7 @@ from harness.app.ports import (
 from harness.app.session_port import SessionStore, TurnTermination
 from harness.app.tool_resolver import TurnToolResolver
 from harness.app.tool_set import ToolSet, register_platform_tools
+from harness.app.uow_port import FenceCheck, SchedulerHints, UnitOfWork
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import ScopedGrant
 from mcp_server.service import McpServerService
@@ -59,13 +63,33 @@ from runtime.execution import cancel_turn
 from runtime.subagent import SessionFactory, SubAgentRunner
 from runtime.team import TeamLeadInbox, TeamRuntime
 from runtime.workflow import WorkflowRuntime
-from session.service import SessionService
+from session.service import SessionService, fence_turn
+from team.service import fence_activation
 
 
 @cache
 def platform_tool_set() -> ToolSet:
     """进程级工具集：只放进程级工具（目前是内置工具）；作用域来源见 Harness.scoped_tools。"""
     return builtin_tool_set()
+
+
+@cache
+def run_fences() -> Mapping[RunKind, FenceCheck]:
+    """进程级围栏注册表：运行种类 → 所属域的围栏函数。网关不导入 feature 包，由组装根在这里注册。"""
+    return MappingProxyType({"turn": fence_turn, "activation": fence_activation})
+
+
+def sql_unit_of_work(
+    sessions: SessionMaker,
+    *,
+    bus: RunBus,
+    hints: SchedulerHints,
+) -> UnitOfWork:
+    """构造工作单元网关：全仓唯一实例化 SqlUnitOfWork 的地方，按执行给出事件总线与调度器提示口。
+
+    会话工厂由调用方给出：生产路径在组装根内传 AsyncSessionLocal，测试传自己的引擎。
+    """
+    return SqlUnitOfWork(sessions, bus=bus, hints=hints, fences=run_fences())
 
 
 def _mcp_http() -> McpHttpFactory:

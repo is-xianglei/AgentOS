@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 设计稿，未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
+| 状态 | 设计稿；§18 第 1 步（网关与守卫）已实现，其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
 | 起因 | docs/team-wake-lead-deadlock.md 的死锁：78022b9 治标（唤醒不等锁、后台唤醒、会话行 NO KEY UPDATE），本文治本 |
 | 范围 | 全仓数据库访问方式；lead 回合、队友激活、一次性子代理、Workflow 的持久化执行；工具效果账本；输入队列与调度；审批挂起与恢复；压缩、记忆、MCP OAuth；HTTP 请求路径；数据库兜底 |
 | 参照 | HugAgentOS c0e4bc5f（§15）；调研报告 /tmp/agentos_hug/run-transactions.md、collab-locks.md |
@@ -149,11 +149,16 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 | R3 | 项目内导入黑名单：`database.engine`、`database.uow`、`runtime`（`runtime.scripts` 内部互引除外）、`harness.adapters`（事务型工具模块之间除外）、`hooks`、`core.event_bus`、`core.executor`、任何 `actions` 模块 | 引擎与会话工厂、运行时编排、Hook、真实 emit、进程执行、绕道动作层 |
 | R4 | 调用黑名单：`open`、`io.open`、`input`、`print`、`eval`、`exec`、`__import__`、`time.sleep`、`os.system`、`os.popen`；构造 `Session`、`sessionmaker`、`create_engine`；任意对象的 `.get_bind()`、`.connection()`、`.commit()`、`.rollback()`、`.close()`、`.begin()`（`.begin_nested()` 允许） | 文件 I/O、阻塞等待、动态调用、另开会话或取原始驱动连接、脚本自行提交 |
 | R5 | 不得 `except BaseException`、裸 `except:`、捕获 `CancelledError` / `GeneratorExit` | 吞掉 run_sync 抛进脚本的取消，让被取消的任务继续发 SQL（§4.1） |
-| R6 | 全仓只有 `database/uow.py` 可以导入 `sqlalchemy.ext.asyncio` 与 `database.engine`（组装根除外，它只把引擎交给网关） | 第二种数据库访问方式 |
+| R6 | 全仓只有 `database/uow.py` 可以导入 `sqlalchemy.ext.asyncio` 与 `database.engine`；例外：`database/engine.py` 建引擎要用前者，组装根可导入后者（它只把引擎交给网关） | 第二种数据库访问方式 |
 | R7 | 数据层模块里没有 `async def`、`await`、`async for`、`async with` | 「把数据层函数写回 async」，这是 I1 唯一的语法级缺口 |
-| R8 | 写脚本返回注解必须是 `Outcome[...]`；脚本与 Service 的返回注解里不得出现 ORM 实体（`*Record`）类型 | 在会话外读到未加载属性、误以为改了实例会落库（§4.1 最后一行） |
+| R8 | 写脚本返回注解必须是 `Outcome[...]`；脚本与 Service 公开方法的返回注解里不得出现 ORM 实体（继承 `Base` 的类，含 SessionMessage 这类不带 Record 后缀的） | 在会话外读到未加载属性、误以为改了实例会落库（§4.1 最后一行） |
 
-上线时按现状计数建白名单，计数只许减少，第 10 步清零（§18）。
+上线时按现状计数建白名单（`tests/fixtures/transaction_rule_allowlist.py`），计数只许减少，第 10 步清零（§18）。
+
+- 事务型工具模块按「定义了继承 `TransactionalTool` 的类」识别，不靠登记。
+- R8 的写脚本按调用点识别：`.write(fence, script, …)` 的第二个实参能静态解析到的模块级函数（首参为同步 Session）；
+  解析不到的由网关在运行时校验返回值是 Outcome。
+- R8 不管 Service 的单下划线私有方法：它们只在本 Service 的同一个事务里用，返回实体供本域修改是数据层内部的正常写法。
 
 ### 3.3 运行时守卫
 
@@ -250,6 +255,11 @@ class UnitOfWork(Protocol):
 - 实现 `SqlUnitOfWork` 在 `database/uow.py`，由组装根按执行构造（持 session_factory、本执行的 bus、调度器提示口、围栏注册表）。
   围栏函数由所属域提供并在组装根注册：turn → session 域 `fence_turn`，activation → team 域 `fence_activation`，
   网关因此不导入任何 feature 包。
+- 实现中的形状：围栏函数 `FenceCheck = Callable[[Session, RunFence], None]`，所属域在 repository 里锁行并读出
+  `RunLease(status, owner, expires_at, clock)`，三项校验集中在 `RunFence.verify`（失租原因写进 LeaseLostError 的 details，
+  LeaseLostError 沿用 `core/errors.py`）；调度器提示口 `SchedulerHints.hint(wake)` 是同步方法，只置位；网关持有的事件出口
+  是 `core.event_bus.RunBus`（emit 加 mark_lease_lost）。组装根的 `sql_unit_of_work(sessions, bus=, hints=)` 是唯一实例化
+  SqlUnitOfWork 的地方，围栏注册表 `run_fences()` 进程级缓存，网关构造时校验运行种类齐全。
 - 设成端口是因为它是需要替身的 I/O：黄金测试用记账替身执行真实脚本（§17）。
 
 ### 5.2 一次 write
@@ -258,7 +268,7 @@ class UnitOfWork(Protocol):
 | --- | --- | --- |
 | 1 | 取会话；`await session.connection()` 立即检出连接；置工作单元标记（G1） | async |
 | 2 | `run_sync` 进入同步区 | — |
-| 3 | fence 非空：锁运行行，checkpoint 用 `FOR NO KEY UPDATE`、terminal 用 `FOR UPDATE`；校验 `lease_owner == owner`、`lease_expires_at > clock_timestamp()`、`status ∈ allow`，任一不满足抛 LeaseLostError（照 HugAgentOS `_locked_owned_run`，`src/backend/core/runs/journal.py:175-197`） | 同步 |
+| 3 | fence 非空：锁运行行，checkpoint 用 `FOR NO KEY UPDATE`、terminal 用 `FOR UPDATE`；校验 `lease_owner == owner`、`lease_expires_at > clock_timestamp()`、`status ∈ allow`，任一不满足抛 LeaseLostError（照 HugAgentOS `_locked_owned_run`，`src/backend/core/runs/journal.py:175-197`）。到期判断用加锁之后另取的 `clock_timestamp()`：加锁 SELECT 里算出的表达式可能早于等锁（持锁方没改这一行时不会重算），等锁期间到期的租约会被误判有效 | 同步 |
 | 4 | 执行脚本；校验返回值是 Outcome；flush | 同步 |
 | 5 | commit；关闭会话、归还连接 | async |
 | 6 | 按序 `bus.emit(event)`；`scheduler.hint(wake)` | async |
@@ -266,6 +276,7 @@ class UnitOfWork(Protocol):
 
 - 失租：第 3 步抛 LeaseLostError → 回滚 → `bus.mark_lease_lost()`（`core/event_bus.py:183-190`）→ 重抛，执行体走现有失租分支停止。
 - 任何异常：回滚、关闭，事件与提示一条不发。
+- 提交之后某条事件发出失败只记日志、不抛：数据已经提交（I9），抛出会让调用方把成功当失败、去重试非幂等的脚本。
 - fence 为空：不代表任何运行的写（HTTP、调度器认领、取消、回收），由脚本按业务规则自行加锁。
 - 锁级别：checkpoint 只改运行行的普通列，NO KEY UPDATE 与外键检查的 KEY SHARE、入队握手的 KEY SHARE 都兼容（§8.3）；
   terminal 要写 `completed_message_id`（非部分唯一索引列，`session/models.py:291-301`），这类 UPDATE 本身就要 FOR UPDATE 级锁，
@@ -275,12 +286,13 @@ class UnitOfWork(Protocol):
 
 - 隔离级别 REPEATABLE READ + 只读（`isolation_level` 与 `postgresql_readonly` 执行选项）：一个脚本一个快照，
   「快照 + 其后的消息」「目录 + 近期原话」这类多查询组合读到一致状态；误写由数据库拒绝。
+- 读脚本结束时网关 flush 一次：未 flush 的 ORM 改动同样被只读事务拒绝，而不是在关闭会话时被静默丢弃；读脚本返回 Outcome 直接报错。
 - 不校验租约：读没有副作用，失租后最多白读一次，紧接着的写或 offset 校验（`execution.py:230-243`）会发现。
 - 返回值是值对象，不是 Outcome；读脚本产生不了事件。
 
 ### 5.4 取消、超时与时限
 
-- **取消延后到工作单元结束**：网关把一次 write（脚本、提交、发事件）放进内部任务，外层 `asyncio.shield` 等它；外层被取消时
+- **取消延后到工作单元结束**：网关把一个工作单元（write 的围栏、脚本、提交、发事件；read 的脚本）放进内部任务，外层 `asyncio.shield` 等它；外层被取消时
   先等内部任务结束，再重抛 CancelledError。理由：不延后时取消会打断脚本里的语句或提交，连接被作废、提交结果未知（§4.1）；
   延后后取消只发生在两个工作单元之间，提交了的一定发出了事件，没提交的一定回滚了。被延后的时长由下表的数据库超时封顶。
 - 调用方不得用 `asyncio.timeout` 包工作单元来限时；工作单元的时限由数据库给出。
@@ -815,7 +827,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 
 | 项 | 现在 | 目标 |
 | --- | --- | --- |
-| UnitOfWork、Outcome、RunFence、WakeHint | — | 新增，`harness/app/uow_port.py`；实现 `database/uow.py`，只在组装根实例化 |
+| UnitOfWork、Outcome、RunFence、RunLease、SchedulerHints；WakeHint | — | 新增，端口在 `harness/app/uow_port.py`，WakeHint 是 `core/wake.py` 的纯值；实现 `database/uow.py`，只在组装根实例化 |
 | SessionStore 及窄端口（`harness/app/session_port.py`） | 运行时经它读写会话，绑定 AsyncSession | 退役：运行时经网关执行 `runtime/scripts/` 的脚本，脚本直接用各域 Service；测试替身挪到网关层 |
 | LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具 |
 | MemoryProvider | 见 §12 | recall / inherited 自管；on_turn_completed 同步、在终态脚本里 |

@@ -13,11 +13,15 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 
 import pytest
+
+from tests.fixtures.transaction_rule_allowlist import TRANSACTION_RULE_ALLOWLIST
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -406,6 +410,7 @@ def test_app_layer_imports_respect_layering() -> None:
         "harness.app.loop",
         "harness.app.agent_service",
         "harness.app.session_port",
+        "harness.app.uow_port",
     }
     assert expected_app <= set(app_modules), (
         f"模块枚举未覆盖 harness 应用层，仅发现: {app_modules}"
@@ -1599,3 +1604,875 @@ def test_mcp_server_package_checker_reports_imports(source: str, expected: list[
     found = _package_imports(ast.parse(source), "runtime", known, _MCP_SERVER_PACKAGE)
 
     assert found == expected
+
+
+# ---- 事务脚本的静态规则 R1～R8（docs/short-transaction-design.md §3.1、§3.2） ----
+# 数据层：feature 包里除 api、actions 以外的模块，runtime.scripts，以及定义事务型工具的模块。
+# 导入、调用一律按任何位置统计（含函数体与 ``if TYPE_CHECKING:`` 块）；R6 作用于全仓。
+# 现状违反的按「模块 → 计数」登记在 tests/fixtures/transaction_rule_allowlist.py，计数只许减少。
+
+_NON_FEATURE_PACKAGES = frozenset({"api", "core", "database", "harness", "hooks", "runtime"})
+_ACTION_LAYER_MODULE_NAMES = frozenset({"api", "actions"})
+_SCRIPT_PACKAGE = "runtime.scripts"
+_TRANSACTIONAL_TOOL_BASE = "TransactionalTool"
+_ORM_BASE = "database.base.Base"
+_SYNC_SESSION_NAMES = frozenset({"sqlalchemy.orm.Session", "sqlalchemy.orm.session.Session"})
+
+
+@dataclass(frozen=True)
+class _Source:
+    """一个待检查的模块：模块名、语法树与相对导入的锚点包。"""
+
+    name: str
+    tree: ast.Module
+    package: str
+
+
+@dataclass(frozen=True)
+class _RuleContext:
+    """规则共用的全仓信息：一方模块名、顶层包、事务型工具模块与 ORM 实体类名。"""
+
+    known: frozenset[str]
+    first_party_tops: frozenset[str]
+    transactional_tools: frozenset[str]
+    orm_entities: frozenset[str]
+
+
+@cache
+def _parsed_sources() -> dict[str, _Source]:
+    """全部一方模块解析一次，各规则共用。"""
+    sources: dict[str, _Source] = {}
+    for module, path in _first_party_module_files().items():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        package = module if path.name == "__init__.py" else module.rpartition(".")[0]
+        sources[module] = _Source(module, tree, package)
+    return sources
+
+
+def _source(module: str, code: str, package: str | None = None) -> _Source:
+    """检查器自测用的合成模块。"""
+    return _Source(module, ast.parse(code), package or module.rpartition(".")[0])
+
+
+def _under(name: str, prefix: str) -> bool:
+    return name == prefix or name.startswith(f"{prefix}.")
+
+
+def _import_targets(node: ast.Import | ast.ImportFrom, package: str) -> list[str]:
+    """一条 import 导入的完整名：``from a.b import c`` 得 ``a.b.c``，相对导入按所在包展开。"""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    base = node.module or ""
+    if node.level:
+        anchor = package.split(".")
+        anchor = anchor[: len(anchor) - (node.level - 1)]
+        base = ".".join([*anchor, base]) if base else ".".join(anchor)
+    return [f"{base}.{alias.name}" if base else alias.name for alias in node.names]
+
+
+def _imports_anywhere(tree: ast.Module) -> list[ast.Import | ast.ImportFrom]:
+    return [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+
+
+def _resolved_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
+    """把 ``x.y`` 形式的表达式按 import 别名展开成完整名。"""
+    name = _dotted_name(node)
+    if name is None:
+        return None
+    head, _, rest = name.partition(".")
+    resolved = aliases.get(head, head)
+    return f"{resolved}.{rest}" if rest else resolved
+
+
+def _defines_transactional_tool(tree: ast.Module) -> bool:
+    """模块里有继承 TransactionalTool 的类（§7.3 事务型工具），该模块属数据层。"""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                name = _dotted_name(base)
+                if name is not None and name.rsplit(".", 1)[-1] == _TRANSACTIONAL_TOOL_BASE:
+                    return True
+    return False
+
+
+def _orm_entity_names(sources: Mapping[str, _Source]) -> frozenset[str]:
+    """继承 database.base.Base（直接或经别的实体）的类名。"""
+    bases: dict[str, set[str]] = {}
+    for source in sources.values():
+        aliases = _import_aliases(source.tree)
+        for node in ast.walk(source.tree):
+            if isinstance(node, ast.ClassDef):
+                resolved = {_resolved_name(base, aliases) for base in node.bases}
+                bases.setdefault(node.name, set()).update(name for name in resolved if name)
+    entities = {name for name, parents in bases.items() if _ORM_BASE in parents}
+    while True:
+        grown = {
+            name
+            for name, parents in bases.items()
+            if any(parent.rsplit(".", 1)[-1] in entities for parent in parents)
+        }
+        if grown <= entities:
+            return frozenset(entities)
+        entities |= grown
+
+
+def _is_data_layer(module: str, ctx: _RuleContext) -> bool:
+    """§3.1：feature 包除 api、actions 外的模块，runtime.scripts，定义事务型工具的模块。"""
+    if _under(module, _SCRIPT_PACKAGE) or module in ctx.transactional_tools:
+        return True
+    top = module.split(".")[0]
+    if top in _NON_FEATURE_PACKAGES or top == "main":
+        return False
+    return module.rsplit(".", 1)[-1] not in _ACTION_LAYER_MODULE_NAMES
+
+
+@cache
+def _rule_context() -> _RuleContext:
+    sources = _parsed_sources()
+    known = frozenset(sources)
+    return _RuleContext(
+        known=known,
+        first_party_tops=frozenset(name.split(".")[0] for name in known),
+        transactional_tools=frozenset(
+            module for module, source in sources.items() if _defines_transactional_tool(source.tree)
+        ),
+        orm_entities=_orm_entity_names(sources),
+    )
+
+
+# R1：第三方只许 sqlalchemy（不含 ext.asyncio 与 util，后者的 await_only 是同步代码里 await 协程的逃生口）与 pydantic。
+_R1_ALLOWED_THIRD_PARTY = frozenset({"sqlalchemy", "pydantic"})
+_R1_FORBIDDEN_SQLALCHEMY = ("sqlalchemy.ext.asyncio", "sqlalchemy.util")
+
+
+def _r1_third_party_imports(source: _Source, ctx: _RuleContext) -> list[str]:
+    found: list[str] = []
+    for node in _imports_anywhere(source.tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            continue
+        reported: set[str] = set()
+        for name in _import_targets(node, source.package):
+            top = name.split(".")[0]
+            if top in ctx.first_party_tops or top in sys.stdlib_module_names:
+                continue
+            forbidden = [prefix for prefix in _R1_FORBIDDEN_SQLALCHEMY if _under(name, prefix)]
+            if forbidden:
+                reported.update(forbidden)
+            elif top not in _R1_ALLOWED_THIRD_PARTY:
+                reported.add(top)
+        found.extend(sorted(reported))
+    return found
+
+
+# R2：标准库里的事件循环原语、线程、进程、网络、文件与动态导入；pathlib 只许纯路径。
+_R2_FORBIDDEN_STDLIB = frozenset(
+    {
+        "asyncio",
+        "threading",
+        "concurrent",
+        "multiprocessing",
+        "subprocess",
+        "socket",
+        "ssl",
+        "select",
+        "selectors",
+        "http",
+        "urllib",
+        "smtplib",
+        "ftplib",
+        "signal",
+        "shutil",
+        "tempfile",
+        "glob",
+        "importlib",
+    }
+)
+_PURE_PATH_NAMES = frozenset({"PurePath", "PurePosixPath", "PureWindowsPath"})
+
+
+def _r2_stdlib_imports(source: _Source, ctx: _RuleContext) -> list[str]:
+    found: list[str] = []
+    for node in _imports_anywhere(source.tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            continue
+        reported: set[str] = set()
+        for name in _import_targets(node, source.package):
+            top = name.split(".")[0]
+            if top in ctx.first_party_tops:
+                continue
+            if top in _R2_FORBIDDEN_STDLIB:
+                reported.add(top)
+            elif top == "pathlib":
+                pure = isinstance(node, ast.ImportFrom) and name.split(".")[-1] in _PURE_PATH_NAMES
+                if not pure:
+                    reported.add(name)
+        found.extend(sorted(reported))
+    return found
+
+
+# R3：引擎与网关、运行时编排、Hook、真实 emit、进程执行与动作层；runtime.scripts 内部互引、
+# 事务型工具模块之间互引除外。
+_R3_FORBIDDEN_MODULES = (
+    "database.engine",
+    "database.uow",
+    "hooks",
+    "core.event_bus",
+    "core.executor",
+)
+
+
+def _r3_project_imports(source: _Source, ctx: _RuleContext) -> list[str]:
+    found: list[str] = []
+    for node in _imports_anywhere(source.tree):
+        reported: set[str] = set()
+        for name in _import_targets(node, source.package):
+            if name.split(".")[0] not in ctx.first_party_tops:
+                continue
+            reported.update(prefix for prefix in _R3_FORBIDDEN_MODULES if _under(name, prefix))
+            among_scripts = _under(source.name, _SCRIPT_PACKAGE) and _under(name, _SCRIPT_PACKAGE)
+            if _under(name, "runtime") and not among_scripts:
+                reported.add("runtime")
+            among_tools = source.name in ctx.transactional_tools and any(
+                _under(name, tool) for tool in ctx.transactional_tools
+            )
+            if _under(name, "harness.adapters") and not among_tools:
+                reported.add("harness.adapters")
+            parts = name.split(".")
+            if "actions" in parts[1:]:
+                reported.add(".".join(parts[: parts.index("actions", 1) + 1]))
+        found.extend(sorted(reported))
+    return found
+
+
+# R4：文件 I/O、阻塞等待、动态执行，另开会话或引擎，取连接、自行提交或结束事务（begin_nested 允许）。
+_R4_BUILTIN_CALLS = frozenset({"open", "input", "print", "eval", "exec", "__import__"})
+_R4_QUALIFIED_CALLS = frozenset({"io.open", "time.sleep", "os.system", "os.popen"})
+_R4_SESSION_FACTORIES = frozenset(
+    {
+        "Session",
+        "sessionmaker",
+        "scoped_session",
+        "create_engine",
+        "AsyncSession",
+        "async_sessionmaker",
+        "create_async_engine",
+    }
+)
+_R4_METHODS = frozenset({"get_bind", "connection", "commit", "rollback", "close", "begin"})
+
+
+def _r4_forbidden_calls(source: _Source, ctx: _RuleContext) -> list[str]:
+    aliases = _import_aliases(source.tree)
+    found: list[str] = []
+    for node in ast.walk(source.tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _R4_METHODS:
+            found.append(f".{node.func.attr}()")
+            continue
+        name = _dotted_name(node.func)
+        resolved = _resolved_name(node.func, aliases)
+        if name is None or resolved is None:
+            continue
+        factory = resolved.rsplit(".", 1)[-1] in _R4_SESSION_FACTORIES
+        if name in _R4_BUILTIN_CALLS and name not in aliases:
+            found.append(f"{name}()")
+        elif resolved in _R4_QUALIFIED_CALLS or (factory and _under(resolved, "sqlalchemy")):
+            found.append(f"{resolved}()")
+    return found
+
+
+# R5：吞掉 run_sync 抛进脚本的取消，被取消的任务会继续发 SQL。
+_R5_FORBIDDEN_CATCHES = frozenset({"BaseException", "CancelledError", "GeneratorExit"})
+
+
+def _r5_cancellation_catches(source: _Source, ctx: _RuleContext) -> list[str]:
+    found: list[str] = []
+    for node in ast.walk(source.tree):
+        if not isinstance(node, ast.ExceptHandler):
+            continue
+        if node.type is None:
+            found.append("except:")
+            continue
+        caught = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+        for expr in caught:
+            name = _dotted_name(expr)
+            if name is not None and name.rsplit(".", 1)[-1] in _R5_FORBIDDEN_CATCHES:
+                found.append(f"except {name}")
+    return found
+
+
+# R6（全仓）：AsyncSession、会话工厂与引擎只在网关；database.engine 定义引擎，组装根把它交给网关。
+_R6_OWNERS: dict[str, frozenset[str]] = {
+    "sqlalchemy.ext.asyncio": frozenset({"database.uow", "database.engine"}),
+    "database.engine": frozenset({"database.uow", "harness.bootstrap"}),
+}
+
+
+def _r6_async_database_imports(source: _Source, ctx: _RuleContext) -> list[str]:
+    found: list[str] = []
+    for node in _imports_anywhere(source.tree):
+        reported = {
+            target
+            for name in _import_targets(node, source.package)
+            for target, owners in _R6_OWNERS.items()
+            if _under(name, target) and source.name not in owners
+        }
+        found.extend(sorted(reported))
+    return found
+
+
+def _r7_async_syntax(source: _Source, ctx: _RuleContext) -> list[str]:
+    """R7：数据层把函数写回 async 是 I1 唯一的语法级缺口。"""
+    found: list[str] = []
+    for node in ast.walk(source.tree):
+        if isinstance(node, ast.AsyncFunctionDef):
+            found.append(f"async def {node.name}")
+        elif isinstance(node, ast.Await):
+            found.append("await")
+        elif isinstance(node, ast.AsyncFor):
+            found.append("async for")
+        elif isinstance(node, ast.AsyncWith):
+            found.append("async with")
+        elif isinstance(node, ast.comprehension) and node.is_async:
+            found.append("推导式 async for")
+    return found
+
+
+def _annotation_identifiers(node: ast.expr) -> set[str]:
+    """注解里出现的标识符（含字符串注解里的），``list[SessionRecord] | None`` → {list, SessionRecord, None}。"""
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            names.add(child.id)
+        elif isinstance(child, ast.Attribute):
+            names.add(child.attr)
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            try:
+                names |= _annotation_identifiers(ast.parse(child.value, mode="eval").body)
+            except SyntaxError:
+                continue
+    return names
+
+
+def _takes_sync_session(
+    func: ast.FunctionDef | ast.AsyncFunctionDef, aliases: dict[str, str]
+) -> bool:
+    """第一个位置参数注解为同步 Session：事务脚本（含围栏函数）的形状。"""
+    params = [*func.args.posonlyargs, *func.args.args]
+    if not params or params[0].annotation is None:
+        return False
+    return _resolved_name(params[0].annotation, aliases) in _SYNC_SESSION_NAMES
+
+
+def _returns_outcome(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    returns = func.returns
+    if not isinstance(returns, ast.Subscript):
+        return False
+    name = _dotted_name(returns.value)
+    return name is not None and name.rsplit(".", 1)[-1] == "Outcome"
+
+
+def _r8_entity_returns(source: _Source, ctx: _RuleContext) -> list[str]:
+    """R8：脚本（首参是同步 Session 的模块级函数）与 *Service 公开方法的返回注解里不得出现 ORM 实体。
+
+    单下划线开头的私有方法只在本 Service 内部、同一个事务里使用，可以返回实体供本域修改。
+    """
+    aliases = _import_aliases(source.tree)
+    candidates: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+    for node in source.tree.body:
+        if isinstance(node, ast.FunctionDef) and _takes_sync_session(node, aliases):
+            candidates.append((node.name, node))
+        elif isinstance(node, ast.ClassDef) and node.name.endswith("Service"):
+            candidates.extend(
+                (f"{node.name}.{item.name}", item)
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and not (item.name.startswith("_") and not item.name.startswith("__"))
+            )
+    found: list[str] = []
+    for label, func in candidates:
+        if func.returns is None:
+            continue
+        leaked = _annotation_identifiers(func.returns) & ctx.orm_entities
+        if leaked:
+            found.append(f"{label} -> {', '.join(sorted(leaked))}")
+    return found
+
+
+def _resolve_module_function(
+    expr: ast.expr,
+    module: str,
+    aliases: dict[str, str],
+    functions: Mapping[str, Mapping[str, ast.FunctionDef]],
+) -> tuple[str, ast.FunctionDef] | None:
+    """把调用实参解析成某个一方模块的模块级函数：同模块定义、按名导入或经模块属性引用。"""
+    if isinstance(expr, ast.Name) and expr.id in functions.get(module, {}):
+        return module, functions[module][expr.id]
+    resolved = _resolved_name(expr, aliases)
+    if resolved is None:
+        return None
+    owner, _, name = resolved.rpartition(".")
+    func = functions.get(owner, {}).get(name)
+    return None if func is None else (owner, func)
+
+
+def _write_scripts_without_outcome(sources: Mapping[str, _Source]) -> dict[str, list[str]]:
+    """R8：作为 ``x.write(fence, script, ...)`` 第二个实参的事务脚本，返回注解必须是 Outcome[...]。
+
+    违规记在脚本所在的模块；解析不到模块级函数的实参不计（网关在运行时还会校验返回值）。
+    """
+    functions = {
+        module: {node.name: node for node in source.tree.body if isinstance(node, ast.FunctionDef)}
+        for module, source in sources.items()
+    }
+    aliases = {module: _import_aliases(source.tree) for module, source in sources.items()}
+    found: dict[str, set[str]] = {}
+    for module, source in sources.items():
+        for node in ast.walk(source.tree):
+            is_write = (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "write"
+                and len(node.args) >= 2
+            )
+            if not is_write:
+                continue
+            script = _resolve_module_function(node.args[1], module, aliases[module], functions)
+            if script is None:
+                continue
+            owner, func = script
+            if _takes_sync_session(func, aliases[owner]) and not _returns_outcome(func):
+                found.setdefault(owner, set()).add(func.name)
+    return {module: sorted(names) for module, names in found.items()}
+
+
+@cache
+def _repo_write_scripts_without_outcome() -> dict[str, list[str]]:
+    return _write_scripts_without_outcome(_parsed_sources())
+
+
+def _r8_return_types(source: _Source, ctx: _RuleContext) -> list[str]:
+    scripts = _repo_write_scripts_without_outcome().get(source.name, [])
+    return [
+        *_r8_entity_returns(source, ctx),
+        *(f"写脚本 {name} 未返回 Outcome" for name in scripts),
+    ]
+
+
+type _RuleCheck = Callable[[_Source, _RuleContext], list[str]]
+
+# 规则编号 → (说明, 检查器, 是否作用于全仓)；除 R6 外只检查数据层模块。
+_TRANSACTION_RULES: dict[str, tuple[str, _RuleCheck, bool]] = {
+    "R1": (
+        "第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic",
+        _r1_third_party_imports,
+        False,
+    ),
+    "R2": ("不得导入事件循环、线程、进程、网络、文件与动态导入的标准库", _r2_stdlib_imports, False),
+    "R3": (
+        "不得导入引擎、网关、运行时、适配层、Hook、事件总线与动作层",
+        _r3_project_imports,
+        False,
+    ),
+    "R4": ("不得做文件 I/O、阻塞等待、另开会话、取连接或自行提交", _r4_forbidden_calls, False),
+    "R5": (
+        "不得捕获 BaseException、CancelledError、GeneratorExit 或裸 except",
+        _r5_cancellation_catches,
+        False,
+    ),
+    "R6": (
+        "只有网关可以导入 sqlalchemy.ext.asyncio 与 database.engine",
+        _r6_async_database_imports,
+        True,
+    ),
+    "R7": ("数据层没有 async def、await、async for、async with", _r7_async_syntax, False),
+    "R8": ("写脚本返回 Outcome；脚本与 Service 不返回 ORM 实体", _r8_return_types, False),
+}
+
+
+def test_transaction_rule_allowlist_covers_every_rule() -> None:
+    assert set(TRANSACTION_RULE_ALLOWLIST) == set(_TRANSACTION_RULES)
+
+
+def test_data_layer_scope_follows_design() -> None:
+    """数据层范围按 §3.1 判定：feature 包的 Service、Repository、ORM 在内，路由、运行时与网关不在。"""
+    ctx = _rule_context()
+    data_layer = {module for module in ctx.known if _is_data_layer(module, ctx)}
+    assert {
+        "session.service",
+        "session.repository",
+        "session.models",
+        "team.service",
+        "task.repository",
+    } <= data_layer
+    assert not data_layer & {
+        "session.api",
+        "team.api",
+        "runtime.agent",
+        "runtime.execution",
+        "database.uow",
+        "database.engine",
+        "harness.bootstrap",
+        "harness.app.uow_port",
+        "core.events",
+        "main",
+    }
+
+
+@pytest.mark.parametrize("rule", sorted(_TRANSACTION_RULES))
+def test_transaction_rule_violations_only_shrink(rule: str) -> None:
+    """R1～R8：白名单外不得出现违规；白名单内的计数只许减少，减少后必须同步下调白名单。"""
+    title, check, everywhere = _TRANSACTION_RULES[rule]
+    ctx = _rule_context()
+    sources = _parsed_sources()
+    scope = sorted(module for module in sources if everywhere or _is_data_layer(module, ctx))
+    allowlist = TRANSACTION_RULE_ALLOWLIST[rule]
+    stale = sorted(set(allowlist) - set(scope))
+    assert not stale, f"{rule} 白名单里的模块已不在检查范围内，请删除: {stale}"
+    grown: list[str] = []
+    shrunk: list[str] = []
+    for module in scope:
+        found = check(sources[module], ctx)
+        allowed = allowlist.get(module, 0)
+        if len(found) > allowed:
+            grown.append(f"  - {module}: {len(found)} 处，白名单 {allowed} 处: {found[:8]}")
+        elif len(found) < allowed:
+            shrunk.append(f"  - {module}: 白名单 {allowed} → 请改为 {len(found)}")
+    assert not grown, f"{rule}（{title}）违规增加:\n" + "\n".join(grown)
+    assert not shrunk, (
+        f"{rule} 违规已减少，请同步下调 tests/fixtures/transaction_rule_allowlist.py:\n"
+        + "\n".join(shrunk)
+    )
+
+
+@pytest.mark.parametrize(
+    ("module", "expected"),
+    [
+        ("session.service", True),
+        ("session.models", True),
+        ("session.api", False),
+        ("memory.actions", False),
+        ("memory.recall.actions", False),
+        ("runtime.scripts", True),
+        ("runtime.scripts.turn", True),
+        ("runtime.execution", False),
+        ("harness.adapters.tools.builtin.task", True),
+        ("harness.adapters.tools.builtin.bash", False),
+        ("harness.app.loop", False),
+        ("database.uow", False),
+        ("main", False),
+    ],
+)
+def test_data_layer_classifier(module: str, expected: bool) -> None:
+    """检查器自测：定义事务型工具的模块按探测结果算数据层。"""
+    tools = frozenset({"harness.adapters.tools.builtin.task"})
+    ctx = replace(_rule_context(), transactional_tools=tools)
+
+    assert _is_data_layer(module, ctx) is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "from harness.domain.tool import TransactionalTool\nclass T(TransactionalTool): ...",
+            True,
+        ),
+        ("import harness.domain.tool as t\nclass T(t.TransactionalTool): ...", True),
+        ("class T(PydanticTool): ...", False),
+        ("TransactionalTool = 1", False),
+    ],
+)
+def test_transactional_tool_detector(source: str, expected: bool) -> None:
+    assert _defines_transactional_tool(ast.parse(source)) is expected
+
+
+def test_orm_entity_detector_follows_base_inheritance() -> None:
+    """检查器自测：直接或经别的实体继承 Base 的类算 ORM 实体；仓库里不带 Record 后缀的实体也要收进来。"""
+    code = (
+        "from database.base import Base\n"
+        "class ARecord(Base): ...\n"
+        "class AChild(ARecord): ...\n"
+        "class Plain: ...\n"
+    )
+    assert _orm_entity_names({"a.models": _source("a.models", code)}) == {"ARecord", "AChild"}
+    assert {"SessionRecord", "SessionMessage", "SessionSnapshot"} <= _rule_context().orm_entities
+
+
+_TOOLS_CTX_MODULES = frozenset(
+    {"harness.adapters.tools.builtin.task", "harness.adapters.tools.builtin.team"}
+)
+_TYPE_CHECKING_ANTHROPIC = (
+    "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import anthropic"
+)
+_TYPE_CHECKING_EVENT_BUS = (
+    "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from core.event_bus import StreamBus"
+)
+_TYPE_CHECKING_ASYNC_SESSION = (
+    "from typing import TYPE_CHECKING\n"
+    "if TYPE_CHECKING:\n"
+    "    from sqlalchemy.ext.asyncio import AsyncSession"
+)
+_TRY = "try:\n    pass\n"
+
+
+_RULE_CHECKER_CASES: list[tuple[str, str, str, list[str]]] = [
+    # R1 第三方导入
+    ("R1", "session.service", "import httpx", ["httpx"]),
+    ("R1", "session.service", "from redis.asyncio import Redis", ["redis"]),
+    (
+        "R1",
+        "session.service",
+        "from sqlalchemy.ext.asyncio import AsyncSession",
+        ["sqlalchemy.ext.asyncio"],
+    ),
+    ("R1", "session.service", "from sqlalchemy.util import await_only", ["sqlalchemy.util"]),
+    ("R1", "session.service", "from sqlalchemy import select, util", ["sqlalchemy.util"]),
+    ("R1", "session.service", "def f():\n    import greenlet", ["greenlet"]),
+    ("R1", "session.service", _TYPE_CHECKING_ANTHROPIC, ["anthropic"]),
+    (
+        "R1",
+        "session.service",
+        "from sqlalchemy.orm import Session\nfrom sqlalchemy.ext.mutable import M",
+        [],
+    ),
+    (
+        "R1",
+        "session.service",
+        "from pydantic import BaseModel\nimport json\nfrom datetime import UTC",
+        [],
+    ),
+    ("R1", "session.service", "from session.models import SessionRecord\nfrom . import models", []),
+    # R2 标准库
+    ("R2", "session.service", "import asyncio", ["asyncio"]),
+    ("R2", "session.service", "from concurrent.futures import ThreadPoolExecutor", ["concurrent"]),
+    ("R2", "session.service", "import urllib.request", ["urllib"]),
+    ("R2", "session.service", "def f():\n    import subprocess", ["subprocess"]),
+    ("R2", "session.service", "from importlib import import_module", ["importlib"]),
+    ("R2", "session.service", "from pathlib import Path, PurePath", ["pathlib.Path"]),
+    ("R2", "session.service", "import pathlib", ["pathlib"]),
+    ("R2", "session.service", "from pathlib import PurePosixPath\nimport json, re, logging", []),
+    # R3 项目内导入
+    ("R3", "session.service", "from database.engine import AsyncSessionLocal", ["database.engine"]),
+    ("R3", "session.service", "from database import uow", ["database.uow"]),
+    ("R3", "session.service", "from runtime.execution import cancel_turn", ["runtime"]),
+    (
+        "R3",
+        "session.service",
+        "from harness.adapters.models.factory import x",
+        ["harness.adapters"],
+    ),
+    ("R3", "session.service", "import hooks.builtin", ["hooks"]),
+    ("R3", "session.service", _TYPE_CHECKING_EVENT_BUS, ["core.event_bus"]),
+    ("R3", "session.service", "def f():\n    from core.executor import run", ["core.executor"]),
+    ("R3", "session.service", "from memory.actions import recall", ["memory.actions"]),
+    ("R3", "runtime.scripts.turn", "from runtime.scripts.common import load", []),
+    ("R3", "runtime.scripts.turn", "from runtime.team import TeamRuntime", ["runtime"]),
+    (
+        "R3",
+        "harness.adapters.tools.builtin.task",
+        "from harness.adapters.tools.builtin.team import T",
+        [],
+    ),
+    (
+        "R3",
+        "harness.adapters.tools.builtin.task",
+        "from harness.adapters.tools.builtin.bash import B",
+        ["harness.adapters"],
+    ),
+    ("R3", "session.service", "from session.repository import SessionRepository", []),
+    (
+        "R3",
+        "session.service",
+        "from core.events import RunEvent\nfrom core.wake import WakeHint",
+        [],
+    ),
+    (
+        "R3",
+        "session.service",
+        "from harness.app.uow_port import Outcome\nfrom core.config import s",
+        [],
+    ),
+    # R4 调用
+    ("R4", "session.service", "open('x')", ["open()"]),
+    ("R4", "session.service", "def f():\n    print('x')", ["print()"]),
+    ("R4", "session.service", "import time\ntime.sleep(1)", ["time.sleep()"]),
+    ("R4", "session.service", "from time import sleep\nsleep(1)", ["time.sleep()"]),
+    ("R4", "session.service", "import os\nos.system('ls')", ["os.system()"]),
+    (
+        "R4",
+        "session.service",
+        "eval('1')\nexec('x')\n__import__('os')",
+        ["eval()", "exec()", "__import__()"],
+    ),
+    (
+        "R4",
+        "session.service",
+        "from sqlalchemy.orm import Session\nSession(bind=e)",
+        ["sqlalchemy.orm.Session()"],
+    ),
+    (
+        "R4",
+        "session.service",
+        "from sqlalchemy import create_engine\ncreate_engine(u)",
+        ["sqlalchemy.create_engine()"],
+    ),
+    (
+        "R4",
+        "session.service",
+        "def f(db):\n    db.commit()\n    db.rollback()",
+        [".commit()", ".rollback()"],
+    ),
+    ("R4", "session.service", "db.get_bind().connect()", [".get_bind()"]),
+    (
+        "R4",
+        "session.service",
+        "db.connection()\ndb.begin()\nconn.close()",
+        [".connection()", ".begin()", ".close()"],
+    ),
+    ("R4", "session.service", "async def f(db):\n    await db.commit()", [".commit()"]),
+    ("R4", "session.service", "db.begin_nested()\ndb.flush()\ndb.execute(stmt)", []),
+    ("R4", "session.service", "from sqlalchemy.orm import Session\ndef f(db: Session): ...", []),
+    ("R4", "session.service", "SessionService(db)\nlogger.info('x')", []),
+    # R5 吞取消
+    ("R5", "session.service", _TRY + "except:\n    pass", ["except:"]),
+    ("R5", "session.service", _TRY + "except BaseException:\n    pass", ["except BaseException"]),
+    (
+        "R5",
+        "session.service",
+        "import asyncio\n" + _TRY + "except asyncio.CancelledError:\n    pass",
+        ["except asyncio.CancelledError"],
+    ),
+    (
+        "R5",
+        "session.service",
+        _TRY + "except (ValueError, GeneratorExit):\n    pass",
+        ["except GeneratorExit"],
+    ),
+    ("R5", "session.service", _TRY + "except Exception:\n    pass", []),
+    ("R5", "session.service", _TRY + "except (ValueError, KeyError):\n    pass", []),
+    # R6 只有网关持有 AsyncSession 与引擎（全仓）
+    (
+        "R6",
+        "session.service",
+        "from sqlalchemy.ext.asyncio import AsyncSession",
+        ["sqlalchemy.ext.asyncio"],
+    ),
+    ("R6", "runtime.agent", "from sqlalchemy.ext import asyncio", ["sqlalchemy.ext.asyncio"]),
+    (
+        "R6",
+        "runtime.execution",
+        "from database.engine import AsyncSessionLocal",
+        ["database.engine"],
+    ),
+    ("R6", "main", "from database import engine", ["database.engine"]),
+    ("R6", "harness.domain.tool", _TYPE_CHECKING_ASYNC_SESSION, ["sqlalchemy.ext.asyncio"]),
+    (
+        "R6",
+        "database.uow",
+        "from sqlalchemy.ext.asyncio import AsyncSession\nimport database.engine",
+        [],
+    ),
+    ("R6", "database.engine", "from sqlalchemy.ext.asyncio import create_async_engine", []),
+    ("R6", "harness.bootstrap", "from database.engine import AsyncSessionLocal", []),
+    (
+        "R6",
+        "harness.bootstrap",
+        "from sqlalchemy.ext.asyncio import AsyncSession",
+        ["sqlalchemy.ext.asyncio"],
+    ),
+    ("R6", "session.service", "from sqlalchemy.orm import Session\nfrom database.uow import X", []),
+    # R7 async 语法
+    ("R7", "session.service", "async def f():\n    await g()", ["async def f", "await"]),
+    (
+        "R7",
+        "session.service",
+        "async def f():\n    async with x:\n        async for y in z:\n            pass",
+        ["async def f", "async with", "async for"],
+    ),
+    (
+        "R7",
+        "session.service",
+        "async def f():\n    return [x async for x in y]",
+        ["async def f", "推导式 async for"],
+    ),
+    ("R7", "session.service", "def f(db):\n    return db.execute(stmt)", []),
+    # R8 返回值：脚本与 Service 公开方法不返回 ORM 实体
+    (
+        "R8",
+        "session.service",
+        "class SessionService:\n    async def get(self) -> SessionRecord | None: ...",
+        ["SessionService.get -> SessionRecord"],
+    ),
+    (
+        "R8",
+        "session.service",
+        "class SessionService:\n    def list(self) -> list['SessionMessage']: ...",
+        ["SessionService.list -> SessionMessage"],
+    ),
+    (
+        "R8",
+        "session.service",
+        "from sqlalchemy.orm import Session\ndef load(db: Session) -> SessionRecord: ...",
+        ["load -> SessionRecord"],
+    ),
+    (
+        "R8",
+        "session.service",
+        "class SessionService:\n    def _locked(self) -> SessionRecord: ...",
+        [],
+    ),
+    (
+        "R8",
+        "session.service",
+        "class SessionRepository:\n    def get(self) -> SessionRecord: ...",
+        [],
+    ),
+    (
+        "R8",
+        "session.service",
+        "from sqlalchemy.orm import Session\ndef load(db: Session) -> View: ...",
+        [],
+    ),
+    ("R8", "session.service", "def helper(x: int) -> SessionRecord: ...", []),
+]
+
+
+@pytest.mark.parametrize(("rule", "module", "source", "expected"), _RULE_CHECKER_CASES)
+def test_transaction_rule_checkers_report_violations(
+    rule: str, module: str, source: str, expected: list[str]
+) -> None:
+    """检查器自测：每条规则的违规写法都必须报出，允许的写法不得误报。"""
+    ctx = replace(_rule_context(), transactional_tools=_TOOLS_CTX_MODULES)
+    check = _TRANSACTION_RULES[rule][1]
+
+    assert sorted(check(_source(module, source), ctx)) == sorted(expected)
+
+
+def test_write_script_outcome_checker() -> None:
+    """检查器自测：经 write 调用的脚本返回注解必须是 Outcome[...]；读脚本与解析不到的实参不计。"""
+    service = (
+        "from sqlalchemy.orm import Session\n"
+        "from harness.app.uow_port import Outcome\n"
+        "def good(db: Session) -> Outcome[int]: ...\n"
+        "def bad(db: Session) -> int: ...\n"
+        "def also_bad(db: Session) -> int: ...\n"
+        "def reader(db: Session) -> int: ...\n"
+    )
+    actions = (
+        "from demo.service import bad, good, reader\n"
+        "from demo import service\n"
+        "async def run(uow, fence, stream, payload):\n"
+        "    await uow.write(fence, good)\n"
+        "    await uow.write(fence, bad)\n"
+        "    await uow.write(None, service.also_bad)\n"
+        "    await uow.read(reader)\n"
+        "    stream.write(fence, payload)\n"
+    )
+    sources = {
+        "demo.service": _source("demo.service", service),
+        "demo.actions": _source("demo.actions", actions),
+    }
+
+    assert _write_scripts_without_outcome(sources) == {"demo.service": ["also_bad", "bad"]}

@@ -14,10 +14,12 @@ from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import StreamBus
 from harness.app.session_port import TurnExecutionState
+from harness.app.uow_port import RunFence
 from session.service import SessionService
 from task.models import TaskRecord
 from task.service import TaskService
@@ -29,7 +31,7 @@ from team.models import (
     TeamMessageRecord,
     TeamRecord,
 )
-from team.repository import TeamRepository
+from team.repository import TeamRepository, lock_activation_lease
 from team.subagent_run_repository import SubAgentRunRepository
 
 # 没有收到 lead 消息时最多连续完成的工作周期数；到达后只转空闲，队友之间的消息不再唤醒它，
@@ -43,6 +45,14 @@ TEAM_NAME_MAX_LENGTH = 120
 SENDABLE_TYPES = frozenset(
     {"message", "shutdown_request", "shutdown_response", "plan_approval_response"}
 )
+
+
+def fence_activation(db: Session, fence: RunFence) -> None:
+    """激活的围栏：锁住激活行，在锁内校验租约（docs/short-transaction-design.md §5.2 第 3 步）。
+
+    由组装根注册到工作单元网关，在每次带 activation 围栏的写脚本之前执行；失租抛 LeaseLostError。
+    """
+    fence.verify(lock_activation_lease(db, fence.run_id, exclusive=fence.exclusive))
 
 
 class CycleOutcome(StrEnum):

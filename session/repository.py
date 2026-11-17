@@ -4,7 +4,9 @@ from uuid import UUID
 
 from sqlalchemy import ColumnElement, DateTime, and_, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
+from harness.app.uow_port import RunLease
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
 from memory.models import TurnMemoryContextRecord
 from permission.models import PermissionRuleRecord
@@ -52,6 +54,32 @@ def _lease_active() -> ColumnElement[bool]:
     return and_(
         SessionTurnRecord.lease_owner.is_not(None),
         SessionTurnRecord.lease_expires_at > _db_clock(),
+    )
+
+
+def lock_turn_lease(db: Session, turn_id: UUID, *, exclusive: bool) -> RunLease | None:
+    """围栏用：锁住轮次行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
+
+    exclusive 取 FOR UPDATE，否则取 FOR NO KEY UPDATE。数据库时钟在加锁之后另取：加锁 SELECT 里
+    算出的表达式可能早于等锁，等锁期间到期的租约会被误判为有效。
+    """
+    stmt = (
+        select(
+            SessionTurnRecord.status,
+            SessionTurnRecord.lease_owner,
+            SessionTurnRecord.lease_expires_at,
+        )
+        .where(SessionTurnRecord.id == turn_id)
+        .with_for_update(key_share=not exclusive)
+    )
+    row = db.execute(stmt).one_or_none()
+    if row is None:
+        return None
+    return RunLease(
+        status=row.status,
+        owner=row.lease_owner,
+        expires_at=row.lease_expires_at,
+        clock=db.execute(select(_db_clock())).scalar_one(),
     )
 
 
