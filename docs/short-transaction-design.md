@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行），其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
+| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4 步已实现，其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
 | 起因 | docs/team-wake-lead-deadlock.md 的死锁：78022b9 治标（唤醒不等锁、后台唤醒、会话行 NO KEY UPDATE），本文治本 |
 | 范围 | 全仓数据库访问方式；lead 回合、队友激活、一次性子代理、Workflow 的持久化执行；工具效果账本；输入队列与调度；审批挂起与恢复；压缩、记忆、MCP OAuth；HTTP 请求路径；数据库兜底 |
 | 参照 | HugAgentOS c0e4bc5f（§15）；调研报告 /tmp/agentos_hug/run-transactions.md、collab-locks.md |
@@ -982,7 +982,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 1 网关与守卫 | `database/uow.py`、`harness/app/uow_port.py`、G1、G2；R1～R8 检查器按现状计数建白名单 | 纯新增，不改任何调用方 | 新 `tests/test_unit_of_work_pg.py`：围栏三项任一不满足抛 LeaseLostError 且脚本不执行；取消方持轮次 FOR UPDATE 时 checkpoint 等其提交后失租；提交后事件按序发出、回滚一条不发；读脚本写入被拒；外层取消时脚本跑完再重抛，之后本连接组无 idle in transaction；脚本内再开连接被 G1 拦；R1～R8 检查器的正反例自测 |
 | 2 数据层改同步 | 按域分多次提交：repository、service 改同步；F12 的 Service 拆出 actions；现有 async 调用方在原事务里 `await db.run_sync(...)` 过渡（过渡调用点由过渡计数器按「模块 → 个数」如实登记，第 10 步清零）；Service 交回事件值，调用方暂在原位置 emit | 事务边界一处不动，只换函数颜色，可逐域验证 | 全量测试；三份黄金只换替身、EXPECTED 逐字不变（§17）；每个域提交后 R7 白名单计数下降、过渡计数与实际相等。**已完成**：7aad15f..1627748（含 7aad15f 共 10 个提交，批次 A～E，另有收尾文档提交）；R1～R5、R7、R8 白名单清零，R6 剩 50 处、run_sync 过渡调用点 310 处（含 main 建表开关 1 处）留到第 10 步；七份触达数据层的黄金只换替身，八份 EXPECTED 逐字未改 |
 | 3 结构迁移（加法） | 一个 Alembic 迁移，显式 upgrade / downgrade：运行表的 phase、attempt、end_reason、状态取值、写者槽与 queued 部分索引；tool_calls 新列与唯一索引；session_inputs；team_member_messages 并回填；session_messages.stream_offset；mcp_oauth_tokens 刷新租约列。代码开始写新列（账本、replay、队友历史双写） | 只加不删；写者槽索引建立前迁移先查违反行，有则失败并列出，不静默修数据 | 迁移在 PG 上 upgrade / downgrade 往返；同会话第二个活跃轮次插入被拒；tool_spec、mcp_tool 黄金重新生成。**已完成**：迁移 0037、ToolPolicy.replay（P5 已定）、队友历史双写（79c0a0c..2d588a3）；**账本写入移到第 6 步**：唯一键要求运行内 tool_use id 不重复，这个保证第 6 步才在入史处建立，提前写键会让复用 id 的网关第二轮撞键；网关接口第 6 步本来就要改成「意图 → 执行 → 结果」，tool_review 的观测随行为变化只重新生成一次 |
-| 4 MCP OAuth 刷新租约 | §12.1 | 与执行流无关，可独立上；必须早于第 11 步（现在的持锁刷新跨 HTTP，会被 idle 超时断开） | 两个并发刷新只发一次 HTTP；HTTP 期间本测试连接没有 idle in transaction；刷新者失联后租约过期由他人接手；授权服务器拒绝时软删 |
+| 4 MCP OAuth 刷新租约 | §12.1 | 与执行流无关，可独立上；必须早于第 11 步（现在的持锁刷新跨 HTTP，会被 idle 超时断开） | 两个并发刷新只发一次 HTTP；HTTP 期间本测试连接没有 idle in transaction；刷新者失联后租约过期由他人接手；授权服务器拒绝时软删。**已完成**：b482811（`tests/test_mcp_oauth_refresh_pg.py`）；新增配置 `AGENTOS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS`；网关新增不属于任何执行的形态 `detached_unit_of_work`；与初稿的出入见 §12.1 |
 | 5 队友激活与激活调度 | 激活走网关（§10.2）；团队写工具改事务型；收件限额；历史读追加表；激活终态建后继激活；调度器上线，先只认领激活；删 wake_members、激活回收与 sweep 的成员部分。lead 一侧暂由提示触发现有 wake_lead | 死锁现场所在的路径，先治；lead 不动，影响面只在队友 | 新 `tests/test_activation_uow_pg.py`：模型、工具替身里断言不在工作单元内且本连接无 idle in transaction；两个队友抢同一任务后到者 2 秒内得到 unavailable（F3）；周期中途杀掉执行并让租约过期，调度器按阶段续跑，历史保留、收件不重复投递；一次 25 条消息分两批入史；`test_team_wake_deadlock_pg.py`、`test_team_mailbox_pg.py`、`test_team_runtime_pg.py`、`test_team_seed_pg.py` 按新语义（已读不再回滚）调整断言后通过；react_loop、role_context 队友情况重新生成 |
 | 6 lead 回合执行体 | LeadExecution 走网关：阶段推进、工具两类执行与账本、轮次边界认领队友收件、记忆召回与压缩改脚本外调用 + 条件写回、stream_offset 与 partial 按水位过滤、in_flight 现算。准入与启动暂沿用现有路径；交互恢复的前半段暂沿用现有事务，进入主循环前提交 | 依赖第 2、3 步；把最长的事务（L2）拆掉 | 新 `tests/test_lead_uow_pg.py`：替身里断言不在工作单元内并查 pg_stat_activity；回合执行中另一连接对本回合改过的任务行、计划行 `FOR UPDATE NOWAIT` 成功，Agent 工具的子代理改父回合刚改过的任务不阻塞（F2）；同进程、跨进程取消时已落库消息不重复、在途文本补写一次、tool_use 成对；事件流被删时仍正确收尾；召回在续跑时幂等；`test_turn_cancel_pg.py`、`test_turn_lease_pg.py`、`test_cancel_partial.py`、`test_runtime_cancel_branch.py` 按新语义更新；react_loop、role_context、memory_port 主 Agent 情况重新生成，model_request 复核 |
 
