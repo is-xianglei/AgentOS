@@ -10,65 +10,88 @@ from harness.adapters.tools.builtin import task as task_tools
 from harness.adapters.tools.builtin import team as team_tools
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ToolContext, ToolOutput
-from tests.fixtures.run_sync_session import RunSyncSession
 from tools import actions as tool_actions_module
 from tools.actions import ToolExecutor
-from tools.service import ToolService
 
 pytestmark = pytest.mark.anyio
 
 
-def _ctx(principal_name: str = "alice", team: Any = None) -> ToolContext:
-    return ToolContext(
-        session_id=1, db=RunSyncSession(), principal_name=principal_name, team=team
-    )
+def _ctx(principal_name: str = "alice") -> ToolContext:
+    return ToolContext(session_id=1, principal_name=principal_name)
 
 
-def _stub_call_records(monkeypatch: pytest.MonkeyPatch, failed: list[str] | None = None) -> None:
-    """调用记录换成替身：建记录得到空对象，失败原因记入 failed，成功收尾不落库。"""
-    reasons = failed if failed is not None else []
-    monkeypatch.setattr(ToolService, "open_call", lambda self, *a, **kw: SimpleNamespace())
-    monkeypatch.setattr(ToolService, "fail_call", lambda self, record, msg: reasons.append(msg))
-    monkeypatch.setattr(ToolService, "finish_call", lambda self, record, output: None)
+class _RecordingLedger:
+    """调用记录替身：失败原因记入 failed，其余落库动作不做任何事。"""
+
+    def __init__(self, failed: list[str] | None = None) -> None:
+        self.failed = failed if failed is not None else []
+
+    async def reject(self, tool_name: str, input_args: dict[str, Any], message: str) -> None:
+        self.failed.append(message)
+
+    async def start(self, tool_name: str, input_args: dict[str, Any]) -> object:
+        return object()
+
+    async def fail(self, ref: object, message: str) -> None:
+        self.failed.append(message)
+
+    async def finish(self, ref: object, output: ToolOutput) -> None:
+        return None
 
 
-class _RecordingMailbox:
-    """团队邮箱替身：记下团队写工具传入的关键字参数，不做 I/O。"""
+class _RecordingTeamService:
+    """团队服务替身：记下团队写工具传入的关键字参数。"""
 
-    def __init__(self) -> None:
-        self.calls: dict[str, dict[str, Any]] = {}
+    calls: dict[str, dict[str, Any]] = {}
 
-    async def spawn(self, session_id: int, **kwargs: Any) -> dict[str, Any]:
+    def __init__(self, db: Any) -> None:
+        pass
+
+    def spawn_member(self, session_id: int, **kwargs: Any) -> tuple[Any, Any]:
         self.calls["spawn"] = kwargs
-        return {}
+        return SimpleNamespace(), SimpleNamespace(wake=())
 
-    async def send(self, session_id: int, **kwargs: Any) -> dict[str, Any]:
+    def send(self, session_id: int, **kwargs: Any) -> Any:
         self.calls["send"] = kwargs
+        return SimpleNamespace(messages=(SimpleNamespace(),), wake=())
+
+
+@pytest.fixture
+def team_service(monkeypatch: pytest.MonkeyPatch) -> type[_RecordingTeamService]:
+    _RecordingTeamService.calls = {}
+    monkeypatch.setattr(team_tools, "TeamService", _RecordingTeamService)
+    monkeypatch.setattr(
+        team_tools.TeamMemberResponse, "model_validate", staticmethod(lambda value: _Dumped())
+    )
+    monkeypatch.setattr(
+        team_tools.TeamMessageResponse, "model_validate", staticmethod(lambda value: _Dumped())
+    )
+    return _RecordingTeamService
+
+
+class _Dumped:
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         return {}
 
 
-async def test_team_spawn_default_uses_canonical_agent_type() -> None:
-    mailbox = _RecordingMailbox()
-
+def test_team_spawn_default_uses_canonical_agent_type(team_service) -> None:
     args = team_tools.TeamSpawnInput(name="worker", role="执行", prompt="处理任务")
-    await team_tools.TeamSpawnTool().run(args, _ctx("lead", mailbox))
+    team_tools.TeamSpawnTool().apply(SimpleNamespace(), args, _ctx("lead"))
 
     assert args.agent_type == "general-purpose"
-    assert mailbox.calls["spawn"]["agent_type"] == "general-purpose"
-    assert mailbox.calls["spawn"]["creator_id"] == "lead"
+    assert team_service.calls["spawn"]["agent_type"] == "general-purpose"
+    assert team_service.calls["spawn"]["creator_id"] == "lead"
 
 
-async def test_send_message_ignores_forged_sender() -> None:
-    mailbox = _RecordingMailbox()
-
+def test_send_message_ignores_forged_sender(team_service) -> None:
     args = team_tools.SendMessageInput(sender="mallory", recipient="bob", content="hello")
-    await team_tools.SendMessageTool().run(args, _ctx("alice", mailbox))
+    team_tools.SendMessageTool().apply(SimpleNamespace(), args, _ctx("alice"))
 
-    assert mailbox.calls["send"]["sender"] == "alice"
-    assert mailbox.calls["send"]["recipient"] == "bob"
+    assert team_service.calls["send"]["sender"] == "alice"
+    assert team_service.calls["send"]["recipient"] == "bob"
 
 
-async def test_task_create_ignores_forged_owner(monkeypatch) -> None:
+def test_task_create_ignores_forged_owner(monkeypatch) -> None:
     captured = {}
 
     class FakeTaskService:
@@ -83,12 +106,12 @@ async def test_task_create_ignores_forged_owner(monkeypatch) -> None:
     monkeypatch.setattr(task_tools, "_task_data", lambda task: {})
 
     args = task_tools.TaskCreateInput(subject="任务", owner="mallory")
-    await task_tools.TaskCreateTool().run(args, _ctx("alice"))
+    task_tools.TaskCreateTool().apply(SimpleNamespace(), args, _ctx("alice"))
 
     assert captured["owner"] == "alice"
 
 
-async def test_task_update_ignores_forged_owner(monkeypatch) -> None:
+def test_task_update_ignores_forged_owner(monkeypatch) -> None:
     captured = {}
 
     class FakeTaskService:
@@ -103,7 +126,7 @@ async def test_task_update_ignores_forged_owner(monkeypatch) -> None:
     monkeypatch.setattr(task_tools, "_task_data", lambda task: {})
 
     args = task_tools.TaskUpdateInput(id=1, owner="mallory")
-    await task_tools.TaskUpdateTool().run(args, _ctx("alice"))
+    task_tools.TaskUpdateTool().apply(SimpleNamespace(), args, _ctx("alice"))
 
     assert captured["owner"] == "alice"
 
@@ -128,10 +151,16 @@ async def test_tool_executor_injects_actor_identity(monkeypatch) -> None:
             return FakeTool()
 
     monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
-    _stub_call_records(monkeypatch)
-    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
-    await service.run(1, "fake", {}, actor=ORCHESTRATOR_ACTOR)
-    await service.run(1, "fake", {}, actor=teammate_actor("alice", run_id="run-1"))
+    service = ToolExecutor(FakeRegistry(), builtin_tool_set())
+    await service.run(1, "fake", {}, ledger=_RecordingLedger(), read=None, actor=ORCHESTRATOR_ACTOR)
+    await service.run(
+        1,
+        "fake",
+        {},
+        ledger=_RecordingLedger(),
+        read=None,
+        actor=teammate_actor("alice", run_id="run-1"),
+    )
 
     assert captured == ["lead", "alice"]
 
@@ -147,12 +176,13 @@ async def test_tool_executor_rejects_user_agent_control_plane_call(monkeypatch) 
         names = frozenset({"TeamCreate"})
 
     monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
-    _stub_call_records(monkeypatch, denied)
-    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
+    service = ToolExecutor(FakeRegistry(), builtin_tool_set())
     output = await service.run(
         1,
         "TeamCreate",
         {},
+        ledger=_RecordingLedger(denied),
+        read=None,
         actor=ORCHESTRATOR_ACTOR,
         profile="user_agent",
         principal_name="agent:7",
@@ -193,12 +223,13 @@ async def test_user_agent_skill_tools_require_bound_skill(
             return FakeTool()
 
     monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
-    _stub_call_records(monkeypatch)
-    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
+    service = ToolExecutor(FakeRegistry(), builtin_tool_set())
     output = await service.run(
         1,
         "SkillRun",
         {"skill_name": skill_name, "relative_path": "scripts/check.py"},
+        ledger=_RecordingLedger(),
+        read=None,
         actor=ORCHESTRATOR_ACTOR,
         profile="user_agent",
         principal_name="agent:7",
@@ -233,12 +264,13 @@ async def test_non_lead_skill_tools_require_explicit_allowlist(monkeypatch, prof
             return FakeTool()
 
     monkeypatch.setattr(tool_actions_module, "get_hook_registry", lambda: FakeHooks())
-    _stub_call_records(monkeypatch)
-    service = ToolExecutor(RunSyncSession(), FakeRegistry(), builtin_tool_set())
+    service = ToolExecutor(FakeRegistry(), builtin_tool_set())
     output = await service.run(
         1,
         "SkillRun",
         {"skill_name": "workspace-secret", "relative_path": "scripts/check.py"},
+        ledger=_RecordingLedger(),
+        read=None,
         actor=ORCHESTRATOR_ACTOR,
         profile=profile,
         principal_name="worker",

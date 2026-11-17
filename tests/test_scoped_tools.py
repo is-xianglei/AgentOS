@@ -43,7 +43,7 @@ from runtime.subagent import SubAgentRunner
 from runtime.turn_config import configure_turn
 from tests.fixtures.harness_factory import (
     EmptyLeadInbox,
-    NullTeamMailbox,
+    NullLeadWaker,
     make_agent_runtime,
     make_subagent_runner,
 )
@@ -293,7 +293,7 @@ def _main_runtime(
     harness = replace(
         default_harness(),
         scoped_tools=sources,
-        team_mailbox=lambda harness: NullTeamMailbox(),
+        lead_waker=lambda harness: NullLeadWaker(),
         lead_inbox=EmptyLeadInbox,
     )
     runtime = make_agent_runtime(
@@ -490,7 +490,7 @@ async def _configure(session: Any, resolved: ResolvedScope | None, monkeypatch: 
         models=SimpleNamespace(),  # type: ignore[arg-type]
         tools=_PLATFORM,
         subagents=None,
-        team=None,
+        unit_of_work=None,
         injected=_ScriptedLLM(),  # type: ignore[arg-type]
         resolved=resolved,
     )

@@ -36,7 +36,7 @@ from harness.domain.mcp import (
 from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput, ToolScope
 from hooks import HookContext, HookEvent, HookRegistry
-from tests.fixtures.harness_factory import EmptyLeadInbox, NullTeamMailbox, make_agent_runtime
+from tests.fixtures.harness_factory import EmptyLeadInbox, NullLeadWaker, make_agent_runtime
 from tests.fixtures.mcp_fake import FakeMcpServer, StaticServers, make_config, mcp_harness
 from tests.test_scoped_tools import (
     _SESSION_ID,
@@ -166,7 +166,7 @@ def _runtime(
     harness = replace(
         default_harness(),
         scoped_tools=sources,
-        team_mailbox=lambda harness: NullTeamMailbox(),
+        lead_waker=lambda harness: NullLeadWaker(),
         lead_inbox=EmptyLeadInbox,
     )
     runtime = make_agent_runtime(

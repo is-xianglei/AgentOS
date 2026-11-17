@@ -136,14 +136,14 @@ def _install(monkeypatch: pytest.MonkeyPatch, gateway: _EchoGateway) -> None:
         injected: Any,
         tools: Any,
         subagents: Any,
-        team: Any,
+        unit_of_work: Any,
         **_: Any,
     ) -> TurnConfiguration:
         configuration = TurnConfiguration.for_lead(
             db,
             tools=tools,
             subagents=subagents,
-            team=team,
+            unit_of_work=unit_of_work,
             model=ResolvedModel.from_client(injected),
         )
         return replace(configuration, gateway=gateway)
@@ -230,7 +230,7 @@ async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.Monkey
     assert db.ops == ["flush", "commit"]
     # 每轮开始前排空 lead 收件箱；回合完成提交后唤醒 lead，处理最后一轮之后到达的队友消息。
     assert runtime.lead_inbox.drained == [_SESSION_ID, _SESSION_ID]  # type: ignore[attr-defined]
-    assert runtime.team.woken == [_SESSION_ID]  # type: ignore[attr-defined]
+    assert runtime.lead_waker.woken == [_SESSION_ID]  # type: ignore[attr-defined]
 
 
 async def test_second_turn_compacts_history_into_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:

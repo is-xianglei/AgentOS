@@ -623,7 +623,7 @@ def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
     runtime.bus = NullStreamBus()
     # 交互取消用不到审核、Plan、权限与回合模型，这里只给出流程组装需要的占位。
     runtime.configuration = TurnConfiguration.for_lead(
-        db, tools=builtin_tool_set(), subagents=None, team=None
+        db, tools=builtin_tool_set(), subagents=None, unit_of_work=None
     )
     runtime.reviewer = None
     runtime.plan_records = None

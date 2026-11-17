@@ -1,11 +1,12 @@
-"""Team 邮箱机制的真实 PostgreSQL 集成测试（团队服务的并发契约）。
+"""Team 邮箱机制的真实 PostgreSQL 集成测试（团队服务的并发契约，docs/short-transaction-design.md §8.3、§10）。
 
-- 投递唤醒空闲成员，认领为每个待认领成员建一次执行中的激活，执行中的成员不会被重复认领；
-- 周期收尾：有未读则继续，没有则原子转空闲并给 lead 发空闲通知；租约不属于自己时什么都不写；
-- 投递与转空闲持同一把成员行锁，转空闲之后到达的消息会把成员改回 working，不会错过唤醒；
-- 收件的已读标记随事务提交，回滚则重回未读（至少一次）；
+- 派生与投递在成员没有活跃激活时建待认领的激活并交回唤醒提示，调度器认领后执行中的激活不会被重复认领；
+- 周期收尾：有未读则继续，没有则原子转空闲并给 lead 发空闲通知；带激活围栏的写在租约不属于自己时什么都不写；
+- 投递与转空闲持同一把成员行锁，转空闲之后到达的消息会建新的待认领激活，不会错过唤醒；
+- 认领即入史：收件的已读标记与历史行同一次提交，提交之后不再回到未读；
 - 自主周期用尽后只被 lead 唤醒；关停握手持久化，已关停成员拒收消息，重新派生可复活；
-- 激活租约：持有者收尾记 interrupted，过期租约可被回收；会话的自动回合准入条件与计数。
+- 激活租约：持有者收尾时没走到终态的只交还租约，过期的激活由调度器认领原地续跑，尝试到上限转 failed；
+  会话的自动回合准入条件与计数。
 
 语义类用例包在外层事务里结束回滚；并发用例需要两个真实连接，数据提交后在结束时物理删除。
 """
@@ -23,13 +24,19 @@ from sqlalchemy.pool import NullPool
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
 from core.errors import AgentException, LeaseLostError
+from core.wake import LeadWake, WakeHint
+from harness.app.uow_port import RunFence
+from harness.bootstrap import sql_unit_of_work
 from memory.recall.repository import MemoryRecallRepository
+from runtime.scripts.activation import end_activation_cycle
 from session.models import SessionRecord, SessionTurnRecord
 from session.actions import DatabaseSessionStore
 from team.models import TeamActivationRecord, TeamMemberRecord, TeamRequestRecord
 from team.repository import TeamRepository
 from team.service import TEAMMATE_MAX_AUTONOMOUS_CYCLES, CycleOutcome, TeamService
+from tests.fixtures.harness_factory import RecordingHints
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.team_pg import scope_activation_claims
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -74,7 +81,7 @@ async def _seed(db: AsyncSession, *, status: str = "idle") -> int:
 
 
 @pytest.fixture
-async def pg():
+async def pg(monkeypatch: pytest.MonkeyPatch):
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
     try:
         conn = await engine.connect()
@@ -86,6 +93,8 @@ async def pg():
     async with shared.session() as db:
         session_id = await _seed(db)
         await db.commit()
+    # 共享开发库上只认领本测试会话的激活（见 tests/fixtures/team_pg.py）。
+    scope_activation_claims(monkeypatch, lambda: {session_id})
     try:
         yield shared, session_id
     finally:
@@ -124,21 +133,11 @@ async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberReco
         return member
 
 
-async def _claim(shared: _Shared, session_id: int, owner: str = "owner-a"):
-    owners = iter([owner, f"{owner}-2", f"{owner}-3"])
-    return await _team(
-        shared, lambda team: team.claim_members(session_id, lambda: next(owners), _LEASE)
-    )
-
-
-async def _set_idle(shared: _Shared, session_id: int, name: str) -> None:
-    async with shared.session() as db:
-        await db.execute(
-            update(TeamMemberRecord)
-            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == name)
-            .values(status="idle")
-        )
-        await db.commit()
+async def _claim(shared: _Shared, session_id: int, owner: str = "owner-a", max_attempts: int = 3):
+    """调度器认领：本测试会话的待执行激活（库里可能有别的会话的，按会话过滤）。"""
+    owners = (owner, f"{owner}-2", f"{owner}-3")
+    claimed = await _team(shared, lambda team: team.claim_activations(owners, _LEASE, max_attempts))
+    return [claim for claim in claimed.claims if claim.session_id == session_id]
 
 
 async def _send(
@@ -166,19 +165,22 @@ async def _send(
     )
 
 
-async def _finish(shared: _Shared, session_id: int, name: str, activation_id, owner: str, **kw):
-    return await _team(
+async def _finish(shared: _Shared, claim, *, report: str = "做完了", last_cycle: bool = False):
+    end = await _team(
         shared,
-        lambda team: team.finish_cycle(
-            session_id,
-            name,
-            activation_id,
-            owner,
-            history="[]",
-            heard_from_lead=kw.get("heard_from_lead", False),
-            report=kw.get("report", "做完了"),
+        lambda team: team.end_cycle(
+            claim.member_id, claim.activation_id, report=report, last_cycle=last_cycle
         ),
     )
+    return end.outcome
+
+
+async def _round(shared: _Shared, claim) -> list[tuple[str, object]]:
+    """轮次边界：认领收件与任务入史，返回写进历史的行。"""
+    start = await _team(
+        shared, lambda team: team.begin_round(claim.member_id, claim.activation_id, identity="身份")
+    )
+    return list(start.rows)
 
 
 async def _lead_inbox(shared: _Shared, session_id: int) -> list[tuple[str, str, str]]:
@@ -199,18 +201,25 @@ async def _activation(shared: _Shared, activation_id) -> TeamActivationRecord:
 async def test_spawn_then_claim_once_and_running_member_is_not_reclaimed(pg) -> None:
     shared, session_id = pg
     await _spawn(shared, session_id, "writer")
+    queued = (await _member(shared, session_id, "writer")).activation_id
 
     claims = await _claim(shared, session_id)
     again = await _claim(shared, session_id, owner="owner-b")
 
-    assert [(c.member_name, c.agent_type, c.owner) for c in claims] == [
-        ("writer", "general-purpose", "owner-a")
+    assert [(c.member_name, c.agent_type, c.owner, c.attempt) for c in claims] == [
+        ("writer", "general-purpose", "owner-a", 1)
     ]
+    assert claims[0].activation_id == queued
     assert again == []
     member = await _member(shared, session_id, "writer")
     assert (member.status, member.activation_id) == ("working", claims[0].activation_id)
     activation = await _activation(shared, claims[0].activation_id)
-    assert (activation.status, activation.lease_owner) == ("running", "owner-a")
+    assert (activation.status, activation.phase, activation.lease_owner, activation.attempt) == (
+        "running",
+        "preparing",
+        "owner-a",
+        1,
+    )
 
 
 async def test_spawning_a_working_member_again_is_rejected(pg) -> None:
@@ -223,13 +232,16 @@ async def test_spawning_a_working_member_again_is_rejected(pg) -> None:
 async def test_message_wakes_idle_member_and_claim_starts_new_activation(pg) -> None:
     shared, session_id = pg
     await _spawn(shared, session_id, "writer")
-    await _set_idle(shared, session_id, "writer")
+    (first,) = await _claim(shared, session_id)
+    assert await _finish(shared, first) is CycleOutcome.IDLE
 
     delivery = await _send(shared, session_id, "lead", "writer", "再写一段")
     claims = await _claim(shared, session_id)
 
-    assert (delivery.wake_members, delivery.wake_lead) == (True, False)
-    assert [c.member_name for c in claims] == ["writer"]
+    (wake,) = delivery.wake
+    assert isinstance(wake, WakeHint) and wake.kind == "activation"
+    assert [(c.member_name, c.activation_id) for c in claims] == [("writer", wake.run_id)]
+    assert wake.run_id != first.activation_id
     assert (await _member(shared, session_id, "writer")).status == "working"
 
 
@@ -274,46 +286,106 @@ async def test_finish_cycle_continues_while_unread_then_goes_idle_and_notifies_l
     (claim,) = await _claim(shared, session_id)
     await _send(shared, session_id, "lead", "writer", "补充一点")
 
-    first = await _finish(shared, session_id, "writer", claim.activation_id, claim.owner)
-    await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
-    second = await _finish(
-        shared, session_id, "writer", claim.activation_id, claim.owner, report="写好了"
-    )
+    first = await _finish(shared, claim)
+    phase_after_continue = (await _activation(shared, claim.activation_id)).phase
+    await _round(shared, claim)
+    second = await _finish(shared, claim, report="写好了")
 
     assert (first, second) == (CycleOutcome.CONTINUE, CycleOutcome.IDLE)
+    # 继续时阶段回到周期边界：在下一个轮次边界之前续跑，从新周期开始。
+    assert phase_after_continue == "preparing"
     member = await _member(shared, session_id, "writer")
-    assert (member.status, member.history) == ("idle", "[]")
-    assert (await _activation(shared, claim.activation_id)).status == "completed"
+    assert member.status == "idle"
+    activation = await _activation(shared, claim.activation_id)
+    assert (activation.status, activation.end_reason) == ("completed", "completed")
     assert await _lead_inbox(shared, session_id) == [("writer", "idle_notification", "写好了")]
 
 
-async def test_finish_cycle_with_lost_lease_writes_nothing(pg) -> None:
+async def test_last_cycle_with_unread_hands_over_to_deterministic_successor(pg) -> None:
+    """本激活周期数用尽时还有未读：激活结束、建确定性 ID 的后继激活，成员保持 working。"""
     shared, session_id = pg
     await _spawn(shared, session_id, "writer")
     (claim,) = await _claim(shared, session_id)
+    await _send(shared, session_id, "lead", "writer", "还有一件事")
 
-    with pytest.raises(LeaseLostError):
-        await _finish(shared, session_id, "writer", claim.activation_id, "someone-else")
+    end = await _team(
+        shared,
+        lambda team: team.end_cycle(
+            claim.member_id, claim.activation_id, report="先做到这", last_cycle=True
+        ),
+    )
+    (successor,) = await _claim(shared, session_id, owner="owner-b")
 
-    member = await _member(shared, session_id, "writer")
-    assert (member.status, member.history) == ("working", None)
+    assert end.outcome is CycleOutcome.HANDOVER
+    assert end.wake == (WakeHint("activation", successor.activation_id),)
+    assert (await _activation(shared, claim.activation_id)).status == "completed"
+    assert (await _member(shared, session_id, "writer")).status == "working"
     assert await _lead_inbox(shared, session_id) == []
 
 
-async def test_claimed_mail_returns_to_unread_after_rollback(pg) -> None:
+async def test_fenced_cycle_end_with_lost_lease_writes_nothing(pg) -> None:
+    """带激活围栏的周期收尾：租约不属于本执行时网关在脚本之前就拒绝，成员与 lead 收件箱都不变。"""
     shared, session_id = pg
     await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
+    uow = sql_unit_of_work(shared.session, bus=_NullRunBus(), hints=RecordingHints())
+
+    with pytest.raises(LeaseLostError):
+        await uow.write(
+            RunFence("activation", claim.activation_id, "someone-else", lock="terminal"),
+            end_activation_cycle,
+            claim.member_id,
+            claim.activation_id,
+            "做完了",
+            False,
+        )
+
+    member = await _member(shared, session_id, "writer")
+    assert member.status == "working"
+    assert await _lead_inbox(shared, session_id) == []
+
+
+class _NullRunBus:
+    async def emit(self, event) -> None:
+        return None
+
+    def mark_lease_lost(self) -> None:
+        return None
+
+
+async def test_claimed_mail_enters_history_with_the_claim_and_is_not_redelivered(pg) -> None:
+    """认领即入史：已读与历史行同一次提交；没提交的认领一起回滚，提交之后激活失败也不重投递。"""
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
     await _send(shared, session_id, "lead", "writer", "第一条")
 
     rolled_back = await _team(
-        shared, lambda team: team.claim_inbox(session_id, "writer"), commit=False
+        shared,
+        lambda team: team.begin_round(claim.member_id, claim.activation_id, identity="身份"),
+        commit=False,
+    )
+    history_after_rollback = await _history(shared, claim.member_id)
+    rows = await _round(shared, claim)
+    await _team(
+        shared, lambda team: team.fail_activation(claim.member_id, claim.activation_id, "模型故障")
     )
     redelivered = await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
-    drained = await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
 
-    assert [m.content for m in rolled_back] == ["第一条"]
-    assert [m.content for m in redelivered] == ["第一条"]
-    assert drained == []
+    assert [content for _, content in rolled_back.rows][-1] == "[消息来自 lead] 第一条"
+    assert history_after_rollback == []
+    assert rows == [
+        ("user", "身份"),
+        ("user", "writer 的初始任务"),
+        ("user", "[消息来自 lead] 第一条"),
+    ]
+    assert await _history(shared, claim.member_id) == rows
+    assert redelivered == []
+
+
+async def _history(shared: _Shared, member_id: int) -> list[tuple[str, object]]:
+    async with shared.session() as db:
+        return await RunSyncProxy(db, TeamRepository).list_member_message_bodies(member_id)
 
 
 async def test_exhausted_autonomy_is_woken_only_by_lead(pg) -> None:
@@ -350,7 +422,7 @@ async def test_cycle_reaching_autonomy_limit_goes_idle_with_notice(pg) -> None:
     await _spawn(shared, session_id, "a")
     await _send(shared, session_id, "a", "b", "还有一个问题")
 
-    outcome = await _finish(shared, session_id, "b", claim.activation_id, claim.owner)
+    outcome = await _finish(shared, claim)
 
     assert outcome is CycleOutcome.IDLE
     ((sender, kind, content),) = await _lead_inbox(shared, session_id)
@@ -384,7 +456,7 @@ async def test_shutdown_handshake_is_persisted_and_blocks_further_messages(pg) -
     )
 
     assert request_id is not None
-    assert response.wake_lead is True
+    assert response.wake == (LeadWake(session_id),)
     async with shared.session() as db:
         record = await db.get(TeamRequestRecord, request_id)
         assert (record.status, record.response) == ("approved", "已收尾")
@@ -443,10 +515,40 @@ async def test_rejected_shutdown_keeps_member_and_respawn_revives_shutdown_membe
 # ---------- 激活租约与回收 ----------
 
 
-async def test_holder_finish_marks_running_activation_interrupted(pg) -> None:
+async def test_holder_finish_hands_back_lease_of_unfinished_activation(pg) -> None:
+    """持有者收尾时激活没走到终态（进程关闭、被取消）：只交还租约、不写 run_end，调度器随即原地续跑。"""
     shared, session_id = pg
     await _spawn(shared, session_id, "writer")
     (claim,) = await _claim(shared, session_id)
+    await _round(shared, claim)
+
+    termination = await _team(
+        shared,
+        lambda team: team.finish_activation_execution(claim.activation_id, claim.owner),
+    )
+    (resumed,) = await _claim(shared, session_id, owner="owner-b")
+
+    assert (termination.status, termination.offset) == ("running", None)
+    assert (resumed.activation_id, resumed.owner, resumed.attempt) == (
+        claim.activation_id,
+        "owner-b",
+        2,
+    )
+    activation = await _activation(shared, claim.activation_id)
+    # 续跑保留最后提交的阶段，执行体据此接着已落库的历史跑。
+    assert (activation.status, activation.phase, activation.lease_owner) == (
+        "running",
+        "model",
+        "owner-b",
+    )
+
+
+async def test_finished_activation_reserves_run_end_offset(pg) -> None:
+    """走到终态的激活：持有者收尾为 run_end 分配 offset，清除租约后不再被认领。"""
+    shared, session_id = pg
+    await _spawn(shared, session_id, "writer")
+    (claim,) = await _claim(shared, session_id)
+    await _finish(shared, claim)
 
     termination = await _team(
         shared,
@@ -455,48 +557,45 @@ async def test_holder_finish_marks_running_activation_interrupted(pg) -> None:
     await _team(
         shared, lambda team: team.release_activation_lease(claim.activation_id, claim.owner)
     )
-    reclaimed = await _claim(shared, session_id, owner="owner-b")
 
-    assert (termination.status, termination.offset) == ("interrupted", 1)
-    # 被中断的成员保持 working，下一次认领接着干。
-    assert [c.owner for c in reclaimed] == ["owner-b"]
+    assert (termination.status, termination.offset) == ("completed", 1)
+    assert (await _activation(shared, claim.activation_id)).lease_owner is None
+    assert await _claim(shared, session_id, owner="owner-b") == []
 
 
-async def test_expired_activation_is_reaped_and_member_reclaimed(pg) -> None:
+async def test_expired_activation_is_resumed_in_place_until_attempts_run_out(pg) -> None:
+    """租约过期的激活由调度器原地续跑（同一激活、尝试次数加一）；尝试到上限转 failed（crash_loop）。"""
     shared, session_id = pg
     await _spawn(shared, session_id, "writer")
-    (claim,) = await _claim(shared, session_id)
+    (claim,) = await _claim(shared, session_id, max_attempts=2)
+
+    await _expire(shared, claim.activation_id)
+    (resumed,) = await _claim(shared, session_id, owner="owner-b", max_attempts=2)
+    await _expire(shared, claim.activation_id)
+    exhausted = await _claim(shared, session_id, owner="owner-c", max_attempts=2)
+
+    assert (resumed.activation_id, resumed.attempt) == (claim.activation_id, 2)
+    assert exhausted == []
+    activation = await _activation(shared, claim.activation_id)
+    assert (activation.status, activation.end_reason, activation.attempt) == (
+        "failed",
+        "crash_loop",
+        2,
+    )
+    assert (await _member(shared, session_id, "writer")).status == "idle"
+    assert await _lead_inbox(shared, session_id) == [
+        ("writer", "idle_notification", "[运行失败] 多次执行中断，已停止重试")
+    ]
+
+
+async def _expire(shared: _Shared, activation_id) -> None:
     async with shared.session() as db:
         await db.execute(
             update(TeamActivationRecord)
-            .where(TeamActivationRecord.id == claim.activation_id)
+            .where(TeamActivationRecord.id == activation_id)
             .values(lease_expires_at=func.clock_timestamp() - timedelta(seconds=5))
         )
         await db.commit()
-
-    reapable = await _team(
-        shared,
-        lambda team: team.list_reapable_activation_ids(include_unleased_running=False),
-        commit=False,
-    )
-    termination = await _team(
-        shared,
-        lambda team: team.reap_activation(claim.activation_id, include_unleased_running=False),
-    )
-    reclaimed = await _claim(shared, session_id, owner="owner-b")
-
-    assert claim.activation_id in reapable
-    assert termination is not None and termination.status == "interrupted"
-    assert (await _activation(shared, claim.activation_id)).lease_owner is None
-    assert [c.member_name for c in reclaimed] == ["writer"]
-    # 已被续约或认领的激活不再回收。
-    again = await _team(
-        shared,
-        lambda team: team.reap_activation(
-            reclaimed[0].activation_id, include_unleased_running=False
-        ),
-    )
-    assert again is None
 
 
 async def test_failed_activation_turns_member_idle_and_notifies_lead(pg) -> None:
@@ -506,13 +605,15 @@ async def test_failed_activation_turns_member_idle_and_notifies_lead(pg) -> None
 
     await _team(
         shared,
-        lambda team: team.fail_activation(
-            session_id, "writer", claim.activation_id, claim.owner, "模型服务不可用"
-        ),
+        lambda team: team.fail_activation(claim.member_id, claim.activation_id, "模型服务不可用"),
     )
 
     activation = await _activation(shared, claim.activation_id)
-    assert (activation.status, activation.error_message) == ("failed", "模型服务不可用")
+    assert (activation.status, activation.end_reason, activation.error_message) == (
+        "failed",
+        "failed",
+        "模型服务不可用",
+    )
     assert (await _member(shared, session_id, "writer")).status == "idle"
     assert await _lead_inbox(shared, session_id) == [
         ("writer", "idle_notification", "[运行失败] 模型服务不可用")
@@ -607,7 +708,7 @@ async def test_team_turn_admission_skips_turbo_sessions(pg) -> None:
 
 
 @pytest.fixture
-async def committed():
+async def committed(monkeypatch: pytest.MonkeyPatch):
     """两个真实连接并发；数据真实提交，结束时删除会话（级联删团队数据）与用户、工作区。"""
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
     try:
@@ -615,6 +716,7 @@ async def committed():
             session_id = await _seed(db)
             owner = await _owner(db, session_id)
             await db.commit()
+        scope_activation_claims(monkeypatch, lambda: {session_id})
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过
         await engine.dispose()
         pytest.skip(f"PostgreSQL 不可达(AGENTOS_DATABASE_URL): {type(exc).__name__}")
@@ -641,8 +743,9 @@ async def _prepare_running_member(engine, session_id: int):
             creator_type="agent",
             creator_id="lead",
         )
-        (claim,) = await team.claim_members(session_id, lambda: "owner-a", _LEASE)
+        claimed = await team.claim_activations(("owner-a",), _LEASE, 3)
         await db.commit()
+    (claim,) = [claim for claim in claimed.claims if claim.session_id == session_id]
     return claim
 
 
@@ -664,14 +767,8 @@ async def test_delivery_after_idle_transition_wakes_member_again(committed) -> N
     claim = await _prepare_running_member(engine, session_id)
 
     async with AsyncSession(engine, expire_on_commit=False) as idle_db:
-        outcome = await RunSyncProxy(idle_db, TeamService).finish_cycle(
-            session_id,
-            "writer",
-            claim.activation_id,
-            claim.owner,
-            history="[]",
-            heard_from_lead=True,
-            report="完成",
+        end = await RunSyncProxy(idle_db, TeamService).end_cycle(
+            claim.member_id, claim.activation_id, report="完成", last_cycle=False
         )
         started = asyncio.Event()
         sender = asyncio.create_task(_deliver(engine, session_id, started))
@@ -684,13 +781,15 @@ async def test_delivery_after_idle_transition_wakes_member_again(committed) -> N
 
     async with AsyncSession(engine, expire_on_commit=False) as db:
         member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, "writer")
-        reclaimed = await RunSyncProxy(db, TeamService).claim_members(
-            session_id, lambda: "owner-b", _LEASE
-        )
+        claimed = await RunSyncProxy(db, TeamService).claim_activations(("owner-b",), _LEASE, 3)
         await db.commit()
-    assert (outcome, blocked) == (CycleOutcome.IDLE, True)
+    reclaimed = [c for c in claimed.claims if c.session_id == session_id]
+    assert (end.outcome, blocked) == (CycleOutcome.IDLE, True)
     assert member is not None and member.status == "working"
-    assert [c.owner for c in reclaimed] == ["owner-b"]
+    # 投递在转空闲提交之后看到激活已结束，自己建了待认领的激活。
+    assert [(c.owner, c.activation_id != claim.activation_id) for c in reclaimed] == [
+        ("owner-b", True)
+    ]
 
 
 async def test_delivery_before_idle_transition_keeps_member_working(committed) -> None:
@@ -704,17 +803,11 @@ async def test_delivery_before_idle_transition_keeps_member_working(committed) -
 
         async def finish() -> CycleOutcome:
             async with AsyncSession(engine, expire_on_commit=False) as db:
-                result = await RunSyncProxy(db, TeamService).finish_cycle(
-                    session_id,
-                    "writer",
-                    claim.activation_id,
-                    claim.owner,
-                    history="[]",
-                    heard_from_lead=False,
-                    report="完成",
+                result = await RunSyncProxy(db, TeamService).end_cycle(
+                    claim.member_id, claim.activation_id, report="完成", last_cycle=False
                 )
                 await db.commit()
-                return result
+                return result.outcome
 
         finisher = asyncio.create_task(finish())
         await asyncio.sleep(0.3)

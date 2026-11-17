@@ -98,7 +98,7 @@ class WritePlanTool(PydanticTool):
 
     async def run(self, args: BaseModel, ctx: ToolContext) -> str:
         parsed = WritePlanInput.model_validate(args)
-        plan = await ctx.db.run_sync(
+        plan = await ctx.require_db().run_sync(
             lambda sync_db: PlanService(sync_db).write(ctx.session_id, parsed.plan)
         )
         return f"计划已保存，版本={plan.version}，字符数={len(plan.content)}。"

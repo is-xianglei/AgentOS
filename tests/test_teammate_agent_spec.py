@@ -13,7 +13,6 @@ from agent.service import AgentMcpBinding, AgentRuntimeConfig
 from core.errors import AgentException
 from harness.app.subagent_catalog import TEAMMATE_COLLAB_TOOLS, build_teammate_spec
 from harness.domain.roles.subagent import AgentType
-from harness.domain.roles.teammate import Teammate, is_identity_block
 from runtime import agent as agent_module
 from runtime import turn_config as turn_config_module
 from runtime.turn_config import TEAM_SESSION_HIDDEN_TOOLS
@@ -185,30 +184,3 @@ async def test_teammate_launch_fails_when_member_agent_unavailable(
     with pytest.raises(AgentException, match="团队成员缺少子代理类型"):
         await runtime.teammate_launch(_SESSION_ID, None)
 
-
-# ---------- 预建成员的首个工作周期 ----------
-
-
-def test_member_without_task_starts_with_identity_then_inbox() -> None:
-    runner = make_subagent_runner(RunSyncSession())
-    member = SimpleNamespace(history=None, prompt=None)
-    teammate = Teammate(
-        spec=build_teammate_spec(_AGENT), session_id=_SESSION_ID, name="writer", role="写手"
-    )
-
-    messages = runner._load_history(member)
-    runner._ensure_identity(messages, teammate)
-    messages.append({"role": "user", "content": "[消息来自 lead] 写周报"})
-
-    assert len(messages) == 2
-    assert is_identity_block(messages[0]["content"])
-    assert messages[1]["content"] == "[消息来自 lead] 写周报"
-
-
-def test_member_with_task_keeps_prompt_as_first_message() -> None:
-    runner = make_subagent_runner(RunSyncSession())
-
-    assert runner._load_history(SimpleNamespace(history="", prompt="初始任务")) == [
-        {"role": "user", "content": "初始任务"}
-    ]
-    assert runner._load_history(SimpleNamespace(history=None, prompt="  ")) == []

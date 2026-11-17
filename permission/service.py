@@ -196,3 +196,25 @@ class PermissionService:
         if behavior in ("allow", "ask", "deny"):
             return behavior  # type: ignore[return-value]
         return self.default_behavior(tool_name, agent_type, policy=policy)
+
+
+# ---------- 读脚本：不持有长事务的执行（队友）经工作单元判定权限（docs/short-transaction-design.md §18 第 5 步） ----------
+
+
+def evaluate_permission(
+    db: Session,
+    session_id: int,
+    tool_name: str,
+    tool_input: dict[str, Any] | None,
+    agent_type: str | None,
+    workspace_id: int | None,
+    policy: ToolPolicy,
+) -> Behavior:
+    return PermissionService(db).evaluate(
+        session_id,
+        tool_name,
+        tool_input,
+        agent_type=agent_type,
+        workspace_id=workspace_id,
+        policy=policy,
+    )

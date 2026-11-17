@@ -6,11 +6,13 @@
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from harness.app.tool_set import ToolSet, platform_tools
-from harness.domain.tool import ToolOutput, ToolProfile
+from harness.app.uow_port import Outcome
+from harness.domain.tool import ToolContext, ToolOutput, ToolProfile, TransactionalTool
 from tools.models import ToolCallRecord, ToolRecord
 from tools.repository import ToolCatalogRepository, ToolRepository
 
@@ -315,6 +317,19 @@ class ToolService:
             self.tool_repo.succeed(record, output.text)
         self.db.flush()
 
+    def finish_call_by_id(self, call_id: int, output: ToolOutput) -> None:
+        """按记录 ID 收尾（调用方跨工作单元只持有 ID）；记录不存在时抛中文异常。"""
+        record = self.tool_repo.get(call_id)
+        if record is None:
+            raise AgentException.message("工具调用记录不存在", {"tool_call_id": call_id})
+        self.finish_call(record, output)
+
+    def fail_call_by_id(self, call_id: int, message: str) -> None:
+        record = self.tool_repo.get(call_id)
+        if record is None:
+            raise AgentException.message("工具调用记录不存在", {"tool_call_id": call_id})
+        self.fail_call(record, message)
+
     def mark_call_awaiting(self, record: ToolCallRecord) -> ToolCallRecord:
         """把调用记录置为等待人工交互。"""
         return self.tool_repo.mark_awaiting_interaction(record)
@@ -322,3 +337,16 @@ class ToolService:
     def reject_awaiting_call(self, record: ToolCallRecord, message: str) -> ToolCallRecord:
         """把等待人工交互的调用记录标记为拒绝并写入原因。"""
         return self.tool_repo.reject_awaiting(record, message)
+
+
+# ---------- 写脚本：事务型工具在调用方给的工作单元里执行（docs/short-transaction-design.md §7.3） ----------
+
+
+def apply_tool(
+    db: Session,
+    tool: TransactionalTool,
+    args: BaseModel,
+    ctx: ToolContext,
+) -> Outcome[ToolOutput]:
+    """执行事务型工具的业务写入，工具交回的事件与唤醒提示随 Outcome 在提交之后发出。"""
+    return tool.apply(db, args, ctx)

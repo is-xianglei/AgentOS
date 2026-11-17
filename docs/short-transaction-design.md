@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4 步已实现，其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
+| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4、5 步已实现，其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
 | 起因 | docs/team-wake-lead-deadlock.md 的死锁：78022b9 治标（唤醒不等锁、后台唤醒、会话行 NO KEY UPDATE），本文治本 |
 | 范围 | 全仓数据库访问方式；lead 回合、队友激活、一次性子代理、Workflow 的持久化执行；工具效果账本；输入队列与调度；审批挂起与恢复；压缩、记忆、MCP OAuth；HTTP 请求路径；数据库兜底 |
 | 参照 | HugAgentOS c0e4bc5f（§15）；调研报告 /tmp/agentos_hug/run-transactions.md、collab-locks.md |
@@ -505,7 +505,8 @@ HugAgentOS 有只追加的 chat_run_operations（`(run_id, operation_seq)` 唯�
 
 | 工具 | 类别 | replay | 理由 |
 | --- | --- | --- | --- |
-| TaskCreate、TaskGet、TaskUpdate、TaskList、WritePlan、TeamList、ListMessages、Skill、SkillResource、TeamCreate、TeamSpawn、SendMessage | 事务型 | safe（由类别决定，不可声明别的） | 业务写入与结果同一次提交：有结果 ⇔ 已生效 |
+| TaskCreate、TaskGet、TaskUpdate、TaskList、WritePlan、TeamList、ListMessages、TeamCreate、TeamSpawn、SendMessage | 事务型 | safe（由类别决定，不可声明别的） | 业务写入与结果同一次提交：有结果 ⇔ 已生效。WritePlan 第 5 步仍是 I/O 型、留在 lead 事务里（见 §7.3 过渡期） |
+| Skill、SkillResource | I/O 型，只读，经 `ctx.read` | safe | 只读。不能做成事务型：正文要按 YAML 解析剥离 frontmatter、附属文件要按路径推断 MIME，两者都属动作层（R1 禁 yaml、R2 禁 mimetypes，§3.1 批次 E）；读脚本取原文，解析在脚本外（第 5 步） |
 | Read、Glob、Grep、echo、Weather | I/O 型 | safe | 只读 |
 | Write | I/O 型 | safe | 整文件覆盖，幂等 |
 | Edit | I/O 型 | reconcile | 读文件：old_string 已不在且 new_string 已在 → 已生效；old_string 在且 new_string 不在 → 未生效，重新执行；删除（new_string 为空）只看 old_string；其余（new_string 包含 old_string 的追加、两者都不在、读不到文件）判断不了 → needs_attention。原稿只写了「已生效」一条，追加式编辑在已生效后两者都在，按「未生效」重放会写两遍 |
@@ -514,7 +515,7 @@ HugAgentOS 有只追加的 chat_run_operations（`(run_id, operation_seq)` 唯�
 | EnterPlanMode、ExitPlanMode、AskUserQuestion | 交互型 | never（默认，不声明） | 不执行，走挂起（§11）；账本里只会是 awaiting_interaction 或终态，不会悬空 |
 
 TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`runtime/team.py:151-263`）改为事务型：写入在结果脚本里，
-唤醒以 WakeHint 交回；TeamMailbox 端口与 `_wake_in_background` 随之删除。
+唤醒以 WakeHint 交回；TeamMailbox 端口与 `_wake_in_background` 随之删除（第 5 步已实现）。
 
 ### 7.3 两类工具的执行
 
@@ -532,6 +533,25 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 - 结果写的围栏失败（执行期间失租）：效果已经发生，改为只按账本 CAS（`status='running' AND attempt=本次`）记一笔迟到结果，
   不写结果消息；配对由接手者或终态脚本负责，迟到结果保留供核对。
 - lead、子代理、队友共用这套编排（现在在 `tools/service.py:341-561` 的单个事务里），差异只在「结果写进哪张消息表」。
+
+**第 5 步的实现与过渡期**（`harness/domain/tool.py` 的 TransactionalTool、`tools/actions.py`、`runtime/teammate.py`）：
+
+- 事务型工具：`builtin/task.py`、`builtin/team.py` 里的全部工具（含只读的 TaskGet、TaskList、TeamList、ListMessages：它们所在模块属
+  数据层，R7 禁 async；队友也调它们，必须在激活的工作单元里执行）。`apply(db, args, ctx) -> Outcome[ToolOutput]`，任务快照与唤醒
+  提示随 Outcome 在提交后发出；`TransactionalTool.__init_subclass__` 拒绝声明 safe 以外的重放策略。
+- 工具执行器把落库交给 `CallLedger`：队友是 `runtime/teammate.py` 的 TeammateCalls，每个落库动作一个带激活围栏的工作单元——
+  事务型工具的调用记录、业务写入、记录收尾与结果行同一次提交；I/O 型工具「记 running」一次写、脚本外执行、「记录收尾 + 结果行」
+  一次写；被审核拒绝、预算耗尽的只写结果行。队友的权限判定经读脚本（`permission/actions.py` 的 PermissionReads）。
+- lead 与子代理（第 6、9 步之前仍持长事务）是 `SessionCallLedger`：调用记录随调用方长事务（run_sync 过渡写法），事务型工具在
+  **属于本执行、不带围栏**的网关里各自一个短事务提交，提交后发快照、交出唤醒提示。写入立即对队友可见（不必等回合结束），
+  调用方长事务从不持有这些行的锁，不会与队友或另一个执行互等（`tests/test_activation_uow_pg.py` 的长事务用例）。
+  **过渡期语义**：效果立即提交而调用记录还在长事务里，回合回滚后会出现「有效果、没记录」，任务、团队消息的改动不再随回合失败回滚。
+  第 6 步工具改成意图、执行、结果三段（账本）后消除。
+- WritePlan 留在 lead 长事务里（I/O 型，经 `ctx.db`）：计划行的锁由 lead 的交互流程在同一个长事务里持有（进入、退出 Plan Mode、
+  审批都锁计划行，`plan/service.py`），另开短事务改计划会等调用方自己的锁。第 6 步 lead 走网关后改为事务型。
+- **第 6 步要收口**：lead 与子代理的调用记录改由账本（意图 → 执行 → 结果）在工作单元里写，`SessionCallLedger`、`SessionBinding`、
+  `ToolContext.db` 与 Agent、WritePlan 两处 `ctx.require_db()` 随之删除；WritePlan 改事务型；lead 的审核员改用读脚本判定权限
+  （同队友的 PermissionReads），`PermissionRules` 过渡转发器删除。
 
 ### 7.4 至多一次
 
@@ -566,7 +586,8 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   标记已消费，同一次提交。超出的留给下一个边界或终态脚本。参照 `src/backend/core/chat/steer_queue.py:341-356`。
 - 一经认领就在历史里：失败、取消、崩溃都不重投递，也不会丢。HugAgentOS 的 steer 多一段认领租约，是因为注入与入史分两步
   （`src/backend/core/chat/runtime/steering.py:132-136`）；我们的入史就是注入，不需要那段租约。
-- 限额是 session 域与 team 域的常量：保护性上限，不是部署参数。
+- 限额是 session 域与 team 域的常量：保护性上限，不是部署参数。队友侧第 5 步已实现：`team/service.py` 的 INBOX_CLAIM_LIMIT（20）、
+  INBOX_CLAIM_MAX_CHARS（20000），认领在轮次边界脚本 `TeamService.begin_round` 里；lead 收件仍是全部排空（第 7 步改轮次边界脚本）。
 
 ### 8.3 入队与终态的握手
 
@@ -646,6 +667,17 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 - 删除：`_pending_wakes`、`wait_pending_wakes`、`_wake_in_background`、`_after_delivery`、`TeamRuntime.wake_lead / wake_members / sweep`、
   `run_reaper_loop`、`AGENTOS_RUN_REAPER_INTERVAL_SECONDS`；`main.py:60-76` 的 reaper 任务与 `wait_pending_wakes` 换成调度器启停。
 - 关停：先停认领，再停本地执行并交还租约（§6.3），其他进程 1 秒内可接手。
+- **第 5 步已实现（只认领激活）**：`runtime/scheduler.py` 的 RunScheduler（组装根 `run_scheduler()`，进程级；lifespan 启停），
+  认领脚本 `runtime/scripts/activation.py` 的 `claim_activations` 经不属于任何执行的网关执行：待认领与执行中但租约过期（含没有租约）
+  的激活，`FOR UPDATE SKIP LOCKED` 按创建先后；尝试次数到 `run_max_attempts` 的转 failed（crash_loop）、成员转空闲并通知 lead；
+  其余就地认领（新 owner、attempt + 1、待认领的阶段推进到 preparing，续跑的保留最后提交的阶段），由执行体按阶段续跑（§10.1）。
+  新配置 `AGENTOS_RUN_SCHEDULER_POLL_SECONDS`、`AGENTOS_RUN_MAX_LOCAL_EXECUTIONS`、`AGENTOS_RUN_MAX_ATTEMPTS`。
+  已删：`_pending_wakes`、`wait_pending_wakes`、`_wake_in_background`、`_after_delivery`、`TeamRuntime.wake_members / sweep`、
+  `reap_orphan_activations`、run_reaper_loop 与 sweep 的成员部分；关停不再把激活收尾成 interrupted，只交还租约。
+- **第 5 步的过渡（第 7 步删除）**：lead 一侧暂由提示触发现有 wake_lead——脚本把「给 lead 的消息」交回为 `core/wake.py` 的
+  LeadWake，调度器转给 `LeadWaker.wake_lead`；lead 回合完成后经 LeadWaker 端口（`harness/app/ports.py`，组装根 `Harness.lead_waker`）
+  直接调用一次，不改走提示：改走提示时 wake_lead 可能与回合的执行收尾争会话行（SKIP LOCKED 跳过后要等 15 秒兜底）。
+  run_reaper_loop 只剩 lead 回合的孤儿回收与 lead 唤醒兜底（`TeamRuntime.sweep_leads`）。LeadWake、LeadWaker 与这条转发第 7 步删除。
 
 ## 10. 队友
 
@@ -661,11 +693,21 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
 - 第 3 步起双写（读仍走 history，第 5 步切换）：`TeamService.finish_cycle` 写回 history 的同一事务里，由数据层解析同一份
   history 与追加表对齐——已落库的行是新历史的前缀则只追加其后的部分（记本次激活）；不是前缀（给缺身份块的旧历史补身份块）
   则软删旧行整段重写、激活 ID 留空。双写在 SAVEPOINT 里，新表收不下（JSONB 不收 `\u0000`，TEXT 里的 history 收得下）时
-  回到 SAVEPOINT 记告警、旧字段照常写回；provider、model、stream_offset 双写期不填（history 里没有）。`\u0000` 已定（第 5 步前）：
+  回到 SAVEPOINT 记告警、旧字段照常写回；provider、model、stream_offset 双写期不填（history 里没有）。
+- 第 5 步已切换：读写都只走 team_member_messages，每一步追加（轮次边界的身份块、初始任务、收件与「[认领任务]」，assistant
+  带 provider、model，工具结果），`team_members.history` 不再读也不再写。不保留双写：第 12 步删列之前它只是第 3 步迁移回填的来源，
+  新的写入没有读者，继续写只会让两份事实分叉，且双写要求周期末整段写回、与每步提交矛盾。缺身份块的旧历史在读出时补上身份块
+  （只进请求、不落库），不再整段重写。stream_offset 仍不填（§13.2 随第 6 步）。`\u0000` 已定（第 5 步前）：
   领域消息的值类型（`harness/domain/messages.py` 的 UserMessage、TextBlock、ThinkingBlock、ToolCall 入参、ToolResult）在构造时把
   U+0000 换成 U+FFFD，入史的 user 文本一律经 UserMessage 构造；落库的与模型下一轮看到的是同一份，session_messages 同样适用。
 - 被续跑的激活从已落库的行接着跑；末尾已是不带工具调用的 assistant 文本且没有新收件时，直接以该文本收尾、不调模型
-  （Anthropic 会把末尾的 assistant 消息当续写前缀）。
+  （Anthropic 会把末尾的 assistant 消息当续写前缀）。第 5 步实现（`runtime/teammate.py`）：按最后提交的阶段——preparing、model
+  从已落库的历史开新周期（model 阶段重新发起本轮调用）；finalizing 以末尾的最终答复直接走周期收尾；tools 阶段从最后一条 assistant
+  里第一个没有结果的调用接着执行（循环逐个顺序执行工具，它之后的调用一定没执行过）：它若是事务型工具，效果与结果同一次提交，
+  缺结果即没执行，直接执行；若是 I/O 型工具按重放策略——safe 重新执行，reconcile 先对账（已生效补结果、未生效重新执行、判断不了），
+  never 与判断不了的转 needs_attention：这个调用配对「执行中断，结果未知，未自动重试」，同一条消息里其后的配对「未执行：本次激活已结束」，
+  成员转空闲并通知 lead（「[需要人工处理] …」）。账本上线（第 6 步）前「结果未知」按历史里有没有结果行判断。
+  `run_resumed` 事件等 P3 定下再加。
 
 ### 10.2 激活的工作单元
 
@@ -677,6 +719,25 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
 | assistant、工具 | 同 lead（§7.3），结果写进 team_member_messages |
 | 周期收尾 | 写：autonomous_cycles + 1；到上限或无事可做时走终态 |
 | 激活终态 | terminal 围栏（激活行 FOR UPDATE）：终态、给 lead 的空闲或失败通知（经 lead 的入队握手，§8.3）、检查本成员未读建后继激活 |
+
+第 5 步的实现（脚本在 `runtime/scripts/activation.py`，数据规则在 `team/service.py`）：
+
+| 时点 | 工作单元 |
+| --- | --- |
+| 认领 | 不属于任何执行的网关 `claim_activations`（§9） |
+| 准备 | 短会话读运行边界、模型、继承的记忆（第 9 步前沿用 run_sync 过渡，读完即结束事务；作用域工具的解析在读事务之外） |
+| 现场 | 读脚本 `load_activation`：成员快照、全部历史、最后提交的阶段 |
+| 每轮开头（含第 1 轮） | `begin_activation_round`（checkpoint 围栏）：没有历史时先写身份块与初始任务；收件认领（至多 20 条、2 万字）与可认领任务一并入史，阶段 → model；任务快照随 Outcome。任务认领合进轮次边界，不单独一次写：两者都在模型调用之前、同属「这一轮的输入」，行锁一样只持续这一次写 |
+| assistant | `append_activation_step`（checkpoint）：一行，阶段 → tools 或 finalizing |
+| 每个工具 | 见 §7.3 第 5 步：事务型一次写；I/O 型两次写（之间在事务外执行） |
+| 周期收尾 | `end_activation_cycle`（terminal 围栏）：锁成员行，autonomous_cycles + 1；已关停 → 结束；还有该处理的未读（lead 的总要处理，别人的在自主周期没用尽时处理）→ 同一激活继续（阶段回到 preparing），本激活周期数用尽时结束本激活并建确定性 ID 的后继激活（`successor_activation_id`）；否则转空闲、结束激活并给 lead 发空闲通知 |
+| 失败、需要人工处理、尝试到上限 | terminal 围栏（尝试到上限在认领脚本里）：补齐悬空 tool_use 的配对结果，成员转空闲、记终态与 end_reason，通知 lead |
+
+- 投递（`TeamService._deliver`）与周期收尾、终态都锁成员行，彼此串行；投递在成员 working 且没有活跃激活（写者槽）时建 queued 激活
+  并交回 WakeHint，周期收尾在锁内看未读——两者谁先提交，后到者都看得到对方，没有「消息已到、没人认领」的窗口（I6 的队友一侧）。
+  加锁顺序「激活行（围栏）→ 成员行」，投递只锁成员行，不成环。
+- 已读不再回滚：一经轮次边界提交就在历史里，激活失败、被取消、崩溃都不重投递（原「周期回滚重回未读」的至少一次语义取消）。
+- 自主周期用尽时 lead 的未读仍让本激活继续（原实现此时转空闲，激活期间到达的 lead 消息会滞留到下一条消息才被处理）。
 
 - 队友回 lead 的 SendMessage、空闲通知都走 lead 的入队握手，lead 空闲时在同一事务里建 queued 回合。死锁文档里
   「工具里同步等唤醒」那条 Python 边不再存在，也不需要后台任务兜着。
@@ -908,13 +969,13 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | --- | --- | --- |
 | UnitOfWork、DetachedUnitOfWork、Outcome、RunFence、RunLease、SchedulerHints；WakeHint | — | 新增，端口在 `harness/app/uow_port.py`，WakeHint 是 `core/wake.py` 的纯值；实现 `database/uow.py`（SqlUnitOfWork、DetachedSqlUnitOfWork），只在组装根实例化 |
 | SessionStore 及窄端口（`harness/app/session_port.py`） | 运行时经它读写会话，绑定 AsyncSession | 退役：运行时经网关执行 `runtime/scripts/` 的脚本，脚本直接用各域 Service；测试替身挪到网关层 |
-| LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具 |
+| LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具。第 5 步已删 TeamMailbox（`Harness.team_mailbox`）；过渡新增 LeadWaker（`Harness.lead_waker`），第 7 步随 LeadInbox 一起删 |
 | MemoryProvider | 见 §12 | recall / inherited 自管；on_turn_completed 同步、在终态脚本里 |
 | ModelResolver | 按会话构造（`harness/bootstrap.py:194`） | 不绑会话：resolve 内部用读脚本取工作区模型配置，再建客户端 |
 | SubAgentLauncher.run | 无围栏 | 加 `fence: RunFence` |
 | CompactSnapshotWriter | 绑会话的写入器 | 运行时交给 ContextCompaction 的条件写回回调（§12） |
 | Harness 字段（`harness/bootstrap.py:190-204`） | sessions、memory、models、permissions、lead_inbox 是 `Callable[[AsyncSession], …]`；`rebuild(db)` 闭包 | 不再收 AsyncSession；加 `unit_of_work(bus)`、`scheduler`；删 `rebuild` |
-| ToolContext（`harness/domain/tool.py:149-174`） | db 必填；team | 删 db、team；加 read、fence |
+| ToolContext（`harness/domain/tool.py:149-174`） | db 必填；team | 删 db、team；加 read、fence。第 5 步：team 已删，read 已加（ScriptReader），db 改可空（队友没有长事务，只剩 lead 专用的 Agent、WritePlan 经 `require_db()` 用，第 6 步删） |
 
 导入禁令照旧成立：runtime 不导入 repository 与 memory 包（`runtime/scripts` 只调 Service，记忆经端口），网关不导入 feature 包（围栏函数在组装根注册）。
 
@@ -956,7 +1017,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | --- | --- | --- | --- |
 | `tests/test_react_loop_golden.py` | 变 | 2（只换替身）、5、6、7、8 | 固化了 commit / flush / rollback 的先后与工具记录状态流转（文件头 `:8-12`）。第 6 步写账本列时，两个恢复情况预置的 awaiting 记录替身（`_main_world`）要补账本字段（审批后执行要读写 attempt）。目标架构的落库序列是「工作单元：脚本名、围栏、提交、提交后事件」，另有阶段推进、账本新列、收件认领、队友历史行、task_snapshot 移到提交之后。发给模型的请求与返回值不变 |
 | `tests/test_role_context_golden.py` | 变，只在事务动作与队友历史写回 | 2（只换替身）、5、6 | 记录 `db.commit` 与写回的成员 history；系统指令、消息、工具不变 |
-| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、6 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步 |
+| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、5、6 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步。第 5 步：队友情况的事务记录变化（周期末整段写回 history 与 db.commit 换成逐个工作单元的记账），记忆的观测（召回与继承的查询参数、系统指令与消息）不变 |
 | `tests/test_tool_spec_golden.py` | 变 | 3 | ToolPolicy 新增 replay：`EXPECTED_POLICY_FIELDS` 与每个内置工具的策略字典变化（观测 `_policy_dict` 要加该字段，`:86-94`）；工具描述与参数不变 |
 | `tests/test_mcp_tool_golden.py` | 变 | 3 | MCP 工具恒为 never 是新的对外行为，审批推导矩阵的观测补 replay 字段（`:137-149`） |
 | `tests/test_agent_service_golden.py` | 视 P1 而定 | 6 | 运行时是替身，HTTP 契约本身不动；若 P1 定为注入，「运行中再发言」从 409 变为注入，相应情况按新产出生成 |

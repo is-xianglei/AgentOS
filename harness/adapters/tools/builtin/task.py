@@ -1,16 +1,23 @@
+"""任务工具：事务型（docs/short-transaction-design.md §7.3），业务写入在调用方的工作单元里执行，
+与调用记录、结果同一次提交；任务快照随 Outcome 在提交之后发出。本模块属数据层（R1～R8）。"""
+
 import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.orm import Session
 
+from harness.app.uow_port import Outcome
 from harness.domain.tool import (
     ALL_PROFILES,
     ALL_PROFILES_AND_DELEGATE,
-    PydanticTool,
     ReplayPolicy,
     ToolContext,
+    ToolOutput,
+    TransactionalTool,
     tool_policy,
 )
+from task.models import TaskRecord
 from task.schemas import TaskResponse
 from task.service import TaskChange, TaskService
 
@@ -18,15 +25,15 @@ from task.service import TaskChange, TaskService
 # ---------------------------------------------------------------------------
 # 共享 helper:TaskCreate / TaskGet / TaskUpdate 都返回同一份任务 JSON
 # ---------------------------------------------------------------------------
-def _task_data(task) -> dict[str, Any]:
+def _task_data(task: TaskRecord) -> dict[str, Any]:
     """将任务实体序列化为可直接 json.dumps 的字典。"""
     return TaskResponse.model_validate(task).model_dump(mode="json")
 
 
-async def _emit_snapshot(ctx: ToolContext, change: TaskChange) -> None:
-    """把任务服务交回的全量快照推给前端；没有事件流（ctx.bus 为空）时不推送。"""
-    if ctx.bus is not None:
-        await ctx.bus.emit(change.snapshot)
+def _changed(change: TaskChange) -> Outcome[ToolOutput]:
+    """写入后的任务详情作为结果，全量快照在提交之后推给前端。"""
+    text = json.dumps(_task_data(change.task), ensure_ascii=False)
+    return Outcome(ToolOutput.ok(text), events=(change.snapshot,))
 
 
 # TaskList 文本中的状态标记;未知状态显示为 [?]。
@@ -49,7 +56,7 @@ class TaskCreateInput(BaseModel):
     )
 
 
-class TaskCreateTool(PydanticTool):
+class TaskCreateTool(TransactionalTool):
     name = "TaskCreate"
     description = "在当前会话中创建一个新任务,返回该任务的详细信息。"
     input_model = TaskCreateInput
@@ -61,18 +68,16 @@ class TaskCreateTool(PydanticTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    async def run(self, args: TaskCreateInput, ctx: ToolContext) -> str:
-        change = await ctx.db.run_sync(
-            lambda sync_db: TaskService(sync_db).create(
-                session_id=ctx.session_id,
-                subject=args.subject,
-                description=args.description or "",
-                owner=ctx.principal_name or "lead",
-                blocked_by=args.blocked_by or [],
-            )
+    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
+        parsed = TaskCreateInput.model_validate(args)
+        change = TaskService(db).create(
+            session_id=ctx.session_id,
+            subject=parsed.subject,
+            description=parsed.description or "",
+            owner=ctx.principal_name or "lead",
+            blocked_by=parsed.blocked_by or [],
         )
-        await _emit_snapshot(ctx, change)
-        return json.dumps(_task_data(change.task), ensure_ascii=False)
+        return _changed(change)
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +87,7 @@ class TaskGetInput(BaseModel):
     id: int = Field(description="要查询的任务ID(必填)")
 
 
-class TaskGetTool(PydanticTool):
+class TaskGetTool(TransactionalTool):
     name = "TaskGet"
     description = "按任务ID查询当前会话中某个任务的详细信息;任务不存在时返回提示。"
     input_model = TaskGetInput
@@ -94,13 +99,12 @@ class TaskGetTool(PydanticTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    async def run(self, args: TaskGetInput, ctx: ToolContext) -> str:
-        task = await ctx.db.run_sync(
-            lambda sync_db: TaskService(sync_db).get(ctx.session_id, args.id)
-        )
+    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
+        parsed = TaskGetInput.model_validate(args)
+        task = TaskService(db).get(ctx.session_id, parsed.id)
         if task is None:
-            return f"任务不存在: #{args.id}"
-        return json.dumps(_task_data(task), ensure_ascii=False)
+            return Outcome(ToolOutput.ok(f"任务不存在: #{parsed.id}"))
+        return Outcome(ToolOutput.ok(json.dumps(_task_data(task), ensure_ascii=False)))
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +143,7 @@ class TaskUpdateInput(BaseModel):
         return self
 
 
-class TaskUpdateTool(PydanticTool):
+class TaskUpdateTool(TransactionalTool):
     name = "TaskUpdate"
     description = "更新当前会话中某个任务的字段、状态或阻塞关系,返回更新后的任务详情。"
     input_model = TaskUpdateInput
@@ -151,23 +155,24 @@ class TaskUpdateTool(PydanticTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    async def run(self, args: TaskUpdateInput, ctx: ToolContext) -> str:
+    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
+        parsed = TaskUpdateInput.model_validate(args)
         # 调用方提交了 owner 才改负责人,且只能改成当前运行身份;未提交则不改。
-        change = await ctx.db.run_sync(
-            lambda sync_db: TaskService(sync_db).update(
-                session_id=ctx.session_id,
-                task_id=args.id,
-                subject=args.subject,
-                description=args.description,
-                status=args.status,
-                owner=ctx.principal_name if args.owner is not None else None,
-                blocked_by=args.blocked_by,
-                add_blocked_by=args.add_blocked_by,
-                remove_blocked_by=args.remove_blocked_by,
-            )
+        owner = None
+        if parsed.owner is not None:
+            owner = ctx.principal_name
+        change = TaskService(db).update(
+            session_id=ctx.session_id,
+            task_id=parsed.id,
+            subject=parsed.subject,
+            description=parsed.description,
+            status=parsed.status,
+            owner=owner,
+            blocked_by=parsed.blocked_by,
+            add_blocked_by=parsed.add_blocked_by,
+            remove_blocked_by=parsed.remove_blocked_by,
         )
-        await _emit_snapshot(ctx, change)
-        return json.dumps(_task_data(change.task), ensure_ascii=False)
+        return _changed(change)
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +182,7 @@ class TaskListInput(BaseModel):
     """TaskList 无需任何入参。"""
 
 
-class TaskListTool(PydanticTool):
+class TaskListTool(TransactionalTool):
     name = "TaskList"
     description = "列出当前会话中的所有任务,以带状态标记的文本形式返回。"
     input_model = TaskListInput
@@ -189,16 +194,14 @@ class TaskListTool(PydanticTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    async def run(self, args: TaskListInput, ctx: ToolContext) -> str:
-        tasks = await ctx.db.run_sync(
-            lambda sync_db: TaskService(sync_db).list_by_session(ctx.session_id)
-        )
+    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
+        tasks = TaskService(db).list_by_session(ctx.session_id)
         if not tasks:
-            return "(no tasks)"
+            return Outcome(ToolOutput.ok("(no tasks)"))
 
         lines = []
         for task in tasks:
             marker = _STATUS_MARKERS.get(task.status, "[?]")
             blocked = f" (blocked by: {list(task.blocked_by)})" if task.blocked_by else ""
             lines.append(f"{marker} #{task.id}: {task.subject}{blocked}")
-        return "\n".join(lines)
+        return Outcome(ToolOutput.ok("\n".join(lines)))

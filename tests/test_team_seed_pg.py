@@ -1,13 +1,16 @@
 """Team 会话的预建与激活（真实 PostgreSQL，执行包装层与事件流接到测试事务上）。
 
 - 主运行时准入在同一事务里取名单、建会话、预建运行时团队与 idle 成员；任一成员 Agent 停用或预建失败时
-  整体回滚，不留会话；预建后周期兜底不认领、lead 收件箱为空不起自动回合；
-- lead 用 SendMessage 分派后成员转 working，按 Agent 规格激活（真实子代理运行器 + 模型替身），
-  首个周期只有身份块与收件内容，跑完转 idle 并唤醒 lead；同一 Agent 的其他名单成员不受影响；
+  整体回滚，不留会话；预建成员没有激活、调度器无可认领，lead 收件箱为空不起自动回合；
+- lead 用 SendMessage 分派后成员转 working 并建待认领的激活，调度器认领后按 Agent 规格激活（真实子代理运行器、
+  队友执行体 + 模型替身），首个周期只有身份块与收件内容，跑完转 idle 并唤醒 lead；同一 Agent 的其他名单成员
+  不受影响（这一例数据真实提交、结束物理删除，见 tests/fixtures/team_pg.py）；
 - Team 会话拒绝派生队友；已关停的名单成员只有 lead 的普通消息能让它复活。
 """
 
+import json
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -21,24 +24,29 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 from agent.models import AgentRecord
 from core.config import settings
 from core.errors import AgentException
+from core.event_bus import NullStreamBus
 from core.run_events import LocalRunEventStore
+from core.wake import WakeHint
+from harness.adapters.tools.builtin.team import SendMessageInput, SendMessageTool
 from harness.app.agent_service import ExecutionHandle
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.app.subagent_catalog import TEAMMATE_COLLAB_TOOLS
 from harness.domain.messages import UserMessage
 from harness.domain.roles.teammate import is_identity_block
+from harness.domain.tool import ToolContext
 from runtime import agent as agent_module
 from runtime import execution
 from runtime import team as team_module
-from runtime.team import TeamRuntime
-from session.models import SessionRecord
-from team.models import TeamMemberRecord, TeamRecord
+from session.models import SessionRecord, SessionTurnRecord
+from team.models import TeamActivationRecord, TeamMemberRecord, TeamRecord
+from team.repository import TeamRepository
 from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.team_pg import team_pg_env
 from tests.test_team_mailbox_pg import _Shared
-from tests.test_team_runtime_pg import _member, _wait_all
+from tools.service import apply_tool
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -163,6 +171,13 @@ async def _start_team_session(env: SimpleNamespace) -> int:
     return handle.session_id
 
 
+async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberRecord:
+    async with shared.session() as db:
+        member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, name)
+        assert member is not None
+        return member
+
+
 async def _session_count(env: SimpleNamespace) -> int:
     async with env.shared.session() as db:
         stmt = select(func.count(SessionRecord.id)).where(SessionRecord.user_id == env.user_id)
@@ -204,12 +219,15 @@ async def test_start_seeds_team_and_idle_roster_members(
             ("reviewer", "审稿", env.agents["reviewer"], None, None, "idle"),
         ]
         assert all(member.team_id == team.id for member in members)
-        # 周期兜底的初筛与认领都不会碰预建成员，lead 收件箱为空也不会起自动回合。
+        # 预建成员没有激活，调度器无可认领；lead 收件箱为空也不会起自动回合。
         service = RunSyncProxy(db, TeamService)
-        assert session_id not in await service.list_sessions_needing_activation()
+        activations = await db.scalar(
+            select(func.count(TeamActivationRecord.id)).where(
+                TeamActivationRecord.session_id == session_id
+            )
+        )
+        assert activations == 0
         assert session_id not in await service.list_sessions_with_lead_unread()
-        assert await service.has_unread(session_id, "lead") is False
-        assert await service.claim_members(session_id, lambda: "owner", 60.0) == []
         await db.rollback()
 
 
@@ -265,24 +283,72 @@ async def test_start_rolls_back_session_when_seeding_fails(
 # ---------- 激活：lead 分派 → 按 Agent 规格工作 → 转空闲并唤醒 lead ----------
 
 
+@pytest.fixture
+async def committed(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
+    """数据真实提交的环境：激活经工作单元网关执行，读脚本要独立的 REPEATABLE READ 事务，不能共用外层事务。"""
+    async for team_env in team_pg_env(monkeypatch):
+        seeded = await _seed_definition(team_env.sessions, team_env.user_id, team_env.workspace_id)
+        yield SimpleNamespace(team=team_env, **seeded)
+
+
+async def _seed_definition(sessions: Any, user_id: int, workspace_id: int) -> dict[str, Any]:
+    """两个自建 Agent 与三人 Team 定义（同一 Agent 用两个成员名），与 _seed 同形。"""
+    suffix = uuid.uuid4().hex[:12]
+    async with sessions() as db:
+        agents = {
+            key: AgentRecord(
+                workspace_id=workspace_id,
+                name=f"{key}-{suffix}",
+                system_prompt=f"你是{key}",
+                is_enabled=True,
+                created_by_user_id=user_id,
+            )
+            for key in ("writer", "reviewer")
+        }
+        db.add_all(list(agents.values()))
+        await db.flush()
+        definition = TeamDefinitionRecord(
+            workspace_id=workspace_id, name="周报小组", created_by_user_id=user_id
+        )
+        db.add(definition)
+        await db.flush()
+        for order, (name, key, role) in enumerate(
+            (
+                ("writer", "writer", "写手"),
+                ("editor", "writer", "编辑"),
+                ("reviewer", "reviewer", "审稿"),
+            )
+        ):
+            db.add(
+                TeamDefinitionMemberRecord(
+                    definition_id=definition.id,
+                    agent_id=agents[key].id,
+                    name=name,
+                    role=role,
+                    sort_order=order,
+                )
+            )
+        ids = {"definition_id": definition.id, "agents": {k: a.id for k, a in agents.items()}}
+        await db.commit()
+    return ids
+
+
 @dataclass
 class _LeadLog:
-    """各次现建的 lead 替身共用的记录：运行边界请求与自动回合。"""
+    """各次现建的 lead 替身共用的记录：运行边界请求。"""
 
     launches: list[tuple[Any, int | None]] = field(default_factory=list)
-    team_turns: list[int] = field(default_factory=list)
 
 
 @dataclass
 class _Lead:
-    """lead 运行时替身：运行边界交给真实主运行时解析，自动回合只记录。"""
+    """lead 运行时替身：运行边界与自动回合都交给真实主运行时，只记下运行边界请求。"""
 
     real: Any
     log: _LeadLog
 
-    async def start_team_turn(self, session_id: int, *, max_auto_turns: int) -> ExecutionHandle:
-        self.log.team_turns.append(session_id)
-        return ExecutionHandle(uuid.uuid4(), session_id, 0, "0-0")
+    async def start_team_turn(self, session_id: int, *, max_auto_turns: int) -> Any:
+        return await self.real.start_team_turn(session_id, max_auto_turns=max_auto_turns)
 
     async def teammate_launch(
         self, session_id: int, agent_type: Any, *, agent_id: int | None = None
@@ -291,63 +357,94 @@ class _Lead:
         return await self.real.teammate_launch(session_id, agent_type, agent_id=agent_id)
 
 
-def _team_runtime(env: SimpleNamespace, llm: _FakeLLM, log: _LeadLog) -> TeamRuntime:
+async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_lead(
+    committed,
+) -> None:
+    team = committed.team
+    llm, log = _FakeLLM(), _LeadLog()
+    harness = team.harness()
+
     def _lead(db: Any, user_id: int, workspace_id: int) -> _Lead:
-        real = make_agent_runtime(db, user_id=user_id, workspace_id=workspace_id, llm=llm)
+        real = make_agent_runtime(
+            db, user_id=user_id, workspace_id=workspace_id, harness=harness, llm=llm
+        )
         return _Lead(real, log)
 
-    return TeamRuntime(
-        session_factory=env.shared.session,
-        runners=lambda db, *, bus: make_subagent_runner(db, bus=bus, llm=llm),
-        lead=_lead,
-        max_auto_turns=3,
+    runtime = team.team_runtime(llm, lead=_lead, harness=harness)
+    async with team.sessions() as db:
+        lead = make_agent_runtime(
+            db, user_id=team.user_id, workspace_id=team.workspace_id, harness=harness, llm=llm
+        )
+        handle = await lead.start(None, "开工", team_definition_id=committed.definition_id)
+    session_id = handle.session_id
+    team.extra_sessions.add(session_id)
+    async with team.sessions() as db:
+        await db.execute(
+            update(SessionRecord).where(SessionRecord.id == session_id).values(status="idle")
+        )
+        # 首个 lead 回合已经结束：轮次离开写者槽，后面的自动回合才能起。
+        await db.execute(
+            update(SessionTurnRecord)
+            .where(SessionTurnRecord.session_id == session_id)
+            .values(status="interrupted", lease_owner=None, lease_expires_at=None)
+        )
+        await db.commit()
+    team.lead_turns.clear()
+
+    uow = harness.unit_of_work(NullStreamBus())
+    ctx = ToolContext(
+        session_id=session_id,
+        principal_name="lead",
+        profile="lead",
+        user_id=team.user_id,
+        workspace_id=team.workspace_id,
     )
+    args = SendMessageInput(sender="lead", recipient="writer", content="写本周周报")
+    output = await uow.write(None, apply_tool, SendMessageTool(), args, ctx)
+    await team.settle(runtime)
 
-
-async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_lead(
-    env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _fake_turn_launch(monkeypatch)
-    session_id = await _start_team_session(env)
-    llm, log = _FakeLLM(), _LeadLog()
-    runtime = _team_runtime(env, llm, log)
-
-    data = await runtime.send(
-        session_id,
-        sender="lead",
-        recipient="writer",
-        content="写本周周报",
-        message_type="message",
-        request_id=None,
-        approve=None,
+    assert json.loads(output.text)["recipient"] == "writer"
+    assert log.launches == [(None, committed.agents["writer"])]
+    activations = await team.rows(
+        "SELECT a.id, a.status, a.error_message, m.name FROM team_activations a "
+        "JOIN team_members m ON m.id = a.member_id WHERE a.session_id = :s",
+        s=session_id,
     )
-    (activation,) = await _wait_all(env.shared, session_id)
-
-    assert data["recipient"] == "writer"
-    assert log.launches == [(None, env.agents["writer"])]
-    assert (activation.status, activation.error_message) == ("completed", None)
-    writer = await _member(env.shared, session_id, "writer")
-    assert (writer.status, writer.activation_id) == ("idle", activation.id)
+    assert [(row.status, row.error_message, row.name) for row in activations] == [
+        ("completed", None, "writer")
+    ]
+    members = await team.rows(
+        "SELECT name, status, activation_id FROM team_members WHERE session_id = :s ORDER BY id",
+        s=session_id,
+    )
+    assert [(row.name, row.status) for row in members] == [
+        ("writer", "idle"),
+        ("editor", "idle"),
+        ("reviewer", "idle"),
+    ]
+    assert members[0].activation_id == activations[0].id
     # 同一 Agent 的另一个名单成员没被唤醒。
-    editor = await _member(env.shared, session_id, "editor")
-    assert (editor.status, editor.activation_id) == ("idle", None)
+    assert members[1].activation_id is None
 
     # 首个周期：没有空 user 消息，只有身份块与 lead 的消息；系统提示与工具按 Agent 规格。
-    (context,) = llm.contexts
+    context = next(c for c in llm.contexts if c.messages and is_identity_block(c.messages[0].text))
     assert len(context.messages) == 2
     assert all(isinstance(message, UserMessage) for message in context.messages)
-    assert is_identity_block(context.messages[0].text)
     assert context.messages[1].text == "[消息来自 lead] 写本周周报"
     assert "你是writer" in context.instruction
     assert {tool.name for tool in context.tools} == set(TEAMMATE_COLLAB_TOOLS)
 
-    # 转空闲时给 lead 发了带最终答复的通知，激活结束后唤醒 lead 起自动回合。
-    async with env.shared.session() as db:
-        mails = await RunSyncProxy(db, TeamService).claim_inbox(session_id, "lead")
-        received = [(m.sender, m.message_type, m.content) for m in mails]
-        await db.rollback()
-    assert received == [("writer", "idle_notification", "周报写好了")]
-    assert log.team_turns == [session_id]
+    # 转空闲时给 lead 发了带最终答复的通知，提示经调度器转给 wake_lead，起了自动回合并认领了这条通知。
+    mails = await team.rows(
+        "SELECT sender, message_type, content, read_at FROM team_messages "
+        "WHERE session_id = :s AND recipient = 'lead'",
+        s=session_id,
+    )
+    assert [(m.sender, m.message_type, m.content) for m in mails] == [
+        ("writer", "idle_notification", "周报写好了")
+    ]
+    assert mails[0].read_at is not None
+    assert len(team.lead_turns) == 1
 
 
 # ---------- 名单固定：拒绝派生，关停后由 lead 复活 ----------
@@ -424,7 +521,8 @@ async def test_shutdown_roster_member_is_revived_only_by_lead_message(
 
     delivery = await _send(env, session_id, "lead", "writer", content="回来继续写")
 
-    assert delivery.wake_members is True
+    (wake,) = delivery.wake
+    assert isinstance(wake, WakeHint) and wake.kind == "activation"
     writer = await _member(env.shared, session_id, "writer")
     assert (writer.status, writer.autonomous_cycles) == ("working", 0)
     async with env.shared.session() as db:

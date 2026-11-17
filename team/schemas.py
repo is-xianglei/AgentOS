@@ -55,7 +55,11 @@ class TeamActivationResponse(BaseModel):
     id: UUID = Field(description="激活ID,即该激活事件流的订阅键")
     session_id: int = Field(description="所属会话ID")
     member_id: int = Field(description="被激活的成员ID")
-    status: str = Field(description="激活状态: running / completed / failed / interrupted")
+    status: str = Field(
+        description=(
+            "激活状态: queued / running / completed / failed / interrupted / needs_attention"
+        )
+    )
     error_message: str | None = Field(default=None, description="激活失败原因")
     created_at: datetime = Field(description="开始时间")
     finished_at: datetime | None = Field(default=None, description="结束时间")

@@ -382,56 +382,14 @@ class SubAgentLauncher(Protocol):
         ...
 
 
-class TeamMailbox(Protocol):
-    """团队邮箱：团队工具经它写团队、成员与消息，并唤醒收件人。
+class LeadWaker(Protocol):
+    """唤醒 lead：会话空闲且有未读的队友消息时起一个自动回合，不满足条件时什么都不做，失败只记日志。
 
-    每次写入在独立短事务里提交，提交后才唤醒收件人：不随调用方回合的长事务，
-    否则收件人要等整个回合结束才看得到消息，回合内对收件人成员行的锁也会一直挂着。
-    唤醒在后台进行，写入方法不等它完成：调用方开着长事务，等另一个事务的锁会等到自己头上。
-    返回值是可直接序列化的 JSON 数据；业务校验失败抛中文 AgentException。
-    实现由组装根提供（runtime/team.py 的 TeamRuntime）。
+    过渡形态（docs/short-transaction-design.md §18 第 5 步）：lead 回合完成后、调度器收到给 lead 的唤醒提示时
+    调用它；第 7 步入队握手与终态脚本直接建 queued 回合后删除。实现由组装根提供（runtime/team.py 的 TeamRuntime）。
     """
 
-    async def create_team(
-        self,
-        session_id: int,
-        *,
-        team_name: str,
-        creator_id: str,
-    ) -> dict[str, Any]:
-        """创建或取回会话的团队（会话与团队 1:1）。"""
-        ...
-
-    async def spawn(
-        self,
-        session_id: int,
-        *,
-        name: str,
-        role: str,
-        prompt: str,
-        agent_type: str,
-        creator_id: str,
-    ) -> dict[str, Any]:
-        """派生持久队友并唤醒它；同名的空闲或已关停成员复活，新任务作为 lead 的消息投递。"""
-        ...
-
-    async def send(
-        self,
-        session_id: int,
-        *,
-        sender: str,
-        recipient: str,
-        content: str,
-        message_type: str,
-        request_id: UUID | None,
-        approve: bool | None,
-    ) -> dict[str, Any]:
-        """投递消息并唤醒收件人；recipient 为 "*" 表示广播，关停握手经 message_type 区分。"""
-        ...
-
-    async def wake_lead(self, session_id: int) -> None:
-        """lead 有未读消息且会话空闲时起一个自动回合；不满足条件时什么都不做，失败只记日志。"""
-        ...
+    async def wake_lead(self, session_id: int) -> None: ...
 
 
 class LeadInbox(Protocol):

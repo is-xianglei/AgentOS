@@ -48,9 +48,12 @@ class OffsetSource(Protocol):
 
 
 class NullStreamBus:
-    """丢弃全部事件:用于没有对应执行、也没有订阅方的运行时实例。"""
+    """丢弃全部事件:用于没有对应执行、也没有订阅方的运行时实例,以及不带围栏、没有事件要发的网关。"""
 
     async def emit(self, event: BusEvent) -> None:
+        return None
+
+    def mark_lease_lost(self) -> None:
         return None
 
 

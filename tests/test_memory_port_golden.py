@@ -1,7 +1,7 @@
 """记忆端口黄金测试：固化主 Agent 召回与回合结束写入、子代理继承父回合记忆的可观测行为。
 
 主 Agent 驱动真实的 AgentRuntime._produce 与 _produce_resume（含回合完成和提交后的就地提取），
-子代理驱动真实的 SubAgentRunner.run 与 run_activation。记忆域只替换仓储、模型解析器和任务执行器，
+子代理驱动真实的 SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）。记忆域只替换仓储、模型解析器和任务执行器，
 召回渲染、会话预算、入队参数与 SAVEPOINT 用法都走真实代码。逐种情况记录：发给模型的系统指令与消息、
 记忆仓储与服务的调用参数（含 turn_memory_contexts 冻结与 memory_jobs 入队）、就地执行的认领范围、
 提交 / SAVEPOINT / 回滚与关键读写的先后顺序、会话写入与最终状态、日志（级别、正文与 extra，
@@ -10,7 +10,9 @@
 字面量由阶段 4 重构前的代码实际产出生成；此后只允许改动本文件「驱动」一节
 （如何构造运行时与运行器、如何把替身接进去），字面量、情况、观测与断言一个都不许改；替身只在
 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（数据层改同步后，async 仓储替身无法再被
-同步 Service 调用，换成同步替身，记账口径不变）。
+同步 Service 调用，换成同步替身，记账口径不变）。§18 第 5 步按 CLAUDE.md 第 12 条重新生成队友情况：激活改走
+工作单元网关，周期末整段写回 history 与 db.commit 换成逐个工作单元的记账；记忆的观测（召回与继承的查询参数、
+系统指令与消息）不变。
 """
 
 import hashlib
@@ -51,14 +53,29 @@ from memory.repository import MemoryCatalogEntry, MemoryCatalogSnapshot, MemoryR
 from model_service.service import ModelService
 from plan.service import PlanService
 from runtime.interaction_flow import InteractionFlow
+from core.wake import LeadWake
 from runtime.subagent import TeammateLaunch
+from runtime.teammate import ActivationRef
 from session.repository import SessionRepository
 from session.service import SessionService
 from skill.service import SkillService
 from task.actions import TaskSnapshots
-from team.service import CycleOutcome, TeamService
+from team.service import (
+    ActivationState,
+    CycleEnd,
+    CycleOutcome,
+    MemberView,
+    RoundStart,
+    TeamService,
+    render_team_mail,
+)
 from team.subagent_run_repository import SubAgentRunRepository
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.harness_factory import (
+    make_agent_runtime,
+    make_subagent_runner,
+    make_teammate_runner,
+)
+from tests.fixtures.recording_uow import RecordingUnitOfWork
 from tests.fixtures.memory_port_golden import EXPECTED, EXPECTED_SHA256
 
 pytestmark = pytest.mark.anyio
@@ -888,79 +905,70 @@ class _Fakes:
 
     # ---- 团队与子代理运行记录 ----
 
-    def get_member(self, session_id: int, name: str) -> SimpleNamespace:
-        history = json.dumps(
-            [
-                {
-                    "role": "user",
-                    "content": (
-                        f"<identity>You are '{name}', role: 写手, "
-                        f"team session {session_id}. Continue your work.</identity>"
-                    ),
-                },
-                {"role": "user", "content": "起草周报的风险一节"},
-                {"role": "assistant", "content": [{"kind": "text", "text": "好的，先列风险。"}]},
-            ],
-            ensure_ascii=False,
+    def load_activation(self, activation_id: UUID, member_id: int) -> ActivationState:
+        """激活现场：成员快照与已落库的历史（身份块、初始任务、上一周期的答复）。"""
+        name = "writer"
+        history = (
+            (
+                "user",
+                (
+                    f"<identity>You are '{name}', role: 写手, "
+                    f"team session {_SESSION_ID}. Continue your work.</identity>"
+                ),
+            ),
+            ("user", "起草周报的风险一节"),
+            ("assistant", [{"kind": "text", "text": "好的，先列风险。"}]),
         )
-        return SimpleNamespace(
-            id=8, name=name, role="写手", team_id=None, prompt="起草周报", history=history
+        return ActivationState(
+            member=MemberView(
+                id=member_id,
+                session_id=_SESSION_ID,
+                name=name,
+                role="写手",
+                team_id=None,
+                prompt="起草周报",
+            ),
+            history=history,
+            phase="preparing",
+            attempt=1,
         )
 
-    def claim_inbox(self, session_id: int, recipient: str) -> list[SimpleNamespace]:
-        """第一次排空取到 lead 的一条消息，之后为空。"""
-        if self.inbox_claimed:
-            return []
-        self.inbox_claimed = True
-        return [
-            SimpleNamespace(
+    def begin_round(self, member_id: int, activation_id: UUID, *, identity: str) -> RoundStart:
+        """第一个轮次边界取到 lead 的一条消息，之后为空。"""
+        rows: list[tuple[str, Any]] = []
+        if not self.inbox_claimed:
+            self.inbox_claimed = True
+            mail = SimpleNamespace(
                 sender="lead", message_type="message", content="风险一节写两条即可", request_id=None
             )
-        ]
+            rows.append(("user", render_team_mail(mail)))
+        self.world.record("team.begin_round", rows=rows)
+        return RoundStart(rows=tuple(rows))
+
+    def append_history(
+        self,
+        member_id: int,
+        activation_id: UUID,
+        rows: Any,
+        *,
+        phase: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        self.world.record("team.append_history", rows=list(rows), phase=phase)
 
     def member_status(self, session_id: int, name: str) -> str:
         return "working"
 
-    def list_claimable_tasks(self, session_id: int) -> list[Any]:
-        return []
+    def end_cycle(
+        self, member_id: int, activation_id: UUID, *, report: str, last_cycle: bool
+    ) -> CycleEnd:
+        self.world.record("team.end_cycle", report=report, last_cycle=last_cycle)
+        return CycleEnd(CycleOutcome.IDLE, (LeadWake(_SESSION_ID),))
 
-    def finish_cycle(
-        self,
-        session_id: int,
-        name: str,
-        activation_id: UUID,
-        owner: str,
-        *,
-        history: str,
-        heard_from_lead: bool,
-        report: str,
-    ) -> CycleOutcome:
-        self.world.record(
-            "team.finish_cycle",
-            name=name,
-            activation_id=activation_id,
-            owner=owner,
-            history=json.loads(history),
-            heard_from_lead=heard_from_lead,
-            report=report,
-        )
-        return CycleOutcome.IDLE
-
-    def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
-        self.world.record(
-            "team.end_activation_for_handover", activation_id=activation_id, owner=owner
-        )
-
-    def fail_activation(
-        self, session_id: int, name: str, activation_id: UUID, owner: str, error: str
-    ) -> None:
-        self.world.record(
-            "team.fail_activation",
-            name=name,
-            activation_id=activation_id,
-            owner=owner,
-            error=error,
-        )
+    def fail_activation(self, member_id: int, activation_id: UUID, error: str) -> LeadWake:
+        self.world.record("team.fail_activation", error=error)
+        return LeadWake(_SESSION_ID)
 
     def run_create(
         self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
@@ -1072,12 +1080,11 @@ def _install(
     monkeypatch.setattr(PlanService, "get_active", _returning_sync(None))
     monkeypatch.setattr(TaskSnapshots, "emit_snapshot", _returning(None))
     for name in (
-        "get_member",
-        "claim_inbox",
+        "load_activation",
+        "begin_round",
+        "append_history",
         "member_status",
-        "list_claimable_tasks",
-        "finish_cycle",
-        "end_activation_for_handover",
+        "end_cycle",
         "fail_activation",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
@@ -1133,10 +1140,12 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
                 scoped=None,
                 **scope,
             )
-            # 激活的返回值是结局（转空闲等），本周期的答复在 finish_cycle 的记录里。
-            end = await runner.run_activation(
-                case.session_id, "writer", _ACTIVATION_ID, _ACTIVATION_OWNER, launch
-            )
+            # 激活的返回值是结局（转空闲等），本周期的答复在 end_cycle 的记录里。
+            plan = await runner.prepare_activation(case.session_id, launch)
+            bus = _FakeBus(world)
+            uow = RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
+            ref = ActivationRef(case.session_id, 8, _ACTIVATION_ID, _ACTIVATION_OWNER)
+            end = await make_teammate_runner(uow, bus).run(ref, plan)
             report = end.value
     return _sub_observation(world, logs, report)
 

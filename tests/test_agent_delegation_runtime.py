@@ -84,7 +84,7 @@ def _loop_runtime(llm: _FakeLLM, delegate_catalog: str | None) -> AgentRuntime:
         db,
         tools=platform_tools(),
         subagents=None,
-        team=None,
+        unit_of_work=None,
         delegate_catalog=delegate_catalog,
         model=runtime.configuration.model,
         database_model=True,

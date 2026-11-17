@@ -27,7 +27,7 @@ from harness.domain.review import (
     check_capability,
 )
 from harness.domain.tool import ToolPolicy
-from permission.actions import PermissionRules
+from permission.actions import PermissionEvaluator
 
 # Plan 模式下 Agent 工具只能派发的只读子代理类型。
 PLAN_MODE_AGENT_TYPES = frozenset({"Explore", "Plan"})
@@ -48,7 +48,7 @@ class PolicyReviewer(ToolCallReviewer):
     @classmethod
     def for_main_agent(
         cls,
-        permission_rules: PermissionRules,
+        permission_rules: PermissionEvaluator,
         *,
         policy_source: ToolPolicyLookup,
     ) -> PolicyReviewer:
@@ -72,7 +72,7 @@ class PolicyReviewer(ToolCallReviewer):
     @classmethod
     def for_subagent(
         cls,
-        permission_rules: PermissionRules,
+        permission_rules: PermissionEvaluator,
         *,
         policy_source: ToolPolicyLookup,
     ) -> PolicyReviewer:
@@ -237,7 +237,7 @@ class PermissionRule(ToolCallReviewer):
 
     def __init__(
         self,
-        permission_rules: PermissionRules,
+        permission_rules: PermissionEvaluator,
         policy_source: ToolPolicyLookup,
     ) -> None:
         self._permission_rules = permission_rules

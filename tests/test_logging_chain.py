@@ -1,14 +1,15 @@
 """问答链路日志回归测试(AC5 派生执行层)。
 
 锁死两条日志语义,全程 Fake/monkeypatch,不碰真实数据库与 LLM:
-- 唤醒队友失败时 TeamRuntime 必须留下 logger.exception 现场
+- 启动队友激活失败、调度器认领失败都必须留下 logger.exception 现场
   (激活在后台执行,失败没有订阅方能看到,服务端日志是唯一凭据);
 - ContextCompaction 触发/跳过压缩时必须输出含 token 估算的中文日志。
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from typing import Any, Self
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -17,35 +18,23 @@ from core.run_events import LocalRunEventStore
 from harness.app.compaction import ContextCompaction
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from runtime import team as team_module
+from runtime.scheduler import RunScheduler
 from runtime.team import TeamRuntime
-from team.service import ActivationClaim
-from tests.fixtures.run_sync_session import RunSyncSession
+from team.service import ActivationClaim, ActivationClaims
 
 pytestmark = pytest.mark.anyio
 
 _SID = 42
 
 
-# ---------- 用例组 1:唤醒队友失败必须留下 logger.exception ----------
-
-
-class _FakeSessionScope(RunSyncSession):
-    """替身独立数据库会话:进出上下文都不建立数据库连接,提交为空操作;run_sync 把自身交给同步数据层。"""
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *exc_info: object) -> bool:
-        return False
-
-    async def commit(self) -> None:
-        return None
+# ---------- 用例组 1:启动队友激活失败、调度器认领失败都必须留下 logger.exception ----------
 
 
 def _claim(name: str) -> ActivationClaim:
     return ActivationClaim(
         activation_id=uuid4(),
         session_id=_SID,
+        member_id=1,
         member_name=name,
         agent_type="general-purpose",
         owner="owner-a",
@@ -53,28 +42,46 @@ def _claim(name: str) -> ActivationClaim:
 
 
 def _unused(*args: Any, **kwargs: Any) -> Any:
-    raise AssertionError("唤醒队友不应构造运行器或 lead 运行时")
+    raise AssertionError("启动激活不应构造运行器或 lead 运行时")
 
 
-def _install_wake_fakes(
-    monkeypatch: pytest.MonkeyPatch,
-    claims: list[ActivationClaim] | Exception,
-    failing_names: set[str],
-) -> list[str]:
-    """替换 wake_members 用到的团队服务、后台执行与会话团队流,返回启动激活的成员顺序。"""
-    launched: list[str] = []
-    names = (
-        {} if isinstance(claims, Exception) else {c.activation_id: c.member_name for c in claims}
+class _FakeClaimUow:
+    """调度器的认领网关替身：交回给定的认领结果，或抛出给定的异常。"""
+
+    def __init__(self, claims: list[ActivationClaim] | Exception) -> None:
+        self._claims = claims
+
+    async def write(self, script: Any, /, *args: Any, **kwargs: Any) -> ActivationClaims:
+        if isinstance(self._claims, Exception):
+            raise self._claims
+        claims, self._claims = self._claims, []
+        return ActivationClaims(claims=tuple(claims))
+
+
+class _NoLeads:
+    async def wake_lead(self, session_id: int) -> None:
+        raise AssertionError("本组用例没有给 lead 的提示")
+
+
+def _scheduler(claims: list[ActivationClaim] | Exception) -> RunScheduler:
+    return RunScheduler(
+        uow=_FakeClaimUow(claims),  # type: ignore[arg-type]
+        new_owner=lambda: "owner-a",
+        poll_seconds=0.01,
+        max_local=4,
+        lease_seconds=lambda: 60.0,
+        max_attempts=3,
     )
 
-    class _FakeTeamService:
-        def __init__(self, db: object) -> None:
-            pass
 
-        def claim_members(self, session_id: int, *args: Any) -> list[ActivationClaim]:
-            if isinstance(claims, Exception):
-                raise claims
-            return claims
+def _install_launch_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    claims: list[ActivationClaim],
+    failing_names: set[str],
+) -> list[str]:
+    """替换后台执行与会话团队流,返回启动激活的成员顺序。"""
+    launched: list[str] = []
+    names = {claim.activation_id: claim.member_name for claim in claims}
 
     async def _launch(*, activation_id: Any, **kwargs: Any) -> None:
         name = names[activation_id]
@@ -82,7 +89,6 @@ def _install_wake_fakes(
         if name in failing_names:
             raise RuntimeError("激活启动故障注入")
 
-    monkeypatch.setattr(team_module, "TeamService", _FakeTeamService)
     monkeypatch.setattr(team_module, "launch_activation_execution", _launch)
     monkeypatch.setattr(team_module, "get_run_event_store", lambda: LocalRunEventStore(maxlen=100))
     return launched
@@ -90,8 +96,9 @@ def _install_wake_fakes(
 
 def _team_runtime() -> TeamRuntime:
     return TeamRuntime(
-        session_factory=_FakeSessionScope,
+        session_factory=_unused,
         runners=_unused,
+        teammates=_unused,
         lead=_unused,
         max_auto_turns=5,
     )
@@ -101,13 +108,14 @@ async def test_activation_launch_failure_logs_exception_and_continues(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """R6.2:单个队友的激活启动失败落 logger.exception,带 session_id/activation_id,隔离后继续其余队友。"""
+    """单个队友的激活启动失败落 logger.exception,带 session_id/activation_id,调度器接着启动其余队友。"""
     claims = [_claim("先崩者"), _claim("幸存者")]
-    launched = _install_wake_fakes(monkeypatch, claims, failing_names={"先崩者"})
+    launched = _install_launch_fakes(monkeypatch, claims, failing_names={"先崩者"})
+    runtime = _team_runtime()
 
     with caplog.at_level(logging.ERROR, logger="runtime.team"):
-        # 正常返回本身就是断言:异常必须被隔离在方法内部,不得中断投递方。
-        await _team_runtime().wake_members(_SID)
+        # 正常返回本身就是断言:异常必须被隔离在启动方法内部,不得中断这一轮认领。
+        assert await _scheduler(claims).run_once(runtime, _NoLeads()) == 2
 
     assert launched == ["先崩者", "幸存者"]
     failures = [r for r in caplog.records if "启动队友激活失败" in r.message]
@@ -119,21 +127,27 @@ async def test_activation_launch_failure_logs_exception_and_continues(
     assert record.exc_info is not None
 
 
-async def test_claim_failure_logs_exception_without_raising(
+async def test_claim_failure_logs_exception_without_stopping_scheduler(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """认领失败同样只留 logger.exception 现场,交给周期兜底重试,不向投递方上抛。"""
-    launched = _install_wake_fakes(monkeypatch, RuntimeError("认领故障注入"), failing_names=set())
+    """认领失败只留 logger.exception 现场,调度器循环不退出,下一轮照常认领。"""
+    launched = _install_launch_fakes(monkeypatch, [], failing_names=set())
+    scheduler = _scheduler(RuntimeError("认领故障注入"))
 
-    with caplog.at_level(logging.ERROR, logger="runtime.team"):
-        await _team_runtime().wake_members(_SID)
+    with caplog.at_level(logging.ERROR, logger="runtime.scheduler"):
+        scheduler.start(_team_runtime(), _NoLeads())
+        for _ in range(100):
+            if any("调度器本轮认领失败" in r.message for r in caplog.records):
+                break
+            await asyncio.sleep(0.01)
+        running = scheduler._task is not None and not scheduler._task.done()
+        await scheduler.stop()
 
     assert launched == []
-    failures = [r for r in caplog.records if "认领队友失败" in r.message]
-    assert len(failures) == 1
-    assert failures[0].session_id == _SID
-    assert failures[0].exc_info is not None
+    failures = [r for r in caplog.records if "调度器本轮认领失败" in r.message]
+    assert failures and failures[0].exc_info is not None
+    assert running
 
 
 # ---------- 用例组 2:上下文压缩触发时输出前后 token 估算 ----------

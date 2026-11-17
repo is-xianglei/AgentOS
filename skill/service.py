@@ -582,3 +582,32 @@ def _resource_files(extra_files: dict[str, dict[str, str]]) -> list[SkillResourc
         )
         for rel, entry in sorted(extra_files.items())
     ]
+
+
+# ---------- 读脚本：Skill 系列工具经 ToolContext.read 执行（docs/short-transaction-design.md §7.3） ----------
+
+
+def read_enabled_skill_content(db: Session, workspace_id: int, name: str) -> str:
+    return SkillService(db).get_enabled_content(workspace_id, name)
+
+
+def read_skill_resources(db: Session, workspace_id: int, name: str) -> list[SkillResourceFile]:
+    return SkillService(db).list_resources(workspace_id, name)
+
+
+def read_skill_resource(
+    db: Session,
+    workspace_id: int,
+    name: str,
+    relative_path: str,
+) -> SkillResource:
+    return SkillService(db).read_resource(workspace_id, name, relative_path)
+
+
+def read_script_source(
+    db: Session,
+    workspace_id: int,
+    name: str,
+    relative_path: str,
+) -> SkillSource:
+    return SkillService(db).get_script_source(workspace_id, name, relative_path)

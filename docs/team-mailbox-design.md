@@ -37,6 +37,10 @@
 
 ## 4. 执行模型
 
+> 第 5 步（docs/short-transaction-design.md §9、§10、§18）起，队友一侧改为持久化执行：激活的每一步是工作单元网关里的一个短事务，
+> 认领与续跑由每进程一个的调度器（runtime/scheduler.py）负责，收件认领即入史，历史在 team_member_messages。下面 4.2、4.3 与
+> 第 6、8 节按第 5 步改写；lead 一侧（4.4）第 7 步再改。
+
 ### 4.1 激活复用后台执行
 
 `runtime/execution.py` 的租约、心跳、offset 预留、run_end、进程内注册表、进程关闭对租约存储（RunLeases）泛化：
@@ -46,35 +50,34 @@ lead 回合用 TurnLeases（session_turns），队友激活用 ActivationLeases�
 激活的运行边界（TeammateLaunch）在激活开始时由 `AgentRuntime.teammate_launch` 按会话当前的 lead 配置算出：
 工具名单与 Skill 白名单继承 lead，作用域工具（MCP）按成员规格继承，记忆继承会话最近一轮 lead 回合冻结的正文；
 极速模式解析失败，按激活失败收尾。进程关闭开始后（`stop_accepting_executions`）不再启动新执行。
+第 5 步起激活的执行体是 runtime/teammate.py 的 TeammateRunner，不持有数据库会话；激活没走到终态（被取消、进程关闭、
+执行体异常退出）时只交还租约、不写 run_end，调度器原地续跑，事件流接着写。
 
 ### 4.2 单实例与唤醒
 
-- 认领：锁成员行，status=working 且没有执行中的激活（activation_id 为空，或该激活已不是 running，
-  或租约已过期）时，新建激活并写 activation_id。命中才启动后台执行。
-- 投递：`TeamService.send_message` 同一事务里 INSERT 消息，收件人是 idle 的队友时条件 UPDATE 成 working。
-  提交之后交给后台任务 `kick` 本会话：认领所有 working 且没有执行中激活的队友；收件人是 lead 时 `kick_lead`。
-  团队工具不等唤醒完成就返回：调用方（lead 回合、队友工作周期）开着长事务，同步等唤醒会等到自己头上
-  （见 docs/team-wake-lead-deadlock.md）。后台唤醒登记在进程内，关停时限时等完，超时取消，由兜底补上。
-- 转空闲（防丢失唤醒）：锁成员行，仍有未读就继续干活；没有才置 idle、激活置 completed，同一事务提交。
-  发送方在此之前提交的消息一定被看到；在此之后提交的消息会把成员改回 working，
-  发送方随后的认领因激活已不是 running 而成功。
-- 兜底：`run_reaper_loop` 每轮之后执行 `TeamRuntime.sweep()`：回收租约过期的激活（置 interrupted，
-  成员保持 working），认领 working 且无执行中激活的队友，对有未读且空闲的 lead 会话 `kick_lead`。
+- 写者槽：每成员至多一个 queued / running 的激活（部分唯一索引 uq_team_activations_active_member）。
+- 投递：`TeamService.send` 同一事务里锁收件人成员行、INSERT 消息；收件人空闲时改回 working，working 且没有活跃激活时建
+  queued 激活，以唤醒提示（WakeHint）交回。团队写工具是事务型工具，提交后网关把提示交给本进程调度器，工具里不等任何唤醒。
+- 认领：调度器等提示或每 `AGENTOS_RUN_SCHEDULER_POLL_SECONDS` 轮询一次，按本进程剩余额度（`AGENTOS_RUN_MAX_LOCAL_EXECUTIONS`）
+  `FOR UPDATE SKIP LOCKED` 认领 queued 与租约过期的激活，启动后台执行；提示丢了只多一个轮询周期。
+- 转空闲（防丢失唤醒）：周期收尾锁成员行后看未读，仍有该处理的就继续；没有才置 idle、激活 completed，同一事务提交。
+  发送方在此之前提交的消息一定被看到；在此之后提交的消息看到激活已结束，自己建新的 queued 激活。
+- 不再有成员一侧的兜底扫描：待认领的激活本身就是持久化的工作，过期的由调度器续跑；尝试次数到 `AGENTOS_RUN_MAX_ATTEMPTS`
+  转 failed（crash_loop），成员转空闲并通知 lead。
 
 ### 4.3 一次激活
 
-循环若干个工作周期，每个周期：
-1. 读 history（空则用 prompt 起首条），补身份块；
-2. 认领收件箱：`SELECT … FOR UPDATE SKIP LOCKED` 取未读、标已读、格式化后追加为 user 消息；
-   收到 lead 的消息时 autonomous_cycles 清零；
-3. ReAct（上限 TEAMMATE_MAX_ROUNDS），每轮开始照旧认领任务，第 2 轮起再排空一次收件箱；
-4. 写回 history、已读标记、autonomous_cycles，同一事务提交（至少一次投递）；
-5. 成员已关停（握手批准）则退出；否则尝试转空闲，转成功时给 lead 发 idle_notification（本周期最终答复）。
+循环若干个工作周期，每个周期跑 ReAct（上限 TEAMMATE_MAX_ROUNDS），每一步各是一个带激活围栏的工作单元：
+1. 每轮开头（含第 1 轮）是轮次边界：没有历史时先写身份块与初始任务；认领未读（每次至多 20 条、正文 2 万字，超出留给下一轮）
+   与可认领任务，写进历史，同一次提交（认领即入史，不再回滚重投）；收到 lead 的消息时 autonomous_cycles 清零；
+2. assistant 消息一行；工具调用的记录与结果行同一次提交（事务型工具的业务写入也在其中）；
+3. 周期收尾：锁成员行，autonomous_cycles 加一；已关停则结束；还有 lead 的未读、或自主周期没用尽且有未读，则继续下一个周期；
+   否则原子转空闲并给 lead 发 idle_notification（本周期最终答复）。
 
-autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时直接转空闲并在通知里说明等待 lead 指示，
-防止队友之间互相对话无限循环；单次激活最多 TEAMMATE_MAX_CYCLES_PER_ACTIVATION 个周期，到达后结束激活、
-成员保持 working，交给扫描器续跑。激活失败时成员置 idle，给 lead 发失败通知，不自动重试。
-进程关闭中断的激活置 interrupted，本周期未提交的工作回滚，消息重回未读，由其他进程或重启后续跑。
+autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息能让它继续，通知里说明等待 lead 指示，
+防止队友之间互相对话无限循环；单次激活最多 TEAMMATE_MAX_CYCLES_PER_ACTIVATION 个周期，到达后还有未读时结束本激活、
+建确定性 ID 的后继激活接着干。激活失败时成员置 idle，给 lead 发失败通知，不自动重试，已入史的内容保留。
+进程关闭或崩溃时激活按最后提交的阶段续跑（见 docs/short-transaction-design.md §10.1）。
 
 ### 4.4 lead 收件与自动回合
 
@@ -107,26 +110,28 @@ autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时直接转空闲并在
 
 ## 6. 工具与端口
 
-- TeamCreate、TeamSpawn、SendMessage 的写入经 `TeamMailbox` 端口（harness/app/ports.py，实现是
-  runtime/team.py 的 TeamRuntime，组装根 `Harness.team_mailbox`）在独立短事务里提交，提交后才唤醒收件人；
-  不走调用方回合的长事务，否则收件人看不到消息，回合内对收件人成员行的锁也会一直挂着。
-  唤醒交给后台任务，工具不等它完成。
+- 团队工具（TeamCreate、TeamSpawn、SendMessage、TeamList、ListMessages）第 5 步起是事务型工具（harness/adapters/tools/builtin/team.py，
+  `apply(db, args, ctx)`）：队友在自己激活的工作单元里执行；lead 在第 6 步之前仍持长事务，工具在属于 lead 执行、不带围栏的
+  网关里各自一个短事务提交，不走回合的长事务（收件人立即看得到，回合也不持收件人成员行的锁）。唤醒以提示交给调度器。
+  TeamMailbox 端口已删除。
 - lead 收件经 `LeadInbox` 端口（实现 TeamLeadInbox，组装根 `Harness.lead_inbox`），已读标记随回合事务提交。
-- 删除 ReadInbox：收件改为自动注入。TeamList、ListMessages 只读，照旧用回合的数据库会话。
+- 删除 ReadInbox：收件改为自动注入。
 - SendMessage 新增 request_id、approve 两个字段，仅关停回应使用。
 
 ## 7. 常量与上限
 
 | 名称 | 位置 | 值 | 含义 |
 | --- | --- | --- | --- |
-| TEAMMATE_MAX_ROUNDS | runtime/subagent.py | 12 | 一个工作周期的 ReAct 轮次上限 |
-| TEAMMATE_MAX_CYCLES_PER_ACTIVATION | runtime/subagent.py | 5 | 一次激活最多连续的工作周期，到达后交给下一次激活 |
+| TEAMMATE_MAX_ROUNDS | runtime/teammate.py | 12 | 一个工作周期的 ReAct 轮次上限 |
+| TEAMMATE_MAX_CYCLES_PER_ACTIVATION | runtime/teammate.py | 5 | 一次激活最多连续的工作周期，到达后还有未读时交给后继激活 |
+| INBOX_CLAIM_LIMIT、INBOX_CLAIM_MAX_CHARS | team/service.py | 20、20000 | 每个轮次边界至多认领的收件条数与正文字数 |
 | TEAMMATE_MAX_AUTONOMOUS_CYCLES | team/service.py | 8 | 没收到 lead 消息时最多连续完成的周期，到达后只被 lead 唤醒 |
 | AGENTOS_TEAM_MAX_AUTO_TURNS | core/config.py | 5 | 没有用户发言时 lead 自动回合的上限，0 表示不自动触发 |
 
 ## 8. 已知边界
 
-- 队友激活没有单独的取消接口：要停下某个队友，由 lead 发关停请求；进程关闭会中断激活，未提交的周期重做。
+- 队友激活没有单独的取消接口：要停下某个队友，由 lead 发关停请求；进程关闭只交还租约，激活由其他进程或重启后按阶段续跑。
+- 第 5 步之前遗留的 working 成员若没有活跃激活（旧回收留下的 interrupted 激活），调度器不会认领它，下一条发给它的消息才会建激活。
 - 队友并发不设上限，成本随队友人数线性增长；派生多少个由 lead 决定。
 - 用户发言抢占自动回合时，若恰好在中断与准入之间又起了一个自动回合（周期兜底或队友通知触发），
   用户这次发言会得到 409，重发即可。

@@ -29,13 +29,13 @@ from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
     LeadInbox,
+    LeadWaker,
     ModelClient,
     ModelConnectionError,
     ModelResolver,
     ModelStatusError,
     ResolvedModel,
     SubAgentLauncher,
-    TeamMailbox,
     ToolCallReviewer,
 )
 from harness.app.session_port import SessionStore, StoredSession, StoredTurn
@@ -67,7 +67,7 @@ from runtime.turn_config import TurnConfiguration, configure_turn
 from task.actions import TaskSnapshots
 from team.service import TeamService
 from team_definition.service import TeamDefinitionService, TeamLaunchRoster
-from tools.actions import ToolCallRecords
+from tools.actions import ToolCallRecords, UnitOfWorkFactory
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,8 @@ class AgentRuntime:
         tool_resolver: TurnToolResolver,
         compact_model: Callable[[], ResolvedModel],
         subagents: SubAgentLauncher,
-        team: TeamMailbox,
+        unit_of_work: UnitOfWorkFactory,
+        lead_waker: LeadWaker,
         lead_inbox: LeadInbox,
         session_factory: SessionFactory,
         rebuild: Callable[[AsyncSession], AgentRuntime],
@@ -123,8 +124,9 @@ class AgentRuntime:
         reviewer 与 permission_rules 共用同一份权限规则；models 按会话解析主模型与压缩模型；
         tools 是平台工具集，tool_resolver 在后台执行体里每回合解析一次作用域工具；
         compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
-        subagents 是 Agent 工具用的子代理启动器，team 是团队邮箱（团队工具的写入与唤醒，回合完成后
-        据此唤醒 lead 处理回合期间到达的队友消息），lead_inbox 是绑定本数据库会话的 lead 收件箱，
+        subagents 是 Agent 工具用的子代理启动器；unit_of_work 按事件总线构造属于本执行的工作单元网关，
+        事务型工具（任务、团队）与读库经它；lead_waker 在回合完成后唤醒 lead 处理回合期间到达的队友消息
+        （第 7 步由终态脚本建后继回合取代）；lead_inbox 是绑定本数据库会话的 lead 收件箱，
         session_factory 为后台执行打开独立数据库会话。rebuild 在独立会话里重建运行时：
         组装根只把构造时显式注入的客户端、记忆与会话存储带进去，默认实现绑定新会话重建。
         """
@@ -143,7 +145,8 @@ class AgentRuntime:
         self.tools = tools
         self.tool_resolver = tool_resolver
         self.subagents = subagents
-        self.team = team
+        self.unit_of_work = unit_of_work
+        self.lead_waker = lead_waker
         self.lead_inbox = lead_inbox
         self._session_factory = session_factory
         self._rebuild = rebuild
@@ -155,7 +158,7 @@ class AgentRuntime:
         if llm is not None:
             model = ResolvedModel.from_client(llm)
         self.configuration = TurnConfiguration.for_lead(
-            db, tools=tools, subagents=subagents, team=team, model=model
+            db, tools=tools, subagents=subagents, unit_of_work=unit_of_work, model=model
         )
         # 执行之外(准入、交互取消)没有订阅方,事件直接丢弃;执行内由 bind_execution 替换。
         self.bus: StreamBus = NullStreamBus()
@@ -184,7 +187,7 @@ class AgentRuntime:
             models=self.models,
             tools=self.tools,
             subagents=self.subagents,
-            team=self.team,
+            unit_of_work=self.unit_of_work,
             injected=self.llm,
             resolved=resolved,
         )
@@ -345,8 +348,10 @@ class AgentRuntime:
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
+        # 先解析作用域工具（MCP 走网络），再读库：网络往返不落在读事务里。
+        resolved = await self._resolve_scope()
         session = await self.sessions.get_required(session_id)
-        await self._configure_agent(session, await self._resolve_scope())
+        await self._configure_agent(session, resolved)
         if self.configuration.turbo:
             raise AgentException.message("极速模式不能运行团队成员，请切换标准模式后再给它发消息")
         parent_names = self.configuration.tools.names
@@ -482,7 +487,7 @@ class AgentRuntime:
             if memory_ticket is not None:
                 await self.memory.after_commit(memory_ticket)
             # 会话已回到 idle 并提交：本回合最后一轮之后才到达的队友消息由自动回合接着处理。
-            await self.team.wake_lead(session_id)
+            await self.lead_waker.wake_lead(session_id)
         except LeaseLostError:
             # 已被用户取消或被回收:终态由清除租约的一方写入,这里只放弃未提交的修改。
             await self.db.rollback()
@@ -671,7 +676,7 @@ class AgentRuntime:
             )
             if memory_ticket is not None:
                 await self.memory.after_commit(memory_ticket)
-            await self.team.wake_lead(session_id)
+            await self.lead_waker.wake_lead(session_id)
         except LeaseLostError:
             await self.db.rollback()
             logger.info(

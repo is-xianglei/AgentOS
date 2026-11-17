@@ -123,6 +123,9 @@ order by xact_start;
 
 ### 8.2 工具调用里的唤醒交给后台任务
 
+> 已被持久化执行取代（docs/short-transaction-design.md §18 第 5 步）：队友激活的每一步是独立的短事务，团队写工具是事务型工具，
+> 唤醒以提示交给每进程一个的调度器；`_pending_wakes`、`wait_pending_wakes`、`_wake_in_background` 已删除。下文记录的是当时的修复。
+
 - `runtime/team.py:249` `_wake_in_background`：`spawn`、`send` 提交投递后把 `_after_delivery` 交给后台任务，工具立即返回，
   「开着事务等另一个事务」这条 Python 里的边没有了。
 - `TeamRuntime` 由组装根按需现建，登记放在模块级：`runtime/team.py:49` `_pending_wakes` 持任务强引用，

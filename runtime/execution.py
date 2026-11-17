@@ -91,13 +91,17 @@ async def run_in_session[T](
 
 
 class RunTermination(Protocol):
-    """持有者收尾的结果:执行的业务状态与为 run_end 分配的 offset。"""
+    """持有者收尾的结果:执行的业务状态与为 run_end 分配的 offset。
+
+    offset 为 None 表示运行没走到终态、租约已交还(队友激活被取消或执行体异常退出),由调度器续跑,
+    事件流不写 run_end。
+    """
 
     @property
     def status(self) -> str: ...
 
     @property
-    def offset(self) -> int: ...
+    def offset(self) -> int | None: ...
 
 
 class RunLeases(Protocol):
@@ -170,7 +174,7 @@ class TurnLeases:
 class ActivationLeases:
     """队友激活的租约存储:team_activations 上的租约,经团队服务读写。
 
-    中断时没有半截回答要补写:激活的长事务回滚后,本周期读过的消息重回未读,下次认领重做这个周期。
+    中断时没有半截回答要补写:激活每一步都已落库;没走到终态的只交还租约,调度器按阶段续跑(§6.3)。
     第 2 步过渡期在独立短会话里经 run_sync 调用同步的 TeamService(docs/short-transaction-design.md §18)。
     """
 
@@ -266,7 +270,7 @@ class _Execution:
 
 # 进程内注册表:同一 turn 不重复启动,任务结束由 done 回调移除。
 _executions: dict[UUID, _Execution] = {}
-# 进程关闭开始后不再启动新执行:收尾中的执行体可能还会唤醒队友或 lead,它们的租约留给其他进程回收。
+# 进程关闭开始后不再启动新执行:收尾中的执行体可能还会唤醒 lead,租约留给其他进程续跑或回收。
 _shutting_down = False
 
 
@@ -287,10 +291,11 @@ async def launch_activation_execution(
     activation_id: UUID,
     session_id: int,
     owner: str,
+    start_offset: int,
     body: Callable[[RunStreamBus], Awaitable[None]],
 ) -> ExecutionHandle:
-    """队友激活的租约已提交后启动后台执行;新建的激活 offset 从 0 开始。"""
-    return await _launch(activation_id, session_id, owner, 0, body, ACTIVATION_LEASES)
+    """调度器认领激活并提交后启动后台执行;续跑的激活 offset 接着上次已分配的。"""
+    return await _launch(activation_id, session_id, owner, start_offset, body, ACTIVATION_LEASES)
 
 
 async def _launch(
@@ -462,6 +467,10 @@ async def _finish(execution: _Execution) -> None:
         # 租约保留到过期,由孤儿回收补写 run_end 并收尾。
         logger.exception("执行收尾失败，等待租约过期后回收", extra={"turn_id": turn_key})
         return
+    if termination.offset is None:
+        # 运行没走到终态,租约已交还:由调度器续跑,事件流接着写,不写 run_end。
+        logger.info("执行未走到终态，租约已交还等待续跑", extra={"turn_id": turn_key})
+        return
     execution.termination = termination
     event = RunEvent.run_end(turn_key, run_end_status(termination.status), cancelled=cancelled)
     try:
@@ -593,6 +602,15 @@ async def shutdown_executions(timeout: float = LOCAL_STOP_TIMEOUT_SECONDS) -> No
     if tasks:
         await asyncio.wait(tasks, timeout=timeout)
         logger.info("进程退出，已取消本进程执行任务", extra={"count": len(tasks)})
+
+
+def local_execution_count() -> int:
+    """本进程执行中的运行数(lead 回合与队友激活),调度器据此计算还能认领多少。"""
+    return sum(
+        1
+        for execution in _executions.values()
+        if execution.task is not None and not execution.task.done()
+    )
 
 
 def local_execution_task(turn_id: UUID) -> asyncio.Task[None] | None:

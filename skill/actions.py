@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import SKILL_EXEC_INTERPRETERS, settings
 from core.errors import AgentException
 from core.executor import ExecResult, Executor
+from harness.domain.tool import ScriptReader
 from skill.bundle import (
     SKILL_MD,
     ParsedSkill,
@@ -40,7 +41,12 @@ from skill.bundle import (
 )
 from skill.models import SkillRecord
 from skill.schemas import SkillDetailResponse, SkillValidateResult
-from skill.service import SkillService, SkillSource
+from skill.service import (
+    SkillService,
+    SkillSource,
+    read_enabled_skill_content,
+    read_script_source,
+)
 
 # 解压上限按实际读出的字节累计,防 zip 炸弹伪造 header 中的 file_size。
 MAX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
@@ -378,11 +384,9 @@ async def export_zip(db: AsyncSession, workspace_id: int, skill_id: int) -> Skil
     return SkillArchive(name=source.name, data=build_skill_zip(bundle))
 
 
-async def load_body(db: AsyncSession, workspace_id: int, name: str) -> str:
-    """取已启用 skill 的 SKILL.md 正文,剥离 frontmatter(避免把 YAML 头喂给模型)。"""
-    content = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).get_enabled_content(workspace_id, name)
-    )
+async def load_body(read: ScriptReader, workspace_id: int, name: str) -> str:
+    """取已启用 skill 的 SKILL.md 正文,剥离 frontmatter(避免把 YAML 头喂给模型);原文经读脚本取。"""
+    content = await read(read_enabled_skill_content, workspace_id, name)
     return parse_skill_md(content).body
 
 
@@ -390,7 +394,7 @@ async def load_body(db: AsyncSession, workspace_id: int, name: str) -> str:
 
 
 async def run_script(
-    db: AsyncSession,
+    read: ScriptReader,
     workspace_id: int,
     name: str,
     relative_path: str,
@@ -399,7 +403,10 @@ async def run_script(
     *,
     executor: Executor,
 ) -> ExecResult:
-    """把整个 bundle 物化到临时目录后执行 scripts/ 下脚本,cwd 为 skill 根。"""
+    """把整个 bundle 物化到临时目录后执行 scripts/ 下脚本,cwd 为 skill 根。
+
+    skill 内容经读脚本取出，读事务在执行脚本之前就已结束。
+    """
     if not settings.skill_exec_enabled:
         raise AgentException.message(
             "skill 脚本执行已被禁用(AGENTOS_SKILL_EXEC_ENABLED=false)"
@@ -411,9 +418,7 @@ async def run_script(
     interpreter = SKILL_EXEC_INTERPRETERS.get(ext)
     if not interpreter:
         raise AgentException.message(f"脚本扩展名 {ext!r} 不在解释器白名单内,拒绝执行")
-    source = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).get_script_source(workspace_id, name, rel)
-    )
+    source = await read(read_script_source, workspace_id, name, rel)
 
     workdir = tempfile.mkdtemp(prefix="skillrun-")
     try:

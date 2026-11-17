@@ -141,6 +141,12 @@ class Settings(BaseSettings):
     run_lease_seconds: int = Field(default=90, ge=15)
     # 孤儿回收扫描间隔(启动时另执行一次)。
     run_reaper_interval_seconds: float = Field(default=15, gt=0)
+    # 调度器轮询间隔:唤醒提示丢了最多晚这么久被认领(docs/short-transaction-design.md §9)。
+    run_scheduler_poll_seconds: float = Field(default=1, gt=0)
+    # 本进程同时执行的运行上限,调度器只认领跑得动的运行。
+    run_max_local_executions: int = Field(default=32, ge=1)
+    # 单个运行的执行尝试上限,到上限转 failed(crash_loop)。
+    run_max_attempts: int = Field(default=3, ge=1)
 
     # --- Team 邮箱 -----------------------------------------------------------
     # 没有用户发言时,队友消息最多连续触发几个 lead 自动回合;到上限后消息留在收件箱,等用户下次发言。

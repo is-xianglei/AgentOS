@@ -1,5 +1,7 @@
 """delegate 档位的工具策略矩阵,以及 TeamSpawn 在派遣时校验 agent_type。"""
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -78,45 +80,66 @@ def test_runtime_validation_reports_team_spawn_agent_type_error() -> None:
     assert _ALLOWED_TEXT in exc_info.value.details["errors"][0]["msg"]
 
 
-class _RecordingMailbox:
-    """团队邮箱替身：记下 TeamSpawn 派生的成员参数，不做 I/O。"""
+class _RecordingTeamService:
+    """团队服务替身：记下 TeamSpawn 派生的成员参数，不落库。"""
 
-    def __init__(self) -> None:
-        self.spawned: list[dict[str, Any]] = []
+    spawned: list[dict[str, Any]] = []
 
-    async def spawn(self, session_id: int, **kwargs: Any) -> dict[str, Any]:
+    def __init__(self, db: Any) -> None:
+        pass
+
+    def spawn_member(self, session_id: int, **kwargs: Any) -> tuple[Any, Any]:
         self.spawned.append(kwargs)
-        return {}
+        member = SimpleNamespace(
+            id=1,
+            session_id=session_id,
+            team_id=None,
+            name=kwargs["name"],
+            role=kwargs["role"],
+            status="working",
+            agent_type=kwargs["agent_type"],
+            agent_id=None,
+            prompt=kwargs["prompt"],
+            activation_id=None,
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        return member, SimpleNamespace(wake=())
 
 
-def _ctx(team: Any) -> ToolContext:
-    return ToolContext(session_id=1, db=None, principal_name="lead", team=team)
+@pytest.fixture
+def team_service(monkeypatch: pytest.MonkeyPatch) -> type[_RecordingTeamService]:
+    _RecordingTeamService.spawned = []
+    monkeypatch.setattr(team_tools, "TeamService", _RecordingTeamService)
+    return _RecordingTeamService
 
 
-async def test_team_spawn_with_invalid_agent_type_never_reaches_team_mailbox() -> None:
-    mailbox = _RecordingMailbox()
+def _ctx() -> ToolContext:
+    return ToolContext(session_id=1, principal_name="lead")
+
+
+def test_team_spawn_with_invalid_agent_type_never_reaches_team_service(team_service) -> None:
     payload = {"name": "w", "role": "执行", "prompt": "干活", "agent_type": "Reviewer"}
 
-    output = (await team_tools.TeamSpawnTool().execute(payload, _ctx(mailbox))).text
+    output = team_tools.TeamSpawnTool().parse_arguments(payload)
 
-    assert output.startswith("error:")
+    assert isinstance(output, str) and output.startswith("error:")
     assert "队友子代理类型无效" in output
-    assert mailbox.spawned == []
+    assert team_service.spawned == []
 
 
 @pytest.mark.parametrize("agent_type", [item.value for item in AgentType])
-async def test_team_spawn_accepts_every_builtin_agent_type(agent_type: str) -> None:
-    mailbox = _RecordingMailbox()
+def test_team_spawn_accepts_every_builtin_agent_type(team_service, agent_type: str) -> None:
     args = team_tools.TeamSpawnInput(name="w", role="执行", prompt="干活", agent_type=agent_type)
 
-    await team_tools.TeamSpawnTool().run(args, _ctx(mailbox))
+    team_tools.TeamSpawnTool().apply(SimpleNamespace(), args, _ctx())
 
-    assert mailbox.spawned[0]["agent_type"] == agent_type
+    assert team_service.spawned[0]["agent_type"] == agent_type
 
 
-async def test_team_spawn_without_mailbox_raises_instead_of_writing_turn_transaction() -> None:
-    """团队写入只经注入的团队邮箱；执行上下文没有邮箱属装配错误，不回落到回合事务。"""
-    args = team_tools.TeamSpawnInput(name="w", role="执行", prompt="干活")
-
-    with pytest.raises(AgentException, match="当前执行没有团队邮箱"):
-        await team_tools.TeamSpawnTool().run(args, _ctx(None))
+async def test_team_spawn_outside_unit_of_work_raises_instead_of_writing_elsewhere() -> None:
+    """团队写工具只在调用方的工作单元里执行；不经工作单元直接执行属装配错误，不回落到别的事务。"""
+    with pytest.raises(AgentException, match="事务型工具须在工作单元里执行"):
+        await team_tools.TeamSpawnTool().execute(
+            {"name": "w", "role": "执行", "prompt": "干活"}, _ctx()
+        )

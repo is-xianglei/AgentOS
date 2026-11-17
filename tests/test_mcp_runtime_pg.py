@@ -28,7 +28,7 @@ from runtime.interaction_flow import InteractionFlow
 from session.models import SessionRecord
 from tests.fixtures.scoped_tools import FakeScopedTool
 from tools.models import ToolCallRecord
-from tools.actions import ToolExecutor
+from tools.actions import CallSite, SessionBinding, ToolExecutor
 from tools.service import ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
@@ -113,15 +113,29 @@ async def test_tool_calls_source_and_error_persist(pg, monkeypatch: pytest.Monke
     failing.source = "mcp:github"
     platform = default_harness().tools
     policies = ToolSet((*platform.tools, failing, ok))
-    executor = ToolExecutor(pg.db, policies, policies)
+    executor = ToolExecutor(policies, policies)
+    binding = SessionBinding(pg.db, None)
+
+    def ledger(name: str):
+        site = CallSite(pg.session_id, name, None, None, None, policies.source_of(name), None)
+        return binding.ledger(site)
 
     await pg.db.run_sync(
         lambda db: ToolService(db).start_call(
             pg.session_id, "Read", {"file_path": "/a"}, source=policies.source_of("Read")
         )
     )
-    await executor.run(pg.session_id, failing.name, {"query": "x"}, profile="lead")
-    await executor.run(pg.session_id, ok.name, {"query": "y"}, profile="lead")
+    await executor.run(
+        pg.session_id,
+        failing.name,
+        {"query": "x"},
+        ledger=ledger(failing.name),
+        read=None,
+        profile="lead",
+    )
+    await executor.run(
+        pg.session_id, ok.name, {"query": "y"}, ledger=ledger(ok.name), read=None, profile="lead"
+    )
     await pg.db.flush()
     pg.db.expire_all()
 

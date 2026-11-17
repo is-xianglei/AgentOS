@@ -41,12 +41,12 @@ from harness.app.mcp_port import McpServerConnector, OAuthStateStore
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
     LeadInbox,
+    LeadWaker,
     ModelClient,
     ModelResolver,
     ResolvedModel,
     ScopedToolProvider,
     SubAgentLauncher,
-    TeamMailbox,
     ToolCallReviewer,
 )
 from harness.app.session_port import SessionStore, TurnTermination
@@ -56,11 +56,13 @@ from harness.app.uow_port import DetachedUnitOfWork, FenceCheck, SchedulerHints,
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import ScopedGrant
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
-from permission.actions import PermissionRules
+from permission.actions import PermissionEvaluator, PermissionReads, PermissionRules
 from runtime.agent import AgentRuntime
-from runtime.execution import cancel_turn, new_lease_owner
+from runtime.execution import cancel_turn, lease_seconds, new_lease_owner
+from runtime.scheduler import RunScheduler
 from runtime.subagent import SessionFactory, SubAgentRunner
 from runtime.team import TeamLeadInbox, TeamRuntime
+from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
 from session.actions import DatabaseSessionStore
 from session.service import fence_turn
@@ -93,11 +95,29 @@ def sql_unit_of_work(
 
 
 def detached_unit_of_work(sessions: SessionMaker) -> DetachedUnitOfWork:
-    """不属于任何执行的网关：进程级组件（MCP OAuth 存储）执行与运行无关的短事务。
+    """不属于任何执行的网关：进程级组件（MCP OAuth 存储、调度器认领）执行与运行无关的短事务。
 
     没有围栏、事件出口与调度器提示口：写脚本直接返回值，交回 Outcome 在提交前报错回滚。
     """
     return DetachedSqlUnitOfWork(sessions)
+
+
+def run_scheduler_for(sessions: SessionMaker) -> RunScheduler:
+    """按会话工厂构造调度器：认领经不属于任何执行的网关，额度与重试上限取 Settings。"""
+    return RunScheduler(
+        uow=detached_unit_of_work(sessions),
+        new_owner=new_lease_owner,
+        poll_seconds=settings.run_scheduler_poll_seconds,
+        max_local=settings.run_max_local_executions,
+        lease_seconds=lease_seconds,
+        max_attempts=settings.run_max_attempts,
+    )
+
+
+@cache
+def run_scheduler() -> RunScheduler:
+    """进程级调度器（每进程一个）：网关提交后的唤醒提示交给它，lifespan 启停它的认领循环。"""
+    return run_scheduler_for(AsyncSessionLocal)
 
 
 def _mcp_http() -> McpHttpFactory:
@@ -213,32 +233,41 @@ class Harness:
     - tools：平台工具集（进程级），按档位裁剪以它为底；按名查策略查本回合的策略全集；
     - scoped_tools：作用域工具来源（如 MCP），主 Agent 运行时每回合经 TurnToolResolver 解析；
       为空时不做任何 I/O，策略全集就是 tools；
-    - session_factory：打开独立数据库会话，后台执行、队友激活、并发成员与子代理启动器用它；
+    - session_factory：打开独立数据库会话，后台执行、队友激活的准备、并发成员与子代理启动器用它，
+      工作单元网关（unit_of_work）也用它开短会话；
+    - scheduler：本进程调度器的提示口，网关提交后把唤醒提示交给它；
     - sessions、memory、models、permissions：按数据库会话构造会话存储、记忆、模型解析器与权限规则；
-    - main_reviewer、subagent_reviewer：基于同一份权限规则构造主 Agent 与子代理的工具调用审核员；
+    - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员
+      （lead 与子代理用长事务里的 PermissionRules，队友用读脚本的 PermissionReads）；
     - compact_model：会话没有解析出压缩模型时现建的模型；
     - subagent_model：.env 端点上按子代理规格覆盖的模型名，None 表示沿用场景模型；
     - subagent_launcher：按本装配构造 Agent 工具用的子代理启动器；
-    - team_mailbox：按本装配构造团队邮箱（团队工具的写入与唤醒），内置实现是 team_runtime()；
+    - lead_waker：按本装配构造 lead 唤醒（回合完成后、调度器收到给 lead 的提示时调用），内置实现是
+      team_runtime()，第 7 步删除；
     - lead_inbox：按数据库会话构造 lead 收件箱，已读标记随该会话的事务提交；
     - mcp_connector：MCP 管理入口用的连接器工厂（探测、缓存失效），None 表示本装配不提供 MCP 管理。
     """
 
     tools: ToolSet
     session_factory: SessionFactory
+    scheduler: SchedulerHints
     sessions: Callable[[AsyncSession], SessionStore]
     memory: Callable[[AsyncSession], MemoryProvider]
     models: Callable[[AsyncSession], ModelResolver]
     permissions: Callable[[AsyncSession], PermissionRules]
-    main_reviewer: Callable[[PermissionRules], ToolCallReviewer]
-    subagent_reviewer: Callable[[PermissionRules], ToolCallReviewer]
+    main_reviewer: Callable[[PermissionEvaluator], ToolCallReviewer]
+    subagent_reviewer: Callable[[PermissionEvaluator], ToolCallReviewer]
     compact_model: Callable[[], ResolvedModel]
     subagent_model: Callable[[SubAgentSpec], str | None]
     subagent_launcher: Callable[[Harness], SubAgentLauncher]
-    team_mailbox: Callable[[Harness], TeamMailbox]
+    lead_waker: Callable[[Harness], LeadWaker]
     lead_inbox: Callable[[AsyncSession], LeadInbox]
     scoped_tools: tuple[ScopedToolProvider, ...] = ()
     mcp_connector: Callable[[], McpServerConnector] | None = None
+
+    def unit_of_work(self, bus: RunBus) -> UnitOfWork:
+        """属于一次执行的工作单元网关：会话来自本装配的 session_factory，提交后的提示交给本装配的调度器。"""
+        return sql_unit_of_work(self.session_factory, bus=bus, hints=self.scheduler)
 
     def agent_runtime(
         self,
@@ -291,16 +320,17 @@ class Harness:
             tool_resolver=self.tool_resolver(),
             compact_model=self.compact_model,
             subagents=self.subagent_launcher(self),
-            team=self.team_mailbox(self),
+            unit_of_work=self.unit_of_work,
+            lead_waker=self.lead_waker(self),
             lead_inbox=self.lead_inbox(db),
             session_factory=self.session_factory,
             rebuild=rebuild,
         )
 
     def team_runtime(self) -> TeamRuntime:
-        """团队邮箱运行时：团队工具的写入与唤醒、队友激活、lead 自动回合与周期兜底。
+        """团队运行时：队友激活的启动（调度器认领之后）、lead 自动回合与 lead 的周期兜底。
 
-        队友激活与自动回合以会话所有者的身份运行，lead 运行时与子代理运行器都按本装配现建；
+        队友激活与自动回合以会话所有者的身份运行，lead 运行时、子代理运行器与队友执行体都按本装配现建；
         无状态，每次现建即可。
         """
 
@@ -310,8 +340,24 @@ class Harness:
         return TeamRuntime(
             session_factory=self.session_factory,
             runners=self.subagent_runner,
+            teammates=self.teammate_runner,
             lead=lead,
             max_auto_turns=settings.team_max_auto_turns,
+        )
+
+    def teammate_runner(self, bus: RunBus) -> TeammateRunner:
+        """队友激活的执行体：工作单元属于这次激活的执行。"""
+        return self.teammate_runner_on(self.unit_of_work(bus), bus)
+
+    def teammate_runner_on(self, uow: UnitOfWork, bus: RunBus) -> TeammateRunner:
+        """在给定的工作单元上装配队友执行体：权限判定经它的读脚本，不借用任何长事务。
+
+        生产路径由 teammate_runner 给出本执行的网关；黄金测试给记账网关。
+        """
+        return TeammateRunner(
+            uow=uow,
+            bus=bus,
+            reviewer=self.subagent_reviewer(PermissionReads(uow)),
         )
 
     def tool_resolver(self) -> TurnToolResolver:
@@ -355,7 +401,7 @@ class Harness:
             models=self.models(db),
             tools=self.tools,
             subagent_model=self.subagent_model,
-            team=self.team_mailbox(self),
+            unit_of_work=self.unit_of_work,
         )
 
     def workflow_runtime(
@@ -489,6 +535,7 @@ def builtin_harness() -> Harness:
     return Harness(
         tools=tools,
         session_factory=AsyncSessionLocal,
+        scheduler=run_scheduler(),
         sessions=DatabaseSessionStore,
         memory=BuiltinMemoryProvider,
         models=DatabaseModelResolver,
@@ -502,7 +549,7 @@ def builtin_harness() -> Harness:
         compact_model=_env_compact_model,
         subagent_model=resolve_subagent_model,
         subagent_launcher=IsolatedSubAgentLauncher,
-        team_mailbox=Harness.team_runtime,
+        lead_waker=Harness.team_runtime,
         lead_inbox=TeamLeadInbox,
         scoped_tools=_scoped_tool_sources(),
         mcp_connector=mcp_connector,

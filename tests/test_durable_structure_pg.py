@@ -4,21 +4,19 @@
 - 建写者槽索引前先查违反行：同会话两个活跃轮次时 upgrade 失败并列出，不改数据；
 - 写者槽：同会话第二个活跃轮次、同成员第二个活跃激活插入被拒；终态与软删的行不占槽；
 - 账本键：同一 (run_id, caller_key, tool_use_id) 第二条撞唯一键，发起方不同可共存，键三列须同有同无；
-- team_members.history 回填成 team_member_messages，顺序与内容一致；无法回填的成员列出后失败；
-- 双写：周期收尾写回 history 时追加表随之追加、不是末尾追加时整段重写、新表收不下时旧字段照常写回。
+- team_members.history 回填成 team_member_messages，顺序与内容一致；无法回填的成员列出后失败。
+第 3 步的历史双写在第 5 步随读路径切换删除，逐步追加由 tests/test_activation_uow_pg.py 覆盖。
 整个用例包在外层事务里，结束时回滚，迁移的 DDL 与测试数据一起撤销；连接设 application_name 与 lock_timeout，
 拿不到锁即报错，不堵住共享开发库。
 """
 
 import importlib.util
 import json
-import logging
 import uuid
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from uuid import UUID
 
 import pytest
 from alembic.migration import MigrationContext
@@ -32,7 +30,6 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 from core.config import settings
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from team.models import TeamActivationRecord, TeamMemberRecord
-from team.service import TeamService
 from tools.models import ToolCallRecord
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -412,97 +409,3 @@ async def test_upgrade_lists_unreadable_histories_and_fails(pg) -> None:
     assert f"成员 {pg.member_id}：history 第 1 项不是带 role 的消息对象" in message
     assert f"成员 {broken_id}：history 不是合法 JSON" in message
     assert f"成员 {nul_id}：history 含 NUL 字符" in message
-
-
-async def _finish_cycle(pg: SimpleNamespace, history: list[Any], owner: str = "owner-1") -> UUID:
-    """真实的 TeamService.finish_cycle 写回历史：每次新建一个持租约的激活。"""
-    activation = TeamActivationRecord(
-        session_id=pg.session_id, member_id=pg.member_id, status="running", lease_owner=owner
-    )
-    pg.db.add(activation)
-    await pg.db.flush()
-    activation_id = activation.id
-    encoded = json.dumps(history, ensure_ascii=False)
-    await pg.db.run_sync(
-        lambda sync_db: TeamService(sync_db).finish_cycle(
-            pg.session_id,
-            "writer",
-            activation_id,
-            owner,
-            history=encoded,
-            heard_from_lead=True,
-            report="完成",
-        )
-    )
-    return activation_id
-
-
-async def _live_rows(pg: SimpleNamespace) -> list[Any]:
-    result = await pg.conn.execute(
-        text(
-            "SELECT id, role, content, activation_id FROM team_member_messages "
-            "WHERE member_id = :m AND is_deleted = false ORDER BY id"
-        ),
-        {"m": pg.member_id},
-    )
-    return list(result.all())
-
-
-async def _stored_history(pg: SimpleNamespace) -> list[Any]:
-    raw = (
-        await pg.conn.execute(
-            text("SELECT history FROM team_members WHERE id = :m"), {"m": pg.member_id}
-        )
-    ).scalar_one()
-    return json.loads(raw)
-
-
-async def test_finish_cycle_appends_new_messages_to_member_table(pg) -> None:
-    """周期收尾写回 history 时，追加表只追加本周期的新消息，已有行不动，两份内容逐条一致。"""
-    first = await _finish_cycle(pg, _HISTORY[:3])
-    rows_after_first = await _live_rows(pg)
-    second = await _finish_cycle(pg, _HISTORY)
-
-    rows = await _live_rows(pg)
-    assert [(row.role, row.content) for row in rows] == [
-        (item["role"], item["content"]) for item in await _stored_history(pg)
-    ]
-    assert rows[:3] == rows_after_first
-    assert [row.activation_id for row in rows] == [first] * 3 + [second] * 2
-
-
-async def test_finish_cycle_rewrites_member_table_when_history_is_not_appended(pg, caplog) -> None:
-    """旧历史缺身份块、本周期补在最前面：不是末尾追加，软删旧行后整段重写，内容仍逐条一致。"""
-    await _finish_cycle(pg, _HISTORY[1:3])
-    replaced = {row.id for row in await _live_rows(pg)}
-
-    with caplog.at_level(logging.WARNING, logger="team.service"):
-        await _finish_cycle(pg, _HISTORY)
-
-    rows = await _live_rows(pg)
-    assert [(row.role, row.content) for row in rows] == [
-        (item["role"], item["content"]) for item in _HISTORY
-    ]
-    assert {row.activation_id for row in rows} == {None}
-    assert not replaced & {row.id for row in rows}
-    deleted = await _scalars(
-        pg,
-        "SELECT id FROM team_member_messages WHERE member_id = :m AND is_deleted = true",
-        m=pg.member_id,
-    )
-    assert deleted == replaced
-    assert "追加表已整段重写" in caplog.text
-
-
-async def test_finish_cycle_keeps_history_when_member_table_rejects_message(pg, caplog) -> None:
-    """新表收不下的消息（JSONB 不收 \\u0000）不影响旧字段写回，追加表停在上一次对齐的位置。"""
-    await _finish_cycle(pg, _HISTORY[:2])
-    before = await _live_rows(pg)
-    history = [*_HISTORY[:2], {"role": "user", "content": "二进制\x00输出"}]
-
-    with caplog.at_level(logging.WARNING, logger="team.service"):
-        await _finish_cycle(pg, history)
-
-    assert await _stored_history(pg) == history
-    assert await _live_rows(pg) == before
-    assert "队友历史写入追加表失败" in caplog.text

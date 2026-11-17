@@ -1,7 +1,7 @@
-"""子代理运行器：一次性子代理(Agent 工具)的 ReAct 循环，以及队友一次激活内的工作周期。
+"""子代理运行器：一次性子代理(Agent 工具)的 ReAct 循环，子代理与队友共用的工具审核执行，
+以及队友激活开始时的准备（模型、工具边界、继承的记忆，见 prepare_activation）。
 
-队友的激活由 runtime/team.py 认领并作为后台执行启动，事件写在激活自己的事件流里；
-每个工作周期排空收件箱、跑 ReAct、写回历史，收尾时由 TeamService 原子判断继续还是转空闲。
+队友激活的工作周期在 runtime/teammate.py，每一步经工作单元网关落库，不持有数据库会话。
 """
 
 import asyncio
@@ -9,7 +9,7 @@ import json
 import logging
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -20,16 +20,14 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
-from core.errors import AgentException, LeaseLostError
+from core.errors import AgentException
 from core.event_bus import StreamBus
 from core.events import (
     Actor,
     ErrorInfo,
     StreamEvent,
-    TeamRef,
     ToolInfo,
     subagent_actor,
-    teammate_actor,
 )
 from harness.app.loop import (
     LoopExit,
@@ -46,7 +44,6 @@ from harness.app.ports import (
     ModelResolver,
     ModelSettings,
     ResolvedModel,
-    TeamMailbox,
     ToolCallReviewer,
 )
 from harness.app.session_port import SessionOptionsReader
@@ -55,25 +52,15 @@ from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, UserMessage
-from harness.domain.prompts.team import render_mail
 from harness.domain.review import SOURCE_BUDGET, ReviewRequest
 from harness.domain.roles.subagent import SubAgent, SubAgentSpec
-from harness.domain.roles.teammate import Teammate, is_identity_block
 from harness.domain.tool import ScopedGrant, ToolProfile
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
-from team.models import LEAD_NAME, TeamMessageRecord
-from team.service import CycleOutcome, TeamService
-from tools.actions import ToolGateway
+from team.service import TeamService
+from tools.actions import SessionBinding, ToolGateway, UnitOfWorkFactory
 
 logger = logging.getLogger(__name__)
-
-# teammate 每个工作周期的 ReAct 轮次上限。比一次性子代理默认值略放宽,因为 teammate 还要
-# 处理收件箱与认领任务;但仍设硬上限以防失控空转。
-TEAMMATE_MAX_ROUNDS = 12
-# 一次激活最多连续跑几个工作周期;到达后结束这次激活、成员保持 working,
-# 由下一次认领接着干,避免单个执行的事件流与租约无限延长。
-TEAMMATE_MAX_CYCLES_PER_ACTIVATION = 5
 
 # 被拒摘要里每次调用入参预览的最大字符数:够默认 Agent 认出是哪一步,又不把大段写入内容塞回上下文。
 DENIED_INPUT_PREVIEW_MAX_CHARS = 200
@@ -119,52 +106,34 @@ class TeammateLaunch:
 
 
 class ActivationEnd(StrEnum):
-    """一次激活的结局：转空闲、已关停、周期数用尽交给下次认领、出错。"""
+    """一次激活的结局：转空闲、已关停、周期数用尽交给后继激活、出错、结果未知需要人工处理。"""
 
     IDLE = "idle"
     SHUTDOWN = "shutdown"
     HANDOVER = "handover"
     FAILED = "failed"
+    NEEDS_ATTENTION = "needs_attention"
 
 
-class ActivationInbox:
-    """一次激活内的收件箱读取：每次排空未读消息，记下本周期是否收到过 lead 的消息。
+@dataclass(frozen=True)
+class TeammatePlan:
+    """激活开始时在短事务里准备好的执行参数：之后各周期不再持有数据库会话。
 
-    在激活的数据库会话里经 run_sync 调用同步的 TeamService，已读标记随本周期的事务提交。
+    tool_registry 是可见工具，policies 是按名查策略的全集；llm 是解析出的模型客户端（注入替身时即替身），
+    model_settings 是每轮调用参数；memory_prefix 是继承的父回合记忆正文，没有时为 None。
     """
 
-    def __init__(self, db: AsyncSession, session_id: int, name: str) -> None:
-        self._db = db
-        self._session_id = session_id
-        self._name = name
-        self.heard_from_lead = False
-
-    def reset(self) -> None:
-        self.heard_from_lead = False
-
-    async def drain(self, messages: list[dict[str, Any]]) -> int:
-        """取出未读消息逐条追加为 user 消息，返回条数；已读标记随本周期提交。"""
-        mails = await self._db.run_sync(
-            lambda sync_db: TeamService(sync_db).claim_inbox(self._session_id, self._name)
-        )
-        for mail in mails:
-            if mail.sender == LEAD_NAME:
-                self.heard_from_lead = True
-            messages.append({"role": "user", "content": _user_content(render_team_mail(mail))})
-        return len(mails)
+    launch: TeammateLaunch
+    tool_registry: ToolSet
+    policies: ToolSet
+    llm: ModelClient
+    model_settings: ModelSettings
+    memory_prefix: str | None
 
 
 def _user_content(text: str) -> str:
     """user 消息经领域消息进入历史：空字符换成替换字符，内存里的与落库的一致。"""
     return UserMessage(text=text).to_content()
-
-
-def render_team_mail(mail: TeamMessageRecord) -> str:
-    """一条团队消息渲染为注入上下文的文本；队友逐条注入，lead 合并成一条。"""
-    request_id = None
-    if mail.request_id is not None:
-        request_id = str(mail.request_id)
-    return render_mail(mail.sender, mail.message_type, mail.content, request_id)
 
 
 @dataclass(frozen=True)
@@ -215,10 +184,11 @@ class SubAgentLoopRun:
     allowed_skill_names: frozenset[str] | None
 
 
-class _InMemoryLoopPolicy[R](LoopPolicy[R]):
-    """子代理与队友共用的循环策略基类：消息只在内存列表里，工具结果追加回同一列表。
+class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
+    """一次性子代理的循环策略：消息只在内存列表里，工具结果追加回同一列表；返回 (报告, 实际执行轮数)。
 
-    记忆正文由角色拼进请求副本，messages 本身不改动（队友历史会原样落库）。
+    记忆正文由角色拼进请求副本，messages 本身不改动。轮次耗尽不抛异常：调用方（Agent 工具）需要拿到
+    已完成的部分结论，返回带注意事项的截断报告。
     """
 
     def __init__(
@@ -226,7 +196,7 @@ class _InMemoryLoopPolicy[R](LoopPolicy[R]):
         runner: SubAgentRunner,
         run: SubAgentLoopRun,
         messages: list[dict[str, Any]],
-        role: SubAgent | Teammate,
+        role: SubAgent,
         *,
         denied_calls: list[DeniedToolCall] | None = None,
     ) -> None:
@@ -235,6 +205,8 @@ class _InMemoryLoopPolicy[R](LoopPolicy[R]):
         self.messages = messages
         self._role = role
         self._denied_calls = denied_calls
+        # 最近一次非空文本，轮次耗尽时作为截断报告的正文。
+        self._last_text = ""
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         context = self._role.context(
@@ -244,7 +216,6 @@ class _InMemoryLoopPolicy[R](LoopPolicy[R]):
         return ModelRequest(context=context, settings=self._run.model_settings)
 
     async def record_assistant(self, loop_round: LoopRound, reply: StepResult) -> None:
-        # 中立块均为 JSON 原生结构,可直接随 messages 落 team_members.history 并原样 round-trip。
         result = reply.llm_result
         self.messages.append(
             {
@@ -254,8 +225,12 @@ class _InMemoryLoopPolicy[R](LoopPolicy[R]):
                 ).to_content(),
             }
         )
+        if reply.text:
+            self._last_text = reply.text
 
-    async def execute_tools(self, loop_round: LoopRound, reply: StepResult) -> LoopExit[R] | None:
+    async def execute_tools(
+        self, loop_round: LoopRound, reply: StepResult
+    ) -> LoopExit[tuple[str, int]] | None:
         run = self._run
         await self._runner._execute_tool_calls(
             run.session_id,
@@ -276,31 +251,6 @@ class _InMemoryLoopPolicy[R](LoopPolicy[R]):
 
     async def flush(self) -> None:
         await self._runner.db.flush()
-
-
-class SubAgentLoopPolicy(_InMemoryLoopPolicy[tuple[str, int]]):
-    """一次性子代理的循环策略：返回 (报告, 实际执行轮数)。
-
-    轮次耗尽不抛异常：调用方（Agent 工具）需要拿到已完成的部分结论，返回带注意事项的截断报告。
-    """
-
-    def __init__(
-        self,
-        runner: SubAgentRunner,
-        run: SubAgentLoopRun,
-        messages: list[dict[str, Any]],
-        role: SubAgent,
-        *,
-        denied_calls: list[DeniedToolCall] | None = None,
-    ) -> None:
-        super().__init__(runner, run, messages, role, denied_calls=denied_calls)
-        # 最近一次非空文本，轮次耗尽时作为截断报告的正文。
-        self._last_text = ""
-
-    async def record_assistant(self, loop_round: LoopRound, reply: StepResult) -> None:
-        await super().record_assistant(loop_round, reply)
-        if reply.text:
-            self._last_text = reply.text
 
     async def on_no_tool_calls(
         self,
@@ -327,62 +277,174 @@ class SubAgentLoopPolicy(_InMemoryLoopPolicy[tuple[str, int]]):
         return notice, rounds
 
 
-class TeammateLoopPolicy(_InMemoryLoopPolicy[str]):
-    """队友一个工作周期的循环策略：每轮开始认领本会话任务，从第二轮起再排空一次收件箱；
-    同意关停后不再调模型，直接结束本周期。
+class ToolResultSink(Protocol):
+    """工具结果的落库方：执行之前绑定当前调用，结果出来后收尾。队友用它把结果行写进历史（§10.2）。"""
 
-    队友历史全落库，截断后下个周期接着推进，所以轮次耗尽同样不抛异常。
+    def bind(self, tool_call: ToolCall) -> None:
+        """当前要交给工具网关的调用（审核后的入参），网关的落库方式据此写结果行。"""
+        ...
+
+    async def settle(self, tool_call: ToolCall, output: str, is_error: bool) -> None:
+        """这个调用的结果：网关里已经写过就什么都不做，没经网关（被拒、预算耗尽）的在这里写。"""
+        ...
+
+
+@dataclass(frozen=True)
+class ReviewedCalls:
+    """一轮工具调用的审核与执行参数：审核员、事件出口、策略全集、工具网关与运行身份。"""
+
+    reviewer: ToolCallReviewer
+    emit: Callable[[StreamEvent], Awaitable[None]]
+    policies: ToolSet
+    gateway: ToolGateway
+    spec: SubAgentSpec
+    session_id: int
+    actor: Actor
+    parent_turn_id: UUID | None
+    user_id: int | None
+    workspace_id: int | None
+    allowed_skill_names: frozenset[str] | None
+
+
+async def execute_reviewed_tool_calls(
+    calls: ReviewedCalls,
+    tool_calls: list[Any],
+    messages: list[dict[str, Any]],
+    *,
+    budget: ToolCallBudget | None = None,
+    denied_calls: list[DeniedToolCall] | None = None,
+    results: ToolResultSink | None = None,
+) -> None:
+    """裁决并逐个执行一轮 tool_use,把结果追加回 messages；子代理与队友共用。
+
+    子代理没有人工交互挂起通道(无法像主代理那样发布请求后等待用户回包),
+    因此 ask 在此坍缩为拒绝,并把原因作为 tool_result 回给模型,让它自行改道;
+    不能沿用"未裁决直接执行"的旧行为,否则子代理成为绕过审批的提权路径。
+    denied_calls 非空时,每次被权限裁决拒绝的调用都会追加进去,供调用方生成被拒摘要。
+    results 非空时结果先经它落库（队友），再发 tool_result 事件、追加到内存历史。
     """
-
-    def __init__(
-        self,
-        runner: SubAgentRunner,
-        run: SubAgentLoopRun,
-        messages: list[dict[str, Any]],
-        role: Teammate,
-        inbox: ActivationInbox,
-    ) -> None:
-        super().__init__(runner, run, messages, role)
-        self._inbox = inbox
-
-    async def before_round(self, loop_round: LoopRound) -> None:
-        run = self._run
-        # 第一轮之前周期开头已经排空过收件箱。
-        if loop_round.index > 0:
-            await self._inbox.drain(self.messages)
-        # 轮首尝试认领可处理任务(只按 session_id,不加实例隔离)。
-        await self._runner._try_claim_tasks(run.session_id, run.actor.name, self.messages)
-
-    async def execute_tools(self, loop_round: LoopRound, reply: StepResult) -> LoopExit[str] | None:
-        await super().execute_tools(loop_round, reply)
-        # 关停回应经团队邮箱在独立事务里提交，这里读到的是已提交的成员状态。
-        status = await self._runner.db.run_sync(
-            lambda sync_db: TeamService(sync_db).member_status(
-                self._run.session_id, self._run.actor.name
+    spec = calls.spec
+    session_id = calls.session_id
+    agent_type = spec.runtime_name
+    tool_gateway = calls.gateway
+    policies = calls.policies
+    if budget is None:
+        budget = ToolCallBudget(
+            total_limit=max(1, spec.max_rounds * 4),
+            per_tool_limit=max(1, spec.max_rounds * 2),
+        )
+    for tool_call in tool_calls:
+        decision = await calls.reviewer.review(
+            tool_call,
+            ReviewRequest(
+                session_id=session_id,
+                profile=tool_gateway.context.profile,
+                agent_type=agent_type,
+                budget=budget,
+                workspace_id=calls.workspace_id,
+                allowed_skill_names=tool_gateway.context.allowed_skill_names,
+                # 与构造本次网关时传入的是同一份策略全集。
+                policies=policies,
+            ),
+        )
+        # 审核员改写过入参时（默认规则链不改写），执行与落库都用审核后的入参。
+        if decision.arguments is not tool_call.arguments:
+            tool_call = replace(tool_call, arguments=decision.arguments)
+        if decision.behavior == "allow":
+            if results is not None:
+                results.bind(tool_call)
+            result = await tool_gateway.run(
+                session_id,
+                tool_call.tool_name,
+                tool_call.arguments,
+                actor=calls.actor,
+                turn_id=calls.parent_turn_id,
+                user_id=calls.user_id,
+                workspace_id=calls.workspace_id,
+                allowed_skill_names=calls.allowed_skill_names,
             )
-        )
-        if status == "shutdown":
-            return LoopExit(reply.text or "已同意关停，结束工作。")
-        return None
-
-    async def on_no_tool_calls(
-        self,
-        loop_round: LoopRound,
-        reply: StepResult,
-    ) -> LoopExit[str] | None:
-        return LoopExit(reply.text)
-
-    async def on_exhausted(self) -> str:
-        session_id = self._run.session_id
-        logger.warning(
-            "teammate 轮次耗尽,本周期结束,会话 ID=%s 成员=%s",
+            output = result.text
+            is_error = result.is_error
+        elif decision.source == SOURCE_BUDGET:
+            # 预算耗尽不执行工具，原因作为错误结果回给模型；不算权限裁决，不记被拒摘要。
+            output = decision.message
+            is_error = True
+        else:
+            # 子代理没有审批通道，审核员已把挂起合并为拒绝。
+            if decision.needs_approval:
+                behavior = "ask"
+            else:
+                behavior = "deny"
+            output = decision.message
+            is_error = True
+            logger.warning(
+                "子代理工具调用被权限策略拒绝,会话 ID=%s 类型=%s 工具=%s 判定=%s",
+                session_id,
+                agent_type,
+                tool_call.tool_name,
+                behavior,
+                extra={"session_id": session_id, "agent_type": agent_type},
+            )
+            if denied_calls is not None:
+                denied_calls.append(
+                    DeniedToolCall(
+                        tool_name=tool_call.tool_name,
+                        input_args=tool_call.arguments,
+                        behavior=behavior,
+                        reason=decision.reason,
+                    )
+                )
+        if results is not None:
+            await results.settle(tool_call, output, is_error)
+        await emit_tool_result(
+            calls.emit,
+            calls.actor,
             session_id,
-            self._run.actor.name,
-            extra={"session_id": session_id},
+            tool_call,
+            output,
+            is_error=is_error,
+            source=policies.source_of(tool_call.tool_name),
         )
-        return (
-            f"[注意] 已达 {TEAMMATE_MAX_ROUNDS} 轮工具调用上限,本周期到此结束,收到新消息后会继续。"
+        # 中立协议下工具结果是独立的 tool 角色消息,编成各家 wire(Anthropic 的
+        # tool_result 块 / OpenAI 的 role="tool" 消息)由客户端出站翻译负责。
+        messages.append(
+            {
+                "role": "tool",
+                "content": ToolResult(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.tool_name,
+                    arguments=tool_call.arguments,
+                    content=output,
+                    is_error=is_error,
+                ).to_content(),
+            }
         )
+
+
+async def emit_tool_result(
+    emit: Callable[[StreamEvent], Awaitable[None]],
+    actor: Actor,
+    session_id: int,
+    tool_call: ToolCall,
+    output: str,
+    *,
+    is_error: bool = False,
+    source: str | None = None,
+) -> None:
+    """发协议 tool_result 事件(actor 为该产出者自身);source 为作用域工具的来源,内置工具为 None 不输出。"""
+    await emit(
+        StreamEvent.tool_result(
+            actor,
+            session_id,
+            ToolInfo(
+                id=tool_call.id,
+                name=tool_call.tool_name,
+                output=output,
+                is_error=is_error,
+                source=source,
+            ),
+        )
+    )
 
 
 class SubAgentRunner:
@@ -400,14 +462,14 @@ class SubAgentRunner:
         models: ModelResolver,
         tools: ToolSet,
         subagent_model: Callable[[SubAgentSpec], str | None],
-        team: TeamMailbox | None,
+        unit_of_work: UnitOfWorkFactory,
     ):
         """初始化子代理运行器依赖，具体实现全部由组装根（harness/bootstrap.py）注入。
 
         llm 是注入的模型客户端，注入后不再按会话解析模型；sessions 只用来读取所属会话冻结的模型选项；
         tools 是平台工具集，既是裁剪的底集，也是没有作用域工具时网关与审核按名查策略的策略全集；
-        subagent_model 按 spec 给出 .env 端点上要覆盖的模型名；team 是团队邮箱，只交给队友的工具网关，
-        None 表示本装配不能写团队。
+        subagent_model 按 spec 给出 .env 端点上要覆盖的模型名；unit_of_work 按事件总线构造属于本执行的
+        工作单元网关，事务型工具与读库经它（第 9 步子运行改走网关之前，调用记录仍随 db 的事务）。
         """
         self.db = db
         self.bus = bus
@@ -423,7 +485,7 @@ class SubAgentRunner:
         # 平台工具的策略全集，裁剪只作用于可见集，不作用于它；收到作用域工具时另见 _policies。
         self.policies = tools
         self._subagent_model = subagent_model
-        self.team = team
+        self._unit_of_work = unit_of_work
 
     def _policies(self, scoped: ScopedGrant | None) -> ToolSet:
         """本次执行的策略全集：平台工具加上父执行交来的全部作用域工具，不按可见名单裁剪。"""
@@ -580,7 +642,7 @@ class SubAgentRunner:
             member_name, run_id=f"run-{run.id}", task=prompt, agent_id=spec.agent_id
         )
         tool_gateway = ToolGateway.from_registry(
-            self.db,
+            SessionBinding(self.db, self._unit_of_work),
             tool_registry,
             profile,
             principal_name=actor.name,
@@ -660,6 +722,38 @@ class SubAgentRunner:
             )
             raise
 
+    async def prepare_activation(self, session_id: int, launch: TeammateLaunch) -> TeammatePlan:
+        """队友激活的准备（阶段 preparing）：继承记忆、工具边界与模型，读库都在本运行器的会话里。
+
+        调用方在会话关闭（事务结束）之后才开始工作周期，模型与工具调用都不在这个事务里。
+        """
+        spec = launch.spec
+        memory_prefix = await self._load_frozen_memories(
+            session_id,
+            launch.parent_turn_id,
+            launch.user_id,
+            launch.workspace_id,
+        )
+        # 先继承 lead 的工具名单，再叠加 teammate 规格；通信工具同样不得越过 lead 的边界。
+        policies = self._policies(launch.scoped)
+        tool_registry = self._with_scoped(
+            self._resolve_tools(spec, launch.parent_allowed_tool_names, "teammate"),
+            launch.scoped,
+        )
+        model_settings = await self._configure_model(
+            session_id, spec, launch.workspace_id, launch.user_id
+        )
+        if self.llm is None:
+            raise AgentException.message("队友激活没有解析出模型客户端")
+        return TeammatePlan(
+            launch=launch,
+            tool_registry=tool_registry,
+            policies=policies,
+            llm=self.llm,
+            model_settings=model_settings,
+            memory_prefix=memory_prefix,
+        )
+
     async def _load_frozen_memories(
         self,
         session_id: int,
@@ -693,31 +787,6 @@ class SubAgentRunner:
         """每轮调模型的单步执行器：中立事件经装配器补齐 actor/index 后发到父 bus。"""
         return AgentStep(self.llm, assembler, self._emit_event)
 
-    async def _emit_tool_result(
-        self,
-        actor: Actor,
-        session_id: int,
-        tool_call: ToolCall,
-        output: str,
-        *,
-        is_error: bool = False,
-        source: str | None = None,
-    ) -> None:
-        """发协议 tool_result 事件(actor 为该产出者自身);source 为作用域工具的来源,内置工具为 None 不输出。"""
-        await self._emit_event(
-            StreamEvent.tool_result(
-                actor,
-                session_id,
-                ToolInfo(
-                    id=tool_call.id,
-                    name=tool_call.tool_name,
-                    output=output,
-                    is_error=is_error,
-                    source=source,
-                ),
-            )
-        )
-
     async def _execute_tool_calls(
         self,
         session_id: int,
@@ -735,103 +804,28 @@ class SubAgentRunner:
         denied_calls: list[DeniedToolCall] | None = None,
         policies: ToolSet | None = None,
     ) -> None:
-        """裁决并执行一轮 tool_use,把结果追加回 messages。
-
-        子代理没有人工交互挂起通道(无法像主代理那样发布请求后等待用户回包),
-        因此 ask 在此坍缩为拒绝,并把原因作为 tool_result 回给模型,让它自行改道;
-        不能沿用"未裁决直接执行"的旧行为,否则子代理成为绕过审批的提权路径。
-        denied_calls 非空时,每次被权限裁决拒绝的调用都会追加进去,供调用方生成被拒摘要。
-        policies 是构造本次网关时传入的策略全集；None 表示本次执行没有作用域工具，按平台工具查。
-        """
-        agent_type = spec.runtime_name
+        """裁决并执行一轮 tool_use,把结果追加回 messages；见 execute_reviewed_tool_calls。"""
         if policies is None:
             policies = self.policies
-        if budget is None:
-            budget = ToolCallBudget(
-                total_limit=max(1, spec.max_rounds * 4),
-                per_tool_limit=max(1, spec.max_rounds * 2),
-            )
-        for tool_call in tool_calls:
-            decision = await self.reviewer.review(
-                tool_call,
-                ReviewRequest(
-                    session_id=session_id,
-                    profile=tool_gateway.context.profile,
-                    agent_type=agent_type,
-                    budget=budget,
-                    workspace_id=workspace_id,
-                    allowed_skill_names=tool_gateway.context.allowed_skill_names,
-                    # 与构造本次网关时传入的是同一份策略全集。
-                    policies=policies,
-                ),
-            )
-            # 审核员改写过入参时（默认规则链不改写），执行与落库都用审核后的入参。
-            if decision.arguments is not tool_call.arguments:
-                tool_call = replace(tool_call, arguments=decision.arguments)
-            if decision.behavior == "allow":
-                result = await tool_gateway.run(
-                    session_id,
-                    tool_call.tool_name,
-                    tool_call.arguments,
-                    actor=actor,
-                    turn_id=parent_turn_id,
-                    user_id=user_id,
-                    workspace_id=workspace_id,
-                    allowed_skill_names=allowed_skill_names,
-                )
-                output = result.text
-                is_error = result.is_error
-            elif decision.source == SOURCE_BUDGET:
-                # 预算耗尽不执行工具，原因作为错误结果回给模型；不算权限裁决，不记被拒摘要。
-                output = decision.message
-                is_error = True
-            else:
-                # 子代理没有审批通道，审核员已把挂起合并为拒绝。
-                if decision.needs_approval:
-                    behavior = "ask"
-                else:
-                    behavior = "deny"
-                output = decision.message
-                is_error = True
-                logger.warning(
-                    "子代理工具调用被权限策略拒绝,会话 ID=%s 类型=%s 工具=%s 判定=%s",
-                    session_id,
-                    agent_type,
-                    tool_call.tool_name,
-                    behavior,
-                    extra={"session_id": session_id, "agent_type": agent_type},
-                )
-                if denied_calls is not None:
-                    denied_calls.append(
-                        DeniedToolCall(
-                            tool_name=tool_call.tool_name,
-                            input_args=tool_call.arguments,
-                            behavior=behavior,
-                            reason=decision.reason,
-                        )
-                    )
-            await self._emit_tool_result(
-                actor,
-                session_id,
-                tool_call,
-                output,
-                is_error=is_error,
-                source=policies.source_of(tool_call.tool_name),
-            )
-            # 中立协议下工具结果是独立的 tool 角色消息,编成各家 wire(Anthropic 的
-            # tool_result 块 / OpenAI 的 role="tool" 消息)由客户端出站翻译负责。
-            messages.append(
-                {
-                    "role": "tool",
-                    "content": ToolResult(
-                        tool_call_id=tool_call.id,
-                        tool_name=tool_call.tool_name,
-                        arguments=tool_call.arguments,
-                        content=output,
-                        is_error=is_error,
-                    ).to_content(),
-                }
-            )
+        await execute_reviewed_tool_calls(
+            ReviewedCalls(
+                reviewer=self.reviewer,
+                emit=self._emit_event,
+                policies=policies,
+                gateway=tool_gateway,
+                spec=spec,
+                session_id=session_id,
+                actor=actor,
+                parent_turn_id=parent_turn_id,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                allowed_skill_names=allowed_skill_names,
+            ),
+            tool_calls,
+            messages,
+            budget=budget,
+            denied_calls=denied_calls,
+        )
 
     async def _run_react_loop(
         self,
@@ -883,270 +877,3 @@ class SubAgentRunner:
         )
         step = self._model_step(assembler)
         return await run_react_loop(policy, step, max_rounds=max(1, spec.max_rounds))
-
-    # ============ 队友激活:作为后台执行运行,事件写在激活自己的事件流 ============
-
-    async def run_activation(
-        self,
-        session_id: int,
-        member_name: str,
-        activation_id: UUID,
-        owner: str,
-        launch: TeammateLaunch,
-    ) -> ActivationEnd:
-        """运行队友的一次激活：连续若干个工作周期，直到转空闲、关停或周期数用尽。
-
-        每个周期：读历史 → 补身份块 → 排空收件箱 → ReAct → 写回历史，收尾与已读标记同一事务提交，
-        崩溃或被中断时回滚，消息重回未读（至少一次）。出错时成员转空闲并通知 lead，不自动重试；
-        租约丢失（被回收或接管）时什么都不写。
-        """
-        logger.info(
-            "队友激活开始",
-            extra={
-                "session_id": session_id,
-                "activation_id": str(activation_id),
-                "member_name": member_name,
-            },
-        )
-        member = await self.db.run_sync(
-            lambda sync_db: TeamService(sync_db).get_member(session_id, member_name)
-        )
-        if member is None:
-            raise AgentException.message("要激活的团队成员不存在", {"name": member_name})
-        spec = launch.spec
-        rendered_memories = await self._load_frozen_memories(
-            session_id,
-            launch.parent_turn_id,
-            launch.user_id,
-            launch.workspace_id,
-        )
-        # teammate 人格头:在 spec.system_prompt 之上拼接 name/role/team 身份,不改 spec。
-        teammate = Teammate(
-            spec=spec,
-            session_id=session_id,
-            name=member.name,
-            role=member.role,
-            memory_prefix=rendered_memories,
-        )
-        # 先继承 lead 的工具名单，再叠加 teammate 规格；通信工具同样不得越过 lead 的边界。
-        policies = self._policies(launch.scoped)
-        tool_registry = self._with_scoped(
-            self._resolve_tools(spec, launch.parent_allowed_tool_names, "teammate"),
-            launch.scoped,
-        )
-        tool_gateway = ToolGateway.from_registry(
-            self.db,
-            tool_registry,
-            "teammate",
-            principal_name=member.name,
-            policies=policies,
-            agent_id=spec.agent_id,
-            allowed_skill_names=launch.allowed_skill_names,
-            shell_access=spec.shell_access,
-            shell_tmp_root=spec.shell_tmp_root(Path(tempfile.gettempdir())),
-            scoped=launch.scoped,
-            team=self.team,
-        )
-        team_ref: TeamRef | None = None
-        if member.team_id is not None:
-            team_ref = TeamRef(id=member.team_id)
-        # 队友的 actor:role=teammate,唯一键 name,run_id 为激活 ID。
-        actor = teammate_actor(
-            member.name, run_id=str(activation_id), task=member.prompt, team=team_ref
-        )
-        assembler = TurnEventAssembler(
-            actor, session_id, turn_id=activation_id, source_of=policies.source_of
-        )
-        model_settings = await self._configure_model(
-            session_id, spec, launch.workspace_id, launch.user_id
-        )
-        run = SubAgentLoopRun(
-            session_id=session_id,
-            actor=actor,
-            spec=spec,
-            tool_registry=tool_registry,
-            tool_gateway=tool_gateway,
-            policies=policies,
-            model_settings=model_settings,
-            budget=ToolCallBudget(
-                total_limit=max(1, TEAMMATE_MAX_ROUNDS * 4),
-                per_tool_limit=max(1, TEAMMATE_MAX_ROUNDS * 2),
-            ),
-            parent_turn_id=launch.parent_turn_id,
-            user_id=launch.user_id,
-            workspace_id=launch.workspace_id,
-            allowed_skill_names=launch.allowed_skill_names,
-        )
-        inbox = ActivationInbox(self.db, session_id, member.name)
-        try:
-            for _ in range(TEAMMATE_MAX_CYCLES_PER_ACTIVATION):
-                outcome = await self._run_cycle(
-                    run, assembler, teammate, inbox, activation_id, owner
-                )
-                if outcome is CycleOutcome.SHUTDOWN:
-                    return ActivationEnd.SHUTDOWN
-                if outcome is CycleOutcome.IDLE:
-                    return ActivationEnd.IDLE
-            await self.db.run_sync(
-                lambda sync_db: TeamService(sync_db).end_activation_for_handover(
-                    activation_id, owner
-                )
-            )
-            await self.db.commit()
-            return ActivationEnd.HANDOVER
-        except LeaseLostError, asyncio.CancelledError:
-            # 被回收、接管或进程关闭：本周期未提交的写入全部放弃，收尾由执行包装层或清除方负责。
-            await self.db.rollback()
-            raise
-        except Exception as exc:
-            # 失败先落日志再回滚:客户端断连时事件送不出去,服务端日志是唯一现场。
-            logger.exception(
-                "队友激活失败",
-                extra={
-                    "session_id": session_id,
-                    "activation_id": str(activation_id),
-                    "member_name": member_name,
-                },
-            )
-            await self.db.rollback()
-            await self._fail_activation(run, activation_id, owner, exc)
-            return ActivationEnd.FAILED
-
-    async def _run_cycle(
-        self,
-        run: SubAgentLoopRun,
-        assembler: TurnEventAssembler,
-        teammate: Teammate,
-        inbox: ActivationInbox,
-        activation_id: UUID,
-        owner: str,
-    ) -> CycleOutcome:
-        """一个工作周期：排空收件箱后跑 ReAct，写回历史并原子判断去向，与已读标记同一事务提交。"""
-        session_id = run.session_id
-        name = run.actor.name
-        member = await self.db.run_sync(
-            lambda sync_db: TeamService(sync_db).get_member(session_id, name)
-        )
-        if member is None:
-            raise AgentException.message("团队成员不存在", {"name": name})
-        messages = self._load_history(member)
-        self._ensure_identity(messages, teammate)
-        inbox.reset()
-        await inbox.drain(messages)
-        await self._emit_event(StreamEvent.turn_start(run.actor, session_id))
-        policy = TeammateLoopPolicy(self, run, messages, teammate, inbox)
-        report = await run_react_loop(
-            policy, self._model_step(assembler), max_rounds=TEAMMATE_MAX_ROUNDS
-        )
-        history = json.dumps(messages, ensure_ascii=False)
-        outcome = await self.db.run_sync(
-            lambda sync_db: TeamService(sync_db).finish_cycle(
-                session_id,
-                name,
-                activation_id,
-                owner,
-                history=history,
-                heard_from_lead=inbox.heard_from_lead,
-                report=report,
-            )
-        )
-        await self.db.commit()
-        result = assembler.last_result
-        await self._emit_event(
-            StreamEvent.turn_end(run.actor, session_id, result.stop_reason, result.usage)
-        )
-        logger.info(
-            "队友工作周期结束",
-            extra={
-                "session_id": session_id,
-                "activation_id": str(activation_id),
-                "member_name": name,
-                "outcome": outcome.value,
-            },
-        )
-        return outcome
-
-    async def _fail_activation(
-        self,
-        run: SubAgentLoopRun,
-        activation_id: UUID,
-        owner: str,
-        exc: Exception,
-    ) -> None:
-        """出错收尾：成员转空闲、激活记失败、通知 lead；租约已失效时不写。错误事件照常发出。"""
-        try:
-            await self.db.run_sync(
-                lambda sync_db: TeamService(sync_db).fail_activation(
-                    run.session_id, run.actor.name, activation_id, owner, str(exc)
-                )
-            )
-            await self.db.commit()
-        except LeaseLostError:
-            await self.db.rollback()
-        except Exception:
-            await self.db.rollback()
-            logger.exception(
-                "记录队友激活失败状态失败，等待租约过期后回收",
-                extra={"session_id": run.session_id, "activation_id": str(activation_id)},
-            )
-        await self._emit_event(
-            StreamEvent.error_event(
-                run.actor,
-                run.session_id,
-                ErrorInfo(code="TEAMMATE_RUN_FAILED", message=str(exc), fatal=True),
-            )
-        )
-
-    def _load_history(self, member) -> list[dict[str, Any]]:
-        """从 member.history(JSON 字符串)反序列化历史 messages。
-
-        history 为空时用 member.prompt 初始化首条 user 消息。历史里的每个元素都是
-        中立消息(assistant 块由 to_dict() 产出,tool 结果由 to_content() 产出),
-        均为 JSON 原生结构,可直接 round-trip 后继续发给任一 provider。
-        Team 名单预建的成员没有初始任务:历史与 prompt 都为空时返回空列表,不生成空 user 消息,
-        首个周期只有身份块与收件内容(它只会被 lead 的消息唤醒,收件箱里至少有那条消息)。
-        """
-        raw = (member.history or "").strip()
-        if raw:
-            data = json.loads(raw)
-            if isinstance(data, list):
-                return data
-        prompt = member.prompt or ""
-        if not prompt.strip():
-            return []
-        return [{"role": "user", "content": _user_content(prompt)}]
-
-    def _ensure_identity(self, messages: list[dict[str, Any]], teammate: Teammate) -> None:
-        """在 messages 最前面注入 identity;若首条已是 identity 则跳过避免重复。"""
-        first_text = None
-        if messages and isinstance(messages[0], dict):
-            first_text = messages[0].get("content")
-        if is_identity_block(first_text):
-            return
-        messages.insert(0, {"role": "user", "content": _user_content(teammate.identity_block())})
-
-    async def _try_claim_tasks(
-        self, session_id: int, name: str, messages: list[dict[str, Any]]
-    ) -> None:
-        """认领本会话可处理任务,认领成功的作为 user 消息注入 messages。
-
-        认领会把任务推进到 in_progress:task 域交回的任务快照经自身 bus 发出,同步刷新前端任务列表。
-        """
-        claimable = await self.db.run_sync(
-            lambda sync_db: TeamService(sync_db).list_claimable_tasks(session_id)
-        )
-        for task in claimable:
-            claim = await self.db.run_sync(
-                lambda sync_db: TeamService(sync_db).claim_task(session_id, task.id, name)
-            )
-            if claim.snapshot is not None and self.bus is not None:
-                await self.bus.emit(claim.snapshot)
-            if claim.claimed:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": _user_content(
-                            f"[认领任务 #{task.id}] {task.subject}\n{task.description or ''}"
-                        ),
-                    }
-                )

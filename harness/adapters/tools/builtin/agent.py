@@ -159,7 +159,7 @@ class AgentTool(PydanticTool):
         if ctx.workspace_id is None:
             return self._delegate_error(agent_id, "缺少可信工作区上下文")
         try:
-            config = await ctx.db.run_sync(
+            config = await ctx.require_db().run_sync(
                 lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
                     ctx.workspace_id,
                     agent_id,

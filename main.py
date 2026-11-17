@@ -19,13 +19,12 @@ from core.logging import request_context_middleware, setup_logging
 from core.run_events import check_run_event_store, close_run_event_store
 from database.base import Base
 from database.engine import AsyncSessionLocal, engine
-from harness.bootstrap import close_mcp_runtime, default_harness, platform_tool_set
+from harness.bootstrap import close_mcp_runtime, default_harness, platform_tool_set, run_scheduler
 from hooks.builtin import register_builtin_hooks
 from market.actions import sync_official_presets
 from memory.jobs.actions import start_memory_worker, stop_memory_worker
 from runtime.execution import shutdown_executions, stop_accepting_executions
-from runtime.recovery import reap_orphan_activations, reap_orphan_turns, run_reaper_loop
-from runtime.team import wait_pending_wakes
+from runtime.recovery import reap_orphan_turns, run_reaper_loop
 from tools.service import ToolCatalogService
 
 
@@ -54,11 +53,15 @@ async def lifespan(app: FastAPI):
             raise
     # run 事件流自检:Redis 缺配置或不可达时启动即失败,不静默降级到本地后端。
     await check_run_event_store()
-    # 启动时回收一次:含已过期租约,以及遗留的 running 且无租约的轮次与队友激活。
+    # 启动时回收一次 lead 回合:含已过期租约,以及遗留的 running 且无租约的轮次。
+    # 队友激活不回收:调度器认领时把租约过期(含 running 却无租约)的激活按阶段续跑。
     await reap_orphan_turns(include_unleased_running=True)
-    await reap_orphan_activations(include_unleased_running=True)
-    # 周期回收之后执行团队兜底:重新认领被中断的队友,为有未读消息的空闲 lead 起自动回合。
-    reaper = asyncio.create_task(run_reaper_loop(default_harness().team_runtime().sweep))
+    team_runtime = default_harness().team_runtime()
+    # 周期回收轮次之后补 lead 唤醒:有未读消息的空闲 lead 起自动回合(第 7 步随回合调度删除)。
+    reaper = asyncio.create_task(run_reaper_loop(team_runtime.sweep_leads))
+    # 每个进程一个调度器:等唤醒提示或轮询,认领并启动队友激活,转发给 lead 的提示。
+    scheduler = run_scheduler()
+    scheduler.start(team_runtime, team_runtime)
     # 每个进程各跑一个 Memory Worker:Job 靠 SKIP LOCKED 认领,保留清理靠 Redis 周期锁只跑一份。
     start_memory_worker()
     try:
@@ -67,12 +70,11 @@ async def lifespan(app: FastAPI):
         reaper.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await reaper
-        # 先停止接收新执行(收尾中的执行体可能还会唤醒队友或 lead),再取消本进程执行,
-        # 让它们走取消路径收尾并清除租约,之后才关闭连接池。
+        # 先停认领,再停止接收新执行(收尾中的执行体可能还会唤醒 lead),再取消本进程执行:
+        # lead 回合走取消路径收尾,队友激活交还租约由其他进程或重启后续跑,之后才关闭连接池。
+        await scheduler.stop()
         stop_accepting_executions()
         await shutdown_executions()
-        # 团队工具留下的后台唤醒限时等完，超时取消；消息已在收件箱里，由其他进程或重启后的兜底补上。
-        await wait_pending_wakes()
         # 回合已全部收尾,不会再唤醒 Worker;限时等在途 Job,未完成的交还队列。
         await stop_memory_worker()
         # 执行已全部收尾、不会再借 MCP 连接;运行时没创建过就不创建。

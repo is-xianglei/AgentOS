@@ -24,7 +24,7 @@ from runtime import agent as agent_module
 from runtime.agent import AgentRuntime, TurnLoopResult
 from runtime.execution import run_end_status
 from runtime.turn_config import TurnConfiguration
-from tests.fixtures.harness_factory import NullTeamMailbox, platform_tools
+from tests.fixtures.harness_factory import NullLeadWaker, platform_tools
 
 pytestmark = pytest.mark.anyio
 
@@ -136,9 +136,9 @@ def _runtime(
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.db = _Db()
     runtime.sessions = sessions
-    runtime.team = NullTeamMailbox()
+    runtime.lead_waker = NullLeadWaker()
     runtime.configuration = TurnConfiguration.for_lead(
-        runtime.db, tools=platform_tools(), subagents=None, team=None
+        runtime.db, tools=platform_tools(), subagents=None, unit_of_work=None
     )
     monkeypatch.setattr(runtime, "_resolve_scope", _noop)
     monkeypatch.setattr(runtime, "_configure_agent", _noop)
@@ -330,7 +330,7 @@ async def test_no_error_when_turn_already_completed(monkeypatch: pytest.MonkeyPa
 
     runtime = _runtime(monkeypatch, sessions, _loop)
     monkeypatch.setattr(runtime, "_complete_turn", _complete)
-    monkeypatch.setattr(runtime.team, "wake_lead", _wake_lead)
+    monkeypatch.setattr(runtime.lead_waker, "wake_lead", _wake_lead)
 
     events, _ = await _drive(runtime, sessions)
 

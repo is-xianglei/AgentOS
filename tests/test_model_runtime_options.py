@@ -199,7 +199,7 @@ async def test_turbo_never_runs_teammates():
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.user_id, runtime.workspace_id = 3, 2
     runtime.configuration = TurnConfiguration.for_lead(
-        object(), tools=platform_tools(), subagents=None, team=None, mode_slug="turbo"
+        object(), tools=platform_tools(), subagents=None, unit_of_work=None, mode_slug="turbo"
     )
     runtime.sessions = SimpleNamespace(get_required=AsyncMock(return_value=_session()))
     runtime._resolve_scope = AsyncMock()
@@ -347,7 +347,7 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
         db,
         tools=platform_tools(),
         subagents=None,
-        team=None,
+        unit_of_work=None,
         mode_slug="turbo",
         model=runtime.configuration.model,
         database_model=True,
@@ -385,7 +385,7 @@ async def test_turbo_completes_without_enqueuing_memory(monkeypatch):
     monkeypatch.setattr("memory.jobs.service.MemoryJobService.enqueue_extract", enqueue)
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.configuration = TurnConfiguration.for_lead(
-        object(), tools=platform_tools(), subagents=None, team=None, mode_slug="turbo"
+        object(), tools=platform_tools(), subagents=None, unit_of_work=None, mode_slug="turbo"
     )
     runtime._fence_lease = AsyncMock()
     runtime.db = SimpleNamespace(commit=AsyncMock(), begin_nested=AsyncMock())

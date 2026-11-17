@@ -23,3 +23,18 @@ class WakeHint:
     def __post_init__(self) -> None:
         if self.kind not in RUN_KINDS:
             raise ValueError(f"未知的运行种类: {self.kind}")
+
+
+@dataclass(frozen=True)
+class LeadWake:
+    """lead 收到了队友消息：调度器据此调用现有的 wake_lead 起自动回合。
+
+    第 5、6 步的过渡形态（§18 第 5 步「lead 一侧暂由提示触发现有 wake_lead」）；第 7 步入队握手直接建
+    queued 回合、交回回合的 WakeHint 后删除。
+    """
+
+    session_id: int
+
+
+# 写脚本能交回的唤醒提示。
+type Wake = WakeHint | LeadWake

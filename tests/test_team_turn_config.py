@@ -178,7 +178,7 @@ def _loop_runtime(llm: _FakeLLM, *, team_roster: str | None, mode_slug: str) -> 
         db,
         tools=platform_tools(),
         subagents=None,
-        team=None,
+        unit_of_work=None,
         mode_slug=mode_slug,
         team_roster=team_roster,
         model=runtime.configuration.model,

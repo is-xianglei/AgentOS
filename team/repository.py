@@ -1,4 +1,4 @@
-"""团队域持久化：团队、成员、收件箱消息、成员激活（含执行租约）与协议请求。
+"""团队域持久化：团队、成员、收件箱消息、成员激活（含执行租约与阶段）、队友历史与协议请求。
 
 批量 UPDATE 不同步 identity map：调用方需要新值时用 populate_existing 重新读取。
 """
@@ -9,11 +9,13 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, DateTime, and_, exists, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import RunLease
 from session.models import SessionRecord
 from team.models import (
+    ACTIVATION_ACTIVE_STATUSES,
     LEAD_NAME,
     TeamActivationRecord,
     TeamMemberMessageRecord,
@@ -27,14 +29,6 @@ from team.models import (
 def _db_clock() -> ColumnElement[datetime]:
     """数据库墙钟:用 clock_timestamp() 而非 now(),后者是事务开始时间,长事务里会停滞。"""
     return func.clock_timestamp(type_=DateTime(timezone=True))
-
-
-def _activation_lease_active() -> ColumnElement[bool]:
-    """激活租约有效:持有者非空且未过期,由数据库时钟判断。"""
-    return and_(
-        TeamActivationRecord.lease_owner.is_not(None),
-        TeamActivationRecord.lease_expires_at > _db_clock(),
-    )
 
 
 def _unread(session_id: int, recipient: str) -> ColumnElement[bool]:
@@ -138,37 +132,23 @@ class TeamRepository:
         self.db.refresh(member)
         return member
 
-    def lock_claimable_members(self, session_id: int) -> list[TeamMemberRecord]:
-        """待认领的成员：working 且最近一次激活不在执行中；被他人锁住的跳过，由持锁方负责后续唤醒。"""
-        running = exists().where(
-            TeamActivationRecord.id == TeamMemberRecord.activation_id,
-            TeamActivationRecord.status == "running",
-        )
+    def get_member_by_id(self, member_id: int) -> TeamMemberRecord | None:
         stmt = (
             select(TeamMemberRecord)
-            .where(
-                TeamMemberRecord.session_id == session_id,
-                TeamMemberRecord.status == "working",
-                ~running,
-            )
-            .order_by(TeamMemberRecord.id)
-            .with_for_update(skip_locked=True)
+            .where(TeamMemberRecord.id == member_id)
             .execution_options(populate_existing=True)
         )
-        return list(self.db.scalars(stmt))
+        return self.db.scalars(stmt).first()
 
-    def list_sessions_with_claimable_members(self) -> list[int]:
-        """周期兜底的初筛：存在待认领成员的会话。"""
-        running = exists().where(
-            TeamActivationRecord.id == TeamMemberRecord.activation_id,
-            TeamActivationRecord.status == "running",
-        )
+    def lock_member_by_id(self, member_id: int) -> TeamMemberRecord | None:
+        """按 ID 锁成员行，与 lock_member 是同一把锁。"""
         stmt = (
-            select(TeamMemberRecord.session_id)
-            .where(TeamMemberRecord.status == "working", ~running)
-            .distinct()
+            select(TeamMemberRecord)
+            .where(TeamMemberRecord.id == member_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        return list(self.db.scalars(stmt))
+        return self.db.scalars(stmt).first()
 
     def flush(self) -> None:
         self.db.flush()
@@ -206,8 +186,19 @@ class TeamRepository:
         )
         return list(self.db.scalars(stmt))
 
-    def claim_unread(self, session_id: int, recipient: str) -> list[TeamMessageRecord]:
-        """取出未读消息并标已读；已被其他事务锁住的跳过，已读标记随调用方事务提交。"""
+    def claim_unread(
+        self,
+        session_id: int,
+        recipient: str,
+        *,
+        limit: int | None = None,
+        max_chars: int | None = None,
+    ) -> list[TeamMessageRecord]:
+        """按到达顺序取出未读消息并标已读；已被其他事务锁住的跳过，已读标记随调用方事务提交。
+
+        limit 是至多取几条；max_chars 按正文累计截断，首条总取，超长的一条不会卡住队列（§8.2）。
+        超出的留在收件箱里，由下一次认领取走。
+        """
         stmt = (
             select(TeamMessageRecord)
             .where(_unread(session_id, recipient))
@@ -215,16 +206,27 @@ class TeamRepository:
             .with_for_update(skip_locked=True)
             .execution_options(populate_existing=True)
         )
-        messages = list(self.db.scalars(stmt))
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        messages: list[TeamMessageRecord] = []
+        total = 0
+        for message in self.db.scalars(stmt):
+            total += len(message.content)
+            if messages and max_chars is not None and total > max_chars:
+                break
+            messages.append(message)
         now = datetime.now(UTC)
         for message in messages:
             message.read_at = now
         self.db.flush()
         return messages
 
-    def has_unread(self, session_id: int, recipient: str) -> bool:
-        stmt = select(exists().where(_unread(session_id, recipient)))
-        return bool(self.db.scalar(stmt))
+    def has_unread(self, session_id: int, recipient: str, *, sender: str | None = None) -> bool:
+        """有没有未读；sender 非空时只看该发送方的。"""
+        condition = _unread(session_id, recipient)
+        if sender is not None:
+            condition = and_(condition, TeamMessageRecord.sender == sender)
+        return bool(self.db.scalar(select(exists().where(condition))))
 
     def list_sessions_with_lead_unread(self) -> list[int]:
         """周期兜底的初筛：lead 有未读消息且会话空闲的会话。"""
@@ -242,30 +244,108 @@ class TeamRepository:
 
     # ----- 激活与执行租约 -----
 
-    def create_activation(
+    def get_active_activation(self, member_id: int) -> TeamActivationRecord | None:
+        """成员当前占写者槽的激活（queued 或 running），没有返回 None；部分唯一索引保证至多一个。"""
+        stmt = (
+            select(TeamActivationRecord)
+            .where(
+                TeamActivationRecord.member_id == member_id,
+                TeamActivationRecord.status.in_(ACTIVATION_ACTIVE_STATUSES),
+            )
+            .execution_options(populate_existing=True)
+        )
+        return self.db.scalars(stmt).first()
+
+    def insert_queued_activation(self, member: TeamMemberRecord, activation_id: UUID) -> bool:
+        """插入待认领的激活（status、phase 都是 queued），同一 ID 已存在时什么都不做，返回是否插入。
+
+        后继激活用确定性 ID：终态脚本被重跑时收敛到同一行（§8.3）。
+        """
+        stmt = (
+            insert(TeamActivationRecord)
+            .values(
+                id=activation_id,
+                session_id=member.session_id,
+                member_id=member.id,
+                status="queued",
+                phase="queued",
+            )
+            .on_conflict_do_nothing(index_elements=[TeamActivationRecord.id])
+            .returning(TeamActivationRecord.id)
+        )
+        return self.db.execute(stmt).scalar_one_or_none() is not None
+
+    def lock_runnable_activations(self, limit: int) -> list[TeamActivationRecord]:
+        """调度器认领：待认领的，与租约已过期（或执行中却没有租约）的激活，按创建先后，
+        FOR UPDATE SKIP LOCKED，别的进程正在认领的跳过（§9）。"""
+        expired = and_(
+            TeamActivationRecord.status == "running",
+            or_(
+                TeamActivationRecord.lease_owner.is_(None),
+                TeamActivationRecord.lease_expires_at <= _db_clock(),
+            ),
+        )
+        stmt = (
+            select(TeamActivationRecord)
+            .where(or_(TeamActivationRecord.status == "queued", expired))
+            .order_by(TeamActivationRecord.created_at, TeamActivationRecord.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return list(self.db.scalars(stmt))
+
+    def claim_activation_lease(
         self,
-        member: TeamMemberRecord,
+        activation_id: UUID,
         owner: str,
         lease_seconds: float,
-    ) -> TeamActivationRecord:
-        """新建执行中的激活并认领租约，同时登记为成员的最近一次激活。"""
-        activation = TeamActivationRecord(
-            session_id=member.session_id,
-            member_id=member.id,
-            status="running",
-            lease_owner=owner,
+    ) -> int:
+        """认领激活：置 running、写租约、尝试次数加一，待认领的推进到 preparing；返回 last_event_offset。
+
+        续跑的激活保留最后提交的阶段，执行体据此与已落库的历史接着跑（§6.3）。
+        """
+        phase = func.coalesce(
+            func.nullif(TeamActivationRecord.phase, "queued"),
+            "preparing",
         )
-        self.db.add(activation)
-        self.db.flush()
-        self.db.execute(
+        stmt = (
             update(TeamActivationRecord)
-            .where(TeamActivationRecord.id == activation.id)
-            .values(lease_expires_at=_db_clock() + timedelta(seconds=lease_seconds))
+            .where(TeamActivationRecord.id == activation_id)
+            .values(
+                status="running",
+                phase=phase,
+                attempt=TeamActivationRecord.attempt + 1,
+                lease_owner=owner,
+                lease_expires_at=_db_clock() + timedelta(seconds=lease_seconds),
+            )
+            .returning(TeamActivationRecord.last_event_offset)
             .execution_options(synchronize_session=False)
         )
-        member.activation_id = activation.id
-        self.db.flush()
-        return activation
+        return self.db.execute(stmt).scalar_one()
+
+    def set_activation_phase(self, activation_id: UUID, phase: str) -> None:
+        stmt = (
+            update(TeamActivationRecord)
+            .where(TeamActivationRecord.id == activation_id)
+            .values(phase=phase)
+            .execution_options(synchronize_session=False)
+        )
+        self.db.execute(stmt)
+
+    def hand_back_activation_lease(self, activation_id: UUID, owner: str) -> bool:
+        """交还租约：仍在执行中（没走到终态）时把到期时间置为当前，调度器随即可以续跑；返回是否交还。"""
+        stmt = (
+            update(TeamActivationRecord)
+            .where(
+                TeamActivationRecord.id == activation_id,
+                TeamActivationRecord.lease_owner == owner,
+                TeamActivationRecord.status.in_(ACTIVATION_ACTIVE_STATUSES),
+            )
+            .values(lease_expires_at=_db_clock())
+            .execution_options(synchronize_session=False)
+        )
+        return (self.db.execute(stmt).rowcount or 0) > 0
 
     def get_activation(self, activation_id: UUID) -> TeamActivationRecord | None:
         stmt = (
@@ -274,26 +354,6 @@ class TeamRepository:
             .execution_options(populate_existing=True)
         )
         return self.db.scalars(stmt).first()
-
-    def get_activation_lease_state(
-        self,
-        activation_id: UUID,
-        *,
-        for_update: bool = False,
-    ) -> tuple[TeamActivationRecord, bool] | None:
-        """返回激活及其租约是否有效;for_update 时锁定激活行。"""
-        stmt = (
-            select(TeamActivationRecord, _activation_lease_active())
-            .where(TeamActivationRecord.id == activation_id)
-            .execution_options(populate_existing=True)
-        )
-        if for_update:
-            stmt = stmt.with_for_update(of=TeamActivationRecord)
-        row = self.db.execute(stmt).first()
-        if row is None:
-            return None
-        activation, lease_active = row
-        return activation, bool(lease_active)
 
     def lock_activation_lease(self, activation_id: UUID, *, exclusive: bool) -> RunLease | None:
         """围栏用：锁住激活行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
@@ -375,47 +435,20 @@ class TeamRepository:
         )
         return self.db.execute(stmt).scalar_one_or_none()
 
-    def clear_activation_lease(
-        self,
-        activation_id: UUID,
-        *,
-        owner: str | None = None,
-        reserve_offset: bool = False,
-    ) -> int | None:
-        """清除租约;reserve_offset 时同语句为 run_end 分配一个 offset。owner 非空时只清除它自己的。"""
-        conditions = [TeamActivationRecord.id == activation_id]
-        if owner is not None:
-            conditions.append(TeamActivationRecord.lease_owner == owner)
-        values: dict[str, object] = {"lease_owner": None, "lease_expires_at": None}
-        if reserve_offset:
-            values["last_event_offset"] = TeamActivationRecord.last_event_offset + 1
+    def clear_activation_lease(self, activation_id: UUID, *, owner: str) -> None:
+        """清除 owner 自己持有的租约（激活走到终态、run_end 写入之后）。"""
         stmt = (
             update(TeamActivationRecord)
-            .where(*conditions)
-            .values(**values)
-            .returning(TeamActivationRecord.last_event_offset)
+            .where(
+                TeamActivationRecord.id == activation_id,
+                TeamActivationRecord.lease_owner == owner,
+            )
+            .values(lease_owner=None, lease_expires_at=None)
             .execution_options(synchronize_session=False)
         )
-        return self.db.execute(stmt).scalar_one_or_none()
+        self.db.execute(stmt)
 
-    def list_reapable_activation_ids(self, *, include_unleased_running: bool) -> list[UUID]:
-        """租约已过期的激活;启动时另含 running 且无租约的激活。"""
-        condition = and_(
-            TeamActivationRecord.lease_owner.is_not(None),
-            TeamActivationRecord.lease_expires_at <= _db_clock(),
-        )
-        if include_unleased_running:
-            condition = or_(
-                condition,
-                and_(
-                    TeamActivationRecord.lease_owner.is_(None),
-                    TeamActivationRecord.status == "running",
-                ),
-            )
-        stmt = select(TeamActivationRecord.id).where(condition)
-        return list(self.db.scalars(stmt))
-
-    # ----- 队友历史追加表：与 team_members.history 双写，读路径在第 5 步切换 -----
+    # ----- 队友历史追加表（§10.1）：每一步追加一行，按 (member_id, id) 顺序读出即历史 -----
 
     def list_member_message_bodies(self, member_id: int) -> list[tuple[str, Any]]:
         """成员已落库的历史消息 (role, content)，按写入顺序。"""
@@ -426,13 +459,20 @@ class TeamRepository:
         )
         return [(row.role, row.content) for row in self.db.execute(stmt)]
 
+    def has_member_messages(self, member_id: int) -> bool:
+        stmt = select(exists().where(TeamMemberMessageRecord.member_id == member_id))
+        return bool(self.db.scalar(stmt))
+
     def add_member_messages(
         self,
         member: TeamMemberRecord,
         activation_id: UUID | None,
         messages: Sequence[tuple[str, Any]],
+        *,
+        provider: str | None = None,
+        model: str | None = None,
     ) -> None:
-        """按顺序追加历史消息；token 估算口径与会话消息一致。"""
+        """按顺序追加历史消息；token 估算口径与会话消息一致，provider、model 只给模型产出的消息。"""
         if not messages:
             return
         self.db.add_all(
@@ -444,23 +484,13 @@ class TeamRepository:
                     role=role,
                     content=content,
                     token_estimate=len(str(content)) // 4,
+                    provider=provider,
+                    model=model,
                 )
                 for role, content in messages
             ]
         )
         self.db.flush()
-
-    def soft_delete_member_messages(self, member_id: int) -> None:
-        stmt = (
-            update(TeamMemberMessageRecord)
-            .where(
-                TeamMemberMessageRecord.member_id == member_id,
-                TeamMemberMessageRecord.is_deleted.is_(False),
-            )
-            .values(is_deleted=True, deleted_at=func.now(), updated_at=func.now())
-            .execution_options(synchronize_session=False)
-        )
-        self.db.execute(stmt)
 
     # ----- 协议请求 -----
 

@@ -158,7 +158,7 @@ def _fake_workspace(monkeypatch):
     monkeypatch.setattr(skill_service_module, "WorkspaceService", _FakeWorkspaceService)
 
 
-# 动作层经 run_sync 构造的 SkillService 换成用例最近一次 _service() 准备的那一个。
+# 动作层经 run_sync 或读脚本构造的 SkillService 换成用例最近一次 _service() 准备的那一个。
 _ROUTED: dict[str, SkillService] = {}
 
 
@@ -166,6 +166,12 @@ _ROUTED: dict[str, SkillService] = {}
 def _route_actions(monkeypatch):
     _ROUTED.clear()
     monkeypatch.setattr(skill_actions, "SkillService", lambda db: _ROUTED["service"])
+    monkeypatch.setattr(skill_service_module, "SkillService", lambda db: _ROUTED["service"])
+
+
+async def _read(script, *args, **kwargs):
+    """读库入口替身：直接执行读脚本，脚本里构造的 SkillService 已换成用例准备的那一个。"""
+    return script(None, *args, **kwargs)
 
 
 def _service(repo: _FakeRepo) -> SkillService:
@@ -176,9 +182,9 @@ def _service(repo: _FakeRepo) -> SkillService:
 
 
 async def _run_script(monkeypatch, service: SkillService, executor: Executor, *args, **kwargs):
-    """脚本执行在动作层：读 Skill 经 run_sync 交给给定的数据层服务。"""
-    monkeypatch.setattr(skill_actions, "SkillService", lambda db: service)
-    return await skill_actions.run_script(RunSyncSession(), *args, executor=executor, **kwargs)
+    """脚本执行在动作层：读 Skill 经读脚本交给给定的数据层服务。"""
+    _ROUTED["service"] = service
+    return await skill_actions.run_script(_read, *args, executor=executor, **kwargs)
 
 
 def _zip(files: dict[str, str | bytes]) -> bytes:
@@ -511,7 +517,7 @@ async def test_runtime_access_rejects_disabled_skill(monkeypatch):
     service = _service(repo)
     executor = _FakeExecutor()
     calls = [
-        lambda: skill_actions.load_body(RunSyncSession(), 1, "demo"),
+        lambda: skill_actions.load_body(_read, 1, "demo"),
         lambda: service.list_resources(1, "demo"),
         lambda: service.read_resource(1, "demo", "SKILL.md"),
         lambda: service.get_script_source(1, "demo", "scripts/run.py"),
@@ -696,12 +702,11 @@ async def test_delete_skill_soft_deletes_and_clears_bindings(monkeypatch):
 
 
 def _tool_ctx() -> ToolContext:
-    return ToolContext(session_id=1, db=RunSyncSession(), workspace_id=1)
+    return ToolContext(session_id=1, workspace_id=1, read=_read)
 
 
 async def test_skill_tools_report_disabled_skill(monkeypatch):
     service = _service(_FakeRepo(_record(is_enabled=False)))
-    monkeypatch.setattr("harness.adapters.tools.builtin.skill.SkillService", lambda db: service)
 
     text = await SkillTool().run(SkillTool.input_model(name="demo"), _tool_ctx())
 
@@ -714,7 +719,6 @@ async def test_skill_tools_render_body_and_resources(monkeypatch):
         "assets/a.bin": encode_file(b"\xff\x00"),
     }
     service = _service(_FakeRepo(_record(extra_files=extra)))
-    monkeypatch.setattr("harness.adapters.tools.builtin.skill.SkillService", lambda db: service)
     resource_input = SkillResourceTool.input_model
 
     loaded = await SkillTool().run(SkillTool.input_model(name="demo"), _tool_ctx())

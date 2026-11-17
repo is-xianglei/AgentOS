@@ -17,6 +17,7 @@ import dataclasses
 import logging
 import time
 from collections.abc import Callable, Coroutine, Iterable, Mapping
+from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -29,7 +30,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from sqlalchemy import event, inspect
 from sqlalchemy.engine import Engine, Row
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapper, Session
 from sqlalchemy.pool import Pool
 
@@ -66,7 +67,8 @@ _ATOMIC_TYPES: frozenset[type] = frozenset(
 # 类型是否为映射类（其实例即 ORM 实例，含不继承项目 Base 的映射类），按类型缓存。
 _MAPPED_TYPES: dict[type, bool] = {}
 
-type SessionMaker = async_sessionmaker[AsyncSession]
+# 打开一个短会话的工厂：生产路径是 async_sessionmaker，测试可给共享连接的工厂。
+type SessionMaker = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 
 @dataclass

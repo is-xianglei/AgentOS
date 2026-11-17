@@ -17,7 +17,6 @@ from harness.app.ports import (
     ModelSettings,
     ResolvedModel,
     SubAgentLauncher,
-    TeamMailbox,
 )
 from harness.app.session_port import StoredSession
 from harness.app.tool_resolver import ResolvedScope
@@ -27,7 +26,7 @@ from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from harness.domain.tool import ScopedGrant, ToolBinding, ToolProfile, select_scoped
 from model_service.policy import TURBO_ALLOWED_TOOLS
 from team.service import TeamService
-from tools.actions import ToolGateway
+from tools.actions import SessionBinding, ToolGateway, UnitOfWorkFactory
 
 # Team 会话的成员由名单固定：本回合可见工具去掉建团队与派生队友，按名查策略的全集不裁。
 TEAM_SESSION_HIDDEN_TOOLS: tuple[str, ...] = ("TeamCreate", "TeamSpawn")
@@ -79,7 +78,7 @@ class TurnConfiguration:
         *,
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
-        team: TeamMailbox | None,
+        unit_of_work: UnitOfWorkFactory | None,
         resolved: ResolvedScope | None = None,
         mode_slug: str = "standard",
         delegate_catalog: str | None = None,
@@ -92,15 +91,16 @@ class TurnConfiguration:
         """默认 Agent（会话未绑定自建 Agent）：完整工具集，可以委派。
 
         tools 是组装根注入的平台工具集；subagents 是 Agent 工具用的子代理启动器，None 表示本回合
-        不能启动子代理（Agent 工具被调用时报错）；team 是团队邮箱，None 表示本回合不能写团队
-        （团队写工具被调用时报错）；resolved 为 None 表示只用平台工具；team_roster 非空表示 Team 会话。
+        不能启动子代理（Agent 工具被调用时报错）；unit_of_work 按事件总线构造属于本执行的工作单元网关，
+        事务型工具与读库经它，None 表示本回合不能执行事务型工具（被调用时报错）；
+        resolved 为 None 表示只用平台工具；team_roster 非空表示 Team 会话。
         """
         return cls._assemble(
             db,
             tools=tools,
             resolved=resolved,
             subagents=subagents,
-            team=team,
+            unit_of_work=unit_of_work,
             mode_slug=mode_slug,
             agent=None,
             delegate_catalog=delegate_catalog,
@@ -119,7 +119,7 @@ class TurnConfiguration:
         *,
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
-        team: TeamMailbox | None,
+        unit_of_work: UnitOfWorkFactory | None,
         resolved: ResolvedScope | None = None,
         mode_slug: str = "standard",
         model: ResolvedModel | None = None,
@@ -133,7 +133,7 @@ class TurnConfiguration:
             tools=tools,
             resolved=resolved,
             subagents=subagents,
-            team=team,
+            unit_of_work=unit_of_work,
             mode_slug=mode_slug,
             agent=agent,
             delegate_catalog=None,
@@ -152,7 +152,7 @@ class TurnConfiguration:
         tools: ToolSet,
         resolved: ResolvedScope | None,
         subagents: SubAgentLauncher | None,
-        team: TeamMailbox | None,
+        unit_of_work: UnitOfWorkFactory | None,
         mode_slug: str,
         agent: AgentRuntimeConfig | None,
         delegate_catalog: str | None,
@@ -205,7 +205,7 @@ class TurnConfiguration:
                 visible=frozenset(tool.name for tool in visible_scoped),
             )
         gateway = ToolGateway.from_registry(
-            db,
+            SessionBinding(db, unit_of_work),
             tools,
             profile,
             principal_name=principal_name,
@@ -213,7 +213,6 @@ class TurnConfiguration:
             agent_id=agent_id,
             allowed_skill_names=allowed_skill_names,
             subagents=subagents,
-            team=team,
             scoped=grant,
         )
         return cls(
@@ -301,14 +300,14 @@ async def configure_turn(
     models: ModelResolver,
     tools: ToolSet,
     subagents: SubAgentLauncher | None,
-    team: TeamMailbox | None,
+    unit_of_work: UnitOfWorkFactory | None,
     injected: ModelClient | None = None,
     resolved: ResolvedScope | None = None,
 ) -> TurnConfiguration:
     """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
-    models、tools、subagents、team 由运行时转交组装根注入的模型解析器、平台工具集、子代理启动器
-    与团队邮箱。
+    models、tools、subagents、unit_of_work 由运行时转交组装根注入的模型解析器、平台工具集、子代理启动器
+    与工作单元网关工厂。
     injected 是构造运行时注入的客户端：此时不解析模型，模型参数取客户端自带的默认值，
     也不改压缩模型与阈值，但 Agent 绑定、委派目录与工具边界照常计算。
     resolved 是后台执行体本回合解析出的作用域工具；None 表示只用平台工具（请求路径不解析）。
@@ -330,7 +329,7 @@ async def configure_turn(
         "tools": tools,
         "resolved": resolved,
         "subagents": subagents,
-        "team": team,
+        "unit_of_work": unit_of_work,
         "mode_slug": mode_slug,
         "model": model,
         "compact_model": compact_model,

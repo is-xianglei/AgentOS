@@ -5,39 +5,40 @@
 ``harness`` 参数可传入 ``dataclasses.replace(default_harness(), ...)`` 换掉整类实现。
 不传时显式关掉作用域工具来源（``scoped_tools=()``），测试不碰网络和数据库；
 需要作用域工具时传 ``replace(default_harness(), scoped_tools=(假来源,))``。
-团队邮箱与 lead 收件箱同样换成不做 I/O 的替身：回合完成后不会去唤醒 lead，每轮收件为空；
-需要观察团队行为的测试自己传 ``team_mailbox`` / ``lead_inbox``。
+lead 唤醒与 lead 收件箱同样换成不做 I/O 的替身：回合完成后不会去唤醒 lead，每轮收件为空；
+调度器提示口换成只记录的替身（不启动认领循环）。需要观察团队行为的测试自己传 ``lead_waker`` /
+``lead_inbox`` / ``scheduler``。
 """
 
 from dataclasses import replace
 from typing import Any
-from uuid import UUID
 
+from core.wake import Wake
 from harness.bootstrap import Harness, default_harness
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
+from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
 
 
-class NullTeamMailbox:
-    """不做 I/O 的团队邮箱：写入类调用直接报错（测试不应走到），唤醒 lead 只记次数。"""
+class NullLeadWaker:
+    """不做 I/O 的 lead 唤醒：只记被唤醒的会话。"""
 
     def __init__(self) -> None:
         self.woken: list[int] = []
 
-    async def create_team(self, session_id: int, **kwargs: Any) -> dict[str, Any]:
-        raise AssertionError("测试默认装配没有团队邮箱")
-
-    async def spawn(self, session_id: int, **kwargs: Any) -> dict[str, Any]:
-        raise AssertionError("测试默认装配没有团队邮箱")
-
-    async def send(
-        self, session_id: int, *, request_id: UUID | None = None, **kwargs: Any
-    ) -> dict[str, Any]:
-        raise AssertionError("测试默认装配没有团队邮箱")
-
     async def wake_lead(self, session_id: int) -> None:
         self.woken.append(session_id)
+
+
+class RecordingHints:
+    """调度器提示口替身：只记下提交后交来的唤醒提示。"""
+
+    def __init__(self) -> None:
+        self.wakes: list[Wake] = []
+
+    def hint(self, wake: Wake) -> None:
+        self.wakes.append(wake)
 
 
 class EmptyLeadInbox:
@@ -52,11 +53,12 @@ class EmptyLeadInbox:
 
 
 def _test_harness() -> Harness:
-    """测试默认装配：进程默认装配，但不带作用域工具来源，团队邮箱与 lead 收件箱换成替身。"""
+    """测试默认装配：进程默认装配，但不带作用域工具来源，lead 唤醒、lead 收件箱与调度器提示口换成替身。"""
     return replace(
         default_harness(),
         scoped_tools=(),
-        team_mailbox=lambda harness: NullTeamMailbox(),
+        scheduler=RecordingHints(),
+        lead_waker=lambda harness: NullLeadWaker(),
         lead_inbox=EmptyLeadInbox,
     )
 
@@ -84,6 +86,16 @@ def make_subagent_runner(
 ) -> SubAgentRunner:
     """经组装根装配子代理运行器；overrides 可含 llm、reviewer、memory、sessions。"""
     return (harness or _test_harness()).subagent_runner(db, bus=bus, **overrides)
+
+
+def make_teammate_runner(
+    uow: Any,
+    bus: Any,
+    *,
+    harness: Harness | None = None,
+) -> TeammateRunner:
+    """经组装根装配队友激活的执行体，工作单元由测试给出（记账网关或真实网关）。"""
+    return (harness or _test_harness()).teammate_runner_on(uow, bus)
 
 
 def make_workflow_runtime(

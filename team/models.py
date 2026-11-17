@@ -22,8 +22,9 @@ from database.base import Base, json_type, sql_in
 
 # 成员状态：working 有待处理的工作（正在激活或等待认领），idle 空闲等消息，shutdown 已关停。
 MEMBER_STATUSES = ("working", "idle", "shutdown")
-# 激活状态：queued 待认领；running 执行中；completed 正常转空闲或关停；failed 出错；
-# interrupted 被中断（进程关闭或失联）；needs_attention 结果未知、需要人工处理（§6.1）。
+# 激活状态：queued 待认领；running 执行中（租约过期的由调度器续跑）；completed 正常转空闲、关停或交给后继激活；
+# failed 出错或执行尝试到上限；interrupted 第 5 步之前被中断的旧激活（此后不再产生）；needs_attention 结果未知、
+# 需要人工处理（§6.1、§6.3）。
 ACTIVATION_STATUSES = ("queued", "running", "completed", "failed", "interrupted", "needs_attention")
 # 占写者槽的活跃状态：每成员至多一个，由部分唯一索引保证。
 ACTIVATION_ACTIVE_STATUSES = ("queued", "running")
@@ -101,6 +102,7 @@ class TeamMemberRecord(Base):
         comment="Team名单成员对应的自建Agent ID，内置类型队友为空",
     )
     prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="成员初始任务提示")
+    # 第 5 步起不再读写：历史在 team_member_messages（§10.1），本列在第 12 步删除。
     history: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
@@ -118,6 +120,7 @@ class TeamMemberRecord(Base):
         nullable=True,
         comment="最近一次激活ID,该激活 running 且租约有效时成员不能再被认领",
     )
+    # 只为团队接口展示最近一次激活；当前激活由写者槽唯一确定，本列在第 12 步删除（§6.1）。
     autonomous_cycles: Mapped[int] = mapped_column(
         Integer,
         default=0,
@@ -283,7 +286,7 @@ class TeamActivationRecord(Base):
 class TeamMemberMessageRecord(Base):
     """队友对话历史的一条消息，与 session_messages 同构（§10.1）；按 (member_id, id) 顺序读出即历史。
 
-    第 3 步起与 team_members.history 双写（周期收尾时追加本周期的新消息），读路径在第 5 步切换。
+    第 5 步起是队友历史的唯一来源：激活的每一步追加一行（轮次边界的收件与任务、assistant、工具结果）。
     """
 
     __tablename__ = "team_member_messages"

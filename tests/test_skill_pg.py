@@ -34,6 +34,15 @@ from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 pytestmark = pytest.mark.anyio
 
 
+def _reader(session):
+    """读库入口：在测试的会话上执行读脚本（生产路径是工作单元的 read）。"""
+
+    async def read(script, *args, **kwargs):
+        return await session.run_sync(lambda db: script(db, *args, **kwargs))
+
+    return read
+
+
 @pytest.fixture
 async def pg():
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
@@ -212,7 +221,7 @@ async def test_disabled_skill_is_filtered_from_runtime_paths(pg):
         ("disabled-one", False),
     }
     with pytest.raises(AgentException) as exc_info:
-        await skill_actions.load_body(session, workspace_id, "disabled-one")
+        await skill_actions.load_body(_reader(session), workspace_id, "disabled-one")
     assert exc_info.value.status_code == 404
 
 

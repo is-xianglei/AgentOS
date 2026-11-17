@@ -128,7 +128,7 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 | tools/gateway.py、tools/context.py | 已并入 tools/actions.py（短事务设计稿 §3.1 的动作层）：ToolGateway 冻结执行身份并在执行层兜底，ToolExecutionContext 随之迁入 |
 | tools/service.py 里的 ToolService | 执行与钩子已拆到 tools/actions.py 的 ToolExecutor；tools/service.py 的 ToolService 只剩调用记录的同步数据层，异步调用方经 ToolCallRecords 过渡 |
 | runtime 里直接持有的 InteractionService、PlanService、TaskService.emit_snapshot | 第 2 步数据层改同步后，运行时经 interaction/actions.py 的 InteractionRecords、plan/actions.py 的 PlanRecords 在回合事务里 run_sync 转发；任务快照由 TaskService 交回事件值，task/actions.py 的 TaskSnapshots 在原位置发出（均为过渡层，运行时改走网关后删除） |
-| runtime 里直接持有的 TeamService（队友激活、团队邮箱、lead 收件箱、子代理运行记录） | 第 2 步 TeamService 改为同步数据层、不再持有 bus：runtime/team.py 的 TeamRuntime（TeamMailbox）、TeamLeadInbox（LeadInbox）与 runtime/subagent.py 在原事务里 run_sync 调用；认领任务交回 TaskClaim，队友运行器在原位置发出任务快照（过渡写法，运行时改走网关后删除） |
+| runtime 里直接持有的 TeamService（队友激活、团队邮箱、lead 收件箱、子代理运行记录） | 第 2 步 TeamService 改为同步数据层、不再持有 bus。第 5 步队友激活改走工作单元网关：runtime/teammate.py 的 TeammateRunner 每一步执行 runtime/scripts/activation.py 的事务脚本，调度器 runtime/scheduler.py 认领与续跑；团队工具改事务型，TeamMailbox 端口删除；lead 收件 TeamLeadInbox（LeadInbox）与 lead 唤醒 LeadWaker 仍是过渡层，第 7 步删除 |
 | tools/ 的 ToolCatalogService、models、repository、api | 留在 tools/，工具目录和调用记录属于平台数据 |
 | prompt/、plan/prompts.py、TURBO_PROMPT | 已完成：domain/prompts/，由角色负责组装 |
 | hooks/ | app/hooks.py |

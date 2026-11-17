@@ -1,31 +1,33 @@
-"""团队域服务：团队与成员、只追加的收件箱、成员激活的认领与收尾、关停握手、子代理运行记录。
+"""团队域服务：团队与成员、只追加的收件箱、队友激活的生命周期与历史、关停握手、子代理运行记录。
 
-并发约定：投递、转空闲、认领、关停都先锁收件人或本人的成员行，彼此串行，
-所以「转空闲」与「投递」不会互相错过（见 docs/team-mailbox-design.md 第 4.2 节）。
-激活的长事务只在周期收尾时短暂锁成员行，不在模型调用期间持有成员行锁。
-本服务是同步数据层，只 flush 不提交：工具写入由团队邮箱在短事务里提交，激活收尾由激活执行提交；
-不持有事件总线，认领任务产生的任务快照随返回值交回，由调用方发出。
+并发约定：投递、周期收尾、激活终态、关停都先锁收件人或本人的成员行，彼此串行，「转空闲」与「投递」
+不会互相错过：投递在成员没有活跃激活时建 queued 激活，终态在锁内检查未读决定是否建后继激活（§8.3）。
+加锁顺序固定为「激活行（围栏）→ 成员行」；投递只锁成员行、不锁激活行，与之不成环。
+本服务是同步数据层，只 flush 不提交，经 runtime/scripts 的事务脚本由工作单元网关提交；
+不持有事件总线，任务快照随返回值交回，唤醒提示（建出的激活、给 lead 的消息）随返回值交回。
 """
 
-import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4, uuid5
 
-from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException, LeaseLostError
+from core.events import BusEvent
+from core.wake import LeadWake, Wake, WakeHint
 from harness.app.session_port import TurnExecutionState
 from harness.app.uow_port import RunFence
+from harness.domain.messages import AssistantMessage, ToolResult, UserMessage
+from harness.domain.prompts.team import render_mail
 from session.service import SessionService
-from task.models import TaskRecord
-from task.service import TaskClaim, TaskService
+from task.service import TaskService
 from team.models import (
+    ACTIVATION_ACTIVE_STATUSES,
     LEAD_NAME,
     SubAgentRunRecord,
     TeamActivationRecord,
@@ -49,6 +51,15 @@ TEAM_NAME_MAX_LENGTH = 120
 SENDABLE_TYPES = frozenset(
     {"message", "shutdown_request", "shutdown_response", "plan_approval_response"}
 )
+# 每个轮次边界至多认领的收件条数与正文字数（§8.2）：保护性上限，超出的留给下一个边界。
+INBOX_CLAIM_LIMIT = 20
+INBOX_CLAIM_MAX_CHARS = 20_000
+# 后继激活的确定性 ID 命名空间：终态脚本重跑时收敛到同一行（§8.3）。
+ACTIVATION_SUCCESSOR_NAMESPACE = UUID("6f1d3c2a-9b47-4e0e-8a51-2f6d7c9e4b13")
+# 终态补齐悬空 tool_use 的配对结果（I8、§6.3）：可能执行到一半的那一个结果未知，其后的确定没有执行
+# （队友逐个顺序执行工具）。
+INTERRUPTED_TOOL_RESULT = "执行中断，结果未知，未自动重试"
+UNEXECUTED_TOOL_RESULT = "未执行：本次激活已结束"
 
 
 def fence_activation(db: Session, fence: RunFence) -> None:
@@ -59,25 +70,18 @@ def fence_activation(db: Session, fence: RunFence) -> None:
     fence.verify(TeamRepository(db).lock_activation_lease(fence.run_id, exclusive=fence.exclusive))
 
 
-def parse_member_history(history: str) -> list[tuple[str, Any]]:
-    """队友历史 JSON → [(role, content)]；空串为空历史，其余必须是带 role 的消息对象数组。"""
-    text = history.strip()
-    if not text:
-        return []
-    data = json.loads(text)
-    if not isinstance(data, list) or not all(
-        isinstance(item, dict) and isinstance(item.get("role"), str) for item in data
-    ):
-        raise AgentException.message("队友历史不是消息对象数组")
-    return [(item["role"], item.get("content")) for item in data]
+def successor_activation_id(activation_id: UUID) -> UUID:
+    """激活交接的后继激活 ID：由当前激活确定性派生。"""
+    return uuid5(ACTIVATION_SUCCESSOR_NAMESPACE, f"{activation_id}:next")
 
 
 class CycleOutcome(StrEnum):
-    """一个工作周期收尾后的去向。"""
+    """一个工作周期收尾后的去向：同一激活继续、转空闲、已关停、交给后继激活。"""
 
     CONTINUE = "continue"
     IDLE = "idle"
     SHUTDOWN = "shutdown"
+    HANDOVER = "handover"
 
 
 class RosterEntry(Protocol):
@@ -95,36 +99,109 @@ class RosterEntry(Protocol):
 
 @dataclass(frozen=True)
 class ActivationClaim:
-    """认领到的一次激活：提交后由运行时据此启动后台执行。
+    """调度器认领到的一次激活：提交后据此启动后台执行。
 
     agent_id 非空表示 Team 名单里的自建 Agent，此时 agent_type 为空；否则按内置类型 agent_type 运行。
+    attempt 是本次执行的尝试序号（续跑大于 1），start_offset 是事件流已分配到的 offset。
     """
 
     activation_id: UUID
     session_id: int
+    member_id: int
     member_name: str
     agent_type: str | None
     owner: str
     agent_id: int | None = None
+    attempt: int = 1
+    start_offset: int = 0
+
+
+@dataclass(frozen=True)
+class ActivationClaims:
+    """一次认领的结果；lead_wakes 是因执行尝试到上限而失败、给 lead 留了通知的会话。"""
+
+    claims: tuple[ActivationClaim, ...]
+    lead_wakes: tuple[LeadWake, ...] = ()
 
 
 @dataclass(frozen=True)
 class ActivationTermination:
-    """激活执行收尾的结果；offset 是为 run_end 分配的 offset。"""
+    """激活执行收尾的结果；offset 是为 run_end 分配的 offset，None 表示执行没走到终态、租约已交还。"""
 
     activation_id: UUID
     session_id: int
     status: str
-    offset: int
+    offset: int | None
 
 
 @dataclass(frozen=True)
 class Delivery:
-    """一次投递的结果：落库的消息，以及提交后要唤醒谁。"""
+    """一次投递：落库的消息，以及提交后交给调度器的唤醒提示（新建的激活、收到消息的 lead）。"""
 
     messages: tuple[TeamMessageRecord, ...]
-    wake_lead: bool
-    wake_members: bool
+    wake: tuple[Wake, ...]
+
+
+@dataclass(frozen=True)
+class MemberView:
+    """执行体用的成员快照（值对象，不随会话关闭失效）。"""
+
+    id: int
+    session_id: int
+    name: str
+    role: str
+    team_id: int | None
+    prompt: str | None
+
+
+@dataclass(frozen=True)
+class ActivationState:
+    """激活开始或续跑时读到的现场：成员、按写入顺序的历史 (role, content)、最后提交的阶段与尝试序号。"""
+
+    member: MemberView
+    history: tuple[tuple[str, Any], ...]
+    phase: str | None
+    attempt: int
+
+
+@dataclass(frozen=True)
+class RoundStart:
+    """一个轮次边界写入历史的 user 消息（身份块、初始任务、收件、认领的任务），与任务快照事件。"""
+
+    rows: tuple[tuple[str, Any], ...]
+    task_events: tuple[BusEvent, ...] = ()
+
+
+@dataclass(frozen=True)
+class CycleEnd:
+    """周期收尾的去向与提交后要交出的唤醒提示。"""
+
+    outcome: CycleOutcome
+    wake: tuple[Wake, ...] = ()
+
+
+def _member_view(member: TeamMemberRecord) -> MemberView:
+    return MemberView(
+        id=member.id,
+        session_id=member.session_id,
+        name=member.name,
+        role=member.role,
+        team_id=member.team_id,
+        prompt=member.prompt,
+    )
+
+
+def _user_row(text: str) -> tuple[str, Any]:
+    """user 消息经领域消息进入历史，空字符换成替换字符。"""
+    return "user", UserMessage(text=text).to_content()
+
+
+def render_team_mail(mail: TeamMessageRecord) -> str:
+    """一条团队消息渲染为注入上下文的文本；队友逐条注入，lead 合并成一条。"""
+    request_id = None
+    if mail.request_id is not None:
+        request_id = str(mail.request_id)
+    return render_mail(mail.sender, mail.message_type, mail.content, request_id)
 
 
 class TeamService:
@@ -138,10 +215,6 @@ class TeamService:
     def list_members(self, session_id: int) -> list[TeamMemberRecord]:
         SessionService(self.db).get_required(session_id)
         return self.repo.list_members(session_id)
-
-    def get_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
-        SessionService(self.db).get_required(session_id)
-        return self.repo.get_member(session_id, name)
 
     def list_members_for_user(
         self,
@@ -216,22 +289,21 @@ class TeamService:
         return state
 
     def get_activation_execution(self, activation_id: UUID) -> TurnExecutionState | None:
-        """激活的业务状态与是否有执行中的任务，形状与轮次一致，供事件流跟随复用。"""
-        found = self.repo.get_activation_lease_state(activation_id)
-        if found is None:
+        """激活的业务状态与是否仍在执行，形状与轮次一致，供事件流跟随复用。
+
+        待认领与执行中（含租约过期、等调度器续跑）的激活都算仍在执行：系统一定会接着跑它或把它收尾，
+        跟随方不必按「没有执行中的任务」合成 run_end（§6.3）。
+        """
+        activation = self.repo.get_activation(activation_id)
+        if activation is None:
             return None
-        activation, executing = found
         return TurnExecutionState(
             turn_id=activation.id,
             session_id=activation.session_id,
             status=activation.status,
-            executing=executing,
+            executing=activation.status in ACTIVATION_ACTIVE_STATUSES,
             last_event_offset=activation.last_event_offset,
         )
-
-    def member_status(self, session_id: int, name: str) -> str | None:
-        """成员当前状态（读已提交的值），队友每轮工具执行后据此判断是否已同意关停。"""
-        return self.repo.get_member_status(session_id, name)
 
     def session_owner(self, session_id: int) -> tuple[int, int]:
         """会话所有者的用户与工作区：队友激活与 lead 自动回合以会话所有者的身份运行。"""
@@ -265,9 +337,9 @@ class TeamService:
         creator_type: str,
         creator_id: str | None,
     ) -> tuple[TeamMemberRecord, Delivery]:
-        """派生队友，置 working 等待认领。
+        """派生队友，置 working 并建待认领的激活。
 
-        新成员的初始任务作为历史首条；已空闲或已关停的同名成员复活，保留历史，
+        新成员的初始任务由首个轮次边界写进历史；已空闲或已关停的同名成员复活，保留历史，
         新任务作为 lead 的消息投递；仍在工作的同名成员拒绝重复派生，应改用 SendMessage 追加任务。
         Team 会话的成员由名单固定，一律拒绝（回合工具已去掉 TeamSpawn，这里是第二道防线）。
         """
@@ -295,7 +367,7 @@ class TeamService:
                 agent_type=agent_type,
                 prompt=prompt,
             )
-            return member, Delivery(messages=(), wake_lead=False, wake_members=True)
+            return member, Delivery(messages=(), wake=self._wake_member(member))
         if member.status == "working":
             raise AgentException.message(
                 "该队友正在工作，请用 SendMessage 给它追加任务",
@@ -314,7 +386,7 @@ class TeamService:
             content=prompt,
             message_type="message",
         )
-        return member, Delivery(messages=(message,), wake_lead=False, wake_members=True)
+        return member, Delivery(messages=(message,), wake=self._wake_member(member))
 
     def seed_roster(
         self,
@@ -326,8 +398,8 @@ class TeamService:
     ) -> TeamRecord:
         """新建 Team 会话时预建运行时团队与名单成员，与发消息准入同一事务，提交由调用方负责。
 
-        成员为 idle、带 agent_id、没有子代理类型与初始任务；lead 收件箱为空，周期兜底不会认领它们，
-        也不会起自动回合，lead 用 SendMessage 分派后才激活。会话刚由同一事务建出，不再复查存在性。
+        成员为 idle、带 agent_id、没有子代理类型与初始任务，也没有激活；lead 用 SendMessage 分派后才激活。
+        会话刚由同一事务建出，不再复查存在性。
         """
         # teams.team_name 是 String(120)，Team 定义名最长 128，超出部分截掉，只作展示。
         team = self.repo.create_team(
@@ -360,6 +432,20 @@ class TeamService:
             raise AgentException.message("成员角色不能为空")
         if not prompt.strip():
             raise AgentException.message("成员初始任务不能为空")
+
+    def _wake_member(self, member: TeamMemberRecord) -> tuple[Wake, ...]:
+        """成员 working 且没有活跃激活时建 queued 激活，返回它的唤醒提示；调用方持成员行锁。
+
+        与激活终态在同一把成员行锁上串行：终态先提交时这里看得到激活已结束、自己建；
+        这里先提交时终态锁后看得到未读、建后继激活（§8.3）。
+        """
+        if member.status != "working" or self.repo.get_active_activation(member.id) is not None:
+            return ()
+        activation_id = uuid4()
+        self.repo.insert_queued_activation(member, activation_id)
+        member.activation_id = activation_id
+        self.repo.flush()
+        return (WakeHint("activation", activation_id),)
 
     # ----- 投递 -----
 
@@ -399,13 +485,13 @@ class TeamService:
             return self._respond_shutdown(
                 session_id, sender, recipient, content, request_id, approve
             )
-        message = self._deliver(
+        message, wake = self._deliver(
             session_id, sender, recipient, content, message_type, team_session=team_session
         )
-        return self._delivery((message,))
+        return Delivery(messages=(message,), wake=wake)
 
     def notify_lead(self, session_id: int, sender: str, content: str) -> TeamMessageRecord:
-        """队友转空闲或失败时系统给 lead 发通知；lead 没有成员行，无需加锁。"""
+        """队友转空闲或失败时系统给 lead 发通知；lead 没有成员行，无需加锁。调用方交出 LeadWake。"""
         return self.repo.add_message(
             session_id,
             sender=sender,
@@ -424,11 +510,13 @@ class TeamService:
         request_id: UUID | None = None,
         *,
         team_session: bool = False,
-    ) -> TeamMessageRecord:
-        """锁收件人成员行后写入，收件人空闲时改回 working；与转空闲互斥，不会错过唤醒。
+    ) -> tuple[TeamMessageRecord, tuple[Wake, ...]]:
+        """锁收件人成员行后写入，收件人空闲时改回 working 并建待认领的激活；与激活终态互斥，不会错过唤醒。
 
         已关停的收件人拒收；Team 会话没有 TeamSpawn，lead 发普通消息即让名单成员复活（改回 working）。
+        收件人是 lead 时交出 LeadWake，lead 一侧仍由现有的 wake_lead 起自动回合（§18 第 5 步）。
         """
+        wake: tuple[Wake, ...] = (LeadWake(session_id),)
         if recipient != LEAD_NAME:
             member = self.repo.lock_member(session_id, recipient)
             if member is None:
@@ -452,7 +540,8 @@ class TeamService:
             )
             if member.status == "idle" and wakeable:
                 member.status = "working"
-        return self.repo.add_message(
+            wake = self._wake_member(member)
+        message = self.repo.add_message(
             session_id,
             sender=sender,
             recipient=recipient,
@@ -460,17 +549,19 @@ class TeamService:
             message_type=message_type,
             request_id=request_id,
         )
+        return message, wake
 
     def _broadcast(self, session_id: int, sender: str, content: str) -> Delivery:
         """发给除发送方与已关停成员外的全体队友。"""
         delivered: list[TeamMessageRecord] = []
+        wake: list[Wake] = []
         for member in self.repo.list_members(session_id):
             if member.name == sender or member.status == "shutdown":
                 continue
-            delivered.append(
-                self._deliver(session_id, sender, member.name, content, "broadcast")
-            )
-        return self._delivery(tuple(delivered))
+            message, woken = self._deliver(session_id, sender, member.name, content, "broadcast")
+            delivered.append(message)
+            wake.extend(woken)
+        return Delivery(messages=tuple(delivered), wake=tuple(wake))
 
     def _request_shutdown(
         self,
@@ -493,7 +584,7 @@ class TeamService:
             target=recipient,
             reason=reason,
         )
-        message = self._deliver(
+        message, wake = self._deliver(
             session_id,
             sender,
             recipient,
@@ -502,7 +593,7 @@ class TeamService:
             request.id,
             team_session=team_session,
         )
-        return self._delivery((message,))
+        return Delivery(messages=(message,), wake=wake)
 
     def _respond_shutdown(
         self,
@@ -538,17 +629,10 @@ class TeamService:
             body = f"同意关停：{content}"
         else:
             body = f"拒绝关停：{content}"
-        message = self._deliver(
+        message, wake = self._deliver(
             session_id, sender, recipient, body, "shutdown_response", request.id
         )
-        return self._delivery((message,))
-
-    def _delivery(self, messages: tuple[TeamMessageRecord, ...]) -> Delivery:
-        return Delivery(
-            messages=messages,
-            wake_lead=any(message.recipient == LEAD_NAME for message in messages),
-            wake_members=any(message.recipient != LEAD_NAME for message in messages),
-        )
+        return Delivery(messages=(message,), wake=wake)
 
     def _ensure_sender(self, session_id: int, sender: str) -> None:
         if sender == LEAD_NAME:
@@ -558,25 +642,40 @@ class TeamService:
             raise AgentException.message("发送方不存在", {"sender": sender})
 
     def claim_inbox(self, session_id: int, recipient: str) -> list[TeamMessageRecord]:
-        """取出收件人的未读消息并标已读；已读标记随调用方事务提交，回滚则重回未读（至少一次）。"""
+        """取出收件人的全部未读消息并标已读，已读标记随调用方事务提交（lead 收件，第 7 步改轮次边界脚本）。"""
         return self.repo.claim_unread(session_id, recipient)
 
-    def has_unread(self, session_id: int, recipient: str) -> bool:
-        return self.repo.has_unread(session_id, recipient)
+    def list_sessions_with_lead_unread(self) -> list[int]:
+        return self.repo.list_sessions_with_lead_unread()
 
-    # ----- 激活：认领、周期收尾、失败 -----
+    # ----- 激活：调度器认领 -----
 
-    def claim_members(
+    def claim_activations(
         self,
-        session_id: int,
-        new_owner: Callable[[], str],
+        owners: Sequence[str],
         lease_seconds: float,
-    ) -> list[ActivationClaim]:
-        """认领本会话全部待认领成员，各建一次执行中的激活；调用方提交后再启动后台执行。"""
+        max_attempts: int,
+    ) -> ActivationClaims:
+        """认领至多 len(owners) 个待执行的激活：待认领的与租约已过期的，过期的就地按 §6.3 决策。
+
+        续跑不看阶段直接认领：执行体从已落库的历史接着跑（模型阶段重新调用、工具阶段按悬空调用的
+        重放策略处理、收尾阶段以已落库的最终答复收尾）。执行尝试到上限的转 failed（crash_loop），
+        成员转空闲并通知 lead，不再认领。
+        """
         claims: list[ActivationClaim] = []
-        for member in self.repo.lock_claimable_members(session_id):
-            owner = new_owner()
-            activation = self.repo.create_activation(member, owner, lease_seconds)
+        lead_wakes: list[LeadWake] = []
+        available = iter(owners)
+        for activation in self.repo.lock_runnable_activations(len(owners)):
+            if activation.attempt >= max_attempts:
+                lead_wakes.append(self._stop_crash_loop(activation))
+                continue
+            owner = next(available)
+            offset = self.repo.claim_activation_lease(activation.id, owner, lease_seconds)
+            member = self.repo.get_member_by_id(activation.member_id)
+            if member is None:
+                raise AgentException.message(
+                    "激活所属的团队成员不存在", {"activation_id": str(activation.id)}
+                )
             # 名单成员按自建 Agent 运行；内置类型队友缺类型时回落 general-purpose。
             agent_type = member.agent_type
             if member.agent_id is None:
@@ -584,155 +683,288 @@ class TeamService:
             claims.append(
                 ActivationClaim(
                     activation_id=activation.id,
-                    session_id=session_id,
+                    session_id=activation.session_id,
+                    member_id=member.id,
                     member_name=member.name,
                     agent_type=agent_type,
                     owner=owner,
                     agent_id=member.agent_id,
+                    attempt=activation.attempt + 1,
+                    start_offset=offset,
                 )
             )
-        return claims
+        return ActivationClaims(claims=tuple(claims), lead_wakes=tuple(lead_wakes))
 
-    def list_sessions_needing_activation(self) -> list[int]:
-        return self.repo.list_sessions_with_claimable_members()
+    def _stop_crash_loop(self, activation: TeamActivationRecord) -> LeadWake:
+        member = self.repo.lock_member_by_id(activation.member_id)
+        assert member is not None
+        logger.warning(
+            "队友激活执行尝试已达上限，按 crash_loop 失败，激活 ID=%s",
+            activation.id,
+            extra={"activation_id": str(activation.id), "attempt": activation.attempt},
+        )
+        return self._fail(
+            member,
+            activation.id,
+            status="failed",
+            end_reason="crash_loop",
+            error="多次执行中断，已停止重试",
+            notice="[运行失败] 多次执行中断，已停止重试",
+        )
 
-    def list_sessions_with_lead_unread(self) -> list[int]:
-        return self.repo.list_sessions_with_lead_unread()
+    # ----- 激活：执行中的各个工作单元（经 runtime/scripts/activation.py 执行，带激活围栏） -----
 
-    def finish_cycle(
+    def load_activation(self, activation_id: UUID, member_id: int) -> ActivationState:
+        """激活开始或续跑时的现场：成员快照与它的全部历史。"""
+        member = self.repo.get_member_by_id(member_id)
+        activation = self.repo.get_activation(activation_id)
+        if member is None or activation is None or activation.member_id != member_id:
+            raise AgentException.message("要激活的团队成员不存在", {"member_id": member_id})
+        return ActivationState(
+            member=_member_view(member),
+            history=tuple(self.repo.list_member_message_bodies(member_id)),
+            phase=activation.phase,
+            attempt=activation.attempt,
+        )
+
+    def member_status(self, session_id: int, name: str) -> str | None:
+        """成员当前状态（读已提交的值），队友每轮工具执行后据此判断是否已同意关停。"""
+        return self.repo.get_member_status(session_id, name)
+
+    def begin_round(
         self,
-        session_id: int,
-        name: str,
+        member_id: int,
         activation_id: UUID,
-        owner: str,
         *,
-        history: str,
-        heard_from_lead: bool,
-        report: str,
-    ) -> CycleOutcome:
-        """一个工作周期的收尾，与本周期的已读标记同一事务提交。
+        identity: str,
+    ) -> RoundStart:
+        """轮次边界（§8.2、§10.2）：认领收件与可认领的任务，写进历史，阶段推进到 model，同一次提交。
 
-        锁成员行后判断去向：已关停 → 结束；还有未读且自主周期未用尽 → 同一激活继续；
-        否则原子转空闲并给 lead 发带最终答复的空闲通知。转空闲与投递都持成员行锁，
-        锁后再看未读，所以不会出现「消息已到、成员却停在空闲」。
+        成员还没有历史时先写身份块与初始任务（名单成员没有初始任务）。收件按到达顺序至多
+        INBOX_CLAIM_LIMIT 条、INBOX_CLAIM_MAX_CHARS 字，超出的留给下一个边界；一经认领即在历史里，
+        失败、取消、崩溃都不重投递。收到 lead 的消息时自主周期计数清零。认领任务的行锁只持续这一次写（F3）。
         """
-        member = self.repo.lock_member(session_id, name)
+        member = self.repo.lock_member_by_id(member_id)
         if member is None:
-            raise AgentException.message("团队成员不存在", {"name": name})
-        self._fence(activation_id, owner)
-        member.history = history
-        self._sync_member_messages(member, activation_id, history)
-        if heard_from_lead:
-            member.autonomous_cycles = 1
-        else:
-            member.autonomous_cycles += 1
+            raise AgentException.message("团队成员不存在", {"member_id": member_id})
+        rows: list[tuple[str, Any]] = []
+        if not self.repo.has_member_messages(member.id):
+            rows.append(_user_row(identity))
+            if (member.prompt or "").strip():
+                rows.append(_user_row(member.prompt or ""))
+        mails = self.repo.claim_unread(
+            member.session_id,
+            member.name,
+            limit=INBOX_CLAIM_LIMIT,
+            max_chars=INBOX_CLAIM_MAX_CHARS,
+        )
+        if any(mail.sender == LEAD_NAME for mail in mails):
+            member.autonomous_cycles = 0
+        rows.extend(_user_row(render_team_mail(mail)) for mail in mails)
+        events: list[BusEvent] = []
+        tasks = TaskService(self.db)
+        for task in tasks.list_claimable_tasks(member.session_id):
+            claim = tasks.claim_task(member.session_id, task.id, member.name)
+            if claim.snapshot is not None:
+                events.append(claim.snapshot)
+            if claim.claimed:
+                rows.append(
+                    _user_row(f"[认领任务 #{task.id}] {task.subject}\n{task.description or ''}")
+                )
+        self.repo.add_member_messages(member, activation_id, rows)
+        self.repo.set_activation_phase(activation_id, "model")
+        self.repo.flush()
+        return RoundStart(rows=tuple(rows), task_events=tuple(events))
+
+    def append_history(
+        self,
+        member_id: int,
+        activation_id: UUID,
+        rows: Sequence[tuple[str, Any]],
+        *,
+        phase: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        """往成员历史追加一步（assistant 消息或工具结果），phase 非空时同一次写推进阶段。"""
+        member = self.repo.get_member_by_id(member_id)
+        if member is None:
+            raise AgentException.message("团队成员不存在", {"member_id": member_id})
+        self.repo.add_member_messages(member, activation_id, rows, provider=provider, model=model)
+        if phase is not None:
+            self.repo.set_activation_phase(activation_id, phase)
+        self.repo.flush()
+
+    def end_cycle(
+        self,
+        member_id: int,
+        activation_id: UUID,
+        *,
+        report: str,
+        last_cycle: bool,
+    ) -> CycleEnd:
+        """一个工作周期的收尾：锁成员行后自主周期计数加一，再判断去向。
+
+        已关停 → 激活结束；还有该处理的未读（lead 的总要处理，别人的在自主周期没用尽时处理）→
+        同一激活继续，本激活周期数用尽时交给后继激活（确定性 ID，成员保持 working）；否则原子转空闲、
+        激活结束并给 lead 发带最终答复的空闲通知。投递持同一把锁，锁后再看未读，不会出现「消息已到、
+        成员却停在空闲」。
+        """
+        member = self.repo.lock_member_by_id(member_id)
+        if member is None:
+            raise AgentException.message("团队成员不存在", {"member_id": member_id})
+        member.autonomous_cycles += 1
         if member.status == "shutdown":
-            self._end_activation(activation_id, "completed")
-            self.repo.flush()
-            return CycleOutcome.SHUTDOWN
+            self._finish(activation_id, "completed", "completed")
+            return CycleEnd(CycleOutcome.SHUTDOWN)
         exhausted = member.autonomous_cycles >= TEAMMATE_MAX_AUTONOMOUS_CYCLES
-        if not exhausted and self.repo.has_unread(session_id, name):
+        pending = self.repo.has_unread(member.session_id, member.name, sender=LEAD_NAME) or (
+            not exhausted and self.repo.has_unread(member.session_id, member.name)
+        )
+        if pending and not last_cycle:
+            # 阶段回到周期边界：在下一个轮次边界之前续跑，从新周期开始，不再重复本周期的收尾。
+            self.repo.set_activation_phase(activation_id, "preparing")
             self.repo.flush()
-            return CycleOutcome.CONTINUE
+            return CycleEnd(CycleOutcome.CONTINUE)
+        if pending:
+            self._finish(activation_id, "completed", "completed")
+            successor = successor_activation_id(activation_id)
+            self.repo.insert_queued_activation(member, successor)
+            member.activation_id = successor
+            self.repo.flush()
+            return CycleEnd(CycleOutcome.HANDOVER, (WakeHint("activation", successor),))
         member.status = "idle"
-        self._end_activation(activation_id, "completed")
+        self._finish(activation_id, "completed", "completed")
         notice = report.strip() or "(没有文字答复)"
         if exhausted:
             notice = (
                 f"{notice}\n\n[注意] 已连续自主工作 {member.autonomous_cycles} 个周期没有收到 lead 的消息，"
                 "队友之间的消息不再唤醒它，等待 lead 指示。"
             )
-        self.notify_lead(session_id, name, notice)
-        return CycleOutcome.IDLE
+        self.notify_lead(member.session_id, member.name, notice)
+        return CycleEnd(CycleOutcome.IDLE, (LeadWake(member.session_id),))
 
-    def _sync_member_messages(
+    def fail_activation(self, member_id: int, activation_id: UUID, error: str) -> LeadWake:
+        """激活出错：成员转空闲（不自动重试），悬空的工具调用补「未执行」，激活记失败并通知 lead。
+
+        已认领的收件与任务不回滚（认领即入史），下次激活接着历史。抛错的工具调用已由执行体写了
+        失败结果，其后的调用确定没有执行。
+        """
+        member = self.repo.lock_member_by_id(member_id)
+        if member is None:
+            raise AgentException.message("团队成员不存在", {"member_id": member_id})
+        return self._fail(
+            member,
+            activation_id,
+            status="failed",
+            end_reason="failed",
+            error=error,
+            notice=f"[运行失败] {error}",
+        )
+
+    def abandon_activation(
+        self,
+        member_id: int,
+        activation_id: UUID,
+        uncertain_tool_use_id: str,
+        tool_name: str,
+    ) -> LeadWake:
+        """续跑时发现结果未知、不可重放的工具调用：激活转需要人工处理（§6.3），成员转空闲并通知 lead。
+
+        这个调用配对「结果未知」，同一条 assistant 消息里其后的调用配对「未执行」。
+        """
+        member = self.repo.lock_member_by_id(member_id)
+        if member is None:
+            raise AgentException.message("团队成员不存在", {"member_id": member_id})
+        return self._fail(
+            member,
+            activation_id,
+            status="needs_attention",
+            end_reason="needs_attention",
+            error=f"工具 {tool_name} 执行中断，结果未知",
+            notice=(
+                f"[需要人工处理] 工具 {tool_name} 执行中断，结果未知，未自动重试；"
+                "确认之后再给它发消息"
+            ),
+            uncertain_tool_use_id=uncertain_tool_use_id,
+        )
+
+    def _fail(
         self,
         member: TeamMemberRecord,
         activation_id: UUID,
-        history: str,
-    ) -> None:
-        """双写：让 team_member_messages 与刚写回的 history 逐条一致（§10.1，第 5 步读路径切换前的过渡）。
-
-        历史正常只在末尾追加：已落库的行是新历史的前缀时只追加其后的部分，记本次激活；不是前缀时
-        （如给缺身份块的旧历史在最前面补上身份块）软删旧行、整段重写，分不清哪些是本周期的，激活 ID 留空。
-        写在 SAVEPOINT 里：新表收不下（如 JSONB 不收的 \\u0000）时回到 SAVEPOINT、记告警，旧字段照常提交，
-        下个周期再按前缀对齐。history 由同一个调用方传来，在这里解析才能保证两份内容出自同一份数据。
-        """
-        messages = parse_member_history(history)
-        stored = self.repo.list_member_message_bodies(member.id)
-        appended = messages[: len(stored)] == stored
-        try:
-            with self.db.begin_nested():
-                if appended:
-                    self.repo.add_member_messages(member, activation_id, messages[len(stored) :])
-                else:
-                    self.repo.soft_delete_member_messages(member.id)
-                    self.repo.add_member_messages(member, None, messages)
-        except DataError as exc:
-            logger.warning(
-                "队友历史写入追加表失败，旧字段照常写回，成员 ID=%s",
-                member.id,
-                extra={
-                    "member_id": member.id,
-                    "activation_id": str(activation_id),
-                    "error_type": type(exc.orig).__name__,
-                },
-            )
-            return
-        if not appended:
-            logger.warning(
-                "队友历史不是在末尾追加，追加表已整段重写，成员 ID=%s",
-                member.id,
-                extra={"member_id": member.id, "activation_id": str(activation_id)},
-            )
-
-    def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
-        """单次激活的周期数用尽：激活结束、成员保持 working，由下一次认领接着干。"""
-        self._fence(activation_id, owner)
-        self._end_activation(activation_id, "completed")
-        self.repo.flush()
-
-    def fail_activation(
-        self,
-        session_id: int,
-        name: str,
-        activation_id: UUID,
-        owner: str,
+        *,
+        status: str,
+        end_reason: str,
         error: str,
-    ) -> None:
-        """激活出错：成员转空闲（不自动重试），激活记失败并通知 lead；本周期的已读标记已随回滚撤销。
-
-        租约已失效（被回收或被接管）时抛 LeaseLostError，什么都不写。
-        """
-        member = self.repo.lock_member(session_id, name)
-        self._fence(activation_id, owner)
-        if member is not None and member.status != "shutdown":
+        notice: str,
+        uncertain_tool_use_id: str | None = None,
+    ) -> LeadWake:
+        if member.status != "shutdown":
             member.status = "idle"
-        self._end_activation(activation_id, "failed", error=error)
-        self.notify_lead(session_id, name, f"[运行失败] {error}")
+        self._pair_dangling_calls(member, activation_id, uncertain_tool_use_id)
+        self._finish(activation_id, status, end_reason, error=error)
+        self.notify_lead(member.session_id, member.name, notice)
+        return LeadWake(member.session_id)
 
-    def _end_activation(
+    def _pair_dangling_calls(
+        self,
+        member: TeamMemberRecord,
+        activation_id: UUID,
+        uncertain_tool_use_id: str | None,
+    ) -> None:
+        """终态补齐历史末尾悬空的 tool_use（I8）：最后一条 assistant 之后没有配对结果的，uncertain 那个记
+        「结果未知」，其余记「未执行」。"""
+        history = self.repo.list_member_message_bodies(member.id)
+        last = max(
+            (index for index, (role, _) in enumerate(history) if role == "assistant"),
+            default=None,
+        )
+        if last is None:
+            return
+        calls = AssistantMessage.from_content(history[last][1]).tool_calls
+        answered = {
+            ToolResult.from_content(content).tool_call_id
+            for role, content in history[last + 1 :]
+            if role == "tool"
+        }
+        rows = [
+            (
+                "tool",
+                ToolResult(
+                    tool_call_id=call.id,
+                    tool_name=call.tool_name,
+                    arguments=call.arguments,
+                    content=(
+                        INTERRUPTED_TOOL_RESULT
+                        if call.id == uncertain_tool_use_id
+                        else UNEXECUTED_TOOL_RESULT
+                    ),
+                    is_error=True,
+                ).to_content(),
+            )
+            for call in calls
+            if call.id not in answered
+        ]
+        self.repo.add_member_messages(member, activation_id, rows)
+
+    def _finish(
         self,
         activation_id: UUID,
         status: str,
+        end_reason: str,
         *,
         error: str | None = None,
     ) -> None:
+        """激活走到终态：离开写者槽，记终态原因；租约留到执行包装层写完 run_end 再清除。"""
         activation = self.repo.get_activation(activation_id)
-        if activation is None or activation.status != "running":
+        if activation is None or activation.status not in ACTIVATION_ACTIVE_STATUSES:
             return
         activation.status = status
+        activation.end_reason = end_reason
         activation.finished_at = datetime.now(UTC)
         activation.error_message = error
-
-    def _fence(self, activation_id: UUID, owner: str) -> None:
-        """提交前锁定激活并确认租约仍属于本次执行；已被回收或接管时抛 LeaseLostError。
-
-        加锁顺序固定为「成员 → 激活」，与执行收尾、回收（只锁激活）不会互相等待成环。
-        """
-        found = self.repo.get_activation_lease_state(activation_id, for_update=True)
-        if found is None or found[0].lease_owner != owner:
-            raise LeaseLostError("团队成员激活的租约已失效", {"activation_id": str(activation_id)})
+        self.repo.flush()
 
     # ----- 激活的执行租约：执行包装层在独立短会话里调用，提交由调用方负责 -----
 
@@ -759,15 +991,21 @@ class TeamService:
         activation_id: UUID,
         owner: str,
     ) -> ActivationTermination:
-        """持有者收尾：仍是 running 说明执行被中断（进程关闭或失联），记 interrupted，成员保持原状态
-        等下次认领；再为 run_end 分配 offset。租约在 run_end 写入后才由 release 清除。"""
-        self._fence(activation_id, owner)
+        """持有者收尾：激活已走到终态时为 run_end 分配 offset，租约在 run_end 写入后由 release 清除；
+        仍在执行中（进程关闭、被取消、执行体异常退出）时只交还租约，调度器随即续跑（§6.3），不写 run_end。
+
+        租约已不属于本次执行（被接手）时抛 LeaseLostError，什么都不写。
+        """
+        lease = self.repo.lock_activation_lease(activation_id, exclusive=True)
+        if lease is None or lease.owner != owner:
+            raise LeaseLostError("团队成员激活的租约已失效", {"activation_id": str(activation_id)})
         activation = self.repo.get_activation(activation_id)
         assert activation is not None
-        if activation.status == "running":
-            activation.status = "interrupted"
-            activation.finished_at = datetime.now(UTC)
-            self.repo.flush()
+        if activation.status in ACTIVATION_ACTIVE_STATUSES:
+            self.repo.hand_back_activation_lease(activation_id, owner)
+            return ActivationTermination(
+                activation.id, activation.session_id, activation.status, None
+            )
         offset = self.reserve_activation_offsets(activation_id, owner, 1)
         return ActivationTermination(
             activation.id, activation.session_id, activation.status, offset
@@ -775,53 +1013,6 @@ class TeamService:
 
     def release_activation_lease(self, activation_id: UUID, owner: str) -> None:
         self.repo.clear_activation_lease(activation_id, owner=owner)
-
-    def list_reapable_activation_ids(self, *, include_unleased_running: bool) -> list[UUID]:
-        return self.repo.list_reapable_activation_ids(
-            include_unleased_running=include_unleased_running,
-        )
-
-    def reap_activation(
-        self,
-        activation_id: UUID,
-        *,
-        include_unleased_running: bool,
-    ) -> ActivationTermination | None:
-        """回收孤儿激活：加锁复核仍是过期租约（或启动时的无租约 running）才收尾，记 interrupted；
-        成员保持 working，之后由周期兜底重新认领。已被续约或认领时返回 None。"""
-        found = self.repo.get_activation_lease_state(activation_id, for_update=True)
-        if found is None:
-            return None
-        activation, executing = found
-        expired = activation.lease_owner is not None and not executing
-        unleased = (
-            include_unleased_running
-            and activation.lease_owner is None
-            and activation.status == "running"
-        )
-        if not (expired or unleased):
-            return None
-        offset = self.repo.clear_activation_lease(activation_id, reserve_offset=True)
-        if offset is None:
-            return None
-        if activation.status == "running":
-            activation.status = "interrupted"
-            activation.finished_at = datetime.now(UTC)
-            self.repo.flush()
-        return ActivationTermination(
-            activation.id, activation.session_id, activation.status, offset
-        )
-
-    # ----- 任务认领(委托 task 域 service,多实例安全) -----
-    # 任务认领属 task 域，跨域调用经其 service，不直接持有 repository。
-    # 会话存在性校验由 TaskService 负责,此处不重复校验以免同一次认领查两遍。
-
-    def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
-        return TaskService(self.db).list_claimable_tasks(session_id)
-
-    def claim_task(self, session_id: int, task_id: int, owner: str) -> TaskClaim:
-        """认领成功时 task 域交回的任务快照随结果原样交回，由调用方发出。"""
-        return TaskService(self.db).claim_task(session_id, task_id, owner)
 
     # ----- 子代理运行记录：只 flush 不提交，提交由子代理运行器在收尾时负责 -----
 
