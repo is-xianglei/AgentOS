@@ -930,11 +930,14 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 
 **替身替换**：三份黄金的数据库替身（`test_react_loop_golden.py:606`、`test_role_context_golden.py:611`、`test_memory_port_golden.py:418-419`）
 与仓储替身是 async 的，文件头写明「替身不许改」（如 `tests/test_memory_port_golden.py:10-11`）。数据层改同步后，async 仓储替身
-无法再被同步 Service 调用，网关成为新的 I/O 边界，所以替身必须换成：同步的按序记账仓储替身 + 记账网关（执行真实脚本，
-记下脚本名、围栏、提交与提交后事件）。第 2 步只换替身、观测口径不变，EXPECTED 应逐字不变，以此证明数据层改同步不改行为；
-之后各步才因行为变化重新生成。文件头的「替身不许改」随之改为「替身只在本设计第 2 步按上述原因替换」。
+无法再被同步 Service 调用，所以替身必须换。第 2 步执行流还没有走网关，换成的是：同步的按序记账仓储替身（按类替换的 Service
+替身同样改同步，如 `TeamService.claim_task` 按新接口交回 TaskClaim）+ 数据库替身的 `run_sync`（把同步会话替身交给数据层，
+自身不记账，commit / flush / rollback 的记账口径不变）；记账网关（执行真实脚本，记下脚本名、围栏、提交与提交后事件）在执行流
+改走网关的第 5、6 步引入。第 2 步只换替身、观测口径不变，EXPECTED 逐字不变，以此证明数据层改同步不改行为（已完成，八份黄金的
+EXPECTED 在 7aad15f..1627748 期间一处未改）；之后各步才因行为变化重新生成。文件头的「替身不许改」随之改为「替身只在本设计
+第 2 步按上述原因替换」。
 替身触达已改同步的数据层的其他黄金同样在第 2 步只换替身、EXPECTED 逐字不变：tool_review、tool_spec（批次 A），
-model_request（模型选择与连通性测试）、agent_service（Workflow 前置校验，HTTP 契约不动）（批次 B）。
+model_request（模型选择与连通性测试）、agent_service（Workflow 前置校验，HTTP 契约不动）（批次 B）；mcp_tool 不触达数据层，未改。
 `tests/fixtures/in_memory_session_store.py` 随会话存储端口退役删除，`tests/fixtures/harness_factory.py` 改为提供网关与调度器。
 
 ## 18. 分阶段上线
@@ -946,7 +949,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 步 | 内容 | 为什么排在这里 | 回归 |
 | --- | --- | --- | --- |
 | 1 网关与守卫 | `database/uow.py`、`harness/app/uow_port.py`、G1、G2；R1～R8 检查器按现状计数建白名单 | 纯新增，不改任何调用方 | 新 `tests/test_unit_of_work_pg.py`：围栏三项任一不满足抛 LeaseLostError 且脚本不执行；取消方持轮次 FOR UPDATE 时 checkpoint 等其提交后失租；提交后事件按序发出、回滚一条不发；读脚本写入被拒；外层取消时脚本跑完再重抛，之后本连接组无 idle in transaction；脚本内再开连接被 G1 拦；R1～R8 检查器的正反例自测 |
-| 2 数据层改同步 | 按域分多次提交：repository、service 改同步；F12 的 Service 拆出 actions；现有 async 调用方在原事务里 `await db.run_sync(...)` 过渡（过渡调用点由过渡计数器按「模块 → 个数」如实登记，第 10 步清零）；Service 交回事件值，调用方暂在原位置 emit | 事务边界一处不动，只换函数颜色，可逐域验证 | 全量测试；三份黄金只换替身、EXPECTED 逐字不变（§17）；每个域提交后 R7 白名单计数下降、过渡计数与实际相等 |
+| 2 数据层改同步 | 按域分多次提交：repository、service 改同步；F12 的 Service 拆出 actions；现有 async 调用方在原事务里 `await db.run_sync(...)` 过渡（过渡调用点由过渡计数器按「模块 → 个数」如实登记，第 10 步清零）；Service 交回事件值，调用方暂在原位置 emit | 事务边界一处不动，只换函数颜色，可逐域验证 | 全量测试；三份黄金只换替身、EXPECTED 逐字不变（§17）；每个域提交后 R7 白名单计数下降、过渡计数与实际相等。**已完成**：7aad15f..1627748（含 7aad15f 共 10 个提交，批次 A～E，另有收尾文档提交）；R1～R5、R7、R8 白名单清零，R6 剩 50 处、run_sync 过渡调用点 310 处（含 main 建表开关 1 处）留到第 10 步；七份触达数据层的黄金只换替身，八份 EXPECTED 逐字未改 |
 | 3 结构迁移（加法） | 一个 Alembic 迁移，显式 upgrade / downgrade：运行表的 phase、attempt、end_reason、状态取值、写者槽与 queued 部分索引；tool_calls 新列与唯一索引；session_inputs；team_member_messages 并回填；session_messages.stream_offset；mcp_oauth_tokens 刷新租约列。代码开始写新列（账本、replay、队友历史双写） | 只加不删；写者槽索引建立前迁移先查违反行，有则失败并列出，不静默修数据 | 迁移在 PG 上 upgrade / downgrade 往返；同会话第二个活跃轮次插入被拒；tool_spec、mcp_tool 黄金重新生成 |
 | 4 MCP OAuth 刷新租约 | §12.1 | 与执行流无关，可独立上；必须早于第 11 步（现在的持锁刷新跨 HTTP，会被 idle 超时断开） | 两个并发刷新只发一次 HTTP；HTTP 期间本测试连接没有 idle in transaction；刷新者失联后租约过期由他人接手；授权服务器拒绝时软删 |
 | 5 队友激活与激活调度 | 激活走网关（§10.2）；团队写工具改事务型；收件限额；历史读追加表；激活终态建后继激活；调度器上线，先只认领激活；删 wake_members、激活回收与 sweep 的成员部分。lead 一侧暂由提示触发现有 wake_lead | 死锁现场所在的路径，先治；lead 不动，影响面只在队友 | 新 `tests/test_activation_uow_pg.py`：模型、工具替身里断言不在工作单元内且本连接无 idle in transaction；两个队友抢同一任务后到者 2 秒内得到 unavailable（F3）；周期中途杀掉执行并让租约过期，调度器按阶段续跑，历史保留、收件不重复投递；一次 25 条消息分两批入史；`test_team_wake_deadlock_pg.py`、`test_team_mailbox_pg.py`、`test_team_runtime_pg.py`、`test_team_seed_pg.py` 按新语义（已读不再回滚）调整断言后通过；react_loop、role_context 队友情况重新生成 |
@@ -955,7 +958,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 7 输入队列、后继回合与回合调度 | session_inputs 与入队握手（§8.3）；终态脚本建后继回合；准入只建 queued 回合；调度器认领回合并按阶段回收（§6.3）；关停改交还租约；P1 定下的发言语义；删 wake_lead、`_pending_wakes`、sweep、run_reaper_loop、`AGENTOS_RUN_REAPER_INTERVAL_SECONDS` | 依赖第 6 步的阶段与账本；唤醒链路整体替换，一次切换 | 两条连接加栅栏分别构造「入队先 / 终态先」两种交错：输入都被认领、没有滞留；空闲会话两个并发入队只建一个回合；每个阶段各杀一次执行，回收动作符合 §6.3；attempt 到上限转 failed；21 条输入分两批；关停后另一进程 2 秒内续跑；agent_service 黄金按 P1 处理 |
 | 8 审批挂起与恢复 | §11：挂起脚本、决定脚本 CAS、恢复由调度器认领后锁外执行 | 依赖第 7 步的回合调度 | 执行已批准工具期间取消接口 2 秒内返回（F1）；工具执行中杀掉执行，never 工具不再执行、运行 needs_attention；同一决定并发提交两次只生效一次；重复插入意图撞唯一键 |
 | 9 子代理与 Workflow | 闸门前移、建记录即提交、子运行沿用根围栏、Agent 工具传 fence、Workflow 成员各走自己的写、路由与汇总脚本外调用 | 依赖第 6 步的工具账本与围栏 | 闸门占满时排队的子代理不占连接（F4）；顺序成员结束后回合没有未提交写入（F5）；根运行失租后子运行下一次写抛 LeaseLostError；子代理被取消后运行记录 interrupted；react_loop 的子代理、委派情况重新生成 |
-| 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法（过渡计数器登记清空，含 main 建表开关 create_all 的既有 1 处）；R6、R7 白名单清零；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单、过渡计数为空通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外） |
+| 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法（过渡计数器登记清空，含 main 建表开关 create_all 的既有 1 处）；R6 白名单清零（R7 已在第 2 步清零）；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单、过渡计数为空通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外） |
 | 11 数据库兜底 | §14 的超时与连接池配置，三处同步 | 只有第 10 步之后才没有合法的长事务；早开 idle 超时会断开执行中的回合，早开 lock_timeout 会把现存的长锁等待变成报错 | 新连接上 `SHOW` 各项与配置一致；超过 idle 超时的假模型调用期间执行不受影响；故意持锁超过 5 秒的事务让等待方报错而不是挂起；确认 server_version 后再决定 transaction_timeout |
 | 12 删除旧结构 | 新迁移删除：sessions.status 的运行态取值（改存生命周期）、auto_turns_since_user、team_members.history、team_members.activation_id、working / idle 存储；删 `tests/fixtures/in_memory_session_store.py`；文档按 §16.3 同步 | 读路径都已切到派生值与新表 | 迁移往返；会话列表与详情的 status 取值与切换前一致；CLAUDE.md 按 §16.2 改写（由用户确认后另行提交） |
 
