@@ -1,13 +1,13 @@
-"""Skill bundle 的值类型与纯规则：数据层只用这里，不解析 YAML、不读写 zip。
+"""Skill bundle 的值类型与纯规则：数据层只用这里，不解析 YAML、不读写 zip、不推断 MIME。
 
 SKILL.md 的 YAML 解析与序列化、zip 的读写属于 CPU 与解析工作，在动作层 skill/actions.py 算好，
-解析结果经 SkillMdParses 交给数据层（docs/short-transaction-design.md §3.4）。
+解析结果经 SkillMdParses 交给数据层（docs/short-transaction-design.md §3.4）。MIME 推断用的 mimetypes
+首次调用会读系统 MIME 文件，同样在动作层算好，经 SkillMimes 交给数据层。
 """
 
 import base64
 import hashlib
 import json
-import mimetypes
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -63,6 +63,22 @@ class SkillMdParses:
         if isinstance(result, AgentException):
             raise result
         return result
+
+
+class SkillMimes:
+    """动作层按扩展名推断好的 MIME，按附属文件的相对路径索引。
+
+    数据层在组装资源清单时调用 of()；查不到说明附属文件在动作层取路径之后被改了，按冲突处理。
+    """
+
+    def __init__(self, mimes: Mapping[str, str]) -> None:
+        self._mimes = dict(mimes)
+
+    def of(self, relative_path: str) -> str:
+        mime = self._mimes.get(relative_path)
+        if mime is None:
+            raise AgentException.message("Skill 附属文件在读取之后发生了变化，请重试", status_code=409)
+        return mime
 
 
 @dataclass(frozen=True)
@@ -169,11 +185,6 @@ def decode_file(entry: dict[str, str]) -> bytes:
     if entry["encoding"] == ENCODING_BASE64:
         return base64.b64decode(entry["content"])
     return entry["content"].encode("utf-8")
-
-
-def guess_mime(relative_path: str) -> str:
-    """按扩展名猜测 MIME 类型，猜不出时按二进制处理。"""
-    return mimetypes.guess_type(relative_path)[0] or "application/octet-stream"
 
 
 def normalize_relative_path(raw: str) -> str:

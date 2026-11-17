@@ -543,10 +543,26 @@ async def test_detail_and_export_remain_available_when_disabled():
     assert archive.name == "demo"
     assert detail.is_enabled is False
     assert detail.body == "# 用法\n正文"
-    assert [(r.relative_path, r.size, r.encoding) for r in detail.resources] == [
-        ("assets/a.bin", 2, "base64")
+    assert [(r.relative_path, r.size, r.mime, r.encoding) for r in detail.resources] == [
+        ("assets/a.bin", 2, "application/octet-stream", "base64")
     ]
     assert exported.skill_hash == record.skill_hash
+
+
+async def test_detail_takes_mime_from_action_layer_and_rejects_changed_files():
+    """MIME 由动作层推断后交给数据层；附属文件在两次读取之间变了按冲突处理。"""
+    extra = {"references/r.md": encode_file("# 参考".encode("utf-8"))}
+    service = _service(_FakeRepo(_record(extra_files=extra)))
+    parses = skill_actions.parse_skill_mds([_skill_md()])
+
+    detail = await skill_actions.get_detail(RunSyncSession(), 1, 1)
+    with pytest.raises(AgentException) as exc_info:
+        service.get_detail(1, 1, parses, skill_actions.guess_mimes(["other.md"]))
+
+    assert [(r.relative_path, r.mime) for r in detail.resources] == [
+        ("references/r.md", "text/markdown")
+    ]
+    assert exc_info.value.status_code == 409
 
 
 async def test_read_resource_inlines_text_and_describes_binary():

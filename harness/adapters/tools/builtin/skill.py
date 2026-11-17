@@ -5,7 +5,8 @@
 - SkillRunTool(SkillRun):执行 scripts/ 下脚本,返回退出码 + 截断后的 stdout/stderr。
 
 均继承 harness.domain.tool.PydanticTool,run async 返回 str;读 Skill 经同步数据层 SkillService
-(第 2 步过渡期在 ctx.db 上 run_sync),正文解析与脚本执行经动作层 skill.actions(load_body、run_script);
+(第 2 步过渡期在 ctx.db 上 run_sync),正文解析、MIME 推断与脚本执行经动作层
+skill.actions(load_body、guess_mime、run_script);
 领域错误在 run 内捕获转可读中文文本,不抛给框架。
 禁用的 skill 由 SkillService 拒绝访问,与不存在报同一条错误。
 """
@@ -21,7 +22,7 @@ from harness.domain.tool import (
     ToolProfile,
     tool_policy,
 )
-from skill.actions import load_body, run_script
+from skill.actions import guess_mime, load_body, run_script
 from skill.service import SkillService
 
 # Skill 工具由已绑定 Skill 自动注入；不允许普通 Agent 伪造基础工具绑定。
@@ -90,7 +91,8 @@ class SkillTool(PydanticTool):
             return f"错误:{exc.message}"
 
         lines = [
-            f"- {r.relative_path} ({r.mime}, {_human_size(r.size)})" for r in resources
+            f"- {r.relative_path} ({guess_mime(r.relative_path)}, {_human_size(r.size)})"
+            for r in resources
         ]
         resource_block = "\n".join(lines) if lines else "(无附属资源)"
         return (
@@ -144,7 +146,7 @@ class SkillResourceTool(PydanticTool):
             return resource.text
         # 二进制类不内联,只返回描述(不塞 base64 进上下文)。
         return (
-            f"[二进制资源 {resource.relative_path},{resource.mime},"
+            f"[二进制资源 {resource.relative_path},{guess_mime(resource.relative_path)},"
             f"{resource.size} 字节,暂不支持内联展示]"
         )
 

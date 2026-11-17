@@ -9,6 +9,7 @@
 import asyncio
 import io
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ from skill.bundle import (
     ParsedSkill,
     SkillBundle,
     SkillMdParses,
+    SkillMimes,
     decode_file,
     encode_file,
     invalid_bundle,
@@ -342,14 +344,28 @@ def validate_zip(file_bytes: bytes) -> SkillValidateResult:
     return SkillValidateResult(ok=True, name=bundle.name, description=bundle.description)
 
 
+def guess_mime(relative_path: str) -> str:
+    """按扩展名猜测 MIME 类型，猜不出时按二进制处理。
+
+    mimetypes 首次调用会读系统 MIME 文件，所以只在动作层调用，结果经 SkillMimes 交给数据层。
+    """
+    return mimetypes.guess_type(relative_path)[0] or "application/octet-stream"
+
+
+def guess_mimes(relative_paths: Iterable[str]) -> SkillMimes:
+    """一批附属文件的 MIME，供数据层组装资源清单。"""
+    return SkillMimes({path: guess_mime(path) for path in relative_paths})
+
+
 async def get_detail(db: AsyncSession, workspace_id: int, skill_id: int) -> SkillDetailResponse:
-    """详情：先确认 skill 存在并取原文，解析后由数据层组装（正文取自解析结果）。"""
+    """详情：先确认 skill 存在并取原文，解析正文、推断附属文件 MIME 后由数据层组装。"""
     source = await db.run_sync(
         lambda sync_db: SkillService(sync_db).get_source(workspace_id, skill_id)
     )
     parses = parse_skill_mds([source.content])
+    mimes = guess_mimes(source.extra_files)
     return await db.run_sync(
-        lambda sync_db: SkillService(sync_db).get_detail(workspace_id, skill_id, parses)
+        lambda sync_db: SkillService(sync_db).get_detail(workspace_id, skill_id, parses, mimes)
     )
 
 

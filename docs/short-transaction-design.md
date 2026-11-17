@@ -167,7 +167,8 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   `skill/parser.py` 拆开（R1：数据层不得导入 yaml，按 §3.4 解析在动作层算好再传入）：值类型与纯规则（SkillBundle、
   validate_frontmatter、哈希、文件编码、路径规范化）留在数据层 `skill/bundle.py`，SKILL.md 的 YAML 解析与序列化、zip 读写
   并入 `skill/actions.py`。上传与 JSON 写入拆成「数据层前置校验 → 动作层解析 → 数据层写入」，报错先后不变，写入时再校验一次
-  写权限；导出与 Skill 工具加载正文由数据层取原文、动作层解析。数据层仍要按库里原文取 frontmatter 的地方（详情正文、审核通过的
+  写权限；导出与 Skill 工具加载正文由数据层取原文、动作层解析。附属文件的 MIME 推断（mimetypes）同样挪进动作层，
+  详情经 `SkillMimes` 交给数据层，Skill 工具在动作层按路径现推。数据层仍要按库里原文取 frontmatter 的地方（详情正文、审核通过的
   展示字段、详情预览、安装与升级的快照还原、官方预置上架）改收动作层算好的 `SkillMdParses`（原文 → 解析结果或解析报错）：
   动作层先经只读方法（`current_skill_texts` / `version_skill_texts`）取出要解析的原文，数据层在原解析位置取用，解析失败在那里
   抛出；NUL 检查与 frontmatter 规则仍在数据层的 `SkillBundle.from_content`。
@@ -180,7 +181,7 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 | 编号 | 规则（作用于数据层模块，R6、R8 作用于全仓） | 拦住什么 |
 | --- | --- | --- |
 | R1 | 第三方导入白名单：`sqlalchemy`（不含 `sqlalchemy.ext.asyncio`、`sqlalchemy.util`）、`pydantic`；其余第三方一律禁止 | httpx、redis、anthropic、openai、mcp、greenlet、anyio 等任何库带来的网络 I/O 或手工 await（`sqlalchemy.util.await_only` 是同步代码里 await 任意协程的逃生口，`_concurrency_py3k.py:109-132`） |
-| R2 | 标准库黑名单：asyncio、threading、concurrent、multiprocessing、subprocess、socket、ssl、select、selectors、http、urllib、smtplib、ftplib、signal、shutil、tempfile、glob、importlib；pathlib 只许 PurePath 系列 | 事件循环原语（sleep、Event、Lock、to_thread、create_task）、线程、进程、网络、文件、动态导入 |
+| R2 | 标准库黑名单：asyncio、threading、concurrent、multiprocessing、subprocess、socket、ssl、select、selectors、http、urllib、smtplib、ftplib、signal、shutil、tempfile、glob、importlib、mimetypes；pathlib 只许 PurePath 系列 | 事件循环原语（sleep、Event、Lock、to_thread、create_task）、线程、进程、网络、文件、动态导入；mimetypes 首次推断会读系统 MIME 文件 |
 | R3 | 项目内导入黑名单：`database.engine`、`database.uow`、`runtime`（`runtime.scripts` 内部互引除外）、`harness.adapters`（事务型工具模块之间除外）、`hooks`、`core.event_bus`、`core.executor`、任何 `actions` 模块 | 引擎与会话工厂、运行时编排、Hook、真实 emit、进程执行、绕道动作层 |
 | R4 | 调用黑名单：`open`、`io.open`、`input`、`print`、`eval`、`exec`、`__import__`、`time.sleep`、`os.system`、`os.popen`；构造 `Session`、`sessionmaker`、`create_engine`；任意对象的 `.get_bind()`、`.connection()`、`.commit()`、`.rollback()`、`.close()`、`.begin()`（`.begin_nested()` 允许） | 文件 I/O、阻塞等待、动态调用、另开会话或取原始驱动连接、脚本自行提交 |
 | R5 | 不得 `except BaseException`、裸 `except:`、捕获 `CancelledError` / `GeneratorExit` | 吞掉 run_sync 抛进脚本的取消，让被取消的任务继续发 SQL（§4.1） |

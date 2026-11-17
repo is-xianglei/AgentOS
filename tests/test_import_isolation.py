@@ -1776,6 +1776,7 @@ def _r1_third_party_imports(source: _Source, ctx: _RuleContext) -> list[str]:
 
 
 # R2：标准库里的事件循环原语、线程、进程、网络、文件与动态导入；pathlib 只许纯路径。
+# mimetypes 首次推断会读系统 MIME 文件（mimetypes.init），同属文件 I/O。
 _R2_FORBIDDEN_STDLIB = frozenset(
     {
         "asyncio",
@@ -1796,6 +1797,7 @@ _R2_FORBIDDEN_STDLIB = frozenset(
         "tempfile",
         "glob",
         "importlib",
+        "mimetypes",
     }
 )
 _PURE_PATH_NAMES = frozenset({"PurePath", "PurePosixPath", "PureWindowsPath"})
@@ -2246,6 +2248,7 @@ _RULE_CHECKER_CASES: list[tuple[str, str, str, list[str]]] = [
     ("R2", "session.service", "import urllib.request", ["urllib"]),
     ("R2", "session.service", "def f():\n    import subprocess", ["subprocess"]),
     ("R2", "session.service", "from importlib import import_module", ["importlib"]),
+    ("R2", "session.service", "import mimetypes", ["mimetypes"]),
     ("R2", "session.service", "from pathlib import Path, PurePath", ["pathlib.Path"]),
     ("R2", "session.service", "import pathlib", ["pathlib"]),
     ("R2", "session.service", "from pathlib import PurePosixPath\nimport json, re, logging", []),

@@ -11,9 +11,9 @@ from skill.bundle import (
     SKILL_MD,
     SkillBundle,
     SkillMdParses,
+    SkillMimes,
     compute_skill_hash,
     decode_file,
-    guess_mime,
     normalize_relative_path,
 )
 from skill.repository import SkillRepository
@@ -25,12 +25,20 @@ _WRITE_ROLES = {"owner", "admin"}
 
 @dataclass(frozen=True)
 class SkillResource:
-    """单个资源的读取结果;text 为 None 表示二进制,只给描述不内联。"""
+    """单个资源的读取结果;text 为 None 表示二进制,只给描述不内联。MIME 由动作层按路径推断。"""
 
     relative_path: str
-    mime: str
     size: int
     text: str | None
+
+
+@dataclass(frozen=True)
+class SkillResourceFile:
+    """附属文件清单的一项:相对路径、解码后的字节数与存储编码;MIME 由动作层按路径推断。"""
+
+    relative_path: str
+    size: int
+    encoding: str
 
 
 @dataclass(frozen=True)
@@ -260,10 +268,11 @@ class SkillService:
         workspace_id: int,
         skill_id: int,
         parses: SkillMdParses,
+        mimes: SkillMimes,
     ) -> SkillDetailResponse:
         """详情:元数据 + frontmatter + 附属文件清单 + 正文;禁用的 skill 同样可查看。
 
-        正文取自动作层对 SKILL.md 原文的解析结果 parses。
+        正文取自动作层对 SKILL.md 原文的解析结果 parses,附属文件的 MIME 取自动作层推断好的 mimes。
         """
         record = self._require_skill(workspace_id, skill_id)
         return SkillDetailResponse(
@@ -277,7 +286,15 @@ class SkillService:
             created_at=record.created_at,
             updated_at=record.updated_at,
             frontmatter=record.frontmatter or {},
-            resources=_resource_items(record.extra_files),
+            resources=[
+                SkillResourceItem(
+                    relative_path=item.relative_path,
+                    size=item.size,
+                    mime=mimes.of(item.relative_path),
+                    encoding=item.encoding,
+                )
+                for item in _resource_files(record.extra_files)
+            ],
             body=parses.parse(record.content).body,
         )
 
@@ -285,10 +302,10 @@ class SkillService:
         """取已启用 skill 的 SKILL.md 原文；正文由动作层解析剥离 frontmatter。"""
         return self._require_enabled_skill(workspace_id, name).content
 
-    def list_resources(self, workspace_id: int, name: str) -> list[SkillResourceItem]:
+    def list_resources(self, workspace_id: int, name: str) -> list[SkillResourceFile]:
         """运行时列出已启用 skill 的附属文件清单，不含 SKILL.md 本身。"""
         record = self._require_enabled_skill(workspace_id, name)
-        return _resource_items(record.extra_files)
+        return _resource_files(record.extra_files)
 
     def read_resource(
         self,
@@ -304,7 +321,6 @@ class SkillService:
             text = record.content
             return SkillResource(
                 relative_path=rel,
-                mime=guess_mime(rel),
                 size=len(text.encode("utf-8")),
                 text=text,
             )
@@ -315,14 +331,12 @@ class SkillService:
             text = entry["content"]
             return SkillResource(
                 relative_path=rel,
-                mime=guess_mime(rel),
                 size=len(text.encode("utf-8")),
                 text=text,
             )
         # 二进制资源不内联内容，只给出解码后的字节数。
         return SkillResource(
             relative_path=rel,
-            mime=guess_mime(rel),
             size=len(decode_file(entry)),
             text=None,
         )
@@ -558,13 +572,12 @@ def _decide_install(bundle: SkillBundle, existing: SkillRecord | None) -> SkillI
     return SkillInstallDecision(name=bundle.name, action="conflict", skill_id=existing.id)
 
 
-def _resource_items(extra_files: dict[str, dict[str, str]]) -> list[SkillResourceItem]:
+def _resource_files(extra_files: dict[str, dict[str, str]]) -> list[SkillResourceFile]:
     """按路径排序生成资源清单；size 为解码后的原始字节数。"""
     return [
-        SkillResourceItem(
+        SkillResourceFile(
             relative_path=rel,
             size=len(decode_file(entry)),
-            mime=guess_mime(rel),
             encoding=entry["encoding"],
         )
         for rel, entry in sorted(extra_files.items())
