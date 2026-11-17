@@ -58,6 +58,7 @@ from runtime.subagent import TeammateLaunch
 from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
 from skill.service import SkillService
+from task.service import TaskClaim
 from team.service import CycleOutcome, TeamService
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
@@ -756,11 +757,11 @@ class _Fakes:
 
     # ---- 团队成员与子代理运行记录 ----
 
-    async def get_member(self, session_id: int, name: str) -> SimpleNamespace | None:
+    def get_member(self, session_id: int, name: str) -> SimpleNamespace | None:
         self.world.record("team.get_member", name=name)
         return self.member
 
-    async def claim_inbox(self, session_id: int, recipient: str) -> list[Any]:
+    def claim_inbox(self, session_id: int, recipient: str) -> list[Any]:
         """取出未读即标已读：第一次返回全部待读消息，之后为空。"""
         self.world.record("team.claim_inbox", recipient=recipient)
         mails = [
@@ -770,22 +771,22 @@ class _Fakes:
         self.inbox = ()
         return mails
 
-    async def member_status(self, session_id: int, name: str) -> str:
+    def member_status(self, session_id: int, name: str) -> str:
         self.world.record("team.member_status", name=name)
         return "working"
 
-    async def list_claimable_tasks(self, session_id: int) -> list[Any]:
+    def list_claimable_tasks(self, session_id: int) -> list[Any]:
         self.world.record("team.list_claimable_tasks")
         if self.claimable:
             self.claimable = False
             return [_TEAM_TASK]
         return []
 
-    async def claim_task(self, session_id: int, task_id: int, owner: str) -> tuple[bool, str]:
+    def claim_task(self, session_id: int, task_id: int, owner: str) -> TaskClaim:
         self.world.record("team.claim_task", task_id=task_id, owner=owner)
-        return True, ""
+        return TaskClaim(claimed=True, reason="", snapshot=None)
 
-    async def finish_cycle(
+    def finish_cycle(
         self,
         session_id: int,
         name: str,
@@ -808,12 +809,12 @@ class _Fakes:
         )
         return CycleOutcome.IDLE
 
-    async def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
+    def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
         self.world.record(
             "team.end_activation_for_handover", activation_id=activation_id, owner=owner
         )
 
-    async def fail_activation(
+    def fail_activation(
         self, session_id: int, name: str, activation_id: UUID, owner: str, error: str
     ) -> None:
         self.world.record(
@@ -824,17 +825,17 @@ class _Fakes:
             error=error,
         )
 
-    async def run_create(
+    def run_create(
         self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record("run.create", member_name=member_name, prompt=prompt, agent_id=agent_id)
         return SimpleNamespace(id=11)
 
-    async def run_succeed(self, run: Any, report: str) -> Any:
+    def run_succeed(self, run: Any, report: str) -> Any:
         self.world.record("run.succeed", report=report)
         return run
 
-    async def run_fail(self, run: Any, error_message: str) -> Any:
+    def run_fail(self, run: Any, error_message: str) -> Any:
         self.world.record("run.fail", error_message=error_message)
         return run
 

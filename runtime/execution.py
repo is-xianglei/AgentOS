@@ -171,11 +171,12 @@ class ActivationLeases:
     """队友激活的租约存储:team_activations 上的租约,经团队服务读写。
 
     中断时没有半截回答要补写:激活的长事务回滚后,本周期读过的消息重回未读,下次认领重做这个周期。
+    第 2 步过渡期在独立短会话里经 run_sync 调用同步的 TeamService(docs/short-transaction-design.md §18)。
     """
 
-    async def _run[T](self, action: Callable[[TeamService], Awaitable[T]], *, commit: bool) -> T:
+    async def _run[T](self, action: Callable[[TeamService], T], *, commit: bool) -> T:
         async with AsyncSessionLocal() as db:
-            result = await action(TeamService(db))
+            result = await db.run_sync(lambda sync_db: action(TeamService(sync_db)))
             if commit:
                 await db.commit()
             return result

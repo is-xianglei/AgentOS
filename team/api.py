@@ -33,10 +33,12 @@ async def list_members(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    members = await TeamService(db).list_members_for_user(
-        session_id,
-        current_user.id,
-        workspace_id,
+    members = await db.run_sync(
+        lambda sync_db: TeamService(sync_db).list_members_for_user(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
     )
     return ok([TeamMemberResponse.model_validate(item) for item in members], request)
 
@@ -53,10 +55,12 @@ async def list_team_messages(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    messages = await TeamService(db).list_messages_for_user(
-        session_id,
-        current_user.id,
-        workspace_id,
+    messages = await db.run_sync(
+        lambda sync_db: TeamService(sync_db).list_messages_for_user(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
     )
     return ok([TeamMessageResponse.model_validate(item) for item in messages], request)
 
@@ -73,10 +77,12 @@ async def list_subagent_runs(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    runs = await TeamService(db).list_subagent_runs_for_user(
-        session_id,
-        current_user.id,
-        workspace_id,
+    runs = await db.run_sync(
+        lambda sync_db: TeamService(sync_db).list_subagent_runs_for_user(
+            session_id,
+            current_user.id,
+            workspace_id,
+        )
     )
     return ok([SubAgentRunResponse.model_validate(item) for item in runs], request)
 
@@ -95,11 +101,13 @@ async def list_activations(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
     """最近的激活在前；前端重连时据此找回执行中的激活并订阅其事件流。"""
-    activations = await TeamService(db).list_activations_for_user(
-        session_id,
-        current_user.id,
-        workspace_id,
-        limit=limit,
+    activations = await db.run_sync(
+        lambda sync_db: TeamService(sync_db).list_activations_for_user(
+            session_id,
+            current_user.id,
+            workspace_id,
+            limit=limit,
+        )
     )
     return ok([TeamActivationResponse.model_validate(item) for item in activations], request)
 
@@ -115,11 +123,13 @@ async def subscribe_activation_events(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    await TeamService(db).require_activation_access(
-        session_id,
-        activation_id,
-        current_user.id,
-        workspace_id,
+    await db.run_sync(
+        lambda sync_db: TeamService(sync_db).require_activation_access(
+            session_id,
+            activation_id,
+            current_user.id,
+            workspace_id,
+        )
     )
     # 显式提交:鉴权只读事务到此结束,请求作用域的连接不随长时间 SSE 挂着事务。
     await db.commit()
@@ -138,7 +148,11 @@ async def subscribe_team_stream(
     ] = None,
 ):
     """只推通知不推正文:team_activation 带 activation_id,team_lead_turn 带 turn_id,前端据此订阅对应事件流。"""
-    await TeamService(db).require_read_access(session_id, current_user.id, workspace_id)
+    await db.run_sync(
+        lambda sync_db: TeamService(sync_db).require_read_access(
+            session_id, current_user.id, workspace_id
+        )
+    )
     # 显式提交:鉴权只读事务到此结束,请求作用域的连接不随长时间 SSE 挂着事务。
     await db.commit()
     return sse_response(follow_team_notifications(session_id, after))

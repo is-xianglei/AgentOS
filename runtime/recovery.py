@@ -60,9 +60,11 @@ async def _reap_activation(
     include_unleased_running: bool,
 ) -> ActivationTermination | None:
     async with AsyncSessionLocal() as db:
-        termination = await TeamService(db).reap_activation(
-            activation_id,
-            include_unleased_running=include_unleased_running,
+        termination = await db.run_sync(
+            lambda sync_db: TeamService(sync_db).reap_activation(
+                activation_id,
+                include_unleased_running=include_unleased_running,
+            )
         )
         await db.commit()
         return termination
@@ -71,8 +73,10 @@ async def _reap_activation(
 async def reap_orphan_activations(*, include_unleased_running: bool = False) -> int:
     """回收全部孤儿激活,返回回收数;成员保持 working,之后由团队兜底重新认领。"""
     async with AsyncSessionLocal() as db:
-        activation_ids = await TeamService(db).list_reapable_activation_ids(
-            include_unleased_running=include_unleased_running,
+        activation_ids = await db.run_sync(
+            lambda sync_db: TeamService(sync_db).list_reapable_activation_ids(
+                include_unleased_running=include_unleased_running,
+            )
         )
     reaped = 0
     for activation_id in activation_ids:

@@ -19,6 +19,7 @@ from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from runtime import team as team_module
 from runtime.team import TeamRuntime
 from team.service import ActivationClaim
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -28,8 +29,8 @@ _SID = 42
 # ---------- 用例组 1:唤醒队友失败必须留下 logger.exception ----------
 
 
-class _FakeSessionScope:
-    """替身独立数据库会话:进出上下文都不建立数据库连接,提交为空操作。"""
+class _FakeSessionScope(RunSyncSession):
+    """替身独立数据库会话:进出上下文都不建立数据库连接,提交为空操作;run_sync 把自身交给同步数据层。"""
 
     async def __aenter__(self) -> Self:
         return self
@@ -70,7 +71,7 @@ def _install_wake_fakes(
         def __init__(self, db: object) -> None:
             pass
 
-        async def claim_members(self, session_id: int, *args: Any) -> list[ActivationClaim]:
+        def claim_members(self, session_id: int, *args: Any) -> list[ActivationClaim]:
             if isinstance(claims, Exception):
                 raise claims
             return claims

@@ -24,6 +24,7 @@ from harness.app.ports import ModelTurnResult
 from harness.app.subagent_catalog import get_subagent_spec
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from tests.fixtures.harness_factory import make_subagent_runner
+from tests.fixtures.run_sync_session import RunSyncSession
 
 _SID = 42
 
@@ -158,16 +159,16 @@ class _RecordingRunRepo:
 
     create_kwargs: list[dict[str, Any]] = field(default_factory=list)
 
-    async def create(
+    def create(
         self, session_id: int, member_name: str, prompt: str, **kwargs: Any
     ) -> _FakeRun:
         self.create_kwargs.append({"member_name": member_name, **kwargs})
         return _FakeRun()
 
-    async def succeed(self, run: _FakeRun, report: str) -> _FakeRun:
+    def succeed(self, run: _FakeRun, report: str) -> _FakeRun:
         return run
 
-    async def fail(self, run: _FakeRun, error_message: str) -> _FakeRun:
+    def fail(self, run: _FakeRun, error_message: str) -> _FakeRun:
         return run
 
 
@@ -180,7 +181,7 @@ class _RecordingBus:
         return {}
 
 
-class _FakeDb:
+class _FakeDb(RunSyncSession):
     async def commit(self) -> None:
         return None
 
@@ -198,7 +199,7 @@ def _stub_runner(
     """构造跳过 LLM / 工具 / 记忆 / 权限依赖的运行器,只保留建记录与发事件两步。"""
     runner = make_subagent_runner(_FakeDb(), bus=_RecordingBus(), llm=object())
     repo = _RecordingRunRepo()
-    runner.team_service.run_repo = repo  # type: ignore[assignment]
+    monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: repo)
 
     async def _fake_loop(*args: Any, **kwargs: Any) -> tuple[str, int]:
         return "报告", 1

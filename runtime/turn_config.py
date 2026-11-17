@@ -402,5 +402,5 @@ async def load_team_roster(db: AsyncSession, session: StoredSession) -> str | No
     """
     if getattr(session, "team_definition_id", None) is None:
         return None
-    members = await TeamService(db).list_roster(session.id)
+    members = await db.run_sync(lambda sync_db: TeamService(sync_db).list_roster(session.id))
     return render_team_roster([(member.name, member.role) for member in members])

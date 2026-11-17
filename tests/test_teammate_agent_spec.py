@@ -115,7 +115,7 @@ def _install_roster(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, db: object) -> None:
             pass
 
-        async def list_roster(self, session_id: int) -> list[Any]:
+        def list_roster(self, session_id: int) -> list[Any]:
             return [SimpleNamespace(name="writer", role="写手")]
 
     monkeypatch.setattr(turn_config_module, "TeamService", _Teams)

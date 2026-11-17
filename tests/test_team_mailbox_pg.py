@@ -27,7 +27,9 @@ from memory.recall.repository import MemoryRecallRepository
 from session.models import SessionRecord, SessionTurnRecord
 from session.actions import DatabaseSessionStore
 from team.models import TeamActivationRecord, TeamMemberRecord, TeamRequestRecord
+from team.repository import TeamRepository
 from team.service import TEAMMATE_MAX_AUTONOMOUS_CYCLES, CycleOutcome, TeamService
+from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -94,7 +96,7 @@ async def pg():
 
 async def _team(shared: _Shared, action, *, commit: bool = True):
     async with shared.session() as db:
-        result = await action(TeamService(db))
+        result = await db.run_sync(lambda sync_db: action(TeamService(sync_db)))
         if commit:
             await db.commit()
         return result
@@ -117,7 +119,7 @@ async def _spawn(shared: _Shared, session_id: int, name: str) -> None:
 
 async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberRecord:
     async with shared.session() as db:
-        member = await TeamService(db).repo.lock_member(session_id, name)
+        member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, name)
         assert member is not None
         return member
 
@@ -186,7 +188,7 @@ async def _lead_inbox(shared: _Shared, session_id: int) -> list[tuple[str, str, 
 
 async def _activation(shared: _Shared, activation_id) -> TeamActivationRecord:
     async with shared.session() as db:
-        found = await TeamService(db).repo.get_activation(activation_id)
+        found = await RunSyncProxy(db, TeamRepository).get_activation(activation_id)
         assert found is not None
         return found
 
@@ -627,7 +629,7 @@ async def committed():
 
 async def _prepare_running_member(engine, session_id: int):
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        team = TeamService(db)
+        team = RunSyncProxy(db, TeamService)
         await team.spawn_member(
             session_id,
             name="writer",
@@ -645,7 +647,7 @@ async def _prepare_running_member(engine, session_id: int):
 async def _deliver(engine, session_id: int, started: asyncio.Event) -> None:
     async with AsyncSession(engine, expire_on_commit=False) as db:
         started.set()
-        await TeamService(db).send(
+        await RunSyncProxy(db, TeamService).send(
             session_id,
             sender="lead",
             recipient="writer",
@@ -660,7 +662,7 @@ async def test_delivery_after_idle_transition_wakes_member_again(committed) -> N
     claim = await _prepare_running_member(engine, session_id)
 
     async with AsyncSession(engine, expire_on_commit=False) as idle_db:
-        outcome = await TeamService(idle_db).finish_cycle(
+        outcome = await RunSyncProxy(idle_db, TeamService).finish_cycle(
             session_id,
             "writer",
             claim.activation_id,
@@ -679,8 +681,10 @@ async def test_delivery_after_idle_transition_wakes_member_again(committed) -> N
     await asyncio.wait_for(sender, timeout=5)
 
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        member = await TeamService(db).repo.lock_member(session_id, "writer")
-        reclaimed = await TeamService(db).claim_members(session_id, lambda: "owner-b", _LEASE)
+        member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, "writer")
+        reclaimed = await RunSyncProxy(db, TeamService).claim_members(
+            session_id, lambda: "owner-b", _LEASE
+        )
         await db.commit()
     assert (outcome, blocked) == (CycleOutcome.IDLE, True)
     assert member is not None and member.status == "working"
@@ -692,13 +696,13 @@ async def test_delivery_before_idle_transition_keeps_member_working(committed) -
     claim = await _prepare_running_member(engine, session_id)
 
     async with AsyncSession(engine, expire_on_commit=False) as send_db:
-        await TeamService(send_db).send(
+        await RunSyncProxy(send_db, TeamService).send(
             session_id, sender="lead", recipient="writer", content="先到", message_type="message"
         )
 
         async def finish() -> CycleOutcome:
             async with AsyncSession(engine, expire_on_commit=False) as db:
-                result = await TeamService(db).finish_cycle(
+                result = await RunSyncProxy(db, TeamService).finish_cycle(
                     session_id,
                     "writer",
                     claim.activation_id,
@@ -717,6 +721,6 @@ async def test_delivery_before_idle_transition_keeps_member_working(committed) -
     outcome = await asyncio.wait_for(finisher, timeout=5)
 
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        status = (await TeamService(db).repo.lock_member(session_id, "writer")).status
+        status = (await RunSyncProxy(db, TeamRepository).lock_member(session_id, "writer")).status
     # 投递先拿到锁并提交，转空闲锁后看到未读，同一激活继续工作。
     assert (blocked, outcome, status) == (True, CycleOutcome.CONTINUE, "working")

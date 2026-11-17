@@ -41,7 +41,6 @@ from tests.test_scoped_tools import (
     _main_runtime,
     _NoMemory,
     _RecordingBus,
-    _RunRepo,
     _start_turn,
     _tool_names,
     _World,
@@ -188,7 +187,6 @@ class _RunnerLauncher:
         self.grants.append(kwargs.get("scoped"))
         kwargs.pop("bus", None)
         runner = make_subagent_runner(_Db(), bus=self._bus, llm=self._llm, memory=_NoMemory())
-        runner.team_service.run_repo = _RunRepo()  # type: ignore[assignment]
         return await runner.run(session_id, prompt, spec, **kwargs)
 
 
@@ -289,7 +287,6 @@ def _subagent(monkeypatch: pytest.MonkeyPatch, llm: _StreamLLM) -> tuple[SubAgen
     world = _World()
     _install(monkeypatch, world, {})
     runner = make_subagent_runner(_Db(), bus=_RecordingBus(), llm=llm, memory=_NoMemory())
-    runner.team_service.run_repo = _RunRepo()  # type: ignore[assignment]
     return runner, world
 
 
@@ -448,7 +445,6 @@ async def test_workflow_members_each_get_their_own_bound_scoped_tools(
 
     def _runner(db: Any, *, bus: Any) -> SubAgentRunner:
         runner = harness.subagent_runner(db, bus=bus, llm=member_llm, memory=_NoMemory())
-        runner.team_service.run_repo = _RunRepo()  # type: ignore[assignment]
         original = runner.run
 
         async def _run(*args: Any, **kwargs: Any) -> str:
@@ -535,7 +531,6 @@ async def test_workflow_emits_tool_sources_after_turn_start_only_on_fault(
 
     def _runner(db: Any, *, bus: Any) -> SubAgentRunner:
         runner = harness.subagent_runner(db, bus=bus, llm=member_llm, memory=_NoMemory())
-        runner.team_service.run_repo = _RunRepo()  # type: ignore[assignment]
         return runner
 
     runtime = make_workflow_runtime(

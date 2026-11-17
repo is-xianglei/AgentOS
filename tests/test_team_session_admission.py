@@ -373,7 +373,7 @@ def _install_team_fakes(
         def __init__(self, db: Any) -> None:
             pass
 
-        async def seed_roster(self, session_id: int, **kwargs: Any) -> None:
+        def seed_roster(self, session_id: int, **kwargs: Any) -> None:
             log.calls.append(("seed", (session_id, kwargs)))
 
     async def _launch(**kwargs: Any) -> Any:

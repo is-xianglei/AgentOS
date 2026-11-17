@@ -160,6 +160,10 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   `memory/jobs/actions.py`，各段数据部分是 MemoryJobService 的同步方法；入队与 Dream 门控要的 .env 场景模型名由动作层传入
   `resolve_scenario_model`（数据层不导入适配层，只在工作区没配模型服务时调用）。导出的独立 REPEATABLE READ 会话挪进
   `memory/actions.py`。提取任务读会话改经 `SessionService` 的 get / get_turn / list_messages_for_extraction。
+  批次 E：`TeamService` 改同步、不再持有 bus，`claim_task` 交回 TaskClaim，队友运行器（`runtime/subagent.py` 的
+  `_try_claim_tasks`）在原位置发出任务快照；激活围栏的 `lock_activation_lease` 并入 `TeamRepository`，`fence_activation`
+  改调它。team 数据层除 emit 外没有非数据库 I/O，不设 `team/actions.py`：TeamMailbox、LeadInbox 的实现（`runtime/team.py`
+  的 TeamRuntime、TeamLeadInbox）本身在动作层，与队友运行器、租约存储（ActivationLeases）一样在原事务里 run_sync 调用。
 
 ### 3.2 静态规则
 
@@ -341,8 +345,8 @@ class UnitOfWork(Protocol):
 
 - 数据层没有 bus：产生通知的 Service 方法把事件值放进返回值交回（如 `TaskService.update` 返回带 task_snapshot 事件的结果），
   脚本汇总进 `Outcome.events`。CLAUDE.md「跨域事件推送责任属数据所属域」的实质不变：事件值仍由所属域构造，只是交回而不是 emit。
-- 第 2 步起 `TaskService` 的 create / update / claim_task 交回 `snapshot_event` 构造的快照（TaskChange、TaskClaim），调用方（任务工具、TeamService、`task/actions.py` 的 TaskSnapshots）
-  在原位置发出，推的仍是当前事务里未提交的数据；目标架构里快照随 Outcome.events 在数据提交之后到达。
+- 第 2 步起 `TaskService` 的 create / update / claim_task 交回 `snapshot_event` 构造的快照（TaskChange、TaskClaim），调用方（任务工具、队友运行器、`task/actions.py` 的
+  TaskSnapshots）在原位置发出（TeamService 只转交 TaskClaim），推的仍是当前事务里未提交的数据；目标架构里快照随 Outcome.events 在数据提交之后到达。
 - 事件 offset 仍在 emit 时由 RunStreamBus 经独立短写预留（`runtime/execution.py:217-243`），emit 顺序就是 offset 顺序。
 - WakeHint 只 set 本进程调度器的 Event；丢了只多一个轮询周期的延迟（§9）。
 

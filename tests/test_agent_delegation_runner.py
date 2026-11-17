@@ -67,17 +67,17 @@ class _RecordingRunRepo:
     create_kwargs: list[dict[str, Any]] = field(default_factory=list)
     reports: list[str] = field(default_factory=list)
 
-    async def create(
+    def create(
         self, session_id: int, member_name: str, prompt: str, **kwargs: Any
     ) -> _FakeRun:
         self.create_kwargs.append({"member_name": member_name, **kwargs})
         return _FakeRun()
 
-    async def succeed(self, run: _FakeRun, report: str) -> _FakeRun:
+    def succeed(self, run: _FakeRun, report: str) -> _FakeRun:
         self.reports.append(report)
         return run
 
-    async def fail(self, run: _FakeRun, error_message: str) -> _FakeRun:
+    def fail(self, run: _FakeRun, error_message: str) -> _FakeRun:
         return run
 
 
@@ -129,7 +129,7 @@ def _stub_runner(
     """构造跳过 LLM 的运行器;fake_loop=False 时保留真实 ReAct 循环与工具裁决。"""
     runner = make_subagent_runner(_FakeDb(), bus=_RecordingBus(), llm=object())
     repo = _RecordingRunRepo()
-    runner.team_service.run_repo = repo  # type: ignore[assignment]
+    monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: repo)
     capture = _LoopCapture()
     monkeypatch.setattr("runtime.subagent.TurnEventAssembler", _FakeAssembler)
     if fake_loop:
@@ -332,7 +332,7 @@ async def test_workflow_member_report_is_unchanged_even_with_denials(
 # ---------- 端到端:Agent 工具 → 真实 _dispatch → 真实运行器 ----------
 
 
-class _FakeSessionScope:
+class _FakeSessionScope(RunSyncSession):
     async def __aenter__(self) -> Self:
         return self
 

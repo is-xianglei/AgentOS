@@ -38,6 +38,7 @@ from session.service import SessionService
 from team.models import TeamMemberRecord, TeamMessageRecord
 from team.service import TeamService
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.run_sync_session import RunSyncProxy
 from tools.service import ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -172,7 +173,7 @@ async def _within[T](awaitable: Awaitable[T], seconds: float, what: str) -> T:
 
 async def _spawn_reviewer(env: SimpleNamespace) -> None:
     async with env.sessions() as db:
-        await TeamService(db).spawn_member(
+        await RunSyncProxy(db, TeamService).spawn_member(
             env.session_id,
             name="reviewer",
             role="审稿",
@@ -188,7 +189,7 @@ async def _activate(env: SimpleNamespace, runtime: TeamRuntime) -> uuid.UUID:
     """认领待认领的队友并启动激活（后台执行），返回激活 ID。"""
     await runtime.wake_members(env.session_id)
     async with env.sessions() as db:
-        member = await TeamService(db).get_member(env.session_id, "reviewer")
+        member = await RunSyncProxy(db, TeamService).get_member(env.session_id, "reviewer")
         assert member is not None and member.activation_id is not None
         return member.activation_id
 
@@ -261,7 +262,7 @@ async def _team_turns(env: SimpleNamespace) -> list[tuple[uuid.UUID, str]]:
 
 async def _member(env: SimpleNamespace) -> TeamMemberRecord:
     async with env.sessions() as db:
-        member = await TeamService(db).get_member(env.session_id, "reviewer")
+        member = await RunSyncProxy(db, TeamService).get_member(env.session_id, "reviewer")
         assert member is not None
         return member
 
@@ -314,7 +315,7 @@ async def test_teammate_reply_while_lead_turn_runs_lets_both_finish(env) -> None
 async def test_teammate_shutdown_response_inside_cycle_does_not_hang(env) -> None:
     await _spawn_reviewer(env)
     async with env.sessions() as db:
-        delivery = await TeamService(db).send(
+        delivery = await RunSyncProxy(db, TeamService).send(
             env.session_id,
             sender="lead",
             recipient="reviewer",

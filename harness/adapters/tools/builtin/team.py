@@ -142,7 +142,9 @@ class TeamListTool(PydanticTool):
     )
 
     async def run(self, args: TeamListInput, ctx: ToolContext) -> str:
-        members = await TeamService(ctx.db).list_members(ctx.session_id)
+        members = await ctx.db.run_sync(
+            lambda sync_db: TeamService(sync_db).list_members(ctx.session_id)
+        )
         data = [TeamMemberResponse.model_validate(m).model_dump(mode="json") for m in members]
         return json.dumps(data, ensure_ascii=False)
 
@@ -239,6 +241,8 @@ class ListMessagesTool(PydanticTool):
     )
 
     async def run(self, args: ListMessagesInput, ctx: ToolContext) -> str:
-        messages = await TeamService(ctx.db).list_messages(ctx.session_id)
+        messages = await ctx.db.run_sync(
+            lambda sync_db: TeamService(sync_db).list_messages(ctx.session_id)
+        )
         data = [TeamMessageResponse.model_validate(m).model_dump(mode="json") for m in messages]
         return json.dumps(data, ensure_ascii=False)

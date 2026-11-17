@@ -128,10 +128,13 @@ class ActivationEnd(StrEnum):
 
 
 class ActivationInbox:
-    """一次激活内的收件箱读取：每次排空未读消息，记下本周期是否收到过 lead 的消息。"""
+    """一次激活内的收件箱读取：每次排空未读消息，记下本周期是否收到过 lead 的消息。
 
-    def __init__(self, team_service: TeamService, session_id: int, name: str) -> None:
-        self._team = team_service
+    在激活的数据库会话里经 run_sync 调用同步的 TeamService，已读标记随本周期的事务提交。
+    """
+
+    def __init__(self, db: AsyncSession, session_id: int, name: str) -> None:
+        self._db = db
         self._session_id = session_id
         self._name = name
         self.heard_from_lead = False
@@ -141,7 +144,9 @@ class ActivationInbox:
 
     async def drain(self, messages: list[dict[str, Any]]) -> int:
         """取出未读消息逐条追加为 user 消息，返回条数；已读标记随本周期提交。"""
-        mails = await self._team.claim_inbox(self._session_id, self._name)
+        mails = await self._db.run_sync(
+            lambda sync_db: TeamService(sync_db).claim_inbox(self._session_id, self._name)
+        )
         for mail in mails:
             if mail.sender == LEAD_NAME:
                 self.heard_from_lead = True
@@ -346,8 +351,10 @@ class TeammateLoopPolicy(_InMemoryLoopPolicy[str]):
     async def execute_tools(self, loop_round: LoopRound, reply: StepResult) -> LoopExit[str] | None:
         await super().execute_tools(loop_round, reply)
         # 关停回应经团队邮箱在独立事务里提交，这里读到的是已提交的成员状态。
-        status = await TeamService(self._runner.db).member_status(
-            self._run.session_id, self._run.actor.name
+        status = await self._runner.db.run_sync(
+            lambda sync_db: TeamService(sync_db).member_status(
+                self._run.session_id, self._run.actor.name
+            )
         )
         if status == "shutdown":
             return LoopExit(reply.text or "已同意关停，结束工作。")
@@ -403,8 +410,6 @@ class SubAgentRunner:
         # 写进每次调用的 ModelSettings.model_id,见 _configure_model。
         self.llm = llm
         self._llm_injected = llm is not None
-        # 子代理运行记录属 team 域，经其 Service 写入。
-        self.team_service = TeamService(db)
         self.reviewer = reviewer
         self.memory = memory
         self.sessions = sessions
@@ -558,8 +563,11 @@ class SubAgentRunner:
             )
         role = SubAgent(spec=spec, memory_prefix=rendered_memories)
 
-        run = await self.team_service.create_subagent_run(
-            session_id, member_name, prompt, agent_id=spec.agent_id
+        # 子代理运行记录属 team 域，经其 Service 写入。
+        run = await self.db.run_sync(
+            lambda sync_db: TeamService(sync_db).create_subagent_run(
+                session_id, member_name, prompt, agent_id=spec.agent_id
+            )
         )
         # 一次性子代理的 actor:role=subagent,name=agent_type,唯一键 run_id,task=prompt;
         # workflow 成员额外带 agent_id,供前端把事件归到工作流图节点。
@@ -605,7 +613,9 @@ class SubAgentRunner:
                 )
             if denied_calls:
                 report = f"{report}\n\n{_render_denied_summary(denied_calls)}"
-            await self.team_service.succeed_subagent_run(run, report)
+            await self.db.run_sync(
+                lambda sync_db: TeamService(sync_db).succeed_subagent_run(run, report)
+            )
             await self.db.commit()
             result = assembler.last_result
             await self._emit_event(
@@ -632,7 +642,9 @@ class SubAgentRunner:
                     "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
                 },
             )
-            await self.team_service.fail_subagent_run(run, str(exc))
+            await self.db.run_sync(
+                lambda sync_db: TeamService(sync_db).fail_subagent_run(run, str(exc))
+            )
             await self.db.commit()
             await self._emit_event(
                 StreamEvent.error_event(
@@ -891,8 +903,9 @@ class SubAgentRunner:
                 "member_name": member_name,
             },
         )
-        team_service = TeamService(self.db)
-        member = await team_service.get_member(session_id, member_name)
+        member = await self.db.run_sync(
+            lambda sync_db: TeamService(sync_db).get_member(session_id, member_name)
+        )
         if member is None:
             raise AgentException.message("要激活的团队成员不存在", {"name": member_name})
         spec = launch.spec
@@ -959,17 +972,21 @@ class SubAgentRunner:
             workspace_id=launch.workspace_id,
             allowed_skill_names=launch.allowed_skill_names,
         )
-        inbox = ActivationInbox(team_service, session_id, member.name)
+        inbox = ActivationInbox(self.db, session_id, member.name)
         try:
             for _ in range(TEAMMATE_MAX_CYCLES_PER_ACTIVATION):
                 outcome = await self._run_cycle(
-                    run, assembler, teammate, inbox, team_service, activation_id, owner
+                    run, assembler, teammate, inbox, activation_id, owner
                 )
                 if outcome is CycleOutcome.SHUTDOWN:
                     return ActivationEnd.SHUTDOWN
                 if outcome is CycleOutcome.IDLE:
                     return ActivationEnd.IDLE
-            await team_service.end_activation_for_handover(activation_id, owner)
+            await self.db.run_sync(
+                lambda sync_db: TeamService(sync_db).end_activation_for_handover(
+                    activation_id, owner
+                )
+            )
             await self.db.commit()
             return ActivationEnd.HANDOVER
         except LeaseLostError, asyncio.CancelledError:
@@ -987,7 +1004,7 @@ class SubAgentRunner:
                 },
             )
             await self.db.rollback()
-            await self._fail_activation(team_service, run, activation_id, owner, exc)
+            await self._fail_activation(run, activation_id, owner, exc)
             return ActivationEnd.FAILED
 
     async def _run_cycle(
@@ -996,14 +1013,15 @@ class SubAgentRunner:
         assembler: TurnEventAssembler,
         teammate: Teammate,
         inbox: ActivationInbox,
-        team_service: TeamService,
         activation_id: UUID,
         owner: str,
     ) -> CycleOutcome:
         """一个工作周期：排空收件箱后跑 ReAct，写回历史并原子判断去向，与已读标记同一事务提交。"""
         session_id = run.session_id
         name = run.actor.name
-        member = await team_service.get_member(session_id, name)
+        member = await self.db.run_sync(
+            lambda sync_db: TeamService(sync_db).get_member(session_id, name)
+        )
         if member is None:
             raise AgentException.message("团队成员不存在", {"name": name})
         messages = self._load_history(member)
@@ -1015,14 +1033,17 @@ class SubAgentRunner:
         report = await run_react_loop(
             policy, self._model_step(assembler), max_rounds=TEAMMATE_MAX_ROUNDS
         )
-        outcome = await team_service.finish_cycle(
-            session_id,
-            name,
-            activation_id,
-            owner,
-            history=json.dumps(messages, ensure_ascii=False),
-            heard_from_lead=inbox.heard_from_lead,
-            report=report,
+        history = json.dumps(messages, ensure_ascii=False)
+        outcome = await self.db.run_sync(
+            lambda sync_db: TeamService(sync_db).finish_cycle(
+                session_id,
+                name,
+                activation_id,
+                owner,
+                history=history,
+                heard_from_lead=inbox.heard_from_lead,
+                report=report,
+            )
         )
         await self.db.commit()
         result = assembler.last_result
@@ -1042,7 +1063,6 @@ class SubAgentRunner:
 
     async def _fail_activation(
         self,
-        team_service: TeamService,
         run: SubAgentLoopRun,
         activation_id: UUID,
         owner: str,
@@ -1050,8 +1070,10 @@ class SubAgentRunner:
     ) -> None:
         """出错收尾：成员转空闲、激活记失败、通知 lead；租约已失效时不写。错误事件照常发出。"""
         try:
-            await team_service.fail_activation(
-                run.session_id, run.actor.name, activation_id, owner, str(exc)
+            await self.db.run_sync(
+                lambda sync_db: TeamService(sync_db).fail_activation(
+                    run.session_id, run.actor.name, activation_id, owner, str(exc)
+                )
             )
             await self.db.commit()
         except LeaseLostError:
@@ -1103,13 +1125,18 @@ class SubAgentRunner:
     ) -> None:
         """认领本会话可处理任务,认领成功的作为 user 消息注入 messages。
 
-        传入自身 bus:认领会把任务推进到 in_progress,需同步刷新前端任务列表。
+        认领会把任务推进到 in_progress:task 域交回的任务快照经自身 bus 发出,同步刷新前端任务列表。
         """
-        team_service = TeamService(self.db, bus=self.bus)
-        claimable = await team_service.list_claimable_tasks(session_id)
+        claimable = await self.db.run_sync(
+            lambda sync_db: TeamService(sync_db).list_claimable_tasks(session_id)
+        )
         for task in claimable:
-            ok, _reason = await team_service.claim_task(session_id, task.id, name)
-            if ok:
+            claim = await self.db.run_sync(
+                lambda sync_db: TeamService(sync_db).claim_task(session_id, task.id, name)
+            )
+            if claim.snapshot is not None and self.bus is not None:
+                await self.bus.emit(claim.snapshot)
+            if claim.claimed:
                 messages.append(
                     {
                         "role": "user",

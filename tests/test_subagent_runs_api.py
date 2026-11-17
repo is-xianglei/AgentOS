@@ -13,6 +13,7 @@ import pytest
 import database.registry  # noqa: F401  构造 ORM 实例前需全部映射在册
 from team.models import SubAgentRunRecord
 from team.service import TeamService
+from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -45,7 +46,7 @@ async def _get_subagent_runs(
     from api.deps import get_current_active_user, get_current_workspace_id, get_db
     from main import create_app
 
-    async def fake_list_subagent_runs_for_user(
+    def fake_list_subagent_runs_for_user(
         self: TeamService,
         session_id: int,
         user_id: int,
@@ -61,7 +62,7 @@ async def _get_subagent_runs(
 
     # 查询已被 Fake 替换，TeamService 构造时只保存会话引用，不会真正访问数据库。
     async def fake_db():
-        yield None
+        yield RunSyncSession()
 
     app = create_app()
     app.dependency_overrides[get_db] = fake_db

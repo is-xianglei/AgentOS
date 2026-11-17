@@ -36,6 +36,7 @@ from team.models import TeamMemberRecord, TeamRecord
 from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
 from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.test_team_mailbox_pg import _Shared
 from tests.test_team_runtime_pg import _member, _wait_all
 from user.models import UserRecord
@@ -194,7 +195,7 @@ async def test_start_seeds_team_and_idle_roster_members(
             "user",
             str(env.user_id),
         )
-        members = await TeamService(db).list_members(session_id)
+        members = await RunSyncProxy(db, TeamService).list_members(session_id)
         assert [
             (m.name, m.role, m.agent_id, m.agent_type, m.prompt, m.status) for m in members
         ] == [
@@ -204,7 +205,7 @@ async def test_start_seeds_team_and_idle_roster_members(
         ]
         assert all(member.team_id == team.id for member in members)
         # 周期兜底的初筛与认领都不会碰预建成员，lead 收件箱为空也不会起自动回合。
-        service = TeamService(db)
+        service = RunSyncProxy(db, TeamService)
         assert session_id not in await service.list_sessions_needing_activation()
         assert session_id not in await service.list_sessions_with_lead_unread()
         assert await service.has_unread(session_id, "lead") is False
@@ -243,7 +244,7 @@ async def test_start_rolls_back_session_when_seeding_fails(
 ) -> None:
     _fake_turn_launch(monkeypatch)
 
-    async def _boom(self: TeamService, session_id: int, **kwargs: Any) -> None:
+    def _boom(self: TeamService, session_id: int, **kwargs: Any) -> None:
         raise AgentException.message("预建失败（故障注入）", status_code=500)
 
     monkeypatch.setattr(TeamService, "seed_roster", _boom)
@@ -342,7 +343,7 @@ async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_
 
     # 转空闲时给 lead 发了带最终答复的通知，激活结束后唤醒 lead 起自动回合。
     async with env.shared.session() as db:
-        mails = await TeamService(db).claim_inbox(session_id, "lead")
+        mails = await RunSyncProxy(db, TeamService).claim_inbox(session_id, "lead")
         received = [(m.sender, m.message_type, m.content) for m in mails]
         await db.rollback()
     assert received == [("writer", "idle_notification", "周报写好了")]
@@ -360,7 +361,7 @@ async def test_team_session_rejects_spawning_teammates(
 
     async with env.shared.session() as db:
         with pytest.raises(AgentException) as exc_info:
-            await TeamService(db).spawn_member(
+            await RunSyncProxy(db, TeamService).spawn_member(
                 session_id,
                 name="extra",
                 role="临时工",
@@ -378,7 +379,8 @@ async def test_team_session_rejects_spawning_teammates(
 
 async def _member_names(env: SimpleNamespace, session_id: int) -> list[str]:
     async with env.shared.session() as db:
-        names = [member.name for member in await TeamService(db).list_members(session_id)]
+        members = await RunSyncProxy(db, TeamService).list_members(session_id)
+        names = [member.name for member in members]
         await db.rollback()
         return names
 
@@ -386,7 +388,7 @@ async def _member_names(env: SimpleNamespace, session_id: int) -> list[str]:
 async def _send(env: SimpleNamespace, session_id: int, sender: str, recipient: str, **kwargs: Any):
     async with env.shared.session() as db:
         try:
-            delivery = await TeamService(db).send(
+            delivery = await RunSyncProxy(db, TeamService).send(
                 session_id,
                 sender=sender,
                 recipient=recipient,
@@ -426,6 +428,7 @@ async def test_shutdown_roster_member_is_revived_only_by_lead_message(
     writer = await _member(env.shared, session_id, "writer")
     assert (writer.status, writer.autonomous_cycles) == ("working", 0)
     async with env.shared.session() as db:
-        unread = [m.content for m in await TeamService(db).claim_inbox(session_id, "writer")]
+        mails = await RunSyncProxy(db, TeamService).claim_inbox(session_id, "writer")
+        unread = [m.content for m in mails]
         await db.rollback()
     assert unread == ["回来继续写"]

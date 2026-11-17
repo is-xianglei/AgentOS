@@ -1,6 +1,6 @@
 """会话级事件总线:事件先写入 run 事件流(Redis Stream 或本地后端),SSE 从事件流读取。
 
-StreamBus 是 emit 协议,主代理、子代理、队友、Workflow 成员与 TaskService/TeamService 共用;
+StreamBus 是 emit 协议,主代理、子代理、队友与 Workflow 成员共用;数据层不持有总线,事件值交回调用方发出;
 RunStreamBus 是一次执行的写入实现;NullStreamBus 供执行之外的运行时(准入、交互取消)使用。
 """
 

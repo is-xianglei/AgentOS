@@ -888,7 +888,7 @@ class _Fakes:
 
     # ---- 团队与子代理运行记录 ----
 
-    async def get_member(self, session_id: int, name: str) -> SimpleNamespace:
+    def get_member(self, session_id: int, name: str) -> SimpleNamespace:
         history = json.dumps(
             [
                 {
@@ -907,7 +907,7 @@ class _Fakes:
             id=8, name=name, role="写手", team_id=None, prompt="起草周报", history=history
         )
 
-    async def claim_inbox(self, session_id: int, recipient: str) -> list[SimpleNamespace]:
+    def claim_inbox(self, session_id: int, recipient: str) -> list[SimpleNamespace]:
         """第一次排空取到 lead 的一条消息，之后为空。"""
         if self.inbox_claimed:
             return []
@@ -918,13 +918,13 @@ class _Fakes:
             )
         ]
 
-    async def member_status(self, session_id: int, name: str) -> str:
+    def member_status(self, session_id: int, name: str) -> str:
         return "working"
 
-    async def list_claimable_tasks(self, session_id: int) -> list[Any]:
+    def list_claimable_tasks(self, session_id: int) -> list[Any]:
         return []
 
-    async def finish_cycle(
+    def finish_cycle(
         self,
         session_id: int,
         name: str,
@@ -946,12 +946,12 @@ class _Fakes:
         )
         return CycleOutcome.IDLE
 
-    async def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
+    def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
         self.world.record(
             "team.end_activation_for_handover", activation_id=activation_id, owner=owner
         )
 
-    async def fail_activation(
+    def fail_activation(
         self, session_id: int, name: str, activation_id: UUID, owner: str, error: str
     ) -> None:
         self.world.record(
@@ -962,17 +962,17 @@ class _Fakes:
             error=error,
         )
 
-    async def run_create(
+    def run_create(
         self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record("run.create", member_name=member_name, prompt=prompt, agent_id=agent_id)
         return SimpleNamespace(id=21)
 
-    async def run_succeed(self, run: SimpleNamespace, report: str) -> SimpleNamespace:
+    def run_succeed(self, run: SimpleNamespace, report: str) -> SimpleNamespace:
         self.world.record("run.succeed", report=report)
         return run
 
-    async def run_fail(self, run: SimpleNamespace, error_message: str) -> SimpleNamespace:
+    def run_fail(self, run: SimpleNamespace, error_message: str) -> SimpleNamespace:
         self.world.record("run.fail", error_message=error_message)
         return run
 

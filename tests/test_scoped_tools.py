@@ -272,6 +272,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     monkeypatch.setattr(ToolRepository, "reject_awaiting", _set_status("rejected", "error_message"))
     monkeypatch.setattr(ToolCatalogRepository, "get_by_runtime_name", _no_catalog)
     monkeypatch.setattr(PermissionRepository, "find_match", _find_match)
+    # 子代理运行记录换成同步替身：运行器经 run_sync 在同步 TeamService 里构造仓储。
+    monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: _RunRepo())
 
 
 def _async(value: Any):
@@ -681,13 +683,13 @@ async def test_turbo_turn_does_not_send_scoped_tools(monkeypatch: pytest.MonkeyP
 
 
 class _RunRepo:
-    async def create(self, session_id: int, member_name: str, prompt: str, **_: Any) -> Any:
+    def create(self, session_id: int, member_name: str, prompt: str, **_: Any) -> Any:
         return SimpleNamespace(id=11)
 
-    async def succeed(self, run: Any, report: str) -> Any:
+    def succeed(self, run: Any, report: str) -> Any:
         return run
 
-    async def fail(self, run: Any, error_message: str) -> Any:
+    def fail(self, run: Any, error_message: str) -> Any:
         return run
 
 
@@ -701,7 +703,6 @@ def _subagent_runner(monkeypatch: pytest.MonkeyPatch, llm: _ScriptedLLM) -> SubA
     world = _World()
     _install(monkeypatch, world, {})
     runner = make_subagent_runner(_Db(), bus=_RecordingBus(), llm=llm, memory=_NoMemory())
-    runner.team_service.run_repo = _RunRepo()  # type: ignore[assignment]
     return runner
 
 

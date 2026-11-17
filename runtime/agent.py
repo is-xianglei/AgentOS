@@ -277,11 +277,13 @@ class AgentRuntime:
         )
         if roster is not None:
             # 名单快照进运行时团队,之后修改或停用 Team 定义不影响本会话;回合配置据此渲染名单。
-            await TeamService(self.db).seed_roster(
-                session.id,
-                team_name=roster.name,
-                members=roster.members,
-                creator_id=str(self.user_id),
+            await self.db.run_sync(
+                lambda sync_db: TeamService(sync_db).seed_roster(
+                    session.id,
+                    team_name=roster.name,
+                    members=roster.members,
+                    creator_id=str(self.user_id),
+                )
             )
         # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。
         if self.llm is None:

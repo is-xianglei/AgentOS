@@ -64,7 +64,7 @@ def _install_services(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         def __init__(self, db: object) -> None:
             pass
 
-        async def list_roster(self, session_id: int) -> list[Any]:
+        def list_roster(self, session_id: int) -> list[Any]:
             roster_requests.append(session_id)
             return [
                 SimpleNamespace(name="writer", role="写手"),

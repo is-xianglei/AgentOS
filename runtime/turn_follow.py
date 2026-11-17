@@ -43,7 +43,9 @@ async def _turn_execution(turn_id: UUID) -> TurnExecutionState | None:
 
 async def _activation_execution(activation_id: UUID) -> TurnExecutionState | None:
     async with AsyncSessionLocal() as db:
-        return await TeamService(db).get_activation_execution(activation_id)
+        return await db.run_sync(
+            lambda sync_db: TeamService(sync_db).get_activation_execution(activation_id)
+        )
 
 
 def _synth_run_end(

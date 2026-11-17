@@ -24,7 +24,9 @@ from runtime.subagent import ActivationEnd, TeammateLaunch
 from runtime.team import TeamRuntime, team_stream_key
 from session.models import SessionRecord
 from team.models import TeamActivationRecord, TeamMemberRecord
+from team.repository import TeamRepository
 from team.service import TeamService
+from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.test_team_mailbox_pg import _Shared, pg  # noqa: F401  复用同一套事务夹具
 
 pytestmark = pytest.mark.anyio
@@ -82,7 +84,7 @@ class _Runner:
         assert launch.spec.runtime_name == "general-purpose"
         self.calls.append((member_name, activation_id, owner))
         end = self.script.pop(0)
-        team = TeamService(self.db)
+        team = RunSyncProxy(self.db, TeamService)
         if end is ActivationEnd.IDLE:
             await team.finish_cycle(
                 session_id,
@@ -131,12 +133,13 @@ async def _drain_executions(activation_ids) -> None:
 
 async def _activations(shared: _Shared, session_id: int) -> list[TeamActivationRecord]:
     async with shared.session() as db:
-        return list(reversed(await TeamService(db).repo.list_activations(session_id, 10)))
+        activations = await RunSyncProxy(db, TeamRepository).list_activations(session_id, 10)
+        return list(reversed(activations))
 
 
 async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberRecord:
     async with shared.session() as db:
-        member = await TeamService(db).repo.lock_member(session_id, name)
+        member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, name)
         assert member is not None
         return member
 
@@ -229,7 +232,7 @@ async def test_launch_resolution_failure_fails_activation_and_notifies_lead(wire
     assert (activation.status, activation.error_message) == ("failed", "极速模式不能运行团队成员")
     assert (await _member(shared, session_id, "writer")).status == "idle"
     async with shared.session() as db:
-        mails = await TeamService(db).claim_inbox(session_id, "lead")
+        mails = await RunSyncProxy(db, TeamService).claim_inbox(session_id, "lead")
     assert [m.content for m in mails] == ["[运行失败] 极速模式不能运行团队成员"]
 
 
@@ -240,7 +243,7 @@ async def test_sweep_reclaims_working_member_and_wakes_idle_lead(wired) -> None:
     runtime = _runtime(shared, lead, [ActivationEnd.IDLE], calls)
     # 模拟唤醒丢失：成员已 working、lead 有未读，但没人启动执行。
     async with shared.session() as db:
-        team = TeamService(db)
+        team = RunSyncProxy(db, TeamService)
         await team.spawn_member(
             session_id,
             name="writer",

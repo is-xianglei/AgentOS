@@ -12,16 +12,11 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
     # 第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic
     "R1": {
         "skill.parser": 1,
-        "team.repository": 1,
-        "team.service": 1,
-        "team.subagent_run_repository": 1,
     },
     # 不得导入事件循环、线程、进程、网络、文件与动态导入的标准库
     "R2": {},
     # 不得导入引擎、网关、运行时、适配层、Hook、事件总线与动作层
-    "R3": {
-        "team.service": 1,
-    },
+    "R3": {},
     # 不得做文件 I/O、阻塞等待、另开会话、取连接或自行提交
     "R4": {},
     # 不得捕获 BaseException、CancelledError、GeneratorExit 或裸 except
@@ -69,9 +64,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "task.actions": 1,
         "task.api": 1,
         "team.api": 1,
-        "team.repository": 1,
-        "team.service": 1,
-        "team.subagent_run_repository": 1,
         "team_definition.api": 1,
         "tools.actions": 1,
         "tools.api": 1,
@@ -80,11 +72,7 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "workspace.api": 1,
     },
     # 数据层没有 async def、await、async for、async with
-    "R7": {
-        "team.repository": 59,
-        "team.service": 134,
-        "team.subagent_run_repository": 11,
-    },
+    "R7": {},
     # 交给网关的脚本返回注解不含 ORM 实体，写脚本返回 Outcome
     "R8": {},
 }
@@ -101,6 +89,7 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "harness.adapters.tools.builtin.plan_mode": 1,
     "harness.adapters.tools.builtin.skill": 3,
     "harness.adapters.tools.builtin.task": 4,
+    "harness.adapters.tools.builtin.team": 2,
     "interaction.actions": 9,
     "interaction.api": 4,
     # 1 处是建表开关的 create_all（第 2 步之前就有），其余是批次 A 的过渡写法。
@@ -118,10 +107,15 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "permission.api": 7,
     "plan.actions": 5,
     "plan.api": 3,
-    "runtime.agent": 2,
+    "runtime.agent": 3,
+    "runtime.execution": 1,
     "runtime.interaction_flow": 1,
     "runtime.lead_loop": 1,
-    "runtime.turn_config": 2,
+    "runtime.recovery": 2,
+    "runtime.subagent": 12,
+    "runtime.team": 10,
+    "runtime.turn_config": 3,
+    "runtime.turn_follow": 1,
     "runtime.workflow": 3,
     "session.actions": 32,
     "session.api": 15,
@@ -129,7 +123,7 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "skill.api": 10,
     "task.actions": 1,
     "task.api": 1,
-    "team.service": 15,
+    "team.api": 6,
     "team_definition.api": 5,
     "tools.actions": 9,
     "tools.api": 2,

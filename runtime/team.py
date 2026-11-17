@@ -91,13 +91,18 @@ def team_stream_key(session_id: int) -> str:
 
 
 class TeamLeadInbox:
-    """LeadInbox 端口的实现：在调用方的数据库会话里取出 lead 的未读消息，已读标记随调用方事务提交。"""
+    """LeadInbox 端口的实现：在调用方的数据库会话里取出 lead 的未读消息，已读标记随调用方事务提交。
+
+    第 2 步过渡期经 run_sync 转发给同步的 TeamService（docs/short-transaction-design.md §18 第 2 步）。
+    """
 
     def __init__(self, db: AsyncSession) -> None:
-        self._team = TeamService(db)
+        self._db = db
 
     async def drain(self, session_id: int) -> list[str]:
-        mails = await self._team.claim_inbox(session_id, LEAD_NAME)
+        mails = await self._db.run_sync(
+            lambda sync_db: TeamService(sync_db).claim_inbox(session_id, LEAD_NAME)
+        )
         return [render_team_mail(mail) for mail in mails]
 
 
@@ -156,11 +161,13 @@ class TeamRuntime:
         creator_id: str,
     ) -> dict[str, Any]:
         async with self._session_factory() as db:
-            team = await TeamService(db).get_or_create_team(
-                session_id,
-                team_name=team_name,
-                creator_type="agent",
-                creator_id=creator_id,
+            team = await db.run_sync(
+                lambda sync_db: TeamService(sync_db).get_or_create_team(
+                    session_id,
+                    team_name=team_name,
+                    creator_type="agent",
+                    creator_id=creator_id,
+                )
             )
             data = TeamResponse.model_validate(team).model_dump(mode="json")
             await db.commit()
@@ -177,14 +184,16 @@ class TeamRuntime:
         creator_id: str,
     ) -> dict[str, Any]:
         async with self._session_factory() as db:
-            member, delivery = await TeamService(db).spawn_member(
-                session_id,
-                name=name,
-                role=role,
-                prompt=prompt,
-                agent_type=agent_type,
-                creator_type="agent",
-                creator_id=creator_id,
+            member, delivery = await db.run_sync(
+                lambda sync_db: TeamService(sync_db).spawn_member(
+                    session_id,
+                    name=name,
+                    role=role,
+                    prompt=prompt,
+                    agent_type=agent_type,
+                    creator_type="agent",
+                    creator_id=creator_id,
+                )
             )
             data = TeamMemberResponse.model_validate(member).model_dump(mode="json")
             await db.commit()
@@ -203,14 +212,16 @@ class TeamRuntime:
         approve: bool | None,
     ) -> dict[str, Any]:
         async with self._session_factory() as db:
-            delivery = await TeamService(db).send(
-                session_id,
-                sender=sender,
-                recipient=recipient,
-                content=content,
-                message_type=message_type,
-                request_id=request_id,
-                approve=approve,
+            delivery = await db.run_sync(
+                lambda sync_db: TeamService(sync_db).send(
+                    session_id,
+                    sender=sender,
+                    recipient=recipient,
+                    content=content,
+                    message_type=message_type,
+                    request_id=request_id,
+                    approve=approve,
+                )
             )
             if recipient == "*":
                 data: dict[str, Any] = {"delivered": len(delivery.messages)}
@@ -226,7 +237,9 @@ class TeamRuntime:
         """lead 有未读消息且会话空闲时起一个自动回合；失败只记日志，由周期兜底重试。"""
         try:
             async with self._session_factory() as db:
-                user_id, workspace_id = await TeamService(db).session_owner(session_id)
+                user_id, workspace_id = await db.run_sync(
+                    lambda sync_db: TeamService(sync_db).session_owner(session_id)
+                )
                 lead = self._lead(db, user_id, workspace_id)
                 handle = await lead.start_team_turn(
                     session_id,
@@ -275,8 +288,10 @@ class TeamRuntime:
         """认领本会话全部待认领的队友并逐个启动激活；失败只记日志，由周期兜底重试。"""
         try:
             async with self._session_factory() as db:
-                claims = await TeamService(db).claim_members(
-                    session_id, new_lease_owner, lease_seconds()
+                claims = await db.run_sync(
+                    lambda sync_db: TeamService(sync_db).claim_members(
+                        session_id, new_lease_owner, lease_seconds()
+                    )
                 )
                 await db.commit()
         except Exception:
@@ -317,7 +332,9 @@ class TeamRuntime:
         """激活的执行体：按会话当前的 lead 配置算出运行边界，再在独立数据库会话里跑工作周期。"""
         try:
             async with self._session_factory() as db:
-                user_id, workspace_id = await TeamService(db).session_owner(claim.session_id)
+                user_id, workspace_id = await db.run_sync(
+                    lambda sync_db: TeamService(sync_db).session_owner(claim.session_id)
+                )
                 lead = self._lead(db, user_id, workspace_id)
                 # Team 名单成员按自建 Agent 运行，只有内置类型队友才转换子代理类型。
                 agent_type: AgentType | None = None
@@ -353,12 +370,14 @@ class TeamRuntime:
     async def _fail_before_start(self, claim: ActivationClaim, exc: Exception) -> None:
         try:
             async with self._session_factory() as db:
-                await TeamService(db).fail_activation(
-                    claim.session_id,
-                    claim.member_name,
-                    claim.activation_id,
-                    claim.owner,
-                    str(exc),
+                await db.run_sync(
+                    lambda sync_db: TeamService(sync_db).fail_activation(
+                        claim.session_id,
+                        claim.member_name,
+                        claim.activation_id,
+                        claim.owner,
+                        str(exc),
+                    )
                 )
                 await db.commit()
         except Exception:
@@ -372,9 +391,12 @@ class TeamRuntime:
     async def sweep(self) -> None:
         """补上漏掉的唤醒：待认领的队友（崩溃、启动失败、被中断）与有未读且空闲的 lead。"""
         async with self._session_factory() as db:
-            team = TeamService(db)
-            member_sessions = await team.list_sessions_needing_activation()
-            lead_sessions = await team.list_sessions_with_lead_unread()
+            member_sessions = await db.run_sync(
+                lambda sync_db: TeamService(sync_db).list_sessions_needing_activation()
+            )
+            lead_sessions = await db.run_sync(
+                lambda sync_db: TeamService(sync_db).list_sessions_with_lead_unread()
+            )
         for session_id in member_sessions:
             await self.wake_members(session_id)
         for session_id in lead_sessions:

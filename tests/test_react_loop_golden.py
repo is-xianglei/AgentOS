@@ -58,6 +58,7 @@ from runtime.team import TeamLeadInbox
 from session.repository import SessionRepository
 from skill.service import SkillService
 from task.actions import TaskSnapshots
+from task.service import TaskClaim
 from team.service import CycleOutcome, TeamService
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import NullTeamMailbox, make_agent_runtime, make_subagent_runner
@@ -950,7 +951,7 @@ class _Fakes:
 
     # ---- 子代理运行记录仓储 ----
 
-    async def run_create(
+    def run_create(
         self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record(
@@ -959,11 +960,11 @@ class _Fakes:
         )
         return SimpleNamespace(id=31)
 
-    async def run_succeed(self, run: SimpleNamespace, report: str) -> SimpleNamespace:
+    def run_succeed(self, run: SimpleNamespace, report: str) -> SimpleNamespace:
         self.world.record("run.succeed", id=run.id, report=report)
         return run
 
-    async def run_fail(self, run: SimpleNamespace, error_message: str) -> SimpleNamespace:
+    def run_fail(self, run: SimpleNamespace, error_message: str) -> SimpleNamespace:
         self.world.record("run.fail", id=run.id, error_message=error_message)
         return run
 
@@ -1086,11 +1087,11 @@ class _Fakes:
 
     # ---- 团队成员、收件箱、周期收尾与任务认领 ----
 
-    async def get_member(self, session_id: int, name: str) -> SimpleNamespace | None:
+    def get_member(self, session_id: int, name: str) -> SimpleNamespace | None:
         self.world.record("team.get_member", name=name)
         return self.member
 
-    async def claim_inbox(self, session_id: int, recipient: str) -> list[Any]:
+    def claim_inbox(self, session_id: int, recipient: str) -> list[Any]:
         """取出未读即标已读：每次依次返回下一批，取完后为空。"""
         self.world.record("team.claim_inbox", recipient=recipient)
         batch: tuple[Mail, ...] = ()
@@ -1106,13 +1107,13 @@ class _Fakes:
             for mail in batch
         ]
 
-    async def member_status(self, session_id: int, name: str) -> str:
+    def member_status(self, session_id: int, name: str) -> str:
         self.world.record("team.member_status", name=name)
         if self.statuses:
             return self.statuses.pop(0)
         return "working"
 
-    async def finish_cycle(
+    def finish_cycle(
         self,
         session_id: int,
         name: str,
@@ -1137,12 +1138,12 @@ class _Fakes:
         self.member.history = history
         return self.outcomes.pop(0)
 
-    async def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
+    def end_activation_for_handover(self, activation_id: UUID, owner: str) -> None:
         self.world.record(
             "team.end_activation_for_handover", activation_id=activation_id, owner=owner
         )
 
-    async def fail_activation(
+    def fail_activation(
         self, session_id: int, name: str, activation_id: UUID, owner: str, error: str
     ) -> None:
         self.world.record(
@@ -1153,16 +1154,16 @@ class _Fakes:
             error=error,
         )
 
-    async def list_claimable_tasks(self, session_id: int) -> list[Any]:
+    def list_claimable_tasks(self, session_id: int) -> list[Any]:
         self.world.record("team.list_claimable_tasks", session_id=session_id)
         if self.claimable:
             self.claimable = False
             return [_TEAM_TASK]
         return []
 
-    async def claim_task(self, session_id: int, task_id: int, owner: str) -> tuple[bool, str]:
+    def claim_task(self, session_id: int, task_id: int, owner: str) -> TaskClaim:
         self.world.record("team.claim_task", task_id=task_id, owner=owner)
-        return True, ""
+        return TaskClaim(claimed=True, reason="", snapshot=None)
 
     # ---- 外围读取与 Stop hook ----
 

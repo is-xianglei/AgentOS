@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, DateTime, and_, exists, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import RunLease
@@ -35,32 +34,6 @@ def _activation_lease_active() -> ColumnElement[bool]:
     )
 
 
-def lock_activation_lease(db: Session, activation_id: UUID, *, exclusive: bool) -> RunLease | None:
-    """围栏用：锁住激活行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
-
-    exclusive 取 FOR UPDATE，否则取 FOR NO KEY UPDATE；数据库时钟在加锁之后另取，理由同
-    SessionRepository.lock_turn_lease（session/repository.py）。
-    """
-    stmt = (
-        select(
-            TeamActivationRecord.status,
-            TeamActivationRecord.lease_owner,
-            TeamActivationRecord.lease_expires_at,
-        )
-        .where(TeamActivationRecord.id == activation_id)
-        .with_for_update(key_share=not exclusive)
-    )
-    row = db.execute(stmt).one_or_none()
-    if row is None:
-        return None
-    return RunLease(
-        status=row.status,
-        owner=row.lease_owner,
-        expires_at=row.lease_expires_at,
-        clock=db.execute(select(_db_clock())).scalar_one(),
-    )
-
-
 def _unread(session_id: int, recipient: str) -> ColumnElement[bool]:
     return and_(
         TeamMessageRecord.session_id == session_id,
@@ -73,16 +46,16 @@ def _unread(session_id: int, recipient: str) -> ColumnElement[bool]:
 class TeamRepository:
     """团队域持久化：团队、成员、收件箱、激活与协议请求。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: Session):
         self.db = db
 
     # ----- 团队(会话 1:1) -----
 
-    async def get_team(self, session_id: int) -> TeamRecord | None:
+    def get_team(self, session_id: int) -> TeamRecord | None:
         stmt = select(TeamRecord).where(TeamRecord.session_id == session_id)
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def create_team(
+    def create_team(
         self,
         session_id: int,
         team_name: str,
@@ -96,36 +69,36 @@ class TeamRepository:
             creator_id=creator_id,
         )
         self.db.add(team)
-        await self.db.flush()
-        await self.db.refresh(team)
+        self.db.flush()
+        self.db.refresh(team)
         return team
 
     # ----- 成员 -----
 
-    async def list_members(self, session_id: int) -> list[TeamMemberRecord]:
+    def list_members(self, session_id: int) -> list[TeamMemberRecord]:
         stmt = (
             select(TeamMemberRecord)
             .where(TeamMemberRecord.session_id == session_id)
             .order_by(TeamMemberRecord.id)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def get_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
+    def get_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
         stmt = select(TeamMemberRecord).where(
             TeamMemberRecord.session_id == session_id,
             TeamMemberRecord.name == name,
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_member_status(self, session_id: int, name: str) -> str | None:
+    def get_member_status(self, session_id: int, name: str) -> str | None:
         """只读成员状态列：长事务里也能读到其他事务已提交的最新值，不受 identity map 缓存影响。"""
         stmt = select(TeamMemberRecord.status).where(
             TeamMemberRecord.session_id == session_id,
             TeamMemberRecord.name == name,
         )
-        return (await self.db.execute(stmt)).scalar_one_or_none()
+        return self.db.execute(stmt).scalar_one_or_none()
 
-    async def lock_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
+    def lock_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
         """锁定成员行：投递、转空闲、认领与关停都先拿这把锁，互相串行。"""
         stmt = (
             select(TeamMemberRecord)
@@ -133,9 +106,9 @@ class TeamRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def create_member(
+    def create_member(
         self,
         session_id: int,
         team_id: int,
@@ -158,11 +131,11 @@ class TeamRepository:
             status=status,
         )
         self.db.add(member)
-        await self.db.flush()
-        await self.db.refresh(member)
+        self.db.flush()
+        self.db.refresh(member)
         return member
 
-    async def lock_claimable_members(self, session_id: int) -> list[TeamMemberRecord]:
+    def lock_claimable_members(self, session_id: int) -> list[TeamMemberRecord]:
         """待认领的成员：working 且最近一次激活不在执行中；被他人锁住的跳过，由持锁方负责后续唤醒。"""
         running = exists().where(
             TeamActivationRecord.id == TeamMemberRecord.activation_id,
@@ -179,9 +152,9 @@ class TeamRepository:
             .with_for_update(skip_locked=True)
             .execution_options(populate_existing=True)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def list_sessions_with_claimable_members(self) -> list[int]:
+    def list_sessions_with_claimable_members(self) -> list[int]:
         """周期兜底的初筛：存在待认领成员的会话。"""
         running = exists().where(
             TeamActivationRecord.id == TeamMemberRecord.activation_id,
@@ -192,14 +165,14 @@ class TeamRepository:
             .where(TeamMemberRecord.status == "working", ~running)
             .distinct()
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def flush(self) -> None:
-        await self.db.flush()
+    def flush(self) -> None:
+        self.db.flush()
 
     # ----- 收件箱 -----
 
-    async def add_message(
+    def add_message(
         self,
         session_id: int,
         *,
@@ -218,19 +191,19 @@ class TeamRepository:
             request_id=request_id,
         )
         self.db.add(message)
-        await self.db.flush()
-        await self.db.refresh(message)
+        self.db.flush()
+        self.db.refresh(message)
         return message
 
-    async def list_messages(self, session_id: int) -> list[TeamMessageRecord]:
+    def list_messages(self, session_id: int) -> list[TeamMessageRecord]:
         stmt = (
             select(TeamMessageRecord)
             .where(TeamMessageRecord.session_id == session_id)
             .order_by(TeamMessageRecord.id)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def claim_unread(self, session_id: int, recipient: str) -> list[TeamMessageRecord]:
+    def claim_unread(self, session_id: int, recipient: str) -> list[TeamMessageRecord]:
         """取出未读消息并标已读；已被其他事务锁住的跳过，已读标记随调用方事务提交。"""
         stmt = (
             select(TeamMessageRecord)
@@ -239,18 +212,18 @@ class TeamRepository:
             .with_for_update(skip_locked=True)
             .execution_options(populate_existing=True)
         )
-        messages = list(await self.db.scalars(stmt))
+        messages = list(self.db.scalars(stmt))
         now = datetime.now(UTC)
         for message in messages:
             message.read_at = now
-        await self.db.flush()
+        self.db.flush()
         return messages
 
-    async def has_unread(self, session_id: int, recipient: str) -> bool:
+    def has_unread(self, session_id: int, recipient: str) -> bool:
         stmt = select(exists().where(_unread(session_id, recipient)))
-        return bool(await self.db.scalar(stmt))
+        return bool(self.db.scalar(stmt))
 
-    async def list_sessions_with_lead_unread(self) -> list[int]:
+    def list_sessions_with_lead_unread(self) -> list[int]:
         """周期兜底的初筛：lead 有未读消息且会话空闲的会话。"""
         stmt = (
             select(TeamMessageRecord.session_id)
@@ -262,11 +235,11 @@ class TeamRepository:
             )
             .distinct()
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
     # ----- 激活与执行租约 -----
 
-    async def create_activation(
+    def create_activation(
         self,
         member: TeamMemberRecord,
         owner: str,
@@ -280,26 +253,26 @@ class TeamRepository:
             lease_owner=owner,
         )
         self.db.add(activation)
-        await self.db.flush()
-        await self.db.execute(
+        self.db.flush()
+        self.db.execute(
             update(TeamActivationRecord)
             .where(TeamActivationRecord.id == activation.id)
             .values(lease_expires_at=_db_clock() + timedelta(seconds=lease_seconds))
             .execution_options(synchronize_session=False)
         )
         member.activation_id = activation.id
-        await self.db.flush()
+        self.db.flush()
         return activation
 
-    async def get_activation(self, activation_id: UUID) -> TeamActivationRecord | None:
+    def get_activation(self, activation_id: UUID) -> TeamActivationRecord | None:
         stmt = (
             select(TeamActivationRecord)
             .where(TeamActivationRecord.id == activation_id)
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
 
-    async def get_activation_lease_state(
+    def get_activation_lease_state(
         self,
         activation_id: UUID,
         *,
@@ -313,22 +286,47 @@ class TeamRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=TeamActivationRecord)
-        row = (await self.db.execute(stmt)).first()
+        row = self.db.execute(stmt).first()
         if row is None:
             return None
         activation, lease_active = row
         return activation, bool(lease_active)
 
-    async def list_activations(self, session_id: int, limit: int) -> list[TeamActivationRecord]:
+    def lock_activation_lease(self, activation_id: UUID, *, exclusive: bool) -> RunLease | None:
+        """围栏用：锁住激活行并读出租约状态，行不存在返回 None；经工作单元网关在 run_sync 里执行。
+
+        exclusive 取 FOR UPDATE，否则取 FOR NO KEY UPDATE；数据库时钟在加锁之后另取，理由同
+        SessionRepository.lock_turn_lease（session/repository.py）。
+        """
+        stmt = (
+            select(
+                TeamActivationRecord.status,
+                TeamActivationRecord.lease_owner,
+                TeamActivationRecord.lease_expires_at,
+            )
+            .where(TeamActivationRecord.id == activation_id)
+            .with_for_update(key_share=not exclusive)
+        )
+        row = self.db.execute(stmt).one_or_none()
+        if row is None:
+            return None
+        return RunLease(
+            status=row.status,
+            owner=row.lease_owner,
+            expires_at=row.lease_expires_at,
+            clock=self.db.execute(select(_db_clock())).scalar_one(),
+        )
+
+    def list_activations(self, session_id: int, limit: int) -> list[TeamActivationRecord]:
         stmt = (
             select(TeamActivationRecord)
             .where(TeamActivationRecord.session_id == session_id)
             .order_by(TeamActivationRecord.created_at.desc(), TeamActivationRecord.id)
             .limit(limit)
         )
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
-    async def renew_activation_lease(
+    def renew_activation_lease(
         self,
         activation_id: UUID,
         owner: str,
@@ -343,10 +341,10 @@ class TeamRepository:
             .values(lease_expires_at=_db_clock() + timedelta(seconds=lease_seconds))
             .execution_options(synchronize_session=False)
         )
-        result = await self.db.execute(stmt)
+        result = self.db.execute(stmt)
         return (result.rowcount or 0) > 0
 
-    async def reserve_activation_offsets(
+    def reserve_activation_offsets(
         self,
         activation_id: UUID,
         owner: str,
@@ -363,18 +361,18 @@ class TeamRepository:
             .returning(TeamActivationRecord.last_event_offset)
             .execution_options(synchronize_session=False)
         )
-        last_offset = (await self.db.execute(stmt)).scalar_one_or_none()
+        last_offset = self.db.execute(stmt).scalar_one_or_none()
         if last_offset is None:
             return None
         return last_offset - count + 1
 
-    async def get_activation_lease_owner(self, activation_id: UUID) -> str | None:
+    def get_activation_lease_owner(self, activation_id: UUID) -> str | None:
         stmt = select(TeamActivationRecord.lease_owner).where(
             TeamActivationRecord.id == activation_id
         )
-        return (await self.db.execute(stmt)).scalar_one_or_none()
+        return self.db.execute(stmt).scalar_one_or_none()
 
-    async def clear_activation_lease(
+    def clear_activation_lease(
         self,
         activation_id: UUID,
         *,
@@ -395,9 +393,9 @@ class TeamRepository:
             .returning(TeamActivationRecord.last_event_offset)
             .execution_options(synchronize_session=False)
         )
-        return (await self.db.execute(stmt)).scalar_one_or_none()
+        return self.db.execute(stmt).scalar_one_or_none()
 
-    async def list_reapable_activation_ids(self, *, include_unleased_running: bool) -> list[UUID]:
+    def list_reapable_activation_ids(self, *, include_unleased_running: bool) -> list[UUID]:
         """租约已过期的激活;启动时另含 running 且无租约的激活。"""
         condition = and_(
             TeamActivationRecord.lease_owner.is_not(None),
@@ -412,11 +410,11 @@ class TeamRepository:
                 ),
             )
         stmt = select(TeamActivationRecord.id).where(condition)
-        return list(await self.db.scalars(stmt))
+        return list(self.db.scalars(stmt))
 
     # ----- 协议请求 -----
 
-    async def create_request(
+    def create_request(
         self,
         session_id: int,
         *,
@@ -434,11 +432,11 @@ class TeamRepository:
             reason=reason,
         )
         self.db.add(request)
-        await self.db.flush()
-        await self.db.refresh(request)
+        self.db.flush()
+        self.db.refresh(request)
         return request
 
-    async def lock_request(self, session_id: int, request_id: UUID) -> TeamRequestRecord | None:
+    def lock_request(self, session_id: int, request_id: UUID) -> TeamRequestRecord | None:
         stmt = (
             select(TeamRequestRecord)
             .where(
@@ -448,4 +446,4 @@ class TeamRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return (await self.db.scalars(stmt)).first()
+        return self.db.scalars(stmt).first()
