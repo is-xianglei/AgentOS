@@ -9,6 +9,7 @@ import jwt
 import pytest
 
 from auth import service as auth_service_module
+from auth.actions import issue_tokens
 from auth.service import AuthService
 from core.config import settings
 from core.errors import AgentException
@@ -148,16 +149,16 @@ def test_login_active_right_password_succeeds_and_updates_last_login(
     service, users = auth_env
     active = users["active"]
 
-    result = service.login(active.email, RIGHT_PASSWORD)
+    account = service.login(active.email, RIGHT_PASSWORD)
+    tokens = issue_tokens(account.user, account.workspace_id)
 
-    logged_in_user = result["user"]
     access_payload = jwt.decode(
-        result["access_token"],
+        tokens.access_token,
         FAKE_JWT_SECRET,
         algorithms=[settings.jwt_algorithm],
     )
-    assert logged_in_user is active
-    assert result["workspace_id"] == WORKSPACE_ID
+    assert account.user is active
+    assert account.workspace_id == WORKSPACE_ID
     assert access_payload["sub"] == str(active.id)
     assert access_payload["workspace_id"] == WORKSPACE_ID
     assert FakeWorkspaceService.calls == [active.id]

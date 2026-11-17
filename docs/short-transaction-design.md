@@ -137,7 +137,9 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   记忆选择器（`memory/recall/service.py:198-281`）、OAuth 刷新（`mcp_server/service.py:707-750`）、Memory Job 的模型调用
   挪进各自的 `actions.py`，数据部分留在 service.py。工具执行同理：`ToolService.run` 的 Hook 与调用工具、`tools/gateway.py`
   的网关、`tools/context.py` 的执行身份（数据层里只有这几处触达 Hook 与工具）挪进 `tools/actions.py`（ToolExecutor、
-  ToolGateway），`tools/service.py` 只剩工具目录与调用记录的同步数据层（批次 A 已完成）。
+  ToolGateway），`tools/service.py` 只剩工具目录与调用记录的同步数据层（批次 A 已完成）。JWT 的签发与校验是认证边界的
+  协议动作，不属于事务，挪进 `auth/actions.py`：调用方先验签再查库、查库后再签名，`auth/service.py` 只返回用户与工作区
+  （PyJWT 带发 HTTP 的 PyJWKClient，不能进 R1 白名单）。
 
 ### 3.2 静态规则
 

@@ -1,10 +1,9 @@
 import hashlib
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
-import jwt
 from sqlalchemy.orm import Session
 
-from core.config import settings
 from core.errors import AgentException
 from user.models import UserRecord
 from user.repository import UserRepository
@@ -23,8 +22,19 @@ def _pick_default_workspace(workspaces: list[WorkspaceRecord]) -> WorkspaceRecor
     return None
 
 
+@dataclass(frozen=True)
+class SignInAccount:
+    """签发 Token 所需的数据：用户与 Token 绑定的工作区（None 表示签发不带工作区的 Token）。"""
+
+    user: UserRecord
+    workspace_id: int | None
+
+
 class AuthService:
-    """认证服务：注册、登录、刷新 Token 与切换工作区，负责签发和校验 JWT。"""
+    """认证的数据层：注册、登录、换发与切换工作区时的用户与成员校验。
+
+    只返回用户与工作区，不碰令牌：签发与校验 JWT 在动作层 auth/actions.py。
+    """
 
     def __init__(self, db: Session):
         self.db = db
@@ -44,8 +54,8 @@ class AuthService:
         username: str,
         password: str,
         full_name: str | None = None,
-    ) -> dict:
-        """用户注册：创建用户和个人工作区，并签发带该工作区的 Token。"""
+    ) -> SignInAccount:
+        """用户注册：创建用户和个人工作区，Token 绑定该工作区。"""
         existing_email = self.repo.get_by_email(email)
         if existing_email:
             raise AgentException.message("邮箱已被注册")
@@ -74,18 +84,10 @@ class AuthService:
             display_name=f"{full_name or username}的个人空间",
             workspace_type="personal",
         )
+        return SignInAccount(user=user, workspace_id=workspace.id)
 
-        tokens = self._generate_tokens_with_workspace(user, workspace.id)
-
-        return {
-            "user": user,
-            "workspace_id": workspace.id,
-            "access_token": tokens["access_token"],
-            "refresh_token": tokens["refresh_token"],
-        }
-
-    def login(self, email: str, password: str) -> dict:
-        """邮箱密码登录，Token 绑定默认工作区（优先个人工作区）。"""
+    def login(self, email: str, password: str) -> SignInAccount:
+        """邮箱密码登录，Token 绑定默认工作区（优先个人工作区）；没有有效工作区时不绑定。"""
         user = self.repo.get_by_email(email)
         # 先验密码再查状态：不知道密码的人只能拿到同一句报错，无法探测邮箱是否注册或已停用。
         if not user or not self._verify_password(password, user.password):
@@ -105,180 +107,37 @@ class AuthService:
         workspace_id = None
         if default_workspace is not None:
             workspace_id = default_workspace.id
+        return SignInAccount(user=user, workspace_id=workspace_id)
 
-        if workspace_id:
-            tokens = self._generate_tokens_with_workspace(user, workspace_id)
-        else:
-            # 用户没有任何有效工作区时，签发不带 workspace_id 的 Token。
-            tokens = self._generate_tokens(user)
+    def require_active_user(self, user_id: int) -> UserRecord:
+        """Token 验签后查用户：不存在、已删除或已停用一律拒绝。"""
+        user = self.repo.get_by_id(user_id)
+        if not user or user.is_deleted or user.suspended:
+            raise AgentException.message("用户不存在或已被禁用")
+        return user
 
-        return {
-            "user": user,
-            "workspace_id": workspace_id,
-            "access_token": tokens["access_token"],
-            "refresh_token": tokens["refresh_token"],
-        }
+    def refresh_account(self, user_id: int, workspace_id: int | None) -> SignInAccount:
+        """Refresh Token 换发前的校验：workspace_id 是 Refresh Token 里的工作区 claim。"""
+        user = self.require_active_user(user_id)
+        if workspace_id is not None:
+            # 签发时的成员关系可能已失效，换发前重新校验。
+            WorkspaceService(self.db).require_active_member(workspace_id, user.id)
+            return SignInAccount(user=user, workspace_id=workspace_id)
+        # 兼容升级前签发的 refresh token：只从实时有效成员关系中选择工作区。
+        workspaces = WorkspaceService(self.db).list_user_workspaces(user.id)
+        selected = _pick_default_workspace(workspaces)
+        return SignInAccount(
+            user=user,
+            workspace_id=selected.id if selected is not None else None,
+        )
 
-    def verify_token(self, token: str) -> UserRecord:
-        """验证 Access Token"""
-        try:
-            payload = jwt.decode(
-                token,
-                settings.jwt_secret_key,
-                algorithms=[settings.jwt_algorithm],
-            )
-
-            if payload.get("type") != "access":
-                raise AgentException.message("无效的 Token 类型")
-
-            user_id = int(payload.get("sub"))
-            user = self.repo.get_by_id(user_id)
-
-            if not user or user.is_deleted or user.suspended:
-                raise AgentException.message("用户不存在或已被禁用")
-
-            return user
-
-        except jwt.ExpiredSignatureError as exc:
-            raise AgentException.message("Token 已过期") from exc
-        except jwt.InvalidTokenError as exc:
-            raise AgentException.message("无效的 Token") from exc
-
-    def refresh_token(self, refresh_token: str) -> dict:
-        """用 Refresh Token 换新的 Access Token，Refresh Token 原样返回、不轮换。"""
-        try:
-            payload = jwt.decode(
-                refresh_token,
-                settings.jwt_secret_key,
-                algorithms=[settings.jwt_algorithm],
-            )
-
-            if payload.get("type") != "refresh":
-                raise AgentException.message("无效的 Token 类型")
-
-            user_id = int(payload.get("sub"))
-            user = self.repo.get_by_id(user_id)
-
-            if not user or user.is_deleted or user.suspended:
-                raise AgentException.message("用户不存在或已被禁用")
-
-            workspace_id = payload.get("workspace_id")
-            if type(workspace_id) is int:
-                # 签发时的成员关系可能已失效，换发前重新校验。
-                WorkspaceService(self.db).require_active_member(workspace_id, user.id)
-                tokens = self._generate_tokens_with_workspace(user, workspace_id)
-            else:
-                # 兼容升级前签发的 refresh token：只从实时有效成员关系中选择工作区。
-                workspaces = WorkspaceService(self.db).list_user_workspaces(user.id)
-                selected = _pick_default_workspace(workspaces)
-                if selected is not None:
-                    tokens = self._generate_tokens_with_workspace(user, selected.id)
-                else:
-                    tokens = self._generate_tokens(user)
-
-            return {
-                "access_token": tokens["access_token"],
-                "refresh_token": refresh_token,
-            }
-
-        except jwt.ExpiredSignatureError as exc:
-            raise AgentException.message("Refresh Token 已过期") from exc
-        except jwt.InvalidTokenError as exc:
-            raise AgentException.message("无效的 Refresh Token") from exc
-
-    def switch_workspace(self, user_id: int, workspace_id: int) -> dict:
-        """切换工作区并生成新的 Token。
+    def switch_workspace(self, user_id: int, workspace_id: int) -> SignInAccount:
+        """切换工作区前的校验。
 
         Token 的 workspace_id 是后续请求的可信作用域来源，签发前必须确认成员身份，
         否则任意登录用户都能凭任意 workspace_id 换到该工作区的访问权。
         成员与工作区状态校验由数据所属的 workspace 域负责。
         """
-        user = self.repo.get_by_id(user_id)
-        if not user or user.is_deleted or user.suspended:
-            raise AgentException.message("用户不存在或已被禁用")
-
+        user = self.require_active_user(user_id)
         WorkspaceService(self.db).require_active_member(workspace_id, user_id)
-
-        tokens = self._generate_tokens_with_workspace(user, workspace_id)
-
-        return {
-            "access_token": tokens["access_token"],
-            "refresh_token": tokens["refresh_token"],
-        }
-
-    # 下面两个方法的 claims 只差 workspace_id，刻意各自写全，便于逐字段核对签发内容。
-    def _generate_tokens(self, user: UserRecord) -> dict:
-        """生成不带工作区的 JWT，仅用于用户没有任何有效工作区的情况。"""
-        # Access Token
-        access_payload = {
-            "sub": str(user.id),
-            "email": user.email,
-            "username": user.username,
-            "type": "access",
-            "exp": datetime.now(UTC) + timedelta(minutes=settings.jwt_access_token_expire_minutes),
-            "iat": datetime.now(UTC),
-        }
-
-        access_token = jwt.encode(
-            access_payload,
-            settings.jwt_secret_key,
-            algorithm=settings.jwt_algorithm,
-        )
-
-        # Refresh Token
-        refresh_payload = {
-            "sub": str(user.id),
-            "type": "refresh",
-            "exp": datetime.now(UTC) + timedelta(days=settings.jwt_refresh_token_expire_days),
-            "iat": datetime.now(UTC),
-        }
-
-        refresh_token = jwt.encode(
-            refresh_payload,
-            settings.jwt_secret_key,
-            algorithm=settings.jwt_algorithm,
-        )
-
-        return {
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-        }
-
-    def _generate_tokens_with_workspace(self, user: UserRecord, workspace_id: int) -> dict:
-        """生成带 workspace_id 的 JWT，后续请求以该 claim 作为当前工作区。"""
-        # Access Token
-        access_payload = {
-            "sub": str(user.id),
-            "email": user.email,
-            "username": user.username,
-            "workspace_id": workspace_id,
-            "type": "access",
-            "exp": datetime.now(UTC) + timedelta(minutes=settings.jwt_access_token_expire_minutes),
-            "iat": datetime.now(UTC),
-        }
-
-        access_token = jwt.encode(
-            access_payload,
-            settings.jwt_secret_key,
-            algorithm=settings.jwt_algorithm,
-        )
-
-        # Refresh Token
-        refresh_payload = {
-            "sub": str(user.id),
-            "workspace_id": workspace_id,
-            "type": "refresh",
-            "exp": datetime.now(UTC) + timedelta(days=settings.jwt_refresh_token_expire_days),
-            "iat": datetime.now(UTC),
-        }
-
-        refresh_token = jwt.encode(
-            refresh_payload,
-            settings.jwt_secret_key,
-            algorithm=settings.jwt_algorithm,
-        )
-
-        return {
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-        }
+        return SignInAccount(user=user, workspace_id=workspace_id)

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.deps import get_current_active_user, get_db
+from auth.actions import issue_tokens, read_refresh_token
 from auth.schemas import (
     AuthResponse,
     LoginRequest,
@@ -27,7 +28,7 @@ async def register(
     db: DatabaseSession,
 ):
     """用户注册"""
-    result = await db.run_sync(
+    account = await db.run_sync(
         lambda sync_db: AuthService(sync_db).register(
             email=payload.email,
             username=payload.username,
@@ -35,12 +36,13 @@ async def register(
             full_name=payload.full_name,
         )
     )
+    tokens = issue_tokens(account.user, account.workspace_id)
 
     return AuthResponse(
-        user=UserInfo.model_validate(result["user"]),
-        workspace_id=result.get("workspace_id"),
-        access_token=result["access_token"],
-        refresh_token=result["refresh_token"],
+        user=UserInfo.model_validate(account.user),
+        workspace_id=account.workspace_id,
+        access_token=tokens.access_token,
+        refresh_token=tokens.refresh_token,
     )
 
 
@@ -50,15 +52,16 @@ async def login(
     db: DatabaseSession,
 ):
     """用户登录"""
-    result = await db.run_sync(
+    account = await db.run_sync(
         lambda sync_db: AuthService(sync_db).login(email=payload.email, password=payload.password)
     )
+    tokens = issue_tokens(account.user, account.workspace_id)
 
     return AuthResponse(
-        user=UserInfo.model_validate(result["user"]),
-        workspace_id=result.get("workspace_id"),
-        access_token=result["access_token"],
-        refresh_token=result["refresh_token"],
+        user=UserInfo.model_validate(account.user),
+        workspace_id=account.workspace_id,
+        access_token=tokens.access_token,
+        refresh_token=tokens.refresh_token,
     )
 
 
@@ -67,14 +70,16 @@ async def refresh_token(
     payload: RefreshTokenRequest,
     db: DatabaseSession,
 ):
-    """刷新 Access Token"""
-    result = await db.run_sync(
-        lambda sync_db: AuthService(sync_db).refresh_token(payload.refresh_token)
+    """刷新 Access Token；Refresh Token 原样返回、不轮换。"""
+    claims = read_refresh_token(payload.refresh_token)
+    account = await db.run_sync(
+        lambda sync_db: AuthService(sync_db).refresh_account(claims.user_id, claims.workspace_id)
     )
+    tokens = issue_tokens(account.user, account.workspace_id)
 
     return TokenResponse(
-        access_token=result["access_token"],
-        refresh_token=result["refresh_token"],
+        access_token=tokens.access_token,
+        refresh_token=payload.refresh_token,
     )
 
 
@@ -85,11 +90,12 @@ async def switch_workspace(
     db: DatabaseSession,
 ):
     """切换工作区并重新生成 Token"""
-    result = await db.run_sync(
+    account = await db.run_sync(
         lambda sync_db: AuthService(sync_db).switch_workspace(current_user.id, payload.workspace_id)
     )
+    tokens = issue_tokens(account.user, account.workspace_id)
 
     return TokenResponse(
-        access_token=result["access_token"],
-        refresh_token=result["refresh_token"],
+        access_token=tokens.access_token,
+        refresh_token=tokens.refresh_token,
     )

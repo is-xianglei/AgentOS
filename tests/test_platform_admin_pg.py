@@ -62,7 +62,7 @@ async def _register(db: AsyncSession, name: str) -> UserRecord:
             password="secret123",
         )
     )
-    return result["user"]
+    return result.user
 
 
 async def test_first_registered_user_becomes_platform_admin(empty_users_db) -> None:

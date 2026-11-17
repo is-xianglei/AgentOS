@@ -1,10 +1,10 @@
 from typing import Annotated
 
-import jwt
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from auth.actions import access_token_workspace_id, read_access_token
 from auth.service import AuthService
 from core.config import settings
 from core.errors import AgentException
@@ -27,9 +27,9 @@ async def get_current_user(
     """校验 Bearer Access Token 并返回用户；认证失败统一改写为 401，文案沿用原错误。"""
     if credentials is None:
         raise AgentException.message("缺少认证凭据", status_code=401)
-    token = credentials.credentials
     try:
-        return await db.run_sync(lambda sync_db: AuthService(sync_db).verify_token(token))
+        user_id = read_access_token(credentials.credentials)
+        return await db.run_sync(lambda sync_db: AuthService(sync_db).require_active_user(user_id))
     except AgentException as exc:
         raise AgentException.message(
             exc.message,
@@ -43,7 +43,7 @@ async def get_current_active_user(
 ) -> UserRecord:
     """要求用户未删除、未停用。
 
-    verify_token 已拒绝这两种用户（报 401）；这里作为纵深防御保留，报 403。
+    get_current_user 已拒绝这两种用户（报 401）；这里作为纵深防御保留，报 403。
     """
     if current_user.is_deleted:
         raise AgentException.message("用户账号已被删除", status_code=403)
@@ -60,21 +60,8 @@ async def get_current_workspace_id(
     """解析当前工作区，并实时校验用户仍是有效成员。"""
     if credentials is None:
         raise AgentException.message("缺少认证凭据", status_code=401)
-    # 签名与用户状态已由 get_current_user 校验；verify_token 不返回 claims，这里再解码一次取工作区。
-    token = credentials.credentials
-    try:
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret_key,
-            algorithms=[settings.jwt_algorithm],
-        )
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
-        raise AgentException.message("Token 无效或已过期", status_code=401) from exc
-
-    # 用 type() 而非 isinstance，避免 JSON 里的 true/false 被当作工作区 ID 1/0。
-    workspace_id = payload.get("workspace_id")
-    if type(workspace_id) is not int:
-        raise AgentException.message("Token 中缺少有效的工作区", status_code=401)
+    # 签名与用户状态已由 get_current_user 校验，这里再解码一次取工作区。
+    workspace_id = access_token_workspace_id(credentials.credentials)
 
     # 已认证但不再是该工作区的有效成员，按无权访问返回 403。
     try:

@@ -13,7 +13,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
     "R1": {
         "agent.repository": 1,
         "agent.service": 1,
-        "auth.service": 1,
         "interaction.repository": 1,
         "interaction.service": 1,
         "market.presets": 2,
