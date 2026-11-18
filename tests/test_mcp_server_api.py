@@ -33,7 +33,6 @@ from harness.domain.mcp import (
 from harness.domain.mcp_config import McpServerView, McpToolDiff, list_server_tools
 from mcp_server.actions import McpServerRequestRegistry
 from mcp_server.service import McpServerService
-from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -384,11 +383,11 @@ async def test_close_mcp_runtime_only_closes_created_runtime(monkeypatch) -> Non
         bootstrap.mcp_runtime.cache_clear()
 
 
-# ---------- permission/api 对 mcp__ 名字的校验 ----------
+# ---------- 权限规则对 mcp__ 名字的校验（permission 域的写脚本里） ----------
 
 
-async def test_permission_rule_tool_name_routes_mcp_names_to_mcp_service(monkeypatch) -> None:
-    from permission import api as permission_api
+def test_permission_rule_tool_name_routes_mcp_names_to_mcp_service(monkeypatch) -> None:
+    from permission import service as permission_service
 
     asked: list[tuple[int, str]] = []
 
@@ -397,14 +396,14 @@ async def test_permission_rule_tool_name_routes_mcp_names_to_mcp_service(monkeyp
         return tool_name == "mcp__github__create_issue"
 
     monkeypatch.setattr(McpServerService, "is_known_shared_tool", known)
-    db: Any = RunSyncSession()
+    db: Any = object()
 
-    await permission_api._validate_tool_name(db, "mcp__github__create_issue", WORKSPACE_ID)
-    await permission_api._validate_tool_name(db, "Bash", WORKSPACE_ID)
+    permission_service.validate_tool_name(db, "mcp__github__create_issue", WORKSPACE_ID)
+    permission_service.validate_tool_name(db, "Bash", WORKSPACE_ID)
     with pytest.raises(AgentException) as unknown_mcp:
-        await permission_api._validate_tool_name(db, "mcp__secret__x", WORKSPACE_ID)
+        permission_service.validate_tool_name(db, "mcp__secret__x", WORKSPACE_ID)
     with pytest.raises(AgentException) as unknown_builtin:
-        await permission_api._validate_tool_name(db, "NoSuchTool", WORKSPACE_ID)
+        permission_service.validate_tool_name(db, "NoSuchTool", WORKSPACE_ID)
 
     # 内置工具不查 MCP；未知的 MCP 名字与未注册的内置工具报同一句话，不泄露私有 server 的存在。
     assert asked == [(WORKSPACE_ID, "mcp__github__create_issue"), (WORKSPACE_ID, "mcp__secret__x")]

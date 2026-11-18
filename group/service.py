@@ -1,3 +1,5 @@
+"""群组域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -6,6 +8,7 @@ from sqlalchemy.orm import Session
 from core.errors import AgentException
 from group.models import GroupMemberRecord, GroupRecord
 from group.repository import GroupMemberRepository, GroupRepository
+from group.schemas import GroupJoinResponse, GroupMemberResponse, GroupResponse
 from user.service import UserService
 from workspace.models import WorkspaceMemberRecord
 from workspace.service import WorkspaceService
@@ -482,3 +485,157 @@ class GroupService:
         group_member = self.member_repo.get(group.id, actor_user_id)
         if group_member is None or group_member.joined_at is None or group_member.role != "owner":
             raise AgentException.message("只有群组或工作区 owner 可以执行该操作", status_code=403)
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+type MemberRole = Literal["admin", "member"]
+
+
+def _member_response(
+    member: GroupMemberRecord, user_info: dict[str, object]
+) -> GroupMemberResponse:
+    """把成员记录和用户摘要拼成响应；GroupMemberResponse 未开启 from_attributes。"""
+    return GroupMemberResponse(
+        id=member.id,
+        group_id=member.group_id,
+        user_id=member.user_id,
+        username=str(user_info["username"]),
+        email=str(user_info["email"]),
+        full_name=user_info["full_name"],
+        avatar_url=user_info["avatar_url"],
+        role=member.role,
+        status=member.status,
+        invited_by=member.invited_by,
+        joined_at=member.joined_at,
+        created_at=member.created_at,
+    )
+
+
+def create_group(
+    db: Session, workspace_id: int, actor_user_id: int, values: dict[str, Any]
+) -> GroupResponse:
+    group = GroupService(db).create_group(workspace_id, actor_user_id, **values)
+    return GroupResponse.model_validate(group)
+
+
+def list_groups(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    group_type: str | None,
+    search: str | None,
+) -> list[GroupResponse]:
+    groups = GroupService(db).list_groups(
+        workspace_id, actor_user_id, group_type=group_type, search=search
+    )
+    return [GroupResponse.model_validate(item) for item in groups]
+
+
+def read_group(db: Session, workspace_id: int, group_id: int, actor_user_id: int) -> GroupResponse:
+    return GroupResponse.model_validate(
+        GroupService(db).get_group(workspace_id, group_id, actor_user_id)
+    )
+
+
+def update_group(
+    db: Session,
+    workspace_id: int,
+    group_id: int,
+    actor_user_id: int,
+    changes: dict[str, Any],
+) -> GroupResponse:
+    """部分更新群组；changes 只含客户端显式提交的字段。"""
+    group = GroupService(db).update_group(workspace_id, group_id, actor_user_id, changes)
+    return GroupResponse.model_validate(group)
+
+
+def delete_group(db: Session, workspace_id: int, group_id: int, actor_user_id: int) -> None:
+    GroupService(db).delete_group(workspace_id, group_id, actor_user_id)
+
+
+def list_group_members(
+    db: Session,
+    workspace_id: int,
+    group_id: int,
+    actor_user_id: int,
+    include_pending: bool,
+) -> list[GroupMemberResponse]:
+    members = GroupService(db).list_members(
+        workspace_id, group_id, actor_user_id, include_pending=include_pending
+    )
+    return [_member_response(member, info) for member, info in members]
+
+
+def invite_member(
+    db: Session,
+    workspace_id: int,
+    group_id: int,
+    actor_user_id: int,
+    target_user_id: int,
+    role: MemberRole,
+) -> GroupJoinResponse:
+    member = GroupService(db).invite_member(
+        workspace_id, group_id, actor_user_id, target_user_id, role
+    )
+    return GroupJoinResponse.model_validate(member)
+
+
+def join_group(
+    db: Session, workspace_id: int, group_id: int, actor_user_id: int
+) -> GroupJoinResponse:
+    """加入公开群组，或对需要审批的群组提交申请。"""
+    member = GroupService(db).join_group(workspace_id, group_id, actor_user_id)
+    return GroupJoinResponse.model_validate(member)
+
+
+def approve_member(
+    db: Session, workspace_id: int, group_id: int, user_id: int, actor_user_id: int
+) -> GroupJoinResponse:
+    member = GroupService(db).approve_member(workspace_id, group_id, user_id, actor_user_id)
+    return GroupJoinResponse.model_validate(member)
+
+
+def reject_member(
+    db: Session, workspace_id: int, group_id: int, user_id: int, actor_user_id: int
+) -> None:
+    GroupService(db).reject_member(workspace_id, group_id, user_id, actor_user_id)
+
+
+def remove_member(
+    db: Session, workspace_id: int, group_id: int, user_id: int, actor_user_id: int
+) -> None:
+    """移除成员；user_id 与 actor_user_id 相同即退出群组。"""
+    GroupService(db).remove_member(workspace_id, group_id, user_id, actor_user_id)
+
+
+def update_member_role(
+    db: Session,
+    workspace_id: int,
+    group_id: int,
+    user_id: int,
+    role: MemberRole,
+    actor_user_id: int,
+) -> GroupJoinResponse:
+    member = GroupService(db).update_member_role(
+        workspace_id, group_id, user_id, role, actor_user_id
+    )
+    return GroupJoinResponse.model_validate(member)
+
+
+def transfer_owner(
+    db: Session,
+    workspace_id: int,
+    group_id: int,
+    new_owner_user_id: int,
+    actor_user_id: int,
+) -> GroupResponse:
+    group = GroupService(db).transfer_owner(
+        workspace_id, group_id, new_owner_user_id, actor_user_id
+    )
+    return GroupResponse.model_validate(group)
+
+
+def list_my_groups(db: Session, workspace_id: int, user_id: int) -> list[GroupResponse]:
+    groups = GroupService(db).list_user_groups(workspace_id, user_id)
+    return [GroupResponse.model_validate(item) for item in groups]

@@ -1,6 +1,8 @@
+"""Workflow 域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import TypedDict, cast
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -10,6 +12,14 @@ from agent.service import AgentDefinitionService
 from core.errors import AgentException
 from workflow.models import WorkflowMode, WorkflowRecord, WorkflowTurnRecord
 from workflow.repository import WorkflowRepository
+from workflow.schemas import (
+    WorkflowAgentItem,
+    WorkflowAgentResponse,
+    WorkflowCreateRequest,
+    WorkflowListResponse,
+    WorkflowResponse,
+    WorkflowUpdateRequest,
+)
 from workspace.service import WorkspaceService
 
 
@@ -388,3 +398,105 @@ class WorkflowService:
         )
         if existing is not None:
             raise AgentException.message("Workflow名称已存在", status_code=409)
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def _member_inputs(items: list[WorkflowAgentItem]) -> list[WorkflowMemberInput]:
+    """把请求 Schema 中的成员转换为 Service 的输入值对象。"""
+    return [
+        WorkflowMemberInput(agent_id=item.agent_id, sort_order=item.sort_order) for item in items
+    ]
+
+
+def workflow_response(record: WorkflowRecord) -> WorkflowResponse:
+    """组装响应，成员按 (sort_order, agent_id) 升序并带上 Agent 名称；在脚本内读关系。"""
+    response = WorkflowResponse.model_validate(record)
+    members = sorted(record.agents, key=lambda item: (item.sort_order, item.agent_id))
+    agents: list[WorkflowAgentResponse] = []
+    for item in members:
+        # 成员 Agent 没有加载出来时（如已被软删除）名称留空。
+        agent_name = None
+        if item.agent is not None:
+            agent_name = item.agent.name
+        agents.append(
+            WorkflowAgentResponse(
+                agent_id=item.agent_id,
+                agent_name=agent_name,
+                sort_order=item.sort_order,
+            )
+        )
+    return response.model_copy(update={"agents": agents})
+
+
+def create_workflow(
+    db: Session, workspace_id: int, actor_user_id: int, payload: WorkflowCreateRequest
+) -> WorkflowResponse:
+    record = WorkflowService(db).create_workflow(
+        workspace_id=workspace_id,
+        actor_user_id=actor_user_id,
+        name=payload.name,
+        description=payload.description,
+        mode=payload.mode,
+        is_enabled=payload.is_enabled,
+        members=_member_inputs(payload.agents),
+    )
+    return workflow_response(record)
+
+
+def list_workflows(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    keyword: str | None,
+    is_enabled: bool | None,
+    limit: int,
+    offset: int,
+) -> WorkflowListResponse:
+    page = WorkflowService(db).list_workflows(
+        workspace_id,
+        actor_user_id,
+        keyword=keyword,
+        is_enabled=is_enabled,
+        limit=limit,
+        offset=offset,
+    )
+    return WorkflowListResponse(
+        items=[workflow_response(record) for record in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+def read_workflow(
+    db: Session, workspace_id: int, workflow_id: int, actor_user_id: int
+) -> WorkflowResponse:
+    record = WorkflowService(db).get_workflow(workspace_id, workflow_id, actor_user_id)
+    return workflow_response(record)
+
+
+def update_workflow(
+    db: Session,
+    workspace_id: int,
+    workflow_id: int,
+    actor_user_id: int,
+    payload: WorkflowUpdateRequest,
+) -> WorkflowResponse:
+    """普通字段只改客户端显式提交的；成员单独传，未提交 agents 时不调整成员。"""
+    updates = cast(
+        WorkflowUpdateFields,
+        payload.model_dump(exclude_unset=True, exclude={"agents"}),
+    )
+    members = None
+    if payload.agents is not None:
+        members = _member_inputs(payload.agents)
+    record = WorkflowService(db).update_workflow(
+        workspace_id, workflow_id, actor_user_id, updates, members=members
+    )
+    return workflow_response(record)
+
+
+def delete_workflow(db: Session, workspace_id: int, workflow_id: int, actor_user_id: int) -> None:
+    WorkflowService(db).delete_workflow(workspace_id, workflow_id, actor_user_id)

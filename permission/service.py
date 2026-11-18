@@ -1,11 +1,16 @@
+"""权限规则的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
+from harness.app.tool_set import platform_tools
+from harness.domain.mcp import MCP_PREFIX
 from harness.domain.tool import ToolPolicy
 from permission.models import PermissionRuleRecord
 from permission.repository import PermissionRepository
+from permission.schemas import PermissionRuleCreateRequest, PermissionRuleResponse
 
 Scope = Literal["global", "session"]
 
@@ -218,3 +223,131 @@ def evaluate_permission(
         workspace_id=workspace_id,
         policy=policy,
     )
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# 鉴权跨 workspace、session、mcp_server 三个域，按发起域放在这里；各域的 Service 局部导入，免得与它们成环。
+
+
+def validate_tool_name(db: Session, tool_name: str, workspace_id: int) -> None:
+    """权限规则只能引用已声明能力策略的运行时工具。
+
+    mcp__ 开头的名字不是进程级工具，改查本工作区共享 MCP server 的工具快照（快照为空的 OAuth server
+    按 server 前缀匹配）；私有 server 不参与，查不到时与未注册的工具报同一句话，不泄露它们的存在。
+    """
+    from mcp_server.service import McpServerService
+
+    if tool_name.startswith(MCP_PREFIX):
+        known = McpServerService(db).is_known_shared_tool(workspace_id, tool_name)
+    else:
+        known = platform_tools().policy_for(tool_name).category != "unknown"
+    if not known:
+        raise AgentException.message(
+            "工具未注册，不能配置权限规则",
+            {"tool_name": tool_name},
+            status_code=400,
+        )
+
+
+def _require_global_admin(db: Session, user_id: int, workspace_id: int) -> None:
+    """全局规则会影响所有会话，只允许当前工作区管理员维护。"""
+    from workspace.service import WorkspaceService
+
+    WorkspaceService(db).require_workspace_role(workspace_id, user_id, {"owner", "admin"})
+
+
+def _require_session_owner(db: Session, session_id: int, user_id: int, workspace_id: int) -> None:
+    """会话级规则只允许会话创建者维护，避免共享读取者修改审批策略。"""
+    from session.service import SessionService
+
+    SessionService(db).require_write_access(session_id, user_id, workspace_id)
+
+
+def _authorize_scope(
+    db: Session,
+    *,
+    scope: str,
+    session_id: int | None,
+    user_id: int,
+    workspace_id: int,
+) -> int | None:
+    """按作用域校验参数与操作者权限，返回规则应绑定的 session_id（global 为 None）。"""
+    if scope == "global":
+        if session_id is not None:
+            raise AgentException.message("scope=global 时不能提供 session_id")
+        _require_global_admin(db, user_id, workspace_id)
+        return None
+    if scope == "session":
+        if session_id is None:
+            raise AgentException.message("scope=session 时必须提供 session_id")
+        _require_session_owner(db, session_id, user_id, workspace_id)
+        return session_id
+    raise AgentException.message("权限规则作用域无效")
+
+
+def list_rules(
+    db: Session,
+    scope: str | None,
+    session_id: int | None,
+    user_id: int,
+    workspace_id: int,
+) -> list[PermissionRuleResponse]:
+    """不允许用未指定会话的查询列出全部 session 规则，避免跨会话泄漏。"""
+    if scope is None:
+        _require_global_admin(db, user_id, workspace_id)
+        if session_id is not None:
+            raise AgentException.message("未指定 scope 时不能提供 session_id")
+    else:
+        _authorize_scope(
+            db, scope=scope, session_id=session_id, user_id=user_id, workspace_id=workspace_id
+        )
+    rules = PermissionService(db).list_rules(
+        scope=scope, session_id=session_id, workspace_id=workspace_id
+    )
+    return [PermissionRuleResponse.model_validate(rule) for rule in rules]
+
+
+def upsert_rule(
+    db: Session,
+    payload: PermissionRuleCreateRequest,
+    user_id: int,
+    workspace_id: int,
+) -> PermissionRuleResponse:
+    """先校验工具名，再按作用域鉴权，最后新增或更新规则。"""
+    validate_tool_name(db, payload.tool_name, workspace_id)
+    _authorize_scope(
+        db,
+        scope=payload.scope,
+        session_id=payload.session_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
+    )
+    rule = PermissionService(db).upsert_rule(
+        scope=payload.scope,
+        session_id=payload.session_id,
+        tool_name=payload.tool_name,
+        behavior=payload.behavior,
+        matcher=payload.matcher,
+        workspace_id=workspace_id,
+    )
+    return PermissionRuleResponse.model_validate(rule)
+
+
+def delete_rule(db: Session, rule_id: int, user_id: int, workspace_id: int) -> int:
+    """其他工作区的规则按不存在处理（404），不暴露规则是否存在；同工作区内 global 规则要求管理员，
+    session 规则要求会话创建者。"""
+    service = PermissionService(db)
+    rule = service.get_required(rule_id)
+    if rule.scope == "global":
+        if rule.workspace_id != workspace_id:
+            raise AgentException.message("权限规则不存在", status_code=404)
+        _require_global_admin(db, user_id, workspace_id)
+    elif rule.scope == "session":
+        if rule.session_id is None:
+            raise AgentException.message("会话级权限规则缺少会话ID")
+        if rule.workspace_id != workspace_id:
+            raise AgentException.message("权限规则不存在", status_code=404)
+        _require_session_owner(db, rule.session_id, user_id, workspace_id)
+    else:
+        raise AgentException.message("权限规则作用域无效")
+    return service.delete_rule(rule_id)

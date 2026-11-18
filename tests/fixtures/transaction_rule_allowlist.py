@@ -21,10 +21,7 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
     "R5": {},
     # 只有网关可以导入 sqlalchemy.ext.asyncio 与 database.engine
     "R6": {
-        "agent.api": 1,
         "api.deps": 2,
-        "department.api": 1,
-        "group.api": 1,
         "harness.adapters.models.resolver": 1,
         "harness.bootstrap": 1,
         "main": 1,
@@ -35,7 +32,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "memory.jobs.actions": 2,
         "model_service.actions": 1,
         "model_service.api": 1,
-        "permission.api": 1,
         "runtime.agent": 1,
         "runtime.execution": 2,
         "runtime.subagent": 1,
@@ -45,9 +41,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "session.actions": 1,
         "skill.actions": 1,
         "skill.api": 1,
-        "team_definition.api": 1,
-        "tools.api": 1,
-        "workflow.api": 1,
     },
     # 数据层没有 async def、await、async for、async with
     "R7": {},
@@ -56,9 +49,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
 }
 
 RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
-    "agent.api": 8,
-    "department.api": 10,
-    "group.api": 15,
     "harness.adapters.models.resolver": 1,
     # 1 处是建表开关的 create_all（第 2 步之前就有），其余是批次 A 的过渡写法。
     "main": 2,
@@ -70,7 +60,6 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "memory.jobs.actions": 9,
     "model_service.actions": 6,
     "model_service.api": 8,
-    "permission.api": 7,
     "runtime.agent": 1,
     "runtime.execution": 1,
     "runtime.team": 1,
@@ -78,7 +67,4 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "session.actions": 16,
     "skill.actions": 11,
     "skill.api": 3,
-    "team_definition.api": 5,
-    "tools.api": 2,
-    "workflow.api": 5,
 }

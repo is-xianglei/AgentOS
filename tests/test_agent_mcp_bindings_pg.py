@@ -30,6 +30,7 @@ from core.errors import AgentException
 from harness.domain.mcp import model_tool_names
 from mcp_server.models import McpServerRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.request_uow import SessionGateway, override_uow
 from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
@@ -332,18 +333,15 @@ async def test_binding_unusable_server_is_rejected(
 
 
 async def _client(pg, user_id: int, workspace_id: int) -> httpx.AsyncClient:
-    """经真实路由、真实 Service 与本用例的外层事务发请求；只替换会话与当前用户、工作区。"""
-    from api.deps import get_current_active_user, get_current_workspace_id, get_db
+    """经真实路由、真实 Service 与本用例的外层事务发请求；只替换网关（脚本在外层事务里执行）与当前用户、工作区。"""
+    from api.deps import get_current_active_user, get_current_workspace_id
     from main import create_app
 
     user = await pg.db.get(UserRecord, user_id)
 
-    async def database() -> AsyncIterator[AsyncSession]:
-        yield pg.db
-
     app = create_app()
+    override_uow(app, SessionGateway(pg.db))
     app.dependency_overrides.update({
-        get_db: database,
         get_current_active_user: lambda: user,
         get_current_workspace_id: lambda: workspace_id,
     })

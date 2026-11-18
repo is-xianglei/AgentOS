@@ -1,15 +1,9 @@
-from typing import Annotated, cast
-
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.deps import get_current_active_user, get_current_workspace_id, get_db
+from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep, get_current_active_user
 from core.responses import ApiResponse, ok
-from user.models import UserRecord
-from workflow.models import WorkflowRecord
+from workflow import service as workflow_scripts
 from workflow.schemas import (
-    WorkflowAgentItem,
-    WorkflowAgentResponse,
     WorkflowCreateRequest,
     WorkflowDeleteResult,
     WorkflowListResponse,
@@ -17,39 +11,9 @@ from workflow.schemas import (
     WorkflowResponse,
     WorkflowUpdateRequest,
 )
-from workflow.service import WorkflowMemberInput, WorkflowService, WorkflowUpdateFields
+from workflow.service import WorkflowService
 
 router = APIRouter()
-DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
-CurrentUser = Annotated[UserRecord, Depends(get_current_active_user)]
-CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
-
-
-def _member_inputs(items: list[WorkflowAgentItem]) -> list[WorkflowMemberInput]:
-    """把请求 Schema 中的成员转换为 Service 的输入值对象。"""
-    return [
-        WorkflowMemberInput(agent_id=item.agent_id, sort_order=item.sort_order) for item in items
-    ]
-
-
-def _workflow_response(record: WorkflowRecord) -> WorkflowResponse:
-    """组装响应，成员按 (sort_order, agent_id) 升序并带上 Agent 名称。"""
-    response = WorkflowResponse.model_validate(record)
-    members = sorted(record.agents, key=lambda item: (item.sort_order, item.agent_id))
-    agents: list[WorkflowAgentResponse] = []
-    for item in members:
-        # 成员 Agent 没有加载出来时（如已被软删除）名称留空。
-        agent_name = None
-        if item.agent is not None:
-            agent_name = item.agent.name
-        agents.append(
-            WorkflowAgentResponse(
-                agent_id=item.agent_id,
-                agent_name=agent_name,
-                sort_order=item.sort_order,
-            )
-        )
-    return response.model_copy(update={"agents": agents})
 
 
 @router.post(
@@ -60,22 +24,14 @@ def _workflow_response(record: WorkflowRecord) -> WorkflowResponse:
 async def create_workflow(
     payload: WorkflowCreateRequest,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await db.run_sync(
-        lambda sync_db: WorkflowService(sync_db).create_workflow(
-            workspace_id=workspace_id,
-            actor_user_id=current_user.id,
-            name=payload.name,
-            description=payload.description,
-            mode=payload.mode,
-            is_enabled=payload.is_enabled,
-            members=_member_inputs(payload.agents),
-        )
+    workflow = await uow.write(
+        workflow_scripts.create_workflow, workspace_id, current_user.id, payload
     )
-    return ok(_workflow_response(record), request)
+    return ok(workflow, request)
 
 
 @router.get(
@@ -85,7 +41,7 @@ async def create_workflow(
 )
 async def list_workflows(
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     keyword: str | None = Query(default=None, max_length=128),
@@ -93,25 +49,16 @@ async def list_workflows(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    page = await db.run_sync(
-        lambda sync_db: WorkflowService(sync_db).list_workflows(
-            workspace_id,
-            current_user.id,
-            keyword=keyword,
-            is_enabled=is_enabled,
-            limit=limit,
-            offset=offset,
-        )
+    page = await uow.read(
+        workflow_scripts.list_workflows,
+        workspace_id,
+        current_user.id,
+        keyword,
+        is_enabled,
+        limit,
+        offset,
     )
-    return ok(
-        WorkflowListResponse(
-            items=[_workflow_response(record) for record in page.items],
-            total=page.total,
-            limit=page.limit,
-            offset=page.offset,
-        ),
-        request,
-    )
+    return ok(page, request)
 
 
 # 静态路由必须先于 /{workflow_id} 声明，否则 "modes" 会被当成路径参数解析。
@@ -137,18 +84,14 @@ async def list_workflow_modes(request: Request):
 async def get_workflow(
     workflow_id: int,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await db.run_sync(
-        lambda sync_db: WorkflowService(sync_db).get_workflow(
-            workspace_id,
-            workflow_id,
-            current_user.id,
-        )
+    workflow = await uow.read(
+        workflow_scripts.read_workflow, workspace_id, workflow_id, current_user.id
     )
-    return ok(_workflow_response(record), request)
+    return ok(workflow, request)
 
 
 @router.patch(
@@ -160,28 +103,14 @@ async def update_workflow(
     workflow_id: int,
     payload: WorkflowUpdateRequest,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    # 普通字段只传客户端显式提交的；成员单独传，未提交 agents 时不调整成员。
-    updates = cast(
-        WorkflowUpdateFields,
-        payload.model_dump(exclude_unset=True, exclude={"agents"}),
+    workflow = await uow.write(
+        workflow_scripts.update_workflow, workspace_id, workflow_id, current_user.id, payload
     )
-    members = None
-    if payload.agents is not None:
-        members = _member_inputs(payload.agents)
-    record = await db.run_sync(
-        lambda sync_db: WorkflowService(sync_db).update_workflow(
-            workspace_id,
-            workflow_id,
-            current_user.id,
-            updates,
-            members=members,
-        )
-    )
-    return ok(_workflow_response(record), request)
+    return ok(workflow, request)
 
 
 @router.delete(
@@ -192,15 +121,9 @@ async def update_workflow(
 async def delete_workflow(
     workflow_id: int,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    await db.run_sync(
-        lambda sync_db: WorkflowService(sync_db).delete_workflow(
-            workspace_id,
-            workflow_id,
-            current_user.id,
-        )
-    )
+    await uow.write(workflow_scripts.delete_workflow, workspace_id, workflow_id, current_user.id)
     return ok(WorkflowDeleteResult(deleted=True), request)

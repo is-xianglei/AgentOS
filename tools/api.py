@@ -1,18 +1,13 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Query, Request
 
-from api.deps import get_current_active_user, get_current_workspace_id, get_db
+from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
 from core.responses import ApiResponse, ok
-from tools.schemas import ToolDetailResponse, ToolListResponse, ToolResponse
-from tools.service import ToolCatalogService
-from user.models import UserRecord
+from tools import service as tool_scripts
+from tools.schemas import ToolDetailResponse, ToolListResponse
 
 router = APIRouter()
-DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
-CurrentUser = Annotated[UserRecord, Depends(get_current_active_user)]
-CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
 PageLimit = Annotated[int, Query(ge=1, le=100)]
 PageOffset = Annotated[int, Query(ge=0)]
 
@@ -20,7 +15,7 @@ PageOffset = Annotated[int, Query(ge=0)]
 @router.get("", summary="查询内置工具目录", response_model=ApiResponse[ToolListResponse])
 async def list_tools(
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     keyword: str | None = Query(default=None, max_length=120),
@@ -28,21 +23,8 @@ async def list_tools(
     limit: PageLimit = 50,
     offset: PageOffset = 0,
 ):
-    page = await db.run_sync(
-        lambda sync_db: ToolCatalogService(sync_db).list_tools(
-            keyword=keyword,
-            is_enabled=is_enabled,
-            limit=limit,
-            offset=offset,
-        )
-    )
-    data = ToolListResponse(
-        items=[ToolResponse.model_validate(record) for record in page.items],
-        total=page.total,
-        limit=page.limit,
-        offset=page.offset,
-    )
-    return ok(data, request)
+    page = await uow.read(tool_scripts.list_catalog, keyword, is_enabled, limit, offset)
+    return ok(page, request)
 
 
 @router.get(
@@ -53,9 +35,9 @@ async def list_tools(
 async def get_tool(
     tool_id: int,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await db.run_sync(lambda sync_db: ToolCatalogService(sync_db).get_required(tool_id))
-    return ok(ToolDetailResponse.model_validate(record), request)
+    tool = await uow.read(tool_scripts.read_catalog_tool, tool_id)
+    return ok(tool, request)

@@ -7,8 +7,9 @@ import pytest
 from fastapi import Request
 
 from harness.adapters.tools.builtin_provider import builtin_tool_set
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.request_uow import ScriptGateway
 from tools import api
+from tools import service as tool_service
 from tools.schemas import ToolDetailResponse, ToolResponse
 
 pytestmark = pytest.mark.anyio
@@ -58,10 +59,12 @@ async def test_list_endpoint_serializes_binding_metadata(monkeypatch: pytest.Mon
     def list_tools(**_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(items=[_record()], total=1, limit=50, offset=0)
 
-    monkeypatch.setattr(api, "ToolCatalogService", lambda _db: SimpleNamespace(list_tools=list_tools))
+    monkeypatch.setattr(
+        tool_service, "ToolCatalogService", lambda _db: SimpleNamespace(list_tools=list_tools)
+    )
     response = await api.list_tools(
         request=Request({"type": "http", "headers": []}),
-        db=RunSyncSession(),
+        uow=ScriptGateway(),
         current_user=None,
         workspace_id=1,
         keyword=None,
@@ -80,12 +83,12 @@ async def test_detail_endpoint_serializes_binding_metadata(monkeypatch: pytest.M
         return _record("AskUserQuestion")
 
     monkeypatch.setattr(
-        api, "ToolCatalogService", lambda _db: SimpleNamespace(get_required=get_required)
+        tool_service, "ToolCatalogService", lambda _db: SimpleNamespace(get_required=get_required)
     )
     response = await api.get_tool(
         tool_id=1,
         request=Request({"type": "http", "headers": []}),
-        db=RunSyncSession(),
+        uow=ScriptGateway(),
         current_user=None,
         workspace_id=1,
     )

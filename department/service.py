@@ -1,3 +1,5 @@
+"""部门域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 from dataclasses import dataclass
 from typing import TypedDict
 
@@ -6,6 +8,13 @@ from sqlalchemy.orm import Session
 from core.errors import AgentException
 from department.models import DepartmentRecord
 from department.repository import DepartmentRepository
+from department.schemas import (
+    DepartmentAssignmentResponse,
+    DepartmentCreateRequest,
+    DepartmentMemberResponse,
+    DepartmentResponse,
+    DepartmentTreeResponse,
+)
 from workspace.models import WorkspaceMemberRecord
 from workspace.service import WorkspaceService
 
@@ -385,3 +394,145 @@ class DepartmentService:
         if len(visited) != len(departments):
             raise AgentException.message("部门层级存在循环，无法生成部门树")
         return tuple(root_nodes)
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def _tree_response(node: DepartmentTreeNode) -> DepartmentTreeResponse:
+    """递归把部门树节点转换为响应 Schema。"""
+    department = DepartmentResponse.model_validate(node.department)
+    children = [_tree_response(child) for child in node.children]
+    return DepartmentTreeResponse(**department.model_dump(), children=children)
+
+
+def create_department(
+    db: Session, workspace_id: int, actor_user_id: int, payload: DepartmentCreateRequest
+) -> DepartmentResponse:
+    department = DepartmentService(db).create_department(
+        workspace_id=workspace_id,
+        actor_user_id=actor_user_id,
+        name=payload.name,
+        parent_id=payload.parent_id,
+        code=payload.code,
+        description=payload.description,
+        manager_id=payload.manager_id,
+        sort_order=payload.sort_order,
+        is_active=payload.is_active,
+    )
+    return DepartmentResponse.model_validate(department)
+
+
+def list_departments(
+    db: Session, workspace_id: int, actor_user_id: int
+) -> list[DepartmentResponse]:
+    departments = DepartmentService(db).list_departments(workspace_id, actor_user_id)
+    return [DepartmentResponse.model_validate(item) for item in departments]
+
+
+def read_department_tree(
+    db: Session, workspace_id: int, actor_user_id: int
+) -> list[DepartmentTreeResponse]:
+    tree = DepartmentService(db).get_department_tree(workspace_id, actor_user_id)
+    return [_tree_response(node) for node in tree]
+
+
+def read_department(
+    db: Session, workspace_id: int, department_id: int, actor_user_id: int
+) -> DepartmentResponse:
+    department = DepartmentService(db).get_department(workspace_id, department_id, actor_user_id)
+    return DepartmentResponse.model_validate(department)
+
+
+def update_department(
+    db: Session,
+    workspace_id: int,
+    department_id: int,
+    actor_user_id: int,
+    updates: DepartmentUpdateFields,
+) -> DepartmentResponse:
+    """部分更新部门；updates 只含客户端显式提交的字段，显式提交 null 的可空字段会被清空。"""
+    department = DepartmentService(db).update_department(
+        workspace_id, department_id, actor_user_id, updates
+    )
+    return DepartmentResponse.model_validate(department)
+
+
+def delete_department(
+    db: Session, workspace_id: int, department_id: int, actor_user_id: int
+) -> None:
+    DepartmentService(db).delete_department(workspace_id, department_id, actor_user_id)
+
+
+def list_ancestors(
+    db: Session, workspace_id: int, department_id: int, actor_user_id: int
+) -> list[DepartmentResponse]:
+    departments = DepartmentService(db).list_ancestors(workspace_id, department_id, actor_user_id)
+    return [DepartmentResponse.model_validate(item) for item in departments]
+
+
+def list_descendants(
+    db: Session, workspace_id: int, department_id: int, actor_user_id: int
+) -> list[DepartmentResponse]:
+    departments = DepartmentService(db).list_descendants(
+        workspace_id, department_id, actor_user_id
+    )
+    return [DepartmentResponse.model_validate(item) for item in departments]
+
+
+def list_department_members(
+    db: Session,
+    workspace_id: int,
+    department_id: int,
+    actor_user_id: int,
+    include_descendants: bool,
+) -> list[DepartmentMemberResponse]:
+    members = DepartmentService(db).list_members(
+        workspace_id,
+        department_id,
+        actor_user_id,
+        include_descendants=include_descendants,
+    )
+    response: list[DepartmentMemberResponse] = []
+    for member, user in members:
+        # 用户信息来自跨域返回的 dict[str, object]，可空字段只接受字符串。
+        full_name = user["full_name"]
+        if not isinstance(full_name, str):
+            full_name = None
+        avatar_url = user["avatar_url"]
+        if not isinstance(avatar_url, str):
+            avatar_url = None
+        response.append(
+            DepartmentMemberResponse(
+                id=member.id,
+                workspace_id=member.workspace_id,
+                user_id=member.user_id,
+                username=str(user["username"]),
+                email=str(user["email"]),
+                full_name=full_name,
+                avatar_url=avatar_url,
+                role=member.role,
+                department_id=member.department_id,
+                job_title=member.job_title,
+                joined_at=member.joined_at,
+            )
+        )
+    return response
+
+
+def set_member_department(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    actor_user_id: int,
+    department_id: int | None,
+    job_title: str | None,
+) -> DepartmentAssignmentResponse:
+    member = DepartmentService(db).set_member_department(
+        workspace_id=workspace_id,
+        user_id=user_id,
+        actor_user_id=actor_user_id,
+        department_id=department_id,
+        job_title=job_title,
+    )
+    return DepartmentAssignmentResponse.model_validate(member)

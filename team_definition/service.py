@@ -1,6 +1,8 @@
+"""可复用 Team 定义的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import TypedDict, cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -9,6 +11,14 @@ from agent.service import AgentDefinitionService
 from core.errors import AgentException
 from team_definition.models import RESERVED_MEMBER_NAMES, TeamDefinitionRecord
 from team_definition.repository import MemberRow, TeamDefinitionRepository
+from team_definition.schemas import (
+    TeamDefinitionCreateRequest,
+    TeamDefinitionListResponse,
+    TeamDefinitionMemberItem,
+    TeamDefinitionMemberResponse,
+    TeamDefinitionResponse,
+    TeamDefinitionUpdateRequest,
+)
 from workspace.service import WorkspaceService
 
 
@@ -278,3 +288,114 @@ class TeamDefinitionService:
         )
         if existing is not None:
             raise AgentException.message("Team名称已存在", status_code=409)
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def _member_inputs(items: list[TeamDefinitionMemberItem]) -> list[TeamDefinitionMemberInput]:
+    """把请求 Schema 中的成员转换为 Service 的输入值对象。"""
+    return [
+        TeamDefinitionMemberInput(
+            agent_id=item.agent_id,
+            name=item.name,
+            role=item.role,
+            sort_order=item.sort_order,
+        )
+        for item in items
+    ]
+
+
+def definition_response(record: TeamDefinitionRecord) -> TeamDefinitionResponse:
+    """组装响应，成员按 (sort_order, id) 升序并带上 Agent 名称；在脚本内读关系。"""
+    response = TeamDefinitionResponse.model_validate(record)
+    ordered = sorted(record.members, key=lambda item: (item.sort_order, item.id))
+    members: list[TeamDefinitionMemberResponse] = []
+    for item in ordered:
+        # 成员 Agent 没有加载出来时（如已被软删除）名称留空。
+        agent_name = None
+        if item.agent is not None:
+            agent_name = item.agent.name
+        members.append(
+            TeamDefinitionMemberResponse(
+                agent_id=item.agent_id,
+                agent_name=agent_name,
+                name=item.name,
+                role=item.role,
+                sort_order=item.sort_order,
+            )
+        )
+    return response.model_copy(update={"members": members})
+
+
+def create_definition(
+    db: Session, workspace_id: int, actor_user_id: int, payload: TeamDefinitionCreateRequest
+) -> TeamDefinitionResponse:
+    record = TeamDefinitionService(db).create_definition(
+        workspace_id=workspace_id,
+        actor_user_id=actor_user_id,
+        name=payload.name,
+        description=payload.description,
+        is_enabled=payload.is_enabled,
+        members=_member_inputs(payload.members),
+    )
+    return definition_response(record)
+
+
+def list_definitions(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    keyword: str | None,
+    is_enabled: bool | None,
+    limit: int,
+    offset: int,
+) -> TeamDefinitionListResponse:
+    page = TeamDefinitionService(db).list_definitions(
+        workspace_id,
+        actor_user_id,
+        keyword=keyword,
+        is_enabled=is_enabled,
+        limit=limit,
+        offset=offset,
+    )
+    return TeamDefinitionListResponse(
+        items=[definition_response(record) for record in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+def read_definition(
+    db: Session, workspace_id: int, definition_id: int, actor_user_id: int
+) -> TeamDefinitionResponse:
+    record = TeamDefinitionService(db).get_definition(workspace_id, definition_id, actor_user_id)
+    return definition_response(record)
+
+
+def update_definition(
+    db: Session,
+    workspace_id: int,
+    definition_id: int,
+    actor_user_id: int,
+    payload: TeamDefinitionUpdateRequest,
+) -> TeamDefinitionResponse:
+    """普通字段只改客户端显式提交的；名单单独传，未提交 members 时不调整名单。"""
+    updates = cast(
+        TeamDefinitionUpdateFields,
+        payload.model_dump(exclude_unset=True, exclude={"members"}),
+    )
+    members = None
+    if payload.members is not None:
+        members = _member_inputs(payload.members)
+    record = TeamDefinitionService(db).update_definition(
+        workspace_id, definition_id, actor_user_id, updates, members=members
+    )
+    return definition_response(record)
+
+
+def delete_definition(
+    db: Session, workspace_id: int, definition_id: int, actor_user_id: int
+) -> None:
+    TeamDefinitionService(db).delete_definition(workspace_id, definition_id, actor_user_id)

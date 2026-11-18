@@ -16,6 +16,7 @@ from harness.app.tool_set import ToolSet, platform_tools
 from harness.domain.tool import ReplayPolicy, ToolCallKey, ToolOutput, ToolProfile
 from tools.models import ToolCallRecord, ToolRecord
 from tools.repository import ToolCatalogRepository, ToolRepository
+from tools.schemas import ToolDetailResponse, ToolListResponse, ToolResponse
 
 
 @dataclass(frozen=True)
@@ -466,3 +467,28 @@ class ToolService:
             raise AgentException.message(
                 "人工交互关联的工具调用已不在等待中", {"tool_call_id": record_id}
             )
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def list_catalog(
+    db: Session,
+    keyword: str | None,
+    is_enabled: bool | None,
+    limit: int,
+    offset: int,
+) -> ToolListResponse:
+    page = ToolCatalogService(db).list_tools(
+        keyword=keyword, is_enabled=is_enabled, limit=limit, offset=offset
+    )
+    return ToolListResponse(
+        items=[ToolResponse.model_validate(record) for record in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+def read_catalog_tool(db: Session, tool_id: int) -> ToolDetailResponse:
+    return ToolDetailResponse.model_validate(ToolCatalogService(db).get_required(tool_id))

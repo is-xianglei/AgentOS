@@ -1,3 +1,5 @@
+"""自建 Agent 域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
@@ -6,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from agent.models import AgentRecord
 from agent.repository import AgentRepository, McpBindingRow
+from agent.schemas import AgentListResponse, AgentMcpBindingResponse, AgentResponse
 from core.errors import AgentException
 from harness.domain.mcp import bound_model_names, mcp_source
 from harness.domain.tool import ToolBinding
@@ -538,3 +541,109 @@ class AgentDefinitionService:
 def read_runtime_config(db: Session, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
     """Agent 的运行配置（委派、Team 名单成员按自建 Agent 运行时现读）；不可用时抛中文业务异常。"""
     return AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def agent_response(record: AgentRecord) -> AgentResponse:
+    """ORM 上只有绑定关系，响应里的 tool_ids / skill_ids / mcp_servers 从绑定中取出并排序；在脚本内读关系。"""
+    response = AgentResponse.model_validate(record)
+    tool_ids = sorted(binding.tool_id for binding in record.tool_bindings)
+    skill_ids = sorted(binding.skill_id for binding in record.skill_bindings)
+    mcp_servers = [
+        AgentMcpBindingResponse(
+            server_id=binding.server_id,
+            tool_names=None if binding.tool_names is None else list(binding.tool_names),
+        )
+        for binding in sorted(record.mcp_bindings, key=lambda item: item.server_id)
+    ]
+    return response.model_copy(
+        update={"tool_ids": tool_ids, "skill_ids": skill_ids, "mcp_servers": mcp_servers}
+    )
+
+
+def create_agent(
+    db: Session, workspace_id: int, actor_user_id: int, fields: dict[str, Any]
+) -> AgentResponse:
+    record = AgentDefinitionService(db).create_agent(
+        workspace_id=workspace_id, actor_user_id=actor_user_id, **fields
+    )
+    return agent_response(record)
+
+
+def list_agents(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    keyword: str | None,
+    is_enabled: bool | None,
+    limit: int,
+    offset: int,
+) -> AgentListResponse:
+    page = AgentDefinitionService(db).list_agents(
+        workspace_id,
+        actor_user_id,
+        keyword=keyword,
+        is_enabled=is_enabled,
+        limit=limit,
+        offset=offset,
+    )
+    return AgentListResponse(
+        items=[agent_response(record) for record in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+def read_agent(db: Session, workspace_id: int, agent_id: int, actor_user_id: int) -> AgentResponse:
+    record = AgentDefinitionService(db).get_agent(workspace_id, agent_id, actor_user_id)
+    return agent_response(record)
+
+
+def update_agent(
+    db: Session,
+    workspace_id: int,
+    agent_id: int,
+    actor_user_id: int,
+    updates: AgentUpdateFields,
+) -> AgentResponse:
+    """部分更新；updates 只含客户端显式提交的字段。"""
+    record = AgentDefinitionService(db).update_agent(workspace_id, agent_id, actor_user_id, updates)
+    return agent_response(record)
+
+
+def delete_agent(db: Session, workspace_id: int, agent_id: int, actor_user_id: int) -> None:
+    AgentDefinitionService(db).delete_agent(workspace_id, agent_id, actor_user_id)
+
+
+def replace_tool_bindings(
+    db: Session, workspace_id: int, agent_id: int, actor_user_id: int, tool_ids: list[int]
+) -> AgentResponse:
+    record = AgentDefinitionService(db).replace_tool_bindings(
+        workspace_id, agent_id, actor_user_id, tool_ids
+    )
+    return agent_response(record)
+
+
+def replace_skill_bindings(
+    db: Session, workspace_id: int, agent_id: int, actor_user_id: int, skill_ids: list[int]
+) -> AgentResponse:
+    record = AgentDefinitionService(db).replace_skill_bindings(
+        workspace_id, agent_id, actor_user_id, skill_ids
+    )
+    return agent_response(record)
+
+
+def replace_mcp_bindings(
+    db: Session,
+    workspace_id: int,
+    agent_id: int,
+    actor_user_id: int,
+    bindings: list[AgentMcpBindingInput],
+) -> AgentResponse:
+    record = AgentDefinitionService(db).replace_mcp_bindings(
+        workspace_id, agent_id, actor_user_id, bindings
+    )
+    return agent_response(record)

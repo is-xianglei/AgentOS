@@ -36,6 +36,7 @@ from harness.domain.tool import ToolScope
 from mcp_server.actions import McpServerCatalog
 from mcp_server.models import McpServerRecord, McpServerSecretRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.request_uow import SessionGateway, override_uow
 from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
@@ -430,11 +431,11 @@ async def test_catalog_lists_enabled_shared_and_own_private_with_secrets(pg) -> 
     assert len(opened) == 2
 
 
-# ---------- permission/api 对 mcp__ 名字的校验 ----------
+# ---------- 权限规则接口对 mcp__ 名字的校验 ----------
 
 
 async def test_permission_api_validates_mcp_tool_names(pg) -> None:
-    from api.deps import get_current_active_user, get_current_workspace_id, get_db
+    from api.deps import get_current_active_user, get_current_workspace_id
     from main import create_app
 
     db = pg.db
@@ -446,12 +447,9 @@ async def test_permission_api_validates_mcp_tool_names(pg) -> None:
     await db.flush()
     admin = await db.get(UserRecord, pg.admin)
 
-    async def database() -> AsyncIterator[AsyncSession]:
-        yield db
-
     app = create_app()
+    override_uow(app, SessionGateway(db))
     app.dependency_overrides.update({
-        get_db: database,
         get_current_active_user: lambda: admin,
         get_current_workspace_id: lambda: pg.workspace_id,
     })
