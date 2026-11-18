@@ -13,24 +13,19 @@ import logging
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from core.config import settings
 from core.errors import LeaseLostError
 from core.event_bus import RunBus, RunStreamBus
 from core.run_events import get_run_event_store
 from harness.app.agent_service import ExecutionHandle
+from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.roles.subagent import AgentType
 from runtime.execution import RunLeases, launch_activation_execution
-from runtime.subagent import (
-    SessionFactory,
-    SubAgentRunnerFactory,
-    TeammateLaunch,
-    TeammatePlan,
-)
+from runtime.scripts.activation import read_session_owner
+from runtime.subagent import SubAgentRunnerFactory, TeammateLaunch, TeammatePlan
 from runtime.teammate import ActivationRef, TeammateRunner
 from session.service import TurnClaim
-from team.service import ActivationClaim, TeamService
+from team.service import ActivationClaim
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +55,9 @@ class LeadRuntime(TurnLauncher, Protocol):
         ...
 
 
-# 按数据库会话与会话所有者构造 lead 运行时、Workflow 运行时，由组装根提供。
-type LeadRuntimeFactory = Callable[[AsyncSession, int, int], LeadRuntime]
-type WorkflowRuntimeFactory = Callable[[AsyncSession, int, int], TurnLauncher]
+# 按会话所有者（用户、工作区）构造 lead 运行时、Workflow 运行时，由组装根提供；运行时不持有数据库会话。
+type LeadRuntimeFactory = Callable[[int, int], LeadRuntime]
+type WorkflowRuntimeFactory = Callable[[int, int], TurnLauncher]
 # 按激活的事件出口构造队友激活的执行体，由组装根提供（工作单元属于这次执行）。
 type TeammateRunnerFactory = Callable[[RunBus], TeammateRunner]
 
@@ -76,15 +71,16 @@ class TeamRuntime:
     def __init__(
         self,
         *,
-        session_factory: SessionFactory,
+        uow: DetachedUnitOfWork,
         runners: SubAgentRunnerFactory,
         teammates: TeammateRunnerFactory,
         lead: LeadRuntimeFactory,
         workflow: WorkflowRuntimeFactory,
         leases: RunLeases,
     ) -> None:
-        """leases 是队友激活的租约存储（执行包装层的心跳、offset 预留与收尾经它）。"""
-        self._session_factory = session_factory
+        """uow 是不属于任何执行的网关（准备阶段读会话所有者）；leases 是队友激活的租约存储（执行包装层的心跳、
+        offset 预留与收尾经它）。"""
+        self._uow = uow
         self._leases = leases
         self._runners = runners
         self._teammates = teammates
@@ -97,12 +93,11 @@ class TeamRuntime:
         """认领已提交：以会话所有者的身份启动执行（Workflow 会话交给 Workflow 运行时）；启动失败时
         租约到期后由调度器再认领。队友消息触发的新回合在会话团队流上通知前端。"""
         try:
-            async with self._session_factory() as db:
-                if claim.workflow_id is not None:
-                    launcher = self._workflow(db, claim.user_id, claim.workspace_id)
-                else:
-                    launcher = self._lead(db, claim.user_id, claim.workspace_id)
-                handle = await launcher.launch_turn(claim)
+            if claim.workflow_id is not None:
+                launcher = self._workflow(claim.user_id, claim.workspace_id)
+            else:
+                launcher = self._lead(claim.user_id, claim.workspace_id)
+            handle = await launcher.launch_turn(claim)
         except Exception:
             logger.exception(
                 "启动 lead 回合失败，等待租约过期后重试",
@@ -158,7 +153,7 @@ class TeamRuntime:
         )
 
     async def _run_activation(self, claim: ActivationClaim, bus: RunStreamBus) -> None:
-        """激活的执行体：短事务里准备（运行边界、模型、继承的记忆），事务结束后才开始工作周期。"""
+        """激活的执行体：先准备（运行边界、模型、继承的记忆，各是读脚本），再开始工作周期。"""
         ref = ActivationRef(
             session_id=claim.session_id,
             member_id=claim.member_id,
@@ -181,24 +176,15 @@ class TeamRuntime:
         await teammate.run(ref, plan)
 
     async def _prepare(self, claim: ActivationClaim, bus: RunStreamBus) -> TeammatePlan:
-        """准备阶段（§6.2 preparing）的读都在这个短会话里，关闭会话即结束事务；作用域工具（MCP）的
-        解析在读事务之外（见 AgentRuntime.teammate_launch）。"""
-        async with self._session_factory() as db:
-            user_id, workspace_id = await db.run_sync(
-                lambda sync_db: TeamService(sync_db).session_owner(claim.session_id)
-            )
-            # 读完即结束事务，接下来解析作用域工具要走网络。
-            await db.rollback()
-            lead = self._lead(db, user_id, workspace_id)
-            # Team 名单成员按自建 Agent 运行，只有内置类型队友才转换子代理类型。
-            agent_type: AgentType | None = None
-            if claim.agent_id is None:
-                agent_type = AgentType(claim.agent_type)
-            launch = await lead.teammate_launch(
-                claim.session_id, agent_type, agent_id=claim.agent_id
-            )
-            await db.rollback()
-        # 继承的记忆、会话的模型选项都是读脚本，模型解析在独立短会话里：不借用上面的会话。
+        """准备阶段（§6.2 preparing）：会话所有者、lead 的回合配置与成员配置、模型、继承的记忆各是一次读脚本，
+        作用域工具（MCP）的解析在读之外（见 AgentRuntime.teammate_launch）。"""
+        user_id, workspace_id = await self._uow.read(read_session_owner, claim.session_id)
+        lead = self._lead(user_id, workspace_id)
+        # Team 名单成员按自建 Agent 运行，只有内置类型队友才转换子代理类型。
+        agent_type: AgentType | None = None
+        if claim.agent_id is None:
+            agent_type = AgentType(claim.agent_type)
+        launch = await lead.teammate_launch(claim.session_id, agent_type, agent_id=claim.agent_id)
         return await self._runners(bus=bus).prepare_activation(claim.session_id, launch)
 
     async def _notify(self, session_id: int, event: dict[str, Any]) -> None:

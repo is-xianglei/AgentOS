@@ -27,11 +27,11 @@ from core.run_events import (
 )
 from core.run_state import TurnState, restore, snapshot_frame
 from harness.app.agent_service import ExecutionHandle
-from harness.app.session_port import TurnExecutionState
 from harness.domain.tool import ScriptReader
 from runtime.execution import run_end_status
 from runtime.scripts.follow import activation_execution, input_turn, turn_execution
 from runtime.team import team_stream_key
+from session.service import TurnExecutionState
 
 logger = logging.getLogger(__name__)
 

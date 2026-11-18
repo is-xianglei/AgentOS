@@ -140,15 +140,14 @@ def _echo(call_id: str, content: str) -> ToolCall:
 
 async def _admit(env: TeamPg, content: str, llm: Any = None) -> ExecutionHandle:
     """发消息的准入（主运行时 start）：入队建 queued 回合或注入活跃回合，提交后提示调度器。"""
-    async with env.sessions() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            harness=env.harness(),
-            llm=llm or _ScriptedLLM(),
-        )
-        return await runtime.start(env.session_id, content)
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    runtime = make_agent_runtime(
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        harness=env.harness(),
+        llm=llm or _ScriptedLLM(),
+    )
+    return await runtime.start(env.session_id, content)
 
 
 def _admit_script(env: TeamPg, content: str) -> Callable[[Any], Admission]:
@@ -470,15 +469,14 @@ async def test_injected_message_runs_prompt_hook_and_context_reaches_request(
 
 async def _admit_new(env: TeamPg, content: str) -> ExecutionHandle:
     """新会话的首条发言（session_id 为空）：建会话、执行 UserPromptSubmit、入队；新会话记进本测试的会话。"""
-    async with env.sessions() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            harness=env.harness(),
-            llm=_ScriptedLLM(),
-        )
-        handle = await runtime.start(None, content)
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    runtime = make_agent_runtime(
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        harness=env.harness(),
+        llm=_ScriptedLLM(),
+    )
+    handle = await runtime.start(None, content)
     env.extra_sessions.add(handle.session_id)
     return handle
 
@@ -693,15 +691,14 @@ async def test_message_while_awaiting_answer_queues_until_decision(env) -> None:
     answer = UserQuestionResponsePayload(answers={_QUESTION: "北京"}).model_dump(
         mode="json", by_alias=True
     )
-    async with env.sessions() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            harness=env.harness(),
-            llm=llm,
-        )
-        resumed = await runtime.start_resume(env.session_id, request_id, "user_question", answer)
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    runtime = make_agent_runtime(
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        harness=env.harness(),
+        llm=llm,
+    )
+    resumed = await runtime.start_resume(env.session_id, request_id, "user_question", answer)
     # 决定只记录、不启动执行：调度器认领已决定的回合后接着跑。
     await _settle(env, llm)
 
@@ -725,17 +722,16 @@ async def test_cancelled_question_writes_snapshot_and_turn_end_before_run_end(en
     request_id = await env.scalar(
         "SELECT id FROM interaction_requests WHERE session_id = :s", s=env.session_id
     )
-    async with env.sessions() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            harness=env.harness(),
-            llm=llm,
-        )
-        await runtime.start_resume(
-            env.session_id, request_id, "user_question", {"decision": "cancel"}
-        )
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    runtime = make_agent_runtime(
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        harness=env.harness(),
+        llm=llm,
+    )
+    await runtime.start_resume(
+        env.session_id, request_id, "user_question", {"decision": "cancel"}
+    )
 
     events = await _events(env, first.turn_id)
     tail = events[len(before) :]
@@ -760,15 +756,12 @@ async def test_stop_cancels_running_turn_and_queued_message_runs_in_successor(en
     await _launch(env, first_llm)
     await asyncio.wait_for(hang.reached.wait(), LIMIT_SECONDS)
     queued = await _admit(env, "改成短文")
-    async with env.sessions() as db:
-        harness = env.harness()
-        service = harness.agent_service(
-            db,
-            requests=harness.request_uow(),
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-        )
-        termination = await service.cancel_turn(env.session_id, first.turn_id)
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    harness = env.harness()
+    service = harness.agent_service(
+        harness.request_uow(), user_id=env.user_id, workspace_id=env.workspace_id
+    )
+    termination = await service.cancel_turn(env.session_id, first.turn_id)
     second = _ScriptedLLM(_text("短文"))
     await _settle(env, second)
 
@@ -793,15 +786,12 @@ async def test_stop_cancels_running_turn_and_queued_message_runs_in_successor(en
 async def test_stop_on_queued_turn_interrupts_it_before_claim(env) -> None:
     """还没被认领的 queued 回合也能停止：直接 interrupted，补写 run_end，调度器不再认领。"""
     first = await _admit(env, "问题")
-    async with env.sessions() as db:
-        harness = env.harness()
-        service = harness.agent_service(
-            db,
-            requests=harness.request_uow(),
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-        )
-        termination = await service.cancel_turn(env.session_id, first.turn_id)
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    harness = env.harness()
+    service = harness.agent_service(
+        harness.request_uow(), user_id=env.user_id, workspace_id=env.workspace_id
+    )
+    termination = await service.cancel_turn(env.session_id, first.turn_id)
     llm = _ScriptedLLM()
     await _settle(env, llm)
 

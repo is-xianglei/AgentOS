@@ -21,16 +21,7 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
     "R5": {},
     # 只有网关可以导入 sqlalchemy.ext.asyncio 与 database.engine
     "R6": {
-        "api.deps": 2,
-        "harness.bootstrap": 1,
         "main": 1,
-        "runtime.agent": 1,
-        "runtime.execution": 1,
-        "runtime.subagent": 1,
-        "runtime.team": 1,
-        "runtime.turn_config": 1,
-        "runtime.workflow": 1,
-        "session.actions": 1,
     },
     # 数据层没有 async def、await、async for、async with
     "R7": {},
@@ -41,8 +32,4 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
 RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     # 建表开关的 create_all（第 2 步之前就有）。
     "main": 1,
-    "runtime.agent": 1,
-    "runtime.team": 1,
-    "runtime.turn_config": 3,
-    "session.actions": 16,
 }

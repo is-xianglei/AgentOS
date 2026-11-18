@@ -41,7 +41,6 @@ FIRST_IMPORT_MODULES: tuple[str, ...] = (
     "interaction.service",
     "runtime.subagent",
     "harness.app.compaction",
-    "harness.app.session_port",
     "harness.app.subagent_catalog",
     "harness.domain.roles.assistant",
     "harness.domain.roles.subagent",
@@ -411,7 +410,6 @@ def test_app_layer_imports_respect_layering() -> None:
         "harness.app.subagent_catalog",
         "harness.app.loop",
         "harness.app.agent_service",
-        "harness.app.session_port",
         "harness.app.uow_port",
     }
     assert expected_app <= set(app_modules), (
@@ -924,28 +922,10 @@ def test_runtime_entry_checker_reports_imports(source: str, expected: list[str])
     assert _runtime_entry_imports(ast.parse(source), "session", known) == expected
 
 
-# 会话存储端口只描述运行时要的操作，数据库实现（session 域）反过来依赖它的值类型，
-# 所以端口模块任何位置都只能导入 harness.app、harness.domain 与 core，不碰框架、SDK 与 feature 包。
-_SESSION_PORT_MODULE = "harness.app.session_port"
-
-
-def test_session_port_imports_only_app_domain_and_core() -> None:
-    """分层防线：会话存储端口不得导入 SQLAlchemy、FastAPI、SDK、adapters、runtime 与 feature 包。"""
-    files = _first_party_module_files()
-    known = set(files)
-    path = files[_SESSION_PORT_MODULE]
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-
-    failures = _agent_service_violations(tree, known)
-
-    assert not failures, f"{_SESSION_PORT_MODULE} 导入了不该依赖的模块: {failures}"
-
-
-# runtime 的动作层只经会话存储端口或工作单元网关使用会话；执行包装层的租约与取消已改为事务脚本，
-# 会话存储的数据库实现（同步 SessionService 与转发给它的 DatabaseSessionStore）在 runtime 动作层不再构造。
-# runtime.scripts 是数据层（事务脚本，docs/short-transaction-design.md §3.1、§16.2），按「Service 调 Service」
-# 直接组合各域 Service，不受此限。值是允许的构造次数，两个类名合计。
-_SESSION_SERVICE_CONSTRUCTION_ALLOWLIST: dict[str, int] = {}
+# 运行时的动作层不持有数据库会话（docs/short-transaction-design.md §16.1）：读写只经工作单元网关执行
+# runtime.scripts 的事务脚本，任何位置都不构造 SessionService。runtime.scripts 是数据层（事务脚本，§3.1、§16.2），
+# 按「Service 调 Service」直接组合各域 Service，不受此限。会话存储端口（SessionStore）与它的转发器已退役，
+# 它们的名字也计入，防止以别的形状复活。
 _SESSION_STORE_IMPLEMENTATIONS = frozenset({"SessionService", "DatabaseSessionStore"})
 
 
@@ -965,8 +945,8 @@ def _session_service_constructions(tree: ast.Module) -> int:
     return count
 
 
-def test_runtime_constructs_session_service_only_in_allowlist() -> None:
-    """分层防线：runtime 只在白名单的默认实现处构造会话存储的数据库实现，其余协作者只认端口。"""
+def test_runtime_never_constructs_session_service() -> None:
+    """分层防线：runtime 的动作层任何位置都不构造 SessionService，读写只经工作单元网关执行事务脚本。"""
     files = _first_party_module_files()
     runtime_modules = sorted(
         m
@@ -974,18 +954,14 @@ def test_runtime_constructs_session_service_only_in_allowlist() -> None:
         if (m == _RUNTIME_PACKAGE or m.startswith(f"{_RUNTIME_PACKAGE}."))
         and not (m == _SCRIPT_PACKAGE or m.startswith(f"{_SCRIPT_PACKAGE}."))
     )
-    assert set(_SESSION_SERVICE_CONSTRUCTION_ALLOWLIST) <= set(runtime_modules), (
-        f"白名单里的模块已不存在: {set(_SESSION_SERVICE_CONSTRUCTION_ALLOWLIST) - set(runtime_modules)}"
-    )
+    assert "runtime.agent" in runtime_modules, f"模块枚举未覆盖 runtime，仅发现: {runtime_modules}"
     failures: list[str] = []
     for module in runtime_modules:
         path = files[module]
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        found = _session_service_constructions(tree)
-        allowed = _SESSION_SERVICE_CONSTRUCTION_ALLOWLIST.get(module, 0)
-        if found != allowed:
-            failures.append(f"  - {module} 构造会话存储实现 {found} 次，白名单为 {allowed} 次")
-    assert not failures, "runtime 在白名单之外构造了会话存储实现:\n" + "\n".join(failures)
+        if found := _session_service_constructions(tree):
+            failures.append(f"  - {module} 构造会话服务 {found} 次")
+    assert not failures, "runtime 的动作层构造了会话服务:\n" + "\n".join(failures)
 
 
 @pytest.mark.parametrize(

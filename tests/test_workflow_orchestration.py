@@ -30,6 +30,7 @@ from core.events import (
 from core.wake import WakeHint
 from harness.app.ports import ModelEventKind, ModelSettings, ModelStreamEvent, ModelTurnResult
 from harness.domain.context import Context
+from runtime.scripts.admission import Admitted
 from runtime.scripts.subagent import SubAgentRunStart
 from runtime.workflow import (
     MEMBER_DISPLAY_NAME_MAX_LENGTH,
@@ -44,7 +45,7 @@ from runtime.workflow import (
 from session import api as session_api
 from session import service as session_service_module
 from session.schemas import SessionSendMessageRequest
-from session.service import SessionService, TurnClaim
+from session.service import MessagePreview, ModelOptionsView, SessionService, TurnClaim
 from team.service import ParentCallState
 from tests.fixtures.harness_factory import (
     install_runtime_classes,
@@ -1191,7 +1192,7 @@ async def _call_send_message(payload: SessionSendMessageRequest) -> list[str]:
     """经真实的 get_agent_service 装配后直接调用路由函数,抽干 SSE 生成器,返回各帧文本。"""
     db, user = RunSyncSession(), SimpleNamespace(id=_USER_ID)
     requests: Any = object()
-    agent_service = await api_deps.get_agent_service(db, requests, user, _WORKSPACE_ID)  # type: ignore[arg-type]
+    agent_service = await api_deps.get_agent_service(requests, user, _WORKSPACE_ID)  # type: ignore[arg-type]
     response = await session_api.send_message(
         payload,
         ScriptGateway(db),  # type: ignore[arg-type]
@@ -1276,67 +1277,65 @@ async def test_send_message_rejects_workflow_switch_and_mixing(
 
 
 @dataclass
-class _FakeDb:
-    commits: int = 0
-    rollbacks: int = 0
-    log: list[str] = field(default_factory=list)
-
-    async def commit(self) -> None:
-        self.commits += 1
-        self.log.append("commit")
-
-    async def rollback(self) -> None:
-        self.rollbacks += 1
-
-
-@dataclass
 class _FakeTurn:
     id: Any = field(default_factory=uuid4)
     status: str = "running"
 
 
-class _FakeAdmissionStore:
-    """替身会话存储:只实现请求路径的准入,记下入参与发言。"""
+class _FakeRequests:
+    """请求网关替身:准入前的读交回会话冻结的模型选项;入队写记下目标与发言,网关提交之后交出唤醒提示。"""
 
     def __init__(self) -> None:
         self.turn = _FakeTurn()
+        self.log: list[str] = []
+        self.targets: list[Any] = []
         self.messages: list[tuple[str, Any]] = []
-        self.admit_kwargs: dict[str, Any] = {}
+        self.hinted: list[WakeHint] = []
 
-    async def admit_message(self, session_id, content, user_id, workspace_id, **kwargs):
-        self.admit_kwargs = kwargs
+    async def read(self, script: Any, /, *args: Any) -> Any:
+        assert script.__name__ == "preview_message"
+        self.log.append("preview")
+        options = ModelOptionsView(_WORKSPACE_ID, _USER_ID, "standard", "fast", None, {})
+        return MessagePreview(session=None, options=options)
+
+    async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
+        assert fence is None and script.__name__ == "admit_message"
+        target, content, additional_context = args
+        assert additional_context is None, "Workflow 会话不执行 UserPromptSubmit"
+        self.log.append("admit")
+        self.targets.append(target)
         self.messages.append(("user", content))
-        return SimpleNamespace(
-            session=SimpleNamespace(id=_SESSION_ID, title="标题", status="running"),
-            turn_id=self.turn.id,
-            start_offset=0,
-            input_id=None,
-            wake=(WakeHint("turn", self.turn.id),),
+        self.hinted.append(WakeHint("turn", self.turn.id))
+        return Admitted(
+            session_id=_SESSION_ID, turn_id=self.turn.id, start_offset=0, input_id=None
         )
 
 
 def _make_runtime(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[WorkflowRuntime, _FakeDb, _FakeAdmissionStore]:
+) -> tuple[WorkflowRuntime, _FakeRequests]:
     """构造带替身依赖的 WorkflowRuntime(请求路径用)。"""
-    db = _FakeDb()
-    runtime = make_workflow_runtime(db, user_id=_USER_ID, workspace_id=_WORKSPACE_ID)
-    store = _FakeAdmissionStore()
-    runtime.sessions = store  # type: ignore[assignment]
+    requests = _FakeRequests()
+    runtime = make_workflow_runtime(requests, user_id=_USER_ID, workspace_id=_WORKSPACE_ID)
     runtime.bus = _RecordingBus()  # type: ignore[assignment]
     # 模型解析器由组装根注入;准入阶段只验证配置,这里换成不查库的替身。
-    runtime.models = SimpleNamespace(for_session=AsyncMock(return_value=None))
-    return runtime, db, store
+    resolve = AsyncMock(return_value=None)
+
+    async def _for_session(session: Any, scenario: str) -> None:
+        requests.log.append(f"model:{scenario}")
+        await resolve(session, scenario)
+
+    runtime.models = SimpleNamespace(for_session=_for_session)
+    return runtime, requests
 
 
 async def test_runtime_start_commits_admission_then_hints_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """准入:发言入队建 queued 回合 → 校验模型配置 → 提交 → 把唤醒提示交给调度器;不在请求里启动执行。"""
-    runtime, db, store = _make_runtime(monkeypatch)
+    """准入:读脚本校验 → 事务之外校验模型配置 → 写脚本入队建 queued 回合,网关提交之后把唤醒提示交给调度器;
+    不在请求里启动执行。"""
+    runtime, requests = _make_runtime(monkeypatch)
     launched: list[dict[str, Any]] = []
-    hinted: list[WakeHint] = []
-    runtime.hints = SimpleNamespace(hint=hinted.append)
 
     async def _fake_launch(**kwargs: Any) -> Any:
         launched.append(kwargs)
@@ -1345,12 +1344,17 @@ async def test_runtime_start_commits_admission_then_hints_scheduler(
 
     handle = await runtime.start(None, _QUESTION, workflow_id=_WORKFLOW_ID)
 
-    assert store.admit_kwargs == {"workflow_id": _WORKFLOW_ID}
-    assert store.messages == [("user", _QUESTION)]
-    assert db.log == ["commit"]
-    assert hinted == [WakeHint("turn", store.turn.id)]
+    assert requests.log == ["preview", "model:workflow", "admit"]
+    ((target,),) = [requests.targets]
+    assert (target.session_id, target.workflow_id, target.model_options) == (
+        None,
+        _WORKFLOW_ID,
+        None,
+    )
+    assert requests.messages == [("user", _QUESTION)]
+    assert requests.hinted == [WakeHint("turn", requests.turn.id)]
     assert launched == []
-    assert (handle.turn_id, handle.input_id) == (store.turn.id, None)
+    assert (handle.turn_id, handle.input_id) == (requests.turn.id, None)
 
 
 # ---------- WorkflowRuntime 执行体(工作单元网关、逐步落库与续跑) ----------
@@ -1388,7 +1392,7 @@ class _MemoryWorkflow:
 
     def runtime(self, monkeypatch: pytest.MonkeyPatch) -> WorkflowRuntime:
         runtime = make_workflow_runtime(
-            _FakeDb(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID, llm=_FakeLLM()
+            self.uow, user_id=_USER_ID, workspace_id=_WORKSPACE_ID, llm=_FakeLLM()
         )
         runtime.bus = self.bus  # type: ignore[assignment]
         runtime.lease_owner = "owner-w"

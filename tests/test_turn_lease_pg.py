@@ -9,6 +9,7 @@ import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import func, update
@@ -23,8 +24,8 @@ from harness.app.uow_port import RunFence
 from runtime import execution
 from runtime import scheduler as scheduler_module
 from runtime.scheduler import RunScheduler
+from runtime.scripts.execution import cancel_turn_execution
 from runtime.scripts.turn import fail_turn
-from session.actions import DatabaseSessionStore
 from session.models import SessionRecord, SessionTurnRecord
 from session.repository import SessionRepository
 from session.service import SessionService, TurnClaim
@@ -96,7 +97,7 @@ async def _new_turn(
     """准入建 queued 回合（发言即起始消息），会话状态按需改写；租约由各用例自己认领。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
+        service = LeaseTestStore(db)
         session = SessionRecord(
             title="t", status="idle", user_id=user_id, workspace_id=workspace_id
         )
@@ -116,6 +117,16 @@ async def _call(shared: _Shared, action, *, commit: bool = True):
         return result
 
 
+async def _cancel(shared: _Shared, session_id: int, turn_id) -> Any:
+    """用户取消的写脚本（runtime/scripts/execution.py，生产路径经请求网关提交）：在测试连接里执行并提交。"""
+    async with shared.session() as db:
+        outcome = await db.run_sync(
+            lambda sync_db: cancel_turn_execution(sync_db, session_id, turn_id, ())
+        )
+        await db.commit()
+        return outcome.value
+
+
 async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
     async with shared.session() as db:
         return await db.run_sync(
@@ -125,7 +136,7 @@ async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
 
 async def _session_status(shared: _Shared, session_id: int) -> str:
     async with shared.session() as db:
-        return (await DatabaseSessionStore(db).get_required(session_id)).status
+        return (await LeaseTestStore(db).get_required(session_id)).status
 
 
 async def _expire(shared: _Shared, turn_id) -> None:
@@ -178,7 +189,7 @@ async def test_cancel_running_turn_sets_interrupted_and_idle(pg) -> None:
     session_id, turn_id = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
 
-    termination = await _call(shared, lambda s: s.cancel_turn_execution(session_id, turn_id))
+    termination = await _cancel(shared, session_id, turn_id)
 
     turn = await _turn(shared, turn_id)
     assert (termination.status, termination.session_status) == ("interrupted", "idle")
@@ -201,27 +212,25 @@ async def test_cancel_rejects_finished_and_awaiting_turns(pg) -> None:
     await _complete(shared, finished_session, finished_turn)
     await _call(shared, lambda s: s.release_turn_lease(finished_turn, "owner-f"))
     with pytest.raises(AgentException) as idle:
-        await _call(
-            shared, lambda s: s.cancel_turn_execution(finished_session, finished_turn)
-        )
+        await _cancel(shared, finished_session, finished_turn)
     assert idle.value.status_code == 409
 
     session_id, turn_id = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
     await _await_interaction(shared, turn_id)
     with pytest.raises(AgentException) as awaiting:
-        await _call(shared, lambda s: s.cancel_turn_execution(session_id, turn_id))
+        await _cancel(shared, session_id, turn_id)
     assert awaiting.value.status_code == 409 and "交互取消接口" in awaiting.value.message
     assert (await _turn(shared, turn_id)).lease_owner == "owner-a"
 
     with pytest.raises(AgentException) as other:
-        await _call(shared, lambda s: s.cancel_turn_execution(session_id + 10_000, turn_id))
+        await _cancel(shared, session_id + 10_000, turn_id)
     assert other.value.status_code in {404, 500}
 
 
 async def _complete(shared: _Shared, session_id: int, turn_id) -> None:
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
+        service = LeaseTestStore(db)
         message = await service.add_message(session_id, "assistant", [], turn_id=turn_id)
         await complete_lead_turn(db, session_id, turn_id, message.id)
         await db.commit()
@@ -234,7 +243,7 @@ async def test_cancel_completed_turn_only_stops_execution(pg) -> None:
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
     await _complete(shared, session_id, turn_id)
 
-    termination = await _call(shared, lambda s: s.cancel_turn_execution(session_id, turn_id))
+    termination = await _cancel(shared, session_id, turn_id)
 
     assert (termination.status, termination.session_status) == ("completed", "idle")
     assert (await _turn(shared, turn_id)).lease_owner is None
@@ -533,7 +542,7 @@ async def test_abnormal_end_does_not_override_user_cancel(pg) -> None:
     shared, ids = pg
     session_id, turn_id = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
-    await _call(shared, lambda s: s.cancel_turn_execution(session_id, turn_id))
+    await _cancel(shared, session_id, turn_id)
     uow = SharedConnectionUnitOfWork(shared.session)
 
     with pytest.raises(LeaseLostError):

@@ -1,4 +1,8 @@
-from collections.abc import AsyncGenerator
+"""数据库引擎、会话工厂与全局软删除读过滤（docs/short-transaction-design.md §5、R6）。
+
+引擎与会话工厂只交给工作单元网关：组装根（harness/bootstrap.py）把 AsyncSessionLocal 交给三种网关，
+全仓其余代码只经网关执行事务脚本，不直接打开会话。
+"""
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -55,22 +59,3 @@ def _filter_soft_deleted(state) -> None:
             include_aliases=True,
         )
     )
-
-
-async def get_db() -> AsyncGenerator[AsyncSession]:
-    """请求级事务边界:一次 HTTP 请求 = 一个事务。
-
-    service / repository 层只做 add / flush,绝不 commit;请求处理成功后由本依赖
-    统一 commit,任何异常则整体 rollback。这样跨 service 的多步写入(如注册时建
-    user + 建 workspace + 建 member)要么全部成功,要么全部回滚,不留孤儿数据。
-
-    注:流式 Agent 执行(runtime/agent.py、runtime/subagent.py 等)在后台任务里另开
-    AsyncSessionLocal 会话、自行按步 commit 做增量持久化,不经过本依赖的事务边界。
-    """
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise

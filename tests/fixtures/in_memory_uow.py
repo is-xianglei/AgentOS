@@ -1,4 +1,5 @@
-"""lead 回合事务脚本的内存解释器：工作单元网关的测试替身，配合 tests/fixtures/in_memory_session_store.py 使用。
+"""lead 回合事务脚本的内存解释器：工作单元网关（含请求网关）的测试替身，现场数据在
+tests/fixtures/in_memory_session_store.py。
 
 lead 执行体经工作单元执行 runtime/scripts 的事务脚本（docs/short-transaction-design.md §6.2、§7.3）。不连数据库的
 单测把这些脚本按名字解释到内存现场上：会话与消息落在 InMemorySessionStore，工具效果账本落在 records（按记录 ID），
@@ -22,8 +23,11 @@ from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT, UNEXECUTED_TOOL
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.messages import UserMessage
 from interaction.schemas import InteractionRequestCreate
+from runtime.scripts import activation as activation_scripts
 from runtime.scripts import interaction as interaction_scripts
 from runtime.scripts import turn as turn_scripts
+from runtime.scripts.activation import TeammateSource
+from runtime.scripts.admission import Admitted, MessageTarget
 from runtime.scripts.calls import RunCall, TurnResults
 from harness.domain.tool import ToolCaller
 from runtime.scripts.subagent import SubAgentRunStart
@@ -31,6 +35,8 @@ from runtime.scripts.turn import SuspendedInteraction, SuspendRequest
 from runtime.scripts.workflow import WorkflowTurnStart
 from session.service import (
     AssistantReply,
+    MessagePreview,
+    ModelOptionsView,
     RoundInputs,
     SessionView,
     TurnContext,
@@ -109,10 +115,80 @@ class InMemoryUnitOfWork:
             return await handler(*args, **kwargs)
         return script(self.sync, *args, **kwargs)
 
+    # ---- 请求路径：发言准入与队友激活的准备（runtime/scripts/admission.py、activation.py） ----
+
+    async def _session_view(self, session_id: int) -> SessionView:
+        session = await self.store.get_required(session_id)
+        return SessionView(
+            id=session.id,
+            title=session.title,
+            status=session.status,
+            user_id=session.user_id or 0,
+            workspace_id=session.workspace_id or 0,
+            mode_slug=session.mode_slug,
+            agent_id=session.agent_id,
+            team_definition_id=session.team_definition_id,
+            workflow_id=session.workflow_id,
+            model_name=session.model_name,
+            model_provider_id=session.model_provider_id,
+            thinking_effort=session.thinking_effort,
+            extra=dict(session.extra),
+            system_prompt=session.system_prompt,
+        )
+
+    async def _r_preview_message(self, target: MessageTarget) -> MessagePreview:
+        """准入前的读：只支持已有会话；请求带的模式优先，否则取会话的模式（与内存准入同样不校验 Agent）。"""
+        assert target.session_id is not None, "内存现场不支持准入时建会话"
+        view = await self._session_view(target.session_id)
+        mode = (target.model_options or {}).get("mode_slug") or view.mode_slug
+        view = replace(view, mode_slug=mode)
+        options = ModelOptionsView(
+            workspace_id=view.workspace_id,
+            user_id=view.user_id,
+            mode_slug=mode,
+            thinking_effort=view.thinking_effort,
+            model_provider_id=view.model_provider_id,
+            extra=dict(view.extra or {}),
+        )
+        return MessagePreview(session=view, options=options)
+
+    async def _w_admit_message(
+        self, target: MessageTarget, content: str, additional_context: str | None
+    ) -> Outcome[Admitted]:
+        admission = await self.store.admit_message(
+            target.session_id,
+            content,
+            target.user_id,
+            target.workspace_id,
+            team_definition_id=target.team_definition_id,
+            additional_context=additional_context,
+        )
+        admitted = Admitted(
+            session_id=admission.session.id,
+            turn_id=admission.turn_id,
+            start_offset=admission.start_offset,
+            input_id=admission.input_id,
+        )
+        return Outcome(admitted, wake=admission.wake)
+
+    async def _r_read_teammate_source(
+        self, session_id: int, workspace_id: int, agent_id: int | None
+    ) -> TeammateSource:
+        """队友激活的运行边界来源：会话与最新回合取内存现场，自建 Agent 的配置经 agent 域（测试按类打桩）。"""
+        agent = None
+        if agent_id is not None:
+            agent = activation_scripts.AgentDefinitionService(self.sync).get_runtime_config(
+                workspace_id, agent_id
+            )
+        return TeammateSource(
+            session=await self._session_view(session_id),
+            latest_turn_id=await self.store.latest_turn_id(session_id),
+            agent=agent,
+        )
+
     # ---- lead 回合的读脚本 ----
 
     async def _r_load_turn_start(self, session_id: int, turn_id: UUID) -> TurnStart:
-        session = await self.store.get_required(session_id)
         turn = await self.store.get_turn_required(turn_id)
         messages = tuple(
             TurnMessage(message.id, message.role, deepcopy(message.content))
@@ -120,22 +196,7 @@ class InMemoryUnitOfWork:
             if message.turn_id == turn_id
         )
         return TurnStart(
-            session=SessionView(
-                id=session.id,
-                title=session.title,
-                status=session.status,
-                user_id=session.user_id or 0,
-                workspace_id=session.workspace_id or 0,
-                mode_slug=session.mode_slug,
-                agent_id=session.agent_id,
-                team_definition_id=session.team_definition_id,
-                workflow_id=session.workflow_id,
-                model_name=session.model_name,
-                model_provider_id=session.model_provider_id,
-                thinking_effort=session.thinking_effort,
-                extra=dict(session.extra),
-                system_prompt=session.system_prompt,
-            ),
+            session=await self._session_view(session_id),
             turn=TurnView(
                 id=turn.id,
                 session_id=turn.session_id,

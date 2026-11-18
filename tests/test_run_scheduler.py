@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from core.wake import WakeHint
-from harness.app.session_port import TurnTermination
+from session.service import TurnTermination
 from runtime import scheduler as scheduler_module
 from runtime.scheduler import RunScheduler
 from session.service import TurnClaim, TurnClaims

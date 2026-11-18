@@ -40,11 +40,10 @@ from plan.service import PlanService
 from runtime import agent as agent_module
 from runtime import execution
 from session import api as session_api
-from session.actions import DatabaseSessionStore
 from session.models import SessionTurnRecord
 from task.service import TaskService
 from tests.fixtures.harness_factory import make_agent_runtime
-from tests.fixtures.lead_turns import complete_lead_turn, start_lead_turn
+from tests.fixtures.lead_turns import LeaseTestStore, complete_lead_turn, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import TeamPg, idle_in_transaction, open_transactions, team_pg_env
 from workspace.models import WorkspaceMemberRecord
@@ -147,15 +146,14 @@ def _echo(call_id: str, content: str) -> ToolCall:
 async def _start(env: TeamPg, llm: Any, *, harness: Any = None) -> uuid.UUID:
     """经准入建 queued 回合（用户消息与轮次一次提交），再由本测试的调度器认领、启动后台执行。"""
     built = harness or env.harness()
-    async with env.sessions() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            harness=built,
-            llm=llm,
-        )
-        handle = await runtime.start(env.session_id, "写本周周报")
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    runtime = make_agent_runtime(
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        harness=built,
+        llm=llm,
+    )
+    handle = await runtime.start(env.session_id, "写本周周报")
     assert handle.input_id is None
     await env.scheduler.run_once(env.team_runtime(llm, harness=built))
     return handle.turn_id
@@ -304,7 +302,7 @@ async def test_task_row_changed_by_the_turn_is_not_locked_during_the_turn(env) -
 async def _enter_plan_mode(env: TeamPg) -> int:
     """会话进入 Plan Mode：先有一个已完成的回合，计划挂在它名下，返回计划 ID。"""
     async with env.sessions() as db:
-        store = DatabaseSessionStore(db)
+        store = LeaseTestStore(db)
         turn_id = await start_lead_turn(
             db, env.session_id, env.user_id, env.workspace_id, "先规划", "owner-plan"
         )

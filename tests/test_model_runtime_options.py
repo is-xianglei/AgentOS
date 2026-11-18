@@ -210,7 +210,9 @@ async def test_turbo_never_runs_teammates():
     runtime.configuration = TurnConfiguration.for_lead(
         None, tools=platform_tools(), subagents=None, mode_slug="turbo"
     )
-    runtime.sessions = SimpleNamespace(get_required=AsyncMock(return_value=_session()))
+    source = SimpleNamespace(session=_session(), latest_turn_id=None, agent=None)
+    runtime.uow = None
+    runtime.requests = SimpleNamespace(read=AsyncMock(return_value=source))
     runtime._resolve_scope = AsyncMock()
     runtime._configure_agent = AsyncMock()
     with pytest.raises(AgentException, match="极速模式不能运行团队成员"):

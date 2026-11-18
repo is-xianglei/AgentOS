@@ -168,7 +168,7 @@ async def test_last_cycle_with_unread_hands_over_to_successor(
 
 async def test_launch_resolution_failure_fails_activation_and_notifies_lead(env) -> None:
     runtime = env.team_runtime(
-        _ScriptedLLM(), lead=lambda db, user_id, workspace_id: _FailingLead()
+        _ScriptedLLM(), lead=lambda user_id, workspace_id: _FailingLead()
     )
 
     await _spawn(env)

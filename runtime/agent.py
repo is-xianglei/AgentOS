@@ -1,12 +1,13 @@
 """主 Agent 运行时：请求阶段准入、人工交互的决定与取消，以及后台执行的装配。
 
-准入只把用户发言入队（docs/short-transaction-design.md §8.3）：会话有活跃回合时注入它，没有时建 queued 回合，
-提交后把唤醒提示交给本进程调度器；调度器认领之后经 launch_turn 启动后台执行（§9）。
-人工交互的决定与取消各是一个写脚本（runtime/scripts/interaction.py，§11.2、§11.3），经工作单元网关提交后立即返回：
+本运行时不持有数据库会话（docs/short-transaction-design.md §5.6、§16.1）：请求路径的读写经请求网关（requests），
+后台执行的每个时点经属于本执行的工作单元网关，回合配置与模型解析各是一次读脚本。
+准入只把用户发言入队（§8.3）：会话有活跃回合时注入它，没有时建 queued 回合，网关提交后把唤醒提示交给本进程调度器；
+调度器认领之后经 launch_turn 启动后台执行（§9）。
+人工交互的决定与取消各是一个写脚本（runtime/scripts/interaction.py，§11.2、§11.3），经请求网关提交后立即返回：
 请求里不执行任何工具、不认领租约；已决定的回合回到待认领，由调度器认领后在事务之外接着执行本批工具。
-后台执行体是 runtime/lead.py 的 LeadExecution：不持有数据库会话，每个时点经工作单元网关落库
-（§6.2）。本运行时只在准备阶段用自己的数据库会话读回合配置（读完即结束事务）。
-回合配置（模型、工具边界、Agent 绑定、委派目录）见 turn_config，工具执行见 tool_execution，回合循环见 lead_loop。
+后台执行体是 runtime/lead.py 的 LeadExecution（§6.2）。回合配置（模型、工具边界、Agent 绑定、委派目录）见 turn_config，
+工具执行见 tool_execution，回合循环见 lead_loop。
 """
 
 from __future__ import annotations
@@ -17,9 +18,6 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from agent.service import AgentDefinitionService
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
 from core.events import ORCHESTRATOR_ACTOR
@@ -33,7 +31,6 @@ from harness.app.ports import (
     SubAgentLauncher,
     ToolCallReviewer,
 )
-from harness.app.session_port import SessionStore, StoredSession
 from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
@@ -45,7 +42,7 @@ from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.calls import RunCalls
 from runtime.execution import (
     RunLeases,
-    admit_and_hint,
+    admitted_handle,
     launch_turn_execution,
     stream_cursor,
     write_detached_run_end,
@@ -59,12 +56,19 @@ from runtime.scripts.interaction import (
     decide_interaction,
     interaction_turn,
 )
-from runtime.scripts.admission import NewSession, open_session
+from runtime.scripts.activation import read_teammate_source
+from runtime.scripts.admission import (
+    MessageTarget,
+    NewSession,
+    admit_message,
+    open_session,
+    preview_message,
+)
 from runtime.scripts.calls import TurnResults
 from runtime.scripts.turn import load_turn_start
-from runtime.subagent import SessionFactory, TeammateLaunch
+from runtime.subagent import TeammateLaunch
 from runtime.turn_config import TurnConfiguration, configure_turn
-from session.service import TurnClaim, TurnStart
+from session.service import SessionView, TurnClaim, TurnStart
 from tools.actions import UnitOfWorkFactory
 
 logger = logging.getLogger(__name__)
@@ -75,14 +79,12 @@ class AgentRuntime:
 
     def __init__(
         self,
-        db: AsyncSession,
         user_id: int | None = None,
         workspace_id: int | None = None,
         llm: ModelClient | None = None,
         *,
         reviewer_for: Callable[[UnitOfWork], ToolCallReviewer],
         memory_for: Callable[[UnitOfWork], MemoryProvider],
-        sessions: SessionStore,
         models: ModelResolver,
         tools: ToolSet,
         tool_resolver: TurnToolResolver,
@@ -92,27 +94,21 @@ class AgentRuntime:
         requests: RequestUnitOfWork,
         hints: SchedulerHints,
         leases: RunLeases,
-        session_factory: SessionFactory,
-        rebuild: Callable[[AsyncSession], AgentRuntime],
     ):
         """初始化 Agent 主运行时依赖，具体实现全部由组装根（harness/bootstrap.py）注入。
 
-        llm 是注入的模型客户端，注入后不再按会话解析模型，后台重建运行时时随之传递；
+        llm 是注入的模型客户端，注入后不再按会话解析模型；
         reviewer_for、memory_for 按本执行的工作单元网关构造审核员（权限判定经读脚本）与记忆 Provider；
-        models 按会话解析主模型与压缩模型；tools 是平台工具集，tool_resolver 在后台执行里每回合解析一次
-        作用域工具；compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
+        models 是模型解析器（读脚本取工作区模型配置，不绑定会话）；tools 是平台工具集，tool_resolver 在后台
+        执行里每回合解析一次作用域工具；compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
         subagents 是 Agent 工具用的子代理启动器；unit_of_work 按事件总线构造属于本执行的工作单元网关；
-        requests 是请求路径上的写入口（建会话、人工交互的决定与取消）：不属于任何执行、没有事件出口，
-        唤醒提示提交后交给调度器；
-        hints 是本进程调度器的提示口：准入与交互取消提交之后把新建回合的唤醒提示交给它；
-        leases 是回合的租约存储（执行包装层的心跳、offset 预留与收尾经它）；
-        session_factory 为后台执行打开独立数据库会话，rebuild 在其中重建运行时。
+        requests 是请求路径上的读写入口（准入、人工交互的决定与取消）：不属于任何执行、没有事件出口，
+        唤醒提示提交后交给调度器；hints 是本进程调度器的提示口；leases 是回合的租约存储（执行包装层的心跳、
+        offset 预留与收尾经它）。运行时不持有数据库会话：调度器认领后按认领现建一个实例、绑定执行即可。
         """
-        self.db = db
         self.user_id = user_id
         self.workspace_id = workspace_id
         self.llm = llm
-        self.sessions = sessions
         # 压缩快照由执行体条件写回；未解析出压缩模型时调用组装根给的工厂现建。
         self.compact_service = ContextCompaction(default_model=compact_model)
         self.reviewer_for = reviewer_for
@@ -125,8 +121,6 @@ class AgentRuntime:
         self.requests = requests
         self.hints = hints
         self.leases = leases
-        self._session_factory = session_factory
-        self._rebuild = rebuild
         # 按会话配置之前的回合配置：默认 Agent、标准模式；注入客户端时模型取客户端自带的默认参数。
         model = None
         if llm is not None:
@@ -164,20 +158,26 @@ class AgentRuntime:
             workspace_id=self.workspace_id,
         )
 
+    def _read(self) -> Any:
+        """读脚本入口：执行内用本执行的工作单元网关，请求路径用请求网关；都不持有会话。"""
+        if self.uow is not None:
+            return self.uow.read
+        return self.requests.read
+
     async def _configure_agent(
         self,
-        session: StoredSession,
+        session: SessionView,
         resolved: ResolvedScope | None = None,
         *,
         calls: RunCalls | None = None,
     ) -> None:
         """按会话绑定刷新回合配置；解析出压缩模型与阈值时同步给上下文压缩。
 
-        resolved 是后台执行本回合解析出的作用域工具，calls 是执行体的工具调用落库方式；
-        请求路径都不传：只用平台工具，网关只做校验、不能执行工具。
+        配置经读脚本读、模型经模型解析器解析，各自读完事务即结束。resolved 是后台执行本回合解析出的作用域工具，
+        calls 是执行体的工具调用落库方式；请求路径都不传：只用平台工具，网关只做校验、不能执行工具。
         """
         configuration = await configure_turn(
-            self.db,
+            self._read(),
             session,
             user_id=self.user_id,
             workspace_id=self.workspace_id,
@@ -213,14 +213,15 @@ class AgentRuntime:
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
-        """请求阶段准入:新会话先建会话 → 校验目标 → 事务之外执行 UserPromptSubmit → 用户发言连同附加上下文入队
-        (注入活跃回合或建 queued 回合)→ 校验模型配置 → 提交。
+        """请求阶段准入：新会话先建会话 → 读脚本校验目标与模型选项 → 事务之外校验模型配置、执行 UserPromptSubmit →
+        写脚本让用户发言连同附加上下文入队（注入活跃回合或建 queued 回合）并写入模型选项。
 
-        准入失败直接以 HTTP 错误返回;成功后提交,把新建回合的唤醒提示交给调度器,由它认领并启动后台执行。
-        会话有活跃回合(执行中、等待审批或待认领)时发言注入它(P1),句柄带 input_id。
-        新会话(session_id 为空)先由一个写脚本建会话并提交:Team 会话先取名单(不可用时报错,不建会话、不执行 hook),
-        同一事务预建运行时团队与 idle 成员。hook 因此总带着真实会话;之后任何一步失败,会话已建、没有输入,
-        与「会话已建、首回合失败」同类,可见、可在该会话里重发。
+        每一步一个工作单元，请求不持有会话（docs/short-transaction-design.md §5.6）：准入失败直接以 HTTP 错误返回；
+        成功后网关提交并把新建回合的唤醒提示交给调度器，由它认领并启动后台执行。会话有活跃回合（执行中、等待审批
+        或待认领）时发言注入它（P1），句柄带 input_id。
+        新会话（session_id 为空）先由一个写脚本建会话并提交：Team 会话先取名单（不可用时报错，不建会话、不执行 hook），
+        同一事务预建运行时团队与 idle 成员。hook 因此总带着真实会话；之后任何一步失败，会话已建、没有输入，
+        与「会话已建、首回合失败」同类，可见、可在该会话里重发。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
@@ -236,62 +237,29 @@ class AgentRuntime:
                     team_definition_id=team_definition_id,
                 ),
             )
-        additional_context = await self._prompt_context(
-            session_id,
-            user_content,
+        target = MessageTarget(
+            session_id=session_id,
+            user_id=self.user_id,
+            workspace_id=self.workspace_id,
             agent_id=agent_id,
             team_definition_id=team_definition_id,
-            model_options=model_options,
+            model_options=model_options or None,
         )
-        # 没有模型选项、没有 Team 时不传对应参数，沿用会话当前设置。
-        admit_kwargs: dict[str, Any] = {}
-        if model_options:
-            admit_kwargs["model_options"] = model_options
-        if team_definition_id is not None:
-            admit_kwargs["team_definition_id"] = team_definition_id
-        if additional_context is not None:
-            admit_kwargs["additional_context"] = additional_context
-        admission = await self.sessions.admit_message(
-            session_id,
-            user_content,
-            self.user_id,
-            self.workspace_id,
-            agent_id,
-            **admit_kwargs,
-        )
-        # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。
+        preview = await self.requests.read(preview_message, target)
+        assert preview.session is not None
+        # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。读完即结束，不夹在写里。
         if self.llm is None:
-            await self._configure_agent(admission.session)
-        return await admit_and_hint(self.db, self.hints, admission)
-
-    async def _prompt_context(
-        self,
-        session_id: int,
-        user_content: str,
-        *,
-        agent_id: int | None,
-        team_definition_id: int | None,
-        model_options: dict[str, Any] | None,
-    ) -> str | None:
-        """UserPromptSubmit（docs/short-transaction-design.md §8.1）：入队之前对这条发言执行一次，附加上下文随输入
-        落库，组装模型请求时追加在它入史的消息之后，续跑不再执行。
-
-        先按准入的规则读一次目标会话（校验不通过直接报错、不执行 hook），再结束读事务：hook 可能要等外部服务，
-        不夹在事务里。极速模式不执行。
-        """
-        assert self.user_id is not None and self.workspace_id is not None
-        mode = await self.sessions.message_mode(
-            session_id,
-            self.user_id,
-            self.workspace_id,
-            agent_id,
-            team_definition_id,
-            model_options,
+            await self._configure_agent(preview.session)
+        additional_context = None
+        if preview.options.mode_slug != "turbo":
+            # UserPromptSubmit 在事务之外（§8.1）：hook 可能要等外部服务。极速模式不执行。
+            additional_context = await apply_user_prompt_hooks(
+                session_id, UserMessage(text=user_content).text
+            )
+        admitted = await self.requests.write(
+            None, admit_message, target, user_content, additional_context
         )
-        await self.db.commit()
-        if mode == "turbo":
-            return None
-        return await apply_user_prompt_hooks(session_id, UserMessage(text=user_content).text)
+        return admitted_handle(admitted)
 
     async def teammate_launch(
         self,
@@ -311,19 +279,14 @@ class AgentRuntime:
             raise AgentException.message("缺少可信用户或工作区上下文")
         # 先解析作用域工具（MCP 走网络），再读库：网络往返不落在读事务里。
         resolved = await self._resolve_scope()
-        session = await self.sessions.get_required(session_id)
-        await self._configure_agent(session, resolved)
+        source = await self._read()(read_teammate_source, session_id, self.workspace_id, agent_id)
+        await self._configure_agent(source.session, resolved)
         if self.configuration.turbo:
             raise AgentException.message("极速模式不能运行团队成员，请切换标准模式后再给它发消息")
         parent_names = self.configuration.tools.names
         grant = self.configuration.gateway.scoped
-        if agent_id is not None:
-            config = await self.db.run_sync(
-                lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
-                    self.workspace_id,
-                    agent_id,
-                )
-            )
+        if source.agent is not None:
+            config = source.agent
             spec = build_teammate_spec(config)
             allowed_skill_names = frozenset(config.skill_names)
             scoped: ScopedGrant | None = None
@@ -339,7 +302,7 @@ class AgentRuntime:
             spec=spec,
             user_id=self.user_id,
             workspace_id=self.workspace_id,
-            parent_turn_id=await self.sessions.latest_turn_id(session_id),
+            parent_turn_id=source.latest_turn_id,
             parent_allowed_tool_names=parent_names,
             allowed_skill_names=allowed_skill_names,
             scoped=scoped,
@@ -441,20 +404,18 @@ class AgentRuntime:
         return cancelled.suspension
 
     async def launch_turn(self, claim: TurnClaim) -> ExecutionHandle:
-        """调度器认领了回合（租约已提交）：在独立数据库会话里重建运行时、启动后台执行；待认领的新回合
-        从头跑，人工交互已决定的回合接着执行挂起时那一批工具（§11.3），租约过期的回合按最后提交的阶段续跑（§6.3）。"""
-        session_factory, rebuild = self._session_factory, self._rebuild
+        """调度器认领了回合（租约已提交）：本运行时绑定这次执行、启动后台执行；待认领的新回合从头跑，人工交互已决定的
+        回合接着执行挂起时那一批工具（§11.3），租约过期的回合按最后提交的阶段续跑（§6.3）。运行时由团队运行时按认领
+        现建，不跨执行复用，也不持有数据库会话。"""
 
         async def body(bus: RunStreamBus) -> None:
-            async with session_factory() as db:
-                runtime = rebuild(db)
-                runtime.bind_execution(bus, claim.owner)
-                if claim.fresh:
-                    await runtime._produce(claim.session_id, claim.turn_id)
-                elif claim.interaction:
-                    await runtime._produce_interaction(claim.session_id, claim.turn_id)
-                else:
-                    await runtime._produce_orphan(claim.session_id, claim.turn_id)
+            self.bind_execution(bus, claim.owner)
+            if claim.fresh:
+                await self._produce(claim.session_id, claim.turn_id)
+            elif claim.interaction:
+                await self._produce_interaction(claim.session_id, claim.turn_id)
+            else:
+                await self._produce_orphan(claim.session_id, claim.turn_id)
 
         return await launch_turn_execution(
             turn_id=claim.turn_id,
@@ -472,14 +433,9 @@ class AgentRuntime:
         resolved: ResolvedScope,
         fences: TurnFences,
     ) -> LeadExecution:
-        """准备阶段（§6.2 preparing）：按会话解析回合配置，读配置用本运行时的数据库会话，读完即结束事务；
-        作用域工具已在读事务之外解析好。之后的执行体不持有数据库会话。"""
+        """准备阶段（§6.2 preparing）：按会话解析回合配置，配置与模型各是一次读脚本；作用域工具已在读之外解析好。"""
         calls = self.turn_calls(fences, start.session.agent_id, resolved.policies)
-        try:
-            await self._configure_agent(start.session, resolved, calls=calls)
-        finally:
-            # 读配置的事务到此为止：执行体在事务之外调模型、执行工具。
-            await self.db.rollback()
+        await self._configure_agent(start.session, resolved, calls=calls)
         return self.lead_execution(fences, calls)
 
     def turn_calls(

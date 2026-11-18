@@ -40,10 +40,9 @@ from memory.repository import MemoryRepository
 from memory.service import MEMORY_CATALOG_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS, MemoryService
 from runtime import execution
 from session.models import SessionMessage, SessionRecord
-from session.actions import DatabaseSessionStore
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
 from tests.fixtures.harness_factory import bind_test_execution, make_agent_runtime
-from tests.fixtures.lead_turns import complete_lead_turn, start_lead_turn
+from tests.fixtures.lead_turns import LeaseTestStore, complete_lead_turn, start_lead_turn
 from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -243,7 +242,7 @@ async def _extract_turn(shared: _Shared, ids, session_id: int, llm: _FakeLLM) ->
     """按真实完成路径建一个已完成 Turn 并入队提取 Job，再用 Runner 走 prepare/extract/apply。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
+        service = LeaseTestStore(db)
         turn_id = await start_lead_turn(
             db, session_id, user_id, workspace_id, "请记住团队发布约定", "owner-extract"
         )
@@ -398,7 +397,7 @@ async def _run_turn(
     ]
 
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
+        service = LeaseTestStore(db)
         termination = await service.finish_turn_execution(session_id, turn_id, owner)
         await service.release_turn_lease(turn_id, owner)
         await db.commit()

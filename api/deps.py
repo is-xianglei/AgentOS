@@ -1,21 +1,19 @@
 """HTTP 请求的公共依赖：工作单元网关、鉴权读脚本与按请求装配的应用层入口。
 
-请求不持有数据库会话（docs/short-transaction-design.md §5.6）：数据库只经 get_uow 给出的网关执行事务脚本，
-鉴权依赖各是一个读脚本。get_db 只剩 get_agent_service 在用（发言准入与轮次取消仍借请求会话，§18 第 10 步后半收口）。
+请求不持有数据库会话（docs/short-transaction-design.md §5.6）：数据库只经网关执行事务脚本——get_uow 给出不属于任何
+执行的网关，get_request_uow 给出要唤醒运行的写入口（发言准入、人工交互的决定与取消、轮次取消）；鉴权依赖各是一个读脚本。
 """
 
 from typing import Annotated
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import service as auth_scripts
 from auth.actions import access_token_workspace_id, read_access_token
 from auth.service import AuthenticatedUser
 from core.config import settings
 from core.errors import AgentException
-from database.engine import get_db
 from harness.app.agent_service import AgentService
 from harness.app.mcp_admin import McpAdminService
 from harness.app.uow_port import DetachedUnitOfWork, RequestUnitOfWork
@@ -24,7 +22,6 @@ from workspace import service as workspace_scripts
 
 security = HTTPBearer(auto_error=False)
 SecurityCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(security)]
-DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
 
 
 async def get_uow() -> DetachedUnitOfWork:
@@ -140,18 +137,16 @@ PlatformAdmin = Annotated[AuthenticatedUser, Depends(get_current_platform_admin)
 
 
 async def get_agent_service(
-    db: DatabaseSession,
     requests: RequestUnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> AgentService:
-    """按请求经组装根装配 AgentService：运行时绑定本次请求的可信用户、工作区与请求网关（轮次取消经它）。
+    """按请求经组装根装配 AgentService：运行时绑定本次请求的请求网关与可信用户、工作区，不持有数据库会话。
 
     具体的运行时类只在组装根 harness/bootstrap.py 出现，路由只认 AgentService。
     """
     return default_harness().agent_service(
-        db,
-        requests=requests,
+        requests,
         user_id=current_user.id,
         workspace_id=workspace_id,
     )
@@ -185,7 +180,6 @@ __all__ = [
     "get_current_platform_admin",
     "get_current_user",
     "get_current_workspace_id",
-    "get_db",
     "get_mcp_admin_service",
     "get_request_uow",
     "get_uow",

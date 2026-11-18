@@ -18,13 +18,14 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 系统指令、消息与工具不变。
 §18 第 9 步按同一条重新生成子代理情况：运行记录先排闸门再一次写建出、带根运行的围栏，指回父调用，结束一次写，
 不再有 db.commit；系统指令、消息与工具不变。
+§18 第 10 步只改驱动：运行时不再收数据库会话，构造时不再传会话替身；字面量逐字不变。
 """
 
 import hashlib
 import json
 import logging
 import tempfile
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
@@ -639,28 +640,6 @@ class _FakeLLM:
         )
 
 
-class _FakeDb:
-    """数据库会话替身：只记事务动作，读写都由打桩的仓储与服务完成。
-
-    run_sync 是第 2 步过渡写法的替身：把自身交给已改同步的数据层，自身不记账（不是事务动作）。
-    """
-
-    def __init__(self, world: _World) -> None:
-        self._world = world
-
-    async def commit(self) -> None:
-        self._world.record("db.commit")
-
-    async def rollback(self) -> None:
-        self._world.record("db.rollback")
-
-    async def flush(self) -> None:
-        self._world.record("db.flush")
-
-    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return fn(self, *args, **kwargs)
-
-
 class _FakeMemory:
     """记忆 Provider 替身：召回与继承都返回固定结果并记录调用。"""
 
@@ -1051,7 +1030,6 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     fakes.continuations = case.stop_continuations
     _install(monkeypatch, fakes, {"max_tool_iterations": case.max_tool_iterations})
     runtime = make_agent_runtime(
-        _FakeDb(world),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         llm=_FakeLLM(world, "agent", "claude-golden", "本周周报如下。"),

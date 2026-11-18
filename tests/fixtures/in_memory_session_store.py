@@ -1,11 +1,10 @@
-"""会话存储端口的内存实现：不连数据库，供测试替换数据库实现 DatabaseSessionStore。
+"""会话现场的内存实现：不连数据库，是内存工作单元（tests/fixtures/in_memory_uow.py）解释事务脚本时读写的数据。
 
-实现运行时请求路径用到的 SessionStore 方法：追加消息，会话与轮次的读写，发消息准入的最小入队语义（没有活跃回合时
-建 queued 回合、有则记为排队的发言），以及认领、隔离租约的最小语义；加载本轮上下文与写压缩快照留给内存工作单元（tests/fixtures/in_memory_uow.py）
-解释 lead 回合的事务脚本时使用。租约的 offset、心跳与回收（TurnLeaseStore）
-属执行包装层，不在这里实现。语义对齐数据库实现：上下文是「最新快照 + 水位之后的消息」，
-记忆正文与输入带的 UserPromptSubmit 附加上下文只拼进返回值，返回的消息内容都是副本，改写它们不影响已存的消息。
-传回的会话与轮次按 ID 换成本存储自己的记录再改写，所以入参只需满足端口视图。
+会话存储端口（SessionStore）已在 docs/short-transaction-design.md §18 第 10 步退役，运行时只经工作单元网关执行事务脚本；
+这里不再是任何端口的实现，只是那些脚本落在内存里的现场：追加消息，会话与轮次的读写，发消息准入的最小入队语义（没有
+活跃回合时建 queued 回合、有则记为排队的发言），认领、隔离租约的最小语义，加载本轮上下文与写压缩快照。租约的 offset、
+心跳与回收属执行包装层，不在这里实现。语义对齐数据库实现：上下文是「最新快照 + 水位之后的消息」，记忆正文与输入带的
+UserPromptSubmit 附加上下文只拼进返回值，返回的消息内容都是副本，改写它们不影响已存的消息。
 """
 
 from copy import deepcopy
@@ -19,7 +18,7 @@ from core.wake import WakeHint
 
 @dataclass
 class MemorySession:
-    """内存会话，字段覆盖 StoredSession 视图。"""
+    """内存会话，字段覆盖执行体读到的会话视图（SessionView）。"""
 
     id: int
     workspace_id: int | None
@@ -68,7 +67,7 @@ class MemoryMessage:
 
 @dataclass(frozen=True)
 class MemoryAdmission:
-    """内存准入结果，字段覆盖 AdmittedMessage 视图。"""
+    """内存准入结果，字段对齐 session 域的 Admission。"""
 
     session: MemorySession
     turn_id: UUID
@@ -88,7 +87,7 @@ class MemorySnapshot:
 
 
 class InMemorySessionStore:
-    """SessionStore 的内存实现；sessions、turns、messages、snapshots 公开，供测试布置与断言。"""
+    """会话现场；sessions、turns、messages、snapshots 公开，供测试布置与断言。"""
 
     def __init__(self) -> None:
         self.sessions: dict[int, MemorySession] = {}
@@ -112,7 +111,7 @@ class InMemorySessionStore:
         """按写入顺序返回会话的 (role, content)，供断言消息序列。"""
         return [(m.role, m.content) for m in self.messages if m.session_id == session_id]
 
-    # ---- MessageWriter；上下文与快照供内存工作单元（tests/fixtures/in_memory_uow.py）使用 ----
+    # ---- 消息、上下文与快照（内存工作单元解释 lead 回合的脚本时使用） ----
 
     async def add_message(
         self,
@@ -184,7 +183,7 @@ class InMemorySessionStore:
             through_message_id = snapshot_through_id
         return history, current, through_message_id
 
-    # ---- TurnStateStore ----
+    # ---- 会话与轮次；准入与认领供测试布置现场 ----
 
     async def get(self, session_id: int) -> MemorySession | None:
         return self.sessions.get(session_id)
@@ -243,19 +242,6 @@ class InMemorySessionStore:
         )
         session.status = "running"
         return MemoryAdmission(session, turn_id, 0, None, (WakeHint("turn", turn_id),))
-
-    async def message_mode(
-        self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
-        agent_id: int | None = None,
-        team_definition_id: int | None = None,
-        model_options: dict[str, Any] | None = None,
-    ) -> str:
-        """只读模式：请求带的模式优先，否则取会话的模式。"""
-        mode = (model_options or {}).get("mode_slug")
-        return mode or (await self.get_required(session_id)).mode_slug or "standard"
 
     async def latest_turn_id(self, session_id: int) -> UUID | None:
         turns = self._session_turns(session_id)

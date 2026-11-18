@@ -10,16 +10,20 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
-from harness.app.session_port import TurnTermination
-from session.actions import DatabaseSessionStore
 from session.models import SessionRecord, SessionTurnRecord
 from session.repository import SessionRepository
-from session.service import SessionService
+from session.service import SessionService, TurnTermination
+from tests.fixtures.run_sync_session import RunSyncProxy
 
 
-class LeaseTestStore(DatabaseSessionStore):
-    """测试用的会话存储：在端口之外补上调度器认领租约、执行方加锁隔离与交互取消后清租约的写法，
-    让 PG 用例不经调度器、交互脚本也能布置这些现场（生产路径分别是认领脚本、终态脚本与交互脚本）。"""
+class LeaseTestStore(RunSyncProxy):
+    """PG 用例布置现场用的会话服务代理：在调用方的会话里经 run_sync 调用同步的 SessionService（不提交），另补上
+    调度器认领租约、执行方加锁隔离与交互取消后清租约的写法，让用例不经调度器、交互脚本也能布置这些现场（生产路径
+    分别是认领脚本、终态脚本与交互脚本）。"""
+
+    def __init__(self, db: AsyncSession) -> None:
+        super().__init__(db, SessionService)
+        self.db = db
 
     async def claim_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> int:
         """像调度器那样认领租约（待认领的进入 running），返回认领时的 offset；已有持有者时 409。"""

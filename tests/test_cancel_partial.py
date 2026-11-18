@@ -15,7 +15,7 @@ from core.events import (
     subagent_actor,
 )
 from core.run_state import TurnState, fold_all, restore
-from harness.app.session_port import MessageDraft, drafts_after
+from session.service import MessageDraft, drafts_after
 from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
 from runtime.cancel_partial import extract_unsaved_messages
 

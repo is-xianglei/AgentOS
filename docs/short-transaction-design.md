@@ -406,6 +406,10 @@ class UnitOfWork(Protocol):
 | --- | --- |
 | 执行包装层的租约 | `TurnLeases`、`ActivationLeases` 收组装根交来的不属于任何执行的网关（`Harness.turn_leases()` / `activation_leases()`，运行时与团队运行时经构造参数注入、`launch_*_execution` 必填 `leases`），心跳、offset 预留、只读校验、持有者收尾与清租约各是 `runtime/scripts/execution.py` 的一个事务脚本；租约归属由脚本按 owner 条件写校验、不经运行围栏（收尾只看持有者、不看到期，与之前一致）。删除 `lease_store(db)`、`run_in_session` 与模块级 `TURN_LEASES` / `ACTIVATION_LEASES` |
 | 轮次取消 | `cancel_turn(requests, session_id, turn_id)`：读脚本 `read_turn_execution` 看执行状态 → 本进程持有时让任务自己收尾、请求不持有事务地等（以前要显式提交请求会话的只读事务）→ 跨进程或等待超时时，事务之外先从事件流快照取半截回答 → 写脚本 `cancel_turn_execution`（锁轮次行、按落库水位过滤补写、清租约、终态、后继回合）经请求网关提交，唤醒提示提交后交给调度器 → 补写 run_end。`get_agent_service` 改收 `get_request_uow` 给的请求网关 |
+| 发言准入 | 每一步一个工作单元，经请求网关（`runtime/scripts/admission.py`）：新会话写脚本 `open_session` → 读脚本 `preview_message`（`SessionService.preview_message`：按准入规则校验目标与模型选项，交回本次生效的模型选项与会话视图，不写库）→ 事务之外按会话视图解析回合配置与模型（`read_turn_config` 与模型解析器各一次读）、执行 UserPromptSubmit → 写脚本 `admit_message`（复检、入队、写模型选项，唤醒提示随 Outcome 交回、网关提交后交给调度器）。`message_mode` 由 `preview_message` 取代；模型选项的校验与求值拆成不写库的 `model_option_values`，`apply_model_options` 用它写入。准入的提交与提示由网关负责，`admit_and_hint`（显式 commit 请求会话再交提示）删除，句柄由 `admitted_handle` 构造 |
+| 回合配置 | `configure_turn(read, session, ...)` 收读脚本入口：Agent 绑定、可委派目录与 Team 名单是一个读脚本 `runtime/scripts/config.py` 的 `read_turn_config`（一个快照），执行内经本执行的网关、请求路径经请求网关；`load_delegate_catalog` / `load_team_roster` 删除，目录渲染留作纯函数 `render_delegate_catalog` |
+| 运行时不持有会话 | `AgentRuntime`、`WorkflowRuntime` 不再收 `db`、`sessions`、`session_factory`、`rebuild`，收请求网关 `requests`；调度器认领的运行由 `TeamRuntime` 按会话所有者现建运行时、就地绑定执行（不再「独立会话里重建」）。`TeamRuntime` 收不属于任何执行的网关，`_prepare` 读会话所有者是读脚本 `read_session_owner`，`teammate_launch` 的会话、最新回合与成员 Agent 配置是一个读脚本 `read_teammate_source`。`Harness.sessions` 字段删除，`session_factory` 只交给网关 |
+| 端口退役 | `harness/app/session_port.py`（SessionStore、MessageWriter、TurnStateStore、TurnLeaseStore、StoredSession、StoredMessage、AdmittedMessage、PartialLoader）与转发器 `session/actions.py`（DatabaseSessionStore）删除；仍有用的值类型 TurnExecutionState、TurnTermination、MessageDraft、drafts_after 并入 `session/service.py`。`api/deps.py` 的 `get_db`、`DatabaseSession` 与 `database/engine.py` 的 `get_db` 删除 |
 
 ## 6. 运行、写者槽与执行阶段
 
@@ -1151,13 +1155,13 @@ Workflow 回合逐步落库与续跑：
 | 项 | 现在 | 目标 |
 | --- | --- | --- |
 | UnitOfWork、DetachedUnitOfWork、RequestUnitOfWork、Outcome、RunFence、RunLease、SchedulerHints；WakeHint | — | 新增，端口在 `harness/app/uow_port.py`，WakeHint 是 `core/wake.py` 的纯值；实现 `database/uow.py`（SqlUnitOfWork、DetachedSqlUnitOfWork、RequestSqlUnitOfWork），只在组装根实例化。RequestUnitOfWork 第 10 步加入（§5.1） |
-| SessionStore 及窄端口（`harness/app/session_port.py`） | 运行时经它读写会话，绑定 AsyncSession | 退役：运行时经网关执行 `runtime/scripts/` 的脚本，脚本直接用各域 Service；测试替身挪到网关层。第 8 步：人工交互路径改走事务脚本，`lock_required`、`ensure_interaction_resumable`、`claim_turn_lease`、`lock_owned_turn`、`cancel_interaction_turn`、`release_turn_for_detached_end` 从端口删除；前置提交加了 `message_mode`（发言提交前的读）与 `input_turn`（发言接口按输入跟随）。第 9 步：Workflow 执行体与子代理运行器改走工作单元网关，`runtime_model_options`（`SessionOptionsReader`）、`get_turn`、`get_turn_required`、`started_text`、`complete_workflow_turn`、`fail_workflow_turn` 与 `StoredTurn` 从端口删除 |
+| SessionStore 及窄端口（`harness/app/session_port.py`） | 运行时经它读写会话，绑定 AsyncSession | 已退役（第 10 步，模块与转发器 DatabaseSessionStore 删除）：运行时经网关执行 `runtime/scripts/` 的脚本，脚本直接用各域 Service；测试替身挪到网关层（内存工作单元按脚本名解释到内存现场）。第 8 步：人工交互路径改走事务脚本，`lock_required`、`ensure_interaction_resumable`、`claim_turn_lease`、`lock_owned_turn`、`cancel_interaction_turn`、`release_turn_for_detached_end` 从端口删除；前置提交加了 `message_mode`（发言提交前的读）与 `input_turn`（发言接口按输入跟随）。第 9 步：Workflow 执行体与子代理运行器改走工作单元网关，`runtime_model_options`（`SessionOptionsReader`）、`get_turn`、`get_turn_required`、`started_text`、`complete_workflow_turn`、`fail_workflow_turn` 与 `StoredTurn` 从端口删除 |
 | LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具。第 5 步已删 TeamMailbox（`Harness.team_mailbox`）；第 7 步已删 LeadInbox 与过渡的 LeadWaker（`Harness.lead_inbox`、`Harness.lead_waker`） |
 | MemoryProvider | 见 §12 | recall / inherited 自管；on_turn_completed 同步、在终态脚本里 |
 | ModelResolver | 按会话构造（`harness/bootstrap.py:194`） | 不绑会话：resolve 内部用读脚本取工作区模型配置，再建客户端。第 9 步：组装根加 `model_resolver()`（每次独立短会话查完即关），子代理运行器用它；请求路径与 lead 准备阶段仍按会话构造。第 10 步统一成唯一形态：`DatabaseModelResolver(read)` 收读脚本入口，经读脚本 `model_service.service.select_model_endpoint` 取端点值对象（`ProviderEndpoint`，构造器 `build_resolved_model` 随之改收它），读完事务即结束、建客户端在事务之外；Harness.models 是 `Callable[[ScriptReader], ModelResolver]`，`Harness.model_resolver()` 用不属于任何执行的网关的 read 构造，回合配置、准入校验、子代理、记忆选择器与 Memory Job 共用。删除 `_ShortSessionModels` 与 `ModelLookup`（记忆选择器改收 ModelResolver） |
 | SubAgentLauncher.run | 无围栏 | 加 `fence: RunFence`；第 9 步实现时另加 `bus: RunBus`（子运行的写失租时经它停止父执行）与 `parent: ToolCallKey`（父调用，运行记录指回它），去掉 `parent_turn_id`（即 `fence.run_id`） |
 | CompactSnapshotWriter | 绑会话的写入器 | 运行时交给 ContextCompaction 的条件写回回调（§12） |
-| Harness 字段（`harness/bootstrap.py:190-204`） | sessions、memory、models、permissions、lead_inbox 是 `Callable[[AsyncSession], …]`；`rebuild(db)` 闭包 | 不再收 AsyncSession；加 `unit_of_work(bus)`、`scheduler`；删 `rebuild` |
+| Harness 字段（`harness/bootstrap.py:190-204`） | sessions、memory、models、permissions、lead_inbox 是 `Callable[[AsyncSession], …]`；`rebuild(db)` 闭包 | 不再收 AsyncSession；加 `unit_of_work(bus)`、`scheduler`；删 `rebuild`。第 10 步实际形状：字段 `session_factory`（只交给网关）、`scheduler`、`memory: (UnitOfWork, DetachedUnitOfWork, ModelResolver) → MemoryProvider`、`models: ScriptReader → ModelResolver`；方法 `unit_of_work(bus)`、`detached_uow()`、`request_uow()`、`model_resolver()`、`turn_leases()`、`activation_leases()`；运行时工厂 `agent_runtime(requests, …)` / `workflow_runtime(requests, …)` / `agent_service(requests, …)` 收请求网关；`sessions` 与 `rebuild` 已删 |
 | ToolContext（`harness/domain/tool.py:149-174`） | db 必填；team | 删 db、team；加 read、fence。第 5 步：team 已删，read 已加（ScriptReader），db 改可空（队友没有长事务，只剩 lead 专用的 Agent、WritePlan 经 `require_db()` 用，第 6 步删）。第 6 步：db 与 `require_db()` 已删；fence 不进 ToolContext，账本写的围栏由 RunCalls 持有。第 9 步：fence 进 ToolContext（Agent 工具交给子运行），另加 call（这次调用的账本键），bus 改为 RunBus，三者都由工具网关从绑定注入 |
 
 导入禁令照旧成立：runtime 不导入 repository 与 memory 包（`runtime/scripts` 只调 Service，记忆经端口），网关不导入 feature 包（围栏函数在组装根注册）。
@@ -1198,13 +1202,13 @@ Workflow 回合逐步落库与续跑：
 
 | 黄金 | 变不变 | 在哪一步（§18） | 原因 |
 | --- | --- | --- | --- |
-| `tests/test_react_loop_golden.py` | 变 | 2（只换替身）、5、6、7、8、9 | 固化了 commit / flush / rollback 的先后与工具记录状态流转（文件头 `:8-12`）。第 6 步写账本列时，两个恢复情况预置的 awaiting 记录替身（`_main_world`）要补账本字段（审批后执行要读写 attempt）。目标架构的落库序列是「工作单元：脚本名、围栏、提交、提交后事件」，另有阶段推进、账本新列、收件认领、队友历史行、task_snapshot 移到提交之后。发给模型的请求与返回值不变。第 8 步：恢复情况改由「决定脚本 + 调度器认领 + 执行体接着执行本批」驱动（journal、事件与日志变），终态脚本多一次收尾暂停点；请求不变。第 9 步前置修正：提问被取消补回会话快照与 turn_end（只这一个情况）；第 9 步：走到终态的主 Agent 情况多一条打断子运行，一次性子代理情况的 journal 换成「先排闸门 → 带根围栏建记录 → 账本带围栏 → 带根围栏结束」；请求、事件、工具记录、返回值不变 |
+| `tests/test_react_loop_golden.py` | 变 | 2（只换替身）、5、6、7、8、9、10 | 固化了 commit / flush / rollback 的先后与工具记录状态流转（文件头 `:8-12`）。第 6 步写账本列时，两个恢复情况预置的 awaiting 记录替身（`_main_world`）要补账本字段（审批后执行要读写 attempt）。目标架构的落库序列是「工作单元：脚本名、围栏、提交、提交后事件」，另有阶段推进、账本新列、收件认领、队友历史行、task_snapshot 移到提交之后。发给模型的请求与返回值不变。第 8 步：恢复情况改由「决定脚本 + 调度器认领 + 执行体接着执行本批」驱动（journal、事件与日志变），终态脚本多一次收尾暂停点；请求不变。第 9 步前置修正：提问被取消补回会话快照与 turn_end（只这一个情况）；第 9 步：走到终态的主 Agent 情况多一条打断子运行，一次性子代理情况的 journal 换成「先排闸门 → 带根围栏建记录 → 账本带围栏 → 带根围栏结束」；请求、事件、工具记录、返回值不变。第 10 步：运行时不再持有会话，主 Agent 16 种情况的 journal 里准备阶段的 `db.rollback` 换成读脚本 `uow.read read_turn_config`（去掉这两条之后逐条相同），其余观测逐字不变 |
 | `tests/test_role_context_golden.py` | 变，只在事务动作与队友历史写回 | 2（只换替身）、5、6、7、9 | 记录 `db.commit` 与写回的成员 history；系统指令、消息、工具不变。第 9 步：子代理 run 情况的 journal 换成带根围栏的建记录与结束 |
-| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、5、6、7、8、9 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步。第 5 步：队友情况的事务记录变化（周期末整段写回 history 与 db.commit 换成逐个工作单元的记账），记忆的观测（召回与继承的查询参数、系统指令与消息）不变。第 9 步：同 react_loop；删 subagent/run_missing_parent_turn（子运行必有根运行，这种输入已无法表达） |
+| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、5、6、7、8、9、10 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步。第 5 步：队友情况的事务记录变化（周期末整段写回 history 与 db.commit 换成逐个工作单元的记账），记忆的观测（召回与继承的查询参数、系统指令与消息）不变。第 9 步：同 react_loop；删 subagent/run_missing_parent_turn（子运行必有根运行，这种输入已无法表达）。第 10 步：同 react_loop（主 Agent 16 种情况，只有 journal 的这一处） |
 | `tests/test_tool_spec_golden.py` | 变 | 3、9 | ToolPolicy 新增 replay：`EXPECTED_POLICY_FIELDS` 与每个内置工具的策略字典变化（观测 `_policy_dict` 要加该字段，`:86-94`）；工具描述与参数不变。第 9 步：Agent 的 replay never → reconcile |
 | `tests/test_mcp_tool_golden.py` | 变 | 3 | MCP 工具恒为 never 是新的对外行为，审批推导矩阵的观测补 replay 字段（`:137-149`） |
-| `tests/test_agent_service_golden.py` | 变 | 7 | 运行时是替身，HTTP 契约本身不动；P1 定为注入，「运行中再发言」从 409 变为注入，相应情况按新产出生成。第 7 步已重新生成：send/agent_runtime_conflict 换成 send/running_session_injected，其余 50 种情况逐字不变。第 10 步只换替身：`get_uow` 换成把脚本交给同一数据库会话替身的网关，SSE 跟随替身多收一个读入口并忽略，51 种情况 EXPECTED 逐字不变 |
-| `tests/test_model_request_golden.py` | 预期不变，第 6 步复核 | 6 | 请求形状不变；若有情况的历史里含失败回合，未完成标记（§13.3）会进请求，届时重新生成。第 6 步已复核：没有情况的历史含失败回合，EXPECTED 未变（只改驱动） |
+| `tests/test_agent_service_golden.py` | 变 | 7 | 运行时是替身，HTTP 契约本身不动；P1 定为注入，「运行中再发言」从 409 变为注入，相应情况按新产出生成。第 7 步已重新生成：send/agent_runtime_conflict 换成 send/running_session_injected，其余 50 种情况逐字不变。第 10 步只换替身：`get_uow` 换成把脚本交给同一数据库会话替身的网关，SSE 跟随替身多收一个读入口并忽略，51 种情况 EXPECTED 逐字不变；10B 删 `get_db`，原依赖位置换成 `get_request_uow`（替身给出同一个数据库会话替身、按原口径记 commit / rollback），仍逐字不变 |
+| `tests/test_model_request_golden.py` | 预期不变，第 6 步复核 | 6、10（只改驱动） | 请求形状不变；若有情况的历史里含失败回合，未完成标记（§13.3）会进请求，届时重新生成。第 6 步已复核：没有情况的历史含失败回合，EXPECTED 未变（只改驱动）。第 10 步只改驱动：模型解析器收读入口、Memory Job 读取段经网关替身、运行时收请求网关，270 种情况逐字不变 |
 | `tests/test_tool_review_golden.py` | 审核结论不变；观测会变 | 6 | 审核链不动，只是在读脚本取数后于脚本外调用。但它观测「实际执行时传给网关的参数」，账本键要由调用方把 tool_use id 交给网关（`ToolGateway.run` / `start_call`），executions 与 start_calls 随之多一个参数；替身网关的 start_call 签名也要加参数。随第 6 步的工具执行改造一起重新生成。第 8 步前置提交：挂起的续跑状态不再带 UserPromptSubmit 附加上下文，重新生成 |
 
 **替身替换**：三份黄金的数据库替身（`test_react_loop_golden.py:606`、`test_role_context_golden.py:611`、`test_memory_port_golden.py:418-419`）
@@ -1217,7 +1221,7 @@ EXPECTED 在 7aad15f..1627748 期间一处未改）；之后各步才因行为�
 第 2 步按上述原因替换」。
 替身触达已改同步的数据层的其他黄金同样在第 2 步只换替身、EXPECTED 逐字不变：tool_review、tool_spec（批次 A），
 model_request（模型选择与连通性测试）、agent_service（Workflow 前置校验，HTTP 契约不动）（批次 B）；mcp_tool 不触达数据层，未改。
-`tests/fixtures/in_memory_session_store.py` 随会话存储端口退役删除，`tests/fixtures/harness_factory.py` 改为提供网关与调度器。
+`tests/fixtures/in_memory_session_store.py` 原计划随会话存储端口退役删除；第 10 步实际保留：它已不是任何端口的实现，而是内存工作单元（`tests/fixtures/in_memory_uow.py`）按脚本名解释事务脚本时读写的内存现场（准入、本轮上下文、压缩快照、Workflow 计划），删掉它就要把这些现场搬进内存工作单元本身，换来的只是改名；不需要数据库的端到端单测（in_memory、scoped_tools、mcp_runtime、mcp_bindings、workflow）都依赖它。`tests/fixtures/harness_factory.py` 改为提供网关与调度器，运行时工厂的第一个参数是请求网关。
 
 ## 18. 分阶段上线
 

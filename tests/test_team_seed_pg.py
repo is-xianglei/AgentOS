@@ -44,6 +44,7 @@ from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
 from tests.fixtures.harness_factory import harness_for_tests, make_agent_runtime
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.shared_uow import SharedConnectionRequests
 from tests.fixtures.team_pg import apply_tool, team_pg_env
 from tests.test_team_mailbox_pg import _Shared
 from user.models import UserRecord
@@ -158,16 +159,16 @@ def _fake_turn_launch(monkeypatch: pytest.MonkeyPatch) -> None:
 async def _start_team_session(env: SimpleNamespace) -> int:
     """经主运行时准入新建 Team 会话（建出 queued 的首个 lead 回合），再把回合结束、会话置回 idle，
     模拟首个 lead 回合已经结束。"""
+    runtime = make_agent_runtime(
+        SharedConnectionRequests(env.shared.session),
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        llm=_FakeLLM(),
+        harness=harness_for_tests(session_factory=env.shared.session),
+    )
+    handle = await runtime.start(None, "开工", team_definition_id=env.definition_id)
+    assert handle.input_id is None
     async with env.shared.session() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            llm=_FakeLLM(),
-            harness=harness_for_tests(session_factory=env.shared.nested),
-        )
-        handle = await runtime.start(None, "开工", team_definition_id=env.definition_id)
-        assert handle.input_id is None
         await db.execute(
             update(SessionRecord).where(SessionRecord.id == handle.session_id).values(status="idle")
         )
@@ -257,17 +258,15 @@ async def test_start_rolls_back_when_member_agent_disabled(
         await db.commit()
     before = await _session_count(env)
 
-    async with env.shared.session() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            llm=_FakeLLM(),
-            harness=harness_for_tests(session_factory=env.shared.nested),
-        )
-        with pytest.raises(AgentException) as exc_info:
-            await runtime.start(None, "开工", team_definition_id=env.definition_id)
-        await db.rollback()
+    runtime = make_agent_runtime(
+        SharedConnectionRequests(env.shared.session),
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        llm=_FakeLLM(),
+        harness=harness_for_tests(session_factory=env.shared.session),
+    )
+    with pytest.raises(AgentException) as exc_info:
+        await runtime.start(None, "开工", team_definition_id=env.definition_id)
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.details == {"member": "reviewer", "agent_id": env.agents["reviewer"]}
@@ -285,18 +284,16 @@ async def test_start_rolls_back_session_when_seeding_fails(
     monkeypatch.setattr(TeamService, "seed_roster", _boom)
     before = await _session_count(env)
 
-    async with env.shared.session() as db:
-        runtime = make_agent_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            llm=_FakeLLM(),
-            harness=harness_for_tests(session_factory=env.shared.nested),
-        )
-        with pytest.raises(AgentException, match="预建失败"):
-            await runtime.start(None, "开工", team_definition_id=env.definition_id)
-        # 建会话的写脚本遇到异常整体回滚：会话已 flush 但随之撤销。
-        await db.rollback()
+    runtime = make_agent_runtime(
+        SharedConnectionRequests(env.shared.session),
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        llm=_FakeLLM(),
+        harness=harness_for_tests(session_factory=env.shared.session),
+    )
+    # 建会话的写脚本遇到异常整体回滚：会话已 flush 但随之撤销。
+    with pytest.raises(AgentException, match="预建失败"):
+        await runtime.start(None, "开工", team_definition_id=env.definition_id)
 
     assert await _session_count(env) == before
 
@@ -385,18 +382,17 @@ async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_
     llm, log = _FakeLLM(), _LeadLog()
     harness = team.harness()
 
-    def _lead(db: Any, user_id: int, workspace_id: int) -> _Lead:
+    def _lead(user_id: int, workspace_id: int) -> _Lead:
         real = make_agent_runtime(
-            db, user_id=user_id, workspace_id=workspace_id, harness=harness, llm=llm
+            user_id=user_id, workspace_id=workspace_id, harness=harness, llm=llm
         )
         return _Lead(real, log)
 
     runtime = team.team_runtime(llm, lead=_lead, harness=harness)
-    async with team.sessions() as db:
-        lead = make_agent_runtime(
-            db, user_id=team.user_id, workspace_id=team.workspace_id, harness=harness, llm=llm
-        )
-        handle = await lead.start(None, "开工", team_definition_id=committed.definition_id)
+    lead = make_agent_runtime(
+        user_id=team.user_id, workspace_id=team.workspace_id, harness=harness, llm=llm
+    )
+    handle = await lead.start(None, "开工", team_definition_id=committed.definition_id)
     session_id = handle.session_id
     team.extra_sessions.add(session_id)
     async with team.sessions() as db:

@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 from core.errors import AgentException
 from core.events import ORCHESTRATOR_ACTOR, BusEvent, RuntimeEvent, StreamEvent
 from core.wake import WakeHint
-from harness.app.session_port import TurnTermination
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult
@@ -35,7 +34,7 @@ from interaction.service import InteractionService
 from permission.service import PermissionService
 from plan.service import PlanService
 from session.models import SessionRecord, SessionTurnRecord
-from session.service import SessionService
+from session.service import SessionService, TurnTermination
 from tools.models import ToolCallRecord
 from tools.service import ToolService
 from workspace.service import WorkspaceService

@@ -19,9 +19,8 @@ from runtime.scripts import admission as admission_module
 from runtime.agent import AgentRuntime
 from session import api as session_api
 from session.schemas import SessionSendMessageRequest
-from session.service import SessionService
+from session.service import MessagePreview, ModelOptionsView, SessionService
 from tests.fixtures.request_uow import ScriptGateway
-from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
@@ -332,55 +331,22 @@ class _Log:
     calls: list[tuple[str, Any]] = field(default_factory=list)
 
 
-class _Sessions:
-    """会话存储替身：记下准入各步与 prepare_for_message 的入参。"""
+class _Requests:
+    """请求网关替身：在替身会话上执行真实的准入脚本（open_session、preview_message、admit_message），
+    提交时记一笔，写脚本交回的唤醒提示在提交之后记一笔（交给调度器）。"""
 
     def __init__(self, log: _Log) -> None:
         self.log = log
 
-    async def message_mode(self, session_id, user_id, workspace_id, *args: Any) -> str:
-        self.log.calls.append(("mode", session_id))
-        return "standard"
-
-    async def admit_message(self, session_id, content, user_id, workspace_id, agent_id, **kwargs):
-        self.log.calls.append(("prepare", (session_id, agent_id, kwargs)))
-        turn_id = uuid4()
-        return SimpleNamespace(
-            session=SimpleNamespace(id=session_id or 42),
-            turn_id=turn_id,
-            start_offset=0,
-            input_id=None,
-            wake=(WakeHint("turn", turn_id),),
-        )
-
-
-class _Hints:
-    def __init__(self, log: _Log) -> None:
-        self.log = log
-
-    def hint(self, wake: WakeHint) -> None:
-        self.log.calls.append(("hint", wake.kind))
-
-
-class _Db(RunSyncSession):
-    def __init__(self, log: _Log) -> None:
-        super().__init__()
-        self.log = log
-
-    async def commit(self) -> None:
-        self.log.calls.append(("commit", None))
-
-
-class _OpenUow:
-    """建新会话的工作单元替身：在替身会话上执行真实的 open_session 脚本，提交时记一笔。"""
-
-    def __init__(self, log: _Log) -> None:
-        self.log = log
+    async def read(self, script: Any, /, *args: Any) -> Any:
+        return script(object(), *args)
 
     async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
         assert fence is None
         outcome = script(object(), *args)
         self.log.calls.append(("uow.commit", script.__name__))
+        for wake in outcome.wake:
+            self.log.calls.append(("hint", wake.kind))
         return outcome.value
 
 
@@ -411,12 +377,39 @@ def _install_team_fakes(
             log.calls.append(("seed", (session_id, kwargs)))
 
     class _NewSessions:
+        """会话服务替身：建会话、准入前的读与入队各记一笔。"""
+
         def __init__(self, db: Any) -> None:
             pass
 
         def open_for_message(self, content: str, user_id: int, workspace_id: int, **kwargs: Any):
             log.calls.append(("open", (content, kwargs)))
             return SimpleNamespace(id=42)
+
+        def preview_message(self, session_id: int, *args: Any) -> Any:
+            log.calls.append(("mode", session_id))
+            view = SimpleNamespace(id=session_id, mode_slug="standard")
+            return MessagePreview(
+                session=view,  # type: ignore[arg-type]
+                options=ModelOptionsView(_WORKSPACE_ID, 3, "standard", "fast", None, {}),
+            )
+
+        def admit_message(
+            self, session_id, content, user_id, workspace_id, agent_id, workflow_id,
+            model_options, team_definition_id, additional_context,
+        ) -> Any:
+            kwargs = {}
+            if team_definition_id is not None:
+                kwargs["team_definition_id"] = team_definition_id
+            log.calls.append(("prepare", (session_id, agent_id, kwargs)))
+            turn_id = uuid4()
+            return SimpleNamespace(
+                session=SimpleNamespace(id=session_id),
+                turn_id=turn_id,
+                start_offset=0,
+                input_id=None,
+                wake=(WakeHint("turn", turn_id),),
+            )
 
     monkeypatch.setattr(admission_module, "TeamDefinitionService", _Definitions)
     monkeypatch.setattr(admission_module, "TeamService", _Teams)
@@ -425,18 +418,14 @@ def _install_team_fakes(
 
 
 def _start_runtime(log: _Log) -> AgentRuntime:
-    """绕过组装根只测准入顺序：注入客户端，不解析回合配置；后台执行体被替换，不会运行。"""
+    """绕过组装根只测准入顺序：注入客户端，不解析回合配置；准入的每一步经请求网关替身执行真实脚本。"""
     runtime = AgentRuntime.__new__(AgentRuntime)
-    runtime.db = _Db(log)
     runtime.user_id = 3
     runtime.workspace_id = _WORKSPACE_ID
     runtime.llm = object()
-    runtime.sessions = _Sessions(log)
-    runtime.hints = _Hints(log)
-    runtime._session_factory = object()
-    runtime._rebuild = object()
     runtime.bus = object()
-    runtime.requests = _OpenUow(log)
+    runtime.uow = None
+    runtime.requests = _Requests(log)
     return runtime
 
 
@@ -448,10 +437,10 @@ async def test_start_new_team_session_seeds_roster_with_session_before_hook(
 
     await _start_runtime(log).start(None, "开工", team_definition_id=5)
 
-    # 新会话先由一个写脚本取名单、建会话、预建团队并提交；之后才读目标会话、执行 UserPromptSubmit、入队。
+    # 新会话先由一个写脚本取名单、建会话、预建团队并提交；之后才读目标会话、执行 UserPromptSubmit、入队写。
     assert [op for op, _ in log.calls] == [
         *("roster", "open", "seed", "uow.commit"),
-        *("mode", "commit", "prepare", "commit", "hint"),
+        *("mode", "prepare", "uow.commit", "hint"),
     ]
     assert log.calls[0][1] == (5, _WORKSPACE_ID)
     assert log.calls[1][1] == ("开工", {"agent_id": None, "team_definition_id": 5})
@@ -460,7 +449,7 @@ async def test_start_new_team_session_seeds_roster_with_session_before_hook(
         {"team_name": "周报小组", "members": roster.members, "creator_id": "3"},
     )
     assert log.calls[4][1] == 42
-    assert log.calls[6][1] == (42, None, {"team_definition_id": 5})
+    assert log.calls[5][1] == (42, None, {"team_definition_id": 5})
 
 
 async def test_start_existing_team_session_does_not_reseed(monkeypatch: pytest.MonkeyPatch) -> None:

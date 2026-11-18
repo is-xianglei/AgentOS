@@ -20,7 +20,7 @@ from typing import Any
 
 from core.events import ActorRole
 from core.run_state import ActorState, Block, TurnState
-from harness.app.session_port import MessageDraft
+from session.service import MessageDraft
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
 from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
 

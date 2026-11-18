@@ -1,15 +1,14 @@
 """回合配置：一次运行按会话绑定解析出的模式、Agent 绑定、工具边界与模型，解析后不再变化。
 
-configure_turn 负责查库与解析模型，TurnConfiguration 只是结果；运行时、循环策略、工具执行与人工交互
+configure_turn 负责读配置（读脚本）与解析模型，TurnConfiguration 只是结果；运行时、循环策略、工具执行与人工交互
 都读同一份配置，不再各自持有一组可变的 active_* 属性。
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from agent.service import AgentDefinitionService, AgentRuntimeConfig
+from agent.service import AgentRuntimeConfig, DelegateCatalogEntry
 from core.errors import AgentException
 from harness.app.ports import (
     ModelClient,
@@ -18,14 +17,20 @@ from harness.app.ports import (
     ResolvedModel,
     SubAgentLauncher,
 )
-from harness.app.session_port import StoredSession
 from harness.app.tool_resolver import ResolvedScope
 from harness.app.tool_set import ToolSet
 from harness.domain.prompts.team import render_team_roster
 from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
-from harness.domain.tool import ScopedGrant, ToolBinding, ToolProfile, select_scoped
+from harness.domain.tool import (
+    ScopedGrant,
+    ScriptReader,
+    ToolBinding,
+    ToolProfile,
+    select_scoped,
+)
 from model_service.policy import TURBO_ALLOWED_TOOLS
-from team.service import TeamService
+from runtime.scripts.config import read_turn_config
+from session.service import SessionView
 from tools.actions import CallBinding, ToolGateway
 
 # Team 会话的成员由名单固定：本回合可见工具去掉建团队与派生队友，按名查策略的全集不裁。
@@ -257,7 +262,7 @@ class TurnConfiguration:
             return self.tools.only(*PLAN_MODE_ALLOWED_TOOLS)
         return self.tools.without("ExitPlanMode", "WritePlan")
 
-    def model_override(self, session: StoredSession) -> str | None:
+    def model_override(self, session: SessionView) -> str | None:
         """本次 LLM 调用要覆盖的模型名；None 表示使用解析器给出的场景模型。
 
         数据库模型服务端点自带模型名，不再用 Agent 或会话上的模型名覆盖。
@@ -268,7 +273,7 @@ class TurnConfiguration:
             return self.agent_model_name
         return session.model_name
 
-    def round_settings(self, session: StoredSession) -> ModelSettings:
+    def round_settings(self, session: SessionView) -> ModelSettings:
         """本轮调用参数：场景默认参数，叠加 Agent 或会话指定的模型名。"""
         base = self.require_model().settings
         override = self.model_override(session)
@@ -287,8 +292,8 @@ class TurnConfiguration:
 
 
 async def configure_turn(
-    db: AsyncSession,
-    session: StoredSession,
+    read: ScriptReader,
+    session: SessionView,
     *,
     user_id: int | None,
     workspace_id: int | None,
@@ -299,8 +304,10 @@ async def configure_turn(
     injected: ModelClient | None = None,
     resolved: ResolvedScope | None = None,
 ) -> TurnConfiguration:
-    """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界；db 只用来读配置（读完由调用方结束事务）。
+    """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
+    read 是读脚本入口（工作单元网关的 read）：Agent 绑定、可委派目录与 Team 名单在一个读脚本里读完（runtime/scripts/
+    config.py），事务随即结束；模型解析经 models（另一次读），两者都不持有调用方的会话。
     models、tools、subagents 由运行时转交组装根注入的模型解析器、平台工具集与子代理启动器；
     binding 是执行体的工具调用落库方式，请求路径为 None（网关只做校验，不能执行工具）。
     injected 是构造运行时注入的客户端：此时不解析模型，模型参数取客户端自带的默认值，
@@ -308,6 +315,16 @@ async def configure_turn(
     resolved 是后台执行体本回合解析出的作用域工具；None 表示只用平台工具（请求路径不解析）。
     """
     mode_slug = getattr(session, "mode_slug", "standard")
+    session_agent_id = getattr(session, "agent_id", None)
+    if session_agent_id is not None and workspace_id is None:
+        raise AgentException.message("缺少可信工作区上下文")
+    source = await read(
+        read_turn_config,
+        getattr(session, "id", 0),
+        workspace_id,
+        session_agent_id,
+        getattr(session, "team_definition_id", None),
+    )
     compact_model: ResolvedModel | None = None
     compact_threshold: int | None = None
     database_model = False
@@ -330,26 +347,18 @@ async def configure_turn(
         "compact_threshold": compact_threshold,
         "database_model": database_model,
     }
-    session_agent_id = getattr(session, "agent_id", None)
-    if session_agent_id is None:
+    if source.agent is None:
         # 只有默认 Agent 能委派,可委派目录只在这个分支加载;Team 会话的 lead 也是默认 Agent。
-        delegate_catalog = await load_delegate_catalog(db, workspace_id)
-        team_roster = await load_team_roster(db, session)
+        team_roster = None
+        if source.roster is not None:
+            team_roster = render_team_roster(source.roster)
         return TurnConfiguration.for_lead(
             binding,
-            delegate_catalog=delegate_catalog,
+            delegate_catalog=render_delegate_catalog(source.delegate_catalog),
             team_roster=team_roster,
             **model_fields,
         )
-    if workspace_id is None:
-        raise AgentException.message("缺少可信工作区上下文")
-    agent = await db.run_sync(
-        lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
-            workspace_id,
-            session_agent_id,
-        )
-    )
-    return TurnConfiguration.for_agent(binding, agent, **model_fields)
+    return TurnConfiguration.for_agent(binding, source.agent, **model_fields)
 
 
 def _scoped_binding(agent: AgentRuntimeConfig | None, mode_slug: str) -> ToolBinding:
@@ -361,16 +370,11 @@ def _scoped_binding(agent: AgentRuntimeConfig | None, mode_slug: str) -> ToolBin
     return agent.tool_binding()
 
 
-async def load_delegate_catalog(db: AsyncSession, workspace_id: int | None) -> str | None:
+def render_delegate_catalog(entries: Sequence[DelegateCatalogEntry]) -> str | None:
     """渲染默认 Agent 的可委派 Agent 目录:当前工作区每个已启用的 Agent 占一行。
 
     没有可信工作区或工作区里没有已启用的 Agent 时返回 None,系统提示不注入该段。
     """
-    if workspace_id is None:
-        return None
-    entries = await db.run_sync(
-        lambda sync_db: AgentDefinitionService(sync_db).list_delegate_catalog(workspace_id)
-    )
     lines: list[str] = []
     for entry in entries:
         # 描述可能含换行,压成一行,保证目录里一个 Agent 只占一行。
@@ -386,14 +390,3 @@ async def load_delegate_catalog(db: AsyncSession, workspace_id: int | None) -> s
     if not lines:
         return None
     return "\n".join(lines)
-
-
-async def load_team_roster(db: AsyncSession, session: StoredSession) -> str | None:
-    """渲染 Team 会话的成员名单：取自会话的运行时团队成员（建会话时的快照），不读 Team 定义。
-
-    非 Team 会话返回 None，回合工具与系统提示都不变；会话替身可能没有该属性，按未绑定处理。
-    """
-    if getattr(session, "team_definition_id", None) is None:
-        return None
-    members = await db.run_sync(lambda sync_db: TeamService(sync_db).list_roster(session.id))
-    return render_team_roster([(member.name, member.role) for member in members])

@@ -5,7 +5,8 @@
 - 注册是一个组合脚本：建工作区失败时用户一并回滚，不留半截数据；
 - 夹着外部 I/O 的接口（模型服务的手动测试）在事务外测试，测试期间配置被改过则条件写回报 409、结果不记；
 - 请求期间（外部 I/O 与 SSE 跟随）本测试的连接没有 idle in transaction；
-- 模型解析经读脚本取工作区模型配置，不持连接跨模型调用。
+- 模型解析经读脚本取工作区模型配置，不持连接跨模型调用；
+- 发言准入与轮次取消各是「读脚本 → 事务之外的动作 → 写脚本」，UserPromptSubmit 期间不持有事务。
 """
 
 import asyncio
@@ -21,7 +22,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from api.deps import get_uow
+import hooks as hooks_module
+from api.deps import get_request_uow, get_uow
 from core.events import RunEvent
 from database import uow as uow_module
 from harness.adapters.models.resolver import DatabaseModelResolver
@@ -29,7 +31,9 @@ from harness.app.uow_port import DetachedUnitOfWork
 from model_service import actions as model_actions
 from model_service.models import ModelProviderRecord
 from model_service.schemas import ModelTestResponse
+from hooks import HookContext, HookEvent, HookOutcome, HookRegistry
 from runtime import turn_follow
+from session import api as session_api
 from session.models import SessionRecord
 from session.service import SessionService
 from tests.fixtures.team_pg import TeamPg, cleanup, idle_in_transaction, team_pg_env
@@ -70,6 +74,7 @@ class Http:
 
     client: httpx.AsyncClient
     gateway: RecordingGateway
+    app: Any = None
     accounts: list[tuple[int, int]] = field(default_factory=list)
 
     async def register(self, username: str) -> dict[str, Any]:
@@ -98,7 +103,7 @@ async def http(env: TeamPg, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Ht
     monkeypatch.setattr(turn_follow, "STREAM_BLOCK_MS", 100)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        holder = Http(client, gateway)
+        holder = Http(client, gateway, app)
         try:
             yield holder
         finally:
@@ -359,3 +364,98 @@ async def test_model_resolver_reads_endpoint_by_script_and_holds_no_connection(
     assert (resolved.settings.model_id, resolved.client.provider) == ("workspace-model", "openai")
     assert resolved.provider_record_id is not None
     assert during_call == (0, None)
+
+
+# ---------- 发言准入与轮次取消：每一步一个工作单元，请求不持有事务 ----------
+
+
+@dataclass
+class RecordingRequests:
+    """真实的请求网关外面记下每次读写的脚本名（准入与取消经它）。"""
+
+    inner: Any
+    calls: list[tuple[str, str]] = field(default_factory=list)
+
+    async def write(self, fence: Any, script: Callable[..., Any], /, *args: Any) -> Any:
+        self.calls.append(("write", script.__name__))
+        return await self.inner.write(fence, script, *args)
+
+    async def read(self, script: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(("read", script.__name__))
+        return await self.inner.read(script, *args, **kwargs)
+
+
+async def _own_session(env: TeamPg, account: dict[str, Any]) -> int:
+    async with env.sessions() as db:
+        session = SessionRecord(
+            title="准入",
+            status="idle",
+            user_id=account["user"]["id"],
+            workspace_id=account["workspace_id"],
+        )
+        db.add(session)
+        await db.commit()
+        return session.id
+
+
+async def test_message_admission_and_cancel_hold_no_transaction(
+    env: TeamPg, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """发言接口：校验目标与模型选项、回合配置各是一次读，入队是一次写，UserPromptSubmit 夹在读与写之间，执行期间
+    本测试的连接没有停在事务中；建出的 queued 回合随即可取消，取消也是「读 → 写」，期间同样不持有事务。"""
+    account = await http.register(f"uowadmit-{_suffix()}")
+    session_id = await _own_session(env, account)
+    requests = RecordingRequests(env.harness().request_uow())
+    http.app.dependency_overrides[get_request_uow] = lambda: requests
+    during_hook: list[int] = []
+
+    async def hook(ctx: HookContext) -> HookOutcome:
+        requests.calls.append(("hook", "UserPromptSubmit"))
+        during_hook.append(await _idle_in_transaction(env))
+        return HookOutcome(additional_context="[补充]")
+
+    registry = HookRegistry()
+    registry.register(HookEvent.USER_PROMPT_SUBMIT, hook)
+    monkeypatch.setattr(hooks_module, "_registry", registry)
+    # 准入之后的流式跟随换成直接结束：本用例只看准入与取消的工作单元。
+    monkeypatch.setattr(session_api, "follow_execution", _no_follow)
+
+    sent = await http.client.post(
+        "/api/sessions/messages",
+        json={"session_id": session_id, "content": "你好", "mode_slug": "standard"},
+        headers=_bearer(account),
+    )
+    assert sent.status_code == 200, sent.text
+    turn_id = await env.scalar(
+        "SELECT id FROM session_turns WHERE session_id = :s AND status = 'queued'", s=session_id
+    )
+    admitted = list(requests.calls)
+    requests.calls.clear()
+
+    cancelled = await http.client.post(
+        f"/api/sessions/{session_id}/turns/{turn_id}/cancel", headers=_bearer(account)
+    )
+
+    # 校验目标与模型选项（读）→ 按会话解析回合配置、校验模型配置（读）→ hook（事务之外）→ 入队（写）。
+    assert admitted == [
+        ("read", "preview_message"),
+        ("read", "read_turn_config"),
+        ("hook", "UserPromptSubmit"),
+        ("write", "admit_message"),
+    ]
+    assert during_hook == [0]
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["data"]["status"] == "interrupted"
+    assert requests.calls == [
+        ("read", "read_turn_execution"),
+        ("write", "cancel_turn_execution"),
+    ]
+    stored = await env.scalar(
+        "SELECT additional_context FROM session_inputs WHERE session_id = :s", s=session_id
+    )
+    assert stored == "[补充]"
+    assert await _idle_in_transaction(env) == 0
+
+
+async def _no_follow(handle: Any, read: Any) -> Any:
+    yield {"type": "run_started", "turn_id": str(handle.turn_id)}

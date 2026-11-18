@@ -95,7 +95,7 @@ def _install_launch_fakes(
 
 def _team_runtime() -> TeamRuntime:
     return TeamRuntime(
-        session_factory=_unused,
+        uow=_unused,
         runners=_unused,
         teammates=_unused,
         lead=_unused,

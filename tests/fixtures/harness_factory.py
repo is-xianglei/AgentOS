@@ -1,7 +1,8 @@
 """测试专用装配辅助：经组装根构造运行时，按需覆盖个别依赖。
 
-运行时的构造参数全部必填，由组装根统一注入；测试不再直接 ``AgentRuntime(db, ...)``，
-而是经这里的函数走 harness/bootstrap.py 的同一套工厂，只把要替换的依赖作为关键字覆盖传入。
+运行时的构造参数全部必填，由组装根统一注入；测试不直接 ``AgentRuntime(...)``，而是经这里的函数走
+harness/bootstrap.py 的同一套工厂，只把要替换的依赖作为关键字覆盖传入。运行时不持有数据库会话：请求路径的读写
+经第一个参数给的请求网关（不给时用装配的 request_uow()，测试默认装配下一打开会话就报错）。
 ``harness`` 参数可传入 ``dataclasses.replace(default_harness(), ...)`` 换掉整类实现。
 不传时显式关掉作用域工具来源（``scoped_tools=()``），测试不碰网络和数据库；
 需要作用域工具时传 ``replace(default_harness(), scoped_tools=(假来源,))``。
@@ -36,7 +37,7 @@ class RecordingHints:
 
 
 class _NoDatabase:
-    """测试默认装配的会话工厂：一打开就报错，没有显式接数据库的测试不会悄悄连上开发库。"""
+    """测试默认装配的会话工厂：一打开就报错，没有显式接数据库的测试不会悄悄连上测试库。"""
 
     async def __aenter__(self) -> Any:
         raise AssertionError("测试默认装配没有数据库：需要时传自己的 session_factory 或工作单元网关")
@@ -47,7 +48,7 @@ class _NoDatabase:
 
 def harness_for_tests(**overrides: Any) -> Harness:
     """测试默认装配：进程默认装配，但不带作用域工具来源，调度器提示口换成只记录的替身；
-    会话工厂换成一打开就报错的替身（工作单元网关、后台执行的独立会话、模型查找都经它）。
+    会话工厂换成一打开就报错的替身（三种工作单元网关、租约存储与模型解析器的读都经它）。
 
     overrides 按字段替换（如接上测试自己的 session_factory）。
     """
@@ -60,17 +61,18 @@ def harness_for_tests(**overrides: Any) -> Harness:
 
 
 def make_agent_runtime(
-    db: Any,
+    requests: Any = None,
     *,
     user_id: int | None = None,
     workspace_id: int | None = None,
     harness: Harness | None = None,
     **overrides: Any,
 ) -> AgentRuntime:
-    """经组装根装配主 Agent 运行时；overrides 可含 llm、reviewer、memory、sessions。"""
-    return (harness or harness_for_tests()).agent_runtime(
-        db, user_id=user_id, workspace_id=workspace_id, **overrides
-    )
+    """经组装根装配主 Agent 运行时；requests 是请求网关（替身或真实网关），overrides 可含 llm、reviewer、memory。"""
+    built = harness or harness_for_tests()
+    if requests is None:
+        requests = built.request_uow()
+    return built.agent_runtime(requests, user_id=user_id, workspace_id=workspace_id, **overrides)
 
 
 def make_subagent_runner(
@@ -109,17 +111,18 @@ def make_teammate_runner(
 
 
 def make_workflow_runtime(
-    db: Any,
+    requests: Any = None,
     *,
     user_id: int | None = None,
     workspace_id: int | None = None,
     harness: Harness | None = None,
     **overrides: Any,
 ) -> WorkflowRuntime:
-    """经组装根装配 Workflow 运行时；overrides 可含 llm、sessions。"""
-    return (harness or harness_for_tests()).workflow_runtime(
-        db, user_id=user_id, workspace_id=workspace_id, **overrides
-    )
+    """经组装根装配 Workflow 运行时；requests 同 make_agent_runtime，overrides 可含 llm。"""
+    built = harness or harness_for_tests()
+    if requests is None:
+        requests = built.request_uow()
+    return built.workflow_runtime(requests, user_id=user_id, workspace_id=workspace_id, **overrides)
 
 
 def platform_tools() -> Any:
@@ -133,25 +136,25 @@ def install_runtime_classes(
     agent: Any = None,
     workflow: Any = None,
 ) -> None:
-    """让组装根按请求装配出替身运行时：替身类按 ``cls(db, user_id=..., workspace_id=...)`` 构造。
+    """让组装根按请求装配出替身运行时：替身类按 ``cls(requests, user_id=..., workspace_id=...)`` 构造。
 
     替换的是 Harness 的两个装配方法，get_agent_service 与 AgentService 的真实装配链路不变；
-    构造替身时的参数形状与原先路由直接 new 运行时一致。
+    构造替身时的参数形状与组装根一致（第一个参数是请求网关）。
     """
     if agent is not None:
 
         def _agent_runtime(
-            self: Harness, db: Any, *, user_id: int | None, workspace_id: int | None
+            self: Harness, requests: Any, *, user_id: int | None, workspace_id: int | None
         ) -> Any:
-            return agent(db, user_id=user_id, workspace_id=workspace_id)
+            return agent(requests, user_id=user_id, workspace_id=workspace_id)
 
         monkeypatch.setattr(Harness, "agent_runtime", _agent_runtime)
     if workflow is not None:
 
         def _workflow_runtime(
-            self: Harness, db: Any, *, user_id: int | None, workspace_id: int | None
+            self: Harness, requests: Any, *, user_id: int | None, workspace_id: int | None
         ) -> Any:
-            return workflow(db, user_id=user_id, workspace_id=workspace_id)
+            return workflow(requests, user_id=user_id, workspace_id=workspace_id)
 
         monkeypatch.setattr(Harness, "workflow_runtime", _workflow_runtime)
 

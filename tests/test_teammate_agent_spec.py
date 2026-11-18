@@ -13,8 +13,8 @@ from agent.service import AgentMcpBinding, AgentRuntimeConfig
 from core.errors import AgentException
 from harness.app.subagent_catalog import TEAMMATE_COLLAB_TOOLS, build_teammate_spec
 from harness.domain.roles.subagent import AgentType
-from runtime import agent as agent_module
-from runtime import turn_config as turn_config_module
+from runtime.scripts import activation as activation_scripts
+from runtime.scripts import config as turn_config_module
 from runtime.turn_config import TEAM_SESSION_HIDDEN_TOOLS
 from tests.fixtures.harness_factory import make_subagent_runner, platform_tools
 from tests.fixtures.scoped_tools import FakeScopedSource
@@ -122,7 +122,7 @@ def _install_roster(monkeypatch: pytest.MonkeyPatch) -> None:
 def _team_runtime(monkeypatch: pytest.MonkeyPatch, *, team_definition_id: int | None) -> Any:
     world = _World()
     _install(monkeypatch, world, {})
-    _install_agents(monkeypatch, agent_module, turn_config_module, writer=_AGENT)
+    _install_agents(monkeypatch, activation_scripts, turn_config_module, writer=_AGENT)
     _install_roster(monkeypatch)
     session = world.store.create_session(_SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
     session.team_definition_id = team_definition_id
@@ -174,7 +174,7 @@ async def test_teammate_launch_fails_when_member_agent_unavailable(
         def get_runtime_config(self, workspace_id: int, agent_id: int) -> Any:
             raise AgentException.message("Agent已停用", status_code=409)
 
-    monkeypatch.setattr(agent_module, "AgentDefinitionService", _Disabled)
+    monkeypatch.setattr(activation_scripts, "AgentDefinitionService", _Disabled)
 
     # 激活据此按现有失败路径收尾：成员转 idle，lead 收到「[运行失败]」通知（见 runtime/team.py）。
     with pytest.raises(AgentException, match="Agent已停用"):

@@ -385,8 +385,8 @@ class McpServerSource(Protocol):
 ```
 
   放在应用层而不是适配层：mcp_server 域不能导入 `harness.adapters`（12.1 节），而它要满足这个协议、构造 `McpServerEntry`。
-  实现是 `mcp_server/actions.py` 的 `McpServerCatalog`，经 run_sync 转发给同步的 `McpServerService`，与 `SessionStore` 的
-  实现 `DatabaseSessionStore` 同一种做法。第 2 节说的「经 `session_factory` 开短会话」由实现方负责，
+  实现是 `mcp_server/actions.py` 的 `McpServerCatalog`，每次经不属于任何执行的网关执行一个读脚本（第 10 步前半起，
+  不再经 run_sync 转发给绑定会话的 `McpServerService`）。第 2 节说的「经 `session_factory` 开短会话」由网关负责，
   适配器只认这个协议。
 
 M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：

@@ -24,7 +24,7 @@ from harness.bootstrap import default_harness
 from harness.domain.messages import ToolCall
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolOutput
-from runtime import turn_config as turn_config_module
+from runtime.scripts import config as turn_config_module
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import SequentialOrchestrator
 from session.service import TurnClaim
@@ -42,7 +42,6 @@ from tests.test_scoped_tools import (
     _SESSION_ID,
     _USER_ID,
     _WORKSPACE_ID,
-    _Db,
     _install,
     _main_runtime,
     _NoMemory,
@@ -464,12 +463,11 @@ async def test_workflow_members_each_get_their_own_bound_scoped_tools(
         return runner
 
     runtime = make_workflow_runtime(
-        _Db(),
+        InMemoryUnitOfWork(world.store),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         harness=harness,
         llm=member_llm,
-        sessions=world.store,
     )
     # 成员运行器工厂由组装根注入；这里包一层，记下每个成员收到的 scoped，并注入模型与记录替身。
     runtime._runners = _runner  # type: ignore[assignment]
@@ -498,12 +496,10 @@ async def test_workflow_runtime_gets_resolver_from_harness() -> None:
     runtime = make_workflow_runtime(
         object(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID, harness=harness
     )
-    rebuilt = runtime._rebuild(object())
 
     assert isinstance(runtime.tool_resolver, TurnToolResolver)
     assert runtime.tool_resolver._sources == (source,)
     assert runtime.tool_resolver._platform is harness.tools
-    assert rebuilt.tool_resolver._sources == (source,)
 
 
 async def test_orchestrator_without_resolved_gives_members_no_scoped() -> None:
@@ -544,12 +540,11 @@ async def test_workflow_emits_tool_sources_after_turn_start_only_on_fault(
         return runner
 
     runtime = make_workflow_runtime(
-        _Db(),
+        InMemoryUnitOfWork(world.store),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         harness=harness,
         llm=member_llm,
-        sessions=world.store,
     )
     runtime._runners = _runner  # type: ignore[assignment]
     turn = await _start_turn(world, "跑")

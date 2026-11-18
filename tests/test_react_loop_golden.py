@@ -37,12 +37,16 @@ db.commit 换成逐个工作单元的记账（回合围栏、阶段推进、工�
 §18 第 9 步按同一条重新生成：子代理先排并发闸门再一次写建运行记录，运行记录、工具调用账本与结束都带根运行的围栏
 （不再有 db.flush / db.commit），子运行指回父调用；终态脚本在同一事务里打断根运行下还在跑的子运行
 （run.interrupt_running）。替身随之换成新的运行记录数据层方法；发给模型的请求、事件、工具记录与返回值逐字不变。
+§18 第 10 步按同一条重新生成主 Agent 情况：运行时不再持有数据库会话，准备阶段的回合配置（Agent 绑定、可委派目录、
+Team 名单）从「运行时会话里读、读完 db.rollback」改为一个读脚本 read_turn_config（journal 里 db.rollback 一条换成
+uow.read read_turn_config 一条，位置提前到它所读的数据之前）；替身随之删去运行时的数据库会话替身 _FakeDb。
+发给模型的请求、事件、日志、工具记录与返回值逐字不变。
 """
 
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -669,32 +673,6 @@ class _FakeSyncDb:
     def begin_nested(self) -> Iterator[None]:
         self._world.record("db.begin_nested")
         yield
-
-
-class _FakeDb:
-    """数据库会话替身：记事务动作；按主键读取只服务工具调用记录。
-
-    run_sync 是第 2 步过渡写法的替身：把同步替身交给同步数据层，自身不记账（不是事务动作）。
-    """
-
-    def __init__(self, world: _World) -> None:
-        self._world = world
-        self._sync = _FakeSyncDb(world)
-
-    async def commit(self) -> None:
-        self._world.record("db.commit")
-
-    async def rollback(self) -> None:
-        self._world.record("db.rollback")
-
-    async def flush(self) -> None:
-        self._sync.flush()
-
-    async def get(self, model: type, ident: Any) -> Any:
-        return self._sync.get(model, ident)
-
-    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return fn(self._sync, *args, **kwargs)
 
 
 class _FakeBus:
@@ -1672,7 +1650,6 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
 
 def _main_runtime(case: MainCase, world: _World) -> AgentRuntime:
     runtime = make_agent_runtime(
-        _FakeDb(world),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         llm=_FakeLLM(world, "agent", "claude-loop", case.replies),  # type: ignore[arg-type]

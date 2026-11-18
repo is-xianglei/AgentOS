@@ -13,14 +13,11 @@ import logging
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
-
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException, LeaseLostError
@@ -87,10 +84,6 @@ def _get_concurrency_gate() -> asyncio.Semaphore:
     if _concurrency_gate is None:
         _concurrency_gate = asyncio.Semaphore(max(1, settings.subagent_max_concurrency))
     return _concurrency_gate
-
-
-# 打开一个独立数据库会话的工厂（如 async_sessionmaker），由组装根注入。
-type SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 
 class SubAgentRunnerFactory(Protocol):

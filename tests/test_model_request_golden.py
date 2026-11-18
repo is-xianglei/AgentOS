@@ -699,7 +699,7 @@ class _FakeAgentDefinitionService:
 def _world(monkeypatch: pytest.MonkeyPatch, world: str) -> None:
     _apply(monkeypatch, _WORLD_SETTINGS[world])
     _use_endpoint(monkeypatch, _WORLD_ENDPOINTS[world])
-    monkeypatch.setattr("runtime.turn_config.AgentDefinitionService", _FakeAgentDefinitionService)
+    monkeypatch.setattr("runtime.scripts.config.AgentDefinitionService", _FakeAgentDefinitionService)
     # 环境段含工作目录与日期，固定下来，避免系统提示随运行目录或日期变化。
     monkeypatch.setattr("runtime.lead_loop.date", _FixedDate)
     monkeypatch.setattr("runtime.lead_loop.Path", SimpleNamespace(cwd=lambda: "/srv"))
@@ -714,7 +714,7 @@ class _FixedDate(date):
 async def _configured_agent(session: Any) -> AgentRuntime:
     """经真实 __init__ 与 _configure_agent 解析主 Agent 与压缩客户端，再换掉数据库依赖。"""
     runtime = make_agent_runtime(
-        RunSyncSession(),
+        ScriptUnitOfWork(RunSyncSession()),
         user_id=3,
         workspace_id=2,
         harness=harness_for_tests(models=lambda read: _resolver()),

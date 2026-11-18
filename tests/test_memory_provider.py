@@ -23,7 +23,6 @@ from harness.adapters.memory import builtin_provider as builtin_module
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
-from harness.bootstrap import default_harness
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
 from memory.jobs.service import MemoryJobService
 from memory.recall.actions import MemoryRecallRunner
@@ -41,6 +40,7 @@ from session.service import (
     TurnView,
 )
 from tests.fixtures.harness_factory import (
+    install_unit_of_work,
     make_agent_runtime,
     make_lead_execution,
     make_subagent_runner,
@@ -202,10 +202,8 @@ def test_agent_runtime_defaults_to_builtin_provider() -> None:
 
     memory = runtime.memory_for(uow)
     assert isinstance(memory, BuiltinMemoryProvider)
-    # 默认实现按执行的工作单元网关现建，不随后台执行传递。
-    rebuilt = runtime._rebuild(object())
-    assert isinstance(rebuilt.memory_for(uow), BuiltinMemoryProvider)
-    assert rebuilt.memory_for(uow) is not memory
+    # 默认实现按执行的工作单元网关现建：每次执行绑定各拿一个。
+    assert runtime.memory_for(uow) is not memory
 
 
 async def test_injected_provider_drives_recall_and_turn_write(
@@ -259,44 +257,31 @@ async def test_team_triggered_turn_skips_memory_write(monkeypatch: pytest.Monkey
     SessionService.complete_turn.assert_called_once()  # type: ignore[attr-defined]
 
 
-async def test_injected_provider_survives_background_rebuild(
+async def test_injected_provider_survives_execution_binding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """后台执行用独立数据库会话重建运行时，注入的 Provider 与注入的客户端一样随之传递。"""
-
-    class _Scope:
-        async def __aenter__(self) -> object:
-            return object()
-
-        async def __aexit__(self, *exc_info: object) -> bool:
-            return False
-
+    """调度器认领后同一个运行时绑定执行（不再按新会话重建）：注入的 Provider 与注入的客户端原样沿用。"""
     fake = _FakeMemory()
     llm = object()
-    runtime = make_agent_runtime(
-        SimpleNamespace(commit=AsyncMock()),
-        user_id=3,
-        workspace_id=2,
-        harness=replace(default_harness(), session_factory=_Scope),
-        llm=llm,
-        memory=fake,
-    )
-    rebuilt: list[AgentRuntime] = []
+    runtime = make_agent_runtime(object(), user_id=3, workspace_id=2, llm=llm, memory=fake)
+    produced: list[AgentRuntime] = []
 
     async def _produce(self: AgentRuntime, *args: Any) -> None:
-        rebuilt.append(self)
+        produced.append(self)
 
     async def _launch(*, body: Any, **kwargs: Any) -> None:
         await body(SimpleNamespace())
 
     monkeypatch.setattr(agent_module, "launch_turn_execution", _launch)
     monkeypatch.setattr(AgentRuntime, "_produce", _produce)
+    install_unit_of_work(monkeypatch, lambda bus: object())
 
-    # 调度器认领了准入建的 queued 回合，在独立数据库会话里重建运行时启动执行。
+    # 调度器认领了准入建的 queued 回合：运行时绑定这次执行（事件出口、租约持有者、网关）后启动。
     await runtime.launch_turn(TurnClaim(_TURN_ID, 1, 3, 2, "owner-x", 1, 0, fresh=True))
 
-    assert rebuilt[0].memory_for(object()) is fake
-    assert rebuilt[0].llm is llm
+    assert produced == [runtime] and runtime.lease_owner == "owner-x"
+    assert runtime.memory_for(object()) is fake
+    assert runtime.llm is llm
 
 
 async def test_subagent_inherits_through_injected_provider() -> None:

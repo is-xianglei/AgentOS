@@ -9,7 +9,7 @@ from core.errors import LeaseLostError
 from core.event_bus import RunStreamBus
 from core.events import ORCHESTRATOR_ACTOR, BlockType, RunEvent, StreamEvent, subagent_actor
 from core.run_state import TurnState, fold_all, restore
-from harness.app.session_port import TurnExecutionState
+from session.service import TurnExecutionState
 from runtime import turn_follow
 from runtime.scripts import follow as follow_scripts
 

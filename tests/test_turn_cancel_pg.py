@@ -39,7 +39,6 @@ from harness.domain.tool import ReplayPolicy, ToolCaller
 from runtime import execution, turn_follow
 from runtime.agent import AgentRuntime
 from session.models import SessionRecord, SessionTurnRecord
-from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
 from session.service import SessionService
 from tests.fixtures.harness_factory import RecordingHints, RequestPathBus
@@ -132,7 +131,7 @@ async def _new_turn(shared: _Shared, ids, content: str = "问题") -> tuple[int,
         )
         db.add(session)
         await db.flush()
-        store = DatabaseSessionStore(db)
+        store = LeaseTestStore(db)
         admission = await store.admit_message(session.id, content, user_id, workspace_id)
         await db.commit()
         return session.id, admission.turn_id
@@ -147,7 +146,7 @@ async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
 
 async def _session_status(shared: _Shared, session_id: int) -> str:
     async with shared.session() as db:
-        return (await DatabaseSessionStore(db).get_required(session_id)).status
+        return (await LeaseTestStore(db).get_required(session_id)).status
 
 
 async def _rows(shared: _Shared, session_id: int) -> list[tuple[str, Any]]:
@@ -165,7 +164,7 @@ async def _entries(store, turn_id) -> list[dict[str, Any]]:
 async def _write_steps(shared: _Shared, session_id: int, turn_id, rows, offset: int) -> None:
     """像执行体那样提交已完成的步骤,每条记下写入时事件流已折叠到的 offset(落库水位)。"""
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
+        service = LeaseTestStore(db)
         for role, content in rows:
             await service.add_message(
                 session_id, role, content, turn_id=turn_id, stream_offset=offset
@@ -242,7 +241,7 @@ async def _next_turn_context(shared: _Shared, ids, session_id: int) -> tuple[int
     """取消后马上发下一条消息,返回其消息 ID 与按现有历史加载路径构造的请求 messages。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
+        service = LeaseTestStore(db)
         admission = await service.admit_message(session_id, "下一问", user_id, workspace_id)
         assert admission.input_id is None, "取消之后还有活跃回合"
         await db.commit()
@@ -431,7 +430,7 @@ async def test_cross_process_cancel_restores_partial_from_snapshot(
     # 持有者随后提交终态时被隔离,不会再写消息或改状态。
     with pytest.raises(LeaseLostError):
         async with shared.session() as db:
-            store = DatabaseSessionStore(db)
+            store = LeaseTestStore(db)
             await store.finish_turn_execution(session_id, turn_id, owner, partial=[])
     assert len(await _rows(shared, session_id)) == 4
 
@@ -594,7 +593,7 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
         await _emit_text(bus, session_id, 0, "需要审批")
         await _emit_tool(bus, session_id, 1, "w")
         async with shared.session() as db:
-            service = DatabaseSessionStore(db)
+            service = LeaseTestStore(db)
             message = await service.add_message(
                 session_id,
                 "assistant",
@@ -724,7 +723,7 @@ async def test_detached_run_end_offset_never_reuses_reserved_offsets(pg) -> None
     assert (await _turn(shared, turn_id)).lease_owner is None
     with pytest.raises(LeaseLostError):
         async with shared.session() as db:
-            await DatabaseSessionStore(db).reserve_turn_offsets(turn_id, "owner-a", 1)
+            await LeaseTestStore(db).reserve_turn_offsets(turn_id, "owner-a", 1)
     with pytest.raises(LeaseLostError):
         async with shared.session() as db:
-            await DatabaseSessionStore(db).finish_turn_execution(session_id, turn_id, "owner-a")
+            await LeaseTestStore(db).finish_turn_execution(session_id, turn_id, "owner-a")

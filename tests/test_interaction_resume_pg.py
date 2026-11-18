@@ -105,9 +105,10 @@ async def _request_id(env: TeamPg) -> uuid.UUID:
     )
 
 
-def _runtime(env: TeamPg, db: Any, llm: Any) -> Any:
+def _runtime(env: TeamPg, llm: Any) -> Any:
+    """请求不持有会话：运行时经装配的请求网关（测试引擎）读写。"""
     return make_agent_runtime(
-        db, user_id=env.user_id, workspace_id=env.workspace_id, harness=env.harness(), llm=llm
+        user_id=env.user_id, workspace_id=env.workspace_id, harness=env.harness(), llm=llm
     )
 
 
@@ -115,7 +116,7 @@ async def _resolve(env: TeamPg, llm: Any, payload: dict[str, Any] | None = None)
     """决定接口（AgentService.resume → start_resume）：返回跟随句柄。"""
     request_id = await _request_id(env)
     async with env.sessions() as db:
-        return await _runtime(env, db, llm).start_resume(
+        return await _runtime(env, llm).start_resume(
             env.session_id, request_id, "tool_approval", payload or _ALLOW
         )
 
@@ -238,7 +239,7 @@ async def test_concurrent_identical_decisions_take_effect_once(
 
     async def decide() -> Any:
         async with env.sessions() as db:
-            return await _runtime(env, db, llm).decide(
+            return await _runtime(env, llm).decide(
                 env.session_id, request_id, "tool_approval", _ALLOW
             )
 
@@ -335,15 +336,12 @@ async def test_cancel_while_approved_tool_runs_returns_within_two_seconds(
     await asyncio.wait_for(bash.started.wait(), LIMIT_SECONDS)
 
     started = time.monotonic()
-    async with env.sessions() as db:
-        harness = env.harness()
-        service = harness.agent_service(
-            db,
-            requests=harness.request_uow(),
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-        )
-        termination = await service.cancel_turn(env.session_id, turn_id)
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    harness = env.harness()
+    service = harness.agent_service(
+        harness.request_uow(), user_id=env.user_id, workspace_id=env.workspace_id
+    )
+    termination = await service.cancel_turn(env.session_id, turn_id)
     elapsed = time.monotonic() - started
     frames = await asyncio.wait_for(follower, LIMIT_SECONDS)
     await _settle(env, llm)

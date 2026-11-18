@@ -17,7 +17,7 @@ from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.domain.prompts.lead import DELEGATE_CATALOG_HEADER
 from harness.domain.prompts.team import TEAM_ROSTER_HEADER, render_team_roster
 from harness.domain.roles.assistant import Assistant
-from runtime import turn_config as turn_config_module
+from runtime.scripts import config as turn_config_module
 from runtime.agent import AgentRuntime
 from runtime.turn_config import TEAM_SESSION_HIDDEN_TOOLS, TurnConfiguration
 from tests.fixtures.harness_factory import (
@@ -26,7 +26,7 @@ from tests.fixtures.harness_factory import (
     platform_tools,
     run_lead_loop,
 )
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -82,7 +82,9 @@ def _install_services(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 
 def _runtime(llm: _FakeLLM | None = None) -> AgentRuntime:
-    return make_agent_runtime(RunSyncSession(), user_id=1, workspace_id=2, llm=llm or _FakeLLM())
+    return make_agent_runtime(
+        ScriptUnitOfWork(RunSyncSession()), user_id=1, workspace_id=2, llm=llm or _FakeLLM()
+    )
 
 
 def _session(**overrides: Any) -> SimpleNamespace:

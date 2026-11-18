@@ -137,11 +137,10 @@ def _lead_harness(env: TeamPg, sub_llm: Any, **overrides: Any) -> Harness:
 
 async def _start_lead(env: TeamPg, lead_llm: Any, harness: Harness) -> uuid.UUID:
     """准入建 queued 回合，再由本测试的调度器认领、启动后台执行（不等它结束）。"""
-    async with env.sessions() as db:
-        runtime = make_agent_runtime(
-            db, user_id=env.user_id, workspace_id=env.workspace_id, harness=harness, llm=lead_llm
-        )
-        handle = await runtime.start(env.session_id, "派个子代理去查")
+    runtime = make_agent_runtime(
+        user_id=env.user_id, workspace_id=env.workspace_id, harness=harness, llm=lead_llm
+    )
+    handle = await runtime.start(env.session_id, "派个子代理去查")
     await env.scheduler.run_once(env.team_runtime(lead_llm, harness=harness))
     return handle.turn_id
 
@@ -270,15 +269,12 @@ async def test_cancelled_subagent_run_is_interrupted(env) -> None:  # noqa: F811
     turn_id = await _start_lead(env, _LLM(_calls(_agent())), _lead_harness(env, _LLM(gate)))
     await asyncio.wait_for(gate.reached.wait(), LIMIT_SECONDS)
 
-    async with env.sessions() as db:
-        harness = env.harness()
-        service = harness.agent_service(
-            db,
-            requests=harness.request_uow(),
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-        )
-        await service.cancel_turn(env.session_id, turn_id)
+    # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
+    harness = env.harness()
+    service = harness.agent_service(
+        harness.request_uow(), user_id=env.user_id, workspace_id=env.workspace_id
+    )
+    await service.cancel_turn(env.session_id, turn_id)
 
     assert (await _turn(env, turn_id)).status == "interrupted"
     assert [(row.tool_use_id, row.status) for row in await _runs(env, turn_id)] == [
@@ -460,16 +456,16 @@ def _workflow_runtime(env: TeamPg, merge_llm: Any) -> TeamRuntime:
     """调度器启动回合用的团队运行时：Workflow 会话交给 Workflow 运行时（汇总、路由用 merge_llm）。"""
     built = env.harness()
 
-    def workflow(db: Any, user_id: int, workspace_id: int) -> Any:
+    def workflow(user_id: int, workspace_id: int) -> Any:
         return make_workflow_runtime(
-            db, user_id=user_id, workspace_id=workspace_id, harness=built, llm=merge_llm
+            user_id=user_id, workspace_id=workspace_id, harness=built, llm=merge_llm
         )
 
-    def lead(db: Any, user_id: int, workspace_id: int) -> Any:
+    def lead(user_id: int, workspace_id: int) -> Any:
         raise AssertionError("本组用例只有 Workflow 会话")
 
     return TeamRuntime(
-        session_factory=env.sessions,
+        uow=built.detached_uow(),
         runners=lambda *, bus: built.subagent_runner(bus=bus),
         teammates=built.teammate_runner,
         lead=lead,
@@ -490,15 +486,13 @@ def _inject_members(monkeypatch: pytest.MonkeyPatch, members: _Members) -> None:
 
 async def _start_workflow(env: TeamPg, workflow_id: int, merge_llm: Any) -> uuid.UUID:
     """发消息准入建 queued 回合，再由本测试的调度器认领、启动后台编排（不等它结束）。"""
-    async with env.sessions() as db:
-        runtime = make_workflow_runtime(
-            db,
-            user_id=env.user_id,
-            workspace_id=env.workspace_id,
-            harness=env.harness(),
-            llm=merge_llm,
-        )
-        handle = await runtime.start(env.session_id, "评估这个方案", workflow_id=workflow_id)
+    runtime = make_workflow_runtime(
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+        harness=env.harness(),
+        llm=merge_llm,
+    )
+    handle = await runtime.start(env.session_id, "评估这个方案", workflow_id=workflow_id)
     await env.scheduler.run_once(_workflow_runtime(env, merge_llm))
     return handle.turn_id
 

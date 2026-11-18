@@ -15,8 +15,6 @@ from functools import cache
 from types import MappingProxyType
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from core.config import settings
 from core.errors import AgentException
 from core.event_bus import RunBus
@@ -52,7 +50,6 @@ from harness.app.ports import (
     SubAgentLauncher,
     ToolCallReviewer,
 )
-from harness.app.session_port import SessionStore, TurnTermination
 from harness.app.tool_resolver import TurnToolResolver
 from harness.app.tool_set import ToolSet, register_platform_tools
 from harness.app.uow_port import (
@@ -77,12 +74,11 @@ from runtime.execution import (
     new_lease_owner,
 )
 from runtime.scheduler import RunScheduler
-from runtime.subagent import SessionFactory, SubAgentRunner
+from runtime.subagent import SubAgentRunner
 from runtime.team import TeamRuntime
 from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
-from session.actions import DatabaseSessionStore
-from session.service import fence_turn
+from session.service import TurnTermination, fence_turn
 from team.service import fence_activation
 
 
@@ -251,14 +247,13 @@ def _env_compact_model() -> ResolvedModel:
 
 @dataclass(frozen=True)
 class Harness:
-    """一套完整装配：每个字段是一项可替换的实现，按数据库会话或执行现建的依赖以工厂函数给出。
+    """一套完整装配：每个字段是一项可替换的实现，按执行或读入口现建的依赖以工厂函数给出。
 
     - tools：平台工具集（进程级），按档位裁剪以它为底；按名查策略查本回合的策略全集；
     - scoped_tools：作用域工具来源（如 MCP），主 Agent 运行时每回合经 TurnToolResolver 解析；
       为空时不做任何 I/O，策略全集就是 tools；
-    - session_factory：打开独立数据库会话，后台执行的准备阶段用它，工作单元网关（unit_of_work）也用它开短会话；
+    - session_factory：工作单元网关开短会话的会话工厂，只交给网关（三种网关都由它构造），运行时不持有会话；
     - scheduler：本进程调度器的提示口，网关提交后、准入与取消提交后把唤醒提示交给它；
-    - sessions：按数据库会话构造会话存储（请求路径）；
     - models：按读脚本入口构造模型解析器（经它取工作区模型配置，读完事务即结束，不绑定任何数据库会话）；
       model_resolver() 是唯一的取法，回合配置、准入校验、子代理、记忆选择器与 Memory Job 共用；
     - memory：按本执行的工作单元网关、不属于任何执行的网关（就地执行的提取任务）与模型解析器构造记忆 Provider；
@@ -271,9 +266,8 @@ class Harness:
     """
 
     tools: ToolSet
-    session_factory: SessionFactory
+    session_factory: SessionMaker
     scheduler: SchedulerHints
-    sessions: Callable[[AsyncSession], SessionStore]
     memory: Callable[[UnitOfWork, DetachedUnitOfWork, ModelResolver], MemoryProvider]
     models: Callable[[ScriptReader], ModelResolver]
     main_reviewer: Callable[[PermissionEvaluator], ToolCallReviewer]
@@ -314,24 +308,20 @@ class Harness:
 
     def agent_runtime(
         self,
-        db: AsyncSession,
+        requests: RequestUnitOfWork,
         *,
         user_id: int | None,
         workspace_id: int | None,
         llm: ModelClient | None = None,
         reviewer: ToolCallReviewer | None = None,
         memory: MemoryProvider | None = None,
-        sessions: SessionStore | None = None,
     ) -> AgentRuntime:
-        """装配主 Agent 运行时；llm、reviewer、memory、sessions 是本次调用的显式覆盖项。
+        """装配主 Agent 运行时；llm、reviewer、memory 是本次调用的显式覆盖项。
 
-        审核员与记忆 Provider 按执行的工作单元网关现建（权限判定、召回经它的读脚本）；显式传入时直接用。
-        后台执行在独立数据库会话里重建运行时，只沿用这里显式传入的 llm、memory、sessions；
-        没传的按新会话重新构造，与请求作用域的数据库会话脱钩。审核员不随后台执行传递。
+        requests 是请求路径的读写入口：HTTP 请求给 get_request_uow 的请求网关，调度器认领的后台执行给本装配的
+        request_uow()（后台执行只用它的读准备队友激活，执行内的读写经属于本执行的网关）。审核员与记忆 Provider
+        按执行的工作单元网关现建（权限判定、召回经它的读脚本）；显式传入时直接用。
         """
-        resolved_sessions = sessions
-        if resolved_sessions is None:
-            resolved_sessions = self.sessions(db)
 
         def reviewer_for(uow: UnitOfWork) -> ToolCallReviewer:
             if reviewer is not None:
@@ -343,52 +333,42 @@ class Harness:
                 return memory
             return self.memory_provider(uow)
 
-        def rebuild(background_db: AsyncSession) -> AgentRuntime:
-            return self.agent_runtime(
-                background_db,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                llm=llm,
-                memory=memory,
-                sessions=sessions,
-            )
-
         return AgentRuntime(
-            db,
             user_id=user_id,
             workspace_id=workspace_id,
             llm=llm,
             reviewer_for=reviewer_for,
             memory_for=memory_for,
-            sessions=resolved_sessions,
             models=self.model_resolver(),
             tools=self.tools,
             tool_resolver=self.tool_resolver(),
             compact_model=self.compact_model,
             subagents=self.subagent_launcher(self),
             unit_of_work=self.unit_of_work,
-            requests=self.request_uow(),
+            requests=requests,
             hints=self.scheduler,
             leases=self.turn_leases(),
-            session_factory=self.session_factory,
-            rebuild=rebuild,
         )
 
     def team_runtime(self) -> TeamRuntime:
         """调度器认领到的运行的启动：lead 与 Workflow 回合、队友激活。
 
-        运行以会话所有者的身份执行，lead 运行时、Workflow 运行时、子代理运行器与队友执行体都按本装配现建；
+        运行以会话所有者的身份执行，lead 运行时、Workflow 运行时、子代理运行器与队友执行体都按本装配、按认领现建；
         无状态，每次现建即可。
         """
 
-        def lead(db: AsyncSession, user_id: int, workspace_id: int) -> AgentRuntime:
-            return self.agent_runtime(db, user_id=user_id, workspace_id=workspace_id)
+        def lead(user_id: int, workspace_id: int) -> AgentRuntime:
+            return self.agent_runtime(
+                self.request_uow(), user_id=user_id, workspace_id=workspace_id
+            )
 
-        def workflow(db: AsyncSession, user_id: int, workspace_id: int) -> WorkflowRuntime:
-            return self.workflow_runtime(db, user_id=user_id, workspace_id=workspace_id)
+        def workflow(user_id: int, workspace_id: int) -> WorkflowRuntime:
+            return self.workflow_runtime(
+                self.request_uow(), user_id=user_id, workspace_id=workspace_id
+            )
 
         return TeamRuntime(
-            session_factory=self.session_factory,
+            uow=self.detached_uow(),
             runners=self.subagent_runner,
             teammates=self.teammate_runner,
             lead=lead,
@@ -455,52 +435,34 @@ class Harness:
 
     def workflow_runtime(
         self,
-        db: AsyncSession,
+        requests: RequestUnitOfWork,
         *,
         user_id: int | None,
         workspace_id: int | None,
         llm: ModelClient | None = None,
-        sessions: SessionStore | None = None,
     ) -> WorkflowRuntime:
-        """装配 Workflow 运行时；llm、sessions 是显式覆盖项，只有它们随后台执行传递。"""
-        resolved_sessions = sessions
-        if resolved_sessions is None:
-            resolved_sessions = self.sessions(db)
-
-        def rebuild(background_db: AsyncSession) -> WorkflowRuntime:
-            return self.workflow_runtime(
-                background_db,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                llm=llm,
-                sessions=sessions,
-            )
-
+        """装配 Workflow 运行时；requests 同 agent_runtime，llm 是显式覆盖项。"""
         return WorkflowRuntime(
-            db,
             user_id=user_id,
             workspace_id=workspace_id,
             llm=llm,
-            sessions=resolved_sessions,
             models=self.model_resolver(),
             runners=self.subagent_runner,
             tool_resolver=self.tool_resolver(),
             unit_of_work=self.unit_of_work,
+            requests=requests,
             hints=self.scheduler,
             leases=self.turn_leases(),
-            session_factory=self.session_factory,
-            rebuild=rebuild,
         )
 
     def agent_service(
         self,
-        db: AsyncSession,
-        *,
         requests: RequestUnitOfWork,
+        *,
         user_id: int,
         workspace_id: int,
     ) -> AgentService:
-        """按请求装配应用层入口：运行时绑定本次请求的数据库会话、请求网关与可信用户、工作区。"""
+        """按请求装配应用层入口：运行时绑定本次请求的请求网关与可信用户、工作区，不持有数据库会话。"""
 
         async def _cancel_turn(session_id: int, turn_id: UUID) -> TurnTermination:
             # 取消写经请求网关：后继回合（停止不停放队列）的唤醒提示在提交后交给调度器。
@@ -508,12 +470,12 @@ class Harness:
 
         return AgentService(
             agent_runner=lambda: self.agent_runtime(
-                db,
+                requests,
                 user_id=user_id,
                 workspace_id=workspace_id,
             ),
             workflow_runner=lambda: self.workflow_runtime(
-                db,
+                requests,
                 user_id=user_id,
                 workspace_id=workspace_id,
             ),
@@ -584,13 +546,12 @@ def _scoped_tool_sources() -> tuple[ScopedToolProvider, ...]:
 
 
 def builtin_harness() -> Harness:
-    """内置实现的完整装配：数据库会话存储、内置记忆、数据库 + .env 模型解析、规则链审核员。"""
+    """内置实现的完整装配：工作单元网关、内置记忆、数据库 + .env 模型解析、规则链审核员。"""
     tools = platform_tool_set()
     return Harness(
         tools=tools,
         session_factory=AsyncSessionLocal,
         scheduler=run_scheduler(),
-        sessions=DatabaseSessionStore,
         memory=BuiltinMemoryProvider,
         models=DatabaseModelResolver,
         main_reviewer=lambda permissions: PolicyReviewer.for_main_agent(

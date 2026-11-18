@@ -25,7 +25,6 @@ from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.domain.messages import ToolCall
 from harness.domain.tool import ToolContext
 from runtime.team import TeamRuntime
-from session.actions import DatabaseSessionStore
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService, successor_turn_id
 from team.models import TeamMemberRecord, TeamMessageRecord
@@ -122,7 +121,7 @@ async def _lead_turn_until_reply(env: TeamPg, turn_id: uuid.UUID, ready: asyncio
     """模拟执行中的 lead 回合：事务里写过消息（持 KEY SHARE），收到回信后走终态（锁轮次、完成、认领
     越过最后一个边界的输入建后继回合），同一事务提交。"""
     async with env.sessions() as db:
-        store = DatabaseSessionStore(db)
+        store = LeaseTestStore(db)
         reply = await store.add_message(
             env.session_id, "assistant", [{"kind": "text", "text": "等回信"}], turn_id=turn_id
         )
@@ -265,8 +264,8 @@ async def test_lead_message_inside_turn_starts_member_activation(env) -> None:
     # lead 回合仍在执行：队友转空闲后的通知交给活跃回合（入队握手），不建新回合。
     assert env.lead_turns == []
     async with env.sessions() as db:
-        assert (await DatabaseSessionStore(db).get_required(env.session_id)).status == "running"
-        assert await DatabaseSessionStore(db).latest_turn_id(env.session_id) == turn_id
+        assert (await LeaseTestStore(db).get_required(env.session_id)).status == "running"
+        assert await LeaseTestStore(db).latest_turn_id(env.session_id) == turn_id
 
 
 # ---------- 会话行加锁 ----------

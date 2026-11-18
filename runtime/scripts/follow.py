@@ -8,8 +8,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from harness.app.session_port import TurnExecutionState
-from session.service import SessionService
+from session.service import SessionService, TurnExecutionState
 from team.service import TeamService
 
 

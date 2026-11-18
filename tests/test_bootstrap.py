@@ -1,6 +1,6 @@
 """组装根测试：装配出的依赖类型、只换一项实现、子代理启动器替换与缺失时的中文错误。
 
-全程不连数据库与模型：数据库会话用占位对象，子代理启动器与会话工厂用替身。
+全程不连数据库与模型：请求网关用占位对象，子代理启动器与会话工厂用替身；运行时不收数据库会话。
 """
 
 import json
@@ -37,13 +37,12 @@ from permission.actions import PermissionReads
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import WorkflowRuntime
-from session.actions import DatabaseSessionStore
 from tests.fixtures.harness_factory import agent_call, root_fence
 
 pytestmark = pytest.mark.anyio
 
-_DB: Any = object()
-# 只用作身份比较的工作单元网关替身：装配不调用它。
+# 只用作身份比较的请求网关与工作单元网关替身：装配不调用它们。
+_REQUESTS: Any = object()
 _UOW: Any = object()
 
 
@@ -83,11 +82,13 @@ class _FakeLauncher:
 
 
 def test_agent_runtime_dependencies_are_builtin_implementations() -> None:
-    runtime = default_harness().agent_runtime(_DB, user_id=1, workspace_id=2)
+    runtime = default_harness().agent_runtime(_REQUESTS, user_id=1, workspace_id=2)
     uow = _UOW
 
     assert isinstance(runtime, AgentRuntime)
-    assert isinstance(runtime.sessions, DatabaseSessionStore)
+    # 运行时不持有数据库会话：请求路径的读写经请求网关，模型解析经读脚本。
+    assert runtime.requests is _REQUESTS
+    assert not hasattr(runtime, "db") and not hasattr(runtime, "sessions")
     assert isinstance(runtime.models, DatabaseModelResolver)
     # 记忆与审核员按执行的工作单元网关现建：召回、权限判定都经它的读脚本，不借用任何长事务。
     memory = runtime.memory_for(uow)
@@ -108,7 +109,7 @@ def test_agent_runtime_dependencies_are_builtin_implementations() -> None:
 def test_subagent_runner_and_workflow_runtime_dependencies() -> None:
     bus = NullStreamBus()
     runner = default_harness().subagent_runner(bus=bus)
-    workflow = default_harness().workflow_runtime(_DB, user_id=1, workspace_id=2)
+    workflow = default_harness().workflow_runtime(_REQUESTS, user_id=1, workspace_id=2)
 
     assert isinstance(runner, SubAgentRunner)
     assert runner.bus is bus
@@ -120,16 +121,16 @@ def test_subagent_runner_and_workflow_runtime_dependencies() -> None:
     assert isinstance(runner.models, DatabaseModelResolver)
     assert runner.tools is platform_tool_set()
     assert isinstance(workflow, WorkflowRuntime)
-    assert isinstance(workflow.sessions, DatabaseSessionStore)
+    assert workflow.requests is _REQUESTS
     assert isinstance(workflow.models, DatabaseModelResolver)
 
 
 def test_agent_service_is_assembled_from_bootstrap() -> None:
-    service = default_harness().agent_service(_DB, requests=_UOW, user_id=1, workspace_id=2)
+    service = default_harness().agent_service(_REQUESTS, user_id=1, workspace_id=2)
 
     assert isinstance(service, AgentService)
-    assert isinstance(service._agent_runner(), AgentRuntime)
-    assert isinstance(service._workflow_runner(), WorkflowRuntime)
+    assert service._agent_runner().requests is _REQUESTS
+    assert service._workflow_runner().requests is _REQUESTS
 
 
 def test_platform_tools_are_registered_by_bootstrap() -> None:
@@ -145,33 +146,27 @@ def test_replacing_memory_only_changes_one_bootstrap_field() -> None:
     fake = _FakeMemory()
     harness = replace(builtin_harness(), memory=lambda uow, jobs, models: fake)
 
-    runtime = harness.agent_runtime(_DB, user_id=1, workspace_id=2)
+    runtime = harness.agent_runtime(_REQUESTS, user_id=1, workspace_id=2)
     runner = harness.subagent_runner(bus=NullStreamBus())
 
     assert runtime.memory_for(_UOW) is fake
     assert runner.memory is fake
     # 其余依赖仍是内置实现。
-    assert isinstance(runtime.sessions, DatabaseSessionStore)
     assert isinstance(runtime.reviewer_for(_UOW), PolicyReviewer)
     assert isinstance(runtime.models, DatabaseModelResolver)
 
 
-async def test_background_rebuild_keeps_only_explicit_overrides() -> None:
-    """后台执行在新数据库会话里重建：显式注入的记忆随之传递，默认实现按执行的工作单元网关现建。"""
+def test_explicit_memory_override_survives_execution_binding() -> None:
+    """调度器认领后同一个运行时绑定执行，不再重建：显式注入的记忆原样沿用，默认实现按执行的工作单元网关现建。"""
     fake = _FakeMemory()
-    background_db: Any = object()
 
-    injected = default_harness().agent_runtime(_DB, user_id=1, workspace_id=2, memory=fake)
-    default = default_harness().agent_runtime(_DB, user_id=1, workspace_id=2)
-    rebuilt_injected = injected._rebuild(background_db)
-    rebuilt_default = default._rebuild(background_db)
+    injected = default_harness().agent_runtime(_REQUESTS, user_id=1, workspace_id=2, memory=fake)
+    default = default_harness().agent_runtime(_REQUESTS, user_id=1, workspace_id=2)
 
-    assert rebuilt_injected.memory_for(_UOW) is fake
-    assert rebuilt_injected.db is background_db
-    rebuilt_memory = rebuilt_default.memory_for(_UOW)
-    assert isinstance(rebuilt_memory, BuiltinMemoryProvider)
-    assert rebuilt_memory.recall_runner.uow is _UOW
-    assert rebuilt_default.sessions.db is background_db
+    assert injected.memory_for(_UOW) is fake
+    built = default.memory_for(_UOW)
+    assert isinstance(built, BuiltinMemoryProvider)
+    assert built.recall_runner.uow is _UOW
 
 
 # ---------- 子代理启动器 ----------
@@ -180,7 +175,7 @@ async def test_background_rebuild_keeps_only_explicit_overrides() -> None:
 async def test_subagent_launcher_can_be_replaced_with_fake() -> None:
     launcher = _FakeLauncher()
     harness = replace(builtin_harness(), subagent_launcher=lambda harness: launcher)
-    runtime = harness.agent_runtime(_DB, user_id=1, workspace_id=2)
+    runtime = harness.agent_runtime(_REQUESTS, user_id=1, workspace_id=2)
     turn_id = uuid4()
     bus = NullStreamBus()
     ctx = ToolContext(

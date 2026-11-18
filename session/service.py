@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4, uuid5
 
@@ -12,12 +12,6 @@ from core.errors import AgentException, LeaseLostError
 from core.wake import WakeHint
 from department.service import DepartmentService
 from group.service import GroupService
-from harness.app.session_port import (
-    MessageDraft,
-    TurnExecutionState,
-    TurnTermination,
-    drafts_after,
-)
 from harness.app.uow_port import RunFence
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import (
@@ -69,6 +63,53 @@ _SESSION_STATUS_AFTER = {
 }
 
 
+@dataclass(frozen=True)
+class TurnExecutionState:
+    """轮次的业务状态与执行状态;executing 表示租约有效、有执行中的任务。"""
+
+    turn_id: UUID
+    session_id: int
+    status: str
+    executing: bool
+    last_event_offset: int
+
+    @property
+    def live(self) -> bool:
+        """还会有事件与 run_end:执行中,或待调度器认领(queued),或执行中断、租约过期待接手(running 而没有
+        有效租约,调度器会续跑或就地收尾并补写 run_end)。跟随方据此继续等,不合成 run_end。"""
+        return self.executing or self.status in {"queued", "running"}
+
+
+@dataclass(frozen=True)
+class TurnTermination:
+    """清除租约后的收尾结果;offset 是为 run_end 分配的 offset,wake 是同一事务建出的后继回合的唤醒提示
+    (有未消费输入时,docs/short-transaction-design.md §8.3),提交之后交给调度器。"""
+
+    turn_id: UUID
+    session_id: int
+    status: str
+    session_status: str
+    offset: int
+    wake: tuple[WakeHint, ...] = ()
+
+
+@dataclass(frozen=True)
+class MessageDraft:
+    """取消收尾时补写的一条中立形状消息(assistant 中立块数组或 tool 结果 dict)。
+
+    offset 是它所属那次模型调用最早的建块 offset：收尾脚本在锁内读落库水位，不大于水位的已经落库，丢弃。
+    """
+
+    role: str
+    content: Any
+    offset: int | None = None
+
+
+def drafts_after(drafts: list[MessageDraft], watermark: int) -> list[MessageDraft]:
+    """在途的草稿:所属模型调用的建块 offset 大于落库水位的(不大于的已经落库);没有 offset 的无从判断,丢弃。"""
+    return [draft for draft in drafts if draft.offset is not None and draft.offset > watermark]
+
+
 def successor_turn_id(turn_id: UUID) -> UUID:
     """回合的后继回合 ID：由当前回合确定性派生。"""
     return uuid5(TURN_SUCCESSOR_NAMESPACE, f"{turn_id}:next")
@@ -84,7 +125,7 @@ def fence_turn(db: Session, fence: RunFence) -> None:
 
 @dataclass(frozen=True)
 class SessionView:
-    """执行体读到的会话（值对象）：满足运行时读取的 StoredSession，回合配置与模型解析只认这些字段。"""
+    """执行体与准入读到的会话（值对象）：回合配置与模型解析只认这些字段（满足 SessionModelOptions）。"""
 
     id: int
     title: str
@@ -123,6 +164,24 @@ class ModelOptionsView:
             model_provider_id=session.model_provider_id,
             extra=dict(session.extra or {}),
         )
+
+
+@dataclass(frozen=True)
+class ModelOptionValues:
+    """一次模型选项校验通过后要写入会话的值；provider_override 为 None 表示请求没提交 model_provider_id，extra 不变。"""
+
+    model_provider_id: str | None
+    mode_slug: str
+    thinking_effort: str
+    provider_override: bool | None
+
+
+@dataclass(frozen=True)
+class MessagePreview:
+    """发言提交前的读：已有会话应用本次模型选项之后的视图（新会话为 None），与本次发言生效的模型选项。"""
+
+    session: SessionView | None
+    options: ModelOptionsView
 
 
 @dataclass(frozen=True)
@@ -582,34 +641,45 @@ class SessionService:
         self.db.refresh(session)
         return session
 
-    def apply_model_options(
+    def model_option_values(
         self,
-        session: SessionRecord,
+        session: SessionRecord | None,
         user_id: int,
         workspace_id: int,
         options: dict[str, Any],
-    ) -> None:
-        """校验并写入会话的模型供应商、对话模式和思考强度。
+        *,
+        workflow_id: int | None = None,
+        team_definition_id: int | None = None,
+    ) -> ModelOptionValues:
+        """校验模型选项并算出要写入会话的值，不改会话。
 
-        所有校验都在改写 session 之前完成，任一校验失败时会话保持原样。
-        options 中未出现的项沿用会话当前值。
+        session 为 None 表示准入时才建的新会话：按新会话的默认值（标准模式、fast、没有供应商）与请求带的
+        Workflow / Team 校验。options 中未出现的项沿用会话当前值。
         """
         from model_service.policy import fast_capabilities, normalize_effort
         from model_service.service import ModelService
 
-        mode = options.get("mode_slug", getattr(session, "mode_slug", None) or "standard")
-        effort = options.get("thinking_effort", getattr(session, "thinking_effort", None) or "fast")
-        provider_id = options.get("model_provider_id", getattr(session, "model_provider_id", None))
+        if session is None:
+            current_mode, current_effort, current_provider = "standard", "fast", None
+        else:
+            current_mode = getattr(session, "mode_slug", None) or "standard"
+            current_effort = getattr(session, "thinking_effort", None) or "fast"
+            current_provider = getattr(session, "model_provider_id", None)
+            workflow_id = session.workflow_id
+            team_definition_id = getattr(session, "team_definition_id", None)
+        mode = options.get("mode_slug", current_mode)
+        effort = options.get("thinking_effort", current_effort)
+        provider_id = options.get("model_provider_id", current_provider)
 
-        if session.workflow_id is not None and mode == "turbo":
+        if workflow_id is not None and mode == "turbo":
             raise AgentException.message("工作流包含多智能体执行，请使用标准模式", status_code=400)
         # 队友激活在极速模式下解析失败，Team 会话只能用标准模式。
-        if getattr(session, "team_definition_id", None) is not None and mode == "turbo":
+        if team_definition_id is not None and mode == "turbo":
             raise AgentException.message(
                 "Team会话包含多智能体协作，请使用标准模式", status_code=400
             )
 
-        if session.workflow_id is not None:
+        if workflow_id is not None:
             scenario = "workflow"
         else:
             scenario = "agent"
@@ -635,21 +705,44 @@ class SessionService:
                     status_code=400,
                 )
 
-        # 校验全部通过，开始写入会话。
+        # 记录用户是否显式指定了供应商；显式传 null 表示恢复默认。没提交时不改。
+        override = None
         if "model_provider_id" in options:
-            # 记录用户是否显式指定了供应商；显式传 null 表示恢复默认。
-            extra = dict(session.extra or {})
-            extra["model_provider_override"] = provider_id is not None
-            session.extra = extra
-
+            override = provider_id is not None
         if provider is not None:
-            session.model_provider_id = provider.provider_id
+            resolved_provider: str | None = provider.provider_id
             provider_config = provider.extra_config
         else:
-            session.model_provider_id = None
+            resolved_provider = None
             provider_config = {}
-        session.mode_slug = mode
-        session.thinking_effort = normalize_effort(provider_config, effort, mode)
+        return ModelOptionValues(
+            model_provider_id=resolved_provider,
+            mode_slug=mode,
+            thinking_effort=normalize_effort(provider_config, effort, mode),
+            provider_override=override,
+        )
+
+    def apply_model_options(
+        self,
+        session: SessionRecord,
+        user_id: int,
+        workspace_id: int,
+        options: dict[str, Any],
+    ) -> None:
+        """校验并写入会话的模型供应商、对话模式和思考强度。
+
+        所有校验都在改写 session 之前完成，任一校验失败时会话保持原样。
+        options 中未出现的项沿用会话当前值。
+        """
+        values = self.model_option_values(session, user_id, workspace_id, options)
+        # 校验全部通过，开始写入会话。
+        if values.provider_override is not None:
+            extra = dict(session.extra or {})
+            extra["model_provider_override"] = values.provider_override
+            session.extra = extra
+        session.model_provider_id = values.model_provider_id
+        session.mode_slug = values.mode_slug
+        session.thinking_effort = values.thinking_effort
         self.db.flush()
 
     def runtime_model_options(self, session_id: int) -> SessionRecord:
@@ -784,25 +877,57 @@ class SessionService:
             None, content, user_id, workspace_id, agent_id, None, team_definition_id
         )
 
-    def message_mode(
+    def preview_message(
         self,
-        session_id: int,
+        session_id: int | None,
         user_id: int,
         workspace_id: int,
         agent_id: int | None = None,
+        workflow_id: int | None = None,
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
-    ) -> str:
-        """发言提交前的读（§8.1）：按准入同样的规则校验目标会话，返回这条发言生效的对话模式。
+    ) -> MessagePreview:
+        """发言提交前的读（§8.1）：按准入同样的规则校验目标会话与模型选项，算出本次发言生效的模型选项，不写库。
 
-        新会话已由 open_for_message 先建好。动作层据此决定是否执行 UserPromptSubmit（极速模式不执行）；
-        hook 在事务之外执行，随后的准入按同样的规则复检。
+        动作层据此在事务之外校验模型配置、决定是否执行 UserPromptSubmit（极速模式不执行）；随后的准入写按同样的
+        规则复检并写入。session_id 为空表示准入时才建的新会话（Workflow）；Agent 与 Team 的新会话已由
+        open_for_message 先建好。
         """
         session = self._message_target(
-            session_id, user_id, workspace_id, agent_id, None, team_definition_id
+            session_id, user_id, workspace_id, agent_id, workflow_id, team_definition_id
         )
-        assert session is not None
-        return (model_options or {}).get("mode_slug") or session.mode_slug or "standard"
+        values = self.model_option_values(
+            session,
+            user_id,
+            workspace_id,
+            model_options or {},
+            workflow_id=workflow_id,
+            team_definition_id=team_definition_id,
+        )
+        view = None
+        extra: dict[str, Any] = {}
+        if session is not None:
+            view = session_view(session)
+            extra = dict(view.extra or {})
+        if values.provider_override is not None:
+            extra["model_provider_override"] = values.provider_override
+        if view is not None:
+            view = replace(
+                view,
+                mode_slug=values.mode_slug,
+                thinking_effort=values.thinking_effort,
+                model_provider_id=values.model_provider_id,
+                extra=extra,
+            )
+        options = ModelOptionsView(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            mode_slug=values.mode_slug,
+            thinking_effort=values.thinking_effort,
+            model_provider_id=values.model_provider_id,
+            extra=dict(extra),
+        )
+        return MessagePreview(session=view, options=options)
 
     def _session_for_message(
         self,

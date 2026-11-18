@@ -30,7 +30,6 @@ from harness.app.uow_port import RunFence
 from harness.bootstrap import sql_unit_of_work
 from memory.recall.repository import MemoryRecallRepository
 from runtime.scripts.activation import end_activation_cycle
-from session.actions import DatabaseSessionStore
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from team.models import (
     TeamActivationRecord,

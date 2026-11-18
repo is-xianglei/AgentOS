@@ -81,23 +81,23 @@ class TeamPg:
         self,
         llm: Any,
         *,
-        lead: Callable[[AsyncSession, int, int], Any] | None = None,
+        lead: Callable[[int, int], Any] | None = None,
         harness: Harness | None = None,
     ) -> TeamRuntime:
         """真实团队运行时：子代理运行器注入模型替身，lead 默认是真实主运行时（回合的执行是否被接住
         见 team_pg_env 的 run_leads）。"""
         built = harness or self.harness()
 
-        def real_lead(db: AsyncSession, user_id: int, workspace_id: int) -> Any:
+        def real_lead(user_id: int, workspace_id: int) -> Any:
             return make_agent_runtime(
-                db, user_id=user_id, workspace_id=workspace_id, harness=built, llm=llm
+                user_id=user_id, workspace_id=workspace_id, harness=built, llm=llm
             )
 
-        def workflow(db: AsyncSession, user_id: int, workspace_id: int) -> Any:
+        def workflow(user_id: int, workspace_id: int) -> Any:
             raise AssertionError("团队测试没有 Workflow 会话")
 
         return TeamRuntime(
-            session_factory=self.sessions,
+            uow=built.detached_uow(),
             runners=lambda *, bus: built.subagent_runner(bus=bus, llm=llm),
             teammates=built.teammate_runner,
             lead=lead or real_lead,

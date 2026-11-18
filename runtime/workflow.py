@@ -18,13 +18,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentRuntimeConfig, read_runtime_config
 from core.errors import AgentException, LeaseLostError
@@ -42,15 +41,15 @@ from core.events import (
 )
 from harness.app.agent_service import ExecutionHandle
 from harness.app.ports import ModelClient, ModelResolver, ModelSettings, ResolvedModel
-from harness.app.session_port import SessionStore
 from harness.app.subagent_catalog import build_agent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
-from harness.app.uow_port import RunFence, SchedulerHints, UnitOfWork
+from harness.app.uow_port import RequestUnitOfWork, RunFence, SchedulerHints, UnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import AssistantMessage, UserMessage
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolScope, select_scoped
-from runtime.execution import RunLeases, admit_and_hint, launch_turn_execution
+from runtime.execution import RunLeases, admitted_handle, launch_turn_execution
 from runtime.orchestrator import OrchestrationContext, Orchestrator
+from runtime.scripts.admission import MessageTarget, admit_message, preview_message
 from runtime.scripts.workflow import (
     WorkflowTurnStart,
     complete_workflow_turn,
@@ -62,7 +61,7 @@ from runtime.scripts.workflow import (
 )
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
-from runtime.subagent import SessionFactory, SubAgentRunnerFactory
+from runtime.subagent import SubAgentRunnerFactory
 from session.service import AssistantReply, SessionView, TurnClaim
 from team.service import ParentCallState
 from tools.actions import UnitOfWorkFactory
@@ -793,45 +792,38 @@ class WorkflowRuntime:
 
     def __init__(
         self,
-        db: AsyncSession,
         user_id: int | None = None,
         workspace_id: int | None = None,
         llm: ModelClient | None = None,
         *,
-        sessions: SessionStore,
         models: ModelResolver,
         runners: SubAgentRunnerFactory,
         tool_resolver: TurnToolResolver,
         unit_of_work: UnitOfWorkFactory,
+        requests: RequestUnitOfWork,
         hints: SchedulerHints,
         leases: RunLeases,
-        session_factory: SessionFactory,
-        rebuild: Callable[[AsyncSession], WorkflowRuntime],
     ):
-        """初始化运行时依赖,具体实现全部由组装根(harness/bootstrap.py)注入。
+        """初始化运行时依赖,具体实现全部由组装根(harness/bootstrap.py)注入;运行时不持有数据库会话。
 
-        llm 仅供需要汇总/路由的编排器使用,顺序模式不创建客户端;未注入时按会话经 models 解析。
+        llm 仅供需要汇总/路由的编排器使用,顺序模式不创建客户端;未注入时按会话经 models(读脚本取工作区模型配置)解析。
         runners 为成员构造子代理运行器,tool_resolver 在执行体开头解析一次作用域工具,全部成员共用;
         unit_of_work 按事件出口构造属于本执行的工作单元网关,执行体的读写都经它;
-        hints 是本进程调度器的提示口,准入提交之后把新建回合的唤醒提示交给它;leases 是回合的租约存储;
-        session_factory 为后台执行打开独立数据库会话(只在准备阶段解析模型,读完即结束事务)。
-        rebuild 在独立会话里重建运行时:组装根只把构造时显式注入的客户端与会话存储带进去。
+        requests 是请求路径上的读写入口(准入),唤醒提示提交后交给调度器;hints 是本进程调度器的提示口(执行包装层
+        在收尾建出后继回合时用);leases 是回合的租约存储。
         """
-        self.db = db
         self.user_id = user_id
         self.workspace_id = workspace_id
         self.llm = llm
         # 按会话解析出的调用参数;注入替身时为 None,由编排器取替身自带的模型名。
         self.model_settings: ModelSettings | None = None
-        self.sessions = sessions
         self.models = models
         self._runners = runners
         self.tool_resolver = tool_resolver
         self.unit_of_work = unit_of_work
+        self.requests = requests
         self.hints = hints
         self.leases = leases
-        self._session_factory = session_factory
-        self._rebuild = rebuild
         # 执行之外没有订阅方,事件直接丢弃;执行内由 bind_execution 替换。
         self.bus: RunBus = NullStreamBus()
         self.lease_owner: str | None = None
@@ -851,27 +843,29 @@ class WorkflowRuntime:
         workflow_id: int,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
-        """请求阶段准入:取/建会话 → 用户发言入队(运行中的回合结束后由后继回合认领,或建 queued 回合)
-        → 校验模型配置 → 提交,把唤醒提示交给调度器,由它认领并启动后台编排。"""
+        """请求阶段准入:读脚本校验目标与模型选项 → 事务之外校验模型配置 → 写脚本取/建会话、用户发言入队(运行中的
+        回合结束后由后继回合认领,或建 queued 回合),网关提交后把唤醒提示交给调度器,由它认领并启动后台编排。
+
+        每一步一个工作单元,请求不持有会话;Workflow 会话的 UserPromptSubmit 不执行(与之前一致)。
+        """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        admit_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
-        if model_options:
-            admit_kwargs["model_options"] = model_options
-        admission = await self.sessions.admit_message(
-            session_id,
-            user_content,
-            self.user_id,
-            self.workspace_id,
-            **admit_kwargs,
+        target = MessageTarget(
+            session_id=session_id,
+            user_id=self.user_id,
+            workspace_id=self.workspace_id,
+            workflow_id=workflow_id,
+            model_options=model_options or None,
         )
+        preview = await self.requests.read(preview_message, target)
         if self.llm is None:
             # 准入只验证配置，不将工作区客户端当作测试注入冻结给后台任务。
-            await self.models.for_session(admission.session, "workflow")
-        return await admit_and_hint(self.db, self.hints, admission)
+            await self.models.for_session(preview.options, "workflow")
+        admitted = await self.requests.write(None, admit_message, target, user_content, None)
+        return admitted_handle(admitted)
 
     async def launch_turn(self, claim: TurnClaim) -> ExecutionHandle:
-        """调度器认领了 Workflow 回合(租约已提交):在独立数据库会话里重建运行时、启动后台编排。
+        """调度器认领了 Workflow 回合(租约已提交):本运行时绑定这次执行、启动后台编排(按认领现建,不持有会话)。
 
         待认领的新回合从头编排;租约过期的回合续跑(先发 run_resumed,按冻结的计划与已落库的结果继续)。
         Workflow 不挂起,认领到人工交互已决定的回合属数据错误。
@@ -882,14 +876,10 @@ class WorkflowRuntime:
             raise AgentException.message(
                 "Workflow 回合不会挂起等待人工交互", {"turn_id": str(claim.turn_id)}
             )
-        session_factory, rebuild = self._session_factory, self._rebuild
 
         async def body(bus: RunStreamBus) -> None:
-            # 准备阶段在独立数据库会话里解析模型(读完即结束事务);编排期间不持有会话。
-            async with session_factory() as db:
-                runtime = rebuild(db)
-                runtime.bind_execution(bus, claim.owner)
-                await runtime._produce(claim)
+            self.bind_execution(bus, claim.owner)
+            await self._produce(claim)
 
         return await launch_turn_execution(
             turn_id=claim.turn_id,
@@ -1040,13 +1030,10 @@ class WorkflowRuntime:
         )
 
     async def _configure_model(self, session: SessionView) -> None:
-        """按会话解析汇总/路由用的模型(注入替身时不解析);读模型配置的事务到此为止,编排在事务之外。"""
+        """按会话解析汇总/路由用的模型(注入替身时不解析);模型解析器经读脚本取配置,编排在事务之外。"""
         if self.llm is not None:
             return
-        try:
-            resolved = await self.models.for_session(session, "workflow")
-        finally:
-            await self.db.rollback()
+        resolved = await self.models.for_session(session, "workflow")
         self.llm, self.model_settings = resolved.client, resolved.settings
 
     async def _end(self, run: WorkflowRun, end_reason: str) -> bool:

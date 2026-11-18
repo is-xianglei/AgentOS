@@ -21,13 +21,12 @@ from sqlalchemy.orm import Session
 from core.errors import AgentException, LeaseLostError
 from core.events import BusEvent
 from core.wake import WakeHint
-from harness.app.session_port import TurnExecutionState
 from harness.app.uow_port import RunFence
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT
 from harness.domain.prompts.team import render_mail
 from harness.domain.tool import ToolCaller, ToolCallKey
-from session.service import SessionService
+from session.service import SessionService, TurnExecutionState
 from task.service import TaskService
 from team.models import (
     ACTIVATION_ACTIVE_STATUSES,

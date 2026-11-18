@@ -24,6 +24,7 @@ from harness.adapters.tools.builtin.agent import AgentTool, AgentToolInput
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ToolContext
 from tests.fixtures.harness_factory import make_agent_runtime
+from tests.fixtures.request_uow import SessionGateway
 from tests.fixtures.run_sync_session import SessionUnitOfWork
 from tools.repository import ToolCatalogRepository
 from tools.service import ToolCatalogService
@@ -201,7 +202,7 @@ async def test_runtime_injects_catalog_only_for_lead_session(pg) -> None:
     await _agent(pg, "停用者", enabled=False)
     await _agent(pg, "别家", workspace_id=pg.other_workspace_id)
     runtime = make_agent_runtime(
-        pg.db, user_id=pg.user_id, workspace_id=pg.workspace_id, llm=_FakeLLM()
+        SessionGateway(pg.db), user_id=pg.user_id, workspace_id=pg.workspace_id, llm=_FakeLLM()
     )
 
     await runtime._configure_agent(SimpleNamespace(agent_id=None, mode_slug="standard"))
@@ -216,7 +217,7 @@ async def test_runtime_injects_catalog_only_for_lead_session(pg) -> None:
 async def test_runtime_without_enabled_agents_injects_no_catalog(pg) -> None:
     await _agent(pg, "停用者", enabled=False)
     runtime = make_agent_runtime(
-        pg.db, user_id=pg.user_id, workspace_id=pg.workspace_id, llm=_FakeLLM()
+        SessionGateway(pg.db), user_id=pg.user_id, workspace_id=pg.workspace_id, llm=_FakeLLM()
     )
 
     await runtime._configure_agent(SimpleNamespace(agent_id=None, mode_slug="standard"))

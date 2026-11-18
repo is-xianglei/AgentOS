@@ -37,7 +37,7 @@ from harness.domain.tool import (
 from hooks import HookRegistry
 from permission.repository import PermissionRepository
 from runtime import lead as lead_module
-from runtime import turn_config as turn_config_module
+from runtime.scripts import config as turn_config_module
 from runtime.subagent import SubAgentRunner
 from runtime.turn_config import configure_turn
 from skill.service import SkillService
@@ -51,7 +51,7 @@ from tests.fixtures.harness_factory import (
 )
 from tests.fixtures.in_memory_session_store import InMemorySessionStore
 from tests.fixtures.in_memory_uow import InMemoryUnitOfWork
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
 from tests.fixtures.subagent_runs import RecordingRunRepo
 from tools import actions as tool_actions_module
@@ -98,33 +98,6 @@ class _NoMemory:
 
     async def after_commit(self, ticket: Any) -> None:
         return None
-
-
-class _SyncDb:
-    """同步会话替身：已改同步的数据层经它 flush，记入同一份事务动作。"""
-
-    def __init__(self, ops: list[str]) -> None:
-        self.ops = ops
-
-    def flush(self) -> None:
-        self.ops.append("flush")
-
-
-class _Db(RunSyncSession):
-    """数据库会话替身：只计数事务动作，不连真实数据库；run_sync 把同步替身交给数据层。"""
-
-    def __init__(self) -> None:
-        self.ops: list[str] = []
-        super().__init__(_SyncDb(self.ops))
-
-    async def commit(self) -> None:
-        self.ops.append("commit")
-
-    async def flush(self) -> None:
-        self.ops.append("flush")
-
-    async def rollback(self) -> None:
-        self.ops.append("rollback")
 
 
 class _RecordingBus:
@@ -283,19 +256,19 @@ def _main_runtime(
     *sources: FakeScopedSource,
     bus: _RecordingBus | None = None,
 ):
-    """经组装根装配主运行时：作用域来源、会话存储、模型、记忆与团队邮箱换成替身，其余走真实实现。"""
+    """经组装根装配主运行时：作用域来源、请求网关（内存现场）、模型与记忆换成替身，其余走真实实现。"""
     harness = replace(
         default_harness(),
         scoped_tools=sources,
     )
+    # 请求路径（准入、人工交互的决定）与执行体的事务脚本都经内存工作单元，落到本测试的现场上。
     runtime = make_agent_runtime(
-        _Db(),
+        _uow(world, None),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         harness=harness,
         llm=llm,
         memory=_NoMemory(),
-        sessions=world.store,
     )
     bus = bus or _RecordingBus()
     bind_test_execution(runtime, _uow(world, bus), bus, _OWNER)
@@ -475,7 +448,7 @@ async def test_resolver_cancels_sources_when_turn_is_cancelled() -> None:
 async def _configure(session: Any, resolved: ResolvedScope | None, monkeypatch: Any):
     monkeypatch.setattr(turn_config_module, "AgentDefinitionService", _FakeAgentDefinitionService)
     return await configure_turn(
-        RunSyncSession(),  # type: ignore[arg-type]
+        ScriptUnitOfWork(RunSyncSession()).read,
         session,
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
@@ -807,11 +780,9 @@ def test_agent_runtime_gets_resolver_over_injected_sources() -> None:
     runtime = make_agent_runtime(
         object(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID, harness=harness
     )
-    rebuilt = runtime._rebuild(object())
 
     assert runtime.tool_resolver._sources == (source,)
     assert runtime.tool_resolver._platform is harness.tools
-    assert rebuilt.tool_resolver._sources == (source,)
 
 
 async def test_isolated_launcher_forwards_scoped(monkeypatch: pytest.MonkeyPatch) -> None:

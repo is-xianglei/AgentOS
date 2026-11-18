@@ -10,9 +10,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from harness.app.session_port import MessageDraft, TurnExecutionState, TurnTermination
 from harness.app.uow_port import Outcome
-from session.service import SessionService
+from session.service import MessageDraft, SessionService, TurnExecutionState, TurnTermination
 from team.service import ActivationTermination, TeamService
 
 # ---------- lead 回合的租约 ----------

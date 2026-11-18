@@ -30,7 +30,7 @@ from tests.fixtures.harness_factory import (
     platform_tools,
     run_lead_loop,
 )
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -155,7 +155,7 @@ def _install_agent_definition_service(
                 description=None,
             )
 
-    monkeypatch.setattr("runtime.turn_config.AgentDefinitionService", _FakeAgentDefinitionService)
+    monkeypatch.setattr("runtime.scripts.config.AgentDefinitionService", _FakeAgentDefinitionService)
     return catalog_requests
 
 
@@ -168,7 +168,9 @@ _ENTRIES = (
 def _configure_runtime(workspace_id: int | None) -> AgentRuntime:
     db: Any = RunSyncSession()
     llm: Any = _FakeLLM()
-    return make_agent_runtime(db, user_id=1, workspace_id=workspace_id, llm=llm)
+    return make_agent_runtime(
+        ScriptUnitOfWork(db), user_id=1, workspace_id=workspace_id, llm=llm
+    )
 
 
 async def test_lead_session_loads_and_renders_delegate_catalog(

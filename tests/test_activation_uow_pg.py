@@ -32,12 +32,11 @@ from runtime import execution
 from runtime.calls import RunCalls
 from runtime.scripts.activation import append_activation_step, begin_activation_round
 from runtime.scripts.calls import RunCall, TurnResults, start_call
-from session.actions import DatabaseSessionStore
 from session.service import SessionService
 from task.service import TaskService
 from team.models import TeamActivationRecord
 from team.service import TeamService
-from tests.fixtures.lead_turns import start_lead_turn
+from tests.fixtures.lead_turns import LeaseTestStore, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import (
     TeamPg,
@@ -541,7 +540,7 @@ async def test_lead_team_and_task_tools_commit_in_lead_units_of_work(env) -> Non
     # 派生时建的待认领激活先跑完；lead 正忙，空闲通知留给回合自己收。
     await env.settle(runtime)
     async with env.sessions() as db:
-        message = await DatabaseSessionStore(db).add_message(
+        message = await LeaseTestStore(db).add_message(
             env.session_id, "assistant", [{"kind": "text", "text": "派活"}], turn_id=turn_id
         )
         message_id = message.id

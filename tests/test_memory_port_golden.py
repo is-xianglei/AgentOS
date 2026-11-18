@@ -28,12 +28,16 @@ task_snapshot；终态脚本在同一事务里收尾轮次还没完结的暂停�
 §18 第 9 步按同一条重新生成：子代理不开数据库会话，运行记录先排闸门再一次写建出、带根运行的围栏，指回父调用；
 终态脚本在同一事务里打断根运行下还在跑的子运行。子运行必有根运行（父回合即根运行），subagent/run_missing_parent_turn
 这种输入已无法表达，随之删去。记忆的观测（召回与继承的查询参数、系统指令与消息、入队参数）不变。
+§18 第 10 步按同一条重新生成主 Agent 情况：运行时不再持有数据库会话，准备阶段的回合配置（Agent 绑定、可委派目录、
+Team 名单）从「运行时会话里读、读完 db.rollback」改为一个读脚本 read_turn_config（journal 里 db.rollback 一条换成
+uow.read read_turn_config 一条，位置提前到它所读的数据之前）；替身随之删去运行时的数据库会话替身 _FakeDb。
+记忆的观测（召回与继承的查询参数、系统指令与消息、入队参数）不变。
 """
 
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -473,7 +477,7 @@ class _FakeSyncNested:
 
 
 class _FakeSyncDb:
-    """交给已改同步的数据层的会话视图：事务动作的记账口径与 _FakeDb 相同。"""
+    """交给已改同步的数据层的会话视图：记下 flush、SAVEPOINT 与回滚等事务动作。"""
 
     def __init__(self, world: _World) -> None:
         self._world = world
@@ -484,33 +488,6 @@ class _FakeSyncDb:
     def begin_nested(self) -> _FakeSyncNested:
         self._world.record("db.begin_nested")
         return _FakeSyncNested(self._world)
-
-
-class _FakeDb:
-    """数据库会话替身：只记事务动作，读写都由打桩的仓储完成。
-
-    run_sync 是第 2 步过渡写法的替身：把同步视图交给已改同步的数据层，自身不记账（不是事务动作）。
-    """
-
-    def __init__(self, world: _World) -> None:
-        self._world = world
-        self._sync = _FakeSyncDb(world)
-
-    async def commit(self) -> None:
-        self._world.record("db.commit")
-
-    async def rollback(self) -> None:
-        self._world.record("db.rollback")
-
-    async def flush(self) -> None:
-        self._world.record("db.flush")
-
-    async def begin_nested(self) -> _FakeNested:
-        self._world.record("db.begin_nested")
-        return _FakeNested(self._world)
-
-    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return fn(self._sync, *args, **kwargs)
 
 
 class _FakeBus:
@@ -1192,21 +1169,9 @@ def _install(
     monkeypatch.setattr(SubAgentRunRepository, "interrupt_running", fakes.run_interrupt_running)
 
 
-class _FakeScope:
-    """组装根的会话工厂替身：模型查找在它给的会话上解析选择器端点（解析器已按类打桩）。"""
-
-    def __init__(self, world: _World) -> None:
-        self._world = world
-
-    async def __aenter__(self) -> _FakeDb:
-        return _FakeDb(self._world)
-
-    async def __aexit__(self, *exc_info: object) -> bool:
-        return False
-
-
 def _harness(world: _World) -> Any:
-    return harness_for_tests(session_factory=lambda: _FakeScope(world))
+    """测试默认装配：会话工厂一打开就报错（选择器端点的解析已按类打桩，运行时不持有会话，都不打开它）。"""
+    return harness_for_tests()
 
 
 async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -1216,7 +1181,6 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
         fakes.input_context = _ADDITIONAL_CONTEXT
     _install(monkeypatch, fakes, _main_settings(case))
     runtime = make_agent_runtime(
-        _FakeDb(world),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         harness=_harness(world),

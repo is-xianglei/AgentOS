@@ -6,12 +6,15 @@ assistant 消息、每个工具调用、周期收尾、激活终态。工具调�
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from agent.service import AgentDefinitionService, AgentRuntimeConfig
 from harness.app.uow_port import Outcome
+from session.service import SessionService, SessionView, session_view
 from team.service import (
     ActivationClaims,
     ActivationState,
@@ -116,3 +119,36 @@ def abandon_activation(
         member_id, activation_id, uncertain_tool_use_id, tool_name
     )
     return Outcome(None, wake=wake)
+
+
+# ---------- 激活准备的读脚本（§6.2 preparing，作用域工具的解析在读之外） ----------
+
+
+@dataclass(frozen=True)
+class TeammateSource:
+    """队友一次激活的运行边界要读的：所属会话（lead 的绑定与模型选项）、会话最新的 lead 回合（继承冻结的记忆）、
+    以及 Team 名单成员按自建 Agent 运行时的运行配置（内置类型队友为 None）。"""
+
+    session: SessionView
+    latest_turn_id: UUID | None
+    agent: AgentRuntimeConfig | None
+
+
+def read_session_owner(db: Session, session_id: int) -> tuple[int, int]:
+    """读脚本：会话所有者的用户与工作区（队友激活与 lead 自动回合以会话所有者的身份运行）。"""
+    return TeamService(db).session_owner(session_id)
+
+
+def read_teammate_source(
+    db: Session, session_id: int, workspace_id: int, agent_id: int | None
+) -> TeammateSource:
+    """读脚本：一个快照里读完队友激活的运行边界来源；自建 Agent 不可运行时抛中文业务异常（按激活失败收尾）。"""
+    sessions = SessionService(db)
+    agent = None
+    if agent_id is not None:
+        agent = AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)
+    return TeammateSource(
+        session=session_view(sessions.get_required(session_id)),
+        latest_turn_id=sessions.latest_turn_id(session_id),
+        agent=agent,
+    )

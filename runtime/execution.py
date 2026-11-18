@@ -30,8 +30,6 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from core.config import settings
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunStreamBus
@@ -40,10 +38,11 @@ from core.run_events import START_CURSOR, get_run_event_store
 from core.run_state import TurnState, restore
 from core.wake import WakeHint
 from harness.app.agent_service import ExecutionHandle
-from harness.app.session_port import AdmittedMessage, MessageDraft, TurnTermination
 from harness.app.uow_port import DetachedUnitOfWork, RequestUnitOfWork, SchedulerHints
 from runtime.cancel_partial import extract_unsaved_messages
 from runtime.scripts import execution as lease_scripts
+from runtime.scripts.admission import Admitted
+from session.service import MessageDraft, TurnTermination
 
 logger = logging.getLogger(__name__)
 
@@ -333,27 +332,20 @@ async def stream_cursor(turn_id: UUID) -> str:
         return START_CURSOR
 
 
-async def admit_and_hint(
-    db: AsyncSession,
-    hints: SchedulerHints,
-    admission: AdmittedMessage,
-) -> ExecutionHandle:
-    """准入的收尾（主 Agent 与 Workflow 共用）：提交,把新建回合的唤醒提示交给调度器,返回跟随句柄。
+def admitted_handle(admitted: Admitted) -> ExecutionHandle:
+    """准入的跟随句柄(主 Agent 与 Workflow 共用):准入写脚本已经提交、唤醒提示已由请求网关交给调度器。
 
-    显式提交:请求作用域的 db 只用于准入,回合须在调度器认领前可见,且 get_db 要等整个 SSE 发完才收尾,
-    不能让连接在推流期间一直挂着事务。新回合还没有事件,从事件流开头跟随;注入已有回合时句柄带 input_id,
-    跟随方先告知发言排队、再按订阅语义(快照 + 后续事件)跟随该回合。
+    新回合还没有事件,从事件流开头跟随;注入已有回合时句柄带 input_id,跟随方先告知发言排队、再按订阅语义
+    (快照 + 后续事件)跟随该回合。
     """
-    await db.commit()
-    for wake in admission.wake:
-        hints.hint(wake)
     return ExecutionHandle(
-        turn_id=admission.turn_id,
-        session_id=admission.session.id,
-        start_offset=admission.start_offset,
+        turn_id=admitted.turn_id,
+        session_id=admitted.session_id,
+        start_offset=admitted.start_offset,
         start_cursor=START_CURSOR,
-        input_id=admission.input_id,
+        input_id=admitted.input_id,
     )
+
 
 def _on_done(execution: _Execution, task: asyncio.Task[None]) -> None:
     if _executions.get(execution.turn_id) is execution:

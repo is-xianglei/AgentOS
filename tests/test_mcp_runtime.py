@@ -46,7 +46,6 @@ from tests.test_scoped_tools import (
     _SESSION_ID,
     _USER_ID,
     _WORKSPACE_ID,
-    _Db,
     _install,
     _NoMemory,
     _RecordingBus,
@@ -168,19 +167,18 @@ def _runtime(
     bus: _RecordingBus | None = None,
     user_id: int = _USER_ID,
 ):
-    """经组装根装配主运行时：作用域来源、会话存储、模型、记忆与团队邮箱换成替身，其余走真实实现。"""
+    """经组装根装配主运行时：作用域来源、请求网关（内存现场）、模型与记忆换成替身，其余走真实实现。"""
     harness = replace(
         default_harness(),
         scoped_tools=sources,
     )
     runtime = make_agent_runtime(
-        _Db(),
+        _uow(world, None),
         user_id=user_id,
         workspace_id=_WORKSPACE_ID,
         harness=harness,
         llm=llm,
         memory=_NoMemory(),
-        sessions=world.store,
     )
     bus = bus or _RecordingBus()
     bind_test_execution(runtime, _uow(world, bus), bus, _OWNER)

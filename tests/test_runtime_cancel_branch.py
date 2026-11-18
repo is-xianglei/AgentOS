@@ -24,18 +24,6 @@ from workflow.service import WorkflowPlan
 pytestmark = pytest.mark.anyio
 
 
-class _Db:
-    def __init__(self) -> None:
-        self.rollbacks = 0
-        self.commits = 0
-
-    async def rollback(self) -> None:
-        self.rollbacks += 1
-
-    async def commit(self) -> None:
-        self.commits += 1
-
-
 async def _cancelled(*args, **kwargs) -> None:
     raise asyncio.CancelledError
 
@@ -45,9 +33,9 @@ async def test_agent_cancel_defers_terminal_state_to_execution_wrapper(
 ) -> None:
     """lead 执行体被取消:原样上抛,不写任何终态脚本;中断终态与在途内容由执行包装层按落库水位收尾。
 
-    执行体不持有数据库会话,没有可回滚的事务;未绑定执行的运行时不能运行回合(没有「未绑定时自写终态」的分支)。
+    执行体与运行时都不持有数据库会话,没有可回滚的事务;未绑定执行的运行时不能运行回合(没有「未绑定时自写终态」的分支)。
     """
-    runtime = make_agent_runtime(_Db(), user_id=1, workspace_id=2, llm=object())
+    runtime = make_agent_runtime(StubUnitOfWork(), user_id=1, workspace_id=2, llm=object())
     uow = StubUnitOfWork()
     execution = make_lead_execution(
         runtime, uow=uow, bus=NullStreamBus(), session_id=1, turn_id=uuid4()
@@ -63,7 +51,7 @@ async def test_agent_cancel_defers_terminal_state_to_execution_wrapper(
         await execution.run_turn(start)
 
     assert [name for op, name, _ in uow.calls if op == "write"] == []
-    assert (runtime.db.rollbacks, runtime.db.commits) == (0, 0)
+    assert not hasattr(runtime, "db")
 
 
 async def test_workflow_cancel_defers_terminal_state_to_execution_wrapper(
@@ -71,7 +59,7 @@ async def test_workflow_cancel_defers_terminal_state_to_execution_wrapper(
 ) -> None:
     """Workflow 执行体被取消:原样上抛,不写终态脚本;已落库的步骤保留,中断终态与其下还在跑的成员
     (随终态打断)由执行包装层收尾。执行体不持有数据库会话,没有可回滚的事务。"""
-    runtime = make_workflow_runtime(_Db(), user_id=1, workspace_id=1, llm=object())
+    runtime = make_workflow_runtime(StubUnitOfWork(), user_id=1, workspace_id=1, llm=object())
     turn_id = uuid4()
     plan = WorkflowPlan(mode=WorkflowMode.SEQUENTIAL, members=())
     start = WorkflowTurnStart(
@@ -107,4 +95,4 @@ async def test_workflow_cancel_defers_terminal_state_to_execution_wrapper(
         await runtime._produce(claim)
 
     assert [name for op, name, _ in uow.calls if op == "write"] == []
-    assert (runtime.db.rollbacks, runtime.db.commits) == (0, 0)
+    assert not hasattr(runtime, "db")

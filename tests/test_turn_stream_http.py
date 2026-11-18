@@ -19,14 +19,13 @@ from core.events import ORCHESTRATOR_ACTOR, BlockType, RuntimeEvent, StreamEvent
 from core.run_events import LocalRunEventStore
 from core.run_state import TurnState, fold_all
 from core.sse import HEARTBEAT_FRAME, with_heartbeat
-from harness.app.session_port import TurnExecutionState, TurnTermination
 from runtime import execution, turn_follow
 from runtime.scripts import execution as lease_scripts
 from runtime.scripts import follow as follow_scripts
 from session import api as session_api
 from session import service as session_service
 from session.schemas import SessionSendMessageRequest
-from session.service import SessionService
+from session.service import SessionService, TurnExecutionState, TurnTermination
 from tests.fixtures.harness_factory import RecordingHints, install_runtime_classes
 from tests.fixtures.request_uow import ScriptGateway
 
@@ -237,11 +236,11 @@ async def env(monkeypatch: pytest.MonkeyPatch):
 
 
 def _scripted_runtime(env: _Env) -> type:
-    """替身 AgentRuntime:start 走真实准入顺序(建轮次 → 认领 → 提交 → 启动后台执行)。"""
+    """替身 AgentRuntime:start 建轮次、像调度器那样认领租约,再启动后台执行。"""
 
     class _Runtime:
-        def __init__(self, db, user_id, workspace_id) -> None:
-            self.db = db
+        def __init__(self, requests, user_id, workspace_id) -> None:
+            self.requests = requests
 
         async def start(self, session_id, content, **kwargs) -> execution.ExecutionHandle:
             sid = session_id or 42
@@ -303,13 +302,13 @@ def _gateway() -> ScriptGateway:
 
 async def _send() -> Any:
     payload = SessionSendMessageRequest(content="你好")
-    agent_service = await api_deps.get_agent_service(_FakeDb(), _Requests(), _USER, _WS)
+    agent_service = await api_deps.get_agent_service(_Requests(), _USER, _WS)
     return await session_api.send_message(payload, _gateway(), _USER, _WS, agent_service)
 
 
 async def _cancel(session_id: int, turn_id: UUID) -> Any:
     """经真实的 get_agent_service 装配，调用取消轮次接口。"""
-    agent_service = await api_deps.get_agent_service(_FakeDb(), _Requests(), _USER, _WS)
+    agent_service = await api_deps.get_agent_service(_Requests(), _USER, _WS)
     return await session_api.cancel_turn_execution(
         session_id, turn_id, _REQUEST, _gateway(), _USER, _WS, agent_service
     )

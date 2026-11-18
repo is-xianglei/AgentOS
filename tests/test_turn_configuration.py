@@ -1,6 +1,6 @@
 """回合配置：默认 Agent、绑定自建 Agent、极速模式与注入客户端四种情况的配置结果。
 
-数据库与模型解析器全部打桩（解析器替身经 models 参数注入）；网关与工具集走真实实现。
+配置的读脚本在会话替身上执行（agent 域 Service 按类打桩），模型解析器替身经 models 参数注入；网关与工具集走真实实现。
 """
 
 from dataclasses import FrozenInstanceError
@@ -13,13 +13,14 @@ from agent.service import AgentRuntimeConfig, DelegateCatalogEntry
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.app.ports import ModelSettings, ResolvedModel
 from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
-from runtime import turn_config as turn_config_module
+from runtime.scripts import config as turn_config_module
 from runtime.turn_config import TurnConfiguration, configure_turn
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
-_DB: Any = RunSyncSession()
+# 读脚本入口：脚本在会话替身上执行。
+_DB: Any = ScriptUnitOfWork(RunSyncSession()).read
 _AGENT = AgentRuntimeConfig(
     agent_id=7,
     system_prompt="你是审稿人",
@@ -93,12 +94,12 @@ def _session(**overrides: Any) -> Any:
     return SimpleNamespace(**{**values, **overrides})
 
 
-async def _configure(db: Any, session: Any, **kwargs: Any) -> TurnConfiguration:
+async def _configure(read: Any, session: Any, **kwargs: Any) -> TurnConfiguration:
     """按会话配置回合：模型解析器替身、完整内置工具集、空的子代理启动器与团队邮箱由这里注入。"""
     return await configure_turn(
-        db,
+        read,
         session,
-        models=_FakeResolver(db),  # type: ignore[arg-type]
+        models=_FakeResolver(read),  # type: ignore[arg-type]
         tools=builtin_tool_set(),
         subagents=None,
         binding=None,

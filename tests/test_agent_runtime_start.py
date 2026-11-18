@@ -1,6 +1,7 @@
-"""AgentRuntime 准入:先按准入规则读一次目标会话并结束读事务,在事务之外执行 UserPromptSubmit,附加上下文随
-发言入队(建 queued 回合或注入活跃回合)并提交,提交之后才把唤醒提示交给调度器,准入本身不启动执行;
-人工交互的决定经网关提交后立即返回,不认领租约、不启动执行(调度器认领已决定的回合)。"""
+"""AgentRuntime 准入:请求不持有会话,每一步一个工作单元——新会话先建会话(写)→ 读脚本校验目标与模型选项 →
+事务之外执行 UserPromptSubmit → 写脚本让发言连同附加上下文入队(建 queued 回合或注入活跃回合),网关提交之后才把
+唤醒提示交给调度器,准入本身不启动执行;人工交互的决定经网关提交后立即返回,不认领租约、不启动执行(调度器认领
+已决定的回合)。"""
 
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,9 @@ from core.events import ORCHESTRATOR_ACTOR, RuntimeEvent, StreamEvent
 from core.wake import WakeHint
 from runtime import agent as agent_module
 from runtime.agent import AgentRuntime
+from runtime.scripts.admission import Admitted
 from runtime.scripts.interaction import Decided
+from session.service import MessagePreview, ModelOptionsView
 
 pytestmark = pytest.mark.anyio
 
@@ -22,79 +25,60 @@ class _Log:
         self.calls: list[str] = []
 
 
-class _Db:
-    def __init__(self, log: _Log) -> None:
-        self.log = log
-
-    async def commit(self) -> None:
-        self.log.calls.append("commit")
-
-
-class _Hints:
-    def __init__(self, log: _Log) -> None:
-        self.log = log
-        self.wakes: list[WakeHint] = []
-
-    def hint(self, wake: WakeHint) -> None:
-        self.log.calls.append("hint")
-        self.wakes.append(wake)
-
-
-class _SessionService:
-    def __init__(self, log: _Log) -> None:
-        self.log = log
-        self.turn = SimpleNamespace(id=uuid4())
-
-    async def message_mode(
-        self, session_id, user_id, workspace_id, agent_id, team_definition_id, model_options
-    ):
-        self.log.calls.append("mode")
-        return (model_options or {}).get("mode_slug", "standard")
-
-    async def admit_message(self, session_id, content, user_id, workspace_id, agent_id, **kwargs):
-        self.log.calls.append("admit")
-        self.admitted = kwargs
-        # 新会话（建会话脚本交回 41）的首条发言建回合，已有会话的发言注入活跃回合。
-        injected = session_id != _NEW_SESSION_ID
-        return SimpleNamespace(
-            session=SimpleNamespace(id=session_id),
-            turn_id=self.turn.id,
-            start_offset=7 if injected else 0,
-            input_id=3 if injected else None,
-            wake=() if injected else (WakeHint("turn", self.turn.id),),
-        )
-
-
 _NEW_SESSION_ID = 41
 
 
-class _OpenUow:
-    """建新会话的工作单元替身：写脚本 open_session 提交后交回新会话 ID，记下先后。"""
+class _Requests:
+    """请求网关替身：按脚本名记下先后。建会话交回新会话 ID；读脚本 preview_message 交回请求带的（或会话的）模式；
+    写脚本 admit_message 新会话（41）的首条发言建回合（提交后交出唤醒提示），已有会话的发言注入活跃回合。"""
 
     def __init__(self, log: _Log) -> None:
         self.log = log
+        self.turn_id = uuid4()
         self.opened: list[Any] = []
+        self.admitted: list[tuple[Any, str, str | None]] = []
+        self.wakes: list[WakeHint] = []
+
+    async def read(self, script: Any, /, *args: Any) -> Any:
+        assert script.__name__ == "preview_message", script.__name__
+        self.log.calls.append("preview")
+        (target,) = args
+        mode = (target.model_options or {}).get("mode_slug", "standard")
+        view = SimpleNamespace(id=target.session_id, mode_slug=mode)
+        options = ModelOptionsView(target.workspace_id, target.user_id, mode, "fast", None, {})
+        return MessagePreview(session=view, options=options)  # type: ignore[arg-type]
 
     async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
-        assert fence is None and script.__name__ == "open_session"
-        self.log.calls.append("open")
-        self.opened.append(args[0])
-        return _NEW_SESSION_ID
+        assert fence is None
+        if script.__name__ == "open_session":
+            self.log.calls.append("open")
+            self.opened.append(args[0])
+            return _NEW_SESSION_ID
+        assert script.__name__ == "admit_message", script.__name__
+        target, content, additional_context = args
+        self.log.calls.append("admit")
+        self.admitted.append((target, content, additional_context))
+        injected = target.session_id != _NEW_SESSION_ID
+        if not injected:
+            # 网关提交之后交出唤醒提示。
+            self.log.calls.append("hint")
+            self.wakes.append(WakeHint("turn", self.turn_id))
+        return Admitted(
+            session_id=target.session_id,
+            turn_id=self.turn_id,
+            start_offset=7 if injected else 0,
+            input_id=3 if injected else None,
+        )
 
 
-def _runtime(log: _Log, service: _SessionService) -> AgentRuntime:
+def _runtime(log: _Log) -> AgentRuntime:
     runtime = AgentRuntime.__new__(AgentRuntime)
-    runtime.db = _Db(log)
     runtime.user_id = 1
     runtime.workspace_id = 1
     runtime.llm = object()
-    runtime.sessions = service
-    runtime.hints = _Hints(log)
     runtime.bus = object()
-    runtime.requests = _OpenUow(log)
-    # _launch 只读这两个属性搭后台闭包；fake launch 不执行 body，不会真打开会话或重建运行时。
-    runtime._session_factory = object()
-    runtime._rebuild = object()
+    runtime.uow = None
+    runtime.requests = _Requests(log)
     return runtime
 
 
@@ -110,17 +94,17 @@ def _fake_launch(log: _Log, launched: list[dict[str, Any]]):
 async def test_start_commits_queued_turn_then_hints_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """新会话:先建会话 → 入队建 queued 回合 → 提交 → 交提示;不认领租约、不启动执行,从事件流开头跟随。"""
+    """新会话:先建会话 → 读校验 → 入队建 queued 回合(提交后交提示);不认领租约、不启动执行,从事件流开头跟随。"""
     log, launched = _Log(), []
-    service = _SessionService(log)
     monkeypatch.setattr(agent_module, "launch_turn_execution", _fake_launch(log, launched))
-    runtime = _runtime(log, service)
+    runtime = _runtime(log)
 
     handle = await runtime.start(None, "你好")
 
-    assert log.calls == ["open", "mode", "commit", "admit", "commit", "hint"]
-    assert runtime.hints.wakes == [WakeHint("turn", service.turn.id)]
-    assert (handle.turn_id, handle.session_id, handle.start_offset) == (service.turn.id, 41, 0)
+    requests = runtime.requests
+    assert log.calls == ["open", "preview", "admit", "hint"]
+    assert requests.wakes == [WakeHint("turn", requests.turn_id)]
+    assert (handle.turn_id, handle.session_id, handle.start_offset) == (requests.turn_id, 41, 0)
     assert (handle.start_cursor, handle.input_id) == ("0-0", None)
     assert launched == []
 
@@ -130,23 +114,25 @@ async def test_start_injects_into_active_turn_without_hint(
 ) -> None:
     """注入活跃回合:不建回合、不交提示;句柄带 input_id,跟随方按订阅语义跟随该回合(P1)。"""
     log = _Log()
-    service = _SessionService(log)
-    runtime = _runtime(log, service)
+    runtime = _runtime(log)
 
     handle = await runtime.start(42, "补一句")
 
-    assert log.calls == ["mode", "commit", "admit", "commit"]
-    assert (handle.turn_id, handle.start_offset, handle.input_id) == (service.turn.id, 7, 3)
+    assert log.calls == ["preview", "admit"]
+    assert (handle.turn_id, handle.start_offset, handle.input_id) == (
+        runtime.requests.turn_id,
+        7,
+        3,
+    )
 
 
 async def test_start_runs_prompt_hook_outside_transaction_and_enqueues_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """UserPromptSubmit 在读事务结束之后、入队之前执行一次,附加上下文作为输入的数据交给准入(§8.1);
-    新会话先由写脚本建好并提交,hook 收到的是真实会话 ID。"""
+    """UserPromptSubmit 在读脚本之后、入队写之前执行一次(两次工作单元之间,不在任何事务里),附加上下文作为输入的
+    数据交给入队写(§8.1);新会话先由写脚本建好并提交,hook 收到的是真实会话 ID。"""
     log = _Log()
-    service = _SessionService(log)
-    runtime = _runtime(log, service)
+    runtime = _runtime(log)
     seen: list[tuple[Any, str]] = []
 
     async def hook(session_id: Any, content: str) -> str:
@@ -160,24 +146,24 @@ async def test_start_runs_prompt_hook_outside_transaction_and_enqueues_context(
     await runtime.start(42, "补一句")
 
     assert log.calls == [
-        *("open", "mode", "commit", "hook", "admit", "commit", "hint"),
-        *("mode", "commit", "hook", "admit", "commit"),
+        *("open", "preview", "hook", "admit", "hint"),
+        *("preview", "hook", "admit"),
     ]
     assert seen == [(_NEW_SESSION_ID, "你好"), (42, "补一句")]
-    assert service.admitted == {"additional_context": "附加"}
+    assert [context for _, _, context in runtime.requests.admitted] == ["附加", "附加"]
 
 
 async def test_start_skips_prompt_hook_in_turbo_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """极速模式不执行 UserPromptSubmit:准入不带附加上下文。"""
+    """极速模式不执行 UserPromptSubmit:准入不带附加上下文,模型选项原样交给入队写。"""
     log = _Log()
-    service = _SessionService(log)
-    runtime = _runtime(log, service)
+    runtime = _runtime(log)
     monkeypatch.setattr(agent_module, "apply_user_prompt_hooks", _unexpected_hook)
 
     await runtime.start(42, "补一句", model_options={"mode_slug": "turbo"})
 
     assert "hook" not in log.calls
-    assert service.admitted == {"model_options": {"mode_slug": "turbo"}}
+    ((target, _, context),) = runtime.requests.admitted
+    assert (target.model_options, context) == ({"mode_slug": "turbo"}, None)
 
 
 async def test_new_session_hook_failure_leaves_session_without_input(
@@ -185,8 +171,7 @@ async def test_new_session_hook_failure_leaves_session_without_input(
 ) -> None:
     """新会话已建好并提交之后 hook 失败：请求以该错误失败，不入队、不建回合（会话已建、没有输入，可在其中重发）。"""
     log = _Log()
-    service = _SessionService(log)
-    runtime = _runtime(log, service)
+    runtime = _runtime(log)
 
     async def failing(session_id: int, content: str) -> str:
         log.calls.append("hook")
@@ -197,7 +182,7 @@ async def test_new_session_hook_failure_leaves_session_without_input(
     with pytest.raises(RuntimeError):
         await runtime.start(None, "你好")
 
-    assert log.calls == ["open", "mode", "commit", "hook"]
+    assert log.calls == ["open", "preview", "hook"]
 
 
 async def _unexpected_hook(*args: Any) -> None:
@@ -224,7 +209,7 @@ class _DecisionUow:
 def _resume_runtime(
     monkeypatch: pytest.MonkeyPatch, log: _Log, decided: Any, ended: list[Any]
 ) -> AgentRuntime:
-    runtime = _runtime(log, _SessionService(log))
+    runtime = _runtime(log)
     runtime.bus = object()
     runtime.tools = object()
     runtime.requests = _DecisionUow(log, decided)

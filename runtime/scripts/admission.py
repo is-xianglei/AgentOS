@@ -1,16 +1,23 @@
-"""发消息准入的事务脚本（docs/short-transaction-design.md §5.6、§8.1）。
+"""发消息准入的事务脚本（docs/short-transaction-design.md §5.6、§8.1、§8.3）。
 
-新会话的首条发言先由 open_session 建会话（Team 会话同一事务预建运行时团队与名单成员）并提交，拿到会话 ID 之后
-动作层才在事务之外执行 UserPromptSubmit，再入队（SessionService.admit_message）。hook 因此总带着真实的归属会话；
-hook 失败时会话已建、没有输入，与「会话已建、首回合失败」同类，可见、可在该会话里重发。
+准入经请求网关（RequestUnitOfWork），每一步一个工作单元，请求不持有会话：
+1. 新会话（Agent、Team）先由写脚本 open_session 建会话（Team 会话同一事务预建运行时团队与名单成员）；
+2. 读脚本 preview_message 按准入的规则校验目标与模型选项，交回本次发言生效的模型选项与会话视图（Workflow 新会话
+   在第 4 步才建）；
+3. 动作层在事务之外校验模型配置（模型解析器的读）、执行 UserPromptSubmit；
+4. 写脚本 admit_message 复检、入队（注入活跃回合或建 queued 回合）并写入模型选项，唤醒提示随 Outcome 交回，
+   网关提交之后交给调度器。
+hook 因此总带着真实的归属会话；hook 失败时会话已建、没有输入，与「会话已建、首回合失败」同类，可见、可在该会话里重发。
 """
 
 from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
 
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import Outcome
-from session.service import SessionService
+from session.service import MessagePreview, SessionService
 from team.service import TeamService
 from team_definition.service import TeamDefinitionService
 
@@ -49,3 +56,66 @@ def open_session(db: Session, request: NewSession) -> Outcome[int]:
             creator_id=str(request.user_id),
         )
     return Outcome(session.id)
+
+
+@dataclass(frozen=True)
+class MessageTarget:
+    """一条发言的目标：session_id 为空表示准入时才建的新会话（只有 Workflow 会话如此，Agent 与 Team 的新会话由
+    open_session 先建好）；agent_id、workflow_id、team_definition_id 是请求带的绑定（互斥），model_options 只含
+    客户端显式提交的模型选项。"""
+
+    session_id: int | None
+    user_id: int
+    workspace_id: int
+    agent_id: int | None = None
+    workflow_id: int | None = None
+    team_definition_id: int | None = None
+    model_options: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class Admitted:
+    """一次准入的结果（值对象）：负责这条发言的回合、会话、回合已分配到的 offset，input_id 非空表示注入了活跃回合。"""
+
+    session_id: int
+    turn_id: UUID
+    start_offset: int
+    input_id: int | None
+
+
+def preview_message(db: Session, target: MessageTarget) -> MessagePreview:
+    """读脚本：按准入的规则校验目标会话与模型选项，交回本次发言生效的模型选项（不写库）。"""
+    return SessionService(db).preview_message(
+        target.session_id,
+        target.user_id,
+        target.workspace_id,
+        target.agent_id,
+        target.workflow_id,
+        target.team_definition_id,
+        target.model_options,
+    )
+
+
+def admit_message(
+    db: Session, target: MessageTarget, content: str, additional_context: str | None
+) -> Outcome[Admitted]:
+    """写脚本：复检目标、用户发言入队（注入活跃回合或建 queued 回合，§8.3）并写入模型选项；新建回合的唤醒提示随
+    Outcome 交回，网关提交之后交给调度器。additional_context 是事务之外执行 UserPromptSubmit 得到的附加上下文。"""
+    admission = SessionService(db).admit_message(
+        target.session_id,
+        content,
+        target.user_id,
+        target.workspace_id,
+        target.agent_id,
+        target.workflow_id,
+        target.model_options,
+        target.team_definition_id,
+        additional_context,
+    )
+    admitted = Admitted(
+        session_id=admission.session.id,
+        turn_id=admission.turn_id,
+        start_offset=admission.start_offset,
+        input_id=admission.input_id,
+    )
+    return Outcome(admitted, wake=admission.wake)
