@@ -24,6 +24,7 @@ from harness.adapters.tools.builtin.agent import AgentTool, AgentToolInput
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ToolContext
 from tests.fixtures.harness_factory import make_agent_runtime
+from tests.fixtures.run_sync_session import SessionUnitOfWork
 from tools.repository import ToolCatalogRepository
 from tools.service import ToolCatalogService
 from user.models import UserRecord
@@ -126,7 +127,8 @@ class _FakeLLM:
 def _ctx(env: SimpleNamespace) -> ToolContext:
     return ToolContext(
         session_id=1,
-        db=env.db,
+        # 读脚本在本测试的共享事务里执行，看得到外层未提交的测试数据。
+        read=SessionUnitOfWork(env.db).read,
         workspace_id=env.workspace_id,
         user_id=env.user_id,
         profile="lead",

@@ -53,9 +53,14 @@ from runtime.stream_assembler import TurnEventAssembler
 from runtime.workflow import LlmRoutingOrchestrator, ParallelOrchestrator
 from session.repository import SessionRepository
 from session.service import SessionService
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from tests.fixtures.harness_factory import (
+    loop_unit_of_work,
+    make_agent_runtime,
+    make_subagent_runner,
+    run_lead_loop,
+)
 from tests.fixtures.model_request_golden import EXPECTED
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -684,7 +689,6 @@ def _world(monkeypatch: pytest.MonkeyPatch, world: str) -> None:
     _apply(monkeypatch, _WORLD_SETTINGS[world])
     _use_endpoint(monkeypatch, _WORLD_ENDPOINTS[world])
     monkeypatch.setattr("runtime.turn_config.AgentDefinitionService", _FakeAgentDefinitionService)
-    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", Mock(return_value=""))
     # 环境段含工作目录与日期，固定下来，避免系统提示随运行目录或日期变化。
     monkeypatch.setattr("runtime.lead_loop.date", _FixedDate)
     monkeypatch.setattr("runtime.lead_loop.Path", SimpleNamespace(cwd=lambda: "/srv"))
@@ -701,14 +705,6 @@ async def _configured_agent(session: Any) -> AgentRuntime:
     runtime = make_agent_runtime(RunSyncSession(), user_id=3, workspace_id=2)
     await runtime._configure_agent(session)
     runtime.configuration = replace(runtime.configuration, tools=ToolSet([EchoTool()]))
-    runtime.bus = SimpleNamespace(emit=AsyncMock())
-    runtime.sessions = SimpleNamespace(
-        load_context_for_turn=AsyncMock(return_value=([], [_USER], 1)),
-        add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
-    )
-    runtime.memory = SimpleNamespace(recall=AsyncMock(return_value=None))
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
-    runtime._apply_stop_hooks = AsyncMock(return_value=None)
     return runtime
 
 
@@ -717,11 +713,23 @@ def _agent_case(world: str, effort: str, model_name: str | None, agent_id: int |
         _world(monkeypatch, world)
         session = _session(effort, model_name=model_name)
         session.agent_id = agent_id
+        session.id = 1
         runtime = await _configured_agent(session)
         turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2)
-        await runtime._run_llm_loop(1, session, turn, None)
-        attribution = runtime.sessions.add_message.await_args.kwargs
-        return {"provider": attribution["provider"], "model": attribution["model"]}
+        # 执行体的事务脚本换成按脚本名交回的替身：本轮上下文只有用户这一句，Skill 目录为空。
+        uow = loop_unit_of_work(current=[_USER])
+        await run_lead_loop(
+            runtime,
+            session,
+            turn,
+            uow=uow,
+            bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+            memory=SimpleNamespace(recall=AsyncMock(return_value=None)),
+            stop_hooks=AsyncMock(return_value=None),
+        )
+        # assistant 消息的成本归因：append_turn_message 的 provider、model 两个实参。
+        (append,) = [args for op, name, args in uow.calls if name == "append_turn_message"]
+        return {"provider": append[5], "model": append[6]}
 
     return run
 
@@ -788,6 +796,11 @@ def _workflow_case(world: str, effort: str, mode: str):
     return run
 
 
+async def _selector_lookup(workspace_id: int, user_id: int, scenario: str) -> Any:
+    """选择器端点的查找：与组装根的 model_lookup 一样经模型解析器（这里在会话替身上）解析。"""
+    return await DatabaseModelResolver(RunSyncSession()).resolve(workspace_id, user_id, scenario)
+
+
 def _selector_case(world: str):
     async def run(sdk: _Sdk, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         _world(monkeypatch, world)
@@ -795,9 +808,9 @@ def _selector_case(world: str):
         entry = MemoryCatalogEntry(
             id=1, version=1, memory_key="k", memory_type="user", name="偏好", description="简洁"
         )
-        selection = await MemoryRecallRunner(RunSyncSession())._select_memory_ids(
-            2, 3, (entry,), ("你好",)
-        )
+        selection = await MemoryRecallRunner(
+            ScriptUnitOfWork(RunSyncSession()), _selector_lookup
+        )._select_memory_ids(2, 3, (entry,), ("你好",))
         return {"memory_ids": list(selection.memory_ids), "reason": selection.degraded_reason}
 
     return run

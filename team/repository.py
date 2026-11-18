@@ -459,6 +459,13 @@ class TeamRepository:
         )
         return [(row.role, row.content) for row in self.db.execute(stmt)]
 
+    def activation_watermark(self, activation_id: UUID) -> int:
+        """本次激活已落库消息的最大 stream_offset（落库水位）；还没有记录过水位时为 0。"""
+        stmt = select(func.max(TeamMemberMessageRecord.stream_offset)).where(
+            TeamMemberMessageRecord.activation_id == activation_id
+        )
+        return int(self.db.scalar(stmt) or 0)
+
     def has_member_messages(self, member_id: int) -> bool:
         stmt = select(exists().where(TeamMemberMessageRecord.member_id == member_id))
         return bool(self.db.scalar(stmt))
@@ -471,8 +478,12 @@ class TeamRepository:
         *,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> None:
-        """按顺序追加历史消息；token 估算口径与会话消息一致，provider、model 只给模型产出的消息。"""
+        """按顺序追加历史消息；token 估算口径与会话消息一致，provider、model 只给模型产出的消息。
+
+        stream_offset 是写入时激活事件流已折叠到的 offset（落库水位，§13.2），没有事件流时为空。
+        """
         if not messages:
             return
         self.db.add_all(
@@ -486,6 +497,7 @@ class TeamRepository:
                     token_estimate=len(str(content)) // 4,
                     provider=provider,
                     model=model,
+                    stream_offset=stream_offset,
                 )
                 for role, content in messages
             ]

@@ -22,8 +22,8 @@ from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.tool import ToolContext, ToolOutput
 from permission.service import PermissionService
 from runtime.subagent import SubAgentRunner
-from tests.fixtures.harness_factory import make_subagent_runner
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.harness_factory import install_unit_of_work, make_subagent_runner
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 from tools.actions import ToolGateway
 
 pytestmark = pytest.mark.anyio
@@ -127,7 +127,10 @@ def _stub_runner(
     fake_loop: bool = True,
 ) -> tuple[SubAgentRunner, _RecordingRunRepo, _RecordingBus, _LoopCapture]:
     """构造跳过 LLM 的运行器;fake_loop=False 时保留真实 ReAct 循环与工具裁决。"""
-    runner = make_subagent_runner(_FakeDb(), bus=_RecordingBus(), llm=object())
+    db = _FakeDb()
+    # 动态权限的读脚本经工作单元网关:替身在同一个会话替身上执行脚本。
+    install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(db, bus))
+    runner = make_subagent_runner(db, bus=_RecordingBus(), llm=object())
     repo = _RecordingRunRepo()
     monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: repo)
     capture = _LoopCapture()
@@ -365,7 +368,7 @@ async def test_plan_round_keeps_write_away_from_delegated_agent(
     monkeypatch.setattr(SubAgentRunner, "_run_react_loop", _fake_loop)
     ctx = ToolContext(
         session_id=_SID,
-        db=RunSyncSession(),
+        read=ScriptUnitOfWork(object()).read,
         workspace_id=3,
         profile="lead",
         allowed_tool_names=builtin_tool_set().names,

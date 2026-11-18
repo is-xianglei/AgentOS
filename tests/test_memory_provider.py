@@ -1,11 +1,13 @@
 """记忆端口 MemoryProvider 的替换性与内置实现 BuiltinMemoryProvider 的单元测试。
 
 替换性：假的 Provider 注入 AgentRuntime 与 SubAgentRunner 后，召回、回合写入、提交后动作与子代理继承
-都经它完成，后台执行重建运行时也沿用它。内置实现：recall / inherited / on_turn_completed / after_commit
-分别只调用 memory 域 Service 的公开方法，事务动作与失败隔离按端口约定。
+都经它完成，后台执行重建运行时也沿用它。内置实现：recall / inherited 经工作单元网关自管事务，
+on_turn_completed 在终态脚本的事务里同步登记（SAVEPOINT 隔离失败），after_commit 提交后就地执行。
 """
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +18,7 @@ import pytest
 
 from core.config import settings as app_settings
 from core.errors import AgentException
+from core.events import RuntimeEvent
 from harness.adapters.memory import builtin_provider as builtin_module
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
 from harness.app.memory_port import MemoryProvider
@@ -25,10 +28,21 @@ from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
 from memory.jobs.service import MemoryJobService
 from memory.recall.actions import MemoryRecallRunner
 from runtime import agent as agent_module
-from runtime import lead_loop as lead_loop_module
+from runtime import lead as lead_module
 from runtime.agent import AgentRuntime
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
-from tests.fixtures.run_sync_session import RunSyncSession
+from session.service import (
+    SessionService,
+    SessionView,
+    TurnContext,
+    TurnMessage,
+    TurnStart,
+    TurnView,
+)
+from tests.fixtures.harness_factory import (
+    make_agent_runtime,
+    make_lead_execution,
+    make_subagent_runner,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -44,15 +58,16 @@ class _FakeMemory(MemoryProvider):
         self.result = recall
         self.calls: list[tuple[str, Any]] = []
 
-    async def recall(self, turn: TurnRef) -> MemoryRecall | None:
+    async def recall(self, turn: TurnRef, fence: Any) -> MemoryRecall | None:
         self.calls.append(("recall", turn))
+        self.fence = fence
         return self.result
 
     async def inherited(self, turn: TurnRef) -> MemoryRecall | None:
         self.calls.append(("inherited", turn))
         return self.result
 
-    async def on_turn_completed(self, turn: TurnRef) -> MemoryWriteTicket | None:
+    def on_turn_completed(self, db: Any, turn: TurnRef) -> MemoryWriteTicket | None:
         self.calls.append(("on_turn_completed", turn))
         return MemoryWriteTicket(turn=turn, ref="ticket-1")
 
@@ -77,31 +92,101 @@ class _RecordingLLM:
         )
 
 
-class _Db(RunSyncSession):
-    """数据库会话替身：按序记下提交、回滚与 SAVEPOINT 动作；run_sync 把自身交给已改同步的数据层。"""
+class _SyncDb:
+    """终态脚本的同步会话替身：按序记下 SAVEPOINT 动作。"""
 
     def __init__(self) -> None:
-        super().__init__()
         self.ops: list[str] = []
 
-    async def commit(self) -> None:
-        self.ops.append("commit")
-
-    async def rollback(self) -> None:
-        self.ops.append("rollback")
-
-    async def begin_nested(self) -> Any:
+    @contextmanager
+    def begin_nested(self) -> Iterator[None]:
         self.ops.append("begin_nested")
-        ops = self.ops
+        try:
+            yield
+        except Exception:
+            self.ops.append("savepoint.rollback")
+            raise
+        self.ops.append("savepoint.commit")
 
-        class _Nested:
-            async def commit(self) -> None:
-                ops.append("savepoint.commit")
 
-            async def rollback(self) -> None:
-                ops.append("savepoint.rollback")
+class _TurnUow:
+    """lead 执行体的网关替身：按脚本名交回预设值；终态脚本 complete_turn 真实执行（会话写入打桩），
+    记忆写入因此在「终态脚本的事务」里被调用。"""
 
-        return _Nested()
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, prefixes: list[Any]) -> None:
+        self.scripts: list[str] = []
+        self.sync = _SyncDb()
+        monkeypatch.setattr(SessionService, "complete_turn", Mock())
+        self._prefixes = prefixes
+
+    async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
+        self.scripts.append(script.__name__)
+        if script.__name__ == "complete_turn":
+            return script(self.sync, *args).value
+        if script.__name__ == "append_turn_message":
+            return 9
+        return ()
+
+    async def read(self, script: Any, /, *args: Any) -> Any:
+        name = script.__name__
+        if name == "load_turn_context":
+            self._prefixes.append(args[2])
+            return TurnContext([], [{"role": "user", "content": "你好"}], None, None)
+        if name == "read_task_snapshot":
+            return RuntimeEvent.task_snapshot(1, [], "baseline")
+        if name == "read_skill_catalog":
+            return ""
+        return None
+
+
+def _start(origin: str = "user") -> TurnStart:
+    session = SessionView(
+        id=1,
+        title="标题",
+        status="running",
+        user_id=3,
+        workspace_id=2,
+        mode_slug="standard",
+        agent_id=None,
+        team_definition_id=None,
+        workflow_id=None,
+        model_name=None,
+        model_provider_id=None,
+        thinking_effort="fast",
+        extra={},
+        system_prompt=None,
+    )
+    turn = TurnView(
+        id=_TURN_ID,
+        session_id=1,
+        user_id=3,
+        workspace_id=2,
+        status="running",
+        origin=origin,
+        started_message_id=1,
+    )
+    return TurnStart(session, turn, "preparing", 1, (TurnMessage(1, "user", "你好"),), 0)
+
+
+async def _run_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: AgentRuntime,
+    *,
+    origin: str = "user",
+) -> tuple[_TurnUow, list[Any]]:
+    """经真实执行体跑一个回合（模型、Stop hook、UserPromptSubmit 都是替身）。"""
+    prefixes: list[Any] = []
+    uow = _TurnUow(monkeypatch, prefixes)
+    execution = make_lead_execution(
+        runtime,
+        uow=uow,
+        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        session_id=1,
+        turn_id=_TURN_ID,
+    )
+    monkeypatch.setattr(lead_module, "apply_stop_hooks", AsyncMock(return_value=None))
+    await execution.run_turn(_start(origin), "你好", user_prompt=False)
+    return uow, prefixes
 
 
 # ---------- 替换性：假的 Provider 注入运行时 ----------
@@ -109,83 +194,65 @@ class _Db(RunSyncSession):
 
 def test_agent_runtime_defaults_to_builtin_provider() -> None:
     runtime = make_agent_runtime(object(), user_id=3, workspace_id=2, llm=object())
+    uow: Any = object()
 
-    assert isinstance(runtime.memory, BuiltinMemoryProvider)
-    # 默认实现不随后台执行传递：后台重建时绑定新的数据库会话另建一个。
+    memory = runtime.memory_for(uow)
+    assert isinstance(memory, BuiltinMemoryProvider)
+    # 默认实现按执行的工作单元网关现建，不随后台执行传递。
     rebuilt = runtime._rebuild(object())
-    assert isinstance(rebuilt.memory, BuiltinMemoryProvider)
-    assert rebuilt.memory is not runtime.memory
+    assert isinstance(rebuilt.memory_for(uow), BuiltinMemoryProvider)
+    assert rebuilt.memory_for(uow) is not memory
 
 
 async def test_injected_provider_drives_recall_and_turn_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """召回结果分别进系统提示末段与本轮用户消息前缀，回合完成后先提交再交给 after_commit。"""
+    """召回结果分别进系统提示末段与本轮用户消息前缀；回合写入在终态脚本里登记，提交后交给 after_commit。"""
     fake = _FakeMemory(MemoryRecall(instruction="- [k](memory:1@1) - 目录", message_prefix="正文"))
-    db = _Db()
     llm = _RecordingLLM()
-    runtime = make_agent_runtime(db, user_id=3, workspace_id=2, llm=llm, memory=fake)
-    prefixes: list[Any] = []
-
-    async def _load(turn: Any, additional_context: Any, rendered_memories: Any = None) -> Any:
-        prefixes.append(rendered_memories)
-        return [], [{"role": "user", "content": "你好"}], None
-
-    runtime.sessions = SimpleNamespace(
-        load_context_for_turn=_load,
-        add_message=AsyncMock(return_value=SimpleNamespace(id=9)),
-        mark_turn_status=AsyncMock(),
-        set_status=AsyncMock(),
-    )
+    runtime = make_agent_runtime(object(), user_id=3, workspace_id=2, llm=llm, memory=fake)
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock(return_value=[]))
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
-    runtime._apply_stop_hooks = AsyncMock(return_value=None)
-    runtime.bus = SimpleNamespace(emit=AsyncMock())
-    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", Mock(return_value=""))
-    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, origin="user")
 
-    session = SimpleNamespace(system_prompt=None, model_name=None)
-    await runtime._run_llm_loop(1, session, turn, None)
-    ticket = await runtime._complete_turn(SimpleNamespace(id=1), turn, 9)
-    await runtime.memory.after_commit(ticket)
+    uow, prefixes = await _run_turn(monkeypatch, runtime)
 
     assert [name for name, _ in fake.calls] == ["recall", "on_turn_completed", "after_commit"]
     assert fake.calls[0][1] == _TURN
+    # 召回自管事务：冻结写带本回合的终态级围栏（要改 memory_context_id）。
+    assert (fake.fence.run_id, fake.fence.lock) == (_TURN_ID, "terminal")
     assert prefixes == ["正文"]
     assert llm.instructions[0][-1].text == "## Memory Catalog\n- [k](memory:1@1) - 目录"
-    # 召回命中后先提交一次，供子代理继承；回合终态再提交一次。
-    assert db.ops == ["commit", "commit"]
-    assert ticket == MemoryWriteTicket(turn=_TURN, ref="ticket-1")
+    # 回合完成与记忆入队同一个终态脚本（一次提交），之后才 after_commit。
+    assert uow.scripts == ["begin_turn_round", "append_turn_message", "complete_turn"]
+    assert fake.calls[2][1] == MemoryWriteTicket(turn=_TURN, ref="ticket-1")
 
 
-async def test_turbo_mode_skips_injected_provider() -> None:
+async def test_turbo_mode_skips_injected_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeMemory()
-    db = _Db()
-    runtime = make_agent_runtime(db, user_id=3, workspace_id=2, llm=object(), memory=fake)
-    runtime.configuration = replace(runtime.configuration, mode_slug="turbo")
-    runtime.sessions = SimpleNamespace(
-        mark_turn_status=AsyncMock(), set_status=AsyncMock()
+    runtime = make_agent_runtime(
+        object(), user_id=3, workspace_id=2, llm=_RecordingLLM(), memory=fake
     )
-    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, origin="user")
+    runtime.configuration = replace(runtime.configuration, mode_slug="turbo")
 
-    assert await runtime._complete_turn(SimpleNamespace(id=1), turn, 9) is None
+    uow, _ = await _run_turn(monkeypatch, runtime)
+
     assert fake.calls == []
-    assert db.ops == ["commit"]
+    assert uow.scripts[-1] == "complete_turn"
 
 
-async def test_team_triggered_turn_skips_memory_write() -> None:
-    """队友消息触发的自动回合：起始消息是队友消息摘要，不是用户的话，回合完成不写记忆。"""
+async def test_team_triggered_turn_skips_memory_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """队友消息触发的自动回合：起始消息是队友消息摘要，不是用户的话，回合完成不写记忆（照常召回）。"""
     fake = _FakeMemory()
-    db = _Db()
-    runtime = make_agent_runtime(db, user_id=3, workspace_id=2, llm=object(), memory=fake)
-    runtime.sessions = SimpleNamespace(mark_turn_status=AsyncMock(), set_status=AsyncMock())
-    turn = SimpleNamespace(id=_TURN_ID, session_id=1, user_id=3, workspace_id=2, origin="team")
+    runtime = make_agent_runtime(
+        object(), user_id=3, workspace_id=2, llm=_RecordingLLM(), memory=fake
+    )
+    runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock(return_value=[]))
 
-    assert await runtime._complete_turn(SimpleNamespace(id=1), turn, 9) is None
-    assert fake.calls == []
+    uow, _ = await _run_turn(monkeypatch, runtime, origin="team")
+
+    assert [name for name, _ in fake.calls] == ["recall"]
     # 终态照常提交，会话回到 idle。
-    assert db.ops == ["commit"]
-    runtime.sessions.set_status.assert_awaited_once()
+    assert uow.scripts[-1] == "complete_turn"
+    SessionService.complete_turn.assert_called_once()  # type: ignore[attr-defined]
 
 
 async def test_injected_provider_survives_background_rebuild(
@@ -195,7 +262,7 @@ async def test_injected_provider_survives_background_rebuild(
 
     class _Scope:
         async def __aenter__(self) -> object:
-            return _Db()
+            return object()
 
         async def __aexit__(self, *exc_info: object) -> bool:
             return False
@@ -203,7 +270,7 @@ async def test_injected_provider_survives_background_rebuild(
     fake = _FakeMemory()
     llm = object()
     runtime = make_agent_runtime(
-        _Db(),
+        SimpleNamespace(commit=AsyncMock()),
         user_id=3,
         workspace_id=2,
         harness=replace(default_harness(), session_factory=_Scope),
@@ -228,13 +295,13 @@ async def test_injected_provider_survives_background_rebuild(
 
     await runtime.start(None, "你好")
 
-    assert rebuilt[0].memory is fake
+    assert rebuilt[0].memory_for(object()) is fake
     assert rebuilt[0].llm is llm
 
 
 async def test_subagent_inherits_through_injected_provider() -> None:
     fake = _FakeMemory(MemoryRecall(instruction="目录", message_prefix="父回合正文"))
-    runner = make_subagent_runner(_Db(), llm=object(), memory=fake)
+    runner = make_subagent_runner(object(), llm=object(), memory=fake)
 
     inherited = await runner._load_frozen_memories(1, _TURN_ID, 3, 2)
     skipped = await runner._load_frozen_memories(1, None, 3, 2)
@@ -257,6 +324,15 @@ def _context(catalog: str = "目录", memories: str = "正文") -> SimpleNamespa
     return SimpleNamespace(rendered_catalog=catalog, rendered_memories=memories)
 
 
+async def _no_lookup(*args: Any) -> Any:
+    raise AssertionError("这里不解析选择器端点")
+
+
+def _provider() -> BuiltinMemoryProvider:
+    uow: Any = object()
+    return BuiltinMemoryProvider(uow, _no_lookup)
+
+
 async def test_builtin_recall_maps_frozen_context(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[Any, ...]] = []
 
@@ -265,13 +341,14 @@ async def test_builtin_recall_maps_frozen_context(monkeypatch: pytest.MonkeyPatc
         return _context("- [k](memory:1@1) - 目录", "<relevant_memories/>")
 
     monkeypatch.setattr(MemoryRecallRunner, "get_or_create_context", _get_or_create)
+    fence: Any = object()
 
-    recall = await BuiltinMemoryProvider(_Db()).recall(_TURN)  # type: ignore[arg-type]
+    recall = await _provider().recall(_TURN, fence)
 
     assert recall == MemoryRecall(
         instruction="- [k](memory:1@1) - 目录", message_prefix="<relevant_memories/>"
     )
-    assert calls == [(2, 3, _TURN_ID, {"session_id": 1})]
+    assert calls == [(2, 3, _TURN_ID, {"session_id": 1, "fence": fence})]
 
 
 async def test_builtin_recall_returns_none_when_not_frozen(
@@ -281,7 +358,7 @@ async def test_builtin_recall_returns_none_when_not_frozen(
         MemoryRecallRunner, "get_or_create_context", AsyncMock(return_value=None)
     )
 
-    assert await BuiltinMemoryProvider(_Db()).recall(_TURN) is None  # type: ignore[arg-type]
+    assert await _provider().recall(_TURN, object()) is None  # type: ignore[arg-type]
 
 
 async def test_builtin_inherited_reads_frozen_context_only(
@@ -297,7 +374,7 @@ async def test_builtin_inherited_reads_frozen_context_only(
     create = AsyncMock()
     monkeypatch.setattr(MemoryRecallRunner, "get_frozen_context", _get_frozen)
     monkeypatch.setattr(MemoryRecallRunner, "get_or_create_context", create)
-    provider = BuiltinMemoryProvider(_Db())  # type: ignore[arg-type]
+    provider = _provider()
 
     recall = await provider.inherited(_TURN)
     monkeypatch.setattr(MemoryRecallRunner, "get_frozen_context", AsyncMock(return_value=None))
@@ -309,18 +386,18 @@ async def test_builtin_inherited_reads_frozen_context_only(
     create.assert_not_awaited()
 
 
-async def test_builtin_turn_write_disabled_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_builtin_turn_write_disabled_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_settings, "memory_extraction_enabled", False)
     enqueue = Mock()
     monkeypatch.setattr(MemoryJobService, "enqueue_extract", enqueue)
-    db = _Db()
+    db = _SyncDb()
 
-    assert await BuiltinMemoryProvider(db).on_turn_completed(_TURN) is None  # type: ignore[arg-type]
+    assert _provider().on_turn_completed(db, _TURN) is None  # type: ignore[arg-type]
     assert db.ops == []
     enqueue.assert_not_called()
 
 
-async def test_builtin_turn_write_enqueues_inside_savepoint(
+def test_builtin_turn_write_enqueues_inside_savepoint(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(app_settings, "memory_extraction_enabled", True)
@@ -331,20 +408,20 @@ async def test_builtin_turn_write_enqueues_inside_savepoint(
         return SimpleNamespace(id=_JOB_ID, payload={"mode": "shadow"})
 
     monkeypatch.setattr(MemoryJobService, "enqueue_extract", _enqueue)
-    db = _Db()
+    db = _SyncDb()
 
     with caplog.at_level(logging.INFO, logger=builtin_module.__name__):
-        ticket = await BuiltinMemoryProvider(db).on_turn_completed(_TURN)  # type: ignore[arg-type]
+        ticket = _provider().on_turn_completed(db, _TURN)  # type: ignore[arg-type]
 
     assert ticket == MemoryWriteTicket(turn=_TURN, ref=str(_JOB_ID))
     assert enqueued == [(1, _TURN_ID)]
-    # 只开关 SAVEPOINT，不提交调用方的事务。
+    # 只开关 SAVEPOINT，不提交终态脚本的事务（提交由网关负责）。
     assert db.ops == ["begin_nested", "savepoint.commit"]
     (record,) = [r for r in caplog.records if r.getMessage() == "Memory提取任务已入队"]
     assert (record.job_id, record.mode) == (str(_JOB_ID), "shadow")
 
 
-async def test_builtin_turn_write_failure_rolls_back_savepoint_only(
+def test_builtin_turn_write_failure_rolls_back_savepoint_only(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(app_settings, "memory_extraction_enabled", True)
@@ -353,10 +430,10 @@ async def test_builtin_turn_write_failure_rolls_back_savepoint_only(
         "enqueue_extract",
         Mock(side_effect=AgentException.message("只有归属一致且已完成的交互轮次才能创建提取Job")),
     )
-    db = _Db()
+    db = _SyncDb()
 
     with caplog.at_level(logging.ERROR, logger=builtin_module.__name__):
-        ticket = await BuiltinMemoryProvider(db).on_turn_completed(_TURN)  # type: ignore[arg-type]
+        ticket = _provider().on_turn_completed(db, _TURN)  # type: ignore[arg-type]
 
     assert ticket is None
     assert db.ops == ["begin_nested", "savepoint.rollback"]
@@ -380,7 +457,7 @@ async def test_builtin_after_commit_runs_job_in_turn_scope(
     wakes: list[None] = []
     monkeypatch.setattr(builtin_module, "wake_memory_worker", lambda: wakes.append(None))
 
-    await BuiltinMemoryProvider(_Db()).after_commit(  # type: ignore[arg-type]
+    await _provider().after_commit(
         MemoryWriteTicket(turn=_TURN, ref=str(_JOB_ID))
     )
 
@@ -398,7 +475,7 @@ async def test_builtin_after_commit_failure_only_logs(
     )
 
     with caplog.at_level(logging.ERROR, logger=builtin_module.__name__):
-        await BuiltinMemoryProvider(_Db()).after_commit(  # type: ignore[arg-type]
+        await _provider().after_commit(
             MemoryWriteTicket(turn=_TURN, ref=str(_JOB_ID))
         )
 

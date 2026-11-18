@@ -19,7 +19,7 @@ from harness.app.session_port import (
     TurnExecutionState,
     TurnTermination,
 )
-from session.models import SessionMessage, SessionRecord, SessionSnapshot, SessionTurnRecord
+from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService
 
 
@@ -29,7 +29,7 @@ class DatabaseSessionStore:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
-    # ---- TurnContextStore ----
+    # ---- MessageWriter ----
 
     async def add_message(
         self,
@@ -39,6 +39,7 @@ class DatabaseSessionStore:
         turn_id: UUID | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> SessionMessage:
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).add_message(
@@ -48,36 +49,7 @@ class DatabaseSessionStore:
                 turn_id=turn_id,
                 provider=provider,
                 model=model,
-            )
-        )
-
-    async def save_compact_snapshot(
-        self,
-        session_id: int,
-        messages: list[dict[str, Any]],
-        summary: str,
-        through_message_id: int,
-    ) -> SessionSnapshot:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).save_compact_snapshot(
-                session_id,
-                messages,
-                summary,
-                through_message_id,
-            )
-        )
-
-    async def load_context_for_turn(
-        self,
-        turn: SessionTurnRecord,
-        additional_context: str | None = None,
-        rendered_memories: str | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).load_context_for_turn(
-                turn,
-                additional_context,
-                rendered_memories,
+                stream_offset=stream_offset,
             )
         )
 

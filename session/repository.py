@@ -252,6 +252,7 @@ class SessionRepository:
         turn_id: UUID | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> SessionMessage:
         message = SessionMessage(
             session_id=session_id,
@@ -261,6 +262,7 @@ class SessionRepository:
             turn_id=turn_id,
             provider=provider,
             model=model,
+            stream_offset=stream_offset,
         )
         self.db.add(message)
         self.db.flush()
@@ -468,7 +470,13 @@ class SessionRepository:
                     SessionTurnRecord.lease_expires_at < now,
                 ),
             )
-            .values(lease_owner=owner, lease_expires_at=now + timedelta(seconds=lease_seconds))
+            .values(
+                lease_owner=owner,
+                lease_expires_at=now + timedelta(seconds=lease_seconds),
+                # 每次认领执行加一（到上限转 failed，§6.3）；新回合从这里进入 preparing，续跑保留最后提交的阶段。
+                attempt=SessionTurnRecord.attempt + 1,
+                phase=func.coalesce(SessionTurnRecord.phase, "preparing"),
+            )
             .returning(SessionTurnRecord.last_event_offset)
             .execution_options(synchronize_session=False)
         )
@@ -561,10 +569,14 @@ class SessionRepository:
         return self.db.execute(stmt).scalar_one_or_none()
 
     def list_reapable_turn_ids(self, *, include_unleased_running: bool) -> list[UUID]:
-        """租约已过期的轮次;启动时另含 running 且无租约的迁移前遗留轮次。"""
+        """租约已过期且不在执行中的轮次(恢复人工交互中断的);启动时另含 running 且无租约的迁移前遗留轮次。
+
+        租约过期的 running 轮次由调度器认领续跑(lock_resumable_turns),不在这里。
+        """
         expired = and_(
             SessionTurnRecord.lease_owner.is_not(None),
             SessionTurnRecord.lease_expires_at <= _db_clock(),
+            SessionTurnRecord.status != "running",
         )
         condition = expired
         if include_unleased_running:
@@ -610,3 +622,65 @@ class SessionRepository:
             return None
         turn, lease_active = row
         return turn, bool(lease_active)
+
+    # ---- lead 回合的执行列与续跑（docs/short-transaction-design.md §6、§13） ----
+
+    def set_turn_phase(self, turn_id: UUID, phase: str) -> None:
+        """推进执行阶段：只改普通列，与阶段概括的数据同一次提交。"""
+        stmt = (
+            update(SessionTurnRecord)
+            .where(SessionTurnRecord.id == turn_id)
+            .values(phase=phase)
+            .execution_options(synchronize_session=False)
+        )
+        self.db.execute(stmt)
+
+    def end_turn(self, turn: SessionTurnRecord, status: str, end_reason: str) -> None:
+        """运行走到终态：记状态与终态原因（离开写者槽）；租约留给执行包装层写完 run_end 再清除。"""
+        self.update_turn_status(turn, status)
+        turn.end_reason = end_reason
+        self.db.flush()
+
+    def list_turn_messages(self, turn_id: UUID) -> list[SessionMessage]:
+        """本回合按写入顺序的消息。"""
+        stmt = (
+            select(SessionMessage)
+            .where(SessionMessage.turn_id == turn_id)
+            .order_by(SessionMessage.id)
+        )
+        return list(self.db.scalars(stmt))
+
+    def turn_watermark(self, turn_id: UUID) -> int:
+        """本回合已落库消息的最大 stream_offset（落库水位）；还没有记录过水位时为 0。"""
+        stmt = select(func.max(SessionMessage.stream_offset)).where(
+            SessionMessage.turn_id == turn_id
+        )
+        return int(self.db.scalar(stmt) or 0)
+
+    def turn_states(self, turn_ids: set[UUID]) -> dict[UUID, tuple[str, bool]]:
+        """轮次的状态与租约是否有效（重建上下文时据此加未完成标记、跳过其他执行中的运行）。"""
+        if not turn_ids:
+            return {}
+        stmt = select(SessionTurnRecord.id, SessionTurnRecord.status, _lease_active()).where(
+            SessionTurnRecord.id.in_(turn_ids)
+        )
+        return {row[0]: (row[1], bool(row[2])) for row in self.db.execute(stmt)}
+
+    def lock_resumable_turns(self, limit: int) -> list[SessionTurnRecord]:
+        """调度器认领：租约已过期、仍在执行中的轮次，按创建先后，SKIP LOCKED（§9）。
+
+        等待人工交互的轮次不认领：挂起不持租约，恢复执行中断后留给原有回收路径清租约、等用户重放响应。
+        """
+        stmt = (
+            select(SessionTurnRecord)
+            .where(
+                SessionTurnRecord.status == "running",
+                SessionTurnRecord.lease_owner.is_not(None),
+                SessionTurnRecord.lease_expires_at <= _db_clock(),
+            )
+            .order_by(SessionTurnRecord.created_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return list(self.db.scalars(stmt))

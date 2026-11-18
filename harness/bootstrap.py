@@ -43,6 +43,7 @@ from harness.app.ports import (
     LeadInbox,
     LeadWaker,
     ModelClient,
+    ModelLookup,
     ModelResolver,
     ResolvedModel,
     ScopedToolProvider,
@@ -56,8 +57,9 @@ from harness.app.uow_port import DetachedUnitOfWork, FenceCheck, SchedulerHints,
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import ScopedGrant
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
-from permission.actions import PermissionEvaluator, PermissionReads, PermissionRules
+from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
+from runtime.calls import emit_only
 from runtime.execution import cancel_turn, lease_seconds, new_lease_owner
 from runtime.scheduler import RunScheduler
 from runtime.subagent import SessionFactory, SubAgentRunner
@@ -228,23 +230,24 @@ def _env_compact_model() -> ResolvedModel:
 
 @dataclass(frozen=True)
 class Harness:
-    """一套完整装配：每个字段是一项可替换的实现，按数据库会话现建的依赖以工厂函数给出。
+    """一套完整装配：每个字段是一项可替换的实现，按数据库会话或执行现建的依赖以工厂函数给出。
 
     - tools：平台工具集（进程级），按档位裁剪以它为底；按名查策略查本回合的策略全集；
     - scoped_tools：作用域工具来源（如 MCP），主 Agent 运行时每回合经 TurnToolResolver 解析；
       为空时不做任何 I/O，策略全集就是 tools；
-    - session_factory：打开独立数据库会话，后台执行、队友激活的准备、并发成员与子代理启动器用它，
+    - session_factory：打开独立数据库会话，后台执行的准备阶段、并发成员与子代理启动器用它，
       工作单元网关（unit_of_work）也用它开短会话；
     - scheduler：本进程调度器的提示口，网关提交后把唤醒提示交给它；
-    - sessions、memory、models、permissions：按数据库会话构造会话存储、记忆、模型解析器与权限规则；
-    - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员
-      （lead 与子代理用长事务里的 PermissionRules，队友用读脚本的 PermissionReads）；
+    - sessions、models：按数据库会话构造会话存储（请求路径与恢复前半段）与模型解析器；
+    - memory：按本执行的工作单元网关与模型查找（model_lookup，选择器端点）构造记忆 Provider；
+    - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员，
+      权限判定一律经工作单元的读脚本（PermissionReads），不借用任何长事务；
     - compact_model：会话没有解析出压缩模型时现建的模型；
     - subagent_model：.env 端点上按子代理规格覆盖的模型名，None 表示沿用场景模型；
     - subagent_launcher：按本装配构造 Agent 工具用的子代理启动器；
     - lead_waker：按本装配构造 lead 唤醒（回合完成后、调度器收到给 lead 的提示时调用），内置实现是
       team_runtime()，第 7 步删除；
-    - lead_inbox：按数据库会话构造 lead 收件箱，已读标记随该会话的事务提交；
+    - lead_inbox：按数据库会话构造 lead 收件箱（只剩队友消息触发的自动回合用，第 7 步删除）；
     - mcp_connector：MCP 管理入口用的连接器工厂（探测、缓存失效），None 表示本装配不提供 MCP 管理。
     """
 
@@ -252,9 +255,8 @@ class Harness:
     session_factory: SessionFactory
     scheduler: SchedulerHints
     sessions: Callable[[AsyncSession], SessionStore]
-    memory: Callable[[AsyncSession], MemoryProvider]
+    memory: Callable[[UnitOfWork, ModelLookup], MemoryProvider]
     models: Callable[[AsyncSession], ModelResolver]
-    permissions: Callable[[AsyncSession], PermissionRules]
     main_reviewer: Callable[[PermissionEvaluator], ToolCallReviewer]
     subagent_reviewer: Callable[[PermissionEvaluator], ToolCallReviewer]
     compact_model: Callable[[], ResolvedModel]
@@ -264,6 +266,20 @@ class Harness:
     lead_inbox: Callable[[AsyncSession], LeadInbox]
     scoped_tools: tuple[ScopedToolProvider, ...] = ()
     mcp_connector: Callable[[], McpServerConnector] | None = None
+
+    def model_lookup(self) -> ModelLookup:
+        """不绑定调用方会话的模型查找：每次在独立短会话里查工作区模型配置，查完即关，再建客户端。"""
+        session_factory, models = self.session_factory, self.models
+
+        async def resolve(workspace_id: int, user_id: int, scenario: str) -> ResolvedModel:
+            async with session_factory() as db:
+                return await models(db).resolve(workspace_id, user_id, scenario)
+
+        return resolve
+
+    def memory_provider(self, uow: UnitOfWork) -> MemoryProvider:
+        """属于一次执行的记忆 Provider：召回与继承经这个工作单元网关。"""
+        return self.memory(uow, self.model_lookup())
 
     def unit_of_work(self, bus: RunBus) -> UnitOfWork:
         """属于一次执行的工作单元网关：会话来自本装配的 session_factory，提交后的提示交给本装配的调度器。"""
@@ -282,19 +298,23 @@ class Harness:
     ) -> AgentRuntime:
         """装配主 Agent 运行时；llm、reviewer、memory、sessions 是本次调用的显式覆盖项。
 
+        审核员与记忆 Provider 按执行的工作单元网关现建（权限判定、召回经它的读脚本）；显式传入时直接用。
         后台执行在独立数据库会话里重建运行时，只沿用这里显式传入的 llm、memory、sessions；
         没传的按新会话重新构造，与请求作用域的数据库会话脱钩。审核员不随后台执行传递。
         """
-        permission_rules = self.permissions(db)
-        resolved_reviewer = reviewer
-        if resolved_reviewer is None:
-            resolved_reviewer = self.main_reviewer(permission_rules)
-        resolved_memory = memory
-        if resolved_memory is None:
-            resolved_memory = self.memory(db)
         resolved_sessions = sessions
         if resolved_sessions is None:
             resolved_sessions = self.sessions(db)
+
+        def reviewer_for(uow: UnitOfWork) -> ToolCallReviewer:
+            if reviewer is not None:
+                return reviewer
+            return self.main_reviewer(PermissionReads(uow))
+
+        def memory_for(uow: UnitOfWork) -> MemoryProvider:
+            if memory is not None:
+                return memory
+            return self.memory_provider(uow)
 
         def rebuild(background_db: AsyncSession) -> AgentRuntime:
             return self.agent_runtime(
@@ -311,10 +331,9 @@ class Harness:
             user_id=user_id,
             workspace_id=workspace_id,
             llm=llm,
-            reviewer=resolved_reviewer,
-            memory=resolved_memory,
+            reviewer_for=reviewer_for,
+            memory_for=memory_for,
             sessions=resolved_sessions,
-            permission_rules=permission_rules,
             models=self.models(db),
             tools=self.tools,
             tool_resolver=self.tool_resolver(),
@@ -381,13 +400,17 @@ class Harness:
         memory: MemoryProvider | None = None,
         sessions: SessionStore | None = None,
     ) -> SubAgentRunner:
-        """装配子代理运行器（一次性子代理、队友、Workflow 成员共用）；后四项是显式覆盖项。"""
+        """装配子代理运行器（一次性子代理、队友、Workflow 成员共用）；后四项是显式覆盖项。
+
+        权限判定、记忆继承与工具调用的账本经属于父执行的工作单元网关（不带围栏，第 9 步改为沿用根围栏）。
+        """
+        uow = self.unit_of_work(emit_only(bus))
         resolved_reviewer = reviewer
         if resolved_reviewer is None:
-            resolved_reviewer = self.subagent_reviewer(self.permissions(db))
+            resolved_reviewer = self.subagent_reviewer(PermissionReads(uow))
         resolved_memory = memory
         if resolved_memory is None:
-            resolved_memory = self.memory(db)
+            resolved_memory = self.memory_provider(uow)
         resolved_sessions = sessions
         if resolved_sessions is None:
             resolved_sessions = self.sessions(db)
@@ -539,7 +562,6 @@ def builtin_harness() -> Harness:
         sessions=DatabaseSessionStore,
         memory=BuiltinMemoryProvider,
         models=DatabaseModelResolver,
-        permissions=PermissionRules,
         main_reviewer=lambda permissions: PolicyReviewer.for_main_agent(
             permissions, policy_source=tools
         ),

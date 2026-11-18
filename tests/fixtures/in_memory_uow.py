@@ -1,0 +1,480 @@
+"""lead 回合事务脚本的内存解释器：工作单元网关的测试替身，配合 tests/fixtures/in_memory_session_store.py 使用。
+
+lead 执行体经工作单元执行 runtime/scripts 的事务脚本（docs/short-transaction-design.md §6.2、§7.3）。不连数据库的
+单测把这些脚本按名字解释到内存现场上：会话与消息落在 InMemorySessionStore，工具效果账本落在 records（按记录 ID），
+交互暂停点交给测试给的交互替身。没有登记的脚本（权限判定、Skill 目录、Agent 运行配置、事务型工具等）在 sync
+（同步会话替身，测试按类打桩各域仓储或 Service）上原样执行，与真实网关一样提交之后才发出事件。
+"""
+
+from copy import deepcopy
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+from core.events import RuntimeEvent
+from harness.app.uow_port import Outcome
+from harness.domain.messages import ToolResult, dangling_tool_calls
+from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT, UNEXECUTED_TOOL_RESULT
+from harness.domain.prompts.team import render_lead_inbox
+from harness.domain.messages import UserMessage
+from interaction.schemas import InteractionRequestCreate
+from runtime.scripts import turn as turn_scripts
+from runtime.scripts.calls import RunCall, TurnResults
+from runtime.scripts.turn import SuspendedInteraction, SuspendRequest
+from session.service import (
+    SessionView,
+    TurnContext,
+    TurnMessage,
+    TurnStart,
+    TurnView,
+)
+from tests.fixtures.in_memory_session_store import InMemorySessionStore
+from tools.service import LedgerEntry, LedgerTicket
+
+
+class _NullSync:
+    """没有给同步会话替身时的占位：数据层 flush 是空操作。"""
+
+    def flush(self) -> None:
+        return None
+
+
+class InMemoryUnitOfWork:
+    """UnitOfWork 的内存替身：按脚本名解释 lead 回合与工具账本的事务脚本。
+
+    store 是会话存储内存实现；records 是工具调用记录（账本）；interactions 是交互替身（create / continue
+    挂起、mark_suspension_resolved）；bus 在写脚本之后发出它交回的事件；plan 是进行中的计划正文；
+    lead_mails 是每个轮次边界依次认领到的队友收件（渲染后的文本）；writes 记下写脚本的名字与围栏。
+    """
+
+    def __init__(
+        self,
+        store: InMemorySessionStore,
+        *,
+        records: dict[int, Any] | None = None,
+        interactions: Any = None,
+        bus: Any = None,
+        sync: Any = None,
+        plan: str | None = None,
+        lead_mails: list[list[str]] | None = None,
+    ) -> None:
+        self.store = store
+        self.records = records if records is not None else {}
+        self.interactions = interactions
+        self.bus = bus
+        self.sync = sync if sync is not None else _NullSync()
+        self.plan = plan
+        self.lead_mails = lead_mails or []
+        self.writes: list[tuple[str, Any]] = []
+
+    # ---- 网关 ----
+
+    async def write(self, fence: Any, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        name = script.__name__
+        self.writes.append((name, fence))
+        handler = getattr(self, f"_w_{name}", None)
+        if handler is not None:
+            outcome = await handler(*args, **kwargs)
+        else:
+            outcome = script(self.sync, *args, **kwargs)
+        assert isinstance(outcome, Outcome), f"写脚本 {name} 必须返回 Outcome"
+        if self.bus is not None:
+            for event in outcome.events:
+                await self.bus.emit(event)
+        return outcome.value
+
+    async def read(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        handler = getattr(self, f"_r_{script.__name__}", None)
+        if handler is not None:
+            return await handler(*args, **kwargs)
+        return script(self.sync, *args, **kwargs)
+
+    # ---- lead 回合的读脚本 ----
+
+    async def _r_load_turn_start(self, session_id: int, turn_id: UUID) -> TurnStart:
+        session = await self.store.get_required(session_id)
+        turn = await self.store.get_turn_required(turn_id)
+        messages = tuple(
+            TurnMessage(message.id, message.role, deepcopy(message.content))
+            for message in self.store.messages
+            if message.turn_id == turn_id
+        )
+        return TurnStart(
+            session=SessionView(
+                id=session.id,
+                title=session.title,
+                status=session.status,
+                user_id=session.user_id or 0,
+                workspace_id=session.workspace_id or 0,
+                mode_slug=session.mode_slug,
+                agent_id=session.agent_id,
+                team_definition_id=session.team_definition_id,
+                workflow_id=session.workflow_id,
+                model_name=session.model_name,
+                model_provider_id=session.model_provider_id,
+                thinking_effort=session.thinking_effort,
+                extra=dict(session.extra),
+                system_prompt=session.system_prompt,
+            ),
+            turn=TurnView(
+                id=turn.id,
+                session_id=turn.session_id,
+                user_id=turn.user_id,
+                workspace_id=turn.workspace_id,
+                status=turn.status,
+                origin=turn.origin,
+                started_message_id=turn.started_message_id,
+            ),
+            phase=None,
+            attempt=1,
+            messages=messages,
+            watermark=0,
+        )
+
+    async def _r_load_turn_context(
+        self,
+        turn_id: UUID,
+        additional_context: str | None,
+        rendered_memories: str | None,
+    ) -> TurnContext:
+        turn = await self.store.get_turn_required(turn_id)
+        history, current, through = await self.store.load_context_for_turn(
+            turn, additional_context, rendered_memories
+        )
+        return TurnContext(history, current, through, self._snapshot_id(turn.session_id))
+
+    async def _r_read_task_snapshot(self, session_id: int, reason: str) -> RuntimeEvent:
+        return RuntimeEvent.task_snapshot(session_id, [], reason)
+
+    async def _r_read_active_plan(self, session_id: int) -> str | None:
+        return self.plan
+
+    async def _r_read_ledger(
+        self,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_ids: tuple[str, ...],
+    ) -> dict[str, LedgerEntry]:
+        entries: dict[str, LedgerEntry] = {}
+        for record in self.records.values():
+            if (
+                record.run_id == run_id
+                and record.caller_key == caller_key
+                and record.tool_use_id in tool_use_ids
+            ):
+                output = record.error_message if record.status == "failed" else record.output_data
+                entries[record.tool_use_id] = LedgerEntry(
+                    record_id=record.id,
+                    tool_use_id=record.tool_use_id,
+                    status=record.status,
+                    attempt=record.attempt,
+                    replay=record.replay,
+                    output=output if isinstance(output, str) else None,
+                    is_error=record.status == "failed",
+                )
+        return entries
+
+    # ---- lead 回合的写脚本 ----
+
+    async def _w_begin_turn_round(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        claim_inbox: bool,
+        offset: int | None,
+    ) -> Outcome[tuple[str, ...]]:
+        mails: list[str] = []
+        if claim_inbox and self.lead_mails:
+            mails = self.lead_mails.pop(0)
+        if mails:
+            await self.store.add_message(
+                session_id,
+                "user",
+                UserMessage(text=render_lead_inbox(mails)).to_content(),
+                turn_id=turn_id,
+            )
+        return Outcome(tuple(mails))
+
+    async def _w_append_turn_message(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        role: str,
+        content: Any,
+        phase: str | None,
+        provider: str | None,
+        model: str | None,
+        offset: int | None,
+    ) -> Outcome[int]:
+        message = await self.store.add_message(
+            session_id, role, content, turn_id=turn_id, provider=provider, model=model
+        )
+        return Outcome(message.id)
+
+    async def _w_save_turn_snapshot(
+        self,
+        session_id: int,
+        base_snapshot_id: int | None,
+        messages: list[dict[str, Any]],
+        summary: str,
+        through_message_id: int,
+    ) -> Outcome[bool]:
+        if self._snapshot_id(session_id) != base_snapshot_id:
+            return Outcome(False)
+        await self.store.save_compact_snapshot(session_id, messages, summary, through_message_id)
+        return Outcome(True)
+
+    async def _w_suspend_turn(self, request: SuspendRequest) -> Outcome[SuspendedInteraction]:
+        target = request.call.tool_call
+        record = self._record(request.call, target.arguments, "awaiting_interaction", 0)
+        continuation = deepcopy(request.continuation)
+        for item in continuation["pending"]:
+            item["tool_call_id"] = record.id if item["tool_use_id"] == target.id else None
+        create = InteractionRequestCreate(
+            kind=request.kind,
+            request_payload=turn_scripts._request_payload(self.sync, request),
+            tool_call_id=record.id,
+            tool_use_id=target.id,
+        )
+        if request.existing_suspension_id is None:
+            suspension, created = await self.interactions.create_suspension_with_request(
+                request.session_id, request.turn_id, continuation, {"mode": "sequential"}, create
+            )
+        else:
+            suspension, created = await self.interactions.continue_suspension_with_request(
+                request.existing_suspension_id, continuation, create
+            )
+        await self._set_status(request.session_id, request.turn_id, "awaiting_interaction")
+        interaction = SuspendedInteraction(
+            session_id=request.session_id,
+            suspension_id=suspension.id,
+            request_id=created.id,
+            kind=created.kind,
+            request_payload=dict(created.request_payload),
+            schema_version=created.schema_version,
+        )
+        return Outcome(interaction, events=(interaction.event(),))
+
+    async def _w_resume_turn_running(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        suspension_id: UUID,
+    ) -> Outcome[None]:
+        await self.interactions.mark_suspension_resolved(suspension_id)
+        await self._set_status(session_id, turn_id, "running")
+        return Outcome(None)
+
+    async def _w_complete_turn(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        completed_message_id: int,
+        memory: Any,
+        memory_turn: Any,
+    ) -> Outcome[Any]:
+        turn = await self.store.get_turn_required(turn_id)
+        await self.store.mark_turn_status(turn, "completed", completed_message_id)
+        session = await self.store.get_required(session_id)
+        session.status = "idle"
+        ticket = None
+        if memory is not None:
+            ticket = memory.on_turn_completed(self.sync, memory_turn)
+        return Outcome(ticket)
+
+    async def _w_fail_turn(self, session_id: int, turn_id: UUID) -> Outcome[None]:
+        await self._pair_dangling(session_id, turn_id, None)
+        await self._set_status(session_id, turn_id, "failed")
+        return Outcome(None)
+
+    async def _w_abandon_turn(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        uncertain_tool_use_id: str,
+    ) -> Outcome[None]:
+        await self._pair_dangling(session_id, turn_id, uncertain_tool_use_id)
+        turn = await self.store.get_turn_required(turn_id)
+        turn.status = "needs_attention"
+        (await self.store.get_required(session_id)).status = "failed"
+        return Outcome(None)
+
+    # ---- 工具调用的账本与结果行 ----
+
+    async def _w_record_call_result(
+        self, call: RunCall, output: Any, offset: int | None
+    ) -> Outcome[None]:
+        await self._append_result(call, output)
+        return Outcome(None)
+
+    async def _w_reject_call(
+        self,
+        call: RunCall,
+        input_args: dict[str, Any],
+        message: str,
+        offset: int | None,
+    ) -> Outcome[None]:
+        record = self._record(call, input_args, "failed", 0)
+        record.error_message = message
+        await self._append_result(call, SimpleNamespace(text=message, is_error=False))
+        return Outcome(None)
+
+    async def _w_start_call(
+        self,
+        call: RunCall,
+        input_args: dict[str, Any],
+        existing: LedgerEntry | None,
+    ) -> Outcome[LedgerTicket]:
+        if existing is None:
+            record = self._record(call, input_args, "running", 1)
+        else:
+            record = self.records[existing.record_id]
+            record.status = "running"
+            record.attempt += 1
+            record.input_args = input_args
+        return Outcome(LedgerTicket(record.id, record.attempt))
+
+    async def _w_finish_call(
+        self,
+        call: RunCall,
+        ticket: LedgerTicket,
+        output: Any,
+        offset: int | None,
+    ) -> Outcome[None]:
+        self._settle(self.records[ticket.record_id], output)
+        await self._append_result(call, output)
+        return Outcome(None)
+
+    async def _w_fail_call(
+        self,
+        call: RunCall,
+        input_args: dict[str, Any],
+        message: str,
+        offset: int | None,
+        ticket: LedgerTicket | None,
+        existing: LedgerEntry | None,
+    ) -> Outcome[None]:
+        error = SimpleNamespace(text=message, is_error=True)
+        if ticket is not None:
+            record = self.records[ticket.record_id]
+        elif existing is not None:
+            record = self.records[existing.record_id]
+        else:
+            record = self._record(call, input_args, "running", 0)
+        self._settle(record, error)
+        await self._append_result(call, error)
+        return Outcome(None)
+
+    async def _w_settle_call(
+        self,
+        call: RunCall,
+        input_args: dict[str, Any],
+        output: Any,
+        offset: int | None,
+    ) -> Outcome[None]:
+        self._settle(self._record(call, input_args, "running", 0), output)
+        await self._append_result(call, output)
+        return Outcome(None)
+
+    async def _w_settle_recorded_call(
+        self, call: RunCall, entry: LedgerEntry, offset: int | None
+    ) -> Outcome[None]:
+        await self._append_result(call, entry.to_output())
+        return Outcome(None)
+
+    async def _w_apply_call(
+        self,
+        call: RunCall,
+        input_args: dict[str, Any],
+        existing: LedgerEntry | None,
+        tool: Any,
+        args: Any,
+        ctx: Any,
+        offset: int | None,
+    ) -> Outcome[Any]:
+        applied = tool.apply(self.sync, args, ctx)
+        if existing is None:
+            record = self._record(call, input_args, "running", 1)
+        else:
+            record = self.records[existing.record_id]
+        self._settle(record, applied.value)
+        await self._append_result(call, applied.value)
+        return Outcome(applied.value, events=applied.events, wake=applied.wake)
+
+    # ---- 内部 ----
+
+    def _record(self, call: RunCall, input_args: dict[str, Any], status: str, attempt: int) -> Any:
+        key = call.ledger.key
+        record = SimpleNamespace(
+            id=len(self.records) + 1,
+            session_id=call.ledger.session_id,
+            tool_name=call.ledger.tool_name,
+            input_args=input_args,
+            status=status,
+            output_data=None,
+            error_message=None,
+            run_id=key.run_id if key else None,
+            caller_key=key.caller_key if key else None,
+            tool_use_id=key.tool_use_id if key else None,
+            replay=call.ledger.replay.value,
+            attempt=attempt,
+            message_id=call.ledger.message_id,
+            agent_id=call.ledger.agent_id,
+            source=call.ledger.source,
+        )
+        self.records[record.id] = record
+        return record
+
+    @staticmethod
+    def _settle(record: Any, output: Any) -> None:
+        if output.is_error:
+            record.status = "failed"
+            record.error_message = output.text
+        else:
+            record.status = "succeeded"
+            record.output_data = output.text
+
+    async def _append_result(self, call: RunCall, output: Any) -> None:
+        target = call.target
+        if not isinstance(target, TurnResults):
+            return
+        await self.store.add_message(
+            target.session_id,
+            "tool",
+            call.result_content(output),
+            turn_id=target.turn_id,
+        )
+
+    async def _pair_dangling(
+        self, session_id: int, turn_id: UUID, uncertain_tool_use_id: str | None
+    ) -> None:
+        rows = [
+            {"role": message.role, "content": message.content}
+            for message in self.store.messages
+            if message.turn_id == turn_id
+        ]
+        _, dangling = dangling_tool_calls(rows)
+        for call in dangling:
+            text = UNEXECUTED_TOOL_RESULT
+            if call.id == uncertain_tool_use_id:
+                text = INTERRUPTED_TOOL_RESULT
+            result = ToolResult(
+                tool_call_id=call.id,
+                tool_name=call.tool_name,
+                arguments=call.arguments,
+                content=text,
+                is_error=True,
+            )
+            await self.store.add_message(session_id, "tool", result.to_content(), turn_id=turn_id)
+
+    async def _set_status(self, session_id: int, turn_id: UUID, status: str) -> None:
+        turn = await self.store.get_turn_required(turn_id)
+        turn.status = status
+        (await self.store.get_required(session_id)).status = status
+
+    def _snapshot_id(self, session_id: int) -> int | None:
+        latest = None
+        for index, snapshot in enumerate(self.store.snapshots, start=1):
+            if snapshot.session_id == session_id:
+                latest = index
+        return latest

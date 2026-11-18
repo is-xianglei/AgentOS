@@ -10,13 +10,12 @@ import pytest
 
 from harness.adapters.tools.builtin.edit import EditTool
 from harness.domain.tool import ReconcileVerdict, ReplayPolicy, ToolContext, ToolOutput
-from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
 
 
 def _ctx() -> ToolContext:
-    return ToolContext(session_id=1, db=RunSyncSession())
+    return ToolContext(session_id=1)
 
 
 async def _edit_then_reconcile(path: Path, original: str, old: str, new: str) -> tuple[str, str]:

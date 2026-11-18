@@ -36,9 +36,15 @@ from harness.domain.mcp import (
 from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput, ToolScope
 from hooks import HookContext, HookEvent, HookRegistry
-from tests.fixtures.harness_factory import EmptyLeadInbox, NullLeadWaker, make_agent_runtime
+from tests.fixtures.harness_factory import (
+    EmptyLeadInbox,
+    NullLeadWaker,
+    bind_test_execution,
+    make_agent_runtime,
+)
 from tests.fixtures.mcp_fake import FakeMcpServer, StaticServers, make_config, mcp_harness
 from tests.test_scoped_tools import (
+    _OWNER,
     _SESSION_ID,
     _USER_ID,
     _WORKSPACE_ID,
@@ -49,6 +55,7 @@ from tests.test_scoped_tools import (
     _start_turn,
     _tool_messages,
     _tool_names,
+    _uow,
     _World,
 )
 from tools import actions as tool_actions_module
@@ -184,7 +191,8 @@ def _runtime(
         return None
 
     runtime.plan_records = SimpleNamespace(get_active=_no_plan)  # type: ignore[assignment]
-    runtime.bus = bus or _RecordingBus()  # type: ignore[assignment]
+    bus = bus or _RecordingBus()
+    bind_test_execution(runtime, _uow(world, bus), bus, _OWNER)
     return runtime
 
 

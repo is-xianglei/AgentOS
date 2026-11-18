@@ -9,7 +9,7 @@ import json
 import logging
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -54,11 +54,13 @@ from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, UserMessage
 from harness.domain.review import SOURCE_BUDGET, ReviewRequest
 from harness.domain.roles.subagent import SubAgent, SubAgentSpec
-from harness.domain.tool import ScopedGrant, ToolProfile
+from harness.domain.tool import ScopedGrant, ToolCaller, ToolProfile
+from runtime.calls import RunCalls, emit_only
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from team.service import TeamService
-from tools.actions import SessionBinding, ToolGateway, UnitOfWorkFactory
+from tools.actions import ToolGateway, UnitOfWorkFactory
+from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
@@ -278,11 +280,7 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
 
 
 class ToolResultSink(Protocol):
-    """工具结果的落库方：执行之前绑定当前调用，结果出来后收尾。队友用它把结果行写进历史（§10.2）。"""
-
-    def bind(self, tool_call: ToolCall) -> None:
-        """当前要交给工具网关的调用（审核后的入参），网关的落库方式据此写结果行。"""
-        ...
+    """工具结果的落库方：结果出来后收尾。队友用它把结果行写进历史（§10.2）。"""
 
     async def settle(self, tool_call: ToolCall, output: str, is_error: bool) -> None:
         """这个调用的结果：网关里已经写过就什么都不做，没经网关（被拒、预算耗尽）的在这里写。"""
@@ -314,6 +312,7 @@ async def execute_reviewed_tool_calls(
     budget: ToolCallBudget | None = None,
     denied_calls: list[DeniedToolCall] | None = None,
     results: ToolResultSink | None = None,
+    existing: Mapping[str, LedgerEntry] | None = None,
 ) -> None:
     """裁决并逐个执行一轮 tool_use,把结果追加回 messages；子代理与队友共用。
 
@@ -322,6 +321,7 @@ async def execute_reviewed_tool_calls(
     不能沿用"未裁决直接执行"的旧行为,否则子代理成为绕过审批的提权路径。
     denied_calls 非空时,每次被权限裁决拒绝的调用都会追加进去,供调用方生成被拒摘要。
     results 非空时结果先经它落库（队友），再发 tool_result 事件、追加到内存历史。
+    existing 是续跑时沿用的账本记录（按 tool_use id），这些调用再执行一次而不是新记意图。
     """
     spec = calls.spec
     session_id = calls.session_id
@@ -351,12 +351,12 @@ async def execute_reviewed_tool_calls(
         if decision.arguments is not tool_call.arguments:
             tool_call = replace(tool_call, arguments=decision.arguments)
         if decision.behavior == "allow":
-            if results is not None:
-                results.bind(tool_call)
             result = await tool_gateway.run(
                 session_id,
                 tool_call.tool_name,
                 tool_call.arguments,
+                tool_use_id=tool_call.id,
+                existing=(existing or {}).get(tool_call.id),
                 actor=calls.actor,
                 turn_id=calls.parent_turn_id,
                 user_id=calls.user_id,
@@ -641,8 +641,23 @@ class SubAgentRunner:
         actor = subagent_actor(
             member_name, run_id=f"run-{run.id}", task=prompt, agent_id=spec.agent_id
         )
+        # 子代理的工具调用记在根运行（父回合）名下，发起方是这次子代理运行；结果只在内存历史里，不写结果行。
+        # 第 9 步子运行沿用根围栏之前，账本写不带围栏（唯一键仍保证同一调用至多一条记录）。
+        caller: ToolCaller | None = None
+        if parent_turn_id is not None:
+            caller = ToolCaller.subagent(parent_turn_id, run.id)
+        calls = RunCalls(
+            self._unit_of_work(emit_only(self.bus)),
+            session_id=session_id,
+            caller=caller,
+            target=None,
+            fence=lambda: None,
+            offset=lambda: None,
+            agent_id=spec.agent_id,
+            policies=policies,
+        )
         tool_gateway = ToolGateway.from_registry(
-            SessionBinding(self.db, self._unit_of_work),
+            calls,
             tool_registry,
             profile,
             principal_name=actor.name,

@@ -1,7 +1,8 @@
 """记忆召回的数据层：读取已冻结结果、准备选择器输入、词法降级与冻结写入（同步，只 flush 不提交）。
 
-选择器模型调用夹在「准备输入」与「冻结写入」之间，由 memory/recall/actions.py 的 MemoryRecallRunner 编排
-（docs/short-transaction-design.md §3.1 F12）；两段数据读写与转换前在同一事务里、先后顺序不变。
+选择器模型调用夹在「准备输入」与「冻结写入」之间，由 memory/recall/actions.py 的 MemoryRecallRunner 编排：
+读脚本取已冻结结果与选择器输入 → 事务外调选择器模型 → 带轮次围栏的冻结写（条件：本轮还没冻结），
+冻结后同一轮次再召回直接读回，续跑幂等（docs/short-transaction-design.md §12）。脚本在本模块末尾。
 """
 
 import html
@@ -10,6 +11,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from uuid import UUID
+
+from harness.app.uow_port import Outcome
 
 from sqlalchemy.orm import Session
 
@@ -43,10 +46,22 @@ class RecallInput:
 
 
 @dataclass(frozen=True)
-class FrozenRecall:
-    """冻结写入的结果：上下文记录，以及本次选中的条数与选择器状态（供动作层记日志）。"""
+class FrozenMemory:
+    """本轮冻结的记忆上下文（值对象）：目录进系统指令，正文进本轮起始用户消息的前缀。"""
 
-    context: TurnMemoryContextRecord
+    rendered_catalog: str
+    rendered_memories: str
+
+    @classmethod
+    def of(cls, context: TurnMemoryContextRecord) -> FrozenMemory:
+        return cls(context.rendered_catalog, context.rendered_memories)
+
+
+@dataclass(frozen=True)
+class FrozenRecall:
+    """冻结写入的结果：冻结的上下文，以及本次选中的条数与选择器状态（供动作层记日志）。"""
+
+    memory: FrozenMemory
     selected_count: int
     selector_status: str
 
@@ -202,7 +217,7 @@ class MemoryRecallService:
                     "回写Memory使用热度失败，不影响主链路",
                     extra={"turn_id": str(turn_id), "item_ids": item_ids},
                 )
-        return FrozenRecall(context, len(selected_revisions), selector_status)
+        return FrozenRecall(FrozenMemory.of(context), len(selected_revisions), selector_status)
 
     def _apply_session_budget(
         self,
@@ -339,3 +354,65 @@ class MemoryRecallService:
                 tokens.add(chunk)
                 tokens.update(part for part in chunk.split("_") if part)
         return tokens
+
+
+# ---------- 事务脚本：经工作单元网关执行（召回自管，§12） ----------
+
+
+def read_frozen_memory(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    turn_id: UUID,
+    session_id: int | None,
+) -> FrozenMemory | None:
+    """本轮已冻结的记忆上下文；session_id 非空时轮次须属于该会话（子代理继承），未冻结返回 None。"""
+    service = MemoryRecallService(db)
+    if session_id is None:
+        context = service.get_context(workspace_id, user_id, turn_id)
+    else:
+        context = service.get_frozen_context(workspace_id, user_id, turn_id, session_id=session_id)
+    if context is None:
+        return None
+    return FrozenMemory.of(context)
+
+
+def read_recall_input(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    turn_id: UUID,
+    session_id: int,
+) -> RecallInput:
+    return MemoryRecallService(db).load_input(workspace_id, user_id, turn_id, session_id=session_id)
+
+
+def read_fallback_selection(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    entries: tuple[MemoryCatalogEntry, ...],
+    recent_texts: tuple[str, ...],
+) -> list[int]:
+    return MemoryRecallService(db).fallback_select(workspace_id, user_id, entries, recent_texts)
+
+
+def freeze_recall(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    turn_id: UUID,
+    session_id: int,
+    recall_input: RecallInput,
+    selection: MemorySelection,
+) -> Outcome[FrozenRecall]:
+    """冻结写：轮次行加锁后再查一次，已冻结（并发或续跑）就读回先写入的那份，热度回写同一事务。"""
+    frozen = MemoryRecallService(db).freeze(
+        workspace_id,
+        user_id,
+        turn_id,
+        session_id=session_id,
+        recall_input=recall_input,
+        selection=selection,
+    )
+    return Outcome(frozen)

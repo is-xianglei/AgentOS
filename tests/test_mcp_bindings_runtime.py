@@ -249,10 +249,8 @@ async def test_lead_delegate_gets_binding_intersect_parent_round(
 
     runtime = _lead_with_launcher(world, lead_llm, launcher, FakeScopedSource(*tools.values()))
     if plan_mode:
-        active = SimpleNamespace(content="只读方案")
-        runtime.plan_records = SimpleNamespace(  # type: ignore[assignment]
-            get_active=_returning(active)
-        )
+        # 计划状态经读脚本读取：内存工作单元交回进行中的计划正文。
+        runtime.uow.plan = "只读方案"  # type: ignore[union-attr]
     await runtime._produce(_SESSION_ID, turn.id, "委派")
 
     if plan_mode:
@@ -270,13 +268,6 @@ async def test_lead_delegate_gets_binding_intersect_parent_round(
     # 被委派 Agent 自己的绑定（github 白名单 + slack 全部）∩ 父回合本轮可见（全部）。
     assert grant.visible == frozenset({_GH_PR, _SLACK})
     assert _scoped_names(sub_llm.requests[0]) == [_GH_PR, _SLACK]
-
-
-def _returning(value: Any):
-    async def _call_it(*args: Any, **kwargs: Any) -> Any:
-        return value
-
-    return _call_it
 
 
 # ---------- 子代理路径：事件与 tool_calls 带来源 ----------

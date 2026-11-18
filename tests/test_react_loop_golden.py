@@ -17,6 +17,10 @@ echo 与 Weather。逐种情况记录：发给模型的请求（调用参数、�
 §18 第 5 步按 CLAUDE.md 第 12 条重新生成队友情况：队友激活改走工作单元网关，周期末整段写回 history 与
 db.commit 换成逐个工作单元的记账（脚本名、围栏、提交、提交后的提示），团队服务的替身随之换成新的数据层方法；
 主 Agent 与子代理情况逐字不变。
+§18 第 6 步按 CLAUDE.md 第 12 条重新生成主 Agent 与子代理情况：lead 回合执行体走工作单元网关，运行时自身的
+db.commit 换成逐个工作单元的记账（回合围栏、阶段推进、工具调用账本的意图与终态）；任务快照改由读脚本交回、
+执行体发出，旧替身截在发出之前，新替身截在数据层，事件里因此多出原本就会发出的基线 task_snapshot；
+不绑定执行的运行时已删除，main/turbo_exhausted_raises_unbound 随之删去。请求、返回值、状态与日志逐字不变。
 """
 
 import hashlib
@@ -37,7 +41,7 @@ import pytest
 import hooks as hooks_module
 from agent.service import AgentDefinitionService, AgentRuntimeConfig
 from core.config import settings as app_settings
-from core.events import BlockType, ToolInfo, Usage
+from core.events import BlockType, RuntimeEvent, ToolInfo, Usage
 from harness.app.ports import (
     ModelEventKind,
     ModelSettings,
@@ -62,7 +66,7 @@ from runtime.team import TeamLeadInbox
 from runtime.teammate import ActivationRef
 from session.repository import SessionRepository
 from skill.service import SkillService
-from task.actions import TaskSnapshots
+from task.service import TaskService
 from team.service import (
     ActivationState,
     CycleEnd,
@@ -76,6 +80,8 @@ from team.service import (
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import (
     NullLeadWaker,
+    bind_test_execution,
+    install_unit_of_work,
     make_agent_runtime,
     make_subagent_runner,
     make_teammate_runner,
@@ -180,7 +186,7 @@ class MainCase:
     stop_continuations 是 Stop hook 要求续跑的次数；recall 为 True 时记忆召回有结果。
     turbo_tools 是极速模式放行的工具（现状为空，这里放开 echo，才能观察到最后一轮收起工具）。
     resume 非空时走人工交互恢复：approve / deny 恢复工具审批，answer / cancel 恢复提问。
-    bound 为 False 时运行时不绑定执行租约；compaction_threshold 非空时按该阈值触发压缩。
+    compaction_threshold 非空时按该阈值触发压缩。
     lead_mail 非空时装配真实的 lead 收件箱（第一次排空取到这些消息）并记录回合完成后的唤醒 lead。
     """
 
@@ -192,7 +198,6 @@ class MainCase:
     recall: bool = False
     turbo_tools: tuple[str, ...] = ()
     resume: str | None = None
-    bound: bool = True
     compaction_threshold: int | None = None
     lead_mail: tuple[Mail, ...] = ()
 
@@ -235,9 +240,6 @@ MAIN_CASES: dict[str, MainCase] = {
     ),
     "turbo_exhausted_raises": MainCase(
         mode_slug="turbo", turbo_tools=("echo",), replies=_TURBO_ECHOES
-    ),
-    "turbo_exhausted_raises_unbound": MainCase(
-        mode_slug="turbo", turbo_tools=("echo",), replies=_TURBO_ECHOES, bound=False
     ),
     "suspend_permission_ask": MainCase(
         permissions={"Weather": "ask"},
@@ -667,6 +669,9 @@ class _FakeDb:
 
 
 class _FakeBus:
+    # 没有事件流，落库水位为空。
+    folded_offset = None
+
     def __init__(self, world: _World) -> None:
         self._world = world
 
@@ -785,7 +790,7 @@ class _FakeMemory:
         self._world = world
         self._recall = recall
 
-    async def recall(self, turn: Any) -> MemoryRecall | None:
+    async def recall(self, turn: Any, fence: Any) -> MemoryRecall | None:
         self._world.record("memory.recall", turn=turn)
         return self._recall
 
@@ -793,7 +798,7 @@ class _FakeMemory:
         self._world.record("memory.inherited", turn=turn)
         return None
 
-    async def on_turn_completed(self, turn: Any) -> None:
+    def on_turn_completed(self, db: Any, turn: Any) -> None:
         self._world.record("memory.on_turn_completed", turn=turn)
 
     async def after_commit(self, ticket: Any) -> None:
@@ -883,6 +888,7 @@ class _Fakes:
         turn_id: UUID | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> SimpleNamespace:
         row = _row(max(row.id for row in self.world.rows) + 1, role, content, turn_id)
         self.world.rows.append(row)
@@ -895,8 +901,29 @@ class _Fakes:
             turn_id=turn_id,
             provider=provider,
             model=model,
+            stream_offset=stream_offset,
         )
         return row
+
+    def list_turn_messages(self, turn_id: UUID) -> list[SimpleNamespace]:
+        self.world.record("session.list_turn_messages", turn_id=turn_id)
+        return [
+            _row(row.id, row.role, row.content, row.turn_id)
+            for row in self.world.rows
+            if row.turn_id == turn_id
+        ]
+
+    def turn_watermark(self, turn_id: UUID) -> int:
+        self.world.record("session.turn_watermark", turn_id=turn_id)
+        return 0
+
+    def set_turn_phase(self, turn_id: UUID, phase: str) -> None:
+        self.world.record("session.set_turn_phase", phase=phase)
+        self.world.turn.phase = phase
+
+    def turn_states(self, turn_ids: set[UUID]) -> dict[UUID, tuple[str, bool]]:
+        """历史消息所属轮次的状态：本会话之前的消息不属于任何轮次。"""
+        return {}
 
     def add_snapshot(
         self,
@@ -914,7 +941,7 @@ class _Fakes:
             snapshot_type=snapshot_type,
         )
         self.world.snapshot = SimpleNamespace(
-            messages=deepcopy(messages), through_message_id=through_message_id
+            id=1, messages=deepcopy(messages), through_message_id=through_message_id
         )
         return SimpleNamespace(id=1)
 
@@ -958,6 +985,80 @@ class _Fakes:
         self.world.record("tool.fail", id=record.id, error_message=error_message)
         record.status = "failed"
         return record
+
+    def ledger_insert(self, values: dict[str, Any]) -> int:
+        self.world.next_record_id += 1
+        record = SimpleNamespace(id=self.world.next_record_id, **values)
+        self.world.tool_records[record.id] = record
+        self.world.record("tool.insert_ledger", id=record.id, **values)
+        return record.id
+
+    def ledger_claim(
+        self, record_id: int, *, from_status: str, attempt: int, input_args: dict[str, Any]
+    ) -> int | None:
+        self.world.record(
+            "tool.claim_ledger",
+            id=record_id,
+            from_status=from_status,
+            attempt=attempt,
+            input_args=input_args,
+        )
+        record = self.world.tool_records.get(record_id)
+        if record is None or record.status != from_status or record.attempt != attempt:
+            return None
+        record.status = "running"
+        record.attempt += 1
+        record.input_args = input_args
+        return record.attempt
+
+    def ledger_settle(
+        self,
+        record_id: int,
+        attempt: int,
+        *,
+        status: str,
+        output_data: Any,
+        error_message: str | None,
+    ) -> bool:
+        self.world.record(
+            "tool.settle_ledger",
+            id=record_id,
+            attempt=attempt,
+            status=status,
+            output_data=output_data,
+            error_message=error_message,
+        )
+        record = self.world.tool_records.get(record_id)
+        if record is None or record.status != "running" or record.attempt != attempt:
+            return False
+        record.status = status
+        return True
+
+    def ledger_list(self, run_id: UUID, caller_key: str, tool_use_ids: Any) -> list[Any]:
+        self.world.record(
+            "tool.list_ledger",
+            run_id=run_id,
+            caller_key=caller_key,
+            tool_use_ids=list(tool_use_ids),
+        )
+        return [
+            record
+            for record in self.world.tool_records.values()
+            if getattr(record, "run_id", None) == run_id
+            and getattr(record, "caller_key", None) == caller_key
+            and getattr(record, "tool_use_id", None) in tool_use_ids
+        ]
+
+    def ledger_close(self, run_id: UUID, *, from_status: str, status: str, message: str) -> int:
+        self.world.record(
+            "tool.close_ledger", run_id=run_id, from_status=from_status, status=status
+        )
+        closed = 0
+        for record in self.world.tool_records.values():
+            if getattr(record, "run_id", None) == run_id and record.status == from_status:
+                record.status = status
+                closed += 1
+        return closed
 
     def tool_mark_awaiting(self, record: SimpleNamespace) -> SimpleNamespace:
         self.world.record("tool.mark_awaiting_interaction", id=record.id)
@@ -1112,6 +1213,11 @@ class _Fakes:
         self.world.record("team.claim_inbox", recipient=recipient)
         return self._next_mail()
 
+    def claim_lead_inbox(self, session_id: int) -> list[str]:
+        """lead 回合的轮次边界认领收件：每次依次返回下一批（渲染后的文本），取完后为空。"""
+        self.world.record("team.claim_lead_inbox", session_id=session_id)
+        return [render_team_mail(mail) for mail in self._next_mail()]
+
     def _next_mail(self) -> list[Any]:
         batch: tuple[Mail, ...] = ()
         if self.mail_batches:
@@ -1144,7 +1250,14 @@ class _Fakes:
             attempt=1,
         )
 
-    def begin_round(self, member_id: int, activation_id: UUID, *, identity: str) -> RoundStart:
+    def begin_round(
+        self,
+        member_id: int,
+        activation_id: UUID,
+        *,
+        identity: str,
+        stream_offset: int | None = None,
+    ) -> RoundStart:
         """轮次边界：还没有历史时先写身份块与初始任务，再认领下一批收件与可认领的任务。"""
         assert self.member is not None
         rows: list[tuple[str, Any]] = []
@@ -1158,7 +1271,11 @@ class _Fakes:
             rows.append(("user", f"[认领任务 #{task.id}] {task.subject}\n{task.description}"))
         self.history_rows.extend(rows)
         self.world.record(
-            "team.begin_round", member_id=member_id, activation_id=activation_id, rows=rows
+            "team.begin_round",
+            member_id=member_id,
+            activation_id=activation_id,
+            rows=rows,
+            stream_offset=stream_offset,
         )
         return RoundStart(rows=tuple(rows))
 
@@ -1171,6 +1288,7 @@ class _Fakes:
         phase: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> None:
         self.history_rows.extend(rows)
         self.world.record(
@@ -1180,6 +1298,7 @@ class _Fakes:
             phase=phase,
             provider=provider,
             model=model,
+            stream_offset=stream_offset,
         )
 
     def member_status(self, session_id: int, name: str) -> str:
@@ -1216,8 +1335,10 @@ class _Fakes:
     def get_active(self, session_id: int) -> None:
         self.world.record("plan.get_active", session_id=session_id)
 
-    async def emit_snapshot(self, session_id: int, reason: str | None = None) -> None:
-        self.world.record("task.emit_snapshot", session_id=session_id, reason=reason)
+    def snapshot_event(self, session_id: int, reason: str | None = None) -> RuntimeEvent:
+        """任务快照：只记下读取，交回一帧空的快照事件（执行体提交后发出）。"""
+        self.world.record("task.snapshot_event", session_id=session_id, reason=reason)
+        return RuntimeEvent.task_snapshot(session_id, [], reason)
 
     def list_delegate_catalog(self, workspace_id: int) -> tuple[()]:
         self.world.record("agent.list_delegate_catalog", workspace_id=workspace_id)
@@ -1272,6 +1393,8 @@ def _main_world(case: MainCase) -> _World:
         model_provider_id=None,
         thinking_effort="fast",
         extra={},
+        team_definition_id=None,
+        workflow_id=None,
     )
     turn = SimpleNamespace(
         id=_TURN_ID,
@@ -1283,6 +1406,8 @@ def _main_world(case: MainCase) -> _World:
         started_message_id=_STARTED_MESSAGE_ID,
         completed_message_id=None,
         lease_owner=_OWNER,
+        phase="preparing" if case.resume is None else "awaiting_interaction",
+        attempt=1,
     )
     world = _World(session=session, turn=turn)
     world.rows = [_row(message_id, role, content) for message_id, role, content in _HISTORY_ROWS]
@@ -1297,12 +1422,20 @@ def _main_world(case: MainCase) -> _World:
             content = _tool_row(call, call.arguments["text"])
             world.rows.append(_row(world.rows[-1].id + 1, "tool", content, _TURN_ID))
     target = resume.pending[0]
+    # 挂起时记下的账本意图：本回合名下、等待审批，执行次数 0（审批后执行时 CAS 加一）。
     world.tool_records[_AWAITING_RECORD_ID] = SimpleNamespace(
         id=_AWAITING_RECORD_ID,
         session_id=_SESSION_ID,
         tool_name=target.tool_name,
         input_args=dict(target.arguments),
         status="awaiting_interaction",
+        run_id=_TURN_ID,
+        caller_key="lead",
+        tool_use_id=target.id,
+        replay="never",
+        attempt=0,
+        output_data=None,
+        error_message=None,
     )
     return world
 
@@ -1371,6 +1504,10 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "list_messages_range": fakes.list_messages_range,
         "add_message": fakes.add_message,
         "add_snapshot": fakes.add_snapshot,
+        "list_turn_messages": fakes.list_turn_messages,
+        "turn_watermark": fakes.turn_watermark,
+        "set_turn_phase": fakes.set_turn_phase,
+        "turn_states": fakes.turn_states,
     }
     for name, method in session_methods.items():
         monkeypatch.setattr(SessionRepository, name, method)
@@ -1384,6 +1521,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     monkeypatch.setattr(ToolRepository, "fail", fakes.tool_fail)
     monkeypatch.setattr(ToolRepository, "mark_awaiting_interaction", fakes.tool_mark_awaiting)
     monkeypatch.setattr(ToolRepository, "reject_awaiting", fakes.tool_reject_awaiting)
+    monkeypatch.setattr(ToolRepository, "insert_ledger", fakes.ledger_insert)
+    monkeypatch.setattr(ToolRepository, "claim_ledger", fakes.ledger_claim)
+    monkeypatch.setattr(ToolRepository, "settle_ledger", fakes.ledger_settle)
+    monkeypatch.setattr(ToolRepository, "list_ledger", fakes.ledger_list)
+    monkeypatch.setattr(ToolRepository, "close_ledger", fakes.ledger_close)
     monkeypatch.setattr(ToolCatalogRepository, "get_by_runtime_name", _no_catalog)
     monkeypatch.setattr(SubAgentRunRepository, "create", fakes.run_create)
     monkeypatch.setattr(SubAgentRunRepository, "succeed", fakes.run_succeed)
@@ -1400,6 +1542,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         monkeypatch.setattr(InteractionService, name, getattr(fakes, name))
     for name in (
         "claim_inbox",
+        "claim_lead_inbox",
         "load_activation",
         "begin_round",
         "append_history",
@@ -1410,7 +1553,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     monkeypatch.setattr(SkillService, "get_catalog", fakes.get_catalog)
     monkeypatch.setattr(PlanService, "get_active", fakes.get_active)
-    monkeypatch.setattr(TaskSnapshots, "emit_snapshot", fakes.emit_snapshot)
+    monkeypatch.setattr(TaskService, "snapshot_event", fakes.snapshot_event)
     monkeypatch.setattr(
         AgentDefinitionService, "list_delegate_catalog", fakes.list_delegate_catalog
     )
@@ -1438,10 +1581,10 @@ def _main_runtime(case: MainCase, world: _World) -> AgentRuntime:
     runtime.compact_service.model = ResolvedModel.from_client(compact_llm)  # type: ignore[arg-type]
     if case.compaction_threshold is not None:
         runtime.compact_service.threshold = case.compaction_threshold
-    if case.bound:
-        runtime.bind_execution(_FakeBus(world), _OWNER)  # type: ignore[arg-type]
-    else:
-        runtime.bus = _FakeBus(world)  # type: ignore[assignment]
+    bus = _FakeBus(world)
+    # 执行体的每个时点经记账网关：执行真实的事务脚本，记下脚本名、围栏、提交与提示。
+    uow = RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
+    bind_test_execution(runtime, uow, bus, _OWNER)
     return runtime
 
 
@@ -1480,6 +1623,10 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     fakes.statuses = list(case.statuses)
     fakes.claimable = case.claimable
     _install(monkeypatch, fakes, {})
+    # 子代理的权限判定与工具调用账本经属于父执行的工作单元：同样用记账网关执行真实脚本。
+    install_unit_of_work(
+        monkeypatch, lambda bus: RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
+    )
     runner = make_subagent_runner(
         _FakeDb(world),
         bus=_FakeBus(world),

@@ -1,9 +1,13 @@
-"""主 Agent 的人工交互流程：挂起、保存响应、取消暂停点、恢复后应用四类交互并续跑同一批工具。
+"""主 Agent 的人工交互流程：保存响应、取消暂停点、恢复的前半段（应用已保存的响应）。
 
-挂起时把剩余工具、已完成的调用、附加上下文与工具预算冻结进 continuation，恢复时据此还原；
-四类交互（工具审批、提问、进入与退出 Plan Mode）的响应在这里翻译成 tool_result。
-待执行的调用里有作用域工具（MCP）时，continuation 另带 mcp_refs 冻结它们的路由快照，
-恢复时与重新解析出的工具逐个核对，工具已变的调用不执行。
+挂起由执行体经挂起脚本完成（runtime/scripts/turn.py 的 suspend_turn）：剩余工具、已完成的调用、附加上下文与
+工具预算冻结进 continuation，恢复时据此还原。待执行的调用里有作用域工具（MCP）时，continuation 另带 mcp_refs
+冻结它们的路由快照，恢复时与重新解析出的工具逐个核对，工具已变的调用不执行。
+
+恢复的前半段（第 8 步改为决定脚本 + 调度器认领之前的过渡形态）：在恢复执行的数据库会话里加锁读出暂停点，
+把四类交互（工具审批、提问、进入与退出 Plan Mode）的响应翻译成目标调用的结果与副作用（权限规则、计划），
+提交之后才由执行体在事务之外执行已批准的工具与本批剩余的工具（ResumeBatch）。这样剩余工具看得到已提交的
+计划与「始终允许」规则，工具的工作单元也不会等这个事务持有的锁。
 """
 
 import logging
@@ -15,24 +19,19 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
-from core.event_bus import StreamBus
-from core.events import ORCHESTRATOR_ACTOR, Actor, InteractionInfo, StreamEvent
-from harness.app.session_port import StoredSession, StoredTurn, TurnStateStore
+from core.event_bus import RunBus
+from core.events import ORCHESTRATOR_ACTOR, StreamEvent, ToolInfo
+from harness.app.session_port import MessageWriter, StoredSession, StoredTurn, TurnStateStore
 from harness.domain.budget import ToolCallBudget
-from harness.domain.messages import ToolCall
+from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.prompts.plan_mode import ENTER_PLAN_MODE_RESULT
 from interaction.actions import InteractionRecords
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
-from interaction.schemas import AskUserQuestionRequestPayload, InteractionRequestCreate
-from permission.actions import PermissionRules
+from permission.service import PermissionService
 from plan.actions import PlanRecords
 from runtime.execution import write_detached_run_end
-from runtime.tool_execution import (
-    ROUTE_CHANGED_MESSAGE,
-    LeadToolExecutor,
-    default_tool_budget,
-    route_changed,
-)
+from runtime.scripts.turn import SuspendedInteraction
+from runtime.tool_execution import ROUTE_CHANGED_MESSAGE, default_tool_budget, route_changed
 from runtime.turn_config import TurnConfiguration
 from tools.actions import ToolCallRecords
 from tools.models import ToolCallRecord
@@ -44,28 +43,34 @@ logger = logging.getLogger(__name__)
 _FINISHED_STATUSES = frozenset({"resolved", "cancelled", "failed"})
 # continuation 里冻结路由快照的键：{tool_use_id: 路由快照}，只在待执行调用里有作用域工具时出现。
 # 目前只有 MCP 工具冻结快照，值是 McpToolRef 的字典形状。
-_ROUTES_KEY = "mcp_refs"
+ROUTES_KEY = "mcp_refs"
 # 可以把「始终允许」写成工作区全局规则的角色：MCP 工具的 always_scope=global 只对它们开放。
 _GLOBAL_RULE_ROLES = {"owner", "admin"}
 
 
 @dataclass(frozen=True)
-class SuspendedInteraction:
-    """提交挂起事务后需要发布给客户端的交互事件快照。"""
+class ResumeBatch:
+    """恢复的前半段提交之后，执行体接着处理的同一批工具。
 
-    session_id: int
+    tool_calls 按原顺序，目标调用的入参可能已按审批修改；done_ids 是已有结果的调用（含刚应用了响应的目标）；
+    approved 是已批准、待执行的目标调用（账本记录仍是 awaiting_interaction，执行时 CAS 成 running）。
+    """
+
     suspension_id: UUID
-    request_id: UUID
-    kind: str
-    request_payload: dict[str, Any]
-    schema_version: int
+    assistant_message_id: int
+    tool_calls: list[ToolCall]
+    done_ids: list[str]
+    approved: ToolCall | None
+    additional_context: str | None
+    budget: ToolCallBudget
+    expected_routes: Mapping[str, Any]
 
 
 class InteractionFlow:
-    """一次运行的人工交互流程，工具边界取自回合配置，工具执行与合成结果经 LeadToolExecutor。
+    """一次运行的人工交互流程，工具边界取自回合配置，持有恢复执行（或请求）的数据库会话。
 
     保存响应与取消暂停点是请求阶段的完整用例，在流程内显式提交：两者都要在返回 HTTP 响应前
-    让结果可见。挂起与恢复只写不提交，由运行时在隔离租约后统一提交。
+    让结果可见。恢复的前半段只写不提交，由运行时在隔离租约后统一提交。
     """
 
     def __init__(
@@ -73,229 +78,25 @@ class InteractionFlow:
         *,
         db: AsyncSession,
         configuration: TurnConfiguration,
-        executor: LeadToolExecutor,
         sessions: TurnStateStore,
+        messages: MessageWriter,
         interaction_records: InteractionRecords,
         plan_records: PlanRecords,
-        permission_rules: PermissionRules,
         tool_calls: ToolCallRecords,
-        bus: StreamBus,
+        bus: RunBus,
         user_id: int | None,
         workspace_id: int | None,
     ) -> None:
         self._db = db
         self._configuration = configuration
-        self._executor = executor
         self._sessions = sessions
+        self._messages = messages
         self._interaction_records = interaction_records
         self._plan_records = plan_records
-        self._permission_rules = permission_rules
         self._tool_calls = tool_calls
         self._bus = bus
         self._user_id = user_id
         self._workspace_id = workspace_id
-
-    async def run_tool_calls(
-        self,
-        session_id: int,
-        session: StoredSession,
-        turn: StoredTurn,
-        actor: Actor,
-        assistant_message_id: int,
-        tool_calls: list[ToolCall],
-        done_ids: list[str],
-        additional_context: str | None,
-        existing_suspension: RuntimeSuspensionRecord | None = None,
-        budget: ToolCallBudget | None = None,
-        *,
-        expected_routes: Mapping[str, Any] | None = None,
-    ) -> SuspendedInteraction | None:
-        """按原始顺序执行工具；需要人工输入时挂起并返回可发布的交互事件快照。
-
-        主循环与恢复后的续跑都走这里；existing_suspension 非空表示在同一暂停点上继续挂起。
-        expected_routes 是恢复时 continuation 里冻结的路由快照，主循环不传。
-        """
-        if budget is None:
-            budget = default_tool_budget()
-        approval = await self._executor.execute(
-            session_id,
-            turn,
-            actor,
-            assistant_message_id,
-            tool_calls,
-            done_ids,
-            budget,
-            expected_routes=expected_routes,
-        )
-        if approval is None:
-            return None
-        return await self._suspend(
-            session_id,
-            session,
-            turn,
-            assistant_message_id,
-            approval.remaining,
-            done_ids,
-            additional_context,
-            approval.kind,
-            existing_suspension,
-            budget,
-            expected_routes or {},
-        )
-
-    async def _suspend(
-        self,
-        session_id: int,
-        session: StoredSession,
-        turn: StoredTurn,
-        assistant_message_id: int,
-        remaining: list[ToolCall],
-        done_ids: list[str],
-        additional_context: str | None,
-        kind: str,
-        existing_suspension: RuntimeSuspensionRecord | None,
-        budget: ToolCallBudget,
-        expected_routes: Mapping[str, Any],
-    ) -> SuspendedInteraction:
-        """冻结 continuation 并创建一项业务交互请求。
-
-        在同一暂停点上再次挂起时，沿用上次冻结的路由快照：剩余调用以模型最初看到的工具为准。
-        """
-        target = remaining[0]
-        record = await self._configuration.gateway.start_call(
-            session_id,
-            target.tool_name,
-            target.arguments,
-            message_id=assistant_message_id,
-            agent_id=self._configuration.agent_id,
-        )
-        await self._tool_calls.mark_call_awaiting(record)
-        continuation = {
-            "assistant_message_id": assistant_message_id,
-            "pending": [
-                {
-                    "tool_use_id": tu.id,
-                    "tool_name": tu.tool_name,
-                    "input": tu.arguments,
-                    "tool_call_id": record.id if tu.id == target.id else None,
-                }
-                for tu in remaining
-            ],
-            "done_tool_use_ids": list(done_ids),
-            "additional_context": additional_context,
-            "tool_budget": budget.to_dict(),
-        }
-        # 只有待执行调用里有作用域工具才多出这个键，内置工具的 continuation 形状不变。
-        routes = self._route_snapshots(remaining, expected_routes)
-        if routes:
-            continuation[_ROUTES_KEY] = routes
-        request_payload = await self._build_payload(session_id, kind, target)
-        request_create = InteractionRequestCreate(
-            kind=kind,
-            request_payload=request_payload,
-            tool_call_id=record.id,
-            tool_use_id=target.id,
-        )
-
-        if existing_suspension is None:
-            suspension, request = await self._interaction_records.create_suspension_with_request(
-                session_id,
-                turn.id,
-                continuation,
-                {"mode": "sequential"},
-                request_create,
-            )
-        else:
-            suspension, request = (
-                await self._interaction_records.continue_suspension_with_request(
-                    existing_suspension.id,
-                    continuation,
-                    request_create,
-                )
-            )
-        await self._sessions.set_status(session, "awaiting_interaction")
-        await self._sessions.mark_turn_status(turn, "awaiting_interaction")
-        logger.info(
-            "人工交互挂起，等待用户响应",
-            extra={
-                "session_id": session_id,
-                "turn_id": str(turn.id),
-                "kind": kind,
-                "suspension_id": str(suspension.id),
-            },
-        )
-        return SuspendedInteraction(
-            session_id=session_id,
-            suspension_id=suspension.id,
-            request_id=request.id,
-            kind=request.kind,
-            request_payload=dict(request.request_payload),
-            schema_version=request.schema_version,
-        )
-
-    def _route_snapshots(
-        self,
-        calls: list[ToolCall],
-        expected_routes: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """待执行调用里冻结了路由快照的那些（MCP 工具），按 tool_use_id 存，内置工具不出现。
-
-        上次挂起已冻结过的调用沿用原快照，不用本回合的覆盖。
-        """
-        policies = self._configuration.policies
-        routes: dict[str, Any] = {}
-        for call in calls:
-            snapshot = expected_routes.get(call.id) or policies.route_snapshot_of(call.tool_name)
-            if snapshot is not None:
-                routes[call.id] = snapshot
-        return routes
-
-    def _ask_reason(self, tool_name: str) -> str:
-        """给前端展示的审批原因文案：按本回合策略全集判断该工具是否默认需审批。"""
-        if self._configuration.policies.policy_for(tool_name).requires_approval:
-            return "危险工具默认需审批"
-        return "该工具已被配置为需审批"
-
-    async def _build_payload(
-        self,
-        session_id: int,
-        kind: str,
-        target: ToolCall,
-    ) -> dict[str, Any]:
-        if kind == "tool_approval":
-            tool: dict[str, Any] = {
-                "id": target.id,
-                "name": target.tool_name,
-                "input": target.arguments,
-            }
-            # 作用域工具（MCP）带来源供前端标注；审批响应的请求路径只装配平台工具，
-            # 没法按它的 schema 校验改过的入参，所以本期不允许审批时改参数。内置工具的载荷不变。
-            source = self._configuration.policies.source_of(target.tool_name)
-            if source is not None:
-                tool["source"] = source
-            return {
-                "tool": tool,
-                "reason": self._ask_reason(target.tool_name),
-                "allowed_decisions": ["allow_once", "always_allow", "deny"],
-                "can_update_input": source is None,
-            }
-        if kind == "user_question":
-            return AskUserQuestionRequestPayload.model_validate(target.arguments).model_dump(
-                mode="json",
-                by_alias=True,
-                exclude_none=True,
-            )
-        if kind == "enter_plan_mode":
-            return {"message": "是否进入只读Plan Mode？"}
-        if kind == "exit_plan_mode":
-            plan = await self._plan_records.get_active_required(session_id)
-            return {
-                "plan_id": str(plan.id),
-                "plan": plan.content,
-                "plan_version": plan.version,
-                "allowedPrompts": target.arguments.get("allowedPrompts", []),
-            }
-        raise AgentException.message("不支持的人工交互类型")
 
     async def save_response(
         self,
@@ -504,17 +305,6 @@ class InteractionFlow:
             default=default_tool_budget(),
         )
 
-    async def mark_resumed(
-        self,
-        session: StoredSession,
-        turn: StoredTurn,
-        suspension: RuntimeSuspensionRecord,
-    ) -> None:
-        """同一批工具全部处理完：暂停点完结，会话与轮次回到 running，接着续跑主循环。"""
-        await self._interaction_records.mark_suspension_resolved(suspension.id)
-        await self._sessions.set_status(session, "running")
-        await self._sessions.mark_turn_status(turn, "running")
-
     async def pending_interaction(self, session_id: int) -> SuspendedInteraction:
         """读取已提交的唯一待处理请求，用于幂等重放 SSE 通知。"""
         pending = await self._interaction_records.get_pending(session_id)
@@ -537,35 +327,23 @@ class InteractionFlow:
         )
 
     async def emit(self, interaction: SuspendedInteraction) -> None:
-        """挂起事务提交之后向客户端发布交互请求事件。"""
-        await self._bus.emit(
-            StreamEvent.interaction_request(
-                ORCHESTRATOR_ACTOR,
-                interaction.session_id,
-                InteractionInfo(
-                    request_id=str(interaction.request_id),
-                    suspension_id=str(interaction.suspension_id),
-                    kind=interaction.kind,
-                    schema_version=interaction.schema_version,
-                    request_payload=interaction.request_payload,
-                ),
-            )
-        )
+        """挂起事务提交之后向客户端发布交互请求事件（重放仍待处理的请求时）。"""
+        await self._bus.emit(interaction.event())
 
-    async def apply_and_continue(
+    async def apply_decision(
         self,
         session_id: int,
-        session: StoredSession,
         turn: StoredTurn,
         request: InteractionRequestRecord,
         suspension: RuntimeSuspensionRecord,
-        *,
-        budget: ToolCallBudget | None = None,
-    ) -> SuspendedInteraction | None:
-        """应用已持久化的业务响应，并继续同一 assistant 工具序列。"""
+    ) -> ResumeBatch:
+        """恢复的前半段：把已保存的响应应用到目标调用，交回执行体接着处理的同一批工具，不执行任何工具。
+
+        拒绝、提问的回答、Plan Mode 的进出在这里写目标调用的结果（与计划、权限规则的副作用同一事务）；
+        批准只做路由快照核对、入参修改与「始终允许」规则，工具由执行体在本事务提交之后经账本执行。
+        目标调用已不在等待审批（上一次恢复已应用过、执行中中断后用户重放同一响应）时不再应用。
+        """
         pending = suspension.continuation_payload
-        if budget is None:
-            budget = self.restored_budget(suspension)
         pending_items = pending.get("pending", [])
         if not pending_items:
             raise AgentException.message("运行暂停点缺少待处理工具")
@@ -581,7 +359,6 @@ class InteractionFlow:
         ]
         target_item = pending_items[0]
         target = tool_calls[0]
-        # 复用挂起时建的 awaiting 记录(避免同一调用留两条)。
         record: ToolCallRecord | None = None
         tool_call_id = target_item.get("tool_call_id")
         if tool_call_id is not None:
@@ -593,41 +370,38 @@ class InteractionFlow:
             raise AgentException.message("人工交互缺少已持久化的响应")
 
         # 挂起时冻结的路由快照：批准的与执行的必须是同一个工具、同一个地址、同一份 schema。
-        expected_routes: Mapping[str, Any] = pending.get(_ROUTES_KEY) or {}
-        actor = ORCHESTRATOR_ACTOR
-        if request.kind == "tool_approval":
-            await self._apply_tool_approval(
-                session_id,
-                turn,
-                actor,
-                assistant_message_id,
-                target,
-                tool_calls,
-                record,
-                response,
-                expected_routes,
+        expected_routes: Mapping[str, Any] = pending.get(ROUTES_KEY) or {}
+        approved: ToolCall | None = None
+        applied = record.status == "awaiting_interaction"
+        if not applied:
+            # 上一次恢复已应用过（执行中中断、用户重放同一响应）：结果与是否执行过以账本为准，由执行体接着处理。
+            logger.info(
+                "目标调用已不在等待审批，跳过应用响应，由执行体按账本接着处理",
+                extra={"session_id": session_id, "turn_id": str(turn.id), "status": record.status},
+            )
+        elif request.kind == "tool_approval":
+            approved = await self._apply_tool_approval(
+                session_id, turn, target, tool_calls, record, response, expected_routes
             )
         elif request.kind == "user_question":
-            await self._apply_user_question(turn, actor, target, record, request, response)
+            await self._apply_user_question(turn, target, record, request, response)
         elif request.kind == "enter_plan_mode":
-            await self._apply_enter_plan_mode(turn, actor, target, record, response)
+            await self._apply_enter_plan_mode(turn, target, record, response)
         elif request.kind == "exit_plan_mode":
-            await self._apply_exit_plan_mode(turn, actor, target, record, request, response)
+            await self._apply_exit_plan_mode(turn, target, record, request, response)
         else:
             raise AgentException.message("不支持的人工交互类型")
-        done_ids.append(target.id)
-
-        return await self.run_tool_calls(
-            session_id,
-            session,
-            turn,
-            actor,
-            assistant_message_id,
-            tool_calls,
-            done_ids,
+        if applied and approved is None:
+            # 拒绝、回答、Plan Mode 进出与路由已变：目标调用已在本事务里写了结果。
+            done_ids.append(target.id)
+        return ResumeBatch(
+            suspension_id=suspension.id,
+            assistant_message_id=assistant_message_id,
+            tool_calls=tool_calls,
+            done_ids=done_ids,
+            approved=approved,
             additional_context=pending.get("additional_context"),
-            existing_suspension=suspension,
-            budget=budget,
+            budget=self.restored_budget(suspension),
             expected_routes=expected_routes,
         )
 
@@ -635,27 +409,18 @@ class InteractionFlow:
         self,
         session_id: int,
         turn: StoredTurn,
-        actor: Actor,
-        assistant_message_id: int,
         target: ToolCall,
         tool_calls: list[ToolCall],
         record: ToolCallRecord,
         response: dict[str, Any],
         expected_routes: Mapping[str, Any],
-    ) -> None:
+    ) -> ToolCall | None:
+        """返回已批准、待执行的目标调用；拒绝与路由已变时写结果，返回 None。"""
         decision = response["decision"]
         if decision == "deny":
             message = response.get("message") or "用户拒绝执行该工具调用。"
-            await self._executor.record_response(
-                session_id,
-                turn.id,
-                actor,
-                target,
-                message,
-                is_error=True,
-                record=record,
-            )
-            return
+            await self._respond(turn, target, message, is_error=True, record=record)
+            return None
         # 审批通过后不再重新审核，靠路由快照保证执行的就是批准的那个工具；
         # 已变更的记为拒绝、不写「始终允许」规则，剩下的调用照常续跑。
         if route_changed(self._configuration, target, expected_routes):
@@ -667,16 +432,8 @@ class InteractionFlow:
                     "tool_name": target.tool_name,
                 },
             )
-            await self._executor.record_response(
-                session_id,
-                turn.id,
-                actor,
-                target,
-                ROUTE_CHANGED_MESSAGE,
-                is_error=True,
-                record=record,
-            )
-            return
+            await self._respond(turn, target, ROUTE_CHANGED_MESSAGE, is_error=True, record=record)
+            return None
 
         updated_input = response.get("updated_input")
         if updated_input is not None:
@@ -684,29 +441,19 @@ class InteractionFlow:
             target = replace(target, arguments=normalized)
             tool_calls[0] = target
         if decision == "always_allow":
-            await self._permission_rules.add_always_allow(
-                session_id,
-                target.tool_name,
-                response.get("always_scope", "session"),
-                workspace_id=self._workspace_id,
+            await self._db.run_sync(
+                lambda sync_db: PermissionService(sync_db).add_always_allow(
+                    session_id,
+                    target.tool_name,
+                    response.get("always_scope", "session"),
+                    workspace_id=self._workspace_id,
+                )
             )
-        # 审批通过后执行的若是委派,同样按此刻的 Plan 状态计算本轮生效的工具名单。
-        active_plan = await self._plan_records.get_active(session_id)
-        round_tool_names = self._configuration.tools_for_mode(active_plan is not None).names
-        await self._executor.execute_one(
-            session_id,
-            turn.id,
-            actor,
-            assistant_message_id,
-            target,
-            record=record,
-            round_tool_names=round_tool_names,
-        )
+        return target
 
     async def _apply_user_question(
         self,
         turn: StoredTurn,
-        actor: Actor,
         target: ToolCall,
         record: ToolCallRecord,
         request: InteractionRequestRecord,
@@ -741,20 +488,11 @@ class InteractionFlow:
                     response.get("message"),
                 )
             is_error = True
-        await self._executor.record_response(
-            turn.session_id,
-            turn.id,
-            actor,
-            target,
-            output,
-            is_error=is_error,
-            record=record,
-        )
+        await self._respond(turn, target, output, is_error=is_error, record=record)
 
     async def _apply_enter_plan_mode(
         self,
         turn: StoredTurn,
-        actor: Actor,
         target: ToolCall,
         record: ToolCallRecord,
         response: dict[str, Any],
@@ -769,20 +507,11 @@ class InteractionFlow:
             if feedback:
                 output = f"{output}\n\n用户反馈：{feedback}"
             is_error = True
-        await self._executor.record_response(
-            turn.session_id,
-            turn.id,
-            actor,
-            target,
-            output,
-            is_error=is_error,
-            record=record,
-        )
+        await self._respond(turn, target, output, is_error=is_error, record=record)
 
     async def _apply_exit_plan_mode(
         self,
         turn: StoredTurn,
-        actor: Actor,
         target: ToolCall,
         record: ToolCallRecord,
         request: InteractionRequestRecord,
@@ -822,15 +551,7 @@ class InteractionFlow:
                 output = f"{output}\n\n用户反馈：{feedback}"
             output = f"{output}\n\n当前计划：\n{plan.content}"
             is_error = True
-        await self._executor.record_response(
-            turn.session_id,
-            turn.id,
-            actor,
-            target,
-            output,
-            is_error=is_error,
-            record=record,
-        )
+        await self._respond(turn, target, output, is_error=is_error, record=record)
 
     async def _finish_cancelled(
         self,
@@ -849,10 +570,8 @@ class InteractionFlow:
                 if record.status == "awaiting_interaction":
                     if request.tool_use_id is None:
                         raise AgentException.message("人工交互请求缺少工具调用ID")
-                    await self._executor.record_response(
-                        session.id,
-                        turn.id,
-                        ORCHESTRATOR_ACTOR,
+                    await self._respond(
+                        turn,
                         ToolCall(
                             id=request.tool_use_id,
                             tool_name=record.tool_name,
@@ -869,6 +588,47 @@ class InteractionFlow:
                     )
         await self._sessions.mark_turn_status(turn, "interrupted")
         await self._sessions.set_status(session, "idle")
+
+    async def _respond(
+        self,
+        turn: StoredTurn,
+        tool_call: ToolCall,
+        output: str,
+        *,
+        is_error: bool,
+        record: ToolCallRecord,
+    ) -> None:
+        """在本事务里写不经真实执行的合成结果：等待审批的记录收尾、结果行，emit tool_result。"""
+        if is_error:
+            await self._tool_calls.reject_awaiting_call(record, output)
+        else:
+            await self._tool_calls.complete_call(record, output)
+        await self._bus.emit(
+            StreamEvent.tool_result(
+                ORCHESTRATOR_ACTOR,
+                turn.session_id,
+                ToolInfo(
+                    id=tool_call.id,
+                    name=tool_call.tool_name,
+                    output=output,
+                    is_error=is_error,
+                    source=self._configuration.policies.source_of(tool_call.tool_name),
+                ),
+            )
+        )
+        await self._messages.add_message(
+            turn.session_id,
+            "tool",
+            ToolResult(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.tool_name,
+                arguments=tool_call.arguments,
+                content=output,
+                is_error=is_error,
+            ).to_content(),
+            turn_id=turn.id,
+            stream_offset=self._bus.folded_offset,
+        )
 
 
 # 恢复执行的下一步：重放仍待处理的请求、重放已终结的暂停点、取消提问、应用响应后续跑。

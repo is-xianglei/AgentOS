@@ -1,18 +1,21 @@
-"""上下文压缩编排：L1 微压缩 → 判断阈值 → 用 Compactor 的 Context 调模型 → 经会话存储写快照。
+"""上下文压缩编排：L1 微压缩 → 判断阈值 → 用 Compactor 的 Context 调模型 → 经调用方给的回调写快照。
 
-压缩只要一段摘要文本，不往事件总线发事件，直接消费模型的中立流。快照经会话存储端口的
-CompactSnapshotWriter 写入（只写不提交），随调用方的事务生效。
+压缩只要一段摘要文本，不往事件总线发事件，直接消费模型的中立流。模型调用在事务之外；快照经调用方给的
+save 回调条件写回（lead 执行体：带轮次围栏、条件是会话最新快照仍是读上下文时的基线，docs/short-transaction-design.md §12），
+快照只覆盖本回合之前的历史，回合失败也有效。
 """
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from core.errors import AgentException
 from harness.app.ports import ModelClient, ModelEventKind, ModelTurnResult, ResolvedModel
-from harness.app.session_port import CompactSnapshotWriter
 from harness.domain.roles.compactor import Compactor
+
+# 写压缩快照：(压缩后的消息, 摘要, 历史水位) -> 是否写入（条件写回落空时为 False）。
+type SnapshotSaver = Callable[[list[dict[str, Any]], str, int], Awaitable[bool]]
 
 logger = logging.getLogger(__name__)
 
@@ -27,13 +30,11 @@ class ContextCompaction:
 
     def __init__(
         self,
-        snapshots: CompactSnapshotWriter,
         llm: ModelClient | None = None,
         threshold: int = 50_000,
         *,
         default_model: Callable[[], ResolvedModel] | None = None,
     ) -> None:
-        self.snapshots = snapshots
         self.model: ResolvedModel | None = None
         if llm is not None:
             self.model = ResolvedModel.from_client(llm)
@@ -46,11 +47,13 @@ class ContextCompaction:
         session_id: int,
         messages: list[dict[str, Any]],
         through_message_id: int | None = None,
+        *,
+        save: SnapshotSaver | None = None,
     ) -> list[dict[str, Any]]:
         """模型调用前的两级压缩入口。
 
         - 每次都先跑 L1 微压缩（替换旧的工具结果）；
-        - 估算 token 仍超阈值时，再触发 L2 生成摘要；有可锚定的消息 ID 时把摘要落为快照。
+        - 估算 token 仍超阈值时，再触发 L2 生成摘要；有可锚定的消息 ID 且给了 save 时把摘要写为快照。
         """
         messages = self._compactor.micro_compact(messages)
 
@@ -81,14 +84,13 @@ class ContextCompaction:
             summary = compacted[0]["content"]
         else:
             summary = ""
-        # 没有可锚定的消息 ID 时只返回压缩结果，不落快照。
-        if through_message_id is not None:
-            await self.snapshots.save_compact_snapshot(
-                session_id,
-                compacted,
-                summary,
-                through_message_id,
-            )
+        # 没有可锚定的消息 ID 时只返回压缩结果，不落快照；条件写回落空（别处已压缩）时同样只用于本轮。
+        if through_message_id is not None and save is not None:
+            if not await save(compacted, summary, through_message_id):
+                logger.info(
+                    "压缩快照的基线已变化，本次结果只用于本轮请求、不写快照",
+                    extra={"session_id": session_id},
+                )
         logger.info(
             "上下文自动压缩完成",
             extra={

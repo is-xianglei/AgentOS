@@ -23,13 +23,15 @@ from core.config import settings
 from core.errors import AgentException
 from harness.app.tool_set import ToolSet
 from harness.bootstrap import default_harness
-from harness.domain.tool import ToolOutput
+from harness.domain.tool import ToolCaller, ToolOutput
+from runtime.calls import RunCalls
 from runtime.interaction_flow import InteractionFlow
 from session.models import SessionRecord
+from tests.fixtures.run_sync_session import SessionUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedTool
+from tests.fixtures.team_pg import insert_tool_call
+from tools.actions import CallSite, ToolExecutor
 from tools.models import ToolCallRecord
-from tools.actions import CallSite, SessionBinding, ToolExecutor
-from tools.service import ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -114,27 +116,42 @@ async def test_tool_calls_source_and_error_persist(pg, monkeypatch: pytest.Monke
     platform = default_harness().tools
     policies = ToolSet((*platform.tools, failing, ok))
     executor = ToolExecutor(policies, policies)
-    binding = SessionBinding(pg.db, None)
+    # 账本写在本测试的共享事务里执行（脚本不提交）；记录挂在一个占位的根运行下。
+    calls = RunCalls(
+        SessionUnitOfWork(pg.db),
+        session_id=pg.session_id,
+        caller=ToolCaller.lead(uuid4()),
+        target=None,
+        fence=lambda: None,
+        offset=lambda: None,
+        agent_id=None,
+        policies=policies,
+    )
 
-    def ledger(name: str):
-        site = CallSite(pg.session_id, name, None, None, None, policies.source_of(name), None)
-        return binding.ledger(site)
+    def ledger(name: str, call_id: str):
+        site = CallSite(
+            pg.session_id, name, call_id, {}, None, None, None, policies.source_of(name), None
+        )
+        return calls.ledger(site)
 
     await pg.db.run_sync(
-        lambda db: ToolService(db).start_call(
-            pg.session_id, "Read", {"file_path": "/a"}, source=policies.source_of("Read")
-        )
+        lambda db: insert_tool_call(db, pg.session_id, "Read", {"file_path": "/a"})
     )
     await executor.run(
         pg.session_id,
         failing.name,
         {"query": "x"},
-        ledger=ledger(failing.name),
+        ledger=ledger(failing.name, "call-1"),
         read=None,
         profile="lead",
     )
     await executor.run(
-        pg.session_id, ok.name, {"query": "y"}, ledger=ledger(ok.name), read=None, profile="lead"
+        pg.session_id,
+        ok.name,
+        {"query": "y"},
+        ledger=ledger(ok.name, "call-2"),
+        read=None,
+        profile="lead",
     )
     await pg.db.flush()
     pg.db.expire_all()
@@ -172,11 +189,10 @@ def _flow(db: AsyncSession, *, user_id: int, workspace_id: int) -> InteractionFl
     return InteractionFlow(
         db=db,
         configuration=unused,
-        executor=unused,
         sessions=unused,
+        messages=unused,
         interaction_records=unused,
         plan_records=unused,
-        permission_rules=unused,
         tool_calls=unused,
         bus=unused,
         user_id=user_id,

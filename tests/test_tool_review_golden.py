@@ -25,7 +25,7 @@ import pytest
 
 from agent.service import AgentRuntimeConfig
 from core.config import settings as app_settings
-from core.events import ORCHESTRATOR_ACTOR, Actor, subagent_actor, teammate_actor
+from core.events import Actor, subagent_actor, teammate_actor
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.app.subagent_catalog import build_agent_spec, get_subagent_spec
 from harness.domain.budget import ToolCallBudget
@@ -33,10 +33,20 @@ from harness.domain.messages import ToolCall
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.tool import ToolOutput, ToolPolicy, ToolProfile
 from permission.service import PermissionService
-from runtime.agent import AgentRuntime
+from interaction.service import InteractionService
+from plan.service import PlanService
+from runtime.lead import LeadExecution
 from runtime.subagent import _render_denied_summary
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
-from tests.fixtures.run_sync_session import RunSyncSession
+from runtime.tool_execution import default_tool_budget
+from session.service import SessionService
+from tests.fixtures.harness_factory import (
+    install_unit_of_work,
+    make_agent_runtime,
+    make_lead_execution,
+    make_subagent_runner,
+)
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
+from tools.service import ToolService
 from tests.fixtures.tool_review_golden import EXPECTED, EXPECTED_SHA256
 
 pytestmark = pytest.mark.anyio
@@ -451,6 +461,9 @@ class _Recorder:
 
 
 class _FakeBus:
+    # 没有事件流，落库水位为空。
+    folded_offset = None
+
     def __init__(self, recorder: _Recorder) -> None:
         self._recorder = recorder
 
@@ -485,46 +498,57 @@ class _FakeGateway:
         )
         return ToolOutput.ok(f"执行结果:{tool_name}")
 
-    async def start_call(
-        self,
-        session_id: int,
-        tool_name: str,
-        input_args: dict[str, Any],
-        *,
-        message_id: int | None = None,
-        agent_id: int | None = None,
-    ) -> Any:
-        self._recorder.start_calls.append(
-            {
-                "session_id": session_id,
-                "tool_name": tool_name,
-                "input_args": _jsonable(input_args),
-                "message_id": message_id,
-                "agent_id": agent_id,
-            }
-        )
-        return SimpleNamespace(id=_INTERACTION_RECORD_ID)
-
 
 class _FakeSessionService:
+    """会话服务替身（按类打桩的同步方法）：记下结果行与挂起时的状态流转。"""
+
     def __init__(self, recorder: _Recorder) -> None:
         self._recorder = recorder
-        self.repo = SimpleNamespace(update_status=self._update_session_status)
 
-    async def add_message(self, session_id: int, role: str, content: Any, **kwargs: Any) -> Any:
+    def add_message(self, session_id: int, role: str, content: Any, **kwargs: Any) -> Any:
         self._recorder.messages.append(
             {"session_id": session_id, "role": role, "content": _jsonable(content), **_jsonable(kwargs)}
         )
         return SimpleNamespace(id=1000 + len(self._recorder.messages))
 
-    async def mark_turn_status(self, turn: Any, status: str) -> None:
-        self._recorder.statuses.append({"target": "turn", "id": str(turn.id), "status": status})
+    def suspend_turn(self, session_id: int, turn_id: UUID) -> Any:
+        self._recorder.statuses.append(
+            {"target": "session", "id": session_id, "status": "awaiting_interaction"}
+        )
+        self._recorder.statuses.append(
+            {"target": "turn", "id": str(turn_id), "status": "awaiting_interaction"}
+        )
+        return SimpleNamespace(id=session_id)
 
-    async def _update_session_status(self, session: Any, status: str) -> None:
-        self._recorder.statuses.append({"target": "session", "id": session.id, "status": status})
+
+class _FakeToolService:
+    """调用记录替身（按类打桩的同步方法）：挂起时记意图（awaiting_interaction，带账本键），交回固定记录 ID。"""
+
+    def __init__(self, recorder: _Recorder) -> None:
+        self._recorder = recorder
+
+    def record_awaiting(self, call: Any, input_args: dict[str, Any]) -> int:
+        key = call.key
+        self._recorder.start_calls.append(
+            {
+                "session_id": call.session_id,
+                "tool_name": call.tool_name,
+                "input_args": _jsonable(input_args),
+                "message_id": call.message_id,
+                "agent_id": call.agent_id,
+                "run_id": str(key.run_id),
+                "caller_key": key.caller_key,
+                "tool_use_id": key.tool_use_id,
+                "replay": call.replay.value,
+            }
+        )
+        self._recorder.awaiting.append(_INTERACTION_RECORD_ID)
+        return _INTERACTION_RECORD_ID
 
 
 class _FakeInteractionService:
+    """交互服务替身（按类打桩的同步方法）：记下建立与续接的暂停点。"""
+
     def __init__(self, recorder: _Recorder) -> None:
         self._recorder = recorder
 
@@ -537,7 +561,7 @@ class _FakeInteractionService:
         )
         return SimpleNamespace(id=suspension_id), request
 
-    async def create_suspension_with_request(
+    def create_suspension_with_request(
         self,
         session_id: int,
         turn_id: UUID,
@@ -557,7 +581,7 @@ class _FakeInteractionService:
         )
         return self._created(_SUSPENSION_ID, request_create)
 
-    async def continue_suspension_with_request(
+    def continue_suspension_with_request(
         self,
         suspension_id: UUID,
         continuation: dict[str, Any],
@@ -575,14 +599,14 @@ class _FakeInteractionService:
 
 
 class _FakePlanService:
-    """依次返回给定的 Plan 正文；读完后一直返回最后一个。"""
+    """依次返回给定的 Plan 正文；读完后一直返回最后一个（按类打桩的同步方法）。"""
 
     def __init__(self, plans: tuple[str | None, ...]) -> None:
         self._plans = plans
         self._reads = 0
         self._last: Any = None
 
-    async def get_active(self, session_id: int) -> Any:
+    def get_active(self, session_id: int) -> Any:
         content = self._plans[min(self._reads, len(self._plans) - 1)]
         self._reads += 1
         self._last = None
@@ -590,7 +614,7 @@ class _FakePlanService:
             self._last = SimpleNamespace(id=_PLAN_ID, content=content, version=3)
         return self._last
 
-    async def get_active_required(self, session_id: int) -> Any:
+    def get_active_required(self, session_id: int, **_: Any) -> Any:
         return self._last
 
 
@@ -626,8 +650,17 @@ def _install_permissions(
 # ---------- 驱动：如何构造运行时与运行器、如何发起一批调用（重构时只改这一节） ----------
 
 
-def _main_runtime(case: MainCase, recorder: _Recorder) -> AgentRuntime:
-    """真实 __init__ 的主运行时；会话、交互、Plan、事件总线与工具网关换成记录替身。"""
+def _bind(monkeypatch: pytest.MonkeyPatch, cls: type, fake: Any, *names: str) -> None:
+    """把替身的方法按类挂到数据层的类上（与谁来构造无关），self 换成替身自己。"""
+    for name in names:
+        method = getattr(fake, name)
+        monkeypatch.setattr(cls, name, lambda _self, *a, _m=method, **k: _m(*a, **k))
+
+
+def _main_execution(
+    case: MainCase, recorder: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> LeadExecution:
+    """真实的 lead 执行体；工作单元执行真实的事务脚本，会话、调用记录、交互、Plan 与工具网关换成记录替身。"""
     runtime = make_agent_runtime(
         RunSyncSession(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID, llm=object()
     )
@@ -642,19 +675,30 @@ def _main_runtime(case: MainCase, recorder: _Recorder) -> AgentRuntime:
     if case.registry is not None:
         overrides["tools"] = builtin_tool_set().only(*case.registry)
     runtime.configuration = replace(runtime.configuration, **overrides)
-    runtime.plan_records = _FakePlanService(case.plans)
-    session_service = _FakeSessionService(recorder)
-    # 会话状态改经 SessionService.set_status 写入，替身的记录方法挂在 repo 上，这里转接过去。
-    session_service.set_status = session_service.repo.update_status  # type: ignore[attr-defined]
-    runtime.sessions = session_service
-    runtime.interaction_records = _FakeInteractionService(recorder)
-    runtime.bus = _FakeBus(recorder)
-
-    async def _mark_awaiting(record: Any) -> None:
-        recorder.awaiting.append(record.id)
-
-    runtime.tool_calls = SimpleNamespace(mark_call_awaiting=_mark_awaiting)
-    return runtime
+    _bind(
+        monkeypatch,
+        PlanService,
+        _FakePlanService(case.plans),
+        "get_active",
+        "get_active_required",
+    )
+    _bind(monkeypatch, SessionService, _FakeSessionService(recorder), "add_message", "suspend_turn")
+    _bind(monkeypatch, ToolService, _FakeToolService(recorder), "record_awaiting")
+    _bind(
+        monkeypatch,
+        InteractionService,
+        _FakeInteractionService(recorder),
+        "create_suspension_with_request",
+        "continue_suspension_with_request",
+    )
+    bus = _FakeBus(recorder)
+    return make_lead_execution(
+        runtime,
+        uow=ScriptUnitOfWork(object(), bus=bus),
+        bus=bus,
+        session_id=_SESSION_ID,
+        turn_id=_TURN_ID,
+    )
 
 
 async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -662,27 +706,23 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     _install_permissions(monkeypatch, recorder, case.permissions)
     if case.max_tool_iterations is not None:
         monkeypatch.setattr(app_settings, "max_tool_iterations", case.max_tool_iterations)
-    runtime = _main_runtime(case, recorder)
+    execution = _main_execution(case, recorder, monkeypatch)
     budget = None
     if case.budget is not None:
         budget = ToolCallBudget(**json.loads(json.dumps(case.budget)))
     existing_suspension = None
     if case.existing_suspension:
-        existing_suspension = SimpleNamespace(id=_EXISTING_SUSPENSION_ID)
+        existing_suspension = _EXISTING_SUSPENSION_ID
     tool_calls = list(case.calls)
     done_ids = list(case.done_ids)
     with _capture_logs() as logs:
-        result = await runtime._interactions().run_tool_calls(
-            _SESSION_ID,
-            SimpleNamespace(id=_SESSION_ID),
-            SimpleNamespace(id=_TURN_ID, session_id=_SESSION_ID),
-            ORCHESTRATOR_ACTOR,
+        result = await execution.run_tool_calls(
             _ASSISTANT_MESSAGE_ID,
             tool_calls,
             done_ids,
             "附加上下文",
-            existing_suspension=existing_suspension,
-            budget=budget,
+            budget if budget is not None else default_tool_budget(),
+            existing_suspension_id=existing_suspension,
         )
     suspended = None
     if result is not None:
@@ -693,6 +733,8 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
 async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     recorder = _Recorder()
     _install_permissions(monkeypatch, recorder, case.permissions)
+    # 权限判定经工作单元的读脚本：读脚本在同步会话替身上执行（PermissionService.evaluate 已打桩）。
+    install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(object()))
     spec, profile, actor, denied_calls = _runner_identity(case.runner)
     runner = make_subagent_runner(RunSyncSession(), bus=_FakeBus(recorder), llm=object())
     gateway = _FakeGateway(recorder, profile, case.allowed_skill_names)

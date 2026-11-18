@@ -5,7 +5,7 @@
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -256,6 +256,10 @@ class SessionModelOptions(Protocol):
     def thinking_effort(self) -> str: ...
 
 
+# 按工作区、用户与场景解析模型（不绑定调用方的数据库会话，实现自己开短会话读工作区模型配置）。
+type ModelLookup = Callable[[int, int, str], Awaitable[ResolvedModel]]
+
+
 class ModelResolver(Protocol):
     """按场景与会话解析模型：先查工作区模型配置，查不到再用 .env 的全局 provider。"""
 
@@ -395,8 +399,9 @@ class LeadWaker(Protocol):
 class LeadInbox(Protocol):
     """lead 的收件箱：按数据库会话构造，取出未读的团队消息并渲染成注入上下文的文本。
 
-    已读标记随该数据库会话的事务提交：lead 回合被取消或失败回滚时，消息重回未读，
-    下一个回合或自动回合会再收到（至少一次）。实现由组装根提供（runtime/team.py 的 TeamLeadInbox）。
+    只剩队友消息触发的自动回合用它排空收件、作为起始用户消息（已读标记随准入事务提交）；回合执行中的收件
+    是轮次边界脚本（docs/short-transaction-design.md §8.2）。第 7 步入队握手上线后删除。
+    实现由组装根提供（runtime/team.py 的 TeamLeadInbox）。
     """
 
     async def drain(self, session_id: int) -> list[str]:

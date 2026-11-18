@@ -7,7 +7,7 @@
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -20,7 +20,12 @@ from harness.domain.roles.assistant import Assistant
 from runtime import turn_config as turn_config_module
 from runtime.agent import AgentRuntime
 from runtime.turn_config import TEAM_SESSION_HIDDEN_TOOLS, TurnConfiguration
-from tests.fixtures.harness_factory import make_agent_runtime, platform_tools
+from tests.fixtures.harness_factory import (
+    loop_unit_of_work,
+    make_agent_runtime,
+    platform_tools,
+    run_lead_loop,
+)
 from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
@@ -170,45 +175,36 @@ def test_render_team_roster_lists_name_and_role_one_per_line() -> None:
 
 
 def _loop_runtime(llm: _FakeLLM, *, team_roster: str | None, mode_slug: str) -> AgentRuntime:
-    """真实 __init__ 的运行时，换掉 _run_llm_loop 用到的数据库、会话、记忆与 Plan 依赖。"""
-    db: Any = RunSyncSession()
-    db.commit = AsyncMock()
-    runtime = make_agent_runtime(db, workspace_id=2, llm=llm)
+    """真实 __init__ 的运行时；回合配置带上名单与模式，压缩换成替身。"""
+    runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=llm)
     runtime.configuration = TurnConfiguration.for_lead(
-        db,
+        None,
         tools=platform_tools(),
         subagents=None,
-        unit_of_work=None,
         mode_slug=mode_slug,
         team_roster=team_roster,
         model=runtime.configuration.model,
         database_model=True,
     )
-    runtime.bus = SimpleNamespace(emit=AsyncMock())
-    runtime.sessions = SimpleNamespace(
-        load_context_for_turn=AsyncMock(return_value=([], [], 1)),
-        add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
-    )
-    runtime.memory = SimpleNamespace(recall=AsyncMock(return_value=None))
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock(return_value=[]))
-    runtime._apply_stop_hooks = AsyncMock(return_value=None)
     return runtime
 
 
 async def _one_round(runtime: AgentRuntime) -> None:
-    await runtime._run_llm_loop(
-        1,
-        SimpleNamespace(system_prompt="会话指令"),
+    await run_lead_loop(
+        runtime,
+        SimpleNamespace(id=1, system_prompt="会话指令"),
         SimpleNamespace(id=uuid4(), session_id=1, user_id=1, workspace_id=2),
-        None,
+        uow=loop_unit_of_work(),
+        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        memory=SimpleNamespace(recall=AsyncMock(return_value=None)),
+        stop_hooks=AsyncMock(return_value=None),
     )
 
 
 async def test_lead_round_sends_roster_and_hides_team_spawn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", Mock(return_value=""))
     llm = _FakeLLM()
 
     await _one_round(_loop_runtime(llm, team_roster=_ROSTER, mode_slug="standard"))

@@ -3,16 +3,17 @@
 工具的执行编排（能力检查、Hook、调用工具）在 tools/actions.py，经本模块的 ToolService 落库。
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from harness.app.tool_set import ToolSet, platform_tools
-from harness.app.uow_port import Outcome
-from harness.domain.tool import ToolContext, ToolOutput, ToolProfile, TransactionalTool
+from harness.domain.tool import ReplayPolicy, ToolCallKey, ToolOutput, ToolProfile
 from tools.models import ToolCallRecord, ToolRecord
 from tools.repository import ToolCatalogRepository, ToolRepository
 
@@ -222,42 +223,219 @@ class ToolCatalogService:
         return tuple(normalized)
 
 
+@dataclass(frozen=True)
+class LedgerCall:
+    """一次工具调用在账本里的身份（docs/short-transaction-design.md §7.1）。
+
+    key 是幂等键（根运行、发起方、tool_use id），None 表示调用方没有根运行、记录不带账本键（只在测试里出现）；
+    replay 是记意图时的重放策略快照；source、agent_id、message_id 是归属（工具来源、发起的 Agent、
+    发起它的 assistant 消息，队友与子代理没有会话消息为 None）。
+    """
+
+    session_id: int
+    tool_name: str
+    key: ToolCallKey | None
+    replay: ReplayPolicy
+    source: str | None = None
+    agent_id: int | None = None
+    message_id: int | None = None
+
+
+@dataclass(frozen=True)
+class LedgerTicket:
+    """意图已记：调用记录 ID 与本次执行次数，结果写据此 CAS（§7.3）。"""
+
+    record_id: int
+    attempt: int
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    """账本里已有的一条记录：续跑、恢复时按它决定执行、补结果还是转需要人工处理。"""
+
+    record_id: int
+    tool_use_id: str
+    status: str
+    attempt: int
+    replay: str | None
+    output: str | None
+    is_error: bool
+
+    def to_output(self) -> ToolOutput:
+        """记录里的结果（迟到结果补配对用）。"""
+        return ToolOutput(text=self.output or "", is_error=self.is_error)
+
+
 class ToolService:
-    """工具调用记录的状态流转，执行编排见 tools/actions.py 的 ToolExecutor。"""
+    """工具调用记录与工具效果账本的状态流转，执行编排见 tools/actions.py 的 ToolExecutor。
+
+    账本写一律带键（§7.4）：新调用的意图 INSERT 撞键说明同一 tool_use 已有记录，不再执行；
+    已有记录的续执行（审批后、safe 重放）与结果写按状态与执行次数 CAS。
+    """
 
     def __init__(self, db: Session):
         self.db = db
         self.tool_repo = ToolRepository(db)
         self.catalog_repo = ToolCatalogRepository(db)
 
-    def start_call(
+    def _ledger_values(
         self,
-        session_id: int,
-        tool_name: str,
+        call: LedgerCall,
         input_args: dict[str, Any],
         *,
-        source: str | None = None,
-        message_id: int | None = None,
-        agent_id: int | None = None,
-    ) -> ToolCallRecord:
-        """创建工具调用记录，并尽可能关联数据库工具目录。
+        status: str,
+        attempt: int,
+    ) -> dict[str, Any]:
+        """作用域工具（如 MCP）不在工具目录里，tool_id 为 NULL。"""
+        tool_record = self.catalog_repo.get_by_runtime_name(call.tool_name)
+        return {
+            "session_id": call.session_id,
+            "message_id": call.message_id,
+            "tool_id": tool_record.id if tool_record else None,
+            "agent_id": call.agent_id,
+            "tool_name": call.tool_name,
+            "source": call.source,
+            "input_args": input_args,
+            "status": status,
+            "run_id": call.key.run_id if call.key else None,
+            "caller_key": call.key.caller_key if call.key else None,
+            "tool_use_id": call.key.tool_use_id if call.key else None,
+            "replay": call.replay.value,
+            "attempt": attempt,
+        }
 
-        作用域工具（如 MCP）不在工具目录里，tool_id 为 NULL；source 是调用方按本回合策略全集查出的
-        工具来源，建出记录后再写，不经仓储 start 的参数，内置工具的落库动作因此与原来逐个相同。
+    def _insert(
+        self,
+        call: LedgerCall,
+        input_args: dict[str, Any],
+        *,
+        status: str,
+        attempt: int,
+        extra: dict[str, Any] | None = None,
+    ) -> int:
+        values = self._ledger_values(call, input_args, status=status, attempt=attempt)
+        if extra:
+            values.update(extra)
+        record_id = self.tool_repo.insert_ledger(values)
+        if record_id is None:
+            tool_use_id = call.key.tool_use_id if call.key else None
+            raise AgentException.message(
+                "同一工具调用已有记录，不再执行",
+                {"tool_name": call.tool_name, "tool_use_id": tool_use_id},
+            )
+        return record_id
+
+    def record_intent(self, call: LedgerCall, input_args: dict[str, Any]) -> LedgerTicket:
+        """新调用记意图（running，第 1 次执行）；同一 tool_use 已有记录时抛中文异常，不执行。"""
+        return LedgerTicket(self._insert(call, input_args, status="running", attempt=1), 1)
+
+    def resume_intent(self, entry: LedgerEntry, input_args: dict[str, Any]) -> LedgerTicket:
+        """已有记录再执行一次：审批后执行（awaiting_interaction）或 safe 重放（running），执行次数加一。
+
+        CAS 落空说明已被执行或已决定（另一个执行者先到、交互已取消），抛中文异常，不执行。
         """
-        tool_record = self.catalog_repo.get_by_runtime_name(tool_name)
-        record = self.tool_repo.start(
-            session_id,
-            tool_name,
-            input_args,
-            message_id=message_id,
-            tool_id=tool_record.id if tool_record else None,
-            agent_id=agent_id,
+        attempt = self.tool_repo.claim_ledger(
+            entry.record_id,
+            from_status=entry.status,
+            attempt=entry.attempt,
+            input_args=input_args,
         )
-        if source is not None:
-            record.source = source
-            self.db.flush()
-        return record
+        if attempt is None:
+            raise AgentException.message(
+                "工具调用已被执行或已决定，不再执行",
+                {"tool_call_id": entry.record_id, "status": entry.status},
+            )
+        return LedgerTicket(entry.record_id, attempt)
+
+    def finish_intent(self, ticket: LedgerTicket, output: ToolOutput) -> None:
+        """按结果收尾：is_error 的结果（如 MCP 的 isError、调用超时）记失败，文本原样写入。"""
+        if not self.late_result(ticket, output):
+            raise AgentException.message(
+                "工具调用记录已不在执行中，结果没有写入", {"tool_call_id": ticket.record_id}
+            )
+
+    def fail_intent(self, ticket: LedgerTicket, message: str) -> None:
+        self.finish_intent(ticket, ToolOutput.error(message))
+
+    def late_result(self, ticket: LedgerTicket, output: ToolOutput) -> bool:
+        """只按账本 CAS 记结果，不写结果消息；执行期间失租时记迟到结果用（§7.3），返回是否命中。"""
+        if output.is_error:
+            return self.tool_repo.settle_ledger(
+                ticket.record_id,
+                ticket.attempt,
+                status="failed",
+                output_data=None,
+                error_message=output.text,
+            )
+        return self.tool_repo.settle_ledger(
+            ticket.record_id,
+            ticket.attempt,
+            status="succeeded",
+            output_data=output.text,
+            error_message=None,
+        )
+
+    def record_rejected(self, call: LedgerCall, input_args: dict[str, Any], message: str) -> int:
+        """没有执行就失败的调用（能力拒绝、PreToolUse 拦截、事务型写入回滚）：一条失败记录。"""
+        return self._insert(
+            call,
+            input_args,
+            status="failed",
+            attempt=0,
+            extra={"error_message": message, "finished_at": datetime.now(UTC)},
+        )
+
+    def record_settled(
+        self, call: LedgerCall, input_args: dict[str, Any], output: ToolOutput
+    ) -> int:
+        """不执行就有结果的调用（事务型工具入参不合法、续跑时对账确认已生效）：一条已完成的记录。"""
+        status = "failed" if output.is_error else "succeeded"
+        extra: dict[str, Any] = {"finished_at": datetime.now(UTC)}
+        if output.is_error:
+            extra["error_message"] = output.text
+        else:
+            extra["output_data"] = output.text
+        return self._insert(call, input_args, status=status, attempt=0, extra=extra)
+
+    def record_awaiting(self, call: LedgerCall, input_args: dict[str, Any]) -> int:
+        """挂起等人：需审批的调用记为 awaiting_interaction（唯一键已占，§11.1），返回记录 ID。"""
+        return self._insert(call, input_args, status="awaiting_interaction", attempt=0)
+
+    def ledger_entries(
+        self,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_ids: Sequence[str],
+    ) -> dict[str, LedgerEntry]:
+        """按 tool_use id 取本发起方在本运行里已有的记录。"""
+        if not tool_use_ids:
+            return {}
+        entries: dict[str, LedgerEntry] = {}
+        for record in self.tool_repo.list_ledger(run_id, caller_key, tool_use_ids):
+            assert record.tool_use_id is not None
+            output = record.error_message if record.status == "failed" else record.output_data
+            entries[record.tool_use_id] = LedgerEntry(
+                record_id=record.id,
+                tool_use_id=record.tool_use_id,
+                status=record.status,
+                attempt=record.attempt,
+                replay=record.replay,
+                output=output if isinstance(output, str) else None,
+                is_error=record.status == "failed",
+            )
+        return entries
+
+    def close_run(self, run_id: UUID, message: str) -> None:
+        """运行走到终态：它名下（含子代理）仍在执行中的记录改 unknown（结果未知、未自动重试），
+        等待审批的改 rejected；终态脚本先补齐历史里的配对结果再调它（§6.3、I8）。"""
+        self.tool_repo.close_ledger(
+            run_id, from_status="running", status="unknown", message=message
+        )
+        self.tool_repo.close_ledger(
+            run_id, from_status="awaiting_interaction", status="rejected", message=message
+        )
+
+    # ---- 人工交互恢复的前半段与交互取消（第 8 步之前仍在请求或恢复事务里） ----
 
     def get_interaction_call_required(
         self,
@@ -274,79 +452,10 @@ class ToolService:
         """按 ID 读取工具调用记录，不存在时返回 None，不校验会话归属。"""
         return self.tool_repo.get(tool_call_id)
 
-    def open_call(
-        self,
-        record: ToolCallRecord | None,
-        session_id: int,
-        tool_name: str,
-        input_args: dict[str, Any],
-        *,
-        source: str | None,
-        message_id: int | None,
-        agent_id: int | None,
-    ) -> ToolCallRecord:
-        """新建 running 调用记录；已有记录（如审批后恢复）则回到 running 并覆盖入参。"""
-        if record is None:
-            return self.start_call(
-                session_id,
-                tool_name,
-                input_args,
-                source=source,
-                message_id=message_id,
-                agent_id=agent_id,
-            )
-        record.input_args = input_args
-        record.status = "running"
-        self.db.flush()
-        return record
-
     def complete_call(self, record: ToolCallRecord, output: Any) -> ToolCallRecord:
         """把调用记录标记为成功并写入输出，用于不经真实执行的合成结果。"""
         return self.tool_repo.succeed(record, output)
 
-    def fail_call(self, record: ToolCallRecord, message: str) -> None:
-        """把调用记录标记为失败并写入原因：能力拒绝、Hook 拦截与执行异常都走这里。"""
-        self.tool_repo.fail(record, message)
-        self.db.flush()
-
-    def finish_call(self, record: ToolCallRecord, output: ToolOutput) -> None:
-        """按工具结果收尾：is_error 的结果（如 MCP 的 isError、调用超时）记为失败，文本原样写入。"""
-        if output.is_error:
-            self.tool_repo.fail(record, output.text)
-        else:
-            self.tool_repo.succeed(record, output.text)
-        self.db.flush()
-
-    def finish_call_by_id(self, call_id: int, output: ToolOutput) -> None:
-        """按记录 ID 收尾（调用方跨工作单元只持有 ID）；记录不存在时抛中文异常。"""
-        record = self.tool_repo.get(call_id)
-        if record is None:
-            raise AgentException.message("工具调用记录不存在", {"tool_call_id": call_id})
-        self.finish_call(record, output)
-
-    def fail_call_by_id(self, call_id: int, message: str) -> None:
-        record = self.tool_repo.get(call_id)
-        if record is None:
-            raise AgentException.message("工具调用记录不存在", {"tool_call_id": call_id})
-        self.fail_call(record, message)
-
-    def mark_call_awaiting(self, record: ToolCallRecord) -> ToolCallRecord:
-        """把调用记录置为等待人工交互。"""
-        return self.tool_repo.mark_awaiting_interaction(record)
-
     def reject_awaiting_call(self, record: ToolCallRecord, message: str) -> ToolCallRecord:
         """把等待人工交互的调用记录标记为拒绝并写入原因。"""
         return self.tool_repo.reject_awaiting(record, message)
-
-
-# ---------- 写脚本：事务型工具在调用方给的工作单元里执行（docs/short-transaction-design.md §7.3） ----------
-
-
-def apply_tool(
-    db: Session,
-    tool: TransactionalTool,
-    args: BaseModel,
-    ctx: ToolContext,
-) -> Outcome[ToolOutput]:
-    """执行事务型工具的业务写入，工具交回的事件与唤醒提示随 Outcome 在提交之后发出。"""
-    return tool.apply(db, args, ctx)

@@ -1,8 +1,8 @@
 """作用域工具（M0b）：绑定选择、回合解析、回合配置、主回合与子代理的传递，全部用内存假来源。
 
 假来源经 ``replace(default_harness(), scoped_tools=(假来源,))`` 注入组装根，不碰网络和数据库：
-会话用内存存储，工具调用记录、交互暂停点、权限规则查询换成内存替身，审核规则链、网关、
-ToolService 与回合配置走真实代码。
+会话用内存存储，lead 执行体与子代理的事务脚本由内存工作单元（tests/fixtures/in_memory_uow.py）解释，
+工具调用记录（账本）、交互暂停点、权限规则查询换成内存替身，审核规则链、网关与回合配置走真实代码。
 """
 
 import asyncio
@@ -36,18 +36,21 @@ from harness.domain.tool import (
 )
 from hooks import HookRegistry
 from permission.repository import PermissionRepository
-from runtime import agent as agent_module
-from runtime import lead_loop as lead_loop_module
+from runtime import lead as lead_module
 from runtime import turn_config as turn_config_module
 from runtime.subagent import SubAgentRunner
 from runtime.turn_config import configure_turn
+from skill.service import SkillService
 from tests.fixtures.harness_factory import (
     EmptyLeadInbox,
     NullLeadWaker,
+    bind_test_execution,
+    install_unit_of_work,
     make_agent_runtime,
     make_subagent_runner,
 )
 from tests.fixtures.in_memory_session_store import InMemorySessionStore
+from tests.fixtures.in_memory_uow import InMemoryUnitOfWork
 from tests.fixtures.run_sync_session import RunSyncSession
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
 from tools import actions as tool_actions_module
@@ -83,13 +86,13 @@ class _ScriptedLLM:
 class _NoMemory:
     """记忆替身：不召回、不写入。"""
 
-    async def recall(self, turn: Any) -> None:
+    async def recall(self, turn: Any, fence: Any) -> None:
         return None
 
     async def inherited(self, turn: Any) -> None:
         return None
 
-    async def on_turn_completed(self, turn: Any) -> None:
+    def on_turn_completed(self, db: Any, turn: Any) -> None:
         return None
 
     async def after_commit(self, ticket: Any) -> None:
@@ -124,6 +127,9 @@ class _Db(RunSyncSession):
 
 
 class _RecordingBus:
+    # 内存执行没有事件流，落库水位为空。
+    folded_offset = None
+
     def __init__(self) -> None:
         self.events: list[Any] = []
 
@@ -180,6 +186,25 @@ class _Interactions:
 
     async def lock_suspension_required(self, suspension_id: UUID, *, session_id: int | None = None):
         return self.suspension
+
+    async def continue_suspension_with_request(
+        self, suspension_id: UUID, continuation: Any, create: Any
+    ) -> tuple[Any, Any]:
+        self.suspension.status = "pending"
+        self.suspension.continuation_payload = continuation
+        self.request = SimpleNamespace(
+            id=uuid4(),
+            suspension_id=self.suspension.id,
+            session_id=self.suspension.session_id,
+            kind=create.kind,
+            request_payload=create.request_payload,
+            tool_call_id=create.tool_call_id,
+            tool_use_id=create.tool_use_id,
+            schema_version=create.schema_version,
+            status="pending",
+            response_payload=None,
+        )
+        return self.suspension, self.request
 
     async def mark_suspension_resolved(self, suspension_id: UUID) -> Any:
         self.suspension.status = "resolved"
@@ -258,12 +283,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
         return SimpleNamespace(behavior=behavior)
 
     monkeypatch.setattr(turn_config_module, "AgentDefinitionService", _FakeAgentDefinitionService)
-    monkeypatch.setattr(agent_module, "get_hook_registry", HookRegistry)
+    monkeypatch.setattr(lead_module, "get_hook_registry", HookRegistry)
     monkeypatch.setattr(tool_actions_module, "get_hook_registry", HookRegistry)
-    monkeypatch.setattr(
-        agent_module, "TaskSnapshots", lambda db, bus: SimpleNamespace(emit_snapshot=_async(None))
-    )
-    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", lambda *args: "")
+    monkeypatch.setattr(SkillService, "get_catalog", lambda *args: "")
+    # lead 执行体与子代理的事务脚本经内存工作单元，落到本测试的现场上。
+    install_unit_of_work(monkeypatch, lambda bus: _uow(world, bus))
     monkeypatch.setattr(ToolRepository, "start", _tool_start)
     monkeypatch.setattr(ToolRepository, "get", _tool_get)
     monkeypatch.setattr(ToolRepository, "succeed", _set_status("succeeded", "output_data"))
@@ -274,6 +298,16 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     monkeypatch.setattr(PermissionRepository, "find_match", _find_match)
     # 子代理运行记录换成同步替身：运行器经 run_sync 在同步 TeamService 里构造仓储。
     monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: _RunRepo())
+
+
+# lead 回合的租约持有者：内存准入时写在轮次上，执行体按它隔离。
+_OWNER = "owner-test"
+
+
+def _uow(world: _World, bus: Any) -> InMemoryUnitOfWork:
+    return InMemoryUnitOfWork(
+        world.store, records=world.tool_calls, interactions=world.interactions, bus=bus
+    )
 
 
 def _async(value: Any):
@@ -307,7 +341,8 @@ def _main_runtime(
     )
     runtime.interaction_records = world.interactions  # type: ignore[assignment]
     runtime.plan_records = SimpleNamespace(get_active=_async(None))  # type: ignore[assignment]
-    runtime.bus = bus or _RecordingBus()  # type: ignore[assignment]
+    bus = bus or _RecordingBus()
+    bind_test_execution(runtime, _uow(world, bus), bus, _OWNER)
     return runtime
 
 
@@ -321,6 +356,8 @@ async def _start_turn(world: _World, content: str, *, mode_slug: str = "standard
     session.mode_slug = mode_slug
     session = await world.store.prepare_for_message(_SESSION_ID, content, _USER_ID, _WORKSPACE_ID)
     turn, _ = await world.store.start_turn(session, _USER_ID, _WORKSPACE_ID, content)
+    # 准入时认领的租约：执行体与恢复前半段按它隔离。
+    turn.lease_owner = _OWNER
     return turn
 
 
@@ -490,7 +527,7 @@ async def _configure(session: Any, resolved: ResolvedScope | None, monkeypatch: 
         models=SimpleNamespace(),  # type: ignore[arg-type]
         tools=_PLATFORM,
         subagents=None,
-        unit_of_work=None,
+        binding=None,
         injected=_ScriptedLLM(),  # type: ignore[arg-type]
         resolved=resolved,
     )
@@ -643,7 +680,7 @@ async def test_approval_required_scoped_tool_suspends_and_resumes_after_approval
     assert request.request_payload["reason"] == "危险工具默认需审批"
     assert guarded.calls == []
     assert world.store.turns[turn.id].status == "awaiting_interaction"
-    assert world.tool_calls[1].status == "awaiting"
+    assert world.tool_calls[1].status == "awaiting_interaction"
 
     # 请求路径保存审批响应：只用平台工具配置回合，不解析作用域工具。
     approver = _main_runtime(world, llm, source)

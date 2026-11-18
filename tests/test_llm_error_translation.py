@@ -45,7 +45,7 @@ from memory.recall.service import MemoryRecallService
 from memory.repository import MemoryCatalogEntry
 from model_service import actions as model_actions
 from tests.fixtures.model_calls import stream_messages, structured, thinking_off, thinking_on
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -601,6 +601,10 @@ async def test_model_ping_output_unchanged_for_every_sdk_error(
     assert (record.exception_type, record.upstream_status) == (expected_type, expected_status)
 
 
+async def _unused_lookup(*args: Any) -> Any:
+    raise AssertionError("注入了模型替身，不应解析选择器端点")
+
+
 @pytest.mark.parametrize(("provider", "make_exc"), _EVERY_SDK_ERROR)
 async def test_recall_degraded_reason_unchanged_for_every_sdk_error(
     monkeypatch, provider, make_exc
@@ -612,9 +616,9 @@ async def test_recall_degraded_reason_unchanged_for_every_sdk_error(
         id=1, version=1, memory_key="k", memory_type="user", name="n", description="d"
     )
 
-    selection = await MemoryRecallRunner(RunSyncSession(), client)._select_memory_ids(
-        1, 1, (entry,), ("你好",)
-    )
+    selection = await MemoryRecallRunner(
+        ScriptUnitOfWork(object()), _unused_lookup, client
+    )._select_memory_ids(1, 1, (entry,), ("你好",))
 
     assert selection.degraded_reason == _legacy_degraded_reason(sdk_exc)
 

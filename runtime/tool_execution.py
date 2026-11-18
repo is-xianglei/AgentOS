@@ -1,7 +1,9 @@
 """主 Agent 的工具执行：逐个审核工具调用，按审核结论拒绝、停下等待人工交互，或经网关执行并写回结果。
 
-主循环与人工交互恢复后的续跑共用这一份实现。审核要求人工交互时只停在该调用并返回
-ToolApprovalRequired，冻结续跑状态与挂起由人工交互流程负责，这里不碰交互的持久化。
+主循环与人工交互恢复后的续跑共用这一份实现，执行体不持有数据库会话（docs/short-transaction-design.md §7.3）：
+每个工具调用的账本与结果行经 RunCalls 在本执行的工作单元里落库——I/O 型「意图 → 事务外执行 → 结果」、
+事务型一次写；没经网关的（被拒、路由已变）只写结果行；每个工具前的 Plan 状态经读脚本读取。
+审核要求人工交互时只停在该调用并返回 ToolApprovalRequired，挂起由执行体经挂起脚本负责。
 恢复续跑时，挂起时冻结了路由快照的调用（MCP 工具）先核对快照，工具已变的不再审核和执行。
 """
 
@@ -15,14 +17,14 @@ from core.config import settings
 from core.event_bus import StreamBus
 from core.events import Actor, StreamEvent, ToolInfo
 from harness.app.ports import ToolCallReviewer
-from harness.app.session_port import MessageWriter, StoredTurn
+from harness.app.uow_port import UnitOfWork
 from harness.domain.budget import ToolCallBudget
-from harness.domain.messages import ToolCall, ToolResult
+from harness.domain.messages import ToolCall
 from harness.domain.review import SOURCE_PERMISSION, ReviewRequest
-from plan.actions import PlanRecords
+from runtime.calls import RunCalls
+from runtime.scripts.turn import read_active_plan
 from runtime.turn_config import TurnConfiguration
-from tools.actions import ToolCallRecords
-from tools.models import ToolCallRecord
+from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
@@ -59,33 +61,39 @@ class ToolApprovalRequired:
 
 
 class LeadToolExecutor:
-    """主 Agent 一次运行的工具执行者，身份、工具边界与网关都取自回合配置。"""
+    """主 Agent 一次运行的工具执行者，身份、工具边界与网关都取自回合配置，落库经本执行的 RunCalls。"""
 
     def __init__(
         self,
         *,
         configuration: TurnConfiguration,
         reviewer: ToolCallReviewer,
-        plan_records: PlanRecords,
-        messages: MessageWriter,
-        tool_calls: ToolCallRecords,
+        calls: RunCalls,
+        uow: UnitOfWork,
         bus: StreamBus,
+        session_id: int,
+        turn_id: UUID,
         user_id: int | None,
         workspace_id: int | None,
     ) -> None:
         self._configuration = configuration
         self._reviewer = reviewer
-        self._plan_records = plan_records
-        self._messages = messages
-        self._tool_calls = tool_calls
+        self._calls = calls
+        self._uow = uow
         self._bus = bus
+        self._session_id = session_id
+        self._turn_id = turn_id
         self._user_id = user_id
         self._workspace_id = workspace_id
 
+    async def active_plan(self) -> str | None:
+        """进行中的计划正文（读已提交的数据）；极速模式没有 Plan Mode。"""
+        if self._configuration.turbo:
+            return None
+        return await self._uow.read(read_active_plan, self._session_id)
+
     async def execute(
         self,
-        session_id: int,
-        turn: StoredTurn,
         actor: Actor,
         assistant_message_id: int,
         tool_calls: list[ToolCall],
@@ -103,6 +111,7 @@ class LeadToolExecutor:
         if budget is None:
             budget = default_tool_budget()
         configuration = self._configuration
+        session_id = self._session_id
         for idx, tool_call in enumerate(tool_calls):
             # 恢复人工交互时，挂起前已完成的工具不再重复执行。
             if tool_call.id in done_ids:
@@ -112,30 +121,17 @@ class LeadToolExecutor:
                     "MCP 工具在挂起期间已变更，该调用未执行",
                     extra={
                         "session_id": session_id,
-                        "turn_id": str(turn.id),
+                        "turn_id": str(self._turn_id),
                         "tool_name": tool_call.tool_name,
                     },
                 )
-                await self.record_response(
-                    session_id,
-                    turn.id,
-                    actor,
-                    tool_call,
-                    ROUTE_CHANGED_MESSAGE,
-                    is_error=True,
-                )
+                await self.record_response(actor, tool_call, ROUTE_CHANGED_MESSAGE, is_error=True)
                 done_ids.append(tool_call.id)
                 continue
 
             # 每个工具前重新读取 Plan 状态：同一批工具中前面的 Enter/ExitPlanMode
             # 经人工确认恢复后可能已改变它。
-            if configuration.turbo:
-                active_plan = None
-            else:
-                active_plan = await self._plan_records.get_active(session_id)
-            plan_content = None
-            if active_plan is not None:
-                plan_content = active_plan.content
+            plan_content = await self.active_plan()
             decision = await self._reviewer.review(
                 tool_call,
                 ReviewRequest(
@@ -161,19 +157,12 @@ class LeadToolExecutor:
                         "工具权限策略拒绝执行该工具调用",
                         extra={
                             "session_id": session_id,
-                            "turn_id": str(turn.id),
+                            "turn_id": str(self._turn_id),
                             "tool_name": tool_call.tool_name,
                             "decision": "deny",
                         },
                     )
-                await self.record_response(
-                    session_id,
-                    turn.id,
-                    actor,
-                    tool_call,
-                    decision.message,
-                    is_error=True,
-                )
+                await self.record_response(actor, tool_call, decision.message, is_error=True)
                 done_ids.append(tool_call.id)
                 continue
 
@@ -184,7 +173,7 @@ class LeadToolExecutor:
                         "工具权限策略要求人工审批，挂起等待用户确认",
                         extra={
                             "session_id": session_id,
-                            "turn_id": str(turn.id),
+                            "turn_id": str(self._turn_id),
                             "tool_name": tool_call.tool_name,
                             "decision": "ask",
                         },
@@ -194,10 +183,8 @@ class LeadToolExecutor:
 
             # 本轮实际生效的工具名单按刚读到的 Plan 状态计算;委派自建 Agent 时,
             # 被委派方的工具不能超出它,否则 Plan Mode 下可借子 Agent 绕过只读限制。
-            round_tool_names = configuration.tools_for_mode(active_plan is not None).names
+            round_tool_names = configuration.tools_for_mode(plan_content is not None).names
             await self.execute_one(
-                session_id,
-                turn.id,
                 actor,
                 assistant_message_id,
                 tool_call,
@@ -208,84 +195,65 @@ class LeadToolExecutor:
 
     async def execute_one(
         self,
-        session_id: int,
-        turn_id: UUID,
         actor: Actor,
         assistant_message_id: int,
         tool_call: ToolCall,
-        record: ToolCallRecord | None = None,
+        *,
+        existing: LedgerEntry | None = None,
         round_tool_names: frozenset[str] | None = None,
     ) -> str:
-        """执行单个工具:经网关执行、emit tool_result、落 tool 消息。
+        """执行单个工具：经网关执行（账本与结果行随记录落库），提交之后 emit tool_result。
 
-        record 非空时复用该 tool_calls 记录(审批通过后复用之前的 awaiting 记录),
-        避免同一调用留下两条记录。round_tool_names 是本轮实际生效的工具名单,
-        透传给工具上下文,供 Agent 工具委派自建 Agent 时裁剪工具。
+        existing 非空时沿用账本里那条记录再执行一次（审批通过后的 awaiting 记录、续跑时 safe 重放的
+        running 记录），不新记意图。round_tool_names 是本轮实际生效的工具名单，透传给工具上下文，
+        供 Agent 工具委派自建 Agent 时裁剪工具。
         """
         configuration = self._configuration
         result = await configuration.gateway.run(
-            session_id,
+            self._session_id,
             tool_call.tool_name,
             tool_call.arguments,
+            tool_use_id=tool_call.id,
             message_id=assistant_message_id,
+            existing=existing,
             bus=self._bus,
-            record=record,
             actor=actor,
-            turn_id=turn_id,
+            turn_id=self._turn_id,
             user_id=self._user_id,
             workspace_id=self._workspace_id,
             agent_id=configuration.agent_id,
             allowed_skill_names=configuration.allowed_skill_names,
             round_tool_names=round_tool_names,
         )
-        await self._bus.emit(
-            StreamEvent.tool_result(
-                actor,
-                session_id,
-                ToolInfo(
-                    id=tool_call.id,
-                    name=tool_call.tool_name,
-                    output=result.text,
-                    is_error=result.is_error,
-                    source=configuration.policies.source_of(tool_call.tool_name),
-                ),
-            )
-        )
-        await self._messages.add_message(
-            session_id,
-            "tool",
-            ToolResult(
-                tool_call_id=tool_call.id,
-                tool_name=tool_call.tool_name,
-                arguments=tool_call.arguments,
-                content=result.text,
-                is_error=result.is_error,
-            ).to_content(),
-            turn_id=turn_id,
-        )
+        # 结果行已随调用记录落库：这里只清掉「已写过」的标记，不再写第二遍。
+        await self._calls.settle(tool_call, result.text, result.is_error)
+        await self._emit_result(actor, tool_call, result.text, is_error=result.is_error)
         return result.text
 
     async def record_response(
         self,
-        session_id: int,
-        turn_id: UUID,
         actor: Actor,
         tool_call: ToolCall,
         output: str,
         *,
         is_error: bool,
-        record: ToolCallRecord | None = None,
     ) -> None:
-        """持久化不经过真实工具执行的合成 tool_result。"""
-        if record is not None:
-            if is_error:
-                await self._tool_calls.reject_awaiting_call(record, output)
-            else:
-                await self._tool_calls.complete_call(record, output)
+        """不经真实执行的合成结果（审核拒绝、路由已变）：写结果行，提交之后 emit tool_result。"""
+        await self._calls.settle(tool_call, output, is_error)
+        await self._emit_result(actor, tool_call, output, is_error=is_error)
+
+    async def _emit_result(
+        self,
+        actor: Actor,
+        tool_call: ToolCall,
+        output: str,
+        *,
+        is_error: bool,
+    ) -> None:
         await self._bus.emit(
             StreamEvent.tool_result(
                 actor,
-                session_id,
+                self._session_id,
                 ToolInfo(
                     id=tool_call.id,
                     name=tool_call.tool_name,
@@ -294,16 +262,4 @@ class LeadToolExecutor:
                     source=self._configuration.policies.source_of(tool_call.tool_name),
                 ),
             )
-        )
-        await self._messages.add_message(
-            session_id,
-            "tool",
-            ToolResult(
-                tool_call_id=tool_call.id,
-                tool_name=tool_call.tool_name,
-                arguments=tool_call.arguments,
-                content=output,
-                is_error=is_error,
-            ).to_content(),
-            turn_id=turn_id,
         )

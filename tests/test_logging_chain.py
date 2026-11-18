@@ -20,6 +20,7 @@ from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from runtime import team as team_module
 from runtime.scheduler import RunScheduler
 from runtime.team import TeamRuntime
+from session.service import TurnClaims
 from team.service import ActivationClaim, ActivationClaims
 
 pytestmark = pytest.mark.anyio
@@ -51,9 +52,12 @@ class _FakeClaimUow:
     def __init__(self, claims: list[ActivationClaim] | Exception) -> None:
         self._claims = claims
 
-    async def write(self, script: Any, /, *args: Any, **kwargs: Any) -> ActivationClaims:
+    async def write(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
         if isinstance(self._claims, Exception):
             raise self._claims
+        if script.__name__ == "claim_turns":
+            # 本组用例只看激活：没有租约过期的回合。
+            return TurnClaims(claims=())
         claims, self._claims = self._claims, []
         return ActivationClaims(claims=tuple(claims))
 
@@ -153,13 +157,6 @@ async def test_claim_failure_logs_exception_without_stopping_scheduler(
 # ---------- 用例组 2:上下文压缩触发时输出前后 token 估算 ----------
 
 
-class _FakeSessionRepo:
-    """会话服务替身;through_message_id 为 None 的用例不应触碰快照写入。"""
-
-    async def save_compact_snapshot(self, *args: Any, **kwargs: Any) -> None:
-        raise AssertionError("through_message_id=None 时不应写快照")
-
-
 class _FakeCompactLLM:
     """压缩 LLM 替身:直接产出终局摘要,不发真实请求。"""
 
@@ -181,7 +178,7 @@ async def test_compact_triggered_logs_token_estimates(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """R6.3:超阈值时输出触发与完成两条 INFO,含前后 token 估算与耗时。"""
-    service = ContextCompaction(_FakeSessionRepo(), llm=_FakeCompactLLM(), threshold=1)
+    service = ContextCompaction(llm=_FakeCompactLLM(), threshold=1)
     messages = [{"role": "user", "content": "这是一段足够长的历史上下文" * 4}]
 
     with caplog.at_level(logging.INFO, logger="harness.app.compaction"):
@@ -207,7 +204,7 @@ async def test_compact_skipped_logs_debug_only(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """R6.3:未超阈值只落一条 DEBUG 跳过日志,不出现触发/完成 INFO,不调用 LLM。"""
-    service = ContextCompaction(_FakeSessionRepo(), llm=_ForbiddenLLM(), threshold=10_000)
+    service = ContextCompaction(llm=_ForbiddenLLM(), threshold=10_000)
     messages = [{"role": "user", "content": "短对话"}]
 
     with caplog.at_level(logging.DEBUG, logger="harness.app.compaction"):

@@ -41,7 +41,9 @@ from memory.service import MEMORY_CATALOG_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS, M
 from runtime import execution
 from session.models import SessionMessage, SessionRecord
 from session.actions import DatabaseSessionStore
-from tests.fixtures.harness_factory import make_agent_runtime
+from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
+from tests.fixtures.harness_factory import bind_test_execution, make_agent_runtime
+from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -95,8 +97,15 @@ class _FakeLLM:
         )
 
 
+async def _no_lookup(*args: Any) -> Any:
+    raise AssertionError("召回选择器用注入的模型替身，不解析端点")
+
+
 class _RecordingBus:
     """替身事件总线：按序记录事件类型，即 SSE 订阅方能看到的帧序列。"""
+
+    # 没有事件流，落库水位为空。
+    folded_offset = None
 
     def __init__(self) -> None:
         self.events: list[Any] = []
@@ -341,14 +350,23 @@ async def _run_turn(
 
     bus = _RecordingBus()
     caplog.clear()
-    with caplog.at_level(logging.ERROR, logger="runtime.agent"):
-        async with shared.session() as db:
+    # 执行体的每个时点经夹具的工作单元（共享连接、SAVEPOINT）；运行时自己的会话只在准备阶段读配置，
+    # 不持有夹具的连接锁（执行是单任务顺序的，同一连接上的 SAVEPOINT 不会交错）。
+    uow = SharedConnectionUnitOfWork(shared.session, bus)
+    memory = BuiltinMemoryProvider(uow, _no_lookup)
+    memory.recall_runner.llm = scenario.llm
+    with caplog.at_level(logging.ERROR, logger="runtime.lead"):
+        db = AsyncSession(
+            bind=shared.conn, expire_on_commit=False, join_transaction_mode="create_savepoint"
+        )
+        try:
             runtime = make_agent_runtime(
-                db, user_id=user_id, workspace_id=workspace_id, llm=scenario.llm
+                db, user_id=user_id, workspace_id=workspace_id, llm=scenario.llm, memory=memory
             )
-            runtime.memory.recall_runner.llm = scenario.llm
-            runtime.bind_execution(bus, owner)
+            bind_test_execution(runtime, uow, bus, owner)
             await runtime._produce(session_id, turn_id, "继续")
+        finally:
+            await db.close()
     failures = [
         record.exc_info[1]
         for record in caplog.records

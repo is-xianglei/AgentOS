@@ -56,7 +56,6 @@ def _ctx(*, workspace_id: int = 1, user_id: int = 9) -> ToolContext:
     # MCP 工具不碰数据库会话，db 用 None 占位。
     return ToolContext(
         session_id=1,
-        db=None,  # type: ignore[arg-type]
         workspace_id=workspace_id,
         user_id=user_id,
     )

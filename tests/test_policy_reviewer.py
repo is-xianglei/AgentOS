@@ -27,8 +27,14 @@ from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall
 from harness.domain.review import Decision, ReviewRequest, check_capability
 from harness.domain.tool import ToolOutput, ToolProfile
-from permission.actions import PermissionRules
-from tests.fixtures.harness_factory import make_agent_runtime, make_subagent_runner
+from permission.actions import PermissionEvaluator
+from runtime.tool_execution import default_tool_budget
+from tests.fixtures.harness_factory import (
+    StubUnitOfWork,
+    make_agent_runtime,
+    make_lead_execution,
+    make_subagent_runner,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -58,24 +64,29 @@ def _call(tool_name: str, arguments: dict[str, Any] | None = None) -> ToolCall:
     return ToolCall(id="t1", tool_name=tool_name, arguments=arguments or {})
 
 
-def _permission_service(behavior: str, calls: list[str] | None = None) -> PermissionRules:
-    service = PermissionRules(None)  # type: ignore[arg-type]
+class _Permissions:
+    """权限判定替身（PermissionEvaluator）：按给定结论放行或拦截，记下被问到的工具名。"""
 
-    async def evaluate(_session_id, tool_name, _input=None, **_kwargs):
-        if calls is not None:
-            calls.append(tool_name)
-        return behavior
+    def __init__(self, behavior: str, calls: list[str] | None) -> None:
+        self._behavior = behavior
+        self._calls = calls
 
-    service.evaluate = evaluate  # type: ignore[method-assign]
-    return service
+    async def evaluate(self, _session_id, tool_name, _input=None, *_args, **_kwargs):
+        if self._calls is not None:
+            self._calls.append(tool_name)
+        return self._behavior
 
 
-def _main_reviewer(permission_service: PermissionRules) -> PolicyReviewer:
+def _permission_service(behavior: str, calls: list[str] | None = None) -> PermissionEvaluator:
+    return _Permissions(behavior, calls)
+
+
+def _main_reviewer(permission_service: PermissionEvaluator) -> PolicyReviewer:
     """主 Agent 规则链；平台工具集取内置工具集，与组装根注入的一致。"""
     return PolicyReviewer.for_main_agent(permission_service, policy_source=builtin_tool_set())
 
 
-def _subagent_reviewer(permission_service: PermissionRules) -> PolicyReviewer:
+def _subagent_reviewer(permission_service: PermissionEvaluator) -> PolicyReviewer:
     """子代理规则链；平台工具集同上。"""
     return PolicyReviewer.for_subagent(permission_service, policy_source=builtin_tool_set())
 
@@ -348,23 +359,23 @@ class _FakeReviewer(ToolCallReviewer):
 async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> None:
     reviewer = _FakeReviewer()
     runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=object(), reviewer=reviewer)
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
-    runtime.sessions = SimpleNamespace(add_message=AsyncMock())
-    runtime.bus = SimpleNamespace(emit=AsyncMock())
     executed: list[dict[str, Any]] = []
 
     async def _gateway_run(session_id, tool_name, input_args, **kwargs):
         executed.append({"tool_name": tool_name, "input_args": input_args})
         return ToolOutput.ok("ok")
 
-    runtime.configuration.gateway.run = _gateway_run  # type: ignore[method-assign]
+    execution = make_lead_execution(
+        runtime,
+        uow=StubUnitOfWork(),
+        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        session_id=1,
+        turn_id=uuid4(),
+    )
+    execution.configuration.gateway.run = _gateway_run  # type: ignore[method-assign]
     done_ids: list[str] = []
 
-    await runtime._interactions().run_tool_calls(
-        1,
-        SimpleNamespace(),
-        SimpleNamespace(id=uuid4()),
-        ORCHESTRATOR_ACTOR,
+    await execution.run_tool_calls(
         99,
         [
             ToolCall(id="t1", tool_name="Write", arguments={"file_path": "a"}),
@@ -372,9 +383,10 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> 
         ],
         done_ids,
         None,
+        default_tool_budget(),
     )
 
-    assert runtime.reviewer is reviewer
+    assert runtime.reviewer_for(object()) is reviewer
     assert [call.tool_name for call, _ in reviewer.calls] == ["Write", "Read"]
     assert reviewer.calls[0][1].profile == "lead"
     assert done_ids == ["t1", "t2"]
@@ -391,10 +403,11 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> 
 def test_runtimes_default_to_policy_reviewer() -> None:
     runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=object())
     runner = make_subagent_runner(object(), llm=object())
+    reviewer = runtime.reviewer_for(object())
 
-    assert isinstance(runtime.reviewer, PolicyReviewer)
+    assert isinstance(reviewer, PolicyReviewer)
     assert isinstance(runner.reviewer, PolicyReviewer)
-    assert type(runtime.reviewer.rules[-1]) is PermissionRule
+    assert type(reviewer.rules[-1]) is PermissionRule
     assert type(runner.reviewer.rules[-1]) is NoApprovalChannelRule
 
 

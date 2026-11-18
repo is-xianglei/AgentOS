@@ -5,11 +5,7 @@ from harness.adapters.tools.builtin.echo import EchoTool
 from harness.adapters.tools.builtin.edit import EditTool
 from harness.adapters.tools.builtin.glob import GlobTool
 from harness.adapters.tools.builtin.grep import GrepTool
-from harness.adapters.tools.builtin.plan_mode import (
-    EnterPlanModeTool,
-    ExitPlanModeTool,
-    WritePlanTool,
-)
+from harness.adapters.tools.builtin.plan_mode import EnterPlanModeTool, ExitPlanModeTool
 from harness.adapters.tools.builtin.read import ReadTool
 from harness.adapters.tools.builtin.skill import SkillResourceTool, SkillRunTool, SkillTool
 from harness.adapters.tools.builtin.task import (
@@ -27,6 +23,7 @@ from harness.adapters.tools.builtin.team import (
 )
 from harness.adapters.tools.builtin.weather import WeatherTool
 from harness.adapters.tools.builtin.write import WriteTool
+from harness.adapters.tools.builtin.write_plan import WritePlanTool
 
 __all__ = [
     "AgentTool",

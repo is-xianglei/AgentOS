@@ -22,8 +22,10 @@ from core.events import BusEvent
 from core.wake import LeadWake, Wake, WakeHint
 from harness.app.session_port import TurnExecutionState
 from harness.app.uow_port import RunFence
-from harness.domain.messages import AssistantMessage, ToolResult, UserMessage
+from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
+from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT
 from harness.domain.prompts.team import render_mail
+from harness.domain.tool import ToolCaller
 from session.service import SessionService
 from task.service import TaskService
 from team.models import (
@@ -37,6 +39,7 @@ from team.models import (
 )
 from team.repository import TeamRepository
 from team.subagent_run_repository import SubAgentRunRepository
+from tools.service import ToolService
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +61,7 @@ INBOX_CLAIM_MAX_CHARS = 20_000
 ACTIVATION_SUCCESSOR_NAMESPACE = UUID("6f1d3c2a-9b47-4e0e-8a51-2f6d7c9e4b13")
 # 终态补齐悬空 tool_use 的配对结果（I8、§6.3）：可能执行到一半的那一个结果未知，其后的确定没有执行
 # （队友逐个顺序执行工具）。
-INTERRUPTED_TOOL_RESULT = "执行中断，结果未知，未自动重试"
+# 激活结束时还没轮到执行的调用（与 lead 的「本轮已结束」区分）。
 UNEXECUTED_TOOL_RESULT = "未执行：本次激活已结束"
 
 
@@ -156,12 +159,14 @@ class MemberView:
 
 @dataclass(frozen=True)
 class ActivationState:
-    """激活开始或续跑时读到的现场：成员、按写入顺序的历史 (role, content)、最后提交的阶段与尝试序号。"""
+    """激活开始或续跑时读到的现场：成员、按写入顺序的历史 (role, content)、最后提交的阶段与尝试序号，
+    以及本次激活的落库水位（已落库消息的最大 stream_offset，续跑时随 run_resumed 发给订阅方）。"""
 
     member: MemberView
     history: tuple[tuple[str, Any], ...]
     phase: str | None
     attempt: int
+    watermark: int = 0
 
 
 @dataclass(frozen=True)
@@ -642,8 +647,19 @@ class TeamService:
             raise AgentException.message("发送方不存在", {"sender": sender})
 
     def claim_inbox(self, session_id: int, recipient: str) -> list[TeamMessageRecord]:
-        """取出收件人的全部未读消息并标已读，已读标记随调用方事务提交（lead 收件，第 7 步改轮次边界脚本）。"""
+        """取出收件人的全部未读消息并标已读，已读标记随调用方事务提交（lead 自动回合的起始消息，第 7 步删除）。"""
         return self.repo.claim_unread(session_id, recipient)
+
+    def claim_lead_inbox(self, session_id: int) -> list[str]:
+        """lead 回合的轮次边界（§8.2）：按到达顺序认领至多 INBOX_CLAIM_LIMIT 条、INBOX_CLAIM_MAX_CHARS 字的未读
+        （首条总取），返回渲染后的文本；一经认领即与入史的消息同一次提交，失败、取消、崩溃都不重投递。"""
+        mails = self.repo.claim_unread(
+            session_id,
+            LEAD_NAME,
+            limit=INBOX_CLAIM_LIMIT,
+            max_chars=INBOX_CLAIM_MAX_CHARS,
+        )
+        return [render_team_mail(mail) for mail in mails]
 
     def list_sessions_with_lead_unread(self) -> list[int]:
         return self.repo.list_sessions_with_lead_unread()
@@ -725,6 +741,7 @@ class TeamService:
             history=tuple(self.repo.list_member_message_bodies(member_id)),
             phase=activation.phase,
             attempt=activation.attempt,
+            watermark=self.repo.activation_watermark(activation_id),
         )
 
     def member_status(self, session_id: int, name: str) -> str | None:
@@ -737,6 +754,7 @@ class TeamService:
         activation_id: UUID,
         *,
         identity: str,
+        stream_offset: int | None = None,
     ) -> RoundStart:
         """轮次边界（§8.2、§10.2）：认领收件与可认领的任务，写进历史，阶段推进到 model，同一次提交。
 
@@ -771,7 +789,7 @@ class TeamService:
                 rows.append(
                     _user_row(f"[认领任务 #{task.id}] {task.subject}\n{task.description or ''}")
                 )
-        self.repo.add_member_messages(member, activation_id, rows)
+        self.repo.add_member_messages(member, activation_id, rows, stream_offset=stream_offset)
         self.repo.set_activation_phase(activation_id, "model")
         self.repo.flush()
         return RoundStart(rows=tuple(rows), task_events=tuple(events))
@@ -785,12 +803,20 @@ class TeamService:
         phase: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> None:
         """往成员历史追加一步（assistant 消息或工具结果），phase 非空时同一次写推进阶段。"""
         member = self.repo.get_member_by_id(member_id)
         if member is None:
             raise AgentException.message("团队成员不存在", {"member_id": member_id})
-        self.repo.add_member_messages(member, activation_id, rows, provider=provider, model=model)
+        self.repo.add_member_messages(
+            member,
+            activation_id,
+            rows,
+            provider=provider,
+            model=model,
+            stream_offset=stream_offset,
+        )
         if phase is not None:
             self.repo.set_activation_phase(activation_id, phase)
         self.repo.flush()
@@ -913,40 +939,37 @@ class TeamService:
         activation_id: UUID,
         uncertain_tool_use_id: str | None,
     ) -> None:
-        """终态补齐历史末尾悬空的 tool_use（I8）：最后一条 assistant 之后没有配对结果的，uncertain 那个记
-        「结果未知」，其余记「未执行」。"""
+        """终态补齐历史末尾悬空的 tool_use（I8）：结果未知的（uncertain 那个、账本里仍在执行中的）记「结果未知」，
+        还没轮到执行的记「未执行」；本次激活账本里执行中的记录改 unknown（结果未知、未自动重试）。"""
         history = self.repo.list_member_message_bodies(member.id)
-        last = max(
-            (index for index, (role, _) in enumerate(history) if role == "assistant"),
-            default=None,
+        rows = [{"role": role, "content": content} for role, content in history]
+        _, dangling = dangling_tool_calls(rows)
+        caller = ToolCaller.teammate(activation_id, member.name)
+        tools = ToolService(self.db)
+        entries = tools.ledger_entries(
+            caller.run_id, caller.caller_key, [call.id for call in dangling]
         )
-        if last is None:
-            return
-        calls = AssistantMessage.from_content(history[last][1]).tool_calls
-        answered = {
-            ToolResult.from_content(content).tool_call_id
-            for role, content in history[last + 1 :]
-            if role == "tool"
-        }
-        rows = [
-            (
-                "tool",
-                ToolResult(
-                    tool_call_id=call.id,
-                    tool_name=call.tool_name,
-                    arguments=call.arguments,
-                    content=(
-                        INTERRUPTED_TOOL_RESULT
-                        if call.id == uncertain_tool_use_id
-                        else UNEXECUTED_TOOL_RESULT
-                    ),
-                    is_error=True,
-                ).to_content(),
+        results = []
+        for call in dangling:
+            entry = entries.get(call.id)
+            uncertain = call.id == uncertain_tool_use_id or (
+                entry is not None and entry.status == "running"
             )
-            for call in calls
-            if call.id not in answered
-        ]
-        self.repo.add_member_messages(member, activation_id, rows)
+            results.append(
+                (
+                    "tool",
+                    ToolResult(
+                        tool_call_id=call.id,
+                        tool_name=call.tool_name,
+                        arguments=call.arguments,
+                        content=INTERRUPTED_TOOL_RESULT if uncertain else UNEXECUTED_TOOL_RESULT,
+                        is_error=True,
+                    ).to_content(),
+                )
+            )
+        if results:
+            self.repo.add_member_messages(member, activation_id, results)
+        tools.close_run(caller.run_id, INTERRUPTED_TOOL_RESULT)
 
     def _finish(
         self,

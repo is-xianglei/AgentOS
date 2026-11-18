@@ -530,3 +530,11 @@ class AgentDefinitionService:
         )
         if existing is not None:
             raise AgentException.message("Agent名称已存在", status_code=409)
+
+
+# ---------- 读脚本：经工作单元网关执行（docs/short-transaction-design.md §5.3） ----------
+
+
+def read_runtime_config(db: Session, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+    """Agent 的运行配置（委派、Team 名单成员按自建 Agent 运行时现读）；不可用时抛中文业务异常。"""
+    return AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)

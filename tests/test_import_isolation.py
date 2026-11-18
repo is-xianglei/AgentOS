@@ -942,9 +942,10 @@ def test_session_port_imports_only_app_domain_and_core() -> None:
     assert not failures, f"{_SESSION_PORT_MODULE} 导入了不该依赖的模块: {failures}"
 
 
-# runtime 只经会话存储端口使用会话，会话存储由组装根注入；会话存储的数据库实现（同步 SessionService 与
+# runtime 的动作层只经会话存储端口或工作单元网关使用会话；会话存储的数据库实现（同步 SessionService 与
 # 转发给它的 DatabaseSessionStore）只剩执行包装层按短会话取租约端口的 lease_store 这一处构造。
-# 值是允许的构造次数，两个类名合计。
+# runtime.scripts 是数据层（事务脚本，docs/short-transaction-design.md §3.1、§16.2），按「Service 调 Service」
+# 直接组合各域 Service，不受此限。值是允许的构造次数，两个类名合计。
 _SESSION_SERVICE_CONSTRUCTION_ALLOWLIST: dict[str, int] = {
     "runtime.execution": 1,
 }
@@ -971,7 +972,10 @@ def test_runtime_constructs_session_service_only_in_allowlist() -> None:
     """分层防线：runtime 只在白名单的默认实现处构造会话存储的数据库实现，其余协作者只认端口。"""
     files = _first_party_module_files()
     runtime_modules = sorted(
-        m for m in files if m == _RUNTIME_PACKAGE or m.startswith(f"{_RUNTIME_PACKAGE}.")
+        m
+        for m in files
+        if (m == _RUNTIME_PACKAGE or m.startswith(f"{_RUNTIME_PACKAGE}."))
+        and not (m == _SCRIPT_PACKAGE or m.startswith(f"{_SCRIPT_PACKAGE}."))
     )
     assert set(_SESSION_SERVICE_CONSTRUCTION_ALLOWLIST) <= set(runtime_modules), (
         f"白名单里的模块已不存在: {set(_SESSION_SERVICE_CONSTRUCTION_ALLOWLIST) - set(runtime_modules)}"

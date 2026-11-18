@@ -4,13 +4,21 @@
 内置实现包装 memory 域（harness.adapters.memory.builtin_provider），以后接外部记忆框架时
 新增一个实现即可，不改主循环。端口与模型端口互不相关，单独成模块，不并入 ports.py。
 
-事务约定：调用方持有数据库会话并负责提交。recall、on_turn_completed 在调用方的事务里执行、
-从不提交；after_commit 在调用方提交之后执行，自己管理事务。
+事务约定（docs/short-transaction-design.md §12）：调用方不持有数据库会话。recall、inherited 自管——
+内置实现经工作单元网关执行读脚本，模型调用在事务之外，冻结写带调用方给的轮次围栏；on_turn_completed
+是同步的，在回合终态脚本的事务里执行、属数据层（外部实现在这里登记 outbox 行，保证可靠投递）；
+after_commit 在终态提交之后执行，自己管理事务。
 """
 
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
+from harness.app.uow_port import RunFence
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
+
+if TYPE_CHECKING:
+    # 仅作类型标注：on_turn_completed 收终态脚本的同步会话，应用层加载期不导入 SQLAlchemy。
+    from sqlalchemy.orm import Session
 
 
 class MemoryProvider(ABC):
@@ -20,12 +28,11 @@ class MemoryProvider(ABC):
     """
 
     @abstractmethod
-    async def recall(self, turn: TurnRef) -> MemoryRecall | None:
-        """为主 Agent 的本轮召回记忆；同一回合多次调用返回相同结果（首次召回即冻结）。
+    async def recall(self, turn: TurnRef, fence: RunFence) -> MemoryRecall | None:
+        """为主 Agent 的本轮召回记忆；同一回合多次调用返回相同结果（首次召回即冻结，续跑幂等）。
 
-        在调用方的事务里执行，可以写入（内置实现冻结召回结果、回写使用热度），但不提交；
-        返回非 None 时由调用方提交，子代理在独立的数据库会话里经 inherited 读取，提交后才可见。
-        返回 None 表示本轮没有记忆（灰度未命中、功能关闭等），调用方无需提交。
+        自管事务：读已冻结结果与选择器输入 → 事务外选择 → 带 fence（本轮次的围栏）的冻结写，冻结写一经提交，
+        子代理与队友在各自的读里即可继承。返回 None 表示本轮没有记忆（灰度未命中、功能关闭等）。
         召回失败直接抛出，调用方按本轮失败处理。
         """
 
@@ -33,16 +40,16 @@ class MemoryProvider(ABC):
     async def inherited(self, turn: TurnRef) -> MemoryRecall | None:
         """子代理继承父回合已冻结的召回结果；turn 指父回合，会话取子代理所在的会话。
 
-        只读，在调用方的会话里执行、不写入；父回合没有冻结结果时返回 None，绝不触发新的召回。
+        只读、自管事务；父回合没有冻结结果时返回 None，绝不触发新的召回。
         """
 
     @abstractmethod
-    async def on_turn_completed(self, turn: TurnRef) -> MemoryWriteTicket | None:
-        """回合完成时写入记忆（内置实现为登记提取任务），在调用方提交回合终态的同一事务里、提交之前调用。
+    def on_turn_completed(self, db: Session, turn: TurnRef) -> MemoryWriteTicket | None:
+        """回合完成时写入记忆（内置实现为登记提取任务），在回合终态脚本的事务里、提交之前调用。
 
-        写入失败不得影响回合终态：实现自行隔离失败（内置实现用 SAVEPOINT 包住入队，失败只回滚
-        SAVEPOINT 并记日志），除取消外不向上抛出，也不提交事务。返回的回执由调用方在提交之后
-        交给 after_commit；返回 None 表示本轮没有写入。
+        同步、属数据层：只能经 db 做数据库读写，不得有其他 I/O。写入失败不得影响回合终态：实现自行隔离失败
+        （内置实现用 SAVEPOINT 包住入队，失败只回滚 SAVEPOINT 并记日志），不向上抛出。返回的回执由调用方
+        在提交之后交给 after_commit；返回 None 表示本轮没有写入。
         """
 
     @abstractmethod

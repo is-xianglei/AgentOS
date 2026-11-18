@@ -30,7 +30,7 @@ from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolBinding, ToolContext
 from mcp_server.models import McpServerRecord
 from mcp_server.service import McpServerService
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedTool
 from tools.service import ToolCatalogService
 from workspace.service import WorkspaceService
@@ -415,7 +415,7 @@ class _Launcher:
 def _tool_ctx(launcher: _Launcher, round_names: set[str], **overrides: Any) -> ToolContext:
     values: dict[str, Any] = {
         "session_id": 1,
-        "db": RunSyncSession(),
+        "read": ScriptUnitOfWork(object()).read,
         "workspace_id": _WORKSPACE_ID,
         "user_id": _USER_ID,
         "profile": "lead",

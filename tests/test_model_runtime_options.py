@@ -10,7 +10,6 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from core.errors import AgentException
-from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
 from harness.adapters.models import anthropic_client as anthropic_module
 from harness.adapters.models import openai_client as openai_module
 from harness.adapters.models import resolver as resolver_module
@@ -36,7 +35,13 @@ from runtime.turn_config import TurnConfiguration
 from session.actions import DatabaseSessionStore
 from session.schemas import SessionRenameRequest, SessionSendMessageRequest
 from session.service import SessionService
-from tests.fixtures.harness_factory import make_agent_runtime, platform_tools
+from runtime.scripts.turn import complete_turn
+from tests.fixtures.harness_factory import (
+    loop_unit_of_work,
+    make_agent_runtime,
+    platform_tools,
+    run_lead_loop,
+)
 from tests.fixtures.model_calls import structured, thinking_off, thinking_on
 from tests.fixtures.run_sync_session import RunSyncSession
 
@@ -199,7 +204,7 @@ async def test_turbo_never_runs_teammates():
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.user_id, runtime.workspace_id = 3, 2
     runtime.configuration = TurnConfiguration.for_lead(
-        object(), tools=platform_tools(), subagents=None, unit_of_work=None, mode_slug="turbo"
+        None, tools=platform_tools(), subagents=None, mode_slug="turbo"
     )
     runtime.sessions = SimpleNamespace(get_required=AsyncMock(return_value=_session()))
     runtime._resolve_scope = AsyncMock()
@@ -341,62 +346,55 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
                 result=ModelTurnResult(text="答案", stop_reason="end_turn"),
             )
 
-    db = SimpleNamespace(commit=AsyncMock())
-    runtime = make_agent_runtime(db, workspace_id=2, llm=_LLM())
+    runtime = make_agent_runtime(object(), user_id=3, workspace_id=2, llm=_LLM())
     runtime.configuration = TurnConfiguration.for_lead(
-        db,
+        None,
         tools=platform_tools(),
         subagents=None,
-        unit_of_work=None,
         mode_slug="turbo",
         model=runtime.configuration.model,
         database_model=True,
     )
-    runtime.bus = SimpleNamespace(emit=AsyncMock())
-    runtime.sessions = SimpleNamespace(
-        load_context_for_turn=AsyncMock(return_value=([], [], 1)),
-        add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
-    )
-    runtime.memory = SimpleNamespace(recall=AsyncMock())
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock())
+    memory = SimpleNamespace(recall=AsyncMock())
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock())
-    runtime._apply_stop_hooks = AsyncMock()
-    # 极速模式不收件：即使 lead 收件箱里有消息也不排空。
-    runtime.lead_inbox = SimpleNamespace(drain=AsyncMock(return_value=["[消息来自 alice] 完成"]))
-    skill_catalog = AsyncMock()
-    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", skill_catalog)
-    session = SimpleNamespace(system_prompt="原系统提示")
-    result = await runtime._run_llm_loop(1, session, SimpleNamespace(id=uuid4()), None)
+    stop_hooks = AsyncMock()
+    uow = loop_unit_of_work()
+    session = SimpleNamespace(id=1, system_prompt="原系统提示")
+    result = await run_lead_loop(
+        runtime,
+        session,
+        SimpleNamespace(id=uuid4(), session_id=1, user_id=3, workspace_id=2),
+        uow=uow,
+        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        memory=memory,
+        stop_hooks=stop_hooks,
+    )
     assert not result.suspended and result.completed_message_id == 99
     assert len(requests) == 1
     assert requests[0]["tools"] == []
     assert requests[0]["system_prompt"][0].text == TURBO_PROMPT
-    for call in (
-        skill_catalog, runtime.memory.recall,
-        runtime.plan_records.get_active, runtime.compact_service.maybe_compact,
-        runtime._apply_stop_hooks, runtime.lead_inbox.drain,
-    ):
+    for call in (memory.recall, runtime.compact_service.maybe_compact, stop_hooks):
         call.assert_not_awaited()
+    # 不读 Skill 目录与计划；极速模式的轮次边界不认领 lead 收件（只推进阶段）。
+    reads = [name for op, name, _ in uow.calls if op == "read"]
+    assert "read_skill_catalog" not in reads and "read_active_plan" not in reads
+    (boundary,) = [args for op, name, args in uow.calls if name == "begin_turn_round"]
+    assert boundary[2] is False
 
 
-async def test_turbo_completes_without_enqueuing_memory(monkeypatch):
+def test_turbo_completes_without_enqueuing_memory(monkeypatch):
+    """极速模式完成回合：终态脚本不收记忆 Provider，记忆写入一次都不登记。"""
     monkeypatch.setattr("core.config.settings.memory_extraction_enabled", True)
     enqueue = Mock()
     monkeypatch.setattr("memory.jobs.service.MemoryJobService.enqueue_extract", enqueue)
-    runtime = AgentRuntime.__new__(AgentRuntime)
-    runtime.configuration = TurnConfiguration.for_lead(
-        object(), tools=platform_tools(), subagents=None, unit_of_work=None, mode_slug="turbo"
-    )
-    runtime._fence_lease = AsyncMock()
-    runtime.db = SimpleNamespace(commit=AsyncMock(), begin_nested=AsyncMock())
-    runtime.memory = BuiltinMemoryProvider(runtime.db)
-    runtime.sessions = SimpleNamespace(
-        mark_turn_status=AsyncMock(), set_status=AsyncMock(),
-    )
-    assert await runtime._complete_turn(SimpleNamespace(id=1), SimpleNamespace(id=uuid4()), 99) is None
+    monkeypatch.setattr(SessionService, "complete_turn", Mock())
+    db = SimpleNamespace(begin_nested=Mock())
+
+    outcome = complete_turn(db, 1, uuid4(), 99, None, None)
+
+    assert outcome.value is None
     enqueue.assert_not_called()
-    runtime.db.begin_nested.assert_not_awaited()
-    runtime.db.commit.assert_awaited_once()
+    db.begin_nested.assert_not_called()
 
 
 async def test_anthropic_large_structured_budget_uses_real_sdk_stream_and_retry(monkeypatch):

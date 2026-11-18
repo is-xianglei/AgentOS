@@ -1,8 +1,9 @@
-"""会话存储端口的替换性：注入内存实现，不连数据库、不打桩 SessionService，跑通主 Agent 回合。
+"""会话存储的内存实现与内存工作单元：不连数据库、不打桩 SessionService，跑通主 Agent 回合。
 
-第一轮「工具调用 → 回答」：准入、回合循环、工具执行与回合完成都只经 SessionStore 读写会话，
-断言内存里的消息序列与轮次、会话状态；第二轮的历史超过阈值，触发压缩并经同一端口写入快照。
-另外核对端口与数据库实现 DatabaseSessionStore（转发给同步的 SessionService）的方法签名逐一对齐。
+请求路径（准入）经 SessionStore，执行体的事务脚本由内存工作单元（tests/fixtures/in_memory_uow.py）解释到同一个
+内存存储上。第一轮「工具调用 → 回答」：断言内存里的消息序列、轮次与会话状态、每个时点的写脚本；第二轮的历史
+超过阈值，触发压缩并条件写回快照。另外核对端口与数据库实现 DatabaseSessionStore（转发给同步的 SessionService）
+的方法签名逐一对齐。
 """
 
 import annotationlib
@@ -12,7 +13,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
@@ -32,16 +33,19 @@ from harness.domain.review import Decision, ReviewRequest
 from harness.domain.tool import ToolOutput
 from hooks import HookRegistry
 from runtime import agent as agent_module
-from runtime import lead_loop as lead_loop_module
+from runtime import lead as lead_module
 from runtime.agent import AgentRuntime
 from runtime.turn_config import TurnConfiguration
 from session.actions import DatabaseSessionStore
+from skill.service import SkillService
 from tests.fixtures.harness_factory import (
+    bind_test_execution,
     make_agent_runtime,
     make_subagent_runner,
     make_workflow_runtime,
 )
 from tests.fixtures.in_memory_session_store import InMemorySessionStore, MemorySnapshot
+from tests.fixtures.in_memory_uow import InMemoryUnitOfWork
 from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
@@ -70,13 +74,13 @@ class _ScriptedLLM:
 class _NoMemory(MemoryProvider):
     """记忆替身：不召回、不写入，让回合只经过会话存储。"""
 
-    async def recall(self, turn: TurnRef) -> MemoryRecall | None:
+    async def recall(self, turn: TurnRef, fence: Any) -> MemoryRecall | None:
         return None
 
     async def inherited(self, turn: TurnRef) -> MemoryRecall | None:
         return None
 
-    async def on_turn_completed(self, turn: TurnRef) -> MemoryWriteTicket | None:
+    def on_turn_completed(self, db: Any, turn: TurnRef) -> MemoryWriteTicket | None:
         return None
 
     async def after_commit(self, ticket: MemoryWriteTicket) -> None:
@@ -84,7 +88,7 @@ class _NoMemory(MemoryProvider):
 
 
 class _Db(RunSyncSession):
-    """数据库会话替身：运行时只在挂起点与回合终态提交，这里只计数，不连真实数据库。
+    """数据库会话替身：执行体只在准备阶段读配置（读完回滚结束事务），这里只计数，不连真实数据库。
 
     run_sync 把自身交给已改同步的数据层（第 2 步过渡写法）。
     """
@@ -136,24 +140,23 @@ def _install(monkeypatch: pytest.MonkeyPatch, gateway: _EchoGateway) -> None:
         injected: Any,
         tools: Any,
         subagents: Any,
-        unit_of_work: Any,
+        binding: Any,
         **_: Any,
     ) -> TurnConfiguration:
         configuration = TurnConfiguration.for_lead(
-            db,
+            binding,
             tools=tools,
             subagents=subagents,
-            unit_of_work=unit_of_work,
             model=ResolvedModel.from_client(injected),
         )
         return replace(configuration, gateway=gateway)
 
     monkeypatch.setattr(agent_module, "configure_turn", _configure)
-    monkeypatch.setattr(agent_module, "get_hook_registry", HookRegistry)
-    monkeypatch.setattr(
-        agent_module, "TaskSnapshots", lambda db, bus: SimpleNamespace(emit_snapshot=AsyncMock())
-    )
-    monkeypatch.setattr(lead_loop_module.SkillService, "get_catalog", Mock(return_value=""))
+    monkeypatch.setattr(lead_module, "get_hook_registry", HookRegistry)
+    monkeypatch.setattr(SkillService, "get_catalog", Mock(return_value=""))
+
+
+_OWNER = "owner-test"
 
 
 def _runtime(
@@ -172,14 +175,15 @@ def _runtime(
         memory=_NoMemory(),
         sessions=store,
     )
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))  # type: ignore[assignment]
+    bind_test_execution(runtime, InMemoryUnitOfWork(store), runtime.bus, _OWNER)
     return runtime
 
 
 async def _start_turn(store: InMemorySessionStore, content: str) -> Any:
-    """请求阶段的准入：经同一个存储把会话标为运行中并建轮次。"""
+    """请求阶段的准入：经同一个存储把会话标为运行中并建轮次，认领租约。"""
     session = await store.prepare_for_message(_SESSION_ID, content, _USER_ID, _WORKSPACE_ID)
     turn, _ = await store.start_turn(session, _USER_ID, _WORKSPACE_ID, content)
+    await store.claim_turn_lease(turn.id, _OWNER, 30)
     return turn
 
 
@@ -226,10 +230,17 @@ async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.Monkey
     assert store.snapshots == []
     # 第二次模型调用看到的上下文就是存储里的完整本轮消息，说明加载也走了内存实现。
     assert len(llm.requests[1].messages) == 3
-    # 提交时点不变：回合终态一次提交，工具阶段只 flush。
-    assert db.ops == ["flush", "commit"]
-    # 每轮开始前排空 lead 收件箱；回合完成提交后唤醒 lead，处理最后一轮之后到达的队友消息。
-    assert runtime.lead_inbox.drained == [_SESSION_ID, _SESSION_ID]  # type: ignore[attr-defined]
+    # 执行体不持有事务：准备阶段读完配置即回滚，之后每个时点是一个写脚本。
+    assert db.ops == ["rollback"]
+    assert [name for name, _ in runtime.uow.writes] == [  # type: ignore[union-attr]
+        "begin_turn_round",
+        "append_turn_message",
+        "record_call_result",
+        "begin_turn_round",
+        "append_turn_message",
+        "complete_turn",
+    ]
+    # 回合完成提交后唤醒 lead，处理最后一个轮次边界之后到达的队友消息。
     assert runtime.lead_waker.woken == [_SESSION_ID]  # type: ignore[attr-defined]
 
 
@@ -321,7 +332,6 @@ def test_runtimes_fall_back_to_database_store_and_keep_injected_store() -> None:
     assert rebuilt_default.sessions is not default.sessions
     assert injected.sessions is store
     assert injected._rebuild(object()).sessions is store
-    assert injected.compact_service.snapshots is store
     assert isinstance(make_workflow_runtime(db).sessions, DatabaseSessionStore)
     assert make_workflow_runtime(db, sessions=store).sessions is store
     assert isinstance(make_subagent_runner(db, llm=object()).sessions, DatabaseSessionStore)

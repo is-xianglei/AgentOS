@@ -33,6 +33,8 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
             result_sequence   tool_result 事件的 sequence;未见结果时为 null
 
 取消时据 sequence 判断块属于哪次执行、属于哪次 LLM 调用,把尚未落库的部分写回消息历史。
+续跑执行在 run_started 之后发 run_resumed(attempt, watermark):折叠时丢弃落库水位之后、本次执行之前的块
+与工具结果,它们是上一次尝试没落库的内容,续跑会重新产出。
 
 折叠规则:sequence 不大于 last_offset 的事件直接忽略(重复或迟到),
 因此「快照 + 其后事件」与「从头折叠全部事件」结果一致。fold 不修改入参。
@@ -248,6 +250,31 @@ def _on_run_started(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         interaction=None,
         execution_start_offset=event.get("sequence", state.last_offset),
     )
+
+
+def _on_run_resumed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    """续跑:丢弃落库水位之后、本次执行开始之前的块与工具结果(上一次尝试没落库的部分,续跑会重新产出)。"""
+    watermark = event.get("watermark")
+    if not isinstance(watermark, int):
+        return state
+    start = state.execution_start_offset
+    actors = tuple(_drop_after(actor, watermark, start) for actor in state.actors)
+    return replace(state, actors=actors)
+
+
+def _stale(sequence: int | None, watermark: int, start: int) -> bool:
+    return sequence is not None and watermark < sequence < start
+
+
+def _drop_after(actor: ActorState, watermark: int, start: int) -> ActorState:
+    blocks: list[Block] = []
+    for block in actor.blocks:
+        if _stale(block.sequence, watermark, start):
+            continue
+        if _stale(block.result_sequence, watermark, start):
+            block = replace(block, result=None, result_sequence=None)
+        blocks.append(block)
+    return replace(actor, blocks=tuple(blocks))
 
 
 def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
@@ -487,6 +514,7 @@ def _on_tool_result(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 
 _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
     "run_started": _on_run_started,
+    "run_resumed": _on_run_resumed,
     "run_end": _on_run_end,
     "session_ready": _on_session_ready,
     "task_snapshot": _on_task_snapshot,

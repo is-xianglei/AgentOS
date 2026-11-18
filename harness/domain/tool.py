@@ -23,7 +23,6 @@ from harness.domain.context import ToolSpec
 
 if TYPE_CHECKING:
     # 仅作类型标注：领域层加载期不依赖 SQLAlchemy、事件总线实现与应用层端口。
-    from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session
 
     from core.event_bus import StreamBus
@@ -150,6 +149,44 @@ def unknown_tool_policy(name: str) -> ToolPolicy:
 
 
 @dataclass(frozen=True)
+class ToolCallKey:
+    """工具效果账本的幂等键（docs/short-transaction-design.md §7.1）：同一键至多一条调用记录。"""
+
+    run_id: UUID
+    caller_key: str
+    tool_use_id: str
+
+
+@dataclass(frozen=True)
+class ToolCaller:
+    """账本里的发起方：根运行 ID 加发起方标识，只经工厂方法构造。
+
+    键里要有发起方：子代理与 Workflow 并行成员共用根运行，不同模型会话的 tool_use id 只在各自会话里唯一。
+    """
+
+    run_id: UUID
+    caller_key: str
+
+    @classmethod
+    def lead(cls, turn_id: UUID) -> ToolCaller:
+        """lead 回合本身发起的调用。"""
+        return cls(turn_id, "lead")
+
+    @classmethod
+    def subagent(cls, root_run_id: UUID, subagent_run_id: int) -> ToolCaller:
+        """一次性子代理或 Workflow 成员，root_run_id 是根运行（父回合）。"""
+        return cls(root_run_id, f"subagent:{subagent_run_id}")
+
+    @classmethod
+    def teammate(cls, activation_id: UUID, member_name: str) -> ToolCaller:
+        """队友的一次激活。"""
+        return cls(activation_id, f"teammate:{member_name}")
+
+    def key(self, tool_use_id: str) -> ToolCallKey:
+        return ToolCallKey(self.run_id, self.caller_key, tool_use_id)
+
+
+@dataclass(frozen=True)
 class ToolOutput:
     """工具执行结果。is_error 表示执行失败，失败文本仍交给模型自行纠正。"""
 
@@ -186,12 +223,11 @@ class ScriptReader(Protocol):
 class ToolContext:
     """一次工具调用的上下文，由工具执行器按调用方的可信身份构造。
 
-    db 是调用方的长事务会话（第 6 步之前 lead 与子代理才有，只剩 Agent、WritePlan 两个 lead 专用工具在用），
-    队友的工具执行不在任何事务里，db 为 None；read 是读库入口，缺失时要读库的工具报错而不回落。
+    没有数据库会话：I/O 型工具在事务之外执行，要读库经 read（读脚本，缺失时报错而不回落）；
+    事务型工具的写入在调用方的工作单元里执行（TransactionalTool.apply 收工作单元的会话）。
     """
 
     session_id: int
-    db: AsyncSession | None = None
     bus: StreamBus | None = None
     turn_id: UUID | None = None
     user_id: int | None = None
@@ -215,12 +251,6 @@ class ToolContext:
     scoped: ScopedGrant | None = None
     # 读库入口，由运行时经工具网关注入；Skill 系列工具经它读取。
     read: ScriptReader | None = None
-
-    def require_db(self) -> AsyncSession:
-        """调用方长事务的会话；没有（如队友）说明该工具不该在这个执行里被调用，抛中文异常。"""
-        if self.db is None:
-            raise AgentException.message("当前执行没有长事务会话，不能调用该工具")
-        return self.db
 
     def require_read(self) -> ScriptReader:
         if self.read is None:

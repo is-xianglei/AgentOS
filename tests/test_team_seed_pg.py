@@ -44,9 +44,8 @@ from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
 from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import team_pg_env
+from tests.fixtures.team_pg import apply_tool, team_pg_env
 from tests.test_team_mailbox_pg import _Shared
-from tools.service import apply_tool
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 

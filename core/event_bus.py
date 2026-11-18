@@ -24,7 +24,9 @@ logger = logging.getLogger(__name__)
 
 # projection 写入节奏:每 PROJECTION_INTERVAL 个 offset,以及关键事件。
 PROJECTION_INTERVAL = 64
-_CHECKPOINT_TYPES = frozenset({"run_started", "run_end", "session_ready", "interaction_request"})
+_CHECKPOINT_TYPES = frozenset(
+    {"run_started", "run_resumed", "run_end", "session_ready", "interaction_request"}
+)
 # 写入失败持续发生时,每隔这么多次才再记一条完整异常日志,避免刷屏。
 _FAILURE_LOG_EVERY = 100
 
@@ -36,9 +38,16 @@ class StreamBus(Protocol):
 
 
 class RunBus(StreamBus, Protocol):
-    """一次执行的事件出口：工作单元网关提交后经它 emit，围栏失租时调用 mark_lease_lost 停止写入。"""
+    """一次执行的事件出口：工作单元网关提交后经它 emit，围栏失租时调用 mark_lease_lost 停止写入。
+
+    folded_offset 是事件流已折叠到的 offset，执行体写消息时记作落库水位（stream_offset）；
+    没有事件流时为 None（docs/short-transaction-design.md §13.2）。
+    """
 
     def mark_lease_lost(self) -> None: ...
+
+    @property
+    def folded_offset(self) -> int | None: ...
 
 
 class OffsetSource(Protocol):
@@ -54,6 +63,10 @@ class NullStreamBus:
         return None
 
     def mark_lease_lost(self) -> None:
+        return None
+
+    @property
+    def folded_offset(self) -> int | None:
         return None
 
 
@@ -96,6 +109,11 @@ class RunStreamBus:
     @property
     def state(self) -> TurnState:
         return self._state
+
+    @property
+    def folded_offset(self) -> int:
+        """已折叠进 projection 的最大 offset:一次模型调用结束时它的建块事件都已写出(非增量事件不进合并缓冲)。"""
+        return self._state.last_offset
 
     async def emit(self, event: BusEvent) -> None:
         if self._closed or self._lease_lost:

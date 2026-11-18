@@ -15,7 +15,9 @@ from core.events import (
     subagent_actor,
 )
 from core.run_state import TurnState, fold_all, restore
-from runtime.cancel_partial import CANCELLED_TOOL_OUTPUT, extract_unsaved_messages
+from harness.app.session_port import MessageDraft, drafts_after
+from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
+from runtime.cancel_partial import extract_unsaved_messages
 
 _SID = 7
 _LEAD = ORCHESTRATOR_ACTOR
@@ -156,6 +158,32 @@ def test_parallel_tool_uses_stay_in_one_assistant_message() -> None:
         _tool("a", "内容A"),
         _tool("b", CANCELLED_TOOL_OUTPUT, is_error=True),
     ]
+
+
+def test_drafts_carry_the_first_block_offset_of_their_model_call() -> None:
+    """每条草稿带它那次模型调用最早的建块 offset（工具结果随所属调用），收尾时与落库水位比较。"""
+    script = _mid_tool()
+    first_call = next(e["sequence"] for e in script.events if e["type"] == "block_start")
+    second_call = [e["sequence"] for e in script.events if e["type"] == "block_start"][2]
+
+    drafts = extract_unsaved_messages(script.state())
+
+    assert [draft.offset for draft in drafts] == [first_call, first_call, second_call, second_call]
+
+
+def test_watermark_keeps_only_the_model_call_still_in_flight() -> None:
+    """第一次调用的消息与工具结果已落库（水位停在工具结果上），只剩第二次调用在途。"""
+    script = _mid_tool()
+    watermark = next(e["sequence"] for e in script.events if e["type"] == "tool_result")
+    drafts = extract_unsaved_messages(script.state())
+
+    assert _contents(drafts_after(drafts, watermark)) == [
+        ("assistant", [{"kind": "text", "text": "再读一个"}, _use("b")]),
+        _tool("b", CANCELLED_TOOL_OUTPUT, is_error=True),
+    ]
+    assert drafts_after(drafts, 0) == drafts
+    # 没有 offset 的草稿无从判断是否已落库，丢弃。
+    assert drafts_after([MessageDraft("assistant", [])], 0) == []
 
 
 def test_half_streamed_tool_use_is_dropped() -> None:

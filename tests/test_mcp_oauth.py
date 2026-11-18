@@ -88,8 +88,7 @@ def _entry(h: OAuthHarness, config: Any = None, *, user_id: int = USER_ID) -> Mc
 
 
 def _ctx(user_id: int = USER_ID) -> ToolContext:
-    db: Any = None  # 调用路径不读数据库
-    return ToolContext(session_id=1, db=db, user_id=user_id, workspace_id=WORKSPACE_ID)
+    return ToolContext(session_id=1, user_id=user_id, workspace_id=WORKSPACE_ID)
 
 
 # ---------- 授权的两个半程 ----------

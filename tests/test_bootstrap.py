@@ -21,6 +21,7 @@ from harness.adapters.reviewers.policy_reviewer import (
 )
 from harness.adapters.tools.builtin.agent import AgentTool, AgentToolInput
 from harness.app.agent_service import AgentService
+from harness.app.compaction import ContextCompaction
 from harness.app.tool_set import ToolSet, platform_tools
 from harness.bootstrap import (
     IsolatedSubAgentLauncher,
@@ -31,7 +32,7 @@ from harness.bootstrap import (
 from harness.domain.memory import MemoryRecall, TurnRef
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.tool import ToolContext
-from permission.actions import PermissionRules
+from permission.actions import PermissionReads
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import WorkflowRuntime
@@ -40,6 +41,8 @@ from session.actions import DatabaseSessionStore
 pytestmark = pytest.mark.anyio
 
 _DB: Any = object()
+# 只用作身份比较的工作单元网关替身：装配不调用它。
+_UOW: Any = object()
 
 
 class _FakeMemory:
@@ -48,7 +51,7 @@ class _FakeMemory:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def recall(self, turn: TurnRef) -> MemoryRecall | None:
+    async def recall(self, turn: TurnRef, fence: Any) -> MemoryRecall | None:
         self.calls.append("recall")
         return None
 
@@ -56,7 +59,7 @@ class _FakeMemory:
         self.calls.append("inherited")
         return None
 
-    async def on_turn_completed(self, turn: TurnRef) -> None:
+    def on_turn_completed(self, db: Any, turn: TurnRef) -> None:
         self.calls.append("on_turn_completed")
 
     async def after_commit(self, ticket: Any) -> None:
@@ -79,21 +82,25 @@ class _FakeLauncher:
 
 def test_agent_runtime_dependencies_are_builtin_implementations() -> None:
     runtime = default_harness().agent_runtime(_DB, user_id=1, workspace_id=2)
+    uow = _UOW
 
     assert isinstance(runtime, AgentRuntime)
     assert isinstance(runtime.sessions, DatabaseSessionStore)
-    assert isinstance(runtime.memory, BuiltinMemoryProvider)
     assert isinstance(runtime.models, DatabaseModelResolver)
-    assert isinstance(runtime.permission_rules, PermissionRules)
-    assert isinstance(runtime.reviewer, PolicyReviewer)
-    assert type(runtime.reviewer.rules[-1]) is PermissionRule
-    # 审核员的权限规则与运行时共用同一份权限规则转发器。
-    assert runtime.reviewer.rules[-1]._permission_rules is runtime.permission_rules
+    # 记忆与审核员按执行的工作单元网关现建：召回、权限判定都经它的读脚本，不借用任何长事务。
+    memory = runtime.memory_for(uow)
+    assert isinstance(memory, BuiltinMemoryProvider)
+    assert memory.recall_runner.uow is uow
+    reviewer = runtime.reviewer_for(uow)
+    assert isinstance(reviewer, PolicyReviewer)
+    assert type(reviewer.rules[-1]) is PermissionRule
+    assert isinstance(reviewer.rules[-1]._permission_rules, PermissionReads)
+    assert reviewer.rules[-1]._permission_rules._uow is uow
     assert runtime.tools is platform_tool_set()
     assert isinstance(runtime.subagents, IsolatedSubAgentLauncher)
     # 工具执行网关带着同一个子代理启动器，Agent 工具经它启动子代理。
     assert runtime.configuration.gateway.subagents is runtime.subagents
-    assert runtime.compact_service.snapshots is runtime.sessions
+    assert isinstance(runtime.compact_service, ContextCompaction)
 
 
 def test_subagent_runner_and_workflow_runtime_dependencies() -> None:
@@ -131,21 +138,21 @@ def test_platform_tools_are_registered_by_bootstrap() -> None:
 
 def test_replacing_memory_only_changes_one_bootstrap_field() -> None:
     fake = _FakeMemory()
-    harness = replace(builtin_harness(), memory=lambda db: fake)
+    harness = replace(builtin_harness(), memory=lambda uow, lookup: fake)
 
     runtime = harness.agent_runtime(_DB, user_id=1, workspace_id=2)
     runner = harness.subagent_runner(_DB, bus=None)
 
-    assert runtime.memory is fake
+    assert runtime.memory_for(_UOW) is fake
     assert runner.memory is fake
     # 其余依赖仍是内置实现。
     assert isinstance(runtime.sessions, DatabaseSessionStore)
-    assert isinstance(runtime.reviewer, PolicyReviewer)
+    assert isinstance(runtime.reviewer_for(_UOW), PolicyReviewer)
     assert isinstance(runtime.models, DatabaseModelResolver)
 
 
 async def test_background_rebuild_keeps_only_explicit_overrides() -> None:
-    """后台执行在新数据库会话里重建：显式注入的记忆随之传递，默认实现绑定新会话重建。"""
+    """后台执行在新数据库会话里重建：显式注入的记忆随之传递，默认实现按执行的工作单元网关现建。"""
     fake = _FakeMemory()
     background_db: Any = object()
 
@@ -154,11 +161,11 @@ async def test_background_rebuild_keeps_only_explicit_overrides() -> None:
     rebuilt_injected = injected._rebuild(background_db)
     rebuilt_default = default._rebuild(background_db)
 
-    assert rebuilt_injected.memory is fake
+    assert rebuilt_injected.memory_for(_UOW) is fake
     assert rebuilt_injected.db is background_db
-    assert rebuilt_default.memory is not default.memory
-    assert isinstance(rebuilt_default.memory, BuiltinMemoryProvider)
-    assert rebuilt_default.memory.db is background_db
+    rebuilt_memory = rebuilt_default.memory_for(_UOW)
+    assert isinstance(rebuilt_memory, BuiltinMemoryProvider)
+    assert rebuilt_memory.recall_runner.uow is _UOW
     assert rebuilt_default.sessions.db is background_db
 
 
@@ -172,7 +179,6 @@ async def test_subagent_launcher_can_be_replaced_with_fake() -> None:
     turn_id = uuid4()
     ctx = ToolContext(
         session_id=7,
-        db=_DB,
         turn_id=turn_id,
         user_id=1,
         workspace_id=2,
@@ -199,7 +205,7 @@ async def test_subagent_launcher_can_be_replaced_with_fake() -> None:
 
 
 async def test_agent_tool_without_launcher_raises_chinese_error() -> None:
-    ctx = ToolContext(session_id=7, db=_DB, profile="lead", allowed_tool_names=frozenset())
+    ctx = ToolContext(session_id=7, profile="lead", allowed_tool_names=frozenset())
 
     with pytest.raises(AgentException) as exc_info:
         await AgentTool().run(AgentToolInput(prompt="找代码"), ctx)

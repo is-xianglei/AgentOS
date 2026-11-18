@@ -27,8 +27,7 @@ from runtime.subagent import TeammateLaunch
 from runtime.team import team_stream_key
 from team.service import TeamService, successor_activation_id
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg, member_activation, team_pg_env
-from tools.service import apply_tool
+from tests.fixtures.team_pg import TeamPg, apply_tool, member_activation, team_pg_env
 
 pytestmark = pytest.mark.anyio
 

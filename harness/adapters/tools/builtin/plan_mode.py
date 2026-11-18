@@ -3,8 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.errors import AgentException
-from harness.domain.tool import LEAD_ONLY, PydanticTool, ReplayPolicy, ToolContext, tool_policy
-from plan.service import PlanService
+from harness.domain.tool import LEAD_ONLY, PydanticTool, ToolContext, tool_policy
 
 
 class EnterPlanModeInput(BaseModel):
@@ -30,16 +29,6 @@ class ExitPlanModeInput(BaseModel):
         alias="allowedPrompts",
         max_length=64,
         description="实现计划可能需要的语义权限声明；仅展示和持久化，不自动授权",
-    )
-
-
-class WritePlanInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    plan: str = Field(
-        min_length=1,
-        max_length=500_000,
-        description="完整的Markdown计划正文；每次调用替换当前版本",
     )
 
 
@@ -78,27 +67,3 @@ class ExitPlanModeTool(PydanticTool):
 
     async def run(self, args: BaseModel, ctx: ToolContext) -> str:
         raise AgentException.message("ExitPlanMode必须由主运行时的人工交互流程处理")
-
-
-class WritePlanTool(PydanticTool):
-    name = "WritePlan"
-    description = (
-        "创建或完整替换已持久化的 Markdown 实施计划。"
-        "这是计划模式生效期间唯一允许的写操作。"
-    )
-    input_model = WritePlanInput
-    # 控制平面能力，只属于主 Agent/Orchestrator。
-    policy = tool_policy(
-        "WritePlan",
-        "interaction",
-        bindable_profiles=LEAD_ONLY,
-        callable_profiles=LEAD_ONLY,
-        replay=ReplayPolicy.SAFE,
-    )
-
-    async def run(self, args: BaseModel, ctx: ToolContext) -> str:
-        parsed = WritePlanInput.model_validate(args)
-        plan = await ctx.require_db().run_sync(
-            lambda sync_db: PlanService(sync_db).write(ctx.session_id, parsed.plan)
-        )
-        return f"计划已保存，版本={plan.version}，字符数={len(plan.content)}。"

@@ -11,6 +11,8 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 （数据层改同步后，async 仓储替身无法再被同步 Service 调用，换成同步替身，记账口径不变）。
 §18 第 5 步按 CLAUDE.md 第 12 条重新生成队友情况：激活改走工作单元网关，周期末整段写回 history 与 db.commit
 换成逐个工作单元的记账，队友写回的历史改记在轮次边界与历史追加里；发给模型的系统指令、消息与工具不变。
+§18 第 6 步按 CLAUDE.md 第 12 条重新生成主 Agent 与写快照的压缩情况：主循环改由 lead 执行体驱动，读写都经
+工作单元网关（读脚本、带轮次围栏的写与阶段推进），压缩快照改经条件写回脚本；发给模型的请求与返回值不变。
 """
 
 import hashlib
@@ -58,8 +60,8 @@ from hooks import HookEvent, HookOutcome, HookRegistry
 from plan.service import PlanService
 from core.wake import LeadWake
 from runtime.subagent import TeammateLaunch
+from runtime.scripts.turn import save_turn_snapshot
 from runtime.teammate import ActivationRef
-from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
 from skill.service import SkillService
 from team.service import (
@@ -76,6 +78,7 @@ from tests.fixtures.harness_factory import (
     make_agent_runtime,
     make_subagent_runner,
     make_teammate_runner,
+    run_lead_loop,
 )
 from tests.fixtures.recording_uow import RecordingUnitOfWork
 from tests.fixtures.role_context_golden import EXPECTED, EXPECTED_SHA256
@@ -655,7 +658,7 @@ class _FakeMemory:
         self._world = world
         self._recall = recall
 
-    async def recall(self, turn: Any) -> MemoryRecall | None:
+    async def recall(self, turn: Any, fence: Any) -> MemoryRecall | None:
         self._world.record("memory.recall", turn=turn)
         return self._recall
 
@@ -686,8 +689,20 @@ class _Fakes:
         self.inbox: tuple[str, ...] = ()
         self.claimable = False
         self.continuations = 0
+        self.turn: SimpleNamespace | None = None
 
     # ---- 会话仓储 ----
+
+    def get_turn(self, turn_id: UUID) -> SimpleNamespace | None:
+        self.world.record("session.get_turn", turn_id=turn_id)
+        return self.turn
+
+    def set_turn_phase(self, turn_id: UUID, phase: str) -> None:
+        self.world.record("session.set_turn_phase", phase=phase)
+
+    def turn_states(self, turn_ids: set[UUID]) -> dict[UUID, tuple[str, bool]]:
+        """历史消息所属轮次的状态：历史消息不属于任何轮次。"""
+        return {}
 
     def latest_snapshot(self, session_id: int) -> Any:
         self.world.record("session.latest_snapshot", session_id=session_id)
@@ -725,6 +740,7 @@ class _Fakes:
         turn_id: UUID | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> SimpleNamespace:
         self.world.record(
             "session.add_message",
@@ -734,6 +750,7 @@ class _Fakes:
             turn_id=turn_id,
             provider=provider,
             model=model,
+            stream_offset=stream_offset,
         )
         row = _row(max(row.id for row in self.rows) + 1, role, content, turn_id)
         self.rows.append(row)
@@ -756,7 +773,7 @@ class _Fakes:
             snapshot_type=snapshot_type,
         )
         self.snapshot = SimpleNamespace(
-            messages=deepcopy(messages), through_message_id=through_message_id
+            id=1, messages=deepcopy(messages), through_message_id=through_message_id
         )
         return SimpleNamespace(id=1)
 
@@ -792,7 +809,14 @@ class _Fakes:
             attempt=1,
         )
 
-    def begin_round(self, member_id: int, activation_id: UUID, *, identity: str) -> RoundStart:
+    def begin_round(
+        self,
+        member_id: int,
+        activation_id: UUID,
+        *,
+        identity: str,
+        stream_offset: int | None = None,
+    ) -> RoundStart:
         """轮次边界：还没有历史时先写身份块与初始任务，再取出全部待读消息与可认领的任务。"""
         assert self.member is not None
         rows: list[tuple[str, Any]] = []
@@ -822,9 +846,15 @@ class _Fakes:
         phase: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> None:
         self.history_rows.extend(rows)
         self.world.record("team.append_history", rows=list(rows), phase=phase)
+
+    def claim_lead_inbox(self, session_id: int) -> list[str]:
+        """lead 回合的轮次边界认领队友收件：主 Agent 情况都没有收件。"""
+        self.world.record("team.claim_lead_inbox", session_id=session_id)
+        return []
 
     def member_status(self, session_id: int, name: str) -> str:
         self.world.record("team.member_status", name=name)
@@ -885,7 +915,9 @@ class _Fakes:
 
 
 class _NullBus:
-    """事件总线替身：事件形状由其他测试固化，这里只吞掉。"""
+    """事件总线替身：事件形状由其他测试固化，这里只吞掉；没有事件流，落库水位为空。"""
+
+    folded_offset = None
 
     async def emit(self, event: Any) -> None:
         return None
@@ -902,6 +934,7 @@ def _main_rows(case: MainCase) -> tuple[list[SimpleNamespace], Any]:
     snapshot = None
     if case.snapshot:
         snapshot = SimpleNamespace(
+            id=1,
             messages=[{"role": "user", "content": "[Conversation compressed.]\n\n早先的摘要"}],
             through_message_id=31,
         )
@@ -936,7 +969,15 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     registry = HookRegistry()
     registry.register(HookEvent.STOP, fakes.stop_hook)
     monkeypatch.setattr(hooks_module, "_registry", registry)
-    for name in ("latest_snapshot", "list_messages_range", "add_message", "add_snapshot"):
+    for name in (
+        "latest_snapshot",
+        "list_messages_range",
+        "add_message",
+        "add_snapshot",
+        "get_turn",
+        "set_turn_phase",
+        "turn_states",
+    ):
         monkeypatch.setattr(SessionRepository, name, getattr(fakes, name))
     monkeypatch.setattr(SkillService, "get_catalog", fakes.get_catalog)
     monkeypatch.setattr(PlanService, "get_active", fakes.get_active)
@@ -948,6 +989,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "member_status",
         "end_cycle",
         "fail_activation",
+        "claim_lead_inbox",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     monkeypatch.setattr(SubAgentRunRepository, "create", fakes.run_create)
@@ -974,7 +1016,6 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
         llm=_FakeLLM(world, "agent", "claude-golden", "本周周报如下。"),
         memory=_FakeMemory(world, case.memory),
     )
-    runtime.bus = _NullBus()  # type: ignore[assignment]
     overrides: dict[str, Any] = {
         "tools": builtin_tool_set().only(*_MAIN_TOOLS),
         "delegate_catalog": case.delegate,
@@ -997,8 +1038,14 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
         workspace_id=_WORKSPACE_ID,
         started_message_id=_STARTED_MESSAGE_ID,
     )
+    fakes.turn = turn
+    bus = _NullBus()
+    # 执行体的每个时点经记账网关：执行真实的事务脚本，记下脚本名、围栏与提交。
+    uow = RecordingUnitOfWork(world.record, SimpleNamespace(), bus)
     with _capture_logs() as logs:
-        result = await runtime._run_llm_loop(_SESSION_ID, session, turn, case.additional_context)  # type: ignore[arg-type]
+        result = await run_lead_loop(
+            runtime, session, turn, case.additional_context, uow=uow, bus=bus
+        )
     return _main_observation(world, logs, result)
 
 
@@ -1070,10 +1117,17 @@ async def _drive_compact(case: CompactCase, monkeypatch: pytest.MonkeyPatch) -> 
     fakes = _Fakes(world, [_row(1, "user", "占位")])
     _install(monkeypatch, fakes, {})
     service = ContextCompaction(
-        DatabaseSessionStore(_FakeDb(world)),  # type: ignore[arg-type]
         llm=_compact_llm(world, case.summary),  # type: ignore[arg-type]
         threshold=case.threshold,
     )
+    uow = RecordingUnitOfWork(world.record, SimpleNamespace(), _NullBus())
+
+    async def save(compacted: list[dict[str, Any]], summary: str, through: int) -> bool:
+        # 与 lead 执行体同一个条件写回脚本：会话还没有快照，基线为空。
+        return await uow.write(
+            None, save_turn_snapshot, _SESSION_ID, None, compacted, summary, through
+        )
+
     messages = deepcopy(case.rows)
     with _capture_logs() as logs:
         if case.kind == "l1":
@@ -1081,7 +1135,7 @@ async def _drive_compact(case: CompactCase, monkeypatch: pytest.MonkeyPatch) -> 
         else:
             try:
                 output = await service.maybe_compact(
-                    _SESSION_ID, messages, through_message_id=case.through_message_id
+                    _SESSION_ID, messages, through_message_id=case.through_message_id, save=save
                 )
             except AgentException as exc:
                 output = {"error": exc.message}
@@ -1165,11 +1219,26 @@ async def _drive_enter_plan_mode(
         llm=_FakeLLM(world, "agent", "claude-golden", "好的。"),
     )
     flow = runtime._interactions()
-    flow._executor.record_response = fakes.record_tool_response  # type: ignore[method-assign]
+
+    async def respond(
+        turn: Any, tool_call: ToolCall, output: str, *, is_error: bool, record: Any
+    ) -> None:
+        await fakes.record_tool_response(
+            turn.session_id,
+            turn.id,
+            ORCHESTRATOR_ACTOR,
+            tool_call,
+            output,
+            is_error=is_error,
+            record=record,
+        )
+
+    # 合成结果的写入（账本收尾、结果行、tool_result）由其他测试固化，这里只记下结果。
+    monkeypatch.setattr(flow, "_respond", respond)
     turn = SimpleNamespace(id=_TURN_ID, session_id=_SESSION_ID)
     target = ToolCall(id="p1", tool_name="EnterPlanMode", arguments={})
     await flow._apply_enter_plan_mode(
-        turn, ORCHESTRATOR_ACTOR, target, SimpleNamespace(id=5), response  # type: ignore[arg-type]
+        turn, target, SimpleNamespace(id=5), response  # type: ignore[arg-type]
     )
     return {"journal": world.journal}
 

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -26,6 +27,7 @@ from agent.models import AgentRecord
 from core.config import settings
 from core.run_events import LocalRunEventStore
 from harness.app.agent_service import ExecutionHandle
+from harness.app.uow_port import Outcome
 from harness.bootstrap import Harness, default_harness, run_scheduler_for
 from runtime import agent as agent_module
 from runtime import execution
@@ -33,8 +35,10 @@ from runtime import team as team_module
 from runtime.scheduler import RunScheduler
 from runtime.team import TeamLeadInbox, TeamRuntime
 from session.models import SessionRecord
+from session.repository import SessionRepository
 from team.repository import TeamRepository
 from team_definition.models import TeamDefinitionRecord
+from tools.models import ToolCallRecord
 from tests.fixtures.harness_factory import make_agent_runtime
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -184,6 +188,18 @@ def scope_activation_claims(
     monkeypatch.setattr(TeamRepository, "lock_runnable_activations", scoped)
 
 
+def scope_turn_claims(
+    monkeypatch: pytest.MonkeyPatch, session_ids: Callable[[], set[int]]
+) -> None:
+    """共享开发库上只认领本测试会话里租约过期的 lead 回合，别的会话的回合不被本测试的调度器续跑。"""
+    original = SessionRepository.lock_resumable_turns
+
+    def scoped(self: SessionRepository, limit: int) -> list[Any]:
+        return [row for row in original(self, limit) if row.session_id in session_ids()]
+
+    monkeypatch.setattr(SessionRepository, "lock_resumable_turns", scoped)
+
+
 async def team_pg_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
     """用例环境：测试引擎、本测试的调度器，执行包装层与事件流接上；lead 自动回合的执行被接住只记轮次。"""
     app_name = f"agentos-team-test-{uuid.uuid4().hex[:8]}"
@@ -223,6 +239,7 @@ async def team_pg_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
 
     monkeypatch.setattr(agent_module, "launch_turn_execution", _launch_turn)
     scope_activation_claims(monkeypatch, lambda: _owned_sessions(env))
+    scope_turn_claims(monkeypatch, lambda: _owned_sessions(env))
     try:
         yield env
     finally:
@@ -234,6 +251,23 @@ async def team_pg_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
 def _owned_sessions(env: TeamPg) -> set[int]:
     """本测试的会话：种下的那个，加上用例里经准入新建的（同一用户）。"""
     return {env.session_id, *env.extra_sessions}
+
+
+def apply_tool(db: Session, tool: Any, args: Any, ctx: Any) -> Outcome[Any]:
+    """测试用的写脚本：只执行事务型工具的业务写入（不记账本），模拟别的执行在自己的工作单元里写。"""
+    return tool.apply(db, args, ctx)
+
+
+def insert_tool_call(
+    db: Session, session_id: int, tool_name: str, input_args: dict[str, Any]
+) -> None:
+    """在调用方的事务里插一条 tool_calls 行（不提交）：外键检查对会话行持 KEY SHARE，模拟持有它的长事务。"""
+    db.add(
+        ToolCallRecord(
+            session_id=session_id, tool_name=tool_name, input_args=input_args, status="running"
+        )
+    )
+    db.flush()
 
 
 async def member_activation(env: TeamPg, name: str) -> uuid.UUID | None:
@@ -260,11 +294,14 @@ async def history(env: TeamPg, member_name: str) -> list[tuple[str, Any]]:
 __all__ = [
     "LOCK_TIMEOUT_SECONDS",
     "TeamPg",
+    "apply_tool",
     "cleanup",
     "history",
+    "insert_tool_call",
     "member_activation",
     "open_transactions",
     "scope_activation_claims",
+    "scope_turn_claims",
     "seed_user_session",
     "team_pg_env",
 ]

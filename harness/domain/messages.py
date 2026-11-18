@@ -354,3 +354,24 @@ def tool_use_ids(rows: Iterable[Mapping[str, Any]]) -> list[str]:
             continue
         ids.extend(call.id for call in AssistantMessage.from_content(row.get("content")).tool_calls)
     return ids
+
+
+def dangling_tool_calls(rows: Sequence[Mapping[str, Any]]) -> tuple[int | None, list[ToolCall]]:
+    """一段按顺序的中立消息里最后一条 assistant 消息的位置，与它之后还没有配对结果的工具调用（保持原顺序）。
+
+    运行逐个顺序执行工具，悬空的只可能在最后一条 assistant 消息里；没有 assistant 消息时返回 (None, [])。
+    """
+    last = None
+    for index in range(len(rows) - 1, -1, -1):
+        if rows[index].get("role") == "assistant":
+            last = index
+            break
+    if last is None:
+        return None, []
+    calls = AssistantMessage.from_content(rows[last].get("content")).tool_calls
+    answered = {
+        ToolResult.from_content(row.get("content")).tool_call_id
+        for row in rows[last + 1 :]
+        if row.get("role") == "tool"
+    }
+    return last, [call for call in calls if call.id not in answered]

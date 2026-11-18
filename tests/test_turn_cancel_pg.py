@@ -1,9 +1,9 @@
-"""取消路径的真实 PostgreSQL 集成测试:半截回答落库、隔离不写、交互取消补写 run_end。
+"""取消路径的真实 PostgreSQL 集成测试:按落库水位补写在途内容、隔离不写、交互取消补写 run_end。
 
 沿用 test_turn_lease_pg 的做法:整个用例包在外层事务里,结束时回滚;各会话以
 create_savepoint 方式共享同一连接,commit 只释放 SAVEPOINT,不落库。
-执行体不长期持有会话:先把本轮消息写入一个不提交的会话(关闭即回滚,等价于取消时的回滚),
-再只经事件总线 emit,等待被取消。
+执行体按步落库(docs/short-transaction-design.md §6.2):脚本像执行体那样把已完成的步骤提交并记下
+stream_offset(落库水位),在途的只经事件总线 emit,等待被取消;取消收尾只补写水位之后的部分(§13.2)。
 """
 
 import asyncio
@@ -35,16 +35,17 @@ from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
 from interaction.actions import InteractionRecords
 from interaction.schemas import InteractionRequestCreate
-from runtime import execution, recovery, turn_follow
+from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
+from harness.domain.tool import ReplayPolicy, ToolCaller
+from runtime import execution, turn_follow
 from runtime.agent import AgentRuntime
-from runtime.cancel_partial import CANCELLED_TOOL_OUTPUT
 from runtime.turn_config import TurnConfiguration
 from session.models import SessionRecord, SessionTurnRecord
 from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
 from session.service import SessionService
 from tools.actions import ToolCallRecords
-from tools.service import ToolService
+from tools.service import LedgerCall, ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -147,12 +148,15 @@ async def _entries(store, turn_id) -> list[dict[str, Any]]:
     return [event for _, event in (await store.capture(str(turn_id))).entries]
 
 
-async def _write_uncommitted(shared: _Shared, session_id: int, turn_id, rows) -> None:
-    """模拟主循环本轮 add_message 只 flush 不提交:会话关闭即回滚,等价于取消时的 rollback。"""
+async def _write_steps(shared: _Shared, session_id: int, turn_id, rows, offset: int) -> None:
+    """像执行体那样提交已完成的步骤,每条记下写入时事件流已折叠到的 offset(落库水位)。"""
     async with shared.session() as db:
         service = DatabaseSessionStore(db)
         for role, content in rows:
-            await service.add_message(session_id, role, content, turn_id=turn_id)
+            await service.add_message(
+                session_id, role, content, turn_id=turn_id, stream_offset=offset
+            )
+        await db.commit()
 
 
 def _use(tool_id: str) -> ToolCall:
@@ -222,8 +226,10 @@ async def _next_turn_context(shared: _Shared, ids, session_id: int) -> tuple[int
         session = await service.prepare_for_message(session_id, "下一问", user_id, workspace_id)
         turn, message = await service.start_turn(session, user_id, workspace_id, "下一问")
         await db.commit()
-        history, current, _ = await service.load_context_for_turn(turn)
-        return message.id, history + current
+        context = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).turn_context(turn.id, None, None)
+        )
+        return message.id, context.history + context.current
 
 
 async def _message_ids(shared: _Shared, session_id: int) -> list[int]:
@@ -237,7 +243,8 @@ async def _message_ids(shared: _Shared, session_id: int) -> list[int]:
 async def test_local_cancel_during_tool_saves_partial_atomically(
     pg, monkeypatch: pytest.MonkeyPatch, assert_replayable
 ) -> None:
-    """本进程取消:任务自己在一个事务里补写半截回答并改 interrupted/idle,下一条消息排在其后。"""
+    """本进程取消:已落库的步骤不重复,执行中的工具 b 补「已取消」结果,与 interrupted/idle 同一事务,
+    下一条消息排在其后。"""
     shared, ids = pg
     store = LocalRunEventStore(maxlen=5000)
     _wire(monkeypatch, shared, store)
@@ -251,7 +258,7 @@ async def test_local_cancel_during_tool_saves_partial_atomically(
         await _emit_result(bus, session_id, "a", "内容A")
         await _emit_text(bus, session_id, 2, "再读一个")
         await _emit_tool(bus, session_id, 3, "b")
-        await _write_uncommitted(
+        await _write_steps(
             shared,
             session_id,
             turn_id,
@@ -260,6 +267,7 @@ async def test_local_cancel_during_tool_saves_partial_atomically(
                 ("tool", _result("a", "内容A")),
                 ("assistant", AssistantMessage.from_turn("再读一个", [_use("b")]).to_content()),
             ],
+            bus.folded_offset,
         )
         blocked.set()
         await asyncio.Event().wait()  # 工具 b 执行中
@@ -518,7 +526,10 @@ async def test_fenced_by_takeover_writes_nothing(pg, monkeypatch: pytest.MonkeyP
     assert all(event["type"] != "run_end" for event in await _entries(store, turn_id))
 
 
-async def test_fenced_by_reaper_writes_nothing(pg, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_fenced_by_scheduler_claim_writes_nothing(
+    pg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """持有者失联、租约过期:调度器认领续跑(新持有者),原执行随后在 offset 校验处被隔离,什么都不写。"""
     shared, ids = pg
     store = LocalRunEventStore(maxlen=5000)
     _wire(monkeypatch, shared, store)
@@ -534,25 +545,27 @@ async def test_fenced_by_reaper_writes_nothing(pg, monkeypatch: pytest.MonkeyPat
             .values(lease_expires_at=func.clock_timestamp() - timedelta(seconds=60))
         )
         await db.commit()
+    original = SessionRepository.lock_resumable_turns
 
-    await recovery.reap_orphan_turns()
+    def scoped(self: SessionRepository, limit: int) -> list[Any]:
+        return [turn for turn in original(self, 1000) if turn.id == turn_id][:limit]
+
+    monkeypatch.setattr(SessionRepository, "lock_resumable_turns", scoped)
+    async with shared.session() as db:
+        claims = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).claim_turns(("next-owner",), 30.0, 3)
+        )
+        await db.commit()
     release.set()
     await asyncio.wait({task}, timeout=3)
 
+    assert [claim.turn_id for claim in claims.claims] == [turn_id]
     assert task.done() and task.cancelled()
     assert await _rows(shared, session_id) == [("user", "问题")]
     turn = await _turn(shared, turn_id)
-    assert (turn.status, turn.lease_owner) == ("interrupted", None)
-    assert await _session_status(shared, session_id) == "failed"
-    run_ends = [e for e in await _entries(store, turn_id) if e["type"] == "run_end"]
-    assert run_ends == [
-        {
-            "type": "run_end",
-            "turn_id": str(turn_id),
-            "status": "interrupted",
-            "sequence": turn.last_event_offset,
-        }
-    ]
+    assert (turn.status, turn.lease_owner, turn.attempt) == ("running", "next-owner", 2)
+    assert await _session_status(shared, session_id) == "running"
+    assert all(event["type"] != "run_end" for event in await _entries(store, turn_id))
 
 
 async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UUID]:
@@ -573,12 +586,16 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
                 AssistantMessage.from_turn("需要审批", [_use("w")]).to_content(),
                 turn_id=turn_id,
             )
-            record = await db.run_sync(
-                lambda sync_db: ToolService(sync_db).start_call(
-                    session_id, "Read", {"path": "w.txt"}, message_id=message.id
-                )
+            ledger = LedgerCall(
+                session_id=session_id,
+                tool_name="Read",
+                key=ToolCaller.lead(turn_id).key("w"),
+                replay=ReplayPolicy.SAFE,
+                message_id=message.id,
             )
-            await db.run_sync(lambda sync_db: ToolService(sync_db).mark_call_awaiting(record))
+            record_id = await db.run_sync(
+                lambda sync_db: ToolService(sync_db).record_awaiting(ledger, {"path": "w.txt"})
+            )
             suspension, request = await InteractionRecords(db).create_suspension_with_request(
                 session_id,
                 turn_id,
@@ -587,7 +604,7 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
                 InteractionRequestCreate(
                     kind="tool_approval",
                     request_payload={"tool": {"id": "w", "name": "Read"}},
-                    tool_call_id=record.id,
+                    tool_call_id=record_id,
                     tool_use_id="w",
                 ),
             )
@@ -621,13 +638,11 @@ def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
     runtime.interaction_records = InteractionRecords(db)
     runtime.tool_calls = ToolCallRecords(db)
     runtime.bus = NullStreamBus()
-    # 交互取消用不到审核、Plan、权限与回合模型，这里只给出流程组装需要的占位。
+    # 交互取消用不到 Plan 与回合模型，这里只给出流程组装需要的占位。
     runtime.configuration = TurnConfiguration.for_lead(
-        db, tools=builtin_tool_set(), subagents=None, unit_of_work=None
+        None, tools=builtin_tool_set(), subagents=None
     )
-    runtime.reviewer = None
     runtime.plan_records = None
-    runtime.permission_rules = None
     return runtime
 
 

@@ -7,9 +7,7 @@ import pytest
 from core.events import ORCHESTRATOR_ACTOR
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.tool import ShellAccess, ToolOutput
-from tests.fixtures.run_sync_session import RunSyncSession
-from tools.actions import CallSite, SessionBinding, ToolGateway
-from tools.service import ToolService
+from tools.actions import CallSite, ToolGateway
 
 pytestmark = pytest.mark.anyio
 
@@ -17,7 +15,6 @@ pytestmark = pytest.mark.anyio
 class _RecordingBinding:
     """网关绑定替身：记下每次调用的落库身份，不落库。"""
 
-    db = None
     read = None
 
     def __init__(self) -> None:
@@ -117,33 +114,6 @@ async def test_gateway_run_cannot_expand_frozen_resource_boundaries(monkeypatch,
     assert captured["allowed_skill_names"] == frozenset({"bound-skill"})
     assert captured["shell_access"] is ShellAccess.READ_ONLY
     assert captured["shell_tmp_root"] == tmp_path / "safe"
-
-
-async def test_gateway_start_call_cannot_forge_agent_id(monkeypatch) -> None:
-    gateway = ToolGateway.create(
-        SessionBinding(RunSyncSession(), None),
-        "user_agent",
-        principal_name="agent:7",
-        policies=builtin_tool_set(),
-        requested_names=["Read"],
-        agent_id=7,
-    )
-    captured: dict[str, object] = {}
-
-    def fake_start_call(self, *args, **kwargs):
-        captured.update(kwargs)
-        return object()
-
-    monkeypatch.setattr(ToolService, "start_call", fake_start_call)
-
-    await gateway.start_call(
-        1,
-        "Read",
-        {"path": "README.md"},
-        agent_id=999,
-    )
-
-    assert captured["agent_id"] == 7
 
 
 @pytest.mark.parametrize(

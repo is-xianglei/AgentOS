@@ -16,7 +16,7 @@ from harness.adapters.tools.builtin.agent import AgentTool, AgentToolInput
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ToolContext
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -42,7 +42,8 @@ def _config(**overrides: Any) -> AgentRuntimeConfig:
 def _ctx(**overrides: Any) -> ToolContext:
     values: dict[str, Any] = {
         "session_id": 1,
-        "db": RunSyncSession(),
+        # 委派目标的运行配置经读脚本读取：内存工作单元在同步会话替身上执行它。
+        "read": ScriptUnitOfWork(object()).read,
         "workspace_id": _WORKSPACE_ID,
         "user_id": 2,
         "profile": "lead",
@@ -95,7 +96,7 @@ def _install_fakes(
         )
         return "委派报告"
 
-    # _delegate 在调用时局部导入 AgentDefinitionService,替换模块属性即可生效。
+    # 读脚本 read_runtime_config 按模块属性取 AgentDefinitionService,替换模块属性即可生效。
     monkeypatch.setattr("agent.service.AgentDefinitionService", _FakeAgentDefinitionService)
     monkeypatch.setattr(AgentTool, "_dispatch", _fake_dispatch)
     return config_requests, dispatches

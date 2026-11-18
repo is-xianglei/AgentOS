@@ -101,7 +101,7 @@ async def _configure(db: Any, session: Any, **kwargs: Any) -> TurnConfiguration:
         models=_FakeResolver(db),  # type: ignore[arg-type]
         tools=builtin_tool_set(),
         subagents=None,
-        unit_of_work=None,
+        binding=None,
         **kwargs,
     )
 
@@ -220,7 +220,7 @@ async def test_injected_client_on_default_agent_overrides_with_session_model() -
 
 def test_configuration_is_immutable_and_lead_tools_drop_plan_tools() -> None:
     configuration = TurnConfiguration.for_lead(
-        _DB, tools=builtin_tool_set(), subagents=None, unit_of_work=None
+        None, tools=builtin_tool_set(), subagents=None
     )
 
     with pytest.raises(FrozenInstanceError):

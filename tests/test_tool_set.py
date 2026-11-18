@@ -85,7 +85,7 @@ class _JsonSchemaTool(Tool):
 
 
 def _ctx() -> ToolContext:
-    return ToolContext(session_id=1, db=None, principal_name="lead")
+    return ToolContext(session_id=1, principal_name="lead")
 
 
 def test_duplicate_tool_names_raise_chinese_error() -> None:

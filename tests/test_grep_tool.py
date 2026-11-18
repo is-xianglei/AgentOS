@@ -1,5 +1,4 @@
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -11,7 +10,7 @@ pytestmark = pytest.mark.anyio
 
 
 def _tool_context() -> ToolContext:
-    return ToolContext(session_id=1, db=MagicMock())
+    return ToolContext(session_id=1)
 
 
 async def test_grep_returns_matching_lines(tmp_path: Path) -> None:

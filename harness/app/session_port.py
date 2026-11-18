@@ -1,15 +1,16 @@
 """应用层端口：会话存储（SessionStore）。
 
-运行时经它存取会话：加载本轮上下文、追加消息、写压缩快照，会话与轮次的状态读写和加锁，
-执行租约、offset、收尾与回收。端口按运行时实际用到的操作设计，不做整存整取；按职责拆成几个协议，
-每个运行时协作者只依赖自己用到的那一部分，SessionStore 把它们合在一起。
+运行时的请求路径（准入、人工交互的保存与取消、恢复的前半段）与执行包装层经它存取会话：追加消息，会话与轮次的
+状态读写和加锁，执行租约、offset、收尾与回收。lead 回合的执行体不再经它：每个时点是一个经工作单元网关执行的
+事务脚本（runtime/scripts/turn.py，docs/short-transaction-design.md §6.2）。端口按职责拆成几个协议，
+每个协作者只依赖自己用到的那一部分，SessionStore 把它们合在一起。
 
 数据库实现是 session/actions.py 的 DatabaseSessionStore：端口方法与同步 SessionService 的公开方法同名同参，
 经 AsyncSession.run_sync 原样转发（docs/short-transaction-design.md §18 第 2 步的过渡层，端口在第 10 步退役时
 一并删除）；测试用的内存实现在 tests/fixtures/in_memory_session_store.py。
 
-事务约定：存储只写不提交，提交时点由调用方决定（请求阶段的准入、执行体的挂起点与回合终态、
-执行包装层的独立短会话）。存储交出的会话、轮次与消息只承诺运行时读取的字段（StoredSession 等视图）；
+事务约定：存储只写不提交，提交时点由调用方决定（请求阶段的准入、恢复前半段、执行包装层的独立短会话）。
+存储交出的会话、轮次与消息只承诺运行时读取的字段（StoredSession 等视图）；
 传回存储的实体必须是同一个存储交出的实例，实现可以直接改写它们。
 """
 
@@ -45,10 +46,19 @@ class TurnTermination:
 
 @dataclass(frozen=True)
 class MessageDraft:
-    """取消收尾时补写的一条中立形状消息(assistant 中立块数组或 tool 结果 dict)。"""
+    """取消收尾时补写的一条中立形状消息(assistant 中立块数组或 tool 结果 dict)。
+
+    offset 是它所属那次模型调用最早的建块 offset：收尾脚本在锁内读落库水位，不大于水位的已经落库，丢弃。
+    """
 
     role: str
     content: Any
+    offset: int | None = None
+
+
+def drafts_after(drafts: list[MessageDraft], watermark: int) -> list[MessageDraft]:
+    """在途的草稿:所属模型调用的建块 offset 大于落库水位的(不大于的已经落库);没有 offset 的无从判断,丢弃。"""
+    return [draft for draft in drafts if draft.offset is not None and draft.offset > watermark]
 
 
 # 取消方在锁内按需读取未落库内容:只有轮次仍是 running 时才调用。
@@ -130,39 +140,10 @@ class MessageWriter(Protocol):
         turn_id: UUID | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> StoredMessage:
-        """追加一条中立形状的消息；provider、model 只有模型产出的 assistant 消息才传，用于成本归因。"""
-        ...
-
-
-class CompactSnapshotWriter(Protocol):
-    """写压缩快照。"""
-
-    async def save_compact_snapshot(
-        self,
-        session_id: int,
-        messages: list[dict[str, Any]],
-        summary: str,
-        through_message_id: int,
-    ) -> object:
-        """写入一份快照：此后加载上下文时用 messages 替换 through_message_id 及之前的消息。"""
-        ...
-
-
-class TurnContextStore(MessageWriter, CompactSnapshotWriter, Protocol):
-    """本轮上下文：加载、追加消息、写压缩快照。"""
-
-    async def load_context_for_turn(
-        self,
-        turn: StoredTurn,
-        additional_context: str | None = None,
-        rendered_memories: str | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
-        """返回 (可压缩的历史, 本轮消息, 历史水位)。
-
-        历史是最新快照加上水位之后、本轮之前的消息；记忆正文拼在本轮起始用户消息之前，附加上下文
-        拼在其后，两者只进返回值、不落库。水位是历史覆盖到的最后一条消息 ID，没有历史时为 None。
-        """
+        """追加一条中立形状的消息；provider、model 只有模型产出的 assistant 消息才传，用于成本归因；
+        stream_offset 是执行体写入时事件流已折叠到的 offset（落库水位）。"""
         ...
 
 
@@ -351,7 +332,7 @@ class TurnLeaseStore(Protocol):
         ...
 
 
-class SessionStore(TurnContextStore, TurnStateStore, Protocol):
+class SessionStore(MessageWriter, TurnStateStore, Protocol):
     """运行时持有的会话存储：本轮上下文加上会话与轮次状态，再按协作者拆成窄端口分发出去。
 
     不含 TurnLeaseStore：执行包装层按短会话另行取用，它的生命周期不跟随运行时的数据库会话。

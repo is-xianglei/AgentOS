@@ -119,15 +119,13 @@ async def test_auto_compact_snapshot_stores_neutral_shape() -> None:
                 result=ModelTurnResult(text="历史总结"),
             )
 
-    class _FakeSessions:
-        def __init__(self) -> None:
-            self.snapshots: list[list[Any]] = []
+    snapshots: list[list[Any]] = []
 
-        async def save_compact_snapshot(self, session_id, messages, summary, through_message_id):
-            self.snapshots.append(messages)
+    async def save(messages: list[Any], summary: str, through_message_id: int) -> bool:
+        snapshots.append(messages)
+        return True
 
-    repo = _FakeSessions()
-    service = ContextCompaction(repo, llm=_FakeLLM(), threshold=10)
+    service = ContextCompaction(llm=_FakeLLM(), threshold=10)
     history = [
         {"role": "user", "content": "查一下日志"},
         {
@@ -138,11 +136,11 @@ async def test_auto_compact_snapshot_stores_neutral_shape() -> None:
         },
         {"role": "tool", "content": _tool_content("t1", "grep", "X" * 600)},
     ]
-    compacted = await service.maybe_compact(1, history, through_message_id=99)
+    compacted = await service.maybe_compact(1, history, through_message_id=99, save=save)
 
-    assert repo.snapshots == [compacted]
+    assert snapshots == [compacted]
     # 快照内容是中立形状:纯 user 文本,无任何 provider wire 判别键。
-    serialized = json.dumps(repo.snapshots[0], ensure_ascii=False)
+    serialized = json.dumps(snapshots[0], ensure_ascii=False)
     assert '"type"' not in serialized
     assert "tool_use" not in serialized
     assert compacted == [{"role": "user", "content": "[Conversation compressed.]\n\n历史总结"}]

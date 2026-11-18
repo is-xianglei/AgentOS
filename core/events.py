@@ -516,7 +516,10 @@ class RuntimeEvent:
 
 
 # 执行结束事件允许的状态:取消记为 interrupted 并带 cancelled=true。
-RUN_END_STATUSES = frozenset({"completed", "awaiting_interaction", "failed", "interrupted"})
+# needs_attention：结果未知且不可重放，运行停在需要人工处理（取值原样暴露给前端，docs/short-transaction-design.md P4）。
+RUN_END_STATUSES = frozenset(
+    {"completed", "awaiting_interaction", "failed", "interrupted", "needs_attention"}
+)
 
 
 @dataclass
@@ -525,6 +528,8 @@ class RunEvent:
 
     run_started 是每次执行写入 Stream 的第一帧;run_end 在本次执行全部事件
     (含唤醒队友产生的事件)之后写入,订阅方读到即结束本次 SSE。
+    run_resumed 紧跟续跑执行的 run_started:attempt 是执行尝试次数,watermark 是落库水位,
+    订阅方丢弃水位之后已流式显示的内容(上一次尝试没落库的部分,续跑会重新产出)。
     """
 
     type: str
@@ -533,11 +538,17 @@ class RunEvent:
     status: str | None = None
     cancelled: bool = False
     expired: bool = False
+    attempt: int | None = None
+    watermark: int | None = None
     sequence: int | None = None
 
     @classmethod
     def run_started(cls, turn_id: str, session_id: int) -> RunEvent:
         return cls(type="run_started", turn_id=turn_id, session_id=session_id)
+
+    @classmethod
+    def run_resumed(cls, turn_id: str, *, attempt: int, watermark: int) -> RunEvent:
+        return cls(type="run_resumed", turn_id=turn_id, attempt=attempt, watermark=watermark)
 
     @classmethod
     def run_end(
@@ -568,6 +579,10 @@ class RunEvent:
             data["cancelled"] = True
         if self.expired:
             data["expired"] = True
+        if self.attempt is not None:
+            data["attempt"] = self.attempt
+        if self.watermark is not None:
+            data["watermark"] = self.watermark
         if self.sequence is not None:
             data["sequence"] = self.sequence
         return data

@@ -1,10 +1,11 @@
 """取消收尾:从 turn 渲染状态还原主代理尚未落库的消息,供取消方与执行方在终态事务里补写。
 
-主循环在挂起或完成时才提交,中途取消会回滚本次执行写下的全部 assistant / tool 消息,
-而这些内容已经 emit 到事件流、折叠进 TurnState。本模块据此还原,规则:
-- 只取最近一次 run_started 之后建块的主代理块,更早的块属于已提交的执行;
+执行体按步落库(assistant 消息、工具结果各在自己的工作单元里提交),每条消息记下写入时事件流已折叠到的
+offset(落库水位,session_messages.stream_offset)。取消时在途的内容已 emit 到事件流、折叠进 TurnState,
+本模块据此还原,终态脚本在锁内读水位、丢弃不大于水位的部分(已经落库),只补写在途的(§13.2)。规则:
+- 只取最近一次 run_started 之后建块的主代理块,更早的块属于之前的执行;
 - 某个 tool_result 的 sequence 早于后一个块的建块 sequence 时,后一个块属于下一次 LLM 调用,
-  据此切分成多条 assistant 消息;
+  据此切分成多条 assistant 消息;每条消息带上它那次调用最早的建块 offset,与水位比较;
 - tool_use 只保留已收到完整入参的块(半截流式的 tool_use 丢弃);没有结果的 tool_use
   补一条 is_error 的「已取消」结果,保证历史里 tool_use 与 tool_result 成对;
 - thinking 一律不保存:事件流不携带签名,无签名的思考块对 Anthropic 无法回传;
@@ -21,8 +22,8 @@ from core.events import ActorRole
 from core.run_state import ActorState, Block, TurnState
 from harness.app.session_port import MessageDraft
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
+from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
 
-CANCELLED_TOOL_OUTPUT = "用户取消了本轮执行，该工具调用未完成，结果未知。"
 
 
 def extract_unsaved_messages(state: TurnState) -> list[MessageDraft]:
@@ -91,11 +92,14 @@ def _round_messages(blocks: list[Block]) -> list[MessageDraft]:
     if not text and not tool_blocks:
         return []
 
+    # 一次调用最早的建块 offset:收尾脚本据此与落库水位比较,整次调用要么已落库、要么在途。
+    offset = min(block.sequence for block in blocks if block.sequence is not None)
     tool_calls = [tool_call for _, tool_call in tool_blocks]
-    drafts = [MessageDraft("assistant", AssistantMessage.from_turn(text, tool_calls).to_content())]
+    content = AssistantMessage.from_turn(text, tool_calls).to_content()
+    drafts = [MessageDraft("assistant", content, offset)]
     for block, tool_call in tool_blocks:
         result = _tool_result(tool_call, block.result)
-        drafts.append(MessageDraft("tool", result.to_content()))
+        drafts.append(MessageDraft("tool", result.to_content(), offset))
     return drafts
 
 

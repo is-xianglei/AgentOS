@@ -30,8 +30,7 @@ from session.service import SessionService
 from team.models import TeamMemberRecord, TeamMessageRecord
 from team.service import TeamService
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg, team_pg_env
-from tools.service import ToolService, apply_tool
+from tests.fixtures.team_pg import TeamPg, apply_tool, insert_tool_call, team_pg_env
 
 pytestmark = pytest.mark.anyio
 
@@ -246,8 +245,8 @@ async def test_lead_message_inside_turn_starts_member_activation(env) -> None:
     async with env.sessions() as lead_db:
         # lead 回合的长事务里执行工具：先插入 tool_calls，对会话行持 KEY SHARE 直到回合提交。
         await lead_db.run_sync(
-            lambda db: ToolService(db).start_call(
-                env.session_id, "SendMessage", {"recipient": "reviewer"}
+            lambda db: insert_tool_call(
+                db, env.session_id, "SendMessage", {"recipient": "reviewer"}
             )
         )
         args = SendMessageInput(sender="lead", recipient="reviewer", content="再看一遍")
@@ -307,7 +306,7 @@ async def test_child_row_insert_does_not_block_session_state_locks(env) -> None:
     async with env.sessions() as holder:
         # 另一个事务插入子表行未提交：外键检查对会话行持 KEY SHARE（队友周期执行工具时即如此）。
         await holder.run_sync(
-            lambda db: ToolService(db).start_call(env.session_id, "Read", {"file_path": "a.txt"})
+            lambda db: insert_tool_call(db, env.session_id, "Read", {"file_path": "a.txt"})
         )
         async with env.sessions() as db:
             locked = await _within(

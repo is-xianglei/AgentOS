@@ -14,11 +14,9 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel
-
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunBus, StreamBus
-from core.events import ErrorInfo, StreamEvent, TeamRef, teammate_actor
+from core.events import ErrorInfo, RunEvent, StreamEvent, TeamRef, teammate_actor
 from harness.app.loop import (
     LoopExit,
     LoopPolicy,
@@ -28,38 +26,29 @@ from harness.app.loop import (
     run_react_loop,
 )
 from harness.app.ports import ToolCallReviewer
-from harness.app.tool_set import ToolSet
 from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
-from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, tool_use_ids
-from harness.domain.roles.teammate import Teammate, is_identity_block
-from harness.domain.tool import (
-    ReconcileVerdict,
-    Reconcilable,
-    ReplayPolicy,
-    ScriptReader,
-    ToolContext,
-    ToolOutput,
-    TransactionalTool,
+from harness.domain.messages import (
+    AssistantMessage,
+    ToolCall,
+    ToolResult,
+    dangling_tool_calls,
+    tool_use_ids,
 )
+from harness.domain.roles.teammate import Teammate, is_identity_block
+from harness.domain.tool import ToolCaller, ToolContext, ToolOutput
+from runtime.calls import RunCalls, resolve_dangling
 from runtime.scripts.activation import (
-    TeammateCall,
     abandon_activation,
     append_activation_step,
-    apply_teammate_tool,
     begin_activation_round,
     end_activation_cycle,
     fail_activation,
-    fail_teammate_call,
-    finish_teammate_call,
     load_activation,
     read_member_status,
-    record_teammate_result,
-    reject_teammate_call,
-    settle_teammate_call,
-    start_teammate_call,
 )
+from runtime.scripts.calls import MemberResults
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.subagent import (
@@ -71,7 +60,8 @@ from runtime.subagent import (
     execute_reviewed_tool_calls,
 )
 from team.service import CycleOutcome, MemberView
-from tools.actions import CallSite, ToolGateway
+from tools.actions import ToolGateway
+from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
@@ -107,160 +97,13 @@ class ActivationRef:
         """周期收尾与激活终态：可能结束激活，与投递在成员行锁上握手（§8.3）。"""
         return RunFence("activation", self.activation_id, self.owner, lock="terminal")
 
+    def caller(self, member_name: str) -> ToolCaller:
+        """账本里的发起方：本次激活里的这个成员。"""
+        return ToolCaller.teammate(self.activation_id, member_name)
+
 
 class _Abandoned(Exception):
     """续跑时遇到结果未知、不可重放的工具调用，激活已转需要人工处理。"""
-
-
-class TeammateCalls:
-    """队友工具调用的落库方式：工具网关的 CallBinding 与结果收尾（ToolResultSink）。
-
-    执行前绑定当前调用（审核后的入参），网关里的每个落库动作是一个带激活围栏的工作单元，调用记录与
-    结果行同一次提交，事务型工具的业务写入也在其中；没经网关的调用（被拒、预算耗尽）在收尾时只写结果行。
-    """
-
-    def __init__(
-        self,
-        uow: UnitOfWork,
-        ref: ActivationRef,
-        *,
-        agent_id: int | None,
-        policies: ToolSet,
-    ) -> None:
-        self._uow = uow
-        self._ref = ref
-        self._agent_id = agent_id
-        self._policies = policies
-        self._current: ToolCall | None = None
-        # 已在网关里写过结果行的调用 ID。
-        self._written: str | None = None
-
-    @property
-    def db(self) -> None:
-        """队友不持有长事务会话。"""
-        return None
-
-    @property
-    def read(self) -> ScriptReader:
-        return self._uow.read
-
-    def bind(self, tool_call: ToolCall) -> None:
-        self._current = tool_call
-        self._written = None
-
-    def call_for(self, tool_call: ToolCall) -> TeammateCall:
-        ref = self._ref
-        return TeammateCall(
-            session_id=ref.session_id,
-            member_id=ref.member_id,
-            activation_id=ref.activation_id,
-            tool_use_id=tool_call.id,
-            tool_name=tool_call.tool_name,
-            arguments=tool_call.arguments,
-            source=self._policies.source_of(tool_call.tool_name),
-            agent_id=self._agent_id,
-        )
-
-    def ledger(self, site: CallSite) -> _TeammateLedger:
-        if self._current is None or self._current.tool_name != site.tool_name:
-            raise AgentException.message(
-                "队友的工具调用没有绑定到当前调用", {"tool_name": site.tool_name}
-            )
-        return _TeammateLedger(self._uow, self._ref.fence, self.call_for(self._current), self)
-
-    def mark_written(self, tool_use_id: str) -> None:
-        self._written = tool_use_id
-
-    async def settle(self, tool_call: ToolCall, output: str, is_error: bool) -> None:
-        written = self._written == tool_call.id
-        self._current = None
-        self._written = None
-        if written:
-            return
-        await self._uow.write(
-            self._ref.fence,
-            record_teammate_result,
-            self.call_for(tool_call),
-            ToolOutput(text=output, is_error=is_error),
-        )
-
-    async def record_applied(self, tool_call: ToolCall, output: ToolOutput) -> None:
-        """续跑时对账确认已生效的调用：补成功的调用记录与结果行，不再执行。"""
-        await self._uow.write(
-            self._ref.fence,
-            settle_teammate_call,
-            self.call_for(tool_call),
-            tool_call.arguments,
-            output,
-        )
-
-
-class _TeammateLedger:
-    """一次队友工具调用的 CallLedger：每个落库动作一个带激活围栏的工作单元，结果行随记录一起写。"""
-
-    def __init__(
-        self,
-        uow: UnitOfWork,
-        fence: RunFence,
-        call: TeammateCall,
-        owner: TeammateCalls,
-    ) -> None:
-        self._uow = uow
-        self._fence = fence
-        self._call = call
-        self._owner = owner
-        self._input_args: dict[str, Any] = {}
-
-    def _written(self) -> None:
-        self._owner.mark_written(self._call.tool_use_id)
-
-    async def reject(self, tool_name: str, input_args: dict[str, Any], message: str) -> None:
-        await self._uow.write(self._fence, reject_teammate_call, self._call, input_args, message)
-        self._written()
-
-    async def start(self, tool_name: str, input_args: dict[str, Any]) -> object:
-        self._input_args = input_args
-        return await self._uow.write(self._fence, start_teammate_call, self._call, input_args)
-
-    async def fail(self, ref: object, message: str) -> None:
-        assert isinstance(ref, int)
-        await self._uow.write(
-            self._fence, fail_teammate_call, self._call, ref, self._input_args, message
-        )
-        self._written()
-
-    async def finish(self, ref: object, output: ToolOutput) -> None:
-        assert isinstance(ref, int)
-        await self._uow.write(self._fence, finish_teammate_call, self._call, ref, output)
-        self._written()
-
-    async def settle(self, tool_name: str, input_args: dict[str, Any], output: ToolOutput) -> None:
-        await self._uow.write(self._fence, settle_teammate_call, self._call, input_args, output)
-        self._written()
-
-    async def apply(
-        self,
-        tool: TransactionalTool,
-        args: BaseModel,
-        ctx: ToolContext,
-        tool_name: str,
-        input_args: dict[str, Any],
-    ) -> ToolOutput:
-        try:
-            output = await self._uow.write(
-                self._fence, apply_teammate_tool, self._call, input_args, tool, args, ctx
-            )
-        except LeaseLostError:
-            raise
-        except Exception as exc:
-            # 业务写入已随它的工作单元回滚：另记一笔失败的调用与错误结果，再把异常交给调用方。
-            await self._uow.write(
-                self._fence, fail_teammate_call, self._call, None, input_args, str(exc)
-            )
-            self._written()
-            raise
-        self._written()
-        return output
 
 
 @dataclass
@@ -271,7 +114,7 @@ class _Activation:
     member: MemberView
     plan: TeammatePlan
     teammate: Teammate
-    calls: TeammateCalls
+    calls: RunCalls
     run: SubAgentLoopRun
     assembler: TurnEventAssembler
     step: AgentStep
@@ -314,6 +157,7 @@ class TeammateLoopPolicy(LoopPolicy[str]):
             work.ref.member_id,
             work.ref.activation_id,
             work.teammate.identity_block(),
+            work.calls.offset(),
         )
         work.messages.extend({"role": role, "content": content} for role, content in start.rows)
 
@@ -343,6 +187,7 @@ class TeammateLoopPolicy(LoopPolicy[str]):
             phase,
             getattr(work.plan.llm, "provider", None),
             work.run.model_settings.model_id or None,
+            work.calls.offset(),
         )
         work.messages.append({"role": "assistant", "content": content})
 
@@ -404,6 +249,13 @@ class TeammateRunner:
         )
         work = self._prepare(ref, plan, state.member, state.history)
         resume = state.phase
+        if state.attempt > 1:
+            # 续跑：订阅方据此丢弃水位之后已流式显示、上一次尝试没落库的内容（§6.3、P3）。
+            await self._bus.emit(
+                RunEvent.run_resumed(
+                    str(ref.activation_id), attempt=state.attempt, watermark=state.watermark
+                )
+            )
         try:
             for index in range(TEAMMATE_MAX_CYCLES_PER_ACTIVATION):
                 last_cycle = index == TEAMMATE_MAX_CYCLES_PER_ACTIVATION - 1
@@ -471,7 +323,17 @@ class TeammateRunner:
             role=member.role,
             memory_prefix=plan.memory_prefix,
         )
-        calls = TeammateCalls(self.uow, ref, agent_id=spec.agent_id, policies=plan.policies)
+        bus = self._bus
+        calls = RunCalls(
+            self.uow,
+            session_id=ref.session_id,
+            caller=ref.caller(member.name),
+            target=MemberResults(ref.member_id, ref.activation_id),
+            fence=lambda: ref.fence,
+            offset=lambda: bus.folded_offset,
+            agent_id=spec.agent_id,
+            policies=plan.policies,
+        )
         gateway = ToolGateway.from_registry(
             calls,
             plan.tool_registry,
@@ -575,40 +437,45 @@ class TeammateRunner:
         )
         return outcome
 
-    async def execute(self, work: _Activation, tool_calls: list[ToolCall]) -> None:
-        """审核并逐个执行工具调用，结果经 TeammateCalls 落库后再追加到内存历史。"""
+    async def execute(
+        self,
+        work: _Activation,
+        tool_calls: list[ToolCall],
+        existing: dict[str, LedgerEntry] | None = None,
+    ) -> None:
+        """审核并逐个执行工具调用，记录与结果行经 RunCalls 落库后再追加到内存历史。
+
+        existing 是续跑时沿用的账本记录（按 tool_use id）：再执行一次而不是新记意图。
+        """
         await execute_reviewed_tool_calls(
             work.reviewed(self._reviewer, self._bus),
             tool_calls,
             work.messages,
             budget=work.run.budget,
             results=work.calls,
+            existing=existing,
         )
 
     async def _resume_tools(self, work: _Activation) -> None:
-        """工具阶段续跑（§6.3）：最后一条 assistant 里第一个没有结果的调用之后的都确定没有执行（逐个顺序执行），
-        照常执行；第一个是事务型工具的，效果与结果同一次提交，没有结果就是没执行，直接执行；
-        是 I/O 型的按重放策略：safe 重新执行，reconcile 先对账，never 与查不到的工具转需要人工处理。
-        """
-        dangling = _dangling_calls(work.messages)
+        """工具阶段续跑（§6.3）：最后一条 assistant 里第一个没有结果的调用按账本处理（runtime/calls.py 的
+        resolve_dangling），它之后的都确定没有执行（逐个顺序执行），照常执行。"""
+        _, dangling = dangling_tool_calls(work.messages)
         if not dangling:
             return
         first = dangling[0]
         registry = work.run.tool_registry
         tool = registry.get(first.tool_name) if first.tool_name in registry.names else None
-        if tool is None:
+        resolution = await resolve_dangling(
+            work.calls, tool, first, lambda: self._reconcile_context(work)
+        )
+        if resolution.kind == "abandon":
             await self._abandon(work, first)
-        if not isinstance(tool, TransactionalTool):
-            replay = work.plan.policies.policy_for(first.tool_name).replay
-            if replay is ReplayPolicy.RECONCILE and isinstance(tool, Reconcilable):
-                verdict = await tool.reconcile(first.arguments, self._reconcile_context(work))
-                if verdict.verdict is ReconcileVerdict.UNKNOWN:
-                    await self._abandon(work, first)
-                if verdict.output is not None:
-                    await self._record_applied(work, first, verdict.output)
-                    dangling = dangling[1:]
-            elif replay is not ReplayPolicy.SAFE:
-                await self._abandon(work, first)
+        existing: dict[str, LedgerEntry] = {}
+        if resolution.output is not None:
+            await self._settled(work, first, resolution.output)
+            dangling = dangling[1:]
+        elif resolution.existing is not None:
+            existing[first.id] = resolution.existing
         logger.info(
             "队友激活续跑：接着执行没有结果的工具调用",
             extra={
@@ -617,12 +484,10 @@ class TeammateRunner:
                 "count": len(dangling),
             },
         )
-        await self.execute(work, dangling)
+        await self.execute(work, dangling, existing)
 
-    async def _record_applied(
-        self, work: _Activation, tool_call: ToolCall, output: ToolOutput
-    ) -> None:
-        await work.calls.record_applied(tool_call, output)
+    async def _settled(self, work: _Activation, tool_call: ToolCall, output: ToolOutput) -> None:
+        """续跑时按账本补上了结果行的调用：发 tool_result、追加到内存历史，与落库的一致。"""
         await emit_tool_result(
             self._bus.emit,
             work.run.actor,
@@ -690,27 +555,6 @@ class TeammateRunner:
 
 def history_rows(history: tuple[tuple[str, Any], ...]) -> list[dict[str, Any]]:
     return [{"role": role, "content": content} for role, content in history]
-
-
-def _last_assistant(messages: list[dict[str, Any]]) -> int | None:
-    for index in range(len(messages) - 1, -1, -1):
-        if messages[index].get("role") == "assistant":
-            return index
-    return None
-
-
-def _dangling_calls(messages: list[dict[str, Any]]) -> list[ToolCall]:
-    """最后一条 assistant 消息里还没有配对结果的工具调用，保持原顺序。"""
-    index = _last_assistant(messages)
-    if index is None:
-        return []
-    calls = AssistantMessage.from_content(messages[index]["content"]).tool_calls
-    answered = {
-        ToolResult.from_content(row["content"]).tool_call_id
-        for row in messages[index + 1 :]
-        if row.get("role") == "tool"
-    }
-    return [call for call in calls if call.id not in answered]
 
 
 def _final_text(messages: list[dict[str, Any]]) -> str | None:

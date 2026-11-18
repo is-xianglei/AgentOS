@@ -25,10 +25,13 @@ from core.event_bus import NullStreamBus
 from database import uow as uow_module
 from harness.adapters.tools.builtin.echo import EchoTool
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
+from harness.app.uow_port import RunFence
 from harness.domain.messages import AssistantMessage, ToolCall
-from harness.domain.tool import ToolContext
+from harness.domain.tool import ToolCaller, ToolContext
 from runtime import execution
+from runtime.calls import RunCalls
 from runtime.scripts.activation import append_activation_step, begin_activation_round
+from runtime.scripts.calls import RunCall, TurnResults, start_call
 from session.actions import DatabaseSessionStore
 from session.service import SessionService
 from task.service import TaskService
@@ -42,8 +45,8 @@ from tests.fixtures.team_pg import (
     open_transactions,
     team_pg_env,
 )
-from tools.actions import SessionBinding, ToolGateway
-from tools.service import ToolService
+from tools.actions import ToolGateway
+from tools.service import LedgerCall
 
 pytestmark = pytest.mark.anyio
 
@@ -202,6 +205,7 @@ async def test_second_claimer_gets_unavailable_while_first_teammate_is_working(e
             await release.wait()
 
     await _spawn(env, "a")
+    turn_id = await _start_lead_turn(env)
     runtime = env.team_runtime(_ScriptedLLM(_text("查完了"), before=before))
     settling = asyncio.create_task(env.settle(runtime))
     try:
@@ -218,13 +222,13 @@ async def test_second_claimer_gets_unavailable_while_first_teammate_is_working(e
         claim = await asyncio.wait_for(claim_as_b(), UNBLOCKED_SECONDS)
 
         async def lead_updates() -> None:
-            uow = env.harness().unit_of_work(NullStreamBus())
-            async with env.sessions() as db:
-                gateway = _lead_gateway(env, db, uow_factory=lambda bus: uow)
-                await gateway.run(
-                    env.session_id, "TaskUpdate", {"id": task_id, "description": "lead 补充"}
-                )
-                await db.commit()
+            gateway = _lead_gateway(env, turn_id)
+            await gateway.run(
+                env.session_id,
+                "TaskUpdate",
+                {"id": task_id, "description": "lead 补充"},
+                tool_use_id="lead-1",
+            )
 
         await asyncio.wait_for(lead_updates(), UNBLOCKED_SECONDS)
     finally:
@@ -300,8 +304,11 @@ def execution_clock_past() -> Any:
     return datetime.now(UTC) - timedelta(minutes=5)
 
 
-async def _dangling(env: TeamPg, *calls: ToolCall) -> uuid.UUID:
-    """构造工具阶段中断的现场：认领激活、跑一个轮次边界、落 assistant 消息（含工具调用），然后租约到期。"""
+async def _dangling(env: TeamPg, *calls: ToolCall, started: tuple[str, ...] = ()) -> uuid.UUID:
+    """构造工具阶段中断的现场：认领激活、跑一个轮次边界、落 assistant 消息（含工具调用），然后租约到期。
+
+    started 里的调用已记意图（账本 running、还没有结果）：执行中崩溃，结果未知。
+    """
     await _spawn(env)
     owners = ("crashed-owner",)
     async with env.sessions() as db:
@@ -309,7 +316,9 @@ async def _dangling(env: TeamPg, *calls: ToolCall) -> uuid.UUID:
         await db.commit()
     uow = env.harness().unit_of_work(NullStreamBus())
     fence = _fence(claim.activation_id, claim.owner)
-    await uow.write(fence, begin_activation_round, claim.member_id, claim.activation_id, "身份")
+    await uow.write(
+        fence, begin_activation_round, claim.member_id, claim.activation_id, "身份", None
+    )
     content = AssistantMessage.from_turn("", list(calls)).to_content()
     await uow.write(
         fence,
@@ -320,7 +329,19 @@ async def _dangling(env: TeamPg, *calls: ToolCall) -> uuid.UUID:
         "tools",
         None,
         None,
+        None,
     )
+    policies = env.harness().tools
+    for call in calls:
+        if call.id not in started:
+            continue
+        ledger = LedgerCall(
+            session_id=env.session_id,
+            tool_name=call.tool_name,
+            key=ToolCaller.teammate(claim.activation_id, claim.member_name).key(call.id),
+            replay=policies.policy_for(call.tool_name).replay,
+        )
+        await uow.write(fence, start_call, RunCall(ledger, call, None), call.arguments, None)
     async with env.sessions() as db:
         await db.execute(
             update(TeamActivationRecord)
@@ -338,25 +359,32 @@ def _fence(activation_id: uuid.UUID, owner: str) -> Any:
 
 
 async def test_tools_phase_resume_reruns_safe_and_transactional_calls(env) -> None:
-    """工具阶段续跑：事务型工具缺结果就是没执行，直接执行；safe 的 I/O 型工具重新执行。"""
+    """工具阶段续跑：执行中崩溃的 safe I/O 型工具沿用账本记录再执行一次（执行次数 + 1）；
+    其后的事务型工具缺结果就是没执行，照常执行。"""
     activation_id = await _dangling(
         env,
+        ToolCall(id="e1", tool_name="echo", arguments={"text": "再来一次"}),
         ToolCall(
             id="s1",
             tool_name="SendMessage",
             arguments={"sender": "writer", "recipient": "lead", "content": "进度"},
         ),
-        ToolCall(id="e1", tool_name="echo", arguments={"text": "再来一次"}),
+        started=("e1",),
     )
 
     await env.settle(env.team_runtime(_ScriptedLLM(_text("收尾"))))
 
     rows = await history(env, "writer")
     results = [content for role, content in rows if role == "tool"]
-    assert [(r["tool_use_id"], r["is_error"]) for r in results] == [("s1", False), ("e1", False)]
-    assert results[1]["output"] == "再来一次"
+    assert [(r["tool_use_id"], r["is_error"]) for r in results] == [("e1", False), ("s1", False)]
+    assert results[0]["output"] == "再来一次"
     resumed = await _activation(env, activation_id)
     assert (resumed.status, resumed.attempt) == ("completed", 2)
+    ledger = await env.rows(
+        "SELECT tool_use_id, status, attempt FROM tool_calls WHERE run_id = :a ORDER BY id",
+        a=activation_id,
+    )
+    assert [tuple(row) for row in ledger] == [("e1", "succeeded", 2), ("s1", "succeeded", 1)]
     mails = await env.rows(
         "SELECT content FROM team_messages WHERE session_id = :s AND sender = 'writer' "
         "AND message_type = 'message'",
@@ -371,6 +399,7 @@ async def test_tools_phase_resume_with_never_tool_needs_attention(env) -> None:
         env,
         ToolCall(id="b1", tool_name="Bash", arguments={"command": "rm -rf build"}),
         ToolCall(id="e1", tool_name="echo", arguments={"text": "之后的"}),
+        started=("b1",),
     )
     llm = _ScriptedLLM()
 
@@ -394,6 +423,27 @@ async def test_tools_phase_resume_with_never_tool_needs_attention(env) -> None:
         s=env.session_id,
     )
     assert notice.startswith("[需要人工处理] 工具 Bash 执行中断")
+    # 账本：结果未知的记录改 unknown（未自动重试），没轮到执行的没有记录。
+    ledger = await env.rows(
+        "SELECT tool_use_id, status, attempt FROM tool_calls WHERE run_id = :a", a=activation_id
+    )
+    assert [tuple(row) for row in ledger] == [("b1", "unknown", 1)]
+
+
+async def test_tools_phase_resume_without_intent_runs_never_tool(env) -> None:
+    """账本里没有意图的调用（意图提交之前崩溃）：确定没执行过，不可重放的工具也照常执行，不转人工处理。"""
+    activation_id = await _dangling(
+        env, ToolCall(id="w1", tool_name="Weather", arguments={"city": "北京"})
+    )
+
+    await env.settle(env.team_runtime(_ScriptedLLM(_text("收尾"))))
+
+    activation = await _activation(env, activation_id)
+    assert (activation.status, activation.end_reason) == ("completed", "completed")
+    ledger = await env.rows(
+        "SELECT tool_use_id, status, attempt FROM tool_calls WHERE run_id = :a", a=activation_id
+    )
+    assert [tuple(row) for row in ledger] == [("w1", "succeeded", 1)]
 
 
 # ---------- 收件限额：每批至多 20 条、2 万字 ----------
@@ -430,8 +480,8 @@ async def test_batch_is_cut_by_total_characters_but_always_takes_the_first(env) 
     fence = _fence(claim.activation_id, claim.owner)
 
     member_id, activation_id = claim.member_id, claim.activation_id
-    first = await uow.write(fence, begin_activation_round, member_id, activation_id, "身份")
-    second = await uow.write(fence, begin_activation_round, member_id, activation_id, "身份")
+    first = await uow.write(fence, begin_activation_round, member_id, activation_id, "身份", None)
+    second = await uow.write(fence, begin_activation_round, member_id, activation_id, "身份", None)
 
     def markers(start: Any) -> list[str]:
         return [content[-1] for role, content in start.rows if "消息来自" in content]
@@ -439,20 +489,28 @@ async def test_batch_is_cut_by_total_characters_but_always_takes_the_first(env) 
     assert (markers(first), markers(second)) == (["甲", "乙"], ["丙"])
 
 
-# ---------- lead 回合的长事务开着时调用团队与任务工具 ----------
+# ---------- lead 回合的团队与任务工具：各在 lead 的工作单元里提交 ----------
 
 
-def _lead_gateway(env: TeamPg, db: Any, *, uow_factory: Any = None) -> ToolGateway:
+def _lead_gateway(env: TeamPg, turn_id: uuid.UUID) -> ToolGateway:
+    """lead 本回合的工具网关：账本记在本回合名下、结果行写进本回合的会话消息，每次写带轮次围栏。"""
     harness = env.harness()
-    return ToolGateway.create(
-        SessionBinding(db, uow_factory or harness.unit_of_work),
-        "lead",
-        principal_name="lead",
+    calls = RunCalls(
+        harness.unit_of_work(NullStreamBus()),
+        session_id=env.session_id,
+        caller=ToolCaller.lead(turn_id),
+        target=TurnResults(env.session_id, turn_id),
+        fence=lambda: RunFence("turn", turn_id, LEAD_OWNER),
+        offset=lambda: None,
+        agent_id=None,
         policies=harness.tools,
     )
+    return ToolGateway.create(calls, "lead", principal_name="lead", policies=harness.tools)
 
 
-async def test_lead_long_transaction_does_not_block_team_and_task_tools(env) -> None:
+async def test_lead_team_and_task_tools_commit_in_lead_units_of_work(env) -> None:
+    """lead 的事务型工具：意图、业务写入、账本终态与结果行一次提交，队友激活随即能改同一任务，互不等待；
+    不再有「有效果、没记录」（§7.3 第 5 步的过渡期语义）。"""
     await _spawn(env, "writer")
     task_ids: list[int] = []
 
@@ -481,37 +539,39 @@ async def test_lead_long_transaction_does_not_block_team_and_task_tools(env) -> 
     turn_id = await _start_lead_turn(env)
     # 派生时建的待认领激活先跑完；lead 正忙，空闲通知留给回合自己收。
     await env.settle(runtime)
-
-    async with env.sessions() as lead_db:
-        # lead 回合的长事务：已写消息、已插 tool_calls（对会话行持 KEY SHARE），直到回合结束才提交。
-        store = DatabaseSessionStore(lead_db)
-        await store.add_message(
+    async with env.sessions() as db:
+        message = await DatabaseSessionStore(db).add_message(
             env.session_id, "assistant", [{"kind": "text", "text": "派活"}], turn_id=turn_id
         )
-        await lead_db.run_sync(
-            lambda db: ToolService(db).start_call(env.session_id, "TaskCreate", {"subject": "x"})
-        )
-        gateway = _lead_gateway(env, lead_db)
+        message_id = message.id
+        await db.commit()
+    gateway = _lead_gateway(env, turn_id)
+    sequence = iter(range(1, 100))
 
-        async def run(tool: str, arguments: dict[str, Any]) -> Any:
-            return await asyncio.wait_for(
-                gateway.run(env.session_id, tool, arguments, turn_id=turn_id), UNBLOCKED_SECONDS
-            )
-
-        created = await run("TaskCreate", {"subject": "周报"})
-        task_ids.append(json.loads(created.text)["id"])
-        await run("TaskUpdate", {"id": task_ids[0], "description": "第一次"})
-        await run("TaskUpdate", {"id": task_ids[0], "description": "第二次"})
-        await run("SendMessage", {"sender": "lead", "recipient": "writer", "content": "去完成周报"})
-        await run(
-            "TeamSpawn", {"name": "helper", "role": "助手", "prompt": "帮忙", "agent_type": "Explore"}
+    async def run(tool: str, arguments: dict[str, Any]) -> Any:
+        return await asyncio.wait_for(
+            gateway.run(
+                env.session_id,
+                tool,
+                arguments,
+                tool_use_id=f"lead-{next(sequence)}",
+                message_id=message_id,
+                turn_id=turn_id,
+            ),
+            UNBLOCKED_SECONDS,
         )
-        # 另起的队友激活改 lead 刚建的任务，lead 的长事务还开着。
-        await asyncio.wait_for(env.settle(runtime), LIMIT_SECONDS)
-        task = (
-            await env.rows("SELECT status, description FROM tasks WHERE id = :t", t=task_ids[0])
-        )[0]
-        await lead_db.commit()
+
+    created = await run("TaskCreate", {"subject": "周报"})
+    task_ids.append(json.loads(created.text)["id"])
+    await run("TaskUpdate", {"id": task_ids[0], "description": "第一次"})
+    await run("TaskUpdate", {"id": task_ids[0], "description": "第二次"})
+    await run("SendMessage", {"sender": "lead", "recipient": "writer", "content": "去完成周报"})
+    await run(
+        "TeamSpawn", {"name": "helper", "role": "助手", "prompt": "帮忙", "agent_type": "Explore"}
+    )
+    # 另起的队友激活改 lead 刚建的任务：lead 没有开着的事务，不等任何锁。
+    await asyncio.wait_for(env.settle(runtime), LIMIT_SECONDS)
+    task = (await env.rows("SELECT status, description FROM tasks WHERE id = :t", t=task_ids[0]))[0]
 
     assert (task.status, task.description) == ("completed", "第二次")
     activations = await env.rows(
@@ -524,14 +584,26 @@ async def test_lead_long_transaction_does_not_block_team_and_task_tools(env) -> 
         ("writer", "completed"),
         ("helper", "completed"),
     ]
-    # lead 长事务里的调用记录随回合提交（过渡期：效果已各自提交，记录还在长事务里，§18 第 5 步）。
+    # 账本：每个调用一条记录，带本回合的账本键、发起它的 assistant 消息与重放策略快照，结果行同一次提交。
     records = await env.rows(
-        "SELECT tool_name, status FROM tool_calls WHERE session_id = :s AND agent_id IS NULL "
-        "AND status = 'succeeded' ORDER BY id",
-        s=env.session_id,
+        "SELECT tool_name, status, caller_key, tool_use_id, replay, attempt, message_id "
+        "FROM tool_calls WHERE run_id = :t ORDER BY id",
+        t=turn_id,
     )
-    lead_records = [row.tool_name for row in records][:5]
-    assert lead_records == ["TaskCreate", "TaskUpdate", "TaskUpdate", "SendMessage", "TeamSpawn"]
+    assert [(row.tool_name, row.status, row.caller_key, row.attempt) for row in records] == [
+        ("TaskCreate", "succeeded", "lead", 1),
+        ("TaskUpdate", "succeeded", "lead", 1),
+        ("TaskUpdate", "succeeded", "lead", 1),
+        ("SendMessage", "succeeded", "lead", 1),
+        ("TeamSpawn", "succeeded", "lead", 1),
+    ]
+    assert {row.replay for row in records} == {"safe"}
+    assert {row.message_id for row in records} == {message_id}
+    results = await env.rows(
+        "SELECT content FROM session_messages WHERE turn_id = :t AND role = 'tool' ORDER BY id",
+        t=turn_id,
+    )
+    assert [row.content["tool_use_id"] for row in results] == [f"lead-{i}" for i in range(1, 6)]
 
 
 async def _start_lead_turn(env: TeamPg) -> uuid.UUID:

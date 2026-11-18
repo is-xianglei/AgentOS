@@ -150,7 +150,7 @@ class AgentTool(PydanticTool):
         让默认 Agent 自行改道,而不是让整轮对话失败;被委派方运行中的失败与内置子代理一致,照常上抛。
         """
         # 局部导入：agent.service -> tools.service -> builtin_provider -> 本模块，顶层导入成环。
-        from agent.service import AgentDefinitionService
+        from agent.service import read_runtime_config
 
         # 只有默认 Agent 能委派,深度为 1。user_agent 等档位本就调不到 Agent 工具,
         # 这里再显式拦一次,避免将来工具策略放宽时意外打开多级委派。
@@ -159,12 +159,8 @@ class AgentTool(PydanticTool):
         if ctx.workspace_id is None:
             return self._delegate_error(agent_id, "缺少可信工作区上下文")
         try:
-            config = await ctx.require_db().run_sync(
-                lambda sync_db: AgentDefinitionService(sync_db).get_runtime_config(
-                    ctx.workspace_id,
-                    agent_id,
-                )
-            )
+            # 读脚本：只读短事务，读完即结束，不把事务挂过后面的子代理运行。
+            config = await ctx.require_read()(read_runtime_config, ctx.workspace_id, agent_id)
         except AgentException as exc:
             logger.warning(
                 "委派自建 Agent 失败,目标不可用,会话 ID=%s agent_id=%s 原因=%s",

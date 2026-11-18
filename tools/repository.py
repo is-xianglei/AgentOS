@@ -1,11 +1,19 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from tools.models import ToolCallRecord, ToolRecord
+
+# 账本键的部分唯一索引（uq_tool_calls_run_caller_tool_use）：INSERT … ON CONFLICT 按它判重。
+_LEDGER_KEY_COLUMNS = ("run_id", "caller_key", "tool_use_id")
+_LEDGER_KEY_WHERE = text(
+    "run_id IS NOT NULL AND caller_key IS NOT NULL AND tool_use_id IS NOT NULL"
+)
 
 
 class ToolCatalogRepository:
@@ -188,3 +196,97 @@ class ToolRepository:
         self.db.flush()
         self.db.refresh(record)
         return record
+
+    # ---- 工具效果账本（docs/short-transaction-design.md §7）：条件写，返回是否命中 ----
+
+    def insert_ledger(self, values: dict[str, Any]) -> int | None:
+        """带账本键插入一条调用记录；同一键已有记录时不插入，返回 None（§7.4 冲突即不执行）。"""
+        stmt = (
+            insert(ToolCallRecord)
+            .values(**values)
+            .on_conflict_do_nothing(
+                index_elements=list(_LEDGER_KEY_COLUMNS),
+                index_where=_LEDGER_KEY_WHERE,
+            )
+            .returning(ToolCallRecord.id)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def claim_ledger(
+        self,
+        record_id: int,
+        *,
+        from_status: str,
+        attempt: int,
+        input_args: dict[str, Any],
+    ) -> int | None:
+        """CAS 回到 running 并把执行次数加一：from_status 与 attempt 都对上才命中，返回新的执行次数。"""
+        stmt = (
+            update(ToolCallRecord)
+            .where(
+                ToolCallRecord.id == record_id,
+                ToolCallRecord.status == from_status,
+                ToolCallRecord.attempt == attempt,
+            )
+            .values(status="running", attempt=ToolCallRecord.attempt + 1, input_args=input_args)
+            .returning(ToolCallRecord.attempt)
+            .execution_options(synchronize_session=False)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def settle_ledger(
+        self,
+        record_id: int,
+        attempt: int,
+        *,
+        status: str,
+        output_data: Any,
+        error_message: str | None,
+    ) -> bool:
+        """本次执行的结果：只在记录仍是 running 且执行次数是本次时写入。"""
+        stmt = (
+            update(ToolCallRecord)
+            .where(
+                ToolCallRecord.id == record_id,
+                ToolCallRecord.status == "running",
+                ToolCallRecord.attempt == attempt,
+            )
+            .values(
+                status=status,
+                output_data=output_data,
+                error_message=error_message,
+                finished_at=datetime.now(UTC),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return (self.db.execute(stmt).rowcount or 0) > 0
+
+    def list_ledger(
+        self,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_ids: Sequence[str],
+    ) -> list[ToolCallRecord]:
+        stmt = select(ToolCallRecord).where(
+            ToolCallRecord.run_id == run_id,
+            ToolCallRecord.caller_key == caller_key,
+            ToolCallRecord.tool_use_id.in_(list(tool_use_ids)),
+        )
+        return list(self.db.scalars(stmt))
+
+    def close_ledger(
+        self,
+        run_id: UUID,
+        *,
+        from_status: str,
+        status: str,
+        message: str,
+    ) -> int:
+        """运行收尾：这个运行里仍处于 from_status 的记录改为终态（执行中 → unknown，等待审批 → rejected）。"""
+        stmt = (
+            update(ToolCallRecord)
+            .where(ToolCallRecord.run_id == run_id, ToolCallRecord.status == from_status)
+            .values(status=status, error_message=message, finished_at=datetime.now(UTC))
+            .execution_options(synchronize_session=False)
+        )
+        return self.db.execute(stmt).rowcount or 0

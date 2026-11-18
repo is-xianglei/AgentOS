@@ -26,7 +26,7 @@ from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from harness.domain.tool import ScopedGrant, ToolBinding, ToolProfile, select_scoped
 from model_service.policy import TURBO_ALLOWED_TOOLS
 from team.service import TeamService
-from tools.actions import SessionBinding, ToolGateway, UnitOfWorkFactory
+from tools.actions import CallBinding, ToolGateway
 
 # Team 会话的成员由名单固定：本回合可见工具去掉建团队与派生队友，按名查策略的全集不裁。
 TEAM_SESSION_HIDDEN_TOOLS: tuple[str, ...] = ("TeamCreate", "TeamSpawn")
@@ -74,11 +74,10 @@ class TurnConfiguration:
     @classmethod
     def for_lead(
         cls,
-        db: AsyncSession,
+        binding: CallBinding | None,
         *,
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
-        unit_of_work: UnitOfWorkFactory | None,
         resolved: ResolvedScope | None = None,
         mode_slug: str = "standard",
         delegate_catalog: str | None = None,
@@ -90,17 +89,16 @@ class TurnConfiguration:
     ) -> TurnConfiguration:
         """默认 Agent（会话未绑定自建 Agent）：完整工具集，可以委派。
 
-        tools 是组装根注入的平台工具集；subagents 是 Agent 工具用的子代理启动器，None 表示本回合
-        不能启动子代理（Agent 工具被调用时报错）；unit_of_work 按事件总线构造属于本执行的工作单元网关，
-        事务型工具与读库经它，None 表示本回合不能执行事务型工具（被调用时报错）；
+        binding 是本回合工具调用的落库方式（执行体的 RunCalls：账本与结果行经本执行的工作单元），
+        None 表示网关不能执行工具（请求路径只用配置做校验）；tools 是组装根注入的平台工具集；
+        subagents 是 Agent 工具用的子代理启动器，None 表示本回合不能启动子代理（Agent 工具被调用时报错）；
         resolved 为 None 表示只用平台工具；team_roster 非空表示 Team 会话。
         """
         return cls._assemble(
-            db,
+            binding,
             tools=tools,
             resolved=resolved,
             subagents=subagents,
-            unit_of_work=unit_of_work,
             mode_slug=mode_slug,
             agent=None,
             delegate_catalog=delegate_catalog,
@@ -114,12 +112,11 @@ class TurnConfiguration:
     @classmethod
     def for_agent(
         cls,
-        db: AsyncSession,
+        binding: CallBinding | None,
         agent: AgentRuntimeConfig,
         *,
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
-        unit_of_work: UnitOfWorkFactory | None,
         resolved: ResolvedScope | None = None,
         mode_slug: str = "standard",
         model: ResolvedModel | None = None,
@@ -129,11 +126,10 @@ class TurnConfiguration:
     ) -> TurnConfiguration:
         """绑定自建 Agent 的会话：工具与 Skill 以 Agent 配置为准，不能再委派（委派深度为 1）。"""
         return cls._assemble(
-            db,
+            binding,
             tools=tools,
             resolved=resolved,
             subagents=subagents,
-            unit_of_work=unit_of_work,
             mode_slug=mode_slug,
             agent=agent,
             delegate_catalog=None,
@@ -147,12 +143,11 @@ class TurnConfiguration:
     @classmethod
     def _assemble(
         cls,
-        db: AsyncSession,
+        binding: CallBinding | None,
         *,
         tools: ToolSet,
         resolved: ResolvedScope | None,
         subagents: SubAgentLauncher | None,
-        unit_of_work: UnitOfWorkFactory | None,
         mode_slug: str,
         agent: AgentRuntimeConfig | None,
         delegate_catalog: str | None,
@@ -205,7 +200,7 @@ class TurnConfiguration:
                 visible=frozenset(tool.name for tool in visible_scoped),
             )
         gateway = ToolGateway.from_registry(
-            SessionBinding(db, unit_of_work),
+            binding,
             tools,
             profile,
             principal_name=principal_name,
@@ -300,14 +295,14 @@ async def configure_turn(
     models: ModelResolver,
     tools: ToolSet,
     subagents: SubAgentLauncher | None,
-    unit_of_work: UnitOfWorkFactory | None,
+    binding: CallBinding | None,
     injected: ModelClient | None = None,
     resolved: ResolvedScope | None = None,
 ) -> TurnConfiguration:
-    """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
+    """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界；db 只用来读配置（读完由调用方结束事务）。
 
-    models、tools、subagents、unit_of_work 由运行时转交组装根注入的模型解析器、平台工具集、子代理启动器
-    与工作单元网关工厂。
+    models、tools、subagents 由运行时转交组装根注入的模型解析器、平台工具集与子代理启动器；
+    binding 是执行体的工具调用落库方式，请求路径为 None（网关只做校验，不能执行工具）。
     injected 是构造运行时注入的客户端：此时不解析模型，模型参数取客户端自带的默认值，
     也不改压缩模型与阈值，但 Agent 绑定、委派目录与工具边界照常计算。
     resolved 是后台执行体本回合解析出的作用域工具；None 表示只用平台工具（请求路径不解析）。
@@ -329,7 +324,6 @@ async def configure_turn(
         "tools": tools,
         "resolved": resolved,
         "subagents": subagents,
-        "unit_of_work": unit_of_work,
         "mode_slug": mode_slug,
         "model": model,
         "compact_model": compact_model,
@@ -342,7 +336,7 @@ async def configure_turn(
         delegate_catalog = await load_delegate_catalog(db, workspace_id)
         team_roster = await load_team_roster(db, session)
         return TurnConfiguration.for_lead(
-            db,
+            binding,
             delegate_catalog=delegate_catalog,
             team_roster=team_roster,
             **model_fields,
@@ -355,7 +349,7 @@ async def configure_turn(
             session_agent_id,
         )
     )
-    return TurnConfiguration.for_agent(db, agent, **model_fields)
+    return TurnConfiguration.for_agent(binding, agent, **model_fields)
 
 
 def _scoped_binding(agent: AgentRuntimeConfig | None, mode_slug: str) -> ToolBinding:

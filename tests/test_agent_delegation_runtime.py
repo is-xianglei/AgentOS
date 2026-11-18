@@ -6,13 +6,12 @@
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 
 from agent.service import AgentRuntimeConfig, DelegateCatalogEntry
-from core.events import ORCHESTRATOR_ACTOR
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.domain.memory import MemoryRecall
 from harness.domain.messages import ToolCall
@@ -21,8 +20,16 @@ from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from harness.domain.roles.assistant import Assistant
 from harness.domain.tool import ToolOutput
 from runtime.agent import AgentRuntime
+from runtime.tool_execution import default_tool_budget
 from runtime.turn_config import TurnConfiguration
-from tests.fixtures.harness_factory import make_agent_runtime, platform_tools
+from tests.fixtures.harness_factory import (
+    StubUnitOfWork,
+    loop_unit_of_work,
+    make_agent_runtime,
+    make_lead_execution,
+    platform_tools,
+    run_lead_loop,
+)
 from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
@@ -76,28 +83,17 @@ def test_empty_delegate_catalog_is_not_injected(catalog: str | None) -> None:
 
 
 def _loop_runtime(llm: _FakeLLM, delegate_catalog: str | None) -> AgentRuntime:
-    """真实 __init__ 的非极速运行时，换掉 _run_llm_loop 用到的数据库、会话、记忆与 Plan 依赖。"""
-    db: Any = RunSyncSession()
-    db.commit = AsyncMock()
-    runtime = make_agent_runtime(db, workspace_id=2, llm=llm)
+    """真实 __init__ 的非极速运行时；回合配置带上目录，压缩换成替身。"""
+    runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=llm)
     runtime.configuration = TurnConfiguration.for_lead(
-        db,
+        None,
         tools=platform_tools(),
         subagents=None,
-        unit_of_work=None,
         delegate_catalog=delegate_catalog,
         model=runtime.configuration.model,
         database_model=True,
     )
-    runtime.bus = SimpleNamespace(emit=AsyncMock())
-    runtime.sessions = SimpleNamespace(
-        load_context_for_turn=AsyncMock(return_value=([], [], 1)),
-        add_message=AsyncMock(return_value=SimpleNamespace(id=99)),
-    )
-    runtime.memory = SimpleNamespace(recall=AsyncMock(return_value=None))
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=None))
     runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock(return_value=[]))
-    runtime._apply_stop_hooks = AsyncMock(return_value=None)
     return runtime
 
 
@@ -106,15 +102,17 @@ async def test_run_llm_loop_injects_loaded_catalog_only(
     monkeypatch: pytest.MonkeyPatch,
     catalog: str | None,
 ) -> None:
-    monkeypatch.setattr("runtime.lead_loop.SkillService.get_catalog", Mock(return_value=""))
     llm = _FakeLLM()
     runtime = _loop_runtime(llm, catalog)
 
-    result = await runtime._run_llm_loop(
-        1,
-        SimpleNamespace(system_prompt=None),
+    result = await run_lead_loop(
+        runtime,
+        SimpleNamespace(id=1, system_prompt=None),
         SimpleNamespace(id=uuid4(), session_id=1, user_id=1, workspace_id=2),
-        None,
+        uow=loop_unit_of_work(),
+        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        memory=SimpleNamespace(recall=AsyncMock(return_value=None)),
+        stop_hooks=AsyncMock(return_value=None),
     )
 
     assert result.completed_message_id == 99
@@ -219,14 +217,17 @@ async def test_no_workspace_or_no_enabled_agent_means_no_catalog(
 # ---------- _execute_tool_calls:透传本轮实际生效的工具名单 ----------
 
 
-def _tool_runtime(monkeypatch: pytest.MonkeyPatch, active_plan: Any) -> tuple[AgentRuntime, list]:
-    """真实 __init__ 的 lead 运行时;Plan 状态、动态权限与工具执行打桩,返回网关调用记录。"""
+def _tool_runtime(monkeypatch: pytest.MonkeyPatch, active_plan: Any) -> tuple[Any, list]:
+    """真实 lead 执行体；Plan 状态与动态权限经网关替身的读脚本交回，工具执行打桩，返回网关调用记录。"""
     runtime = _configure_runtime(2)
-    runtime.plan_records = SimpleNamespace(get_active=AsyncMock(return_value=active_plan))
-    runtime.sessions = SimpleNamespace(add_message=AsyncMock())
-    runtime.bus = SimpleNamespace(emit=AsyncMock())
-    runtime.permission_rules.evaluate = AsyncMock(  # type: ignore[method-assign]
-        return_value="allow"
+    plan = active_plan.content if active_plan is not None else None
+    uow = StubUnitOfWork({"read_active_plan": plan, "evaluate_permission": "allow"})
+    execution = make_lead_execution(
+        runtime,
+        uow=uow,
+        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        session_id=1,
+        turn_id=uuid4(),
     )
     gateway_calls: list[dict[str, Any]] = []
 
@@ -234,20 +235,17 @@ def _tool_runtime(monkeypatch: pytest.MonkeyPatch, active_plan: Any) -> tuple[Ag
         gateway_calls.append({"tool_name": tool_name, **kwargs})
         return ToolOutput.ok("ok")
 
-    monkeypatch.setattr(runtime.configuration.gateway, "run", _gateway_run)
-    return runtime, gateway_calls
+    monkeypatch.setattr(execution.configuration.gateway, "run", _gateway_run)
+    return execution, gateway_calls
 
 
-async def _execute(runtime: AgentRuntime, tool_input: dict[str, Any]) -> None:
-    await runtime._interactions().run_tool_calls(
-        1,
-        SimpleNamespace(),
-        SimpleNamespace(id=uuid4()),
-        ORCHESTRATOR_ACTOR,
+async def _execute(execution: Any, tool_input: dict[str, Any]) -> None:
+    await execution.run_tool_calls(
         99,
         [ToolCall(id="t1", tool_name="Agent", arguments=tool_input)],
-        done_ids=[],
-        additional_context=None,
+        [],
+        None,
+        default_tool_budget(),
     )
 
 

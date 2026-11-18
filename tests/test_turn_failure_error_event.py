@@ -1,7 +1,7 @@
 """主循环通用失败分支:run_end(failed) 之前补发 error 事件,且不向客户端泄漏内部异常细节。
 
-驱动真实的 _produce、_mark_abnormal_end 与 RunStreamBus(本地事件流后端),只替换数据库、
-会话服务与主循环;收尾按 execution._finish 的顺序关闭总线并写入 run_end,
+驱动真实的 lead 执行体(LeadExecution.run_turn:失败收尾经终态脚本)与 RunStreamBus(本地事件流后端),
+只替换工作单元网关(按脚本名模拟轮次状态)与主循环;收尾按 execution._finish 的顺序关闭总线并写入 run_end,
 从事件流读出的帧序列即 SSE 订阅方看到的顺序。
 """
 
@@ -10,21 +10,22 @@ import json
 import logging
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunStreamBus
-from core.events import ORCHESTRATOR_ACTOR, RunEvent
+from core.events import ORCHESTRATOR_ACTOR, RunEvent, RuntimeEvent
 from core.run_events import LocalRunEventStore
 from core.run_state import TurnState, fold_all, restore
 from harness.app.ports import ModelCallError, ModelConnectionError, ModelStatusError
-from runtime import agent as agent_module
-from runtime.agent import AgentRuntime, TurnLoopResult
+from runtime import lead as lead_module
 from runtime.execution import run_end_status
-from runtime.turn_config import TurnConfiguration
-from tests.fixtures.harness_factory import NullLeadWaker, platform_tools
+from runtime.lead import LeadExecution
+from runtime.lead_loop import TurnLoopResult
+from session.service import SessionView, TurnMessage, TurnStart, TurnView
+from tests.fixtures.harness_factory import make_agent_runtime, make_lead_execution
 
 pytestmark = pytest.mark.anyio
 
@@ -64,56 +65,76 @@ class _Offsets:
         return offset
 
 
-class _Db:
+class _Turn:
+    """替身轮次与会话:状态由网关替身按脚本改写。"""
+
     def __init__(self) -> None:
-        self.commits = 0
-        self.rollbacks = 0
-
-    async def commit(self) -> None:
-        self.commits += 1
-
-    async def rollback(self) -> None:
-        self.rollbacks += 1
+        self.id = uuid4()
+        self.status = "running"
+        self.session_status = "running"
 
 
-class _Sessions:
-    """替身 SessionService:覆盖 _produce 与 _mark_abnormal_end 用到的方法,状态改在内存对象上。"""
+class _Uow:
+    """工作单元网关替身:按脚本名模拟终态脚本的效果与围栏(轮次已不在执行中、租约丢失时抛 LeaseLostError)。"""
 
     def __init__(
         self,
+        turn: _Turn,
         *,
-        lock_error: Exception | None = None,
+        lease_lost: bool = False,
         persist_error: Exception | None = None,
     ) -> None:
-        self.session = SimpleNamespace(id=_SID, title="标题", status="running")
-        self.turn = SimpleNamespace(id=uuid4(), session_id=_SID, status="running")
-        self.lock_error = lock_error
+        self.turn = turn
+        self.lease_lost = lease_lost
         self.persist_error = persist_error
-        self.set_status = self._update_session_status
+        self.scripts: list[str] = []
 
-    async def get_required(self, session_id: int) -> SimpleNamespace:
-        return self.session
+    async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
+        name = script.__name__
+        self.scripts.append(name)
+        if self.lease_lost or self.turn.status != "running":
+            raise LeaseLostError("执行租约已失效")
+        if name == "fail_turn":
+            if self.persist_error is not None:
+                raise self.persist_error
+            self.turn.status = self.turn.session_status = "failed"
+        elif name == "complete_turn":
+            self.turn.status, self.turn.session_status = "completed", "idle"
+        return None
 
-    async def get_turn_required(self, turn_id: UUID) -> SimpleNamespace:
-        return self.turn
+    async def read(self, script: Any, /, *args: Any) -> Any:
+        if script.__name__ == "read_task_snapshot":
+            return RuntimeEvent.task_snapshot(_SID, [], "baseline")
+        return None
 
-    async def lock_owned_turn(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        owner: str,
-    ) -> tuple[SimpleNamespace, SimpleNamespace]:
-        if self.lock_error is not None:
-            raise self.lock_error
-        return self.session, self.turn
 
-    async def mark_turn_status(self, turn: SimpleNamespace, status: str, **kwargs: Any) -> None:
-        if self.persist_error is not None:
-            raise self.persist_error
-        turn.status = status
-
-    async def _update_session_status(self, session: SimpleNamespace, status: str) -> None:
-        session.status = status
+def _start(turn: _Turn) -> TurnStart:
+    session = SessionView(
+        id=_SID,
+        title="标题",
+        status="running",
+        user_id=1,
+        workspace_id=2,
+        mode_slug="standard",
+        agent_id=None,
+        team_definition_id=None,
+        workflow_id=None,
+        model_name=None,
+        model_provider_id=None,
+        thinking_effort="fast",
+        extra={},
+        system_prompt=None,
+    )
+    view = TurnView(
+        id=turn.id,
+        session_id=_SID,
+        user_id=1,
+        workspace_id=2,
+        status="running",
+        origin="user",
+        started_message_id=1,
+    )
+    return TurnStart(session, view, "preparing", 1, (TurnMessage(1, "user", "问题"),), 0)
 
 
 async def _noop(*args: Any, **kwargs: Any) -> None:
@@ -127,55 +148,49 @@ def _raise(exc: BaseException):
     return _fail
 
 
-def _runtime(
+def _execution(
     monkeypatch: pytest.MonkeyPatch,
-    sessions: _Sessions,
+    uow: _Uow,
+    bus: RunStreamBus,
     loop: Any,
-) -> AgentRuntime:
-    """绕过 __init__ 的重依赖;_produce 与 _mark_abnormal_end 保持真实实现。"""
-    runtime = AgentRuntime.__new__(AgentRuntime)
-    runtime.db = _Db()
-    runtime.sessions = sessions
-    runtime.lead_waker = NullLeadWaker()
-    runtime.configuration = TurnConfiguration.for_lead(
-        runtime.db, tools=platform_tools(), subagents=None, unit_of_work=None
+) -> LeadExecution:
+    """真实的执行体;主循环与 UserPromptSubmit hook 换成替身。"""
+    runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=object())
+    monkeypatch.setattr(lead_module, "run_lead_turn", loop)
+    monkeypatch.setattr(lead_module, "apply_user_prompt_hooks", _noop)
+    return make_lead_execution(
+        runtime, uow=uow, bus=bus, session_id=_SID, turn_id=uow.turn.id, owner=_OWNER
     )
-    monkeypatch.setattr(runtime, "_resolve_scope", _noop)
-    monkeypatch.setattr(runtime, "_configure_agent", _noop)
-    monkeypatch.setattr(runtime, "_apply_user_prompt_hooks", _noop)
-    monkeypatch.setattr(runtime, "_run_llm_loop", loop)
-    monkeypatch.setattr(
-        agent_module,
-        "TaskSnapshots",
-        lambda db, bus: SimpleNamespace(emit_snapshot=_noop),
-    )
-    return runtime
 
 
 async def _drive(
-    runtime: AgentRuntime,
-    sessions: _Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+    uow: _Uow,
+    loop: Any,
     *,
     raises: type[BaseException] | None = None,
+    configure: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """按 execution._run/_finish 的顺序执行:run_started → body → close → run_end。
 
     返回事件流中的全部事件与最后一次 projection。
     """
-    turn_key = str(sessions.turn.id)
+    turn_key = str(uow.turn.id)
     store = LocalRunEventStore(maxlen=5000)
     counter = _Counter()
     bus = RunStreamBus(store, turn_key, _Offsets(counter), TurnState())
-    runtime.bind_execution(bus, _OWNER)
+    execution = _execution(monkeypatch, uow, bus, loop)
+    if configure is not None:
+        configure(execution)
     await bus.emit(RunEvent.run_started(turn_key, _SID))
     if raises is None:
-        await runtime._produce(_SID, sessions.turn.id, "问题")
+        await execution.run_turn(_start(uow.turn), "问题", user_prompt=True)
     else:
         with pytest.raises(raises):
-            await runtime._produce(_SID, sessions.turn.id, "问题")
+            await execution.run_turn(_start(uow.turn), "问题", user_prompt=True)
     await bus.close()
     # 与 finish_turn_execution 相同:仍是 running 按中断收尾,run_end 在租约内另取 offset。
-    status = run_end_status(sessions.turn.status)
+    status = run_end_status(uow.turn.status)
     await bus.write_terminal(RunEvent.run_end(turn_key, status), counter.reserve(1))
     capture = await store.capture(turn_key)
     return [event for _, event in capture.entries], capture.projection
@@ -193,16 +208,15 @@ async def test_business_error_emits_error_before_failed_run_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """业务异常:run_end(failed) 之前有一条 error,消息即 AgentException 的中文文案。"""
-    sessions = _Sessions()
+    uow = _Uow(_Turn())
     exc = AgentException.message(
         "Memory Catalog 不能超过 25600 字节",
         {"internal": _SECRET},
     )
-    runtime = _runtime(monkeypatch, sessions, _raise(exc))
 
-    events, _ = await _drive(runtime, sessions)
+    events, _ = await _drive(monkeypatch, uow, _raise(exc))
 
-    assert _types(events) == ["run_started", "session_ready", "error", "run_end"]
+    assert _types(events) == ["run_started", "session_ready", "task_snapshot", "error", "run_end"]
     error, run_end = events[-2], events[-1]
     assert error["actor"] == ORCHESTRATOR_ACTOR.to_dict_compact()
     assert error["session_id"] == _SID
@@ -214,7 +228,7 @@ async def test_business_error_emits_error_before_failed_run_end(
     }
     assert run_end["status"] == "failed"
     assert error["sequence"] < run_end["sequence"]
-    assert (sessions.turn.status, sessions.session.status) == ("failed", "failed")
+    assert (uow.turn.status, uow.turn.session_status) == ("failed", "failed")
     # details 只用于服务端排障,不进入事件流。
     assert _SECRET not in json.dumps(events, ensure_ascii=False)
 
@@ -239,11 +253,10 @@ async def test_internal_error_uses_generic_message(
     exc: Exception,
 ) -> None:
     """非业务异常:客户端只拿到固定文案,原始异常文本只进服务端日志。"""
-    sessions = _Sessions()
-    runtime = _runtime(monkeypatch, sessions, _raise(exc))
+    uow = _Uow(_Turn())
 
-    with caplog.at_level(logging.ERROR, logger="runtime.agent"):
-        events, _ = await _drive(runtime, sessions)
+    with caplog.at_level(logging.ERROR, logger="runtime.lead"):
+        events, _ = await _drive(monkeypatch, uow, _raise(exc))
 
     assert [error["error"] for error in _errors(events)] == [
         {"code": "TURN_FAILED", "message": _GENERIC_MESSAGE, "retriable": False, "fatal": True},
@@ -280,10 +293,9 @@ async def test_transient_llm_error_is_retriable(
     exc: Exception,
 ) -> None:
     """模型服务暂时不可用:retriable=True,文案仍是通用文案,不带上游原文。"""
-    sessions = _Sessions()
-    runtime = _runtime(monkeypatch, sessions, _raise(exc))
+    uow = _Uow(_Turn())
 
-    events, _ = await _drive(runtime, sessions)
+    events, _ = await _drive(monkeypatch, uow, _raise(exc))
 
     assert [error["error"] for error in _errors(events)] == [
         {
@@ -299,10 +311,9 @@ async def test_transient_llm_error_is_retriable(
 
 async def test_snapshot_keeps_turn_error_for_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     """从头 fold 与「projection + 其后事件」两种回放都保留这条错误,刷新续播也能看到。"""
-    sessions = _Sessions()
-    runtime = _runtime(monkeypatch, sessions, _raise(RuntimeError(_SECRET)))
+    uow = _Uow(_Turn())
 
-    events, projection = await _drive(runtime, sessions)
+    events, projection = await _drive(monkeypatch, uow, _raise(RuntimeError(_SECRET)))
 
     replayed = fold_all(TurnState(), events)
     refreshed = restore(projection, events)
@@ -315,52 +326,47 @@ async def test_snapshot_keeps_turn_error_for_replay(monkeypatch: pytest.MonkeyPa
 
 async def test_no_error_when_turn_already_completed(monkeypatch: pytest.MonkeyPatch) -> None:
     """完成状态已提交后唤醒 lead 失败:终态是 completed,不能再补发 fatal error。"""
-    sessions = _Sessions()
+    uow = _Uow(_Turn())
     woken: list[int] = []
 
     async def _loop(*args: Any, **kwargs: Any) -> TurnLoopResult:
         return TurnLoopResult(suspended=False, completed_message_id=1)
 
-    async def _complete(session: Any, turn: Any, message_id: int | None) -> None:
-        turn.status = "completed"
-
     async def _wake_lead(session_id: int) -> None:
         woken.append(session_id)
         raise RuntimeError("团队收件箱读取失败")
 
-    runtime = _runtime(monkeypatch, sessions, _loop)
-    monkeypatch.setattr(runtime, "_complete_turn", _complete)
-    monkeypatch.setattr(runtime.lead_waker, "wake_lead", _wake_lead)
+    def _configure(execution: LeadExecution) -> None:
+        monkeypatch.setattr(execution._lead_waker, "wake_lead", _wake_lead)
 
-    events, _ = await _drive(runtime, sessions)
+    events, _ = await _drive(monkeypatch, uow, _loop, configure=_configure)
 
-    # 回合完成并提交后才唤醒 lead,失败不改写已提交的终态。
+    # 回合完成并提交后才唤醒 lead,失败不改写已提交的终态(终态围栏只认执行中的轮次)。
     assert woken == [_SID]
     assert _errors(events) == []
     assert events[-1]["status"] == "completed"
+    assert uow.scripts == ["complete_turn", "fail_turn"]
 
 
 async def test_no_error_when_lease_lost_while_marking_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """标 failed 时发现租约已被清除:终态与 run_end 归清除方,本次执行不发 error。"""
-    sessions = _Sessions(lock_error=LeaseLostError("执行租约已失效"))
-    runtime = _runtime(monkeypatch, sessions, _raise(RuntimeError("模型调用失败")))
+    uow = _Uow(_Turn(), lease_lost=True)
 
-    events, _ = await _drive(runtime, sessions)
+    events, _ = await _drive(monkeypatch, uow, _raise(RuntimeError("模型调用失败")))
 
     assert _errors(events) == []
-    assert sessions.turn.status == "running"
+    assert uow.turn.status == "running"
 
 
 async def test_error_still_emitted_when_failed_state_not_persisted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """写 failed 的事务本身失败时轮次仍是失败的,用户必须看到 error;run_end 按中断收尾。"""
-    sessions = _Sessions(persist_error=RuntimeError(_SECRET))
-    runtime = _runtime(monkeypatch, sessions, _raise(RuntimeError("模型调用失败")))
+    uow = _Uow(_Turn(), persist_error=RuntimeError(_SECRET))
 
-    events, _ = await _drive(runtime, sessions)
+    events, _ = await _drive(monkeypatch, uow, _raise(RuntimeError("模型调用失败")))
 
     assert [error["error"]["message"] for error in _errors(events)] == [_GENERIC_MESSAGE]
     assert _types(events)[-2:] == ["error", "run_end"]
@@ -369,44 +375,41 @@ async def test_error_still_emitted_when_failed_state_not_persisted(
 
 
 async def test_lease_lost_branch_emits_no_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """LeaseLostError 分支:只回滚,不写终态也不发 error。"""
-    sessions = _Sessions()
-    runtime = _runtime(monkeypatch, sessions, _raise(LeaseLostError("执行租约已失效")))
+    """LeaseLostError 分支:只停止写入,不写终态也不发 error。"""
+    uow = _Uow(_Turn())
 
-    events, _ = await _drive(runtime, sessions)
+    events, _ = await _drive(monkeypatch, uow, _raise(LeaseLostError("执行租约已失效")))
 
     assert _errors(events) == []
-    assert runtime.db.rollbacks == 1
-    assert sessions.turn.status == "running"
+    assert "fail_turn" not in uow.scripts
+    assert uow.turn.status == "running"
 
 
 async def test_cancelled_branch_emits_no_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CancelledError 分支:绑定执行时只回滚并上抛,中断终态由执行包装层收尾。"""
-    sessions = _Sessions()
-    runtime = _runtime(monkeypatch, sessions, _raise(asyncio.CancelledError()))
+    """CancelledError 分支:原样上抛,中断终态由执行包装层按落库水位收尾。"""
+    uow = _Uow(_Turn())
 
-    events, _ = await _drive(runtime, sessions, raises=asyncio.CancelledError)
+    events, _ = await _drive(
+        monkeypatch, uow, _raise(asyncio.CancelledError()), raises=asyncio.CancelledError
+    )
 
     assert _errors(events) == []
-    assert runtime.db.rollbacks == 1
+    assert "fail_turn" not in uow.scripts
     assert events[-1]["status"] == "interrupted"
 
 
-async def test_suspension_committed_failure_emits_no_error(
+async def test_suspended_turn_is_not_completed_or_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """挂起已提交后发布交互事件失败:轮次已在等待交互,只回滚,不按失败处理。"""
-    sessions = _Sessions()
+    """挂起已由挂起脚本提交(交互事件随提交发出):执行体不完成、不按失败处理。"""
+    uow = _Uow(_Turn())
 
-    async def _loop(session_id: int, session: Any, turn: Any, *args: Any) -> TurnLoopResult:
-        turn.status = "awaiting_interaction"
+    async def _loop(*args: Any, **kwargs: Any) -> TurnLoopResult:
+        uow.turn.status = "awaiting_interaction"
         return TurnLoopResult(suspended=True, interaction=SimpleNamespace())
 
-    runtime = _runtime(monkeypatch, sessions, _loop)
-    monkeypatch.setattr(runtime, "_emit_interaction", _raise(RuntimeError("交互事件发布失败")))
-
-    events, _ = await _drive(runtime, sessions)
+    events, _ = await _drive(monkeypatch, uow, _loop)
 
     assert _errors(events) == []
-    assert (runtime.db.commits, runtime.db.rollbacks) == (1, 1)
+    assert uow.scripts == []
     assert events[-1]["status"] == "awaiting_interaction"

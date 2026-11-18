@@ -1,7 +1,10 @@
-"""主 Agent 运行时：请求阶段准入、后台执行体与回合终态。
+"""主 Agent 运行时：请求阶段准入、人工交互的请求路径与恢复的前半段，以及后台执行的装配。
 
+后台执行体是 runtime/lead.py 的 LeadExecution：不持有数据库会话，每个时点经工作单元网关落库
+（docs/short-transaction-design.md §6.2）。本运行时只在准备阶段用自己的数据库会话读回合配置（读完即结束事务），
+恢复人工交互时在它上面完成前半段（加锁读暂停点、应用已保存的响应）并提交，之后的工具与主循环都在事务之外。
 回合配置（模型、工具边界、Agent 绑定、委派目录）见 turn_config，工具执行见 tool_execution，
-人工交互的挂起、恢复与取消见 interaction_flow，回合循环见 lead_loop；运行时按组合调用它们。
+人工交互的请求路径与恢复前半段见 interaction_flow，回合循环见 lead_loop。
 """
 
 from __future__ import annotations
@@ -16,14 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentDefinitionService
 from core.errors import AgentException, LeaseLostError
-from core.event_bus import NullStreamBus, RunStreamBus, StreamBus
-from core.events import (
-    ORCHESTRATOR_ACTOR,
-    Actor,
-    ErrorInfo,
-    RuntimeEvent,
-    StreamEvent,
-)
+from core.event_bus import NullStreamBus, RunBus, RunStreamBus
+from core.events import ORCHESTRATOR_ACTOR, ErrorInfo, RuntimeEvent, StreamEvent
 from harness.app.agent_service import ExecutionHandle
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
@@ -31,40 +28,37 @@ from harness.app.ports import (
     LeadInbox,
     LeadWaker,
     ModelClient,
-    ModelConnectionError,
     ModelResolver,
-    ModelStatusError,
     ResolvedModel,
     SubAgentLauncher,
     ToolCallReviewer,
 )
-from harness.app.session_port import SessionStore, StoredSession, StoredTurn
+from harness.app.session_port import SessionStore, StoredSession
 from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
-from harness.domain.budget import ToolCallBudget
-from harness.domain.memory import MemoryWriteTicket, TurnRef
+from harness.app.uow_port import UnitOfWork
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.subagent import AgentType
-from harness.domain.tool import ScopedGrant, ToolScope
-from hooks import HookContext, HookEvent, get_hook_registry
+from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope
 from interaction.actions import InteractionRecords
 from interaction.models import RuntimeSuspensionRecord
-from permission.actions import PermissionRules
 from plan.actions import PlanRecords
+from runtime.calls import RunCalls
 from runtime.execution import cancel_turn, launch_turn_execution, lease_seconds, new_lease_owner
 from runtime.interaction_flow import (
     RESUME_CANCEL_QUESTION,
     RESUME_REPLAY_FINISHED,
     RESUME_REPLAY_PENDING,
     InteractionFlow,
-    SuspendedInteraction,
+    ResumeBatch,
 )
-from runtime.lead_loop import LeadLoopDeps, TurnLoopResult, run_lead_turn
+from runtime.lead import LeadExecution, LeadRun, TurnFences, fail_unprepared
+from runtime.scripts.calls import TurnResults
+from runtime.scripts.turn import load_turn_start
 from runtime.subagent import SessionFactory, TeammateLaunch
-from runtime.tool_execution import LeadToolExecutor
 from runtime.turn_config import TurnConfiguration, configure_turn
-from task.actions import TaskSnapshots
+from session.service import TurnClaim, TurnStart
 from team.service import TeamService
 from team_definition.service import TeamDefinitionService, TeamLaunchRoster
 from tools.actions import ToolCallRecords, UnitOfWorkFactory
@@ -72,29 +66,8 @@ from tools.actions import ToolCallRecords, UnitOfWorkFactory
 logger = logging.getLogger(__name__)
 
 
-def _turn_failure_info(exc: Exception) -> ErrorInfo:
-    """主循环失败时推给客户端的错误信息。
-
-    只有 AgentException 的消息是面向用户的业务文案;其余异常的 str() 可能含连接串、
-    上游原始响应等内部细节,一律换成固定文案,详情只进服务端日志。
-    """
-    if isinstance(exc, AgentException):
-        return ErrorInfo(code="TURN_FAILED", message=exc.message, fatal=True)
-    transient = isinstance(exc, ModelConnectionError) or (
-        isinstance(exc, ModelStatusError) and (exc.status_code == 429 or exc.status_code >= 500)
-    )
-    if transient:
-        return ErrorInfo(
-            code="TURN_FAILED",
-            message="模型服务暂时不可用，请稍后重试",
-            retriable=True,
-            fatal=True,
-        )
-    return ErrorInfo(code="TURN_FAILED", message="本轮处理失败，请稍后重试", fatal=True)
-
-
 class AgentRuntime:
-    """主 Agent 运行时：准入、后台执行体与回合终态，按组合调用回合配置、工具执行与人工交互流程。"""
+    """主 Agent 运行时：准入、人工交互的请求路径与恢复前半段，按组合装配后台执行体。"""
 
     def __init__(
         self,
@@ -103,10 +76,9 @@ class AgentRuntime:
         workspace_id: int | None = None,
         llm: ModelClient | None = None,
         *,
-        reviewer: ToolCallReviewer,
-        memory: MemoryProvider,
+        reviewer_for: Callable[[UnitOfWork], ToolCallReviewer],
+        memory_for: Callable[[UnitOfWork], MemoryProvider],
         sessions: SessionStore,
-        permission_rules: PermissionRules,
         models: ModelResolver,
         tools: ToolSet,
         tool_resolver: TurnToolResolver,
@@ -121,24 +93,23 @@ class AgentRuntime:
         """初始化 Agent 主运行时依赖，具体实现全部由组装根（harness/bootstrap.py）注入。
 
         llm 是注入的模型客户端，注入后不再按会话解析模型，后台重建运行时时随之传递；
-        reviewer 与 permission_rules 共用同一份权限规则；models 按会话解析主模型与压缩模型；
-        tools 是平台工具集，tool_resolver 在后台执行体里每回合解析一次作用域工具；
-        compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
-        subagents 是 Agent 工具用的子代理启动器；unit_of_work 按事件总线构造属于本执行的工作单元网关，
-        事务型工具（任务、团队）与读库经它；lead_waker 在回合完成后唤醒 lead 处理回合期间到达的队友消息
-        （第 7 步由终态脚本建后继回合取代）；lead_inbox 是绑定本数据库会话的 lead 收件箱，
-        session_factory 为后台执行打开独立数据库会话。rebuild 在独立会话里重建运行时：
-        组装根只把构造时显式注入的客户端、记忆与会话存储带进去，默认实现绑定新会话重建。
+        reviewer_for、memory_for 按本执行的工作单元网关构造审核员（权限判定经读脚本）与记忆 Provider；
+        models 按会话解析主模型与压缩模型；tools 是平台工具集，tool_resolver 在后台执行里每回合解析一次
+        作用域工具；compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
+        subagents 是 Agent 工具用的子代理启动器；unit_of_work 按事件总线构造属于本执行的工作单元网关；
+        lead_waker 在回合完成后唤醒 lead 处理回合期间到达的队友消息（第 7 步由终态脚本建后继回合取代）；
+        lead_inbox 是绑定本数据库会话的 lead 收件箱（只剩自动回合的起始消息用，第 7 步删除）；
+        session_factory 为后台执行打开独立数据库会话，rebuild 在其中重建运行时。
         """
         self.db = db
         self.user_id = user_id
         self.workspace_id = workspace_id
         self.llm = llm
         self.sessions = sessions
-        # 压缩快照经会话存储写入；未解析出压缩模型时调用组装根给的工厂现建。
-        self.compact_service = ContextCompaction(self.sessions, default_model=compact_model)
-        self.permission_rules = permission_rules
-        self.reviewer = reviewer
+        # 压缩快照由执行体条件写回；未解析出压缩模型时调用组装根给的工厂现建。
+        self.compact_service = ContextCompaction(default_model=compact_model)
+        self.reviewer_for = reviewer_for
+        self.memory_for = memory_for
         self.interaction_records = InteractionRecords(db)
         self.plan_records = PlanRecords(db)
         self.models = models
@@ -150,34 +121,56 @@ class AgentRuntime:
         self.lead_inbox = lead_inbox
         self._session_factory = session_factory
         self._rebuild = rebuild
-        # 只做调用记录的状态流转，与工具边界无关；工具执行经回合配置里的网关。
+        # 人工交互关联的调用记录（恢复前半段与交互取消，仍在请求或恢复事务里）。
         self.tool_calls = ToolCallRecords(db)
-        self.memory = memory
         # 按会话配置之前的回合配置：默认 Agent、标准模式；注入客户端时模型取客户端自带的默认参数。
         model = None
         if llm is not None:
             model = ResolvedModel.from_client(llm)
         self.configuration = TurnConfiguration.for_lead(
-            db, tools=tools, subagents=subagents, unit_of_work=unit_of_work, model=model
+            None, tools=tools, subagents=subagents, model=model
         )
         # 执行之外(准入、交互取消)没有订阅方,事件直接丢弃;执行内由 bind_execution 替换。
-        self.bus: StreamBus = NullStreamBus()
-        # 当前执行的租约持有者;提交终态前据此隔离已被取消或回收的执行。
+        self.bus: RunBus = NullStreamBus()
+        # 当前执行的租约持有者与它的工作单元网关；未绑定执行时为 None。
         self.lease_owner: str | None = None
+        self.uow: UnitOfWork | None = None
 
     def bind_execution(self, bus: RunStreamBus, lease_owner: str) -> None:
-        """把运行时绑定到一次后台执行的事件流与租约。"""
+        """把运行时绑定到一次后台执行的事件流与租约：工作单元网关属于这次执行。"""
         self.bus = bus
         self.lease_owner = lease_owner
+        self.uow = self.unit_of_work(bus)
+
+    def _require_uow(self) -> UnitOfWork:
+        if self.uow is None:
+            raise AgentException.message("运行时没有绑定执行，不能运行回合")
+        return self.uow
+
+    def _lead_run(self, session_id: int, turn_id: UUID) -> LeadRun:
+        if self.lease_owner is None:
+            raise AgentException.message("运行时没有绑定执行，不能运行回合")
+        if self.user_id is None or self.workspace_id is None:
+            raise AgentException.message("缺少可信用户或工作区上下文")
+        return LeadRun(
+            session_id=session_id,
+            turn_id=turn_id,
+            owner=self.lease_owner,
+            user_id=self.user_id,
+            workspace_id=self.workspace_id,
+        )
 
     async def _configure_agent(
         self,
         session: StoredSession,
         resolved: ResolvedScope | None = None,
+        *,
+        calls: RunCalls | None = None,
     ) -> None:
         """按会话绑定刷新回合配置；解析出压缩模型与阈值时同步给上下文压缩。
 
-        resolved 是后台执行体本回合解析出的作用域工具；请求路径不解析，传 None 只用平台工具。
+        resolved 是后台执行本回合解析出的作用域工具，calls 是执行体的工具调用落库方式；
+        请求路径都不传：只用平台工具，网关只做校验、不能执行工具。
         """
         configuration = await configure_turn(
             self.db,
@@ -187,7 +180,7 @@ class AgentRuntime:
             models=self.models,
             tools=self.tools,
             subagents=self.subagents,
-            unit_of_work=self.unit_of_work,
+            binding=calls,
             injected=self.llm,
             resolved=resolved,
         )
@@ -198,7 +191,7 @@ class AgentRuntime:
         self.configuration = configuration
 
     async def _resolve_scope(self) -> ResolvedScope:
-        """后台执行体每回合解析一次作用域工具，身份取运行时可信的用户与工作区。
+        """后台执行每回合解析一次作用域工具，身份取运行时可信的用户与工作区。
 
         请求路径（start、保存人工响应）不调用：解析远程工具可能要几秒，不能拖慢准入。
         """
@@ -208,25 +201,14 @@ class AgentRuntime:
         return await self.tool_resolver.resolve(scope)
 
     def _interactions(self) -> InteractionFlow:
-        """按当前回合配置、事件总线与各域 Service 组装工具执行者与人工交互流程。"""
-        executor = LeadToolExecutor(
-            configuration=self.configuration,
-            reviewer=self.reviewer,
-            plan_records=self.plan_records,
-            messages=self.sessions,
-            tool_calls=self.tool_calls,
-            bus=self.bus,
-            user_id=self.user_id,
-            workspace_id=self.workspace_id,
-        )
+        """按当前回合配置、事件总线与各域转发器组装人工交互流程（请求路径与恢复前半段）。"""
         return InteractionFlow(
             db=self.db,
             configuration=self.configuration,
-            executor=executor,
             sessions=self.sessions,
+            messages=self.sessions,
             interaction_records=self.interaction_records,
             plan_records=self.plan_records,
-            permission_rules=self.permission_rules,
             tool_calls=self.tool_calls,
             bus=self.bus,
             user_id=self.user_id,
@@ -417,115 +399,6 @@ class AgentRuntime:
             body=body,
         )
 
-    async def _fence_lease(self, session_id: int, turn_id: UUID) -> None:
-        """提交终态前按「会话 → 轮次」加锁并确认租约仍属于本次执行。
-
-        已被用户取消或被回收时抛 LeaseLostError,避免覆盖清除方写下的终态。
-        lease_owner 为空表示运行时未绑定执行(单元测试直接驱动),不做隔离。
-        """
-        if self.lease_owner is not None:
-            await self.sessions.lock_owned_turn(session_id, turn_id, self.lease_owner)
-
-    async def _produce(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        user_content: str,
-        *,
-        user_prompt: bool = True,
-    ) -> None:
-        """后台执行体:准入已提交,跑完整流程并把事件 emit 到 bus;收尾由执行包装层负责。
-
-        user_prompt 为 False 表示由队友消息触发的自动回合,起始消息不是用户输入,不触发 UserPromptSubmit。
-        """
-        turn: StoredTurn | None = None
-        suspension_committed = False
-        try:
-            session = await self.sessions.get_required(session_id)
-            turn = await self.sessions.get_turn_required(turn_id)
-            await self._configure_agent(session, await self._resolve_scope())
-
-            # Hook 只生成本次模型请求的临时上下文，绝不改写已保存的原始用户消息。
-            # 极速模式与自动回合不触发 Hook。
-            if self.configuration.turbo or not user_prompt:
-                additional_context = None
-            else:
-                additional_context = await self._apply_user_prompt_hooks(
-                    session_id,
-                    turn.id,
-                    user_content,
-                )
-
-            # 会话级控制事件:前端据此拿 session 元信息建立 UI。
-            await self.bus.emit(
-                RuntimeEvent.session_ready(session.id, session.title, session.status)
-            )
-
-            # 首帧任务基线:多轮会话中上一轮建的任务此刻整体推给前端,建立看板基线;
-            # 断线重连后前端也据此重建,无需额外轮询 GET /tasks。
-            await TaskSnapshots(self.db, self.bus).emit_snapshot(session.id, "baseline")
-
-            loop_result = await self._run_llm_loop(
-                session_id,
-                session,
-                turn,
-                additional_context,
-            )
-            if loop_result.suspended:
-                # 暂停点、请求、Session/Turn 状态先提交，再向客户端发布交互事件。
-                await self._fence_lease(session_id, turn.id)
-                await self.db.commit()
-                suspension_committed = True
-                if loop_result.interaction is not None:
-                    await self._emit_interaction(loop_result.interaction)
-                return
-            memory_ticket = await self._complete_turn(
-                session,
-                turn,
-                loop_result.completed_message_id,
-            )
-            if memory_ticket is not None:
-                await self.memory.after_commit(memory_ticket)
-            # 会话已回到 idle 并提交：本回合最后一轮之后才到达的队友消息由自动回合接着处理。
-            await self.lead_waker.wake_lead(session_id)
-        except LeaseLostError:
-            # 已被用户取消或被回收:终态由清除租约的一方写入,这里只放弃未提交的修改。
-            await self.db.rollback()
-            logger.info(
-                "执行租约已失效，放弃本次执行的未提交修改",
-                extra={"session_id": session_id, "turn_id": str(turn_id)},
-            )
-        except asyncio.CancelledError:
-            logger.warning(
-                "会话处理被取消",
-                extra={"session_id": session_id, "turn_id": str(turn_id)},
-            )
-            if suspension_committed or self.lease_owner is not None:
-                # 绑定执行时只回滚:执行包装层的收尾在同一事务里补写半截回答并写终态,
-                # 被隔离时则什么都不写;这里先写 failed 会抢在半截回答之前提交。
-                await self.db.rollback()
-            else:
-                await self._mark_abnormal_end(session_id, turn_id, "interrupted")
-            raise
-        except Exception as exc:
-            logger.exception(
-                "处理会话消息失败",
-                extra={"session_id": session_id, "turn_id": str(turn_id)},
-            )
-            if suspension_committed:
-                await self.db.rollback()
-            elif await self._mark_abnormal_end(session_id, turn_id, "failed"):
-                # 补发 error:否则 SSE 里只有 run_end(failed),用户看不到失败原因。
-                # 先写终态再 emit,与恢复路径一致;此时仍在执行体内、总线未关闭,
-                # run_end 到收尾时才分配 offset,必然排在其后。emit 内部已吞掉写入失败。
-                await self.bus.emit(
-                    StreamEvent.error_event(
-                        ORCHESTRATOR_ACTOR,
-                        session_id,
-                        _turn_failure_info(exc),
-                    )
-                )
-
     async def start_resume(
         self,
         session_id: int,
@@ -582,140 +455,227 @@ class AgentRuntime:
             raise AgentException.message("缺少可信用户或工作区上下文")
         return await self._interactions().cancel(session_id, suspension_id)
 
-    async def _produce_resume(self, session_id: int, request_id: UUID) -> None:
-        """后台恢复执行体:响应已由请求阶段提交,应用 continuation 并续跑主循环。"""
-        turn: StoredTurn | None = None
-        continuation_applied = False
-        idempotent_replay = False
-        terminal_committed = False
+    async def launch_resumed(self, claim: TurnClaim) -> ExecutionHandle:
+        """调度器认领了租约过期的回合（租约已提交）：在独立数据库会话里重建运行时、启动续跑执行。"""
+        session_factory, rebuild = self._session_factory, self._rebuild
+
+        async def body(bus: RunStreamBus) -> None:
+            async with session_factory() as db:
+                runtime = rebuild(db)
+                runtime.bind_execution(bus, claim.owner)
+                await runtime._produce_orphan(claim.session_id, claim.turn_id)
+
+        return await launch_turn_execution(
+            turn_id=claim.turn_id,
+            session_id=claim.session_id,
+            owner=claim.owner,
+            start_offset=claim.start_offset,
+            body=body,
+        )
+
+    async def _fence_lease(self, session_id: int, turn_id: UUID) -> None:
+        """恢复的前半段提交前按「会话 → 轮次」加锁并确认租约仍属于本次执行。
+
+        已被用户取消或被回收时抛 LeaseLostError,避免覆盖清除方写下的终态。
+        """
+        if self.lease_owner is not None:
+            await self.sessions.lock_owned_turn(session_id, turn_id, self.lease_owner)
+
+    async def _prepare_execution(
+        self,
+        start: TurnStart,
+        resolved: ResolvedScope,
+        fences: TurnFences,
+    ) -> LeadExecution:
+        """准备阶段（§6.2 preparing）：按会话解析回合配置，读配置用本运行时的数据库会话，读完即结束事务；
+        作用域工具已在读事务之外解析好。之后的执行体不持有数据库会话。"""
+        calls = self.turn_calls(fences, start.session.agent_id, resolved.policies)
         try:
-            # 所有恢复者都按 Session -> Suspension 的顺序重新加锁。竞争者会在首个
-            # 恢复事务提交后读取最新状态，不会重复应用工具或 Plan Mode 副作用。
-            session = await self.sessions.lock_required(session_id)
-            # 恢复同样重新解析，回合内的工具集冻结在新的回合配置里。
-            await self._configure_agent(session, await self._resolve_scope())
-            interactions = self._interactions()
-            point = await interactions.load_resume_point(session_id, request_id)
-            turn, suspension = point.turn, point.suspension
-            step = interactions.resume_step(session_id, session, point)
+            await self._configure_agent(start.session, resolved, calls=calls)
+        finally:
+            # 读配置的事务到此为止：执行体在事务之外调模型、执行工具。
+            await self.db.rollback()
+        return self.lead_execution(fences, calls)
 
-            if step == RESUME_REPLAY_PENDING:
-                idempotent_replay = True
-                await self.db.commit()
-                interaction = await interactions.pending_interaction(session_id)
-                await self._emit_interaction(interaction)
-                return
-            if step == RESUME_CANCEL_QUESTION:
-                await interactions.cancel_question(session_id, session, point)
-                await self._fence_lease(session_id, turn.id)
-                await self.db.commit()
-                continuation_applied = True
-                terminal_committed = True
-                await self._emit_resume_end(session, session_id, "user_cancelled")
-                return
-            if step == RESUME_REPLAY_FINISHED:
-                # 暂停点已终结：相同响应只重放结束事件。
-                idempotent_replay = True
-                await self.db.commit()
-                await self._emit_resume_end(
-                    session,
-                    session_id,
-                    f"interaction_{suspension.status}",
-                )
-                return
+    def turn_calls(
+        self,
+        fences: TurnFences,
+        agent_id: int | None,
+        policies: ToolSet,
+    ) -> RunCalls:
+        """本回合工具调用的落库方式：账本记在本回合名下，结果行写进本回合的会话消息，写带本回合的围栏。"""
+        run = fences.run
+        return RunCalls(
+            self._require_uow(),
+            session_id=run.session_id,
+            caller=ToolCaller.lead(run.turn_id),
+            target=TurnResults(run.session_id, run.turn_id),
+            fence=fences.checkpoint,
+            offset=lambda: self.bus.folded_offset,
+            agent_id=agent_id,
+            policies=policies,
+        )
 
+    def lead_execution(self, fences: TurnFences, calls: RunCalls) -> LeadExecution:
+        """按当前回合配置装配执行体：审核员与记忆 Provider 按本执行的工作单元网关现建。"""
+        uow = self._require_uow()
+        return LeadExecution(
+            fences=fences,
+            uow=uow,
+            bus=self.bus,
+            configuration=self.configuration,
+            calls=calls,
+            reviewer=self.reviewer_for(uow),
+            memory=self.memory_for(uow),
+            compaction=self.compact_service,
+            lead_waker=self.lead_waker,
+        )
+
+    async def _begin(
+        self, session_id: int, turn_id: UUID
+    ) -> tuple[TurnStart, LeadExecution] | None:
+        """读现场、解析作用域工具、准备执行体；准备阶段失败时按回合失败收尾并返回 None。"""
+        uow = self._require_uow()
+        run = self._lead_run(session_id, turn_id)
+        try:
+            start = await uow.read(load_turn_start, session_id, turn_id)
+            resolved = await self._resolve_scope()
+            execution = await self._prepare_execution(start, resolved, TurnFences(run))
+        except LeaseLostError:
             logger.info(
-                "人工交互已恢复执行",
-                extra={
-                    "session_id": session_id,
-                    "turn_id": str(turn.id),
-                    "kind": point.request.kind,
-                    "suspension_id": str(suspension.id),
-                },
+                "执行租约已失效，放弃本次执行",
+                extra={"session_id": session_id, "turn_id": str(turn_id)},
             )
-            pending_budget = InteractionFlow.restored_budget(suspension)
-            interaction = await interactions.apply_and_continue(
-                session_id,
-                session,
-                turn,
-                point.request,
-                suspension,
-                budget=pending_budget,
-            )
-            if interaction is not None:
-                await self._fence_lease(session_id, turn.id)
-                await self.db.commit()
-                await self._emit_interaction(interaction)
-                return
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await fail_unprepared(uow, self.bus, run, exc)
+            return None
+        return start, execution
 
-            await interactions.mark_resumed(session, turn, suspension)
-            await self._fence_lease(session_id, turn.id)
-            await self.db.commit()
-            continuation_applied = True
-            await self.bus.emit(
-                RuntimeEvent.session_ready(session.id, session.title, session.status)
-            )
+    async def _produce(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        user_content: str,
+        *,
+        user_prompt: bool = True,
+    ) -> None:
+        """后台执行:准入已提交,准备好执行体后跑完整回合;收尾由执行包装层负责。
 
-            loop_result = await self._run_llm_loop(
-                session_id,
-                session,
-                turn,
-                suspension.continuation_payload.get("additional_context"),
-                budget=pending_budget,
-            )
-            if loop_result.suspended:
-                await self._fence_lease(session_id, turn.id)
-                await self.db.commit()
-                if loop_result.interaction is not None:
-                    await self._emit_interaction(loop_result.interaction)
-                return
-            memory_ticket = await self._complete_turn(
-                session,
-                turn,
-                loop_result.completed_message_id,
-            )
-            if memory_ticket is not None:
-                await self.memory.after_commit(memory_ticket)
-            await self.lead_waker.wake_lead(session_id)
+        user_prompt 为 False 表示由队友消息触发的自动回合,起始消息不是用户输入,不触发 UserPromptSubmit。
+        """
+        prepared = await self._begin(session_id, turn_id)
+        if prepared is None:
+            return
+        start, execution = prepared
+        await execution.run_turn(start, user_content, user_prompt=user_prompt)
+
+    async def _produce_orphan(self, session_id: int, turn_id: UUID) -> None:
+        """调度器认领的续跑执行：按最后提交的阶段接着跑（§6.3）。"""
+        prepared = await self._begin(session_id, turn_id)
+        if prepared is None:
+            return
+        start, execution = prepared
+        await execution.resume(start)
+
+    async def _produce_resume(self, session_id: int, request_id: UUID) -> None:
+        """后台恢复执行:响应已由请求阶段提交;前半段在本运行时的数据库会话里应用响应并提交,
+        后半段由执行体在事务之外执行已批准的工具与本批剩余的工具,再回到主循环。"""
+        try:
+            # 解析作用域工具走网络：先于加锁，不把网络往返放进恢复事务。
+            resolved = await self._resolve_scope()
+            outcome = await self._apply_interaction_response(session_id, request_id, resolved)
         except LeaseLostError:
             await self.db.rollback()
             logger.info(
                 "执行租约已失效，放弃本次恢复执行的未提交修改",
-                extra={"session_id": session_id, "turn_id": str(turn.id if turn else "")},
+                extra={"session_id": session_id},
             )
+            return
         except asyncio.CancelledError:
-            if terminal_committed or not continuation_applied or self.lease_owner is not None:
-                # 绑定执行的中断终态与半截回答由执行包装层收尾,原因同 _produce。
-                await self.db.rollback()
-            else:
-                await self._mark_abnormal_end(
-                    session_id,
-                    turn.id if turn else None,
-                    "interrupted",
-                )
+            # 前半段没提交就回滚:暂停点仍是 resuming,同一响应可重放;中断终态由执行包装层负责。
+            await self.db.rollback()
             raise
         except Exception:
-            logger.exception(
-                "恢复人工交互轮次失败",
-                extra={"session_id": session_id, "turn_id": str(turn.id if turn else "")},
-            )
-            if terminal_committed or idempotent_replay or not continuation_applied:
-                # 保持 session=awaiting_interaction / suspension=resuming，允许相同响应重放。
-                await self.db.rollback()
-                await self.bus.emit(
-                    StreamEvent.error_event(
-                        ORCHESTRATOR_ACTOR,
-                        session_id,
-                        ErrorInfo(
-                            code="INTERACTION_RESUME_FAILED",
-                            message="人工交互响应已保存，但恢复执行失败，可重试该响应。",
-                            retriable=True,
-                            fatal=True,
-                        ),
-                    )
+            logger.exception("恢复人工交互轮次失败", extra={"session_id": session_id})
+            # 保持 session=awaiting_interaction / suspension=resuming，允许相同响应重放。
+            await self.db.rollback()
+            await self.bus.emit(
+                StreamEvent.error_event(
+                    ORCHESTRATOR_ACTOR,
+                    session_id,
+                    ErrorInfo(
+                        code="INTERACTION_RESUME_FAILED",
+                        message="人工交互响应已保存，但恢复执行失败，可重试该响应。",
+                        retriable=True,
+                        fatal=True,
+                    ),
                 )
-            else:
-                await self._mark_abnormal_end(session_id, turn.id if turn else None, "failed")
+            )
+            return
+        if outcome is None:
+            return
+        execution, batch = outcome
+        await execution.continue_interaction(batch)
+
+    async def _apply_interaction_response(
+        self,
+        session_id: int,
+        request_id: UUID,
+        resolved: ResolvedScope,
+    ) -> tuple[LeadExecution, ResumeBatch] | None:
+        """恢复的前半段（第 8 步之前沿用的恢复事务）：加锁读暂停点，重放、取消提问在这里结束；
+        应用响应的写入与本执行的执行体一并准备好，提交之后才执行任何工具。"""
+        # 所有恢复者都按 Session -> Suspension 的顺序重新加锁。竞争者会在首个
+        # 恢复事务提交后读取最新状态，不会重复应用 Plan Mode 等副作用。
+        session = await self.sessions.lock_required(session_id)
+        interactions = self._interactions()
+        point = await interactions.load_resume_point(session_id, request_id)
+        turn, suspension = point.turn, point.suspension
+        # 回合配置带本执行的工具调用落库方式，恢复同样按本回合解析出的作用域工具冻结工具集。
+        fences = TurnFences(self._lead_run(session_id, turn.id))
+        calls = self.turn_calls(fences, session.agent_id, resolved.policies)
+        await self._configure_agent(session, resolved, calls=calls)
+        interactions = self._interactions()
+        step = interactions.resume_step(session_id, session, point)
+
+        if step == RESUME_REPLAY_PENDING:
+            await self.db.commit()
+            interaction = await interactions.pending_interaction(session_id)
+            await interactions.emit(interaction)
+            return None
+        if step == RESUME_CANCEL_QUESTION:
+            await interactions.cancel_question(session_id, session, point)
+            await self._fence_lease(session_id, turn.id)
+            await self.db.commit()
+            await self._emit_resume_end(session, session_id, "user_cancelled")
+            return None
+        if step == RESUME_REPLAY_FINISHED:
+            # 暂停点已终结：相同响应只重放结束事件。
+            await self.db.commit()
+            await self._emit_resume_end(
+                session,
+                session_id,
+                f"interaction_{suspension.status}",
+            )
+            return None
+
+        logger.info(
+            "人工交互已恢复执行",
+            extra={
+                "session_id": session_id,
+                "turn_id": str(turn.id),
+                "kind": point.request.kind,
+                "suspension_id": str(suspension.id),
+            },
+        )
+        batch = await interactions.apply_decision(session_id, turn, point.request, suspension)
+        await self._fence_lease(session_id, turn.id)
+        # 前半段到此提交：之后执行工具的工作单元看得到已提交的计划与「始终允许」规则，也不会等这个事务的锁。
+        await self.db.commit()
+        return self.lead_execution(fences, calls), batch
 
     async def _emit_resume_end(
         self,
@@ -726,162 +686,3 @@ class AgentRuntime:
         """恢复执行不再续跑时补发会话快照与 turn_end，前端据此离开等待交互状态。"""
         await self.bus.emit(RuntimeEvent.session_ready(session.id, session.title, session.status))
         await self.bus.emit(StreamEvent.turn_end(ORCHESTRATOR_ACTOR, session_id, stop_reason, None))
-
-    async def _emit_interaction(self, interaction: SuspendedInteraction) -> None:
-        """挂起事务提交之后发布交互请求事件。"""
-        await self._interactions().emit(interaction)
-
-    async def _run_llm_loop(
-        self,
-        session_id: int,
-        session: StoredSession,
-        turn: StoredTurn,
-        additional_context: str | None,
-        budget: ToolCallBudget | None = None,
-    ) -> TurnLoopResult:
-        """按当前回合配置组装循环协作者，运行一个回合的 ReAct 循环。"""
-        deps = LeadLoopDeps(
-            db=self.db,
-            bus=self.bus,
-            configuration=self.configuration,
-            interactions=self._interactions(),
-            memory=self.memory,
-            plan_records=self.plan_records,
-            sessions=self.sessions,
-            compaction=self.compact_service,
-            stop_hooks=self._apply_stop_hooks,
-            workspace_id=self.workspace_id,
-            lead_inbox=self.lead_inbox,
-        )
-        return await run_lead_turn(deps, session_id, session, turn, additional_context, budget)
-
-    async def _complete_turn(
-        self,
-        session: StoredSession,
-        turn: StoredTurn,
-        completed_message_id: int | None,
-    ) -> MemoryWriteTicket | None:
-        """原子完成 Turn、恢复 Session，并在同一事务里登记回合的记忆写入。
-
-        返回记忆写入回执，调用方在本方法提交之后交给 memory.after_commit。
-        """
-        # 先按「会话 → 轮次」加锁隔离,与取消接口的加锁顺序一致。
-        await self._fence_lease(session.id, turn.id)
-        await self.sessions.mark_turn_status(
-            turn,
-            "completed",
-            completed_message_id=completed_message_id,
-        )
-        await self.sessions.set_status(session, "idle")
-        memory_ticket: MemoryWriteTicket | None = None
-        # 极速模式与自动回合不写入记忆：自动回合的起始消息是队友消息摘要，不是用户的话；
-        # 写入失败由 Provider 自行隔离，不影响下面提交的回合终态。
-        if not self.configuration.turbo and turn.origin == "user":
-            memory_ticket = await self.memory.on_turn_completed(
-                TurnRef(
-                    workspace_id=turn.workspace_id,
-                    user_id=turn.user_id,
-                    session_id=session.id,
-                    turn_id=turn.id,
-                )
-            )
-        # 流式运行需要在生产者生命周期内明确提交最终状态，不能依赖请求收尾。
-        await self.db.commit()
-        logger.debug(
-            "回合完成状态已提交",
-            extra={"session_id": str(session.id), "turn_id": str(turn.id)},
-        )
-        return memory_ticket
-
-    async def _mark_abnormal_end(
-        self,
-        session_id: int | None,
-        turn_id: UUID | None,
-        turn_status: str,
-    ) -> bool:
-        """回滚当前失败事务，再尽力持久化 Turn 和 Session 的异常终态。
-
-        绑定执行时先确认租约仍属于本次执行:用户取消已写下 interrupted+idle,
-        回收已写下终态,都不能被这里覆盖成 failed。
-        返回终态是否归本次执行:租约已失效、轮次缺失或已完成时为 False,
-        调用方据此不再报告失败;写库本身失败时轮次仍是失败的,返回 True。
-        """
-        await self.db.rollback()
-        if session_id is None or turn_id is None:
-            return False
-        try:
-            if self.lease_owner is not None:
-                session, turn = await self.sessions.lock_owned_turn(
-                    session_id, turn_id, self.lease_owner
-                )
-            else:
-                session = await self.sessions.get(session_id)
-                turn = await self.sessions.get_turn(turn_id)
-            if session is None or turn is None or turn.status == "completed":
-                await self.db.rollback()
-                return False
-            await self.sessions.mark_turn_status(turn, turn_status)
-            await self.sessions.set_status(session, "failed")
-            await self.db.commit()
-        except LeaseLostError:
-            await self.db.rollback()
-            logger.info(
-                "执行租约已失效，异常终态由清除租约的一方负责",
-                extra={"session_id": session_id, "turn_id": str(turn_id)},
-            )
-            return False
-        except Exception:
-            await self.db.rollback()
-            logger.exception(
-                "持久化交互轮次异常终态失败",
-                extra={"session_id": session_id, "turn_id": str(turn_id)},
-            )
-        return True
-
-    async def _apply_user_prompt_hooks(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        user_content: str,
-    ) -> str | None:
-        """触发 UserPromptSubmit Hook，仅返回待注入请求副本的临时上下文。"""
-        outcomes = await get_hook_registry().trigger(
-            HookContext(
-                event=HookEvent.USER_PROMPT_SUBMIT,
-                session_id=session_id,
-                actor=ORCHESTRATOR_ACTOR,
-                turn_id=turn_id,
-                user_content=user_content,
-            )
-        )
-        extras = [o.additional_context for o in outcomes if o.additional_context]
-        if extras:
-            return "\n\n".join(extras)
-        return None
-
-    async def _apply_stop_hooks(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        actor: Actor,
-        messages: list[dict[str, Any]] | None = None,
-    ) -> str | None:
-        """触发 Stop hook,返回首个非空 continuation(强制续跑),无则 None。
-
-        messages 为本回合送进 LLM 的完整上下文:Stop hook 需要据此判断这一轮
-        实际做了什么(如改了哪些文件、是否已走过验收),不能只凭会话 ID 猜。
-        """
-        outcomes = await get_hook_registry().trigger(
-            HookContext(
-                event=HookEvent.STOP,
-                session_id=session_id,
-                actor=actor,
-                turn_id=turn_id,
-                messages=messages,
-            )
-        )
-        for outcome in outcomes:
-            if outcome.continuation:
-                return outcome.continuation
-        return None
-

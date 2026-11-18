@@ -1,7 +1,8 @@
 """会话存储端口的内存实现：不连数据库，供测试替换数据库实现 DatabaseSessionStore。
 
-实现运行时主路径用到的 SessionStore 方法：加载本轮上下文、追加消息、写压缩快照，会话与轮次的
-读写与状态流转（含队友消息触发的自动回合），以及执行内认领、隔离租约的最小语义。租约的 offset、心跳与回收（TurnLeaseStore）
+实现运行时请求路径用到的 SessionStore 方法：追加消息，会话与轮次的读写与状态流转（含队友消息触发的自动回合），
+以及认领、隔离租约的最小语义；加载本轮上下文与写压缩快照留给内存工作单元（tests/fixtures/in_memory_uow.py）
+解释 lead 回合的事务脚本时使用。租约的 offset、心跳与回收（TurnLeaseStore）
 属执行包装层，不在这里实现。语义对齐数据库实现：上下文是「最新快照 + 水位之后的消息」，
 记忆正文与附加上下文只拼进返回值，返回的消息内容都是副本，改写它们不影响已存的消息。
 传回的会话与轮次按 ID 换成本存储自己的记录再改写，所以入参只需满足端口视图。
@@ -97,7 +98,7 @@ class InMemorySessionStore:
         """按写入顺序返回会话的 (role, content)，供断言消息序列。"""
         return [(m.role, m.content) for m in self.messages if m.session_id == session_id]
 
-    # ---- TurnContextStore ----
+    # ---- MessageWriter；上下文与快照供内存工作单元（tests/fixtures/in_memory_uow.py）使用 ----
 
     async def add_message(
         self,
@@ -107,6 +108,7 @@ class InMemorySessionStore:
         turn_id: UUID | None = None,
         provider: str | None = None,
         model: str | None = None,
+        stream_offset: int | None = None,
     ) -> MemoryMessage:
         message = MemoryMessage(
             id=len(self.messages) + 1,

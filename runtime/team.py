@@ -30,6 +30,7 @@ from runtime.subagent import (
     TeammatePlan,
 )
 from runtime.teammate import ActivationRef, TeammateRunner
+from session.service import TurnClaim
 from team.models import LEAD_NAME
 from team.service import ActivationClaim, TeamService, render_team_mail
 
@@ -76,6 +77,10 @@ class LeadRuntime(Protocol):
         agent_id: int | None = None,
     ) -> TeammateLaunch:
         """agent_id 非空时按该自建 Agent 的运行配置构造队友规格，此时不看 agent_type。"""
+        ...
+
+    async def launch_resumed(self, claim: TurnClaim) -> ExecutionHandle:
+        """调度器认领了租约过期的 lead 回合：启动续跑执行。"""
         ...
 
 
@@ -142,6 +147,20 @@ class TeamRuntime:
             )
         for session_id in lead_sessions:
             await self.wake_lead(session_id)
+
+    # ----- lead 回合续跑：调度器认领之后启动（第 7 步起同样认领待执行的回合） -----
+
+    async def launch_turn(self, claim: TurnClaim) -> None:
+        """认领已提交：以会话所有者的身份启动续跑执行；启动失败时租约到期后由调度器再认领。"""
+        try:
+            async with self._session_factory() as db:
+                lead = self._lead(db, claim.user_id, claim.workspace_id)
+                await lead.launch_resumed(claim)
+        except Exception:
+            logger.exception(
+                "启动续跑的 lead 回合失败，等待租约过期后重试",
+                extra={"session_id": claim.session_id, "turn_id": str(claim.turn_id)},
+            )
 
     # ----- 队友激活：调度器认领之后启动 -----
 

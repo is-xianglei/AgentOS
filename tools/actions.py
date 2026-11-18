@@ -1,10 +1,9 @@
 """工具执行的动作层：执行身份、执行编排与统一工具网关（docs/short-transaction-design.md §3.1、§7.3）。
 
 ``ToolSet`` 只表示某个运行时可见的工具集合，``ToolExecutor`` 负责能力检查、Hook 与实际执行，
-调用记录写在哪个事务里、事务型工具在哪个工作单元里执行由 ``CallLedger`` 决定：
-- ``SessionCallLedger``：调用方持有长事务（lead 第 6 步、子代理第 9 步之前），调用记录随调用方事务经 run_sync
-  写入；事务型工具在属于本执行、不带围栏的网关里各自一个短事务提交（过渡形态，见 §18 第 5 步）；
-- 队友的工作单元实现在 runtime/teammate.py：调用记录、事务型工具的写入与结果消息同一次提交。
+调用记录与事务型工具的写入落在哪个工作单元里由调用方给的 ``CallBinding`` 决定：lead、子代理、队友共用
+runtime/calls.py 的 RunCalls，每个落库动作是一个工作单元——意图、事务外执行、结果三段（工具效果账本）；
+事务型工具的意图、业务写入与结果同一次提交。
 ``ToolGateway`` 把 profile、可信身份和这两个对象绑定成一个不可绕过的运行时入口，避免主 Agent、SubAgent 和
 Workflow 节点各自拼接执行参数。
 """
@@ -21,8 +20,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
-from core.event_bus import NullStreamBus, RunBus, StreamBus
-from core.events import ORCHESTRATOR_ACTOR, Actor, BusEvent
+from core.event_bus import RunBus, StreamBus
+from core.events import ORCHESTRATOR_ACTOR, Actor
 from harness.app.ports import SubAgentLauncher
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import UnitOfWork
@@ -38,7 +37,7 @@ from harness.domain.tool import (
 )
 from hooks import HookContext, HookEvent, get_hook_registry
 from tools.models import ToolCallRecord
-from tools.service import ToolService, apply_tool
+from tools.service import LedgerEntry, ToolService
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +46,7 @@ type UnitOfWorkFactory = Callable[[RunBus], UnitOfWork]
 
 
 class CallLedger(Protocol):
-    """一次工具调用的落库方式：调用记录写在哪个事务里，事务型工具在哪个工作单元里执行。
+    """一次工具调用的落库方式：调用记录与结果写在哪些工作单元里，事务型工具在哪个工作单元里执行。
 
     ToolExecutor 只按调用的阶段调它；记录与结果写到哪张表、几次提交由实现决定。
     """
@@ -57,7 +56,7 @@ class CallLedger(Protocol):
         ...
 
     async def start(self, tool_name: str, input_args: dict[str, Any]) -> object:
-        """I/O 型工具开始执行前记 running，返回交给 fail / finish 的句柄。"""
+        """I/O 型工具开始执行前记意图（running），返回交给 fail / finish 的句柄。"""
         ...
 
     async def fail(self, ref: object, message: str) -> None:
@@ -86,163 +85,28 @@ class CallLedger(Protocol):
 
 @dataclass(frozen=True)
 class CallSite:
-    """一次工具调用的落库身份：会话、工具名、要复用的调用记录（审批后恢复）、所属 assistant 消息、
-    归属的 Agent、工具来源，以及提交后发事件用的事件总线（没有时事件丢弃）。"""
+    """一次工具调用的落库身份：会话、工具名、模型侧 tool_use id、审核后的入参（结果行用它）、发起它的
+    assistant 消息、账本里已有的记录（审批后执行、safe 重放时非空）、归属的 Agent、工具来源，
+    以及提交后发事件用的事件总线（没有时事件丢弃）。"""
 
     session_id: int
     tool_name: str
-    record: ToolCallRecord | None
+    tool_use_id: str | None
+    arguments: dict[str, Any]
     message_id: int | None
+    existing: LedgerEntry | None
     agent_id: int | None
     source: str | None
     bus: StreamBus | None
 
 
 class CallBinding(Protocol):
-    """工具网关与它所属执行的绑定：调用方的长事务会话（若有）、读库入口与每次调用的落库方式。"""
-
-    @property
-    def db(self) -> AsyncSession | None: ...
+    """工具网关与它所属执行的绑定：读库入口与每次调用的落库方式。"""
 
     @property
     def read(self) -> ScriptReader | None: ...
 
     def ledger(self, site: CallSite) -> CallLedger: ...
-
-
-class SessionBinding:
-    """调用方持有长事务的执行（lead 第 6 步、子代理第 9 步之前）：记录随长事务，事务型工具与读库经工作单元。
-
-    unit_of_work 是组装根给的「按事件总线构造属于本执行的网关」；None 表示本装配不能执行事务型工具与读库
-    （测试里只跑 I/O 型工具的回合配置），调到时抛中文异常，不回落到长事务。
-    """
-
-    def __init__(self, db: AsyncSession, unit_of_work: UnitOfWorkFactory | None) -> None:
-        self._db = db
-        self._unit_of_work = unit_of_work
-
-    @property
-    def db(self) -> AsyncSession:
-        return self._db
-
-    @property
-    def read(self) -> ScriptReader | None:
-        if self._unit_of_work is None:
-            return None
-        # 读脚本不发事件、不失租，事件出口用不上。
-        return self._unit_of_work(NullStreamBus()).read
-
-    def ledger(self, site: CallSite) -> CallLedger:
-        uow = None
-        if self._unit_of_work is not None:
-            uow = self._unit_of_work(_run_bus(site.bus))
-        return SessionCallLedger(
-            self._db,
-            uow=uow,
-            session_id=site.session_id,
-            record=site.record,
-            message_id=site.message_id,
-            agent_id=site.agent_id,
-            source=site.source,
-        )
-
-
-def _run_bus(bus: StreamBus | None) -> RunBus:
-    """不带围栏的写不会失租：调用方的事件总线只用来在提交后发事件，没有时事件丢弃。"""
-    if bus is None:
-        return NullStreamBus()
-    return _EmitOnlyBus(bus)
-
-
-class _EmitOnlyBus:
-    """把调用方的事件总线接到不带围栏的网关上：只转发 emit；失租通知不会发生（没有围栏）。"""
-
-    def __init__(self, bus: StreamBus) -> None:
-        self._bus = bus
-
-    async def emit(self, event: BusEvent) -> None:
-        await self._bus.emit(event)
-
-    def mark_lease_lost(self) -> None:
-        return None
-
-
-class SessionCallLedger:
-    """调用方持有长事务时的落库方式：调用记录随调用方事务（run_sync 过渡写法）。
-
-    事务型工具在属于本执行、不带围栏的网关里各自一个短事务提交，写入立即对其他执行可见（队友不必等 lead
-    回合结束才收到消息），调用方事务从不持有这些写入的行锁，不会与之互等。过渡期语义：效果已提交而调用记录
-    还在长事务里，回合回滚后会出现「有效果、没记录」；第 6 步工具改成意图、执行、结果三段后消除。
-    """
-
-    def __init__(
-        self,
-        db: AsyncSession,
-        *,
-        uow: UnitOfWork | None,
-        session_id: int,
-        record: ToolCallRecord | None,
-        message_id: int | None,
-        agent_id: int | None,
-        source: str | None,
-    ) -> None:
-        self._db = db
-        self._uow = uow
-        self._session_id = session_id
-        self._record = record
-        self._message_id = message_id
-        self._agent_id = agent_id
-        self._source = source
-
-    async def _open(self, tool_name: str, input_args: dict[str, Any]) -> ToolCallRecord:
-        """新建 running 调用记录；已有记录（如审批后恢复）则回到 running 并覆盖入参。"""
-        return await self._db.run_sync(
-            lambda sync_db: ToolService(sync_db).open_call(
-                self._record,
-                self._session_id,
-                tool_name,
-                input_args,
-                source=self._source,
-                message_id=self._message_id,
-                agent_id=self._agent_id,
-            )
-        )
-
-    async def reject(self, tool_name: str, input_args: dict[str, Any], message: str) -> None:
-        record = await self._open(tool_name, input_args)
-        await self.fail(record, message)
-
-    async def start(self, tool_name: str, input_args: dict[str, Any]) -> object:
-        return await self._open(tool_name, input_args)
-
-    async def fail(self, ref: object, message: str) -> None:
-        await self._db.run_sync(lambda sync_db: ToolService(sync_db).fail_call(ref, message))
-
-    async def finish(self, ref: object, output: ToolOutput) -> None:
-        await self._db.run_sync(lambda sync_db: ToolService(sync_db).finish_call(ref, output))
-
-    async def settle(self, tool_name: str, input_args: dict[str, Any], output: ToolOutput) -> None:
-        record = await self._open(tool_name, input_args)
-        await self.finish(record, output)
-
-    async def apply(
-        self,
-        tool: TransactionalTool,
-        args: BaseModel,
-        ctx: ToolContext,
-        tool_name: str,
-        input_args: dict[str, Any],
-    ) -> ToolOutput:
-        if self._uow is None:
-            raise AgentException.message("当前执行没有工作单元，不能执行事务型工具", {"tool_name": tool_name})
-        record = await self._open(tool_name, input_args)
-        try:
-            output = await self._uow.write(None, apply_tool, tool, args, ctx)
-        except Exception as exc:
-            await self.fail(record, str(exc))
-            raise
-        await self.finish(record, output)
-        return output
 
 
 @dataclass(frozen=True)
@@ -318,7 +182,6 @@ class ToolExecutor:
         *,
         ledger: CallLedger,
         read: ScriptReader | None,
-        db: AsyncSession | None = None,
         bus: StreamBus | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
@@ -338,8 +201,7 @@ class ToolExecutor:
 
         这里是三类 actor(orchestrator / subagent / teammate)工具执行的唯一交汇点,
         因此把 PreToolUse / PostToolUse 两个 hook 挂在此处,一处覆盖全部产出者。
-        ledger 决定调用记录与事务型工具的写入落在哪个事务里；read 是 I/O 型工具的读库入口，db 是调用方
-        长事务的会话（只有 lead 专用的 Agent、WritePlan 还在用），两者原样放进工具上下文；
+        ledger 决定调用记录与事务型工具的写入落在哪个工作单元里；read 是 I/O 型工具的读库入口，原样放进工具上下文；
         subagents 是运行时注入的子代理启动器,scoped 是本执行的作用域工具。
         能力拒绝与 Hook 拦截的文本以 ToolOutput.ok 返回,与原先回给模型的结果一致。
         """
@@ -435,7 +297,6 @@ class ToolExecutor:
             tool = self.registry.get(tool_name)
             ctx = ToolContext(
                 session_id=session_id,
-                db=db,
                 bus=bus,
                 turn_id=turn_id,
                 user_id=user_id,
@@ -713,43 +574,16 @@ class ToolGateway:
             raise AgentException.message("工具网关没有绑定执行，不能执行工具")
         return self.binding
 
-    async def start_call(
-        self,
-        session_id: int,
-        tool_name: str,
-        input_args: dict[str, Any],
-        *,
-        message_id: int | None = None,
-        agent_id: int | None = None,
-    ) -> ToolCallRecord:
-        """挂起等待人工交互前先建调用记录（lead 交互流程）；随调用方长事务写入。
-
-        agent_id 是网关绑定的归属；参数保留仅为兼容旧调用点，不能覆盖。工具来源按策略全集查。
-        """
-        db = self._require_binding().db
-        if db is None:
-            raise AgentException.message("当前执行没有长事务会话，不能预建调用记录")
-        source = self.policies.source_of(tool_name)
-        return await db.run_sync(
-            lambda sync_db: ToolService(sync_db).start_call(
-                session_id,
-                tool_name,
-                input_args,
-                source=source,
-                message_id=message_id,
-                agent_id=self.agent_id,
-            )
-        )
-
     async def run(
         self,
         session_id: int,
         tool_name: str,
         input_args: dict[str, Any],
         *,
+        tool_use_id: str | None = None,
         message_id: int | None = None,
+        existing: LedgerEntry | None = None,
         bus: StreamBus | None = None,
-        record: ToolCallRecord | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
         user_id: int | None = None,
@@ -766,15 +600,18 @@ class ToolGateway:
         和 ``agent_id`` 仅为迁移期兼容保留，不能用来扩大网关创建时的能力。
         否则持有一个受限网关的内部调用方可以在执行时临时换成更宽权限。
         ``round_tool_names`` 只会进一步收窄委派出去的子 Agent 的工具，不扩大本网关的能力。
-        record 非空时复用该调用记录（审批通过后复用之前的 awaiting 记录）。
+        tool_use_id 是账本键里的模型侧调用 ID；message_id 是发起它的 assistant 消息（lead 才有）；
+        existing 是账本里已有的记录（审批后执行、safe 重放），None 表示新调用。
         """
         binding = self._require_binding()
         ledger = binding.ledger(
             CallSite(
                 session_id=session_id,
                 tool_name=tool_name,
-                record=record,
+                tool_use_id=tool_use_id,
+                arguments=input_args,
                 message_id=message_id,
+                existing=existing,
                 agent_id=self.context.agent_id,
                 source=self.policies.source_of(tool_name),
                 bus=bus,
@@ -786,7 +623,6 @@ class ToolGateway:
             input_args,
             ledger=ledger,
             read=binding.read,
-            db=binding.db,
             bus=bus,
             actor=actor,
             turn_id=turn_id,
@@ -807,7 +643,7 @@ class ToolGateway:
 
 
 class ToolCallRecords:
-    """工具调用记录的状态流转，与工具边界无关：flush 不提交，随调用方事务生效。
+    """人工交互关联的调用记录（恢复的前半段与交互取消，第 8 步之前仍在请求或恢复事务里）：flush 不提交。
 
     第 2 步过渡期持有调用方的 AsyncSession，在原事务里经 run_sync 调用同步的 ToolService。
     """
@@ -835,12 +671,6 @@ class ToolCallRecords:
         """把调用记录标记为成功并写入输出，用于不经真实执行的合成结果。"""
         return await self.db.run_sync(
             lambda sync_db: ToolService(sync_db).complete_call(record, output)
-        )
-
-    async def mark_call_awaiting(self, record: ToolCallRecord) -> ToolCallRecord:
-        """把调用记录置为等待人工交互。"""
-        return await self.db.run_sync(
-            lambda sync_db: ToolService(sync_db).mark_call_awaiting(record)
         )
 
     async def reject_awaiting_call(self, record: ToolCallRecord, message: str) -> ToolCallRecord:
