@@ -17,6 +17,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
+from core.events import ORCHESTRATOR_ACTOR, BusEvent, RuntimeEvent, StreamEvent
 from core.wake import WakeHint
 from harness.app.session_port import TurnTermination
 from harness.app.tool_set import ToolSet
@@ -33,7 +34,7 @@ from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
 from interaction.service import InteractionService
 from permission.service import PermissionService
 from plan.service import PlanService
-from session.models import SessionTurnRecord
+from session.models import SessionRecord, SessionTurnRecord
 from session.service import SessionService
 from tools.models import ToolCallRecord
 from tools.service import ToolService
@@ -65,13 +66,15 @@ class DecisionInput:
 @dataclass(frozen=True)
 class Decided:
     """决定的结果：start_offset 是决定时轮次已分配到的 offset（跟随方从它之后接着看）；replay 表示同一决定的
-    重放（什么都没改，跟随方按现状订阅）；termination 非空表示提问被取消、回合已中断，调用方补写 run_end。"""
+    重放（什么都没改，跟随方按现状订阅）；termination 非空表示提问被取消、回合已中断，调用方提交后按序补写
+    closing（会话快照与 turn_end，offset 已在脚本里紧排在 run_end 之前分配）再补写 run_end。"""
 
     turn_id: UUID
     session_id: int
     start_offset: int
     replay: bool = False
     termination: TurnTermination | None = None
+    closing: tuple[BusEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -238,13 +241,17 @@ def decide_interaction(db: Session, decision: DecisionInput) -> Outcome[Decided]
     if not interactions.decide(request, suspension, normalized, decision.user_id):
         return Outcome(Decided(turn.id, decision.session_id, start_offset, replay=True))
     if cancel:
-        termination, wake, _ = _cancel(
-            db, turn, suspension.id, _QUESTION_CANCELLED, decision.user_id
+        cancelled = _cancel(
+            db, turn, suspension.id, _QUESTION_CANCELLED, decision.user_id, closing=True
         )
-        return Outcome(
-            Decided(turn.id, decision.session_id, start_offset, termination=termination),
-            wake=wake,
+        decided = Decided(
+            turn.id,
+            decision.session_id,
+            start_offset,
+            termination=cancelled.termination,
+            closing=cancelled.closing,
         )
+        return Outcome(decided, wake=cancelled.wake)
     target, record = _target(db, request, suspension)
     _apply(db, turn, suspension, request, target, record, normalized, decision.user_id)
     wake = sessions.queue_decided_turn(turn)
@@ -267,15 +274,13 @@ def cancel_interaction(
     )
     if turn.status != "awaiting_interaction":
         raise AgentException.message("会话当前没有待处理的人工交互", {"turn_status": turn.status})
-    termination, wake, (suspension, requests) = _cancel(
-        db, turn, suspension_id, _SUSPENSION_CANCELLED, user_id
+    cancelled = _cancel(db, turn, suspension_id, _SUSPENSION_CANCELLED, user_id)
+    result = CancelledInteraction(
+        suspension=SuspensionView.of(cancelled.suspension),
+        termination=cancelled.termination,
+        kinds=tuple(request.kind for request in cancelled.requests),
     )
-    cancelled = CancelledInteraction(
-        suspension=SuspensionView.of(suspension),
-        termination=termination,
-        kinds=tuple(request.kind for request in requests),
-    )
-    return Outcome(cancelled, wake=wake)
+    return Outcome(result, wake=cancelled.wake)
 
 
 def grant_always_allow(
@@ -479,14 +484,35 @@ def _settle(
     SessionService(db).add_message(turn.session_id, "tool", result.to_content(), turn_id=turn.id)
 
 
+@dataclass(frozen=True)
+class _Cancelled:
+    """取消暂停点的结果：轮次终态、后继回合的唤醒提示、取消后的暂停点与请求，以及 run_end 之前补写的收尾事件。"""
+
+    termination: TurnTermination
+    wake: tuple[WakeHint, ...]
+    suspension: RuntimeSuspensionRecord
+    requests: list[Any]
+    closing: tuple[BusEvent, ...]
+
+
+def _closing_events(session: SessionRecord) -> tuple[BusEvent, ...]:
+    """提问被取消、回合不再续跑：补发会话快照与 turn_end，前端据此离开等待交互状态（事件契约只增不改，P3）。"""
+    return (
+        RuntimeEvent.session_ready(session.id, session.title, session.status),
+        StreamEvent.turn_end(ORCHESTRATOR_ACTOR, session.id, "user_cancelled", None),
+    )
+
+
 def _cancel(
     db: Session,
     turn: SessionTurnRecord,
     suspension_id: UUID,
     message: str,
     user_id: int,
-) -> tuple[TurnTermination, tuple[WakeHint, ...], tuple[RuntimeSuspensionRecord, list[Any]]]:
-    """取消暂停点并中断回合；返回轮次终态、后继回合的唤醒提示与取消后的暂停点、请求。"""
+    *,
+    closing: bool = False,
+) -> _Cancelled:
+    """取消暂停点并中断回合；closing 时连同收尾事件的 offset 一起分配（紧排在 run_end 之前）。"""
     sessions = SessionService(db)
     suspension, requests = InteractionService(db).cancel_suspension(
         suspension_id, user_id, session_id=turn.session_id
@@ -512,7 +538,7 @@ def _cancel(
                 {"tool_call_id": record.id, "status": record.status},
             )
     wake = sessions.cancel_interaction_turn(turn.id)
-    termination = sessions.release_turn_for_detached_end(
-        sessions.get_required(turn.session_id), turn
-    )
-    return termination, wake, (suspension, requests)
+    session = sessions.get_required(turn.session_id)
+    events = _closing_events(session) if closing else ()
+    termination = sessions.release_turn_for_detached_end(session, turn, closing=len(events))
+    return _Cancelled(termination, wake, suspension, requests, events)

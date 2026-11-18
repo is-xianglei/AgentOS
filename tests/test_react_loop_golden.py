@@ -872,11 +872,20 @@ class _Fakes:
         return self.world.turn.id
 
     def clear_turn_lease(
-        self, turn_id: UUID, *, owner: str | None = None, reserve_offset: bool = False
+        self,
+        turn_id: UUID,
+        *,
+        owner: str | None = None,
+        reserve_offset: bool = False,
+        closing: int = 0,
     ) -> int | None:
-        """执行之外写了终态（提问被取消）：清残留租约并为补写的 run_end 分配 offset。"""
+        """执行之外写了终态（提问被取消）：清残留租约，为补写的收尾事件与 run_end 分配 offset。"""
         self.world.record(
-            "session.clear_turn_lease", turn_id=turn_id, owner=owner, reserve_offset=reserve_offset
+            "session.clear_turn_lease",
+            turn_id=turn_id,
+            owner=owner,
+            reserve_offset=reserve_offset,
+            closing=closing,
         )
         self.world.turn.lease_owner = None
         return 9
@@ -1691,6 +1700,20 @@ def _main_runtime(case: MainCase, world: _World) -> AgentRuntime:
     return runtime
 
 
+def _detached_end(world: _World) -> Any:
+    """请求路径在决定提交之后补写进事件流的收尾事件（提问被取消时的会话快照与 turn_end）记进本世界的事件；
+    run_end 与其他情况一样不观测（由执行包装层或请求路径写进事件流）。"""
+    bus = _FakeBus(world)
+
+    async def write(
+        run_id: UUID, termination: Any, *, cancelled: bool, closing: tuple[Any, ...] = ()
+    ) -> None:
+        for event in closing:
+            await bus.emit(event)
+
+    return write
+
+
 async def _decide_then_continue(runtime: AgentRuntime, world: _World, resume: Resume) -> Any:
     """人工交互：请求里提交决定（决定脚本），调度器认领已决定的回合（进入 running、阶段 tools），
     执行体接着执行挂起时那一批工具再回到主循环；提问被取消时回合已中断，没有后续执行。"""
@@ -1711,6 +1734,7 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     fakes.mail_batches = [case.lead_mail]
     _install(monkeypatch, fakes, {"max_tool_iterations": case.max_tool_iterations})
     monkeypatch.setattr("runtime.turn_config.TURBO_ALLOWED_TOOLS", case.turbo_tools)
+    monkeypatch.setattr("runtime.agent.write_detached_run_end", _detached_end(world))
     runtime = _main_runtime(case, world)
     result: Any = None
     with _capture_logs() as logs:

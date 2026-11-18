@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunStreamBus
-from core.events import RunEvent
+from core.events import BusEvent, RunEvent
 from core.run_events import START_CURSOR, get_run_event_store
 from core.run_state import TurnState, restore
 from core.wake import WakeHint
@@ -569,14 +569,24 @@ async def write_detached_run_end(
     termination: RunTermination,
     *,
     cancelled: bool,
+    closing: tuple[BusEvent, ...] = (),
 ) -> None:
-    """清除租约的一方(取消、回收)补写 run_end 并设置 EXPIRE;失败只记日志。"""
+    """清除租约的一方(取消、回收)补写 run_end 并设置 EXPIRE;失败只记日志。
+
+    closing 是 run_end 之前按序补写的收尾事件(如提问被取消时的会话快照与 turn_end),它们的 offset 已由清租约的
+    同一事务紧排在 run_end 之前分配。
+    """
     turn_key = str(run_id)
+    assert termination.offset is not None
     event = RunEvent.run_end(turn_key, run_end_status(termination.status), cancelled=cancelled)
-    event.sequence = termination.offset
+    first = termination.offset - len(closing)
+    events: list[BusEvent] = [*closing, event]
+    for index, item in enumerate(events):
+        item.sequence = first + index
     store = get_run_event_store()
     try:
-        await store.append(turn_key, json.dumps(event.to_dict(), ensure_ascii=False))
+        for item in events:
+            await store.append(turn_key, json.dumps(item.to_dict(), ensure_ascii=False))
         await store.expire(turn_key, settings.run_stream_ttl_seconds)
     except Exception:
         logger.exception("补写run_end失败", extra={"turn_id": turn_key})

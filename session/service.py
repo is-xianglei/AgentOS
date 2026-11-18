@@ -1409,13 +1409,16 @@ class SessionService:
         self,
         session: SessionRecord,
         turn: SessionTurnRecord,
+        *,
+        closing: int = 0,
     ) -> TurnTermination:
-        """执行之外改了轮次终态(如交互取消)时,清除残留租约并为补写的 run_end 分配 offset。
+        """执行之外改了轮次终态(如交互取消)时,清除残留租约并为补写的 run_end 分配 offset;closing 是请求路径
+        在 run_end 之前补写的收尾事件条数,它们的 offset 紧排在 run_end 之前(TurnTermination.offset 减去条数起)。
 
         调用方须已锁住轮次并写好终态。offset 由与租约预留同一行的原子 UPDATE 分配,不与任何写入者重复;
         残留的持有者(挂起后正在收尾的执行)随后在 offset 校验或 lock_owned_turn 处被隔离,不再写入。
         """
-        offset = self.repo.clear_turn_lease(turn.id, reserve_offset=True)
+        offset = self.repo.clear_turn_lease(turn.id, reserve_offset=True, closing=closing)
         if offset is None:
             raise AgentException.message("交互轮次不存在", status_code=404)
         return TurnTermination(turn.id, session.id, turn.status, session.status, offset)

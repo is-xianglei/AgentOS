@@ -367,8 +367,6 @@ class AgentRuntime:
         turn_id = await uow.read(interaction_turn, session_id, request_id)
         cursor = await stream_cursor(turn_id)
         decided = await self.decide(session_id, request_id, kind, response_payload)
-        if decided.termination is not None:
-            await write_detached_run_end(decided.turn_id, decided.termination, cancelled=True)
         logger.info(
             "人工交互已决定",
             extra={
@@ -396,7 +394,11 @@ class AgentRuntime:
         kind: str,
         response_payload: dict[str, Any],
     ) -> Decided:
-        """决定脚本经工作单元网关执行：提交之后唤醒提示交给调度器。格式错误、无权限与冲突以 HTTP 错误返回。"""
+        """决定脚本经工作单元网关执行：提交之后唤醒提示交给调度器。格式错误、无权限与冲突以 HTTP 错误返回。
+
+        提问被取消时回合已在脚本里中断、不再续跑：提交之后按序补写脚本交回的会话快照与 turn_end（前端据此离开
+        等待交互状态），最后补写 run_end(interrupted, cancelled)；数据库是事实来源，写事件流失败只记日志。
+        """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         decision = DecisionInput(
@@ -408,7 +410,12 @@ class AgentRuntime:
             workspace_id=self.workspace_id,
             tools=self.tools,
         )
-        return await self.unit_of_work(self.bus).write(None, decide_interaction, decision)
+        decided = await self.unit_of_work(self.bus).write(None, decide_interaction, decision)
+        if decided.termination is not None:
+            await write_detached_run_end(
+                decided.turn_id, decided.termination, cancelled=True, closing=decided.closing
+            )
+        return decided
 
     async def cancel_interaction(
         self,

@@ -640,6 +640,44 @@ async def test_message_while_awaiting_answer_queues_until_decision(env) -> None:
     assert {row.consumed_turn_id for row in await _inputs(env)} == {first.turn_id}
 
 
+async def test_cancelled_question_writes_snapshot_and_turn_end_before_run_end(env) -> None:
+    """提问被取消：回合在决定脚本里中断、不再续跑；事件流在 run_end(interrupted, cancelled) 之前紧接会话快照与
+    turn_end(user_cancelled)，三条的 offset 连续且都在挂起那次执行的事件之后（前端据此离开等待交互状态）。"""
+    llm = _ScriptedLLM(_calls(_ASK))
+    first = await _admit(env, "查天气", llm)
+    await _settle(env, llm)
+    assert (await _turn(env, first.turn_id)).status == "awaiting_interaction"
+    before = await _events(env, first.turn_id)
+    request_id = await env.scalar(
+        "SELECT id FROM interaction_requests WHERE session_id = :s", s=env.session_id
+    )
+    async with env.sessions() as db:
+        runtime = make_agent_runtime(
+            db,
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
+            harness=env.harness(),
+            llm=llm,
+        )
+        await runtime.start_resume(
+            env.session_id, request_id, "user_question", {"decision": "cancel"}
+        )
+
+    events = await _events(env, first.turn_id)
+    tail = events[len(before) :]
+    assert [event["type"] for event in tail] == ["session_ready", "turn_end", "run_end"]
+    assert tail[0]["data"]["status"] == "idle"
+    assert tail[1]["stop_reason"] == "user_cancelled"
+    assert (tail[2]["status"], tail[2].get("cancelled")) == ("interrupted", True)
+    sequences = [event["sequence"] for event in tail]
+    assert sequences == list(range(sequences[0], sequences[0] + 3))
+    assert sequences[0] > max(event["sequence"] for event in before)
+    last = await env.scalar(
+        "SELECT last_event_offset FROM session_turns WHERE id = :t", t=first.turn_id
+    )
+    assert last == sequences[-1]
+
+
 async def test_stop_cancels_running_turn_and_queued_message_runs_in_successor(env) -> None:
     """停止按钮显式取消执行中的回合，不停放队列：排队的发言由收尾事务建的后继回合处理。"""
     hang = _Hang()

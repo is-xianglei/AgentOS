@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from core.events import ORCHESTRATOR_ACTOR, RuntimeEvent, StreamEvent
 from core.wake import WakeHint
 from runtime import agent as agent_module
 from runtime.agent import AgentRuntime
@@ -192,9 +193,11 @@ def _resume_runtime(
         log.calls.append("cursor")
         return "9-0"
 
-    async def run_end(turn_id: Any, termination: Any, *, cancelled: bool) -> None:
+    async def run_end(
+        turn_id: Any, termination: Any, *, cancelled: bool, closing: tuple[Any, ...] = ()
+    ) -> None:
         log.calls.append("run_end")
-        ended.append((turn_id, termination, cancelled))
+        ended.append((turn_id, termination, cancelled, closing))
 
     monkeypatch.setattr(agent_module, "stream_cursor", cursor)
     monkeypatch.setattr(agent_module, "write_detached_run_end", run_end)
@@ -229,16 +232,23 @@ async def test_start_resume_replay_follows_by_subscription(monkeypatch: pytest.M
     assert handle.follow == "subscribe" and ended == []
 
 
-async def test_cancelled_question_writes_detached_run_end(monkeypatch: pytest.MonkeyPatch) -> None:
-    """提问被取消：决定脚本已中断回合，提交之后补写 run_end(cancelled)，跟随方按订阅语义读到它即结束。"""
+async def test_cancelled_question_writes_closing_events_then_run_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """提问被取消：决定脚本已中断回合，提交之后按序补写脚本交回的会话快照与 turn_end，再补写 run_end(cancelled)，
+    跟随方按订阅语义读到 run_end 即结束。"""
     log, ended = _Log(), []
     turn_id = uuid4()
     termination = SimpleNamespace(turn_id=turn_id, status="interrupted", offset=18)
-    decided = Decided(turn_id, 42, 17, termination=termination)  # type: ignore[arg-type]
+    closing = (
+        RuntimeEvent.session_ready(42, "天气", "idle"),
+        StreamEvent.turn_end(ORCHESTRATOR_ACTOR, 42, "user_cancelled", None),
+    )
+    decided = Decided(turn_id, 42, 17, termination=termination, closing=closing)  # type: ignore[arg-type]
     runtime = _resume_runtime(monkeypatch, log, decided, ended)
 
     handle = await runtime.start_resume(42, uuid4(), "user_question", {"decision": "cancel"})
 
     assert log.calls[-1] == "run_end"
-    assert ended == [(turn_id, termination, True)]
+    assert ended == [(turn_id, termination, True, closing)]
     assert (handle.start_offset, handle.follow) == (17, "subscribe")

@@ -844,7 +844,8 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
 - 「总是允许」不在决定脚本里写：执行体核对挂起时冻结的路由快照没变之后、执行这次调用之前才写（`grant_always_allow`），路由已变的
   调用记为拒绝、不写规则，与第 8 步前一致。
 - 决定脚本不发事件（请求路径没有事件流的写入权）：拒绝、回答等写下的结果由接着执行的执行体在事件流里补发一次 tool_result。
-- 提问被取消与交互取消（§11.3）同一写法：回合在这个脚本里中断，HTTP 提交后补写 run_end。
+- 提问被取消与交互取消（§11.3）同一写法：回合在这个脚本里中断，HTTP 提交后补写 run_end。提问被取消时脚本另交回会话快照（session_ready）与 turn_end(user_cancelled) 两个事件值，清租约的同一语句把它们的 offset 紧排在 run_end 之前分配，
+  请求路径提交后按「会话快照 → turn_end → run_end」补写（第 8 步前由恢复执行补发，前端据此离开等待交互状态；P3 事件契约只增不改）。
 - HTTP 跟随：事件流游标在决定之前取，`ExecutionHandle.follow="next_run"` 跟随决定之后接着执行的那次运行；挂起那次执行晚于决定写出的
   run_end(awaiting_interaction) 在下一次 run_started 之前不下发（决定之后回合一定会继续：被认领执行，或被停止并另写终态的 run_end）。
   同一决定的重放与提问被取消按订阅语义返回现状。

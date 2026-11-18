@@ -579,17 +579,18 @@ class SessionRepository:
         *,
         owner: str | None = None,
         reserve_offset: bool = False,
+        closing: int = 0,
     ) -> int | None:
-        """清除租约;reserve_offset 时同语句为 run_end 分配一个 offset。
+        """清除租约;reserve_offset 时同语句为 run_end 分配一个 offset,closing 个收尾事件的 offset 紧排在它之前。
 
-        owner 非空时仅清除该持有者的租约。返回清除后的 last_event_offset,未命中返回 None。
+        owner 非空时仅清除该持有者的租约。返回清除后的 last_event_offset(即 run_end 的 offset),未命中返回 None。
         """
         conditions = [SessionTurnRecord.id == turn_id]
         if owner is not None:
             conditions.append(SessionTurnRecord.lease_owner == owner)
         values: dict[str, Any] = {"lease_owner": None, "lease_expires_at": None}
         if reserve_offset:
-            values["last_event_offset"] = SessionTurnRecord.last_event_offset + 1
+            values["last_event_offset"] = SessionTurnRecord.last_event_offset + 1 + closing
         stmt = (
             update(SessionTurnRecord)
             .where(*conditions)
