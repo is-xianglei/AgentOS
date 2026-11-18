@@ -17,7 +17,7 @@ from skill.bundle import (
     normalize_relative_path,
 )
 from skill.repository import SkillRepository
-from skill.schemas import SkillDetailResponse, SkillResourceItem
+from skill.schemas import SkillDetailResponse, SkillResourceItem, SkillResponse
 from workspace.service import WorkspaceService
 
 _WRITE_ROLES = {"owner", "admin"}
@@ -41,6 +41,13 @@ class SkillResourceFile:
     encoding: str
 
 
+class _AnyContent:
+    """update_bundle 的哨兵：覆盖不依据原内容（zip 整份替换），写回时不核对内容哈希。"""
+
+
+ANY_CONTENT = _AnyContent()
+
+
 @dataclass(frozen=True)
 class SkillSource:
     """skill 的原文：名称、SKILL.md 原文与附属文件（编码后的存储形状），供动作层解析、导出与物化脚本。"""
@@ -52,10 +59,14 @@ class SkillSource:
 
 @dataclass(frozen=True)
 class SkillFieldsDraft:
-    """JSON 更新合并出的 frontmatter 与沿用的附属文件，动作层据此拼 SKILL.md 并回解校验。"""
+    """JSON 更新合并出的 frontmatter 与沿用的附属文件，动作层据此拼 SKILL.md 并回解校验。
+
+    base_hash 是合并所依据的内容哈希：写回时记录已不是这份内容（期间被别人改过）就报冲突，不覆盖。
+    """
 
     frontmatter: dict[str, Any]
     extra_files: dict[str, dict[str, str]]
+    base_hash: str | None
 
 
 # 按快照安装 Skill 时的处理方式：create 新建，restore 恢复同名的软删记录，
@@ -146,7 +157,11 @@ class SkillService:
         frontmatter = dict(record.frontmatter)
         frontmatter.update(name=record.name, description=description)
         _merge_optional_fields(frontmatter, version, compatibility, metadata)
-        return SkillFieldsDraft(frontmatter=frontmatter, extra_files=dict(record.extra_files))
+        return SkillFieldsDraft(
+            frontmatter=frontmatter,
+            extra_files=dict(record.extra_files),
+            base_hash=record.skill_hash,
+        )
 
     def create_bundle(
         self,
@@ -164,9 +179,19 @@ class SkillService:
         skill_id: int,
         actor_user_id: int,
         bundle: SkillBundle,
+        *,
+        base_hash: str | None | _AnyContent,
     ) -> SkillRecord:
-        """用动作层解析好的 bundle 覆盖指定 skill（zip 覆盖与 JSON 更新）；name 必须与记录一致，内容哈希不变时直接返回。"""
+        """用动作层解析好的 bundle 覆盖指定 skill（zip 覆盖与 JSON 更新）；name 必须与记录一致，内容哈希不变时直接返回。
+
+        base_hash 是 bundle 合并所依据的内容哈希（JSON 更新沿用了原有的 frontmatter 与附属文件）：加锁后记录已不是
+        这份内容即报 409；zip 覆盖整份替换、不依据原内容，传 ANY_CONTENT。
+        """
         record = self.require_writable_skill(workspace_id, skill_id, actor_user_id)
+        if not isinstance(base_hash, _AnyContent):
+            locked = self.repo.lock_by_name(workspace_id, record.name)
+            if locked is None or locked.id != record.id or locked.skill_hash != base_hash:
+                raise AgentException.message("Skill 已被修改，请刷新后重试", status_code=409)
         if bundle.name != record.name:
             raise AgentException.message(
                 f"bundle 的 name 与目标 skill 不一致: 目标为 {record.name},bundle 为 {bundle.name}",
@@ -611,3 +636,99 @@ def read_script_source(
     relative_path: str,
 ) -> SkillSource:
     return SkillService(db).get_script_source(workspace_id, name, relative_path)
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# 上传与 JSON 写入夹着动作层的解析（YAML、zip），拆成「读脚本前置校验 → 动作层解析 → 写脚本」，报错先后不变。
+
+
+def check_write_access(db: Session, workspace_id: int, actor_user_id: int) -> None:
+    SkillService(db).require_write_access(workspace_id, actor_user_id)
+
+
+def check_writable_skill(db: Session, workspace_id: int, skill_id: int, actor_user_id: int) -> None:
+    SkillService(db).require_writable_skill(workspace_id, skill_id, actor_user_id)
+
+
+def prepare_fields_create(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    fields: dict[str, Any],
+) -> dict[str, Any]:
+    """JSON 新建的前置：校验写权限，给出要拼进 SKILL.md 的 frontmatter。fields 不含正文。"""
+    return SkillService(db).prepare_fields_create(workspace_id, actor_user_id, **fields)
+
+
+def prepare_fields_update(
+    db: Session,
+    workspace_id: int,
+    skill_id: int,
+    actor_user_id: int,
+    fields: dict[str, Any],
+) -> SkillFieldsDraft:
+    """JSON 更新的前置：合并出 frontmatter 并带上所依据的内容哈希。fields 不含正文。"""
+    return SkillService(db).prepare_fields_update(workspace_id, skill_id, actor_user_id, **fields)
+
+
+def create_skill(
+    db: Session, workspace_id: int, actor_user_id: int, bundle: SkillBundle
+) -> SkillResponse:
+    record = SkillService(db).create_bundle(workspace_id, actor_user_id, bundle)
+    return SkillResponse.model_validate(record)
+
+
+def update_skill(
+    db: Session,
+    workspace_id: int,
+    skill_id: int,
+    actor_user_id: int,
+    bundle: SkillBundle,
+    base_hash: str | None,
+) -> SkillResponse:
+    """JSON 更新的条件写回：记录仍是合并所依据的内容才写。"""
+    record = SkillService(db).update_bundle(
+        workspace_id, skill_id, actor_user_id, bundle, base_hash=base_hash
+    )
+    return SkillResponse.model_validate(record)
+
+
+def replace_skill(
+    db: Session, workspace_id: int, skill_id: int, actor_user_id: int, bundle: SkillBundle
+) -> SkillResponse:
+    """zip 整份覆盖：不依据原内容。"""
+    record = SkillService(db).update_bundle(
+        workspace_id, skill_id, actor_user_id, bundle, base_hash=ANY_CONTENT
+    )
+    return SkillResponse.model_validate(record)
+
+
+def read_skill_source(db: Session, workspace_id: int, skill_id: int) -> SkillSource:
+    return SkillService(db).get_source(workspace_id, skill_id)
+
+
+def read_skill_detail(
+    db: Session,
+    workspace_id: int,
+    skill_id: int,
+    parses: SkillMdParses,
+    mimes: SkillMimes,
+) -> SkillDetailResponse:
+    return SkillService(db).get_detail(workspace_id, skill_id, parses, mimes)
+
+
+def list_skills(db: Session, workspace_id: int) -> list[SkillResponse]:
+    records = SkillService(db).list_skills(workspace_id)
+    return [SkillResponse.model_validate(record) for record in records]
+
+
+def set_skill_enabled(
+    db: Session, workspace_id: int, skill_id: int, actor_user_id: int, enabled: bool
+) -> SkillResponse:
+    record = SkillService(db).set_enabled(workspace_id, skill_id, actor_user_id, enabled)
+    return SkillResponse.model_validate(record)
+
+
+def delete_skill(db: Session, workspace_id: int, skill_id: int, actor_user_id: int) -> bool:
+    """软删除并清理市场安装关联和 agent 绑定；记录不存在时返回 False。"""
+    return SkillService(db).delete_skill(workspace_id, skill_id, actor_user_id)

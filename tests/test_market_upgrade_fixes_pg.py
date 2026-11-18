@@ -27,6 +27,7 @@ from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -144,13 +145,13 @@ async def _publish(env: SimpleNamespace, agent_id: int) -> int:
             release_note=None,
         )
     )
-    await market_actions.approve_version(env.db, env.admin_id, version.id, None)
+    await market_actions.approve_version(SessionGateway(env.db), env.admin_id, version.id, None)
     return version.listing_id
 
 
 async def _edit_skill(env: SimpleNamespace, skill_id: int, body: str) -> None:
     await skill_actions.update_from_fields(
-        env.db,
+        SessionGateway(env.db),
         env.publisher_ws,
         skill_id,
         env.author_id,
@@ -165,7 +166,7 @@ async def _edit_skill(env: SimpleNamespace, skill_id: int, body: str) -> None:
 
 async def _preview(env: SimpleNamespace, listing_id: int):
     detail = await market_actions.get_listing_detail(
-        env.db,
+        SessionGateway(env.db).read,
         env.installer_ws,
         env.installer_id,
         listing_id,
@@ -205,7 +206,7 @@ async def test_reinstall_keeps_reused_managed_skill_and_upgrade_overwrites(pg) -
     service = RunSyncProxy(pg.db, MarketService)
 
     first = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -228,7 +229,7 @@ async def test_reinstall_keeps_reused_managed_skill_and_upgrade_overwrites(pg) -
     assert _outcomes(preview.report) == {managed: "reuse", local: "reuse"}
 
     second = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -248,7 +249,7 @@ async def test_reinstall_keeps_reused_managed_skill_and_upgrade_overwrites(pg) -
     assert _outcomes(preview.report) == {managed: "overwrite", local: "reuse"}
 
     result = await market_actions.upgrade_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -280,7 +281,7 @@ async def test_upgrade_report_lists_every_skill_that_gets_unbound(pg) -> None:
     local_shared = await _save_skill(pg, shared, workspace_id=pg.installer_ws)
     service = RunSyncProxy(pg.db, MarketService)
     installed = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -323,7 +324,7 @@ async def test_upgrade_report_lists_every_skill_that_gets_unbound(pg) -> None:
     assert _outcomes(preview.report) == expected
 
     result = await market_actions.upgrade_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,

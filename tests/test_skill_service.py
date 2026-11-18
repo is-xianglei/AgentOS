@@ -27,6 +27,8 @@ from skill.models import SkillRecord
 from skill.actions import parse_skill_bundle, parse_skill_zip
 from skill.bundle import encode_file
 from skill.service import SkillService
+from skill.schemas import SkillResponse
+from tests.fixtures.request_uow import ScriptGateway
 from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
@@ -125,7 +127,16 @@ class _FakeRepo:
         if self.save_error is not None:
             raise self.save_error
         self.saves.append((record, fields))
-        return SimpleNamespace(id=record.id if record is not None else 100, **fields)
+        # 写脚本交回响应 Schema：补齐响应需要而写入参数里没有的列。
+        saved = {
+            "workspace_id": 1,
+            "scope": "workspace",
+            "is_enabled": True,
+            "created_at": datetime(2026, 1, 1, tzinfo=UTC),
+            "updated_at": datetime(2026, 1, 1, tzinfo=UTC),
+            **fields,
+        }
+        return SimpleNamespace(id=record.id if record is not None else 100, **saved)
 
     def set_enabled(self, record, enabled):
         self.enabled_calls.append((record.id, enabled))
@@ -158,14 +169,13 @@ def _fake_workspace(monkeypatch):
     monkeypatch.setattr(skill_service_module, "WorkspaceService", _FakeWorkspaceService)
 
 
-# 动作层经 run_sync 或读脚本构造的 SkillService 换成用例最近一次 _service() 准备的那一个。
+# 动作层经网关执行的脚本里构造的 SkillService 换成用例最近一次 _service() 准备的那一个。
 _ROUTED: dict[str, SkillService] = {}
 
 
 @pytest.fixture(autouse=True)
 def _route_actions(monkeypatch):
     _ROUTED.clear()
-    monkeypatch.setattr(skill_actions, "SkillService", lambda db: _ROUTED["service"])
     monkeypatch.setattr(skill_service_module, "SkillService", lambda db: _ROUTED["service"])
 
 
@@ -203,10 +213,10 @@ async def _create_via(entry: str, service: SkillService, workspace_id: int = 1):
     _ROUTED["service"] = service
     if entry == "zip":
         return await skill_actions.create_from_zip(
-            RunSyncSession(), workspace_id, 9, _zip({"SKILL.md": _skill_md()})
+            ScriptGateway(), workspace_id, 9, _zip({"SKILL.md": _skill_md()})
         )
     return await skill_actions.create_from_fields(
-        RunSyncSession(),
+        ScriptGateway(),
         workspace_id,
         9,
         name="demo",
@@ -220,12 +230,12 @@ async def _update(service: SkillService, skill_id: int = 1, **overrides):
     _ROUTED["service"] = service
     fields = {"name": None, "description": "新描述", "body": "新正文", **_NO_OPTIONAL}
     fields.update(overrides)
-    return await skill_actions.update_from_fields(RunSyncSession(), 1, skill_id, 9, **fields)
+    return await skill_actions.update_from_fields(ScriptGateway(), 1, skill_id, 9, **fields)
 
 
 async def _replace(service: SkillService, skill_id: int, data: bytes):
     _ROUTED["service"] = service
-    return await skill_actions.replace_from_zip(RunSyncSession(), 1, skill_id, 9, data)
+    return await skill_actions.replace_from_zip(ScriptGateway(), 1, skill_id, 9, data)
 
 
 async def test_create_from_zip_creates_new_skill_with_extra_files():
@@ -233,7 +243,7 @@ async def test_create_from_zip_creates_new_skill_with_extra_files():
     data = _zip({"demo/SKILL.md": _skill_md(), "demo/scripts/run.py": "print(1)"})
 
     _service(repo)
-    await skill_actions.create_from_zip(RunSyncSession(), 1, 9, data)
+    await skill_actions.create_from_zip(ScriptGateway(), 1, 9, data)
 
     ((record, fields),) = repo.saves
     assert record is None
@@ -251,7 +261,7 @@ async def test_create_from_zip_checks_write_role_before_parsing():
 
     _service(repo)
     with pytest.raises(AgentException) as exc_info:
-        await skill_actions.create_from_zip(RunSyncSession(), 1, 9, b"not a zip")
+        await skill_actions.create_from_zip(ScriptGateway(), 1, 9, b"not a zip")
 
     # 写权限先于解析：无权限时不会因为 zip 不合法报 400。
     assert exc_info.value.status_code == 403
@@ -263,7 +273,7 @@ async def test_create_from_fields_creates_new_skill_without_extra_files():
 
     _service(repo)
     await skill_actions.create_from_fields(
-        RunSyncSession(), 1, 9, name="new-skill", description="d", body="正文", version=None,
+        ScriptGateway(), 1, 9, name="new-skill", description="d", body="正文", version=None,
         compatibility="需要 Python 3", metadata={"作者": "张三"},
     )
 
@@ -285,7 +295,7 @@ async def test_create_from_fields_rejects_invalid_name():
     _service(repo)
     with pytest.raises(AgentException) as exc_info:
         await skill_actions.create_from_fields(
-            RunSyncSession(), 1, 9, name="Bad_Name", description="d", body="正文", **_NO_OPTIONAL,
+            ScriptGateway(), 1, 9, name="Bad_Name", description="d", body="正文", **_NO_OPTIONAL,
         )
 
     assert exc_info.value.status_code == 400
@@ -425,7 +435,7 @@ async def test_update_from_fields_is_idempotent_for_same_content():
 
     result = await _update(service)
 
-    assert result is repo.records[1]
+    assert result == SkillResponse.model_validate(repo.records[1])
     assert repo.saves == []
 
 
@@ -435,7 +445,7 @@ async def test_replace_from_zip_skips_save_when_hash_unchanged():
 
     result = await _replace(_service(repo), 3, _zip({"SKILL.md": _skill_md()}))
 
-    assert result is existing
+    assert result == SkillResponse.model_validate(existing)
     assert repo.saves == []
     # 解析前的前置校验与写入各校验一次写权限。
     assert _FakeWorkspaceService.calls == [(1, 9, {"owner", "admin"})] * 2
@@ -471,8 +481,8 @@ async def test_id_entries_hide_other_workspace_skill_as_404():
     repo = _FakeRepo(_record(7, workspace_id=2))
     service = _service(repo)
     calls = [
-        lambda: skill_actions.get_detail(RunSyncSession(), 1, 7),
-        lambda: skill_actions.export_zip(RunSyncSession(), 1, 7),
+        lambda: skill_actions.get_detail(_read, 1, 7),
+        lambda: skill_actions.export_zip(_read, 1, 7),
         lambda: service.set_enabled(1, 7, 9, False),
         lambda: _update(service, 7),
         lambda: _replace(service, 7, _zip({"SKILL.md": _skill_md()})),
@@ -542,8 +552,8 @@ async def test_detail_and_export_remain_available_when_disabled():
     record = _record(extra_files=extra, is_enabled=False)
     service = _service(_FakeRepo(record))
 
-    detail = await skill_actions.get_detail(RunSyncSession(), 1, 1)
-    archive = await skill_actions.export_zip(RunSyncSession(), 1, 1)
+    detail = await skill_actions.get_detail(_read, 1, 1)
+    archive = await skill_actions.export_zip(_read, 1, 1)
     exported = parse_skill_zip(archive.data)
 
     assert archive.name == "demo"
@@ -561,7 +571,7 @@ async def test_detail_takes_mime_from_action_layer_and_rejects_changed_files():
     service = _service(_FakeRepo(_record(extra_files=extra)))
     parses = skill_actions.parse_skill_mds([_skill_md()])
 
-    detail = await skill_actions.get_detail(RunSyncSession(), 1, 1)
+    detail = await skill_actions.get_detail(_read, 1, 1)
     with pytest.raises(AgentException) as exc_info:
         service.get_detail(1, 1, parses, skill_actions.guess_mimes(["other.md"]))
 
@@ -734,3 +744,25 @@ async def test_skill_tools_render_body_and_resources(monkeypatch):
     assert "SKILL.md" not in loaded.split("<skill_resources", 1)[1]
     assert text == "# 参考"
     assert binary == "[二进制资源 assets/a.bin,application/octet-stream,2 字节,暂不支持内联展示]"
+
+
+async def test_update_from_fields_conflicts_when_skill_changed_after_read():
+    """JSON 更新沿用了读到的 frontmatter 与附属文件：写回前记录已被别人改过（内容哈希变了）报 409，不覆盖。"""
+    repo = _FakeRepo(_record())
+    service = _service(repo)
+    real_prepare = service.prepare_fields_update
+
+    def prepare_then_changed(*args, **kwargs):
+        draft = real_prepare(*args, **kwargs)
+        repo.records[1] = _record(content=_skill_md(description="别人改的描述"))
+        return draft
+
+    service.prepare_fields_update = prepare_then_changed  # type: ignore[method-assign]
+    with pytest.raises(AgentException) as exc_info:
+        await _update(service)
+
+    assert (exc_info.value.status_code, exc_info.value.message) == (
+        409,
+        "Skill 已被修改，请刷新后重试",
+    )
+    assert repo.saves == []

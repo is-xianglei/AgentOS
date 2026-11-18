@@ -25,8 +25,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "harness.adapters.models.resolver": 1,
         "harness.bootstrap": 1,
         "main": 1,
-        "market.actions": 1,
-        "market.api": 1,
         "memory.jobs.actions": 2,
         "runtime.agent": 1,
         "runtime.execution": 2,
@@ -35,8 +33,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "runtime.turn_config": 1,
         "runtime.workflow": 1,
         "session.actions": 1,
-        "skill.actions": 1,
-        "skill.api": 1,
     },
     # 数据层没有 async def、await、async for、async with
     "R7": {},
@@ -47,15 +43,11 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
 RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "harness.adapters.models.resolver": 1,
     # 建表开关的 create_all（第 2 步之前就有）。
-    "main": 2,
-    "market.actions": 7,
-    "market.api": 11,
+    "main": 1,
     "memory.jobs.actions": 9,
     "runtime.agent": 1,
     "runtime.execution": 1,
     "runtime.team": 1,
     "runtime.turn_config": 3,
     "session.actions": 16,
-    "skill.actions": 11,
-    "skill.api": 3,
 }

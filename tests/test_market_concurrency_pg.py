@@ -28,6 +28,7 @@ from market.service import MarketService
 from skill.actions import parse_skill_bundle
 from skill.repository import SkillRepository
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -156,7 +157,7 @@ async def test_concurrent_reviews_only_one_takes_effect(env, second_action: str)
     try:
         # 先到者通过审核，持有条目行锁但还不提交。
         await market_actions.approve_version(
-            first,
+            SessionGateway(first),
             env.reviewer_id,
             version_id,
             None,
@@ -165,7 +166,9 @@ async def test_concurrent_reviews_only_one_takes_effect(env, second_action: str)
 
         second_service = RunSyncProxy(second, MarketService)
         if second_action == "approve":
-            second_call = market_actions.approve_version(second, env.reviewer_id, version_id, None)
+            second_call = market_actions.approve_version(
+                SessionGateway(second), env.reviewer_id, version_id, None
+            )
         else:
             second_call = second_service.reject_version(env.reviewer_id, version_id, "并发驳回")
         second_task = asyncio.create_task(second_call)

@@ -2,8 +2,9 @@
 
 解析与打包是 CPU 与解析工作，按 docs/short-transaction-design.md §3.4 在这里算好，结构化结果
 （SkillBundle、SkillMdParses）作参数交给同步数据层 SkillService；临时目录、写文件与子进程同样在这里。
-写入与导出拆成「数据层前置校验 → 动作层解析 → 数据层写入」，报错先后与解析挪出之前一致。
-第 2 步过渡期仍持有调用方的 AsyncSession，在原事务里经 run_sync 调用数据层，事务边界不变（§18 第 2 步）。
+写入与导出拆成「读脚本前置校验 → 动作层解析 → 写脚本」，报错先后与解析挪出之前一致；脚本在 skill/service.py 末尾，
+经工作单元网关执行（docs/short-transaction-design.md §5.6）。JSON 更新沿用原有的 frontmatter 与附属文件，写回按读到的
+内容哈希条件写，期间被别人改过即报 409。
 """
 
 import asyncio
@@ -22,11 +23,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import SKILL_EXEC_INTERPRETERS, settings
 from core.errors import AgentException
 from core.executor import ExecResult, Executor
+from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.tool import ScriptReader
 from skill.bundle import (
     SKILL_MD,
@@ -39,10 +40,9 @@ from skill.bundle import (
     invalid_bundle,
     normalize_relative_path,
 )
-from skill.models import SkillRecord
-from skill.schemas import SkillDetailResponse, SkillValidateResult
+from skill import service as skill_scripts
+from skill.schemas import SkillDetailResponse, SkillResponse, SkillValidateResult
 from skill.service import (
-    SkillService,
     SkillSource,
     read_enabled_skill_content,
     read_script_source,
@@ -241,23 +241,19 @@ def _decode_skill_md(data: bytes) -> str:
 
 
 async def create_from_zip(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     actor_user_id: int,
     file_bytes: bytes,
-) -> SkillRecord:
+) -> SkillResponse:
     """上传 zip 新建 skill；先校验写权限再解析，同名规则见 SkillService.create_bundle。"""
-    await db.run_sync(
-        lambda sync_db: SkillService(sync_db).require_write_access(workspace_id, actor_user_id)
-    )
+    await uow.read(skill_scripts.check_write_access, workspace_id, actor_user_id)
     bundle = parse_skill_zip(file_bytes)
-    return await db.run_sync(
-        lambda sync_db: SkillService(sync_db).create_bundle(workspace_id, actor_user_id, bundle)
-    )
+    return await uow.write(skill_scripts.create_skill, workspace_id, actor_user_id, bundle)
 
 
 async def create_from_fields(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     actor_user_id: int,
     *,
@@ -267,27 +263,26 @@ async def create_from_fields(
     version: str | None,
     compatibility: str | None,
     metadata: dict[str, Any] | None,
-) -> SkillRecord:
+) -> SkillResponse:
     """JSON 新建：数据层校验写权限并给出 frontmatter，这里拼 SKILL.md 并回解校验，再写库。"""
-    frontmatter = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).prepare_fields_create(
-            workspace_id,
-            actor_user_id,
-            name=name,
-            description=description,
-            version=version,
-            compatibility=compatibility,
-            metadata=metadata,
-        )
+    frontmatter = await uow.read(
+        skill_scripts.prepare_fields_create,
+        workspace_id,
+        actor_user_id,
+        {
+            "name": name,
+            "description": description,
+            "version": version,
+            "compatibility": compatibility,
+            "metadata": metadata,
+        },
     )
     bundle = parse_skill_bundle(build_skill_md(frontmatter, body))
-    return await db.run_sync(
-        lambda sync_db: SkillService(sync_db).create_bundle(workspace_id, actor_user_id, bundle)
-    )
+    return await uow.write(skill_scripts.create_skill, workspace_id, actor_user_id, bundle)
 
 
 async def update_from_fields(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     skill_id: int,
     actor_user_id: int,
@@ -298,46 +293,45 @@ async def update_from_fields(
     version: str | None,
     compatibility: str | None,
     metadata: dict[str, Any] | None,
-) -> SkillRecord:
-    """JSON 更新：数据层校验并合并出 frontmatter，这里拼 SKILL.md 并回解校验，附属文件沿用原记录。"""
-    draft = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).prepare_fields_update(
-            workspace_id,
-            skill_id,
-            actor_user_id,
-            name=name,
-            description=description,
-            version=version,
-            compatibility=compatibility,
-            metadata=metadata,
-        )
+) -> SkillResponse:
+    """JSON 更新：数据层校验并合并出 frontmatter，这里拼 SKILL.md 并回解校验，附属文件沿用原记录；
+    写回时记录已不是合并所依据的内容即报 409。"""
+    draft = await uow.read(
+        skill_scripts.prepare_fields_update,
+        workspace_id,
+        skill_id,
+        actor_user_id,
+        {
+            "name": name,
+            "description": description,
+            "version": version,
+            "compatibility": compatibility,
+            "metadata": metadata,
+        },
     )
     bundle = parse_skill_bundle(build_skill_md(draft.frontmatter, body), draft.extra_files)
-    return await db.run_sync(
-        lambda sync_db: SkillService(sync_db).update_bundle(
-            workspace_id, skill_id, actor_user_id, bundle
-        )
+    return await uow.write(
+        skill_scripts.update_skill,
+        workspace_id,
+        skill_id,
+        actor_user_id,
+        bundle,
+        draft.base_hash,
     )
 
 
 async def replace_from_zip(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     skill_id: int,
     actor_user_id: int,
     file_bytes: bytes,
-) -> SkillRecord:
+) -> SkillResponse:
     """用 zip 覆盖指定 skill；先校验写权限与存在性再解析，name 一致性见 SkillService.update_bundle。"""
-    await db.run_sync(
-        lambda sync_db: SkillService(sync_db).require_writable_skill(
-            workspace_id, skill_id, actor_user_id
-        )
-    )
+    await uow.read(skill_scripts.check_writable_skill, workspace_id, skill_id, actor_user_id)
     bundle = parse_skill_zip(file_bytes)
-    return await db.run_sync(
-        lambda sync_db: SkillService(sync_db).update_bundle(
-            workspace_id, skill_id, actor_user_id, bundle
-        )
+    return await uow.write(
+        skill_scripts.replace_skill, workspace_id, skill_id, actor_user_id, bundle
     )
 
 
@@ -363,23 +357,18 @@ def guess_mimes(relative_paths: Iterable[str]) -> SkillMimes:
     return SkillMimes({path: guess_mime(path) for path in relative_paths})
 
 
-async def get_detail(db: AsyncSession, workspace_id: int, skill_id: int) -> SkillDetailResponse:
-    """详情：先确认 skill 存在并取原文，解析正文、推断附属文件 MIME 后由数据层组装。"""
-    source = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).get_source(workspace_id, skill_id)
-    )
+async def get_detail(read: ScriptReader, workspace_id: int, skill_id: int) -> SkillDetailResponse:
+    """详情：先确认 skill 存在并取原文，解析正文、推断附属文件 MIME 后由数据层组装（附属文件在两次读取之间
+    变了按冲突处理）。"""
+    source = await read(skill_scripts.read_skill_source, workspace_id, skill_id)
     parses = parse_skill_mds([source.content])
     mimes = guess_mimes(source.extra_files)
-    return await db.run_sync(
-        lambda sync_db: SkillService(sync_db).get_detail(workspace_id, skill_id, parses, mimes)
-    )
+    return await read(skill_scripts.read_skill_detail, workspace_id, skill_id, parses, mimes)
 
 
-async def export_zip(db: AsyncSession, workspace_id: int, skill_id: int) -> SkillArchive:
+async def export_zip(read: ScriptReader, workspace_id: int, skill_id: int) -> SkillArchive:
     """导出 zip,结构与上传一致,可直接用于 zip 覆盖或删除后重新上传。"""
-    source = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).get_source(workspace_id, skill_id)
-    )
+    source = await read(skill_scripts.read_skill_source, workspace_id, skill_id)
     bundle = parse_skill_bundle(source.content, source.extra_files)
     return SkillArchive(name=source.name, data=build_skill_zip(bundle))
 

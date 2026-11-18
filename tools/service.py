@@ -492,3 +492,8 @@ def list_catalog(
 
 def read_catalog_tool(db: Session, tool_id: int) -> ToolDetailResponse:
     return ToolDetailResponse.model_validate(ToolCatalogService(db).get_required(tool_id))
+
+
+def sync_builtin_tools(db: Session, tool_set: ToolSet) -> None:
+    """启动时把进程级工具集同步进工具目录（写脚本）：失败即回滚并中止启动。"""
+    ToolCatalogService(db).sync_builtins(tool_set)

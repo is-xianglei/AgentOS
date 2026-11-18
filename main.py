@@ -16,13 +16,13 @@ from core.errors import AgentException
 from core.logging import request_context_middleware, setup_logging
 from core.run_events import check_run_event_store, close_run_event_store
 from database.base import Base
-from database.engine import AsyncSessionLocal, engine
+from database.engine import engine
 from harness.bootstrap import close_mcp_runtime, default_harness, platform_tool_set, run_scheduler
 from hooks.builtin import register_builtin_hooks
 from market.actions import sync_official_presets
 from memory.jobs.actions import start_memory_worker, stop_memory_worker
 from runtime.execution import shutdown_executions, stop_accepting_executions
-from tools.service import ToolCatalogService
+from tools.service import sync_builtin_tools
 
 
 @asynccontextmanager
@@ -31,23 +31,11 @@ async def lifespan(app: FastAPI):
     if settings.create_tables:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-    # 启动阶段不经过 get_db，内置工具目录同步自行提交；失败则回滚并中止启动。
-    async with AsyncSessionLocal() as db:
-        try:
-            tool_set = platform_tool_set()
-            await db.run_sync(lambda sync_db: ToolCatalogService(sync_db).sync_builtins(tool_set))
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
-    # 官方预置同步要校验 tool_key，必须排在工具目录同步之后；同样自行提交，失败则回滚并中止启动。
-    async with AsyncSessionLocal() as db:
-        try:
-            await sync_official_presets(db)
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
+    # 启动阶段的两次同步各是一个写脚本，经不属于任何执行的网关提交；失败即回滚并中止启动。
+    uow = default_harness().detached_uow()
+    await uow.write(sync_builtin_tools, platform_tool_set())
+    # 官方预置同步要校验 tool_key，必须排在工具目录同步之后。
+    await sync_official_presets(uow)
     # run 事件流自检:Redis 缺配置或不可达时启动即失败,不静默降级到本地后端。
     await check_run_event_store()
     # 每个进程一个调度器:等唤醒提示或轮询,认领并启动 queued 与租约过期的回合、激活

@@ -28,7 +28,7 @@ from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.service import AgentDefinitionService
-from api.deps import get_current_active_user, get_current_workspace_id, get_db
+from api.deps import get_current_active_user, get_current_workspace_id, get_uow
 from core.config import settings
 from market import actions as market_actions
 from market.models import MarketInstallRecord
@@ -39,6 +39,7 @@ from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -121,18 +122,17 @@ async def pg():
 
 @pytest.fixture
 async def api(pg):
-    """按给定的当前用户和工作区构造客户端；请求共用外层事务里的会话，不 commit。"""
+    """按给定的当前用户和工作区构造客户端；请求的事务脚本在外层事务里的会话上执行，不提交。"""
     from main import create_app
 
-    async def test_db():
-        yield pg.db
+    gateway = SessionGateway(pg.db)
 
     clients: list[httpx.AsyncClient] = []
 
     def build(user_id: int, workspace_id: int) -> httpx.AsyncClient:
         # 成员身份和角色仍由 Service 对着真实数据校验，这里只跳过 Token 解析。
         app = create_app()
-        app.dependency_overrides[get_db] = test_db
+        app.dependency_overrides[get_uow] = lambda: gateway
         app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
             id=user_id, is_platform_admin=False
         )
@@ -202,7 +202,7 @@ async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
         )
     )
     await market_actions.approve_version(
-        env.db,
+        SessionGateway(env.db),
         env.platform_admin_id,
         version.id,
         None,
@@ -221,7 +221,9 @@ async def _install(
     if workspace_id is None:
         workspace_id = env.installer_ws
         user_id = env.installer_id
-    return await market_actions.install_listing(env.db, workspace_id, user_id, listing_id)
+    return await market_actions.install_listing(
+        SessionGateway(env.db), workspace_id, user_id, listing_id
+    )
 
 
 async def _delete_skill(env: SimpleNamespace, skill_id: int) -> None:

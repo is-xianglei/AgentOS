@@ -35,6 +35,7 @@ from market.schemas import (
     MarketReviewItem,
     MarketReviewPage,
     MarketSkillOutcome,
+    MarketSubmitRequest,
     MarketVersionDetailResponse,
     MarketVersionResponse,
 )
@@ -1517,3 +1518,141 @@ def _plan_preview(plan: InstallPlan) -> MarketInstallPreview:
         agent_name_conflict=plan.agent_name_conflict,
         report=_plan_report(plan),
     )
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# 审核通过、详情、安装与升级要用快照里 SKILL.md 的解析结果：读脚本取原文 → 动作层解析 → 脚本按原文取解析结果，
+# 原文在解析之后变了由 SkillMdParses 报冲突（market/actions.py）。
+
+
+def submit_version(
+    db: Session, workspace_id: int, actor_user_id: int, payload: MarketSubmitRequest
+) -> MarketVersionResponse:
+    version = MarketService(db).submit(
+        workspace_id,
+        actor_user_id,
+        kind=payload.kind,
+        source_id=payload.source_id,
+        category=payload.category,
+        release_note=payload.release_note,
+    )
+    return MarketVersionResponse.model_validate(version)
+
+
+def withdraw_version(
+    db: Session, workspace_id: int, actor_user_id: int, version_id: int
+) -> MarketVersionResponse:
+    version = MarketService(db).withdraw_version(workspace_id, actor_user_id, version_id)
+    return MarketVersionResponse.model_validate(version)
+
+
+def delist_listing(
+    db: Session, workspace_id: int, actor_user_id: int, listing_id: int
+) -> MarketListingResponse:
+    listing = MarketService(db).delist_listing(workspace_id, actor_user_id, listing_id)
+    return MarketListingResponse.model_validate(listing)
+
+
+def relist_listing(
+    db: Session, workspace_id: int, actor_user_id: int, listing_id: int
+) -> MarketListingResponse:
+    listing = MarketService(db).relist_listing(workspace_id, actor_user_id, listing_id)
+    return MarketListingResponse.model_validate(listing)
+
+
+def list_my_listings(
+    db: Session, workspace_id: int, actor_user_id: int
+) -> list[MarketMyListingItem]:
+    return MarketService(db).list_my_listings(workspace_id, actor_user_id)
+
+
+def read_my_listing_by_source(
+    db: Session, workspace_id: int, actor_user_id: int, kind: str, source_id: int
+) -> MarketMyListingItem | None:
+    return MarketService(db).get_my_listing_by_source(
+        workspace_id, actor_user_id, kind=kind, source_id=source_id
+    )
+
+
+def list_versions_for_review(
+    db: Session, status: str, limit: int, offset: int
+) -> MarketReviewPage:
+    return MarketService(db).list_versions_for_review(status=status, limit=limit, offset=offset)
+
+
+def read_version_skill_texts(db: Session, version_id: int) -> list[str]:
+    return MarketService(db).version_skill_texts(version_id)
+
+
+def read_current_skill_texts(db: Session, listing_id: int) -> list[str]:
+    return MarketService(db).current_skill_texts(listing_id)
+
+
+def approve_version(
+    db: Session,
+    reviewer_user_id: int,
+    version_id: int,
+    comment: str | None,
+    parses: SkillMdParses,
+) -> MarketVersionResponse:
+    version = MarketService(db).approve_version(reviewer_user_id, version_id, comment, parses)
+    return MarketVersionResponse.model_validate(version)
+
+
+def reject_version(
+    db: Session, reviewer_user_id: int, version_id: int, reason: str
+) -> MarketVersionResponse:
+    version = MarketService(db).reject_version(reviewer_user_id, version_id, reason)
+    return MarketVersionResponse.model_validate(version)
+
+
+def remove_listing(
+    db: Session, reviewer_user_id: int, listing_id: int, reason: str
+) -> MarketListingResponse:
+    listing = MarketService(db).remove_listing(reviewer_user_id, listing_id, reason)
+    return MarketListingResponse.model_validate(listing)
+
+
+def list_listings(
+    db: Session, workspace_id: int, actor_user_id: int, filters: dict[str, Any]
+) -> MarketBrowsePage:
+    """filters 是浏览接口的筛选与分页参数（kind、category、keyword、limit、offset、installed、has_update、
+    is_official）。"""
+    return MarketService(db).list_listings(workspace_id, actor_user_id, **filters)
+
+
+def read_listing_detail(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    listing_id: int,
+    is_platform_admin: bool,
+    parses: SkillMdParses,
+) -> MarketListingDetailResponse:
+    return MarketService(db).get_listing_detail(
+        workspace_id,
+        actor_user_id,
+        listing_id,
+        is_platform_admin=is_platform_admin,
+        parses=parses,
+    )
+
+
+def read_install_by_target(
+    db: Session, workspace_id: int, actor_user_id: int, kind: str, target_id: int
+) -> MarketInstalledTargetResponse | None:
+    return MarketService(db).get_install_by_target(
+        workspace_id, actor_user_id, kind=kind, target_id=target_id
+    )
+
+
+def install_listing(
+    db: Session, workspace_id: int, actor_user_id: int, listing_id: int, parses: SkillMdParses
+) -> MarketInstallResult:
+    return MarketService(db).install_listing(workspace_id, actor_user_id, listing_id, parses)
+
+
+def upgrade_listing(
+    db: Session, workspace_id: int, actor_user_id: int, listing_id: int, parses: SkillMdParses
+) -> MarketInstallResult:
+    return MarketService(db).upgrade_listing(workspace_id, actor_user_id, listing_id, parses)

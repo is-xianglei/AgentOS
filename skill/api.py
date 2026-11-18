@@ -1,9 +1,8 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, File, Request, Response, UploadFile
 
-from api.deps import get_current_active_user, get_current_workspace_id, get_db
+from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from skill.schemas import (
@@ -15,13 +14,9 @@ from skill.schemas import (
     SkillValidateResult,
 )
 from skill import actions as skill_actions
-from skill.service import SkillService
-from user.models import UserRecord
+from skill import service as skill_scripts
 
 router = APIRouter()
-DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
-CurrentUser = Annotated[UserRecord, Depends(get_current_active_user)]
-CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
 SkillZipFile = Annotated[UploadFile, File(description="skill 的 zip 打包文件")]
 ValidateZipFile = Annotated[UploadFile, File(description="待预检的 skill zip 打包文件")]
 
@@ -46,14 +41,14 @@ def _check_bundle_size(data: bytes) -> bytes:
 )
 async def upload_skill(
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     file: SkillZipFile,
 ):
     data = _check_bundle_size(await file.read())
-    record = await skill_actions.create_from_zip(db, workspace_id, current_user.id, data)
-    return ok(SkillResponse.model_validate(record), request)
+    skill = await skill_actions.create_from_zip(uow, workspace_id, current_user.id, data)
+    return ok(skill, request)
 
 
 @router.post(
@@ -63,7 +58,6 @@ async def upload_skill(
 )
 async def validate_skill(
     request: Request,
-    db: DatabaseSession,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     file: ValidateZipFile,
@@ -80,17 +74,17 @@ async def validate_skill(
 async def create_skill(
     payload: SkillCreateRequest,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await skill_actions.create_from_fields(
-        db,
+    skill = await skill_actions.create_from_fields(
+        uow,
         workspace_id,
         current_user.id,
         **payload.model_dump(),
     )
-    return ok(SkillResponse.model_validate(record), request)
+    return ok(skill, request)
 
 
 @router.get(
@@ -100,12 +94,12 @@ async def create_skill(
 )
 async def list_skills(
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    records = await db.run_sync(lambda sync_db: SkillService(sync_db).list_skills(workspace_id))
-    return ok([SkillResponse.model_validate(r) for r in records], request)
+    skills = await uow.read(skill_scripts.list_skills, workspace_id)
+    return ok(skills, request)
 
 
 @router.get(
@@ -116,11 +110,11 @@ async def list_skills(
 async def get_skill(
     skill_id: int,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    detail = await skill_actions.get_detail(db, workspace_id, skill_id)
+    detail = await skill_actions.get_detail(uow.read, workspace_id, skill_id)
     return ok(detail, request)
 
 
@@ -133,18 +127,18 @@ async def update_skill(
     skill_id: int,
     payload: SkillUpdateRequest,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await skill_actions.update_from_fields(
-        db,
+    skill = await skill_actions.update_from_fields(
+        uow,
         workspace_id,
         skill_id,
         current_user.id,
         **payload.model_dump(),
     )
-    return ok(SkillResponse.model_validate(record), request)
+    return ok(skill, request)
 
 
 @router.put(
@@ -155,20 +149,20 @@ async def update_skill(
 async def replace_skill_bundle(
     skill_id: int,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     file: SkillZipFile,
 ):
     data = _check_bundle_size(await file.read())
-    record = await skill_actions.replace_from_zip(
-        db,
+    skill = await skill_actions.replace_from_zip(
+        uow,
         workspace_id,
         skill_id,
         current_user.id,
         data,
     )
-    return ok(SkillResponse.model_validate(record), request)
+    return ok(skill, request)
 
 
 @router.patch(
@@ -180,19 +174,14 @@ async def set_skill_enabled(
     skill_id: int,
     payload: SkillEnabledRequest,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    record = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).set_enabled(
-            workspace_id,
-            skill_id,
-            current_user.id,
-            payload.enabled,
-        )
+    skill = await uow.write(
+        skill_scripts.set_skill_enabled, workspace_id, skill_id, current_user.id, payload.enabled
     )
-    return ok(SkillResponse.model_validate(record), request)
+    return ok(skill, request)
 
 
 @router.get(
@@ -203,11 +192,11 @@ async def set_skill_enabled(
 )
 async def export_skill(
     skill_id: int,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> Response:
-    archive = await skill_actions.export_zip(db, workspace_id, skill_id)
+    archive = await skill_actions.export_zip(uow.read, workspace_id, skill_id)
     # 与 SSE 一样属于统一响应外壳的例外:二进制下载无法套 {data, error, request_id}。
     return Response(
         content=archive.data,
@@ -224,12 +213,9 @@ async def export_skill(
 async def delete_skill(
     skill_id: int,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    deleted = await db.run_sync(
-        lambda sync_db: SkillService(sync_db).delete_skill(workspace_id, skill_id, current_user.id)
-    )
-    # 提交交给请求边界（get_db）统一处理
+    deleted = await uow.write(skill_scripts.delete_skill, workspace_id, skill_id, current_user.id)
     return ok({"deleted": deleted}, request)

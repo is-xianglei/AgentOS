@@ -35,6 +35,7 @@ from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.request_uow import SessionGateway
 from tools.repository import ToolCatalogRepository
 from tools.service import ToolCatalogService
 from user.models import UserRecord
@@ -231,7 +232,7 @@ async def _publish(
 ) -> int:
     """提交并审核通过，返回条目 ID。同一个源对象再调用一次就是发布新版本。"""
     version = await _submit(env, kind, source_id, category=category)
-    await market_actions.approve_version(env.db, env.admin_id, version.id, None)
+    await market_actions.approve_version(SessionGateway(env.db), env.admin_id, version.id, None)
     return version.listing_id
 
 
@@ -284,7 +285,7 @@ async def _expect_error(
 
 async def _installer_detail(env: SimpleNamespace, listing_id: int):
     return await market_actions.get_listing_detail(
-        env.db,
+        SessionGateway(env.db).read,
         env.installer_ws,
         env.installer_id,
         listing_id,
@@ -346,7 +347,9 @@ async def test_submit_withdraw_and_approve_flow(pg) -> None:
     second = await _submit(pg, "skill", skill.id)
     assert (second.listing_id, second.version_number) == (first.listing_id, 2)
 
-    approved = await market_actions.approve_version(pg.db, pg.admin_id, second.id, "内容合规")
+    approved = await market_actions.approve_version(
+        SessionGateway(pg.db), pg.admin_id, second.id, "内容合规"
+    )
     assert approved.status == "approved"
     assert approved.reviewed_by_user_id == pg.admin_id
     assert approved.reviewed_at is not None
@@ -391,7 +394,10 @@ async def test_same_content_resubmit_and_reject_flow(pg) -> None:
 
     # 已驳回的版本不能再审核，也不能撤回。
     approve_again = await _expect_error(
-        pg, lambda: market_actions.approve_version(pg.db, pg.admin_id, second.id, None)
+        pg,
+        lambda: market_actions.approve_version(
+            SessionGateway(pg.db), pg.admin_id, second.id, None
+        ),
     )
     withdraw_again = await _expect_error(
         pg, lambda: service.withdraw_version(pg.publisher_ws, pg.author_id, second.id)
@@ -457,7 +463,7 @@ async def test_removed_listing_accepts_new_version_and_relists_on_approval(pg) -
     assert relist.status_code == 409
 
     await skill_actions.update_from_fields(
-        pg.db,
+        SessionGateway(pg.db),
         pg.publisher_ws,
         skill.id,
         pg.author_id,
@@ -469,7 +475,7 @@ async def test_removed_listing_accepts_new_version_and_relists_on_approval(pg) -
         metadata=None,
     )
     version = await _submit(pg, "skill", skill.id)
-    await market_actions.approve_version(pg.db, pg.admin_id, version.id, None)
+    await market_actions.approve_version(SessionGateway(pg.db), pg.admin_id, version.id, None)
 
     listing = await pg.db.run_sync(
         lambda sync_db: MarketRepository(sync_db).get_listing(listing_id)
@@ -484,13 +490,13 @@ async def test_delisted_listing_is_visible_to_installer_but_not_installable(pg) 
     listing_id = await _publish(pg, "skill", skill.id)
     service = RunSyncProxy(pg.db, MarketService)
     await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
     )
     await skill_actions.update_from_fields(
-        pg.db,
+        SessionGateway(pg.db),
         pg.publisher_ws,
         skill.id,
         pg.author_id,
@@ -521,13 +527,13 @@ async def test_delisted_listing_is_visible_to_installer_but_not_installable(pg) 
     install = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
     upgrade = await _expect_error(
         pg,
         lambda: market_actions.upgrade_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
     assert install.status_code == 409
@@ -536,7 +542,7 @@ async def test_delisted_listing_is_visible_to_installer_but_not_installable(pg) 
     unrelated = await _expect_error(
         pg,
         lambda: market_actions.get_listing_detail(
-            pg.db,
+            SessionGateway(pg.db).read,
             pg.other_ws, pg.outsider_id, listing_id, is_platform_admin=False
         ),
     )
@@ -556,14 +562,14 @@ async def test_delisted_listing_is_visible_to_installer_but_not_installable(pg) 
 
     # 发布工作区的成员和平台管理员仍能看到详情，但没有安装预览。
     own = await market_actions.get_listing_detail(
-        pg.db,
+        SessionGateway(pg.db).read,
         pg.publisher_ws,
         pg.author_id,
         listing_id,
         is_platform_admin=False,
     )
     admin = await market_actions.get_listing_detail(
-        pg.db,
+        SessionGateway(pg.db).read,
         pg.installer_ws,
         pg.admin_id,
         listing_id,
@@ -666,7 +672,7 @@ async def test_browse_lists_only_listed_with_install_state(pg) -> None:
     await _submit(pg, "skill", hidden.id)
     official_id = await _create_official_listing(pg, f"official-{pg.suffix}")
     await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         skill_listing,
@@ -723,7 +729,7 @@ async def test_install_record_with_deleted_target_counts_as_not_installed(pg) ->
     listing_id = await _publish(pg, "skill", skill.id)
     service = RunSyncProxy(pg.db, MarketService)
     first = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -732,7 +738,7 @@ async def test_install_record_with_deleted_target_counts_as_not_installed(pg) ->
     again = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
     assert again.status_code == 409
@@ -753,7 +759,7 @@ async def test_install_record_with_deleted_target_counts_as_not_installed(pg) ->
 
     # 重新安装复用原来那条安装记录，软删的 Skill 原地恢复。
     second = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -777,7 +783,7 @@ async def test_skill_listing_rejects_same_name_even_with_same_content(pg) -> Non
     error = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
 
@@ -825,7 +831,7 @@ async def test_agent_install_covers_create_restore_reuse_and_drops_tools(pg) -> 
     assert _outcomes(preview.report) == {created: "create", restored: "restore", reused: "reuse"}
 
     result = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -876,7 +882,7 @@ async def test_agent_install_rejects_skill_conflict_and_same_name_agent(pg) -> N
     conflict = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
 
@@ -905,7 +911,7 @@ async def test_agent_install_rejects_skill_conflict_and_same_name_agent(pg) -> N
     same_name = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
     assert preview is not None and preview.agent_name_conflict is True
@@ -927,7 +933,7 @@ async def test_agent_install_rolls_back_when_failing_midway(pg, monkeypatch) -> 
     error = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db,
+            SessionGateway(pg.db),
             pg.installer_ws, pg.installer_id, listing_id
         ),
     )
@@ -948,7 +954,7 @@ async def test_install_requires_write_role(pg) -> None:
     error = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db,
+            SessionGateway(pg.db),
             pg.installer_ws, pg.member_id, listing_id
         ),
     )
@@ -961,7 +967,7 @@ async def test_install_requires_write_role(pg) -> None:
 
 async def _edit_skill(env: SimpleNamespace, skill_id: int, body: str) -> None:
     await skill_actions.update_from_fields(
-        env.db,
+        SessionGateway(env.db),
         env.publisher_ws,
         skill_id,
         env.author_id,
@@ -986,7 +992,7 @@ async def test_agent_upgrade_overwrites_managed_unbinds_removed_and_keeps_local(
     )
     listing_id = await _publish(pg, "agent", agent.id)
     installed = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -1050,7 +1056,7 @@ async def test_agent_upgrade_overwrites_managed_unbinds_removed_and_keeps_local(
     assert _outcomes(preview.report) == expected
 
     result = await market_actions.upgrade_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -1089,7 +1095,7 @@ async def test_skill_upgrade_overwrites_content(pg) -> None:
     skill = await _save_skill(pg, name)
     listing_id = await _publish(pg, "skill", skill.id)
     installed = await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -1098,7 +1104,7 @@ async def test_skill_upgrade_overwrites_content(pg) -> None:
     await _publish(pg, "skill", skill.id)
 
     result = await market_actions.upgrade_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -1124,11 +1130,11 @@ async def test_upgrade_failure_paths(pg) -> None:
     not_installed = await _expect_error(
         pg,
         lambda: market_actions.upgrade_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
     await market_actions.install_listing(
-        pg.db,
+        SessionGateway(pg.db),
         pg.installer_ws,
         pg.installer_id,
         listing_id,
@@ -1136,7 +1142,7 @@ async def test_upgrade_failure_paths(pg) -> None:
     latest = await _expect_error(
         pg,
         lambda: market_actions.upgrade_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
     assert not_installed.status_code == 409
@@ -1158,7 +1164,7 @@ async def test_upgrade_failure_paths(pg) -> None:
     conflict = await _expect_error(
         pg,
         lambda: market_actions.upgrade_listing(
-            pg.db, pg.installer_ws, pg.installer_id, listing_id
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, listing_id
         ),
     )
     assert conflict.status_code == 409

@@ -4,7 +4,6 @@
 不连接数据库：当前用户和工作区通过依赖覆盖直接给出，需要查库的 Service 方法用 Fake 替换。
 """
 
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +15,7 @@ import database.registry  # noqa: F401  构造 ORM 实例前需全部映射在�
 from market.models import MarketInstallRecord, MarketListingRecord
 from market.repository import MarketRepository
 from market.service import MarketService
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.request_uow import ScriptGateway
 from workspace.service import WorkspaceService
 
 pytestmark = pytest.mark.anyio
@@ -48,7 +47,7 @@ def _listing(status: str) -> MarketListingRecord:
 @pytest.fixture
 async def client_factory(monkeypatch: pytest.MonkeyPatch):
     """按给定的当前用户构造客户端；Service 里会访问数据库的方法由各用例自行替换。"""
-    from api.deps import get_current_active_user, get_current_workspace_id, get_db
+    from api.deps import get_current_active_user, get_current_workspace_id, get_uow
     from main import create_app
 
     # 依赖覆盖后 get_current_workspace_id 不再校验成员，Service 里的成员和角色校验也放行。
@@ -58,15 +57,14 @@ async def client_factory(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(WorkspaceService, "require_active_membership", allow)
     monkeypatch.setattr(WorkspaceService, "require_workspace_role", allow)
 
-    # Service 和 Repository 构造时只保存会话引用，不会真正访问数据库；过渡写法的 run_sync 交给替身。
-    async def fake_db() -> AsyncIterator[RunSyncSession]:
-        yield RunSyncSession()
+    # 脚本里的 Service 和 Repository 构造时只保存会话引用，不会真正访问数据库。
+    gateway = ScriptGateway(object())
 
     clients: list[httpx.AsyncClient] = []
 
     def build(user: SimpleNamespace) -> httpx.AsyncClient:
         app = create_app()
-        app.dependency_overrides[get_db] = fake_db
+        app.dependency_overrides[get_uow] = lambda: gateway
         app.dependency_overrides[get_current_active_user] = lambda: user
         app.dependency_overrides[get_current_workspace_id] = lambda: WORKSPACE_ID
         transport = httpx.ASGITransport(app=app)

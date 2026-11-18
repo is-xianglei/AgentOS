@@ -24,7 +24,7 @@ from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.service import AgentDefinitionService
-from api.deps import get_current_active_user, get_current_workspace_id, get_db
+from api.deps import get_current_active_user, get_current_workspace_id, get_uow
 from core.config import settings
 from core.errors import AgentException
 from market import actions as market_actions
@@ -37,6 +37,7 @@ from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 from workspace.service import WorkspaceService
@@ -118,18 +119,17 @@ async def pg():
 
 @pytest.fixture
 async def api(pg):
-    """按给定的当前用户和工作区构造客户端；请求共用外层事务里的会话，不 commit。"""
+    """按给定的当前用户和工作区构造客户端；请求的事务脚本在外层事务里的会话上执行，不提交。"""
     from main import create_app
 
-    async def test_db():
-        yield pg.db
+    gateway = SessionGateway(pg.db)
 
     clients: list[httpx.AsyncClient] = []
 
     def build(user_id: int, workspace_id: int) -> httpx.AsyncClient:
         # 成员身份和角色仍由 Service 对着真实数据校验，这里只跳过 Token 解析。
         app = create_app()
-        app.dependency_overrides[get_db] = test_db
+        app.dependency_overrides[get_uow] = lambda: gateway
         app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
             id=user_id, is_platform_admin=False
         )
@@ -222,7 +222,7 @@ async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
     """提交并审核通过，返回条目 ID。同一个源对象再调用一次就是发布新版本。"""
     version = await _submit(env, kind, source_id)
     await market_actions.approve_version(
-        env.db,
+        SessionGateway(env.db),
         env.platform_admin_id,
         version.id,
         None,
@@ -233,7 +233,7 @@ async def _publish(env: SimpleNamespace, kind: str, source_id: int) -> int:
 async def _publish_new_skill_version(env: SimpleNamespace, skill_id: int) -> None:
     """改掉源 Skill 的正文再发布一次，条目的当前版本号加 1。"""
     await skill_actions.update_from_fields(
-        env.db,
+        SessionGateway(env.db),
         env.publisher_ws,
         skill_id,
         env.author_id,
@@ -258,7 +258,9 @@ async def _install(
     if workspace_id is None:
         workspace_id = env.installer_ws
         user_id = env.installer_id
-    return await market_actions.install_listing(env.db, workspace_id, user_id, listing_id)
+    return await market_actions.install_listing(
+        SessionGateway(env.db), workspace_id, user_id, listing_id
+    )
 
 
 async def _expect_error(
@@ -518,14 +520,14 @@ async def test_installed_workspace_sees_non_listed_detail_but_cannot_install(
     service = RunSyncProxy(pg.db, MarketService)
 
     delisted = await market_actions.get_listing_detail(
-        pg.db,
+        SessionGateway(pg.db).read,
         pg.installer_ws,
         pg.installer_id,
         market.delisted,
         is_platform_admin=False,
     )
     removed = await market_actions.get_listing_detail(
-        pg.db,
+        SessionGateway(pg.db).read,
         pg.installer_ws,
         pg.member_id,
         market.removed,
@@ -547,14 +549,14 @@ async def test_installed_workspace_sees_non_listed_detail_but_cannot_install(
     outsider = await _expect_error(
         pg,
         lambda: market_actions.get_listing_detail(
-            pg.db,
+            SessionGateway(pg.db).read,
             pg.other_ws, pg.outsider_id, market.delisted, is_platform_admin=False
         ),
     )
     target_deleted = await _expect_error(
         pg,
         lambda: market_actions.get_listing_detail(
-            pg.db,
+            SessionGateway(pg.db).read,
             pg.second_ws, pg.second_installer_id, market.hidden, is_platform_admin=False
         ),
     )
@@ -565,25 +567,25 @@ async def test_installed_workspace_sees_non_listed_detail_but_cannot_install(
     install_delisted = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db, pg.installer_ws, pg.installer_id, market.delisted
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, market.delisted
         ),
     )
     upgrade_delisted = await _expect_error(
         pg,
         lambda: market_actions.upgrade_listing(
-            pg.db, pg.installer_ws, pg.installer_id, market.delisted
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, market.delisted
         ),
     )
     install_removed = await _expect_error(
         pg,
         lambda: market_actions.install_listing(
-            pg.db, pg.installer_ws, pg.installer_id, market.removed
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, market.removed
         ),
     )
     upgrade_removed = await _expect_error(
         pg,
         lambda: market_actions.upgrade_listing(
-            pg.db, pg.installer_ws, pg.installer_id, market.removed
+            SessionGateway(pg.db), pg.installer_ws, pg.installer_id, market.removed
         ),
     )
     for error in (install_delisted, upgrade_delisted, install_removed, upgrade_removed):
@@ -648,7 +650,7 @@ async def test_install_count_drops_when_target_or_workspace_deleted(pg) -> None:
         for item in page.items:
             counts[item.id] = item.install_count
             detail = await market_actions.get_listing_detail(
-                pg.db,
+                SessionGateway(pg.db).read,
                 pg.other_ws,
                 pg.outsider_id,
                 item.id,

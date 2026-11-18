@@ -32,6 +32,7 @@ from tools.repository import ToolCatalogRepository
 from tools.service import ToolCatalogService
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
+from tests.fixtures.request_uow import SessionGateway
 
 pytestmark = pytest.mark.anyio
 
@@ -119,7 +120,7 @@ def _write_agent(root: Path, key: str, skill_name: str, prompt: str = "你是纪
 
 async def _sync(env: SimpleNamespace, root: Path) -> dict[tuple[str, str], PresetSyncOutcome]:
     """同步一次，只返回本用例自己的条目（official_key 带随机后缀）。"""
-    outcomes = await sync_official_presets(env.db, root)
+    outcomes = await sync_official_presets(SessionGateway(env.db), root)
     mine: dict[tuple[str, str], PresetSyncOutcome] = {}
     for outcome in outcomes:
         if outcome.official_key is not None and env.suffix in outcome.official_key:
@@ -260,7 +261,7 @@ async def test_sync_rejects_unbindable_tool_without_writing(pg, tmp_path: Path) 
 
     with pytest.raises(AgentException) as exc_info:
         async with pg.db.begin_nested():
-            await sync_official_presets(pg.db, root)
+            await sync_official_presets(SessionGateway(pg.db), root)
 
     message = exc_info.value.message
     assert f"agents/{agent_key}" in message
@@ -289,7 +290,7 @@ async def test_agent_preset_snapshot_matches_community_snapshot(pg, tmp_path: Pa
     skill_snapshot = presets[("skill", skill_name)].snapshot["skill"]
     bundle = parse_skill_bundle(skill_snapshot["content"], skill_snapshot["extra_files"])
     skill = await skill_actions.create_from_zip(
-        pg.db,
+        SessionGateway(pg.db),
         pg.workspace_id,
         pg.user_id,
         build_skill_zip(bundle),

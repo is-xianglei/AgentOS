@@ -28,6 +28,7 @@ from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillService
 from tests.fixtures.run_sync_session import RunSyncProxy
+from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -238,7 +239,7 @@ async def test_concurrent_same_name_create_maps_unique_violation_to_409(pg, monk
     nested = await session.begin_nested()
     with pytest.raises(AgentException) as exc_info:
         await skill_actions.create_from_fields(
-            session,
+            SessionGateway(session),
             workspace_id,
             user_id,
             name="demo",
@@ -259,8 +260,8 @@ async def test_concurrent_same_name_create_maps_unique_violation_to_409(pg, monk
 
 
 async def test_skill_http_api_end_to_end(pg):
-    """经 FastAPI 路由走完整链路;依赖覆盖为同一回滚事务内的会话,不写入真实数据。"""
-    from api.deps import get_current_active_user, get_current_workspace_id, get_db
+    """经 FastAPI 路由走完整链路;请求网关覆盖为同一回滚事务内的会话,不写入真实数据。"""
+    from api.deps import get_current_active_user, get_current_workspace_id, get_uow
     from main import app
 
     session, workspace_id, user_id, _ = pg
@@ -276,12 +277,10 @@ async def test_skill_http_api_end_to_end(pg):
         session, None, other_workspace.id, user_id, _bundle("foreign")
     )
 
-    async def _db():
-        yield session
-
+    gateway = SessionGateway(session)
     app.dependency_overrides.update(
         {
-            get_db: _db,
+            get_uow: lambda: gateway,
             get_current_active_user: lambda: SimpleNamespace(id=user_id),
             get_current_workspace_id: lambda: workspace_id,
         }
