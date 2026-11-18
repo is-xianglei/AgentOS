@@ -97,7 +97,7 @@ class DatabaseSessionStore:
 
     async def message_mode(
         self,
-        session_id: int | None,
+        session_id: int,
         user_id: int,
         workspace_id: int,
         agent_id: int | None = None,

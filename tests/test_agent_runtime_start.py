@@ -54,14 +54,32 @@ class _SessionService:
     async def admit_message(self, session_id, content, user_id, workspace_id, agent_id, **kwargs):
         self.log.calls.append("admit")
         self.admitted = kwargs
-        injected = session_id is not None
+        # 新会话（建会话脚本交回 41）的首条发言建回合，已有会话的发言注入活跃回合。
+        injected = session_id != _NEW_SESSION_ID
         return SimpleNamespace(
-            session=SimpleNamespace(id=42),
+            session=SimpleNamespace(id=session_id),
             turn_id=self.turn.id,
             start_offset=7 if injected else 0,
             input_id=3 if injected else None,
             wake=() if injected else (WakeHint("turn", self.turn.id),),
         )
+
+
+_NEW_SESSION_ID = 41
+
+
+class _OpenUow:
+    """建新会话的工作单元替身：写脚本 open_session 提交后交回新会话 ID，记下先后。"""
+
+    def __init__(self, log: _Log) -> None:
+        self.log = log
+        self.opened: list[Any] = []
+
+    async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
+        assert fence is None and script.__name__ == "open_session"
+        self.log.calls.append("open")
+        self.opened.append(args[0])
+        return _NEW_SESSION_ID
 
 
 def _runtime(log: _Log, service: _SessionService) -> AgentRuntime:
@@ -72,6 +90,9 @@ def _runtime(log: _Log, service: _SessionService) -> AgentRuntime:
     runtime.llm = object()
     runtime.sessions = service
     runtime.hints = _Hints(log)
+    runtime.bus = object()
+    opener = _OpenUow(log)
+    runtime.unit_of_work = lambda bus: opener
     # _launch 只读这两个属性搭后台闭包；fake launch 不执行 body，不会真打开会话或重建运行时。
     runtime._session_factory = object()
     runtime._rebuild = object()
@@ -90,7 +111,7 @@ def _fake_launch(log: _Log, launched: list[dict[str, Any]]):
 async def test_start_commits_queued_turn_then_hints_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """新回合:入队建 queued 回合 → 提交 → 交提示;不认领租约、不启动执行,从事件流开头跟随。"""
+    """新会话:先建会话 → 入队建 queued 回合 → 提交 → 交提示;不认领租约、不启动执行,从事件流开头跟随。"""
     log, launched = _Log(), []
     service = _SessionService(log)
     monkeypatch.setattr(agent_module, "launch_turn_execution", _fake_launch(log, launched))
@@ -98,9 +119,9 @@ async def test_start_commits_queued_turn_then_hints_scheduler(
 
     handle = await runtime.start(None, "你好")
 
-    assert log.calls == ["mode", "commit", "admit", "commit", "hint"]
+    assert log.calls == ["open", "mode", "commit", "admit", "commit", "hint"]
     assert runtime.hints.wakes == [WakeHint("turn", service.turn.id)]
-    assert (handle.turn_id, handle.session_id, handle.start_offset) == (service.turn.id, 42, 0)
+    assert (handle.turn_id, handle.session_id, handle.start_offset) == (service.turn.id, 41, 0)
     assert (handle.start_cursor, handle.input_id) == ("0-0", None)
     assert launched == []
 
@@ -123,7 +144,7 @@ async def test_start_runs_prompt_hook_outside_transaction_and_enqueues_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """UserPromptSubmit 在读事务结束之后、入队之前执行一次,附加上下文作为输入的数据交给准入(§8.1);
-    新会话还没有 ID,hook 收到的 session_id 为 None。"""
+    新会话先由写脚本建好并提交,hook 收到的是真实会话 ID。"""
     log = _Log()
     service = _SessionService(log)
     runtime = _runtime(log, service)
@@ -140,10 +161,10 @@ async def test_start_runs_prompt_hook_outside_transaction_and_enqueues_context(
     await runtime.start(42, "补一句")
 
     assert log.calls == [
-        *("mode", "commit", "hook", "admit", "commit", "hint"),
+        *("open", "mode", "commit", "hook", "admit", "commit", "hint"),
         *("mode", "commit", "hook", "admit", "commit"),
     ]
-    assert seen == [(None, "你好"), (42, "补一句")]
+    assert seen == [(_NEW_SESSION_ID, "你好"), (42, "补一句")]
     assert service.admitted == {"additional_context": "附加"}
 
 
@@ -158,6 +179,26 @@ async def test_start_skips_prompt_hook_in_turbo_mode(monkeypatch: pytest.MonkeyP
 
     assert "hook" not in log.calls
     assert service.admitted == {"model_options": {"mode_slug": "turbo"}}
+
+
+async def test_new_session_hook_failure_leaves_session_without_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """新会话已建好并提交之后 hook 失败：请求以该错误失败，不入队、不建回合（会话已建、没有输入，可在其中重发）。"""
+    log = _Log()
+    service = _SessionService(log)
+    runtime = _runtime(log, service)
+
+    async def failing(session_id: int, content: str) -> str:
+        log.calls.append("hook")
+        raise RuntimeError("hook 不可用")
+
+    monkeypatch.setattr(agent_module, "apply_user_prompt_hooks", failing)
+
+    with pytest.raises(RuntimeError):
+        await runtime.start(None, "你好")
+
+    assert log.calls == ["open", "mode", "commit", "hook"]
 
 
 async def _unexpected_hook(*args: Any) -> None:
@@ -244,7 +285,9 @@ async def test_cancelled_question_writes_closing_events_then_run_end(
         RuntimeEvent.session_ready(42, "天气", "idle"),
         StreamEvent.turn_end(ORCHESTRATOR_ACTOR, 42, "user_cancelled", None),
     )
-    decided = Decided(turn_id, 42, 17, termination=termination, closing=closing)  # type: ignore[arg-type]
+    decided = Decided(
+        turn_id, 42, 17, termination=termination, closing=closing  # type: ignore[arg-type]
+    )
     runtime = _resume_runtime(monkeypatch, log, decided, ended)
 
     handle = await runtime.start_resume(42, uuid4(), "user_question", {"decision": "cancel"})

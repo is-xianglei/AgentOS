@@ -219,14 +219,14 @@ class TurnStateStore(SessionOptionsReader, Protocol):
 
     async def message_mode(
         self,
-        session_id: int | None,
+        session_id: int,
         user_id: int,
         workspace_id: int,
         agent_id: int | None = None,
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> str:
-        """发言提交前的读：按准入同样的规则校验目标会话，返回这条发言生效的对话模式（新会话按请求选项或默认）。"""
+        """发言提交前的读：按准入同样的规则校验目标会话（新会话已先建好），返回这条发言生效的对话模式。"""
         ...
 
     async def latest_turn_id(self, session_id: int) -> UUID | None:

@@ -58,13 +58,12 @@ from runtime.scripts.interaction import (
     decide_interaction,
     interaction_turn,
 )
+from runtime.scripts.admission import NewSession, open_session
 from runtime.scripts.calls import TurnResults
 from runtime.scripts.turn import load_turn_start
 from runtime.subagent import SessionFactory, TeammateLaunch
 from runtime.turn_config import TurnConfiguration, configure_turn
 from session.service import TurnClaim, TurnStart
-from team.service import TeamService
-from team_definition.service import TeamDefinitionService, TeamLaunchRoster
 from tools.actions import UnitOfWorkFactory
 
 logger = logging.getLogger(__name__)
@@ -206,24 +205,28 @@ class AgentRuntime:
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
-        """请求阶段准入:校验目标 → 事务之外执行 UserPromptSubmit → 按需建会话、用户发言连同附加上下文入队
+        """请求阶段准入:新会话先建会话 → 校验目标 → 事务之外执行 UserPromptSubmit → 用户发言连同附加上下文入队
         (注入活跃回合或建 queued 回合)→ 校验模型配置 → 提交。
 
         准入失败直接以 HTTP 错误返回;成功后提交,把新建回合的唤醒提示交给调度器,由它认领并启动后台执行。
         会话有活跃回合(执行中、等待审批或待认领)时发言注入它(P1),句柄带 input_id。
-        新建 Team 会话时先取 Team 名单(不可用时报错,不执行 hook),建会话后预建运行时团队与 idle 成员,
-        与准入同一事务,任何一步失败都整体回滚,不留空会话。
+        新会话(session_id 为空)先由一个写脚本建会话并提交:Team 会话先取名单(不可用时报错,不建会话、不执行 hook),
+        同一事务预建运行时团队与 idle 成员。hook 因此总带着真实会话;之后任何一步失败,会话已建、没有输入,
+        与「会话已建、首回合失败」同类,可见、可在该会话里重发。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        # 编排放在运行时:session 域反向依赖 team_definition 会成环。已有会话只校验不能切换 Team。
-        roster: TeamLaunchRoster | None = None
-        if session_id is None and team_definition_id is not None:
-            roster = await self.db.run_sync(
-                lambda sync_db: TeamDefinitionService(sync_db).require_launch_roster(
-                    team_definition_id,
-                    self.workspace_id,
-                )
+        if session_id is None:
+            session_id = await self.unit_of_work(self.bus).write(
+                None,
+                open_session,
+                NewSession(
+                    content=user_content,
+                    user_id=self.user_id,
+                    workspace_id=self.workspace_id,
+                    agent_id=agent_id,
+                    team_definition_id=team_definition_id,
+                ),
             )
         additional_context = await self._prompt_context(
             session_id,
@@ -248,25 +251,14 @@ class AgentRuntime:
             agent_id,
             **admit_kwargs,
         )
-        session = admission.session
-        if roster is not None:
-            # 名单快照进运行时团队,之后修改或停用 Team 定义不影响本会话;回合配置据此渲染名单。
-            await self.db.run_sync(
-                lambda sync_db: TeamService(sync_db).seed_roster(
-                    session.id,
-                    team_name=roster.name,
-                    members=roster.members,
-                    creator_id=str(self.user_id),
-                )
-            )
         # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。
         if self.llm is None:
-            await self._configure_agent(session)
+            await self._configure_agent(admission.session)
         return await admit_and_hint(self.db, self.hints, admission)
 
     async def _prompt_context(
         self,
-        session_id: int | None,
+        session_id: int,
         user_content: str,
         *,
         agent_id: int | None,
@@ -565,10 +557,10 @@ class AgentRuntime:
         await execution.resume(start)
 
 
-async def apply_user_prompt_hooks(session_id: int | None, user_content: str) -> str | None:
+async def apply_user_prompt_hooks(session_id: int, user_content: str) -> str | None:
     """触发 UserPromptSubmit Hook，返回要随输入落库的附加上下文（多个 hook 的结果段间空一行）。
 
-    新会话的首条发言提交时会话还没建，session_id 为 None；由哪个回合认领此时也未知，不带 turn_id。
+    新会话已在准入之前建好，session_id 总是真实会话；这条输入由哪个回合认领要到轮次边界才确定，不带 turn_id。
     """
     outcomes = await get_hook_registry().trigger(
         HookContext(

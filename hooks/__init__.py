@@ -41,8 +41,8 @@ class HookContext:
     """Hook 回调收到的载荷。按事件点填不同字段(未用到的留 None)。
 
     - session_id / actor:所有事件都带,标明归属会话与产出者(三类 actor 通用)。
-      UserPromptSubmit 在提交发言的请求里、入队之前执行:新会话的首条发言此时会话还没建,
-      session_id 为 None;由哪个回合认领也未知,turn_id 为 None。
+      UserPromptSubmit 在提交发言的请求里、入队之前执行(新会话先建好会话再执行,session_id 同样是真实会话);
+      这条输入由哪个回合认领要到轮次边界才确定,此时 turn_id 为 None。
     - user_content:仅 UserPromptSubmit,原始用户输入。
     - tool_name / tool_input:Pre/PostToolUse,工具名与入参。
     - tool_output / is_error:仅 PostToolUse,工具执行结果。
@@ -50,7 +50,7 @@ class HookContext:
     """
 
     event: HookEvent
-    session_id: int | None
+    session_id: int
     actor: Actor
     turn_id: UUID | None = None
     user_content: str | None = None

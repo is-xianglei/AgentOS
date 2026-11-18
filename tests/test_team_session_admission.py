@@ -15,7 +15,7 @@ import pytest
 from core.errors import AgentException
 from core.wake import WakeHint
 from harness.app.agent_service import AgentService, ExecutionHandle
-from runtime import agent as agent_module
+from runtime.scripts import admission as admission_module
 from runtime.agent import AgentRuntime
 from session import api as session_api
 from session.schemas import SessionSendMessageRequest
@@ -370,6 +370,19 @@ class _Db(RunSyncSession):
         self.log.calls.append(("commit", None))
 
 
+class _OpenUow:
+    """建新会话的工作单元替身：在替身会话上执行真实的 open_session 脚本，提交时记一笔。"""
+
+    def __init__(self, log: _Log) -> None:
+        self.log = log
+
+    async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
+        assert fence is None
+        outcome = script(object(), *args)
+        self.log.calls.append(("uow.commit", script.__name__))
+        return outcome.value
+
+
 def _install_team_fakes(
     monkeypatch: pytest.MonkeyPatch, log: _Log, *, roster_error: AgentException | None = None
 ) -> SimpleNamespace:
@@ -396,8 +409,17 @@ def _install_team_fakes(
         def seed_roster(self, session_id: int, **kwargs: Any) -> None:
             log.calls.append(("seed", (session_id, kwargs)))
 
-    monkeypatch.setattr(agent_module, "TeamDefinitionService", _Definitions)
-    monkeypatch.setattr(agent_module, "TeamService", _Teams)
+    class _NewSessions:
+        def __init__(self, db: Any) -> None:
+            pass
+
+        def open_for_message(self, content: str, user_id: int, workspace_id: int, **kwargs: Any):
+            log.calls.append(("open", (content, kwargs)))
+            return SimpleNamespace(id=42)
+
+    monkeypatch.setattr(admission_module, "TeamDefinitionService", _Definitions)
+    monkeypatch.setattr(admission_module, "TeamService", _Teams)
+    monkeypatch.setattr(admission_module, "SessionService", _NewSessions)
     return roster
 
 
@@ -412,10 +434,13 @@ def _start_runtime(log: _Log) -> AgentRuntime:
     runtime.hints = _Hints(log)
     runtime._session_factory = object()
     runtime._rebuild = object()
+    runtime.bus = object()
+    opener = _OpenUow(log)
+    runtime.unit_of_work = lambda bus: opener
     return runtime
 
 
-async def test_start_new_team_session_seeds_roster_inside_admission(
+async def test_start_new_team_session_seeds_roster_with_session_before_hook(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     log = _Log()
@@ -423,17 +448,19 @@ async def test_start_new_team_session_seeds_roster_inside_admission(
 
     await _start_runtime(log).start(None, "开工", team_definition_id=5)
 
-    # 名单与目标会话在读事务里校验，结束读事务、执行 UserPromptSubmit 之后才建会话与预建团队。
+    # 新会话先由一个写脚本取名单、建会话、预建团队并提交；之后才读目标会话、执行 UserPromptSubmit、入队。
     assert [op for op, _ in log.calls] == [
-        *("roster", "mode", "commit"),
-        *("prepare", "seed", "commit", "hint"),
+        *("roster", "open", "seed", "uow.commit"),
+        *("mode", "commit", "prepare", "commit", "hint"),
     ]
     assert log.calls[0][1] == (5, _WORKSPACE_ID)
-    assert log.calls[3][1] == (None, None, {"team_definition_id": 5})
-    assert log.calls[4][1] == (
+    assert log.calls[1][1] == ("开工", {"agent_id": None, "team_definition_id": 5})
+    assert log.calls[2][1] == (
         42,
         {"team_name": "周报小组", "members": roster.members, "creator_id": "3"},
     )
+    assert log.calls[4][1] == 42
+    assert log.calls[6][1] == (42, None, {"team_definition_id": 5})
 
 
 async def test_start_existing_team_session_does_not_reseed(monkeypatch: pytest.MonkeyPatch) -> None:

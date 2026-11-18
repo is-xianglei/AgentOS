@@ -84,7 +84,7 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "model_service.api": 8,
     "permission.api": 7,
     "plan.api": 3,
-    "runtime.agent": 3,
+    "runtime.agent": 1,
     "runtime.execution": 1,
     "runtime.subagent": 3,
     "runtime.team": 1,

@@ -72,6 +72,19 @@ class _Shared:
             finally:
                 await db.close()
 
+    @asynccontextmanager
+    async def nested(self):
+        """调用方已持锁时顺序使用的第二个会话（如准入请求里先执行的工作单元网关），不再取锁，避免自锁。"""
+        db = AsyncSession(
+            bind=self.conn,
+            expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
+        )
+        try:
+            yield db
+        finally:
+            await db.close()
+
 
 async def _seed(db: AsyncSession, *, status: str = "idle") -> int:
     suffix = uuid.uuid4().hex[:12]

@@ -589,11 +589,15 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   **第 8 步前置提交已实现**（第 7 步时仍只对回合起始消息执行，注入的发言漏执行、续跑又重新执行一次，都违反 hook 的契约
   「用户输入提交时、进模型前」）：`AgentRuntime.start` 先按准入的规则读一次目标会话（`SessionService.message_mode`，校验不通过
   直接报错、不执行 hook；新建 Team 会话的名单也在这之前读）并结束读事务，在事务之外对这条发言执行一次 hook（极速模式不执行；
-  新会话的首条发言此时会话还没建，`HookContext.session_id` 为 None，由哪个回合认领也未知，不带 turn_id），附加上下文作为该输入的
-  数据随入队脚本落库（`session_inputs.additional_context`，迁移 0038）。组装模型请求时读脚本按本轮消息取出它们认领的输入的附加
+  由哪个回合认领要到轮次边界才定，不带 turn_id），附加上下文作为该输入的数据随入队脚本落库（`session_inputs.additional_context`，迁移 0038）。组装模型请求时读脚本按本轮消息取出它们认领的输入的附加
   上下文（`SessionRepository.input_contexts`），追加在各自入史的那条 user 消息之后（一条消息认领多条输入时按到达先后、段间空一行），
   只进本回合的请求，之后的回合把它们当历史、不再拼；续跑不再执行 hook，挂起的续跑状态也不再冻结附加上下文。Workflow 会话与
   队友消息触发的自动回合不执行（与之前一致）。hook 现在没有拦截能力（HookOutcome.block 只用于 PreToolUse）。
+  **第 9 步前置修正**：前置提交让新会话首条发言的 `HookContext.session_id` 为 None，把判空推给每个 hook 作者，削弱了「所有事件
+  都带归属会话」的契约。改为新会话先由写脚本 `runtime/scripts/admission.py` 的 `open_session` 建会话并提交（Team 会话先取名单、
+  同一事务预建运行时团队与 idle 成员，不可用时报错、不建会话），拿到会话 ID 后再按上面的顺序读目标、在事务外执行 hook、入队；
+  `HookContext.session_id` 恢复为 int。执行 hook 这一步失败（回调自身出错按 fail-open 放行，这里指请求在等 hook 时被取消等）
+  或其后的准入失败时会话已建、没有输入，与「会话已建、首回合失败」同类，可见、可在其中重发。
 
 ### 8.2 认领即入史
 

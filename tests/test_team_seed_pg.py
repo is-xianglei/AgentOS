@@ -1,7 +1,7 @@
 """Team 会话的预建与激活（真实 PostgreSQL，执行包装层与事件流接到测试事务上）。
 
-- 主运行时准入在同一事务里取名单、建会话、预建运行时团队与 idle 成员；任一成员 Agent 停用或预建失败时
-  整体回滚，不留会话；预建成员没有激活、调度器无可认领，lead 收件箱为空不起自动回合；
+- 主运行时准入先用一个写脚本取名单、建会话、预建运行时团队与 idle 成员（之后才执行 UserPromptSubmit、入队）；
+  任一成员 Agent 停用或预建失败时这个脚本整体回滚，不留会话；预建成员没有激活、调度器无可认领，lead 收件箱为空不起自动回合；
 - lead 用 SendMessage 分派后成员转 working 并建待认领的激活，调度器认领后按 Agent 规格激活（真实子代理运行器、
   队友执行体 + 模型替身），首个周期只有身份块与收件内容，跑完转 idle 并唤醒 lead；同一 Agent 的其他名单成员
   不受影响（这一例数据真实提交、结束物理删除，见 tests/fixtures/team_pg.py）；
@@ -42,7 +42,7 @@ from team.models import TeamActivationRecord, TeamMemberRecord, TeamMessageRecor
 from team.repository import TeamRepository
 from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
-from tests.fixtures.harness_factory import make_agent_runtime
+from tests.fixtures.harness_factory import harness_for_tests, make_agent_runtime
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import apply_tool, team_pg_env
 from tests.test_team_mailbox_pg import _Shared
@@ -161,7 +161,11 @@ async def _start_team_session(env: SimpleNamespace) -> int:
     模拟首个 lead 回合已经结束。"""
     async with env.shared.session() as db:
         runtime = make_agent_runtime(
-            db, user_id=env.user_id, workspace_id=env.workspace_id, llm=_FakeLLM()
+            db,
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
+            llm=_FakeLLM(),
+            harness=harness_for_tests(session_factory=env.shared.nested),
         )
         handle = await runtime.start(None, "开工", team_definition_id=env.definition_id)
         assert handle.input_id is None
@@ -256,7 +260,11 @@ async def test_start_rolls_back_when_member_agent_disabled(
 
     async with env.shared.session() as db:
         runtime = make_agent_runtime(
-            db, user_id=env.user_id, workspace_id=env.workspace_id, llm=_FakeLLM()
+            db,
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
+            llm=_FakeLLM(),
+            harness=harness_for_tests(session_factory=env.shared.nested),
         )
         with pytest.raises(AgentException) as exc_info:
             await runtime.start(None, "开工", team_definition_id=env.definition_id)
@@ -280,11 +288,15 @@ async def test_start_rolls_back_session_when_seeding_fails(
 
     async with env.shared.session() as db:
         runtime = make_agent_runtime(
-            db, user_id=env.user_id, workspace_id=env.workspace_id, llm=_FakeLLM()
+            db,
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
+            llm=_FakeLLM(),
+            harness=harness_for_tests(session_factory=env.shared.nested),
         )
         with pytest.raises(AgentException, match="预建失败"):
             await runtime.start(None, "开工", team_definition_id=env.definition_id)
-        # 请求边界 get_db 遇到异常整体回滚：会话已 flush 但随之撤销。
+        # 建会话的写脚本遇到异常整体回滚：会话已 flush 但随之撤销。
         await db.rollback()
 
     assert await _session_count(env) == before

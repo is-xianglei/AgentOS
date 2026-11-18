@@ -250,18 +250,16 @@ class InMemorySessionStore:
 
     async def message_mode(
         self,
-        session_id: int | None,
+        session_id: int,
         user_id: int,
         workspace_id: int,
         agent_id: int | None = None,
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> str:
-        """只读模式：请求带的模式优先，否则取已有会话的模式，新会话为标准模式。"""
+        """只读模式：请求带的模式优先，否则取会话的模式。"""
         mode = (model_options or {}).get("mode_slug")
-        if mode is None and session_id is not None:
-            mode = (await self.get_required(session_id)).mode_slug
-        return mode or "standard"
+        return mode or (await self.get_required(session_id)).mode_slug or "standard"
 
     async def started_text(self, turn_id: UUID) -> str:
         turn = await self.get_turn_required(turn_id)

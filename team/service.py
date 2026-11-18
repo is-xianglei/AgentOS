@@ -414,7 +414,7 @@ class TeamService:
         members: Sequence[RosterEntry],
         creator_id: str | None,
     ) -> TeamRecord:
-        """新建 Team 会话时预建运行时团队与名单成员，与发消息准入同一事务，提交由调用方负责。
+        """新建 Team 会话时预建运行时团队与名单成员，与建会话同一事务，提交由调用方负责。
 
         成员为 idle、带 agent_id、没有子代理类型与初始任务，也没有激活；lead 用 SendMessage 分派后才激活。
         会话刚由同一事务建出，不再复查存在性。

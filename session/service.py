@@ -731,9 +731,23 @@ class SessionService:
             wake=wake,
         )
 
+    def open_for_message(
+        self,
+        content: str,
+        user_id: int,
+        workspace_id: int,
+        *,
+        agent_id: int | None = None,
+        team_definition_id: int | None = None,
+    ) -> SessionRecord:
+        """新会话的首条发言之前先建会话（还没有输入与回合）：按准入同样的规则校验目标，标题取自发言。"""
+        return self._session_for_message(
+            None, content, user_id, workspace_id, agent_id, None, team_definition_id
+        )
+
     def message_mode(
         self,
-        session_id: int | None,
+        session_id: int,
         user_id: int,
         workspace_id: int,
         agent_id: int | None = None,
@@ -742,15 +756,14 @@ class SessionService:
     ) -> str:
         """发言提交前的读（§8.1）：按准入同样的规则校验目标会话，返回这条发言生效的对话模式。
 
-        动作层据此决定是否执行 UserPromptSubmit（极速模式不执行）；hook 在事务之外执行，随后的准入按同样的规则复检。
+        新会话已由 open_for_message 先建好。动作层据此决定是否执行 UserPromptSubmit（极速模式不执行）；
+        hook 在事务之外执行，随后的准入按同样的规则复检。
         """
         session = self._message_target(
             session_id, user_id, workspace_id, agent_id, None, team_definition_id
         )
-        mode = (model_options or {}).get("mode_slug")
-        if mode is None and session is not None:
-            mode = session.mode_slug
-        return mode or "standard"
+        assert session is not None
+        return (model_options or {}).get("mode_slug") or session.mode_slug or "standard"
 
     def _session_for_message(
         self,

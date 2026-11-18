@@ -32,6 +32,7 @@ from harness.domain.messages import AssistantMessage, ToolCall, UserMessage
 from harness.domain.tool import ReplayPolicy, ToolCaller
 from hooks import HookContext, HookEvent, HookOutcome, HookRegistry
 from interaction.schemas import UserQuestionResponsePayload
+from runtime import agent as agent_module
 from runtime import execution, turn_follow
 from runtime import lead as lead_module
 from session.models import SessionTurnRecord
@@ -421,9 +422,9 @@ async def test_message_after_last_boundary_runs_in_successor(env) -> None:
     assert llm.user_texts(2)[-1] == "再补一句"
 
 
-def _prompt_hook(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int | None, str]]:
+def _prompt_hook(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
     """注册一个 UserPromptSubmit hook：记下每次执行收到的会话与发言，附加上下文是「[补充:原文]」。"""
-    seen: list[tuple[int | None, str]] = []
+    seen: list[tuple[int, str]] = []
 
     async def hook(ctx: HookContext) -> HookOutcome:
         seen.append((ctx.session_id, ctx.user_content or ""))
@@ -465,6 +466,78 @@ async def test_injected_message_runs_prompt_hook_and_context_reaches_request(
         "[补充:北京天气怎么样]",
         "[补充:顺便看看上海]",
     ]
+
+
+async def _admit_new(env: TeamPg, content: str) -> ExecutionHandle:
+    """新会话的首条发言（session_id 为空）：建会话、执行 UserPromptSubmit、入队；新会话记进本测试的会话。"""
+    async with env.sessions() as db:
+        runtime = make_agent_runtime(
+            db,
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
+            harness=env.harness(),
+            llm=_ScriptedLLM(),
+        )
+        handle = await runtime.start(None, content)
+    env.extra_sessions.add(handle.session_id)
+    return handle
+
+
+async def _user_sessions(env: TeamPg) -> list[int]:
+    rows = await env.rows(
+        "SELECT id FROM sessions WHERE user_id = :u ORDER BY id", u=env.user_id
+    )
+    return [row.id for row in rows]
+
+
+async def test_new_session_prompt_hook_sees_created_session(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新会话的首条发言先由写脚本建会话并提交，再在事务外执行 UserPromptSubmit：hook 收到的是真实会话 ID
+    （HookContext.session_id 恒为 int），附加上下文随这条输入落库，建出的回合认领它。"""
+    seen = _prompt_hook(monkeypatch)
+
+    handle = await _admit_new(env, "新会话第一句")
+
+    assert handle.session_id != env.session_id and handle.input_id is None
+    assert seen == [(handle.session_id, "新会话第一句")]
+    stored = await env.rows(
+        "SELECT additional_context, consumed_turn_id FROM session_inputs WHERE session_id = :s",
+        s=handle.session_id,
+    )
+    assert [(row.additional_context, row.consumed_turn_id) for row in stored] == [
+        ("[补充:新会话第一句]", handle.turn_id)
+    ]
+
+
+async def test_new_session_prompt_hook_failure_keeps_session_without_input(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """执行 hook 这一步失败（hook 回调自身出错按 fail-open 放行；这里注入的是这一步本身抛错，如请求在等 hook 时
+    被取消）：请求以该错误失败；会话已建并提交（与「会话已建、首回合失败」同类），没有输入、没有回合，可见、
+    可在其中重发。"""
+    seen: list[tuple[int, str]] = []
+
+    async def failing(session_id: int, content: str) -> str:
+        seen.append((session_id, content))
+        raise RuntimeError("hook 不可用（故障注入）")
+
+    monkeypatch.setattr(agent_module, "apply_user_prompt_hooks", failing)
+    before = await _user_sessions(env)
+
+    with pytest.raises(RuntimeError, match="hook 不可用"):
+        await _admit_new(env, "注定失败的一句")
+
+    after = await _user_sessions(env)
+    (created,) = [session_id for session_id in after if session_id not in before]
+    env.extra_sessions.add(created)
+    assert seen == [(created, "注定失败的一句")]
+    inputs = await env.scalar(
+        "SELECT count(*) FROM session_inputs WHERE session_id = :s", s=created
+    )
+    turns = await env.scalar("SELECT count(*) FROM session_turns WHERE session_id = :s", s=created)
+    title = await env.scalar("SELECT title FROM sessions WHERE id = :s", s=created)
+    assert (inputs, turns, title) == (0, 0, "注定失败的一句")
 
 
 async def test_resumed_turn_does_not_rerun_prompt_hook(
