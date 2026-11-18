@@ -31,7 +31,7 @@ from harness.domain.mcp import (
     McpToolSummary,
 )
 from harness.domain.mcp_config import McpServerView, McpToolDiff, list_server_tools
-from mcp_server.actions import McpServerRequestRegistry
+from mcp_server.actions import McpServerGatewayRegistry
 from mcp_server.service import McpServerService
 
 pytestmark = pytest.mark.anyio
@@ -284,13 +284,13 @@ async def test_delete_probe_and_tools(client) -> None:
 
 async def test_dependency_builds_admin_service_from_bootstrap(monkeypatch) -> None:
     monkeypatch.setattr(settings, "mcp_enabled", True)
-    db: Any = object()
+    uow: Any = object()
 
-    service = await deps.get_mcp_admin_service(db, SimpleNamespace(id=USER_ID), WORKSPACE_ID)
+    service = await deps.get_mcp_admin_service(uow, SimpleNamespace(id=USER_ID), WORKSPACE_ID)
 
     assert isinstance(service, McpAdminService)
-    assert isinstance(service._registry, McpServerRequestRegistry)
-    assert service._registry._db is db
+    assert isinstance(service._registry, McpServerGatewayRegistry)
+    assert service._registry._uow is uow
     assert (service._workspace_id, service._user_id) == (WORKSPACE_ID, USER_ID)
 
 
@@ -299,11 +299,8 @@ async def test_disabled_mcp_rejects_admin_endpoints(monkeypatch) -> None:
 
     monkeypatch.setattr(settings, "mcp_enabled", False)
 
-    async def fake_db() -> AsyncIterator[None]:
-        yield None
-
     app = create_app()
-    app.dependency_overrides[deps.get_db] = fake_db
+    app.dependency_overrides[deps.get_uow] = lambda: object()
     app.dependency_overrides[deps.get_current_active_user] = lambda: SimpleNamespace(id=USER_ID)
     app.dependency_overrides[deps.get_current_workspace_id] = lambda: WORKSPACE_ID
     transport = httpx.ASGITransport(app=app)
@@ -349,7 +346,9 @@ def test_mcp_factories_share_lazy_runtime_and_read_settings(monkeypatch) -> None
     try:
         runtime = bootstrap.mcp_runtime()
         connector = bootstrap.mcp_connector()
-        provider = bootstrap.mcp_tool_provider(bootstrap.AsyncSessionLocal)
+        provider = bootstrap.mcp_tool_provider(
+            bootstrap.detached_unit_of_work(bootstrap.AsyncSessionLocal)
+        )
 
         assert bootstrap.mcp_runtime() is runtime
         assert runtime.http.allowed_private_hosts == frozenset({"intra.local", "mcp.corp"})

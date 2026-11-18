@@ -4,12 +4,12 @@
 探测成功才写库 → 让本进程的连接与缓存失效（手动刷新只清工具清单缓存）。角色、上限与重名这些业务规则归数据所属域
 （mcp_server 的 McpServerService），这里只编排，不重复校验。
 
-管理接口照常走 get_db 的请求事务：探测期间事务空闲挂着，最长挂 mcp_probe_timeout_seconds；
-管理操作频率低，不为此破例分步提交。
+registry 的每个方法是经工作单元网关执行的一个短事务（docs/short-transaction-design.md §5.6）：探测与授权等网络动作
+夹在两次工作单元之间，期间不持有事务；写回按读到的 config_rev 条件写，期间被别人改过即报 409。
 
 OAuth 的两个半程：发起时先经 registry 核对当前用户能授权这个 server（看不到即 404，私有 server 因此只有 owner
 本人能授权），再由连接器发现、注册并返回授权地址；完成时连接器核对 state 的发起人就是当前用户、换 token，
-token 经 registry 写入请求事务。客户端注册信息由适配器经 McpOAuthStore 自开短事务写入，不在请求事务里。
+token 经 registry 写入（授权期间 config_rev 变了拒绝）。客户端注册信息由适配器经 McpOAuthStore 写入。
 """
 
 import logging
@@ -110,7 +110,8 @@ class McpAdminService:
     async def refresh_tools(self, server_id: int) -> McpRefreshResult:
         """强制重新探测并拉取完整工具清单，返回与上次快照的差异（新增、删除、schema 变化）。
 
-        探测失败不抛错：记下失败时间与错误、保留旧快照，结果里带中文错误。
+        探测失败不抛错：记下失败时间与错误、保留旧快照，结果里带中文错误。探测期间配置被别人改过时报 409，
+        旧配置的清单不记到新配置上。
         只换快照（管理界面与权限规则校验用）不改配置，config_rev 不变，也不让连接失效；
         探测成功后清掉本进程里这个 server 的工具清单缓存，下一回合就拉到新清单，
         其他实例仍按 mcp_tools_cache_seconds 过期后感知变化。
@@ -123,6 +124,7 @@ class McpAdminService:
             self._user_id,
             server_id,
             probe,
+            config.config_rev,
         )
         if not probe.ok:
             return McpRefreshResult(server=server, diff=McpToolDiff(), error=probe.error)
@@ -145,7 +147,7 @@ class McpAdminService:
         )
 
     async def complete_oauth(self, callback: OAuthCallback) -> McpServerView:
-        """授权后半程：换 token → 写库（请求事务）→ 本进程旧缓存作废 → 用新 token 回写快照（独立短事务）。"""
+        """授权后半程：换 token → 写库（提交）→ 本进程旧缓存作废 → 用新 token 回写快照（另一个短事务）。"""
         grant = await self._connector.complete_oauth(
             callback,
             workspace_id=self._workspace_id,

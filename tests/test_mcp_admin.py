@@ -199,9 +199,12 @@ class InMemoryRegistry:
         actor_user_id: int,
         server_id: int,
         probe: McpProbeResult,
+        base_rev: int,
     ) -> McpServerView:
         self.journal.append("record_probe")
         view = self.views[server_id]
+        if view.config.config_rev != base_rev:
+            raise AgentException.message("MCP server 配置已被修改，请刷新后重试", status_code=409)
         if probe.ok:
             view = replace(view, tools=probe.tools, last_probe_error=None)
         else:

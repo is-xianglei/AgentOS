@@ -24,9 +24,10 @@ from harness.domain.mcp import (
     McpToolSummary,
 )
 from harness.domain.mcp_config import McpServerDraft, plan_update
-from mcp_server.actions import McpServerRequestRegistry
+from mcp_server.actions import McpServerGatewayRegistry
 from mcp_server.models import McpServerRecord, McpServerSecretRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.request_uow import ScriptGateway
 from tests.fixtures.run_sync_session import RunSyncSession
 from workspace.service import WorkspaceService
 
@@ -229,8 +230,8 @@ def _create(svc: McpServerService, user_id: int, draft: McpServerDraft) -> int:
     return view.server_id
 
 
-def test_request_registry_structurally_satisfies_registry_port() -> None:
-    registry: McpServerRegistry = McpServerRequestRegistry(RunSyncSession())  # type: ignore
+def test_gateway_registry_structurally_satisfies_registry_port() -> None:
+    registry: McpServerRegistry = McpServerGatewayRegistry(ScriptGateway())  # type: ignore
 
     assert callable(registry.prepare_create)
 
@@ -334,7 +335,7 @@ async def test_someone_elses_private_server_is_404_everywhere(service: McpServer
         lambda: service.get_server(WORKSPACE_ID, ADMIN_ID, server_id),
         lambda: service.load_for_write(WORKSPACE_ID, ADMIN_ID, server_id),
         lambda: service.delete_server(WORKSPACE_ID, MEMBER_ID, server_id),
-        lambda: service.record_probe(WORKSPACE_ID, ADMIN_ID, server_id, _ok()),
+        lambda: service.record_probe(WORKSPACE_ID, ADMIN_ID, server_id, _ok(), 1),
     ):
         with pytest.raises(AgentException) as exc_info:
             call()
@@ -451,14 +452,33 @@ async def test_record_probe_keeps_snapshot_on_failure(service: McpServerService)
         ADMIN_ID,
         server_id,
         McpProbeResult.failure("超时"),
+        1,
     )
-    succeeded = service.record_probe(WORKSPACE_ID, ADMIN_ID, server_id, _ok("new_tool"))
+    succeeded = service.record_probe(WORKSPACE_ID, ADMIN_ID, server_id, _ok("new_tool"), 1)
 
     assert [tool.name for tool in failed.tools] == ["create_issue"]
     assert failed.last_probe_error == "超时"
     assert [tool.name for tool in succeeded.tools] == ["new_tool"]
     assert succeeded.last_probe_error is None
     assert succeeded.config.config_rev == 1
+
+
+async def test_record_probe_conflicts_when_config_changed_during_probe(
+    service: McpServerService,
+) -> None:
+    """探测在事务之外：期间配置被改过（config_rev 不是探测所用的版本），结果不记、报 409。"""
+    server_id = _create(service, ADMIN_ID, _draft())
+
+    with pytest.raises(AgentException) as exc_info:
+        service.record_probe(WORKSPACE_ID, ADMIN_ID, server_id, _ok("stale_tool"), 0)
+
+    assert (exc_info.value.status_code, exc_info.value.message) == (
+        409,
+        "MCP server 配置已被修改，请刷新后重试",
+    )
+    assert [tool.name for tool in service.get_server(WORKSPACE_ID, ADMIN_ID, server_id).tools] == [
+        "create_issue"
+    ]
 
 
 # ---------- 回合来源与权限查询 ----------

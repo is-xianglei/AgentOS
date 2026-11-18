@@ -1,22 +1,18 @@
 """mcp_server 域对 harness 端口的生产实现（动作层，docs/short-transaction-design.md §3.1）。
 
-数据层 McpServerService 是同步的，应用层端口是 async 的，这里的转发器把两者接起来：
-- McpServerCatalog（McpServerSource）：每回合经组装根注入的会话工厂开短会话，读 server 配置、凭证与当前用户的
-  OAuth token，只读不写；
-- McpOAuthCatalog（McpOAuthStore）：OAuth 适配器读写客户端注册与 token，经不属于任何执行的工作单元网关执行
-  mcp_server/service.py 末尾的事务脚本，每次调用都是独立的短事务；刷新持租约，HTTP 在事务之外（§12.1）；
-- McpServerRequestRegistry（McpServerRegistry）：McpAdminService 的 server 配置读写，绑定请求的会话与事务。
+数据层 McpServerService 是同步的，应用层端口是 async 的，这里的转发器把两者接起来，每次调用都经不属于任何执行的
+工作单元网关执行 mcp_server/service.py 末尾的一个事务脚本（独立短事务）：
+- McpServerCatalog（McpServerSource）：每回合读 server 配置、凭证与当前用户的 OAuth token，只读；
+- McpOAuthCatalog（McpOAuthStore）：OAuth 适配器读写客户端注册与 token；刷新持租约，HTTP 在事务之外（§12.1）；
+- McpServerGatewayRegistry（McpServerRegistry）：McpAdminService 的 server 配置读写，探测在两次工作单元之间，
+  写回按 config_rev 条件写。
 
-McpServerCatalog 与 McpServerRequestRegistry 仍是第 2 步的过渡写法（AsyncSession.run_sync），第 10 步改为经网关。
 读写规则仍归 McpServerService，这里只负责事务的划分与等待。
 """
 
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
-from contextlib import AbstractAsyncContextManager
-
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from harness.app.uow_port import DetachedUnitOfWork
@@ -34,8 +30,8 @@ from harness.domain.mcp_config import (
 )
 from harness.domain.mcp_oauth import McpOAuthClient, McpOAuthGrant, McpOAuthToken, McpTokenRefresh
 from harness.domain.tool import ToolScope
+from mcp_server import service as mcp_scripts
 from mcp_server.service import (
-    McpServerService,
     TokenRefreshLease,
     claim_oauth_refresh,
     expire_oauth_token,
@@ -48,9 +44,6 @@ from mcp_server.service import (
 )
 
 logger = logging.getLogger(__name__)
-
-# 打开一个独立数据库会话的工厂（如 async_sessionmaker），由组装根注入。
-type SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 # 刷新租约时长 = 刷新请求时限 + 余量：活着的刷新者在租约到期前一定已经写回或放手（§12.1）。
 REFRESH_LEASE_MARGIN_SECONDS = 5.0
@@ -67,18 +60,14 @@ class McpTokenRefreshTimeout(AgentException):
 class McpServerCatalog:
     """按回合身份列出可用 server 的配置与凭证，结构化满足 harness/app/mcp_port.py 的 McpServerSource。"""
 
-    def __init__(self, session_factory: SessionFactory) -> None:
-        self._session_factory = session_factory
+    def __init__(self, uow: DetachedUnitOfWork) -> None:
+        self._uow = uow
 
     async def list_servers(self, scope: ToolScope) -> Sequence[McpServerEntry]:
-        """已启用的共享 server 加上 scope.user_id 本人的私有 server；短会话只读，退出时回滚并关闭。"""
-        async with self._session_factory() as db:
-            return await db.run_sync(
-                lambda sync_db: McpServerService(sync_db).list_usable(
-                    scope.workspace_id,
-                    scope.user_id,
-                )
-            )
+        """已启用的共享 server 加上 scope.user_id 本人的私有 server；一个读脚本，不占用回合的事务。"""
+        return await self._uow.read(
+            mcp_scripts.list_usable_servers, scope.workspace_id, scope.user_id
+        )
 
 
 class McpOAuthCatalog:
@@ -205,19 +194,17 @@ class McpOAuthCatalog:
         return await self._uow.write(write_tools_snapshot, server_id, config_rev, tools)
 
 
-class McpServerRequestRegistry:
-    """绑定请求会话的 server 配置读写，结构化满足 harness/app/mcp_port.py 的 McpServerRegistry。
+class McpServerGatewayRegistry:
+    """server 配置读写，结构化满足 harness/app/mcp_port.py 的 McpServerRegistry。
 
-    每个方法原样转发给同步的 McpServerService，校验与规则都在数据层；写入随请求事务（get_db）提交。
+    每个方法经不属于任何执行的工作单元网关执行一个事务脚本，校验与规则都在数据层；探测在两次调用之间，不持有事务。
     """
 
-    def __init__(self, db: AsyncSession) -> None:
-        self._db = db
+    def __init__(self, uow: DetachedUnitOfWork) -> None:
+        self._uow = uow
 
     async def list_servers(self, workspace_id: int, actor_user_id: int) -> list[McpServerView]:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).list_servers(workspace_id, actor_user_id)
-        )
+        return await self._uow.read(mcp_scripts.list_visible_servers, workspace_id, actor_user_id)
 
     async def get_server(
         self,
@@ -225,13 +212,7 @@ class McpServerRequestRegistry:
         actor_user_id: int,
         server_id: int,
     ) -> McpServerView:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).get_server(
-                workspace_id,
-                actor_user_id,
-                server_id,
-            )
-        )
+        return await self._uow.read(mcp_scripts.read_server, workspace_id, actor_user_id, server_id)
 
     async def prepare_create(
         self,
@@ -239,13 +220,7 @@ class McpServerRequestRegistry:
         actor_user_id: int,
         draft: McpServerDraft,
     ) -> None:
-        await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).prepare_create(
-                workspace_id,
-                actor_user_id,
-                draft,
-            )
-        )
+        await self._uow.read(mcp_scripts.check_create, workspace_id, actor_user_id, draft)
 
     async def create_server(
         self,
@@ -254,13 +229,8 @@ class McpServerRequestRegistry:
         draft: McpServerDraft,
         probe: McpProbeResult,
     ) -> McpServerView:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).create_server(
-                workspace_id,
-                actor_user_id,
-                draft,
-                probe,
-            )
+        return await self._uow.write(
+            mcp_scripts.create_server, workspace_id, actor_user_id, draft, probe
         )
 
     async def load_for_write(
@@ -269,12 +239,8 @@ class McpServerRequestRegistry:
         actor_user_id: int,
         server_id: int,
     ) -> McpWritableServer:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).load_for_write(
-                workspace_id,
-                actor_user_id,
-                server_id,
-            )
+        return await self._uow.read(
+            mcp_scripts.load_server_for_write, workspace_id, actor_user_id, server_id
         )
 
     async def apply_update(
@@ -285,24 +251,12 @@ class McpServerRequestRegistry:
         update: McpServerUpdate,
         probe: McpProbeResult | None,
     ) -> McpServerView:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).apply_update(
-                workspace_id,
-                actor_user_id,
-                server_id,
-                update,
-                probe,
-            )
+        return await self._uow.write(
+            mcp_scripts.apply_server_update, workspace_id, actor_user_id, server_id, update, probe
         )
 
     async def delete_server(self, workspace_id: int, actor_user_id: int, server_id: int) -> None:
-        await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).delete_server(
-                workspace_id,
-                actor_user_id,
-                server_id,
-            )
-        )
+        await self._uow.write(mcp_scripts.delete_server, workspace_id, actor_user_id, server_id)
 
     async def record_probe(
         self,
@@ -310,14 +264,15 @@ class McpServerRequestRegistry:
         actor_user_id: int,
         server_id: int,
         probe: McpProbeResult,
+        base_rev: int,
     ) -> McpServerView:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).record_probe(
-                workspace_id,
-                actor_user_id,
-                server_id,
-                probe,
-            )
+        return await self._uow.write(
+            mcp_scripts.record_server_probe,
+            workspace_id,
+            actor_user_id,
+            server_id,
+            probe,
+            base_rev,
         )
 
     async def require_oauth_server(
@@ -326,12 +281,8 @@ class McpServerRequestRegistry:
         actor_user_id: int,
         server_id: int,
     ) -> McpServerConfig:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).require_oauth_server(
-                workspace_id,
-                actor_user_id,
-                server_id,
-            )
+        return await self._uow.read(
+            mcp_scripts.read_oauth_server, workspace_id, actor_user_id, server_id
         )
 
     async def save_oauth_token(
@@ -340,12 +291,8 @@ class McpServerRequestRegistry:
         actor_user_id: int,
         grant: McpOAuthGrant,
     ) -> McpServerView:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).save_oauth_token(
-                workspace_id,
-                actor_user_id,
-                grant,
-            )
+        return await self._uow.write(
+            mcp_scripts.save_oauth_grant, workspace_id, actor_user_id, grant
         )
 
     async def revoke_oauth_token(
@@ -354,10 +301,6 @@ class McpServerRequestRegistry:
         actor_user_id: int,
         server_id: int,
     ) -> bool:
-        return await self._db.run_sync(
-            lambda sync_db: McpServerService(sync_db).revoke_oauth_token(
-                workspace_id,
-                actor_user_id,
-                server_id,
-            )
+        return await self._uow.write(
+            mcp_scripts.revoke_oauth_grant, workspace_id, actor_user_id, server_id
         )

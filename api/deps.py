@@ -1,7 +1,7 @@
 """HTTP 请求的公共依赖：工作单元网关、鉴权读脚本与按请求装配的应用层入口。
 
 请求不持有数据库会话（docs/short-transaction-design.md §5.6）：数据库只经 get_uow 给出的网关执行事务脚本，
-鉴权依赖各是一个读脚本。get_db 只剩 get_agent_service 在用（运行时准入仍借请求会话，§18 第 10 步后半收口）。
+鉴权依赖各是一个读脚本。get_db 只剩 get_agent_service 在用（发言准入与轮次取消仍借请求会话，§18 第 10 步后半收口）。
 """
 
 from typing import Annotated
@@ -145,15 +145,15 @@ async def get_agent_service(
 
 
 async def get_mcp_admin_service(
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> McpAdminService:
-    """按请求经组装根装配 MCP 管理入口；MCP 总开关关闭时管理接口一律不可用。"""
+    """按请求经组装根装配 MCP 管理入口：server 配置读写经请求的网关；MCP 总开关关闭时管理接口一律不可用。"""
     if not settings.mcp_enabled:
         raise AgentException.message("MCP 功能未启用（AGENTOS_MCP_ENABLED=false）", status_code=403)
     return default_harness().mcp_admin_service(
-        db,
+        uow,
         user_id=current_user.id,
         workspace_id=workspace_id,
     )

@@ -19,7 +19,7 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
@@ -28,7 +28,7 @@ from core.errors import AgentException
 from harness.bootstrap import detached_unit_of_work
 from harness.domain.mcp import McpToolAnnotations, McpToolSummary
 from harness.domain.mcp_oauth import McpOAuthGrant, McpOAuthToken
-from mcp_server.actions import McpOAuthCatalog, McpServerRequestRegistry
+from mcp_server.actions import McpOAuthCatalog, McpServerGatewayRegistry
 from mcp_server.models import McpOAuthTokenRecord, McpServerRecord
 from mcp_server.service import McpServerService
 from tests.fixtures.run_sync_session import RunSyncProxy
@@ -362,26 +362,16 @@ async def _client(
     env: SimpleNamespace,
     user_id: int,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, Any]]:
-    from fastapi import Depends
-
     from api import deps
     from harness.app.mcp_admin import McpAdminService
     from main import create_app
 
     connector = _FakeConnector()
+    uow = detached_unit_of_work(env.factory)
 
-    async def database() -> AsyncIterator[AsyncSession]:
-        async with env.factory() as db:
-            try:
-                yield db
-                await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
-
-    async def admin_service(db: AsyncSession = Depends(deps.get_db)) -> McpAdminService:
+    async def admin_service() -> McpAdminService:
         return McpAdminService(
-            registry=McpServerRequestRegistry(db),
+            registry=McpServerGatewayRegistry(uow),
             connector=connector,  # type: ignore[arg-type]
             workspace_id=env.workspace_id,
             user_id=user_id,
@@ -389,7 +379,7 @@ async def _client(
 
     app = create_app()
     app.dependency_overrides.update({
-        deps.get_db: database,
+        deps.get_uow: lambda: uow,
         deps.get_mcp_admin_service: admin_service,
     })
     transport = httpx.ASGITransport(app=app)

@@ -163,8 +163,8 @@ class McpServerSource(Protocol):
 class McpServerRegistry(Protocol):
     """server 配置的读写：角色与可见性校验、重名检查、持久化与探测结果，不做网络 I/O。
 
-    实现是 mcp_server/actions.py 的 McpServerRequestRegistry：规则都在同步数据层 McpServerService，
-    转发器只把 async 端口接到它上面；应用层测试换成内存实现。actor_user_id 是当前登录用户；
+    实现是 mcp_server/actions.py 的 McpServerGatewayRegistry：规则都在同步数据层 McpServerService，每个方法经
+    不属于任何执行的工作单元网关执行一个事务脚本；应用层测试换成内存实现。actor_user_id 是当前登录用户；
     看不到的 server（别人的私有 server、别的工作区、已删除、普通成员眼里停用的共享 server）一律报 404，
     不区分原因。
     """
@@ -231,8 +231,12 @@ class McpServerRegistry(Protocol):
         actor_user_id: int,
         server_id: int,
         probe: McpProbeResult,
+        base_rev: int,
     ) -> McpServerView:
-        """记下一次探测的时间与结果；成功时用新清单替换工具快照，不改 config_rev。"""
+        """记下一次探测的时间与结果；成功时用新清单替换工具快照，不改 config_rev。
+
+        base_rev 是探测所用配置的版本，期间配置被别人改过（config_rev 不符）报 409，不记。
+        """
         ...
 
     async def require_oauth_server(

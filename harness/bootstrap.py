@@ -68,7 +68,7 @@ from harness.app.uow_port import (
 )
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import ScopedGrant, ToolCallKey
-from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
+from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerGatewayRegistry
 from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
 from runtime.execution import cancel_turn, lease_seconds, new_lease_owner
@@ -222,15 +222,15 @@ def mcp_connector() -> McpServerConnector:
     )
 
 
-def mcp_tool_provider(session_factory: SessionFactory) -> McpToolProvider:
-    """MCP 作用域工具来源：用进程级运行时，按 Settings 组装上限；每回合经 session_factory
-    开短会话读 server 配置与凭证（McpServerCatalog），不占用回合的事务。
+def mcp_tool_provider(uow: DetachedUnitOfWork) -> McpToolProvider:
+    """MCP 作用域工具来源：用进程级运行时，按 Settings 组装上限；每回合经不属于任何执行的网关
+    执行读脚本取 server 配置与凭证（McpServerCatalog），不占用回合的事务。
 
     mcp_enabled 打开时由 builtin_harness() 接进 Harness.scoped_tools；构造本身不建连接。
     """
     return McpToolProvider(
         runtime=mcp_runtime(),
-        servers=McpServerCatalog(session_factory),
+        servers=McpServerCatalog(uow),
         limits=McpProviderLimits(
             list_timeout=settings.mcp_list_timeout_seconds,
             call_timeout=settings.mcp_call_timeout_seconds,
@@ -518,16 +518,16 @@ class Harness:
 
     def mcp_admin_service(
         self,
-        db: AsyncSession,
+        uow: DetachedUnitOfWork,
         *,
         user_id: int,
         workspace_id: int,
     ) -> McpAdminService:
-        """按请求装配 MCP 管理入口：server 配置读写经 McpServerRequestRegistry，网络动作经 mcp_connector。"""
+        """按请求装配 MCP 管理入口：server 配置读写经 McpServerGatewayRegistry（请求的网关），网络动作经 mcp_connector。"""
         if self.mcp_connector is None:
             raise AgentException.message("当前装配未提供 MCP 连接器，无法管理 MCP server")
         return McpAdminService(
-            registry=McpServerRequestRegistry(db),
+            registry=McpServerGatewayRegistry(uow),
             connector=self.mcp_connector(),
             workspace_id=workspace_id,
             user_id=user_id,
@@ -620,7 +620,7 @@ def _scoped_tool_sources() -> tuple[ScopedToolProvider, ...]:
     """作用域工具来源：MCP 总开关打开时接上 MCP 来源，关闭时为空，回合不做任何 MCP I/O。"""
     if not settings.mcp_enabled:
         return ()
-    return (mcp_tool_provider(AsyncSessionLocal),)
+    return (mcp_tool_provider(detached_unit_of_work(AsyncSessionLocal)),)
 
 
 def builtin_harness() -> Harness:

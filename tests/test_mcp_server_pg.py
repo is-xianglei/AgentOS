@@ -403,15 +403,16 @@ async def test_catalog_lists_enabled_shared_and_own_private_with_secrets(pg) -> 
     await _create(db, pg.workspace_id, pg.member, _draft("mine_off", private=True,
                                                           is_enabled=False))
     await _create(db, pg.workspace_id, pg.other, _draft("theirs", private=True))
-    opened: list[AsyncSession] = []
+    reads: list[str] = []
 
-    def session_factory() -> AsyncSession:
-        # 与测试共用外层事务的连接：短会话读得到未提交的测试数据，关闭时不影响外层事务。
-        session = AsyncSession(bind=db.bind, expire_on_commit=False)
-        opened.append(session)
-        return session
+    class _CountingGateway(SessionGateway):
+        """在外层事务里执行读脚本（读得到未提交的测试数据），记下每次读。"""
 
-    catalog = McpServerCatalog(session_factory)
+        async def read(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+            reads.append(script.__name__)
+            return await super().read(script, *args, **kwargs)
+
+    catalog = McpServerCatalog(_CountingGateway(db))
     entries = await catalog.list_servers(
         ToolScope(workspace_id=pg.workspace_id, user_id=pg.member),
     )
@@ -424,11 +425,11 @@ async def test_catalog_lists_enabled_shared_and_own_private_with_secrets(pg) -> 
     secret = by_key["mine"].secret
     assert secret is not None and secret.as_dict() == {"Authorization": "Bearer mine-secret"}
     assert "mine-secret" not in repr(by_key["mine"])
-    # 每次调用开一个短会话，读完即关。
-    assert len(opened) == 1
+    # 每次调用是一个读脚本（独立的只读短事务）。
+    assert reads == ["list_usable_servers"]
     other = await catalog.list_servers(ToolScope(workspace_id=pg.workspace_id, user_id=pg.other))
     assert {entry.config.server_key for entry in other} == {"shared_on", "no_auth", "theirs"}
-    assert len(opened) == 2
+    assert reads == ["list_usable_servers"] * 2
 
 
 # ---------- 权限规则接口对 mcp__ 名字的校验 ----------

@@ -243,13 +243,15 @@ class McpServerService:
         workspace_id: int,
         actor_user_id: int,
         server_id: int,
+        *,
+        lock: bool,
     ) -> McpServerRecord:
-        """加行锁取一个可写的 server：看不到报 404，看得到但不能改（成员对共享 server）报 403。"""
+        """取一个可写的 server（lock 时加行锁）：看不到报 404，看得到但不能改（成员对共享 server）报 403。"""
         record, is_admin = self._require_visible(
             workspace_id,
             actor_user_id,
             server_id,
-            for_update=True,
+            for_update=lock,
         )
         if not self._writable(record, actor_user_id, is_admin=is_admin):
             raise AgentException.message("只有工作区管理员可以修改共享 MCP server", status_code=403)
@@ -402,7 +404,7 @@ class McpServerService:
         )
         return _view(record, writable=True, header_names=headers)
 
-    # ---------- 修改、删除与探测结果：都先加行锁，同一 server 的写操作串行 ----------
+    # ---------- 修改、删除与探测结果：写都先加行锁，同一 server 的写操作串行 ----------
 
     def load_for_write(
         self,
@@ -410,8 +412,8 @@ class McpServerService:
         actor_user_id: int,
         server_id: int,
     ) -> McpWritableServer:
-        """校验写权限并读出配置与凭证；行锁持有到请求事务结束，期间别的写请求排队等待。"""
-        record = self._require_writable(workspace_id, actor_user_id, server_id)
+        """校验写权限并读出配置与凭证（读脚本，不加锁）：探测在事务之外，写回时加锁并按 config_rev 核对。"""
+        record = self._require_writable(workspace_id, actor_user_id, server_id, lock=False)
         secret_record = self.repo.get_secret(record.id)
         secret = record_secret(secret_record)
         header_names = secret.as_dict().keys() if secret is not None else ()
@@ -430,7 +432,7 @@ class McpServerService:
     ) -> McpServerView:
         """按更新计划写库：配置版本与计划所依据的不符说明期间被改过，报 409 不覆盖；
         带探测结果时同时刷新快照与探测时间。"""
-        record = self._require_writable(workspace_id, actor_user_id, server_id)
+        record = self._require_writable(workspace_id, actor_user_id, server_id, lock=True)
         if record.config_rev != update.base_rev:
             raise AgentException.message(
                 "MCP server 配置已被修改，请刷新后重试",
@@ -480,7 +482,7 @@ class McpServerService:
         # 局部导入打破导入环：agent.service 在模块级导入本模块（绑定时校验 server）。
         from agent.service import AgentDefinitionService
 
-        record = self._require_writable(workspace_id, actor_user_id, server_id)
+        record = self._require_writable(workspace_id, actor_user_id, server_id, lock=True)
         self.repo.soft_delete_secrets(record.id)
         self.repo.soft_delete_oauth_tokens(record.id)
         self.repo.soft_delete_oauth_clients(record.id)
@@ -498,9 +500,18 @@ class McpServerService:
         actor_user_id: int,
         server_id: int,
         probe: McpProbeResult,
+        base_rev: int,
     ) -> McpServerView:
-        """记下一次探测的时间与结果；成功时用新清单替换快照，失败时保留旧快照。不改 config_rev。"""
-        record = self._require_writable(workspace_id, actor_user_id, server_id)
+        """记下一次探测的时间与结果；成功时用新清单替换快照，失败时保留旧快照。不改 config_rev。
+
+        base_rev 是探测所用配置的版本：探测在事务之外，期间配置被改过时报 409，旧配置的清单不记到新配置上。
+        """
+        record = self._require_writable(workspace_id, actor_user_id, server_id, lock=True)
+        if record.config_rev != base_rev:
+            raise AgentException.message(
+                "MCP server 配置已被修改，请刷新后重试",
+                status_code=409,
+            )
         self._apply_probe(record, probe)
         self.repo.save(record)
         return _view(record, writable=True)
@@ -654,8 +665,7 @@ class McpServerService:
         """授权完成后写入或替换当前用户的 token（软删旧行再插新行），返回带授权状态的视图。
 
         授权期间 server 被删、停用或改了地址与认证（config_rev 变化）时拒绝写入：新 token 的受众可能已不是它。
-        不给 server 行加锁：随后的快照回写在独立短事务里要锁这一行，请求事务持锁会让它跳过；同一用户并发写 token
-        由部分唯一索引兜底，转成 409。
+        不给 server 行加锁：同一用户并发写 token 由部分唯一索引兜底，转成 409。
         """
         record = self._require_oauth_record(workspace_id, actor_user_id, grant.server_id)
         if record.config_rev != grant.config_rev:
@@ -951,3 +961,91 @@ def write_tools_snapshot(
     tools: Sequence[McpToolSummary],
 ) -> bool:
     return McpServerService(db).record_tools_snapshot(server_id, config_rev, tools)
+
+
+
+# ---------- 事务脚本：MCP 管理接口与回合的 server 来源经不属于任何执行的网关执行（§5.6）----------
+# 探测、授权等网络动作在应用层 McpAdminService，夹在两次工作单元之间：读脚本 → 事务外探测 → 按 config_rev 条件写回。
+
+
+def list_usable_servers(db: Session, workspace_id: int, user_id: int) -> list[McpServerEntry]:
+    """回合可用的 server 配置与凭证（McpServerSource 的读脚本）。"""
+    return McpServerService(db).list_usable(workspace_id, user_id)
+
+
+def list_visible_servers(db: Session, workspace_id: int, actor_user_id: int) -> list[McpServerView]:
+    return McpServerService(db).list_servers(workspace_id, actor_user_id)
+
+
+def read_server(
+    db: Session, workspace_id: int, actor_user_id: int, server_id: int
+) -> McpServerView:
+    return McpServerService(db).get_server(workspace_id, actor_user_id, server_id)
+
+
+def check_create(db: Session, workspace_id: int, actor_user_id: int, draft: McpServerDraft) -> None:
+    """探测前的业务校验（读脚本）；写回时 create_server 再校验一次。"""
+    McpServerService(db).prepare_create(workspace_id, actor_user_id, draft)
+
+
+def create_server(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    draft: McpServerDraft,
+    probe: McpProbeResult,
+) -> McpServerView:
+    return McpServerService(db).create_server(workspace_id, actor_user_id, draft, probe)
+
+
+def load_server_for_write(
+    db: Session, workspace_id: int, actor_user_id: int, server_id: int
+) -> McpWritableServer:
+    return McpServerService(db).load_for_write(workspace_id, actor_user_id, server_id)
+
+
+def apply_server_update(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    server_id: int,
+    update: McpServerUpdate,
+    probe: McpProbeResult | None,
+) -> McpServerView:
+    """条件写回：配置版本仍是计划所依据的 base_rev 才写。"""
+    return McpServerService(db).apply_update(workspace_id, actor_user_id, server_id, update, probe)
+
+
+def delete_server(db: Session, workspace_id: int, actor_user_id: int, server_id: int) -> None:
+    McpServerService(db).delete_server(workspace_id, actor_user_id, server_id)
+
+
+def record_server_probe(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    server_id: int,
+    probe: McpProbeResult,
+    base_rev: int,
+) -> McpServerView:
+    """条件写回：配置版本仍是探测所用的 base_rev 才记。"""
+    return McpServerService(db).record_probe(
+        workspace_id, actor_user_id, server_id, probe, base_rev
+    )
+
+
+def read_oauth_server(
+    db: Session, workspace_id: int, actor_user_id: int, server_id: int
+) -> McpServerConfig:
+    return McpServerService(db).require_oauth_server(workspace_id, actor_user_id, server_id)
+
+
+def save_oauth_grant(
+    db: Session, workspace_id: int, actor_user_id: int, grant: McpOAuthGrant
+) -> McpServerView:
+    """条件写回：授权期间配置版本没变才写 token。"""
+    return McpServerService(db).save_oauth_token(workspace_id, actor_user_id, grant)
+
+
+def revoke_oauth_grant(db: Session, workspace_id: int, actor_user_id: int, server_id: int) -> bool:
+    return McpServerService(db).revoke_oauth_token(workspace_id, actor_user_id, server_id)
