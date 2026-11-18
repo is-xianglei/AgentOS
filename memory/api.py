@@ -1,12 +1,12 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Query, Request
 
-from api.deps import DatabaseSession, get_current_active_user, get_current_workspace_id
+from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
 from core.responses import ApiResponse, ok
-from memory.actions import MemoryExportRunner
-from memory.jobs.dream import MemoryDreamService
+from memory import service as memory_scripts
+from memory.jobs import dream as dream_scripts
 from memory.schemas import (
     MemoryCreateRequest,
     MemoryDeleteRequest,
@@ -14,114 +14,23 @@ from memory.schemas import (
     MemoryDetailResponse,
     MemoryDreamRollbackRequest,
     MemoryDreamRollbackResponse,
-    MemoryExportContextResponse,
-    MemoryExportItemResponse,
-    MemoryExportJobResponse,
     MemoryExportResponse,
-    MemoryExportRevisionResponse,
-    MemoryExportSourceResponse,
-    MemoryExportSpaceResponse,
-    MemoryItemSummaryResponse,
     MemoryListResponse,
     MemoryPurgeConfirmationResponse,
     MemoryPurgeRequest,
     MemoryPurgeResponse,
-    MemoryRevisionResponse,
     MemorySearchRequest,
     MemorySearchResponse,
-    MemorySourceResponse,
     MemoryStatus,
     MemoryType,
     MemoryUpdateRequest,
 )
-from memory.service import (
-    MemoryDetail,
-    MemoryExportResult,
-    MemoryService,
-)
-from user.models import UserRecord
 
 router = APIRouter()
-CurrentUser = Annotated[UserRecord, Depends(get_current_active_user)]
-CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
 MemoryStatusFilter = Annotated[MemoryStatus | None, Query()]
 MemoryTypeFilter = Annotated[MemoryType | None, Query()]
 PageLimit = Annotated[int, Query(ge=1, le=100)]
 PageOffset = Annotated[int, Query(ge=0)]
-
-
-def _to_detail_response(detail: MemoryDetail) -> MemoryDetailResponse:
-    """在 API 边界把 ORM 和服务值对象转换为响应 Schema。"""
-    summary = MemoryItemSummaryResponse.model_validate(detail.item)
-    return MemoryDetailResponse(
-        **summary.model_dump(),
-        body=detail.item.body,
-        catalog_version=detail.catalog_version,
-        revisions=[MemoryRevisionResponse.model_validate(item) for item in detail.revisions],
-        sources=[MemorySourceResponse.model_validate(item) for item in detail.sources],
-    )
-
-
-def _to_export_response(
-    export_result: MemoryExportResult,
-    *,
-    workspace_id: int,
-    user_id: int,
-) -> MemoryExportResponse:
-    """把完整数据库投影转换为稳定且显式的导出结构。"""
-    bundle = export_result.bundle
-    revisions_by_item: dict[int, list[MemoryExportRevisionResponse]] = {}
-    for revision in bundle.revisions:
-        revisions_by_item.setdefault(revision.memory_id, []).append(
-            MemoryExportRevisionResponse.model_validate(revision)
-        )
-    sources_by_item: dict[int, list[MemoryExportSourceResponse]] = {}
-    for source in bundle.sources:
-        sources_by_item.setdefault(source.memory_id, []).append(
-            MemoryExportSourceResponse.model_validate(source)
-        )
-
-    items: list[MemoryExportItemResponse] = []
-    for item in bundle.items:
-        items.append(
-            MemoryExportItemResponse(
-                id=item.id,
-                space_id=item.space_id,
-                memory_key=item.memory_key,
-                memory_type=item.memory_type,
-                name=item.name,
-                description=item.description,
-                body=item.body,
-                status=item.status,
-                version=item.version,
-                superseded_by_id=item.superseded_by_id,
-                source_kind=item.source_kind,
-                last_used_at=item.last_used_at,
-                use_count=item.use_count,
-                created_at=item.created_at,
-                updated_at=item.updated_at,
-                is_deleted=item.is_deleted,
-                deleted_at=item.deleted_at,
-                revisions=revisions_by_item.get(item.id, []),
-                sources=sources_by_item.get(item.id, []),
-            )
-        )
-
-    space = None
-    if bundle.space is not None:
-        space = MemoryExportSpaceResponse.model_validate(bundle.space)
-
-    return MemoryExportResponse(
-        exported_at=export_result.exported_at,
-        workspace_id=workspace_id,
-        user_id=user_id,
-        space=space,
-        items=items,
-        jobs=[MemoryExportJobResponse.model_validate(job) for job in bundle.jobs],
-        contexts=[
-            MemoryExportContextResponse.model_validate(context) for context in bundle.contexts
-        ],
-    )
 
 
 @router.get(
@@ -133,29 +42,22 @@ async def list_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     status: MemoryStatusFilter = "active",
     memory_type: MemoryTypeFilter = None,
     limit: PageLimit = 20,
     offset: PageOffset = 0,
 ):
-    page = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).list_memories(
-            workspace_id,
-            current_user.id,
-            status=status,
-            memory_type=memory_type,
-            limit=limit,
-            offset=offset,
-        )
+    page = await uow.read(
+        memory_scripts.list_memories,
+        workspace_id,
+        current_user.id,
+        status,
+        memory_type,
+        limit,
+        offset,
     )
-    response = MemoryListResponse(
-        items=[MemoryItemSummaryResponse.model_validate(item) for item in page.items],
-        total=page.total,
-        limit=page.limit,
-        offset=page.offset,
-    )
-    return ok(response, request)
+    return ok(page, request)
 
 
 @router.post(
@@ -168,20 +70,10 @@ async def create_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    detail = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).create_memory(
-            workspace_id,
-            current_user.id,
-            memory_key=payload.memory_key,
-            memory_type=payload.memory_type,
-            name=payload.name,
-            description=payload.description,
-            body=payload.body,
-        )
-    )
-    return ok(_to_detail_response(detail), request)
+    detail = await uow.write(memory_scripts.create_memory, workspace_id, current_user.id, payload)
+    return ok(detail, request)
 
 
 @router.post(
@@ -194,22 +86,10 @@ async def search_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    items = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).search_memories(
-            workspace_id,
-            current_user.id,
-            query=payload.query,
-            memory_type=payload.memory_type,
-            limit=payload.limit,
-        )
-    )
-    response = MemorySearchResponse(
-        items=[MemoryItemSummaryResponse.model_validate(item) for item in items],
-        total=len(items),
-    )
-    return ok(response, request)
+    found = await uow.read(memory_scripts.search_memories, workspace_id, current_user.id, payload)
+    return ok(found, request)
 
 
 @router.get(
@@ -221,17 +101,11 @@ async def export_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    uow: UnitOfWorkDep,
 ):
-    # 不注入请求级 db：导出需要在独立的 REPEATABLE READ 事务里读取一致快照。
-    export_result = await MemoryExportRunner().export(workspace_id, current_user.id)
-    return ok(
-        _to_export_response(
-            export_result,
-            workspace_id=workspace_id,
-            user_id=current_user.id,
-        ),
-        request,
-    )
+    # 读脚本在 REPEATABLE READ 只读快照里执行，多条查询读到一致状态。
+    exported = await uow.read(memory_scripts.export_memories, workspace_id, current_user.id)
+    return ok(exported, request)
 
 
 @router.post(
@@ -243,20 +117,12 @@ async def issue_purge_confirmation(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    confirmation = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).issue_purge_confirmation(
-            workspace_id,
-            current_user.id,
-        )
+    confirmation = await uow.read(
+        memory_scripts.issue_purge_confirmation, workspace_id, current_user.id
     )
-    response = MemoryPurgeConfirmationResponse(
-        confirmation_token=confirmation.confirmation_token,
-        expected_catalog_version=confirmation.expected_catalog_version,
-        expires_at=confirmation.expires_at,
-    )
-    return ok(response, request)
+    return ok(confirmation, request)
 
 
 @router.delete(
@@ -269,25 +135,16 @@ async def purge_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    counts = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).purge_memories(
-            workspace_id,
-            current_user.id,
-            confirmation_token=payload.confirmation_token,
-            expected_catalog_version=payload.expected_catalog_version,
-        )
+    counts = await uow.write(
+        memory_scripts.purge_memories,
+        workspace_id,
+        current_user.id,
+        payload.confirmation_token,
+        payload.expected_catalog_version,
     )
-    response = MemoryPurgeResponse(
-        spaces_deleted=counts.spaces,
-        items_deleted=counts.items,
-        revisions_deleted=counts.revisions,
-        sources_deleted=counts.sources,
-        jobs_deleted=counts.jobs,
-        contexts_deleted=counts.contexts,
-    )
-    return ok(response, request)
+    return ok(counts, request)
 
 
 @router.post(
@@ -301,24 +158,16 @@ async def rollback_dream(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    result = await db.run_sync(
-        lambda sync_db: MemoryDreamService(sync_db).rollback_dream_for_api(
-            workspace_id,
-            current_user.id,
-            dream_job_id,
-            expected_after_catalog_version=payload.expected_after_catalog_version,
-            actor_id=f"user:{current_user.id}",
-        )
+    result = await uow.write(
+        dream_scripts.rollback_dream_by_user,
+        workspace_id,
+        current_user.id,
+        dream_job_id,
+        payload.expected_after_catalog_version,
     )
-    response = MemoryDreamRollbackResponse(
-        dream_job_id=dream_job_id,
-        restored_item_ids=list(result.restored_item_ids),
-        rolled_back_catalog_version=result.rolled_back_catalog_version,
-        catalog_version=result.catalog_version,
-    )
-    return ok(response, request)
+    return ok(result, request)
 
 
 @router.get(
@@ -331,12 +180,10 @@ async def get_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    detail = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).get_memory(workspace_id, current_user.id, memory_id)
-    )
-    return ok(_to_detail_response(detail), request)
+    detail = await uow.read(memory_scripts.read_memory, workspace_id, current_user.id, memory_id)
+    return ok(detail, request)
 
 
 @router.patch(
@@ -350,21 +197,12 @@ async def update_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    detail = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).update_memory(
-            workspace_id,
-            current_user.id,
-            memory_id,
-            expected_version=payload.version,
-            memory_type=payload.memory_type,
-            name=payload.name,
-            description=payload.description,
-            body=payload.body,
-        )
+    detail = await uow.write(
+        memory_scripts.update_memory, workspace_id, current_user.id, memory_id, payload
     )
-    return ok(_to_detail_response(detail), request)
+    return ok(detail, request)
 
 
 @router.delete(
@@ -378,20 +216,9 @@ async def delete_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
 ):
-    result = await db.run_sync(
-        lambda sync_db: MemoryService(sync_db).delete_memory(
-            workspace_id,
-            current_user.id,
-            memory_id,
-            expected_version=payload.version,
-        )
+    result = await uow.write(
+        memory_scripts.delete_memory, workspace_id, current_user.id, memory_id, payload.version
     )
-    response = MemoryDeleteResponse(
-        id=result.memory_id,
-        deleted=True,
-        version=result.version,
-        catalog_version=result.catalog_version,
-    )
-    return ok(response, request)
+    return ok(result, request)

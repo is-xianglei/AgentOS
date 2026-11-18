@@ -2162,7 +2162,7 @@ def test_transaction_rule_violations_only_shrink(rule: str) -> None:
         ("session.service", True),
         ("session.models", True),
         ("session.api", False),
-        ("memory.actions", False),
+        ("skill.actions", False),
         ("memory.recall.actions", False),
         ("runtime.scripts", True),
         ("runtime.scripts.turn", True),

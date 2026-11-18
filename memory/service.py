@@ -25,6 +25,28 @@ from memory.repository import (
     MemoryPhysicalDeleteCounts,
     MemoryRepository,
 )
+from memory.schemas import (
+    MemoryCreateRequest,
+    MemoryDeleteResponse,
+    MemoryDetailResponse,
+    MemoryExportContextResponse,
+    MemoryExportItemResponse,
+    MemoryExportJobResponse,
+    MemoryExportResponse,
+    MemoryExportRevisionResponse,
+    MemoryExportSourceResponse,
+    MemoryExportSpaceResponse,
+    MemoryItemSummaryResponse,
+    MemoryListResponse,
+    MemoryPurgeConfirmationResponse,
+    MemoryPurgeResponse,
+    MemoryRevisionResponse,
+    MemorySearchRequest,
+    MemorySearchResponse,
+    MemorySourceResponse,
+    MemoryUpdateRequest,
+)
+from workspace.service import WorkspaceService
 
 MEMORY_BODY_MAX_BYTES = 16 * 1024
 MEMORY_CATALOG_MAX_BYTES = 25 * 1024
@@ -336,30 +358,14 @@ class MemoryService:
         workspace_id: int,
         user_id: int,
     ) -> MemoryExportResult:
-        """锁定 Space 并重验版本，拒绝返回跨 Catalog 的拼接视图。"""
-        space = self.repo.get_space(workspace_id, user_id, for_update=True)
-        base_catalog_version = space.catalog_version if space is not None else None
+        """导出由多条查询拼成：调用方须在 REPEATABLE READ 快照里执行（经网关的读脚本 export_memories），
+        各查询读到同一时点的一致状态，不会拼出跨 Catalog 版本的视图。"""
+        space = self.repo.get_space(workspace_id, user_id)
         bundle = self.repo.get_export_bundle(
             workspace_id,
             user_id,
             space=space,
         )
-        # 导出由多条查询拼成，读完后再查一次版本，确认期间 Catalog 没有被改写。
-        if space is not None:
-            current_catalog_version = self.repo.get_catalog_version(
-                workspace_id,
-                user_id,
-                space.id,
-            )
-            if current_catalog_version != base_catalog_version:
-                raise AgentException.message(
-                    "Memory 导出期间数据发生变化，请重试",
-                    {
-                        "base_catalog_version": base_catalog_version,
-                        "current_catalog_version": current_catalog_version,
-                    },
-                    status_code=409,
-                )
         return MemoryExportResult(datetime.now(UTC), bundle)
 
     def issue_purge_confirmation(
@@ -588,3 +594,204 @@ class MemoryService:
         # 签发时去掉了 = 填充，解码前补齐到 4 的倍数。
         padding = "=" * (-len(value) % 4)
         return base64.b64decode(value + padding, altchars=b"-_", validate=True)
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def _detail_response(detail: MemoryDetail) -> MemoryDetailResponse:
+    summary = MemoryItemSummaryResponse.model_validate(detail.item)
+    return MemoryDetailResponse(
+        **summary.model_dump(),
+        body=detail.item.body,
+        catalog_version=detail.catalog_version,
+        revisions=[MemoryRevisionResponse.model_validate(item) for item in detail.revisions],
+        sources=[MemorySourceResponse.model_validate(item) for item in detail.sources],
+    )
+
+
+def list_memories(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    status: str | None,
+    memory_type: str | None,
+    limit: int,
+    offset: int,
+) -> MemoryListResponse:
+    page = MemoryService(db).list_memories(
+        workspace_id,
+        user_id,
+        status=status,
+        memory_type=memory_type,
+        limit=limit,
+        offset=offset,
+    )
+    return MemoryListResponse(
+        items=[MemoryItemSummaryResponse.model_validate(item) for item in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+def create_memory(
+    db: Session, workspace_id: int, user_id: int, payload: MemoryCreateRequest
+) -> MemoryDetailResponse:
+    detail = MemoryService(db).create_memory(
+        workspace_id,
+        user_id,
+        memory_key=payload.memory_key,
+        memory_type=payload.memory_type,
+        name=payload.name,
+        description=payload.description,
+        body=payload.body,
+    )
+    return _detail_response(detail)
+
+
+def search_memories(
+    db: Session, workspace_id: int, user_id: int, payload: MemorySearchRequest
+) -> MemorySearchResponse:
+    items = MemoryService(db).search_memories(
+        workspace_id,
+        user_id,
+        query=payload.query,
+        memory_type=payload.memory_type,
+        limit=payload.limit,
+    )
+    return MemorySearchResponse(
+        items=[MemoryItemSummaryResponse.model_validate(item) for item in items],
+        total=len(items),
+    )
+
+
+def export_memories(db: Session, workspace_id: int, user_id: int) -> MemoryExportResponse:
+    """完整导出：读脚本的 REPEATABLE READ 快照保证多查询一致；先校验仍是工作区有效成员。"""
+    WorkspaceService(db).require_active_member(workspace_id, user_id)
+    export_result = MemoryService(db).export_memories(workspace_id, user_id)
+    bundle = export_result.bundle
+    revisions_by_item: dict[int, list[MemoryExportRevisionResponse]] = {}
+    for revision in bundle.revisions:
+        revisions_by_item.setdefault(revision.memory_id, []).append(
+            MemoryExportRevisionResponse.model_validate(revision)
+        )
+    sources_by_item: dict[int, list[MemoryExportSourceResponse]] = {}
+    for source in bundle.sources:
+        sources_by_item.setdefault(source.memory_id, []).append(
+            MemoryExportSourceResponse.model_validate(source)
+        )
+
+    items: list[MemoryExportItemResponse] = []
+    for item in bundle.items:
+        items.append(
+            MemoryExportItemResponse(
+                id=item.id,
+                space_id=item.space_id,
+                memory_key=item.memory_key,
+                memory_type=item.memory_type,
+                name=item.name,
+                description=item.description,
+                body=item.body,
+                status=item.status,
+                version=item.version,
+                superseded_by_id=item.superseded_by_id,
+                source_kind=item.source_kind,
+                last_used_at=item.last_used_at,
+                use_count=item.use_count,
+                created_at=item.created_at,
+                updated_at=item.updated_at,
+                is_deleted=item.is_deleted,
+                deleted_at=item.deleted_at,
+                revisions=revisions_by_item.get(item.id, []),
+                sources=sources_by_item.get(item.id, []),
+            )
+        )
+
+    space = None
+    if bundle.space is not None:
+        space = MemoryExportSpaceResponse.model_validate(bundle.space)
+
+    return MemoryExportResponse(
+        exported_at=export_result.exported_at,
+        workspace_id=workspace_id,
+        user_id=user_id,
+        space=space,
+        items=items,
+        jobs=[MemoryExportJobResponse.model_validate(job) for job in bundle.jobs],
+        contexts=[
+            MemoryExportContextResponse.model_validate(context) for context in bundle.contexts
+        ],
+    )
+
+
+def issue_purge_confirmation(
+    db: Session, workspace_id: int, user_id: int
+) -> MemoryPurgeConfirmationResponse:
+    """签发彻底删除确认：只读，令牌绑定租户、Space 与 Catalog 版本。"""
+    confirmation = MemoryService(db).issue_purge_confirmation(workspace_id, user_id)
+    return MemoryPurgeConfirmationResponse(
+        confirmation_token=confirmation.confirmation_token,
+        expected_catalog_version=confirmation.expected_catalog_version,
+        expires_at=confirmation.expires_at,
+    )
+
+
+def purge_memories(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    confirmation_token: str,
+    expected_catalog_version: int,
+) -> MemoryPurgeResponse:
+    counts = MemoryService(db).purge_memories(
+        workspace_id,
+        user_id,
+        confirmation_token=confirmation_token,
+        expected_catalog_version=expected_catalog_version,
+    )
+    return MemoryPurgeResponse(
+        spaces_deleted=counts.spaces,
+        items_deleted=counts.items,
+        revisions_deleted=counts.revisions,
+        sources_deleted=counts.sources,
+        jobs_deleted=counts.jobs,
+        contexts_deleted=counts.contexts,
+    )
+
+
+def read_memory(
+    db: Session, workspace_id: int, user_id: int, memory_id: int
+) -> MemoryDetailResponse:
+    return _detail_response(MemoryService(db).get_memory(workspace_id, user_id, memory_id))
+
+
+def update_memory(
+    db: Session, workspace_id: int, user_id: int, memory_id: int, payload: MemoryUpdateRequest
+) -> MemoryDetailResponse:
+    """按版本更新：版本与库里不符时报冲突，不覆盖。"""
+    detail = MemoryService(db).update_memory(
+        workspace_id,
+        user_id,
+        memory_id,
+        expected_version=payload.version,
+        memory_type=payload.memory_type,
+        name=payload.name,
+        description=payload.description,
+        body=payload.body,
+    )
+    return _detail_response(detail)
+
+
+def delete_memory(
+    db: Session, workspace_id: int, user_id: int, memory_id: int, expected_version: int
+) -> MemoryDeleteResponse:
+    result = MemoryService(db).delete_memory(
+        workspace_id, user_id, memory_id, expected_version=expected_version
+    )
+    return MemoryDeleteResponse(
+        id=result.memory_id,
+        deleted=True,
+        version=result.version,
+        catalog_version=result.catalog_version,
+    )

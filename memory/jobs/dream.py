@@ -22,6 +22,7 @@ from memory.models import (
     MemorySpaceRecord,
 )
 from memory.repository import MemoryDreamEntry, MemoryRepository
+from memory.schemas import MemoryDreamRollbackResponse
 from memory.service import MEMORY_BODY_MAX_BYTES
 
 logger = logging.getLogger(__name__)
@@ -970,3 +971,29 @@ class MemoryDreamService:
                 }
             )
         return {"active_memories": active_memories}
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def rollback_dream_by_user(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    dream_job_id: UUID,
+    expected_after_catalog_version: int,
+) -> MemoryDreamRollbackResponse:
+    """按审计快照回滚一次已完成的 Dream；Catalog 版本与预期不符时报冲突。"""
+    result = MemoryDreamService(db).rollback_dream_for_api(
+        workspace_id,
+        user_id,
+        dream_job_id,
+        expected_after_catalog_version=expected_after_catalog_version,
+        actor_id=f"user:{user_id}",
+    )
+    return MemoryDreamRollbackResponse(
+        dream_job_id=dream_job_id,
+        restored_item_ids=list(result.restored_item_ids),
+        rolled_back_catalog_version=result.rolled_back_catalog_version,
+        catalog_version=result.catalog_version,
+    )

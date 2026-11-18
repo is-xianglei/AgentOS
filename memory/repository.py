@@ -790,21 +790,6 @@ class MemoryRepository:
             contexts=contexts,
         )
 
-    def get_catalog_version(
-        self,
-        workspace_id: int,
-        user_id: int,
-        space_id: int,
-    ) -> int | None:
-        """从数据库重新读取 Catalog 版本，用于多查询导出结束校验。"""
-        stmt = select(MemorySpaceRecord.catalog_version).where(
-            MemorySpaceRecord.id == space_id,
-            MemorySpaceRecord.workspace_id == workspace_id,
-            MemorySpaceRecord.user_id == user_id,
-            MemorySpaceRecord.is_deleted.is_(False),
-        )
-        return self.db.scalar(stmt)
-
     def purge_space(
         self,
         workspace_id: int,
