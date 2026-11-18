@@ -15,7 +15,7 @@ from model_service.models import ModelProviderRecord
 from model_service.policy import fast_capabilities, normalize_effort, validate_reasoning_config
 from model_service.schemas import ModelProbeRequest, ModelProviderInput, ModelProviderUpdate
 from model_service.service import ModelService, public_provider
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.request_uow import ScriptGateway
 
 pytestmark = pytest.mark.anyio
 
@@ -31,16 +31,18 @@ def provider(**overrides):
 
 
 def service(monkeypatch, record=None):
-    """动作层与数据层一起测：数据层的仓储换成内存替身，连通性测试打桩。"""
+    """动作层与数据层一起测：数据层的仓储换成内存替身（加锁读与普通读交回同一条记录），连通性测试打桩；
+    网关替身把事务脚本交给不连库的会话。"""
     repo = SimpleNamespace(
-        get_provider=Mock(return_value=record), list_roles=Mock(return_value=[]),
-        save=Mock(), delete=Mock(), list_providers=Mock(return_value=[]),
+        get_provider=Mock(return_value=record), get_provider_for_update=Mock(return_value=record),
+        list_roles=Mock(return_value=[]), save=Mock(), delete=Mock(),
+        list_providers=Mock(return_value=[]),
     )
     monkeypatch.setattr(service_module, "ModelServiceRepository", lambda db: repo)
     ping = AsyncMock(return_value=SimpleNamespace(success=True, error=None))
     monkeypatch.setattr(actions, "ping", ping)
-    db = RunSyncSession()
-    return SimpleNamespace(db=db, repo=repo, ping=ping, data=ModelService(db))
+    db = object()
+    return SimpleNamespace(db=ScriptGateway(db), repo=repo, ping=ping, data=ModelService(db))
 
 
 def test_schema_rejects_whitespace_and_partial_null():
@@ -339,3 +341,58 @@ def test_capabilities_separate_agent_and_workflow_role_policies(monkeypatch):
     assert policies[workflow.provider_id]["default_reasoning_effort"] == "high"
     assert policies[workflow.provider_id]["turbo_supported"] is True
     ModelService.preferences.assert_called_once_with(1, 3)
+
+
+async def test_save_conflicts_when_provider_changed_during_probe(monkeypatch):
+    """连接参数变化要先测连通性：测试期间别人改了这条供应商，写回报 409，不覆盖别人的修改。"""
+    record = provider()
+    instance = service(monkeypatch, record)
+
+    async def changed_during_probe(endpoint):
+        record.display_name = "别人改的名称"
+        return SimpleNamespace(success=True, error=None)
+
+    instance.ping.side_effect = changed_during_probe
+    with pytest.raises(AgentException) as error:
+        await actions.save_provider(
+            instance.db, 1, ModelProviderUpdate(model_name="other"), "model-a",
+        )
+    assert (error.value.status_code, error.value.message) == (409, "模型服务配置已被修改，请刷新后重试")
+    assert (record.model_name, record.display_name) == ("test", "别人改的名称")
+    instance.repo.save.assert_not_called()
+
+
+async def test_save_rechecks_role_refs_after_probe(monkeypatch):
+    """计划之后别人把角色指派给了它：写回时在锁内再核对角色引用，停用照样 409。"""
+    record = provider(is_active=True)
+    instance = service(monkeypatch, record)
+    roles = [[], [SimpleNamespace(role_key="agent", provider_id="model-a")]]
+    instance.repo.list_roles.side_effect = lambda workspace_id: roles.pop(0)
+    with pytest.raises(AgentException) as error:
+        await actions.save_provider(
+            instance.db, 1, ModelProviderUpdate(is_active=False), "model-a",
+        )
+    assert error.value.status_code == 409 and error.value.details == {"roles": ["agent"]}
+    assert record.is_active is True
+    instance.repo.save.assert_not_called()
+
+
+async def test_manual_test_records_result_only_for_tested_connection(monkeypatch):
+    """手动测试：连接参数没变时记下结果；测试期间改了连接参数，结果不记、报 409。"""
+    record = provider()
+    instance = service(monkeypatch, record)
+    result = await actions.test_provider(instance.db, 1, "model-a")
+    assert result.success is True and record.last_test_status == "success"
+    instance.repo.save.assert_called_once_with(record)
+
+    async def changed_during_probe(endpoint):
+        record.base_url = "https://other.local/v1"
+        return SimpleNamespace(success=False, error="安全错误")
+
+    instance.ping.side_effect = changed_during_probe
+    with pytest.raises(AgentException) as error:
+        await actions.test_provider(instance.db, 1, "model-a")
+    assert (error.value.status_code, error.value.message) == (
+        409, "测试期间模型服务配置已被修改，请重新测试"
+    )
+    assert record.last_test_status == "success"

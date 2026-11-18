@@ -1,8 +1,7 @@
 """模型服务的动作层：连通性探测与上游元数据探测（docs/short-transaction-design.md §3.1、§12）。
 
-探测要发 HTTP 或调模型，不属于数据层；供应商的读写经同步数据层 ModelService。
-保存与手动测试的形状是「读 → 事务外探测 → 写回」：第 2 步过渡期仍持有请求的 AsyncSession，
-在原事务里经 run_sync 调用数据层，事务边界不变（§18 第 2 步）。
+探测要发 HTTP 或调模型，不属于数据层；供应商的读写是数据层 model_service/service.py 末尾的事务脚本，经工作单元网关执行。
+保存与手动测试的形状是「读脚本 → 事务外探测 → 条件写回」：探测期间不持有事务，写回时库里的配置已不是读到的那份即报 409。
 """
 
 import asyncio
@@ -17,11 +16,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
 from harness.app.ports import Effort, ResolvedModel, error_type_name
+from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
 from model_service.models import ModelProviderRecord
@@ -33,7 +32,8 @@ from model_service.schemas import (
     ModelProviderUpdate,
     ModelTestResponse,
 )
-from model_service.service import ModelService, provider_schemas
+from model_service import service as model_scripts
+from model_service.service import ProviderEndpoint, provider_schemas
 
 logger = logging.getLogger(__name__)
 # 对话模型连通性测试的输出上限：只需要一句极短回复。
@@ -107,17 +107,28 @@ def validate_provider(payload: ModelProviderInput, key: str) -> None:
         raise AgentException.message("上下文窗口必须为正整数", status_code=400)
 
 
-def build_model(record: ModelProviderRecord, effort: Effort | None) -> ResolvedModel:
-    """按工作区配置构造模型客户端及其默认调用参数，effort 为请求的思考强度。
+def build_model(endpoint: ProviderEndpoint, effort: Effort | None) -> ResolvedModel:
+    """按端点配置构造模型客户端及其默认调用参数，effort 为请求的思考强度。
 
-    构造细节在模型适配层；此处局部导入，模型服务域的模块加载不依赖适配层（阶段 7 由组装根收拢）。
+    构造细节在模型适配层，它收供应商记录：这里按端点值现建一个不入会话的临时记录交给它。
+    局部导入：模型服务域的模块加载不依赖适配层（阶段 7 由组装根收拢）。
     """
     from harness.adapters.models.builder import build_resolved_model
 
+    record = ModelProviderRecord(
+        provider_id=endpoint.provider_id,
+        workspace_id=endpoint.workspace_id,
+        provider=endpoint.provider,
+        provider_type=endpoint.provider_type,
+        base_url=endpoint.base_url,
+        api_key=endpoint.api_key,
+        model_name=endpoint.model_name,
+        extra_config=dict(endpoint.extra_config),
+    )
     return build_resolved_model(record, effort)
 
 
-async def ping(record: ModelProviderRecord) -> ModelTestResponse:
+async def ping(record: ProviderEndpoint) -> ModelTestResponse:
     """用最小请求测试连通性；任何失败都转换为不含敏感信息的结果，不向上抛出。"""
     started = time.perf_counter()
     try:
@@ -145,7 +156,7 @@ async def ping(record: ModelProviderRecord) -> ModelTestResponse:
         )
 
 
-async def _probe_chat(record: ModelProviderRecord) -> None:
+async def _probe_chat(record: ProviderEndpoint) -> None:
     """对话模型：发一条极短消息，要求流式输出产出有效的终局结果。"""
     resolved = build_model(record, Effort.FAST)
     # 连通性测试只要很短的回复，输出上限按本次调用传入，不改客户端实例。
@@ -165,7 +176,7 @@ async def _probe_chat(record: ModelProviderRecord) -> None:
         raise ValueError("模型流未产出有效终局结果")
 
 
-async def _probe_http(record: ModelProviderRecord) -> None:
+async def _probe_http(record: ProviderEndpoint) -> None:
     """向量、重排和音频转写模型：直接调用对应接口，并校验返回结构。"""
     headers: dict[str, str] = {}
     if record.api_key:
@@ -229,53 +240,44 @@ async def _probe_http(record: ModelProviderRecord) -> None:
 
 
 async def save_provider(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     payload: ModelProviderInput | ModelProviderUpdate,
     provider_id: str | None = None,
 ) -> ModelProviderResponse:
     """新建或更新供应商；连接参数变化时先做连通性测试，测试失败不落库。
 
-    读出与补齐、校验、核对角色引用、探测、写库的先后与报错顺序都与拆分前一致。
+    读出与补齐、校验、核对角色引用、探测、写库的先后与报错顺序都与拆分前一致；探测在事务之外，
+    写回时已有供应商的配置已被别人改过即报 409，不覆盖。
     """
-    save = await db.run_sync(
-        lambda sync_db: ModelService(sync_db).resolve_save_input(
-            workspace_id,
-            payload,
-            provider_id,
-        )
-    )
+    save = await uow.read(model_scripts.read_save_input, workspace_id, payload, provider_id)
     validate_provider(save.payload, save.key)
-    plan = await db.run_sync(lambda sync_db: ModelService(sync_db).plan_save(workspace_id, save))
+    plan = await uow.read(model_scripts.plan_provider_save, workspace_id, save)
     tested_at = None
     if plan.needs_test:
-        result = await ping(plan.candidate)
+        result = await ping(plan.endpoint)
         if not result.success:
             raise AgentException.message(
                 "模型服务连通性校验失败", {"error": result.error}, status_code=400
             )
         tested_at = datetime.now(UTC)
-    return await db.run_sync(lambda sync_db: ModelService(sync_db).apply_save(plan, tested_at))
+    return await uow.write(model_scripts.apply_provider_save, workspace_id, plan, tested_at)
 
 
 async def test_provider(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     provider_id: str,
 ) -> ModelTestResponse:
-    """手动测试已保存的供应商，并记录本次测试时间与结果。"""
-    record = await db.run_sync(
-        lambda sync_db: ModelService(sync_db).require_provider(workspace_id, provider_id)
-    )
-    result = await ping(record)
-    await db.run_sync(
-        lambda sync_db: ModelService(sync_db).record_test_result(record, result.success)
-    )
+    """手动测试已保存的供应商，并按测试时的连接参数条件记下本次测试时间与结果。"""
+    endpoint = await uow.read(model_scripts.read_provider_endpoint, workspace_id, provider_id)
+    result = await ping(endpoint)
+    await uow.write(model_scripts.record_provider_test, workspace_id, endpoint, result.success)
     return result
 
 
 async def probe_metadata(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
@@ -283,11 +285,10 @@ async def probe_metadata(
     key = payload.api_key.get_secret_value().strip()
     # 编辑已有供应商且未重新填写密钥时，沿用已保存的密钥。
     if payload.provider_id:
-        provider_id = payload.provider_id
-        record = await db.run_sync(
-            lambda sync_db: ModelService(sync_db).require_provider(workspace_id, provider_id)
+        endpoint = await uow.read(
+            model_scripts.read_provider_endpoint, workspace_id, payload.provider_id
         )
-        key = key or record.api_key
+        key = key or endpoint.api_key
     # 先校验地址再带密钥发请求，避免把已保存的密钥发往不合规的地址。
     candidate = ModelProviderInput(
         display_name="能力探测",
@@ -341,12 +342,12 @@ async def probe_metadata(
 
 
 async def detect_context(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """从模型元数据中识别上下文窗口；各家字段名不同，按顺序取第一个有效值。"""
-    metadata = await probe_metadata(db, workspace_id, payload)
+    metadata = await probe_metadata(uow, workspace_id, payload)
     for key in ("context_length", "max_model_len", "context_window", "max_context_length"):
         value = metadata.get(key)
         if type(value) is int and value > 0:
@@ -367,12 +368,12 @@ async def detect_context(
 
 
 async def detect_reasoning(
-    db: AsyncSession,
+    uow: DetachedUnitOfWork,
     workspace_id: int,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """从模型元数据中识别支持的思考档位，只保留系统认识的档位名。"""
-    metadata = await probe_metadata(db, workspace_id, payload)
+    metadata = await probe_metadata(uow, workspace_id, payload)
     values = metadata.get("supported_reasoning_efforts", metadata.get("reasoning_efforts"))
 
     levels: list[dict[str, str]] = []

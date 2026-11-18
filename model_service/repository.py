@@ -27,6 +27,20 @@ class ModelServiceRepository:
         )
         return self.db.scalar(statement)
 
+    def get_provider_for_update(
+        self, workspace_id: int, provider_id: str
+    ) -> ModelProviderRecord | None:
+        """加行锁读供应商：FOR NO KEY UPDATE 只挡同一行的写，不挡角色外键检查的 KEY SHARE。"""
+        statement = (
+            select(ModelProviderRecord)
+            .where(
+                ModelProviderRecord.workspace_id == workspace_id,
+                ModelProviderRecord.provider_id == provider_id,
+            )
+            .with_for_update(key_share=True)
+        )
+        return self.db.scalar(statement)
+
     def list_roles(self, workspace_id: int) -> list[ModelRoleRecord]:
         statement = select(ModelRoleRecord).where(ModelRoleRecord.workspace_id == workspace_id)
         return list(self.db.scalars(statement))

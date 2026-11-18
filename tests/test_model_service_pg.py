@@ -13,6 +13,7 @@ from core.errors import AgentException
 from model_service import actions
 from model_service.schemas import ModelProviderInput, ModelProviderUpdate, ModelTestResponse
 from model_service.service import ModelService
+from tests.fixtures.request_uow import SessionGateway, override_uow
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -63,7 +64,9 @@ async def test_model_jsonb_roles_soft_delete_and_workspace_isolation(pg, monkeyp
 
     monkeypatch.setattr(actions, "ping", ping)
     extra = {"supports_reasoning_effort": True, "reasoning_effort_levels": [{"key": "high", "value": 8192}], "default_reasoning_effort": "high"}
-    created = await actions.save_provider(db, workspaces[0].id, model_input(extra_config=extra))
+    created = await actions.save_provider(
+        SessionGateway(db), workspaces[0].id, model_input(extra_config=extra)
+    )
     assert created.api_key == "********"
     record = await _data(db, lambda s: s.require_provider(workspaces[0].id, created.provider_id))
     record.extra_config["context_length"] = 65536
@@ -93,7 +96,10 @@ async def test_personal_defaults_are_scoped_by_workspace(pg, monkeypatch):
         return ModelTestResponse(success=True, latency_ms=1)
 
     monkeypatch.setattr(actions, "ping", ping)
-    providers = [await actions.save_provider(db, workspace.id, model_input()) for workspace in workspaces]
+    providers = [
+        await actions.save_provider(SessionGateway(db), workspace.id, model_input())
+        for workspace in workspaces
+    ]
     for workspace, provider in zip(workspaces, providers, strict=True):
         await _data(db, lambda s: s.preferences(workspace.id, user.id, provider.provider_id, update=True))
     for workspace, provider in zip(workspaces, providers, strict=True):
@@ -101,13 +107,16 @@ async def test_personal_defaults_are_scoped_by_workspace(pg, monkeypatch):
         assert preferences["default_model_provider_id"] == provider.provider_id
     with pytest.raises(AgentException):
         await _data(db, lambda s: s.preferences(workspaces[1].id, user.id, providers[0].provider_id, update=True))
-    await actions.save_provider(db, workspaces[0].id, ModelProviderUpdate(is_active=False), providers[0].provider_id)
+    await actions.save_provider(
+        SessionGateway(db), workspaces[0].id, ModelProviderUpdate(is_active=False),
+        providers[0].provider_id,
+    )
     assert (await _data(db, lambda s: s.preferences(workspaces[0].id, user.id)))["default_model_provider_id"] is None
     assert (await _data(db, lambda s: s.preferences(workspaces[1].id, user.id)))["default_model_provider_id"] == providers[1].provider_id
 
 
 async def test_http_provider_update_and_validation_do_not_leak_secrets(pg, monkeypatch):
-    from api.deps import get_current_active_user, get_current_admin_user, get_current_workspace_id, get_db
+    from api.deps import get_current_active_user, get_current_admin_user, get_current_workspace_id
     from main import create_app
 
     db, user, workspaces = pg
@@ -117,12 +126,9 @@ async def test_http_provider_update_and_validation_do_not_leak_secrets(pg, monke
 
     monkeypatch.setattr(actions, "ping", ping)
     app = create_app()
-
-    async def database():
-        yield db
-
+    override_uow(app, SessionGateway(db))
     app.dependency_overrides.update({
-        get_db: database, get_current_active_user: lambda: user,
+        get_current_active_user: lambda: user,
         get_current_admin_user: lambda: user,
         get_current_workspace_id: lambda: workspaces[0].id,
     })

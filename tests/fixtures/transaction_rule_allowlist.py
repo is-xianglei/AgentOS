@@ -29,8 +29,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "market.api": 1,
         "mcp_server.actions": 1,
         "memory.jobs.actions": 2,
-        "model_service.actions": 1,
-        "model_service.api": 1,
         "runtime.agent": 1,
         "runtime.execution": 2,
         "runtime.subagent": 1,
@@ -49,14 +47,12 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
 
 RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "harness.adapters.models.resolver": 1,
-    # 1 处是建表开关的 create_all（第 2 步之前就有），其余是批次 A 的过渡写法。
+    # 建表开关的 create_all（第 2 步之前就有）。
     "main": 2,
     "market.actions": 7,
     "market.api": 11,
     "mcp_server.actions": 12,
     "memory.jobs.actions": 9,
-    "model_service.actions": 6,
-    "model_service.api": 8,
     "runtime.agent": 1,
     "runtime.execution": 1,
     "runtime.team": 1,

@@ -90,21 +90,85 @@ def public_provider(record: ModelProviderRecord) -> ModelProviderResponse:
     return ModelProviderResponse.model_validate(data)
 
 
+# 连接参数：任一变化都要重新做连通性测试；手动测试的结果也只对测试时的这组参数有效。
+CONNECTION_FIELDS = (
+    "provider",
+    "provider_type",
+    "base_url",
+    "api_key",
+    "model_name",
+    "extra_config",
+)
+# 保存时会被改写的全部字段（请求可编辑的字段加密钥）；写回前按它们判断期间是否被别人改过。
+_EDITABLE_FIELDS = (
+    *(name for name in ModelProviderInput.model_fields if name != "api_key"),
+    "api_key",
+)
+
+
+@dataclass(frozen=True)
+class ProviderEndpoint:
+    """连通性测试用的端点配置（值对象）：动作层据此建模型客户端或直接发 HTTP，不持有 ORM 实例。"""
+
+    provider_id: str | None
+    workspace_id: int
+    provider: str
+    provider_type: str
+    base_url: str
+    api_key: str
+    model_name: str
+    extra_config: dict[str, Any]
+
+    @classmethod
+    def of(cls, record: ModelProviderRecord) -> ProviderEndpoint:
+        return cls(
+            provider_id=record.provider_id,
+            workspace_id=record.workspace_id,
+            provider=record.provider,
+            provider_type=record.provider_type,
+            base_url=record.base_url,
+            api_key=record.api_key,
+            model_name=record.model_name,
+            extra_config=dict(record.extra_config or {}),
+        )
+
+    def connection_params(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in CONNECTION_FIELDS}
+
+
+@dataclass(frozen=True)
+class SavedProvider:
+    """保存前读到的已有供应商：写回时库里的可编辑字段仍是 state，才说明期间没有被别人改过。"""
+
+    provider_id: str
+    state: dict[str, Any]
+
+    @classmethod
+    def of(cls, record: ModelProviderRecord) -> SavedProvider:
+        return cls(record.provider_id, _editable_state(record))
+
+
+def _editable_state(record: ModelProviderRecord) -> dict[str, Any]:
+    state = {name: getattr(record, name) for name in _EDITABLE_FIELDS}
+    state["extra_config"] = dict(record.extra_config or {})
+    return state
+
+
 @dataclass(frozen=True)
 class ProviderSaveInput:
     """保存供应商的完整输入：部分更新已用已保存的值补齐，key 是最终生效的密钥。"""
 
-    existing: ModelProviderRecord | None
+    existing: SavedProvider | None
     payload: ModelProviderInput
     key: str
 
 
 @dataclass(frozen=True)
 class ProviderSavePlan:
-    """通过校验的保存计划；needs_test 时动作层先用 candidate 做连通性测试，通过后再写库。"""
+    """通过校验的保存计划；needs_test 时动作层先用 endpoint 做连通性测试，通过后再按计划条件写回。"""
 
-    existing: ModelProviderRecord | None
-    candidate: ModelProviderRecord
+    existing: SavedProvider | None
+    endpoint: ProviderEndpoint
     values: dict[str, Any]
     needs_test: bool
 
@@ -141,14 +205,14 @@ class ModelService:
         """保存第一步：读出已保存的供应商，部分更新用已保存的值补齐，算出最终生效的密钥。"""
         existing = None
         if provider_id:
-            existing = self.require_provider(workspace_id, provider_id)
+            existing = SavedProvider.of(self.require_provider(workspace_id, provider_id))
 
         # 部分更新：用已保存的值补齐未提交字段，再按完整输入统一校验。
         if isinstance(payload, ModelProviderUpdate):
             if existing is None:
                 raise AgentException.message("更新模型服务需要供应商 ID", status_code=400)
             values = {
-                name: getattr(existing, name)
+                name: existing.state[name]
                 for name in ModelProviderInput.model_fields
                 if name != "api_key"
             }
@@ -160,67 +224,97 @@ class ModelService:
         if payload.api_key:
             key = payload.api_key.get_secret_value().strip()
         if not key and existing is not None:
-            key = existing.api_key
+            key = existing.state["api_key"]
         return ProviderSaveInput(existing=existing, payload=payload, key=key)
 
     def plan_save(self, workspace_id: int, save: ProviderSaveInput) -> ProviderSavePlan:
         """保存第二步（输入已由动作层校验）：核对角色引用，算出要写的值与是否需要连通性测试。"""
         existing = save.existing
         payload = save.payload
-        # 被模型角色引用的供应商不能停用或改用途，否则角色会指向不可用的模型。
-        if existing and (existing.provider_type != payload.provider_type or not payload.is_active):
-            role_rows = self.repo.list_roles(workspace_id)
-            roles = [row.role_key for row in role_rows if row.provider_id == existing.provider_id]
-            if roles:
-                raise AgentException.message(
-                    "请先解除模型角色指派，再停用或修改用途",
-                    {"roles": roles},
-                    status_code=409,
-                )
+        self._check_role_refs(workspace_id, existing, payload.provider_type, payload.is_active)
         values = payload.model_dump(exclude={"api_key"})
         values["base_url"] = values["base_url"].rstrip("/")
         values["api_key"] = save.key
-        connection_fields = (
-            "provider",
-            "provider_type",
-            "base_url",
-            "api_key",
-            "model_name",
-            "extra_config",
-        )
         # 只有保存后处于启用状态才测试：新建、重新启用，或连接参数有变化。
         if not payload.is_active:
             needs_test = False
-        elif existing is None or not existing.is_active:
+        elif existing is None or not existing.state["is_active"]:
             needs_test = True
         else:
-            needs_test = any(
-                getattr(existing, field) != values[field] for field in connection_fields
-            )
-        # 用临时对象做连通性测试，测试失败时已保存的记录保持不变。
-        candidate = ModelProviderRecord(workspace_id=workspace_id, **values)
+            needs_test = any(existing.state[field] != values[field] for field in CONNECTION_FIELDS)
+        endpoint = ProviderEndpoint(
+            provider_id=existing.provider_id if existing is not None else None,
+            workspace_id=workspace_id,
+            provider=values["provider"],
+            provider_type=values["provider_type"],
+            base_url=values["base_url"],
+            api_key=values["api_key"],
+            model_name=values["model_name"],
+            extra_config=dict(values["extra_config"]),
+        )
         return ProviderSavePlan(
             existing=existing,
-            candidate=candidate,
+            endpoint=endpoint,
             values=values,
             needs_test=needs_test,
         )
 
+    def _check_role_refs(
+        self,
+        workspace_id: int,
+        existing: SavedProvider | None,
+        provider_type: str,
+        is_active: bool,
+    ) -> None:
+        """被模型角色引用的供应商不能停用或改用途，否则角色会指向不可用的模型。"""
+        if existing is None:
+            return
+        if existing.state["provider_type"] == provider_type and is_active:
+            return
+        role_rows = self.repo.list_roles(workspace_id)
+        roles = [row.role_key for row in role_rows if row.provider_id == existing.provider_id]
+        if roles:
+            raise AgentException.message(
+                "请先解除模型角色指派，再停用或修改用途",
+                {"roles": roles},
+                status_code=409,
+            )
+
     def apply_save(
         self,
+        workspace_id: int,
         plan: ProviderSavePlan,
         tested_at: datetime | None,
     ) -> ModelProviderResponse:
-        """保存第三步：按计划写库；tested_at 非空表示保存前的连通性测试已通过。"""
+        """保存第三步：按计划写库；tested_at 非空表示保存前的连通性测试已通过。
+
+        更新已有供应商时先锁行，库里的可编辑字段与计划所依据的不符说明期间被别人改过，报 409 不覆盖；
+        角色引用在锁内再核对一次（计划之后可能有人刚把角色指派给它）。
+        """
         values = dict(plan.values)
         if tested_at is not None:
             values["last_tested_at"] = tested_at
             values["last_test_status"] = "success"
-        record = plan.existing or plan.candidate
+        if plan.existing is None:
+            record = ModelProviderRecord(workspace_id=workspace_id)
+        else:
+            record = self._lock_provider(workspace_id, plan.existing.provider_id)
+            if _editable_state(record) != plan.existing.state:
+                raise AgentException.message("模型服务配置已被修改，请刷新后重试", status_code=409)
+            self._check_role_refs(
+                workspace_id, plan.existing, values["provider_type"], values["is_active"]
+            )
         for name, value in values.items():
             setattr(record, name, value)
         self.repo.save(record)
         return public_provider(record)
+
+    def _lock_provider(self, workspace_id: int, provider_id: str) -> ModelProviderRecord:
+        """锁住供应商行（只改普通列，与角色外键检查的 KEY SHARE 兼容）。"""
+        record = self.repo.get_provider_for_update(workspace_id, provider_id)
+        if record is None or record.is_deleted:
+            raise AgentException.message("模型供应商不存在或不属于当前工作区", status_code=404)
+        return record
 
     def delete_provider(self, workspace_id: int, provider_id: str) -> None:
         """软删除供应商，仍被模型角色引用时拒绝。"""
@@ -235,8 +329,20 @@ class ModelService:
             )
         self.repo.delete(record)
 
-    def record_test_result(self, record: ModelProviderRecord, success: bool) -> None:
-        """记下手动测试已保存供应商的时间与结果。"""
+    def record_test_result(
+        self,
+        workspace_id: int,
+        endpoint: ProviderEndpoint,
+        success: bool,
+    ) -> None:
+        """记下手动测试已保存供应商的时间与结果：测试期间连接参数被改过时报 409，旧参数的结果不记到新配置上。"""
+        if endpoint.provider_id is None:
+            raise AgentException.message("手动测试需要已保存的供应商", status_code=400)
+        record = self._lock_provider(workspace_id, endpoint.provider_id)
+        if ProviderEndpoint.of(record).connection_params() != endpoint.connection_params():
+            raise AgentException.message(
+                "测试期间模型服务配置已被修改，请重新测试", status_code=409
+            )
         record.last_tested_at = datetime.now(UTC)
         if success:
             record.last_test_status = "success"
@@ -396,3 +502,72 @@ class ModelService:
             **main_reasoning,
             **main_fast,
         }
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# 保存与手动测试夹着外部 I/O（连通性测试），按「读脚本 → 事务外测试 → 条件写回」拆开（§5.6、§12）。
+
+
+def read_save_input(
+    db: Session,
+    workspace_id: int,
+    payload: ModelProviderInput | ModelProviderUpdate,
+    provider_id: str | None,
+) -> ProviderSaveInput:
+    return ModelService(db).resolve_save_input(workspace_id, payload, provider_id)
+
+
+def plan_provider_save(db: Session, workspace_id: int, save: ProviderSaveInput) -> ProviderSavePlan:
+    return ModelService(db).plan_save(workspace_id, save)
+
+
+def apply_provider_save(
+    db: Session,
+    workspace_id: int,
+    plan: ProviderSavePlan,
+    tested_at: datetime | None,
+) -> ModelProviderResponse:
+    """条件写回：已有供应商的可编辑字段仍是计划所依据的值才写。"""
+    return ModelService(db).apply_save(workspace_id, plan, tested_at)
+
+
+def read_provider_endpoint(db: Session, workspace_id: int, provider_id: str) -> ProviderEndpoint:
+    return ProviderEndpoint.of(ModelService(db).require_provider(workspace_id, provider_id))
+
+
+def record_provider_test(
+    db: Session, workspace_id: int, endpoint: ProviderEndpoint, success: bool
+) -> None:
+    """条件写回手动测试的结果：连接参数仍是测试时的那组才记。"""
+    ModelService(db).record_test_result(workspace_id, endpoint, success)
+
+
+def list_providers(db: Session, workspace_id: int) -> list[ModelProviderResponse]:
+    return ModelService(db).list_providers(workspace_id)
+
+
+def delete_provider(db: Session, workspace_id: int, provider_id: str) -> None:
+    ModelService(db).delete_provider(workspace_id, provider_id)
+
+
+def list_roles(db: Session, workspace_id: int) -> list[dict[str, Any]]:
+    return ModelService(db).list_roles(workspace_id)
+
+
+def assign_role(db: Session, workspace_id: int, role_key: str, provider_id: str | None) -> None:
+    """给场景角色指派对话模型；provider_id 为 None 表示取消指派。"""
+    ModelService(db).assign_role(workspace_id, role_key, provider_id)
+
+
+def read_preferences(db: Session, workspace_id: int, user_id: int) -> dict[str, str | None]:
+    return ModelService(db).preferences(workspace_id, user_id)
+
+
+def update_preferences(
+    db: Session, workspace_id: int, user_id: int, provider_id: str | None
+) -> dict[str, str | None]:
+    return ModelService(db).preferences(workspace_id, user_id, provider_id, update=True)
+
+
+def read_capabilities(db: Session, workspace_id: int, user_id: int) -> dict[str, Any]:
+    return ModelService(db).capabilities(workspace_id, user_id)
