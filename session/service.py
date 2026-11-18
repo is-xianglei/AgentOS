@@ -803,6 +803,20 @@ class SessionService:
         self.get_required(session_id)
         return self.repo.list_messages(session_id)
 
+    def list_messages_in_flight(self, session_id: int) -> list[tuple[SessionMessage, bool]]:
+        """会话消息历史，每条带上是否属于执行中的运行（§13.4、P3）。
+
+        执行中按所属轮次的租约现算（数据库时钟），不落库；死掉的运行租约已过期，它留下的消息读作终稿。
+        """
+        messages = self.list_messages(session_id)
+        states = self.repo.turn_states(
+            {message.turn_id for message in messages if message.turn_id is not None}
+        )
+        return [
+            (message, message.turn_id in states and states[message.turn_id][1])
+            for message in messages
+        ]
+
     def list_messages_for_extraction(
         self,
         session_id: int,

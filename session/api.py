@@ -262,8 +262,18 @@ async def list_messages(
             workspace_id,
         )
     )
-    messages = await db.run_sync(lambda sync_db: SessionService(sync_db).list_messages(session_id))
-    return ok([SessionMessageResponse.model_validate(item) for item in messages], request)
+    rows = await db.run_sync(
+        lambda sync_db: SessionService(sync_db).list_messages_in_flight(session_id)
+    )
+    return ok(
+        [
+            SessionMessageResponse.model_validate(message).model_copy(
+                update={"in_flight": in_flight}
+            )
+            for message, in_flight in rows
+        ],
+        request,
+    )
 
 
 @router.post(

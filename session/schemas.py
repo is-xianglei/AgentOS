@@ -142,6 +142,12 @@ class SessionMessageResponse(BaseModel):
     content: Any = Field(description="消息内容")
     token_estimate: int = Field(description="预估token数")
     created_at: datetime = Field(description="创建时间")
+    stream_offset: int | None = Field(
+        default=None, description="写入时事件流已折叠到的offset（落库水位），没有事件流时为空"
+    )
+    in_flight: bool = Field(
+        default=False, description="是否属于执行中的运行（按租约现算）；执行中的运行以订阅快照为准"
+    )
 
     model_config = {"from_attributes": True}
 
