@@ -336,8 +336,12 @@ async def test_cancel_while_approved_tool_runs_returns_within_two_seconds(
 
     started = time.monotonic()
     async with env.sessions() as db:
-        service = env.harness().agent_service(
-            db, user_id=env.user_id, workspace_id=env.workspace_id
+        harness = env.harness()
+        service = harness.agent_service(
+            db,
+            requests=harness.request_uow(),
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
         )
         termination = await service.cancel_turn(env.session_id, turn_id)
     elapsed = time.monotonic() - started

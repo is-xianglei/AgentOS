@@ -46,7 +46,7 @@ from task.service import TaskService
 from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.lead_turns import complete_lead_turn, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg, open_transactions, team_pg_env
+from tests.fixtures.team_pg import TeamPg, idle_in_transaction, open_transactions, team_pg_env
 from workspace.models import WorkspaceMemberRecord
 
 pytestmark = pytest.mark.anyio
@@ -422,8 +422,7 @@ async def _streamed(env: TeamPg, turn_id: uuid.UUID, content: str) -> None:
 
 
 async def _cancel(env: TeamPg, turn_id: uuid.UUID) -> None:
-    async with env.sessions() as db:
-        await execution.cancel_turn(db, env.session_id, turn_id)
+    await execution.cancel_turn(env.harness().request_uow(), env.session_id, turn_id)
 
 
 async def _run_end(env: TeamPg, turn_id: uuid.UUID) -> list[Any]:
@@ -655,3 +654,29 @@ async def test_repeated_tool_use_ids_are_rewritten_and_intents_do_not_collide(en
     # 第二轮请求里模型看到的是改写后的 ID，与落库的一致。
     second_request = llm.contexts[1]
     assert [call.id for call in second_request.messages[1].tool_calls] == ids[:2]
+
+
+async def test_cancel_holds_no_transaction_while_waiting_for_the_holder(
+    env, probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """轮次取消经网关：读执行状态是一次读，等本地持有者收尾期间请求不持有事务（以前用请求会话，等待前要显式提交只读
+    事务）；收尾由持有者自己的短事务完成。"""
+    hang = _Hang("写到一半")
+    turn_id = await _start(env, _ScriptedLLM(hang))
+    await asyncio.wait_for(hang.reached.wait(), LIMIT_SECONDS)
+    seen: list[Any] = []
+    original = execution._request_stop
+
+    def _stop_and_probe(running: Any, reason: str) -> None:
+        # 采样在发出停止之前：此刻请求已读完执行状态、正要等持有者收尾，持有者的收尾事务还没开始。
+        seen.append(asyncio.ensure_future(idle_in_transaction(probe, env.app_name)))
+        original(running, reason)
+
+    monkeypatch.setattr(execution, "_request_stop", _stop_and_probe)
+    await _cancel(env, turn_id)
+    await _finished(turn_id)
+
+    assert [await item for item in seen] == [0]
+    turn = await _turn(env, turn_id)
+    assert (turn.status, turn.end_reason) == ("interrupted", "user_cancelled")
+    assert await open_transactions(probe, env.app_name) == []

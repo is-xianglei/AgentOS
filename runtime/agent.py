@@ -44,6 +44,7 @@ from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope
 from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.calls import RunCalls
 from runtime.execution import (
+    RunLeases,
     admit_and_hint,
     launch_turn_execution,
     stream_cursor,
@@ -90,6 +91,7 @@ class AgentRuntime:
         unit_of_work: UnitOfWorkFactory,
         requests: RequestUnitOfWork,
         hints: SchedulerHints,
+        leases: RunLeases,
         session_factory: SessionFactory,
         rebuild: Callable[[AsyncSession], AgentRuntime],
     ):
@@ -103,6 +105,7 @@ class AgentRuntime:
         requests 是请求路径上的写入口（建会话、人工交互的决定与取消）：不属于任何执行、没有事件出口，
         唤醒提示提交后交给调度器；
         hints 是本进程调度器的提示口：准入与交互取消提交之后把新建回合的唤醒提示交给它；
+        leases 是回合的租约存储（执行包装层的心跳、offset 预留与收尾经它）；
         session_factory 为后台执行打开独立数据库会话，rebuild 在其中重建运行时。
         """
         self.db = db
@@ -121,6 +124,7 @@ class AgentRuntime:
         self.unit_of_work = unit_of_work
         self.requests = requests
         self.hints = hints
+        self.leases = leases
         self._session_factory = session_factory
         self._rebuild = rebuild
         # 按会话配置之前的回合配置：默认 Agent、标准模式；注入客户端时模型取客户端自带的默认参数。
@@ -458,6 +462,7 @@ class AgentRuntime:
             owner=claim.owner,
             start_offset=claim.start_offset,
             body=body,
+            leases=self.leases,
             hints=self.hints,
         )
 

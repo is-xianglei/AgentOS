@@ -100,6 +100,7 @@ def _team_runtime() -> TeamRuntime:
         teammates=_unused,
         lead=_unused,
         workflow=_unused,
+        leases=_unused,
     )
 
 

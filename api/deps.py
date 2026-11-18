@@ -18,7 +18,7 @@ from core.errors import AgentException
 from database.engine import get_db
 from harness.app.agent_service import AgentService
 from harness.app.mcp_admin import McpAdminService
-from harness.app.uow_port import DetachedUnitOfWork
+from harness.app.uow_port import DetachedUnitOfWork, RequestUnitOfWork
 from harness.bootstrap import default_harness
 from workspace import service as workspace_scripts
 
@@ -37,6 +37,17 @@ async def get_uow() -> DetachedUnitOfWork:
 
 
 UnitOfWorkDep = Annotated[DetachedUnitOfWork, Depends(get_uow)]
+
+
+async def get_request_uow() -> RequestUnitOfWork:
+    """请求里要唤醒运行的写入口（建会话、发言准入、人工交互的决定与取消、轮次取消），经组装根构造。
+
+    不属于任何执行：没有围栏与事件出口，写脚本交回的唤醒提示提交后交给本进程调度器。
+    """
+    return default_harness().request_uow()
+
+
+RequestUnitOfWorkDep = Annotated[RequestUnitOfWork, Depends(get_request_uow)]
 
 
 async def get_current_user(
@@ -130,15 +141,17 @@ PlatformAdmin = Annotated[AuthenticatedUser, Depends(get_current_platform_admin)
 
 async def get_agent_service(
     db: DatabaseSession,
+    requests: RequestUnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> AgentService:
-    """按请求经组装根装配 AgentService：运行时绑定本次请求的数据库会话与可信用户、工作区。
+    """按请求经组装根装配 AgentService：运行时绑定本次请求的可信用户、工作区与请求网关（轮次取消经它）。
 
     具体的运行时类只在组装根 harness/bootstrap.py 出现，路由只认 AgentService。
     """
     return default_harness().agent_service(
         db,
+        requests=requests,
         user_id=current_user.id,
         workspace_id=workspace_id,
     )
@@ -164,6 +177,7 @@ __all__ = [
     "CurrentUser",
     "CurrentWorkspaceId",
     "PlatformAdmin",
+    "RequestUnitOfWorkDep",
     "UnitOfWorkDep",
     "get_agent_service",
     "get_current_active_user",
@@ -173,5 +187,6 @@ __all__ = [
     "get_current_workspace_id",
     "get_db",
     "get_mcp_admin_service",
+    "get_request_uow",
     "get_uow",
 ]

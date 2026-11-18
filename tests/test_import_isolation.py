@@ -941,13 +941,11 @@ def test_session_port_imports_only_app_domain_and_core() -> None:
     assert not failures, f"{_SESSION_PORT_MODULE} 导入了不该依赖的模块: {failures}"
 
 
-# runtime 的动作层只经会话存储端口或工作单元网关使用会话；会话存储的数据库实现（同步 SessionService 与
-# 转发给它的 DatabaseSessionStore）只剩执行包装层按短会话取租约端口的 lease_store 这一处构造。
+# runtime 的动作层只经会话存储端口或工作单元网关使用会话；执行包装层的租约与取消已改为事务脚本，
+# 会话存储的数据库实现（同步 SessionService 与转发给它的 DatabaseSessionStore）在 runtime 动作层不再构造。
 # runtime.scripts 是数据层（事务脚本，docs/short-transaction-design.md §3.1、§16.2），按「Service 调 Service」
 # 直接组合各域 Service，不受此限。值是允许的构造次数，两个类名合计。
-_SESSION_SERVICE_CONSTRUCTION_ALLOWLIST: dict[str, int] = {
-    "runtime.execution": 1,
-}
+_SESSION_SERVICE_CONSTRUCTION_ALLOWLIST: dict[str, int] = {}
 _SESSION_STORE_IMPLEMENTATIONS = frozenset({"SessionService", "DatabaseSessionStore"})
 
 

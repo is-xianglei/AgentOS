@@ -1,6 +1,7 @@
 """流式接口与订阅接口的 HTTP 层测试:真实路由函数、执行包装、事件总线与本地事件流后端。
 
-租约表用内存替身(租约 SQL 语义由 test_turn_lease_pg 覆盖),LLM 用脚本化的执行体替代。
+租约表用内存替身(租约 SQL 语义由 test_turn_lease_pg 覆盖):租约与取消脚本经网关替身调用内存版会话服务,
+LLM 用脚本化的执行体替代。
 """
 
 import asyncio
@@ -20,6 +21,7 @@ from core.run_state import TurnState, fold_all
 from core.sse import HEARTBEAT_FRAME, with_heartbeat
 from harness.app.session_port import TurnExecutionState, TurnTermination
 from runtime import execution, turn_follow
+from runtime.scripts import execution as lease_scripts
 from runtime.scripts import follow as follow_scripts
 from session import api as session_api
 from session import service as session_service
@@ -68,14 +70,6 @@ class _FakeDb:
         return fn(self, *args, **kwargs)
 
 
-class _Scope:
-    async def __aenter__(self) -> _FakeDb:
-        return _FakeDb()
-
-    async def __aexit__(self, *exc_info: object) -> bool:
-        return False
-
-
 def _turn_state(leases: _Leases, turn_id: UUID) -> TurnExecutionState | None:
     turn = leases.turns.get(turn_id)
     if turn is None:
@@ -120,92 +114,101 @@ def _make_service(leases: _Leases) -> type:
         def input_turn(self, input_id):
             return leases.inputs.get(input_id)
 
+    for name, method in _lease_methods(leases).items():
+        setattr(_Service, name, method)
     return _Service
 
 
-def _make_store(leases: _Leases) -> type:
-    """内存版会话存储:只实现执行包装与跟随用到的租约端口方法。"""
+def _lease_methods(leases: _Leases) -> dict[str, Any]:
+    """内存版的租约与取消（同步，与 SessionService 同名同参）：租约脚本与取消脚本经网关替身调用它们。"""
 
-    class _Store:
-        def __init__(self, db: object) -> None:
-            self.db = db
+    def renew_turn_lease(self, turn_id, owner, lease_seconds):
+        return leases.turns[turn_id].owner == owner
 
-        async def claim_turn_lease(self, turn_id, owner, lease_seconds):
-            turn = leases.turns[turn_id]
-            if turn.owner is not None:
-                raise AgentException.message("该轮次已有执行中的任务", status_code=409)
-            turn.owner = owner
-            return turn.offset
+    def reserve_turn_offsets(self, turn_id, owner, count):
+        turn = leases.turns[turn_id]
+        if turn.owner != owner:
+            raise LeaseLostError("执行租约已失效")
+        first = turn.offset + 1
+        turn.offset += count
+        return first
 
-        async def reserve_turn_offsets(self, turn_id, owner, count):
-            turn = leases.turns[turn_id]
-            if turn.owner != owner:
-                raise LeaseLostError("执行租约已失效")
-            first = turn.offset + 1
-            turn.offset += count
-            return first
+    def verify_turn_lease(self, turn_id, owner):
+        if leases.turns[turn_id].owner != owner:
+            raise LeaseLostError("执行租约已失效")
 
-        async def verify_turn_lease(self, turn_id, owner):
-            if leases.turns[turn_id].owner != owner:
-                raise LeaseLostError("执行租约已失效")
+    def finish_turn_execution(
+        self,
+        session_id,
+        turn_id,
+        owner,
+        *,
+        partial=None,
+        interrupted_session_status="failed",
+        hand_back=False,
+    ):
+        verify_turn_lease(self, turn_id, owner)
+        turn = leases.turns[turn_id]
+        if hand_back and turn.status == "running":
+            return None
+        if turn.status == "running":
+            leases.partials[turn_id] = list(partial or [])
+            turn.status = "interrupted"
+            leases.sessions[session_id] = interrupted_session_status
+        turn.offset += 1
+        return TurnTermination(
+            turn_id, session_id, turn.status, leases.sessions[session_id], turn.offset
+        )
 
-        async def renew_turn_lease(self, turn_id, owner, lease_seconds):
-            return leases.turns[turn_id].owner == owner
+    def release_turn_lease(self, turn_id, owner):
+        if leases.turns[turn_id].owner == owner:
+            leases.turns[turn_id].owner = None
 
-        async def finish_turn_execution(
-            self,
-            session_id,
-            turn_id,
-            owner,
-            *,
-            partial=None,
-            interrupted_session_status="failed",
-            hand_back=False,
-        ):
-            await self.verify_turn_lease(turn_id, owner)
-            turn = leases.turns[turn_id]
-            if hand_back and turn.status == "running":
-                return None
-            if turn.status == "running":
-                leases.partials[turn_id] = list(partial or [])
-                turn.status = "interrupted"
-                leases.sessions[session_id] = interrupted_session_status
-            turn.offset += 1
-            return TurnTermination(
-                turn_id, session_id, turn.status, leases.sessions[session_id], turn.offset
-            )
+    def lock_turn_for_cancel(self, session_id, turn_id):
+        turn = leases.turns[turn_id]
+        if turn.owner is None:
+            raise AgentException.message("该轮次没有执行中的任务", status_code=409)
+        if turn.status == "awaiting_interaction":
+            raise AgentException.message("请使用交互取消接口", status_code=409)
+        return SimpleNamespace(id=session_id), turn_id
 
-        async def release_turn_lease(self, turn_id, owner):
-            if leases.turns[turn_id].owner == owner:
-                leases.turns[turn_id].owner = None
+    def finish_turn_cancel(self, session, turn_id, partial):
+        turn = leases.turns[turn_id]
+        if turn.status == "running":
+            leases.partials[turn_id] = list(partial)
+        turn.owner = None
+        turn.offset += 1
+        if turn.status == "running":
+            turn.status = "interrupted"
+            leases.sessions[session.id] = "idle"
+        return TurnTermination(
+            turn_id, session.id, turn.status, leases.sessions[session.id], turn.offset
+        )
 
-        async def get_turn_execution(self, turn_id):
-            return _turn_state(leases, turn_id)
+    return {
+        name: function
+        for name, function in locals().items()
+        if callable(function) and not name.startswith("_")
+    }
 
-        async def input_turn(self, input_id):
-            return leases.inputs.get(input_id)
 
-        async def get_session_turn_execution(self, session_id, turn_id):
-            return _session_turn_state(leases, session_id, turn_id)
+class _Requests:
+    """请求网关替身：写脚本交给不连数据库的会话替身执行，唤醒提示丢弃，交回 Outcome.value。"""
 
-        async def cancel_turn_execution(self, session_id, turn_id, *, partial_loader=None):
-            turn = leases.turns[turn_id]
-            if turn.owner is None:
-                raise AgentException.message("该轮次没有执行中的任务", status_code=409)
-            if turn.status == "awaiting_interaction":
-                raise AgentException.message("请使用交互取消接口", status_code=409)
-            if turn.status == "running" and partial_loader is not None:
-                leases.partials[turn_id] = await partial_loader()
-            turn.owner = None
-            turn.offset += 1
-            if turn.status == "running":
-                turn.status = "interrupted"
-                leases.sessions[session_id] = "idle"
-            return TurnTermination(
-                turn_id, session_id, turn.status, leases.sessions[session_id], turn.offset
-            )
+    async def write(self, fence: Any, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return script(_FakeDb(), *args, **kwargs).value
 
-    return _Store
+    async def read(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return script(_FakeDb(), *args, **kwargs)
+
+
+def _claim(leases: _Leases, turn_id: UUID, owner: str) -> int:
+    """像调度器那样认领租约（内存版）：已有持有者时 409。"""
+    turn = leases.turns[turn_id]
+    if turn.owner is not None:
+        raise AgentException.message("该轮次已有执行中的任务", status_code=409)
+    turn.owner = owner
+    return turn.offset
 
 
 @dataclass
@@ -220,11 +223,10 @@ class _Env:
 async def env(monkeypatch: pytest.MonkeyPatch):
     leases = _Leases()
     store = LocalRunEventStore(maxlen=5000)
-    monkeypatch.setattr(execution, "AsyncSessionLocal", _Scope)
-    monkeypatch.setattr(execution, "DatabaseSessionStore", _make_store(leases))
     service = _make_service(leases)
     monkeypatch.setattr(session_service, "SessionService", service)
     monkeypatch.setattr(follow_scripts, "SessionService", service)
+    monkeypatch.setattr(lease_scripts, "SessionService", service)
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: store)
     monkeypatch.setattr(turn_follow, "STREAM_BLOCK_MS", 100)
@@ -247,9 +249,7 @@ def _scripted_runtime(env: _Env) -> type:
             env.leases.turns[turn_id] = _Turn(session_id=sid)
             env.leases.sessions[sid] = "running"
             owner = execution.new_lease_owner()
-            store = execution.DatabaseSessionStore(self.db)
-            offset = await store.claim_turn_lease(turn_id, owner, 90)
-            await self.db.commit()
+            offset = _claim(env.leases, turn_id, owner)
 
             async def body(bus) -> None:
                 await bus.emit(RuntimeEvent.session_ready(sid, "标题", "running"))
@@ -270,6 +270,7 @@ def _scripted_runtime(env: _Env) -> type:
                 owner=owner,
                 start_offset=offset,
                 body=body,
+                leases=execution.TurnLeases(ScriptGateway(_FakeDb())),
                 hints=RecordingHints(),
             )
 
@@ -302,13 +303,13 @@ def _gateway() -> ScriptGateway:
 
 async def _send() -> Any:
     payload = SessionSendMessageRequest(content="你好")
-    agent_service = await api_deps.get_agent_service(_FakeDb(), _USER, _WS)
+    agent_service = await api_deps.get_agent_service(_FakeDb(), _Requests(), _USER, _WS)
     return await session_api.send_message(payload, _gateway(), _USER, _WS, agent_service)
 
 
 async def _cancel(session_id: int, turn_id: UUID) -> Any:
     """经真实的 get_agent_service 装配，调用取消轮次接口。"""
-    agent_service = await api_deps.get_agent_service(_FakeDb(), _USER, _WS)
+    agent_service = await api_deps.get_agent_service(_FakeDb(), _Requests(), _USER, _WS)
     return await session_api.cancel_turn_execution(
         session_id, turn_id, _REQUEST, _gateway(), _USER, _WS, agent_service
     )

@@ -1190,7 +1190,8 @@ def _install_api_fakes(
 async def _call_send_message(payload: SessionSendMessageRequest) -> list[str]:
     """经真实的 get_agent_service 装配后直接调用路由函数,抽干 SSE 生成器,返回各帧文本。"""
     db, user = RunSyncSession(), SimpleNamespace(id=_USER_ID)
-    agent_service = await api_deps.get_agent_service(db, user, _WORKSPACE_ID)  # type: ignore[arg-type]
+    requests: Any = object()
+    agent_service = await api_deps.get_agent_service(db, requests, user, _WORKSPACE_ID)  # type: ignore[arg-type]
     response = await session_api.send_message(
         payload,
         ScriptGateway(db),  # type: ignore[arg-type]

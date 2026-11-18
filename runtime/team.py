@@ -21,7 +21,7 @@ from core.event_bus import RunBus, RunStreamBus
 from core.run_events import get_run_event_store
 from harness.app.agent_service import ExecutionHandle
 from harness.domain.roles.subagent import AgentType
-from runtime.execution import launch_activation_execution
+from runtime.execution import RunLeases, launch_activation_execution
 from runtime.subagent import (
     SessionFactory,
     SubAgentRunnerFactory,
@@ -81,8 +81,11 @@ class TeamRuntime:
         teammates: TeammateRunnerFactory,
         lead: LeadRuntimeFactory,
         workflow: WorkflowRuntimeFactory,
+        leases: RunLeases,
     ) -> None:
+        """leases 是队友激活的租约存储（执行包装层的心跳、offset 预留与收尾经它）。"""
         self._session_factory = session_factory
+        self._leases = leases
         self._runners = runners
         self._teammates = teammates
         self._lead = lead
@@ -136,6 +139,7 @@ class TeamRuntime:
                 owner=claim.owner,
                 start_offset=claim.start_offset,
                 body=body,
+                leases=self._leases,
             )
         except Exception:
             logger.exception(

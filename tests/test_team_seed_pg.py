@@ -136,7 +136,6 @@ async def env(monkeypatch: pytest.MonkeyPatch):
     # 测试、执行包装层与团队运行时共用同一连接，必须共用同一把锁。
     shared = _Shared(conn)
     store = LocalRunEventStore(maxlen=5000)
-    monkeypatch.setattr(execution, "AsyncSessionLocal", shared.session)
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     monkeypatch.setattr(team_module, "get_run_event_store", lambda: store)
     try:

@@ -271,8 +271,12 @@ async def test_cancelled_subagent_run_is_interrupted(env) -> None:  # noqa: F811
     await asyncio.wait_for(gate.reached.wait(), LIMIT_SECONDS)
 
     async with env.sessions() as db:
-        service = env.harness().agent_service(
-            db, user_id=env.user_id, workspace_id=env.workspace_id
+        harness = env.harness()
+        service = harness.agent_service(
+            db,
+            requests=harness.request_uow(),
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
         )
         await service.cancel_turn(env.session_id, turn_id)
 
@@ -470,6 +474,7 @@ def _workflow_runtime(env: TeamPg, merge_llm: Any) -> TeamRuntime:
         teammates=built.teammate_runner,
         lead=lead,
         workflow=workflow,
+        leases=built.activation_leases(),
     )
 
 

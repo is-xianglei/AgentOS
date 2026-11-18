@@ -761,8 +761,12 @@ async def test_stop_cancels_running_turn_and_queued_message_runs_in_successor(en
     await asyncio.wait_for(hang.reached.wait(), LIMIT_SECONDS)
     queued = await _admit(env, "改成短文")
     async with env.sessions() as db:
-        service = env.harness().agent_service(
-            db, user_id=env.user_id, workspace_id=env.workspace_id
+        harness = env.harness()
+        service = harness.agent_service(
+            db,
+            requests=harness.request_uow(),
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
         )
         termination = await service.cancel_turn(env.session_id, first.turn_id)
     second = _ScriptedLLM(_text("短文"))
@@ -790,8 +794,12 @@ async def test_stop_on_queued_turn_interrupts_it_before_claim(env) -> None:
     """还没被认领的 queued 回合也能停止：直接 interrupted，补写 run_end，调度器不再认领。"""
     first = await _admit(env, "问题")
     async with env.sessions() as db:
-        service = env.harness().agent_service(
-            db, user_id=env.user_id, workspace_id=env.workspace_id
+        harness = env.harness()
+        service = harness.agent_service(
+            db,
+            requests=harness.request_uow(),
+            user_id=env.user_id,
+            workspace_id=env.workspace_id,
         )
         termination = await service.cancel_turn(env.session_id, first.turn_id)
     llm = _ScriptedLLM()

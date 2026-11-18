@@ -25,7 +25,7 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "harness.bootstrap": 1,
         "main": 1,
         "runtime.agent": 1,
-        "runtime.execution": 2,
+        "runtime.execution": 1,
         "runtime.subagent": 1,
         "runtime.team": 1,
         "runtime.turn_config": 1,
@@ -42,7 +42,6 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     # 建表开关的 create_all（第 2 步之前就有）。
     "main": 1,
     "runtime.agent": 1,
-    "runtime.execution": 1,
     "runtime.team": 1,
     "runtime.turn_config": 3,
     "session.actions": 16,

@@ -68,7 +68,14 @@ from harness.domain.tool import ScopedGrant, ScriptReader, ToolCallKey
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerGatewayRegistry
 from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
-from runtime.execution import cancel_turn, lease_seconds, new_lease_owner
+from runtime.execution import (
+    ActivationLeases,
+    RunLeases,
+    TurnLeases,
+    cancel_turn,
+    lease_seconds,
+    new_lease_owner,
+)
 from runtime.scheduler import RunScheduler
 from runtime.subagent import SessionFactory, SubAgentRunner
 from runtime.team import TeamRuntime
@@ -297,6 +304,14 @@ class Harness:
         """请求路径上要唤醒运行的写入口：会话来自本装配的 session_factory，唤醒提示交给本装配的调度器。"""
         return request_unit_of_work(self.session_factory, hints=self.scheduler)
 
+    def turn_leases(self) -> RunLeases:
+        """lead 与 Workflow 回合的租约存储：执行包装层的租约操作各是一个事务脚本，经不属于任何执行的网关。"""
+        return TurnLeases(self.detached_uow())
+
+    def activation_leases(self) -> RunLeases:
+        """队友激活的租约存储，同上。"""
+        return ActivationLeases(self.detached_uow())
+
     def agent_runtime(
         self,
         db: AsyncSession,
@@ -354,6 +369,7 @@ class Harness:
             unit_of_work=self.unit_of_work,
             requests=self.request_uow(),
             hints=self.scheduler,
+            leases=self.turn_leases(),
             session_factory=self.session_factory,
             rebuild=rebuild,
         )
@@ -377,6 +393,7 @@ class Harness:
             teammates=self.teammate_runner,
             lead=lead,
             workflow=workflow,
+            leases=self.activation_leases(),
         )
 
     def teammate_runner(self, bus: RunBus) -> TeammateRunner:
@@ -470,6 +487,7 @@ class Harness:
             tool_resolver=self.tool_resolver(),
             unit_of_work=self.unit_of_work,
             hints=self.scheduler,
+            leases=self.turn_leases(),
             session_factory=self.session_factory,
             rebuild=rebuild,
         )
@@ -478,17 +496,15 @@ class Harness:
         self,
         db: AsyncSession,
         *,
+        requests: RequestUnitOfWork,
         user_id: int,
         workspace_id: int,
     ) -> AgentService:
-        """按请求装配应用层入口：运行时绑定本次请求的数据库会话与可信用户、工作区。"""
+        """按请求装配应用层入口：运行时绑定本次请求的数据库会话、请求网关与可信用户、工作区。"""
 
         async def _cancel_turn(session_id: int, turn_id: UUID) -> TurnTermination:
-            termination = await cancel_turn(db, session_id, turn_id)
-            # 停止不停放队列：收尾事务建出的后继回合（已提交）交给本进程调度器。
-            for wake in termination.wake:
-                self.scheduler.hint(wake)
-            return termination
+            # 取消写经请求网关：后继回合（停止不停放队列）的唤醒提示在提交后交给调度器。
+            return await cancel_turn(requests, session_id, turn_id)
 
         return AgentService(
             agent_runner=lambda: self.agent_runtime(

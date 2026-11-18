@@ -125,7 +125,7 @@ def test_subagent_runner_and_workflow_runtime_dependencies() -> None:
 
 
 def test_agent_service_is_assembled_from_bootstrap() -> None:
-    service = default_harness().agent_service(_DB, user_id=1, workspace_id=2)
+    service = default_harness().agent_service(_DB, requests=_UOW, user_id=1, workspace_id=2)
 
     assert isinstance(service, AgentService)
     assert isinstance(service._agent_runner(), AgentRuntime)

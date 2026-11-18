@@ -102,6 +102,7 @@ class TeamPg:
             teammates=built.teammate_runner,
             lead=lead or real_lead,
             workflow=workflow,
+            leases=built.activation_leases(),
         )
 
     async def settle(self, runtime: TeamRuntime, *, seconds: float = SETTLE_SECONDS) -> None:
@@ -252,7 +253,6 @@ async def team_pg_env(
         await engine.dispose()
         pytest.skip(f"PostgreSQL 不可达(AGENTOS_DATABASE_URL): {type(exc).__name__}")
     store = LocalRunEventStore(maxlen=5000)
-    monkeypatch.setattr(execution, "AsyncSessionLocal", sessions)
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     monkeypatch.setattr(team_module, "get_run_event_store", lambda: store)
     env = TeamPg(

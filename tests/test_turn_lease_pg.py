@@ -30,7 +30,7 @@ from session.repository import SessionRepository
 from session.service import SessionService, TurnClaim
 from tests.fixtures.harness_factory import RecordingHints
 from tests.fixtures.lead_turns import LeaseTestStore, complete_lead_turn
-from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
+from tests.fixtures.shared_uow import SharedConnectionGateway, SharedConnectionUnitOfWork
 from tests.fixtures.team_pg import scope_activation_claims
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -410,10 +410,9 @@ async def test_crash_loop_turn_is_stopped_by_scheduler_claim(pg, monkeypatch) ->
 
 @pytest.fixture
 def wired(pg, monkeypatch: pytest.MonkeyPatch):
-    """执行模块的短会话、事件流存储与租约时长都接到测试连接上。"""
+    """执行模块的事件流存储与租约时长接到测试上；租约存储由用例按测试连接构造（_leases）。"""
     shared, ids = pg
     store = LocalRunEventStore(maxlen=5000)
-    monkeypatch.setattr(execution, "AsyncSessionLocal", shared.session)
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     monkeypatch.setattr(execution, "lease_seconds", lambda: 0.6)
     return shared, ids, store
@@ -439,6 +438,7 @@ async def test_heartbeat_renews_then_cleared_lease_cancels_execution(wired) -> N
         owner=owner,
         start_offset=offset,
         body=body,
+        leases=execution.TurnLeases(SharedConnectionGateway(shared.session)),
         hints=RecordingHints(),
     )
     claimed_until = (await _turn(shared, turn_id)).lease_expires_at

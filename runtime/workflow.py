@@ -49,7 +49,7 @@ from harness.app.uow_port import RunFence, SchedulerHints, UnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import AssistantMessage, UserMessage
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolScope, select_scoped
-from runtime.execution import admit_and_hint, launch_turn_execution
+from runtime.execution import RunLeases, admit_and_hint, launch_turn_execution
 from runtime.orchestrator import OrchestrationContext, Orchestrator
 from runtime.scripts.workflow import (
     WorkflowTurnStart,
@@ -804,6 +804,7 @@ class WorkflowRuntime:
         tool_resolver: TurnToolResolver,
         unit_of_work: UnitOfWorkFactory,
         hints: SchedulerHints,
+        leases: RunLeases,
         session_factory: SessionFactory,
         rebuild: Callable[[AsyncSession], WorkflowRuntime],
     ):
@@ -812,7 +813,7 @@ class WorkflowRuntime:
         llm 仅供需要汇总/路由的编排器使用,顺序模式不创建客户端;未注入时按会话经 models 解析。
         runners 为成员构造子代理运行器,tool_resolver 在执行体开头解析一次作用域工具,全部成员共用;
         unit_of_work 按事件出口构造属于本执行的工作单元网关,执行体的读写都经它;
-        hints 是本进程调度器的提示口,准入提交之后把新建回合的唤醒提示交给它;
+        hints 是本进程调度器的提示口,准入提交之后把新建回合的唤醒提示交给它;leases 是回合的租约存储;
         session_factory 为后台执行打开独立数据库会话(只在准备阶段解析模型,读完即结束事务)。
         rebuild 在独立会话里重建运行时:组装根只把构造时显式注入的客户端与会话存储带进去。
         """
@@ -828,6 +829,7 @@ class WorkflowRuntime:
         self.tool_resolver = tool_resolver
         self.unit_of_work = unit_of_work
         self.hints = hints
+        self.leases = leases
         self._session_factory = session_factory
         self._rebuild = rebuild
         # 执行之外没有订阅方,事件直接丢弃;执行内由 bind_execution 替换。
@@ -895,6 +897,7 @@ class WorkflowRuntime:
             owner=claim.owner,
             start_offset=claim.start_offset,
             body=body,
+            leases=self.leases,
             hints=self.hints,
         )
 

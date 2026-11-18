@@ -10,7 +10,8 @@
 字面量、情况、观测与断言一个都不许改；替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换
 （Workflow 前置校验与会话鉴权改同步、经 run_sync 过渡调用，替身随之改同步，记账口径不变），
 以及 §18 第 10 步：鉴权与前置校验改为经 get_uow 的读脚本，网关替身把脚本交给同一个数据库会话替身执行、自身不记账；
-SSE 跟随多收一个读入口（探测用的读脚本），替身忽略它。
+SSE 跟随多收一个读入口（探测用的读脚本），替身忽略它；轮次取消改经请求网关（get_request_uow），替身给出同一个
+数据库会话替身，交给运行时边界的参数记账不变。
 §18 第 7 步按 CLAUDE.md 第 12 条重新生成：P1 定为注入，运行中再发言不再是 409，而是发言入队、注入会话的活跃回合，
 执行句柄带 input_id，流式响应先发 input_queued 再按订阅语义跟随该回合；情况 send/agent_runtime_conflict（运行时
 准入 409）换成 send/running_session_injected，轮次取消的终态替身补上 wake（终态交回后继回合的唤醒提示）。
@@ -31,7 +32,13 @@ from uuid import UUID
 import httpx
 import pytest
 
-from api.deps import get_current_active_user, get_current_workspace_id, get_db, get_uow
+from api.deps import (
+    get_current_active_user,
+    get_current_workspace_id,
+    get_db,
+    get_request_uow,
+    get_uow,
+)
 from core.errors import AgentException
 from harness import bootstrap
 from interaction import api as interaction_api
@@ -479,6 +486,8 @@ def _request_fakes(world: _World) -> dict[str, Any]:
     return {
         get_db: fake_get_db,
         get_uow: lambda: ScriptGateway(world.db),
+        # 轮次取消经请求网关：交给运行时边界（轮次取消替身）的就是请求作用域的数据库会话替身，记账口径不变。
+        get_request_uow: lambda: world.db,
         get_current_active_user: lambda: SimpleNamespace(id=_USER_ID),
         get_current_workspace_id: lambda: _WORKSPACE_ID,
     }

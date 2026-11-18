@@ -44,7 +44,11 @@ from session.repository import SessionRepository
 from session.service import SessionService
 from tests.fixtures.harness_factory import RecordingHints, RequestPathBus
 from tests.fixtures.lead_turns import LeaseTestStore
-from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
+from tests.fixtures.shared_uow import (
+    SharedConnectionGateway,
+    SharedConnectionRequests,
+    SharedConnectionUnitOfWork,
+)
 from tools.service import LedgerCall, ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -103,11 +107,20 @@ async def pg():
 
 
 def _wire(monkeypatch: pytest.MonkeyPatch, shared: _Shared, store, *, lease: float = 30.0) -> None:
-    """执行、跟随与回收模块的短会话和事件流存储都接到测试连接与测试存储上。"""
-    monkeypatch.setattr(execution, "AsyncSessionLocal", shared.session)
+    """执行与跟随模块的事件流存储接到测试存储上；租约存储由 _leases 按测试连接构造。"""
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: store)
     monkeypatch.setattr(execution, "lease_seconds", lambda: lease)
+
+
+def _requests(shared: _Shared) -> SharedConnectionRequests:
+    """取消接口的请求网关：不占测试锁的会话（取消等待期间本地任务的收尾短事务才能执行），commit 只释放 SAVEPOINT。"""
+    return SharedConnectionRequests(lambda: _api_session(shared), RecordingHints())
+
+
+def _leases(shared: _Shared) -> execution.TurnLeases:
+    """回合的租约存储：租约脚本在测试连接上执行（commit 只释放 SAVEPOINT）。"""
+    return execution.TurnLeases(SharedConnectionGateway(shared.session))
 
 
 async def _new_turn(shared: _Shared, ids, content: str = "问题") -> tuple[int, uuid.UUID]:
@@ -207,6 +220,7 @@ async def _launch(shared: _Shared, session_id: int, turn_id, script) -> str:
         owner=owner,
         start_offset=offset,
         body=script,
+        leases=_leases(shared),
         hints=RecordingHints(),
     )
     return owner
@@ -288,9 +302,7 @@ async def test_local_cancel_during_tool_saves_partial_atomically(
     await _launch(shared, session_id, turn_id, script)
     await blocked.wait()
     await asyncio.sleep(0.1)
-    async with _api_session(shared) as db:
-        termination = await execution.cancel_turn(db, session_id, turn_id)
-        await db.commit()
+    termination = await execution.cancel_turn(_requests(shared), session_id, turn_id)
 
     assert (termination.status, termination.session_status) == ("interrupted", "idle")
     assert await _rows(shared, session_id) == [
@@ -367,9 +379,7 @@ async def test_local_cancel_without_new_text_creates_no_message(
 
     await _launch(shared, session_id, turn_id, script)
     await blocked.wait()
-    async with _api_session(shared) as db:
-        await execution.cancel_turn(db, session_id, turn_id)
-        await db.commit()
+    await execution.cancel_turn(_requests(shared), session_id, turn_id)
 
     assert await _rows(shared, session_id) == [("user", "问题")]
     assert (await _turn(shared, turn_id)).status == "interrupted"
@@ -393,7 +403,7 @@ async def test_cross_process_cancel_restores_partial_from_snapshot(
     bus = execution.RunStreamBus(
         store,
         str(turn_id),
-        execution.RunOffsets(turn_id, owner, execution.TurnLeases()),
+        execution.RunOffsets(turn_id, owner, _leases(shared)),
         restore(None, []),
     )
     await bus.emit(RunEvent.run_started(str(turn_id), session_id))
@@ -405,9 +415,7 @@ async def test_cross_process_cancel_restores_partial_from_snapshot(
     await _emit_tool(bus, session_id, 3, "b", complete=False)  # tool_use 只输出了一半
     await bus.close()
 
-    async with shared.session() as db:
-        termination = await execution.cancel_turn(db, session_id, turn_id)
-        await db.commit()
+    termination = await execution.cancel_turn(_requests(shared), session_id, turn_id)
 
     assert (termination.status, termination.session_status) == ("interrupted", "idle")
     assert await _rows(shared, session_id) == [
@@ -465,9 +473,7 @@ async def test_local_stop_timeout_falls_back_to_snapshot_and_fences_task(
     await blocked.wait()
     await asyncio.sleep(0.1)
     task = execution.local_execution_task(turn_id)
-    async with _api_session(shared) as db:
-        termination = await execution.cancel_turn(db, session_id, turn_id)
-        await db.commit()
+    termination = await execution.cancel_turn(_requests(shared), session_id, turn_id)
 
     assert (termination.status, termination.session_status) == ("interrupted", "idle")
     assert task.done()

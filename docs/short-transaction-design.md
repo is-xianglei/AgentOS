@@ -400,6 +400,13 @@ class UnitOfWork(Protocol):
 | 启动 | 内置工具目录与官方预置同步各是一个写脚本，经组装根的独立网关提交 |
 | 未迁（10B） | 发言准入（`AgentRuntime.start` / `WorkflowRuntime.start` 的 admit_message、UserPromptSubmit 前的读、回合配置解析、`admit_and_hint`）与轮次取消（`runtime/execution.cancel_turn`）仍借请求会话，`get_agent_service` 仍依赖 `get_db` |
 
+**第 10 步后半（10B）**：
+
+| 项 | 实现 |
+| --- | --- |
+| 执行包装层的租约 | `TurnLeases`、`ActivationLeases` 收组装根交来的不属于任何执行的网关（`Harness.turn_leases()` / `activation_leases()`，运行时与团队运行时经构造参数注入、`launch_*_execution` 必填 `leases`），心跳、offset 预留、只读校验、持有者收尾与清租约各是 `runtime/scripts/execution.py` 的一个事务脚本；租约归属由脚本按 owner 条件写校验、不经运行围栏（收尾只看持有者、不看到期，与之前一致）。删除 `lease_store(db)`、`run_in_session` 与模块级 `TURN_LEASES` / `ACTIVATION_LEASES` |
+| 轮次取消 | `cancel_turn(requests, session_id, turn_id)`：读脚本 `read_turn_execution` 看执行状态 → 本进程持有时让任务自己收尾、请求不持有事务地等（以前要显式提交请求会话的只读事务）→ 跨进程或等待超时时，事务之外先从事件流快照取半截回答 → 写脚本 `cancel_turn_execution`（锁轮次行、按落库水位过滤补写、清租约、终态、后继回合）经请求网关提交，唤醒提示提交后交给调度器 → 补写 run_end。`get_agent_service` 改收 `get_request_uow` 给的请求网关 |
+
 ## 6. 运行、写者槽与执行阶段
 
 ### 6.1 运行表与写者槽
