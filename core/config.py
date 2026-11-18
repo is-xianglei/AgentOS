@@ -154,7 +154,6 @@ class Settings(BaseSettings):
 
     # --- 调试 / 多实例 ---------------------------------------------------------
     instance_id: str | None = None
-    create_tables: bool = False  # 启动时自动建表(仅开发用)
 
     # --- skill 脚本执行 -----------------------
     skill_exec_enabled: bool = True

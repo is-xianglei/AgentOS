@@ -280,7 +280,7 @@ Agent 条目的快照：
 
 - 调用者必须是当前工作区的 owner 或 admin，条目必须处于 `listed` 状态。
 - 当前工作区已有这个条目的安装记录、且安装出来的对象还在时，返回 409「已安装，请使用升级」。
-- 整个安装复用请求事务（get_db），任何一步失败都整体回滚。Service 和 Repository 都不能自行 commit。
+- 整个安装是一个写脚本（`market.service.install_listing`，经请求的工作单元网关提交），任何一步失败都整体回滚。Service 和 Repository 都不能自行 commit。
 
 **Skill 条目**
 - 本工作区已有同名、未删除的 Skill：返回 409，拒绝安装。

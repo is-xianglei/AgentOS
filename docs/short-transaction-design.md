@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4～9 步已实现；第 10 步前半（10A，HTTP 路径）已实现，其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
+| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4～10 步已实现（第 10 步分 10A HTTP 路径、10B 运行时与唯一入口两半），第 11、12 步未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
 | 起因 | docs/team-wake-lead-deadlock.md 的死锁：78022b9 治标（唤醒不等锁、后台唤醒、会话行 NO KEY UPDATE），本文治本 |
 | 范围 | 全仓数据库访问方式；lead 回合、队友激活、一次性子代理、Workflow 的持久化执行；工具效果账本；输入队列与调度；审批挂起与恢复；压缩、记忆、MCP OAuth；HTTP 请求路径；数据库兜底 |
 | 参照 | HugAgentOS c0e4bc5f（§15）；调研报告 /tmp/agentos_hug/run-transactions.md、collab-locks.md |
@@ -195,7 +195,10 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 
 上线时按现状计数建白名单（`tests/fixtures/transaction_rule_allowlist.py`），计数只许减少，第 10 步清零（§18）。
 第 2 步的 `run_sync` 过渡写法由同一文件的过渡计数器登记：网关以外 `.run_sync(` 调用点的「模块 → 个数」，登记与实际必须相等，
-增减都要同步修改，第 10 步清零。
+增减都要同步修改，第 10 步清零。**第 10 步已清零**：白名单文件删除，检查器改为「没有白名单、违规恒为零」
+（`test_transaction_rules_have_no_violations`），过渡计数器改为「网关以外没有 `.run_sync(`」（`test_run_sync_only_in_gateway`）；
+R6 的例外是规则定义本身（`_R6_OWNERS`：database/uow.py；database/engine.py 用 sqlalchemy.ext.asyncio 建引擎；组装根导入
+database.engine 只为把 AsyncSessionLocal 交给网关），不是白名单。
 
 - 事务型工具模块按「定义了继承 `TransactionalTool` 的类」识别，不靠登记。
 - R8 的脚本按调用点识别：`.write(fence, script, …)` 的第二个实参、`.read(script, …)` 的第一个实参能静态解析到的模块级函数
@@ -398,9 +401,9 @@ class UnitOfWork(Protocol):
 | 条件写回 | 模型服务保存与手动测试：锁行后比较读到的可编辑字段（保存）或连接参数（手动测试），不符 409；MCP 重新探测 `record_probe` 按探测所用的 `config_rev`（新增 base_rev），更新沿用 `apply_update` 的核对；Skill 的 JSON 更新按读到的内容哈希（锁内核对）。zip 覆盖、市场安装与审核按原文取解析结果（`SkillMdParses`，拆分前已有）|
 | SSE | 鉴权读脚本读完事务即结束，请求不持有会话；跟随期间的探测（轮次与激活的执行状态、发言由哪个回合负责）是 `runtime/scripts/follow.py` 的读脚本，跟随函数收请求给的读入口 |
 | 启动 | 内置工具目录与官方预置同步各是一个写脚本，经组装根的独立网关提交 |
-| 未迁（10B） | 发言准入（`AgentRuntime.start` / `WorkflowRuntime.start` 的 admit_message、UserPromptSubmit 前的读、回合配置解析、`admit_and_hint`）与轮次取消（`runtime/execution.cancel_turn`）仍借请求会话，`get_agent_service` 仍依赖 `get_db` |
+| 未迁（10B） | 发言准入（`AgentRuntime.start` / `WorkflowRuntime.start` 的 admit_message、UserPromptSubmit 前的读、回合配置解析、`admit_and_hint`）与轮次取消（`runtime/execution.cancel_turn`）仍借请求会话，`get_agent_service` 仍依赖 `get_db`（均已在 10B 迁移，见下表） |
 
-**第 10 步后半（10B）**：
+**第 10 步后半（10B）已实现**：
 
 | 项 | 实现 |
 | --- | --- |
@@ -409,7 +412,9 @@ class UnitOfWork(Protocol):
 | 发言准入 | 每一步一个工作单元，经请求网关（`runtime/scripts/admission.py`）：新会话写脚本 `open_session` → 读脚本 `preview_message`（`SessionService.preview_message`：按准入规则校验目标与模型选项，交回本次生效的模型选项与会话视图，不写库）→ 事务之外按会话视图解析回合配置与模型（`read_turn_config` 与模型解析器各一次读）、执行 UserPromptSubmit → 写脚本 `admit_message`（复检、入队、写模型选项，唤醒提示随 Outcome 交回、网关提交后交给调度器）。`message_mode` 由 `preview_message` 取代；模型选项的校验与求值拆成不写库的 `model_option_values`，`apply_model_options` 用它写入。准入的提交与提示由网关负责，`admit_and_hint`（显式 commit 请求会话再交提示）删除，句柄由 `admitted_handle` 构造 |
 | 回合配置 | `configure_turn(read, session, ...)` 收读脚本入口：Agent 绑定、可委派目录与 Team 名单是一个读脚本 `runtime/scripts/config.py` 的 `read_turn_config`（一个快照），执行内经本执行的网关、请求路径经请求网关；`load_delegate_catalog` / `load_team_roster` 删除，目录渲染留作纯函数 `render_delegate_catalog` |
 | 运行时不持有会话 | `AgentRuntime`、`WorkflowRuntime` 不再收 `db`、`sessions`、`session_factory`、`rebuild`，收请求网关 `requests`；调度器认领的运行由 `TeamRuntime` 按会话所有者现建运行时、就地绑定执行（不再「独立会话里重建」）。`TeamRuntime` 收不属于任何执行的网关，`_prepare` 读会话所有者是读脚本 `read_session_owner`，`teammate_launch` 的会话、最新回合与成员 Agent 配置是一个读脚本 `read_teammate_source`。`Harness.sessions` 字段删除，`session_factory` 只交给网关 |
-| 端口退役 | `harness/app/session_port.py`（SessionStore、MessageWriter、TurnStateStore、TurnLeaseStore、StoredSession、StoredMessage、AdmittedMessage、PartialLoader）与转发器 `session/actions.py`（DatabaseSessionStore）删除；仍有用的值类型 TurnExecutionState、TurnTermination、MessageDraft、drafts_after 并入 `session/service.py`。`api/deps.py` 的 `get_db`、`DatabaseSession` 与 `database/engine.py` 的 `get_db` 删除 |
+| 端口退役 | `harness/app/session_port.py`（SessionStore、MessageWriter、TurnStateStore、TurnLeaseStore、StoredSession、StoredMessage、AdmittedMessage、PartialLoader）与转发器 `session/actions.py`（DatabaseSessionStore）删除；仍有用的值类型 TurnExecutionState、TurnTermination、MessageDraft、drafts_after 并入 `session/service.py`。`api/deps.py` 的 `get_db`、`DatabaseSession` 与 `database/engine.py` 的 `get_db` 删除。§3.1 列出的第 2 步过渡转发器到 10B 全部不在：InteractionRecords、PlanRecords、ToolCallRecords、PermissionRules、LeadInbox / TeamMailbox 实现已在第 5～8 步删除，McpServerRequestRegistry 在 10A 换成经网关的 McpServerGatewayRegistry，DatabaseSessionStore 在本步删除；仍在的 McpServerCatalog、McpOAuthCatalog、PermissionReads、TaskSnapshots 等动作层类都经网关执行脚本，不再转发会话 |
+| Memory Worker | 每一段一个事务脚本（`memory/jobs/service.py` 末尾），经不属于任何执行的网关提交；端点解析在事务之外（§3.1 批次 D 的说明） |
+| 建表开关 | `AGENTOS_CREATE_TABLES` 与 main.py lifespan 里的 `Base.metadata.create_all` 删除（`.env`、`.env.example`、`Settings.create_tables`、README 三处同步）。理由：表结构的唯一来源是 Alembic 迁移，`tests/test_migration_drift_pg.py` 在只由迁移建出的测试库上比对 ORM 防漂移；create_all 只建缺表、不改已有表，开着它会在开发库上悄悄建出迁移历史里没有的结构（迁移 0030 的注释记录过这类事故：一张只由 create_all 建出的表让迁移不得不用 IF EXISTS），关着它又没有用途——等于给「迁移漏写」留了一条静默兜底，违反「无静默兜底」。它也不能改走网关：建表是 DDL、不是事务脚本，没有正当的运行时用途。两份 PG 测试在临时 schema 里用 create_all 建隔离表属于测试搭法，不受影响 |
 
 ## 6. 运行、写者槽与执行阶段
 
@@ -1166,28 +1171,65 @@ Workflow 回合逐步落库与续跑：
 
 导入禁令照旧成立：runtime 不导入 repository 与 memory 包（`runtime/scripts` 只调 Service，记忆经端口），网关不导入 feature 包（围栏函数在组装根注册）。
 
-### 16.2 CLAUDE.md 需要改写的约定（只列，不在本次修改）
+### 16.2 CLAUDE.md 需要改写的约定（改写稿，只写在这里，不改 CLAUDE.md 本身）
 
-| 位置 | 现在 | 改为 |
+按第 1～10 步的实际结果整理，逐条「原文 → 新文」。未列出的条目不变；由用户确认后另行提交（§18 第 12 步）。
+
+**开头技术栈**
+
+- 原文：主要技术栈为 FastAPI、Pydantic v2、SQLAlchemy 2 Async、PostgreSQL、Alembic……
+- 新文：主要技术栈为 FastAPI、Pydantic v2、SQLAlchemy 2（数据层同步 Session，经 AsyncSession.run_sync 由工作单元网关执行）、PostgreSQL、Alembic……
+
+**架构与职责**
+
+| 条 | 原文 | 新文 |
 | --- | --- | --- |
-| 架构与职责第 1 条 | feature 包内含 models、schemas、repository、service、api | 增加 `actions.py`（动作层）；说明数据层 / 动作层 / 网关三分（§3.1），`runtime/scripts/` 属数据层 |
-| 第 2 条 | 业务校验与跨模块编排放 Service | 不含外部 I/O 的编排写成脚本（Service）；夹着外部 I/O 的编排放 actions，经网关调用脚本 |
-| 第 3 条 | Repository 持有 AsyncSession | 持有同步 Session，只 add / flush |
-| 第 4 条 | get_db 统一管理请求事务 | 请求经 `get_uow`；一个接口操作 = 一个写脚本，或「读脚本 → 外部 I/O → 条件写脚本」 |
-| 第 5 条 | 流式 Agent、后台运行时可分步 commit | 删除例外：提交只发生在 `database/uow.py` |
-| 第 6 条 | 所有数据库、LLM、事件流和工具 I/O 使用 async/await | 数据库访问是同步脚本、经网关 await；LLM、事件流、工具 I/O 仍为 async；数据层不得出现 async（R7） |
-| 第 12 条 | 事件推送属数据所属域的 Service，调用方透传 bus | 所属域构造事件值经返回值交回，提交后由网关发出；数据层没有 bus |
-| 第 14 条 | 返回别域 ORM 实体仅限内部编排 | 保留；补「交给网关的脚本返回值不得含 ORM 实体（R8，静态检查加网关运行时检查）」 |
-| Agent 核心约定第 2 条 | 端口依赖由组装根注入，按会话构造的工厂 | 端口工厂不再收 AsyncSession；数据库只经 UnitOfWork 端口 |
-| 第 3 条 | 端口清单含 SessionStore 族、LeadInbox、TeamMailbox | 加 UnitOfWork（`harness/app/uow_port.py`）；删上述三项；MemoryProvider 新签名 |
-| 第 4 条 | 接外部记忆替换 memory 字段 | 补「on_turn_completed 是同步的事务内登记，可靠投递用 outbox」 |
-| 第 7 条 | 运行时只经 SessionStore；只有 `runtime/execution.py` 可构造 SessionService | 运行时只经 UnitOfWork 执行 `runtime/scripts` 的脚本；SessionService 构造白名单改为 `runtime/scripts` |
-| 第 8 条 | Agent 工具经 ToolContext.subagents 启动子代理 | 补：同时传 ctx.fence |
-| 第 9 条 | 导入禁令清单 | 加 R1～R8 |
-| 第 13 条 | 已登记依赖 memory/jobs/*、memory/recall/service.py | 模块名改为拆分后的 actions 模块 |
-| 第 14 条 | 持事务的执行流不得 await 另一个事务；唤醒取锁用 SKIP LOCKED | 改写为结构描述：事务体是同步脚本、经网关执行，唤醒只是提示；不再需要「唤醒类路径 SKIP LOCKED」 |
-| 命名与类型第 2、3、6 条 | 语义后缀；类型注解；值对象 | 写脚本返回 `Outcome[T]`；数据层注解同步 `Session`；脚本返回 frozen 值对象 |
-| 数据与工具第 4 条 | 内置工具实现 async run，经 ToolContext 取上下文 | 事务型工具实现同步 `apply(db, args, ctx)`；I/O 型实现 async run、没有 ctx.db；policy 声明 replay |
+| 1 | 保持 API -> Service -> Repository -> ORM Model 的分层依赖关系……业务域按 feature 包组织，每个域一个顶层包，内含 models.py、schemas.py、repository.py、service.py、api.py……runtime/ 是 Agent 运行时的编排层（循环策略、子代理、Workflow、后台执行与租约），只认端口。 | 保持 API / actions -> Service -> Repository -> ORM Model 的分层依赖关系，Schema 与 ORM 分离。业务域按 feature 包组织，内含 models.py、schemas.py、repository.py、service.py、api.py，有非数据库 I/O 时另有 actions.py。代码分三层（docs/short-transaction-design.md §3.1）：**数据层**是同步的事务脚本（各域除 api.py、actions.py 外的模块、runtime/scripts/、事务型工具模块），只做 SQL 与业务规则；**动作层**是 async 的（api.py、actions.py、runtime/ 除 scripts、harness/app、harness/adapters、hooks/），调模型、MCP、Hook、文件、进程、Redis，数据库只经网关；**网关** database/uow.py 是唯一持有 AsyncSession 并提交的地方。runtime/ 是 Agent 运行时的编排层（循环策略、子代理、Workflow、后台执行与租约），不持有数据库会话，只认端口与网关。（harness 分层、组装根与导入检查的文字不变） |
+| 2 | API 层保持轻薄……业务校验与跨模块编排放在 Service，SQL 查询和持久化放在 Repository。 | API 层保持轻薄：负责路由、Depends 注入、认证/权限入口、Schema 转换和响应包装。一个接口操作 = 一个写脚本，或「读脚本 → 事务外 I/O → 条件写脚本」；不含外部 I/O 的业务校验与跨模块编排写成脚本（Service 方法 + 本域 service.py 末尾的模块级脚本函数），夹着外部 I/O 的编排放 actions.py，经网关依次执行脚本；SQL 查询和持久化放在 Repository。 |
+| 3 | Repository 持有 AsyncSession，写操作通常使用 add/flush/refresh，不得自行 commit。 | Repository 与 Service 持有同步 `sqlalchemy.orm.Session`，写操作使用 add/flush/refresh，不得 commit / rollback / close（R4）；SAVEPOINT 用 `with db.begin_nested()`。 |
+| 4 | 普通 HTTP 请求由 get_db 统一管理事务：成功 commit，异常 rollback。 | HTTP 请求不持有数据库会话：`api/deps.py` 的 `get_uow` 给出不属于任何执行的网关（DetachedUnitOfWork），要唤醒运行的写（发言准入、人工交互的决定与取消、轮次取消）用 `get_request_uow`（RequestUnitOfWork）；每个工作单元一个短事务，由网关提交或回滚。 |
+| 5 | 只有流式 Agent 或后台运行时为了增量持久化才能分步 commit，并应注释生命周期原因。 | 删除。提交只发生在 database/uow.py：后台执行的每个时点（轮次边界、assistant 消息、工具意图与结果、终态）各是一个带运行围栏的写脚本（§6.2），没有「分步 commit」的例外。 |
+| 6 | 所有数据库、LLM、事件流和工具 I/O 使用 async/await；异步流标注 AsyncIterator。 | 数据库访问是同步脚本、由动作层 `await uow.read / write` 执行；LLM、事件流、工具与其他外部 I/O 用 async/await，异步流标注 AsyncIterator。数据层不得出现 async def / await（R7），也不得做任何非数据库 I/O（R1～R4）。 |
+| 7 | ……database/engine.py 已副作用导入 registry，保证「能拿到 session 就一定已注册全部映射」。 | ……database/engine.py 已副作用导入 registry，保证「能拿到会话（只有网关拿得到）就一定已注册全部映射」。表结构只由 Alembic 迁移建立，启动不建表。 |
+| 12 | 跨域调用产生的状态变更，其事件推送责任属数据所属域的 Service，调用方按需透传 bus，不自行 emit 别域的事件。 | 跨域调用产生的状态变更，其事件值由数据所属域的 Service 构造、经返回值交回，脚本汇总进 `Outcome.events`，网关在提交之后按序发出；数据层没有 bus（R3 禁止导入 core.event_bus），调用方不自行构造别域的事件。 |
+| 14 | 确实需要跨域读模型对象时优先返回本域 Schema；返回别域 ORM 实体仅限内部编排，不要直接透出到 API 响应。 | 保留原文，补：同一事务内 Service 之间传 ORM 是允许的内部编排；交给网关的脚本返回值（读脚本的值、写脚本的 `Outcome.value` 与事件）不得含 ORM 实体，交回值对象或响应 Schema（R8，静态检查加网关提交前的运行时检查）。 |
+
+**Agent 核心（harness）约定**
+
+| 条 | 原文 | 新文 |
+| --- | --- | --- |
+| 2 | runtime/ 与 harness/app 的端口类依赖（reviewer、memory、sessions、models、tools 等）由组装根注入……测试经 tests/fixtures/harness_factory.py 走组装根的同一套工厂。 | runtime/ 与 harness/app 的端口类依赖（reviewer、memory、models、tools、工作单元网关、租约存储等）由组装根注入，构造参数必填，不得写「参数为 None 就现建默认实现」的回落；端口工厂不收 AsyncSession，数据库只经 UnitOfWork 系端口。运行时工厂（agent_runtime / workflow_runtime / agent_service）收请求网关。可选的 llm 只是测试替身的覆盖项（其余原文不变）。测试经 harness_factory 走组装根的同一套工厂，运行时工厂的第一个参数是请求网关（替身或真实网关）。 |
+| 3 | 已有端口：ModelClient、ModelResolver、ToolProvider、ScopedToolProvider、ToolCallReviewer、SubAgentLauncher、TeamMailbox、LeadInbox 在 harness/app/ports.py；MemoryProvider 在 harness/app/memory_port.py；SessionStore 及 TurnContextStore、TurnStateStore、TurnLeaseStore 等窄端口在 harness/app/session_port.py；McpServerConnector…… | 已有端口：ModelClient、ModelResolver（不绑定会话，经读脚本取工作区模型配置）、ToolProvider、ScopedToolProvider、ToolCallReviewer、SubAgentLauncher 在 harness/app/ports.py；MemoryProvider 在 harness/app/memory_port.py（`recall(turn, fence)`、`inherited(turn)` 自管工作单元，`on_turn_completed(db, turn)` 同步、在回合终态脚本的事务里执行，`after_commit(ticket)`）；UnitOfWork、DetachedUnitOfWork、RequestUnitOfWork 与值类型 Outcome、RunFence、RunLease、SchedulerHints 在 harness/app/uow_port.py；McpServerConnector、McpServerRegistry（及窄接口 McpServerSource）、McpOAuthStore 在 harness/app/mcp_port.py。SessionStore 族、TeamMailbox、LeadInbox 已退役。端口只为多实现的外部能力和需要替身的 I/O 设立，其余 feature 域照旧 Service 调 Service。 |
+| 4 | ……接外部记忆时实现 MemoryProvider，在 harness/bootstrap.py 里替换 Harness 的 memory 字段…… | ……接外部记忆时实现 MemoryProvider，在 harness/bootstrap.py 里替换 Harness 的 memory 字段（工厂收本执行的网关、不属于任何执行的网关与模型解析器）；`on_turn_completed` 是同步的事务内登记，要可靠投递就在这里写 outbox 行、`after_commit` 再投递…… |
+| 6 | 上下文压缩编排在 harness/app/compaction.py，压缩快照经会话端口 CompactSnapshotWriter 写入（数据与工具第 6 条同） | 上下文压缩编排在 harness/app/compaction.py，压缩快照由执行体按基线条件写回（写脚本 `save_turn_snapshot`，§12） |
+| 7 | 运行时对会话的读写只经 SessionStore 端口；runtime/ 里只有 runtime/execution.py 可以构造 SessionService（lease_store(db)）。别域数据经该域 Service 的公开方法读写。 | 运行时不持有数据库会话：请求路径经请求网关、后台执行经属于本执行的网关（写带运行围栏）、执行包装层的租约与调度器认领经不属于任何执行的网关，读写都是 runtime/scripts/ 的事务脚本；runtime/ 的动作层任何位置都不构造 SessionService（runtime/scripts 属数据层，按 Service 调 Service 组合各域）。别域数据经该域 Service 的公开方法读写。 |
+| 8 | HTTP 路由经 api/deps.py 的 get_agent_service 拿 AgentService，不得自己构造运行时；Agent 工具经 ToolContext.subagents（SubAgentLauncher）启动子代理，不得导入 runtime。 | HTTP 路由经 api/deps.py 的 get_agent_service（只依赖 get_request_uow 与鉴权）拿 AgentService，不得自己构造运行时；Agent 工具经 ToolContext.subagents（SubAgentLauncher）启动子代理，同时交出 ctx.bus、ctx.fence（根运行的检查点围栏）与 ctx.call（父调用的账本键），子运行的每次写沿用根运行的围栏；不得导入 runtime。 |
+| 9 | 分层与导入禁令由 tests/test_import_isolation.py 静态检查……最常踩的几条…… | 原文保留，补：数据层还受 R1～R8 约束，没有白名单——R1 第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic，R2 不得导入事件循环、线程、进程、网络、文件、动态导入的标准库，R3 不得导入引擎、网关、runtime、适配层、Hook、事件总线与任何 actions 模块，R4 不得做文件 I/O、阻塞等待、另开会话、取连接或提交，R5 不得吞取消，R7 没有 async；R6（全仓）只有 database/uow.py 可以导入 sqlalchemy.ext.asyncio 与 database.engine（database/engine.py 与组装根交引擎给网关除外），R8（全仓）交给网关的写脚本返回 Outcome、任何脚本的返回注解不含 ORM 实体；网关以外不得出现 `.run_sync(`。 |
+| 13 | 已登记的已知依赖：memory/jobs/*、memory/recall/service.py、model_service/service.py 直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）。memory job 由随 lifespan 启动的 Memory Worker 运行，改成注入要动 Worker 的装配与生命周期…… | 已登记的已知依赖：memory/jobs/actions.py、memory/recall/actions.py、model_service/actions.py 直接使用模型适配器（create_model_client、resolve_scenario_model、build_resolved_model）；数据层不导入适配器，.env 场景模型名由动作层传入。Memory Job 与记忆选择器的端点解析用组装根注入的 ModelResolver（start_memory_worker 收网关与解析器），不再直接构造 DatabaseModelResolver。不要以此为先例在别处直接引用适配器。 |
+| 14 | 持有数据库事务的执行流（主 Agent 回合、队友工作周期、工具调用）不得 await 另一个事务或它的锁：跨事务的副作用提交后执行或交给后台任务，唤醒类路径取锁用 SKIP LOCKED；只改普通列时对父表行用 FOR NO KEY UPDATE…… | 事务体是同步脚本、经网关执行，脚本里写不出 await（结构保证，不靠约定）：一个工作单元只执行一个脚本，需要原子组合就写组合脚本，夹着外部 I/O 就拆成「读脚本 → 事务外调用 → 条件写脚本」；事件与唤醒提示只随 Outcome 在提交后发出，唤醒只是提示（调度器认领），不需要「唤醒类路径 SKIP LOCKED」。加锁顺序轮次行（或激活行）在会话行之前；只改普通列时对父表行用 FOR NO KEY UPDATE（`with_for_update(key_share=True)`），不要用 FOR UPDATE 挡住外键检查。 |
+
+**命名与类型**
+
+| 条 | 原文 | 新文 |
+| --- | --- | --- |
+| 2 | 沿用语义后缀：*Record、*Repository、*Service、*Request、*Response、*Tool、*Input。 | 原文保留，补：写脚本返回 `Outcome[T]`，读脚本直接返回值；脚本是模块级函数、首参是同步 Session。 |
+| 3 | 公共方法、数据字段和返回值补齐类型注解…… | 原文保留，补：数据层注解同步 `sqlalchemy.orm.Session`，不出现 AsyncSession。 |
+| 6 | 内部协议和值对象优先使用类型化 dataclass…… | 原文保留，补：脚本交给网关的返回值是 frozen 值对象或响应 Schema（R8）。 |
+
+**数据与工具**
+
+| 条 | 原文 | 新文 |
+| --- | --- | --- |
+| 4 | 内置工具继承 PydanticTool……声明自身的 policy（ToolPolicy），通过 ToolContext 获取上下文，实现 async run…… | 内置工具分两类（§7.3）：I/O 型继承 PydanticTool、实现 async run，在事务之外执行，读库经 `ctx.read`（读脚本），没有 ctx.db；事务型继承 TransactionalTool、实现同步 `apply(db, args, ctx) -> Outcome[ToolOutput]`，业务写入与账本、结果行同一次提交，所在模块属数据层（R1～R8），重放策略恒为 safe。policy 声明 replay（safe / reconcile / never，默认 never；reconcile 须实现 Reconcilable）。导出与 BuiltinToolProvider 登记不变。 |
+| 6 | ……上下文压缩编排在 harness/app/compaction.py，压缩快照经会话端口 CompactSnapshotWriter 写入。 | ……上下文压缩编排在 harness/app/compaction.py，压缩快照由执行体按基线条件写回（写脚本 `save_turn_snapshot`）。 |
+
+**配置与本地环境**
+
+| 条 | 原文 | 新文 |
+| --- | --- | --- |
+| 新增 | — | 表结构只由 Alembic 迁移建立（`uv run alembic upgrade head`），新增或修改 ORM 必须带迁移；没有启动建表开关（`AGENTOS_CREATE_TABLES` 已在 §18 第 10 步删除）。 |
+
+共 25 条（开头技术栈 1、架构与职责 9、Agent 核心（harness）约定 9、命名与类型 3、数据与工具 2、配置与本地环境 1）。
 
 ### 16.3 其他要同步的文档与注释
 
@@ -1243,9 +1285,9 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 7 输入队列、后继回合与回合调度 | session_inputs 与入队握手（§8.3）；终态脚本建后继回合；准入只建 queued 回合；调度器认领回合并按阶段回收（§6.3）；关停改交还租约；P1 定下的发言语义；删 wake_lead、`_pending_wakes`、sweep、run_reaper_loop、`AGENTOS_RUN_REAPER_INTERVAL_SECONDS` | 依赖第 6 步的阶段与账本；唤醒链路整体替换，一次切换 | 两条连接加栅栏分别构造「入队先 / 终态先」两种交错：输入都被认领、没有滞留；空闲会话两个并发入队只建一个回合；每个阶段各杀一次执行，回收动作符合 §6.3；attempt 到上限转 failed；21 条输入分两批；关停后另一进程 2 秒内续跑；agent_service 黄金按 P1 处理。**已完成**：0bed0b9..5cd7d81（前置 ee1af2d 测试专用库；0bed0b9 关停交还 lead 回合租约；42e1dfc 本体；5cd7d81 `tests/test_input_queue_pg.py`）。实现见 §8.2～§8.5、§9 的「第 7 步已实现」。与初稿的出入：后继回合先按确定性 ID 查、再在 SAVEPOINT 里插入（撞写者槽不建），不用 `ON CONFLICT DO NOTHING`；用户发言一律写 session_inputs（新回合的起始发言也是立即消费的一条输入）；加锁顺序定为「轮次行 → 会话行」，人工交互路径的会话行互斥（第 8 步前）先锁活跃轮次；遗留的无租约 running 回合与恢复中途失联的交互回合改由调度器认领时就地收尾（不再只在启动时回收）；租约过期的 Workflow 回合按中断收尾、第 9 步前不续跑；跟随方对 queued 与中断待续跑的回合继续等、不合成 run_end；queued 回合可以取消；UserPromptSubmit 仍只对回合起始消息执行（已在第 8 步前置提交修正，§8.1） |
 | 8 审批挂起与恢复 | §11：挂起脚本、决定脚本 CAS、恢复由调度器认领后锁外执行 | 依赖第 7 步的回合调度 | 执行已批准工具期间取消接口 2 秒内返回（F1）；工具执行中杀掉执行，never 工具不再执行、运行 needs_attention；同一决定并发提交两次只生效一次；重复插入意图撞唯一键。**已完成**：ecb1987..6dc71ff（前置 ecb1987 UserPromptSubmit 每条输入恰好执行一次、附加上下文随输入落库（迁移 0038，§8.1）；前置 fe9697c 发言接口的流按 input_id 跟随到认领它的回合（`run_switched`，§8.5）；3fb71cb 本体；6dc71ff `tests/test_interaction_resume_pg.py`，另含决定接口 I/O 期间无 idle in transaction、认领后执行前崩溃只执行一次、挂起与收尾之间的决定）。实现见 §11.1～§11.3、§9 的「第 8 步已实现」。与初稿的出入：「总是允许」规则不在决定脚本里写，改由执行体核对路由快照之后、执行之前写（路由已变不写，与第 8 步前一致）；决定脚本不发事件（请求路径没有事件流的写入权），拒绝、回答等结果由接着执行的执行体补发 tool_result，提问被取消由请求路径补写 run_end；已批准调用的审批后入参记进续跑状态（暂停点 continuation），账本仍是 awaiting_interaction，执行时 CAS 才写入参；认领已决定的回合时阶段直接推进到 tools；终态脚本在同一事务里收尾还没完结的暂停点（初稿未写，已决定但被停止、失败的回合会留下挡住之后挂起的暂停点）；交互取消给本批其余悬空调用补「已取消」配对（初稿与第 8 步前都只配对目标，违反 I8）；执行包装层的唤醒提示改在清租约之后交出（挂起与收尾之间的决定要在租约清除后才认领得到）；决定接口的流用 next_run 跟随，不按探测状态判断 run_end 是否已被取代。**第 9 步前置修正**（按正确性修第 8 步留下的问题，各自独立提交）：78167c5 提问被取消时恢复补发会话快照与 turn_end（第 8 步只写 run_end，删了第 8 步前在同一处补发的两条事件，违反 P3「只增不改」；决定脚本交回两个事件值，清租约的同一语句把它们的 offset 紧排在 run_end 之前，请求路径提交后按序补写，§11.2）；dd3d48c 新会话先由写脚本 `open_session` 建会话（Team 会话同一事务预建名单）再执行 UserPromptSubmit，`HookContext.session_id` 回到 int（第 8 步前置提交为新会话放宽成 None，把判空推给每个 hook 作者，§8.1）；0a943bb 迁移 0039 把迁移历史建不出的 6 处列注释对齐 ORM，新增 `tests/test_migration_drift_pg.py` 在只由迁移建出的测试库上做模型比较防漂移；06cfab3 删除第 6 步起只剩测试替身调用的 `ToolRepository.start / fail / mark_awaiting_interaction` |
 | 9 子代理与 Workflow | 闸门前移、建记录即提交、子运行沿用根围栏、Agent 工具传 fence、Workflow 成员各走自己的写、路由与汇总脚本外调用 | 依赖第 6 步的工具账本与围栏 | 闸门占满时排队的子代理不占连接（F4）；顺序成员结束后回合没有未提交写入（F5）；根运行失租后子运行下一次写抛 LeaseLostError；子代理被取消后运行记录 interrupted；react_loop 的子代理、委派情况重新生成。**已完成**：0f4352c..b6261b8（前置修正 78167c5、dd3d48c、0a943bb、06cfab3 见第 8 步一行；0f4352c 本体，迁移 0040；b6261b8 `tests/test_subagent_workflow_pg.py`，另含 Agent 对账三种结论、Workflow 在成员之间与成员执行中各杀一次、路由按已落库的决策续跑）。实现见 §13.1「第 9 步已实现」与 §7.2 Agent 行；黄金见 §17。与初稿的出入：`SubAgentLauncher.run` 另加 `bus: RunBus` 与 `parent: ToolCallKey`、去掉 `parent_turn_id`（父回合即根运行），`ToolContext` 另加 `call`（账本键），对账与建记录都要它；子运行的写失租时网关随即停止父执行，调用方多半收到的是取消而不是 LeaseLostError（§5.4 取消延后），工具自身抛失租时不记迟到结果（Agent 的效果是否完整未知，记成失败会让接手者不再对账）；subagent_runs 只记状态与结束水位、不记阶段（§6.2）；「同一父调用至多一条 running」由部分唯一索引保证，重新执行先打断上一次并把它执行中的意图改 unknown；Workflow 编排状态单独成表 `workflow_turns`（冻结的计划与成员名称、路由决策、汇总输入），成员结果不重复存、取自子运行记录；已失败的成员按「带失败结果的已完成」处理（顺序中止、并行不参与汇总），只有进行中的成员按 Agent 的对账规则；Workflow 回合的落库水位取各步骤水位的最大值，并行成员没完成的半截流式内容不丢弃（当时当作可接受的展示边界，第 10 步前置修正为 `run_resumed` 按成员子运行带各自的水位，§13.1）；模型解析不借用调用方事务（组装根 `model_resolver()`），子代理运行器因此不再持有任何会话 |
-| 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法（过渡计数器登记清空，含 main 建表开关 create_all 的既有 1 处）；R6 白名单清零（R7 已在第 2 步清零）；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单、过渡计数为空通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外）。**10A（HTTP 路径）已完成**：679cc27..703f91f（679cc27 网关依赖、鉴权读脚本与 auth / user / workspace；e5ebf90 session、interaction、plan、task、team 与 SSE 跟随，决定与取消改经请求网关；2abce44 group、department、agent、workflow、team_definition、tools、permission；95c0e2e memory；b617d0f model_service；fac2b6f mcp_server；99a0479 skill、market 与启动同步；703f91f `tests/test_http_uow_pg.py`）。实现见 §5.6「第 10 步前半（10A）已实现」与 §5.1。R6 39 → 15、run_sync 过渡 213 → 33；agent_service 黄金只换替身（网关替身、SSE 跟随替身多收读入口），51 种情况 EXPECTED 逐字不变，其余黄金只改驱动。与初稿的出入：HTTP 网关是不属于任何执行的 `DetachedUnitOfWork`，要唤醒运行的写另设 `RequestUnitOfWork`（不带围栏、唤醒提示交给调度器、交回事件即报错），取代第 8 步丢弃事件的 `unit_of_work(NullStreamBus)`（§5.1）；模型服务的条件写回比较读到的字段值而不另加版本列（比较的正是保存所依据的内容，不需要迁移）；MCP 的 `load_for_write` 改为不加锁的读，`record_probe` 新增 base_rev 条件；Skill 的 JSON 更新按内容哈希条件写回（拆分前同一事务里也有丢失更新的窗口）；Memory 导出改读脚本，网关读的 REPEATABLE READ 快照取代原来的加锁与读后复查，`memory/actions.py` 删除；SSE 跟随的探测改读脚本，跟随函数收请求给的读入口；启动时的两次同步改经独立网关（初稿只把 create_all 记为遗留）。留给 10B：`get_db` 与 `get_agent_service`（发言准入、轮次取消），`runtime.agent`、`runtime.workflow`、`runtime.execution`、`runtime.team`、`runtime.turn_config`、`runtime.subagent`、`session.actions`（会话存储转发器）、`memory.jobs.actions`（Memory Worker）、`harness.adapters.models.resolver`（按会话构造的 ModelResolver）、`harness.bootstrap` 与 main 的建表开关 |
+| 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法（过渡计数器登记清空，含 main 建表开关 create_all 的既有 1 处）；R6 白名单清零（R7 已在第 2 步清零）；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单、过渡计数为空通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外）。**10A（HTTP 路径）已完成**：679cc27..703f91f（679cc27 网关依赖、鉴权读脚本与 auth / user / workspace；e5ebf90 session、interaction、plan、task、team 与 SSE 跟随，决定与取消改经请求网关；2abce44 group、department、agent、workflow、team_definition、tools、permission；95c0e2e memory；b617d0f model_service；fac2b6f mcp_server；99a0479 skill、market 与启动同步；703f91f `tests/test_http_uow_pg.py`）。实现见 §5.6「第 10 步前半（10A）已实现」与 §5.1。R6 39 → 15、run_sync 过渡 213 → 33；agent_service 黄金只换替身（网关替身、SSE 跟随替身多收读入口），51 种情况 EXPECTED 逐字不变，其余黄金只改驱动。与初稿的出入：HTTP 网关是不属于任何执行的 `DetachedUnitOfWork`，要唤醒运行的写另设 `RequestUnitOfWork`（不带围栏、唤醒提示交给调度器、交回事件即报错），取代第 8 步丢弃事件的 `unit_of_work(NullStreamBus)`（§5.1）；模型服务的条件写回比较读到的字段值而不另加版本列（比较的正是保存所依据的内容，不需要迁移）；MCP 的 `load_for_write` 改为不加锁的读，`record_probe` 新增 base_rev 条件；Skill 的 JSON 更新按内容哈希条件写回（拆分前同一事务里也有丢失更新的窗口）；Memory 导出改读脚本，网关读的 REPEATABLE READ 快照取代原来的加锁与读后复查，`memory/actions.py` 删除；SSE 跟随的探测改读脚本，跟随函数收请求给的读入口；启动时的两次同步改经独立网关（初稿只把 create_all 记为遗留）。留给 10B：`get_db` 与 `get_agent_service`（发言准入、轮次取消），`runtime.agent`、`runtime.workflow`、`runtime.execution`、`runtime.team`、`runtime.turn_config`、`runtime.subagent`、`session.actions`（会话存储转发器）、`memory.jobs.actions`（Memory Worker）、`harness.adapters.models.resolver`（按会话构造的 ModelResolver）、`harness.bootstrap` 与 main 的建表开关。**10B 已完成**：d4ffc98 起（前置 d4ffc98 并行成员续跑时 `run_resumed` 按成员子运行带各自的落库水位；c06b0d1 ModelResolver 统一为经读脚本的唯一形态、Memory Worker 改走独立网关；a9adc4a 执行包装层的租约与轮次取消改走网关；e3e05be 准入与回合配置改走网关、运行时不再持有会话、会话存储端口退役、删除 get_db；收口提交删除建表开关、白名单清零并删除白名单文件）。实现见 §5.6「第 10 步后半（10B）已实现」与 §16.1。R6 15 → 0、run_sync 过渡 33 → 0，R1～R8 没有白名单、恒为零；全仓 AsyncSession 只在 database/uow.py、database/engine.py 与组装根（只为把会话工厂交给网关）。黄金：react_loop、memory_port 主 Agent 情况重新生成（只有 journal 里准备阶段的 `db.rollback` 换成读脚本 `read_turn_config`），agent_service、model_request、role_context 只改驱动、逐字不变，tool_spec、tool_review、mcp_tool 未动（§17）。与初稿的出入：并行 Workflow 成员的半截不再是「可接受的展示边界」，`run_resumed` 只增 `actor_watermarks`（§13.1）；准入拆成「读脚本 preview_message → 事务外解析模型与执行 hook → 写脚本 admit_message」，模型配置的校验从「入队之后、同一请求事务里」挪到入队之前的读（失败时不再写入输入后整体回滚，结果相同）；轮次取消的在途内容改为锁外读事件流、锁内按水位过滤（以前持轮次行锁读 Redis）；Dream 的端点解析拆成「只读预检 → 事务外解析 → 加锁冻结」；运行时不再「独立会话里重建」，调度器认领后现建并就地绑定执行；`tests/fixtures/in_memory_session_store.py` 保留为内存工作单元的现场（§17），不按初稿在第 12 步删除；建表开关删除而不是改走网关 |
 | 11 数据库兜底 | §14 的超时与连接池配置，三处同步 | 只有第 10 步之后才没有合法的长事务；早开 idle 超时会断开执行中的回合，早开 lock_timeout 会把现存的长锁等待变成报错 | 新连接上 `SHOW` 各项与配置一致；超过 idle 超时的假模型调用期间执行不受影响；故意持锁超过 5 秒的事务让等待方报错而不是挂起；确认 server_version 后再决定 transaction_timeout |
-| 12 删除旧结构 | 新迁移删除：sessions.status 的运行态取值（改存生命周期）、auto_turns_since_user、team_members.history、team_members.activation_id、working / idle 存储；删 `tests/fixtures/in_memory_session_store.py`；文档按 §16.3 同步 | 读路径都已切到派生值与新表 | 迁移往返；会话列表与详情的 status 取值与切换前一致；CLAUDE.md 按 §16.2 改写（由用户确认后另行提交） |
+| 12 删除旧结构 | 新迁移删除：sessions.status 的运行态取值（改存生命周期）、auto_turns_since_user、team_members.history、team_members.activation_id、working / idle 存储；文档按 §16.3 同步（`tests/fixtures/in_memory_session_store.py` 第 10 步起已不是端口实现、改作内存工作单元的现场，保留，见 §17） | 读路径都已切到派生值与新表 | 迁移往返；会话列表与详情的 status 取值与切换前一致；CLAUDE.md 按 §16.2 改写（由用户确认后另行提交） |
 
 ## 19. 风险
 

@@ -6,7 +6,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.router import api_router
-from core.config import settings
 from core.error_handlers import (
     agent_error_handler,
     unhandled_error_handler,
@@ -15,8 +14,6 @@ from core.error_handlers import (
 from core.errors import AgentException
 from core.logging import request_context_middleware, setup_logging
 from core.run_events import check_run_event_store, close_run_event_store
-from database.base import Base
-from database.engine import engine
 from harness.bootstrap import close_mcp_runtime, default_harness, platform_tool_set, run_scheduler
 from hooks.builtin import register_builtin_hooks
 from market.actions import sync_official_presets
@@ -28,9 +25,7 @@ from tools.service import sync_builtin_tools
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 模型可由工作区设置维护；启动不依赖环境模型，聊天准入时校验实际配置。
-    if settings.create_tables:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+    # 表结构只由 Alembic 迁移建立（uv run alembic upgrade head），启动不建表。
     # 启动阶段的两次同步各是一个写脚本，经不属于任何执行的网关提交；失败即回滚并中止启动。
     uow = default_harness().detached_uow()
     await uow.write(sync_builtin_tools, platform_tool_set())

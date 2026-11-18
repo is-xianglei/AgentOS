@@ -21,11 +21,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures.transaction_rule_allowlist import (
-    RUN_SYNC_TRANSITION_CALLS,
-    TRANSACTION_RULE_ALLOWLIST,
-)
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # 非源码目录：测试自身、迁移脚本、文档与工具产物不参与探测。
@@ -1594,8 +1589,8 @@ def test_mcp_server_package_checker_reports_imports(source: str, expected: list[
 
 # ---- 事务脚本的静态规则 R1～R8（docs/short-transaction-design.md §3.1、§3.2） ----
 # 数据层：feature 包里除 api、actions 以外的模块，runtime.scripts，以及定义事务型工具的模块。
-# 导入、调用一律按任何位置统计（含函数体与 ``if TYPE_CHECKING:`` 块）；R6 作用于全仓。
-# 现状违反的按「模块 → 计数」登记在 tests/fixtures/transaction_rule_allowlist.py，计数只许减少。
+# 导入、调用一律按任何位置统计（含函数体与 ``if TYPE_CHECKING:`` 块）；R6、R8 作用于全仓。
+# 第 1 步按现状计数建的白名单在 §18 第 10 步清零后删除：每条规则没有例外，违规一律为零。
 
 _NON_FEATURE_PACKAGES = frozenset({"api", "core", "database", "harness", "hooks", "runtime"})
 _ACTION_LAYER_MODULE_NAMES = frozenset({"api", "actions"})
@@ -2075,10 +2070,6 @@ _TRANSACTION_RULES: dict[str, tuple[str, _RuleCheck, bool]] = {
 }
 
 
-def test_transaction_rule_allowlist_covers_every_rule() -> None:
-    assert set(TRANSACTION_RULE_ALLOWLIST) == set(_TRANSACTION_RULES)
-
-
 def test_data_layer_scope_follows_design() -> None:
     """数据层范围按 §3.1 判定：feature 包的 Service、Repository、ORM 在内，路由、运行时与网关不在。"""
     ctx = _rule_context()
@@ -2105,29 +2096,19 @@ def test_data_layer_scope_follows_design() -> None:
 
 
 @pytest.mark.parametrize("rule", sorted(_TRANSACTION_RULES))
-def test_transaction_rule_violations_only_shrink(rule: str) -> None:
-    """R1～R8：白名单外不得出现违规；白名单内的计数只许减少，减少后必须同步下调白名单。"""
+def test_transaction_rules_have_no_violations(rule: str) -> None:
+    """R1～R8 没有白名单：检查范围内任何模块都不得违反（R6 的例外是规则本身的定义，见 _R6_OWNERS）。"""
     title, check, everywhere = _TRANSACTION_RULES[rule]
     ctx = _rule_context()
     sources = _parsed_sources()
     scope = sorted(module for module in sources if everywhere or _is_data_layer(module, ctx))
-    allowlist = TRANSACTION_RULE_ALLOWLIST[rule]
-    stale = sorted(set(allowlist) - set(scope))
-    assert not stale, f"{rule} 白名单里的模块已不在检查范围内，请删除: {stale}"
-    grown: list[str] = []
-    shrunk: list[str] = []
-    for module in scope:
-        found = check(sources[module], ctx)
-        allowed = allowlist.get(module, 0)
-        if len(found) > allowed:
-            grown.append(f"  - {module}: {len(found)} 处，白名单 {allowed} 处: {found[:8]}")
-        elif len(found) < allowed:
-            shrunk.append(f"  - {module}: 白名单 {allowed} → 请改为 {len(found)}")
-    assert not grown, f"{rule}（{title}）违规增加:\n" + "\n".join(grown)
-    assert not shrunk, (
-        f"{rule} 违规已减少，请同步下调 tests/fixtures/transaction_rule_allowlist.py:\n"
-        + "\n".join(shrunk)
-    )
+    assert scope, f"{rule} 的检查范围为空"
+    violations = [
+        f"  - {module}: {found[:8]}"
+        for module in scope
+        if (found := check(sources[module], ctx))
+    ]
+    assert not violations, f"{rule}（{title}）有违规:\n" + "\n".join(violations)
 
 
 @pytest.mark.parametrize(
@@ -2456,9 +2437,9 @@ def test_gateway_script_checker() -> None:
     }
 
 
-# ---- 第 2 步过渡写法计数（docs/short-transaction-design.md §18 第 2 步、第 10 步） ----
-# 数据层改同步后，尚未迁到网关的 async 调用方在原事务里 ``await db.run_sync(...)`` 调用同步代码。
-# 网关以外的调用点按「模块 → 个数」登记在 RUN_SYNC_TRANSITION_CALLS，登记数必须与实际相等，第 10 步清零。
+# ---- run_sync 只在网关（docs/short-transaction-design.md §4、§18 第 10 步） ----
+# 第 2 步数据层改同步后，async 调用方曾在原事务里 ``await db.run_sync(...)`` 过渡调用同步代码；第 10 步清零。
+# 此后网关以外任何位置都不得出现 ``.run_sync(``：脚本只能经网关执行。
 _RUN_SYNC_OWNER = "database.uow"
 
 
@@ -2473,22 +2454,16 @@ def _run_sync_calls(tree: ast.Module) -> int:
     )
 
 
-def test_run_sync_transition_calls_match_registry() -> None:
-    """过渡调用点增减都要同步改登记：新增的如实登记，减少的及时下调，第 10 步清零。"""
-    actual = {
+def test_run_sync_only_in_gateway() -> None:
+    """网关以外没有 ``.run_sync(`` 调用点：事务脚本只经工作单元网关执行。"""
+    sources = _parsed_sources()
+    assert _RUN_SYNC_OWNER in sources and _run_sync_calls(sources[_RUN_SYNC_OWNER].tree) > 0
+    found = {
         module: count
-        for module, source in _parsed_sources().items()
+        for module, source in sources.items()
         if module != _RUN_SYNC_OWNER and (count := _run_sync_calls(source.tree))
     }
-    mismatched = [
-        f"  - {module}: 实际 {actual.get(module, 0)} 处，登记 {registered} 处"
-        for module in sorted(set(actual) | set(RUN_SYNC_TRANSITION_CALLS))
-        if actual.get(module, 0) != (registered := RUN_SYNC_TRANSITION_CALLS.get(module, 0))
-    ]
-    assert not mismatched, (
-        "run_sync 过渡调用点与 tests/fixtures/transaction_rule_allowlist.py 的登记不符:\n"
-        + "\n".join(mismatched)
-    )
+    assert not found, f"网关以外出现了 run_sync 调用点: {found}"
 
 
 @pytest.mark.parametrize(

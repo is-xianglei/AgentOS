@@ -43,7 +43,6 @@ uv run uvicorn main:app --reload
   `AGENTOS_ANTHROPIC_API_KEY`、`AGENTOS_ANTHROPIC_MODEL` 或 `AGENTOS_OPENAI_BASE_URL`、
   `AGENTOS_OPENAI_API_KEY`、`AGENTOS_OPENAI_MODEL`。工作区里配置了模型时优先用工作区的，这组配置只作回退。
   Anthropic 的 base_url 不带 `/v1`，OpenAI 的必须带 `/v1`。
-- `AGENTOS_CREATE_TABLES`：开发时启动自动建表；正式环境用 Alembic。
 - `AGENTOS_TEAM_MAX_AUTO_TURNS`：用户没有发言时，队友消息最多连续触发几个 lead 自动回合，默认 5，0 表示不自动触发。
 
 团队（Team）是邮箱机制：lead 用 TeamSpawn 派生的队友在各自的后台执行（激活）里独立工作，
