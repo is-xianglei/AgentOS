@@ -125,6 +125,9 @@ order by xact_start;
 
 > 已被持久化执行取代（docs/short-transaction-design.md §18 第 5 步）：队友激活的每一步是独立的短事务，团队写工具是事务型工具，
 > 唤醒以提示交给每进程一个的调度器；`_pending_wakes`、`wait_pending_wakes`、`_wake_in_background` 已删除。下文记录的是当时的修复。
+> docs/short-transaction-design.md 第 7 步起 lead 一侧同样只靠数据库唤醒：发给 lead 的消息走入队握手建 queued 回合，
+> 终态脚本建后继回合，`wake_lead`、`lock_for_team_turn`、`sweep` 与 `AGENTOS_RUN_REAPER_INTERVAL_SECONDS` 已删除；
+> 对应回归改为「入队不等会话行」（`test_reply_to_idle_lead_is_not_blocked_by_session_row_lock`）。
 
 - `runtime/team.py:249` `_wake_in_background`：`spawn`、`send` 提交投递后把 `_after_delivery` 交给后台任务，工具立即返回，
   「开着事务等另一个事务」这条 Python 里的边没有了。

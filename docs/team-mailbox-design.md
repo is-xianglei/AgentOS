@@ -9,7 +9,8 @@
 
 - 做 s09 全部能力，加持久化的 s10 关停握手；计划审批不做，`plan_approval_response` 仍只是普通消息类型。
 - lead 回合结束后收到队友消息：自动起一个系统回合（方案 B），没有用户输入时连续自动回合有上限。
-- 用户发言撞上执行中的自动回合：按用户取消中断它（保存半截回答），再开始用户回合。
+- 用户发言撞上执行中的回合（含自动回合）：第 7 步起注入它，在下一个轮次边界认领入史（docs/short-transaction-design.md P1）；
+  之前是按用户取消中断自动回合再开始用户回合。
 
 ## 2. 现状问题
 
@@ -81,13 +82,16 @@ autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息
 
 ### 4.4 lead 收件与自动回合
 
-- `LeadLoopPolicy.before_round` 经 LeadInbox 端口排空 lead 收件箱，合并为一条 `<team-inbox>` user 消息随回合落库，
-  标已读随回合提交；回合被取消或失败回滚时消息重回未读。极速模式不收件。
-- lead 回合完成并提交后调用 `kick_lead`，覆盖回合最后一轮之后才到达的消息。
-- `kick_lead`：不等锁地锁会话行（`FOR NO KEY UPDATE SKIP LOCKED`），行被别的事务锁着就放弃：有人正在改会话状态，
-  是 lead 回合收尾的话它提交后会再调一次 `kick_lead`，其余（取消、用户发言等）由兜底补上。
-  会话 idle、未绑定 Workflow、非极速、有未读、auto_turns_since_user 未达上限时，
-  把未读排空成起始 user 消息，建 origin=team 的回合，计数加一，提交后启动后台执行，并写会话团队流。
+第 7 步起 lead 收件并入会话的输入队列（docs/short-transaction-design.md §8），下面是现状：
+
+- 发给 lead 的消息（含空闲通知、关停回应）写入后走入队握手（`SessionService.ensure_lead_turn`）：lead 有活跃回合
+  由它认领；没有则在同一事务里认领未读建 queued 回合（origin=team），提交后以唤醒提示交给调度器，调度器认领后启动，
+  并写会话团队流。不锁会话行。
+- 轮次边界（`LeadLoopPolicy.before_round` → `begin_turn_round`）按到达先后合并认领用户发言与 lead 收件（合计至多
+  20 条、2 万字），队友消息合成 `<team-inbox>` 块，一经认领即入史，失败、取消都不重投递。极速模式不收队友消息。
+- 回合终态脚本在同一事务里认领越过最后一个边界的输入，有则建确定性 ID 的后继回合，取代 `kick_lead` 与周期兜底。
+- 自动回合上限派生（§8.4）：最近一次用户发言之后新建的 origin=team 回合数到 AGENTOS_TEAM_MAX_AUTO_TURNS 时，纯队友
+  输入停放到用户下次发言，由用户发言的回合一并认领；Workflow 会话与极速模式不收队友消息。
   到达上限后消息留在收件箱，等用户下一次发言时由 before_round 注入。
 - 用户发言时若有执行中的 origin=team 回合，先按用户取消中断它（半截回答保存、未提交的收件重回未读），再走正常准入。
 - 自动回合不触发 UserPromptSubmit Hook，也不写记忆：起始消息是队友消息，不是用户的话。
@@ -114,7 +118,7 @@ autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息
   `apply(db, args, ctx)`）：队友在自己激活的工作单元里执行；lead 在第 6 步之前仍持长事务，工具在属于 lead 执行、不带围栏的
   网关里各自一个短事务提交，不走回合的长事务（收件人立即看得到，回合也不持收件人成员行的锁）。唤醒以提示交给调度器。
   TeamMailbox 端口已删除。
-- lead 收件经 `LeadInbox` 端口（实现 TeamLeadInbox，组装根 `Harness.lead_inbox`），已读标记随回合事务提交。
+- lead 收件第 7 步起是会话域的输入队列（轮次边界与终态脚本认领），LeadInbox 端口已删除。
 - 删除 ReadInbox：收件改为自动注入。
 - SendMessage 新增 request_id、approve 两个字段，仅关停回应使用。
 
@@ -126,14 +130,12 @@ autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息
 | TEAMMATE_MAX_CYCLES_PER_ACTIVATION | runtime/teammate.py | 5 | 一次激活最多连续的工作周期，到达后还有未读时交给后继激活 |
 | INBOX_CLAIM_LIMIT、INBOX_CLAIM_MAX_CHARS | team/service.py | 20、20000 | 每个轮次边界至多认领的收件条数与正文字数 |
 | TEAMMATE_MAX_AUTONOMOUS_CYCLES | team/service.py | 8 | 没收到 lead 消息时最多连续完成的周期，到达后只被 lead 唤醒 |
-| AGENTOS_TEAM_MAX_AUTO_TURNS | core/config.py | 5 | 没有用户发言时 lead 自动回合的上限，0 表示不自动触发 |
+| AGENTOS_TEAM_MAX_AUTO_TURNS | core/config.py | 5 | 自上次用户发言以来 lead 自动回合的上限，到上限后队友消息停放，0 表示不自动触发 |
 
 ## 8. 已知边界
 
 - 队友激活没有单独的取消接口：要停下某个队友，由 lead 发关停请求；进程关闭只交还租约，激活由其他进程或重启后按阶段续跑。
 - 第 5 步之前遗留的 working 成员若没有活跃激活（旧回收留下的 interrupted 激活），调度器不会认领它，下一条发给它的消息才会建激活。
 - 队友并发不设上限，成本随队友人数线性增长；派生多少个由 lead 决定。
-- 用户发言抢占自动回合时，若恰好在中断与准入之间又起了一个自动回合（周期兜底或队友通知触发），
-  用户这次发言会得到 409，重发即可。
-- `kick_lead` 因会话行被锁而放弃、且锁持有者不是 lead 回合收尾（如取消把会话改回 idle）时，
-  自动回合要等下一轮兜底（`AGENTOS_RUN_REAPER_INTERVAL_SECONDS`，默认 15 秒）才起。
+- 用户发言撞上执行中的回合时注入它；发言越过了回合的最后一个轮次边界的，由终态脚本建的后继回合处理，
+  发消息接口的流先发 input_queued、跟随到当前回合结束，后继回合由客户端按活跃轮次接口订阅。

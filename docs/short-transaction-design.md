@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4、5、6 步已实现，其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
+| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4～7 步已实现，其余未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
 | 起因 | docs/team-wake-lead-deadlock.md 的死锁：78022b9 治标（唤醒不等锁、后台唤醒、会话行 NO KEY UPDATE），本文治本 |
 | 范围 | 全仓数据库访问方式；lead 回合、队友激活、一次性子代理、Workflow 的持久化执行；工具效果账本；输入队列与调度；审批挂起与恢复；压缩、记忆、MCP OAuth；HTTP 请求路径；数据库兜底 |
 | 参照 | HugAgentOS c0e4bc5f（§15）；调研报告 /tmp/agentos_hug/run-transactions.md、collab-locks.md |
@@ -586,6 +586,9 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   用户发言是对话输入。两者共用一个认领函数与同一组限额。
 - UserPromptSubmit hook 在提交发言的 HTTP 动作里、入队之前执行，被拦截则请求失败；注入的发言因此同样经过 hook
   （现在只对回合起始消息执行，`agent.py:440`）。
+  **第 7 步未做，仍只对回合起始消息执行**（执行体开场时按起始消息正文调用，续跑时再取一次）：hook 现在没有拦截能力
+  （HookOutcome.block 只用于 PreToolUse），附加上下文「只进请求、不落库」；改到 HTTP 动作里执行要给每条输入持久化附加上下文、
+  加载上下文时按消息拼接，属结构变更，留给后续步骤。注入的发言暂不带附加上下文。
 
 ### 8.2 认领即入史
 
@@ -595,7 +598,9 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 - 一经认领就在历史里：失败、取消、崩溃都不重投递，也不会丢。HugAgentOS 的 steer 多一段认领租约，是因为注入与入史分两步
   （`src/backend/core/chat/runtime/steering.py:132-136`）；我们的入史就是注入，不需要那段租约。
 - 限额是 session 域与 team 域的常量：保护性上限，不是部署参数。队友侧第 5 步已实现：`team/service.py` 的 INBOX_CLAIM_LIMIT（20）、
-  INBOX_CLAIM_MAX_CHARS（20000），认领在轮次边界脚本 `TeamService.begin_round` 里；lead 收件仍是全部排空（第 7 步改轮次边界脚本）。
+  INBOX_CLAIM_MAX_CHARS（20000），认领在轮次边界脚本 `TeamService.begin_round` 里。lead 一侧第 7 步已实现：会话域的 INPUT_CLAIM_LIMIT（20）、INPUT_CLAIM_MAX_CHARS（20000），
+  `SessionService.claim_round_inputs` 合并认领用户发言与 lead 收件（团队域交出 `LeadMail` 值、按 ID 标已读），按到达先后渲染：
+  用户发言原文、相邻的队友消息合成一个 `<team-inbox>` 块，段间空一行。
 
 ### 8.3 入队与终态的握手
 
@@ -620,6 +625,16 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 - 证明要点：活跃运行存在时，入队与终态都要锁同一条运行行（KEY SHARE 与 FOR UPDATE 冲突），后到者一定看到先到者的结果；
   不存在时，部分唯一索引让建运行串行化。没有第三种状态，所以没有「消息已提交但没人负责认领」的窗口（I6）。
 - 确定性 ID：终态脚本因提交结果未知被重跑、或接手者对同一轮次再收尾时，后继收敛到同一个 ID。
+- **第 7 步已实现**（`session/service.py`）：入队脚本是 `SessionService.admit_message`（用户发言，HTTP 准入）与 `ensure_lead_turn`
+  （团队域写入发给 lead 的消息之后在同一事务调用），共用 `_ensure_lead_turn`（第 2～3 步，至多 `ENQUEUE_ATTEMPTS` 次）。所有终态
+  （完成、失败、需要人工处理、用户取消、交互取消、调度器就地收尾、Workflow 回合）都经 `_close_turn`：轮次行 FOR UPDATE → 写终态与
+  会话状态 → `_open_successor`（`successor_turn_id`）。与初稿的出入：后继不用 `ON CONFLICT (id) DO NOTHING`，先按 ID 查、再在
+  SAVEPOINT 里插入，撞写者槽（另有活跃回合会认领这些输入）就不建，语义相同；用户发言一律写 session_inputs（新回合的起始发言也是
+  一条立即消费的输入），§8.4 的「最近一次用户输入」才有统一的事实来源。
+- **加锁顺序**：轮次行在会话行之前。入队对活跃轮次持 KEY SHARE 之后才可能写会话行（建回合、准入时写模型选项），终态持轮次
+  FOR UPDATE 之后写会话状态；人工交互的请求路径与恢复前半段（第 8 步前仍以会话行互斥，`SessionService.lock_required`）
+  改为先锁会话的活跃轮次（FOR UPDATE）再锁会话行，否则「交互路径持会话行等轮次、带模型选项的入队持轮次 KEY SHARE 等会话行」成环。
+  入队本身不锁会话行：插入输入与回合只对会话行持外键的 KEY SHARE，与其他事务的 NO KEY UPDATE 兼容。
 - 终态原因不影响后继判断：用户取消后若还有未消费输入，同样建后继（与现状一致：取消后 sweep 会为未读起自动回合）；
   停止按钮是否同时停放已排队的输入属 P1。
 - 取代：提交后 kick_lead（`agent.py:474-477`、`:664-666`）、`lock_for_team_turn` 的 SKIP LOCKED 会话行（`session/service.py:428-450`）、
@@ -634,6 +649,9 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 - 自动回合数派生：最近一次用户输入（session_inputs.created_at）之后新建的 origin=team 回合数。到 `AGENTOS_TEAM_MAX_AUTO_TURNS`
   时纯队友输入不建回合，停放到用户下次发言，由用户发言建的回合（或注入的运行）一并认领。
 - 删除 `sessions.auto_turns_since_user`（`session/models.py:68-73`）：计数是回合与输入两张表的函数，存一份就要在两处同步。
+- **第 7 步已实现**：`SessionRepository.team_turns_since_user`，「最近一次用户输入」取 session_inputs 与 origin=user 回合的创建时间
+  较晚者（第 7 步之前的会话没有输入记录）；列不再读写，第 12 步迁移删除。停放只针对纯队友输入：有排队的用户发言时队友消息
+  一并认领；Workflow 会话、极速模式、已归档会话不收队友消息。
 
 ### 8.5 用户发言撞上运行中的回合
 
@@ -644,7 +662,14 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 | 注入（推荐默认） | 入队脚本；活跃回合在下一个轮次边界认领；等待审批时发言排队，不替代审批，决定之后的第一个边界认领 |
 | 取消 | 动作层先从事件流取在途内容（§13.2），再一个脚本：中断活跃回合（终态，partial 按水位过滤）+ 入队；终态脚本照常建后继回合 |
 
-现状：用户回合执行中返回 409（`session/service.py:396-405`）；自动回合先取消再准入（`agent.py:251-254`）。
+第 7 步之前：用户回合执行中返回 409（`session/service.py:396-405`）；自动回合先取消再准入（`agent.py:251-254`）。
+
+**第 7 步已实现（注入）**：准入不再按会话状态拒绝（已归档仍 409），发言入队；有活跃回合（queued、running、awaiting_interaction）
+就注入它。HTTP 响应形状只增不改：仍是 SSE；新回合与原来一样第一帧 `run_started`；注入时执行句柄带 `input_id`，第一帧是
+`input_queued`（session_id、turn_id、input_id），随后按订阅接口的语义跟随该回合（`run_snapshot` → 之后的事件 → `run_end`）。
+发言越过了该回合的最后一个边界时由后继回合认领，客户端按 `GET /active-turn` 找到后继再订阅。停止按钮是轮次取消接口：
+用户取消、交互取消与调度器就地收尾都不停放队列，排队的发言由同一事务建的后继回合处理；还没被认领的 queued 回合也可以取消。
+准入带的模型选项在入队握手之后写入，执行中同样生效于之后的回合（§6.1，「执行中不能改」只剩会话 PATCH 接口的体验约束）。
 
 ## 9. 调度器：唤醒只是提示
 
@@ -682,10 +707,16 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   新配置 `AGENTOS_RUN_SCHEDULER_POLL_SECONDS`、`AGENTOS_RUN_MAX_LOCAL_EXECUTIONS`、`AGENTOS_RUN_MAX_ATTEMPTS`。
   已删：`_pending_wakes`、`wait_pending_wakes`、`_wake_in_background`、`_after_delivery`、`TeamRuntime.wake_members / sweep`、
   `reap_orphan_activations`、run_reaper_loop 与 sweep 的成员部分；关停不再把激活收尾成 interrupted，只交还租约。
-- **第 5 步的过渡（第 7 步删除）**：lead 一侧暂由提示触发现有 wake_lead——脚本把「给 lead 的消息」交回为 `core/wake.py` 的
-  LeadWake，调度器转给 `LeadWaker.wake_lead`；lead 回合完成后经 LeadWaker 端口（`harness/app/ports.py`，组装根 `Harness.lead_waker`）
-  直接调用一次，不改走提示：改走提示时 wake_lead 可能与回合的执行收尾争会话行（SKIP LOCKED 跳过后要等 15 秒兜底）。
-  run_reaper_loop 只剩 lead 回合的孤儿回收与 lead 唤醒兜底（`TeamRuntime.sweep_leads`）。LeadWake、LeadWaker 与这条转发第 7 步删除。
+- **第 7 步已实现（回合进入调度）**：准入、入队与终态只建 queued 回合并交回 `WakeHint("turn", …)`；认领脚本 `claim_turns`
+  （`SessionService.claim_turns`，`SessionRepository.lock_claimable_turns` 只锁轮次行、连同会话锁定的 Workflow）认领 queued 回合
+  （进入 running、阶段 preparing，`TurnClaim.fresh`）与租约过期的 running 回合（按阶段续跑）；就地收尾的（补写 run_end，收尾建出
+  后继时置位提示）：尝试到上限的 failed（crash_loop）、没有持有者的遗留 running 回合与租约过期的 Workflow 回合 interrupted
+  （Workflow 编排不逐步落库，第 9 步之前不续跑）、恢复人工交互中途失联的 awaiting_interaction 回合只清租约（第 8 步改续跑）。
+  `TeamRuntime.launch_turn` 按会话分派给主运行时或 Workflow 运行时的 `launch_turn`。执行包装层在进程关闭时交还 lead 回合的租约
+  （`finish_turn_execution(hand_back=True)`，到期时间置为当前、持有者不变、不写 run_end）。已删：`TeamRuntime.wake_lead / sweep_leads`、
+  `LeadWake`、`LeadWaker`、`LeadInbox` 与 `TeamLeadInbox`、`runtime/recovery.py`（`reap_orphan_turns`、`run_reaper_loop`）、启动时的
+  一次回收、`AGENTOS_RUN_REAPER_INTERVAL_SECONDS`、`start_team_turn`、`lock_for_team_turn`、`running_team_turn`、准入里的租约认领与
+  直接启动。
 
 ## 10. 队友
 
@@ -977,7 +1008,7 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | --- | --- | --- |
 | UnitOfWork、DetachedUnitOfWork、Outcome、RunFence、RunLease、SchedulerHints；WakeHint | — | 新增，端口在 `harness/app/uow_port.py`，WakeHint 是 `core/wake.py` 的纯值；实现 `database/uow.py`（SqlUnitOfWork、DetachedSqlUnitOfWork），只在组装根实例化 |
 | SessionStore 及窄端口（`harness/app/session_port.py`） | 运行时经它读写会话，绑定 AsyncSession | 退役：运行时经网关执行 `runtime/scripts/` 的脚本，脚本直接用各域 Service；测试替身挪到网关层 |
-| LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具。第 5 步已删 TeamMailbox（`Harness.team_mailbox`）；过渡新增 LeadWaker（`Harness.lead_waker`），第 7 步随 LeadInbox 一起删 |
+| LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具。第 5 步已删 TeamMailbox（`Harness.team_mailbox`）；第 7 步已删 LeadInbox 与过渡的 LeadWaker（`Harness.lead_inbox`、`Harness.lead_waker`） |
 | MemoryProvider | 见 §12 | recall / inherited 自管；on_turn_completed 同步、在终态脚本里 |
 | ModelResolver | 按会话构造（`harness/bootstrap.py:194`） | 不绑会话：resolve 内部用读脚本取工作区模型配置，再建客户端 |
 | SubAgentLauncher.run | 无围栏 | 加 `fence: RunFence` |
@@ -1024,11 +1055,11 @@ MemoryProvider 端口新形状（外部记忆框架的接入点，签名变化�
 | 黄金 | 变不变 | 在哪一步（§18） | 原因 |
 | --- | --- | --- | --- |
 | `tests/test_react_loop_golden.py` | 变 | 2（只换替身）、5、6、7、8 | 固化了 commit / flush / rollback 的先后与工具记录状态流转（文件头 `:8-12`）。第 6 步写账本列时，两个恢复情况预置的 awaiting 记录替身（`_main_world`）要补账本字段（审批后执行要读写 attempt）。目标架构的落库序列是「工作单元：脚本名、围栏、提交、提交后事件」，另有阶段推进、账本新列、收件认领、队友历史行、task_snapshot 移到提交之后。发给模型的请求与返回值不变 |
-| `tests/test_role_context_golden.py` | 变，只在事务动作与队友历史写回 | 2（只换替身）、5、6 | 记录 `db.commit` 与写回的成员 history；系统指令、消息、工具不变 |
-| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、5、6 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步。第 5 步：队友情况的事务记录变化（周期末整段写回 history 与 db.commit 换成逐个工作单元的记账），记忆的观测（召回与继承的查询参数、系统指令与消息）不变 |
+| `tests/test_role_context_golden.py` | 变，只在事务动作与队友历史写回 | 2（只换替身）、5、6、7 | 记录 `db.commit` 与写回的成员 history；系统指令、消息、工具不变 |
+| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、5、6、7 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步。第 5 步：队友情况的事务记录变化（周期末整段写回 history 与 db.commit 换成逐个工作单元的记账），记忆的观测（召回与继承的查询参数、系统指令与消息）不变 |
 | `tests/test_tool_spec_golden.py` | 变 | 3 | ToolPolicy 新增 replay：`EXPECTED_POLICY_FIELDS` 与每个内置工具的策略字典变化（观测 `_policy_dict` 要加该字段，`:86-94`）；工具描述与参数不变 |
 | `tests/test_mcp_tool_golden.py` | 变 | 3 | MCP 工具恒为 never 是新的对外行为，审批推导矩阵的观测补 replay 字段（`:137-149`） |
-| `tests/test_agent_service_golden.py` | 变 | 7 | 运行时是替身，HTTP 契约本身不动；P1 定为注入，「运行中再发言」从 409 变为注入，相应情况按新产出生成 |
+| `tests/test_agent_service_golden.py` | 变 | 7 | 运行时是替身，HTTP 契约本身不动；P1 定为注入，「运行中再发言」从 409 变为注入，相应情况按新产出生成。第 7 步已重新生成：send/agent_runtime_conflict 换成 send/running_session_injected，其余 50 种情况逐字不变 |
 | `tests/test_model_request_golden.py` | 预期不变，第 6 步复核 | 6 | 请求形状不变；若有情况的历史里含失败回合，未完成标记（§13.3）会进请求，届时重新生成。第 6 步已复核：没有情况的历史含失败回合，EXPECTED 未变（只改驱动） |
 | `tests/test_tool_review_golden.py` | 审核结论不变；观测会变 | 6 | 审核链不动，只是在读脚本取数后于脚本外调用。但它观测「实际执行时传给网关的参数」，账本键要由调用方把 tool_use id 交给网关（`ToolGateway.run` / `start_call`），executions 与 start_calls 随之多一个参数；替身网关的 start_call 签名也要加参数。随第 6 步的工具执行改造一起重新生成 |
 
@@ -1061,7 +1092,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 5 队友激活与激活调度 | 激活走网关（§10.2）；团队写工具改事务型；收件限额；历史读追加表；激活终态建后继激活；调度器上线，先只认领激活；删 wake_members、激活回收与 sweep 的成员部分。lead 一侧暂由提示触发现有 wake_lead | 死锁现场所在的路径，先治；lead 不动，影响面只在队友 | 新 `tests/test_activation_uow_pg.py`：模型、工具替身里断言不在工作单元内且本连接无 idle in transaction；两个队友抢同一任务后到者 2 秒内得到 unavailable（F3）；周期中途杀掉执行并让租约过期，调度器按阶段续跑，历史保留、收件不重复投递；一次 25 条消息分两批入史；`test_team_wake_deadlock_pg.py`、`test_team_mailbox_pg.py`、`test_team_runtime_pg.py`、`test_team_seed_pg.py` 按新语义（已读不再回滚）调整断言后通过；react_loop、role_context 队友情况重新生成。**已完成**：a4ee902..df831b8（a4ee902 网关拆成属于执行与独立两种类型，见 §5.1；4c8449f 领域消息构造时把 U+0000 换成 U+FFFD，见 §10.1；df831b8 本体）。实现见 §7.3「第 5 步的实现与过渡期」、§9、§10.1、§10.2；与初稿的出入：团队与任务工具全部改事务型（含只读的四个），Skill、SkillResource 改只读 I/O 型（§7.2）；lead 与子代理的事务型工具暂在不带围栏的网关里各自提交、WritePlan 留在 lead 事务（§7.3）；任务认领合进轮次边界脚本、不单独一次写（§10.2）；不保留 history 双写（§10.1）；自主周期用尽时 lead 的未读仍让激活继续（§10.2）；memory_port 的队友情况同样重新生成（§17） |
 | 6 lead 回合执行体 | LeadExecution 走网关：阶段推进、工具两类执行与账本、轮次边界认领队友收件、记忆召回与压缩改脚本外调用 + 条件写回、stream_offset 与 partial 按水位过滤、in_flight 现算。准入与启动暂沿用现有路径；交互恢复的前半段暂沿用现有事务，进入主循环前提交 | 依赖第 2、3 步；把最长的事务（L2）拆掉 | 新 `tests/test_lead_uow_pg.py`：替身里断言不在工作单元内并查 pg_stat_activity；回合执行中另一连接对本回合改过的任务行、计划行 `FOR UPDATE NOWAIT` 成功，Agent 工具的子代理改父回合刚改过的任务不阻塞（F2）；同进程、跨进程取消时已落库消息不重复、在途文本补写一次、tool_use 成对；事件流被删时仍正确收尾；召回在续跑时幂等；`test_turn_cancel_pg.py`、`test_turn_lease_pg.py`、`test_cancel_partial.py`、`test_runtime_cancel_branch.py` 按新语义更新；react_loop、role_context、memory_port 主 Agent 情况重新生成，model_request 复核。**已完成**：0e505a5..1c42884（0e505a5 入史处改写重复的 tool_use id，见 §7.1；5d71e2a 本体；47f01b5 消息列表 in_flight 与 stream_offset；1c42884 `tests/test_lead_uow_pg.py`）。实现见 §7.3「第 6 步已收口」与 `runtime/lead.py`、`runtime/scripts/turn.py`；tool_review 一并重新生成（§17）；本体一次提交：账本、执行体、过渡层删除互相依赖，拆开的中间状态跑不起来。与初稿的出入：租约过期的 running 回合本步起由调度器认领续跑（初稿放第 7 步）——续跑要的阶段与账本本步已就位，回收器只剩恢复中断的 awaiting_interaction 与启动时的旧式无租约 running，run_reaper_loop 与配置第 7 步删；挂起时执行尝试次数清零，审批多的回合不被误判为 crash_loop；召回的冻结写取轮次行 FOR UPDATE（改 memory_context_id，唯一键列），其余检查点仍是 NO KEY UPDATE；半截回答草稿带所属模型调用最早的建块 offset（工具结果随调用），整次调用要么已落库要么在途；未完成标记只加给 failed 与 needs_attention，取消的回合内容已按水位补齐、不加；子代理的账本写本步不带围栏（第 9 步根围栏）；会话端口的 TurnContextStore、CompactSnapshotWriter 与 `load_context_for_turn` 退役（本轮上下文改读脚本 `turn_context`），PartialLoader 仍随跨进程取消保留到第 10 步；只剩自动回合用 LeadInbox 排空收件（第 7 步删） |
 
-| 7 输入队列、后继回合与回合调度 | session_inputs 与入队握手（§8.3）；终态脚本建后继回合；准入只建 queued 回合；调度器认领回合并按阶段回收（§6.3）；关停改交还租约；P1 定下的发言语义；删 wake_lead、`_pending_wakes`、sweep、run_reaper_loop、`AGENTOS_RUN_REAPER_INTERVAL_SECONDS` | 依赖第 6 步的阶段与账本；唤醒链路整体替换，一次切换 | 两条连接加栅栏分别构造「入队先 / 终态先」两种交错：输入都被认领、没有滞留；空闲会话两个并发入队只建一个回合；每个阶段各杀一次执行，回收动作符合 §6.3；attempt 到上限转 failed；21 条输入分两批；关停后另一进程 2 秒内续跑；agent_service 黄金按 P1 处理 |
+| 7 输入队列、后继回合与回合调度 | session_inputs 与入队握手（§8.3）；终态脚本建后继回合；准入只建 queued 回合；调度器认领回合并按阶段回收（§6.3）；关停改交还租约；P1 定下的发言语义；删 wake_lead、`_pending_wakes`、sweep、run_reaper_loop、`AGENTOS_RUN_REAPER_INTERVAL_SECONDS` | 依赖第 6 步的阶段与账本；唤醒链路整体替换，一次切换 | 两条连接加栅栏分别构造「入队先 / 终态先」两种交错：输入都被认领、没有滞留；空闲会话两个并发入队只建一个回合；每个阶段各杀一次执行，回收动作符合 §6.3；attempt 到上限转 failed；21 条输入分两批；关停后另一进程 2 秒内续跑；agent_service 黄金按 P1 处理。**已完成**：0bed0b9..5cd7d81（前置 ee1af2d 测试专用库；0bed0b9 关停交还 lead 回合租约；42e1dfc 本体；5cd7d81 `tests/test_input_queue_pg.py`）。实现见 §8.2～§8.5、§9 的「第 7 步已实现」。与初稿的出入：后继回合先按确定性 ID 查、再在 SAVEPOINT 里插入（撞写者槽不建），不用 `ON CONFLICT DO NOTHING`；用户发言一律写 session_inputs（新回合的起始发言也是立即消费的一条输入）；加锁顺序定为「轮次行 → 会话行」，人工交互路径的会话行互斥（第 8 步前）先锁活跃轮次；遗留的无租约 running 回合与恢复中途失联的交互回合改由调度器认领时就地收尾（不再只在启动时回收）；租约过期的 Workflow 回合按中断收尾、第 9 步前不续跑；跟随方对 queued 与中断待续跑的回合继续等、不合成 run_end；queued 回合可以取消；UserPromptSubmit 仍只对回合起始消息执行（§8.1） |
 | 8 审批挂起与恢复 | §11：挂起脚本、决定脚本 CAS、恢复由调度器认领后锁外执行 | 依赖第 7 步的回合调度 | 执行已批准工具期间取消接口 2 秒内返回（F1）；工具执行中杀掉执行，never 工具不再执行、运行 needs_attention；同一决定并发提交两次只生效一次；重复插入意图撞唯一键 |
 | 9 子代理与 Workflow | 闸门前移、建记录即提交、子运行沿用根围栏、Agent 工具传 fence、Workflow 成员各走自己的写、路由与汇总脚本外调用 | 依赖第 6 步的工具账本与围栏 | 闸门占满时排队的子代理不占连接（F4）；顺序成员结束后回合没有未提交写入（F5）；根运行失租后子运行下一次写抛 LeaseLostError；子代理被取消后运行记录 interrupted；react_loop 的子代理、委派情况重新生成 |
 | 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法（过渡计数器登记清空，含 main 建表开关 create_all 的既有 1 处）；R6 白名单清零（R7 已在第 2 步清零）；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单、过渡计数为空通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外） |

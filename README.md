@@ -91,6 +91,10 @@ curl -N -X POST http://127.0.0.1:8000/api/sessions/messages \
 `mode_slug`（standard / turbo）和 `thinking_effort`（fast / low / medium / high / xhigh / max），
 Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
+会话有执行中（含等待人工交互、排队待执行）的轮次时再发消息不会被拒绝：发言排进该轮次，在它的下一个轮次边界入史；
+越过最后一个边界的由轮次结束时自动建的后继轮次处理。此时流的第一帧是 `input_queued`（带 `turn_id` 与 `input_id`），
+随后按订阅接口的语义跟随该轮次（`run_snapshot` → 后续事件 → `run_end`）。要中止当前轮次用取消接口，排队的发言照常处理。
+
 ### SSE 事件
 
 每帧是一行 `data: <JSON>`，事件类型放在 `type` 字段；长时间没有事件时会发 `: heartbeat` 注释行保活。
@@ -98,7 +102,7 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 | 类别 | type | 说明 |
 |---|---|---|
-| 执行边界（RunEvent） | `run_started`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted，读到它即结束 |
+| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束 |
 | 会话级（RuntimeEvent） | `session_ready`、`task_snapshot` | 会话元信息；任务全量快照 |
 | 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress` | 带 `session_id`、`actor`、`sequence` |
 
@@ -115,7 +119,7 @@ data: {"type":"text_delta","session_id":1,"actor":{"role":"orchestrator","name":
 
 - `GET /api/sessions/{session_id}/active-turn`：查询最新轮次和执行状态（含队友消息触发的自动回合）。
 - `GET /api/sessions/{session_id}/turns/{turn_id}/subscription`：断线重连。先发一帧 `run_snapshot`，再接着推送后续事件。
-- `POST /api/sessions/{session_id}/turns/{turn_id}/cancel`：取消执行中的轮次。
+- `POST /api/sessions/{session_id}/turns/{turn_id}/cancel`：取消执行中或排队待执行的轮次；已排队的发言不受影响，由后继轮次处理。
 - `POST /api/interactions/sessions/{session_id}/requests/{request_id}/resolve`：答复人工交互，恢复执行。
 - `GET /api/teams/stream?session_id=`：会话团队通知流，推送 `team_activation`（队友开始一次激活，带
   `activation_id`）与 `team_lead_turn`（队友消息触发的 lead 自动回合，带 `turn_id`），每帧带 `cursor`，
