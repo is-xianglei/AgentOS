@@ -13,7 +13,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -309,9 +309,11 @@ async def test_local_cancel_during_tool_saves_partial_atomically(
     assert_replayable(messages)
 
 
-async def test_shutdown_cancel_saves_partial_and_marks_failed(
+async def test_shutdown_hands_back_lease_without_terminal(
     pg, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """进程关闭不写终态:轮次仍是 running,租约到期时间置为当前(持有者不变),在途内容不补写、不写 run_end,
+    其他进程的调度器随即按最后提交的阶段续跑(§6.3)。"""
     shared, ids = pg
     store = LocalRunEventStore(maxlen=5000)
     _wire(monkeypatch, shared, store)
@@ -324,20 +326,18 @@ async def test_shutdown_cancel_saves_partial_and_marks_failed(
         blocked.set()
         await asyncio.Event().wait()
 
-    await _launch(shared, session_id, turn_id, script)
+    owner = await _launch(shared, session_id, turn_id, script)
     await blocked.wait()
     await execution.shutdown_executions(timeout=3)
 
-    assert await _rows(shared, session_id) == [
-        ("user", "问题"),
-        ("assistant", [{"kind": "text", "text": "进程关闭前写了一半"}]),
-    ]
+    assert await _rows(shared, session_id) == [("user", "问题")]
     turn = await _turn(shared, turn_id)
-    assert turn.status == "interrupted" and turn.lease_owner is None
-    assert await _session_status(shared, session_id) == "failed"
-    run_end = (await _entries(store, turn_id))[-1]
-    assert (run_end["type"], run_end["status"]) == ("run_end", "interrupted")
-    assert "cancelled" not in run_end
+    assert (turn.status, turn.lease_owner) == ("running", owner)
+    async with shared.session() as db:
+        expired = await db.scalar(select(func.clock_timestamp() >= turn.lease_expires_at))
+    assert expired
+    assert await _session_status(shared, session_id) == "running"
+    assert all(event["type"] != "run_end" for event in await _entries(store, turn_id))
 
 
 async def test_local_cancel_without_new_text_creates_no_message(

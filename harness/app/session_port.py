@@ -290,8 +290,12 @@ class TurnLeaseStore(Protocol):
         *,
         partial: list[MessageDraft] | None = None,
         interrupted_session_status: str = "failed",
-    ) -> TurnTermination:
-        """持有者收尾：为 run_end 分配 offset；轮次仍是 running 时先补写 partial 再按中断收尾。"""
+        hand_back: bool = False,
+    ) -> TurnTermination | None:
+        """持有者收尾：为 run_end 分配 offset；轮次仍是 running 时先补写 partial 再按中断收尾。
+
+        hand_back（进程关闭）且仍是 running 时只交还租约、返回 None，由调度器续跑。
+        """
         ...
 
     async def release_turn_lease(self, turn_id: UUID, owner: str) -> None:

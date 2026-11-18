@@ -71,7 +71,7 @@ async def lifespan(app: FastAPI):
         with contextlib.suppress(asyncio.CancelledError):
             await reaper
         # 先停认领,再停止接收新执行(收尾中的执行体可能还会唤醒 lead),再取消本进程执行:
-        # lead 回合走取消路径收尾,队友激活交还租约由其他进程或重启后续跑,之后才关闭连接池。
+        # 没走到终态的 lead 回合与队友激活都只交还租约,由其他进程或重启后续跑,之后才关闭连接池。
         await scheduler.stop()
         stop_accepting_executions()
         await shutdown_executions()

@@ -218,7 +218,8 @@ class DatabaseSessionStore:
         *,
         partial: list[MessageDraft] | None = None,
         interrupted_session_status: str = "failed",
-    ) -> TurnTermination:
+        hand_back: bool = False,
+    ) -> TurnTermination | None:
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).finish_turn_execution(
                 session_id,
@@ -226,6 +227,7 @@ class DatabaseSessionStore:
                 owner,
                 partial=partial,
                 interrupted_session_status=interrupted_session_status,
+                hand_back=hand_back,
             )
         )
 

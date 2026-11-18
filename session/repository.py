@@ -509,6 +509,16 @@ class SessionRepository:
         # 本次预留的区间是 [last_offset - count + 1, last_offset]。
         return last_offset - count + 1
 
+    def hand_back_turn_lease(self, turn_id: UUID, owner: str) -> bool:
+        """交还租约:到期时间置为当前(持有者不变),调度器随即可以认领续跑;返回是否交还。"""
+        stmt = (
+            update(SessionTurnRecord)
+            .where(SessionTurnRecord.id == turn_id, SessionTurnRecord.lease_owner == owner)
+            .values(lease_expires_at=_db_clock())
+            .execution_options(synchronize_session=False)
+        )
+        return (self.db.execute(stmt).rowcount or 0) > 0
+
     def get_turn_lease_owner(self, turn_id: UUID) -> str | None:
         stmt = select(SessionTurnRecord.lease_owner).where(SessionTurnRecord.id == turn_id)
         return self.db.execute(stmt).scalar_one_or_none()

@@ -149,9 +149,12 @@ def _make_store(leases: _Leases) -> type:
             *,
             partial=None,
             interrupted_session_status="failed",
+            hand_back=False,
         ):
             await self.verify_turn_lease(turn_id, owner)
             turn = leases.turns[turn_id]
+            if hand_back and turn.status == "running":
+                return None
             if turn.status == "running":
                 leases.partials[turn_id] = list(partial or [])
                 turn.status = "interrupted"

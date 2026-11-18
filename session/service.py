@@ -1038,16 +1038,22 @@ class SessionService:
         *,
         partial: list[MessageDraft] | None = None,
         interrupted_session_status: str = "failed",
-    ) -> TurnTermination:
-        """持有者收尾:为 run_end 分配 offset;仍是 running 时按中断收尾。
+        hand_back: bool = False,
+    ) -> TurnTermination | None:
+        """持有者收尾:为 run_end 分配 offset;仍是 running 时按中断收尾,或交还租约。
 
-        仍是 running 说明执行被取消或中途退出:执行体按步落库,同一事务里只补写落库水位之后的在途内容(partial),
+        hand_back(进程关闭)且仍是 running:只把租约到期时间置为当前,返回 None,不写终态与 run_end;
+        其他进程的调度器随即按最后提交的阶段续跑(§6.3)。
+        其余仍是 running 说明执行被取消或中途退出:执行体按步落库,同一事务里只补写落库水位之后的在途内容(partial),
         再给悬空的 tool_use 补配对结果、账本里执行中的记录改 unknown,轮次 interrupted、
         会话改 interrupted_session_status(用户取消为 idle、终态原因 user_cancelled;其余为 failed)。
         租约在 run_end 写入 Stream 之后才由 release_turn_lease 清除,
         保证下一次执行的事件一定排在本次 run_end 之后。
         """
         session, turn = self.lock_owned_turn(session_id, turn_id, owner)
+        if hand_back and turn.status == "running":
+            self.repo.hand_back_turn_lease(turn_id, owner)
+            return None
         if turn.status == "running":
             cancelled = interrupted_session_status == "idle"
             self._save_partial(turn, partial or [])

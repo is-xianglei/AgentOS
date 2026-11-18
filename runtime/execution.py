@@ -7,9 +7,10 @@
 → 任务用独立 AsyncSessionLocal 执行 body,事件经 RunStreamBus 写入事件流 → 收尾时
 刷出合并缓冲、在租约内为 run_end 分配 offset 并写入、设置 EXPIRE、最后清除租约。
 
-谁清除租约谁负责终态与 run_end:正常结束、本进程的用户取消与进程关闭由持有者自己写
+谁清除租约谁负责终态与 run_end:正常结束与本进程的用户取消由持有者自己写
 (取消时连同在途内容一起提交);跨进程取消、本地收尾超时与回收由清除方补写,
-持有者发现租约丢失后即被隔离,不再写入任何消息、状态或事件。
+持有者发现租约丢失后即被隔离,不再写入任何消息、状态或事件。进程关闭不写终态:没走到终态的运行
+只交还租约(到期时间置为当前),其他进程的调度器随即按最后提交的阶段续跑(§6.3)。
 lead 的执行体按步落库(docs/short-transaction-design.md §6.2),取消收尾只补写落库水位之后的在途内容,
 悬空的 tool_use 补「已取消」结果(§13.2);持有者崩溃、租约过期的回合由调度器认领续跑。
 """
@@ -51,7 +52,7 @@ OFFSET_RESERVATION = 64
 CANCEL_VISIBILITY_SECONDS = 0.25
 # 取消或关闭时等待本进程执行任务收尾的上限。
 LOCAL_STOP_TIMEOUT_SECONDS = 5.0
-# 本进程主动停止执行的原因:用户取消后会话回到 idle,进程关闭后会话标 failed。
+# 本进程主动停止执行的原因:用户取消后会话回到 idle;进程关闭只交还租约,由其他进程续跑。
 STOP_USER_CANCEL = "user_cancel"
 STOP_SHUTDOWN = "shutdown"
 
@@ -95,8 +96,8 @@ async def run_in_session[T](
 class RunTermination(Protocol):
     """持有者收尾的结果:执行的业务状态与为 run_end 分配的 offset。
 
-    offset 为 None 表示运行没走到终态、租约已交还(队友激活被取消或执行体异常退出),由调度器续跑,
-    事件流不写 run_end。
+    offset 为 None 表示运行没走到终态、租约已交还(进程关闭,或队友激活被取消、执行体异常退出),
+    由调度器续跑,事件流不写 run_end。
     """
 
     @property
@@ -104,6 +105,14 @@ class RunTermination(Protocol):
 
     @property
     def offset(self) -> int | None: ...
+
+
+@dataclass(frozen=True)
+class HandedBack:
+    """进程关闭时 lead 回合没走到终态:租约已交还,由调度器续跑,事件流不写 run_end。"""
+
+    status: str = "running"
+    offset: None = None
 
 
 class RunLeases(Protocol):
@@ -123,6 +132,7 @@ class RunLeases(Protocol):
         *,
         partial: list[MessageDraft],
         interrupted_session_status: str,
+        hand_back: bool,
     ) -> RunTermination: ...
 
     async def release(self, run_id: UUID, owner: str) -> None: ...
@@ -154,17 +164,22 @@ class TurnLeases:
         *,
         partial: list[MessageDraft],
         interrupted_session_status: str,
-    ) -> TurnTermination:
-        return await run_in_session(
+        hand_back: bool,
+    ) -> RunTermination:
+        termination = await run_in_session(
             lambda store: store.finish_turn_execution(
                 session_id,
                 run_id,
                 owner,
                 partial=partial,
                 interrupted_session_status=interrupted_session_status,
+                hand_back=hand_back,
             ),
             commit=True,
         )
+        if termination is None:
+            return HandedBack()
+        return termination
 
     async def release(self, run_id: UUID, owner: str) -> None:
         await run_in_session(
@@ -208,6 +223,7 @@ class ActivationLeases:
         *,
         partial: list[MessageDraft],
         interrupted_session_status: str,
+        hand_back: bool,
     ) -> RunTermination:
         return await self._run(
             lambda team: team.finish_activation_execution(run_id, owner), commit=True
@@ -272,7 +288,7 @@ class _Execution:
 
 # 进程内注册表:同一 turn 不重复启动,任务结束由 done 回调移除。
 _executions: dict[UUID, _Execution] = {}
-# 进程关闭开始后不再启动新执行:收尾中的执行体可能还会唤醒 lead,租约留给其他进程续跑或回收。
+# 进程关闭开始后不再启动新执行:租约留给其他进程续跑。
 _shutting_down = False
 
 
@@ -444,11 +460,11 @@ async def _finish(execution: _Execution) -> None:
     if execution.lease_lost:
         # 被隔离(回收、接管或跨进程取消已清除租约):不写任何消息、状态或事件。
         return
-    if execution.interrupted:
+    if execution.interrupted and execution.stop_reason != STOP_SHUTDOWN:
         partial = _local_partial(execution)
     else:
         partial = []
-    # 用户取消后会话回到 idle 可继续对话;其余中断(如进程关闭)标 failed。
+    # 用户取消后会话回到 idle 可继续对话;进程关闭只交还租约;其余中断标 failed。
     cancelled = execution.stop_reason == STOP_USER_CANCEL
     if cancelled:
         interrupted_session_status = "idle"
@@ -461,6 +477,7 @@ async def _finish(execution: _Execution) -> None:
             execution.owner,
             partial=partial,
             interrupted_session_status=interrupted_session_status,
+            hand_back=execution.stop_reason == STOP_SHUTDOWN,
         )
     except LeaseLostError:
         logger.info("执行收尾时租约已被清除，run_end由清除方负责", extra={"turn_id": turn_key})
@@ -592,7 +609,7 @@ def stop_accepting_executions() -> None:
 
 
 async def shutdown_executions(timeout: float = LOCAL_STOP_TIMEOUT_SECONDS) -> None:
-    """进程退出:停止本进程全部执行,让它们走取消路径保存半截回答、收尾并清除租约。"""
+    """进程退出:停止本进程全部执行;没走到终态的运行交还租约,其他进程的调度器随即续跑。"""
     executions: list[_Execution] = []
     tasks: list[asyncio.Task[None]] = []
     for execution in _executions.values():
