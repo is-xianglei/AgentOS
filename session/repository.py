@@ -697,8 +697,19 @@ class SessionRepository:
             stmt = stmt.with_for_update(read=True, key_share=True)
         return self.db.execute(stmt).scalar_one_or_none()
 
-    def add_input(self, session_id: int, user_id: int, content: str) -> SessionInputRecord:
-        record = SessionInputRecord(session_id=session_id, user_id=user_id, content=content)
+    def add_input(
+        self,
+        session_id: int,
+        user_id: int,
+        content: str,
+        additional_context: str | None = None,
+    ) -> SessionInputRecord:
+        record = SessionInputRecord(
+            session_id=session_id,
+            user_id=user_id,
+            content=content,
+            additional_context=additional_context,
+        )
         self.db.add(record)
         self.db.flush()
         self.db.refresh(record)
@@ -711,6 +722,23 @@ class SessionRepository:
             .execution_options(populate_existing=True)
         )
         return self.db.scalars(stmt).first()
+
+    def input_contexts(self, message_ids: list[int]) -> dict[int, list[str]]:
+        """这些消息认领的输入里 UserPromptSubmit 给出的附加上下文：消息 ID → 按到达先后的附加上下文。"""
+        if not message_ids:
+            return {}
+        stmt = (
+            select(SessionInputRecord.consumed_message_id, SessionInputRecord.additional_context)
+            .where(
+                SessionInputRecord.consumed_message_id.in_(message_ids),
+                SessionInputRecord.additional_context.is_not(None),
+            )
+            .order_by(SessionInputRecord.created_at, SessionInputRecord.id)
+        )
+        contexts: dict[int, list[str]] = {}
+        for message_id, context in self.db.execute(stmt):
+            contexts.setdefault(message_id, []).append(context)
+        return contexts
 
     def has_pending_input(self, session_id: int) -> bool:
         stmt = select(

@@ -382,7 +382,6 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> 
             ToolCall(id="t2", tool_name="Read", arguments={"file_path": "b"}),
         ],
         done_ids,
-        None,
         default_tool_budget(),
     )
 

@@ -25,6 +25,8 @@ db.commit 换成逐个工作单元的记账（回合围栏、阶段推进、工�
 终态脚本在同一事务里检查未消费输入建后继回合（锁轮次行、SAVEPOINT 与认领的记账），回合完成后不再唤醒 lead
 （LeadWaker 删除）；队友转空闲、失败时给 lead 的提示从 LeadWake 换成入队握手建出的 lead 回合的 WakeHint。
 替身随之换成新的数据层方法（会话域的输入、团队域的 lead 收件锁与标已读、按 ID 读轮次、同步会话的 SAVEPOINT）。
+§18 第 8 步前置提交按同一条重新生成：UserPromptSubmit 改为在提交发言的请求里对每条输入执行一次，附加上下文随输入
+落库，挂起冻结的续跑状态不再带 additional_context（恢复情况的附加上下文改由起始发言的输入给出）；请求逐字不变。
 """
 
 import hashlib
@@ -961,6 +963,12 @@ class _Fakes:
         """历史消息所属轮次的状态：本会话之前的消息不属于任何轮次。"""
         return {}
 
+    def input_contexts(self, message_ids: list[int]) -> dict[int, list[str]]:
+        """本轮认领的输入带的 UserPromptSubmit 附加上下文：恢复的情况里起始发言带了一段。"""
+        if self.resume is None or _STARTED_MESSAGE_ID not in message_ids:
+            return {}
+        return {_STARTED_MESSAGE_ID: [_ADDITIONAL]}
+
     def add_snapshot(
         self,
         session_id: int,
@@ -1225,7 +1233,6 @@ class _Fakes:
                 "assistant_message_id": _ASSISTANT_MESSAGE_ID,
                 "pending": pending,
                 "done_tool_use_ids": list(self.resume.done),
-                "additional_context": _ADDITIONAL,
                 "tool_budget": deepcopy(_RESUME_BUDGET),
             },
         )
@@ -1536,6 +1543,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "turn_watermark": fakes.turn_watermark,
         "set_turn_phase": fakes.set_turn_phase,
         "turn_states": fakes.turn_states,
+        "input_contexts": fakes.input_contexts,
         "lock_active_turn": fakes.lock_active_turn,
         "lock_pending_inputs": fakes.lock_pending_inputs,
         "has_pending_input": fakes.has_pending_input,

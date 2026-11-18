@@ -463,6 +463,12 @@ class SessionInputRecord(Base):
         comment="发言用户ID",
     )
     content: Mapped[str] = mapped_column(Text, comment="发言原文")
+    # 提交发言时 UserPromptSubmit hook 执行一次的结果（§8.1）：组装模型请求时追加在入史的消息之后，不改写原文。
+    additional_context: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="UserPromptSubmit hook 给出的附加上下文,只进模型请求不改写原文,空表示没有",
+    )
     consumed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,

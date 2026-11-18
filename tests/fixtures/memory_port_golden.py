@@ -208,7 +208,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                       {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                       {'op': 'uow.read', 'script': 'load_turn_context'},
                                       {'op': 'session.turn_context',
-                                       'additional_context': None,
                                        'rendered_memories': '<relevant_memories '
                                                             'data-trust="historical-reference">\n'
                                                             '  <memory id="12" type="project" '
@@ -428,7 +427,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                            {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                            {'op': 'uow.read', 'script': 'load_turn_context'},
                                            {'op': 'session.turn_context',
-                                            'additional_context': None,
                                             'rendered_memories': '<relevant_memories '
                                                                  'data-trust="historical-reference">\n'
                                                                  '  <memory id="11" '
@@ -615,9 +613,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                           {'op': 'session.set_turn_phase', 'phase': 'model'},
                                           {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                           {'op': 'uow.read', 'script': 'load_turn_context'},
-                                          {'op': 'session.turn_context',
-                                           'additional_context': None,
-                                           'rendered_memories': None},
+                                          {'op': 'session.turn_context', 'rendered_memories': None},
                                           {'op': 'uow.write',
                                            'script': 'append_turn_message',
                                            'fence': {'kind': 'turn',
@@ -886,7 +882,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                              {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                              {'op': 'uow.read', 'script': 'load_turn_context'},
                                              {'op': 'session.turn_context',
-                                              'additional_context': None,
                                               'rendered_memories': ''},
                                              {'op': 'uow.write',
                                               'script': 'append_turn_message',
@@ -1217,7 +1212,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                               {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                               {'op': 'uow.read', 'script': 'load_turn_context'},
                                               {'op': 'session.turn_context',
-                                               'additional_context': None,
                                                'rendered_memories': '<relevant_memories '
                                                                     'data-trust="historical-reference">\n'
                                                                     '  <memory id="13" type="user" '
@@ -1521,9 +1515,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                             {'op': 'session.set_turn_phase', 'phase': 'model'},
                                             {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                             {'op': 'uow.read', 'script': 'load_turn_context'},
-                                            {'op': 'session.turn_context',
-                                             'additional_context': None,
-                                             'rendered_memories': ''},
+                                            {'op': 'session.turn_context', 'rendered_memories': ''},
                                             {'op': 'uow.write',
                                              'script': 'append_turn_message',
                                              'fence': {'kind': 'turn',
@@ -1666,9 +1658,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                          {'op': 'session.set_turn_phase', 'phase': 'model'},
                                          {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                          {'op': 'uow.read', 'script': 'load_turn_context'},
-                                         {'op': 'session.turn_context',
-                                          'additional_context': None,
-                                          'rendered_memories': None},
+                                         {'op': 'session.turn_context', 'rendered_memories': None},
                                          {'op': 'uow.write',
                                           'script': 'append_turn_message',
                                           'fence': {'kind': 'turn',
@@ -1838,9 +1828,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                           {'op': 'session.set_turn_phase', 'phase': 'model'},
                                           {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                           {'op': 'uow.read', 'script': 'load_turn_context'},
-                                          {'op': 'session.turn_context',
-                                           'additional_context': None,
-                                           'rendered_memories': None},
+                                          {'op': 'session.turn_context', 'rendered_memories': None},
                                           {'op': 'uow.write',
                                            'script': 'append_turn_message',
                                            'fence': {'kind': 'turn',
@@ -2021,9 +2009,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                           {'op': 'session.set_turn_phase', 'phase': 'model'},
                                           {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                           {'op': 'uow.read', 'script': 'load_turn_context'},
-                                          {'op': 'session.turn_context',
-                                           'additional_context': None,
-                                           'rendered_memories': None},
+                                          {'op': 'session.turn_context', 'rendered_memories': None},
                                           {'op': 'uow.write',
                                            'script': 'append_turn_message',
                                            'fence': {'kind': 'turn',
@@ -2236,7 +2222,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                  {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                                  {'op': 'uow.read', 'script': 'load_turn_context'},
                                                  {'op': 'session.turn_context',
-                                                  'additional_context': None,
                                                   'rendered_memories': None},
                                                  {'op': 'uow.write',
                                                   'script': 'append_turn_message',
@@ -2469,7 +2454,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                           {'op': 'uow.read',
                                                            'script': 'load_turn_context'},
                                                           {'op': 'session.turn_context',
-                                                           'additional_context': None,
                                                            'rendered_memories': None},
                                                           {'op': 'uow.write',
                                                            'script': 'append_turn_message',
@@ -2694,7 +2678,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                 {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                                 {'op': 'uow.read', 'script': 'load_turn_context'},
                                                 {'op': 'session.turn_context',
-                                                 'additional_context': None,
                                                  'rendered_memories': None},
                                                 {'op': 'uow.write',
                                                  'script': 'append_turn_message',
@@ -2907,7 +2890,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                      {'op': 'uow.read',
                                                       'script': 'load_turn_context'},
                                                      {'op': 'session.turn_context',
-                                                      'additional_context': None,
                                                       'rendered_memories': None},
                                                      {'op': 'uow.write',
                                                       'script': 'append_turn_message',
@@ -3222,7 +3204,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                        {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                        {'op': 'uow.read', 'script': 'load_turn_context'},
                                        {'op': 'session.turn_context',
-                                        'additional_context': None,
                                         'rendered_memories': '<relevant_memories '
                                                              'data-trust="historical-reference">\n'
                                                              '  <memory id="12" type="project" '
@@ -3457,9 +3438,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                     {'op': 'session.set_turn_phase', 'phase': 'model'},
                                     {'op': 'uow.commit', 'script': 'begin_turn_round'},
                                     {'op': 'uow.read', 'script': 'load_turn_context'},
-                                    {'op': 'session.turn_context',
-                                     'additional_context': None,
-                                     'rendered_memories': None},
+                                    {'op': 'session.turn_context', 'rendered_memories': None},
                                     {'op': 'uow.write',
                                      'script': 'append_turn_message',
                                      'fence': {'kind': 'turn',
@@ -3716,7 +3695,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                    'script': 'begin_turn_round'},
                                                   {'op': 'uow.read', 'script': 'load_turn_context'},
                                                   {'op': 'session.turn_context',
-                                                   'additional_context': '审批已通过，可以继续写周报。',
                                                    'rendered_memories': '<relevant_memories '
                                                                         'data-trust="historical-reference">\n'
                                                                         '  <memory id="11" '
@@ -4812,4 +4790,4 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                          'member_name': 'writer',
                                                          'outcome': 'idle'}}]}}
 
-EXPECTED_SHA256 = "a266fb756dd3e66d36dcd514e412c7ac9f9f5f4fc184dc4d266b97b47719acf7"
+EXPECTED_SHA256 = "85658c1d518f37551d033044619c49fbad94198a95831919f2fa28a98ac29e6b"

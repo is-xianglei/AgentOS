@@ -76,7 +76,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         *,
         session: SessionView,
         turn: TurnView,
-        additional_context: str | None,
         rendered_memories: str | None,
         role: Assistant,
         tools: ToolSet,
@@ -89,7 +88,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._session = session
         self._turn = turn
         self._session_id = session.id
-        self._additional_context = additional_context
         self._rendered_memories = rendered_memories
         self._role = role
         self._tools = tools
@@ -214,7 +212,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             self._assistant_message_id,
             list(reply.tool_calls),
             done_ids=[],
-            additional_context=self._additional_context,
             budget=self._budget,
         )
         if interaction is None:
@@ -236,10 +233,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         """加载本轮上下文：可压缩的历史在前，本轮消息在后；compact 为 True 时先压缩历史。"""
         execution = self._execution
         context = await execution.uow.read(
-            load_turn_context,
-            self._turn.id,
-            self._additional_context,
-            self._rendered_memories,
+            load_turn_context, self._turn.id, self._rendered_memories
         )
         # 本回合已落库的工具调用（恢复人工交互、续跑时含此前的）占用的 ID 不再分给模型的新调用。
         self._assembler.tool_ids.reserve(tool_use_ids(context.current))
@@ -336,7 +330,6 @@ async def run_lead_turn(
     execution: LeadExecution,
     session: SessionView,
     turn: TurnView,
-    additional_context: str | None,
     budget: ToolCallBudget | None = None,
 ) -> TurnLoopResult:
     """运行主 Agent 一个回合的 ReAct 循环,事件以协议形式 emit 到执行的事件流。
@@ -433,7 +426,6 @@ async def run_lead_turn(
         execution,
         session=session,
         turn=turn,
-        additional_context=additional_context,
         rendered_memories=rendered_memories,
         role=role,
         tools=active_tools,

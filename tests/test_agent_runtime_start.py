@@ -1,5 +1,6 @@
-"""AgentRuntime 准入:发言入队(建 queued 回合或注入活跃回合)并提交,提交之后才把唤醒提示交给调度器,
-准入本身不启动执行;恢复人工交互仍是认领原轮次的租约并提交后启动后台执行(第 8 步改)。"""
+"""AgentRuntime 准入:先按准入规则读一次目标会话并结束读事务,在事务之外执行 UserPromptSubmit,附加上下文随
+发言入队(建 queued 回合或注入活跃回合)并提交,提交之后才把唤醒提示交给调度器,准入本身不启动执行;
+恢复人工交互仍是认领原轮次的租约并提交后启动后台执行(第 8 步改)。"""
 
 from types import SimpleNamespace
 from typing import Any
@@ -45,8 +46,15 @@ class _SessionService:
         self.claim_conflict = claim_conflict
         self.claimed: tuple[Any, str] | None = None
 
-    async def admit_message(self, session_id, content, user_id, workspace_id, agent_id):
+    async def message_mode(
+        self, session_id, user_id, workspace_id, agent_id, team_definition_id, model_options
+    ):
+        self.log.calls.append("mode")
+        return (model_options or {}).get("mode_slug", "standard")
+
+    async def admit_message(self, session_id, content, user_id, workspace_id, agent_id, **kwargs):
         self.log.calls.append("admit")
+        self.admitted = kwargs
         injected = session_id is not None
         return SimpleNamespace(
             session=SimpleNamespace(id=42),
@@ -98,7 +106,7 @@ async def test_start_commits_queued_turn_then_hints_scheduler(
 
     handle = await runtime.start(None, "你好")
 
-    assert log.calls == ["admit", "commit", "hint"]
+    assert log.calls == ["mode", "commit", "admit", "commit", "hint"]
     assert runtime.hints.wakes == [WakeHint("turn", service.turn.id)]
     assert (handle.turn_id, handle.session_id, handle.start_offset) == (service.turn.id, 42, 0)
     assert (handle.start_cursor, handle.input_id) == ("0-0", None)
@@ -115,8 +123,53 @@ async def test_start_injects_into_active_turn_without_hint(
 
     handle = await runtime.start(42, "补一句")
 
-    assert log.calls == ["admit", "commit"]
+    assert log.calls == ["mode", "commit", "admit", "commit"]
     assert (handle.turn_id, handle.start_offset, handle.input_id) == (service.turn.id, 7, 3)
+
+
+async def test_start_runs_prompt_hook_outside_transaction_and_enqueues_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UserPromptSubmit 在读事务结束之后、入队之前执行一次,附加上下文作为输入的数据交给准入(§8.1);
+    新会话还没有 ID,hook 收到的 session_id 为 None。"""
+    log = _Log()
+    service = _SessionService(log)
+    runtime = _runtime(log, service)
+    seen: list[tuple[Any, str]] = []
+
+    async def hook(session_id: Any, content: str) -> str:
+        log.calls.append("hook")
+        seen.append((session_id, content))
+        return "附加"
+
+    monkeypatch.setattr(agent_module, "apply_user_prompt_hooks", hook)
+
+    await runtime.start(None, "你好")
+    await runtime.start(42, "补一句")
+
+    assert log.calls == [
+        *("mode", "commit", "hook", "admit", "commit", "hint"),
+        *("mode", "commit", "hook", "admit", "commit"),
+    ]
+    assert seen == [(None, "你好"), (42, "补一句")]
+    assert service.admitted == {"additional_context": "附加"}
+
+
+async def test_start_skips_prompt_hook_in_turbo_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """极速模式不执行 UserPromptSubmit:准入不带附加上下文。"""
+    log = _Log()
+    service = _SessionService(log)
+    runtime = _runtime(log, service)
+    monkeypatch.setattr(agent_module, "apply_user_prompt_hooks", _unexpected_hook)
+
+    await runtime.start(42, "补一句", model_options={"mode_slug": "turbo"})
+
+    assert "hook" not in log.calls
+    assert service.admitted == {"model_options": {"mode_slug": "turbo"}}
+
+
+async def _unexpected_hook(*args: Any) -> None:
+    raise AssertionError("极速模式不应执行 UserPromptSubmit")
 
 
 async def test_start_resume_claims_existing_turn_after_saving_response(

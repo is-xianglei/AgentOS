@@ -361,7 +361,6 @@ async def test_mcp_approval_payload_and_continuation_refs(monkeypatch: pytest.Mo
         "assistant_message_id",
         "pending",
         "done_tool_use_ids",
-        "additional_context",
         "tool_budget",
         "mcp_refs",
     }

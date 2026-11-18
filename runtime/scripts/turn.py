@@ -78,13 +78,9 @@ def load_turn_start(db: Session, session_id: int, turn_id: UUID) -> TurnStart:
     return SessionService(db).turn_start(session_id, turn_id)
 
 
-def load_turn_context(
-    db: Session,
-    turn_id: UUID,
-    additional_context: str | None,
-    rendered_memories: str | None,
-) -> TurnContext:
-    return SessionService(db).turn_context(turn_id, additional_context, rendered_memories)
+def load_turn_context(db: Session, turn_id: UUID, rendered_memories: str | None) -> TurnContext:
+    """本轮上下文：本轮认领的输入带的 UserPromptSubmit 附加上下文按输入取出、追加在各自入史的消息之后（§8.1）。"""
+    return SessionService(db).turn_context(turn_id, rendered_memories)
 
 
 def read_task_snapshot(db: Session, session_id: int, reason: str) -> RuntimeEvent:

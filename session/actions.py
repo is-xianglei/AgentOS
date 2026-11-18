@@ -89,6 +89,7 @@ class DatabaseSessionStore:
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
         team_definition_id: int | None = None,
+        additional_context: str | None = None,
     ) -> Admission:
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).admit_message(
@@ -100,6 +101,22 @@ class DatabaseSessionStore:
                 workflow_id,
                 model_options,
                 team_definition_id,
+                additional_context,
+            )
+        )
+
+    async def message_mode(
+        self,
+        session_id: int | None,
+        user_id: int,
+        workspace_id: int,
+        agent_id: int | None = None,
+        team_definition_id: int | None = None,
+        model_options: dict[str, Any] | None = None,
+    ) -> str:
+        return await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).message_mode(
+                session_id, user_id, workspace_id, agent_id, team_definition_id, model_options
             )
         )
 

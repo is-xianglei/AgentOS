@@ -690,6 +690,8 @@ class _Fakes:
         self.snapshot = snapshot
         self.skills = ""
         self.plan: str | None = None
+        # 起始发言带的 UserPromptSubmit 附加上下文（随输入落库，组装本轮上下文时追加）。
+        self.input_context: str | None = None
         self.member: SimpleNamespace | None = None
         self.history_rows: list[tuple[str, Any]] = []
         self.inbox: tuple[str, ...] = ()
@@ -709,6 +711,12 @@ class _Fakes:
     def turn_states(self, turn_ids: set[UUID]) -> dict[UUID, tuple[str, bool]]:
         """历史消息所属轮次的状态：历史消息不属于任何轮次。"""
         return {}
+
+    def input_contexts(self, message_ids: list[int]) -> dict[int, list[str]]:
+        """本轮认领的输入带的 UserPromptSubmit 附加上下文：只有起始发言可能带。"""
+        if self.input_context is None or _STARTED_MESSAGE_ID not in message_ids:
+            return {}
+        return {_STARTED_MESSAGE_ID: [self.input_context]}
 
     def latest_snapshot(self, session_id: int) -> Any:
         self.world.record("session.latest_snapshot", session_id=session_id)
@@ -990,6 +998,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "get_turn",
         "set_turn_phase",
         "turn_states",
+        "input_contexts",
         "lock_pending_inputs",
     ):
         monkeypatch.setattr(SessionRepository, name, getattr(fakes, name))
@@ -1021,6 +1030,7 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     fakes = _Fakes(world, rows, snapshot)
     fakes.skills = case.skills
     fakes.plan = case.plan
+    fakes.input_context = case.additional_context
     fakes.continuations = case.stop_continuations
     _install(monkeypatch, fakes, {"max_tool_iterations": case.max_tool_iterations})
     runtime = make_agent_runtime(
@@ -1058,7 +1068,7 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     uow = RecordingUnitOfWork(world.record, SimpleNamespace(), bus)
     with _capture_logs() as logs:
         result = await run_lead_loop(
-            runtime, session, turn, case.additional_context, uow=uow, bus=bus
+            runtime, session, turn, uow=uow, bus=bus
         )
     return _main_observation(world, logs, result)
 

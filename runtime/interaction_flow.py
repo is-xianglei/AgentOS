@@ -1,6 +1,6 @@
 """主 Agent 的人工交互流程：保存响应、取消暂停点、恢复的前半段（应用已保存的响应）。
 
-挂起由执行体经挂起脚本完成（runtime/scripts/turn.py 的 suspend_turn）：剩余工具、已完成的调用、附加上下文与
+挂起由执行体经挂起脚本完成（runtime/scripts/turn.py 的 suspend_turn）：剩余工具、已完成的调用与
 工具预算冻结进 continuation，恢复时据此还原。待执行的调用里有作用域工具（MCP）时，continuation 另带 mcp_refs
 冻结它们的路由快照，恢复时与重新解析出的工具逐个核对，工具已变的调用不执行。
 
@@ -63,7 +63,6 @@ class ResumeBatch:
     tool_calls: list[ToolCall]
     done_ids: list[str]
     approved: ToolCall | None
-    additional_context: str | None
     budget: ToolCallBudget
     expected_routes: Mapping[str, Any]
 
@@ -411,7 +410,6 @@ class InteractionFlow:
             tool_calls=tool_calls,
             done_ids=done_ids,
             approved=approved,
-            additional_context=pending.get("additional_context"),
             budget=self.restored_budget(suspension),
             expected_routes=expected_routes,
         )

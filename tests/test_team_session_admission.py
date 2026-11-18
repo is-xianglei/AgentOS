@@ -337,6 +337,10 @@ class _Sessions:
     def __init__(self, log: _Log) -> None:
         self.log = log
 
+    async def message_mode(self, session_id, user_id, workspace_id, *args: Any) -> str:
+        self.log.calls.append(("mode", session_id))
+        return "standard"
+
     async def admit_message(self, session_id, content, user_id, workspace_id, agent_id, **kwargs):
         self.log.calls.append(("prepare", (session_id, agent_id, kwargs)))
         turn_id = uuid4()
@@ -419,10 +423,14 @@ async def test_start_new_team_session_seeds_roster_inside_admission(
 
     await _start_runtime(log).start(None, "开工", team_definition_id=5)
 
-    assert [op for op, _ in log.calls] == ["roster", "prepare", "seed", "commit", "hint"]
+    # 名单与目标会话在读事务里校验，结束读事务、执行 UserPromptSubmit 之后才建会话与预建团队。
+    assert [op for op, _ in log.calls] == [
+        *("roster", "mode", "commit"),
+        *("prepare", "seed", "commit", "hint"),
+    ]
     assert log.calls[0][1] == (5, _WORKSPACE_ID)
-    assert log.calls[1][1] == (None, None, {"team_definition_id": 5})
-    assert log.calls[2][1] == (
+    assert log.calls[3][1] == (None, None, {"team_definition_id": 5})
+    assert log.calls[4][1] == (
         42,
         {"team_name": "周报小组", "members": roster.members, "creator_id": "3"},
     )

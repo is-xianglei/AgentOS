@@ -18,6 +18,9 @@ docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（数据
 §18 第 7 步按同一条重新生成：轮次边界改为合并认领用户发言与 lead 收件（会话域的输入队列），终态脚本在同一事务里
 锁轮次行写终态，再检查未消费输入建后继回合；队友转空闲时给 lead 的提示从 LeadWake 换成入队握手建出的 lead 回合的
 WakeHint。记忆的观测（召回与继承的查询参数、系统指令与消息、入队参数）不变。
+§18 第 8 步前置提交按同一条重新生成：UserPromptSubmit 改为在提交发言的请求里对每条输入执行一次，附加上下文随输入
+落库、组装本轮上下文时按输入取出，读本轮上下文的观测随之不再带 additional_context 参数（恢复情况的附加上下文改由
+起始发言的输入给出）；发给模型的消息逐字不变。
 """
 
 import hashlib
@@ -607,6 +610,8 @@ class _Fakes:
         self.world = world
         self.script = script
         self.inbox_claimed = False
+        # 起始发言带的 UserPromptSubmit 附加上下文（随输入落库，组装本轮上下文时追加）。
+        self.input_context: str | None = None
 
     # ---- 记忆召回仓储 ----
 
@@ -834,17 +839,9 @@ class _Fakes:
         session.status = status
         return session
 
-    def turn_context(
-        self,
-        turn_id: UUID,
-        additional_context: str | None = None,
-        rendered_memories: str | None = None,
-    ) -> TurnContext:
-        self.world.record(
-            "session.turn_context",
-            additional_context=additional_context,
-            rendered_memories=rendered_memories,
-        )
+    def turn_context(self, turn_id: UUID, rendered_memories: str | None = None) -> TurnContext:
+        self.world.record("session.turn_context", rendered_memories=rendered_memories)
+        additional_context = self.input_context
         history: list[dict[str, Any]] = [
             {"role": role, "content": deepcopy(content)} for _, role, content in _HISTORY_ROWS
         ]
@@ -942,10 +939,7 @@ class _Fakes:
             id=_SUSPENSION_ID,
             status="resuming",
             turn_id=_TURN_ID,
-            continuation_payload={
-                "tool_budget": {"total_limit": 12, "per_tool_limit": 3},
-                "additional_context": _ADDITIONAL_CONTEXT,
-            },
+            continuation_payload={"tool_budget": {"total_limit": 12, "per_tool_limit": 3}},
         )
 
     def mark_suspension_resolved(self, suspension_id: UUID) -> None:
@@ -954,7 +948,7 @@ class _Fakes:
     async def apply_decision(
         self, session_id: int, turn: Any, request: Any, suspension: Any
     ) -> ResumeBatch:
-        """恢复的前半段：响应已应用，本批工具都已有结果，交回附加上下文与恢复的预算。"""
+        """恢复的前半段：响应已应用，本批工具都已有结果，交回恢复的预算。"""
         self.world.record("runtime.apply_interaction")
         return ResumeBatch(
             suspension_id=suspension.id,
@@ -962,7 +956,6 @@ class _Fakes:
             tool_calls=[],
             done_ids=[],
             approved=None,
-            additional_context=suspension.continuation_payload["additional_context"],
             budget=InteractionFlow.restored_budget(suspension),
             expected_routes={},
         )
@@ -1206,7 +1199,10 @@ def _harness(world: _World) -> Any:
 
 async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     world = _main_world(case)
-    _install(monkeypatch, _Fakes(world, _main_script(case)), _main_settings(case))
+    fakes = _Fakes(world, _main_script(case))
+    if case.resume:
+        fakes.input_context = _ADDITIONAL_CONTEXT
+    _install(monkeypatch, fakes, _main_settings(case))
     runtime = make_agent_runtime(
         _FakeDb(world),
         user_id=_USER_ID,

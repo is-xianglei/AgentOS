@@ -38,8 +38,10 @@ from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import SchedulerHints, UnitOfWork
+from harness.domain.messages import UserMessage
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope
+from hooks import HookContext, HookEvent, get_hook_registry
 from interaction.actions import InteractionRecords
 from interaction.models import RuntimeSuspensionRecord
 from plan.actions import PlanRecords
@@ -226,11 +228,12 @@ class AgentRuntime:
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
-        """请求阶段准入:按需建会话 → 用户发言入队(注入活跃回合或建 queued 回合)→ 校验模型配置 → 提交。
+        """请求阶段准入:校验目标 → 事务之外执行 UserPromptSubmit → 按需建会话、用户发言连同附加上下文入队
+        (注入活跃回合或建 queued 回合)→ 校验模型配置 → 提交。
 
         准入失败直接以 HTTP 错误返回;成功后提交,把新建回合的唤醒提示交给调度器,由它认领并启动后台执行。
         会话有活跃回合(执行中、等待审批或待认领)时发言注入它(P1),句柄带 input_id。
-        新建 Team 会话时先取 Team 名单(不可用时报错),建会话后预建运行时团队与 idle 成员,
+        新建 Team 会话时先取 Team 名单(不可用时报错,不执行 hook),建会话后预建运行时团队与 idle 成员,
         与准入同一事务,任何一步失败都整体回滚,不留空会话。
         """
         if self.user_id is None or self.workspace_id is None:
@@ -244,12 +247,21 @@ class AgentRuntime:
                     self.workspace_id,
                 )
             )
+        additional_context = await self._prompt_context(
+            session_id,
+            user_content,
+            agent_id=agent_id,
+            team_definition_id=team_definition_id,
+            model_options=model_options,
+        )
         # 没有模型选项、没有 Team 时不传对应参数，沿用会话当前设置。
         admit_kwargs: dict[str, Any] = {}
         if model_options:
             admit_kwargs["model_options"] = model_options
         if team_definition_id is not None:
             admit_kwargs["team_definition_id"] = team_definition_id
+        if additional_context is not None:
+            admit_kwargs["additional_context"] = additional_context
         admission = await self.sessions.admit_message(
             session_id,
             user_content,
@@ -273,6 +285,35 @@ class AgentRuntime:
         if self.llm is None:
             await self._configure_agent(session)
         return await admit_and_hint(self.db, self.hints, admission)
+
+    async def _prompt_context(
+        self,
+        session_id: int | None,
+        user_content: str,
+        *,
+        agent_id: int | None,
+        team_definition_id: int | None,
+        model_options: dict[str, Any] | None,
+    ) -> str | None:
+        """UserPromptSubmit（docs/short-transaction-design.md §8.1）：入队之前对这条发言执行一次，附加上下文随输入
+        落库，组装模型请求时追加在它入史的消息之后，续跑不再执行。
+
+        先按准入的规则读一次目标会话（校验不通过直接报错、不执行 hook），再结束读事务：hook 可能要等外部服务，
+        不夹在事务里。极速模式不执行。
+        """
+        assert self.user_id is not None and self.workspace_id is not None
+        mode = await self.sessions.message_mode(
+            session_id,
+            self.user_id,
+            self.workspace_id,
+            agent_id,
+            team_definition_id,
+            model_options,
+        )
+        await self.db.commit()
+        if mode == "turbo":
+            return None
+        return await apply_user_prompt_hooks(session_id, UserMessage(text=user_content).text)
 
     async def teammate_launch(
         self,
@@ -642,3 +683,22 @@ class AgentRuntime:
         """恢复执行不再续跑时补发会话快照与 turn_end，前端据此离开等待交互状态。"""
         await self.bus.emit(RuntimeEvent.session_ready(session.id, session.title, session.status))
         await self.bus.emit(StreamEvent.turn_end(ORCHESTRATOR_ACTOR, session_id, stop_reason, None))
+
+
+async def apply_user_prompt_hooks(session_id: int | None, user_content: str) -> str | None:
+    """触发 UserPromptSubmit Hook，返回要随输入落库的附加上下文（多个 hook 的结果段间空一行）。
+
+    新会话的首条发言提交时会话还没建，session_id 为 None；由哪个回合认领此时也未知，不带 turn_id。
+    """
+    outcomes = await get_hook_registry().trigger(
+        HookContext(
+            event=HookEvent.USER_PROMPT_SUBMIT,
+            session_id=session_id,
+            actor=ORCHESTRATOR_ACTOR,
+            user_content=user_content,
+        )
+    )
+    extras = [o.additional_context for o in outcomes if o.additional_context]
+    if extras:
+        return "\n\n".join(extras)
+    return None

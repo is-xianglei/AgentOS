@@ -244,7 +244,6 @@ async def _execute(execution: Any, tool_input: dict[str, Any]) -> None:
         99,
         [ToolCall(id="t1", tool_name="Agent", arguments=tool_input)],
         [],
-        None,
         default_tool_budget(),
     )
 

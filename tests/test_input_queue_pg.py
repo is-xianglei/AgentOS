@@ -19,6 +19,8 @@ from typing import Any
 import pytest
 from sqlalchemy import func, update
 
+import hooks as hooks_module
+
 from core.config import settings
 from core.events import BlockType
 from core.wake import WakeHint
@@ -28,6 +30,7 @@ from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.bootstrap import run_scheduler_for
 from harness.domain.messages import AssistantMessage, ToolCall, UserMessage
 from harness.domain.tool import ReplayPolicy, ToolCaller
+from hooks import HookContext, HookEvent, HookOutcome, HookRegistry
 from interaction.schemas import UserQuestionResponsePayload
 from runtime import execution
 from runtime import lead as lead_module
@@ -416,6 +419,71 @@ async def test_message_after_last_boundary_runs_in_successor(env) -> None:
     ]
     assert await _user_messages(env, successor) == ["再补一句"]
     assert llm.user_texts(2)[-1] == "再补一句"
+
+
+def _prompt_hook(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int | None, str]]:
+    """注册一个 UserPromptSubmit hook：记下每次执行收到的会话与发言，附加上下文是「[补充:原文]」。"""
+    seen: list[tuple[int | None, str]] = []
+
+    async def hook(ctx: HookContext) -> HookOutcome:
+        seen.append((ctx.session_id, ctx.user_content or ""))
+        return HookOutcome(additional_context=f"[补充:{ctx.user_content}]")
+
+    registry = HookRegistry()
+    registry.register(HookEvent.USER_PROMPT_SUBMIT, hook)
+    monkeypatch.setattr(hooks_module, "_registry", registry)
+    return seen
+
+
+async def test_injected_message_runs_prompt_hook_and_context_reaches_request(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UserPromptSubmit 对每条发言在提交时执行一次（含注入的发言）；附加上下文随输入落库，组装请求时追加在
+    各自入史的消息之后，不改写已保存的发言（§8.1）。"""
+    seen = _prompt_hook(monkeypatch)
+
+    async def before(call: int) -> None:
+        if call == 1:
+            await _admit(env, "顺便看看上海")
+
+    llm = _ScriptedLLM(_calls(_echo("e1", "北京")), _text("两地都晴"), before=before)
+    first = await _admit(env, "北京天气怎么样", llm)
+    await _settle(env, llm)
+
+    assert seen == [(env.session_id, "北京天气怎么样"), (env.session_id, "顺便看看上海")]
+    assert llm.user_texts(1) == ["北京天气怎么样\n\n[补充:北京天气怎么样]"]
+    assert llm.user_texts(2) == [
+        "北京天气怎么样\n\n[补充:北京天气怎么样]",
+        "顺便看看上海\n\n[补充:顺便看看上海]",
+    ]
+    assert await _user_messages(env, first.turn_id) == ["北京天气怎么样", "顺便看看上海"]
+    stored = await env.rows(
+        "SELECT additional_context FROM session_inputs WHERE session_id = :s ORDER BY id",
+        s=env.session_id,
+    )
+    assert [row.additional_context for row in stored] == [
+        "[补充:北京天气怎么样]",
+        "[补充:顺便看看上海]",
+    ]
+
+
+async def test_resumed_turn_does_not_rerun_prompt_hook(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """续跑不再执行 UserPromptSubmit：接手者从输入取出已落库的附加上下文，请求与第一次相同。"""
+    seen = _prompt_hook(monkeypatch)
+    hang = _Hang()
+    first_llm = _ScriptedLLM(hang)
+    first = await _admit(env, "问题", first_llm)
+    await _launch(env, first_llm)
+    await asyncio.wait_for(hang.reached.wait(), LIMIT_SECONDS)
+    await _kill(env, first.turn_id)
+    second = _ScriptedLLM(_text("重新答了"))
+    await _settle(env, second)
+
+    assert seen == [(env.session_id, "问题")]
+    assert second.user_texts(1) == first_llm.user_texts(1) == ["问题\n\n[补充:问题]"]
+    assert (await _turn(env, first.turn_id)).status == "completed"
 
 
 async def test_inputs_beyond_claim_limit_are_split_across_boundaries(env) -> None:

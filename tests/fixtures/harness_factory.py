@@ -233,7 +233,6 @@ async def run_lead_loop(
     runtime: AgentRuntime,
     session: Any,
     turn: Any,
-    additional_context: str | None = None,
     *,
     uow: Any,
     bus: Any = None,
@@ -258,4 +257,4 @@ async def run_lead_loop(
         execution.memory = memory
     if stop_hooks is not None:
         execution.stop_hooks = stop_hooks  # type: ignore[method-assign]
-    return await run_lead_turn(execution, session, turn, additional_context, budget)
+    return await run_lead_turn(execution, session, turn, budget)

@@ -235,7 +235,7 @@ async def _next_turn_context(shared: _Shared, ids, session_id: int) -> tuple[int
         await db.commit()
         turn = await service.get_turn_required(admission.turn_id)
         context = await db.run_sync(
-            lambda sync_db: SessionService(sync_db).turn_context(turn.id, None, None)
+            lambda sync_db: SessionService(sync_db).turn_context(turn.id, None)
         )
         return turn.started_message_id, context.history + context.current
 

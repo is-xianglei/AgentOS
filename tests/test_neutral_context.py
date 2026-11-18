@@ -74,15 +74,18 @@ def test_messages_to_context_passes_neutral_shapes_through() -> None:
 
 
 def test_messages_to_context_injects_memories_and_additional_context() -> None:
-    """步 10:Memory 正文与临时上下文仍按消息 ID 注入 user 纯文本副本。"""
+    """步 10:Memory 正文与临时上下文仍按消息 ID 注入 user 纯文本副本;一条消息认领了多条输入时,
+    各自的附加上下文按到达先后追加(§8.1)。"""
     context = _service()._messages_to_context(
-        [_msg(7, "user", "原始请求")],
-        additional_context_message_id=7,
-        additional_context="CTX",
+        [_msg(7, "user", "原始请求"), _msg(8, "user", "追加一句")],
+        additional_contexts={7: ["CTX"], 8: ["A", "B"]},
         rendered_memories_message_id=7,
         rendered_memories="MEM",
     )
-    assert context == [{"role": "user", "content": "MEM\n\n原始请求\n\nCTX"}]
+    assert context == [
+        {"role": "user", "content": "MEM\n\n原始请求\n\nCTX"},
+        {"role": "user", "content": "追加一句\n\nA\n\nB"},
+    ]
 
 
 def test_micro_compact_reads_neutral_tool_messages() -> None:

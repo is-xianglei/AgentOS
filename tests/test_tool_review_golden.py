@@ -8,6 +8,8 @@
 字面量由阶段 3b 重构前的代码实际产出生成；此后只允许改动本文件「驱动」一节
 （如何构造运行时与运行器、如何发起一批调用），字面量、观测与断言一个都不许改；
 替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（数据层改同步后换成同步替身，记账口径不变）。
+§18 第 8 步前置提交按 CLAUDE.md 第 12 条重新生成：UserPromptSubmit 的附加上下文改为随输入落库，挂起冻结的续跑状态
+不再带 additional_context，执行体发起一批调用也不再传它；审核结论与其余观测不变。
 """
 
 import hashlib
@@ -720,7 +722,6 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
             _ASSISTANT_MESSAGE_ID,
             tool_calls,
             done_ids,
-            "附加上下文",
             budget if budget is not None else default_tool_budget(),
             existing_suspension_id=existing_suspension,
         )

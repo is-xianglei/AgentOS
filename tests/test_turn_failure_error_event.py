@@ -137,10 +137,6 @@ def _start(turn: _Turn) -> TurnStart:
     return TurnStart(session, view, "preparing", 1, (TurnMessage(1, "user", "问题"),), 0)
 
 
-async def _noop(*args: Any, **kwargs: Any) -> None:
-    return None
-
-
 def _raise(exc: BaseException):
     async def _fail(*args: Any, **kwargs: Any) -> Any:
         raise exc
@@ -154,10 +150,9 @@ def _execution(
     bus: RunStreamBus,
     loop: Any,
 ) -> LeadExecution:
-    """真实的执行体;主循环与 UserPromptSubmit hook 换成替身。"""
+    """真实的执行体;主循环换成替身。"""
     runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=object())
     monkeypatch.setattr(lead_module, "run_lead_turn", loop)
-    monkeypatch.setattr(lead_module, "apply_user_prompt_hooks", _noop)
     return make_lead_execution(
         runtime, uow=uow, bus=bus, session_id=_SID, turn_id=uow.turn.id, owner=_OWNER
     )

@@ -4,7 +4,7 @@
 建 queued 回合、有则记为排队的发言），以及认领、隔离租约的最小语义；加载本轮上下文与写压缩快照留给内存工作单元（tests/fixtures/in_memory_uow.py）
 解释 lead 回合的事务脚本时使用。租约的 offset、心跳与回收（TurnLeaseStore）
 属执行包装层，不在这里实现。语义对齐数据库实现：上下文是「最新快照 + 水位之后的消息」，
-记忆正文与附加上下文只拼进返回值，返回的消息内容都是副本，改写它们不影响已存的消息。
+记忆正文与输入带的 UserPromptSubmit 附加上下文只拼进返回值，返回的消息内容都是副本，改写它们不影响已存的消息。
 传回的会话与轮次按 ID 换成本存储自己的记录再改写，所以入参只需满足端口视图。
 """
 
@@ -98,6 +98,9 @@ class InMemorySessionStore:
         self.snapshots: list[MemorySnapshot] = []
         # 排队中的发言（注入活跃回合、尚未认领）：(输入 ID, 会话 ID, 正文)。
         self.pending_inputs: list[tuple[int, int, str]] = []
+        # 输入带的 UserPromptSubmit 附加上下文：排队中的按输入 ID，已入史的按所在消息 ID（按到达先后）。
+        self.pending_contexts: dict[int, str] = {}
+        self.message_contexts: dict[int, list[str]] = {}
 
     # ---- 布置 ----
 
@@ -148,7 +151,6 @@ class InMemorySessionStore:
     async def load_context_for_turn(
         self,
         turn: StoredTurn,
-        additional_context: str | None = None,
         rendered_memories: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
         snapshot = self._latest_snapshot(turn.session_id)
@@ -173,8 +175,9 @@ class InMemorySessionStore:
             if message.id == turn.started_message_id and isinstance(content, str):
                 if rendered_memories:
                     content = f"{rendered_memories}\n\n{content}"
-                if additional_context:
-                    content = f"{content}\n\n{additional_context}"
+            extras = self.message_contexts.get(message.id)
+            if extras and isinstance(content, str):
+                content = f"{content}\n\n" + "\n\n".join(extras)
             current.append({"role": message.role, "content": content})
         if history_messages:
             through_message_id = history_messages[-1].id
@@ -216,6 +219,7 @@ class InMemorySessionStore:
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
         team_definition_id: int | None = None,
+        additional_context: str | None = None,
     ) -> MemoryAdmission:
         """只支持已有会话的最小准入：没有活跃回合时以发言为起始消息建 queued 回合，有则记为排队的发言；
         不建会话、不校验 Agent 与模型选项。同数据库实现，请求带的 Team 与会话不同时 409。"""
@@ -237,9 +241,13 @@ class InMemorySessionStore:
         if active is not None:
             input_id = len(self.pending_inputs) + 1
             self.pending_inputs.append((input_id, session_id, content))
+            if additional_context is not None:
+                self.pending_contexts[input_id] = additional_context
             return MemoryAdmission(session, active.id, 0, input_id, ())
         turn_id = uuid4()
         message = await self.add_message(session.id, "user", content, turn_id=turn_id)
+        if additional_context is not None:
+            self.message_contexts[message.id] = [additional_context]
         self.turns[turn_id] = MemoryTurn(
             id=turn_id,
             session_id=session.id,
@@ -249,6 +257,21 @@ class InMemorySessionStore:
         )
         session.status = "running"
         return MemoryAdmission(session, turn_id, 0, None, (WakeHint("turn", turn_id),))
+
+    async def message_mode(
+        self,
+        session_id: int | None,
+        user_id: int,
+        workspace_id: int,
+        agent_id: int | None = None,
+        team_definition_id: int | None = None,
+        model_options: dict[str, Any] | None = None,
+    ) -> str:
+        """只读模式：请求带的模式优先，否则取已有会话的模式，新会话为标准模式。"""
+        mode = (model_options or {}).get("mode_slug")
+        if mode is None and session_id is not None:
+            mode = (await self.get_required(session_id)).mode_slug
+        return mode or "standard"
 
     async def started_text(self, turn_id: UUID) -> str:
         turn = await self.get_turn_required(turn_id)

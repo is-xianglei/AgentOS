@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -674,17 +674,21 @@ class SessionService:
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
         team_definition_id: int | None = None,
+        additional_context: str | None = None,
     ) -> Admission:
         """发消息的准入：取或建会话并校验，用户发言入队，按入队握手（§8.3）落到活跃回合或新建的 queued 回合。
 
         会话有活跃回合（执行中、等待审批或待认领）时发言注入它：在下一个轮次边界认领入史，越过最后一个边界的
         由后继回合认领（P1）；没有时建 queued 回合，由调度器认领执行。模型选项在握手之后才写：会话行一律在
         轮次行之后加锁，与终态脚本的加锁顺序一致；运行中改的选项只影响之后的回合。
+        additional_context 是动作层在入队之前执行 UserPromptSubmit 得到的附加上下文，作为这条输入的数据落库（§8.1）。
         """
         session = self._session_for_message(
             session_id, content, user_id, workspace_id, agent_id, workflow_id, team_definition_id
         )
-        received = self.repo.add_input(session.id, user_id, UserMessage(text=content).text)
+        received = self.repo.add_input(
+            session.id, user_id, UserMessage(text=content).text, additional_context
+        )
         turn_id, wake = self._ensure_lead_turn(session)
         if turn_id is None:
             raise AgentException.message(
@@ -704,6 +708,27 @@ class SessionService:
             wake=wake,
         )
 
+    def message_mode(
+        self,
+        session_id: int | None,
+        user_id: int,
+        workspace_id: int,
+        agent_id: int | None = None,
+        team_definition_id: int | None = None,
+        model_options: dict[str, Any] | None = None,
+    ) -> str:
+        """发言提交前的读（§8.1）：按准入同样的规则校验目标会话，返回这条发言生效的对话模式。
+
+        动作层据此决定是否执行 UserPromptSubmit（极速模式不执行）；hook 在事务之外执行，随后的准入按同样的规则复检。
+        """
+        session = self._message_target(
+            session_id, user_id, workspace_id, agent_id, None, team_definition_id
+        )
+        mode = (model_options or {}).get("mode_slug")
+        if mode is None and session is not None:
+            mode = session.mode_slug
+        return mode or "standard"
+
     def _session_for_message(
         self,
         session_id: int | None,
@@ -714,7 +739,31 @@ class SessionService:
         workflow_id: int | None,
         team_definition_id: int | None,
     ) -> SessionRecord:
-        """取或建本次消息所属会话并校验，不加会话行锁、不改状态。
+        """取或建本次消息所属会话并校验，不加会话行锁、不改状态。"""
+        session = self._message_target(
+            session_id, user_id, workspace_id, agent_id, workflow_id, team_definition_id
+        )
+        if session is not None:
+            return session
+        return self.create_from_first_message(
+            content,
+            user_id,
+            workspace_id,
+            agent_id,
+            workflow_id,
+            team_definition_id,
+        )
+
+    def _message_target(
+        self,
+        session_id: int | None,
+        user_id: int,
+        workspace_id: int,
+        agent_id: int | None,
+        workflow_id: int | None,
+        team_definition_id: int | None,
+    ) -> SessionRecord | None:
+        """校验本次消息的目标：已有会话返回它，新会话（session_id 为空）返回 None。
 
         workflow_id 与 agent_id 语义互斥；会话一旦锁定 Workflow，后续每轮都复检其可运行性，
         且不允许切换（与 Agent 的锁定规则同构）。team_definition_id 与另两者互斥，新会话只写入该列，
@@ -741,14 +790,7 @@ class SessionService:
                 AgentDefinitionService(self.db).require_runnable(agent_id, workspace_id)
             if workflow_id is not None:
                 WorkflowService(self.db).require_runnable(workflow_id, workspace_id)
-            return self.create_from_first_message(
-                content,
-                user_id,
-                workspace_id,
-                agent_id,
-                workflow_id,
-                team_definition_id,
-            )
+            return None
         session = self.get_required(session_id)
         if session.user_id != user_id or session.workspace_id != workspace_id:
             raise AgentException.message("会话不属于当前用户或工作区")
@@ -1031,7 +1073,6 @@ class SessionService:
         self,
         turn: SessionTurnRecord,
         snapshot: SessionSnapshot | None,
-        additional_context: str | None,
         rendered_memories: str | None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
         """分别加载可压缩历史和必须原样保留的本轮上下文，返回 (history, current, through_message_id)。
@@ -1052,15 +1093,17 @@ class SessionService:
         )
         history.extend(self._history_context(history_messages))
 
-        # 2. 当前轮次的全部消息，记忆和附加上下文只拼到本轮起始的用户消息上。
+        # 2. 当前轮次的全部消息：记忆只拼到本轮起始的用户消息上；本轮认领的输入带的 UserPromptSubmit 附加上下文
+        #    拼到各自入史的那条消息之后（§8.1），只进本回合的请求，之后的回合把它们当历史、不再拼。
         current_messages = self.repo.list_messages_range(
             turn.session_id,
             turn_id=turn.id,
         )
         current = self._messages_to_context(
             current_messages,
-            additional_context_message_id=turn.started_message_id,
-            additional_context=additional_context,
+            additional_contexts=self.repo.input_contexts(
+                [message.id for message in current_messages if message.role == "user"]
+            ),
             rendered_memories_message_id=turn.started_message_id,
             rendered_memories=rendered_memories,
         )
@@ -1117,12 +1160,13 @@ class SessionService:
         self,
         messages: list[SessionMessage],
         *,
-        additional_context_message_id: int | None = None,
-        additional_context: str | None = None,
+        additional_contexts: Mapping[int, list[str]] | None = None,
         rendered_memories_message_id: int | None = None,
         rendered_memories: str | None = None,
     ) -> list[dict[str, Any]]:
         """把持久化消息转换为中立上下文，可对指定消息创建临时请求副本。
+
+        additional_contexts 按消息 ID 给出要追加在正文之后的附加上下文（多条按到达先后，段间空一行）。
 
         三类角色均原样透出库中的中立形状（user 纯文本、assistant 中立块数组、
         tool 为 ToolResult dict），不做任何 provider wire 编码——
@@ -1140,12 +1184,10 @@ class SessionService:
                 and isinstance(content, str)
             ):
                 content = f"{rendered_memories}\n\n{content}"
-            if (
-                message.id == additional_context_message_id
-                and additional_context
-                and isinstance(content, str)
-            ):
-                content = f"{content}\n\n{additional_context}"
+            extras = (additional_contexts or {}).get(message.id)
+            if extras and isinstance(content, str):
+                joined = "\n\n".join(extras)
+                content = f"{content}\n\n{joined}"
             context.append({"role": message.role, "content": content})
         return context
 
@@ -1415,17 +1457,12 @@ class SessionService:
     def set_turn_phase(self, turn_id: UUID, phase: str) -> None:
         self.repo.set_turn_phase(turn_id, phase)
 
-    def turn_context(
-        self,
-        turn_id: UUID,
-        additional_context: str | None,
-        rendered_memories: str | None,
-    ) -> TurnContext:
+    def turn_context(self, turn_id: UUID, rendered_memories: str | None) -> TurnContext:
         """一轮的上下文与读到的最新快照：压缩在事务外调模型，写回以这份快照为基线（§12）。"""
         turn = self.get_turn_required(turn_id)
         snapshot = self.repo.latest_snapshot(turn.session_id)
         history, current, through_message_id = self._context_for_turn(
-            turn, snapshot, additional_context, rendered_memories
+            turn, snapshot, rendered_memories
         )
         return TurnContext(
             history=history,

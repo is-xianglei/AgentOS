@@ -214,12 +214,26 @@ class TurnStateStore(SessionOptionsReader, Protocol):
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
         team_definition_id: int | None = None,
+        additional_context: str | None = None,
     ) -> AdmittedMessage:
         """发消息的准入：取或建会话并校验（切换绑定、已归档为 409），用户发言入队并按入队握手落到活跃回合
         （注入）或新建的 queued 回合，最后写入模型选项。
 
         team_definition_id 与 agent_id、workflow_id 互斥：新会话写入，已有会话不能切换（409）。
+        additional_context 是入队之前执行 UserPromptSubmit 得到的附加上下文，随这条输入落库。
         """
+        ...
+
+    async def message_mode(
+        self,
+        session_id: int | None,
+        user_id: int,
+        workspace_id: int,
+        agent_id: int | None = None,
+        team_definition_id: int | None = None,
+        model_options: dict[str, Any] | None = None,
+    ) -> str:
+        """发言提交前的读：按准入同样的规则校验目标会话，返回这条发言生效的对话模式（新会话按请求选项或默认）。"""
         ...
 
     async def latest_turn_id(self, session_id: int) -> UUID | None:

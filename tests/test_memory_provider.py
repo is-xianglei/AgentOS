@@ -134,7 +134,7 @@ class _TurnUow:
     async def read(self, script: Any, /, *args: Any) -> Any:
         name = script.__name__
         if name == "load_turn_context":
-            self._prefixes.append(args[2])
+            self._prefixes.append(args[1])
             return TurnContext([], [{"role": "user", "content": "你好"}], None, None)
         if name == "read_task_snapshot":
             return RuntimeEvent.task_snapshot(1, [], "baseline")
@@ -178,7 +178,7 @@ async def _run_turn(
     *,
     origin: str = "user",
 ) -> tuple[_TurnUow, list[Any]]:
-    """经真实执行体跑一个回合（模型、Stop hook、UserPromptSubmit 都是替身）。"""
+    """经真实执行体跑一个回合（模型、Stop hook 都是替身）。"""
     prefixes: list[Any] = []
     uow = _TurnUow(monkeypatch, prefixes)
     execution = make_lead_execution(
@@ -189,7 +189,6 @@ async def _run_turn(
         turn_id=_TURN_ID,
     )
     monkeypatch.setattr(lead_module, "apply_stop_hooks", AsyncMock(return_value=None))
-    monkeypatch.setattr(lead_module, "apply_user_prompt_hooks", AsyncMock(return_value=None))
     await execution.run_turn(_start(origin))
     return uow, prefixes
 

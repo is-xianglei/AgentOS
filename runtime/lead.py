@@ -3,7 +3,7 @@
 LeadExecution 不持有数据库会话：回合的每个时点是一个带轮次围栏的工作单元（脚本在 runtime/scripts/turn.py，
 规则在 session、team、tools 等域的 Service），模型调用、Hook、记忆选择器、压缩模型与 I/O 型工具都在事务之外。
 三个入口：
-- run_turn：调度器认领的新回合（UserPromptSubmit hook → 召回 → 主循环 → 完成或挂起）；
+- run_turn：调度器认领的新回合（召回 → 主循环 → 完成或挂起；UserPromptSubmit 已在提交发言时执行，附加上下文随输入落库）；
 - resume：调度器认领的租约过期回合，按最后提交的阶段续跑（model 及之前重新发起本轮调用；tools 从第一个缺结果的
   调用按账本接着执行；finalizing 以已落库的最终答复直接完成），先发 run_resumed；
 - continue_interaction：恢复人工交互的前半段在恢复事务里应用了响应并提交之后，在事务外执行已批准的工具与本批剩余
@@ -211,16 +211,12 @@ class LeadExecution:
     # ---- 入口 ----
 
     async def run_turn(self, start: TurnStart) -> None:
-        """调度器认领的新回合。由队友消息触发的自动回合（origin=team）起始消息不是用户输入，不触发
-        UserPromptSubmit。"""
+        """调度器认领的新回合。"""
         await self._guard(self._run_turn(start))
 
     async def _run_turn(self, start: TurnStart) -> None:
-        additional_context = None
-        if start.turn.origin == "user":
-            additional_context = await self._prompt_context(_started_text(start))
         await self._open(start)
-        result = await run_lead_turn(self, start.session, start.turn, additional_context)
+        result = await run_lead_turn(self, start.session, start.turn)
         await self._finish(start, result)
 
     async def resume(self, start: TurnStart) -> None:
@@ -250,16 +246,12 @@ class LeadExecution:
                     start, TurnLoopResult(suspended=False, completed_message_id=final)
                 )
                 return
-        additional_context = None
-        if start.turn.origin == "user":
-            # UserPromptSubmit 的附加上下文只进请求、不落库：续跑重新发起模型调用前再取一次。
-            additional_context = await self._prompt_context(_started_text(start))
         await self._open(start)
         if start.phase == "tools":
-            interaction = await self._resume_tools(start, additional_context)
+            interaction = await self._resume_tools(start)
             if interaction is not None:
                 return
-        result = await run_lead_turn(self, start.session, start.turn, additional_context)
+        result = await run_lead_turn(self, start.session, start.turn)
         await self._finish(start, result)
 
     async def continue_interaction(self, batch: ResumeBatch) -> None:
@@ -315,9 +307,7 @@ class LeadExecution:
     async def _continue_loop(self, start: TurnStart, batch: ResumeBatch) -> None:
         session = start.session
         await self.bus.emit(RuntimeEvent.session_ready(session.id, session.title, "running"))
-        result = await run_lead_turn(
-            self, session, start.turn, batch.additional_context, batch.budget
-        )
+        result = await run_lead_turn(self, session, start.turn, batch.budget)
         await self._finish(start, result)
 
     # ---- 工具 ----
@@ -327,7 +317,6 @@ class LeadExecution:
         assistant_message_id: int,
         tool_calls: list[ToolCall],
         done_ids: list[str],
-        additional_context: str | None,
         budget: ToolCallBudget,
         *,
         expected_routes: Mapping[str, Any] | None = None,
@@ -351,7 +340,6 @@ class LeadExecution:
             assistant_message_id,
             approval,
             done_ids,
-            additional_context,
             budget,
             expected_routes or {},
             existing_suspension_id,
@@ -362,7 +350,6 @@ class LeadExecution:
         assistant_message_id: int,
         approval: ToolApprovalRequired,
         done_ids: list[str],
-        additional_context: str | None,
         budget: ToolCallBudget,
         expected_routes: Mapping[str, Any],
         existing_suspension_id: UUID | None,
@@ -385,7 +372,6 @@ class LeadExecution:
                 for call in remaining
             ],
             "done_tool_use_ids": list(done_ids),
-            "additional_context": additional_context,
             "tool_budget": budget.to_dict(),
         }
         # 只有待执行调用里有作用域工具才多出这个键，内置工具的 continuation 形状不变。
@@ -436,11 +422,7 @@ class LeadExecution:
                 routes[call.id] = snapshot
         return routes
 
-    async def _resume_tools(
-        self,
-        start: TurnStart,
-        additional_context: str | None,
-    ) -> SuspendedInteraction | None:
+    async def _resume_tools(self, start: TurnStart) -> SuspendedInteraction | None:
         """工具阶段续跑（§6.3）：最后一条 assistant 里第一个缺结果的调用按账本处理（runtime/calls.py 的
         resolve_dangling），它之后的都确定没有执行（逐个顺序执行），照常审核执行。"""
         index, dangling = dangling_tool_calls(start.rows())
@@ -457,9 +439,7 @@ class LeadExecution:
                 "count": len(dangling) - len(done_ids),
             },
         )
-        return await self.run_tool_calls(
-            message_id, dangling, done_ids, additional_context, default_tool_budget()
-        )
+        return await self.run_tool_calls(message_id, dangling, done_ids, default_tool_budget())
 
     async def _resume_batch(
         self,
@@ -499,7 +479,6 @@ class LeadExecution:
             batch.assistant_message_id,
             batch.tool_calls,
             done_ids,
-            batch.additional_context,
             batch.budget,
             expected_routes=batch.expected_routes,
             existing_suspension_id=batch.suspension_id,
@@ -556,12 +535,6 @@ class LeadExecution:
         )
 
     # ---- 开场、收尾与失败 ----
-
-    async def _prompt_context(self, user_content: str) -> str | None:
-        """UserPromptSubmit Hook 的临时上下文，只进本回合的模型请求、不改写已保存的用户消息；极速模式不触发。"""
-        if self.configuration.turbo:
-            return None
-        return await apply_user_prompt_hooks(self.run.session_id, self.run.turn_id, user_content)
 
     async def _open(self, start: TurnStart) -> None:
         """会话级控制事件与首帧任务基线：前端据此建立 UI；断线重连后同样据此重建，无需额外轮询。"""
@@ -688,14 +661,6 @@ def _final_message_id(start: TurnStart) -> int | None:
     return last.id
 
 
-def _started_text(start: TurnStart) -> str:
-    """本回合起始的用户消息正文（续跑时重取 UserPromptSubmit 的附加上下文用）。"""
-    for message in start.messages:
-        if message.id == start.turn.started_message_id and isinstance(message.content, str):
-            return message.content
-    return ""
-
-
 def _answered_ids(start: TurnStart, assistant_message_id: int) -> set[str]:
     """这条 assistant 消息之后已经有结果行的调用。"""
     answered: set[str] = set()
@@ -707,23 +672,6 @@ def _answered_ids(start: TurnStart, assistant_message_id: int) -> set[str]:
         if after and message.role == "tool":
             answered.add(ToolResult.from_content(message.content).tool_call_id)
     return answered
-
-
-async def apply_user_prompt_hooks(session_id: int, turn_id: UUID, user_content: str) -> str | None:
-    """触发 UserPromptSubmit Hook，仅返回待注入请求副本的临时上下文。"""
-    outcomes = await get_hook_registry().trigger(
-        HookContext(
-            event=HookEvent.USER_PROMPT_SUBMIT,
-            session_id=session_id,
-            actor=ORCHESTRATOR_ACTOR,
-            turn_id=turn_id,
-            user_content=user_content,
-        )
-    )
-    extras = [o.additional_context for o in outcomes if o.additional_context]
-    if extras:
-        return "\n\n".join(extras)
-    return None
 
 
 async def apply_stop_hooks(

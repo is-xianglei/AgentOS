@@ -135,12 +135,11 @@ class InMemoryUnitOfWork:
     async def _r_load_turn_context(
         self,
         turn_id: UUID,
-        additional_context: str | None,
         rendered_memories: str | None,
     ) -> TurnContext:
         turn = await self.store.get_turn_required(turn_id)
         history, current, through = await self.store.load_context_for_turn(
-            turn, additional_context, rendered_memories
+            turn, rendered_memories
         )
         return TurnContext(history, current, through, self._snapshot_id(turn.session_id))
 
@@ -196,12 +195,19 @@ class InMemoryUnitOfWork:
         if mails:
             segments.append(render_lead_inbox(mails))
         if segments:
-            await self.store.add_message(
+            message = await self.store.add_message(
                 session_id,
                 "user",
                 UserMessage(text="\n\n".join(segments)).to_content(),
                 turn_id=turn_id,
             )
+            contexts = [
+                self.store.pending_contexts.pop(input_id)
+                for input_id, _, _ in inputs
+                if input_id in self.store.pending_contexts
+            ]
+            if contexts:
+                self.store.message_contexts[message.id] = contexts
         return Outcome(RoundInputs(user_inputs=len(inputs), team_mails=len(mails)))
 
     async def _w_append_turn_message(

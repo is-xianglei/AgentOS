@@ -39,10 +39,6 @@ class _Service:
         return SimpleNamespace(id=turn_id)
 
 
-async def _noop(*args, **kwargs) -> None:
-    return None
-
-
 async def _cancelled(*args, **kwargs) -> None:
     raise asyncio.CancelledError
 
@@ -67,7 +63,6 @@ async def test_agent_cancel_defers_terminal_state_to_execution_wrapper(
         runtime, uow=uow, bus=NullStreamBus(), session_id=1, turn_id=uuid4()
     )
     monkeypatch.setattr(lead_module, "run_lead_turn", _cancelled)
-    monkeypatch.setattr(lead_module, "apply_user_prompt_hooks", _noop)
     start = SimpleNamespace(
         session=SimpleNamespace(id=1, title="标题", status="running"),
         turn=SimpleNamespace(id=execution.run.turn_id, origin="user", started_message_id=1),
