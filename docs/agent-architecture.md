@@ -126,13 +126,13 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 | tools/registry.py、tools/policy.py 的 ToolCapabilityResolver | app/tool_set.py + adapters/tools/builtin_provider.py（已完成） |
 | tools/policy_engine.py、runtime 里两份逐条审核 | adapters/reviewers/policy_reviewer.py（已完成，PolicyEngine 已删除；静态能力检查收进 domain/review.py 的 check_capability） |
 | tools/gateway.py、tools/context.py | 已并入 tools/actions.py（短事务设计稿 §3.1 的动作层）：ToolGateway 冻结执行身份并在执行层兜底，ToolExecutionContext 随之迁入 |
-| tools/service.py 里的 ToolService | 执行与钩子已拆到 tools/actions.py 的 ToolExecutor；tools/service.py 的 ToolService 只剩调用记录的同步数据层，异步调用方经 ToolCallRecords 过渡 |
-| runtime 里直接持有的 InteractionService、PlanService、TaskService.emit_snapshot | 第 2 步数据层改同步后，运行时经 interaction/actions.py 的 InteractionRecords、plan/actions.py 的 PlanRecords 在回合事务里 run_sync 转发；任务快照由 TaskService 交回事件值，task/actions.py 的 TaskSnapshots 在原位置发出（均为过渡层，运行时改走网关后删除） |
+| tools/service.py 里的 ToolService | 执行与钩子已拆到 tools/actions.py 的 ToolExecutor；tools/service.py 的 ToolService 只剩调用记录（工具效果账本）的同步数据层，运行时经工作单元网关执行事务脚本读写（短事务设计稿 §7.3、§11） |
+| runtime 里直接持有的 InteractionService、PlanService、TaskService.emit_snapshot | 第 2 步数据层改同步后经过渡转发器调用；第 8 步人工交互改为事务脚本（runtime/scripts/interaction.py：决定脚本、交互取消、执行体读续跑状态），InteractionRecords、PlanRecords 转发器删除；任务快照由 TaskService 交回事件值、读脚本交回、执行体发出 |
 | runtime 里直接持有的 TeamService（队友激活、团队邮箱、lead 收件箱、子代理运行记录） | 第 2 步 TeamService 改为同步数据层、不再持有 bus。第 5 步队友激活改走工作单元网关：runtime/teammate.py 的 TeammateRunner 每一步执行 runtime/scripts/activation.py 的事务脚本，调度器 runtime/scheduler.py 认领与续跑；团队工具改事务型，TeamMailbox 端口删除。第 7 步 lead 收件并入会话域的输入队列（docs/short-transaction-design.md §8）：发给 lead 的消息与用户发言一样走入队握手（SessionService.ensure_lead_turn），轮次边界与终态脚本合并认领两类输入，LeadInbox、LeadWaker 端口与 TeamLeadInbox 删除；TeamRuntime 只负责启动调度器认领到的回合与激活 |
 | tools/ 的 ToolCatalogService、models、repository、api | 留在 tools/，工具目录和调用记录属于平台数据 |
 | prompt/、plan/prompts.py、TURBO_PROMPT | 已完成：domain/prompts/，由角色负责组装 |
 | hooks/ | app/hooks.py |
-| runtime/agent.py、subagent.py、step.py、stream_assembler.py | app/agent_service.py（阶段 6b）、app/loop.py（阶段 6a）；runtime/agent.py 拆出 turn_config.py（TurnConfiguration 不可变回合配置）、tool_execution.py（LeadToolExecutor）、interaction_flow.py（InteractionFlow 人工交互）、lead_loop.py（LeadLoopPolicy），AgentRuntime 只保留准入、后台执行与回合终态（约 700 行） |
+| runtime/agent.py、subagent.py、step.py、stream_assembler.py | app/agent_service.py（阶段 6b）、app/loop.py（阶段 6a）；runtime/agent.py 拆出 turn_config.py（TurnConfiguration 不可变回合配置）、tool_execution.py（LeadToolExecutor）、lead_loop.py（LeadLoopPolicy）；人工交互的请求路径第 8 步改为事务脚本（runtime/scripts/interaction.py），interaction_flow.py 删除；AgentRuntime 只保留准入、交互的决定与取消、后台执行的装配 |
 | runtime/compact.py | 已完成：domain/roles/compactor.py 的 Compactor，加上 app/compaction.py 的 ContextCompaction 编排；快照改走新增的 SessionService.save_compact_snapshot，runtime 不再持有 SessionRepository |
 | runtime/budget.py | domain/budget.py（已完成） |
 | runtime/execution.py、turn_follow.py、recovery.py、cancel_partial.py | app/ 下同名模块 |
@@ -171,7 +171,7 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 - Decision.source 取 `SOURCE_*` 常量，运行时据此决定打哪条日志；以后接入 LLM 审核员时要用新的来源名，不要复用这些常量。
 - 阶段 4 起，就地执行记忆提取的 claim_scope 取回合自身的租户，而不是运行时实例上的 workspace_id / user_id；两者在所有路径上相等，黄金测试已固化。入队与就地执行的日志 logger 名从 runtime.agent 变为 harness.adapters.memory.builtin_provider，正文与 extra 不变。
 - 阶段 5 起，L1 微压缩返回新列表而不是原地改写入参（主循环入参本就是副本，观测结果一致）；压缩日志的 logger 名从 runtime.compact 变为 harness.app.compaction，正文与 extra 不变。队友的系统提示不追加子代理规格的 critical_reminder，这是现状，已在黄金测试中固化。
-- 阶段 6b 起这些日志的 logger 名改变，正文与 extra 不变：「LLM调用开始/完成」「回合结束」→ runtime.lead_loop；工具权限策略相关 → runtime.tool_execution；人工交互挂起/取消 → runtime.interaction_flow。同时带 agent_id 和 workflow_id、会话不存在两种请求返回 500（AgentException 默认状态码），是现状，已在 HTTP 黄金测试中固化。
+- 阶段 6b 起这些日志的 logger 名改变，正文与 extra 不变：「LLM调用开始/完成」「回合结束」→ runtime.lead_loop；工具权限策略相关 → runtime.tool_execution；人工交互挂起 → runtime.lead、取消 → runtime.agent（第 8 步起 runtime.interaction_flow 删除）。同时带 agent_id 和 workflow_id、会话不存在两种请求返回 500（AgentException 默认状态码），是现状，已在 HTTP 黄金测试中固化。
 - 静态类型缺口：pyright 不把 SQLAlchemy 的 `Mapped[T]` 视为只读属性，DatabaseSessionStore（返回 ORM 实体）无法被静态证明满足 StoredSession 等视图（原 SessionModelOptions 同样如此），由运行期签名比对测试兜底。SessionService 有一个名为 `list` 的方法，Python 3.14 惰性注解求值时会遮蔽类体里的 `list[...]`，对其部分方法调用 inspect.signature / get_type_hints 会抛 TypeError。
 - 已知依赖（有意保留）：memory/jobs/actions.py、memory/recall/actions.py、model_service/actions.py（第 2 步由各自的 service.py 拆出的动作层）仍直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）；memory 的同步数据层不导入适配器，Job 入队与 Dream 门控需要的 .env 场景模型名由动作层传入 resolve_scenario_model。memory job 由 Memory Worker 运行（随 API 进程的 lifespan 启动，见 memory/jobs/actions.py），改成注入需要改 Worker 的装配与生命周期，收益不足以抵消风险；这些 feature 包属于外层业务域，不违反 runtime / app / domain 的分层检查。
 

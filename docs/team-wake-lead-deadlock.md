@@ -128,6 +128,9 @@ order by xact_start;
 > docs/short-transaction-design.md 第 7 步起 lead 一侧同样只靠数据库唤醒：发给 lead 的消息走入队握手建 queued 回合，
 > 终态脚本建后继回合，`wake_lead`、`lock_for_team_turn`、`sweep` 与 `AGENTOS_RUN_REAPER_INTERVAL_SECONDS` 已删除；
 > 对应回归改为「入队不等会话行」（`test_reply_to_idle_lead_is_not_blocked_by_session_row_lock`）。
+> 第 8 步起人工交互路径不再锁会话行互斥（`lock_required` 删除），决定与取消先锁轮次行；
+> `test_child_row_insert_does_not_block_session_state_locks` 随之改为断言 `lock_interaction_turn`（FOR UPDATE）与
+> `lock_owned_turn` 不被子表插入的 KEY SHARE 挡住。
 
 - `runtime/team.py:249` `_wake_in_background`：`spawn`、`send` 提交投递后把 `_after_delivery` 交给后台任务，工具立即返回，
   「开着事务等另一个事务」这条 Python 里的边没有了。

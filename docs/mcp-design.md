@@ -1027,6 +1027,9 @@ MCP 工具**不进** `tools` 表。这张表是全局的，`tool_key` 和 `runti
 - 恢复路径 `_produce_resume` 同样在 `_configure_agent` 之前解析。WorkflowRuntime 在自己的执行体开头解析一次，全部成员共用这一份结果
   （M0b 调整：WorkflowRuntime 的解析推迟到 M2，本阶段 Workflow 成员一律只用平台工具，见第 13 节；M2 已按原设计接入，见本节「传给子代理、队友、委派」）。
 - 请求路径里保存人工响应的 `prepare_interaction_response` 同样不解析，用 `platform_only`，与 `start` 一致。
+  （短事务第 8 步起：决定由 `runtime/scripts/interaction.py` 的决定脚本记录，按平台工具集校验改参，不解析作用域工具；
+  恢复改由调度器认领已决定的回合后的执行体 `_produce_interaction` 在 `_configure_agent` 之前解析，`_produce_resume`、
+  `prepare_interaction_response` 删除。）
 
 **回合内冻结**：一个回合里的多轮 ReAct 共用同一份工具集，中途不重新拉取。这对应 HugAgentOS 的「run 内冻结 schema」。
 
@@ -1092,6 +1095,8 @@ MCP 工具**不进** `tools` 表。这张表是全局的，`tool_key` 和 `runti
   `AgentException.message(..., status_code=422)`。判断依据是载荷里的标志，不是工具名前缀；检查也不放在路由层，
   这样不会碰到 agent_service 黄金测试替身化的路由依赖。
 - 内置工具的载荷不变，`can_update_input` 仍为 True。要支持修改 MCP 工具的参数，需要把校验推迟到后台恢复时再做，这一项列入 M4。
+- 短事务第 8 步起这项检查与全局「始终允许」的角色核对移到决定脚本的 `normalize_decision`（`runtime/scripts/interaction.py`），
+  判断依据仍是已落库的请求载荷；「始终允许」规则改由执行体核对路由快照之后、执行已批准调用之前写入（`grant_always_allow`）。
 - M1c 落地：`_build_payload` 按 `configuration.policies.source_of(name)`（`ToolSet.source_of`）判断，来源非 None 时 `tool` 里多一个 `source`，
   `can_update_input = source is None`。`_normalize_response(request, kind, response_payload)` 改为接收 `save_response` 已读出的请求，不再多查一次库；
   422 的文案为「该工具不支持在审批时修改参数」，`details={"tool_name": ...}`。
