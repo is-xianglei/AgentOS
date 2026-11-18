@@ -55,6 +55,7 @@ from tests.test_scoped_tools import (
     _tool_names,
     _uow,
     _World,
+    _claim_decided,
 )
 from tools import actions as tool_actions_module
 from workspace.service import WorkspaceService
@@ -181,12 +182,6 @@ def _runtime(
         memory=_NoMemory(),
         sessions=world.store,
     )
-    runtime.interaction_records = world.interactions  # type: ignore[assignment]
-
-    async def _no_plan(*args: Any) -> None:
-        return None
-
-    runtime.plan_records = SimpleNamespace(get_active=_no_plan)  # type: ignore[assignment]
     bus = bus or _RecordingBus()
     bind_test_execution(runtime, _uow(world, bus), bus, _OWNER)
     return runtime
@@ -207,12 +202,12 @@ async def _suspend(world: _World, llm: _ScriptedLLM, source: _TurnSource, *calls
 async def _approve(
     world: _World, llm: _ScriptedLLM, source: _TurnSource, response: dict[str, Any]
 ) -> _RecordingBus:
-    """请求路径保存审批响应，再在后台恢复执行；返回恢复执行的事件总线。"""
+    """请求路径记录审批决定，调度器认领已决定的回合后接着执行；返回这次执行的事件总线。"""
     request = world.interactions.request
-    approver = _runtime(world, llm, source)
-    await approver.prepare_interaction_response(_SESSION_ID, request.id, "tool_approval", response)
+    await _runtime(world, llm, source).decide(_SESSION_ID, request.id, "tool_approval", response)
+    await _claim_decided(world, request.turn_id)
     bus = _RecordingBus()
-    await _runtime(world, llm, source, bus=bus)._produce_resume(_SESSION_ID, request.id)
+    await _runtime(world, llm, source, bus=bus)._produce_interaction(_SESSION_ID, request.turn_id)
     return bus
 
 
@@ -469,7 +464,7 @@ async def test_mcp_approval_with_updated_input_is_422(monkeypatch: pytest.Monkey
     request = await _suspend(world, _scripted(_call(guarded)), source)
 
     with pytest.raises(AgentException) as exc_info:
-        await _runtime(world, _ScriptedLLM(), source).prepare_interaction_response(
+        await _runtime(world, _ScriptedLLM(), source).decide(
             _SESSION_ID,
             request.id,
             "tool_approval",
@@ -518,13 +513,18 @@ async def test_mcp_global_always_allow_requires_admin(
     runtime = _runtime(world, _ScriptedLLM(), source)
 
     if allowed:
-        await runtime.prepare_interaction_response(
+        await runtime.decide(
             _SESSION_ID, request.id, "tool_approval", _GLOBAL_ALLOW
         )
-        assert world.interactions.request.response_payload == _GLOBAL_ALLOW
+        # 落库的是按请求类型规范化后的响应（与真实的决定脚本一致，未给的字段补成空）。
+        assert world.interactions.request.response_payload == {
+            **_GLOBAL_ALLOW,
+            "updated_input": None,
+            "message": None,
+        }
     else:
         with pytest.raises(AgentException) as exc_info:
-            await runtime.prepare_interaction_response(
+            await runtime.decide(
                 _SESSION_ID, request.id, "tool_approval", _GLOBAL_ALLOW
             )
         assert exc_info.value.status_code == 403
@@ -548,7 +548,7 @@ async def test_mcp_non_global_decisions_skip_role_check(
     source = _TurnSource(ScopedTools(tools=(guarded,)))
     request = await _suspend(world, _scripted(_call(guarded)), source)
 
-    await _runtime(world, _ScriptedLLM(), source).prepare_interaction_response(
+    await _runtime(world, _ScriptedLLM(), source).decide(
         _SESSION_ID, request.id, "tool_approval", response
     )
 
@@ -568,7 +568,7 @@ async def test_builtin_global_always_allow_keeps_current_behavior(
     request = await _suspend(world, _scripted(write), source)
     response = {**_GLOBAL_ALLOW, "updated_input": {"file_path": "/z", "content": "w"}}
 
-    await _runtime(world, _ScriptedLLM(), source).prepare_interaction_response(
+    await _runtime(world, _ScriptedLLM(), source).decide(
         _SESSION_ID, request.id, "tool_approval", response
     )
 

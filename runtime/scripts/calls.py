@@ -179,6 +179,19 @@ def settle_call(
     return Outcome(None)
 
 
+def settle_awaiting_call(
+    db: Session,
+    call: RunCall,
+    record_id: int,
+    output: ToolOutput,
+    offset: int | None,
+) -> Outcome[None]:
+    """已批准、还在等待中的调用不执行就收尾（审批期间作用域工具已变）：账本按 CAS 记 rejected，结果行写进历史。"""
+    ToolService(db).settle_awaiting(record_id, output)
+    _append_result(db, call, output, offset)
+    return Outcome(None)
+
+
 def settle_recorded_call(
     db: Session,
     call: RunCall,

@@ -9,8 +9,44 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
+from harness.app.session_port import TurnTermination
 from session.actions import DatabaseSessionStore
+from session.models import SessionRecord, SessionTurnRecord
+from session.repository import SessionRepository
 from session.service import SessionService
+
+
+class LeaseTestStore(DatabaseSessionStore):
+    """测试用的会话存储：在端口之外补上调度器认领租约、执行方加锁隔离与交互取消后清租约的写法，
+    让 PG 用例不经调度器、交互脚本也能布置这些现场（生产路径分别是认领脚本、终态脚本与交互脚本）。"""
+
+    async def claim_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> int:
+        """像调度器那样认领租约（待认领的进入 running），返回认领时的 offset；已有持有者时 409。"""
+        offset = await self.db.run_sync(
+            lambda sync_db: SessionRepository(sync_db).claim_turn_lease(
+                turn_id, owner, lease_seconds
+            )
+        )
+        if offset is None:
+            raise AgentException.message(
+                "该轮次已有执行中的任务", {"turn_id": str(turn_id)}, status_code=409
+            )
+        return offset
+
+    async def lock_owned_turn(
+        self, session_id: int, turn_id: UUID, owner: str
+    ) -> tuple[SessionRecord, SessionTurnRecord]:
+        return await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).lock_owned_turn(session_id, turn_id, owner)
+        )
+
+    async def release_turn_for_detached_end(
+        self, session: SessionRecord, turn: SessionTurnRecord
+    ) -> TurnTermination:
+        return await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).release_turn_for_detached_end(session, turn)
+        )
 
 
 async def start_lead_turn(
@@ -23,7 +59,7 @@ async def start_lead_turn(
     lease_seconds: float = 60.0,
 ) -> UUID:
     """发言入队建 queued 回合（发言即起始消息），再像调度器那样认领租约，返回轮次 ID；不提交。"""
-    store = DatabaseSessionStore(db)
+    store = LeaseTestStore(db)
     admission = await store.admit_message(session_id, content, user_id, workspace_id)
     assert admission.input_id is None, "会话已有活跃回合，发言被注入而不是新建回合"
     await store.claim_turn_lease(admission.turn_id, owner, lease_seconds)
@@ -49,4 +85,4 @@ async def complete_lead_turn(
     await db.run_sync(complete)
 
 
-__all__ = ["complete_lead_turn", "start_lead_turn"]
+__all__ = ["LeaseTestStore", "complete_lead_turn", "start_lead_turn"]

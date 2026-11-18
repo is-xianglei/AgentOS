@@ -187,52 +187,52 @@ class InteractionService:
         self.repo.update_suspension_status(suspension, "pending")
         return suspension, record
 
-    def resolve_request(
+    def decide(
         self,
-        request_id: UUID,
+        request: InteractionRequestRecord,
+        suspension: RuntimeSuspensionRecord,
         response_payload: dict[str, Any],
         responded_by: int | None,
-        *,
-        session_id: int | None = None,
-        expected_kind: str | None = None,
-    ) -> tuple[InteractionRequestRecord, RuntimeSuspensionRecord]:
-        """校验并裁决一个请求；最后一个请求完成后暂停点进入 resuming。"""
-        current = self.repo.get_request(request_id)
-        if current is None or (session_id is not None and current.session_id != session_id):
-            raise AgentException.message("人工交互请求不存在")
-        # 先锁暂停点，串行化同一暂停点下的并发响应、追加与取消。
-        suspension = self.repo.get_suspension_for_update(current.suspension_id)
-        if suspension is None:
-            raise AgentException.message("人工交互请求对应的运行暂停点不存在")
-        if expected_kind is not None and current.kind != expected_kind:
-            raise AgentException.message(
-                "人工交互响应类型与待处理请求不匹配",
-                {"expected_kind": current.kind, "actual_kind": expected_kind},
-            )
-        normalized = self._validate_response_payload(current, response_payload)
-        # 幂等重放：用相同响应重复提交直接返回原结果，客户端可安全重试；响应不同则 409。
-        if current.status == "resolved":
-            if current.response_payload != normalized:
+    ) -> bool:
+        """记录用户的决定（docs/short-transaction-design.md §11.2），首个有效决定生效。
+
+        response_payload 须已经 normalize_response 规范化；调用方已按「轮次行 → 暂停点行」加锁。
+        返回 True 表示本次决定生效（暂停点下的请求都已回答时进入 resuming）；同一请求已用相同响应决定过时返回
+        False（幂等重放，什么都不改）；用不同响应决定过时 409；请求已取消或失效时报错。
+        """
+        if self.repo.resolve_pending_request(request.id, response_payload, responded_by):
+            if suspension.status != "pending":
                 raise AgentException.message(
-                    "人工交互请求已使用不同响应处理",
-                    status_code=409,
+                    "人工交互请求已处理或已失效", {"suspension_status": suspension.status}
                 )
-            return current, suspension
-        if suspension.status != "pending" or current.status != "pending":
+            if self.repo.count_pending_requests(suspension.id) == 0:
+                self.repo.update_suspension_status(suspension, "resuming")
+            return True
+        current = self.repo.refresh_request(request.id)
+        if current is None or current.status != "resolved":
             raise AgentException.message(
                 "人工交互请求已处理或已失效",
-                {"request_status": current.status, "suspension_status": suspension.status},
+                {"request_status": current.status if current is not None else None},
             )
-        # current 是加锁前读到的，可能已过期；在 SQL 里按 pending 状态加行锁重新确认。
-        request = self.repo.lock_pending_request(request_id, session_id)
-        if request is None:
-            raise AgentException.message("人工交互请求已处理或已失效")
-        self.repo.resolve_request(request, normalized, responded_by)
+        # 幂等重放：用相同响应重复提交直接返回现状，客户端可安全重试；响应不同则 409。
+        if current.response_payload != response_payload:
+            raise AgentException.message("人工交互请求已使用不同响应处理", status_code=409)
+        return False
 
-        # 暂停点下全部请求都已回答，才进入 resuming 等待运行时恢复。
-        if self.repo.count_pending_requests(suspension.id) == 0:
-            self.repo.update_suspension_status(suspension, "resuming")
-        return request, suspension
+    def update_continuation(
+        self, suspension: RuntimeSuspensionRecord, continuation_payload: dict[str, Any]
+    ) -> RuntimeSuspensionRecord:
+        """改写暂停点冻结的续跑状态（批准时改了参数，执行体按审批后的入参执行）。调用方已锁住暂停点行。"""
+        return self.repo.update_continuation(suspension, dict(continuation_payload))
+
+    def resuming_suspension(self, turn_id: UUID) -> RuntimeSuspensionRecord | None:
+        """轮次已决定、待接着执行本批工具的暂停点（resuming）；没有时返回 None。"""
+        return self.repo.get_turn_suspension(turn_id, ("resuming",))
+
+    def end_turn_suspensions(self, turn_id: UUID) -> None:
+        """轮次走到终态时，它还没完结的暂停点（等人或已决定还没执行完）改为 failed，未回答的请求失效：
+        续跑状态再也不会被执行，会话之后的挂起不被它挡住。"""
+        self.repo.end_open_suspensions(turn_id, "failed")
 
     def cancel_suspension(
         self,
@@ -282,7 +282,7 @@ class InteractionService:
             terminal=True,
         )
 
-    def _validate_response_payload(
+    def normalize_response(
         self,
         request: InteractionRequestRecord,
         response_payload: dict[str, Any],

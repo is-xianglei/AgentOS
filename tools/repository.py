@@ -165,14 +165,6 @@ class ToolRepository:
         self.db.refresh(record)
         return record
 
-    def succeed(self, record: ToolCallRecord, output_data: Any) -> ToolCallRecord:
-        record.status = "succeeded"
-        record.output_data = output_data
-        record.finished_at = datetime.now(UTC)
-        self.db.flush()
-        self.db.refresh(record)
-        return record
-
     def fail(self, record: ToolCallRecord, error_message: str) -> ToolCallRecord:
         record.status = "failed"
         record.error_message = error_message
@@ -184,15 +176,6 @@ class ToolRepository:
     def mark_awaiting_interaction(self, record: ToolCallRecord) -> ToolCallRecord:
         """把工具调用置为等待人工交互。"""
         record.status = "awaiting_interaction"
-        self.db.flush()
-        self.db.refresh(record)
-        return record
-
-    def reject_awaiting(self, record: ToolCallRecord, message: str) -> ToolCallRecord:
-        """把等待交互的工具调用标记为拒绝。"""
-        record.status = "rejected"
-        record.error_message = message
-        record.finished_at = datetime.now(UTC)
         self.db.flush()
         self.db.refresh(record)
         return record
@@ -233,6 +216,31 @@ class ToolRepository:
             .execution_options(synchronize_session=False)
         )
         return self.db.execute(stmt).scalar_one_or_none()
+
+    def settle_awaiting_ledger(
+        self,
+        record_id: int,
+        *,
+        status: str,
+        output_data: Any,
+        error_message: str | None,
+    ) -> bool:
+        """等待人工交互的记录不经执行收尾：只在仍是 awaiting_interaction 时写入，返回是否命中。"""
+        stmt = (
+            update(ToolCallRecord)
+            .where(
+                ToolCallRecord.id == record_id,
+                ToolCallRecord.status == "awaiting_interaction",
+            )
+            .values(
+                status=status,
+                output_data=output_data,
+                error_message=error_message,
+                finished_at=datetime.now(UTC),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return (self.db.execute(stmt).rowcount or 0) > 0
 
     def settle_ledger(
         self,

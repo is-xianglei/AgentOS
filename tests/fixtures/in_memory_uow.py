@@ -2,7 +2,7 @@
 
 lead 执行体经工作单元执行 runtime/scripts 的事务脚本（docs/short-transaction-design.md §6.2、§7.3）。不连数据库的
 单测把这些脚本按名字解释到内存现场上：会话与消息落在 InMemorySessionStore，工具效果账本落在 records（按记录 ID），
-交互暂停点交给测试给的交互替身。没有登记的脚本（权限判定、Skill 目录、Agent 运行配置、事务型工具等）在 sync
+交互暂停点交给测试给的交互替身（人工交互的决定只解释工具审批）。没有登记的脚本（权限判定、Skill 目录、Agent 运行配置、事务型工具等）在 sync
 （同步会话替身，测试按类打桩各域仓储或 Service）上原样执行，与真实网关一样提交之后才发出事件。
 """
 
@@ -11,13 +11,16 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
+from core.errors import AgentException
 from core.events import RuntimeEvent
+from core.wake import WakeHint
 from harness.app.uow_port import Outcome
-from harness.domain.messages import ToolResult, dangling_tool_calls
+from harness.domain.messages import ToolCall, ToolResult, dangling_tool_calls
 from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT, UNEXECUTED_TOOL_RESULT
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.messages import UserMessage
 from interaction.schemas import InteractionRequestCreate
+from runtime.scripts import interaction as interaction_scripts
 from runtime.scripts import turn as turn_scripts
 from runtime.scripts.calls import RunCall, TurnResults
 from runtime.scripts.turn import SuspendedInteraction, SuspendRequest
@@ -67,6 +70,8 @@ class InMemoryUnitOfWork:
         self.plan = plan
         self.lead_mails = lead_mails or []
         self.writes: list[tuple[str, Any]] = []
+        # 执行体核对路由快照之后写下的「始终允许」规则：(工具名, 范围)。
+        self.granted: list[tuple[str, str]] = []
 
     # ---- 网关 ----
 
@@ -277,8 +282,93 @@ class InMemoryUnitOfWork:
         suspension_id: UUID,
     ) -> Outcome[None]:
         await self.interactions.mark_suspension_resolved(suspension_id)
-        await self._set_status(session_id, turn_id, "running")
         return Outcome(None)
+
+    # ---- 人工交互的决定与恢复（runtime/scripts/interaction.py） ----
+
+    async def _r_interaction_turn(self, session_id: int, request_id: UUID) -> UUID:
+        return self._request(request_id).turn_id
+
+    async def _w_decide_interaction(
+        self, decision: interaction_scripts.DecisionInput
+    ) -> Outcome[interaction_scripts.Decided]:
+        """只解释工具审批：校验与规范化走真实写法（normalize_decision 在同步会话替身上执行），批准记下审批后的
+        入参，拒绝写结果；决定之后轮次回到待认领。重放同一响应什么都不改。"""
+        request = self._request(decision.request_id)
+        assert request.kind == "tool_approval", "内存工作单元只解释工具审批的决定"
+        normalized = interaction_scripts.normalize_decision(self.sync, request, decision)
+        turn = await self.store.get_turn_required(request.turn_id)
+        decided = interaction_scripts.Decided(turn.id, decision.session_id, 0)
+        if request.status == "resolved":
+            assert request.response_payload == normalized, "内存工作单元不解释不同响应的重放"
+            replay = interaction_scripts.Decided(turn.id, decision.session_id, 0, replay=True)
+            return Outcome(replay)
+        request.status, request.response_payload = "resolved", normalized
+        suspension = self.interactions.suspension
+        suspension.status = "resuming"
+        item = suspension.continuation_payload["pending"][0]
+        record = self.records[item["tool_call_id"]]
+        if normalized["decision"] == "deny":
+            message = normalized.get("message") or "用户拒绝执行该工具调用。"
+            record.status, record.error_message = "rejected", message
+            result = ToolResult(
+                tool_call_id=item["tool_use_id"],
+                tool_name=item["tool_name"],
+                arguments=item["input"],
+                content=message,
+                is_error=True,
+            )
+            await self.store.add_message(
+                turn.session_id, "tool", result.to_content(), turn_id=turn.id
+            )
+        elif normalized.get("updated_input") is not None:
+            item["input"] = normalized["updated_input"]
+        turn.status = "queued"
+        (await self.store.get_required(turn.session_id)).status = "running"
+        return Outcome(decided, wake=(WakeHint("turn", turn.id),))
+
+    async def _r_load_interaction_batch(
+        self, turn_id: UUID
+    ) -> interaction_scripts.InteractionBatch | None:
+        suspension = self.interactions.suspension
+        if suspension is None or suspension.turn_id != turn_id or suspension.status != "resuming":
+            return None
+        continuation = suspension.continuation_payload
+        calls = tuple(
+            ToolCall(
+                id=item["tool_use_id"], tool_name=item["tool_name"], arguments=item["input"]
+            )
+            for item in continuation["pending"]
+        )
+        approved = None
+        record = self.records.get(continuation["pending"][0]["tool_call_id"])
+        if record is not None and record.status == "awaiting_interaction":
+            payload = self.interactions.request.response_payload or {}
+            scope = None
+            if payload.get("decision") == "always_allow":
+                scope = payload.get("always_scope", "session")
+            approved = interaction_scripts.ApprovedCall(calls[0], scope)
+        return interaction_scripts.InteractionBatch(
+            suspension_id=suspension.id,
+            assistant_message_id=continuation["assistant_message_id"],
+            tool_calls=calls,
+            done_ids=tuple(continuation.get("done_tool_use_ids", [])),
+            approved=approved,
+            budget_state=continuation.get("tool_budget"),
+            expected_routes=dict(continuation.get(interaction_scripts.ROUTES_KEY) or {}),
+        )
+
+    async def _w_grant_always_allow(
+        self, session_id: int, workspace_id: int, tool_name: str, scope: str
+    ) -> Outcome[None]:
+        self.granted.append((tool_name, scope))
+        return Outcome(None)
+
+    def _request(self, request_id: UUID) -> Any:
+        request = self.interactions.request
+        if request is None or request.id != request_id:
+            raise AgentException.message("人工交互请求不存在")
+        return request
 
     async def _w_complete_turn(
         self,
@@ -388,6 +478,15 @@ class InMemoryUnitOfWork:
         offset: int | None,
     ) -> Outcome[None]:
         self._settle(self._record(call, input_args, "running", 0), output)
+        await self._append_result(call, output)
+        return Outcome(None)
+
+    async def _w_settle_awaiting_call(
+        self, call: RunCall, record_id: int, output: Any, offset: int | None
+    ) -> Outcome[None]:
+        record = self.records[record_id]
+        assert record.status == "awaiting_interaction"
+        record.status = "rejected" if output.is_error else "succeeded"
         await self._append_result(call, output)
         return Outcome(None)
 

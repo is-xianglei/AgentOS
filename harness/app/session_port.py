@@ -1,15 +1,16 @@
 """应用层端口：会话存储（SessionStore）。
 
-运行时的请求路径（准入、人工交互的保存与取消、恢复的前半段）与执行包装层经它存取会话：追加消息，会话与轮次的
-状态读写和加锁，执行租约、offset 与收尾。lead 回合的执行体不再经它：每个时点是一个经工作单元网关执行的
-事务脚本（runtime/scripts/turn.py，docs/short-transaction-design.md §6.2）。端口按职责拆成几个协议，
+运行时的请求路径（准入）、Workflow 运行时与执行包装层经它存取会话：追加消息，会话与轮次的状态读写，
+执行租约、offset 与收尾。人工交互的决定与取消是经工作单元网关执行的事务脚本（runtime/scripts/interaction.py），
+不经它。lead 回合的执行体也不经它：每个时点是一个经工作单元网关执行的事务脚本（runtime/scripts/turn.py，
+docs/short-transaction-design.md §6.2）。端口按职责拆成几个协议，
 每个协作者只依赖自己用到的那一部分，SessionStore 把它们合在一起。
 
 数据库实现是 session/actions.py 的 DatabaseSessionStore：端口方法与同步 SessionService 的公开方法同名同参，
 经 AsyncSession.run_sync 原样转发（docs/short-transaction-design.md §18 第 2 步的过渡层，端口在第 10 步退役时
 一并删除）；测试用的内存实现在 tests/fixtures/in_memory_session_store.py。
 
-事务约定：存储只写不提交，提交时点由调用方决定（请求阶段的准入、恢复前半段、执行包装层的独立短会话）。
+事务约定：存储只写不提交，提交时点由调用方决定（请求阶段的准入、执行包装层的独立短会话）。
 存储交出的会话、轮次与消息只承诺运行时读取的字段（StoredSession 等视图）；
 传回存储的实体必须是同一个存储交出的实例，实现可以直接改写它们。
 """
@@ -188,20 +189,12 @@ class SessionOptionsReader(Protocol):
 
 
 class TurnStateStore(SessionOptionsReader, Protocol):
-    """会话与轮次的状态：读取、加行锁、发消息准入与状态流转。"""
+    """会话与轮次的状态：读取、发消息准入与 Workflow 回合的终态。"""
 
     async def get(self, session_id: int) -> StoredSession | None: ...
 
     async def get_required(self, session_id: int) -> StoredSession:
         """会话不存在时抛「会话不存在」。"""
-        ...
-
-    async def lock_required(self, session_id: int) -> StoredSession:
-        """人工交互路径的互斥：先锁会话的活跃轮次、再锁会话行（与终态、入队的加锁顺序一致）。"""
-        ...
-
-    async def ensure_interaction_resumable(self, session_id: int) -> StoredSession:
-        """加锁并确认会话正在等待人工交互。"""
         ...
 
     async def admit_message(
@@ -250,22 +243,6 @@ class TurnStateStore(SessionOptionsReader, Protocol):
         """回合起始用户消息的正文（Workflow 编排的输入）。"""
         ...
 
-    # 以下租约操作发生在运行时自己的事务里，与状态写入同一事务、按同一加锁顺序（先轮次、后会话），所以归这里；
-    # 执行包装层在独立短会话里的租约操作见 TurnLeaseStore。
-
-    async def claim_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> int:
-        """恢复人工交互时对原轮次认领执行租约，返回认领时的 last_event_offset；已有执行中的任务时抛 409。"""
-        ...
-
-    async def lock_owned_turn(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        owner: str,
-    ) -> tuple[StoredSession, StoredTurn]:
-        """提交终态前锁住轮次行并确认租约仍属于 owner，否则抛 LeaseLostError。"""
-        ...
-
     async def complete_workflow_turn(
         self,
         session_id: int,
@@ -280,18 +257,6 @@ class TurnStateStore(SessionOptionsReader, Protocol):
         self, session_id: int, turn_id: UUID, owner: str
     ) -> tuple[WakeHint, ...]:
         """Workflow 回合失败：确认租约仍属于 owner，仍在执行中时写 failed 终态并建后继回合。"""
-        ...
-
-    async def cancel_interaction_turn(self, turn_id: UUID) -> tuple[WakeHint, ...]:
-        """人工交互被取消：轮次中断、会话回到 idle，排队的发言由后继回合认领，返回它的唤醒提示。"""
-        ...
-
-    async def release_turn_for_detached_end(
-        self,
-        session: StoredSession,
-        turn: StoredTurn,
-    ) -> TurnTermination:
-        """执行之外写了轮次终态（如交互取消）后清除残留租约，并为补写的 run_end 分配 offset。"""
         ...
 
 

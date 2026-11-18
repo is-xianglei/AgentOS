@@ -25,7 +25,7 @@ from harness.app.tool_set import ToolSet
 from harness.bootstrap import default_harness
 from harness.domain.tool import ToolCaller, ToolOutput
 from runtime.calls import RunCalls
-from runtime.interaction_flow import InteractionFlow
+from runtime.scripts.interaction import DecisionInput, _normalize_approval
 from session.models import SessionRecord
 from tests.fixtures.run_sync_session import SessionUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedTool
@@ -183,22 +183,18 @@ async def test_tool_calls_source_and_error_persist(pg, monkeypatch: pytest.Monke
     assert [tuple(row) for row in counts] == [("failed", 1), ("succeeded", 1)]
 
 
-def _flow(db: AsyncSession, *, user_id: int, workspace_id: int) -> InteractionFlow:
-    """只用到 _normalize_response 的交互流程：数据库会话与可信身份是真的，其余协作者不会被调用。"""
-    unused: Any = None
-    return InteractionFlow(
-        db=db,
-        configuration=unused,
-        sessions=unused,
-        messages=unused,
-        interaction_records=unused,
-        plan_records=unused,
-        tool_calls=unused,
-        bus=unused,
-        hints=unused,
+def _normalize(pg: Any, user_id: int, request: Any, payload: dict[str, Any]) -> Any:
+    """决定脚本里工具审批的规范化（_normalize_approval）：数据库会话与可信身份是真的，平台工具集照常。"""
+    decision = DecisionInput(
+        session_id=pg.session_id,
+        request_id=uuid4(),
+        kind="tool_approval",
+        response_payload=payload,
         user_id=user_id,
-        workspace_id=workspace_id,
+        workspace_id=pg.workspace_id,
+        tools=default_harness().tools,
     )
+    return pg.db.run_sync(lambda sync_db: _normalize_approval(sync_db, request, decision))
 
 
 def _approval_request(source: str | None) -> Any:
@@ -213,19 +209,13 @@ _GLOBAL_ALLOW = {"decision": "always_allow", "always_scope": "global"}
 
 async def test_mcp_global_always_allow_checks_real_workspace_role(pg) -> None:
     request = _approval_request("mcp:github")
-    member = _flow(pg.db, user_id=pg.member, workspace_id=pg.workspace_id)
-    admin = _flow(pg.db, user_id=pg.admin, workspace_id=pg.workspace_id)
 
     with pytest.raises(AgentException) as exc_info:
-        await member._normalize_response(request, "tool_approval", _GLOBAL_ALLOW)
-    allowed = await admin._normalize_response(request, "tool_approval", _GLOBAL_ALLOW)
+        await _normalize(pg, pg.member, request, _GLOBAL_ALLOW)
+    allowed = await _normalize(pg, pg.admin, request, _GLOBAL_ALLOW)
     # 会话级的「始终允许」不受限制；内置工具的全局规则保持现状（不查角色）。
-    session_scope = await member._normalize_response(
-        request, "tool_approval", {"decision": "always_allow"}
-    )
-    builtin = await member._normalize_response(
-        _approval_request(None), "tool_approval", _GLOBAL_ALLOW
-    )
+    session_scope = await _normalize(pg, pg.member, request, {"decision": "always_allow"})
+    builtin = await _normalize(pg, pg.member, _approval_request(None), _GLOBAL_ALLOW)
 
     assert exc_info.value.status_code == 403
     assert allowed == _GLOBAL_ALLOW

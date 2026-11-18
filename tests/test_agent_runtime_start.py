@@ -1,6 +1,6 @@
 """AgentRuntime 准入:先按准入规则读一次目标会话并结束读事务,在事务之外执行 UserPromptSubmit,附加上下文随
 发言入队(建 queued 回合或注入活跃回合)并提交,提交之后才把唤醒提示交给调度器,准入本身不启动执行;
-恢复人工交互仍是认领原轮次的租约并提交后启动后台执行(第 8 步改)。"""
+人工交互的决定经网关提交后立即返回,不认领租约、不启动执行(调度器认领已决定的回合)。"""
 
 from types import SimpleNamespace
 from typing import Any
@@ -8,10 +8,10 @@ from uuid import uuid4
 
 import pytest
 
-from core.errors import AgentException
 from core.wake import WakeHint
 from runtime import agent as agent_module
 from runtime.agent import AgentRuntime
+from runtime.scripts.interaction import Decided
 
 pytestmark = pytest.mark.anyio
 
@@ -40,11 +40,9 @@ class _Hints:
 
 
 class _SessionService:
-    def __init__(self, log: _Log, *, claim_conflict: bool = False) -> None:
+    def __init__(self, log: _Log) -> None:
         self.log = log
         self.turn = SimpleNamespace(id=uuid4())
-        self.claim_conflict = claim_conflict
-        self.claimed: tuple[Any, str] | None = None
 
     async def message_mode(
         self, session_id, user_id, workspace_id, agent_id, team_definition_id, model_options
@@ -63,13 +61,6 @@ class _SessionService:
             input_id=3 if injected else None,
             wake=() if injected else (WakeHint("turn", self.turn.id),),
         )
-
-    async def claim_turn_lease(self, turn_id, owner, lease_seconds):
-        self.log.calls.append("claim")
-        if self.claim_conflict:
-            raise AgentException.message("该轮次已有执行中的任务", status_code=409)
-        self.claimed = (turn_id, owner)
-        return 5
 
 
 def _runtime(log: _Log, service: _SessionService) -> AgentRuntime:
@@ -110,7 +101,7 @@ async def test_start_commits_queued_turn_then_hints_scheduler(
     assert runtime.hints.wakes == [WakeHint("turn", service.turn.id)]
     assert (handle.turn_id, handle.session_id, handle.start_offset) == (service.turn.id, 42, 0)
     assert (handle.start_cursor, handle.input_id) == ("0-0", None)
-    assert launched == [] and service.claimed is None
+    assert launched == []
 
 
 async def test_start_injects_into_active_turn_without_hint(
@@ -172,38 +163,82 @@ async def _unexpected_hook(*args: Any) -> None:
     raise AssertionError("极速模式不应执行 UserPromptSubmit")
 
 
-async def test_start_resume_claims_existing_turn_after_saving_response(
+class _DecisionUow:
+    """决定用的工作单元替身：读脚本交回请求所属轮次，写脚本交回给定的决定结果，记下先后。"""
+
+    def __init__(self, log: _Log, decided: Any) -> None:
+        self.log = log
+        self.decided = decided
+
+    async def read(self, script: Any, /, *args: Any) -> Any:
+        self.log.calls.append(f"read:{script.__name__}")
+        return self.decided.turn_id
+
+    async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
+        assert fence is None, "决定不代表任何运行的写，不带围栏"
+        self.log.calls.append(f"write:{script.__name__}")
+        return self.decided
+
+
+def _resume_runtime(
+    monkeypatch: pytest.MonkeyPatch, log: _Log, decided: Any, ended: list[Any]
+) -> AgentRuntime:
+    runtime = _runtime(log, _SessionService(log))
+    runtime.bus = object()
+    runtime.tools = object()
+    runtime.unit_of_work = lambda bus: _DecisionUow(log, decided)
+
+    async def cursor(turn_id: Any) -> str:
+        log.calls.append("cursor")
+        return "9-0"
+
+    async def run_end(turn_id: Any, termination: Any, *, cancelled: bool) -> None:
+        log.calls.append("run_end")
+        ended.append((turn_id, termination, cancelled))
+
+    monkeypatch.setattr(agent_module, "stream_cursor", cursor)
+    monkeypatch.setattr(agent_module, "write_detached_run_end", run_end)
+    monkeypatch.setattr(agent_module, "launch_turn_execution", _fake_launch(log, []))
+    return runtime
+
+
+async def test_start_resume_records_decision_without_claiming_or_launching(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    log, launched = _Log(), []
-    service = _SessionService(log)
-    runtime = _runtime(log, service)
-    monkeypatch.setattr(agent_module, "launch_turn_execution", _fake_launch(log, launched))
+    """决定（§11.2）：先结束鉴权读事务，事件流游标在决定之前取，决定脚本经网关提交后立即返回；不认领租约、
+    不启动执行（调度器认领已决定的回合），跟随方从决定时的 offset 之后接着看。"""
+    log, ended = _Log(), []
+    turn_id = uuid4()
+    runtime = _resume_runtime(monkeypatch, log, Decided(turn_id, 42, 17), ended)
 
-    async def _prepare(session_id, request_id, kind, response_payload):
-        log.calls.append("prepare_response")
-        return service.turn.id
+    handle = await runtime.start_resume(42, uuid4(), "tool_approval", {"decision": "allow_once"})
 
-    monkeypatch.setattr(runtime, "prepare_interaction_response", _prepare)
-
-    await runtime.start_resume(42, uuid4(), "tool_approval", {"decision": "approve"})
-
-    assert log.calls == ["prepare_response", "claim", "commit", "launch"]
-    assert service.claimed[0] == service.turn.id
+    assert log.calls == ["commit", "read:interaction_turn", "cursor", "write:decide_interaction"]
+    assert (handle.turn_id, handle.session_id, handle.start_offset) == (turn_id, 42, 17)
+    assert (handle.start_cursor, handle.follow, handle.input_id) == ("9-0", "next_run", None)
+    assert ended == []
 
 
-async def test_start_resume_conflict_does_not_launch(monkeypatch: pytest.MonkeyPatch) -> None:
-    log, launched = _Log(), []
-    service = _SessionService(log, claim_conflict=True)
-    runtime = _runtime(log, service)
-    monkeypatch.setattr(agent_module, "launch_turn_execution", _fake_launch(log, launched))
+async def test_start_resume_replay_follows_by_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同一决定的重放什么都不改：按订阅语义返回现状。"""
+    log, ended = _Log(), []
+    runtime = _resume_runtime(monkeypatch, log, Decided(uuid4(), 42, 30, replay=True), ended)
 
-    async def _prepare(session_id, request_id, kind, response_payload):
-        return service.turn.id
+    handle = await runtime.start_resume(42, uuid4(), "tool_approval", {"decision": "allow_once"})
 
-    monkeypatch.setattr(runtime, "prepare_interaction_response", _prepare)
+    assert handle.follow == "subscribe" and ended == []
 
-    with pytest.raises(AgentException) as exc_info:
-        await runtime.start_resume(42, uuid4(), "tool_approval", {"decision": "approve"})
-    assert exc_info.value.status_code == 409
-    assert launched == [] and "commit" not in log.calls
+
+async def test_cancelled_question_writes_detached_run_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """提问被取消：决定脚本已中断回合，提交之后补写 run_end(cancelled)，跟随方按订阅语义读到它即结束。"""
+    log, ended = _Log(), []
+    turn_id = uuid4()
+    termination = SimpleNamespace(turn_id=turn_id, status="interrupted", offset=18)
+    decided = Decided(turn_id, 42, 17, termination=termination)  # type: ignore[arg-type]
+    runtime = _resume_runtime(monkeypatch, log, decided, ended)
+
+    handle = await runtime.start_resume(42, uuid4(), "user_question", {"decision": "cancel"})
+
+    assert log.calls[-1] == "run_end"
+    assert ended == [(turn_id, termination, True)]
+    assert (handle.start_offset, handle.follow) == (17, "subscribe")

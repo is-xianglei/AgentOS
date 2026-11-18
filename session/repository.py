@@ -475,10 +475,17 @@ class SessionRepository:
             .values(
                 lease_owner=owner,
                 lease_expires_at=now + timedelta(seconds=lease_seconds),
-                # 每次认领执行加一（到上限转 failed，§6.3）；新回合从这里进入 preparing，续跑保留最后提交的阶段
-                # （阶段记录上线前的轮次没有阶段，记为 preparing）。
+                # 每次认领执行加一（到上限转 failed，§6.3）；新回合从这里进入 preparing，人工交互已决定的回合
+                # 接着执行挂起时那一批工具（进入 tools），续跑保留最后提交的阶段（阶段记录上线前的轮次记为 preparing）。
                 attempt=SessionTurnRecord.attempt + 1,
                 phase=case(
+                    (
+                        and_(
+                            SessionTurnRecord.status == "queued",
+                            SessionTurnRecord.phase == "awaiting_interaction",
+                        ),
+                        "tools",
+                    ),
                     (SessionTurnRecord.status == "queued", "preparing"),
                     else_=func.coalesce(SessionTurnRecord.phase, "preparing"),
                 ),
@@ -534,11 +541,14 @@ class SessionRepository:
         stmt = select(SessionTurnRecord.lease_owner).where(SessionTurnRecord.id == turn_id)
         return self.db.execute(stmt).scalar_one_or_none()
 
-    def get_turn_for_update(self, turn_id: UUID) -> SessionTurnRecord | None:
+    def get_turn_for_update(
+        self, turn_id: UUID, *, key_share: bool = False
+    ) -> SessionTurnRecord | None:
+        """锁住轮次行读出；key_share 取 FOR NO KEY UPDATE（只改普通列），否则 FOR UPDATE。"""
         stmt = (
             select(SessionTurnRecord)
             .where(SessionTurnRecord.id == turn_id)
-            .with_for_update()
+            .with_for_update(key_share=key_share)
             .execution_options(populate_existing=True)
         )
         return self.db.scalars(stmt).first()
@@ -651,8 +661,9 @@ class SessionRepository:
         return {row[0]: (row[1], bool(row[2])) for row in self.db.execute(stmt)}
 
     def lock_claimable_turns(self, limit: int) -> list[tuple[SessionTurnRecord, int | None]]:
-        """调度器认领（§9）：待认领的轮次，执行中但租约过期或没有持有者的轮次，以及恢复人工交互中途失联
-        （等待人工交互、租约过期）的轮次；按创建先后，SKIP LOCKED，连同会话锁定的 Workflow（只锁轮次行）。"""
+        """调度器认领（§9）：待认领的轮次（新回合与人工交互已决定的），执行中但租约过期或没有持有者的轮次，以及
+        挂起后写出 run_end 之前失联（等待人工交互、租约过期）的轮次；按创建先后，SKIP LOCKED，连同会话锁定的
+        Workflow（只锁轮次行）。"""
         now = _db_clock()
         expired = SessionTurnRecord.lease_expires_at <= now
         stmt = (
@@ -681,20 +692,20 @@ class SessionRepository:
 
     # ---- 运行输入队列（docs/short-transaction-design.md §8） ----
 
-    def lock_active_turn(self, session_id: int, *, exclusive: bool = False) -> UUID | None:
-        """锁会话的活跃轮次，没有时返回 None。
+    def lock_active_turn(self, session_id: int) -> UUID | None:
+        """入队握手第 2 步：会话的活跃轮次取 FOR KEY SHARE，没有时返回 None。
 
-        默认取 FOR KEY SHARE（入队握手第 2 步）：与终态的 FOR UPDATE 冲突、与检查点的 NO KEY UPDATE 兼容；
-        终态先提交时按提交后的行重新判定，已不活跃即返回 None。exclusive 取 FOR UPDATE（人工交互路径的互斥）。
+        与终态的 FOR UPDATE 冲突、与检查点和决定的 NO KEY UPDATE 兼容；终态先提交时按提交后的行重新判定，
+        已不活跃即返回 None。
         """
-        stmt = select(SessionTurnRecord.id).where(
-            SessionTurnRecord.session_id == session_id,
-            SessionTurnRecord.status.in_(TURN_ACTIVE_STATUSES),
+        stmt = (
+            select(SessionTurnRecord.id)
+            .where(
+                SessionTurnRecord.session_id == session_id,
+                SessionTurnRecord.status.in_(TURN_ACTIVE_STATUSES),
+            )
+            .with_for_update(read=True, key_share=True)
         )
-        if exclusive:
-            stmt = stmt.with_for_update()
-        else:
-            stmt = stmt.with_for_update(read=True, key_share=True)
         return self.db.execute(stmt).scalar_one_or_none()
 
     def active_turn_id(self, session_id: int) -> UUID | None:

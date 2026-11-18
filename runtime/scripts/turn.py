@@ -244,9 +244,9 @@ def resume_turn_running(
     turn_id: UUID,
     suspension_id: UUID,
 ) -> Outcome[None]:
-    """恢复执行把同一批工具处理完：暂停点完结，会话与轮次回到 running，接着跑主循环。"""
+    """决定之后的执行把挂起时那一批工具处理完：暂停点完结，阶段推进到 tools，接着跑主循环。"""
     InteractionService(db).mark_suspension_resolved(suspension_id)
-    SessionService(db).resume_turn(session_id, turn_id)
+    SessionService(db).finish_interaction_batch(turn_id)
     return Outcome(None)
 
 

@@ -17,7 +17,6 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from core.event_bus import RunBus, StreamBus
@@ -36,8 +35,7 @@ from harness.domain.tool import (
     TransactionalTool,
 )
 from hooks import HookContext, HookEvent, get_hook_registry
-from tools.models import ToolCallRecord
-from tools.service import LedgerEntry, ToolService
+from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
@@ -639,42 +637,4 @@ class ToolGateway:
             round_tool_names=round_tool_names,
             subagents=self.subagents,
             scoped=self.scoped,
-        )
-
-
-class ToolCallRecords:
-    """人工交互关联的调用记录（恢复的前半段与交互取消，第 8 步之前仍在请求或恢复事务里）：flush 不提交。
-
-    第 2 步过渡期持有调用方的 AsyncSession，在原事务里经 run_sync 调用同步的 ToolService。
-    """
-
-    def __init__(self, db: AsyncSession) -> None:
-        self.db = db
-
-    async def get_call(self, tool_call_id: int) -> ToolCallRecord | None:
-        """按 ID 读取工具调用记录，不存在时返回 None，不校验会话归属。"""
-        return await self.db.run_sync(lambda sync_db: ToolService(sync_db).get_call(tool_call_id))
-
-    async def get_interaction_call_required(
-        self,
-        tool_call_id: int,
-        session_id: int,
-    ) -> ToolCallRecord:
-        """按可信会话读取人工交互关联的工具调用。"""
-        return await self.db.run_sync(
-            lambda sync_db: ToolService(sync_db).get_interaction_call_required(
-                tool_call_id, session_id
-            )
-        )
-
-    async def complete_call(self, record: ToolCallRecord, output: Any) -> ToolCallRecord:
-        """把调用记录标记为成功并写入输出，用于不经真实执行的合成结果。"""
-        return await self.db.run_sync(
-            lambda sync_db: ToolService(sync_db).complete_call(record, output)
-        )
-
-    async def reject_awaiting_call(self, record: ToolCallRecord, message: str) -> ToolCallRecord:
-        """把等待人工交互的调用记录标记为拒绝并写入原因。"""
-        return await self.db.run_sync(
-            lambda sync_db: ToolService(sync_db).reject_awaiting_call(record, message)
         )

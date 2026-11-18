@@ -69,16 +69,6 @@ class DatabaseSessionStore:
             lambda sync_db: SessionService(sync_db).get_required(session_id)
         )
 
-    async def lock_required(self, session_id: int) -> SessionRecord:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).lock_required(session_id)
-        )
-
-    async def ensure_interaction_resumable(self, session_id: int) -> SessionRecord:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).ensure_interaction_resumable(session_id)
-        )
-
     async def admit_message(
         self,
         session_id: int | None,
@@ -138,21 +128,6 @@ class DatabaseSessionStore:
             lambda sync_db: SessionService(sync_db).started_text(turn_id)
         )
 
-    async def claim_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> int:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).claim_turn_lease(turn_id, owner, lease_seconds)
-        )
-
-    async def lock_owned_turn(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        owner: str,
-    ) -> tuple[SessionRecord, SessionTurnRecord]:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).lock_owned_turn(session_id, turn_id, owner)
-        )
-
     async def complete_workflow_turn(
         self,
         session_id: int,
@@ -171,20 +146,6 @@ class DatabaseSessionStore:
     ) -> tuple[WakeHint, ...]:
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).fail_workflow_turn(session_id, turn_id, owner)
-        )
-
-    async def cancel_interaction_turn(self, turn_id: UUID) -> tuple[WakeHint, ...]:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).cancel_interaction_turn(turn_id)
-        )
-
-    async def release_turn_for_detached_end(
-        self,
-        session: SessionRecord,
-        turn: SessionTurnRecord,
-    ) -> TurnTermination:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).release_turn_for_detached_end(session, turn)
         )
 
     # ---- TurnLeaseStore ----

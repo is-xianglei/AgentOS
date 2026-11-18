@@ -628,9 +628,11 @@ async def test_message_while_awaiting_answer_queues_until_decision(env) -> None:
             llm=llm,
         )
         resumed = await runtime.start_resume(env.session_id, request_id, "user_question", answer)
-    await _finished(resumed.turn_id)
+    # 决定只记录、不启动执行：调度器认领已决定的回合后接着跑。
+    await _settle(env, llm)
 
     assert queued.turn_id == first.turn_id and queued.input_id is not None
+    assert resumed.turn_id == first.turn_id
     assert (waiting.status, pending) == ("awaiting_interaction", [first.turn_id, None])
     assert (await _turn(env, first.turn_id)).status == "completed"
     assert await _user_messages(env, first.turn_id) == ["查天气", "顺便看看上海"]

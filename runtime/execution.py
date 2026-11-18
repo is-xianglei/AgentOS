@@ -352,13 +352,8 @@ async def _launch(
         # 调用方已为本次请求提交了新租约,拒绝前先清掉,不让它挂到过期。
         await leases.release(turn_id, owner)
         raise AgentException.message("该轮次已有执行中的任务", status_code=409)
-    store = get_run_event_store()
-    try:
-        # 先取尾部游标再启动任务,保证本次执行的事件全部落在游标之后。
-        start_cursor = await store.last_cursor(str(turn_id)) or START_CURSOR
-    except Exception:
-        logger.exception("读取run事件流尾部游标失败，从头跟随", extra={"turn_id": str(turn_id)})
-        start_cursor = START_CURSOR
+    # 先取尾部游标再启动任务,保证本次执行的事件全部落在游标之后。
+    start_cursor = await stream_cursor(turn_id)
     execution = _Execution(
         turn_id=turn_id, session_id=session_id, owner=owner, leases=leases, hints=hints
     )
@@ -370,6 +365,15 @@ async def _launch(
         extra={"turn_id": str(turn_id), "session_id": session_id, "start_offset": start_offset},
     )
     return ExecutionHandle(turn_id, session_id, start_offset, start_cursor)
+
+
+async def stream_cursor(turn_id: UUID) -> str:
+    """事件流当前的尾部游标:之后写入的事件都在它之后;读不到时从头跟随(按 offset 过滤旧事件)。"""
+    try:
+        return await get_run_event_store().last_cursor(str(turn_id)) or START_CURSOR
+    except Exception:
+        logger.exception("读取run事件流尾部游标失败，从头跟随", extra={"turn_id": str(turn_id)})
+        return START_CURSOR
 
 
 async def admit_and_hint(
@@ -535,9 +539,6 @@ async def _finish(execution: _Execution) -> None:
         logger.info("执行未走到终态，租约已交还等待续跑", extra={"turn_id": turn_key})
         return
     execution.termination = termination
-    if execution.hints is not None:
-        for wake in termination.wake:
-            execution.hints.hint(wake)
     event = RunEvent.run_end(turn_key, run_end_status(termination.status), cancelled=cancelled)
     try:
         if execution.bus is not None:
@@ -549,6 +550,10 @@ async def _finish(execution: _Execution) -> None:
         await execution.leases.release(execution.turn_id, execution.owner)
     except Exception:
         logger.exception("清除执行租约失败，等待租约过期后回收", extra={"turn_id": turn_key})
+    # 租约清除之后再提示:收尾建出的后继回合,或挂起时决定已先提交、回到待认领的本回合,调度器立即认领得到。
+    if execution.hints is not None:
+        for wake in termination.wake:
+            execution.hints.hint(wake)
     logger.info("后台执行已结束", extra={"turn_id": turn_key, "status": event.status})
 
 

@@ -435,27 +435,24 @@ class ToolService:
             run_id, from_status="awaiting_interaction", status="rejected", message=message
         )
 
-    # ---- 人工交互恢复的前半段与交互取消（第 8 步之前仍在请求或恢复事务里） ----
-
-    def get_interaction_call_required(
-        self,
-        tool_call_id: int,
-        session_id: int,
-    ) -> ToolCallRecord:
-        """按可信会话读取人工交互关联的工具调用。"""
-        record = self.tool_repo.get(tool_call_id)
-        if record is None or record.session_id != session_id:
-            raise AgentException.message("人工交互关联的工具调用不存在")
-        return record
+    # ---- 人工交互的决定与取消（docs/short-transaction-design.md §11.2、§11.3） ----
 
     def get_call(self, tool_call_id: int) -> ToolCallRecord | None:
         """按 ID 读取工具调用记录，不存在时返回 None，不校验会话归属。"""
         return self.tool_repo.get(tool_call_id)
 
-    def complete_call(self, record: ToolCallRecord, output: Any) -> ToolCallRecord:
-        """把调用记录标记为成功并写入输出，用于不经真实执行的合成结果。"""
-        return self.tool_repo.succeed(record, output)
-
-    def reject_awaiting_call(self, record: ToolCallRecord, message: str) -> ToolCallRecord:
-        """把等待人工交互的调用记录标记为拒绝并写入原因。"""
-        return self.tool_repo.reject_awaiting(record, message)
+    def settle_awaiting(self, record_id: int, output: ToolOutput) -> None:
+        """等待人工交互的调用不经执行就有了结果（拒绝、回答、Plan Mode 进出、取消、路由已变）：按 CAS 收尾，
+        出错的结果记 rejected，否则 succeeded。记录已不在等待（已执行或已决定）时抛中文异常，不改任何东西。"""
+        if output.is_error:
+            settled = self.tool_repo.settle_awaiting_ledger(
+                record_id, status="rejected", output_data=None, error_message=output.text
+            )
+        else:
+            settled = self.tool_repo.settle_awaiting_ledger(
+                record_id, status="succeeded", output_data=output.text, error_message=None
+            )
+        if not settled:
+            raise AgentException.message(
+                "人工交互关联的工具调用已不在等待中", {"tool_call_id": record_id}
+            )

@@ -31,21 +31,20 @@ from core.events import (
 )
 from core.run_events import LocalRunEventStore
 from core.run_state import restore
-from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
-from interaction.actions import InteractionRecords
+from interaction.service import InteractionService
 from interaction.schemas import InteractionRequestCreate
 from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
 from harness.domain.tool import ReplayPolicy, ToolCaller
 from runtime import execution, turn_follow
 from runtime.agent import AgentRuntime
-from runtime.turn_config import TurnConfiguration
 from session.models import SessionRecord, SessionTurnRecord
 from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
 from session.service import SessionService
-from tools.actions import ToolCallRecords
 from tests.fixtures.harness_factory import RecordingHints
+from tests.fixtures.lead_turns import LeaseTestStore
+from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
 from tools.service import LedgerCall, ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -135,7 +134,7 @@ async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
 
 async def _session_status(shared: _Shared, session_id: int) -> str:
     async with shared.session() as db:
-        return (await DatabaseSessionStore(db).lock_required(session_id)).status
+        return (await DatabaseSessionStore(db).get_required(session_id)).status
 
 
 async def _rows(shared: _Shared, session_id: int) -> list[tuple[str, Any]]:
@@ -200,7 +199,7 @@ async def _launch(shared: _Shared, session_id: int, turn_id, script) -> str:
     """认领租约并启动后台执行;script(bus) 写完本轮内容后应阻塞等待被取消。"""
     owner = execution.new_lease_owner()
     async with shared.session() as db:
-        offset = await DatabaseSessionStore(db).claim_turn_lease(turn_id, owner, 30)
+        offset = await LeaseTestStore(db).claim_turn_lease(turn_id, owner, 30)
         await db.commit()
     await execution.launch_turn_execution(
         turn_id=turn_id,
@@ -386,7 +385,7 @@ async def test_cross_process_cancel_restores_partial_from_snapshot(
     session_id, turn_id = await _new_turn(shared, ids)
     owner = "other-process:holder"
     async with shared.session() as db:
-        await DatabaseSessionStore(db).claim_turn_lease(turn_id, owner, 30)
+        await LeaseTestStore(db).claim_turn_lease(turn_id, owner, 30)
         await db.commit()
     # 持有者在另一个进程:只有它写进事件流的事件,本进程注册表里没有它的任务。
     bus = execution.RunStreamBus(
@@ -604,17 +603,19 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
             record_id = await db.run_sync(
                 lambda sync_db: ToolService(sync_db).record_awaiting(ledger, {"path": "w.txt"})
             )
-            suspension, request = await InteractionRecords(db).create_suspension_with_request(
-                session_id,
-                turn_id,
-                {"assistant_message_id": message.id, "pending": []},
-                {"mode": "sequential"},
-                InteractionRequestCreate(
-                    kind="tool_approval",
-                    request_payload={"tool": {"id": "w", "name": "Read"}},
-                    tool_call_id=record_id,
-                    tool_use_id="w",
-                ),
+            suspension, request = await db.run_sync(
+                lambda sync_db: InteractionService(sync_db).create_suspension_with_request(
+                    session_id,
+                    turn_id,
+                    {"assistant_message_id": message.id, "pending": []},
+                    {"mode": "sequential"},
+                    InteractionRequestCreate(
+                        kind="tool_approval",
+                        request_payload={"tool": {"id": "w", "name": "Read"}},
+                        tool_call_id=record_id,
+                        tool_use_id="w",
+                    ),
+                )
             )
             await db.run_sync(
                 lambda sync_db: SessionService(sync_db).suspend_turn(session_id, turn_id)
@@ -636,21 +637,12 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
     return session_id, turn_id, suspension_ids[0]
 
 
-def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
-    """交互取消只用到会话、交互与工具服务;不构造 LLM 客户端。"""
+def _interaction_runtime(shared: _Shared, ids) -> AgentRuntime:
+    """交互取消只用到工作单元网关（共享测试连接上的替身）;不构造 LLM 客户端。"""
     runtime = AgentRuntime.__new__(AgentRuntime)
-    runtime.db = db
     runtime.user_id, runtime.workspace_id = ids
-    runtime.sessions = DatabaseSessionStore(db)
-    runtime.interaction_records = InteractionRecords(db)
-    runtime.tool_calls = ToolCallRecords(db)
     runtime.bus = NullStreamBus()
-    runtime.hints = RecordingHints()
-    # 交互取消用不到 Plan 与回合模型，这里只给出流程组装需要的占位。
-    runtime.configuration = TurnConfiguration.for_lead(
-        None, tools=builtin_tool_set(), subagents=None
-    )
-    runtime.plan_records = None
+    runtime.unit_of_work = lambda bus: SharedConnectionUnitOfWork(shared.session, bus)
     return runtime
 
 
@@ -674,8 +666,7 @@ async def test_interaction_cancel_writes_cancelled_run_end(
     await store.persist(str(turn_id))  # 撤掉上次 run_end 的 EXPIRE,验证取消会重新设置
     assert not await _has_ttl(store, turn_id)
 
-    async with shared.session() as db:
-        await _interaction_runtime(db, ids).cancel_interaction(session_id, suspension_id)
+    await _interaction_runtime(shared, ids).cancel_interaction(session_id, suspension_id)
 
     turn = await _turn(shared, turn_id)
     assert (turn.status, turn.lease_owner) == ("interrupted", None)
@@ -707,17 +698,17 @@ async def test_detached_run_end_offset_never_reuses_reserved_offsets(pg) -> None
     shared, ids = pg
     session_id, turn_id = await _new_turn(shared, ids)
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
+        service = LeaseTestStore(db)
         await service.claim_turn_lease(turn_id, "owner-a", 30)
         assert await service.reserve_turn_offsets(turn_id, "owner-a", 64) == 1
         await db.commit()
 
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
-        session = await service.lock_required(session_id)
+        service = LeaseTestStore(db)
         turn = await db.run_sync(
             lambda sync_db: SessionRepository(sync_db).get_turn_for_update(turn_id)
         )
+        session = await service.get_required(session_id)
         termination = await service.release_turn_for_detached_end(session, turn)
         await db.commit()
 

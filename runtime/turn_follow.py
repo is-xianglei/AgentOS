@@ -95,8 +95,14 @@ async def _tail(
     last_seq: int,
     probe: ExecutionProbe,
     ended: dict[str, Any] | None = None,
+    *,
+    next_run: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
-    """ended 是已折叠进快照、但尚未下发的最近一次 run_end(订阅时执行方正在清租约)。"""
+    """ended 是已折叠进快照、但尚未下发的最近一次 run_end(订阅时执行方正在清租约)。
+
+    next_run 为 True 时跟随下一次运行:读到 run_started 之前的 run_end(awaiting_interaction)不下发。
+    人工交互决定之后回合一定会继续(被认领执行,或被停止并另写终态的 run_end),挂起的 run_end 不会是结尾。
+    """
     idle_polls = 0
     while True:
         batch = await store.wait(str(turn_id), cursor, timeout_ms=STREAM_BLOCK_MS)
@@ -132,6 +138,15 @@ async def _tail(
             last_seq = sequence
             if event.get("type") == "run_started":
                 ended = None
+                next_run = False
+            if (
+                next_run
+                and event.get("type") == "run_end"
+                and event.get("status") == "awaiting_interaction"
+            ):
+                # 跟随决定之后的下一次运行:挂起那次执行的 run_end 晚于决定写出,不是本次跟随的结尾
+                # (docs/short-transaction-design.md §11.2)。
+                continue
             yield event
             if event.get("type") == "run_end":
                 return
@@ -141,8 +156,13 @@ async def follow_execution(handle: ExecutionHandle) -> AsyncIterator[dict[str, A
     """流式接口:新回合从执行起点跟随,第一帧是带 turn_id 的 run_started(调度器认领之后才有)。
 
     发言注入了已有的活跃回合时(handle.input_id 非空),第一帧是 input_queued(带 input_id 与 turn_id),
-    之后按这条输入跟随(_follow_input)。
+    之后按这条输入跟随(_follow_input)。人工交互的决定从决定时的位置跟随下一次运行;同一决定的重放
+    与提问被取消按订阅语义返回现状(handle.follow)。
     """
+    if handle.follow == "subscribe":
+        async for event in subscribe_turn(handle.turn_id):
+            yield event
+        return
     if handle.input_id is not None:
         yield {
             "type": "input_queued",
@@ -155,7 +175,12 @@ async def follow_execution(handle: ExecutionHandle) -> AsyncIterator[dict[str, A
         return
     store = get_run_event_store()
     async for event in _tail(
-        store, handle.turn_id, handle.start_cursor, handle.start_offset, _turn_execution
+        store,
+        handle.turn_id,
+        handle.start_cursor,
+        handle.start_offset,
+        _turn_execution,
+        next_run=handle.follow == "next_run",
     ):
         yield event
 

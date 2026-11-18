@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from interaction.models import (
@@ -133,20 +133,84 @@ class InteractionRepository:
     def get_request(self, request_id: UUID) -> InteractionRequestRecord | None:
         return self.db.get(InteractionRequestRecord, request_id)
 
-    def lock_pending_request(
+    def resolve_pending_request(
         self,
         request_id: UUID,
-        session_id: int | None = None,
-    ) -> InteractionRequestRecord | None:
-        """仅当请求仍为 pending 时加锁返回，已被并发处理时返回 None。"""
-        stmt = select(InteractionRequestRecord).where(
-            InteractionRequestRecord.id == request_id,
-            InteractionRequestRecord.status == "pending",
+        response_payload: dict[str, Any],
+        responded_by: int | None,
+    ) -> bool:
+        """决定的 CAS（§11.2）：只在请求仍是 pending 时写入响应，返回是否命中；0 行即已被决定或已失效。"""
+        stmt = (
+            update(InteractionRequestRecord)
+            .where(
+                InteractionRequestRecord.id == request_id,
+                InteractionRequestRecord.status == "pending",
+            )
+            .values(
+                status="resolved",
+                response_payload=response_payload,
+                responded_by=responded_by,
+                responded_at=datetime.now(UTC),
+            )
+            .execution_options(synchronize_session=False)
         )
-        if session_id is not None:
-            stmt = stmt.where(InteractionRequestRecord.session_id == session_id)
-        stmt = stmt.with_for_update()
+        return (self.db.execute(stmt).rowcount or 0) > 0
+
+    def refresh_request(self, request_id: UUID) -> InteractionRequestRecord | None:
+        """按库里最新状态重读请求（条件 UPDATE 之后，会话缓存里的对象已过期）。"""
+        stmt = (
+            select(InteractionRequestRecord)
+            .where(InteractionRequestRecord.id == request_id)
+            .execution_options(populate_existing=True)
+        )
         return self.db.scalars(stmt).first()
+
+    def get_turn_suspension(
+        self, turn_id: UUID, statuses: tuple[str, ...]
+    ) -> RuntimeSuspensionRecord | None:
+        """轮次最近一个处于这些状态的暂停点。"""
+        stmt = (
+            select(RuntimeSuspensionRecord)
+            .where(
+                RuntimeSuspensionRecord.turn_id == turn_id,
+                RuntimeSuspensionRecord.status.in_(statuses),
+            )
+            .order_by(RuntimeSuspensionRecord.created_at.desc())
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        return self.db.scalars(stmt).first()
+
+    def end_open_suspensions(self, turn_id: UUID, status: str) -> int:
+        """轮次走到终态时把它还没完结的暂停点（pending、resuming）改为终态，请求一并失效；返回改了几个。"""
+        now = datetime.now(UTC)
+        open_ids = select(RuntimeSuspensionRecord.id).where(
+            RuntimeSuspensionRecord.turn_id == turn_id,
+            RuntimeSuspensionRecord.status.in_(("pending", "resuming")),
+        )
+        self.db.execute(
+            update(InteractionRequestRecord)
+            .where(
+                InteractionRequestRecord.suspension_id.in_(open_ids),
+                InteractionRequestRecord.status == "pending",
+            )
+            .values(status="expired", responded_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        result = self.db.execute(
+            update(RuntimeSuspensionRecord)
+            .where(
+                RuntimeSuspensionRecord.turn_id == turn_id,
+                RuntimeSuspensionRecord.status.in_(("pending", "resuming")),
+            )
+            .values(
+                status=status,
+                version=RuntimeSuspensionRecord.version + 1,
+                resolved_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount or 0
 
     def count_pending_requests(self, suspension_id: UUID) -> int:
         stmt = select(func.count()).select_from(InteractionRequestRecord).where(
@@ -154,20 +218,6 @@ class InteractionRepository:
             InteractionRequestRecord.status == "pending",
         )
         return int(self.db.scalar(stmt) or 0)
-
-    def resolve_request(
-        self,
-        request: InteractionRequestRecord,
-        response_payload: dict[str, Any],
-        responded_by: int | None,
-    ) -> InteractionRequestRecord:
-        request.status = "resolved"
-        request.response_payload = response_payload
-        request.responded_by = responded_by
-        request.responded_at = datetime.now(UTC)
-        self.db.flush()
-        self.db.refresh(request)
-        return request
 
     def cancel_request(
         self,

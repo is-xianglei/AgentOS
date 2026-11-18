@@ -141,7 +141,7 @@ class _RecordingBus:
 
 @dataclass
 class _Interactions:
-    """交互服务替身：只支持一个暂停点和一项请求，状态流转与真实实现一致。"""
+    """交互服务替身：只支持一个暂停点和一项请求；决定由内存工作单元解释（只解释工具审批）。"""
 
     suspension: Any = None
     request: Any = None
@@ -160,6 +160,7 @@ class _Interactions:
             id=uuid4(),
             suspension_id=self.suspension.id,
             session_id=session_id,
+            turn_id=turn_id,
             kind=create.kind,
             request_payload=create.request_payload,
             tool_call_id=create.tool_call_id,
@@ -170,21 +171,6 @@ class _Interactions:
         )
         return self.suspension, self.request
 
-    async def get_request_required(self, request_id: UUID, *, session_id: int | None = None):
-        assert request_id == self.request.id
-        return self.request
-
-    async def resolve_request(
-        self, request_id: UUID, response: dict[str, Any], responded_by: Any, **_: Any
-    ) -> tuple[Any, Any]:
-        self.request.response_payload = response
-        self.request.status = "resolved"
-        self.suspension.status = "resuming"
-        return self.request, self.suspension
-
-    async def lock_suspension_required(self, suspension_id: UUID, *, session_id: int | None = None):
-        return self.suspension
-
     async def continue_suspension_with_request(
         self, suspension_id: UUID, continuation: Any, create: Any
     ) -> tuple[Any, Any]:
@@ -194,6 +180,7 @@ class _Interactions:
             id=uuid4(),
             suspension_id=self.suspension.id,
             session_id=self.suspension.session_id,
+            turn_id=self.suspension.turn_id,
             kind=create.kind,
             request_payload=create.request_payload,
             tool_call_id=create.tool_call_id,
@@ -288,10 +275,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     install_unit_of_work(monkeypatch, lambda bus: _uow(world, bus))
     monkeypatch.setattr(ToolRepository, "start", _tool_start)
     monkeypatch.setattr(ToolRepository, "get", _tool_get)
-    monkeypatch.setattr(ToolRepository, "succeed", _set_status("succeeded", "output_data"))
     monkeypatch.setattr(ToolRepository, "fail", _set_status("failed", "error_message"))
     monkeypatch.setattr(ToolRepository, "mark_awaiting_interaction", _set_status("awaiting"))
-    monkeypatch.setattr(ToolRepository, "reject_awaiting", _set_status("rejected", "error_message"))
     monkeypatch.setattr(ToolCatalogRepository, "get_by_runtime_name", _no_catalog)
     monkeypatch.setattr(PermissionRepository, "find_match", _find_match)
     # 子代理运行记录换成同步替身：运行器经 run_sync 在同步 TeamService 里构造仓储。
@@ -308,11 +293,10 @@ def _uow(world: _World, bus: Any) -> InMemoryUnitOfWork:
     )
 
 
-def _async(value: Any):
-    async def _return(*args: Any, **kwargs: Any) -> Any:
-        return value
-
-    return _return
+async def _claim_decided(world: _World, turn_id: UUID) -> None:
+    """模拟调度器认领已决定的回合：挂起那次执行已交还租约，新的执行认领后回合进入 running。"""
+    world.store.turns[turn_id].lease_owner = None
+    await world.store.claim_turn_lease(turn_id, _OWNER, 30)
 
 
 def _main_runtime(
@@ -335,8 +319,6 @@ def _main_runtime(
         memory=_NoMemory(),
         sessions=world.store,
     )
-    runtime.interaction_records = world.interactions  # type: ignore[assignment]
-    runtime.plan_records = SimpleNamespace(get_active=_async(None))  # type: ignore[assignment]
     bus = bus or _RecordingBus()
     bind_test_execution(runtime, _uow(world, bus), bus, _OWNER)
     return runtime
@@ -677,16 +659,17 @@ async def test_approval_required_scoped_tool_suspends_and_resumes_after_approval
     assert world.store.turns[turn.id].status == "awaiting_interaction"
     assert world.tool_calls[1].status == "awaiting_interaction"
 
-    # 请求路径保存审批响应：只用平台工具配置回合，不解析作用域工具。
-    approver = _main_runtime(world, llm, source)
-    await approver.prepare_interaction_response(
+    # 请求路径只记录决定（决定脚本），不解析作用域工具、不执行工具；回合回到待认领。
+    await _main_runtime(world, llm, source).decide(
         _SESSION_ID, request.id, "tool_approval", {"decision": "allow_once"}
     )
     assert source.scopes == [_SCOPE]
-    assert approver.configuration.scoped == ResolvedScope.platform_only(_PLATFORM)
+    assert guarded.calls == []
+    assert world.store.turns[turn.id].status == "queued"
 
-    # 后台恢复重新解析一次，再执行已批准的调用并续跑到回合完成。
-    await _main_runtime(world, llm, source)._produce_resume(_SESSION_ID, request.id)
+    # 调度器认领之后的执行重新解析一次，再执行已批准的调用并续跑到回合完成。
+    await _claim_decided(world, turn.id)
+    await _main_runtime(world, llm, source)._produce_interaction(_SESSION_ID, turn.id)
 
     assert source.scopes == [_SCOPE, _SCOPE]
     assert len(guarded.calls) == 1

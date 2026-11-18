@@ -39,7 +39,7 @@ import hooks as hooks_module
 from agent.service import AgentRuntimeConfig
 from core.config import settings as app_settings
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR, BlockType
+from core.events import BlockType
 from harness.adapters.models.factory import resolve_subagent_model
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.app import subagent_catalog
@@ -63,6 +63,7 @@ from hooks import HookEvent, HookOutcome, HookRegistry
 from plan.service import PlanService
 from core.wake import WakeHint
 from runtime.subagent import TeammateLaunch
+from runtime.scripts import interaction as interaction_scripts
 from runtime.scripts.turn import save_turn_snapshot
 from runtime.teammate import ActivationRef
 from session.repository import SessionRepository
@@ -919,21 +920,6 @@ class _Fakes:
     def plan_enter(self, session_id: int, turn_id: UUID) -> None:
         self.world.record("plan.enter", session_id=session_id, turn_id=turn_id)
 
-    async def record_tool_response(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        actor: Any,
-        target: ToolCall,
-        output: str,
-        *,
-        is_error: bool,
-        record: Any,
-    ) -> None:
-        self.world.record(
-            "tool.response", tool_call_id=target.id, output=output, is_error=is_error
-        )
-
 
 class _NullBus:
     """事件总线替身：事件形状由其他测试固化，这里只吞掉；没有事件流，落库水位为空。"""
@@ -1233,36 +1219,33 @@ def _trigger() -> SimpleNamespace:
 async def _drive_enter_plan_mode(
     response: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> dict[str, Any]:
+    """进入 Plan Mode 的决定由决定脚本翻译成工具结果（runtime/scripts/interaction.py 的 _apply）。"""
     world = _World()
     fakes = _Fakes(world, [_row(1, "user", "占位")])
     _install(monkeypatch, fakes, {})
-    runtime = make_agent_runtime(
-        _FakeDb(world),
-        user_id=_USER_ID,
-        workspace_id=_WORKSPACE_ID,
-        llm=_FakeLLM(world, "agent", "claude-golden", "好的。"),
-    )
-    flow = runtime._interactions()
 
-    async def respond(
-        turn: Any, tool_call: ToolCall, output: str, *, is_error: bool, record: Any
-    ) -> None:
-        await fakes.record_tool_response(
-            turn.session_id,
-            turn.id,
-            ORCHESTRATOR_ACTOR,
-            tool_call,
-            output,
-            is_error=is_error,
-            record=record,
+    def settle(db: Any, turn: Any, tool_call: ToolCall, record: Any, output: Any) -> None:
+        # 合成结果的写入（账本 CAS 收尾、结果行）由其他测试固化，这里只记下结果。
+        world.record(
+            "tool.response",
+            tool_call_id=tool_call.id,
+            output=output.text,
+            is_error=output.is_error,
         )
 
-    # 合成结果的写入（账本收尾、结果行、tool_result）由其他测试固化，这里只记下结果。
-    monkeypatch.setattr(flow, "_respond", respond)
+    monkeypatch.setattr(interaction_scripts, "_settle", settle)
     turn = SimpleNamespace(id=_TURN_ID, session_id=_SESSION_ID)
     target = ToolCall(id="p1", tool_name="EnterPlanMode", arguments={})
-    await flow._apply_enter_plan_mode(
-        turn, target, SimpleNamespace(id=5), response  # type: ignore[arg-type]
+    request = SimpleNamespace(kind="enter_plan_mode", request_payload={})
+    interaction_scripts._apply(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        turn,  # type: ignore[arg-type]
+        SimpleNamespace(),  # type: ignore[arg-type]
+        request,  # type: ignore[arg-type]
+        target,
+        SimpleNamespace(id=5),  # type: ignore[arg-type]
+        response,
+        _USER_ID,
     )
     return {"journal": world.journal}
 

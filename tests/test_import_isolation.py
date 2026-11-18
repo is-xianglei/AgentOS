@@ -49,7 +49,6 @@ FIRST_IMPORT_MODULES: tuple[str, ...] = (
     "runtime.agent",
     "runtime.turn_config",
     "runtime.tool_execution",
-    "runtime.interaction_flow",
     "runtime.lead_loop",
     "runtime.workflow",
     "harness.app.agent_service",
@@ -1122,7 +1121,6 @@ def test_runtime_app_and_domain_do_not_import_adapters() -> None:
         "runtime.workflow",
         "runtime.turn_config",
         "runtime.lead_loop",
-        "runtime.interaction_flow",
         "runtime.tool_execution",
         "harness.app.tool_set",
         "harness.domain.tool",
@@ -1278,7 +1276,6 @@ def test_platform_tools_only_used_outside_turn_paths() -> None:
         "runtime.subagent",
         "runtime.turn_config",
         "runtime.tool_execution",
-        "runtime.interaction_flow",
         "harness.adapters.reviewers.policy_reviewer",
         "tools.actions",
     }

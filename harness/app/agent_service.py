@@ -7,7 +7,7 @@ AgentRunner、WorkflowRunner 描述运行时要提供的能力，runtime 的 Age
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 
@@ -17,6 +17,9 @@ class ExecutionHandle:
 
     input_id 非空表示这条发言注入了会话已有的活跃回合(排队中,在它的下一个轮次边界或后继回合入史),
     跟随方先告知排队、再订阅该回合;为空表示发言是新回合的起始消息。
+    follow 是跟随方式:start 从执行起点跟随;subscribe 按订阅语义(先发快照再跟随),用于人工交互决定的重放与
+    提问被取消(返回现状);next_run 跟随人工交互决定之后接着执行的那次运行,挂起那次执行晚到的
+    run_end(awaiting_interaction)在下一次运行开始之前不下发。
     """
 
     turn_id: UUID
@@ -24,6 +27,7 @@ class ExecutionHandle:
     start_offset: int
     start_cursor: str
     input_id: int | None = None
+    follow: Literal["start", "subscribe", "next_run"] = "start"
 
 
 class CancelledSuspension(Protocol):
@@ -56,7 +60,8 @@ class CancelledTurn(Protocol):
 
 
 class AgentRunner(Protocol):
-    """主 Agent 运行时：准入（发言入队，由调度器认领执行）、保存人工响应后恢复执行、取消运行暂停点。
+    """主 Agent 运行时：准入（发言入队，由调度器认领执行）、提交人工交互的决定（由调度器认领接着执行）、
+    取消运行暂停点。
 
     team_definition_id 只在新建 Team 会话或已有会话请求里带了 Team 时传入，否则不传。
     """
@@ -160,7 +165,7 @@ class AgentService:
         kind: str,
         response_payload: dict[str, Any],
     ) -> ExecutionHandle:
-        """保存人工交互响应并恢复原轮次；只有主 Agent 会挂起等待人工交互。"""
+        """提交人工交互的决定并跟随原轮次；只有主 Agent 会挂起等待人工交互。"""
         return await self._agent_runner().start_resume(
             session_id,
             request_id,

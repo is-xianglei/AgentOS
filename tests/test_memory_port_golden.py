@@ -1,6 +1,6 @@
 """记忆端口黄金测试：固化主 Agent 召回与回合结束写入、子代理继承父回合记忆的可观测行为。
 
-主 Agent 驱动真实的 AgentRuntime._produce 与 _produce_resume（含回合完成和提交后的就地提取），
+主 Agent 驱动真实的 AgentRuntime._produce 与人工交互已决定后的 _produce_interaction（含回合完成和提交后的就地提取），
 子代理驱动真实的 SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）。记忆域只替换仓储、模型解析器和任务执行器，
 召回渲染、会话预算、入队参数与 SAVEPOINT 用法都走真实代码。逐种情况记录：发给模型的系统指令与消息、
 记忆仓储与服务的调用参数（含 turn_memory_contexts 冻结与 memory_jobs 入队）、就地执行的认领范围、
@@ -21,6 +21,10 @@ WakeHint。记忆的观测（召回与继承的查询参数、系统指令与消
 §18 第 8 步前置提交按同一条重新生成：UserPromptSubmit 改为在提交发言的请求里对每条输入执行一次，附加上下文随输入
 落库、组装本轮上下文时按输入取出，读本轮上下文的观测随之不再带 additional_context 参数（恢复情况的附加上下文改由
 起始发言的输入给出）；发给模型的消息逐字不变。
+§18 第 8 步按同一条重新生成：恢复不再有恢复事务（会话行互斥、应用响应、db.commit），改为调度器认领已决定的回合后
+执行体读续跑状态接着执行（本组的决定在请求里已提交，工作单元的观测由 react_loop 黄金固化），执行体开场先发基线
+task_snapshot；终态脚本在同一事务里收尾轮次还没完结的暂停点。记忆的观测（召回与继承的查询参数、系统指令与消息、
+入队参数）不变。
 """
 
 import hashlib
@@ -60,7 +64,6 @@ from memory.recall.repository import MemoryRecallRepository
 from memory.repository import MemoryCatalogEntry, MemoryCatalogSnapshot, MemoryRepository
 from model_service.service import ModelService
 from plan.service import PlanService
-from runtime.interaction_flow import InteractionFlow, ResumeBatch
 from core.wake import WakeHint
 from runtime.subagent import TeammateLaunch
 from runtime.teammate import ActivationRef
@@ -126,7 +129,6 @@ _FIXED_SETTINGS: dict[str, Any] = {
     "memory_extractor_prompt_version": "v1",
     "memory_job_max_attempts": 5,
 }
-_REQUEST_ID = UUID("00000000-0000-4000-8000-00000000e003")
 _SUSPENSION_ID = UUID("00000000-0000-4000-8000-00000000e004")
 _ADDITIONAL_CONTEXT = "审批已通过，可以继续写周报。"
 
@@ -821,10 +823,6 @@ class _Fakes:
     def get_required(self, session_id: int) -> SimpleNamespace:
         return self.world.session
 
-    def lock_required(self, session_id: int) -> SimpleNamespace:
-        self.world.record("session.lock_required", session_id=session_id)
-        return self.world.session
-
     def get_turn_required(self, turn_id: UUID) -> SimpleNamespace:
         return self.world.turn
 
@@ -920,45 +918,31 @@ class _Fakes:
     def runtime_model_options(self, session_id: int) -> SimpleNamespace:
         return self.world.session
 
-    # ---- 人工交互（恢复路径） ----
+    # ---- 人工交互（决定之后由执行体接着执行） ----
 
-    def get_request_required(
-        self, request_id: UUID, *, session_id: int | None = None
-    ) -> SimpleNamespace:
-        return SimpleNamespace(
-            id=_REQUEST_ID,
-            suspension_id=_SUSPENSION_ID,
-            kind="tool_approval",
-            response_payload={"decision": "approve"},
-        )
-
-    def lock_suspension_required(
-        self, suspension_id: UUID, *, session_id: int | None = None
-    ) -> SimpleNamespace:
+    def resuming_suspension(self, turn_id: UUID) -> SimpleNamespace | None:
+        """已决定的暂停点：本批唯一的调用在挂起前已完成，执行体不再执行工具，带着冻结的预算回到主循环。"""
+        self.world.record("interaction.resuming_suspension", turn_id=turn_id)
         return SimpleNamespace(
             id=_SUSPENSION_ID,
             status="resuming",
             turn_id=_TURN_ID,
-            continuation_payload={"tool_budget": {"total_limit": 12, "per_tool_limit": 3}},
+            continuation_payload={
+                "assistant_message_id": _STARTED_MESSAGE_ID,
+                "pending": [
+                    {"tool_use_id": "w1", "tool_name": "Write", "input": {}, "tool_call_id": None}
+                ],
+                "done_tool_use_ids": ["w1"],
+                "tool_budget": {"total_limit": 12, "per_tool_limit": 3},
+            },
+            requests=[],
         )
 
     def mark_suspension_resolved(self, suspension_id: UUID) -> None:
         self.world.record("interaction.mark_suspension_resolved", suspension_id=suspension_id)
 
-    async def apply_decision(
-        self, session_id: int, turn: Any, request: Any, suspension: Any
-    ) -> ResumeBatch:
-        """恢复的前半段：响应已应用，本批工具都已有结果，交回恢复的预算。"""
-        self.world.record("runtime.apply_interaction")
-        return ResumeBatch(
-            suspension_id=suspension.id,
-            assistant_message_id=_STARTED_MESSAGE_ID,
-            tool_calls=[],
-            done_ids=[],
-            approved=None,
-            budget=InteractionFlow.restored_budget(suspension),
-            expected_routes={},
-        )
+    def end_turn_suspensions(self, turn_id: UUID) -> None:
+        self.world.record("interaction.end_turn_suspensions", turn_id=turn_id)
 
     # ---- 团队与子代理运行记录 ----
 
@@ -1131,7 +1115,6 @@ def _install(
 
     for name in (
         "get_required",
-        "lock_required",
         "get_turn_required",
         "lock_owned_turn",
         "turn_context",
@@ -1167,9 +1150,8 @@ def _install(
         "lock_lead_mail",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
-    for name in ("get_request_required", "lock_suspension_required", "mark_suspension_resolved"):
+    for name in ("resuming_suspension", "mark_suspension_resolved", "end_turn_suspensions"):
         monkeypatch.setattr(InteractionService, name, getattr(fakes, name))
-    monkeypatch.setattr(InteractionFlow, "apply_decision", fakes.apply_decision)
     # 召回、继承与权限判定经属于执行的工作单元：记账网关在同步替身上执行真实脚本。
     world = fakes.world
     install_unit_of_work(
@@ -1216,7 +1198,11 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     bind_test_execution(runtime, uow, bus, _OWNER)
     with _capture_logs() as logs:
         if case.resume:
-            await runtime._produce_resume(_SESSION_ID, _REQUEST_ID)
+            # 决定已由决定脚本在请求里提交（回合回到待认领、会话回到执行中，工作单元的观测由 react_loop 黄金
+            # 固化），调度器认领后回合进入 running、阶段 tools。
+            world.session.status = "running"
+            world.turn.status, world.turn.phase = "running", "tools"
+            await runtime._produce_interaction(_SESSION_ID, _TURN_ID)
         else:
             await runtime._produce(_SESSION_ID, _TURN_ID)
     return _main_observation(world, logs)

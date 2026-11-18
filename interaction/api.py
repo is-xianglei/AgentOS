@@ -93,7 +93,7 @@ async def get_pending_interaction(
 
 @router.post(
     "/sessions/{session_id}/requests/{request_id}/resolve",
-    summary="响应人工交互并恢复Agent执行",
+    summary="提交人工交互的决定并跟随Agent接着执行",
 )
 async def resolve_interaction(
     session_id: int,
@@ -104,8 +104,8 @@ async def resolve_interaction(
     workspace_id: CurrentWorkspaceId,
     agent_service: AgentServiceDep,
 ):
-    # 交互响应入口日志：打在鉴权前，故只陈述"收到"，不断言已恢复执行；
-    # 实际恢复与否由运行时的恢复日志体现。用户回答正文不入日志。
+    # 交互响应入口日志：打在鉴权前，故只陈述"收到"，不断言决定已生效；
+    # 决定是否生效由运行时的决定日志体现。用户回答正文不入日志。
     logger.info(
         "收到人工交互响应",
         extra={"session_id": session_id, "kind": payload.kind},
@@ -115,8 +115,8 @@ async def resolve_interaction(
         mode="json",
         by_alias=True,
     )
-    # 在返回 SSE 前完成校验、响应落库与租约认领，使 409 等业务错误保持普通 HTTP 语义；
-    # 响应提交后即使 SSE 未建立，也可用相同响应继续恢复。客户端断开不取消恢复执行。
+    # 在返回 SSE 前完成校验并提交决定（一个写脚本，不执行工具、不认领租约），使 409 等业务错误保持普通 HTTP 语义；
+    # 决定提交后由调度器认领回合接着执行，与本次连接解耦：客户端断开只停止跟随，同一响应重放返回现状。
     handle = await agent_service.resume(
         session_id,
         request_id,

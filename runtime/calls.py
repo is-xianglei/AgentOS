@@ -39,6 +39,7 @@ from runtime.scripts.calls import (
     record_call_result,
     record_late_result,
     reject_call,
+    settle_awaiting_call,
     settle_call,
     settle_recorded_call,
     start_call,
@@ -186,6 +187,19 @@ class RunCalls:
         ticket = LedgerTicket(entry.record_id, entry.attempt)
         await self._uow.write(
             self._fence(), finish_call, self.call_for(tool_call), ticket, output, self._offset()
+        )
+
+    async def settle_awaiting(
+        self, tool_call: ToolCall, entry: LedgerEntry, output: ToolOutput
+    ) -> None:
+        """已批准、还在等待中的调用不执行就收尾（审批期间作用域工具已变）：账本 CAS 与结果行一次写。"""
+        await self._uow.write(
+            self._fence(),
+            settle_awaiting_call,
+            self.call_for(tool_call),
+            entry.record_id,
+            output,
+            self._offset(),
         )
 
     async def settle_recorded(self, tool_call: ToolCall, entry: LedgerEntry) -> ToolOutput:

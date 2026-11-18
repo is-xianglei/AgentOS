@@ -7,7 +7,7 @@ SendMessage 给 lead 若同步等唤醒（新事务锁会话行），等待环�
 - 真实队友激活（真实队友执行体 + 模型替身）回信 lead：lead 空闲、lead 回合执行中、关停握手；
 - lead 回合的长事务里（已插 tool_calls）给成员发消息，调度器认领出激活；
 - 入队不等会话行：别的事务持会话行锁时，回信 lead 照常建出 queued 回合；
-- 子表插入持 KEY SHARE 时，会话状态机对会话行的加锁不被挡住。
+- 子表插入持 KEY SHARE 时，人工交互路径与终态对轮次行的加锁不被挡住。
 连接设 lock_timeout 兜底：回归时锁等待到点报错，不让测试连接一直挂着；结束时物理删除测试数据。
 """
 
@@ -30,7 +30,7 @@ from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService, successor_turn_id
 from team.models import TeamMemberRecord, TeamMessageRecord
 from team.service import TeamService
-from tests.fixtures.lead_turns import start_lead_turn
+from tests.fixtures.lead_turns import LeaseTestStore, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import TeamPg, apply_tool, insert_tool_call, team_pg_env
 
@@ -308,16 +308,19 @@ async def test_child_row_insert_does_not_block_session_state_locks(env) -> None:
             lambda db: insert_tool_call(db, env.session_id, "Read", {"file_path": "a.txt"})
         )
         async with env.sessions() as db:
+            # 人工交互的决定与取消先锁轮次行（第 8 步起不再锁会话行互斥），取最强的 FOR UPDATE。
             locked = await _within(
-                DatabaseSessionStore(db).lock_required(env.session_id),
+                RunSyncProxy(db, SessionService).lock_interaction_turn(
+                    turn_id, env.session_id, env.user_id, env.workspace_id, terminal=True
+                ),
                 LOCK_LIMIT_SECONDS,
-                "lock_required",
+                "lock_interaction_turn",
             )
             locked_id = locked.id
             await db.rollback()
         async with env.sessions() as db:
             _, owned = await _within(
-                DatabaseSessionStore(db).lock_owned_turn(env.session_id, turn_id, LEAD_OWNER),
+                LeaseTestStore(db).lock_owned_turn(env.session_id, turn_id, LEAD_OWNER),
                 LOCK_LIMIT_SECONDS,
                 "lock_owned_turn",
             )
@@ -325,4 +328,4 @@ async def test_child_row_insert_does_not_block_session_state_locks(env) -> None:
             await db.rollback()
         await holder.rollback()
 
-    assert (locked_id, owned_id) == (env.session_id, turn_id)
+    assert (locked_id, owned_id) == (turn_id, turn_id)

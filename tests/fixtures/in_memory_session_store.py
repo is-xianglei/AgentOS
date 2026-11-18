@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 
 from core.errors import AgentException, LeaseLostError
 from core.wake import WakeHint
-from harness.app.session_port import StoredSession, StoredTurn, TurnTermination
+from harness.app.session_port import StoredTurn
 
 
 @dataclass
@@ -196,18 +196,8 @@ class InMemorySessionStore:
             raise AgentException.message("会话不存在")
         return session
 
-    async def lock_required(self, session_id: int) -> MemorySession:
-        # 单任务内存实现没有并发，加锁即读取。
-        return await self.get_required(session_id)
-
     async def runtime_model_options(self, session_id: int) -> MemorySession:
         return await self.get_required(session_id)
-
-    async def ensure_interaction_resumable(self, session_id: int) -> MemorySession:
-        session = await self.lock_required(session_id)
-        if session.status != "awaiting_interaction":
-            raise AgentException.message("会话当前没有待处理的人工交互")
-        return session
 
     async def admit_message(
         self,
@@ -293,7 +283,8 @@ class InMemorySessionStore:
         return turn
 
     async def claim_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> int:
-        """最小租约：没有过期与 offset，只记持有者；已有持有者时按 409 拒绝。"""
+        """布置：模拟调度器认领（不是端口方法）。最小租约，没有过期与 offset，只记持有者；已有持有者时按 409 拒绝；
+        待认领的轮次（含人工交互已决定的）进入 running。"""
         turn = await self.get_turn_required(turn_id)
         if turn.lease_owner is not None:
             raise AgentException.message(
@@ -304,13 +295,11 @@ class InMemorySessionStore:
             turn.status = "running"
         return 0
 
-    async def lock_owned_turn(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        owner: str,
+    def _owned(
+        self, session_id: int, turn_id: UUID, owner: str
     ) -> tuple[MemorySession, MemoryTurn]:
-        session = await self.lock_required(session_id)
+        """租约仍属于 owner 的轮次（单任务内存实现没有并发，加锁即读取）。"""
+        session = self.sessions[session_id]
         turn = self.turns.get(turn_id)
         if turn is None or turn.lease_owner != owner:
             raise LeaseLostError("执行租约已失效", {"turn_id": str(turn_id)})
@@ -323,7 +312,7 @@ class InMemorySessionStore:
         owner: str,
         completed_message_id: int,
     ) -> tuple[WakeHint, ...]:
-        session, turn = await self.lock_owned_turn(session_id, turn_id, owner)
+        session, turn = self._owned(session_id, turn_id, owner)
         turn.status, turn.completed_message_id = "completed", completed_message_id
         session.status = "idle"
         return ()
@@ -331,24 +320,10 @@ class InMemorySessionStore:
     async def fail_workflow_turn(
         self, session_id: int, turn_id: UUID, owner: str
     ) -> tuple[WakeHint, ...]:
-        session, turn = await self.lock_owned_turn(session_id, turn_id, owner)
+        session, turn = self._owned(session_id, turn_id, owner)
         if turn.status == "running":
             turn.status, session.status = "failed", "failed"
         return ()
-
-    async def cancel_interaction_turn(self, turn_id: UUID) -> tuple[WakeHint, ...]:
-        turn = await self.get_turn_required(turn_id)
-        turn.status = "interrupted"
-        self.sessions[turn.session_id].status = "idle"
-        return ()
-
-    async def release_turn_for_detached_end(
-        self,
-        session: StoredSession,
-        turn: StoredTurn,
-    ) -> TurnTermination:
-        self.turns[turn.id].lease_owner = None
-        return TurnTermination(turn.id, session.id, turn.status, session.status, 0)
 
     def _session_turns(self, session_id: int) -> list[MemoryTurn]:
         """会话的全部轮次，按起始消息 ID 升序，与数据库实现的排序键一致。"""

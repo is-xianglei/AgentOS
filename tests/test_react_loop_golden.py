@@ -1,7 +1,7 @@
 """ReAct 循环黄金测试：固化主 Agent、子代理与队友循环的事件序列、落库序列、日志与返回值。
 
-主 Agent 驱动真实的 AgentRuntime._produce 与 _produce_resume（准入提交之后的后台执行体，含挂起、
-恢复与回合完成），子代理驱动真实的 SubAgentRunner.run，队友驱动真实的 SubAgentRunner.prepare_activation
+主 Agent 驱动真实的 AgentRuntime._produce（准入提交之后的后台执行体，含挂起与回合完成），人工交互的情况先经
+AgentRuntime.decide 执行决定脚本、再驱动调度器认领之后的 _produce_interaction，子代理驱动真实的 SubAgentRunner.run，队友驱动真实的 SubAgentRunner.prepare_activation
 与 TeammateRunner.run（一次激活内的若干工作周期，每一步经记账网关执行真实的事务脚本）。
 只替换仓储与外围服务：会话、工具调用记录与子代理运行记录换成按发生顺序记账的仓储替身，
 SessionService、ToolService、ToolGateway、TeamService 与审核规则链都走真实代码，工具只用无副作用的
@@ -27,6 +27,11 @@ db.commit 换成逐个工作单元的记账（回合围栏、阶段推进、工�
 替身随之换成新的数据层方法（会话域的输入、团队域的 lead 收件锁与标已读、按 ID 读轮次、同步会话的 SAVEPOINT）。
 §18 第 8 步前置提交按同一条重新生成：UserPromptSubmit 改为在提交发言的请求里对每条输入执行一次，附加上下文随输入
 落库，挂起冻结的续跑状态不再带 additional_context（恢复情况的附加上下文改由起始发言的输入给出）；请求逐字不变。
+§18 第 8 步按同一条重新生成：人工交互的决定改为请求里的决定脚本（锁轮次行、请求 CAS、拒绝与回答写结果、回合回到
+待认领），恢复改由调度器认领已决定的回合后执行体接着执行本批（不再有恢复事务、会话行互斥与 db.commit），执行体开场
+像其他入口一样先发 session_ready 与基线 task_snapshot；提问被取消在决定脚本里中断回合（事件由请求路径补写 run_end）；
+终态脚本在同一事务里收尾轮次还没完结的暂停点；入队握手锁活跃轮次不再有 exclusive 形态。替身随之补上决定、续跑状态、
+收尾暂停点与等待中账本 CAS 的数据层方法。发给模型的请求、工具记录、最终状态与返回值逐字不变。
 """
 
 import hashlib
@@ -834,6 +839,8 @@ class _Fakes:
         self.statuses: list[str] = []
         self.claimable = False
         self.resume: Resume | None = None
+        # 人工交互的决定已提交（决定脚本之后，执行体读到的暂停点在 resuming）。
+        self.decided = False
 
     # ---- 会话仓储 ----
 
@@ -849,14 +856,30 @@ class _Fakes:
         self.world.record("session.get_turn", turn_id=turn_id)
         return self.world.turn if turn_id == self.world.turn.id else None
 
-    def get_turn_for_update(self, turn_id: UUID) -> SimpleNamespace | None:
-        self.world.record("session.get_turn_for_update", turn_id=turn_id)
+    def get_turn_for_update(
+        self, turn_id: UUID, *, key_share: bool = False
+    ) -> SimpleNamespace | None:
+        """锁轮次行；人工交互的决定取 FOR NO KEY UPDATE（key_share），只在那时记下。"""
+        fields: dict[str, Any] = {"turn_id": turn_id}
+        if key_share:
+            fields["key_share"] = True
+        self.world.record("session.get_turn_for_update", **fields)
         return self.world.turn if turn_id == self.world.turn.id else None
 
-    def lock_active_turn(self, session_id: int, *, exclusive: bool = False) -> UUID | None:
-        """会话的活跃轮次：恢复人工交互的前半段先锁它（FOR UPDATE）再锁会话行。"""
-        self.world.record("session.lock_active_turn", exclusive=exclusive)
+    def lock_active_turn(self, session_id: int) -> UUID | None:
+        """入队握手第 2 步：会话的活跃轮次（FOR KEY SHARE）。"""
+        self.world.record("session.lock_active_turn")
         return self.world.turn.id
+
+    def clear_turn_lease(
+        self, turn_id: UUID, *, owner: str | None = None, reserve_offset: bool = False
+    ) -> int | None:
+        """执行之外写了终态（提问被取消）：清残留租约并为补写的 run_end 分配 offset。"""
+        self.world.record(
+            "session.clear_turn_lease", turn_id=turn_id, owner=owner, reserve_offset=reserve_offset
+        )
+        self.world.turn.lease_owner = None
+        return 9
 
     def lock_pending_inputs(self, session_id: int, limit: int) -> list[Any]:
         """运行中追加的用户发言：本组情况都没有。"""
@@ -1020,11 +1043,6 @@ class _Fakes:
         )
         return record
 
-    def tool_succeed(self, record: SimpleNamespace, output_data: Any) -> SimpleNamespace:
-        self.world.record("tool.succeed", id=record.id, output=output_data)
-        record.status = "succeeded"
-        return record
-
     def tool_fail(self, record: SimpleNamespace, error_message: str) -> SimpleNamespace:
         self.world.record("tool.fail", id=record.id, error_message=error_message)
         record.status = "failed"
@@ -1109,10 +1127,22 @@ class _Fakes:
         record.status = "awaiting_interaction"
         return record
 
-    def tool_reject_awaiting(self, record: SimpleNamespace, message: str) -> SimpleNamespace:
-        self.world.record("tool.reject_awaiting", id=record.id, message=message)
-        record.status = "rejected"
-        return record
+    def ledger_settle_awaiting(
+        self, record_id: int, *, status: str, output_data: Any, error_message: str | None
+    ) -> bool:
+        """等待人工交互的记录不经执行收尾（拒绝、回答、取消）：只在仍在等待时命中。"""
+        self.world.record(
+            "tool.settle_awaiting_ledger",
+            id=record_id,
+            status=status,
+            output_data=output_data,
+            error_message=error_message,
+        )
+        record = self.world.tool_records.get(record_id)
+        if record is None or record.status != "awaiting_interaction":
+            return False
+        record.status = status
+        return True
 
     # ---- 子代理运行记录仓储 ----
 
@@ -1198,11 +1228,14 @@ class _Fakes:
         return SimpleNamespace(
             id=_REQUEST_ID,
             suspension_id=_SUSPENSION_ID,
+            turn_id=_TURN_ID,
             kind=self.resume.kind,
             request_payload=deepcopy(self.resume.request_payload),
             response_payload=deepcopy(self.resume.response),
             tool_call_id=_AWAITING_RECORD_ID,
             tool_use_id=self.resume.pending[0].id,
+            status="resolved" if self.decided else "pending",
+            sequence=1,
         )
 
     def get_request_required(
@@ -1215,6 +1248,38 @@ class _Fakes:
         self, suspension_id: UUID, *, session_id: int | None = None
     ) -> SimpleNamespace:
         self.world.record("interaction.lock_suspension_required", suspension_id=suspension_id)
+        return self._suspension()
+
+    def decide(
+        self, request: Any, suspension: Any, response_payload: dict[str, Any], responded_by: Any
+    ) -> bool:
+        """首个有效决定生效：请求 CAS 成 resolved，暂停点进入 resuming。"""
+        self.world.record(
+            "interaction.decide",
+            request_id=request.id,
+            response=response_payload,
+            responded_by=responded_by,
+        )
+        self.decided = True
+        return True
+
+    def update_continuation(self, suspension: Any, continuation_payload: dict[str, Any]) -> Any:
+        self.world.record("interaction.update_continuation", continuation=continuation_payload)
+        return suspension
+
+    def resuming_suspension(self, turn_id: UUID) -> SimpleNamespace | None:
+        """已决定、待接着执行本批工具的暂停点。"""
+        self.world.record("interaction.resuming_suspension", turn_id=turn_id)
+        if self.resume is None or not self.decided:
+            return None
+        suspension = self._suspension()
+        suspension.requests = [self._resume_request()]
+        return suspension
+
+    def end_turn_suspensions(self, turn_id: UUID) -> None:
+        self.world.record("interaction.end_turn_suspensions", turn_id=turn_id)
+
+    def _suspension(self) -> SimpleNamespace:
         assert self.resume is not None
         pending = [
             {
@@ -1443,6 +1508,7 @@ def _main_world(case: MainCase) -> _World:
         lease_owner=_OWNER,
         phase="preparing" if case.resume is None else "awaiting_interaction",
         attempt=1,
+        last_event_offset=0,
     )
     world = _World(session=session, turn=turn)
     world.rows = [_row(message_id, role, content) for message_id, role, content in _HISTORY_ROWS]
@@ -1545,6 +1611,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "turn_states": fakes.turn_states,
         "input_contexts": fakes.input_contexts,
         "lock_active_turn": fakes.lock_active_turn,
+        "clear_turn_lease": fakes.clear_turn_lease,
         "lock_pending_inputs": fakes.lock_pending_inputs,
         "has_pending_input": fakes.has_pending_input,
         "team_turns_since_user": fakes.team_turns_since_user,
@@ -1558,10 +1625,9 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
 
     # 工具调用记录按主键读取不打桩：真实仓储经数据库会话替身的 get 读取，事务动作照常记账。
     monkeypatch.setattr(ToolRepository, "start", fakes.tool_start)
-    monkeypatch.setattr(ToolRepository, "succeed", fakes.tool_succeed)
     monkeypatch.setattr(ToolRepository, "fail", fakes.tool_fail)
     monkeypatch.setattr(ToolRepository, "mark_awaiting_interaction", fakes.tool_mark_awaiting)
-    monkeypatch.setattr(ToolRepository, "reject_awaiting", fakes.tool_reject_awaiting)
+    monkeypatch.setattr(ToolRepository, "settle_awaiting_ledger", fakes.ledger_settle_awaiting)
     monkeypatch.setattr(ToolRepository, "insert_ledger", fakes.ledger_insert)
     monkeypatch.setattr(ToolRepository, "claim_ledger", fakes.ledger_claim)
     monkeypatch.setattr(ToolRepository, "settle_ledger", fakes.ledger_settle)
@@ -1579,6 +1645,10 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "lock_suspension_required",
         "mark_suspension_resolved",
         "cancel_suspension",
+        "decide",
+        "update_continuation",
+        "resuming_suspension",
+        "end_turn_suspensions",
     ):
         monkeypatch.setattr(InteractionService, name, getattr(fakes, name))
     for name in (
@@ -1616,7 +1686,19 @@ def _main_runtime(case: MainCase, world: _World) -> AgentRuntime:
     # 执行体的每个时点经记账网关：执行真实的事务脚本，记下脚本名、围栏、提交与提示。
     uow = RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
     bind_test_execution(runtime, uow, bus, _OWNER)
+    # 人工交互的决定是请求路径上的写脚本（不属于任何执行），同样经记账网关。
+    runtime.unit_of_work = lambda _bus: uow  # type: ignore[method-assign]
     return runtime
+
+
+async def _decide_then_continue(runtime: AgentRuntime, world: _World, resume: Resume) -> Any:
+    """人工交互：请求里提交决定（决定脚本），调度器认领已决定的回合（进入 running、阶段 tools），
+    执行体接着执行挂起时那一批工具再回到主循环；提问被取消时回合已中断，没有后续执行。"""
+    await runtime.decide(_SESSION_ID, _REQUEST_ID, resume.kind, deepcopy(resume.response))
+    if world.turn.status != "queued":
+        return None
+    world.turn.status, world.turn.phase, world.turn.attempt = "running", "tools", 1
+    return await runtime._produce_interaction(_SESSION_ID, _TURN_ID)
 
 
 async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -1634,7 +1716,7 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
     with _capture_logs() as logs:
         try:
             if case.resume is not None:
-                result = await runtime._produce_resume(_SESSION_ID, _REQUEST_ID)
+                result = await _decide_then_continue(runtime, world, _RESUMES[case.resume])
             else:
                 result = await runtime._produce(_SESSION_ID, _TURN_ID)
         except Exception as exc:  # noqa: BLE001  异常本身也是观测项

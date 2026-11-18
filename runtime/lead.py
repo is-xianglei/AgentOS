@@ -6,8 +6,9 @@ LeadExecution 不持有数据库会话：回合的每个时点是一个带轮次
 - run_turn：调度器认领的新回合（召回 → 主循环 → 完成或挂起；UserPromptSubmit 已在提交发言时执行，附加上下文随输入落库）；
 - resume：调度器认领的租约过期回合，按最后提交的阶段续跑（model 及之前重新发起本轮调用；tools 从第一个缺结果的
   调用按账本接着执行；finalizing 以已落库的最终答复直接完成），先发 run_resumed；
-- continue_interaction：恢复人工交互的前半段在恢复事务里应用了响应并提交之后，在事务外执行已批准的工具与本批剩余
-  的工具，处理完再回到主循环（第 8 步改为决定脚本 + 调度器认领）。
+- continue_interaction：调度器认领的人工交互已决定的回合（§11.3）：决定脚本已记下决定（拒绝、回答、Plan Mode 进出
+  的结果已写），这里在事务外执行已批准的工具（账本 CAS awaiting_interaction → running，至多一次）与本批剩余的工具，
+  处理完再回到主循环；续跑时暂停点仍在 resuming 的同样从本批接着执行。
 失败时已落库的部分保留，终态脚本补齐悬空调用的配对结果；取消由执行包装层按落库水位收尾，进程关闭只交还租约。
 """
 
@@ -42,31 +43,42 @@ from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, dangling_tool_calls
-from harness.domain.tool import ToolContext
+from harness.domain.tool import ToolContext, ToolOutput
 from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.calls import RunCalls, resolve_dangling
-from runtime.interaction_flow import ROUTES_KEY, ResumeBatch
 from runtime.lead_loop import TurnLoopResult, run_lead_turn
+from runtime.scripts.interaction import (
+    ROUTES_KEY,
+    ApprovedCall,
+    InteractionBatch,
+    grant_always_allow,
+    load_interaction_batch,
+)
 from runtime.scripts.turn import (
     SuspendedInteraction,
     SuspendRequest,
     abandon_turn,
     complete_turn,
     fail_turn,
-    load_turn_start,
     read_task_snapshot,
     resume_turn_running,
     suspend_turn,
 )
-from runtime.tool_execution import LeadToolExecutor, ToolApprovalRequired, default_tool_budget
+from runtime.tool_execution import (
+    ROUTE_CHANGED_MESSAGE,
+    LeadToolExecutor,
+    ToolApprovalRequired,
+    default_tool_budget,
+    route_changed,
+)
 from runtime.turn_config import TurnConfiguration
 from session.service import TurnStart
+from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
-# 执行中的检查点允许的轮次状态；恢复人工交互的前半段提交之后、本批工具处理完之前轮次仍是 awaiting_interaction。
+# 执行中的检查点允许的轮次状态：调度器认领之后（含人工交互已决定的回合）轮次一律是 running。
 _RUNNING = frozenset({"running"})
-_RESUMING = frozenset({"awaiting_interaction"})
 
 
 def turn_failure_info(exc: Exception) -> ErrorInfo:
@@ -114,26 +126,18 @@ class LeadRun:
 
 
 class TurnFences:
-    """一次执行写轮次时的围栏：恢复人工交互的前半段提交之后、本批工具处理完之前轮次仍是 awaiting_interaction，
-    之后回到 running；执行体与它的工具调用落库（RunCalls）共用这一份，围栏随状态切换。"""
+    """一次执行写轮次时的围栏，执行体与它的工具调用落库（RunCalls）共用这一份。"""
 
     def __init__(self, run: LeadRun) -> None:
         self.run = run
-        self.allow = _RUNNING
-
-    def resuming(self) -> None:
-        self.allow = _RESUMING
-
-    def running(self) -> None:
-        self.allow = _RUNNING
 
     def checkpoint(self) -> RunFence:
         """检查点：只改轮次行的普通列，与外键检查的 KEY SHARE 兼容。"""
-        return self.run.fence(self.allow)
+        return self.run.fence(_RUNNING)
 
     def terminal(self) -> RunFence:
         """挂起与终态：改轮次状态与完成消息，取 FOR UPDATE。"""
-        return self.run.fence(self.allow, terminal=True)
+        return self.run.fence(_RUNNING, terminal=True)
 
     def recall(self) -> RunFence:
         """记忆冻结写要改 memory_context_id（唯一键列），一开始就取 FOR UPDATE，不在事务里升级。"""
@@ -238,6 +242,11 @@ class LeadExecution:
         await self._guard(self._resume(start))
 
     async def _resume(self, start: TurnStart) -> None:
+        batch = await self.uow.read(load_interaction_batch, self.run.turn_id)
+        if batch is not None:
+            # 人工交互已决定、本批工具没处理完就失联：从本批接着执行，账本保证已批准的工具至多一次。
+            await self._continue(start, batch)
+            return
         if start.phase == "finalizing":
             # 最终答复已落库：直接以它完成，不调模型、不重跑 Stop hook。
             final = _final_message_id(start)
@@ -254,60 +263,43 @@ class LeadExecution:
         result = await run_lead_turn(self, start.session, start.turn)
         await self._finish(start, result)
 
-    async def continue_interaction(self, batch: ResumeBatch) -> None:
-        """恢复的前半段已提交：执行已批准的工具与本批剩余的工具，处理完回到主循环。
+    async def continue_interaction(self, start: TurnStart) -> None:
+        """调度器认领的人工交互已决定的回合：从挂起时那一批工具接着执行，处理完回到主循环（§11.3）。"""
+        await self._guard(self._continue_interaction(start))
 
-        本批处理完之前轮次仍是 awaiting_interaction、暂停点仍是 resuming：中途失败不改终态，同一响应可重放，
-        重放时已有结果的调用按账本跳过（不会把已执行的工具再执行一次）。
-        """
-        self.fences.resuming()
-        try:
-            start = await self.uow.read(load_turn_start, self.run.session_id, self.run.turn_id)
-            interaction = await self._resume_batch(start, batch)
-            if interaction is not None:
-                return
-            await self.uow.write(
-                self.fence(),
-                resume_turn_running,
-                self.run.session_id,
-                self.run.turn_id,
-                batch.suspension_id,
+    async def _continue_interaction(self, start: TurnStart) -> None:
+        batch = await self.uow.read(load_interaction_batch, self.run.turn_id)
+        if batch is None:
+            raise AgentException.message(
+                "回合缺少已决定的人工交互", {"turn_id": str(self.run.turn_id)}
             )
-        except _Abandoned:
-            return
-        except LeaseLostError:
-            logger.info(
-                "执行租约已失效，恢复执行停止写入",
-                extra={"session_id": self.run.session_id, "turn_id": str(self.run.turn_id)},
-            )
-            return
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception(
-                "恢复人工交互轮次失败",
-                extra={"session_id": self.run.session_id, "turn_id": str(self.run.turn_id)},
-            )
-            await self.bus.emit(
-                StreamEvent.error_event(
-                    ORCHESTRATOR_ACTOR,
-                    self.run.session_id,
-                    ErrorInfo(
-                        code="INTERACTION_RESUME_FAILED",
-                        message="人工交互响应已保存，但恢复执行失败，可重试该响应。",
-                        retriable=True,
-                        fatal=True,
-                    ),
-                )
-            )
-            return
-        self.fences.running()
-        await self._guard(self._continue_loop(start, batch))
+        await self._continue(start, batch)
 
-    async def _continue_loop(self, start: TurnStart, batch: ResumeBatch) -> None:
-        session = start.session
-        await self.bus.emit(RuntimeEvent.session_ready(session.id, session.title, "running"))
-        result = await run_lead_turn(self, session, start.turn, batch.budget)
+    async def _continue(self, start: TurnStart, batch: InteractionBatch) -> None:
+        """执行本批工具（已批准的目标调用 CAS 成 running 后在锁外执行，其余照常审核执行，可能在同一暂停点上再次
+        挂起）；处理完由恢复脚本完结暂停点，再以挂起时冻结的预算回到主循环。"""
+        budget = ToolCallBudget.from_dict(batch.budget_state, default=default_tool_budget())
+        logger.info(
+            "接着执行人工交互已决定的一批工具",
+            extra={
+                "session_id": self.run.session_id,
+                "turn_id": str(self.run.turn_id),
+                "suspension_id": str(batch.suspension_id),
+                "approved": batch.approved is not None,
+            },
+        )
+        await self._open(start)
+        interaction = await self._resume_batch(start, batch, budget)
+        if interaction is not None:
+            return
+        await self.uow.write(
+            self.fence(),
+            resume_turn_running,
+            self.run.session_id,
+            self.run.turn_id,
+            batch.suspension_id,
+        )
+        result = await run_lead_turn(self, start.session, start.turn, budget)
         await self._finish(start, result)
 
     # ---- 工具 ----
@@ -444,15 +436,19 @@ class LeadExecution:
     async def _resume_batch(
         self,
         start: TurnStart,
-        batch: ResumeBatch,
+        batch: InteractionBatch,
+        budget: ToolCallBudget,
     ) -> SuspendedInteraction | None:
-        """恢复的后半段：已有结果的调用跳过；第一个没有结果的调用若在账本里已有记录（已批准待执行，或重放时
-        上一次恢复留下的）按账本处理，其余照常审核执行，可能在同一暂停点上再次挂起。"""
+        """本批工具：已有结果的跳过（决定写下的目标结果在事件流里补发一次）；第一个没有结果的调用若是已批准的
+        目标调用，按账本 CAS 执行；若在账本里已有别的记录（上一次执行中途失联留下的）按账本处理；其余照常审核执行。"""
         answered = _answered_ids(start, batch.assistant_message_id)
         done_ids = list(batch.done_ids)
         done_ids.extend(
             call.id for call in batch.tool_calls if call.id in answered and call.id not in done_ids
         )
+        target = batch.tool_calls[0]
+        if target.id in answered:
+            await self._emit_answer(start, batch.assistant_message_id, target)
         pending = [call for call in batch.tool_calls if call.id not in done_ids]
         if pending:
             first = pending[0]
@@ -462,26 +458,76 @@ class LeadExecution:
                 entry is not None
                 and entry.status == "awaiting_interaction"
                 and approved is not None
-                and approved.id == first.id
+                and approved.call.id == first.id
             ):
-                # 审批通过后不再重新审核：执行的就是批准的那个调用（路由快照已在前半段核对）。
-                await self.executor.execute_one(
-                    ORCHESTRATOR_ACTOR,
-                    batch.assistant_message_id,
-                    approved,
-                    existing=entry,
-                    round_tool_names=await self._round_tool_names(),
-                )
+                await self._run_approved(batch, approved, entry)
                 done_ids.append(first.id)
             elif entry is not None:
                 await self._resolve_first(batch.assistant_message_id, first, done_ids)
         return await self.run_tool_calls(
             batch.assistant_message_id,
-            batch.tool_calls,
+            list(batch.tool_calls),
             done_ids,
-            batch.budget,
+            budget,
             expected_routes=batch.expected_routes,
             existing_suspension_id=batch.suspension_id,
+        )
+
+    async def _run_approved(
+        self,
+        batch: InteractionBatch,
+        approved: ApprovedCall,
+        entry: LedgerEntry,
+    ) -> None:
+        """执行已批准的目标调用：审批通过后不再重新审核，靠挂起时冻结的路由快照保证执行的就是批准的那个工具；
+        已变更的记为拒绝、不写「始终允许」规则。账本 CAS awaiting_interaction → running 落空即已执行或已决定，
+        不会执行第二次（§7.4）。"""
+        call = approved.call
+        if route_changed(self.configuration, call, batch.expected_routes):
+            logger.warning(
+                "MCP 工具在审批期间已变更，已批准的调用未执行",
+                extra={
+                    "session_id": self.run.session_id,
+                    "turn_id": str(self.run.turn_id),
+                    "tool_name": call.tool_name,
+                },
+            )
+            output = ToolOutput.error(ROUTE_CHANGED_MESSAGE)
+            await self.calls.settle_awaiting(call, entry, output)
+            await self._emit_result(call, output.text, output.is_error)
+            return
+        if approved.always_allow_scope is not None:
+            await self.uow.write(
+                self.fence(),
+                grant_always_allow,
+                self.run.session_id,
+                self.run.workspace_id,
+                call.tool_name,
+                approved.always_allow_scope,
+            )
+        await self.executor.execute_one(
+            ORCHESTRATOR_ACTOR,
+            batch.assistant_message_id,
+            call,
+            existing=entry,
+            round_tool_names=await self._round_tool_names(),
+        )
+
+    async def _emit_answer(
+        self, start: TurnStart, assistant_message_id: int, target: ToolCall
+    ) -> None:
+        """目标调用已有的结果（决定脚本写下的拒绝、回答等；请求路径没有事件流的写入权）在事件流里发一次。"""
+        result = _result_of(start, assistant_message_id, target.id)
+        if result is not None:
+            await self._emit_result(target, result.content, result.is_error)
+
+    async def _emit_result(self, tool_call: ToolCall, output: str, is_error: bool) -> None:
+        await self.bus.emit(
+            StreamEvent.tool_result(
+                ORCHESTRATOR_ACTOR,
+                self.run.session_id,
+                _tool_info(self.configuration, tool_call, output, is_error),
+            )
         )
 
     async def _resolve_first(self, message_id: int, first: ToolCall, done_ids: list[str]) -> None:
@@ -493,18 +539,7 @@ class LeadExecution:
         if resolution.kind == "abandon":
             await self._abandon(first)
         if resolution.output is not None:
-            await self.bus.emit(
-                StreamEvent.tool_result(
-                    ORCHESTRATOR_ACTOR,
-                    self.run.session_id,
-                    _tool_info(
-                        self.configuration,
-                        first,
-                        resolution.output.text,
-                        resolution.output.is_error,
-                    ),
-                )
-            )
+            await self._emit_result(first, resolution.output.text, resolution.output.is_error)
             done_ids.append(first.id)
         elif resolution.existing is not None:
             await self.executor.execute_one(
@@ -661,17 +696,29 @@ def _final_message_id(start: TurnStart) -> int | None:
     return last.id
 
 
-def _answered_ids(start: TurnStart, assistant_message_id: int) -> set[str]:
-    """这条 assistant 消息之后已经有结果行的调用。"""
-    answered: set[str] = set()
+def _results_after(start: TurnStart, assistant_message_id: int) -> list[ToolResult]:
+    """这条 assistant 消息之后已有的结果行。"""
+    results: list[ToolResult] = []
     after = False
     for message in start.messages:
         if message.id == assistant_message_id:
             after = True
             continue
         if after and message.role == "tool":
-            answered.add(ToolResult.from_content(message.content).tool_call_id)
-    return answered
+            results.append(ToolResult.from_content(message.content))
+    return results
+
+
+def _answered_ids(start: TurnStart, assistant_message_id: int) -> set[str]:
+    """这条 assistant 消息之后已经有结果行的调用。"""
+    return {result.tool_call_id for result in _results_after(start, assistant_message_id)}
+
+
+def _result_of(start: TurnStart, assistant_message_id: int, tool_use_id: str) -> ToolResult | None:
+    for result in _results_after(start, assistant_message_id):
+        if result.tool_call_id == tool_use_id:
+            return result
+    return None
 
 
 async def apply_stop_hooks(
