@@ -1185,6 +1185,20 @@ class TeamService:
             )
         return states
 
+    def lane_watermarks(self, run_id: UUID, caller_key: str) -> dict[int, int]:
+        """发起方名下历次子运行各自的落库水位（续跑时 run_resumed 按子运行的 actor 丢弃未落库的流式内容）。
+
+        已结束（succeeded / failed）的取结束时的水位：结果已落库、续跑不重跑，它流出的内容保留；还在 running 或已打断的
+        什么都没落库，水位 0：续跑重新执行或放弃，它流出的内容整段丢弃。已结束却没记水位的不给，按回合的水位处理。
+        """
+        lanes: dict[int, int] = {}
+        for run in self.run_repo.list_by_parent(run_id, caller_key):
+            if run.status in {"running", "interrupted"}:
+                lanes[run.id] = 0
+            elif run.stream_offset is not None:
+                lanes[run.id] = run.stream_offset
+        return lanes
+
 
 # ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
 

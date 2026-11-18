@@ -5,12 +5,13 @@
 续跑读回冻结的计划、已落库的决策与各成员的子运行现状，已完成的成员不重跑。所有写带本回合的围栏。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
+from core.events import subagent_run_key
 from core.wake import WakeHint
 from harness.app.uow_port import Outcome
 from harness.domain.tool import ToolCaller
@@ -22,20 +23,23 @@ from workflow.service import WorkflowPlan, WorkflowService
 @dataclass(frozen=True)
 class WorkflowTurnStart:
     """Workflow 执行体开始或续跑时读到的现场：会话、用户的提问、已冻结的计划（没有时为 None）、各成员的子运行
-    现状（按成员步骤的 tool_use_id）与落库水位（续跑时 run_resumed 用）。"""
+    现状（按成员步骤的 tool_use_id）、回合的落库水位与各成员子运行自己的落库水位（按 actor.run_id，续跑时
+    run_resumed 用）。"""
 
     session: SessionView
     question: str
     plan: WorkflowPlan | None
     members: dict[str, ParentCallState]
     watermark: int
+    lanes: dict[str, int] = field(default_factory=dict)
 
 
 def load_workflow_turn(db: Session, session_id: int, turn_id: UUID) -> WorkflowTurnStart:
     """读脚本：执行体的现场。轮次不属于该会话时按不存在处理。
 
-    落库水位取已完成成员结束时的水位与编排步骤落库时的水位里最大的：并行成员交错写事件流，没完成的成员在
-    水位之前流出的内容不会被丢弃（续跑会以新的运行标识重新流出），属可接受的展示边界。
+    回合的落库水位取已完成成员结束时的水位与编排步骤落库时的水位里最大的，编排者自己的内容按它丢弃。并行成员交错
+    写事件流，回合的水位分不开它们：各成员子运行另按自己的水位丢弃（已结束的保留到结束时，没结束的整段丢弃，
+    续跑以新的运行标识重新流出），前端按协议丢弃之后看到的与库里一致（P3）。
     """
     sessions = SessionService(db)
     session = sessions.get_required(session_id)
@@ -43,15 +47,18 @@ def load_workflow_turn(db: Session, session_id: int, turn_id: UUID) -> WorkflowT
         raise AgentException.message("交互轮次不存在", status_code=404)
     plan = WorkflowService(db).turn_plan(turn_id)
     caller = ToolCaller.workflow(turn_id)
-    members = TeamService(db).parent_call_states(caller.run_id, caller.caller_key)
+    team = TeamService(db)
+    members = team.parent_call_states(caller.run_id, caller.caller_key)
     offsets = [plan.stream_offset if plan is not None else None]
     offsets.extend(state.stream_offset for state in members.values() if state.status == "succeeded")
+    lanes = team.lane_watermarks(caller.run_id, caller.caller_key)
     return WorkflowTurnStart(
         session=session_view(session),
         question=sessions.started_text(turn_id),
         plan=plan,
         members=members,
         watermark=max((offset for offset in offsets if offset is not None), default=0),
+        lanes={subagent_run_key(run_id): offset for run_id, offset in lanes.items()},
     )
 
 

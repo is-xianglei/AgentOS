@@ -1016,9 +1016,15 @@ class WorkflowRuntime:
     async def _announce_resume(
         self, run: WorkflowRun, claim: TurnClaim, start: WorkflowTurnStart
     ) -> None:
-        """续跑先发 run_resumed:前端丢弃落库水位之后、本次执行之前流出的内容(P3)。"""
+        """续跑先发 run_resumed:前端丢弃落库水位之后、本次执行之前流出的内容(P3);并行成员交错写事件流,
+        各成员子运行按自己的水位丢弃(actor_watermarks)。"""
         await self.bus.emit(
-            RunEvent.run_resumed(str(run.turn_id), attempt=claim.attempt, watermark=start.watermark)
+            RunEvent.run_resumed(
+                str(run.turn_id),
+                attempt=claim.attempt,
+                watermark=start.watermark,
+                actor_watermarks=start.lanes,
+            )
         )
         logger.warning(
             "续跑租约过期的 Workflow 回合",

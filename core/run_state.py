@@ -34,7 +34,8 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
 
 取消时据 sequence 判断块属于哪次执行、属于哪次 LLM 调用,把尚未落库的部分写回消息历史。
 续跑执行在 run_started 之后发 run_resumed(attempt, watermark):折叠时丢弃落库水位之后、本次执行之前的块
-与工具结果,它们是上一次尝试没落库的内容,续跑会重新产出。
+与工具结果,它们是上一次尝试没落库的内容,续跑会重新产出。actor_watermarks 按 actor.run_id 给出子运行自己的
+落库水位,覆盖这些 actor 的 watermark(并行的 Workflow 成员交错写事件流,只有逐个 actor 才分得开)。
 
 折叠规则:sequence 不大于 last_offset 的事件直接忽略(重复或迟到),
 因此「快照 + 其后事件」与「从头折叠全部事件」结果一致。fold 不修改入参。
@@ -253,13 +254,30 @@ def _on_run_started(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 
 
 def _on_run_resumed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
-    """续跑:丢弃落库水位之后、本次执行开始之前的块与工具结果(上一次尝试没落库的部分,续跑会重新产出)。"""
+    """续跑:丢弃落库水位之后、本次执行开始之前的块与工具结果(上一次尝试没落库的部分,续跑会重新产出)。
+
+    actor_watermarks 里有的 actor 按自己的水位丢弃,其余按回合的 watermark。
+    """
     watermark = event.get("watermark")
     if not isinstance(watermark, int):
         return state
+    lanes = event.get("actor_watermarks")
+    if not isinstance(lanes, Mapping):
+        lanes = {}
     start = state.execution_start_offset
-    actors = tuple(_drop_after(actor, watermark, start) for actor in state.actors)
+    actors = tuple(
+        _drop_after(actor, _lane_watermark(actor, lanes, watermark), start)
+        for actor in state.actors
+    )
     return replace(state, actors=actors)
+
+
+def _lane_watermark(actor: ActorState, lanes: Mapping[str, Any], default: int) -> int:
+    """actor 自己的落库水位:按 actor.run_id 查 actor_watermarks,没有或取值无效时用回合的水位。"""
+    value = lanes.get(actor.actor.get("run_id"))
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return default
 
 
 def _stale(sequence: int | None, watermark: int, start: int) -> bool:

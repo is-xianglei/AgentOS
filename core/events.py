@@ -14,6 +14,7 @@ sequence 由 StreamBus 在入队时注入,不在对象构造期填充。
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -110,6 +111,11 @@ class Actor:
 
 # 主循环来源常量,避免到处手写。
 ORCHESTRATOR_ACTOR = Actor(role=ActorRole.ORCHESTRATOR, name="orchestrator")
+
+
+def subagent_run_key(run_id: int) -> str:
+    """一次子运行（subagent_runs.id）在事件里的 actor.run_id；续跑时 run_resumed 按它给出各子运行的落库水位。"""
+    return f"run-{run_id}"
 
 
 def subagent_actor(
@@ -530,6 +536,8 @@ class RunEvent:
     (含唤醒队友产生的事件)之后写入,订阅方读到即结束本次 SSE。
     run_resumed 紧跟续跑执行的 run_started:attempt 是执行尝试次数,watermark 是落库水位,
     订阅方丢弃水位之后已流式显示的内容(上一次尝试没落库的部分,续跑会重新产出)。
+    actor_watermarks 按 actor.run_id 给出各子运行自己的落库水位,覆盖这些 actor 的 watermark:并行成员交错写事件流,
+    回合的水位分不开它们——已结束的成员保留到结束时的水位,没结束的(续跑重新执行或放弃)整段丢弃(水位 0)。
     """
 
     type: str
@@ -540,6 +548,7 @@ class RunEvent:
     expired: bool = False
     attempt: int | None = None
     watermark: int | None = None
+    actor_watermarks: dict[str, int] | None = None
     sequence: int | None = None
 
     @classmethod
@@ -547,8 +556,21 @@ class RunEvent:
         return cls(type="run_started", turn_id=turn_id, session_id=session_id)
 
     @classmethod
-    def run_resumed(cls, turn_id: str, *, attempt: int, watermark: int) -> RunEvent:
-        return cls(type="run_resumed", turn_id=turn_id, attempt=attempt, watermark=watermark)
+    def run_resumed(
+        cls,
+        turn_id: str,
+        *,
+        attempt: int,
+        watermark: int,
+        actor_watermarks: Mapping[str, int] | None = None,
+    ) -> RunEvent:
+        return cls(
+            type="run_resumed",
+            turn_id=turn_id,
+            attempt=attempt,
+            watermark=watermark,
+            actor_watermarks=dict(actor_watermarks) if actor_watermarks else None,
+        )
 
     @classmethod
     def run_end(
@@ -583,6 +605,8 @@ class RunEvent:
             data["attempt"] = self.attempt
         if self.watermark is not None:
             data["watermark"] = self.watermark
+        if self.actor_watermarks:
+            data["actor_watermarks"] = dict(self.actor_watermarks)
         if self.sequence is not None:
             data["sequence"] = self.sequence
         return data

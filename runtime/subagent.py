@@ -31,6 +31,7 @@ from core.events import (
     StreamEvent,
     ToolInfo,
     subagent_actor,
+    subagent_run_key,
 )
 from harness.app.loop import (
     LoopExit,
@@ -662,7 +663,7 @@ class SubAgentRunner:
             # 一次性子代理的 actor:role=subagent,name=agent_type,唯一键 run_id,task=prompt;
             # workflow 成员额外带 agent_id,供前端把事件归到工作流图节点。
             actor = subagent_actor(
-                member_name, run_id=f"run-{run_id}", task=prompt, agent_id=spec.agent_id
+                member_name, run_id=subagent_run_key(run_id), task=prompt, agent_id=spec.agent_id
             )
             # 子代理的工具调用记在根运行名下，发起方是这次子代理运行；结果只在内存历史里，不写结果行。
             calls = RunCalls(

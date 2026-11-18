@@ -6,7 +6,8 @@ team_pg 搭法（真实提交、结束物理删除、测试连接 lock_timeout 3
   interrupted；
 - Agent 工具续跑时按子运行记录对账：已成功取回报告、没有 safe 以外的已执行效果重新执行、有则需要人工处理；
 - 并发闸门先于建运行记录：排队的子代理不建记录、不占连接（F4）；Workflow 顺序成员结束后回合没有未提交的写入（F5）；
-- Workflow 回合在成员之间、成员执行中各杀一次：续跑后已完成的成员不重跑，最终结果正确。
+- Workflow 回合在成员之间、成员执行中各杀一次：续跑后已完成的成员不重跑，最终结果正确；并行成员执行中途杀掉，
+  事件流按 run_resumed 的协议折叠之后与库里一致（没结束的成员的半截被丢弃）。
 """
 
 import asyncio
@@ -23,7 +24,8 @@ from sqlalchemy.pool import NullPool
 from agent.models import AgentRecord
 from core.config import settings
 from core.errors import LeaseLostError
-from core.events import BlockType
+from core.events import BlockType, subagent_run_key
+from core.run_state import TurnState, fold_all
 from database import uow as uow_module
 from harness.adapters.tools.builtin.agent import AgentTool
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
@@ -56,13 +58,22 @@ class _Gate:
         self.release = asyncio.Event()
 
 
+class _Spoken:
+    """完整流出一段文本再给出结果的模型调用：作答会作为内容块出现在事件流里。"""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
 class _LLM:
     """模型替身：按脚本依次给出结果或停在半路，记下每次请求；脚本用完时回 fallback（None 表示不许再被调用）。"""
 
     provider = "anthropic"
     model = "claude-subrun"
 
-    def __init__(self, *steps: ModelTurnResult | _Gate, fallback: str | None = "处理完了") -> None:
+    def __init__(
+        self, *steps: ModelTurnResult | _Gate | _Spoken, fallback: str | None = "处理完了"
+    ) -> None:
         self._steps = list(steps)
         self._fallback = fallback
         self.contexts: list[Any] = []
@@ -84,6 +95,13 @@ class _LLM:
             await step.release.wait()
             yield ModelStreamEvent(ModelEventKind.BLOCK_STOP, block_ref=0)
             step = step.then
+        elif isinstance(step, _Spoken):
+            yield ModelStreamEvent(
+                ModelEventKind.BLOCK_START, block_ref=0, block_type=BlockType.TEXT
+            )
+            yield ModelStreamEvent(ModelEventKind.TEXT_DELTA, block_ref=0, text=step.text)
+            yield ModelStreamEvent(ModelEventKind.BLOCK_STOP, block_ref=0)
+            step = _text(step.text)
         yield ModelStreamEvent(ModelEventKind.TURN_RESULT, result=step)
 
 
@@ -656,6 +674,77 @@ async def test_workflow_killed_during_member_reruns_only_that_member(
     assert [(row.mode, [item["name"] for item in row.members]) for row in plans] == [
         ("sequential", ["甲", "乙"])
     ]
+
+
+def _blocks_by_run(state: Any) -> dict[str, str]:
+    """折叠出的成员 actor（按 actor.run_id）→ 正文；没有内容块的 actor 记成空串。"""
+    return {
+        actor.actor["run_id"]: "".join(block.text for block in actor.blocks)
+        for actor in state.actors
+        if actor.actor.get("run_id")
+    }
+
+
+async def test_parallel_member_killed_midway_folds_to_database_state(
+    env, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """P3：并行编排里乙先流出半截后停住，甲随后完成（结束水位在乙的半截之后），此时杀掉执行；接手者取回甲的报告、
+    重跑乙、汇总。把事件流从头折叠（与前端收到 run_resumed 时的丢弃规则同一份 reducer）：乙第一次的半截被丢弃，
+    每个留下内容的成员 actor 恰好是一条 succeeded 子运行、正文即其报告，编排者的正文即落库的最终回复——与库里一致。
+    只按回合的水位丢弃时乙的半截会留下来（修正前的行为）。"""
+    hang = _Gate()
+
+    async def before(name: str, call: int) -> None:
+        if name == "甲":
+            # 甲等乙流出半截再作答：甲结束时的水位落在乙的半截之后。
+            await hang.reached.wait()
+
+    members = _Members(before, 甲=[_Spoken("甲的结论")], 乙=[hang, _Spoken("乙重跑的结论")])
+    _inject_members(monkeypatch, members)
+    workflow_id = await _workflow(env, "parallel", "甲", "乙")
+    turn_id = await _start_workflow(env, workflow_id, _LLM(fallback=None))
+    await asyncio.wait_for(hang.reached.wait(), LIMIT_SECONDS)
+    deadline = asyncio.get_running_loop().time() + LIMIT_SECONDS
+    while "succeeded" not in [row.status for row in await _runs(env, turn_id)]:
+        assert asyncio.get_running_loop().time() < deadline, "甲没有完成"
+        await asyncio.sleep(0.02)
+    await _kill(env, turn_id)
+
+    await env.settle(
+        _workflow_runtime(env, _LLM(_Spoken("两位成员的汇总"))), seconds=LIMIT_SECONDS
+    )
+
+    assert members.calls == {"甲": 1, "乙": 2}
+    runs = await _runs(env, turn_id)
+    (first, second) = await _agent_ids(env, "甲", "乙")
+    assert sorted(_member_runs(runs)) == [
+        (f"member:{first}", "succeeded"),
+        (f"member:{second}", "interrupted"),
+        (f"member:{second}", "succeeded"),
+    ]
+    assert (await _turn(env, turn_id)).status == "completed"
+    events = await _events(env, turn_id)
+    (resumed,) = [event for event in events if event["type"] == "run_resumed"]
+    half = next(
+        event
+        for event in events
+        if event["type"] == "text_delta" and event["actor"]["name"] == "wf-乙"
+    )
+    # 乙的半截不晚于回合的水位：只按回合的水位丢不掉它。
+    assert half["sequence"] <= resumed["watermark"]
+
+    folded = _blocks_by_run(fold_all(TurnState(), events))
+    reports = {subagent_run_key(row.id): row.report for row in runs if row.status == "succeeded"}
+    assert {run: text for run, text in folded.items() if text} == reports
+    assert set(folded) == {subagent_run_key(row.id) for row in runs}
+    lead = next(
+        actor for actor in fold_all(TurnState(), events).actors if not actor.actor.get("run_id")
+    )
+    assert "".join(block.text for block in lead.blocks) == await _final_text(env, turn_id)
+
+    legacy = [{k: v for k, v in event.items() if k != "actor_watermarks"} for event in events]
+    interrupted = next(subagent_run_key(row.id) for row in runs if row.status == "interrupted")
+    assert _blocks_by_run(fold_all(TurnState(), legacy))[interrupted] == "……"
 
 
 class _Router:

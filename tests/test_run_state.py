@@ -189,6 +189,33 @@ def _tasks_and_error() -> list[dict[str, Any]]:
     )
 
 
+def _resumed_parallel_workflow() -> list[dict[str, Any]]:
+    """并行成员交错写事件流：乙先流出半截，甲随后完成（结束水位 9）；执行在乙半路死掉，续跑以新的运行重跑乙。"""
+    first = subagent_actor("wf-甲", run_id="run-1", agent_id=1)
+    second = subagent_actor("wf-乙", run_id="run-2", agent_id=2)
+    rerun = subagent_actor("wf-乙", run_id="run-3", agent_id=2)
+    return _seq(
+        RunEvent.run_started(_TURN, _SID),
+        StreamEvent.turn_start(_LEAD, _SID),
+        StreamEvent.turn_start(second, _SID),
+        StreamEvent.block_start(second, _SID, 0, BlockType.TEXT),
+        StreamEvent.text_delta(second, _SID, 0, "乙的半截"),
+        StreamEvent.turn_start(first, _SID),
+        *_text_block(first, 0, "甲的结论"),
+        StreamEvent.turn_end(first, _SID, "end_turn", None),
+        RunEvent.run_started(_TURN, _SID),
+        RunEvent.run_resumed(
+            _TURN, attempt=2, watermark=9, actor_watermarks={"run-1": 9, "run-2": 0}
+        ),
+        StreamEvent.turn_start(rerun, _SID),
+        *_text_block(rerun, 0, "乙重跑的结论"),
+        StreamEvent.turn_end(rerun, _SID, "end_turn", None),
+        *_text_block(_LEAD, 0, "汇总"),
+        StreamEvent.turn_end(_LEAD, _SID, "end_turn", None),
+        RunEvent.run_end(_TURN, "completed"),
+    )
+
+
 SEQUENCES = {
     "plain_text": _plain_text,
     "thinking": _thinking,
@@ -196,6 +223,7 @@ SEQUENCES = {
     "interaction": _interaction,
     "subagent": _subagent,
     "parallel_workflow": _parallel_workflow,
+    "resumed_parallel_workflow": _resumed_parallel_workflow,
     "tasks_and_error": _tasks_and_error,
 }
 
@@ -257,6 +285,23 @@ def test_parallel_members_and_workflow_nodes() -> None:
         ("member", 2, "done"),
         ("merging", None, "done"),
     ]
+
+
+def test_run_resumed_drops_each_member_after_its_own_watermark() -> None:
+    """乙的半截落在回合水位之前，只按回合水位丢不掉；按成员自己的水位：没结束的乙整段丢弃，已结束的甲保留。"""
+    events = _resumed_parallel_workflow()
+    state = fold_all(TurnState(), events)
+
+    texts = {actor.actor["run_id"]: [b.text for b in actor.blocks] for actor in state.actors[1:]}
+    assert texts == {"run-2": [], "run-1": ["甲的结论"], "run-3": ["乙重跑的结论"]}
+    assert [b.text for b in state.actors[0].blocks] == ["汇总"]
+
+    # 没有 actor_watermarks 的旧事件只按回合水位丢弃：乙的半截在水位之前，会留下来。
+    legacy = [dict(event) for event in events]
+    for event in legacy:
+        event.pop("actor_watermarks", None)
+    second = next(a for a in fold_all(TurnState(), legacy).actors if a.actor.get("run_id") == "run-2")
+    assert [b.text for b in second.blocks] == ["乙的半截"]
 
 
 def test_tasks_and_error_are_recorded() -> None:

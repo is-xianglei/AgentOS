@@ -105,7 +105,7 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 | 类别 | type | 说明 |
 |---|---|---|
-| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`，切到认领它的后继轮次时有 `run_switched`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束（发言注入的流按上文切到后继轮次的除外） |
+| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`，切到认领它的后继轮次时有 `run_switched`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`（丢弃水位之后、本次执行之前流出的内容），Workflow 回合另带 `actor_watermarks`（按 `actor.run_id` 给出各成员子运行自己的水位，覆盖这些 actor 的 `watermark`：已结束的成员保留到结束时，没结束的整段丢弃）；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束（发言注入的流按上文切到后继轮次的除外） |
 | 会话级（RuntimeEvent） | `session_ready`、`task_snapshot` | 会话元信息；任务全量快照 |
 | 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress` | 带 `session_id`、`actor`、`sequence` |
 
