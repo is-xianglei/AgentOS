@@ -1023,40 +1023,6 @@ class _Fakes:
 
     # ---- 工具调用记录仓储 ----
 
-    def tool_start(
-        self,
-        session_id: int,
-        tool_name: str,
-        input_args: dict[str, Any],
-        message_id: int | None = None,
-        tool_id: int | None = None,
-        agent_id: int | None = None,
-    ) -> SimpleNamespace:
-        self.world.next_record_id += 1
-        record = SimpleNamespace(
-            id=self.world.next_record_id,
-            session_id=session_id,
-            tool_name=tool_name,
-            input_args=input_args,
-            status="running",
-        )
-        self.world.tool_records[record.id] = record
-        self.world.record(
-            "tool.start",
-            id=record.id,
-            tool_name=tool_name,
-            input_args=input_args,
-            message_id=message_id,
-            tool_id=tool_id,
-            agent_id=agent_id,
-        )
-        return record
-
-    def tool_fail(self, record: SimpleNamespace, error_message: str) -> SimpleNamespace:
-        self.world.record("tool.fail", id=record.id, error_message=error_message)
-        record.status = "failed"
-        return record
-
     def ledger_insert(self, values: dict[str, Any]) -> int:
         self.world.next_record_id += 1
         record = SimpleNamespace(id=self.world.next_record_id, **values)
@@ -1130,11 +1096,6 @@ class _Fakes:
                 record.status = status
                 closed += 1
         return closed
-
-    def tool_mark_awaiting(self, record: SimpleNamespace) -> SimpleNamespace:
-        self.world.record("tool.mark_awaiting_interaction", id=record.id)
-        record.status = "awaiting_interaction"
-        return record
 
     def ledger_settle_awaiting(
         self, record_id: int, *, status: str, output_data: Any, error_message: str | None
@@ -1633,9 +1594,6 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         return None
 
     # 工具调用记录按主键读取不打桩：真实仓储经数据库会话替身的 get 读取，事务动作照常记账。
-    monkeypatch.setattr(ToolRepository, "start", fakes.tool_start)
-    monkeypatch.setattr(ToolRepository, "fail", fakes.tool_fail)
-    monkeypatch.setattr(ToolRepository, "mark_awaiting_interaction", fakes.tool_mark_awaiting)
     monkeypatch.setattr(ToolRepository, "settle_awaiting_ledger", fakes.ledger_settle_awaiting)
     monkeypatch.setattr(ToolRepository, "insert_ledger", fakes.ledger_insert)
     monkeypatch.setattr(ToolRepository, "claim_ledger", fakes.ledger_claim)

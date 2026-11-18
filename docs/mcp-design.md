@@ -1704,8 +1704,8 @@ M3 落地（`harness/bootstrap.py`）：
 - 调用入参原样写入 `tool_calls`，不做脱敏（2026-11-11 拍板）。
 - `tool_calls` 表新增 `source` 列：`String(64)`，可空，NULL 表示内置工具；MCP 工具的值为 `mcp:{server_key}`。
   - MCP 工具的 `tool_id` 为 NULL，`tool_name` 记模型名。
-  - `source` 不通过 `ToolRepository.start` 的参数写入，而是建出记录后、仅当 `tool.source` 非空时再赋值。
-    react_loop 黄金测试的 `ToolRepository.start` 替身签名是固定的，这样写不会碰到它。
+  - `source` 随工具效果账本的意图一起写入（`tools/service.py` 的 `_ledger_values`，按本回合策略全集查来源），
+    内置工具为 NULL。（最初经 `ToolRepository.start` 建记录后再赋值；账本上线后该方法不再使用，已删除。）
   - 按 `source` 加 `status` 就能统计每个 server 的调用量和失败率（`is_error` 的落库方式见 5.4 节）。
 - SSE 的 `ToolInfo` 新增可选字段 `source`。内置工具的 `source` 为 None，按「只输出非 None 字段」的规则（`core/events.py:170-177`）
   不会被序列化，所以现有事件逐字节不变，react_loop 黄金测试不受影响。

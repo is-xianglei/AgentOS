@@ -233,30 +233,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     rules 是按工具名给出的权限规则（allow / ask / deny）；没有规则的工具按策略默认值判定。
     """
 
-    def _tool_start(self: Any, session_id: int, tool_name: str, input_args: Any, **_: Any):
-        record = SimpleNamespace(
-            id=len(world.tool_calls) + 1,
-            session_id=session_id,
-            tool_name=tool_name,
-            input_args=input_args,
-            status="running",
-            output_data=None,
-            error_message=None,
-        )
-        world.tool_calls[record.id] = record
-        return record
-
     def _tool_get(self: Any, tool_call_id: int) -> Any:
         return world.tool_calls.get(tool_call_id)
-
-    def _set_status(status: str, field_name: str | None = None):
-        def _apply(self: Any, record: Any, value: Any = None) -> Any:
-            record.status = status
-            if field_name is not None:
-                setattr(record, field_name, value)
-            return record
-
-        return _apply
 
     def _no_catalog(self: Any, runtime_name: str) -> None:
         return None
@@ -273,10 +251,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     monkeypatch.setattr(SkillService, "get_catalog", lambda *args: "")
     # lead 执行体与子代理的事务脚本经内存工作单元，落到本测试的现场上。
     install_unit_of_work(monkeypatch, lambda bus: _uow(world, bus))
-    monkeypatch.setattr(ToolRepository, "start", _tool_start)
     monkeypatch.setattr(ToolRepository, "get", _tool_get)
-    monkeypatch.setattr(ToolRepository, "fail", _set_status("failed", "error_message"))
-    monkeypatch.setattr(ToolRepository, "mark_awaiting_interaction", _set_status("awaiting"))
     monkeypatch.setattr(ToolCatalogRepository, "get_by_runtime_name", _no_catalog)
     monkeypatch.setattr(PermissionRepository, "find_match", _find_match)
     # 子代理运行记录换成同步替身：运行器经 run_sync 在同步 TeamService 里构造仓储。

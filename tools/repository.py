@@ -142,44 +142,6 @@ class ToolRepository:
     def get(self, tool_call_id: int) -> ToolCallRecord | None:
         return self.db.get(ToolCallRecord, tool_call_id)
 
-    def start(
-        self,
-        session_id: int,
-        tool_name: str,
-        input_args: dict[str, Any],
-        message_id: int | None = None,
-        tool_id: int | None = None,
-        agent_id: int | None = None,
-    ) -> ToolCallRecord:
-        record = ToolCallRecord(
-            session_id=session_id,
-            message_id=message_id,
-            tool_id=tool_id,
-            agent_id=agent_id,
-            tool_name=tool_name,
-            input_args=input_args,
-            status="running",
-        )
-        self.db.add(record)
-        self.db.flush()
-        self.db.refresh(record)
-        return record
-
-    def fail(self, record: ToolCallRecord, error_message: str) -> ToolCallRecord:
-        record.status = "failed"
-        record.error_message = error_message
-        record.finished_at = datetime.now(UTC)
-        self.db.flush()
-        self.db.refresh(record)
-        return record
-
-    def mark_awaiting_interaction(self, record: ToolCallRecord) -> ToolCallRecord:
-        """把工具调用置为等待人工交互。"""
-        record.status = "awaiting_interaction"
-        self.db.flush()
-        self.db.refresh(record)
-        return record
-
     # ---- 工具效果账本（docs/short-transaction-design.md §7）：条件写，返回是否命中 ----
 
     def insert_ledger(self, values: dict[str, Any]) -> int | None:
