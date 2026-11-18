@@ -346,6 +346,10 @@ class TurnLeaseStore(Protocol):
 
     async def get_turn_execution(self, turn_id: UUID) -> TurnExecutionState | None: ...
 
+    async def input_turn(self, input_id: int) -> UUID | None:
+        """负责这条输入的回合：已认领的是认领它的回合，还没认领的是会话的活跃回合；都没有时为 None。"""
+        ...
+
     async def get_session_turn_execution(
         self,
         session_id: int,

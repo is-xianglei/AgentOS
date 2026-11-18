@@ -98,7 +98,7 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "runtime.turn_config": 3,
     "runtime.turn_follow": 1,
     "runtime.workflow": 3,
-    "session.actions": 27,
+    "session.actions": 28,
     "session.api": 15,
     "skill.actions": 11,
     "skill.api": 3,

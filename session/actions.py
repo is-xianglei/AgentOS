@@ -252,6 +252,9 @@ class DatabaseSessionStore:
             lambda sync_db: SessionService(sync_db).finish_turn_cancel(session, turn, partial)
         )
 
+    async def input_turn(self, input_id: int) -> UUID | None:
+        return await self.db.run_sync(lambda sync_db: SessionService(sync_db).input_turn(input_id))
+
     async def get_turn_execution(self, turn_id: UUID) -> TurnExecutionState | None:
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).get_turn_execution(turn_id)

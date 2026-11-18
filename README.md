@@ -93,7 +93,10 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 会话有执行中（含等待人工交互、排队待执行）的轮次时再发消息不会被拒绝：发言排进该轮次，在它的下一个轮次边界入史；
 越过最后一个边界的由轮次结束时自动建的后继轮次处理。此时流的第一帧是 `input_queued`（带 `turn_id` 与 `input_id`），
-随后按订阅接口的语义跟随该轮次（`run_snapshot` → 后续事件 → `run_end`）。要中止当前轮次用取消接口，排队的发言照常处理。
+随后按订阅接口的语义跟随该轮次（`run_snapshot` → 后续事件 → `run_end`）；该轮次以终态结束而发言由后继轮次认领时，
+流接着推一帧 `run_switched`（带新的 `turn_id`、`previous_turn_id` 与 `input_id`），再按同样的语义跟随后继轮次，
+直到认领这条发言的轮次结束。轮次挂起等待人工交互（`run_end` 的 `status` 为 awaiting_interaction）时流照常结束，
+排队的发言在决定之后由同一轮次认领，由决定接口的流跟随。要中止当前轮次用取消接口，排队的发言照常处理。
 
 ### SSE 事件
 
@@ -102,7 +105,7 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 | 类别 | type | 说明 |
 |---|---|---|
-| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束 |
+| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`，切到认领它的后继轮次时有 `run_switched`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束（发言注入的流按上文切到后继轮次的除外） |
 | 会话级（RuntimeEvent） | `session_ready`、`task_snapshot` | 会话元信息；任务全量快照 |
 | 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress` | 带 `session_id`、`actor`、`sequence` |
 

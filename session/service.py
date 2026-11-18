@@ -865,6 +865,16 @@ class SessionService:
         self.repo.update_status(session, "running")
         return turn.id
 
+    def input_turn(self, input_id: int) -> UUID | None:
+        """负责这条输入的回合（发言接口的流按它跟随）：已认领的是认领它的回合；还没认领的是会话的活跃回合，
+        它或它的后继必然认领这条输入（I6）；没有活跃回合（会话已归档，或输入不存在）时为 None。"""
+        record = self.repo.get_input(input_id)
+        if record is None:
+            return None
+        if record.consumed_at is not None:
+            return record.consumed_turn_id
+        return self.repo.active_turn_id(record.session_id)
+
     def _open_successor(self, session: SessionRecord, turn_id: UUID) -> tuple[WakeHint, ...]:
         """终态脚本的后半段（§8.3）：同一事务认领未消费输入，有则建后继回合（确定性 ID）。
 

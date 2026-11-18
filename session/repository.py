@@ -697,6 +697,14 @@ class SessionRepository:
             stmt = stmt.with_for_update(read=True, key_share=True)
         return self.db.execute(stmt).scalar_one_or_none()
 
+    def active_turn_id(self, session_id: int) -> UUID | None:
+        """会话的活跃轮次（不加锁，跟随方只读），没有时返回 None。"""
+        stmt = select(SessionTurnRecord.id).where(
+            SessionTurnRecord.session_id == session_id,
+            SessionTurnRecord.status.in_(TURN_ACTIVE_STATUSES),
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
     def add_input(
         self,
         session_id: int,

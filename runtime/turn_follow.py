@@ -1,5 +1,9 @@
 """SSE 跟随:流式接口从本次执行起点跟随,订阅接口先发快照再跟随,读到 run_end 结束。
 
+发言注入了已有回合时,流式接口按这条输入跟随(docs/short-transaction-design.md §8.5):跟随的回合以终态结束而输入
+不是它认领的,就切到负责这条输入的回合(认领它的后继,或还没认领时会话的活跃回合),推一帧 run_switched 再按订阅语义
+跟随,直到认领该输入的回合结束;回合挂起等人(run_end 为 awaiting_interaction)时与新回合的流一样在此结束。
+
 两条路径共用 _tail:XREAD BLOCK 等新事件;Stream 头部被裁剪越过游标时重发 run_snapshot;
 已离开执行(不在执行中、也不待调度器认领或续跑)却迟迟等不到 run_end(写入方与补写方都失败)时,按数据库状态合成 run_end;
 待认领(queued)与中断后待续跑(running 而租约已过期)的运行还会有事件与 run_end,与执行中一样继续等。
@@ -40,6 +44,10 @@ type ExecutionProbe = Callable[[UUID], Awaitable[TurnExecutionState | None]]
 
 async def _turn_execution(turn_id: UUID) -> TurnExecutionState | None:
     return await run_in_session(lambda store: store.get_turn_execution(turn_id))
+
+
+async def _input_turn(input_id: int) -> UUID | None:
+    return await run_in_session(lambda store: store.input_turn(input_id))
 
 
 async def _activation_execution(activation_id: UUID) -> TurnExecutionState | None:
@@ -133,8 +141,7 @@ async def follow_execution(handle: ExecutionHandle) -> AsyncIterator[dict[str, A
     """流式接口:新回合从执行起点跟随,第一帧是带 turn_id 的 run_started(调度器认领之后才有)。
 
     发言注入了已有的活跃回合时(handle.input_id 非空),第一帧是 input_queued(带 input_id 与 turn_id),
-    之后按订阅接口的语义跟随该回合:先发 run_snapshot,再跟随到它的 run_end;发言若越过了它的最后一个
-    轮次边界,由后继回合认领,客户端按活跃轮次接口找到后继再订阅。
+    之后按这条输入跟随(_follow_input)。
     """
     if handle.input_id is not None:
         yield {
@@ -143,7 +150,7 @@ async def follow_execution(handle: ExecutionHandle) -> AsyncIterator[dict[str, A
             "turn_id": str(handle.turn_id),
             "input_id": handle.input_id,
         }
-        async for event in subscribe_turn(handle.turn_id):
+        async for event in _follow_input(handle.session_id, handle.turn_id, handle.input_id):
             yield event
         return
     store = get_run_event_store()
@@ -151,6 +158,39 @@ async def follow_execution(handle: ExecutionHandle) -> AsyncIterator[dict[str, A
         store, handle.turn_id, handle.start_cursor, handle.start_offset, _turn_execution
     ):
         yield event
+
+
+async def _follow_input(
+    session_id: int, turn_id: UUID, input_id: int
+) -> AsyncIterator[dict[str, Any]]:
+    """按订阅语义跟随负责这条输入的回合(快照、之后的事件、run_end),直到认领它的回合结束。
+
+    读到的 run_end 是终态而输入不是这个回合认领的(越过了它的最后一个轮次边界,由终态在同一事务建的后继认领;
+    或回合被停止,排队的发言交给后继),按库里的事实切到负责它的回合:推一帧 run_switched(带新 turn_id 与
+    previous_turn_id)再跟随。run_end 一定在终态提交之后写出,此时读到的认领关系已是终态之后的事实。
+    挂起等人(awaiting_interaction)不是终态:流在这里结束,与新回合的流一致;决定之后同一回合在第一个轮次边界
+    认领排队的发言,由决定接口的流跟随。输入没有回合负责(会话已归档)时结束。
+    """
+    current = turn_id
+    while True:
+        ended: dict[str, Any] | None = None
+        async for event in subscribe_turn(current):
+            if event.get("type") == "run_end":
+                ended = event
+            yield event
+        if ended is None or ended.get("status") == "awaiting_interaction":
+            return
+        target = await _input_turn(input_id)
+        if target is None or target == current:
+            return
+        yield {
+            "type": "run_switched",
+            "session_id": session_id,
+            "turn_id": str(target),
+            "input_id": input_id,
+            "previous_turn_id": str(current),
+        }
+        current = target
 
 
 async def subscribe_turn(turn_id: UUID) -> AsyncIterator[dict[str, Any]]:

@@ -672,7 +672,13 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 **第 7 步已实现（注入）**：准入不再按会话状态拒绝（已归档仍 409），发言入队；有活跃回合（queued、running、awaiting_interaction）
 就注入它。HTTP 响应形状只增不改：仍是 SSE；新回合与原来一样第一帧 `run_started`；注入时执行句柄带 `input_id`，第一帧是
 `input_queued`（session_id、turn_id、input_id），随后按订阅接口的语义跟随该回合（`run_snapshot` → 之后的事件 → `run_end`）。
-发言越过了该回合的最后一个边界时由后继回合认领，客户端按 `GET /active-turn` 找到后继再订阅。停止按钮是轮次取消接口：
+发言越过了该回合的最后一个边界时由后继回合认领。**第 8 步前置提交**：发言接口的流按 input_id 跟随
+（`runtime/turn_follow.py` 的 `_follow_input`）：读到的 run_end 是终态而输入不是这个回合认领的，按库里的事实
+（`SessionService.input_turn`：已认领取认领它的回合，还没认领取会话的活跃回合，它或它的后继必然认领，I6）切过去，推一帧只增的
+`run_switched`（session_id、turn_id 为新回合、previous_turn_id、input_id），再按订阅语义（快照 → 之后的事件 → run_end）跟随，
+直到认领该输入的回合结束；没有回合负责（会话已归档）时结束。run_end 一定在终态提交之后写出，读到它时认领关系已是终态之后的事实。
+挂起等人（run_end 为 awaiting_interaction）不是终态，但流照常在这里结束，与新回合的流一致：排队的发言在决定之后由同一回合
+认领，由决定接口的流跟随（§11.2）。停止按钮是轮次取消接口：
 用户取消、交互取消与调度器就地收尾都不停放队列，排队的发言由同一事务建的后继回合处理；还没被认领的 queued 回合也可以取消。
 准入带的模型选项在入队握手之后写入，执行中同样生效于之后的回合（§6.1，「执行中不能改」只剩会话 PATCH 接口的体验约束）。
 

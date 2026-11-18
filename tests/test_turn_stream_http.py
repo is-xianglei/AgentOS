@@ -44,6 +44,8 @@ class _Turn:
 class _Leases:
     turns: dict[UUID, _Turn] = field(default_factory=dict)
     sessions: dict[int, str] = field(default_factory=dict)
+    # 输入 ID → 负责它的回合（发言接口的流按它跟随）。
+    inputs: dict[int, UUID] = field(default_factory=dict)
     # 取消收尾时补写的半截回答,按轮次记录。
     partials: dict[UUID, list[Any]] = field(default_factory=dict)
 
@@ -170,6 +172,9 @@ def _make_store(leases: _Leases) -> type:
 
         async def get_turn_execution(self, turn_id):
             return _turn_state(leases, turn_id)
+
+        async def input_turn(self, input_id):
+            return leases.inputs.get(input_id)
 
         async def get_session_turn_execution(self, session_id, turn_id):
             return _session_turn_state(leases, session_id, turn_id)
@@ -367,6 +372,8 @@ async def test_injected_message_follows_active_turn_after_input_queued(env: _Env
     turn_id = UUID(first["turn_id"])
     await env.reached_gate.wait()
     handle = execution.ExecutionHandle(turn_id, 42, 0, "0-0", input_id=5)
+    # 这个回合在下一个轮次边界认领了这条发言：流跟随到它结束，不切换。
+    env.leases.inputs[5] = turn_id
 
     injected = turn_follow.follow_execution(handle)
     queued = await anext(injected)

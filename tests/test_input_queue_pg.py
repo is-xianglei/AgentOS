@@ -32,7 +32,7 @@ from harness.domain.messages import AssistantMessage, ToolCall, UserMessage
 from harness.domain.tool import ReplayPolicy, ToolCaller
 from hooks import HookContext, HookEvent, HookOutcome, HookRegistry
 from interaction.schemas import UserQuestionResponsePayload
-from runtime import execution
+from runtime import execution, turn_follow
 from runtime import lead as lead_module
 from session.models import SessionTurnRecord
 from session.service import (
@@ -484,6 +484,86 @@ async def test_resumed_turn_does_not_rerun_prompt_hook(
     assert seen == [(env.session_id, "问题")]
     assert second.user_texts(1) == first_llm.user_texts(1) == ["问题\n\n[补充:问题]"]
     assert (await _turn(env, first.turn_id)).status == "completed"
+
+
+async def _follow(handle: ExecutionHandle) -> list[dict[str, Any]]:
+    """发言接口的流：收集到流结束为止的全部帧。"""
+    return [frame async for frame in turn_follow.follow_execution(handle)]
+
+
+def _frames_of(frames: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
+    """帧的类型与所属回合（run_switched 记新回合；执行事件不带 turn_id，记 None）。"""
+    return [(frame["type"], frame.get("turn_id")) for frame in frames]
+
+
+async def test_injected_stream_switches_to_successor_that_claims_input(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """发言越过了当前回合的最后一个轮次边界：发言接口的流跟随到当前回合结束，再推 run_switched 切到认领它的
+    后继回合，直到后继结束；后继的回答在同一条流里。"""
+    monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: env.store)
+    followers: list[asyncio.Task[list[dict[str, Any]]]] = []
+    handles: list[ExecutionHandle] = []
+
+    async def before(call: int) -> None:
+        if call == 1:
+            handle = await _admit(env, "再补一句")
+            handles.append(handle)
+            followers.append(asyncio.create_task(_follow(handle)))
+
+    llm = _ScriptedLLM(_text("答完了"), _text("补充也答了"), before=before)
+    first = await _admit(env, "问题", llm)
+    await _settle(env, llm)
+    frames = await asyncio.wait_for(followers[0], LIMIT_SECONDS)
+
+    successor = successor_turn_id(first.turn_id)
+    first_id, next_id = str(first.turn_id), str(successor)
+    kinds = _frames_of(frames)
+    assert kinds[:2] == [("input_queued", first_id), ("run_snapshot", first_id)]
+    switch = kinds.index(("run_switched", next_id))
+    assert kinds[switch - 1] == ("run_end", first_id)
+    assert frames[switch] == {
+        "type": "run_switched",
+        "session_id": env.session_id,
+        "turn_id": next_id,
+        "input_id": handles[0].input_id,
+        "previous_turn_id": first_id,
+    }
+    assert kinds[switch + 1] == ("run_snapshot", next_id)
+    assert (frames[-1]["type"], frames[-1]["turn_id"], frames[-1]["status"]) == (
+        "run_end",
+        next_id,
+        "completed",
+    )
+    assert [kind for kind, _ in kinds].count("run_switched") == 1
+    # 后继回合的执行事件（run_started 之后的回合开始与结束）也在这条流里。
+    assert "turn_end" in [kind for kind, _ in kinds[switch:]]
+
+
+async def test_injected_stream_ends_with_turn_that_claims_input(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """执行中的回合在下一个轮次边界认领了发言：流跟随到这个回合结束为止，不切换。"""
+    monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: env.store)
+    followers: list[asyncio.Task[list[dict[str, Any]]]] = []
+
+    async def before(call: int) -> None:
+        if call == 1:
+            followers.append(asyncio.create_task(_follow(await _admit(env, "顺便看看上海"))))
+
+    llm = _ScriptedLLM(_calls(_echo("e1", "北京")), _text("两地都晴"), before=before)
+    first = await _admit(env, "北京天气怎么样", llm)
+    await _settle(env, llm)
+    frames = await asyncio.wait_for(followers[0], LIMIT_SECONDS)
+
+    turn = str(first.turn_id)
+    assert {turn_id for _, turn_id in _frames_of(frames)} - {None} == {turn}
+    assert "run_switched" not in [kind for kind, _ in _frames_of(frames)]
+    assert (frames[0]["type"], frames[-1]["type"], frames[-1]["status"]) == (
+        "input_queued",
+        "run_end",
+        "completed",
+    )
 
 
 async def test_inputs_beyond_claim_limit_are_split_across_boundaries(env) -> None:
