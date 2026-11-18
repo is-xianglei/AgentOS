@@ -126,6 +126,8 @@ class Settings(BaseSettings):
 
     # --- 数据库 --------------------------------------------------------------
     database_url: str | None = None
+    # pytest 专用库：tests/conftest.py 在建引擎之前把 database_url 换成它；未配置或与开发库相同则拒绝启动。
+    test_database_url: str | None = None
 
     # --- Redis ---------------------------------------------------------------
     redis_url: str | None = None

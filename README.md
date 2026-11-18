@@ -35,6 +35,7 @@ uv run uvicorn main:app --reload
 `.env` 里的关键配置项：
 
 - `AGENTOS_DATABASE_URL`：PostgreSQL 连接地址。
+- `AGENTOS_TEST_DATABASE_URL`：pytest 专用库，必须与开发库不同（见「测试」）。
 - `AGENTOS_REDIS_URL`：run 事件流。启动时会自检，连不上就启动失败；单进程本地调试可以设
   `AGENTOS_DISABLE_REDIS_EVENTS=true`，改用进程内后端。
 - `AGENTOS_JWT_SECRET_KEY`：签发访问令牌的密钥。
@@ -132,7 +133,10 @@ data: {"type":"text_delta","session_id":1,"actor":{"role":"orchestrator","name":
 uv run pytest
 ```
 
-PostgreSQL、Redis 集成测试（`tests/test_*_pg.py` 等）读取 `.env` 里的连接，连不上时自动跳过。
+测试只连 `AGENTOS_TEST_DATABASE_URL` 指向的专用库：`tests/conftest.py` 在任何模块建引擎之前把数据库连接换成它，
+测试会话开始时迁移到 head；没配置或与开发库是同一个库时拒绝启动。调度器会认领库里排队与租约过期的运行，
+测试与开着的开发后端共用一个库时，后端会去跑测试建的会话。PostgreSQL、Redis 集成测试（`tests/test_*_pg.py` 等）
+连不上时自动跳过。
 
 - 黄金测试：八份 `tests/test_*_golden.py` 用 `tests/fixtures/*_golden.py` 里的期望字面量逐项比对对外行为
   （含字典键序），字面量取自重构前代码的实际产出。分别固化发给模型的请求（model_request）、

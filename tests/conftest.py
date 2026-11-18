@@ -5,11 +5,39 @@ pytest 插件驱动(已注册 pytest11 入口点),不引入 pytest-asyncio。
 Phase 0 的基线测试均为同步,本夹具为后续装配器等异步测试预置骨架。
 """
 
+import logging
+
 import pytest
+from sqlalchemy.exc import OperationalError
+
+# 必须先于任何建引擎、读 settings.database_url 的导入：之后整个测试进程（含子进程）只连测试库。
+from tests.fixtures.database_switch import (
+    DatabaseSwitch,
+    migrate_test_database,
+    switch_to_test_database,
+)
+
+TEST_DATABASE = switch_to_test_database()
 
 # 组装根导入即登记进程级工具集；按名查工具策略的 feature 域（tools、permission）依赖它，
 # 生产入口 main.py 同样经导入组装根完成登记。导入本模块不连接任何外部服务。
-import harness.bootstrap  # noqa: F401
+import harness.bootstrap  # noqa: E402,F401
+
+logger = logging.getLogger(__name__)
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """测试会话开始时把测试库迁移到 head；库不可达时 PostgreSQL 集成测试照旧自行跳过。"""
+    try:
+        migrate_test_database()
+    except OperationalError as exc:
+        logger.warning("测试库 %s 不可达，跳过迁移：%s", TEST_DATABASE.test_database, type(exc).__name__)
+
+
+@pytest.fixture(scope="session")
+def database_switch() -> DatabaseSwitch:
+    """本进程切到的测试库与原开发库的库名。"""
+    return TEST_DATABASE
 
 
 @pytest.fixture(scope="session")

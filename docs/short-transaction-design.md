@@ -1046,7 +1046,9 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 
 ## 18. 分阶段上线
 
-本节只回答按什么顺序上线才安全、每步怎么独立验证。每步独立提交，提交前跑相关测试与全量测试。PG 测试沿用
+本节只回答按什么顺序上线才安全、每步怎么独立验证。每步独立提交，提交前跑相关测试与全量测试。测试只连专用测试库
+（`AGENTOS_TEST_DATABASE_URL`，`tests/conftest.py` 在任何模块建引擎之前切换，会话开始时迁移到 head；第 5 步起调度器会认领
+库里排队与租约过期的运行，与开发后端共用一个库时后端会用真实模型跑测试建的会话）。PG 测试沿用
 `tests/test_team_wake_deadlock_pg.py` 的搭法（真实提交、结束物理删除、测试连接设 lock_timeout），测试引擎设 `application_name`，
 `pg_stat_activity` 断言只查本测试的连接（共享库里另有卡住的连接，按全局计数会误报）。
 
