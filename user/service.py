@@ -1,10 +1,14 @@
+"""用户域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 import hashlib
+from typing import Any
 
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from user.models import UserRecord
 from user.repository import UserRepository
+from user.schemas import UserChangePasswordRequest, UserCreateRequest, UserResponse
 
 
 class _Unset:
@@ -142,3 +146,47 @@ class UserService:
             raise AgentException.message("用户已被禁用")
 
         return user
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def create_user(db: Session, payload: UserCreateRequest) -> UserResponse:
+    user = UserService(db).create_user(
+        username=payload.username,
+        email=payload.email,
+        password=payload.password,
+        full_name=payload.full_name,
+    )
+    return UserResponse.model_validate(user)
+
+
+def list_users(db: Session, limit: int, offset: int) -> list[UserResponse]:
+    users = UserService(db).list_users(limit=limit, offset=offset)
+    return [UserResponse.model_validate(user) for user in users]
+
+
+def read_user(db: Session, user_id: int) -> UserResponse:
+    return UserResponse.model_validate(UserService(db).get_user(user_id))
+
+
+def update_user(db: Session, user_id: int, changes: dict[str, Any]) -> UserResponse:
+    """部分更新用户资料；changes 只含客户端显式提交的字段。"""
+    return UserResponse.model_validate(UserService(db).update_user(user_id=user_id, **changes))
+
+
+def change_password(
+    db: Session,
+    user_id: int,
+    payload: UserChangePasswordRequest,
+) -> UserResponse:
+    user = UserService(db).change_password(
+        user_id=user_id,
+        old_password=payload.old_password,
+        new_password=payload.new_password,
+    )
+    return UserResponse.model_validate(user)
+
+
+def delete_user(db: Session, user_id: int) -> None:
+    UserService(db).delete_user(user_id)

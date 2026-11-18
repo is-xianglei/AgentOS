@@ -3,9 +3,10 @@
 数据层是同步的事务脚本：写脚本 ``def x(db: Session, *args) -> Outcome[T]``，读脚本 ``def x(db: Session, *args) -> T``。
 动作层只经 ``UnitOfWork`` 执行脚本：write 先执行围栏（锁运行行、校验租约）再执行脚本并提交，
 提交后才按序发出脚本交回的事件与唤醒提示；read 在 REPEATABLE READ 只读事务里执行。
-不属于任何执行的进程级组件（调度器认领、MCP OAuth 存储）用 ``DetachedUnitOfWork``：write 不收围栏，
-写脚本 ``def x(db: Session, *args) -> T`` 直接返回值，产生不了事件与唤醒提示。两个端口分开，
-一个本该属于执行的网关不会因为漏传事件总线而退化成「没有出口」的网关。
+不属于任何执行的进程级组件（调度器认领、MCP OAuth 存储）与 HTTP 请求用 ``DetachedUnitOfWork``：write 不收围栏，
+写脚本 ``def x(db: Session, *args) -> T`` 直接返回值，产生不了事件与唤醒提示。HTTP 请求里要唤醒运行的写
+（人工交互的决定与取消、建会话）用 ``RequestUnitOfWork``：唤醒提示提交后交给调度器，请求路径没有事件流的写入权。
+端口分开，一个本该属于执行的网关不会因为漏传事件总线而退化成「没有出口」的网关。
 实现在 database/uow.py，只在组装根实例化；Session 只作类型标注，本模块加载期不依赖 SQLAlchemy。
 """
 
@@ -146,6 +147,36 @@ class DetachedUnitOfWork(Protocol):
         **kwargs: P.kwargs,
     ) -> T:
         """一个短事务：执行脚本并提交，返回脚本的返回值。"""
+        ...
+
+    async def read[**P, T](
+        self,
+        script: Callable[Concatenate[Session, P], T],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
+        """与 UnitOfWork.read 相同。"""
+        ...
+
+
+class RequestUnitOfWork(Protocol):
+    """HTTP 请求里要唤醒运行的写入口（人工交互的决定与取消、建会话）：不属于任何执行，没有围栏与事件出口。
+
+    写脚本交回 Outcome，唤醒提示提交后交给本进程调度器。请求路径没有事件流的写入权（事件流的 offset 由执行在
+    租约内分配），写脚本交回事件即报错回滚，不静默丢弃；清租约的一方（取消、提问被取消）在脚本里为 run_end
+    预留 offset，提交后由动作层补写进该轮次的事件流。
+    """
+
+    async def write[**P, T](
+        self,
+        fence: None,
+        script: Callable[Concatenate[Session, P], Outcome[T]],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
+        """fence 恒为 None（请求不代表任何运行）：与属于执行的写同形，R8 据此识别写脚本必须返回 Outcome。"""
         ...
 
     async def read[**P, T](

@@ -23,7 +23,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
     "R6": {
         "agent.api": 1,
         "api.deps": 2,
-        "auth.api": 1,
         "department.api": 1,
         "group.api": 1,
         "harness.adapters.models.resolver": 1,
@@ -54,9 +53,7 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
         "team.api": 1,
         "team_definition.api": 1,
         "tools.api": 1,
-        "user.api": 1,
         "workflow.api": 1,
-        "workspace.api": 1,
     },
     # 数据层没有 async def、await、async for、async with
     "R7": {},
@@ -66,8 +63,6 @@ TRANSACTION_RULE_ALLOWLIST: dict[str, dict[str, int]] = {
 
 RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "agent.api": 8,
-    "api.deps": 3,
-    "auth.api": 4,
     "department.api": 10,
     "group.api": 15,
     "harness.adapters.models.resolver": 1,
@@ -97,7 +92,5 @@ RUN_SYNC_TRANSITION_CALLS: dict[str, int] = {
     "team.api": 6,
     "team_definition.api": 5,
     "tools.api": 2,
-    "user.api": 10,
     "workflow.api": 5,
-    "workspace.api": 11,
 }

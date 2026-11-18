@@ -289,6 +289,10 @@ class Harness:
         """属于一次执行的工作单元网关：会话来自本装配的 session_factory，提交后的提示交给本装配的调度器。"""
         return sql_unit_of_work(self.session_factory, bus=bus, hints=self.scheduler)
 
+    def detached_uow(self) -> DetachedUnitOfWork:
+        """不属于任何执行的工作单元网关（HTTP 请求的 get_uow）：会话来自本装配的 session_factory。"""
+        return detached_unit_of_work(self.session_factory)
+
     def agent_runtime(
         self,
         db: AsyncSession,

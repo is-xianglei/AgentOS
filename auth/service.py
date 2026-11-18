@@ -1,12 +1,19 @@
+"""认证的数据层：注册、登录、换发、切换工作区与请求鉴权的用户与成员校验（docs/short-transaction-design.md §5.6）。
+
+模块末尾是 HTTP 接口经工作单元网关执行的事务脚本，交回值对象；签发与校验 JWT 在动作层 auth/actions.py。
+"""
+
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from auth.schemas import LoginRequest, RegisterRequest, UserInfo
 from core.errors import AgentException
 from user.models import UserRecord
 from user.repository import UserRepository
+from user.schemas import UserResponse
 from user.service import UserService
 from workspace.models import WorkspaceRecord
 from workspace.service import WorkspaceService
@@ -72,9 +79,8 @@ class AuthService:
             full_name=full_name,
             is_platform_admin=is_first_user,
         )
-        # 不在此 commit:user 的 INSERT 已由 repo.create 内的 flush 落到事务中,
-        # user.id 可用;整体提交交给请求边界(get_db),与下面的工作区创建同事务,
-        # 若工作区创建失败则 user 一并回滚,避免孤儿用户。
+        # 不在此提交：user 的 INSERT 已由 repo.create 内的 flush 落到事务中，user.id 可用；
+        # 与下面的工作区创建同一个注册脚本（register_account）、同一个事务，工作区创建失败则 user 一并回滚。
 
         workspace_service = WorkspaceService(self.db)
         workspace: WorkspaceRecord = workspace_service.create_workspace(
@@ -98,7 +104,7 @@ class AuthService:
         if user.suspended:
             raise AgentException.message("账号已被禁用")
 
-        # 只改实体字段，提交交给请求边界统一处理。
+        # 只改实体字段，随登录脚本（login_account）的事务提交。
         user.last_login_at = datetime.now(UTC)
 
         workspace_service = WorkspaceService(self.db)
@@ -141,3 +147,70 @@ class AuthService:
         user = self.require_active_user(user_id)
         WorkspaceService(self.db).require_active_member(workspace_id, user_id)
         return SignInAccount(user=user, workspace_id=workspace_id)
+
+
+# ---------- 事务脚本：认证接口与鉴权依赖经工作单元网关执行，交回值对象 ----------
+
+
+@dataclass(frozen=True)
+class SignedInUser:
+    """签发 Token 所需的值对象：用户信息与 Token 绑定的工作区（None 表示签发不带工作区的 Token）。"""
+
+    user: UserInfo
+    workspace_id: int | None
+
+
+@dataclass(frozen=True)
+class AuthenticatedUser:
+    """鉴权读脚本交回的当前用户：请求后续按 id 与平台管理员标记鉴权，/users/me 直接返回 profile。"""
+
+    id: int
+    is_deleted: bool
+    suspended: bool
+    is_platform_admin: bool
+    profile: UserResponse
+
+
+def _signed_in(account: SignInAccount) -> SignedInUser:
+    return SignedInUser(
+        user=UserInfo.model_validate(account.user),
+        workspace_id=account.workspace_id,
+    )
+
+
+def register_account(db: Session, payload: RegisterRequest) -> SignedInUser:
+    """注册的组合脚本：建用户、个人工作区与 owner 成员在同一事务，中途失败整体回滚，不留孤儿用户。"""
+    account = AuthService(db).register(
+        email=payload.email,
+        username=payload.username,
+        password=payload.password,
+        full_name=payload.full_name,
+    )
+    return _signed_in(account)
+
+
+def login_account(db: Session, payload: LoginRequest) -> SignedInUser:
+    """登录：校验密码与账号状态，记下登录时间，选出 Token 绑定的默认工作区。"""
+    return _signed_in(AuthService(db).login(email=payload.email, password=payload.password))
+
+
+def refresh_account(db: Session, user_id: int, workspace_id: int | None) -> SignedInUser:
+    """换发前的读校验：用户仍可用，Refresh Token 里的工作区仍是有效成员关系。"""
+    return _signed_in(AuthService(db).refresh_account(user_id, workspace_id))
+
+
+def switch_account_workspace(db: Session, user_id: int, workspace_id: int) -> SignedInUser:
+    """切换工作区前的读校验：签发前确认成员身份。"""
+    return _signed_in(AuthService(db).switch_workspace(user_id, workspace_id))
+
+
+def authenticate(db: Session, user_id: int) -> AuthenticatedUser:
+    """鉴权读脚本：Access Token 验签之后查用户，不存在、已删除或已停用一律拒绝。"""
+    user = AuthService(db).require_active_user(user_id)
+    return AuthenticatedUser(
+        id=user.id,
+        is_deleted=user.is_deleted,
+        suspended=user.suspended,
+        is_platform_admin=user.is_platform_admin,
+        profile=UserResponse.model_validate(user),
+    )

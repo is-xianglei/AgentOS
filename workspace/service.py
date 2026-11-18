@@ -1,5 +1,7 @@
+"""工作区域的数据层：工作区与成员的业务规则；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
@@ -7,6 +9,12 @@ from core.errors import AgentException
 from user.service import UserService
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 from workspace.repository import WorkspaceMemberRepository, WorkspaceRepository
+from workspace.schemas import (
+    WorkspaceCreateRequest,
+    WorkspaceMemberDetailResponse,
+    WorkspaceMemberResponse,
+    WorkspaceResponse,
+)
 
 WorkspaceRole = Literal["owner", "admin", "member"]
 
@@ -382,3 +390,143 @@ class WorkspaceService:
             raise AgentException.message("不能通过成员角色接口变更 owner")
         member.role = role
         return self.member_repo.update(member)
+
+
+# ---------- 事务脚本：HTTP 接口与鉴权依赖经工作单元网关执行，交回值对象 ----------
+
+
+def check_active_member(db: Session, workspace_id: int, user_id: int) -> None:
+    """鉴权读脚本：工作区可用，用户已正式加入。"""
+    WorkspaceService(db).require_active_member(workspace_id, user_id)
+
+
+def check_workspace_role(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    allowed_roles: frozenset[str],
+) -> None:
+    """鉴权读脚本：用户是工作区的有效成员且角色在 allowed_roles 内。"""
+    WorkspaceService(db).require_workspace_role(workspace_id, user_id, set(allowed_roles))
+
+
+def create_workspace(
+    db: Session,
+    creator_user_id: int,
+    payload: WorkspaceCreateRequest,
+) -> WorkspaceResponse:
+    """建工作区并把创建者登记为 owner。"""
+    workspace = WorkspaceService(db).create_workspace(
+        creator_user_id=creator_user_id,
+        name=payload.name,
+        slug=payload.slug,
+        display_name=payload.display_name,
+        workspace_type=payload.workspace_type,
+        logo_url=payload.logo_url,
+        industry=payload.industry,
+        company_size=payload.company_size,
+        billing_email=payload.billing_email,
+    )
+    return WorkspaceResponse.model_validate(workspace)
+
+
+def list_my_workspaces(db: Session, user_id: int) -> list[WorkspaceResponse]:
+    """用户已正式加入且仍可用的工作区，带上用户在其中的角色。"""
+    memberships = WorkspaceService(db).list_user_workspace_memberships(user_id)
+    return [
+        WorkspaceResponse.model_validate(member.workspace).model_copy(
+            update={"membership_role": member.role}
+        )
+        for member in memberships
+    ]
+
+
+def read_workspace(db: Session, workspace_id: int, user_id: int) -> WorkspaceResponse:
+    """有效成员查看工作区详情。"""
+    service = WorkspaceService(db)
+    service.require_active_membership(workspace_id, user_id)
+    return WorkspaceResponse.model_validate(service.get_workspace(workspace_id))
+
+
+def update_workspace(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+    changes: dict[str, Any],
+) -> WorkspaceResponse:
+    """部分更新工作区；changes 只含客户端显式提交的字段。"""
+    workspace = WorkspaceService(db).update_workspace(
+        workspace_id=workspace_id,
+        actor_user_id=actor_user_id,
+        **changes,
+    )
+    return WorkspaceResponse.model_validate(workspace)
+
+
+def delete_workspace(db: Session, workspace_id: int, actor_user_id: int) -> None:
+    WorkspaceService(db).delete_workspace(workspace_id, actor_user_id)
+
+
+def list_workspace_members(
+    db: Session,
+    workspace_id: int,
+    actor_user_id: int,
+) -> list[WorkspaceMemberDetailResponse]:
+    """有效成员查看成员列表，带用户摘要；用户已被软删除的成员不出现。"""
+    members = WorkspaceService(db).list_members(workspace_id, actor_user_id)
+    return [
+        WorkspaceMemberDetailResponse(
+            id=member.id,
+            workspace_id=member.workspace_id,
+            user_id=member.user_id,
+            username=str(user_info["username"]),
+            email=str(user_info["email"]),
+            full_name=user_info["full_name"],
+            avatar_url=user_info["avatar_url"],
+            role=member.role,
+            department_id=member.department_id,
+            job_title=member.job_title,
+            invited_by=member.invited_by,
+            invited_at=member.invited_at,
+            joined_at=member.joined_at,
+            created_at=member.created_at,
+        )
+        for member, user_info in members
+    ]
+
+
+def invite_member(
+    db: Session,
+    workspace_id: int,
+    inviter_user_id: int,
+    email: str,
+    role: WorkspaceRole,
+) -> WorkspaceMemberResponse:
+    member = WorkspaceService(db).invite_member(
+        workspace_id=workspace_id,
+        inviter_user_id=inviter_user_id,
+        email=email,
+        role=role,
+    )
+    return WorkspaceMemberResponse.model_validate(member)
+
+
+def accept_invite(db: Session, workspace_id: int, user_id: int) -> WorkspaceMemberResponse:
+    member = WorkspaceService(db).accept_invite(workspace_id, user_id)
+    return WorkspaceMemberResponse.model_validate(member)
+
+
+def update_member_role(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+    role: Literal["admin", "member"],
+    operator_user_id: int,
+) -> WorkspaceMemberResponse:
+    member = WorkspaceService(db).update_member_role(workspace_id, user_id, role, operator_user_id)
+    return WorkspaceMemberResponse.model_validate(member)
+
+
+def remove_member(db: Session, workspace_id: int, user_id: int, operator_user_id: int) -> None:
+    """移除成员，同一事务里经 group 域清理其群组关系。"""
+    WorkspaceService(db).remove_member(workspace_id, user_id, operator_user_id)

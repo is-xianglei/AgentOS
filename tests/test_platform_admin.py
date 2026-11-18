@@ -14,10 +14,11 @@ from fastapi import Depends, FastAPI
 import database.registry  # noqa: F401  构造 ORM 实例前需全部映射在册
 from api import deps
 from auth.schemas import RegisterRequest
+from auth.service import AuthenticatedUser
 from core.error_handlers import agent_error_handler
 from core.errors import AgentException
 from user.models import UserRecord
-from user.schemas import UserCreateRequest, UserUpdateRequest
+from user.schemas import UserCreateRequest, UserResponse, UserUpdateRequest
 
 pytestmark = pytest.mark.anyio
 
@@ -86,8 +87,16 @@ async def test_platform_admin_route_returns_403_without_workspace() -> None:
 async def test_current_user_response_has_platform_admin_flag() -> None:
     from main import create_app
 
+    user = _user(is_platform_admin=True)
+    current = AuthenticatedUser(
+        id=user.id,
+        is_deleted=False,
+        suspended=False,
+        is_platform_admin=True,
+        profile=UserResponse.model_validate(user),
+    )
     app = create_app()
-    app.dependency_overrides[deps.get_current_active_user] = lambda: _user(is_platform_admin=True)
+    app.dependency_overrides[deps.get_current_active_user] = lambda: current
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/api/users/me")

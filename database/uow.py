@@ -6,10 +6,12 @@ write：开短会话并立即检出连接 → 置脚本作用域（G1）→ run_
 工作单元在内部任务里执行，调用方被取消时等它结束再重抛取消，取消只落在两个工作单元之间（§5.4）。
 脚本交回的值在提交之前检查，含 ORM 实例即抛 TypeError 并回滚（R8 的运行时部分，§3.2）。
 
-两种网关共用一份私有实现，公开端口分开（harness/app/uow_port.py）：
+三种网关共用一份私有实现，公开端口分开（harness/app/uow_port.py）：
 - SqlUnitOfWork 属于一次执行：事件总线与调度器提示口必填，write 收围栏，写脚本返回 Outcome；
-- DetachedSqlUnitOfWork 不属于任何执行（调度器认领、进程级的 MCP OAuth 存储）：write 不收围栏，
-  写脚本直接返回值，产生不了事件与唤醒提示；交回 Outcome 在提交之前报错回滚。
+- DetachedSqlUnitOfWork 不属于任何执行（调度器认领、进程级的 MCP OAuth 存储、HTTP 请求）：write 不收围栏，
+  写脚本直接返回值，产生不了事件与唤醒提示；交回 Outcome 在提交之前报错回滚；
+- RequestSqlUnitOfWork 是 HTTP 请求里要唤醒运行的写：不带围栏，写脚本返回 Outcome，唤醒提示交给调度器，
+  交回事件在提交之前报错回滚（请求路径没有事件流的写入权）。
 """
 
 import asyncio
@@ -36,7 +38,7 @@ from sqlalchemy.pool import Pool
 
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunBus
-from core.wake import RUN_KINDS, RunKind
+from core.wake import RUN_KINDS, RunKind, WakeHint
 from harness.app.uow_port import FenceCheck, Outcome, RunFence, SchedulerHints
 
 logger = logging.getLogger(__name__)
@@ -221,16 +223,64 @@ class SqlUnitOfWork(_Gateway):
                 await self._bus.emit(bus_event)
             except Exception:
                 logger.exception("提交后发出事件失败，脚本=%s", name, extra={"script": name})
-        for wake in outcome.wake:
-            try:
-                self._hints.hint(wake)
-            except Exception:
-                logger.exception(
-                    "提交后交出唤醒提示失败，脚本=%s，提示=%s",
-                    name,
-                    wake,
-                    extra={"script": name},
+        _hand_over(self._hints, name, outcome.wake)
+
+
+class RequestSqlUnitOfWork(_Gateway):
+    """RequestUnitOfWork 的 SQLAlchemy 实现：HTTP 请求里要唤醒运行的写，由组装根构造。
+
+    不属于任何执行：没有围栏，也没有事件出口（事件流的 offset 由执行在租约内分配，请求路径无权写入）。
+    写脚本交回事件即在提交之前报错回滚，不静默丢弃；唤醒提示提交后交给调度器提示口，hints 必填。
+    """
+
+    def __init__(self, sessions: SessionMaker, *, hints: SchedulerHints) -> None:
+        super().__init__(sessions)
+        self._hints = hints
+
+    async def write[**P, T](
+        self,
+        fence: None,
+        script: Callable[Concatenate[Session, P], Outcome[T]],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
+        name = _script_name(script)
+        if fence is not None:
+            raise TypeError(f"写脚本 {name} 在请求路径上执行，不代表任何运行，不得带围栏")
+
+        def body(db: Session) -> Outcome[T]:
+            outcome = script(db, *args, **kwargs)
+            if not isinstance(outcome, Outcome):
+                raise TypeError(
+                    f"写脚本 {name} 必须返回 Outcome，实际返回 {type(outcome).__name__}"
                 )
+            if outcome.events:
+                raise TypeError(f"写脚本 {name} 交回了事件：请求路径没有事件流的写入权")
+            _reject_entities(name, "返回值", outcome.value)
+            db.flush()
+            return outcome
+
+        return await _finish_despite_cancel(self._write(name, body))
+
+    async def _write[T](self, name: str, body: Callable[[Session], Outcome[T]]) -> T:
+        outcome = await self._commit(name, body)
+        _hand_over(self._hints, name, outcome.wake)
+        return outcome.value
+
+
+def _hand_over(hints: SchedulerHints, name: str, wakes: Iterable[WakeHint]) -> None:
+    """提交之后把唤醒提示逐个交给调度器提示口；单条失败只记日志，提示丢了只多一个轮询周期的延迟。"""
+    for wake in wakes:
+        try:
+            hints.hint(wake)
+        except Exception:
+            logger.exception(
+                "提交后交出唤醒提示失败，脚本=%s，提示=%s",
+                name,
+                wake,
+                extra={"script": name},
+            )
 
 
 class DetachedSqlUnitOfWork(_Gateway):

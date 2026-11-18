@@ -15,10 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
-from api.deps import get_db
 from auth.schemas import LoginRequest
 from core.config import settings
 from database.base import Base
+from tests.fixtures.request_uow import SessionGateway, override_uow
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -50,12 +50,9 @@ async def auth_client():
 
     from main import create_app
 
-    # 请求共用外层事务里的会话且不 commit，写入的数据随外层事务一起回滚。
-    async def test_db():
-        yield session
-
+    # 请求的事务脚本都在外层事务里的会话上执行且不提交，写入的数据随外层事务一起回滚。
     app = create_app()
-    app.dependency_overrides[get_db] = test_db
+    override_uow(app, SessionGateway(session))
     transport = httpx.ASGITransport(app=app)
     client = httpx.AsyncClient(transport=transport, base_url="http://test")
     try:

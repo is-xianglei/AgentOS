@@ -11,9 +11,9 @@ from typing import Any
 
 import jwt
 
+from auth.schemas import UserInfo
 from core.config import settings
 from core.errors import AgentException
-from user.models import UserRecord
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ def _sign(payload: dict[str, Any]) -> str:
 
 
 # 两种 claims 只差 workspace_id，刻意按分支各自写全，便于逐字段核对签发内容。
-def issue_tokens(user: UserRecord, workspace_id: int | None) -> TokenPair:
+def issue_tokens(user: UserInfo, workspace_id: int | None) -> TokenPair:
     """签发一对 Token；workspace_id 为 None 只用于用户没有任何有效工作区的情况。
 
     后续请求以 workspace_id claim 作为当前工作区，调用方签发前须已确认成员身份。
