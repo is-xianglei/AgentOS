@@ -126,7 +126,7 @@ class SkillRepository:
         extra_files: dict[str, dict[str, str]],
         actor_user_id: int,
     ) -> SkillRecord:
-        """写入 skill 内容;只 flush/refresh,commit 交给请求边界。
+        """写入 skill 内容;只 flush/refresh,提交交给工作单元网关。
 
         record 为 None 时新建;为软删行时原地复活,沿用原 ID;为有效行时覆盖内容。
         workspace_id 与 name 只在新建时使用,其余情况由调用方保证与 record 一致。

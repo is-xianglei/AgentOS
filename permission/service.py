@@ -149,7 +149,7 @@ class PermissionService:
         matcher: dict[str, Any] | None = None,
         workspace_id: int | None = None,
     ) -> PermissionRuleRecord:
-        """用户手动新增或更新一条规则；只 flush，提交交给请求边界统一处理。"""
+        """用户手动新增或更新一条规则；只 flush，提交交给工作单元网关统一处理。"""
         target_session = session_id if scope == "session" else None
         return self.repo.upsert(
             scope=scope,
@@ -183,7 +183,7 @@ class PermissionService:
         )
 
     def delete_rule(self, rule_id: int) -> int:
-        """删除一条规则;规则不存在时抛 AgentException。提交交给请求边界统一处理。"""
+        """删除一条规则;规则不存在时抛 AgentException。提交交给工作单元网关统一处理。"""
         deleted = self.repo.delete(rule_id)
         if deleted == 0:
             raise AgentException.message("权限规则不存在")

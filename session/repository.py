@@ -174,7 +174,7 @@ class SessionRepository:
         department_ids: list[int],
         group_ids: list[int],
     ) -> SessionRecord:
-        """覆盖会话共享范围，提交由请求事务边界负责。"""
+        """覆盖会话共享范围，提交由工作单元网关负责。"""
         session.visibility = visibility
         session.shared_with = user_ids
         session.shared_with_departments = department_ids

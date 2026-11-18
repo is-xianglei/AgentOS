@@ -320,7 +320,7 @@ class SessionService:
         workspace_id: int | None = None,
         agent_id: int | None = None,
     ) -> SessionRecord:
-        """创建会话。提交交给请求边界（get_db）统一处理。"""
+        """创建会话。提交交给工作单元网关统一处理。"""
         return self.repo.create(
             title=title or "新会话",
             model_name=model_name,
@@ -538,7 +538,7 @@ class SessionService:
         actor_user_id: int,
         workspace_id: int,
     ) -> SessionRecord:
-        """归档指定会话。提交交给请求边界统一处理。"""
+        """归档指定会话。提交交给工作单元网关统一处理。"""
         session = self.require_write_access(session_id, actor_user_id, workspace_id)
         self.repo.update_status(session, "archived")
         return session
@@ -550,7 +550,7 @@ class SessionService:
         actor_user_id: int,
         workspace_id: int,
     ) -> SessionRecord:
-        """重命名会话标题。提交交给请求边界统一处理。"""
+        """重命名会话标题。提交交给工作单元网关统一处理。"""
         session = self.require_write_access(session_id, actor_user_id, workspace_id)
         session.title = title
         self.db.flush()
@@ -662,7 +662,7 @@ class SessionService:
         actor_user_id: int,
         workspace_id: int,
     ) -> None:
-        """软删除单个会话(级联标记消息/快照/任务等子表)。提交交给请求边界统一处理。"""
+        """软删除单个会话(级联标记消息/快照/任务等子表)。提交交给工作单元网关统一处理。"""
         session = self.require_write_access(session_id, actor_user_id, workspace_id)
         self.repo.delete(session)
 
@@ -672,7 +672,7 @@ class SessionService:
         actor_user_id: int,
         workspace_id: int,
     ) -> int:
-        """批量软删除会话,返回实际标记数量。级联同上。提交交给请求边界统一处理。"""
+        """批量软删除会话,返回实际标记数量。级联同上。提交交给工作单元网关统一处理。"""
         normalized_ids = list(dict.fromkeys(ids))
         # 先逐个校验写权限，任一无权限即整批失败，不会出现只删掉一部分的情况。
         for session_id in normalized_ids:

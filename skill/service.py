@@ -236,7 +236,7 @@ class SkillService:
         bundle: SkillBundle,
         record: SkillRecord | None,
     ) -> SkillRecord:
-        # 提交交给请求边界（get_db）统一处理
+        # 提交交给工作单元网关统一处理
         return self.repo.save(
             record,
             workspace_id=workspace_id,

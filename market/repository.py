@@ -1,6 +1,6 @@
 """market 域持久化：只操作条目、版本、安装记录三张表。
 
-写操作只 add / flush / refresh，不 commit，事务由请求边界（get_db）统一提交或回滚。
+写操作只 add / flush / refresh，不 commit，事务由工作单元网关统一提交或回滚。
 """
 
 from datetime import datetime

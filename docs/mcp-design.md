@@ -116,11 +116,11 @@ MCP 接入不新开架构，只是在 harness 这个六边形上新增一个驱�
   starlette、uvicorn、httpx2，放进应用层或领域层会破坏现有的分层检查。
 - `mcp_server/` 是普通 feature 包，遵守 API → Service → Repository。它只做持久化和业务规则，
   不导入 SDK，也不导入 `harness.adapters`；需要网络的用例由应用层的 `McpAdminService` 编排。
-- `McpAdminService` 经 `McpServerRegistry` 端口读写 server 配置。第 2 步数据层改同步后，实现是 `mcp_server/actions.py`
-  的 `McpServerRequestRegistry`，经 run_sync 转发给同步的 `McpServerService`；`SessionStore` 同理由 `session/actions.py`
-  的 `DatabaseSessionStore` 转发给 `SessionService`。设这个端口是为了让应用层测试可以换成内存替身。
-- 适配器 `McpToolProvider` 不持有回合的数据库会话：每回合解析时，经组装根注入的 `session_factory` 开一个短会话，
-  调用 `McpServerService` 读配置和凭证，读完立即关闭，不占用回合的事务。
+- `McpAdminService` 经 `McpServerRegistry` 端口读写 server 配置。实现是 `mcp_server/actions.py` 的
+  `McpServerGatewayRegistry`：每个方法经请求的工作单元网关执行 `mcp_server/service.py` 末尾的一个事务脚本
+  （docs/short-transaction-design.md §18 第 10 步）。设这个端口是为了让应用层测试可以换成内存替身。
+- 适配器 `McpToolProvider` 不持有回合的数据库会话：每回合解析时，经组装根注入的独立网关执行读脚本
+  `list_usable_servers` 读配置和凭证，读完事务即结束，不占用回合的事务。
   这和 `BuiltinMemoryProvider` 不同，后者直接用调用方传进来的 db。
 
 ## 3. 领域层（harness/domain）
@@ -409,11 +409,11 @@ M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：
   `McpServerEntry` 新增 `oauth_token`（repr 不输出），`McpProbeResult` 新增 `tools_listed` 与工厂 `metadata_only()`，`McpServerView` 新增 `oauth`。
 
 M1b 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_config.py`）：
-- **`McpServerSource` 的生产实现**是 `mcp_server/actions.py` 的 `McpServerCatalog(session_factory)`：每次 `list_servers(scope)`
-  开一个短会话，调 `McpServerService.list_usable(workspace_id, user_id)` 读配置与凭证，读完即关。放在 mcp_server 包而不是组装根旁边：
-  它只依赖本域 Service 和应用层端口，不碰适配器；组装根只负责注入 `AsyncSessionLocal`。
-- **`McpServerRegistry`** 是 `Protocol`，实现是 `mcp_server/actions.py` 的 `McpServerRequestRegistry(db)`：数据层
-  `McpServerService` 已改同步（docs/short-transaction-design.md §18 第 2 步），转发器在请求会话上 run_sync 调它。工作区和当前用户按参数传入，
+- **`McpServerSource` 的生产实现**是 `mcp_server/actions.py` 的 `McpServerCatalog(uow)`：每次 `list_servers(scope)`
+  经不属于任何执行的网关执行读脚本 `list_usable_servers`（调 `McpServerService.list_usable`）读配置与凭证。放在 mcp_server 包而不是
+  组装根旁边：它只依赖本域脚本和应用层端口，不碰适配器；组装根只负责注入网关。
+- **`McpServerRegistry`** 是 `Protocol`，实现是 `mcp_server/actions.py` 的 `McpServerGatewayRegistry(uow)`：每个方法经请求的网关
+  执行一个事务脚本（docs/short-transaction-design.md §18 第 10 步），探测在两次工作单元之间、不持有事务。工作区和当前用户按参数传入，
   与仓库里其他 Service 的写法一致；看不到的 server（别人的私有 server、别的工作区、已删除、普通成员眼里停用的共享 server）一律 404：
 
 ```python
@@ -428,7 +428,7 @@ class McpServerRegistry(Protocol):
                            update: McpServerUpdate, probe: McpProbeResult | None) -> McpServerView: ...
     async def delete_server(self, workspace_id: int, actor_user_id: int, server_id: int) -> None: ...
     async def record_probe(self, workspace_id: int, actor_user_id: int, server_id: int,
-                           probe: McpProbeResult) -> McpServerView: ...
+                           probe: McpProbeResult, base_rev: int) -> McpServerView: ...
 ```
 
 - 端口用到的值类型放在领域层新模块 `harness/domain/mcp_config.py`，应用层因此不认识 ORM，业务域也不认识 HTTP Schema。
@@ -528,10 +528,10 @@ class TurnToolResolver:
 | `refresh_tools(...)` | 强制重新拉取工具清单，返回和上次快照的差异（新增、删除、schema 变化） |
 | `begin_oauth(...)` / `complete_oauth(...)` | 见第 8 节 |
 
-管理接口照常走 `get_db` 管理请求事务，顺序固定为：先在库里校验角色和重名，再做网络探测，最后写库。
+管理接口的顺序固定为：先在库里校验角色和重名（读脚本），再做网络探测，最后写库（写脚本，按 `config_rev` 条件写回）。
 
-- 探测包括建连和翻页拉取工具清单，整体用 `mcp_probe_timeout_seconds` 设上限。探测期间这个请求的事务一直空闲挂着，
-  最长挂这么久。管理操作频率低，可以接受这个代价，不为此破例分步提交。
+- 探测包括建连和翻页拉取工具清单，整体用 `mcp_probe_timeout_seconds` 设上限。第 10 步起探测夹在两次工作单元之间，
+  期间不持有事务（初稿让请求事务空闲挂着跨过探测，docs/short-transaction-design.md §5.6 改掉了）。
 - 和 HugAgentOS 一样，探测成功之后才写库，失败的探测不会留下半条配置。
 - 「先查重名 → 探测 → 写库」之间存在并发竞态：两个请求可能都通过了重名检查。
   最后由部分唯一索引兜底，Service 捕获 `IntegrityError` 后转成 `AgentException.message("server_key 已被占用", status_code=409)`，
@@ -560,9 +560,10 @@ class McpAdminService:
     改名、改描述、改审批模式都不探测，也不让连接失效。
   - `delete_server`：软删 server 与凭证 → `invalidate`。软删时级联解除 Agent 绑定，要等 M2 建了绑定表才有。
     **M2 已接**：`McpServerService.delete_server` 在软删 server 与凭证之后，于函数体内局部导入 `AgentDefinitionService`，
-    调用 `unbind_mcp_server(server_id)` 软删全部 Agent 对它的绑定，三者在同一请求事务里。
-  - `refresh_tools`：`load_for_write` → 探测 → `record_probe`。探测成功时替换快照，返回与旧快照的差异；
-    失败时只记 `last_probe_at` / `last_probe_error`、保留快照，返回 `error`，不抛异常。
+    调用 `unbind_mcp_server(server_id)` 软删全部 Agent 对它的绑定，三者在同一个写脚本里。
+  - `refresh_tools`：`load_for_write` → 探测 → `record_probe(..., base_rev)`。探测成功时替换快照，返回与旧快照的差异；
+    失败时只记 `last_probe_at` / `last_probe_error`、保留快照，返回 `error`，不抛异常。探测期间配置被改过（`config_rev` 不是
+    探测所用的版本）报 409「MCP server 配置已被修改，请刷新后重试」，旧配置的清单不记（第 10 步起探测不在事务里）。
 - 与上表不同的两处：
   - `refresh_tools` 只换快照、不改 `config_rev`，也**不调用 `invalidate`**。快照只用于管理界面和权限规则校验，回合不读它（第 7 节）；
     `McpRuntime.invalidate` 清不掉 SDK 响应缓存里的条目（键是 `target_id = {server_id}#rev={config_rev}`），调了也不会让下一回合立刻看到新清单。
@@ -570,9 +571,9 @@ class McpAdminService:
     **M1c 已补**：`McpServerConnector.drop_cached_tools(server_id)`（`McpConnector` 转给 `McpRuntime.drop_cached_tools`），
     `refresh_tools` 探测成功后调用，失败时不调用；仍不改 `config_rev`、不让连接失效。只作用于本进程，其他实例照旧按 TTL 过期。实现见 5.3 节末尾。
   - 停用状态下改地址也会探测，不留「重新启用时从没验证过新地址」的口子。
-- 写操作都先给 server 行加锁（`SELECT ... FOR UPDATE`），锁一直持有到请求事务结束：`load_for_write` 和 `apply_update` 各加一次，同一个请求里重入不会阻塞。
-  同一个 server 的两个写请求因此串行执行，审批模式这类不改 `config_rev` 的字段也不会丢失更新。
-  `apply_update` 另外核对 `config_rev` 与计划所依据的版本是否一致，不一致报 409「MCP server 配置已被修改，请刷新后重试」。
+- 写脚本先给 server 行加锁（`SELECT ... FOR UPDATE`），同一个 server 的写因此串行执行。第 10 步起 `load_for_write` 是读脚本、
+  不加锁（探测在两次工作单元之间，不持有事务）；`apply_update` 与 `record_probe` 在锁内核对 `config_rev` 与计划或探测所依据的
+  版本是否一致，不一致报 409「MCP server 配置已被修改，请刷新后重试」，不覆盖对方的改动。
 - 私有 server 的上限查两次：`prepare_create` 先查一次，写库时在按用户的事务级咨询锁 `pg_advisory_xact_lock(0x4D435053 /* "MCPS" */, user_id)` 里再查一次，
   防止同一用户的并发请求越过上限。共享 server 的角色在写库时也重新查一次，因为探测可能持续数十秒。
 
@@ -1231,10 +1232,10 @@ M1b 落地（`mcp_server/`，迁移 `alembic/versions/0031_mcp_servers.py`，rev
 | `get_server(workspace_id, actor_user_id, server_id)` | 可见规则同上，看不到一律 404。不读凭证表 |
 | `prepare_create(workspace_id, actor_user_id, draft)` | 共享 server 要 owner / admin（403）；私有 server 要活跃成员，且没超过 `mcp_max_private_servers_per_user`（409，`details={"limit": n}`）；server_key 被占用报 409「server_key 已被占用」，`details` 只有 `server_key` |
 | `create_server(workspace_id, actor_user_id, draft, probe)` | 重新核对角色；私有 server 在咨询锁里重新核对上限。写入配置、快照、探测时间、`config_rev=1`，有请求头时写凭证行；`IntegrityError` 转 409「server_key 已被占用」 |
-| `load_for_write(workspace_id, actor_user_id, server_id)` | 加行锁。看不到报 404，看得到但不能改报 403（成员对共享 server）；读出凭证 |
+| `load_for_write(workspace_id, actor_user_id, server_id)` | 读脚本，不加锁。看不到报 404，看得到但不能改报 403（成员对共享 server）；读出凭证 |
 | `apply_update(workspace_id, actor_user_id, server_id, update, probe)` | 加行锁，核对 `config_rev`（409）；写入计划，带探测结果时一并刷新快照；凭证有变化时替换 |
 | `delete_server(workspace_id, actor_user_id, server_id)` | 加行锁，软删 server 与凭证 |
-| `record_probe(workspace_id, actor_user_id, server_id, probe)` | 加行锁，写探测时间；成功时清空错误、替换快照，失败时记错误、保留快照；不改 `config_rev` |
+| `record_probe(workspace_id, actor_user_id, server_id, probe, base_rev)` | 加行锁，核对 `config_rev` 仍是 `base_rev`（409）；写探测时间；成功时清空错误、替换快照，失败时记错误、保留快照；不改 `config_rev` |
 | `list_usable(workspace_id, user_id) -> list[McpServerEntry]` | `McpServerSource` 的数据：已启用的共享 server 加本人已启用的私有 server，带凭证。身份来自可信的回合，不再校验成员 |
 | `is_known_shared_tool(workspace_id, tool_name) -> bool` | 9.1 节的工具名校验：用 `server_key_of` 取出 key，只查共享 server（停用的也算）；有快照时按快照原名算出模型名精确匹配，快照为空的 OAuth server 按前缀匹配；私有 server 不参与 |
 

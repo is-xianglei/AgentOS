@@ -225,7 +225,7 @@ class MemoryService:
             revision=revision,
             source_kind="explicit",
         )
-        # 写入后按新状态重新渲染 Catalog 校验预算；超限时抛错，由请求边界回滚整笔写入。
+        # 写入后按新状态重新渲染 Catalog 校验预算；超限时抛错，整个写脚本回滚。
         self._validate_current_catalog(workspace_id, user_id)
         catalog_version = self.repo.increment_catalog_version(workspace_id, user_id, space)
         return MemoryDetail(item, catalog_version, (revision,), (source,))

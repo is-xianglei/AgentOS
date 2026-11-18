@@ -640,7 +640,7 @@ class McpServerService:
         naming = model_tool_names(record.server_key, [tool.name for tool in tools])
         return tool_name in naming.names.values()
 
-    # ---------- OAuth：管理入口（请求事务）----------
+    # ---------- OAuth：管理入口（经请求的网关）----------
 
     def require_oauth_server(
         self,
@@ -772,7 +772,7 @@ class McpServerService:
     ) -> TokenRefreshClaim:
         """刷新第一段：读当前 token，库里仍是调用方手里那份才 CAS 取刷新租约（§12.1 第 2 步）。
 
-        token 行正被别的事务锁着（别人在取租约、写回、撤销，或持有它的外层请求事务）不等锁，按「别人在刷」返回：
+        token 行正被别的事务锁着（别人在取租约、写回、撤销）不等锁，按「别人在刷」返回：
         刷新路径因此不会被调用方自己的事务挡住，等待由调用方按上限轮询。
         """
         row = self.repo.lock_oauth_token_skip_locked(server_id, user_id)
