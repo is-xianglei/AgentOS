@@ -42,8 +42,6 @@ from runtime.subagent import SubAgentRunner
 from runtime.turn_config import configure_turn
 from skill.service import SkillService
 from tests.fixtures.harness_factory import (
-    EmptyLeadInbox,
-    NullLeadWaker,
     bind_test_execution,
     install_unit_of_work,
     make_agent_runtime,
@@ -327,8 +325,6 @@ def _main_runtime(
     harness = replace(
         default_harness(),
         scoped_tools=sources,
-        lead_waker=lambda harness: NullLeadWaker(),
-        lead_inbox=EmptyLeadInbox,
     )
     runtime = make_agent_runtime(
         _Db(),
@@ -354,11 +350,10 @@ async def _start_turn(world: _World, content: str, *, mode_slug: str = "standard
             _SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID
         )
     session.mode_slug = mode_slug
-    session = await world.store.prepare_for_message(_SESSION_ID, content, _USER_ID, _WORKSPACE_ID)
-    turn, _ = await world.store.start_turn(session, _USER_ID, _WORKSPACE_ID, content)
-    # 准入时认领的租约：执行体与恢复前半段按它隔离。
-    turn.lease_owner = _OWNER
-    return turn
+    admission = await world.store.admit_message(_SESSION_ID, content, _USER_ID, _WORKSPACE_ID)
+    # 调度器认领 queued 回合时取得的租约：执行体与恢复前半段按它隔离。
+    await world.store.claim_turn_lease(admission.turn_id, _OWNER, 30)
+    return world.store.turns[admission.turn_id]
 
 
 def _tool_names(context: Any) -> list[str]:
@@ -617,7 +612,7 @@ async def test_lead_turn_sends_scoped_tools_after_builtin_and_runs_them(
     llm = _scripted(_call(search))
     turn = await _start_turn(world, "查一下")
 
-    await _main_runtime(world, llm, source)._produce(_SESSION_ID, turn.id, "查一下")
+    await _main_runtime(world, llm, source)._produce(_SESSION_ID, turn.id)
 
     # 每回合按可信身份解析一次，回合内多轮共用。
     assert source.scopes == [_SCOPE]
@@ -645,7 +640,7 @@ async def test_scoped_tool_error_result_reaches_model_as_is(
     turn = await _start_turn(world, "试试")
 
     runtime = _main_runtime(world, llm, FakeScopedSource(failing), bus=bus)
-    await runtime._produce(_SESSION_ID, turn.id, "试试")
+    await runtime._produce(_SESSION_ID, turn.id)
 
     stored = _tool_messages(world)[-1]
     assert (stored["output"], stored["is_error"]) == ("远程报错：参数不合法", True)
@@ -671,7 +666,7 @@ async def test_approval_required_scoped_tool_suspends_and_resumes_after_approval
     turn = await _start_turn(world, "删掉它")
     bus = _RecordingBus()
 
-    await _main_runtime(world, llm, source, bus=bus)._produce(_SESSION_ID, turn.id, "删掉它")
+    await _main_runtime(world, llm, source, bus=bus)._produce(_SESSION_ID, turn.id)
 
     # 审核按策略全集查到 requires_approval=True，挂起为 tool_approval；工具还没执行。
     request = world.interactions.request
@@ -708,9 +703,7 @@ async def test_turbo_turn_does_not_send_scoped_tools(monkeypatch: pytest.MonkeyP
     llm = _ScriptedLLM(ModelTurnResult(text="好的。", stop_reason="end_turn"))
     turn = await _start_turn(world, "快速回答", mode_slug="turbo")
 
-    await _main_runtime(world, llm, FakeScopedSource(_JIRA))._produce(
-        _SESSION_ID, turn.id, "快速回答"
-    )
+    await _main_runtime(world, llm, FakeScopedSource(_JIRA))._produce(_SESSION_ID, turn.id)
 
     assert [_tool_names(context) for context in llm.requests] == [[]]
     assert world.store.turns[turn.id].status == "completed"

@@ -45,6 +45,7 @@ from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
 from session.service import SessionService
 from tools.actions import ToolCallRecords
+from tests.fixtures.harness_factory import RecordingHints
 from tools.service import LedgerCall, ToolService
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -111,17 +112,18 @@ def _wire(monkeypatch: pytest.MonkeyPatch, shared: _Shared, store, *, lease: flo
 
 
 async def _new_turn(shared: _Shared, ids, content: str = "问题") -> tuple[int, uuid.UUID]:
+    """新会话上准入建 queued 回合（发言即起始消息）；租约由 _launch 像调度器那样认领。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
         session = SessionRecord(
-            title="t", status="running", user_id=user_id, workspace_id=workspace_id
+            title="t", status="idle", user_id=user_id, workspace_id=workspace_id
         )
         db.add(session)
         await db.flush()
         store = DatabaseSessionStore(db)
-        turn, _ = await store.start_turn(session, user_id, workspace_id, content)
+        admission = await store.admit_message(session.id, content, user_id, workspace_id)
         await db.commit()
-        return session.id, turn.id
+        return session.id, admission.turn_id
 
 
 async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
@@ -201,7 +203,12 @@ async def _launch(shared: _Shared, session_id: int, turn_id, script) -> str:
         offset = await DatabaseSessionStore(db).claim_turn_lease(turn_id, owner, 30)
         await db.commit()
     await execution.launch_turn_execution(
-        turn_id=turn_id, session_id=session_id, owner=owner, start_offset=offset, body=script
+        turn_id=turn_id,
+        session_id=session_id,
+        owner=owner,
+        start_offset=offset,
+        body=script,
+        hints=RecordingHints(),
     )
     return owner
 
@@ -223,13 +230,14 @@ async def _next_turn_context(shared: _Shared, ids, session_id: int) -> tuple[int
     user_id, workspace_id = ids
     async with shared.session() as db:
         service = DatabaseSessionStore(db)
-        session = await service.prepare_for_message(session_id, "下一问", user_id, workspace_id)
-        turn, message = await service.start_turn(session, user_id, workspace_id, "下一问")
+        admission = await service.admit_message(session_id, "下一问", user_id, workspace_id)
+        assert admission.input_id is None, "取消之后还有活跃回合"
         await db.commit()
+        turn = await service.get_turn_required(admission.turn_id)
         context = await db.run_sync(
             lambda sync_db: SessionService(sync_db).turn_context(turn.id, None, None)
         )
-        return message.id, context.history + context.current
+        return turn.started_message_id, context.history + context.current
 
 
 async def _message_ids(shared: _Shared, session_id: int) -> list[int]:
@@ -545,12 +553,12 @@ async def test_fenced_by_scheduler_claim_writes_nothing(
             .values(lease_expires_at=func.clock_timestamp() - timedelta(seconds=60))
         )
         await db.commit()
-    original = SessionRepository.lock_resumable_turns
+    original = SessionRepository.lock_claimable_turns
 
     def scoped(self: SessionRepository, limit: int) -> list[Any]:
-        return [turn for turn in original(self, 1000) if turn.id == turn_id][:limit]
+        return [row for row in original(self, 1000) if row[0].id == turn_id][:limit]
 
-    monkeypatch.setattr(SessionRepository, "lock_resumable_turns", scoped)
+    monkeypatch.setattr(SessionRepository, "lock_claimable_turns", scoped)
     async with shared.session() as db:
         claims = await db.run_sync(
             lambda sync_db: SessionService(sync_db).claim_turns(("next-owner",), 30.0, 3)
@@ -608,10 +616,9 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
                     tool_use_id="w",
                 ),
             )
-            session = await service.lock_required(session_id)
-            await service.set_status(session, "awaiting_interaction")
-            turn = await service.get_turn_required(turn_id)
-            await service.mark_turn_status(turn, "awaiting_interaction")
+            await db.run_sync(
+                lambda sync_db: SessionService(sync_db).suspend_turn(session_id, turn_id)
+            )
             await db.commit()
             suspension_ids.append(suspension.id)
         info = InteractionInfo(
@@ -638,6 +645,7 @@ def _interaction_runtime(db: AsyncSession, ids) -> AgentRuntime:
     runtime.interaction_records = InteractionRecords(db)
     runtime.tool_calls = ToolCallRecords(db)
     runtime.bus = NullStreamBus()
+    runtime.hints = RecordingHints()
     # 交互取消用不到 Plan 与回合模型，这里只给出流程组装需要的占位。
     runtime.configuration = TurnConfiguration.for_lead(
         None, tools=builtin_tool_set(), subagents=None

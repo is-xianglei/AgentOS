@@ -1,7 +1,9 @@
 """主 Agent 运行时：请求阶段准入、人工交互的请求路径与恢复的前半段，以及后台执行的装配。
 
+准入只把用户发言入队（docs/short-transaction-design.md §8.3）：会话有活跃回合时注入它，没有时建 queued 回合，
+提交后把唤醒提示交给本进程调度器；调度器认领之后经 launch_turn 启动后台执行（§9）。
 后台执行体是 runtime/lead.py 的 LeadExecution：不持有数据库会话，每个时点经工作单元网关落库
-（docs/short-transaction-design.md §6.2）。本运行时只在准备阶段用自己的数据库会话读回合配置（读完即结束事务），
+（§6.2）。本运行时只在准备阶段用自己的数据库会话读回合配置（读完即结束事务），
 恢复人工交互时在它上面完成前半段（加锁读暂停点、应用已保存的响应）并提交，之后的工具与主循环都在事务之外。
 回合配置（模型、工具边界、Agent 绑定、委派目录）见 turn_config，工具执行见 tool_execution，
 人工交互的请求路径与恢复前半段见 interaction_flow，回合循环见 lead_loop。
@@ -25,8 +27,6 @@ from harness.app.agent_service import ExecutionHandle
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
-    LeadInbox,
-    LeadWaker,
     ModelClient,
     ModelResolver,
     ResolvedModel,
@@ -37,15 +37,19 @@ from harness.app.session_port import SessionStore, StoredSession
 from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
-from harness.app.uow_port import UnitOfWork
-from harness.domain.prompts.team import render_lead_inbox
+from harness.app.uow_port import SchedulerHints, UnitOfWork
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope
 from interaction.actions import InteractionRecords
 from interaction.models import RuntimeSuspensionRecord
 from plan.actions import PlanRecords
 from runtime.calls import RunCalls
-from runtime.execution import cancel_turn, launch_turn_execution, lease_seconds, new_lease_owner
+from runtime.execution import (
+    admit_and_hint,
+    launch_turn_execution,
+    lease_seconds,
+    new_lease_owner,
+)
 from runtime.interaction_flow import (
     RESUME_CANCEL_QUESTION,
     RESUME_REPLAY_FINISHED,
@@ -85,8 +89,7 @@ class AgentRuntime:
         compact_model: Callable[[], ResolvedModel],
         subagents: SubAgentLauncher,
         unit_of_work: UnitOfWorkFactory,
-        lead_waker: LeadWaker,
-        lead_inbox: LeadInbox,
+        hints: SchedulerHints,
         session_factory: SessionFactory,
         rebuild: Callable[[AsyncSession], AgentRuntime],
     ):
@@ -97,8 +100,7 @@ class AgentRuntime:
         models 按会话解析主模型与压缩模型；tools 是平台工具集，tool_resolver 在后台执行里每回合解析一次
         作用域工具；compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
         subagents 是 Agent 工具用的子代理启动器；unit_of_work 按事件总线构造属于本执行的工作单元网关；
-        lead_waker 在回合完成后唤醒 lead 处理回合期间到达的队友消息（第 7 步由终态脚本建后继回合取代）；
-        lead_inbox 是绑定本数据库会话的 lead 收件箱（只剩自动回合的起始消息用，第 7 步删除）；
+        hints 是本进程调度器的提示口：准入与交互取消提交之后把新建回合的唤醒提示交给它；
         session_factory 为后台执行打开独立数据库会话，rebuild 在其中重建运行时。
         """
         self.db = db
@@ -117,8 +119,7 @@ class AgentRuntime:
         self.tool_resolver = tool_resolver
         self.subagents = subagents
         self.unit_of_work = unit_of_work
-        self.lead_waker = lead_waker
-        self.lead_inbox = lead_inbox
+        self.hints = hints
         self._session_factory = session_factory
         self._rebuild = rebuild
         # 人工交互关联的调用记录（恢复前半段与交互取消，仍在请求或恢复事务里）。
@@ -211,6 +212,7 @@ class AgentRuntime:
             plan_records=self.plan_records,
             tool_calls=self.tool_calls,
             bus=self.bus,
+            hints=self.hints,
             user_id=self.user_id,
             workspace_id=self.workspace_id,
         )
@@ -224,19 +226,15 @@ class AgentRuntime:
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
-        """请求阶段准入:锁会话 → 校验可执行 → 按需建会话 → 写用户消息 → 建 Turn → 认领租约。
+        """请求阶段准入:按需建会话 → 用户发言入队(注入活跃回合或建 queued 回合)→ 校验模型配置 → 提交。
 
-        准入失败直接以 HTTP 错误返回;成功后在推流前提交,再启动后台执行。
+        准入失败直接以 HTTP 错误返回;成功后提交,把新建回合的唤醒提示交给调度器,由它认领并启动后台执行。
+        会话有活跃回合(执行中、等待审批或待认领)时发言注入它(P1),句柄带 input_id。
         新建 Team 会话时先取 Team 名单(不可用时报错),建会话后预建运行时团队与 idle 成员,
         与准入同一事务,任何一步失败都整体回滚,不留空会话。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        if session_id is not None:
-            # 用户发言优先：执行中的自动回合按用户取消中断（保存半截回答、会话回到 idle），再正常准入。
-            running = await self.sessions.running_team_turn(session_id)
-            if running is not None:
-                await cancel_turn(self.db, session_id, running)
         # 编排放在运行时:session 域反向依赖 team_definition 会成环。已有会话只校验不能切换 Team。
         roster: TeamLaunchRoster | None = None
         if session_id is None and team_definition_id is not None:
@@ -247,19 +245,20 @@ class AgentRuntime:
                 )
             )
         # 没有模型选项、没有 Team 时不传对应参数，沿用会话当前设置。
-        prepare_kwargs: dict[str, Any] = {}
+        admit_kwargs: dict[str, Any] = {}
         if model_options:
-            prepare_kwargs["model_options"] = model_options
+            admit_kwargs["model_options"] = model_options
         if team_definition_id is not None:
-            prepare_kwargs["team_definition_id"] = team_definition_id
-        session = await self.sessions.prepare_for_message(
+            admit_kwargs["team_definition_id"] = team_definition_id
+        admission = await self.sessions.admit_message(
             session_id,
             user_content,
             self.user_id,
             self.workspace_id,
             agent_id,
-            **prepare_kwargs,
+            **admit_kwargs,
         )
+        session = admission.session
         if roster is not None:
             # 名单快照进运行时团队,之后修改或停用 Team 定义不影响本会话;回合配置据此渲染名单。
             await self.db.run_sync(
@@ -273,46 +272,7 @@ class AgentRuntime:
         # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。
         if self.llm is None:
             await self._configure_agent(session)
-        turn, _ = await self.sessions.start_turn(
-            session,
-            self.user_id,
-            self.workspace_id,
-            user_content,
-        )
-        target_session_id, turn_id = session.id, turn.id
-        return await self._launch(
-            target_session_id,
-            turn_id,
-            lambda runtime: runtime._produce(target_session_id, turn_id, user_content),
-        )
-
-    async def start_team_turn(
-        self,
-        session_id: int,
-        *,
-        max_auto_turns: int,
-    ) -> ExecutionHandle | None:
-        """队友消息触发的自动回合：会话空闲且有未读时，把未读排空成起始用户消息并启动后台执行。
-
-        运行时以会话所有者的身份构造（由团队运行时负责）。不满足条件或收件箱已被别的进程取走时
-        回滚并返回 None；起始消息的已读标记与新回合同一事务提交。
-        """
-        session = await self.sessions.lock_for_team_turn(session_id, max_auto_turns)
-        if session is None:
-            await self.db.rollback()
-            return None
-        mails = await self.lead_inbox.drain(session_id)
-        if not mails:
-            await self.db.rollback()
-            return None
-        content = render_lead_inbox(mails)
-        turn = await self.sessions.start_team_turn(session, content)
-        turn_id = turn.id
-        return await self._launch(
-            session_id,
-            turn_id,
-            lambda runtime: runtime._produce(session_id, turn_id, content, user_prompt=False),
-        )
+        return await admit_and_hint(self.db, self.hints, admission)
 
     async def teammate_launch(
         self,
@@ -397,6 +357,7 @@ class AgentRuntime:
             owner=owner,
             start_offset=start_offset,
             body=body,
+            hints=self.hints,
         )
 
     async def start_resume(
@@ -455,15 +416,19 @@ class AgentRuntime:
             raise AgentException.message("缺少可信用户或工作区上下文")
         return await self._interactions().cancel(session_id, suspension_id)
 
-    async def launch_resumed(self, claim: TurnClaim) -> ExecutionHandle:
-        """调度器认领了租约过期的回合（租约已提交）：在独立数据库会话里重建运行时、启动续跑执行。"""
+    async def launch_turn(self, claim: TurnClaim) -> ExecutionHandle:
+        """调度器认领了回合（租约已提交）：在独立数据库会话里重建运行时、启动后台执行；待认领的新回合
+        从头跑，租约过期的回合按最后提交的阶段续跑（§6.3）。"""
         session_factory, rebuild = self._session_factory, self._rebuild
 
         async def body(bus: RunStreamBus) -> None:
             async with session_factory() as db:
                 runtime = rebuild(db)
                 runtime.bind_execution(bus, claim.owner)
-                await runtime._produce_orphan(claim.session_id, claim.turn_id)
+                if claim.fresh:
+                    await runtime._produce(claim.session_id, claim.turn_id)
+                else:
+                    await runtime._produce_orphan(claim.session_id, claim.turn_id)
 
         return await launch_turn_execution(
             turn_id=claim.turn_id,
@@ -471,6 +436,7 @@ class AgentRuntime:
             owner=claim.owner,
             start_offset=claim.start_offset,
             body=body,
+            hints=self.hints,
         )
 
     async def _fence_lease(self, session_id: int, turn_id: UUID) -> None:
@@ -528,7 +494,6 @@ class AgentRuntime:
             reviewer=self.reviewer_for(uow),
             memory=self.memory_for(uow),
             compaction=self.compact_service,
-            lead_waker=self.lead_waker,
         )
 
     async def _begin(
@@ -554,23 +519,13 @@ class AgentRuntime:
             return None
         return start, execution
 
-    async def _produce(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        user_content: str,
-        *,
-        user_prompt: bool = True,
-    ) -> None:
-        """后台执行:准入已提交,准备好执行体后跑完整回合;收尾由执行包装层负责。
-
-        user_prompt 为 False 表示由队友消息触发的自动回合,起始消息不是用户输入,不触发 UserPromptSubmit。
-        """
+    async def _produce(self, session_id: int, turn_id: UUID) -> None:
+        """后台执行:调度器认领的新回合,准备好执行体后跑完整回合;收尾由执行包装层负责。"""
         prepared = await self._begin(session_id, turn_id)
         if prepared is None:
             return
         start, execution = prepared
-        await execution.run_turn(start, user_content, user_prompt=user_prompt)
+        await execution.run_turn(start)
 
     async def _produce_orphan(self, session_id: int, turn_id: UUID) -> None:
         """调度器认领的续跑执行：按最后提交的阶段接着跑（§6.3）。"""
@@ -647,9 +602,10 @@ class AgentRuntime:
             await interactions.emit(interaction)
             return None
         if step == RESUME_CANCEL_QUESTION:
-            await interactions.cancel_question(session_id, session, point)
+            wake = await interactions.cancel_question(session_id, session, point)
             await self._fence_lease(session_id, turn.id)
             await self.db.commit()
+            interactions.hint(wake)
             await self._emit_resume_end(session, session_id, "user_cancelled")
             return None
         if step == RESUME_REPLAY_FINISHED:

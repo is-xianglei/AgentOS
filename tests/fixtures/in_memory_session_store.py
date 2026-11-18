@@ -1,7 +1,7 @@
 """会话存储端口的内存实现：不连数据库，供测试替换数据库实现 DatabaseSessionStore。
 
-实现运行时请求路径用到的 SessionStore 方法：追加消息，会话与轮次的读写与状态流转（含队友消息触发的自动回合），
-以及认领、隔离租约的最小语义；加载本轮上下文与写压缩快照留给内存工作单元（tests/fixtures/in_memory_uow.py）
+实现运行时请求路径用到的 SessionStore 方法：追加消息，会话与轮次的读写，发消息准入的最小入队语义（没有活跃回合时
+建 queued 回合、有则记为排队的发言），以及认领、隔离租约的最小语义；加载本轮上下文与写压缩快照留给内存工作单元（tests/fixtures/in_memory_uow.py）
 解释 lead 回合的事务脚本时使用。租约的 offset、心跳与回收（TurnLeaseStore）
 属执行包装层，不在这里实现。语义对齐数据库实现：上下文是「最新快照 + 水位之后的消息」，
 记忆正文与附加上下文只拼进返回值，返回的消息内容都是副本，改写它们不影响已存的消息。
@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from core.errors import AgentException, LeaseLostError
+from core.wake import WakeHint
 from harness.app.session_port import StoredSession, StoredTurn, TurnTermination
 
 
@@ -34,8 +35,6 @@ class MemorySession:
     agent_id: int | None = None
     workflow_id: int | None = None
     team_definition_id: int | None = None
-    # 自上次用户发言以来的自动回合数，用户发言时清零。
-    auto_turns_since_user: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -48,7 +47,7 @@ class MemoryTurn:
     user_id: int
     workspace_id: int
     started_message_id: int
-    status: str = "running"
+    status: str = "queued"
     # user 为用户发言，team 为队友消息自动触发。
     origin: str = "user"
     completed_message_id: int | None = None
@@ -69,6 +68,17 @@ class MemoryMessage:
 
 
 @dataclass(frozen=True)
+class MemoryAdmission:
+    """内存准入结果，字段覆盖 AdmittedMessage 视图。"""
+
+    session: MemorySession
+    turn_id: UUID
+    start_offset: int
+    input_id: int | None
+    wake: tuple[WakeHint, ...]
+
+
+@dataclass(frozen=True)
 class MemorySnapshot:
     """内存压缩快照：加载上下文时以 messages 替换 through_message_id 及之前的消息。"""
 
@@ -86,6 +96,8 @@ class InMemorySessionStore:
         self.turns: dict[UUID, MemoryTurn] = {}
         self.messages: list[MemoryMessage] = []
         self.snapshots: list[MemorySnapshot] = []
+        # 排队中的发言（注入活跃回合、尚未认领）：(输入 ID, 会话 ID, 正文)。
+        self.pending_inputs: list[tuple[int, int, str]] = []
 
     # ---- 布置 ----
 
@@ -194,7 +206,7 @@ class InMemorySessionStore:
             raise AgentException.message("会话当前没有待处理的人工交互")
         return session
 
-    async def prepare_for_message(
+    async def admit_message(
         self,
         session_id: int | None,
         content: str,
@@ -204,90 +216,43 @@ class InMemorySessionStore:
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
         team_definition_id: int | None = None,
-    ) -> MemorySession:
-        """只支持已有会话的最小准入：校验可执行后标记运行中，不建会话、不校验 Agent 与模型选项。
-
-        同数据库实现，请求带的 Team 与会话不同时 409。
-        """
+    ) -> MemoryAdmission:
+        """只支持已有会话的最小准入：没有活跃回合时以发言为起始消息建 queued 回合，有则记为排队的发言；
+        不建会话、不校验 Agent 与模型选项。同数据库实现，请求带的 Team 与会话不同时 409。"""
         if session_id is None:
             raise AgentException.message("内存会话存储不支持按首条消息建会话")
-        session = await self.lock_required(session_id)
-        if team_definition_id is not None and team_definition_id != session.team_definition_id:
-            raise AgentException.message("已有会话不能切换Team", status_code=409)
-        if session.status not in {"idle", "created", "failed"}:
-            raise AgentException.message(
-                "会话当前不可执行", {"status": session.status}, status_code=409
-            )
-        session.status = "running"
-        session.auto_turns_since_user = 0
-        return session
-
-    async def set_status(self, session: StoredSession, status: str) -> MemorySession:
-        record = self.sessions[session.id]
-        record.status = status
-        return record
-
-    async def start_turn(
-        self,
-        session: StoredSession,
-        user_id: int,
-        workspace_id: int,
-        content: str,
-    ) -> tuple[MemoryTurn, MemoryMessage]:
+        session = await self.get_required(session_id)
         if session.user_id != user_id or session.workspace_id != workspace_id:
             raise AgentException.message("会话不属于当前用户或工作区")
+        if team_definition_id is not None and team_definition_id != session.team_definition_id:
+            raise AgentException.message("已有会话不能切换Team", status_code=409)
+        active = next(
+            (
+                turn
+                for turn in self._session_turns(session_id)
+                if turn.status in {"queued", "running", "awaiting_interaction"}
+            ),
+            None,
+        )
+        if active is not None:
+            input_id = len(self.pending_inputs) + 1
+            self.pending_inputs.append((input_id, session_id, content))
+            return MemoryAdmission(session, active.id, 0, input_id, ())
         turn_id = uuid4()
         message = await self.add_message(session.id, "user", content, turn_id=turn_id)
-        turn = MemoryTurn(
+        self.turns[turn_id] = MemoryTurn(
             id=turn_id,
             session_id=session.id,
             user_id=user_id,
             workspace_id=workspace_id,
             started_message_id=message.id,
         )
-        self.turns[turn_id] = turn
-        return turn, message
+        session.status = "running"
+        return MemoryAdmission(session, turn_id, 0, None, (WakeHint("turn", turn_id),))
 
-    async def lock_for_team_turn(
-        self,
-        session_id: int,
-        max_auto_turns: int,
-    ) -> MemorySession | None:
-        """同数据库实现：会话空闲、未绑定 Workflow、非极速、自动回合数未达上限时才返回会话。"""
-        session = self.sessions.get(session_id)
-        if session is None:
-            return None
-        if session.status != "idle" or session.workflow_id is not None:
-            return None
-        if session.mode_slug == "turbo":
-            return None
-        if session.auto_turns_since_user >= max_auto_turns:
-            return None
-        return session
-
-    async def start_team_turn(self, session: StoredSession, content: str) -> MemoryTurn:
-        record = self.sessions[session.id]
-        turn_id = uuid4()
-        message = await self.add_message(record.id, "user", content, turn_id=turn_id)
-        turn = MemoryTurn(
-            id=turn_id,
-            session_id=record.id,
-            user_id=record.user_id,
-            workspace_id=record.workspace_id,
-            started_message_id=message.id,
-            origin="team",
-        )
-        self.turns[turn_id] = turn
-        record.auto_turns_since_user += 1
-        record.status = "running"
-        return turn
-
-    async def running_team_turn(self, session_id: int) -> UUID | None:
-        """最新的执行中自动回合；内存租约没有过期，持有者非空即视为租约有效。"""
-        for turn in reversed(self._session_turns(session_id)):
-            if turn.origin == "team" and turn.status == "running" and turn.lease_owner:
-                return turn.id
-        return None
+    async def started_text(self, turn_id: UUID) -> str:
+        turn = await self.get_turn_required(turn_id)
+        return next(m.content for m in self.messages if m.id == turn.started_message_id)
 
     async def latest_turn_id(self, session_id: int) -> UUID | None:
         turns = self._session_turns(session_id)
@@ -304,22 +269,6 @@ class InMemorySessionStore:
             raise AgentException.message("交互轮次不存在")
         return turn
 
-    async def mark_turn_status(
-        self,
-        turn: StoredTurn,
-        status: str,
-        completed_message_id: int | None = None,
-    ) -> MemoryTurn:
-        if status == "completed" and completed_message_id is None:
-            raise AgentException.message("完成交互轮次时缺少最终助手消息")
-        record = self.turns[turn.id]
-        record.status = status
-        if status == "completed":
-            record.completed_message_id = completed_message_id
-        else:
-            record.completed_message_id = None
-        return record
-
     async def claim_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> int:
         """最小租约：没有过期与 offset，只记持有者；已有持有者时按 409 拒绝。"""
         turn = await self.get_turn_required(turn_id)
@@ -328,6 +277,8 @@ class InMemorySessionStore:
                 "该轮次已有执行中的任务", {"turn_id": str(turn_id)}, status_code=409
             )
         turn.lease_owner = owner
+        if turn.status == "queued":
+            turn.status = "running"
         return 0
 
     async def lock_owned_turn(
@@ -341,6 +292,32 @@ class InMemorySessionStore:
         if turn is None or turn.lease_owner != owner:
             raise LeaseLostError("执行租约已失效", {"turn_id": str(turn_id)})
         return session, turn
+
+    async def complete_workflow_turn(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        owner: str,
+        completed_message_id: int,
+    ) -> tuple[WakeHint, ...]:
+        session, turn = await self.lock_owned_turn(session_id, turn_id, owner)
+        turn.status, turn.completed_message_id = "completed", completed_message_id
+        session.status = "idle"
+        return ()
+
+    async def fail_workflow_turn(
+        self, session_id: int, turn_id: UUID, owner: str
+    ) -> tuple[WakeHint, ...]:
+        session, turn = await self.lock_owned_turn(session_id, turn_id, owner)
+        if turn.status == "running":
+            turn.status, session.status = "failed", "failed"
+        return ()
+
+    async def cancel_interaction_turn(self, turn_id: UUID) -> tuple[WakeHint, ...]:
+        turn = await self.get_turn_required(turn_id)
+        turn.status = "interrupted"
+        self.sessions[turn.session_id].status = "idle"
+        return ()
 
     async def release_turn_for_detached_end(
         self,

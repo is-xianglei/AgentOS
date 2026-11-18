@@ -1,9 +1,10 @@
 """lead 回合的事务脚本（docs/short-transaction-design.md §6.2、§7.3、§8.2、§11.1、§12）。
 
 执行体（runtime/lead.py 的 LeadExecution）不持有数据库会话，每个时点是一个带轮次围栏的工作单元：
-轮次边界（认领队友收件入史、阶段 → model）、assistant 消息（阶段 → tools / finalizing）、每个工具调用
-（runtime/scripts/calls.py）、压缩快照的条件写回、挂起、完成、失败与需要人工处理；模型调用、记忆选择器、
-压缩模型与 I/O 型工具都在事务之外。调度器认领租约过期的回合经不属于任何执行的网关。
+轮次边界（认领用户发言与队友收件入史、阶段 → model）、assistant 消息（阶段 → tools / finalizing）、每个工具调用
+（runtime/scripts/calls.py）、压缩快照的条件写回、挂起、完成、失败与需要人工处理；终态脚本在同一事务里认领
+越过最后一个边界的输入建后继回合（§8.3）。模型调用、记忆选择器、压缩模型与 I/O 型工具都在事务之外。
+调度器认领待执行与租约过期的回合经不属于任何执行的网关。
 """
 
 from copy import deepcopy
@@ -17,16 +18,13 @@ from core.events import ORCHESTRATOR_ACTOR, InteractionInfo, RuntimeEvent, Strea
 from harness.app.memory_port import MemoryProvider
 from harness.app.uow_port import Outcome
 from harness.domain.memory import MemoryWriteTicket, TurnRef
-from harness.domain.messages import UserMessage
-from harness.domain.prompts.team import render_lead_inbox
 from interaction.schemas import AskUserQuestionRequestPayload, InteractionRequestCreate
 from interaction.service import InteractionService
 from plan.service import PlanService
 from runtime.scripts.calls import RunCall
-from session.service import SessionService, TurnClaims, TurnContext, TurnStart
+from session.service import RoundInputs, SessionService, TurnClaims, TurnContext, TurnStart
 from skill.service import SkillService
 from task.service import TaskService
-from team.service import TeamService
 from tools.service import ToolService
 
 
@@ -114,27 +112,15 @@ def begin_turn_round(
     db: Session,
     session_id: int,
     turn_id: UUID,
-    claim_inbox: bool,
+    claim_team: bool,
     offset: int | None,
-) -> Outcome[tuple[str, ...]]:
-    """轮次边界（§8.2）：认领 lead 的队友收件（至多 20 条、2 万字）合并成一条 user 消息入史，阶段 → model，
-    同一次提交；超出的留给下一个边界。极速模式不收件，只推进阶段。"""
-    mails: list[str] = []
-    if claim_inbox:
-        mails = TeamService(db).claim_lead_inbox(session_id)
-    sessions = SessionService(db)
-    if mails:
-        sessions.append_turn_message(
-            session_id,
-            turn_id,
-            "user",
-            UserMessage(text=render_lead_inbox(mails)).to_content(),
-            phase="model",
-            stream_offset=offset,
-        )
-    else:
-        sessions.set_turn_phase(turn_id, "model")
-    return Outcome(tuple(mails))
+) -> Outcome[RoundInputs]:
+    """轮次边界（§8.2）：认领未消费的用户发言与 lead 的队友收件（合计至多 20 条、2 万字）合并成一条 user 消息
+    入史，阶段 → model，同一次提交；超出的留给下一个边界或终态脚本。极速模式只认领用户发言。"""
+    claimed = SessionService(db).claim_round_inputs(
+        session_id, turn_id, team=claim_team, stream_offset=offset
+    )
+    return Outcome(claimed)
 
 
 def append_turn_message(
@@ -276,21 +262,21 @@ def complete_turn(
     memory: MemoryProvider | None,
     memory_turn: TurnRef | None,
 ) -> Outcome[MemoryWriteTicket | None]:
-    """终态：回合完成、会话回到 idle，回合完成的记忆写入在同一事务里登记（§12，「回合完成与记忆入队同事务」）。
+    """终态：回合完成、会话回到 idle，回合完成的记忆写入在同一事务里登记（§12，「回合完成与记忆入队同事务」）；
+    有未消费输入时建后继回合，提示随提交交给调度器（§8.3）。
 
     memory 为 None 表示本回合不写记忆（极速模式、队友消息触发的自动回合）。
     """
-    SessionService(db).complete_turn(session_id, turn_id, completed_message_id)
+    wake = SessionService(db).complete_turn(session_id, turn_id, completed_message_id)
     ticket = None
     if memory is not None and memory_turn is not None:
         ticket = memory.on_turn_completed(db, memory_turn)
-    return Outcome(ticket)
+    return Outcome(ticket, wake=wake)
 
 
 def fail_turn(db: Session, session_id: int, turn_id: UUID) -> Outcome[None]:
-    """终态：回合失败，已落库的部分保留，悬空调用补配对结果，会话 failed。"""
-    SessionService(db).fail_turn(session_id, turn_id)
-    return Outcome(None)
+    """终态：回合失败，已落库的部分保留，悬空调用补配对结果，会话 failed；有未消费输入时建后继回合。"""
+    return Outcome(None, wake=SessionService(db).fail_turn(session_id, turn_id))
 
 
 def abandon_turn(
@@ -299,9 +285,9 @@ def abandon_turn(
     turn_id: UUID,
     uncertain_tool_use_id: str,
 ) -> Outcome[None]:
-    """终态：结果未知且不可重放，转需要人工处理（§6.3、P2）。"""
-    SessionService(db).abandon_turn(session_id, turn_id, uncertain_tool_use_id)
-    return Outcome(None)
+    """终态：结果未知且不可重放，转需要人工处理（§6.3、P2）；有未消费输入时建后继回合。"""
+    wake = SessionService(db).abandon_turn(session_id, turn_id, uncertain_tool_use_id)
+    return Outcome(None, wake=wake)
 
 
 # ---------- 调度器认领（不属于任何执行的网关） ----------

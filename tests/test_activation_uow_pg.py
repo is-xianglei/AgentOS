@@ -37,6 +37,7 @@ from session.service import SessionService
 from task.service import TaskService
 from team.models import TeamActivationRecord
 from team.service import TeamService
+from tests.fixtures.lead_turns import start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import (
     TeamPg,
@@ -609,12 +610,9 @@ async def test_lead_team_and_task_tools_commit_in_lead_units_of_work(env) -> Non
 async def _start_lead_turn(env: TeamPg) -> uuid.UUID:
     """lead 回合执行中：会话 running，轮次持有租约，均已提交。"""
     async with env.sessions() as db:
-        store = DatabaseSessionStore(db)
-        session = await db.run_sync(
-            lambda sync_db: SessionService(sync_db).mark_running(env.session_id)
+        turn_id = await start_lead_turn(
+            db, env.session_id, env.user_id, env.workspace_id, "派活", LEAD_OWNER
         )
-        turn, _ = await store.start_turn(session, env.user_id, env.workspace_id, "派活")
-        await store.claim_turn_lease(turn.id, LEAD_OWNER, 60.0)
         await db.commit()
-        return turn.id
+        return turn_id
 

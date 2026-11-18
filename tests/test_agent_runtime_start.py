@@ -1,4 +1,5 @@
-"""AgentRuntime 准入:建轮次与认领租约同一事务提交,提交之后才启动后台执行。"""
+"""AgentRuntime 准入:发言入队(建 queued 回合或注入活跃回合)并提交,提交之后才把唤醒提示交给调度器,
+准入本身不启动执行;恢复人工交互仍是认领原轮次的租约并提交后启动后台执行(第 8 步改)。"""
 
 from types import SimpleNamespace
 from typing import Any
@@ -7,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from core.errors import AgentException
+from core.wake import WakeHint
 from runtime import agent as agent_module
 from runtime.agent import AgentRuntime
 
@@ -26,6 +28,16 @@ class _Db:
         self.log.calls.append("commit")
 
 
+class _Hints:
+    def __init__(self, log: _Log) -> None:
+        self.log = log
+        self.wakes: list[WakeHint] = []
+
+    def hint(self, wake: WakeHint) -> None:
+        self.log.calls.append("hint")
+        self.wakes.append(wake)
+
+
 class _SessionService:
     def __init__(self, log: _Log, *, claim_conflict: bool = False) -> None:
         self.log = log
@@ -33,13 +45,16 @@ class _SessionService:
         self.claim_conflict = claim_conflict
         self.claimed: tuple[Any, str] | None = None
 
-    async def prepare_for_message(self, session_id, content, user_id, workspace_id, agent_id):
-        self.log.calls.append("prepare")
-        return SimpleNamespace(id=42)
-
-    async def start_turn(self, session, user_id, workspace_id, content):
-        self.log.calls.append("start_turn")
-        return self.turn, SimpleNamespace(id=1)
+    async def admit_message(self, session_id, content, user_id, workspace_id, agent_id):
+        self.log.calls.append("admit")
+        injected = session_id is not None
+        return SimpleNamespace(
+            session=SimpleNamespace(id=42),
+            turn_id=self.turn.id,
+            start_offset=7 if injected else 0,
+            input_id=3 if injected else None,
+            wake=() if injected else (WakeHint("turn", self.turn.id),),
+        )
 
     async def claim_turn_lease(self, turn_id, owner, lease_seconds):
         self.log.calls.append("claim")
@@ -56,6 +71,7 @@ def _runtime(log: _Log, service: _SessionService) -> AgentRuntime:
     runtime.workspace_id = 1
     runtime.llm = object()
     runtime.sessions = service
+    runtime.hints = _Hints(log)
     # _launch 只读这两个属性搭后台闭包；fake launch 不执行 body，不会真打开会话或重建运行时。
     runtime._session_factory = object()
     runtime._rebuild = object()
@@ -71,17 +87,36 @@ def _fake_launch(log: _Log, launched: list[dict[str, Any]]):
     return _launch
 
 
-async def test_start_commits_turn_and_lease_before_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_start_commits_queued_turn_then_hints_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """新回合:入队建 queued 回合 → 提交 → 交提示;不认领租约、不启动执行,从事件流开头跟随。"""
     log, launched = _Log(), []
     service = _SessionService(log)
     monkeypatch.setattr(agent_module, "launch_turn_execution", _fake_launch(log, launched))
+    runtime = _runtime(log, service)
 
-    handle = await _runtime(log, service).start(None, "你好")
+    handle = await runtime.start(None, "你好")
 
-    assert log.calls == ["prepare", "start_turn", "claim", "commit", "launch"]
-    assert handle.turn_id == service.turn.id and handle.start_offset == 5
-    assert launched[0]["owner"] == service.claimed[1]
-    assert launched[0]["session_id"] == 42
+    assert log.calls == ["admit", "commit", "hint"]
+    assert runtime.hints.wakes == [WakeHint("turn", service.turn.id)]
+    assert (handle.turn_id, handle.session_id, handle.start_offset) == (service.turn.id, 42, 0)
+    assert (handle.start_cursor, handle.input_id) == ("0-0", None)
+    assert launched == [] and service.claimed is None
+
+
+async def test_start_injects_into_active_turn_without_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """注入活跃回合:不建回合、不交提示;句柄带 input_id,跟随方按订阅语义跟随该回合(P1)。"""
+    log = _Log()
+    service = _SessionService(log)
+    runtime = _runtime(log, service)
+
+    handle = await runtime.start(42, "补一句")
+
+    assert log.calls == ["admit", "commit"]
+    assert (handle.turn_id, handle.start_offset, handle.input_id) == (service.turn.id, 7, 3)
 
 
 async def test_start_resume_claims_existing_turn_after_saving_response(

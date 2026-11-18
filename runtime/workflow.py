@@ -35,21 +35,19 @@ from core.events import (
 )
 from harness.app.agent_service import ExecutionHandle
 from harness.app.ports import ModelClient, ModelResolver, ModelSettings, ResolvedModel
-from harness.app.session_port import SessionStore, StoredSession, StoredTurn
+from harness.app.session_port import SessionStore
 from harness.app.subagent_catalog import build_agent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
+from harness.app.uow_port import SchedulerHints
 from harness.domain.context import Context
 from harness.domain.messages import AssistantMessage, UserMessage
 from harness.domain.tool import ScopedGrant, ToolScope, select_scoped
-from runtime.execution import (
-    launch_turn_execution,
-    lease_seconds,
-    new_lease_owner,
-)
+from runtime.execution import admit_and_hint, launch_turn_execution
 from runtime.orchestrator import OrchestrationContext, Orchestrator
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.subagent import SessionFactory, SubAgentRunnerFactory
+from session.service import TurnClaim
 from workflow.models import WorkflowMode
 from workflow.service import WorkflowRunMember, WorkflowService
 
@@ -662,6 +660,7 @@ class WorkflowRuntime:
         models: ModelResolver,
         runners: SubAgentRunnerFactory,
         tool_resolver: TurnToolResolver,
+        hints: SchedulerHints,
         session_factory: SessionFactory,
         rebuild: Callable[[AsyncSession], WorkflowRuntime],
     ):
@@ -669,6 +668,7 @@ class WorkflowRuntime:
 
         llm 仅供需要汇总/路由的编排器使用,顺序模式不创建客户端;未注入时按会话经 models 解析。
         runners 为成员构造子代理运行器,tool_resolver 在执行体开头解析一次作用域工具,全部成员共用;
+        hints 是本进程调度器的提示口,准入与回合终态提交之后把新建回合的唤醒提示交给它;
         session_factory 为后台执行与并发成员打开独立数据库会话。
         rebuild 在独立会话里重建运行时:组装根只把构造时显式注入的客户端与会话存储带进去。
         """
@@ -682,6 +682,7 @@ class WorkflowRuntime:
         self.models = models
         self._runners = runners
         self.tool_resolver = tool_resolver
+        self.hints = hints
         self._session_factory = session_factory
         self._rebuild = rebuild
         # 执行之外没有订阅方,事件直接丢弃;执行内由 bind_execution 替换。
@@ -701,56 +702,56 @@ class WorkflowRuntime:
         workflow_id: int,
         model_options: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
-        """请求阶段准入:取/建会话 → 落用户消息 → 建 Turn → 认领租约,提交后启动后台编排。"""
+        """请求阶段准入:取/建会话 → 用户发言入队(运行中的回合结束后由后继回合认领,或建 queued 回合)
+        → 校验模型配置 → 提交,把唤醒提示交给调度器,由它认领并启动后台编排。"""
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        prepare_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
+        admit_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
         if model_options:
-            prepare_kwargs["model_options"] = model_options
-        session: StoredSession = await self.sessions.prepare_for_message(
+            admit_kwargs["model_options"] = model_options
+        admission = await self.sessions.admit_message(
             session_id,
             user_content,
             self.user_id,
             self.workspace_id,
-            **prepare_kwargs,
+            **admit_kwargs,
         )
         if self.llm is None:
             # 准入只验证配置，不将工作区客户端当作测试注入冻结给后台任务。
-            await self.models.for_session(session, "workflow")
-        turn, _ = await self.sessions.start_turn(
-            session,
-            self.user_id,
-            self.workspace_id,
-            user_content,
-        )
-        owner = new_lease_owner()
-        start_offset = await self.sessions.claim_turn_lease(
-            turn.id, owner, lease_seconds()
-        )
-        # 显式提交:请求作用域的 db 只用于准入,轮次与租约须在后台任务读取前可见。
-        await self.db.commit()
-        target_session_id, turn_id = session.id, turn.id
+            await self.models.for_session(admission.session, "workflow")
+        return await admit_and_hint(self.db, self.hints, admission)
+
+    async def launch_turn(self, claim: TurnClaim) -> ExecutionHandle:
+        """调度器认领了 Workflow 回合(租约已提交):在独立数据库会话里重建运行时、启动后台编排。
+
+        只认领待执行的新回合:Workflow 的编排不逐步落库,租约过期的回合由认领脚本按中断收尾(第 9 步前不续跑)。
+        """
+        if claim.workflow_id is None:
+            raise AgentException.message("回合不属于 Workflow 会话", {"turn_id": str(claim.turn_id)})
         session_factory, rebuild = self._session_factory, self._rebuild
+        workflow_id = claim.workflow_id
 
         async def body(bus: RunStreamBus) -> None:
             # 后台任务用独立数据库会话,生命周期与任务一致;运行时经组装根在该会话上重建。
             async with session_factory() as db:
                 runtime = rebuild(db)
-                runtime.bind_execution(bus, owner)
-                await runtime._produce(target_session_id, turn_id, user_content, workflow_id)
+                runtime.bind_execution(bus, claim.owner)
+                content = await runtime.sessions.started_text(claim.turn_id)
+                await runtime._produce(claim.session_id, claim.turn_id, content, workflow_id)
 
         return await launch_turn_execution(
-            turn_id=turn_id,
-            session_id=target_session_id,
-            owner=owner,
-            start_offset=start_offset,
+            turn_id=claim.turn_id,
+            session_id=claim.session_id,
+            owner=claim.owner,
+            start_offset=claim.start_offset,
             body=body,
+            hints=self.hints,
         )
 
-    async def _fence_lease(self, session_id: int, turn_id: UUID) -> None:
-        """提交终态前确认租约仍属于本次执行;未绑定执行(单元测试)时不做隔离。"""
-        if self.lease_owner is not None:
-            await self.sessions.lock_owned_turn(session_id, turn_id, self.lease_owner)
+    def _require_owner(self) -> str:
+        if self.lease_owner is None:
+            raise AgentException.message("运行时没有绑定执行，不能运行Workflow回合")
+        return self.lease_owner
 
     async def _produce(
         self,
@@ -794,7 +795,7 @@ class WorkflowRuntime:
                 provider=result.provider,
                 model=result.model,
             )
-            await self._complete_turn(session, turn, assistant_message.id)
+            await self._complete_turn(session.id, turn.id, assistant_message.id)
         except LeaseLostError:
             await self.db.rollback()
             logger.info(
@@ -810,11 +811,8 @@ class WorkflowRuntime:
                     "workflow_id": workflow_id,
                 },
             )
-            if self.lease_owner is not None:
-                # 绑定执行只回滚:汇总/最终文本等编排层半截输出由执行包装层收尾时补写。
-                await self.db.rollback()
-            else:
-                await self._mark_abnormal_end(session_id, turn_id, "interrupted")
+            # 只回滚:汇总/最终文本等编排层半截输出由执行包装层收尾时补写。
+            await self.db.rollback()
             raise
         except Exception as exc:
             # 异常详情只进服务端日志;推给客户端的只有业务消息,内部错误一律用统一文案。
@@ -826,7 +824,7 @@ class WorkflowRuntime:
                     "workflow_id": workflow_id,
                 },
             )
-            await self._mark_abnormal_end(session_id, turn_id, "failed")
+            await self._mark_failed(session_id, turn_id)
             if isinstance(exc, AgentException):
                 message = exc.message
             else:
@@ -907,48 +905,30 @@ class WorkflowRuntime:
 
     async def _complete_turn(
         self,
-        session: StoredSession,
-        turn: StoredTurn,
+        session_id: int,
+        turn_id: UUID,
         completed_message_id: int,
     ) -> None:
-        """原子完成 Turn 并恢复 Session。"""
-        await self._fence_lease(session.id, turn.id)
-        await self.sessions.mark_turn_status(
-            turn,
-            "completed",
-            completed_message_id=completed_message_id,
+        """确认租约后原子完成 Turn、恢复 Session;排队的发言由同一事务建的后继回合认领,提交后交出提示。"""
+        wake = await self.sessions.complete_workflow_turn(
+            session_id, turn_id, self._require_owner(), completed_message_id
         )
-        await self.sessions.set_status(session, "idle")
         # 流式运行需要在生产者生命周期内明确提交最终状态,不能依赖请求收尾。
         await self.db.commit()
+        for item in wake:
+            self.hints.hint(item)
         logger.debug(
             "Workflow回合完成状态已提交",
-            extra={"session_id": str(session.id), "turn_id": str(turn.id)},
+            extra={"session_id": str(session_id), "turn_id": str(turn_id)},
         )
 
-    async def _mark_abnormal_end(
-        self,
-        session_id: int | None,
-        turn_id: UUID | None,
-        turn_status: str,
-    ) -> None:
-        """回滚当前失败事务,再尽力持久化 Turn 和 Session 的异常终态;租约已失效时不覆盖。"""
+    async def _mark_failed(self, session_id: int, turn_id: UUID) -> None:
+        """回滚当前失败事务,再尽力持久化 Turn 和 Session 的失败终态;租约已失效时不覆盖。"""
         await self.db.rollback()
-        if session_id is None or turn_id is None:
-            return
         try:
-            if self.lease_owner is not None:
-                session, turn = await self.sessions.lock_owned_turn(
-                    session_id, turn_id, self.lease_owner
-                )
-            else:
-                session = await self.sessions.get(session_id)
-                turn = await self.sessions.get_turn(turn_id)
-            if session is None or turn is None or turn.status == "completed":
-                await self.db.rollback()
-                return
-            await self.sessions.mark_turn_status(turn, turn_status)
-            await self.sessions.set_status(session, "failed")
+            wake = await self.sessions.fail_workflow_turn(
+                session_id, turn_id, self._require_owner()
+            )
             await self.db.commit()
         except LeaseLostError:
             await self.db.rollback()
@@ -956,9 +936,13 @@ class WorkflowRuntime:
                 "执行租约已失效，Workflow异常终态由清除租约的一方负责",
                 extra={"session_id": session_id, "turn_id": str(turn_id)},
             )
+            return
         except Exception:
             await self.db.rollback()
             logger.exception(
                 "持久化Workflow轮次异常终态失败",
                 extra={"session_id": session_id, "turn_id": str(turn_id)},
             )
+            return
+        for item in wake:
+            self.hints.hint(item)

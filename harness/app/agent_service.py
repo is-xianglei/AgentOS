@@ -13,12 +13,17 @@ from uuid import UUID
 
 @dataclass(frozen=True)
 class ExecutionHandle:
-    """返回给流式接口:从 start_cursor 之后、sequence 大于 start_offset 处开始跟随。"""
+    """返回给流式接口:从 start_cursor 之后、sequence 大于 start_offset 处开始跟随。
+
+    input_id 非空表示这条发言注入了会话已有的活跃回合(排队中,在它的下一个轮次边界或后继回合入史),
+    跟随方先告知排队、再订阅该回合;为空表示发言是新回合的起始消息。
+    """
 
     turn_id: UUID
     session_id: int
     start_offset: int
     start_cursor: str
+    input_id: int | None = None
 
 
 class CancelledSuspension(Protocol):
@@ -51,7 +56,7 @@ class CancelledTurn(Protocol):
 
 
 class AgentRunner(Protocol):
-    """主 Agent 运行时：准入并启动后台执行、保存人工响应后恢复执行、取消运行暂停点。
+    """主 Agent 运行时：准入（发言入队，由调度器认领执行）、保存人工响应后恢复执行、取消运行暂停点。
 
     team_definition_id 只在新建 Team 会话或已有会话请求里带了 Team 时传入，否则不传。
     """
@@ -82,7 +87,7 @@ class AgentRunner(Protocol):
 
 
 class WorkflowRunner(Protocol):
-    """Workflow 运行时：准入并启动一次完整编排。"""
+    """Workflow 运行时：准入一次编排（发言入队，由调度器认领执行）。"""
 
     async def start(
         self,

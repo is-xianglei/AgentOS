@@ -9,6 +9,9 @@
 字面量由阶段 6b 重构前的代码实际产出生成；此后只允许改动 import 与本文件「驱动」一节，
 字面量、情况、观测与断言一个都不许改；替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换
 （Workflow 前置校验与会话鉴权改同步、经 run_sync 过渡调用，替身随之改同步，记账口径不变）。
+§18 第 7 步按 CLAUDE.md 第 12 条重新生成：P1 定为注入，运行中再发言不再是 409，而是发言入队、注入会话的活跃回合，
+执行句柄带 input_id，流式响应先发 input_queued 再按订阅语义跟随该回合；情况 send/agent_runtime_conflict（运行时
+准入 409）换成 send/running_session_injected，轮次取消的终态替身补上 wake（终态交回后继回合的唤醒提示）。
 """
 
 import hashlib
@@ -66,7 +69,8 @@ class Case:
 
     session 是鉴权读到的会话 (agent_id, workflow_id)，None 表示会话不存在（请求不带 session_id
     时不会读取）；write_denied 表示当前用户对会话没有写权限；workflow_error 是 Workflow 前置校验
-    抛出的 (文案, 状态码)；runtime_error 是运行时入口或轮次取消抛出的 (文案, 状态码)。
+    抛出的 (文案, 状态码)；runtime_error 是运行时入口或轮次取消抛出的 (文案, 状态码)；
+    injected_input 非空表示会话有活跃回合，发言注入它（运行时交回的句柄带这个 input_id）。
     """
 
     path: str
@@ -75,6 +79,7 @@ class Case:
     write_denied: bool = False
     workflow_error: tuple[str, int] | None = None
     runtime_error: tuple[str, int | None] | None = None
+    injected_input: int | None = None
 
 
 _PLAIN = (None, None)
@@ -171,11 +176,11 @@ CASES: dict[str, Case] = {
     "send/write_denied": Case(
         _SEND, {"session_id": _SESSION_ID, "content": "继续"}, session=_PLAIN, write_denied=True
     ),
-    "send/agent_runtime_conflict": Case(
+    "send/running_session_injected": Case(
         _SEND,
-        {"session_id": _SESSION_ID, "content": "继续"},
+        {"session_id": _SESSION_ID, "content": "补充一句"},
         session=_PLAIN,
-        runtime_error=("该轮次已有执行中的任务", 409),
+        injected_input=41,
     ),
     "send/workflow_runtime_error": Case(
         _SEND,
@@ -366,9 +371,13 @@ def _call(world: _World, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[
     }
 
 
-def _handle(session_id: int) -> SimpleNamespace:
+def _handle(session_id: int, input_id: int | None = None) -> SimpleNamespace:
     return SimpleNamespace(
-        turn_id=_TURN_ID, session_id=session_id, start_offset=5, start_cursor="0-0"
+        turn_id=_TURN_ID,
+        session_id=session_id,
+        start_offset=5,
+        start_cursor="0-0",
+        input_id=input_id,
     )
 
 
@@ -382,7 +391,7 @@ def _runtime_class(world: _World, name: str) -> type:
         async def start(self, *args: Any, **kwargs: Any) -> Any:
             world.journal.append({"op": f"{name}.start", **_call(world, args, kwargs)})
             _raise_case_error(world.case.runtime_error)
-            return _handle(args[0] or _NEW_SESSION_ID)
+            return _handle(args[0] or _NEW_SESSION_ID, world.case.injected_input)
 
         async def start_resume(self, *args: Any, **kwargs: Any) -> Any:
             world.journal.append({"op": f"{name}.start_resume", **_call(world, args, kwargs)})
@@ -414,7 +423,12 @@ def _cancel_turn_fake(world: _World) -> Any:
         world.journal.append({"op": "cancel_turn", **_call(world, args, kwargs)})
         _raise_case_error(world.case.runtime_error)
         return SimpleNamespace(
-            turn_id=args[2], session_id=args[1], status="interrupted", session_status="idle", offset=9
+            turn_id=args[2],
+            session_id=args[1],
+            status="interrupted",
+            session_status="idle",
+            offset=9,
+            wake=(),
         )
 
     return cancel_turn
@@ -422,14 +436,26 @@ def _cancel_turn_fake(world: _World) -> Any:
 
 def _follow_fake(world: _World) -> Any:
     async def follow_execution(handle: Any) -> AsyncIterator[dict[str, Any]]:
-        world.record(
-            "follow_execution",
-            turn_id=handle.turn_id,
-            session_id=handle.session_id,
-            start_offset=handle.start_offset,
-            start_cursor=handle.start_cursor,
-        )
-        yield {"type": "run_started", "turn_id": str(handle.turn_id), "sequence": 6}
+        fields: dict[str, Any] = {
+            "turn_id": handle.turn_id,
+            "session_id": handle.session_id,
+            "start_offset": handle.start_offset,
+            "start_cursor": handle.start_cursor,
+        }
+        if handle.input_id is not None:
+            fields["input_id"] = handle.input_id
+        world.record("follow_execution", **fields)
+        if handle.input_id is not None:
+            # 注入已有回合：先告知排队，再按订阅语义跟随（快照、之后的事件、run_end）。
+            yield {
+                "type": "input_queued",
+                "session_id": handle.session_id,
+                "turn_id": str(handle.turn_id),
+                "input_id": handle.input_id,
+            }
+            yield {"type": "run_snapshot", "turn_id": str(handle.turn_id), "sequence": 5}
+        else:
+            yield {"type": "run_started", "turn_id": str(handle.turn_id), "sequence": 6}
         yield {"type": "run_end", "turn_id": str(handle.turn_id), "status": "completed"}
 
     return follow_execution

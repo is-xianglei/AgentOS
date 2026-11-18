@@ -23,7 +23,7 @@ from runtime import execution, turn_follow
 from session import api as session_api
 from session.schemas import SessionSendMessageRequest
 from session.service import SessionService
-from tests.fixtures.harness_factory import install_runtime_classes
+from tests.fixtures.harness_factory import RecordingHints, install_runtime_classes
 
 pytestmark = pytest.mark.anyio
 
@@ -249,7 +249,12 @@ def _scripted_runtime(env: _Env) -> type:
                 env.leases.sessions[sid] = "idle"
 
             return await execution.launch_turn_execution(
-                turn_id=turn_id, session_id=sid, owner=owner, start_offset=offset, body=body
+                turn_id=turn_id,
+                session_id=sid,
+                owner=owner,
+                start_offset=offset,
+                body=body,
+                hints=RecordingHints(),
             )
 
     return _Runtime
@@ -352,6 +357,46 @@ async def test_subscribe_mid_run_gets_snapshot_then_follows(env: _Env) -> None:
     assert final.status == "completed"
     assert final.actors[0].blocks[0].text == "第一段第二段"
     await _frames(response.body_iterator)
+
+
+async def test_injected_message_follows_active_turn_after_input_queued(env: _Env) -> None:
+    """P1:发言注入已有的活跃回合时,流式响应先发 input_queued,再按订阅语义(快照 → 后续事件 → run_end)
+    跟随该回合;不再返回 409。"""
+    response = await _send()
+    first = _parse(await anext(response.body_iterator))
+    turn_id = UUID(first["turn_id"])
+    await env.reached_gate.wait()
+    handle = execution.ExecutionHandle(turn_id, 42, 0, "0-0", input_id=5)
+
+    injected = turn_follow.follow_execution(handle)
+    queued = await anext(injected)
+    snapshot = await anext(injected)
+    env.gate.set()
+    rest = [frame async for frame in injected]
+
+    assert queued == {
+        "type": "input_queued",
+        "session_id": 42,
+        "turn_id": str(turn_id),
+        "input_id": 5,
+    }
+    assert snapshot["type"] == "run_snapshot"
+    assert snapshot["state"]["actors"][0]["blocks"][0]["text"] == "第一段"
+    assert rest[-1]["type"] == "run_end" and rest[-1]["status"] == "completed"
+    await _frames(response.body_iterator)
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+async def test_turn_waiting_for_scheduler_is_followed_until_claimed(env: _Env, status: str) -> None:
+    """待认领(queued)与中断后待续跑(running 而没有租约)的回合还会有事件:跟随方继续等,不合成 run_end。"""
+    turn_id = uuid4()
+    env.leases.turns[turn_id] = _Turn(session_id=42, status=status)
+    handle = execution.ExecutionHandle(turn_id, 42, 0, "0-0")
+    follower = asyncio.ensure_future(anext(turn_follow.follow_execution(handle)))
+
+    await asyncio.sleep(0.5)
+    assert not follower.done()
+    follower.cancel()
 
 
 async def test_subscribe_after_completion_returns_snapshot_and_run_end(env: _Env) -> None:

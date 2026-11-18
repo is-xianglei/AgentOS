@@ -1,5 +1,3 @@
-import asyncio
-import contextlib
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -24,7 +22,6 @@ from hooks.builtin import register_builtin_hooks
 from market.actions import sync_official_presets
 from memory.jobs.actions import start_memory_worker, stop_memory_worker
 from runtime.execution import shutdown_executions, stop_accepting_executions
-from runtime.recovery import reap_orphan_turns, run_reaper_loop
 from tools.service import ToolCatalogService
 
 
@@ -53,25 +50,17 @@ async def lifespan(app: FastAPI):
             raise
     # run 事件流自检:Redis 缺配置或不可达时启动即失败,不静默降级到本地后端。
     await check_run_event_store()
-    # 启动时回收一次 lead 回合:含已过期租约,以及遗留的 running 且无租约的轮次。
-    # 队友激活不回收:调度器认领时把租约过期(含 running 却无租约)的激活按阶段续跑。
-    await reap_orphan_turns(include_unleased_running=True)
-    team_runtime = default_harness().team_runtime()
-    # 周期回收轮次之后补 lead 唤醒:有未读消息的空闲 lead 起自动回合(第 7 步随回合调度删除)。
-    reaper = asyncio.create_task(run_reaper_loop(team_runtime.sweep_leads))
-    # 每个进程一个调度器:等唤醒提示或轮询,认领并启动队友激活,转发给 lead 的提示。
+    # 每个进程一个调度器:等唤醒提示或轮询,认领并启动 queued 与租约过期的回合、激活
+    # (过期的按最后提交的阶段续跑,遗留的无租约回合与恢复中途失联的交互就地收尾)。
     scheduler = run_scheduler()
-    scheduler.start(team_runtime, team_runtime)
+    scheduler.start(default_harness().team_runtime())
     # 每个进程各跑一个 Memory Worker:Job 靠 SKIP LOCKED 认领,保留清理靠 Redis 周期锁只跑一份。
     start_memory_worker()
     try:
         yield
     finally:
-        reaper.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await reaper
-        # 先停认领,再停止接收新执行(收尾中的执行体可能还会唤醒 lead),再取消本进程执行:
-        # 没走到终态的 lead 回合与队友激活都只交还租约,由其他进程或重启后续跑,之后才关闭连接池。
+        # 先停认领,再停止接收新执行,再取消本进程执行:没走到终态的 lead 回合与队友激活都只交还租约,
+        # 其他进程的调度器 1 个轮询周期内接手(或重启后续跑),之后才关闭连接池。
         await scheduler.stop()
         stop_accepting_executions()
         await shutdown_executions()

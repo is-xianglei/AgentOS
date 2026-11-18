@@ -139,10 +139,8 @@ class Settings(BaseSettings):
     run_stream_ttl_seconds: int = Field(default=9000, ge=1)
     # 单条 Stream 近似裁剪上限(XADD MAXLEN ~);被裁剪的历史靠 projection 快照兜底。
     run_stream_maxlen: int = Field(default=5000, ge=128)
-    # 执行租约时长;心跳间隔为其 1/3,过期未续约的执行由回收任务收尾。
+    # 执行租约时长;心跳间隔为其 1/3,过期未续约的执行由调度器认领续跑。
     run_lease_seconds: int = Field(default=90, ge=15)
-    # 孤儿回收扫描间隔(启动时另执行一次)。
-    run_reaper_interval_seconds: float = Field(default=15, gt=0)
     # 调度器轮询间隔:唤醒提示丢了最多晚这么久被认领(docs/short-transaction-design.md §9)。
     run_scheduler_poll_seconds: float = Field(default=1, gt=0)
     # 本进程同时执行的运行上限,调度器只认领跑得动的运行。
@@ -151,7 +149,7 @@ class Settings(BaseSettings):
     run_max_attempts: int = Field(default=3, ge=1)
 
     # --- Team 邮箱 -----------------------------------------------------------
-    # 没有用户发言时,队友消息最多连续触发几个 lead 自动回合;到上限后消息留在收件箱,等用户下次发言。
+    # 自上次用户发言以来,队友消息最多触发几个 lead 自动回合;到上限后消息停放,由用户下次发言的回合一并认领。
     team_max_auto_turns: int = Field(default=5, ge=0)
 
     # --- 调试 / 多实例 ---------------------------------------------------------

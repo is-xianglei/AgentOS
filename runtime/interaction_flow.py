@@ -21,7 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.errors import AgentException
 from core.event_bus import RunBus
 from core.events import ORCHESTRATOR_ACTOR, StreamEvent, ToolInfo
+from core.wake import WakeHint
 from harness.app.session_port import MessageWriter, StoredSession, StoredTurn, TurnStateStore
+from harness.app.uow_port import SchedulerHints
 from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.prompts.plan_mode import ENTER_PLAN_MODE_RESULT
@@ -84,10 +86,12 @@ class InteractionFlow:
         plan_records: PlanRecords,
         tool_calls: ToolCallRecords,
         bus: RunBus,
+        hints: SchedulerHints,
         user_id: int | None,
         workspace_id: int | None,
     ) -> None:
         self._db = db
+        self._hints = hints
         self._configuration = configuration
         self._sessions = sessions
         self._messages = messages
@@ -200,7 +204,8 @@ class InteractionFlow:
         """取消当前暂停点，原子收尾关联的 Turn 与工具调用，提交后补写 run_end。
 
         补写的 run_end(interrupted, cancelled=true)让快照离开 awaiting_interaction、
-        不再显示待处理交互;取消之后才订阅的客户端同样拿到该终态。
+        不再显示待处理交互;取消之后才订阅的客户端同样拿到该终态。等待期间排队的发言由同一事务建的
+        后继回合认领,提交后把它的唤醒提示交给调度器。
         """
         session = await self._sessions.ensure_interaction_resumable(session_id)
         suspension = await self._interaction_records.get_suspension_required(
@@ -218,11 +223,12 @@ class InteractionFlow:
             self._user_id,
             session_id=session_id,
         )
-        await self._finish_cancelled(session, turn, requests, "用户取消了运行暂停点。")
+        wake = await self._finish_cancelled(session, turn, requests, "用户取消了运行暂停点。")
         termination = await self._sessions.release_turn_for_detached_end(session, turn)
         # 显式提交:数据库是事实来源,补写 run_end 必须在终态提交之后;
         # 与轮次取消接口一致,写事件流失败只记日志,不影响已提交的取消。
         await self._db.commit()
+        self.hint(wake)
         await write_detached_run_end(termination.turn_id, termination, cancelled=True)
         logger.info(
             "人工交互已取消",
@@ -288,14 +294,19 @@ class InteractionFlow:
         session_id: int,
         session: StoredSession,
         point: ResumePoint,
-    ) -> None:
-        """用户取消提问：取消暂停点并把本轮中断，不再续跑。"""
+    ) -> tuple[WakeHint, ...]:
+        """用户取消提问：取消暂停点并把本轮中断，不再续跑；返回后继回合的唤醒提示，调用方提交后交出。"""
         _, requests = await self._interaction_records.cancel_suspension(
             point.suspension.id,
             self._user_id,
             session_id=session_id,
         )
-        await self._finish_cancelled(session, point.turn, requests, "用户取消了问题交互。")
+        return await self._finish_cancelled(session, point.turn, requests, "用户取消了问题交互。")
+
+    def hint(self, wake: tuple[WakeHint, ...]) -> None:
+        """提交之后把后继回合的唤醒提示交给本进程调度器。"""
+        for item in wake:
+            self._hints.hint(item)
 
     @staticmethod
     def restored_budget(suspension: RuntimeSuspensionRecord) -> ToolCallBudget:
@@ -559,8 +570,8 @@ class InteractionFlow:
         turn: StoredTurn,
         requests: list[InteractionRequestRecord],
         message: str,
-    ) -> None:
-        """将取消投影到工具调用、Turn 与 Session，避免留下半挂起状态。"""
+    ) -> tuple[WakeHint, ...]:
+        """将取消投影到工具调用、Turn 与 Session，避免留下半挂起状态；排队的发言由后继回合认领。"""
         for request in requests:
             if request.tool_call_id is not None:
                 record = await self._tool_calls.get_interaction_call_required(
@@ -586,8 +597,7 @@ class InteractionFlow:
                         "人工交互关联的工具调用状态无效",
                         {"tool_call_id": record.id, "status": record.status},
                     )
-        await self._sessions.mark_turn_status(turn, "interrupted")
-        await self._sessions.set_status(session, "idle")
+        return await self._sessions.cancel_interaction_turn(turn.id)
 
     async def _respond(
         self,

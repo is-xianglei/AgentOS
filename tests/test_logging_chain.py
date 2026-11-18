@@ -56,15 +56,10 @@ class _FakeClaimUow:
         if isinstance(self._claims, Exception):
             raise self._claims
         if script.__name__ == "claim_turns":
-            # 本组用例只看激活：没有租约过期的回合。
+            # 本组用例只看激活：没有待认领的回合。
             return TurnClaims(claims=())
         claims, self._claims = self._claims, []
         return ActivationClaims(claims=tuple(claims))
-
-
-class _NoLeads:
-    async def wake_lead(self, session_id: int) -> None:
-        raise AssertionError("本组用例没有给 lead 的提示")
 
 
 def _scheduler(claims: list[ActivationClaim] | Exception) -> RunScheduler:
@@ -104,7 +99,7 @@ def _team_runtime() -> TeamRuntime:
         runners=_unused,
         teammates=_unused,
         lead=_unused,
-        max_auto_turns=5,
+        workflow=_unused,
     )
 
 
@@ -119,7 +114,7 @@ async def test_activation_launch_failure_logs_exception_and_continues(
 
     with caplog.at_level(logging.ERROR, logger="runtime.team"):
         # 正常返回本身就是断言:异常必须被隔离在启动方法内部,不得中断这一轮认领。
-        assert await _scheduler(claims).run_once(runtime, _NoLeads()) == 2
+        assert await _scheduler(claims).run_once(runtime) == 2
 
     assert launched == ["先崩者", "幸存者"]
     failures = [r for r in caplog.records if "启动队友激活失败" in r.message]
@@ -140,7 +135,7 @@ async def test_claim_failure_logs_exception_without_stopping_scheduler(
     scheduler = _scheduler(RuntimeError("认领故障注入"))
 
     with caplog.at_level(logging.ERROR, logger="runtime.scheduler"):
-        scheduler.start(_team_runtime(), _NoLeads())
+        scheduler.start(_team_runtime())
         for _ in range(100):
             if any("调度器本轮认领失败" in r.message for r in caplog.records):
                 break

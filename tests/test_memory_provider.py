@@ -31,8 +31,10 @@ from runtime import agent as agent_module
 from runtime import lead as lead_module
 from runtime.agent import AgentRuntime
 from session.service import (
+    RoundInputs,
     SessionService,
     SessionView,
+    TurnClaim,
     TurnContext,
     TurnMessage,
     TurnStart,
@@ -116,7 +118,7 @@ class _TurnUow:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, prefixes: list[Any]) -> None:
         self.scripts: list[str] = []
         self.sync = _SyncDb()
-        monkeypatch.setattr(SessionService, "complete_turn", Mock())
+        monkeypatch.setattr(SessionService, "complete_turn", Mock(return_value=()))
         self._prefixes = prefixes
 
     async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
@@ -125,7 +127,9 @@ class _TurnUow:
             return script(self.sync, *args).value
         if script.__name__ == "append_turn_message":
             return 9
-        return ()
+        if script.__name__ == "begin_turn_round":
+            return RoundInputs(user_inputs=0, team_mails=0)
+        return None
 
     async def read(self, script: Any, /, *args: Any) -> Any:
         name = script.__name__
@@ -185,7 +189,8 @@ async def _run_turn(
         turn_id=_TURN_ID,
     )
     monkeypatch.setattr(lead_module, "apply_stop_hooks", AsyncMock(return_value=None))
-    await execution.run_turn(_start(origin), "你好", user_prompt=False)
+    monkeypatch.setattr(lead_module, "apply_user_prompt_hooks", AsyncMock(return_value=None))
+    await execution.run_turn(_start(origin))
     return uow, prefixes
 
 
@@ -277,11 +282,6 @@ async def test_injected_provider_survives_background_rebuild(
         llm=llm,
         memory=fake,
     )
-    runtime.sessions = SimpleNamespace(
-        prepare_for_message=AsyncMock(return_value=SimpleNamespace(id=1)),
-        start_turn=AsyncMock(return_value=(SimpleNamespace(id=_TURN_ID), None)),
-        claim_turn_lease=AsyncMock(return_value=0),
-    )
     rebuilt: list[AgentRuntime] = []
 
     async def _produce(self: AgentRuntime, *args: Any) -> None:
@@ -293,7 +293,8 @@ async def test_injected_provider_survives_background_rebuild(
     monkeypatch.setattr(agent_module, "launch_turn_execution", _launch)
     monkeypatch.setattr(AgentRuntime, "_produce", _produce)
 
-    await runtime.start(None, "你好")
+    # 调度器认领了准入建的 queued 回合，在独立数据库会话里重建运行时启动执行。
+    await runtime.launch_turn(TurnClaim(_TURN_ID, 1, 3, 2, "owner-x", 1, 0, fresh=True))
 
     assert rebuilt[0].memory_for(object()) is fake
     assert rebuilt[0].llm is llm

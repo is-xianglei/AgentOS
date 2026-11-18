@@ -102,7 +102,7 @@ def fail_activation(
     error: str,
 ) -> Outcome[None]:
     wake = TeamService(db).fail_activation(member_id, activation_id, error)
-    return Outcome(None, wake=(wake,))
+    return Outcome(None, wake=wake)
 
 
 def abandon_activation(
@@ -115,4 +115,4 @@ def abandon_activation(
     wake = TeamService(db).abandon_activation(
         member_id, activation_id, uncertain_tool_use_id, tool_name
     )
-    return Outcome(None, wake=(wake,))
+    return Outcome(None, wake=wake)

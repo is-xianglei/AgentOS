@@ -15,6 +15,9 @@ docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（数据
 系统指令与消息）不变。§18 第 6 步按同一条重新生成主 Agent、子代理与队友情况：召回改为读脚本 → 事务外选择 →
 带围栏的冻结写，继承经读脚本，回合完成与记忆入队在同一个终态脚本里；任务快照改由读脚本交回、执行体发出，
 事件里多出原本就会发出的基线 task_snapshot。请求、状态与日志不变。
+§18 第 7 步按同一条重新生成：轮次边界改为合并认领用户发言与 lead 收件（会话域的输入队列），终态脚本在同一事务里
+锁轮次行写终态，再检查未消费输入建后继回合；队友转空闲时给 lead 的提示从 LeadWake 换成入队握手建出的 lead 回合的
+WakeHint。记忆的观测（召回与继承的查询参数、系统指令与消息、入队参数）不变。
 """
 
 import hashlib
@@ -55,7 +58,7 @@ from memory.repository import MemoryCatalogEntry, MemoryCatalogSnapshot, MemoryR
 from model_service.service import ModelService
 from plan.service import PlanService
 from runtime.interaction_flow import InteractionFlow, ResumeBatch
-from core.wake import LeadWake
+from core.wake import WakeHint
 from runtime.subagent import TeammateLaunch
 from runtime.teammate import ActivationRef
 from session.repository import SessionRepository
@@ -91,6 +94,8 @@ _WORKSPACE_ID = 2
 _TURN_ID = UUID("00000000-0000-4000-8000-00000000e001")
 _JOB_ID = UUID("00000000-0000-4000-8000-00000000e002")
 _ACTIVATION_ID = UUID("00000000-0000-4000-8000-00000000e005")
+# 队友转空闲后，入队握手给空闲的 lead 建出的回合。
+_NEXT_LEAD_TURN_ID = UUID("00000000-0000-4000-8000-00000000e006")
 _ACTIVATION_OWNER = "owner-activation-golden"
 _STARTED_MESSAGE_ID = 41
 _SPACE_ID = 5
@@ -106,6 +111,7 @@ _FIXED_SETTINGS: dict[str, Any] = {
     "anthropic_memory_extractor_model": None,
     "anthropic_subagent_fast_model": "claude-fast",
     "max_tool_iterations": 3,
+    "team_max_auto_turns": 5,
     "memory_rollout_salt": "golden-salt",
     "memory_selector_timeout_seconds": 5.0,
     "memory_selector_query_max_chars": 12_000,
@@ -823,17 +829,6 @@ class _Fakes:
         self.world.record("session.lock_owned_turn", turn_id=turn_id, owner=owner)
         return self.world.session, self.world.turn
 
-    def mark_turn_status(
-        self, turn: SimpleNamespace, status: str, completed_message_id: int | None = None
-    ) -> SimpleNamespace:
-        self.world.record(
-            "session.mark_turn_status", status=status, completed_message_id=completed_message_id
-        )
-        turn.status = status
-        if status == "completed":
-            turn.completed_message_id = completed_message_id
-        return turn
-
     def update_session_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
         self.world.record("session.update_status", status=status)
         session.status = status
@@ -888,8 +883,20 @@ class _Fakes:
         """任务快照：交回一帧空的快照事件（执行体提交后发出）。"""
         return RuntimeEvent.task_snapshot(session_id, [], reason)
 
-    def claim_lead_inbox(self, session_id: int) -> list[str]:
+    def lock_pending_inputs(self, session_id: int, limit: int) -> list[Any]:
         return []
+
+    def lock_lead_mail(self, session_id: int, limit: int) -> list[Any]:
+        return []
+
+    def get_turn(self, turn_id: UUID) -> SimpleNamespace | None:
+        return self.world.turn if turn_id == self.world.turn.id else None
+
+    def has_pending_input(self, session_id: int) -> bool:
+        return False
+
+    def team_turns_since_user(self, session_id: int) -> int:
+        return 0
 
     def add_message(
         self,
@@ -1029,11 +1036,13 @@ class _Fakes:
         self, member_id: int, activation_id: UUID, *, report: str, last_cycle: bool
     ) -> CycleEnd:
         self.world.record("team.end_cycle", report=report, last_cycle=last_cycle)
-        return CycleEnd(CycleOutcome.IDLE, (LeadWake(_SESSION_ID),))
+        return CycleEnd(CycleOutcome.IDLE, (WakeHint("turn", _NEXT_LEAD_TURN_ID),))
 
-    def fail_activation(self, member_id: int, activation_id: UUID, error: str) -> LeadWake:
+    def fail_activation(
+        self, member_id: int, activation_id: UUID, error: str
+    ) -> tuple[WakeHint, ...]:
         self.world.record("team.fail_activation", error=error)
-        return LeadWake(_SESSION_ID)
+        return (WakeHint("turn", _NEXT_LEAD_TURN_ID),)
 
     def run_create(
         self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
@@ -1132,15 +1141,24 @@ def _install(
         "lock_required",
         "get_turn_required",
         "lock_owned_turn",
-        "mark_turn_status",
         "turn_context",
         "add_message",
         "runtime_model_options",
     ):
         monkeypatch.setattr(SessionService, name, getattr(fakes, name))
     monkeypatch.setattr(SessionRepository, "update_status", fakes.update_session_status)
-    for name in ("list_turn_messages", "turn_watermark", "set_turn_phase", "update_turn_status"):
+    for name in (
+        "list_turn_messages",
+        "turn_watermark",
+        "set_turn_phase",
+        "update_turn_status",
+        "lock_pending_inputs",
+        "get_turn",
+        "has_pending_input",
+        "team_turns_since_user",
+    ):
         monkeypatch.setattr(SessionRepository, name, getattr(fakes, name))
+    monkeypatch.setattr(SessionRepository, "get_turn_for_update", fakes.get_turn)
 
     monkeypatch.setattr(SkillService, "get_catalog", _returning_sync("- weekly-report: 周报写作指引"))
     monkeypatch.setattr(AgentDefinitionService, "list_delegate_catalog", _returning_sync(()))
@@ -1153,7 +1171,7 @@ def _install(
         "member_status",
         "end_cycle",
         "fail_activation",
-        "claim_lead_inbox",
+        "lock_lead_mail",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     for name in ("get_request_required", "lock_suspension_required", "mark_suspension_resolved"):
@@ -1204,7 +1222,7 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
         if case.resume:
             await runtime._produce_resume(_SESSION_ID, _REQUEST_ID)
         else:
-            await runtime._produce(_SESSION_ID, _TURN_ID, _USER_CONTENT)
+            await runtime._produce(_SESSION_ID, _TURN_ID)
     return _main_observation(world, logs)
 
 

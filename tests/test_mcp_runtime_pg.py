@@ -195,6 +195,7 @@ def _flow(db: AsyncSession, *, user_id: int, workspace_id: int) -> InteractionFl
         plan_records=unused,
         tool_calls=unused,
         bus=unused,
+        hints=unused,
         user_id=user_id,
         workspace_id=workspace_id,
     )

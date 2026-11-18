@@ -37,8 +37,6 @@ from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput, ToolScope
 from hooks import HookContext, HookEvent, HookRegistry
 from tests.fixtures.harness_factory import (
-    EmptyLeadInbox,
-    NullLeadWaker,
     bind_test_execution,
     make_agent_runtime,
 )
@@ -173,8 +171,6 @@ def _runtime(
     harness = replace(
         default_harness(),
         scoped_tools=sources,
-        lead_waker=lambda harness: NullLeadWaker(),
-        lead_inbox=EmptyLeadInbox,
     )
     runtime = make_agent_runtime(
         _Db(),
@@ -203,7 +199,7 @@ def _frames(bus: _RecordingBus) -> list[dict[str, Any]]:
 async def _suspend(world: _World, llm: _ScriptedLLM, source: _TurnSource, *calls: ToolCall) -> Any:
     """跑一个回合直到审批挂起，返回待处理的交互请求。"""
     turn = await _start_turn(world, "处理一下")
-    await _runtime(world, llm, source)._produce(_SESSION_ID, turn.id, "处理一下")
+    await _runtime(world, llm, source)._produce(_SESSION_ID, turn.id)
     assert world.interactions.request.kind == "tool_approval"
     return world.interactions.request
 
@@ -235,7 +231,7 @@ async def test_model_request_lists_builtin_then_mcp_tools_sorted(
     turn = await _start_turn(world, "看看")
 
     await _runtime(world, llm, _TurnSource(ScopedTools(tools=(jira, prs, issue))))._produce(
-        _SESSION_ID, turn.id, "看看"
+        _SESSION_ID, turn.id
     )
 
     builtin = [tool.name for tool in _PLATFORM.without("ExitPlanMode", "WritePlan").tools]
@@ -260,7 +256,7 @@ async def test_faults_emit_tool_sources_after_turn_start(monkeypatch: pytest.Mon
     turn = await _start_turn(world, "看看")
 
     source = _TurnSource(ScopedTools(tools=(), faults=faults))
-    await _runtime(world, llm, source, bus=bus)._produce(_SESSION_ID, turn.id, "看看")
+    await _runtime(world, llm, source, bus=bus)._produce(_SESSION_ID, turn.id)
 
     types = [frame["type"] for frame in _frames(bus)]
     start = types.index("turn_start")
@@ -293,7 +289,7 @@ async def test_no_fault_no_mcp_keeps_event_stream_unchanged(
     turn = await _start_turn(world, "读")
 
     await _runtime(world, _scripted(read), _TurnSource(ScopedTools(tools=())), bus=bus)._produce(
-        _SESSION_ID, turn.id, "读"
+        _SESSION_ID, turn.id
     )
 
     frames = _frames(bus)
@@ -320,9 +316,7 @@ async def test_sse_and_tool_calls_carry_source_and_error(monkeypatch: pytest.Mon
     turn = await _start_turn(world, "试试")
 
     source = _TurnSource(ScopedTools(tools=(failing,)))
-    await _runtime(world, _scripted(_call(failing)), source, bus=bus)._produce(
-        _SESSION_ID, turn.id, "试试"
-    )
+    await _runtime(world, _scripted(_call(failing)), source, bus=bus)._produce(_SESSION_ID, turn.id)
 
     tool_frames = [frame for frame in _frames(bus) if frame["type"] in {"tool_use", "tool_result"}]
     assert [(frame["type"], frame["tool"]["source"]) for frame in tool_frames] == [
@@ -620,7 +614,7 @@ async def test_private_server_only_in_owner_turns(monkeypatch: pytest.MonkeyPatc
         owner_llm = _ScriptedLLM(ModelTurnResult(text="好。", stop_reason="end_turn"))
         other_llm = _ScriptedLLM(ModelTurnResult(text="好。", stop_reason="end_turn"))
         turn = await _start_turn(world, "看看")
-        await _runtime(world, owner_llm, provider)._produce(_SESSION_ID, turn.id, "看看")
+        await _runtime(world, owner_llm, provider)._produce(_SESSION_ID, turn.id)
         other = _runtime(world, other_llm, provider, user_id=_OTHER_USER)
         resolved = await other._resolve_scope()
 
@@ -654,7 +648,7 @@ async def test_end_to_end_resolve_call_and_result_back_to_model(
         provider = McpToolProvider(
             runtime=h.runtime, servers=StaticServers(entry), limits=_limits()
         )
-        await _runtime(world, llm, provider, bus=bus)._produce(_SESSION_ID, turn.id, "查文档")
+        await _runtime(world, llm, provider, bus=bus)._produce(_SESSION_ID, turn.id)
 
     assert _tool_names(llm.requests[0])[-1] == "mcp__docs__lookup"
     # 只读注解在 trust_annotations 下免审，直接执行；server 收到原名与原样入参。

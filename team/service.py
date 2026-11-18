@@ -4,7 +4,8 @@
 不会互相错过：投递在成员没有活跃激活时建 queued 激活，终态在锁内检查未读决定是否建后继激活（§8.3）。
 加锁顺序固定为「激活行（围栏）→ 成员行」；投递只锁成员行、不锁激活行，与之不成环。
 本服务是同步数据层，只 flush 不提交，经 runtime/scripts 的事务脚本由工作单元网关提交；
-不持有事件总线，任务快照随返回值交回，唤醒提示（建出的激活、给 lead 的消息）随返回值交回。
+不持有事件总线，任务快照随返回值交回，唤醒提示（建出的激活、给 lead 建出的回合）随返回值交回。
+发给 lead 的消息经会话域的入队握手（SessionService.ensure_lead_turn，§8.3）：有活跃回合由它认领，没有则建 queued 回合。
 """
 
 import logging
@@ -19,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import AgentException, LeaseLostError
 from core.events import BusEvent
-from core.wake import LeadWake, Wake, WakeHint
+from core.wake import WakeHint
 from harness.app.session_port import TurnExecutionState
 from harness.app.uow_port import RunFence
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
@@ -121,10 +122,10 @@ class ActivationClaim:
 
 @dataclass(frozen=True)
 class ActivationClaims:
-    """一次认领的结果；lead_wakes 是因执行尝试到上限而失败、给 lead 留了通知的会话。"""
+    """一次认领的结果；wake 是因执行尝试到上限而失败、给 lead 留了通知后建出的 lead 回合的唤醒提示。"""
 
     claims: tuple[ActivationClaim, ...]
-    lead_wakes: tuple[LeadWake, ...] = ()
+    wake: tuple[WakeHint, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,8 @@ class ActivationTermination:
     session_id: int
     status: str
     offset: int | None
+    # 激活的收尾不建 lead 回合（给 lead 的通知在激活终态脚本里已入队）。
+    wake: tuple[WakeHint, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -142,7 +145,17 @@ class Delivery:
     """一次投递：落库的消息，以及提交后交给调度器的唤醒提示（新建的激活、收到消息的 lead）。"""
 
     messages: tuple[TeamMessageRecord, ...]
-    wake: tuple[Wake, ...]
+    wake: tuple[WakeHint, ...]
+
+
+@dataclass(frozen=True)
+class LeadMail:
+    """发给 lead 的一条未读消息（值对象）：到达时间、正文（按它计限额）与渲染后注入上下文的文本。"""
+
+    id: int
+    created_at: datetime
+    content: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -182,7 +195,7 @@ class CycleEnd:
     """周期收尾的去向与提交后要交出的唤醒提示。"""
 
     outcome: CycleOutcome
-    wake: tuple[Wake, ...] = ()
+    wake: tuple[WakeHint, ...] = ()
 
 
 def _member_view(member: TeamMemberRecord) -> MemberView:
@@ -438,7 +451,7 @@ class TeamService:
         if not prompt.strip():
             raise AgentException.message("成员初始任务不能为空")
 
-    def _wake_member(self, member: TeamMemberRecord) -> tuple[Wake, ...]:
+    def _wake_member(self, member: TeamMemberRecord) -> tuple[WakeHint, ...]:
         """成员 working 且没有活跃激活时建 queued 激活，返回它的唤醒提示；调用方持成员行锁。
 
         与激活终态在同一把成员行锁上串行：终态先提交时这里看得到激活已结束、自己建；
@@ -495,15 +508,16 @@ class TeamService:
         )
         return Delivery(messages=(message,), wake=wake)
 
-    def notify_lead(self, session_id: int, sender: str, content: str) -> TeamMessageRecord:
-        """队友转空闲或失败时系统给 lead 发通知；lead 没有成员行，无需加锁。调用方交出 LeadWake。"""
-        return self.repo.add_message(
+    def notify_lead(self, session_id: int, sender: str, content: str) -> tuple[WakeHint, ...]:
+        """队友转空闲或失败时系统给 lead 发通知并入队（§8.3）；返回建出的 lead 回合的唤醒提示。"""
+        self.repo.add_message(
             session_id,
             sender=sender,
             recipient=LEAD_NAME,
             content=content,
             message_type="idle_notification",
         )
+        return SessionService(self.db).ensure_lead_turn(session_id)
 
     def _deliver(
         self,
@@ -515,13 +529,13 @@ class TeamService:
         request_id: UUID | None = None,
         *,
         team_session: bool = False,
-    ) -> tuple[TeamMessageRecord, tuple[Wake, ...]]:
+    ) -> tuple[TeamMessageRecord, tuple[WakeHint, ...]]:
         """锁收件人成员行后写入，收件人空闲时改回 working 并建待认领的激活；与激活终态互斥，不会错过唤醒。
 
         已关停的收件人拒收；Team 会话没有 TeamSpawn，lead 发普通消息即让名单成员复活（改回 working）。
-        收件人是 lead 时交出 LeadWake，lead 一侧仍由现有的 wake_lead 起自动回合（§18 第 5 步）。
+        收件人是 lead 时写入后走入队握手（§8.3）：lead 有活跃回合由它认领，没有则建 queued 回合。
         """
-        wake: tuple[Wake, ...] = (LeadWake(session_id),)
+        wake: tuple[WakeHint, ...] = ()
         if recipient != LEAD_NAME:
             member = self.repo.lock_member(session_id, recipient)
             if member is None:
@@ -554,12 +568,14 @@ class TeamService:
             message_type=message_type,
             request_id=request_id,
         )
+        if recipient == LEAD_NAME:
+            wake = SessionService(self.db).ensure_lead_turn(session_id)
         return message, wake
 
     def _broadcast(self, session_id: int, sender: str, content: str) -> Delivery:
         """发给除发送方与已关停成员外的全体队友。"""
         delivered: list[TeamMessageRecord] = []
-        wake: list[Wake] = []
+        wake: list[WakeHint] = []
         for member in self.repo.list_members(session_id):
             if member.name == sender or member.status == "shutdown":
                 continue
@@ -646,23 +662,22 @@ class TeamService:
         if member is None:
             raise AgentException.message("发送方不存在", {"sender": sender})
 
-    def claim_inbox(self, session_id: int, recipient: str) -> list[TeamMessageRecord]:
-        """取出收件人的全部未读消息并标已读，已读标记随调用方事务提交（lead 自动回合的起始消息，第 7 步删除）。"""
-        return self.repo.claim_unread(session_id, recipient)
+    def lock_lead_mail(self, session_id: int, limit: int) -> list[LeadMail]:
+        """会话域认领 lead 的输入时用（§8.2）：按到达顺序锁住至多 limit 条未读（FOR UPDATE SKIP LOCKED），
+        不标已读；认领的那些由 mark_lead_mail_read 在同一事务里标已读。"""
+        return [
+            LeadMail(
+                id=mail.id,
+                created_at=mail.created_at,
+                content=mail.content,
+                text=render_team_mail(mail),
+            )
+            for mail in self.repo.lock_unread(session_id, LEAD_NAME, limit)
+        ]
 
-    def claim_lead_inbox(self, session_id: int) -> list[str]:
-        """lead 回合的轮次边界（§8.2）：按到达顺序认领至多 INBOX_CLAIM_LIMIT 条、INBOX_CLAIM_MAX_CHARS 字的未读
-        （首条总取），返回渲染后的文本；一经认领即与入史的消息同一次提交，失败、取消、崩溃都不重投递。"""
-        mails = self.repo.claim_unread(
-            session_id,
-            LEAD_NAME,
-            limit=INBOX_CLAIM_LIMIT,
-            max_chars=INBOX_CLAIM_MAX_CHARS,
-        )
-        return [render_team_mail(mail) for mail in mails]
-
-    def list_sessions_with_lead_unread(self) -> list[int]:
-        return self.repo.list_sessions_with_lead_unread()
+    def mark_lead_mail_read(self, mail_ids: Sequence[int]) -> None:
+        """认领即入史：被认领的 lead 收件标已读，与入史的消息同一次提交。"""
+        self.repo.mark_read_ids(mail_ids)
 
     # ----- 激活：调度器认领 -----
 
@@ -679,11 +694,11 @@ class TeamService:
         成员转空闲并通知 lead，不再认领。
         """
         claims: list[ActivationClaim] = []
-        lead_wakes: list[LeadWake] = []
+        wakes: list[WakeHint] = []
         available = iter(owners)
         for activation in self.repo.lock_runnable_activations(len(owners)):
             if activation.attempt >= max_attempts:
-                lead_wakes.append(self._stop_crash_loop(activation))
+                wakes.extend(self._stop_crash_loop(activation))
                 continue
             owner = next(available)
             offset = self.repo.claim_activation_lease(activation.id, owner, lease_seconds)
@@ -709,9 +724,9 @@ class TeamService:
                     start_offset=offset,
                 )
             )
-        return ActivationClaims(claims=tuple(claims), lead_wakes=tuple(lead_wakes))
+        return ActivationClaims(claims=tuple(claims), wake=tuple(wakes))
 
-    def _stop_crash_loop(self, activation: TeamActivationRecord) -> LeadWake:
+    def _stop_crash_loop(self, activation: TeamActivationRecord) -> tuple[WakeHint, ...]:
         member = self.repo.lock_member_by_id(activation.member_id)
         assert member is not None
         logger.warning(
@@ -867,10 +882,11 @@ class TeamService:
                 f"{notice}\n\n[注意] 已连续自主工作 {member.autonomous_cycles} 个周期没有收到 lead 的消息，"
                 "队友之间的消息不再唤醒它，等待 lead 指示。"
             )
-        self.notify_lead(member.session_id, member.name, notice)
-        return CycleEnd(CycleOutcome.IDLE, (LeadWake(member.session_id),))
+        return CycleEnd(CycleOutcome.IDLE, self.notify_lead(member.session_id, member.name, notice))
 
-    def fail_activation(self, member_id: int, activation_id: UUID, error: str) -> LeadWake:
+    def fail_activation(
+        self, member_id: int, activation_id: UUID, error: str
+    ) -> tuple[WakeHint, ...]:
         """激活出错：成员转空闲（不自动重试），悬空的工具调用补「未执行」，激活记失败并通知 lead。
 
         已认领的收件与任务不回滚（认领即入史），下次激活接着历史。抛错的工具调用已由执行体写了
@@ -894,7 +910,7 @@ class TeamService:
         activation_id: UUID,
         uncertain_tool_use_id: str,
         tool_name: str,
-    ) -> LeadWake:
+    ) -> tuple[WakeHint, ...]:
         """续跑时发现结果未知、不可重放的工具调用：激活转需要人工处理（§6.3），成员转空闲并通知 lead。
 
         这个调用配对「结果未知」，同一条 assistant 消息里其后的调用配对「未执行」。
@@ -925,13 +941,12 @@ class TeamService:
         error: str,
         notice: str,
         uncertain_tool_use_id: str | None = None,
-    ) -> LeadWake:
+    ) -> tuple[WakeHint, ...]:
         if member.status != "shutdown":
             member.status = "idle"
         self._pair_dangling_calls(member, activation_id, uncertain_tool_use_id)
         self._finish(activation_id, status, end_reason, error=error)
-        self.notify_lead(member.session_id, member.name, notice)
-        return LeadWake(member.session_id)
+        return self.notify_lead(member.session_id, member.name, notice)
 
     def _pair_dangling_calls(
         self,

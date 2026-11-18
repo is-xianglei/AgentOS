@@ -184,10 +184,10 @@ async def _drive(
         configure(execution)
     await bus.emit(RunEvent.run_started(turn_key, _SID))
     if raises is None:
-        await execution.run_turn(_start(uow.turn), "问题", user_prompt=True)
+        await execution.run_turn(_start(uow.turn))
     else:
         with pytest.raises(raises):
-            await execution.run_turn(_start(uow.turn), "问题", user_prompt=True)
+            await execution.run_turn(_start(uow.turn))
     await bus.close()
     # 与 finish_turn_execution 相同:仍是 running 按中断收尾,run_end 在租约内另取 offset。
     status = run_end_status(uow.turn.status)
@@ -325,28 +325,34 @@ async def test_snapshot_keeps_turn_error_for_replay(monkeypatch: pytest.MonkeyPa
 
 
 async def test_no_error_when_turn_already_completed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """完成状态已提交后唤醒 lead 失败:终态是 completed,不能再补发 fatal error。"""
+    """完成状态已提交后出错(记忆写入的提交后处理失败):终态是 completed,不能再补发 fatal error。"""
     uow = _Uow(_Turn())
-    woken: list[int] = []
+    handed: list[Any] = []
 
     async def _loop(*args: Any, **kwargs: Any) -> TurnLoopResult:
         return TurnLoopResult(suspended=False, completed_message_id=1)
 
-    async def _wake_lead(session_id: int) -> None:
-        woken.append(session_id)
-        raise RuntimeError("团队收件箱读取失败")
+    async def _after_commit(ticket: Any) -> None:
+        handed.append(ticket)
+        raise RuntimeError("记忆任务唤醒失败")
 
     def _configure(execution: LeadExecution) -> None:
-        monkeypatch.setattr(execution._lead_waker, "wake_lead", _wake_lead)
+        execution.memory = SimpleNamespace(after_commit=_after_commit)  # type: ignore[assignment]
+        original = uow.write
+
+        async def _write(fence: Any, script: Any, /, *args: Any) -> Any:
+            result = await original(fence, script, *args)
+            return "ticket" if script.__name__ == "complete_turn" else result
+
+        uow.write = _write  # type: ignore[method-assign]
 
     events, _ = await _drive(monkeypatch, uow, _loop, configure=_configure)
 
-    # 回合完成并提交后才唤醒 lead,失败不改写已提交的终态(终态围栏只认执行中的轮次)。
-    assert woken == [_SID]
+    # 回合完成并提交之后才交给记忆,失败不改写已提交的终态(终态围栏只认执行中的轮次)。
+    assert handed == ["ticket"]
     assert _errors(events) == []
     assert events[-1]["status"] == "completed"
     assert uow.scripts == ["complete_turn", "fail_turn"]
-
 
 async def test_no_error_when_lease_lost_while_marking_failed(
     monkeypatch: pytest.MonkeyPatch,

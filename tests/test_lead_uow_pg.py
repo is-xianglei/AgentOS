@@ -44,6 +44,7 @@ from session.actions import DatabaseSessionStore
 from session.models import SessionTurnRecord
 from task.service import TaskService
 from tests.fixtures.harness_factory import make_agent_runtime
+from tests.fixtures.lead_turns import complete_lead_turn, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import TeamPg, open_transactions, team_pg_env
 from workspace.models import WorkspaceMemberRecord
@@ -144,16 +145,19 @@ def _echo(call_id: str, content: str) -> ToolCall:
 
 
 async def _start(env: TeamPg, llm: Any, *, harness: Any = None) -> uuid.UUID:
-    """经准入启动一个 lead 回合（会话行锁、用户消息、轮次与租约一次提交），后台执行随即开始。"""
+    """经准入建 queued 回合（用户消息与轮次一次提交），再由本测试的调度器认领、启动后台执行。"""
+    built = harness or env.harness()
     async with env.sessions() as db:
         runtime = make_agent_runtime(
             db,
             user_id=env.user_id,
             workspace_id=env.workspace_id,
-            harness=harness or env.harness(),
+            harness=built,
             llm=llm,
         )
         handle = await runtime.start(env.session_id, "写本周周报")
+    assert handle.input_id is None
+    await env.scheduler.run_once(env.team_runtime(llm, harness=built))
     return handle.turn_id
 
 
@@ -301,16 +305,17 @@ async def _enter_plan_mode(env: TeamPg) -> int:
     """会话进入 Plan Mode：先有一个已完成的回合，计划挂在它名下，返回计划 ID。"""
     async with env.sessions() as db:
         store = DatabaseSessionStore(db)
-        session = await store.get_required(env.session_id)
-        turn, _ = await store.start_turn(session, env.user_id, env.workspace_id, "先规划")
+        turn_id = await start_lead_turn(
+            db, env.session_id, env.user_id, env.workspace_id, "先规划", "owner-plan"
+        )
         reply = await store.add_message(
             env.session_id,
             "assistant",
             AssistantMessage.from_turn("进入规划。", []).to_content(),
-            turn_id=turn.id,
+            turn_id=turn_id,
         )
-        await store.mark_turn_status(turn, "completed", completed_message_id=reply.id)
-        plan = await RunSyncProxy(db, PlanService).enter(env.session_id, turn.id)
+        await complete_lead_turn(db, env.session_id, turn_id, reply.id, "owner-plan")
+        plan = await RunSyncProxy(db, PlanService).enter(env.session_id, turn_id)
         plan_id = plan.id
         await db.commit()
     return plan_id

@@ -1,4 +1,4 @@
-"""执行租约、回收与调度器认领续跑的真实 PostgreSQL 集成测试。
+"""执行租约、取消与调度器认领（新回合、续跑、就地收尾）的真实 PostgreSQL 集成测试。
 
 连接 .env 中 AGENTOS_DATABASE_URL 指向的库,整个用例包在外层事务里,结束时回滚;
 各会话以 create_savepoint 方式共享同一连接,commit 只释放 SAVEPOINT,不落库。
@@ -20,13 +20,18 @@ from core.config import settings
 from core.errors import AgentException, LeaseLostError
 from core.run_events import LocalRunEventStore
 from harness.app.uow_port import RunFence
-from runtime import execution, recovery
+from runtime import execution
+from runtime import scheduler as scheduler_module
+from runtime.scheduler import RunScheduler
 from runtime.scripts.turn import fail_turn
-from session.models import SessionRecord, SessionTurnRecord
 from session.actions import DatabaseSessionStore
+from session.models import SessionRecord, SessionTurnRecord
 from session.repository import SessionRepository
-from session.service import SessionService
+from session.service import SessionService, TurnClaim
+from tests.fixtures.harness_factory import RecordingHints
+from tests.fixtures.lead_turns import complete_lead_turn
 from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
+from tests.fixtures.team_pg import scope_activation_claims
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -88,17 +93,19 @@ async def _new_turn(
     *,
     session_status: str = "running",
 ) -> tuple[int, uuid.UUID]:
+    """准入建 queued 回合（发言即起始消息），会话状态按需改写；租约由各用例自己认领。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
         service = DatabaseSessionStore(db)
         session = SessionRecord(
-            title="t", status=session_status, user_id=user_id, workspace_id=workspace_id
+            title="t", status="idle", user_id=user_id, workspace_id=workspace_id
         )
         db.add(session)
         await db.flush()
-        turn, _ = await service.start_turn(session, user_id, workspace_id, "问题")
+        admission = await service.admit_message(session.id, "问题", user_id, workspace_id)
+        session.status = session_status
         await db.commit()
-        return session.id, turn.id
+        return session.id, admission.turn_id
 
 
 async def _call(shared: _Shared, action, *, commit: bool = True):
@@ -185,19 +192,23 @@ async def test_cancel_running_turn_sets_interrupted_and_idle(pg) -> None:
         await _call(shared, lambda s: s.verify_turn_lease(turn_id, "owner-a"))
 
 
-async def test_cancel_rejects_idle_and_awaiting_turns_and_keeps_completed(pg) -> None:
+async def test_cancel_rejects_finished_and_awaiting_turns(pg) -> None:
+    """已结束、没有执行中任务的轮次 409；等待人工交互的须走交互取消接口（409）；不属于该会话的按不存在处理。
+    还没被认领的 queued 轮次可以取消（见 tests/test_input_queue_pg.py）。"""
     shared, ids = pg
-    session_id, turn_id = await _new_turn(shared, ids)
+    finished_session, finished_turn = await _new_turn(shared, ids)
+    await _call(shared, lambda s: s.claim_turn_lease(finished_turn, "owner-f", 90))
+    await _complete(shared, finished_session, finished_turn)
+    await _call(shared, lambda s: s.release_turn_lease(finished_turn, "owner-f"))
     with pytest.raises(AgentException) as idle:
-        await _call(shared, lambda s: s.cancel_turn_execution(session_id, turn_id))
+        await _call(
+            shared, lambda s: s.cancel_turn_execution(finished_session, finished_turn)
+        )
     assert idle.value.status_code == 409
 
+    session_id, turn_id = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
-    async with shared.session() as db:
-        service = DatabaseSessionStore(db)
-        turn = await service.get_turn_required(turn_id)
-        await service.mark_turn_status(turn, "awaiting_interaction")
-        await db.commit()
+    await _await_interaction(shared, turn_id)
     with pytest.raises(AgentException) as awaiting:
         await _call(shared, lambda s: s.cancel_turn_execution(session_id, turn_id))
     assert awaiting.value.status_code == 409 and "交互取消接口" in awaiting.value.message
@@ -211,15 +222,13 @@ async def test_cancel_rejects_idle_and_awaiting_turns_and_keeps_completed(pg) ->
 async def _complete(shared: _Shared, session_id: int, turn_id) -> None:
     async with shared.session() as db:
         service = DatabaseSessionStore(db)
-        turn = await service.get_turn_required(turn_id)
         message = await service.add_message(session_id, "assistant", [], turn_id=turn_id)
-        await service.mark_turn_status(turn, "completed", completed_message_id=message.id)
-        await service.set_status(await service.get_required(session_id), "idle")
+        await complete_lead_turn(db, session_id, turn_id, message.id)
         await db.commit()
 
 
 async def test_cancel_completed_turn_only_stops_execution(pg) -> None:
-    """已 completed 但仍在唤醒队友:只清租约,不改轮次与会话状态。"""
+    """已 completed 但还在收尾(run_end 未写):只清租约,不改轮次与会话状态。"""
     shared, ids = pg
     session_id, turn_id = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
@@ -259,19 +268,32 @@ async def _await_interaction(shared: _Shared, turn_id) -> None:
 
 
 def _scope_turn_claims(monkeypatch: pytest.MonkeyPatch, turn_ids: set) -> None:
-    """共享开发库上只认领本测试的轮次：认领脚本按全库扫描（生产语义），这里在它锁出的行里只留本测试的。"""
-    original = SessionRepository.lock_resumable_turns
+    """只认领本测试的轮次：认领脚本按全库扫描（生产语义），这里在它锁出的行里只留本测试的。"""
+    original = SessionRepository.lock_claimable_turns
 
     def scoped(self: SessionRepository, limit: int) -> list:
-        return [turn for turn in original(self, 1000) if turn.id in turn_ids][:limit]
+        return [row for row in original(self, 1000) if row[0].id in turn_ids][:limit]
 
-    monkeypatch.setattr(SessionRepository, "lock_resumable_turns", scoped)
+    monkeypatch.setattr(SessionRepository, "lock_claimable_turns", scoped)
 
 
-async def test_reap_only_expired_resuming_and_legacy_unleased_running(pg, monkeypatch) -> None:
-    """回收只剩两类（§6.3 之外的过渡）：恢复执行中断、租约过期的 awaiting_interaction 轮次（只清租约，
-    用户可重放同一响应），与启动时遗留的 running 且无租约的轮次；租约过期的执行中回合交给调度器续跑。"""
+async def _legacy_running(shared: _Shared, turn_id) -> None:
+    """改成阶段记录上线前遗留的执行中轮次：running、没有持有者、没有阶段。"""
+    async with shared.session() as db:
+        await db.execute(
+            update(SessionTurnRecord)
+            .where(SessionTurnRecord.id == turn_id)
+            .values(status="running", phase=None, lease_owner=None, lease_expires_at=None)
+        )
+        await db.commit()
+
+
+async def test_scheduler_claim_handles_each_kind_of_turn(pg, monkeypatch) -> None:
+    """调度器认领（§6.3、§9）：queued 的新回合进入 running、阶段 preparing；租约过期的执行中回合续跑（新持有者、
+    尝试次数加一、保留最后提交的阶段）；执行中且租约有效的不碰；恢复人工交互中途失联的只清租约（用户可重放同一
+    响应）；遗留的无租约 running 回合按中断收尾（补配对、会话 failed）。"""
     shared, ids = pg
+    queued_session, queued_turn = await _new_turn(shared, ids)
     live_session, live_turn = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(live_turn, "alive", 90))
     dead_session, dead_turn = await _new_turn(shared, ids)
@@ -284,49 +306,46 @@ async def test_reap_only_expired_resuming_and_legacy_unleased_running(pg, monkey
     await _await_interaction(shared, resuming_turn)
     await _expire(shared, resuming_turn)
     legacy_session, legacy_turn = await _new_turn(shared, ids)
+    await _legacy_running(shared, legacy_turn)
+    _scope_turn_claims(monkeypatch, {queued_turn, live_turn, dead_turn, resuming_turn, legacy_turn})
 
-    periodic = await _call(
-        shared, lambda s: s.list_reapable_turn_ids(include_unleased_running=False)
-    )
-    startup = await _call(shared, lambda s: s.list_reapable_turn_ids(include_unleased_running=True))
-    assert resuming_turn in periodic
-    assert not {live_turn, dead_turn, legacy_turn} & set(periodic)
-    assert {resuming_turn, legacy_turn} <= set(startup)
-    assert not {live_turn, dead_turn} & set(startup)
+    async with shared.session() as db:
+        claims = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).claim_turns(
+                ("c1", "c2", "c3", "c4", "c5"), 30.0, 3
+            )
+        )
+        await db.commit()
 
-    for turn_id in (live_turn, dead_turn):
-        assert await _call(
-            shared, lambda s, t=turn_id: s.reap_turn(t, include_unleased_running=True)
-        ) is None
-    legacy = await _call(
-        shared, lambda s: s.reap_turn(legacy_turn, include_unleased_running=True)
+    by_turn = {claim.turn_id: claim for claim in claims.claims}
+    assert set(by_turn) == {queued_turn, dead_turn}
+    assert (by_turn[queued_turn].fresh, by_turn[queued_turn].attempt) == (True, 1)
+    assert (by_turn[dead_turn].fresh, by_turn[dead_turn].attempt) == (False, 2)
+    fresh = await _turn(shared, queued_turn)
+    assert (fresh.status, fresh.phase, fresh.lease_owner) == (
+        "running",
+        "preparing",
+        by_turn[queued_turn].owner,
     )
-    assert (legacy.status, legacy.session_status) == ("interrupted", "failed")
-    assert (await _turn(shared, legacy_turn)).end_reason == "failed"
-    resuming = await _call(
-        shared, lambda s: s.reap_turn(resuming_turn, include_unleased_running=False)
+    resumed = await _turn(shared, dead_turn)
+    assert (resumed.status, resumed.phase, resumed.lease_owner) == (
+        "running",
+        "preparing",
+        by_turn[dead_turn].owner,
     )
-    assert (resuming.status, resuming.session_status) == (
+    assert (await _turn(shared, live_turn)).lease_owner == "alive"
+    stopped = {termination.turn_id: termination for termination in claims.terminations}
+    assert set(stopped) == {resuming_turn, legacy_turn}
+    assert (stopped[resuming_turn].status, stopped[resuming_turn].session_status) == (
         "awaiting_interaction",
         "awaiting_interaction",
     )
     assert (await _turn(shared, resuming_turn)).lease_owner is None
-
-    # 租约过期的执行中回合由调度器认领续跑：新持有者、尝试次数加一、保留最后提交的阶段。
-    _scope_turn_claims(monkeypatch, {dead_turn})
-    async with shared.session() as db:
-        claims = await db.run_sync(
-            lambda sync_db: SessionService(sync_db).claim_turns(("claimer",), 30.0, 3)
-        )
-        await db.commit()
-    (claim,) = claims.claims
-    assert (claim.turn_id, claim.owner, claim.attempt) == (dead_turn, "claimer", 2)
-    claimed = await _turn(shared, dead_turn)
-    assert (claimed.status, claimed.lease_owner, claimed.phase) == (
-        "running",
-        "claimer",
-        "preparing",
+    assert (stopped[legacy_turn].status, stopped[legacy_turn].session_status) == (
+        "interrupted",
+        "failed",
     )
+    assert (await _turn(shared, legacy_turn)).end_reason == "failed"
 
 
 async def test_crash_loop_turn_is_stopped_by_scheduler_claim(pg, monkeypatch) -> None:
@@ -382,7 +401,12 @@ async def test_heartbeat_renews_then_cleared_lease_cancels_execution(wired) -> N
         await gate.wait()
 
     await execution.launch_turn_execution(
-        turn_id=turn_id, session_id=session_id, owner=owner, start_offset=offset, body=body
+        turn_id=turn_id,
+        session_id=session_id,
+        owner=owner,
+        start_offset=offset,
+        body=body,
+        hints=RecordingHints(),
     )
     claimed_until = (await _turn(shared, turn_id)).lease_expires_at
     await asyncio.sleep(0.5)
@@ -406,19 +430,57 @@ async def test_heartbeat_renews_then_cleared_lease_cancels_execution(wired) -> N
     assert execution.local_execution_task(turn_id) is None
 
 
-async def test_reaper_releases_expired_resuming_turn_and_writes_run_end(wired) -> None:
-    """恢复执行中断（前半段已提交、轮次仍等待交互）：回收清租约、补写 run_end(awaiting_interaction)，
-    暂停点仍是 resuming，用户可重放同一响应。"""
+class _DetachedShared:
+    """调度器认领用的不属于任何执行的网关替身：脚本在夹具的共享连接上执行，commit 只释放 SAVEPOINT。"""
+
+    def __init__(self, shared: _Shared) -> None:
+        self._shared = shared
+
+    async def write(self, script, /, *args):
+        async with self._shared.session() as db:
+            value = await db.run_sync(lambda sync_db: script(sync_db, *args))
+            await db.commit()
+        return value
+
+
+class _NoLaunch:
+    def __init__(self) -> None:
+        self.turns: list[TurnClaim] = []
+
+    async def launch_turn(self, claim: TurnClaim) -> None:
+        self.turns.append(claim)
+
+    async def launch_activation(self, claim) -> None:
+        raise AssertionError("本用例没有激活")
+
+
+async def test_scheduler_releases_expired_resuming_turn_and_writes_run_end(
+    wired, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """恢复执行中断（前半段已提交、轮次仍等待交互）：调度器认领时清租约、补写 run_end(awaiting_interaction)，
+    暂停点仍是 resuming，用户可重放同一响应（第 8 步改为续跑）。"""
     shared, ids, store = wired
     session_id, turn_id = await _new_turn(shared, ids, session_status="awaiting_interaction")
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "crashed-process", 90))
     await _call(shared, lambda s: s.reserve_turn_offsets(turn_id, "crashed-process", 64))
     await _await_interaction(shared, turn_id)
     await _expire(shared, turn_id)
+    _scope_turn_claims(monkeypatch, {turn_id})
+    scope_activation_claims(monkeypatch, lambda: set())
+    monkeypatch.setattr(scheduler_module, "local_execution_count", lambda: 0)
+    scheduler = RunScheduler(
+        uow=_DetachedShared(shared),  # type: ignore[arg-type]
+        new_owner=execution.new_lease_owner,
+        poll_seconds=1.0,
+        max_local=4,
+        lease_seconds=lambda: 30.0,
+        max_attempts=3,
+    )
+    starter = _NoLaunch()
 
-    reaped = await recovery.reap_orphan_turns()
+    assert await scheduler.run_once(starter) == 0
 
-    assert reaped >= 1
+    assert starter.turns == []
     turn = await _turn(shared, turn_id)
     assert turn.status == "awaiting_interaction" and turn.lease_owner is None
     assert await _session_status(shared, session_id) == "awaiting_interaction"

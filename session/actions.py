@@ -19,8 +19,9 @@ from harness.app.session_port import (
     TurnExecutionState,
     TurnTermination,
 )
+from core.wake import WakeHint
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
-from session.service import SessionService
+from session.service import Admission, SessionService
 
 
 class DatabaseSessionStore:
@@ -78,7 +79,7 @@ class DatabaseSessionStore:
             lambda sync_db: SessionService(sync_db).ensure_interaction_resumable(session_id)
         )
 
-    async def prepare_for_message(
+    async def admit_message(
         self,
         session_id: int | None,
         content: str,
@@ -88,9 +89,9 @@ class DatabaseSessionStore:
         workflow_id: int | None = None,
         model_options: dict[str, Any] | None = None,
         team_definition_id: int | None = None,
-    ) -> SessionRecord:
+    ) -> Admission:
         return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).prepare_for_message(
+            lambda sync_db: SessionService(sync_db).admit_message(
                 session_id,
                 content,
                 user_id,
@@ -100,46 +101,6 @@ class DatabaseSessionStore:
                 model_options,
                 team_definition_id,
             )
-        )
-
-    async def set_status(self, session: SessionRecord, status: str) -> SessionRecord:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).set_status(session, status)
-        )
-
-    async def start_turn(
-        self,
-        session: SessionRecord,
-        user_id: int,
-        workspace_id: int,
-        content: str,
-    ) -> tuple[SessionTurnRecord, SessionMessage]:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).start_turn(
-                session,
-                user_id,
-                workspace_id,
-                content,
-            )
-        )
-
-    async def lock_for_team_turn(
-        self,
-        session_id: int,
-        max_auto_turns: int,
-    ) -> SessionRecord | None:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).lock_for_team_turn(session_id, max_auto_turns)
-        )
-
-    async def start_team_turn(self, session: SessionRecord, content: str) -> SessionTurnRecord:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).start_team_turn(session, content)
-        )
-
-    async def running_team_turn(self, session_id: int) -> UUID | None:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).running_team_turn(session_id)
         )
 
     async def latest_turn_id(self, session_id: int) -> UUID | None:
@@ -155,18 +116,9 @@ class DatabaseSessionStore:
             lambda sync_db: SessionService(sync_db).get_turn_required(turn_id)
         )
 
-    async def mark_turn_status(
-        self,
-        turn: SessionTurnRecord,
-        status: str,
-        completed_message_id: int | None = None,
-    ) -> SessionTurnRecord:
+    async def started_text(self, turn_id: UUID) -> str:
         return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).mark_turn_status(
-                turn,
-                status,
-                completed_message_id,
-            )
+            lambda sync_db: SessionService(sync_db).started_text(turn_id)
         )
 
     async def claim_turn_lease(self, turn_id: UUID, owner: str, lease_seconds: float) -> int:
@@ -182,6 +134,31 @@ class DatabaseSessionStore:
     ) -> tuple[SessionRecord, SessionTurnRecord]:
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).lock_owned_turn(session_id, turn_id, owner)
+        )
+
+    async def complete_workflow_turn(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        owner: str,
+        completed_message_id: int,
+    ) -> tuple[WakeHint, ...]:
+        return await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).complete_workflow_turn(
+                session_id, turn_id, owner, completed_message_id
+            )
+        )
+
+    async def fail_workflow_turn(
+        self, session_id: int, turn_id: UUID, owner: str
+    ) -> tuple[WakeHint, ...]:
+        return await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).fail_workflow_turn(session_id, turn_id, owner)
+        )
+
+    async def cancel_interaction_turn(self, turn_id: UUID) -> tuple[WakeHint, ...]:
+        return await self.db.run_sync(
+            lambda sync_db: SessionService(sync_db).cancel_interaction_turn(turn_id)
         )
 
     async def release_turn_for_detached_end(
@@ -256,26 +233,6 @@ class DatabaseSessionStore:
             partial = await partial_loader()
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).finish_turn_cancel(session, turn, partial)
-        )
-
-    async def list_reapable_turn_ids(self, *, include_unleased_running: bool) -> list[UUID]:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).list_reapable_turn_ids(
-                include_unleased_running=include_unleased_running,
-            )
-        )
-
-    async def reap_turn(
-        self,
-        turn_id: UUID,
-        *,
-        include_unleased_running: bool,
-    ) -> TurnTermination | None:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).reap_turn(
-                turn_id,
-                include_unleased_running=include_unleased_running,
-            )
         )
 
     async def get_turn_execution(self, turn_id: UUID) -> TurnExecutionState | None:

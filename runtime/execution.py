@@ -37,9 +37,16 @@ from core.event_bus import RunStreamBus
 from core.events import RunEvent
 from core.run_events import START_CURSOR, get_run_event_store
 from core.run_state import TurnState, restore
+from core.wake import WakeHint
 from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
-from harness.app.session_port import MessageDraft, TurnLeaseStore, TurnTermination
+from harness.app.session_port import (
+    AdmittedMessage,
+    MessageDraft,
+    TurnLeaseStore,
+    TurnTermination,
+)
+from harness.app.uow_port import SchedulerHints
 from runtime.cancel_partial import extract_unsaved_messages
 from session.actions import DatabaseSessionStore
 from team.service import TeamService
@@ -106,6 +113,11 @@ class RunTermination(Protocol):
     @property
     def offset(self) -> int | None: ...
 
+    @property
+    def wake(self) -> tuple[WakeHint, ...]:
+        """收尾事务建出的后继回合的唤醒提示(lead 回合有未消费输入时),提交后交给调度器。"""
+        ...
+
 
 @dataclass(frozen=True)
 class HandedBack:
@@ -113,6 +125,7 @@ class HandedBack:
 
     status: str = "running"
     offset: None = None
+    wake: tuple[WakeHint, ...] = ()
 
 
 class RunLeases(Protocol):
@@ -284,6 +297,8 @@ class _Execution:
     # 持有者收尾事务已提交的结果,取消接口据此直接返回。
     termination: RunTermination | None = None
     heartbeat: asyncio.Task[None] | None = field(default=None, repr=False)
+    # 收尾事务建出后继回合时把唤醒提示交给它(lead 回合);队友激活的收尾不建回合。
+    hints: SchedulerHints | None = None
 
 
 # 进程内注册表:同一 turn 不重复启动,任务结束由 done 回调移除。
@@ -299,9 +314,13 @@ async def launch_turn_execution(
     owner: str,
     start_offset: int,
     body: Callable[[RunStreamBus], Awaitable[None]],
+    hints: SchedulerHints,
 ) -> ExecutionHandle:
-    """lead 回合的租约已提交后启动后台执行;body 负责业务执行,收尾由本模块统一完成。"""
-    return await _launch(turn_id, session_id, owner, start_offset, body, TURN_LEASES)
+    """lead 回合的租约已提交后启动后台执行;body 负责业务执行,收尾由本模块统一完成。
+
+    hints 是本进程调度器的提示口:中断收尾时同一事务建出的后继回合(有未消费输入)提交后交给它。
+    """
+    return await _launch(turn_id, session_id, owner, start_offset, body, TURN_LEASES, hints)
 
 
 async def launch_activation_execution(
@@ -323,9 +342,10 @@ async def _launch(
     start_offset: int,
     body: Callable[[RunStreamBus], Awaitable[None]],
     leases: RunLeases,
+    hints: SchedulerHints | None = None,
 ) -> ExecutionHandle:
     if _shutting_down:
-        # 租约不清除:到期后由其他进程的孤儿回收收尾,队友随后被重新认领。
+        # 租约不清除:到期后由其他进程的调度器认领续跑。
         raise AgentException.message("服务正在关闭，请稍后重试", status_code=503)
     existing = _executions.get(turn_id)
     if existing is not None and existing.task is not None and not existing.task.done():
@@ -339,7 +359,9 @@ async def _launch(
     except Exception:
         logger.exception("读取run事件流尾部游标失败，从头跟随", extra={"turn_id": str(turn_id)})
         start_cursor = START_CURSOR
-    execution = _Execution(turn_id=turn_id, session_id=session_id, owner=owner, leases=leases)
+    execution = _Execution(
+        turn_id=turn_id, session_id=session_id, owner=owner, leases=leases, hints=hints
+    )
     execution.task = asyncio.create_task(_run(execution, body), name=f"turn:{turn_id}")
     _executions[turn_id] = execution
     execution.task.add_done_callback(lambda task: _on_done(execution, task))
@@ -349,6 +371,28 @@ async def _launch(
     )
     return ExecutionHandle(turn_id, session_id, start_offset, start_cursor)
 
+
+async def admit_and_hint(
+    db: AsyncSession,
+    hints: SchedulerHints,
+    admission: AdmittedMessage,
+) -> ExecutionHandle:
+    """准入的收尾（主 Agent 与 Workflow 共用）：提交,把新建回合的唤醒提示交给调度器,返回跟随句柄。
+
+    显式提交:请求作用域的 db 只用于准入,回合须在调度器认领前可见,且 get_db 要等整个 SSE 发完才收尾,
+    不能让连接在推流期间一直挂着事务。新回合还没有事件,从事件流开头跟随;注入已有回合时句柄带 input_id,
+    跟随方先告知发言排队、再按订阅语义(快照 + 后续事件)跟随该回合。
+    """
+    await db.commit()
+    for wake in admission.wake:
+        hints.hint(wake)
+    return ExecutionHandle(
+        turn_id=admission.turn_id,
+        session_id=admission.session.id,
+        start_offset=admission.start_offset,
+        start_cursor=START_CURSOR,
+        input_id=admission.input_id,
+    )
 
 def _on_done(execution: _Execution, task: asyncio.Task[None]) -> None:
     if _executions.get(execution.turn_id) is execution:
@@ -491,6 +535,9 @@ async def _finish(execution: _Execution) -> None:
         logger.info("执行未走到终态，租约已交还等待续跑", extra={"turn_id": turn_key})
         return
     execution.termination = termination
+    if execution.hints is not None:
+        for wake in termination.wake:
+            execution.hints.hint(wake)
     event = RunEvent.run_end(turn_key, run_end_status(termination.status), cancelled=cancelled)
     try:
         if execution.bus is not None:
@@ -562,6 +609,7 @@ async def cancel_turn(db: AsyncSession, session_id: int, turn_id: UUID) -> TurnT
     会话=idle,随后写 run_end 并清除租约;本接口等它结束(至多 LOCAL_STOP_TIMEOUT_SECONDS)。
     跨进程或等待超时:由本接口加锁,从事件流快照还原半截回答,与清租约、interrupted/idle
     同一事务提交后补写 run_end;持有者此后发现租约丢失即被隔离,不再写入。
+    停止不停放队列(P1):有未消费输入时收尾事务建后继回合,唤醒提示随返回的终态交回,调用方交给调度器。
     """
     store = lease_store(db)
     state = await store.get_session_turn_execution(session_id, turn_id)
@@ -573,7 +621,7 @@ async def cancel_turn(db: AsyncSession, session_id: int, turn_id: UUID) -> TurnT
         and state.executing
         and state.status != "awaiting_interaction"
     ):
-        # 显式提交只读事务:本地任务收尾要锁同一会话行,等待期间不占着连接上的事务。
+        # 显式提交只读事务:本地任务收尾要锁同一轮次行,等待期间不占着连接上的事务。
         await db.commit()
         _request_stop(execution, STOP_USER_CANCEL)
         await asyncio.wait({execution.task}, timeout=LOCAL_STOP_TIMEOUT_SECONDS)

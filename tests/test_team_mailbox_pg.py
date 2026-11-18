@@ -6,7 +6,8 @@
 - 认领即入史：收件的已读标记与历史行同一次提交，提交之后不再回到未读；
 - 自主周期用尽后只被 lead 唤醒；关停握手持久化，已关停成员拒收消息，重新派生可复活；
 - 激活租约：持有者收尾时没走到终态的只交还租约，过期的激活由调度器认领原地续跑，尝试到上限转 failed；
-  会话的自动回合准入条件与计数。
+- 发给 lead 的消息走入队握手（§8.3）：lead 空闲时建 queued 回合认领它；自动回合上限按派生计数（§8.4），
+  到上限的队友输入停放到用户下次发言，由用户发言的回合一并认领；极速模式与 Workflow 会话不收队友消息。
 
 语义类用例包在外层事务里结束回滚；并发用例需要两个真实连接，数据提交后在结束时物理删除。
 """
@@ -17,24 +18,30 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import delete, func, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
 from core.errors import AgentException, LeaseLostError
-from core.wake import LeadWake, WakeHint
+from core.wake import WakeHint
 from harness.app.uow_port import RunFence
 from harness.bootstrap import sql_unit_of_work
 from memory.recall.repository import MemoryRecallRepository
 from runtime.scripts.activation import end_activation_cycle
-from session.models import SessionRecord, SessionTurnRecord
 from session.actions import DatabaseSessionStore
-from team.models import TeamActivationRecord, TeamMemberRecord, TeamRequestRecord
+from session.models import SessionMessage, SessionRecord, SessionTurnRecord
+from team.models import (
+    TeamActivationRecord,
+    TeamMemberRecord,
+    TeamMessageRecord,
+    TeamRequestRecord,
+)
 from team.repository import TeamRepository
 from team.service import TEAMMATE_MAX_AUTONOMOUS_CYCLES, CycleOutcome, TeamService
 from tests.fixtures.harness_factory import RecordingHints
+from tests.fixtures.lead_turns import start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import scope_activation_claims
 from user.models import UserRecord
@@ -184,8 +191,60 @@ async def _round(shared: _Shared, claim) -> list[tuple[str, object]]:
 
 
 async def _lead_inbox(shared: _Shared, session_id: int) -> list[tuple[str, str, str]]:
-    mails = await _team(shared, lambda team: team.claim_inbox(session_id, "lead"))
-    return [(mail.sender, mail.message_type, mail.content) for mail in mails]
+    """发给 lead 的全部消息（不论是否已被认领入史）。"""
+    async with shared.session() as db:
+        rows = await db.execute(
+            select(
+                TeamMessageRecord.sender, TeamMessageRecord.message_type, TeamMessageRecord.content
+            )
+            .where(
+                TeamMessageRecord.session_id == session_id, TeamMessageRecord.recipient == "lead"
+            )
+            .order_by(TeamMessageRecord.id)
+        )
+        return [(sender, kind, content) for sender, kind, content in rows.all()]
+
+
+async def _lead_turns(shared: _Shared, session_id: int) -> list[tuple[str, str, str]]:
+    """会话的 lead 回合：(状态, 来源, 起始消息正文)，按建立先后。"""
+    async with shared.session() as db:
+        rows = await db.execute(
+            select(SessionTurnRecord.status, SessionTurnRecord.origin, SessionMessage.content)
+            .join(SessionMessage, SessionMessage.id == SessionTurnRecord.started_message_id)
+            .where(SessionTurnRecord.session_id == session_id)
+            .order_by(SessionTurnRecord.created_at)
+        )
+        return [(status, origin, content) for status, origin, content in rows.all()]
+
+
+async def _unread_lead_mail(shared: _Shared, session_id: int) -> int:
+    async with shared.session() as db:
+        return int(
+            await db.scalar(
+                select(func.count(TeamMessageRecord.id)).where(
+                    TeamMessageRecord.session_id == session_id,
+                    TeamMessageRecord.recipient == "lead",
+                    TeamMessageRecord.read_at.is_(None),
+                )
+            )
+        )
+
+
+async def _end_turns(shared: _Shared, session_id: int) -> None:
+    """把会话的活跃回合结束掉（模拟它已跑完），会话回到空闲。"""
+    async with shared.session() as db:
+        await db.execute(
+            update(SessionTurnRecord)
+            .where(
+                SessionTurnRecord.session_id == session_id,
+                SessionTurnRecord.status.in_(("queued", "running")),
+            )
+            .values(status="interrupted", lease_owner=None, lease_expires_at=None)
+        )
+        await db.execute(
+            update(SessionRecord).where(SessionRecord.id == session_id).values(status="idle")
+        )
+        await db.commit()
 
 
 async def _activation(shared: _Shared, activation_id) -> TeamActivationRecord:
@@ -370,7 +429,8 @@ async def test_claimed_mail_enters_history_with_the_claim_and_is_not_redelivered
     await _team(
         shared, lambda team: team.fail_activation(claim.member_id, claim.activation_id, "模型故障")
     )
-    redelivered = await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
+    async with shared.session() as db:
+        redelivered = await RunSyncProxy(db, TeamRepository).claim_unread(session_id, "writer")
 
     assert [content for _, content in rolled_back.rows][-1] == "[消息来自 lead] 第一条"
     assert history_after_rollback == []
@@ -456,7 +516,12 @@ async def test_shutdown_handshake_is_persisted_and_blocks_further_messages(pg) -
     )
 
     assert request_id is not None
-    assert response.wake == (LeadWake(session_id),)
+    # 回给 lead：lead 空闲，入队握手建了 queued 回合，起始消息认领了这条回应。
+    (wake,) = response.wake
+    assert wake.kind == "turn"
+    ((status, origin, started),) = await _lead_turns(shared, session_id)
+    assert (status, origin) == ("queued", "team")
+    assert started.startswith("<team-inbox>\n") and "同意关停：已收尾" in started
     async with shared.session() as db:
         record = await db.get(TeamRequestRecord, request_id)
         assert (record.status, record.response) == ("approved", "已收尾")
@@ -507,7 +572,8 @@ async def test_rejected_shutdown_keeps_member_and_respawn_revives_shutdown_membe
     member = await _member(shared, session_id, "writer")
     assert rejected_status == "working"
     assert (member.status, member.history) == ("working", '[{"role": "user", "content": "旧历史"}]')
-    mails = await _team(shared, lambda team: team.claim_inbox(session_id, "writer"))
+    async with shared.session() as db:
+        mails = await RunSyncProxy(db, TeamRepository).claim_unread(session_id, "writer")
     assert [(m.sender, m.message_type) for m in mails][-1] == ("lead", "message")
     assert mails[-1].content == "writer 的初始任务"
 
@@ -620,69 +686,70 @@ async def test_failed_activation_turns_member_idle_and_notifies_lead(pg) -> None
     ]
 
 
-# ---------- lead 自动回合的会话准入 ----------
+# ---------- 发给 lead 的输入：入队握手与自动回合上限 ----------
 
 
-async def test_team_turn_admission_counts_and_user_message_resets(pg) -> None:
+async def _notify(shared: _Shared, session_id: int, content: str) -> tuple[WakeHint, ...]:
+    return await _team(shared, lambda team: team.notify_lead(session_id, "writer", content))
+
+
+async def test_lead_mail_opens_queued_turn_until_auto_turn_limit_then_parks(
+    pg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lead 空闲时队友消息建 queued 自动回合；自上次用户发言以来的自动回合数到上限（这里设 1）后，队友消息停放
+    （不建回合、保持未读）；用户发言建的回合把发言与停放的消息一并认领，计数随之清零。"""
     shared, session_id = pg
+    monkeypatch.setattr(settings, "team_max_auto_turns", 1)
 
-    async def admit() -> uuid.UUID | None:
-        async with shared.session() as db:
-            service = DatabaseSessionStore(db)
-            session = await service.lock_for_team_turn(session_id, max_auto_turns=1)
-            if session is None:
-                return None
-            turn = await service.start_team_turn(session, "<team-inbox>…</team-inbox>")
-            await db.commit()
-            return turn.id
-
-    first = await admit()
-    busy = await admit()
+    first = await _notify(shared, session_id, "第一份结论")
+    await _end_turns(shared, session_id)
+    parked = await _notify(shared, session_id, "第二份结论")
+    parked_unread = await _unread_lead_mail(shared, session_id)
     async with shared.session() as db:
-        await DatabaseSessionStore(db).set_status(
-            await DatabaseSessionStore(db).get_required(session_id), "idle"
-        )
+        owner = await _owner(db, session_id)
+        user_turn = await start_lead_turn(db, session_id, *owner, "继续", "o")
         await db.commit()
-    limited = await admit()
-    async with shared.session() as db:
-        session = await DatabaseSessionStore(db).prepare_for_message(
-            session_id, "用户又说话了", *(await _owner(db, session_id))
-        )
-        counter = session.auto_turns_since_user
-        await db.commit()
+    await _end_turns(shared, session_id)
+    again = await _notify(shared, session_id, "第三份结论")
 
-    assert first is not None
-    assert (busy, limited, counter) == (None, None, 0)
+    assert [wake.kind for wake in first] == ["turn"]
+    assert (parked, parked_unread) == ((), 1)
+    assert [wake.kind for wake in again] == ["turn"]
+    turns = await _lead_turns(shared, session_id)
+    assert [(status, origin) for status, origin, _ in turns] == [
+        ("interrupted", "team"),
+        ("interrupted", "user"),
+        ("queued", "team"),
+    ]
+    # 用户发言的回合：发言原文在前、停放的队友消息在后，按到达先后合成一条起始消息。
+    assert turns[1][2].startswith("继续\n\n<team-inbox>\n[writer 已转为空闲] 第二份结论")
+    assert await _unread_lead_mail(shared, session_id) == 0
     async with shared.session() as db:
-        turn = await db.get(SessionTurnRecord, first)
-        assert (turn.origin, turn.status) == ("team", "running")
-        assert await DatabaseSessionStore(db).latest_turn_id(session_id) == first
+        assert (await db.get(SessionTurnRecord, user_turn)).origin == "user"
 
 
 async def test_recall_ignores_team_turn_starting_message(pg) -> None:
     """记忆选择器只看用户原话：自动回合的起始消息是队友消息摘要，不算用户请求。"""
     shared, session_id = pg
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
-        session = await service.get_required(session_id)
-        user_turn, _ = await service.start_turn(
-            session, session.user_id, session.workspace_id, "帮我写一份周报"
+        user_turn = await start_lead_turn(
+            db, session_id, *(await _owner(db, session_id)), "帮我写一份周报", "o"
         )
-        # 用户回合先结束、会话回到空闲，自动回合才能起（每会话至多一个活跃轮次）。
-        user_turn.status = "interrupted"
-        session.status = "idle"
-        team_turn = await service.start_team_turn(session, "<team-inbox>写手已完成</team-inbox>")
         await db.commit()
-        owner = (session.user_id, session.workspace_id)
+    # 用户回合先结束、会话回到空闲，队友消息才建自动回合（每会话至多一个活跃轮次）。
+    await _end_turns(shared, session_id)
+    (wake,) = await _notify(shared, session_id, "写手已完成")
     async with shared.session() as db:
-        team_started = (await db.get(SessionTurnRecord, team_turn.id)).started_message_id
+        team_turn = await db.get(SessionTurnRecord, wake.run_id)
+        owner = await _owner(db, session_id)
         texts = await db.run_sync(
             lambda sync_db: MemoryRecallRepository(sync_db).list_recent_user_texts(
-                owner[1], owner[0], session_id, team_started, limit=3
+                owner[1], owner[0], session_id, team_turn.started_message_id, limit=3
             )
         )
+        assert (await db.get(SessionTurnRecord, user_turn)).origin == "user"
 
-    assert user_turn.origin == "user"
+    assert team_turn.origin == "team"
     assert texts == ["帮我写一份周报"]
 
 
@@ -692,16 +759,28 @@ async def _owner(db: AsyncSession, session_id: int) -> tuple[int, int]:
     return session.user_id, session.workspace_id
 
 
-async def test_team_turn_admission_skips_turbo_sessions(pg) -> None:
+async def test_turbo_session_parks_team_mail_and_user_turn_skips_it(
+    pg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """极速模式不收队友消息：入队不建回合，用户发言建的回合也不认领它，消息保持未读。"""
     shared, session_id = pg
+    # 准入照常校验模型选项：没有工作区模型时按 .env 的 provider 判断极速模式可用。
+    monkeypatch.setattr(settings, "llm_provider", "anthropic")
     async with shared.session() as db:
         await db.execute(
             update(SessionRecord).where(SessionRecord.id == session_id).values(mode_slug="turbo")
         )
         await db.commit()
+
+    assert await _notify(shared, session_id, "结论") == ()
     async with shared.session() as db:
-        store = DatabaseSessionStore(db)
-        assert await store.lock_for_team_turn(session_id, max_auto_turns=5) is None
+        await start_lead_turn(db, session_id, *(await _owner(db, session_id)), "快速回答", "o")
+        await db.commit()
+
+    assert [(origin, content) for _, origin, content in await _lead_turns(shared, session_id)] == [
+        ("user", "快速回答")
+    ]
+    assert await _unread_lead_mail(shared, session_id) == 1
 
 
 # ---------- 并发：投递与转空闲互斥（两个真实连接） ----------

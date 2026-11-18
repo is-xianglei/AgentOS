@@ -1,7 +1,8 @@
 """SSE 跟随:流式接口从本次执行起点跟随,订阅接口先发快照再跟随,读到 run_end 结束。
 
 两条路径共用 _tail:XREAD BLOCK 等新事件;Stream 头部被裁剪越过游标时重发 run_snapshot;
-没有执行中的任务且迟迟等不到 run_end(写入方与回收方都失败)时,按数据库状态合成 run_end。
+已离开执行(不在执行中、也不待调度器认领或续跑)却迟迟等不到 run_end(写入方与补写方都失败)时,按数据库状态合成 run_end;
+待认领(queued)与中断后待续跑(running 而租约已过期)的运行还会有事件与 run_end,与执行中一样继续等。
 lead 回合与队友激活的事件流形状相同,只是执行状态分别从 session_turns 与 team_activations 读取。
 会话团队流只承载通知(新激活、新的自动回合),按游标持续跟随,不会结束。
 """
@@ -95,7 +96,7 @@ async def _tail(
             # 读超时：仍有执行中的任务就继续等；否则补发已知的 run_end，
             # 连续空等若干轮仍无结果时按数据库状态合成 run_end。
             execution = await probe(turn_id)
-            if execution is not None and execution.executing:
+            if execution is not None and execution.live:
                 idle_polls = 0
                 continue
             if ended is not None:
@@ -129,7 +130,22 @@ async def _tail(
 
 
 async def follow_execution(handle: ExecutionHandle) -> AsyncIterator[dict[str, Any]]:
-    """流式接口:从本次执行起点跟随;第一帧是带 turn_id 的 run_started。"""
+    """流式接口:新回合从执行起点跟随,第一帧是带 turn_id 的 run_started(调度器认领之后才有)。
+
+    发言注入了已有的活跃回合时(handle.input_id 非空),第一帧是 input_queued(带 input_id 与 turn_id),
+    之后按订阅接口的语义跟随该回合:先发 run_snapshot,再跟随到它的 run_end;发言若越过了它的最后一个
+    轮次边界,由后继回合认领,客户端按活跃轮次接口找到后继再订阅。
+    """
+    if handle.input_id is not None:
+        yield {
+            "type": "input_queued",
+            "session_id": handle.session_id,
+            "turn_id": str(handle.turn_id),
+            "input_id": handle.input_id,
+        }
+        async for event in subscribe_turn(handle.turn_id):
+            yield event
+        return
     store = get_run_event_store()
     async for event in _tail(
         store, handle.turn_id, handle.start_cursor, handle.start_offset, _turn_execution
@@ -168,7 +184,7 @@ async def _subscribe(turn_id: UUID, probe: ExecutionProbe) -> AsyncIterator[dict
     store = get_run_event_store()
     state, cursor, exists = await _capture_state(store, turn_id)
     execution = await probe(turn_id)
-    executing = execution is not None and execution.executing
+    executing = execution is not None and execution.live
     if not exists and not executing:
         # key 已过期:明确告知客户端改用消息历史接口加载。
         if execution is not None:

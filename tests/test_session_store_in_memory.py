@@ -37,6 +37,7 @@ from runtime import lead as lead_module
 from runtime.agent import AgentRuntime
 from runtime.turn_config import TurnConfiguration
 from session.actions import DatabaseSessionStore
+from session.service import TurnClaim
 from skill.service import SkillService
 from tests.fixtures.harness_factory import (
     bind_test_execution,
@@ -180,11 +181,10 @@ def _runtime(
 
 
 async def _start_turn(store: InMemorySessionStore, content: str) -> Any:
-    """请求阶段的准入：经同一个存储把会话标为运行中并建轮次，认领租约。"""
-    session = await store.prepare_for_message(_SESSION_ID, content, _USER_ID, _WORKSPACE_ID)
-    turn, _ = await store.start_turn(session, _USER_ID, _WORKSPACE_ID, content)
-    await store.claim_turn_lease(turn.id, _OWNER, 30)
-    return turn
+    """请求阶段的准入经同一个存储建 queued 回合，再像调度器那样认领租约。"""
+    admission = await store.admit_message(_SESSION_ID, content, _USER_ID, _WORKSPACE_ID)
+    await store.claim_turn_lease(admission.turn_id, _OWNER, 30)
+    return store.turns[admission.turn_id]
 
 
 async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,7 +201,7 @@ async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.Monkey
     turn = await _start_turn(store, "北京天气怎么样？")
 
     runtime = _runtime(db, store, llm)
-    await runtime._produce(_SESSION_ID, turn.id, "北京天气怎么样？")
+    await runtime._produce(_SESSION_ID, turn.id)
 
     assert store.session_messages(_SESSION_ID) == [
         ("user", "北京天气怎么样？"),
@@ -240,8 +240,6 @@ async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.Monkey
         "append_turn_message",
         "complete_turn",
     ]
-    # 回合完成提交后唤醒 lead，处理最后一个轮次边界之后到达的队友消息。
-    assert runtime.lead_waker.woken == [_SESSION_ID]  # type: ignore[attr-defined]
 
 
 async def test_second_turn_compacts_history_into_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -254,7 +252,7 @@ async def test_second_turn_compacts_history_into_snapshot(monkeypatch: pytest.Mo
         ModelTurnResult(text="北京今天晴。", stop_reason="end_turn"),
     )
     turn = await _start_turn(store, "北京天气怎么样？")
-    await _runtime(_Db(), store, first)._produce(_SESSION_ID, turn.id, "北京天气怎么样？")
+    await _runtime(_Db(), store, first)._produce(_SESSION_ID, turn.id)
     watermark = store.messages[-1].id
 
     second = _ScriptedLLM(ModelTurnResult(text="上海多云。", stop_reason="end_turn"))
@@ -263,7 +261,7 @@ async def test_second_turn_compacts_history_into_snapshot(monkeypatch: pytest.Mo
     runtime.compact_service.model = ResolvedModel.from_client(compact_llm)  # type: ignore[arg-type]
     runtime.compact_service.threshold = 1
     turn = await _start_turn(store, "那上海呢？")
-    await runtime._produce(_SESSION_ID, turn.id, "那上海呢？")
+    await runtime._produce(_SESSION_ID, turn.id)
 
     summary = "[Conversation compressed.]\n\n问过北京天气，答复晴。"
     assert store.snapshots == [
@@ -287,35 +285,24 @@ async def test_second_turn_compacts_history_into_snapshot(monkeypatch: pytest.Mo
     assert [row["role"] for row in current] == ["user", "assistant"]
 
 
-async def test_in_memory_team_turn_follows_session_service_rules() -> None:
-    """自动回合：只在空闲、未绑定 Workflow、非极速且未达上限时能起；起始消息落库、计数加一，用户发言清零。"""
+async def test_in_memory_admission_queues_turn_or_injects() -> None:
+    """准入：没有活跃回合时以发言为起始消息建 queued 回合并交回唤醒提示；有活跃回合时发言排队、带 input_id。"""
     store = InMemorySessionStore()
     session = store.create_session(_SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
     assert await store.latest_turn_id(_SESSION_ID) is None
 
-    locked = await store.lock_for_team_turn(_SESSION_ID, 1)
-    assert locked is session
-    turn = await store.start_team_turn(locked, "<team-inbox>")
+    first = await store.admit_message(_SESSION_ID, "第一问", _USER_ID, _WORKSPACE_ID)
+    turn = store.turns[first.turn_id]
+    assert (turn.origin, turn.status, first.input_id) == ("user", "queued", None)
+    assert [wake.run_id for wake in first.wake] == [turn.id]
+    assert store.session_messages(_SESSION_ID) == [("user", "第一问")]
+    assert session.status == "running"
 
-    assert (turn.origin, turn.status, turn.user_id) == ("team", "running", _USER_ID)
-    assert store.session_messages(_SESSION_ID) == [("user", "<team-inbox>")]
-    assert (session.status, session.auto_turns_since_user) == ("running", 1)
-    assert await store.latest_turn_id(_SESSION_ID) == turn.id
-    # 与数据库实现一致：只有持有租约的自动回合才算执行中。
-    assert await store.running_team_turn(_SESSION_ID) is None
     await store.claim_turn_lease(turn.id, "owner-a", 30)
-    assert await store.running_team_turn(_SESSION_ID) == turn.id
-
-    assert await store.lock_for_team_turn(_SESSION_ID, 5) is None
-    session.status = "idle"
-    assert await store.lock_for_team_turn(_SESSION_ID, 1) is None
-    session.mode_slug = "turbo"
-    assert await store.lock_for_team_turn(_SESSION_ID, 5) is None
-    session.mode_slug, session.workflow_id = "standard", 9
-    assert await store.lock_for_team_turn(_SESSION_ID, 5) is None
-    session.workflow_id = None
-    await store.prepare_for_message(_SESSION_ID, "继续", _USER_ID, _WORKSPACE_ID)
-    assert session.auto_turns_since_user == 0
+    assert turn.status == "running"
+    second = await store.admit_message(_SESSION_ID, "补一句", _USER_ID, _WORKSPACE_ID)
+    assert (second.turn_id, second.input_id, second.wake) == (turn.id, 1, ())
+    assert store.pending_inputs == [(1, _SESSION_ID, "补一句")]
 
 
 def test_runtimes_fall_back_to_database_store_and_keep_injected_store() -> None:
@@ -363,11 +350,15 @@ async def test_injected_store_survives_background_rebuild(monkeypatch: pytest.Mo
     monkeypatch.setattr(agent_module, "launch_turn_execution", _launch)
     monkeypatch.setattr(AgentRuntime, "_produce", _produce)
 
-    await runtime.start(_SESSION_ID, "你好")
+    handle = await runtime.start(_SESSION_ID, "你好")
+    # 准入只建 queued 回合；像调度器那样认领后启动执行。
+    await store.claim_turn_lease(handle.turn_id, "owner-x", 30)
+    claim = TurnClaim(handle.turn_id, _SESSION_ID, _USER_ID, _WORKSPACE_ID, "owner-x", 1, 0, True)
+    await runtime.launch_turn(claim)
 
     assert rebuilt[0] is not runtime
     assert rebuilt[0].sessions is store
-    assert store.turns[next(iter(store.turns))].lease_owner is not None
+    assert store.turns[handle.turn_id].lease_owner == "owner-x"
 
 
 @pytest.mark.parametrize("port", [SessionStore, TurnLeaseStore], ids=["store", "lease"])

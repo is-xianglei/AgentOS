@@ -384,26 +384,3 @@ class SubAgentLauncher(Protocol):
         """按 spec 运行一次子代理并返回报告；scoped 是交给子代理的作用域工具，None 表示不给。
         子代理运行失败时原样上抛。"""
         ...
-
-
-class LeadWaker(Protocol):
-    """唤醒 lead：会话空闲且有未读的队友消息时起一个自动回合，不满足条件时什么都不做，失败只记日志。
-
-    过渡形态（docs/short-transaction-design.md §18 第 5 步）：lead 回合完成后、调度器收到给 lead 的唤醒提示时
-    调用它；第 7 步入队握手与终态脚本直接建 queued 回合后删除。实现由组装根提供（runtime/team.py 的 TeamRuntime）。
-    """
-
-    async def wake_lead(self, session_id: int) -> None: ...
-
-
-class LeadInbox(Protocol):
-    """lead 的收件箱：按数据库会话构造，取出未读的团队消息并渲染成注入上下文的文本。
-
-    只剩队友消息触发的自动回合用它排空收件、作为起始用户消息（已读标记随准入事务提交）；回合执行中的收件
-    是轮次边界脚本（docs/short-transaction-design.md §8.2）。第 7 步入队握手上线后删除。
-    实现由组装根提供（runtime/team.py 的 TeamLeadInbox）。
-    """
-
-    async def drain(self, session_id: int) -> list[str]:
-        """取出 lead 的全部未读消息并标已读，按到达顺序返回渲染后的文本；没有时返回空列表。"""
-        ...

@@ -40,8 +40,6 @@ from harness.app.mcp_admin import McpAdminService
 from harness.app.mcp_port import McpServerConnector, OAuthStateStore
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
-    LeadInbox,
-    LeadWaker,
     ModelClient,
     ModelLookup,
     ModelResolver,
@@ -63,7 +61,7 @@ from runtime.calls import emit_only
 from runtime.execution import cancel_turn, lease_seconds, new_lease_owner
 from runtime.scheduler import RunScheduler
 from runtime.subagent import SessionFactory, SubAgentRunner
-from runtime.team import TeamLeadInbox, TeamRuntime
+from runtime.team import TeamRuntime
 from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
 from session.actions import DatabaseSessionStore
@@ -237,7 +235,7 @@ class Harness:
       为空时不做任何 I/O，策略全集就是 tools；
     - session_factory：打开独立数据库会话，后台执行的准备阶段、并发成员与子代理启动器用它，
       工作单元网关（unit_of_work）也用它开短会话；
-    - scheduler：本进程调度器的提示口，网关提交后把唤醒提示交给它；
+    - scheduler：本进程调度器的提示口，网关提交后、准入与取消提交后把唤醒提示交给它；
     - sessions、models：按数据库会话构造会话存储（请求路径与恢复前半段）与模型解析器；
     - memory：按本执行的工作单元网关与模型查找（model_lookup，选择器端点）构造记忆 Provider；
     - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员，
@@ -245,9 +243,6 @@ class Harness:
     - compact_model：会话没有解析出压缩模型时现建的模型；
     - subagent_model：.env 端点上按子代理规格覆盖的模型名，None 表示沿用场景模型；
     - subagent_launcher：按本装配构造 Agent 工具用的子代理启动器；
-    - lead_waker：按本装配构造 lead 唤醒（回合完成后、调度器收到给 lead 的提示时调用），内置实现是
-      team_runtime()，第 7 步删除；
-    - lead_inbox：按数据库会话构造 lead 收件箱（只剩队友消息触发的自动回合用，第 7 步删除）；
     - mcp_connector：MCP 管理入口用的连接器工厂（探测、缓存失效），None 表示本装配不提供 MCP 管理。
     """
 
@@ -262,8 +257,6 @@ class Harness:
     compact_model: Callable[[], ResolvedModel]
     subagent_model: Callable[[SubAgentSpec], str | None]
     subagent_launcher: Callable[[Harness], SubAgentLauncher]
-    lead_waker: Callable[[Harness], LeadWaker]
-    lead_inbox: Callable[[AsyncSession], LeadInbox]
     scoped_tools: tuple[ScopedToolProvider, ...] = ()
     mcp_connector: Callable[[], McpServerConnector] | None = None
 
@@ -340,28 +333,30 @@ class Harness:
             compact_model=self.compact_model,
             subagents=self.subagent_launcher(self),
             unit_of_work=self.unit_of_work,
-            lead_waker=self.lead_waker(self),
-            lead_inbox=self.lead_inbox(db),
+            hints=self.scheduler,
             session_factory=self.session_factory,
             rebuild=rebuild,
         )
 
     def team_runtime(self) -> TeamRuntime:
-        """团队运行时：队友激活的启动（调度器认领之后）、lead 自动回合与 lead 的周期兜底。
+        """调度器认领到的运行的启动：lead 与 Workflow 回合、队友激活。
 
-        队友激活与自动回合以会话所有者的身份运行，lead 运行时、子代理运行器与队友执行体都按本装配现建；
+        运行以会话所有者的身份执行，lead 运行时、Workflow 运行时、子代理运行器与队友执行体都按本装配现建；
         无状态，每次现建即可。
         """
 
         def lead(db: AsyncSession, user_id: int, workspace_id: int) -> AgentRuntime:
             return self.agent_runtime(db, user_id=user_id, workspace_id=workspace_id)
 
+        def workflow(db: AsyncSession, user_id: int, workspace_id: int) -> WorkflowRuntime:
+            return self.workflow_runtime(db, user_id=user_id, workspace_id=workspace_id)
+
         return TeamRuntime(
             session_factory=self.session_factory,
             runners=self.subagent_runner,
             teammates=self.teammate_runner,
             lead=lead,
-            max_auto_turns=settings.team_max_auto_turns,
+            workflow=workflow,
         )
 
     def teammate_runner(self, bus: RunBus) -> TeammateRunner:
@@ -459,6 +454,7 @@ class Harness:
             models=self.models(db),
             runners=self.subagent_runner,
             tool_resolver=self.tool_resolver(),
+            hints=self.scheduler,
             session_factory=self.session_factory,
             rebuild=rebuild,
         )
@@ -473,7 +469,11 @@ class Harness:
         """按请求装配应用层入口：运行时绑定本次请求的数据库会话与可信用户、工作区。"""
 
         async def _cancel_turn(session_id: int, turn_id: UUID) -> TurnTermination:
-            return await cancel_turn(db, session_id, turn_id)
+            termination = await cancel_turn(db, session_id, turn_id)
+            # 停止不停放队列：收尾事务建出的后继回合（已提交）交给本进程调度器。
+            for wake in termination.wake:
+                self.scheduler.hint(wake)
+            return termination
 
         return AgentService(
             agent_runner=lambda: self.agent_runtime(
@@ -571,8 +571,6 @@ def builtin_harness() -> Harness:
         compact_model=_env_compact_model,
         subagent_model=resolve_subagent_model,
         subagent_launcher=IsolatedSubAgentLauncher,
-        lead_waker=Harness.team_runtime,
-        lead_inbox=TeamLeadInbox,
         scoped_tools=_scoped_tool_sources(),
         mcp_connector=mcp_connector,
     )

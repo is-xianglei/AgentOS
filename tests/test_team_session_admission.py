@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from core.errors import AgentException
+from core.wake import WakeHint
 from harness.app.agent_service import AgentService, ExecutionHandle
 from runtime import agent as agent_module
 from runtime.agent import AgentRuntime
@@ -190,10 +191,11 @@ async def test_agent_service_rejects_team_with_agent_or_workflow(kwargs: dict[st
 class _FakeSession:
     id: int = 10
     status: str = "idle"
+    user_id: int = 3
+    workspace_id: int = _WORKSPACE_ID
     agent_id: int | None = None
     workflow_id: int | None = None
     team_definition_id: int | None = None
-    auto_turns_since_user: int = 0
 
 
 @dataclass
@@ -231,16 +233,30 @@ def _session_service(repo: _FakeSessionRepo) -> SessionService:
     return service
 
 
+def _session_for_message(
+    service: SessionService, session_id: int | None, content: str, **kwargs: Any
+) -> Any:
+    """准入的取会话与校验一步（入队握手之前）：不加会话行锁、不改状态。"""
+    return service._session_for_message(
+        session_id,
+        content,
+        3,
+        _WORKSPACE_ID,
+        kwargs.get("agent_id"),
+        kwargs.get("workflow_id"),
+        kwargs.get("team_definition_id"),
+    )
+
+
 async def test_prepare_new_team_session_writes_team_definition_id() -> None:
     repo = _FakeSessionRepo()
 
-    session = _session_service(repo).prepare_for_message(
-        None, "开工", 3, _WORKSPACE_ID, team_definition_id=5
-    )
+    session = _session_for_message(_session_service(repo), None, "开工", team_definition_id=5)
 
     assert repo.created[0]["team_definition_id"] == 5
     assert repo.created[0]["agent_id"] is None and repo.created[0]["workflow_id"] is None
-    assert (session.team_definition_id, session.status) == (5, "running")
+    # 会话状态由入队握手建出的回合决定（running），取会话这一步不改。
+    assert (session.team_definition_id, session.status) == (5, "idle")
 
 
 @pytest.mark.parametrize("kwargs", [{"agent_id": 1}, {"workflow_id": 8}], ids=["agent", "workflow"])
@@ -248,8 +264,8 @@ async def test_prepare_rejects_team_with_agent_or_workflow(kwargs: dict[str, Any
     repo = _FakeSessionRepo()
 
     with pytest.raises(AgentException) as exc_info:
-        _session_service(repo).prepare_for_message(
-            None, "开工", 3, _WORKSPACE_ID, team_definition_id=5, **kwargs
+        _session_for_message(
+            _session_service(repo), None, "开工", team_definition_id=5, **kwargs
         )
 
     assert exc_info.value.message == "同一次请求不能同时指定Team和Agent或Workflow"
@@ -262,23 +278,21 @@ async def test_prepare_rejects_switching_team_on_existing_session(session_team: 
     repo = _FakeSessionRepo(_FakeSession(team_definition_id=session_team))
 
     with pytest.raises(AgentException) as exc_info:
-        _session_service(repo).prepare_for_message(
-            10, "继续", 3, _WORKSPACE_ID, team_definition_id=5
-        )
+        _session_for_message(_session_service(repo), 10, "继续", team_definition_id=5)
 
     assert (exc_info.value.message, exc_info.value.status_code) == ("已有会话不能切换Team", 409)
     assert repo.session is not None and repo.session.status == "idle"
 
 
 async def test_prepare_existing_team_session_runs_without_rechecking_definition() -> None:
-    repo = _FakeSessionRepo(_FakeSession(team_definition_id=5))
+    """已有 Team 会话带同一个 Team 或不带都放行；执行中（running）同样放行，发言注入活跃回合（P1）。"""
+    repo = _FakeSessionRepo(_FakeSession(team_definition_id=5, status="running"))
     service = _session_service(repo)
 
-    first = service.prepare_for_message(10, "继续", 3, _WORKSPACE_ID, team_definition_id=5)
-    first.status = "idle"
-    second = service.prepare_for_message(10, "再继续", 3, _WORKSPACE_ID)
+    first = _session_for_message(service, 10, "继续", team_definition_id=5)
+    second = _session_for_message(service, 10, "再继续")
 
-    assert first.status == second.status == "running"
+    assert first is second is repo.session
 
 
 @pytest.mark.parametrize(
@@ -323,22 +337,24 @@ class _Sessions:
     def __init__(self, log: _Log) -> None:
         self.log = log
 
-    async def running_team_turn(self, session_id: int) -> None:
-        return None
-
-    async def prepare_for_message(
-        self, session_id, content, user_id, workspace_id, agent_id, **kwargs
-    ):
+    async def admit_message(self, session_id, content, user_id, workspace_id, agent_id, **kwargs):
         self.log.calls.append(("prepare", (session_id, agent_id, kwargs)))
-        return SimpleNamespace(id=session_id or 42)
+        turn_id = uuid4()
+        return SimpleNamespace(
+            session=SimpleNamespace(id=session_id or 42),
+            turn_id=turn_id,
+            start_offset=0,
+            input_id=None,
+            wake=(WakeHint("turn", turn_id),),
+        )
 
-    async def start_turn(self, session, user_id, workspace_id, content):
-        self.log.calls.append(("start_turn", session.id))
-        return SimpleNamespace(id=uuid4()), SimpleNamespace(id=1)
 
-    async def claim_turn_lease(self, turn_id, owner, lease_seconds):
-        self.log.calls.append(("claim", None))
-        return 0
+class _Hints:
+    def __init__(self, log: _Log) -> None:
+        self.log = log
+
+    def hint(self, wake: WakeHint) -> None:
+        self.log.calls.append(("hint", wake.kind))
 
 
 class _Db(RunSyncSession):
@@ -376,13 +392,8 @@ def _install_team_fakes(
         def seed_roster(self, session_id: int, **kwargs: Any) -> None:
             log.calls.append(("seed", (session_id, kwargs)))
 
-    async def _launch(**kwargs: Any) -> Any:
-        log.calls.append(("launch", None))
-        return SimpleNamespace(turn_id=kwargs["turn_id"])
-
     monkeypatch.setattr(agent_module, "TeamDefinitionService", _Definitions)
     monkeypatch.setattr(agent_module, "TeamService", _Teams)
-    monkeypatch.setattr(agent_module, "launch_turn_execution", _launch)
     return roster
 
 
@@ -394,6 +405,7 @@ def _start_runtime(log: _Log) -> AgentRuntime:
     runtime.workspace_id = _WORKSPACE_ID
     runtime.llm = object()
     runtime.sessions = _Sessions(log)
+    runtime.hints = _Hints(log)
     runtime._session_factory = object()
     runtime._rebuild = object()
     return runtime
@@ -407,15 +419,7 @@ async def test_start_new_team_session_seeds_roster_inside_admission(
 
     await _start_runtime(log).start(None, "开工", team_definition_id=5)
 
-    assert [op for op, _ in log.calls] == [
-        "roster",
-        "prepare",
-        "seed",
-        "start_turn",
-        "claim",
-        "commit",
-        "launch",
-    ]
+    assert [op for op, _ in log.calls] == ["roster", "prepare", "seed", "commit", "hint"]
     assert log.calls[0][1] == (5, _WORKSPACE_ID)
     assert log.calls[1][1] == (None, None, {"team_definition_id": 5})
     assert log.calls[2][1] == (

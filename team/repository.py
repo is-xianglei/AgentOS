@@ -13,10 +13,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import RunLease
-from session.models import SessionRecord
 from team.models import (
     ACTIVATION_ACTIVE_STATUSES,
-    LEAD_NAME,
     TeamActivationRecord,
     TeamMemberMessageRecord,
     TeamMemberRecord,
@@ -199,6 +197,23 @@ class TeamRepository:
         limit 是至多取几条；max_chars 按正文累计截断，首条总取，超长的一条不会卡住队列（§8.2）。
         超出的留在收件箱里，由下一次认领取走。
         """
+        messages: list[TeamMessageRecord] = []
+        total = 0
+        for message in self.lock_unread(session_id, recipient, limit):
+            total += len(message.content)
+            if messages and max_chars is not None and total > max_chars:
+                break
+            messages.append(message)
+        self.mark_read(messages)
+        return messages
+
+    def lock_unread(
+        self,
+        session_id: int,
+        recipient: str,
+        limit: int | None = None,
+    ) -> list[TeamMessageRecord]:
+        """按到达顺序锁住未读消息（FOR UPDATE SKIP LOCKED），不标已读。"""
         stmt = (
             select(TeamMessageRecord)
             .where(_unread(session_id, recipient))
@@ -208,18 +223,25 @@ class TeamRepository:
         )
         if limit is not None:
             stmt = stmt.limit(limit)
-        messages: list[TeamMessageRecord] = []
-        total = 0
-        for message in self.db.scalars(stmt):
-            total += len(message.content)
-            if messages and max_chars is not None and total > max_chars:
-                break
-            messages.append(message)
+        return list(self.db.scalars(stmt))
+
+    def mark_read(self, messages: list[TeamMessageRecord]) -> None:
         now = datetime.now(UTC)
         for message in messages:
             message.read_at = now
         self.db.flush()
-        return messages
+
+    def mark_read_ids(self, message_ids: Sequence[int]) -> None:
+        """按 ID 标已读（调用方已在本事务锁住这些行）。"""
+        if not message_ids:
+            return
+        stmt = (
+            update(TeamMessageRecord)
+            .where(TeamMessageRecord.id.in_(list(message_ids)))
+            .values(read_at=_db_clock())
+            .execution_options(synchronize_session=False)
+        )
+        self.db.execute(stmt)
 
     def has_unread(self, session_id: int, recipient: str, *, sender: str | None = None) -> bool:
         """有没有未读；sender 非空时只看该发送方的。"""
@@ -227,20 +249,6 @@ class TeamRepository:
         if sender is not None:
             condition = and_(condition, TeamMessageRecord.sender == sender)
         return bool(self.db.scalar(select(exists().where(condition))))
-
-    def list_sessions_with_lead_unread(self) -> list[int]:
-        """周期兜底的初筛：lead 有未读消息且会话空闲的会话。"""
-        stmt = (
-            select(TeamMessageRecord.session_id)
-            .join(SessionRecord, SessionRecord.id == TeamMessageRecord.session_id)
-            .where(
-                TeamMessageRecord.recipient == LEAD_NAME,
-                TeamMessageRecord.read_at.is_(None),
-                SessionRecord.status == "idle",
-            )
-            .distinct()
-        )
-        return list(self.db.scalars(stmt))
 
     # ----- 激活与执行租约 -----
 

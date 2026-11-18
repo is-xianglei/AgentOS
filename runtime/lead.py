@@ -3,7 +3,7 @@
 LeadExecution 不持有数据库会话：回合的每个时点是一个带轮次围栏的工作单元（脚本在 runtime/scripts/turn.py，
 规则在 session、team、tools 等域的 Service），模型调用、Hook、记忆选择器、压缩模型与 I/O 型工具都在事务之外。
 三个入口：
-- run：准入之后的新回合（UserPromptSubmit hook → 召回 → 主循环 → 完成或挂起）；
+- run_turn：调度器认领的新回合（UserPromptSubmit hook → 召回 → 主循环 → 完成或挂起）；
 - resume：调度器认领的租约过期回合，按最后提交的阶段续跑（model 及之前重新发起本轮调用；tools 从第一个缺结果的
   调用按账本接着执行；finalizing 以已落库的最终答复直接完成），先发 run_resumed；
 - continue_interaction：恢复人工交互的前半段在恢复事务里应用了响应并提交之后，在事务外执行已批准的工具与本批剩余
@@ -34,7 +34,6 @@ from core.events import (
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
-    LeadWaker,
     ModelConnectionError,
     ModelStatusError,
     ToolCallReviewer,
@@ -164,7 +163,6 @@ class LeadExecution:
         reviewer: ToolCallReviewer,
         memory: MemoryProvider,
         compaction: ContextCompaction,
-        lead_waker: LeadWaker,
     ) -> None:
         run = fences.run
         self.run = run
@@ -175,7 +173,6 @@ class LeadExecution:
         self.calls = calls
         self.memory = memory
         self.compaction = compaction
-        self._lead_waker = lead_waker
         self.executor = LeadToolExecutor(
             configuration=configuration,
             reviewer=reviewer,
@@ -213,14 +210,15 @@ class LeadExecution:
 
     # ---- 入口 ----
 
-    async def run_turn(self, start: TurnStart, user_content: str, *, user_prompt: bool) -> None:
-        """准入之后的新回合。user_prompt 为 False 表示由队友消息触发的自动回合，不触发 UserPromptSubmit。"""
-        await self._guard(self._run_turn(start, user_content, user_prompt))
+    async def run_turn(self, start: TurnStart) -> None:
+        """调度器认领的新回合。由队友消息触发的自动回合（origin=team）起始消息不是用户输入，不触发
+        UserPromptSubmit。"""
+        await self._guard(self._run_turn(start))
 
-    async def _run_turn(self, start: TurnStart, user_content: str, user_prompt: bool) -> None:
+    async def _run_turn(self, start: TurnStart) -> None:
         additional_context = None
-        if user_prompt:
-            additional_context = await self._prompt_context(user_content)
+        if start.turn.origin == "user":
+            additional_context = await self._prompt_context(_started_text(start))
         await self._open(start)
         result = await run_lead_turn(self, start.session, start.turn, additional_context)
         await self._finish(start, result)
@@ -573,7 +571,8 @@ class LeadExecution:
         await self.bus.emit(snapshot)
 
     async def _finish(self, start: TurnStart, result: TurnLoopResult) -> None:
-        """回合正常结束：终态脚本完成回合、会话回到 idle，同一事务登记记忆写入；挂起的已由挂起脚本提交。"""
+        """回合正常结束：终态脚本完成回合、会话回到 idle，同一事务登记记忆写入；最后一个轮次边界之后才到达的
+        输入由同一事务建的后继回合接着处理（提示随提交交给调度器）。挂起的已由挂起脚本提交。"""
         if result.suspended:
             return
         assert result.completed_message_id is not None
@@ -596,8 +595,6 @@ class LeadExecution:
         )
         if ticket is not None:
             await self.memory.after_commit(ticket)
-        # 会话已回到 idle 并提交：本回合最后一个轮次边界之后才到达的队友消息由自动回合接着处理。
-        await self._lead_waker.wake_lead(self.run.session_id)
 
     async def _guard(self, work: Awaitable[None]) -> None:
         """执行失败时已落库的部分保留，终态脚本补齐配对结果、回合与会话 failed，再补发 error 事件。

@@ -21,6 +21,10 @@ db.commit 换成逐个工作单元的记账（脚本名、围栏、提交、提�
 db.commit 换成逐个工作单元的记账（回合围栏、阶段推进、工具调用账本的意图与终态）；任务快照改由读脚本交回、
 执行体发出，旧替身截在发出之前，新替身截在数据层，事件里因此多出原本就会发出的基线 task_snapshot；
 不绑定执行的运行时已删除，main/turbo_exhausted_raises_unbound 随之删去。请求、返回值、状态与日志逐字不变。
+§18 第 7 步按 CLAUDE.md 第 12 条重新生成：轮次边界改为合并认领用户发言与 lead 收件（会话域的输入队列），
+终态脚本在同一事务里检查未消费输入建后继回合（锁轮次行、SAVEPOINT 与认领的记账），回合完成后不再唤醒 lead
+（LeadWaker 删除）；队友转空闲、失败时给 lead 的提示从 LeadWake 换成入队握手建出的 lead 回合的 WakeHint。
+替身随之换成新的数据层方法（会话域的输入、团队域的 lead 收件锁与标已读、按 ID 读轮次、同步会话的 SAVEPOINT）。
 """
 
 import hashlib
@@ -30,7 +34,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from enum import Enum
 from types import SimpleNamespace
 from typing import Any
@@ -59,10 +63,9 @@ from interaction.service import InteractionService
 from permission.service import PermissionService
 from plan.service import PlanService
 from harness.bootstrap import default_harness
-from core.wake import LeadWake, WakeHint
+from core.wake import WakeHint
 from runtime.agent import AgentRuntime
 from runtime.subagent import TeammateLaunch
-from runtime.team import TeamLeadInbox
 from runtime.teammate import ActivationRef
 from session.repository import SessionRepository
 from skill.service import SkillService
@@ -71,6 +74,7 @@ from team.service import (
     ActivationState,
     CycleEnd,
     CycleOutcome,
+    LeadMail,
     MemberView,
     RoundStart,
     TeamService,
@@ -79,7 +83,6 @@ from team.service import (
 )
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import (
-    NullLeadWaker,
     bind_test_execution,
     install_unit_of_work,
     make_agent_runtime,
@@ -111,6 +114,10 @@ _ACTIVATION_ID = UUID("00000000-0000-4000-8000-0000000b0004")
 _ACTIVATION_OWNER = "owner-activation-golden"
 _SHUTDOWN_REQUEST_ID = UUID("00000000-0000-4000-8000-0000000b0005")
 _ADDITIONAL = "审批已通过，可以继续。"
+# 队友转空闲或失败后，入队握手给空闲的 lead 建出的回合。
+_NEXT_LEAD_TURN_ID = UUID("00000000-0000-4000-8000-0000000b0006")
+# 替身团队消息的到达时间（认领按到达先后合并两类输入）。
+_MAIL_AT = datetime(2026, 5, 6, 9, 0, tzinfo=UTC)
 
 # 固定与 .env 无关的配置；主 Agent 的轮次上限按情况另行设置。
 _FIXED_SETTINGS: dict[str, Any] = {
@@ -118,6 +125,7 @@ _FIXED_SETTINGS: dict[str, Any] = {
     "anthropic_model": "claude-env",
     "anthropic_subagent_fast_model": "claude-fast",
     "max_tool_iterations": 3,
+    "team_max_auto_turns": 5,
 }
 
 
@@ -187,7 +195,7 @@ class MainCase:
     turbo_tools 是极速模式放行的工具（现状为空，这里放开 echo，才能观察到最后一轮收起工具）。
     resume 非空时走人工交互恢复：approve / deny 恢复工具审批，answer / cancel 恢复提问。
     compaction_threshold 非空时按该阈值触发压缩。
-    lead_mail 非空时装配真实的 lead 收件箱（第一次排空取到这些消息）并记录回合完成后的唤醒 lead。
+    lead_mail 是 lead 第一个轮次边界认领到的队友消息。
     """
 
     replies: tuple[Reply, ...]
@@ -641,6 +649,11 @@ class _FakeSyncDb:
             return self._world.tool_records.get(ident)
         return None
 
+    @contextmanager
+    def begin_nested(self) -> Iterator[None]:
+        self._world.record("db.begin_nested")
+        yield
+
 
 class _FakeDb:
     """数据库会话替身：记事务动作；按主键读取只服务工具调用记录。
@@ -830,13 +843,36 @@ class _Fakes:
         self.world.record("session.get_for_update", session_id=session_id)
         return self.world.session
 
-    def get_turn(self, turn_id: UUID) -> SimpleNamespace:
+    def get_turn(self, turn_id: UUID) -> SimpleNamespace | None:
         self.world.record("session.get_turn", turn_id=turn_id)
-        return self.world.turn
+        return self.world.turn if turn_id == self.world.turn.id else None
 
-    def get_turn_for_update(self, turn_id: UUID) -> SimpleNamespace:
+    def get_turn_for_update(self, turn_id: UUID) -> SimpleNamespace | None:
         self.world.record("session.get_turn_for_update", turn_id=turn_id)
-        return self.world.turn
+        return self.world.turn if turn_id == self.world.turn.id else None
+
+    def lock_active_turn(self, session_id: int, *, exclusive: bool = False) -> UUID | None:
+        """会话的活跃轮次：恢复人工交互的前半段先锁它（FOR UPDATE）再锁会话行。"""
+        self.world.record("session.lock_active_turn", exclusive=exclusive)
+        return self.world.turn.id
+
+    def lock_pending_inputs(self, session_id: int, limit: int) -> list[Any]:
+        """运行中追加的用户发言：本组情况都没有。"""
+        self.world.record("session.lock_pending_inputs", limit=limit)
+        return []
+
+    def has_pending_input(self, session_id: int) -> bool:
+        self.world.record("session.has_pending_input")
+        return False
+
+    def team_turns_since_user(self, session_id: int) -> int:
+        self.world.record("session.team_turns_since_user")
+        return 0
+
+    def mark_inputs_consumed(self, inputs: list[Any], turn_id: UUID, message_id: int) -> None:
+        self.world.record(
+            "session.mark_inputs_consumed", count=len(inputs), turn_id=turn_id, message_id=message_id
+        )
 
     def update_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
         self.world.record("session.update_status", status=status)
@@ -1208,15 +1244,16 @@ class _Fakes:
 
     # ---- 团队：lead 收件，队友激活的现场、轮次边界、历史追加与周期收尾 ----
 
-    def claim_inbox(self, session_id: int, recipient: str) -> list[Any]:
-        """取出未读即标已读：每次依次返回下一批，取完后为空（lead 收件）。"""
-        self.world.record("team.claim_inbox", recipient=recipient)
-        return self._next_mail()
+    def lock_lead_mail(self, session_id: int, limit: int) -> list[LeadMail]:
+        """会话域认领 lead 的输入时锁住的未读：每次依次返回下一批，取完后为空。"""
+        self.world.record("team.lock_lead_mail", session_id=session_id, limit=limit)
+        return [
+            LeadMail(id=index, created_at=_MAIL_AT, content=mail.content, text=render_team_mail(mail))
+            for index, mail in enumerate(self._next_mail(), start=1)
+        ]
 
-    def claim_lead_inbox(self, session_id: int) -> list[str]:
-        """lead 回合的轮次边界认领收件：每次依次返回下一批（渲染后的文本），取完后为空。"""
-        self.world.record("team.claim_lead_inbox", session_id=session_id)
-        return [render_team_mail(mail) for mail in self._next_mail()]
+    def mark_lead_mail_read(self, mail_ids: list[int]) -> None:
+        self.world.record("team.mark_lead_mail_read", mail_ids=list(mail_ids))
 
     def _next_mail(self) -> list[Any]:
         batch: tuple[Mail, ...] = ()
@@ -1319,12 +1356,14 @@ class _Fakes:
             successor = successor_activation_id(activation_id)
             return CycleEnd(CycleOutcome.HANDOVER, (WakeHint("activation", successor),))
         if outcome is CycleOutcome.IDLE:
-            return CycleEnd(outcome, (LeadWake(_SESSION_ID),))
+            return CycleEnd(outcome, (WakeHint("turn", _NEXT_LEAD_TURN_ID),))
         return CycleEnd(outcome)
 
-    def fail_activation(self, member_id: int, activation_id: UUID, error: str) -> LeadWake:
+    def fail_activation(
+        self, member_id: int, activation_id: UUID, error: str
+    ) -> tuple[WakeHint, ...]:
         self.world.record("team.fail_activation", activation_id=activation_id, error=error)
-        return LeadWake(_SESSION_ID)
+        return (WakeHint("turn", _NEXT_LEAD_TURN_ID),)
 
     # ---- 外围读取与 Stop hook ----
 
@@ -1351,17 +1390,6 @@ class _Fakes:
             return None
         self.continuations -= 1
         return HookOutcome(continuation="[系统检查] 请补充穿衣建议")
-
-
-class _RecordingLeadWaker(NullLeadWaker):
-    """lead 唤醒替身：记入 journal 以固化它与提交的先后。"""
-
-    def __init__(self, world: _World) -> None:
-        super().__init__()
-        self._world = world
-
-    async def wake_lead(self, session_id: int) -> None:
-        self._world.record("team.wake_lead", session_id=session_id)
 
 
 class _FixedDate(date):
@@ -1508,6 +1536,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "turn_watermark": fakes.turn_watermark,
         "set_turn_phase": fakes.set_turn_phase,
         "turn_states": fakes.turn_states,
+        "lock_active_turn": fakes.lock_active_turn,
+        "lock_pending_inputs": fakes.lock_pending_inputs,
+        "has_pending_input": fakes.has_pending_input,
+        "team_turns_since_user": fakes.team_turns_since_user,
+        "mark_inputs_consumed": fakes.mark_inputs_consumed,
     }
     for name, method in session_methods.items():
         monkeypatch.setattr(SessionRepository, name, method)
@@ -1541,8 +1574,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     ):
         monkeypatch.setattr(InteractionService, name, getattr(fakes, name))
     for name in (
-        "claim_inbox",
-        "claim_lead_inbox",
+        "lock_lead_mail",
+        "mark_lead_mail_read",
         "load_activation",
         "begin_round",
         "append_history",
@@ -1560,20 +1593,10 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
 
 
 def _main_runtime(case: MainCase, world: _World) -> AgentRuntime:
-    harness = None
-    if case.lead_mail:
-        # 真实的 lead 收件箱经打桩的 TeamService.claim_inbox 取信并渲染；唤醒 lead 只记录。
-        harness = replace(
-            default_harness(),
-            scoped_tools=(),
-            lead_waker=lambda _harness: _RecordingLeadWaker(world),
-            lead_inbox=TeamLeadInbox,
-        )
     runtime = make_agent_runtime(
         _FakeDb(world),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
-        harness=harness,
         llm=_FakeLLM(world, "agent", "claude-loop", case.replies),  # type: ignore[arg-type]
         memory=_FakeMemory(world, _RECALL if case.recall else None),  # type: ignore[arg-type]
     )
@@ -1605,7 +1628,7 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
             if case.resume is not None:
                 result = await runtime._produce_resume(_SESSION_ID, _REQUEST_ID)
             else:
-                result = await runtime._produce(_SESSION_ID, _TURN_ID, _USER_CONTENT)
+                result = await runtime._produce(_SESSION_ID, _TURN_ID)
         except Exception as exc:  # noqa: BLE001  异常本身也是观测项
             result = _error(exc)
     return _main_observation(world, logs, result)

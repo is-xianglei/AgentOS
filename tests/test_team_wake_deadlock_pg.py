@@ -2,10 +2,11 @@
 
 复现 docs/team-wake-lead-deadlock.md：旧实现的周期事务插入 tool_calls 后对会话行持 KEY SHARE，周期里
 SendMessage 给 lead 若同步等唤醒（新事务锁会话行），等待环有一条边在 Python 里，数据库检测不到。
-第 5 步起队友激活的每一步是独立的工作单元，SendMessage 是事务型工具，唤醒以提示交给调度器：
+第 5 步起队友激活的每一步是独立的工作单元，SendMessage 是事务型工具，唤醒以提示交给调度器；第 7 步起给 lead
+的消息走入队握手（§8.3），不锁会话行：lead 有活跃回合由它认领，没有则建 queued 回合，终态脚本认领回合期间到达的：
 - 真实队友激活（真实队友执行体 + 模型替身）回信 lead：lead 空闲、lead 回合执行中、关停握手；
 - lead 回合的长事务里（已插 tool_calls）给成员发消息，调度器认领出激活；
-- 唤醒取会话行锁用 SKIP LOCKED，行被别的事务锁着立即放弃；
+- 入队不等会话行：别的事务持会话行锁时，回信 lead 照常建出 queued 回合；
 - 子表插入持 KEY SHARE 时，会话状态机对会话行的加锁不被挡住。
 连接设 lock_timeout 兜底：回归时锁等待到点报错，不让测试连接一直挂着；结束时物理删除测试数据。
 """
@@ -26,9 +27,10 @@ from harness.domain.tool import ToolContext
 from runtime.team import TeamRuntime
 from session.actions import DatabaseSessionStore
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
-from session.service import SessionService
+from session.service import SessionService, successor_turn_id
 from team.models import TeamMemberRecord, TeamMessageRecord
 from team.service import TeamService
+from tests.fixtures.lead_turns import start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import TeamPg, apply_tool, insert_tool_call, team_pg_env
 
@@ -95,14 +97,11 @@ async def _spawn_reviewer(env: TeamPg) -> None:
 async def _start_lead_turn(env: TeamPg) -> uuid.UUID:
     """lead 回合执行中：会话 running，轮次持有租约，均已提交。"""
     async with env.sessions() as db:
-        store = DatabaseSessionStore(db)
-        session = await db.run_sync(
-            lambda sync_db: SessionService(sync_db).mark_running(env.session_id)
+        turn_id = await start_lead_turn(
+            db, env.session_id, env.user_id, env.workspace_id, "派活", LEAD_OWNER
         )
-        turn, _ = await store.start_turn(session, env.user_id, env.workspace_id, "派活")
-        await store.claim_turn_lease(turn.id, LEAD_OWNER, 60.0)
         await db.commit()
-        return turn.id
+        return turn_id
 
 
 async def _wait_lead_mail(env: TeamPg, content: str) -> None:
@@ -119,10 +118,9 @@ async def _wait_lead_mail(env: TeamPg, content: str) -> None:
         await asyncio.sleep(0.05)
 
 
-async def _lead_turn_until_reply(
-    env: TeamPg, runtime: TeamRuntime, turn_id: uuid.UUID, ready: asyncio.Event
-) -> None:
-    """模拟执行中的 lead 回合：长事务里写过消息（持 KEY SHARE），收到回信后收尾，提交后再唤醒。"""
+async def _lead_turn_until_reply(env: TeamPg, turn_id: uuid.UUID, ready: asyncio.Event) -> None:
+    """模拟执行中的 lead 回合：事务里写过消息（持 KEY SHARE），收到回信后走终态（锁轮次、完成、认领
+    越过最后一个边界的输入建后继回合），同一事务提交。"""
     async with env.sessions() as db:
         store = DatabaseSessionStore(db)
         reply = await store.add_message(
@@ -130,11 +128,8 @@ async def _lead_turn_until_reply(
         )
         ready.set()
         await _wait_lead_mail(env, "得体")
-        session, turn = await store.lock_owned_turn(env.session_id, turn_id, LEAD_OWNER)
-        await store.mark_turn_status(turn, "completed", completed_message_id=reply.id)
-        await store.set_status(session, "idle")
+        await RunSyncProxy(db, SessionService).complete_turn(env.session_id, turn_id, reply.id)
         await db.commit()
-    await runtime.wake_lead(env.session_id)
 
 
 async def _team_turns(env: TeamPg) -> list[tuple[uuid.UUID, str]]:
@@ -173,7 +168,7 @@ async def test_teammate_reply_inside_cycle_starts_auto_turn_for_idle_lead(env) -
 
     member = await _member(env)
     assert member.status == "idle"
-    # 回信的唤醒提示经调度器转给 wake_lead：会话空闲，起了一个自动回合，起始消息里有这条回信。
+    # 回信入队：lead 空闲，建了 queued 自动回合（起始消息里有这条回信），调度器随即认领。
     ((turn_id, content),) = await _team_turns(env)
     assert "得体" in content
     assert env.lead_turns == [turn_id]
@@ -184,7 +179,7 @@ async def test_teammate_reply_while_lead_turn_runs_lets_both_finish(env) -> None
     runtime = env.team_runtime(_ScriptedLLM(_reply_to_lead("得体")))
     turn_id = await _start_lead_turn(env)
     ready = asyncio.Event()
-    lead = asyncio.create_task(_lead_turn_until_reply(env, runtime, turn_id, ready))
+    lead = asyncio.create_task(_lead_turn_until_reply(env, turn_id, ready))
     await ready.wait()
 
     await _within(
@@ -192,12 +187,15 @@ async def test_teammate_reply_while_lead_turn_runs_lets_both_finish(env) -> None
         LIMIT_SECONDS,
         "lead 回合执行中队友回信",
     )
+    await _within(env.settle(runtime), LIMIT_SECONDS, "后继回合的认领")
 
     async with env.sessions() as db:
         turn = await db.get(SessionTurnRecord, turn_id)
         assert turn is not None and turn.status == "completed"
-    # 回信到达时 lead 正忙，唤醒放弃；lead 收尾提交后再唤醒一次，起了自动回合。
+    # 回信到达时 lead 正忙：入队对活跃回合取 KEY SHARE，交给它；回合越过了最后一个边界，终态脚本认领回信
+    # 建了确定性 ID 的后继回合（origin=team），调度器认领。
     ((team_turn_id, content),) = await _team_turns(env)
+    assert team_turn_id == successor_turn_id(turn_id)
     assert "得体" in content
     assert env.lead_turns == [team_turn_id]
 
@@ -264,7 +262,7 @@ async def test_lead_message_inside_turn_starts_member_activation(env) -> None:
         s=env.session_id,
     )
     assert [row.status for row in activations] == ["completed", "completed"]
-    # lead 回合仍在执行：队友转空闲后的通知留给回合自己收，不起自动回合。
+    # lead 回合仍在执行：队友转空闲后的通知交给活跃回合（入队握手），不建新回合。
     assert env.lead_turns == []
     async with env.sessions() as db:
         assert (await DatabaseSessionStore(db).get_required(env.session_id)).status == "running"
@@ -274,32 +272,33 @@ async def test_lead_message_inside_turn_starts_member_activation(env) -> None:
 # ---------- 会话行加锁 ----------
 
 
-async def test_team_turn_admission_skips_session_row_locked_elsewhere(env) -> None:
+async def test_reply_to_idle_lead_is_not_blocked_by_session_row_lock(env) -> None:
+    """别的事务持会话行 FOR UPDATE（最强的行锁）时，回信 lead 的入队握手照常完成：插入输入、取活跃轮次、
+    建 queued 回合都不等会话行（只有写会话状态那一步要等，持锁方提交后随即完成，不会成环）。"""
+    await _spawn_reviewer(env)
+    uow = env.harness().unit_of_work(NullStreamBus())
+    ctx = ToolContext(
+        session_id=env.session_id,
+        principal_name="reviewer",
+        profile="teammate",
+        user_id=env.user_id,
+        workspace_id=env.workspace_id,
+    )
+    args = SendMessageInput(sender="reviewer", recipient="lead", content="看完了")
     async with env.sessions() as holder:
-        # 别的事务正在改会话状态（如 lead 回合收尾），对会话行持 FOR NO KEY UPDATE。
         await holder.execute(
-            select(SessionRecord.id)
-            .where(SessionRecord.id == env.session_id)
-            .with_for_update(key_share=True)
+            select(SessionRecord.id).where(SessionRecord.id == env.session_id).with_for_update()
         )
-        async with env.sessions() as db:
-            skipped = await _within(
-                DatabaseSessionStore(db).lock_for_team_turn(env.session_id, max_auto_turns=5),
-                LOCK_LIMIT_SECONDS,
-                "唤醒路径取会话行锁",
-            )
-            await db.rollback()
+        sending = asyncio.create_task(uow.write(None, apply_tool, SendMessageTool(), args, ctx))
+        await asyncio.sleep(0.3)
         await holder.rollback()
+    await _within(sending, LOCK_LIMIT_SECONDS, "持锁方释放后回信 lead")
+
+    ((turn_id, content),) = await _team_turns(env)
+    assert "看完了" in content
     async with env.sessions() as db:
-        store = DatabaseSessionStore(db)
-        admitted = await store.lock_for_team_turn(env.session_id, max_auto_turns=5)
-        admitted_id = admitted.id if admitted is not None else None
-        await db.rollback()
-
-    assert skipped is None
-    # 锁释放后照常准入。
-    assert admitted_id == env.session_id
-
+        turn = await db.get(SessionTurnRecord, turn_id)
+        assert turn is not None and (turn.status, turn.phase) == ("queued", "queued")
 
 async def test_child_row_insert_does_not_block_session_state_locks(env) -> None:
     turn_id = await _start_lead_turn(env)

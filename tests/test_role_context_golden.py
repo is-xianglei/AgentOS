@@ -13,6 +13,9 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 换成逐个工作单元的记账，队友写回的历史改记在轮次边界与历史追加里；发给模型的系统指令、消息与工具不变。
 §18 第 6 步按 CLAUDE.md 第 12 条重新生成主 Agent 与写快照的压缩情况：主循环改由 lead 执行体驱动，读写都经
 工作单元网关（读脚本、带轮次围栏的写与阶段推进），压缩快照改经条件写回脚本；发给模型的请求与返回值不变。
+§18 第 7 步按 CLAUDE.md 第 12 条重新生成：轮次边界改为合并认领用户发言与 lead 收件（会话域的输入队列），
+主 Agent 情况的事务记录随之变化；队友转空闲时给 lead 的提示从 LeadWake 换成入队握手建出的 lead 回合的 WakeHint。
+系统指令、消息与工具不变。
 """
 
 import hashlib
@@ -58,7 +61,7 @@ from harness.domain.roles.subagent import GLOBAL_SUBAGENT_DENIED_TOOLS, AgentTyp
 from harness.domain.tool import ShellAccess
 from hooks import HookEvent, HookOutcome, HookRegistry
 from plan.service import PlanService
-from core.wake import LeadWake
+from core.wake import WakeHint
 from runtime.subagent import TeammateLaunch
 from runtime.scripts.turn import save_turn_snapshot
 from runtime.teammate import ActivationRef
@@ -103,6 +106,7 @@ _FIXED_SETTINGS: dict[str, Any] = {
     "anthropic_model": "claude-env",
     "anthropic_subagent_fast_model": "claude-fast",
     "max_tool_iterations": 3,
+    "team_max_auto_turns": 5,
 }
 
 # ---------- 组装输入（字面量的输入，不许改） ----------
@@ -672,6 +676,8 @@ def _row(message_id: int, role: str, content: Any, turn_id: UUID | None = None) 
 
 
 _STARTED_MESSAGE_ID = 41
+# 队友转空闲后，入队握手给空闲的 lead 建出的回合。
+_NEXT_LEAD_TURN_ID = UUID("00000000-0000-4000-8000-0000000f0004")
 _TEAM_TASK = SimpleNamespace(id=21, subject="补充风险", description="写风险一节")
 
 
@@ -851,9 +857,14 @@ class _Fakes:
         self.history_rows.extend(rows)
         self.world.record("team.append_history", rows=list(rows), phase=phase)
 
-    def claim_lead_inbox(self, session_id: int) -> list[str]:
+    def lock_pending_inputs(self, session_id: int, limit: int) -> list[Any]:
+        """lead 回合的轮次边界认领运行中追加的用户发言：主 Agent 情况都没有。"""
+        self.world.record("session.lock_pending_inputs", limit=limit)
+        return []
+
+    def lock_lead_mail(self, session_id: int, limit: int) -> list[Any]:
         """lead 回合的轮次边界认领队友收件：主 Agent 情况都没有收件。"""
-        self.world.record("team.claim_lead_inbox", session_id=session_id)
+        self.world.record("team.lock_lead_mail", session_id=session_id, limit=limit)
         return []
 
     def member_status(self, session_id: int, name: str) -> str:
@@ -865,11 +876,13 @@ class _Fakes:
     ) -> CycleEnd:
         """周期收尾：没有更多未读，转空闲。"""
         self.world.record("team.end_cycle", report=report, last_cycle=last_cycle)
-        return CycleEnd(CycleOutcome.IDLE, (LeadWake(_SESSION_ID),))
+        return CycleEnd(CycleOutcome.IDLE, (WakeHint("turn", _NEXT_LEAD_TURN_ID),))
 
-    def fail_activation(self, member_id: int, activation_id: UUID, error: str) -> LeadWake:
+    def fail_activation(
+        self, member_id: int, activation_id: UUID, error: str
+    ) -> tuple[WakeHint, ...]:
         self.world.record("team.fail_activation", error=error)
-        return LeadWake(_SESSION_ID)
+        return (WakeHint("turn", _NEXT_LEAD_TURN_ID),)
 
     def run_create(
         self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
@@ -977,6 +990,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "get_turn",
         "set_turn_phase",
         "turn_states",
+        "lock_pending_inputs",
     ):
         monkeypatch.setattr(SessionRepository, name, getattr(fakes, name))
     monkeypatch.setattr(SkillService, "get_catalog", fakes.get_catalog)
@@ -989,7 +1003,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "member_status",
         "end_cycle",
         "fail_activation",
-        "claim_lead_inbox",
+        "lock_lead_mail",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     monkeypatch.setattr(SubAgentRunRepository, "create", fakes.run_create)

@@ -22,6 +22,7 @@ from runtime.scripts import turn as turn_scripts
 from runtime.scripts.calls import RunCall, TurnResults
 from runtime.scripts.turn import SuspendedInteraction, SuspendRequest
 from session.service import (
+    RoundInputs,
     SessionView,
     TurnContext,
     TurnMessage,
@@ -180,20 +181,28 @@ class InMemoryUnitOfWork:
         self,
         session_id: int,
         turn_id: UUID,
-        claim_inbox: bool,
+        claim_team: bool,
         offset: int | None,
-    ) -> Outcome[tuple[str, ...]]:
+    ) -> Outcome[RoundInputs]:
+        """排队的用户发言原文在前，lead 收件合成一个 <team-inbox> 块在后，合成一条 user 消息入史。"""
+        inputs = [item for item in self.store.pending_inputs if item[1] == session_id]
+        self.store.pending_inputs = [
+            item for item in self.store.pending_inputs if item[1] != session_id
+        ]
         mails: list[str] = []
-        if claim_inbox and self.lead_mails:
+        if claim_team and self.lead_mails:
             mails = self.lead_mails.pop(0)
+        segments = [content for _, _, content in inputs]
         if mails:
+            segments.append(render_lead_inbox(mails))
+        if segments:
             await self.store.add_message(
                 session_id,
                 "user",
-                UserMessage(text=render_lead_inbox(mails)).to_content(),
+                UserMessage(text="\n\n".join(segments)).to_content(),
                 turn_id=turn_id,
             )
-        return Outcome(tuple(mails))
+        return Outcome(RoundInputs(user_inputs=len(inputs), team_mails=len(mails)))
 
     async def _w_append_turn_message(
         self,
@@ -274,7 +283,7 @@ class InMemoryUnitOfWork:
         memory_turn: Any,
     ) -> Outcome[Any]:
         turn = await self.store.get_turn_required(turn_id)
-        await self.store.mark_turn_status(turn, "completed", completed_message_id)
+        turn.status, turn.completed_message_id = "completed", completed_message_id
         session = await self.store.get_required(session_id)
         session.status = "idle"
         ticket = None

@@ -1,9 +1,10 @@
 """调度器的单元契约（docs/short-transaction-design.md §9），不连数据库：认领网关与启动方用替身。
 
-- hint 只置位：给 lead 的提示记下会话，下一轮转给 wake_lead（第 7 步删除），激活提示只唤醒循环；
-- 认领额度 = 本进程上限 − 执行中的数量，额度为 0 时不认领；先认领租约过期的 lead 回合（第 6 步），
+- hint 只置位，不做 I/O；
+- 认领额度 = 本进程上限 − 执行中的数量，额度为 0 时不认领；先认领 lead 回合（queued 与租约过期的），
   剩余额度认领激活；
-- 认领到的回合与激活逐个启动，尝试到上限的回合补写 run_end，尝试到上限而失败的激活交给 wake_lead；
+- 认领到的回合与激活逐个启动；认领脚本就地收尾的回合补写 run_end，收尾建出后继回合或尝试到上限的激活
+  给 lead 留了通知（入队建出回合）时置位提示，下一轮立即认领；
 - lifespan 接线：yield 前启动；退出时先停认领，再停接收与本进程执行。
 """
 
@@ -13,10 +14,10 @@ from typing import Any
 
 import pytest
 
-from core.wake import LeadWake, WakeHint
+from core.wake import WakeHint
+from harness.app.session_port import TurnTermination
 from runtime import scheduler as scheduler_module
 from runtime.scheduler import RunScheduler
-from harness.app.session_port import TurnTermination
 from session.service import TurnClaim, TurnClaims
 from team.service import ActivationClaim, ActivationClaims
 
@@ -44,16 +45,12 @@ class _Recorder:
     def __init__(self) -> None:
         self.launched: list[uuid.UUID] = []
         self.turns: list[uuid.UUID] = []
-        self.woken: list[int] = []
 
     async def launch_activation(self, claim: ActivationClaim) -> None:
         self.launched.append(claim.activation_id)
 
     async def launch_turn(self, claim: TurnClaim) -> None:
         self.turns.append(claim.turn_id)
-
-    async def wake_lead(self, session_id: int) -> None:
-        self.woken.append(session_id)
 
 
 def _scheduler(uow: _Uow, max_local: int = 3) -> RunScheduler:
@@ -78,23 +75,25 @@ def _claim() -> ActivationClaim:
     )
 
 
-async def test_round_forwards_lead_hints_then_claims_within_capacity(
+async def test_round_claims_within_capacity_and_rehints_lead_turns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     claim = _claim()
-    uow = _Uow(ActivationClaims(claims=(claim,), lead_wakes=(LeadWake(9),)))
+    lead_turn = WakeHint("turn", uuid.uuid4())
+    uow = _Uow(ActivationClaims(claims=(claim,), wake=(lead_turn,)))
     scheduler = _scheduler(uow)
     recorder = _Recorder()
     monkeypatch.setattr(scheduler_module, "local_execution_count", lambda: 1)
 
-    scheduler.hint(LeadWake(7))
-    scheduler.hint(LeadWake(7))
     scheduler.hint(WakeHint("activation", claim.activation_id))
-    claimed = await scheduler.run_once(recorder, recorder)
+    assert scheduler._event.is_set()
+    scheduler._event.clear()
+    claimed = await scheduler.run_once(recorder)
 
     assert claimed == 1
-    assert recorder.woken == [7, 9]
     assert recorder.launched == [claim.activation_id]
+    # 尝试到上限的激活给 lead 留了通知、入队建了回合：置位提示，下一轮认领它。
+    assert scheduler._event.is_set()
     # 上限 3、执行中 1：这一轮至多认领 2 个，先认领回合（没有），剩下的额度认领激活。
     assert [(name, len(owners)) for name, owners in uow.owners] == [
         ("claim_turns", 2),
@@ -105,7 +104,7 @@ async def test_round_forwards_lead_hints_then_claims_within_capacity(
 async def test_round_claims_expired_turns_first_and_writes_run_end_for_crash_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """租约过期的回合先认领续跑；尝试到上限的回合已在认领脚本里收尾，这里补写 run_end；剩余额度给激活。"""
+    """回合先认领；尝试到上限的回合已在认领脚本里收尾，这里补写 run_end；剩余额度给激活。"""
     turn = TurnClaim(
         turn_id=uuid.uuid4(),
         session_id=1,
@@ -115,7 +114,8 @@ async def test_round_claims_expired_turns_first_and_writes_run_end_for_crash_loo
         attempt=2,
         start_offset=10,
     )
-    stopped = TurnTermination(uuid.uuid4(), 2, "failed", "failed", 30)
+    successor = WakeHint("turn", uuid.uuid4())
+    stopped = TurnTermination(uuid.uuid4(), 2, "failed", "running", 30, (successor,))
     uow = _Uow(ActivationClaims(claims=(_claim(),)), TurnClaims((turn,), (stopped,)))
     scheduler = _scheduler(uow, max_local=2)
     recorder = _Recorder()
@@ -127,9 +127,11 @@ async def test_round_claims_expired_turns_first_and_writes_run_end_for_crash_loo
     monkeypatch.setattr(scheduler_module, "local_execution_count", lambda: 0)
     monkeypatch.setattr(scheduler_module, "write_detached_run_end", _run_end)
 
-    assert await scheduler.run_once(recorder, recorder) == 2
+    assert await scheduler.run_once(recorder) == 2
     assert recorder.turns == [turn.turn_id]
     assert ended == [(stopped.turn_id, False)]
+    # 收尾时有未消费输入建了后继回合：置位提示，下一轮立即认领。
+    assert scheduler._event.is_set()
     assert [(name, len(owners)) for name, owners in uow.owners] == [
         ("claim_turns", 2),
         ("claim_activations", 1),
@@ -141,7 +143,7 @@ async def test_no_claim_when_local_executions_are_full(monkeypatch: pytest.Monke
     scheduler = _scheduler(uow, max_local=2)
     monkeypatch.setattr(scheduler_module, "local_execution_count", lambda: 2)
 
-    assert await scheduler.run_once(_Recorder(), _Recorder()) == 0
+    assert await scheduler.run_once(_Recorder()) == 0
     assert uow.owners == []
 
 

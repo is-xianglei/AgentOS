@@ -2,7 +2,7 @@
 
 全程 Fake/monkeypatch,不碰真实数据库与 LLM:
 - 三种编排器的输入形状、并发隔离、汇总/路由与失败语义;
-- SessionService.prepare_for_message 的 Workflow 锁定规则与 effective_workflow_id 判据。
+- 发消息准入（SessionService._session_for_message）的 Workflow 锁定规则与 effective_workflow_id 判据。
 """
 
 import asyncio
@@ -27,6 +27,7 @@ from core.events import (
     WorkflowProgressInfo,
     WorkflowProgressStatus,
 )
+from core.wake import WakeHint
 from harness.app.ports import ModelEventKind, ModelSettings, ModelStreamEvent, ModelTurnResult
 from harness.domain.context import Context
 from runtime.workflow import (
@@ -921,11 +922,14 @@ class _FakeSession:
     status: str = "idle"
     agent_id: int | None = None
     workflow_id: int | None = None
+    team_definition_id: int | None = None
+    user_id: int = _USER_ID
+    workspace_id: int = _WORKSPACE_ID
 
 
 @dataclass
 class _FakeSessionRepo:
-    """只覆盖 prepare_for_message 链路用到的仓储方法。"""
+    """只覆盖准入取会话一步用到的仓储方法。"""
 
     session: _FakeSession | None = None
     created: list[dict[str, Any]] = field(default_factory=list)
@@ -959,8 +963,22 @@ def _session_service(repo: _FakeSessionRepo) -> SessionService:
     return service
 
 
+def _prepare(service: SessionService, session_id: int | None, *args: Any, **kwargs: Any) -> Any:
+    """准入的取会话与校验一步（入队握手之前）：不加会话行锁、不改状态。"""
+    content, user_id, workspace_id = args
+    return service._session_for_message(
+        session_id,
+        content,
+        user_id,
+        workspace_id,
+        kwargs.get("agent_id"),
+        kwargs.get("workflow_id"),
+        kwargs.get("team_definition_id"),
+    )
+
+
 def _install_domain_fakes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """替换 prepare_for_message 内局部导入的 WorkflowService / AgentDefinitionService,记录复检调用。"""
+    """替换准入里局部导入的 WorkflowService / AgentDefinitionService,记录复检调用。"""
     calls = SimpleNamespace(workflow=[], agent=[])
 
     class _FakeWorkflowService:
@@ -992,7 +1010,7 @@ async def test_prepare_new_session_with_workflow_checks_and_locks(
     repo = _FakeSessionRepo()
     service = _session_service(repo)
 
-    session = service.prepare_for_message(
+    session = _prepare(service,
         None, _QUESTION, _USER_ID, _WORKSPACE_ID, workflow_id=_WORKFLOW_ID
     )
 
@@ -1001,7 +1019,7 @@ async def test_prepare_new_session_with_workflow_checks_and_locks(
     assert repo.created[0]["workflow_id"] == _WORKFLOW_ID
     assert repo.created[0]["agent_id"] is None
     assert session.workflow_id == _WORKFLOW_ID
-    assert session.status == "running"
+    assert session.status == "idle"
 
 
 async def test_prepare_existing_workflow_session_rechecks_without_workflow_id(
@@ -1012,10 +1030,10 @@ async def test_prepare_existing_workflow_session_rechecks_without_workflow_id(
     repo = _FakeSessionRepo(session=_FakeSession(workflow_id=_WORKFLOW_ID))
     service = _session_service(repo)
 
-    session = service.prepare_for_message(_SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID)
+    session = _prepare(service, _SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID)
 
     assert calls.workflow == [_WORKFLOW_ID]
-    assert session.status == "running"
+    assert session is repo.session
 
 
 def test_effective_workflow_id_falls_back_to_locked_session() -> None:
@@ -1035,8 +1053,8 @@ async def test_prepare_plain_agent_request_never_touches_workflow(
     repo = _FakeSessionRepo(session=_FakeSession(agent_id=3))
     service = _session_service(repo)
 
-    service.prepare_for_message(_SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID, agent_id=3)
-    _session_service(_FakeSessionRepo()).prepare_for_message(
+    _prepare(service, _SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID, agent_id=3)
+    _prepare(_session_service(_FakeSessionRepo()),
         None, _QUESTION, _USER_ID, _WORKSPACE_ID
     )
 
@@ -1052,7 +1070,7 @@ async def test_prepare_rejects_agent_and_workflow_together(
     service = _session_service(_FakeSessionRepo())
 
     with pytest.raises(AgentException) as exc_info:
-        service.prepare_for_message(
+        _prepare(service,
             None, _QUESTION, _USER_ID, _WORKSPACE_ID, agent_id=1, workflow_id=_WORKFLOW_ID
         )
 
@@ -1070,7 +1088,7 @@ async def test_prepare_rejects_switching_workflow_on_existing_session(
 
     for service in (locked_workflow, locked_agent):
         with pytest.raises(AgentException) as exc_info:
-            service.prepare_for_message(
+            _prepare(service,
                 _SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID, workflow_id=_WORKFLOW_ID
             )
         assert exc_info.value.status_code == 409
@@ -1176,7 +1194,7 @@ async def test_send_message_second_round_without_workflow_id_still_dispatches_wo
 
     assert workflow_rt.constructed == 1 and agent_rt.constructed == 0
     assert workflow_rt.run_kwargs == [{"workflow_id": _WORKFLOW_ID}]
-    # 已有会话不再前置复检,复检由 Service 的 prepare_for_message 负责。
+    # 已有会话不再前置复检,复检由 Service 的准入负责。
     assert checks == []
 
 
@@ -1243,7 +1261,7 @@ class _FakeTurn:
 
 
 class _FakeRuntimeSessionService:
-    """替身 SessionService:记录 _produce 的持久化调用序列。"""
+    """替身 SessionService:记录准入与 _produce 的持久化调用序列。"""
 
     def __init__(self) -> None:
         self.session = _FakeSession(status="running", workflow_id=_WORKFLOW_ID)
@@ -1251,25 +1269,19 @@ class _FakeRuntimeSessionService:
         self.messages: list[tuple[str, Any]] = []
         self.turn_statuses: list[str] = []
         self.session_statuses: list[str] = []
-        self.prepare_kwargs: dict[str, Any] = {}
+        self.admit_kwargs: dict[str, Any] = {}
+        self.owners: list[str] = []
 
-    async def set_status(self, session: Any, status: str) -> Any:
-        self.session_statuses.append(status)
-        return session
-
-    async def get(self, session_id: int) -> Any:
-        return self.session
-
-    async def get_turn(self, turn_id: Any) -> Any:
-        return self.turn
-
-    async def prepare_for_message(self, session_id, content, user_id, workspace_id, **kwargs):
-        self.prepare_kwargs = kwargs
-        return SimpleNamespace(id=_SESSION_ID, title="标题", status="running")
-
-    async def claim_turn_lease(self, turn_id, owner, lease_seconds):
-        self.claimed = (turn_id, owner)
-        return 0
+    async def admit_message(self, session_id, content, user_id, workspace_id, **kwargs):
+        self.admit_kwargs = kwargs
+        self.messages.append(("user", content))
+        return SimpleNamespace(
+            session=SimpleNamespace(id=_SESSION_ID, title="标题", status="running"),
+            turn_id=self.turn.id,
+            start_offset=0,
+            input_id=None,
+            wake=(WakeHint("turn", self.turn.id),),
+        )
 
     async def get_required(self, session_id):
         return SimpleNamespace(id=_SESSION_ID, title="标题", status="running")
@@ -1277,18 +1289,21 @@ class _FakeRuntimeSessionService:
     async def get_turn_required(self, turn_id):
         return self.turn
 
-    async def start_turn(self, session, user_id, workspace_id, content):
-        self.messages.append(("user", content))
-        return self.turn, SimpleNamespace(id=1)
-
     async def add_message(self, session_id, role, content, turn_id=None, provider=None, model=None):
         self.messages.append((role, content))
         return SimpleNamespace(id=2)
 
-    async def mark_turn_status(self, turn, status, completed_message_id=None):
-        self.turn_statuses.append(status)
-        turn.status = status
-        return turn
+    async def complete_workflow_turn(self, session_id, turn_id, owner, completed_message_id):
+        self.owners.append(owner)
+        self.turn_statuses.append("completed")
+        self.session_statuses.append("idle")
+        return ()
+
+    async def fail_workflow_turn(self, session_id, turn_id, owner):
+        self.owners.append(owner)
+        self.turn_statuses.append("failed")
+        self.session_statuses.append("failed")
+        return ()
 
 
 def _make_runtime(
@@ -1311,28 +1326,28 @@ def _make_runtime(
     return runtime, db, session_service
 
 
-async def test_runtime_start_commits_admission_before_launching_background_execution(
+async def test_runtime_start_commits_admission_then_hints_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """准入:落 user 消息 → 建 Turn → 认领租约 → 提交,之后才启动后台执行。"""
+    """准入:发言入队建 queued 回合 → 校验模型配置 → 提交 → 把唤醒提示交给调度器;不在请求里启动执行。"""
     runtime, db, session_service = _make_runtime(monkeypatch, None)
     launched: list[dict[str, Any]] = []
+    hinted: list[WakeHint] = []
+    runtime.hints = SimpleNamespace(hint=hinted.append)
 
     async def _fake_launch(**kwargs: Any) -> Any:
-        db.log.append("launch")
         launched.append(kwargs)
-        return SimpleNamespace(turn_id=kwargs["turn_id"])
 
     monkeypatch.setattr("runtime.workflow.launch_turn_execution", _fake_launch)
 
     handle = await runtime.start(None, _QUESTION, workflow_id=_WORKFLOW_ID)
 
-    assert session_service.prepare_kwargs == {"workflow_id": _WORKFLOW_ID}
+    assert session_service.admit_kwargs == {"workflow_id": _WORKFLOW_ID}
     assert session_service.messages == [("user", _QUESTION)]
-    assert session_service.claimed[0] == session_service.turn.id
-    assert db.log == ["commit", "launch"]
-    assert launched[0]["owner"] == session_service.claimed[1]
-    assert handle.turn_id == session_service.turn.id
+    assert db.log == ["commit"]
+    assert hinted == [WakeHint("turn", session_service.turn.id)]
+    assert launched == []
+    assert (handle.turn_id, handle.input_id) == (session_service.turn.id, None)
 
 
 async def test_runtime_produce_commits_final_state_and_emits_events(
@@ -1346,10 +1361,12 @@ async def test_runtime_produce_commits_final_state_and_emits_events(
         return OrchestrationResult(text="最终回答", provider="anthropic", model="m")
 
     runtime, db, session_service = _make_runtime(monkeypatch, _run)
+    runtime.lease_owner = "owner-w"
 
     await runtime._produce(_SESSION_ID, session_service.turn.id, _QUESTION, _WORKFLOW_ID)
 
     assert db.commits == 1 and db.rollbacks == 0
+    assert session_service.owners == ["owner-w"]
     assert session_service.messages[-1] == ("assistant", [{"kind": "text", "text": "最终回答"}])
     assert session_service.turn_statuses == ["completed"]
     assert session_service.session_statuses == ["idle"]
@@ -1366,18 +1383,19 @@ async def test_runtime_run_marks_failed_and_emits_error_on_orchestrator_exceptio
         raise AgentException.message("并行编排的全部成员均执行失败", {"workflow_id": _WORKFLOW_ID})
 
     runtime, db, session_service = _make_runtime(monkeypatch, _run)
-    marked: list[tuple[Any, Any, str]] = []
-    original = runtime._mark_abnormal_end
+    runtime.lease_owner = "owner-w"
+    marked: list[tuple[Any, Any]] = []
+    original = runtime._mark_failed
 
-    async def _spy(session_id, turn_id, turn_status):
-        marked.append((session_id, turn_id, turn_status))
-        await original(session_id, turn_id, turn_status)
+    async def _spy(session_id, turn_id):
+        marked.append((session_id, turn_id))
+        await original(session_id, turn_id)
 
-    monkeypatch.setattr(runtime, "_mark_abnormal_end", _spy)
+    monkeypatch.setattr(runtime, "_mark_failed", _spy)
 
     await runtime._produce(_SESSION_ID, session_service.turn.id, _QUESTION, _WORKFLOW_ID)
 
-    assert marked == [(_SESSION_ID, session_service.turn.id, "failed")]
+    assert marked == [(_SESSION_ID, session_service.turn.id)]
     assert db.rollbacks == 1
     assert session_service.turn_statuses == ["failed"]
     assert session_service.session_statuses == ["failed"]

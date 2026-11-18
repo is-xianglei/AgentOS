@@ -1,7 +1,7 @@
 """主 Agent 的回合循环：组装本回合的角色与工具，按 LeadLoopPolicy 跑共用的 ReAct 骨架。
 
 执行体（runtime/lead.py 的 LeadExecution）不持有数据库会话，循环的每一步都是一个带轮次围栏的工作单元
-（docs/short-transaction-design.md §6.2）：轮次边界认领队友收件并把阶段推进到 model、assistant 消息落库时
+（docs/short-transaction-design.md §6.2）：轮次边界认领用户发言与队友收件并把阶段推进到 model、assistant 消息落库时
 阶段推进到 tools 或 finalizing、Stop hook 要求续跑的 user 消息、工具调用的账本与结果行；上下文经读脚本加载，
 压缩在事务外调模型、按读到的快照条件写回。模型调用、Hook 与 I/O 型工具都在事务之外。
 """
@@ -107,10 +107,10 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._stop_reason: str | None = None
 
     async def before_round(self, loop_round: LoopRound) -> None:
-        # 轮次边界：认领 lead 收件（至多 20 条、2 万字）合并成一条用户消息入史，阶段推进到 model，
-        # 同一次提交；一经认领即在历史里，回合失败、取消都不重投递。极速模式不收件，只推进阶段。
+        # 轮次边界：认领运行中追加的用户发言与 lead 收件（合计至多 20 条、2 万字）合并成一条用户消息入史，
+        # 阶段推进到 model，同一次提交；一经认领即在历史里，回合失败、取消都不重投递。极速模式不收队友消息。
         execution = self._execution
-        mails = await execution.uow.write(
+        claimed = await execution.uow.write(
             execution.fence(),
             begin_turn_round,
             self._session_id,
@@ -118,16 +118,24 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             not self._turbo,
             execution.offset(),
         )
-        if not mails:
-            return
-        logger.info(
-            "lead 收到队友消息",
-            extra={
-                "session_id": self._session_id,
-                "turn_id": str(self._turn.id),
-                "count": len(mails),
-            },
-        )
+        if claimed.user_inputs:
+            logger.info(
+                "lead 回合认领了运行中追加的用户发言",
+                extra={
+                    "session_id": self._session_id,
+                    "turn_id": str(self._turn.id),
+                    "count": claimed.user_inputs,
+                },
+            )
+        if claimed.team_mails:
+            logger.info(
+                "lead 收到队友消息",
+                extra={
+                    "session_id": self._session_id,
+                    "turn_id": str(self._turn.id),
+                    "count": claimed.team_mails,
+                },
+            )
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         # 极速模式不压缩；只压缩当前 Turn 之前的历史，原始请求和本轮工具轨迹始终完整保留。

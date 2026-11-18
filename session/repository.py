@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, DateTime, and_, desc, func, or_, select, update
+from sqlalchemy import ColumnElement, DateTime, and_, case, desc, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import RunLease
@@ -10,7 +10,14 @@ from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
 from memory.models import TurnMemoryContextRecord
 from permission.models import PermissionRuleRecord
 from plan.models import SessionPlanRecord
-from session.models import SessionMessage, SessionRecord, SessionSnapshot, SessionTurnRecord
+from session.models import (
+    TURN_ACTIVE_STATUSES,
+    SessionInputRecord,
+    SessionMessage,
+    SessionRecord,
+    SessionSnapshot,
+    SessionTurnRecord,
+)
 from task.models import TaskRecord
 from team.models import (
     SubAgentRunRecord,
@@ -26,6 +33,7 @@ from tools.models import ToolCallRecord
 # 物理删除靠外键 ON DELETE CASCADE 清理,软删除只改标记,故须在此显式登记。
 _SESSION_CHILD_MODELS = (
     SessionMessage,
+    SessionInputRecord,
     SessionSnapshot,
     SessionTurnRecord,
     ToolCallRecord,
@@ -226,16 +234,6 @@ class SessionRepository:
         )
         return self.db.scalars(stmt).first()
 
-    def try_lock(self, session_id: int) -> SessionRecord | None:
-        """不等锁地取会话行（FOR NO KEY UPDATE SKIP LOCKED）：不存在或被别的事务锁着都返回 None。"""
-        stmt = (
-            select(SessionRecord)
-            .where(SessionRecord.id == session_id)
-            .with_for_update(key_share=True, skip_locked=True)
-            .execution_options(populate_existing=True)
-        )
-        return self.db.scalars(stmt).first()
-
     def update_status(self, session: SessionRecord, status: str) -> SessionRecord:
         session.status = status
         session.last_active_at = datetime.now(UTC)
@@ -349,20 +347,21 @@ class SessionRepository:
         self.db.refresh(message)
         return message
 
-    def create_turn(
+    def insert_queued_turn(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        turn_id: UUID,
+        session: SessionRecord,
         started_message_id: int,
-        origin: str = "user",
+        origin: str,
     ) -> SessionTurnRecord:
-        """创建运行中的交互轮次；origin=team 表示由队友消息自动触发。"""
+        """建待认领的轮次（queued，阶段 queued）；同会话已有活跃轮次时撞写者槽索引，flush 时抛 IntegrityError。"""
         turn = SessionTurnRecord(
-            session_id=session_id,
-            user_id=user_id,
-            workspace_id=workspace_id,
-            status="running",
+            id=turn_id,
+            session_id=session.id,
+            user_id=session.user_id,
+            workspace_id=session.workspace_id,
+            status="queued",
+            phase="queued",
             started_message_id=started_message_id,
             origin=origin,
         )
@@ -370,6 +369,9 @@ class SessionRepository:
         self.db.flush()
         self.db.refresh(turn)
         return turn
+
+    def get_message(self, message_id: int) -> SessionMessage | None:
+        return self.db.get(SessionMessage, message_id)
 
     def get_turn(self, turn_id: UUID) -> SessionTurnRecord | None:
         """按 ID 查询交互轮次。"""
@@ -473,9 +475,18 @@ class SessionRepository:
             .values(
                 lease_owner=owner,
                 lease_expires_at=now + timedelta(seconds=lease_seconds),
-                # 每次认领执行加一（到上限转 failed，§6.3）；新回合从这里进入 preparing，续跑保留最后提交的阶段。
+                # 每次认领执行加一（到上限转 failed，§6.3）；新回合从这里进入 preparing，续跑保留最后提交的阶段
+                # （阶段记录上线前的轮次没有阶段，记为 preparing）。
                 attempt=SessionTurnRecord.attempt + 1,
-                phase=func.coalesce(SessionTurnRecord.phase, "preparing"),
+                phase=case(
+                    (SessionTurnRecord.status == "queued", "preparing"),
+                    else_=func.coalesce(SessionTurnRecord.phase, "preparing"),
+                ),
+                # 待认领的轮次随认领进入执行；续跑与恢复人工交互保留原状态。
+                status=case(
+                    (SessionTurnRecord.status == "queued", "running"),
+                    else_=SessionTurnRecord.status,
+                ),
             )
             .returning(SessionTurnRecord.last_event_offset)
             .execution_options(synchronize_session=False)
@@ -578,43 +589,6 @@ class SessionRepository:
         )
         return self.db.execute(stmt).scalar_one_or_none()
 
-    def list_reapable_turn_ids(self, *, include_unleased_running: bool) -> list[UUID]:
-        """租约已过期且不在执行中的轮次(恢复人工交互中断的);启动时另含 running 且无租约的迁移前遗留轮次。
-
-        租约过期的 running 轮次由调度器认领续跑(lock_resumable_turns),不在这里。
-        """
-        expired = and_(
-            SessionTurnRecord.lease_owner.is_not(None),
-            SessionTurnRecord.lease_expires_at <= _db_clock(),
-            SessionTurnRecord.status != "running",
-        )
-        condition = expired
-        if include_unleased_running:
-            condition = or_(
-                expired,
-                and_(
-                    SessionTurnRecord.lease_owner.is_(None),
-                    SessionTurnRecord.status == "running",
-                ),
-            )
-        stmt = select(SessionTurnRecord.id).where(condition)
-        return list(self.db.execute(stmt).scalars())
-
-    def get_running_team_turn_id(self, session_id: int) -> UUID | None:
-        """执行中的自动回合:origin=team、仍是 running 且租约有效。"""
-        stmt = (
-            select(SessionTurnRecord.id)
-            .where(
-                SessionTurnRecord.session_id == session_id,
-                SessionTurnRecord.origin == "team",
-                SessionTurnRecord.status == "running",
-                _lease_active(),
-            )
-            .order_by(desc(SessionTurnRecord.started_message_id))
-            .limit(1)
-        )
-        return self.db.execute(stmt).scalar_one_or_none()
-
     def get_latest_turn_lease_state(
         self,
         session_id: int,
@@ -676,21 +650,129 @@ class SessionRepository:
         )
         return {row[0]: (row[1], bool(row[2])) for row in self.db.execute(stmt)}
 
-    def lock_resumable_turns(self, limit: int) -> list[SessionTurnRecord]:
-        """调度器认领：租约已过期、仍在执行中的轮次，按创建先后，SKIP LOCKED（§9）。
-
-        等待人工交互的轮次不认领：挂起不持租约，恢复执行中断后留给原有回收路径清租约、等用户重放响应。
-        """
+    def lock_claimable_turns(self, limit: int) -> list[tuple[SessionTurnRecord, int | None]]:
+        """调度器认领（§9）：待认领的轮次，执行中但租约过期或没有持有者的轮次，以及恢复人工交互中途失联
+        （等待人工交互、租约过期）的轮次；按创建先后，SKIP LOCKED，连同会话锁定的 Workflow（只锁轮次行）。"""
+        now = _db_clock()
+        expired = SessionTurnRecord.lease_expires_at <= now
         stmt = (
-            select(SessionTurnRecord)
+            select(SessionTurnRecord, SessionRecord.workflow_id)
+            .join(SessionRecord, SessionRecord.id == SessionTurnRecord.session_id)
             .where(
-                SessionTurnRecord.status == "running",
-                SessionTurnRecord.lease_owner.is_not(None),
-                SessionTurnRecord.lease_expires_at <= _db_clock(),
+                or_(
+                    SessionTurnRecord.status == "queued",
+                    and_(
+                        SessionTurnRecord.status == "running",
+                        or_(SessionTurnRecord.lease_owner.is_(None), expired),
+                    ),
+                    and_(
+                        SessionTurnRecord.status == "awaiting_interaction",
+                        SessionTurnRecord.lease_owner.is_not(None),
+                        expired,
+                    ),
+                )
             )
             .order_by(SessionTurnRecord.created_at)
+            .limit(limit)
+            .with_for_update(of=SessionTurnRecord, skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return [(turn, workflow_id) for turn, workflow_id in self.db.execute(stmt)]
+
+    # ---- 运行输入队列（docs/short-transaction-design.md §8） ----
+
+    def lock_active_turn(self, session_id: int, *, exclusive: bool = False) -> UUID | None:
+        """锁会话的活跃轮次，没有时返回 None。
+
+        默认取 FOR KEY SHARE（入队握手第 2 步）：与终态的 FOR UPDATE 冲突、与检查点的 NO KEY UPDATE 兼容；
+        终态先提交时按提交后的行重新判定，已不活跃即返回 None。exclusive 取 FOR UPDATE（人工交互路径的互斥）。
+        """
+        stmt = select(SessionTurnRecord.id).where(
+            SessionTurnRecord.session_id == session_id,
+            SessionTurnRecord.status.in_(TURN_ACTIVE_STATUSES),
+        )
+        if exclusive:
+            stmt = stmt.with_for_update()
+        else:
+            stmt = stmt.with_for_update(read=True, key_share=True)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def add_input(self, session_id: int, user_id: int, content: str) -> SessionInputRecord:
+        record = SessionInputRecord(session_id=session_id, user_id=user_id, content=content)
+        self.db.add(record)
+        self.db.flush()
+        self.db.refresh(record)
+        return record
+
+    def get_input(self, input_id: int) -> SessionInputRecord | None:
+        stmt = (
+            select(SessionInputRecord)
+            .where(SessionInputRecord.id == input_id)
+            .execution_options(populate_existing=True)
+        )
+        return self.db.scalars(stmt).first()
+
+    def has_pending_input(self, session_id: int) -> bool:
+        stmt = select(
+            select(SessionInputRecord.id)
+            .where(
+                SessionInputRecord.session_id == session_id,
+                SessionInputRecord.consumed_at.is_(None),
+            )
+            .exists()
+        )
+        return bool(self.db.scalar(stmt))
+
+    def lock_pending_inputs(self, session_id: int, limit: int) -> list[SessionInputRecord]:
+        """按到达顺序取未消费的输入，FOR UPDATE SKIP LOCKED。"""
+        stmt = (
+            select(SessionInputRecord)
+            .where(
+                SessionInputRecord.session_id == session_id,
+                SessionInputRecord.consumed_at.is_(None),
+            )
+            .order_by(SessionInputRecord.created_at, SessionInputRecord.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
             .execution_options(populate_existing=True)
         )
         return list(self.db.scalars(stmt))
+
+    def mark_inputs_consumed(
+        self,
+        inputs: list[SessionInputRecord],
+        turn_id: UUID,
+        message_id: int,
+    ) -> None:
+        now = datetime.now(UTC)
+        for record in inputs:
+            record.consumed_at = now
+            record.consumed_turn_id = turn_id
+            record.consumed_message_id = message_id
+        self.db.flush()
+
+    def team_turns_since_user(self, session_id: int) -> int:
+        """最近一次用户发言之后新建的 origin=team 轮次数（§8.4）。
+
+        用户发言取输入的到达时间；入队上线前的会话没有输入记录，取最近一个 origin=user 轮次。
+        """
+        last_input = (
+            select(func.max(SessionInputRecord.created_at))
+            .where(SessionInputRecord.session_id == session_id)
+            .scalar_subquery()
+        )
+        last_user_turn = (
+            select(func.max(SessionTurnRecord.created_at))
+            .where(
+                SessionTurnRecord.session_id == session_id,
+                SessionTurnRecord.origin == "user",
+            )
+            .scalar_subquery()
+        )
+        since = func.greatest(last_input, last_user_turn)
+        stmt = select(func.count(SessionTurnRecord.id)).where(
+            SessionTurnRecord.session_id == session_id,
+            SessionTurnRecord.origin == "team",
+            or_(since.is_(None), SessionTurnRecord.created_at > since),
+        )
+        return int(self.db.scalar(stmt) or 0)

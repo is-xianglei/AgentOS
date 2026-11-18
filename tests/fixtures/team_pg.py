@@ -3,6 +3,8 @@
 数据真实提交、用例结束物理删除；测试引擎设 application_name 与 lock_timeout，锁等待到点报错而不是挂住，
 pg_stat_activity 的断言只看本测试的连接。执行包装层与事件流接到测试引擎与进程内事件流上；调度器是测试自己的
 RunScheduler（不启动后台循环，由 settle 逐轮驱动），装配走组装根的 Harness。
+lead 回合由调度器认领后启动：默认把 lead 回合的执行接住（只记轮次、交还租约之前直接按完成收尾），需要真实跑
+lead 的用例传 run_leads=True 的 team_runtime。
 """
 
 import asyncio
@@ -33,7 +35,7 @@ from runtime import agent as agent_module
 from runtime import execution
 from runtime import team as team_module
 from runtime.scheduler import RunScheduler
-from runtime.team import TeamLeadInbox, TeamRuntime
+from runtime.team import TeamRuntime
 from session.models import SessionRecord
 from session.repository import SessionRepository
 from team.repository import TeamRepository
@@ -72,7 +74,6 @@ class TeamPg:
             scoped_tools=(),
             session_factory=self.sessions,
             scheduler=self.scheduler,
-            lead_inbox=TeamLeadInbox,
             **overrides,
         )
 
@@ -83,7 +84,8 @@ class TeamPg:
         lead: Callable[[AsyncSession, int, int], Any] | None = None,
         harness: Harness | None = None,
     ) -> TeamRuntime:
-        """真实团队运行时：子代理运行器注入模型替身，lead 默认是真实主运行时（自动回合的执行被接住）。"""
+        """真实团队运行时：子代理运行器注入模型替身，lead 默认是真实主运行时（回合的执行是否被接住
+        见 team_pg_env 的 run_leads）。"""
         built = harness or self.harness()
 
         def real_lead(db: AsyncSession, user_id: int, workspace_id: int) -> Any:
@@ -91,12 +93,15 @@ class TeamPg:
                 db, user_id=user_id, workspace_id=workspace_id, harness=built, llm=llm
             )
 
+        def workflow(db: AsyncSession, user_id: int, workspace_id: int) -> Any:
+            raise AssertionError("团队测试没有 Workflow 会话")
+
         return TeamRuntime(
             session_factory=self.sessions,
             runners=lambda db, *, bus: built.subagent_runner(db, bus=bus, llm=llm),
             teammates=built.teammate_runner,
             lead=lead or real_lead,
-            max_auto_turns=3,
+            workflow=workflow,
         )
 
     async def settle(self, runtime: TeamRuntime, *, seconds: float = SETTLE_SECONDS) -> None:
@@ -104,7 +109,7 @@ class TeamPg:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + seconds
         while True:
-            claimed = await self.scheduler.run_once(runtime, runtime)
+            claimed = await self.scheduler.run_once(runtime)
             pending = [task for task in _local_tasks() if not task.done()]
             if pending:
                 remaining = deadline - loop.time()
@@ -112,8 +117,9 @@ class TeamPg:
                     raise AssertionError("队友激活没有在限时内结束")
                 await asyncio.wait(pending, timeout=remaining)
                 continue
-            if claimed == 0 and not self.scheduler._lead_sessions:
+            if claimed == 0 and not self.scheduler._event.is_set():
                 return
+            self.scheduler._event.clear()
             if loop.time() > deadline:
                 raise AssertionError("调度器在限时内一直有新认领")
 
@@ -191,17 +197,23 @@ def scope_activation_claims(
 def scope_turn_claims(
     monkeypatch: pytest.MonkeyPatch, session_ids: Callable[[], set[int]]
 ) -> None:
-    """共享开发库上只认领本测试会话里租约过期的 lead 回合，别的会话的回合不被本测试的调度器续跑。"""
-    original = SessionRepository.lock_resumable_turns
+    """只认领本测试会话里的 lead 回合：同一测试库上并发的其他用例的回合不被本测试的调度器启动。"""
+    original = SessionRepository.lock_claimable_turns
 
     def scoped(self: SessionRepository, limit: int) -> list[Any]:
-        return [row for row in original(self, limit) if row.session_id in session_ids()]
+        return [row for row in original(self, limit) if row[0].session_id in session_ids()]
 
-    monkeypatch.setattr(SessionRepository, "lock_resumable_turns", scoped)
+    monkeypatch.setattr(SessionRepository, "lock_claimable_turns", scoped)
 
 
-async def team_pg_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
-    """用例环境：测试引擎、本测试的调度器，执行包装层与事件流接上；lead 自动回合的执行被接住只记轮次。"""
+async def team_pg_env(
+    monkeypatch: pytest.MonkeyPatch, *, run_leads: bool = False
+) -> AsyncIterator[TeamPg]:
+    """用例环境：测试引擎、本测试的调度器，执行包装层与事件流接上。
+
+    run_leads 为 False 时 lead 回合的执行被接住：调度器认领后只记下轮次，不跑模型；回合保持 running、租约交还，
+    下一轮认领时不会再被启动（只认领一次，见 _launch_turn）。为 True 时真实启动 lead 执行。
+    """
     app_name = f"agentos-team-test-{uuid.uuid4().hex[:8]}"
     engine = create_async_engine(
         settings.database_url,
@@ -232,9 +244,13 @@ async def team_pg_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
         session_id=session_id,
     )
 
+    real_launch = agent_module.launch_turn_execution
+
     async def _launch_turn(**kwargs: Any) -> ExecutionHandle:
-        # 自动回合准入照常提交，只是不真的跑 lead：记下轮次即可。
+        # 认领照常提交；不真的跑 lead 时记下轮次即可（租约保持到用例结束，不会被再认领）。
         env.lead_turns.append(kwargs["turn_id"])
+        if run_leads:
+            return await real_launch(**kwargs)
         return ExecutionHandle(kwargs["turn_id"], kwargs["session_id"], 0, "0-0")
 
     monkeypatch.setattr(agent_module, "launch_turn_execution", _launch_turn)

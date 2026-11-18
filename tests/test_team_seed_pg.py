@@ -38,7 +38,7 @@ from runtime import agent as agent_module
 from runtime import execution
 from runtime import team as team_module
 from session.models import SessionRecord, SessionTurnRecord
-from team.models import TeamActivationRecord, TeamMemberRecord, TeamRecord
+from team.models import TeamActivationRecord, TeamMemberRecord, TeamMessageRecord, TeamRecord
 from team.repository import TeamRepository
 from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
@@ -157,14 +157,21 @@ def _fake_turn_launch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _start_team_session(env: SimpleNamespace) -> int:
-    """经主运行时准入新建 Team 会话，再把会话置回 idle，模拟首个 lead 回合已经结束。"""
+    """经主运行时准入新建 Team 会话（建出 queued 的首个 lead 回合），再把回合结束、会话置回 idle，
+    模拟首个 lead 回合已经结束。"""
     async with env.shared.session() as db:
         runtime = make_agent_runtime(
             db, user_id=env.user_id, workspace_id=env.workspace_id, llm=_FakeLLM()
         )
         handle = await runtime.start(None, "开工", team_definition_id=env.definition_id)
+        assert handle.input_id is None
         await db.execute(
             update(SessionRecord).where(SessionRecord.id == handle.session_id).values(status="idle")
+        )
+        await db.execute(
+            update(SessionTurnRecord)
+            .where(SessionTurnRecord.id == handle.turn_id)
+            .values(status="interrupted")
         )
         await db.commit()
     return handle.session_id
@@ -218,15 +225,19 @@ async def test_start_seeds_team_and_idle_roster_members(
             ("reviewer", "审稿", env.agents["reviewer"], None, None, "idle"),
         ]
         assert all(member.team_id == team.id for member in members)
-        # 预建成员没有激活，调度器无可认领；lead 收件箱为空也不会起自动回合。
-        service = RunSyncProxy(db, TeamService)
+        # 预建成员没有激活，调度器无可认领；lead 收件箱为空，没有给 lead 的输入。
         activations = await db.scalar(
             select(func.count(TeamActivationRecord.id)).where(
                 TeamActivationRecord.session_id == session_id
             )
         )
         assert activations == 0
-        assert session_id not in await service.list_sessions_with_lead_unread()
+        lead_mail = await db.scalar(
+            select(func.count(TeamMessageRecord.id)).where(
+                TeamMessageRecord.session_id == session_id, TeamMessageRecord.recipient == "lead"
+            )
+        )
+        assert lead_mail == 0
         await db.rollback()
 
 
@@ -346,8 +357,8 @@ class _Lead:
     real: Any
     log: _LeadLog
 
-    async def start_team_turn(self, session_id: int, *, max_auto_turns: int) -> Any:
-        return await self.real.start_team_turn(session_id, max_auto_turns=max_auto_turns)
+    async def launch_turn(self, claim: Any) -> Any:
+        return await self.real.launch_turn(claim)
 
     async def teammate_launch(
         self, session_id: int, agent_type: Any, *, agent_id: int | None = None
@@ -433,7 +444,7 @@ async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_
     assert "你是writer" in context.instruction
     assert {tool.name for tool in context.tools} == set(TEAMMATE_COLLAB_TOOLS)
 
-    # 转空闲时给 lead 发了带最终答复的通知，提示经调度器转给 wake_lead，起了自动回合并认领了这条通知。
+    # 转空闲时给 lead 发了带最终答复的通知，入队建了 queued 自动回合（起始消息认领了这条通知），调度器认领。
     mails = await team.rows(
         "SELECT sender, message_type, content, read_at FROM team_messages "
         "WHERE session_id = :s AND recipient = 'lead'",
@@ -525,7 +536,7 @@ async def test_shutdown_roster_member_is_revived_only_by_lead_message(
     writer = await _member(env.shared, session_id, "writer")
     assert (writer.status, writer.autonomous_cycles) == ("working", 0)
     async with env.shared.session() as db:
-        mails = await RunSyncProxy(db, TeamService).claim_inbox(session_id, "writer")
+        mails = await RunSyncProxy(db, TeamRepository).claim_unread(session_id, "writer")
         unread = [m.content for m in mails]
         await db.rollback()
     assert unread == ["回来继续写"]

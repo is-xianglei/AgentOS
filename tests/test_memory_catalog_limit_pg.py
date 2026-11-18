@@ -43,6 +43,7 @@ from session.models import SessionMessage, SessionRecord
 from session.actions import DatabaseSessionStore
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
 from tests.fixtures.harness_factory import bind_test_execution, make_agent_runtime
+from tests.fixtures.lead_turns import complete_lead_turn, start_lead_turn
 from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -218,19 +219,20 @@ async def _extract_turn(shared: _Shared, ids, session_id: int, llm: _FakeLLM) ->
     user_id, workspace_id = ids
     async with shared.session() as db:
         service = DatabaseSessionStore(db)
-        session = await service.get_required(session_id)
-        turn, _ = await service.start_turn(session, user_id, workspace_id, "请记住团队发布约定")
+        turn_id = await start_lead_turn(
+            db, session_id, user_id, workspace_id, "请记住团队发布约定", "owner-extract"
+        )
         reply = await service.add_message(
             session_id,
             "assistant",
             AssistantMessage.from_turn("好的，已记住。", []).to_content(),
-            turn_id=turn.id,
+            turn_id=turn_id,
         )
-        await service.mark_turn_status(turn, "completed", completed_message_id=reply.id)
+        await complete_lead_turn(db, session_id, turn_id, reply.id, "owner-extract")
         try:
             job = await db.run_sync(
                 lambda sync_db: MemoryJobService(sync_db).enqueue_extract(
-                    session.id, turn.id, env_model=resolve_scenario_model
+                    session_id, turn_id, env_model=resolve_scenario_model
                 )
             )
         except AgentException as exc:
@@ -332,7 +334,7 @@ async def _run_turn(
     caplog: pytest.LogCaptureFixture,
     session_id: int,
 ) -> _TurnOutcome:
-    """按 AgentRuntime.start 的准入顺序建 Turn 并认领租约，再执行 _produce 与持有者收尾。
+    """按准入建 queued 回合、像调度器那样认领租约，再执行 _produce 与持有者收尾。
 
     不经 launch_turn_execution：其心跳与 offset 预留会和执行体争用测试的单一连接。
     这里用记录型总线替代 RunStreamBus，收尾沿用 execution._finish 的 finish_turn_execution
@@ -341,12 +343,8 @@ async def _run_turn(
     shared, (user_id, workspace_id) = scenario.shared, scenario.ids
     owner = execution.new_lease_owner()
     async with shared.session() as db:
-        service = DatabaseSessionStore(db)
-        session = await service.prepare_for_message(session_id, "继续", user_id, workspace_id)
-        turn, _ = await service.start_turn(session, user_id, workspace_id, "继续")
-        await service.claim_turn_lease(turn.id, owner, 60.0)
+        turn_id = await start_lead_turn(db, session_id, user_id, workspace_id, "继续", owner)
         await db.commit()
-        turn_id = turn.id
 
     bus = _RecordingBus()
     caplog.clear()
@@ -364,7 +362,7 @@ async def _run_turn(
                 db, user_id=user_id, workspace_id=workspace_id, llm=scenario.llm, memory=memory
             )
             bind_test_execution(runtime, uow, bus, owner)
-            await runtime._produce(session_id, turn_id, "继续")
+            await runtime._produce(session_id, turn_id)
         finally:
             await db.close()
     failures = [

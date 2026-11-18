@@ -8,6 +8,7 @@
 from collections.abc import Callable
 from typing import Any
 
+from core.wake import WakeHint
 from harness.app.uow_port import Outcome, RunFence
 
 
@@ -26,10 +27,8 @@ def _fence(fence: RunFence | None) -> dict[str, Any] | None:
     }
 
 
-def _wake(wake: Any) -> dict[str, Any]:
-    if hasattr(wake, "run_id"):
-        return {"kind": wake.kind, "run_id": str(wake.run_id)}
-    return {"lead_session_id": wake.session_id}
+def _wake(wake: WakeHint) -> dict[str, Any]:
+    return {"kind": wake.kind, "run_id": str(wake.run_id)}
 
 
 class RecordingUnitOfWork:

@@ -5,16 +5,14 @@
 ``harness`` 参数可传入 ``dataclasses.replace(default_harness(), ...)`` 换掉整类实现。
 不传时显式关掉作用域工具来源（``scoped_tools=()``），测试不碰网络和数据库；
 需要作用域工具时传 ``replace(default_harness(), scoped_tools=(假来源,))``。
-lead 唤醒与 lead 收件箱同样换成不做 I/O 的替身：回合完成后不会去唤醒 lead，每轮收件为空；
-调度器提示口换成只记录的替身（不启动认领循环）。需要观察团队行为的测试自己传 ``lead_waker`` /
-``lead_inbox`` / ``scheduler``。
+调度器提示口换成只记录的替身（不启动认领循环）；需要观察调度的测试自己传 ``scheduler``。
 """
 
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
-from core.wake import Wake
+from core.wake import WakeHint
 from harness.bootstrap import Harness, default_harness
 from runtime.agent import AgentRuntime
 from runtime.lead import LeadExecution, LeadRun, TurnFences
@@ -24,35 +22,14 @@ from runtime.workflow import WorkflowRuntime
 from tools.actions import ToolGateway
 
 
-class NullLeadWaker:
-    """不做 I/O 的 lead 唤醒：只记被唤醒的会话。"""
-
-    def __init__(self) -> None:
-        self.woken: list[int] = []
-
-    async def wake_lead(self, session_id: int) -> None:
-        self.woken.append(session_id)
-
-
 class RecordingHints:
     """调度器提示口替身：只记下提交后交来的唤醒提示。"""
 
     def __init__(self) -> None:
-        self.wakes: list[Wake] = []
+        self.wakes: list[WakeHint] = []
 
-    def hint(self, wake: Wake) -> None:
+    def hint(self, wake: WakeHint) -> None:
         self.wakes.append(wake)
-
-
-class EmptyLeadInbox:
-    """永远为空的 lead 收件箱。"""
-
-    def __init__(self, db: Any = None) -> None:
-        self.drained: list[int] = []
-
-    async def drain(self, session_id: int) -> list[str]:
-        self.drained.append(session_id)
-        return []
 
 
 class _NoDatabase:
@@ -66,7 +43,7 @@ class _NoDatabase:
 
 
 def harness_for_tests(**overrides: Any) -> Harness:
-    """测试默认装配：进程默认装配，但不带作用域工具来源，lead 唤醒、lead 收件箱与调度器提示口换成替身；
+    """测试默认装配：进程默认装配，但不带作用域工具来源，调度器提示口换成只记录的替身；
     会话工厂换成一打开就报错的替身（工作单元网关、后台执行的独立会话、模型查找都经它）。
 
     overrides 按字段替换（如接上测试自己的 session_factory）。
@@ -74,8 +51,6 @@ def harness_for_tests(**overrides: Any) -> Harness:
     defaults: dict[str, Any] = {
         "scoped_tools": (),
         "scheduler": RecordingHints(),
-        "lead_waker": lambda harness: NullLeadWaker(),
-        "lead_inbox": EmptyLeadInbox,
         "session_factory": _NoDatabase,
     }
     return replace(default_harness(), **{**defaults, **overrides})
@@ -241,13 +216,13 @@ def loop_unit_of_work(
     plan: str | None = None,
 ) -> StubUnitOfWork:
     """只跑主循环的单测用的网关替身：本轮上下文、assistant 消息 ID、Skill 目录与计划按给定值交回。"""
-    from session.service import TurnContext
+    from session.service import RoundInputs, TurnContext
 
     return StubUnitOfWork(
         {
             "load_turn_context": TurnContext([], list(current or []), 1, None),
             "append_turn_message": message_id,
-            "begin_turn_round": (),
+            "begin_turn_round": RoundInputs(user_inputs=0, team_mails=0),
             "read_skill_catalog": skills,
             "read_active_plan": plan,
         }

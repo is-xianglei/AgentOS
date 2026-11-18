@@ -1,5 +1,5 @@
-"""运行时取消分支:终态与在途内容交给执行包装层。lead 执行体不持有事务、不写终态;Workflow 绑定执行时只回滚,
-未绑定时保持原行为。"""
+"""运行时取消分支:终态与在途内容交给执行包装层。lead 执行体不持有事务、不写终态;Workflow 只回滚
+(运行时只由调度器认领后在绑定的执行里运行,没有「未绑定时自写终态」的分支)。"""
 
 import asyncio
 from types import SimpleNamespace
@@ -48,8 +48,8 @@ async def _cancelled(*args, **kwargs) -> None:
 
 
 def _spy(marked: list[str]):
-    async def _mark(session_id, turn_id, turn_status) -> None:
-        marked.append(turn_status)
+    async def _mark(session_id, turn_id) -> None:
+        marked.append("failed")
 
     return _mark
 
@@ -70,33 +70,33 @@ async def test_agent_cancel_defers_terminal_state_to_execution_wrapper(
     monkeypatch.setattr(lead_module, "apply_user_prompt_hooks", _noop)
     start = SimpleNamespace(
         session=SimpleNamespace(id=1, title="标题", status="running"),
-        turn=SimpleNamespace(id=execution.run.turn_id, origin="user"),
+        turn=SimpleNamespace(id=execution.run.turn_id, origin="user", started_message_id=1),
+        messages=(SimpleNamespace(id=1, role="user", content="问题"),),
     )
 
     with pytest.raises(asyncio.CancelledError):
-        await execution.run_turn(start, "问题", user_prompt=True)
+        await execution.run_turn(start)
 
     assert [name for op, name, _ in uow.calls if op == "write"] == []
     assert (runtime.db.rollbacks, runtime.db.commits) == (0, 0)
 
 
-@pytest.mark.parametrize(("owner", "expected"), [("owner-a", []), (None, ["interrupted"])])
-async def test_workflow_cancel_defers_terminal_state_when_bound(
-    monkeypatch: pytest.MonkeyPatch, owner, expected
+async def test_workflow_cancel_defers_terminal_state_to_execution_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = make_workflow_runtime(_Db(), user_id=1, workspace_id=1)
     runtime.sessions = _Service()
-    runtime.lease_owner = owner
+    runtime.lease_owner = "owner-a"
     marked: list[str] = []
 
     async def _build(session_id, turn_id, workflow_id, resolved):
         return SimpleNamespace(run=_cancelled)
 
     monkeypatch.setattr(runtime, "_build_orchestrator", _build)
-    monkeypatch.setattr(runtime, "_mark_abnormal_end", _spy(marked))
+    monkeypatch.setattr(runtime, "_mark_failed", _spy(marked))
 
     with pytest.raises(asyncio.CancelledError):
         await runtime._produce(1, uuid4(), "问题", 9)
 
-    assert marked == expected
-    assert runtime.db.rollbacks == (1 if owner else 0)
+    assert marked == []
+    assert runtime.db.rollbacks == 1

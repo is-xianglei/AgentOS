@@ -17,7 +17,7 @@ from uuid import UUID
 
 from core.errors import LeaseLostError
 from core.events import BusEvent
-from core.wake import RUN_KINDS, RunKind, Wake
+from core.wake import RUN_KINDS, RunKind, WakeHint
 
 if TYPE_CHECKING:
     # 仅作类型标注：脚本收同步 Session，应用层加载期不导入 SQLAlchemy。
@@ -35,7 +35,7 @@ class Outcome[T]:
 
     value: T
     events: tuple[BusEvent, ...] = ()
-    wake: tuple[Wake, ...] = ()
+    wake: tuple[WakeHint, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,7 +104,7 @@ type FenceCheck = Callable[[Session, RunFence], None]
 class SchedulerHints(Protocol):
     """调度器提示口：网关提交后逐个交出唤醒提示。只置位、不做 I/O、不建任务（§9）。"""
 
-    def hint(self, wake: Wake) -> None: ...
+    def hint(self, wake: WakeHint) -> None: ...
 
 
 class UnitOfWork(Protocol):

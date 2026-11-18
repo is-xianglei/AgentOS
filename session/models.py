@@ -80,6 +80,8 @@ class SessionRecord(Base):
         comment="本会话指定的模型供应商ID",
     )
     mode_slug: Mapped[str] = mapped_column(String(20), default="standard", comment="对话模式")
+    # 自动回合数已改为派生（回合与输入两张表的函数，docs/short-transaction-design.md §8.4），本列不再读写，
+    # 随第 12 步的迁移删除。
     auto_turns_since_user: Mapped[int] = mapped_column(
         Integer,
         default=0,

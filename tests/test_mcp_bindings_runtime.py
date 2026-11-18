@@ -156,7 +156,7 @@ async def test_user_agent_turn_sees_only_bound_servers_and_tools(
     turn = await _start_turn(world, "查")
 
     runtime = _main_runtime(world, llm, FakeScopedSource(*tools.values()))
-    await runtime._produce(_SESSION_ID, turn.id, "查")
+    await runtime._produce(_SESSION_ID, turn.id)
 
     # 平台工具按 Agent 的 tool_runtime_names 裁剪，作用域工具按绑定选：slack 未绑定，github 只留白名单。
     assert [_tool_names(context) for context in llm.requests] == [["Read", _GH_PR, _JIRA]] * 2
@@ -215,7 +215,7 @@ async def test_lead_agent_tool_hands_scoped_to_subagent_by_spec(
     turn = await _start_turn(world, "派活")
 
     runtime = _lead_with_launcher(world, lead_llm, launcher, FakeScopedSource(*tools.values()))
-    await runtime._produce(_SESSION_ID, turn.id, "派活")
+    await runtime._produce(_SESSION_ID, turn.id)
 
     (grant,) = launcher.grants
     assert grant is not None and grant.tools == tuple(tools.values())
@@ -251,7 +251,7 @@ async def test_lead_delegate_gets_binding_intersect_parent_round(
     if plan_mode:
         # 计划状态经读脚本读取：内存工作单元交回进行中的计划正文。
         runtime.uow.plan = "只读方案"  # type: ignore[union-attr]
-    await runtime._produce(_SESSION_ID, turn.id, "委派")
+    await runtime._produce(_SESSION_ID, turn.id)
 
     if plan_mode:
         # Plan 模式的审核规则只放行 Explore / Plan 子代理，委派在派发前就被拒，不会把 MCP 工具交出去；
@@ -457,6 +457,8 @@ async def test_workflow_members_each_get_their_own_bound_scoped_tools(
     runtime._runners = _runner  # type: ignore[assignment]
     runtime.bus = _RecordingBus()  # type: ignore[assignment]
     turn = await _start_turn(world, "跑流程")
+    # 调度器认领时取得的租约：Workflow 的终态按它隔离。
+    runtime.lease_owner = turn.lease_owner
 
     await runtime._produce(_SESSION_ID, turn.id, "跑流程", 5)
 
@@ -535,6 +537,7 @@ async def test_workflow_emits_tool_sources_after_turn_start_only_on_fault(
     runtime._runners = _runner  # type: ignore[assignment]
     runtime.bus = bus = _RecordingBus()  # type: ignore[assignment]
     turn = await _start_turn(world, "跑")
+    runtime.lease_owner = turn.lease_owner
 
     await runtime._produce(_SESSION_ID, turn.id, "跑", 5)
 

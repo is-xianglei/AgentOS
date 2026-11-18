@@ -119,9 +119,9 @@ async def send_message(
     if submitted_option_fields:
         model_options = payload.model_dump(include=submitted_option_fields)
 
-    # 准入(建轮次、认领租约、提交)在返回 SSE 前完成:冲突与配置错误走普通 JSON 错误响应,
-    # 后台执行与本次连接解耦,客户端断开只停止跟随,不取消执行。Agent / Workflow 由 AgentService 分发。
-    # 新建 Team 会话的定义校验与名单预建也在准入里,失败同样以 JSON 错误返回。
+    # 准入(发言入队:建 queued 轮次或注入执行中的轮次,提交并提示调度器)在返回 SSE 前完成:配置错误走普通
+    # JSON 错误响应;执行由调度器认领后在后台进行,与本次连接解耦,客户端断开只停止跟随,不取消执行。
+    # Agent / Workflow 由 AgentService 分发;新建 Team 会话的定义校验与名单预建也在准入里。
     handle = await agent_service.chat(
         payload.session_id,
         payload.content,
