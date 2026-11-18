@@ -1,0 +1,324 @@
+"""HTTP 请求路径经工作单元网关的真实 PostgreSQL 回归（docs/short-transaction-design.md §5.6、§18 第 10 步）。
+
+经真实 FastAPI 应用、真实 JWT 与真实网关（测试引擎，数据真实提交、用例结束物理删除）：
+- 鉴权依赖各是一个读脚本：用户、工作区成员与管理员角色都经网关的读，失效即 401 / 403；
+- 注册是一个组合脚本：建工作区失败时用户一并回滚，不留半截数据；
+- 夹着外部 I/O 的接口（模型服务的手动测试）在事务外测试，测试期间配置被改过则条件写回报 409、结果不记；
+- 请求期间（外部 I/O 与 SSE 跟随）本测试的连接没有 idle in transaction。
+"""
+
+import asyncio
+import json
+import uuid
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID
+
+import httpx
+import pytest
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from api.deps import get_uow
+from core.events import RunEvent
+from harness.app.uow_port import DetachedUnitOfWork
+from model_service import actions as model_actions
+from model_service.schemas import ModelTestResponse
+from runtime import turn_follow
+from session.models import SessionRecord
+from session.service import SessionService
+from tests.fixtures.team_pg import TeamPg, cleanup, team_pg_env
+from workspace.models import WorkspaceRecord
+
+pytestmark = pytest.mark.anyio
+
+# 测试专用假密码与假密钥，不对应任何真实账号或服务。
+FAKE_PASSWORD = "fake-password-123"
+FAKE_API_KEY = "fake-provider-key"
+
+
+@pytest.fixture
+async def env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
+    async for environment in team_pg_env(monkeypatch):
+        yield environment
+
+
+@dataclass
+class RecordingGateway:
+    """真实网关外面记下每次读写的脚本名，用来断言鉴权依赖与接口各走了哪种工作单元。"""
+
+    inner: DetachedUnitOfWork
+    calls: list[tuple[str, str]] = field(default_factory=list)
+
+    async def write(self, script: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(("write", script.__name__))
+        return await self.inner.write(script, *args, **kwargs)
+
+    async def read(self, script: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(("read", script.__name__))
+        return await self.inner.read(script, *args, **kwargs)
+
+
+@dataclass
+class Http:
+    """一个经真实路由与真实网关的客户端，以及本用例注册出的账号（用例结束物理删除）。"""
+
+    client: httpx.AsyncClient
+    gateway: RecordingGateway
+    accounts: list[tuple[int, int]] = field(default_factory=list)
+
+    async def register(self, username: str) -> dict[str, Any]:
+        response = await self.client.post(
+            "/api/auth/register",
+            json={
+                "email": f"{username}@example.com",
+                "username": username,
+                "password": FAKE_PASSWORD,
+            },
+        )
+        assert response.status_code == 201, response.text
+        body = response.json()
+        self.accounts.append((body["user"]["id"], body["workspace_id"]))
+        return body
+
+
+@pytest.fixture
+async def http(env: TeamPg, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Http]:
+    from main import create_app
+
+    gateway = RecordingGateway(env.harness().detached_uow())
+    app = create_app()
+    app.dependency_overrides[get_uow] = lambda: gateway
+    monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: env.store)
+    monkeypatch.setattr(turn_follow, "STREAM_BLOCK_MS", 100)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        holder = Http(client, gateway)
+        try:
+            yield holder
+        finally:
+            for user_id, workspace_id in holder.accounts:
+                await cleanup(env.engine, user_id, workspace_id)
+
+
+def _bearer(account: dict[str, Any]) -> dict[str, str]:
+    return {"Authorization": f"Bearer {account['access_token']}"}
+
+
+async def _idle_in_transaction(env: TeamPg) -> int:
+    """本测试的连接里停在事务中的个数（共享库里另有别的连接，只按本测试的 application_name 查）。"""
+    return await env.scalar(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE application_name = :app AND state = 'idle in transaction'",
+        app=env.app_name,
+    )
+
+
+def _suffix() -> str:
+    return uuid.uuid4().hex[:10]
+
+
+# ---------- 注册：一个组合脚本 ----------
+
+
+async def test_register_failing_midway_leaves_no_user(env: TeamPg, http: Http) -> None:
+    """建个人工作区失败（标识已被占用）时，同一脚本里已经插入的用户随事务回滚，不留孤儿用户。"""
+    username = f"uowreg-{_suffix()}"
+    async with env.sessions() as db:
+        occupied = WorkspaceRecord(
+            name=f"taken-{_suffix()}", slug=f"{username}-personal", display_name="占位"
+        )
+        db.add(occupied)
+        await db.commit()
+        taken = occupied.id
+    try:
+        response = await http.client.post(
+            "/api/auth/register",
+            json={
+                "email": f"{username}@example.com",
+                "username": username,
+                "password": FAKE_PASSWORD,
+            },
+        )
+        users = await env.scalar(
+            "SELECT count(*) FROM users WHERE email = :email", email=f"{username}@example.com"
+        )
+    finally:
+        async with env.engine.begin() as conn:
+            await conn.execute(text("DELETE FROM workspaces WHERE id = :id"), {"id": taken})
+
+    assert response.json()["error"]["message"] == "工作区标识已存在", response.text
+    assert users == 0
+    assert http.gateway.calls == [("write", "register_account")]
+
+
+async def test_register_commits_user_workspace_and_owner_together(env: TeamPg, http: Http) -> None:
+    account = await http.register(f"uowok-{_suffix()}")
+
+    role = await env.scalar(
+        "SELECT role FROM workspace_members WHERE user_id = :u AND workspace_id = :w "
+        "AND joined_at IS NOT NULL",
+        u=account["user"]["id"],
+        w=account["workspace_id"],
+    )
+    assert role == "owner"
+    assert http.gateway.calls == [("write", "register_account")]
+
+
+# ---------- 鉴权依赖：读脚本 ----------
+
+
+async def test_auth_dependencies_are_read_scripts(env: TeamPg, http: Http) -> None:
+    """用户、工作区成员、管理员角色各是一次读；成员关系失效 403，用户停用 401，文案不变。"""
+    account = await http.register(f"uowauth-{_suffix()}")
+    http.gateway.calls.clear()
+
+    me = await http.client.get("/api/users/me", headers=_bearer(account))
+    assert me.status_code == 200, me.text
+    assert me.json()["data"]["email"] == account["user"]["email"]
+    assert http.gateway.calls == [("read", "authenticate")]
+
+    http.gateway.calls.clear()
+    users = await http.client.get("/api/users", headers=_bearer(account))
+    assert users.status_code == 200, users.text
+    assert http.gateway.calls == [
+        ("read", "authenticate"),
+        ("read", "check_active_member"),
+        ("read", "check_workspace_role"),
+        ("read", "list_users"),
+    ]
+
+    # 移出工作区（成员行软删）：仍能认证，但当前工作区已无权访问。
+    async with env.engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE workspace_members SET is_deleted = true WHERE user_id = :u"),
+            {"u": account["user"]["id"]},
+        )
+    denied = await http.client.get("/api/sessions", headers=_bearer(account))
+    assert denied.status_code == 403
+    assert denied.json()["error"]["message"] == "当前用户不是该工作区的有效成员"
+
+    async with env.engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE users SET suspended = true WHERE id = :u"), {"u": account["user"]["id"]}
+        )
+    suspended = await http.client.get("/api/users/me", headers=_bearer(account))
+    assert suspended.status_code == 401
+    assert suspended.json()["error"]["message"] == "用户不存在或已被禁用"
+
+
+# ---------- 夹着外部 I/O 的接口：读脚本 → 事务外测试 → 条件写回 ----------
+
+
+async def test_manual_provider_test_runs_outside_transaction_and_conflicts_on_change(
+    env: TeamPg, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """手动测试在事务之外调上游：期间本测试的连接都不在事务里；测试期间别人改了地址，结果不记、报 409。"""
+    account = await http.register(f"uowmodel-{_suffix()}")
+    created_with: list[str] = []
+
+    async def create_ping(endpoint: Any) -> ModelTestResponse:
+        created_with.append(endpoint.base_url)
+        return ModelTestResponse(success=True, latency_ms=1)
+
+    monkeypatch.setattr(model_actions, "ping", create_ping)
+    created = await http.client.post(
+        "/api/models/providers",
+        headers=_bearer(account),
+        json={
+            "display_name": "测试模型",
+            "provider": "openai_compatible",
+            "model_name": "test",
+            "base_url": "https://test.local/v1",
+            "api_key": FAKE_API_KEY,
+        },
+    )
+    assert created.status_code == 200, created.text
+    provider_id = created.json()["data"]["provider_id"]
+    assert created_with == ["https://test.local/v1"]
+
+    idle_during: list[int] = []
+
+    async def changed_during_ping(endpoint: Any) -> ModelTestResponse:
+        idle_during.append(await _idle_in_transaction(env))
+        async with env.engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE model_providers SET base_url = :url WHERE provider_id = :id"),
+                {"url": "https://other.local/v1", "id": provider_id},
+            )
+        return ModelTestResponse(success=False, latency_ms=1, error="上游 HTTP 500")
+
+    monkeypatch.setattr(model_actions, "ping", changed_during_ping)
+    http.gateway.calls.clear()
+    tested = await http.client.post(
+        f"/api/models/providers/{provider_id}/test", headers=_bearer(account)
+    )
+
+    assert tested.status_code == 409, tested.text
+    assert tested.json()["error"]["message"] == "测试期间模型服务配置已被修改，请重新测试"
+    assert idle_during == [0]
+    status = await env.scalar(
+        "SELECT last_test_status FROM model_providers WHERE provider_id = :id", id=provider_id
+    )
+    assert status == "success"
+    assert http.gateway.calls[-2:] == [
+        ("read", "read_provider_endpoint"),
+        ("write", "record_provider_test"),
+    ]
+
+
+# ---------- SSE：请求不持有会话，跟随时的探测各是一次读 ----------
+
+
+def _admit(db: Session, session_id: int, user_id: int, workspace_id: int) -> UUID:
+    """测试用写脚本：发言入队，会话空闲时建出 queued 回合（本测试不启动调度器，回合一直待认领）。"""
+    return SessionService(db).admit_message(session_id, "你好", user_id, workspace_id).turn_id
+
+
+async def test_sse_subscription_holds_no_transaction_while_following(
+    env: TeamPg, http: Http
+) -> None:
+    """订阅待认领的回合：跟随期间按读脚本探测执行状态，本测试的连接里始终没有停在事务中的；
+    写入 run_end 后流正常结束。"""
+    account = await http.register(f"uowsse-{_suffix()}")
+    user_id, workspace_id = account["user"]["id"], account["workspace_id"]
+    async with env.sessions() as db:
+        session = SessionRecord(
+            title="订阅", status="idle", user_id=user_id, workspace_id=workspace_id
+        )
+        db.add(session)
+        await db.commit()
+        session_id = session.id
+    turn_id = await env.harness().detached_uow().write(_admit, session_id, user_id, workspace_id)
+    idle_during: list[int] = []
+
+    async def follow_then_end() -> None:
+        # 跟随方每 100 毫秒读超时一次、按读脚本探测；探测之间查本测试连接的事务状态。
+        for _ in range(5):
+            await asyncio.sleep(0.1)
+            idle_during.append(await _idle_in_transaction(env))
+        end = RunEvent.run_end(str(turn_id), "completed")
+        end.sequence = 1
+        await env.store.append(str(turn_id), json.dumps(end.to_dict()))
+
+    http.gateway.calls.clear()
+    ending = asyncio.create_task(follow_then_end())
+    response = await http.client.get(
+        f"/api/sessions/{session_id}/turns/{turn_id}/subscription", headers=_bearer(account)
+    )
+    await ending
+
+    frames = [
+        json.loads(line[len("data: ") :])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert response.status_code == 200
+    assert [frame["type"] for frame in frames] == ["run_snapshot", "run_end"]
+    assert idle_during == [0] * 5
+    assert await _idle_in_transaction(env) == 0
+    reads = [name for kind, name in http.gateway.calls if kind == "read"]
+    assert reads[:3] == ["authenticate", "check_active_member", "check_turn_subscription"]
+    assert "turn_execution" in reads[3:]
+    assert all(kind == "read" for kind, _ in http.gateway.calls)
