@@ -43,6 +43,7 @@ from team_definition.models import TeamDefinitionRecord
 from tools.models import ToolCallRecord
 from tests.fixtures.harness_factory import make_agent_runtime
 from user.models import UserRecord
+from workflow.models import WorkflowRecord
 from workspace.models import WorkspaceRecord
 
 # 测试连接的等锁上限：远大于用例里的正常等待，回归时锁等待到点报错，不把连接一直挂住。
@@ -68,14 +69,13 @@ class TeamPg:
     extra_sessions: set[int] = field(default_factory=set)
 
     def harness(self, **overrides: Any) -> Harness:
-        """组装根的默认装配，会话、调度器换成本测试的；不带作用域工具来源。"""
-        return replace(
-            default_harness(),
-            scoped_tools=(),
-            session_factory=self.sessions,
-            scheduler=self.scheduler,
-            **overrides,
-        )
+        """组装根的默认装配，会话、调度器换成本测试的；默认不带作用域工具来源（overrides 可换）。"""
+        fields: dict[str, Any] = {
+            "scoped_tools": (),
+            "session_factory": self.sessions,
+            "scheduler": self.scheduler,
+        }
+        return replace(default_harness(), **{**fields, **overrides})
 
     def team_runtime(
         self,
@@ -168,11 +168,15 @@ async def seed_user_session(sessions: async_sessionmaker[AsyncSession]) -> tuple
 
 
 async def cleanup(engine: AsyncEngine, user_id: int, workspace_id: int) -> None:
-    """物理删除本测试的数据：会话（级联消息、轮次、团队、成员、激活、任务）、Team 定义、Agent、用户与工作区。"""
+    """物理删除本测试的数据：会话（级联消息、轮次、团队、成员、激活、任务、Workflow 回合）、Team 定义、Workflow、
+    Agent、用户与工作区（Workflow 成员绑定按 RESTRICT 引用 Agent，先删 Workflow）。"""
     async with engine.begin() as conn:
         await conn.execute(delete(SessionRecord).where(SessionRecord.user_id == user_id))
         await conn.execute(
             delete(TeamDefinitionRecord).where(TeamDefinitionRecord.workspace_id == workspace_id)
+        )
+        await conn.execute(
+            delete(WorkflowRecord).where(WorkflowRecord.workspace_id == workspace_id)
         )
         await conn.execute(delete(AgentRecord).where(AgentRecord.workspace_id == workspace_id))
         await conn.execute(delete(UserRecord).where(UserRecord.id == user_id))
