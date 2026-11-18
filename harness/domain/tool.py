@@ -25,9 +25,9 @@ if TYPE_CHECKING:
     # 仅作类型标注：领域层加载期不依赖 SQLAlchemy、事件总线实现与应用层端口。
     from sqlalchemy.orm import Session
 
-    from core.event_bus import StreamBus
+    from core.event_bus import RunBus
     from harness.app.ports import SubAgentLauncher
-    from harness.app.uow_port import Outcome
+    from harness.app.uow_port import Outcome, RunFence
 
 ToolProfile = Literal[
     "lead",
@@ -182,6 +182,11 @@ class ToolCaller:
         """队友的一次激活。"""
         return cls(activation_id, f"teammate:{member_name}")
 
+    @classmethod
+    def workflow(cls, turn_id: UUID) -> ToolCaller:
+        """Workflow 回合的编排：成员步骤是它发起的父调用（subagent_runs 据此指回，§13.1）。"""
+        return cls(turn_id, "workflow")
+
     def key(self, tool_use_id: str) -> ToolCallKey:
         return ToolCallKey(self.run_id, self.caller_key, tool_use_id)
 
@@ -228,7 +233,8 @@ class ToolContext:
     """
 
     session_id: int
-    bus: StreamBus | None = None
+    # 本执行的事件出口；子代理沿用它（事件发到父执行的事件流，根运行失租时经它停止写入）。
+    bus: RunBus | None = None
     turn_id: UUID | None = None
     user_id: int | None = None
     workspace_id: int | None = None
@@ -251,6 +257,10 @@ class ToolContext:
     scoped: ScopedGrant | None = None
     # 读库入口，由运行时经工具网关注入；Skill 系列工具经它读取。
     read: ScriptReader | None = None
+    # 本执行写库的围栏（根运行的检查点），由运行时经工具网关注入；Agent 工具把它交给子运行（§13.1）。
+    fence: RunFence | None = None
+    # 这次调用在账本里的键（根运行、发起方、tool_use id）；Agent 工具据此让子运行指回父调用，对账时据此找回子运行。
+    call: ToolCallKey | None = None
 
     def require_read(self) -> ScriptReader:
         if self.read is None:

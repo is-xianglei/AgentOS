@@ -9,12 +9,12 @@
 """
 
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
+from agent import service as agent_service_module
 from agent.service import AgentMcpBinding, AgentRuntimeConfig
 from core.events import BlockType, ToolInfo
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
@@ -25,11 +25,17 @@ from harness.domain.messages import ToolCall
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolOutput
 from runtime import turn_config as turn_config_module
-from runtime import workflow as workflow_module
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import SequentialOrchestrator
-from tests.fixtures.harness_factory import make_subagent_runner, make_workflow_runtime
-from tests.fixtures.run_sync_session import RunSyncSession
+from session.service import TurnClaim
+from tests.fixtures.harness_factory import (
+    agent_call,
+    make_subagent_runner,
+    make_workflow_runtime,
+    root_fence,
+)
+from tests.fixtures.in_memory_uow import InMemoryUnitOfWork
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
 from tests.test_scoped_tools import (
     _SCOPE,
@@ -45,7 +51,8 @@ from tests.test_scoped_tools import (
     _tool_names,
     _World,
 )
-from workflow.service import WorkflowRunMember
+from workflow.models import WorkflowMode
+from workflow.service import WorkflowPlan, WorkflowPlanMember
 
 pytestmark = pytest.mark.anyio
 
@@ -186,7 +193,7 @@ class _RunnerLauncher:
     async def run(self, session_id: int, prompt: str, spec: Any, **kwargs: Any) -> str:
         self.grants.append(kwargs.get("scoped"))
         kwargs.pop("bus", None)
-        runner = make_subagent_runner(_Db(), bus=self._bus, llm=self._llm, memory=_NoMemory())
+        runner = make_subagent_runner(bus=self._bus, llm=self._llm, memory=_NoMemory())
         return await runner.run(session_id, prompt, spec, **kwargs)
 
 
@@ -273,11 +280,16 @@ async def test_lead_delegate_gets_binding_intersect_parent_round(
 # ---------- 子代理路径：事件与 tool_calls 带来源 ----------
 
 
+# 子运行沿用根运行（父回合）的围栏、指回父回合里的那次 Agent 调用。
+_SUB_TURN = uuid4()
+_ROOT: dict[str, Any] = {"fence": root_fence(_SUB_TURN), "parent": agent_call(_SUB_TURN)}
+
+
 def _subagent(monkeypatch: pytest.MonkeyPatch, llm: _StreamLLM) -> tuple[SubAgentRunner, _World]:
     """经组装根装配真实子代理运行器：真实审核链、网关与 ToolService，模型与记录换成替身。"""
     world = _World()
     _install(monkeypatch, world, {})
-    runner = make_subagent_runner(_Db(), bus=_RecordingBus(), llm=llm, memory=_NoMemory())
+    runner = make_subagent_runner(bus=_RecordingBus(), llm=llm, memory=_NoMemory())
     return runner, world
 
 
@@ -297,6 +309,7 @@ async def test_subagent_events_and_tool_calls_carry_source(
         get_subagent_spec(AgentType.GENERAL_PURPOSE),
         parent_allowed_tool_names=frozenset({"Read", _JIRA}),
         scoped=grant,
+        **_ROOT,
     )
 
     events = [event.to_dict() for event in bus.events]
@@ -344,7 +357,7 @@ async def test_explore_hidden_mcp_call_is_reviewed_like_hidden_builtin(
     parent = ScopedGrant(tools=(hidden,), visible=frozenset({hidden.name}))
     grant = explore.inherit_scoped(parent, None)
 
-    await runner.run(_SESSION_ID, "去找", explore, scoped=grant)
+    await runner.run(_SESSION_ID, "去找", explore, scoped=grant, **_ROOT)
 
     assert _scoped_names(llm.requests[0]) == []
     builtin_result, scoped_result = _results(bus)
@@ -386,34 +399,40 @@ async def test_teammate_launch_inherits_scoped_by_member_spec(
     assert launch.scoped == ScopedGrant(tools=tuple(tools.values()), visible=frozenset(visible))
 
 
-class _NullScope:
-    async def __aenter__(self) -> object:
-        return object()
-
-    async def __aexit__(self, *exc_info: object) -> bool:
-        return False
-
-
 # ---------- Workflow：执行体开头解析一次，成员各按自己的绑定拿到工具 ----------
 
 
-def _install_workflow(monkeypatch: pytest.MonkeyPatch, *agent_ids: int) -> None:
-    """顺序编排的 Workflow 替身：成员即 agent_ids，按给定顺序执行。"""
+_WORKFLOW_ID = 5
 
-    class _Workflows:
-        def __init__(self, db: object) -> None:
-            pass
 
-        def require_runnable(self, workflow_id: int, workspace_id: int) -> Any:
-            return SimpleNamespace(id=workflow_id, mode="sequential")
+def _workflow_uow(world: _World, bus: _RecordingBus, *agent_ids: int) -> InMemoryUnitOfWork:
+    """顺序编排的 Workflow：成员即 agent_ids，按给定顺序执行；执行体经内存工作单元读写现场。"""
+    plan = WorkflowPlan(
+        mode=WorkflowMode.SEQUENTIAL,
+        members=tuple(WorkflowPlanMember(agent_id, f"成员{agent_id}") for agent_id in agent_ids),
+    )
+    return InMemoryUnitOfWork(world.store, bus=bus, workflows={_WORKFLOW_ID: plan})
 
-        def get_run_members(self, workflow_id: int, workspace_id: int) -> tuple[Any, ...]:
-            return tuple(
-                WorkflowRunMember(agent_id=agent_id, sort_order=index)
-                for index, agent_id in enumerate(agent_ids)
-            )
 
-    monkeypatch.setattr(workflow_module, "WorkflowService", _Workflows)
+def _claim(turn: Any) -> TurnClaim:
+    """调度器认领 queued 回合时取得的租约：Workflow 的写按它的围栏隔离。"""
+    return TurnClaim(
+        turn_id=turn.id,
+        session_id=_SESSION_ID,
+        user_id=_USER_ID,
+        workspace_id=_WORKSPACE_ID,
+        owner=turn.lease_owner,
+        attempt=1,
+        start_offset=0,
+        fresh=True,
+        workflow_id=_WORKFLOW_ID,
+    )
+
+
+def _bind(runtime: Any, bus: _RecordingBus, uow: InMemoryUnitOfWork, turn: Any) -> None:
+    runtime.bus = bus
+    runtime.uow = uow
+    runtime.lease_owner = turn.lease_owner
 
 
 async def test_workflow_members_each_get_their_own_bound_scoped_tools(
@@ -424,8 +443,7 @@ async def test_workflow_members_each_get_their_own_bound_scoped_tools(
     first = _config(21, AgentMcpBinding(source="mcp:github", tool_names=frozenset({_GH_ISSUE})))
     second = _config(22, AgentMcpBinding(source="mcp:jira", tool_names=None))
     third = _config(23)
-    _install_agents(monkeypatch, workflow_module, first=first, second=second, third=third)
-    _install_workflow(monkeypatch, 21, 22, 23)
+    _install_agents(monkeypatch, agent_service_module, first=first, second=second, third=third)
     tools = _tools()
     source = FakeScopedSource(*tools.values())
     member_llm = _StreamLLM(
@@ -434,8 +452,8 @@ async def test_workflow_members_each_get_their_own_bound_scoped_tools(
     grants: list[ScopedGrant | None] = []
     harness = replace(default_harness(), scoped_tools=(source,))
 
-    def _runner(db: Any, *, bus: Any) -> SubAgentRunner:
-        runner = harness.subagent_runner(db, bus=bus, llm=member_llm, memory=_NoMemory())
+    def _runner(*, bus: Any) -> SubAgentRunner:
+        runner = harness.subagent_runner(bus=bus, llm=member_llm, memory=_NoMemory())
         original = runner.run
 
         async def _run(*args: Any, **kwargs: Any) -> str:
@@ -455,12 +473,11 @@ async def test_workflow_members_each_get_their_own_bound_scoped_tools(
     )
     # 成员运行器工厂由组装根注入；这里包一层，记下每个成员收到的 scoped，并注入模型与记录替身。
     runtime._runners = _runner  # type: ignore[assignment]
-    runtime.bus = _RecordingBus()  # type: ignore[assignment]
     turn = await _start_turn(world, "跑流程")
-    # 调度器认领时取得的租约：Workflow 的终态按它隔离。
-    runtime.lease_owner = turn.lease_owner
+    bus = _RecordingBus()
+    _bind(runtime, bus, _workflow_uow(world, bus, 21, 22, 23), turn)
 
-    await runtime._produce(_SESSION_ID, turn.id, "跑流程", 5)
+    await runtime._produce(_claim(turn))
 
     # 执行体开头解析一次，全部成员共用；每个成员只看到自己绑定的 server。
     assert source.scopes == [_SCOPE]
@@ -491,17 +508,18 @@ async def test_workflow_runtime_gets_resolver_from_harness() -> None:
 
 async def test_orchestrator_without_resolved_gives_members_no_scoped() -> None:
     """BaseOrchestrator 的 resolved 带默认值 None：直接构造（黄金测试的用法）时成员不收作用域工具。"""
+    turn_id = uuid4()
     orchestrator = SequentialOrchestrator(
-        db=RunSyncSession(),
+        uow=ScriptUnitOfWork(RunSyncSession()),
+        fence=root_fence(turn_id),
         bus=_RecordingBus(),
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         session_id=_SESSION_ID,
-        turn_id=uuid4(),
-        workflow_id=5,
-        members=(),
+        turn_id=turn_id,
+        workflow_id=_WORKFLOW_ID,
+        plan=WorkflowPlan(mode=WorkflowMode.SEQUENTIAL, members=()),
         runners=make_subagent_runner,
-        session_factory=_NullScope,
     )
     platform_only = ResolvedScope.platform_only(default_harness().tools)
 
@@ -516,14 +534,13 @@ async def test_workflow_emits_tool_sources_after_turn_start_only_on_fault(
 ) -> None:
     world = _World()
     _install(monkeypatch, world, {})
-    _install_agents(monkeypatch, workflow_module, only=_config(21))
-    _install_workflow(monkeypatch, 21)
+    _install_agents(monkeypatch, agent_service_module, only=_config(21))
     failing = FakeScopedSource(error=RuntimeError("连不上"))
     member_llm = _StreamLLM(ModelTurnResult(text="结论", stop_reason="end_turn"))
     harness = replace(default_harness(), scoped_tools=(failing,))
 
-    def _runner(db: Any, *, bus: Any) -> SubAgentRunner:
-        runner = harness.subagent_runner(db, bus=bus, llm=member_llm, memory=_NoMemory())
+    def _runner(*, bus: Any) -> SubAgentRunner:
+        runner = harness.subagent_runner(bus=bus, llm=member_llm, memory=_NoMemory())
         return runner
 
     runtime = make_workflow_runtime(
@@ -535,11 +552,11 @@ async def test_workflow_emits_tool_sources_after_turn_start_only_on_fault(
         sessions=world.store,
     )
     runtime._runners = _runner  # type: ignore[assignment]
-    runtime.bus = bus = _RecordingBus()  # type: ignore[assignment]
     turn = await _start_turn(world, "跑")
-    runtime.lease_owner = turn.lease_owner
+    bus = _RecordingBus()
+    _bind(runtime, bus, _workflow_uow(world, bus, 21), turn)
 
-    await runtime._produce(_SESSION_ID, turn.id, "跑", 5)
+    await runtime._produce(_claim(turn))
 
     types = [event.to_dict()["type"] for event in bus.events]
     assert types[:3] == ["session_ready", "turn_start", "tool_sources"]

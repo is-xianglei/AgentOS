@@ -97,8 +97,31 @@ class SessionView:
 
 
 @dataclass(frozen=True)
+class ModelOptionsView:
+    """会话冻结的模型选项（值对象）：子代理与队友据此解析自己的模型，满足 SessionModelOptions。"""
+
+    workspace_id: int
+    user_id: int
+    mode_slug: str
+    thinking_effort: str
+    model_provider_id: str | None
+    extra: dict[str, Any]
+
+    @classmethod
+    def of(cls, session: SessionRecord) -> ModelOptionsView:
+        return cls(
+            workspace_id=session.workspace_id,
+            user_id=session.user_id,
+            mode_slug=session.mode_slug,
+            thinking_effort=session.thinking_effort,
+            model_provider_id=session.model_provider_id,
+            extra=dict(session.extra or {}),
+        )
+
+
+@dataclass(frozen=True)
 class TurnView:
-    """执行体读到的轮次（值对象）：满足运行时读取的 StoredTurn。"""
+    """执行体读到的轮次（值对象）。"""
 
     id: UUID
     session_id: int
@@ -160,6 +183,16 @@ class TurnClaim:
     interaction: bool = False
     origin: str = "user"
     workflow_id: int | None = None
+
+
+@dataclass(frozen=True)
+class AssistantReply:
+    """一条要落库的最终助手回复：中立块数组、成本归因（模型产出时才有）与写入时的落库水位。"""
+
+    content: Any
+    provider: str | None
+    model: str | None
+    stream_offset: int | None
 
 
 @dataclass(frozen=True)
@@ -1390,21 +1423,33 @@ class SessionService:
         self,
         session_id: int,
         turn_id: UUID,
-        owner: str,
-        completed_message_id: int,
+        final: AssistantReply,
     ) -> tuple[WakeHint, ...]:
-        """Workflow 回合完成：确认租约仍属于 owner（被取消或接手时抛 LeaseLostError），写终态并建后继。"""
-        session, turn = self.lock_owned_turn(session_id, turn_id, owner)
-        return self._close_turn(session, turn, "completed", "completed", completed_message_id)
+        """Workflow 回合完成（终态脚本，调用方带 terminal 围栏）：最终回复落库、写终态并建后继。"""
+        message_id = self.append_turn_message(
+            session_id,
+            turn_id,
+            "assistant",
+            final.content,
+            phase=None,
+            provider=final.provider,
+            model=final.model,
+            stream_offset=final.stream_offset,
+        )
+        turn = self._lock_turn(turn_id)
+        return self._close_turn(
+            self.get_required(session_id), turn, "completed", "completed", message_id
+        )
 
-    def fail_workflow_turn(
-        self, session_id: int, turn_id: UUID, owner: str
+    def end_workflow_turn(
+        self, session_id: int, turn_id: UUID, end_reason: str
     ) -> tuple[WakeHint, ...]:
-        """Workflow 回合失败：确认租约仍属于 owner，仍在执行中时写 failed 终态并建后继，否则什么都不做。"""
-        session, turn = self.lock_owned_turn(session_id, turn_id, owner)
-        if turn.status != "running":
-            return ()
-        return self._close_turn(session, turn, "failed", "failed")
+        """Workflow 回合失败（failed）或成员结果未知、需要人工处理（needs_attention）：终态脚本，调用方带 terminal
+        围栏。Workflow 回合的历史里没有 tool_use，成员子运行账本里仍在执行中的意图改 unknown（§6.3）。"""
+        turn = self._lock_turn(turn_id)
+        ToolService(self.db).close_run(turn.id, INTERRUPTED_TOOL_RESULT)
+        status = "needs_attention" if end_reason == "needs_attention" else "failed"
+        return self._close_turn(self.get_required(session_id), turn, status, end_reason)
 
     def cancel_interaction_turn(self, turn_id: UUID) -> tuple[WakeHint, ...]:
         """人工交互被取消（取消暂停点、取消提问）：本批里其余悬空的 tool_use 补「已取消」配对（I8，目标调用已由
@@ -1446,8 +1491,9 @@ class SessionService:
     ) -> tuple[WakeHint, ...]:
         """轮次走到终态的唯一写法：先锁轮次行（FOR UPDATE，与入队握手的 KEY SHARE 冲突，§8.3），写终态与会话
         状态，再在同一事务里认领未消费输入建后继回合。终态原因不影响后继判断（停止不停放队列，P1）。"""
-        # 局部导入：interaction.service 顶层导入了本模块，改顶层会成环。
+        # 局部导入：interaction.service、team.service 顶层导入了本模块，改顶层会成环。
         from interaction.service import InteractionService
+        from team.service import TeamService
 
         self.repo.get_turn_for_update(turn.id)
         if status == "completed":
@@ -1457,6 +1503,8 @@ class SessionService:
             self.repo.end_turn(turn, status, end_reason)
         # 已决定、还没执行完的暂停点随轮次终结（失败、需要人工处理、被停止），续跑状态不会再被执行。
         InteractionService(self.db).end_turn_suspensions(turn.id)
+        # 其下还在 running 的子运行（一次性子代理、Workflow 成员）随根运行终结（§13.1）。
+        TeamService(self.db).interrupt_subagent_runs(turn.id)
         if session.status != "archived":
             self.repo.update_status(session, _SESSION_STATUS_AFTER[end_reason])
         return self._open_successor(session, turn.id)
@@ -1655,9 +1703,10 @@ class SessionService:
         人工交互已决定的回合（queued、阶段 awaiting_interaction）认领后由执行体接着执行挂起时那一批工具
         （TurnClaim.interaction，§11.3）；它的执行中途失联同样按租约过期续跑，执行体看到暂停点仍在 resuming 就从
         本批接着执行，账本保证已批准的工具至多一次。
-        不在这里续跑而就地收尾的（run_end 由调用方补写）：执行尝试到上限的按 crash_loop 失败；Workflow 回合与
-        没有持有者的遗留 running 回合按中断收尾（Workflow 的编排不逐步落库，第 9 步前续跑会重复执行成员）；
-        挂起已提交、写出 run_end 之前失联（awaiting_interaction 而租约过期）的只清租约、补写 run_end，等用户决定。
+        Workflow 回合同样按租约过期续跑（编排逐步落库：已完成的成员取回结果、路由按已落库的决策，§13.1）。
+        不在这里续跑而就地收尾的（run_end 由调用方补写）：执行尝试到上限的按 crash_loop 失败；没有持有者的遗留
+        running 回合按中断收尾；挂起已提交、写出 run_end 之前失联（awaiting_interaction 而租约过期）的只清租约、
+        补写 run_end，等用户决定。
         收尾时有未消费输入同样建后继回合，提示随终态交回。
         """
         claims: list[TurnClaim] = []
@@ -1669,7 +1718,7 @@ class SessionService:
                 continue
             interaction = turn.status == "queued" and turn.phase == "awaiting_interaction"
             fresh = turn.status == "queued" and not interaction
-            if turn.status == "running" and (turn.lease_owner is None or workflow_id is not None):
+            if turn.status == "running" and turn.lease_owner is None:
                 terminations.append(self._stop(turn, "interrupted", "failed"))
                 continue
             if turn.attempt >= max_attempts:

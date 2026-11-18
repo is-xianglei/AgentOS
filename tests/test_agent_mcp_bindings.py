@@ -10,6 +10,7 @@
 
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -23,6 +24,7 @@ from agent.service import (
     AgentRuntimeConfig,
 )
 from core.errors import AgentException
+from core.event_bus import NullStreamBus
 from harness.adapters.tools.builtin.agent import AgentTool
 from harness.app.subagent_catalog import get_subagent_spec
 from harness.domain.mcp import bound_model_names, model_tool_names
@@ -30,6 +32,7 @@ from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolBinding, ToolContext
 from mcp_server.models import McpServerRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.harness_factory import agent_call, root_fence
 from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedTool
 from tools.service import ToolCatalogService
@@ -413,8 +416,13 @@ class _Launcher:
 
 
 def _tool_ctx(launcher: _Launcher, round_names: set[str], **overrides: Any) -> ToolContext:
+    turn_id = uuid4()
     values: dict[str, Any] = {
         "session_id": 1,
+        # 运行时注入的事件出口、根运行围栏与这次调用的账本键，Agent 工具原样交给启动器。
+        "bus": NullStreamBus(),
+        "fence": root_fence(turn_id),
+        "call": agent_call(turn_id),
         "read": ScriptUnitOfWork(object()).read,
         "workspace_id": _WORKSPACE_ID,
         "user_id": _USER_ID,

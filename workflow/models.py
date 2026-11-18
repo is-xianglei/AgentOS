@@ -3,10 +3,25 @@ from __future__ import annotations
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base
+from database.base import Base, json_type, sql_in
 
 if TYPE_CHECKING:
     from agent.models import AgentRecord
@@ -104,3 +119,61 @@ class WorkflowAgentRecord(Base):
 
     workflow: Mapped[WorkflowRecord] = relationship(back_populates="agents")
     agent: Mapped[AgentRecord] = relationship()
+
+
+class WorkflowTurnRecord(Base):
+    """Workflow 回合的编排状态（docs/short-transaction-design.md §13.1）：冻结的成员计划、已落库的路由决策与汇总输入。
+
+    一个回合一行，在执行体开头冻结计划时建出；成员的结果在 subagent_runs（父调用是本回合的成员步骤），
+    这里不重复存。续跑按冻结的计划与已落库的决策继续，不重新读 Workflow 定义、不重新路由。
+    """
+
+    __tablename__ = "workflow_turns"
+    __table_args__ = (
+        CheckConstraint(
+            sql_in("mode", tuple(mode.value for mode in WorkflowMode)),
+            name="ck_workflow_turns_mode",
+        ),
+        {"comment": "Workflow回合的编排状态"},
+    )
+
+    turn_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("session_turns.id", ondelete="CASCADE"),
+        primary_key=True,
+        comment="所属Workflow回合ID",
+    )
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        index=True,
+        comment="所属会话ID",
+    )
+    workflow_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workflows.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="冻结计划时的Workflow ID,Workflow被物理删除后为空",
+    )
+    mode: Mapped[str] = mapped_column(
+        String(32),
+        comment="冻结的编排模式: sequential/parallel/llm_routing",
+    )
+    members: Mapped[list[Any]] = mapped_column(
+        json_type(),
+        comment="冻结的成员计划:按执行顺序的成员Agent ID列表",
+    )
+    routed_agent_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="智能路由已落库的决策(选中的成员Agent ID),空表示尚未决策或不是路由模式",
+    )
+    merge_agent_ids: Mapped[list[Any] | None] = mapped_column(
+        json_type(none_as_null=True),
+        nullable=True,
+        comment="并行汇总已落库的输入(参与汇总的成员Agent ID),空表示尚未进入汇总",
+    )
+    stream_offset: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment="最近一次编排步骤落库时事件流已折叠到的offset(续跑水位)",
+    )

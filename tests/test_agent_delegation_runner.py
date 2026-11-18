@@ -4,8 +4,9 @@ LLM、权限规则查询与工具执行全部打桩,只保留运行器自身的�
 """
 
 import json
-from dataclasses import dataclass, field, replace
-from typing import Any, Self
+from dataclasses import dataclass
+from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -22,13 +23,22 @@ from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.tool import ToolContext, ToolOutput
 from permission.service import PermissionService
 from runtime.subagent import SubAgentRunner
-from tests.fixtures.harness_factory import install_unit_of_work, make_subagent_runner
+from tests.fixtures.harness_factory import (
+    agent_call,
+    install_unit_of_work,
+    make_subagent_runner,
+    root_fence,
+)
 from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
+from tests.fixtures.subagent_runs import RecordingRunRepo
 from tools.actions import ToolGateway
 
 pytestmark = pytest.mark.anyio
 
 _SID = 42
+_TURN = uuid4()
+# 子运行沿用根运行（父回合）的围栏、指回父回合里的那次 Agent 调用。
+_ROOT: dict[str, Any] = {"fence": root_fence(_TURN), "parent": agent_call(_TURN)}
 # 白名单故意混入 delegate 不可调的 TeamList 与全局禁用的 Agent,
 # 用来验证有效工具 = 白名单 ∩ delegate 档位 ∩ 父 Agent 本轮生效集。
 _WHITELIST = ("Read", "Write", "Grep", "Bash", "Skill", "SkillRun", "TeamList", "Agent")
@@ -55,33 +65,10 @@ def _delegate_spec() -> SubAgentSpec:
     return build_agent_spec(_config(), display_name="delegate-审稿人", tool_profile="delegate")
 
 
-@dataclass
-class _FakeRun:
-    id: int = 11
-
-
-@dataclass
-class _RecordingRunRepo:
-    """记录运行记录的创建参数与最终报告。"""
-
-    create_kwargs: list[dict[str, Any]] = field(default_factory=list)
-    reports: list[str] = field(default_factory=list)
-
-    def create(
-        self, session_id: int, member_name: str, prompt: str, **kwargs: Any
-    ) -> _FakeRun:
-        self.create_kwargs.append({"member_name": member_name, **kwargs})
-        return _FakeRun()
-
-    def succeed(self, run: _FakeRun, report: str) -> _FakeRun:
-        self.reports.append(report)
-        return run
-
-    def fail(self, run: _FakeRun, error_message: str) -> _FakeRun:
-        return run
-
-
 class _RecordingBus:
+    # 没有事件流，落库水位为空。
+    folded_offset = None
+
     def __init__(self) -> None:
         self.events: list[Any] = []
 
@@ -125,13 +112,13 @@ def _stub_runner(
     monkeypatch: pytest.MonkeyPatch,
     *,
     fake_loop: bool = True,
-) -> tuple[SubAgentRunner, _RecordingRunRepo, _RecordingBus, _LoopCapture]:
+) -> tuple[SubAgentRunner, RecordingRunRepo, _RecordingBus, _LoopCapture]:
     """构造跳过 LLM 的运行器;fake_loop=False 时保留真实 ReAct 循环与工具裁决。"""
     db = _FakeDb()
     # 动态权限的读脚本经工作单元网关:替身在同一个会话替身上执行脚本。
     install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(db, bus))
-    runner = make_subagent_runner(db, bus=_RecordingBus(), llm=object())
-    repo = _RecordingRunRepo()
+    runner = make_subagent_runner(bus=_RecordingBus(), llm=object())
+    repo = RecordingRunRepo()
     monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: repo)
     capture = _LoopCapture()
     monkeypatch.setattr("runtime.subagent.TurnEventAssembler", _FakeAssembler)
@@ -163,7 +150,9 @@ async def test_delegate_tools_are_three_way_intersection(
 ) -> None:
     runner, _, _, capture = _stub_runner(monkeypatch)
 
-    await runner.run(_SID, "审稿", _delegate_spec(), parent_allowed_tool_names=parent_round)
+    await runner.run(
+        _SID, "审稿", _delegate_spec(), parent_allowed_tool_names=parent_round, **_ROOT
+    )
 
     assert capture.tool_registry.names == expected
     assert capture.tool_gateway.registry.names == expected
@@ -200,7 +189,7 @@ async def test_profile_is_explicit_and_legacy_default_is_unchanged(
 ) -> None:
     runner, _, _, capture = _stub_runner(monkeypatch)
 
-    await runner.run(_SID, "任务", spec)
+    await runner.run(_SID, "任务", spec, **_ROOT)
 
     assert capture.tool_gateway.context.profile == expected_profile
 
@@ -213,9 +202,17 @@ async def test_delegate_run_record_and_events_carry_agent_id(
 ) -> None:
     runner, repo, bus, _ = _stub_runner(monkeypatch)
 
-    await runner.run(_SID, "审稿", _delegate_spec())
+    await runner.run(_SID, "审稿", _delegate_spec(), **_ROOT)
 
-    assert repo.create_kwargs == [{"member_name": "delegate-审稿人", "agent_id": 7}]
+    assert repo.create_kwargs == [
+        {
+            "member_name": "delegate-审稿人",
+            "agent_id": 7,
+            "run_id": _TURN,
+            "caller_key": "lead",
+            "tool_use_id": "agent-call",
+        }
+    ]
     turn_start = bus.events[0].to_dict()
     assert turn_start["type"] == "turn_start"
     assert turn_start["actor"] == {
@@ -289,7 +286,7 @@ async def test_denied_calls_are_summarized_at_end_of_delegate_report(
         monkeypatch, runner, {"Read": "allow", "Write": "ask", "Bash": "deny"}
     )
 
-    report = await runner.run(_SID, "审稿", _delegate_spec())
+    report = await runner.run(_SID, "审稿", _delegate_spec(), **_ROOT)
 
     # ask 坍缩为拒绝:只有 Read 真正执行;Agent 在静态能力层就被拒,不进动态权限。
     assert executed == ["Read"]
@@ -313,7 +310,7 @@ async def test_no_denial_means_no_summary(monkeypatch: pytest.MonkeyPatch) -> No
     _script_llm(runner, [ToolCall(id="t1", tool_name="Read", arguments={"file_path": "a.py"})])
     _script_permissions(monkeypatch, runner, {"Read": "allow"})
 
-    report = await runner.run(_SID, "审稿", _delegate_spec())
+    report = await runner.run(_SID, "审稿", _delegate_spec(), **_ROOT)
 
     assert report == "子 Agent 结论"
 
@@ -327,7 +324,7 @@ async def test_workflow_member_report_is_unchanged_even_with_denials(
     _script_permissions(monkeypatch, runner, {"Write": "ask"})
     spec = build_agent_spec(_config(), display_name="wf-审稿人", tool_profile="workflow_node")
 
-    report = await runner.run(_SID, "审稿", spec)
+    report = await runner.run(_SID, "审稿", spec, **_ROOT)
 
     assert report == "子 Agent 结论"
 
@@ -335,15 +332,7 @@ async def test_workflow_member_report_is_unchanged_even_with_denials(
 # ---------- 端到端:Agent 工具 → 真实 _dispatch → 真实运行器 ----------
 
 
-class _FakeSessionScope(RunSyncSession):
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *exc_info: object) -> bool:
-        return False
-
-    async def commit(self) -> None:
-        return None
+_ROOT_CTX: dict[str, Any] = {"fence": _ROOT["fence"], "call": _ROOT["parent"]}
 
 
 async def test_plan_round_keeps_write_away_from_delegated_agent(
@@ -363,20 +352,22 @@ async def test_plan_round_keeps_write_away_from_delegated_agent(
         return await _capture_loop(capture, args[5], args[6])
 
     monkeypatch.setattr("agent.service.AgentDefinitionService", _FakeAgentDefinitionService)
-    monkeypatch.setattr("team.service.SubAgentRunRepository", lambda db: _RecordingRunRepo())
+    monkeypatch.setattr("team.service.SubAgentRunRepository", lambda db: RecordingRunRepo())
     monkeypatch.setattr("runtime.subagent.TurnEventAssembler", _FakeAssembler)
     monkeypatch.setattr(SubAgentRunner, "_run_react_loop", _fake_loop)
+    # 子运行的读写经工作单元网关：替身在同一个会话替身上执行脚本。
+    install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(_FakeDb(), bus))
     ctx = ToolContext(
         session_id=_SID,
+        bus=_RecordingBus(),  # type: ignore[arg-type]
         read=ScriptUnitOfWork(object()).read,
         workspace_id=3,
         profile="lead",
         allowed_tool_names=builtin_tool_set().names,
         round_tool_names=_PLAN_ROUND,
-        # 真实启动器：在替身会话里经组装根装配真实的子代理运行器。
-        subagents=IsolatedSubAgentLauncher(
-            replace(default_harness(), session_factory=_FakeSessionScope)
-        ),
+        # 真实启动器：经组装根装配真实的子代理运行器（不开数据库会话）。
+        subagents=IsolatedSubAgentLauncher(default_harness()),
+        **_ROOT_CTX,
     )
 
     output = await AgentTool().run(AgentToolInput(agent_id=7, prompt="审稿"), ctx)

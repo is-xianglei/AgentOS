@@ -32,6 +32,11 @@ db.commit 换成逐个工作单元的记账（回合围栏、阶段推进、工�
 像其他入口一样先发 session_ready 与基线 task_snapshot；提问被取消在决定脚本里中断回合（事件由请求路径补写 run_end）；
 终态脚本在同一事务里收尾轮次还没完结的暂停点；入队握手锁活跃轮次不再有 exclusive 形态。替身随之补上决定、续跑状态、
 收尾暂停点与等待中账本 CAS 的数据层方法。发给模型的请求、工具记录、最终状态与返回值逐字不变。
+§18 第 9 步前置修正按同一条重新生成 main/resume_question_cancelled：提问被取消、回合不再续跑时，请求路径在补写 run_end
+之前按序补写会话快照与 turn_end（第 8 步漏掉的两条事件，P3 只增不改），清租约一条多记它们的 offset。
+§18 第 9 步按同一条重新生成：子代理先排并发闸门再一次写建运行记录，运行记录、工具调用账本与结束都带根运行的围栏
+（不再有 db.flush / db.commit），子运行指回父调用；终态脚本在同一事务里打断根运行下还在跑的子运行
+（run.interrupt_running）。替身随之换成新的运行记录数据层方法；发给模型的请求、事件、工具记录与返回值逐字不变。
 """
 
 import hashlib
@@ -90,11 +95,13 @@ from team.service import (
 )
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import (
+    agent_call,
     bind_test_execution,
     install_unit_of_work,
     make_agent_runtime,
     make_subagent_runner,
     make_teammate_runner,
+    root_fence,
 )
 from tests.fixtures.react_loop_golden import EXPECTED, EXPECTED_SHA256
 from tests.fixtures.recording_uow import RecordingUnitOfWork
@@ -117,6 +124,8 @@ _CWD = "/srv/loop"
 _TODAY = date(2026, 5, 6)
 _USER_CONTENT = "查一下北京天气，再把结果回显一遍"
 _SUB_PROMPT = "查北京天气并汇报"
+# 子代理情况的父调用：父回合里那次 Agent 工具调用的 tool_use id。
+_AGENT_CALL_ID = "toolu_agent_1"
 _ACTIVATION_ID = UUID("00000000-0000-4000-8000-0000000b0004")
 _ACTIVATION_OWNER = "owner-activation-golden"
 _SHUTDOWN_REQUEST_ID = UUID("00000000-0000-4000-8000-0000000b0005")
@@ -1117,21 +1126,45 @@ class _Fakes:
     # ---- 子代理运行记录仓储 ----
 
     def run_create(
-        self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
-    ) -> SimpleNamespace:
+        self,
+        session_id: int,
+        member_name: str,
+        prompt: str,
+        *,
+        agent_id: int | None,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_id: str,
+    ) -> int:
         self.world.record(
             "run.create", session_id=session_id, member_name=member_name, prompt=prompt,
-            agent_id=agent_id,
+            agent_id=agent_id, run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
         )
-        return SimpleNamespace(id=31)
+        return 31
 
-    def run_succeed(self, run: SimpleNamespace, report: str) -> SimpleNamespace:
-        self.world.record("run.succeed", id=run.id, report=report)
-        return run
+    def run_finish(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        report: str | None,
+        error_message: str | None,
+        stream_offset: int | None,
+    ) -> bool:
+        self.world.record(
+            "run.finish", id=run_id, status=status, report=report, error_message=error_message,
+            stream_offset=stream_offset,
+        )
+        return True
 
-    def run_fail(self, run: SimpleNamespace, error_message: str) -> SimpleNamespace:
-        self.world.record("run.fail", id=run.id, error_message=error_message)
-        return run
+    def run_interrupt_running(
+        self, run_id: UUID, *, caller_key: str | None = None, tool_use_id: str | None = None
+    ) -> list[int]:
+        """终态打断根运行下还在跑的子运行、同一父调用重新执行前打断上一次：本组情况都没有。"""
+        self.world.record(
+            "run.interrupt_running", run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id
+        )
+        return []
 
     # ---- 权限规则 ----
 
@@ -1602,8 +1635,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     monkeypatch.setattr(ToolRepository, "close_ledger", fakes.ledger_close)
     monkeypatch.setattr(ToolCatalogRepository, "get_by_runtime_name", _no_catalog)
     monkeypatch.setattr(SubAgentRunRepository, "create", fakes.run_create)
-    monkeypatch.setattr(SubAgentRunRepository, "succeed", fakes.run_succeed)
-    monkeypatch.setattr(SubAgentRunRepository, "fail", fakes.run_fail)
+    monkeypatch.setattr(SubAgentRunRepository, "finish", fakes.run_finish)
+    monkeypatch.setattr(SubAgentRunRepository, "interrupt_running", fakes.run_interrupt_running)
     monkeypatch.setattr(PermissionService, "evaluate", fakes.evaluate)
     for name in (
         "create_suspension_with_request",
@@ -1723,14 +1756,12 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
         monkeypatch, lambda bus: RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
     )
     runner = make_subagent_runner(
-        _FakeDb(world),
         bus=_FakeBus(world),
         llm=_FakeLLM(world, "subagent", "claude-sub", case.replies),
         memory=_FakeMemory(world, None),
     )
     spec = _sub_spec(case)
     scope: dict[str, Any] = {
-        "parent_turn_id": _TURN_ID,
         "user_id": _USER_ID,
         "workspace_id": _WORKSPACE_ID,
         "parent_allowed_tool_names": frozenset({"echo", "Weather", "Write"}),
@@ -1740,14 +1771,22 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     with _capture_logs() as logs:
         try:
             if case.kind == "teammate":
-                launch = TeammateLaunch(spec=spec, scoped=None, **scope)
+                launch = TeammateLaunch(spec=spec, scoped=None, parent_turn_id=_TURN_ID, **scope)
                 plan = await runner.prepare_activation(_SESSION_ID, launch)
                 bus = _FakeBus(world)
                 uow = RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
                 ref = ActivationRef(_SESSION_ID, 8, _ACTIVATION_ID, _ACTIVATION_OWNER)
                 result = await make_teammate_runner(uow, bus).run(ref, plan)
             else:
-                result = await runner.run(_SESSION_ID, _SUB_PROMPT, spec, **scope)
+                # 子运行沿用根运行（父回合）的围栏，指回父回合里的那次 Agent 调用。
+                result = await runner.run(
+                    _SESSION_ID,
+                    _SUB_PROMPT,
+                    spec,
+                    fence=root_fence(_TURN_ID, _OWNER),
+                    parent=agent_call(_TURN_ID, _AGENT_CALL_ID),
+                    **scope,
+                )
         except Exception as exc:  # noqa: BLE001  异常本身也是观测项
             result = _error(exc)
     return _sub_observation(world, logs, result)

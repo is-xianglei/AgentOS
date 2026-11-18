@@ -19,8 +19,7 @@ from harness.app.session_port import (
     TurnExecutionState,
     TurnTermination,
 )
-from core.wake import WakeHint
-from session.models import SessionMessage, SessionRecord, SessionTurnRecord
+from session.models import SessionMessage, SessionRecord
 from session.service import Admission, SessionService
 
 
@@ -55,11 +54,6 @@ class DatabaseSessionStore:
         )
 
     # ---- TurnStateStore ----
-
-    async def runtime_model_options(self, session_id: int) -> SessionRecord:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).runtime_model_options(session_id)
-        )
 
     async def get(self, session_id: int) -> SessionRecord | None:
         return await self.db.run_sync(lambda sync_db: SessionService(sync_db).get(session_id))
@@ -113,39 +107,6 @@ class DatabaseSessionStore:
     async def latest_turn_id(self, session_id: int) -> UUID | None:
         return await self.db.run_sync(
             lambda sync_db: SessionService(sync_db).latest_turn_id(session_id)
-        )
-
-    async def get_turn(self, turn_id: UUID) -> SessionTurnRecord | None:
-        return await self.db.run_sync(lambda sync_db: SessionService(sync_db).get_turn(turn_id))
-
-    async def get_turn_required(self, turn_id: UUID) -> SessionTurnRecord:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).get_turn_required(turn_id)
-        )
-
-    async def started_text(self, turn_id: UUID) -> str:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).started_text(turn_id)
-        )
-
-    async def complete_workflow_turn(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        owner: str,
-        completed_message_id: int,
-    ) -> tuple[WakeHint, ...]:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).complete_workflow_turn(
-                session_id, turn_id, owner, completed_message_id
-            )
-        )
-
-    async def fail_workflow_turn(
-        self, session_id: int, turn_id: UUID, owner: str
-    ) -> tuple[WakeHint, ...]:
-        return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).fail_workflow_turn(session_id, turn_id, owner)
         )
 
     # ---- TurnLeaseStore ----

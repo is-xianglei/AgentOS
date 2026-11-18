@@ -1,13 +1,15 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
+from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from team.models import SubAgentRunRecord
 
 
 class SubAgentRunRepository:
-    """子代理运行记录持久化：创建时为 running，结束时转为 succeeded 或 failed。"""
+    """子代理运行记录持久化：建出即 running，结束时按 CAS 转 succeeded / failed，被打断时转 interrupted。"""
 
     def __init__(self, db: Session):
         self.db = db
@@ -18,36 +20,85 @@ class SubAgentRunRepository:
         member_name: str,
         prompt: str,
         *,
-        agent_id: int | None = None,
-    ) -> SubAgentRunRecord:
-        """建运行记录;agent_id 仅 workflow 成员传入,内置子代理与团队成员留空。"""
+        agent_id: int | None,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_id: str,
+    ) -> int:
+        """建一条 running 的运行记录并返回 ID；run_id、caller_key、tool_use_id 指回父调用。"""
         run = SubAgentRunRecord(
             session_id=session_id,
             member_name=member_name,
             agent_id=agent_id,
             status="running",
             prompt=prompt,
+            run_id=run_id,
+            caller_key=caller_key,
+            tool_use_id=tool_use_id,
         )
         self.db.add(run)
         self.db.flush()
-        self.db.refresh(run)
-        return run
+        return run.id
 
-    def succeed(self, run: SubAgentRunRecord, report: str) -> SubAgentRunRecord:
-        run.status = "succeeded"
-        run.report = report
-        run.finished_at = datetime.now(UTC)
-        self.db.flush()
-        self.db.refresh(run)
-        return run
+    def finish(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        report: str | None,
+        error_message: str | None,
+        stream_offset: int | None,
+    ) -> bool:
+        """仍在 running 时写结束状态，返回是否命中（已被根运行的终态或重新执行打断时不改）。"""
+        stmt = (
+            update(SubAgentRunRecord)
+            .where(SubAgentRunRecord.id == run_id, SubAgentRunRecord.status == "running")
+            .values(
+                status=status,
+                report=report,
+                error_message=error_message,
+                stream_offset=stream_offset,
+                finished_at=datetime.now(UTC),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return (self.db.execute(stmt).rowcount or 0) > 0
 
-    def fail(self, run: SubAgentRunRecord, error_message: str) -> SubAgentRunRecord:
-        run.status = "failed"
-        run.error_message = error_message
-        run.finished_at = datetime.now(UTC)
-        self.db.flush()
-        self.db.refresh(run)
-        return run
+    def interrupt_running(
+        self,
+        run_id: UUID,
+        *,
+        caller_key: str | None = None,
+        tool_use_id: str | None = None,
+    ) -> list[int]:
+        """把根运行（可再限定到一次父调用）名下仍在 running 的记录改 interrupted，返回它们的 ID。"""
+        conditions = [SubAgentRunRecord.run_id == run_id, SubAgentRunRecord.status == "running"]
+        if caller_key is not None:
+            conditions.append(SubAgentRunRecord.caller_key == caller_key)
+        if tool_use_id is not None:
+            conditions.append(SubAgentRunRecord.tool_use_id == tool_use_id)
+        stmt = (
+            update(SubAgentRunRecord)
+            .where(*conditions)
+            .values(status="interrupted", finished_at=datetime.now(UTC))
+            .returning(SubAgentRunRecord.id)
+            .execution_options(synchronize_session=False)
+        )
+        return list(self.db.scalars(stmt))
+
+    def list_by_parent(
+        self,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_ids: Sequence[str] | None = None,
+    ) -> list[SubAgentRunRecord]:
+        """父调用名下的历次运行，按建出先后。tool_use_ids 为 None 表示这个发起方的全部父调用。"""
+        stmt = select(SubAgentRunRecord).where(
+            SubAgentRunRecord.run_id == run_id, SubAgentRunRecord.caller_key == caller_key
+        )
+        if tool_use_ids is not None:
+            stmt = stmt.where(SubAgentRunRecord.tool_use_id.in_(list(tool_use_ids)))
+        return list(self.db.scalars(stmt.order_by(SubAgentRunRecord.id)))
 
     def list_by_session(self, session_id: int) -> list[SubAgentRunRecord]:
         stmt = (

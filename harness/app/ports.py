@@ -9,7 +9,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
-from uuid import UUID
 
 from pydantic import BaseModel
 
@@ -19,11 +18,12 @@ from harness.domain.context import Context
 from harness.domain.messages import ThinkingBlock, ToolCall
 from harness.domain.review import Decision, ReviewRequest
 from harness.domain.roles.subagent import SubAgentSpec
-from harness.domain.tool import ScopedGrant, Tool, ToolScope
+from harness.domain.tool import ScopedGrant, Tool, ToolCallKey, ToolScope
 
 if TYPE_CHECKING:
     # 仅作类型标注：事件总线的实现依赖 Redis 客户端，端口模块加载期不引入。
-    from core.event_bus import StreamBus
+    from core.event_bus import RunBus
+    from harness.app.uow_port import RunFence
 
 
 class ModelEventKind(str, Enum):
@@ -363,8 +363,9 @@ class ToolCallReviewer(ABC):
 class SubAgentLauncher(Protocol):
     """子代理启动器：Agent 工具经它启动一次性子代理，拿回子代理的最终报告。
 
-    工具只认这个端口，不认运行时；实现由组装根提供（独立数据库会话里构造子代理运行器执行），
-    事件经调用方传入的 bus 发到父回合的事件流。
+    工具只认这个端口，不认运行时；实现由组装根提供（经组装根构造子代理运行器，不开数据库会话），
+    事件经调用方传入的 bus 发到父回合的事件流。子运行沿用根运行的围栏（docs/short-transaction-design.md §13.1）：
+    它的每次写都锁根运行行并校验租约，根失租后下一次写即抛 LeaseLostError。
     """
 
     async def run(
@@ -373,14 +374,15 @@ class SubAgentLauncher(Protocol):
         prompt: str,
         spec: SubAgentSpec,
         *,
-        bus: StreamBus | None,
-        parent_turn_id: UUID | None,
+        bus: RunBus,
+        fence: RunFence,
+        parent: ToolCallKey,
         user_id: int | None,
         workspace_id: int | None,
         parent_allowed_tool_names: frozenset[str] | None,
         allowed_skill_names: frozenset[str] | None,
         scoped: ScopedGrant | None = None,
     ) -> str:
-        """按 spec 运行一次子代理并返回报告；scoped 是交给子代理的作用域工具，None 表示不给。
-        子代理运行失败时原样上抛。"""
+        """按 spec 运行一次子代理并返回报告；fence 是根运行的检查点围栏，parent 是发起它的父调用（在根运行账本里的键，
+        子运行记录据此指回）；scoped 是交给子代理的作用域工具，None 表示不给。子代理运行失败时原样上抛。"""
         ...

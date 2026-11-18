@@ -25,6 +25,9 @@ WakeHint。记忆的观测（召回与继承的查询参数、系统指令与消
 执行体读续跑状态接着执行（本组的决定在请求里已提交，工作单元的观测由 react_loop 黄金固化），执行体开场先发基线
 task_snapshot；终态脚本在同一事务里收尾轮次还没完结的暂停点。记忆的观测（召回与继承的查询参数、系统指令与消息、
 入队参数）不变。
+§18 第 9 步按同一条重新生成：子代理不开数据库会话，运行记录先排闸门再一次写建出、带根运行的围栏，指回父调用；
+终态脚本在同一事务里打断根运行下还在跑的子运行。子运行必有根运行（父回合即根运行），subagent/run_missing_parent_turn
+这种输入已无法表达，随之删去。记忆的观测（召回与继承的查询参数、系统指令与消息、入队参数）不变。
 """
 
 import hashlib
@@ -82,12 +85,14 @@ from team.service import (
 )
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import (
+    agent_call,
     bind_test_execution,
     harness_for_tests,
     install_unit_of_work,
     make_agent_runtime,
     make_subagent_runner,
     make_teammate_runner,
+    root_fence,
 )
 from tests.fixtures.recording_uow import RecordingUnitOfWork
 from tests.fixtures.memory_port_golden import EXPECTED, EXPECTED_SHA256
@@ -268,7 +273,7 @@ class SubCase:
 
     kind: str = "run"
     agent_type: AgentType = AgentType.GENERAL_PURPOSE
-    parent_turn_id: UUID | None = _TURN_ID
+    parent_turn_id: UUID = _TURN_ID
     user_id: int | None = _USER_ID
     workspace_id: int | None = _WORKSPACE_ID
     session_id: int = _SESSION_ID
@@ -278,7 +283,6 @@ class SubCase:
 SUB_CASES: dict[str, SubCase] = {
     "run_inherits_parent_memory": SubCase(),
     "run_omit_inherited_memory": SubCase(agent_type=AgentType.EXPLORE),
-    "run_missing_parent_turn": SubCase(parent_turn_id=None),
     "run_missing_user": SubCase(user_id=None),
     "run_missing_workspace": SubCase(workspace_id=None),
     "run_parent_not_frozen": SubCase(frozen="none"),
@@ -1022,18 +1026,44 @@ class _Fakes:
         return (WakeHint("turn", _NEXT_LEAD_TURN_ID),)
 
     def run_create(
-        self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
-    ) -> SimpleNamespace:
-        self.world.record("run.create", member_name=member_name, prompt=prompt, agent_id=agent_id)
-        return SimpleNamespace(id=21)
+        self,
+        session_id: int,
+        member_name: str,
+        prompt: str,
+        *,
+        agent_id: int | None,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_id: str,
+    ) -> int:
+        self.world.record(
+            "run.create", member_name=member_name, prompt=prompt, agent_id=agent_id,
+            run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
+        )
+        return 21
 
-    def run_succeed(self, run: SimpleNamespace, report: str) -> SimpleNamespace:
-        self.world.record("run.succeed", report=report)
-        return run
+    def run_finish(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        report: str | None,
+        error_message: str | None,
+        stream_offset: int | None,
+    ) -> bool:
+        self.world.record(
+            "run.finish", status=status, report=report, error_message=error_message
+        )
+        return True
 
-    def run_fail(self, run: SimpleNamespace, error_message: str) -> SimpleNamespace:
-        self.world.record("run.fail", error_message=error_message)
-        return run
+    def run_interrupt_running(
+        self, run_id: UUID, *, caller_key: str | None = None, tool_use_id: str | None = None
+    ) -> list[int]:
+        """终态打断根运行下还在跑的子运行、同一父调用重新执行前打断上一次：本组情况都没有。"""
+        self.world.record(
+            "run.interrupt_running", run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id
+        )
+        return []
 
 
 def _returning(value: Any) -> Any:
@@ -1158,8 +1188,8 @@ def _install(
         monkeypatch, lambda bus: RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
     )
     monkeypatch.setattr(SubAgentRunRepository, "create", fakes.run_create)
-    monkeypatch.setattr(SubAgentRunRepository, "succeed", fakes.run_succeed)
-    monkeypatch.setattr(SubAgentRunRepository, "fail", fakes.run_fail)
+    monkeypatch.setattr(SubAgentRunRepository, "finish", fakes.run_finish)
+    monkeypatch.setattr(SubAgentRunRepository, "interrupt_running", fakes.run_interrupt_running)
 
 
 class _FakeScope:
@@ -1212,20 +1242,26 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     world = _sub_world(case)
     _install(monkeypatch, _Fakes(world, _MemoryScript()), {})
     runner = make_subagent_runner(
-        _FakeDb(world),
         bus=_FakeBus(world),
         harness=_harness(world),
         llm=_FakeLLM(world, "子代理报告。"),
     )
     spec = get_subagent_spec(case.agent_type)
     scope: dict[str, Any] = {
-        "parent_turn_id": case.parent_turn_id,
         "user_id": case.user_id,
         "workspace_id": case.workspace_id,
     }
     with _capture_logs() as logs:
         if case.kind == "run":
-            report = await runner.run(case.session_id, _SUB_PROMPT, spec, **scope)
+            # 子运行沿用根运行（父回合）的围栏，父回合即根运行，一定存在。
+            report = await runner.run(
+                case.session_id,
+                _SUB_PROMPT,
+                spec,
+                fence=root_fence(case.parent_turn_id),
+                parent=agent_call(case.parent_turn_id),
+                **scope,
+            )
         else:
             # lead 的工具名单取平台工具全集，与不限制父边界等价；缺失作用域的情况原样传入 None。
             launch = TeammateLaunch(
@@ -1233,6 +1269,7 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
                 parent_allowed_tool_names=runner.tools.names,
                 allowed_skill_names=None,
                 scoped=None,
+                parent_turn_id=case.parent_turn_id,
                 **scope,
             )
             # 激活的返回值是结局（转空闲等），本周期的答复在 end_cycle 的记录里。

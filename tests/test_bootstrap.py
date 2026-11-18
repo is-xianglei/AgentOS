@@ -5,7 +5,6 @@
 
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any, Self
 from uuid import uuid4
 
@@ -23,8 +22,11 @@ from harness.adapters.tools.builtin.agent import AgentTool, AgentToolInput
 from harness.app.agent_service import AgentService
 from harness.app.compaction import ContextCompaction
 from harness.app.tool_set import ToolSet, platform_tools
+from core.event_bus import NullStreamBus
+from database.uow import SqlUnitOfWork
 from harness.bootstrap import (
     IsolatedSubAgentLauncher,
+    _ShortSessionModels,
     builtin_harness,
     default_harness,
     platform_tool_set,
@@ -37,6 +39,7 @@ from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.workflow import WorkflowRuntime
 from session.actions import DatabaseSessionStore
+from tests.fixtures.harness_factory import agent_call, root_fence
 
 pytestmark = pytest.mark.anyio
 
@@ -104,15 +107,18 @@ def test_agent_runtime_dependencies_are_builtin_implementations() -> None:
 
 
 def test_subagent_runner_and_workflow_runtime_dependencies() -> None:
-    runner = default_harness().subagent_runner(_DB, bus=None)
+    bus = NullStreamBus()
+    runner = default_harness().subagent_runner(bus=bus)
     workflow = default_harness().workflow_runtime(_DB, user_id=1, workspace_id=2)
 
     assert isinstance(runner, SubAgentRunner)
+    assert runner.bus is bus
+    assert isinstance(runner.uow, SqlUnitOfWork)
     assert isinstance(runner.reviewer, PolicyReviewer)
     assert type(runner.reviewer.rules[-1]) is NoApprovalChannelRule
     assert isinstance(runner.memory, BuiltinMemoryProvider)
-    assert isinstance(runner.sessions, DatabaseSessionStore)
-    assert isinstance(runner.models, DatabaseModelResolver)
+    # 运行器不开数据库会话：模型解析每次在独立短会话里查完即关。
+    assert isinstance(runner.models, _ShortSessionModels)
     assert runner.tools is platform_tool_set()
     assert isinstance(workflow, WorkflowRuntime)
     assert isinstance(workflow.sessions, DatabaseSessionStore)
@@ -141,7 +147,7 @@ def test_replacing_memory_only_changes_one_bootstrap_field() -> None:
     harness = replace(builtin_harness(), memory=lambda uow, lookup: fake)
 
     runtime = harness.agent_runtime(_DB, user_id=1, workspace_id=2)
-    runner = harness.subagent_runner(_DB, bus=None)
+    runner = harness.subagent_runner(bus=NullStreamBus())
 
     assert runtime.memory_for(_UOW) is fake
     assert runner.memory is fake
@@ -177,8 +183,10 @@ async def test_subagent_launcher_can_be_replaced_with_fake() -> None:
     harness = replace(builtin_harness(), subagent_launcher=lambda harness: launcher)
     runtime = harness.agent_runtime(_DB, user_id=1, workspace_id=2)
     turn_id = uuid4()
+    bus = NullStreamBus()
     ctx = ToolContext(
         session_id=7,
+        bus=bus,
         turn_id=turn_id,
         user_id=1,
         workspace_id=2,
@@ -186,6 +194,8 @@ async def test_subagent_launcher_can_be_replaced_with_fake() -> None:
         allowed_tool_names=frozenset({"Read"}),
         allowed_skill_names=frozenset({"skill-a"}),
         subagents=runtime.configuration.gateway.subagents,
+        fence=root_fence(turn_id),
+        call=agent_call(turn_id, "a1"),
     )
 
     output = await AgentTool().run(
@@ -198,7 +208,8 @@ async def test_subagent_launcher_can_be_replaced_with_fake() -> None:
     assert call["session_id"] == 7
     assert call["prompt"] == "找代码"
     assert call["spec"].agent_type is AgentType.EXPLORE
-    assert call["parent_turn_id"] == turn_id
+    # 子运行沿用根运行的围栏、指回这次调用，事件发到父执行的事件流。
+    assert (call["bus"], call["fence"], call["parent"]) == (bus, ctx.fence, ctx.call)
     assert (call["user_id"], call["workspace_id"]) == (1, 2)
     assert call["parent_allowed_tool_names"] == frozenset({"Read"})
     assert call["allowed_skill_names"] == frozenset({"skill-a"})
@@ -213,37 +224,37 @@ async def test_agent_tool_without_launcher_raises_chinese_error() -> None:
     assert exc_info.value.message == "Agent 工具缺少子代理启动器，无法启动子代理"
 
 
-async def test_isolated_launcher_opens_own_session_and_shares_bus(
+async def test_isolated_launcher_opens_no_session_and_shares_bus(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """内置启动器：每次在独立数据库会话里构造运行器，事件总线沿用调用方的。"""
-    opened: list[Any] = []
+    """内置启动器：不开数据库会话，运行器的事件出口沿用调用方的；根运行的围栏与父调用原样交给运行器。"""
 
-    class _Scope:
+    class _NoSession:
         async def __aenter__(self) -> Self:
-            opened.append(self)
-            return self
+            raise AssertionError("子代理启动器不应打开数据库会话")
 
         async def __aexit__(self, *exc_info: object) -> bool:
             return False
 
-    constructed: list[tuple[Any, Any]] = []
+    constructed: list[tuple[Any, Any, Any]] = []
 
     async def _run(self: SubAgentRunner, session_id: int, prompt: str, spec: Any, **kwargs: Any):
-        constructed.append((self.db, self.bus))
+        constructed.append((self.bus, kwargs["fence"], kwargs["parent"]))
         return f"{prompt}的报告"
 
     monkeypatch.setattr(SubAgentRunner, "run", _run)
-    harness = replace(builtin_harness(), session_factory=_Scope)
-    bus = SimpleNamespace()
+    harness = replace(builtin_harness(), session_factory=_NoSession)
+    bus = NullStreamBus()
     launcher = harness.subagent_launcher(harness)
+    turn_id = uuid4()
 
     report = await launcher.run(
         1,
         "检索",
         SubAgentSpec(agent_type=AgentType.EXPLORE, system_prompt="人格"),
-        bus=bus,  # type: ignore[arg-type]
-        parent_turn_id=None,
+        bus=bus,
+        fence=root_fence(turn_id),
+        parent=agent_call(turn_id),
         user_id=None,
         workspace_id=None,
         parent_allowed_tool_names=None,
@@ -251,8 +262,22 @@ async def test_isolated_launcher_opens_own_session_and_shares_bus(
     )
 
     assert report == "检索的报告"
-    assert len(opened) == 1
-    assert constructed == [(opened[0], bus)]
+    assert constructed == [(bus, root_fence(turn_id), agent_call(turn_id))]
+
+
+async def test_agent_tool_without_root_fence_raises_chinese_error() -> None:
+    """启动器在，但运行时没注入事件出口、围栏或调用键：装配错误，不回落成不带围栏的子运行。"""
+    ctx = ToolContext(
+        session_id=7,
+        profile="lead",
+        allowed_tool_names=frozenset(),
+        subagents=_FakeLauncher(),
+    )
+
+    with pytest.raises(AgentException) as exc_info:
+        await AgentTool().run(AgentToolInput(prompt="找代码"), ctx)
+
+    assert exc_info.value.message == "Agent 工具缺少根运行的事件出口、围栏或调用键，无法启动子代理"
 
 
 def test_unregistered_platform_tools_raise_chinese_error(monkeypatch: pytest.MonkeyPatch) -> None:

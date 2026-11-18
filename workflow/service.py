@@ -1,13 +1,14 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypedDict
+from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from agent.service import AgentDefinitionService
 from core.errors import AgentException
-from workflow.models import WorkflowMode, WorkflowRecord
+from workflow.models import WorkflowMode, WorkflowRecord, WorkflowTurnRecord
 from workflow.repository import WorkflowRepository
 from workspace.service import WorkspaceService
 
@@ -33,6 +34,49 @@ class WorkflowRunMember:
 
     agent_id: int
     sort_order: int
+
+
+@dataclass(frozen=True)
+class WorkflowPlanMember:
+    """冻结计划里的一名成员：Agent ID 与冻结时的名称（顺序模式的交接提示、汇总时的成员名用它）。"""
+
+    agent_id: int
+    name: str
+
+
+@dataclass(frozen=True)
+class WorkflowPlan:
+    """Workflow 回合冻结的编排计划与已落库的决策（§13.1）：续跑按它继续，不重新读定义、不重新路由。
+
+    routed_agent_id 是智能路由已落库的决策；merge_agent_ids 是并行汇总已落库的输入（参与汇总的成员，按计划顺序）；
+    stream_offset 是最近一次编排步骤落库时的落库水位。
+    """
+
+    mode: WorkflowMode
+    members: tuple[WorkflowPlanMember, ...]
+    routed_agent_id: int | None = None
+    merge_agent_ids: tuple[int, ...] | None = None
+    stream_offset: int | None = None
+
+    def member(self, agent_id: int) -> WorkflowPlanMember:
+        for item in self.members:
+            if item.agent_id == agent_id:
+                return item
+        raise AgentException.message("Workflow计划里没有这个成员", {"agent_id": agent_id})
+
+    @classmethod
+    def of(cls, record: WorkflowTurnRecord) -> WorkflowPlan:
+        merge = record.merge_agent_ids
+        return cls(
+            mode=WorkflowMode(record.mode),
+            members=tuple(
+                WorkflowPlanMember(agent_id=int(item["agent_id"]), name=str(item["name"]))
+                for item in record.members
+            ),
+            routed_agent_id=record.routed_agent_id,
+            merge_agent_ids=tuple(int(item) for item in merge) if merge is not None else None,
+            stream_offset=record.stream_offset,
+        )
 
 
 @dataclass(frozen=True)
@@ -214,6 +258,68 @@ class WorkflowService:
             member = WorkflowRunMember(agent_id=item.agent_id, sort_order=item.sort_order)
             run_members.append(member)
         return tuple(run_members)
+
+    # ---- Workflow 回合的编排状态（§13.1）：由回合的工作单元写入，调用方带回合围栏 ----
+
+    def turn_plan(self, turn_id: UUID) -> WorkflowPlan | None:
+        """回合已冻结的编排计划与已落库的决策；还没冻结时为 None。"""
+        record = self.repo.get_turn(turn_id)
+        if record is None:
+            return None
+        return WorkflowPlan.of(record)
+
+    def freeze_turn_plan(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        workflow_id: int,
+        workspace_id: int,
+    ) -> WorkflowPlan:
+        """冻结本回合的编排计划：可运行校验、模式与按 (sort_order, agent_id) 排好的成员（含名称）。已冻结过时
+        原样返回（续跑重进同一步）。成员 Agent 自身是否可运行由运行时在执行它之前校验。"""
+        existing = self.turn_plan(turn_id)
+        if existing is not None:
+            return existing
+        workflow = self.require_runnable(workflow_id, workspace_id)
+        try:
+            mode = WorkflowMode(workflow.mode)
+        except ValueError as exc:
+            raise AgentException.message(
+                "Workflow编排模式无效", {"workflow_id": workflow_id, "mode": workflow.mode}
+            ) from exc
+        ordered = sorted(workflow.agents, key=lambda item: (item.sort_order, item.agent_id))
+        record = WorkflowTurnRecord(
+            turn_id=turn_id,
+            session_id=session_id,
+            workflow_id=workflow_id,
+            mode=mode.value,
+            members=[{"agent_id": item.agent_id, "name": item.agent.name} for item in ordered],
+        )
+        return WorkflowPlan.of(self.repo.add_turn(record))
+
+    def record_route(self, turn_id: UUID, agent_id: int, stream_offset: int | None) -> None:
+        """智能路由的决策落库；已有决策时不改（续跑按已落库的决策继续）。"""
+        record = self._require_turn(turn_id)
+        if record.routed_agent_id is None:
+            record.routed_agent_id = agent_id
+            record.stream_offset = stream_offset
+        self.db.flush()
+
+    def record_merge_inputs(
+        self, turn_id: UUID, agent_ids: Sequence[int], stream_offset: int | None
+    ) -> None:
+        """并行汇总的输入（参与汇总的成员）落库；已有时不改。"""
+        record = self._require_turn(turn_id)
+        if record.merge_agent_ids is None:
+            record.merge_agent_ids = list(agent_ids)
+            record.stream_offset = stream_offset
+        self.db.flush()
+
+    def _require_turn(self, turn_id: UUID) -> WorkflowTurnRecord:
+        record = self.repo.get_turn(turn_id)
+        if record is None:
+            raise AgentException.message("Workflow回合还没有冻结编排计划", {"turn_id": str(turn_id)})
+        return record
 
     @staticmethod
     def list_modes() -> tuple[WorkflowModeMeta, ...]:

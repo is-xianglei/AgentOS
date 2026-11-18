@@ -98,7 +98,7 @@ class TeamPg:
 
         return TeamRuntime(
             session_factory=self.sessions,
-            runners=lambda db, *, bus: built.subagent_runner(db, bus=bus, llm=llm),
+            runners=lambda *, bus: built.subagent_runner(bus=bus, llm=llm),
             teammates=built.teammate_runner,
             lead=lead or real_lead,
             workflow=workflow,

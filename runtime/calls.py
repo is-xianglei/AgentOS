@@ -7,14 +7,12 @@ RunCalls 既是工具网关的 CallBinding（每个落库动作一个带本运�
 """
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
 from core.errors import AgentException, LeaseLostError
-from core.event_bus import NullStreamBus, RunBus, StreamBus
-from core.events import BusEvent
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.messages import ToolCall
@@ -25,6 +23,7 @@ from harness.domain.tool import (
     ScriptReader,
     Tool,
     ToolCaller,
+    ToolCallKey,
     ToolContext,
     ToolOutput,
     TransactionalTool,
@@ -48,36 +47,12 @@ from tools.actions import CallLedger, CallSite
 from tools.service import LedgerCall, LedgerEntry, LedgerTicket
 
 
-class _EmitOnlyBus:
-    """把调用方的事件总线接到不带围栏的网关上：只转发 emit；没有围栏就不会失租，也没有落库水位。"""
-
-    def __init__(self, bus: StreamBus) -> None:
-        self._bus = bus
-
-    async def emit(self, event: BusEvent) -> None:
-        await self._bus.emit(event)
-
-    def mark_lease_lost(self) -> None:
-        return None
-
-    @property
-    def folded_offset(self) -> int | None:
-        return None
-
-
-def emit_only(bus: StreamBus | None) -> RunBus:
-    """不带围栏的执行（子代理在第 9 步沿用根围栏之前）给网关用的事件出口：没有时事件丢弃。"""
-    if bus is None:
-        return NullStreamBus()
-    return _EmitOnlyBus(bus)
-
-
 class RunCalls:
     """一次执行的工具调用落库方式，构造参数全部由运行时按执行给出。
 
     caller 是账本里的发起方（None 表示没有根运行，记录不带账本键，只在测试里出现）；target 是结果行去处，
-    None 表示历史只在内存里；fence 给出本次写的围栏（None 表示不代表任何运行的写，子代理在第 9 步沿用根围栏
-    之前如此）；offset 给出写入时事件流已折叠到的 offset（落库水位）。
+    None 表示历史只在内存里；fence 给出本次写的围栏（lead 是本回合的检查点，队友是本激活的，子代理沿用根运行的，
+    §13.1）；offset 给出写入时事件流已折叠到的 offset（落库水位）。
     """
 
     def __init__(
@@ -87,7 +62,7 @@ class RunCalls:
         session_id: int,
         caller: ToolCaller | None,
         target: ResultTarget | None,
-        fence: Callable[[], RunFence | None],
+        fence: Callable[[], RunFence],
         offset: Callable[[], int | None],
         agent_id: int | None,
         policies: ToolSet,
@@ -106,6 +81,12 @@ class RunCalls:
     @property
     def read(self) -> ScriptReader:
         return self._uow.read
+
+    def key_of(self, tool_use_id: str) -> ToolCallKey | None:
+        """这次调用在账本里的键；没有根运行时为 None。"""
+        if self._caller is None:
+            return None
+        return self._caller.key(tool_use_id)
 
     def call_for(
         self,
@@ -143,8 +124,8 @@ class RunCalls:
     def uow(self) -> UnitOfWork:
         return self._uow
 
-    def fence(self) -> RunFence | None:
-        """本次写的围栏（本运行的检查点；子代理在第 9 步之前为 None）。"""
+    def fence(self) -> RunFence:
+        """本次写的围栏（本运行的检查点；子代理沿用根运行的）。"""
         return self._fence()
 
     def offset(self) -> int | None:
@@ -341,7 +322,7 @@ async def resolve_dangling(
     - 已有终态（执行期间失租留下的迟到结果）：按记录补结果行，不再执行；
     - 仍是 running（结果未知）：事务型工具不会悬空（效果与结果同一次提交），按 safe 处理；I/O 型按记意图当时
       快照的重放策略——safe 再执行一次（执行次数加一），reconcile 先对账（已生效补结果、未生效再执行、判断不了
-      转需要人工处理），never 与查不到的工具转需要人工处理。
+      转需要人工处理），never 与查不到的工具转需要人工处理。对账的上下文带这次调用的账本键（Agent 工具据此找回子运行）。
     """
     entry = (await calls.entries((tool_call.id,))).get(tool_call.id)
     if entry is None:
@@ -357,7 +338,8 @@ async def resolve_dangling(
     if replay is ReplayPolicy.SAFE:
         return DanglingResolution("execute", entry)
     if replay is ReplayPolicy.RECONCILE and isinstance(tool, Reconcilable):
-        verdict = await tool.reconcile(tool_call.arguments, reconcile_context())
+        ctx = replace(reconcile_context(), call=calls.key_of(tool_call.id))
+        verdict = await tool.reconcile(tool_call.arguments, ctx)
         if verdict.verdict is ReconcileVerdict.UNKNOWN:
             return DanglingResolution("abandon")
         if verdict.output is not None:

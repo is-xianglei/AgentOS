@@ -401,7 +401,7 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> 
 
 def test_runtimes_default_to_policy_reviewer() -> None:
     runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=object())
-    runner = make_subagent_runner(object(), llm=object())
+    runner = make_subagent_runner(llm=object())
     reviewer = runtime.reviewer_for(object())
 
     assert isinstance(reviewer, PolicyReviewer)
@@ -412,7 +412,7 @@ def test_runtimes_default_to_policy_reviewer() -> None:
 
 async def test_injected_reviewer_replaces_policy_reviewer_in_subagent_runner() -> None:
     reviewer = _FakeReviewer()
-    runner = make_subagent_runner(object(), llm=object(), reviewer=reviewer)
+    runner = make_subagent_runner(llm=object(), reviewer=reviewer)
     executed: list[dict[str, Any]] = []
 
     async def _gateway_run(session_id, tool_name, input_args, **kwargs):

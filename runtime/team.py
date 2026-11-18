@@ -194,9 +194,8 @@ class TeamRuntime:
                 claim.session_id, agent_type, agent_id=claim.agent_id
             )
             await db.rollback()
-            plan = await self._runners(db, bus=bus).prepare_activation(claim.session_id, launch)
-            await db.rollback()
-        return plan
+        # 继承的记忆、会话的模型选项都是读脚本，模型解析在独立短会话里：不借用上面的会话。
+        return await self._runners(bus=bus).prepare_activation(claim.session_id, launch)
 
     async def _notify(self, session_id: int, event: dict[str, Any]) -> None:
         """写会话团队流；写失败只影响实时通知，数据库仍是事实来源，前端可经列表接口补齐。"""

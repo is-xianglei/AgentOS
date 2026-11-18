@@ -232,7 +232,9 @@ async def _next_turn_context(shared: _Shared, ids, session_id: int) -> tuple[int
         admission = await service.admit_message(session_id, "下一问", user_id, workspace_id)
         assert admission.input_id is None, "取消之后还有活跃回合"
         await db.commit()
-        turn = await service.get_turn_required(admission.turn_id)
+        turn = await db.run_sync(
+            lambda sync_db: SessionService(sync_db).get_turn_required(admission.turn_id)
+        )
         context = await db.run_sync(
             lambda sync_db: SessionService(sync_db).turn_context(turn.id, None)
         )

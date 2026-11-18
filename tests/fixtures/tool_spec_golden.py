@@ -1,5 +1,5 @@
 """工具描述与工具策略的黄金字面量（由阶段 3a 重构前的代码实际产出生成，禁止手改；
-docs/short-transaction-design.md §18 第 3 步 ToolPolicy 新增 replay 后按实际产出重新生成）。
+docs/short-transaction-design.md §18 第 3 步 ToolPolicy 新增 replay 后、第 9 步 Agent 改 reconcile 后按实际产出重新生成）。
 
 - EXPECTED_SPECS：内置工具集 to_specs() 的完整输出，含工具顺序与 input_schema 的字典键序；
 - EXPECTED_SPECS_SHA256：EXPECTED_SPECS 经 json.dumps(ensure_ascii=False) 序列化后的 SHA-256；
@@ -540,7 +540,7 @@ EXPECTED_POLICIES: dict[str, dict[str, Any]] = {'Agent': {'name': 'Agent',
            'callable_profiles': ['lead', 'orchestrator'],
            'requires_approval': False,
            'requires_bound_skill': False,
-           'replay': 'never'},
+           'replay': 'reconcile'},
  'AskUserQuestion': {'name': 'AskUserQuestion',
                      'category': 'interaction',
                      'bindable_profiles': ['lead', 'orchestrator'],

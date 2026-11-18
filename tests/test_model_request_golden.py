@@ -54,13 +54,18 @@ from runtime.workflow import LlmRoutingOrchestrator, ParallelOrchestrator
 from session.repository import SessionRepository
 from session.service import SessionService
 from tests.fixtures.harness_factory import (
+    harness_for_tests,
+    install_unit_of_work,
     loop_unit_of_work,
     make_agent_runtime,
     make_subagent_runner,
+    root_fence,
     run_lead_loop,
 )
 from tests.fixtures.model_request_golden import EXPECTED
 from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
+from workflow.models import WorkflowMode
+from workflow.service import WorkflowPlan
 
 pytestmark = pytest.mark.anyio
 
@@ -694,6 +699,16 @@ def _world(monkeypatch: pytest.MonkeyPatch, world: str) -> None:
     monkeypatch.setattr("runtime.lead_loop.Path", SimpleNamespace(cwd=lambda: "/srv"))
 
 
+class _RunSyncScope:
+    """组装根的会话工厂替身：每次打开一个会话替身（模型解析器经它查工作区模型配置，按类打桩）。"""
+
+    async def __aenter__(self) -> RunSyncSession:
+        return RunSyncSession()
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+
 class _FixedDate(date):
     @classmethod
     def today(cls) -> _FixedDate:
@@ -753,7 +768,9 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
         spec = get_subagent_spec(agent_type)
         if spec_model is not None:
             spec = replace(spec, model=spec_model)
-        runner = make_subagent_runner(RunSyncSession())
+        # 运行器不开数据库会话：会话的模型选项经读脚本、模型解析在独立短会话里，两者都落在会话替身上。
+        install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(RunSyncSession(), bus))
+        runner = make_subagent_runner(harness=harness_for_tests(session_factory=_RunSyncScope))
         settings = await runner._configure_model(1, spec, 2, 3)
         assembler = TurnEventAssembler(ORCHESTRATOR_ACTOR, 1, turn_id=_TURN_ID)
         role = SubAgent(spec=replace(spec, system_prompt="子代理系统提示", critical_reminder=""))
@@ -766,9 +783,11 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
 
 def _workflow_deps() -> dict[str, Any]:
     return {
-        "db": RunSyncSession(), "bus": SimpleNamespace(emit=AsyncMock()), "user_id": 3,
+        "uow": ScriptUnitOfWork(RunSyncSession()), "fence": root_fence(_TURN_ID),
+        "bus": SimpleNamespace(emit=AsyncMock(), folded_offset=None), "user_id": 3,
         "workspace_id": 2, "session_id": 1, "turn_id": _TURN_ID, "workflow_id": 8,
-        "members": (), "runners": make_subagent_runner, "session_factory": AsyncMock(),
+        "plan": WorkflowPlan(mode=WorkflowMode.PARALLEL, members=()),
+        "runners": make_subagent_runner,
     }
 
 

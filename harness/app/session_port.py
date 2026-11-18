@@ -105,33 +105,6 @@ class StoredSession(SessionModelOptions, Protocol):
     def system_prompt(self) -> str | None: ...
 
 
-class StoredTurn(Protocol):
-    """存储交出的轮次；started_message_id 是本轮起始用户消息，加载上下文时据此切分历史与本轮。"""
-
-    @property
-    def id(self) -> UUID: ...
-
-    @property
-    def session_id(self) -> int: ...
-
-    @property
-    def user_id(self) -> int: ...
-
-    @property
-    def workspace_id(self) -> int: ...
-
-    @property
-    def status(self) -> str: ...
-
-    @property
-    def origin(self) -> str:
-        """轮次来源：user 用户发言 / team 队友消息自动触发。"""
-        ...
-
-    @property
-    def started_message_id(self) -> int: ...
-
-
 class AdmittedMessage(Protocol):
     """一次发消息的准入结果；session 域的 Admission 天然满足。
 
@@ -180,16 +153,8 @@ class MessageWriter(Protocol):
         ...
 
 
-class SessionOptionsReader(Protocol):
-    """读取会话冻结的模型选项；子代理据此解析自己的模型。"""
-
-    async def runtime_model_options(self, session_id: int) -> StoredSession:
-        """会话不存在时抛「会话不存在」。"""
-        ...
-
-
-class TurnStateStore(SessionOptionsReader, Protocol):
-    """会话与轮次的状态：读取、发消息准入与 Workflow 回合的终态。"""
+class TurnStateStore(Protocol):
+    """会话的状态：读取与发消息准入。"""
 
     async def get(self, session_id: int) -> StoredSession | None: ...
 
@@ -231,32 +196,6 @@ class TurnStateStore(SessionOptionsReader, Protocol):
 
     async def latest_turn_id(self, session_id: int) -> UUID | None:
         """会话最新一轮 lead 回合，队友激活据此继承冻结的记忆；尚无轮次时返回 None。"""
-        ...
-
-    async def get_turn(self, turn_id: UUID) -> StoredTurn | None: ...
-
-    async def get_turn_required(self, turn_id: UUID) -> StoredTurn:
-        """轮次不存在时抛「交互轮次不存在」。"""
-        ...
-
-    async def started_text(self, turn_id: UUID) -> str:
-        """回合起始用户消息的正文（Workflow 编排的输入）。"""
-        ...
-
-    async def complete_workflow_turn(
-        self,
-        session_id: int,
-        turn_id: UUID,
-        owner: str,
-        completed_message_id: int,
-    ) -> tuple[WakeHint, ...]:
-        """Workflow 回合完成：确认租约仍属于 owner 后写终态，有未消费输入时建后继回合，返回它的唤醒提示。"""
-        ...
-
-    async def fail_workflow_turn(
-        self, session_id: int, turn_id: UUID, owner: str
-    ) -> tuple[WakeHint, ...]:
-        """Workflow 回合失败：确认租约仍属于 owner，仍在执行中时写 failed 终态并建后继回合。"""
         ...
 
 

@@ -30,6 +30,9 @@ ACTIVATION_STATUSES = ("queued", "running", "completed", "failed", "interrupted"
 ACTIVATION_ACTIVE_STATUSES = ("queued", "running")
 # lead 是主 Agent 在团队里的固定名字，没有成员记录。
 LEAD_NAME = "lead"
+# 子代理运行状态：running 执行中；succeeded / failed 已结束；interrupted 被根运行的终态或同一父调用的重新执行打断。
+SUBAGENT_RUN_STATUSES = ("running", "succeeded", "failed", "interrupted")
+SUBAGENT_RUN_STATUS_COMMENT = "运行状态: running / succeeded / failed / interrupted"
 
 
 class TeamRecord(Base):
@@ -380,8 +383,34 @@ class TeamRequestRecord(Base):
 
 
 class SubAgentRunRecord(Base):
+    """一次性子代理与 Workflow 成员的运行记录（docs/short-transaction-design.md §13.1）。
+
+    run_id、caller_key、tool_use_id 指回父调用：Agent 工具是父回合账本里的那次调用，Workflow 成员是回合编排的
+    成员步骤（caller_key=workflow，tool_use_id=member:{agent_id}）；续跑时据此对账（§7.2）。同一父调用至多一条
+    running 记录：重新执行先把上一次尝试留下的 running 改 interrupted 再建新记录。
+    """
+
     __tablename__ = "subagent_runs"
-    __table_args__: ClassVar[dict[str, str]] = {"comment": "子代理运行记录"}
+    __table_args__ = (
+        CheckConstraint(sql_in("status", SUBAGENT_RUN_STATUSES), name="ck_subagent_runs_status"),
+        CheckConstraint(
+            "(run_id IS NULL AND caller_key IS NULL AND tool_use_id IS NULL) OR "
+            "(run_id IS NOT NULL AND caller_key IS NOT NULL AND tool_use_id IS NOT NULL)",
+            name="ck_subagent_runs_parent_key",
+        ),
+        Index("ix_subagent_runs_parent", "run_id", "caller_key", "tool_use_id"),
+        Index(
+            "uq_subagent_runs_parent_running",
+            "run_id",
+            "caller_key",
+            "tool_use_id",
+            unique=True,
+            postgresql_where=text(
+                "status = 'running' AND run_id IS NOT NULL AND is_deleted = false"
+            ),
+        ),
+        {"comment": "子代理运行记录"},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="运行ID")
     session_id: Mapped[int] = mapped_column(
@@ -397,11 +426,31 @@ class SubAgentRunRecord(Base):
         comment="成员对应的Agent ID，仅Workflow成员填写，内置子代理与团队成员为空",
     )
     status: Mapped[str] = mapped_column(
-        String(32), default="running", index=True, comment="运行状态"
+        String(32), default="running", index=True, comment=SUBAGENT_RUN_STATUS_COMMENT
     )
     prompt: Mapped[str] = mapped_column(Text, comment="任务提示")
     report: Mapped[str | None] = mapped_column(Text, nullable=True, comment="运行报告")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True, comment="错误信息")
+    run_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=True,
+        comment="根运行ID(lead / Workflow 回合),子运行沿用它的围栏;空表示第 9 步之前的记录",
+    )
+    caller_key: Mapped[str | None] = mapped_column(
+        String(160),
+        nullable=True,
+        comment="父调用的发起方: lead / workflow 等,与 tool_calls.caller_key 同义",
+    )
+    tool_use_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        comment="父调用ID: Agent 工具的 tool_use id,Workflow 成员为 member:{agent_id}",
+    )
+    stream_offset: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment="结束时事件流已折叠到的offset(续跑水位),空表示未结束或未记录",
+    )
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

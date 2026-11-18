@@ -42,15 +42,18 @@ from runtime.subagent import SubAgentRunner
 from runtime.turn_config import configure_turn
 from skill.service import SkillService
 from tests.fixtures.harness_factory import (
+    agent_call,
     bind_test_execution,
     install_unit_of_work,
     make_agent_runtime,
     make_subagent_runner,
+    root_fence,
 )
 from tests.fixtures.in_memory_session_store import InMemorySessionStore
 from tests.fixtures.in_memory_uow import InMemoryUnitOfWork
 from tests.fixtures.run_sync_session import RunSyncSession
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
+from tests.fixtures.subagent_runs import RecordingRunRepo
 from tools import actions as tool_actions_module
 from tools.actions import ToolGateway
 from tools.repository import ToolCatalogRepository, ToolRepository
@@ -254,8 +257,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, world: _World, rules: dict[str, st
     monkeypatch.setattr(ToolRepository, "get", _tool_get)
     monkeypatch.setattr(ToolCatalogRepository, "get_by_runtime_name", _no_catalog)
     monkeypatch.setattr(PermissionRepository, "find_match", _find_match)
-    # 子代理运行记录换成同步替身：运行器经 run_sync 在同步 TeamService 里构造仓储。
-    monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: _RunRepo())
+    # 子代理运行记录换成记录替身：运行器经工作单元网关的写脚本在同步 TeamService 里构造仓储。
+    monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: RecordingRunRepo())
 
 
 # lead 回合的租约持有者：内存准入时写在轮次上，执行体按它隔离。
@@ -670,27 +673,21 @@ async def test_turbo_turn_does_not_send_scoped_tools(monkeypatch: pytest.MonkeyP
 # ---------- 子代理：经 scoped 参数继承父执行的作用域工具 ----------
 
 
-class _RunRepo:
-    def create(self, session_id: int, member_name: str, prompt: str, **_: Any) -> Any:
-        return SimpleNamespace(id=11)
-
-    def succeed(self, run: Any, report: str) -> Any:
-        return run
-
-    def fail(self, run: Any, error_message: str) -> Any:
-        return run
-
-
 def _general_spec() -> SubAgentSpec:
     """无工具白名单的子代理规格（同 general-purpose）。"""
     return SubAgentSpec(agent_type=AgentType.GENERAL_PURPOSE, system_prompt="子代理人格")
+
+
+# 子运行沿用根运行（父回合）的围栏、指回父回合里的那次 Agent 调用。
+_SUB_TURN = uuid4()
+_ROOT: dict[str, Any] = {"fence": root_fence(_SUB_TURN), "parent": agent_call(_SUB_TURN)}
 
 
 def _subagent_runner(monkeypatch: pytest.MonkeyPatch, llm: _ScriptedLLM) -> SubAgentRunner:
     """经组装根装配真实子代理运行器：真实审核规则链、网关与 ToolService，模型与记录换成替身。"""
     world = _World()
     _install(monkeypatch, world, {})
-    runner = make_subagent_runner(_Db(), bus=_RecordingBus(), llm=llm, memory=_NoMemory())
+    runner = make_subagent_runner(bus=_RecordingBus(), llm=llm, memory=_NoMemory())
     return runner
 
 
@@ -710,6 +707,7 @@ async def test_subagent_sees_only_visible_scoped_tools(monkeypatch: pytest.Monke
         _general_spec(),
         parent_allowed_tool_names=frozenset({"Read", "Grep", visible.name}),
         scoped=grant,
+        **_ROOT,
     )
 
     assert report == "子代理报告。"
@@ -726,7 +724,11 @@ async def test_subagent_without_scoped_keeps_platform_tools_only(
     runner = _subagent_runner(monkeypatch, llm)
 
     await runner.run(
-        _SESSION_ID, "去查", _general_spec(), parent_allowed_tool_names=frozenset({"Read"})
+        _SESSION_ID,
+        "去查",
+        _general_spec(),
+        parent_allowed_tool_names=frozenset({"Read"}),
+        **_ROOT,
     )
 
     assert _tool_names(llm.requests[0]) == ["Read"]
@@ -765,6 +767,7 @@ async def test_hidden_scoped_call_is_reviewed_like_hidden_builtin(
         _general_spec(),
         parent_allowed_tool_names=frozenset({"Read"}),
         scoped=ScopedGrant(tools=(hidden,), visible=frozenset()),
+        **_ROOT,
     )
 
     assert _tool_names(llm.requests[0]) == ["Read"]
@@ -812,13 +815,6 @@ def test_agent_runtime_gets_resolver_over_injected_sources() -> None:
 
 
 async def test_isolated_launcher_forwards_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _Scope:
-        async def __aenter__(self) -> object:
-            return object()
-
-        async def __aexit__(self, *exc_info: object) -> bool:
-            return False
-
     received: list[Any] = []
 
     async def _run(self: SubAgentRunner, *args: Any, scoped: Any = None, **kwargs: Any) -> str:
@@ -826,15 +822,15 @@ async def test_isolated_launcher_forwards_scoped(monkeypatch: pytest.MonkeyPatch
         return "报告"
 
     monkeypatch.setattr(SubAgentRunner, "run", _run)
-    launcher = IsolatedSubAgentLauncher(replace(default_harness(), session_factory=_Scope))
+    launcher = IsolatedSubAgentLauncher(default_harness())
     grant = ScopedGrant(tools=(_JIRA,), visible=frozenset({_JIRA.name}))
 
     report = await launcher.run(
         _SESSION_ID,
         "去查",
         _general_spec(),
-        bus=None,
-        parent_turn_id=None,
+        bus=_RecordingBus(),  # type: ignore[arg-type]
+        **_ROOT,
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         parent_allowed_tool_names=None,

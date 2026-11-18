@@ -321,8 +321,6 @@ def test_runtimes_fall_back_to_database_store_and_keep_injected_store() -> None:
     assert injected._rebuild(object()).sessions is store
     assert isinstance(make_workflow_runtime(db).sessions, DatabaseSessionStore)
     assert make_workflow_runtime(db, sessions=store).sessions is store
-    assert isinstance(make_subagent_runner(db, llm=object()).sessions, DatabaseSessionStore)
-    assert make_subagent_runner(db, llm=object(), sessions=store).sessions is store
 
 
 async def test_injected_store_survives_background_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:

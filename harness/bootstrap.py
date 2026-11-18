@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
-from core.event_bus import RunBus, StreamBus
+from core.event_bus import RunBus
 from core.redis_client import build_redis_clients
 from core.wake import RunKind
 from database.engine import AsyncSessionLocal
@@ -40,24 +40,31 @@ from harness.app.mcp_admin import McpAdminService
 from harness.app.mcp_port import McpServerConnector, OAuthStateStore
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
+    Effort,
     ModelClient,
     ModelLookup,
     ModelResolver,
     ResolvedModel,
     ScopedToolProvider,
+    SessionModelOptions,
     SubAgentLauncher,
     ToolCallReviewer,
 )
 from harness.app.session_port import SessionStore, TurnTermination
 from harness.app.tool_resolver import TurnToolResolver
 from harness.app.tool_set import ToolSet, register_platform_tools
-from harness.app.uow_port import DetachedUnitOfWork, FenceCheck, SchedulerHints, UnitOfWork
+from harness.app.uow_port import (
+    DetachedUnitOfWork,
+    FenceCheck,
+    RunFence,
+    SchedulerHints,
+    UnitOfWork,
+)
 from harness.domain.roles.subagent import SubAgentSpec
-from harness.domain.tool import ScopedGrant
+from harness.domain.tool import ScopedGrant, ToolCallKey
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerRequestRegistry
 from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
-from runtime.calls import emit_only
 from runtime.execution import cancel_turn, lease_seconds, new_lease_owner
 from runtime.scheduler import RunScheduler
 from runtime.subagent import SessionFactory, SubAgentRunner
@@ -233,10 +240,10 @@ class Harness:
     - tools：平台工具集（进程级），按档位裁剪以它为底；按名查策略查本回合的策略全集；
     - scoped_tools：作用域工具来源（如 MCP），主 Agent 运行时每回合经 TurnToolResolver 解析；
       为空时不做任何 I/O，策略全集就是 tools；
-    - session_factory：打开独立数据库会话，后台执行的准备阶段、并发成员与子代理启动器用它，
-      工作单元网关（unit_of_work）也用它开短会话；
+    - session_factory：打开独立数据库会话，后台执行的准备阶段用它，工作单元网关（unit_of_work）与
+      不借用调用方事务的模型解析（model_resolver、model_lookup）也用它开短会话；
     - scheduler：本进程调度器的提示口，网关提交后、准入与取消提交后把唤醒提示交给它；
-    - sessions、models：按数据库会话构造会话存储（请求路径与恢复前半段）与模型解析器；
+    - sessions、models：按数据库会话构造会话存储（请求路径）与模型解析器；
     - memory：按本执行的工作单元网关与模型查找（model_lookup，选择器端点）构造记忆 Provider；
     - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员，
       权限判定一律经工作单元的读脚本（PermissionReads），不借用任何长事务；
@@ -260,8 +267,12 @@ class Harness:
     scoped_tools: tuple[ScopedToolProvider, ...] = ()
     mcp_connector: Callable[[], McpServerConnector] | None = None
 
+    def model_resolver(self) -> ModelResolver:
+        """不借用调用方事务的模型解析器：每次在独立短会话里查工作区模型配置，查完即关，再建客户端。"""
+        return _ShortSessionModels(self.session_factory, self.models)
+
     def model_lookup(self) -> ModelLookup:
-        """不绑定调用方会话的模型查找：每次在独立短会话里查工作区模型配置，查完即关，再建客户端。"""
+        """不绑定调用方会话的模型查找（记忆选择器端点）：每次在独立短会话里只按场景解析，查完即关。"""
         session_factory, models = self.session_factory, self.models
 
         async def resolve(workspace_id: int, user_id: int, scenario: str) -> ResolvedModel:
@@ -387,39 +398,33 @@ class Harness:
 
     def subagent_runner(
         self,
-        db: AsyncSession,
         *,
-        bus: StreamBus | None,
+        bus: RunBus,
         llm: ModelClient | None = None,
         reviewer: ToolCallReviewer | None = None,
         memory: MemoryProvider | None = None,
-        sessions: SessionStore | None = None,
     ) -> SubAgentRunner:
-        """装配子代理运行器（一次性子代理、队友、Workflow 成员共用）；后四项是显式覆盖项。
+        """装配子代理运行器（一次性子代理、队友准备、Workflow 成员共用）；后三项是显式覆盖项。
 
-        权限判定、记忆继承与工具调用的账本经属于父执行的工作单元网关（不带围栏，第 9 步改为沿用根围栏）。
+        不开数据库会话：运行记录、工具调用的账本、权限判定与记忆继承都经绑定父执行事件出口的工作单元网关
+        （子运行的写带根运行的围栏，§13.1），模型解析在独立短会话里查完即关。
         """
-        uow = self.unit_of_work(emit_only(bus))
+        uow = self.unit_of_work(bus)
         resolved_reviewer = reviewer
         if resolved_reviewer is None:
             resolved_reviewer = self.subagent_reviewer(PermissionReads(uow))
         resolved_memory = memory
         if resolved_memory is None:
             resolved_memory = self.memory_provider(uow)
-        resolved_sessions = sessions
-        if resolved_sessions is None:
-            resolved_sessions = self.sessions(db)
         return SubAgentRunner(
-            db,
-            bus=bus,
-            llm=llm,
+            bus,
+            llm,
+            uow=uow,
             reviewer=resolved_reviewer,
             memory=resolved_memory,
-            sessions=resolved_sessions,
-            models=self.models(db),
+            models=self.model_resolver(),
             tools=self.tools,
             subagent_model=self.subagent_model,
-            unit_of_work=self.unit_of_work,
         )
 
     def workflow_runtime(
@@ -454,6 +459,7 @@ class Harness:
             models=self.models(db),
             runners=self.subagent_runner,
             tool_resolver=self.tool_resolver(),
+            unit_of_work=self.unit_of_work,
             hints=self.scheduler,
             session_factory=self.session_factory,
             rebuild=rebuild,
@@ -508,10 +514,9 @@ class Harness:
 
 
 class IsolatedSubAgentLauncher:
-    """SubAgentLauncher 的实现：开独立数据库会话，经组装根构造子代理运行器执行。
+    """SubAgentLauncher 的实现：经组装根构造子代理运行器执行，不开数据库会话。
 
-    独立会话避免与主会话共用连接；事件经调用方的 bus 发到父回合的事件流。
-    子代理运行器在自己的会话里按运行记录与报告提交，事务边界与启动器无关。
+    事件经调用方的 bus 发到父回合的事件流；子运行的每次写是自己的短事务，带根运行的围栏（§13.1）。
     """
 
     def __init__(self, harness: Harness) -> None:
@@ -523,25 +528,70 @@ class IsolatedSubAgentLauncher:
         prompt: str,
         spec: SubAgentSpec,
         *,
-        bus: StreamBus | None,
-        parent_turn_id: UUID | None,
+        bus: RunBus,
+        fence: RunFence,
+        parent: ToolCallKey,
         user_id: int | None,
         workspace_id: int | None,
         parent_allowed_tool_names: frozenset[str] | None,
         allowed_skill_names: frozenset[str] | None,
         scoped: ScopedGrant | None = None,
     ) -> str:
-        async with self._harness.session_factory() as sub_db:
-            return await self._harness.subagent_runner(sub_db, bus=bus).run(
-                session_id,
-                prompt,
-                spec,
-                parent_turn_id=parent_turn_id,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                parent_allowed_tool_names=parent_allowed_tool_names,
-                allowed_skill_names=allowed_skill_names,
-                scoped=scoped,
+        return await self._harness.subagent_runner(bus=bus).run(
+            session_id,
+            prompt,
+            spec,
+            fence=fence,
+            parent=parent,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            parent_allowed_tool_names=parent_allowed_tool_names,
+            allowed_skill_names=allowed_skill_names,
+            scoped=scoped,
+        )
+
+
+class _ShortSessionModels:
+    """ModelResolver：每次解析在独立短会话里查工作区模型配置，查完即关（不借用调用方的事务），再建客户端。"""
+
+    def __init__(
+        self,
+        session_factory: SessionFactory,
+        models: Callable[[AsyncSession], ModelResolver],
+    ) -> None:
+        self._session_factory = session_factory
+        self._models = models
+
+    async def resolve(
+        self,
+        workspace_id: int | None,
+        user_id: int | None,
+        scenario: str,
+        *,
+        provider_id: str | None = None,
+        effort: Effort | None = None,
+    ) -> ResolvedModel:
+        async with self._session_factory() as db:
+            return await self._models(db).resolve(
+                workspace_id, user_id, scenario, provider_id=provider_id, effort=effort
+            )
+
+    async def for_session(self, session: SessionModelOptions, scenario: str) -> ResolvedModel:
+        async with self._session_factory() as db:
+            return await self._models(db).for_session(session, scenario)
+
+    async def for_frozen_job(
+        self,
+        workspace_id: int,
+        user_id: int,
+        scenario: str,
+        *,
+        model: str | None,
+        provider_id: str | None,
+    ) -> ResolvedModel:
+        async with self._session_factory() as db:
+            return await self._models(db).for_frozen_job(
+                workspace_id, user_id, scenario, model=model, provider_id=provider_id
             )
 
 

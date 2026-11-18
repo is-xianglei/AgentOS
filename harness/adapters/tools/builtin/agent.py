@@ -1,8 +1,9 @@
 import json
 import logging
 from dataclasses import asdict, dataclass
+from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from core.errors import AgentException
 from harness.app.ports import SubAgentLauncher
@@ -12,9 +13,12 @@ from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.tool import (
     LEAD_ONLY,
     PydanticTool,
+    Reconcilable,
+    Reconciliation,
     ReplayPolicy,
     ScopedGrant,
     ToolContext,
+    ToolOutput,
     tool_policy,
 )
 
@@ -90,7 +94,7 @@ class AgentToolInput(BaseModel):
         return self
 
 
-class AgentTool(PydanticTool):
+class AgentTool(PydanticTool, Reconcilable):
     name = "Agent"
     description = (
         "启动一个子代理(SubAgent)处理聚焦的多步任务。"
@@ -108,17 +112,14 @@ class AgentTool(PydanticTool):
         "orchestration",
         bindable_profiles=LEAD_ONLY,
         callable_profiles=LEAD_ONLY,
-        # 设计目标是 reconcile（按子运行记录取回报告），但 subagent_runs 还没有指回父调用的列，
-        # 对账找不到子运行；补上关联前按 never 处理（docs/short-transaction-design.md §7.2）。
-        replay=ReplayPolicy.NEVER,
+        # 续跑时按子运行记录对账（docs/short-transaction-design.md §7.2 Agent 行）：子运行指回这次调用。
+        replay=ReplayPolicy.RECONCILE,
     )
 
     async def run(self, args: AgentToolInput, ctx: ToolContext) -> str:
         if args.agent_id is not None:
             return await self._delegate(args.agent_id, args.prompt, ctx)
-        agent_type = args.agent_type
-        if agent_type is None:
-            agent_type = AgentType.GENERAL_PURPOSE
+        agent_type = self._agent_type(args)
         spec = get_subagent_spec(agent_type)
         # 作用域工具（如 MCP）按规格继承：general-purpose 继承父回合本轮可见的，Explore 等有白名单的不给。
         report = await self._dispatch(
@@ -129,6 +130,43 @@ class AgentTool(PydanticTool):
             ctx.allowed_skill_names,
             scoped=spec.inherit_scoped(ctx.scoped, self._round_names(ctx)),
         )
+        return self._builtin_result(agent_type, report)
+
+    async def reconcile(self, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
+        """续跑时对账（§7.2 Agent 行）：这次调用的子运行已 succeeded → 取回报告补结果；否则历次子运行的账本里
+        没有 safe 以外的已执行效果 → 未生效、重新执行（新的子运行把上一次还在 running 的打断）；有则判断不了。"""
+        # 局部导入：team.service → tools.service → 本模块所在的内置工具集，顶层导入成环。
+        from team.service import read_parent_call
+
+        if ctx.call is None:
+            return Reconciliation.unknown()
+        state = await ctx.require_read()(read_parent_call, ctx.call)
+        if state is None:
+            return Reconciliation.not_applied()
+        if state.report is not None:
+            try:
+                args = AgentToolInput.model_validate(arguments)
+            except ValidationError:
+                return Reconciliation.unknown()
+            if args.agent_id is not None:
+                result = SubAgentRunReport(agent=state.member_name, report=state.report)
+                text = json.dumps(asdict(result), ensure_ascii=False)
+            else:
+                text = self._builtin_result(self._agent_type(args), state.report)
+            return Reconciliation.applied(ToolOutput.ok(text))
+        if state.unsafe_effects:
+            return Reconciliation.unknown()
+        return Reconciliation.not_applied()
+
+    @staticmethod
+    def _agent_type(args: AgentToolInput) -> AgentType:
+        if args.agent_type is None:
+            return AgentType.GENERAL_PURPOSE
+        return args.agent_type
+
+    @staticmethod
+    def _builtin_result(agent_type: AgentType, report: str) -> str:
+        """内置子代理的结果：报告原文，verification 另带机器可读的判定（对账补结果时同样按报告重算）。"""
         verdict: str | None = None
         verdict_note: str | None = None
         if agent_type is AgentType.VERIFICATION:
@@ -248,20 +286,23 @@ class AgentTool(PydanticTool):
         *,
         scoped: ScopedGrant | None,
     ) -> str:
-        """经运行时注入的子代理启动器运行子代理；启动器负责开独立数据库会话，事件经父 bus 发出。
+        """经运行时注入的子代理启动器运行子代理；事件经父 bus 发出，子运行沿用根运行的围栏、指回这次调用（§13.1）。
 
         scoped 是按规格或绑定选好的作用域工具，None 表示父回合没有作用域工具。
         """
         launcher: SubAgentLauncher | None = ctx.subagents
+        # 启动器、事件出口、围栏与账本键都由运行时经工具网关注入，缺失属装配错误，不回落到任何默认实现。
         if launcher is None:
-            # 启动器由运行时经工具网关注入，缺失属装配错误，不回落到任何默认实现。
             raise AgentException.message("Agent 工具缺少子代理启动器，无法启动子代理")
+        if ctx.bus is None or ctx.fence is None or ctx.call is None:
+            raise AgentException.message("Agent 工具缺少根运行的事件出口、围栏或调用键，无法启动子代理")
         return await launcher.run(
             ctx.session_id,
             prompt,
             spec,
             bus=ctx.bus,
-            parent_turn_id=ctx.turn_id,
+            fence=ctx.fence,
+            parent=ctx.call,
             user_id=ctx.user_id,
             workspace_id=ctx.workspace_id,
             parent_allowed_tool_names=parent_allowed_tool_names,

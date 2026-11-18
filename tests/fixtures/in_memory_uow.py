@@ -2,11 +2,13 @@
 
 lead 执行体经工作单元执行 runtime/scripts 的事务脚本（docs/short-transaction-design.md §6.2、§7.3）。不连数据库的
 单测把这些脚本按名字解释到内存现场上：会话与消息落在 InMemorySessionStore，工具效果账本落在 records（按记录 ID），
-交互暂停点交给测试给的交互替身（人工交互的决定只解释工具审批）。没有登记的脚本（权限判定、Skill 目录、Agent 运行配置、事务型工具等）在 sync
+交互暂停点交给测试给的交互替身（人工交互的决定只解释工具审批）；Workflow 回合的计划与子代理运行记录也落在内存里。
+没有登记的脚本（权限判定、Skill 目录、Agent 运行配置、事务型工具等）在 sync
 （同步会话替身，测试按类打桩各域仓储或 Service）上原样执行，与真实网关一样提交之后才发出事件。
 """
 
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -23,8 +25,12 @@ from interaction.schemas import InteractionRequestCreate
 from runtime.scripts import interaction as interaction_scripts
 from runtime.scripts import turn as turn_scripts
 from runtime.scripts.calls import RunCall, TurnResults
+from harness.domain.tool import ToolCaller
+from runtime.scripts.subagent import SubAgentRunStart
 from runtime.scripts.turn import SuspendedInteraction, SuspendRequest
+from runtime.scripts.workflow import WorkflowTurnStart
 from session.service import (
+    AssistantReply,
     RoundInputs,
     SessionView,
     TurnContext,
@@ -32,8 +38,10 @@ from session.service import (
     TurnStart,
     TurnView,
 )
+from team.service import ParentCallState
 from tests.fixtures.in_memory_session_store import InMemorySessionStore
 from tools.service import LedgerEntry, LedgerTicket
+from workflow.service import WorkflowPlan
 
 
 class _NullSync:
@@ -61,6 +69,7 @@ class InMemoryUnitOfWork:
         sync: Any = None,
         plan: str | None = None,
         lead_mails: list[list[str]] | None = None,
+        workflows: dict[int, WorkflowPlan] | None = None,
     ) -> None:
         self.store = store
         self.records = records if records is not None else {}
@@ -72,6 +81,11 @@ class InMemoryUnitOfWork:
         self.writes: list[tuple[str, Any]] = []
         # 执行体核对路由快照之后写下的「始终允许」规则：(工具名, 范围)。
         self.granted: list[tuple[str, str]] = []
+        # Workflow 定义（按 ID，冻结计划时取它）与各回合冻结的计划。
+        self.workflows = workflows or {}
+        self.workflow_plans: dict[UUID, WorkflowPlan] = {}
+        # 子代理运行记录：ID → 记录（父调用键、状态、报告）。
+        self.subagent_runs: dict[int, SimpleNamespace] = {}
 
     # ---- 网关 ----
 
@@ -592,3 +606,114 @@ class InMemoryUnitOfWork:
             if snapshot.session_id == session_id:
                 latest = index
         return latest
+
+    # ---- 子代理运行记录（runtime/scripts/subagent.py） ----
+
+    async def _w_open_subagent_run(self, start: SubAgentRunStart) -> Outcome[int]:
+        for run in self.subagent_runs.values():
+            if run.parent == start.parent and run.status == "running":
+                run.status = "interrupted"
+        run_id = len(self.subagent_runs) + 1
+        self.subagent_runs[run_id] = SimpleNamespace(
+            id=run_id,
+            parent=start.parent,
+            member_name=start.member_name,
+            agent_id=start.agent_id,
+            status="running",
+            report=None,
+            error=None,
+            stream_offset=None,
+        )
+        return Outcome(run_id)
+
+    async def _w_finish_subagent_run(
+        self, run_id: int, report: str | None, error: str | None, stream_offset: int | None
+    ) -> Outcome[bool]:
+        run = self.subagent_runs[run_id]
+        if run.status != "running":
+            return Outcome(False)
+        run.status = "succeeded" if report is not None else "failed"
+        run.report, run.error, run.stream_offset = report, error, stream_offset
+        return Outcome(True)
+
+    def _parent_states(self, run_id: UUID, caller_key: str) -> dict[str, ParentCallState]:
+        """按父调用取最近一次运行的现状；内存现场不记子运行的账本，没有已执行的效果。"""
+        states: dict[str, ParentCallState] = {}
+        for run in self.subagent_runs.values():
+            if run.parent.run_id != run_id or run.parent.caller_key != caller_key:
+                continue
+            states[run.parent.tool_use_id] = ParentCallState(
+                status=run.status,
+                report=run.report if run.status == "succeeded" else None,
+                member_name=run.member_name,
+                unsafe_effects=False,
+                stream_offset=run.stream_offset,
+            )
+        return states
+
+    # ---- Workflow 回合（runtime/scripts/workflow.py） ----
+
+    async def _r_load_workflow_turn(self, session_id: int, turn_id: UUID) -> WorkflowTurnStart:
+        start = await self._r_load_turn_start(session_id, turn_id)
+        turn = await self.store.get_turn_required(turn_id)
+        question = next(m.content for m in self.store.messages if m.id == turn.started_message_id)
+        caller = ToolCaller.workflow(turn_id)
+        return WorkflowTurnStart(
+            session=start.session,
+            question=question,
+            plan=self.workflow_plans.get(turn_id),
+            members=self._parent_states(caller.run_id, caller.caller_key),
+            watermark=0,
+        )
+
+    async def _w_freeze_workflow_plan(
+        self, session_id: int, turn_id: UUID, workflow_id: int, workspace_id: int
+    ) -> Outcome[WorkflowPlan]:
+        plan = self.workflow_plans.get(turn_id)
+        if plan is None:
+            plan = self.workflow_plans[turn_id] = self.workflows[workflow_id]
+        return Outcome(plan)
+
+    async def _w_record_workflow_route(
+        self, turn_id: UUID, agent_id: int, stream_offset: int | None
+    ) -> Outcome[None]:
+        plan = self.workflow_plans[turn_id]
+        if plan.routed_agent_id is None:
+            self.workflow_plans[turn_id] = replace(plan, routed_agent_id=agent_id)
+        return Outcome(None)
+
+    async def _w_record_workflow_merge(
+        self, turn_id: UUID, agent_ids: tuple[int, ...], stream_offset: int | None
+    ) -> Outcome[None]:
+        plan = self.workflow_plans[turn_id]
+        if plan.merge_agent_ids is None:
+            self.workflow_plans[turn_id] = replace(plan, merge_agent_ids=tuple(agent_ids))
+        return Outcome(None)
+
+    async def _w_complete_workflow_turn(
+        self, session_id: int, turn_id: UUID, final: AssistantReply
+    ) -> Outcome[None]:
+        message = await self.store.add_message(
+            session_id,
+            "assistant",
+            final.content,
+            turn_id=turn_id,
+            provider=final.provider,
+            model=final.model,
+        )
+        turn = await self.store.get_turn_required(turn_id)
+        turn.status, turn.completed_message_id = "completed", message.id
+        (await self.store.get_required(session_id)).status = "idle"
+        return Outcome(None)
+
+    async def _w_end_workflow_turn(
+        self, session_id: int, turn_id: UUID, end_reason: str
+    ) -> Outcome[None]:
+        for run in self.subagent_runs.values():
+            if run.parent.run_id == turn_id and run.status == "running":
+                run.status = "interrupted"
+        turn = await self.store.get_turn_required(turn_id)
+        turn.status = "needs_attention" if end_reason == "needs_attention" else "failed"
+        (await self.store.get_required(session_id)).status = "failed"
+        return Outcome(None)
+

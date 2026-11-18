@@ -32,7 +32,6 @@ from model_service.service import ModelService
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.turn_config import TurnConfiguration
-from session.actions import DatabaseSessionStore
 from session.schemas import SessionRenameRequest, SessionSendMessageRequest
 from session.service import SessionService
 from runtime.scripts.turn import complete_turn
@@ -43,7 +42,7 @@ from tests.fixtures.harness_factory import (
     run_lead_loop,
 )
 from tests.fixtures.model_calls import structured, thinking_off, thinking_on
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -219,9 +218,9 @@ async def test_subagent_rejects_turbo_before_resolving_client(monkeypatch):
     monkeypatch.setattr(SessionService, "runtime_model_options", Mock(return_value=session))
     runner = SubAgentRunner.__new__(SubAgentRunner)
     runner._llm_injected = False
-    runner.db = RunSyncSession()
-    runner.sessions = DatabaseSessionStore(runner.db)
-    runner.models = DatabaseModelResolver(runner.db)
+    # 会话的模型选项经读脚本读取：替身网关在会话替身上执行脚本。
+    runner.uow = ScriptUnitOfWork(RunSyncSession())
+    runner.models = DatabaseModelResolver(RunSyncSession())
     with pytest.raises(AgentException, match="极速模式"):
         await runner._configure_model(1, SimpleNamespace(), 2, 3)
 

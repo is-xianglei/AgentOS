@@ -737,7 +737,7 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     # 权限判定经工作单元的读脚本：读脚本在同步会话替身上执行（PermissionService.evaluate 已打桩）。
     install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(object()))
     spec, profile, actor, denied_calls = _runner_identity(case.runner)
-    runner = make_subagent_runner(RunSyncSession(), bus=_FakeBus(recorder), llm=object())
+    runner = make_subagent_runner(bus=_FakeBus(recorder), llm=object())
     gateway = _FakeGateway(recorder, profile, case.allowed_skill_names)
     budget = None
     if case.budget is not None:

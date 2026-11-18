@@ -354,9 +354,8 @@ class _InjectedLauncher:
         self._llm = llm
 
     async def run(self, session_id: int, prompt: str, spec: Any, *, bus: Any, **scope: Any) -> str:
-        async with self._harness.session_factory() as sub_db:
-            runner = self._harness.subagent_runner(sub_db, bus=bus, llm=self._llm)
-            return await runner.run(session_id, prompt, spec, **scope)
+        runner = self._harness.subagent_runner(bus=bus, llm=self._llm)
+        return await runner.run(session_id, prompt, spec, **scope)
 
 
 async def test_subagent_updates_task_the_parent_just_changed_without_blocking(env) -> None:

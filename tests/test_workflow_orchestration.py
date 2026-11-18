@@ -10,7 +10,7 @@ import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Self
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -30,20 +30,31 @@ from core.events import (
 from core.wake import WakeHint
 from harness.app.ports import ModelEventKind, ModelSettings, ModelStreamEvent, ModelTurnResult
 from harness.domain.context import Context
+from runtime.scripts.subagent import SubAgentRunStart
 from runtime.workflow import (
     MEMBER_DISPLAY_NAME_MAX_LENGTH,
     LlmRoutingOrchestrator,
     ParallelOrchestrator,
     SequentialOrchestrator,
+    WorkflowNeedsAttention,
     WorkflowRuntime,
     build_member_display_name,
+    member_call,
 )
 from session import api as session_api
 from session.schemas import SessionSendMessageRequest
-from session.service import SessionService
-from tests.fixtures.harness_factory import install_runtime_classes, make_workflow_runtime
+from session.service import SessionService, TurnClaim
+from team.service import ParentCallState
+from tests.fixtures.harness_factory import (
+    install_runtime_classes,
+    make_workflow_runtime,
+    root_fence,
+)
+from tests.fixtures.in_memory_session_store import InMemorySessionStore
+from tests.fixtures.in_memory_uow import InMemoryUnitOfWork
 from tests.fixtures.run_sync_session import RunSyncSession
-from workflow.service import WorkflowRunMember
+from workflow.models import WorkflowMode
+from workflow.service import WorkflowPlan, WorkflowPlanMember
 
 pytestmark = pytest.mark.anyio
 
@@ -79,6 +90,9 @@ def _config(agent_id: int, name: str, description: str | None = None) -> AgentRu
 
 class _RecordingBus:
     """替身 StreamBus:只记录 emit 的事件对象,不入队。"""
+    # 没有事件流，落库水位为空。
+    folded_offset = None
+
 
     def __init__(self) -> None:
         self.events: list[Any] = []
@@ -100,38 +114,39 @@ def _progress_of(
     return [p.status for p in _progress(bus) if p.phase is phase and p.agent_id == agent_id]
 
 
-class _FakeSessionScope:
-    """替身 AsyncSessionLocal:进出上下文都不建立数据库连接,每次实例唯一以便断言隔离。"""
+class _Uow:
+    """工作单元网关替身:读脚本直接执行(测试按模块替换 read_runtime_config),写脚本只记下脚本名、围栏与实参。"""
 
-    async def __aenter__(self) -> Self:
-        return self
+    def __init__(self) -> None:
+        self.writes: list[tuple[str, Any, tuple[Any, ...]]] = []
 
-    async def __aexit__(self, *exc_info: object) -> bool:
-        return False
+    async def read(self, script: Any, /, *args: Any) -> Any:
+        return script(None, *args)
+
+    async def write(self, fence: Any, script: Any, /, *args: Any) -> None:
+        self.writes.append((script.__name__, fence, args))
 
 
 @dataclass
 class _MemberCall:
     display_name: str
     prompt: str
-    db: Any
+    runner: Any
     # 执行器被调用时 bus 上已有的事件数与 spec 携带的 agent_id,供进度事件顺序 / 透传断言。
     bus_len_at_call: int = 0
     agent_id: int | None = None
+    # 子运行沿用的根运行围栏与指回的父调用。
+    fence: Any = None
+    parent: Any = None
 
 
-# 编排器的成员运行器工厂与独立会话工厂由组装根注入;当前用例的替身由 _Harness 登记在这里,
+# 编排器的成员运行器工厂由组装根注入;当前用例的替身由 _Harness 登记在这里,
 # _deps 传给编排器的工厂按登记值构造,未建 _Harness 的用例不会触达成员执行。
 _member_runner_cls: Any = None
-_member_session_cls: Any = None
 
 
-def _member_runners(db: object, *, bus: object | None) -> Any:
-    return _member_runner_cls(db, bus=bus)
-
-
-def _member_sessions() -> Any:
-    return _member_session_cls()
+def _member_runners(*, bus: Any) -> Any:
+    return _member_runner_cls(bus=bus)
 
 
 class _Harness:
@@ -160,21 +175,16 @@ class _Harness:
         arrived = 0
         all_arrived = asyncio.Event()
 
-        class _FakeAgentDefinitionService:
-            def __init__(self, db: object) -> None:
-                pass
-
-            def get_runtime_config(
-                self, workspace_id: int, agent_id: int
-            ) -> AgentRuntimeConfig:
-                harness.config_requests.append(agent_id)
-                if agent_id in disabled_ids:
-                    raise AgentException.message("Agent已停用", status_code=409)
-                return configs[agent_id]
+        def _read_runtime_config(
+            db: object, workspace_id: int, agent_id: int
+        ) -> AgentRuntimeConfig:
+            harness.config_requests.append(agent_id)
+            if agent_id in disabled_ids:
+                raise AgentException.message("Agent已停用", status_code=409)
+            return configs[agent_id]
 
         class _FakeSubAgentRunner:
-            def __init__(self, db: object, bus: object | None = None) -> None:
-                self.db = db
+            def __init__(self, *, bus: Any) -> None:
                 self.bus = bus
 
             async def run(self, session_id: int, prompt: str, spec: Any, **kwargs: Any) -> str:
@@ -183,9 +193,11 @@ class _Harness:
                     _MemberCall(
                         spec.display_name,
                         prompt,
-                        self.db,
+                        self,
                         bus_len_at_call=len(getattr(self.bus, "events", ())),
                         agent_id=spec.agent_id,
+                        fence=kwargs["fence"],
+                        parent=kwargs["parent"],
                     )
                 )
                 if rendezvous is not None:
@@ -204,9 +216,8 @@ class _Harness:
                     raise asyncio.CancelledError()
                 return outputs.get(spec.display_name, f"{spec.display_name}的结论")
 
-        monkeypatch.setattr("runtime.workflow.AgentDefinitionService", _FakeAgentDefinitionService)
+        monkeypatch.setattr("runtime.workflow.read_runtime_config", _read_runtime_config)
         monkeypatch.setattr(f"{__name__}._member_runner_cls", _FakeSubAgentRunner)
-        monkeypatch.setattr(f"{__name__}._member_session_cls", _FakeSessionScope)
 
     def names(self) -> list[str]:
         return [call.display_name for call in self.calls]
@@ -264,33 +275,43 @@ class _FakeLLM:
         return output_format(agent_id=self.choice)
 
 
-def _members(*agent_ids: int) -> tuple[WorkflowRunMember, ...]:
-    return tuple(
-        WorkflowRunMember(agent_id=agent_id, sort_order=index)
-        for index, agent_id in enumerate(agent_ids)
-    )
-
-
-def _deps(members: tuple[WorkflowRunMember, ...], bus: _RecordingBus | None = None) -> dict:
-    return {
-        "db": RunSyncSession(),
-        "bus": bus or _RecordingBus(),
-        "user_id": _USER_ID,
-        "workspace_id": _WORKSPACE_ID,
-        "session_id": _SESSION_ID,
-        "turn_id": uuid4(),
-        "workflow_id": _WORKFLOW_ID,
-        "members": members,
-        "runners": _member_runners,
-        "session_factory": _member_sessions,
-    }
-
-
 _CONFIGS = {
     1: _config(1, "分析师", "擅长拆解问题与列出风险"),
     2: _config(2, "审稿人", "擅长审阅方案并给出修改意见"),
     3: _config(3, "总结者", "擅长归纳结论"),
 }
+
+
+def _members(*agent_ids: int) -> tuple[WorkflowPlanMember, ...]:
+    """冻结计划里的成员:名称取冻结时的 Agent 名(与运行配置的 name 相同)。"""
+    return tuple(
+        WorkflowPlanMember(agent_id=agent_id, name=_CONFIGS[agent_id].name)
+        for agent_id in agent_ids
+    )
+
+
+def _deps(
+    members: tuple[WorkflowPlanMember, ...],
+    bus: _RecordingBus | None = None,
+    *,
+    plan: WorkflowPlan | None = None,
+    progress: dict[str, ParentCallState] | None = None,
+    uow: _Uow | None = None,
+) -> dict:
+    turn_id = uuid4()
+    return {
+        "uow": uow or _Uow(),
+        "fence": root_fence(turn_id),
+        "bus": bus or _RecordingBus(),
+        "user_id": _USER_ID,
+        "workspace_id": _WORKSPACE_ID,
+        "session_id": _SESSION_ID,
+        "turn_id": turn_id,
+        "workflow_id": _WORKFLOW_ID,
+        "plan": plan or WorkflowPlan(mode=WorkflowMode.SEQUENTIAL, members=members),
+        "progress": progress,
+        "runners": _member_runners,
+    }
 
 
 # ---------- Sequential(AC3 / AC7 / AC10) ----------
@@ -361,22 +382,31 @@ async def test_sequential_aborts_when_member_agent_disabled(
 # ---------- Parallel(AC4 / AC6 / AC10) ----------
 
 
-async def test_parallel_runs_all_members_in_isolated_sessions_and_merges(
+async def test_parallel_runs_all_members_as_own_subruns_and_merges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC4:全部成员执行,每个成员持独立 Session,汇总 LLM 被调用且入参含全部成员输出。"""
+    """AC4:全部成员执行,每个成员是自己的子运行(各自的运行器、沿用回合围栏、指回各自的成员步骤),
+    汇总输入先落库,汇总 LLM 被调用且入参含全部成员输出。"""
     harness = _Harness(monkeypatch, _CONFIGS)
     llm = _FakeLLM(merged_text="综合三位成员的结论")
-    orchestrator = ParallelOrchestrator(llm=llm, **_deps(_members(1, 2, 3)))
+    deps = _deps(_members(1, 2, 3))
+    orchestrator = ParallelOrchestrator(llm=llm, **deps)
 
     result = await orchestrator.run(_QUESTION)
 
     assert sorted(harness.names()) == ["wf-分析师", "wf-审稿人", "wf-总结者"]
     assert all(call.prompt == _QUESTION for call in harness.calls)
-    # 并发成员不得共用运行时的 db:每个都拿到独立的 AsyncSessionLocal 实例。
-    sessions = [call.db for call in harness.calls]
-    assert all(isinstance(db, _FakeSessionScope) for db in sessions)
-    assert len({id(db) for db in sessions}) == 3
+    # 成员不共用运行器,不持有数据库会话;写都带回合的检查点围栏。
+    assert len({id(call.runner) for call in harness.calls}) == 3
+    assert all(call.fence == deps["fence"] for call in harness.calls)
+    assert sorted(call.parent.tool_use_id for call in harness.calls) == [
+        "member:1",
+        "member:2",
+        "member:3",
+    ]
+    assert deps["uow"].writes == [
+        ("record_workflow_merge", deps["fence"], (deps["turn_id"], (1, 2, 3), None))
+    ]
     assert len(llm.stream_prompts) == 1
     merge_prompt = llm.stream_prompts[0]
     assert _QUESTION in merge_prompt
@@ -1260,17 +1290,13 @@ class _FakeTurn:
     status: str = "running"
 
 
-class _FakeRuntimeSessionService:
-    """替身 SessionService:记录准入与 _produce 的持久化调用序列。"""
+class _FakeAdmissionStore:
+    """替身会话存储:只实现请求路径的准入,记下入参与发言。"""
 
     def __init__(self) -> None:
-        self.session = _FakeSession(status="running", workflow_id=_WORKFLOW_ID)
         self.turn = _FakeTurn()
         self.messages: list[tuple[str, Any]] = []
-        self.turn_statuses: list[str] = []
-        self.session_statuses: list[str] = []
         self.admit_kwargs: dict[str, Any] = {}
-        self.owners: list[str] = []
 
     async def admit_message(self, session_id, content, user_id, workspace_id, **kwargs):
         self.admit_kwargs = kwargs
@@ -1283,54 +1309,26 @@ class _FakeRuntimeSessionService:
             wake=(WakeHint("turn", self.turn.id),),
         )
 
-    async def get_required(self, session_id):
-        return SimpleNamespace(id=_SESSION_ID, title="标题", status="running")
-
-    async def get_turn_required(self, turn_id):
-        return self.turn
-
-    async def add_message(self, session_id, role, content, turn_id=None, provider=None, model=None):
-        self.messages.append((role, content))
-        return SimpleNamespace(id=2)
-
-    async def complete_workflow_turn(self, session_id, turn_id, owner, completed_message_id):
-        self.owners.append(owner)
-        self.turn_statuses.append("completed")
-        self.session_statuses.append("idle")
-        return ()
-
-    async def fail_workflow_turn(self, session_id, turn_id, owner):
-        self.owners.append(owner)
-        self.turn_statuses.append("failed")
-        self.session_statuses.append("failed")
-        return ()
-
 
 def _make_runtime(
     monkeypatch: pytest.MonkeyPatch,
-    orchestrator_run: Any,
-) -> tuple[WorkflowRuntime, _FakeDb, _FakeRuntimeSessionService]:
-    """构造带替身依赖的 WorkflowRuntime,并把 _build_orchestrator 替换为给定 run 协程的编排器。"""
+) -> tuple[WorkflowRuntime, _FakeDb, _FakeAdmissionStore]:
+    """构造带替身依赖的 WorkflowRuntime(请求路径用)。"""
     db = _FakeDb()
     runtime = make_workflow_runtime(db, user_id=_USER_ID, workspace_id=_WORKSPACE_ID)
-    session_service = _FakeRuntimeSessionService()
-    runtime.sessions = session_service
-    runtime.bus = _RecordingBus()
+    store = _FakeAdmissionStore()
+    runtime.sessions = store  # type: ignore[assignment]
+    runtime.bus = _RecordingBus()  # type: ignore[assignment]
     # 模型解析器由组装根注入;准入阶段只验证配置,这里换成不查库的替身。
     runtime.models = SimpleNamespace(for_session=AsyncMock(return_value=None))
-
-    async def _build(session_id: int, turn_id: Any, workflow_id: int, resolved: Any) -> Any:
-        return SimpleNamespace(run=orchestrator_run)
-
-    monkeypatch.setattr(runtime, "_build_orchestrator", _build)
-    return runtime, db, session_service
+    return runtime, db, store
 
 
 async def test_runtime_start_commits_admission_then_hints_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """准入:发言入队建 queued 回合 → 校验模型配置 → 提交 → 把唤醒提示交给调度器;不在请求里启动执行。"""
-    runtime, db, session_service = _make_runtime(monkeypatch, None)
+    runtime, db, store = _make_runtime(monkeypatch)
     launched: list[dict[str, Any]] = []
     hinted: list[WakeHint] = []
     runtime.hints = SimpleNamespace(hint=hinted.append)
@@ -1342,66 +1340,277 @@ async def test_runtime_start_commits_admission_then_hints_scheduler(
 
     handle = await runtime.start(None, _QUESTION, workflow_id=_WORKFLOW_ID)
 
-    assert session_service.admit_kwargs == {"workflow_id": _WORKFLOW_ID}
-    assert session_service.messages == [("user", _QUESTION)]
+    assert store.admit_kwargs == {"workflow_id": _WORKFLOW_ID}
+    assert store.messages == [("user", _QUESTION)]
     assert db.log == ["commit"]
-    assert hinted == [WakeHint("turn", session_service.turn.id)]
+    assert hinted == [WakeHint("turn", store.turn.id)]
     assert launched == []
-    assert (handle.turn_id, handle.input_id) == (session_service.turn.id, None)
+    assert (handle.turn_id, handle.input_id) == (store.turn.id, None)
 
 
-async def test_runtime_produce_commits_final_state_and_emits_events(
+# ---------- WorkflowRuntime 执行体(工作单元网关、逐步落库与续跑) ----------
+
+
+_PLAN = WorkflowPlan(mode=WorkflowMode.SEQUENTIAL, members=_members(1, 2))
+
+
+class _MemoryWorkflow:
+    """内存现场上的 Workflow 回合:会话、起始发言与认领;执行体经内存工作单元读写。"""
+
+    def __init__(self) -> None:
+        self.store = InMemorySessionStore()
+        self.store.create_session(_SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
+        self.store.sessions[_SESSION_ID].workflow_id = _WORKFLOW_ID
+        self.bus = _RecordingBus()
+        self.uow = InMemoryUnitOfWork(self.store, bus=self.bus, workflows={_WORKFLOW_ID: _PLAN})
+
+    async def claim(self, *, fresh: bool = True, attempt: int = 1) -> TurnClaim:
+        admission = await self.store.admit_message(
+            _SESSION_ID, _QUESTION, _USER_ID, _WORKSPACE_ID, workflow_id=_WORKFLOW_ID
+        )
+        await self.store.claim_turn_lease(admission.turn_id, "owner-w", 30)
+        return TurnClaim(
+            turn_id=admission.turn_id,
+            session_id=_SESSION_ID,
+            user_id=_USER_ID,
+            workspace_id=_WORKSPACE_ID,
+            owner="owner-w",
+            attempt=attempt,
+            start_offset=0,
+            fresh=fresh,
+            workflow_id=_WORKFLOW_ID,
+        )
+
+    def runtime(self, monkeypatch: pytest.MonkeyPatch) -> WorkflowRuntime:
+        runtime = make_workflow_runtime(
+            _FakeDb(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID, llm=_FakeLLM()
+        )
+        runtime.bus = self.bus  # type: ignore[assignment]
+        runtime.lease_owner = "owner-w"
+        runtime.uow = self.uow  # type: ignore[assignment]
+        runtime._resolve_scope = AsyncMock(  # type: ignore[method-assign]
+            return_value=SimpleNamespace(faults=(), scoped=())
+        )
+        return runtime
+
+
+async def test_runtime_produce_freezes_plan_runs_members_and_completes_in_one_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """后台执行成功路径:assistant 落中立块,turn completed、session idle,事件同形。"""
+    """后台执行成功路径:冻结计划(阶段推进到 tools)→ 成员各自是子运行 → 最终回复与完成同一个终态脚本;
+    不持有数据库会话,事件同形。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    workflow = _MemoryWorkflow()
+    claim = await workflow.claim()
+    runtime = workflow.runtime(monkeypatch)
+    runtime._runners = _member_runners  # type: ignore[assignment]
 
-    async def _run(user_content: str):
-        from runtime.workflow import OrchestrationResult
+    await runtime._produce(claim)
 
-        return OrchestrationResult(text="最终回答", provider="anthropic", model="m")
+    assert harness.names() == ["wf-分析师", "wf-审稿人"]
+    assert [name for name, _ in workflow.uow.writes] == [
+        "freeze_workflow_plan",
+        "complete_workflow_turn",
+    ]
+    _, terminal = workflow.uow.writes[-1]
+    assert (terminal.lock, terminal.run_id) == ("terminal", claim.turn_id)
+    assert workflow.store.session_messages(_SESSION_ID)[-1] == (
+        "assistant",
+        [{"kind": "text", "text": "wf-审稿人的结论"}],
+    )
+    assert workflow.store.turns[claim.turn_id].status == "completed"
+    events = [event.to_dict() for event in workflow.bus.events]
+    assert [event["type"] for event in events if event["type"] != "workflow_progress"] == [
+        "session_ready",
+        "turn_start",
+        "block_start",
+        "text_delta",
+        "block_stop",
+        "turn_end",
+    ]
 
-    runtime, db, session_service = _make_runtime(monkeypatch, _run)
-    runtime.lease_owner = "owner-w"
 
-    await runtime._produce(_SESSION_ID, session_service.turn.id, _QUESTION, _WORKFLOW_ID)
-
-    assert db.commits == 1 and db.rollbacks == 0
-    assert session_service.owners == ["owner-w"]
-    assert session_service.messages[-1] == ("assistant", [{"kind": "text", "text": "最终回答"}])
-    assert session_service.turn_statuses == ["completed"]
-    assert session_service.session_statuses == ["idle"]
-    events = [event.to_dict() for event in runtime.bus.events]
-    assert [event["type"] for event in events] == ["session_ready", "turn_start", "turn_end"]
-
-
-async def test_runtime_run_marks_failed_and_emits_error_on_orchestrator_exception(
+async def test_runtime_marks_failed_and_emits_error_on_orchestrator_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """失败路径:编排器抛 AgentException → turn 标 failed、session 标 failed、error 事件带中文消息。"""
+    """失败路径:编排器抛 AgentException → 终态脚本把回合与会话标 failed,error 事件带中文消息。"""
+    _Harness(monkeypatch, _CONFIGS, failing={"wf-分析师"})
+    workflow = _MemoryWorkflow()
+    claim = await workflow.claim()
+    runtime = workflow.runtime(monkeypatch)
+    runtime._runners = _member_runners  # type: ignore[assignment]
 
-    async def _run(user_content: str):
-        raise AgentException.message("并行编排的全部成员均执行失败", {"workflow_id": _WORKFLOW_ID})
+    await runtime._produce(claim)
 
-    runtime, db, session_service = _make_runtime(monkeypatch, _run)
-    runtime.lease_owner = "owner-w"
-    marked: list[tuple[Any, Any]] = []
-    original = runtime._mark_failed
-
-    async def _spy(session_id, turn_id):
-        marked.append((session_id, turn_id))
-        await original(session_id, turn_id)
-
-    monkeypatch.setattr(runtime, "_mark_failed", _spy)
-
-    await runtime._produce(_SESSION_ID, session_service.turn.id, _QUESTION, _WORKFLOW_ID)
-
-    assert marked == [(_SESSION_ID, session_service.turn.id)]
-    assert db.rollbacks == 1
-    assert session_service.turn_statuses == ["failed"]
-    assert session_service.session_statuses == ["failed"]
-    events = [event.to_dict() for event in runtime.bus.events]
+    assert [name for name, _ in workflow.uow.writes][-1] == "end_workflow_turn"
+    assert workflow.store.turns[claim.turn_id].status == "failed"
+    assert workflow.store.sessions[_SESSION_ID].status == "failed"
+    events = [event.to_dict() for event in workflow.bus.events]
     error_events = [event for event in events if event["type"] == "error"]
     assert len(error_events) == 1
-    assert error_events[0]["error"]["message"] == "并行编排的全部成员均执行失败"
+    assert error_events[0]["error"]["message"] == "顺序编排已中止：Workflow成员执行失败"
     assert error_events[0]["error"]["code"] == "WORKFLOW_RUN_FAILED"
     assert events[-1]["type"] == "error"
+
+
+async def test_runtime_resume_announces_and_skips_completed_members(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """续跑:先发 run_resumed;计划已冻结、第一个成员已完成时直接取回它的报告,只执行第二个成员。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    workflow = _MemoryWorkflow()
+    claim = await workflow.claim(fresh=False, attempt=2)
+    workflow.uow.workflow_plans[claim.turn_id] = _PLAN
+    first = await workflow.uow._w_open_subagent_run(
+        SubAgentRunStart(_SESSION_ID, "wf-分析师", _QUESTION, 1, member_call(claim.turn_id, 1))
+    )
+    await workflow.uow._w_finish_subagent_run(first.value, "已落库的结论", None, 7)
+    runtime = workflow.runtime(monkeypatch)
+    runtime._runners = _member_runners  # type: ignore[assignment]
+
+    await runtime._produce(claim)
+
+    assert harness.names() == ["wf-审稿人"]
+    assert "已落库的结论" in harness.calls[0].prompt
+    events = [event.to_dict() for event in workflow.bus.events]
+    assert events[1]["type"] == "run_resumed" and events[1]["attempt"] == 2
+    assert "freeze_workflow_plan" not in [name for name, _ in workflow.uow.writes]
+    assert workflow.store.turns[claim.turn_id].status == "completed"
+
+
+async def test_runtime_rejects_interaction_claim() -> None:
+    """Workflow 不挂起:认领到人工交互已决定的回合属数据错误,不启动执行。"""
+    runtime = make_workflow_runtime(object(), user_id=_USER_ID, workspace_id=_WORKSPACE_ID)
+    claim = TurnClaim(
+        turn_id=uuid4(),
+        session_id=_SESSION_ID,
+        user_id=_USER_ID,
+        workspace_id=_WORKSPACE_ID,
+        owner="owner-w",
+        attempt=1,
+        start_offset=0,
+        interaction=True,
+        workflow_id=_WORKFLOW_ID,
+    )
+
+    with pytest.raises(AgentException, match="不会挂起"):
+        await runtime.launch_turn(claim)
+
+
+# ---------- 编排逐步落库与续跑(§13.1) ----------
+
+
+def _state(status: str, report: str | None = None, *, unsafe: bool = False) -> ParentCallState:
+    return ParentCallState(
+        status=status, report=report, member_name="wf-成员", unsafe_effects=unsafe
+    )
+
+
+async def test_routing_records_decision_before_running_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """路由的模型调用在脚本之外,决策随后一次写落库(带回合围栏),之后才发 routing/done、执行选中的成员。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    llm = _FakeLLM(choice=2)
+    bus = _RecordingBus()
+    deps = _deps(_members(1, 2), bus)
+
+    await LlmRoutingOrchestrator(llm=llm, **deps).run(_QUESTION)
+
+    assert deps["uow"].writes == [
+        ("record_workflow_route", deps["fence"], (deps["turn_id"], 2, None))
+    ]
+    assert harness.names() == ["wf-审稿人"]
+
+
+async def test_routing_resumes_with_recorded_decision_without_rerouting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """续跑时路由决策已落库:不再调路由模型、不重写决策,直接执行选中的成员;成员已完成则取回报告。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    llm = _FakeLLM(choice=1)
+    plan = WorkflowPlan(mode=WorkflowMode.LLM_ROUTING, members=_members(1, 2), routed_agent_id=2)
+    deps = _deps(_members(1, 2), plan=plan)
+
+    result = await LlmRoutingOrchestrator(llm=llm, **deps).run(_QUESTION)
+
+    assert llm.structured_prompts == [] and deps["uow"].writes == []
+    assert harness.names() == ["wf-审稿人"] and result.text == "wf-审稿人的结论"
+
+    done = _deps(
+        _members(1, 2),
+        plan=plan,
+        progress={member_call(uuid4(), 2).tool_use_id: _state("succeeded", "已落库的报告")},
+    )
+    resumed = await LlmRoutingOrchestrator(llm=llm, **done).run(_QUESTION)
+
+    assert harness.names() == ["wf-审稿人"] and resumed.text == "已落库的报告"
+
+
+async def test_parallel_resumes_only_unfinished_members_and_keeps_failed_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """续跑并行编排:已成功的成员取回报告、不重跑;已失败的照旧不参与汇总;只派发没跑完的成员,
+    汇总输入按计划顺序落库。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    llm = _FakeLLM()
+    progress = {
+        "member:1": _state("succeeded", "分析师已落库"),
+        "member:2": _state("failed"),
+        "member:3": _state("running"),
+    }
+    deps = _deps(_members(1, 2, 3), progress=progress)
+
+    await ParallelOrchestrator(llm=llm, **deps).run(_QUESTION)
+
+    assert harness.names() == ["wf-总结者"]
+    assert deps["uow"].writes == [
+        ("record_workflow_merge", deps["fence"], (deps["turn_id"], (1, 3), None))
+    ]
+    assert "分析师已落库" in llm.stream_prompts[0] and "wf-总结者的结论" in llm.stream_prompts[0]
+
+
+async def test_parallel_resumes_from_recorded_merge_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """汇总输入已落库:不再派发任何成员,用已落库的报告直接汇总。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    llm = _FakeLLM()
+    plan = WorkflowPlan(
+        mode=WorkflowMode.PARALLEL, members=_members(1, 2), merge_agent_ids=(2,)
+    )
+    progress = {"member:1": _state("failed"), "member:2": _state("succeeded", "审稿已落库")}
+    deps = _deps(_members(1, 2), plan=plan, progress=progress)
+
+    await ParallelOrchestrator(llm=llm, **deps).run(_QUESTION)
+
+    assert harness.calls == [] and deps["uow"].writes == []
+    assert "审稿已落库" in llm.stream_prompts[0] and "分析师" not in llm.stream_prompts[0]
+
+
+async def test_in_progress_member_with_unsafe_effects_needs_attention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """进行中的成员按 Agent 工具的对账规则:账本里有 safe 以外的已执行效果时不重跑,抛 WorkflowNeedsAttention。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    progress = {
+        "member:1": _state("succeeded", "第一步"),
+        "member:2": _state("running", unsafe=True),
+    }
+
+    with pytest.raises(WorkflowNeedsAttention) as exc_info:
+        await SequentialOrchestrator(**_deps(_members(1, 2, 3), progress=progress)).run(_QUESTION)
+
+    assert exc_info.value.member.agent_id == 2
+    assert harness.calls == []
+
+
+async def test_sequential_resume_aborts_on_member_that_already_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """顺序编排续跑时某成员已失败(上次执行在写终态之前中断):照旧中止,不重跑它,后续成员不执行。"""
+    harness = _Harness(monkeypatch, _CONFIGS)
+    progress = {"member:1": _state("succeeded", "第一步"), "member:2": _state("failed")}
+
+    with pytest.raises(AgentException, match="顺序编排已中止"):
+        await SequentialOrchestrator(**_deps(_members(1, 2, 3), progress=progress)).run(_QUESTION)
+
+    assert harness.calls == []

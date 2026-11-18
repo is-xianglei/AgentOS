@@ -301,7 +301,7 @@ async def test_injected_provider_survives_background_rebuild(
 
 async def test_subagent_inherits_through_injected_provider() -> None:
     fake = _FakeMemory(MemoryRecall(instruction="目录", message_prefix="父回合正文"))
-    runner = make_subagent_runner(object(), llm=object(), memory=fake)
+    runner = make_subagent_runner(llm=object(), memory=fake)
 
     inherited = await runner._load_frozen_memories(1, _TURN_ID, 3, 2)
     skipped = await runner._load_frozen_memories(1, None, 3, 2)
@@ -312,7 +312,7 @@ async def test_subagent_inherits_through_injected_provider() -> None:
 
 
 def test_subagent_runner_defaults_to_builtin_provider() -> None:
-    runner = make_subagent_runner(object(), llm=object())
+    runner = make_subagent_runner(llm=object())
 
     assert isinstance(runner.memory, BuiltinMemoryProvider)
 

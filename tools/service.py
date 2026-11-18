@@ -435,6 +435,16 @@ class ToolService:
             run_id, from_status="awaiting_interaction", status="rejected", message=message
         )
 
+    def close_caller(self, run_id: UUID, caller_key: str, message: str) -> None:
+        """一个发起方被打断（子运行被重新执行取代）：它在本运行里仍在执行中的记录改 unknown。"""
+        self.tool_repo.close_ledger(
+            run_id, from_status="running", status="unknown", message=message, caller_key=caller_key
+        )
+
+    def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
+        """这些发起方里，账本有 safe 以外、已开始执行的调用的那些（子运行对账，§7.2 Agent 行）。"""
+        return self.tool_repo.callers_with_unsafe_effects(run_id, caller_keys)
+
     # ---- 人工交互的决定与取消（docs/short-transaction-design.md §11.2、§11.3） ----
 
     def get_call(self, tool_call_id: int) -> ToolCallRecord | None:

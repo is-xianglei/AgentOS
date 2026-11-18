@@ -12,8 +12,11 @@ from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
+from core.event_bus import NullStreamBus
 from core.wake import WakeHint
+from harness.app.uow_port import RunFence
 from harness.bootstrap import Harness, default_harness
+from harness.domain.tool import ToolCaller, ToolCallKey
 from runtime.agent import AgentRuntime
 from runtime.lead import LeadExecution, LeadRun, TurnFences
 from runtime.subagent import SubAgentRunner
@@ -71,14 +74,28 @@ def make_agent_runtime(
 
 
 def make_subagent_runner(
-    db: Any,
     *,
     bus: Any = None,
     harness: Harness | None = None,
     **overrides: Any,
 ) -> SubAgentRunner:
-    """经组装根装配子代理运行器；overrides 可含 llm、reviewer、memory、sessions。"""
-    return (harness or harness_for_tests()).subagent_runner(db, bus=bus, **overrides)
+    """经组装根装配子代理运行器（不开数据库会话）；overrides 可含 llm、reviewer、memory。
+
+    bus 是父执行的事件出口，不给时用丢弃全部事件的空总线。
+    """
+    if bus is None:
+        bus = NullStreamBus()
+    return (harness or harness_for_tests()).subagent_runner(bus=bus, **overrides)
+
+
+def root_fence(turn_id: UUID, owner: str = "owner-test") -> RunFence:
+    """子运行沿用的根运行检查点围栏（lead / Workflow 回合）。"""
+    return RunFence("turn", turn_id, owner, allow=frozenset({"running"}))
+
+
+def agent_call(turn_id: UUID, tool_use_id: str = "agent-call") -> ToolCallKey:
+    """lead 回合里一次 Agent 工具调用的账本键：子运行指回它。"""
+    return ToolCaller.lead(turn_id).key(tool_use_id)
 
 
 def make_teammate_runner(

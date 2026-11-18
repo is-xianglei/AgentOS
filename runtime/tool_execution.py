@@ -14,7 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from core.config import settings
-from core.event_bus import StreamBus
+from core.event_bus import RunBus
 from core.events import Actor, StreamEvent, ToolInfo
 from harness.app.ports import ToolCallReviewer
 from harness.app.uow_port import UnitOfWork
@@ -70,7 +70,7 @@ class LeadToolExecutor:
         reviewer: ToolCallReviewer,
         calls: RunCalls,
         uow: UnitOfWork,
-        bus: StreamBus,
+        bus: RunBus,
         session_id: int,
         turn_id: UUID,
         user_id: int | None,

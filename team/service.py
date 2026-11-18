@@ -26,7 +26,7 @@ from harness.app.uow_port import RunFence
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT
 from harness.domain.prompts.team import render_mail
-from harness.domain.tool import ToolCaller
+from harness.domain.tool import ToolCaller, ToolCallKey
 from session.service import SessionService
 from task.service import TaskService
 from team.models import (
@@ -77,6 +77,29 @@ def fence_activation(db: Session, fence: RunFence) -> None:
 def successor_activation_id(activation_id: UUID) -> UUID:
     """激活交接的后继激活 ID：由当前激活确定性派生。"""
     return uuid5(ACTIVATION_SUCCESSOR_NAMESPACE, f"{activation_id}:next")
+
+
+@dataclass(frozen=True)
+class ParentCallState:
+    """一次父调用（Agent 工具调用或 Workflow 成员步骤）的子运行现状（§7.2 Agent 行的对账依据）。
+
+    status 是最近一次运行的状态（running / succeeded / failed / interrupted）；report 只在 succeeded 时有值；
+    unsafe_effects 表示历次子运行的账本里有 safe 以外、已开始执行的调用（重新执行可能重复副作用）；
+    stream_offset 是最近一次运行结束时的落库水位。
+    """
+
+    status: str
+    report: str | None
+    member_name: str
+    unsafe_effects: bool
+    stream_offset: int | None = None
+
+
+def read_parent_call(db: Session, key: ToolCallKey) -> ParentCallState | None:
+    """读脚本：一次父调用的子运行现状，还没有子运行时为 None（Agent 工具续跑时对账用）。"""
+    return TeamService(db).parent_call_states(key.run_id, key.caller_key, (key.tool_use_id,)).get(
+        key.tool_use_id
+    )
 
 
 class CycleOutcome(StrEnum):
@@ -1052,7 +1075,7 @@ class TeamService:
     def release_activation_lease(self, activation_id: UUID, owner: str) -> None:
         self.repo.clear_activation_lease(activation_id, owner=owner)
 
-    # ----- 子代理运行记录：只 flush 不提交，提交由子代理运行器在收尾时负责 -----
+    # ----- 子代理运行记录（§13.1）：建记录与结束各是一次带根围栏的写，由子代理运行器经工作单元网关提交 -----
 
     def list_subagent_runs_for_user(
         self,
@@ -1067,23 +1090,91 @@ class TeamService:
         )
         return self.run_repo.list_by_session(session_id)
 
-    def create_subagent_run(
+    def open_subagent_run(
         self,
         session_id: int,
         member_name: str,
         prompt: str,
         *,
-        agent_id: int | None = None,
-    ) -> SubAgentRunRecord:
-        """建一条 running 的子代理运行记录；agent_id 只有数据库 Agent 构造的规格才传入。"""
-        return self.run_repo.create(session_id, member_name, prompt, agent_id=agent_id)
+        agent_id: int | None,
+        parent: ToolCallKey,
+    ) -> int:
+        """建一条 running 的子代理运行记录（指回父调用）并返回 ID；agent_id 只有数据库 Agent 构造的规格才传入。
 
-    def succeed_subagent_run(self, run: SubAgentRunRecord, report: str) -> SubAgentRunRecord:
-        return self.run_repo.succeed(run, report)
+        同一父调用上一次尝试还在 running（根运行续跑时对账确认可以重新执行）：先把它改 interrupted、它账本里仍在
+        执行中的意图改 unknown，再建新记录；同一父调用至多一条 running 由部分唯一索引保证。
+        """
+        for stale in self.run_repo.interrupt_running(
+            parent.run_id, caller_key=parent.caller_key, tool_use_id=parent.tool_use_id
+        ):
+            caller_key = ToolCaller.subagent(parent.run_id, stale).caller_key
+            ToolService(self.db).close_caller(parent.run_id, caller_key, INTERRUPTED_TOOL_RESULT)
+        return self.run_repo.create(
+            session_id,
+            member_name,
+            prompt,
+            agent_id=agent_id,
+            run_id=parent.run_id,
+            caller_key=parent.caller_key,
+            tool_use_id=parent.tool_use_id,
+        )
 
-    def fail_subagent_run(
+    def finish_subagent_run(
         self,
-        run: SubAgentRunRecord,
-        error_message: str,
-    ) -> SubAgentRunRecord:
-        return self.run_repo.fail(run, error_message)
+        run_id: int,
+        *,
+        report: str | None = None,
+        error: str | None = None,
+        stream_offset: int | None = None,
+    ) -> bool:
+        """子代理结束：有报告记 succeeded，否则 failed（error 写错误信息）；只在仍是 running 时写，返回是否命中。"""
+        if report is not None:
+            return self.run_repo.finish(
+                run_id,
+                status="succeeded",
+                report=report,
+                error_message=None,
+                stream_offset=stream_offset,
+            )
+        return self.run_repo.finish(
+            run_id,
+            status="failed",
+            report=None,
+            error_message=error,
+            stream_offset=stream_offset,
+        )
+
+    def interrupt_subagent_runs(self, root_run_id: UUID) -> None:
+        """根运行走到终态：其下仍在 running 的子运行改 interrupted（§13.1）；它们的悬空意图由终态脚本按 §6.3 收尾。"""
+        self.run_repo.interrupt_running(root_run_id)
+
+    def parent_call_states(
+        self,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_ids: Sequence[str] | None = None,
+    ) -> dict[str, ParentCallState]:
+        """父调用的子运行现状，按 tool_use_id：最近一次运行的状态与报告，以及历次子运行的账本里是否有 safe 以外的
+        已执行效果（续跑对账用，§7.2）。tool_use_ids 为 None 表示这个发起方的全部父调用。"""
+        runs = self.run_repo.list_by_parent(run_id, caller_key, tool_use_ids)
+        callers: dict[str, list[str]] = {}
+        latest: dict[str, SubAgentRunRecord] = {}
+        for run in runs:
+            assert run.tool_use_id is not None
+            callers.setdefault(run.tool_use_id, []).append(
+                ToolCaller.subagent(run_id, run.id).caller_key
+            )
+            latest[run.tool_use_id] = run
+        unsafe = ToolService(self.db).callers_with_unsafe_effects(
+            run_id, [key for keys in callers.values() for key in keys]
+        )
+        states: dict[str, ParentCallState] = {}
+        for tool_use_id, run in latest.items():
+            states[tool_use_id] = ParentCallState(
+                status=run.status,
+                report=run.report if run.status == "succeeded" else None,
+                member_name=run.member_name,
+                unsafe_effects=any(key in unsafe for key in callers[tool_use_id]),
+                stream_offset=run.stream_offset,
+            )
+        return states

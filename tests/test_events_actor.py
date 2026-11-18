@@ -5,8 +5,8 @@ workflow 成员 actor 在 full 与 compact 两种形态都要带 agent_id,前端
 末段跑真实 SubAgentRunner.run(ReAct 循环打桩),验证 spec.agent_id 透传到运行记录与 actor。
 """
 
-from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -23,10 +23,18 @@ from core.events import (
 from harness.app.ports import ModelTurnResult
 from harness.app.subagent_catalog import get_subagent_spec
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
-from tests.fixtures.harness_factory import make_subagent_runner
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.harness_factory import (
+    agent_call,
+    install_unit_of_work,
+    make_subagent_runner,
+    root_fence,
+)
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
+from tests.fixtures.subagent_runs import RecordingRunRepo
 
 _SID = 42
+_TURN = uuid4()
+_ROOT: dict[str, Any] = {"fence": root_fence(_TURN), "parent": agent_call(_TURN)}
 
 
 def test_builtin_subagent_actor_has_no_agent_id_key() -> None:
@@ -148,42 +156,16 @@ def test_non_member_progress_rejects_ordinal_and_total() -> None:
 # ---------- SubAgentRunner.run 的 agent_id 透传(AC5) ----------
 
 
-@dataclass
-class _FakeRun:
-    id: int = 11
-
-
-@dataclass
-class _RecordingRunRepo:
-    """记录 create 收到的关键字参数;succeed / fail 为空操作。"""
-
-    create_kwargs: list[dict[str, Any]] = field(default_factory=list)
-
-    def create(
-        self, session_id: int, member_name: str, prompt: str, **kwargs: Any
-    ) -> _FakeRun:
-        self.create_kwargs.append({"member_name": member_name, **kwargs})
-        return _FakeRun()
-
-    def succeed(self, run: _FakeRun, report: str) -> _FakeRun:
-        return run
-
-    def fail(self, run: _FakeRun, error_message: str) -> _FakeRun:
-        return run
-
-
 class _RecordingBus:
+    # 没有事件流，落库水位为空。
+    folded_offset = None
+
     def __init__(self) -> None:
         self.events: list[StreamEvent] = []
 
     async def emit(self, event: StreamEvent) -> dict[str, Any]:
         self.events.append(event)
         return {}
-
-
-class _FakeDb(RunSyncSession):
-    async def commit(self) -> None:
-        return None
 
 
 class _FakeAssembler:
@@ -195,10 +177,12 @@ class _FakeAssembler:
 
 def _stub_runner(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Any, _RecordingRunRepo, _RecordingBus]:
+) -> tuple[Any, RecordingRunRepo, _RecordingBus]:
     """构造跳过 LLM / 工具 / 记忆 / 权限依赖的运行器,只保留建记录与发事件两步。"""
-    runner = make_subagent_runner(_FakeDb(), bus=_RecordingBus(), llm=object())
-    repo = _RecordingRunRepo()
+    # 运行记录经工作单元网关的写脚本：替身在会话替身上执行脚本，仓储按类替换成记录替身。
+    install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(RunSyncSession(), bus))
+    runner = make_subagent_runner(bus=_RecordingBus(), llm=object())
+    repo = RecordingRunRepo()
     monkeypatch.setattr("team.service.SubAgentRunRepository", lambda _db: repo)
 
     async def _fake_loop(*args: Any, **kwargs: Any) -> tuple[str, int]:
@@ -223,10 +207,12 @@ async def test_runner_passes_spec_agent_id_to_run_record_and_actor(
         omit_inherited_memory=True,
     )
 
-    report = await runner.run(_SID, "任务", spec)
+    report = await runner.run(_SID, "任务", spec, **_ROOT)
 
     assert report == "报告"
-    assert repo.create_kwargs == [{"member_name": "wf-审稿人", "agent_id": 2}]
+    assert [(item["member_name"], item["agent_id"]) for item in repo.create_kwargs] == [
+        ("wf-审稿人", 2)
+    ]
     turn_start = bus.events[0].to_dict()
     assert turn_start["type"] == "turn_start"
     assert turn_start["actor"] == {
@@ -247,9 +233,11 @@ async def test_runner_keeps_builtin_spec_record_and_actor_unchanged(
     """内置 spec 走同一条路径:运行记录 agent_id 为 None,actor 序列化无 agent_id 键。"""
     runner, repo, bus = _stub_runner(monkeypatch)
 
-    await runner.run(_SID, "找代码", get_subagent_spec(AgentType.EXPLORE))
+    await runner.run(_SID, "找代码", get_subagent_spec(AgentType.EXPLORE), **_ROOT)
 
-    assert repo.create_kwargs == [{"member_name": "Explore", "agent_id": None}]
+    assert [(item["member_name"], item["agent_id"]) for item in repo.create_kwargs] == [
+        ("Explore", None)
+    ]
     assert bus.events[0].to_dict()["actor"] == {
         "role": "subagent",
         "name": "Explore",

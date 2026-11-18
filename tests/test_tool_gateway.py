@@ -20,6 +20,12 @@ class _RecordingBinding:
     def __init__(self) -> None:
         self.sites: list[CallSite] = []
 
+    def fence(self) -> None:
+        return None
+
+    def key_of(self, tool_use_id: str) -> None:
+        return None
+
     def ledger(self, site: CallSite) -> object:
         self.sites.append(site)
         return object()

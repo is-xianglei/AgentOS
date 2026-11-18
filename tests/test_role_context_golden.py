@@ -16,6 +16,8 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 §18 第 7 步按 CLAUDE.md 第 12 条重新生成：轮次边界改为合并认领用户发言与 lead 收件（会话域的输入队列），
 主 Agent 情况的事务记录随之变化；队友转空闲时给 lead 的提示从 LeadWake 换成入队握手建出的 lead 回合的 WakeHint。
 系统指令、消息与工具不变。
+§18 第 9 步按同一条重新生成子代理情况：运行记录先排闸门再一次写建出、带根运行的围栏，指回父调用，结束一次写，
+不再有 db.commit；系统指令、消息与工具不变。
 """
 
 import hashlib
@@ -79,9 +81,12 @@ from team.service import (
 )
 from team.subagent_run_repository import SubAgentRunRepository
 from tests.fixtures.harness_factory import (
+    agent_call,
+    install_unit_of_work,
     make_agent_runtime,
     make_subagent_runner,
     make_teammate_runner,
+    root_fence,
     run_lead_loop,
 )
 from tests.fixtures.recording_uow import RecordingUnitOfWork
@@ -894,18 +899,44 @@ class _Fakes:
         return (WakeHint("turn", _NEXT_LEAD_TURN_ID),)
 
     def run_create(
-        self, session_id: int, member_name: str, prompt: str, *, agent_id: int | None = None
-    ) -> SimpleNamespace:
-        self.world.record("run.create", member_name=member_name, prompt=prompt, agent_id=agent_id)
-        return SimpleNamespace(id=11)
+        self,
+        session_id: int,
+        member_name: str,
+        prompt: str,
+        *,
+        agent_id: int | None,
+        run_id: UUID,
+        caller_key: str,
+        tool_use_id: str,
+    ) -> int:
+        self.world.record(
+            "run.create", member_name=member_name, prompt=prompt, agent_id=agent_id,
+            run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
+        )
+        return 11
 
-    def run_succeed(self, run: Any, report: str) -> Any:
-        self.world.record("run.succeed", report=report)
-        return run
+    def run_finish(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        report: str | None,
+        error_message: str | None,
+        stream_offset: int | None,
+    ) -> bool:
+        self.world.record(
+            "run.finish", status=status, report=report, error_message=error_message
+        )
+        return True
 
-    def run_fail(self, run: Any, error_message: str) -> Any:
-        self.world.record("run.fail", error_message=error_message)
-        return run
+    def run_interrupt_running(
+        self, run_id: UUID, *, caller_key: str | None = None, tool_use_id: str | None = None
+    ) -> list[int]:
+        """终态打断根运行下还在跑的子运行、同一父调用重新执行前打断上一次：本组情况都没有。"""
+        self.world.record(
+            "run.interrupt_running", run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id
+        )
+        return []
 
     # ---- Stop hook、Plan Mode 与工具结果 ----
 
@@ -1002,8 +1033,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
     monkeypatch.setattr(SubAgentRunRepository, "create", fakes.run_create)
-    monkeypatch.setattr(SubAgentRunRepository, "succeed", fakes.run_succeed)
-    monkeypatch.setattr(SubAgentRunRepository, "fail", fakes.run_fail)
+    monkeypatch.setattr(SubAgentRunRepository, "finish", fakes.run_finish)
+    monkeypatch.setattr(SubAgentRunRepository, "interrupt_running", fakes.run_interrupt_running)
 
 
 def _compact_llm(world: _World, summary: str | None) -> _FakeLLM:
@@ -1083,8 +1114,11 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     if case.memory is not None:
         # 父回合的目录不进子代理，这里故意带上，确认只继承正文。
         recall = MemoryRecall(instruction="- [tone](memory:13@1) - 父目录", message_prefix=case.memory)
+    # 子运行的运行记录经属于父执行的工作单元：同样用记账网关执行真实脚本。
+    install_unit_of_work(
+        monkeypatch, lambda bus: RecordingUnitOfWork(world.record, SimpleNamespace(), bus)
+    )
     runner = make_subagent_runner(
-        _FakeDb(world),
         bus=_NullBus(),
         llm=_FakeLLM(world, "subagent", "claude-sub", "子代理报告。"),
         memory=_FakeMemory(world, recall),
@@ -1093,11 +1127,13 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     parent_allowed_tool_names = frozenset({"Read", "Grep", "Bash", "Write", "TeamList"})
     with _capture_logs() as logs:
         if case.kind == "run":
+            # 子运行沿用根运行（父回合）的围栏，指回父回合里的那次 Agent 调用。
             report = await runner.run(
                 _SESSION_ID,
                 _SUB_PROMPT,
                 spec,
-                parent_turn_id=_PARENT_TURN_ID,
+                fence=root_fence(_PARENT_TURN_ID),
+                parent=agent_call(_PARENT_TURN_ID),
                 user_id=_USER_ID,
                 workspace_id=_WORKSPACE_ID,
                 parent_allowed_tool_names=parent_allowed_tool_names,

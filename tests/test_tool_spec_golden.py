@@ -2,6 +2,7 @@
 
 字面量在 tests/fixtures/tool_spec_golden.py，由阶段 3a 重构前的代码实际产出生成；
 docs/short-transaction-design.md §18 第 3 步 ToolPolicy 新增 replay，观测补该字段，字面量按改动后代码的实际产出重新生成；
+§18 第 9 步 Agent 工具的重放策略从 never 改为 reconcile（子运行指回父调用，续跑时按子运行记录对账），按同一条重新生成；
 此后只允许改动本文件「驱动」一节（如何取得内置工具集、如何读取策略），字面量一个都不许改；
 替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（工具目录仓储随数据层改同步）。
 工具描述连同字典键序一起比对，并用 SHA-256 再校验一遍序列化字节。

@@ -251,12 +251,36 @@ class ToolRepository:
         from_status: str,
         status: str,
         message: str,
+        caller_key: str | None = None,
     ) -> int:
-        """运行收尾：这个运行里仍处于 from_status 的记录改为终态（执行中 → unknown，等待审批 → rejected）。"""
+        """运行收尾：这个运行里（可再限定到一个发起方）仍处于 from_status 的记录改为终态
+        （执行中 → unknown，等待审批 → rejected）。"""
+        conditions = [ToolCallRecord.run_id == run_id, ToolCallRecord.status == from_status]
+        if caller_key is not None:
+            conditions.append(ToolCallRecord.caller_key == caller_key)
         stmt = (
             update(ToolCallRecord)
-            .where(ToolCallRecord.run_id == run_id, ToolCallRecord.status == from_status)
+            .where(*conditions)
             .values(status=status, error_message=message, finished_at=datetime.now(UTC))
             .execution_options(synchronize_session=False)
         )
         return self.db.execute(stmt).rowcount or 0
+
+    def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
+        """这些发起方里，账本有 safe 以外、已开始执行（执行次数大于 0）的调用的那些。
+
+        没声明重放策略的旧记录按 never 算；被拒、预算耗尽等没执行的记录执行次数为 0，不算。
+        """
+        if not caller_keys:
+            return set()
+        stmt = (
+            select(ToolCallRecord.caller_key)
+            .where(
+                ToolCallRecord.run_id == run_id,
+                ToolCallRecord.caller_key.in_(list(caller_keys)),
+                ToolCallRecord.attempt > 0,
+                or_(ToolCallRecord.replay.is_(None), ToolCallRecord.replay != "safe"),
+            )
+            .distinct()
+        )
+        return {key for key in self.db.scalars(stmt) if key is not None}

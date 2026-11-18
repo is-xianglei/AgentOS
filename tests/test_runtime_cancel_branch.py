@@ -1,20 +1,25 @@
-"""运行时取消分支:终态与在途内容交给执行包装层。lead 执行体不持有事务、不写终态;Workflow 只回滚
+"""运行时取消分支:终态与在途内容交给执行包装层。lead 与 Workflow 执行体都不持有事务、不写终态
 (运行时只由调度器认领后在绑定的执行里运行,没有「未绑定时自写终态」的分支)。"""
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 
 from core.event_bus import NullStreamBus
 from runtime import lead as lead_module
+from runtime.scripts.workflow import WorkflowTurnStart
+from session.service import TurnClaim
 from tests.fixtures.harness_factory import (
     StubUnitOfWork,
     make_agent_runtime,
     make_lead_execution,
     make_workflow_runtime,
 )
+from workflow.models import WorkflowMode
+from workflow.service import WorkflowPlan
 
 pytestmark = pytest.mark.anyio
 
@@ -31,23 +36,8 @@ class _Db:
         self.commits += 1
 
 
-class _Service:
-    async def get_required(self, session_id):
-        return SimpleNamespace(id=session_id, title="标题", status="running")
-
-    async def get_turn_required(self, turn_id):
-        return SimpleNamespace(id=turn_id)
-
-
 async def _cancelled(*args, **kwargs) -> None:
     raise asyncio.CancelledError
-
-
-def _spy(marked: list[str]):
-    async def _mark(session_id, turn_id) -> None:
-        marked.append("failed")
-
-    return _mark
 
 
 async def test_agent_cancel_defers_terminal_state_to_execution_wrapper(
@@ -79,19 +69,42 @@ async def test_agent_cancel_defers_terminal_state_to_execution_wrapper(
 async def test_workflow_cancel_defers_terminal_state_to_execution_wrapper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = make_workflow_runtime(_Db(), user_id=1, workspace_id=1)
-    runtime.sessions = _Service()
-    runtime.lease_owner = "owner-a"
-    marked: list[str] = []
+    """Workflow 执行体被取消:原样上抛,不写终态脚本;已落库的步骤保留,中断终态与其下还在跑的成员
+    (随终态打断)由执行包装层收尾。执行体不持有数据库会话,没有可回滚的事务。"""
+    runtime = make_workflow_runtime(_Db(), user_id=1, workspace_id=1, llm=object())
+    turn_id = uuid4()
+    plan = WorkflowPlan(mode=WorkflowMode.SEQUENTIAL, members=())
+    start = WorkflowTurnStart(
+        session=SimpleNamespace(id=1, title="标题", status="running"),  # type: ignore[arg-type]
+        question="问题",
+        plan=plan,
+        members={},
+        watermark=0,
+    )
+    uow = StubUnitOfWork({"load_workflow_turn": start})
+    runtime.bus, runtime.lease_owner, runtime.uow = NullStreamBus(), "owner-a", uow
+    runtime._resolve_scope = AsyncMock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(faults=(), scoped=())
+    )
 
-    async def _build(session_id, turn_id, workflow_id, resolved):
+    def _build(*args: object) -> SimpleNamespace:
         return SimpleNamespace(run=_cancelled)
 
     monkeypatch.setattr(runtime, "_build_orchestrator", _build)
-    monkeypatch.setattr(runtime, "_mark_failed", _spy(marked))
+    claim = TurnClaim(
+        turn_id=turn_id,
+        session_id=1,
+        user_id=1,
+        workspace_id=1,
+        owner="owner-a",
+        attempt=1,
+        start_offset=0,
+        fresh=True,
+        workflow_id=9,
+    )
 
     with pytest.raises(asyncio.CancelledError):
-        await runtime._produce(1, uuid4(), "问题", 9)
+        await runtime._produce(claim)
 
-    assert marked == []
-    assert runtime.db.rollbacks == 1
+    assert [name for op, name, _ in uow.calls if op == "write"] == []
+    assert (runtime.db.rollbacks, runtime.db.commits) == (0, 0)

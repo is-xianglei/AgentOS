@@ -18,17 +18,18 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from core.errors import AgentException
-from core.event_bus import RunBus, StreamBus
+from core.errors import AgentException, LeaseLostError
+from core.event_bus import RunBus
 from core.events import ORCHESTRATOR_ACTOR, Actor
 from harness.app.ports import SubAgentLauncher
 from harness.app.tool_set import ToolSet
-from harness.app.uow_port import UnitOfWork
+from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.review import check_capability
 from harness.domain.tool import (
     ScopedGrant,
     ScriptReader,
     ShellAccess,
+    ToolCallKey,
     ToolContext,
     ToolOutput,
     ToolProfile,
@@ -95,14 +96,22 @@ class CallSite:
     existing: LedgerEntry | None
     agent_id: int | None
     source: str | None
-    bus: StreamBus | None
+    bus: RunBus | None
 
 
 class CallBinding(Protocol):
-    """工具网关与它所属执行的绑定：读库入口与每次调用的落库方式。"""
+    """工具网关与它所属执行的绑定：读库入口、本执行写库的围栏、调用的账本键与每次调用的落库方式。"""
 
     @property
     def read(self) -> ScriptReader | None: ...
+
+    def fence(self) -> RunFence | None:
+        """本执行写库的围栏，放进工具上下文交给子运行（Agent 工具，§13.1）。"""
+        ...
+
+    def key_of(self, tool_use_id: str) -> ToolCallKey | None:
+        """这次调用在账本里的键；没有根运行时为 None。"""
+        ...
 
     def ledger(self, site: CallSite) -> CallLedger: ...
 
@@ -180,7 +189,7 @@ class ToolExecutor:
         *,
         ledger: CallLedger,
         read: ScriptReader | None,
-        bus: StreamBus | None = None,
+        bus: RunBus | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
         user_id: int | None = None,
@@ -194,14 +203,19 @@ class ToolExecutor:
         round_tool_names: frozenset[str] | None = None,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
+        fence: RunFence | None = None,
+        call: ToolCallKey | None = None,
     ) -> ToolOutput:
         """执行工具并记录调用状态。
 
         这里是三类 actor(orchestrator / subagent / teammate)工具执行的唯一交汇点,
         因此把 PreToolUse / PostToolUse 两个 hook 挂在此处,一处覆盖全部产出者。
         ledger 决定调用记录与事务型工具的写入落在哪个工作单元里；read 是 I/O 型工具的读库入口，原样放进工具上下文；
-        subagents 是运行时注入的子代理启动器,scoped 是本执行的作用域工具。
+        subagents 是运行时注入的子代理启动器,scoped 是本执行的作用域工具,fence 与 call 是本执行写库的围栏与
+        这次调用的账本键(都放进工具上下文,Agent 工具交给子运行)。
         能力拒绝与 Hook 拦截的文本以 ToolOutput.ok 返回,与原先回给模型的结果一致。
+        工具自身抛出失租(子运行的写在根运行的围栏上失败)时不记结果、原样上抛:效果是否完整未知,
+        意图保持执行中,由接手者对账或终态脚本收尾。
         """
         actor = actor or ORCHESTRATOR_ACTOR
         if execution_context is not None:
@@ -309,6 +323,8 @@ class ToolExecutor:
                 subagents=subagents,
                 scoped=scoped,
                 read=read,
+                fence=fence,
+                call=call,
             )
             recorded = True
             if isinstance(tool, TransactionalTool):
@@ -316,6 +332,12 @@ class ToolExecutor:
             else:
                 ref = await ledger.start(tool_name, input_args)
                 output = await tool.execute(input_args, ctx)
+        except LeaseLostError:
+            logger.info(
+                "执行租约已失效，工具执行中止，不记结果",
+                extra={"session_id": session_id, "turn_id": str(turn_id), "tool_name": tool_name},
+            )
+            raise
         except Exception as exc:
             # 失败先记日志再落库,避免后续落库或 hook 抛错吞掉现场;不改变原有 raise 时序。
             logger.exception(
@@ -581,7 +603,7 @@ class ToolGateway:
         tool_use_id: str | None = None,
         message_id: int | None = None,
         existing: LedgerEntry | None = None,
-        bus: StreamBus | None = None,
+        bus: RunBus | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
         user_id: int | None = None,
@@ -637,4 +659,6 @@ class ToolGateway:
             round_tool_names=round_tool_names,
             subagents=self.subagents,
             scoped=self.scoped,
+            fence=binding.fence(),
+            call=binding.key_of(tool_use_id) if tool_use_id is not None else None,
         )

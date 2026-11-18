@@ -1,13 +1,14 @@
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import Select, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from workflow.models import WorkflowAgentRecord, WorkflowRecord
+from workflow.models import WorkflowAgentRecord, WorkflowRecord, WorkflowTurnRecord
 
 
 class WorkflowRepository:
-    """Workflow 域持久化，仅操作 workflows 与 workflow_agents 两张表。"""
+    """Workflow 域持久化：workflows、workflow_agents 与 Workflow 回合的编排状态 workflow_turns。"""
 
     def __init__(self, db: Session):
         self.db = db
@@ -177,3 +178,13 @@ class WorkflowRepository:
         if new_records:
             self.db.add_all(new_records)
         self.db.flush()
+
+    # ---- Workflow 回合的编排状态（docs/short-transaction-design.md §13.1） ----
+
+    def get_turn(self, turn_id: UUID) -> WorkflowTurnRecord | None:
+        return self.db.get(WorkflowTurnRecord, turn_id, populate_existing=True)
+
+    def add_turn(self, record: WorkflowTurnRecord) -> WorkflowTurnRecord:
+        self.db.add(record)
+        self.db.flush()
+        return record
