@@ -37,6 +37,12 @@ from session.models import (
     SessionTurnRecord,
 )
 from session.repository import SessionRepository
+from session.schemas import (
+    SessionMessageResponse,
+    SessionResponse,
+    SessionShareRequest,
+    SessionShareResponse,
+)
 from tools.service import ToolService
 from workspace.service import WorkspaceService
 
@@ -1797,3 +1803,159 @@ class SessionService:
             executing=executing,
             last_event_offset=turn.last_event_offset,
         )
+
+
+# ---------- 事务脚本：HTTP 接口与 SSE 跟随经工作单元网关执行，交回值对象 ----------
+
+
+@dataclass(frozen=True)
+class MessageRequest:
+    """发言接口的前置校验输入：session_id 为空表示新会话。"""
+
+    session_id: int | None
+    user_id: int
+    workspace_id: int
+    agent_id: int | None
+    workflow_id: int | None
+    team_definition_id: int | None
+
+
+def check_message_target(db: Session, request: MessageRequest) -> int | None:
+    """发言准入之前的读校验，返回本次实际生效的 Workflow（分发判据）。
+
+    已有会话：只有创建者能继续发消息，且不能借本次请求切换已绑定的 Agent / Workflow / Team。新会话带 Workflow：
+    前置校验它可运行，让 404 / 409 走普通 JSON 错误响应，而不是进入流式生产者后只留日志；准入里还会再校验一次。
+    """
+    session = None
+    if request.session_id:
+        session = SessionService(db).require_write_access(
+            request.session_id, request.user_id, request.workspace_id
+        )
+        if request.agent_id is not None and request.agent_id != session.agent_id:
+            raise AgentException.message("已有会话不能切换Agent", status_code=409)
+        # 与 Agent 的规则同构；会话已锁定 Agent 时再带 workflow_id 同样视为切换。
+        if request.workflow_id is not None and request.workflow_id != session.workflow_id:
+            raise AgentException.message("已有会话不能切换Workflow", status_code=409)
+        # 只在请求带了 Team 时才读会话上的 Team：会话建立后不能再绑定或切换 Team。
+        if (
+            request.team_definition_id is not None
+            and request.team_definition_id != session.team_definition_id
+        ):
+            raise AgentException.message("已有会话不能切换Team", status_code=409)
+    elif request.workflow_id is not None:
+        # 局部导入：workflow.service 经 agent.service 回到本模块，模块级导入成环。
+        from workflow.service import WorkflowService
+
+        WorkflowService(db).require_runnable(request.workflow_id, request.workspace_id)
+    return SessionService.resolve_effective_workflow_id(request.workflow_id, session)
+
+
+def list_sessions(db: Session, user_id: int, workspace_id: int) -> list[SessionResponse]:
+    """当前工作区内由所有权、可见性或共享范围授予读取权的会话。"""
+    sessions = SessionService(db).list_accessible(user_id, workspace_id)
+    return [SessionResponse.model_validate(item) for item in sessions]
+
+
+def check_read_access(db: Session, session_id: int, user_id: int, workspace_id: int) -> None:
+    SessionService(db).require_read_access(session_id, user_id, workspace_id)
+
+
+def check_write_access(db: Session, session_id: int, user_id: int, workspace_id: int) -> None:
+    SessionService(db).require_write_access(session_id, user_id, workspace_id)
+
+
+def read_active_turn(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> TurnExecutionState | None:
+    """可读会话最新一轮的状态与是否有执行中的任务；尚无轮次时为 None。"""
+    service = SessionService(db)
+    service.require_read_access(session_id, user_id, workspace_id)
+    return service.get_active_turn(session_id)
+
+
+def check_turn_subscription(
+    db: Session,
+    session_id: int,
+    turn_id: UUID,
+    user_id: int,
+    workspace_id: int,
+) -> None:
+    """订阅轮次事件流之前：会话可读，轮次属于该会话。"""
+    service = SessionService(db)
+    service.require_read_access(session_id, user_id, workspace_id)
+    service.get_session_turn_execution(session_id, turn_id)
+
+
+def list_session_messages(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> list[SessionMessageResponse]:
+    """可读会话的消息历史，每条带上是否属于执行中的运行（按租约现算）。"""
+    service = SessionService(db)
+    service.require_read_access(session_id, user_id, workspace_id)
+    return [
+        SessionMessageResponse.model_validate(message).model_copy(update={"in_flight": in_flight})
+        for message, in_flight in service.list_messages_in_flight(session_id)
+    ]
+
+
+def archive_session(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> SessionResponse:
+    session = SessionService(db).archive(session_id, user_id, workspace_id)
+    return SessionResponse.model_validate(session)
+
+
+def update_session(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+    changes: dict[str, Any],
+) -> SessionResponse:
+    """改标题或模型选项；changes 只含客户端显式提交的字段。"""
+    session = SessionService(db).update_options(session_id, user_id, workspace_id, changes)
+    return SessionResponse.model_validate(session)
+
+
+def delete_session(db: Session, session_id: int, user_id: int, workspace_id: int) -> None:
+    SessionService(db).delete(session_id, user_id, workspace_id)
+
+
+def delete_sessions(db: Session, ids: list[int], user_id: int, workspace_id: int) -> int:
+    """批量软删除，任一无写权限即整批失败；返回实际标记数量。"""
+    return SessionService(db).delete_many(ids, user_id, workspace_id)
+
+
+def share_session(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+    request: SessionShareRequest,
+) -> SessionShareResponse:
+    """覆盖会话的完整共享范围。"""
+    session = SessionService(db).share(
+        session_id,
+        user_id,
+        workspace_id,
+        visibility=request.visibility,
+        user_ids=request.share_with.users,
+        department_ids=request.share_with.departments,
+        group_ids=request.share_with.groups,
+    )
+    return SessionShareResponse(
+        session_id=session.id,
+        visibility=session.visibility,
+        users=session.shared_with,
+        departments=session.shared_with_departments,
+        groups=session.shared_with_groups,
+    )

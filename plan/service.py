@@ -1,3 +1,5 @@
+"""Plan Mode 的数据层；模块末尾是 HTTP 接口经工作单元网关执行的读脚本。"""
+
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -5,6 +7,7 @@ from sqlalchemy.orm import Session
 from core.errors import AgentException
 from plan.models import SessionPlanRecord
 from plan.repository import PlanRepository
+from plan.schemas import SessionPlanResponse
 
 
 class PlanService:
@@ -88,3 +91,26 @@ class PlanService:
             feedback,
             edited_plan,
         )
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def read_latest_plan(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> SessionPlanResponse | None:
+    """可读会话当前或最近的计划；从未进入过 Plan Mode 时为 None。"""
+    # 局部导入：session.service 经 tools.service 与内置工具回到本模块，模块级导入成环。
+    from session.service import SessionService
+
+    sessions = SessionService(db)
+    session = sessions.get_required(session_id)
+    if not sessions.check_access(session, user_id, workspace_id):
+        raise AgentException.message("无权限访问该会话", status_code=403)
+    plan = PlanService(db).get_latest(session_id)
+    if plan is None:
+        return None
+    return SessionPlanResponse.model_validate(plan)

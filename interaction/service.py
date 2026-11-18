@@ -1,3 +1,5 @@
+"""人工交互域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的读脚本。"""
+
 import json
 from typing import Any
 from uuid import UUID
@@ -331,3 +333,38 @@ class InteractionService:
                 {"unexpected": sorted(actual - expected)},
             )
         return normalized
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def check_session_access(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+    *,
+    write: bool = False,
+) -> None:
+    """校验当前用户对会话的读或写权限，无权限时 403；人工交互接口的文案与会话接口不同，在这里单写。"""
+    sessions = SessionService(db)
+    session = sessions.get_required(session_id)
+    if write:
+        allowed = sessions.check_write_access(session, user_id, workspace_id)
+        message = "无权限修改该会话"
+    else:
+        allowed = sessions.check_access(session, user_id, workspace_id)
+        message = "无权限访问该会话"
+    if not allowed:
+        raise AgentException.message(message, status_code=403)
+
+
+def read_pending_interaction(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> PendingInteractionResponse | None:
+    """可读会话里进行中的暂停点与请求；没有时为 None。"""
+    check_session_access(db, session_id, user_id, workspace_id)
+    return InteractionService(db).get_pending_response(session_id)

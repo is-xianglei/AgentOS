@@ -209,3 +209,17 @@ class TaskService:
         if missing:
             raise AgentException.message("阻塞任务不存在", {"missing": missing})
         return normalized
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def list_session_tasks(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> list[TaskResponse]:
+    """可读会话的全部任务。"""
+    tasks = TaskService(db).list_by_session_for_user(session_id, user_id, workspace_id)
+    return [TaskResponse.model_validate(item) for item in tasks]

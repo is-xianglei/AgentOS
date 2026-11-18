@@ -220,9 +220,25 @@ def bind_test_execution(
     runtime.uow = uow
 
 
+class RequestPathBus:
+    """请求路径网关替身用的事件出口：请求路径没有事件流的写入权，脚本交回事件即断言失败（与真实网关报错同义）。"""
+
+    async def emit(self, event: Any) -> None:
+        raise AssertionError(f"请求路径的写脚本不得交回事件：{event!r}")
+
+    def mark_lease_lost(self) -> None:
+        raise AssertionError("请求路径的写不带围栏，不会失租")
+
+    @property
+    def folded_offset(self) -> int | None:
+        return None
+
+
 def install_unit_of_work(monkeypatch: Any, factory: Any) -> None:
-    """让组装根按执行构造的工作单元网关换成 factory(bus) 给出的替身（子代理运行器、lead 运行时都经它）。"""
+    """让组装根构造的工作单元网关换成 factory(bus) 给出的替身：按执行构造的（子代理运行器、lead 运行时）
+    用执行的事件出口，请求路径的（建会话、人工交互的决定与取消）用 RequestPathBus。"""
     monkeypatch.setattr(Harness, "unit_of_work", lambda self, bus: factory(bus))
+    monkeypatch.setattr(Harness, "request_uow", lambda self: factory(RequestPathBus()))
 
 
 def loop_unit_of_work(

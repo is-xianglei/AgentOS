@@ -8,7 +8,9 @@
 （含字典键序），并用 SHA-256 再校验字面量本身。
 字面量由阶段 6b 重构前的代码实际产出生成；此后只允许改动 import 与本文件「驱动」一节，
 字面量、情况、观测与断言一个都不许改；替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换
-（Workflow 前置校验与会话鉴权改同步、经 run_sync 过渡调用，替身随之改同步，记账口径不变）。
+（Workflow 前置校验与会话鉴权改同步、经 run_sync 过渡调用，替身随之改同步，记账口径不变），
+以及 §18 第 10 步：鉴权与前置校验改为经 get_uow 的读脚本，网关替身把脚本交给同一个数据库会话替身执行、自身不记账；
+SSE 跟随多收一个读入口（探测用的读脚本），替身忽略它。
 §18 第 7 步按 CLAUDE.md 第 12 条重新生成：P1 定为注入，运行中再发言不再是 409，而是发言入队、注入会话的活跃回合，
 执行句柄带 input_id，流式响应先发 input_queued 再按订阅语义跟随该回合；情况 send/agent_runtime_conflict（运行时
 准入 409）换成 send/running_session_injected，轮次取消的终态替身补上 wake（终态交回后继回合的唤醒提示）。
@@ -29,7 +31,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from api.deps import get_current_active_user, get_current_workspace_id, get_db
+from api.deps import get_current_active_user, get_current_workspace_id, get_db, get_uow
 from core.errors import AgentException
 from harness import bootstrap
 from interaction import api as interaction_api
@@ -38,6 +40,7 @@ from session import api as session_api
 from session.service import SessionService
 from tests.fixtures.agent_service_golden import EXPECTED, EXPECTED_SHA256
 from tests.fixtures.harness_factory import install_runtime_classes
+from tests.fixtures.request_uow import ScriptGateway
 from workflow.service import WorkflowService
 
 pytestmark = pytest.mark.anyio
@@ -435,7 +438,7 @@ def _cancel_turn_fake(world: _World) -> Any:
 
 
 def _follow_fake(world: _World) -> Any:
-    async def follow_execution(handle: Any) -> AsyncIterator[dict[str, Any]]:
+    async def follow_execution(handle: Any, read: Any) -> AsyncIterator[dict[str, Any]]:
         fields: dict[str, Any] = {
             "turn_id": handle.turn_id,
             "session_id": handle.session_id,
@@ -462,7 +465,8 @@ def _follow_fake(world: _World) -> Any:
 
 
 def _request_fakes(world: _World) -> dict[str, Any]:
-    """鉴权依赖与请求作用域数据库会话的替身；数据库会话按 get_db 的事务边界提交或回滚。"""
+    """鉴权依赖、请求作用域数据库会话与请求网关的替身；数据库会话按 get_db 的事务边界提交或回滚，
+    网关把读写脚本交给同一个数据库会话替身执行（数据层按类打桩），自身不记账。"""
 
     async def fake_get_db() -> AsyncIterator[Any]:
         try:
@@ -474,6 +478,7 @@ def _request_fakes(world: _World) -> dict[str, Any]:
 
     return {
         get_db: fake_get_db,
+        get_uow: lambda: ScriptGateway(world.db),
         get_current_active_user: lambda: SimpleNamespace(id=_USER_ID),
         get_current_workspace_id: lambda: _WORKSPACE_ID,
     }

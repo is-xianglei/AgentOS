@@ -3,73 +3,23 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.deps import get_agent_service, get_current_active_user, get_current_workspace_id, get_db
-from core.errors import AgentException
+from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep, get_agent_service
 from core.responses import ApiResponse, ok
 from core.sse import sse_response
 from harness.app.agent_service import AgentService
+from interaction import service as interaction_scripts
 from interaction.schemas import (
     InteractionResolutionRequest,
     PendingInteractionResponse,
     RuntimeSuspensionResponse,
 )
-from interaction.service import InteractionService
 from runtime.turn_follow import follow_execution
-from session.service import SessionService
-from user.models import UserRecord
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
-CurrentUser = Annotated[UserRecord, Depends(get_current_active_user)]
-CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
 AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
-
-
-async def _require_session_access(
-    db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
-    *,
-    write: bool = False,
-) -> None:
-    """校验当前用户对会话的读或写权限，无权限时返回 403。"""
-    session = await db.run_sync(lambda sync_db: SessionService(sync_db).get_required(session_id))
-    if write:
-        allowed = await db.run_sync(
-            lambda sync_db: SessionService(sync_db).check_write_access(
-                session,
-                user_id,
-                workspace_id,
-            )
-        )
-        message = "无权限修改该会话"
-    else:
-        allowed = await db.run_sync(
-            lambda sync_db: SessionService(sync_db).check_access(session, user_id, workspace_id)
-        )
-        message = "无权限访问该会话"
-    if not allowed:
-        raise AgentException.message(message, status_code=403)
-
-
-async def _require_session_write_access(
-    db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
-) -> None:
-    await _require_session_access(
-        db,
-        session_id,
-        user_id,
-        workspace_id,
-        write=True,
-    )
 
 
 @router.get(
@@ -80,13 +30,12 @@ async def _require_session_write_access(
 async def get_pending_interaction(
     session_id: int,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    await _require_session_access(db, session_id, current_user.id, workspace_id)
-    pending = await db.run_sync(
-        lambda sync_db: InteractionService(sync_db).get_pending_response(session_id)
+    pending = await uow.read(
+        interaction_scripts.read_pending_interaction, session_id, current_user.id, workspace_id
     )
     return ok(pending, request)
 
@@ -99,7 +48,7 @@ async def resolve_interaction(
     session_id: int,
     request_id: UUID,
     payload: InteractionResolutionRequest,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     agent_service: AgentServiceDep,
@@ -110,7 +59,13 @@ async def resolve_interaction(
         "收到人工交互响应",
         extra={"session_id": session_id, "kind": payload.kind},
     )
-    await _require_session_write_access(db, session_id, current_user.id, workspace_id)
+    await uow.read(
+        interaction_scripts.check_session_access,
+        session_id,
+        current_user.id,
+        workspace_id,
+        write=True,
+    )
     response_payload = payload.response_payload.model_dump(
         mode="json",
         by_alias=True,
@@ -123,7 +78,7 @@ async def resolve_interaction(
         payload.kind,
         response_payload,
     )
-    return sse_response(follow_execution(handle))
+    return sse_response(follow_execution(handle, uow.read))
 
 
 @router.post(
@@ -135,11 +90,17 @@ async def cancel_interaction(
     session_id: int,
     suspension_id: UUID,
     request: Request,
-    db: DatabaseSession,
+    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     agent_service: AgentServiceDep,
 ):
-    await _require_session_write_access(db, session_id, current_user.id, workspace_id)
+    await uow.read(
+        interaction_scripts.check_session_access,
+        session_id,
+        current_user.id,
+        workspace_id,
+        write=True,
+    )
     suspension = await agent_service.cancel_interaction(session_id, suspension_id)
     return ok(RuntimeSuspensionResponse.model_validate(suspension), request)

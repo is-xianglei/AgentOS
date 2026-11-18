@@ -37,7 +37,7 @@ from harness.app.session_port import SessionStore, StoredSession
 from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
-from harness.app.uow_port import SchedulerHints, UnitOfWork
+from harness.app.uow_port import RequestUnitOfWork, SchedulerHints, UnitOfWork
 from harness.domain.messages import UserMessage
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope
@@ -88,6 +88,7 @@ class AgentRuntime:
         compact_model: Callable[[], ResolvedModel],
         subagents: SubAgentLauncher,
         unit_of_work: UnitOfWorkFactory,
+        requests: RequestUnitOfWork,
         hints: SchedulerHints,
         session_factory: SessionFactory,
         rebuild: Callable[[AsyncSession], AgentRuntime],
@@ -99,6 +100,8 @@ class AgentRuntime:
         models 按会话解析主模型与压缩模型；tools 是平台工具集，tool_resolver 在后台执行里每回合解析一次
         作用域工具；compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
         subagents 是 Agent 工具用的子代理启动器；unit_of_work 按事件总线构造属于本执行的工作单元网关；
+        requests 是请求路径上的写入口（建会话、人工交互的决定与取消）：不属于任何执行、没有事件出口，
+        唤醒提示提交后交给调度器；
         hints 是本进程调度器的提示口：准入与交互取消提交之后把新建回合的唤醒提示交给它；
         session_factory 为后台执行打开独立数据库会话，rebuild 在其中重建运行时。
         """
@@ -116,6 +119,7 @@ class AgentRuntime:
         self.tool_resolver = tool_resolver
         self.subagents = subagents
         self.unit_of_work = unit_of_work
+        self.requests = requests
         self.hints = hints
         self._session_factory = session_factory
         self._rebuild = rebuild
@@ -126,7 +130,7 @@ class AgentRuntime:
         self.configuration = TurnConfiguration.for_lead(
             None, tools=tools, subagents=subagents, model=model
         )
-        # 执行之外(准入、交互的决定与取消)没有事件流的写入权,事件直接丢弃;执行内由 bind_execution 替换。
+        # 执行之外没有事件流的写入权(请求路径的写经 requests,交回事件即报错);执行内由 bind_execution 替换。
         self.bus: RunBus = NullStreamBus()
         # 当前执行的租约持有者与它的工作单元网关；未绑定执行时为 None。
         self.lease_owner: str | None = None
@@ -217,7 +221,7 @@ class AgentRuntime:
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         if session_id is None:
-            session_id = await self.unit_of_work(self.bus).write(
+            session_id = await self.requests.write(
                 None,
                 open_session,
                 NewSession(
@@ -353,10 +357,7 @@ class AgentRuntime:
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        # 鉴权的只读事务到此结束：请求作用域的会话不随 SSE 挂着事务。
-        await self.db.commit()
-        uow = self.unit_of_work(self.bus)
-        turn_id = await uow.read(interaction_turn, session_id, request_id)
+        turn_id = await self.requests.read(interaction_turn, session_id, request_id)
         cursor = await stream_cursor(turn_id)
         decided = await self.decide(session_id, request_id, kind, response_payload)
         logger.info(
@@ -402,7 +403,7 @@ class AgentRuntime:
             workspace_id=self.workspace_id,
             tools=self.tools,
         )
-        decided = await self.unit_of_work(self.bus).write(None, decide_interaction, decision)
+        decided = await self.requests.write(None, decide_interaction, decision)
         if decided.termination is not None:
             await write_detached_run_end(
                 decided.turn_id, decided.termination, cancelled=True, closing=decided.closing
@@ -418,7 +419,7 @@ class AgentRuntime:
         awaiting_interaction；等待期间排队的发言由同一事务建的后继回合认领，提示随提交交给调度器。"""
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        cancelled = await self.unit_of_work(self.bus).write(
+        cancelled = await self.requests.write(
             None, cancel_interaction, session_id, suspension_id, self.user_id, self.workspace_id
         )
         termination = cancelled.termination

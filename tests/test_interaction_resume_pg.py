@@ -135,8 +135,10 @@ async def _suspension_status(env: TeamPg) -> str:
     )
 
 
-async def _follow(handle: Any) -> list[dict[str, Any]]:
-    return [frame async for frame in turn_follow.follow_execution(handle)]
+async def _follow(env: TeamPg, handle: Any) -> list[dict[str, Any]]:
+    """决定接口的流：跟随时的探测经本测试的请求网关读。"""
+    read = env.harness().detached_uow().read
+    return [frame async for frame in turn_follow.follow_execution(handle, read)]
 
 
 @pytest.fixture
@@ -172,7 +174,7 @@ async def test_decision_returns_at_once_and_scheduler_runs_approved_tool(
     handle = await _resolve(env, llm)
     decided = await _turn(env, turn_id)
     idle_after = await _idle_in_transaction(env)
-    follower = asyncio.create_task(_follow(handle))
+    follower = asyncio.create_task(_follow(env, handle))
     await _settle(env, llm)
     frames = await asyncio.wait_for(follower, LIMIT_SECONDS)
 
@@ -328,7 +330,7 @@ async def test_cancel_while_approved_tool_runs_returns_within_two_seconds(
     llm = _ScriptedLLM(_calls(_bash()))
     turn_id = await _suspended(env, llm)
     handle = await _resolve(env, llm)
-    follower = asyncio.create_task(_follow(handle))
+    follower = asyncio.create_task(_follow(env, handle))
     await _launch(env, llm)
     await asyncio.wait_for(bash.started.wait(), LIMIT_SECONDS)
 

@@ -42,6 +42,7 @@ from runtime.workflow import (
     member_call,
 )
 from session import api as session_api
+from session import service as session_service_module
 from session.schemas import SessionSendMessageRequest
 from session.service import SessionService, TurnClaim
 from team.service import ParentCallState
@@ -52,7 +53,9 @@ from tests.fixtures.harness_factory import (
 )
 from tests.fixtures.in_memory_session_store import InMemorySessionStore
 from tests.fixtures.in_memory_uow import InMemoryUnitOfWork
+from tests.fixtures.request_uow import ScriptGateway
 from tests.fixtures.run_sync_session import RunSyncSession
+from workflow import service as workflow_service_module
 from workflow.models import WorkflowMode
 from workflow.service import WorkflowPlan, WorkflowPlanMember
 
@@ -1173,13 +1176,14 @@ def _install_api_fakes(
             workflow_checks.append(workflow_id)
             return SimpleNamespace(id=workflow_id)
 
-    async def _fake_follow(handle: Any):
+    async def _fake_follow(handle: Any, read: Any):
         yield {"type": "run_started", "turn_id": str(handle.turn_id)}
 
     monkeypatch.setattr(session_api, "follow_execution", _fake_follow)
     install_runtime_classes(monkeypatch, agent=agent_rt.cls, workflow=workflow_rt.cls)
-    monkeypatch.setattr(session_api, "SessionService", _FakeSessionService)
-    monkeypatch.setattr(session_api, "WorkflowService", _FakeWorkflowService)
+    # 发言的前置校验是 session 域的读脚本，按名替换它用到的两个服务。
+    monkeypatch.setattr(session_service_module, "SessionService", _FakeSessionService)
+    monkeypatch.setattr(workflow_service_module, "WorkflowService", _FakeWorkflowService)
     return workflow_rt, agent_rt, workflow_checks
 
 
@@ -1189,7 +1193,7 @@ async def _call_send_message(payload: SessionSendMessageRequest) -> list[str]:
     agent_service = await api_deps.get_agent_service(db, user, _WORKSPACE_ID)  # type: ignore[arg-type]
     response = await session_api.send_message(
         payload,
-        db,  # type: ignore[arg-type]
+        ScriptGateway(db),  # type: ignore[arg-type]
         user,  # type: ignore[arg-type]
         _WORKSPACE_ID,
         agent_service,

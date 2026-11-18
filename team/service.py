@@ -39,6 +39,12 @@ from team.models import (
     TeamRecord,
 )
 from team.repository import TeamRepository
+from team.schemas import (
+    SubAgentRunResponse,
+    TeamActivationResponse,
+    TeamMemberResponse,
+    TeamMessageResponse,
+)
 from team.subagent_run_repository import SubAgentRunRepository
 from tools.service import ToolService
 
@@ -1178,3 +1184,49 @@ class TeamService:
                 stream_offset=run.stream_offset,
             )
         return states
+
+
+# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+
+
+def list_team_members(
+    db: Session, session_id: int, user_id: int, workspace_id: int
+) -> list[TeamMemberResponse]:
+    members = TeamService(db).list_members_for_user(session_id, user_id, workspace_id)
+    return [TeamMemberResponse.model_validate(item) for item in members]
+
+
+def list_team_messages(
+    db: Session, session_id: int, user_id: int, workspace_id: int
+) -> list[TeamMessageResponse]:
+    messages = TeamService(db).list_messages_for_user(session_id, user_id, workspace_id)
+    return [TeamMessageResponse.model_validate(item) for item in messages]
+
+
+def list_subagent_runs(
+    db: Session, session_id: int, user_id: int, workspace_id: int
+) -> list[SubAgentRunResponse]:
+    runs = TeamService(db).list_subagent_runs_for_user(session_id, user_id, workspace_id)
+    return [SubAgentRunResponse.model_validate(item) for item in runs]
+
+
+def list_activations(
+    db: Session, session_id: int, user_id: int, workspace_id: int, limit: int
+) -> list[TeamActivationResponse]:
+    """最近的激活在前。"""
+    activations = TeamService(db).list_activations_for_user(
+        session_id, user_id, workspace_id, limit=limit
+    )
+    return [TeamActivationResponse.model_validate(item) for item in activations]
+
+
+def check_activation_access(
+    db: Session, session_id: int, activation_id: UUID, user_id: int, workspace_id: int
+) -> None:
+    """订阅激活事件流之前：会话可读，激活属于该会话。"""
+    TeamService(db).require_activation_access(session_id, activation_id, user_id, workspace_id)
+
+
+def check_read_access(db: Session, session_id: int, user_id: int, workspace_id: int) -> None:
+    """订阅会话团队流之前：会话可读。"""
+    TeamService(db).require_read_access(session_id, user_id, workspace_id)

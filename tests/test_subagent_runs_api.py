@@ -13,7 +13,7 @@ import pytest
 import database.registry  # noqa: F401  构造 ORM 实例前需全部映射在册
 from team.models import SubAgentRunRecord
 from team.service import TeamService
-from tests.fixtures.run_sync_session import RunSyncSession
+from tests.fixtures.request_uow import ScriptGateway, override_uow
 
 pytestmark = pytest.mark.anyio
 
@@ -43,7 +43,7 @@ async def _get_subagent_runs(
     runs: list[SubAgentRunRecord],
 ) -> list[dict[str, Any]]:
     """请求子代理运行记录接口，返回响应外壳中的 data 列表。"""
-    from api.deps import get_current_active_user, get_current_workspace_id, get_db
+    from api.deps import get_current_active_user, get_current_workspace_id
     from main import create_app
 
     def fake_list_subagent_runs_for_user(
@@ -60,12 +60,9 @@ async def _get_subagent_runs(
         fake_list_subagent_runs_for_user,
     )
 
-    # 查询已被 Fake 替换，TeamService 构造时只保存会话引用，不会真正访问数据库。
-    async def fake_db():
-        yield RunSyncSession()
-
+    # 查询已被 Fake 替换，读脚本里 TeamService 构造时只保存会话引用，不会真正访问数据库。
     app = create_app()
-    app.dependency_overrides[get_db] = fake_db
+    override_uow(app, ScriptGateway())
     app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(id=USER_ID)
     app.dependency_overrides[get_current_workspace_id] = lambda: WORKSPACE_ID
 

@@ -23,7 +23,12 @@ from core.event_bus import RunBus
 from core.redis_client import build_redis_clients
 from core.wake import RunKind
 from database.engine import AsyncSessionLocal
-from database.uow import DetachedSqlUnitOfWork, SessionMaker, SqlUnitOfWork
+from database.uow import (
+    DetachedSqlUnitOfWork,
+    RequestSqlUnitOfWork,
+    SessionMaker,
+    SqlUnitOfWork,
+)
 from harness.adapters.mcp.connector import McpConnector
 from harness.adapters.mcp.http import McpHttpFactory, parse_allowed_hosts, system_resolver
 from harness.adapters.mcp.oauth import McpOAuth, OAuthClientSettings
@@ -56,6 +61,7 @@ from harness.app.tool_set import ToolSet, register_platform_tools
 from harness.app.uow_port import (
     DetachedUnitOfWork,
     FenceCheck,
+    RequestUnitOfWork,
     RunFence,
     SchedulerHints,
     UnitOfWork,
@@ -102,11 +108,17 @@ def sql_unit_of_work(
 
 
 def detached_unit_of_work(sessions: SessionMaker) -> DetachedUnitOfWork:
-    """不属于任何执行的网关：进程级组件（MCP OAuth 存储、调度器认领）执行与运行无关的短事务。
+    """不属于任何执行的网关：进程级组件（MCP OAuth 存储、调度器认领）与 HTTP 请求执行与运行无关的短事务。
 
     没有围栏、事件出口与调度器提示口：写脚本直接返回值，交回 Outcome 在提交前报错回滚。
     """
     return DetachedSqlUnitOfWork(sessions)
+
+
+def request_unit_of_work(sessions: SessionMaker, *, hints: SchedulerHints) -> RequestUnitOfWork:
+    """请求里要唤醒运行的写入口（建会话、人工交互的决定与取消）：不带围栏，唤醒提示提交后交给 hints；
+    请求路径没有事件流的写入权，写脚本交回事件在提交前报错回滚。"""
+    return RequestSqlUnitOfWork(sessions, hints=hints)
 
 
 def run_scheduler_for(sessions: SessionMaker) -> RunScheduler:
@@ -293,6 +305,10 @@ class Harness:
         """不属于任何执行的工作单元网关（HTTP 请求的 get_uow）：会话来自本装配的 session_factory。"""
         return detached_unit_of_work(self.session_factory)
 
+    def request_uow(self) -> RequestUnitOfWork:
+        """请求路径上要唤醒运行的写入口：会话来自本装配的 session_factory，唤醒提示交给本装配的调度器。"""
+        return request_unit_of_work(self.session_factory, hints=self.scheduler)
+
     def agent_runtime(
         self,
         db: AsyncSession,
@@ -348,6 +364,7 @@ class Harness:
             compact_model=self.compact_model,
             subagents=self.subagent_launcher(self),
             unit_of_work=self.unit_of_work,
+            requests=self.request_uow(),
             hints=self.scheduler,
             session_factory=self.session_factory,
             rebuild=rebuild,

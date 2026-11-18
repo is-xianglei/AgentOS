@@ -1,7 +1,8 @@
 """会话级事件总线:事件先写入 run 事件流(Redis Stream 或本地后端),SSE 从事件流读取。
 
 StreamBus 是 emit 协议,主代理、子代理、队友与 Workflow 成员共用;数据层不持有总线,事件值交回调用方发出;
-RunStreamBus 是一次执行的写入实现;NullStreamBus 供执行之外的运行时(准入、交互取消)使用。
+RunStreamBus 是一次执行的写入实现;NullStreamBus 是运行时绑定执行之前的占位与测试替身。
+请求路径(建会话、人工交互的决定与取消)没有事件流的写入权,它的写经请求网关(RequestUnitOfWork),交回事件即报错。
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ class OffsetSource(Protocol):
 
 
 class NullStreamBus:
-    """丢弃全部事件:用于没有对应执行、也没有订阅方的运行时实例,以及不带围栏、没有事件要发的网关。"""
+    """丢弃全部事件:运行时实例绑定执行之前的占位(此时不会 emit),以及只关心控制流的测试。"""
 
     async def emit(self, event: BusEvent) -> None:
         return None

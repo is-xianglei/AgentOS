@@ -20,10 +20,13 @@ from core.run_state import TurnState, fold_all
 from core.sse import HEARTBEAT_FRAME, with_heartbeat
 from harness.app.session_port import TurnExecutionState, TurnTermination
 from runtime import execution, turn_follow
+from runtime.scripts import follow as follow_scripts
 from session import api as session_api
+from session import service as session_service
 from session.schemas import SessionSendMessageRequest
 from session.service import SessionService
 from tests.fixtures.harness_factory import RecordingHints, install_runtime_classes
+from tests.fixtures.request_uow import ScriptGateway
 
 pytestmark = pytest.mark.anyio
 
@@ -90,7 +93,7 @@ def _session_turn_state(leases: _Leases, session_id: int, turn_id: UUID) -> Turn
 
 
 def _make_service(leases: _Leases) -> type:
-    """内存版 SessionService(同步):只实现新路由经 run_sync 调用的鉴权与读取方法。"""
+    """内存版 SessionService(同步):只实现路由与 SSE 跟随的读脚本用到的鉴权与读取方法。"""
 
     class _Service:
         def __init__(self, db: object) -> None:
@@ -110,6 +113,12 @@ def _make_service(leases: _Leases) -> type:
                 if leases.turns[turn_id].session_id == session_id:
                     return _turn_state(leases, turn_id)
             return None
+
+        def get_turn_execution(self, turn_id):
+            return _turn_state(leases, turn_id)
+
+        def input_turn(self, input_id):
+            return leases.inputs.get(input_id)
 
     return _Service
 
@@ -213,7 +222,9 @@ async def env(monkeypatch: pytest.MonkeyPatch):
     store = LocalRunEventStore(maxlen=5000)
     monkeypatch.setattr(execution, "AsyncSessionLocal", _Scope)
     monkeypatch.setattr(execution, "DatabaseSessionStore", _make_store(leases))
-    monkeypatch.setattr(session_api, "SessionService", _make_service(leases))
+    service = _make_service(leases)
+    monkeypatch.setattr(session_service, "SessionService", service)
+    monkeypatch.setattr(follow_scripts, "SessionService", service)
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: store)
     monkeypatch.setattr(turn_follow, "STREAM_BLOCK_MS", 100)
@@ -284,19 +295,22 @@ async def _frames(iterator, *, until: str = "run_end") -> list[dict[str, Any]]:
     return frames
 
 
+def _gateway() -> ScriptGateway:
+    """请求网关替身：读写脚本交给不连数据库的会话替身执行，数据层按类换成内存版。"""
+    return ScriptGateway(_FakeDb())
+
+
 async def _send() -> Any:
     payload = SessionSendMessageRequest(content="你好")
-    db = _FakeDb()
-    agent_service = await api_deps.get_agent_service(db, _USER, _WS)
-    return await session_api.send_message(payload, db, _USER, _WS, agent_service)
+    agent_service = await api_deps.get_agent_service(_FakeDb(), _USER, _WS)
+    return await session_api.send_message(payload, _gateway(), _USER, _WS, agent_service)
 
 
 async def _cancel(session_id: int, turn_id: UUID) -> Any:
     """经真实的 get_agent_service 装配，调用取消轮次接口。"""
-    db = _FakeDb()
-    agent_service = await api_deps.get_agent_service(db, _USER, _WS)
+    agent_service = await api_deps.get_agent_service(_FakeDb(), _USER, _WS)
     return await session_api.cancel_turn_execution(
-        session_id, turn_id, _REQUEST, db, _USER, _WS, agent_service
+        session_id, turn_id, _REQUEST, _gateway(), _USER, _WS, agent_service
     )
 
 
@@ -349,7 +363,7 @@ async def test_subscribe_mid_run_gets_snapshot_then_follows(env: _Env) -> None:
     turn_id = UUID(first["turn_id"])
     await env.reached_gate.wait()
 
-    subscription = await session_api.subscribe_turn_events(42, turn_id, _FakeDb(), _USER, _WS)
+    subscription = await session_api.subscribe_turn_events(42, turn_id, _gateway(), _USER, _WS)
     sub = subscription.body_iterator
     snapshot = _parse(await anext(sub))
     assert snapshot["type"] == "run_snapshot" and snapshot["state"]["status"] == "running"
@@ -375,7 +389,7 @@ async def test_injected_message_follows_active_turn_after_input_queued(env: _Env
     # 这个回合在下一个轮次边界认领了这条发言：流跟随到它结束，不切换。
     env.leases.inputs[5] = turn_id
 
-    injected = turn_follow.follow_execution(handle)
+    injected = turn_follow.follow_execution(handle, _gateway().read)
     queued = await anext(injected)
     snapshot = await anext(injected)
     env.gate.set()
@@ -399,7 +413,7 @@ async def test_turn_waiting_for_scheduler_is_followed_until_claimed(env: _Env, s
     turn_id = uuid4()
     env.leases.turns[turn_id] = _Turn(session_id=42, status=status)
     handle = execution.ExecutionHandle(turn_id, 42, 0, "0-0")
-    follower = asyncio.ensure_future(anext(turn_follow.follow_execution(handle)))
+    follower = asyncio.ensure_future(anext(turn_follow.follow_execution(handle, _gateway().read)))
 
     await asyncio.sleep(0.5)
     assert not follower.done()
@@ -412,7 +426,7 @@ async def test_subscribe_after_completion_returns_snapshot_and_run_end(env: _Env
     turn_id = UUID(frames[0]["turn_id"])
     await _wait_done(turn_id)
 
-    subscription = await session_api.subscribe_turn_events(42, turn_id, _FakeDb(), _USER, _WS)
+    subscription = await session_api.subscribe_turn_events(42, turn_id, _gateway(), _USER, _WS)
     replay = await _frames(subscription.body_iterator)
 
     assert [frame["type"] for frame in replay] == ["run_snapshot", "run_end"]
@@ -425,7 +439,7 @@ async def test_subscribe_expired_key_returns_expired_run_end(env: _Env) -> None:
     turn_id = uuid4()
     env.leases.turns[turn_id] = _Turn(session_id=42, status="completed", offset=17)
 
-    subscription = await session_api.subscribe_turn_events(42, turn_id, _FakeDb(), _USER, _WS)
+    subscription = await session_api.subscribe_turn_events(42, turn_id, _gateway(), _USER, _WS)
     frames = await _frames(subscription.body_iterator)
 
     assert frames == [
@@ -438,7 +452,7 @@ async def test_subscribe_expired_key_returns_expired_run_end(env: _Env) -> None:
         }
     ]
     with pytest.raises(AgentException) as missing:
-        await session_api.subscribe_turn_events(43, turn_id, _FakeDb(), _USER, _WS)
+        await session_api.subscribe_turn_events(43, turn_id, _gateway(), _USER, _WS)
     assert missing.value.status_code == 404
 
 
@@ -448,7 +462,7 @@ async def test_active_turn_and_cancel(env: _Env) -> None:
     turn_id = UUID(first["turn_id"])
     await env.reached_gate.wait()
 
-    active = await session_api.get_active_turn(42, _REQUEST, _FakeDb(), _USER, _WS)
+    active = await session_api.get_active_turn(42, _REQUEST, _gateway(), _USER, _WS)
     assert active["data"].turn_id == turn_id and active["data"].executing is True
 
     cancelled = await _cancel(42, turn_id)
@@ -463,7 +477,7 @@ async def test_active_turn_and_cancel(env: _Env) -> None:
     assert rest[-1]["status"] == "interrupted" and rest[-1]["cancelled"] is True
     task = execution.local_execution_task(turn_id)
     assert task is None or task.done()
-    after = await session_api.get_active_turn(42, _REQUEST, _FakeDb(), _USER, _WS)
+    after = await session_api.get_active_turn(42, _REQUEST, _gateway(), _USER, _WS)
     assert after["data"].executing is False and after["data"].status == "interrupted"
     with pytest.raises(AgentException) as again:
         await _cancel(42, turn_id)

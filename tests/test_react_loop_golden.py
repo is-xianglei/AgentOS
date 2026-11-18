@@ -1686,8 +1686,8 @@ def _main_runtime(case: MainCase, world: _World) -> AgentRuntime:
     # 执行体的每个时点经记账网关：执行真实的事务脚本，记下脚本名、围栏、提交与提示。
     uow = RecordingUnitOfWork(world.record, _FakeSyncDb(world), bus)
     bind_test_execution(runtime, uow, bus, _OWNER)
-    # 人工交互的决定是请求路径上的写脚本（不属于任何执行），同样经记账网关。
-    runtime.unit_of_work = lambda _bus: uow  # type: ignore[method-assign]
+    # 人工交互的决定是请求路径上的写脚本（不属于任何执行，经运行时的请求网关），同样经记账网关。
+    runtime.requests = uow
     return runtime
 
 

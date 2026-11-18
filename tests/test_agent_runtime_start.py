@@ -91,8 +91,7 @@ def _runtime(log: _Log, service: _SessionService) -> AgentRuntime:
     runtime.sessions = service
     runtime.hints = _Hints(log)
     runtime.bus = object()
-    opener = _OpenUow(log)
-    runtime.unit_of_work = lambda bus: opener
+    runtime.requests = _OpenUow(log)
     # _launch 只读这两个属性搭后台闭包；fake launch 不执行 body，不会真打开会话或重建运行时。
     runtime._session_factory = object()
     runtime._rebuild = object()
@@ -228,7 +227,7 @@ def _resume_runtime(
     runtime = _runtime(log, _SessionService(log))
     runtime.bus = object()
     runtime.tools = object()
-    runtime.unit_of_work = lambda bus: _DecisionUow(log, decided)
+    runtime.requests = _DecisionUow(log, decided)
 
     async def cursor(turn_id: Any) -> str:
         log.calls.append("cursor")
@@ -249,7 +248,7 @@ def _resume_runtime(
 async def test_start_resume_records_decision_without_claiming_or_launching(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """决定（§11.2）：先结束鉴权读事务，事件流游标在决定之前取，决定脚本经网关提交后立即返回；不认领租约、
+    """决定（§11.2）：请求不持有会话，事件流游标在决定之前取，决定脚本经请求网关提交后立即返回；不认领租约、
     不启动执行（调度器认领已决定的回合），跟随方从决定时的 offset 之后接着看。"""
     log, ended = _Log(), []
     turn_id = uuid4()
@@ -257,7 +256,7 @@ async def test_start_resume_records_decision_without_claiming_or_launching(
 
     handle = await runtime.start_resume(42, uuid4(), "tool_approval", {"decision": "allow_once"})
 
-    assert log.calls == ["commit", "read:interaction_turn", "cursor", "write:decide_interaction"]
+    assert log.calls == ["read:interaction_turn", "cursor", "write:decide_interaction"]
     assert (handle.turn_id, handle.session_id, handle.start_offset) == (turn_id, 42, 17)
     assert (handle.start_cursor, handle.follow, handle.input_id) == ("9-0", "next_run", None)
     assert ended == []

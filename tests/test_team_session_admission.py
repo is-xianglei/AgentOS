@@ -20,6 +20,7 @@ from runtime.agent import AgentRuntime
 from session import api as session_api
 from session.schemas import SessionSendMessageRequest
 from session.service import SessionService
+from tests.fixtures.request_uow import ScriptGateway
 from tests.fixtures.run_sync_session import RunSyncSession
 
 pytestmark = pytest.mark.anyio
@@ -46,16 +47,16 @@ def _install_session_lookup(monkeypatch: pytest.MonkeyPatch, session: Any) -> No
 
     monkeypatch.setattr(SessionService, "require_write_access", require_write_access)
     # SSE 跟随与本测试无关，直接返回执行句柄。
-    monkeypatch.setattr(session_api, "follow_execution", lambda handle: handle)
+    monkeypatch.setattr(session_api, "follow_execution", lambda handle, read: handle)
     monkeypatch.setattr(session_api, "sse_response", lambda handle: handle)
 
 
 async def _send(body: dict[str, Any], chat: _ChatRecorder) -> Any:
     payload = SessionSendMessageRequest.model_validate(body)
-    db: Any = RunSyncSession()
+    uow: Any = ScriptGateway()
     user: Any = _USER
     agent_service: Any = chat
-    return await session_api.send_message(payload, db, user, _WORKSPACE_ID, agent_service)
+    return await session_api.send_message(payload, uow, user, _WORKSPACE_ID, agent_service)
 
 
 # ---------- 发消息接口 ----------
@@ -435,8 +436,7 @@ def _start_runtime(log: _Log) -> AgentRuntime:
     runtime._session_factory = object()
     runtime._rebuild = object()
     runtime.bus = object()
-    opener = _OpenUow(log)
-    runtime.unit_of_work = lambda bus: opener
+    runtime.requests = _OpenUow(log)
     return runtime
 
 

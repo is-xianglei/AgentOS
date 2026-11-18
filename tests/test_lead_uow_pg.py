@@ -398,10 +398,13 @@ async def _listed(env: TeamPg, turn_id: uuid.UUID) -> list[Any]:
     """经消息列表接口读本回合的消息（in_flight 按租约现算，stream_offset 是落库水位）。"""
     request = SimpleNamespace(state=SimpleNamespace(request_id="lead-uow"))
     user = SimpleNamespace(id=env.user_id)
-    async with env.sessions() as db:
-        response = await session_api.list_messages(
-            env.session_id, request, db, user, env.workspace_id  # type: ignore[arg-type]
-        )
+    response = await session_api.list_messages(
+        env.session_id,
+        request,  # type: ignore[arg-type]
+        env.harness().detached_uow(),
+        user,  # type: ignore[arg-type]
+        env.workspace_id,
+    )
     return [message for message in response["data"] if message.turn_id == turn_id]
 
 

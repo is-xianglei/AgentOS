@@ -42,7 +42,7 @@ from session.models import SessionRecord, SessionTurnRecord
 from session.actions import DatabaseSessionStore
 from session.repository import SessionRepository
 from session.service import SessionService
-from tests.fixtures.harness_factory import RecordingHints
+from tests.fixtures.harness_factory import RecordingHints, RequestPathBus
 from tests.fixtures.lead_turns import LeaseTestStore
 from tests.fixtures.shared_uow import SharedConnectionUnitOfWork
 from tools.service import LedgerCall, ToolService
@@ -427,7 +427,7 @@ async def test_cross_process_cancel_restores_partial_from_snapshot(
             await store.finish_turn_execution(session_id, turn_id, owner, partial=[])
     assert len(await _rows(shared, session_id)) == 4
 
-    frames = [frame async for frame in turn_follow.subscribe_turn(turn_id)]
+    frames = [frame async for frame in turn_follow.subscribe_turn(turn_id, SharedConnectionUnitOfWork(shared.session).read)]
     assert [frame["type"] for frame in frames] == ["run_snapshot", "run_end"]
     snapshot = frames[0]["state"]
     assert (snapshot["status"], snapshot["cancelled"], snapshot["interaction"]) == (
@@ -640,11 +640,11 @@ async def _suspend(shared: _Shared, ids, store) -> tuple[int, uuid.UUID, uuid.UU
 
 
 def _interaction_runtime(shared: _Shared, ids) -> AgentRuntime:
-    """交互取消只用到工作单元网关（共享测试连接上的替身）;不构造 LLM 客户端。"""
+    """交互取消只用到请求网关（共享测试连接上的替身，交回事件即断言失败）;不构造 LLM 客户端。"""
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.user_id, runtime.workspace_id = ids
     runtime.bus = NullStreamBus()
-    runtime.unit_of_work = lambda bus: SharedConnectionUnitOfWork(shared.session, bus)
+    runtime.requests = SharedConnectionUnitOfWork(shared.session, RequestPathBus())
     return runtime
 
 
@@ -682,7 +682,7 @@ async def test_interaction_cancel_writes_cancelled_run_end(
     }
     assert await _has_ttl(store, turn_id)
     # 取消之后才订阅的客户端拿到正确快照。
-    frames = [frame async for frame in turn_follow.subscribe_turn(turn_id)]
+    frames = [frame async for frame in turn_follow.subscribe_turn(turn_id, SharedConnectionUnitOfWork(shared.session).read)]
     assert [frame["type"] for frame in frames] == ["run_snapshot", "run_end"]
     state = frames[0]["state"]
     assert (state["status"], state["cancelled"], state["interaction"]) == (

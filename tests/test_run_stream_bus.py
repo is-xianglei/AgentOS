@@ -11,6 +11,7 @@ from core.events import ORCHESTRATOR_ACTOR, BlockType, RunEvent, StreamEvent, su
 from core.run_state import TurnState, fold_all, restore
 from harness.app.session_port import TurnExecutionState
 from runtime import turn_follow
+from runtime.scripts import follow as follow_scripts
 
 pytestmark = pytest.mark.anyio
 
@@ -151,15 +152,16 @@ async def test_subscription_resends_snapshot_after_maxlen_trim(
     bus = RunStreamBus(store, str(turn_id), _Offsets(counter), TurnState())
     finished = False
 
-    async def _execution(_turn_id):
+    async def _read(script, _turn_id):
+        """跟随方探测执行状态的读入口替身：不连数据库，按本测试的写入进度给出状态。"""
+        assert script is follow_scripts.turn_execution
         return TurnExecutionState(turn_id, _SID, "completed", not finished, counter.last)
 
     monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: store)
-    monkeypatch.setattr(turn_follow, "_turn_execution", _execution)
     monkeypatch.setattr(turn_follow, "STREAM_BLOCK_MS", 200)
     await bus.emit(RunEvent.run_started(str(turn_id), _SID))
     await bus.emit(StreamEvent.turn_start(_LEAD, _SID))
-    subscriber = turn_follow.subscribe_turn(turn_id)
+    subscriber = turn_follow.subscribe_turn(turn_id, _read)
     first = await anext(subscriber)
 
     # 订阅方停在快照游标处不读,写入方写到远超 MAXLEN,Stream 头部越过游标。

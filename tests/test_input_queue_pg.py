@@ -559,9 +559,10 @@ async def test_resumed_turn_does_not_rerun_prompt_hook(
     assert (await _turn(env, first.turn_id)).status == "completed"
 
 
-async def _follow(handle: ExecutionHandle) -> list[dict[str, Any]]:
-    """发言接口的流：收集到流结束为止的全部帧。"""
-    return [frame async for frame in turn_follow.follow_execution(handle)]
+async def _follow(env: TeamPg, handle: ExecutionHandle) -> list[dict[str, Any]]:
+    """发言接口的流：收集到流结束为止的全部帧；跟随时的探测经本测试的请求网关读。"""
+    read = env.harness().detached_uow().read
+    return [frame async for frame in turn_follow.follow_execution(handle, read)]
 
 
 def _frames_of(frames: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
@@ -582,7 +583,7 @@ async def test_injected_stream_switches_to_successor_that_claims_input(
         if call == 1:
             handle = await _admit(env, "再补一句")
             handles.append(handle)
-            followers.append(asyncio.create_task(_follow(handle)))
+            followers.append(asyncio.create_task(_follow(env, handle)))
 
     llm = _ScriptedLLM(_text("答完了"), _text("补充也答了"), before=before)
     first = await _admit(env, "问题", llm)
@@ -622,7 +623,7 @@ async def test_injected_stream_ends_with_turn_that_claims_input(
 
     async def before(call: int) -> None:
         if call == 1:
-            followers.append(asyncio.create_task(_follow(await _admit(env, "顺便看看上海"))))
+            followers.append(asyncio.create_task(_follow(env, await _admit(env, "顺便看看上海"))))
 
     llm = _ScriptedLLM(_calls(_echo("e1", "北京")), _text("两地都晴"), before=before)
     first = await _admit(env, "北京天气怎么样", llm)
