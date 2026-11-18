@@ -7,7 +7,8 @@ team_pg 搭法（真实提交、结束物理删除、测试连接 lock_timeout 3
 - 至多一次：同一决定并发提交两次只生效一次（另一个按重放返回）、不同决定并发时后到者 409；重复插入意图撞唯一键；
   已批准的调用 CAS 落空不再执行；
 - 取消与崩溃：执行已批准工具期间取消接口 2 秒内返回（F1）；工具执行中杀掉执行，never 工具不再执行、回合
-  needs_attention；挂起提交之后、收尾之前用户已决定时，收尾交出提示、下一次执行接着跑。
+  needs_attention；挂起提交之后、收尾之前用户已决定时，收尾交出提示、下一次执行接着跑；交互取消补写 run_end 期间
+  不持有事务。
 """
 
 import asyncio
@@ -31,7 +32,7 @@ from session.service import SessionService
 from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.lead_turns import LeaseTestStore, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg
+from tests.fixtures.team_pg import TeamPg, idle_in_transaction
 from tests.test_input_queue_pg import (
     LIMIT_SECONDS,
     _admit,
@@ -115,10 +116,9 @@ def _runtime(env: TeamPg, llm: Any) -> Any:
 async def _resolve(env: TeamPg, llm: Any, payload: dict[str, Any] | None = None) -> Any:
     """决定接口（AgentService.resume → start_resume）：返回跟随句柄。"""
     request_id = await _request_id(env)
-    async with env.sessions() as db:
-        return await _runtime(env, llm).start_resume(
-            env.session_id, request_id, "tool_approval", payload or _ALLOW
-        )
+    return await _runtime(env, llm).start_resume(
+        env.session_id, request_id, "tool_approval", payload or _ALLOW
+    )
 
 
 async def _ledger(env: TeamPg, turn_id: uuid.UUID) -> list[Any]:
@@ -238,10 +238,9 @@ async def test_concurrent_identical_decisions_take_effect_once(
     request_id = await _request_id(env)
 
     async def decide() -> Any:
-        async with env.sessions() as db:
-            return await _runtime(env, llm).decide(
-                env.session_id, request_id, "tool_approval", _ALLOW
-            )
+        return await _runtime(env, llm).decide(
+            env.session_id, request_id, "tool_approval", _ALLOW
+        )
 
     async with env.sessions() as holder:
         await holder.execute(
@@ -493,3 +492,30 @@ async def _running_with_suspension(env: TeamPg) -> uuid.UUID:
         await db.run_sync(lambda sync_db: suspend_turn(sync_db, request))
         await db.commit()
     return turn_id
+
+
+async def test_interaction_cancel_holds_no_transaction_while_writing_run_end(
+    env, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """交互取消经请求网关一次写：脚本提交之后才补写 run_end，补写（事件流 I/O）期间本测试的连接没有停在事务中；
+    回合 interrupted（interaction_cancelled），暂停点取消。"""
+    llm = _ScriptedLLM(_calls(_bash()))
+    turn_id = await _suspended(env, llm)
+    suspension_id = await env.scalar(
+        "SELECT id FROM runtime_suspensions WHERE session_id = :s", s=env.session_id
+    )
+    during: list[int] = []
+    original = agent_module.write_detached_run_end
+
+    async def write_run_end(*args: Any, **kwargs: Any) -> None:
+        during.append(await idle_in_transaction(env.engine, env.app_name))
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(agent_module, "write_detached_run_end", write_run_end)
+
+    await _runtime(env, llm).cancel_interaction(env.session_id, suspension_id)
+
+    turn = await _turn(env, turn_id)
+    assert (turn.status, turn.end_reason) == ("interrupted", "interaction_cancelled")
+    assert await _suspension_status(env) == "cancelled"
+    assert during == [0]
