@@ -9,7 +9,7 @@ content 形状（字符串、块数组、字典），经各类型的 ``to_conten
 存不下 ``\u0000``，工具读到二进制文件之类的输出会让整条写入失败。在构造入口替换，落库的与模型下一轮看到的是同一份。
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -344,3 +344,13 @@ def message_from_row(role: str, content: Any) -> Message:
     if role == "tool":
         return ToolResult.from_content(content)
     raise AgentException.message("未知的消息角色", {"role": role})
+
+
+def tool_use_ids(rows: Iterable[Mapping[str, Any]]) -> list[str]:
+    """按出现顺序列出一段中立消息（{role, content}）里 assistant 消息发起过的工具调用 ID。"""
+    ids: list[str] = []
+    for row in rows:
+        if row.get("role") != "assistant":
+            continue
+        ids.extend(call.id for call in AssistantMessage.from_content(row.get("content")).tool_calls)
+    return ids

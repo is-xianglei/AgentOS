@@ -32,7 +32,7 @@ from harness.app.tool_set import ToolSet
 from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
-from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
+from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, tool_use_ids
 from harness.domain.roles.teammate import Teammate, is_identity_block
 from harness.domain.tool import (
     ReconcileVerdict,
@@ -494,6 +494,8 @@ class TeammateRunner:
         assembler = TurnEventAssembler(
             actor, ref.session_id, turn_id=ref.activation_id, source_of=plan.policies.source_of
         )
+        # 已落库历史里用过的工具调用 ID 不再分给模型的新调用（续跑、跨激活时历史里已有）。
+        assembler.tool_ids.reserve(tool_use_ids(history_rows(history)))
         run = SubAgentLoopRun(
             session_id=ref.session_id,
             actor=actor,
@@ -511,7 +513,7 @@ class TeammateRunner:
             workspace_id=launch.workspace_id,
             allowed_skill_names=launch.allowed_skill_names,
         )
-        messages = [{"role": role, "content": content} for role, content in history]
+        messages = history_rows(history)
         if messages and not is_identity_block(messages[0].get("content")):
             # 读时修复：身份块缺失的旧历史在请求里补上，不改已落库的历史。
             messages.insert(0, {"role": "user", "content": teammate.identity_block()})
@@ -684,6 +686,10 @@ class TeammateRunner:
             shell_tmp_root=launch.spec.shell_tmp_root(Path(tempfile.gettempdir())),
             read=self.uow.read,
         )
+
+
+def history_rows(history: tuple[tuple[str, Any], ...]) -> list[dict[str, Any]]:
+    return [{"role": role, "content": content} for role, content in history]
 
 
 def _last_assistant(messages: list[dict[str, Any]]) -> int | None:

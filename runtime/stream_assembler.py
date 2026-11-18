@@ -2,7 +2,7 @@
 
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import replace
 from uuid import UUID
 
@@ -11,6 +11,43 @@ from core.events import Actor, StreamEvent
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 
 logger = logging.getLogger(__name__)
+
+# tool_calls.tool_use_id 的列宽；改写出的 ID 不超过它。
+TOOL_USE_ID_MAX_LENGTH = 128
+
+
+class ToolUseIds:
+    """一次运行里已经用过的 tool_use ID：模型给出重复的 ID 时改写成本运行内唯一的。
+
+    账本键 (run_id, caller_key, tool_use_id) 要求同一发起方在同一运行的多轮调用之间 ID 不重复
+    （docs/short-transaction-design.md §7.1）；部分 OpenAI 兼容网关每次响应都从 call_0 编号，测试替身也常复用
+    固定 ID，所以不能只靠网关。改写在事件发出之前完成，事件流、落库消息与工具结果用的是同一个 ID。
+    """
+
+    def __init__(self) -> None:
+        self._used: set[str] = set()
+
+    def reserve(self, ids: Iterable[str]) -> None:
+        """登记本运行此前已经落库的 ID（续跑、恢复时从历史读出）。"""
+        self._used.update(ids)
+
+    def claim(self, tool_use_id: str) -> str:
+        """登记一个模型给出的 ID，返回本运行内唯一的 ID（没有重复时原样返回）。"""
+        if tool_use_id not in self._used:
+            self._used.add(tool_use_id)
+            return tool_use_id
+        base = tool_use_id[: TOOL_USE_ID_MAX_LENGTH - 8]
+        suffix = 1
+        while f"{base}_{suffix}" in self._used:
+            suffix += 1
+        unique = f"{base}_{suffix}"
+        self._used.add(unique)
+        logger.warning(
+            "模型给出了本运行内重复的工具调用 ID，已改写，原 ID=%s 新 ID=%s",
+            tool_use_id,
+            unique,
+        )
+        return unique
 
 
 class TurnEventAssembler:
@@ -51,6 +88,10 @@ class TurnEventAssembler:
         self._source_of = source_of
         # turn 级游标:跨 consume 调用累加,保证 index 全 turn 连号。
         self._next_index = 0
+        # 本运行已用过的 tool_use ID,跨 consume 调用累加,重复的在发出事件前改写。
+        self.tool_ids = ToolUseIds()
+        # 单次 consume 内按 TOOL_USE 事件顺序记下的 (模型给的 ID, 实际 ID),终局结果据此对齐。
+        self._renamed: list[tuple[str, str]] = []
         # 以下三项均为单次 consume 的调用内状态,进入 consume 时重置。
         self._ref_to_index: dict[int, int] = {}
         self._open: set[int] = set()
@@ -77,6 +118,7 @@ class TurnEventAssembler:
         self._ref_to_index = {}
         self._open = set()
         self._last_result = None
+        self._renamed = []
         # TTFT 观测:起点与标志位都是单次 consume 的局部变量,不挂 self,
         # 避免污染装配器唯一的跨调用状态(块 index)。
         stream_started_at = time.perf_counter()
@@ -134,6 +176,10 @@ class TurnEventAssembler:
                         {"block_ref": event.block_ref},
                     )
                 tool = event.tool
+                unique_id = self.tool_ids.claim(tool.id)
+                self._renamed.append((tool.id, unique_id))
+                if unique_id != tool.id:
+                    tool = replace(tool, id=unique_id)
                 if self._source_of is not None:
                     source = self._source_of(tool.name)
                     if source is not None:
@@ -164,7 +210,7 @@ class TurnEventAssembler:
             if event.kind is ModelEventKind.TURN_RESULT:
                 if event.result is None:
                     raise AgentException.message("LLM 流的 TURN_RESULT 事件缺少终局结果")
-                self._last_result = event.result
+                self._last_result = self._align_tool_ids(event.result)
                 continue
 
             # 无静默兜底:未知事件种类说明 provider 实现有错,必须立刻暴露。
@@ -185,6 +231,31 @@ class TurnEventAssembler:
             for index in sorted(self._open):
                 yield StreamEvent.block_stop(self._actor, self._session_id, index)
             self._open.clear()
+
+    def _align_tool_ids(self, result: ModelTurnResult) -> ModelTurnResult:
+        """终局结果里的工具调用按出现顺序对上已发出的 tool_use 事件，ID 与事件一致。
+
+        没有对应事件的调用（provider 只在终局结果里给出）同样登记，保证本运行内唯一。
+        """
+        pending = list(self._renamed)
+        calls = []
+        changed = False
+        for call in result.tool_calls:
+            unique_id: str | None = None
+            for position, (original, assigned) in enumerate(pending):
+                if original == call.id:
+                    unique_id = assigned
+                    del pending[position]
+                    break
+            if unique_id is None:
+                unique_id = self.tool_ids.claim(call.id)
+            if unique_id != call.id:
+                call = replace(call, id=unique_id)
+                changed = True
+            calls.append(call)
+        if not changed:
+            return result
+        return replace(result, tool_calls=calls)
 
     def _require_index(self, event: ModelStreamEvent) -> int:
         """查 block_ref 的全局 index 映射;无映射时抛错(丢弃等于静默丢内容)。"""

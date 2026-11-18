@@ -14,6 +14,7 @@ import pytest
 from core.errors import AgentException
 from core.events import ORCHESTRATOR_ACTOR, BlockType, ToolInfo, Usage, subagent_actor
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
+from harness.domain.messages import ToolCall
 from runtime.stream_assembler import TurnEventAssembler
 
 pytestmark = pytest.mark.anyio
@@ -288,3 +289,79 @@ async def test_usage_carried_in_turn_result() -> None:
         ],
     )
     assert assembler.last_result.usage == usage
+
+
+# ---------- 运行内 tool_use ID 唯一（docs/short-transaction-design.md §7.1） ----------
+
+
+def _call_zero_response(*names: str) -> list[ModelStreamEvent]:
+    """模拟每次响应都从 call_0 编号的网关：同一响应里按 call_0、call_1… 给 ID。"""
+    events: list[ModelStreamEvent] = []
+    calls = []
+    for ref, name in enumerate(names):
+        tool = ToolInfo(id=f"call_{ref}", name=name, input={"n": ref})
+        events += [_block_start(ref, BlockType.TOOL_USE), _tool_use(ref, tool)]
+        calls.append(ToolCall(id=tool.id, tool_name=name, arguments={"n": ref}))
+    events.append(_turn_result(tool_calls=calls, stop_reason="tool_use"))
+    return events
+
+
+def _tool_ids(events: list[dict[str, Any]]) -> list[str]:
+    return [event["tool"]["id"] for event in events if event["type"] == "tool_use"]
+
+
+async def test_gateway_numbering_from_call_zero_is_rewritten_across_calls() -> None:
+    """每次响应都从 call_0 编号：第二轮起重复的 ID 在发出事件前改写，终局结果与事件一致、整轮唯一。"""
+    assembler = _new_assembler()
+    first = await _collect(assembler, _call_zero_response("echo", "Weather"))
+    first_result = [call.id for call in assembler.last_result.tool_calls]
+    second = await _collect(assembler, _call_zero_response("echo", "Weather"))
+    second_result = [call.id for call in assembler.last_result.tool_calls]
+
+    assert _tool_ids(first) == first_result == ["call_0", "call_1"]
+    assert _tool_ids(second) == second_result == ["call_0_1", "call_1_1"]
+    # 入参与工具名不受改写影响。
+    assert [call.tool_name for call in assembler.last_result.tool_calls] == ["echo", "Weather"]
+    assert [call.arguments for call in assembler.last_result.tool_calls] == [{"n": 0}, {"n": 1}]
+
+
+async def test_duplicate_id_within_one_response_is_rewritten() -> None:
+    """同一响应里两个调用同 ID：第二个改写，终局结果按出现顺序对上事件。"""
+    assembler = _new_assembler()
+    tool = ToolInfo(id="dup", name="echo", input={})
+    events = await _collect(
+        assembler,
+        [
+            _block_start(0, BlockType.TOOL_USE),
+            _tool_use(0, tool),
+            _block_start(1, BlockType.TOOL_USE),
+            _tool_use(1, tool),
+            _turn_result(
+                tool_calls=[
+                    ToolCall(id="dup", tool_name="echo"),
+                    ToolCall(id="dup", tool_name="echo"),
+                ],
+                stop_reason="tool_use",
+            ),
+        ],
+    )
+    assert _tool_ids(events) == ["dup", "dup_1"]
+    assert [call.id for call in assembler.last_result.tool_calls] == ["dup", "dup_1"]
+
+
+async def test_reserved_ids_from_history_are_not_reused() -> None:
+    """续跑或恢复时历史里已有的 ID 先登记，新响应撞上的同样改写；没撞上的原样保留。"""
+    assembler = _new_assembler()
+    assembler.tool_ids.reserve(["call_0", "call_0_1"])
+    events = await _collect(assembler, _call_zero_response("echo", "Weather"))
+    assert _tool_ids(events) == ["call_0_2", "call_1"]
+    assert [call.id for call in assembler.last_result.tool_calls] == ["call_0_2", "call_1"]
+
+
+async def test_tool_ids_tracked_per_assembler() -> None:
+    """登记跟着装配器（一次运行一个），另一次运行从头开始。"""
+    first = _new_assembler()
+    await _collect(first, _call_zero_response("echo"))
+    other = _new_assembler()
+    events = await _collect(other, _call_zero_response("echo"))
+    assert _tool_ids(events) == ["call_0"]

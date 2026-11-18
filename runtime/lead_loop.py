@@ -35,7 +35,7 @@ from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
-from harness.domain.messages import UserMessage
+from harness.domain.messages import UserMessage, tool_use_ids
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.roles.assistant import Assistant
 from model_service.policy import TURBO_MAX_ITERATIONS
@@ -258,6 +258,8 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             self._additional_context,
             rendered_memories=self._rendered_memories,
         )
+        # 本回合已落库的工具调用（恢复人工交互时含挂起前的）占用的 ID 不再分给模型的新调用。
+        self._assembler.tool_ids.reserve(tool_use_ids(current))
         if compact:
             history = await deps.compaction.maybe_compact(
                 self._session_id,
