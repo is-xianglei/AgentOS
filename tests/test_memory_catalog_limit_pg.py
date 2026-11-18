@@ -98,8 +98,33 @@ class _FakeLLM:
         )
 
 
-async def _no_lookup(*args: Any) -> Any:
-    raise AssertionError("召回选择器用注入的模型替身，不解析端点")
+class _NoModels:
+    """模型解析器替身：召回选择器与 Memory Job 都用注入的模型替身，不解析端点。"""
+
+    async def resolve(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("召回选择器用注入的模型替身，不解析端点")
+
+    async def for_frozen_job(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Memory Job 用注入的模型替身，不解析端点")
+
+
+class _SharedGateway:
+    """不属于任何执行的网关替身：脚本在夹具的会话里执行，commit 只释放 SAVEPOINT（共享连接、外层事务回滚）。"""
+
+    def __init__(self, shared: "_Shared") -> None:
+        self._shared = shared
+
+    async def write(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        async with self._shared.session() as db:
+            value = await db.run_sync(lambda sync_db: script(sync_db, *args, **kwargs))
+            await db.commit()
+        return value
+
+    async def read(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        async with self._shared.session() as db:
+            value = await db.run_sync(lambda sync_db: script(sync_db, *args, **kwargs))
+            await db.rollback()
+        return value
 
 
 class _RecordingBus:
@@ -241,7 +266,8 @@ async def _extract_turn(shared: _Shared, ids, session_id: int, llm: _FakeLLM) ->
         job_id = job.id
 
     runner = MemoryJobRunner(
-        session_factory=shared.session,
+        uow=_SharedGateway(shared),
+        models=_NoModels(),
         llm=llm,
         claim_scope=(workspace_id, user_id),
     )
@@ -351,7 +377,7 @@ async def _run_turn(
     # 执行体的每个时点经夹具的工作单元（共享连接、SAVEPOINT）；运行时自己的会话只在准备阶段读配置，
     # 不持有夹具的连接锁（执行是单任务顺序的，同一连接上的 SAVEPOINT 不会交错）。
     uow = SharedConnectionUnitOfWork(shared.session, bus)
-    memory = BuiltinMemoryProvider(uow, _no_lookup)
+    memory = BuiltinMemoryProvider(uow, _SharedGateway(shared), _NoModels())
     memory.recall_runner.llm = scenario.llm
     with caplog.at_level(logging.ERROR, logger="runtime.lead"):
         db = AsyncSession(
@@ -474,7 +500,8 @@ async def _run_dream(shared: _Shared, ids, llm: _FakeLLM) -> MemoryJobRecord:
             raise _SetupError(f"真实门控应恰好入队 1 个 Dream Job，实际 {len(jobs)} 个")
         job_id = jobs[0].id
     runner = MemoryJobRunner(
-        session_factory=shared.session,
+        uow=_SharedGateway(shared),
+        models=_NoModels(),
         llm=llm,
         claim_scope=(workspace_id, user_id),
     )

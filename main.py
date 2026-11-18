@@ -42,8 +42,10 @@ async def lifespan(app: FastAPI):
     # (过期的按最后提交的阶段续跑,遗留的无租约回合与恢复中途失联的交互就地收尾)。
     scheduler = run_scheduler()
     scheduler.start(default_harness().team_runtime())
-    # 每个进程各跑一个 Memory Worker:Job 靠 SKIP LOCKED 认领,保留清理靠 Redis 周期锁只跑一份。
-    start_memory_worker()
+    # 每个进程各跑一个 Memory Worker:Job 靠 SKIP LOCKED 认领,保留清理靠 Redis 周期锁只跑一份;
+    # 每段经不属于任何执行的网关提交,模型解析器由组装根给出。
+    harness = default_harness()
+    start_memory_worker(harness.detached_uow(), harness.model_resolver())
     try:
         yield
     finally:

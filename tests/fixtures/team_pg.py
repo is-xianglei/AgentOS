@@ -148,6 +148,24 @@ async def open_transactions(probe: AsyncEngine, app_name: str) -> list[tuple[int
         return [(row.pid, row.state) for row in await conn.execute(sql, {"app": app_name})]
 
 
+# 判定「持着事务等待」的空闲下限：合法的事务脚本只在两条语句之间短暂空闲（毫秒级），超过这个时长才算挂着事务等别的。
+HELD_IDLE_MS = 50
+
+
+async def idle_in_transaction(engine: AsyncEngine, app_name: str) -> int:
+    """本测试的连接里停在事务中超过 HELD_IDLE_MS 的个数（共享库里另有别的连接，只按 application_name 查）。
+
+    探测与被测的短事务并发时，瞬时快照可能落在某个读脚本的两条语句之间；那不是「持着事务等待」，按空闲时长排除。
+    """
+    sql = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = :app "
+        "AND state = 'idle in transaction' "
+        "AND clock_timestamp() - state_change > make_interval(secs => :held / 1000.0)"
+    )
+    async with engine.connect() as conn:
+        return int((await conn.execute(sql, {"app": app_name, "held": HELD_IDLE_MS})).scalar())
+
+
 async def seed_user_session(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int, int]:
     suffix = uuid.uuid4().hex[:12]
     async with sessions() as db:
@@ -317,6 +335,7 @@ __all__ = [
     "apply_tool",
     "cleanup",
     "history",
+    "idle_in_transaction",
     "insert_tool_call",
     "member_activation",
     "open_transactions",

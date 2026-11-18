@@ -535,6 +535,23 @@ def read_provider_endpoint(db: Session, workspace_id: int, provider_id: str) -> 
     return ProviderEndpoint.of(ModelService(db).require_provider(workspace_id, provider_id))
 
 
+def select_model_endpoint(
+    db: Session,
+    workspace_id: int,
+    user_id: int | None,
+    provider_id: str | None,
+    scenario: str,
+) -> ProviderEndpoint | None:
+    """读脚本：一次模型解析选中的工作区端点（选择顺序见 ModelService.select_provider）；工作区没有可用配置时为 None。
+
+    模型解析器（harness/adapters/models/resolver.py）经它读配置，读完事务即结束，建客户端在事务之外。
+    """
+    record = ModelService(db).select_provider(workspace_id, user_id, provider_id, scenario)
+    if record is None:
+        return None
+    return ProviderEndpoint.of(record)
+
+
 def record_provider_test(
     db: Session, workspace_id: int, endpoint: ProviderEndpoint, success: bool
 ) -> None:

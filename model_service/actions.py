@@ -23,7 +23,6 @@ from harness.app.ports import Effort, ResolvedModel, error_type_name
 from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
-from model_service.models import ModelProviderRecord
 from model_service.policy import REASONING_KEYS, reasoning_capabilities, validate_reasoning_config
 from model_service.schemas import (
     ModelProbeRequest,
@@ -110,22 +109,11 @@ def validate_provider(payload: ModelProviderInput, key: str) -> None:
 def build_model(endpoint: ProviderEndpoint, effort: Effort | None) -> ResolvedModel:
     """按端点配置构造模型客户端及其默认调用参数，effort 为请求的思考强度。
 
-    构造细节在模型适配层，它收供应商记录：这里按端点值现建一个不入会话的临时记录交给它。
-    局部导入：模型服务域的模块加载不依赖适配层（阶段 7 由组装根收拢）。
+    构造细节在模型适配层；局部导入：模型服务域的模块加载不依赖适配层。
     """
     from harness.adapters.models.builder import build_resolved_model
 
-    record = ModelProviderRecord(
-        provider_id=endpoint.provider_id,
-        workspace_id=endpoint.workspace_id,
-        provider=endpoint.provider,
-        provider_type=endpoint.provider_type,
-        base_url=endpoint.base_url,
-        api_key=endpoint.api_key,
-        model_name=endpoint.model_name,
-        extra_config=dict(endpoint.extra_config),
-    )
-    return build_resolved_model(record, effort)
+    return build_resolved_model(endpoint, effort)
 
 
 async def ping(record: ProviderEndpoint) -> ModelTestResponse:

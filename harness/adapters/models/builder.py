@@ -1,4 +1,4 @@
-"""按工作区模型配置（ModelProviderRecord）构造模型客户端与解析结果。
+"""按工作区模型端点（ProviderEndpoint，读脚本交回的值对象）构造模型客户端与解析结果。
 
 档位收敛（normalize_effort）在这里对每个 Effort 预先算好，写成客户端的档位映射表：
 收敛规则属于模型服务域（model_service.policy），与端点配置一起在构造时一次落定，
@@ -11,12 +11,12 @@ from harness.adapters.models.anthropic_client import AnthropicClient
 from harness.adapters.models.openai_client import OpenAIClient
 from harness.adapters.models.reasoning import ReasoningLevels, ThinkingLevel
 from harness.app.ports import Effort, ModelSettings, ResolvedModel
-from model_service.models import ModelProviderRecord
 from model_service.policy import (
     normalize_effort,
     reasoning_capabilities,
     resolve_thinking_protocol,
 )
+from model_service.service import ProviderEndpoint
 
 # 工作区端点统一的 SDK 重试与超时：模型服务配置里没有这两项，沿用既有取值。
 _WORKSPACE_MAX_RETRIES = 1
@@ -45,8 +45,8 @@ def reasoning_levels(extra_config: dict[str, Any]) -> ReasoningLevels:
     return ReasoningLevels(levels)
 
 
-def build_model_client(record: ModelProviderRecord) -> AnthropicClient | OpenAIClient:
-    """按工作区模型配置构造客户端：Anthropic 走原生协议，其余供应商走 OpenAI 兼容协议。"""
+def build_model_client(record: ProviderEndpoint) -> AnthropicClient | OpenAIClient:
+    """按工作区模型端点构造客户端：Anthropic 走原生协议，其余供应商走 OpenAI 兼容协议。"""
     extra = record.extra_config or {}
     if record.provider == "anthropic":
         return AnthropicClient(
@@ -70,7 +70,7 @@ def build_model_client(record: ModelProviderRecord) -> AnthropicClient | OpenAIC
     )
 
 
-def build_resolved_model(record: ModelProviderRecord, effort: Effort | None) -> ResolvedModel:
+def build_resolved_model(record: ProviderEndpoint, effort: Effort | None) -> ResolvedModel:
     """构造客户端并带上该端点的默认调用参数：模型名取配置，思考强度按调用方请求。
 
     effort 为 None 时按 fast 处理（见 ReasoningLevels.level），工作区端点没有独立的默认思考开关。

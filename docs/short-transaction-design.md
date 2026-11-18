@@ -158,7 +158,11 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
   （MemoryJobRunner、MemoryRetentionRunner）、模型调用、读取段的端点解析（prepare_extraction / prepare_dream，解析器夹在
   两段同步调用之间）以及 Memory Worker 与 Redis 周期锁（原 `worker.py`、`maintenance_lock.py`）并入
   `memory/jobs/actions.py`，各段数据部分是 MemoryJobService 的同步方法；入队与 Dream 门控要的 .env 场景模型名由动作层传入
-  `resolve_scenario_model`（数据层不导入适配层，只在工作区没配模型服务时调用）。导出的独立 REPEATABLE READ 会话挪进
+  `resolve_scenario_model`（数据层不导入适配层，只在工作区没配模型服务时调用）。第 10 步：每一段改为 `memory/jobs/service.py`
+  末尾的一个事务脚本（claim_jobs、load_extraction_source、read_dream_model、freeze_dream、finish_extraction、finish_dream、
+  record_job_failure、release_worker_leases、cleanup_retention），经不属于任何执行的网关提交；模型端点的解析不再夹在读取事务里：
+  提取是「读脚本取来源 → 事务外解析」，Dream 是「读脚本预检（只读校验租约、Job、输入上限）→ 事务外解析 → 一次写加锁重读并冻结快照」，
+  报错先后不变。Runner 收网关与组装根注入的模型解析器，Worker 的 lifespan 启停、Redis 周期锁与关闭交还租约不变。导出的独立 REPEATABLE READ 会话挪进
   `memory/actions.py`（第 10 步改为读脚本 `memory.service.export_memories`，网关的读本来就是 REPEATABLE READ 快照，`memory/actions.py` 删除）。提取任务读会话改经 `SessionService` 的 get / get_turn / list_messages_for_extraction。
   批次 E：`TeamService` 改同步、不再持有 bus，`claim_task` 交回 TaskClaim，队友运行器（`runtime/subagent.py` 的
   `_try_claim_tasks`）在原位置发出任务快照；激活围栏的 `lock_activation_lease` 并入 `TeamRepository`，`fence_activation`
@@ -1143,7 +1147,7 @@ Workflow 回合逐步落库与续跑：
 | SessionStore 及窄端口（`harness/app/session_port.py`） | 运行时经它读写会话，绑定 AsyncSession | 退役：运行时经网关执行 `runtime/scripts/` 的脚本，脚本直接用各域 Service；测试替身挪到网关层。第 8 步：人工交互路径改走事务脚本，`lock_required`、`ensure_interaction_resumable`、`claim_turn_lease`、`lock_owned_turn`、`cancel_interaction_turn`、`release_turn_for_detached_end` 从端口删除；前置提交加了 `message_mode`（发言提交前的读）与 `input_turn`（发言接口按输入跟随）。第 9 步：Workflow 执行体与子代理运行器改走工作单元网关，`runtime_model_options`（`SessionOptionsReader`）、`get_turn`、`get_turn_required`、`started_text`、`complete_workflow_turn`、`fail_workflow_turn` 与 `StoredTurn` 从端口删除 |
 | LeadInbox、TeamMailbox（`harness/app/ports.py`） | 收件随调用方事务；团队写入自开短事务 + 后台唤醒 | 退役：收件是轮次边界脚本，团队写工具是事务型工具。第 5 步已删 TeamMailbox（`Harness.team_mailbox`）；第 7 步已删 LeadInbox 与过渡的 LeadWaker（`Harness.lead_inbox`、`Harness.lead_waker`） |
 | MemoryProvider | 见 §12 | recall / inherited 自管；on_turn_completed 同步、在终态脚本里 |
-| ModelResolver | 按会话构造（`harness/bootstrap.py:194`） | 不绑会话：resolve 内部用读脚本取工作区模型配置，再建客户端。第 9 步：组装根加 `model_resolver()`（每次独立短会话查完即关），子代理运行器用它；请求路径与 lead 准备阶段仍按会话构造，第 10 步统一 |
+| ModelResolver | 按会话构造（`harness/bootstrap.py:194`） | 不绑会话：resolve 内部用读脚本取工作区模型配置，再建客户端。第 9 步：组装根加 `model_resolver()`（每次独立短会话查完即关），子代理运行器用它；请求路径与 lead 准备阶段仍按会话构造。第 10 步统一成唯一形态：`DatabaseModelResolver(read)` 收读脚本入口，经读脚本 `model_service.service.select_model_endpoint` 取端点值对象（`ProviderEndpoint`，构造器 `build_resolved_model` 随之改收它），读完事务即结束、建客户端在事务之外；Harness.models 是 `Callable[[ScriptReader], ModelResolver]`，`Harness.model_resolver()` 用不属于任何执行的网关的 read 构造，回合配置、准入校验、子代理、记忆选择器与 Memory Job 共用。删除 `_ShortSessionModels` 与 `ModelLookup`（记忆选择器改收 ModelResolver） |
 | SubAgentLauncher.run | 无围栏 | 加 `fence: RunFence`；第 9 步实现时另加 `bus: RunBus`（子运行的写失租时经它停止父执行）与 `parent: ToolCallKey`（父调用，运行记录指回它），去掉 `parent_turn_id`（即 `fence.run_id`） |
 | CompactSnapshotWriter | 绑会话的写入器 | 运行时交给 ContextCompaction 的条件写回回调（§12） |
 | Harness 字段（`harness/bootstrap.py:190-204`） | sessions、memory、models、permissions、lead_inbox 是 `Callable[[AsyncSession], …]`；`rebuild(db)` 闭包 | 不再收 AsyncSession；加 `unit_of_work(bus)`、`scheduler`；删 `rebuild` |

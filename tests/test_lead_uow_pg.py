@@ -590,7 +590,7 @@ async def test_recall_is_frozen_once_and_read_back_when_the_turn_resumes(
 ) -> None:
     monkeypatch.setattr(settings, "memory_recall_rollout_percent", 100)
     selector = _Selector(await _seed_memory(env))
-    harness = env.harness(models=lambda db: _SelectorModels(selector))
+    harness = env.harness(models=lambda read: _SelectorModels(selector))
     hang = _Hang("写到一半")
     first = _ScriptedLLM(hang)
     turn_id = await _start(env, first, harness=harness)

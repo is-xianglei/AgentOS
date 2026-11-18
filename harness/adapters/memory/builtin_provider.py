@@ -2,7 +2,7 @@
 
 召回包装 MemoryRecallRunner（按回合冻结召回结果，子代理只读继承），事务脚本经本执行的工作单元网关执行；
 回合写入在回合终态脚本的事务里同步登记提取任务（MemoryJobService，SAVEPOINT 隔离失败），提交后就地执行
-（MemoryJobRunner）。memory 域内部的 Worker、Dream、保留清理与管理接口属于内置实现自己的功能，不经过这里；
+（MemoryJobRunner，逐段经不属于任何执行的网关提交）。memory 域内部的 Worker、Dream、保留清理与管理接口属于内置实现自己的功能，不经过这里；
 提交后只负责唤醒本进程的 Memory Worker（随 lifespan 启动），不管理它的生命周期。
 """
 
@@ -15,11 +15,11 @@ from sqlalchemy.orm import Session
 from core.config import settings
 from harness.adapters.models.factory import resolve_scenario_model
 from harness.app.memory_port import MemoryProvider
-from harness.app.uow_port import RunFence, UnitOfWork
+from harness.app.ports import ModelResolver
+from harness.app.uow_port import DetachedUnitOfWork, RunFence, UnitOfWork
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
 from memory.jobs.actions import MemoryJobRunner, wake_memory_worker
 from memory.jobs.service import MemoryJobService
-from harness.app.ports import ModelLookup
 from memory.recall.actions import MemoryRecallRunner
 from memory.recall.service import FrozenMemory
 
@@ -35,10 +35,13 @@ def _recall(memory: FrozenMemory | None) -> MemoryRecall | None:
 
 
 class BuiltinMemoryProvider(MemoryProvider):
-    """内置记忆实现：召回与继承经本执行的工作单元网关，选择器端点经 resolve 解析。"""
+    """内置记忆实现：召回与继承经本执行的工作单元网关，选择器端点经 models 解析；提交后就地执行的提取任务
+    经 jobs（不属于任何执行的网关）逐段提交。"""
 
-    def __init__(self, uow: UnitOfWork, resolve: ModelLookup) -> None:
-        self.recall_runner = MemoryRecallRunner(uow, resolve)
+    def __init__(self, uow: UnitOfWork, jobs: DetachedUnitOfWork, models: ModelResolver) -> None:
+        self.recall_runner = MemoryRecallRunner(uow, models)
+        self.jobs = jobs
+        self.models = models
 
     async def recall(self, turn: TurnRef, fence: RunFence) -> MemoryRecall | None:
         """读取或冻结本轮的召回结果：目录进系统指令，正文进本轮用户消息前缀。"""
@@ -111,11 +114,12 @@ class BuiltinMemoryProvider(MemoryProvider):
             extra={"job_id": str(job_id)},
         )
         try:
-            # 就地执行只认领本回合所属用户的 Job；Runner 自己开短事务，不用调用方的会话。
+            # 就地执行只认领本回合所属用户的 Job；每段经不属于任何执行的网关提交。
             scope = (ticket.turn.workspace_id, ticket.turn.user_id)
             if None in scope:
                 raise RuntimeError("就地执行Memory任务缺少可信作用域")
-            await MemoryJobRunner(claim_scope=scope).run_once(job_id=job_id)
+            runner = MemoryJobRunner(uow=self.jobs, models=self.models, claim_scope=scope)
+            await runner.run_once(job_id=job_id)
         except asyncio.CancelledError:
             raise
         except Exception:

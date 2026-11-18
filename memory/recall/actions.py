@@ -2,7 +2,7 @@
 
 MemoryRecallRunner 自管召回：读脚本取已冻结结果（续跑幂等）→ 读脚本取选择器输入 → 事务外调选择器模型
 （失败时读脚本做词法降级）→ 带轮次围栏的冻结写（轮次行加锁后再查一次，已冻结就读回）。
-选择器的端点经调用方给的 resolve 解析（内置实现在独立短会话里查工作区模型配置，查完即关）。
+选择器的端点经组装根注入的模型解析器解析（读脚本取工作区模型配置，事务之外建客户端）。
 """
 
 import asyncio
@@ -15,7 +15,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.config import settings
-from harness.app.ports import ModelClient, ModelLookup, ResolvedModel, error_type_name
+from harness.app.ports import ModelClient, ModelResolver, ResolvedModel, error_type_name
 from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
@@ -54,17 +54,17 @@ class _MemorySelection(BaseModel):
 
 
 class MemoryRecallRunner:
-    """主 Agent 本轮的记忆召回，事务脚本经 uow 执行；llm 是测试替身的覆盖项，注入后不经 resolve。"""
+    """主 Agent 本轮的记忆召回，事务脚本经 uow 执行；llm 是测试替身的覆盖项，注入后不经模型解析器。"""
 
     def __init__(
         self,
         uow: UnitOfWork,
-        resolve: ModelLookup,
+        models: ModelResolver,
         llm: ModelClient | None = None,
     ) -> None:
-        """resolve 解析选择器端点（memory_selector 场景）；llm 是测试替身的覆盖项，注入后不经 resolve。"""
+        """models 解析选择器端点（memory_selector 场景）；llm 是测试替身的覆盖项，注入后不经 models。"""
         self.uow = uow
-        self.resolve = resolve
+        self.models = models
         self.llm = llm
 
     async def get_or_create_context(
@@ -186,7 +186,7 @@ class MemoryRecallRunner:
                 if self.llm is not None:
                     resolved = ResolvedModel.from_client(self.llm)
                 else:
-                    resolved = await self.resolve(workspace_id, user_id, "memory_selector")
+                    resolved = await self.models.resolve(workspace_id, user_id, "memory_selector")
                 # 模型名取解析器按 memory_selector 场景给出的结果,输出上限与超时按本次调用传入。
                 output = await resolved.client.complete_structured(
                     Context(

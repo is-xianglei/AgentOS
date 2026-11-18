@@ -5,7 +5,7 @@
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -256,12 +256,11 @@ class SessionModelOptions(Protocol):
     def thinking_effort(self) -> str: ...
 
 
-# 按工作区、用户与场景解析模型（不绑定调用方的数据库会话，实现自己开短会话读工作区模型配置）。
-type ModelLookup = Callable[[int, int, str], Awaitable[ResolvedModel]]
-
-
 class ModelResolver(Protocol):
-    """按场景与会话解析模型：先查工作区模型配置，查不到再用 .env 的全局 provider。"""
+    """按场景与会话解析模型：先查工作区模型配置，查不到再用 .env 的全局 provider。
+
+    不绑定任何数据库会话：实现经读脚本取工作区模型配置，读完事务即结束，建客户端在事务之外；进程里一个实例即可。
+    """
 
     async def resolve(
         self,

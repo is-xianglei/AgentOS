@@ -6,7 +6,9 @@ messages.create、chat.completions.create、chat.completions.parse 的全部 kwa
 字面量由阶段 2b 重构前的代码实际产出生成；此后只允许改动本文件「驱动」一节
 （如何解析客户端、如何组装调用参数），字面量一个都不许改；替身只在 docs/short-transaction-design.md
 §18 第 2 步按 §17 的原因替换（模型选择与会话读取改同步、经 run_sync 过渡调用，连通性测试挪到
-model_service/actions.py；记忆选择器、提取与 Dream 的模型调用挪到 memory 的 actions，仓储替身改同步、按类替换）。
+model_service/actions.py；记忆选择器、提取与 Dream 的模型调用挪到 memory 的 actions，仓储替身改同步、按类替换），
+以及 §18 第 10 步：模型解析器改收读入口（读脚本在会话替身上执行），Memory Job 的读取段改经网关替身，Dream 的预检改为
+只读校验租约（仓储替身补 get_owned_lease）；字面量逐字不变。
 重构前就抛异常的组合，固化的是异常类型、文案与详情。
 """
 
@@ -63,6 +65,7 @@ from tests.fixtures.harness_factory import (
     run_lead_loop,
 )
 from tests.fixtures.model_request_golden import EXPECTED
+from tests.fixtures.request_uow import ScriptGateway
 from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 from workflow.models import WorkflowMode
 from workflow.service import WorkflowPlan
@@ -425,6 +428,11 @@ _ECHO_SPEC = EchoTool().to_spec()
 # ---------------------------------------------------------------------------
 
 
+def _resolver() -> DatabaseModelResolver:
+    """模型解析器：读脚本在会话替身上执行（工作区模型选择按类打桩），与组装根一样只收读入口。"""
+    return DatabaseModelResolver(ScriptUnitOfWork(RunSyncSession()).read)
+
+
 async def _resolve(
     scenario: str,
     *,
@@ -432,9 +440,7 @@ async def _resolve(
     effort: str | None,
 ) -> ResolvedModel:
     """经模型解析器拿到可调用的句柄（工作区数据库优先，回落 .env）。"""
-    return await DatabaseModelResolver(RunSyncSession()).resolve(
-        workspace_id, 3, scenario, effort=Effort.parse(effort)
-    )
+    return await _resolver().resolve(workspace_id, 3, scenario, effort=Effort.parse(effort))
 
 
 async def _stream(
@@ -699,16 +705,6 @@ def _world(monkeypatch: pytest.MonkeyPatch, world: str) -> None:
     monkeypatch.setattr("runtime.lead_loop.Path", SimpleNamespace(cwd=lambda: "/srv"))
 
 
-class _RunSyncScope:
-    """组装根的会话工厂替身：每次打开一个会话替身（模型解析器经它查工作区模型配置，按类打桩）。"""
-
-    async def __aenter__(self) -> RunSyncSession:
-        return RunSyncSession()
-
-    async def __aexit__(self, *exc_info: object) -> bool:
-        return False
-
-
 class _FixedDate(date):
     @classmethod
     def today(cls) -> _FixedDate:
@@ -717,7 +713,12 @@ class _FixedDate(date):
 
 async def _configured_agent(session: Any) -> AgentRuntime:
     """经真实 __init__ 与 _configure_agent 解析主 Agent 与压缩客户端，再换掉数据库依赖。"""
-    runtime = make_agent_runtime(RunSyncSession(), user_id=3, workspace_id=2)
+    runtime = make_agent_runtime(
+        RunSyncSession(),
+        user_id=3,
+        workspace_id=2,
+        harness=harness_for_tests(models=lambda read: _resolver()),
+    )
     await runtime._configure_agent(session)
     runtime.configuration = replace(runtime.configuration, tools=ToolSet([EchoTool()]))
     return runtime
@@ -768,9 +769,9 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
         spec = get_subagent_spec(agent_type)
         if spec_model is not None:
             spec = replace(spec, model=spec_model)
-        # 运行器不开数据库会话：会话的模型选项经读脚本、模型解析在独立短会话里，两者都落在会话替身上。
+        # 运行器不开数据库会话：会话的模型选项与模型解析都经读脚本，两者都落在会话替身上。
         install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(RunSyncSession(), bus))
-        runner = make_subagent_runner(harness=harness_for_tests(session_factory=_RunSyncScope))
+        runner = make_subagent_runner(harness=harness_for_tests(models=lambda read: _resolver()))
         settings = await runner._configure_model(1, spec, 2, 3)
         assembler = TurnEventAssembler(ORCHESTRATOR_ACTOR, 1, turn_id=_TURN_ID)
         role = SubAgent(spec=replace(spec, system_prompt="子代理系统提示", critical_reminder=""))
@@ -794,7 +795,7 @@ def _workflow_deps() -> dict[str, Any]:
 async def _workflow_model(world: str, effort: str) -> dict[str, Any]:
     """WorkflowRuntime._build_orchestrator 与准入阶段共用的会话级解析。"""
     session = _session(effort, workflow_id=8)
-    resolved = await DatabaseModelResolver(RunSyncSession()).for_session(session, "workflow")
+    resolved = await _resolver().for_session(session, "workflow")
     return {"llm": resolved.client, "model_settings": resolved.settings}
 
 
@@ -815,11 +816,6 @@ def _workflow_case(world: str, effort: str, mode: str):
     return run
 
 
-async def _selector_lookup(workspace_id: int, user_id: int, scenario: str) -> Any:
-    """选择器端点的查找：与组装根的 model_lookup 一样经模型解析器（这里在会话替身上）解析。"""
-    return await DatabaseModelResolver(RunSyncSession()).resolve(workspace_id, user_id, scenario)
-
-
 def _selector_case(world: str):
     async def run(sdk: _Sdk, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         _world(monkeypatch, world)
@@ -828,7 +824,7 @@ def _selector_case(world: str):
             id=1, version=1, memory_key="k", memory_type="user", name="偏好", description="简洁"
         )
         selection = await MemoryRecallRunner(
-            ScriptUnitOfWork(RunSyncSession()), _selector_lookup
+            ScriptUnitOfWork(RunSyncSession()), _resolver()
         )._select_memory_ids(2, 3, (entry,), ("你好",))
         return {"memory_ids": list(selection.memory_ids), "reason": selection.degraded_reason}
 
@@ -875,6 +871,8 @@ def _install_dream_source(job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch)
         name="喝茶", description="偏好", body="爱喝茶", source_kind="extract",
         last_used_at=None, use_count=0,
     )
+    # 预检经读脚本只读校验租约（get_owned_lease），冻结快照时再加锁校验（require_owned_lease）。
+    monkeypatch.setattr(MemoryJobRepository, "get_owned_lease", Mock(return_value=job))
     monkeypatch.setattr(MemoryJobRepository, "require_owned_lease", Mock(return_value=job))
     monkeypatch.setattr(MemoryJobRepository, "update_dream_snapshot", Mock())
     monkeypatch.setattr(MemoryRepository, "get_space_for_worker", Mock(return_value=space))
@@ -900,12 +898,16 @@ def _memory_job_case(world: str, job_type: str, model: str | None, provider_id: 
         if job_type == "extract":
             sdk.answers[:] = [_EXTRACTION_ANSWER]
             _install_extraction_source(job, monkeypatch)
-            prepared = await prepare_extraction(RunSyncSession(), _JOB_ID, "worker")
+            prepared = await prepare_extraction(
+                ScriptGateway(RunSyncSession()), _resolver(), _JOB_ID, "worker"
+            )
             await extract_with_llm(prepared)
         else:
             sdk.answers[:] = [{"operations": []}]
             _install_dream_source(job, monkeypatch)
-            prepared = await prepare_dream(RunSyncSession(), _JOB_ID, "worker")
+            prepared = await prepare_dream(
+                ScriptGateway(RunSyncSession()), _resolver(), _JOB_ID, "worker"
+            )
             await dream_with_llm(prepared)
         return {"prepared_model": prepared.model}
 

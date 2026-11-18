@@ -2,23 +2,28 @@
 
 - Redis 周期锁：SET NX EX 在过期前只有一个进程抢得到，过期时间等于清理间隔；游标跨进程共享；
 - 交还租约：只交还本 Worker 认领中的 Job，退回认领时加的 attempts，状态回到 pending / retry，
-  立即可被其他 Worker 认领；别的 Worker 的 Job 与终态 Job 不受影响。
+  立即可被其他 Worker 认领；别的 Worker 的 Job 与终态 Job 不受影响；
+- 一次任务的事务划分：每段经真实的不属于任何执行的网关提交，模型调用在事务之外（docs/short-transaction-design.md §12）。
 """
 
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
-from memory.jobs.actions import RedisRetentionCoordinator
+from database import uow as uow_module
+from harness.bootstrap import default_harness, detached_unit_of_work
+from memory.jobs.actions import MemoryJobRunner, RedisRetentionCoordinator
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryJobRecord, MemorySpaceRecord
+from tests.fixtures.team_pg import open_transactions
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -163,3 +168,122 @@ async def test_release_returns_own_running_jobs_to_queue(pg_session: AsyncSessio
         )
     )
     assert {job.id for job in claimed} == {first_try.id, retried.id, expired_lease.id}
+
+
+# ---------- 一次任务的事务划分（真实网关、真实提交） ----------
+
+
+class _RecordingGateway:
+    """真实的不属于任何执行的网关外面记下每次读写的脚本名，用来断言一次任务的事务划分。"""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.calls: list[tuple[str, str]] = []
+
+    async def write(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(("write", script.__name__))
+        return await self.inner.write(script, *args, **kwargs)
+
+    async def read(self, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(("read", script.__name__))
+        return await self.inner.read(script, *args, **kwargs)
+
+
+class _DreamModel:
+    """Dream 模型替身：调用期间查本测试连接上打开的事务，并记下当时是否在事务脚本里。"""
+
+    provider = "anthropic"
+    model = "claude-dream"
+
+    def __init__(self, probe: Any, app_name: str) -> None:
+        self._probe = probe
+        self._app_name = app_name
+        self.seen: list[tuple[list[Any], Any]] = []
+
+    async def complete_structured(self, context: Any, settings: Any) -> Any:
+        self.seen.append(
+            (await open_transactions(self._probe, self._app_name), uow_module._ACTIVE_SCRIPT.get())
+        )
+        return context.require_output_type()(operations=[])
+
+
+@pytest.fixture
+async def dream_env() -> Any:
+    """真实提交的测试引擎（带 application_name 与 lock_timeout）、探测引擎，与一个 Dream Job；结束物理删除。"""
+    app_name = f"agentos-memory-test-{uuid.uuid4().hex[:8]}"
+    engine = create_async_engine(
+        settings.database_url,
+        poolclass=NullPool,
+        connect_args={"application_name": app_name, "options": "-c lock_timeout=3s"},
+    )
+    probe = create_async_engine(
+        settings.database_url,
+        poolclass=NullPool,
+        connect_args={"application_name": f"{app_name}-probe"},
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    try:
+        async with sessions() as db:
+            space = await _space(db)
+            job = _job(
+                space.id,
+                status="pending",
+                attempts=0,
+                worker_id=None,
+                lease_until=None,
+                started_at=None,
+                model="claude-dream",
+            )
+            db.add(job)
+            await db.flush()
+            ids = (space.workspace_id, space.user_id, job.id)
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过
+        await engine.dispose()
+        await probe.dispose()
+        pytest.skip(f"PostgreSQL 不可达(AGENTOS_DATABASE_URL): {type(exc).__name__}")
+    try:
+        yield sessions, probe, app_name, ids
+    finally:
+        workspace_id, user_id, _ = ids
+        async with engine.begin() as conn:
+            await conn.execute(delete(MemorySpaceRecord).where(MemorySpaceRecord.user_id == user_id))
+            await conn.execute(delete(UserRecord).where(UserRecord.id == user_id))
+            await conn.execute(delete(WorkspaceRecord).where(WorkspaceRecord.id == workspace_id))
+        await engine.dispose()
+        await probe.dispose()
+
+
+async def test_dream_job_runs_in_short_transactions_around_model_call(
+    dream_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一次 Dream 任务经真实网关逐段提交：认领（写）→ 预检（读）→ 冻结快照（写）→ 事务外调模型 → 应用并标记成功
+    （写）。模型调用期间本测试的连接没有打开的事务、也不在任何事务脚本里；Job 只认领这一个（按工作区限定）。"""
+    sessions, probe, app_name, (workspace_id, user_id, job_id) = dream_env
+    monkeypatch.setattr(settings, "memory_extraction_enabled", False)
+    monkeypatch.setattr(settings, "memory_dream_enabled", True)
+    gateway = _RecordingGateway(detached_unit_of_work(sessions))
+    model = _DreamModel(probe, app_name)
+    runner = MemoryJobRunner(
+        uow=gateway,
+        models=default_harness().model_resolver(),
+        llm=model,
+        claim_scope=(workspace_id, user_id),
+    )
+
+    claimed = await runner.run_once()
+
+    assert claimed == 1
+    assert gateway.calls == [
+        ("write", "claim_jobs"),
+        ("read", "read_dream_model"),
+        ("write", "freeze_dream"),
+        ("write", "finish_dream"),
+    ]
+    assert model.seen == [([], None)]
+    async with sessions() as db:
+        job = await db.get(MemoryJobRecord, job_id)
+        assert job is not None
+        assert (job.status, job.worker_id, job.lease_until) == ("succeeded", None, None)
+        assert job.payload["result"]["operation_count"] == 0
+    assert await open_transactions(probe, app_name) == []

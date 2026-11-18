@@ -4,7 +4,8 @@
 - 鉴权依赖各是一个读脚本：用户、工作区成员与管理员角色都经网关的读，失效即 401 / 403；
 - 注册是一个组合脚本：建工作区失败时用户一并回滚，不留半截数据；
 - 夹着外部 I/O 的接口（模型服务的手动测试）在事务外测试，测试期间配置被改过则条件写回报 409、结果不记；
-- 请求期间（外部 I/O 与 SSE 跟随）本测试的连接没有 idle in transaction。
+- 请求期间（外部 I/O 与 SSE 跟随）本测试的连接没有 idle in transaction；
+- 模型解析经读脚本取工作区模型配置，不持连接跨模型调用。
 """
 
 import asyncio
@@ -22,13 +23,16 @@ from sqlalchemy.orm import Session
 
 from api.deps import get_uow
 from core.events import RunEvent
+from database import uow as uow_module
+from harness.adapters.models.resolver import DatabaseModelResolver
 from harness.app.uow_port import DetachedUnitOfWork
 from model_service import actions as model_actions
+from model_service.models import ModelProviderRecord
 from model_service.schemas import ModelTestResponse
 from runtime import turn_follow
 from session.models import SessionRecord
 from session.service import SessionService
-from tests.fixtures.team_pg import TeamPg, cleanup, team_pg_env
+from tests.fixtures.team_pg import TeamPg, cleanup, idle_in_transaction, team_pg_env
 from workspace.models import WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
@@ -107,12 +111,9 @@ def _bearer(account: dict[str, Any]) -> dict[str, str]:
 
 
 async def _idle_in_transaction(env: TeamPg) -> int:
-    """本测试的连接里停在事务中的个数（共享库里另有别的连接，只按本测试的 application_name 查）。"""
-    return await env.scalar(
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE application_name = :app AND state = 'idle in transaction'",
-        app=env.app_name,
-    )
+    """本测试的连接里停在事务中（超过 HELD_IDLE_MS）的个数：跟随期间的探测读与采样并发，瞬时快照可能落在读脚本的
+    两条语句之间，那不算持着事务等待。"""
+    return await idle_in_transaction(env.engine, env.app_name)
 
 
 def _suffix() -> str:
@@ -322,3 +323,39 @@ async def test_sse_subscription_holds_no_transaction_while_following(
     assert reads[:3] == ["authenticate", "check_active_member", "check_turn_subscription"]
     assert "turn_execution" in reads[3:]
     assert all(kind == "read" for kind, _ in http.gateway.calls)
+
+
+# ---------- 模型解析：经读脚本取工作区模型配置，不持连接跨模型调用 ----------
+
+
+async def test_model_resolver_reads_endpoint_by_script_and_holds_no_connection(
+    env: TeamPg,
+) -> None:
+    """模型解析器不绑定会话：工作区模型配置经一次读脚本取出（读完事务即结束），客户端在事务之外建；随后的模型调用
+    期间本测试的连接里没有打开的事务，也不在任何事务脚本里。"""
+    async with env.sessions() as db:
+        db.add(
+            ModelProviderRecord(
+                provider_id=f"uowmodel-{_suffix()}",
+                workspace_id=env.workspace_id,
+                display_name="工作区模型",
+                provider_type="chat",
+                provider="openai_compatible",
+                base_url="https://model.test/v1",
+                api_key=FAKE_API_KEY,
+                model_name="workspace-model",
+                extra_config={},
+                is_active=True,
+            )
+        )
+        await db.commit()
+    reads = RecordingGateway(env.harness().detached_uow())
+    resolver = env.harness(models=lambda read: DatabaseModelResolver(reads.read)).model_resolver()
+
+    resolved = await resolver.resolve(env.workspace_id, env.user_id, "agent")
+    during_call = (await _idle_in_transaction(env), uow_module._ACTIVE_SCRIPT.get())
+
+    assert reads.calls == [("read", "select_model_endpoint")]
+    assert (resolved.settings.model_id, resolved.client.provider) == ("workspace-model", "openai")
+    assert resolved.provider_record_id is not None
+    assert during_call == (0, None)

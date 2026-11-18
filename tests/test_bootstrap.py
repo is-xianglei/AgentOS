@@ -26,7 +26,6 @@ from core.event_bus import NullStreamBus
 from database.uow import SqlUnitOfWork
 from harness.bootstrap import (
     IsolatedSubAgentLauncher,
-    _ShortSessionModels,
     builtin_harness,
     default_harness,
     platform_tool_set,
@@ -117,8 +116,8 @@ def test_subagent_runner_and_workflow_runtime_dependencies() -> None:
     assert isinstance(runner.reviewer, PolicyReviewer)
     assert type(runner.reviewer.rules[-1]) is NoApprovalChannelRule
     assert isinstance(runner.memory, BuiltinMemoryProvider)
-    # 运行器不开数据库会话：模型解析每次在独立短会话里查完即关。
-    assert isinstance(runner.models, _ShortSessionModels)
+    # 运行器不开数据库会话：模型解析器经读脚本取工作区模型配置（与主运行时同一个实现）。
+    assert isinstance(runner.models, DatabaseModelResolver)
     assert runner.tools is platform_tool_set()
     assert isinstance(workflow, WorkflowRuntime)
     assert isinstance(workflow.sessions, DatabaseSessionStore)
@@ -144,7 +143,7 @@ def test_platform_tools_are_registered_by_bootstrap() -> None:
 
 def test_replacing_memory_only_changes_one_bootstrap_field() -> None:
     fake = _FakeMemory()
-    harness = replace(builtin_harness(), memory=lambda uow, lookup: fake)
+    harness = replace(builtin_harness(), memory=lambda uow, jobs, models: fake)
 
     runtime = harness.agent_runtime(_DB, user_id=1, workspace_id=2)
     runner = harness.subagent_runner(bus=NullStreamBus())

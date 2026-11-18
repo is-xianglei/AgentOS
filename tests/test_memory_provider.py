@@ -324,13 +324,17 @@ def _context(catalog: str = "目录", memories: str = "正文") -> SimpleNamespa
     return SimpleNamespace(rendered_catalog=catalog, rendered_memories=memories)
 
 
-async def _no_lookup(*args: Any) -> Any:
-    raise AssertionError("这里不解析选择器端点")
+class _NoModels:
+    """模型解析器替身：这里不解析选择器端点。"""
+
+    async def resolve(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("这里不解析选择器端点")
 
 
 def _provider() -> BuiltinMemoryProvider:
     uow: Any = object()
-    return BuiltinMemoryProvider(uow, _no_lookup)
+    jobs: Any = object()
+    return BuiltinMemoryProvider(uow, jobs, _NoModels())  # type: ignore[arg-type]
 
 
 async def test_builtin_recall_maps_frozen_context(monkeypatch: pytest.MonkeyPatch) -> None:

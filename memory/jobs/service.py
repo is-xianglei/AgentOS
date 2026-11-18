@@ -1,7 +1,7 @@
 """Memory Job 的数据层：入队、Dream 门控、认领、交还、收尾与失败记录（同步，只 flush 不提交）。
 
-短事务边界、模型调用与 Memory Worker 在 memory/jobs/actions.py（docs/short-transaction-design.md §3.1 F12）；
-这里的每个方法对应 MemoryJobRunner 一段短事务里的数据部分。
+模型调用与 Memory Worker 在 memory/jobs/actions.py（docs/short-transaction-design.md §3.1 F12）；
+MemoryJobRunner 的每一段是本模块末尾的一个事务脚本，经不属于任何执行的网关提交。
 """
 
 from collections.abc import Callable
@@ -15,18 +15,21 @@ from core.config import settings
 from core.errors import AgentException
 from memory.jobs.dream import (
     DreamApplyResult,
+    DreamModelRef,
     MemoryDreamFailure,
     MemoryDreamResult,
     MemoryDreamService,
     PreparedDream,
 )
 from memory.jobs.extraction import (
+    ExtractionSource,
     MemoryApplyResult,
     MemoryExtractionFailure,
     MemoryExtractionResult,
     MemoryExtractionService,
 )
 from memory.jobs.repository import MemoryJobRepository
+from memory.jobs.retention import MemoryRetentionResult, MemoryRetentionService
 from memory.models import MemoryJobRecord
 from memory.repository import MemoryRepository
 from memory.rollout_service import MemoryRolloutService
@@ -345,3 +348,93 @@ class MemoryJobService:
             error_code=failure.code[:64],
             error_message=str(failure)[:1000],
         )
+
+
+# ---------- 事务脚本：Memory Worker 与就地执行经不属于任何执行的网关逐段提交（docs/short-transaction-design.md §12） ----------
+# 每段一个短事务：认领、读取来源、冻结 Dream 快照、应用结果、记录失败、交还租约与保留清理；模型端点的解析与模型调用
+# 都在脚本之外。Job 租约由认领写入，之后每段都在锁内或读时校验租约仍属本 Worker。
+
+
+def claim_jobs(
+    db: Session,
+    *,
+    worker_id: str,
+    lease_seconds: float,
+    limit: int,
+    job_id: UUID | None,
+    job_type: str,
+    payload_mode: str | None,
+    workspace_id: int | None,
+    user_id: int | None,
+) -> tuple[tuple[UUID, str], ...]:
+    """认领一批可执行的 Job（SKIP LOCKED + 租约），提交之后才进入读取与模型调用。"""
+    return MemoryJobService(db).claim(
+        worker_id=worker_id,
+        lease_seconds=lease_seconds,
+        limit=limit,
+        job_id=job_id,
+        job_type=job_type,
+        payload_mode=payload_mode,
+        workspace_id=workspace_id,
+        user_id=user_id,
+    )
+
+
+def release_worker_leases(db: Session, worker_id: str) -> int:
+    """把本 Worker 认领中的 Job 交还队列（Worker 关闭时），返回交还数量。"""
+    return MemoryJobService(db).release_worker_leases(worker_id)
+
+
+def load_extraction_source(db: Session, job_id: UUID, worker_id: str) -> ExtractionSource:
+    """读脚本：提取来源（租约只读校验），模型端点由动作层在事务之外按 Job 冻结的模型解析。"""
+    return MemoryExtractionService(db).load_source(job_id, worker_id)
+
+
+def read_dream_model(db: Session, job_id: UUID, worker_id: str) -> DreamModelRef:
+    """读脚本：Dream 的预检（租约、Job、输入上限）与解析模型端点要的值。"""
+    return MemoryDreamService(db).model_ref(job_id, worker_id)
+
+
+def freeze_dream(db: Session, job_id: UUID, worker_id: str, model: str) -> PreparedDream:
+    """锁住 Job 校验租约，重读来源并冻结 Catalog 版本与 Revision 集合（模型端点已在事务之外解析）。"""
+    return MemoryDreamService(db).freeze(job_id, worker_id, model=model)
+
+
+def finish_extraction(
+    db: Session,
+    job_id: UUID,
+    worker_id: str,
+    result: MemoryExtractionResult,
+    mode: str,
+    env_model: EnvModel,
+) -> MemoryApplyResult:
+    """应用提取结果、推进 Dream 门控并标记成功，一次提交。"""
+    return MemoryJobService(db).finish_extraction(
+        job_id, worker_id, result, mode=mode, env_model=env_model
+    )
+
+
+def finish_dream(
+    db: Session,
+    job_id: UUID,
+    worker_id: str,
+    prepared: PreparedDream,
+    result: MemoryDreamResult,
+) -> DreamApplyResult:
+    """应用 Dream 操作集并标记成功，一次提交。"""
+    return MemoryJobService(db).finish_dream(job_id, worker_id, prepared, result)
+
+
+def record_job_failure(
+    db: Session,
+    job_id: UUID,
+    worker_id: str,
+    failure: MemoryExtractionFailure | MemoryDreamFailure,
+) -> None:
+    """按失败语义记录 Job：可重试的退避后重新排队，否则进入终态。"""
+    MemoryJobService(db).record_failure(job_id, worker_id, failure)
+
+
+def cleanup_retention(db: Session, after_space_id: int) -> MemoryRetentionResult:
+    """保留清理一批（一次提交），返回值带下一批的起点。"""
+    return MemoryRetentionService(db).cleanup_batch(after_space_id=after_space_id)

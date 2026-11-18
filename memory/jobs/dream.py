@@ -159,15 +159,21 @@ class PreparedDream:
 
 @dataclass(frozen=True)
 class DreamSource:
-    """Dream 输入的数据部分：已校验 Lease 的 Job、目标 Space 与全部 active 条目。
-
-    模型端点由动作层解析后经 MemoryDreamService.freeze_source 补齐并冻结快照；Job 与 Space 是同一事务内
-    已加载的实体，只在两段数据调用之间传递（docs/short-transaction-design.md §18 第 2 步过渡）。
-    """
+    """Dream 输入的数据部分：已校验 Lease 的 Job、目标 Space 与全部 active 条目（同一事务内已加载的实体）。"""
 
     job: MemoryJobRecord
     space: MemorySpaceRecord
     entries: tuple[MemoryDreamEntry, ...]
+
+
+@dataclass(frozen=True)
+class DreamModelRef:
+    """解析 Dream 模型端点要的值：目标 Space 的归属与 Job 冻结的模型名、供应商（读脚本交回，动作层在事务外解析）。"""
+
+    workspace_id: int
+    user_id: int
+    model: str | None
+    provider_id: str | None
 
 
 @dataclass(frozen=True)
@@ -243,9 +249,18 @@ class MemoryDreamService:
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
 
-    def load_source(self, job_id: UUID, worker_id: str) -> DreamSource:
-        """校验 Lease，读取目标 Space 与全部 active 条目；输入超限时整体失败。"""
-        job = self.job_repo.require_owned_lease(job_id, worker_id)
+    def load_source(self, job_id: UUID, worker_id: str, *, lock: bool = True) -> DreamSource:
+        """校验 Lease，读取目标 Space 与全部 active 条目；输入超限时整体失败。
+
+        lock 为 False 时只读校验 Lease（只读事务里不能加锁），用于解析模型端点之前的预检；冻结快照时加锁重读。
+        """
+        if lock:
+            job = self.job_repo.require_owned_lease(job_id, worker_id)
+        else:
+            found = self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
+            if found is None:
+                raise RuntimeError("Memory Job Lease已过期或不属于当前Worker")
+            job = found
         if job.job_type != "dream":
             raise MemoryDreamFailure("invalid_job", "Job不是Dream任务", retryable=False)
         space = self.memory_repo.get_space_for_worker(job.space_id)
@@ -269,14 +284,23 @@ class MemoryDreamService:
             )
         return DreamSource(job, space, entries)
 
-    def freeze_source(
-        self,
-        source: DreamSource,
-        *,
-        model: str,
-        client: ModelClient,
-    ) -> PreparedDream:
-        """冻结 Catalog 版本和 active Revision ID 集合，补齐动作层解析出的模型与客户端。"""
+    def model_ref(self, job_id: UUID, worker_id: str) -> DreamModelRef:
+        """解析模型端点之前的预检：与冻结时同样校验 Lease、Job 与输入上限（报错先后不变），交回端点解析要的值。"""
+        source = self.load_source(job_id, worker_id, lock=False)
+        job, space = source.job, source.space
+        return DreamModelRef(
+            workspace_id=space.workspace_id,
+            user_id=space.user_id,
+            model=job.model,
+            provider_id=(job.payload or {}).get("model_provider_id"),
+        )
+
+    def freeze(self, job_id: UUID, worker_id: str, *, model: str) -> PreparedDream:
+        """加锁重读来源并冻结快照：模型端点已在事务之外解析好，model 是本次请求的模型名。"""
+        return self.freeze_source(self.load_source(job_id, worker_id), model=model)
+
+    def freeze_source(self, source: DreamSource, *, model: str) -> PreparedDream:
+        """冻结 Catalog 版本和 active Revision ID 集合；客户端由动作层在事务之外补上。"""
         job, space, entries = source.job, source.space, source.entries
         self.job_repo.update_dream_snapshot(
             job,
@@ -292,7 +316,6 @@ class MemoryDreamService:
             prompt_version=job.prompt_version or settings.memory_dream_prompt_version,
             base_catalog_version=space.catalog_version,
             entries=entries,
-            client=client,
         )
 
     def apply(

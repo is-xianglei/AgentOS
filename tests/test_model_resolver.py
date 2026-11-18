@@ -24,8 +24,8 @@ from harness.domain.context import Context, PromptBlock, messages_from_rows
 from harness.domain.messages import AssistantMessage, ToolResult, UserMessage
 from model_service.actions import build_model
 from model_service.models import ModelProviderRecord
-from model_service.service import ModelService
-from tests.fixtures.run_sync_session import RunSyncSession
+from model_service.service import ModelService, ProviderEndpoint
+from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -47,6 +47,16 @@ def _record(provider: str = "deepseek", **extra: object) -> ModelProviderRecord:
         extra_config=dict(extra),
         is_active=True,
     )
+
+
+def _endpoint(provider: str = "deepseek", **extra: object) -> ProviderEndpoint:
+    """读脚本交给构造器的端点值对象（与 _record 同一份配置）。"""
+    return ProviderEndpoint.of(_record(provider, **extra))
+
+
+def _resolver() -> DatabaseModelResolver:
+    """模型解析器：读脚本在会话替身上执行（工作区模型选择按类打桩）。"""
+    return DatabaseModelResolver(ScriptUnitOfWork(RunSyncSession()).read)
 
 
 # ---------- 领域层 Context ----------
@@ -147,18 +157,18 @@ def test_resolve_level_for_env_endpoint() -> None:
 
 
 def test_build_resolved_model_carries_endpoint_metadata() -> None:
-    resolved = build_resolved_model(_record(context_length=65536), Effort.HIGH)
+    resolved = build_resolved_model(_endpoint(context_length=65536), Effort.HIGH)
     assert isinstance(resolved.client, OpenAIClient)
     assert resolved.settings == ModelSettings(model_id="db-model", effort=Effort.HIGH)
     assert (resolved.provider_record_id, resolved.context_length) == ("provider-1", 65536)
     # bool 是 int 子类，不能当作上下文窗口。
-    assert build_resolved_model(_record(context_length=True), None).context_length is None
-    anthropic = build_resolved_model(_record("anthropic"), None)
+    assert build_resolved_model(_endpoint(context_length=True), None).context_length is None
+    anthropic = build_resolved_model(_endpoint("anthropic"), None)
     assert isinstance(anthropic.client, AnthropicClient)
 
 
 def test_model_service_build_model_delegates_to_builder() -> None:
-    resolved = build_model(_record(), Effort.FAST)
+    resolved = build_model(_endpoint(), Effort.FAST)
     assert resolved.settings.effort is Effort.FAST
     assert resolved.client._thinking_kwargs(Effort.FAST) == {
         "extra_body": {"thinking": {"type": "disabled"}}
@@ -171,7 +181,7 @@ async def test_resolver_database_path_uses_workspace_endpoint(monkeypatch) -> No
     env_factory = AsyncMock()
     monkeypatch.setattr(resolver_module, "create_model_client", env_factory)
 
-    resolved = await DatabaseModelResolver(RunSyncSession()).resolve(
+    resolved = await _resolver().resolve(
         2, 3, "subagent", provider_id="provider-1", effort=Effort.MAX
     )
 
@@ -189,9 +199,7 @@ async def test_resolver_env_path_keeps_client_unmodified(monkeypatch) -> None:
     monkeypatch.setattr(app_settings, "openai_model", "gpt-env")
     monkeypatch.setattr(app_settings, "openai_compact_model", "gpt-compact")
 
-    resolved = await DatabaseModelResolver(RunSyncSession()).resolve(
-        2, 3, "compact", effort=Effort.MAX
-    )
+    resolved = await _resolver().resolve(2, 3, "compact", effort=Effort.MAX)
 
     assert resolved.provider_record_id is None and resolved.context_length is None
     assert resolved.settings == ModelSettings(model_id="gpt-compact", effort=Effort.MAX)
@@ -207,7 +215,7 @@ async def test_resolver_without_workspace_skips_database(monkeypatch) -> None:
     monkeypatch.setattr(
         resolver_module, "create_model_client", lambda **_: SimpleNamespace(model="m")
     )
-    resolved = await DatabaseModelResolver(RunSyncSession()).resolve(None, None, "agent")
+    resolved = await _resolver().resolve(None, None, "agent")
     assert resolved.settings == ModelSettings(model_id="m")
     select.assert_not_called()
 
@@ -218,4 +226,4 @@ async def test_resolver_for_session_rejects_unknown_effort(monkeypatch) -> None:
         workspace_id=2, user_id=3, model_provider_id=None, extra={}, thinking_effort="off"
     )
     with pytest.raises(AgentException, match="未知的思考强度档位"):
-        await DatabaseModelResolver(RunSyncSession()).for_session(session, "agent")
+        await _resolver().for_session(session, "agent")

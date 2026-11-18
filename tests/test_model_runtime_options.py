@@ -28,7 +28,7 @@ from harness.domain.prompts.lead import TURBO_PROMPT
 from harness.domain.roles.subagent import AgentType
 from model_service.actions import build_model
 from model_service.models import ModelProviderRecord
-from model_service.service import ModelService
+from model_service.service import ModelService, ProviderEndpoint
 from runtime.agent import AgentRuntime
 from runtime.subagent import SubAgentRunner
 from runtime.turn_config import TurnConfiguration
@@ -55,8 +55,13 @@ def _provider(provider="openai", extra=None):
 
 
 def _record(provider="openai", extra=None):
-    """build_model 需要真实 ORM 实例（读取 provider_id 等字段），其余用例沿用 SimpleNamespace。"""
-    return ModelProviderRecord(**vars(_provider(provider, extra)))
+    """build_model 收端点值对象（读脚本交回的形状），由真实 ORM 实例投影而来；其余用例沿用 SimpleNamespace。"""
+    return ProviderEndpoint.of(ModelProviderRecord(**vars(_provider(provider, extra))))
+
+
+# 不解析工作区端点的用例：resolve 已打桩或走 .env，读入口不会被调用。
+async def _NO_READ(*args: object, **kwargs: object) -> object:
+    raise AssertionError("这里不读工作区模型配置")
 
 
 def _db() -> SimpleNamespace:
@@ -151,7 +156,7 @@ async def test_explicit_model_and_effort_propagate_to_all_scenarios(monkeypatch,
     session.model_provider_id = "provider-a"
     session.thinking_effort = "high"
     session.extra = {"model_provider_override": True}
-    await DatabaseModelResolver(object()).for_session(session, scenario)
+    await DatabaseModelResolver(_NO_READ).for_session(session, scenario)
     assert resolve.await_args.kwargs == {"provider_id": "provider-a", "effort": "high"}
 
 
@@ -160,7 +165,7 @@ async def test_nonexplicit_workflow_uses_its_role(monkeypatch):
     monkeypatch.setattr(DatabaseModelResolver, "resolve", resolve)
     session = _session()
     session.model_provider_id = "provider-a"
-    await DatabaseModelResolver(object()).for_session(session, "workflow")
+    await DatabaseModelResolver(_NO_READ).for_session(session, "workflow")
     assert resolve.await_args.kwargs["provider_id"] is None
 
 
@@ -170,7 +175,7 @@ async def test_legacy_memory_job_keeps_environment_endpoint(monkeypatch, scenari
     monkeypatch.setattr(resolver_module, "create_model_client", lambda **_: legacy_client)
     resolve = AsyncMock()
     monkeypatch.setattr(DatabaseModelResolver, "resolve", resolve)
-    resolved = await DatabaseModelResolver(object()).for_frozen_job(
+    resolved = await DatabaseModelResolver(_NO_READ).for_frozen_job(
         2, 3, scenario, model="legacy-model", provider_id=None,
     )
     assert resolved.client is legacy_client
@@ -181,7 +186,7 @@ async def test_new_memory_job_honors_frozen_provider(monkeypatch):
     frozen = object()
     resolve = AsyncMock(return_value=_resolved(frozen, provider_record_id="provider-a"))
     monkeypatch.setattr(DatabaseModelResolver, "resolve", resolve)
-    resolved = await DatabaseModelResolver(object()).for_frozen_job(
+    resolved = await DatabaseModelResolver(_NO_READ).for_frozen_job(
         2, 3, "memory_extractor", model="frozen", provider_id="provider-a",
     )
     assert resolved.client is frozen
@@ -191,7 +196,7 @@ async def test_new_memory_job_honors_frozen_provider(monkeypatch):
 async def test_environment_fast_does_not_emit_unverified_private_protocol(monkeypatch):
     client = OpenAIClient(model="model-a", api_key="test")
     monkeypatch.setattr(resolver_module, "create_model_client", lambda **_: client)
-    resolved = await DatabaseModelResolver(object()).resolve(
+    resolved = await DatabaseModelResolver(_NO_READ).resolve(
         None, None, "agent", effort=Effort.FAST,
     )
     assert resolved.provider_record_id is None and resolved.client is client
@@ -220,7 +225,7 @@ async def test_subagent_rejects_turbo_before_resolving_client(monkeypatch):
     runner._llm_injected = False
     # 会话的模型选项经读脚本读取：替身网关在会话替身上执行脚本。
     runner.uow = ScriptUnitOfWork(RunSyncSession())
-    runner.models = DatabaseModelResolver(RunSyncSession())
+    runner.models = DatabaseModelResolver(ScriptUnitOfWork(RunSyncSession()).read)
     with pytest.raises(AgentException, match="极速模式"):
         await runner._configure_model(1, SimpleNamespace(), 2, 3)
 

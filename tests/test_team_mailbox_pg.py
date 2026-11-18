@@ -219,13 +219,16 @@ async def _lead_inbox(shared: _Shared, session_id: int) -> list[tuple[str, str, 
 
 
 async def _lead_turns(shared: _Shared, session_id: int) -> list[tuple[str, str, str]]:
-    """会话的 lead 回合：(状态, 来源, 起始消息正文)，按建立先后。"""
+    """会话的 lead 回合：(状态, 来源, 起始消息正文)，按建立先后。
+
+    整个用例在一个外层事务里，created_at（事务时间）全部相同，按起始消息 ID（单调递增）定先后。
+    """
     async with shared.session() as db:
         rows = await db.execute(
             select(SessionTurnRecord.status, SessionTurnRecord.origin, SessionMessage.content)
             .join(SessionMessage, SessionMessage.id == SessionTurnRecord.started_message_id)
             .where(SessionTurnRecord.session_id == session_id)
-            .order_by(SessionTurnRecord.created_at)
+            .order_by(SessionTurnRecord.created_at, SessionTurnRecord.started_message_id)
         )
         return [(status, origin, content) for status, origin, content in rows.all()]
 

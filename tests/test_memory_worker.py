@@ -8,6 +8,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 
@@ -336,9 +337,11 @@ async def test_module_start_stop_and_wake(monkeypatch, no_global_worker) -> None
     monkeypatch.setattr(worker_module, "MemoryRetentionRunner", lambda **_: _FakeRetention())
     monkeypatch.setattr(worker_module, "build_retention_coordinator", lambda: coordinator)
 
-    worker_module.start_memory_worker()
+    uow: Any = object()
+    models: Any = object()
+    worker_module.start_memory_worker(uow, models)
     with pytest.raises(RuntimeError, match="已经启动"):
-        worker_module.start_memory_worker()
+        worker_module.start_memory_worker(uow, models)
     await _until(lambda: runner.calls == 1)
     worker_module.wake_memory_worker()
     await _until(lambda: runner.calls == 2)
@@ -371,7 +374,7 @@ def test_lifespan_starts_worker_and_stops_it_after_executions() -> None:
     import main
 
     source = inspect.getsource(main.lifespan)
-    assert source.index("start_memory_worker()") < source.index("yield")
+    assert source.index("start_memory_worker(") < source.index("yield")
     order = [
         source.index("await shutdown_executions()"),
         source.index("await stop_memory_worker()"),
