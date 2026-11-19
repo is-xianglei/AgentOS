@@ -33,7 +33,7 @@ from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
 from interaction.service import InteractionService
 from permission.service import PermissionService
 from plan.service import PlanService
-from session.models import SessionRecord, SessionTurnRecord
+from session.models import TURN_ACTIVE_STATUSES, SessionRecord, SessionTurnRecord
 from session.service import SessionService, TurnTermination
 from tools.models import ToolCallRecord
 from tools.service import ToolService
@@ -266,13 +266,12 @@ def cancel_interaction(
 ) -> Outcome[CancelledInteraction]:
     """取消等人的暂停点（§11.3）：轮次行（FOR UPDATE）→ 暂停点行与请求 → 目标调用配对「用户取消」、账本 rejected，
     本批其余悬空调用补「已取消」→ 轮次 interrupted（interaction_cancelled）、会话 idle，有排队的发言时建后继回合；
-    清残留租约并为补写的 run_end 分配 offset。已经决定的交互不能再取消（用轮次取消接口停止执行）。"""
+    清残留租约并为补写的 run_end 分配 offset。已经决定的交互不能再取消（409，用轮次取消接口停止执行），回合已结束的 409。"""
     found = InteractionService(db).get_suspension_required(suspension_id, session_id=session_id)
     turn = SessionService(db).lock_interaction_turn(
         found.turn_id, session_id, user_id, workspace_id, terminal=True, cancel=True
     )
-    if turn.status != "awaiting_interaction":
-        raise AgentException.message("会话当前没有待处理的人工交互", {"turn_status": turn.status})
+    _require_waiting(turn)
     cancelled = _cancel(db, turn, suspension_id, _SUSPENSION_CANCELLED, user_id)
     result = CancelledInteraction(
         suspension=SuspensionView.of(cancelled.suspension),
@@ -280,6 +279,21 @@ def cancel_interaction(
         kinds=tuple(request.kind for request in cancelled.requests),
     )
     return Outcome(result, wake=cancelled.wake)
+
+
+def _require_waiting(turn: SessionTurnRecord) -> None:
+    """交互取消只对等人的回合有效：已决定的（待认领或执行中）停止要走轮次取消接口，回合已结束的没有可取消的；
+    都是客户端看到的状态已过时，409，什么都不改（与用户操作能撞上的冲突一律 4xx 的原则一致）。"""
+    if turn.status == "awaiting_interaction":
+        return
+    details = {"turn_id": str(turn.id), "turn_status": turn.status}
+    if turn.status in TURN_ACTIVE_STATUSES:
+        raise AgentException.message(
+            "人工交互已经决定，不能再取消；要停止本轮执行，请使用轮次取消接口",
+            details,
+            status_code=409,
+        )
+    raise AgentException.message("人工交互所在的轮次已经结束", details, status_code=409)
 
 
 def grant_always_allow(

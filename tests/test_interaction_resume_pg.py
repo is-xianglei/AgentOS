@@ -519,3 +519,38 @@ async def test_interaction_cancel_holds_no_transaction_while_writing_run_end(
     assert (turn.status, turn.end_reason) == ("interrupted", "interaction_cancelled")
     assert await _suspension_status(env) == "cancelled"
     assert during == [0]
+
+
+async def test_cancel_after_decision_is_409_and_points_to_turn_cancel(
+    env, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """暂停点已决定（回合待认领）之后再调交互取消：409，提示改用轮次取消接口，什么都不改（之前未指定状态码，落成 500）；
+    回合结束之后再调同样 409，提示回合已结束。"""
+    bash = _Bash()
+    bash.install(monkeypatch, env)
+    llm = _ScriptedLLM(_calls(_bash()), _text("清理完了"))
+    turn_id = await _suspended(env, llm)
+    suspension_id = await env.scalar(
+        "SELECT id FROM runtime_suspensions WHERE session_id = :s", s=env.session_id
+    )
+    await _resolve(env, llm)
+
+    with pytest.raises(AgentException) as decided:
+        await _runtime(env, llm).cancel_interaction(env.session_id, suspension_id)
+    queued = await _turn(env, turn_id)
+    await _settle(env, llm)
+    with pytest.raises(AgentException) as finished:
+        await _runtime(env, llm).cancel_interaction(env.session_id, suspension_id)
+
+    assert (decided.value.status_code, decided.value.message, decided.value.details) == (
+        409,
+        "人工交互已经决定，不能再取消；要停止本轮执行，请使用轮次取消接口",
+        {"turn_id": str(turn_id), "turn_status": "queued"},
+    )
+    assert queued.status == "queued" and await _suspension_status(env) == "resolved"
+    assert (finished.value.status_code, finished.value.message, finished.value.details) == (
+        409,
+        "人工交互所在的轮次已经结束",
+        {"turn_id": str(turn_id), "turn_status": "completed"},
+    )
+    assert bash.commands == ["rm -rf build"]

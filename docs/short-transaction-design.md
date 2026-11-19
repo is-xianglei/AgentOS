@@ -953,7 +953,10 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
   目标调用账本已是 running 时按 §6.3 处理（never → needs_attention，safe 重新执行），仍是 awaiting_interaction 时照常 CAS 执行。
 - 取消交互：`cancel_interaction` 脚本，锁轮次行（FOR UPDATE）→ 暂停点与请求 → 目标调用配对「用户取消」、账本 rejected → 本批其余
   悬空调用补「已取消」配对（第 8 步前不配对，违反 I8）→ 轮次 interrupted、会话 idle、有排队的发言时建后继回合 → 清残留租约并为
-  run_end 分配 offset；只对等人的回合有效，已决定的回合用轮次取消接口停止。
+  run_end 分配 offset；只对等人的回合有效，已决定的回合用轮次取消接口停止。前端契约整理时修正：已决定（回合待认领或执行中）
+  再调交互取消由未指定状态码的 500「会话当前没有待处理的人工交互」改为 409「人工交互已经决定，不能再取消；要停止本轮执行，请使用
+  轮次取消接口」，回合已结束的 409「人工交互所在的轮次已经结束」，details 都是 `{turn_id, turn_status}`，什么都不改（与 1bdd462
+  「用户操作能撞上的冲突一律 4xx」一致）。
 - 终态收尾暂停点：`_close_turn` 在同一事务里把轮次还没完结的暂停点（pending、resuming）改 failed、未回答的请求 expired，
   已决定但被停止、失败、转需要人工处理的回合不会留下挡住之后挂起的暂停点（`create_suspension_with_request` 要求会话没有未完结的暂停点）。
 - 停止：已决定、待认领的回合可以用轮次取消接口直接中断（悬空调用补「已取消」配对）；执行已批准工具期间取消与任何执行中的回合一样，
