@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4～10 步已实现（第 10 步分 10A HTTP 路径、10B 运行时与唯一入口两半），第 11、12 步未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
+| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4～11 步已实现（第 10 步分 10A HTTP 路径、10B 运行时与唯一入口两半），第 12 步未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
 | 起因 | docs/team-wake-lead-deadlock.md 的死锁：78022b9 治标（唤醒不等锁、后台唤醒、会话行 NO KEY UPDATE），本文治本 |
 | 范围 | 全仓数据库访问方式；lead 回合、队友激活、一次性子代理、Workflow 的持久化执行；工具效果账本；输入队列与调度；审批挂起与恢复；压缩、记忆、MCP OAuth；HTTP 请求路径；数据库兜底 |
 | 参照 | HugAgentOS c0e4bc5f（§15）；调研报告 /tmp/agentos_hug/run-transactions.md、collab-locks.md |
@@ -36,7 +36,8 @@
 11. **审批挂起落库、任意进程可恢复**：决定由 HTTP 脚本 CAS 记录后立即返回；已批准工具由认领到运行的执行体在锁外执行，
     账本保证至多一次（§11）。
 12. **模型、MCP、OAuth 的网络调用一律在脚本外**：读脚本 → 事务外调用 → 条件写回；MCP OAuth 刷新改为刷新租约（§12）。
-13. **数据库兜底**：全局 lock_timeout、statement_timeout、idle_in_transaction_session_timeout，连接池按并发执行数推导（§14）。
+13. **数据库兜底**：全局 lock_timeout、statement_timeout、idle_in_transaction_session_timeout 经建连参数设置，事务总时长由网关核对，
+    超时与锁冲突由网关转成中文的 DatabaseTimeoutError（锁冲突先重做一次），连接池按并发执行数推导（§14）。
 14. **上线 12 步**，每步独立提交、独立回归（§18）；待拍板只有 5 项产品语义与外部契约（§20）。
 
 ## 1. 现状盘点
@@ -115,7 +116,7 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 | I7 | 声明不可安全重放的工具，同一 tool_use 至多执行一次 | 账本唯一键 + 意图 CAS（§7.4） |
 | I8 | 终态运行与读出的历史里，每个 tool_use 都有配对结果 | 终态脚本补齐；加载上下文时再修一次 |
 | I9 | 数据库是唯一事实来源，事件流丢失不改变收尾与回收结果 | 回收决策只读库（§6.3）；补写尽力而为（§13.2） |
-| I10 | 每一种数据库等待都有上界 | lock_timeout、statement_timeout、idle_in_transaction_session_timeout、pool_timeout（§14） |
+| I10 | 每一种数据库等待都有上界 | lock_timeout、statement_timeout、idle_in_transaction_session_timeout、pool_timeout，事务总时长由网关核对（§14）；配置不接受 0（0 在 PostgreSQL 里表示不限） |
 | I11 | 取消不制造「提交结果未知」 | 网关把取消延后到工作单元结束（§5.4） |
 
 ## 3. 事务体：同步事务脚本
@@ -358,6 +359,14 @@ class UnitOfWork(Protocol):
   延后后取消只发生在两个工作单元之间，提交了的一定发出了事件，没提交的一定回滚了。被延后的时长由下表的数据库超时封顶。
 - 调用方不得用 `asyncio.timeout` 包工作单元来限时；工作单元的时限由数据库给出。
 - 网络断开等原因造成的提交结果未知仍然存在：网关抛出，执行体按失败处理；终态脚本在锁内按库重读收敛，不盲目重试非幂等脚本。
+- **撞上时限与锁冲突**（第 11 步实现）：服务器回了带 SQLSTATE 的错误，事务一定没有提交（与上一条的「结果未知」不同）。网关按 SQLSTATE
+  识别（55P03 等锁超时、40P01 死锁、57014 语句超时、25P03 事务内空闲超时），加上等连接超时与事务总时长，统一转成
+  `core.errors.DatabaseTimeoutError`（消息是可展示的中文，details 只有 reason，不含 SQL、参数与连接信息；日志只记脚本名与原因）。
+  锁冲突换新事务重做一次：脚本只有数据库副作用（R1～R4）、不就地修改入参（第 11 步按 AST 扫过数据层），事件与唤醒提示提交后才发出，
+  重做与第一次执行没有区别；其余几种出自脚本本身或进程过载，立即重做无益，直接报错。执行体按失败处理（回合 failed，错误事件照原文展示
+  这条中文消息、标可重试）；Memory Job 按未预期异常可重试；HTTP 返回 503，外壳与 AgentException 相同。
+  它**不继承 AgentException**：鉴权依赖把业务错误改写成 401 / 403，记忆任务把模型解析的业务错误归为不可重试，若继承，一次数据库超时
+  就会让客户端当作登录失效、让记忆任务永久失败；作为基础设施故障单列一类，所有按业务错误归类的 `except AgentException` 结构上接不住它。
 
 | 时限 | 机制 | 值（§14） |
 | --- | --- | --- |
@@ -365,7 +374,7 @@ class UnitOfWork(Protocol):
 | 等锁 | lock_timeout | 5 秒 |
 | 单条语句 | statement_timeout | 30 秒 |
 | 事务内空闲 | idle_in_transaction_session_timeout | 10 秒 |
-| 整个事务 | transaction_timeout | 60 秒（需 PostgreSQL 17+，上线前确认版本） |
+| 整个事务 | 网关在每条语句之前核对截止时间（不用 PostgreSQL 17 的 transaction_timeout，见 §14） | 60 秒 |
 | 脚本的 Python 耗时 | 数据库约束不了 | §3.4；G2 告警 |
 
 ### 5.5 事件与唤醒提示
@@ -1079,36 +1088,72 @@ Workflow 回合逐步落库与续跑：
 | lock_timeout | 5 秒 | 合法的锁持有者都是脚本，持锁毫秒级；等 5 秒说明出了错，报错回滚即可打断数据库看不到的等待环 |
 | statement_timeout | 30 秒 | 持有者正在执行语句时 idle 超时管不到它，单条语句必须有上界；余量留给列表、统计类查询 |
 | idle_in_transaction_session_timeout | 10 秒 | 目标架构里事务只在脚本的两条语句之间短暂空闲（含事件循环调度其他任务的间隙）；抓连接泄漏与漏网的跨 I/O |
-| transaction_timeout | 60 秒 | 整个事务的总上界；PostgreSQL 17 起才有，上线前 `SHOW server_version` 确认（版本未知，推断） |
+| 事务总时长 | 60 秒 | 整个事务的总上界；由网关核对，不用 PostgreSQL 17 的 transaction_timeout（见下） |
 | pool_timeout | 10 秒 | 等连接也是等待 |
-| pool_size / max_overflow | 10 / 20 | 见下；初值为推断，按连接池指标校准 |
+| pool_size / max_overflow | 10 / `run_max_local_executions`（默认 32） | 见下；常驻条数为推断，按连接池指标校准 |
 
-- **设置方式**：`database/engine.py:20-25` 的 `connect_args` 加 `options`（`-c lock_timeout=… -c statement_timeout=… -c idle_in_transaction_session_timeout=…`），
-  对所有连接生效。事务模式的连接池（`database/engine.py:18-19` 提到 Supabase pooler）可能不转发启动参数，改在数据库角色上
-  `ALTER ROLE … SET`。alembic 用自己的引擎，迁移不受这组值约束。
-- **个别脚本需要更长语句时间**（如记忆保留清理的批量删除）：脚本以属性声明，网关在事务开头 `SET LOCAL statement_timeout`；默认不允许。
-- **连接池按并发执行数推导，不按线程数**：每个本地执行任一时刻至多一个主工作单元在途，另有心跳与 offset 预留两个偶发的短写；
-  单个工作单元毫秒级，执行绝大部分时间在等模型与工具，不占连接。稳态连接数 ≈ Σ(工作单元速率 × 时长)，远小于执行数。
-  上界按 `run_max_local_executions`（默认 32）与请求并发取：池 10 + 溢出 20 足以覆盖 32 个执行同时落在工作单元里的最坏突发，
-  再超出时在 pool_timeout 内排队。服务端 `max_connections ≥ 进程数 × (pool_size + max_overflow) + 管理余量`。
+- **设置方式**：`database/engine.py` 的 `build_engine(settings)` 建生产引擎，`connect_args(settings)` 把三项数据库时限按毫秒放进
+  psycopg 的启动参数 `options`（`-c lock_timeout=… -c statement_timeout=… -c idle_in_transaction_session_timeout=…`），对引擎的所有连接生效。
+  不用 `ALTER ROLE / ALTER DATABASE … SET`：开发库与测试库在同一台服务器、同一个角色上，角色级与库级设置会改到同一角色的其他库、
+  其他工具与共享服务器的状态；时限是应用的契约，跟着应用的连接走。事务模式的连接池（如 Supabase pooler 的事务模式）可能不转发
+  启动参数，接入时用 `SHOW` 核对，不转发就改在连接池上配置；不在代码里探测后回落。alembic 用自己的引擎，迁移不受这组值约束。
+- **事务总时长由网关核对**：网关在每个工作单元开始时记截止时间，`before_cursor_execute` 事件在脚本的每条语句执行之前核对，过了就抛出、
+  整个事务回滚。在语句边界核对即可封顶：执行中的语句由 statement_timeout 打断，语句之间的空闲由 idle 超时断开，事务最长持续
+  「总时长 + 一条语句的上限」。服务器是 PostgreSQL 16.15，没有 transaction_timeout；即使升到 17 也不用它：网关是唯一开事务的地方，
+  在这里核对与服务器版本无关，脚本声明的放宽也由网关一处执行。初稿的「低于 17 时配 0 表示不设」因此取消：这项总是生效。
+- **配置取值必须为正**：PostgreSQL 里 0 表示不限，配置不接受 0（I10）；并须满足等锁 < 单条语句 <= 事务总时长（Settings 启动时校验），
+  否则锁等待会先被语句超时打断、被当成语句超时报出而不再重做。
+- **个别脚本需要更长时限**：脚本以 `harness.app.uow_port.script_limits(statement_seconds=…, transaction_seconds=…)` 装饰声明，网关在事务开头
+  `SELECT set_config('statement_timeout', …, true)`（即 SET LOCAL，事务结束即恢复，连接归还时不留痕迹），并按声明的总时长核对；等锁与
+  事务内空闲不放宽。默认不允许：生产代码里用 `script_limits` 的脚本必须登记在 `tests/test_database_limits.py` 的 `_WIDENED_SCRIPTS`，
+  静态检查逐个比对。全仓批量 DML（AST 扫描数据层的 update / delete / insert 构造）逐一判断后，放宽的三处：
+
+  | 脚本 | 语句 / 总时长 | 理由 |
+  | --- | --- | --- |
+  | `memory.jobs.service.cleanup_retention`（Memory Worker 保留清理） | 120 / 300 秒 | 一条 DELETE 最多删 `memory_retention_batch_size`（上限 1 万）条 Item 并级联；按 Space 分页扫到额度用完，语句数随 Space 数增长 |
+  | `memory.service.purge_memories`（彻底删除记忆空间） | 120 / 180 秒 | 逐类计数再级联物理删除，冻结上下文按该用户全部轮次删除，耗时随用户数据量增长 |
+  | `session.service.delete_sessions`（批量删除会话） | 120 / 180 秒 | 请求里的会话个数不设上限，级联软删各子表的 UPDATE 随所选会话的数据量增长 |
+
+  其余不放宽：单个会话的删除、Agent / MCP / 工作流的绑定软删、OAuth 令牌、账本与租约各列的更新都是单行或按单个父行的小集合；
+  Memory Job 认领按 `memory_job_claim_batch_size`、Dream 按 `memory_dream_max_operations` 限量；记忆导出读一个空间（活跃条目上限 200）。
+- **撞上时限的处理**见 §5.4：锁冲突重做一次，其余转 `DatabaseTimeoutError`，执行体按失败处理，HTTP 503。
+- **连接池按并发执行数推导，不按线程数**：每个本地执行任一时刻通常只有一个主工作单元在途，另有心跳与 offset 预留两个偶发的短写；
+  单个工作单元毫秒级，执行绝大部分时间在等模型与工具，不占连接。溢出条数取 `run_max_local_executions`：所有本地执行同时落在工作单元里
+  也各有一条连接，不必等别的执行；常驻 `db_pool_size` 条承载请求、调度器与 Memory Worker 的稳态。并行子运行（Workflow 并行成员、
+  并发子代理）、心跳与 offset 预留让瞬时需求偶尔更高，在 pool_timeout 内排队吸收。工作单元不会持着连接去等另一条连接（G1 禁止脚本内
+  再检出），池满只会排队、不会死锁。溢出条数不单独配置：两个必须一致的旋钮是约定，推导是结构，调大本地执行上限时连接池随之放大。
+  服务端 `max_connections ≥ 进程数 × (db_pool_size + run_max_local_executions) + 管理余量`（本地开发库 max_connections=100，
+  开发后端 42、测试进程 42 加 NullPool 测试引擎，够用）。
 - 唤醒路径的 SKIP LOCKED（死锁文档 8.1）与当时建议的唤醒路径 `SET LOCAL lock_timeout`（死锁文档第 6 节第 3 条）都不再需要：唤醒路径不再锁会话行。
+- **测试连接与生产同源**：PG 测试的引擎一律经 `tests/fixtures/pg_engine.py` 建（`connect_args` 与生产相同，`tests/test_database_limits.py`
+  静态禁止测试里直接 `create_async_engine`）；共享连接的夹具故意持有长外层事务，在 10 秒 idle 超时下全量通过，不需要为测试单独放宽。
+  用例需要短时限时改 Settings 的副本或 monkeypatch 后再建引擎，没有「测试时关掉超时」的分支。迁移漂移检查与 alembic 一样用同步引擎，不受约束。
 
-新配置，按「配置同步规则」同时改 `.env`、`.env.example`、`core/config.py`，放在 Settings「数据库」与「Run 事件流与执行租约」两组：
+新配置，按「配置同步规则」同时改 `.env`、`.env.example`、`core/config.py`，放在 Settings「数据库」组（第 11 步）；调度与执行三项已在第 7 步加入：
 
 | 环境变量 | Settings 字段 | 默认 | 用途 |
 | --- | --- | --- | --- |
-| `AGENTOS_DB_POOL_SIZE` | `db_pool_size` | 10 | 常驻连接 |
-| `AGENTOS_DB_MAX_OVERFLOW` | `db_max_overflow` | 20 | 溢出连接 |
+| `AGENTOS_DB_POOL_SIZE` | `db_pool_size` | 10 | 常驻连接；溢出按 `run_max_local_executions` 推导 |
 | `AGENTOS_DB_POOL_TIMEOUT_SECONDS` | `db_pool_timeout_seconds` | 10 | 等连接上限 |
 | `AGENTOS_DB_LOCK_TIMEOUT_SECONDS` | `db_lock_timeout_seconds` | 5 | 等锁上限 |
 | `AGENTOS_DB_STATEMENT_TIMEOUT_SECONDS` | `db_statement_timeout_seconds` | 30 | 单条语句上限 |
 | `AGENTOS_DB_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS` | `db_idle_in_transaction_timeout_seconds` | 10 | 事务内空闲上限 |
-| `AGENTOS_DB_TRANSACTION_TIMEOUT_SECONDS` | `db_transaction_timeout_seconds` | 60 | 事务总时长上限，需 PostgreSQL 17+；0 表示不设 |
+| `AGENTOS_DB_TRANSACTION_TIMEOUT_SECONDS` | `db_transaction_timeout_seconds` | 60 | 事务总时长上限，网关核对，与 PostgreSQL 版本无关 |
 | `AGENTOS_RUN_SCHEDULER_POLL_SECONDS` | `run_scheduler_poll_seconds` | 1 | 调度器轮询间隔 |
-| `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` | `run_max_local_executions` | 32 | 本进程同时执行的运行上限 |
+| `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` | `run_max_local_executions` | 32 | 本进程同时执行的运行上限；也是连接池溢出条数 |
 | `AGENTOS_RUN_MAX_ATTEMPTS` | `run_max_attempts` | 3 | 单个运行的执行尝试上限（§6.3） |
 
-删除 `AGENTOS_RUN_REAPER_INTERVAL_SECONDS`（`core/config.py:141`），三处同步删除。
+删除 `AGENTOS_RUN_REAPER_INTERVAL_SECONDS`（`core/config.py:141`），三处同步删除（第 7 步已删）。
+
+**第 11 步已实现**，与初稿的出入：
+
+| 初稿 | 实现 | 理由 |
+| --- | --- | --- |
+| 整个事务用 PostgreSQL 17 的 transaction_timeout，低于 17 时配 0 表示不设 | 网关在语句边界核对，总是生效；配置不接受 0 | 服务器是 16.15；总时长上界不该随版本有无，网关是唯一开事务的地方 |
+| `AGENTOS_DB_MAX_OVERFLOW`（默认 20） | 不设这项，溢出取 `run_max_local_executions` | 两个必须一致的旋钮是约定；初稿的 10 + 20 也少于 32 个执行同时落在工作单元里的需求 |
+| 事务模式连接池不转发启动参数时改 `ALTER ROLE … SET` | 只走建连参数，接入此类连接池时在连接池上配置 | 角色级设置会改到同一角色的其他库与工具 |
+| 个别脚本「以属性声明」只放宽语句时间 | `script_limits` 同时声明语句与总时长，放宽的脚本逐个登记并静态比对 | 批量脚本的总时长同样会超过 60 秒；放宽是逐个审过的例外 |
+| 未写超时之后怎么处理 | 锁冲突重做一次，其余转 `DatabaseTimeoutError`（不继承 AgentException），HTTP 503 | 见 §5.4 |
 
 ## 15. 对照 HugAgentOS
 
@@ -1130,7 +1175,7 @@ Workflow 回合逐步落库与续跑：
 | 每批注入上限 | 20 条、2 万字，首条总取（`src/backend/core/chat/steer_queue.py:341-356`） | §8.2 |
 | 确定性后继 | uuid5 派生 ID（`src/backend/core/chat/runtime/handoff.py:80-89`），在完成事务里交接（`src/backend/core/chat/runtime/completion.py:145-154`） | §8.3 |
 | 唤醒只是提示 | 随生命周期的消费者 + Event，不建孤儿任务（`src/backend/core/memory/outbox/worker.py:129-134`） | §9 |
-| 全局等锁上限 | 所有连接 `lock_timeout`，注释写明防「互相干等的死结」（`src/backend/core/db/engine.py:95-105`） | §14，另加 statement / idle / transaction 超时 |
+| 全局等锁上限 | 所有连接 `lock_timeout`，注释写明防「互相干等的死结」（`src/backend/core/db/engine.py:95-105`） | §14，另加 statement / idle 超时与网关核对的事务总时长 |
 | 父行用 NO KEY UPDATE | 普通 FOR UPDATE 撞外键 KEY SHARE 致全进程停摆（`src/backend/core/chat/compaction_snapshots.py:25-34`） | 与死锁文档 8.3 同结论；目标架构不再锁会话行 |
 
 ### 15.2 有意不同的
@@ -1173,7 +1218,7 @@ Workflow 回合逐步落库与续跑：
 
 ### 16.2 CLAUDE.md 需要改写的约定（改写稿，只写在这里，不改 CLAUDE.md 本身）
 
-按第 1～10 步的实际结果整理，逐条「原文 → 新文」。未列出的条目不变；由用户确认后另行提交（§18 第 12 步）。
+按第 1～11 步的实际结果整理，逐条「原文 → 新文」。未列出的条目不变；由用户确认后另行提交（§18 第 12 步）。
 
 **开头技术栈**
 
@@ -1228,8 +1273,16 @@ Workflow 回合逐步落库与续跑：
 | 条 | 原文 | 新文 |
 | --- | --- | --- |
 | 新增 | — | 表结构只由 Alembic 迁移建立（`uv run alembic upgrade head`），新增或修改 ORM 必须带迁移；没有启动建表开关（`AGENTOS_CREATE_TABLES` 已在 §18 第 10 步删除）。 |
+| 新增 | — | 数据库时限与连接池由 `AGENTOS_DB_*`（`core/config.py` 的 Settings「数据库」组）配置，`database/engine.py` 经建连参数对每条连接生效，事务总时长由工作单元网关核对；取值必须为正（0 在 PostgreSQL 里表示不限）。不得用 `ALTER ROLE / ALTER DATABASE … SET` 或在代码里另行设置超时；连接池溢出条数按 `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` 推导。需要更长时限的脚本用 `script_limits` 在脚本上声明，并登记到 `tests/test_database_limits.py`，不全局放宽。 |
+| 4 | 开始开发或测试前先读取项目已有配置，直接使用 `.env` 中配置的数据库连接和 Redis 连接，不要自行修改为其他地址。 | 原文保留，补：测试只连 `AGENTOS_TEST_DATABASE_URL` 指向的专用库（`tests/conftest.py` 在任何模块建引擎之前切换，未配置或与开发库相同即拒绝启动）；PG 测试的引擎经 `tests/fixtures/pg_engine.py` 建，连接参数与生产同源，不在测试里关掉时限，需要短时限时改 Settings 的值再建引擎。 |
 
-共 25 条（开头技术栈 1、架构与职责 9、Agent 核心（harness）约定 9、命名与类型 3、数据与工具 2、配置与本地环境 1）。
+**API、错误与日志**
+
+| 条 | 原文 | 新文 |
+| --- | --- | --- |
+| 2 | 业务错误统一使用 raise AgentException.message("中文消息", details)，不要新增裸 HTTPException 或临时错误响应结构。 | 原文保留，补：数据库时限与锁冲突由工作单元网关统一转成 `core.errors.DatabaseTimeoutError`（基础设施故障，不继承 AgentException，HTTP 503，外壳相同）；调用方不自行捕获驱动的超时异常，也不在 `except AgentException` 里把它当业务结论。 |
+
+共 28 条（开头技术栈 1、架构与职责 9、Agent 核心（harness）约定 9、命名与类型 3、数据与工具 2、配置与本地环境 3、API、错误与日志 1）。
 
 ### 16.3 其他要同步的文档与注释
 
@@ -1299,9 +1352,9 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 写者槽索引建立时有脏数据 | 历史异常可能留下同会话两个 running 轮次 | 第 3 步迁移先查违反行并失败，人工处理后再迁 |
 | 跨进程认领 | 回合可能在非接收请求的进程上执行 | SSE 本来就按事件流跟随；本地取消在找不到本地任务时走跨进程路径（现有） |
 | 测试替身随数据层换颜色 | 同步 Service 无法再调用 async 仓储替身 | 第 2 步按域分批替换，每批黄金逐字不变作为行为等价证明 |
-| 超时误伤维护任务 | 记忆保留清理等批量语句可能超过 30 秒 | 脚本显式声明更长的 statement_timeout（§14） |
-| 事务模式连接池 | 启动参数可能不生效 | 角色级 `ALTER ROLE … SET`；第 11 步回归用 `SHOW` 验证 |
-| PostgreSQL 版本 | transaction_timeout 需要 17+，版本未确认 | 第 11 步先确认；低于 17 时该项配 0 表示不设（显式取值，不是静默回落） |
+| 超时误伤维护任务 | 记忆保留清理等批量语句可能超过 30 秒 | 脚本用 `script_limits` 显式声明更长的语句与总时长，放宽的脚本逐个登记、静态比对（§14，第 11 步：保留清理、彻底删除记忆、批量删除会话） |
+| 事务模式连接池 | 启动参数可能不生效 | 接入时用 `SHOW` 核对，不转发就在连接池上配置；不用角色级 `ALTER ROLE … SET`（会改到同一角色的其他库与工具，§14）；第 11 步回归用 `SHOW` 验证了生产引擎、三种网关、Memory Worker 与测试引擎 |
+| PostgreSQL 版本 | transaction_timeout 需要 17+ | 已确认 16.15；事务总时长改由网关在语句边界核对，与版本无关、总是生效（§14） |
 | 前端契约 | in_flight、stream_offset、run_resumed、needs_attention、注入后的响应形状 | P1～P4 已定（§20）；第 7 步上线前与前端对齐 |
 
 ## 20. 待拍板

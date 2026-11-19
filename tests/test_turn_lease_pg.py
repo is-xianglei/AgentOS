@@ -13,11 +13,9 @@ from typing import Any
 
 import pytest
 from sqlalchemy import func, update
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
-from core.config import settings
 from core.errors import AgentException, LeaseLostError
 from core.run_events import LocalRunEventStore
 from harness.app.uow_port import RunFence
@@ -31,6 +29,7 @@ from session.repository import SessionRepository
 from session.service import SessionService, TurnClaim
 from tests.fixtures.harness_factory import RecordingHints
 from tests.fixtures.lead_turns import LeaseTestStore, complete_lead_turn
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.shared_uow import SharedConnectionGateway, SharedConnectionUnitOfWork
 from tests.fixtures.team_pg import scope_activation_claims
 from user.models import UserRecord
@@ -60,7 +59,7 @@ class _Shared:
 
 @pytest.fixture
 async def pg():
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

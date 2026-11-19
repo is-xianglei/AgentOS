@@ -17,12 +17,9 @@ from typing import Any
 
 import pytest
 from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.models import AgentRecord
-from core.config import settings
 from core.errors import AgentException
 from core.event_bus import NullStreamBus
 from core.run_events import LocalRunEventStore
@@ -43,6 +40,7 @@ from team.repository import TeamRepository
 from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
 from tests.fixtures.harness_factory import harness_for_tests, make_agent_runtime
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.shared_uow import SharedConnectionRequests
 from tests.fixtures.team_pg import apply_tool, team_pg_env
@@ -127,7 +125,7 @@ async def _seed(shared: _Shared) -> SimpleNamespace:
 
 @pytest.fixture
 async def env(monkeypatch: pytest.MonkeyPatch):
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

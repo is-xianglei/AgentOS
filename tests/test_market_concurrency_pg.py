@@ -15,11 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import delete, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
-from core.config import settings
 from core.errors import AgentException
 from market import actions as market_actions
 from market.models import MarketListingRecord
@@ -27,6 +25,7 @@ from market.repository import MarketRepository
 from market.service import MarketService
 from skill.actions import parse_skill_bundle
 from skill.repository import SkillRepository
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
@@ -61,7 +60,7 @@ async def _backend_pid(session: AsyncSession) -> int:
 @pytest.fixture
 async def env() -> AsyncIterator[SimpleNamespace]:
     """已提交的发布工作区、owner、审核人和一个 Skill；用例结束后物理删除全部测试数据。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         async with engine.connect() as probe:
             await probe.execute(text("SELECT 1"))

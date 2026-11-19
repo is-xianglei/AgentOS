@@ -101,6 +101,44 @@ class RunFence:
 # 所属域提供的围栏函数：按 fence.exclusive 锁运行行并调用 fence.verify；由组装根按运行种类注册。
 type FenceCheck = Callable[[Session, RunFence], None]
 
+# 脚本函数上记录显式时限的属性名，由 script_limits 写入、网关读取。
+_LIMITS_ATTRIBUTE = "__script_limits__"
+
+
+@dataclass(frozen=True)
+class ScriptLimits:
+    """脚本显式声明的数据库时限（秒），取代全局的单条语句上限与事务总时长上限（§14）。
+
+    只给数据量随库或随用户增长的批量脚本用：默认时限对事务脚本已经足够，需要更长时间的脚本在定义处写明，不靠全局放宽。
+    网关在事务开头 ``SET LOCAL statement_timeout``（事务结束即恢复），并按 transaction_seconds 核对总时长。
+    """
+
+    statement_seconds: float
+    transaction_seconds: float
+
+    def __post_init__(self) -> None:
+        if not 0 < self.statement_seconds <= self.transaction_seconds:
+            raise ValueError("脚本时限须满足 0 < 单条语句上限 <= 事务总时长上限")
+
+
+def script_limits[F: Callable[..., object]](
+    *, statement_seconds: float, transaction_seconds: float
+) -> Callable[[F], F]:
+    """装饰事务脚本，声明它需要的单条语句与事务总时长上限（秒）；函数本身不变。"""
+    limits = ScriptLimits(statement_seconds, transaction_seconds)
+
+    def mark(script: F) -> F:
+        setattr(script, _LIMITS_ATTRIBUTE, limits)
+        return script
+
+    return mark
+
+
+def declared_limits(script: Callable[..., object]) -> ScriptLimits | None:
+    """脚本用 script_limits 声明的时限；没有声明时为 None，网关按全局时限执行。"""
+    limits = getattr(script, _LIMITS_ATTRIBUTE, None)
+    return limits if isinstance(limits, ScriptLimits) else None
+
 
 class SchedulerHints(Protocol):
     """调度器提示口：网关提交后逐个交出唤醒提示。只置位、不做 I/O、不建任务（§9）。"""

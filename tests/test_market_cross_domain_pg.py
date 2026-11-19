@@ -12,20 +12,19 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.models import AgentRecord
 from agent.service import AgentDefinitionService
-from core.config import settings
 from core.errors import AgentException
 from skill.actions import parse_skill_bundle, parse_skill_mds
 from skill.bundle import SkillBundle, SkillMdParses, encode_file
 from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillInstallDecision, SkillService
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tools.models import ToolRecord
 from tools.repository import ToolCatalogRepository
@@ -55,7 +54,7 @@ def _enabled_tool_ids(db: Session) -> dict[str, int]:
 
 @pytest.fixture
 async def pg():
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

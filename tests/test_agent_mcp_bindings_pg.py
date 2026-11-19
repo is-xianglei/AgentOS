@@ -19,17 +19,16 @@ import httpx
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.models import AgentMcpServerRecord, AgentRecord
 from agent.service import AgentDefinitionService, AgentMcpBinding, AgentMcpBindingInput
-from core.config import settings
 from core.errors import AgentException
 from harness.domain.mcp import model_tool_names
 from mcp_server.models import McpServerRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.request_uow import SessionGateway, override_uow
 from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
@@ -59,7 +58,7 @@ def _server(workspace_id: int, server_key: str, **overrides: Any) -> McpServerRe
 @pytest.fixture
 async def pg() -> AsyncIterator[SimpleNamespace]:
     """外层事务：两个工作区；admin、member 与另一工作区的 owner；若干 server 与一个 Agent。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

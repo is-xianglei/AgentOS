@@ -1,6 +1,6 @@
 """审批挂起与恢复的真实 PostgreSQL 回归（docs/short-transaction-design.md §11、§7.4、§18 第 8 步）。
 
-team_pg 搭法（真实提交、结束物理删除、测试连接 lock_timeout 3 秒），lead 回合由本测试的调度器认领后真实执行；
+team_pg 搭法（真实提交、结束物理删除、测试连接带与生产同源的 lock_timeout），lead 回合由本测试的调度器认领后真实执行；
 需要审批的是 Bash（requires_approval、replay=never），它的执行换成可控的替身，不跑真实命令：
 - 决定：HTTP 记录决定后立即返回，不执行工具、不认领租约；调度器认领后在锁外执行已批准的工具，发言接口的流
   跟随这次运行；决定接口在 I/O 期间不持有事务（pg_stat_activity 只看本测试连接）；

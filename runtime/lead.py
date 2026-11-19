@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from core.errors import AgentException, LeaseLostError
+from core.errors import AgentException, DatabaseTimeoutError, LeaseLostError
 from core.event_bus import RunBus
 from core.events import (
     ORCHESTRATOR_ACTOR,
@@ -86,9 +86,12 @@ def turn_failure_info(exc: Exception) -> ErrorInfo:
 
     只有 AgentException 的消息是面向用户的业务文案;其余异常的 str() 可能含连接串、
     上游原始响应等内部细节,一律换成固定文案,详情只进服务端日志。
+    数据库时限的消息由网关给出、不含内部细节,照原文展示;事务已回滚,可以重试。
     """
     if isinstance(exc, AgentException):
         return ErrorInfo(code="TURN_FAILED", message=exc.message, fatal=True)
+    if isinstance(exc, DatabaseTimeoutError):
+        return ErrorInfo(code="TURN_FAILED", message=exc.message, retriable=True, fatal=True)
     transient = isinstance(exc, ModelConnectionError) or (
         isinstance(exc, ModelStatusError) and (exc.status_code == 429 or exc.status_code >= 500)
     )

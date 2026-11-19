@@ -6,7 +6,7 @@
 - 工具阶段续跑：事务型工具缺结果就直接执行，I/O 型按重放策略，never 转需要人工处理并补配对结果；
 - 一次 25 条消息分两批入史（每批至多 20 条），正文累计超过 2 万字时截断到下一批；
 - lead 回合的长事务开着（已插 tool_calls 与消息）时调用事务型工具都不阻塞，另一个队友改 lead 刚建的任务也不阻塞。
-数据真实提交、结束物理删除；测试连接设 lock_timeout 3 秒，被挡住即报错。
+数据真实提交、结束物理删除；测试连接带与生产同源的 lock_timeout，被挡住即报错。
 """
 
 import asyncio
@@ -17,10 +17,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import update
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
-from core.config import settings
 from core.event_bus import NullStreamBus
 from database import uow as uow_module
 from harness.adapters.tools.builtin.echo import EchoTool
@@ -37,6 +34,7 @@ from task.service import TaskService
 from team.models import TeamActivationRecord
 from team.service import TeamService
 from tests.fixtures.lead_turns import LeaseTestStore, start_lead_turn
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import (
     TeamPg,
@@ -65,11 +63,7 @@ async def env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
 @pytest.fixture
 async def probe(env: TeamPg) -> AsyncIterator[Any]:
     """另一个 application_name 的引擎，用来查本测试连接的 pg_stat_activity，自身不计入。"""
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": f"{env.app_name}-probe"},
-    )
+    engine = pg_engine(application_name=f"{env.app_name}-probe")
     try:
         yield engine
     finally:

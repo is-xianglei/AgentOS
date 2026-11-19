@@ -19,8 +19,7 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
@@ -31,6 +30,7 @@ from harness.domain.mcp_oauth import McpOAuthGrant, McpOAuthToken
 from mcp_server.actions import McpOAuthCatalog, McpServerGatewayRegistry
 from mcp_server.models import McpOAuthTokenRecord, McpServerRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
@@ -69,7 +69,7 @@ def _server(workspace_id: int, server_key: str, **overrides: Any) -> McpServerRe
 @pytest.fixture
 async def env() -> AsyncIterator[SimpleNamespace]:
     """已提交的工作区（admin、member、other）与两个 OAuth server（共享、member 的私有）；结束后物理删除。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         async with engine.connect() as probe:
             if not await probe.scalar(text("SELECT to_regclass('mcp_oauth_tokens')")):

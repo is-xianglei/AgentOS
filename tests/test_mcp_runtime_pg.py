@@ -15,11 +15,9 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
-from core.config import settings
 from core.errors import AgentException
 from harness.app.tool_set import ToolSet
 from harness.bootstrap import default_harness
@@ -27,6 +25,7 @@ from harness.domain.tool import ToolCaller, ToolOutput
 from runtime.calls import RunCalls
 from runtime.scripts.interaction import DecisionInput, _normalize_approval
 from session.models import SessionRecord
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import SessionUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedTool
 from tests.fixtures.team_pg import insert_tool_call
@@ -41,7 +40,7 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 async def pg() -> AsyncIterator[SimpleNamespace]:
     """外层事务里的工作区：admin 与 member 两个成员和 member 的一个会话；用例结束整体回滚。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

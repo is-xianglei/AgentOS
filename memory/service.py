@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import AgentException
+from harness.app.uow_port import script_limits
 from memory.models import (
     MemoryItemRecord,
     MemoryRevisionRecord,
@@ -737,6 +738,9 @@ def issue_purge_confirmation(
     )
 
 
+# 彻底删除整个 Memory 空间（docs/short-transaction-design.md §14）：逐类计数再级联物理删除，冻结上下文按该用户
+# 全部轮次删除，耗时随用户的数据量增长，不受单次请求参数约束。全局时限按毫秒级的事务脚本定，这里显式放宽。
+@script_limits(statement_seconds=120, transaction_seconds=180)
 def purge_memories(
     db: Session,
     workspace_id: int,

@@ -8,7 +8,7 @@
 - 调用方被取消时工作单元照常跑完再重抛，之后本测试的连接没有 idle in transaction；
 - 脚本里再检出连接被 G1 拦下；慢脚本记 G2 告警；
 - 不属于任何执行的网关：脚本交回事件或唤醒提示、带围栏写入都报错回滚，不静默丢弃。
-数据真实提交，结束时物理删除；连接设 application_name 与 lock_timeout，pg_stat_activity 只看本测试的连接
+数据真实提交，结束时物理删除；连接设 application_name、带与生产同源的 lock_timeout，pg_stat_activity 只看本测试的连接
 （共享开发库里另有无关的连接，按全局计数会误报）。
 """
 
@@ -25,13 +25,8 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.ext.asyncio import (
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
@@ -43,6 +38,7 @@ from harness.app.uow_port import Outcome, RunFence
 from harness.bootstrap import detached_unit_of_work, sql_unit_of_work
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from team.models import TeamActivationRecord, TeamMemberRecord
+from tests.fixtures.pg_engine import pg_engine
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
 
@@ -136,12 +132,7 @@ async def _seed(db: AsyncSession) -> dict[str, Any]:
 @pytest.fixture
 async def env():
     app_name = f"agentos-uow-test-{uuid.uuid4().hex[:8]}"
-    # lock_timeout 远大于用例里的等待，只在回归时让锁等待到点报错，不让测试连接一直挂着。
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": app_name, "options": "-c lock_timeout=10s"},
-    )
+    engine = pg_engine(application_name=app_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     try:
         async with sessions() as db:
@@ -684,6 +675,7 @@ async def test_gateway_requires_every_run_kind_fenced():
             bus=RecordingBus(),
             hints=RecordingHints(),
             fences={"turn": fence_turn_only},
+            transaction_seconds=settings.db_transaction_timeout_seconds,
         )
 
 

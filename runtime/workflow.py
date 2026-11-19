@@ -26,7 +26,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 from agent.service import AgentRuntimeConfig, read_runtime_config
-from core.errors import AgentException, LeaseLostError
+from core.errors import AgentException, DatabaseTimeoutError, LeaseLostError
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
 from core.events import (
     ORCHESTRATOR_ACTOR,
@@ -994,7 +994,7 @@ class WorkflowRuntime:
             )
             if not await self._end(run, "failed"):
                 return
-            if isinstance(exc, AgentException):
+            if isinstance(exc, (AgentException, DatabaseTimeoutError)):
                 message = exc.message
             else:
                 message = "Workflow执行失败。"

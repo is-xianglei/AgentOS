@@ -8,10 +8,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.router import api_router
 from core.error_handlers import (
     agent_error_handler,
+    database_timeout_handler,
     unhandled_error_handler,
     validation_error_handler,
 )
-from core.errors import AgentException
+from core.errors import AgentException, DatabaseTimeoutError
 from core.logging import request_context_middleware, setup_logging
 from core.run_events import check_run_event_store, close_run_event_store
 from harness.bootstrap import close_mcp_runtime, default_harness, platform_tool_set, run_scheduler
@@ -69,6 +70,7 @@ def create_app() -> FastAPI:
     )
     app.middleware("http")(request_context_middleware)
     app.add_exception_handler(AgentException, agent_error_handler)
+    app.add_exception_handler(DatabaseTimeoutError, database_timeout_handler)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.add_exception_handler(Exception, unhandled_error_handler)
     app.include_router(api_router)

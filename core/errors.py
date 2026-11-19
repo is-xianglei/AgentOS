@@ -48,6 +48,24 @@ class LeaseLostError(AgentException):
     status_code = 409
 
 
+class DatabaseTimeoutError(Exception):
+    """工作单元撞上数据库时限（等连接、等锁、单条语句、事务空闲、事务总时长）或锁冲突，事务已整体回滚。
+
+    由工作单元网关把驱动异常转成本类型（docs/short-transaction-design.md §5.4、§14）：message 是可展示的中文，
+    details 只有 reason，不含 SQL、参数与连接信息；执行体按失败处理，HTTP 经 core/error_handlers.py 返回 503，
+    响应外壳与 AgentException 相同。
+    不继承 AgentException：它是基础设施故障而不是业务结论，按业务错误改写的处理（鉴权失败改 401 / 403、
+    记忆任务的模型缺失按不可重试）不得把它吞成业务结论。
+    """
+
+    status_code = 503
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        self.message = message
+        self.details = details or {}
+        super().__init__(message)
+
+
 def error_payload(
     request: Request,
     message: str,

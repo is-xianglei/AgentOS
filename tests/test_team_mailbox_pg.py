@@ -19,8 +19,7 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
@@ -41,6 +40,7 @@ from team.repository import TeamRepository
 from team.service import TEAMMATE_MAX_AUTONOMOUS_CYCLES, CycleOutcome, TeamService
 from tests.fixtures.harness_factory import RecordingHints
 from tests.fixtures.lead_turns import start_lead_turn
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import scope_activation_claims
 from user.models import UserRecord
@@ -101,7 +101,7 @@ async def _seed(db: AsyncSession, *, status: str = "idle") -> int:
 
 @pytest.fixture
 async def pg(monkeypatch: pytest.MonkeyPatch):
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过
@@ -804,7 +804,7 @@ async def test_turbo_session_parks_team_mail_and_user_turn_skips_it(
 @pytest.fixture
 async def committed(monkeypatch: pytest.MonkeyPatch):
     """两个真实连接并发；数据真实提交，结束时删除会话（级联删团队数据）与用户、工作区。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         async with AsyncSession(engine, expire_on_commit=False) as db:
             session_id = await _seed(db)

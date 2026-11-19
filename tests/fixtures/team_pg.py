@@ -1,8 +1,8 @@
 """团队与队友激活的真实 PostgreSQL 测试搭法（docs/short-transaction-design.md §18）。
 
-数据真实提交、用例结束物理删除；测试引擎设 application_name 与 lock_timeout，锁等待到点报错而不是挂住，
-pg_stat_activity 的断言只看本测试的连接。执行包装层与事件流接到测试引擎与进程内事件流上；调度器是测试自己的
-RunScheduler（不启动后台循环，由 settle 逐轮驱动），装配走组装根的 Harness。
+数据真实提交、用例结束物理删除；测试引擎设 application_name，数据库时限与生产同源（tests/fixtures/pg_engine.py），
+锁等待到点报错而不是挂住，pg_stat_activity 的断言只看本测试的连接。执行包装层与事件流接到测试引擎与进程内事件流上；
+调度器是测试自己的 RunScheduler（不启动后台循环，由 settle 逐轮驱动），装配走组装根的 Harness。
 lead 回合由调度器认领后启动：默认把 lead 回合的执行接住（只记轮次、交还租约之前直接按完成收尾），需要真实跑
 lead 的用例传 run_leads=True 的 team_runtime。
 """
@@ -15,18 +15,11 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete, text
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.models import AgentRecord
-from core.config import settings
 from core.run_events import LocalRunEventStore
 from harness.app.agent_service import ExecutionHandle
 from harness.app.uow_port import Outcome
@@ -42,12 +35,11 @@ from team.repository import TeamRepository
 from team_definition.models import TeamDefinitionRecord
 from tools.models import ToolCallRecord
 from tests.fixtures.harness_factory import make_agent_runtime
+from tests.fixtures.pg_engine import pg_engine
 from user.models import UserRecord
 from workflow.models import WorkflowRecord
 from workspace.models import WorkspaceRecord
 
-# 测试连接的等锁上限：远大于用例里的正常等待，回归时锁等待到点报错，不把连接一直挂住。
-LOCK_TIMEOUT_SECONDS = 3
 # 等本测试的执行全部结束的上限。
 SETTLE_SECONDS = 10.0
 
@@ -238,14 +230,7 @@ async def team_pg_env(
     下一轮认领时不会再被启动（只认领一次，见 _launch_turn）。为 True 时真实启动 lead 执行。
     """
     app_name = f"agentos-team-test-{uuid.uuid4().hex[:8]}"
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={
-            "application_name": app_name,
-            "options": f"-c lock_timeout={LOCK_TIMEOUT_SECONDS}s",
-        },
-    )
+    engine = pg_engine(application_name=app_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     try:
         user_id, workspace_id, session_id = await seed_user_session(sessions)
@@ -330,7 +315,6 @@ async def history(env: TeamPg, member_name: str) -> list[tuple[str, Any]]:
 
 
 __all__ = [
-    "LOCK_TIMEOUT_SECONDS",
     "TeamPg",
     "apply_tool",
     "cleanup",

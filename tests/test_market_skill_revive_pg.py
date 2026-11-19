@@ -23,13 +23,11 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import Connection, select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.service import AgentDefinitionService
 from api.deps import get_current_active_user, get_current_workspace_id, get_uow
-from core.config import settings
 from market import actions as market_actions
 from market.models import MarketInstallRecord
 from market.schemas import MarketBrowseItem, MarketInstallResult
@@ -38,6 +36,7 @@ from skill.actions import parse_skill_bundle
 from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillService
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
@@ -63,7 +62,7 @@ _WORKSPACE_KEYS = ("publisher", "installer", "second")
 
 @pytest.fixture
 async def pg():
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

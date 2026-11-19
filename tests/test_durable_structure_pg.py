@@ -6,7 +6,7 @@
 - 账本键：同一 (run_id, caller_key, tool_use_id) 第二条撞唯一键，发起方不同可共存，键三列须同有同无；
 - team_members.history 回填成 team_member_messages，顺序与内容一致；无法回填的成员列出后失败。
 第 3 步的历史双写在第 5 步随读路径切换删除，逐步追加由 tests/test_activation_uow_pg.py 覆盖。
-整个用例包在外层事务里，结束时回滚，迁移的 DDL 与测试数据一起撤销；连接设 application_name 与 lock_timeout，
+整个用例包在外层事务里，结束时回滚，迁移的 DDL 与测试数据一起撤销；连接设 application_name、带与生产同源的 lock_timeout，
 拿不到锁即报错，不堵住共享开发库。
 """
 
@@ -23,13 +23,12 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
-from core.config import settings
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from team.models import TeamActivationRecord, TeamMemberRecord
+from tests.fixtures.pg_engine import pg_engine
 from tools.models import ToolCallRecord
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -69,11 +68,7 @@ def _load_migration() -> ModuleType:
 @pytest.fixture
 async def pg():
     app_name = f"agentos-structure-test-{uuid.uuid4().hex[:8]}"
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": app_name, "options": "-c lock_timeout=5s"},
-    )
+    engine = pg_engine(application_name=app_name)
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

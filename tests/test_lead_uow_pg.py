@@ -6,7 +6,7 @@
 - 同进程、跨进程取消：已落库的消息不重复、在途文本补写一次、tool_use 成对；事件流被删时照样收尾；
 - 召回在续跑时幂等：冻结一次、选择器只调一次，续跑读回同一份；
 - 同一运行里重复的 tool_use ID 改写成唯一，账本意图不撞键。
-数据真实提交、结束物理删除；测试连接设 lock_timeout 3 秒，被挡住即报错。
+数据真实提交、结束物理删除；测试连接带与生产同源的 lock_timeout，被挡住即报错。
 """
 
 import asyncio
@@ -18,8 +18,6 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
 from core.config import settings
 from core.events import BlockType
@@ -44,6 +42,7 @@ from session.models import SessionTurnRecord
 from task.service import TaskService
 from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.lead_turns import LeaseTestStore, complete_lead_turn, start_lead_turn
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import TeamPg, idle_in_transaction, open_transactions, team_pg_env
 from workspace.models import WorkspaceMemberRecord
@@ -81,11 +80,7 @@ async def env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TeamPg]:
 @pytest.fixture
 async def probe(env: TeamPg) -> AsyncIterator[Any]:
     """另一个 application_name 的引擎，用来查本测试连接的 pg_stat_activity，自身不计入。"""
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": f"{env.app_name}-probe"},
-    )
+    engine = pg_engine(application_name=f"{env.app_name}-probe")
     try:
         yield engine
     finally:

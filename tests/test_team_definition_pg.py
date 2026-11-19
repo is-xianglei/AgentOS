@@ -12,17 +12,16 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.models import AgentRecord
-from core.config import settings
 from core.errors import AgentException
 from session.models import SessionRecord
 from team.models import TeamMemberRecord, TeamRecord
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
 from team_definition.service import TeamDefinitionMemberInput, TeamDefinitionService
+from tests.fixtures.pg_engine import pg_engine
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -75,7 +74,7 @@ async def _seed(db: AsyncSession) -> SimpleNamespace:
 
 @pytest.fixture
 async def pg():
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

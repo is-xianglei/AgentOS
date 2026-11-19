@@ -128,6 +128,17 @@ class Settings(BaseSettings):
     database_url: str | None = None
     # pytest 专用库：tests/conftest.py 在建引擎之前把 database_url 换成它；未配置或与开发库相同则拒绝启动。
     test_database_url: str | None = None
+    # 连接池（docs/short-transaction-design.md §14）：常驻条数；溢出条数按 run_max_local_executions 推导，
+    # 不单独配置，见 database/engine.py 的 build_engine()。
+    db_pool_size: int = Field(default=10, ge=1)
+    db_pool_timeout_seconds: float = Field(default=10, gt=0)  # 等连接上限
+    # 每条连接的数据库时限，经建连启动参数设置；都必须大于 0：每一种数据库等待都有上界。
+    # 须满足 LOCK < STATEMENT <= TRANSACTION，见 _check_db_timeouts()。
+    db_lock_timeout_seconds: float = Field(default=5, gt=0)  # 等锁上限
+    db_statement_timeout_seconds: float = Field(default=30, gt=0)  # 单条语句上限
+    db_idle_in_transaction_timeout_seconds: float = Field(default=10, gt=0)  # 事务内空闲上限
+    # 事务总时长上限：由工作单元网关在每条语句之前核对，与 PostgreSQL 版本无关（17 的 transaction_timeout 不用）。
+    db_transaction_timeout_seconds: float = Field(default=60, gt=0)
 
     # --- Redis ---------------------------------------------------------------
     redis_url: str | None = None
@@ -143,7 +154,7 @@ class Settings(BaseSettings):
     run_lease_seconds: int = Field(default=90, ge=15)
     # 调度器轮询间隔:唤醒提示丢了最多晚这么久被认领(docs/short-transaction-design.md §9)。
     run_scheduler_poll_seconds: float = Field(default=1, gt=0)
-    # 本进程同时执行的运行上限,调度器只认领跑得动的运行。
+    # 本进程同时执行的运行上限,调度器只认领跑得动的运行;连接池的溢出条数也按它推导(database/engine.py)。
     run_max_local_executions: int = Field(default=32, ge=1)
     # 单个运行的执行尝试上限,到上限转 failed(crash_loop)。
     run_max_attempts: int = Field(default=3, ge=1)
@@ -242,6 +253,23 @@ class Settings(BaseSettings):
                 "MCP 超时配置须满足 AGENTOS_MCP_CONNECT_TIMEOUT_SECONDS < "
                 "AGENTOS_MCP_LIST_TIMEOUT_SECONDS < AGENTOS_MCP_RESOLVE_TIMEOUT_SECONDS,"
                 f"当前为 {connect} / {list_timeout} / {resolve}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_db_timeouts(self) -> Settings:
+        """数据库时限须满足 LOCK < STATEMENT <= TRANSACTION：等锁在语句之内，语句在事务之内。
+
+        否则等锁超时会先被语句超时打断，锁冲突被当成语句超时报出、不再重做；事务上限也短于它包含的单条语句。
+        """
+        lock = self.db_lock_timeout_seconds
+        statement = self.db_statement_timeout_seconds
+        transaction = self.db_transaction_timeout_seconds
+        if not lock < statement <= transaction:
+            raise ValueError(
+                "数据库时限须满足 AGENTOS_DB_LOCK_TIMEOUT_SECONDS < "
+                "AGENTOS_DB_STATEMENT_TIMEOUT_SECONDS <= AGENTOS_DB_TRANSACTION_TIMEOUT_SECONDS,"
+                f"当前为 {lock} / {statement} / {transaction}"
             )
         return self
 

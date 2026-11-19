@@ -103,8 +103,15 @@ def sql_unit_of_work(
     """构造工作单元网关：全仓唯一实例化 SqlUnitOfWork 的地方，按执行给出事件总线与调度器提示口。
 
     会话工厂由调用方给出：生产路径在组装根内传 AsyncSessionLocal，测试传自己的引擎。
+    三种网关的事务总时长上限都取 Settings 的 db_transaction_timeout_seconds（§14）。
     """
-    return SqlUnitOfWork(sessions, bus=bus, hints=hints, fences=run_fences())
+    return SqlUnitOfWork(
+        sessions,
+        bus=bus,
+        hints=hints,
+        fences=run_fences(),
+        transaction_seconds=settings.db_transaction_timeout_seconds,
+    )
 
 
 def detached_unit_of_work(sessions: SessionMaker) -> DetachedUnitOfWork:
@@ -112,13 +119,17 @@ def detached_unit_of_work(sessions: SessionMaker) -> DetachedUnitOfWork:
 
     没有围栏、事件出口与调度器提示口：写脚本直接返回值，交回 Outcome 在提交前报错回滚。
     """
-    return DetachedSqlUnitOfWork(sessions)
+    return DetachedSqlUnitOfWork(
+        sessions, transaction_seconds=settings.db_transaction_timeout_seconds
+    )
 
 
 def request_unit_of_work(sessions: SessionMaker, *, hints: SchedulerHints) -> RequestUnitOfWork:
     """请求里要唤醒运行的写入口（建会话、人工交互的决定与取消）：不带围栏，唤醒提示提交后交给 hints；
     请求路径没有事件流的写入权，写脚本交回事件在提交前报错回滚。"""
-    return RequestSqlUnitOfWork(sessions, hints=hints)
+    return RequestSqlUnitOfWork(
+        sessions, hints=hints, transaction_seconds=settings.db_transaction_timeout_seconds
+    )
 
 
 def run_scheduler_for(sessions: SessionMaker) -> RunScheduler:

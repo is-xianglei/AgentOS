@@ -6,6 +6,12 @@ write：开短会话并立即检出连接 → 置脚本作用域（G1）→ run_
 工作单元在内部任务里执行，调用方被取消时等它结束再重抛取消，取消只落在两个工作单元之间（§5.4）。
 脚本交回的值在提交之前检查，含 ORM 实例即抛 TypeError 并回滚（R8 的运行时部分，§3.2）。
 
+时限（§5.4、§14）：等连接、等锁、单条语句、事务内空闲由引擎的连接池与连接参数给出（database/engine.py），
+事务总时长由网关在每条语句之前核对；脚本可用 script_limits 显式放宽单条语句与总时长。撞上时限或锁冲突时
+事务已整体回滚，网关把驱动异常转成 DatabaseTimeoutError，调用方按失败处理。锁冲突（等锁超时、死锁）先换新事务
+重做一次：脚本只有数据库副作用（R1～R4）、不改入参，事件与提示提交后才发出，重做与第一次执行没有区别；
+其余时限出自脚本本身或进程过载，立即重做无益，直接报错。
+
 三种网关共用一份私有实现，公开端口分开（harness/app/uow_port.py）：
 - SqlUnitOfWork 属于一次执行：事件总线与调度器提示口必填，write 收围栏，写脚本返回 Outcome；
 - DetachedSqlUnitOfWork 不属于任何执行（调度器认领、进程级的 MCP OAuth 存储、HTTP 请求）：write 不收围栏，
@@ -30,16 +36,25 @@ from typing import Any, Concatenate
 from uuid import UUID
 
 from pydantic import BaseModel
-from sqlalchemy import event, inspect
+from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import Engine, Row
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapper, Session
 from sqlalchemy.pool import Pool
 
-from core.errors import AgentException, LeaseLostError
+from core.errors import AgentException, DatabaseTimeoutError, LeaseLostError
 from core.event_bus import RunBus
 from core.wake import RUN_KINDS, RunKind, WakeHint
-from harness.app.uow_port import FenceCheck, Outcome, RunFence, SchedulerHints
+from database.engine import milliseconds
+from harness.app.uow_port import (
+    FenceCheck,
+    Outcome,
+    RunFence,
+    SchedulerHints,
+    declared_limits,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,12 +87,53 @@ _MAPPED_TYPES: dict[type, bool] = {}
 # 打开一个短会话的工厂：生产路径是 async_sessionmaker，测试可给共享连接的工厂。
 type SessionMaker = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
+# 脚本声明了更长的单条语句上限时，在事务开头设置；SET LOCAL 随事务结束恢复，连接归还时不留痕迹。
+_SET_STATEMENT_TIMEOUT = text("SELECT set_config('statement_timeout', :value, true)")
+
+
+@dataclass(frozen=True)
+class _UnitLimits:
+    """一个工作单元的时限：statement_seconds 为空表示沿用连接上的全局值。"""
+
+    statement_seconds: float | None
+    transaction_seconds: float
+
+
+@dataclass(frozen=True)
+class _LimitFailure:
+    """撞上数据库时限或锁冲突：reason 进日志与错误详情，text 是给调用方的中文消息，retry 表示换新事务重做一次。"""
+
+    reason: str
+    text: str
+    retry: bool = False
+
+
+# 按 SQLSTATE 识别：服务器回了错误，事务一定没有提交。连接断开等没有 SQLSTATE 的错误提交结果未知，不在此列，
+# 原样抛给调用方（§5.4：执行体按失败处理，终态脚本在锁内按库重读收敛）。
+_SQLSTATE_FAILURES: dict[str, _LimitFailure] = {
+    "55P03": _LimitFailure("lock_timeout", "数据库繁忙：等待数据锁超时，请稍后重试", retry=True),
+    "40P01": _LimitFailure("deadlock", "数据库繁忙：与其他操作发生锁冲突，请稍后重试", retry=True),
+    "57014": _LimitFailure("statement_timeout", "数据库繁忙：语句执行超时，请稍后重试"),
+    "25P03": _LimitFailure(
+        "idle_in_transaction_timeout", "数据库事务空闲超时，已被数据库断开，请稍后重试"
+    ),
+}
+_POOL_TIMEOUT = _LimitFailure("pool_timeout", "数据库繁忙：等待数据库连接超时，请稍后重试")
+_TRANSACTION_TIMEOUT = _LimitFailure(
+    "transaction_timeout", "数据库事务超过时长上限，已回滚，请稍后重试"
+)
+
+
+class _TransactionDeadline(Exception):
+    """脚本的事务超过总时长上限：在下一条语句执行之前抛出，网关转成 DatabaseTimeoutError。"""
+
 
 @dataclass
 class _ScriptScope:
-    """正在执行的脚本：G1 据此识别脚本内的连接检出，G2 据此累计行数。"""
+    """正在执行的脚本：G1 据此识别脚本内的连接检出，G2 据此累计行数，事务总时长据 deadline 核对。"""
 
     name: str
+    deadline: float
     rows: int = 0
 
 
@@ -97,6 +153,26 @@ def _forbid_checkout_in_script(dbapi_connection: Any, record: Any, proxy: Any) -
         raise NestedConnectionError(f"事务脚本 {scope.name} 内不得再检出数据库连接")
 
 
+@event.listens_for(Engine, "before_cursor_execute")
+def _enforce_transaction_deadline(
+    conn: Any,
+    cursor: Any,
+    statement: str,
+    parameters: Any,
+    context: Any,
+    executemany: bool,
+) -> None:
+    """事务总时长上限：脚本里的每条语句执行之前核对，过了截止时间就抛出，整个事务回滚。
+
+    在语句边界核对即可封顶：执行中的语句由 statement_timeout 打断，语句之间的空闲由 idle 超时断开，
+    事务最长持续总时长上限再加一条语句的上限。不用 PostgreSQL 17 的 transaction_timeout：服务器版本无关，
+    且脚本声明的放宽由网关一处执行。
+    """
+    scope = _ACTIVE_SCRIPT.get()
+    if scope is not None and time.monotonic() > scope.deadline:
+        raise _TransactionDeadline(f"事务脚本 {scope.name} 超过事务总时长上限")
+
+
 @event.listens_for(Engine, "after_cursor_execute")
 def _count_script_rows(
     conn: Any,
@@ -113,10 +189,20 @@ def _count_script_rows(
 
 
 class _Gateway:
-    """两种网关共用的私有实现：开短会话并立即检出连接、置脚本作用域、提交或回滚、读脚本的只读事务。"""
+    """三种网关共用的私有实现：开短会话并立即检出连接、置脚本作用域、提交或回滚、读脚本的只读事务，
+    以及时限：transaction_seconds 是事务总时长的全局上限，脚本声明的时限优先。"""
 
-    def __init__(self, sessions: SessionMaker) -> None:
+    def __init__(self, sessions: SessionMaker, *, transaction_seconds: float) -> None:
+        if transaction_seconds <= 0:
+            raise AgentException.message("事务总时长上限必须大于 0")
         self._sessions = sessions
+        self._transaction_seconds = transaction_seconds
+
+    def _limits(self, script: Callable[..., object]) -> _UnitLimits:
+        declared = declared_limits(script)
+        if declared is None:
+            return _UnitLimits(None, self._transaction_seconds)
+        return _UnitLimits(declared.statement_seconds, declared.transaction_seconds)
 
     async def read[**P, T](
         self,
@@ -136,21 +222,28 @@ class _Gateway:
             db.flush()
             return value
 
-        return await _finish_despite_cancel(self._read(name, body))
+        return await _finish_despite_cancel(self._read(name, self._limits(script), body))
 
-    async def _read[T](self, name: str, body: Callable[[Session], T]) -> T:
-        async with self._sessions() as session:
-            await session.connection(execution_options=_READ_ONLY_OPTIONS)
-            # 只读事务没有可提交的内容，关闭会话即回滚。
-            return await _run_script(session, name, body)
+    async def _read[T](self, name: str, limits: _UnitLimits, body: Callable[[Session], T]) -> T:
+        async def once() -> T:
+            async with self._sessions() as session:
+                await session.connection(execution_options=_READ_ONLY_OPTIONS)
+                # 只读事务没有可提交的内容，关闭会话即回滚。
+                return await _run_script(session, name, limits, body)
 
-    async def _commit[T](self, name: str, body: Callable[[Session], T]) -> T:
+        return await _within_limits(name, once)
+
+    async def _commit[T](self, name: str, limits: _UnitLimits, body: Callable[[Session], T]) -> T:
         """在一个短事务里执行 body 并提交；任何异常都随关闭会话回滚。"""
-        async with self._sessions() as session:
-            await session.connection()
-            value = await _run_script(session, name, body)
-            await session.commit()
-        return value
+
+        async def once() -> T:
+            async with self._sessions() as session:
+                await session.connection()
+                value = await _run_script(session, name, limits, body)
+                await session.commit()
+            return value
+
+        return await _within_limits(name, once)
 
 
 class SqlUnitOfWork(_Gateway):
@@ -167,11 +260,12 @@ class SqlUnitOfWork(_Gateway):
         bus: RunBus,
         hints: SchedulerHints,
         fences: Mapping[RunKind, FenceCheck],
+        transaction_seconds: float,
     ) -> None:
         missing = [kind for kind in RUN_KINDS if kind not in fences]
         if missing:
             raise AgentException.message(f"围栏注册表缺少运行种类：{'、'.join(missing)}")
-        super().__init__(sessions)
+        super().__init__(sessions, transaction_seconds=transaction_seconds)
         self._bus = bus
         self._hints = hints
         self._fences = dict(fences)
@@ -200,11 +294,13 @@ class SqlUnitOfWork(_Gateway):
             db.flush()
             return outcome
 
-        return await _finish_despite_cancel(self._write(name, body))
+        return await _finish_despite_cancel(self._write(name, self._limits(script), body))
 
-    async def _write[T](self, name: str, body: Callable[[Session], Outcome[T]]) -> T:
+    async def _write[T](
+        self, name: str, limits: _UnitLimits, body: Callable[[Session], Outcome[T]]
+    ) -> T:
         try:
-            outcome = await self._commit(name, body)
+            outcome = await self._commit(name, limits, body)
         except LeaseLostError:
             # 会话已关闭、事务已回滚，此后才让事件总线停止写入。
             self._bus.mark_lease_lost()
@@ -233,8 +329,10 @@ class RequestSqlUnitOfWork(_Gateway):
     写脚本交回事件即在提交之前报错回滚，不静默丢弃；唤醒提示提交后交给调度器提示口，hints 必填。
     """
 
-    def __init__(self, sessions: SessionMaker, *, hints: SchedulerHints) -> None:
-        super().__init__(sessions)
+    def __init__(
+        self, sessions: SessionMaker, *, hints: SchedulerHints, transaction_seconds: float
+    ) -> None:
+        super().__init__(sessions, transaction_seconds=transaction_seconds)
         self._hints = hints
 
     async def write[**P, T](
@@ -261,10 +359,12 @@ class RequestSqlUnitOfWork(_Gateway):
             db.flush()
             return outcome
 
-        return await _finish_despite_cancel(self._write(name, body))
+        return await _finish_despite_cancel(self._write(name, self._limits(script), body))
 
-    async def _write[T](self, name: str, body: Callable[[Session], Outcome[T]]) -> T:
-        outcome = await self._commit(name, body)
+    async def _write[T](
+        self, name: str, limits: _UnitLimits, body: Callable[[Session], Outcome[T]]
+    ) -> T:
+        outcome = await self._commit(name, limits, body)
         _hand_over(self._hints, name, outcome.wake)
         return outcome.value
 
@@ -308,12 +408,66 @@ class DetachedSqlUnitOfWork(_Gateway):
             db.flush()
             return value
 
-        return await _finish_despite_cancel(self._commit(name, body))
+        return await _finish_despite_cancel(self._commit(name, self._limits(script), body))
 
 
-async def _run_script[T](session: AsyncSession, name: str, body: Callable[[Session], T]) -> T:
-    """置脚本作用域后进入 run_sync（G1）；计时，超过阈值记告警（G2）。"""
-    scope = _ScriptScope(name)
+async def _within_limits[T](name: str, once: Callable[[], Coroutine[Any, Any, T]]) -> T:
+    """执行一次工作单元；撞上数据库时限或锁冲突时转成 DatabaseTimeoutError，锁冲突先换新事务重做一次。"""
+    try:
+        return await once()
+    except (DBAPIError, PoolTimeoutError, _TransactionDeadline) as exc:
+        failure = _limit_failure(exc)
+        if failure is None:
+            raise
+        if not failure.retry:
+            raise _limit_error(name, failure) from exc
+        logger.warning(
+            "事务脚本遇到锁冲突，事务已回滚，换新事务重做一次：脚本=%s，原因=%s",
+            name,
+            failure.reason,
+            extra={"script": name, "reason": failure.reason},
+        )
+    try:
+        return await once()
+    except (DBAPIError, PoolTimeoutError, _TransactionDeadline) as exc:
+        failure = _limit_failure(exc)
+        if failure is None:
+            raise
+        raise _limit_error(name, failure) from exc
+
+
+def _limit_failure(exc: Exception) -> _LimitFailure | None:
+    if isinstance(exc, _TransactionDeadline):
+        return _TRANSACTION_TIMEOUT
+    if isinstance(exc, PoolTimeoutError):
+        return _POOL_TIMEOUT
+    sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+    return _SQLSTATE_FAILURES.get(sqlstate) if isinstance(sqlstate, str) else None
+
+
+def _limit_error(name: str, failure: _LimitFailure) -> DatabaseTimeoutError:
+    """记一条中文告警（只有脚本名与原因，不含 SQL、参数与连接信息），返回给调用方的错误。"""
+    logger.warning(
+        "事务脚本撞上数据库时限，事务已回滚：脚本=%s，原因=%s",
+        name,
+        failure.reason,
+        extra={"script": name, "reason": failure.reason},
+    )
+    return DatabaseTimeoutError(failure.text, {"reason": failure.reason})
+
+
+async def _run_script[T](
+    session: AsyncSession, name: str, limits: _UnitLimits, body: Callable[[Session], T]
+) -> T:
+    """置脚本作用域后进入 run_sync（G1）；计时，超过阈值记告警（G2）。
+
+    事务总时长从这里起算（连接已检出）；脚本声明了单条语句上限时，先在本事务里 SET LOCAL，不计入脚本的行数。
+    """
+    deadline = time.monotonic() + limits.transaction_seconds
+    if limits.statement_seconds is not None:
+        value = str(milliseconds(limits.statement_seconds))
+        await session.execute(_SET_STATEMENT_TIMEOUT, {"value": value})
+    scope = _ScriptScope(name, deadline=deadline)
     token = _ACTIVE_SCRIPT.set(scope)
     started = time.perf_counter()
     try:

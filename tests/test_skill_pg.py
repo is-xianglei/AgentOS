@@ -15,11 +15,9 @@ import httpx
 import pytest
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
-from core.config import settings
 from core.errors import AgentException
 from skill import actions as skill_actions
 from skill.actions import parse_skill_bundle
@@ -27,6 +25,7 @@ from skill.bundle import SkillBundle, encode_file
 from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.service import SkillService
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.request_uow import SessionGateway
 from user.models import UserRecord
@@ -46,7 +45,7 @@ def _reader(session):
 
 @pytest.fixture
 async def pg():
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

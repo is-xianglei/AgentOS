@@ -1,6 +1,6 @@
 """子代理与 Workflow 的真实 PostgreSQL 回归（docs/short-transaction-design.md §13.1、§7.2、§18 第 9 步）。
 
-team_pg 搭法（真实提交、结束物理删除、测试连接 lock_timeout 3 秒），回合由本测试的调度器认领后真实执行，
+team_pg 搭法（真实提交、结束物理删除、测试连接带与生产同源的 lock_timeout），回合由本测试的调度器认领后真实执行，
 模型都是替身：
 - 子运行沿用根运行的围栏：根运行失租后子运行的下一次写抛 LeaseLostError、写不进去；子代理被取消后运行记录
   interrupted；
@@ -18,8 +18,6 @@ from typing import Any
 
 import pytest
 from sqlalchemy import func, update
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
 from agent.models import AgentRecord
 from core.config import settings
@@ -37,6 +35,7 @@ from runtime.subagent import SubAgentRunner
 from runtime.team import TeamRuntime
 from session.models import SessionRecord, SessionTurnRecord
 from tests.fixtures.harness_factory import make_agent_runtime, make_workflow_runtime
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
 from tests.fixtures.team_pg import TeamPg, open_transactions
 from tests.test_input_queue_pg import LIMIT_SECONDS, _kill
@@ -201,11 +200,7 @@ async def _expire(env: TeamPg, turn_id: uuid.UUID) -> None:
 @pytest.fixture
 async def probe(env: TeamPg) -> AsyncIterator[Any]:  # noqa: F811
     """另一个 application_name 的引擎，用来查本测试连接的 pg_stat_activity，自身不计入。"""
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": f"{env.app_name}-probe"},
-    )
+    engine = pg_engine(application_name=f"{env.app_name}-probe")
     try:
         yield engine
     finally:
@@ -229,9 +224,9 @@ async def test_subagent_next_write_raises_lease_lost_after_root_loses_lease(
     stopped: list[type[BaseException]] = []
     write, run = uow_module.SqlUnitOfWork._write, SubAgentRunner.run
 
-    async def _write(self: Any, name: str, body: Any) -> Any:
+    async def _write(self: Any, name: str, *rest: Any) -> Any:
         try:
-            return await write(self, name, body)
+            return await write(self, name, *rest)
         except BaseException as exc:
             failed_writes.append((name, type(exc)))
             raise

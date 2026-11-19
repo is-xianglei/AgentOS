@@ -13,8 +13,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
@@ -23,6 +22,7 @@ from harness.bootstrap import default_harness, detached_unit_of_work
 from memory.jobs.actions import MemoryJobRunner, RedisRetentionCoordinator
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryJobRecord, MemorySpaceRecord
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.team_pg import open_transactions
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -70,7 +70,7 @@ async def test_redis_cursor_is_shared_between_processes(redis_test_clients) -> N
 @pytest.fixture
 async def pg_session():
     """单连接外层事务，用例结束整体回滚，不在开发库留下数据。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过
@@ -209,18 +209,10 @@ class _DreamModel:
 
 @pytest.fixture
 async def dream_env() -> Any:
-    """真实提交的测试引擎（带 application_name 与 lock_timeout）、探测引擎，与一个 Dream Job；结束物理删除。"""
+    """真实提交的测试引擎（带 application_name，数据库时限与生产同源）、探测引擎，与一个 Dream Job；结束物理删除。"""
     app_name = f"agentos-memory-test-{uuid.uuid4().hex[:8]}"
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": app_name, "options": "-c lock_timeout=3s"},
-    )
-    probe = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": f"{app_name}-probe"},
-    )
+    engine = pg_engine(application_name=app_name)
+    probe = pg_engine(application_name=f"{app_name}-probe")
     sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     try:
         async with sessions() as db:

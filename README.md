@@ -36,6 +36,9 @@ uv run uvicorn main:app --reload
 
 - `AGENTOS_DATABASE_URL`：PostgreSQL 连接地址。
 - `AGENTOS_TEST_DATABASE_URL`：pytest 专用库，必须与开发库不同（见「测试」）。
+- `AGENTOS_DB_*`：连接池与数据库时限（等连接、等锁、单条语句、事务内空闲、事务总时长），经建连参数对每条连接生效，
+  不改数据库角色或库级设置；连接池溢出条数按 `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` 推导。
+  事务模式的连接池（如 Supabase pooler）可能不转发建连参数，接入时用 `SHOW lock_timeout` 等核对。
 - `AGENTOS_REDIS_URL`：run 事件流。启动时会自检，连不上就启动失败；单进程本地调试可以设
   `AGENTOS_DISABLE_REDIS_EVENTS=true`，改用进程内后端。
 - `AGENTOS_JWT_SECRET_KEY`：签发访问令牌的密钥。

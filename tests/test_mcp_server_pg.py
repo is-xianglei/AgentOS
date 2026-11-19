@@ -19,8 +19,7 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
@@ -36,6 +35,7 @@ from harness.domain.tool import ToolScope
 from mcp_server.actions import McpServerCatalog
 from mcp_server.models import McpServerRecord, McpServerSecretRecord
 from mcp_server.service import McpServerService
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.request_uow import SessionGateway, override_uow
 from tests.fixtures.run_sync_session import RunSyncProxy
 from user.models import UserRecord
@@ -114,7 +114,7 @@ def _members(workspace_id: int, roles: list[tuple[int, str]]) -> list[WorkspaceM
 @pytest.fixture
 async def pg() -> AsyncIterator[SimpleNamespace]:
     """外层事务里的工作区：admin、member、other 三个成员；用例结束整体回滚。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过
@@ -509,7 +509,7 @@ async def _wait_until_blocked(engine: AsyncEngine, pid: int) -> None:
 @pytest.fixture
 async def committed() -> AsyncIterator[SimpleNamespace]:
     """已提交的工作区与 owner；用例结束后物理删除（server 随工作区级联删除）。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         async with engine.connect() as probe:
             if not await probe.scalar(text("SELECT to_regclass('mcp_servers')")):

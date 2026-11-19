@@ -1,14 +1,22 @@
-"""数据库引擎、会话工厂与全局软删除读过滤（docs/short-transaction-design.md §5、R6）。
+"""数据库引擎、会话工厂与全局软删除读过滤（docs/short-transaction-design.md §5、§14、R6）。
 
 引擎与会话工厂只交给工作单元网关：组装根（harness/bootstrap.py）把 AsyncSessionLocal 交给三种网关，
-全仓其余代码只经网关执行事务脚本，不直接打开会话。
+全仓其余代码只经网关执行事务脚本，不直接打开会话。连接池大小与每条连接的数据库时限都取自 Settings。
 """
 
+import math
+from typing import Any
+
 from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import Session, with_loader_criteria
 
-from core.config import settings
+from core.config import Settings, settings
 from database.base import Base
 
 # 实体分散到各 feature 包后，导入单个模型不再连带注册其余实体，
@@ -17,16 +25,55 @@ from database.base import Base
 # 在此副作用导入 registry，保证“能拿到 session 就一定已注册全部映射”。
 import database.registry  # noqa: F401,E402
 
-DATABASE_URL = settings.database_url
 
-# Supabase pooler(事务模式)不支持服务端 prepared statements,
-# psycopg3 下需禁用 prepare,否则并发会话会报 DuplicatePreparedStatement。
-engine = create_async_engine(
-    DATABASE_URL,
-    future=True,
-    pool_pre_ping=True,
-    connect_args={"prepare_threshold": None},
-)
+def connect_args(config: Settings, *, application_name: str | None = None) -> dict[str, Any]:
+    """建连参数：每条连接的数据库时限放进启动参数 options，对引擎的所有连接生效（§14）。
+
+    走连接参数而不是 ALTER ROLE / ALTER DATABASE：后者改的是共享服务器上同一角色、同一库的全部会话。
+    事务模式的连接池（如 Supabase pooler 的事务模式）可能不转发启动参数，接入时须用 SHOW 核对。
+    事务总时长不在这里：由工作单元网关核对（database/uow.py），不依赖 PostgreSQL 17 的 transaction_timeout。
+    """
+    limits = {
+        "lock_timeout": config.db_lock_timeout_seconds,
+        "statement_timeout": config.db_statement_timeout_seconds,
+        "idle_in_transaction_session_timeout": config.db_idle_in_transaction_timeout_seconds,
+    }
+    args: dict[str, Any] = {
+        # Supabase pooler(事务模式)不支持服务端 prepared statements,
+        # psycopg3 下需禁用 prepare,否则并发会话会报 DuplicatePreparedStatement。
+        "prepare_threshold": None,
+        "options": " ".join(f"-c {name}={milliseconds(value)}" for name, value in limits.items()),
+    }
+    if application_name is not None:
+        args["application_name"] = application_name
+    return args
+
+
+def milliseconds(seconds: float) -> int:
+    """秒换成 PostgreSQL 时限参数的毫秒数；向上取整，正数不会变成表示「不限」的 0。"""
+    return math.ceil(seconds * 1000)
+
+
+def build_engine(config: Settings) -> AsyncEngine:
+    """按配置建引擎：连接池大小、等连接上限与每条连接的数据库时限都取自 config。
+
+    连接池按并发执行数推导（§14）：工作单元毫秒级，执行绝大部分时间在等模型与工具、不占连接，常驻 db_pool_size 条
+    承载请求、调度器与 Memory Worker 的稳态；溢出按本进程每个执行一条（run_max_local_executions），所有执行同时
+    落在工作单元里也都拿得到连接，再多的在 db_pool_timeout_seconds 内排队。没有工作单元持着连接去等另一条连接
+    （G1 禁止脚本内再检出），池满只会排队、不会死锁。服务端 max_connections 须不小于
+    进程数 × (db_pool_size + run_max_local_executions) 再加管理余量。
+    """
+    return create_async_engine(
+        config.database_url,
+        pool_pre_ping=True,
+        pool_size=config.db_pool_size,
+        max_overflow=config.run_max_local_executions,
+        pool_timeout=config.db_pool_timeout_seconds,
+        connect_args=connect_args(config),
+    )
+
+
+engine = build_engine(settings)
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,

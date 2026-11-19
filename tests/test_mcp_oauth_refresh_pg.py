@@ -6,7 +6,7 @@
 - 授权服务器拒绝：同条件软删；刷新失败或超时放手租约；
 - 条件写回落空（租约被接手、重新授权）丢弃本次结果并重读；
 - 取租约不等行锁：外层事务持有 token 行锁时按「别人在刷」轮询；标记失效不动正在刷新的 token。
-数据真实提交，结束时物理删除；连接设 application_name 与 lock_timeout，pg_stat_activity 只看本测试的连接。
+数据真实提交，结束时物理删除；连接设 application_name、带与生产同源的 lock_timeout，pg_stat_activity 只看本测试的连接。
 """
 
 import asyncio
@@ -19,12 +19,10 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete, func, select, text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 import mcp_server.actions as actions_module
-from core.config import settings
 from harness.adapters.mcp.oauth import McpAuthRequired
 from harness.app.uow_port import DetachedUnitOfWork
 from harness.bootstrap import detached_unit_of_work
@@ -33,6 +31,7 @@ from mcp_server.actions import McpOAuthCatalog, McpTokenRefreshTimeout
 from mcp_server.models import McpOAuthTokenRecord, McpServerRecord
 from mcp_server.service import McpServerService, claim_oauth_refresh
 from tests.fixtures.mcp_oauth_fake import FakeAuthServer, OAuthHarness, oauth_config, oauth_harness
+from tests.fixtures.pg_engine import pg_engine
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -98,12 +97,7 @@ class CountingUow:
 async def env() -> Any:
     """已提交的用户、工作区（用户是成员）与一个共享 OAuth server；结束后物理删除（token 随 server 级联删除）。"""
     app_name = f"agentos-oauth-refresh-{uuid.uuid4().hex[:8]}"
-    # lock_timeout 远大于用例里的等待，只在回归时让锁等待到点报错，不让测试连接一直挂着。
-    engine = create_async_engine(
-        settings.database_url,
-        poolclass=NullPool,
-        connect_args={"application_name": app_name, "options": "-c lock_timeout=10s"},
-    )
+    engine = pg_engine(application_name=app_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     suffix = uuid.uuid4().hex[:12]
     try:

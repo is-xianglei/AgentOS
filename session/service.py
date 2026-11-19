@@ -12,7 +12,7 @@ from core.errors import AgentException, LeaseLostError
 from core.wake import WakeHint
 from department.service import DepartmentService
 from group.service import GroupService
-from harness.app.uow_port import RunFence
+from harness.app.uow_port import RunFence, script_limits
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import (
     CANCELLED_TOOL_OUTPUT,
@@ -2055,6 +2055,9 @@ def delete_session(db: Session, session_id: int, user_id: int, workspace_id: int
     SessionService(db).delete(session_id, user_id, workspace_id)
 
 
+# 批量删除的会话个数不设上限，级联软删各子表的 UPDATE 随所选会话的数据量增长（docs/short-transaction-design.md §14）：
+# 全局时限按毫秒级的事务脚本定，这里显式放宽。单个会话的删除（delete_session）沿用全局时限。
+@script_limits(statement_seconds=120, transaction_seconds=180)
 def delete_sessions(db: Session, ids: list[int], user_id: int, workspace_id: int) -> int:
     """批量软删除，任一无写权限即整批失败；返回实际标记数量。"""
     return SessionService(db).delete_many(ids, user_id, workspace_id)

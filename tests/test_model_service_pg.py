@@ -4,15 +4,14 @@ from uuid import uuid4
 import httpx
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401
-from core.config import settings
 from core.errors import AgentException
 from model_service import actions
 from model_service.schemas import ModelProviderInput, ModelProviderUpdate, ModelTestResponse
 from model_service.service import ModelService
+from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.request_uow import SessionGateway, override_uow
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -22,7 +21,7 @@ pytestmark = pytest.mark.anyio
 
 @pytest.fixture
 async def pg():
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:

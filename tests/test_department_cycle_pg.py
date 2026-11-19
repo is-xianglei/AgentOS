@@ -12,15 +12,14 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete, select, text, update
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
-from core.config import settings
 from core.errors import AgentException
 from department.models import DepartmentRecord
 from department.service import DepartmentService
+from tests.fixtures.pg_engine import pg_engine
 from user.models import UserRecord
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -117,7 +116,7 @@ async def _seed_tenant(db: AsyncSession, label: str) -> tuple[int, int]:
 @pytest.fixture
 async def committed() -> AsyncIterator[tuple[AsyncEngine, list[tuple[int, int]]]]:
     """两组已提交的工作区与 owner；用例结束后按工作区物理删除全部测试数据。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         async with engine.connect() as probe:
             await probe.execute(text("SELECT 1"))
@@ -154,7 +153,7 @@ async def committed() -> AsyncIterator[tuple[AsyncEngine, list[tuple[int, int]]]
 @pytest.fixture
 async def rolled() -> AsyncIterator[tuple[AsyncSession, int, int]]:
     """包在外层事务里的会话，结束时整体回滚，不落库。"""
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    engine = pg_engine()
     try:
         conn = await engine.connect()
     except Exception as exc:  # noqa: BLE001  任何连接错误都只用于决定跳过

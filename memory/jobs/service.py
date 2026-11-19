@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import AgentException
+from harness.app.uow_port import script_limits
 from memory.jobs.dream import (
     DreamApplyResult,
     DreamModelRef,
@@ -435,6 +436,10 @@ def record_job_failure(
     MemoryJobService(db).record_failure(job_id, worker_id, failure)
 
 
+# 保留清理一批的数据库时限（docs/short-transaction-design.md §14）：一条 DELETE 最多删
+# memory_retention_batch_size（上限 1 万）条 Item 并级联 Revision 与 Source，扫描按 Space 分页直到额度用完，
+# 语句数随 Space 数增长。全局时限按毫秒级的事务脚本定，这里在脚本上显式放宽，不全局放宽。
+@script_limits(statement_seconds=120, transaction_seconds=300)
 def cleanup_retention(db: Session, after_space_id: int) -> MemoryRetentionResult:
     """保留清理一批（一次提交），返回值带下一批的起点。"""
     return MemoryRetentionService(db).cleanup_batch(after_space_id=after_space_id)
