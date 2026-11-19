@@ -274,21 +274,35 @@ class InMemoryUnitOfWork:
         segments = [content for _, _, content in inputs]
         if mails:
             segments.append(render_lead_inbox(mails))
-        if segments:
-            message = await self.store.add_message(
-                session_id,
-                "user",
-                UserMessage(text="\n\n".join(segments)).to_content(),
-                turn_id=turn_id,
-            )
-            contexts = [
-                self.store.pending_contexts.pop(input_id)
-                for input_id, _, _ in inputs
-                if input_id in self.store.pending_contexts
-            ]
-            if contexts:
-                self.store.message_contexts[message.id] = contexts
-        return Outcome(RoundInputs(user_inputs=len(inputs), team_mails=len(mails)))
+        if not segments:
+            return Outcome(RoundInputs(user_inputs=0, team_mails=0))
+        message = await self.store.add_message(
+            session_id,
+            "user",
+            UserMessage(text="\n\n".join(segments)).to_content(),
+            turn_id=turn_id,
+            stream_offset=offset,
+        )
+        contexts = [
+            self.store.pending_contexts.pop(input_id)
+            for input_id, _, _ in inputs
+            if input_id in self.store.pending_contexts
+        ]
+        if contexts:
+            self.store.message_contexts[message.id] = contexts
+        input_ids = tuple(input_id for input_id, _, _ in inputs)
+        claimed = RoundInputs(
+            user_inputs=len(inputs),
+            team_mails=len(mails),
+            message_id=message.id,
+            input_ids=input_ids,
+        )
+        if not input_ids:
+            return Outcome(claimed)
+        # 与真实脚本一致：认领到用户发言时交回 input_claimed。
+        event = RuntimeEvent.input_claimed(session_id, str(turn_id), message.id, list(input_ids))
+        event.sequence = offset
+        return Outcome(claimed, events=(event,))
 
     async def _w_append_turn_message(
         self,

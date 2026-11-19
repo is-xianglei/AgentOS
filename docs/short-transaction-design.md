@@ -671,6 +671,16 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   INBOX_CLAIM_MAX_CHARS（20000），认领在轮次边界脚本 `TeamService.begin_round` 里。lead 一侧第 7 步已实现：会话域的 INPUT_CLAIM_LIMIT（20）、INPUT_CLAIM_MAX_CHARS（20000），
   `SessionService.claim_round_inputs` 合并认领用户发言与 lead 收件（团队域交出 `LeadMail` 值、按 ID 标已读），按到达先后渲染：
   用户发言原文、相邻的队友消息合成一个 `<team-inbox>` 块，段间空一行。
+- **认领的信号（前端契约整理时补，P3「未认领的发言显示为排队中」）**：修正前边界认领不发事件、消息上没有输入 ID、刷新后读不到
+  还没认领的发言，前端只能等流结束再刷新。补齐三处，都只增不改：
+  - 事件 `input_claimed`（会话级事件，`{type, data: {session_id, turn_id, message_id, input_ids}, sequence}`）：边界认领到用户发言时
+    由 `begin_turn_round` 交回，提交后发出；offset 预先留好、同时记作入史消息的 stream_offset（§13.2 的不变量）。一条消息可合并多条
+    发言，所以是 `input_ids` 列表（按到达先后）；只认领到队友消息时不发。reducer 把它折叠进快照的 `inputs`
+    （`[{message_id, input_ids, sequence}]`），晚到的订阅者从 `run_snapshot` 也能知道；`run_resumed` 不丢弃它（不大于水位）。
+    回合的起始发言（准入建回合、终态建后继时认领）没有这个事件：新回合的流从 `run_started` 开始，发言接口的流有 `run_switched`。
+  - 消息列表的每条消息多 `input_ids`（`session_inputs.consumed_message_id` 反查，起始发言也有；其余消息与输入表上线前的旧消息为空列表）。
+  - `GET /api/sessions/{session_id}/pending-inputs`：可读会话里还没被认领的用户发言（`input_id`、`session_id`、`turn_id` 为负责它的
+    活跃回合、`content`、`created_at`，按到达先后），认领之后不再列出。
 
 ### 8.3 入队与终态的握手
 
@@ -1077,7 +1087,8 @@ Workflow 回合逐步落库与续跑：
   交回带这个 sequence 的事件，网关提交后照常发出；写库失败时释放（`release`）。预留写出之前，之后分配的事件在总线里按 offset
   排队，事件流始终按 offset 有序（订阅方与 reducer 丢弃不大于已见最大值的事件，乱序会让预留的事件被当成迟到）；执行收尾关闭
   总线时放行。成对的路径：工具结果行与 tool_result（lead、队友共用 `runtime/scripts/calls.py`，事件由结果写的脚本给出，执行者
-  不再另发；子代理没有结果行，照旧由执行者发出）、决定写下的结果补发（写脚本 `publish_decided_result` 给结果行记水位）。
+  不再另发；子代理没有结果行，照旧由执行者发出）、决定写下的结果补发（写脚本 `publish_decided_result` 给结果行记水位）、
+  轮次边界认领的发言与 `input_claimed`（§8.2）。
   事务型工具的 tool_result 因此排在它交回的事件（如任务快照）之前。
   其余成对写都是「先发事件、后落库」（assistant 消息、子运行结束、Workflow 编排步骤），或事件不受 `run_resumed` 折叠影响
   （交互请求、错误、任务快照、进度），不需要改。
@@ -1384,7 +1395,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 超时误伤维护任务 | 记忆保留清理等批量语句可能超过 30 秒 | 脚本用 `script_limits` 显式声明更长的语句与总时长，放宽的脚本逐个登记、静态比对（§14，第 11 步：保留清理、彻底删除记忆、批量删除会话） |
 | 事务模式连接池 | 启动参数可能不生效 | 接入时用 `SHOW` 核对，不转发就在连接池上配置；不用角色级 `ALTER ROLE … SET`（会改到同一角色的其他库与工具，§14）；第 11 步回归用 `SHOW` 验证了生产引擎、三种网关、Memory Worker 与测试引擎 |
 | PostgreSQL 版本 | transaction_timeout 需要 17+ | 已确认 16.15；事务总时长改由网关在语句边界核对，与版本无关、总是生效（§14） |
-| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued；消息的 in_flight、stream_offset；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
+| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued、input_claimed（快照的 inputs）；消息的 in_flight、stream_offset、input_ids；排队发言接口 pending-inputs；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
 
 ## 20. 待拍板
 
@@ -1395,6 +1406,11 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | P1（已定，2026-11-17） | 用户发言撞上运行中（含等待审批）的回合：注入还是取消；停止按钮是否同时停放已排队的输入 | 默认注入，停止按钮显式取消；等待审批时发言排队，不替代审批；停止不停放队列（用户发言随后继回合处理） | 注入不丢已在进行的工作；取消是另一个明确的意图，应由用户显式表达。两种语义机制相同（§8.5） |
 | P2（已定，2026-11-17） | 「需要人工处理」怎么展示、提供哪些操作、是否挡住后续对话 | 不占写者槽，会话可以继续；回合上显示提示卡，列出结果未知的工具、参数摘要与开始时间；不提供一键重试 | 系统无法判断副作用是否发生，重试与否只能由人决定；模型已从配对结果得知「结果未知，未自动重试」 |
 | P3（已定，2026-11-17） | 消息列表与续播契约：`in_flight`、`stream_offset` 字段，`run_resumed` 事件，排队中的发言如何显示 | 按租约现算 in_flight；执行中的运行以订阅快照为准；收到 run_resumed 丢弃水位之后的流式内容；未认领的发言显示为排队中 | 字段只增不改；旧前端会把执行中运行显示两遍，需前端配合 |
+
+P3 的实现说明（前端契约整理时补）：落库水位覆盖它对应的事件（工具结果行的 stream_offset 等于它的 tool_result 的 sequence，§13.2），
+前端按 `run_resumed` 折叠不会丢掉已落库的内容；「排队中」由 `input_queued`（发言接口第一帧）开始，由 `input_claimed`（轮次边界
+认领）或 `run_switched`（后继回合认领）结束，刷新后从 `GET /api/sessions/{session_id}/pending-inputs` 还原，已认领的发言按消息的
+`input_ids` 对应到 user 消息（§8.2）。
 | P4（已定，2026-11-17） | 对外接口新增的状态取值：tool_calls 的 `unknown`，回合的 `queued`、`needs_attention`，会话派生的 failed 的含义扩大 | 接口原样暴露取值，文案由前端映射 | 取值是契约，文案是展示 |
 | P5（已定，2026-11-17） | MCP 工具能否由管理员按 server 声明为可重放 | 不能，一律 never（用户拍板，§18 第 3 步已实现） | 注解是 server 自报的提示；重复执行外部写入的代价由用户承担 |
 

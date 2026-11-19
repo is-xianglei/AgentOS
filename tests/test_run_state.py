@@ -216,7 +216,26 @@ def _resumed_parallel_workflow() -> list[dict[str, Any]]:
     )
 
 
+def _input_claimed() -> list[dict[str, Any]]:
+    """排队的发言在第二个轮次边界被认领（消息 21、落库水位即 input_claimed 的 sequence 6）；之后在模型调用中途崩溃续跑。"""
+    return _seq(
+        RunEvent.run_started(_TURN, _SID),
+        StreamEvent.turn_start(_LEAD, _SID),
+        StreamEvent.tool_use(_LEAD, _SID, 0, ToolInfo(id="t1", name="echo", input={"text": "a"})),
+        StreamEvent.block_stop(_LEAD, _SID, 0),
+        StreamEvent.tool_result(_LEAD, _SID, ToolInfo(id="t1", name="echo", output="a")),
+        RuntimeEvent.input_claimed(_SID, _TURN, 21, [8, 9]),
+        *_text_block(_LEAD, 1, "半截"),
+        RunEvent.run_started(_TURN, _SID),
+        RunEvent.run_resumed(_TURN, attempt=2, watermark=6),
+        *_text_block(_LEAD, 1, "重新答完"),
+        StreamEvent.turn_end(_LEAD, _SID, "end_turn", None),
+        RunEvent.run_end(_TURN, "completed"),
+    )
+
+
 SEQUENCES = {
+    "input_claimed": _input_claimed,
     "plain_text": _plain_text,
     "thinking": _thinking,
     "tool_call": _tool_call,
@@ -302,6 +321,19 @@ def test_run_resumed_drops_each_member_after_its_own_watermark() -> None:
         event.pop("actor_watermarks", None)
     second = next(a for a in fold_all(TurnState(), legacy).actors if a.actor.get("run_id") == "run-2")
     assert [b.text for b in second.blocks] == ["乙的半截"]
+
+
+def test_input_claimed_is_recorded_and_survives_run_resumed() -> None:
+    """认领随消息落库（sequence 不大于落库水位）：快照记下它，续跑折叠只丢上一次尝试没落库的半截。"""
+    state = fold_all(TurnState(), _input_claimed()).to_dict()
+
+    assert state["inputs"] == [{"message_id": 21, "input_ids": [8, 9], "sequence": 6}]
+    (actor,) = state["actors"]
+    assert [(b["kind"], b["text"]) for b in actor["blocks"]] == [
+        ("tool_use", ""),
+        ("text", "重新答完"),
+    ]
+    assert actor["blocks"][0]["result"]["output"] == "a"
 
 
 def test_tasks_and_error_are_recorded() -> None:

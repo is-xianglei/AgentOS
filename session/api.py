@@ -13,6 +13,7 @@ from runtime.turn_follow import follow_execution, subscribe_turn
 from session import service as session_scripts
 from session.schemas import (
     ActiveTurnResponse,
+    PendingInputResponse,
     SessionBatchDeleteRequest,
     SessionDeleteResult,
     SessionMessageResponse,
@@ -209,6 +210,24 @@ async def list_messages(
         session_scripts.list_session_messages, session_id, current_user.id, workspace_id
     )
     return ok(messages, request)
+
+
+@router.get(
+    "/{session_id}/pending-inputs",
+    summary="查询会话排队中（还没被认领）的发言",
+    response_model=ApiResponse[list[PendingInputResponse]],
+)
+async def list_pending_inputs(
+    session_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    inputs = await uow.read(
+        session_scripts.list_pending_inputs, session_id, current_user.id, workspace_id
+    )
+    return ok(inputs, request)
 
 
 @router.post(

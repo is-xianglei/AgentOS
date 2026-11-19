@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4, uuid5
 
@@ -32,6 +33,7 @@ from session.models import (
 )
 from session.repository import SessionRepository
 from session.schemas import (
+    PendingInputResponse,
     SessionMessageResponse,
     SessionResponse,
     SessionShareRequest,
@@ -314,10 +316,23 @@ class ClaimedInputs:
 
 @dataclass(frozen=True)
 class RoundInputs:
-    """轮次边界认领入史的输入条数。"""
+    """轮次边界认领入史的输入：条数，入史的 user 消息（没有认领时为 None）与其中用户发言的输入 ID（按到达先后）。"""
 
     user_inputs: int
     team_mails: int
+    message_id: int | None = None
+    input_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class PendingInput:
+    """排队中、还没被认领的用户发言；turn_id 是负责它的回合（会话的活跃回合，它或它的后继必然认领，I6）。"""
+
+    input_id: int
+    session_id: int
+    turn_id: UUID | None
+    content: str
+    created_at: datetime
 
 
 def _writer_slot_taken(exc: IntegrityError) -> bool:
@@ -1189,7 +1204,33 @@ class SessionService:
             stream_offset=stream_offset,
         )
         self._consume(claimed, turn_id, message_id)
-        return RoundInputs(user_inputs=len(claimed.inputs), team_mails=len(claimed.mails))
+        return RoundInputs(
+            user_inputs=len(claimed.inputs),
+            team_mails=len(claimed.mails),
+            message_id=message_id,
+            input_ids=tuple(item.id for item in claimed.inputs),
+        )
+
+    def pending_inputs(self, session_id: int) -> list[PendingInput]:
+        """排队中、还没被认领的用户发言（P3 的「排队中」），按到达先后；带负责它们的回合。"""
+        records = self.repo.list_pending_inputs(session_id)
+        if not records:
+            return []
+        turn_id = self.repo.active_turn_id(session_id)
+        return [
+            PendingInput(
+                input_id=record.id,
+                session_id=record.session_id,
+                turn_id=turn_id,
+                content=record.content,
+                created_at=record.created_at,
+            )
+            for record in records
+        ]
+
+    def message_input_ids(self, message_ids: list[int]) -> dict[int, list[int]]:
+        """这些消息认领入史的用户发言：消息 ID → 输入 ID（按到达先后）；没有认领输入的消息不在其中。"""
+        return self.repo.input_ids_by_message(message_ids)
 
     @staticmethod
     def resolve_effective_workflow_id(
@@ -2077,9 +2118,34 @@ def list_session_messages(
     """可读会话的消息历史，每条带上是否属于执行中的运行（按租约现算）。"""
     service = SessionService(db)
     service.require_read_access(session_id, user_id, workspace_id)
+    listed = service.list_messages_in_flight(session_id)
+    inputs = service.message_input_ids([message.id for message, _ in listed])
     return [
-        SessionMessageResponse.model_validate(message).model_copy(update={"in_flight": in_flight})
-        for message, in_flight in service.list_messages_in_flight(session_id)
+        SessionMessageResponse.model_validate(message).model_copy(
+            update={"in_flight": in_flight, "input_ids": inputs.get(message.id, [])}
+        )
+        for message, in_flight in listed
+    ]
+
+
+def list_pending_inputs(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> list[PendingInputResponse]:
+    """可读会话里排队中、还没被认领的用户发言（P3），认领之后不再列出、改由消息列表的 input_ids 对应。"""
+    service = SessionService(db)
+    service.require_read_access(session_id, user_id, workspace_id)
+    return [
+        PendingInputResponse(
+            input_id=item.input_id,
+            session_id=item.session_id,
+            turn_id=item.turn_id,
+            content=item.content,
+            created_at=item.created_at,
+        )
+        for item in service.pending_inputs(session_id)
     ]
 
 

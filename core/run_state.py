@@ -16,6 +16,8 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
                               接口补写的 run_end(interrupted, cancelled=true))或执行以
                               awaiting_interaction 之外的状态结束后为 null,不保留「已取消」的交互
     workflow                  workflow_progress 节点列表,member 按 agent_id、其余按 phase 去重保序
+    inputs                    本 turn 在轮次边界认领入史的排队发言 [{message_id, input_ids, sequence}],
+                              取自 input_claimed,按出现顺序;起始发言不在其中(它随建回合认领,没有事件)
     errors                    [{actor, error, sequence}],按出现顺序累积
     actors                    [{actor, segment, in_turn, usage, stop_reason, blocks}]
         actor                 最近一次 turn_start 的完整 actor(未见 turn_start 时为精简 actor)
@@ -152,6 +154,7 @@ class TurnState:
     workflow: tuple[dict[str, Any], ...] = ()
     errors: tuple[dict[str, Any], ...] = ()
     actors: tuple[ActorState, ...] = ()
+    inputs: tuple[dict[str, Any], ...] = ()
 
     @property
     def ended(self) -> bool:
@@ -174,6 +177,7 @@ class TurnState:
             "workflow": list(self.workflow),
             "errors": list(self.errors),
             "actors": [actor.to_dict() for actor in self.actors],
+            "inputs": list(self.inputs),
         }
 
     @classmethod
@@ -193,6 +197,7 @@ class TurnState:
             workflow=tuple(dict(item) for item in data.get("workflow", ())),
             errors=tuple(dict(item) for item in data.get("errors", ())),
             actors=tuple(ActorState.from_dict(item) for item in data.get("actors", ())),
+            inputs=tuple(dict(item) for item in data.get("inputs", ())),
         )
 
 
@@ -326,6 +331,17 @@ def _on_task_snapshot(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 
 def _on_interaction(state: TurnState, event: Mapping[str, Any]) -> TurnState:
     return replace(state, interaction=dict(event.get("interaction") or {}))
+
+
+def _on_input_claimed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    # 认领随消息落库,sequence 不大于落库水位,run_resumed 不丢弃它。
+    data = event.get("data") or {}
+    item = {
+        "message_id": data.get("message_id"),
+        "input_ids": list(data.get("input_ids") or []),
+        "sequence": event.get("sequence"),
+    }
+    return replace(state, inputs=(*state.inputs, item))
 
 
 def _on_error(state: TurnState, event: Mapping[str, Any]) -> TurnState:
@@ -536,6 +552,7 @@ _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
     "run_end": _on_run_end,
     "session_ready": _on_session_ready,
     "task_snapshot": _on_task_snapshot,
+    "input_claimed": _on_input_claimed,
     "interaction_request": _on_interaction,
     "error": _on_error,
     "workflow_progress": _on_workflow_progress,

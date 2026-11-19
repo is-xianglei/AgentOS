@@ -112,11 +112,21 @@ def begin_turn_round(
     offset: int | None,
 ) -> Outcome[RoundInputs]:
     """轮次边界（§8.2）：认领未消费的用户发言与 lead 的队友收件（合计至多 20 条、2 万字）合并成一条 user 消息
-    入史，阶段 → model，同一次提交；超出的留给下一个边界或终态脚本。极速模式只认领用户发言。"""
+    入史，阶段 → model，同一次提交；超出的留给下一个边界或终态脚本。极速模式只认领用户发言。
+
+    offset 是调用方为 input_claimed 预留的 offset，记作这条消息的落库水位；认领到用户发言时交回带它的 input_claimed
+    （P3：前端据此结束这些发言的「排队中」），只认领到队友收件或什么都没认领时不交回事件，调用方释放预留。
+    """
     claimed = SessionService(db).claim_round_inputs(
         session_id, turn_id, team=claim_team, stream_offset=offset
     )
-    return Outcome(claimed)
+    if claimed.message_id is None or not claimed.input_ids:
+        return Outcome(claimed)
+    event = RuntimeEvent.input_claimed(
+        session_id, str(turn_id), claimed.message_id, list(claimed.input_ids)
+    )
+    event.sequence = offset
+    return Outcome(claimed, events=(event,))
 
 
 def append_turn_message(

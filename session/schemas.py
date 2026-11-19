@@ -158,8 +158,25 @@ class SessionMessageResponse(BaseModel):
     in_flight: bool = Field(
         default=False, description="是否属于执行中的运行（按租约现算）；执行中的运行以订阅快照为准"
     )
+    input_ids: list[int] = Field(
+        default_factory=list,
+        description="这条 user 消息认领入史的用户发言ID（排队发言接口与 input_queued 的 input_id），按到达先后；"
+        "一条消息可合并多条发言，其余消息为空",
+    )
 
     model_config = {"from_attributes": True}
+
+
+class PendingInputResponse(BaseModel):
+    """排队中、还没被认领的用户发言；认领之后不再列出，改由消息列表 user 消息的 input_ids 对应。"""
+
+    input_id: int = Field(description="发言ID，与 input_queued 的 input_id 一致")
+    session_id: int = Field(description="所属会话ID")
+    turn_id: UUID | None = Field(
+        default=None, description="负责认领它的回合（会话的活跃回合），会话已归档时为空"
+    )
+    content: str = Field(description="发言原文")
+    created_at: datetime = Field(description="发言提交时间")
 
 
 class SendMessageAccepted(BaseModel):

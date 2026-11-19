@@ -51,6 +51,22 @@ from tools.actions import CallLedger, CallSite
 from tools.service import LedgerCall, LedgerEntry, LedgerTicket
 
 
+async def write_reserved[T](
+    uow: UnitOfWork,
+    bus: RunBus,
+    fence: RunFence | None,
+    script: Callable[..., Outcome[T]],
+    *args: Any,
+) -> T:
+    """落库内容与提交后发出的事件对应同一件事时的写法（§13.2）：先在本执行的事件出口为事件预留 offset，以关键字参数
+    offset 交给脚本（记作这条内容的落库水位、给事件带上），网关提交后发出；脚本没交回事件或写库失败时释放预留。"""
+    offset = await bus.reserve()
+    try:
+        return await uow.write(fence, script, *args, offset=offset)
+    finally:
+        await bus.release(offset)
+
+
 class RunCalls:
     """一次执行的工具调用落库方式，构造参数全部由运行时按执行给出。
 
@@ -140,11 +156,9 @@ class RunCalls:
     ) -> T:
         """写结果行的脚本：先为它的 tool_result 预留 offset，以关键字参数 offset 交给脚本（落库水位）；没有结果行
         （子代理）不预留。网关提交后发出脚本交回的事件；写库失败时释放预留，已发出的释放是空操作。"""
-        offset = await self._bus.reserve() if self._target is not None else None
-        try:
-            return await self._uow.write(fence, script, *args, offset=offset)
-        finally:
-            await self._bus.release(offset)
+        if self._target is None:
+            return await self._uow.write(fence, script, *args, offset=None)
+        return await write_reserved(self._uow, self._bus, fence, script, *args)
 
     def mark_written(self, tool_use_id: str) -> None:
         self._written.add(tool_use_id)

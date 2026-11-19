@@ -121,7 +121,7 @@ class _TurnUow:
         monkeypatch.setattr(SessionService, "complete_turn", Mock(return_value=()))
         self._prefixes = prefixes
 
-    async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
+    async def write(self, fence: Any, script: Any, /, *args: Any, **kwargs: Any) -> Any:
         self.scripts.append(script.__name__)
         if script.__name__ == "complete_turn":
             return script(self.sync, *args).value

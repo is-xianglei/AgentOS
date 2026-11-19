@@ -34,6 +34,7 @@ from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage, tool_use_ids
 from harness.domain.roles.assistant import Assistant
 from model_service.policy import TURBO_MAX_ITERATIONS
+from runtime.calls import write_reserved
 from runtime.scripts.turn import (
     SuspendedInteraction,
     append_turn_message,
@@ -107,14 +108,16 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
     async def before_round(self, loop_round: LoopRound) -> None:
         # 轮次边界：认领运行中追加的用户发言与 lead 收件（合计至多 20 条、2 万字）合并成一条用户消息入史，
         # 阶段推进到 model，同一次提交；一经认领即在历史里，回合失败、取消都不重投递。极速模式不收队友消息。
+        # 认领到用户发言时提交后发 input_claimed，它的 offset 预先留好、同时记作入史消息的落库水位（§13.2、P3）。
         execution = self._execution
-        claimed = await execution.uow.write(
+        claimed = await write_reserved(
+            execution.uow,
+            execution.bus,
             execution.fence(),
             begin_turn_round,
             self._session_id,
             self._turn.id,
             not self._turbo,
-            execution.offset(),
         )
         if claimed.user_inputs:
             logger.info(

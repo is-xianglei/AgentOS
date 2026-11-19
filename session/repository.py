@@ -782,6 +782,32 @@ class SessionRepository:
             contexts.setdefault(message_id, []).append(context)
         return contexts
 
+    def list_pending_inputs(self, session_id: int) -> list[SessionInputRecord]:
+        """未消费的输入（不加锁，只读），按到达顺序。"""
+        stmt = (
+            select(SessionInputRecord)
+            .where(
+                SessionInputRecord.session_id == session_id,
+                SessionInputRecord.consumed_at.is_(None),
+            )
+            .order_by(SessionInputRecord.created_at, SessionInputRecord.id)
+        )
+        return list(self.db.scalars(stmt))
+
+    def input_ids_by_message(self, message_ids: list[int]) -> dict[int, list[int]]:
+        """这些消息认领的输入：消息 ID → 输入 ID（按到达先后）。"""
+        if not message_ids:
+            return {}
+        stmt = (
+            select(SessionInputRecord.consumed_message_id, SessionInputRecord.id)
+            .where(SessionInputRecord.consumed_message_id.in_(message_ids))
+            .order_by(SessionInputRecord.created_at, SessionInputRecord.id)
+        )
+        found: dict[int, list[int]] = {}
+        for message_id, input_id in self.db.execute(stmt):
+            found.setdefault(message_id, []).append(input_id)
+        return found
+
     def has_pending_input(self, session_id: int) -> bool:
         stmt = select(
             select(SessionInputRecord.id)

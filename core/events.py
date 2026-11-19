@@ -514,6 +514,24 @@ class RuntimeEvent:
         """
         return cls(type="tool_sources", data={"session_id": session_id, "faults": faults})
 
+    @classmethod
+    def input_claimed(
+        cls, session_id: int, turn_id: str, message_id: int, input_ids: list[int]
+    ) -> RuntimeEvent:
+        """排队的用户发言在轮次边界被认领入史(P3):input_ids 是合并进同一条 user 消息的输入,按到达先后。
+
+        只在提交之后发出,sequence 即这条消息的落库水位(stream_offset);前端据此结束这些发言的「排队中」显示。
+        """
+        return cls(
+            type="input_claimed",
+            data={
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "message_id": message_id,
+                "input_ids": list(input_ids),
+            },
+        )
+
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"type": self.type, "data": self.data}
         if self.sequence is not None:
