@@ -222,7 +222,7 @@ class _Gateway:
             db.flush()
             return value
 
-        return await _finish_despite_cancel(self._read(name, self._limits(script), body))
+        return await _finish_despite_cancel(name, self._read(name, self._limits(script), body))
 
     async def _read[T](self, name: str, limits: _UnitLimits, body: Callable[[Session], T]) -> T:
         async def once() -> T:
@@ -294,7 +294,7 @@ class SqlUnitOfWork(_Gateway):
             db.flush()
             return outcome
 
-        return await _finish_despite_cancel(self._write(name, self._limits(script), body))
+        return await _finish_despite_cancel(name, self._write(name, self._limits(script), body))
 
     async def _write[T](
         self, name: str, limits: _UnitLimits, body: Callable[[Session], Outcome[T]]
@@ -359,7 +359,7 @@ class RequestSqlUnitOfWork(_Gateway):
             db.flush()
             return outcome
 
-        return await _finish_despite_cancel(self._write(name, self._limits(script), body))
+        return await _finish_despite_cancel(name, self._write(name, self._limits(script), body))
 
     async def _write[T](
         self, name: str, limits: _UnitLimits, body: Callable[[Session], Outcome[T]]
@@ -408,7 +408,7 @@ class DetachedSqlUnitOfWork(_Gateway):
             db.flush()
             return value
 
-        return await _finish_despite_cancel(self._commit(name, self._limits(script), body))
+        return await _finish_despite_cancel(name, self._commit(name, self._limits(script), body))
 
 
 async def _within_limits[T](name: str, once: Callable[[], Coroutine[Any, Any, T]]) -> T:
@@ -485,22 +485,23 @@ async def _run_script[T](
             )
 
 
-async def _finish_despite_cancel[T](work: Coroutine[Any, Any, T]) -> T:
+async def _finish_despite_cancel[T](name: str, work: Coroutine[Any, Any, T]) -> T:
     """在内部任务里把工作单元跑完：调用方被取消时等它结束，再把取消重抛给调用方（§5.4）。
 
     不延后时，取消会打断脚本里的语句或提交，连接被作废、提交结果未知；延后之后，提交了的一定发出了事件，
     没提交的一定回滚了。等待时长由数据库超时封顶。
+    内部任务的结局只由这里取走：用 asyncio.wait 等而不用 asyncio.shield。Python 3.14 起外层先被取消时，shield
+    会把内部任务随后的异常另报给事件循环（exception in shielded future），失租这类预期结局也被报成未处理异常。
     """
     task = asyncio.create_task(work)
     try:
-        return await asyncio.shield(task)
+        await asyncio.wait((task,))
     except asyncio.CancelledError:
-        if task.cancelled():
-            # 内部任务自身被取消（如事件循环关停时统一取消），没有可等的了。
-            raise
         await _wait_ignoring_cancel(task)
-        _log_discarded_failure(task)
+        _log_discarded_failure(name, task)
         raise
+    # 内部任务被取消（如事件循环关停时统一取消）时，这里同样抛 CancelledError。
+    return task.result()
 
 
 async def _wait_ignoring_cancel(task: asyncio.Task[Any]) -> None:
@@ -512,17 +513,36 @@ async def _wait_ignoring_cancel(task: asyncio.Task[Any]) -> None:
             continue
 
 
-def _log_discarded_failure(task: asyncio.Task[Any]) -> None:
-    """调用方已取消、拿不到结果：工作单元若以异常结束，记日志后丢弃。"""
+def _log_discarded_failure(name: str, task: asyncio.Task[Any]) -> None:
+    """调用方已取消、拿不到结果：工作单元若以异常结束，在这里取走异常并记日志后丢弃。
+
+    失租是预期结局（围栏拒绝写入、事务已回滚、事件总线已停写，终态由清除租约的一方负责），只记信息日志；
+    其余异常记告警并带堆栈。
+    """
     if task.cancelled():
         return
     error = task.exception()
-    if error is not None:
-        logger.warning(
-            "调用方已取消，工作单元随后以异常结束：%s",
-            type(error).__name__,
-            exc_info=error,
+    if error is None:
+        return
+    if isinstance(error, LeaseLostError):
+        logger.info(
+            "调用方已取消，工作单元因执行租约失效未提交：脚本=%s，原因=%s",
+            name,
+            error.details.get("reason"),
+            extra={
+                "script": name,
+                "run_id": error.details.get("run_id"),
+                "reason": error.details.get("reason"),
+            },
         )
+        return
+    logger.warning(
+        "调用方已取消，工作单元随后以异常结束：脚本=%s，错误类型=%s",
+        name,
+        type(error).__name__,
+        exc_info=error,
+        extra={"script": name},
+    )
 
 
 def _reject_entities(name: str, what: str, value: object) -> None:

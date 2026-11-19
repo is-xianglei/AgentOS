@@ -5,7 +5,8 @@
 - 事件与唤醒提示只在提交之后按序交出，回滚（脚本异常、提交失败）一条不发；
 - 读脚本跑在 REPEATABLE READ 只读事务里，任何写入都被数据库拒绝；
 - 脚本交回的值（直接、嵌在容器或 dataclass 里）含 ORM 实例即抛 TypeError 并回滚；由实例构造的值对象照常通过；
-- 调用方被取消时工作单元照常跑完再重抛，之后本测试的连接没有 idle in transaction；
+- 调用方被取消时工作单元照常跑完再重抛，之后本测试的连接没有 idle in transaction；工作单元的异常结局（含失租）
+  由网关取走并记日志，不交给事件循环的异常处理器；
 - 脚本里再检出连接被 G1 拦下；慢脚本记 G2 告警；
 - 不属于任何执行的网关：脚本交回事件或唤醒提示、带围栏写入都报错回滚，不静默丢弃。
 数据真实提交，结束时物理删除；连接设 application_name、带与生产同源的 lock_timeout，pg_stat_activity 只看本测试的连接
@@ -13,9 +14,10 @@
 """
 
 import asyncio
+import contextlib
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
@@ -623,6 +625,98 @@ async def test_cancelled_caller_waits_for_unit_then_reraises(env: SimpleNamespac
     assert [event.type for event in env.bus.events] == ["probe-0"]
     assert env.hints.wakes == [WakeHint("turn", turn_id)]
     assert await _idle_in_transaction(env) == 0
+
+
+@contextlib.contextmanager
+def _loop_exceptions() -> Iterator[list[dict[str, Any]]]:
+    """记下交给事件循环异常处理器的上下文（未取走的任务异常、shield 另报的异常都走这里）。"""
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    seen: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: seen.append(context))
+    try:
+        yield seen
+    finally:
+        loop.set_exception_handler(previous)
+
+
+def _discarded(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """网关为已取消的调用方记下的工作单元结局（等锁时另有慢脚本告警，不在此列）。"""
+    return [
+        r
+        for r in caplog.records
+        if r.name == "database.uow" and r.getMessage().startswith("调用方已取消")
+    ]
+
+
+async def test_cancelled_caller_takes_lease_lost_outcome_itself(
+    env: SimpleNamespace, caplog: pytest.LogCaptureFixture
+):
+    """执行体先从事件总线发现失租、取消了自己（_lose_lease 在执行任务里调 cancel），紧接着的写在内部任务开始前
+    就被取消：围栏失租的结局由网关取走、记一条信息日志，不交给事件循环；调用方照常收到取消。"""
+    turn_id = env.run_ids["turn"]
+    await _update_run(env, "turn", lease_owner="another-owner")
+    calls: list[str] = []
+
+    async def lose_then_write() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        await env.uow.write(RunFence("turn", turn_id, OWNER), _bump_offset, "turn", turn_id, calls)
+
+    with _loop_exceptions() as seen, caplog.at_level(logging.INFO, logger="database.uow"):
+        task = asyncio.create_task(lose_then_write())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+
+    assert seen == []
+    assert calls == []
+    assert env.bus.lease_lost == 1
+    [record] = _discarded(caplog)
+    assert (record.levelno, record.exc_info) == (logging.INFO, None)
+    script = "test_unit_of_work_pg._bump_offset"
+    assert (
+        record.getMessage()
+        == f"调用方已取消，工作单元因执行租约失效未提交：脚本={script}，原因=owner"
+    )
+    assert (record.script, record.run_id, record.reason) == (script, str(turn_id), "owner")
+
+
+async def test_cancelled_caller_logs_other_failure_once(
+    env: SimpleNamespace, caplog: pytest.LogCaptureFixture
+):
+    """脚本等锁时调用方被取消、工作单元随后以其他异常结束：网关记一条带堆栈的告警，不交给事件循环。"""
+    turn_id = env.run_ids["turn"]
+    calls: list[str] = []
+    with _loop_exceptions() as seen, caplog.at_level(logging.INFO, logger="database.uow"):
+        async with env.engine.connect() as blocker:
+            blocker_pid = await _backend_pid(blocker)
+            await blocker.execute(
+                select(SessionTurnRecord.id)
+                .where(SessionTurnRecord.id == turn_id)
+                .with_for_update()
+            )
+            fence = RunFence("turn", turn_id, OWNER)
+            task = asyncio.create_task(env.uow.write(fence, _bump_then_raise, turn_id, calls))
+            await _wait_until_blocked(env, other_than=blocker_pid)
+            task.cancel()
+            await asyncio.sleep(CANCEL_SETTLE_SECONDS)
+            await blocker.commit()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+
+    assert seen == []
+    assert calls == ["turn"]
+    assert await _event_offset(env, "turn") == 0
+    [record] = _discarded(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        "调用方已取消，工作单元随后以异常结束：脚本=test_unit_of_work_pg._bump_then_raise，"
+        "错误类型=RuntimeError"
+    )
+    assert record.exc_info is not None and record.exc_info[0] is RuntimeError
 
 
 # ---- 运行时守卫 ----
