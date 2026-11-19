@@ -586,7 +586,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                                           'method': 'POST',
                                                           'path': '/api/sessions/messages',
                                                           'duration_ms': '<ms>'}}]},
- 'send/agent_and_workflow_together': {'status': 500,
+ 'send/agent_and_workflow_together': {'status': 400,
                                       'headers': {'content-type': 'application/json',
                                                   'cache-control': None,
                                                   'x-accel-buffering': None,
@@ -610,7 +610,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                                           'method': 'POST',
                                                           'path': '/api/sessions/messages',
                                                           'duration_ms': '<ms>'}}]},
- 'send/agent_and_workflow_together_on_existing_session': {'status': 500,
+ 'send/agent_and_workflow_together_on_existing_session': {'status': 400,
                                                           'headers': {'content-type': 'application/json',
                                                                       'cache-control': None,
                                                                       'x-accel-buffering': None,
@@ -1715,4 +1715,4 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                                           'path': '/api/interactions/sessions/10/suspensions/00000000-0000-4000-8000-00000000b003/cancel',
                                                           'duration_ms': '<ms>'}}]}}
 
-EXPECTED_SHA256 = "0a9a6ea162567c26e6ef9085c3a899864151be6c7bf04c02eb2234747c7cae79"
+EXPECTED_SHA256 = "fc35091d374b2b6d8322390a4c0c996628b732ec98b4e3537e8dd0f7dbb84c00"

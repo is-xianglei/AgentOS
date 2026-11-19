@@ -979,7 +979,7 @@ class SessionService:
         from workflow.service import WorkflowService
 
         if agent_id is not None and workflow_id is not None:
-            raise AgentException.message("同一次请求不能同时指定Agent和Workflow")
+            raise AgentException.message("同一次请求不能同时指定Agent和Workflow", status_code=400)
         if team_definition_id is not None and (agent_id is not None or workflow_id is not None):
             raise AgentException.message(
                 "同一次请求不能同时指定Team和Agent或Workflow",

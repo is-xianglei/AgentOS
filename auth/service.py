@@ -7,6 +7,7 @@ import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth.schemas import LoginRequest, RegisterRequest, UserInfo
@@ -14,9 +15,9 @@ from core.errors import AgentException
 from user.models import UserRecord
 from user.repository import UserRepository
 from user.schemas import UserResponse
-from user.service import UserService
+from user.service import USERNAME_INDEX, UserService
 from workspace.models import WorkspaceRecord
-from workspace.service import WorkspaceService
+from workspace.service import WORKSPACE_IDENTIFIER_INDEXES, WorkspaceService
 
 
 def _pick_default_workspace(workspaces: list[WorkspaceRecord]) -> WorkspaceRecord | None:
@@ -81,15 +82,8 @@ class AuthService:
         )
         # 不在此提交：user 的 INSERT 已由 repo.create 内的 flush 落到事务中，user.id 可用；
         # 与下面的工作区创建同一个注册脚本（register_account）、同一个事务，工作区创建失败则 user 一并回滚。
-
-        workspace_service = WorkspaceService(self.db)
-        workspace: WorkspaceRecord = workspace_service.create_workspace(
-            creator_user_id=user.id,
-            name=f"{username}_personal",
-            slug=f"{username}-personal",
-            display_name=f"{full_name or username}的个人空间",
-            workspace_type="personal",
-        )
+        workspaces = WorkspaceService(self.db)
+        workspace = workspaces.create_personal_workspace(user.id, username, full_name)
         return SignInAccount(user=user, workspace_id=workspace.id)
 
     def login(self, email: str, password: str) -> SignInAccount:
@@ -179,14 +173,40 @@ def _signed_in(account: SignInAccount) -> SignedInUser:
 
 
 def register_account(db: Session, payload: RegisterRequest) -> SignedInUser:
-    """注册的组合脚本：建用户、个人工作区与 owner 成员在同一事务，中途失败整体回滚，不留孤儿用户。"""
-    account = AuthService(db).register(
-        email=payload.email,
-        username=payload.username,
-        password=payload.password,
-        full_name=payload.full_name,
-    )
+    """注册的组合脚本：建用户、个人工作区与 owner 成员在同一事务，中途失败整体回滚，不留孤儿用户。
+
+    用户名或个人工作区标识（随用户名生成）已被占用时由唯一索引识别、转成 409：并发注册同一用户名在咨询锁上
+    排队，后到者插入时撞上先到者已提交的行，同样落到这里。
+    """
+    try:
+        account = AuthService(db).register(
+            email=payload.email,
+            username=payload.username,
+            password=payload.password,
+            full_name=payload.full_name,
+        )
+    except IntegrityError as exc:
+        conflict = _registration_conflict(exc, payload.username)
+        if conflict is None:
+            raise
+        raise conflict from exc
     return _signed_in(account)
+
+
+def _registration_conflict(exc: IntegrityError, username: str) -> AgentException | None:
+    """注册撞上的唯一索引 → 409 业务错误；其他完整性错误返回 None，由调用方原样抛出。"""
+    constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+    if constraint == USERNAME_INDEX:
+        return AgentException.message(
+            "用户名已被占用，请换一个用户名重新注册", {"username": username}, status_code=409
+        )
+    if constraint in WORKSPACE_IDENTIFIER_INDEXES:
+        return AgentException.message(
+            "个人工作区标识已被占用（由用户名生成），请换一个用户名重新注册",
+            {"username": username},
+            status_code=409,
+        )
+    return None
 
 
 def login_account(db: Session, payload: LoginRequest) -> SignedInUser:

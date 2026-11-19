@@ -2,7 +2,7 @@
 
 经真实 FastAPI 应用、真实 JWT 与真实网关（测试引擎，数据真实提交、用例结束物理删除）：
 - 鉴权依赖各是一个读脚本：用户、工作区成员与管理员角色都经网关的读，失效即 401 / 403；
-- 注册是一个组合脚本：建工作区失败时用户一并回滚，不留半截数据；
+- 注册是一个组合脚本：建工作区失败时用户一并回滚，不留半截数据；用户名或个人工作区标识被占用（含并发注册）是 409；
 - 夹着外部 I/O 的接口（模型服务的手动测试）在事务外测试，测试期间配置被改过则条件写回报 409、结果不记；
 - 请求期间（外部 I/O 与 SSE 跟随）本测试的连接没有 idle in transaction；
 - 模型解析经读脚本取工作区模型配置，不持连接跨模型调用；
@@ -37,6 +37,7 @@ from session import api as session_api
 from session.models import SessionRecord
 from session.service import SessionService
 from tests.fixtures.team_pg import TeamPg, cleanup, idle_in_transaction, team_pg_env
+from user.repository import FIRST_USER_LOCK_ID, FIRST_USER_LOCK_NAMESPACE
 from workspace.models import WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
@@ -129,7 +130,7 @@ def _suffix() -> str:
 
 
 async def test_register_failing_midway_leaves_no_user(env: TeamPg, http: Http) -> None:
-    """建个人工作区失败（标识已被占用）时，同一脚本里已经插入的用户随事务回滚，不留孤儿用户。"""
+    """建个人工作区失败（标识已被占用）时返回 409，同一脚本里已经插入的用户随事务回滚，不留孤儿用户。"""
     username = f"uowreg-{_suffix()}"
     async with env.sessions() as db:
         occupied = WorkspaceRecord(
@@ -154,9 +155,79 @@ async def test_register_failing_midway_leaves_no_user(env: TeamPg, http: Http) -
         async with env.engine.begin() as conn:
             await conn.execute(text("DELETE FROM workspaces WHERE id = :id"), {"id": taken})
 
-    assert response.json()["error"]["message"] == "工作区标识已存在", response.text
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == {
+        "message": "个人工作区标识已被占用（由用户名生成），请换一个用户名重新注册",
+        "details": {"username": username},
+    }
     assert users == 0
     assert http.gateway.calls == [("write", "register_account")]
+
+
+async def test_concurrent_register_same_username_one_wins_other_409(
+    env: TeamPg, http: Http
+) -> None:
+    """并发注册同一用户名（个人工作区标识随之相同）：两个请求都过了前置检查、在首个用户咨询锁上排队，
+    放开后先到者提交，后到者插入时撞唯一索引得 409，库里只有一份用户、个人工作区与 owner 成员。"""
+    username = f"uowrace-{_suffix()}"
+    emails = [f"{username}-a@example.com", f"{username}-b@example.com"]
+    holder = await env.engine.connect()
+    await holder.begin()
+    await holder.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, :id)"),
+        {"ns": FIRST_USER_LOCK_NAMESPACE, "id": FIRST_USER_LOCK_ID},
+    )
+    try:
+        requests = [
+            asyncio.create_task(
+                http.client.post(
+                    "/api/auth/register",
+                    json={"email": email, "username": username, "password": FAKE_PASSWORD},
+                )
+            )
+            for email in emails
+        ]
+        for _ in range(200):
+            waiting = await env.scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                "AND classid::bigint = :ns AND objid::bigint = :id",
+                ns=FIRST_USER_LOCK_NAMESPACE,
+                id=FIRST_USER_LOCK_ID,
+            )
+            if waiting == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert waiting == 2
+    finally:
+        await holder.rollback()
+        await holder.close()
+    responses = await asyncio.gather(*requests)
+    winners = [response for response in responses if response.status_code == 201]
+    for response in winners:
+        body = response.json()
+        http.accounts.append((body["user"]["id"], body["workspace_id"]))
+
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    loser = next(response for response in responses if response.status_code == 409)
+    assert loser.json()["error"] == {
+        "message": "用户名已被占用，请换一个用户名重新注册",
+        "details": {"username": username},
+    }
+    users = await env.scalar(
+        "SELECT count(*) FROM users WHERE username = :name OR email IN (:a, :b)",
+        name=username,
+        a=emails[0],
+        b=emails[1],
+    )
+    workspaces = await env.scalar(
+        "SELECT count(*) FROM workspaces WHERE slug = :slug", slug=f"{username}-personal"
+    )
+    owners = await env.scalar(
+        "SELECT count(*) FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id "
+        "WHERE w.slug = :slug",
+        slug=f"{username}-personal",
+    )
+    assert (users, workspaces, owners) == (1, 1, 1)
 
 
 async def test_register_commits_user_workspace_and_owner_together(env: TeamPg, http: Http) -> None:

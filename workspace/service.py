@@ -17,6 +17,8 @@ from workspace.schemas import (
 )
 
 WorkspaceRole = Literal["owner", "admin", "member"]
+# 工作区名称与标识的唯一索引：注册按它识别个人工作区冲突（flush 抛 IntegrityError），不靠先查后插。
+WORKSPACE_IDENTIFIER_INDEXES = frozenset({"ix_workspaces_name", "ix_workspaces_slug"})
 
 
 class _Unset:
@@ -52,8 +54,8 @@ class WorkspaceService:
             raise AgentException.message("工作区名称已存在")
         if self.repo.get_by_slug(slug):
             raise AgentException.message("工作区标识已存在")
-
-        workspace = self.repo.create(
+        return self._insert_with_owner(
+            creator_user_id,
             name=name,
             slug=slug,
             display_name=display_name,
@@ -63,6 +65,28 @@ class WorkspaceService:
             company_size=company_size,
             billing_email=billing_email,
         )
+
+    def create_personal_workspace(
+        self,
+        creator_user_id: int,
+        username: str,
+        full_name: str | None,
+    ) -> WorkspaceRecord:
+        """注册时建个人工作区并把用户登记为 owner，名称与标识随用户名生成。
+
+        不先查后插：已软删除的工作区仍占着唯一索引、并发注册在插入前都查不到对方，冲突只由唯一索引判定，
+        flush 抛 IntegrityError（索引见 WORKSPACE_IDENTIFIER_INDEXES），由注册脚本转成 409。
+        """
+        return self._insert_with_owner(
+            creator_user_id,
+            name=f"{username}_personal",
+            slug=f"{username}-personal",
+            display_name=f"{full_name or username}的个人空间",
+            workspace_type="personal",
+        )
+
+    def _insert_with_owner(self, creator_user_id: int, **values: Any) -> WorkspaceRecord:
+        workspace = self.repo.create(**values)
         self.member_repo.create(
             workspace_id=workspace.id,
             user_id=creator_user_id,

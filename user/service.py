@@ -16,6 +16,8 @@ class _Unset:
 
 
 UNSET = _Unset()
+# 用户名的唯一索引：注册按它识别用户名冲突（含并发注册同一用户名），不靠先查后插。
+USERNAME_INDEX = "ix_users_username"
 
 
 class UserService:

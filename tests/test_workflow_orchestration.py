@@ -1109,6 +1109,7 @@ async def test_prepare_rejects_agent_and_workflow_together(
         )
 
     assert exc_info.value.message == "同一次请求不能同时指定Agent和Workflow"
+    assert exc_info.value.status_code == 400
     assert calls.workflow == [] and calls.agent == []
 
 
@@ -1269,7 +1270,10 @@ async def test_send_message_rejects_workflow_switch_and_mixing(
         )
 
     assert switch_exc.value.status_code == 409
-    assert mix_exc.value.message == "同一次请求不能同时指定Agent和Workflow"
+    assert (mix_exc.value.status_code, mix_exc.value.message) == (
+        400,
+        "同一次请求不能同时指定Agent和Workflow",
+    )
     assert workflow_rt.constructed == 0 and agent_rt.constructed == 0
 
 

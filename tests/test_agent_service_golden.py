@@ -17,6 +17,8 @@ SSE 跟随多收一个读入口（探测用的读脚本），替身忽略它；�
 §18 第 7 步按 CLAUDE.md 第 12 条重新生成：P1 定为注入，运行中再发言不再是 409，而是发言入队、注入会话的活跃回合，
 执行句柄带 input_id，流式响应先发 input_queued 再按订阅语义跟随该回合；情况 send/agent_runtime_conflict（运行时
 准入 409）换成 send/running_session_injected，轮次取消的终态替身补上 wake（终态交回后继回合的唤醒提示）。
+设计稿 §18 第 12 步前按 CLAUDE.md 第 12 条重新生成（用户确认的契约修正）：同一次请求同时指定 Agent 与 Workflow 由 500 改为
+400，与同时指定 Team 一致；只有 send/agent_and_workflow_together 与 ..._on_existing_session 的状态码变化。
 """
 
 import hashlib

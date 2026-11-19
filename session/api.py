@@ -60,7 +60,7 @@ async def send_message(
         },
     )
     if payload.agent_id is not None and payload.workflow_id is not None:
-        raise AgentException.message("同一次请求不能同时指定Agent和Workflow")
+        raise AgentException.message("同一次请求不能同时指定Agent和Workflow", status_code=400)
     if payload.team_definition_id is not None and (
         payload.agent_id is not None or payload.workflow_id is not None
     ):
