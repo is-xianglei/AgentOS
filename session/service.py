@@ -1605,7 +1605,10 @@ class SessionService:
     ) -> tuple[SessionRecord, SessionTurnRecord]:
         """用户取消的前半段:锁住轮次行(FOR UPDATE)并校验可取消,返回会话与锁住的轮次。
 
-        执行中(租约有效)与待调度器认领(queued)的轮次可取消;awaiting_interaction 须走交互取消接口。
+        停止按钮显式取消(P1):待调度器认领的(queued,含人工交互已决定、待认领的)与 running 的轮次都可取消,
+        running 不论租约是否有效——租约过期、等调度器续跑的回合同样停止,锁内收尾之后调度器不再认领它,
+        残留的持有者之后的写在围栏处失租。awaiting_interaction 须走交互取消接口;已结束的轮次 409。
+        租约有效但轮次已走到终态(持有者收尾还没清租约)时只停止执行,不改业务状态(finish_turn_cancel)。
         调用方在同一事务里持锁读取半截回答后,再调 finish_turn_cancel 收尾。
         """
         found = self.repo.get_turn_lease_state(turn_id, for_update=True)
@@ -1613,17 +1616,15 @@ class SessionService:
         if found is None or found[0].session_id != session_id:
             raise AgentException.message("交互轮次不存在", status_code=404)
         turn, executing = found
-        if turn.status == "queued":
-            return self.get_required(session_id), turn
-        if not executing:
-            raise AgentException.message("该轮次没有执行中的任务", status_code=409)
         if turn.status == "awaiting_interaction":
             raise AgentException.message(
                 "轮次正在等待人工交互,请使用交互取消接口",
                 {"turn_id": str(turn_id)},
                 status_code=409,
             )
-        return self.get_required(session_id), turn
+        if turn.status in {"queued", "running"} or executing:
+            return self.get_required(session_id), turn
+        raise AgentException.message("该轮次没有执行中的任务", status_code=409)
 
     def finish_turn_cancel(
         self,
@@ -1633,9 +1634,9 @@ class SessionService:
     ) -> TurnTermination:
         """用户取消的后半段:清除租约并为 run_end 分配 offset。
 
-        running → 补写落库水位之后的 partial(在途内容)、悬空的 tool_use 补「已取消」结果、
-        turn=interrupted(终态原因 user_cancelled,会话派生为 idle),与前半段同一事务;还没被认领的 queued 轮次
-        直接 interrupted;停止不停放队列:
+        running(执行中,或租约已过期、等调度器续跑) → 补写落库水位之后的 partial(在途内容)、悬空的 tool_use
+        补「已取消」结果、turn=interrupted(终态原因 user_cancelled,会话派生为 idle),与前半段同一事务;还没被认领的
+        queued 轮次直接 interrupted;停止不停放队列:
         有未消费输入时同一事务建后继回合(P1)。已 completed 但仍在收尾等情况只停止执行,不改业务状态,
         partial 不写。持有者此后提交终态时会在 lock_owned_turn 处被隔离,不会重复写入。
         """
