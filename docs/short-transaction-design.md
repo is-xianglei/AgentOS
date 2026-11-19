@@ -1216,9 +1216,9 @@ Workflow 回合逐步落库与续跑：
 
 导入禁令照旧成立：runtime 不导入 repository 与 memory 包（`runtime/scripts` 只调 Service，记忆经端口），网关不导入 feature 包（围栏函数在组装根注册）。
 
-### 16.2 CLAUDE.md 需要改写的约定（改写稿，只写在这里，不改 CLAUDE.md 本身）
+### 16.2 CLAUDE.md 改写的约定（用户已确认，§18 第 12 步落地到 CLAUDE.md 与 AGENTS.md）
 
-按第 1～11 步的实际结果整理，逐条「原文 → 新文」。未列出的条目不变；由用户确认后另行提交（§18 第 12 步）。
+按第 1～11 步的实际结果整理，逐条「原文 → 新文」。未列出的条目不变。落地前逐条对照代码核实，下表已是按代码修正后的新文；落地时的行宽、断句按 CLAUDE.md 原有风格调整，不改含义。按代码修正的有：架构与职责第 1 条（三层单列成子列表，动作层的 harness/adapters 除去事务型工具）、第 4 条（请求网关经 get_agent_service 拿到，另含建会话）、第 5 条（保留编号，改为陈述「提交只在网关」，文档里对后续条号的引用不受影响）；Agent 核心约定第 3 条（mcp_port.py 另有 OAuthStateStore）、第 7 条（运行时也执行各域 service.py 末尾的脚本，如 Workflow 读 `agent.service.read_runtime_config`）、第 9 条（R3 另禁进程执行 core.executor；R8 里不属于任何执行的网关的写脚本不得返回 Outcome）、第 13 条（memory/recall/actions.py 已不直接使用适配器）；命名与类型第 2 条（同 R8）；初稿的「Agent 核心约定第 6 条」与数据与工具第 6 条是同一段文字（压缩快照在数据与工具第 6 条），删去重复行，共 27 条；另按代码补「多 Provider LLM 配置」第 5 条（第 10 步起构造器收端点值对象 ProviderEndpoint，不再收 ModelProviderRecord）。配置与本地环境的两条新增排在第 12、13 条，不改已有编号。
 
 **开头技术栈**
 
@@ -1229,11 +1229,11 @@ Workflow 回合逐步落库与续跑：
 
 | 条 | 原文 | 新文 |
 | --- | --- | --- |
-| 1 | 保持 API -> Service -> Repository -> ORM Model 的分层依赖关系……业务域按 feature 包组织，每个域一个顶层包，内含 models.py、schemas.py、repository.py、service.py、api.py……runtime/ 是 Agent 运行时的编排层（循环策略、子代理、Workflow、后台执行与租约），只认端口。 | 保持 API / actions -> Service -> Repository -> ORM Model 的分层依赖关系，Schema 与 ORM 分离。业务域按 feature 包组织，内含 models.py、schemas.py、repository.py、service.py、api.py，有非数据库 I/O 时另有 actions.py。代码分三层（docs/short-transaction-design.md §3.1）：**数据层**是同步的事务脚本（各域除 api.py、actions.py 外的模块、runtime/scripts/、事务型工具模块），只做 SQL 与业务规则；**动作层**是 async 的（api.py、actions.py、runtime/ 除 scripts、harness/app、harness/adapters、hooks/），调模型、MCP、Hook、文件、进程、Redis，数据库只经网关；**网关** database/uow.py 是唯一持有 AsyncSession 并提交的地方。runtime/ 是 Agent 运行时的编排层（循环策略、子代理、Workflow、后台执行与租约），不持有数据库会话，只认端口与网关。（harness 分层、组装根与导入检查的文字不变） |
+| 1 | 保持 API -> Service -> Repository -> ORM Model 的分层依赖关系……业务域按 feature 包组织，每个域一个顶层包，内含 models.py、schemas.py、repository.py、service.py、api.py……runtime/ 是 Agent 运行时的编排层（循环策略、子代理、Workflow、后台执行与租约），只认端口。 | 保持 API / actions -> Service -> Repository -> ORM Model 的分层依赖关系，Schema 与 ORM 分离。业务域按 feature 包组织，内含 models.py、schemas.py、repository.py、service.py、api.py，有非数据库 I/O 时另有 actions.py。两种组织之上按事务分三层（docs/short-transaction-design.md §3.1，单列成子列表）：**数据层**是同步的事务脚本（各域除 api.py、actions.py 外的模块、runtime/scripts/、事务型工具模块），只做 SQL 与业务规则；**动作层**是 async 的（api.py、actions.py、runtime/ 除 scripts、harness/app、harness/adapters 除事务型工具、hooks/），调模型、MCP、Hook、文件、进程、Redis，数据库只经网关；**网关** database/uow.py 是唯一持有 AsyncSession 并提交的地方。runtime/ 是 Agent 运行时的编排层（循环策略、子代理、Workflow、后台执行与租约），不持有数据库会话，只认端口与网关。（harness 分层、组装根与导入检查的文字不变） |
 | 2 | API 层保持轻薄……业务校验与跨模块编排放在 Service，SQL 查询和持久化放在 Repository。 | API 层保持轻薄：负责路由、Depends 注入、认证/权限入口、Schema 转换和响应包装。一个接口操作 = 一个写脚本，或「读脚本 → 事务外 I/O → 条件写脚本」；不含外部 I/O 的业务校验与跨模块编排写成脚本（Service 方法 + 本域 service.py 末尾的模块级脚本函数），夹着外部 I/O 的编排放 actions.py，经网关依次执行脚本；SQL 查询和持久化放在 Repository。 |
 | 3 | Repository 持有 AsyncSession，写操作通常使用 add/flush/refresh，不得自行 commit。 | Repository 与 Service 持有同步 `sqlalchemy.orm.Session`，写操作使用 add/flush/refresh，不得 commit / rollback / close（R4）；SAVEPOINT 用 `with db.begin_nested()`。 |
-| 4 | 普通 HTTP 请求由 get_db 统一管理事务：成功 commit，异常 rollback。 | HTTP 请求不持有数据库会话：`api/deps.py` 的 `get_uow` 给出不属于任何执行的网关（DetachedUnitOfWork），要唤醒运行的写（发言准入、人工交互的决定与取消、轮次取消）用 `get_request_uow`（RequestUnitOfWork）；每个工作单元一个短事务，由网关提交或回滚。 |
-| 5 | 只有流式 Agent 或后台运行时为了增量持久化才能分步 commit，并应注释生命周期原因。 | 删除。提交只发生在 database/uow.py：后台执行的每个时点（轮次边界、assistant 消息、工具意图与结果、终态）各是一个带运行围栏的写脚本（§6.2），没有「分步 commit」的例外。 |
+| 4 | 普通 HTTP 请求由 get_db 统一管理事务：成功 commit，异常 rollback。 | HTTP 请求不持有数据库会话：`api/deps.py` 的 `get_uow` 给出不属于任何执行的网关（DetachedUnitOfWork）；要唤醒运行的写（建会话、发言准入、人工交互的决定与取消、轮次取消）经 `get_agent_service` 拿到的 AgentService，走 `get_request_uow` 的请求网关（RequestUnitOfWork）。每个工作单元一个短事务，由网关提交或回滚。 |
+| 5 | 只有流式 Agent 或后台运行时为了增量持久化才能分步 commit，并应注释生命周期原因。 | 原文的例外删除，保留编号改为陈述：提交只发生在 database/uow.py：后台执行的每个时点（轮次边界、assistant 消息、工具意图与结果、终态）各是一个带运行围栏的写脚本（§6.2），没有「分步 commit」的例外。 |
 | 6 | 所有数据库、LLM、事件流和工具 I/O 使用 async/await；异步流标注 AsyncIterator。 | 数据库访问是同步脚本、由动作层 `await uow.read / write` 执行；LLM、事件流、工具与其他外部 I/O 用 async/await，异步流标注 AsyncIterator。数据层不得出现 async def / await（R7），也不得做任何非数据库 I/O（R1～R4）。 |
 | 7 | ……database/engine.py 已副作用导入 registry，保证「能拿到 session 就一定已注册全部映射」。 | ……database/engine.py 已副作用导入 registry，保证「能拿到会话（只有网关拿得到）就一定已注册全部映射」。表结构只由 Alembic 迁移建立，启动不建表。 |
 | 12 | 跨域调用产生的状态变更，其事件推送责任属数据所属域的 Service，调用方按需透传 bus，不自行 emit 别域的事件。 | 跨域调用产生的状态变更，其事件值由数据所属域的 Service 构造、经返回值交回，脚本汇总进 `Outcome.events`，网关在提交之后按序发出；数据层没有 bus（R3 禁止导入 core.event_bus），调用方不自行构造别域的事件。 |
@@ -1244,20 +1244,19 @@ Workflow 回合逐步落库与续跑：
 | 条 | 原文 | 新文 |
 | --- | --- | --- |
 | 2 | runtime/ 与 harness/app 的端口类依赖（reviewer、memory、sessions、models、tools 等）由组装根注入……测试经 tests/fixtures/harness_factory.py 走组装根的同一套工厂。 | runtime/ 与 harness/app 的端口类依赖（reviewer、memory、models、tools、工作单元网关、租约存储等）由组装根注入，构造参数必填，不得写「参数为 None 就现建默认实现」的回落；端口工厂不收 AsyncSession，数据库只经 UnitOfWork 系端口。运行时工厂（agent_runtime / workflow_runtime / agent_service）收请求网关。可选的 llm 只是测试替身的覆盖项（其余原文不变）。测试经 harness_factory 走组装根的同一套工厂，运行时工厂的第一个参数是请求网关（替身或真实网关）。 |
-| 3 | 已有端口：ModelClient、ModelResolver、ToolProvider、ScopedToolProvider、ToolCallReviewer、SubAgentLauncher、TeamMailbox、LeadInbox 在 harness/app/ports.py；MemoryProvider 在 harness/app/memory_port.py；SessionStore 及 TurnContextStore、TurnStateStore、TurnLeaseStore 等窄端口在 harness/app/session_port.py；McpServerConnector…… | 已有端口：ModelClient、ModelResolver（不绑定会话，经读脚本取工作区模型配置）、ToolProvider、ScopedToolProvider、ToolCallReviewer、SubAgentLauncher 在 harness/app/ports.py；MemoryProvider 在 harness/app/memory_port.py（`recall(turn, fence)`、`inherited(turn)` 自管工作单元，`on_turn_completed(db, turn)` 同步、在回合终态脚本的事务里执行，`after_commit(ticket)`）；UnitOfWork、DetachedUnitOfWork、RequestUnitOfWork 与值类型 Outcome、RunFence、RunLease、SchedulerHints 在 harness/app/uow_port.py；McpServerConnector、McpServerRegistry（及窄接口 McpServerSource）、McpOAuthStore 在 harness/app/mcp_port.py。SessionStore 族、TeamMailbox、LeadInbox 已退役。端口只为多实现的外部能力和需要替身的 I/O 设立，其余 feature 域照旧 Service 调 Service。 |
+| 3 | 已有端口：ModelClient、ModelResolver、ToolProvider、ScopedToolProvider、ToolCallReviewer、SubAgentLauncher、TeamMailbox、LeadInbox 在 harness/app/ports.py；MemoryProvider 在 harness/app/memory_port.py；SessionStore 及 TurnContextStore、TurnStateStore、TurnLeaseStore 等窄端口在 harness/app/session_port.py；McpServerConnector…… | 已有端口：ModelClient、ModelResolver（不绑定会话，经读脚本取工作区模型配置）、ToolProvider、ScopedToolProvider、ToolCallReviewer、SubAgentLauncher 在 harness/app/ports.py；MemoryProvider 在 harness/app/memory_port.py（`recall(turn, fence)`、`inherited(turn)` 自管工作单元，`on_turn_completed(db, turn)` 同步、在回合终态脚本的事务里执行，`after_commit(ticket)`）；UnitOfWork、DetachedUnitOfWork、RequestUnitOfWork 与值类型 Outcome、RunFence、RunLease、SchedulerHints 在 harness/app/uow_port.py；McpServerConnector、McpServerRegistry（及窄接口 McpServerSource）、McpOAuthStore、OAuthStateStore 在 harness/app/mcp_port.py。SessionStore 族、TeamMailbox、LeadInbox 已退役。端口只为多实现的外部能力和需要替身的 I/O 设立，其余 feature 域照旧 Service 调 Service。 |
 | 4 | ……接外部记忆时实现 MemoryProvider，在 harness/bootstrap.py 里替换 Harness 的 memory 字段…… | ……接外部记忆时实现 MemoryProvider，在 harness/bootstrap.py 里替换 Harness 的 memory 字段（工厂收本执行的网关、不属于任何执行的网关与模型解析器）；`on_turn_completed` 是同步的事务内登记，要可靠投递就在这里写 outbox 行、`after_commit` 再投递…… |
-| 6 | 上下文压缩编排在 harness/app/compaction.py，压缩快照经会话端口 CompactSnapshotWriter 写入（数据与工具第 6 条同） | 上下文压缩编排在 harness/app/compaction.py，压缩快照由执行体按基线条件写回（写脚本 `save_turn_snapshot`，§12） |
-| 7 | 运行时对会话的读写只经 SessionStore 端口；runtime/ 里只有 runtime/execution.py 可以构造 SessionService（lease_store(db)）。别域数据经该域 Service 的公开方法读写。 | 运行时不持有数据库会话：请求路径经请求网关、后台执行经属于本执行的网关（写带运行围栏）、执行包装层的租约与调度器认领经不属于任何执行的网关，读写都是 runtime/scripts/ 的事务脚本；runtime/ 的动作层任何位置都不构造 SessionService（runtime/scripts 属数据层，按 Service 调 Service 组合各域）。别域数据经该域 Service 的公开方法读写。 |
+| 7 | 运行时对会话的读写只经 SessionStore 端口；runtime/ 里只有 runtime/execution.py 可以构造 SessionService（lease_store(db)）。别域数据经该域 Service 的公开方法读写。 | 运行时不持有数据库会话：请求路径经请求网关、后台执行经属于本执行的网关（写带运行围栏）、执行包装层的租约与调度器认领经不属于任何执行的网关，读写都是事务脚本（runtime/scripts/ 与各域 service.py 末尾的脚本）；runtime/ 的动作层任何位置都不构造 SessionService（runtime/scripts 属数据层，按 Service 调 Service 组合各域）。别域数据经该域 Service 的公开方法读写。 |
 | 8 | HTTP 路由经 api/deps.py 的 get_agent_service 拿 AgentService，不得自己构造运行时；Agent 工具经 ToolContext.subagents（SubAgentLauncher）启动子代理，不得导入 runtime。 | HTTP 路由经 api/deps.py 的 get_agent_service（只依赖 get_request_uow 与鉴权）拿 AgentService，不得自己构造运行时；Agent 工具经 ToolContext.subagents（SubAgentLauncher）启动子代理，同时交出 ctx.bus、ctx.fence（根运行的检查点围栏）与 ctx.call（父调用的账本键），子运行的每次写沿用根运行的围栏；不得导入 runtime。 |
-| 9 | 分层与导入禁令由 tests/test_import_isolation.py 静态检查……最常踩的几条…… | 原文保留，补：数据层还受 R1～R8 约束，没有白名单——R1 第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic，R2 不得导入事件循环、线程、进程、网络、文件、动态导入的标准库，R3 不得导入引擎、网关、runtime、适配层、Hook、事件总线与任何 actions 模块，R4 不得做文件 I/O、阻塞等待、另开会话、取连接或提交，R5 不得吞取消，R7 没有 async；R6（全仓）只有 database/uow.py 可以导入 sqlalchemy.ext.asyncio 与 database.engine（database/engine.py 与组装根交引擎给网关除外），R8（全仓）交给网关的写脚本返回 Outcome、任何脚本的返回注解不含 ORM 实体；网关以外不得出现 `.run_sync(`。 |
-| 13 | 已登记的已知依赖：memory/jobs/*、memory/recall/service.py、model_service/service.py 直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）。memory job 由随 lifespan 启动的 Memory Worker 运行，改成注入要动 Worker 的装配与生命周期…… | 已登记的已知依赖：memory/jobs/actions.py、memory/recall/actions.py、model_service/actions.py 直接使用模型适配器（create_model_client、resolve_scenario_model、build_resolved_model）；数据层不导入适配器，.env 场景模型名由动作层传入。Memory Job 与记忆选择器的端点解析用组装根注入的 ModelResolver（start_memory_worker 收网关与解析器），不再直接构造 DatabaseModelResolver。不要以此为先例在别处直接引用适配器。 |
+| 9 | 分层与导入禁令由 tests/test_import_isolation.py 静态检查……最常踩的几条…… | 原文保留，补：数据层还受 R1～R8 约束，没有白名单——R1 第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic，R2 不得导入事件循环、线程、进程、网络、文件、动态导入的标准库，R3 不得导入引擎、网关、runtime、适配层、Hook、事件总线、进程执行与任何 actions 模块，R4 不得做文件 I/O、阻塞等待、另开会话、取连接或提交，R5 不得吞取消，R7 没有 async；R6（全仓）只有 database/uow.py 可以导入 sqlalchemy.ext.asyncio 与 database.engine（database/engine.py 与组装根交引擎给网关除外），R8（全仓）交给网关的脚本返回注解不含 ORM 实体，执行网关与请求网关的写脚本返回 Outcome，不属于任何执行的网关的写脚本不返回 Outcome；网关以外不得出现 `.run_sync(`。 |
+| 13 | 已登记的已知依赖：memory/jobs/*、memory/recall/service.py、model_service/service.py 直接使用模型适配器（create_model_client、resolve_scenario_model、DatabaseModelResolver、build_resolved_model）。memory job 由随 lifespan 启动的 Memory Worker 运行，改成注入要动 Worker 的装配与生命周期…… | 已登记的已知依赖：memory/jobs/actions.py（create_model_client、resolve_scenario_model）与 model_service/actions.py（build_resolved_model）直接使用模型适配器；数据层不导入适配器，.env 场景模型名由动作层传入。Memory Job 与记忆选择器的端点解析用组装根注入的 ModelResolver（start_memory_worker 收网关与解析器），不再直接构造 DatabaseModelResolver。不要以此为先例在别处直接引用适配器。 |
 | 14 | 持有数据库事务的执行流（主 Agent 回合、队友工作周期、工具调用）不得 await 另一个事务或它的锁：跨事务的副作用提交后执行或交给后台任务，唤醒类路径取锁用 SKIP LOCKED；只改普通列时对父表行用 FOR NO KEY UPDATE…… | 事务体是同步脚本、经网关执行，脚本里写不出 await（结构保证，不靠约定）：一个工作单元只执行一个脚本，需要原子组合就写组合脚本，夹着外部 I/O 就拆成「读脚本 → 事务外调用 → 条件写脚本」；事件与唤醒提示只随 Outcome 在提交后发出，唤醒只是提示（调度器认领），不需要「唤醒类路径 SKIP LOCKED」。加锁顺序轮次行（或激活行）在会话行之前；只改普通列时对父表行用 FOR NO KEY UPDATE（`with_for_update(key_share=True)`），不要用 FOR UPDATE 挡住外键检查。 |
 
 **命名与类型**
 
 | 条 | 原文 | 新文 |
 | --- | --- | --- |
-| 2 | 沿用语义后缀：*Record、*Repository、*Service、*Request、*Response、*Tool、*Input。 | 原文保留，补：写脚本返回 `Outcome[T]`，读脚本直接返回值；脚本是模块级函数、首参是同步 Session。 |
+| 2 | 沿用语义后缀：*Record、*Repository、*Service、*Request、*Response、*Tool、*Input。 | 原文保留，补：脚本是模块级函数、首参是同步 Session：执行网关与请求网关的写脚本返回 `Outcome[T]`，不属于任何执行的网关的写脚本与读脚本直接返回值。 |
 | 3 | 公共方法、数据字段和返回值补齐类型注解…… | 原文保留，补：数据层注解同步 `sqlalchemy.orm.Session`，不出现 AsyncSession。 |
 | 6 | 内部协议和值对象优先使用类型化 dataclass…… | 原文保留，补：脚本交给网关的返回值是 frozen 值对象或响应 Schema（R8）。 |
 
@@ -1272,8 +1271,8 @@ Workflow 回合逐步落库与续跑：
 
 | 条 | 原文 | 新文 |
 | --- | --- | --- |
-| 新增 | — | 表结构只由 Alembic 迁移建立（`uv run alembic upgrade head`），新增或修改 ORM 必须带迁移；没有启动建表开关（`AGENTOS_CREATE_TABLES` 已在 §18 第 10 步删除）。 |
-| 新增 | — | 数据库时限与连接池由 `AGENTOS_DB_*`（`core/config.py` 的 Settings「数据库」组）配置，`database/engine.py` 经建连参数对每条连接生效，事务总时长由工作单元网关核对；取值必须为正（0 在 PostgreSQL 里表示不限）。不得用 `ALTER ROLE / ALTER DATABASE … SET` 或在代码里另行设置超时；连接池溢出条数按 `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` 推导。需要更长时限的脚本用 `script_limits` 在脚本上声明，并登记到 `tests/test_database_limits.py`，不全局放宽。 |
+| 新增（第 12 条） | — | 表结构只由 Alembic 迁移建立（`uv run alembic upgrade head`），新增或修改 ORM 必须带迁移；启动不建表，没有建表开关（`AGENTOS_CREATE_TABLES` 在 §18 第 10 步删除）。 |
+| 新增（第 13 条） | — | 数据库时限与连接池由 `AGENTOS_DB_*`（`core/config.py` 的 Settings「数据库」组）配置，`database/engine.py` 经建连参数对每条连接生效，事务总时长由工作单元网关核对；取值必须为正（0 在 PostgreSQL 里表示不限）。不得用 `ALTER ROLE / ALTER DATABASE … SET` 或在应用代码里另行设置超时；连接池溢出条数按 `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` 推导。需要更长时限的脚本用 `script_limits` 在脚本上声明，并登记到 `tests/test_database_limits.py`，不全局放宽。 |
 | 4 | 开始开发或测试前先读取项目已有配置，直接使用 `.env` 中配置的数据库连接和 Redis 连接，不要自行修改为其他地址。 | 原文保留，补：测试只连 `AGENTOS_TEST_DATABASE_URL` 指向的专用库（`tests/conftest.py` 在任何模块建引擎之前切换，未配置或与开发库相同即拒绝启动）；PG 测试的引擎经 `tests/fixtures/pg_engine.py` 建，连接参数与生产同源，不在测试里关掉时限，需要短时限时改 Settings 的值再建引擎。 |
 
 **API、错误与日志**
@@ -1282,7 +1281,13 @@ Workflow 回合逐步落库与续跑：
 | --- | --- | --- |
 | 2 | 业务错误统一使用 raise AgentException.message("中文消息", details)，不要新增裸 HTTPException 或临时错误响应结构。 | 原文保留，补：数据库时限与锁冲突由工作单元网关统一转成 `core.errors.DatabaseTimeoutError`（基础设施故障，不继承 AgentException，HTTP 503，外壳相同）；调用方不自行捕获驱动的超时异常，也不在 `except AgentException` 里把它当业务结论。 |
 
-共 28 条（开头技术栈 1、架构与职责 9、Agent 核心（harness）约定 9、命名与类型 3、数据与工具 2、配置与本地环境 3、API、错误与日志 1）。
+**多 Provider LLM 配置**（按代码补）
+
+| 条 | 原文 | 新文 |
+| --- | --- | --- |
+| 5 | ……工作区模型配置优先（builder.py 按 ModelProviderRecord 构造端点）…… | ……工作区模型配置优先（读脚本 `select_model_endpoint` 取端点值对象 ProviderEndpoint，读完事务即结束，builder.py 在事务之外据此构造客户端）…… |
+
+共 27 条（开头技术栈 1、架构与职责 9、Agent 核心（harness）约定 8、命名与类型 3、数据与工具 2、配置与本地环境 3、API、错误与日志 1），另按代码补 1 条。
 
 ### 16.3 其他要同步的文档与注释
 
