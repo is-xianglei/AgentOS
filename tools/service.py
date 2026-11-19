@@ -3,6 +3,7 @@
 工具的执行编排（能力检查、Hook、调用工具）在 tools/actions.py，经本模块的 ToolService 落库。
 """
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -267,6 +268,31 @@ class LedgerEntry:
         return ToolOutput(text=self.output or "", is_error=self.is_error)
 
 
+# 参数摘要的字符上限（P2 提示卡）：紧凑 JSON 超过它时截断并以省略号结尾，完整入参看消息里的 tool_use 块。
+INPUT_SUMMARY_MAX_CHARS = 200
+
+
+def summarize_input(input_args: Any) -> str:
+    """工具入参的摘要：紧凑 JSON（不转义中文、保持键序），超过 INPUT_SUMMARY_MAX_CHARS 个字符截断，末尾加「…」。"""
+    text = json.dumps(input_args, ensure_ascii=False, separators=(",", ":"), default=str)
+    if len(text) <= INPUT_SUMMARY_MAX_CHARS:
+        return text
+    return f"{text[:INPUT_SUMMARY_MAX_CHARS]}…"
+
+
+@dataclass(frozen=True)
+class UnknownCall:
+    """账本里结果未知（unknown）的一次调用：所属运行与发起方、工具、入参、开始时间（结果未知的那次执行开始时）。"""
+
+    run_id: UUID
+    caller_key: str | None
+    tool_use_id: str | None
+    tool_name: str
+    source: str | None
+    input_args: dict[str, Any]
+    started_at: datetime
+
+
 class ToolService:
     """工具调用记录与工具效果账本的状态流转，执行编排见 tools/actions.py 的 ToolExecutor。
 
@@ -441,6 +467,24 @@ class ToolService:
         self.tool_repo.close_ledger(
             run_id, from_status="running", status="unknown", message=message, caller_key=caller_key
         )
+
+    def unknown_calls(self, run_ids: Sequence[UUID]) -> dict[UUID, list[UnknownCall]]:
+        """这些运行（含其下子代理、Workflow 成员）账本里结果未知的调用，按运行分组、按开始先后（P2 提示卡）。"""
+        found: dict[UUID, list[UnknownCall]] = {}
+        for record in self.tool_repo.list_by_status(run_ids, "unknown"):
+            assert record.run_id is not None
+            found.setdefault(record.run_id, []).append(
+                UnknownCall(
+                    run_id=record.run_id,
+                    caller_key=record.caller_key,
+                    tool_use_id=record.tool_use_id,
+                    tool_name=record.tool_name,
+                    source=record.source,
+                    input_args=dict(record.input_args or {}),
+                    started_at=record.started_at,
+                )
+            )
+        return found
 
     def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
         """这些发起方里，账本有 safe 以外、已开始执行的调用的那些（子运行对账，§7.2 Agent 行）。"""

@@ -547,6 +547,9 @@ HugAgentOS 有只追加的 chat_run_operations（`(run_id, operation_seq)` 唯�
   结果未知、未自动重试（现有取值见 `tools/repository.py:153-185`）。
 - run_id 不建外键：它在两张运行表之间多态。挂到哪个运行由围栏保证——只有持租约的运行能用自己的 run_id 写账本。
 - replay 存快照：恢复时代码可能已改、MCP server 可能已删，按记意图当时的声明处理。
+- `started_at` 是最近一次执行开始的时间（前端契约整理时修正，P2 提示卡的「开始时间」）：新意图 INSERT 时取当前时间，审批后执行与
+  safe 重放的 CAS（`claim_ledger`）同一语句改写为当前时间；修正前审批后执行的记录保留挂起时插入的时间，结果未知时显示的开始
+  时间早于真正执行。
 
 ### 7.2 重放策略
 
@@ -1395,7 +1398,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 超时误伤维护任务 | 记忆保留清理等批量语句可能超过 30 秒 | 脚本用 `script_limits` 显式声明更长的语句与总时长，放宽的脚本逐个登记、静态比对（§14，第 11 步：保留清理、彻底删除记忆、批量删除会话） |
 | 事务模式连接池 | 启动参数可能不生效 | 接入时用 `SHOW` 核对，不转发就在连接池上配置；不用角色级 `ALTER ROLE … SET`（会改到同一角色的其他库与工具，§14）；第 11 步回归用 `SHOW` 验证了生产引擎、三种网关、Memory Worker 与测试引擎 |
 | PostgreSQL 版本 | transaction_timeout 需要 17+ | 已确认 16.15；事务总时长改由网关在语句边界核对，与版本无关、总是生效（§14） |
-| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued、input_claimed（快照的 inputs）；消息的 in_flight、stream_offset、input_ids；排队发言接口 pending-inputs；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
+| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued、input_claimed（快照的 inputs）；消息的 in_flight、stream_offset、input_ids；排队发言接口 pending-inputs；回合列表接口 turns（含结果未知的工具调用）；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
 
 ## 20. 待拍板
 
@@ -1406,6 +1409,18 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | P1（已定，2026-11-17） | 用户发言撞上运行中（含等待审批）的回合：注入还是取消；停止按钮是否同时停放已排队的输入 | 默认注入，停止按钮显式取消；等待审批时发言排队，不替代审批；停止不停放队列（用户发言随后继回合处理） | 注入不丢已在进行的工作；取消是另一个明确的意图，应由用户显式表达。两种语义机制相同（§8.5） |
 | P2（已定，2026-11-17） | 「需要人工处理」怎么展示、提供哪些操作、是否挡住后续对话 | 不占写者槽，会话可以继续；回合上显示提示卡，列出结果未知的工具、参数摘要与开始时间；不提供一键重试 | 系统无法判断副作用是否发生，重试与否只能由人决定；模型已从配对结果得知「结果未知，未自动重试」 |
 | P3（已定，2026-11-17） | 消息列表与续播契约：`in_flight`、`stream_offset` 字段，`run_resumed` 事件，排队中的发言如何显示 | 按租约现算 in_flight；执行中的运行以订阅快照为准；收到 run_resumed 丢弃水位之后的流式内容；未认领的发言显示为排队中 | 字段只增不改；旧前端会把执行中运行显示两遍，需前端配合 |
+
+P2 的实现说明（前端契约整理时补）：修正前 tool_calls 不经任何接口暴露，历史回合的状态只能从最新一轮的 active-turn 得到。
+新增 `GET /api/sessions/{session_id}/turns`（`ApiResponse[list[TurnSummaryResponse]]`，读权限同消息列表）：按起始消息先后列出会话
+的全部回合 `{turn_id, status, started_message_id, created_at, unknown_tool_calls}`，status 原样暴露（含 `needs_attention`，P4）；
+`unknown_tool_calls` 是该回合账本里状态为 `unknown` 的调用（含其下子代理、Workflow 成员的），每项 `{tool_use_id, tool_name, source,
+status: "unknown", input_summary, started_at, actor_run_id}`。参数摘要 `input_summary` 是入参的紧凑 JSON（`ensure_ascii=False`、
+分隔符 `,` `:`、保持键序），超过 200 个字符截断并以「…」结尾（`tools/service.py` 的 `summarize_input`），完整入参按 tool_use_id 在
+消息的 tool_use 块里取；`started_at` 是结果未知的那次执行开始的时间（§7.1）；子运行发起的调用带它在事件里的 `actor.run_id`
+（`run-{子运行ID}`），lead 自己的为空。提示卡挂在 status 为 `needs_attention` 的回合上；失败、用户停止时正在执行的调用同样记
+`unknown`、同样列出（事实如此，是否展示由前端定）。配对结果的文案「执行中断，结果未知，未自动重试」同时用于需要人工处理与失败
+收尾时正在执行的调用，两处都如实（执行中断、结果未知、没有自动重试），给模型看的文案不改；前端判断需要人工处理一律看回合
+status，不看文案。队友激活的需要人工处理仍由团队接口的激活 status 与 error_message 给出。
 
 P3 的实现说明（前端契约整理时补）：落库水位覆盖它对应的事件（工具结果行的 stream_offset 等于它的 tool_result 的 sequence，§13.2），
 前端按 `run_resumed` 折叠不会丢掉已落库的内容；「排队中」由 `input_queued`（发言接口第一帧）开始，由 `input_claimed`（轮次边界

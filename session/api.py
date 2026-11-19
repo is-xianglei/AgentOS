@@ -23,6 +23,7 @@ from session.schemas import (
     SessionShareRequest,
     SessionShareResponse,
     TurnCancelResponse,
+    TurnSummaryResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -210,6 +211,24 @@ async def list_messages(
         session_scripts.list_session_messages, session_id, current_user.id, workspace_id
     )
     return ok(messages, request)
+
+
+@router.get(
+    "/{session_id}/turns",
+    summary="查询会话的回合及结果未知的工具调用",
+    response_model=ApiResponse[list[TurnSummaryResponse]],
+)
+async def list_session_turns(
+    session_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    turns = await uow.read(
+        session_scripts.list_session_turns, session_id, current_user.id, workspace_id
+    )
+    return ok(turns, request)
 
 
 @router.get(

@@ -167,6 +167,37 @@ class SessionMessageResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class UnknownToolCallResponse(BaseModel):
+    """账本里结果未知的一次工具调用（P2 提示卡）：系统无法判断副作用是否发生，是否重做由用户决定。"""
+
+    tool_use_id: str | None = Field(default=None, description="模型侧工具调用ID，与消息里 tool_use 块的 id 一致")
+    tool_name: str = Field(description="工具名称")
+    source: str | None = Field(default=None, description="工具来源，MCP工具为mcp:{server_key}，内置工具为空")
+    status: str = Field(description="调用状态，恒为 unknown（结果未知）")
+    input_summary: str = Field(
+        description="参数摘要：入参的紧凑JSON（不转义中文、保持键序），超过200个字符截断并以「…」结尾"
+    )
+    started_at: datetime = Field(description="结果未知的那次执行开始的时间")
+    actor_run_id: str | None = Field(
+        default=None,
+        description="子代理或Workflow成员发起的调用为它在事件里的 actor.run_id（run-{子运行ID}），lead 自己的调用为空",
+    )
+
+
+class TurnSummaryResponse(BaseModel):
+    """会话里的一个回合（含历史回合），状态原样暴露（P4）。"""
+
+    turn_id: UUID = Field(description="交互轮次ID")
+    status: str = Field(
+        description="轮次状态：queued / running / awaiting_interaction / completed / failed / interrupted / needs_attention"
+    )
+    started_message_id: int = Field(description="回合起始用户消息ID")
+    created_at: datetime = Field(description="创建时间")
+    unknown_tool_calls: list[UnknownToolCallResponse] = Field(
+        default_factory=list, description="账本里结果未知的工具调用（含其下子代理、Workflow 成员的），按开始先后"
+    )
+
+
 class PendingInputResponse(BaseModel):
     """排队中、还没被认领的用户发言；认领之后不再列出，改由消息列表 user 消息的 input_ids 对应。"""
 

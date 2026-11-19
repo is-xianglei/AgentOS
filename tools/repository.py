@@ -173,7 +173,13 @@ class ToolRepository:
                 ToolCallRecord.status == from_status,
                 ToolCallRecord.attempt == attempt,
             )
-            .values(status="running", attempt=ToolCallRecord.attempt + 1, input_args=input_args)
+            # 开始时间记这一次执行开始的时刻：审批后执行的记录挂起时就插入了，safe 重放的是上一次的开始时间。
+            .values(
+                status="running",
+                attempt=ToolCallRecord.attempt + 1,
+                input_args=input_args,
+                started_at=func.now(),
+            )
             .returning(ToolCallRecord.attempt)
             .execution_options(synchronize_session=False)
         )
@@ -265,6 +271,17 @@ class ToolRepository:
             .execution_options(synchronize_session=False)
         )
         return self.db.execute(stmt).rowcount or 0
+
+    def list_by_status(self, run_ids: Sequence[UUID], status: str) -> list[ToolCallRecord]:
+        """这些运行里处于 status 的记录，按开始先后。"""
+        if not run_ids:
+            return []
+        stmt = (
+            select(ToolCallRecord)
+            .where(ToolCallRecord.run_id.in_(list(run_ids)), ToolCallRecord.status == status)
+            .order_by(ToolCallRecord.started_at, ToolCallRecord.id)
+        )
+        return list(self.db.scalars(stmt))
 
     def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
         """这些发起方里，账本有 safe 以外、已开始执行（执行次数大于 0）的调用的那些。

@@ -640,6 +640,15 @@ class SessionRepository:
         turn, lease_active = row
         return turn, bool(lease_active)
 
+    def list_session_turns(self, session_id: int) -> list[SessionTurnRecord]:
+        """会话的全部轮次，按起始消息先后（与消息列表同序）。"""
+        stmt = (
+            select(SessionTurnRecord)
+            .where(SessionTurnRecord.session_id == session_id)
+            .order_by(SessionTurnRecord.started_message_id)
+        )
+        return list(self.db.scalars(stmt))
+
     # ---- lead 回合的执行列与续跑（docs/short-transaction-design.md §6、§13） ----
 
     def set_turn_phase(self, turn_id: UUID, phase: str) -> None:

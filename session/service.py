@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import AgentException, LeaseLostError
+from core.events import subagent_run_key
 from core.wake import WakeHint
 from department.service import DepartmentService
 from group.service import GroupService
@@ -38,8 +39,10 @@ from session.schemas import (
     SessionResponse,
     SessionShareRequest,
     SessionShareResponse,
+    TurnSummaryResponse,
+    UnknownToolCallResponse,
 )
-from tools.service import ToolService
+from tools.service import ToolService, UnknownCall, summarize_input
 from workspace.service import WorkspaceService
 
 if TYPE_CHECKING:
@@ -322,6 +325,17 @@ class RoundInputs:
     team_mails: int
     message_id: int | None = None
     input_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class TurnSummary:
+    """会话里的一个回合（含历史回合）：状态原样暴露（P4），带账本里结果未知的调用（P2 提示卡）。"""
+
+    turn_id: UUID
+    status: str
+    started_message_id: int
+    created_at: datetime
+    unknown_calls: tuple[UnknownCall, ...]
 
 
 @dataclass(frozen=True)
@@ -1228,6 +1242,21 @@ class SessionService:
             for record in records
         ]
 
+    def turn_summaries(self, session_id: int) -> list[TurnSummary]:
+        """会话的回合按起始消息先后，带各自账本里结果未知的调用（含其下子代理、Workflow 成员的，P2）。"""
+        turns = self.repo.list_session_turns(session_id)
+        unknown = ToolService(self.db).unknown_calls([turn.id for turn in turns])
+        return [
+            TurnSummary(
+                turn_id=turn.id,
+                status=turn.status,
+                started_message_id=turn.started_message_id,
+                created_at=turn.created_at,
+                unknown_calls=tuple(unknown.get(turn.id, ())),
+            )
+            for turn in turns
+        ]
+
     def message_input_ids(self, message_ids: list[int]) -> dict[int, list[int]]:
         """这些消息认领入史的用户发言：消息 ID → 输入 ID（按到达先后）；没有认领输入的消息不在其中。"""
         return self.repo.input_ids_by_message(message_ids)
@@ -2126,6 +2155,46 @@ def list_session_messages(
         )
         for message, in_flight in listed
     ]
+
+
+def list_session_turns(
+    db: Session,
+    session_id: int,
+    user_id: int,
+    workspace_id: int,
+) -> list[TurnSummaryResponse]:
+    """可读会话的回合（含历史回合）与各自结果未知的工具调用（P2 提示卡）；子运行的调用带它在事件里的 actor.run_id。"""
+    service = SessionService(db)
+    service.require_read_access(session_id, user_id, workspace_id)
+    return [
+        TurnSummaryResponse(
+            turn_id=turn.turn_id,
+            status=turn.status,
+            started_message_id=turn.started_message_id,
+            created_at=turn.created_at,
+            unknown_tool_calls=[
+                UnknownToolCallResponse(
+                    tool_use_id=call.tool_use_id,
+                    tool_name=call.tool_name,
+                    source=call.source,
+                    status="unknown",
+                    input_summary=summarize_input(call.input_args),
+                    started_at=call.started_at,
+                    actor_run_id=_actor_run_id(call.caller_key),
+                )
+                for call in turn.unknown_calls
+            ],
+        )
+        for turn in service.turn_summaries(session_id)
+    ]
+
+
+def _actor_run_id(caller_key: str | None) -> str | None:
+    """子代理、Workflow 成员的调用在事件里的 actor.run_id（run-{子运行ID}）；lead 自己的调用为空。"""
+    run_id = ToolCaller.subagent_run_of(caller_key)
+    if run_id is None:
+        return None
+    return subagent_run_key(run_id)
 
 
 def list_pending_inputs(

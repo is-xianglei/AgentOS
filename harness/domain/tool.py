@@ -157,6 +157,10 @@ class ToolCallKey:
     tool_use_id: str
 
 
+# 子代理、Workflow 成员在账本里的发起方前缀：subagent:{子运行ID}。
+_SUBAGENT_PREFIX = "subagent:"
+
+
 @dataclass(frozen=True)
 class ToolCaller:
     """账本里的发起方：根运行 ID 加发起方标识，只经工厂方法构造。
@@ -175,7 +179,14 @@ class ToolCaller:
     @classmethod
     def subagent(cls, root_run_id: UUID, subagent_run_id: int) -> ToolCaller:
         """一次性子代理或 Workflow 成员，root_run_id 是根运行（父回合）。"""
-        return cls(root_run_id, f"subagent:{subagent_run_id}")
+        return cls(root_run_id, f"{_SUBAGENT_PREFIX}{subagent_run_id}")
+
+    @staticmethod
+    def subagent_run_of(caller_key: str | None) -> int | None:
+        """发起方是子代理或 Workflow 成员时取它的子运行 ID（subagent_runs.id），其余发起方为 None。"""
+        if caller_key is None or not caller_key.startswith(_SUBAGENT_PREFIX):
+            return None
+        return int(caller_key.removeprefix(_SUBAGENT_PREFIX))
 
     @classmethod
     def teammate(cls, activation_id: UUID, member_name: str) -> ToolCaller:
