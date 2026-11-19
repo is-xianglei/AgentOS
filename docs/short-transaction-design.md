@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 设计稿；§18 第 1、2 步已实现；第 3 步已实现（账本写入定为随第 6 步上线，见 §18 第 3 步一行）；第 4～11 步已实现（第 10 步分 10A HTTP 路径、10B 运行时与唯一入口两半），第 12 步未实现。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
+| 状态 | 已全部实现：§18 第 1～12 步均已完成（第 3 步的账本写入随第 6 步上线；第 10 步分 10A HTTP 路径、10B 运行时与唯一入口两半），各步的提交与回归见 §18 各行。目标架构只按正确性论证；改动量只决定上线顺序（§18） |
 | 起因 | docs/team-wake-lead-deadlock.md 的死锁：78022b9 治标（唤醒不等锁、后台唤醒、会话行 NO KEY UPDATE），本文治本 |
 | 范围 | 全仓数据库访问方式；lead 回合、队友激活、一次性子代理、Workflow 的持久化执行；工具效果账本；输入队列与调度；审批挂起与恢复；压缩、记忆、MCP OAuth；HTTP 请求路径；数据库兜底 |
 | 参照 | HugAgentOS c0e4bc5f（§15）；调研报告 /tmp/agentos_hug/run-transactions.md、collab-locks.md |
@@ -1354,7 +1354,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 9 子代理与 Workflow | 闸门前移、建记录即提交、子运行沿用根围栏、Agent 工具传 fence、Workflow 成员各走自己的写、路由与汇总脚本外调用 | 依赖第 6 步的工具账本与围栏 | 闸门占满时排队的子代理不占连接（F4）；顺序成员结束后回合没有未提交写入（F5）；根运行失租后子运行下一次写抛 LeaseLostError；子代理被取消后运行记录 interrupted；react_loop 的子代理、委派情况重新生成。**已完成**：0f4352c..b6261b8（前置修正 78167c5、dd3d48c、0a943bb、06cfab3 见第 8 步一行；0f4352c 本体，迁移 0040；b6261b8 `tests/test_subagent_workflow_pg.py`，另含 Agent 对账三种结论、Workflow 在成员之间与成员执行中各杀一次、路由按已落库的决策续跑）。实现见 §13.1「第 9 步已实现」与 §7.2 Agent 行；黄金见 §17。与初稿的出入：`SubAgentLauncher.run` 另加 `bus: RunBus` 与 `parent: ToolCallKey`、去掉 `parent_turn_id`（父回合即根运行），`ToolContext` 另加 `call`（账本键），对账与建记录都要它；子运行的写失租时网关随即停止父执行，调用方多半收到的是取消而不是 LeaseLostError（§5.4 取消延后），工具自身抛失租时不记迟到结果（Agent 的效果是否完整未知，记成失败会让接手者不再对账）；subagent_runs 只记状态与结束水位、不记阶段（§6.2）；「同一父调用至多一条 running」由部分唯一索引保证，重新执行先打断上一次并把它执行中的意图改 unknown；Workflow 编排状态单独成表 `workflow_turns`（冻结的计划与成员名称、路由决策、汇总输入），成员结果不重复存、取自子运行记录；已失败的成员按「带失败结果的已完成」处理（顺序中止、并行不参与汇总），只有进行中的成员按 Agent 的对账规则；Workflow 回合的落库水位取各步骤水位的最大值，并行成员没完成的半截流式内容不丢弃（当时当作可接受的展示边界，第 10 步前置修正为 `run_resumed` 按成员子运行带各自的水位，§13.1）；模型解析不借用调用方事务（组装根 `model_resolver()`），子代理运行器因此不再持有任何会话 |
 | 10 HTTP 路径与唯一入口 | 删 get_db，接口改 `get_uow` 与组合脚本；清零第 2 步的 `run_sync` 过渡写法（过渡计数器登记清空，含 main 建表开关 create_all 的既有 1 处）；R6 白名单清零（R7 已在第 2 步清零）；会话存储、LeadInbox、TeamMailbox 端口退役 | 此前各步仍有请求事务与过渡写法，收口放在所有执行流迁完之后 | 全量测试；R1～R8 无白名单、过渡计数为空通过；全仓 grep 不到 AsyncSession（`database/uow.py` 除外）。**10A（HTTP 路径）已完成**：679cc27..703f91f（679cc27 网关依赖、鉴权读脚本与 auth / user / workspace；e5ebf90 session、interaction、plan、task、team 与 SSE 跟随，决定与取消改经请求网关；2abce44 group、department、agent、workflow、team_definition、tools、permission；95c0e2e memory；b617d0f model_service；fac2b6f mcp_server；99a0479 skill、market 与启动同步；703f91f `tests/test_http_uow_pg.py`）。实现见 §5.6「第 10 步前半（10A）已实现」与 §5.1。R6 39 → 15、run_sync 过渡 213 → 33；agent_service 黄金只换替身（网关替身、SSE 跟随替身多收读入口），51 种情况 EXPECTED 逐字不变，其余黄金只改驱动。与初稿的出入：HTTP 网关是不属于任何执行的 `DetachedUnitOfWork`，要唤醒运行的写另设 `RequestUnitOfWork`（不带围栏、唤醒提示交给调度器、交回事件即报错），取代第 8 步丢弃事件的 `unit_of_work(NullStreamBus)`（§5.1）；模型服务的条件写回比较读到的字段值而不另加版本列（比较的正是保存所依据的内容，不需要迁移）；MCP 的 `load_for_write` 改为不加锁的读，`record_probe` 新增 base_rev 条件；Skill 的 JSON 更新按内容哈希条件写回（拆分前同一事务里也有丢失更新的窗口）；Memory 导出改读脚本，网关读的 REPEATABLE READ 快照取代原来的加锁与读后复查，`memory/actions.py` 删除；SSE 跟随的探测改读脚本，跟随函数收请求给的读入口；启动时的两次同步改经独立网关（初稿只把 create_all 记为遗留）。留给 10B：`get_db` 与 `get_agent_service`（发言准入、轮次取消），`runtime.agent`、`runtime.workflow`、`runtime.execution`、`runtime.team`、`runtime.turn_config`、`runtime.subagent`、`session.actions`（会话存储转发器）、`memory.jobs.actions`（Memory Worker）、`harness.adapters.models.resolver`（按会话构造的 ModelResolver）、`harness.bootstrap` 与 main 的建表开关。**10B 已完成**：d4ffc98..f14527f（前置 d4ffc98 并行成员续跑时 `run_resumed` 按成员子运行带各自的落库水位；c06b0d1 ModelResolver 统一为经读脚本的唯一形态、Memory Worker 改走独立网关；a9adc4a 执行包装层的租约与轮次取消改走网关；e3e05be 准入与回合配置改走网关、运行时不再持有会话、会话存储端口退役、删除 get_db；2e49a66 删除建表开关、白名单清零并删除白名单文件；f14527f 交互取消的 PG 回归）。实现见 §5.6「第 10 步后半（10B）已实现」与 §16.1。R6 15 → 0、run_sync 过渡 33 → 0，R1～R8 没有白名单、恒为零；全仓 AsyncSession 只在 database/uow.py、database/engine.py 与组装根（只为把会话工厂交给网关）。黄金：react_loop、memory_port 主 Agent 情况重新生成（只有 journal 里准备阶段的 `db.rollback` 换成读脚本 `read_turn_config`），agent_service、model_request、role_context 只改驱动、逐字不变，tool_spec、tool_review、mcp_tool 未动（§17）。与初稿的出入：并行 Workflow 成员的半截不再是「可接受的展示边界」，`run_resumed` 只增 `actor_watermarks`（§13.1）；准入拆成「读脚本 preview_message → 事务外解析模型与执行 hook → 写脚本 admit_message」，模型配置的校验从「入队之后、同一请求事务里」挪到入队之前的读（失败时不再写入输入后整体回滚，结果相同）；轮次取消的在途内容改为锁外读事件流、锁内按水位过滤（以前持轮次行锁读 Redis）；Dream 的端点解析拆成「只读预检 → 事务外解析 → 加锁冻结」；运行时不再「独立会话里重建」，调度器认领后现建并就地绑定执行；`tests/fixtures/in_memory_session_store.py` 保留为内存工作单元的现场（§17），不按初稿在第 12 步删除；建表开关删除而不是改走网关 |
 | 11 数据库兜底 | §14 的超时与连接池配置，三处同步 | 只有第 10 步之后才没有合法的长事务；早开 idle 超时会断开执行中的回合，早开 lock_timeout 会把现存的长锁等待变成报错 | 新连接上 `SHOW` 各项与配置一致；超过 idle 超时的假模型调用期间执行不受影响；故意持锁超过 5 秒的事务让等待方报错而不是挂起；确认 server_version 后再决定 transaction_timeout。**已完成**：16432ed（`tests/test_database_limits.py`、`tests/test_database_limits_pg.py`）。server_version 16.15：事务总时长改由网关在语句边界核对、总是生效；三项数据库时限经建连参数设置（不用 ALTER ROLE / ALTER DATABASE），连接池溢出取 `run_max_local_executions`；撞上时限与锁冲突转 `DatabaseTimeoutError`（不继承 AgentException，HTTP 503），锁冲突重做一次；放宽的脚本三处（保留清理、彻底删除记忆、批量删除会话）；PG 测试引擎统一经 `tests/fixtures/pg_engine.py` 与生产同源，长外层事务的夹具不需要放宽。回归覆盖生产引擎、三种网关、Memory Worker 与测试引擎的 `SHOW`，持锁报错、重做与连接复用，HTTP 与鉴权的 503，语句超时与放宽，事务总时长，事务内空闲断开，两次超过 idle 超时的假模型调用期间回合照常完成，等连接超时。与初稿的出入见 §14「第 11 步已实现」 |
-| 12 删除旧结构 | 新迁移删除：sessions.status 的运行态取值（改存生命周期）、auto_turns_since_user、team_members.history、team_members.activation_id、working / idle 存储；文档按 §16.3 同步（`tests/fixtures/in_memory_session_store.py` 第 10 步起已不是端口实现、改作内存工作单元的现场，保留，见 §17） | 读路径都已切到派生值与新表 | 迁移往返；会话列表与详情的 status 取值与切换前一致；CLAUDE.md 按 §16.2 改写（由用户确认后另行提交） |
+| 12 删除旧结构 | 新迁移删除：sessions.status 的运行态取值（改存生命周期）、auto_turns_since_user、team_members.history、team_members.activation_id、working / idle 存储；文档按 §16.3 同步（`tests/fixtures/in_memory_session_store.py` 第 10 步起已不是端口实现、改作内存工作单元的现场，保留，见 §17） | 读路径都已切到派生值与新表 | 迁移往返；会话列表与详情的 status 取值与切换前一致；CLAUDE.md 按 §16.2 改写（由用户确认后另行提交）。**已完成**：f95709c（CLAUDE.md 与 AGENTS.md 按 §16.2 改写，按代码修正的条目见 §16.2 开头）、458ab40（迁移 0041 删除旧结构）；其间 e7850d1 按用户确认把两处 500 改为 4xx（注册时用户名或个人工作区标识被占用 409、同时指定 Agent 与 Workflow 400，agent_service 黄金两个情况的状态码随之重新生成）。删除：sessions.status（改存 lifecycle）、sessions.auto_turns_since_user、team_members.status（改存 lifecycle）、team_members.activation_id、team_members.history；全仓逐列核对，第 1～11 步过程中不再读写的旧列只有这几项。派生与索引见 §6.1「第 12 步按此实现」；会话行在原写状态的时点只刷新 last_active_at。回归：测试库与开发库各 upgrade / downgrade / upgrade，降级后结构与 0040 逐项相同、两库 alembic check 无差异，开发库 17 个会话、5 个成员的旧值经派生与降级恢复都相同；`tests/test_derived_status_pg.py` 15 种回合状态的会话经真实服务走到该状态，列表、单个、归档与 PATCH 响应、取消返回的 session_status 与改派生前存的值逐一相等；react_loop、memory_port 黄金只有 journal 变 |
 
 ## 19. 风险
 
@@ -1363,13 +1363,14 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 脚本里的 CPU 时间阻塞事件循环 | 静态规则管不到 CPU（§3.4） | 大计算移到动作层；G2 告警；repository 查询带上限 |
 | greenlet 与驱动版本耦合 | 取消、断连语义依赖 SQLAlchemy 内部实现（§4.1） | 第 1 步的 PG 回归固化这些行为，升级 SQLAlchemy / psycopg / greenlet 时必跑 |
 | 续跑重复花费模型调用 | 崩溃后从已落库历史重新调用，输出可能与已流式显示的不同 | run_resumed 事件让前端丢弃水位之后的内容（P3）；attempt 上限 |
-| 写者槽索引建立时有脏数据 | 历史异常可能留下同会话两个 running 轮次 | 第 3 步迁移先查违反行并失败，人工处理后再迁 |
+| 写者槽索引建立时有脏数据 | 历史异常可能留下同会话两个 running 轮次 | 第 3 步迁移先查违反行并失败，人工处理后再迁（已执行：迁移 0037，开发库无违反行） |
 | 跨进程认领 | 回合可能在非接收请求的进程上执行 | SSE 本来就按事件流跟随；本地取消在找不到本地任务时走跨进程路径（现有） |
-| 测试替身随数据层换颜色 | 同步 Service 无法再调用 async 仓储替身 | 第 2 步按域分批替换，每批黄金逐字不变作为行为等价证明 |
+| 测试替身随数据层换颜色 | 同步 Service 无法再调用 async 仓储替身 | 第 2 步按域分批替换，每批黄金逐字不变作为行为等价证明（已完成） |
+| 派生旧列时有不一致的历史数据 | 会话或成员存的状态与回合、激活对不上（如卡在 running 却没有活跃回合） | 迁移 0041 逐行比对派生值与旧列，不一致的记告警、以派生为准（开发库 0 行）；阶段记录上线前因失败中断的最近一轮补终态原因 failed，派生与当时一致 |
 | 超时误伤维护任务 | 记忆保留清理等批量语句可能超过 30 秒 | 脚本用 `script_limits` 显式声明更长的语句与总时长，放宽的脚本逐个登记、静态比对（§14，第 11 步：保留清理、彻底删除记忆、批量删除会话） |
 | 事务模式连接池 | 启动参数可能不生效 | 接入时用 `SHOW` 核对，不转发就在连接池上配置；不用角色级 `ALTER ROLE … SET`（会改到同一角色的其他库与工具，§14）；第 11 步回归用 `SHOW` 验证了生产引擎、三种网关、Memory Worker 与测试引擎 |
 | PostgreSQL 版本 | transaction_timeout 需要 17+ | 已确认 16.15；事务总时长改由网关在语句边界核对，与版本无关、总是生效（§14） |
-| 前端契约 | in_flight、stream_offset、run_resumed、needs_attention、注入后的响应形状 | P1～P4 已定（§20）；第 7 步上线前与前端对齐 |
+| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued；消息的 in_flight、stream_offset；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
 
 ## 20. 待拍板
 
@@ -1413,10 +1414,13 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 
 ## 附 B. 文档与代码的冲突
 
-| 文档说法 | 代码事实 |
-| --- | --- |
-| `database/engine.py:66-68`：流式 Agent「自行按步 commit 做增量持久化」 | lead 回合只在记忆冻结、挂起、完成三处提交（`lead_loop.py:395`、`agent.py:464`、`:776`） |
-| `team/service.py:4-5`：「激活的长事务……不在模型调用期间持有成员行锁」 | 成员行确实如此，但收件行与认领到的任务行在整个周期里被锁（`team/repository.py:205-219`、`task/repository.py:119-131`） |
-| `docs/team-mailbox-design.md` 4.3 第 4 步、4.4、8 节：已读随周期或回合提交、中断后重做周期 | 与当前代码一致；本设计落地后改为认领即入史、按阶段续跑 |
-| 黄金测试文件头：替身不许改（如 `tests/test_memory_port_golden.py:10-11`） | 本设计第 2 步必须替换替身（§17），按黄金规则先写明原因 |
-| `session/service.py:259` 归档写 status=archived | 与运行态共用一列（F11） |
+基线 78022b9 时发现的冲突，均已随各步消除：
+
+| 文档说法 | 当时的代码事实 | 现状 |
+| --- | --- | --- |
+| `database/engine.py:66-68`：流式 Agent「自行按步 commit 做增量持久化」 | lead 回合只在记忆冻结、挂起、完成三处提交（`lead_loop.py:395`、`agent.py:464`、`:776`） | 已解决：提交只在网关，每个时点一个写脚本（第 6、10 步），engine.py 的说明随之改写 |
+| `team/service.py:4-5`：「激活的长事务……不在模型调用期间持有成员行锁」 | 成员行确实如此，但收件行与认领到的任务行在整个周期里被锁（`team/repository.py:205-219`、`task/repository.py:119-131`） | 已解决：激活没有长事务，收件与任务的行锁只在各自的短事务里（第 5 步） |
+| `docs/team-mailbox-design.md` 4.3 第 4 步、4.4、8 节：已读随周期或回合提交、中断后重做周期 | 与当时代码一致 | 已解决：改为认领即入史、按阶段续跑，文档随第 5、7、12 步改写 |
+| 黄金测试文件头：替身不许改（如 `tests/test_memory_port_golden.py:10-11`） | 第 2 步必须替换替身（§17） | 已解决：文件头改为「替身只在第 2 步按 §17 的原因替换」，此后各步的重新生成在文件头逐条写明原因 |
+| `session/service.py:259` 归档写 status=archived | 与运行态共用一列（F11） | 已解决：会话表只存生命周期 lifecycle，运行态派生（第 12 步） |
+| CLAUDE.md「SQLAlchemy 2 Async」「Repository 持有 AsyncSession」「get_db 统一管理事务」「分步 commit 例外」等 | 第 2～11 步后数据层同步、请求不持有会话、提交只在网关 | 已解决：按 §16.2 改写 CLAUDE.md 与 AGENTS.md（f95709c） |
