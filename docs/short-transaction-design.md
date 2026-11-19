@@ -1070,6 +1070,17 @@ Workflow 回合逐步落库与续跑：
 - `PartialLoader`（`harness/app/session_port.py:54`）随会话存储端口退役；过滤规则作为纯函数留在 `cancel_partial.py`。
 - 补写尽力而为：事件流缺失、过期或还原失败时只记日志，照样收尾（I9；同 `src/backend/core/runs/journal.py:1-4` 的取舍）。
 - 不选按 tool_use id 与末条消息比对去重：Stop hook 续跑的两次纯文本调用会被 `_split_rounds` 并成一轮（`cancel_partial.py:53-64`），比对规则说不清。
+- **不变量（前端契约整理时修正）**：水位 w 以内的事件都已体现在库里，库里内容对应的事件 sequence 都不大于 w。修正前工具结果行
+  先落库、提交后才发 tool_result，结果行记的是发事件之前的折叠位置，水位小于 tool_result 的 sequence；续跑不重发它，前端按
+  `run_resumed` 折叠时把已落库的结果清掉了（人工交互决定写下、接着执行时补发的结果同理，那时结果行没有水位）。修法按结构：
+  内容与事件对应同一件事时，先在本执行的事件出口为事件预留 offset（`RunBus.reserve`），写脚本把它记作这条内容的 stream_offset、
+  交回带这个 sequence 的事件，网关提交后照常发出；写库失败时释放（`release`）。预留写出之前，之后分配的事件在总线里按 offset
+  排队，事件流始终按 offset 有序（订阅方与 reducer 丢弃不大于已见最大值的事件，乱序会让预留的事件被当成迟到）；执行收尾关闭
+  总线时放行。成对的路径：工具结果行与 tool_result（lead、队友共用 `runtime/scripts/calls.py`，事件由结果写的脚本给出，执行者
+  不再另发；子代理没有结果行，照旧由执行者发出）、决定写下的结果补发（写脚本 `publish_decided_result` 给结果行记水位）。
+  事务型工具的 tool_result 因此排在它交回的事件（如任务快照）之前。
+  其余成对写都是「先发事件、后落库」（assistant 消息、子运行结束、Workflow 编排步骤），或事件不受 `run_resumed` 折叠影响
+  （交互请求、错误、任务快照、进度），不需要改。
 
 ### 13.3 语义对照
 

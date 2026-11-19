@@ -110,7 +110,12 @@ async def test_run_llm_loop_injects_loaded_catalog_only(
         SimpleNamespace(id=1, system_prompt=None),
         SimpleNamespace(id=uuid4(), session_id=1, user_id=1, workspace_id=2),
         uow=loop_unit_of_work(),
-        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        bus=SimpleNamespace(
+            emit=AsyncMock(),
+            folded_offset=None,
+            reserve=AsyncMock(return_value=None),
+            release=AsyncMock(),
+        ),
         memory=SimpleNamespace(recall=AsyncMock(return_value=None)),
         stop_hooks=AsyncMock(return_value=None),
     )
@@ -227,7 +232,12 @@ def _tool_runtime(monkeypatch: pytest.MonkeyPatch, active_plan: Any) -> tuple[An
     execution = make_lead_execution(
         runtime,
         uow=uow,
-        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        bus=SimpleNamespace(
+            emit=AsyncMock(),
+            folded_offset=None,
+            reserve=AsyncMock(return_value=None),
+            release=AsyncMock(),
+        ),
         session_id=1,
         turn_id=uuid4(),
     )
@@ -279,7 +289,8 @@ async def test_plan_mode_rejects_delegation_before_execution(
     await _execute(runtime, {"agent_id": 7, "prompt": "审稿"})
 
     assert calls == []
-    event = runtime.bus.emit.await_args.args[0].to_dict()
-    assert event["type"] == "tool_result"
-    assert event["tool"]["is_error"] is True
-    assert "Plan Mode只能派发Explore或Plan只读子代理" in event["tool"]["output"]
+    # 拒绝的结果经结果写落库，tool_result 随它的提交发出（替身网关不执行脚本，看交给它的结果）。
+    (written,) = [args for _, name, args in runtime.uow.calls if name == "record_call_result"]
+    call, output = written
+    assert (call.tool_call.id, output.is_error) == ("t1", True)
+    assert "Plan Mode只能派发Explore或Plan只读子代理" in output.text

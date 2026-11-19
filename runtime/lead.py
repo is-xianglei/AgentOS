@@ -30,7 +30,6 @@ from core.events import (
     RunEvent,
     RuntimeEvent,
     StreamEvent,
-    ToolInfo,
 )
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
@@ -60,6 +59,7 @@ from runtime.scripts.turn import (
     abandon_turn,
     complete_turn,
     fail_turn,
+    publish_decided_result,
     read_task_snapshot,
     resume_turn_running,
     suspend_turn,
@@ -451,7 +451,7 @@ class LeadExecution:
         )
         target = batch.tool_calls[0]
         if target.id in answered:
-            await self._emit_answer(start, batch.assistant_message_id, target)
+            await self._publish_answer(target)
         pending = [call for call in batch.tool_calls if call.id not in done_ids]
         if pending:
             first = pending[0]
@@ -495,9 +495,7 @@ class LeadExecution:
                     "tool_name": call.tool_name,
                 },
             )
-            output = ToolOutput.error(ROUTE_CHANGED_MESSAGE)
-            await self.calls.settle_awaiting(call, entry, output)
-            await self._emit_result(call, output.text, output.is_error)
+            await self.calls.settle_awaiting(call, entry, ToolOutput.error(ROUTE_CHANGED_MESSAGE))
             return
         if approved.always_allow_scope is not None:
             await self.uow.write(
@@ -516,21 +514,16 @@ class LeadExecution:
             round_tool_names=await self._round_tool_names(),
         )
 
-    async def _emit_answer(
-        self, start: TurnStart, assistant_message_id: int, target: ToolCall
-    ) -> None:
-        """目标调用已有的结果（决定脚本写下的拒绝、回答等；请求路径没有事件流的写入权）在事件流里发一次。"""
-        result = _result_of(start, assistant_message_id, target.id)
-        if result is not None:
-            await self._emit_result(target, result.content, result.is_error)
-
-    async def _emit_result(self, tool_call: ToolCall, output: str, is_error: bool) -> None:
-        await self.bus.emit(
-            StreamEvent.tool_result(
-                ORCHESTRATOR_ACTOR,
-                self.run.session_id,
-                _tool_info(self.configuration, tool_call, output, is_error),
-            )
+    async def _publish_answer(self, target: ToolCall) -> None:
+        """目标调用已有的结果（决定脚本写下的拒绝、回答等；请求路径没有事件流的写入权）在事件流里发一次：
+        结果行记下这次 tool_result 的 offset（落库水位，§13.2），续跑按水位折叠时不会丢掉它。"""
+        await self.calls.write_result(
+            self.fence(),
+            publish_decided_result,
+            self.run.session_id,
+            self.run.turn_id,
+            target.id,
+            self.configuration.policies.source_of(target.tool_name),
         )
 
     async def _resolve_first(self, message_id: int, first: ToolCall, done_ids: list[str]) -> None:
@@ -542,7 +535,7 @@ class LeadExecution:
         if resolution.kind == "abandon":
             await self._abandon(first)
         if resolution.output is not None:
-            await self._emit_result(first, resolution.output.text, resolution.output.is_error)
+            # 结果行与 tool_result 已随补结果的写提交并发出。
             done_ids.append(first.id)
         elif resolution.existing is not None:
             await self.executor.execute_one(
@@ -674,21 +667,6 @@ class LeadExecution:
         raise _Abandoned
 
 
-def _tool_info(
-    configuration: TurnConfiguration,
-    tool_call: ToolCall,
-    output: str,
-    is_error: bool,
-) -> ToolInfo:
-    return ToolInfo(
-        id=tool_call.id,
-        name=tool_call.tool_name,
-        output=output,
-        is_error=is_error,
-        source=configuration.policies.source_of(tool_call.tool_name),
-    )
-
-
 def _final_message_id(start: TurnStart) -> int | None:
     """本回合以不带工具调用的 assistant 消息结尾时返回它的 ID（finalizing 阶段的最终答复），否则 None。"""
     if not start.messages:
@@ -715,13 +693,6 @@ def _results_after(start: TurnStart, assistant_message_id: int) -> list[ToolResu
 def _answered_ids(start: TurnStart, assistant_message_id: int) -> set[str]:
     """这条 assistant 消息之后已经有结果行的调用。"""
     return {result.tool_call_id for result in _results_after(start, assistant_message_id)}
-
-
-def _result_of(start: TurnStart, assistant_message_id: int, tool_use_id: str) -> ToolResult | None:
-    for result in _results_after(start, assistant_message_id):
-        if result.tool_call_id == tool_use_id:
-            return result
-    return None
 
 
 async def apply_stop_hooks(

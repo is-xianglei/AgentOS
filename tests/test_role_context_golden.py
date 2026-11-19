@@ -19,6 +19,7 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 §18 第 9 步按同一条重新生成子代理情况：运行记录先排闸门再一次写建出、带根运行的围栏，指回父调用，结束一次写，
 不再有 db.commit；系统指令、消息与工具不变。
 §18 第 10 步只改驱动：运行时不再收数据库会话，构造时不再传会话替身；字面量逐字不变。
+落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
 """
 
 import hashlib
@@ -935,6 +936,12 @@ class _NullBus:
     """事件总线替身：事件形状由其他测试固化，这里只吞掉；没有事件流，落库水位为空。"""
 
     folded_offset = None
+
+    async def reserve(self) -> None:
+        return None
+
+    async def release(self, offset: Any) -> None:
+        return None
 
     async def emit(self, event: Any) -> None:
         return None

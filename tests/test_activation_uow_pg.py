@@ -492,7 +492,7 @@ def _lead_gateway(env: TeamPg, turn_id: uuid.UUID) -> ToolGateway:
         caller=ToolCaller.lead(turn_id),
         target=TurnResults(env.session_id, turn_id),
         fence=lambda: RunFence("turn", turn_id, LEAD_OWNER),
-        offset=lambda: None,
+        bus=NullStreamBus(),
         agent_id=None,
         policies=harness.tools,
     )

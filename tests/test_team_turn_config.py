@@ -198,7 +198,12 @@ async def _one_round(runtime: AgentRuntime) -> None:
         SimpleNamespace(id=1, system_prompt="会话指令"),
         SimpleNamespace(id=uuid4(), session_id=1, user_id=1, workspace_id=2),
         uow=loop_unit_of_work(),
-        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        bus=SimpleNamespace(
+            emit=AsyncMock(),
+            folded_offset=None,
+            reserve=AsyncMock(return_value=None),
+            release=AsyncMock(),
+        ),
         memory=SimpleNamespace(recall=AsyncMock(return_value=None)),
         stop_hooks=AsyncMock(return_value=None),
     )

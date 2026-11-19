@@ -4,6 +4,9 @@ RunCalls 既是工具网关的 CallBinding（每个落库动作一个带本运�
 事务型工具的意图、业务写入与结果一次写），也是执行体的结果收尾（没经网关的调用只写结果行）。
 差异只在构造参数：发起方（账本键）、结果行去处（lead 写会话消息、队友写成员历史、子代理不写）与围栏。
 结果写的围栏失败（执行期间失租）时效果已经发生：改为不带围栏、只按账本 CAS 记一笔迟到结果，再把失租交给调用方。
+有结果行的写先在本执行的事件出口为 tool_result 预留 offset：脚本把它记作结果行的落库水位并交回带这个 offset 的事件，
+网关提交后发出（调用方被取消也照样发出）；写库失败时释放预留。tool_result 因此只由结果行的写发出，执行者不再另发
+（没有结果行的子代理除外，§13.2）。
 """
 
 from collections.abc import Callable, Iterable
@@ -13,8 +16,9 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from core.errors import AgentException, LeaseLostError
+from core.event_bus import RunBus
 from harness.app.tool_set import ToolSet
-from harness.app.uow_port import RunFence, UnitOfWork
+from harness.app.uow_port import Outcome, RunFence, UnitOfWork
 from harness.domain.messages import ToolCall
 from harness.domain.tool import (
     Reconcilable,
@@ -52,7 +56,7 @@ class RunCalls:
 
     caller 是账本里的发起方（None 表示没有根运行，记录不带账本键，只在测试里出现）；target 是结果行去处，
     None 表示历史只在内存里；fence 给出本次写的围栏（lead 是本回合的检查点，队友是本激活的，子代理沿用根运行的，
-    §13.1）；offset 给出写入时事件流已折叠到的 offset（落库水位）。
+    §13.1）；bus 是本执行的事件出口，为结果行的 tool_result 预留 offset（落库水位）。
     """
 
     def __init__(
@@ -63,7 +67,7 @@ class RunCalls:
         caller: ToolCaller | None,
         target: ResultTarget | None,
         fence: Callable[[], RunFence],
-        offset: Callable[[], int | None],
+        bus: RunBus,
         agent_id: int | None,
         policies: ToolSet,
     ) -> None:
@@ -72,7 +76,7 @@ class RunCalls:
         self._caller = caller
         self._target = target
         self._fence = fence
-        self._offset = offset
+        self._bus = bus
         self._agent_id = agent_id
         self._policies = policies
         # 已在网关里写过结果行的调用，收尾时不再写第二遍。
@@ -128,8 +132,19 @@ class RunCalls:
         """本次写的围栏（本运行的检查点；子代理沿用根运行的）。"""
         return self._fence()
 
-    def offset(self) -> int | None:
-        return self._offset()
+    async def write_result[T](
+        self,
+        fence: RunFence | None,
+        script: Callable[..., Outcome[T]],
+        *args: Any,
+    ) -> T:
+        """写结果行的脚本：先为它的 tool_result 预留 offset，以关键字参数 offset 交给脚本（落库水位）；没有结果行
+        （子代理）不预留。网关提交后发出脚本交回的事件；写库失败时释放预留，已发出的释放是空操作。"""
+        offset = await self._bus.reserve() if self._target is not None else None
+        try:
+            return await self._uow.write(fence, script, *args, offset=offset)
+        finally:
+            await self._bus.release(offset)
 
     def mark_written(self, tool_use_id: str) -> None:
         self._written.add(tool_use_id)
@@ -150,12 +165,11 @@ class RunCalls:
             return
         if self._target is None:
             return
-        await self._uow.write(
+        await self.write_result(
             self._fence(),
             record_call_result,
             self.call_for(tool_call),
             ToolOutput(text=output, is_error=is_error),
-            self._offset(),
         )
 
     async def record_applied(
@@ -166,27 +180,26 @@ class RunCalls:
     ) -> None:
         """续跑时对账确认已生效的调用：按执行次数 CAS 收尾那条 running 记录并写结果行，不再执行。"""
         ticket = LedgerTicket(entry.record_id, entry.attempt)
-        await self._uow.write(
-            self._fence(), finish_call, self.call_for(tool_call), ticket, output, self._offset()
+        await self.write_result(
+            self._fence(), finish_call, self.call_for(tool_call), ticket, output
         )
 
     async def settle_awaiting(
         self, tool_call: ToolCall, entry: LedgerEntry, output: ToolOutput
     ) -> None:
         """已批准、还在等待中的调用不执行就收尾（审批期间作用域工具已变）：账本 CAS 与结果行一次写。"""
-        await self._uow.write(
+        await self.write_result(
             self._fence(),
             settle_awaiting_call,
             self.call_for(tool_call),
             entry.record_id,
             output,
-            self._offset(),
         )
 
     async def settle_recorded(self, tool_call: ToolCall, entry: LedgerEntry) -> ToolOutput:
         """账本里已有终态、历史里却没有结果行（迟到结果）：按记录补结果行，不再执行，返回补上的结果。"""
-        await self._uow.write(
-            self._fence(), settle_recorded_call, self.call_for(tool_call), entry, self._offset()
+        await self.write_result(
+            self._fence(), settle_recorded_call, self.call_for(tool_call), entry
         )
         return entry.to_output()
 
@@ -205,13 +218,8 @@ class _RunLedger:
         self._calls.mark_written(self._call.tool_call.id)
 
     async def reject(self, tool_name: str, input_args: dict[str, Any], message: str) -> None:
-        await self._uow.write(
-            self._calls.fence(),
-            reject_call,
-            self._call,
-            input_args,
-            message,
-            self._calls.offset(),
+        await self._calls.write_result(
+            self._calls.fence(), reject_call, self._call, input_args, message
         )
         self._written()
 
@@ -224,15 +232,8 @@ class _RunLedger:
     async def fail(self, ref: object, message: str) -> None:
         assert isinstance(ref, LedgerTicket)
         try:
-            await self._uow.write(
-                self._calls.fence(),
-                fail_call,
-                self._call,
-                self._input_args,
-                message,
-                self._calls.offset(),
-                ref,
-                None,
+            await self._calls.write_result(
+                self._calls.fence(), fail_call, self._call, self._input_args, message, ref, None
             )
         except LeaseLostError:
             await self._late(ref, ToolOutput.error(message))
@@ -242,8 +243,8 @@ class _RunLedger:
     async def finish(self, ref: object, output: ToolOutput) -> None:
         assert isinstance(ref, LedgerTicket)
         try:
-            await self._uow.write(
-                self._calls.fence(), finish_call, self._call, ref, output, self._calls.offset()
+            await self._calls.write_result(
+                self._calls.fence(), finish_call, self._call, ref, output
             )
         except LeaseLostError:
             await self._late(ref, output)
@@ -255,8 +256,8 @@ class _RunLedger:
         await self._uow.write(None, record_late_result, ticket, output)
 
     async def settle(self, tool_name: str, input_args: dict[str, Any], output: ToolOutput) -> None:
-        await self._uow.write(
-            self._calls.fence(), settle_call, self._call, input_args, output, self._calls.offset()
+        await self._calls.write_result(
+            self._calls.fence(), settle_call, self._call, input_args, output
         )
         self._written()
 
@@ -269,7 +270,7 @@ class _RunLedger:
         input_args: dict[str, Any],
     ) -> ToolOutput:
         try:
-            output = await self._uow.write(
+            output = await self._calls.write_result(
                 self._calls.fence(),
                 apply_call,
                 self._call,
@@ -278,19 +279,17 @@ class _RunLedger:
                 tool,
                 args,
                 ctx,
-                self._calls.offset(),
             )
         except LeaseLostError:
             raise
         except Exception as exc:
             # 业务写入已随它的工作单元回滚：另记一笔失败的调用与错误结果，再把异常交给调用方。
-            await self._uow.write(
+            await self._calls.write_result(
                 self._calls.fence(),
                 fail_call,
                 self._call,
                 input_args,
                 str(exc),
-                self._calls.offset(),
                 None,
                 self._existing,
             )

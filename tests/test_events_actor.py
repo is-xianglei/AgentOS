@@ -160,6 +160,12 @@ class _RecordingBus:
     # 没有事件流，落库水位为空。
     folded_offset = None
 
+    async def reserve(self) -> None:
+        return None
+
+    async def release(self, offset: Any) -> None:
+        return None
+
     def __init__(self) -> None:
         self.events: list[StreamEvent] = []
 

@@ -4,6 +4,8 @@ lead、子代理、队友共用：意图（running，带账本键）→ 事务�
 事务型工具的意图、业务写入、账本终态与结果行同一次提交，有结果即已生效。结果行写进哪张消息表由
 ResultTarget 决定（lead 写 session_messages，队友写 team_member_messages，子代理的历史只在内存里、不写），
 差异只在这里。账本写一律带键：新调用撞键即不执行，已有记录按状态与执行次数 CAS。
+结果行与它的 tool_result 事件由同一个脚本给出：offset 是调用方为这个事件预留的 offset，记作结果行的落库水位，
+事件带着它随提交发出，水位因此覆盖这条结果（§13.2）；没有结果行（子代理）就没有事件，由执行者自己发出。
 """
 
 from dataclasses import dataclass
@@ -13,6 +15,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from core.events import ORCHESTRATOR_ACTOR, Actor, BusEvent, StreamEvent, ToolInfo
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput, TransactionalTool
@@ -23,18 +26,23 @@ from tools.service import LedgerCall, LedgerEntry, LedgerTicket, ToolService
 
 @dataclass(frozen=True)
 class TurnResults:
-    """lead 的结果行写进本回合的会话消息。"""
+    """lead 的结果行写进本回合的会话消息，tool_result 以主循环的身份发出。"""
 
     session_id: int
     turn_id: UUID
 
+    @property
+    def actor(self) -> Actor:
+        return ORCHESTRATOR_ACTOR
+
 
 @dataclass(frozen=True)
 class MemberResults:
-    """队友的结果行写进成员历史（记本次激活）。"""
+    """队友的结果行写进成员历史（记本次激活），tool_result 以这个队友的身份发出。"""
 
     member_id: int
     activation_id: UUID
+    actor: Actor
 
 
 type ResultTarget = TurnResults | MemberResults
@@ -61,19 +69,43 @@ class RunCall:
         ).to_content()
 
 
-def _append_result(db: Session, call: RunCall, output: ToolOutput, offset: int | None) -> None:
+def result_events(call: RunCall, output: ToolOutput, offset: int | None) -> tuple[BusEvent, ...]:
+    """结果行的 tool_result 事件，带为它预留的 offset；没有结果行（子代理）时没有事件。"""
     target = call.target
     if target is None:
-        return
+        return ()
+    event = StreamEvent.tool_result(
+        target.actor,
+        call.ledger.session_id,
+        ToolInfo(
+            id=call.tool_call.id,
+            name=call.tool_call.tool_name,
+            output=output.text,
+            is_error=output.is_error,
+            source=call.ledger.source,
+        ),
+    )
+    event.sequence = offset
+    return (event,)
+
+
+def _append_result(
+    db: Session, call: RunCall, output: ToolOutput, offset: int | None
+) -> tuple[BusEvent, ...]:
+    """写结果行，交回它的 tool_result 事件：offset 是为这个事件预留的 offset，同时记作结果行的落库水位。"""
+    target = call.target
+    if target is None:
+        return ()
     content = call.result_content(output)
     if isinstance(target, TurnResults):
         SessionService(db).add_message(
             target.session_id, "tool", content, turn_id=target.turn_id, stream_offset=offset
         )
-        return
-    TeamService(db).append_history(
-        target.member_id, target.activation_id, (("tool", content),), stream_offset=offset
-    )
+    else:
+        TeamService(db).append_history(
+            target.member_id, target.activation_id, (("tool", content),), stream_offset=offset
+        )
+    return result_events(call, output, offset)
 
 
 # ---------- 读脚本 ----------
@@ -99,8 +131,7 @@ def record_call_result(
     offset: int | None,
 ) -> Outcome[None]:
     """没有经工具网关的调用（被审核拒绝、预算耗尽、路由已变、交互的合成结果）：只写结果行。"""
-    _append_result(db, call, output, offset)
-    return Outcome(None)
+    return Outcome(None, events=_append_result(db, call, output, offset))
 
 
 def reject_call(
@@ -112,8 +143,7 @@ def reject_call(
 ) -> Outcome[None]:
     """能力拒绝或 PreToolUse 拦截：一条失败的记录，拦截理由作为结果行（回给模型的是 ok 文本）。"""
     ToolService(db).record_rejected(call.ledger, input_args, message)
-    _append_result(db, call, ToolOutput.ok(message), offset)
-    return Outcome(None)
+    return Outcome(None, events=_append_result(db, call, ToolOutput.ok(message), offset))
 
 
 def start_call(
@@ -138,8 +168,7 @@ def finish_call(
 ) -> Outcome[None]:
     """I/O 型工具执行完毕：账本终态与结果行同一次提交。"""
     ToolService(db).finish_intent(ticket, output)
-    _append_result(db, call, output, offset)
-    return Outcome(None)
+    return Outcome(None, events=_append_result(db, call, output, offset))
 
 
 def fail_call(
@@ -147,9 +176,9 @@ def fail_call(
     call: RunCall,
     input_args: dict[str, Any],
     message: str,
-    offset: int | None,
     ticket: LedgerTicket | None,
     existing: LedgerEntry | None,
+    offset: int | None,
 ) -> Outcome[None]:
     """执行抛错：账本记失败，错误作为结果行。
 
@@ -162,8 +191,7 @@ def fail_call(
         service.record_rejected(call.ledger, input_args, message)
     else:
         service.fail_intent(ticket, message)
-    _append_result(db, call, ToolOutput.error(message), offset)
-    return Outcome(None)
+    return Outcome(None, events=_append_result(db, call, ToolOutput.error(message), offset))
 
 
 def settle_call(
@@ -175,8 +203,7 @@ def settle_call(
 ) -> Outcome[None]:
     """不执行就有结果的调用（事务型工具入参不合法、续跑时对账确认已生效）：已完成的记录与结果行。"""
     ToolService(db).record_settled(call.ledger, input_args, output)
-    _append_result(db, call, output, offset)
-    return Outcome(None)
+    return Outcome(None, events=_append_result(db, call, output, offset))
 
 
 def settle_awaiting_call(
@@ -188,8 +215,7 @@ def settle_awaiting_call(
 ) -> Outcome[None]:
     """已批准、还在等待中的调用不执行就收尾（审批期间作用域工具已变）：账本按 CAS 记 rejected，结果行写进历史。"""
     ToolService(db).settle_awaiting(record_id, output)
-    _append_result(db, call, output, offset)
-    return Outcome(None)
+    return Outcome(None, events=_append_result(db, call, output, offset))
 
 
 def settle_recorded_call(
@@ -199,8 +225,7 @@ def settle_recorded_call(
     offset: int | None,
 ) -> Outcome[None]:
     """账本里已有终态、历史里却没有结果行（执行期间失租留下的迟到结果）：按记录补结果行，不再执行。"""
-    _append_result(db, call, entry.to_output(), offset)
-    return Outcome(None)
+    return Outcome(None, events=_append_result(db, call, entry.to_output(), offset))
 
 
 def apply_call(
@@ -213,7 +238,10 @@ def apply_call(
     ctx: ToolContext,
     offset: int | None,
 ) -> Outcome[ToolOutput]:
-    """事务型工具：意图、业务写入、账本终态与结果行同一次提交；工具交回的事件与唤醒提示一并交回。"""
+    """事务型工具：意图、业务写入、账本终态与结果行同一次提交；工具交回的事件与唤醒提示一并交回。
+
+    tool_result 排在工具交回的事件之前：它的 offset 在提交之前预留，工具的事件提交后才分配。
+    """
     service = ToolService(db)
     if existing is None:
         ticket = service.record_intent(call.ledger, input_args)
@@ -221,8 +249,8 @@ def apply_call(
         ticket = service.resume_intent(existing, input_args)
     applied = tool.apply(db, args, ctx)
     service.finish_intent(ticket, applied.value)
-    _append_result(db, call, applied.value, offset)
-    return Outcome(applied.value, events=applied.events, wake=applied.wake)
+    result = _append_result(db, call, applied.value, offset)
+    return Outcome(applied.value, events=(*result, *applied.events), wake=applied.wake)
 
 
 def record_late_result(db: Session, ticket: LedgerTicket, output: ToolOutput) -> Outcome[bool]:

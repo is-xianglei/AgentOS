@@ -15,7 +15,7 @@ from uuid import UUID
 
 from core.config import settings
 from core.event_bus import RunBus
-from core.events import Actor, StreamEvent, ToolInfo
+from core.events import Actor
 from harness.app.ports import ToolCallReviewer
 from harness.app.uow_port import UnitOfWork
 from harness.domain.budget import ToolCallBudget
@@ -125,7 +125,7 @@ class LeadToolExecutor:
                         "tool_name": tool_call.tool_name,
                     },
                 )
-                await self.record_response(actor, tool_call, ROUTE_CHANGED_MESSAGE, is_error=True)
+                await self.record_response(tool_call, ROUTE_CHANGED_MESSAGE, is_error=True)
                 done_ids.append(tool_call.id)
                 continue
 
@@ -162,7 +162,7 @@ class LeadToolExecutor:
                             "decision": "deny",
                         },
                     )
-                await self.record_response(actor, tool_call, decision.message, is_error=True)
+                await self.record_response(tool_call, decision.message, is_error=True)
                 done_ids.append(tool_call.id)
                 continue
 
@@ -202,7 +202,7 @@ class LeadToolExecutor:
         existing: LedgerEntry | None = None,
         round_tool_names: frozenset[str] | None = None,
     ) -> str:
-        """执行单个工具：经网关执行（账本与结果行随记录落库），提交之后 emit tool_result。
+        """执行单个工具：经网关执行，账本、结果行与 tool_result 随结果的写提交并发出。
 
         existing 非空时沿用账本里那条记录再执行一次（审批通过后的 awaiting 记录、续跑时 safe 重放的
         running 记录），不新记意图。round_tool_names 是本轮实际生效的工具名单，透传给工具上下文，
@@ -225,41 +225,16 @@ class LeadToolExecutor:
             allowed_skill_names=configuration.allowed_skill_names,
             round_tool_names=round_tool_names,
         )
-        # 结果行已随调用记录落库：这里只清掉「已写过」的标记，不再写第二遍。
+        # 结果行已随调用记录落库、tool_result 已随提交发出：这里只清掉「已写过」的标记，不再写第二遍。
         await self._calls.settle(tool_call, result.text, result.is_error)
-        await self._emit_result(actor, tool_call, result.text, is_error=result.is_error)
         return result.text
 
     async def record_response(
         self,
-        actor: Actor,
         tool_call: ToolCall,
         output: str,
         *,
         is_error: bool,
     ) -> None:
-        """不经真实执行的合成结果（审核拒绝、路由已变）：写结果行，提交之后 emit tool_result。"""
+        """不经真实执行的合成结果（审核拒绝、路由已变）：写结果行，tool_result 随提交发出。"""
         await self._calls.settle(tool_call, output, is_error)
-        await self._emit_result(actor, tool_call, output, is_error=is_error)
-
-    async def _emit_result(
-        self,
-        actor: Actor,
-        tool_call: ToolCall,
-        output: str,
-        *,
-        is_error: bool,
-    ) -> None:
-        await self._bus.emit(
-            StreamEvent.tool_result(
-                actor,
-                self._session_id,
-                ToolInfo(
-                    id=tool_call.id,
-                    name=tool_call.tool_name,
-                    output=output,
-                    is_error=is_error,
-                    source=self._configuration.policies.source_of(tool_call.tool_name),
-                ),
-            )
-        )

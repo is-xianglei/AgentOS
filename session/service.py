@@ -1725,6 +1725,23 @@ class SessionService:
     def set_turn_phase(self, turn_id: UUID, phase: str) -> None:
         self.repo.set_turn_phase(turn_id, phase)
 
+    def stamp_turn_result(self, turn_id: UUID, tool_use_id: str, offset: int | None) -> ToolResult:
+        """执行体在事件流里补发本回合已有的结果行（人工交互的决定写下的）：结果行记下补发事件的 offset 作为
+        落库水位（§13.2），返回这条结果；没有事件流时 offset 为空，不改。"""
+        for message in reversed(self.repo.list_turn_messages(turn_id)):
+            if message.role != "tool":
+                continue
+            result = ToolResult.from_content(message.content)
+            if result.tool_call_id != tool_use_id:
+                continue
+            if offset is not None:
+                message.stream_offset = offset
+                self.db.flush()
+            return result
+        raise AgentException.message(
+            "本回合缺少该工具调用的结果", {"turn_id": str(turn_id), "tool_use_id": tool_use_id}
+        )
+
     def turn_context(self, turn_id: UUID, rendered_memories: str | None) -> TurnContext:
         """一轮的上下文与读到的最新快照：压缩在事务外调模型，写回以这份快照为基线（§12）。"""
         turn = self.get_turn_required(turn_id)

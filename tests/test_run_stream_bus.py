@@ -7,7 +7,14 @@ import pytest
 
 from core.errors import LeaseLostError
 from core.event_bus import RunStreamBus
-from core.events import ORCHESTRATOR_ACTOR, BlockType, RunEvent, StreamEvent, subagent_actor
+from core.events import (
+    ORCHESTRATOR_ACTOR,
+    BlockType,
+    RunEvent,
+    StreamEvent,
+    ToolInfo,
+    subagent_actor,
+)
 from core.run_state import TurnState, fold_all, restore
 from session.service import TurnExecutionState
 from runtime import turn_follow
@@ -129,6 +136,87 @@ async def test_lease_lost_stops_writes_and_notifies(run_store_factory) -> None:
 
     assert [event["sequence"] for event in await _events(store)] == [1, 2, 3]
     assert lost == [True] and bus.lease_lost is True
+
+
+def _result(tool_id: str) -> StreamEvent:
+    return StreamEvent.tool_result(
+        _LEAD, _SID, ToolInfo(id=tool_id, name="echo", output="ok", is_error=False)
+    )
+
+
+async def test_reserved_offset_holds_later_events_until_filled(run_store_factory) -> None:
+    """预留的 offset 写出之前，之后分配的事件排队等它：事件流按 offset 有序，reducer 不会把预留的当迟到丢掉。"""
+    store = run_store_factory()
+    bus = RunStreamBus(store, _TURN, _Offsets(_Counter()), TurnState())
+    await bus.emit(StreamEvent.text_delta(_LEAD, _SID, 0, "先说"))
+    await bus.emit(StreamEvent.text_delta(_LEAD, _SID, 0, "一句"))
+    offset = await bus.reserve()
+    await bus.emit(StreamEvent.block_stop(_LEAD, _SID, 1))
+    held = await _events(store)
+    event = _result("e1")
+    event.sequence = offset
+    await bus.emit(event)
+    await bus.close()
+    events = await _events(store)
+
+    # 缓冲里的增量在预留之前刷出，拿到更小的 offset。
+    assert [e["type"] for e in held] == ["text_delta"] * len(held) and offset == held[-1]["sequence"] + 1
+    assert [e["sequence"] for e in events] == sorted(e["sequence"] for e in events)
+    assert [e["type"] for e in events][-2:] == ["tool_result", "block_stop"]
+    assert events[-2]["sequence"] == offset and bus.folded_offset == events[-1]["sequence"]
+
+
+async def test_released_reservation_lets_held_events_through(run_store_factory) -> None:
+    """写库回滚、预留的事件不会发出：释放后排队的事件立即写出，预留的 offset 成为跳号；重复释放是空操作。"""
+    store = run_store_factory()
+    bus = RunStreamBus(store, _TURN, _Offsets(_Counter()), TurnState())
+    offset = await bus.reserve()
+    await bus.emit(StreamEvent.block_stop(_LEAD, _SID, 0))
+    assert await _events(store) == []
+    await bus.release(offset)
+    await bus.release(offset)
+    await bus.close()
+
+    assert [e["sequence"] for e in await _events(store)] == [offset + 1]
+
+
+async def test_close_writes_events_held_behind_an_unreleased_reservation(run_store_factory) -> None:
+    store = run_store_factory()
+    bus = RunStreamBus(store, _TURN, _Offsets(_Counter()), TurnState())
+    first = await bus.reserve()
+    second = await bus.reserve()
+    late = _result("e2")
+    late.sequence = second
+    await bus.emit(late)
+    await bus.emit(StreamEvent.block_stop(_LEAD, _SID, 0))
+    assert await _events(store) == []
+    await bus.close()
+
+    assert [(e["type"], e["sequence"]) for e in await _events(store)] == [
+        ("tool_result", second),
+        ("block_stop", second + 1),
+    ]
+    assert first == second - 1
+
+
+async def test_event_with_unreserved_sequence_is_dropped(run_store_factory, caplog) -> None:
+    store = run_store_factory()
+    bus = RunStreamBus(store, _TURN, _Offsets(_Counter()), TurnState())
+    stray = _result("e1")
+    stray.sequence = 7
+    await bus.emit(stray)
+    await bus.emit(StreamEvent.block_stop(_LEAD, _SID, 0))
+    await bus.close()
+
+    assert [e["type"] for e in await _events(store)] == ["block_stop"]
+    assert "不是本次执行预留的" in caplog.text
+
+
+async def test_reserve_after_lease_lost_returns_none(run_store_factory) -> None:
+    store = run_store_factory()
+    bus = RunStreamBus(store, _TURN, _Offsets(_Counter(), lose_after=0), TurnState())
+
+    assert await bus.reserve() is None and bus.lease_lost is True
 
 
 async def test_projection_checkpoint_on_key_events(run_store_factory) -> None:

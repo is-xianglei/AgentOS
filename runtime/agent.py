@@ -452,7 +452,7 @@ class AgentRuntime:
             caller=ToolCaller.lead(run.turn_id),
             target=TurnResults(run.session_id, run.turn_id),
             fence=fences.checkpoint,
-            offset=lambda: self.bus.folded_offset,
+            bus=self.bus,
             agent_id=agent_id,
             policies=policies,
         )

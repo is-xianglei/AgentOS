@@ -368,7 +368,12 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> 
     execution = make_lead_execution(
         runtime,
         uow=StubUnitOfWork(),
-        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        bus=SimpleNamespace(
+            emit=AsyncMock(),
+            folded_offset=None,
+            reserve=AsyncMock(return_value=None),
+            release=AsyncMock(),
+        ),
         session_id=1,
         turn_id=uuid4(),
     )
@@ -390,13 +395,11 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_agent_runtime() -> 
     assert reviewer.calls[0][1].profile == "lead"
     assert done_ids == ["t1", "t2"]
     assert executed == [{"tool_name": "Read", "input_args": {"file_path": "b", "reviewed": True}}]
-    denied_event = runtime.bus.emit.await_args_list[0].args[0].to_dict()
-    assert denied_event["tool"] == {
-        "id": "t1",
-        "name": "Write",
-        "output": "替身拒绝",
-        "is_error": True,
-    }
+    # 拒绝的结果经结果写落库，tool_result 随它的提交发出（替身网关不执行脚本，看交给它的结果）。
+    written = [args for _, name, args in execution.uow.calls if name == "record_call_result"]
+    call, output = written[0]
+    assert (call.tool_call.id, call.tool_call.tool_name) == ("t1", "Write")
+    assert (output.text, output.is_error) == ("替身拒绝", True)
 
 
 def test_runtimes_default_to_policy_reviewer() -> None:

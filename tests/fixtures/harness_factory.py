@@ -236,6 +236,12 @@ class RequestPathBus:
     def folded_offset(self) -> int | None:
         return None
 
+    async def reserve(self) -> int | None:
+        raise AssertionError("请求路径的写不预留事件 offset")
+
+    async def release(self, offset: int | None) -> None:
+        raise AssertionError("请求路径的写不预留事件 offset")
+
 
 def install_unit_of_work(monkeypatch: Any, factory: Any) -> None:
     """让组装根构造的工作单元网关换成 factory(bus) 给出的替身：按执行构造的（子代理运行器、lead 运行时）

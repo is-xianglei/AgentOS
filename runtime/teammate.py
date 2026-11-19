@@ -56,7 +56,6 @@ from runtime.subagent import (
     ReviewedCalls,
     SubAgentLoopRun,
     TeammatePlan,
-    emit_tool_result,
     execute_reviewed_tool_calls,
 )
 from team.service import CycleOutcome, MemberView
@@ -157,7 +156,7 @@ class TeammateLoopPolicy(LoopPolicy[str]):
             work.ref.member_id,
             work.ref.activation_id,
             work.teammate.identity_block(),
-            work.calls.offset(),
+            self._runner.offset(),
         )
         work.messages.extend({"role": role, "content": content} for role, content in start.rows)
 
@@ -187,7 +186,7 @@ class TeammateLoopPolicy(LoopPolicy[str]):
             phase,
             getattr(work.plan.llm, "provider", None),
             work.run.model_settings.model_id or None,
-            work.calls.offset(),
+            self._runner.offset(),
         )
         work.messages.append({"role": "assistant", "content": content})
 
@@ -231,6 +230,10 @@ class TeammateRunner:
         self.uow = uow
         self._bus = bus
         self._reviewer = reviewer
+
+    def offset(self) -> int | None:
+        """写历史时记下的落库水位：事件流已折叠到的 offset（工具结果行另由 RunCalls 预留，§13.2）。"""
+        return self._bus.folded_offset
 
     async def run(self, ref: ActivationRef, plan: TeammatePlan) -> ActivationEnd:
         """连续若干个工作周期，直到转空闲、关停或交给后继激活。
@@ -323,14 +326,20 @@ class TeammateRunner:
             role=member.role,
             memory_prefix=plan.memory_prefix,
         )
-        bus = self._bus
+        team_ref: TeamRef | None = None
+        if member.team_id is not None:
+            team_ref = TeamRef(id=member.team_id)
+        # 队友的 actor:role=teammate,唯一键 name,run_id 为激活 ID。
+        actor = teammate_actor(
+            member.name, run_id=str(ref.activation_id), task=member.prompt, team=team_ref
+        )
         calls = RunCalls(
             self.uow,
             session_id=ref.session_id,
             caller=ref.caller(member.name),
-            target=MemberResults(ref.member_id, ref.activation_id),
+            target=MemberResults(ref.member_id, ref.activation_id, actor),
             fence=lambda: ref.fence,
-            offset=lambda: bus.folded_offset,
+            bus=self._bus,
             agent_id=spec.agent_id,
             policies=plan.policies,
         )
@@ -345,13 +354,6 @@ class TeammateRunner:
             shell_access=spec.shell_access,
             shell_tmp_root=spec.shell_tmp_root(Path(tempfile.gettempdir())),
             scoped=launch.scoped,
-        )
-        team_ref: TeamRef | None = None
-        if member.team_id is not None:
-            team_ref = TeamRef(id=member.team_id)
-        # 队友的 actor:role=teammate,唯一键 name,run_id 为激活 ID。
-        actor = teammate_actor(
-            member.name, run_id=str(ref.activation_id), task=member.prompt, team=team_ref
         )
         assembler = TurnEventAssembler(
             actor, ref.session_id, turn_id=ref.activation_id, source_of=plan.policies.source_of
@@ -472,7 +474,7 @@ class TeammateRunner:
             await self._abandon(work, first)
         existing: dict[str, LedgerEntry] = {}
         if resolution.output is not None:
-            await self._settled(work, first, resolution.output)
+            self._settled(work, first, resolution.output)
             dangling = dangling[1:]
         elif resolution.existing is not None:
             existing[first.id] = resolution.existing
@@ -486,17 +488,8 @@ class TeammateRunner:
         )
         await self.execute(work, dangling, existing)
 
-    async def _settled(self, work: _Activation, tool_call: ToolCall, output: ToolOutput) -> None:
-        """续跑时按账本补上了结果行的调用：发 tool_result、追加到内存历史，与落库的一致。"""
-        await emit_tool_result(
-            self._bus.emit,
-            work.run.actor,
-            work.ref.session_id,
-            tool_call,
-            output.text,
-            is_error=output.is_error,
-            source=work.plan.policies.source_of(tool_call.tool_name),
-        )
+    def _settled(self, work: _Activation, tool_call: ToolCall, output: ToolOutput) -> None:
+        """续跑时按账本补上了结果行的调用（tool_result 已随补结果的写发出）：追加到内存历史，与落库的一致。"""
         work.messages.append(
             {
                 "role": "tool",

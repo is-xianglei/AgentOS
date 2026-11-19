@@ -10,6 +10,7 @@
 替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（数据层改同步后换成同步替身，记账口径不变）。
 §18 第 8 步前置提交按 CLAUDE.md 第 12 条重新生成：UserPromptSubmit 的附加上下文改为随输入落库，挂起冻结的续跑状态
 不再带 additional_context，执行体发起一批调用也不再传它；审核结论与其余观测不变。
+落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
 """
 
 import hashlib
@@ -465,6 +466,12 @@ class _Recorder:
 class _FakeBus:
     # 没有事件流，落库水位为空。
     folded_offset = None
+
+    async def reserve(self) -> None:
+        return None
+
+    async def release(self, offset: Any) -> None:
+        return None
 
     def __init__(self, recorder: _Recorder) -> None:
         self._recorder = recorder

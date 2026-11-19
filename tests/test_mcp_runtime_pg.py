@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.errors import AgentException
+from core.event_bus import NullStreamBus
 from harness.app.tool_set import ToolSet
 from harness.bootstrap import default_harness
 from harness.domain.tool import ToolCaller, ToolOutput
@@ -122,7 +123,7 @@ async def test_tool_calls_source_and_error_persist(pg, monkeypatch: pytest.Monke
         caller=ToolCaller.lead(uuid4()),
         target=None,
         fence=lambda: None,
-        offset=lambda: None,
+        bus=NullStreamBus(),
         agent_id=None,
         policies=policies,
     )

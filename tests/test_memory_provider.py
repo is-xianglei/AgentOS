@@ -184,7 +184,12 @@ async def _run_turn(
     execution = make_lead_execution(
         runtime,
         uow=uow,
-        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        bus=SimpleNamespace(
+            emit=AsyncMock(),
+            folded_offset=None,
+            reserve=AsyncMock(return_value=None),
+            release=AsyncMock(),
+        ),
         session_id=1,
         turn_id=_TURN_ID,
     )

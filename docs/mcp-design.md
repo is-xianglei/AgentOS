@@ -1725,6 +1725,9 @@ M1c 落地（迁移 `alembic/versions/0032_tool_calls_source.py`，revision `003
   **M2 已补**：子代理与队友的 `TurnEventAssembler` 传 `source_of=policies.source_of`（本次执行的策略全集），
   `_emit_tool_result` 新增关键字参数 `source`，`_execute_tool_calls` 按 `policies.source_of(name)` 填，被拒、预算耗尽的结果同样带。
   `tool_calls.source` 不用改：子代理网关的 `ToolService` 本来就用策略全集 `policies` 作 `policy_source`，`start_call` 照常写入。
+  **落库水位修正后**：lead 与队友的 tool_result 改由结果行的写脚本给出（`runtime/scripts/calls.py` 的 `result_events`），来源取
+  记录里的 `LedgerCall.source`（同样按策略全集查），执行者不再另发；子代理没有结果行，照旧由 `emit_tool_result` 发出
+  （docs/short-transaction-design.md §13.2）。
 
 ## 11. 配置项
 

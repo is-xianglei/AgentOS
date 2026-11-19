@@ -3,6 +3,10 @@
 StreamBus 是 emit 协议,主代理、子代理、队友与 Workflow 成员共用;数据层不持有总线,事件值交回调用方发出;
 RunStreamBus 是一次执行的写入实现;NullStreamBus 是运行时绑定执行之前的占位与测试替身。
 请求路径(建会话、人工交互的决定与取消)没有事件流的写入权,它的写经请求网关(RequestUnitOfWork),交回事件即报错。
+
+落库内容与事件对应同一件事时(工具结果行与 tool_result),先 reserve 一个 offset,
+写脚本把它记作这条内容的落库水位(stream_offset)并给事件带上,提交后网关照常 emit,总线按预留的 offset 写出;
+水位因此覆盖它对应的事件,续跑按水位丢弃时不会丢掉已落库的内容(docs/short-transaction-design.md §13.2)。
 """
 
 from __future__ import annotations
@@ -33,7 +37,10 @@ _FAILURE_LOG_EVERY = 100
 
 
 class StreamBus(Protocol):
-    """事件总线的 emit 协议:调用方只管 emit,offset、合并与持久化由实现负责。"""
+    """事件总线的 emit 协议:调用方只管 emit,offset、合并与持久化由实现负责。
+
+    事件已带 sequence 表示它的 offset 是 RunBus.reserve 预留的,按这个 offset 写出。
+    """
 
     async def emit(self, event: BusEvent) -> None: ...
 
@@ -43,12 +50,19 @@ class RunBus(StreamBus, Protocol):
 
     folded_offset 是事件流已折叠到的 offset，执行体写消息时记作落库水位（stream_offset）；
     没有事件流时为 None（docs/short-transaction-design.md §13.2）。
+    reserve 为提交后才发出的事件预留下一个 offset（写脚本把它记作对应内容的落库水位）：预留写出之前，之后分配的
+    事件按 offset 排在它后面等待，事件流始终按 offset 有序；写库失败时调用方 release 释放（已写出的预留释放是空操作）。
+    没有事件流或已失租时 reserve 返回 None。
     """
 
     def mark_lease_lost(self) -> None: ...
 
     @property
     def folded_offset(self) -> int | None: ...
+
+    async def reserve(self) -> int | None: ...
+
+    async def release(self, offset: int | None) -> None: ...
 
 
 class OffsetSource(Protocol):
@@ -70,12 +84,20 @@ class NullStreamBus:
     def folded_offset(self) -> int | None:
         return None
 
+    async def reserve(self) -> int | None:
+        return None
+
+    async def release(self, offset: int | None) -> None:
+        return None
+
 
 class RunStreamBus:
     """一次执行的写入端:合并增量 → 分配 offset → 折叠 projection → XADD(+HSET)。
 
     asyncio.Lock 保证「分配 offset 加写入」原子且顺序一致(并行 Workflow 成员会并发 emit);
     事件的 sequence 就是 session_turns.last_event_offset 分配的全局 offset。
+    reserve 预留的 offset 在对应事件写出(或 release)之前,之后分配到的事件在内存里排队等待,写出顺序始终等于
+    offset 顺序:订阅方与 reducer 都丢弃 sequence 不大于已见最大值的事件,乱序写出会让先预留的事件被当成迟到丢掉。
     租约丢失后不再写入任何事件,并回调 on_lease_lost 让执行方取消执行。
     """
 
@@ -102,6 +124,9 @@ class RunStreamBus:
         # 快照间隔不超过 Stream 裁剪上限的一半,保证被裁掉的事件已折叠进某次 projection。
         self._interval = max(1, min(PROJECTION_INTERVAL, store.maxlen // 2))
         self._failures = 0
+        # 已预留、对应事件还没写出的 offset;以及排在其中最小者之后、等它写出或释放的事件。
+        self._slots: set[int] = set()
+        self._held: list[tuple[int, BusEvent]] = []
 
     @property
     def lease_lost(self) -> bool:
@@ -120,10 +145,45 @@ class RunStreamBus:
         if self._closed or self._lease_lost:
             return
         async with self._lock:
+            if event.sequence is not None:
+                await self._fill(event, event.sequence)
+                return
             for ready in self._coalescer.feed(event):
                 if not await self._write_live(ready):
                     break
         self._arm_timer()
+
+    async def reserve(self) -> int | None:
+        """为提交后才发出的事件预留下一个 offset;缓冲里的增量先刷出,它们排在预留之前。
+
+        已关闭、已失租时返回 None;分配失败只记日志并返回 None,对应内容不带落库水位(事件流本已降级)。
+        """
+        if self._closed or self._lease_lost:
+            return None
+        async with self._lock:
+            for ready in self._coalescer.drain():
+                if not await self._write_live(ready):
+                    return None
+            try:
+                offset = await self._offsets.take()
+            except LeaseLostError:
+                self.mark_lease_lost()
+                return None
+            except Exception:  # noqa: BLE001
+                self._log_failure("预留事件offset失败，对应内容不带落库水位")
+                return None
+            self._slots.add(offset)
+            return offset
+
+    async def release(self, offset: int | None) -> None:
+        """写库失败、预留的事件不会发出:释放它,排在后面的事件随即写出;已写出的预留释放是空操作。"""
+        if offset is None:
+            return
+        async with self._lock:
+            if offset not in self._slots:
+                return
+            self._slots.discard(offset)
+            await self._release_held()
 
     async def write_terminal(self, event: RunEvent, offset: int) -> None:
         """写入已由持有者在租约内分配好 offset 的 run_end。"""
@@ -140,6 +200,9 @@ class RunStreamBus:
                 for ready in self._coalescer.drain():
                     if not await self._write_live(ready):
                         break
+                # 执行已结束:没写出的预留不会再写出(调用方漏了释放),放行排在它后面的事件。
+                self._slots.clear()
+                await self._release_held()
             self._closed = True
         if self._timer is not None:
             self._timer.cancel()
@@ -180,8 +243,43 @@ class RunStreamBus:
             # 偶发分配失败只丢这一条事件,返回 True 让调用方继续写后续事件。
             self._log_failure("分配事件offset失败，本条事件已丢弃")
             return True
-        await self._append(event, offset)
+        await self._place(event, offset)
         return True
+
+    async def _fill(self, event: BusEvent, offset: int) -> None:
+        """写出预留过 offset 的事件。只认本总线预留、还没写出的 offset:别处带来的 sequence 写出会让事件流乱序。"""
+        if offset not in self._slots:
+            logger.error(
+                "事件带的offset不是本次执行预留的，本条事件已丢弃",
+                extra={"turn_id": self._turn_id, "offset": offset, "type": event.to_dict()["type"]},
+            )
+            return
+        self._slots.discard(offset)
+        await self._place(event, offset)
+        await self._release_held()
+
+    async def _place(self, event: BusEvent, offset: int) -> None:
+        """offset 在某个未写出的预留之后就排队,否则立即写出。调用方须持有锁。"""
+        if self._slots and offset > min(self._slots):
+            self._held.append((offset, event))
+            return
+        await self._append(event, offset)
+
+    async def _release_held(self) -> None:
+        """按 offset 顺序写出不再被预留挡住的排队事件；已失租时丢弃（不再写入任何事件）。调用方须持有锁。"""
+        if self._lease_lost:
+            self._held.clear()
+            return
+        floor = min(self._slots) if self._slots else None
+        ready = sorted(
+            (item for item in self._held if floor is None or item[0] < floor),
+            key=lambda item: item[0],
+        )
+        if not ready:
+            return
+        self._held = [item for item in self._held if floor is not None and item[0] > floor]
+        for offset, event in ready:
+            await self._append(event, offset)
 
     async def _append(self, event: BusEvent, offset: int) -> None:
         event.sequence = offset

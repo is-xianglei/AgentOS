@@ -371,7 +371,12 @@ async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypat
         session,
         SimpleNamespace(id=uuid4(), session_id=1, user_id=3, workspace_id=2),
         uow=uow,
-        bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+        bus=SimpleNamespace(
+            emit=AsyncMock(),
+            folded_offset=None,
+            reserve=AsyncMock(return_value=None),
+            release=AsyncMock(),
+        ),
         memory=memory,
         stop_hooks=stop_hooks,
     )

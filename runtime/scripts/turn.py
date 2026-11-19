@@ -14,7 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from core.events import ORCHESTRATOR_ACTOR, InteractionInfo, RuntimeEvent, StreamEvent
+from core.events import ORCHESTRATOR_ACTOR, InteractionInfo, RuntimeEvent, StreamEvent, ToolInfo
 from harness.app.memory_port import MemoryProvider
 from harness.app.uow_port import Outcome
 from harness.domain.memory import MemoryWriteTicket, TurnRef
@@ -236,6 +236,32 @@ def _request_payload(db: Session, request: SuspendRequest) -> dict[str, Any]:
             "allowedPrompts": target.arguments.get("allowedPrompts", []),
         }
     raise ValueError(f"不支持的人工交互类型: {request.kind}")
+
+
+def publish_decided_result(
+    db: Session,
+    session_id: int,
+    turn_id: UUID,
+    tool_use_id: str,
+    source: str | None,
+    offset: int | None,
+) -> Outcome[None]:
+    """接着执行的运行在事件流里补发决定写下的结果（请求路径没有事件流的写入权）：结果行记下这次 tool_result 的
+    offset 作为落库水位（§13.2），事件带着它随提交发出。"""
+    result = SessionService(db).stamp_turn_result(turn_id, tool_use_id, offset)
+    event = StreamEvent.tool_result(
+        ORCHESTRATOR_ACTOR,
+        session_id,
+        ToolInfo(
+            id=result.tool_call_id,
+            name=result.tool_name,
+            output=result.content,
+            is_error=result.is_error,
+            source=source,
+        ),
+    )
+    event.sequence = offset
+    return Outcome(None, events=(event,))
 
 
 def resume_turn_running(

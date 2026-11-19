@@ -10,6 +10,7 @@ model_service/actions.py；记忆选择器、提取与 Dream 的模型调用挪�
 以及 §18 第 10 步：模型解析器改收读入口（读脚本在会话替身上执行），Memory Job 的读取段改经网关替身，Dream 的预检改为
 只读校验租约（仓储替身补 get_owned_lease）；字面量逐字不变。
 重构前就抛异常的组合，固化的是异常类型、文案与详情。
+落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
 """
 
 from collections.abc import Awaitable, Callable
@@ -739,7 +740,12 @@ def _agent_case(world: str, effort: str, model_name: str | None, agent_id: int |
             session,
             turn,
             uow=uow,
-            bus=SimpleNamespace(emit=AsyncMock(), folded_offset=None),
+            bus=SimpleNamespace(
+                emit=AsyncMock(),
+                folded_offset=None,
+                reserve=AsyncMock(return_value=None),
+                release=AsyncMock(),
+            ),
             memory=SimpleNamespace(recall=AsyncMock(return_value=None)),
             stop_hooks=AsyncMock(return_value=None),
         )
@@ -785,7 +791,12 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
 def _workflow_deps() -> dict[str, Any]:
     return {
         "uow": ScriptUnitOfWork(RunSyncSession()), "fence": root_fence(_TURN_ID),
-        "bus": SimpleNamespace(emit=AsyncMock(), folded_offset=None), "user_id": 3,
+        "bus": SimpleNamespace(
+            emit=AsyncMock(),
+            folded_offset=None,
+            reserve=AsyncMock(return_value=None),
+            release=AsyncMock(),
+        ), "user_id": 3,
         "workspace_id": 2, "session_id": 1, "turn_id": _TURN_ID, "workflow_id": 8,
         "plan": WorkflowPlan(mode=WorkflowMode.PARALLEL, members=()),
         "runners": make_subagent_runner,

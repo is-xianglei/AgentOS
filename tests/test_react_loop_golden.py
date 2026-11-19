@@ -45,6 +45,11 @@ uow.read read_turn_config 一条，位置提前到它所读的数据之前）；
 status 换成按最近一轮派生的只读属性（与 SessionService.status_of 同一个函数，观测里的最终会话状态就是接口看到的值）；
 仓储的 update_status 换成只刷新最后活跃时间的 touch（journal 里 session.update_status 一条换成 session.touch 一条），
 派生读一次最近一轮（journal 多出 session.latest_turn_state）。发给模型的请求、事件（含 session_ready 的 status）、日志、工具记录、最终状态与返回值逐字不变。
+落库水位修正按同一条重新生成 main/resume_denied_then_answer、main/resume_question_answered、main/resume_loop_suspends：
+tool_result 改由结果行的写随提交发出、结果行记下它的 offset（docs/short-transaction-design.md §13.2），人工交互的决定
+写下的结果由接着执行的运行经写脚本 publish_decided_result 补发（journal 在补发的 tool_result 之前多出这个脚本的写、
+它读本回合消息与提交三条）。事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None）。
+发给模型的请求、事件、日志、工具记录、最终状态与返回值逐字不变。
 """
 
 import hashlib
@@ -693,6 +698,12 @@ class _FakeSyncDb:
 class _FakeBus:
     # 没有事件流，落库水位为空。
     folded_offset = None
+
+    async def reserve(self) -> None:
+        return None
+
+    async def release(self, offset: Any) -> None:
+        return None
 
     def __init__(self, world: _World) -> None:
         self._world = world

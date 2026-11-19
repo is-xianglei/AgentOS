@@ -285,10 +285,10 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
 
 
 class ToolResultSink(Protocol):
-    """工具结果的落库方：结果出来后收尾。队友用它把结果行写进历史（§10.2）。"""
+    """工具结果的落库方：结果出来后收尾。队友用它把结果行写进历史（§10.2），tool_result 随结果行的写发出。"""
 
     async def settle(self, tool_call: ToolCall, output: str, is_error: bool) -> None:
-        """这个调用的结果：网关里已经写过就什么都不做，没经网关（被拒、预算耗尽）的在这里写。"""
+        """这个调用的结果：网关里已经写过就什么都不做，没经网关（被拒、预算耗尽）的在这里写并发出 tool_result。"""
         ...
 
 
@@ -325,7 +325,7 @@ async def execute_reviewed_tool_calls(
     因此 ask 在此坍缩为拒绝,并把原因作为 tool_result 回给模型,让它自行改道;
     不能沿用"未裁决直接执行"的旧行为,否则子代理成为绕过审批的提权路径。
     denied_calls 非空时,每次被权限裁决拒绝的调用都会追加进去,供调用方生成被拒摘要。
-    results 非空时结果先经它落库（队友），再发 tool_result 事件、追加到内存历史。
+    results 非空时结果经它落库（队友），tool_result 随结果行的写发出；为空（子代理，历史只在内存里）时这里发出。
     existing 是续跑时沿用的账本记录（按 tool_use id），这些调用再执行一次而不是新记意图。
     """
     spec = calls.spec
@@ -400,16 +400,18 @@ async def execute_reviewed_tool_calls(
                     )
                 )
         if results is not None:
+            # 有结果行（队友）：tool_result 随结果行的写提交并发出，水位覆盖它（§13.2）。
             await results.settle(tool_call, output, is_error)
-        await emit_tool_result(
-            calls.emit,
-            calls.actor,
-            session_id,
-            tool_call,
-            output,
-            is_error=is_error,
-            source=policies.source_of(tool_call.tool_name),
-        )
+        else:
+            await emit_tool_result(
+                calls.emit,
+                calls.actor,
+                session_id,
+                tool_call,
+                output,
+                is_error=is_error,
+                source=policies.source_of(tool_call.tool_name),
+            )
         # 中立协议下工具结果是独立的 tool 角色消息,编成各家 wire(Anthropic 的
         # tool_result 块 / OpenAI 的 role="tool" 消息)由客户端出站翻译负责。
         messages.append(
@@ -665,7 +667,7 @@ class SubAgentRunner:
                 caller=ToolCaller.subagent(parent_turn_id, run_id),
                 target=None,
                 fence=lambda: fence,
-                offset=lambda: None,
+                bus=self.bus,
                 agent_id=spec.agent_id,
                 policies=policies,
             )

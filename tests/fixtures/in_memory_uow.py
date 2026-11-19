@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 from core.errors import AgentException
-from core.events import RuntimeEvent
+from core.events import ORCHESTRATOR_ACTOR, BusEvent, RuntimeEvent, StreamEvent, ToolInfo
 from core.wake import WakeHint
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult, dangling_tool_calls
@@ -28,8 +28,8 @@ from runtime.scripts import interaction as interaction_scripts
 from runtime.scripts import turn as turn_scripts
 from runtime.scripts.activation import TeammateSource
 from runtime.scripts.admission import Admitted, MessageTarget
-from runtime.scripts.calls import RunCall, TurnResults
-from harness.domain.tool import ToolCaller
+from runtime.scripts.calls import RunCall, TurnResults, result_events
+from harness.domain.tool import ToolCaller, ToolOutput
 from runtime.scripts.subagent import SubAgentRunStart
 from runtime.scripts.turn import SuspendedInteraction, SuspendRequest
 from runtime.scripts.workflow import WorkflowTurnStart
@@ -350,6 +350,36 @@ class InMemoryUnitOfWork:
         )
         return Outcome(interaction, events=(interaction.event(),))
 
+    async def _w_publish_decided_result(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        tool_use_id: str,
+        source: str | None,
+        offset: int | None,
+    ) -> Outcome[None]:
+        """决定写下的结果在事件流里补发一次（真实脚本还把 offset 记作结果行的落库水位，内存现场不记水位）。"""
+        for message in reversed(self.store.messages):
+            if message.turn_id != turn_id or message.role != "tool":
+                continue
+            result = ToolResult.from_content(message.content)
+            if result.tool_call_id != tool_use_id:
+                continue
+            event = StreamEvent.tool_result(
+                ORCHESTRATOR_ACTOR,
+                session_id,
+                ToolInfo(
+                    id=result.tool_call_id,
+                    name=result.tool_name,
+                    output=result.content,
+                    is_error=result.is_error,
+                    source=source,
+                ),
+            )
+            event.sequence = offset
+            return Outcome(None, events=(event,))
+        raise AgentException.message("本回合缺少该工具调用的结果", {"tool_use_id": tool_use_id})
+
     async def _w_resume_turn_running(
         self,
         session_id: int,
@@ -480,8 +510,7 @@ class InMemoryUnitOfWork:
     async def _w_record_call_result(
         self, call: RunCall, output: Any, offset: int | None
     ) -> Outcome[None]:
-        await self._append_result(call, output)
-        return Outcome(None)
+        return Outcome(None, events=await self._append_result(call, output, offset))
 
     async def _w_reject_call(
         self,
@@ -492,8 +521,8 @@ class InMemoryUnitOfWork:
     ) -> Outcome[None]:
         record = self._record(call, input_args, "failed", 0)
         record.error_message = message
-        await self._append_result(call, SimpleNamespace(text=message, is_error=False))
-        return Outcome(None)
+        output = ToolOutput.ok(message)
+        return Outcome(None, events=await self._append_result(call, output, offset))
 
     async def _w_start_call(
         self,
@@ -518,19 +547,18 @@ class InMemoryUnitOfWork:
         offset: int | None,
     ) -> Outcome[None]:
         self._settle(self.records[ticket.record_id], output)
-        await self._append_result(call, output)
-        return Outcome(None)
+        return Outcome(None, events=await self._append_result(call, output, offset))
 
     async def _w_fail_call(
         self,
         call: RunCall,
         input_args: dict[str, Any],
         message: str,
-        offset: int | None,
         ticket: LedgerTicket | None,
         existing: LedgerEntry | None,
+        offset: int | None,
     ) -> Outcome[None]:
-        error = SimpleNamespace(text=message, is_error=True)
+        error = ToolOutput.error(message)
         if ticket is not None:
             record = self.records[ticket.record_id]
         elif existing is not None:
@@ -538,8 +566,7 @@ class InMemoryUnitOfWork:
         else:
             record = self._record(call, input_args, "running", 0)
         self._settle(record, error)
-        await self._append_result(call, error)
-        return Outcome(None)
+        return Outcome(None, events=await self._append_result(call, error, offset))
 
     async def _w_settle_call(
         self,
@@ -549,8 +576,7 @@ class InMemoryUnitOfWork:
         offset: int | None,
     ) -> Outcome[None]:
         self._settle(self._record(call, input_args, "running", 0), output)
-        await self._append_result(call, output)
-        return Outcome(None)
+        return Outcome(None, events=await self._append_result(call, output, offset))
 
     async def _w_settle_awaiting_call(
         self, call: RunCall, record_id: int, output: Any, offset: int | None
@@ -558,14 +584,12 @@ class InMemoryUnitOfWork:
         record = self.records[record_id]
         assert record.status == "awaiting_interaction"
         record.status = "rejected" if output.is_error else "succeeded"
-        await self._append_result(call, output)
-        return Outcome(None)
+        return Outcome(None, events=await self._append_result(call, output, offset))
 
     async def _w_settle_recorded_call(
         self, call: RunCall, entry: LedgerEntry, offset: int | None
     ) -> Outcome[None]:
-        await self._append_result(call, entry.to_output())
-        return Outcome(None)
+        return Outcome(None, events=await self._append_result(call, entry.to_output(), offset))
 
     async def _w_apply_call(
         self,
@@ -583,8 +607,8 @@ class InMemoryUnitOfWork:
         else:
             record = self.records[existing.record_id]
         self._settle(record, applied.value)
-        await self._append_result(call, applied.value)
-        return Outcome(applied.value, events=applied.events, wake=applied.wake)
+        result = await self._append_result(call, applied.value, offset)
+        return Outcome(applied.value, events=(*result, *applied.events), wake=applied.wake)
 
     # ---- 内部 ----
 
@@ -619,16 +643,20 @@ class InMemoryUnitOfWork:
             record.status = "succeeded"
             record.output_data = output.text
 
-    async def _append_result(self, call: RunCall, output: Any) -> None:
+    async def _append_result(
+        self, call: RunCall, output: ToolOutput, offset: int | None
+    ) -> tuple[BusEvent, ...]:
+        """结果行写进内存会话（只有 lead 的），交回与真实脚本同一个 tool_result 事件。"""
         target = call.target
-        if not isinstance(target, TurnResults):
-            return
-        await self.store.add_message(
-            target.session_id,
-            "tool",
-            call.result_content(output),
-            turn_id=target.turn_id,
-        )
+        if isinstance(target, TurnResults):
+            await self.store.add_message(
+                target.session_id,
+                "tool",
+                call.result_content(output),
+                turn_id=target.turn_id,
+                stream_offset=offset,
+            )
+        return result_events(call, output, offset)
 
     async def _pair_dangling(
         self, session_id: int, turn_id: UUID, uncertain_tool_use_id: str | None
