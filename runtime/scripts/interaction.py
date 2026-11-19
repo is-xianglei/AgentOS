@@ -494,10 +494,11 @@ class _Cancelled:
     closing: tuple[BusEvent, ...]
 
 
-def _closing_events(session: SessionRecord) -> tuple[BusEvent, ...]:
-    """提问被取消、回合不再续跑：补发会话快照与 turn_end，前端据此离开等待交互状态（事件契约只增不改，P3）。"""
+def _closing_events(session: SessionRecord, status: str) -> tuple[BusEvent, ...]:
+    """提问被取消、回合不再续跑：补发会话快照（status 是派生的运行态）与 turn_end，前端据此离开等待交互状态
+    （事件契约只增不改，P3）。"""
     return (
-        RuntimeEvent.session_ready(session.id, session.title, session.status),
+        RuntimeEvent.session_ready(session.id, session.title, status),
         StreamEvent.turn_end(ORCHESTRATOR_ACTOR, session.id, "user_cancelled", None),
     )
 
@@ -538,6 +539,6 @@ def _cancel(
             )
     wake = sessions.cancel_interaction_turn(turn.id)
     session = sessions.get_required(turn.session_id)
-    events = _closing_events(session) if closing else ()
+    events = _closing_events(session, sessions.status_of(session)) if closing else ()
     termination = sessions.release_turn_for_detached_end(session, turn, closing=len(events))
     return _Cancelled(termination, wake, suspension, requests, events)

@@ -40,6 +40,7 @@ from tests.fixtures.team_pg import (
     TeamPg,
     history,
     member_activation,
+    member_status,
     open_transactions,
     team_pg_env,
 )
@@ -407,11 +408,7 @@ async def test_tools_phase_resume_with_never_tool_needs_attention(env) -> None:
         ("b1", "执行中断，结果未知，未自动重试", True),
         ("e1", "未执行：本次激活已结束", True),
     ]
-    status = await env.scalar(
-        "SELECT status FROM team_members WHERE session_id = :s AND name = 'writer'",
-        s=env.session_id,
-    )
-    assert status == "idle"
+    assert await member_status(env, "writer") == "idle"
     notice = await env.scalar(
         "SELECT content FROM team_messages WHERE session_id = :s AND recipient = 'lead'",
         s=env.session_id,

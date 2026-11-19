@@ -446,20 +446,29 @@ class UnitOfWork(Protocol):
 
 **会话行不再是互斥锁**。现在准入、取消、回收、恢复、唤醒都先锁会话行再看 `sessions.status`（`session/service.py:396-450`），
 死锁的热点正是这一行。目标架构里「同一会话同一时刻至多一个写者」由上面的索引直接表达，任何路径都不需要锁会话行；
-会话行只在改标题、模型选项、归档时被更新。
+会话行只在改标题、模型选项、归档时被更新，另在建回合、挂起、决定与终态时刷新 `last_active_at`（会话列表的排序键，
+接口原样返回；它不是状态，不参与互斥判断，加锁顺序在轮次行之后）。
 
 | sessions.status 现在的取值 | 目标 |
 | --- | --- |
-| created、idle、running、awaiting_interaction、failed | 派生，读时由最近的回合算出：无回合 → created；活跃回合 queued / running → running；awaiting_interaction → awaiting_interaction；最近回合 failed 或 needs_attention → failed；否则 idle |
-| archived | 列只存生命周期：`active` / `archived` |
+| created、idle、running、awaiting_interaction、failed | 派生，读时由最近的回合（按起始消息倒序）算出：无回合 → idle；最近回合 queued / running → running；awaiting_interaction → awaiting_interaction；最近回合的终态原因 failed / crash_loop / needs_attention → failed（阶段记录上线前结束、没有终态原因的按轮次状态 failed / needs_attention 判断）；否则 idle |
+| archived | 列只存生命周期：`lifecycle`（`active` / `archived`），原 `status` 列删除 |
+
+第 12 步按此实现（`session/service.py` 的 `derive_session_status`，迁移 0041）。与初稿的出入：无回合派生为 idle 而不是
+created——建会话一直写 idle，created 只是从未生效的列默认值，按 P4「旧取值靠派生得到」以实际存过的值为准；终态的
+interrupted 分用户停止（idle）与执行中断（failed）两种，所以判据是终态原因而不是轮次状态；列改名为 `lifecycle`，
+读到旧属性名的代码在导入与校验时就失败，不会静默把生命周期当运行态返回（结构保证）。列表查询经 LATERAL 按新索引
+`(session_id, started_message_id)` 每个会话取一行（2000 个会话、每个 25 轮时约 5 毫秒）。
 
 - 理由：运行态的事实在 session_turns，会话列是第二份副本，每次迁移要同事务改两处并锁会话行；F11 也是两者共用一列造成的。
   接口字段 `status` 名称与取值不变（`session/schemas.py:75`）。
 - 终态的原因记在 `end_reason`：completed、user_cancelled、interaction_cancelled、failed、crash_loop、needs_attention。
   回收不再产生「中断」终态：孤儿要么续跑，要么直接完成，要么 needs_attention（§6.3）。
 - `sessions.auto_turns_since_user` 删除，改派生（§8.4）。
-- team_members：status 只存生命周期 `active` / `shutdown`，working / idle 由「有无活跃激活或未读」派生；`activation_id` 列删除，
-  当前激活由部分唯一索引唯一确定。`autonomous_cycles` 是业务计数，保留。
+- team_members：只存生命周期 `lifecycle`（`active` / `shutdown`），working / idle 由「有无活跃激活」派生（第 12 步实现；
+  初稿的「或未读」不对：自主周期用尽的成员有未读也停在 idle，只有 lead 的消息唤醒它）；`activation_id` 列删除，当前激活由
+  部分唯一索引唯一确定，团队接口与 TeamList 的 activation_id 取最近一次激活（按创建倒序、同时刻活跃的在前）；`history`
+  列删除（第 5 步起历史在 team_member_messages）。`autonomous_cycles` 是业务计数，保留。
 - 模型选项「执行中不能改」（`session/service.py:288-289`）改为按派生状态判断，不加锁：运行在 preparing 阶段读一次配置并持有，
   之后的修改只影响下一个回合，这条检查是体验约束，不是数据一致性约束。
 
@@ -711,7 +720,7 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   时纯队友输入不建回合，停放到用户下次发言，由用户发言建的回合（或注入的运行）一并认领。
 - 删除 `sessions.auto_turns_since_user`（`session/models.py:68-73`）：计数是回合与输入两张表的函数，存一份就要在两处同步。
 - **第 7 步已实现**：`SessionRepository.team_turns_since_user`，「最近一次用户输入」取 session_inputs 与 origin=user 回合的创建时间
-  较晚者（第 7 步之前的会话没有输入记录）；列不再读写，第 12 步迁移删除。停放只针对纯队友输入：有排队的用户发言时队友消息
+  较晚者（第 7 步之前的会话没有输入记录）；列已在第 12 步删除（迁移 0041）。停放只针对纯队友输入：有排队的用户发言时队友消息
   一并认领；Workflow 会话、极速模式、已归档会话不收队友消息。
 
 ### 8.5 用户发言撞上运行中的回合
@@ -801,7 +810,7 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
 - 每一步写一行（收件 user 消息、assistant、工具结果、「[认领任务]」），不再每个周期整体重写 `team_members.history` 的 JSON 文本
   （`team/models.py:100-104`）。整体重写的问题不只是 TOAST 开销：历史只能在周期末一次写回，与「每步提交」矛盾。
 - 读：按 `(member_id, id)` 顺序加载，读时修复配对（I8），还原复用 `messages_from_rows`。
-- 迁移回填现有 history JSON 为行，读路径切换后删列（§18 第 12 步）。
+- 迁移回填现有 history JSON 为行，读路径切换后删列（§18 第 12 步，迁移 0041 已删）。
 - 第 3 步起双写（读仍走 history，第 5 步切换）：`TeamService.finish_cycle` 写回 history 的同一事务里，由数据层解析同一份
   history 与追加表对齐——已落库的行是新历史的前缀则只追加其后的部分（记本次激活）；不是前缀（给缺身份块的旧历史补身份块）
   则软删旧行整段重写、激活 ID 留空。双写在 SAVEPOINT 里，新表收不下（JSONB 不收 `\u0000`，TEXT 里的 history 收得下）时
@@ -1302,9 +1311,9 @@ Workflow 回合逐步落库与续跑：
 
 | 黄金 | 变不变 | 在哪一步（§18） | 原因 |
 | --- | --- | --- | --- |
-| `tests/test_react_loop_golden.py` | 变 | 2（只换替身）、5、6、7、8、9、10 | 固化了 commit / flush / rollback 的先后与工具记录状态流转（文件头 `:8-12`）。第 6 步写账本列时，两个恢复情况预置的 awaiting 记录替身（`_main_world`）要补账本字段（审批后执行要读写 attempt）。目标架构的落库序列是「工作单元：脚本名、围栏、提交、提交后事件」，另有阶段推进、账本新列、收件认领、队友历史行、task_snapshot 移到提交之后。发给模型的请求与返回值不变。第 8 步：恢复情况改由「决定脚本 + 调度器认领 + 执行体接着执行本批」驱动（journal、事件与日志变），终态脚本多一次收尾暂停点；请求不变。第 9 步前置修正：提问被取消补回会话快照与 turn_end（只这一个情况）；第 9 步：走到终态的主 Agent 情况多一条打断子运行，一次性子代理情况的 journal 换成「先排闸门 → 带根围栏建记录 → 账本带围栏 → 带根围栏结束」；请求、事件、工具记录、返回值不变。第 10 步：运行时不再持有会话，主 Agent 16 种情况的 journal 里准备阶段的 `db.rollback` 换成读脚本 `uow.read read_turn_config`（去掉这两条之后逐条相同），其余观测逐字不变 |
+| `tests/test_react_loop_golden.py` | 变 | 2（只换替身）、5、6、7、8、9、10、12 | 固化了 commit / flush / rollback 的先后与工具记录状态流转（文件头 `:8-12`）。第 6 步写账本列时，两个恢复情况预置的 awaiting 记录替身（`_main_world`）要补账本字段（审批后执行要读写 attempt）。目标架构的落库序列是「工作单元：脚本名、围栏、提交、提交后事件」，另有阶段推进、账本新列、收件认领、队友历史行、task_snapshot 移到提交之后。发给模型的请求与返回值不变。第 8 步：恢复情况改由「决定脚本 + 调度器认领 + 执行体接着执行本批」驱动（journal、事件与日志变），终态脚本多一次收尾暂停点；请求不变。第 9 步前置修正：提问被取消补回会话快照与 turn_end（只这一个情况）；第 9 步：走到终态的主 Agent 情况多一条打断子运行，一次性子代理情况的 journal 换成「先排闸门 → 带根围栏建记录 → 账本带围栏 → 带根围栏结束」；请求、事件、工具记录、返回值不变。第 10 步：运行时不再持有会话，主 Agent 16 种情况的 journal 里准备阶段的 `db.rollback` 换成读脚本 `uow.read read_turn_config`（去掉这两条之后逐条相同），其余观测逐字不变。第 12 步：会话表只存生命周期、运行态由最近一轮派生，替身的 `update_status` 换成只刷新最后活跃时间的 `touch`，派生读一次最近一轮（`latest_turn_state`），会话替身的 status 改为同一个派生函数算出的只读属性；只有 journal 变（17 种情况），请求、事件（含 session_ready 的 status）、日志、工具记录、最终状态与返回值逐字不变 |
 | `tests/test_role_context_golden.py` | 变，只在事务动作与队友历史写回 | 2（只换替身）、5、6、7、9 | 记录 `db.commit` 与写回的成员 history；系统指令、消息、工具不变。第 9 步：子代理 run 情况的 journal 换成带根围栏的建记录与结束 |
-| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、5、6、7、8、9、10 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步。第 5 步：队友情况的事务记录变化（周期末整段写回 history 与 db.commit 换成逐个工作单元的记账），记忆的观测（召回与继承的查询参数、系统指令与消息）不变。第 9 步：同 react_loop；删 subagent/run_missing_parent_turn（子运行必有根运行，这种输入已无法表达）。第 10 步：同 react_loop（主 Agent 16 种情况，只有 journal 的这一处） |
+| `tests/test_memory_port_golden.py` | 变 | 2（只换替身）、5、6、7、8、9、10、12 | 固化了提交、SAVEPOINT 与读写先后；召回改自管三段、on_turn_completed 改同步。第 5 步：队友情况的事务记录变化（周期末整段写回 history 与 db.commit 换成逐个工作单元的记账），记忆的观测（召回与继承的查询参数、系统指令与消息）不变。第 9 步：同 react_loop；删 subagent/run_missing_parent_turn（子运行必有根运行，这种输入已无法表达）。第 10 步：同 react_loop（主 Agent 16 种情况，只有 journal 的这一处）。第 12 步：会话表只存生命周期、运行态由最近一轮派生，替身的 `update_status` 换成只刷新最后活跃时间的 `touch`，派生读一次最近一轮（`latest_turn_state`），会话替身的 status 改为同一个派生函数算出的只读属性；只有 journal 变（16 种情况），请求、事件（含 session_ready 的 status）、日志、工具记录、最终状态与返回值逐字不变 |
 | `tests/test_tool_spec_golden.py` | 变 | 3、9 | ToolPolicy 新增 replay：`EXPECTED_POLICY_FIELDS` 与每个内置工具的策略字典变化（观测 `_policy_dict` 要加该字段，`:86-94`）；工具描述与参数不变。第 9 步：Agent 的 replay never → reconcile |
 | `tests/test_mcp_tool_golden.py` | 变 | 3 | MCP 工具恒为 never 是新的对外行为，审批推导矩阵的观测补 replay 字段（`:137-149`） |
 | `tests/test_agent_service_golden.py` | 变 | 7 | 运行时是替身，HTTP 契约本身不动；P1 定为注入，「运行中再发言」从 409 变为注入，相应情况按新产出生成。第 7 步已重新生成：send/agent_runtime_conflict 换成 send/running_session_injected，其余 50 种情况逐字不变。第 10 步只换替身：`get_uow` 换成把脚本交给同一数据库会话替身的网关，SSE 跟随替身多收一个读入口并忽略，51 种情况 EXPECTED 逐字不变；10B 删 `get_db`，原依赖位置换成 `get_request_uow`（替身给出同一个数据库会话替身、按原口径记 commit / rollback），仍逐字不变。第 12 步前（用户确认的契约修正）：同一次请求同时指定 Agent 与 Workflow 由 500 改为 400，与同时指定 Team 一致，按第 12 条重新生成：只有 send/agent_and_workflow_together 与 …_on_existing_session 的 status 变化，其余 47 种情况逐字不变 |

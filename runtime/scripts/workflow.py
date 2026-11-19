@@ -15,7 +15,7 @@ from core.events import subagent_run_key
 from core.wake import WakeHint
 from harness.app.uow_port import Outcome
 from harness.domain.tool import ToolCaller
-from session.service import AssistantReply, SessionService, SessionView, session_view
+from session.service import AssistantReply, SessionService, SessionView
 from team.service import ParentCallState, TeamService
 from workflow.service import WorkflowPlan, WorkflowService
 
@@ -53,7 +53,7 @@ def load_workflow_turn(db: Session, session_id: int, turn_id: UUID) -> WorkflowT
     offsets.extend(state.stream_offset for state in members.values() if state.status == "succeeded")
     lanes = team.lane_watermarks(caller.run_id, caller.caller_key)
     return WorkflowTurnStart(
-        session=session_view(session),
+        session=sessions.view(session),
         question=sessions.started_text(turn_id),
         plan=plan,
         members=members,

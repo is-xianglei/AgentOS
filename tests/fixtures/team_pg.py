@@ -31,7 +31,9 @@ from runtime.scheduler import RunScheduler
 from runtime.team import TeamRuntime
 from session.models import SessionRecord
 from session.repository import SessionRepository
+from session.service import derive_session_status
 from team.repository import TeamRepository
+from team.service import derive_member_status
 from team_definition.models import TeamDefinitionRecord
 from tools.models import ToolCallRecord
 from tests.fixtures.harness_factory import make_agent_runtime
@@ -168,9 +170,7 @@ async def seed_user_session(sessions: async_sessionmaker[AsyncSession]) -> tuple
         )
         db.add_all([user, workspace])
         await db.flush()
-        session = SessionRecord(
-            title="团队", status="idle", user_id=user.id, workspace_id=workspace.id
-        )
+        session = SessionRecord(title="团队", user_id=user.id, workspace_id=workspace.id)
         db.add(session)
         await db.flush()
         ids = (user.id, workspace.id, session.id)
@@ -294,12 +294,46 @@ def insert_tool_call(
 
 
 async def member_activation(env: TeamPg, name: str) -> uuid.UUID | None:
-    """成员当前的激活 ID（写者槽里的或最近一次的）。"""
+    """成员最近一次激活的 ID（写者槽里的就是最近一次），与团队接口的 activation_id 同一口径。"""
     return await env.scalar(
-        "SELECT activation_id FROM team_members WHERE session_id = :s AND name = :n",
+        "SELECT a.id FROM team_activations a JOIN team_members m ON m.id = a.member_id "
+        "WHERE m.session_id = :s AND m.name = :n "
+        "ORDER BY a.created_at DESC, a.status IN ('queued', 'running') DESC LIMIT 1",
         s=env.session_id,
         n=name,
     )
+
+
+async def member_status(env: TeamPg, name: str) -> str | None:
+    """成员的派生状态（与团队接口同一个函数）：生命周期加最近一次激活的状态。"""
+    row = await env.rows(
+        "SELECT m.lifecycle, (SELECT a.status FROM team_activations a WHERE a.member_id = m.id "
+        "ORDER BY a.created_at DESC, a.status IN ('queued', 'running') DESC LIMIT 1) "
+        "AS activation_status "
+        "FROM team_members m WHERE m.session_id = :s AND m.name = :n",
+        s=env.session_id,
+        n=name,
+    )
+    if not row:
+        return None
+    return derive_member_status(row[0].lifecycle, row[0].activation_status)
+
+
+async def session_status(engine: AsyncEngine, session_id: int) -> str:
+    """会话的派生状态（与会话接口同一个函数）：生命周期加最近一轮的状态与终态原因。"""
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT s.lifecycle, t.status, t.end_reason FROM sessions s "
+                    "LEFT JOIN LATERAL (SELECT status, end_reason FROM session_turns "
+                    "WHERE session_id = s.id ORDER BY started_message_id DESC LIMIT 1) t ON true "
+                    "WHERE s.id = :s"
+                ),
+                {"s": session_id},
+            )
+        ).one()
+    return derive_session_status(row.lifecycle, row.status, row.end_reason)
 
 
 async def history(env: TeamPg, member_name: str) -> list[tuple[str, Any]]:
@@ -322,9 +356,11 @@ __all__ = [
     "idle_in_transaction",
     "insert_tool_call",
     "member_activation",
+    "member_status",
     "open_transactions",
     "scope_activation_claims",
     "scope_turn_claims",
     "seed_user_session",
+    "session_status",
     "team_pg_env",
 ]

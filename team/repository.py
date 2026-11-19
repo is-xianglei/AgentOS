@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, DateTime, and_, exists, func, or_, select, update
+from sqlalchemy import ColumnElement, DateTime, and_, case, desc, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,14 @@ from team.models import (
 def _db_clock() -> ColumnElement[datetime]:
     """数据库墙钟:用 clock_timestamp() 而非 now(),后者是事务开始时间,长事务里会停滞。"""
     return func.clock_timestamp(type_=DateTime(timezone=True))
+
+
+# 成员最近一次激活在前：按创建倒序；同一时刻创建的（同一事务里结束旧的、建后继）活跃的那一次在前，
+# 活跃激活（写者槽）总是最近的一次。
+_LATEST_ACTIVATION_FIRST = (
+    desc(TeamActivationRecord.created_at),
+    case((TeamActivationRecord.status.in_(ACTIVATION_ACTIVE_STATUSES), 0), else_=1),
+)
 
 
 def _unread(session_id: int, recipient: str) -> ColumnElement[bool]:
@@ -85,13 +93,40 @@ class TeamRepository:
         )
         return self.db.scalars(stmt).first()
 
-    def get_member_status(self, session_id: int, name: str) -> str | None:
-        """只读成员状态列：长事务里也能读到其他事务已提交的最新值，不受 identity map 缓存影响。"""
-        stmt = select(TeamMemberRecord.status).where(
+    def get_member_state(self, session_id: int, name: str) -> tuple[str, str | None] | None:
+        """成员的生命周期与最近一次激活的状态（没有激活为 None），成员不存在时为 None；按列读，不经 identity map。"""
+        latest = (
+            select(TeamActivationRecord.status)
+            .where(
+                TeamActivationRecord.member_id == TeamMemberRecord.id,
+                TeamActivationRecord.is_deleted.is_(False),
+            )
+            .order_by(*_LATEST_ACTIVATION_FIRST)
+            .limit(1)
+            .scalar_subquery()
+        )
+        stmt = select(TeamMemberRecord.lifecycle, latest).where(
             TeamMemberRecord.session_id == session_id,
             TeamMemberRecord.name == name,
         )
-        return self.db.execute(stmt).scalar_one_or_none()
+        row = self.db.execute(stmt).first()
+        return None if row is None else (row[0], row[1])
+
+    def latest_activations(self, member_ids: Sequence[int]) -> dict[int, tuple[UUID, str]]:
+        """成员最近一次激活的 ID 与状态（按创建倒序取第一条）；活跃激活（写者槽）一定是最近的一次。"""
+        if not member_ids:
+            return {}
+        stmt = (
+            select(
+                TeamActivationRecord.member_id,
+                TeamActivationRecord.id,
+                TeamActivationRecord.status,
+            )
+            .where(TeamActivationRecord.member_id.in_(member_ids))
+            .distinct(TeamActivationRecord.member_id)
+            .order_by(TeamActivationRecord.member_id, *_LATEST_ACTIVATION_FIRST)
+        )
+        return {row[0]: (row[1], row[2]) for row in self.db.execute(stmt)}
 
     def lock_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
         """锁定成员行：投递、转空闲、认领与关停都先拿这把锁，互相串行。"""
@@ -113,7 +148,6 @@ class TeamRepository:
         agent_type: str | None,
         prompt: str | None,
         agent_id: int | None = None,
-        status: str = "working",
     ) -> TeamMemberRecord:
         member = TeamMemberRecord(
             session_id=session_id,
@@ -123,7 +157,6 @@ class TeamRepository:
             agent_type=agent_type,
             agent_id=agent_id,
             prompt=prompt,
-            status=status,
         )
         self.db.add(member)
         self.db.flush()

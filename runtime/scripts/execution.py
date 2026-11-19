@@ -38,7 +38,7 @@ def finish_turn_execution(
     turn_id: UUID,
     owner: str,
     partial: tuple[MessageDraft, ...],
-    interrupted_session_status: str,
+    cancelled: bool,
     hand_back: bool,
 ) -> TurnTermination | None:
     """持有者收尾：为 run_end 分配 offset，仍是 running 时补写在途内容再按中断收尾；进程关闭时只交还租约（None）。
@@ -50,7 +50,7 @@ def finish_turn_execution(
         turn_id,
         owner,
         partial=list(partial),
-        interrupted_session_status=interrupted_session_status,
+        cancelled=cancelled,
         hand_back=hand_back,
     )
 

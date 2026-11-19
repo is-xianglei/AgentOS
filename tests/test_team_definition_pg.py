@@ -182,7 +182,6 @@ async def test_team_session_cannot_bind_agent_and_team_member_has_one_source(pg)
             team_id=team.id,
             name="mixed",
             role="写手",
-            status="idle",
             agent_type="general-purpose",
             agent_id=pg.agents["writer"],
         ),
@@ -197,7 +196,6 @@ async def test_team_session_cannot_bind_agent_and_team_member_has_one_source(pg)
                 team_id=team.id,
                 name=name,
                 role="写手",
-                status="idle",
                 **source,
             )
         )
@@ -233,7 +231,6 @@ async def test_physical_deletes_set_null_and_member_agent_is_restricted(pg) -> N
         team_id=team.id,
         name="reviewer",
         role="审稿",
-        status="idle",
         agent_id=pg.agents["reviewer"],
     )
     db.add(member)

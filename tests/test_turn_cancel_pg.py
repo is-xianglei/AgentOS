@@ -125,9 +125,7 @@ async def _new_turn(shared: _Shared, ids, content: str = "问题") -> tuple[int,
     """新会话上准入建 queued 回合（发言即起始消息）；租约由 _launch 像调度器那样认领。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
-        session = SessionRecord(
-            title="t", status="idle", user_id=user_id, workspace_id=workspace_id
-        )
+        session = SessionRecord(title="t", user_id=user_id, workspace_id=workspace_id)
         db.add(session)
         await db.flush()
         store = LeaseTestStore(db)
@@ -144,8 +142,13 @@ async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
 
 
 async def _session_status(shared: _Shared, session_id: int) -> str:
+    """会话的派生运行态（与会话接口同一口径）。"""
     async with shared.session() as db:
-        return (await LeaseTestStore(db).get_required(session_id)).status
+        return await db.run_sync(
+            lambda sync_db: (service := SessionService(sync_db)).status_of(
+                service.get_required(session_id)
+            )
+        )
 
 
 async def _rows(shared: _Shared, session_id: int) -> list[tuple[str, Any]]:

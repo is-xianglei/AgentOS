@@ -64,7 +64,6 @@ Agent 核心收进 `harness/` 包，内部按层分目录；其余业务域（se
 | ModelClient | `stream(context: Context[None], settings) -> AsyncIterator[ModelStreamEvent]`、`complete_structured[O](context: Context[O], settings) -> O` | Anthropic、OpenAI | Google |
 | ModelSettings | `ModelSettings(model_id, effort: Effort \| None, max_tokens, timeout)`，每次调用时传入；effort 为 None 表示端点默认（.env 端点沿用 {provider}_thinking_*，工作区端点按 fast）；max_tokens 为 None 时流式取 llm_default_max_tokens、结构化取 256 | — | — |
 | ModelResolver | `resolve(workspace_id, user_id, scenario, *, provider_id, effort)`、`for_session(session, scenario)`、`for_frozen_job(..., model, provider_id)`，返回 `ResolvedModel(client, settings, provider_record_id, context_length)`：先查工作区模型配置，查不到再用 .env | DatabaseModelResolver（数据库 + .env） | — |
-| SessionStore | 已退役（docs/short-transaction-design.md §18 第 10 步）：运行时不持有数据库会话，请求路径（准入、取消、人工交互）与执行体的会话读写都是经工作单元网关执行的事务脚本（runtime/scripts）；转发器 session/actions.py 的 DatabaseSessionStore 删除。TurnExecutionState、TurnTermination、MessageDraft 与 drafts_after 是 session 域的值类型（session/service.py），PartialLoader 随「锁内读事件流」改为「锁外读、锁内按水位过滤」删除 | — | — |
 | ToolProvider | `list_tools() -> list[Tool]`，代表一个进程级工具来源，同步、不带 scope | BuiltinToolProvider | — |
 | ScopedToolProvider | `async list_tools(scope: ToolScope) -> ScopedTools(tools, faults)`，按工作区和用户列出作用域工具，每回合由 `TurnToolResolver`（app/tool_resolver.py）解析一次；见 [mcp-design.md](mcp-design.md) 4.1 节 | — | MCP |
 | MemoryProvider | 在 `app/memory_port.py`（与模型端口无关，单独成模块）。`recall(turn, fence)`、`inherited(turn)`、`on_turn_completed(db, turn) -> MemoryWriteTicket | None`、`after_commit(ticket)`；调用方不持有数据库会话（docs/short-transaction-design.md §12）：recall、inherited 自管事务（内置实现经工作单元网关：读脚本 → 事务外选择 → 带轮次围栏的冻结写，续跑幂等），on_turn_completed 同步、在回合终态脚本的事务里执行，after_commit 在终态提交后自管事务 | BuiltinMemoryProvider（按执行的工作单元网关、不属于任何执行的网关与模型解析器 ModelResolver 构造） | 外部记忆框架 |
@@ -99,7 +98,7 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 - 以 `ScopedToolProvider` 接入（不是 ToolProvider），经 `Harness.scoped_tools` 注入；每回合由 `TurnToolResolver` 解析一次并冻结进回合配置。
 - 命名用 `mcp__{server_key}__{tool}`，重名直接报错（3.2 节）。参数直接用 server 下发的 inputSchema。
 - 审批按 server 级三档模式（`always` / `trust_annotations` / `never`），默认全部需要审批（3.2 节）。
-- 连接运行时 `mcp_runtime()` 惰性创建，lifespan 只负责关闭（10.2 节）；管理入口 `McpAdminService`（app/mcp_admin.py）经组装根的 `mcp_admin_service(db, ...)` 取得（4.3 节）。
+- 连接运行时 `mcp_runtime()` 惰性创建，lifespan 只负责关闭（10.2 节）；管理入口 `McpAdminService`（app/mcp_admin.py）经组装根的 `mcp_admin_service(uow, ...)` 取得（4.3 节，uow 是不属于任何执行的网关）。
 - 结果中的非文本内容转成文本，`ToolResult.content` 仍是 str（5.5 节）；MCP 工具不进 tools 表，自建 Agent 按 server 绑定（6.2 节）。
 
 ### 外部记忆框架（后续实现）
@@ -109,6 +108,8 @@ HTTP 路由仍放在各 feature 包的 api.py，起 WebApi 适配器的作用：
 - 同一回合重复召回结果相同：子代理经 `inherited` 拿到父回合冻结下来的结果，不再直接读 memory 的 Repository；子代理只继承 message_prefix，不继承目录。
 - 极速模式不召回、不写入，这是运行模式的取舍，由调用方判断，Provider 不感知。
 - 回合结束写入失败不得影响回合终态。内置实现「入队与回合终态同一事务、用 SAVEPOINT 隔离」的语义保留在内置适配器内部。
+- `on_turn_completed(db, turn)` 是回合终态脚本事务里的同步登记，不能做网络 I/O；外部记忆要可靠投递就在这里写 outbox 行，
+  `after_commit(ticket)` 在终态提交之后再投递（docs/short-transaction-design.md §12）。
 - 内置 memory 域的管理接口（条目增删改查、dream、保留策略）属于内置实现自己的功能，不进入端口。
 - 用哪个 Provider 由组装根决定；接入第二种实现时再新增配置项，并遵守配置同步规则。
 

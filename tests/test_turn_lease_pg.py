@@ -87,23 +87,15 @@ async def pg():
         await engine.dispose()
 
 
-async def _new_turn(
-    shared: _Shared,
-    ids,
-    *,
-    session_status: str = "running",
-) -> tuple[int, uuid.UUID]:
-    """准入建 queued 回合（发言即起始消息），会话状态按需改写；租约由各用例自己认领。"""
+async def _new_turn(shared: _Shared, ids) -> tuple[int, uuid.UUID]:
+    """准入建 queued 回合（发言即起始消息），会话的运行态随轮次派生；租约由各用例自己认领。"""
     user_id, workspace_id = ids
     async with shared.session() as db:
         service = LeaseTestStore(db)
-        session = SessionRecord(
-            title="t", status="idle", user_id=user_id, workspace_id=workspace_id
-        )
+        session = SessionRecord(title="t", user_id=user_id, workspace_id=workspace_id)
         db.add(session)
         await db.flush()
         admission = await service.admit_message(session.id, "问题", user_id, workspace_id)
-        session.status = session_status
         await db.commit()
         return session.id, admission.turn_id
 
@@ -134,8 +126,13 @@ async def _turn(shared: _Shared, turn_id) -> SessionTurnRecord:
 
 
 async def _session_status(shared: _Shared, session_id: int) -> str:
+    """会话的派生运行态（与会话接口同一口径）。"""
     async with shared.session() as db:
-        return (await LeaseTestStore(db).get_required(session_id)).status
+        return await db.run_sync(
+            lambda sync_db: (service := SessionService(sync_db)).status_of(
+                service.get_required(session_id)
+            )
+        )
 
 
 async def _expire(shared: _Shared, turn_id) -> None:
@@ -325,17 +322,13 @@ async def test_scheduler_claim_handles_each_kind_of_turn(pg, monkeypatch) -> Non
     dead_session, dead_turn = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(dead_turn, "crashed", 90))
     await _expire(shared, dead_turn)
-    resuming_session, resuming_turn = await _new_turn(
-        shared, ids, session_status="awaiting_interaction"
-    )
+    resuming_session, resuming_turn = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(resuming_turn, "resumer", 90))
     await _await_interaction(shared, resuming_turn)
     await _expire(shared, resuming_turn)
     legacy_session, legacy_turn = await _new_turn(shared, ids)
     await _legacy_running(shared, legacy_turn)
-    decided_session, decided_turn = await _new_turn(
-        shared, ids, session_status="awaiting_interaction"
-    )
+    decided_session, decided_turn = await _new_turn(shared, ids)
     await _decided(shared, decided_turn)
     _scope_turn_claims(
         monkeypatch,
@@ -502,7 +495,7 @@ async def test_scheduler_releases_expired_resuming_turn_and_writes_run_end(
     run_end(awaiting_interaction)，回合继续等用户决定（挂起本来就不持租约，§6.3）。决定之后回合回到待认领、
     由调度器认领续跑，见 tests/test_interaction_resume_pg.py。"""
     shared, ids, store = wired
-    session_id, turn_id = await _new_turn(shared, ids, session_status="awaiting_interaction")
+    session_id, turn_id = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(turn_id, "crashed-process", 90))
     await _call(shared, lambda s: s.reserve_turn_offsets(turn_id, "crashed-process", 64))
     await _await_interaction(shared, turn_id)

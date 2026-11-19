@@ -14,17 +14,18 @@ from uuid import UUID, uuid4
 
 from core.errors import AgentException
 from core.wake import WakeHint
+from session.service import derive_session_status
 
 
 @dataclass
 class MemorySession:
-    """内存会话，字段覆盖执行体读到的会话视图（SessionView）。"""
+    """内存会话，字段覆盖执行体读到的会话视图（SessionView）；与数据库一样只存生命周期，运行态由最近一轮派生。"""
 
     id: int
     workspace_id: int | None
     user_id: int | None
     title: str = "新会话"
-    status: str = "idle"
+    lifecycle: str = "active"
     mode_slug: str = "standard"
     thinking_effort: str = "fast"
     model_provider_id: str | None = None
@@ -50,6 +51,7 @@ class MemoryTurn:
     origin: str = "user"
     completed_message_id: int | None = None
     lease_owner: str | None = None
+    end_reason: str | None = None
 
 
 @dataclass
@@ -240,8 +242,18 @@ class InMemorySessionStore:
             workspace_id=workspace_id,
             started_message_id=message.id,
         )
-        session.status = "running"
         return MemoryAdmission(session, turn_id, 0, None, (WakeHint("turn", turn_id),))
+
+    async def status_of(self, session_id: int) -> str:
+        """会话的运行态：与数据库实现同一个派生函数，按最近一轮（起始消息最大）的状态与终态原因。"""
+        session = await self.get_required(session_id)
+        turns = self._session_turns(session_id)
+        latest = turns[-1] if turns else None
+        return derive_session_status(
+            session.lifecycle,
+            latest.status if latest is not None else None,
+            latest.end_reason if latest is not None else None,
+        )
 
     async def latest_turn_id(self, session_id: int) -> UUID | None:
         turns = self._session_turns(session_id)

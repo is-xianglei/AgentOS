@@ -143,7 +143,7 @@ def _lease_methods(leases: _Leases) -> dict[str, Any]:
         owner,
         *,
         partial=None,
-        interrupted_session_status="failed",
+        cancelled=False,
         hand_back=False,
     ):
         verify_turn_lease(self, turn_id, owner)
@@ -153,7 +153,7 @@ def _lease_methods(leases: _Leases) -> dict[str, Any]:
         if turn.status == "running":
             leases.partials[turn_id] = list(partial or [])
             turn.status = "interrupted"
-            leases.sessions[session_id] = interrupted_session_status
+            leases.sessions[session_id] = "idle" if cancelled else "failed"
         turn.offset += 1
         return TurnTermination(
             turn_id, session_id, turn.status, leases.sessions[session_id], turn.offset

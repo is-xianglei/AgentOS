@@ -30,7 +30,7 @@ from harness.domain.tool import (
     TransactionalTool,
     tool_policy,
 )
-from team.schemas import TeamMemberResponse, TeamMessageResponse, TeamResponse
+from team.schemas import TeamMessageResponse, TeamResponse
 from team.service import Delivery, TeamService
 
 
@@ -125,7 +125,8 @@ class TeamSpawnTool(TransactionalTool):
 
     def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
         parsed = TeamSpawnInput.model_validate(args)
-        member, delivery = TeamService(db).spawn_member(
+        team = TeamService(db)
+        member, delivery = team.spawn_member(
             ctx.session_id,
             name=parsed.name,
             role=parsed.role,
@@ -134,7 +135,7 @@ class TeamSpawnTool(TransactionalTool):
             creator_type="agent",
             creator_id=ctx.principal_name or "lead",
         )
-        data = TeamMemberResponse.model_validate(member).model_dump(mode="json")
+        data = team.member_responses([member])[0].model_dump(mode="json")
         return _delivered(data, delivery)
 
 
@@ -162,9 +163,9 @@ class TeamListTool(TransactionalTool):
     )
 
     def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        members = TeamService(db).list_members(ctx.session_id)
-        data = [TeamMemberResponse.model_validate(m).model_dump(mode="json") for m in members]
-        return Outcome(_json(data))
+        team = TeamService(db)
+        members = team.member_responses(team.list_members(ctx.session_id))
+        return Outcome(_json([member.model_dump(mode="json") for member in members]))
 
 
 # ----- SendMessage(聚合:普通消息 / 广播 / 关停握手 / 计划批复) -----

@@ -20,6 +20,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from core.config import settings
@@ -37,6 +38,7 @@ from team.models import (
     TeamRequestRecord,
 )
 from team.repository import TeamRepository
+from team.schemas import TeamMemberResponse
 from team.service import TEAMMATE_MAX_AUTONOMOUS_CYCLES, CycleOutcome, TeamService
 from tests.fixtures.harness_factory import RecordingHints
 from tests.fixtures.lead_turns import start_lead_turn
@@ -85,7 +87,7 @@ class _Shared:
             await db.close()
 
 
-async def _seed(db: AsyncSession, *, status: str = "idle") -> int:
+async def _seed(db: AsyncSession) -> int:
     suffix = uuid.uuid4().hex[:12]
     user = UserRecord(email=f"team-{suffix}@test.local", username=f"team-{suffix}", password="x")
     workspace = WorkspaceRecord(
@@ -93,7 +95,7 @@ async def _seed(db: AsyncSession, *, status: str = "idle") -> int:
     )
     db.add_all([user, workspace])
     await db.flush()
-    session = SessionRecord(title="团队", status=status, user_id=user.id, workspace_id=workspace.id)
+    session = SessionRecord(title="团队", user_id=user.id, workspace_id=workspace.id)
     db.add(session)
     await db.flush()
     return session.id
@@ -145,11 +147,17 @@ async def _spawn(shared: _Shared, session_id: int, name: str) -> None:
     )
 
 
-async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberRecord:
+async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberResponse:
+    """成员的接口形状：状态与最近一次激活由激活表派生（与团队接口同一口径）。"""
     async with shared.session() as db:
-        member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, name)
-        assert member is not None
-        return member
+
+        def read(sync_db: Session) -> TeamMemberResponse:
+            team = TeamService(sync_db)
+            member = team.repo.lock_member(session_id, name)
+            assert member is not None
+            return team.member_responses([member])[0]
+
+        return await db.run_sync(read)
 
 
 async def _claim(shared: _Shared, session_id: int, owner: str = "owner-a", max_attempts: int = 3):
@@ -256,9 +264,6 @@ async def _end_turns(shared: _Shared, session_id: int) -> None:
             )
             .values(status="interrupted", lease_owner=None, lease_expires_at=None)
         )
-        await db.execute(
-            update(SessionRecord).where(SessionRecord.id == session_id).values(status="idle")
-        )
         await db.commit()
 
 
@@ -327,7 +332,7 @@ async def test_broadcast_skips_sender_and_shutdown_members(pg) -> None:
         await db.execute(
             update(TeamMemberRecord)
             .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "c")
-            .values(status="shutdown")
+            .values(lifecycle="shutdown")
         )
         await db.commit()
 
@@ -467,11 +472,18 @@ async def test_exhausted_autonomy_is_woken_only_by_lead(pg) -> None:
     shared, session_id = pg
     await _spawn(shared, session_id, "a")
     await _spawn(shared, session_id, "b")
+    # b 的激活已结束（空闲）且自主周期用尽。
+    b = await _member(shared, session_id, "b")
     async with shared.session() as db:
         await db.execute(
             update(TeamMemberRecord)
-            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "b")
-            .values(status="idle", autonomous_cycles=TEAMMATE_MAX_AUTONOMOUS_CYCLES)
+            .where(TeamMemberRecord.id == b.id)
+            .values(autonomous_cycles=TEAMMATE_MAX_AUTONOMOUS_CYCLES)
+        )
+        await db.execute(
+            update(TeamActivationRecord)
+            .where(TeamActivationRecord.member_id == b.id)
+            .values(status="completed", end_reason="completed")
         )
         await db.commit()
 
@@ -573,20 +585,26 @@ async def test_rejected_shutdown_keeps_member_and_respawn_revives_shutdown_membe
         request_id=first.messages[0].request_id,
         approve=False,
     )
-    rejected_status = (await _member(shared, session_id, "writer")).status
+    rejected = await _member(shared, session_id, "writer")
     async with shared.session() as db:
         await db.execute(
             update(TeamMemberRecord)
-            .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "writer")
-            .values(status="shutdown", history='[{"role": "user", "content": "旧历史"}]')
+            .where(TeamMemberRecord.id == rejected.id)
+            .values(lifecycle="shutdown")
+        )
+        await db.run_sync(
+            lambda sync_db: TeamRepository(sync_db).add_member_messages(
+                sync_db.get(TeamMemberRecord, rejected.id), None, [("user", "旧历史")]
+            )
         )
         await db.commit()
 
     await _spawn(shared, session_id, "writer")
 
     member = await _member(shared, session_id, "writer")
-    assert rejected_status == "working"
-    assert (member.status, member.history) == ("working", '[{"role": "user", "content": "旧历史"}]')
+    assert rejected.status == "working"
+    # 复活保留历史：追加表里的行原样还在。
+    assert (member.status, await _history(shared, member.id)) == ("working", [("user", "旧历史")])
     async with shared.session() as db:
         mails = await RunSyncProxy(db, TeamRepository).claim_unread(session_id, "writer")
     assert [(m.sender, m.message_type) for m in mails][-1] == ("lead", "message")
@@ -874,12 +892,12 @@ async def test_delivery_after_idle_transition_wakes_member_again(committed) -> N
     await asyncio.wait_for(sender, timeout=5)
 
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, "writer")
+        status = await RunSyncProxy(db, TeamService).member_status(session_id, "writer")
         claimed = await RunSyncProxy(db, TeamService).claim_activations(("owner-b",), _LEASE, 3)
         await db.commit()
     reclaimed = [c for c in claimed.claims if c.session_id == session_id]
     assert (end.outcome, blocked) == (CycleOutcome.IDLE, True)
-    assert member is not None and member.status == "working"
+    assert status == "working"
     # 投递在转空闲提交之后看到激活已结束，自己建了待认领的激活。
     assert [(c.owner, c.activation_id != claim.activation_id) for c in reclaimed] == [
         ("owner-b", True)
@@ -910,6 +928,6 @@ async def test_delivery_before_idle_transition_keeps_member_working(committed) -
     outcome = await asyncio.wait_for(finisher, timeout=5)
 
     async with AsyncSession(engine, expire_on_commit=False) as db:
-        status = (await RunSyncProxy(db, TeamRepository).lock_member(session_id, "writer")).status
+        status = await RunSyncProxy(db, TeamService).member_status(session_id, "writer")
     # 投递先拿到锁并提交，转空闲锁后看到未读，同一激活继续工作。
     assert (blocked, outcome, status) == (True, CycleOutcome.CONTINUE, "working")

@@ -94,13 +94,11 @@ async def _seed(db: AsyncSession) -> dict[str, Any]:
     )
     db.add_all([user, workspace])
     await db.flush()
-    session = SessionRecord(
-        title="工作单元", status="running", user_id=user.id, workspace_id=workspace.id
-    )
+    session = SessionRecord(title="工作单元", user_id=user.id, workspace_id=workspace.id)
     db.add(session)
     await db.flush()
     message = SessionMessage(session_id=session.id, role="user", content="开始")
-    member = TeamMemberRecord(session_id=session.id, name="reviewer", role="审阅", status="working")
+    member = TeamMemberRecord(session_id=session.id, name="reviewer", role="审阅")
     db.add_all([message, member])
     await db.flush()
     turn = SessionTurnRecord(

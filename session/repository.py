@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, DateTime, and_, case, desc, func, or_, select, update
+from sqlalchemy import ColumnElement, DateTime, and_, case, desc, func, or_, select, true, update
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import RunLease
@@ -82,7 +82,6 @@ class SessionRepository:
     ) -> SessionRecord:
         session = SessionRecord(
             title=title,
-            status="idle",
             model_name=model_name,
             system_prompt=system_prompt,
             extra=metadata,
@@ -135,8 +134,11 @@ class SessionRepository:
         *,
         department_scope_ids: list[int],
         group_ids: list[int],
-    ) -> list[SessionRecord]:
-        """按调用方已解析的组织范围查询当前用户可读会话。"""
+    ) -> list[tuple[SessionRecord, str | None, str | None]]:
+        """按调用方已解析的组织范围查询当前用户可读会话，连同各自最近一轮的状态与终态原因（没有轮次为 None）。
+
+        最近一轮经 LATERAL 按 (session_id, started_message_id) 索引倒序取一条，派生会话运行态（§6.1）。
+        """
         # 满足任一条件即可读：本人创建、工作区/公开可见、直接共享给本人、
         # 共享给本人直属部门或其有效祖先部门、共享给本人所在的任一群组。
         access_conditions = [
@@ -151,8 +153,17 @@ class SessionRepository:
         for group_id in group_ids:
             access_conditions.append(SessionRecord.shared_with_groups.contains([group_id]))
 
+        # 软删除过滤由全局读过滤（database/engine.py）带进 LATERAL 子查询。
+        latest = (
+            select(SessionTurnRecord.status, SessionTurnRecord.end_reason)
+            .where(SessionTurnRecord.session_id == SessionRecord.id)
+            .order_by(desc(SessionTurnRecord.started_message_id))
+            .limit(1)
+            .lateral("latest_turn")
+        )
         stmt = (
-            select(SessionRecord)
+            select(SessionRecord, latest.c.status, latest.c.end_reason)
+            .outerjoin(latest, true())
             .where(
                 SessionRecord.workspace_id == workspace_id,
                 SessionRecord.user_id.is_not(None),
@@ -160,7 +171,18 @@ class SessionRepository:
             )
             .order_by(desc(SessionRecord.last_active_at), desc(SessionRecord.id))
         )
-        return list(self.db.scalars(stmt))
+        return [(row[0], row[1], row[2]) for row in self.db.execute(stmt)]
+
+    def latest_turn_state(self, session_id: int) -> tuple[str, str | None] | None:
+        """会话最近一轮的状态与终态原因（按起始消息倒序），没有轮次时为 None；派生会话运行态用（§6.1）。"""
+        stmt = (
+            select(SessionTurnRecord.status, SessionTurnRecord.end_reason)
+            .where(SessionTurnRecord.session_id == session_id)
+            .order_by(desc(SessionTurnRecord.started_message_id))
+            .limit(1)
+        )
+        row = self.db.execute(stmt).first()
+        return None if row is None else (row.status, row.end_reason)
 
     def get(self, session_id: int) -> SessionRecord | None:
         return self.db.get(SessionRecord, session_id)
@@ -224,8 +246,8 @@ class SessionRepository:
         return result.rowcount or 0
 
     def get_for_update(self, session_id: int) -> SessionRecord | None:
-        # 持锁方只改普通列，用 FOR NO KEY UPDATE：FOR UPDATE 与外键检查加的 KEY SHARE 冲突，
-        # 往子表写数据的长事务（lead 回合、队友周期插 tool_calls）因此会挡住整个会话状态机。
+        # PATCH 改模型选项时锁会话行，防并发修改互相覆盖。持锁方只改普通列，用 FOR NO KEY UPDATE：
+        # FOR UPDATE 与外键检查加的 KEY SHARE 冲突，会挡住往子表写数据的事务。
         stmt = (
             select(SessionRecord)
             .where(SessionRecord.id == session_id)
@@ -234,8 +256,8 @@ class SessionRepository:
         )
         return self.db.scalars(stmt).first()
 
-    def update_status(self, session: SessionRecord, status: str) -> SessionRecord:
-        session.status = status
+    def touch(self, session: SessionRecord) -> SessionRecord:
+        """最后活跃时间记为当前：会话列表按它排序，回合建立、挂起、决定、终态与归档时刷新。"""
         session.last_active_at = datetime.now(UTC)
         self.db.flush()
         self.db.refresh(session)

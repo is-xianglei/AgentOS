@@ -112,6 +112,16 @@ class SessionResponse(BaseModel):
 
     model_config = {"from_attributes": True, "populate_by_name": True}
 
+    @classmethod
+    def of(cls, session: Any, status: str) -> SessionResponse:
+        """会话表上的字段加派生的运行态：表只存生命周期，status 由最近一轮派生（SessionService.status_of）。"""
+        values = {
+            name: getattr(session, field.validation_alias or name)
+            for name, field in cls.model_fields.items()
+            if name != "status"
+        }
+        return cls.model_validate({**values, "status": status})
+
 
 class SessionShareTargetsRequest(_StrictRequest):
     users: list[int] = Field(default_factory=list, description="共享用户ID列表")

@@ -12,6 +12,7 @@ from harness.adapters.tools.builtin import team as team_tools
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.domain.roles.subagent import GLOBAL_SUBAGENT_DENIED_TOOLS, AgentType
 from harness.domain.tool import ToolContext, requires_skill_allowlist, tool_policy
+from team.schemas import TeamMemberResponse
 
 pytestmark = pytest.mark.anyio
 
@@ -96,15 +97,20 @@ class _RecordingTeamService:
             team_id=None,
             name=kwargs["name"],
             role=kwargs["role"],
-            status="working",
+            lifecycle="active",
             agent_type=kwargs["agent_type"],
             agent_id=None,
             prompt=kwargs["prompt"],
-            activation_id=None,
             created_at=datetime.now(UTC),
             updated_at=datetime.now(UTC),
         )
         return member, SimpleNamespace(wake=())
+
+    def member_responses(self, members: list[Any]) -> list[TeamMemberResponse]:
+        return [
+            TeamMemberResponse.of(member, status="working", activation_id=None)
+            for member in members
+        ]
 
 
 @pytest.fixture

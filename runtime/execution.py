@@ -115,7 +115,7 @@ class RunLeases(Protocol):
         owner: str,
         *,
         partial: list[MessageDraft],
-        interrupted_session_status: str,
+        cancelled: bool,
         hand_back: bool,
     ) -> RunTermination: ...
 
@@ -147,7 +147,7 @@ class TurnLeases:
         owner: str,
         *,
         partial: list[MessageDraft],
-        interrupted_session_status: str,
+        cancelled: bool,
         hand_back: bool,
     ) -> RunTermination:
         termination = await self._uow.write(
@@ -156,7 +156,7 @@ class TurnLeases:
             run_id,
             owner,
             tuple(partial),
-            interrupted_session_status,
+            cancelled,
             hand_back,
         )
         if termination is None:
@@ -194,7 +194,7 @@ class ActivationLeases:
         owner: str,
         *,
         partial: list[MessageDraft],
-        interrupted_session_status: str,
+        cancelled: bool,
         hand_back: bool,
     ) -> RunTermination:
         return await self._uow.write(lease_scripts.finish_activation_execution, run_id, owner)
@@ -461,19 +461,15 @@ async def _finish(execution: _Execution) -> None:
         partial = _local_partial(execution)
     else:
         partial = []
-    # 用户取消后会话回到 idle 可继续对话;进程关闭只交还租约;其余中断标 failed。
+    # 用户取消按 user_cancelled 收尾(会话派生为 idle,可继续对话);进程关闭只交还租约;其余中断按 failed 收尾。
     cancelled = execution.stop_reason == STOP_USER_CANCEL
-    if cancelled:
-        interrupted_session_status = "idle"
-    else:
-        interrupted_session_status = "failed"
     try:
         termination = await execution.leases.finish(
             execution.session_id,
             execution.turn_id,
             execution.owner,
             partial=partial,
-            interrupted_session_status=interrupted_session_status,
+            cancelled=cancelled,
             hand_back=execution.stop_reason == STOP_SHUTDOWN,
         )
     except LeaseLostError:

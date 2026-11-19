@@ -44,6 +44,8 @@ TURN_STATUSES = (
 )
 # 占写者槽的活跃状态：每会话至多一个，由部分唯一索引保证。
 TURN_ACTIVE_STATUSES = ("queued", "running", "awaiting_interaction")
+# 会话表只存生命周期；接口的运行态 status 由最近的回合派生（docs/short-transaction-design.md §6.1）。
+SESSION_LIFECYCLES = ("active", "archived")
 
 
 class SessionRecord(Base):
@@ -65,13 +67,17 @@ class SessionRecord(Base):
             "team_definition_id IS NULL OR (agent_id IS NULL AND workflow_id IS NULL)",
             name="ck_sessions_team_definition_exclusive",
         ),
+        CheckConstraint(sql_in("lifecycle", SESSION_LIFECYCLES), name="ck_sessions_lifecycle"),
         {"comment": "会话主记录"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="会话ID")
     title: Mapped[str] = mapped_column(String(200), default="新会话", comment="会话标题")
-    status: Mapped[str] = mapped_column(
-        String(32), default="created", index=True, comment="会话状态"
+    lifecycle: Mapped[str] = mapped_column(
+        String(16),
+        default="active",
+        server_default="active",
+        comment="生命周期: active 使用中 / archived 已归档;运行态由最近的回合派生,不存",
     )
     model_name: Mapped[str | None] = mapped_column(String(120), nullable=True, comment="模型名称")
     model_provider_id: Mapped[str | None] = mapped_column(
@@ -80,14 +86,6 @@ class SessionRecord(Base):
         comment="本会话指定的模型供应商ID",
     )
     mode_slug: Mapped[str] = mapped_column(String(20), default="standard", comment="对话模式")
-    # 自动回合数已改为派生（回合与输入两张表的函数，docs/short-transaction-design.md §8.4），本列不再读写，
-    # 随第 12 步的迁移删除。
-    auto_turns_since_user: Mapped[int] = mapped_column(
-        Integer,
-        default=0,
-        server_default=text("0"),
-        comment="自上次用户发言以来由队友消息自动触发的 lead 回合数,用户发言时清零",
-    )
     thinking_effort: Mapped[str] = mapped_column(String(20), default="fast", comment="思考强度")
     system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="系统提示词")
     extra: Mapped[dict[str, Any]] = mapped_column(
@@ -284,6 +282,8 @@ class SessionTurnRecord(Base):
             "created_at",
             postgresql_where=text("status = 'queued'"),
         ),
+        # 会话的最近一轮（派生会话运行态、跟随最新回合）按起始消息倒序取第一条，同时承担按会话查轮次。
+        Index("ix_session_turns_session_latest", "session_id", "started_message_id"),
         {"comment": "Agent交互轮次记录"},
     )
 
@@ -295,7 +295,6 @@ class SessionTurnRecord(Base):
     )
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
-        index=True,
         comment="所属会话ID",
     )
     user_id: Mapped[int] = mapped_column(

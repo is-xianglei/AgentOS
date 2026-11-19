@@ -953,7 +953,7 @@ async def test_routing_decision_cancel_emits_no_failed(monkeypatch: pytest.Monke
 @dataclass
 class _FakeSession:
     id: int = _SESSION_ID
-    status: str = "idle"
+    lifecycle: str = "active"
     agent_id: int | None = None
     workflow_id: int | None = None
     team_definition_id: int | None = None
@@ -973,10 +973,6 @@ class _FakeSessionRepo:
 
     def get_for_update(self, session_id: int) -> _FakeSession | None:
         return self.session
-
-    def update_status(self, session: _FakeSession, status: str) -> _FakeSession:
-        session.status = status
-        return session
 
     def create(self, **fields: Any) -> _FakeSession:
         self.created.append(fields)
@@ -1053,7 +1049,7 @@ async def test_prepare_new_session_with_workflow_checks_and_locks(
     assert repo.created[0]["workflow_id"] == _WORKFLOW_ID
     assert repo.created[0]["agent_id"] is None
     assert session.workflow_id == _WORKFLOW_ID
-    assert session.status == "idle"
+    assert session.lifecycle == "active"
 
 
 async def test_prepare_existing_workflow_session_rechecks_without_workflow_id(
@@ -1457,7 +1453,7 @@ async def test_runtime_marks_failed_and_emits_error_on_orchestrator_exception(
 
     assert [name for name, _ in workflow.uow.writes][-1] == "end_workflow_turn"
     assert workflow.store.turns[claim.turn_id].status == "failed"
-    assert workflow.store.sessions[_SESSION_ID].status == "failed"
+    assert await workflow.store.status_of(_SESSION_ID) == "failed"
     events = [event.to_dict() for event in workflow.bus.events]
     error_events = [event for event in events if event["type"] == "error"]
     assert len(error_events) == 1

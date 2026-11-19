@@ -184,7 +184,7 @@ async def test_lead_turn_runs_against_in_memory_store(monkeypatch: pytest.Monkey
     assert (final.provider, final.model) == ("anthropic", "claude-memory-store")
     assert store.turns[turn.id].status == "completed"
     assert store.turns[turn.id].completed_message_id == final.id
-    assert store.sessions[_SESSION_ID].status == "idle"
+    assert await store.status_of(_SESSION_ID) == "idle"
     assert store.snapshots == []
     # 第二次模型调用看到的上下文就是存储里的完整本轮消息，说明加载也走了内存实现。
     assert len(llm.requests[1].messages) == 3
@@ -253,7 +253,7 @@ async def test_in_memory_admission_queues_turn_or_injects() -> None:
     assert (turn.origin, turn.status, first.input_id) == ("user", "queued", None)
     assert [wake.run_id for wake in first.wake] == [turn.id]
     assert store.session_messages(_SESSION_ID) == [("user", "第一问")]
-    assert session.status == "running"
+    assert await store.status_of(session.id) == "running"
 
     await store.claim_turn_lease(turn.id, "owner-a", 30)
     assert turn.status == "running"

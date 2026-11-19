@@ -227,7 +227,6 @@ async def _new_session(shared: _Shared, ids, *, mode_slug: str = "standard") -> 
     async with shared.session() as db:
         session = SessionRecord(
             title="t",
-            status="idle",
             user_id=user_id,
             workspace_id=workspace_id,
             mode_slug=mode_slug,

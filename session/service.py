@@ -52,15 +52,29 @@ TURN_SUCCESSOR_NAMESPACE = UUID("3b0f6c1e-7d52-4a8e-9c14-5e2a8f61d907")
 _WRITER_SLOT_INDEX = "uq_session_turns_active_session"
 # 入队握手至多重试几次：每次落空都说明别人刚建了回合，下一次一定锁得到它。
 ENQUEUE_ATTEMPTS = 3
-# 终态原因 → 会话回到的状态（会话状态第 12 步改派生前的过渡写法）。
-_SESSION_STATUS_AFTER = {
-    "completed": "idle",
-    "user_cancelled": "idle",
-    "interaction_cancelled": "idle",
-    "failed": "failed",
-    "crash_loop": "failed",
-    "needs_attention": "failed",
-}
+# 最近一轮以这些原因结束时会话显示为失败（可继续发言）；完成、用户停止、交互取消回到空闲（§6.1）。
+_FAILED_END_REASONS = frozenset({"failed", "crash_loop", "needs_attention"})
+# 阶段记录上线前结束的轮次没有终态原因，按轮次状态判断。
+_FAILED_TURN_STATUSES = frozenset({"failed", "needs_attention"})
+
+
+def derive_session_status(lifecycle: str, turn_status: str | None, end_reason: str | None) -> str:
+    """接口的会话状态（§6.1、P4，取值与改派生之前一致）：会话表只存生命周期，运行态由最近一轮派生。
+
+    已归档 → archived；没有轮次 → idle；最近一轮待认领或执行中 → running，等待人工交互 → awaiting_interaction；
+    以失败、反复崩溃或需要人工处理结束 → failed；其余结束（完成、用户停止、交互取消）→ idle。
+    """
+    if lifecycle == "archived":
+        return "archived"
+    if turn_status in {"queued", "running"}:
+        return "running"
+    if turn_status == "awaiting_interaction":
+        return "awaiting_interaction"
+    if end_reason in _FAILED_END_REASONS:
+        return "failed"
+    if end_reason is None and turn_status in _FAILED_TURN_STATUSES:
+        return "failed"
+    return "idle"
 
 
 @dataclass(frozen=True)
@@ -82,8 +96,9 @@ class TurnExecutionState:
 
 @dataclass(frozen=True)
 class TurnTermination:
-    """清除租约后的收尾结果;offset 是为 run_end 分配的 offset,wake 是同一事务建出的后继回合的唤醒提示
-    (有未消费输入时,docs/short-transaction-design.md §8.3),提交之后交给调度器。"""
+    """清除租约后的收尾结果;session_status 是收尾之后派生的会话运行态(取消接口原样返回),offset 是为 run_end
+    分配的 offset,wake 是同一事务建出的后继回合的唤醒提示(有未消费输入时,docs/short-transaction-design.md §8.3),
+    提交之后交给调度器。"""
 
     turn_id: UUID
     session_id: int
@@ -332,11 +347,12 @@ def _render_inputs(items: Sequence["SessionInputRecord | LeadMail"]) -> str:
     return "\n\n".join(segments)
 
 
-def session_view(session: SessionRecord) -> SessionView:
+def session_view(session: SessionRecord, status: str) -> SessionView:
+    """status 是派生的运行态（SessionService.status_of），会话表上没有这一列。"""
     return SessionView(
         id=session.id,
         title=session.title,
-        status=session.status,
+        status=status,
         user_id=session.user_id,
         workspace_id=session.workspace_id,
         mode_slug=session.mode_slug,
@@ -429,12 +445,22 @@ class SessionService:
         """查询当前工作区内的用户会话。"""
         return self.repo.list_by_user_and_workspace(user_id, workspace_id)
 
+    def status_of(self, session: SessionRecord) -> str:
+        """会话的运行态：由生命周期与最近一轮派生（§6.1），同一事务里刚写的轮次也看得到。"""
+        latest = self.repo.latest_turn_state(session.id)
+        turn_status, end_reason = latest if latest is not None else (None, None)
+        return derive_session_status(session.lifecycle, turn_status, end_reason)
+
+    def view(self, session: SessionRecord) -> SessionView:
+        """执行体与准入读到的会话值对象，带派生的运行态。"""
+        return session_view(session, self.status_of(session))
+
     def list_accessible(
         self,
         user_id: int,
         workspace_id: int,
-    ) -> list[SessionRecord]:
-        """查询当前工作区内由所有权、可见性或共享范围授予读取权的会话。"""
+    ) -> list[tuple[SessionRecord, str]]:
+        """查询当前工作区内由所有权、可见性或共享范围授予读取权的会话，连同派生的运行态。"""
         membership = WorkspaceService(self.db).require_active_membership(
             workspace_id,
             user_id,
@@ -448,12 +474,16 @@ class SessionService:
             workspace_id,
             user_id,
         )
-        return self.repo.list_accessible(
+        rows = self.repo.list_accessible(
             user_id,
             workspace_id,
             department_scope_ids=department_scope_ids,
             group_ids=[group.id for group in groups],
         )
+        return [
+            (session, derive_session_status(session.lifecycle, turn_status, end_reason))
+            for session, turn_status, end_reason in rows
+        ]
 
     def check_access(
         self,
@@ -599,7 +629,8 @@ class SessionService:
     ) -> SessionRecord:
         """归档指定会话。提交交给工作单元网关统一处理。"""
         session = self.require_write_access(session_id, actor_user_id, workspace_id)
-        self.repo.update_status(session, "archived")
+        session.lifecycle = "archived"
+        self.repo.touch(session)
         return session
 
     def rename(
@@ -630,7 +661,7 @@ class SessionService:
         if session is None:
             raise AgentException.message("会话不存在")
         options = {key: value for key, value in changes.items() if key != "title"}
-        if options and session.status not in {"idle", "created", "failed"}:
+        if options and self.status_of(session) not in {"idle", "failed"}:
             raise AgentException.message("会话执行或等待交互期间不能修改模型选项", status_code=409)
 
         if "title" in changes:
@@ -798,16 +829,16 @@ class SessionService:
         return turn
 
     def queue_decided_turn(self, turn: SessionTurnRecord) -> tuple[WakeHint, ...]:
-        """人工交互已决定（§11.2）：轮次回到待认领（status queued，阶段保留 awaiting_interaction），会话回到执行中，
-        返回它的唤醒提示；调度器认领后由执行体在锁外接着执行本批工具。调用方已锁住轮次行。"""
+        """人工交互已决定（§11.2）：轮次回到待认领（status queued，阶段保留 awaiting_interaction），会话随之派生为
+        执行中，返回它的唤醒提示；调度器认领后由执行体在锁外接着执行本批工具。调用方已锁住轮次行。"""
         if turn.status != "awaiting_interaction":
             raise AgentException.message(
                 "人工交互对应的轮次不可恢复", {"turn_status": turn.status}
             )
         self.repo.update_turn_status(turn, "queued")
         session = self.get_required(turn.session_id)
-        if session.status != "archived":
-            self.repo.update_status(session, "running")
+        if session.lifecycle != "archived":
+            self.repo.touch(session)
         return (WakeHint("turn", turn.id),)
 
     def latest_turn_id(self, session_id: int) -> UUID | None:
@@ -847,7 +878,7 @@ class SessionService:
         turn_id, wake = self._ensure_lead_turn(session)
         if turn_id is None:
             raise AgentException.message(
-                "会话当前不可执行", {"status": session.status}, status_code=409
+                "会话当前不可执行", {"status": self.status_of(session)}, status_code=409
             )
         # 没提交的选项沿用会话当前值，照旧每次按工作区重新解析供应商并校验（与入队之前的准入一致）。
         self.apply_model_options(session, user_id, workspace_id, model_options or {})
@@ -907,7 +938,7 @@ class SessionService:
         view = None
         extra: dict[str, Any] = {}
         if session is not None:
-            view = session_view(session)
+            view = self.view(session)
             extra = dict(view.extra or {})
         if values.provider_override is not None:
             extra["model_provider_override"] = values.provider_override
@@ -994,11 +1025,11 @@ class SessionService:
         session = self.get_required(session_id)
         if session.user_id != user_id or session.workspace_id != workspace_id:
             raise AgentException.message("会话不属于当前用户或工作区")
-        if session.status == "archived":
+        if session.lifecycle == "archived":
             # 准入在推流前完成,冲突需以 HTTP 409 返回给客户端。
             raise AgentException.message(
                 "会话当前不可执行",
-                {"status": session.status},
+                {"status": "archived"},
                 status_code=409,
             )
         if agent_id is not None and agent_id != session.agent_id:
@@ -1044,12 +1075,12 @@ class SessionService:
         )
 
     def _open_turn(self, session: SessionRecord, turn_id: UUID) -> UUID | None:
-        """认领未消费输入作起始消息，建 queued 回合（会话进入 running）；没有可认领的输入时返回 None。
+        """认领未消费输入作起始消息，建 queued 回合（会话随之派生为 running）；没有可认领的输入时返回 None。
 
         纯队友输入在会话不收队友消息（Workflow、极速模式）、已归档或自动回合数到上限时停放（§8.4），
         等用户下次发言建的回合一并认领。同会话已有活跃回合时插入撞写者槽，抛 IntegrityError。
         """
-        if session.status == "archived":
+        if session.lifecycle == "archived":
             return None
         team = _accepts_team_mail(session) and (
             self.repo.has_pending_input(session.id)
@@ -1062,7 +1093,7 @@ class SessionService:
         turn = self.repo.insert_queued_turn(turn_id, session, message.id, claimed.origin)
         self.repo.bind_message_to_turn(message, turn.id)
         self._consume(claimed, turn.id, message.id)
-        self.repo.update_status(session, "running")
+        self.repo.touch(session)
         return turn.id
 
     def input_turn(self, input_id: int) -> UUID | None:
@@ -1436,7 +1467,8 @@ class SessionService:
     ) -> tuple[SessionRecord, SessionTurnRecord]:
         """锁住轮次行（FOR UPDATE）并确认租约仍属于 owner,供执行方提交终态前隔离。
 
-        只锁轮次行、不锁会话行：所有终态都先锁轮次、再写会话状态，与终态脚本、取消、调度器认领的加锁顺序一致。
+        只锁轮次行、不锁会话行：所有终态都先锁轮次、再刷新会话的最后活跃时间，与终态脚本、取消、调度器认领的
+        加锁顺序一致。
         """
         turn = self.repo.get_turn_for_update(turn_id)
         if turn is None or turn.session_id != session_id or turn.lease_owner != owner:
@@ -1450,7 +1482,7 @@ class SessionService:
         owner: str,
         *,
         partial: list[MessageDraft] | None = None,
-        interrupted_session_status: str = "failed",
+        cancelled: bool = False,
         hand_back: bool = False,
     ) -> TurnTermination | None:
         """持有者收尾:为 run_end 分配 offset;仍是 running 时按中断收尾,或交还租约。
@@ -1459,7 +1491,8 @@ class SessionService:
         其他进程的调度器随即按最后提交的阶段续跑(§6.3)。
         其余仍是 running 说明执行被取消或中途退出:执行体按步落库,同一事务里只补写落库水位之后的在途内容(partial),
         再给悬空的 tool_use 补配对结果、账本里执行中的记录改 unknown,轮次 interrupted
-        (用户取消时会话 idle、终态原因 user_cancelled;其余会话 failed、终态原因 failed),有未消费输入时建后继回合。
+        (cancelled 即用户取消,终态原因 user_cancelled,会话派生为 idle;其余终态原因 failed,会话派生为 failed),
+        有未消费输入时建后继回合。
         租约在 run_end 写入 Stream 之后才由 release_turn_lease 清除,
         保证下一次执行的事件一定排在本次 run_end 之后。
         """
@@ -1470,7 +1503,6 @@ class SessionService:
         wake: tuple[WakeHint, ...] = ()
         status = turn.status
         if turn.status == "running":
-            cancelled = interrupted_session_status == "idle"
             self._save_partial(turn, partial or [])
             self._pair_dangling(turn, cancelled=cancelled)
             reason = "user_cancelled" if cancelled else "failed"
@@ -1482,7 +1514,7 @@ class SessionService:
             status = "awaiting_interaction"
             wake = (WakeHint("turn", turn.id),)
         offset = self.reserve_turn_offsets(turn_id, owner, 1)
-        return TurnTermination(turn.id, session.id, status, session.status, offset, wake)
+        return TurnTermination(turn.id, session.id, status, self.status_of(session), offset, wake)
 
     def _save_partial(self, turn: SessionTurnRecord, drafts: list[MessageDraft]) -> None:
         """按顺序补写取消时在途的消息:在锁内读落库水位,不大于水位的已经落库,丢弃(§13.2)。
@@ -1532,7 +1564,7 @@ class SessionService:
         """用户取消的后半段:清除租约并为 run_end 分配 offset。
 
         running → 补写落库水位之后的 partial(在途内容)、悬空的 tool_use 补「已取消」结果、
-        turn=interrupted(终态原因 user_cancelled)、会话=idle,与前半段同一事务;还没被认领的 queued 轮次
+        turn=interrupted(终态原因 user_cancelled,会话派生为 idle),与前半段同一事务;还没被认领的 queued 轮次
         直接 interrupted;停止不停放队列:
         有未消费输入时同一事务建后继回合(P1)。已 completed 但仍在收尾等情况只停止执行,不改业务状态,
         partial 不写。持有者此后提交终态时会在 lock_owned_turn 处被隔离,不会重复写入。
@@ -1548,7 +1580,9 @@ class SessionService:
         wake: tuple[WakeHint, ...] = ()
         if turn.status in {"running", "queued"}:
             wake = self._close_turn(session, turn, "interrupted", "user_cancelled")
-        return TurnTermination(turn.id, session.id, turn.status, session.status, offset, wake)
+        return TurnTermination(
+            turn.id, session.id, turn.status, self.status_of(session), offset, wake
+        )
 
     def complete_workflow_turn(
         self,
@@ -1584,7 +1618,7 @@ class SessionService:
 
     def cancel_interaction_turn(self, turn_id: UUID) -> tuple[WakeHint, ...]:
         """人工交互被取消（取消暂停点、取消提问）：本批里其余悬空的 tool_use 补「已取消」配对（I8，目标调用已由
-        调用方写了结果），轮次 interrupted（终态原因 interaction_cancelled）、会话回到 idle；有未消费输入
+        调用方写了结果），轮次 interrupted（终态原因 interaction_cancelled，会话派生为 idle）；有未消费输入
         （等待审批期间排队的发言）时建后继回合。返回后继的唤醒提示。"""
         turn = self.repo.get_turn_for_update(turn_id)
         if turn is None:
@@ -1610,7 +1644,7 @@ class SessionService:
         offset = self.repo.clear_turn_lease(turn.id, reserve_offset=True, closing=closing)
         if offset is None:
             raise AgentException.message("交互轮次不存在", status_code=404)
-        return TurnTermination(turn.id, session.id, turn.status, session.status, offset)
+        return TurnTermination(turn.id, session.id, turn.status, self.status_of(session), offset)
 
     def _close_turn(
         self,
@@ -1620,8 +1654,9 @@ class SessionService:
         end_reason: str,
         completed_message_id: int | None = None,
     ) -> tuple[WakeHint, ...]:
-        """轮次走到终态的唯一写法：先锁轮次行（FOR UPDATE，与入队握手的 KEY SHARE 冲突，§8.3），写终态与会话
-        状态，再在同一事务里认领未消费输入建后继回合。终态原因不影响后继判断（停止不停放队列，P1）。"""
+        """轮次走到终态的唯一写法：先锁轮次行（FOR UPDATE，与入队握手的 KEY SHARE 冲突，§8.3），写终态（会话的
+        运行态随之派生）、刷新会话的最后活跃时间，再在同一事务里认领未消费输入建后继回合。终态原因不影响后继判断
+        （停止不停放队列，P1）。"""
         # 局部导入：interaction.service、team.service 顶层导入了本模块，改顶层会成环。
         from interaction.service import InteractionService
         from team.service import TeamService
@@ -1636,8 +1671,8 @@ class SessionService:
         InteractionService(self.db).end_turn_suspensions(turn.id)
         # 其下还在 running 的子运行（一次性子代理、Workflow 成员）随根运行终结（§13.1）。
         TeamService(self.db).interrupt_subagent_runs(turn.id)
-        if session.status != "archived":
-            self.repo.update_status(session, _SESSION_STATUS_AFTER[end_reason])
+        if session.lifecycle != "archived":
+            self.repo.touch(session)
         return self._open_successor(session, turn.id)
 
     # ---- lead 回合的执行体（docs/short-transaction-design.md §6.2）：经 runtime/scripts/turn.py 的事务脚本 ----
@@ -1653,7 +1688,7 @@ class SessionService:
             for message in self.repo.list_turn_messages(turn.id)
         )
         return TurnStart(
-            session=session_view(session),
+            session=self.view(session),
             turn=turn_view(turn),
             phase=turn.phase,
             attempt=turn.attempt,
@@ -1721,14 +1756,14 @@ class SessionService:
         return True
 
     def suspend_turn(self, session_id: int, turn_id: UUID) -> SessionRecord:
-        """挂起等人：会话与轮次进入 awaiting_interaction，阶段同值；返回会话。
+        """挂起等人：轮次进入 awaiting_interaction（会话随之派生为同值），阶段同值；返回会话。
 
         挂起是一次干净的停顿（状态已提交、租约随后交还），执行尝试次数清零：恢复后的认领从头计数，
         审批多的回合不会因累计的认领次数被误判为反复崩溃（crash_loop）。
         """
         session = self.get_required(session_id)
         turn = self.get_turn_required(turn_id)
-        self.repo.update_status(session, "awaiting_interaction")
+        self.repo.touch(session)
         self.repo.update_turn_status(turn, "awaiting_interaction")
         self.repo.set_turn_phase(turn_id, "awaiting_interaction")
         turn.attempt = 0
@@ -1883,14 +1918,16 @@ class SessionService:
         wake = self._close_turn(session, turn, status, end_reason)
         offset = self.repo.clear_turn_lease(turn.id, reserve_offset=True)
         assert offset is not None
-        return TurnTermination(turn.id, session.id, turn.status, session.status, offset, wake)
+        return TurnTermination(
+            turn.id, session.id, turn.status, self.status_of(session), offset, wake
+        )
 
     def _release_stale_interaction(self, turn: SessionTurnRecord) -> TurnTermination:
         """挂起已提交、持有者写出 run_end 之前失联：挂起本来就不该持租约，清掉它并为补写的 run_end 分配 offset。"""
         session = self.get_required(turn.session_id)
         offset = self.repo.clear_turn_lease(turn.id, reserve_offset=True)
         assert offset is not None
-        return TurnTermination(turn.id, session.id, turn.status, session.status, offset)
+        return TurnTermination(turn.id, session.id, turn.status, self.status_of(session), offset)
 
     def get_turn_execution(self, turn_id: UUID) -> TurnExecutionState | None:
         """读取轮次的业务状态与执行状态;轮次不存在时返回 None。"""
@@ -1978,7 +2015,7 @@ def check_message_target(db: Session, request: MessageRequest) -> int | None:
 def list_sessions(db: Session, user_id: int, workspace_id: int) -> list[SessionResponse]:
     """当前工作区内由所有权、可见性或共享范围授予读取权的会话。"""
     sessions = SessionService(db).list_accessible(user_id, workspace_id)
-    return [SessionResponse.model_validate(item) for item in sessions]
+    return [SessionResponse.of(session, status) for session, status in sessions]
 
 
 def check_read_access(db: Session, session_id: int, user_id: int, workspace_id: int) -> None:
@@ -2035,8 +2072,9 @@ def archive_session(
     user_id: int,
     workspace_id: int,
 ) -> SessionResponse:
-    session = SessionService(db).archive(session_id, user_id, workspace_id)
-    return SessionResponse.model_validate(session)
+    service = SessionService(db)
+    session = service.archive(session_id, user_id, workspace_id)
+    return SessionResponse.of(session, service.status_of(session))
 
 
 def update_session(
@@ -2047,8 +2085,9 @@ def update_session(
     changes: dict[str, Any],
 ) -> SessionResponse:
     """改标题或模型选项；changes 只含客户端显式提交的字段。"""
-    session = SessionService(db).update_options(session_id, user_id, workspace_id, changes)
-    return SessionResponse.model_validate(session)
+    service = SessionService(db)
+    session = service.update_options(session_id, user_id, workspace_id, changes)
+    return SessionResponse.of(session, service.status_of(session))
 
 
 def delete_session(db: Session, session_id: int, user_id: int, workspace_id: int) -> None:

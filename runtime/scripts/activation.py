@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from agent.service import AgentDefinitionService, AgentRuntimeConfig
 from harness.app.uow_port import Outcome
-from session.service import SessionService, SessionView, session_view
+from session.service import SessionService, SessionView
 from team.service import (
     ActivationClaims,
     ActivationState,
@@ -148,7 +148,7 @@ def read_teammate_source(
     if agent_id is not None:
         agent = AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)
     return TeammateSource(
-        session=session_view(sessions.get_required(session_id)),
+        session=sessions.view(sessions.get_required(session_id)),
         latest_turn_id=sessions.latest_turn_id(session_id),
         agent=agent,
     )

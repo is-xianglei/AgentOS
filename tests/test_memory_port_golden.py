@@ -32,6 +32,10 @@ task_snapshot；终态脚本在同一事务里收尾轮次还没完结的暂停�
 Team 名单）从「运行时会话里读、读完 db.rollback」改为一个读脚本 read_turn_config（journal 里 db.rollback 一条换成
 uow.read read_turn_config 一条，位置提前到它所读的数据之前）；替身随之删去运行时的数据库会话替身 _FakeDb。
 记忆的观测（召回与继承的查询参数、系统指令与消息、入队参数）不变。
+§18 第 12 步按同一条重新生成主 Agent 情况：会话表只存生命周期，运行态由最近一轮派生（§6.1）。会话替身改存 lifecycle，
+status 换成按最近一轮派生的只读属性（与 SessionService.status_of 同一个函数，观测里的最终会话状态就是接口看到的值）；
+仓储的 update_status 换成只刷新最后活跃时间的 touch（journal 里 session.update_status 一条换成 session.touch 一条），
+派生读一次最近一轮（journal 多出 session.latest_turn_state）。记忆的观测与最终状态不变。
 """
 
 import hashlib
@@ -75,7 +79,7 @@ from core.wake import WakeHint
 from runtime.subagent import TeammateLaunch
 from runtime.teammate import ActivationRef
 from session.repository import SessionRepository
-from session.service import SessionService, TurnContext
+from session.service import SessionService, TurnContext, derive_session_status
 from skill.service import SkillService
 from task.service import TaskService
 from team.service import (
@@ -377,6 +381,16 @@ class _MemoryScript:
     inline_error: bool = False
 
 
+class _SessionRow(SimpleNamespace):
+    """会话替身：与会话表一样只存生命周期；status 只读，按最近一轮派生（与 SessionService.status_of 同一个函数），
+    观测里的最终会话状态因此就是接口看到的值。latest_turn 是本世界唯一的轮次。"""
+
+    @property
+    def status(self) -> str:
+        turn = self.latest_turn
+        return derive_session_status(self.lifecycle, turn.status, getattr(turn, "end_reason", None))
+
+
 @dataclass
 class _World:
     """一种情况的全部替身状态：会话与轮次、已冻结的召回结果，以及按发生顺序记下的副作用。"""
@@ -407,10 +421,10 @@ def _frozen_record(rendered_memories: str) -> SimpleNamespace:
 
 def _main_world(case: MainCase) -> _World:
     status = "awaiting_interaction" if case.resume else "running"
-    session = SimpleNamespace(
+    session = _SessionRow(
         id=_SESSION_ID,
         title="周报",
-        status=status,
+        lifecycle="active",
         user_id=case.session_user_id,
         workspace_id=_WORKSPACE_ID,
         agent_id=None,
@@ -435,7 +449,9 @@ def _main_world(case: MainCase) -> _World:
         lease_owner=_OWNER,
         phase="awaiting_interaction" if case.resume else "preparing",
         attempt=1,
+        end_reason=None,
     )
+    session.latest_turn = turn
     world = _World(session=session, turn=turn)
     if case.frozen_before:
         world.contexts[_TURN_ID] = _frozen_record(_FROZEN_MEMORIES)
@@ -813,10 +829,14 @@ class _Fakes:
         self.world.record("session.lock_owned_turn", turn_id=turn_id, owner=owner)
         return self.world.session, self.world.turn
 
-    def update_session_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
-        self.world.record("session.update_status", status=status)
-        session.status = status
+    def touch_session(self, session: SimpleNamespace) -> SimpleNamespace:
+        self.world.record("session.touch")
         return session
+
+    def latest_turn_state(self, session_id: int) -> tuple[str, str | None] | None:
+        """派生会话运行态读最近一轮：本世界只有一个轮次。"""
+        self.world.record("session.latest_turn_state")
+        return self.world.turn.status, getattr(self.world.turn, "end_reason", None)
 
     def turn_context(self, turn_id: UUID, rendered_memories: str | None = None) -> TurnContext:
         self.world.record("session.turn_context", rendered_memories=rendered_memories)
@@ -1129,7 +1149,8 @@ def _install(
         "runtime_model_options",
     ):
         monkeypatch.setattr(SessionService, name, getattr(fakes, name))
-    monkeypatch.setattr(SessionRepository, "update_status", fakes.update_session_status)
+    monkeypatch.setattr(SessionRepository, "touch", fakes.touch_session)
+    monkeypatch.setattr(SessionRepository, "latest_turn_state", fakes.latest_turn_state)
     for name in (
         "list_turn_messages",
         "turn_watermark",
@@ -1194,7 +1215,6 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
         if case.resume:
             # 决定已由决定脚本在请求里提交（回合回到待认领、会话回到执行中，工作单元的观测由 react_loop 黄金
             # 固化），调度器认领后回合进入 running、阶段 tools。
-            world.session.status = "running"
             world.turn.status, world.turn.phase = "running", "tools"
             await runtime._produce_interaction(_SESSION_ID, _TURN_ID)
         else:

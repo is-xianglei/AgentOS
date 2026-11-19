@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
 
 import database.engine  # noqa: F401  副作用注册全部映射与全局软删过滤
 from agent.models import AgentRecord
@@ -37,6 +38,7 @@ from runtime import team as team_module
 from session.models import SessionRecord, SessionTurnRecord
 from team.models import TeamActivationRecord, TeamMemberRecord, TeamMessageRecord, TeamRecord
 from team.repository import TeamRepository
+from team.schemas import TeamMemberResponse
 from team.service import TeamService
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
 from tests.fixtures.harness_factory import harness_for_tests, make_agent_runtime
@@ -168,9 +170,6 @@ async def _start_team_session(env: SimpleNamespace) -> int:
     assert handle.input_id is None
     async with env.shared.session() as db:
         await db.execute(
-            update(SessionRecord).where(SessionRecord.id == handle.session_id).values(status="idle")
-        )
-        await db.execute(
             update(SessionTurnRecord)
             .where(SessionTurnRecord.id == handle.turn_id)
             .values(status="interrupted")
@@ -179,11 +178,17 @@ async def _start_team_session(env: SimpleNamespace) -> int:
     return handle.session_id
 
 
-async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberRecord:
+async def _member(shared: _Shared, session_id: int, name: str) -> TeamMemberResponse:
+    """成员的接口形状：状态由生命周期与激活派生。"""
     async with shared.session() as db:
-        member = await RunSyncProxy(db, TeamRepository).lock_member(session_id, name)
-        assert member is not None
-        return member
+
+        def read(sync_db: Session) -> TeamMemberResponse:
+            team = TeamService(sync_db)
+            member = team.repo.lock_member(session_id, name)
+            assert member is not None
+            return team.member_responses([member])[0]
+
+        return await db.run_sync(read)
 
 
 async def _session_count(env: SimpleNamespace) -> int:
@@ -218,7 +223,11 @@ async def test_start_seeds_team_and_idle_roster_members(
             "user",
             str(env.user_id),
         )
-        members = await RunSyncProxy(db, TeamService).list_members(session_id)
+        members = await db.run_sync(
+            lambda sync_db: (service := TeamService(sync_db)).member_responses(
+                service.list_members(session_id)
+            )
+        )
         assert [
             (m.name, m.role, m.agent_id, m.agent_type, m.prompt, m.status) for m in members
         ] == [
@@ -394,9 +403,6 @@ async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_
     session_id = handle.session_id
     team.extra_sessions.add(session_id)
     async with team.sessions() as db:
-        await db.execute(
-            update(SessionRecord).where(SessionRecord.id == session_id).values(status="idle")
-        )
         # 首个 lead 回合已经结束：轮次离开写者槽，后面的自动回合才能起。
         await db.execute(
             update(SessionTurnRecord)
@@ -428,11 +434,13 @@ async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_
     assert [(row.status, row.error_message, row.name) for row in activations] == [
         ("completed", None, "writer")
     ]
-    members = await team.rows(
-        "SELECT name, status, activation_id FROM team_members WHERE session_id = :s ORDER BY id",
-        s=session_id,
-    )
-    assert [(row.name, row.status) for row in members] == [
+    async with team.sessions() as db:
+        members = await db.run_sync(
+            lambda sync_db: (service := TeamService(sync_db)).member_responses(
+                service.list_members(session_id)
+            )
+        )
+    assert [(member.name, member.status) for member in members] == [
         ("writer", "idle"),
         ("editor", "idle"),
         ("reviewer", "idle"),
@@ -523,7 +531,7 @@ async def test_shutdown_roster_member_is_revived_only_by_lead_message(
         await db.execute(
             update(TeamMemberRecord)
             .where(TeamMemberRecord.session_id == session_id, TeamMemberRecord.name == "writer")
-            .values(status="shutdown", autonomous_cycles=8)
+            .values(lifecycle="shutdown", autonomous_cycles=8)
         )
         await db.commit()
 
@@ -539,7 +547,11 @@ async def test_shutdown_roster_member_is_revived_only_by_lead_message(
     (wake,) = delivery.wake
     assert isinstance(wake, WakeHint) and wake.kind == "activation"
     writer = await _member(env.shared, session_id, "writer")
-    assert (writer.status, writer.autonomous_cycles) == ("working", 0)
+    async with env.shared.session() as db:
+        cycles = await db.scalar(
+            select(TeamMemberRecord.autonomous_cycles).where(TeamMemberRecord.id == writer.id)
+        )
+    assert (writer.status, cycles) == ("working", 0)
     async with env.shared.session() as db:
         mails = await RunSyncProxy(db, TeamRepository).claim_unread(session_id, "writer")
         unread = [m.content for m in mails]

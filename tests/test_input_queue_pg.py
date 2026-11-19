@@ -45,7 +45,7 @@ from session.service import (
 from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.lead_turns import start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg, team_pg_env
+from tests.fixtures.team_pg import TeamPg, session_status, team_pg_env
 from tools.service import LedgerCall, ToolService
 from workspace.models import WorkspaceMemberRecord
 
@@ -898,10 +898,7 @@ async def test_dangling_never_replay_tool_turns_needs_attention(env) -> None:
     turn = await _turn(env, turn_id)
     assert (turn.status, turn.end_reason) == ("needs_attention", "needs_attention")
     assert llm.contexts == []
-    session_status = await env.scalar(
-        "SELECT status FROM sessions WHERE id = :s", s=env.session_id
-    )
-    assert session_status == "failed"
+    assert await session_status(env.engine, env.session_id) == "failed"
     result = await env.scalar(
         "SELECT content FROM session_messages WHERE turn_id = :t AND role = 'tool'", t=turn_id
     )

@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -30,11 +31,17 @@ class TeamMemberResponse(BaseModel):
     )
     prompt: str | None = Field(default=None, description="成员初始任务提示")
     activation_id: UUID | None = Field(default=None, description="最近一次激活ID")
-    # 注意: history 是大文本对话历史,不放进默认 response 以免污染列表输出。
     created_at: datetime = Field(description="创建时间")
     updated_at: datetime = Field(description="更新时间")
 
     model_config = {"from_attributes": True}
+
+    @classmethod
+    def of(cls, member: Any, *, status: str, activation_id: UUID | None) -> TeamMemberResponse:
+        """成员表上的字段加派生的状态与最近一次激活：表只存生命周期（TeamService.list_members_for_user）。"""
+        derived = {"status": status, "activation_id": activation_id}
+        values = {name: getattr(member, name) for name in cls.model_fields if name not in derived}
+        return cls.model_validate({**values, **derived})
 
 
 class TeamMessageResponse(BaseModel):

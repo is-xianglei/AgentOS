@@ -361,9 +361,7 @@ async def test_sse_subscription_holds_no_transaction_while_following(
     account = await http.register(f"uowsse-{_suffix()}")
     user_id, workspace_id = account["user"]["id"], account["workspace_id"]
     async with env.sessions() as db:
-        session = SessionRecord(
-            title="订阅", status="idle", user_id=user_id, workspace_id=workspace_id
-        )
+        session = SessionRecord(title="订阅", user_id=user_id, workspace_id=workspace_id)
         db.add(session)
         await db.commit()
         session_id = session.id
@@ -460,7 +458,6 @@ async def _own_session(env: TeamPg, account: dict[str, Any]) -> int:
     async with env.sessions() as db:
         session = SessionRecord(
             title="准入",
-            status="idle",
             user_id=account["user"]["id"],
             workspace_id=account["workspace_id"],
         )

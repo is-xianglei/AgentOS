@@ -82,7 +82,7 @@ async def pg() -> AsyncIterator[SimpleNamespace]:
                 ),
             ]
         )
-        chat = SessionRecord(title="t", status="idle", user_id=member.id, workspace_id=workspace.id)
+        chat = SessionRecord(title="t", user_id=member.id, workspace_id=workspace.id)
         session.add(chat)
         await session.flush()
         yield SimpleNamespace(

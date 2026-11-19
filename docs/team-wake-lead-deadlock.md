@@ -131,6 +131,7 @@ order by xact_start;
 > 第 8 步起人工交互路径不再锁会话行互斥（`lock_required` 删除），决定与取消先锁轮次行；
 > `test_child_row_insert_does_not_block_session_state_locks` 随之改为断言 `lock_interaction_turn`（FOR UPDATE）与
 > `lock_owned_turn` 不被子表插入的 KEY SHARE 挡住。
+> 第 12 步起会话表只存生命周期（active / archived），运行态由最近一轮派生，会话行不再承担状态机，也没有路径为改状态锁它。
 
 - `runtime/team.py:249` `_wake_in_background`：`spawn`、`send` 提交投递后把 `_after_delivery` 交给后台任务，工具立即返回，
   「开着事务等另一个事务」这条 Python 里的边没有了。
@@ -139,7 +140,9 @@ order by xact_start;
 - `runtime/team.py:68` `wait_pending_wakes`：等本进程全部后台唤醒（含等待期间新登记的），超时取消剩余的。
   `main.py:74` 关停时在 `shutdown_executions()` 之后调用，时限与执行的关停相同（`LOCAL_STOP_TIMEOUT_SECONDS`，5 秒）；
   测试也用它等唤醒。被取消的唤醒不丢消息，消息已在收件箱里，由其他进程或重启后的兜底补上。
-- 没采用「登记后等调用方提交再唤醒」：lead 回合的事务贯穿整个回合，推迟到提交会让队友直到 lead 回合结束才开工。
+- 没采用「登记后等调用方提交再唤醒」：当时 lead 回合的事务贯穿整个回合，推迟到提交会让队友直到 lead 回合结束才开工。
+  持久化执行之后这个前提不存在了：lead 回合每一步都是短事务，团队写工具与调用记录同一次提交，唤醒以提示在提交后交给调度器
+  （docs/short-transaction-design.md §5.5、§7.3）。
 - `_run_activation`、`_fail_before_start`、`sweep` 和 lead 回合收尾之后的唤醒本来就在事务之外，仍然同步 await。
 
 ### 8.3 会话行锁改为 FOR NO KEY UPDATE

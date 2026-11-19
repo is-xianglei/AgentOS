@@ -122,7 +122,7 @@ class InMemoryUnitOfWork:
         return SessionView(
             id=session.id,
             title=session.title,
-            status=session.status,
+            status=await self.store.status_of(session_id),
             user_id=session.user_id or 0,
             workspace_id=session.workspace_id or 0,
             mode_slug=session.mode_slug,
@@ -339,7 +339,7 @@ class InMemoryUnitOfWork:
             suspension, created = await self.interactions.continue_suspension_with_request(
                 request.existing_suspension_id, continuation, create
             )
-        await self._set_status(request.session_id, request.turn_id, "awaiting_interaction")
+        await self._end_turn(request.turn_id, "awaiting_interaction", None)
         interaction = SuspendedInteraction(
             session_id=request.session_id,
             suspension_id=suspension.id,
@@ -399,7 +399,6 @@ class InMemoryUnitOfWork:
         elif normalized.get("updated_input") is not None:
             item["input"] = normalized["updated_input"]
         turn.status = "queued"
-        (await self.store.get_required(turn.session_id)).status = "running"
         return Outcome(decided, wake=(WakeHint("turn", turn.id),))
 
     async def _r_load_interaction_batch(
@@ -455,8 +454,7 @@ class InMemoryUnitOfWork:
     ) -> Outcome[Any]:
         turn = await self.store.get_turn_required(turn_id)
         turn.status, turn.completed_message_id = "completed", completed_message_id
-        session = await self.store.get_required(session_id)
-        session.status = "idle"
+        turn.end_reason = "completed"
         ticket = None
         if memory is not None:
             ticket = memory.on_turn_completed(self.sync, memory_turn)
@@ -464,7 +462,7 @@ class InMemoryUnitOfWork:
 
     async def _w_fail_turn(self, session_id: int, turn_id: UUID) -> Outcome[None]:
         await self._pair_dangling(session_id, turn_id, None)
-        await self._set_status(session_id, turn_id, "failed")
+        await self._end_turn(turn_id, "failed", "failed")
         return Outcome(None)
 
     async def _w_abandon_turn(
@@ -474,9 +472,7 @@ class InMemoryUnitOfWork:
         uncertain_tool_use_id: str,
     ) -> Outcome[None]:
         await self._pair_dangling(session_id, turn_id, uncertain_tool_use_id)
-        turn = await self.store.get_turn_required(turn_id)
-        turn.status = "needs_attention"
-        (await self.store.get_required(session_id)).status = "failed"
+        await self._end_turn(turn_id, "needs_attention", "needs_attention")
         return Outcome(None)
 
     # ---- 工具调用的账本与结果行 ----
@@ -656,10 +652,10 @@ class InMemoryUnitOfWork:
             )
             await self.store.add_message(session_id, "tool", result.to_content(), turn_id=turn_id)
 
-    async def _set_status(self, session_id: int, turn_id: UUID, status: str) -> None:
+    async def _end_turn(self, turn_id: UUID, status: str, end_reason: str | None) -> None:
+        """轮次进入挂起或终态（会话的运行态随之派生）；挂起没有终态原因。"""
         turn = await self.store.get_turn_required(turn_id)
-        turn.status = status
-        (await self.store.get_required(session_id)).status = status
+        turn.status, turn.end_reason = status, end_reason
 
     def _snapshot_id(self, session_id: int) -> int | None:
         latest = None
@@ -764,7 +760,7 @@ class InMemoryUnitOfWork:
         )
         turn = await self.store.get_turn_required(turn_id)
         turn.status, turn.completed_message_id = "completed", message.id
-        (await self.store.get_required(session_id)).status = "idle"
+        turn.end_reason = "completed"
         return Outcome(None)
 
     async def _w_end_workflow_turn(
@@ -773,8 +769,7 @@ class InMemoryUnitOfWork:
         for run in self.subagent_runs.values():
             if run.parent.run_id == turn_id and run.status == "running":
                 run.status = "interrupted"
-        turn = await self.store.get_turn_required(turn_id)
-        turn.status = "needs_attention" if end_reason == "needs_attention" else "failed"
-        (await self.store.get_required(session_id)).status = "failed"
+        status = "needs_attention" if end_reason == "needs_attention" else "failed"
+        await self._end_turn(turn_id, status, end_reason)
         return Outcome(None)
 

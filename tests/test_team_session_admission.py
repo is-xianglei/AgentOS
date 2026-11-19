@@ -190,7 +190,7 @@ async def test_agent_service_rejects_team_with_agent_or_workflow(kwargs: dict[st
 @dataclass
 class _FakeSession:
     id: int = 10
-    status: str = "idle"
+    lifecycle: str = "active"
     user_id: int = 3
     workspace_id: int = _WORKSPACE_ID
     agent_id: int | None = None
@@ -208,10 +208,6 @@ class _FakeSessionRepo:
 
     def get_for_update(self, session_id: int) -> _FakeSession | None:
         return self.session
-
-    def update_status(self, session: _FakeSession, status: str) -> _FakeSession:
-        session.status = status
-        return session
 
     def create(self, **fields: Any) -> _FakeSession:
         self.created.append(fields)
@@ -255,8 +251,8 @@ async def test_prepare_new_team_session_writes_team_definition_id() -> None:
 
     assert repo.created[0]["team_definition_id"] == 5
     assert repo.created[0]["agent_id"] is None and repo.created[0]["workflow_id"] is None
-    # 会话状态由入队握手建出的回合决定（running），取会话这一步不改。
-    assert (session.team_definition_id, session.status) == (5, "idle")
+    # 会话的运行态由入队握手建出的回合派生，取会话这一步不写会话。
+    assert (session.team_definition_id, session.lifecycle) == (5, "active")
 
 
 @pytest.mark.parametrize("kwargs", [{"agent_id": 1}, {"workflow_id": 8}], ids=["agent", "workflow"])
@@ -281,12 +277,12 @@ async def test_prepare_rejects_switching_team_on_existing_session(session_team: 
         _session_for_message(_session_service(repo), 10, "继续", team_definition_id=5)
 
     assert (exc_info.value.message, exc_info.value.status_code) == ("已有会话不能切换Team", 409)
-    assert repo.session is not None and repo.session.status == "idle"
+    assert repo.session is not None and repo.session.lifecycle == "active"
 
 
 async def test_prepare_existing_team_session_runs_without_rechecking_definition() -> None:
-    """已有 Team 会话带同一个 Team 或不带都放行；执行中（running）同样放行，发言注入活跃回合（P1）。"""
-    repo = _FakeSessionRepo(_FakeSession(team_definition_id=5, status="running"))
+    """已有 Team 会话带同一个 Team 或不带都放行；执行中同样放行（取会话不看运行态），发言注入活跃回合（P1）。"""
+    repo = _FakeSessionRepo(_FakeSession(team_definition_id=5))
     service = _session_service(repo)
 
     first = _session_for_message(service, 10, "继续", team_definition_id=5)

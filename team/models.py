@@ -20,8 +20,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from core.runs import RUN_END_REASONS, RUN_PHASES
 from database.base import Base, json_type, sql_in
 
-# 成员状态：working 有待处理的工作（正在激活或等待认领），idle 空闲等消息，shutdown 已关停。
-MEMBER_STATUSES = ("working", "idle", "shutdown")
+# 成员表只存生命周期：active 在团队里，shutdown 已关停（docs/short-transaction-design.md §6.1）。
+# 接口的成员状态由生命周期与最近一次激活派生：working 有活跃激活（待认领或执行中），idle 空闲等消息，shutdown 已关停。
+MEMBER_LIFECYCLES = ("active", "shutdown")
 # 激活状态：queued 待认领；running 执行中（租约过期的由调度器续跑）；completed 正常转空闲、关停或交给后继激活；
 # failed 出错或执行尝试到上限；interrupted 第 5 步之前被中断的旧激活（此后不再产生）；needs_attention 结果未知、
 # 需要人工处理（§6.1、§6.3）。
@@ -61,10 +62,7 @@ class TeamRecord(Base):
 class TeamMemberRecord(Base):
     __tablename__ = "team_members"
     __table_args__ = (
-        CheckConstraint(
-            "status IN ('working', 'idle', 'shutdown')",
-            name="ck_team_members_status",
-        ),
+        CheckConstraint(sql_in("lifecycle", MEMBER_LIFECYCLES), name="ck_team_members_lifecycle"),
         # 成员要么是内置类型队友（agent_type），要么是 Team 名单里的自建 Agent（agent_id），不能两者都有。
         CheckConstraint(
             "agent_id IS NULL OR agent_type IS NULL",
@@ -87,11 +85,11 @@ class TeamMemberRecord(Base):
     )
     name: Mapped[str] = mapped_column(String(120), index=True, comment="成员名称")
     role: Mapped[str] = mapped_column(String(120), comment="成员角色")
-    status: Mapped[str] = mapped_column(
-        String(32),
-        default="idle",
-        index=True,
-        comment="成员状态: working 有待处理的工作 / idle 空闲等消息 / shutdown 已关停",
+    lifecycle: Mapped[str] = mapped_column(
+        String(16),
+        default="active",
+        server_default="active",
+        comment="生命周期: active 在团队里 / shutdown 已关停;工作中或空闲由激活派生,不存",
     )
     agent_type: Mapped[str | None] = mapped_column(
         String(120),
@@ -105,25 +103,6 @@ class TeamMemberRecord(Base):
         comment="Team名单成员对应的自建Agent ID，内置类型队友为空",
     )
     prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="成员初始任务提示")
-    # 第 5 步起不再读写：历史在 team_member_messages（§10.1），本列在第 12 步删除。
-    history: Mapped[str | None] = mapped_column(
-        Text,
-        nullable=True,
-        comment="成员对话历史 JSON,用于跨请求恢复",
-    )
-    activation_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
-        # 与 team_activations.member_id 互相引用，建表时外键须延后创建。
-        ForeignKey(
-            "team_activations.id",
-            ondelete="SET NULL",
-            use_alter=True,
-            name="fk_team_members_activation_id_team_activations",
-        ),
-        nullable=True,
-        comment="最近一次激活ID,该激活 running 且租约有效时成员不能再被认领",
-    )
-    # 只为团队接口展示最近一次激活；当前激活由写者槽唯一确定，本列在第 12 步删除（§6.1）。
     autonomous_cycles: Mapped[int] = mapped_column(
         Integer,
         default=0,
@@ -214,6 +193,8 @@ class TeamActivationRecord(Base):
             "created_at",
             postgresql_where=text("status = 'queued'"),
         ),
+        # 成员最近一次激活（派生成员状态与团队接口的 activation_id）按创建倒序取第一条，同时承担按成员查激活。
+        Index("ix_team_activations_member_latest", "member_id", "created_at"),
         {"comment": "团队成员激活记录"},
     )
 
@@ -227,7 +208,6 @@ class TeamActivationRecord(Base):
     )
     member_id: Mapped[int] = mapped_column(
         ForeignKey("team_members.id", ondelete="CASCADE"),
-        index=True,
         comment="被激活的成员ID",
     )
     status: Mapped[str] = mapped_column(

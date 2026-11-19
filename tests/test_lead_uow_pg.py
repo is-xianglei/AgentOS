@@ -44,7 +44,13 @@ from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.lead_turns import LeaseTestStore, complete_lead_turn, start_lead_turn
 from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg, idle_in_transaction, open_transactions, team_pg_env
+from tests.fixtures.team_pg import (
+    TeamPg,
+    idle_in_transaction,
+    open_transactions,
+    session_status,
+    team_pg_env,
+)
 from workspace.models import WorkspaceMemberRecord
 
 pytestmark = pytest.mark.anyio
@@ -179,12 +185,15 @@ async def _messages(env: TeamPg, turn_id: uuid.UUID) -> list[tuple[str, Any]]:
 
 
 async def _turn(env: TeamPg, turn_id: uuid.UUID) -> Any:
+    """轮次的状态与执行列，连同会话的派生运行态（session，与会话接口同一口径）。"""
     rows = await env.rows(
-        "SELECT t.status, t.phase, t.attempt, t.end_reason, t.lease_owner, s.status AS session "
-        "FROM session_turns t JOIN sessions s ON s.id = t.session_id WHERE t.id = :t",
+        "SELECT t.status, t.phase, t.attempt, t.end_reason, t.lease_owner, t.session_id "
+        "FROM session_turns t WHERE t.id = :t",
         t=turn_id,
     )
-    return rows[0]
+    row = rows[0]
+    session = await session_status(env.engine, row.session_id)
+    return SimpleNamespace(**row._asdict(), session=session)
 
 
 async def _ledger(env: TeamPg, turn_id: uuid.UUID) -> list[Any]:

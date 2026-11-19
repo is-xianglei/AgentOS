@@ -29,7 +29,13 @@ from runtime.team import team_stream_key
 from session.service import TurnClaim
 from team.service import TeamService, successor_activation_id
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg, apply_tool, member_activation, team_pg_env
+from tests.fixtures.team_pg import (
+    TeamPg,
+    apply_tool,
+    member_activation,
+    member_status,
+    team_pg_env,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -100,12 +106,8 @@ async def _activation_rows(env: TeamPg) -> list[Any]:
     )
 
 
-async def _member_status(env: TeamPg, name: str = "writer") -> str:
-    return await env.scalar(
-        "SELECT status FROM team_members WHERE session_id = :s AND name = :n",
-        s=env.session_id,
-        n=name,
-    )
+async def _member_status(env: TeamPg, name: str = "writer") -> str | None:
+    return await member_status(env, name)
 
 
 async def test_spawn_hint_launches_activation_then_member_idles_and_lead_is_woken(env) -> None:

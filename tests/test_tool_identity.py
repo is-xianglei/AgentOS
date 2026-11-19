@@ -51,6 +51,9 @@ class _RecordingTeamService:
         self.calls["spawn"] = kwargs
         return SimpleNamespace(), SimpleNamespace(wake=())
 
+    def member_responses(self, members: list[Any]) -> list[Any]:
+        return [_Dumped() for _ in members]
+
     def send(self, session_id: int, **kwargs: Any) -> Any:
         self.calls["send"] = kwargs
         return SimpleNamespace(messages=(SimpleNamespace(),), wake=())
@@ -60,9 +63,6 @@ class _RecordingTeamService:
 def team_service(monkeypatch: pytest.MonkeyPatch) -> type[_RecordingTeamService]:
     _RecordingTeamService.calls = {}
     monkeypatch.setattr(team_tools, "TeamService", _RecordingTeamService)
-    monkeypatch.setattr(
-        team_tools.TeamMemberResponse, "model_validate", staticmethod(lambda value: _Dumped())
-    )
     monkeypatch.setattr(
         team_tools.TeamMessageResponse, "model_validate", staticmethod(lambda value: _Dumped())
     )

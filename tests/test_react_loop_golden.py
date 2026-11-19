@@ -41,6 +41,10 @@ db.commit 换成逐个工作单元的记账（回合围栏、阶段推进、工�
 Team 名单）从「运行时会话里读、读完 db.rollback」改为一个读脚本 read_turn_config（journal 里 db.rollback 一条换成
 uow.read read_turn_config 一条，位置提前到它所读的数据之前）；替身随之删去运行时的数据库会话替身 _FakeDb。
 发给模型的请求、事件、日志、工具记录与返回值逐字不变。
+§18 第 12 步按同一条重新生成主 Agent 情况：会话表只存生命周期，运行态由最近一轮派生（§6.1）。会话替身改存 lifecycle，
+status 换成按最近一轮派生的只读属性（与 SessionService.status_of 同一个函数，观测里的最终会话状态就是接口看到的值）；
+仓储的 update_status 换成只刷新最后活跃时间的 touch（journal 里 session.update_status 一条换成 session.touch 一条），
+派生读一次最近一轮（journal 多出 session.latest_turn_state）。发给模型的请求、事件（含 session_ready 的 status）、日志、工具记录、最终状态与返回值逐字不变。
 """
 
 import hashlib
@@ -84,6 +88,7 @@ from runtime.agent import AgentRuntime
 from runtime.subagent import TeammateLaunch
 from runtime.teammate import ActivationRef
 from session.repository import SessionRepository
+from session.service import derive_session_status
 from skill.service import SkillService
 from task.service import TaskService
 from team.service import (
@@ -619,6 +624,16 @@ def _capture_logs() -> Iterator[_LogCollector]:
         root.setLevel(saved_level)
 
 
+class _SessionRow(SimpleNamespace):
+    """会话替身：与会话表一样只存生命周期；status 只读，按最近一轮派生（与 SessionService.status_of 同一个函数），
+    观测里的最终会话状态因此就是接口看到的值。latest_turn 是本世界唯一的轮次。"""
+
+    @property
+    def status(self) -> str:
+        turn = self.latest_turn
+        return derive_session_status(self.lifecycle, turn.status, getattr(turn, "end_reason", None))
+
+
 @dataclass
 class _World:
     """一种情况的全部替身状态与观测：模型请求、事件，以及按发生顺序记下的读写与事务动作。
@@ -895,10 +910,14 @@ class _Fakes:
             "session.mark_inputs_consumed", count=len(inputs), turn_id=turn_id, message_id=message_id
         )
 
-    def update_status(self, session: SimpleNamespace, status: str) -> SimpleNamespace:
-        self.world.record("session.update_status", status=status)
-        session.status = status
+    def touch(self, session: SimpleNamespace) -> SimpleNamespace:
+        self.world.record("session.touch")
         return session
+
+    def latest_turn_state(self, session_id: int) -> tuple[str, str | None] | None:
+        """派生会话运行态读最近一轮：本世界只有一个轮次。"""
+        self.world.record("session.latest_turn_state")
+        return self.world.turn.status, getattr(self.world.turn, "end_reason", None)
 
     def update_turn_status(
         self, turn: SimpleNamespace, status: str, completed_message_id: int | None = None
@@ -1461,10 +1480,10 @@ _HISTORY_ROWS: tuple[tuple[int, str, Any], ...] = (
 def _main_world(case: MainCase) -> _World:
     """会话、轮次与已落库的消息；恢复情况另带挂起时的助手消息、已完成的工具结果与 awaiting 记录。"""
     status = "running" if case.resume is None else "awaiting_interaction"
-    session = SimpleNamespace(
+    session = _SessionRow(
         id=_SESSION_ID,
         title="天气",
-        status=status,
+        lifecycle="active",
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         agent_id=None,
@@ -1490,7 +1509,9 @@ def _main_world(case: MainCase) -> _World:
         phase="preparing" if case.resume is None else "awaiting_interaction",
         attempt=1,
         last_event_offset=0,
+        end_reason=None,
     )
+    session.latest_turn = turn
     world = _World(session=session, turn=turn)
     world.rows = [_row(message_id, role, content) for message_id, role, content in _HISTORY_ROWS]
     world.rows.append(_row(_STARTED_MESSAGE_ID, "user", _USER_CONTENT, _TURN_ID))
@@ -1580,7 +1601,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "get_for_update": fakes.session_get_for_update,
         "get_turn": fakes.get_turn,
         "get_turn_for_update": fakes.get_turn_for_update,
-        "update_status": fakes.update_status,
+        "touch": fakes.touch,
+        "latest_turn_state": fakes.latest_turn_state,
         "update_turn_status": fakes.update_turn_status,
         "latest_snapshot": fakes.latest_snapshot,
         "list_messages_range": fakes.list_messages_range,

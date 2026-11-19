@@ -27,11 +27,18 @@ from harness.domain.tool import ToolContext
 from runtime.team import TeamRuntime
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService, successor_turn_id
-from team.models import TeamMemberRecord, TeamMessageRecord
+from team.models import TeamMessageRecord
 from team.service import TeamService
 from tests.fixtures.lead_turns import LeaseTestStore, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
-from tests.fixtures.team_pg import TeamPg, apply_tool, insert_tool_call, team_pg_env
+from tests.fixtures.team_pg import (
+    TeamPg,
+    apply_tool,
+    insert_tool_call,
+    member_status,
+    session_status,
+    team_pg_env,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -145,15 +152,9 @@ async def _team_turns(env: TeamPg) -> list[tuple[uuid.UUID, str]]:
         return [(turn_id, content) for turn_id, content in (await db.execute(stmt)).all()]
 
 
-async def _member(env: TeamPg) -> TeamMemberRecord:
-    async with env.sessions() as db:
-        member = await db.scalar(
-            select(TeamMemberRecord).where(
-                TeamMemberRecord.session_id == env.session_id, TeamMemberRecord.name == "reviewer"
-            )
-        )
-        assert member is not None
-        return member
+async def _member_status(env: TeamPg) -> str | None:
+    """reviewer 的派生状态（与团队接口同一口径）。"""
+    return await member_status(env, "reviewer")
 
 
 # ---------- 真实队友激活里 SendMessage 给 lead ----------
@@ -165,8 +166,7 @@ async def test_teammate_reply_inside_cycle_starts_auto_turn_for_idle_lead(env) -
 
     await _within(env.settle(runtime), LIMIT_SECONDS, "队友回信 lead 的激活")
 
-    member = await _member(env)
-    assert member.status == "idle"
+    assert await _member_status(env) == "idle"
     # 回信入队：lead 空闲，建了 queued 自动回合（起始消息里有这条回信），调度器随即认领。
     ((turn_id, content),) = await _team_turns(env)
     assert "得体" in content
@@ -218,7 +218,7 @@ async def test_teammate_shutdown_response_inside_cycle_does_not_hang(env) -> Non
 
     await _within(env.settle(runtime), LIMIT_SECONDS, "队友回关停握手的激活")
 
-    assert (await _member(env)).status == "shutdown"
+    assert await _member_status(env) == "shutdown"
     ((turn_id, content),) = await _team_turns(env)
     assert "同意关停：已收尾" in content
     assert env.lead_turns == [turn_id]
@@ -264,8 +264,8 @@ async def test_lead_message_inside_turn_starts_member_activation(env) -> None:
     # lead 回合仍在执行：队友转空闲后的通知交给活跃回合（入队握手），不建新回合。
     assert env.lead_turns == []
     async with env.sessions() as db:
-        assert (await LeaseTestStore(db).get_required(env.session_id)).status == "running"
         assert await LeaseTestStore(db).latest_turn_id(env.session_id) == turn_id
+    assert await session_status(env.engine, env.session_id) == "running"
 
 
 # ---------- 会话行加锁 ----------

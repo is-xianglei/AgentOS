@@ -7,7 +7,7 @@
 - team_members.history 回填成 team_member_messages，顺序与内容一致；无法回填的成员列出后失败。
 第 3 步的历史双写在第 5 步随读路径切换删除，逐步追加由 tests/test_activation_uow_pg.py 覆盖。
 整个用例包在外层事务里，结束时回滚，迁移的 DDL 与测试数据一起撤销；连接设 application_name、带与生产同源的 lock_timeout，
-拿不到锁即报错，不堵住共享开发库。
+拿不到锁即报错，不堵住共享开发库。测试库在 head：0037 的降级前先降 0041（恢复 history 等旧列），0037 的升级后再升 0041。
 """
 
 import importlib.util
@@ -35,9 +35,10 @@ from workspace.models import WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
 
-_MIGRATION_PATH = (
-    Path(__file__).resolve().parent.parent / "alembic" / "versions" / "0037_durable_execution.py"
-)
+_VERSIONS = Path(__file__).resolve().parent.parent / "alembic" / "versions"
+_MIGRATION_PATH = _VERSIONS / "0037_durable_execution.py"
+# 0037 之后改过同几张表的迁移：在 0037 降级之前先降、升级之后再升，0037 看到的是它自己那一版的结构。
+_LATER_PATHS = (_VERSIONS / "0041_drop_legacy_run_state.py",)
 _NEW_COLUMNS = {
     "session_turns": {"phase", "attempt", "end_reason"},
     "team_activations": {"phase", "attempt", "end_reason"},
@@ -56,9 +57,9 @@ _NEW_INDEXES = {
 }
 
 
-def _load_migration() -> ModuleType:
+def _load_migration(path: Path = _MIGRATION_PATH) -> ModuleType:
     """按文件路径加载迁移脚本：文件名以数字开头，不能用普通 import。"""
-    spec = importlib.util.spec_from_file_location("migration_0037", _MIGRATION_PATH)
+    spec = importlib.util.spec_from_file_location(f"migration_{path.stem}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -83,12 +84,10 @@ async def pg():
     )
     db.add_all([user, workspace])
     await db.flush()
-    session = SessionRecord(
-        title="结构", status="idle", user_id=user.id, workspace_id=workspace.id
-    )
+    session = SessionRecord(title="结构", user_id=user.id, workspace_id=workspace.id)
     db.add(session)
     await db.flush()
-    member = TeamMemberRecord(session_id=session.id, name="writer", role="写手", status="working")
+    member = TeamMemberRecord(session_id=session.id, name="writer", role="写手")
     db.add(member)
     await db.flush()
     try:
@@ -109,12 +108,17 @@ async def pg():
 
 async def _migrate(pg: SimpleNamespace, direction: str) -> None:
     """在外层事务里执行迁移的 upgrade() 或 downgrade()，随用例结束一起回滚。"""
-    migration = _load_migration()
+    later = [_load_migration(path) for path in _LATER_PATHS]
+    if direction == "downgrade":
+        steps = [*reversed(later), _load_migration()]
+    else:
+        steps = [_load_migration(), *later]
 
     def run(sync_connection: Connection) -> None:
         context = MigrationContext.configure(sync_connection)
         with Operations.context(context):
-            getattr(migration, direction)()
+            for migration in steps:
+                getattr(migration, direction)()
 
     await pg.db.flush()
     # 轮次的起始消息外键是延迟约束：先把挂起的约束检查做完，否则 ALTER TABLE 会因待触发事件被拒。
@@ -359,8 +363,8 @@ async def _member_rows(pg: SimpleNamespace, member_id: int) -> list[Any]:
 
 async def test_upgrade_backfills_member_history_in_order(pg) -> None:
     """history 按顺序展开成追加表的行，内容原样；空历史与非数组历史不产生行。"""
-    other = TeamMemberRecord(session_id=pg.session_id, name="idle", role="空闲", status="idle")
-    legacy = TeamMemberRecord(session_id=pg.session_id, name="legacy", role="旧", status="idle")
+    other = TeamMemberRecord(session_id=pg.session_id, name="idle", role="空闲")
+    legacy = TeamMemberRecord(session_id=pg.session_id, name="legacy", role="旧")
     pg.db.add_all([other, legacy])
     await pg.db.flush()
     other_id, legacy_id = other.id, legacy.id
@@ -386,8 +390,8 @@ async def test_upgrade_backfills_member_history_in_order(pg) -> None:
 
 async def test_upgrade_lists_unreadable_histories_and_fails(pg) -> None:
     """无法回填的成员（非法 JSON、元素不是消息、含 NUL）列出后整体失败，不跳过。"""
-    broken = TeamMemberRecord(session_id=pg.session_id, name="broken", role="坏", status="idle")
-    nul = TeamMemberRecord(session_id=pg.session_id, name="nul", role="空字符", status="idle")
+    broken = TeamMemberRecord(session_id=pg.session_id, name="broken", role="坏")
+    nul = TeamMemberRecord(session_id=pg.session_id, name="nul", role="空字符")
     pg.db.add_all([broken, nul])
     await pg.db.flush()
     broken_id, nul_id = broken.id, nul.id
