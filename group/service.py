@@ -6,12 +6,17 @@ from typing import Any, Literal
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
+from database.integrity import unique_conflicts
 from group.models import GroupMemberRecord, GroupRecord
 from group.repository import GroupMemberRepository, GroupRepository
 from group.schemas import GroupJoinResponse, GroupMemberResponse, GroupResponse
 from user.service import UserService
 from workspace.models import WorkspaceMemberRecord
 from workspace.service import WorkspaceService
+
+# 工作区内群组标识与群组成员关系的部分唯一索引（只约束未删除的行）：写脚本按它识别冲突（含并发），不靠先查后插。
+SLUG_INDEX = "uq_groups_active_workspace_slug"
+MEMBER_INDEX = "ix_group_members_group_user"
 
 
 class GroupService:
@@ -28,11 +33,11 @@ class GroupService:
         actor_user_id: int,
         **values: Any,
     ) -> GroupRecord:
-        """创建群组，创建者同时成为负责人和第一个 owner 成员。"""
+        """创建群组，创建者同时成为负责人和第一个 owner 成员。
+
+        标识在工作区内是否被占用只由部分唯一索引判定（SLUG_INDEX），flush 抛 IntegrityError，由写脚本转成 409。
+        """
         self.workspace_service.require_active_membership(workspace_id, actor_user_id)
-        slug = str(values["slug"])
-        if self.repo.get_by_slug(workspace_id, slug):
-            raise AgentException.message("群组标识已存在")
         group = self.repo.create(
             workspace_id=workspace_id,
             created_by=actor_user_id,
@@ -122,9 +127,7 @@ class GroupService:
             slug = updates["slug"]
             if not isinstance(slug, str) or not slug:
                 raise AgentException.message("群组标识不能为空")
-            existing = self.repo.get_by_slug(workspace_id, slug)
-            if existing is not None and existing.id != group.id:
-                raise AgentException.message("群组标识已存在")
+            # 是否与别的群组重复只由部分唯一索引判定（SLUG_INDEX），由写脚本 update_group 转成 409。
         allowed = {
             "name",
             "slug",
@@ -194,7 +197,8 @@ class GroupService:
         self.workspace_service.require_active_user_ids(workspace_id, [target_user_id])
         # 已加入或有待审批申请都算已存在，避免邀请覆盖掉申请记录。
         if self.member_repo.get(group.id, target_user_id):
-            raise AgentException.message("用户已经有群组成员或申请记录")
+            raise _invited_member_exists(target_user_id)
+        # 并发加入同一用户时两边都查不到对方，后到者插入撞 MEMBER_INDEX，由写脚本转成 409。
         return self.member_repo.create_or_restore(
             group_id=group.id,
             user_id=target_user_id,
@@ -216,7 +220,7 @@ class GroupService:
         if group.join_mode == "invite":
             raise AgentException.message("该群组仅支持邀请加入")
         if self.member_repo.get(group.id, actor_user_id):
-            raise AgentException.message("已经加入或申请过该群组")
+            raise _already_joined()
         # open 模式立即加入；approval 模式先留空 joined_at，等待管理员审批。
         joined_at = datetime.now(UTC) if group.join_mode == "open" else None
         return self.member_repo.create_or_restore(
@@ -515,7 +519,9 @@ def _member_response(
 def create_group(
     db: Session, workspace_id: int, actor_user_id: int, values: dict[str, Any]
 ) -> GroupResponse:
-    group = GroupService(db).create_group(workspace_id, actor_user_id, **values)
+    """建群组；标识在工作区内已被占用（含并发建同一标识）返回 409。"""
+    with unique_conflicts({SLUG_INDEX: _slug_taken(values["slug"])}):
+        group = GroupService(db).create_group(workspace_id, actor_user_id, **values)
     return GroupResponse.model_validate(group)
 
 
@@ -545,8 +551,9 @@ def update_group(
     actor_user_id: int,
     changes: dict[str, Any],
 ) -> GroupResponse:
-    """部分更新群组；changes 只含客户端显式提交的字段。"""
-    group = GroupService(db).update_group(workspace_id, group_id, actor_user_id, changes)
+    """部分更新群组；changes 只含客户端显式提交的字段，改成别的群组已用的标识返回 409。"""
+    with unique_conflicts({SLUG_INDEX: _slug_taken(changes.get("slug"))}):
+        group = GroupService(db).update_group(workspace_id, group_id, actor_user_id, changes)
     return GroupResponse.model_validate(group)
 
 
@@ -575,17 +582,20 @@ def invite_member(
     target_user_id: int,
     role: MemberRole,
 ) -> GroupJoinResponse:
-    member = GroupService(db).invite_member(
-        workspace_id, group_id, actor_user_id, target_user_id, role
-    )
+    """邀请成员直接加入；对方已有成员或申请记录（含并发加入）返回 409。"""
+    with unique_conflicts({MEMBER_INDEX: _invited_member_exists(target_user_id)}):
+        member = GroupService(db).invite_member(
+            workspace_id, group_id, actor_user_id, target_user_id, role
+        )
     return GroupJoinResponse.model_validate(member)
 
 
 def join_group(
     db: Session, workspace_id: int, group_id: int, actor_user_id: int
 ) -> GroupJoinResponse:
-    """加入公开群组，或对需要审批的群组提交申请。"""
-    member = GroupService(db).join_group(workspace_id, group_id, actor_user_id)
+    """加入公开群组，或对需要审批的群组提交申请；已加入或已申请（含并发提交）返回 409。"""
+    with unique_conflicts({MEMBER_INDEX: _already_joined()}):
+        member = GroupService(db).join_group(workspace_id, group_id, actor_user_id)
     return GroupJoinResponse.model_validate(member)
 
 
@@ -639,3 +649,17 @@ def transfer_owner(
 def list_my_groups(db: Session, workspace_id: int, user_id: int) -> list[GroupResponse]:
     groups = GroupService(db).list_user_groups(workspace_id, user_id)
     return [GroupResponse.model_validate(item) for item in groups]
+
+
+def _slug_taken(slug: object) -> AgentException:
+    return AgentException.message("群组标识已被占用，请换一个标识", {"slug": slug}, status_code=409)
+
+
+def _invited_member_exists(user_id: int) -> AgentException:
+    return AgentException.message(
+        "用户已经有群组成员或申请记录", {"user_id": user_id}, status_code=409
+    )
+
+
+def _already_joined() -> AgentException:
+    return AgentException.message("已经加入或申请过该群组", status_code=409)

@@ -37,13 +37,6 @@ class GroupRepository:
         )
         return self.db.scalars(stmt).first()
 
-    def get_by_slug(self, workspace_id: int, slug: str) -> GroupRecord | None:
-        stmt = select(GroupRecord).where(
-            GroupRecord.workspace_id == workspace_id,
-            GroupRecord.slug == slug,
-        )
-        return self.db.scalars(stmt).first()
-
     def list_visible(
         self,
         workspace_id: int,

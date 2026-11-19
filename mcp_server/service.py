@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import AgentException
+from database.integrity import unique_conflicts
 from harness.domain.mcp import (
     ApprovalMode,
     McpAuthType,
@@ -57,6 +58,8 @@ from mcp_server.repository import McpServerRepository
 from workspace.service import WorkspaceService
 
 logger = logging.getLogger(__name__)
+# 每个 server 只有一条有效的 OAuth 客户端注册（部分唯一索引）：并发发起授权时按它识别后到的注册。
+OAUTH_CLIENT_INDEX = "uq_mcp_oauth_clients_active_server"
 
 _ADMIN_ROLES = frozenset({"owner", "admin"})
 
@@ -909,7 +912,14 @@ def read_oauth_client(db: Session, server_id: int) -> McpOAuthClient | None:
 
 
 def write_oauth_client(db: Session, server_id: int, client: McpOAuthClient) -> None:
-    McpServerService(db).save_oauth_client(server_id, client)
+    """保存客户端注册；还没有有效注册时并发发起授权都会插入，后到者撞 OAUTH_CLIENT_INDEX 返回 409。"""
+    conflict = AgentException.message(
+        "该 MCP server 的 OAuth 客户端正由另一个授权请求注册，请稍后重新发起授权",
+        {"server_id": server_id},
+        status_code=409,
+    )
+    with unique_conflicts({OAUTH_CLIENT_INDEX: conflict}):
+        McpServerService(db).save_oauth_client(server_id, client)
 
 
 def read_oauth_token(db: Session, server_id: int, user_id: int) -> McpOAuthToken | None:

@@ -2,7 +2,8 @@
 
 经真实 FastAPI 应用、真实 JWT 与真实网关（测试引擎，数据真实提交、用例结束物理删除）：
 - 鉴权依赖各是一个读脚本：用户、工作区成员与管理员角色都经网关的读，失效即 401 / 403；
-- 注册是一个组合脚本：建工作区失败时用户一并回滚，不留半截数据；用户名或个人工作区标识被占用（含并发注册）是 409；
+- 注册是一个组合脚本：建工作区失败时用户一并回滚，不留半截数据；邮箱、用户名或个人工作区标识被占用（含已软删除
+  的账号与并发注册）是 409；建团队工作区名称被占用是 409；
 - 夹着外部 I/O 的接口（模型服务的手动测试）在事务外测试，测试期间配置被改过则条件写回报 409、结果不记；
 - 请求期间（外部 I/O 与 SSE 跟随）本测试的连接没有 idle in transaction；
 - 模型解析经读脚本取工作区模型配置，不持连接跨模型调用；
@@ -164,13 +165,10 @@ async def test_register_failing_midway_leaves_no_user(env: TeamPg, http: Http) -
     assert http.gateway.calls == [("write", "register_account")]
 
 
-async def test_concurrent_register_same_username_one_wins_other_409(
-    env: TeamPg, http: Http
-) -> None:
-    """并发注册同一用户名（个人工作区标识随之相同）：两个请求都过了前置检查、在首个用户咨询锁上排队，
-    放开后先到者提交，后到者插入时撞唯一索引得 409，库里只有一份用户、个人工作区与 owner 成员。"""
-    username = f"uowrace-{_suffix()}"
-    emails = [f"{username}-a@example.com", f"{username}-b@example.com"]
+async def _register_queued(
+    env: TeamPg, http: Http, payloads: list[dict[str, str]]
+) -> list[httpx.Response]:
+    """并发注册：持首个用户咨询锁，让各请求都过了前置步骤、在锁上排队，再放开；先提交的账号登记清理。"""
     holder = await env.engine.connect()
     await holder.begin()
     await holder.execute(
@@ -179,13 +177,8 @@ async def test_concurrent_register_same_username_one_wins_other_409(
     )
     try:
         requests = [
-            asyncio.create_task(
-                http.client.post(
-                    "/api/auth/register",
-                    json={"email": email, "username": username, "password": FAKE_PASSWORD},
-                )
-            )
-            for email in emails
+            asyncio.create_task(http.client.post("/api/auth/register", json=payload))
+            for payload in payloads
         ]
         for _ in range(200):
             waiting = await env.scalar(
@@ -194,18 +187,34 @@ async def test_concurrent_register_same_username_one_wins_other_409(
                 ns=FIRST_USER_LOCK_NAMESPACE,
                 id=FIRST_USER_LOCK_ID,
             )
-            if waiting == 2:
+            if waiting == len(payloads):
                 break
             await asyncio.sleep(0.01)
-        assert waiting == 2
+        assert waiting == len(payloads)
     finally:
         await holder.rollback()
         await holder.close()
     responses = await asyncio.gather(*requests)
-    winners = [response for response in responses if response.status_code == 201]
-    for response in winners:
-        body = response.json()
-        http.accounts.append((body["user"]["id"], body["workspace_id"]))
+    for response in responses:
+        if response.status_code == 201:
+            body = response.json()
+            http.accounts.append((body["user"]["id"], body["workspace_id"]))
+    return responses
+
+
+async def test_concurrent_register_same_username_one_wins_other_409(
+    env: TeamPg, http: Http
+) -> None:
+    """并发注册同一用户名（个人工作区标识随之相同）：两个请求都过了前置检查、在首个用户咨询锁上排队，
+    放开后先到者提交，后到者插入时撞唯一索引得 409，库里只有一份用户、个人工作区与 owner 成员。"""
+    username = f"uowrace-{_suffix()}"
+    emails = [f"{username}-a@example.com", f"{username}-b@example.com"]
+
+    responses = await _register_queued(
+        env,
+        http,
+        [{"email": email, "username": username, "password": FAKE_PASSWORD} for email in emails],
+    )
 
     assert sorted(response.status_code for response in responses) == [201, 409]
     loser = next(response for response in responses if response.status_code == 409)
@@ -228,6 +237,104 @@ async def test_concurrent_register_same_username_one_wins_other_409(
         slug=f"{username}-personal",
     )
     assert (users, workspaces, owners) == (1, 1, 1)
+
+
+async def test_concurrent_register_same_email_one_wins_other_409(env: TeamPg, http: Http) -> None:
+    """并发注册同一邮箱：都在咨询锁上排队，放开后后到者插入撞邮箱索引得 409，只留先到者的用户与个人工作区。"""
+    prefix = f"uowmail-{_suffix()}"
+    email = f"{prefix}@example.com"
+    usernames = [f"{prefix}-a", f"{prefix}-b"]
+
+    responses = await _register_queued(
+        env,
+        http,
+        [{"email": email, "username": name, "password": FAKE_PASSWORD} for name in usernames],
+    )
+
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    loser = next(response for response in responses if response.status_code == 409)
+    assert loser.json()["error"] == {
+        "message": "邮箱已被注册，请换一个邮箱重新注册",
+        "details": {"email": email},
+    }
+    users = await env.scalar("SELECT count(*) FROM users WHERE email = :email", email=email)
+    workspaces = await env.scalar(
+        "SELECT count(*) FROM workspaces WHERE slug IN (:a, :b)",
+        a=f"{usernames[0]}-personal",
+        b=f"{usernames[1]}-personal",
+    )
+    assert (users, workspaces) == (1, 1)
+
+
+@pytest.mark.parametrize("holder_deleted", [False, True])
+async def test_register_taken_email_is_409(env: TeamPg, http: Http, holder_deleted: bool) -> None:
+    """邮箱已被注册（含已软删除的账号，它仍占着唯一索引）：返回 409，不建用户与个人工作区。
+
+    以前前置查询报 500；已软删除的账号查不到，插入时撞索引同样落成 500。
+    """
+    holder = await http.register(f"uowtaken-{_suffix()}")
+    email = holder["user"]["email"]
+    if holder_deleted:
+        async with env.engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE users SET is_deleted = true WHERE id = :id"),
+                {"id": holder["user"]["id"]},
+            )
+    username = f"uowsecond-{_suffix()}"
+
+    response = await http.client.post(
+        "/api/auth/register",
+        json={"email": email, "username": username, "password": FAKE_PASSWORD},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == {
+        "message": "邮箱已被注册，请换一个邮箱重新注册",
+        "details": {"email": email},
+    }
+    assert await env.scalar("SELECT count(*) FROM users WHERE username = :u", u=username) == 0
+    assert (
+        await env.scalar(
+            "SELECT count(*) FROM workspaces WHERE slug = :s", s=f"{username}-personal"
+        )
+        == 0
+    )
+
+
+async def test_create_team_workspace_with_taken_name_is_409(env: TeamPg, http: Http) -> None:
+    """建团队工作区：名称已被占用返回 409 中文错误（以前前置查询报 500），不建工作区与 owner 成员。"""
+    account = await http.register(f"uowteam-{_suffix()}")
+    name = f"uowteam-{_suffix()}"
+    created: list[int] = []
+    try:
+        first = await http.client.post(
+            "/api/workspaces",
+            json={"name": name, "slug": f"{name}-a", "display_name": "团队"},
+            headers=_bearer(account),
+        )
+        assert first.status_code == 200, first.text
+        created.append(first.json()["data"]["id"])
+
+        second = await http.client.post(
+            "/api/workspaces",
+            json={"name": name, "slug": f"{name}-b", "display_name": "团队"},
+            headers=_bearer(account),
+        )
+
+        assert second.status_code == 409, second.text
+        assert second.json()["error"] == {
+            "message": "工作区名称已被占用，请换一个名称",
+            "details": {"name": name},
+        }
+        assert (
+            await env.scalar("SELECT count(*) FROM workspaces WHERE slug = :s", s=f"{name}-b") == 0
+        )
+    finally:
+        async with env.engine.begin() as conn:
+            for workspace_id in created:
+                await conn.execute(
+                    text("DELETE FROM workspaces WHERE id = :id"), {"id": workspace_id}
+                )
 
 
 async def test_register_commits_user_workspace_and_owner_together(env: TeamPg, http: Http) -> None:

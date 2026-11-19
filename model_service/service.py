@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
+from database.integrity import unique_conflicts
 from model_service.models import ModelProviderRecord, ModelRoleRecord
 from model_service.policy import (
     MODES,
@@ -25,6 +26,8 @@ from model_service.schemas import (
 )
 from user.service import UserService
 
+# 场景角色指派的唯一约束 (workspace_id, role_key)，含已取消的指派（重新指派复用旧行）：并发首次指派按它识别。
+ROLE_INDEX = "uq_model_roles_workspace_role"
 ROLE_LABELS = {
     "agent": "主智能体",
     "subagent": "子智能体",
@@ -572,8 +575,15 @@ def list_roles(db: Session, workspace_id: int) -> list[dict[str, Any]]:
 
 
 def assign_role(db: Session, workspace_id: int, role_key: str, provider_id: str | None) -> None:
-    """给场景角色指派对话模型；provider_id 为 None 表示取消指派。"""
-    ModelService(db).assign_role(workspace_id, role_key, provider_id)
+    """给场景角色指派对话模型；provider_id 为 None 表示取消指派。
+
+    同一角色还没有指派行时没有行可锁，并发首次指派都插入，后到者撞 ROLE_INDEX 返回 409。
+    """
+    conflict = AgentException.message(
+        "该模型角色正被其他请求同时指派，请刷新后重试", {"role_key": role_key}, status_code=409
+    )
+    with unique_conflicts({ROLE_INDEX: conflict}):
+        ModelService(db).assign_role(workspace_id, role_key, provider_id)
 
 
 def read_preferences(db: Session, workspace_id: int, user_id: int) -> dict[str, str | None]:

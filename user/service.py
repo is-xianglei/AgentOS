@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
+from database.integrity import unique_conflicts
 from user.models import UserRecord
 from user.repository import UserRepository
 from user.schemas import UserChangePasswordRequest, UserCreateRequest, UserResponse
@@ -16,8 +17,9 @@ class _Unset:
 
 
 UNSET = _Unset()
-# 用户名的唯一索引：注册按它识别用户名冲突（含并发注册同一用户名），不靠先查后插。
+# 用户名与邮箱的唯一索引（含已软删除的用户）：注册与管理员建用户按它识别冲突（含并发），不靠先查后插。
 USERNAME_INDEX = "ix_users_username"
+EMAIL_INDEX = "ix_users_email"
 
 
 class UserService:
@@ -40,15 +42,11 @@ class UserService:
         password: str,
         full_name: str | None = None,
     ) -> UserRecord:
-        """管理员创建用户，用户名和邮箱都必须未被占用。"""
-        existing_user = self.repo.get_by_username(username)
-        if existing_user:
-            raise AgentException.message("用户名已存在")
+        """管理员创建用户。
 
-        existing_email = self.repo.get_by_email(email)
-        if existing_email:
-            raise AgentException.message("邮箱已被注册")
-
+        用户名和邮箱是否被占用只由唯一索引判定（见 USERNAME_INDEX、EMAIL_INDEX），flush 抛 IntegrityError，
+        由写脚本 create_user 转成 409。
+        """
         hashed_password = self._hash_password(password)
         user = self.repo.create(
             username=username,
@@ -154,12 +152,22 @@ class UserService:
 
 
 def create_user(db: Session, payload: UserCreateRequest) -> UserResponse:
-    user = UserService(db).create_user(
-        username=payload.username,
-        email=payload.email,
-        password=payload.password,
-        full_name=payload.full_name,
-    )
+    """管理员建用户；用户名或邮箱已被占用（含并发建同一用户名或邮箱）返回 409。"""
+    conflicts = {
+        USERNAME_INDEX: AgentException.message(
+            "用户名已被占用，请换一个用户名", {"username": payload.username}, status_code=409
+        ),
+        EMAIL_INDEX: AgentException.message(
+            "邮箱已被注册，请换一个邮箱", {"email": payload.email}, status_code=409
+        ),
+    }
+    with unique_conflicts(conflicts):
+        user = UserService(db).create_user(
+            username=payload.username,
+            email=payload.email,
+            password=payload.password,
+            full_name=payload.full_name,
+        )
     return UserResponse.model_validate(user)
 
 

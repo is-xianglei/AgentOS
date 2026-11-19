@@ -46,14 +46,6 @@ class WorkspaceRepository:
     def get_by_id(self, workspace_id: int) -> WorkspaceRecord | None:
         return self.db.get(WorkspaceRecord, workspace_id)
 
-    def get_by_name(self, name: str) -> WorkspaceRecord | None:
-        stmt = select(WorkspaceRecord).where(WorkspaceRecord.name == name)
-        return self.db.scalars(stmt).first()
-
-    def get_by_slug(self, slug: str) -> WorkspaceRecord | None:
-        stmt = select(WorkspaceRecord).where(WorkspaceRecord.slug == slug)
-        return self.db.scalars(stmt).first()
-
     def list_by_ids(self, workspace_ids: list[int]) -> list[WorkspaceRecord]:
         """按 ID 批量查询未软删除的工作区。"""
         if not workspace_ids:

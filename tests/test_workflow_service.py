@@ -100,8 +100,10 @@ async def test_create_rejects_empty_members() -> None:
 async def test_create_rejects_duplicated_agent() -> None:
     agent_definition_service = _FakeAgentDefinitionService({1, 2})
     service = _build_service(_FakeRepo(), agent_definition_service)
-    with pytest.raises(AgentException, match="重复绑定"):
+    with pytest.raises(AgentException, match="重复绑定") as exc_info:
         _create(service, [WorkflowMemberInput(1, 0), WorkflowMemberInput(1, 1)])
+    # 名单里重复的 Agent 是请求校验失败（唯一约束 uq_workflow_agents_workflow_agent 的前置校验），不是 500。
+    assert (exc_info.value.status_code, exc_info.value.details) == (422, {"agent_ids": [1]})
     assert agent_definition_service.calls == []
 
 

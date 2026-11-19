@@ -6,6 +6,7 @@ from typing import Any, Literal
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
+from database.integrity import unique_conflicts
 from user.service import UserService
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 from workspace.repository import WorkspaceMemberRepository, WorkspaceRepository
@@ -17,8 +18,13 @@ from workspace.schemas import (
 )
 
 WorkspaceRole = Literal["owner", "admin", "member"]
-# 工作区名称与标识的唯一索引：注册按它识别个人工作区冲突（flush 抛 IntegrityError），不靠先查后插。
-WORKSPACE_IDENTIFIER_INDEXES = frozenset({"ix_workspaces_name", "ix_workspaces_slug"})
+# 工作区名称与标识的唯一索引（含已软删除的工作区）：建工作区与注册按它识别冲突（flush 抛 IntegrityError），
+# 不靠先查后插。
+WORKSPACE_NAME_INDEX = "ix_workspaces_name"
+WORKSPACE_SLUG_INDEX = "ix_workspaces_slug"
+WORKSPACE_IDENTIFIER_INDEXES = frozenset({WORKSPACE_NAME_INDEX, WORKSPACE_SLUG_INDEX})
+# 成员关系的唯一索引 (workspace_id, user_id)，含已软删除的成员（重新邀请复用旧行）：并发邀请同一用户按它识别。
+MEMBER_INDEX = "ix_workspace_members_workspace_user"
 
 
 class _Unset:
@@ -49,11 +55,10 @@ class WorkspaceService:
         company_size: str | None = None,
         billing_email: str | None = None,
     ) -> WorkspaceRecord:
-        """创建工作区，并在同一事务中把创建者登记为 owner。"""
-        if self.repo.get_by_name(name):
-            raise AgentException.message("工作区名称已存在")
-        if self.repo.get_by_slug(slug):
-            raise AgentException.message("工作区标识已存在")
+        """创建工作区，并在同一事务中把创建者登记为 owner。
+
+        名称与标识是否被占用只由唯一索引判定，flush 抛 IntegrityError，由写脚本 create_workspace 转成 409。
+        """
         return self._insert_with_owner(
             creator_user_id,
             name=name,
@@ -281,7 +286,8 @@ class WorkspaceService:
             invited_user.id,
         )
         if existing is not None:
-            raise AgentException.message("用户已经有工作区成员或邀请记录")
+            raise _member_exists(email)
+        # 并发邀请同一用户时两边都查不到对方，后到者插入撞 MEMBER_INDEX，由写脚本 invite_member 转成 409。
         return self.member_repo.create(
             workspace_id=workspace_id,
             user_id=invited_user.id,
@@ -439,18 +445,27 @@ def create_workspace(
     creator_user_id: int,
     payload: WorkspaceCreateRequest,
 ) -> WorkspaceResponse:
-    """建工作区并把创建者登记为 owner。"""
-    workspace = WorkspaceService(db).create_workspace(
-        creator_user_id=creator_user_id,
-        name=payload.name,
-        slug=payload.slug,
-        display_name=payload.display_name,
-        workspace_type=payload.workspace_type,
-        logo_url=payload.logo_url,
-        industry=payload.industry,
-        company_size=payload.company_size,
-        billing_email=payload.billing_email,
-    )
+    """建工作区并把创建者登记为 owner；名称或标识已被占用（含已删除的工作区、并发建同名）返回 409。"""
+    conflicts = {
+        WORKSPACE_NAME_INDEX: AgentException.message(
+            "工作区名称已被占用，请换一个名称", {"name": payload.name}, status_code=409
+        ),
+        WORKSPACE_SLUG_INDEX: AgentException.message(
+            "工作区标识已被占用，请换一个标识", {"slug": payload.slug}, status_code=409
+        ),
+    }
+    with unique_conflicts(conflicts):
+        workspace = WorkspaceService(db).create_workspace(
+            creator_user_id=creator_user_id,
+            name=payload.name,
+            slug=payload.slug,
+            display_name=payload.display_name,
+            workspace_type=payload.workspace_type,
+            logo_url=payload.logo_url,
+            industry=payload.industry,
+            company_size=payload.company_size,
+            billing_email=payload.billing_email,
+        )
     return WorkspaceResponse.model_validate(workspace)
 
 
@@ -526,13 +541,21 @@ def invite_member(
     email: str,
     role: WorkspaceRole,
 ) -> WorkspaceMemberResponse:
-    member = WorkspaceService(db).invite_member(
-        workspace_id=workspace_id,
-        inviter_user_id=inviter_user_id,
-        email=email,
-        role=role,
-    )
+    """邀请成员；对方已是成员或已被邀请（含并发邀请同一用户）返回 409。"""
+    with unique_conflicts({MEMBER_INDEX: _member_exists(email)}):
+        member = WorkspaceService(db).invite_member(
+            workspace_id=workspace_id,
+            inviter_user_id=inviter_user_id,
+            email=email,
+            role=role,
+        )
     return WorkspaceMemberResponse.model_validate(member)
+
+
+def _member_exists(email: str) -> AgentException:
+    return AgentException.message(
+        "用户已经有工作区成员或邀请记录", {"email": email}, status_code=409
+    )
 
 
 def accept_invite(db: Session, workspace_id: int, user_id: int) -> WorkspaceMemberResponse:

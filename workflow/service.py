@@ -355,6 +355,7 @@ class WorkflowService:
             raise AgentException.message(
                 "同一Agent不能在Workflow中重复绑定",
                 {"agent_ids": sorted(duplicated_ids)},
+                status_code=422,
             )
         self.agent_definition_service.require_bindable_agent_ids(workspace_id, agent_ids)
         # 上面已排除重复 agent_id，转成字典不会丢成员。
