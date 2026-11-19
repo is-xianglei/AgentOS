@@ -476,6 +476,21 @@ class TeamRepository:
         )
         return self.db.execute(stmt).scalar_one_or_none()
 
+    def release_activation_for_detached_end(self, activation_id: UUID) -> int:
+        """执行之外收尾激活（调度器就地收尾）：清除残留租约，同一语句为补写的 run_end 分配一个 offset 并返回。"""
+        stmt = (
+            update(TeamActivationRecord)
+            .where(TeamActivationRecord.id == activation_id)
+            .values(
+                lease_owner=None,
+                lease_expires_at=None,
+                last_event_offset=TeamActivationRecord.last_event_offset + 1,
+            )
+            .returning(TeamActivationRecord.last_event_offset)
+            .execution_options(synchronize_session=False)
+        )
+        return self.db.execute(stmt).scalar_one()
+
     def clear_activation_lease(self, activation_id: UUID, *, owner: str) -> None:
         """清除 owner 自己持有的租约（激活走到终态、run_end 写入之后）。"""
         stmt = (

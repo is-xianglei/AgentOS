@@ -91,8 +91,8 @@ class RunScheduler:
     async def run_once(self, starter: RunStarter) -> int:
         """一轮：认领并启动回合与激活，返回认领数。测试与诊断也直接调它。
 
-        认领脚本就地收尾的运行（尝试到上限、不可续跑、恢复中途失联）在这里补写 run_end；收尾建出了后继回合
-        （有未消费输入）时置位提示，下一轮立即认领。
+        认领脚本就地收尾的运行（回合与激活尝试到上限、回合不可续跑或恢复中途失联）在这里补写 run_end；收尾建出了
+        后继回合（有未消费输入）或给 lead 留了通知时置位提示，下一轮立即认领。
         """
         capacity = self._max_local - local_execution_count()
         if capacity <= 0:
@@ -116,6 +116,9 @@ class RunScheduler:
         claimed = await self._uow.write(
             claim_activations, owners, self._lease_seconds(), self._max_attempts
         )
+        for stopped in claimed.terminations:
+            # 尝试到上限的激活已在认领脚本里收尾、为 run_end 分配了 offset：与 lead 回合一样补写 run_end。
+            await write_detached_run_end(stopped.activation_id, stopped, cancelled=False)
         for wake in claimed.wake:
             # 尝试到上限的激活已收尾并给 lead 发了通知，入队握手建出的 lead 回合下一轮认领。
             self.hint(wake)

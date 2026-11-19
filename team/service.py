@@ -161,10 +161,12 @@ class ActivationClaim:
 
 @dataclass(frozen=True)
 class ActivationClaims:
-    """一次认领的结果；wake 是因执行尝试到上限而失败、给 lead 留了通知后建出的 lead 回合的唤醒提示。"""
+    """一次认领的结果；terminations 是因执行尝试到上限在认领脚本里收尾的激活（调用方补写 run_end）；wake 是它们
+    给 lead 留了通知后建出的 lead 回合的唤醒提示。"""
 
     claims: tuple[ActivationClaim, ...]
     wake: tuple[WakeHint, ...] = ()
+    terminations: tuple[ActivationTermination, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -749,10 +751,13 @@ class TeamService:
         """
         claims: list[ActivationClaim] = []
         wakes: list[WakeHint] = []
+        terminations: list[ActivationTermination] = []
         available = iter(owners)
         for activation in self.repo.lock_runnable_activations(len(owners)):
             if activation.attempt >= max_attempts:
-                wakes.extend(self._stop_crash_loop(activation))
+                termination = self._stop_crash_loop(activation)
+                terminations.append(termination)
+                wakes.extend(termination.wake)
                 continue
             owner = next(available)
             offset = self.repo.claim_activation_lease(activation.id, owner, lease_seconds)
@@ -778,9 +783,13 @@ class TeamService:
                     start_offset=offset,
                 )
             )
-        return ActivationClaims(claims=tuple(claims), wake=tuple(wakes))
+        return ActivationClaims(
+            claims=tuple(claims), wake=tuple(wakes), terminations=tuple(terminations)
+        )
 
-    def _stop_crash_loop(self, activation: TeamActivationRecord) -> tuple[WakeHint, ...]:
+    def _stop_crash_loop(self, activation: TeamActivationRecord) -> ActivationTermination:
+        """调度器就地收尾（与 lead 回合的 crash_loop 对齐）：激活失败、成员转空闲并通知 lead，清残留租约并为补写的
+        run_end 分配 offset；残留的持有者此后在 offset 预留或围栏处失租，不再写入。"""
         member = self.repo.lock_member_by_id(activation.member_id)
         assert member is not None
         logger.warning(
@@ -788,13 +797,17 @@ class TeamService:
             activation.id,
             extra={"activation_id": str(activation.id), "attempt": activation.attempt},
         )
-        return self._fail(
+        wake = self._fail(
             member,
             activation.id,
             status="failed",
             end_reason="crash_loop",
             error="多次执行中断，已停止重试",
             notice="[运行失败] 多次执行中断，已停止重试",
+        )
+        offset = self.repo.release_activation_for_detached_end(activation.id)
+        return ActivationTermination(
+            activation.id, activation.session_id, activation.status, offset, wake
         )
 
     # ----- 激活：执行中的各个工作单元（经 runtime/scripts/activation.py 执行，带激活围栏） -----

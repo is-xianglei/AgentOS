@@ -794,7 +794,9 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 - 关停：先停认领，再停本地执行并交还租约（§6.3），其他进程 1 秒内可接手。
 - **第 5 步已实现（只认领激活）**：`runtime/scheduler.py` 的 RunScheduler（组装根 `run_scheduler()`，进程级；lifespan 启停），
   认领脚本 `runtime/scripts/activation.py` 的 `claim_activations` 经不属于任何执行的网关执行：待认领与执行中但租约过期（含没有租约）
-  的激活，`FOR UPDATE SKIP LOCKED` 按创建先后；尝试次数到 `run_max_attempts` 的转 failed（crash_loop）、成员转空闲并通知 lead；
+  的激活，`FOR UPDATE SKIP LOCKED` 按创建先后；尝试次数到 `run_max_attempts` 的转 failed（crash_loop）、成员转空闲并通知 lead
+  （前端契约整理时与 lead 回合对齐：同一事务清残留租约并为 run_end 分配 offset，`ActivationClaims.terminations` 交回，调度器补写
+  run_end(failed)；修正前激活的事件流没有 run_end，订阅方要空等三轮约 15 秒才合成）；
   其余就地认领（新 owner、attempt + 1、待认领的阶段推进到 preparing，续跑的保留最后提交的阶段），由执行体按阶段续跑（§10.1）。
   新配置 `AGENTOS_RUN_SCHEDULER_POLL_SECONDS`、`AGENTOS_RUN_MAX_LOCAL_EXECUTIONS`、`AGENTOS_RUN_MAX_ATTEMPTS`。
   已删：`_pending_wakes`、`wait_pending_wakes`、`_wake_in_background`、`_after_delivery`、`TeamRuntime.wake_members / sweep`、

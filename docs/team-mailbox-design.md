@@ -64,7 +64,7 @@ lead 回合用 TurnLeases（session_turns），队友激活用 ActivationLeases�
 - 转空闲（防丢失唤醒）：周期收尾锁成员行后看未读，仍有该处理的就继续；没有才把激活记 completed（成员随之派生为 idle），同一事务提交。
   发送方在此之前提交的消息一定被看到；在此之后提交的消息看到激活已结束，自己建新的 queued 激活。
 - 不再有成员一侧的兜底扫描：待认领的激活本身就是持久化的工作，过期的由调度器续跑；尝试次数到 `AGENTOS_RUN_MAX_ATTEMPTS`
-  转 failed（crash_loop），成员转空闲并通知 lead。
+  转 failed（crash_loop），成员转空闲并通知 lead，调度器清残留租约并补写 run_end(failed)（与 lead 回合一致，激活终态一律有 run_end）。
 
 ### 4.3 一次激活
 

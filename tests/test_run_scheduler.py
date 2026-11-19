@@ -3,7 +3,7 @@
 - hint 只置位，不做 I/O；
 - 认领额度 = 本进程上限 − 执行中的数量，额度为 0 时不认领；先认领 lead 回合（queued 与租约过期的），
   剩余额度认领激活；
-- 认领到的回合与激活逐个启动；认领脚本就地收尾的回合补写 run_end，收尾建出后继回合或尝试到上限的激活
+- 认领到的回合与激活逐个启动；认领脚本就地收尾的回合与激活补写 run_end，收尾建出后继回合或尝试到上限的激活
   给 lead 留了通知（入队建出回合）时置位提示，下一轮立即认领；
 - lifespan 接线：yield 前启动；退出时先停认领，再停接收与本进程执行。
 """
@@ -19,7 +19,7 @@ from session.service import TurnTermination
 from runtime import scheduler as scheduler_module
 from runtime.scheduler import RunScheduler
 from session.service import TurnClaim, TurnClaims
-from team.service import ActivationClaim, ActivationClaims
+from team.service import ActivationClaim, ActivationClaims, ActivationTermination
 
 pytestmark = pytest.mark.anyio
 
@@ -99,6 +99,28 @@ async def test_round_claims_within_capacity_and_rehints_lead_turns(
         ("claim_turns", 2),
         ("claim_activations", 2),
     ]
+
+
+async def test_crash_loop_activation_gets_run_end_like_a_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """尝试到上限的激活已在认领脚本里收尾：与回合一样补写 run_end(failed)，给 lead 的通知建出的回合置位提示。"""
+    lead_turn = WakeHint("turn", uuid.uuid4())
+    stopped = ActivationTermination(uuid.uuid4(), 2, "failed", 17, (lead_turn,))
+    uow = _Uow(ActivationClaims(claims=(), wake=(lead_turn,), terminations=(stopped,)))
+    scheduler = _scheduler(uow)
+    ended: list[tuple[uuid.UUID, Any, bool]] = []
+
+    async def _run_end(run_id: uuid.UUID, termination: Any, *, cancelled: bool) -> None:
+        ended.append((run_id, termination, cancelled))
+
+    monkeypatch.setattr(scheduler_module, "local_execution_count", lambda: 0)
+    monkeypatch.setattr(scheduler_module, "write_detached_run_end", _run_end)
+    scheduler._event.clear()
+
+    assert await scheduler.run_once(_Recorder()) == 0
+    assert ended == [(stopped.activation_id, stopped, False)]
+    assert scheduler._event.is_set()
 
 
 async def test_round_claims_expired_turns_first_and_writes_run_end_for_crash_loop(
