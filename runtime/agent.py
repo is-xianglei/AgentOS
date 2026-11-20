@@ -49,9 +49,9 @@ from runtime.execution import (
 )
 from runtime.lead import LeadExecution, LeadRun, TurnFences, fail_unprepared
 from runtime.scripts.interaction import (
+    CancelledInteraction,
     Decided,
     DecisionInput,
-    SuspensionView,
     cancel_interaction,
     decide_interaction,
     interaction_turn,
@@ -382,10 +382,10 @@ class AgentRuntime:
         self,
         session_id: int,
         suspension_id: UUID,
-    ) -> SuspensionView:
+    ) -> CancelledInteraction:
         """取消等人的暂停点（§11.3）：一个写脚本中断回合，提交后按序补写会话快照、turn_end 与 run_end(interrupted,
         cancelled)，让快照离开 awaiting_interaction（与提问被取消、停止按钮同一条收尾）；等待期间排队的发言由同一事务
-        建的后继回合认领，提示随提交交给调度器。"""
+        建的后继回合认领，提示随提交交给调度器。交回暂停点与轮次终态（接口据此给出会话运行态与后继回合）。"""
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         cancelled = await self.requests.write(
@@ -405,7 +405,7 @@ class AgentRuntime:
                 "suspension_id": str(suspension_id),
             },
         )
-        return cancelled.suspension
+        return cancelled
 
     async def launch_turn(self, claim: TurnClaim) -> ExecutionHandle:
         """调度器认领了回合（租约已提交）：本运行时绑定这次执行、启动后台执行；待认领的新回合从头跑，人工交互已决定的

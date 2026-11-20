@@ -13,6 +13,7 @@ from interaction.schemas import (
     InteractionResolutionRequest,
     PendingInteractionResponse,
     RuntimeSuspensionResponse,
+    SuspensionCancelResponse,
 )
 from runtime.turn_follow import follow_execution
 
@@ -84,7 +85,7 @@ async def resolve_interaction(
 @router.post(
     "/sessions/{session_id}/suspensions/{suspension_id}/cancel",
     summary="取消运行暂停点",
-    response_model=ApiResponse[RuntimeSuspensionResponse],
+    response_model=ApiResponse[SuspensionCancelResponse],
 )
 async def cancel_interaction(
     session_id: int,
@@ -102,5 +103,11 @@ async def cancel_interaction(
         workspace_id,
         write=True,
     )
-    suspension = await agent_service.cancel_interaction(session_id, suspension_id)
-    return ok(RuntimeSuspensionResponse.model_validate(suspension), request)
+    cancelled = await agent_service.cancel_interaction(session_id, suspension_id)
+    suspension = RuntimeSuspensionResponse.model_validate(cancelled.suspension)
+    data = SuspensionCancelResponse(
+        **suspension.model_dump(),
+        session_status=cancelled.termination.session_status,
+        successor_turn_id=cancelled.termination.successor_turn_id,
+    )
+    return ok(data, request)

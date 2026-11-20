@@ -137,7 +137,9 @@ async def test_round_claims_expired_turns_first_and_writes_run_end_for_crash_loo
         start_offset=10,
     )
     successor = WakeHint("turn", uuid.uuid4())
-    stopped = TurnTermination(uuid.uuid4(), 2, "failed", "running", 30, (successor,))
+    stopped = TurnTermination(
+        uuid.uuid4(), 2, "failed", "running", 30, successor_turn_id=successor.run_id
+    )
     uow = _Uow(ActivationClaims(claims=(_claim(),)), TurnClaims((turn,), (stopped,)))
     scheduler = _scheduler(uow, max_local=2)
     recorder = _Recorder()

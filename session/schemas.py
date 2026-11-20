@@ -228,3 +228,7 @@ class TurnCancelResponse(BaseModel):
     turn_id: UUID = Field(description="交互轮次ID")
     status: str = Field(description="取消后的轮次状态")
     session_status: str = Field(description="取消后的会话状态")
+    successor_turn_id: UUID | None = Field(
+        default=None,
+        description="收尾的同一事务建出的后继回合ID（有排队发言时，会话状态随之为 running），没有时为空",
+    )

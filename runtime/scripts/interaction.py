@@ -21,7 +21,6 @@ from sqlalchemy.orm import Session
 
 from core.errors import AgentException
 from core.events import ORCHESTRATOR_ACTOR, BusEvent, RuntimeEvent, StreamEvent
-from core.wake import WakeHint
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult
@@ -259,7 +258,7 @@ def decide_interaction(db: Session, decision: DecisionInput) -> Outcome[Decided]
         decided = Decided(
             turn.id, decision.session_id, start_offset, termination=cancelled.termination
         )
-        return Outcome(decided, wake=cancelled.wake)
+        return Outcome(decided, wake=cancelled.termination.wake)
     target, record = _target(db, request, suspension)
     _apply(db, turn, suspension, request, target, record, normalized, decision.user_id)
     wake = sessions.queue_decided_turn(turn)
@@ -288,7 +287,7 @@ def cancel_interaction(
         termination=cancelled.termination,
         kinds=tuple(request.kind for request in cancelled.requests),
     )
-    return Outcome(result, wake=cancelled.wake)
+    return Outcome(result, wake=cancelled.termination.wake)
 
 
 def stop_waiting_turn(db: Session, turn: SessionTurnRecord) -> Outcome[TurnTermination]:
@@ -298,7 +297,7 @@ def stop_waiting_turn(db: Session, turn: SessionTurnRecord) -> Outcome[TurnTermi
     回应者记回合的发起人：停止接口只有会话创建者能调，回合的发起人就是会话创建者（建回合时取会话的 user_id）。"""
     suspension = InteractionService(db).waiting_suspension(turn.id)
     cancelled = _cancel(db, turn, suspension.id, _TURN_STOPPED, turn.user_id)
-    return Outcome(cancelled.termination, wake=cancelled.wake)
+    return Outcome(cancelled.termination, wake=cancelled.termination.wake)
 
 
 def _require_waiting(turn: SessionTurnRecord) -> None:
@@ -519,10 +518,9 @@ def _settle(
 
 @dataclass(frozen=True)
 class _Cancelled:
-    """等人的回合被中断的结果：轮次终态（含 run_end 之前补写的收尾事件）、后继回合的唤醒提示、取消后的暂停点与请求。"""
+    """等人的回合被中断的结果：轮次终态（含后继回合与 run_end 之前补写的收尾事件）、取消后的暂停点与请求。"""
 
     termination: TurnTermination
-    wake: tuple[WakeHint, ...]
     suspension: RuntimeSuspensionRecord
     requests: list[Any]
 
@@ -569,8 +567,10 @@ def _cancel(
                 "人工交互关联的工具调用状态无效",
                 {"tool_call_id": record.id, "status": record.status},
             )
-    wake = sessions.cancel_interaction_turn(turn.id, why.end_reason)
+    successor = sessions.cancel_interaction_turn(turn.id, why.end_reason)
     session = sessions.get_required(turn.session_id)
     closing = _closing_events(session, sessions.status_of(session))
-    termination = sessions.release_turn_for_detached_end(session, turn, closing=closing)
-    return _Cancelled(termination, wake, suspension, requests)
+    termination = sessions.release_turn_for_detached_end(
+        session, turn, successor_turn_id=successor, closing=closing
+    )
+    return _Cancelled(termination, suspension, requests)

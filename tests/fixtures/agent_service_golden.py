@@ -1013,7 +1013,8 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                 'x-request-id': '<request-id>'},
                     'body': {'data': {'turn_id': '00000000-0000-4000-8000-00000000b001',
                                       'status': 'interrupted',
-                                      'session_status': 'idle'},
+                                      'session_status': 'idle',
+                                      'successor_turn_id': None},
                              'error': None,
                              'request_id': '<request-id>'},
                     'journal': [{'op': 'session.get_required', 'session_id': 10},
@@ -1625,7 +1626,9 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                              'version': 2,
                                              'resolved_at': '2026-11-08T09:30:00Z',
                                              'created_at': '2026-11-08T09:30:00Z',
-                                             'updated_at': '2026-11-08T09:30:00Z'},
+                                             'updated_at': '2026-11-08T09:30:00Z',
+                                             'session_status': 'idle',
+                                             'successor_turn_id': None},
                                     'error': None,
                                     'request_id': '<request-id>'},
                            'journal': [{'op': 'session.get_required', 'session_id': 10},
@@ -1715,4 +1718,4 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                                           'path': '/api/interactions/sessions/10/suspensions/00000000-0000-4000-8000-00000000b003/cancel',
                                                           'duration_ms': '<ms>'}}]}}
 
-EXPECTED_SHA256 = "fc35091d374b2b6d8322390a4c0c996628b732ec98b4e3537e8dd0f7dbb84c00"
+EXPECTED_SHA256 = "58ff08e3de1b0363e785b8dfaa26cf5c12ca60c69c06650a585dc549ef62ed96"

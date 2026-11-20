@@ -172,6 +172,7 @@ async def cancel_turn_execution(
             turn_id=termination.turn_id,
             status=termination.status,
             session_status=termination.session_status,
+            successor_turn_id=termination.successor_turn_id,
         ),
         request,
     )

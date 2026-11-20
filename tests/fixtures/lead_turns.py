@@ -49,7 +49,9 @@ class LeaseTestStore(RunSyncProxy):
         self, session: SessionRecord, turn: SessionTurnRecord
     ) -> TurnTermination:
         return await self.db.run_sync(
-            lambda sync_db: SessionService(sync_db).release_turn_for_detached_end(session, turn)
+            lambda sync_db: SessionService(sync_db).release_turn_for_detached_end(
+                session, turn, successor_turn_id=None
+            )
         )
 
 

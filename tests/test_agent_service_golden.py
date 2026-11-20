@@ -19,6 +19,10 @@ SSE 跟随多收一个读入口（探测用的读脚本），替身忽略它；�
 准入 409）换成 send/running_session_injected，轮次取消的终态替身补上 wake（终态交回后继回合的唤醒提示）。
 设计稿 §18 第 12 步前按 CLAUDE.md 第 12 条重新生成（用户确认的契约修正）：同一次请求同时指定 Agent 与 Workflow 由 500 改为
 400，与同时指定 Team 一致；只有 send/agent_and_workflow_together 与 ..._on_existing_session 的状态码变化。
+前端联调（停止与暂停点取消的响应带上后继回合 ID）按 CLAUDE.md 第 12 条重新生成：两个取消接口的响应只增
+successor_turn_id（收尾的同一事务建出的后继回合），暂停点取消另增与轮次取消一致的 session_status；轮次取消的终态替身
+补上 successor_turn_id，暂停点取消的运行时替身随运行时改为交回「暂停点 + 轮次终态」（暂停点字段与原替身相同）。
+只有 cancel_turn/ok 与 cancel_interaction/ok 的响应体多出这些字段。
 """
 
 import hashlib
@@ -416,7 +420,7 @@ def _runtime_class(world: _World, name: str) -> type:
                 {"op": f"{name}.cancel_interaction", **_call(world, args, kwargs)}
             )
             _raise_case_error(world.case.runtime_error)
-            return SimpleNamespace(
+            suspension = SimpleNamespace(
                 id=args[1],
                 session_id=args[0],
                 turn_id=_TURN_ID,
@@ -427,6 +431,14 @@ def _runtime_class(world: _World, name: str) -> type:
                 updated_at=_STAMP,
                 continuation_payload={"secret": "续跑状态不出现在响应里"},
             )
+            termination = SimpleNamespace(
+                turn_id=_TURN_ID,
+                session_id=args[0],
+                status="interrupted",
+                session_status="idle",
+                successor_turn_id=None,
+            )
+            return SimpleNamespace(suspension=suspension, termination=termination)
 
     return _Runtime
 
@@ -441,6 +453,7 @@ def _cancel_turn_fake(world: _World) -> Any:
             status="interrupted",
             session_status="idle",
             offset=9,
+            successor_turn_id=None,
             wake=(),
         )
 

@@ -45,7 +45,13 @@ class _FakeAgentRunner:
 
     async def cancel_interaction(self, *args: Any, **kwargs: Any) -> Any:
         self._calls.log.append(("agent.cancel_interaction", args, kwargs))
-        return SimpleNamespace(id=args[1], session_id=args[0], turn_id=_TURN_ID, status="cancelled")
+        suspension = SimpleNamespace(
+            id=args[1], session_id=args[0], turn_id=_TURN_ID, status="cancelled"
+        )
+        termination = SimpleNamespace(
+            turn_id=_TURN_ID, status="interrupted", session_status="idle", successor_turn_id=None
+        )
+        return SimpleNamespace(suspension=suspension, termination=termination)
 
 
 class _FakeWorkflowRunner:
@@ -156,13 +162,15 @@ async def test_resume_passes_response_to_agent_runner_unchanged() -> None:
 async def test_cancel_interaction_returns_runner_result() -> None:
     calls = _Calls()
 
-    suspension = await _service(calls).cancel_interaction(10, _SUSPENSION_ID)
+    cancelled = await _service(calls).cancel_interaction(10, _SUSPENSION_ID)
 
+    suspension = cancelled.suspension
     assert (suspension.id, suspension.session_id, suspension.status) == (
         _SUSPENSION_ID,
         10,
         "cancelled",
     )
+    assert cancelled.termination.session_status == "idle"
     assert calls.log == [
         ("agent.init", (), {}),
         ("agent.cancel_interaction", (10, _SUSPENSION_ID), {}),

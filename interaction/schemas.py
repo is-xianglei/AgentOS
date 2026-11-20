@@ -221,6 +221,16 @@ class RuntimeSuspensionResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class SuspensionCancelResponse(RuntimeSuspensionResponse):
+    """取消运行暂停点的响应：暂停点元数据加上随之中断的轮次收尾后的会话状态与后继回合（与轮次取消接口同义）。"""
+
+    session_status: str = Field(description="取消后的会话状态")
+    successor_turn_id: UUID | None = Field(
+        default=None,
+        description="收尾的同一事务建出的后继回合ID（有排队发言时，会话状态随之为 running），没有时为空",
+    )
+
+
 class PendingInteractionResponse(BaseModel):
     suspension: RuntimeSuspensionResponse
     requests: list[InteractionRequestResponse]

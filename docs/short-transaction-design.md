@@ -714,6 +714,9 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   会话状态 → `_open_successor`（`successor_turn_id`）。与初稿的出入：后继不用 `ON CONFLICT (id) DO NOTHING`，先按 ID 查、再在
   SAVEPOINT 里插入，撞写者槽（另有活跃回合会认领这些输入）就不建，语义相同；用户发言一律写 session_inputs（新回合的起始发言也是
   一条立即消费的输入），§8.4 的「最近一次用户输入」才有统一的事实来源。
+  **前端联调时补**：`_close_turn` 交回建出的后继回合 ID（没建时为空），收尾结果 `TurnTermination.successor_turn_id` 带着它，
+  交给调度器的唤醒提示（`TurnTermination.wake`）由它派生（另加「挂起那次执行收尾时决定已先提交、本轮次回到待认领」的
+  `requeued`），对外返回的后继回合与调度器收到的提示出自同一个值，不从提示反推。
 - **加锁顺序**：轮次行在会话行之前。入队对活跃轮次持 KEY SHARE 之后才可能写会话行（建回合、准入时写模型选项），终态持轮次
   FOR UPDATE 之后写会话状态；人工交互的请求路径与恢复前半段（第 8 步前仍以会话行互斥，`SessionService.lock_required`）
   改为先锁会话的活跃轮次（FOR UPDATE）再锁会话行，否则「交互路径持会话行等轮次、带模型选项的入队持轮次 KEY SHARE 等会话行」成环。
@@ -772,7 +775,10 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 `stop_waiting_turn` → `_cancel`，§11.3）：暂停点与待处理的请求取消（回应者是回合发起人，停止接口只有会话创建者能调）、等待中的
 调用配对「已取消」（与停止执行中回合的文案一致）、账本 rejected，轮次 interrupted（user_cancelled），有排队的发言时同一事务建后继
 回合（响应的 `session_status` 为 running），提交后补写会话快照、turn_end(user_cancelled) 与 run_end(interrupted, cancelled)。
-HTTP 响应形状不变（`{turn_id, status: "interrupted", session_status}`）。挂起已提交、那次执行还没收尾（残留租约）时同样停掉，
+HTTP 响应形状不变（`{turn_id, status: "interrupted", session_status}`）。**前端联调时补（只增）**：停止接口的响应多
+`successor_turn_id`——收尾的同一事务为排队发言建了后继回合时是它的 ID（与库里认领那条发言的回合一致，此时 session_status 为
+running），否则为 null；前端不必再查 active-turn 才知道接手的回合。暂停点取消接口同样补上（§11.3）。会建后继回合的接口只有
+这两个直接返回 JSON；提问被取消走决定接口，返回的是 SSE（按订阅语义），归档、删除不收尾回合。挂起已提交、那次执行还没收尾（残留租约）时同样停掉，
 残留持有者收尾时失租；停止赶上本进程执行挂起（读状态时还在执行，本进程收尾按挂起写了 run_end）时不把 awaiting_interaction 当结果
 交回，接着走取消脚本。与用户的决定同时到达时按轮次行的锁先后收敛（§11.2）。
 准入带的模型选项在入队握手之后写入，执行中同样生效于之后的回合（§6.1，「执行中不能改」只剩会话 PATCH 接口的体验约束）。
@@ -971,7 +977,9 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
   run_end 分配 offset；只对等人的回合有效，已决定的回合用轮次取消接口停止。前端契约整理时修正：已决定（回合待认领或执行中）
   再调交互取消由未指定状态码的 500「会话当前没有待处理的人工交互」改为 409「人工交互已经决定，不能再取消；要停止本轮执行，请使用
   轮次取消接口」，回合已结束的 409「人工交互所在的轮次已经结束」，details 都是 `{turn_id, turn_status}`，什么都不改（与 1bdd462
-  「用户操作能撞上的冲突一律 4xx」一致）。
+  「用户操作能撞上的冲突一律 4xx」一致）。前端联调时补（只增）：响应在原有暂停点字段之后多 `session_status`（与停止接口一致）
+  与 `successor_turn_id`（收尾的同一事务建出的后继回合，没有排队发言时为 null），取自同一个收尾结果（`CancelledInteraction`
+  的暂停点与终态）。
 - 终态收尾暂停点：`_close_turn` 在同一事务里把轮次还没完结的暂停点（pending、resuming）改 failed、未回答的请求 expired，
   已决定但被停止、失败、转需要人工处理的回合不会留下挡住之后挂起的暂停点（`create_suspension_with_request` 要求会话没有未完结的暂停点）。
 - 停止：已决定、待认领的回合可以用轮次取消接口直接中断（悬空调用补「已取消」配对）；执行已批准工具期间取消与任何执行中的回合一样，
@@ -1427,7 +1435,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 超时误伤维护任务 | 记忆保留清理等批量语句可能超过 30 秒 | 脚本用 `script_limits` 显式声明更长的语句与总时长，放宽的脚本逐个登记、静态比对（§14，第 11 步：保留清理、彻底删除记忆、批量删除会话） |
 | 事务模式连接池 | 启动参数可能不生效 | 接入时用 `SHOW` 核对，不转发就在连接池上配置；不用角色级 `ALTER ROLE … SET`（会改到同一角色的其他库与工具，§14）；第 11 步回归用 `SHOW` 验证了生产引擎、三种网关、Memory Worker 与测试引擎 |
 | PostgreSQL 版本 | transaction_timeout 需要 17+ | 已确认 16.15；事务总时长改由网关在语句边界核对，与版本无关、总是生效（§14） |
-| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued、input_claimed（快照的 inputs）；消息的 in_flight、stream_offset、input_ids；排队发言接口 pending-inputs；回合列表接口 turns（含结果未知的工具调用）；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
+| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued、input_claimed（快照的 inputs）；消息的 in_flight、stream_offset、input_ids；排队发言接口 pending-inputs；回合列表接口 turns（含结果未知的工具调用）；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；停止与暂停点取消响应的 successor_turn_id（暂停点取消另有 session_status）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
 
 ## 20. 待拍板
 

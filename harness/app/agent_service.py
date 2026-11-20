@@ -47,7 +47,8 @@ class CancelledSuspension(Protocol):
 
 
 class CancelledTurn(Protocol):
-    """被取消轮次的终态；会话存储端口的 TurnTermination 天然满足。"""
+    """被取消轮次的终态；会话存储端口的 TurnTermination 天然满足。successor_turn_id 是收尾的同一事务建出的
+    后继回合（有排队发言时），没建时为 None。"""
 
     @property
     def turn_id(self) -> UUID: ...
@@ -57,6 +58,19 @@ class CancelledTurn(Protocol):
 
     @property
     def session_status(self) -> str: ...
+
+    @property
+    def successor_turn_id(self) -> UUID | None: ...
+
+
+class CancelledInteraction(Protocol):
+    """取消运行暂停点的结果：被取消的暂停点与随之中断的轮次终态；runtime 的 CancelledInteraction 天然满足。"""
+
+    @property
+    def suspension(self) -> CancelledSuspension: ...
+
+    @property
+    def termination(self) -> CancelledTurn: ...
 
 
 class AgentRunner(Protocol):
@@ -88,7 +102,7 @@ class AgentRunner(Protocol):
         self,
         session_id: int,
         suspension_id: UUID,
-    ) -> CancelledSuspension: ...
+    ) -> CancelledInteraction: ...
 
 
 class WorkflowRunner(Protocol):
@@ -177,7 +191,7 @@ class AgentService:
         self,
         session_id: int,
         suspension_id: UUID,
-    ) -> CancelledSuspension:
+    ) -> CancelledInteraction:
         """取消运行暂停点，关联的轮次随之中断。"""
         return await self._agent_runner().cancel_interaction(session_id, suspension_id)
 
