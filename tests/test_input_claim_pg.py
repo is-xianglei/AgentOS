@@ -71,15 +71,16 @@ def _claims(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 async def test_boundary_claim_emits_input_claimed_and_messages_carry_input_ids(env) -> None:  # noqa: F811
     """执行中再发言：下一个轮次边界认领它入史，提交后发 input_claimed（sequence 即这条消息的 stream_offset）；
-    消息列表的起始发言与认领进来的发言都带各自的输入 ID，其余消息为空列表；快照折叠出同样的认领记录。"""
+    消息列表的起始发言与认领进来的发言都带各自的输入 ID 与客户端发言ID，其余消息为空列表；快照折叠出同样的
+    认领记录。"""
     injected: list[ExecutionHandle] = []
 
     async def before(call: int) -> None:
         if call == 1:
-            injected.append(await _admit(env, "顺便看看上海"))
+            injected.append(await _admit(env, "顺便看看上海", client_input_id="shanghai-1"))
 
     llm = _ScriptedLLM(_calls(_echo("e1", "北京")), _text("两地都晴"), before=before)
-    first = await _admit(env, "北京天气怎么样", llm)
+    first = await _admit(env, "北京天气怎么样", llm, client_input_id="beijing-1")
     await _settle(env, llm)
 
     (handle,) = injected
@@ -93,17 +94,25 @@ async def test_boundary_claim_emits_input_claimed_and_messages_carry_input_ids(e
         "SELECT id FROM session_inputs WHERE consumed_message_id = :m", m=users[0].id
     )
     assert [message.input_ids for message in users] == [[start_input], [handle.input_id]]
+    assert [message.client_input_ids for message in users] == [["beijing-1"], ["shanghai-1"]]
     assert {tuple(message.input_ids) for message in messages if message.role != "user"} == {()}
+    assert {tuple(m.client_input_ids) for m in messages if m.role != "user"} == {()}
     assert claim["data"] == {
         "session_id": env.session_id,
         "turn_id": str(first.turn_id),
         "message_id": users[1].id,
         "input_ids": [handle.input_id],
+        "client_input_ids": ["shanghai-1"],
     }
     assert claim["sequence"] == users[1].stream_offset
     state = fold_all(TurnState(), events)
     assert state.to_dict()["inputs"] == [
-        {"message_id": users[1].id, "input_ids": [handle.input_id], "sequence": claim["sequence"]}
+        {
+            "message_id": users[1].id,
+            "input_ids": [handle.input_id],
+            "client_input_ids": ["shanghai-1"],
+            "sequence": claim["sequence"],
+        }
     ]
 
 

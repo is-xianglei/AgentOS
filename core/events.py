@@ -14,7 +14,7 @@ sequence 由 StreamBus 在入队时注入,不在对象构造期填充。
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -516,12 +516,20 @@ class RuntimeEvent:
 
     @classmethod
     def input_claimed(
-        cls, session_id: int, turn_id: str, message_id: int, input_ids: list[int]
+        cls,
+        session_id: int,
+        turn_id: str,
+        message_id: int,
+        input_ids: Sequence[int],
+        client_input_ids: Sequence[str | None],
     ) -> RuntimeEvent:
-        """排队的用户发言在轮次边界被认领入史(P3):input_ids 是合并进同一条 user 消息的输入,按到达先后。
+        """排队的用户发言在轮次边界被认领入史(P3):input_ids 是合并进同一条 user 消息的输入,按到达先后;
+        client_input_ids 与它平行,是客户端提交时带的发言ID(没有提供的为 None)。
 
         只在提交之后发出,sequence 即这条消息的落库水位(stream_offset);前端据此结束这些发言的「排队中」显示。
         """
+        if len(input_ids) != len(client_input_ids):
+            raise ValueError("input_ids 与 client_input_ids 必须一一对应")
         return cls(
             type="input_claimed",
             data={
@@ -529,6 +537,7 @@ class RuntimeEvent:
                 "turn_id": turn_id,
                 "message_id": message_id,
                 "input_ids": list(input_ids),
+                "client_input_ids": list(client_input_ids),
             },
         )
 

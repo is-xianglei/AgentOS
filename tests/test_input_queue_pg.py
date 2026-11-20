@@ -138,8 +138,11 @@ def _echo(call_id: str, content: str) -> ToolCall:
     return ToolCall(id=call_id, tool_name="echo", arguments={"text": content})
 
 
-async def _admit(env: TeamPg, content: str, llm: Any = None) -> ExecutionHandle:
-    """发消息的准入（主运行时 start）：入队建 queued 回合或注入活跃回合，提交后提示调度器。"""
+async def _admit(
+    env: TeamPg, content: str, llm: Any = None, *, client_input_id: str | None = None
+) -> ExecutionHandle:
+    """发消息的准入（主运行时 start）：入队建 queued 回合或注入活跃回合，提交后提示调度器；client_input_id 是
+    请求带的客户端发言ID。"""
     # 请求不持有会话：运行时经装配的请求网关（测试引擎）读写。
     runtime = make_agent_runtime(
         user_id=env.user_id,
@@ -147,7 +150,7 @@ async def _admit(env: TeamPg, content: str, llm: Any = None) -> ExecutionHandle:
         harness=env.harness(),
         llm=llm or _ScriptedLLM(),
     )
-    return await runtime.start(env.session_id, content)
+    return await runtime.start(env.session_id, content, client_input_id=client_input_id)
 
 
 def _admit_script(env: TeamPg, content: str) -> Callable[[Any], Admission]:
@@ -572,14 +575,14 @@ async def test_injected_stream_switches_to_successor_that_claims_input(
     env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """发言越过了当前回合的最后一个轮次边界：发言接口的流跟随到当前回合结束，再推 run_switched 切到认领它的
-    后继回合，直到后继结束；后继的回答在同一条流里。"""
+    后继回合，直到后继结束；后继的回答在同一条流里。input_queued 与 run_switched 回显客户端发言ID。"""
     monkeypatch.setattr(turn_follow, "get_run_event_store", lambda: env.store)
     followers: list[asyncio.Task[list[dict[str, Any]]]] = []
     handles: list[ExecutionHandle] = []
 
     async def before(call: int) -> None:
         if call == 1:
-            handle = await _admit(env, "再补一句")
+            handle = await _admit(env, "再补一句", client_input_id="late-1")
             handles.append(handle)
             followers.append(asyncio.create_task(_follow(env, handle)))
 
@@ -592,6 +595,7 @@ async def test_injected_stream_switches_to_successor_that_claims_input(
     first_id, next_id = str(first.turn_id), str(successor)
     kinds = _frames_of(frames)
     assert kinds[:2] == [("input_queued", first_id), ("run_snapshot", first_id)]
+    assert frames[0]["client_input_id"] == "late-1"
     switch = kinds.index(("run_switched", next_id))
     assert kinds[switch - 1] == ("run_end", first_id)
     assert frames[switch] == {
@@ -599,6 +603,7 @@ async def test_injected_stream_switches_to_successor_that_claims_input(
         "session_id": env.session_id,
         "turn_id": next_id,
         "input_id": handles[0].input_id,
+        "client_input_id": "late-1",
         "previous_turn_id": first_id,
     }
     assert kinds[switch + 1] == ("run_snapshot", next_id)

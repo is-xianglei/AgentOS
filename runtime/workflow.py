@@ -49,7 +49,12 @@ from harness.domain.messages import AssistantMessage, UserMessage
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolScope, select_scoped
 from runtime.execution import RunLeases, admitted_handle, launch_turn_execution
 from runtime.orchestrator import OrchestrationContext, Orchestrator
-from runtime.scripts.admission import MessageTarget, admit_message, preview_message
+from runtime.scripts.admission import (
+    MessageTarget,
+    admit_message,
+    preview_message,
+    replay_client_input,
+)
 from runtime.scripts.workflow import (
     WorkflowTurnStart,
     complete_workflow_turn,
@@ -842,11 +847,14 @@ class WorkflowRuntime:
         *,
         workflow_id: int,
         model_options: dict[str, Any] | None = None,
+        client_input_id: str | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入:读脚本校验目标与模型选项 → 事务之外校验模型配置 → 写脚本取/建会话、用户发言入队(运行中的
         回合结束后由后继回合认领,或建 queued 回合),网关提交后把唤醒提示交给调度器,由它认领并启动后台编排。
 
         每一步一个工作单元,请求不持有会话;Workflow 会话的 UserPromptSubmit 不执行(与之前一致)。
+        带客户端发言ID时先读一次,已经入队就按已入队的那条返回(§8.5);并发的重复提交入队撞唯一索引,新会话随
+        SAVEPOINT 撤回,同样按先入队的那条返回。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
@@ -856,7 +864,12 @@ class WorkflowRuntime:
             workspace_id=self.workspace_id,
             workflow_id=workflow_id,
             model_options=model_options or None,
+            client_input_id=client_input_id,
         )
+        if client_input_id is not None:
+            replay = await self.requests.read(replay_client_input, target, user_content)
+            if replay is not None:
+                return admitted_handle(replay)
         preview = await self.requests.read(preview_message, target)
         if self.llm is None:
             # 准入只验证配置，不将工作区客户端当作测试注入冻结给后台任务。

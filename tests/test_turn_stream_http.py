@@ -386,13 +386,13 @@ async def test_subscribe_mid_run_gets_snapshot_then_follows(env: _Env) -> None:
 
 
 async def test_injected_message_follows_active_turn_after_input_queued(env: _Env) -> None:
-    """P1:发言注入已有的活跃回合时,流式响应先发 input_queued,再按订阅语义(快照 → 后续事件 → run_end)
-    跟随该回合;不再返回 409。"""
+    """P1:发言注入已有的活跃回合时,流式响应先发 input_queued(回显客户端发言ID),再按订阅语义(快照 → 后续事件
+    → run_end)跟随该回合;不再返回 409。"""
     response = await _send()
     first = _parse(await anext(response.body_iterator))
     turn_id = UUID(first["turn_id"])
     await env.reached_gate.wait()
-    handle = execution.ExecutionHandle(turn_id, 42, 0, "0-0", input_id=5)
+    handle = execution.ExecutionHandle(turn_id, 42, 0, "0-0", input_id=5, client_input_id="msg-5")
     # 这个回合在下一个轮次边界认领了这条发言：流跟随到它结束，不切换。
     env.leases.inputs[5] = turn_id
 
@@ -407,6 +407,7 @@ async def test_injected_message_follows_active_turn_after_input_queued(env: _Env
         "session_id": 42,
         "turn_id": str(turn_id),
         "input_id": 5,
+        "client_input_id": "msg-5",
     }
     assert snapshot["type"] == "run_snapshot"
     assert snapshot["state"]["actors"][0]["blocks"][0]["text"] == "第一段"

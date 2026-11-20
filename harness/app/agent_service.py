@@ -16,7 +16,8 @@ class ExecutionHandle:
     """返回给流式接口:从 start_cursor 之后、sequence 大于 start_offset 处开始跟随。
 
     input_id 非空表示这条发言注入了会话已有的活跃回合(排队中,在它的下一个轮次边界或后继回合入史),
-    跟随方先告知排队、再订阅该回合;为空表示发言是新回合的起始消息。
+    跟随方先告知排队、再订阅该回合;为空表示发言是新回合的起始消息。client_input_id 是请求带的客户端发言ID,
+    跟随方回显在 input_queued、run_switched 上。
     follow 是跟随方式:start 从执行起点跟随;subscribe 按订阅语义(先发快照再跟随),用于人工交互决定的重放与
     提问被取消(返回现状);next_run 跟随人工交互决定之后接着执行的那次运行,挂起那次执行晚到的
     run_end(awaiting_interaction)在下一次运行开始之前不下发。
@@ -27,6 +28,7 @@ class ExecutionHandle:
     start_offset: int
     start_cursor: str
     input_id: int | None = None
+    client_input_id: str | None = None
     follow: Literal["start", "subscribe", "next_run"] = "start"
 
 
@@ -77,7 +79,8 @@ class AgentRunner(Protocol):
     """主 Agent 运行时：准入（发言入队，由调度器认领执行）、提交人工交互的决定（由调度器认领接着执行）、
     取消运行暂停点。
 
-    team_definition_id 只在新建 Team 会话或已有会话请求里带了 Team 时传入，否则不传。
+    team_definition_id 只在新建 Team 会话或已有会话请求里带了 Team 时传入，否则不传；client_input_id 同样只在请求
+    带了时传入。
     """
 
     async def start(
@@ -88,6 +91,7 @@ class AgentRunner(Protocol):
         agent_id: int | None = None,
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
+        client_input_id: str | None = None,
     ) -> ExecutionHandle: ...
 
     async def start_resume(
@@ -115,6 +119,7 @@ class WorkflowRunner(Protocol):
         *,
         workflow_id: int,
         model_options: dict[str, Any] | None = None,
+        client_input_id: str | None = None,
     ) -> ExecutionHandle: ...
 
 
@@ -151,8 +156,10 @@ class AgentService:
         workflow_id: int | None = None,
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
+        client_input_id: str | None = None,
     ) -> ExecutionHandle:
-        """发一条用户消息：指定了 Workflow 走 Workflow 运行时，否则走主 Agent 运行时（含 Team 会话）。"""
+        """发一条用户消息：指定了 Workflow 走 Workflow 运行时，否则走主 Agent 运行时（含 Team 会话）。
+        client_input_id（客户端发言ID）只在请求带了时传给运行时，没带时运行时入参与之前相同。"""
         if agent_id is not None and workflow_id is not None:
             raise ValueError("同一次请求不能同时指定Agent和Workflow")
         if team_definition_id is not None and (agent_id is not None or workflow_id is not None):
@@ -162,6 +169,8 @@ class AgentService:
             workflow_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
             if model_options:
                 workflow_kwargs["model_options"] = model_options
+            if client_input_id is not None:
+                workflow_kwargs["client_input_id"] = client_input_id
             return await self._workflow_runner().start(session_id, content, **workflow_kwargs)
 
         agent_kwargs: dict[str, Any] = {"agent_id": agent_id}
@@ -170,6 +179,8 @@ class AgentService:
             agent_kwargs["team_definition_id"] = team_definition_id
         if model_options:
             agent_kwargs["model_options"] = model_options
+        if client_input_id is not None:
+            agent_kwargs["client_input_id"] = client_input_id
         return await self._agent_runner().start(session_id, content, **agent_kwargs)
 
     async def resume(

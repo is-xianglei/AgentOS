@@ -224,7 +224,7 @@ def _input_claimed() -> list[dict[str, Any]]:
         StreamEvent.tool_use(_LEAD, _SID, 0, ToolInfo(id="t1", name="echo", input={"text": "a"})),
         StreamEvent.block_stop(_LEAD, _SID, 0),
         StreamEvent.tool_result(_LEAD, _SID, ToolInfo(id="t1", name="echo", output="a")),
-        RuntimeEvent.input_claimed(_SID, _TURN, 21, [8, 9]),
+        RuntimeEvent.input_claimed(_SID, _TURN, 21, [8, 9], ["c-8", None]),
         *_text_block(_LEAD, 1, "半截"),
         RunEvent.run_started(_TURN, _SID),
         RunEvent.run_resumed(_TURN, attempt=2, watermark=6),
@@ -327,13 +327,29 @@ def test_input_claimed_is_recorded_and_survives_run_resumed() -> None:
     """认领随消息落库（sequence 不大于落库水位）：快照记下它，续跑折叠只丢上一次尝试没落库的半截。"""
     state = fold_all(TurnState(), _input_claimed()).to_dict()
 
-    assert state["inputs"] == [{"message_id": 21, "input_ids": [8, 9], "sequence": 6}]
+    assert state["inputs"] == [
+        {"message_id": 21, "input_ids": [8, 9], "client_input_ids": ["c-8", None], "sequence": 6}
+    ]
     (actor,) = state["actors"]
     assert [(b["kind"], b["text"]) for b in actor["blocks"]] == [
         ("tool_use", ""),
         ("text", "重新答完"),
     ]
     assert actor["blocks"][0]["result"]["output"] == "a"
+
+
+def test_input_claimed_without_client_ids_folds_parallel_nulls() -> None:
+    """带客户端发言ID之前写下的 input_claimed 没有 client_input_ids：快照按「没有提供」补齐，与 input_ids 平行。"""
+    legacy = _input_claimed()
+    for event in legacy:
+        if event["type"] == "input_claimed":
+            event["data"].pop("client_input_ids")
+
+    state = fold_all(TurnState(), legacy).to_dict()
+
+    assert state["inputs"] == [
+        {"message_id": 21, "input_ids": [8, 9], "client_input_ids": [None, None], "sequence": 6}
+    ]
 
 
 def test_tasks_and_error_are_recorded() -> None:

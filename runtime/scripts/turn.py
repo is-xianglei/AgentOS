@@ -123,7 +123,11 @@ def begin_turn_round(
     if claimed.message_id is None or not claimed.input_ids:
         return Outcome(claimed)
     event = RuntimeEvent.input_claimed(
-        session_id, str(turn_id), claimed.message_id, list(claimed.input_ids)
+        session_id,
+        str(turn_id),
+        claimed.message_id,
+        claimed.input_ids,
+        claimed.client_input_ids,
     )
     event.sequence = offset
     return Outcome(claimed, events=(event,))

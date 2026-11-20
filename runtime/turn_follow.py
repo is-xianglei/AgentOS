@@ -157,8 +157,8 @@ async def follow_execution(
 ) -> AsyncIterator[dict[str, Any]]:
     """流式接口:新回合从执行起点跟随,第一帧是带 turn_id 的 run_started(调度器认领之后才有)。
 
-    发言注入了已有的活跃回合时(handle.input_id 非空),第一帧是 input_queued(带 input_id 与 turn_id),
-    之后按这条输入跟随(_follow_input)。人工交互的决定从决定时的位置跟随下一次运行;同一决定的重放
+    发言注入了已有的活跃回合时(handle.input_id 非空),第一帧是 input_queued(带 input_id、client_input_id 与
+    turn_id),之后按这条输入跟随(_follow_input)。人工交互的决定从决定时的位置跟随下一次运行;同一决定的重放
     与提问被取消按订阅语义返回现状(handle.follow)。read 执行探测用的读脚本。
     """
     if handle.follow == "subscribe":
@@ -171,9 +171,10 @@ async def follow_execution(
             "session_id": handle.session_id,
             "turn_id": str(handle.turn_id),
             "input_id": handle.input_id,
+            "client_input_id": handle.client_input_id,
         }
         async for event in _follow_input(
-            handle.session_id, handle.turn_id, handle.input_id, read
+            handle.session_id, handle.turn_id, handle.input_id, handle.client_input_id, read
         ):
             yield event
         return
@@ -190,7 +191,11 @@ async def follow_execution(
 
 
 async def _follow_input(
-    session_id: int, turn_id: UUID, input_id: int, read: ScriptReader
+    session_id: int,
+    turn_id: UUID,
+    input_id: int,
+    client_input_id: str | None,
+    read: ScriptReader,
 ) -> AsyncIterator[dict[str, Any]]:
     """按订阅语义跟随负责这条输入的回合(快照、之后的事件、run_end),直到认领它的回合结束。
 
@@ -217,6 +222,7 @@ async def _follow_input(
             "session_id": session_id,
             "turn_id": str(target),
             "input_id": input_id,
+            "client_input_id": client_input_id,
             "previous_turn_id": str(current),
         }
         current = target

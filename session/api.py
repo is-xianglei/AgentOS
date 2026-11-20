@@ -100,6 +100,7 @@ async def send_message(
         workflow_id=effective_workflow_id,
         team_definition_id=payload.team_definition_id,
         model_options=model_options,
+        client_input_id=payload.client_input_id,
     )
     return sse_response(follow_execution(handle, uow.read))
 

@@ -16,8 +16,9 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
                               接口或停止按钮补写的 run_end(interrupted, cancelled=true))或执行以
                               awaiting_interaction 之外的状态结束后为 null,不保留「已取消」的交互
     workflow                  workflow_progress 节点列表,member 按 agent_id、其余按 phase 去重保序
-    inputs                    本 turn 在轮次边界认领入史的排队发言 [{message_id, input_ids, sequence}],
-                              取自 input_claimed,按出现顺序;起始发言不在其中(它随建回合认领,没有事件)
+    inputs                    本 turn 在轮次边界认领入史的排队发言 [{message_id, input_ids, client_input_ids,
+                              sequence}],取自 input_claimed,按出现顺序;client_input_ids 与 input_ids 平行(客户端
+                              没有提供的为 null);起始发言不在其中(它随建回合认领,没有事件)
     errors                    [{actor, error, sequence}],按出现顺序累积
     actors                    [{actor, segment, in_turn, usage, stop_reason, blocks}]
         actor                 最近一次 turn_start 的完整 actor(未见 turn_start 时为精简 actor)
@@ -336,9 +337,13 @@ def _on_interaction(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 def _on_input_claimed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
     # 认领随消息落库,sequence 不大于落库水位,run_resumed 不丢弃它。
     data = event.get("data") or {}
+    input_ids = list(data.get("input_ids") or [])
+    # 带客户端发言ID之前写下的事件没有这个字段，按「没有提供」补齐，保持与 input_ids 平行。
+    client_input_ids = list(data.get("client_input_ids") or [None] * len(input_ids))
     item = {
         "message_id": data.get("message_id"),
-        "input_ids": list(data.get("input_ids") or []),
+        "input_ids": input_ids,
+        "client_input_ids": client_input_ids,
         "sequence": event.get("sequence"),
     }
     return replace(state, inputs=(*state.inputs, item))

@@ -436,6 +436,11 @@ class SessionSnapshot(Base):
     session: Mapped[SessionRecord] = relationship(back_populates="snapshots")
 
 
+# 客户端发言ID的唯一索引：撞上它的插入是同一条发言的重复提交（session/service.py 按约束名识别）。
+CLIENT_INPUT_INDEX = "uq_session_inputs_client_input"
+CLIENT_INPUT_ID_MAX_LENGTH = 64
+
+
 class SessionInputRecord(Base):
     """运行中追加给 lead 的用户发言：在轮次边界认领即入史，认领后记下入史的轮次与消息（§8.1、§8.2）。"""
 
@@ -446,6 +451,14 @@ class SessionInputRecord(Base):
             "ix_session_inputs_pending",
             "session_id",
             postgresql_where=text("consumed_at IS NULL"),
+        ),
+        # 客户端发言ID是幂等键，范围是发起用户（新会话的请求还没有会话ID）；已软删除的行仍占着它，重复提交不会重新执行。
+        Index(
+            CLIENT_INPUT_INDEX,
+            "user_id",
+            "client_input_id",
+            unique=True,
+            postgresql_where=text("client_input_id IS NOT NULL"),
         ),
         {"comment": "会话待消费输入"},
     )
@@ -462,6 +475,11 @@ class SessionInputRecord(Base):
         comment="发言用户ID",
     )
     content: Mapped[str] = mapped_column(Text, comment="发言原文")
+    client_input_id: Mapped[str | None] = mapped_column(
+        String(CLIENT_INPUT_ID_MAX_LENGTH),
+        nullable=True,
+        comment="客户端生成的发言ID(幂等键,同一发起用户内唯一),空表示客户端没有提供",
+    )
     # 提交发言时 UserPromptSubmit hook 执行一次的结果（§8.1）：组装模型请求时追加在入史的消息之后，不改写原文。
     additional_context: Mapped[str | None] = mapped_column(
         Text,

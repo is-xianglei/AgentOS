@@ -296,11 +296,15 @@ class InMemoryUnitOfWork:
             team_mails=len(mails),
             message_id=message.id,
             input_ids=input_ids,
+            client_input_ids=(None,) * len(input_ids),
         )
         if not input_ids:
             return Outcome(claimed)
         # 与真实脚本一致：认领到用户发言时交回 input_claimed。
-        event = RuntimeEvent.input_claimed(session_id, str(turn_id), message.id, list(input_ids))
+        # 内存队列不记客户端发言ID，与真实脚本的「没有提供」一致。
+        event = RuntimeEvent.input_claimed(
+            session_id, str(turn_id), message.id, input_ids, [None] * len(input_ids)
+        )
         event.sequence = offset
         return Outcome(claimed, events=(event,))
 

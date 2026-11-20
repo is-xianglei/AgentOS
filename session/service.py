@@ -12,6 +12,7 @@ from core.config import settings
 from core.errors import AgentException, LeaseLostError
 from core.events import BusEvent, subagent_run_key
 from core.wake import WakeHint
+from database.integrity import violated_constraint
 from department.service import DepartmentService
 from group.service import GroupService
 from harness.app.uow_port import RunFence, script_limits
@@ -25,6 +26,7 @@ from harness.domain.prompts.runs import (
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.tool import ToolCaller
 from session.models import (
+    CLIENT_INPUT_INDEX,
     TURN_ACTIVE_STATUSES,
     SessionInputRecord,
     SessionMessage,
@@ -335,12 +337,14 @@ class ClaimedInputs:
 
 @dataclass(frozen=True)
 class RoundInputs:
-    """轮次边界认领入史的输入：条数，入史的 user 消息（没有认领时为 None）与其中用户发言的输入 ID（按到达先后）。"""
+    """轮次边界认领入史的输入：条数，入史的 user 消息（没有认领时为 None）与其中用户发言的输入 ID（按到达先后），
+    client_input_ids 与 input_ids 平行（客户端没有提供时为 None）。"""
 
     user_inputs: int
     team_mails: int
     message_id: int | None = None
     input_ids: tuple[int, ...] = ()
+    client_input_ids: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -359,10 +363,24 @@ class PendingInput:
     """排队中、还没被认领的用户发言；turn_id 是负责它的回合（会话的活跃回合，它或它的后继必然认领，I6）。"""
 
     input_id: int
+    client_input_id: str | None
     session_id: int
     turn_id: UUID | None
     content: str
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class ClientInputReplay:
+    """同一客户端发言ID的重复提交：不建第二条输入，按已入队的那条返回（§8.5）。turn_id 是负责它的回合（已认领的
+    是认领它的回合，还没认领的是会话的活跃回合）；started 表示它是该回合的起始消息（按订阅语义跟随这个回合），
+    否则与注入时同形（先告知排队、再按这条输入跟随）。"""
+
+    input_id: int
+    client_input_id: str
+    session_id: int
+    turn_id: UUID
+    started: bool
 
 
 def _writer_slot_taken(exc: IntegrityError) -> bool:
@@ -906,20 +924,41 @@ class SessionService:
         model_options: dict[str, Any] | None = None,
         team_definition_id: int | None = None,
         additional_context: str | None = None,
-    ) -> Admission:
+        *,
+        client_input_id: str | None = None,
+        new_session: bool = False,
+    ) -> Admission | ClientInputReplay:
         """发消息的准入：取或建会话并校验，用户发言入队，按入队握手（§8.3）落到活跃回合或新建的 queued 回合。
 
         会话有活跃回合（执行中、等待审批或待认领）时发言注入它：在下一个轮次边界认领入史，越过最后一个边界的
         由后继回合认领（P1）；没有时建 queued 回合，由调度器认领执行。模型选项在握手之后才写：会话行一律在
         轮次行之后加锁，与终态脚本的加锁顺序一致；运行中改的选项只影响之后的回合。
         additional_context 是动作层在入队之前执行 UserPromptSubmit 得到的附加上下文，作为这条输入的数据落库（§8.1）。
+        client_input_id 是客户端发言ID（幂等键，§8.5）：同一发起用户的同一 ID 已经入队（并发的重复提交在插入时撞唯一
+        索引，等先到的一方提交后才报出）时不建第二条输入，取或建的会话随 SAVEPOINT 撤回，交回 ClientInputReplay；
+        new_session 表示 session_id 是本次请求先建的新会话（open_session 已提交），重复时一并软删除，不留下空会话。
         """
-        session = self._session_for_message(
-            session_id, content, user_id, workspace_id, agent_id, workflow_id, team_definition_id
-        )
-        received = self.repo.add_input(
-            session.id, user_id, UserMessage(text=content).text, additional_context
-        )
+        text = UserMessage(text=content).text
+        try:
+            with self.db.begin_nested():
+                session = self._session_for_message(
+                    session_id,
+                    content,
+                    user_id,
+                    workspace_id,
+                    agent_id,
+                    workflow_id,
+                    team_definition_id,
+                )
+                received = self.repo.add_input(
+                    session.id, user_id, text, additional_context, client_input_id
+                )
+        except IntegrityError as exc:
+            if client_input_id is None or violated_constraint(exc) != CLIENT_INPUT_INDEX:
+                raise
+            return self._duplicate_client_input(
+                user_id, workspace_id, client_input_id, session_id, content, new_session=new_session
+            )
         turn_id, wake = self._ensure_lead_turn(session)
         if turn_id is None:
             raise AgentException.message(
@@ -937,6 +976,85 @@ class SessionService:
             start_offset=turn.last_event_offset,
             input_id=None if received.consumed_at is not None else received.id,
             wake=wake,
+        )
+
+    def _duplicate_client_input(
+        self,
+        user_id: int,
+        workspace_id: int,
+        client_input_id: str,
+        session_id: int | None,
+        content: str,
+        *,
+        new_session: bool,
+    ) -> ClientInputReplay:
+        """并发的重复提交在插入时撞上客户端发言ID的唯一索引：先到的那条已经提交，按它返回。本次请求先建的新会话
+        还没有输入与回合、也没有交给客户端，软删除它。"""
+        requested = session_id
+        if new_session:
+            assert session_id is not None
+            self._discard_opened_session(session_id)
+            requested = None
+        replay = self.client_input_replay(
+            user_id, workspace_id, client_input_id, requested, content
+        )
+        if replay is None:
+            raise AgentException.message(
+                "客户端发言ID冲突，请稍后重试", {"client_input_id": client_input_id}, status_code=409
+            )
+        return replay
+
+    def _discard_opened_session(self, session_id: int) -> None:
+        """撤销本次请求先建的空会话（与删除会话同一写法，级联软删预建的团队名单）；已有回合或输入的不动。"""
+        session = self.get_required(session_id)
+        if self.latest_turn_id(session_id) is None and not self.repo.has_pending_input(session_id):
+            self.repo.delete(session)
+
+    def client_input_replay(
+        self,
+        user_id: int,
+        workspace_id: int,
+        client_input_id: str,
+        session_id: int | None,
+        content: str,
+    ) -> ClientInputReplay | None:
+        """同一发起用户的这个客户端发言ID已经入队时，核对是同一条发言并交回负责它的回合；还没有时为 None。
+
+        session_id 是请求里的会话；新会话的请求为 None，会话由第一次提交建出，不比对。会话、正文或工作区与已入队的
+        那条不一致，是另一条发言误用了同一个 ID：409，什么都不改。那条输入随会话删除了按会话不存在处理；还没被认领而
+        会话已没有活跃回合（已归档）时与准入一样 409。
+        """
+        record = self.repo.get_client_input(user_id, client_input_id)
+        if record is None:
+            return None
+        if record.is_deleted:
+            raise AgentException.message("会话不存在")
+        session = self.get_required(record.session_id)
+        same = (
+            session.workspace_id == workspace_id
+            and (session_id is None or session_id == record.session_id)
+            and record.content == UserMessage(text=content).text
+        )
+        if not same:
+            raise AgentException.message(
+                "客户端发言ID已用于另一条发言", {"client_input_id": client_input_id}, status_code=409
+            )
+        turn_id = self.input_turn(record.id)
+        if turn_id is None:
+            raise AgentException.message(
+                "会话当前不可执行", {"status": self.status_of(session)}, status_code=409
+            )
+        turn = self.get_turn_required(turn_id)
+        started = (
+            record.consumed_message_id is not None
+            and record.consumed_message_id == turn.started_message_id
+        )
+        return ClientInputReplay(
+            input_id=record.id,
+            client_input_id=client_input_id,
+            session_id=record.session_id,
+            turn_id=turn_id,
+            started=started,
         )
 
     def open_for_message(
@@ -1236,6 +1354,7 @@ class SessionService:
             team_mails=len(claimed.mails),
             message_id=message_id,
             input_ids=tuple(item.id for item in claimed.inputs),
+            client_input_ids=tuple(item.client_input_id for item in claimed.inputs),
         )
 
     def pending_inputs(self, session_id: int) -> list[PendingInput]:
@@ -1247,6 +1366,7 @@ class SessionService:
         return [
             PendingInput(
                 input_id=record.id,
+                client_input_id=record.client_input_id,
                 session_id=record.session_id,
                 turn_id=turn_id,
                 content=record.content,
@@ -1270,9 +1390,9 @@ class SessionService:
             for turn in turns
         ]
 
-    def message_input_ids(self, message_ids: list[int]) -> dict[int, list[int]]:
-        """这些消息认领入史的用户发言：消息 ID → 输入 ID（按到达先后）；没有认领输入的消息不在其中。"""
-        return self.repo.input_ids_by_message(message_ids)
+    def message_inputs(self, message_ids: list[int]) -> dict[int, list[tuple[int, str | None]]]:
+        """这些消息认领入史的用户发言：消息 ID → (输入 ID, 客户端发言ID)（按到达先后）；没有认领输入的消息不在其中。"""
+        return self.repo.inputs_by_message(message_ids)
 
     @staticmethod
     def resolve_effective_workflow_id(
@@ -2201,10 +2321,14 @@ def list_session_messages(
     service = SessionService(db)
     service.require_read_access(session_id, user_id, workspace_id)
     listed = service.list_messages_in_flight(session_id)
-    inputs = service.message_input_ids([message.id for message, _ in listed])
+    inputs = service.message_inputs([message.id for message, _ in listed])
     return [
         SessionMessageResponse.model_validate(message).model_copy(
-            update={"in_flight": in_flight, "input_ids": inputs.get(message.id, [])}
+            update={
+                "in_flight": in_flight,
+                "input_ids": [input_id for input_id, _ in inputs.get(message.id, [])],
+                "client_input_ids": [client_id for _, client_id in inputs.get(message.id, [])],
+            }
         )
         for message, in_flight in listed
     ]
@@ -2262,6 +2386,7 @@ def list_pending_inputs(
     return [
         PendingInputResponse(
             input_id=item.input_id,
+            client_input_id=item.client_input_id,
             session_id=item.session_id,
             turn_id=item.turn_id,
             content=item.content,

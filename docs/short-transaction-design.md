@@ -645,7 +645,8 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 | 队友 | 发给该成员的消息 | `team_messages`（recipient = 成员名） |
 
 - `session_inputs`（session 域）：id、session_id、user_id、content、created_at、consumed_at、consumed_turn_id、consumed_message_id；
-  部分索引 `(session_id) WHERE consumed_at IS NULL`。
+  部分索引 `(session_id) WHERE consumed_at IS NULL`。前端联调时加 `client_input_id`（客户端发言ID，迁移 0042）与部分唯一索引
+  `uq_session_inputs_client_input (user_id, client_input_id) WHERE client_input_id IS NOT NULL`（幂等键，§8.5）。
 - 不把用户发言并进 team_messages：team_messages 是团队通信记录（ListMessages、团队面板读它），带消息类型与协议请求；
   用户发言是对话输入。两者共用一个认领函数与同一组限额。
 - UserPromptSubmit hook 在提交发言的 HTTP 动作里、入队之前执行，被拦截则请求失败；注入的发言因此同样经过 hook
@@ -684,6 +685,10 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   - 消息列表的每条消息多 `input_ids`（`session_inputs.consumed_message_id` 反查，起始发言也有；其余消息与输入表上线前的旧消息为空列表）。
   - `GET /api/sessions/{session_id}/pending-inputs`：可读会话里还没被认领的用户发言（`input_id`、`session_id`、`turn_id` 为负责它的
     活跃回合、`content`、`created_at`，按到达先后），认领之后不再列出。
+  - **客户端发言ID的回显（前端联调时补，只增）**：凡是对外给出 input_id 的地方都带上客户端发言ID（§8.5，没传时为 null）：
+    `input_queued`、`run_switched` 的 `client_input_id`；`input_claimed` 的 `client_input_ids`（与 `input_ids` 平行）与快照 `inputs`
+    的同名字段（带它之前写下的事件折叠时按「没有提供」补 null，保持平行）；排队发言接口条目的 `client_input_id`；消息列表每条
+    消息的 `client_input_ids`（与 `input_ids` 平行）。
 
 ### 8.3 入队与终态的握手
 
@@ -782,6 +787,28 @@ running），否则为 null；前端不必再查 active-turn 才知道接手的�
 残留持有者收尾时失租；停止赶上本进程执行挂起（读状态时还在执行，本进程收尾按挂起写了 run_end）时不把 awaiting_interaction 当结果
 交回，接着走取消脚本。与用户的决定同时到达时按轮次行的锁先后收敛（§11.2）。
 准入带的模型选项在入队握手之后写入，执行中同样生效于之后的回合（§6.1，「执行中不能改」只剩会话 PATCH 接口的体验约束）。
+
+**客户端发言ID（前端联调时补，只增）**：本页连发两条时，前一条的流可能在收到 `input_queued` 之前断开，拿不到 input_id，只能按
+正文对上（正文可能重复）。按正确性，关联不应依赖流是否送达：发言接口的请求体新增可选 `client_input_id`（客户端生成，建议 UUID；
+1～64 个字母、数字、下划线或连字符，首字符不能是符号），落库到 `session_inputs.client_input_id`，同时是幂等键：
+- 幂等范围是发起用户（`(user_id, client_input_id)` 的部分唯一索引）：新会话的请求没有会话 ID，按会话就覆盖不了「新会话首条发言的
+  重试」；客户端 ID 是 UUID，按用户已足够区分。已软删除的输入（随会话删除）仍占着它，重复提交得到「会话不存在」，不会重新执行。
+- 重复提交（与已入队的那条正文、会话一致；新会话的请求不比会话，会话由第一次提交建出）不建第二条输入，返回与第一次等价的流，
+  按订阅语义：那条发言是某回合的起始消息时订阅这个回合（`run_snapshot` → 之后的事件 → `run_end`），还在排队或已在轮次边界认领的
+  与注入时同形（`input_queued` 带原 input_id 与 client_input_id → 按这条输入跟随）。同一 ID 而会话或正文不同（或工作区不同）是
+  另一条发言误用了它：409「客户端发言ID已用于另一条发言」，details `{client_input_id}`，什么都不改。
+- 判定与 hook：动作层在一切之前先读一次（`replay_client_input`）；已入队就不建会话、不执行 UserPromptSubmit、不再入队。没有才走原来的
+  准入（新会话 → 读目标 → 事务外执行 hook → 入队写）。入队写里输入的插入在 SAVEPOINT 里，撞唯一索引按约束名识别（`violated_constraint`，
+  不先查后插）：PostgreSQL 让后到的插入等先到的事务提交后才报冲突，此时回滚到 SAVEPOINT（Workflow 新会话在准入写里建，一并撤回），
+  本次请求先建的新会话（Agent、Team 由 `open_session` 先提交）还没有输入与回合、ID 也没交给客户端，同一事务软删除，再按先入队的那条
+  返回。所以 hook 对同一条输入只执行一次：顺序的重试（常见情形：第一次已提交）不执行；只有两个请求都在对方入队之前读过（重试在
+  第一次还在执行 hook 时到达）才各执行一次，后入队的一方丢弃自己的附加上下文。不做「入队之前先占位」：占位要给输入加一个不可
+  认领的中间态，还要处理占位后崩溃的悬空占位（超时接管又会重跑 hook）；hook 是事务外的外部调用，对外部副作用本来就只能做到
+  「已识别的重复不再执行」，与已有的「hook 已执行、随后准入失败」同类。
+- 新回合的起始发言没有 `input_queued`：发言接口的流就是这次请求的响应，`run_started` 的 turn_id 由客户端按自己的 client_input_id
+  对上；流在 `run_started` 之前断开时，用同一 ID 重发拿到等价的流（订阅那个回合，`run_snapshot` 带 turn_id），刷新后消息列表的起始
+  发言带 `client_input_ids` 与 turn_id。不在发言接口的流里再补一帧：新回合的流第一帧是 `run_started` 是既有契约，前面插帧是改不是增，
+  而上面两条路已能对上。
 
 ## 9. 调度器：唤醒只是提示
 
@@ -1435,7 +1462,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 | 超时误伤维护任务 | 记忆保留清理等批量语句可能超过 30 秒 | 脚本用 `script_limits` 显式声明更长的语句与总时长，放宽的脚本逐个登记、静态比对（§14，第 11 步：保留清理、彻底删除记忆、批量删除会话） |
 | 事务模式连接池 | 启动参数可能不生效 | 接入时用 `SHOW` 核对，不转发就在连接池上配置；不用角色级 `ALTER ROLE … SET`（会改到同一角色的其他库与工具，§14）；第 11 步回归用 `SHOW` 验证了生产引擎、三种网关、Memory Worker 与测试引擎 |
 | PostgreSQL 版本 | transaction_timeout 需要 17+ | 已确认 16.15；事务总时长改由网关在语句边界核对，与版本无关、总是生效（§14） |
-| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued、input_claimed（快照的 inputs）；消息的 in_flight、stream_offset、input_ids；排队发言接口 pending-inputs；回合列表接口 turns（含结果未知的工具调用）；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；停止与暂停点取消响应的 successor_turn_id（暂停点取消另有 session_status）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
+| 前端契约 | 后端已按 P1～P4 实现，前端尚未对齐：事件 run_resumed（含 actor_watermarks）、run_switched、input_queued、input_claimed（快照的 inputs）；消息的 in_flight、stream_offset、input_ids；排队发言接口 pending-inputs；回合列表接口 turns（含结果未知的工具调用）；状态取值 queued、needs_attention（回合）、unknown（工具调用），会话派生的 failed 含需要人工处理；运行中发言注入（不再 409）；发言的 client_input_id（幂等键，各处回显）；停止与暂停点取消响应的 successor_turn_id（暂停点取消另有 session_status）；数据库超时的 503；注册冲突 409、同时指定 Agent 与 Workflow 的 400 | P1～P4 已定（§20）；契约只增不改，旧前端照常可用但会重复显示执行中的运行、看不到排队与人工处理提示，需前端按以上清单适配 |
 
 ## 20. 待拍板
 
@@ -1462,7 +1489,8 @@ status，不看文案。队友激活的需要人工处理仍由团队接口的�
 P3 的实现说明（前端契约整理时补）：落库水位覆盖它对应的事件（工具结果行的 stream_offset 等于它的 tool_result 的 sequence，§13.2），
 前端按 `run_resumed` 折叠不会丢掉已落库的内容；「排队中」由 `input_queued`（发言接口第一帧）开始，由 `input_claimed`（轮次边界
 认领）或 `run_switched`（后继回合认领）结束，刷新后从 `GET /api/sessions/{session_id}/pending-inputs` 还原，已认领的发言按消息的
-`input_ids` 对应到 user 消息（§8.2）。
+`input_ids` 对应到 user 消息（§8.2）。前端联调时补客户端发言ID（§8.5）：前端用自己生成的 `client_input_id` 关联，不依赖流是否送达，
+以上各处都回显它，重发同一 ID 不重复入队。
 | P4（已定，2026-11-17） | 对外接口新增的状态取值：tool_calls 的 `unknown`，回合的 `queued`、`needs_attention`，会话派生的 failed 的含义扩大 | 接口原样暴露取值，文案由前端映射 | 取值是契约，文案是展示 |
 | P5（已定，2026-11-17） | MCP 工具能否由管理员按 server 声明为可重放 | 不能，一律 never（用户拍板，§18 第 3 步已实现） | 注解是 server 自报的提示；重复执行外部写入的代价由用户承担 |
 

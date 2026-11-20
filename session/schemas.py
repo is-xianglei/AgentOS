@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from session.models import CLIENT_INPUT_ID_MAX_LENGTH
+
 
 class _StrictRequest(BaseModel):
     """会话写接口的严格请求基类，避免客户端字段被静默丢弃。"""
@@ -26,6 +28,14 @@ class SessionSendMessageRequest(_StrictRequest):
         description="新会话选用的Team ID，与agent_id、workflow_id互斥，会话建立后不能切换",
     )
     content: str = Field(description="用户消息")
+    client_input_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=CLIENT_INPUT_ID_MAX_LENGTH,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
+        description="客户端生成的发言ID（建议UUID），回显在 input_queued、input_claimed、排队发言与消息上；"
+        "同时是幂等键：同一用户重复提交同一ID不重复入队，返回跟随原发言的流，内容不同则409",
+    )
     model_provider_id: str | None = Field(
         default=None,
         description="指定模型供应商；新会话可显式传 null 使用默认",
@@ -163,6 +173,10 @@ class SessionMessageResponse(BaseModel):
         description="这条 user 消息认领入史的用户发言ID（排队发言接口与 input_queued 的 input_id），按到达先后；"
         "一条消息可合并多条发言，其余消息为空",
     )
+    client_input_ids: list[str | None] = Field(
+        default_factory=list,
+        description="与 input_ids 平行的客户端发言ID，客户端没有提供的为 null",
+    )
 
     model_config = {"from_attributes": True}
 
@@ -202,6 +216,9 @@ class PendingInputResponse(BaseModel):
     """排队中、还没被认领的用户发言；认领之后不再列出，改由消息列表 user 消息的 input_ids 对应。"""
 
     input_id: int = Field(description="发言ID，与 input_queued 的 input_id 一致")
+    client_input_id: str | None = Field(
+        default=None, description="客户端发言ID，客户端没有提供时为空"
+    )
     session_id: int = Field(description="所属会话ID")
     turn_id: UUID | None = Field(
         default=None, description="负责认领它的回合（会话的活跃回合），会话已归档时为空"

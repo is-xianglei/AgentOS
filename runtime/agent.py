@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -63,6 +64,7 @@ from runtime.scripts.admission import (
     admit_message,
     open_session,
     preview_message,
+    replay_client_input,
 )
 from runtime.scripts.calls import TurnResults
 from runtime.scripts.turn import load_turn_start
@@ -212,6 +214,7 @@ class AgentRuntime:
         agent_id: int | None = None,
         team_definition_id: int | None = None,
         model_options: dict[str, Any] | None = None,
+        client_input_id: str | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入：新会话先建会话 → 读脚本校验目标与模型选项 → 事务之外校验模型配置、执行 UserPromptSubmit →
         写脚本让用户发言连同附加上下文入队（注入活跃回合或建 queued 回合）并写入模型选项。
@@ -222,11 +225,27 @@ class AgentRuntime:
         新会话（session_id 为空）先由一个写脚本建会话并提交：Team 会话先取名单（不可用时报错，不建会话、不执行 hook），
         同一事务预建运行时团队与 idle 成员。hook 因此总带着真实会话；之后任何一步失败，会话已建、没有输入，
         与「会话已建、首回合失败」同类，可见、可在该会话里重发。
+        带客户端发言ID（幂等键，§8.5）时最先读一次：这条发言已经入队就不建会话、不执行 hook、不再入队，按已入队的那条
+        返回（会话或正文不一致 409）；两个相同请求并发、都在对方入队之前读过时各自执行一次 hook，入队撞唯一索引的一方
+        丢弃自己的结果、撤回自己先建的新会话，同样按先入队的那条返回。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
+        target = MessageTarget(
+            session_id=session_id,
+            user_id=self.user_id,
+            workspace_id=self.workspace_id,
+            agent_id=agent_id,
+            team_definition_id=team_definition_id,
+            model_options=model_options or None,
+            client_input_id=client_input_id,
+        )
+        if client_input_id is not None:
+            replay = await self.requests.read(replay_client_input, target, user_content)
+            if replay is not None:
+                return admitted_handle(replay)
         if session_id is None:
-            session_id = await self.requests.write(
+            opened = await self.requests.write(
                 None,
                 open_session,
                 NewSession(
@@ -237,16 +256,9 @@ class AgentRuntime:
                     team_definition_id=team_definition_id,
                 ),
             )
-        target = MessageTarget(
-            session_id=session_id,
-            user_id=self.user_id,
-            workspace_id=self.workspace_id,
-            agent_id=agent_id,
-            team_definition_id=team_definition_id,
-            model_options=model_options or None,
-        )
+            target = replace(target, session_id=opened, new_session=True)
         preview = await self.requests.read(preview_message, target)
-        assert preview.session is not None
+        assert target.session_id is not None and preview.session is not None
         # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。读完即结束，不夹在写里。
         if self.llm is None:
             await self._configure_agent(preview.session)
@@ -254,7 +266,7 @@ class AgentRuntime:
         if preview.options.mode_slug != "turbo":
             # UserPromptSubmit 在事务之外（§8.1）：hook 可能要等外部服务。极速模式不执行。
             additional_context = await apply_user_prompt_hooks(
-                session_id, UserMessage(text=user_content).text
+                target.session_id, UserMessage(text=user_content).text
             )
         admitted = await self.requests.write(
             None, admit_message, target, user_content, additional_context

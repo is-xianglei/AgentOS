@@ -42,7 +42,7 @@ from harness.app.uow_port import DetachedUnitOfWork, RequestUnitOfWork, Schedule
 from runtime.cancel_partial import extract_unsaved_messages
 from runtime.scripts import execution as lease_scripts
 from runtime.scripts.admission import Admitted
-from session.service import MessageDraft, TurnTermination
+from session.service import ClientInputReplay, MessageDraft, TurnTermination
 
 logger = logging.getLogger(__name__)
 
@@ -332,18 +332,39 @@ async def stream_cursor(turn_id: UUID) -> str:
         return START_CURSOR
 
 
-def admitted_handle(admitted: Admitted) -> ExecutionHandle:
+def admitted_handle(admitted: Admitted | ClientInputReplay) -> ExecutionHandle:
     """准入的跟随句柄(主 Agent 与 Workflow 共用):准入写脚本已经提交、唤醒提示已由请求网关交给调度器。
 
     新回合还没有事件,从事件流开头跟随;注入已有回合时句柄带 input_id,跟随方先告知发言排队、再按订阅语义
-    (快照 + 后续事件)跟随该回合。
+    (快照 + 后续事件)跟随该回合。同一客户端发言ID的重复提交(ClientInputReplay)按已入队的那条跟随,按订阅语义:
+    它是某回合的起始消息时订阅那个回合,否则与注入时同形(input_queued → 按这条输入跟随)。
     """
+    if isinstance(admitted, ClientInputReplay):
+        logger.info(
+            "重复提交的发言按已入队的那条返回",
+            extra={
+                "session_id": admitted.session_id,
+                "turn_id": str(admitted.turn_id),
+                "input_id": admitted.input_id,
+                "client_input_id": admitted.client_input_id,
+            },
+        )
+        return ExecutionHandle(
+            turn_id=admitted.turn_id,
+            session_id=admitted.session_id,
+            start_offset=0,
+            start_cursor=START_CURSOR,
+            input_id=None if admitted.started else admitted.input_id,
+            client_input_id=admitted.client_input_id,
+            follow="subscribe" if admitted.started else "start",
+        )
     return ExecutionHandle(
         turn_id=admitted.turn_id,
         session_id=admitted.session_id,
         start_offset=admitted.start_offset,
         start_cursor=START_CURSOR,
         input_id=admitted.input_id,
+        client_input_id=admitted.client_input_id,
     )
 
 

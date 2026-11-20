@@ -112,8 +112,20 @@ async def test_send_passes_team_through_and_skips_session_attribute_without_team
     await _send({"session_id": 10, "content": "继续"}, chat)
 
     assert [kwargs for _, kwargs in chat.calls] == [
-        {"agent_id": None, "workflow_id": None, "team_definition_id": 5, "model_options": None},
-        {"agent_id": None, "workflow_id": None, "team_definition_id": None, "model_options": None},
+        {
+            "agent_id": None,
+            "workflow_id": None,
+            "team_definition_id": 5,
+            "model_options": None,
+            "client_input_id": None,
+        },
+        {
+            "agent_id": None,
+            "workflow_id": None,
+            "team_definition_id": None,
+            "model_options": None,
+            "client_input_id": None,
+        },
     ]
 
 
@@ -393,6 +405,7 @@ def _install_team_fakes(
         def admit_message(
             self, session_id, content, user_id, workspace_id, agent_id, workflow_id,
             model_options, team_definition_id, additional_context,
+            *, client_input_id=None, new_session=False,
         ) -> Any:
             kwargs = {}
             if team_definition_id is not None:
