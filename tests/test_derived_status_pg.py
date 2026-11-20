@@ -145,7 +145,7 @@ def _build(db: Session) -> tuple[_World, dict[int, str], dict[str, Any]]:
     expected[cancelled.id] = "idle"
 
     interaction, interaction_turn = world.awaiting("交互取消")
-    sessions.cancel_interaction_turn(interaction_turn)
+    sessions.cancel_interaction_turn(interaction_turn, "interaction_cancelled")
     expected[interaction.id] = "idle"
 
     interrupted, interrupted_turn = world.running("执行中断")

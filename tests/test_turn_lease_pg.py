@@ -199,9 +199,10 @@ async def test_cancel_running_turn_sets_interrupted_and_idle(pg) -> None:
         await _call(shared, lambda s: s.verify_turn_lease(turn_id, "owner-a"))
 
 
-async def test_cancel_rejects_finished_and_awaiting_turns(pg) -> None:
-    """已结束、没有执行中任务的轮次 409；等待人工交互的须走交互取消接口（409）；不属于该会话的按不存在处理。
-    还没被认领的 queued 轮次可以取消（见 tests/test_input_queue_pg.py）。"""
+async def test_cancel_rejects_finished_turns(pg) -> None:
+    """已结束、没有执行中任务的轮次 409；不属于该会话的按不存在处理。停止按钮对任何未终结的轮次都有效（P1）：
+    还没被认领的 queued 见 tests/test_input_queue_pg.py，等人的见 tests/test_turn_stop_pg.py 与
+    tests/test_interaction_resume_pg.py。"""
     shared, ids = pg
     finished_session, finished_turn = await _new_turn(shared, ids)
     await _call(shared, lambda s: s.claim_turn_lease(finished_turn, "owner-f", 90))
@@ -212,16 +213,10 @@ async def test_cancel_rejects_finished_and_awaiting_turns(pg) -> None:
     assert idle.value.status_code == 409
 
     session_id, turn_id = await _new_turn(shared, ids)
-    await _call(shared, lambda s: s.claim_turn_lease(turn_id, "owner-a", 90))
-    await _await_interaction(shared, turn_id)
-    with pytest.raises(AgentException) as awaiting:
-        await _cancel(shared, session_id, turn_id)
-    assert awaiting.value.status_code == 409 and "交互取消接口" in awaiting.value.message
-    assert (await _turn(shared, turn_id)).lease_owner == "owner-a"
-
     with pytest.raises(AgentException) as other:
         await _cancel(shared, session_id + 10_000, turn_id)
     assert other.value.status_code in {404, 500}
+    assert (await _turn(shared, turn_id)).status == "queued"
 
 
 async def _complete(shared: _Shared, session_id: int, turn_id) -> None:

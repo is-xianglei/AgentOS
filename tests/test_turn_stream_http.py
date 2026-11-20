@@ -19,12 +19,14 @@ from core.events import ORCHESTRATOR_ACTOR, BlockType, RuntimeEvent, StreamEvent
 from core.run_events import LocalRunEventStore
 from core.run_state import TurnState, fold_all
 from core.sse import HEARTBEAT_FRAME, with_heartbeat
+from harness.app.uow_port import Outcome
 from runtime import execution, turn_follow
 from runtime.scripts import execution as lease_scripts
 from runtime.scripts import follow as follow_scripts
 from session import api as session_api
 from session import service as session_service
 from session.schemas import SessionSendMessageRequest
+from session.models import TURN_ACTIVE_STATUSES
 from session.service import SessionService, TurnExecutionState, TurnTermination
 from tests.fixtures.harness_factory import RecordingHints, install_runtime_classes
 from tests.fixtures.request_uow import ScriptGateway
@@ -165,23 +167,21 @@ def _lease_methods(leases: _Leases) -> dict[str, Any]:
 
     def lock_turn_for_cancel(self, session_id, turn_id):
         turn = leases.turns[turn_id]
-        if turn.owner is None:
+        if turn.status not in TURN_ACTIVE_STATUSES and turn.owner is None:
             raise AgentException.message("该轮次没有执行中的任务", status_code=409)
-        if turn.status == "awaiting_interaction":
-            raise AgentException.message("请使用交互取消接口", status_code=409)
-        return SimpleNamespace(id=session_id), turn_id
+        return SimpleNamespace(id=session_id), SimpleNamespace(id=turn_id, status=turn.status)
 
-    def finish_turn_cancel(self, session, turn_id, partial):
-        turn = leases.turns[turn_id]
+    def finish_turn_cancel(self, session, locked, partial):
+        turn = leases.turns[locked.id]
         if turn.status == "running":
-            leases.partials[turn_id] = list(partial)
+            leases.partials[locked.id] = list(partial)
         turn.owner = None
         turn.offset += 1
         if turn.status == "running":
             turn.status = "interrupted"
             leases.sessions[session.id] = "idle"
         return TurnTermination(
-            turn_id, session.id, turn.status, leases.sessions[session.id], turn.offset
+            locked.id, session.id, turn.status, leases.sessions[session.id], turn.offset
         )
 
     return {
@@ -216,6 +216,8 @@ class _Env:
     store: LocalRunEventStore
     gate: asyncio.Event
     reached_gate: asyncio.Event
+    # 停止打断 body 时挂起已经提交（轮次改成等人），模拟停止赶上本次执行挂起。
+    suspend_on_stop: bool = False
 
 
 @pytest.fixture
@@ -256,7 +258,12 @@ def _scripted_runtime(env: _Env) -> type:
                 await bus.emit(StreamEvent.block_start(_LEAD, sid, 0, BlockType.TEXT))
                 await bus.emit(StreamEvent.text_delta(_LEAD, sid, 0, "第一段"))
                 env.reached_gate.set()
-                await env.gate.wait()
+                try:
+                    await env.gate.wait()
+                except asyncio.CancelledError:
+                    if env.suspend_on_stop:
+                        env.leases.turns[turn_id].status = "awaiting_interaction"
+                    raise
                 await bus.emit(StreamEvent.text_delta(_LEAD, sid, 0, "第二段"))
                 await bus.emit(StreamEvent.block_stop(_LEAD, sid, 0))
                 await bus.emit(StreamEvent.turn_end(_LEAD, sid, "end_turn", Usage()))
@@ -484,15 +491,77 @@ async def test_active_turn_and_cancel(env: _Env) -> None:
     assert again.value.status_code == 409
 
 
-async def test_cancel_awaiting_interaction_turn_is_409(env: _Env) -> None:
-    turn_id = uuid4()
-    env.leases.turns[turn_id] = _Turn(session_id=42, status="awaiting_interaction", owner="x")
-    env.leases.sessions[42] = "awaiting_interaction"
+def _stop_waiting_in_memory(monkeypatch: pytest.MonkeyPatch, env: _Env) -> list[Any]:
+    """与暂停点取消同一条收尾的内存版（真实收尾见 tests/test_turn_stop_pg.py）：轮次 interrupted、清租约，
+    为会话快照、turn_end 与 run_end 分配三个连续 offset，终态带回两个收尾事件。返回被交给它的轮次。"""
+    stopped: list[Any] = []
 
-    with pytest.raises(AgentException) as exc_info:
-        await _cancel(42, turn_id)
-    assert exc_info.value.status_code == 409
-    assert env.leases.turns[turn_id].owner == "x"
+    def stop_waiting_turn(db: Any, locked: Any) -> Outcome[TurnTermination]:
+        stopped.append((locked.id, locked.status))
+        turn = env.leases.turns[locked.id]
+        turn.status, turn.owner, turn.offset = "interrupted", None, turn.offset + 3
+        env.leases.sessions[turn.session_id] = "idle"
+        closing = (
+            RuntimeEvent.session_ready(turn.session_id, "标题", "idle"),
+            StreamEvent.turn_end(_LEAD, turn.session_id, "user_cancelled", None),
+        )
+        termination = TurnTermination(
+            locked.id, turn.session_id, "interrupted", "idle", turn.offset, closing=closing
+        )
+        return Outcome(termination)
+
+    monkeypatch.setattr(lease_scripts, "stop_waiting_turn", stop_waiting_turn)
+    return stopped
+
+
+async def test_cancel_awaiting_interaction_turn_stops_it(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """等人的回合也能停止（P1，2026-11-20 拍板）：取消脚本锁内看到它在等人，交给与暂停点取消同一条收尾；
+    接口 200，提交之后按序补写终态带回的会话快照、turn_end 与 run_end，offset 紧排在 run_end 之前。"""
+    turn_id = uuid4()
+    env.leases.turns[turn_id] = _Turn(
+        session_id=42, status="awaiting_interaction", owner="x", offset=5
+    )
+    env.leases.sessions[42] = "running"
+    stopped = _stop_waiting_in_memory(monkeypatch, env)
+
+    cancelled = await _cancel(42, turn_id)
+    entries = [event for _, event in (await env.store.capture(str(turn_id))).entries]
+
+    assert stopped == [(turn_id, "awaiting_interaction")]
+    assert (cancelled["data"].status, cancelled["data"].session_status) == ("interrupted", "idle")
+    assert [(event["type"], event["sequence"]) for event in entries] == [
+        ("session_ready", 6),
+        ("turn_end", 7),
+        ("run_end", 8),
+    ]
+    assert entries[-1]["status"] == "interrupted" and entries[-1]["cancelled"] is True
+
+
+async def test_stop_racing_suspension_still_stops_the_turn(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """停止赶上本次执行挂起：读状态时还在执行，本进程任务收尾时挂起已提交、按挂起写了 run_end。停止不把
+    awaiting_interaction 当结果交回，接着走取消脚本，按等人的回合停掉；事件流在挂起的 run_end 之后补写收尾三帧。"""
+    env.suspend_on_stop = True
+    stopped = _stop_waiting_in_memory(monkeypatch, env)
+    response = await _send()
+    turn_id = UUID(_parse(await anext(response.body_iterator))["turn_id"])
+    await env.reached_gate.wait()
+
+    cancelled = await _cancel(42, turn_id)
+    entries = [event for _, event in (await env.store.capture(str(turn_id))).entries]
+    await _frames(response.body_iterator)
+
+    assert stopped == [(turn_id, "awaiting_interaction")]
+    assert (cancelled["data"].status, cancelled["data"].session_status) == ("interrupted", "idle")
+    assert [(event["type"], event.get("status")) for event in entries[-4:]] == [
+        ("run_end", "awaiting_interaction"),
+        ("session_ready", None),
+        ("turn_end", None),
+        ("run_end", "interrupted"),
+    ]
 
 
 async def test_heartbeat_and_stream_error_frames() -> None:

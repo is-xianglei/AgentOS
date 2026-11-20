@@ -766,6 +766,15 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 的在途内容、悬空 tool_use 补「已取消」，清残留租约、写终态并补写 run_end(interrupted, cancelled)；残留持有者之后的写在围栏处失租，
 调度器不再认领它。可停止的是 queued（含已决定待认领）与 running（不论租约）；awaiting_interaction 一律 409「轮次正在等待人工交互,
 请使用交互取消接口」（之前没有残留租约时报的是「没有执行中的任务」），已结束的 409「该轮次没有执行中的任务」。
+**2026-11-20 用户拍板：停止按钮对任何未终结的回合都有效**——queued（含已决定待认领）、running（执行中，或执行中断、租约过期待续跑）
+与 awaiting_interaction（等审批、等回答）；只有已结束的回合 409「该轮次没有执行中的任务」。等人的回合之前的 409 取消：取消脚本
+（`cancel_turn_execution`）锁轮次行之后按锁内看到的状态分派，等人的交给与暂停点取消同一条收尾（`runtime/scripts/interaction.py` 的
+`stop_waiting_turn` → `_cancel`，§11.3）：暂停点与待处理的请求取消（回应者是回合发起人，停止接口只有会话创建者能调）、等待中的
+调用配对「已取消」（与停止执行中回合的文案一致）、账本 rejected，轮次 interrupted（user_cancelled），有排队的发言时同一事务建后继
+回合（响应的 `session_status` 为 running），提交后补写会话快照、turn_end(user_cancelled) 与 run_end(interrupted, cancelled)。
+HTTP 响应形状不变（`{turn_id, status: "interrupted", session_status}`）。挂起已提交、那次执行还没收尾（残留租约）时同样停掉，
+残留持有者收尾时失租；停止赶上本进程执行挂起（读状态时还在执行，本进程收尾按挂起写了 run_end）时不把 awaiting_interaction 当结果
+交回，接着走取消脚本。与用户的决定同时到达时按轮次行的锁先后收敛（§11.2）。
 准入带的模型选项在入队握手之后写入，执行中同样生效于之后的回合（§6.1，「执行中不能改」只剩会话 PATCH 接口的体验约束）。
 
 ## 9. 调度器：唤醒只是提示
@@ -931,6 +940,12 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
 - 决定脚本不发事件（请求路径没有事件流的写入权）：拒绝、回答等写下的结果由接着执行的执行体在事件流里补发一次 tool_result。
 - 提问被取消与交互取消（§11.3）同一写法：回合在这个脚本里中断，HTTP 提交后补写 run_end。提问被取消时脚本另交回会话快照（session_ready）与 turn_end(user_cancelled) 两个事件值，清租约的同一语句把它们的 offset 紧排在 run_end 之前分配，
   请求路径提交后按「会话快照 → turn_end → run_end」补写（第 8 步前由恢复执行补发，前端据此离开等待交互状态；P3 事件契约只增不改）。
+  2026-11-20 起暂停点取消与停止按钮走同一条收尾，三个入口补写的帧相同；收尾事件随终态（`TurnTermination.closing`）交回，
+  条数与事件由同一个值带着，不会对不上。
+- 决定与停止同时到达（2026-11-20）：两者都先锁轮次行（决定 FOR NO KEY UPDATE、提问被取消与停止 FOR UPDATE，互相冲突），按先后收敛。决定先到：
+  回合已回到待认领，停止按 queued 的路径停掉（已批准的调用配对「已取消」、账本 rejected，暂停点随终态 failed，只补写 run_end）。
+  停止先到：请求已取消，决定的 CAS 落空后读到 cancelled，409「人工交互已经取消，不能再提交决定」（失效的 409「人工交互已经失效，
+  不能再提交决定」），details `{request_status}`，什么都不改；之前是未指定状态码的 500「人工交互请求已处理或已失效」。
 - HTTP 跟随：事件流游标在决定之前取，`ExecutionHandle.follow="next_run"` 跟随决定之后接着执行的那次运行；挂起那次执行晚于决定写出的
   run_end(awaiting_interaction) 在下一次 run_started 之前不下发（决定之后回合一定会继续：被认领执行，或被停止并另写终态的 run_end）。
   同一决定的重放与提问被取消按订阅语义返回现状。
@@ -960,7 +975,11 @@ stream_offset、token_estimate、provider、model、created_at；索引 `(member
 - 终态收尾暂停点：`_close_turn` 在同一事务里把轮次还没完结的暂停点（pending、resuming）改 failed、未回答的请求 expired，
   已决定但被停止、失败、转需要人工处理的回合不会留下挡住之后挂起的暂停点（`create_suspension_with_request` 要求会话没有未完结的暂停点）。
 - 停止：已决定、待认领的回合可以用轮次取消接口直接中断（悬空调用补「已取消」配对）；执行已批准工具期间取消与任何执行中的回合一样，
-  工具在锁外执行，取消接口不等它（修 F1）。
+  工具在锁外执行，取消接口不等它（修 F1）。**2026-11-20 用户拍板**：等人的回合同样可以用轮次取消接口停止，与暂停点取消只有一条
+  收尾（`_cancel`），入口差异只有目标调用的配对文案与终态原因（`_WaitEnd`：暂停点取消「用户取消了运行暂停点。」/ interaction_cancelled，
+  提问被取消「用户取消了问题交互。」/ interaction_cancelled，停止按钮「用户取消了本轮执行，该工具调用未完成，结果未知。」/ user_cancelled）；
+  三者都补写「会话快照 → turn_end(user_cancelled) → run_end(interrupted, cancelled)」。暂停点取消接口因此在 run_end 之前多两帧
+  （之前只有 run_end；按 P3 只增不改与一致性定：提问被取消已有的两帧不能删，补齐到另两个入口），接口本身保留、其余行为不变。
 - 删除：`AgentRuntime.prepare_interaction_response`、`_launch`、`_produce_resume`、`_apply_interaction_response`、`_fence_lease`、
   `_emit_resume_end`、`runtime/interaction_flow.py`（InteractionFlow、ResumeBatch、ResumePoint、RESUME_*）、`interaction/actions.py`
   （InteractionRecords）、`plan/actions.py`（PlanRecords）、`tools/actions.py` 的 ToolCallRecords、`SessionService.lock_required`、
@@ -1416,7 +1435,7 @@ model_request（模型选择与连通性测试）、agent_service（Workflow 前
 
 | 编号 | 问题 | 推荐 | 理由 |
 | --- | --- | --- | --- |
-| P1（已定，2026-11-17） | 用户发言撞上运行中（含等待审批）的回合：注入还是取消；停止按钮是否同时停放已排队的输入 | 默认注入，停止按钮显式取消；等待审批时发言排队，不替代审批；停止不停放队列（用户发言随后继回合处理） | 注入不丢已在进行的工作；取消是另一个明确的意图，应由用户显式表达。两种语义机制相同（§8.5） |
+| P1（已定，2026-11-17；2026-11-20 补定） | 用户发言撞上运行中（含等待审批）的回合：注入还是取消；停止按钮是否同时停放已排队的输入；停止按钮能停哪些回合 | 默认注入，停止按钮显式取消；等待审批时发言排队，不替代审批；停止不停放队列（用户发言随后继回合处理）；停止按钮对任何未终结的回合都有效：queued、running、执行中断待续跑、awaiting_interaction（2026-11-20 用户拍板） | 注入不丢已在进行的工作；取消是另一个明确的意图，应由用户显式表达。两种语义机制相同（§8.5）；等审批的回合与暂停点取消同一条收尾（§11.3） |
 | P2（已定，2026-11-17） | 「需要人工处理」怎么展示、提供哪些操作、是否挡住后续对话 | 不占写者槽，会话可以继续；回合上显示提示卡，列出结果未知的工具、参数摘要与开始时间；不提供一键重试 | 系统无法判断副作用是否发生，重试与否只能由人决定；模型已从配对结果得知「结果未知，未自动重试」 |
 | P3（已定，2026-11-17） | 消息列表与续播契约：`in_flight`、`stream_offset` 字段，`run_resumed` 事件，排队中的发言如何显示 | 按租约现算 in_flight；执行中的运行以订阅快照为准；收到 run_resumed 丢弃水位之后的流式内容；未认领的发言显示为排队中 | 字段只增不改；旧前端会把执行中运行显示两遍，需前端配合 |
 

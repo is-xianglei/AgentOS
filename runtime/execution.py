@@ -565,12 +565,13 @@ async def _captured_partial(turn_id: UUID) -> list[MessageDraft]:
 async def cancel_turn(
     requests: RequestUnitOfWork, session_id: int, turn_id: UUID
 ) -> TurnTermination:
-    """用户取消执行中的轮次:请求不持有数据库会话,读与写各是一个工作单元(docs/short-transaction-design.md §5.6)。
+    """用户取消(停止按钮)未终结的轮次:请求不持有数据库会话,读与写各是一个工作单元(docs/short-transaction-design.md §5.6)。
 
     本进程持有执行:读脚本看执行状态后让任务自己收尾,在它的收尾事务里补写半截回答、turn=interrupted、会话=idle,
     随后写 run_end 并清除租约;本接口等它结束(至多 LOCAL_STOP_TIMEOUT_SECONDS)。
-    跨进程或等待超时:事务之外先从事件流快照还原半截回答,再由取消写脚本锁轮次行、按落库水位过滤补写、清租约、
-    interrupted/idle 一并提交,之后补写 run_end;持有者此后发现租约丢失即被隔离,不再写入。
+    跨进程、等待超时、待认领或等人的轮次:事务之外先从事件流快照还原半截回答,再由取消写脚本锁轮次行、按落库水位过滤补写、
+    清租约、interrupted/idle 一并提交,之后按序补写终态带回的收尾事件(等人的轮次:会话快照与 turn_end)与 run_end;
+    持有者此后发现租约丢失即被隔离,不再写入。
     停止不停放队列(P1):有未消费输入时收尾事务建后继回合,取消脚本的唤醒提示经请求网关在提交后交给调度器;
     本进程持有者收尾的提示由执行包装层在清租约之后交出。
     """
@@ -585,12 +586,14 @@ async def cancel_turn(
     ):
         _request_stop(execution, STOP_USER_CANCEL)
         await asyncio.wait({execution.task}, timeout=LOCAL_STOP_TIMEOUT_SECONDS)
-        if execution.termination is not None:
+        local = execution.termination
+        # 停止赶上本次执行挂起(挂起已提交,收尾按挂起写了 run_end):回合在等人,照样要停,接着走下面的取消脚本。
+        if local is not None and local.status != "awaiting_interaction":
             logger.info(
                 "用户已取消执行，本进程任务已收尾",
-                extra={"turn_id": str(turn_id), "status": execution.termination.status},
+                extra={"turn_id": str(turn_id), "status": local.status},
             )
-            return _cancelled(execution.termination)
+            return _cancelled(local)
     # 事件流读在脚本之外:非数据库 I/O 不进事务,脚本在锁内按落库水位过滤,不会重复补写。
     partial: list[MessageDraft] = []
     if state.status == "running":
@@ -602,7 +605,9 @@ async def cancel_turn(
         _lose_lease(execution)
         # 等本地任务把残留写入落完,再写 run_end,保证 run_end 是本次执行的最后一条。
         await asyncio.wait({execution.task}, timeout=LOCAL_STOP_TIMEOUT_SECONDS)
-    await write_detached_run_end(termination.turn_id, termination, cancelled=True)
+    await write_detached_run_end(
+        termination.turn_id, termination, cancelled=True, closing=termination.closing
+    )
     logger.info(
         "用户已取消执行",
         extra={"turn_id": str(turn_id), "session_id": session_id, "status": termination.status},

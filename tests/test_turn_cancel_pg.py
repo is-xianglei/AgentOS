@@ -665,7 +665,8 @@ async def _has_ttl(store, turn_id) -> bool:
 async def test_interaction_cancel_writes_cancelled_run_end(
     pg, monkeypatch: pytest.MonkeyPatch, run_store_factory
 ) -> None:
-    """交互取消提交后补写 run_end(interrupted, cancelled):快照离开 awaiting、不再有待处理交互。"""
+    """交互取消提交后按序补写会话快照、turn_end(user_cancelled) 与 run_end(interrupted, cancelled)(与提问被取消、
+    停止按钮同一条收尾):快照离开 awaiting、不再有待处理交互,会话为 idle,orchestrator 不在回合中。"""
     shared, ids = pg
     store = run_store_factory()
     _wire(monkeypatch, shared, store)
@@ -680,7 +681,14 @@ async def test_interaction_cancel_writes_cancelled_run_end(
     turn = await _turn(shared, turn_id)
     assert (turn.status, turn.lease_owner) == ("interrupted", None)
     assert await _session_status(shared, session_id) == "idle"
-    assert (await _entries(store, turn_id))[-1] == {
+    entries = await _entries(store, turn_id)
+    closing, run_end = entries[-3:-1], entries[-1]
+    assert [(event["type"], event["sequence"]) for event in closing] == [
+        ("session_ready", turn.last_event_offset - 2),
+        ("turn_end", turn.last_event_offset - 1),
+    ]
+    assert closing[0]["data"]["status"] == "idle" and closing[1]["stop_reason"] == "user_cancelled"
+    assert run_end == {
         "type": "run_end",
         "turn_id": str(turn_id),
         "status": "interrupted",
@@ -697,6 +705,8 @@ async def test_interaction_cancel_writes_cancelled_run_end(
         True,
         None,
     )
+    assert state["session"]["status"] == "idle"
+    assert [actor["in_turn"] for actor in state["actors"]] == [False]
     assert frames[1]["cancelled"] is True
     rows = await _rows(shared, session_id)
     assert rows[-1][0] == "tool" and rows[-1][1]["is_error"] is True

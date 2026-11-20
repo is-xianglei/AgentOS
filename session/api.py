@@ -153,7 +153,7 @@ async def subscribe_turn_events(
 
 @router.post(
     "/{session_id}/turns/{turn_id}/cancel",
-    summary="取消执行中的轮次",
+    summary="停止未终结的轮次（停止按钮）",
     response_model=ApiResponse[TurnCancelResponse],
 )
 async def cancel_turn_execution(

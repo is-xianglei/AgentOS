@@ -356,7 +356,7 @@ class AgentRuntime:
     ) -> Decided:
         """决定脚本经工作单元网关执行：提交之后唤醒提示交给调度器。格式错误、无权限与冲突以 HTTP 错误返回。
 
-        提问被取消时回合已在脚本里中断、不再续跑：提交之后按序补写脚本交回的会话快照与 turn_end（前端据此离开
+        提问被取消时回合已在脚本里中断、不再续跑：提交之后按序补写终态带回的会话快照与 turn_end（前端据此离开
         等待交互状态），最后补写 run_end(interrupted, cancelled)；数据库是事实来源，写事件流失败只记日志。
         """
         if self.user_id is None or self.workspace_id is None:
@@ -371,9 +371,10 @@ class AgentRuntime:
             tools=self.tools,
         )
         decided = await self.requests.write(None, decide_interaction, decision)
-        if decided.termination is not None:
+        termination = decided.termination
+        if termination is not None:
             await write_detached_run_end(
-                decided.turn_id, decided.termination, cancelled=True, closing=decided.closing
+                decided.turn_id, termination, cancelled=True, closing=termination.closing
             )
         return decided
 
@@ -382,8 +383,9 @@ class AgentRuntime:
         session_id: int,
         suspension_id: UUID,
     ) -> SuspensionView:
-        """取消等人的暂停点（§11.3）：一个写脚本中断回合，提交后补写 run_end(interrupted, cancelled)，让快照离开
-        awaiting_interaction；等待期间排队的发言由同一事务建的后继回合认领，提示随提交交给调度器。"""
+        """取消等人的暂停点（§11.3）：一个写脚本中断回合，提交后按序补写会话快照、turn_end 与 run_end(interrupted,
+        cancelled)，让快照离开 awaiting_interaction（与提问被取消、停止按钮同一条收尾）；等待期间排队的发言由同一事务
+        建的后继回合认领，提示随提交交给调度器。"""
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         cancelled = await self.requests.write(
@@ -391,7 +393,9 @@ class AgentRuntime:
         )
         termination = cancelled.termination
         # 数据库是事实来源：run_end 在终态提交之后补写，写事件流失败只记日志，不影响已提交的取消。
-        await write_detached_run_end(termination.turn_id, termination, cancelled=True)
+        await write_detached_run_end(
+            termination.turn_id, termination, cancelled=True, closing=termination.closing
+        )
         logger.info(
             "人工交互已取消",
             extra={

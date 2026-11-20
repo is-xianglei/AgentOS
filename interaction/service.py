@@ -21,6 +21,12 @@ from interaction.schemas import (
 )
 from session.service import SessionService
 
+# 决定到达时请求已被收掉（停止按钮、交互取消或回合终结先提交）：各状态给用户的 409 文案。
+_CLOSED_REQUEST_MESSAGES = {
+    "cancelled": "人工交互已经取消，不能再提交决定",
+    "expired": "人工交互已经失效，不能再提交决定",
+}
+
 
 class InteractionService:
     def __init__(self, db: Session):
@@ -200,7 +206,7 @@ class InteractionService:
 
         response_payload 须已经 normalize_response 规范化；调用方已按「轮次行 → 暂停点行」加锁。
         返回 True 表示本次决定生效（暂停点下的请求都已回答时进入 resuming）；同一请求已用相同响应决定过时返回
-        False（幂等重放，什么都不改）；用不同响应决定过时 409；请求已取消或失效时报错。
+        False（幂等重放，什么都不改）；用不同响应决定过时 409；请求已取消或失效时 409（什么都不改）。
         """
         if self.repo.resolve_pending_request(request.id, response_payload, responded_by):
             if suspension.status != "pending":
@@ -211,10 +217,14 @@ class InteractionService:
                 self.repo.update_suspension_status(suspension, "resuming")
             return True
         current = self.repo.refresh_request(request.id)
-        if current is None or current.status != "resolved":
+        if current is None:
+            raise AgentException.message("人工交互请求已处理或已失效", {"request_status": None})
+        if current.status in _CLOSED_REQUEST_MESSAGES:
+            # 取消或失效先提交（停止按钮、交互取消、回合终结），决定后到：客户端看到的状态已过时，409，什么都不改。
             raise AgentException.message(
-                "人工交互请求已处理或已失效",
-                {"request_status": current.status if current is not None else None},
+                _CLOSED_REQUEST_MESSAGES[current.status],
+                {"request_status": current.status},
+                status_code=409,
             )
         # 幂等重放：用相同响应重复提交直接返回现状，客户端可安全重试；响应不同则 409。
         if current.response_payload != response_payload:
@@ -230,6 +240,16 @@ class InteractionService:
     def resuming_suspension(self, turn_id: UUID) -> RuntimeSuspensionRecord | None:
         """轮次已决定、待接着执行本批工具的暂停点（resuming）；没有时返回 None。"""
         return self.repo.get_turn_suspension(turn_id, ("resuming",))
+
+    def waiting_suspension(self, turn_id: UUID) -> RuntimeSuspensionRecord:
+        """等人的轮次正在等的暂停点（pending）。挂起脚本在同一事务里写暂停点与轮次状态，等人的轮次一定有它，
+        查不到即数据不一致。"""
+        suspension = self.repo.get_turn_suspension(turn_id, ("pending",))
+        if suspension is None:
+            raise AgentException.message(
+                "等待人工交互的轮次缺少运行暂停点", {"turn_id": str(turn_id)}
+            )
+        return suspension
 
     def end_turn_suspensions(self, turn_id: UUID) -> None:
         """轮次走到终态时，它还没完结的暂停点（等人或已决定还没执行完）改为 failed，未回答的请求失效：

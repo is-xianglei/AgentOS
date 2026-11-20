@@ -11,6 +11,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from harness.app.uow_port import Outcome
+from runtime.scripts.interaction import stop_waiting_turn
 from session.service import MessageDraft, SessionService, TurnExecutionState, TurnTermination
 from team.service import ActivationTermination, TeamService
 
@@ -100,14 +101,18 @@ def cancel_turn_execution(
     turn_id: UUID,
     partial: tuple[MessageDraft, ...],
 ) -> Outcome[TurnTermination]:
-    """用户取消执行中或待认领的轮次：锁轮次行（FOR UPDATE）校验可取消，仍是 running 时补写落库水位之后的在途内容，
-    悬空的 tool_use 补「已取消」，清租约并为 run_end 分配 offset，轮次 interrupted；有未消费输入时同一事务建后继
-    回合，唤醒提示随 Outcome 交回（停止不停放队列，P1）。持有者此后的写都会在围栏处失租。
+    """用户取消（停止按钮）未终结的轮次：锁轮次行（FOR UPDATE）校验可取消，仍是 running 时补写落库水位之后的在途
+    内容，悬空的 tool_use 补「已取消」，清租约并为 run_end 分配 offset，轮次 interrupted；有未消费输入时同一事务建
+    后继回合，唤醒提示随 Outcome 交回（停止不停放队列，P1）。持有者此后的写都会在围栏处失租。
+    等人的轮次（awaiting_interaction）与暂停点取消同一条收尾（stop_waiting_turn）：暂停点与请求一并取消，
+    终态另带 run_end 之前补写的会话快照与 turn_end。按锁内看到的状态分派：决定先提交的已是 queued，走待认领的路径。
 
     partial 由动作层在脚本之外从事件流快照取好（跨进程取消）；脚本在锁内按落库水位过滤，不大于水位的丢弃，
-    所以事件流读到的是取消之前还是之后的快照都不会重复补写（§13.2）。
+    所以事件流读到的是取消之前还是之后的快照都不会重复补写（§13.2）。等人的轮次挂起时已全部落库，不用它。
     """
     service = SessionService(db)
     session, turn = service.lock_turn_for_cancel(session_id, turn_id)
+    if turn.status == "awaiting_interaction":
+        return stop_waiting_turn(db, turn)
     termination = service.finish_turn_cancel(session, turn, list(partial))
     return Outcome(termination, wake=termination.wake)

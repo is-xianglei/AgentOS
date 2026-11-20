@@ -5,7 +5,10 @@
   在这里写目标调用的结果；批准只记下（账本保持 awaiting_interaction，由执行体 CAS 成 running），之后轮次回到待认领，
   唤醒提示随提交交给调度器。请求里不执行任何工具、不认领租约。提问被取消时与交互取消一样中断回合。
 - cancel_interaction（§11.3）：取消暂停点，一个写脚本：请求取消、目标配对「用户取消」、账本 rejected、轮次 interrupted。
+- stop_waiting_turn：停止按钮停掉等人的回合（P1），由轮次取消脚本在锁住轮次行之后调用。
 - load_interaction_batch：执行体接着执行挂起时那一批工具前，读出暂停点冻结的续跑状态与已批准的调用。
+等人的回合不再续跑（暂停点取消、提问被取消、停止按钮）只有一条收尾 _cancel，三个入口只差目标调用的配对文案与终态原因
+（_WaitEnd），补写的事件相同（会话快照 → turn_end → run_end）。
 加锁顺序一律「轮次行 → 暂停点行 → 请求行 → 会话行」，与入队握手、终态脚本一致（轮次行在会话行之前），不靠会话行互斥。
 """
 
@@ -28,6 +31,7 @@ from harness.domain.prompts.interaction import (
     format_question_discussion,
 )
 from harness.domain.prompts.plan_mode import ENTER_PLAN_MODE_RESULT
+from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
 from harness.domain.tool import ToolOutput
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
 from interaction.service import InteractionService
@@ -44,8 +48,20 @@ from workspace.service import WorkspaceService
 ROUTES_KEY = "mcp_refs"
 # 可以把「始终允许」写成工作区全局规则的角色：MCP 工具的 always_scope=global 只对它们开放。
 _GLOBAL_RULE_ROLES = {"owner", "admin"}
-_QUESTION_CANCELLED = "用户取消了问题交互。"
-_SUSPENSION_CANCELLED = "用户取消了运行暂停点。"
+
+
+@dataclass(frozen=True)
+class _WaitEnd:
+    """等人的回合不再续跑的入口差异：目标调用（及暂停点里其余等待中的调用）配对的结果，与轮次的终态原因。"""
+
+    tool_result: str
+    end_reason: str
+
+
+_QUESTION_CANCELLED = _WaitEnd("用户取消了问题交互。", "interaction_cancelled")
+_SUSPENSION_CANCELLED = _WaitEnd("用户取消了运行暂停点。", "interaction_cancelled")
+# 停止按钮（P1，2026-11-20 拍板）：配对文案与终态原因和停止执行中的回合一致。
+_TURN_STOPPED = _WaitEnd(CANCELLED_TOOL_OUTPUT, "user_cancelled")
 
 
 @dataclass(frozen=True)
@@ -65,7 +81,7 @@ class DecisionInput:
 @dataclass(frozen=True)
 class Decided:
     """决定的结果：start_offset 是决定时轮次已分配到的 offset（跟随方从它之后接着看）；replay 表示同一决定的
-    重放（什么都没改，跟随方按现状订阅）；termination 非空表示提问被取消、回合已中断，调用方提交后按序补写
+    重放（什么都没改，跟随方按现状订阅）；termination 非空表示提问被取消、回合已中断，调用方提交后按序补写它的
     closing（会话快照与 turn_end，offset 已在脚本里紧排在 run_end 之前分配）再补写 run_end。"""
 
     turn_id: UUID
@@ -73,7 +89,6 @@ class Decided:
     start_offset: int
     replay: bool = False
     termination: TurnTermination | None = None
-    closing: tuple[BusEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -105,7 +120,7 @@ class SuspensionView:
 
 @dataclass(frozen=True)
 class CancelledInteraction:
-    """交互取消的结果：暂停点、轮次终态（含补写 run_end 用的 offset）与被取消的请求类型。"""
+    """交互取消的结果：暂停点、轮次终态（含补写 run_end 用的 offset 与 run_end 之前的收尾事件）与被取消的请求类型。"""
 
     suspension: SuspensionView
     termination: TurnTermination
@@ -240,15 +255,9 @@ def decide_interaction(db: Session, decision: DecisionInput) -> Outcome[Decided]
     if not interactions.decide(request, suspension, normalized, decision.user_id):
         return Outcome(Decided(turn.id, decision.session_id, start_offset, replay=True))
     if cancel:
-        cancelled = _cancel(
-            db, turn, suspension.id, _QUESTION_CANCELLED, decision.user_id, closing=True
-        )
+        cancelled = _cancel(db, turn, suspension.id, _QUESTION_CANCELLED, decision.user_id)
         decided = Decided(
-            turn.id,
-            decision.session_id,
-            start_offset,
-            termination=cancelled.termination,
-            closing=cancelled.closing,
+            turn.id, decision.session_id, start_offset, termination=cancelled.termination
         )
         return Outcome(decided, wake=cancelled.wake)
     target, record = _target(db, request, suspension)
@@ -266,7 +275,8 @@ def cancel_interaction(
 ) -> Outcome[CancelledInteraction]:
     """取消等人的暂停点（§11.3）：轮次行（FOR UPDATE）→ 暂停点行与请求 → 目标调用配对「用户取消」、账本 rejected，
     本批其余悬空调用补「已取消」→ 轮次 interrupted（interaction_cancelled）、会话 idle，有排队的发言时建后继回合；
-    清残留租约并为补写的 run_end 分配 offset。已经决定的交互不能再取消（409，用轮次取消接口停止执行），回合已结束的 409。"""
+    清残留租约并为收尾事件与补写的 run_end 分配 offset。已经决定的交互不能再取消（409，用轮次取消接口停止执行），
+    回合已结束的 409。"""
     found = InteractionService(db).get_suspension_required(suspension_id, session_id=session_id)
     turn = SessionService(db).lock_interaction_turn(
         found.turn_id, session_id, user_id, workspace_id, terminal=True, cancel=True
@@ -279,6 +289,16 @@ def cancel_interaction(
         kinds=tuple(request.kind for request in cancelled.requests),
     )
     return Outcome(result, wake=cancelled.wake)
+
+
+def stop_waiting_turn(db: Session, turn: SessionTurnRecord) -> Outcome[TurnTermination]:
+    """停止按钮停掉等人的回合（P1，2026-11-20 拍板）：轮次取消脚本已锁住轮次行（FOR UPDATE）、看到它在等人。
+    与暂停点取消同一条收尾（_cancel）：暂停点与待处理的请求取消，等待中的调用配对「已取消」、账本 rejected，
+    轮次 interrupted（user_cancelled），有排队的发言时建后继回合，补写会话快照、turn_end 与 run_end。
+    回应者记回合的发起人：停止接口只有会话创建者能调，回合的发起人就是会话创建者（建回合时取会话的 user_id）。"""
+    suspension = InteractionService(db).waiting_suspension(turn.id)
+    cancelled = _cancel(db, turn, suspension.id, _TURN_STOPPED, turn.user_id)
+    return Outcome(cancelled.termination, wake=cancelled.wake)
 
 
 def _require_waiting(turn: SessionTurnRecord) -> None:
@@ -499,18 +519,17 @@ def _settle(
 
 @dataclass(frozen=True)
 class _Cancelled:
-    """取消暂停点的结果：轮次终态、后继回合的唤醒提示、取消后的暂停点与请求，以及 run_end 之前补写的收尾事件。"""
+    """等人的回合被中断的结果：轮次终态（含 run_end 之前补写的收尾事件）、后继回合的唤醒提示、取消后的暂停点与请求。"""
 
     termination: TurnTermination
     wake: tuple[WakeHint, ...]
     suspension: RuntimeSuspensionRecord
     requests: list[Any]
-    closing: tuple[BusEvent, ...]
 
 
 def _closing_events(session: SessionRecord, status: str) -> tuple[BusEvent, ...]:
-    """提问被取消、回合不再续跑：补发会话快照（status 是派生的运行态）与 turn_end，前端据此离开等待交互状态
-    （事件契约只增不改，P3）。"""
+    """等人的回合不再续跑：补发会话快照（status 是派生的运行态）与 turn_end，前端据此离开等待交互状态。
+    提问被取消原本就有（P3 事件契约只增不改）；暂停点取消与停止按钮走同一条收尾，一并补发。"""
     return (
         RuntimeEvent.session_ready(session.id, session.title, status),
         StreamEvent.turn_end(ORCHESTRATOR_ACTOR, session.id, "user_cancelled", None),
@@ -521,12 +540,11 @@ def _cancel(
     db: Session,
     turn: SessionTurnRecord,
     suspension_id: UUID,
-    message: str,
+    why: _WaitEnd,
     user_id: int,
-    *,
-    closing: bool = False,
 ) -> _Cancelled:
-    """取消暂停点并中断回合；closing 时连同收尾事件的 offset 一起分配（紧排在 run_end 之前）。"""
+    """等人的回合不再续跑的唯一收尾：取消暂停点与待处理的请求（回应者 user_id），等待中的调用配对 why 的结果，
+    轮次按 why 的终态原因中断，收尾事件的 offset 与 run_end 一起分配（紧排在它之前）。调用方已锁住轮次行。"""
     sessions = SessionService(db)
     suspension, requests = InteractionService(db).cancel_suspension(
         suspension_id, user_id, session_id=turn.session_id
@@ -545,14 +563,14 @@ def _cancel(
                 tool_name=record.tool_name,
                 arguments=dict(record.input_args),
             )
-            _settle(db, turn, call, record, ToolOutput.error(message))
+            _settle(db, turn, call, record, ToolOutput.error(why.tool_result))
         elif record.status not in {"succeeded", "failed", "rejected"}:
             raise AgentException.message(
                 "人工交互关联的工具调用状态无效",
                 {"tool_call_id": record.id, "status": record.status},
             )
-    wake = sessions.cancel_interaction_turn(turn.id)
+    wake = sessions.cancel_interaction_turn(turn.id, why.end_reason)
     session = sessions.get_required(turn.session_id)
-    events = _closing_events(session, sessions.status_of(session)) if closing else ()
-    termination = sessions.release_turn_for_detached_end(session, turn, closing=len(events))
-    return _Cancelled(termination, wake, suspension, requests, events)
+    closing = _closing_events(session, sessions.status_of(session))
+    termination = sessions.release_turn_for_detached_end(session, turn, closing=closing)
+    return _Cancelled(termination, wake, suspension, requests)

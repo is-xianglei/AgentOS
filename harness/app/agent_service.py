@@ -182,5 +182,5 @@ class AgentService:
         return await self._agent_runner().cancel_interaction(session_id, suspension_id)
 
     async def cancel_turn(self, session_id: int, turn_id: UUID) -> CancelledTurn:
-        """取消执行中的轮次。"""
+        """停止按钮：停止任何未终结的轮次（待认领、执行中、执行中断待续跑、等人）。"""
         return await self._cancel_turn(session_id, turn_id)

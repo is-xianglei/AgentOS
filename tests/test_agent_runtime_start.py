@@ -15,7 +15,7 @@ from runtime import agent as agent_module
 from runtime.agent import AgentRuntime
 from runtime.scripts.admission import Admitted
 from runtime.scripts.interaction import Decided
-from session.service import MessagePreview, ModelOptionsView
+from session.service import MessagePreview, ModelOptionsView, TurnTermination
 
 pytestmark = pytest.mark.anyio
 
@@ -260,18 +260,16 @@ async def test_start_resume_replay_follows_by_subscription(monkeypatch: pytest.M
 async def test_cancelled_question_writes_closing_events_then_run_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """提问被取消：决定脚本已中断回合，提交之后按序补写脚本交回的会话快照与 turn_end，再补写 run_end(cancelled)，
+    """提问被取消：决定脚本已中断回合，提交之后按序补写终态带回的会话快照与 turn_end，再补写 run_end(cancelled)，
     跟随方按订阅语义读到 run_end 即结束。"""
     log, ended = _Log(), []
     turn_id = uuid4()
-    termination = SimpleNamespace(turn_id=turn_id, status="interrupted", offset=18)
     closing = (
         RuntimeEvent.session_ready(42, "天气", "idle"),
         StreamEvent.turn_end(ORCHESTRATOR_ACTOR, 42, "user_cancelled", None),
     )
-    decided = Decided(
-        turn_id, 42, 17, termination=termination, closing=closing  # type: ignore[arg-type]
-    )
+    termination = TurnTermination(turn_id, 42, "interrupted", "idle", 18, closing=closing)
+    decided = Decided(turn_id, 42, 17, termination=termination)
     runtime = _resume_runtime(monkeypatch, log, decided, ended)
 
     handle = await runtime.start_resume(42, uuid4(), "user_question", {"decision": "cancel"})

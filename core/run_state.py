@@ -13,7 +13,7 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
     session                   最近一次 session_ready.data
     tasks                     最新 task_snapshot.data.tasks(全量替换语义)
     interaction               待处理的 interaction_request.interaction;已答复、被取消(交互取消
-                              接口补写的 run_end(interrupted, cancelled=true))或执行以
+                              接口或停止按钮补写的 run_end(interrupted, cancelled=true))或执行以
                               awaiting_interaction 之外的状态结束后为 null,不保留「已取消」的交互
     workflow                  workflow_progress 节点列表,member 按 agent_id、其余按 phase 去重保序
     inputs                    本 turn 在轮次边界认领入史的排队发言 [{message_id, input_ids, sequence}],
