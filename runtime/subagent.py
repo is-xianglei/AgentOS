@@ -713,31 +713,21 @@ class SubAgentRunner:
                 )
                 raise
             except Exception as exc:
-                logger.exception(
-                    "子代理运行失败",
-                    extra={
-                        "session_id": session_id,
-                        "turn_id": str(parent_turn_id),
-                        "agent_type": member_name,
-                        "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
-                    },
-                )
-                await self.uow.write(
-                    fence, finish_subagent_run, run_id, None, str(exc), self.bus.folded_offset
-                )
-                await self._emit_event(
-                    StreamEvent.error_event(
-                        actor,
-                        session_id,
-                        ErrorInfo(code="SUBAGENT_RUN_FAILED", message=str(exc), fatal=True),
-                    )
-                )
+                await self._fail(actor, session_id, run_id, fence, exc, started_at)
                 raise
         if denied_calls:
             report = f"{report}\n\n{_render_denied_summary(denied_calls)}"
-        await self.uow.write(
-            fence, finish_subagent_run, run_id, report, None, self.bus.folded_offset
-        )
+        try:
+            await self.uow.write(
+                fence, finish_subagent_run, run_id, report, None, self.bus.folded_offset
+            )
+        except LeaseLostError:
+            # 失租不发收尾帧（bus 已停止写入），由 run_end / run_resumed 收口。
+            raise
+        except Exception as exc:
+            # 成功写失败按失败收尾：发 error、不发 turn_end。
+            await self._fail(actor, session_id, run_id, fence, exc, started_at)
+            raise
         result = assembler.last_result
         await self._emit_event(
             StreamEvent.turn_end(actor, session_id, result.stop_reason, result.usage)
@@ -753,6 +743,47 @@ class SubAgentRunner:
             },
         )
         return report
+
+    async def _fail(
+        self,
+        actor: Actor,
+        session_id: int,
+        run_id: int,
+        fence: RunFence,
+        exc: Exception,
+        started_at: float,
+    ) -> None:
+        """turn_start 之后的失败收尾：先尽力补写 failed，再无条件发子运行 error；原异常由调用处上抛。
+
+        error 不依赖可失败的写：父卡收尾帧在 run 上抛之后发出，子运行的终止帧必须先于它（D9）。
+        结束是只在仍 running 时命中的条件写，成功写提交结果不明时补写 failed 也不会覆盖已提交的 succeeded。
+        """
+        context = {
+            "session_id": session_id,
+            "turn_id": str(fence.run_id),
+            "agent_type": actor.name,
+            "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        }
+        logger.exception("子代理运行失败", extra=context)
+        try:
+            await self.uow.write(
+                fence, finish_subagent_run, run_id, None, str(exc), self.bus.folded_offset
+            )
+        except LeaseLostError:
+            raise
+        except Exception:
+            logger.exception(
+                "子代理失败收尾写入失败，仍发出子运行 error，子运行记录 ID=%s",
+                run_id,
+                extra={**context, "subagent_run_id": run_id},
+            )
+        await self._emit_event(
+            StreamEvent.error_event(
+                actor,
+                session_id,
+                ErrorInfo(code="SUBAGENT_RUN_FAILED", message=str(exc), fatal=True),
+            )
+        )
 
     async def prepare_activation(self, session_id: int, launch: TeammateLaunch) -> TeammatePlan:
         """队友激活的准备（阶段 preparing）：继承记忆、工具边界与模型；读库都是读脚本，模型解析在独立短会话里，
