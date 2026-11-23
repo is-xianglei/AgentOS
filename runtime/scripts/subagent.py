@@ -17,13 +17,15 @@ from team.service import TeamService
 
 @dataclass(frozen=True)
 class SubAgentRunStart:
-    """建子代理运行记录的入参：所属会话、运行标识、任务提示、数据库 Agent（只有它构造的规格才有）与父调用。"""
+    """建子代理运行记录的入参：所属会话、运行标识、任务提示、数据库 Agent（只有它构造的规格才有）、父调用与显示名。"""
 
     session_id: int
     member_name: str
     prompt: str
     agent_id: int | None
     parent: ToolCallKey
+    # 子运行的显示名（SubAgentSpec.public_name）：与 agent_id 同源，不带运行标识的前缀。
+    agent_name: str
 
 
 def read_session_options(db: Session, session_id: int) -> ModelOptionsView:
@@ -38,6 +40,7 @@ def open_subagent_run(db: Session, start: SubAgentRunStart) -> Outcome[int]:
         start.member_name,
         start.prompt,
         agent_id=start.agent_id,
+        agent_name=start.agent_name,
         parent=start.parent,
     )
     return Outcome(run_id)

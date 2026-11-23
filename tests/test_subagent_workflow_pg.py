@@ -7,7 +7,8 @@ team_pg 搭法（真实提交、结束物理删除、测试连接带与生产同
 - Agent 工具续跑时按子运行记录对账：已成功取回报告、没有 safe 以外的已执行效果重新执行、有则需要人工处理；
 - 并发闸门先于建运行记录：排队的子代理不建记录、不占连接（F4）；Workflow 顺序成员结束后回合没有未提交的写入（F5）；
 - Workflow 回合在成员之间、成员执行中各杀一次：续跑后已完成的成员不重跑，最终结果正确；并行成员执行中途杀掉，
-  事件流按 run_resumed 的协议折叠之后与库里一致（没结束的成员的半截被丢弃）。
+  事件流按 run_resumed 的协议折叠之后与库里一致（没结束的成员的半截被丢弃）；
+- 运行记录落子运行显示名 agent_name：委派与成员为 agents.name 原文（不带前缀、不截断），内置子代理为 agent_type 值。
 """
 
 import asyncio
@@ -34,6 +35,7 @@ from runtime import subagent as subagent_module
 from runtime.subagent import SubAgentRunner
 from runtime.team import TeamRuntime
 from session.models import SessionRecord, SessionTurnRecord
+from team.service import list_subagent_runs
 from tests.fixtures.harness_factory import make_agent_runtime, make_workflow_runtime
 from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.scoped_tools import FakeScopedSource, FakeScopedTool
@@ -503,6 +505,74 @@ async def _final_text(env: TeamPg, turn_id: uuid.UUID) -> str:
 
 def _member_runs(runs: list[Any]) -> list[tuple[str, str]]:
     return [(row.tool_use_id, row.status) for row in runs]
+
+
+async def test_open_subagent_run_persists_agent_name_pg(
+    env, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """运行记录的 agent_name：lead 回合里内置子代理落 agent_type 值、委派落 agents.name 原文；Workflow 成员同样落
+    Agent 名原文。名字取满 128 字：运行标识带前缀并截断到 120，显示名不截断。列表脚本按新列交回，
+    sub_run_id、parent_id、turn_id 与父调用键一致。"""
+    delegate_name, member_name = "委" * 128, "流" * 128
+    async with env.sessions() as db:
+        delegate = AgentRecord(
+            workspace_id=env.workspace_id,
+            name=delegate_name,
+            system_prompt="你是被委派的Agent",
+            is_enabled=True,
+            created_by_user_id=env.user_id,
+        )
+        db.add(delegate)
+        await db.commit()
+        delegate_id = delegate.id
+    lead_llm = _LLM(
+        _calls(
+            _agent("a1"),
+            ToolCall(
+                id="d1", tool_name="Agent", arguments={"agent_id": delegate_id, "prompt": "审一下"}
+            ),
+        )
+    )
+    lead_turn = await _start_lead(env, lead_llm, _lead_harness(env, _LLM()))
+    await _finished(lead_turn)
+    assert (await _turn(env, lead_turn)).status == "completed"
+
+    # 成员的运行器经组装根装配，只把模型换成成员替身（lead 的启动器自带子代理模型，不受影响）。
+    _inject_members(monkeypatch, _Members(**{member_name: [_text("成员的结论")]}))
+    workflow_id = await _workflow(env, "sequential", member_name)
+    workflow_turn = await _start_workflow(env, workflow_id, _LLM(fallback=None))
+    await _finished(workflow_turn)
+    assert (await _turn(env, workflow_turn)).status == "completed"
+    (member_id,) = await _agent_ids(env, member_name)
+
+    rows = await env.rows(
+        "SELECT run_id, tool_use_id, member_name, agent_id, agent_name FROM subagent_runs "
+        "WHERE session_id = :s ORDER BY id",
+        s=env.session_id,
+    )
+    member_key = f"member:{member_id}"
+    assert sorted(
+        (row.run_id, row.tool_use_id, row.member_name, row.agent_id, row.agent_name) for row in rows
+    ) == sorted(
+        [
+            (lead_turn, "a1", "general-purpose", None, "general-purpose"),
+            (lead_turn, "d1", f"delegate-{delegate_name}"[:120], delegate_id, delegate_name),
+            (workflow_turn, member_key, f"wf-{member_name}"[:120], member_id, member_name),
+        ]
+    )
+
+    gateway = env.harness().detached_uow()
+    responses = await gateway.read(
+        list_subagent_runs, env.session_id, env.user_id, env.workspace_id
+    )
+    assert all(item.sub_run_id == subagent_run_key(item.id) for item in responses)
+    assert sorted((item.turn_id, item.parent_id, item.agent_name) for item in responses) == sorted(
+        [
+            (lead_turn, "a1", "general-purpose"),
+            (lead_turn, "d1", delegate_name),
+            (workflow_turn, member_key, member_name),
+        ]
+    )
 
 
 async def test_queued_subagent_holds_no_connection_and_no_record(

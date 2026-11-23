@@ -2,7 +2,9 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
+
+from core.events import subagent_run_key
 
 
 class TeamResponse(BaseModel):
@@ -88,5 +90,28 @@ class SubAgentRunResponse(BaseModel):
     error_message: str | None = Field(default=None, description="错误信息")
     started_at: datetime = Field(description="开始时间")
     finished_at: datetime | None = Field(default=None, description="结束时间")
+    # validation_alias 只管从 ORM 读：序列化仍按字段名输出 parent_id、turn_id。
+    parent_id: str | None = Field(
+        default=None,
+        validation_alias="tool_use_id",
+        description=(
+            "父调用ID：Agent工具为父回合里那次调用的tool_use id，Workflow成员为member:{agent_id}；"
+            "父调用键落库之前的历史记录为空"
+        ),
+    )
+    turn_id: UUID | None = Field(
+        default=None,
+        validation_alias="run_id",
+        description="父回合ID，父调用键落库之前的历史记录为空",
+    )
+    agent_name: str = Field(
+        description="子运行显示名：数据库Agent为运行当时的Agent名称原文，内置子代理为agent_type值"
+    )
 
     model_config = {"from_attributes": True}
+
+    @computed_field(description="子运行标识，与事件流里的子运行标识同一格式")
+    @property
+    def sub_run_id(self) -> str:
+        """格式只在 core.events.subagent_run_key 定义一处，流与 REST 共用。"""
+        return subagent_run_key(self.id)

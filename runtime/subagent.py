@@ -596,6 +596,8 @@ class SubAgentRunner:
             )
         parent_turn_id = fence.run_id
         member_name = spec.runtime_name
+        # 显示名只算一次：不带运行标识的前缀、不截断，运行记录记下的是运行当时的名字。
+        agent_name = spec.public_name
         logger.info(
             "子代理启动",
             extra={
@@ -653,6 +655,7 @@ class SubAgentRunner:
                     prompt=prompt,
                     agent_id=spec.agent_id,
                     parent=parent,
+                    agent_name=agent_name,
                 ),
             )
             # 一次性子代理的 actor:role=subagent,name=agent_type,唯一键 run_id,task=prompt;

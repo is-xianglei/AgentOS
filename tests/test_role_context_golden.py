@@ -20,6 +20,10 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 不再有 db.commit；系统指令、消息与工具不变。
 §18 第 10 步只改驱动：运行时不再收数据库会话，构造时不再传会话替身；字面量逐字不变。
 落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
+子运行显示名（docs/stream-attribution-design.md §8.3）按同一条重新生成：SubAgentSpec 加 agent_name（数据库 Agent 的
+名字原文，与 agent_id 同有同无，构造时校验），spec/ 情况的 fields 随之多一个字段；仓储的 create 多收 agent_name，
+替身把它记进 run.create。输入区因此改了一处：dynamic/tmp_writable 带 agent_id=9 而没有名字，新约束下构造即抛错，
+补 agent_name="验收"（与 display_name 去掉 wf- 前缀一致），其余输入不变。系统指令、消息、工具与派生结果不变。
 """
 
 import hashlib
@@ -421,6 +425,7 @@ def _dynamic_specs() -> dict[str, SubAgentSpec]:
             shell_access=ShellAccess.TMP_WRITABLE,
             display_name="wf-验收",
             agent_id=9,
+            agent_name="验收",
             tool_profile="workflow_node",
         ),
     }
@@ -885,13 +890,14 @@ class _Fakes:
         prompt: str,
         *,
         agent_id: int | None,
+        agent_name: str,
         run_id: UUID,
         caller_key: str,
         tool_use_id: str,
     ) -> int:
         self.world.record(
             "run.create", member_name=member_name, prompt=prompt, agent_id=agent_id,
-            run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
+            agent_name=agent_name, run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
         )
         return 11
 

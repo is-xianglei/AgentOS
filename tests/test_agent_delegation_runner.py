@@ -181,6 +181,7 @@ async def test_delegate_tools_are_three_way_intersection(
                 system_prompt="人格",
                 display_name="wf-审稿人",
                 agent_id=2,
+                agent_name="审稿人",
                 allowed_tools=_WHITELIST,
             ),
             "workflow_node",
@@ -214,6 +215,7 @@ async def test_delegate_run_record_and_events_carry_agent_id(
         {
             "member_name": "delegate-审稿人",
             "agent_id": 7,
+            "agent_name": "审稿人",
             "run_id": _TURN,
             "caller_key": "lead",
             "tool_use_id": "agent-call",

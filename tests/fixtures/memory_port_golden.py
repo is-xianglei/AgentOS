@@ -4017,6 +4017,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                       'member_name': 'general-purpose',
                                                       'prompt': '整理本周周报要点',
                                                       'agent_id': None,
+                                                      'agent_name': 'general-purpose',
                                                       'run_id': '00000000-0000-4000-8000-00000000e001',
                                                       'caller_key': 'lead',
                                                       'tool_use_id': 'agent-call'},
@@ -4129,6 +4130,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                      'member_name': 'Explore',
                                                      'prompt': '整理本周周报要点',
                                                      'agent_id': None,
+                                                     'agent_name': 'Explore',
                                                      'run_id': '00000000-0000-4000-8000-00000000e001',
                                                      'caller_key': 'lead',
                                                      'tool_use_id': 'agent-call'},
@@ -4208,6 +4210,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                             'member_name': 'general-purpose',
                                             'prompt': '整理本周周报要点',
                                             'agent_id': None,
+                                            'agent_name': 'general-purpose',
                                             'run_id': '00000000-0000-4000-8000-00000000e001',
                                             'caller_key': 'lead',
                                             'tool_use_id': 'agent-call'},
@@ -4286,6 +4289,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                  'member_name': 'general-purpose',
                                                  'prompt': '整理本周周报要点',
                                                  'agent_id': None,
+                                                 'agent_name': 'general-purpose',
                                                  'run_id': '00000000-0000-4000-8000-00000000e001',
                                                  'caller_key': 'lead',
                                                  'tool_use_id': 'agent-call'},
@@ -4371,6 +4375,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                  'member_name': 'general-purpose',
                                                  'prompt': '整理本周周报要点',
                                                  'agent_id': None,
+                                                 'agent_name': 'general-purpose',
                                                  'run_id': '00000000-0000-4000-8000-00000000e001',
                                                  'caller_key': 'lead',
                                                  'tool_use_id': 'agent-call'},
@@ -4457,6 +4462,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                    'member_name': 'general-purpose',
                                                    'prompt': '整理本周周报要点',
                                                    'agent_id': None,
+                                                   'agent_name': 'general-purpose',
                                                    'run_id': '00000000-0000-4000-8000-00000000e001',
                                                    'caller_key': 'lead',
                                                    'tool_use_id': 'agent-call'},
@@ -4542,6 +4548,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                              'member_name': 'general-purpose',
                                              'prompt': '整理本周周报要点',
                                              'agent_id': None,
+                                             'agent_name': 'general-purpose',
                                              'run_id': '00000000-0000-4000-8000-00000000e001',
                                              'caller_key': 'lead',
                                              'tool_use_id': 'agent-call'},
@@ -5016,4 +5023,4 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/recall_selected': {'requests': [{'m
                                                          'member_name': 'writer',
                                                          'outcome': 'idle'}}]}}
 
-EXPECTED_SHA256 = "0fe7f93664c63178fa9c17c062d1cda1c9d47b437657943ba98a68af5a44ab97"
+EXPECTED_SHA256 = "b452f64412b4209e69399fae74e4336afe1e04f106723b29c729f000d6bdcd7f"

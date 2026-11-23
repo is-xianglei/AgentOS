@@ -21,15 +21,17 @@ class SubAgentRunRepository:
         prompt: str,
         *,
         agent_id: int | None,
+        agent_name: str,
         run_id: UUID,
         caller_key: str,
         tool_use_id: str,
     ) -> int:
-        """建一条 running 的运行记录并返回 ID；run_id、caller_key、tool_use_id 指回父调用。"""
+        """建一条 running 的运行记录并返回 ID；run_id、caller_key、tool_use_id 指回父调用，agent_name 是显示名。"""
         run = SubAgentRunRecord(
             session_id=session_id,
             member_name=member_name,
             agent_id=agent_id,
+            agent_name=agent_name,
             status="running",
             prompt=prompt,
             run_id=run_id,

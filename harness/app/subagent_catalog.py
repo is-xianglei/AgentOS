@@ -120,6 +120,7 @@ def build_agent_spec(
     """把数据库 Agent 的运行配置桥接成 SubAgentSpec,Workflow 成员与默认 Agent 委派共用。
 
     agent_type 只表示能力档位,display_name 才是运行标识(落运行记录、发事件、判权限);
+    agent_name 取 Agent 名原文,是子运行的显示名(不带前缀、不截断);
     tool_profile 决定工具按 workflow_node 还是 delegate 档位裁决。模型取 Agent 自身配置,
     是否生效由子代理运行器按会话模型选项决定,两条调用路径规则一致。
     """
@@ -127,6 +128,7 @@ def build_agent_spec(
         agent_type=AgentType.GENERAL_PURPOSE,
         display_name=display_name,
         agent_id=config.agent_id,
+        agent_name=config.name,
         system_prompt=config.system_prompt,
         allowed_tools=config.tool_runtime_names,
         model=config.model_name,
@@ -158,6 +160,7 @@ def build_teammate_spec(config: AgentRuntimeConfig) -> SubAgentSpec:
         agent_type=AgentType.GENERAL_PURPOSE,
         display_name=f"{TEAMMATE_DISPLAY_NAME_PREFIX}{config.name}",
         agent_id=config.agent_id,
+        agent_name=config.name,
         system_prompt=config.system_prompt,
         allowed_tools=allowed_tools,
         model=config.model_name,

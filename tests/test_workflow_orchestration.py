@@ -1477,7 +1477,9 @@ async def test_runtime_resume_announces_and_skips_completed_members(
     claim = await workflow.claim(fresh=False, attempt=2)
     workflow.uow.workflow_plans[claim.turn_id] = _PLAN
     first = await workflow.uow._w_open_subagent_run(
-        SubAgentRunStart(_SESSION_ID, "wf-分析师", _QUESTION, 1, member_call(claim.turn_id, 1))
+        SubAgentRunStart(
+            _SESSION_ID, "wf-分析师", _QUESTION, 1, member_call(claim.turn_id, 1), "分析师"
+        )
     )
     await workflow.uow._w_finish_subagent_run(first.value, "已落库的结论", None, 7)
     runtime = workflow.runtime(monkeypatch)

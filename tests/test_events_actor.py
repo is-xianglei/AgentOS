@@ -210,15 +210,16 @@ async def test_runner_passes_spec_agent_id_to_run_record_and_actor(
         system_prompt="人格",
         display_name="wf-审稿人",
         agent_id=2,
+        agent_name="审稿人",
         omit_inherited_memory=True,
     )
 
     report = await runner.run(_SID, "任务", spec, **_ROOT)
 
     assert report == "报告"
-    assert [(item["member_name"], item["agent_id"]) for item in repo.create_kwargs] == [
-        ("wf-审稿人", 2)
-    ]
+    assert [
+        (item["member_name"], item["agent_id"], item["agent_name"]) for item in repo.create_kwargs
+    ] == [("wf-审稿人", 2, "审稿人")]
     turn_start = bus.events[0].to_dict()
     assert turn_start["type"] == "turn_start"
     assert turn_start["actor"] == {
@@ -241,9 +242,9 @@ async def test_runner_keeps_builtin_spec_record_and_actor_unchanged(
 
     await runner.run(_SID, "找代码", get_subagent_spec(AgentType.EXPLORE), **_ROOT)
 
-    assert [(item["member_name"], item["agent_id"]) for item in repo.create_kwargs] == [
-        ("Explore", None)
-    ]
+    assert [
+        (item["member_name"], item["agent_id"], item["agent_name"]) for item in repo.create_kwargs
+    ] == [("Explore", None, "Explore")]
     assert bus.events[0].to_dict()["actor"] == {
         "role": "subagent",
         "name": "Explore",

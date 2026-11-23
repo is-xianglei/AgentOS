@@ -50,6 +50,9 @@ tool_result 改由结果行的写随提交发出、结果行记下它的 offset�
 写下的结果由接着执行的运行经写脚本 publish_decided_result 补发（journal 在补发的 tool_result 之前多出这个脚本的写、
 它读本回合消息与提交三条）。事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None）。
 发给模型的请求、事件、日志、工具记录、最终状态与返回值逐字不变。
+子运行显示名（docs/stream-attribution-design.md §8.3）按同一条重新生成子代理情况：运行记录多记显示名 agent_name，
+仓储的 create 多收这个参数，替身把它记进 run.create（内置子代理为 agent_type 值，委派为 Agent 名原文）。
+journal 里只有 run.create 多出 agent_name，其余观测逐字不变。
 """
 
 import hashlib
@@ -1140,13 +1143,15 @@ class _Fakes:
         prompt: str,
         *,
         agent_id: int | None,
+        agent_name: str,
         run_id: UUID,
         caller_key: str,
         tool_use_id: str,
     ) -> int:
         self.world.record(
             "run.create", session_id=session_id, member_name=member_name, prompt=prompt,
-            agent_id=agent_id, run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
+            agent_id=agent_id, agent_name=agent_name, run_id=run_id, caller_key=caller_key,
+            tool_use_id=tool_use_id,
         )
         return 31
 

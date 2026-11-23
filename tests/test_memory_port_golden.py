@@ -37,6 +37,8 @@ status 换成按最近一轮派生的只读属性（与 SessionService.status_of
 仓储的 update_status 换成只刷新最后活跃时间的 touch（journal 里 session.update_status 一条换成 session.touch 一条），
 派生读一次最近一轮（journal 多出 session.latest_turn_state）。记忆的观测与最终状态不变。
 落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
+子运行显示名（docs/stream-attribution-design.md §8.3）按同一条重新生成子代理情况：运行记录多记显示名 agent_name，
+仓储的 create 多收这个参数，替身把它记进 run.create。journal 里只有 run.create 多出 agent_name，记忆的观测不变。
 """
 
 import hashlib
@@ -1036,13 +1038,14 @@ class _Fakes:
         prompt: str,
         *,
         agent_id: int | None,
+        agent_name: str,
         run_id: UUID,
         caller_key: str,
         tool_use_id: str,
     ) -> int:
         self.world.record(
             "run.create", member_name=member_name, prompt=prompt, agent_id=agent_id,
-            run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
+            agent_name=agent_name, run_id=run_id, caller_key=caller_key, tool_use_id=tool_use_id,
         )
         return 21
 

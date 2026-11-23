@@ -403,7 +403,12 @@ class SubAgentRunRecord(Base):
         ForeignKey("agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="成员对应的Agent ID，仅Workflow成员填写，内置子代理与团队成员为空",
+        comment="成员对应的Agent ID，委派自建Agent与Workflow成员填写，内置子代理与团队成员为空",
+    )
+    # 与 agents.name 同宽：记运行当时的名字，Agent 改名、软删或物理删除后不变。
+    agent_name: Mapped[str] = mapped_column(
+        String(128),
+        comment="子运行显示名：数据库Agent为agents.name原文，内置子代理为agent_type值",
     )
     status: Mapped[str] = mapped_column(
         String(32), default="running", index=True, comment=SUBAGENT_RUN_STATUS_COMMENT

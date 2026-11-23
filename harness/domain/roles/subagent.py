@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol, Self
 
+from core.errors import AgentException
 from harness.domain.context import Context, ToolSpec
 from harness.domain.messages import Message, UserMessage
 from harness.domain.prompts.memory import MEMORY_TRUST_RULES
@@ -85,9 +86,26 @@ class SubAgentSpec:
     # 数据库 Agent 主键；动态 spec（workflow 成员、被委派的自建 Agent）传入，供事件与运行记录
     # 归到具体 Agent。内置 spec 留空，事件形状与运行记录保持原样。
     agent_id: int | None = None
+    # 数据库 Agent 的 agents.name 原文（不带前缀、不截断），与 agent_id 同有同无；内置 spec 留空。
+    agent_name: str = ""
     # 工具裁决档位：数据库 Agent 构造的 spec 显式声明 workflow_node 或 delegate。
     # 留空时沿用旧规则：带 agent_id 视为 workflow_node，否则为 subagent，见 SubAgentRunner.run。
     tool_profile: ToolProfile | None = None
+
+    def __post_init__(self) -> None:
+        if (self.agent_id is None) != (not self.agent_name):
+            raise AgentException.message(
+                "子代理规格的 agent_id 与 agent_name 必须同时提供或同时为空",
+                {"agent_id": self.agent_id, "agent_name": self.agent_name},
+            )
+
+    @property
+    def public_name(self) -> str:
+        """子运行的显示名：数据库 Agent 取 agents.name 原文，内置子代理取 agent_type 值。
+
+        与 runtime_name 不同，它不带 wf- / delegate- 前缀、不截断，只用于展示与运行记录的 agent_name。
+        """
+        return self.agent_name or self.agent_type.value
 
     @property
     def runtime_name(self) -> str:

@@ -1140,9 +1140,11 @@ class TeamService:
         prompt: str,
         *,
         agent_id: int | None,
+        agent_name: str,
         parent: ToolCallKey,
     ) -> int:
-        """建一条 running 的子代理运行记录（指回父调用）并返回 ID；agent_id 只有数据库 Agent 构造的规格才传入。
+        """建一条 running 的子代理运行记录（指回父调用）并返回 ID；agent_id 只有数据库 Agent 构造的规格才传入，
+        agent_name 是显示名（数据库 Agent 为 agents.name 原文，内置子代理为 agent_type 值）。
 
         同一父调用上一次尝试还在 running（根运行续跑时对账确认可以重新执行）：先把它改 interrupted、它账本里仍在
         执行中的意图改 unknown，再建新记录；同一父调用至多一条 running 由部分唯一索引保证。
@@ -1157,6 +1159,7 @@ class TeamService:
             member_name,
             prompt,
             agent_id=agent_id,
+            agent_name=agent_name,
             run_id=parent.run_id,
             caller_key=parent.caller_key,
             tool_use_id=parent.tool_use_id,
