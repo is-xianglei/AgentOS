@@ -1,15 +1,17 @@
-"""流式事件的类型化定义(对齐 docs/streaming-protocol.md)。
+"""流式事件的类型化定义；线路格式与归属规则见 docs/stream-attribution-design.md。
 
-统一 orchestrator(主循环)、subagent(一次性子代理)、teammate(持久成员)三类
-产出者的事件构造。所有事件封装为对象,不裸传 dict,通过 to_dict() 序列化为 SSE 帧;
+所有事件封装为对象,不裸传 dict,通过 to_dict() 序列化为 SSE 帧;
 sequence 由 StreamBus 在入队时注入,不在对象构造期填充。
 
 三类信封:
-1. StreamEvent —— actor 产出的生命周期、内容、工具、交互、错误和编排进度事件。
-2. RuntimeEvent —— 会话级控制事件(如 session_ready),不属于某个 actor 的产出,
-   仅用于前端建立连接 / 拿 session 元信息。
-3. RunEvent —— 一次执行的边界事件(run_started / run_end),由执行包装层写入,
-   业务代码不直接构造。
+1. StreamEvent —— 产出者的生命周期、内容、工具、交互、错误和编排进度事件。归属是 MAIN(本条流的主线:
+   主 Agent、Workflow 编排者或该激活的队友,线路上不带归属)或 SubRun(子代理、Workflow 成员,线路上包进
+   subagent_event 外层),外层包装只在 StreamEvent.to_dict 一处完成。
+2. RuntimeEvent —— 会话级控制事件(如 session_ready),不属于任何产出者,没有归属参数。
+3. RunEvent —— 一次执行的边界事件(run_started / run_resumed / run_end),由执行包装层写入,
+   业务代码不直接构造,同样没有归属参数。
+
+Actor 是内部身份(Hook、工具网关、编排上下文按它区分产出者种类),不上线路。
 """
 
 from __future__ import annotations
@@ -21,16 +23,17 @@ from typing import Any
 
 
 class ActorRole(str, Enum):
-    """事件产出者的绝对种类(不随团队层级变化)。"""
+    """内部身份的绝对种类(不随团队层级变化),Hook 与工具网关据此区分产出者。"""
 
-    ORCHESTRATOR = "orchestrator"  # 会话主循环
-    SUBAGENT = "subagent"  # Agent 工具派的一次性子代理
+    ORCHESTRATOR = "orchestrator"  # 会话主循环与 Workflow 编排者
+    SUBAGENT = "subagent"  # Agent 工具派的一次性子代理与 Workflow 成员
     TEAMMATE = "teammate"  # TeamSpawn 派的持久成员
 
 
 class EventType(str, Enum):
-    """协议事件类型。除 workflow_progress 仅由 Workflow 编排者(orchestrator)产出外,
-    其余所有 actor 通用。
+    """StreamEvent 的事件类型:主线帧的 type,子运行帧(subagent_event)的 sub_type。
+
+    interaction_request 与 workflow_progress 只出现在主线,子运行构造即抛错。
     """
 
     TURN_START = "turn_start"
@@ -46,6 +49,13 @@ class EventType(str, Enum):
     WORKFLOW_PROGRESS = "workflow_progress"
 
 
+# 子运行帧在线路上的 type;原事件名放在 sub_type。
+SUBAGENT_EVENT_TYPE = "subagent_event"
+
+# 子运行不会产出的事件类型:子代理与成员不能发起人工交互,编排进度只由编排者产出。
+_MAIN_ONLY_TYPES = frozenset({EventType.INTERACTION_REQUEST, EventType.WORKFLOW_PROGRESS})
+
+
 class BlockType(str, Enum):
     """内容块类型。"""
 
@@ -55,58 +65,13 @@ class BlockType(str, Enum):
 
 
 @dataclass(frozen=True)
-class TeamRef:
-    """团队引用(仅 teammate 的 actor 携带)。is_lead 表达团队内相对角色。"""
-
-    id: int
-    is_lead: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "is_lead": self.is_lead}
-
-
-@dataclass(frozen=True)
 class Actor:
-    """事件产出者。
-
-    role 是绝对种类;name 是显示名(orchestrator 固定 'orchestrator',
-    subagent 用 agent_type,teammate 用成员名)。run_id 用于区分同名并发运行
-    (subagent 的唯一键);task/team 是只在开场事件携带的元信息。
-    agent_id 供前端把事件稳定归到工作流图节点:name 可能重名或被截断,主键不会。
+    """内部身份:role 是绝对种类,name 是运行标识(主循环固定 'orchestrator',子代理为 spec 的运行标识,
+    队友为成员名)。只交给 Hook、工具网关与编排上下文,不上线路;线路上的归属见 MainLine / SubRun。
     """
 
     role: ActorRole
     name: str
-    run_id: str | None = None
-    task: str | None = None
-    team: TeamRef | None = None
-    # 数据库 Agent 主键;仅 workflow 成员携带,内置子代理 / teammate / 主循环为 None。
-    agent_id: int | None = None
-
-    def to_dict_full(self) -> dict[str, Any]:
-        """完整形态:供开场事件(turn_start)使用,带 task / team。"""
-        data: dict[str, Any] = {"role": self.role.value, "name": self.name}
-        if self.run_id is not None:
-            data["run_id"] = self.run_id
-        if self.task is not None:
-            data["task"] = self.task
-        if self.team is not None:
-            data["team"] = self.team.to_dict()
-        if self.agent_id is not None:
-            data["agent_id"] = self.agent_id
-        return data
-
-    def to_dict_compact(self) -> dict[str, Any]:
-        """精简形态:供高频增量事件使用,只带定位键。
-
-        agent_id 也在此输出:前端靠增量事件归节点,只在 turn_start 带等于没加。
-        """
-        data: dict[str, Any] = {"role": self.role.value, "name": self.name}
-        if self.run_id is not None:
-            data["run_id"] = self.run_id
-        if self.agent_id is not None:
-            data["agent_id"] = self.agent_id
-        return data
 
 
 # 主循环来源常量,避免到处手写。
@@ -114,35 +79,57 @@ ORCHESTRATOR_ACTOR = Actor(role=ActorRole.ORCHESTRATOR, name="orchestrator")
 
 
 def subagent_run_key(run_id: int) -> str:
-    """一次子运行（subagent_runs.id）在事件里的 actor.run_id；续跑时 run_resumed 按它给出各子运行的落库水位。"""
+    """一次子运行(subagent_runs.id)的 sub_run_id:流里的 SubRun、run_resumed 的 sub_run_watermarks 与
+    REST 的 sub_run_id 都由它生成,格式只定义在这一处。"""
     return f"run-{run_id}"
 
 
-def subagent_actor(
-    agent_type: str,
-    run_id: str,
-    task: str | None = None,
-    *,
-    agent_id: int | None = None,
-) -> Actor:
-    """构造一次性子代理来源(唯一键是 run_id);agent_id 仅 workflow 成员传入。"""
-    return Actor(
-        role=ActorRole.SUBAGENT,
-        name=agent_type,
-        run_id=run_id,
-        task=task,
-        agent_id=agent_id,
-    )
+def subagent_actor(name: str) -> Actor:
+    """一次性子代理或 Workflow 成员的内部身份,name 是 spec 的运行标识。"""
+    return Actor(role=ActorRole.SUBAGENT, name=name)
 
 
-def teammate_actor(
-    name: str,
-    run_id: str,
-    task: str | None = None,
-    team: TeamRef | None = None,
-) -> Actor:
-    """构造持久成员来源(唯一键是 name)。"""
-    return Actor(role=ActorRole.TEAMMATE, name=name, run_id=run_id, task=task, team=team)
+def teammate_actor(name: str) -> Actor:
+    """持久成员的内部身份,name 是成员名。"""
+    return Actor(role=ActorRole.TEAMMATE, name=name)
+
+
+class MainLine(Enum):
+    """主线归属:本条流的主产出者(主 Agent 回合里是主 Agent,Workflow 回合里是编排者,队友激活流里是该队友)。
+
+    只有一个取值 MAIN;用枚举而不是 None 表示主线,和类型显式区分主线与子运行。
+    """
+
+    MAIN = "main"
+
+
+MAIN = MainLine.MAIN
+
+
+@dataclass(frozen=True)
+class SubRun:
+    """子运行归属:一次 SubAgentRunner.run(Agent 工具派的子代理、委派的自建 Agent 或 Workflow 成员)。
+
+    parent_id 是父键:Agent 子代理为发起它的 tool_use id,Workflow 成员为 member:{agent_id},都等于
+    subagent_runs.tool_use_id;sub_run_id 由 subagent_run_key 生成;agent_id 是数据库 Agent 主键(内置子代理
+    为 None);agent_name 是显示名(数据库 Agent 为 agents.name 原文,内置子代理为 agent_type 值)。
+    四个字段在线路上每帧都输出,构造期拒绝空串。
+    """
+
+    parent_id: str
+    sub_run_id: str
+    agent_id: int | None
+    agent_name: str
+
+    def __post_init__(self) -> None:
+        for name in ("parent_id", "sub_run_id", "agent_name"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"子运行归属的 {name} 不得为空")
+
+
+# StreamEvent 的归属:主线常量或某个子运行。
+type Attribution = MainLine | SubRun
 
 
 @dataclass(frozen=True)
@@ -268,8 +255,9 @@ class WorkflowProgressStatus(str, Enum):
 class WorkflowProgressInfo:
     """Workflow 编排进度:phase/status 受控,其余按非 None 输出。
 
-    member 阶段必带 agent_id;member_name 通常同时携带,但配置期失败(成员停用/软删/不存在)
-    时拿不到 Agent 名,允许为 None。routing/done 带被选中的 agent_id;
+    member 阶段必带 agent_id 与 member_id(成员卡的父键 member:{agent_id},与成员子运行的 parent_id 相同);
+    member_name 通常同时携带,但配置期失败(成员停用/软删/不存在)时拿不到 Agent 名,允许为 None。
+    routing/done 带被选中的 agent_id,但不是成员节点,不带 member_id;
     ordinal/total 仅 Sequential 的 member 阶段携带(1 起算)。不带成员输出正文与路由理由。
     """
 
@@ -279,15 +267,21 @@ class WorkflowProgressInfo:
     member_name: str | None = None
     ordinal: int | None = None
     total: int | None = None
+    member_id: str | None = None
 
     def __post_init__(self) -> None:
         """构造期拦下非法字段组合,让契约在类型层而非前端状态机里暴露。"""
         if self.phase is WorkflowPhase.MEMBER:
-            # 只强制 agent_id:前端靠它归节点;member_name 在配置期失败时无从获取,不作强制。
+            # 不强制 member_name:配置期失败时无从获取。
             if self.agent_id is None:
                 raise ValueError("member 阶段的进度事件必须携带 agent_id")
-        elif self.ordinal is not None or self.total is not None:
+            if not self.member_id:
+                raise ValueError("member 阶段的进度事件必须携带 member_id")
+            return
+        if self.ordinal is not None or self.total is not None:
             raise ValueError(f"{self.phase.value} 阶段的进度事件不得携带 ordinal / total")
+        if self.member_id is not None:
+            raise ValueError(f"{self.phase.value} 阶段的进度事件不得携带 member_id")
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"phase": self.phase.value, "status": self.status.value}
@@ -299,19 +293,22 @@ class WorkflowProgressInfo:
             data["ordinal"] = self.ordinal
         if self.total is not None:
             data["total"] = self.total
+        if self.member_id is not None:
+            data["member_id"] = self.member_id
         return data
 
 
 @dataclass
 class StreamEvent:
-    """Actor 级流式协议事件的统一载体。
+    """产出者级流式协议事件的统一载体。
 
-    type 决定携带哪些 payload 子对象;sequence 由 StreamBus 注入。
-    用工厂方法构造,不直接填字段,保证各类型字段组合正确。
+    type 决定携带哪些 payload 子对象;origin 是归属(MAIN 或 SubRun),线路包装由 to_dict 统一完成;
+    task 只在子运行的 turn_start 携带(子运行收到的完整 prompt);sequence 由 StreamBus 注入。
+    用工厂方法构造,不直接填字段;__post_init__ 拦下非法的归属与字段组合。
     """
 
     type: EventType
-    actor: Actor
+    origin: Attribution
     session_id: int
     block: BlockInfo | None = None
     tool: ToolInfo | None = None
@@ -321,21 +318,42 @@ class StreamEvent:
     text: str | None = None
     stop_reason: str | None = None
     progress: WorkflowProgressInfo | None = None
+    task: str | None = None
     sequence: int | None = None
+
+    def __post_init__(self) -> None:
+        """构造期校验归属:reducer 的「子运行 error 即收口」与外层字段齐全都依赖这里,不靠约定。"""
+        if not isinstance(self.origin, (MainLine, SubRun)):
+            raise TypeError(f"事件归属必须是 MAIN 或 SubRun,实际为 {type(self.origin).__name__}")
+        if self.origin is MAIN:
+            if self.task is not None:
+                raise ValueError("主线事件不得携带 task")
+            return
+        if self.type in _MAIN_ONLY_TYPES:
+            raise ValueError(f"子运行不得产出 {self.type.value} 事件")
+        if self.type is EventType.TURN_START:
+            if self.task is None:
+                raise ValueError("子运行的 turn_start 必须携带 task")
+        elif self.task is not None:
+            raise ValueError("只有子运行的 turn_start 携带 task")
+        if self.type is EventType.ERROR and (self.error is None or not self.error.fatal):
+            raise ValueError("子运行的 error 必须是终止错误(fatal=true)")
 
     # ---- 工厂方法:生命周期 ----
 
     @classmethod
-    def turn_start(cls, actor: Actor, session_id: int) -> StreamEvent:
-        return cls(type=EventType.TURN_START, actor=actor, session_id=session_id)
+    def turn_start(
+        cls, origin: Attribution, session_id: int, *, task: str | None = None
+    ) -> StreamEvent:
+        return cls(type=EventType.TURN_START, origin=origin, session_id=session_id, task=task)
 
     @classmethod
     def turn_end(
-        cls, actor: Actor, session_id: int, stop_reason: str | None, usage: Usage | None
+        cls, origin: Attribution, session_id: int, stop_reason: str | None, usage: Usage | None
     ) -> StreamEvent:
         return cls(
             type=EventType.TURN_END,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             stop_reason=stop_reason,
             usage=usage,
@@ -345,20 +363,20 @@ class StreamEvent:
 
     @classmethod
     def block_start(
-        cls, actor: Actor, session_id: int, index: int, block_type: BlockType
+        cls, origin: Attribution, session_id: int, index: int, block_type: BlockType
     ) -> StreamEvent:
         return cls(
             type=EventType.BLOCK_START,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             block=BlockInfo(index=index, block_type=block_type),
         )
 
     @classmethod
-    def block_stop(cls, actor: Actor, session_id: int, index: int) -> StreamEvent:
+    def block_stop(cls, origin: Attribution, session_id: int, index: int) -> StreamEvent:
         return cls(
             type=EventType.BLOCK_STOP,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             block=BlockInfo(index=index),
         )
@@ -366,20 +384,22 @@ class StreamEvent:
     # ---- 工厂方法:内容增量 ----
 
     @classmethod
-    def thinking_delta(cls, actor: Actor, session_id: int, index: int, text: str) -> StreamEvent:
+    def thinking_delta(
+        cls, origin: Attribution, session_id: int, index: int, text: str
+    ) -> StreamEvent:
         return cls(
             type=EventType.THINKING_DELTA,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             block=BlockInfo(index=index),
             text=text,
         )
 
     @classmethod
-    def text_delta(cls, actor: Actor, session_id: int, index: int, text: str) -> StreamEvent:
+    def text_delta(cls, origin: Attribution, session_id: int, index: int, text: str) -> StreamEvent:
         return cls(
             type=EventType.TEXT_DELTA,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             block=BlockInfo(index=index),
             text=text,
@@ -388,29 +408,31 @@ class StreamEvent:
     # ---- 工厂方法:工具 ----
 
     @classmethod
-    def tool_use(cls, actor: Actor, session_id: int, index: int, tool: ToolInfo) -> StreamEvent:
+    def tool_use(
+        cls, origin: Attribution, session_id: int, index: int, tool: ToolInfo
+    ) -> StreamEvent:
         return cls(
             type=EventType.TOOL_USE,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             block=BlockInfo(index=index),
             tool=tool,
         )
 
     @classmethod
-    def tool_result(cls, actor: Actor, session_id: int, tool: ToolInfo) -> StreamEvent:
-        return cls(type=EventType.TOOL_RESULT, actor=actor, session_id=session_id, tool=tool)
+    def tool_result(cls, origin: Attribution, session_id: int, tool: ToolInfo) -> StreamEvent:
+        return cls(type=EventType.TOOL_RESULT, origin=origin, session_id=session_id, tool=tool)
 
     @classmethod
     def interaction_request(
         cls,
-        actor: Actor,
+        origin: Attribution,
         session_id: int,
         interaction: InteractionInfo,
     ) -> StreamEvent:
         return cls(
             type=EventType.INTERACTION_REQUEST,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             interaction=interaction,
         )
@@ -418,35 +440,49 @@ class StreamEvent:
     # ---- 工厂方法:错误 ----
 
     @classmethod
-    def error_event(cls, actor: Actor, session_id: int, error: ErrorInfo) -> StreamEvent:
-        return cls(type=EventType.ERROR, actor=actor, session_id=session_id, error=error)
+    def error_event(cls, origin: Attribution, session_id: int, error: ErrorInfo) -> StreamEvent:
+        return cls(type=EventType.ERROR, origin=origin, session_id=session_id, error=error)
 
     # ---- 工厂方法:Workflow 编排进度 ----
 
     @classmethod
     def workflow_progress(
-        cls, actor: Actor, session_id: int, progress: WorkflowProgressInfo
+        cls, origin: Attribution, session_id: int, progress: WorkflowProgressInfo
     ) -> StreamEvent:
         return cls(
             type=EventType.WORKFLOW_PROGRESS,
-            actor=actor,
+            origin=origin,
             session_id=session_id,
             progress=progress,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化为 SSE 帧。turn_start 用完整 actor(带 task/team),其余用精简 actor。"""
-        if self.type is EventType.TURN_START:
-            actor_dict = self.actor.to_dict_full()
+        """序列化为 SSE 帧,线路归属的唯一包装点。
+
+        主线:type、session_id、sequence 之后平铺载荷,不带归属。
+        子运行:type 固定为 subagent_event,原事件名放进 sub_type;session_id、sequence 之后是
+        parent_id、sub_run_id、agent_id、agent_name 四个外层字段(agent_id 为 None 时照样输出),
+        turn_start 另带 task,最后平铺与主线同名事件逐字相同的载荷。
+        """
+        origin = self.origin
+        if isinstance(origin, SubRun):
+            data: dict[str, Any] = {
+                "type": SUBAGENT_EVENT_TYPE,
+                "sub_type": self.type.value,
+                "session_id": self.session_id,
+            }
+            if self.sequence is not None:
+                data["sequence"] = self.sequence
+            data["parent_id"] = origin.parent_id
+            data["sub_run_id"] = origin.sub_run_id
+            data["agent_id"] = origin.agent_id
+            data["agent_name"] = origin.agent_name
+            if self.task is not None:
+                data["task"] = self.task
         else:
-            actor_dict = self.actor.to_dict_compact()
-        data: dict[str, Any] = {
-            "type": self.type.value,
-            "session_id": self.session_id,
-            "actor": actor_dict,
-        }
-        if self.sequence is not None:
-            data["sequence"] = self.sequence
+            data = {"type": self.type.value, "session_id": self.session_id}
+            if self.sequence is not None:
+                data["sequence"] = self.sequence
         if self.block is not None:
             data["block"] = self.block.to_dict()
         if self.tool is not None:
@@ -468,7 +504,7 @@ class StreamEvent:
 
 @dataclass
 class RuntimeEvent:
-    """会话级控制事件(不属于某个 actor 的产出)。
+    """会话级控制事件(不属于任何产出者,没有归属)。
 
     用于前端建立连接 / 拿 session 元信息,典型为 session_ready。
     与 StreamEvent 并行存在;sequence 同样由 StreamBus 注入。
@@ -498,7 +534,7 @@ class RuntimeEvent:
 
         tasks 为该 session 下全量任务的序列化列表(含 id/subject/status/owner/
         blocked_by 等),reason 仅作前端调试/动画提示(baseline/created/updated)。
-        任务是 session 级状态、不属于任何 actor 的产出,故走 RuntimeEvent 而非 StreamEvent。
+        任务是 session 级状态、不属于任何产出者,故走 RuntimeEvent 而非 StreamEvent。
         """
         data: dict[str, Any] = {"session_id": session_id, "tasks": tasks}
         if reason is not None:
@@ -563,8 +599,9 @@ class RunEvent:
     (含唤醒队友产生的事件)之后写入,订阅方读到即结束本次 SSE。
     run_resumed 紧跟续跑执行的 run_started:attempt 是执行尝试次数,watermark 是落库水位,
     订阅方丢弃水位之后已流式显示的内容(上一次尝试没落库的部分,续跑会重新产出)。
-    actor_watermarks 按 actor.run_id 给出各子运行自己的落库水位,覆盖这些 actor 的 watermark:并行成员交错写事件流,
+    sub_run_watermarks 按 sub_run_id 给出各子运行自己的落库水位,覆盖这些子运行的 watermark:并行成员交错写事件流,
     回合的水位分不开它们——已结束的成员保留到结束时的水位,没结束的(续跑重新执行或放弃)整段丢弃(水位 0)。
+    只有 Workflow 续跑带它;主 Agent 续跑不带,子运行按回合的 watermark 丢弃。
     """
 
     type: str
@@ -575,7 +612,7 @@ class RunEvent:
     expired: bool = False
     attempt: int | None = None
     watermark: int | None = None
-    actor_watermarks: dict[str, int] | None = None
+    sub_run_watermarks: dict[str, int] | None = None
     sequence: int | None = None
 
     @classmethod
@@ -589,14 +626,14 @@ class RunEvent:
         *,
         attempt: int,
         watermark: int,
-        actor_watermarks: Mapping[str, int] | None = None,
+        sub_run_watermarks: Mapping[str, int] | None = None,
     ) -> RunEvent:
         return cls(
             type="run_resumed",
             turn_id=turn_id,
             attempt=attempt,
             watermark=watermark,
-            actor_watermarks=dict(actor_watermarks) if actor_watermarks else None,
+            sub_run_watermarks=dict(sub_run_watermarks) if sub_run_watermarks else None,
         )
 
     @classmethod
@@ -632,8 +669,8 @@ class RunEvent:
             data["attempt"] = self.attempt
         if self.watermark is not None:
             data["watermark"] = self.watermark
-        if self.actor_watermarks:
-            data["actor_watermarks"] = dict(self.actor_watermarks)
+        if self.sub_run_watermarks:
+            data["sub_run_watermarks"] = dict(self.sub_run_watermarks)
         if self.sequence is not None:
             data["sequence"] = self.sequence
         return data

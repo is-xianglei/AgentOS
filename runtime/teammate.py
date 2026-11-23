@@ -16,7 +16,7 @@ from uuid import UUID
 
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunBus, StreamBus
-from core.events import ErrorInfo, RunEvent, StreamEvent, TeamRef, teammate_actor
+from core.events import MAIN, ErrorInfo, RunEvent, StreamEvent, teammate_actor
 from harness.app.loop import (
     LoopExit,
     LoopPolicy,
@@ -124,6 +124,7 @@ class _Activation:
         return ReviewedCalls(
             reviewer=reviewer,
             emit=bus.emit,
+            origin=run.origin,
             policies=run.policies,
             gateway=run.tool_gateway,
             spec=run.spec,
@@ -283,7 +284,7 @@ class TeammateRunner:
             await self._fail(ref, exc)
             await self._bus.emit(
                 StreamEvent.error_event(
-                    work.run.actor,
+                    MAIN,
                     ref.session_id,
                     ErrorInfo(code="TEAMMATE_RUN_FAILED", message=str(exc), fatal=True),
                 )
@@ -326,18 +327,13 @@ class TeammateRunner:
             role=member.role,
             memory_prefix=plan.memory_prefix,
         )
-        team_ref: TeamRef | None = None
-        if member.team_id is not None:
-            team_ref = TeamRef(id=member.team_id)
-        # 队友的 actor:role=teammate,唯一键 name,run_id 为激活 ID。
-        actor = teammate_actor(
-            member.name, run_id=str(ref.activation_id), task=member.prompt, team=team_ref
-        )
+        # 激活流只有这个队友一个产出者,事件都在主线上;身份由团队流的 team_activation 给出。
+        actor = teammate_actor(member.name)
         calls = RunCalls(
             self.uow,
             session_id=ref.session_id,
             caller=ref.caller(member.name),
-            target=MemberResults(ref.member_id, ref.activation_id, actor),
+            target=MemberResults(ref.member_id, ref.activation_id),
             fence=lambda: ref.fence,
             bus=self._bus,
             agent_id=spec.agent_id,
@@ -356,13 +352,14 @@ class TeammateRunner:
             scoped=launch.scoped,
         )
         assembler = TurnEventAssembler(
-            actor, ref.session_id, turn_id=ref.activation_id, source_of=plan.policies.source_of
+            MAIN, ref.session_id, turn_id=ref.activation_id, source_of=plan.policies.source_of
         )
         # 已落库历史里用过的工具调用 ID 不再分给模型的新调用（续跑、跨激活时历史里已有）。
         assembler.tool_ids.reserve(tool_use_ids(history_rows(history)))
         run = SubAgentLoopRun(
             session_id=ref.session_id,
             actor=actor,
+            origin=MAIN,
             spec=spec,
             tool_registry=plan.tool_registry,
             tool_gateway=gateway,
@@ -402,7 +399,7 @@ class TeammateRunner:
     ) -> CycleOutcome:
         """一个工作周期：跑 ReAct（每一步各自落库），再在一个工作单元里收尾并决定去向。"""
         ref = work.ref
-        await self._bus.emit(StreamEvent.turn_start(work.run.actor, ref.session_id))
+        await self._bus.emit(StreamEvent.turn_start(MAIN, ref.session_id))
         report: str | None = None
         if resume == "finalizing":
             # 最终答复已落库：直接以它收尾，不调模型、不重放（末尾的 assistant 会被当成续写前缀）。
@@ -426,7 +423,7 @@ class TeammateRunner:
         )
         result = work.assembler.last_result
         await self._bus.emit(
-            StreamEvent.turn_end(work.run.actor, ref.session_id, result.stop_reason, result.usage)
+            StreamEvent.turn_end(MAIN, ref.session_id, result.stop_reason, result.usage)
         )
         logger.info(
             "队友工作周期结束",
@@ -520,7 +517,7 @@ class TeammateRunner:
         )
         await self._bus.emit(
             StreamEvent.error_event(
-                work.run.actor,
+                MAIN,
                 ref.session_id,
                 ErrorInfo(
                     code="TEAMMATE_NEEDS_ATTENTION",

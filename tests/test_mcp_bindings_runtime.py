@@ -312,8 +312,10 @@ async def test_subagent_events_and_tool_calls_carry_source(
     )
 
     events = [event.to_dict() for event in bus.events]
-    tool_uses = [e["tool"] for e in events if e["type"] == "tool_use"]
-    tool_results = [e["tool"] for e in events if e["type"] == "tool_result"]
+    # 子运行的帧都包在 subagent_event 外层，原事件名在 sub_type。
+    assert {e["type"] for e in events} == {"subagent_event"}
+    tool_uses = [e["tool"] for e in events if e["sub_type"] == "tool_use"]
+    tool_results = [e["tool"] for e in events if e["sub_type"] == "tool_result"]
     # 作用域工具带 source，内置工具不带（None 不序列化，事件形状与原来一致）。
     assert [(t["name"], t.get("source")) for t in tool_uses] == [
         (_JIRA, "mcp:jira"),

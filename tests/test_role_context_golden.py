@@ -24,6 +24,8 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 名字原文，与 agent_id 同有同无，构造时校验），spec/ 情况的 fields 随之多一个字段；仓储的 create 多收 agent_name，
 替身把它记进 run.create。输入区因此改了一处：dynamic/tmp_writable 带 agent_id=9 而没有名字，新约束下构造即抛错，
 补 agent_name="验收"（与 display_name 去掉 wf- 前缀一致），其余输入不变。系统指令、消息、工具与派生结果不变。
+SSE 归属改造（docs/stream-attribution-design.md）：替身区的 MemberView 不再收 team_id、prompt（这两个字段只拼 TeamRef 与
+Actor.task，随它们删除）；本测试不观测事件，EXPECTED 逐字不变。
 """
 
 import hashlib
@@ -806,8 +808,6 @@ class _Fakes:
                 session_id=_SESSION_ID,
                 name=self.member.name,
                 role=self.member.role,
-                team_id=self.member.team_id,
-                prompt=self.member.prompt,
             ),
             history=tuple(self.history_rows),
             phase="preparing",

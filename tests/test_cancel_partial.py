@@ -1,4 +1,4 @@
-"""取消时还原主代理未落库消息的纯函数测试:按事件流构造 TurnState,不依赖数据库。"""
+"""取消时还原主线未落库消息的纯函数测试:按事件流构造 TurnState,不依赖数据库。"""
 
 import json
 from typing import Any
@@ -6,21 +6,20 @@ from typing import Any
 import pytest
 
 from core.events import (
-    ORCHESTRATOR_ACTOR,
+    MAIN,
     BlockType,
     InteractionInfo,
     RunEvent,
     StreamEvent,
+    SubRun,
     ToolInfo,
-    subagent_actor,
 )
 from core.run_state import TurnState, fold_all, restore
-from session.service import MessageDraft, drafts_after
 from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
 from runtime.cancel_partial import extract_unsaved_messages
+from session.service import MessageDraft, drafts_after
 
 _SID = 7
-_LEAD = ORCHESTRATOR_ACTOR
 
 
 class _Script:
@@ -39,32 +38,34 @@ class _Script:
     def run_end(self, status: str) -> None:
         self.add(RunEvent.run_end("t", status))
 
-    def turn_start(self, actor=_LEAD) -> None:
-        self.add(StreamEvent.turn_start(actor, _SID))
+    def turn_start(self, origin=MAIN, task: str | None = None) -> None:
+        self.add(StreamEvent.turn_start(origin, _SID, task=task))
 
-    def text(self, index: int, *chunks: str, close: bool = True, actor=_LEAD) -> None:
-        self.add(StreamEvent.block_start(actor, _SID, index, BlockType.TEXT))
+    def text(self, index: int, *chunks: str, close: bool = True, origin=MAIN) -> None:
+        self.add(StreamEvent.block_start(origin, _SID, index, BlockType.TEXT))
         for chunk in chunks:
-            self.add(StreamEvent.text_delta(actor, _SID, index, chunk))
+            self.add(StreamEvent.text_delta(origin, _SID, index, chunk))
         if close:
-            self.add(StreamEvent.block_stop(actor, _SID, index))
+            self.add(StreamEvent.block_stop(origin, _SID, index))
 
     def thinking(self, index: int, text: str, *, close: bool) -> None:
-        self.add(StreamEvent.block_start(_LEAD, _SID, index, BlockType.THINKING))
-        self.add(StreamEvent.thinking_delta(_LEAD, _SID, index, text))
+        self.add(StreamEvent.block_start(MAIN, _SID, index, BlockType.THINKING))
+        self.add(StreamEvent.thinking_delta(MAIN, _SID, index, text))
         if close:
-            self.add(StreamEvent.block_stop(_LEAD, _SID, index))
+            self.add(StreamEvent.block_stop(MAIN, _SID, index))
 
-    def tool_use(self, index: int, tool_id: str, *, complete: bool = True) -> None:
-        self.add(StreamEvent.block_start(_LEAD, _SID, index, BlockType.TOOL_USE))
+    def tool_use(self, index: int, tool_id: str, *, complete: bool = True, origin=MAIN) -> None:
+        self.add(StreamEvent.block_start(origin, _SID, index, BlockType.TOOL_USE))
         if complete:
             info = ToolInfo(id=tool_id, name="Read", input={"path": f"{tool_id}.txt"})
-            self.add(StreamEvent.tool_use(_LEAD, _SID, index, info))
-            self.add(StreamEvent.block_stop(_LEAD, _SID, index))
+            self.add(StreamEvent.tool_use(origin, _SID, index, info))
+            self.add(StreamEvent.block_stop(origin, _SID, index))
 
-    def tool_result(self, tool_id: str, output: str, *, is_error: bool = False) -> None:
+    def tool_result(
+        self, tool_id: str, output: str, *, is_error: bool = False, origin=MAIN
+    ) -> None:
         info = ToolInfo(id=tool_id, name="Read", output=output, is_error=is_error)
-        self.add(StreamEvent.tool_result(_LEAD, _SID, info))
+        self.add(StreamEvent.tool_result(origin, _SID, info))
 
     def state(self) -> TurnState:
         return fold_all(TurnState(), self.events)
@@ -230,7 +231,7 @@ def _awaiting_then_resumed() -> _Script:
         request_id="r", suspension_id="s", kind="tool_approval", schema_version=1,
         request_payload={},
     )
-    script.add(StreamEvent.interaction_request(_LEAD, _SID, info))
+    script.add(StreamEvent.interaction_request(MAIN, _SID, info))
     script.run_end("awaiting_interaction")
     script.run_started()
     script.tool_result("q", "已批准")
@@ -248,18 +249,25 @@ def test_resume_excludes_blocks_of_committed_execution() -> None:
     assert _contents(drafts) == [("assistant", [{"kind": "text", "text": "批准后继续"}])]
 
 
-def test_only_orchestrator_blocks_are_restored() -> None:
+def test_only_main_blocks_are_restored() -> None:
+    """子运行的内容不进消息历史:取消时只还原主线的块,子运行的半截文本与工具调用都不补写。"""
     script = _Script()
     script.run_started()
     script.turn_start()
     script.text(0, "派发子代理")
-    sub = subagent_actor("Explore", run_id="run-1", task="探索")
-    script.turn_start(sub)
-    script.text(0, "子代理的输出", close=False, actor=sub)
+    script.tool_use(1, "agent")
+    sub = SubRun("agent", "run-1", None, "Explore")
+    script.turn_start(sub, task="探索")
+    script.tool_use(0, "s1", origin=sub)
+    script.tool_result("s1", "子运行读到的", origin=sub)
+    script.text(1, "子代理的输出", close=False, origin=sub)
 
     drafts = extract_unsaved_messages(script.state())
 
-    assert _contents(drafts) == [("assistant", [{"kind": "text", "text": "派发子代理"}])]
+    assert _contents(drafts) == [
+        ("assistant", [{"kind": "text", "text": "派发子代理"}, _use("agent")]),
+        _tool("agent", CANCELLED_TOOL_OUTPUT, is_error=True),
+    ]
 
 
 def test_projection_plus_tail_matches_full_fold() -> None:
@@ -274,9 +282,8 @@ def test_projection_plus_tail_matches_full_fold() -> None:
 
 def test_legacy_projection_without_sequence_restores_nothing() -> None:
     data = _mid_text().state().to_dict()
-    for actor in data["actors"]:
-        for block in actor["blocks"]:
-            block.pop("sequence")
+    for block in data["main"]["blocks"]:
+        block.pop("sequence")
 
     assert extract_unsaved_messages(TurnState.from_dict(data)) == []
 

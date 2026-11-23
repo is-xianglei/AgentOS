@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.config import settings
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR, RuntimeEvent, StreamEvent
+from core.events import MAIN, RuntimeEvent, StreamEvent
 from harness.app.loop import (
     LoopExit,
     LoopPolicy,
@@ -317,7 +317,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         )
         await self._execution.bus.emit(
             StreamEvent.turn_end(
-                ORCHESTRATOR_ACTOR,
+                MAIN,
                 self._session_id,
                 self._stop_reason,
                 self._assembler.last_result.usage,
@@ -339,20 +339,19 @@ async def run_lead_turn(
 
     返回结果包含是否挂起；成功结束时还包含最终助手消息 ID。
     """
-    actor = ORCHESTRATOR_ACTOR
     configuration = execution.configuration
     session_id = session.id
     # 装配器跨本回合多次 LLM 调用共用:块 index 需在 turn 内全局递增连号,
     # 这是它唯一的跨调用状态(详见装配器 docstring)。
     assembler = TurnEventAssembler(
-        actor,
+        MAIN,
         session_id,
         turn_id=turn.id,
         source_of=configuration.policies.source_of,
     )
 
-    # 回合开始(开场事件,带完整 actor)。
-    await execution.bus.emit(StreamEvent.turn_start(actor, session_id))
+    # 回合开始:主线 turn_start,主线的 segment 加 1,本次执行的块 index 从 0 编。
+    await execution.bus.emit(StreamEvent.turn_start(MAIN, session_id))
     # 本回合有作用域工具来源不可用(如 MCP server 连不上)时紧随其后通知前端;没有故障不发,
     # 现有事件序列不变。故障文本可直接展示,不带地址与凭证,授权地址由前端凭 server_id 自己请求。
     faults = configuration.scoped.faults

@@ -53,7 +53,7 @@ class ModelTurnResult:
 class ModelStreamEvent:
     """provider 适配后的中立流事件。
 
-    不含 actor / session_id / 全局 index —— 那是 runtime 的装配职责。
+    不含归属 / session_id / 全局 index —— 那是 runtime 的装配职责。
     block_ref 是**单次 stream() 调用内**的块序号,由 provider 自行分配、
     从 0 递增即可;跨调用的全局唯一性由 TurnEventAssembler 负责。
 

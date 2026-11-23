@@ -159,7 +159,7 @@ async def test_tool_executor_injects_actor_identity(monkeypatch) -> None:
         {},
         ledger=_RecordingLedger(),
         read=None,
-        actor=teammate_actor("alice", run_id="run-1"),
+        actor=teammate_actor("alice"),
     )
 
     assert captured == ["lead", "alice"]

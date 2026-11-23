@@ -11,6 +11,15 @@
 §18 第 8 步前置提交按 CLAUDE.md 第 12 条重新生成：UserPromptSubmit 的附加上下文改为随输入落库，挂起冻结的续跑状态
 不再带 additional_context，执行体发起一批调用也不再传它；审核结论与其余观测不变。
 落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
+SSE 归属改造（docs/stream-attribution-design.md 第 3 节、9.3、15.2 第 1 条）按 CLAUDE.md 第 12 条用实际产出重新生成，
+并改了两处「不许改」区：
+- 「情况：子代理」区的 _runner_identity：事件改持归属值、内部 Actor 收窄到 role 与 name 之后，原来带 run_id、agent_id
+  构造的事件来源已不成立；改为同时给出内部身份与事件归属：子代理与委派是 SubRun（父键取组装根测试工厂的默认父调用
+  agent-call，run-11，agent_id，显示名 public_name），Workflow 成员的父键是成员键 member:7，队友在自己的激活流里是主线 MAIN。
+- 「观测」区的 _jsonable：Actor.to_dict_full 已删除，内部身份显式输出 {role, name}。
+驱动给 _execute_tool_calls 补 origin=。变化：events 里主线帧（主 Agent、队友 alice）删掉 actor 键，子代理帧改成
+subagent_event 外层（agent_name 为 Explore、general-purpose、审稿人）；executions[].actor 只剩 role、name。
+审核结论、落库消息、done_ids、挂起与续跑状态、权限查询、日志与预算计数逐字不变。
 """
 
 import hashlib
@@ -28,7 +37,7 @@ import pytest
 
 from agent.service import AgentRuntimeConfig
 from core.config import settings as app_settings
-from core.events import Actor, subagent_actor, teammate_actor
+from core.events import MAIN, Actor, Attribution, SubRun, subagent_actor, teammate_actor
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.app.subagent_catalog import build_agent_spec, get_subagent_spec
 from harness.domain.budget import ToolCallBudget
@@ -41,8 +50,10 @@ from plan.service import PlanService
 from runtime.lead import LeadExecution
 from runtime.subagent import _render_denied_summary
 from runtime.tool_execution import default_tool_budget
+from runtime.workflow import member_call
 from session.service import SessionService
 from tests.fixtures.harness_factory import (
+    agent_call,
     install_unit_of_work,
     make_agent_runtime,
     make_lead_execution,
@@ -368,28 +379,44 @@ def _reviewer_config() -> AgentRuntimeConfig:
     )
 
 
-def _runner_identity(runner: str) -> tuple[SubAgentSpec, ToolProfile, Actor, list[Any] | None]:
-    """子代理情况的规格、档位、事件来源与被拒记录（只有 delegate 收集被拒记录）。"""
+def _sub_run(spec: SubAgentSpec, parent_id: str) -> SubRun:
+    """子运行的事件归属，与 SubAgentRunner.run 的构造一致：父键取父调用的 tool_use_id，显示名取 public_name。"""
+    return SubRun(parent_id, "run-11", spec.agent_id, spec.public_name)
+
+
+def _runner_identity(
+    runner: str,
+) -> tuple[SubAgentSpec, ToolProfile, Actor, Attribution, list[Any] | None]:
+    """子代理情况的规格、档位、内部身份、事件归属与被拒记录（只有 delegate 收集被拒记录）。
+
+    Agent 工具派的子代理与委派挂在父调用上（组装根测试工厂的默认父调用 agent_call），Workflow 成员挂在成员键上
+    （member_call），队友在自己的激活流里是主线。
+    """
+    agent_parent = agent_call(_TURN_ID).tool_use_id
     if runner == "subagent":
         spec = get_subagent_spec(AgentType.EXPLORE)
-        return spec, "subagent", subagent_actor(spec.runtime_name, run_id="run-11"), None
+        actor = subagent_actor(spec.runtime_name)
+        return spec, "subagent", actor, _sub_run(spec, agent_parent), None
     if runner == "subagent_one_round":
         spec = SubAgentSpec(agent_type=AgentType.GENERAL_PURPOSE, system_prompt="通用", max_rounds=1)
-        return spec, "subagent", subagent_actor(spec.runtime_name, run_id="run-11"), None
+        actor = subagent_actor(spec.runtime_name)
+        return spec, "subagent", actor, _sub_run(spec, agent_parent), None
     if runner == "teammate":
         spec = get_subagent_spec(AgentType.GENERAL_PURPOSE)
-        return spec, "teammate", teammate_actor("alice", run_id="inst-1"), None
+        return spec, "teammate", teammate_actor("alice"), MAIN, None
     if runner == "delegate":
         spec = build_agent_spec(
             _reviewer_config(), display_name="delegate-审稿人", tool_profile="delegate"
         )
-        actor = subagent_actor(spec.runtime_name, run_id="run-11", agent_id=spec.agent_id)
-        return spec, "delegate", actor, []
+        actor = subagent_actor(spec.runtime_name)
+        return spec, "delegate", actor, _sub_run(spec, agent_parent), []
     spec = build_agent_spec(
         _reviewer_config(), display_name="wf-审稿人", tool_profile="workflow_node"
     )
-    actor = subagent_actor(spec.runtime_name, run_id="run-11", agent_id=spec.agent_id)
-    return spec, "workflow_node", actor, None
+    assert spec.agent_id is not None
+    member_parent = member_call(_TURN_ID, spec.agent_id).tool_use_id
+    actor = subagent_actor(spec.runtime_name)
+    return spec, "workflow_node", actor, _sub_run(spec, member_parent), None
 
 
 # ---------- 观测：记录写出的结果、执行、权限查询、挂起与日志（不许改） ----------
@@ -402,7 +429,7 @@ _LOG_BUILTIN_FIELDS = set(logging.LogRecord("", logging.INFO, "", 0, "", None, N
 
 
 def _jsonable(value: Any) -> Any:
-    """转成 JSON 原生结构：集合按字母序展开，UUID 与枚举取字符串，事件来源取完整形态。"""
+    """转成 JSON 原生结构：集合按字母序展开，UUID 与枚举取字符串，内部身份取 role 与 name。"""
     if isinstance(value, dict):
         return {str(key): _jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -414,7 +441,7 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, Actor):
-        return value.to_dict_full()
+        return {"role": value.role.value, "name": value.name}
     return value
 
 
@@ -743,7 +770,7 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
     _install_permissions(monkeypatch, recorder, case.permissions)
     # 权限判定经工作单元的读脚本：读脚本在同步会话替身上执行（PermissionService.evaluate 已打桩）。
     install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(object()))
-    spec, profile, actor, denied_calls = _runner_identity(case.runner)
+    spec, profile, actor, origin, denied_calls = _runner_identity(case.runner)
     runner = make_subagent_runner(bus=_FakeBus(recorder), llm=object())
     gateway = _FakeGateway(recorder, profile, case.allowed_skill_names)
     budget = None
@@ -761,6 +788,7 @@ async def _drive_sub(case: SubCase, monkeypatch: pytest.MonkeyPatch) -> dict[str
             _TURN_ID,
             _USER_ID,
             _WORKSPACE_ID,
+            origin=origin,
             allowed_skill_names=case.allowed_skill_names,
             budget=budget,
             denied_calls=denied_calls,

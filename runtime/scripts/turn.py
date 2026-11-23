@@ -14,7 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from core.events import ORCHESTRATOR_ACTOR, InteractionInfo, RuntimeEvent, StreamEvent, ToolInfo
+from core.events import MAIN, InteractionInfo, RuntimeEvent, StreamEvent, ToolInfo
 from harness.app.memory_port import MemoryProvider
 from harness.app.uow_port import Outcome
 from harness.domain.memory import MemoryWriteTicket, TurnRef
@@ -41,7 +41,7 @@ class SuspendedInteraction:
 
     def event(self) -> StreamEvent:
         return StreamEvent.interaction_request(
-            ORCHESTRATOR_ACTOR,
+            MAIN,
             self.session_id,
             InteractionInfo(
                 request_id=str(self.request_id),
@@ -264,7 +264,7 @@ def publish_decided_result(
     offset 作为落库水位（§13.2），事件带着它随提交发出。"""
     result = SessionService(db).stamp_turn_result(turn_id, tool_use_id, offset)
     event = StreamEvent.tool_result(
-        ORCHESTRATOR_ACTOR,
+        MAIN,
         session_id,
         ToolInfo(
             id=result.tool_call_id,

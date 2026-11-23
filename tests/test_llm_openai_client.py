@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR, BlockType, Usage
+from core.events import MAIN, BlockType, Usage
 from harness.adapters.models.anthropic_client import _AnthropicChunkAdapter
 from harness.adapters.models.openai_client import _OpenAIChunkAdapter
 from harness.app.ports import ModelEventKind, ModelStreamEvent
@@ -30,12 +30,11 @@ from tests.fixtures.openai_chunks import (
 pytestmark = pytest.mark.anyio
 
 _SID = 42
-_ACTOR = {"role": "orchestrator", "name": "orchestrator"}
 
 
 def _ev(event_type: str, **payload: Any) -> dict[str, Any]:
-    """构造期望协议事件 dict:公共三字段 + 各事件专有载荷。"""
-    return {"type": event_type, "session_id": _SID, "actor": _ACTOR, **payload}
+    """构造期望协议事件 dict:公共两字段(type/session_id)+ 各事件专有载荷。"""
+    return {"type": event_type, "session_id": _SID, **payload}
 
 
 def _adapt_all(chunks: list[dict[str, Any]]) -> list[ModelStreamEvent]:
@@ -65,7 +64,7 @@ async def _run_call(
 
 
 def _new_assembler() -> TurnEventAssembler:
-    return TurnEventAssembler(ORCHESTRATOR_ACTOR, _SID, turn_id=None)
+    return TurnEventAssembler(MAIN, _SID, turn_id=None)
 
 
 # ---- 协议事件序列(经装配器) ----
@@ -339,11 +338,11 @@ def test_content_filter_finish_reason_passes_through() -> None:
 
 
 def test_adapter_emits_neutral_events_without_runtime_concepts() -> None:
-    """适配器产出的中立事件不含 actor / session_id / 全局 index(分层收口)。"""
+    """适配器产出的中立事件不含归属 / session_id / 全局 index(分层收口)。"""
     events = _adapt_all(CHUNKS_TEXT_AND_TOOL_USE)
     assert events, "适配器应产出中立事件"
     for event in events:
-        assert not hasattr(event, "actor")
+        assert not hasattr(event, "origin")
         assert not hasattr(event, "session_id")
 
 

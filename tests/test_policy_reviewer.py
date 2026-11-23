@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR
+from core.events import SubRun, subagent_actor
 from harness.adapters.reviewers.policy_reviewer import (
     ArgumentsRule,
     BudgetRule,
@@ -430,7 +430,7 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_subagent_runner() -
 
     await runner._execute_tool_calls(
         1,
-        ORCHESTRATOR_ACTOR,
+        subagent_actor("Explore"),
         [ToolCall(id="t1", tool_name="Read", arguments={"file_path": "b"})],
         messages,
         gateway,  # type: ignore[arg-type]
@@ -438,6 +438,7 @@ async def test_injected_reviewer_replaces_policy_reviewer_in_subagent_runner() -
         None,
         None,
         None,
+        origin=SubRun("agent-call", "run-1", None, "Explore"),
     )
 
     assert [call.tool_name for call, _ in reviewer.calls] == ["Read"]

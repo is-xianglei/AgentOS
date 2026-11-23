@@ -1,10 +1,10 @@
-"""Turn 渲染状态的纯函数 reducer:fold(state, event) -> state。
+"""Turn 渲染状态的纯函数 reducer:fold(state, event) -> state;规则见 docs/stream-attribution-design.md 第 6 节。
 
 run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段恒定输出):
 
     turn_id / session_id      本 turn 与所属会话
     status                    null(尚无执行) | running | awaiting_interaction
-                              | completed | failed | interrupted,取最近一次执行
+                              | completed | failed | interrupted | needs_attention,取最近一次执行
     cancelled                 最近一次执行是否被用户取消
     execution_start_offset    最近一次 run_started 的 sequence
     run_end                   最近一次执行的 run_end 事件原文;null 表示执行未结束
@@ -15,15 +15,11 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
     interaction               待处理的 interaction_request.interaction;已答复、被取消(交互取消
                               接口或停止按钮补写的 run_end(interrupted, cancelled=true))或执行以
                               awaiting_interaction 之外的状态结束后为 null,不保留「已取消」的交互
-    workflow                  workflow_progress 节点列表,member 按 agent_id、其余按 phase 去重保序
-    inputs                    本 turn 在轮次边界认领入史的排队发言 [{message_id, input_ids, client_input_ids,
-                              sequence}],取自 input_claimed,按出现顺序;client_input_ids 与 input_ids 平行(客户端
-                              没有提供的为 null);起始发言不在其中(它随建回合认领,没有事件)
-    errors                    [{actor, error, sequence}],按出现顺序累积
-    actors                    [{actor, segment, in_turn, usage, stop_reason, blocks}]
-        actor                 最近一次 turn_start 的完整 actor(未见 turn_start 时为精简 actor)
-        segment               该 actor 已开始的 turn_start 次数;交互恢复后块 index 从 0 重新编号,
-                              故块以 (segment, index) 定位
+    workflow                  workflow_progress 节点列表,member 按 member_id、其余按 phase 去重保序
+    errors                    [{error, sequence}],只放主线的 error,按出现顺序累积
+    main                      主线(本条流的主产出者){segment, in_turn, usage, stop_reason, blocks}
+        segment               主线已开始的 turn_start 次数;交互恢复、续跑后块 index 从 0 重新编号,
+                              故主线块以 (segment, index) 定位
         in_turn               turn_start 之后、turn_end 之前
         usage / stop_reason   最近一次 turn_end 携带的值
         blocks                [{segment, index, kind, text, closed, tool, result,
@@ -34,11 +30,26 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
             result            对应 tool_result 的 {id, name, output, is_error}
             sequence          建块事件的 sequence;旧 projection 缺失时为 null
             result_sequence   tool_result 事件的 sequence;未见结果时为 null
+    sub_runs                  子运行(subagent_event)平铺列表,按首次出现的先后
+                              [{sub_run_id, parent_id, agent_id, agent_name, task, in_turn, usage,
+                                stop_reason, errors, blocks}]
+        parent_id 等          外层字段,以首帧为准;parent_id 是父卡的 tool.id 或 member_id
+        task                  子运行 turn_start 的 task;没见到 turn_start(头部被裁剪)时为 null
+        in_turn               见到任何子运行帧即为 true,由它自己的 turn_end / error 或
+                              run_end / run_resumed 收口(置 false)
+        errors                [{error, sequence}],只放该子运行的 error(恒为终止错误)
+        blocks                同主线块,但不带 segment:一次子运行只有一个 turn_start,(sub_run_id, index) 已唯一
+    inputs                    本 turn 在轮次边界认领入史的排队发言 [{message_id, input_ids, client_input_ids,
+                              sequence}],取自 input_claimed,按出现顺序;client_input_ids 与 input_ids 平行(客户端
+                              没有提供的为 null);起始发言不在其中(它随建回合认领,没有事件)
 
-取消时据 sequence 判断块属于哪次执行、属于哪次 LLM 调用,把尚未落库的部分写回消息历史。
+收口只把子运行的 in_turn 置为 false,不改 usage、stop_reason 与块;前端据此区分进行中、正常结束、失败与中断。
+tool_result 只在同一条 lane(主线或同一个子运行)内按 tool.id 回溯,主线与子运行、兄弟子运行之间不互相匹配。
+
+取消时据 sequence 判断主线块属于哪次执行、属于哪次 LLM 调用,把尚未落库的部分写回消息历史。
 续跑执行在 run_started 之后发 run_resumed(attempt, watermark):折叠时丢弃落库水位之后、本次执行之前的块
-与工具结果,它们是上一次尝试没落库的内容,续跑会重新产出。actor_watermarks 按 actor.run_id 给出子运行自己的
-落库水位,覆盖这些 actor 的 watermark(并行的 Workflow 成员交错写事件流,只有逐个 actor 才分得开)。
+与工具结果,它们是上一次尝试没落库的内容,续跑会重新产出。sub_run_watermarks 按 sub_run_id 给出子运行自己的
+落库水位,覆盖这些子运行的 watermark(并行的 Workflow 成员交错写事件流,只有逐个子运行才分得开)。
 
 折叠规则:sequence 不大于 last_offset 的事件直接忽略(重复或迟到),
 因此「快照 + 其后事件」与「从头折叠全部事件」结果一致。fold 不修改入参。
@@ -47,22 +58,17 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Any, Protocol
 
-_DELTA_KINDS = {"text_delta": "text", "thinking_delta": "thinking"}
-
-
-def actor_key(actor: Mapping[str, Any]) -> tuple[Any, ...]:
-    """actor 的稳定定位键:同名并发运行靠 run_id 区分,workflow 成员靠 agent_id。"""
-    return (actor.get("role"), actor.get("name"), actor.get("run_id"), actor.get("agent_id"))
+from core.events import SUBAGENT_EVENT_TYPE
 
 
 @dataclass(frozen=True)
 class Block:
-    """一个内容块;tool_result 挂在对应 tool_use 块的 result 上。"""
+    """一个内容块;tool_result 挂在对应 tool_use 块的 result 上。子运行的块就是它,主线的块是带 segment 的 MainBlock。"""
 
-    segment: int
     index: int
     kind: str
     text: str = ""
@@ -74,7 +80,6 @@ class Block:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "segment": self.segment,
             "index": self.index,
             "kind": self.kind,
             "text": self.text,
@@ -87,37 +92,103 @@ class Block:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Block:
-        return cls(
-            segment=data["segment"],
-            index=data["index"],
-            kind=data["kind"],
-            text=data.get("text", ""),
-            closed=data.get("closed", False),
-            tool=data.get("tool"),
-            result=data.get("result"),
-            sequence=data.get("sequence"),
-            result_sequence=data.get("result_sequence"),
-        )
+        return cls(**_block_fields(data))
 
 
 @dataclass(frozen=True)
-class ActorState:
-    """单个 actor 在本 turn 内的渲染状态。"""
+class MainBlock(Block):
+    """主线的内容块:主线每次执行新建装配器、index 从 0 编,以 (segment, index) 定位。"""
 
-    actor: dict[str, Any]
+    segment: int = field(kw_only=True)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"segment": self.segment, **super().to_dict()}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MainBlock:
+        return cls(segment=data["segment"], **_block_fields(data))
+
+
+def _block_fields(data: Mapping[str, Any]) -> dict[str, Any]:
+    """两种块共有字段的反序列化;缺省值兼容字段补齐之前写下的 projection。"""
+    return {
+        "index": data["index"],
+        "kind": data["kind"],
+        "text": data.get("text", ""),
+        "closed": data.get("closed", False),
+        "tool": data.get("tool"),
+        "result": data.get("result"),
+        "sequence": data.get("sequence"),
+        "result_sequence": data.get("result_sequence"),
+    }
+
+
+class _Lane(Protocol):
+    """块处理函数的作用对象:主线或一个子运行。两者只在块定位与建块上不同。"""
+
+    @property
+    def blocks(self) -> tuple[Block, ...]: ...
+
+    def find_block(self, index: int) -> int | None: ...
+
+    def new_block(
+        self,
+        index: int,
+        kind: str,
+        *,
+        text: str = "",
+        closed: bool = False,
+        tool: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        sequence: int | None = None,
+        result_sequence: int | None = None,
+    ) -> Block: ...
+
+
+@dataclass(frozen=True)
+class MainState:
+    """主线在本 turn 内的渲染状态:本条流只有一条主线。"""
+
     segment: int = 0
     in_turn: bool = False
     usage: dict[str, Any] | None = None
     stop_reason: str | None = None
-    blocks: tuple[Block, ...] = ()
+    blocks: tuple[MainBlock, ...] = ()
 
-    @property
-    def key(self) -> tuple[Any, ...]:
-        return actor_key(self.actor)
+    def find_block(self, index: int) -> int | None:
+        """在当前 segment 内按 index 找块的位置;倒序查找,重复的 index 以最新建的块为准。"""
+        for position in reversed(range(len(self.blocks))):
+            block = self.blocks[position]
+            if block.segment == self.segment and block.index == index:
+                return position
+        return None
+
+    def new_block(
+        self,
+        index: int,
+        kind: str,
+        *,
+        text: str = "",
+        closed: bool = False,
+        tool: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        sequence: int | None = None,
+        result_sequence: int | None = None,
+    ) -> MainBlock:
+        return MainBlock(
+            segment=self.segment,
+            index=index,
+            kind=kind,
+            text=text,
+            closed=closed,
+            tool=tool,
+            result=result,
+            sequence=sequence,
+            result_sequence=result_sequence,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "actor": self.actor,
             "segment": self.segment,
             "in_turn": self.in_turn,
             "usage": self.usage,
@@ -126,13 +197,101 @@ class ActorState:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ActorState:
+    def from_dict(cls, data: Mapping[str, Any]) -> MainState:
         return cls(
-            actor=dict(data["actor"]),
             segment=data.get("segment", 0),
             in_turn=data.get("in_turn", False),
             usage=data.get("usage"),
             stop_reason=data.get("stop_reason"),
+            blocks=tuple(MainBlock.from_dict(item) for item in data.get("blocks", ())),
+        )
+
+
+@dataclass(frozen=True)
+class SubRunState:
+    """一个子运行在本 turn 内的渲染状态;外层字段以首帧为准。
+
+    见到它的任何一帧都说明它在跑,故 in_turn 起始为 true(头部被裁剪、首帧不是 turn_start 时同样如此),
+    由它自己的 turn_end / error 或 run_end / run_resumed 收口。
+    """
+
+    sub_run_id: str
+    parent_id: str
+    agent_id: int | None
+    agent_name: str
+    task: str | None = None
+    in_turn: bool = True
+    usage: dict[str, Any] | None = None
+    stop_reason: str | None = None
+    errors: tuple[dict[str, Any], ...] = ()
+    blocks: tuple[Block, ...] = ()
+
+    @classmethod
+    def first_seen(cls, event: Mapping[str, Any]) -> SubRunState:
+        """按子运行帧的外层字段建项(四个字段每帧都带,构造期已保证非空)。"""
+        return cls(
+            sub_run_id=event.get("sub_run_id"),
+            parent_id=event.get("parent_id"),
+            agent_id=event.get("agent_id"),
+            agent_name=event.get("agent_name"),
+        )
+
+    def find_block(self, index: int) -> int | None:
+        """在本子运行内按 index 找块的位置;倒序查找,重复的 index 以最新建的块为准。"""
+        for position in reversed(range(len(self.blocks))):
+            if self.blocks[position].index == index:
+                return position
+        return None
+
+    def new_block(
+        self,
+        index: int,
+        kind: str,
+        *,
+        text: str = "",
+        closed: bool = False,
+        tool: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        sequence: int | None = None,
+        result_sequence: int | None = None,
+    ) -> Block:
+        return Block(
+            index=index,
+            kind=kind,
+            text=text,
+            closed=closed,
+            tool=tool,
+            result=result,
+            sequence=sequence,
+            result_sequence=result_sequence,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sub_run_id": self.sub_run_id,
+            "parent_id": self.parent_id,
+            "agent_id": self.agent_id,
+            "agent_name": self.agent_name,
+            "task": self.task,
+            "in_turn": self.in_turn,
+            "usage": self.usage,
+            "stop_reason": self.stop_reason,
+            "errors": list(self.errors),
+            "blocks": [block.to_dict() for block in self.blocks],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SubRunState:
+        return cls(
+            sub_run_id=data["sub_run_id"],
+            parent_id=data["parent_id"],
+            agent_id=data["agent_id"],
+            agent_name=data["agent_name"],
+            task=data.get("task"),
+            in_turn=data.get("in_turn", False),
+            usage=data.get("usage"),
+            stop_reason=data.get("stop_reason"),
+            errors=tuple(dict(item) for item in data.get("errors", ())),
             blocks=tuple(Block.from_dict(item) for item in data.get("blocks", ())),
         )
 
@@ -154,7 +313,8 @@ class TurnState:
     interaction: dict[str, Any] | None = None
     workflow: tuple[dict[str, Any], ...] = ()
     errors: tuple[dict[str, Any], ...] = ()
-    actors: tuple[ActorState, ...] = ()
+    main: MainState = field(default_factory=MainState)
+    sub_runs: tuple[SubRunState, ...] = ()
     inputs: tuple[dict[str, Any], ...] = ()
 
     @property
@@ -177,12 +337,14 @@ class TurnState:
             "interaction": self.interaction,
             "workflow": list(self.workflow),
             "errors": list(self.errors),
-            "actors": [actor.to_dict() for actor in self.actors],
+            "main": self.main.to_dict(),
+            "sub_runs": [run.to_dict() for run in self.sub_runs],
             "inputs": list(self.inputs),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TurnState:
+        main = data.get("main")
         return cls(
             turn_id=data.get("turn_id"),
             session_id=data.get("session_id"),
@@ -197,7 +359,8 @@ class TurnState:
             interaction=data.get("interaction"),
             workflow=tuple(dict(item) for item in data.get("workflow", ())),
             errors=tuple(dict(item) for item in data.get("errors", ())),
-            actors=tuple(ActorState.from_dict(item) for item in data.get("actors", ())),
+            main=MainState.from_dict(main) if main is not None else MainState(),
+            sub_runs=tuple(SubRunState.from_dict(item) for item in data.get("sub_runs", ())),
             inputs=tuple(dict(item) for item in data.get("inputs", ())),
         )
 
@@ -262,25 +425,26 @@ def _on_run_started(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 def _on_run_resumed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
     """续跑:丢弃落库水位之后、本次执行开始之前的块与工具结果(上一次尝试没落库的部分,续跑会重新产出)。
 
-    actor_watermarks 里有的 actor 按自己的水位丢弃,其余按回合的 watermark。
+    主线按回合的 watermark 丢弃;子运行按 sub_run_watermarks 里自己的水位,没有时按回合的 watermark。
+    丢完之后所有子运行收口:上一次执行里没结束的子运行不会再发帧,续跑重跑的是新的子运行;项本身保留。
     """
     watermark = event.get("watermark")
     if not isinstance(watermark, int):
         return state
-    lanes = event.get("actor_watermarks")
+    lanes = event.get("sub_run_watermarks")
     if not isinstance(lanes, Mapping):
         lanes = {}
     start = state.execution_start_offset
-    actors = tuple(
-        _drop_after(actor, _lane_watermark(actor, lanes, watermark), start)
-        for actor in state.actors
+    sub_runs = tuple(
+        _close(_drop_after(run, _sub_run_watermark(run, lanes, watermark), start))
+        for run in state.sub_runs
     )
-    return replace(state, actors=actors)
+    return replace(state, main=_drop_after(state.main, watermark, start), sub_runs=sub_runs)
 
 
-def _lane_watermark(actor: ActorState, lanes: Mapping[str, Any], default: int) -> int:
-    """actor 自己的落库水位:按 actor.run_id 查 actor_watermarks,没有或取值无效时用回合的水位。"""
-    value = lanes.get(actor.actor.get("run_id"))
+def _sub_run_watermark(run: SubRunState, lanes: Mapping[str, Any], default: int) -> int:
+    """子运行自己的落库水位:按 sub_run_id 查 sub_run_watermarks,没有或取值无效时用回合的水位。"""
+    value = lanes.get(run.sub_run_id)
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return default
@@ -290,15 +454,22 @@ def _stale(sequence: int | None, watermark: int, start: int) -> bool:
     return sequence is not None and watermark < sequence < start
 
 
-def _drop_after(actor: ActorState, watermark: int, start: int) -> ActorState:
+def _drop_after[L: _Lane](lane: L, watermark: int, start: int) -> L:
     blocks: list[Block] = []
-    for block in actor.blocks:
+    for block in lane.blocks:
         if _stale(block.sequence, watermark, start):
             continue
         if _stale(block.result_sequence, watermark, start):
             block = replace(block, result=None, result_sequence=None)
         blocks.append(block)
-    return replace(actor, blocks=tuple(blocks))
+    return replace(lane, blocks=tuple(blocks))
+
+
+def _close(run: SubRunState) -> SubRunState:
+    """收口:只把 in_turn 置为 false,usage、stop_reason 与块保持原样。"""
+    if not run.in_turn:
+        return run
+    return replace(run, in_turn=False)
 
 
 def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
@@ -308,6 +479,7 @@ def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         interaction = state.interaction
     else:
         interaction = None
+    # 取消、失租、进程中断时子运行不发终止帧,执行结束即收口;主线不动。
     return replace(
         state,
         turn_id=event.get("turn_id", state.turn_id),
@@ -315,6 +487,7 @@ def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         cancelled=bool(event.get("cancelled")),
         run_end=dict(event),
         interaction=interaction,
+        sub_runs=tuple(_close(run) for run in state.sub_runs),
     )
 
 
@@ -349,19 +522,11 @@ def _on_input_claimed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
     return replace(state, inputs=(*state.inputs, item))
 
 
-def _on_error(state: TurnState, event: Mapping[str, Any]) -> TurnState:
-    item = {
-        "actor": event.get("actor"),
-        "error": event.get("error"),
-        "sequence": event.get("sequence"),
-    }
-    return replace(state, errors=(*state.errors, item))
-
-
 def _progress_key(progress: Mapping[str, Any]) -> tuple[Any, ...]:
-    # routing 的 running 不带 agent_id、done 带被选成员,故非 member 阶段只按 phase 去重。
+    # 成员节点按 member_id(成员卡的父键)去重;routing 的 running 不带 agent_id、done 带被选成员,
+    # 故非 member 阶段只按 phase 去重。
     if progress.get("phase") == "member":
-        return ("member", progress.get("agent_id"))
+        return ("member", progress.get("member_id"))
     return (progress.get("phase"),)
 
 
@@ -378,39 +543,21 @@ def _on_workflow_progress(state: TurnState, event: Mapping[str, Any]) -> TurnSta
     return replace(state, workflow=tuple(nodes))
 
 
-# ---- actor 级事件 ----
+def _error_item(event: Mapping[str, Any]) -> dict[str, Any]:
+    return {"error": event.get("error"), "sequence": event.get("sequence")}
 
 
-def _update_actor(
-    state: TurnState,
-    event: Mapping[str, Any],
-    update: Callable[[ActorState], ActorState],
-) -> TurnState:
-    """找到事件所属的 actor 并用 update 更新;首次出现的 actor 追加到末尾。"""
-    actor = dict(event.get("actor") or {})
-    key = actor_key(actor)
-    actors = list(state.actors)
-    for position, current in enumerate(actors):
-        if current.key == key:
-            actors[position] = update(current)
-            return replace(state, actors=tuple(actors))
-    actors.append(update(ActorState(actor=actor)))
-    return replace(state, actors=tuple(actors))
+# ---- 块级事件:主线与子运行共用,作用对象是一条 lane ----
 
 
-def _find_block(actor: ActorState, index: int) -> int | None:
-    """在当前 segment 内按 index 找块的位置;倒序查找,重复的 index 以最新建的块为准。"""
-    for position in reversed(range(len(actor.blocks))):
-        block = actor.blocks[position]
-        if block.segment == actor.segment and block.index == index:
-            return position
-    return None
-
-
-def _set_block(actor: ActorState, position: int, block: Block) -> ActorState:
-    blocks = list(actor.blocks)
+def _set_block[L: _Lane](lane: L, position: int, block: Block) -> L:
+    blocks = list(lane.blocks)
     blocks[position] = block
-    return replace(actor, blocks=tuple(blocks))
+    return replace(lane, blocks=tuple(blocks))
+
+
+def _append_block[L: _Lane](lane: L, block: Block) -> L:
+    return replace(lane, blocks=(*lane.blocks, block))
 
 
 def _block_index(event: Mapping[str, Any]) -> int:
@@ -423,132 +570,153 @@ def _sequence(event: Mapping[str, Any]) -> int | None:
     return sequence if isinstance(sequence, int) else None
 
 
-def _on_turn_start(state: TurnState, event: Mapping[str, Any]) -> TurnState:
-    full_actor = dict(event.get("actor") or {})
-
-    def update(actor: ActorState) -> ActorState:
-        return replace(
-            actor,
-            actor=full_actor,
-            segment=actor.segment + 1,
-            in_turn=True,
-            usage=None,
-            stop_reason=None,
-        )
-
-    return _update_actor(state, event, update)
-
-
-def _on_turn_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
-    def update(actor: ActorState) -> ActorState:
-        return replace(
-            actor,
-            in_turn=False,
-            usage=event.get("usage"),
-            stop_reason=event.get("stop_reason"),
-        )
-
-    return _update_actor(state, event, update)
-
-
-def _on_block_start(state: TurnState, event: Mapping[str, Any]) -> TurnState:
-    index = _block_index(event)
+def _block_start[L: _Lane](lane: L, event: Mapping[str, Any]) -> L:
     block_info = event.get("block") or {}
     kind = str(block_info.get("block_type") or "text")
-
-    def update(actor: ActorState) -> ActorState:
-        block = Block(
-            segment=actor.segment,
-            index=index,
-            kind=kind,
-            sequence=_sequence(event),
-        )
-        return replace(actor, blocks=(*actor.blocks, block))
-
-    return _update_actor(state, event, update)
+    block = lane.new_block(_block_index(event), kind, sequence=_sequence(event))
+    return _append_block(lane, block)
 
 
-def _on_delta(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+def _delta[L: _Lane](lane: L, event: Mapping[str, Any], *, kind: str) -> L:
     index = _block_index(event)
-    kind = _DELTA_KINDS[str(event.get("type"))]
     text = str(event.get("text") or "")
-
-    def update(actor: ActorState) -> ActorState:
-        position = _find_block(actor, index)
-        if position is None:
-            # 缺 block_start(头部被裁剪)时补建块,不丢正文。
-            block = Block(
-                segment=actor.segment,
-                index=index,
-                kind=kind,
-                text=text,
-                sequence=_sequence(event),
-            )
-            return replace(actor, blocks=(*actor.blocks, block))
-        block = actor.blocks[position]
-        return _set_block(actor, position, replace(block, text=block.text + text))
-
-    return _update_actor(state, event, update)
+    position = lane.find_block(index)
+    if position is None:
+        # 缺 block_start(头部被裁剪)时补建块,不丢正文。
+        block = lane.new_block(index, kind, text=text, sequence=_sequence(event))
+        return _append_block(lane, block)
+    block = lane.blocks[position]
+    return _set_block(lane, position, replace(block, text=block.text + text))
 
 
-def _on_block_stop(state: TurnState, event: Mapping[str, Any]) -> TurnState:
-    index = _block_index(event)
-
-    def update(actor: ActorState) -> ActorState:
-        position = _find_block(actor, index)
-        if position is None:
-            return actor
-        return _set_block(actor, position, replace(actor.blocks[position], closed=True))
-
-    return _update_actor(state, event, update)
+def _block_stop[L: _Lane](lane: L, event: Mapping[str, Any]) -> L:
+    position = lane.find_block(_block_index(event))
+    if position is None:
+        return lane
+    return _set_block(lane, position, replace(lane.blocks[position], closed=True))
 
 
-def _on_tool_use(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+def _tool_use[L: _Lane](lane: L, event: Mapping[str, Any]) -> L:
     index = _block_index(event)
     tool = dict(event.get("tool") or {})
-
-    def update(actor: ActorState) -> ActorState:
-        position = _find_block(actor, index)
-        if position is None:
-            block = Block(
-                segment=actor.segment,
-                index=index,
-                kind="tool_use",
-                tool=tool,
-                sequence=_sequence(event),
-            )
-            return replace(actor, blocks=(*actor.blocks, block))
-        block = replace(actor.blocks[position], kind="tool_use", tool=tool)
-        return _set_block(actor, position, block)
-
-    return _update_actor(state, event, update)
+    position = lane.find_block(index)
+    if position is None:
+        block = lane.new_block(index, "tool_use", tool=tool, sequence=_sequence(event))
+        return _append_block(lane, block)
+    return _set_block(lane, position, replace(lane.blocks[position], kind="tool_use", tool=tool))
 
 
-def _on_tool_result(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+def _tool_result[L: _Lane](lane: L, event: Mapping[str, Any]) -> L:
     result = dict(event.get("tool") or {})
     sequence = _sequence(event)
+    # 只在本 lane 内按工具 ID 回溯;主线交互恢复后 tool_result 可能落在后续 segment,故不限 segment。
+    for position in reversed(range(len(lane.blocks))):
+        block = lane.blocks[position]
+        if block.tool is not None and block.tool.get("id") == result.get("id"):
+            block = replace(block, result=result, result_sequence=sequence)
+            return _set_block(lane, position, block)
+    # 找不到对应 tool_use(如头部被裁剪)时补建一个已关闭的孤儿块承载结果。
+    orphan = lane.new_block(
+        -1,
+        "tool_use",
+        closed=True,
+        tool={"id": result.get("id"), "name": result.get("name")},
+        result=result,
+        sequence=sequence,
+        result_sequence=sequence,
+    )
+    return _append_block(lane, orphan)
 
-    def update(actor: ActorState) -> ActorState:
-        # 交互恢复后 tool_result 可能落在后续 segment,故跨 segment 按工具 ID 回溯。
-        for position in reversed(range(len(actor.blocks))):
-            block = actor.blocks[position]
-            if block.tool is not None and block.tool.get("id") == result.get("id"):
-                block = replace(block, result=result, result_sequence=sequence)
-                return _set_block(actor, position, block)
-        # 找不到对应 tool_use(如头部被裁剪)时补建一个已关闭的孤儿块承载结果。
-        orphan = Block(
-            segment=actor.segment,
-            index=-1,
-            kind="tool_use",
-            closed=True,
-            tool={"id": result.get("id"), "name": result.get("name")},
-            result=result,
-            sequence=sequence,
-            result_sequence=sequence,
-        )
-        return replace(actor, blocks=(*actor.blocks, orphan))
 
-    return _update_actor(state, event, update)
+_BLOCK_HANDLERS: dict[str, Callable[[Any, Mapping[str, Any]], Any]] = {
+    "block_start": _block_start,
+    "text_delta": partial(_delta, kind="text"),
+    "thinking_delta": partial(_delta, kind="thinking"),
+    "block_stop": _block_stop,
+    "tool_use": _tool_use,
+    "tool_result": _tool_result,
+}
+
+
+# ---- 主线事件 ----
+
+
+def _on_main_turn_start(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    main = replace(
+        state.main,
+        segment=state.main.segment + 1,
+        in_turn=True,
+        usage=None,
+        stop_reason=None,
+    )
+    return replace(state, main=main)
+
+
+def _on_main_turn_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    main = replace(
+        state.main,
+        in_turn=False,
+        usage=event.get("usage"),
+        stop_reason=event.get("stop_reason"),
+    )
+    return replace(state, main=main)
+
+
+def _on_main_error(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    return replace(state, errors=(*state.errors, _error_item(event)))
+
+
+def _main_block_handler(
+    handle: Callable[[MainState, Mapping[str, Any]], MainState],
+) -> Callable[[TurnState, Mapping[str, Any]], TurnState]:
+    def on_event(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+        return replace(state, main=handle(state.main, event))
+
+    return on_event
+
+
+# ---- 子运行事件(subagent_event,按 sub_type 分派) ----
+
+
+def _on_sub_turn_start(run: SubRunState, event: Mapping[str, Any]) -> SubRunState:
+    return replace(run, in_turn=True, task=event.get("task"))
+
+
+def _on_sub_turn_end(run: SubRunState, event: Mapping[str, Any]) -> SubRunState:
+    return replace(
+        run,
+        in_turn=False,
+        usage=event.get("usage"),
+        stop_reason=event.get("stop_reason"),
+    )
+
+
+def _on_sub_error(run: SubRunState, event: Mapping[str, Any]) -> SubRunState:
+    # 子运行的 error 恒为终止错误(构造期保证),记下即收口。
+    return replace(run, in_turn=False, errors=(*run.errors, _error_item(event)))
+
+
+_SUB_HANDLERS: dict[str, Callable[[SubRunState, Mapping[str, Any]], SubRunState]] = {
+    "turn_start": _on_sub_turn_start,
+    "turn_end": _on_sub_turn_end,
+    "error": _on_sub_error,
+    **_BLOCK_HANDLERS,
+}
+
+
+def _on_subagent_event(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    """按 sub_run_id 找到子运行并按 sub_type 更新;首次出现的子运行按外层字段建项,追加到末尾。"""
+    handle = _SUB_HANDLERS.get(str(event.get("sub_type")))
+    if handle is None:
+        return state
+    sub_run_id = event.get("sub_run_id")
+    runs = list(state.sub_runs)
+    for position, run in enumerate(runs):
+        if run.sub_run_id == sub_run_id:
+            runs[position] = handle(run, event)
+            return replace(state, sub_runs=tuple(runs))
+    runs.append(handle(SubRunState.first_seen(event), event))
+    return replace(state, sub_runs=tuple(runs))
 
 
 _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
@@ -559,14 +727,10 @@ _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
     "task_snapshot": _on_task_snapshot,
     "input_claimed": _on_input_claimed,
     "interaction_request": _on_interaction,
-    "error": _on_error,
     "workflow_progress": _on_workflow_progress,
-    "turn_start": _on_turn_start,
-    "turn_end": _on_turn_end,
-    "block_start": _on_block_start,
-    "text_delta": _on_delta,
-    "thinking_delta": _on_delta,
-    "block_stop": _on_block_stop,
-    "tool_use": _on_tool_use,
-    "tool_result": _on_tool_result,
+    "turn_start": _on_main_turn_start,
+    "turn_end": _on_main_turn_end,
+    "error": _on_main_error,
+    **{name: _main_block_handler(handle) for name, handle in _BLOCK_HANDLERS.items()},
+    SUBAGENT_EVENT_TYPE: _on_subagent_event,
 }

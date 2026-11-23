@@ -15,7 +15,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from core.events import ORCHESTRATOR_ACTOR, Actor, BusEvent, StreamEvent, ToolInfo
+from core.events import MAIN, BusEvent, StreamEvent, ToolInfo
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput, TransactionalTool
@@ -26,23 +26,18 @@ from tools.service import LedgerCall, LedgerEntry, LedgerTicket, ToolService
 
 @dataclass(frozen=True)
 class TurnResults:
-    """lead 的结果行写进本回合的会话消息，tool_result 以主循环的身份发出。"""
+    """lead 的结果行写进本回合的会话消息，tool_result 在回合流的主线上发出。"""
 
     session_id: int
     turn_id: UUID
 
-    @property
-    def actor(self) -> Actor:
-        return ORCHESTRATOR_ACTOR
-
 
 @dataclass(frozen=True)
 class MemberResults:
-    """队友的结果行写进成员历史（记本次激活），tool_result 以这个队友的身份发出。"""
+    """队友的结果行写进成员历史（记本次激活），tool_result 在这次激活流的主线上发出（激活流只有这个队友）。"""
 
     member_id: int
     activation_id: UUID
-    actor: Actor
 
 
 type ResultTarget = TurnResults | MemberResults
@@ -70,12 +65,14 @@ class RunCall:
 
 
 def result_events(call: RunCall, output: ToolOutput, offset: int | None) -> tuple[BusEvent, ...]:
-    """结果行的 tool_result 事件，带为它预留的 offset；没有结果行（子代理）时没有事件。"""
-    target = call.target
-    if target is None:
+    """结果行的 tool_result 事件，带为它预留的 offset；没有结果行（子代理）时没有事件。
+
+    有结果行的发起方（lead、队友）都是自己那条流的主线，事件不带归属。
+    """
+    if call.target is None:
         return ()
     event = StreamEvent.tool_result(
-        target.actor,
+        MAIN,
         call.ledger.session_id,
         ToolInfo(
             id=call.tool_call.id,

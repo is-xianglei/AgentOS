@@ -20,7 +20,7 @@ import database.engine  # noqa: F401  副作用注册全部映射与全局软删
 from core.errors import LeaseLostError
 from core.event_bus import NullStreamBus
 from core.events import (
-    ORCHESTRATOR_ACTOR,
+    MAIN,
     BlockType,
     InteractionInfo,
     RunEvent,
@@ -53,7 +53,7 @@ from workspace.models import WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
 
-_LEAD = ORCHESTRATOR_ACTOR
+_LEAD = MAIN
 
 
 class _Shared:
@@ -666,7 +666,7 @@ async def test_interaction_cancel_writes_cancelled_run_end(
     pg, monkeypatch: pytest.MonkeyPatch, run_store_factory
 ) -> None:
     """交互取消提交后按序补写会话快照、turn_end(user_cancelled) 与 run_end(interrupted, cancelled)(与提问被取消、
-    停止按钮同一条收尾):快照离开 awaiting、不再有待处理交互,会话为 idle,orchestrator 不在回合中。"""
+    停止按钮同一条收尾):快照离开 awaiting、不再有待处理交互,会话为 idle,主线不在回合中。"""
     shared, ids = pg
     store = run_store_factory()
     _wire(monkeypatch, shared, store)
@@ -706,7 +706,7 @@ async def test_interaction_cancel_writes_cancelled_run_end(
         None,
     )
     assert state["session"]["status"] == "idle"
-    assert [actor["in_turn"] for actor in state["actors"]] == [False]
+    assert state["main"]["in_turn"] is False and state["sub_runs"] == []
     assert frames[1]["cancelled"] is True
     rows = await _rows(shared, session_id)
     assert rows[-1][0] == "tool" and rows[-1][1]["is_error"] is True

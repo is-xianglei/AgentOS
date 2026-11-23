@@ -1,10 +1,12 @@
 """run 事件流存储:一个 turn 一条 Stream,Redis Streams 后端与进程内本地后端接口一致。
 
-Redis key 布局:
-- {prefix}:run:{turn_id}:events —— Stream,每条 entry 只有 data 字段,值为事件 JSON;
+Redis key 布局(format 即 STREAM_FORMAT,事件与快照的线路格式版本):
+- {prefix}:run:{format}:{turn_id}:events —— Stream,每条 entry 只有 data 字段,值为事件 JSON;
   XADD 时按 MAXLEN≈maxlen 近似裁剪(只会多留,不会少于 maxlen)。
-- {prefix}:run:{turn_id}:projection —— Hash,state 字段为折叠后的 TurnState JSON;
+- {prefix}:run:{format}:{turn_id}:projection —— Hash,state 字段为折叠后的 TurnState JSON;
   与对应 XADD 放在同一个 MULTI 里写入,保证 projection 永远对齐 Stream 的某个前缀。
+格式版本进 key 名:Stream 里的事件本身不带版本,换格式后新旧事件不能混在同一个 key 里(否则 reducer 要解析两种格式),
+换版本即换一组 key,旧格式的 key 新代码读不到,由 TTL 或部署后的补过期清理(docs/stream-attribution-design.md 10.1)。
 
 游标是 Stream entry id("毫秒-序号"),两个后端语法一致;事件自身的 sequence 是
 session_turns.last_event_offset 分配的全局 offset,与游标是两套编号。
@@ -29,6 +31,8 @@ START_CURSOR = "0-0"
 STREAM_BLOCK_MS = 5000
 READ_BATCH = 200
 _KEY_PREFIX = "agentos"
+# 事件与快照的线路格式版本:v2 是 subagent_event 外层与 main / sub_runs 快照(删除 actor 之后)。
+STREAM_FORMAT = "v2"
 
 Entry = tuple[str, dict[str, Any]]
 
@@ -113,10 +117,10 @@ class RedisRunEventStore:
         self._prefix = key_prefix
 
     def events_key(self, turn_id: str) -> str:
-        return f"{self._prefix}:run:{turn_id}:events"
+        return f"{self._prefix}:run:{STREAM_FORMAT}:{turn_id}:events"
 
     def projection_key(self, turn_id: str) -> str:
-        return f"{self._prefix}:run:{turn_id}:projection"
+        return f"{self._prefix}:run:{STREAM_FORMAT}:{turn_id}:projection"
 
     async def append(self, turn_id: str, data: str, projection: str | None = None) -> str:
         async with self._clients.command.pipeline(transaction=True) as pipe:

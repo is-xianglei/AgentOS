@@ -86,17 +86,18 @@ class _ScriptedLLM:
         yield ModelStreamEvent(ModelEventKind.TURN_RESULT, result=step)
 
 
-def _tool_blocks(events: list[dict[str, Any]], actor: str) -> dict[str, Block]:
-    """按真实 reducer 从头折叠整条事件流，取这个 actor 的 tool_use 块（按工具调用 ID）。"""
+def _main_tool_blocks(events: list[dict[str, Any]]) -> dict[str, Block]:
+    """按真实 reducer 从头折叠整条事件流，取主线的 tool_use 块（按工具调用 ID）。
+
+    lead 回合的主线是主 Agent，激活流的主线是该队友；这里的流都没有子运行。
+    """
     state = fold_all(TurnState(), events)
-    blocks: dict[str, Block] = {}
-    for item in state.actors:
-        if item.actor.get("name") != actor:
-            continue
-        for block in item.blocks:
-            if block.kind == "tool_use" and block.tool is not None:
-                blocks[block.tool["id"]] = block
-    return blocks
+    assert state.sub_runs == ()
+    return {
+        block.tool["id"]: block
+        for block in state.main.blocks
+        if block.kind == "tool_use" and block.tool is not None
+    }
 
 
 def _result_sequences(events: list[dict[str, Any]]) -> dict[str, int]:
@@ -136,14 +137,14 @@ async def test_resumed_turn_keeps_tool_result_committed_before_crash(env) -> Non
     assert (await _turn(env, admitted.turn_id)).status == "completed"
     events = await _events(env, admitted.turn_id)
     watermark = _assert_resumed_once(events)
-    block = _tool_blocks(events, "orchestrator")["e1"]
+    block = _main_tool_blocks(events)["e1"]
     assert block.result is not None and block.result["output"] == "北京"
     rows = await _turn_results(env, admitted.turn_id)
     assert rows["e1"].stream_offset == _result_sequences(events)["e1"] <= watermark
+    state = fold_all(TurnState(), events)
     texts = [
         item.text
-        for actor in fold_all(TurnState(), events).actors
-        for item in actor.blocks
+        for item in (*state.main.blocks, *(block for run in state.sub_runs for block in run.blocks))
         if item.kind == "text"
     ]
     assert "根据查询结果，" not in texts and "北京晴" in texts
@@ -169,7 +170,7 @@ async def test_resumed_turn_keeps_result_written_by_decision(
     assert (await _turn(env, turn_id)).status == "completed"
     events = await _events(env, turn_id)
     watermark = _assert_resumed_once(events)
-    block = _tool_blocks(events, "orchestrator")["b1"]
+    block = _main_tool_blocks(events)["b1"]
     assert block.result is not None
     assert (block.result["output"], block.result["is_error"]) == ("不许删", True)
     rows = await _turn_results(env, turn_id)
@@ -200,7 +201,7 @@ async def test_resumed_activation_keeps_tool_result_committed_before_crash(env) 
 
     events = await _events(env, activation_id)
     watermark = _assert_resumed_once(events)
-    block = _tool_blocks(events, "writer")["e1"]
+    block = _main_tool_blocks(events)["e1"]
     assert block.result is not None and block.result["output"] == "第一步"
     (row,) = await env.rows(
         "SELECT stream_offset FROM team_member_messages "

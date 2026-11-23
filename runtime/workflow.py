@@ -29,6 +29,7 @@ from agent.service import AgentRuntimeConfig, read_runtime_config
 from core.errors import AgentException, DatabaseTimeoutError, LeaseLostError
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
 from core.events import (
+    MAIN,
     ORCHESTRATOR_ACTOR,
     BlockType,
     ErrorInfo,
@@ -102,7 +103,7 @@ LLM_ROUTING_SYSTEM_PROMPT = (
 LLM_ROUTING_PROMPT_TEMPLATE = "【用户提问】\n{user_content}\n\n【候选成员】\n{candidates}"
 LLM_ROUTING_CANDIDATE_TEMPLATE = "- agent_id={agent_id} 名称:{name} 描述:{description}"
 
-# 编排者最终文本块的 index:编排者一个回合只发一个文本块,成员事件由各自 actor 独立编号。
+# 编排者最终文本块的 index:编排者一个回合只发一个文本块,成员事件在各自的子运行里独立编号。
 _FINAL_TEXT_BLOCK_INDEX = 0
 
 # 进度事件枚举的短别名,只为缩短编排器里的调用行,不另造字符串常量。
@@ -338,10 +339,11 @@ class BaseOrchestrator(Orchestrator):
         ordinal: int | None = None,
         total: int | None = None,
     ) -> None:
-        """以编排者身份推送进度事件。
+        """以编排者身份(主线)推送进度事件。
 
         member 阶段优先从 config 取 agent_id 与 Agent 原名;配置期失败没有 config,
-        改用显式 agent_id,member_name 留空。
+        改用显式 agent_id,member_name 留空。member 阶段另带 member_id(成员步骤的父调用 ID),
+        与成员子运行的 parent_id 同源,前端据此把子运行挂到成员卡。
         """
         # 编排上下文统一记录最近一个可观察游标和节点状态。
         cursor = f"{phase.value}:{status.value}"
@@ -361,9 +363,12 @@ class BaseOrchestrator(Orchestrator):
         else:
             event_agent_id = agent_id
             member_name = None
+        member_id = None
+        if phase is _MEMBER and event_agent_id is not None:
+            member_id = member_call(self.turn_id, event_agent_id).tool_use_id
         await self.bus.emit(
             StreamEvent.workflow_progress(
-                ORCHESTRATOR_ACTOR,
+                MAIN,
                 self.session_id,
                 WorkflowProgressInfo(
                     phase=phase,
@@ -372,6 +377,7 @@ class BaseOrchestrator(Orchestrator):
                     member_name=member_name,
                     ordinal=ordinal,
                     total=total,
+                    member_id=member_id,
                 ),
             )
         )
@@ -403,7 +409,7 @@ class BaseOrchestrator(Orchestrator):
         """把最终文本作为编排者的一个文本块推给前端;成员过程事件已由 SubAgentRunner 自发。"""
         await self.bus.emit(
             StreamEvent.block_start(
-                ORCHESTRATOR_ACTOR,
+                MAIN,
                 self.session_id,
                 _FINAL_TEXT_BLOCK_INDEX,
                 BlockType.TEXT,
@@ -411,15 +417,13 @@ class BaseOrchestrator(Orchestrator):
         )
         await self.bus.emit(
             StreamEvent.text_delta(
-                ORCHESTRATOR_ACTOR,
+                MAIN,
                 self.session_id,
                 _FINAL_TEXT_BLOCK_INDEX,
                 text,
             )
         )
-        await self.bus.emit(
-            StreamEvent.block_stop(ORCHESTRATOR_ACTOR, self.session_id, _FINAL_TEXT_BLOCK_INDEX)
-        )
+        await self.bus.emit(StreamEvent.block_stop(MAIN, self.session_id, _FINAL_TEXT_BLOCK_INDEX))
 
 
 class SequentialOrchestrator(BaseOrchestrator):
@@ -627,7 +631,7 @@ class ParallelOrchestrator(BaseOrchestrator):
         )
         # 汇总文本就是本轮最终回答,统一经 AgentStep 走既有 block/text_delta 事件，
         # 让 Workflow 汇总与主 Agent/SubAgent 使用同一个单步 LLM 原语。
-        assembler = TurnEventAssembler(ORCHESTRATOR_ACTOR, self.session_id, turn_id=self.turn_id)
+        assembler = TurnEventAssembler(MAIN, self.session_id, turn_id=self.turn_id)
         step = AgentStep(self.llm, assembler, self.bus.emit)
         step_result = await step.run(
             Context(
@@ -951,7 +955,7 @@ class WorkflowRuntime:
                     run.workspace_id,
                 )
             orchestrator = self._build_orchestrator(run, plan, start, resolved)
-            await self.bus.emit(StreamEvent.turn_start(ORCHESTRATOR_ACTOR, session.id))
+            await self.bus.emit(StreamEvent.turn_start(MAIN, session.id))
             # 与主 Agent 回合一致：有来源不可用时紧随 turn_start 通知前端，没有故障不发。
             if resolved.faults:
                 await self.bus.emit(
@@ -960,9 +964,7 @@ class WorkflowRuntime:
                     )
                 )
             result = await orchestrator.run(start.question)
-            await self.bus.emit(
-                StreamEvent.turn_end(ORCHESTRATOR_ACTOR, session.id, "end_turn", None)
-            )
+            await self.bus.emit(StreamEvent.turn_end(MAIN, session.id, "end_turn", None))
             # 落库中立块:库中不存任何 provider wire 形状。最终回复与完成同一个终态脚本。
             final = AssistantReply(
                 content=AssistantMessage.from_turn(result.text, []).to_content(),
@@ -1013,7 +1015,7 @@ class WorkflowRuntime:
                 message = "Workflow执行失败。"
             await self.bus.emit(
                 StreamEvent.error_event(
-                    ORCHESTRATOR_ACTOR,
+                    MAIN,
                     run.session_id,
                     ErrorInfo(code="WORKFLOW_RUN_FAILED", message=message, fatal=True),
                 )
@@ -1023,13 +1025,13 @@ class WorkflowRuntime:
         self, run: WorkflowRun, claim: TurnClaim, start: WorkflowTurnStart
     ) -> None:
         """续跑先发 run_resumed:前端丢弃落库水位之后、本次执行之前流出的内容(P3);并行成员交错写事件流,
-        各成员子运行按自己的水位丢弃(actor_watermarks)。"""
+        各成员子运行按自己的水位丢弃(sub_run_watermarks,键为 sub_run_id)。"""
         await self.bus.emit(
             RunEvent.run_resumed(
                 str(run.turn_id),
                 attempt=claim.attempt,
                 watermark=start.watermark,
-                actor_watermarks=start.lanes,
+                sub_run_watermarks=start.lanes,
             )
         )
         logger.warning(
@@ -1079,7 +1081,7 @@ class WorkflowRuntime:
             return
         await self.bus.emit(
             StreamEvent.error_event(
-                ORCHESTRATOR_ACTOR,
+                MAIN,
                 run.session_id,
                 ErrorInfo(
                     code="TURN_NEEDS_ATTENTION",

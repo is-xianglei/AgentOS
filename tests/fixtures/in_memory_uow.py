@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR, BusEvent, RuntimeEvent, StreamEvent, ToolInfo
+from core.events import MAIN, BusEvent, RuntimeEvent, StreamEvent, ToolInfo
 from core.wake import WakeHint
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult, dangling_tool_calls
@@ -384,7 +384,7 @@ class InMemoryUnitOfWork:
             if result.tool_call_id != tool_use_id:
                 continue
             event = StreamEvent.tool_result(
-                ORCHESTRATOR_ACTOR,
+                MAIN,
                 session_id,
                 ToolInfo(
                     id=result.tool_call_id,

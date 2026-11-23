@@ -221,16 +221,27 @@ async def test_delegate_run_record_and_events_carry_agent_id(
             "tool_use_id": "agent-call",
         }
     ]
+    # 子运行帧的外层：父键是发起它的调用，显示名是 Agent 名原文（不带 delegate- 前缀），task 只在 turn_start。
     turn_start = bus.events[0].to_dict()
-    assert turn_start["type"] == "turn_start"
-    assert turn_start["actor"] == {
-        "role": "subagent",
-        "name": "delegate-审稿人",
-        "run_id": "run-11",
-        "task": "审稿",
+    assert turn_start == {
+        "type": "subagent_event",
+        "sub_type": "turn_start",
+        "session_id": _SID,
+        "parent_id": "agent-call",
+        "sub_run_id": "run-11",
         "agent_id": 7,
+        "agent_name": "审稿人",
+        "task": "审稿",
     }
-    assert bus.events[-1].to_dict()["actor"]["agent_id"] == 7
+    last = bus.events[-1].to_dict()
+    assert last["type"] == "subagent_event"
+    assert (last["parent_id"], last["sub_run_id"], last["agent_id"], last["agent_name"]) == (
+        "agent-call",
+        "run-11",
+        7,
+        "审稿人",
+    )
+    assert "task" not in last
 
 
 # ---------- ask 坍缩为拒绝,结果末尾追加被拒摘要 ----------

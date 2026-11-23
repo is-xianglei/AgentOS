@@ -24,8 +24,10 @@ from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunBus
 from core.events import (
     Actor,
+    Attribution,
     ErrorInfo,
     StreamEvent,
+    SubRun,
     ToolInfo,
     subagent_actor,
     subagent_run_key,
@@ -175,10 +177,14 @@ def _render_denied_summary(denied_calls: list[DeniedToolCall]) -> str:
 
 @dataclass(frozen=True)
 class SubAgentLoopRun:
-    """一次子代理或队友循环共用的运行参数：身份、工具、调用参数与工具预算。"""
+    """一次子代理或队友循环共用的运行参数：内部身份与事件归属、工具、调用参数与工具预算。
+
+    actor 交给工具网关与 Hook；origin 是发出事件的归属（子代理为 SubRun，队友在自己的激活流里是 MAIN）。
+    """
 
     session_id: int
     actor: Actor
+    origin: Attribution
     spec: SubAgentSpec
     tool_registry: ToolSet
     tool_gateway: ToolGateway
@@ -249,6 +255,7 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
             run.parent_turn_id,
             run.user_id,
             run.workspace_id,
+            origin=run.origin,
             allowed_skill_names=run.allowed_skill_names,
             budget=run.budget,
             denied_calls=self._denied_calls,
@@ -294,10 +301,11 @@ class ToolResultSink(Protocol):
 
 @dataclass(frozen=True)
 class ReviewedCalls:
-    """一轮工具调用的审核与执行参数：审核员、事件出口、策略全集、工具网关与运行身份。"""
+    """一轮工具调用的审核与执行参数：审核员、事件出口与事件归属、策略全集、工具网关与运行身份。"""
 
     reviewer: ToolCallReviewer
     emit: Callable[[StreamEvent], Awaitable[None]]
+    origin: Attribution
     policies: ToolSet
     gateway: ToolGateway
     spec: SubAgentSpec
@@ -405,7 +413,7 @@ async def execute_reviewed_tool_calls(
         else:
             await emit_tool_result(
                 calls.emit,
-                calls.actor,
+                calls.origin,
                 session_id,
                 tool_call,
                 output,
@@ -430,7 +438,7 @@ async def execute_reviewed_tool_calls(
 
 async def emit_tool_result(
     emit: Callable[[StreamEvent], Awaitable[None]],
-    actor: Actor,
+    origin: Attribution,
     session_id: int,
     tool_call: ToolCall,
     output: str,
@@ -438,10 +446,10 @@ async def emit_tool_result(
     is_error: bool = False,
     source: str | None = None,
 ) -> None:
-    """发协议 tool_result 事件(actor 为该产出者自身);source 为作用域工具的来源,内置工具为 None 不输出。"""
+    """发协议 tool_result 事件(origin 为该产出者的归属);source 为作用域工具的来源,内置工具为 None 不输出。"""
     await emit(
         StreamEvent.tool_result(
-            actor,
+            origin,
             session_id,
             ToolInfo(
                 id=tool_call.id,
@@ -455,7 +463,7 @@ async def emit_tool_result(
 
 
 class SubAgentRunner:
-    """在父执行内运行子代理；事件经父执行的 bus 发出，actor 标识子代理自身。不持有数据库会话。"""
+    """在父执行内运行子代理；事件经父执行的 bus 发出，归属是 SubRun（父键指回发起它的调用）。不持有数据库会话。"""
 
     def __init__(
         self,
@@ -585,8 +593,9 @@ class SubAgentRunner:
 
         不依赖团队成员或收件箱,prompt 由调用方(Agent 工具、Workflow 编排)直接给出。
         fence 是根运行的检查点围栏,子运行的每次写都带它;parent 是发起它的父调用,运行记录据此指回;
-        父回合即根运行(fence.run_id),记忆继承与事件归属都按它。
-        member_name 复用为 spec 的运行标识(内置即 agent_type 值),兼容运行记录表与前端事件契约。
+        父回合即根运行(fence.run_id),记忆继承按它。
+        member_name 是 spec 的运行标识(内置即 agent_type 值),记进运行记录并作网关的 principal_name;
+        事件归属是 SubRun:父键取 parent.tool_use_id,显示名取 spec.public_name。
         scoped 是父执行交来的作用域工具：全部工具进策略全集，visible 内的进可见集；None 表示没有。
         """
         if parent.run_id != fence.run_id:
@@ -658,11 +667,10 @@ class SubAgentRunner:
                     agent_name=agent_name,
                 ),
             )
-            # 一次性子代理的 actor:role=subagent,name=agent_type,唯一键 run_id,task=prompt;
-            # workflow 成员额外带 agent_id,供前端把事件归到工作流图节点。
-            actor = subagent_actor(
-                member_name, run_id=subagent_run_key(run_id), task=prompt, agent_id=spec.agent_id
-            )
+            # 内部身份交给网关与 Hook;事件归属只在这里构造:父键等于主线 tool_use 的 tool.id
+            # 或成员卡的 member_id(都是 subagent_runs.tool_use_id),sub_run_id 是刚建的记录。
+            actor = subagent_actor(member_name)
+            origin = SubRun(parent.tool_use_id, subagent_run_key(run_id), spec.agent_id, agent_name)
             # 子代理的工具调用记在根运行名下，发起方是这次子代理运行；结果只在内存历史里，不写结果行。
             calls = RunCalls(
                 self.uow,
@@ -688,9 +696,9 @@ class SubAgentRunner:
             )
             # tool_use 事件按策略全集查来源，作用域工具（如 MCP）带上 source，内置工具不变。
             assembler = TurnEventAssembler(
-                actor, session_id, turn_id=parent_turn_id, source_of=policies.source_of
+                origin, session_id, turn_id=parent_turn_id, source_of=policies.source_of
             )
-            await self._emit_event(StreamEvent.turn_start(actor, session_id))
+            await self._emit_event(StreamEvent.turn_start(origin, session_id, task=prompt))
             try:
                 report, rounds = await self._run_react_loop(
                     session_id,
@@ -704,6 +712,7 @@ class SubAgentRunner:
                     parent_turn_id,
                     user_id,
                     workspace_id,
+                    origin=origin,
                     allowed_skill_names=allowed_skill_names,
                     denied_calls=denied_calls,
                     policies=policies,
@@ -716,7 +725,7 @@ class SubAgentRunner:
                 )
                 raise
             except Exception as exc:
-                await self._fail(actor, session_id, run_id, fence, exc, started_at)
+                await self._fail(origin, member_name, session_id, run_id, fence, exc, started_at)
                 raise
         if denied_calls:
             report = f"{report}\n\n{_render_denied_summary(denied_calls)}"
@@ -729,11 +738,11 @@ class SubAgentRunner:
             raise
         except Exception as exc:
             # 成功写失败按失败收尾：发 error、不发 turn_end。
-            await self._fail(actor, session_id, run_id, fence, exc, started_at)
+            await self._fail(origin, member_name, session_id, run_id, fence, exc, started_at)
             raise
         result = assembler.last_result
         await self._emit_event(
-            StreamEvent.turn_end(actor, session_id, result.stop_reason, result.usage)
+            StreamEvent.turn_end(origin, session_id, result.stop_reason, result.usage)
         )
         logger.info(
             "子代理运行完成",
@@ -749,7 +758,8 @@ class SubAgentRunner:
 
     async def _fail(
         self,
-        actor: Actor,
+        origin: SubRun,
+        member_name: str,
         session_id: int,
         run_id: int,
         fence: RunFence,
@@ -764,7 +774,7 @@ class SubAgentRunner:
         context = {
             "session_id": session_id,
             "turn_id": str(fence.run_id),
-            "agent_type": actor.name,
+            "agent_type": member_name,
             "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
         }
         logger.exception("子代理运行失败", extra=context)
@@ -782,7 +792,7 @@ class SubAgentRunner:
             )
         await self._emit_event(
             StreamEvent.error_event(
-                actor,
+                origin,
                 session_id,
                 ErrorInfo(code="SUBAGENT_RUN_FAILED", message=str(exc), fatal=True),
             )
@@ -847,7 +857,7 @@ class SubAgentRunner:
         await self.bus.emit(event)
 
     def _model_step(self, assembler: TurnEventAssembler) -> AgentStep:
-        """每轮调模型的单步执行器：中立事件经装配器补齐 actor/index 后发到父 bus。"""
+        """每轮调模型的单步执行器：中立事件经装配器补齐归属与 index 后发到父 bus。"""
         return AgentStep(self.llm, assembler, self._emit_event)
 
     async def _execute_tool_calls(
@@ -862,6 +872,7 @@ class SubAgentRunner:
         user_id: int | None,
         workspace_id: int | None,
         *,
+        origin: Attribution,
         allowed_skill_names: frozenset[str] | None = None,
         budget: ToolCallBudget | None = None,
         denied_calls: list[DeniedToolCall] | None = None,
@@ -874,6 +885,7 @@ class SubAgentRunner:
             ReviewedCalls(
                 reviewer=self.reviewer,
                 emit=self._emit_event,
+                origin=origin,
                 policies=policies,
                 gateway=tool_gateway,
                 spec=spec,
@@ -904,6 +916,7 @@ class SubAgentRunner:
         user_id: int | None,
         workspace_id: int | None,
         *,
+        origin: SubRun,
         allowed_skill_names: frozenset[str] | None = None,
         denied_calls: list[DeniedToolCall] | None = None,
         policies: ToolSet,
@@ -917,6 +930,7 @@ class SubAgentRunner:
         run = SubAgentLoopRun(
             session_id=session_id,
             actor=actor,
+            origin=origin,
             spec=spec,
             tool_registry=tool_registry,
             tool_gateway=tool_gateway,

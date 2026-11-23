@@ -8,12 +8,12 @@ import pytest
 from core.errors import LeaseLostError
 from core.event_bus import RunStreamBus
 from core.events import (
-    ORCHESTRATOR_ACTOR,
+    MAIN,
     BlockType,
     RunEvent,
     StreamEvent,
+    SubRun,
     ToolInfo,
-    subagent_actor,
 )
 from core.run_state import TurnState, fold_all, restore
 from session.service import TurnExecutionState
@@ -24,7 +24,7 @@ pytestmark = pytest.mark.anyio
 
 _SID = 3
 _TURN = "turn-bus"
-_LEAD = ORCHESTRATOR_ACTOR
+_LEAD = MAIN
 
 
 class _Counter:
@@ -95,9 +95,9 @@ async def test_concurrent_emit_keeps_stream_order_equal_to_offset(run_store_fact
     bus = RunStreamBus(store, _TURN, _Offsets(_Counter()), TurnState())
 
     async def _member(run_id: str) -> None:
-        actor = subagent_actor("general-purpose", run_id=run_id)
+        origin = SubRun("toolu_parent", run_id, None, "general-purpose")
         for index in range(20):
-            await bus.emit(StreamEvent.block_stop(actor, _SID, index))
+            await bus.emit(StreamEvent.block_stop(origin, _SID, index))
             await asyncio.sleep(0)
 
     await asyncio.gather(*(_member(f"run-{i}") for i in range(4)))
@@ -267,5 +267,5 @@ async def test_subscription_resends_snapshot_after_maxlen_trim(
     assert len(resent) >= 2
     rebuilt = fold_all(TurnState.from_dict(frames[resent[-1]]["state"]), frames[resent[-1] + 1 :])
     assert rebuilt == bus.state
-    assert len(bus.state.actors[0].blocks) == 600
+    assert len(bus.state.main.blocks) == 600
     assert frames[-1]["type"] == "run_end"

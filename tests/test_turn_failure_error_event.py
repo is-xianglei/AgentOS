@@ -16,7 +16,7 @@ import pytest
 
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunStreamBus
-from core.events import ORCHESTRATOR_ACTOR, RunEvent, RuntimeEvent
+from core.events import RunEvent, RuntimeEvent
 from core.run_events import LocalRunEventStore
 from core.run_state import TurnState, fold_all, restore
 from harness.app.ports import ModelCallError, ModelConnectionError, ModelStatusError
@@ -213,7 +213,8 @@ async def test_business_error_emits_error_before_failed_run_end(
 
     assert _types(events) == ["run_started", "session_ready", "task_snapshot", "error", "run_end"]
     error, run_end = events[-2], events[-1]
-    assert error["actor"] == ORCHESTRATOR_ACTOR.to_dict_compact()
+    # 主线帧不带归属：没有 actor，也没有子运行的外层字段。
+    assert list(error) == ["type", "session_id", "sequence", "error"]
     assert error["session_id"] == _SID
     assert error["error"] == {
         "code": "TURN_FAILED",

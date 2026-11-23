@@ -32,7 +32,7 @@ class StepResult:
 
 
 class ModelStep(Protocol):
-    """调一次模型：流式事件由实现按自己的 actor 发出，返回终局结果。runtime 的 AgentStep 满足它。"""
+    """调一次模型：流式事件由实现按自己的归属发出，返回终局结果。runtime 的 AgentStep 满足它。"""
 
     async def run(self, context: Context[None], settings: ModelSettings) -> StepResult: ...
 

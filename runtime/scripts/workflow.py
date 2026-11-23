@@ -23,8 +23,8 @@ from workflow.service import WorkflowPlan, WorkflowService
 @dataclass(frozen=True)
 class WorkflowTurnStart:
     """Workflow 执行体开始或续跑时读到的现场：会话、用户的提问、已冻结的计划（没有时为 None）、各成员的子运行
-    现状（按成员步骤的 tool_use_id）、回合的落库水位与各成员子运行自己的落库水位（按 actor.run_id，续跑时
-    run_resumed 用）。"""
+    现状（按成员步骤的 tool_use_id）、回合的落库水位与各成员子运行自己的落库水位（按 sub_run_id，续跑时
+    作 run_resumed 的 sub_run_watermarks）。"""
 
     session: SessionView
     question: str

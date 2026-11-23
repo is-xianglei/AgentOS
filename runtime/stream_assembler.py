@@ -7,7 +7,7 @@ from dataclasses import replace
 from uuid import UUID
 
 from core.errors import AgentException
-from core.events import Actor, StreamEvent
+from core.events import Attribution, StreamEvent
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 
 logger = logging.getLogger(__name__)
@@ -51,14 +51,15 @@ class ToolUseIds:
 
 
 class TurnEventAssembler:
-    """把 provider 中立事件装配成对外协议 StreamEvent。
+    """把 provider 中立事件装配成对外协议 StreamEvent,每个事件带上构造时给的归属。
 
-    一个 turn 一个实例,跨该 turn 内多次 stream() 调用存活——这是它存在的
-    唯一理由:block index 需在 turn 内全局递增。
+    一个产出者的一次执行一个实例(主线每次执行新建一个,子运行每次 run 建一个),跨其中多次 stream()
+    调用存活——这是它存在的唯一理由:block index 需在这个范围内递增。
 
     block index 语义(AgentOS 块级协议的唯一定义处):
-    - index 由本装配器统一分配,turn 内从 0 单调递增、全局唯一,
-      可作为消费方的分组 key;不透传任何 provider 的原始 index。
+    - index 由本装配器统一分配,从 0 单调递增、在本装配器内唯一;消费方按 (segment, index)(主线,
+      每次执行先发 turn_start 让 segment 加 1)或 (sub_run_id, index)(子运行)定位块。
+      不透传任何 provider 的原始 index。
     - provider 事件里的 block_ref 仅是单次 stream() 调用内的局部序号,
       由本装配器映射为全局 index,消费方永远看不到 block_ref。
 
@@ -73,20 +74,20 @@ class TurnEventAssembler:
 
     def __init__(
         self,
-        actor: Actor,
+        origin: Attribution,
         session_id: int,
         *,
         turn_id: UUID | None,
         source_of: Callable[[str], str | None] | None = None,
     ) -> None:
-        self._actor = actor
+        self._origin = origin
         self._session_id = session_id
         # 仅供日志串链:设为必填关键字参数,避免新增调用点静默漏传导致链路断点。
         self._turn_id = turn_id
         # 按工具名查来源(MCP 工具为 "mcp:{server_key}"),写进 tool_use 的 ToolInfo.source;
         # 不传或内置工具查出 None 时事件不变。
         self._source_of = source_of
-        # turn 级游标:跨 consume 调用累加,保证 index 全 turn 连号。
+        # 跨 consume 调用累加的游标,保证 index 在本装配器内连号。
         self._next_index = 0
         # 本运行已用过的 tool_use ID,跨 consume 调用累加,重复的在发出事件前改写。
         self.tool_ids = ToolUseIds()
@@ -152,19 +153,19 @@ class TurnEventAssembler:
                 self._ref_to_index[event.block_ref] = index
                 self._open.add(index)
                 yield StreamEvent.block_start(
-                    self._actor, self._session_id, index, event.block_type
+                    self._origin, self._session_id, index, event.block_type
                 )
                 continue
 
             if event.kind is ModelEventKind.TEXT_DELTA:
                 yield StreamEvent.text_delta(
-                    self._actor, self._session_id, self._require_index(event), event.text
+                    self._origin, self._session_id, self._require_index(event), event.text
                 )
                 continue
 
             if event.kind is ModelEventKind.THINKING_DELTA:
                 yield StreamEvent.thinking_delta(
-                    self._actor, self._session_id, self._require_index(event), event.text
+                    self._origin, self._session_id, self._require_index(event), event.text
                 )
                 continue
 
@@ -184,10 +185,10 @@ class TurnEventAssembler:
                     source = self._source_of(tool.name)
                     if source is not None:
                         tool = replace(tool, source=source)
-                yield StreamEvent.tool_use(self._actor, self._session_id, index, tool)
+                yield StreamEvent.tool_use(self._origin, self._session_id, index, tool)
                 # provider 不为 tool_use 块发 BLOCK_STOP,这里紧随其后补发,保持块边界成对。
                 self._open.discard(index)
-                yield StreamEvent.block_stop(self._actor, self._session_id, index)
+                yield StreamEvent.block_stop(self._origin, self._session_id, index)
                 continue
 
             if event.kind is ModelEventKind.BLOCK_STOP:
@@ -204,7 +205,7 @@ class TurnEventAssembler:
                     )
                     continue
                 self._open.discard(index)
-                yield StreamEvent.block_stop(self._actor, self._session_id, index)
+                yield StreamEvent.block_stop(self._origin, self._session_id, index)
                 continue
 
             if event.kind is ModelEventKind.TURN_RESULT:
@@ -229,7 +230,7 @@ class TurnEventAssembler:
                 len(self._open),
             )
             for index in sorted(self._open):
-                yield StreamEvent.block_stop(self._actor, self._session_id, index)
+                yield StreamEvent.block_stop(self._origin, self._session_id, index)
             self._open.clear()
 
     def _align_tool_ids(self, result: ModelTurnResult) -> ModelTurnResult:

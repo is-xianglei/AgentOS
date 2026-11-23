@@ -4,17 +4,22 @@ P2：回合上显示提示卡，列出结果未知的工具、参数摘要与开
 needs_attention 只能从最新一轮的 active-turn 得到。GET /api/sessions/{session_id}/turns 按起始消息先后列出会话的回合
 （含历史回合）与每个回合账本里结果未知的工具调用（工具名、参数摘要、开始时间、状态 unknown）。
 开始时间是结果未知的那次执行开始的时间：审批之后才执行的调用不是挂起时记下的时间。
-team_pg 搭法：真实提交、结束物理删除。
+team_pg 搭法：真实提交、结束物理删除。参数摘要与子运行发起的调用的 sub_run_id 另有不连库的单测。
 """
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
+from core.events import subagent_run_key
+from harness.domain.tool import ToolCaller
 from session import api as session_api
+from session.service import SessionService, TurnSummary, list_session_turns
 from tests.fixtures.team_pg import TeamPg
 from tests.test_input_queue_pg import (
     LIMIT_SECONDS,
@@ -28,7 +33,7 @@ from tests.test_input_queue_pg import (
     env,  # noqa: F401  夹具：lead 回合真实执行
 )
 from tests.test_interaction_resume_pg import _Bash, _bash, _resolve, _suspended
-from tools.service import INPUT_SUMMARY_MAX_CHARS, summarize_input
+from tools.service import INPUT_SUMMARY_MAX_CHARS, UnknownCall, summarize_input
 
 pytestmark = pytest.mark.anyio
 
@@ -66,7 +71,7 @@ async def test_needs_attention_turn_lists_unknown_call_and_stays_listed_after_ne
     first, second = await _turns(env)
     assert (first.turn_id, first.status) == (turn_id, "needs_attention")
     (call,) = first.unknown_tool_calls
-    assert (call.tool_use_id, call.tool_name, call.status, call.actor_run_id) == (
+    assert (call.tool_use_id, call.tool_name, call.status, call.sub_run_id) == (
         "b1",
         "Bash",
         "unknown",
@@ -90,3 +95,42 @@ def test_input_summary_is_compact_json_truncated_by_characters() -> None:
     assert long[:INPUT_SUMMARY_MAX_CHARS] == ('{"content":"' + "字" * 500)[:INPUT_SUMMARY_MAX_CHARS]
     exact = {"k": "x" * (INPUT_SUMMARY_MAX_CHARS - 8)}
     assert summarize_input(exact) == json.dumps(exact, separators=(",", ":"))
+
+
+def test_sub_run_id_of_unknown_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回合列表（不连库）：lead 自己的调用 sub_run_id 为空；子运行发起的调用为 run-{子运行ID}，与流里 subagent_event
+    的 sub_run_id 同一个函数生成。"""
+    turn_id = uuid4()
+    started_at = datetime(2026, 11, 23, 8, 0, tzinfo=UTC)
+
+    def _call(caller: ToolCaller, tool_use_id: str) -> UnknownCall:
+        return UnknownCall(
+            run_id=turn_id,
+            caller_key=caller.caller_key,
+            tool_use_id=tool_use_id,
+            tool_name="Bash",
+            source=None,
+            input_args={"command": "ls"},
+            started_at=started_at,
+        )
+
+    summary = TurnSummary(
+        turn_id=turn_id,
+        status="needs_attention",
+        started_message_id=1,
+        created_at=started_at,
+        unknown_calls=(
+            _call(ToolCaller.lead(turn_id), "b1"),
+            _call(ToolCaller.subagent(turn_id, 31), "s1"),
+        ),
+    )
+    monkeypatch.setattr(SessionService, "require_read_access", lambda self, *args: None)
+    monkeypatch.setattr(SessionService, "turn_summaries", lambda self, session_id: [summary])
+
+    (turn,) = list_session_turns(object(), 7, 3, 2)  # type: ignore[arg-type]
+
+    assert [(call.tool_use_id, call.sub_run_id) for call in turn.unknown_tool_calls] == [
+        ("b1", None),
+        ("s1", "run-31"),
+    ]
+    assert turn.unknown_tool_calls[1].sub_run_id == subagent_run_key(31)

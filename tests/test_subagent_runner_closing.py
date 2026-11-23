@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 
 from core.errors import DatabaseTimeoutError, LeaseLostError
-from core.events import ErrorInfo, EventType, StreamEvent
+from core.events import ErrorInfo, EventType, StreamEvent, SubRun
 from harness.app.ports import ModelTurnResult
 from harness.app.subagent_catalog import get_subagent_spec
 from harness.domain.roles.subagent import AgentType
@@ -107,11 +107,12 @@ def _types(bus: _RecordingBus) -> list[EventType]:
 
 
 def _assert_subrun_error(event: StreamEvent, message: str) -> None:
-    """子运行自己的 error 帧：致命、沿用 SUBAGENT_RUN_FAILED，actor 是这次子运行。"""
+    """子运行自己的 error 帧：致命、沿用 SUBAGENT_RUN_FAILED，归属是这次子运行（父键指回发起它的调用）。"""
     assert event.type == EventType.ERROR
     assert event.error == ErrorInfo(code="SUBAGENT_RUN_FAILED", message=message, fatal=True)
-    assert event.actor is not None
-    assert event.actor.run_id == f"run-{_RUN_ID}"
+    assert event.origin == SubRun(
+        _ROOT["parent"].tool_use_id, f"run-{_RUN_ID}", None, AgentType.EXPLORE.value
+    )
 
 
 async def test_error_path_finish_write_failure_still_emits_error(

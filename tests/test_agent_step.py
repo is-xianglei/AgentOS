@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from core.events import ORCHESTRATOR_ACTOR, BlockType, ToolInfo
+from core.events import MAIN, BlockType, ToolInfo
 from harness.app.ports import ModelEventKind, ModelSettings, ModelStreamEvent, ModelTurnResult
 from harness.domain.context import Context
 from harness.domain.messages import ToolCall, UserMessage
@@ -56,7 +56,7 @@ async def test_agent_step_assembles_stream_and_neutral_blocks() -> None:
 
     step = AgentStep(
         llm,
-        TurnEventAssembler(ORCHESTRATOR_ACTOR, 1, turn_id=None),
+        TurnEventAssembler(MAIN, 1, turn_id=None),
         emit,
     )
     actual = await step.run(
@@ -95,7 +95,7 @@ async def test_agent_step_returns_tool_uses_in_result() -> None:
 
     actual = await AgentStep(
         llm,
-        TurnEventAssembler(ORCHESTRATOR_ACTOR, 1, turn_id=None),
+        TurnEventAssembler(MAIN, 1, turn_id=None),
         emit,
     ).run(Context(instruction=None, messages=()), ModelSettings(model_id=""))
 

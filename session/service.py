@@ -2340,7 +2340,7 @@ def list_session_turns(
     user_id: int,
     workspace_id: int,
 ) -> list[TurnSummaryResponse]:
-    """可读会话的回合（含历史回合）与各自结果未知的工具调用（P2 提示卡）；子运行的调用带它在事件里的 actor.run_id。"""
+    """可读会话的回合（含历史回合）与各自结果未知的工具调用（P2 提示卡）；子运行的调用带它在事件里的 sub_run_id。"""
     service = SessionService(db)
     service.require_read_access(session_id, user_id, workspace_id)
     return [
@@ -2357,7 +2357,7 @@ def list_session_turns(
                     status="unknown",
                     input_summary=summarize_input(call.input_args),
                     started_at=call.started_at,
-                    actor_run_id=_actor_run_id(call.caller_key),
+                    sub_run_id=_sub_run_id(call.caller_key),
                 )
                 for call in turn.unknown_calls
             ],
@@ -2366,8 +2366,8 @@ def list_session_turns(
     ]
 
 
-def _actor_run_id(caller_key: str | None) -> str | None:
-    """子代理、Workflow 成员的调用在事件里的 actor.run_id（run-{子运行ID}）；lead 自己的调用为空。"""
+def _sub_run_id(caller_key: str | None) -> str | None:
+    """子代理、Workflow 成员的调用在事件里的 sub_run_id（run-{子运行ID}）；lead 自己的调用为空。"""
     run_id = ToolCaller.subagent_run_of(caller_key)
     if run_id is None:
         return None

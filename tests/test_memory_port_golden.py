@@ -39,6 +39,9 @@ status 换成按最近一轮派生的只读属性（与 SessionService.status_of
 落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
 子运行显示名（docs/stream-attribution-design.md §8.3）按同一条重新生成子代理情况：运行记录多记显示名 agent_name，
 仓储的 create 多收这个参数，替身把它记进 run.create。journal 里只有 run.create 多出 agent_name，记忆的观测不变。
+SSE 归属改造（docs/stream-attribution-design.md 第 3 节、9.3）按同一条重新生成主 Agent 情况：事件不再带 actor，
+主线帧删掉 actor 键，其余观测逐字不变；子代理与队友情况不观测事件，逐字不变。替身区的 MemberView 不再收 team_id、prompt
+（这两个字段只拼 TeamRef 与 Actor.task，随它们删除）。
 """
 
 import hashlib
@@ -976,8 +979,6 @@ class _Fakes:
                 session_id=_SESSION_ID,
                 name=name,
                 role="写手",
-                team_id=None,
-                prompt="起草周报",
             ),
             history=history,
             phase="preparing",

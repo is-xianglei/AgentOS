@@ -859,8 +859,9 @@ async def test_member_spec_carries_agent_id(monkeypatch: pytest.MonkeyPatch) -> 
     ]
 
 
-async def test_progress_events_serialize_with_orchestrator_compact_actor() -> None:
-    """进度事件序列化:actor 恒为编排者精简形态,progress 只输出非 None 字段。"""
+async def test_progress_events_serialize_as_main_frames_with_member_id() -> None:
+    """进度事件序列化:编排者在主线上、不带归属,progress 只输出非 None 字段;成员节点带 member_id
+    (成员子运行的父键),merging 不带。"""
     bus = _RecordingBus()
     orchestrator = SequentialOrchestrator(**_deps(_members(1), bus))
 
@@ -871,7 +872,6 @@ async def test_progress_events_serialize_with_orchestrator_compact_actor() -> No
     assert member_event == {
         "type": "workflow_progress",
         "session_id": _SESSION_ID,
-        "actor": {"role": "orchestrator", "name": "orchestrator"},
         "progress": {
             "phase": "member",
             "status": "running",
@@ -879,9 +879,14 @@ async def test_progress_events_serialize_with_orchestrator_compact_actor() -> No
             "member_name": "审稿人",
             "ordinal": 2,
             "total": 3,
+            "member_id": "member:2",
         },
     }
-    assert merging_event["progress"] == {"phase": "merging", "status": "running"}
+    assert merging_event == {
+        "type": "workflow_progress",
+        "session_id": _SESSION_ID,
+        "progress": {"phase": "merging", "status": "running"},
+    }
 
 
 # ---------- 取消路径:CancelledError 一律不发 failed(09-04 R3) ----------

@@ -20,7 +20,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR, BusEvent, RuntimeEvent, StreamEvent
+from core.events import MAIN, BusEvent, RuntimeEvent, StreamEvent
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult
@@ -530,7 +530,7 @@ def _closing_events(session: SessionRecord, status: str) -> tuple[BusEvent, ...]
     提问被取消原本就有（P3 事件契约只增不改）；暂停点取消与停止按钮走同一条收尾，一并补发。"""
     return (
         RuntimeEvent.session_ready(session.id, session.title, status),
-        StreamEvent.turn_end(ORCHESTRATOR_ACTOR, session.id, "user_cancelled", None),
+        StreamEvent.turn_end(MAIN, session.id, "user_cancelled", None),
     )
 
 

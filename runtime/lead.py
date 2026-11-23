@@ -24,6 +24,7 @@ from uuid import UUID
 from core.errors import AgentException, DatabaseTimeoutError, LeaseLostError
 from core.event_bus import RunBus
 from core.events import (
+    MAIN,
     ORCHESTRATOR_ACTOR,
     Actor,
     ErrorInfo,
@@ -623,7 +624,7 @@ class LeadExecution:
             if await self.fail():
                 # 先写终态再 emit:run_end 到收尾时才分配 offset,必然排在其后。emit 内部已吞掉写入失败。
                 await self.bus.emit(
-                    StreamEvent.error_event(ORCHESTRATOR_ACTOR, session_id, turn_failure_info(exc))
+                    StreamEvent.error_event(MAIN, session_id, turn_failure_info(exc))
                 )
 
     async def fail(self) -> bool:
@@ -655,7 +656,7 @@ class LeadExecution:
         )
         await self.bus.emit(
             StreamEvent.error_event(
-                ORCHESTRATOR_ACTOR,
+                MAIN,
                 self.run.session_id,
                 ErrorInfo(
                     code="TURN_NEEDS_ATTENTION",
@@ -740,6 +741,4 @@ async def fail_unprepared(uow: UnitOfWork, bus: RunBus, run: LeadRun, exc: Excep
             "持久化交互轮次异常终态失败",
             extra={"session_id": run.session_id, "turn_id": str(run.turn_id)},
         )
-    await bus.emit(
-        StreamEvent.error_event(ORCHESTRATOR_ACTOR, run.session_id, turn_failure_info(exc))
-    )
+    await bus.emit(StreamEvent.error_event(MAIN, run.session_id, turn_failure_info(exc)))

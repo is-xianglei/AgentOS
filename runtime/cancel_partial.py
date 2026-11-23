@@ -1,9 +1,10 @@
-"""取消收尾:从 turn 渲染状态还原主代理尚未落库的消息,供取消方与执行方在终态事务里补写。
+"""取消收尾:从 turn 渲染状态还原主线尚未落库的消息,供取消方与执行方在终态事务里补写。
 
 执行体按步落库(assistant 消息、工具结果各在自己的工作单元里提交),每条消息记下写入时事件流已折叠到的
 offset(落库水位,session_messages.stream_offset)。取消时在途的内容已 emit 到事件流、折叠进 TurnState,
 本模块据此还原,终态脚本在锁内读水位、丢弃不大于水位的部分(已经落库),只补写在途的(§13.2)。规则:
-- 只取最近一次 run_started 之后建块的主代理块,更早的块属于之前的执行;
+- 只取主线(lead 回合里即主 Agent)在最近一次 run_started 之后建的块,更早的块属于之前的执行;
+  子运行的内容不进消息历史(只落报告),不在其中;
 - 某个 tool_result 的 sequence 早于后一个块的建块 sequence 时,后一个块属于下一次 LLM 调用,
   据此切分成多条 assistant 消息;每条消息带上它那次调用最早的建块 offset,与水位比较;
 - tool_use 只保留已收到完整入参的块(半截流式的 tool_use 丢弃);没有结果的 tool_use
@@ -18,24 +19,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.events import ActorRole
-from core.run_state import ActorState, Block, TurnState
-from session.service import MessageDraft
+from core.run_state import MainBlock, TurnState
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
 from harness.domain.prompts.runs import CANCELLED_TOOL_OUTPUT
-
+from session.service import MessageDraft
 
 
 def extract_unsaved_messages(state: TurnState) -> list[MessageDraft]:
-    """返回主代理在最近一次执行中产出、但因取消回滚而未落库的消息,按原顺序排列。"""
-    actor = _orchestrator(state)
-    if actor is None:
-        return []
+    """返回主线在最近一次执行中产出、但因取消回滚而未落库的消息,按原顺序排列。"""
     start = state.execution_start_offset
     # index 为 -1 的是找不到对应 tool_use 的孤立 tool_result 块，不属于本次 LLM 输出。
     blocks = [
         block
-        for block in actor.blocks
+        for block in state.main.blocks
         if block.sequence is not None and block.sequence > start and block.index >= 0
     ]
     drafts: list[MessageDraft] = []
@@ -44,17 +40,10 @@ def extract_unsaved_messages(state: TurnState) -> list[MessageDraft]:
     return drafts
 
 
-def _orchestrator(state: TurnState) -> ActorState | None:
-    for actor in state.actors:
-        if actor.actor.get("role") == ActorRole.ORCHESTRATOR.value:
-            return actor
-    return None
-
-
-def _split_rounds(blocks: list[Block]) -> list[list[Block]]:
+def _split_rounds(blocks: list[MainBlock]) -> list[list[MainBlock]]:
     """工具结果在整次 LLM 调用结束后才产出,故结果早于某块建块即说明该块属于下一次调用。"""
-    rounds: list[list[Block]] = []
-    current: list[Block] = []
+    rounds: list[list[MainBlock]] = []
+    current: list[MainBlock] = []
     for block in blocks:
         if current and _has_result_before(current, block.sequence):
             rounds.append(current)
@@ -65,7 +54,7 @@ def _split_rounds(blocks: list[Block]) -> list[list[Block]]:
     return rounds
 
 
-def _has_result_before(blocks: list[Block], sequence: int | None) -> bool:
+def _has_result_before(blocks: list[MainBlock], sequence: int | None) -> bool:
     if sequence is None:
         return False
     return any(
@@ -74,14 +63,14 @@ def _has_result_before(blocks: list[Block], sequence: int | None) -> bool:
     )
 
 
-def _round_messages(blocks: list[Block]) -> list[MessageDraft]:
+def _round_messages(blocks: list[MainBlock]) -> list[MessageDraft]:
     """把一次 LLM 调用的块还原成一条 assistant 消息，后跟各工具调用的 tool 消息。"""
     text = "".join(block.text for block in blocks if block.kind == "text")
     # 只含空白的文本视同没有文本。
     if not text.strip():
         text = ""
 
-    tool_blocks: list[tuple[Block, ToolCall]] = []
+    tool_blocks: list[tuple[MainBlock, ToolCall]] = []
     for block in blocks:
         if block.kind != "tool_use":
             continue
@@ -103,7 +92,7 @@ def _round_messages(blocks: list[Block]) -> list[MessageDraft]:
     return drafts
 
 
-def _complete_tool_use(block: Block) -> ToolCall | None:
+def _complete_tool_use(block: MainBlock) -> ToolCall | None:
     """tool_use 事件在入参完整后才发出;只见 block_start 的块没有可回放的调用。"""
     tool = block.tool or {}
     tool_id = tool.get("id")

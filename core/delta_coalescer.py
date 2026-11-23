@@ -4,7 +4,7 @@
   否则留在缓冲里,直到间隔已到或攒满 DELTA_FLUSH_CHARS 个字符;
 - 同一时间只缓冲一路增量:不同路的增量或任何其他事件会先把缓冲刷出,
   合并后的序列与原序列同序,只是相邻同路增量被拼接;
-- 「同路」指同一 actor(role/name/run_id/agent_id)同一 block 的 text_delta 或 thinking_delta;
+- 「同路」指同一归属(主线,或按 sub_run_id 区分的子运行)同一 block 的同一种增量(text_delta / thinking_delta);
 - deadline() 告诉调用方缓冲尾巴何时到期,避免模型沉默时文本滞留在缓冲里。
 """
 
@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
-from core.events import BusEvent, EventType, StreamEvent
+from core.events import BusEvent, EventType, StreamEvent, SubRun
 
 DELTA_FLUSH_INTERVAL_SECONDS = 0.05
 DELTA_FLUSH_CHARS = 256
@@ -24,12 +24,14 @@ _DELTA_TYPES = frozenset({EventType.TEXT_DELTA, EventType.THINKING_DELTA})
 
 
 def _delta_key(event: BusEvent) -> tuple[Any, ...] | None:
-    """增量所属的路;非增量事件返回 None。"""
+    """增量所属的路 (type, sub_run_id 或 MAIN, index);非增量事件返回 None。"""
     if not isinstance(event, StreamEvent) or event.type not in _DELTA_TYPES:
         return None
-    actor = event.actor
+    origin = event.origin
+    # 块只在主线的一段或一个子运行内唯一:子运行按 sub_run_id 区分,主线取 MAIN 本身(不会等于任何字符串)。
+    lane = origin.sub_run_id if isinstance(origin, SubRun) else origin
     index = event.block.index if event.block is not None else None
-    return (event.type, actor.role, actor.name, actor.run_id, actor.agent_id, index)
+    return (event.type, lane, index)
 
 
 class DeltaCoalescer:

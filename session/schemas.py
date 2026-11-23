@@ -192,9 +192,9 @@ class UnknownToolCallResponse(BaseModel):
         description="参数摘要：入参的紧凑JSON（不转义中文、保持键序），超过200个字符截断并以「…」结尾"
     )
     started_at: datetime = Field(description="结果未知的那次执行开始的时间")
-    actor_run_id: str | None = Field(
+    sub_run_id: str | None = Field(
         default=None,
-        description="子代理或Workflow成员发起的调用为它在事件里的 actor.run_id（run-{子运行ID}），lead 自己的调用为空",
+        description="子代理或Workflow成员发起的调用为它在事件里的 sub_run_id（run-{子运行ID}），lead 自己的调用为空",
     )
 
 

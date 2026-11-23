@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR, Usage
+from core.events import MAIN, Usage
 from harness.adapters.models.anthropic_client import _AnthropicChunkAdapter
 from harness.app.ports import ModelStreamEvent
 from runtime.stream_assembler import TurnEventAssembler
@@ -27,13 +27,12 @@ from tests.fixtures.anthropic_chunks import (
 pytestmark = pytest.mark.anyio
 
 _SID = 42
-# 基线序列不含 turn_start 事件,actor 一律按精简形态序列化。
-_ACTOR = {"role": "orchestrator", "name": "orchestrator"}
+# 基线序列不含 turn_start 事件,主线帧不带归属。
 
 
 def _ev(event_type: str, **payload: Any) -> dict[str, Any]:
-    """构造期望事件 dict:公共三字段(type/session_id/actor)+ 各事件专有载荷。"""
-    return {"type": event_type, "session_id": _SID, "actor": _ACTOR, **payload}
+    """构造期望事件 dict:公共两字段(type/session_id)+ 各事件专有载荷。"""
+    return {"type": event_type, "session_id": _SID, **payload}
 
 
 async def _run_call(
@@ -55,7 +54,7 @@ async def _run_call(
 
 
 def _new_assembler() -> TurnEventAssembler:
-    return TurnEventAssembler(ORCHESTRATOR_ACTOR, _SID, turn_id=None)
+    return TurnEventAssembler(MAIN, _SID, turn_id=None)
 
 
 # 序列 a 期望:噪声(message_start / message_delta)与 TURN_RESULT 均不产出协议事件。
@@ -186,12 +185,12 @@ async def test_turn_result_carries_tool_uses() -> None:
 
 
 def test_adapter_emits_neutral_events_without_runtime_concepts() -> None:
-    """适配器产出的中立事件不含 actor / session_id / 全局 index(分层收口)。"""
+    """适配器产出的中立事件不含归属 / session_id / 全局 index(分层收口)。"""
     adapter = _AnthropicChunkAdapter()
     events: list[ModelStreamEvent] = []
     for chunk in CHUNKS_TEXT_AND_TOOL_USE:
         events.extend(adapter.adapt(chunk))
     assert events, "适配器应产出中立事件"
     for event in events:
-        assert not hasattr(event, "actor")
+        assert not hasattr(event, "origin")
         assert not hasattr(event, "session_id")

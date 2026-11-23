@@ -207,8 +207,6 @@ class MemberView:
     session_id: int
     name: str
     role: str
-    team_id: int | None
-    prompt: str | None
 
 
 @dataclass(frozen=True)
@@ -245,8 +243,6 @@ def _member_view(member: TeamMemberRecord) -> MemberView:
         session_id=member.session_id,
         name=member.name,
         role=member.role,
-        team_id=member.team_id,
-        prompt=member.prompt,
     )
 
 
@@ -1226,7 +1222,7 @@ class TeamService:
         return states
 
     def lane_watermarks(self, run_id: UUID, caller_key: str) -> dict[int, int]:
-        """发起方名下历次子运行各自的落库水位（续跑时 run_resumed 按子运行的 actor 丢弃未落库的流式内容）。
+        """发起方名下历次子运行各自的落库水位（续跑时 run_resumed 的 sub_run_watermarks 按子运行丢弃未落库的流式内容）。
 
         已结束（succeeded / failed）的取结束时的水位：结果已落库、续跑不重跑，它流出的内容保留；还在 running 或已打断的
         什么都没落库，水位 0：续跑重新执行或放弃，它流出的内容整段丢弃。已结束却没记水位的不给，按回合的水位处理。

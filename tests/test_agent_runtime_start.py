@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from core.events import ORCHESTRATOR_ACTOR, RuntimeEvent, StreamEvent
+from core.events import MAIN, RuntimeEvent, StreamEvent
 from core.wake import WakeHint
 from runtime import agent as agent_module
 from runtime.agent import AgentRuntime
@@ -266,7 +266,7 @@ async def test_cancelled_question_writes_closing_events_then_run_end(
     turn_id = uuid4()
     closing = (
         RuntimeEvent.session_ready(42, "天气", "idle"),
-        StreamEvent.turn_end(ORCHESTRATOR_ACTOR, 42, "user_cancelled", None),
+        StreamEvent.turn_end(MAIN, 42, "user_cancelled", None),
     )
     termination = TurnTermination(turn_id, 42, "interrupted", "idle", 18, closing=closing)
     decided = Decided(turn_id, 42, 17, termination=termination)

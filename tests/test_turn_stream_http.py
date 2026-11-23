@@ -15,7 +15,7 @@ import pytest
 
 from api import deps as api_deps
 from core.errors import AgentException, LeaseLostError
-from core.events import ORCHESTRATOR_ACTOR, BlockType, RuntimeEvent, StreamEvent, Usage
+from core.events import MAIN, BlockType, RuntimeEvent, StreamEvent, Usage
 from core.run_events import LocalRunEventStore
 from core.run_state import TurnState, fold_all
 from core.sse import HEARTBEAT_FRAME, with_heartbeat
@@ -35,7 +35,7 @@ pytestmark = pytest.mark.anyio
 
 _USER = SimpleNamespace(id=1)
 _WS = 1
-_LEAD = ORCHESTRATOR_ACTOR
+_LEAD = MAIN
 
 
 @dataclass
@@ -374,14 +374,14 @@ async def test_subscribe_mid_run_gets_snapshot_then_follows(env: _Env) -> None:
     sub = subscription.body_iterator
     snapshot = _parse(await anext(sub))
     assert snapshot["type"] == "run_snapshot" and snapshot["state"]["status"] == "running"
-    assert snapshot["state"]["actors"][0]["blocks"][0]["text"] == "第一段"
+    assert snapshot["state"]["main"]["blocks"][0]["text"] == "第一段"
 
     env.gate.set()
     rest = await _frames(sub)
     final = fold_all(TurnState.from_dict(snapshot["state"]), rest)
     assert rest[-1]["type"] == "run_end"
     assert final.status == "completed"
-    assert final.actors[0].blocks[0].text == "第一段第二段"
+    assert final.main.blocks[0].text == "第一段第二段"
     await _frames(response.body_iterator)
 
 
@@ -410,7 +410,7 @@ async def test_injected_message_follows_active_turn_after_input_queued(env: _Env
         "client_input_id": "msg-5",
     }
     assert snapshot["type"] == "run_snapshot"
-    assert snapshot["state"]["actors"][0]["blocks"][0]["text"] == "第一段"
+    assert snapshot["state"]["main"]["blocks"][0]["text"] == "第一段"
     assert rest[-1]["type"] == "run_end" and rest[-1]["status"] == "completed"
     await _frames(response.body_iterator)
 
@@ -439,7 +439,7 @@ async def test_subscribe_after_completion_returns_snapshot_and_run_end(env: _Env
 
     assert [frame["type"] for frame in replay] == ["run_snapshot", "run_end"]
     assert replay[0]["state"]["status"] == "completed"
-    assert replay[0]["state"]["actors"][0]["blocks"][0]["text"] == "第一段第二段"
+    assert replay[0]["state"]["main"]["blocks"][0]["text"] == "第一段第二段"
     assert replay[1] == frames[-1]
 
 

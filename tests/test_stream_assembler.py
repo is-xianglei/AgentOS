@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from core.errors import AgentException
-from core.events import ORCHESTRATOR_ACTOR, BlockType, ToolInfo, Usage, subagent_actor
+from core.events import MAIN, BlockType, SubRun, ToolInfo, Usage
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.domain.messages import ToolCall
 from runtime.stream_assembler import TurnEventAssembler
@@ -20,7 +20,6 @@ from runtime.stream_assembler import TurnEventAssembler
 pytestmark = pytest.mark.anyio
 
 _SID = 42
-_ACTOR = {"role": "orchestrator", "name": "orchestrator"}
 
 
 def _block_start(ref: int, block_type: BlockType = BlockType.TEXT) -> ModelStreamEvent:
@@ -64,12 +63,12 @@ async def _collect(
 
 
 def _ev(event_type: str, **payload: Any) -> dict[str, Any]:
-    """构造期望协议事件 dict(actor 一律精简形态,序列不含 turn_start)。"""
-    return {"type": event_type, "session_id": _SID, "actor": _ACTOR, **payload}
+    """构造期望协议事件 dict(主线帧不带归属,序列不含 turn_start)。"""
+    return {"type": event_type, "session_id": _SID, **payload}
 
 
 def _new_assembler() -> TurnEventAssembler:
-    return TurnEventAssembler(ORCHESTRATOR_ACTOR, _SID, turn_id=None)
+    return TurnEventAssembler(MAIN, _SID, turn_id=None)
 
 
 async def test_text_block_roundtrip() -> None:
@@ -258,10 +257,11 @@ async def test_turn_result_without_payload_raises() -> None:
         await _collect(assembler, [bad])
 
 
-async def test_concurrent_actors_have_independent_indexes() -> None:
-    """多产出者并发:各持独立装配器,index 唯一性域是 (actor, turn),各自从 0 起。"""
-    main = TurnEventAssembler(ORCHESTRATOR_ACTOR, _SID, turn_id=None)
-    sub = TurnEventAssembler(subagent_actor("explore", run_id="run-1"), _SID, turn_id=None)
+async def test_concurrent_producers_have_independent_indexes() -> None:
+    """多产出者并发:各持独立装配器,index 在各自装配器内唯一,各自从 0 起;子运行帧带外层字段。"""
+    main = TurnEventAssembler(MAIN, _SID, turn_id=None)
+    origin = SubRun("toolu_parent", "run-1", None, "Explore")
+    sub = TurnEventAssembler(origin, _SID, turn_id=None)
     seq = [
         _block_start(0),
         _text(0, "各自独立"),
@@ -272,7 +272,26 @@ async def test_concurrent_actors_have_independent_indexes() -> None:
     sub_events = await _collect(sub, seq)
     assert main_events[0]["block"]["index"] == 0
     assert sub_events[0]["block"]["index"] == 0
-    assert sub_events[0]["actor"] == {"role": "subagent", "name": "explore", "run_id": "run-1"}
+    assert main_events[0] == {
+        "type": "block_start",
+        "session_id": _SID,
+        "block": {"index": 0, "block_type": "text"},
+    }
+    assert sub_events[0] == {
+        "type": "subagent_event",
+        "sub_type": "block_start",
+        "session_id": _SID,
+        "parent_id": "toolu_parent",
+        "sub_run_id": "run-1",
+        "agent_id": None,
+        "agent_name": "Explore",
+        "block": {"index": 0, "block_type": "text"},
+    }
+    assert [list(event) for event in sub_events] == [
+        ["type", "sub_type", "session_id", "parent_id", "sub_run_id", "agent_id", "agent_name"]
+        + [key for key in main_event if key not in ("type", "session_id")]
+        for main_event in main_events
+    ]
 
 
 async def test_usage_carried_in_turn_result() -> None:

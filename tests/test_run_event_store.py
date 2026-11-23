@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+from typing import Any, cast
 
 import pytest
 
-from core.run_events import START_CURSOR, cursor_key
+from core.run_events import START_CURSOR, STREAM_FORMAT, RedisRunEventStore, cursor_key
 
 pytestmark = pytest.mark.anyio
 
@@ -98,3 +99,24 @@ async def test_maxlen_trims_stream_head(run_store_factory) -> None:
     assert len(sequences) >= 10
     assert len(sequences) < total
     assert sequences == list(range(sequences[0], total + 1))
+
+
+async def test_run_event_keys_carry_stream_format() -> None:
+    """事件与投影的 key 都带线路格式版本:换格式即换一组 key,新代码读不到旧格式的事件与投影。"""
+    store = RedisRunEventStore(cast(Any, None), maxlen=10, key_prefix="agentos")
+
+    assert STREAM_FORMAT == "v2"
+    assert store.events_key("turn-1") == "agentos:run:v2:turn-1:events"
+    assert store.projection_key("turn-1") == "agentos:run:v2:turn-1:projection"
+
+
+async def test_redis_writes_under_stream_format_keys(redis_test_clients) -> None:
+    """真实 Redis:写入落在带 v2 的 key 下,不带版本的旧 key 不存在。"""
+    clients, prefix = redis_test_clients
+    store = RedisRunEventStore(clients, maxlen=10, key_prefix=prefix)
+    await store.append(_TURN, _data(1), json.dumps({"last_offset": 1}))
+
+    assert await clients.command.exists(f"{prefix}:run:v2:{_TURN}:events") == 1
+    assert await clients.command.exists(f"{prefix}:run:v2:{_TURN}:projection") == 1
+    assert await clients.command.exists(f"{prefix}:run:{_TURN}:events") == 0
+    assert await clients.command.exists(f"{prefix}:run:{_TURN}:projection") == 0

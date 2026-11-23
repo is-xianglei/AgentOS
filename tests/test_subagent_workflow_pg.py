@@ -741,12 +741,8 @@ async def test_workflow_killed_during_member_reruns_only_that_member(
 
 
 def _blocks_by_run(state: Any) -> dict[str, str]:
-    """折叠出的成员 actor（按 actor.run_id）→ 正文；没有内容块的 actor 记成空串。"""
-    return {
-        actor.actor["run_id"]: "".join(block.text for block in actor.blocks)
-        for actor in state.actors
-        if actor.actor.get("run_id")
-    }
+    """折叠出的成员子运行（按 sub_run_id）→ 正文；没有内容块的子运行记成空串。"""
+    return {run.sub_run_id: "".join(block.text for block in run.blocks) for run in state.sub_runs}
 
 
 async def test_parallel_member_killed_midway_folds_to_database_state(
@@ -754,8 +750,8 @@ async def test_parallel_member_killed_midway_folds_to_database_state(
 ) -> None:
     """P3：并行编排里乙先流出半截后停住，甲随后完成（结束水位在乙的半截之后），此时杀掉执行；接手者取回甲的报告、
     重跑乙、汇总。把事件流从头折叠（与前端收到 run_resumed 时的丢弃规则同一份 reducer）：乙第一次的半截被丢弃，
-    每个留下内容的成员 actor 恰好是一条 succeeded 子运行、正文即其报告，编排者的正文即落库的最终回复——与库里一致。
-    只按回合的水位丢弃时乙的半截会留下来（修正前的行为）。"""
+    每个留下内容的成员子运行恰好是一条 succeeded 子运行、正文即其报告，编排者（主线）的正文即落库的最终回复——与库里
+    一致。没有 sub_run_watermarks、只按回合的水位丢弃时乙的半截会留下来。"""
     hang = _Gate()
 
     async def before(name: str, call: int) -> None:
@@ -792,8 +788,11 @@ async def test_parallel_member_killed_midway_folds_to_database_state(
     half = next(
         event
         for event in events
-        if event["type"] == "text_delta" and event["actor"]["name"] == "wf-乙"
+        if event["type"] == "subagent_event"
+        and event["sub_type"] == "text_delta"
+        and event["agent_name"] == "乙"
     )
+    assert half["parent_id"] == f"member:{second}"
     # 乙的半截不晚于回合的水位：只按回合的水位丢不掉它。
     assert half["sequence"] <= resumed["watermark"]
 
@@ -801,14 +800,13 @@ async def test_parallel_member_killed_midway_folds_to_database_state(
     reports = {subagent_run_key(row.id): row.report for row in runs if row.status == "succeeded"}
     assert {run: text for run, text in folded.items() if text} == reports
     assert set(folded) == {subagent_run_key(row.id) for row in runs}
-    lead = next(
-        actor for actor in fold_all(TurnState(), events).actors if not actor.actor.get("run_id")
-    )
-    assert "".join(block.text for block in lead.blocks) == await _final_text(env, turn_id)
+    main = fold_all(TurnState(), events).main
+    assert "".join(block.text for block in main.blocks) == await _final_text(env, turn_id)
 
-    legacy = [{k: v for k, v in event.items() if k != "actor_watermarks"} for event in events]
+    # 没有 sub_run_watermarks 时子运行按回合的水位丢弃：乙第一次的半截不晚于它，留了下来。
+    by_turn = [{k: v for k, v in event.items() if k != "sub_run_watermarks"} for event in events]
     interrupted = next(subagent_run_key(row.id) for row in runs if row.status == "interrupted")
-    assert _blocks_by_run(fold_all(TurnState(), legacy))[interrupted] == "……"
+    assert _blocks_by_run(fold_all(TurnState(), by_turn))[interrupted] == "……"
 
 
 class _Router:

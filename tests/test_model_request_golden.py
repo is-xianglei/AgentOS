@@ -11,6 +11,7 @@ model_service/actions.py；记忆选择器、提取与 Dream 的模型调用挪�
 只读校验租约（仓储替身补 get_owned_lease）；字面量逐字不变。
 重构前就抛异常的组合，固化的是异常类型、文案与详情。
 落库水位修正：事件总线替身补上 RunBus 新增的 reserve / release（没有事件流，返回 None），EXPECTED 逐字不变。
+SSE 归属改造（docs/stream-attribution-design.md）：驱动里的装配器改收归属值 MAIN（原 ORCHESTRATOR_ACTOR），EXPECTED 逐字不变。
 """
 
 from collections.abc import Awaitable, Callable
@@ -32,7 +33,7 @@ from pydantic import BaseModel
 
 from agent.service import AgentRuntimeConfig
 from core.config import settings as app_settings
-from core.events import ORCHESTRATOR_ACTOR
+from core.events import MAIN
 from harness.adapters.models import anthropic_client as anthropic_module
 from harness.adapters.models import openai_client as openai_module
 from harness.adapters.models.resolver import DatabaseModelResolver
@@ -779,7 +780,7 @@ def _subagent_case(world: str, effort: str, agent_type: AgentType, spec_model: s
         install_unit_of_work(monkeypatch, lambda bus: ScriptUnitOfWork(RunSyncSession(), bus))
         runner = make_subagent_runner(harness=harness_for_tests(models=lambda read: _resolver()))
         settings = await runner._configure_model(1, spec, 2, 3)
-        assembler = TurnEventAssembler(ORCHESTRATOR_ACTOR, 1, turn_id=_TURN_ID)
+        assembler = TurnEventAssembler(MAIN, 1, turn_id=_TURN_ID)
         role = SubAgent(spec=replace(spec, system_prompt="子代理系统提示", critical_reminder=""))
         # 子代理循环每轮的模型调用：角色组装 Context，经 AgentStep 发起流式调用。
         context = role.context(messages_from_rows([_USER]), ToolSet([EchoTool()]).to_specs())

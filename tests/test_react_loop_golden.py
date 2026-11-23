@@ -53,6 +53,11 @@ tool_result 改由结果行的写随提交发出、结果行记下它的 offset�
 子运行显示名（docs/stream-attribution-design.md §8.3）按同一条重新生成子代理情况：运行记录多记显示名 agent_name，
 仓储的 create 多收这个参数，替身把它记进 run.create（内置子代理为 agent_type 值，委派为 Agent 名原文）。
 journal 里只有 run.create 多出 agent_name，其余观测逐字不变。
+SSE 归属改造（docs/stream-attribution-design.md 第 3 节、9.3）按同一条重新生成：事件不再带 actor。主线帧（主 Agent、
+队友激活流）删掉 actor 键，队友 turn_start 的 task、team 随之消失；子代理与委派的帧改成 subagent_event 外层（父键是驱动
+发起子运行的父调用 toolu_agent_1，sub_run_id 是运行记录 run-31，agent_name 为 general-purpose 与「天气」，turn_start
+带 task），journal 里与之对应的 bus.emit 的 type 随之变成 subagent_event。替身区的 MemberView 不再收 team_id、prompt
+（这两个字段只拼 TeamRef 与 Actor.task，随它们删除）。请求、工具记录、日志、返回值与 journal 的其余条目逐字不变。
 """
 
 import hashlib
@@ -1367,8 +1372,6 @@ class _Fakes:
                 session_id=_SESSION_ID,
                 name=self.member.name,
                 role=self.member.role,
-                team_id=self.member.team_id,
-                prompt=self.member.prompt,
             ),
             history=tuple(self.history_rows),
             phase="preparing",
