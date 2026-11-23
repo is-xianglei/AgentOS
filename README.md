@@ -103,21 +103,26 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 ### SSE 事件
 
 每帧是一行 `data: <JSON>`，事件类型放在 `type` 字段；长时间没有事件时会发 `: heartbeat` 注释行保活。
-事件定义在 `core/events.py`：
+事件定义在 `core/events.py`，产出者归属规则见 `docs/stream-attribution-design.md`：
 
 | 类别 | type | 说明 |
 |---|---|---|
-| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`，切到认领它的后继轮次时有 `run_switched`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`（丢弃水位之后、本次执行之前流出的内容），Workflow 回合另带 `actor_watermarks`（按 `actor.run_id` 给出各成员子运行自己的水位，覆盖这些 actor 的 `watermark`：已结束的成员保留到结束时，没结束的整段丢弃）；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束（发言注入的流按上文切到后继轮次的除外） |
+| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`，切到认领它的后继轮次时有 `run_switched`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`（丢弃水位之后、本次执行之前流出的内容），Workflow 回合另带 `sub_run_watermarks`（按 `sub_run_id` 给出各成员子运行自己的水位，覆盖这些子运行的 `watermark`：已结束的成员保留到结束时，没结束的整段丢弃）；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束（发言注入的流按上文切到后继轮次的除外） |
 | 会话级（RuntimeEvent） | `session_ready`、`task_snapshot` | 会话元信息；任务全量快照 |
-| 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress` | 带 `session_id`、`actor`、`sequence` |
+| 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress` | 带 `session_id`、`sequence`；主线帧（主 Agent、Workflow 编排者、队友激活流）不带归属，子运行帧（子代理、Workflow 成员）的 `type` 为 `subagent_event`，原事件名放在 `sub_type` |
 
 ```text
-data: {"type":"text_delta","session_id":1,"actor":{"role":"orchestrator","name":"orchestrator"},"sequence":5,"block":{"index":0},"text":"你好"}
+data: {"type":"text_delta","session_id":1,"sequence":5,"block":{"index":0},"text":"你好"}
+data: {"type":"subagent_event","sub_type":"text_delta","session_id":1,"sequence":9,"parent_id":"toolu_01A","sub_run_id":"run-31","agent_id":null,"agent_name":"Explore","block":{"index":0},"text":"共 12 处"}
 ```
 
-- `actor.role` 取 orchestrator（主循环）、subagent（Agent 工具派出的一次性子代理）、teammate（团队成员）。
+- 子运行帧在 `sequence` 之后带 `parent_id`（Agent 子代理为父调用 `tool_use` 的 `tool.id`，Workflow 成员为 `member:{agent_id}`）、
+  `sub_run_id`（`run-{子运行记录ID}`，与 `GET /api/teams/subagent-runs` 的 `sub_run_id` 同源）、`agent_id`（内置子代理为 null）与
+  `agent_name`（显示名），再平铺与主线同名事件相同的载荷；`sub_type` 为 turn_start 时另带 `task`（子运行收到的完整 prompt）。
+  子运行不产出 `interaction_request` 与 `workflow_progress`。
 - `workflow_progress` 只出现在 Workflow 会话里：`progress.phase` 取 member / routing / merging，
-  `progress.status` 取 running / done / failed；成员事件的 `actor.agent_id` 用来把事件归到工作流图的节点。
+  `progress.status` 取 running / done / failed；member 阶段带 `agent_id` 与 `member_id`（即该成员子运行帧的 `parent_id`），
+  用来把子运行挂到工作流图的成员节点。
 - `interaction_request` 表示本轮挂起、等待人工答复，此时 `run_end` 的 status 为 awaiting_interaction。
 
 相关接口：

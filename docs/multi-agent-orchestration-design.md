@@ -147,7 +147,7 @@ AgentOS 已有 6 张记忆表、按 Turn 冻结的 `MemoryRecallService.get_or_c
 `core/event_bus.py` 的 `StreamBus` 是会话级 `asyncio.Queue`,**主代理与所有并发子代理共享同一实例**,
 `emit` 注入单调 sequence。`core/events.py` 的 `ActorRole` 已内建 `orchestrator / subagent / teammate`
 三类角色,`Actor(role, name, run_id, task, team)` 区分并发来源。**多 agent 事件汇聚已经解决**,
-这是最关键的既有资产。
+这是最关键的既有资产。(线路上的产出者归属已由 docs/stream-attribution-design.md 的归属规则取代,`Actor` 只剩内部身份 role、name。)
 
 `tools/subagents/definition.py` 的 `SubAgentSpec`(frozen dataclass:`agent_type` / `system_prompt` /
 `allowed_tools` / `disallowed_tools` / `model` / `max_rounds` / `shell_access` / `omit_inherited_memory`)
@@ -343,7 +343,7 @@ async def run(self, ctx):
 ADK 的 branch 只隔离历史可见性而 state 仍全局共享,导致官方要靠"约定不同 output_key"防竞态——
 AgentOS 不抄这个缺陷:**分支状态写入先落各自的 scratch 区,合并时才进父状态**。
 
-**事件合并。** 各分支事件带 `Actor.branch` 标识,直接 emit 到共享 bus。这里不需要 ADK 那套
+**事件合并。** 各分支事件带 `Actor.branch` 标识,直接 emit 到共享 bus(已由 docs/stream-attribution-design.md 的归属规则取代:子运行帧包进 subagent_event,带 parent_id、sub_run_id)。这里不需要 ADK 那套
 `TaskGroup + Queue + resume_signal` 背压机制——`StreamBus` 已是 `maxsize=1000` 的队列,
 背压天然由 queue 提供。
 
@@ -466,7 +466,7 @@ ADK 靠 async generator 链式 `yield` 逐层上抛,Alibaba 靠 graph runtime �
 AgentOS 已有更简单的答案:**`StreamBus` 是会话级共享实例,任何深度的嵌套节点直接 `emit`,
 无需逐层冒泡。**
 
-需要扩展的只有事件协议:
+需要扩展的只有事件协议(下面关于 `Actor` / `ActorRole` 的两条已由 docs/stream-attribution-design.md 的归属规则取代):
 
 - `Actor` 增加 `branch: str | None`(并行分支标识)与 `node_path: str`(如
   `root/parallel-review/reviewer-a`),用于前端按节点分组渲染;

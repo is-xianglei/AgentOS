@@ -89,7 +89,7 @@ sequenceDiagram
     H-->>F: 200 text/event-stream
     E-->>F: session_ready / run_started
     R->>R: LLM → 工具 → 后续推理或节点执行
-    E-->>F: 文本 / 思考 / 工具 / Task / actor / Workflow 事件
+    E-->>F: 文本 / 思考 / 工具 / Task / subagent_event / Workflow 事件
     R->>E: 保存消息与终态
     E-->>F: run_end
     F-->>U: 展示最终结果
@@ -136,13 +136,15 @@ sequenceDiagram
 
 历史、pending、tasks 和 subagent-runs 采用 `Promise.allSettled`，单个辅助查询失败不会阻断其他结果。已删除任务被过滤。任务接口是 `/tasks?session_id=...`，不是 `/sessions/{id}/tasks`。
 
-子代理历史通过 `src/http/session-runtime.ts` 接入，`src/utils/session-runtime.ts` 按后端 run_id 映射为 `run-{id}`，区分同名多次运行，将成功/失败状态、报告摘要和错误信息补回侧栏。REST 只补当前尚缺的运行，不覆盖实时 SSE 中已收到的推理、工具和回答；它恢复的是运行记录与报告摘要，不是完整的逐事件历史。
+子代理历史通过 `src/http/session-runtime.ts` 接入，`src/utils/session-runtime.ts` 区分同名多次运行，将成功/失败状态、报告摘要和错误信息补回侧栏。后端自 5a6350b 起每项带 `sub_run_id`（与流里的 sub_run_id 同源，不必再自拼 `run-{id}`）、`agent_name`（显示名）、`parent_id`、`turn_id`，按 `(turn_id, parent_id)` 挂回父卡，parent_id 为空的历史记录只按会话列出。REST 只补当前尚缺的运行，不覆盖实时 SSE 中已收到的推理、工具和回答；它恢复的是运行记录与报告摘要，不是完整的逐事件历史。
 
-`hydrateRunSnapshot` 用快照恢复正文、思考、工具、任务、actors 和 Workflow 进度：完整快照替换同轮助手内容，截断快照保留数据库历史。恢复助手消息通过 Vue reactive 代理接收增量，避免状态已变但界面不更新。
+`hydrateRunSnapshot` 用快照恢复正文、思考、工具、任务、子运行和 Workflow 进度：完整快照替换同轮助手内容，截断快照保留数据库历史。恢复助手消息通过 Vue reactive 代理接收增量，避免状态已变但界面不更新。
+
+后端自 331898e 起 SSE 线路不再带 actor：主线帧不带归属，子运行帧包进 `subagent_event`（parent_id、sub_run_id、agent_id、agent_name）；快照的 `state.actors` 换成 `state.main` 与 `state.sub_runs`，`state.errors` 只放主线错误；`run_resumed` 的水位字段为 `sub_run_watermarks`。契约见 docs/stream-attribution-design.md 第 3、5、7 节，console 按其第 11 节对齐。
 
 切页/切工作区只关闭本页订阅。数据代次、流代次、session_id 和 turn_id 一起约束回调，避免旧流污染新页面。意外断流最多恢复三次并递增延时；4xx 建流错误直接展示，不无限续订阅。
 
-**已结束轮次也恢复一次快照**：active-turn 只要返回 turn_id，即使 executing=false，前端也会订阅一次，以补回快照中的 errors、Workflow 执行图和 actors。此时 busy=false，不阻止发送新消息；新轮次的代际守卫会拦截迟到的旧回调。
+**已结束轮次也恢复一次快照**：active-turn 只要返回 turn_id，即使 executing=false，前端也会订阅一次，以补回快照中的 errors、Workflow 执行图和 sub_runs。此时 busy=false，不阻止发送新消息；新轮次的代际守卫会拦截迟到的旧回调。
 
 终态恢复沿用既有后端契约：状态仍存在时发 run_snapshot + run_end；状态已过期时只发带 expired=true 的 run_end。没有新增 SSE 事件，也没有改动后端终态协议。普通实时流收到 run_end 后先对齐 REST 历史，再恢复一次终态快照；该次终态订阅收尾不再发起 REST 刷新，避免“刷新 → 订阅 → run_end → 再刷新”的递归。相关实现为 console/src/stores/console.ts 的 recoverActiveTurn、hydrateRunSnapshot、finalizeStream，以及 AgentOS/runtime/turn_follow.py 的 subscribe_turn。
 
@@ -206,7 +208,7 @@ sequenceDiagram
 | 用户资料 | `/users/me` | `src/http/settings/profile.ts` | 已接，真实持久化 |
 | Team 成员 | `GET /teams/members?session_id=...` | 没有专用 REST 接入 | 未接；实时 SSE 展示不等于历史查询已接 |
 | Team 消息 | `GET /teams/messages?session_id=...` | 没有专用 REST 接入 | 未接 |
-| 子代理运行与报告历史 | `GET /teams/subagent-runs?session_id=...` | `src/http/session-runtime.ts`、`src/utils/session-runtime.ts`，由 console store 加载 | 已接；补回运行状态、报告摘要和错误，保留已有实时详情 |
+| 子代理运行与报告历史 | `GET /teams/subagent-runs?session_id=...` | `src/http/session-runtime.ts`、`src/utils/session-runtime.ts`，由 console store 加载 | 已接；补回运行状态、报告摘要和错误，保留已有实时详情；后端每项带 sub_run_id、parent_id、turn_id、agent_name，供按 (turn_id, parent_id) 挂回父卡 |
 | 会话计划 | `GET /plans/{session_id}` | 仅交互卡展示待审批计划 | 独立查询未接；不是旧 orchestration-plan CRUD |
 | Team 配置管理 | 后端没有对应 CRUD | `src/stores/teams.ts` | mock：RESOURCE_PAGES 种子与内存 CRUD，TEAM-xxxx ID |
 | 模型设置 | 后端没有对应管理 API | `src/http/settings/models.ts` | mock：种子、内存、模拟连通性；默认模型偏好未落库 |
@@ -232,7 +234,7 @@ sequenceDiagram
 - `console/src/interfaces/tool/model.ts` 和 `src/utils/agent-tools.ts` 消费策略元数据：缺元数据默认不能新增；受限/停用的遗留已绑定项仍显示并可取消，不静默删除。
 - Agent 表单标记“不可新增绑定”；`src/stores/agents.ts` 按 tool_ids/skill_ids 集合比较差异，未变不 PUT；部分失败提示已保存范围并回读详情。
 - `src/routes/settings/sections.ts` 的工具权限页限定 owner/admin；现有路由守卫也校验直接 URL 访问。
-- `src/stores/console.ts` 与 `src/http/console.ts` 修复 SSE 建流拒绝、run_snapshot、意外断流、响应式增量、旧回调隔离、显式取消和终态收尾。executing=false 仍补一次终态快照，恢复 errors/Workflow/actors 且不阻塞新轮；终态订阅不递归触发历史刷新。
+- `src/stores/console.ts` 与 `src/http/console.ts` 修复 SSE 建流拒绝、run_snapshot、意外断流、响应式增量、旧回调隔离、显式取消和终态收尾。executing=false 仍补一次终态快照，恢复 errors/Workflow/sub_runs 且不阻塞新轮；终态订阅不递归触发历史刷新。
 - `src/http/session-runtime.ts` 与 `src/utils/session-runtime.ts` 接入子代理运行报告历史，独立映射/合并运行记录，刷新后可补回摘要。
 - AppShell 路由过渡补稳定根元素和布局，消除 Transition 非元素根警告；修复后未再出现来自本项目的新增浏览器警告；浏览器扩展自身的错误另行区分。
 - AppShell 的 RUNNING 与侧栏 ACTIVE 统一统计 think/run，排除已完成、失败和排队记录；主时间线和子代理工具卡透传真实 is_error，失败优先显示红色“✕ 失败”，兼容缺省旧事件。
