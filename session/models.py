@@ -85,7 +85,6 @@ class SessionRecord(Base):
         nullable=True,
         comment="本会话指定的模型供应商ID",
     )
-    mode_slug: Mapped[str] = mapped_column(String(20), default="standard", comment="对话模式")
     thinking_effort: Mapped[str] = mapped_column(String(20), default="fast", comment="思考强度")
     system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="系统提示词")
     extra: Mapped[dict[str, Any]] = mapped_column(

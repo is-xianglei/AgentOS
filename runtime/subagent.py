@@ -551,8 +551,6 @@ class SubAgentRunner:
             session = await self.uow.read(read_session_options, session_id)
             if session.workspace_id != workspace_id or session.user_id != user_id:
                 raise AgentException.message("子智能体会话归属无效")
-            if session.mode_slug == "turbo":
-                raise AgentException.message("极速模式不能启动子智能体")
             if session.extra.get("model_provider_override"):
                 provider_id = session.model_provider_id
             effort = Effort.parse(session.thinking_effort)

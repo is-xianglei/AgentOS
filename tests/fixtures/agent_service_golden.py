@@ -428,8 +428,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                             {'op': 'AgentRuntime.start',
                                              'args': [None, '你好'],
                                              'kwargs': {'agent_id': None,
-                                                        'model_options': {'mode_slug': 'turbo',
-                                                                          'thinking_effort': 'high'}}},
+                                                        'model_options': {'thinking_effort': 'high'}}},
                                             {'op': 'follow_execution',
                                              'turn_id': '00000000-0000-4000-8000-00000000b001',
                                              'session_id': 77,
@@ -470,8 +469,7 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                                       {'op': 'AgentRuntime.start',
                                                        'args': [None, '你好'],
                                                        'kwargs': {'agent_id': None,
-                                                                  'model_options': {'model_provider_id': None,
-                                                                                    'mode_slug': 'standard'}}},
+                                                                  'model_options': {'model_provider_id': None}}},
                                                       {'op': 'follow_execution',
                                                        'turn_id': '00000000-0000-4000-8000-00000000b001',
                                                        'session_id': 77,
@@ -520,7 +518,6 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                                              'args': [10, '继续'],
                                                              'kwargs': {'agent_id': None,
                                                                         'model_options': {'model_provider_id': 'provider-a',
-                                                                                          'mode_slug': 'standard',
                                                                                           'thinking_effort': 'max'}}},
                                                             {'op': 'follow_execution',
                                                              'turn_id': '00000000-0000-4000-8000-00000000b001',
@@ -1718,4 +1715,4 @@ EXPECTED: dict[str, dict[str, Any]] = {'send/new_session_default_agent': {'statu
                                                           'path': '/api/interactions/sessions/10/suspensions/00000000-0000-4000-8000-00000000b003/cancel',
                                                           'duration_ms': '<ms>'}}]}}
 
-EXPECTED_SHA256 = "58ff08e3de1b0363e785b8dfaa26cf5c12ca60c69c06650a585dc549ef62ed96"
+EXPECTED_SHA256 = "a7d080574c398c78f98bd6d5c632d011d6f1293556cf726edb7e61515c7a1481"

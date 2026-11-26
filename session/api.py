@@ -84,7 +84,7 @@ async def send_message(
 
     # 只透传客户端显式提交的模型选项，未提交的项由 Service 沿用会话已保存的值；
     # 一个都没提交时不传 model_options。
-    model_option_fields = {"model_provider_id", "mode_slug", "thinking_effort"}
+    model_option_fields = {"model_provider_id", "thinking_effort"}
     submitted_option_fields = payload.model_fields_set & model_option_fields
     model_options: dict[str, Any] | None = None
     if submitted_option_fields:

@@ -15,7 +15,6 @@ from pydantic import (
 ProviderType = Literal["chat", "embedding", "reranker", "audio"]
 ReasoningKey = Literal["low", "medium", "high", "xhigh", "max"]
 ThinkingEffort = Literal["fast", "low", "medium", "high", "xhigh", "max"]
-ModeSlug = Literal["standard", "turbo"]
 
 
 class ModelProviderInput(BaseModel):

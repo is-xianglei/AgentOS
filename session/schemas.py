@@ -40,7 +40,6 @@ class SessionSendMessageRequest(_StrictRequest):
         default=None,
         description="指定模型供应商；新会话可显式传 null 使用默认",
     )
-    mode_slug: Literal["standard", "turbo"] = "standard"
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] = "fast"
 
     @model_validator(mode="before")
@@ -57,7 +56,6 @@ class SessionSendMessageRequest(_StrictRequest):
 class SessionRenameRequest(_StrictRequest):
     title: str | None = Field(default=None, min_length=1, max_length=200, description="会话新标题")
     model_provider_id: str | None = None
-    mode_slug: Literal["standard", "turbo"] | None = None
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] | None = None
 
     @model_validator(mode="after")
@@ -65,7 +63,7 @@ class SessionRenameRequest(_StrictRequest):
         """PATCH 至少要改一项；model_provider_id 显式传 null 表示恢复默认，其余字段不接受 null。"""
         if not self.model_fields_set:
             raise ValueError("请提供有效的会话标题或模型选项")
-        for name in ("title", "mode_slug", "thinking_effort"):
+        for name in ("title", "thinking_effort"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError("请提供有效的会话标题或模型选项")
         return self
@@ -85,7 +83,6 @@ class SessionResponse(BaseModel):
     status: str = Field(description="会话状态")
     model_name: str | None = Field(default=None, description="模型名称")
     model_provider_id: str | None = None
-    mode_slug: Literal["standard", "turbo"] = "standard"
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] = "fast"
     system_prompt: str | None = Field(default=None, description="系统提示词")
     user_id: int | None = Field(default=None, description="创建用户ID")

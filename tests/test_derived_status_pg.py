@@ -214,5 +214,5 @@ async def test_patch_response_status_and_model_options_follow_derived_status(pg)
         409,
         "会话执行或等待交互期间不能修改模型选项",
     )
-    updated = await pg.run_sync(patch, extra["failed"], {"mode_slug": "standard"})
+    updated = await pg.run_sync(patch, extra["failed"], {"thinking_effort": "fast"})
     assert updated.status == expected[extra["failed"]] == "failed"

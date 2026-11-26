@@ -26,7 +26,6 @@ class MemorySession:
     user_id: int | None
     title: str = "新会话"
     lifecycle: str = "active"
-    mode_slug: str = "standard"
     thinking_effort: str = "fast"
     model_provider_id: str | None = None
     model_name: str | None = None

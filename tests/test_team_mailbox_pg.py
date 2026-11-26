@@ -7,7 +7,7 @@
 - 自主周期用尽后只被 lead 唤醒；关停握手持久化，已关停成员拒收消息，重新派生可复活；
 - 激活租约：持有者收尾时没走到终态的只交还租约，过期的激活由调度器认领原地续跑，尝试到上限转 failed；
 - 发给 lead 的消息走入队握手（§8.3）：lead 空闲时建 queued 回合认领它；自动回合上限按派生计数（§8.4），
-  到上限的队友输入停放到用户下次发言，由用户发言的回合一并认领；极速模式与 Workflow 会话不收队友消息。
+  到上限的队友输入停放到用户下次发言，由用户发言的回合一并认领；Workflow 会话不收队友消息。
 
 语义类用例包在外层事务里结束回滚；并发用例需要两个真实连接，数据提交后在结束时物理删除。
 """
@@ -46,6 +46,7 @@ from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import scope_activation_claims
 from user.models import UserRecord
+from workflow.models import WorkflowRecord
 from workspace.models import WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
@@ -792,26 +793,34 @@ async def _owner(db: AsyncSession, session_id: int) -> tuple[int, int]:
     return session.user_id, session.workspace_id
 
 
-async def test_turbo_session_parks_team_mail_and_user_turn_skips_it(
-    pg, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """极速模式不收队友消息：入队不建回合，用户发言建的回合也不认领它，消息保持未读。"""
+async def test_workflow_session_parks_team_mail_and_user_turn_skips_it(pg) -> None:
+    """Workflow 会话没有团队、不收队友消息：入队不建回合，用户发言建的回合也不认领它，消息保持未读。"""
     shared, session_id = pg
-    # 准入照常校验模型选项：没有工作区模型时按 .env 的 provider 判断极速模式可用。
-    monkeypatch.setattr(settings, "llm_provider", "anthropic")
     async with shared.session() as db:
+        user_id, workspace_id = await _owner(db, session_id)
+        workflow = WorkflowRecord(
+            workspace_id=workspace_id,
+            name=f"流程-{uuid.uuid4().hex[:8]}",
+            mode="sequential",
+            is_enabled=True,
+            created_by_user_id=user_id,
+        )
+        db.add(workflow)
+        await db.flush()
         await db.execute(
-            update(SessionRecord).where(SessionRecord.id == session_id).values(mode_slug="turbo")
+            update(SessionRecord)
+            .where(SessionRecord.id == session_id)
+            .values(workflow_id=workflow.id)
         )
         await db.commit()
 
     assert await _notify(shared, session_id, "结论") == ()
     async with shared.session() as db:
-        await start_lead_turn(db, session_id, *(await _owner(db, session_id)), "快速回答", "o")
+        await start_lead_turn(db, session_id, user_id, workspace_id, "开始编排", "o")
         await db.commit()
 
     assert [(origin, content) for _, origin, content in await _lead_turns(shared, session_id)] == [
-        ("user", "快速回答")
+        ("user", "开始编排")
     ]
     assert await _unread_lead_mail(shared, session_id) == 1
 

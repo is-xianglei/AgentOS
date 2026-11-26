@@ -42,6 +42,8 @@ status 换成按最近一轮派生的只读属性（与 SessionService.status_of
 SSE 归属改造（docs/stream-attribution-design.md 第 3 节、9.3）按同一条重新生成主 Agent 情况：事件不再带 actor，
 主线帧删掉 actor 键，其余观测逐字不变；子代理与队友情况不观测事件，逐字不变。替身区的 MemberView 不再收 team_id、prompt
 （这两个字段只拼 TeamRef 与 Actor.task，随它们删除）。
+删除极速模式（会话字段 mode_slug）按同一条重新生成：被覆盖的极速分支与 mode_slug 字段本身被删除，
+main/turbo_skips_memory 随之删去，情况与会话替身的 mode_slug 一并删除；其余情况逐字不变。
 """
 
 import hashlib
@@ -228,7 +230,6 @@ class MainCase:
     不一致时入队校验失败。resume 为 True 时走人工交互恢复路径。
     """
 
-    mode_slug: str = "standard"
     recall_percent: int = 0
     frozen_before: bool = False
     selection: tuple[int, ...] | None = (12, 11)
@@ -251,10 +252,6 @@ MAIN_CASES: dict[str, MainCase] = {
     "recall_empty_selection": MainCase(recall_percent=100, selection=()),
     "recall_degraded_lexical": MainCase(recall_percent=100, selection=(99,), lexical=(13, 12)),
     "recall_selector_error": MainCase(recall_percent=100, selection=None),
-    # 极速模式：不召回、不入队、不就地执行。
-    "turbo_skips_memory": MainCase(
-        mode_slug="turbo", recall_percent=100, extraction=True, inline=True
-    ),
     # 回合结束写入。
     "extraction_disabled": MainCase(extraction=False, inline=True),
     "extraction_enqueued": MainCase(extraction=True),
@@ -434,7 +431,6 @@ def _main_world(case: MainCase) -> _World:
         user_id=case.session_user_id,
         workspace_id=_WORKSPACE_ID,
         agent_id=None,
-        mode_slug=case.mode_slug,
         system_prompt="你是团队的周报助手。",
         model_name=None,
         model_provider_id=None,

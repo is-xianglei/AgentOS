@@ -20,6 +20,9 @@ SSE 归属改造（docs/stream-attribution-design.md 第 3 节、9.3、15.2 第 
 驱动给 _execute_tool_calls 补 origin=。变化：events 里主线帧（主 Agent、队友 alice）删掉 actor 键，子代理帧改成
 subagent_event 外层（agent_name 为 Explore、general-purpose、审稿人）；executions[].actor 只剩 role、name。
 审核结论、落库消息、done_ids、挂起与续跑状态、权限查询、日志与预算计数逐字不变。
+删除极速模式（会话字段 mode_slug）按同一条重新生成：被覆盖的极速分支与 mode_slug 字段本身被删除，
+「情况：主运行时」区删去 main/turbo_ignores_plan 与情况的 mode_slug 字段，驱动不再覆盖回合配置的 mode_slug；
+其余情况逐字不变。
 """
 
 import hashlib
@@ -116,7 +119,6 @@ class MainCase:
     profile: ToolProfile = "lead"
     allowed_skill_names: frozenset[str] | None = None
     registry: tuple[str, ...] | None = None
-    mode_slug: str = "standard"
     plans: tuple[str | None, ...] = (None,)
     permissions: dict[str, str] = field(default_factory=dict)
     budget: dict[str, Any] | None = field(default_factory=lambda: dict(_DEFAULT_BUDGET))
@@ -281,12 +283,6 @@ MAIN_CASES: dict[str, MainCase] = {
         calls=(_call("t1", "Read", _READ_A), _call("t2", "Write", _WRITE)),
         plans=(None, _PLAN_CONTENT),
         permissions={"Read": "allow"},
-    ),
-    "turbo_ignores_plan": MainCase(
-        calls=(_call("t1", "Write", _WRITE),),
-        mode_slug="turbo",
-        plans=(_PLAN_CONTENT,),
-        permissions={"Write": "allow"},
     ),
 }
 
@@ -703,7 +699,6 @@ def _main_execution(
     overrides: dict[str, Any] = {
         "profile": case.profile,
         "allowed_skill_names": case.allowed_skill_names,
-        "mode_slug": case.mode_slug,
         "gateway": _FakeGateway(recorder, case.profile, case.allowed_skill_names),
     }
     if case.profile == "user_agent":

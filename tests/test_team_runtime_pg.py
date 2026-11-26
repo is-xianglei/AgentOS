@@ -63,12 +63,12 @@ class _ScriptedLLM:
 
 
 class _FailingLead:
-    """lead 运行时替身：运行边界解析失败（如极速模式）。"""
+    """lead 运行时替身：运行边界解析失败（如团队成员缺少子代理类型）。"""
 
     async def teammate_launch(
         self, session_id: int, agent_type: AgentType | None, *, agent_id: int | None = None
     ) -> TeammateLaunch:
-        raise AgentException.message("极速模式不能运行团队成员")
+        raise AgentException.message("团队成员缺少子代理类型")
 
     async def launch_turn(self, claim: TurnClaim) -> ExecutionHandle:
         """失败通知建出的 lead 回合：认领之后不真的跑。"""
@@ -177,13 +177,13 @@ async def test_launch_resolution_failure_fails_activation_and_notifies_lead(env)
     await env.settle(runtime)
 
     ((_, status, end_reason, _, _, error),) = await _activation_rows(env)
-    assert (status, end_reason, error) == ("failed", "failed", "极速模式不能运行团队成员")
+    assert (status, end_reason, error) == ("failed", "failed", "团队成员缺少子代理类型")
     assert await _member_status(env) == "idle"
     mails = await env.rows(
         "SELECT content FROM team_messages WHERE session_id = :s AND recipient = 'lead'",
         s=env.session_id,
     )
-    assert [row.content for row in mails] == ["[运行失败] 极速模式不能运行团队成员"]
+    assert [row.content for row in mails] == ["[运行失败] 团队成员缺少子代理类型"]
 
 
 async def test_lost_hint_is_picked_up_by_polling(env) -> None:

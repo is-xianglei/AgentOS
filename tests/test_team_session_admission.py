@@ -1,4 +1,4 @@
-"""Team 会话的准入：发消息接口的三方互斥与不能切换、Session 准入写列、拒绝极速模式、
+"""Team 会话的准入：发消息接口的三方互斥与不能切换、Session 准入写列、
 AgentService 分发，以及主运行时在准入事务里取名单、建会话、预建运行时团队的顺序。
 
 数据库与协作 Service 全部打桩；预建团队与整体回滚的真实行为见 tests/test_team_seed_pg.py。
@@ -173,14 +173,20 @@ async def test_agent_service_dispatches_team_to_agent_runtime_only_when_given() 
     runners = _Runners()
     service = runners.service()
 
-    await service.chat(None, "开工", team_definition_id=5, model_options={"mode_slug": "standard"})
+    await service.chat(
+        None, "开工", team_definition_id=5, model_options={"thinking_effort": "high"}
+    )
     await service.chat(10, "继续")
 
     assert runners.log == [
         (
             "agent",
             (None, "开工"),
-            {"agent_id": None, "team_definition_id": 5, "model_options": {"mode_slug": "standard"}},
+            {
+                "agent_id": None,
+                "team_definition_id": 5,
+                "model_options": {"thinking_effort": "high"},
+            },
         ),
         ("agent", (10, "继续"), {"agent_id": None}),
     ]
@@ -303,34 +309,6 @@ async def test_prepare_existing_team_session_runs_without_rechecking_definition(
     assert first is second is repo.session
 
 
-@pytest.mark.parametrize(
-    ("team_definition_id", "options"),
-    [(5, {"mode_slug": "turbo"}), (5, {})],
-    ids=["switch_to_turbo", "already_turbo"],
-)
-async def test_team_session_rejects_turbo_mode(
-    team_definition_id: int, options: dict[str, Any]
-) -> None:
-    session = SimpleNamespace(
-        workflow_id=None,
-        team_definition_id=team_definition_id,
-        mode_slug="turbo" if not options else "standard",
-        thinking_effort="fast",
-        model_provider_id=None,
-        extra={},
-    )
-    # 校验发生在查模型供应商之前，数据库替身不会被用到。
-    service = SessionService.__new__(SessionService)
-    service.db = object()
-
-    with pytest.raises(AgentException) as exc_info:
-        service.apply_model_options(session, 3, _WORKSPACE_ID, options)
-
-    assert exc_info.value.message == "Team会话包含多智能体协作，请使用标准模式"
-    assert exc_info.value.status_code == 400
-    assert session.mode_slug == ("turbo" if not options else "standard")
-
-
 # ---------- 主运行时准入：取名单 → 建会话 → 预建团队，同一事务 ----------
 
 
@@ -395,11 +373,11 @@ def _install_team_fakes(
             return SimpleNamespace(id=42)
 
         def preview_message(self, session_id: int, *args: Any) -> Any:
-            log.calls.append(("mode", session_id))
-            view = SimpleNamespace(id=session_id, mode_slug="standard")
+            log.calls.append(("preview", session_id))
+            view = SimpleNamespace(id=session_id)
             return MessagePreview(
                 session=view,  # type: ignore[arg-type]
-                options=ModelOptionsView(_WORKSPACE_ID, 3, "standard", "fast", None, {}),
+                options=ModelOptionsView(_WORKSPACE_ID, 3, "fast", None, {}),
             )
 
         def admit_message(
@@ -449,7 +427,7 @@ async def test_start_new_team_session_seeds_roster_with_session_before_hook(
     # 新会话先由一个写脚本取名单、建会话、预建团队并提交；之后才读目标会话、执行 UserPromptSubmit、入队写。
     assert [op for op, _ in log.calls] == [
         *("roster", "open", "seed", "uow.commit"),
-        *("mode", "prepare", "uow.commit", "hint"),
+        *("preview", "prepare", "uow.commit", "hint"),
     ]
     assert log.calls[0][1] == (5, _WORKSPACE_ID)
     assert log.calls[1][1] == ("开工", {"agent_id": None, "team_definition_id": 5})

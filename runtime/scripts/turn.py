@@ -108,18 +108,15 @@ def begin_turn_round(
     db: Session,
     session_id: int,
     turn_id: UUID,
-    claim_team: bool,
     offset: int | None,
 ) -> Outcome[RoundInputs]:
     """轮次边界（§8.2）：认领未消费的用户发言与 lead 的队友收件（合计至多 20 条、2 万字）合并成一条 user 消息
-    入史，阶段 → model，同一次提交；超出的留给下一个边界或终态脚本。极速模式只认领用户发言。
+    入史，阶段 → model，同一次提交；超出的留给下一个边界或终态脚本。
 
     offset 是调用方为 input_claimed 预留的 offset，记作这条消息的落库水位；认领到用户发言时交回带它的 input_claimed
     （P3：前端据此结束这些发言的「排队中」），只认领到队友收件或什么都没认领时不交回事件，调用方释放预留。
     """
-    claimed = SessionService(db).claim_round_inputs(
-        session_id, turn_id, team=claim_team, stream_offset=offset
-    )
+    claimed = SessionService(db).claim_round_inputs(session_id, turn_id, stream_offset=offset)
     if claimed.message_id is None or not claimed.input_ids:
         return Outcome(claimed)
     event = RuntimeEvent.input_claimed(
@@ -301,7 +298,7 @@ def complete_turn(
     """终态：回合完成、会话回到 idle，回合完成的记忆写入在同一事务里登记（§12，「回合完成与记忆入队同事务」）；
     有未消费输入时建后继回合，提示随提交交给调度器（§8.3）。
 
-    memory 为 None 表示本回合不写记忆（极速模式、队友消息触发的自动回合）。
+    memory 为 None 表示本回合不写记忆（队友消息触发的自动回合）。
     """
     wake = SessionService(db).complete_turn(session_id, turn_id, completed_message_id)
     ticket = None

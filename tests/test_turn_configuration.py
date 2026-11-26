@@ -1,4 +1,4 @@
-"""回合配置：默认 Agent、绑定自建 Agent、极速模式与注入客户端四种情况的配置结果。
+"""回合配置：默认 Agent、绑定自建 Agent 与注入客户端三种情况的配置结果。
 
 配置的读脚本在会话替身上执行（agent 域 Service 按类打桩），模型解析器替身经 models 参数注入；网关与工具集走真实实现。
 """
@@ -90,7 +90,7 @@ def _fakes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _session(**overrides: Any) -> Any:
-    values = {"agent_id": None, "mode_slug": "standard", "model_name": "session-model"}
+    values = {"agent_id": None, "model_name": "session-model"}
     return SimpleNamespace(**{**values, **overrides})
 
 
@@ -110,7 +110,6 @@ async def _configure(read: Any, session: Any, **kwargs: Any) -> TurnConfiguratio
 async def test_default_agent_resolves_models_and_loads_delegate_catalog() -> None:
     configuration = await _configure(_DB, _session(), user_id=3, workspace_id=2)
 
-    assert (configuration.mode_slug, configuration.turbo) == ("standard", False)
     assert (configuration.agent_id, configuration.profile, configuration.principal_name) == (
         None,
         "lead",
@@ -168,19 +167,6 @@ async def test_bound_agent_requires_trusted_workspace() -> None:
         await _configure(_DB, _session(agent_id=7), user_id=3, workspace_id=None)
 
 
-async def test_turbo_limits_tools_and_skills() -> None:
-    configuration = await _configure(_DB, _session(mode_slug="turbo"), user_id=3, workspace_id=2)
-
-    assert configuration.turbo is True
-    # 极速放行名单目前为空：没有工具、不能用 Skill。
-    assert configuration.tools.names == frozenset()
-    assert configuration.allowed_skill_names == frozenset()
-    assert configuration.tools_for_mode(True).names == frozenset()
-    assert configuration.gateway.registry.names == frozenset()
-    # 目录照常按默认 Agent 加载，由回合循环决定极速模式不注入。
-    assert configuration.delegate_catalog is not None
-
-
 async def test_injected_client_skips_model_resolution_but_still_binds_agent() -> None:
     client = _Client()
 
@@ -225,7 +211,7 @@ def test_configuration_is_immutable_and_lead_tools_drop_plan_tools() -> None:
     )
 
     with pytest.raises(FrozenInstanceError):
-        configuration.mode_slug = "turbo"  # type: ignore[misc]
+        configuration.agent_id = 7  # type: ignore[misc]
     assert "ExitPlanMode" not in configuration.tools_for_mode(False).names
     assert "WritePlan" not in configuration.tools_for_mode(False).names
     assert (

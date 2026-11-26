@@ -8,7 +8,6 @@ on_turn_completed 在终态脚本的事务里同步登记（SAVEPOINT 隔离失�
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -150,7 +149,6 @@ def _start(origin: str = "user") -> TurnStart:
         status="running",
         user_id=3,
         workspace_id=2,
-        mode_slug="standard",
         agent_id=None,
         team_definition_id=None,
         workflow_id=None,
@@ -231,19 +229,6 @@ async def test_injected_provider_drives_recall_and_turn_write(
     # 回合完成与记忆入队同一个终态脚本（一次提交），之后才 after_commit。
     assert uow.scripts == ["begin_turn_round", "append_turn_message", "complete_turn"]
     assert fake.calls[2][1] == MemoryWriteTicket(turn=_TURN, ref="ticket-1")
-
-
-async def test_turbo_mode_skips_injected_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = _FakeMemory()
-    runtime = make_agent_runtime(
-        object(), user_id=3, workspace_id=2, llm=_RecordingLLM(), memory=fake
-    )
-    runtime.configuration = replace(runtime.configuration, mode_slug="turbo")
-
-    uow, _ = await _run_turn(monkeypatch, runtime)
-
-    assert fake.calls == []
-    assert uow.scripts[-1] == "complete_turn"
 
 
 async def test_team_triggered_turn_skips_memory_write(monkeypatch: pytest.MonkeyPatch) -> None:

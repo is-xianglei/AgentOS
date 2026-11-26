@@ -228,14 +228,13 @@ def _candidates(start: int, count: int, description: str) -> list[dict[str, Any]
     ]
 
 
-async def _new_session(shared: _Shared, ids, *, mode_slug: str = "standard") -> int:
+async def _new_session(shared: _Shared, ids) -> int:
     user_id, workspace_id = ids
     async with shared.session() as db:
         session = SessionRecord(
             title="t",
             user_id=user_id,
             workspace_id=workspace_id,
-            mode_slug=mode_slug,
         )
         db.add(session)
         await db.flush()
@@ -601,7 +600,7 @@ async def test_dream_rollback_restores_overflowed_catalog(pg, monkeypatch) -> No
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG)
-async def test_standard_turn_survives_overflowed_catalog(over_limit, monkeypatch, caplog) -> None:
+async def test_sampled_turn_survives_overflowed_catalog(over_limit, monkeypatch, caplog) -> None:
     """C：召回灰度命中时，get_rendered_catalog 的 409 未被 _run_llm_loop 捕获，整轮失败。
 
     _produce 吞掉异常并标 failed，因此 xfail 以断言失败呈现；仅在失败原因确为
@@ -616,28 +615,16 @@ async def test_standard_turn_survives_overflowed_catalog(over_limit, monkeypatch
     assert outcome.assistant_replies == 1
 
 
-async def test_turbo_and_unsampled_turns_ignore_overflowed_catalog(
+async def test_unsampled_turn_ignores_overflowed_catalog(
     over_limit,
     monkeypatch,
     caplog,
 ) -> None:
-    """C：turbo 跳过召回（agent.py:698）；召回灰度未命中时不读 Catalog（recall/service.py:70）。"""
-    # 极速模式准入要求 provider 能关闭思考；.env 未配置模型服务时只有 anthropic 满足。
-    monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "memory_recall_rollout_percent", 100)
-    turbo_session = await _new_session(over_limit.shared, over_limit.ids, mode_slug="turbo")
-    turbo = await _run_turn(over_limit, caplog, turbo_session)
-    assert turbo.failure is None, repr(turbo.failure)
-    assert (turbo.turn_status, turbo.session_status, turbo.run_end_status) == (
-        "completed",
-        "idle",
-        "completed",
-    )
-
+    """C：召回灰度未命中时不读 Catalog（recall/service.py:70）。"""
     monkeypatch.setattr(settings, "memory_recall_rollout_percent", 0)
-    standard = await _run_turn(over_limit, caplog, over_limit.session_id)
-    assert standard.failure is None, repr(standard.failure)
-    assert (standard.turn_status, standard.assistant_replies) == ("completed", 1)
+    outcome = await _run_turn(over_limit, caplog, over_limit.session_id)
+    assert outcome.failure is None, repr(outcome.failure)
+    assert (outcome.turn_status, outcome.assistant_replies) == ("completed", 1)
 
 
 async def _first_item(scenario: _Scenario) -> MemoryItemRecord:

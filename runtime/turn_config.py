@@ -1,4 +1,4 @@
-"""回合配置：一次运行按会话绑定解析出的模式、Agent 绑定、工具边界与模型，解析后不再变化。
+"""回合配置：一次运行按会话绑定解析出的 Agent 绑定、工具边界与模型，解析后不再变化。
 
 configure_turn 负责读配置（读脚本）与解析模型，TurnConfiguration 只是结果；运行时、循环策略、工具执行与人工交互
 都读同一份配置，不再各自持有一组可变的 active_* 属性。
@@ -28,7 +28,6 @@ from harness.domain.tool import (
     ToolProfile,
     select_scoped,
 )
-from model_service.policy import TURBO_ALLOWED_TOOLS
 from runtime.scripts.config import read_turn_config
 from session.service import SessionView
 from tools.actions import CallBinding, ToolGateway
@@ -41,7 +40,6 @@ TEAM_SESSION_HIDDEN_TOOLS: tuple[str, ...] = ("TeamCreate", "TeamSpawn")
 class TurnConfiguration:
     """一次运行的回合配置，只经工厂方法构造。
 
-    - mode_slug：standard 或 turbo；
     - agent_id、agent_prompt、agent_model_name、skill_ids：会话绑定的自建 Agent，默认 Agent 时为 None；
     - profile、principal_name：工具档位与执行身份；allowed_skill_names 为 None 表示不限 Skill；
     - delegate_catalog：可委派 Agent 目录，只有默认 Agent 才有；
@@ -57,7 +55,6 @@ class TurnConfiguration:
       只有默认 Agent 的 Team 会话才有。
     """
 
-    mode_slug: str
     agent_id: int | None
     profile: ToolProfile
     principal_name: str
@@ -84,7 +81,6 @@ class TurnConfiguration:
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
         resolved: ResolvedScope | None = None,
-        mode_slug: str = "standard",
         delegate_catalog: str | None = None,
         model: ResolvedModel | None = None,
         compact_model: ResolvedModel | None = None,
@@ -104,7 +100,6 @@ class TurnConfiguration:
             tools=tools,
             resolved=resolved,
             subagents=subagents,
-            mode_slug=mode_slug,
             agent=None,
             delegate_catalog=delegate_catalog,
             model=model,
@@ -123,7 +118,6 @@ class TurnConfiguration:
         tools: ToolSet,
         subagents: SubAgentLauncher | None,
         resolved: ResolvedScope | None = None,
-        mode_slug: str = "standard",
         model: ResolvedModel | None = None,
         compact_model: ResolvedModel | None = None,
         compact_threshold: int | None = None,
@@ -135,7 +129,6 @@ class TurnConfiguration:
             tools=tools,
             resolved=resolved,
             subagents=subagents,
-            mode_slug=mode_slug,
             agent=agent,
             delegate_catalog=None,
             model=model,
@@ -153,7 +146,6 @@ class TurnConfiguration:
         tools: ToolSet,
         resolved: ResolvedScope | None,
         subagents: SubAgentLauncher | None,
-        mode_slug: str,
         agent: AgentRuntimeConfig | None,
         delegate_catalog: str | None,
         model: ResolvedModel | None,
@@ -191,11 +183,8 @@ class TurnConfiguration:
             tools = base_tools.only(*runtime_names)
         if team_roster is not None:
             tools = tools.without(*TEAM_SESSION_HIDDEN_TOOLS)
-        if mode_slug == "turbo":
-            tools = tools.only(*TURBO_ALLOWED_TOOLS)
-            allowed_skill_names = frozenset()
-        # 作用域工具接在平台工具裁剪结果之后；Plan、极速的逐轮裁剪仍由 tools_for_mode 负责。
-        visible_scoped = select_scoped(resolved.scoped, _scoped_binding(agent, mode_slug))
+        # 作用域工具接在平台工具裁剪结果之后；Plan Mode 的逐轮裁剪仍由 tools_for_mode 负责。
+        visible_scoped = select_scoped(resolved.scoped, _scoped_binding(agent))
         if visible_scoped:
             tools = ToolSet((*tools.tools, *visible_scoped))
         grant: ScopedGrant | None = None
@@ -216,7 +205,6 @@ class TurnConfiguration:
             scoped=grant,
         )
         return cls(
-            mode_slug=mode_slug,
             agent_id=agent_id,
             profile=profile,
             principal_name=principal_name,
@@ -237,11 +225,6 @@ class TurnConfiguration:
         )
 
     @property
-    def turbo(self) -> bool:
-        """极速模式跳过 Skill、记忆、Plan Mode、上下文压缩与 Stop hook。"""
-        return self.mode_slug == "turbo"
-
-    @property
     def llm(self) -> ModelClient | None:
         """本回合的模型客户端；按会话配置之前且未注入时为 None。"""
         if self.model is None:
@@ -255,9 +238,7 @@ class TurnConfiguration:
         return self.model
 
     def tools_for_mode(self, plan_mode: bool) -> ToolSet:
-        """本轮实际生效的工具集：极速只留放行名单，Plan Mode 只留只读白名单，否则去掉两个 Plan 工具。"""
-        if self.turbo:
-            return self.tools.only(*TURBO_ALLOWED_TOOLS)
+        """本轮实际生效的工具集：Plan Mode 只留只读白名单，否则去掉两个 Plan 工具。"""
         if plan_mode:
             return self.tools.only(*PLAN_MODE_ALLOWED_TOOLS)
         return self.tools.without("ExitPlanMode", "WritePlan")
@@ -314,7 +295,6 @@ async def configure_turn(
     也不改压缩模型与阈值，但 Agent 绑定、委派目录与工具边界照常计算。
     resolved 是后台执行体本回合解析出的作用域工具；None 表示只用平台工具（请求路径不解析）。
     """
-    mode_slug = getattr(session, "mode_slug", "standard")
     session_agent_id = getattr(session, "agent_id", None)
     if session_agent_id is not None and workspace_id is None:
         raise AgentException.message("缺少可信工作区上下文")
@@ -341,7 +321,6 @@ async def configure_turn(
         "tools": tools,
         "resolved": resolved,
         "subagents": subagents,
-        "mode_slug": mode_slug,
         "model": model,
         "compact_model": compact_model,
         "compact_threshold": compact_threshold,
@@ -361,10 +340,8 @@ async def configure_turn(
     return TurnConfiguration.for_agent(binding, source.agent, **model_fields)
 
 
-def _scoped_binding(agent: AgentRuntimeConfig | None, mode_slug: str) -> ToolBinding:
-    """主回合加载哪些作用域工具：极速模式不加载；默认 Agent 全部加载；自建 Agent 只加载它绑定的 server。"""
-    if mode_slug == "turbo":
-        return ToolBinding.none()
+def _scoped_binding(agent: AgentRuntimeConfig | None) -> ToolBinding:
+    """主回合加载哪些作用域工具：默认 Agent 全部加载；自建 Agent 只加载它绑定的 server。"""
     if agent is None:
         return ToolBinding.all()
     return agent.tool_binding()

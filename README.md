@@ -88,9 +88,8 @@ curl -N -X POST http://127.0.0.1:8000/api/sessions/messages \
   -d '{"session_id":1,"content":"继续刚才的话题"}'
 ```
 
-请求体还支持 `agent_id`、`workflow_id` 或 `team_definition_id`（三选一，会话建立后不能切换；
-选了 Team 的会话不能用极速模式）、`model_provider_id`、
-`mode_slug`（standard / turbo）和 `thinking_effort`（fast / low / medium / high / xhigh / max），
+请求体还支持 `agent_id`、`workflow_id` 或 `team_definition_id`（三选一，会话建立后不能切换）、
+`model_provider_id` 和 `thinking_effort`（fast / low / medium / high / xhigh / max），
 Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 会话有执行中（含等待人工交互、排队待执行）的轮次时再发消息不会被拒绝：发言排进该轮次，在它的下一个轮次边界入史；
@@ -182,7 +181,7 @@ AgentOS 作为 MCP 客户端，按工作区接入远程 MCP server（只支持 S
   自建 Agent 只加载经 `PUT /api/agents/{id}/mcp-servers` 绑定的共享 server（可带工具白名单，
   私有 server 不能绑定）；委派取被委派 Agent 的绑定与父回合可见工具的交集；general-purpose
   子代理和队友继承父回合可见的 MCP 工具，Explore、Plan、verification 不带；Workflow 成员各按
-  自己的绑定加载。极速模式、Plan 模式下不可用。删除 server 时同时解除全部 Agent 绑定。
+  自己的绑定加载。Plan 模式下不可用。删除 server 时同时解除全部 Agent 绑定。
 - OAuth（`auth_type=oauth`）：按用户授权，凭证归个人。管理员新建时只校验 server 的受保护资源元数据与授权服务器元数据能被发现，
   不需要 token；之后每个成员各自授权（私有 server 只有 owner 本人能授权）：
   1. `POST /api/mcp/servers/{id}/oauth/authorize` 返回 `authorization_url`，前端把浏览器带过去；

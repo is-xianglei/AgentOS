@@ -125,7 +125,6 @@ class InMemoryUnitOfWork:
             status=await self.store.status_of(session_id),
             user_id=session.user_id or 0,
             workspace_id=session.workspace_id or 0,
-            mode_slug=session.mode_slug,
             agent_id=session.agent_id,
             team_definition_id=session.team_definition_id,
             workflow_id=session.workflow_id,
@@ -137,15 +136,12 @@ class InMemoryUnitOfWork:
         )
 
     async def _r_preview_message(self, target: MessageTarget) -> MessagePreview:
-        """准入前的读：只支持已有会话；请求带的模式优先，否则取会话的模式（与内存准入同样不校验 Agent）。"""
+        """准入前的读：只支持已有会话，模型选项取会话已保存的值（与内存准入同样不校验 Agent）。"""
         assert target.session_id is not None, "内存现场不支持准入时建会话"
         view = await self._session_view(target.session_id)
-        mode = (target.model_options or {}).get("mode_slug") or view.mode_slug
-        view = replace(view, mode_slug=mode)
         options = ModelOptionsView(
             workspace_id=view.workspace_id,
             user_id=view.user_id,
-            mode_slug=mode,
             thinking_effort=view.thinking_effort,
             model_provider_id=view.model_provider_id,
             extra=dict(view.extra or {}),
@@ -260,7 +256,6 @@ class InMemoryUnitOfWork:
         self,
         session_id: int,
         turn_id: UUID,
-        claim_team: bool,
         offset: int | None,
     ) -> Outcome[RoundInputs]:
         """排队的用户发言原文在前，lead 收件合成一个 <team-inbox> 块在后，合成一条 user 消息入史。"""
@@ -269,7 +264,7 @@ class InMemoryUnitOfWork:
             item for item in self.store.pending_inputs if item[1] != session_id
         ]
         mails: list[str] = []
-        if claim_team and self.lead_mails:
+        if self.lead_mails:
             mails = self.lead_mails.pop(0)
         segments = [content for _, _, content in inputs]
         if mails:

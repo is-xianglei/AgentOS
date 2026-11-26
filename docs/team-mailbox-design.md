@@ -50,7 +50,7 @@ lead 回合用 TurnLeases（session_turns），队友激活用 ActivationLeases�
 `GET /api/teams/activations/{activation_id}/subscription?session_id=` 订阅，快照续播语义与轮次订阅相同。
 激活的运行边界（TeammateLaunch）在激活开始时由 `AgentRuntime.teammate_launch` 按会话当前的 lead 配置算出：
 工具名单与 Skill 白名单继承 lead，作用域工具（MCP）按成员规格继承，记忆继承会话最近一轮 lead 回合冻结的正文；
-极速模式解析失败，按激活失败收尾。进程关闭开始后（`stop_accepting_executions`）不再启动新执行。
+解析失败（如模型缺配置）按激活失败收尾。进程关闭开始后（`stop_accepting_executions`）不再启动新执行。
 第 5 步起激活的执行体是 runtime/teammate.py 的 TeammateRunner，不持有数据库会话；激活没走到终态（被取消、进程关闭、
 执行体异常退出）时只交还租约、不写 run_end，调度器原地续跑，事件流接着写。
 
@@ -88,10 +88,10 @@ autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息
   由它认领；没有则在同一事务里认领未读建 queued 回合（origin=team），提交后以唤醒提示交给调度器，调度器认领后启动，
   并写会话团队流。不锁会话行。
 - 轮次边界（`LeadLoopPolicy.before_round` → `begin_turn_round`）按到达先后合并认领用户发言与 lead 收件（合计至多
-  20 条、2 万字），队友消息合成 `<team-inbox>` 块，一经认领即入史，失败、取消都不重投递。极速模式不收队友消息。
+  20 条、2 万字），队友消息合成 `<team-inbox>` 块，一经认领即入史，失败、取消都不重投递。
 - 回合终态脚本在同一事务里认领越过最后一个边界的输入，有则建确定性 ID 的后继回合，取代 `kick_lead` 与周期兜底。
 - 自动回合上限派生（§8.4）：最近一次用户发言之后新建的 origin=team 回合数到 AGENTOS_TEAM_MAX_AUTO_TURNS 时，纯队友
-  输入停放到用户下次发言，由用户发言的回合一并认领；Workflow 会话与极速模式不收队友消息。
+  输入停放到用户下次发言，由用户发言的回合一并认领；Workflow 会话不收队友消息。
   到达上限后消息留在收件箱，等用户下一次发言时由 before_round 注入。
 - 用户发言时若有活跃回合（含 origin=team），发言注入它，在下一个轮次边界认领入史（P1，docs/short-transaction-design.md §8.5）。
 - 自动回合不触发 UserPromptSubmit Hook，也不写记忆：起始消息是队友消息，不是用户的话。

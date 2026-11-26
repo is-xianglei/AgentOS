@@ -97,7 +97,6 @@ class _Uow(InMemoryUnitOfWork):
         return ModelOptionsView(
             workspace_id=view.workspace_id,
             user_id=view.user_id,
-            mode_slug=view.mode_slug,
             thinking_effort=view.thinking_effort,
             model_provider_id=view.model_provider_id,
             extra=dict(view.extra),

@@ -502,6 +502,7 @@ class TurnToolResolver:
     **M2 落地**：签名改为 `_scoped_binding(agent: AgentRuntimeConfig | None, mode_slug)`：turbo 为 `none()`；
     `agent is None`（默认 Agent）为 `all()`；否则为 `agent.tool_binding()`，即按 `mcp_bindings` 构造的 `ToolBinding.servers(...)`，
     没有绑定时等于 `servers({})`，一个都不选。orchestrator 档位不经 `_assemble`，本来就不加载。
+    极速模式删除后，`_scoped_binding` 去掉 `mode_slug` 参数，只按 `agent` 决定（`ToolBinding.none()` 随之删除）。
   - `_assemble` 还把 `ScopedGrant(tools=resolved.scoped, visible=可见的作用域工具名)` 作为网关的 `scoped` 字段；
     `resolved.scoped` 为空时网关的 `scoped` 为 None。
 - **合并顺序**：内置工具在前，作用域工具在后，作用域工具内部按模型名排序，保证工具定义逐字节稳定。对提示缓存的影响见 6.4 节。
@@ -945,11 +946,11 @@ MCP 工具**不进** `tools` 表。这张表是全局的，`tool_key` 和 `runti
 | `workflow_node` | 成员 Agent 自身的绑定 | WorkflowRuntime 按成员的绑定选出 |
 | `subagent`（一次性子代理） | 规格没有工具白名单（general-purpose）时，继承父回合本轮可见的 MCP 工具；有白名单（Explore、Plan、Verification）时一个都不给 | Agent 工具按规格决定 |
 | `teammate` | 规则同 `subagent`，取决于队友成员的规格 | AgentRuntime 唤醒队友时决定 |
-| `orchestrator` | 不加载 | `ToolBinding.none()` |
-| turbo 模式 | 不加载 | `ToolBinding.none()` |
+| `orchestrator` | 不加载 | 不经 `_assemble`，不构造绑定 |
 | Plan 模式 | 解析照常进行，但按 `PLAN_MODE_ALLOWED_TOOLS` 白名单裁剪可见集时会被剔除，所以 Plan 模式下不可用 | 现有的 `tools_for_mode` |
 
-- `ToolBinding` 是领域值类型，有三种构造：`ToolBinding.all()`、`ToolBinding.servers(...)`、`ToolBinding.none()`。
+- `ToolBinding` 是领域值类型，M0b 落地时有三种构造：`ToolBinding.all()`、`ToolBinding.servers(...)`、`ToolBinding.none()`；
+  `none()` 已随极速模式删除，空绑定用 `servers({})`。
   选择函数 `select_scoped(tools, binding) -> tuple[Tool, ...]` 是纯函数。两者都放在 `harness/domain/tool.py`，M0 就要用到。
   M0b 落地的签名：
 

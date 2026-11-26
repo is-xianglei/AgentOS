@@ -115,7 +115,6 @@ def _start(turn: _Turn) -> TurnStart:
         status="running",
         user_id=1,
         workspace_id=2,
-        mode_slug="standard",
         agent_id=None,
         team_definition_id=None,
         workflow_id=None,

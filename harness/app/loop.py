@@ -39,10 +39,9 @@ class ModelStep(Protocol):
 
 @dataclass(frozen=True)
 class LoopRound:
-    """当前轮次：index 从 0 开始；is_last 表示这是轮次上限内的最后一轮。"""
+    """当前轮次：index 从 0 开始。"""
 
     index: int
-    is_last: bool
 
 
 @dataclass(frozen=True)
@@ -101,7 +100,7 @@ class LoopPolicy[R](ABC):
 async def run_react_loop[R](policy: LoopPolicy[R], step: ModelStep, *, max_rounds: int) -> R:
     """唯一的 ReAct 循环骨架：最多跑 max_rounds 轮，各运行时的差异全部经策略钩子注入。"""
     for index in range(max_rounds):
-        loop_round = LoopRound(index=index, is_last=index == max_rounds - 1)
+        loop_round = LoopRound(index=index)
         await policy.before_round(loop_round)
         request = await policy.load_context(loop_round)
         reply = await step.run(request.context, request.settings)

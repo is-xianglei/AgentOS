@@ -147,7 +147,7 @@ def test_numeric_reasoning_mapping_and_current_model_fallback():
     ], "default_reasoning_effort": "low"}
     validate_reasoning_config(extra, "chat")
     assert normalize_effort(extra, "max") == "low"
-    assert normalize_effort(extra, "high", "turbo") == "fast"
+    assert normalize_effort(extra, "fast") == "fast"
     assert extra["reasoning_effort_levels"][0]["value"] == 1024
 
 
@@ -236,12 +236,15 @@ async def test_chat_ping_rejects_incomplete_stream_and_closes_it(monkeypatch):
 
 
 def test_fast_capability_requires_explicit_openai_none_mapping():
-    assert fast_capabilities("openai", {})["fast_behavior"] == "model_default"
-    assert not fast_capabilities("openai", {})["turbo_supported"]
-    assert fast_capabilities("openai", {"fast_reasoning_effort": "none"})["turbo_supported"]
-    assert fast_capabilities("anthropic", {})["turbo_supported"]
-    assert fast_capabilities("deepseek", {})["turbo_supported"]
-    assert not fast_capabilities("openai_compatible", {"thinking_protocol": "openai"})["turbo_supported"]
+    assert fast_capabilities("openai", {}) == {"fast_behavior": "model_default"}
+    assert fast_capabilities("openai", {"fast_reasoning_effort": "none"}) == {
+        "fast_behavior": "disabled"
+    }
+    assert fast_capabilities("anthropic", {}) == {"fast_behavior": "disabled"}
+    assert fast_capabilities("deepseek", {}) == {"fast_behavior": "disabled"}
+    assert fast_capabilities("openai_compatible", {"thinking_protocol": "openai"}) == {
+        "fast_behavior": "model_default",
+    }
     with pytest.raises(AgentException):
         validate_reasoning_config({"fast_reasoning_effort": "low"}, "chat")
 
@@ -330,7 +333,7 @@ def test_capabilities_separate_agent_and_workflow_role_policies(monkeypatch):
     assert result["workflow_provider_id"] == workflow.provider_id
     assert result["default_reasoning_effort"] == "low"
     assert result["reasoning_effort_levels"] == [{"key": "low", "value": "low"}]
-    assert result["turbo_supported"] is False
+    assert result["fast_behavior"] == "model_default"
     policies = {row["provider_id"]: row for row in result["models"]}
     assert policies[agent.provider_id]["reasoning_effort_levels"] == [
         {"key": "low", "value": "low"},
@@ -339,7 +342,7 @@ def test_capabilities_separate_agent_and_workflow_role_policies(monkeypatch):
         {"key": "high", "value": 4096},
     ]
     assert policies[workflow.provider_id]["default_reasoning_effort"] == "high"
-    assert policies[workflow.provider_id]["turbo_supported"] is True
+    assert policies[workflow.provider_id]["fast_behavior"] == "disabled"
     ModelService.preferences.assert_called_once_with(1, 3)
 
 

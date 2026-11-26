@@ -83,7 +83,7 @@ def test_empty_delegate_catalog_is_not_injected(catalog: str | None) -> None:
 
 
 def _loop_runtime(llm: _FakeLLM, delegate_catalog: str | None) -> AgentRuntime:
-    """真实 __init__ 的非极速运行时；回合配置带上目录，压缩换成替身。"""
+    """真实 __init__ 的运行时；回合配置带上目录，压缩换成替身。"""
     runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=llm)
     runtime.configuration = TurnConfiguration.for_lead(
         None,
@@ -184,7 +184,7 @@ async def test_lead_session_loads_and_renders_delegate_catalog(
     requests = _install_agent_definition_service(monkeypatch, _ENTRIES)
     runtime = _configure_runtime(2)
 
-    await runtime._configure_agent(SimpleNamespace(agent_id=None, mode_slug="standard"))
+    await runtime._configure_agent(SimpleNamespace(agent_id=None))
 
     assert requests == [2]
     # 一个 Agent 一行;描述里的换行压成空格,缺失的描述与工具给出占位。
@@ -198,7 +198,7 @@ async def test_bound_agent_session_gets_no_catalog(monkeypatch: pytest.MonkeyPat
     requests = _install_agent_definition_service(monkeypatch, _ENTRIES)
     runtime = _configure_runtime(2)
 
-    await runtime._configure_agent(SimpleNamespace(agent_id=7, mode_slug="standard"))
+    await runtime._configure_agent(SimpleNamespace(agent_id=7))
 
     assert runtime.configuration.profile == "user_agent"
     assert runtime.configuration.delegate_catalog is None
@@ -216,7 +216,7 @@ async def test_no_workspace_or_no_enabled_agent_means_no_catalog(
     _install_agent_definition_service(monkeypatch, entries)
     runtime = _configure_runtime(workspace_id)
 
-    await runtime._configure_agent(SimpleNamespace(agent_id=None, mode_slug="standard"))
+    await runtime._configure_agent(SimpleNamespace(agent_id=None))
 
     assert runtime.configuration.delegate_catalog is None
 

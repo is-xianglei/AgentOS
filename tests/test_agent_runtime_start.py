@@ -43,9 +43,8 @@ class _Requests:
         assert script.__name__ == "preview_message", script.__name__
         self.log.calls.append("preview")
         (target,) = args
-        mode = (target.model_options or {}).get("mode_slug", "standard")
-        view = SimpleNamespace(id=target.session_id, mode_slug=mode)
-        options = ModelOptionsView(target.workspace_id, target.user_id, mode, "fast", None, {})
+        view = SimpleNamespace(id=target.session_id)
+        options = ModelOptionsView(target.workspace_id, target.user_id, "fast", None, {})
         return MessagePreview(session=view, options=options)  # type: ignore[arg-type]
 
     async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:
@@ -153,17 +152,22 @@ async def test_start_runs_prompt_hook_outside_transaction_and_enqueues_context(
     assert [context for _, _, context in runtime.requests.admitted] == ["附加", "附加"]
 
 
-async def test_start_skips_prompt_hook_in_turbo_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """极速模式不执行 UserPromptSubmit:准入不带附加上下文,模型选项原样交给入队写。"""
+async def test_start_passes_model_options_to_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型选项原样交给入队写，UserPromptSubmit 照常执行，附加上下文随输入入队。"""
     log = _Log()
     runtime = _runtime(log)
-    monkeypatch.setattr(agent_module, "apply_user_prompt_hooks", _unexpected_hook)
 
-    await runtime.start(42, "补一句", model_options={"mode_slug": "turbo"})
+    async def hook(session_id: int, content: str) -> str:
+        log.calls.append("hook")
+        return "附加"
 
-    assert "hook" not in log.calls
+    monkeypatch.setattr(agent_module, "apply_user_prompt_hooks", hook)
+
+    await runtime.start(42, "补一句", model_options={"thinking_effort": "high"})
+
+    assert log.calls == ["preview", "hook", "admit"]
     ((target, _, context),) = runtime.requests.admitted
-    assert (target.model_options, context) == ({"mode_slug": "turbo"}, None)
+    assert (target.model_options, context) == ({"thinking_effort": "high"}, "附加")
 
 
 async def test_new_session_hook_failure_leaves_session_without_input(
@@ -183,10 +187,6 @@ async def test_new_session_hook_failure_leaves_session_without_input(
         await runtime.start(None, "你好")
 
     assert log.calls == ["open", "preview", "hook"]
-
-
-async def _unexpected_hook(*args: Any) -> None:
-    raise AssertionError("极速模式不应执行 UserPromptSubmit")
 
 
 class _DecisionUow:

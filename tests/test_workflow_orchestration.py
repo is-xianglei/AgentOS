@@ -1306,7 +1306,7 @@ class _FakeRequests:
     async def read(self, script: Any, /, *args: Any) -> Any:
         assert script.__name__ == "preview_message"
         self.log.append("preview")
-        options = ModelOptionsView(_WORKSPACE_ID, _USER_ID, "standard", "fast", None, {})
+        options = ModelOptionsView(_WORKSPACE_ID, _USER_ID, "fast", None, {})
         return MessagePreview(session=None, options=options)
 
     async def write(self, fence: Any, script: Any, /, *args: Any) -> Any:

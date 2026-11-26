@@ -170,7 +170,6 @@ class SessionView:
     status: str
     user_id: int
     workspace_id: int
-    mode_slug: str
     agent_id: int | None
     team_definition_id: int | None
     workflow_id: int | None
@@ -187,7 +186,6 @@ class ModelOptionsView:
 
     workspace_id: int
     user_id: int
-    mode_slug: str
     thinking_effort: str
     model_provider_id: str | None
     extra: dict[str, Any]
@@ -197,7 +195,6 @@ class ModelOptionsView:
         return cls(
             workspace_id=session.workspace_id,
             user_id=session.user_id,
-            mode_slug=session.mode_slug,
             thinking_effort=session.thinking_effort,
             model_provider_id=session.model_provider_id,
             extra=dict(session.extra or {}),
@@ -209,7 +206,6 @@ class ModelOptionValues:
     """一次模型选项校验通过后要写入会话的值；provider_override 为 None 表示请求没提交 model_provider_id，extra 不变。"""
 
     model_provider_id: str | None
-    mode_slug: str
     thinking_effort: str
     provider_override: bool | None
 
@@ -389,8 +385,8 @@ def _writer_slot_taken(exc: IntegrityError) -> bool:
 
 
 def _accepts_team_mail(session: SessionRecord) -> bool:
-    """Workflow 会话没有团队，极速模式不收队友消息（§8.3 第 3 步）。"""
-    return session.workflow_id is None and session.mode_slug != "turbo"
+    """Workflow 会话没有团队，不收队友消息（§8.3 第 3 步）。"""
+    return session.workflow_id is None
 
 
 def _render_inputs(items: Sequence["SessionInputRecord | LeadMail"]) -> str:
@@ -418,7 +414,6 @@ def session_view(session: SessionRecord, status: str) -> SessionView:
         status=status,
         user_id=session.user_id,
         workspace_id=session.workspace_id,
-        mode_slug=session.mode_slug,
         agent_id=session.agent_id,
         team_definition_id=session.team_definition_id,
         workflow_id=session.workflow_id,
@@ -743,35 +738,23 @@ class SessionService:
         options: dict[str, Any],
         *,
         workflow_id: int | None = None,
-        team_definition_id: int | None = None,
     ) -> ModelOptionValues:
         """校验模型选项并算出要写入会话的值，不改会话。
 
-        session 为 None 表示准入时才建的新会话：按新会话的默认值（标准模式、fast、没有供应商）与请求带的
-        Workflow / Team 校验。options 中未出现的项沿用会话当前值。
+        session 为 None 表示准入时才建的新会话：按新会话的默认值（fast、没有供应商）与请求带的
+        Workflow（决定模型场景）校验。options 中未出现的项沿用会话当前值。
         """
-        from model_service.policy import fast_capabilities, normalize_effort
+        from model_service.policy import normalize_effort
         from model_service.service import ModelService
 
         if session is None:
-            current_mode, current_effort, current_provider = "standard", "fast", None
+            current_effort, current_provider = "fast", None
         else:
-            current_mode = getattr(session, "mode_slug", None) or "standard"
             current_effort = getattr(session, "thinking_effort", None) or "fast"
             current_provider = getattr(session, "model_provider_id", None)
             workflow_id = session.workflow_id
-            team_definition_id = getattr(session, "team_definition_id", None)
-        mode = options.get("mode_slug", current_mode)
         effort = options.get("thinking_effort", current_effort)
         provider_id = options.get("model_provider_id", current_provider)
-
-        if workflow_id is not None and mode == "turbo":
-            raise AgentException.message("工作流包含多智能体执行，请使用标准模式", status_code=400)
-        # 队友激活在极速模式下解析失败，Team 会话只能用标准模式。
-        if team_definition_id is not None and mode == "turbo":
-            raise AgentException.message(
-                "Team会话包含多智能体协作，请使用标准模式", status_code=400
-            )
 
         if workflow_id is not None:
             scenario = "workflow"
@@ -785,20 +768,6 @@ class SessionService:
             scenario,
         )
 
-        if mode == "turbo":
-            from core.config import settings
-
-            if provider is not None:
-                capabilities = fast_capabilities(provider.provider, provider.extra_config or {})
-                turbo_supported = capabilities["turbo_supported"]
-            else:
-                turbo_supported = settings.llm_provider == "anthropic"
-            if not turbo_supported:
-                raise AgentException.message(
-                    "当前模型未配置关闭思考能力，请在模型服务配置后使用极速模式",
-                    status_code=400,
-                )
-
         # 记录用户是否显式指定了供应商；显式传 null 表示恢复默认。没提交时不改。
         override = None
         if "model_provider_id" in options:
@@ -811,8 +780,7 @@ class SessionService:
             provider_config = {}
         return ModelOptionValues(
             model_provider_id=resolved_provider,
-            mode_slug=mode,
-            thinking_effort=normalize_effort(provider_config, effort, mode),
+            thinking_effort=normalize_effort(provider_config, effort),
             provider_override=override,
         )
 
@@ -823,7 +791,7 @@ class SessionService:
         workspace_id: int,
         options: dict[str, Any],
     ) -> None:
-        """校验并写入会话的模型供应商、对话模式和思考强度。
+        """校验并写入会话的模型供应商和思考强度。
 
         所有校验都在改写 session 之前完成，任一校验失败时会话保持原样。
         options 中未出现的项沿用会话当前值。
@@ -835,7 +803,6 @@ class SessionService:
             extra["model_provider_override"] = values.provider_override
             session.extra = extra
         session.model_provider_id = values.model_provider_id
-        session.mode_slug = values.mode_slug
         session.thinking_effort = values.thinking_effort
         self.db.flush()
 
@@ -1083,8 +1050,7 @@ class SessionService:
     ) -> MessagePreview:
         """发言提交前的读（§8.1）：按准入同样的规则校验目标会话与模型选项，算出本次发言生效的模型选项，不写库。
 
-        动作层据此在事务之外校验模型配置、决定是否执行 UserPromptSubmit（极速模式不执行）；随后的准入写按同样的
-        规则复检并写入。session_id 为空表示准入时才建的新会话（Workflow）；Agent 与 Team 的新会话已由
+        动作层据此在事务之外校验模型配置、执行 UserPromptSubmit；随后的准入写按同样的规则复检并写入。session_id 为空表示准入时才建的新会话（Workflow）；Agent 与 Team 的新会话已由
         open_for_message 先建好。
         """
         session = self._message_target(
@@ -1096,7 +1062,6 @@ class SessionService:
             workspace_id,
             model_options or {},
             workflow_id=workflow_id,
-            team_definition_id=team_definition_id,
         )
         view = None
         extra: dict[str, Any] = {}
@@ -1108,7 +1073,6 @@ class SessionService:
         if view is not None:
             view = replace(
                 view,
-                mode_slug=values.mode_slug,
                 thinking_effort=values.thinking_effort,
                 model_provider_id=values.model_provider_id,
                 extra=extra,
@@ -1116,7 +1080,6 @@ class SessionService:
         options = ModelOptionsView(
             workspace_id=workspace_id,
             user_id=user_id,
-            mode_slug=values.mode_slug,
             thinking_effort=values.thinking_effort,
             model_provider_id=values.model_provider_id,
             extra=dict(extra),
@@ -1240,7 +1203,7 @@ class SessionService:
     def _open_turn(self, session: SessionRecord, turn_id: UUID) -> UUID | None:
         """认领未消费输入作起始消息，建 queued 回合（会话随之派生为 running）；没有可认领的输入时返回 None。
 
-        纯队友输入在会话不收队友消息（Workflow、极速模式）、已归档或自动回合数到上限时停放（§8.4），
+        纯队友输入在会话不收队友消息（Workflow）、已归档或自动回合数到上限时停放（§8.4），
         等用户下次发言建的回合一并认领。同会话已有活跃回合时插入撞写者槽，抛 IntegrityError。
         """
         if session.lifecycle == "archived":
@@ -1331,12 +1294,11 @@ class SessionService:
         session_id: int,
         turn_id: UUID,
         *,
-        team: bool,
         stream_offset: int | None,
     ) -> RoundInputs:
         """轮次边界（§8.2）：认领未消费输入合并成一条 user 消息入史，阶段 → model，同一次提交；
-        超出限额的留给下一个边界或终态脚本。team 为 False（极速模式）时只认领用户发言。"""
-        claimed = self._claim_inputs(session_id, team=team)
+        超出限额的留给下一个边界或终态脚本。"""
+        claimed = self._claim_inputs(session_id, team=True)
         if claimed is None:
             self.repo.set_turn_phase(turn_id, "model")
             return RoundInputs(user_inputs=0, team_mails=0)

@@ -11,7 +11,7 @@
 - 同一个自建 Agent 可以用不同成员名在一个 Team 里出现多次，成员名在 Team 内唯一。
 - 名单成员被关停后，lead 给它发普通消息即复活（改回 working），仍只限名单内。
 - 自建 Agent 当队友时自动补协作工具：SendMessage、TeamList、ListMessages、TaskGet、TaskList、TaskUpdate。
-- Team 会话禁用极速模式（队友激活在极速模式下解析失败）。
+- Team 会话禁用极速模式（队友激活在极速模式下解析失败）。极速模式已删除（迁移 0044），此条不再适用。
 
 ## 2. 命名
 

@@ -88,7 +88,6 @@ async def test_stop_running_turn_whose_lease_expired_before_resume(env) -> None:
             begin_turn_round,
             env.session_id,
             first.turn_id,
-            True,
             offset=None,
         )
     later = _ScriptedLLM()

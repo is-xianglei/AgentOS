@@ -597,7 +597,7 @@ async def test_message_admission_and_cancel_hold_no_transaction(
 
     sent = await http.client.post(
         "/api/sessions/messages",
-        json={"session_id": session_id, "content": "你好", "mode_slug": "standard"},
+        json={"session_id": session_id, "content": "你好", "thinking_effort": "fast"},
         headers=_bearer(account),
     )
     assert sent.status_code == 200, sent.text

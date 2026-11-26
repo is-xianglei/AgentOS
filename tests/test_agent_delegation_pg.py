@@ -204,9 +204,9 @@ async def test_runtime_injects_catalog_only_for_lead_session(pg) -> None:
         SessionGateway(pg.db), user_id=pg.user_id, workspace_id=pg.workspace_id, llm=_FakeLLM()
     )
 
-    await runtime._configure_agent(SimpleNamespace(agent_id=None, mode_slug="standard"))
+    await runtime._configure_agent(SimpleNamespace(agent_id=None))
     lead_catalog = runtime.configuration.delegate_catalog
-    await runtime._configure_agent(SimpleNamespace(agent_id=reviewer.id, mode_slug="standard"))
+    await runtime._configure_agent(SimpleNamespace(agent_id=reviewer.id))
 
     assert lead_catalog == f"- agent_id={reviewer.id} 名称:审稿人 描述:审稿人的描述 工具:Read"
     # 绑定了自建 Agent 的会话不注入目录。
@@ -219,7 +219,7 @@ async def test_runtime_without_enabled_agents_injects_no_catalog(pg) -> None:
         SessionGateway(pg.db), user_id=pg.user_id, workspace_id=pg.workspace_id, llm=_FakeLLM()
     )
 
-    await runtime._configure_agent(SimpleNamespace(agent_id=None, mode_slug="standard"))
+    await runtime._configure_agent(SimpleNamespace(agent_id=None))
 
     assert runtime.configuration.delegate_catalog is None
 

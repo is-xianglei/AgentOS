@@ -87,9 +87,7 @@ class LeadToolExecutor:
         self._workspace_id = workspace_id
 
     async def active_plan(self) -> str | None:
-        """进行中的计划正文（读已提交的数据）；极速模式没有 Plan Mode。"""
-        if self._configuration.turbo:
-            return None
+        """进行中的计划正文（读已提交的数据）。"""
         return await self._uow.read(read_active_plan, self._session_id)
 
     async def execute(

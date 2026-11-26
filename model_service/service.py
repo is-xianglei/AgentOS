@@ -13,11 +13,7 @@ from sqlalchemy.orm import Session
 from core.errors import AgentException
 from database.integrity import unique_conflicts
 from model_service.models import ModelProviderRecord, ModelRoleRecord
-from model_service.policy import (
-    MODES,
-    fast_capabilities,
-    reasoning_capabilities,
-)
+from model_service.policy import fast_capabilities, reasoning_capabilities
 from model_service.repository import ModelServiceRepository
 from model_service.schemas import (
     ModelProviderInput,
@@ -484,24 +480,19 @@ class ModelService:
                 }
             )
 
-        # 没有可用主模型时，不承诺思考档位和极速模式。
+        # 没有可用主模型时，不承诺思考档位，快速档位按模型默认行为提示。
         if main is not None:
             main_reasoning = reasoning_capabilities(main.extra_config)
             main_fast = fast_capabilities(main.provider, main.extra_config)
         else:
             main_reasoning = reasoning_capabilities({})
-            main_fast = {
-                "supports_fast": False,
-                "turbo_supported": False,
-                "fast_behavior": "model_default",
-            }
+            main_fast = {"fast_behavior": "model_default"}
 
         return {
             "main_provider_id": main.provider_id if main else None,
             "workflow_provider_id": workflow.provider_id if workflow else None,
             "allow_model_switch": True,
             "models": models,
-            "modes": MODES,
             **main_reasoning,
             **main_fast,
         }

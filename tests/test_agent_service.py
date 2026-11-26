@@ -83,8 +83,8 @@ def _service(calls: _Calls) -> AgentService:
         ({"agent_id": 3}, {"agent_id": 3}),
         ({"agent_id": 3, "model_options": {}}, {"agent_id": 3}),
         (
-            {"model_options": {"mode_slug": "turbo"}},
-            {"agent_id": None, "model_options": {"mode_slug": "turbo"}},
+            {"model_options": {"thinking_effort": "high"}},
+            {"agent_id": None, "model_options": {"thinking_effort": "high"}},
         ),
     ],
 )

@@ -581,9 +581,9 @@ class LeadExecution:
         if result.suspended:
             return
         assert result.completed_message_id is not None
-        # 极速模式与自动回合不写入记忆：自动回合的起始消息是队友消息摘要，不是用户的话。
+        # 自动回合不写入记忆：自动回合的起始消息是队友消息摘要，不是用户的话。
         memory: MemoryProvider | None = None
-        if not self.configuration.turbo and start.turn.origin == "user":
+        if start.turn.origin == "user":
             memory = self.memory
         ticket = await self.uow.write(
             self.terminal,

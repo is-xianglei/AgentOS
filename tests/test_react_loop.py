@@ -48,7 +48,7 @@ class _RecordingPolicy(LoopPolicy[str]):
         self.calls: list[str] = []
 
     async def before_round(self, loop_round: LoopRound) -> None:
-        self.calls.append(f"before:{loop_round.index}:{loop_round.is_last}")
+        self.calls.append(f"before:{loop_round.index}")
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         self.calls.append(f"load:{loop_round.index}")
@@ -126,12 +126,12 @@ async def test_no_tool_calls_ends_the_loop() -> None:
 
     assert result == "answer:完成"
     assert policy.calls == [
-        "before:0:False",
+        "before:0",
         "load:0",
         "record:0",
         "tools:0:1",
         "flush",
-        "before:1:False",
+        "before:1",
         "load:1",
         "record:1",
         "no_tools:1",
@@ -147,12 +147,12 @@ async def test_exhausting_rounds_goes_to_on_exhausted() -> None:
 
     assert result == "truncated"
     assert policy.calls == [
-        "before:0:False",
+        "before:0",
         "load:0",
         "record:0",
         "tools:0:1",
         "flush",
-        "before:1:True",
+        "before:1",
         "load:1",
         "record:1",
         "tools:1:1",
@@ -169,7 +169,7 @@ async def test_suspending_tool_phase_aborts_immediately() -> None:
 
     assert result == "suspended"
     # 中止前照常刷新本轮写入，之后不再调模型、不进收尾。
-    assert policy.calls == ["before:0:False", "load:0", "record:0", "tools:0:2", "flush"]
+    assert policy.calls == ["before:0", "load:0", "record:0", "tools:0:2", "flush"]
     assert len(step.replies) == 1
 
 
@@ -181,11 +181,11 @@ async def test_continuation_without_tools_counts_as_a_round() -> None:
 
     assert result == "answer:终稿"
     assert policy.calls == [
-        "before:0:False",
+        "before:0",
         "load:0",
         "record:0",
         "no_tools:0",
-        "before:1:True",
+        "before:1",
         "load:1",
         "record:1",
         "no_tools:1",

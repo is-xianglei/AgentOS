@@ -18,7 +18,6 @@ from harness.domain.prompts.lead import (
     LEAD_SYSTEM_PROMPT,
     MEMORY_CATALOG_HEADER,
     SKILLS_CATALOG_HEADER,
-    TURBO_PROMPT,
     render_environment,
 )
 from harness.domain.prompts.memory import MEMORY_TRUST_RULES
@@ -34,7 +33,6 @@ class Assistant:
     （目录是否为空、会话是否带指令），不靠在消息里搜关键词。
     memory 只用 instruction（记忆目录）；message_prefix 由会话加载按本轮起始消息 ID 拼进
     messages，角色不再重复拼接。plan_content 为 None 表示不在 Plan Mode，空串表示计划尚未写入。
-    turbo 为 True 时整段系统提示换成极速提示，其余字段一律不用。
     """
 
     cwd: str
@@ -42,12 +40,11 @@ class Assistant:
     skills_catalog: str | None = None
     # 可委派的自建 Agent 目录；只有未绑定自建 Agent 的默认 Agent 会传入。
     delegate_catalog: str | None = None
-    # Team 会话的成员名单（成员名与角色）；整个会话不变，只有 Team 会话的非极速回合会传入。
+    # Team 会话的成员名单（成员名与角色）；整个会话不变，只有 Team 会话的回合会传入。
     team_roster: str | None = None
     session_prompt: str | None = None
     memory: MemoryRecall | None = None
     plan_content: str | None = None
-    turbo: bool = False
 
     def instruction(self) -> tuple[PromptBlock, ...]:
         """组装带缓存断点的系统指令块。
@@ -56,8 +53,6 @@ class Assistant:
         迭代复用完整系统指令）。Plan 正文随计划编辑而变，属易失段，不设断点，以免击穿前两段的
         缓存前缀。断点如何落成各家 SDK 形状由客户端编码决定，不支持缓存的 provider 忽略该标志。
         """
-        if self.turbo:
-            return (PromptBlock(text=TURBO_PROMPT),)
         # 段文案多以换行结尾（如 LEAD_SYSTEM_PROMPT），拼接前逐段 strip，保证段间恰好一个空行。
         stable = "\n\n".join(section.strip() for section in self._stable_sections())
         blocks = [PromptBlock(text=stable, cache_breakpoint=True)]

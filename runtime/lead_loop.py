@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.config import settings
-from core.errors import AgentException
 from core.events import MAIN, RuntimeEvent, StreamEvent
 from harness.app.loop import (
     LoopExit,
@@ -33,7 +32,6 @@ from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage, tool_use_ids
 from harness.domain.roles.assistant import Assistant
-from model_service.policy import TURBO_MAX_ITERATIONS
 from runtime.calls import write_reserved
 from runtime.scripts.turn import (
     SuspendedInteraction,
@@ -67,7 +65,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
     """主 Agent 的循环策略：上下文每轮经读脚本加载并按需压缩，每一步经执行体的工作单元落库。
 
     没有工具调用时先跑 Stop hook（可要求续跑一轮）；工具阶段经执行体的工具执行者执行，可能挂起等待
-    人工交互；用完轮次后不带工具再调一次收尾，极速模式改为抛中文异常。回合级的工具预算、角色与
+    人工交互；用完轮次后不带工具再调一次收尾。回合级的工具预算、角色与
     「LLM调用开始/完成」「回合结束」观测日志都在这里。
     """
 
@@ -95,7 +93,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._budget = budget
         self._assembler = assembler
         self._step = step
-        self._turbo = execution.configuration.turbo
         # 观测用计时与轮次计数，仅供日志使用，不参与业务控制流。
         self._started = time.perf_counter()
         self._rounds = 0
@@ -107,7 +104,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
     async def before_round(self, loop_round: LoopRound) -> None:
         # 轮次边界：认领运行中追加的用户发言与 lead 收件（合计至多 20 条、2 万字）合并成一条用户消息入史，
-        # 阶段推进到 model，同一次提交；一经认领即在历史里，回合失败、取消都不重投递。极速模式不收队友消息。
+        # 阶段推进到 model，同一次提交；一经认领即在历史里，回合失败、取消都不重投递。
         # 认领到用户发言时提交后发 input_claimed，它的 offset 预先留好、同时记作入史消息的落库水位（§13.2、P3）。
         execution = self._execution
         claimed = await write_reserved(
@@ -117,7 +114,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             begin_turn_round,
             self._session_id,
             self._turn.id,
-            not self._turbo,
         )
         if claimed.user_inputs:
             logger.info(
@@ -139,8 +135,8 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             )
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
-        # 极速模式不压缩；只压缩当前 Turn 之前的历史，原始请求和本轮工具轨迹始终完整保留。
-        self._context = await self._load_messages(compact=not self._turbo)
+        # 只压缩当前 Turn 之前的历史，原始请求和本轮工具轨迹始终完整保留。
+        self._context = await self._load_messages()
         self._round_settings = self._configuration.round_settings(self._session)
         self._rounds += 1
         round_model = self._configuration.llm_attribution(self._round_settings)[1]
@@ -155,12 +151,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
                 "msg_count": len(self._context),
             },
         )
-        # 极速模式最后一轮不给工具，迫使模型直接作答。
-        if self._turbo and loop_round.is_last:
-            round_tools = self._tools.only()
-        else:
-            round_tools = self._tools
-        context = self._role.context(messages_from_rows(self._context), round_tools.to_specs())
+        context = self._role.context(messages_from_rows(self._context), self._tools.to_specs())
         return ModelRequest(context=context, settings=self._round_settings)
 
     async def record_assistant(self, loop_round: LoopRound, reply: StepResult) -> None:
@@ -184,10 +175,8 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         reply: StepResult,
     ) -> LoopExit[TurnLoopResult] | None:
         # Stop:回合即将结束时触发。hook 可返回 continuation 强制续跑
-        # (作为一条 user 消息注入),否则正常结束本回合。极速模式不触发。
-        continuation = None
-        if not self._turbo:
-            continuation = await self._execution.stop_hooks(self._context)
+        # (作为一条 user 消息注入),否则正常结束本回合。
+        continuation = await self._execution.stop_hooks(self._context)
         if continuation is None:
             return LoopExit(await self._finish())
         # 续跑的 user 消息落库时阶段回到 model：此后中断从已落库的历史重新发起本轮调用。
@@ -226,28 +215,24 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
     async def on_exhausted(self) -> TurnLoopResult:
         # 达到轮数上限:禁用工具最后调一次 LLM,产出最终答复(优雅降级)。
-        if self._turbo:
-            raise AgentException.message("极速模式已达到模型调用上限，请切换标准模式继续")
         self._assistant_message_id = await self._finalize_without_tools()
         self._stop_reason = self._assembler.last_result.stop_reason or "max_iterations"
         return await self._finish()
 
-    async def _load_messages(self, *, compact: bool) -> list[dict[str, Any]]:
-        """加载本轮上下文：可压缩的历史在前，本轮消息在后；compact 为 True 时先压缩历史。"""
+    async def _load_messages(self) -> list[dict[str, Any]]:
+        """加载本轮上下文：可压缩的历史在前（按需先压缩），本轮消息在后。"""
         execution = self._execution
         context = await execution.uow.read(
             load_turn_context, self._turn.id, self._rendered_memories
         )
         # 本回合已落库的工具调用（恢复人工交互、续跑时含此前的）占用的 ID 不再分给模型的新调用。
         self._assembler.tool_ids.reserve(tool_use_ids(context.current))
-        history = context.history
-        if compact:
-            history = await execution.compaction.maybe_compact(
-                self._session_id,
-                history,
-                through_message_id=context.through_message_id,
-                save=self._snapshot_saver(context.snapshot_id),
-            )
+        history = await execution.compaction.maybe_compact(
+            self._session_id,
+            context.history,
+            through_message_id=context.through_message_id,
+            save=self._snapshot_saver(context.snapshot_id),
+        )
         return history + context.current
 
     def _snapshot_saver(self, base_snapshot_id: int | None) -> Any:
@@ -292,7 +277,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         沿用同一装配器,使收尾这次调用的块 index 接在前面的块之后,不从 0 重来。
         """
         round_settings = self._configuration.round_settings(self._session)
-        context = await self._load_messages(compact=True)
+        context = await self._load_messages()
         reply = await self._step.run(
             self._role.final_context(messages_from_rows(context)),
             round_settings,
@@ -361,38 +346,22 @@ async def run_lead_turn(
         )
 
     workspace_id = execution.run.workspace_id
-    # 极速模式跳过 skill、记忆、Plan Mode、上下文压缩与 Stop hook，只用固定提示词。
-    turbo = configuration.turbo
 
     # skill catalog 每次 run 取一次缓存复用(仅主代理注入,§15.2):进 for 循环前取一次,
     # 循环内各轮共用,避免每轮 loop 都打 DB。
-    if turbo:
-        skills_catalog = ""
-    else:
-        skills_catalog = await execution.uow.read(
-            read_skill_catalog, workspace_id, configuration.skill_ids
-        )
-    # 可委派 Agent 目录与 Team 名单已在回合配置的 lead 分支加载;极速模式没有 Agent 与团队工具,不注入。
-    if turbo:
-        delegate_catalog = None
-        team_roster = None
-    else:
-        delegate_catalog = configuration.delegate_catalog
-        team_roster = configuration.team_roster
-
-    if turbo:
-        memory_recall = None
-    else:
-        # 召回自管：已冻结直接读回（续跑幂等），否则事务外选择、带围栏冻结写，提交后子代理可继承。
-        memory_recall = await execution.memory.recall(
-            TurnRef(
-                workspace_id=turn.workspace_id,
-                user_id=turn.user_id,
-                session_id=turn.session_id,
-                turn_id=turn.id,
-            ),
-            execution.recall_fence,
-        )
+    skills_catalog = await execution.uow.read(
+        read_skill_catalog, workspace_id, configuration.skill_ids
+    )
+    # 召回自管：已冻结直接读回（续跑幂等），否则事务外选择、带围栏冻结写，提交后子代理可继承。
+    memory_recall = await execution.memory.recall(
+        TurnRef(
+            workspace_id=turn.workspace_id,
+            user_id=turn.user_id,
+            session_id=turn.session_id,
+            turn_id=turn.id,
+        ),
+        execution.recall_fence,
+    )
     rendered_memories = None
     if memory_recall is not None:
         # 正文由会话加载拼到本轮起始的用户消息前面，目录由角色放进系统提示末段。
@@ -411,12 +380,12 @@ async def run_lead_turn(
         cwd=str(Path.cwd()),
         today=date.today(),
         skills_catalog=skills_catalog,
-        delegate_catalog=delegate_catalog,
-        team_roster=team_roster,
+        # 可委派 Agent 目录与 Team 名单已在回合配置的 lead 分支加载。
+        delegate_catalog=configuration.delegate_catalog,
+        team_roster=configuration.team_roster,
         session_prompt=session_prompt,
         memory=memory_recall,
         plan_content=active_plan,
-        turbo=turbo,
     )
     step = AgentStep(configuration.require_model().client, assembler, execution.bus.emit)
     # 一次 Turn 内跨所有 LLM 回合共享工具预算；恢复人工交互时由调用方传入
@@ -435,8 +404,4 @@ async def run_lead_turn(
         assembler=assembler,
         step=step,
     )
-    if turbo:
-        iterations = TURBO_MAX_ITERATIONS
-    else:
-        iterations = settings.max_tool_iterations
-    return await run_react_loop(policy, step, max_rounds=iterations)
+    return await run_react_loop(policy, step, max_rounds=settings.max_tool_iterations)

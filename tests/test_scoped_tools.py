@@ -281,14 +281,10 @@ def _main_runtime(
     return runtime
 
 
-async def _start_turn(world: _World, content: str, *, mode_slug: str = "standard") -> Any:
+async def _start_turn(world: _World, content: str) -> Any:
     """请求阶段的准入：经内存存储建会话与轮次。"""
-    session = world.store.sessions.get(_SESSION_ID)
-    if session is None:
-        session = world.store.create_session(
-            _SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID
-        )
-    session.mode_slug = mode_slug
+    if _SESSION_ID not in world.store.sessions:
+        world.store.create_session(_SESSION_ID, workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
     admission = await world.store.admit_message(_SESSION_ID, content, _USER_ID, _WORKSPACE_ID)
     # 调度器认领 queued 回合时取得的租约：执行体与恢复前半段按它隔离。
     await world.store.claim_turn_lease(admission.turn_id, _OWNER, 30)
@@ -316,7 +312,6 @@ _ALL_SCOPED = (_GH_ISSUE, _GH_PR, _JIRA)
     ("binding", "expected"),
     [
         (ToolBinding.all(), [_GH_ISSUE, _GH_PR, _JIRA]),
-        (ToolBinding.none(), []),
         (ToolBinding.servers({}), []),
         (ToolBinding.servers({"mcp:github": None}), [_GH_ISSUE, _GH_PR]),
         (ToolBinding.servers({"mcp:github": ["mcp__github__list_prs"]}), [_GH_PR]),
@@ -352,7 +347,7 @@ def test_tool_binding_is_value_object() -> None:
     second = ToolBinding.servers({"mcp:github": ("a", "b"), "mcp:jira": None})
 
     assert first == second and hash(first) == hash(second)
-    assert ToolBinding.all() != ToolBinding.none()
+    assert ToolBinding.all() != ToolBinding.servers({})
     assert _PLATFORM.get("Read").source is None
     assert ScopedGrant(tools=_ALL_SCOPED, visible=frozenset({_JIRA.name})).visible_tools() == (
         _JIRA,
@@ -473,7 +468,7 @@ async def _resolved(*tools: Any) -> ResolvedScope:
 
 
 def _session(**overrides: Any) -> Any:
-    values = {"agent_id": None, "mode_slug": "standard", "model_name": None}
+    values = {"agent_id": None, "model_name": None}
     return SimpleNamespace(**{**values, **overrides})
 
 
@@ -499,17 +494,12 @@ async def test_lead_sees_scoped_tools_after_builtin_tools(monkeypatch: pytest.Mo
     assert _JIRA.name not in configuration.tools_for_mode(True).names
 
 
-@pytest.mark.parametrize(
-    "session",
-    [_session(mode_slug="turbo"), _session(agent_id=11)],
-    ids=["turbo", "user_agent"],
-)
-async def test_turbo_and_user_agent_do_not_see_scoped_tools(
-    session: Any, monkeypatch: pytest.MonkeyPatch
+async def test_user_agent_does_not_see_unbound_scoped_tools(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resolved = await _resolved(_JIRA)
 
-    configuration = await _configure(session, resolved, monkeypatch)
+    configuration = await _configure(_session(agent_id=11), resolved, monkeypatch)
 
     assert _JIRA.name not in configuration.tools.names
     assert _JIRA.name not in configuration.gateway.registry.names
@@ -635,18 +625,6 @@ async def test_approval_required_scoped_tool_suspends_and_resumes_after_approval
     assert world.interactions.suspension.status == "resolved"
     assert world.store.turns[turn.id].status == "completed"
     assert [_tool_names(context)[-1] for context in llm.requests] == [guarded.name] * 2
-
-
-async def test_turbo_turn_does_not_send_scoped_tools(monkeypatch: pytest.MonkeyPatch) -> None:
-    world = _World()
-    _install(monkeypatch, world, {})
-    llm = _ScriptedLLM(ModelTurnResult(text="好的。", stop_reason="end_turn"))
-    turn = await _start_turn(world, "快速回答", mode_slug="turbo")
-
-    await _main_runtime(world, llm, FakeScopedSource(_JIRA))._produce(_SESSION_ID, turn.id)
-
-    assert [_tool_names(context) for context in llm.requests] == [[]]
-    assert world.store.turns[turn.id].status == "completed"
 
 
 # ---------- 子代理：经 scoped 参数继承父执行的作用域工具 ----------

@@ -58,6 +58,9 @@ SSE 归属改造（docs/stream-attribution-design.md 第 3 节、9.3）按同一
 发起子运行的父调用 toolu_agent_1，sub_run_id 是运行记录 run-31，agent_name 为 general-purpose 与「天气」，turn_start
 带 task），journal 里与之对应的 bus.emit 的 type 随之变成 subagent_event。替身区的 MemberView 不再收 team_id、prompt
 （这两个字段只拼 TeamRef 与 Actor.task，随它们删除）。请求、工具记录、日志、返回值与 journal 的其余条目逐字不变。
+删除极速模式（会话字段 mode_slug）按同一条重新生成：被覆盖的极速分支与 mode_slug 字段本身被删除，
+main/turbo_last_round_without_tools、main/turbo_exhausted_raises 两个情况随之删去，情况的 mode_slug、turbo_tools 字段
+与会话替身的 mode_slug 一并删除；其余情况逐字不变。
 """
 
 import hashlib
@@ -230,29 +233,22 @@ class MainCase:
 
     replies 是主模型依次给出的回复；permissions 按工具名给出权限规则的判定，未列出的为 allow。
     stop_continuations 是 Stop hook 要求续跑的次数；recall 为 True 时记忆召回有结果。
-    turbo_tools 是极速模式放行的工具（现状为空，这里放开 echo，才能观察到最后一轮收起工具）。
     resume 非空时走人工交互恢复：approve / deny 恢复工具审批，answer / cancel 恢复提问。
     compaction_threshold 非空时按该阈值触发压缩。
     lead_mail 是 lead 第一个轮次边界认领到的队友消息。
     """
 
     replies: tuple[Reply, ...]
-    mode_slug: str = "standard"
     max_tool_iterations: int = 3
     permissions: dict[str, str] = field(default_factory=dict)
     stop_continuations: int = 0
     recall: bool = False
-    turbo_tools: tuple[str, ...] = ()
     resume: str | None = None
     compaction_threshold: int | None = None
     lead_mail: tuple[Mail, ...] = ()
 
 
 _TOOL_ROUND = "tool_use"
-_TURBO_ECHOES = tuple(
-    Reply(calls=(_echo(f"t{index}", f"第{index}轮"),), stop_reason=_TOOL_ROUND)
-    for index in range(1, 5)
-)
 
 MAIN_CASES: dict[str, MainCase] = {
     "direct_answer": MainCase(replies=(Reply(text="北京今天晴。", thinking="直接回答即可"),)),
@@ -278,14 +274,6 @@ MAIN_CASES: dict[str, MainCase] = {
             Reply(calls=(_echo("e2", "二"),), stop_reason=_TOOL_ROUND),
             Reply(text="收尾回答。", stop_reason=None),
         ),
-    ),
-    "turbo_last_round_without_tools": MainCase(
-        mode_slug="turbo",
-        turbo_tools=("echo",),
-        replies=(*_TURBO_ECHOES[:3], Reply(text="极速回答。")),
-    ),
-    "turbo_exhausted_raises": MainCase(
-        mode_slug="turbo", turbo_tools=("echo",), replies=_TURBO_ECHOES
     ),
     "suspend_permission_ask": MainCase(
         permissions={"Weather": "ask"},
@@ -1506,7 +1494,6 @@ def _main_world(case: MainCase) -> _World:
         user_id=_USER_ID,
         workspace_id=_WORKSPACE_ID,
         agent_id=None,
-        mode_slug=case.mode_slug,
         system_prompt="你是天气助手。",
         model_name=None,
         model_provider_id=None,
@@ -1742,7 +1729,6 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
         fakes.resume = _RESUMES[case.resume]
     fakes.mail_batches = [case.lead_mail]
     _install(monkeypatch, fakes, {"max_tool_iterations": case.max_tool_iterations})
-    monkeypatch.setattr("runtime.turn_config.TURBO_ALLOWED_TOOLS", case.turbo_tools)
     monkeypatch.setattr("runtime.agent.write_detached_run_end", _detached_end(world))
     runtime = _main_runtime(case, world)
     result: Any = None

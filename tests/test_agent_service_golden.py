@@ -23,6 +23,9 @@ SSE 跟随多收一个读入口（探测用的读脚本），替身忽略它；�
 successor_turn_id（收尾的同一事务建出的后继回合），暂停点取消另增与轮次取消一致的 session_status；轮次取消的终态替身
 补上 successor_turn_id，暂停点取消的运行时替身随运行时改为交回「暂停点 + 轮次终态」（暂停点字段与原替身相同）。
 只有 cancel_turn/ok 与 cancel_interaction/ok 的响应体多出这些字段。
+删除极速模式（会话字段 mode_slug）按同一条重新生成：mode_slug 字段本身被删除，「情况」区三个模型选项情况
+（send/model_options_partial、send/model_options_explicit_defaults、send/model_options_all_on_existing_session）的
+请求体去掉 mode_slug，记账里 AgentRuntime.start 的 model_options 随之少 mode_slug 键；其余情况逐字不变。
 """
 
 import hashlib
@@ -137,11 +140,9 @@ CASES: dict[str, Case] = {
         session=_AGENT_SESSION,
     ),
     # 模型选项：只透传客户端显式提交的字段，显式提交默认值或 null 也算提交。
-    "send/model_options_partial": Case(
-        _SEND, {"content": "你好", "mode_slug": "turbo", "thinking_effort": "high"}
-    ),
+    "send/model_options_partial": Case(_SEND, {"content": "你好", "thinking_effort": "high"}),
     "send/model_options_explicit_defaults": Case(
-        _SEND, {"content": "你好", "model_provider_id": None, "mode_slug": "standard"}
+        _SEND, {"content": "你好", "model_provider_id": None}
     ),
     "send/model_options_all_on_existing_session": Case(
         _SEND,
@@ -149,7 +150,6 @@ CASES: dict[str, Case] = {
             "session_id": _SESSION_ID,
             "content": "继续",
             "model_provider_id": "provider-a",
-            "mode_slug": "standard",
             "thinking_effort": "max",
         },
         session=_PLAIN,

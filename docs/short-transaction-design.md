@@ -658,6 +658,7 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
   上下文（`SessionRepository.input_contexts`），追加在各自入史的那条 user 消息之后（一条消息认领多条输入时按到达先后、段间空一行），
   只进本回合的请求，之后的回合把它们当历史、不再拼；续跑不再执行 hook，挂起的续跑状态也不再冻结附加上下文。Workflow 会话与
   队友消息触发的自动回合不执行（与之前一致）。hook 现在没有拦截能力（HookOutcome.block 只用于 PreToolUse）。
+  极速模式已删除（迁移 0044），上文「极速模式不执行」不再适用。
   **第 9 步前置修正**：前置提交让新会话首条发言的 `HookContext.session_id` 为 None，把判空推给每个 hook 作者，削弱了「所有事件
   都带归属会话」的契约。改为新会话先由写脚本 `runtime/scripts/admission.py` 的 `open_session` 建会话并提交（Team 会话先取名单、
   同一事务预建运行时团队与 idle 成员，不可用时报错、不建会话），拿到会话 ID 后再按上面的顺序读目标、在事务外执行 hook、入队；
@@ -696,7 +697,7 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 
 1. 插入输入；
 2. `SELECT 活跃轮次 … FOR KEY SHARE`：有 → 结束，它必然认领这条输入；
-3. 没有 → 判断准入（Workflow 会话不收队友消息、极速模式不收队友消息、纯队友输入且自动回合到上限 → 停放，结束）；
+3. 没有 → 判断准入（Workflow 会话不收队友消息、极速模式不收队友消息（该模式已删除）、纯队友输入且自动回合到上限 → 停放，结束）；
    在 SAVEPOINT 里认领输入建起始消息、插入 queued 轮次；撞部分唯一索引 → 回滚到 SAVEPOINT，回到第 2 步（至多 3 次，否则抛错）；
 4. 返回 `Outcome(value=提交结果, wake=[新轮次])`。
 
@@ -745,7 +746,7 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 - 删除 `sessions.auto_turns_since_user`（`session/models.py:68-73`）：计数是回合与输入两张表的函数，存一份就要在两处同步。
 - **第 7 步已实现**：`SessionRepository.team_turns_since_user`，「最近一次用户输入」取 session_inputs 与 origin=user 回合的创建时间
   较晚者（第 7 步之前的会话没有输入记录）；列已在第 12 步删除（迁移 0041）。停放只针对纯队友输入：有排队的用户发言时队友消息
-  一并认领；Workflow 会话、极速模式、已归档会话不收队友消息。
+  一并认领；Workflow 会话、极速模式（已删除，迁移 0044）、已归档会话不收队友消息。
 
 ### 8.5 用户发言撞上运行中的回合
 

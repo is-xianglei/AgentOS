@@ -166,7 +166,7 @@ class TeamRuntime:
         except LeaseLostError:
             raise
         except Exception as exc:
-            # 配置解析不出（如极速模式、模型缺配置）：按激活失败收尾，否则成员一直 working 会被反复续跑。
+            # 配置解析不出（如模型缺配置）：按激活失败收尾，否则成员一直 working 会被反复续跑。
             logger.exception(
                 "队友激活的运行边界解析失败",
                 extra={"session_id": claim.session_id, "activation_id": str(claim.activation_id)},

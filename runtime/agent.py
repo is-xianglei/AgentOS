@@ -123,7 +123,7 @@ class AgentRuntime:
         self.requests = requests
         self.hints = hints
         self.leases = leases
-        # 按会话配置之前的回合配置：默认 Agent、标准模式；注入客户端时模型取客户端自带的默认参数。
+        # 按会话配置之前的回合配置：默认 Agent；注入客户端时模型取客户端自带的默认参数。
         model = None
         if llm is not None:
             model = ResolvedModel.from_client(llm)
@@ -262,12 +262,10 @@ class AgentRuntime:
         # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。读完即结束，不夹在写里。
         if self.llm is None:
             await self._configure_agent(preview.session)
-        additional_context = None
-        if preview.options.mode_slug != "turbo":
-            # UserPromptSubmit 在事务之外（§8.1）：hook 可能要等外部服务。极速模式不执行。
-            additional_context = await apply_user_prompt_hooks(
-                target.session_id, UserMessage(text=user_content).text
-            )
+        # UserPromptSubmit 在事务之外（§8.1）：hook 可能要等外部服务。
+        additional_context = await apply_user_prompt_hooks(
+            target.session_id, UserMessage(text=user_content).text
+        )
         admitted = await self.requests.write(
             None, admit_message, target, user_content, additional_context
         )
@@ -282,9 +280,9 @@ class AgentRuntime:
     ) -> TeammateLaunch:
         """队友一次激活的运行边界：按会话当前的 lead 配置解析，与 lead 回合继承给队友的规则一致。
 
-        工具名单取 lead 本回合的工具集（不按 Plan Mode 裁剪），作用域工具按成员规格继承；
-        极速模式没有工具，不能运行队友。agent_id 非空表示 Team 名单里的自建 Agent：规格由 Agent
-        运行配置构造（每次激活现读，Agent 修改后下次激活生效，停用或删除时按激活失败收尾），
+        工具名单取 lead 本回合的工具集（不按 Plan Mode 裁剪），作用域工具按成员规格继承。
+        agent_id 非空表示 Team 名单里的自建 Agent：规格由 Agent 运行配置构造（每次激活现读，
+        Agent 修改后下次激活生效，停用或删除时按激活失败收尾），
         Skill 白名单取 Agent 绑定，作用域工具取 Agent 绑定再收窄到 lead 名单，与委派自建 Agent 一致。
         """
         if self.user_id is None or self.workspace_id is None:
@@ -293,8 +291,6 @@ class AgentRuntime:
         resolved = await self._resolve_scope()
         source = await self._read()(read_teammate_source, session_id, self.workspace_id, agent_id)
         await self._configure_agent(source.session, resolved)
-        if self.configuration.turbo:
-            raise AgentException.message("极速模式不能运行团队成员，请切换标准模式后再给它发消息")
         parent_names = self.configuration.tools.names
         grant = self.configuration.gateway.scoped
         if source.agent is not None:

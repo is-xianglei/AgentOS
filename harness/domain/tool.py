@@ -443,7 +443,7 @@ class ToolScope:
 
 @dataclass(frozen=True)
 class ToolBinding:
-    """本回合可见哪些作用域工具，只经 all()、servers()、none() 三个工厂方法构造。
+    """本回合可见哪些作用域工具，只经 all()、servers() 两个工厂方法构造。
 
     grants 为 None 表示全部可见；否则每项是（工具来源 ``Tool.source``，可见工具名），
     工具名为 None 表示该来源的全部工具。工具名是模型可见名：MCP 原名由构造方用
@@ -467,11 +467,6 @@ class ToolBinding:
             else:
                 items.append((source, frozenset(names)))
         return cls(grants=tuple(items))
-
-    @classmethod
-    def none(cls) -> ToolBinding:
-        """不加载作用域工具（极速模式、编排器等）。"""
-        return cls(grants=())
 
 
 @dataclass(frozen=True)

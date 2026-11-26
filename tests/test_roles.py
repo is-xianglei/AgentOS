@@ -9,10 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from harness.domain.context import Context, PromptBlock, ToolSpec
+from harness.domain.context import Context, ToolSpec
 from harness.domain.memory import MemoryRecall
 from harness.domain.messages import AssistantMessage, TextBlock, ToolResult, UserMessage
-from harness.domain.prompts.lead import TURBO_PROMPT
 from harness.domain.prompts.memory import MEMORY_TRUST_RULES
 from harness.domain.roles.assistant import Assistant
 from harness.domain.roles.compactor import Compactor
@@ -78,10 +77,6 @@ def test_assistant_without_plan_or_memory_has_single_block() -> None:
 
     assert blocks == (blocks[0],)
     assert blocks[0].cache_breakpoint is True
-
-
-def test_assistant_turbo_replaces_whole_instruction() -> None:
-    assert _assistant(turbo=True).instruction() == (PromptBlock(text=TURBO_PROMPT),)
 
 
 def test_assistant_final_context_has_no_tools() -> None:

@@ -1,4 +1,4 @@
-"""对话模式与思考档位的统一策略。"""
+"""思考档位的统一策略。"""
 
 from typing import Any
 
@@ -6,29 +6,6 @@ from core.errors import AgentException
 
 REASONING_KEYS = ("low", "medium", "high", "xhigh", "max")
 LEGACY_LEVELS = [{"key": key, "value": key} for key in ("medium", "high", "max")]
-MODES = [
-    {
-        "slug": "standard",
-        "name": "标准模式",
-        "description": "完整工具能力，按需思考",
-        "icon": "message-circle",
-        "sort_order": 0,
-        "thinking_locked": False,
-        "default_thinking_effort": "fast",
-    },
-    {
-        "slug": "turbo",
-        "name": "极速模式",
-        "description": "快速直接回答，不执行代码或写入文件",
-        "icon": "zap",
-        "sort_order": 1,
-        "thinking_locked": True,
-        "default_thinking_effort": "fast",
-    },
-]
-TURBO_MAX_ITERATIONS = 4
-# 当前目录没有真实检索工具，Weather 为占位实现；极速仅回答已有上下文。
-TURBO_ALLOWED_TOOLS: tuple[str, ...] = ()
 
 
 def validate_reasoning_config(extra: dict[str, Any], provider_type: str) -> None:
@@ -78,7 +55,7 @@ def validate_reasoning_config(extra: dict[str, Any], provider_type: str) -> None
 def resolve_thinking_protocol(provider: str, extra: dict[str, Any]) -> str:
     """确定开关思考所用的参数协议：优先用显式配置，否则按供应商推断。
 
-    极速能力判断和客户端构造必须使用同一套推断规则，因此集中在这里。
+    快速档位的能力判断和客户端构造必须使用同一套推断规则，因此集中在这里。
     """
     configured = extra.get("thinking_protocol")
     if configured:
@@ -91,17 +68,16 @@ def resolve_thinking_protocol(provider: str, extra: dict[str, Any]) -> str:
 
 
 def fast_capabilities(provider: str, extra: dict[str, Any]) -> dict[str, Any]:
-    """原生 reasoning_effort 未声明关闭映射时，不承诺极速模式可用。"""
+    """快速档位的实际行为：前端据此提示 fast 档是关闭思考（disabled）还是沿用模型默认（model_default）。
+
+    原生 reasoning_effort 协议未声明 none 映射时关不掉思考。
+    """
     protocol = resolve_thinking_protocol(provider, extra)
     # Anthropic 和非 openai 协议都能显式关闭思考；openai 协议需要配置 none 映射才能关闭。
     disabled = provider == "anthropic" or protocol != "openai" or (
         extra.get("fast_reasoning_effort") == "none"
     )
-    return {
-        "supports_fast": disabled,
-        "turbo_supported": disabled,
-        "fast_behavior": "disabled" if disabled else "model_default",
-    }
+    return {"fast_behavior": "disabled" if disabled else "model_default"}
 
 
 def reasoning_capabilities(extra: dict[str, Any]) -> dict[str, Any]:
@@ -119,9 +95,9 @@ def reasoning_capabilities(extra: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def normalize_effort(extra: dict[str, Any], effort: str, mode_slug: str = "standard") -> str:
+def normalize_effort(extra: dict[str, Any], effort: str) -> str:
     """把请求的思考强度收敛到模型实际支持的档位，不支持时回落到模型默认档位。"""
-    if mode_slug == "turbo" or effort == "fast":
+    if effort == "fast":
         return "fast"
     policy = reasoning_capabilities(extra)
     if not policy["supports_reasoning_effort"]:

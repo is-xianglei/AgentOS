@@ -26,6 +26,9 @@ SubAgentRunner.run 与队友激活（prepare_activation + TeammateRunner.run）�
 补 agent_name="验收"（与 display_name 去掉 wf- 前缀一致），其余输入不变。系统指令、消息、工具与派生结果不变。
 SSE 归属改造（docs/stream-attribution-design.md）：替身区的 MemberView 不再收 team_id、prompt（这两个字段只拼 TeamRef 与
 Actor.task，随它们删除）；本测试不观测事件，EXPECTED 逐字不变。
+删除极速模式（会话字段 mode_slug）按同一条重新生成：被覆盖的极速分支与 mode_slug 字段本身被删除，
+「情况：主 Agent」区删去 main/turbo/session、main/turbo/agent 与情况的 turbo 字段，驱动不再覆盖回合配置的 mode_slug；
+其余情况逐字不变。
 """
 
 import hashlib
@@ -195,7 +198,6 @@ class MainCase:
     agent_prompt: str | None = None
     memory: MemoryRecall | None = None
     plan: str | None = None
-    turbo: bool = False
     additional_context: str | None = None
     max_tool_iterations: int = 3
     stop_continuations: int = 0
@@ -227,13 +229,6 @@ def _main_matrix() -> dict[str, MainCase]:
 
 MAIN_CASES: dict[str, MainCase] = {
     **_main_matrix(),
-    # 极速模式忽略 skills、委派目录、记忆与 Plan，只用固定提示词，也不带工具。
-    "turbo/session": MainCase(
-        skills=_SKILLS, delegate=_DELEGATE, memory=_MEMORY, plan=_PLAN_TEXT, turbo=True
-    ),
-    "turbo/agent": MainCase(
-        skills=_SKILLS, agent_prompt=_AGENT_PROMPT, memory=_MEMORY, plan=_PLAN_TEXT, turbo=True
-    ),
     "extra/session_prompt_none": MainCase(session_prompt=None),
     "extra/blank_sections": MainCase(
         skills=_BLANK,
@@ -1052,8 +1047,6 @@ async def _drive_main(case: MainCase, monkeypatch: pytest.MonkeyPatch) -> dict[s
         "tools": builtin_tool_set().only(*_MAIN_TOOLS),
         "delegate_catalog": case.delegate,
     }
-    if case.turbo:
-        overrides["mode_slug"] = "turbo"
     if case.agent_prompt is not None:
         overrides.update(agent_id=7, profile="user_agent", agent_prompt=case.agent_prompt)
     runtime.configuration = replace(runtime.configuration, **overrides)

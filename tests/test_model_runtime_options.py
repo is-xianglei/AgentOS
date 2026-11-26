@@ -18,31 +18,16 @@ from harness.adapters.models.openai_client import OpenAIClient
 from harness.adapters.models.resolver import DatabaseModelResolver
 from harness.app.ports import (
     Effort,
-    ModelEventKind,
     ModelSettings,
-    ModelStreamEvent,
-    ModelTurnResult,
     ResolvedModel,
 )
-from harness.domain.prompts.lead import TURBO_PROMPT
-from harness.domain.roles.subagent import AgentType
 from model_service.actions import build_model
 from model_service.models import ModelProviderRecord
 from model_service.service import ModelService, ProviderEndpoint
-from runtime.agent import AgentRuntime
-from runtime.subagent import SubAgentRunner
-from runtime.turn_config import TurnConfiguration
 from session.schemas import SessionRenameRequest, SessionSendMessageRequest
 from session.service import SessionService
 from runtime.scripts.turn import complete_turn
-from tests.fixtures.harness_factory import (
-    loop_unit_of_work,
-    make_agent_runtime,
-    platform_tools,
-    run_lead_loop,
-)
 from tests.fixtures.model_calls import structured, thinking_off, thinking_on
-from tests.fixtures.run_sync_session import RunSyncSession, ScriptUnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -72,7 +57,7 @@ def _db() -> SimpleNamespace:
 def _session(**kwargs):
     return SimpleNamespace(
         id=1, workspace_id=2, user_id=3, workflow_id=None, extra={},
-        model_provider_id=None, mode_slug="standard", thinking_effort="fast",
+        model_provider_id=None, thinking_effort="fast",
         **kwargs,
     )
 
@@ -82,35 +67,18 @@ def test_patch_distinguishes_default_reset_and_missing_options():
     assert SessionRenameRequest(model_provider_id=None).model_dump(exclude_unset=True) == {
         "model_provider_id": None,
     }
-    for invalid in ({}, {"mode_slug": None}, {"thinking_effort": None}):
+    for invalid in ({}, {"thinking_effort": None}):
         with pytest.raises(ValidationError):
             SessionRenameRequest(**invalid)
 
 
-async def test_turbo_rejects_native_default_before_mutating_session(monkeypatch):
-    select = Mock(return_value=_provider())
-    monkeypatch.setattr(ModelService, "select_provider", select)
-    db = _db()
-    session = _session()
-    with pytest.raises(AgentException, match="关闭思考"):
-        SessionService(db).apply_model_options(
-            session, 3, 2, {"mode_slug": "turbo", "model_provider_id": "provider-a"},
-        )
-    assert session.mode_slug == "standard" and session.model_provider_id is None
-    assert session.extra == {}
-    db.flush.assert_not_called()
-
-
-async def test_turbo_locks_fast_and_keeps_explicit_provider(monkeypatch):
-    monkeypatch.setattr(ModelService, "select_provider", Mock(
-        return_value=_provider(extra={"fast_reasoning_effort": "none"}),
-    ))
+async def test_explicit_provider_is_kept_and_marked_as_override(monkeypatch):
+    monkeypatch.setattr(ModelService, "select_provider", Mock(return_value=_provider()))
     session = _session()
     SessionService(_db()).apply_model_options(
-        session, 3, 2, {"mode_slug": "turbo", "thinking_effort": "high",
-                        "model_provider_id": "provider-a"},
+        session, 3, 2, {"thinking_effort": "fast", "model_provider_id": "provider-a"}
     )
-    assert session.thinking_effort == "fast" and session.mode_slug == "turbo"
+    assert session.thinking_effort == "fast" and session.model_provider_id == "provider-a"
     assert session.extra["model_provider_override"] is True
 
 
@@ -128,7 +96,7 @@ async def test_omitted_options_preserve_model_and_explicit_null_resets(monkeypat
     assert session.extra["model_provider_override"] is False
 
 
-async def test_workflow_uses_role_and_rejects_turbo(monkeypatch):
+async def test_workflow_uses_role(monkeypatch):
     selected = Mock(return_value=_provider())
     monkeypatch.setattr(ModelService, "select_provider", selected)
     session = _session()
@@ -136,8 +104,6 @@ async def test_workflow_uses_role_and_rejects_turbo(monkeypatch):
     service = SessionService(_db())
     service.apply_model_options(session, 3, 2, {})
     assert selected.call_args.args[3] == "workflow"
-    with pytest.raises(AgentException, match="标准模式"):
-        service.apply_model_options(session, 3, 2, {"mode_slug": "turbo"})
 
 
 def _resolved(client=None, provider_record_id=None):
@@ -201,35 +167,6 @@ async def test_environment_fast_does_not_emit_unverified_private_protocol(monkey
     )
     assert resolved.provider_record_id is None and resolved.client is client
     assert client._thinking_kwargs(resolved.settings.effort) == {}
-
-
-async def test_turbo_never_runs_teammates():
-    """极速模式没有工具，队友激活解析运行边界时直接拒绝，不会被唤醒干活。"""
-    runtime = AgentRuntime.__new__(AgentRuntime)
-    runtime.user_id, runtime.workspace_id = 3, 2
-    runtime.configuration = TurnConfiguration.for_lead(
-        None, tools=platform_tools(), subagents=None, mode_slug="turbo"
-    )
-    source = SimpleNamespace(session=_session(), latest_turn_id=None, agent=None)
-    runtime.uow = None
-    runtime.requests = SimpleNamespace(read=AsyncMock(return_value=source))
-    runtime._resolve_scope = AsyncMock()
-    runtime._configure_agent = AsyncMock()
-    with pytest.raises(AgentException, match="极速模式不能运行团队成员"):
-        await runtime.teammate_launch(1, AgentType.GENERAL_PURPOSE)
-
-
-async def test_subagent_rejects_turbo_before_resolving_client(monkeypatch):
-    session = _session()
-    session.mode_slug = "turbo"
-    monkeypatch.setattr(SessionService, "runtime_model_options", Mock(return_value=session))
-    runner = SubAgentRunner.__new__(SubAgentRunner)
-    runner._llm_injected = False
-    # 会话的模型选项经读脚本读取：替身网关在会话替身上执行脚本。
-    runner.uow = ScriptUnitOfWork(RunSyncSession())
-    runner.models = DatabaseModelResolver(ScriptUnitOfWork(RunSyncSession()).read)
-    with pytest.raises(AgentException, match="极速模式"):
-        await runner._configure_model(1, SimpleNamespace(), 2, 3)
 
 
 @pytest.mark.parametrize("protocol,enabled,effort,fast,expected", [
@@ -338,63 +275,8 @@ async def test_anthropic_structured_retry_keeps_effort_and_signed_thinking(monke
     assert retry_messages[1]["content"][0]["tool_use_id"] == "call-1"
 
 
-async def test_turbo_loop_bypasses_skills_memory_plan_compact_and_stop(monkeypatch):
-    requests = []
-
-    class _LLM:
-        provider = "openai"
-        model = "model-a"
-
-        async def stream(self, context, settings):
-            requests.append({"system_prompt": context.instruction, "tools": list(context.tools)})
-            yield ModelStreamEvent(
-                ModelEventKind.TURN_RESULT,
-                result=ModelTurnResult(text="答案", stop_reason="end_turn"),
-            )
-
-    runtime = make_agent_runtime(object(), user_id=3, workspace_id=2, llm=_LLM())
-    runtime.configuration = TurnConfiguration.for_lead(
-        None,
-        tools=platform_tools(),
-        subagents=None,
-        mode_slug="turbo",
-        model=runtime.configuration.model,
-        database_model=True,
-    )
-    memory = SimpleNamespace(recall=AsyncMock())
-    runtime.compact_service = SimpleNamespace(maybe_compact=AsyncMock())
-    stop_hooks = AsyncMock()
-    uow = loop_unit_of_work()
-    session = SimpleNamespace(id=1, system_prompt="原系统提示")
-    result = await run_lead_loop(
-        runtime,
-        session,
-        SimpleNamespace(id=uuid4(), session_id=1, user_id=3, workspace_id=2),
-        uow=uow,
-        bus=SimpleNamespace(
-            emit=AsyncMock(),
-            folded_offset=None,
-            reserve=AsyncMock(return_value=None),
-            release=AsyncMock(),
-        ),
-        memory=memory,
-        stop_hooks=stop_hooks,
-    )
-    assert not result.suspended and result.completed_message_id == 99
-    assert len(requests) == 1
-    assert requests[0]["tools"] == []
-    assert requests[0]["system_prompt"][0].text == TURBO_PROMPT
-    for call in (memory.recall, runtime.compact_service.maybe_compact, stop_hooks):
-        call.assert_not_awaited()
-    # 不读 Skill 目录与计划；极速模式的轮次边界不认领 lead 收件（只推进阶段）。
-    reads = [name for op, name, _ in uow.calls if op == "read"]
-    assert "read_skill_catalog" not in reads and "read_active_plan" not in reads
-    (boundary,) = [args for op, name, args in uow.calls if name == "begin_turn_round"]
-    assert boundary[2] is False
-
-
-def test_turbo_completes_without_enqueuing_memory(monkeypatch):
-    """极速模式完成回合：终态脚本不收记忆 Provider，记忆写入一次都不登记。"""
+def test_turn_without_memory_provider_completes_without_enqueuing(monkeypatch):
+    """不写记忆的回合（队友消息触发的自动回合）完成：终态脚本不收记忆 Provider，记忆写入一次都不登记。"""
     monkeypatch.setattr("core.config.settings.memory_extraction_enabled", True)
     enqueue = Mock()
     monkeypatch.setattr("memory.jobs.service.MemoryJobService.enqueue_extract", enqueue)

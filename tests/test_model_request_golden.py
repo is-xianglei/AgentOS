@@ -673,7 +673,7 @@ for _case_id, _endpoint, _overrides, _effort in (
 
 def _session(effort: str, *, model_name: str | None = None, workflow_id: int | None = None):
     return SimpleNamespace(
-        id=1, workspace_id=2, user_id=3, agent_id=None, mode_slug="standard",
+        id=1, workspace_id=2, user_id=3, agent_id=None,
         thinking_effort=effort, model_provider_id=None, extra={}, model_name=model_name,
         system_prompt=None, workflow_id=workflow_id,
     )

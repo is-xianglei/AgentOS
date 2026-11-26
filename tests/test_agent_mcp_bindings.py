@@ -290,7 +290,7 @@ def test_runtime_config_defaults_to_no_mcp_bindings() -> None:
     )
 
     assert config.mcp_bindings == ()
-    assert config.tool_binding() == ToolBinding.none()
+    assert config.tool_binding() == ToolBinding.servers({})
 
 
 async def test_market_snapshot_does_not_export_mcp_bindings(

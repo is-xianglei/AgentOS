@@ -88,7 +88,7 @@ def _runtime(llm: _FakeLLM | None = None) -> AgentRuntime:
 
 
 def _session(**overrides: Any) -> SimpleNamespace:
-    values = {"id": 42, "agent_id": None, "mode_slug": "standard"}
+    values = {"id": 42, "agent_id": None}
     return SimpleNamespace(**{**values, **overrides})
 
 
@@ -120,7 +120,7 @@ async def test_team_session_hides_team_create_and_spawn_but_keeps_policies(
     [
         _session(),
         _session(team_definition_id=None),
-        SimpleNamespace(agent_id=None, mode_slug="standard"),
+        SimpleNamespace(agent_id=None),
     ],
     ids=["plain", "explicit_none", "stand_in_without_attribute"],
 )
@@ -176,14 +176,13 @@ def test_render_team_roster_lists_name_and_role_one_per_line() -> None:
 # ---------- 回合循环：发给模型的系统提示与工具 ----------
 
 
-def _loop_runtime(llm: _FakeLLM, *, team_roster: str | None, mode_slug: str) -> AgentRuntime:
-    """真实 __init__ 的运行时；回合配置带上名单与模式，压缩换成替身。"""
+def _loop_runtime(llm: _FakeLLM, *, team_roster: str | None) -> AgentRuntime:
+    """真实 __init__ 的运行时；回合配置带上名单，压缩换成替身。"""
     runtime = make_agent_runtime(object(), user_id=1, workspace_id=2, llm=llm)
     runtime.configuration = TurnConfiguration.for_lead(
         None,
         tools=platform_tools(),
         subagents=None,
-        mode_slug=mode_slug,
         team_roster=team_roster,
         model=runtime.configuration.model,
         database_model=True,
@@ -214,7 +213,7 @@ async def test_lead_round_sends_roster_and_hides_team_spawn(
 ) -> None:
     llm = _FakeLLM()
 
-    await _one_round(_loop_runtime(llm, team_roster=_ROSTER, mode_slug="standard"))
+    await _one_round(_loop_runtime(llm, team_roster=_ROSTER))
 
     (context,) = llm.contexts
     stable = context.instruction[0].text
@@ -223,11 +222,3 @@ async def test_lead_round_sends_roster_and_hides_team_spawn(
     tool_names = {tool.name for tool in context.tools}
     assert not set(TEAM_SESSION_HIDDEN_TOOLS) & tool_names
     assert {"SendMessage", "Agent"} <= tool_names
-
-
-async def test_turbo_round_never_injects_roster(monkeypatch: pytest.MonkeyPatch) -> None:
-    llm = _FakeLLM()
-
-    await _one_round(_loop_runtime(llm, team_roster=_ROSTER, mode_slug="turbo"))
-
-    assert all(TEAM_ROSTER_HEADER not in block.text for block in llm.contexts[0].instruction)
