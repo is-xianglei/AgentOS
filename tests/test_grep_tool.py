@@ -5,12 +5,14 @@ import pytest
 from core.errors import AgentException
 from harness.adapters.tools.builtin.grep import GrepInput, GrepTool
 from harness.domain.tool import ToolContext
+from tests.fixtures.local_sandbox import LocalSessionSandbox
 
 pytestmark = pytest.mark.anyio
 
 
-def _tool_context() -> ToolContext:
-    return ToolContext(session_id=1)
+def _tool_context(workspace: Path) -> ToolContext:
+    """搜索在会话沙箱里执行；这里的沙箱就是本机临时目录，沙箱里那段 python3 程序被真实跑到。"""
+    return ToolContext(session_id=1, sandbox=LocalSessionSandbox(workspace))
 
 
 async def test_grep_returns_matching_lines(tmp_path: Path) -> None:
@@ -19,7 +21,7 @@ async def test_grep_returns_matching_lines(tmp_path: Path) -> None:
 
     result = await GrepTool().run(
         GrepInput(pattern="needle", path=str(tmp_path), glob_pattern="*.py"),
-        _tool_context(),
+        _tool_context(tmp_path),
     )
 
     assert "找到 1 个匹配项" in result
@@ -32,7 +34,7 @@ async def test_grep_returns_context_lines(tmp_path: Path) -> None:
 
     result = await GrepTool().run(
         GrepInput(pattern="needle", path=str(source_file), context_lines=1),
-        _tool_context(),
+        _tool_context(tmp_path),
     )
 
     assert f"{source_file}:" in result
@@ -47,7 +49,7 @@ async def test_grep_stops_at_result_limit(tmp_path: Path) -> None:
 
     result = await GrepTool().run(
         GrepInput(pattern="needle", path=str(source_file), max_results=2),
-        _tool_context(),
+        _tool_context(tmp_path),
     )
 
     assert "找到 2 个匹配项 (已达上限 2)" in result
@@ -58,7 +60,7 @@ async def test_grep_rejects_invalid_pattern(tmp_path: Path) -> None:
     with pytest.raises(AgentException, match="无效的正则表达式"):
         await GrepTool().run(
             GrepInput(pattern="[", path=str(tmp_path)),
-            _tool_context(),
+            _tool_context(tmp_path),
         )
 
 
@@ -68,5 +70,5 @@ async def test_grep_rejects_missing_path(tmp_path: Path) -> None:
     with pytest.raises(AgentException, match="路径不存在"):
         await GrepTool().run(
             GrepInput(pattern="needle", path=str(missing_path)),
-            _tool_context(),
+            _tool_context(tmp_path),
         )

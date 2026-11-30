@@ -77,7 +77,7 @@ async def test_needs_attention_turn_lists_unknown_call_and_stays_listed_after_ne
         "unknown",
         None,
     )
-    assert json.loads(call.input_summary) == {"command": "rm -rf build", "timeout": 30}
+    assert json.loads(call.input_summary) == {"command": "rm -rf build", "run_in_background": False}
     assert call.started_at > decided_at
     assert (second.turn_id, second.status, second.unknown_tool_calls) == (
         later.turn_id,

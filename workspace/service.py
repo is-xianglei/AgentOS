@@ -106,6 +106,12 @@ class WorkspaceService:
             raise AgentException.message("工作区不存在")
         return workspace
 
+    def lock_for_quota(self, workspace_id: int) -> None:
+        """锁住工作区行，串行化按工作区统计的配额核对（如会话沙箱数）；工作区不存在或已删除时报错。"""
+        workspace = self.repo.lock(workspace_id)
+        if workspace is None or workspace.is_deleted:
+            raise AgentException.message("工作区不存在")
+
     def filter_existing_ids(self, workspace_ids: list[int]) -> set[int]:
         """返回其中未删除的工作区 ID；不存在或已删除的不报错，直接不出现在结果中。"""
         existing_ids = self.repo.list_existing_ids(list(dict.fromkeys(workspace_ids)))

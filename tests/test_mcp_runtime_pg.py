@@ -26,6 +26,7 @@ from harness.domain.tool import ToolCaller, ToolOutput
 from runtime.calls import RunCalls
 from runtime.scripts.interaction import DecisionInput, _normalize_approval
 from session.models import SessionRecord
+from tests.fixtures.harness_factory import harness_for_tests
 from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import SessionUnitOfWork
 from tests.fixtures.scoped_tools import FakeScopedTool
@@ -126,6 +127,7 @@ async def test_tool_calls_source_and_error_persist(pg, monkeypatch: pytest.Monke
         bus=NullStreamBus(),
         agent_id=None,
         policies=policies,
+        sandboxes=harness_for_tests().sandbox_access(),
     )
 
     def ledger(name: str, call_id: str):

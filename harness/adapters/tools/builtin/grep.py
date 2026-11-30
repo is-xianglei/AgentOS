@@ -1,9 +1,15 @@
-import re
-from pathlib import Path
+"""Grep：在会话沙箱里按正则搜索文件内容。
+
+搜索在沙箱里由 python3 执行，输出格式与原先本机实现一致；以本次调用的运行身份执行，读不到的文件跳过。
+"""
+
+import json
 
 from pydantic import BaseModel, Field
 
 from core.errors import AgentException
+from harness.adapters.tools.builtin.bash import sandbox_error_text
+from harness.domain.sandbox import SandboxError
 from harness.domain.tool import (
     ALL_PROFILES,
     ALL_PROFILES_AND_DELEGATE,
@@ -13,10 +19,59 @@ from harness.domain.tool import (
     tool_policy,
 )
 
+# 沙箱里执行的搜索程序：参数是一个 JSON（路径、模式、选项）；输出一行 JSON。须兼容 Python 3.8。
+GREP_PROGRAM = """
+import json, re, sys
+from pathlib import Path
+args = json.loads(sys.argv[1])
+def done(payload):
+    print(json.dumps(payload))
+    sys.exit(0)
+base = Path(args["path"]).resolve()
+if not base.exists():
+    done({"error": "路径不存在: %s" % base})
+flags = 0 if args["case_sensitive"] else re.IGNORECASE
+try:
+    pattern = re.compile(args["pattern"], flags)
+except re.error as exc:
+    done({"error": "无效的正则表达式: %s" % exc})
+if base.is_file():
+    files = [base]
+else:
+    files = [p for p in base.glob(args["glob_pattern"]) if p.is_file()]
+limit, context_lines = args["max_results"], args["context_lines"]
+results = []
+for file_path in files:
+    try:
+        lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        continue
+    for index, line in enumerate(lines):
+        if pattern.search(line) is None:
+            continue
+        info = "%s:%d:%s" % (file_path, index + 1, line.rstrip())
+        if context_lines > 0:
+            start = max(0, index - context_lines)
+            end = min(len(lines), index + context_lines + 1)
+            context = []
+            for at in range(start, end):
+                prefix = ">" if at == index else " "
+                context.append("%s %d: %s" % (prefix, at + 1, lines[at].rstrip()))
+            info = "%s:\\n" % file_path + "\\n".join(context)
+        results.append(info)
+        if len(results) >= limit:
+            break
+    if len(results) >= limit:
+        break
+done({"results": results})
+"""
+
 
 class GrepInput(BaseModel):
     pattern: str = Field(description="搜索模式(支持正则表达式)")
-    path: str | None = Field(default=None, description="搜索路径(文件或目录,绝对路径)")
+    path: str | None = Field(
+        default=None, description="搜索路径(会话沙箱内的文件或目录),默认会话工作区"
+    )
     glob_pattern: str = Field(default="**/*", description="文件匹配模式,如 '**/*.py'")
     case_sensitive: bool = Field(default=True, description="是否大小写敏感")
     max_results: int = Field(default=200, description="返回结果数量上限")
@@ -25,7 +80,7 @@ class GrepInput(BaseModel):
 
 class GrepTool(PydanticTool):
     name = "Grep"
-    description = "在文件中搜索匹配的内容,支持正则表达式和递归搜索。"
+    description = "在会话沙箱的文件中搜索匹配的内容,支持正则表达式和递归搜索。"
     input_model = GrepInput
     policy = tool_policy(
         "Grep",
@@ -36,67 +91,29 @@ class GrepTool(PydanticTool):
     )
 
     async def run(self, args: GrepInput, ctx: ToolContext) -> str:
+        request = {
+            "path": args.path or ".",
+            "pattern": args.pattern,
+            "glob_pattern": args.glob_pattern,
+            "case_sensitive": args.case_sensitive,
+            "max_results": args.max_results,
+            "context_lines": args.context_lines,
+        }
         try:
-            base = Path(args.path).resolve() if args.path else Path.cwd()
-            if not base.exists():
-                raise AgentException.message(f"路径不存在: {base}")
-
-            flags = 0 if args.case_sensitive else re.IGNORECASE
-            try:
-                pattern = re.compile(args.pattern, flags)
-            except re.error as exc:
-                raise AgentException.message(f"无效的正则表达式: {exc}") from exc
-
-            files: list[Path] = []
-            if base.is_file():
-                files.append(base)
-            else:
-                for file_path in base.glob(args.glob_pattern):
-                    if file_path.is_file():
-                        files.append(file_path)
-
-            results: list[str] = []
-            for file_path in files:
-                try:
-                    lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                except OSError:
-                    # 跳过无法读取的文件
-                    continue
-
-                for line_index, line in enumerate(lines):
-                    if pattern.search(line) is None:
-                        continue
-
-                    line_number = line_index + 1
-                    match_info = f"{file_path}:{line_number}:{line.rstrip()}"
-                    if args.context_lines > 0:
-                        context: list[str] = []
-                        start = max(0, line_index - args.context_lines)
-                        end = min(len(lines), line_index + args.context_lines + 1)
-                        for context_index in range(start, end):
-                            prefix = ">" if context_index == line_index else " "
-                            context.append(
-                                f"{prefix} {context_index + 1}: "
-                                f"{lines[context_index].rstrip()}"
-                            )
-                        match_info = f"{file_path}:\n" + "\n".join(context)
-
-                    results.append(match_info)
-                    if len(results) >= args.max_results:
-                        break
-
-                if len(results) >= args.max_results:
-                    break
-
-            if not results:
-                return f"未找到匹配 '{args.pattern}' 的内容"
-
-            summary = f"找到 {len(results)} 个匹配项"
-            if len(results) >= args.max_results:
-                summary += f" (已达上限 {args.max_results})"
-
-            return summary + ":\n" + "\n".join(results)
-        except AgentException:
-            raise
-        except Exception as exc:
-            raise AgentException.message(f"Grep 搜索失败: {exc}") from exc
+            result = await ctx.require_sandbox().run_short(
+                ["python3", "-c", GREP_PROGRAM, json.dumps(request)]
+            )
+        except SandboxError as exc:
+            return sandbox_error_text(exc)
+        if result.exit_code != 0:
+            raise AgentException.message(f"Grep 搜索失败: {result.stderr.strip()[:500]}")
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        if "error" in payload:
+            raise AgentException.message(payload["error"])
+        results = payload["results"]
+        if not results:
+            return f"未找到匹配 '{args.pattern}' 的内容"
+        summary = f"找到 {len(results)} 个匹配项"
+        if len(results) >= args.max_results:
+            summary += f" (已达上限 {args.max_results})"
+        return summary + ":\n" + "\n".join(results)

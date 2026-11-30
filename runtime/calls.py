@@ -11,12 +11,14 @@ RunCalls 既是工具网关的 CallBinding（每个落库动作一个带本运�
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunBus
+from harness.app.sandbox_port import SandboxAccess, SandboxCallScope, SessionSandbox
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import Outcome, RunFence, UnitOfWork
 from harness.domain.messages import ToolCall
@@ -25,11 +27,13 @@ from harness.domain.tool import (
     ReconcileVerdict,
     ReplayPolicy,
     ScriptReader,
+    ShellAccess,
     Tool,
     ToolCaller,
     ToolCallKey,
     ToolContext,
     ToolOutput,
+    ToolProfile,
     TransactionalTool,
 )
 from runtime.scripts.calls import (
@@ -72,7 +76,8 @@ class RunCalls:
 
     caller 是账本里的发起方（None 表示没有根运行，记录不带账本键，只在测试里出现）；target 是结果行去处，
     None 表示历史只在内存里；fence 给出本次写的围栏（lead 是本回合的检查点，队友是本激活的，子代理沿用根运行的，
-    §13.1）；bus 是本执行的事件出口，为结果行的 tool_result 预留 offset（落库水位）。
+    §13.1）；bus 是本执行的事件出口，为结果行的 tool_result 预留 offset（落库水位）；sandboxes 是组装根注入的
+    会话沙箱入口，按调用给出门面，命令登记经本执行的网关与围栏。
     """
 
     def __init__(
@@ -86,8 +91,10 @@ class RunCalls:
         bus: RunBus,
         agent_id: int | None,
         policies: ToolSet,
+        sandboxes: SandboxAccess,
     ) -> None:
         self._uow = uow
+        self._sandboxes = sandboxes
         self._session_id = session_id
         self._caller = caller
         self._target = target
@@ -107,6 +114,32 @@ class RunCalls:
         if self._caller is None:
             return None
         return self._caller.key(tool_use_id)
+
+    def sandbox(
+        self,
+        *,
+        session_id: int,
+        workspace_id: int | None,
+        user_id: int | None,
+        profile: ToolProfile,
+        access: ShellAccess,
+        tmp_root: Path | None,
+        call: ToolCallKey | None,
+    ) -> SessionSandbox:
+        """这次调用的会话沙箱门面：命令登记经本执行的网关、带本执行的围栏。"""
+        return self._sandboxes.for_call(
+            SandboxCallScope(
+                session_id=session_id,
+                workspace_id=workspace_id,
+                user_id=user_id,
+                profile=profile,
+                access=access,
+                tmp_root=None if tmp_root is None else str(tmp_root),
+                uow=self._uow,
+                fence=self._fence(),
+                call=call,
+            )
+        )
 
     def call_for(
         self,
@@ -351,7 +384,18 @@ async def resolve_dangling(
     if replay is ReplayPolicy.SAFE:
         return DanglingResolution("execute", entry)
     if replay is ReplayPolicy.RECONCILE and isinstance(tool, Reconcilable):
-        ctx = replace(reconcile_context(), call=calls.key_of(tool_call.id))
+        base = reconcile_context()
+        key = calls.key_of(tool_call.id)
+        sandbox = calls.sandbox(
+            session_id=base.session_id,
+            workspace_id=base.workspace_id,
+            user_id=base.user_id,
+            profile=base.profile or "lead",
+            access=base.shell_access,
+            tmp_root=base.shell_tmp_root,
+            call=key,
+        )
+        ctx = replace(base, call=key, sandbox=sandbox)
         verdict = await tool.reconcile(tool_call.arguments, ctx)
         if verdict.verdict is ReconcileVerdict.UNKNOWN:
             return DanglingResolution("abandon")

@@ -1497,6 +1497,102 @@ def test_mcp_sdk_checker_reports_imports(source: str, expected: list[str]) -> No
     assert _mcp_sdk_imports(ast.parse(source)) == expected
 
 
+# ---- 会话沙箱（docs/sandbox-design.md 14.1 节） ----
+# CubeSandbox SDK 只能在 cube 驱动里导入；工具模块不得在本机起进程（只有 host 驱动可以）。
+_CUBE_SDK_PACKAGE = "cubesandbox"
+_CUBE_SDK_OWNER = "harness.adapters.sandbox.cube"
+_TOOL_PACKAGE = "harness.adapters.tools"
+_PROCESS_MODULES = frozenset({"subprocess", "multiprocessing"})
+_PROCESS_CALLS = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
+
+
+def _cube_sdk_imports(tree: ast.Module) -> list[str]:
+    """任何位置（含函数体与 ``if TYPE_CHECKING:`` 块）导入 cubesandbox 的模块名；相对导入不计入。"""
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = [node.module]
+        else:
+            continue
+        found.extend(name for name in names if name.split(".")[0] == _CUBE_SDK_PACKAGE)
+    return sorted(found)
+
+
+def _process_spawns(tree: ast.Module) -> list[str]:
+    """导入进程模块、或调用 asyncio.create_subprocess_* 的地方；工具模块经 ctx.sandbox 执行命令。"""
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend(
+                alias.name for alias in node.names if alias.name.split(".")[0] in _PROCESS_MODULES
+            )
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module.split(".")[0] in _PROCESS_MODULES:
+                found.append(node.module)
+            elif node.module == "asyncio":
+                found.extend(
+                    f"asyncio.{alias.name}" for alias in node.names if alias.name in _PROCESS_CALLS
+                )
+        elif isinstance(node, ast.Attribute) and node.attr in _PROCESS_CALLS:
+            found.append(node.attr)
+    return sorted(found)
+
+
+def test_cube_sdk_imported_only_by_cube_driver() -> None:
+    """分层防线：除 harness.adapters.sandbox.cube 外，生产代码任何位置都不得导入 cubesandbox；cube 驱动确实导入了它。"""
+    files = _first_party_module_files()
+    owners = set(_modules_under(files, _CUBE_SDK_OWNER))
+    assert "harness.adapters.sandbox.cube.driver" in owners, (
+        f"模块枚举未覆盖 cube 驱动，仅发现: {sorted(owners)}"
+    )
+    driver = files["harness.adapters.sandbox.cube.driver"]
+    assert _cube_sdk_imports(ast.parse(driver.read_text(encoding="utf-8"))), (
+        "cube 驱动没有导入 cubesandbox，规则形同虚设"
+    )
+    others = sorted(module for module in files if module not in owners)
+    failures = _scan(files, others, lambda tree, _package: _cube_sdk_imports(tree))
+    assert not failures, "cube 驱动以外的生产代码导入了 CubeSandbox SDK:\n" + "\n".join(failures)
+
+
+def test_tool_modules_do_not_spawn_processes() -> None:
+    """工具模块不得在本机起进程：命令、文件与技能脚本一律经 ctx.sandbox 在会话沙箱里执行。"""
+    files = _first_party_module_files()
+    tools = _modules_under(files, _TOOL_PACKAGE)
+    assert "harness.adapters.tools.builtin.bash" in tools, f"模块枚举未覆盖工具，仅发现: {tools}"
+    failures = _scan(files, tools, lambda tree, _package: _process_spawns(tree))
+    assert not failures, "工具模块在本机起进程:\n" + "\n".join(failures)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import cubesandbox", ["cubesandbox"]),
+        ("from cubesandbox import Sandbox", ["cubesandbox"]),
+        ("def f():\n    from cubesandbox._exceptions import ApiError", ["cubesandbox._exceptions"]),
+        ("from harness.adapters.sandbox.cube import driver", []),
+        ("import cubesandbox_compat", []),
+    ],
+)
+def test_cube_sdk_checker_reports_imports(source: str, expected: list[str]) -> None:
+    assert _cube_sdk_imports(ast.parse(source)) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import subprocess", ["subprocess"]),
+        ("from subprocess import run", ["subprocess"]),
+        ("import asyncio\nasyncio.create_subprocess_exec('ls')", ["create_subprocess_exec"]),
+        ("from asyncio import create_subprocess_shell", ["asyncio.create_subprocess_shell"]),
+        ("import asyncio\nasyncio.sleep(1)", []),
+    ],
+)
+def test_process_spawn_checker_reports_uses(source: str, expected: list[str]) -> None:
+    assert _process_spawns(ast.parse(source)) == expected
+
+
 def test_mcp_server_package_does_not_import_adapters_or_sdk() -> None:
     """分层防线：mcp_server 业务域任何位置都不得导入 harness.adapters 与 MCP SDK，网络 I/O 归适配层。
 
@@ -1793,14 +1889,13 @@ def _r2_stdlib_imports(source: _Source, ctx: _RuleContext) -> list[str]:
     return found
 
 
-# R3：引擎与网关、运行时编排、Hook、真实 emit、进程执行与动作层；runtime.scripts 内部互引、
+# R3：引擎与网关、运行时编排、Hook、真实 emit 与动作层（含沙箱驱动所在的适配层）；runtime.scripts 内部互引、
 # 事务型工具模块之间互引除外。
 _R3_FORBIDDEN_MODULES = (
     "database.engine",
     "database.uow",
     "hooks",
     "core.event_bus",
-    "core.executor",
 )
 
 
@@ -2231,7 +2326,6 @@ _RULE_CHECKER_CASES: list[tuple[str, str, str, list[str]]] = [
     ),
     ("R3", "session.service", "import hooks.builtin", ["hooks"]),
     ("R3", "session.service", _TYPE_CHECKING_EVENT_BUS, ["core.event_bus"]),
-    ("R3", "session.service", "def f():\n    from core.executor import run", ["core.executor"]),
     ("R3", "session.service", "from memory.actions import recall", ["memory.actions"]),
     ("R3", "runtime.scripts.turn", "from runtime.scripts.common import load", []),
     ("R3", "runtime.scripts.turn", "from runtime.team import TeamRuntime", ["runtime"]),

@@ -8,9 +8,7 @@
 """
 
 import logging
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -26,6 +24,7 @@ from harness.app.loop import (
     run_react_loop,
 )
 from harness.app.ports import ToolCallReviewer
+from harness.app.sandbox_port import SandboxAccess
 from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
@@ -36,6 +35,7 @@ from harness.domain.messages import (
     dangling_tool_calls,
     tool_use_ids,
 )
+from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.teammate import Teammate, is_identity_block
 from harness.domain.tool import ToolCaller, ToolContext, ToolOutput
 from runtime.calls import RunCalls, resolve_dangling
@@ -227,10 +227,19 @@ class TeammateRunner:
     reviewer 判定权限经读脚本（PermissionReads），不借用任何长事务；组装根按执行构造。
     """
 
-    def __init__(self, *, uow: UnitOfWork, bus: RunBus, reviewer: ToolCallReviewer) -> None:
+    def __init__(
+        self,
+        *,
+        uow: UnitOfWork,
+        bus: RunBus,
+        reviewer: ToolCallReviewer,
+        sandboxes: SandboxAccess,
+    ) -> None:
         self.uow = uow
         self._bus = bus
         self._reviewer = reviewer
+        # 会话沙箱入口：队友与 lead 共用会话的沙箱，命令以自己的档位运行。
+        self._sandboxes = sandboxes
 
     def offset(self) -> int | None:
         """写历史时记下的落库水位：事件流已折叠到的 offset（工具结果行另由 RunCalls 预留，§13.2）。"""
@@ -338,6 +347,7 @@ class TeammateRunner:
             bus=self._bus,
             agent_id=spec.agent_id,
             policies=plan.policies,
+            sandboxes=self._sandboxes,
         )
         gateway = ToolGateway.from_registry(
             calls,
@@ -348,7 +358,7 @@ class TeammateRunner:
             agent_id=spec.agent_id,
             allowed_skill_names=launch.allowed_skill_names,
             shell_access=spec.shell_access,
-            shell_tmp_root=spec.shell_tmp_root(Path(tempfile.gettempdir())),
+            shell_tmp_root=spec.shell_tmp_root(SANDBOX_TMP_ROOT),
             scoped=launch.scoped,
         )
         assembler = TurnEventAssembler(
@@ -538,7 +548,7 @@ class TeammateRunner:
             profile="teammate",
             allowed_skill_names=launch.allowed_skill_names,
             shell_access=launch.spec.shell_access,
-            shell_tmp_root=launch.spec.shell_tmp_root(Path(tempfile.gettempdir())),
+            shell_tmp_root=launch.spec.shell_tmp_root(SANDBOX_TMP_ROOT),
             read=self.uow.read,
         )
 

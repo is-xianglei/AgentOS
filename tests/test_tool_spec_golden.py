@@ -6,6 +6,7 @@ docs/short-transaction-design.md §18 第 3 步 ToolPolicy 新增 replay，观�
 此后只允许改动本文件「驱动」一节（如何取得内置工具集、如何读取策略），字面量一个都不许改；
 替身只在 docs/short-transaction-design.md §18 第 2 步按 §17 的原因替换（工具目录仓储随数据层改同步）。
 工具描述连同字典键序一起比对，并用 SHA-256 再校验一遍序列化字节。
+会话沙箱（docs/sandbox-design.md）按 CLAUDE.md 第 12 条用实际产出重新生成：Bash、文件工具与 SkillRun 改在会话沙箱里执行（描述与入参随之改变，Bash 去掉默认 timeout、加 run_in_background、cwd 改为沙箱内路径），Bash 与 SkillRun 的重放策略改为 reconcile，新增 BashOutput、BashStop、BashList 三个工具。
 """
 
 import hashlib

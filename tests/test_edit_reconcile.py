@@ -10,12 +10,14 @@ import pytest
 
 from harness.adapters.tools.builtin.edit import EditTool
 from harness.domain.tool import ReconcileVerdict, ReplayPolicy, ToolContext, ToolOutput
+from tests.fixtures.local_sandbox import LocalSessionSandbox
 
 pytestmark = pytest.mark.anyio
 
 
-def _ctx() -> ToolContext:
-    return ToolContext(session_id=1)
+def _ctx(workspace: Path) -> ToolContext:
+    """编辑与对账都经会话沙箱读写文件；这里的沙箱就是本机临时目录。"""
+    return ToolContext(session_id=1, sandbox=LocalSessionSandbox(workspace))
 
 
 async def _edit_then_reconcile(path: Path, original: str, old: str, new: str) -> tuple[str, str]:
@@ -23,9 +25,9 @@ async def _edit_then_reconcile(path: Path, original: str, old: str, new: str) ->
     path.write_text(original, encoding="utf-8")
     arguments = {"file_path": str(path), "old_string": old, "new_string": new}
     tool = EditTool()
-    before = await tool.reconcile(arguments, _ctx())
-    await tool.execute(arguments, _ctx())
-    after = await tool.reconcile(arguments, _ctx())
+    before = await tool.reconcile(arguments, _ctx(path.parent))
+    await tool.execute(arguments, _ctx(path.parent))
+    after = await tool.reconcile(arguments, _ctx(path.parent))
     return before.verdict.value, after.verdict.value
 
 
@@ -35,7 +37,7 @@ async def test_edit_declares_reconcile_and_tells_applied_from_not_applied(tmp_pa
 
     assert await _edit_then_reconcile(path, "标题：旧\n", "旧", "新") == ("not_applied", "applied")
     applied = await EditTool().reconcile(
-        {"file_path": str(path), "old_string": "旧", "new_string": "新"}, _ctx()
+        {"file_path": str(path), "old_string": "旧", "new_string": "新"}, _ctx(path.parent)
     )
     assert applied.output == ToolOutput.ok(f"已编辑文件: {path} (恢复时核对确认已生效)")
 
@@ -62,11 +64,11 @@ async def test_edit_unknown_when_file_changed_or_missing(tmp_path: Path) -> None
     tool = EditTool()
 
     changed = await tool.reconcile(
-        {"file_path": str(path), "old_string": "旧", "new_string": "新"}, _ctx()
+        {"file_path": str(path), "old_string": "旧", "new_string": "新"}, _ctx(path.parent)
     )
     missing = await tool.reconcile(
-        {"file_path": str(tmp_path / "gone.md"), "old_string": "旧", "new_string": "新"}, _ctx()
+        {"file_path": str(tmp_path / "gone.md"), "old_string": "旧", "new_string": "新"}, _ctx(path.parent)
     )
-    invalid = await tool.reconcile({"file_path": str(path)}, _ctx())
+    invalid = await tool.reconcile({"file_path": str(path)}, _ctx(path.parent))
 
     assert [item.verdict for item in (changed, missing, invalid)] == [ReconcileVerdict.UNKNOWN] * 3

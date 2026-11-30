@@ -86,7 +86,9 @@ Agent 核心（harness）约定：
    UnitOfWork、DetachedUnitOfWork、RequestUnitOfWork、SchedulerHints 与值类型 Outcome、RunFence、
    RunLease 在 harness/app/uow_port.py；
    McpServerConnector、McpServerRegistry（及窄接口 McpServerSource）、McpOAuthStore、OAuthStateStore
-   在 harness/app/mcp_port.py。SessionStore 族、TeamMailbox、LeadInbox 已退役。
+   在 harness/app/mcp_port.py；会话沙箱的 SandboxDriver（驱动）、SessionSandbox（工具看到的门面，
+   ToolContext.sandbox）与 SandboxAccess 在 harness/app/sandbox_port.py（docs/sandbox-design.md）。
+   SessionStore 族、TeamMailbox、LeadInbox 已退役。
    端口只为多实现的外部能力和需要替身的 I/O 设立，其余 feature 域照旧 Service 调 Service。
 4. 扩展点：接 MCP 时实现 ScopedToolProvider，经 Harness.scoped_tools 注入，platform_tool_set()
    只放进程级工具；接外部记忆时实现 MemoryProvider，在 harness/bootstrap.py 里替换 Harness 的
@@ -109,7 +111,9 @@ Agent 核心（harness）约定：
    最常踩的几条连函数体和 TYPE_CHECKING 内的导入也算：runtime/、harness/app、harness/domain
    导入 harness.adapters；runtime/、harness/app 导入任何 *.repository；runtime/ 导入 memory 包；
    在 harness/adapters/models 之外导入 anthropic / openai；在 harness/adapters/mcp 之外导入 mcp
-   SDK（mcp、mcp_types）；runtime/、harness/app、harness/domain 导入 mcp_server 包；
+   SDK（mcp、mcp_types）；在 harness/adapters/sandbox/cube 之外导入 cubesandbox；工具模块
+   （harness/adapters/tools）导入 subprocess 或调用 asyncio.create_subprocess_*（命令一律经 ctx.sandbox，
+   只有 host 驱动在本机起进程）；runtime/、harness/app、harness/domain 导入 mcp_server 包；
    mcp_server 包导入 harness.adapters 或 mcp SDK。数据层还受 R1～R8 约束，没有白名单：
    R1 第三方只许 sqlalchemy（不含 ext.asyncio、util）与 pydantic；R2 不得导入事件循环、线程、进程、
    网络、文件、动态导入的标准库；R3 不得导入引擎、网关、runtime、适配层、Hook、事件总线、进程执行与
@@ -188,7 +192,8 @@ API、错误与日志：
    导出、在 BuiltinToolProvider
    （harness/adapters/tools/builtin_provider.py）中登记，列表顺序即发给模型的工具顺序；
    组装根的 platform_tool_set() 经它装配进程级工具集。
-5. 文件类工具使用 pathlib.Path、显式 UTF-8，并先校验路径和参数。
+5. Bash、文件类工具与 SkillRun 经 ctx.sandbox 访问会话沙箱（不在后端本机读写文件、起进程），先校验路径与参数；
+   沙箱不可用这类基础设施错误以错误文本返回，回合继续，不回落到本机执行（docs/sandbox-design.md）。
 6. 发给模型的提示文案放 harness/domain/prompts/，由 harness/domain/roles/ 的角色
    （Assistant、SubAgent、Teammate、Compactor）组装成 Context；角色不做 I/O，不读配置、
    工作目录与日期，这些由运行时读好后传入。内置子代理规格在 harness/app/subagent_catalog.py，

@@ -1,7 +1,8 @@
 """审批挂起与恢复的真实 PostgreSQL 回归（docs/short-transaction-design.md §11、§7.4、§18 第 8 步）。
 
 team_pg 搭法（真实提交、结束物理删除、测试连接带与生产同源的 lock_timeout），lead 回合由本测试的调度器认领后真实执行；
-需要审批的是 Bash（requires_approval、replay=never），它的执行换成可控的替身，不跑真实命令：
+需要审批的是 Bash（requires_approval），它的执行换成可控的替身，不跑真实命令；替身同时把重放策略设成 never
+（Bash 本身是 reconcile，这里借它测不可重放工具的崩溃路径）：
 - 决定：HTTP 记录决定后立即返回，不执行工具、不认领租约；调度器认领后在锁外执行已批准的工具，发言接口的流
   跟随这次运行；决定接口在 I/O 期间不持有事务（pg_stat_activity 只看本测试连接）；
 - 至多一次：同一决定并发提交两次只生效一次（另一个按重放返回）、不同决定并发时后到者 409；重复插入意图撞唯一键；
@@ -14,6 +15,7 @@ team_pg 搭法（真实提交、结束物理删除、测试连接带与生产同
 import asyncio
 import time
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -55,7 +57,10 @@ _ALLOW = {"decision": "allow_once"}
 
 
 class _Bash:
-    """Bash 的执行替身：记下每次执行的命令；hang 为 True 时第一次执行停在半路，直到被取消。"""
+    """Bash 的执行替身：记下每次执行的命令；hang 为 True 时第一次执行停在半路，直到被取消。
+
+    安装时把 Bash 的重放策略换成 never：本文件测的是「需审批、不可重放的工具」，与 Bash 真实的 reconcile 无关。
+    """
 
     def __init__(self, *, hang: bool = False) -> None:
         self.hang = hang
@@ -75,6 +80,7 @@ class _Bash:
             return f"执行了 {args.command}"
 
         monkeypatch.setattr(BashTool, "run", run)
+        monkeypatch.setattr(BashTool, "policy", replace(BashTool.policy, replay=ReplayPolicy.NEVER))
 
 
 def _bash(call_id: str = "b1", command: str = "rm -rf build") -> ToolCall:

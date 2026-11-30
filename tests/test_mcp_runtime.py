@@ -408,7 +408,7 @@ def _variants(calls: list[tuple[str, dict[str, Any]]]) -> dict[str, tuple[Any, .
 
 @pytest.mark.parametrize("change", ["server_deleted", "config_rev_changed", "schema_changed"])
 async def test_resume_rejects_changed_route_and_continues_others(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, change: str
+    monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     """批准后工具已变：被批准的调用与同批里同样已变的调用都记为拒绝，其余调用照常执行。"""
     world = _World()
@@ -416,9 +416,8 @@ async def test_resume_rejects_changed_route_and_continues_others(
     calls: list[tuple[str, dict[str, Any]]] = []
     first = _mcp_tool("delete_repo", calls=calls)
     second_call = ToolCall(id="call-2", tool_name=first.name, arguments={"query": "上海"})
-    note = tmp_path / "a.txt"
-    note.write_text("内容", encoding="utf-8")
-    read = ToolCall(id="call-r", tool_name="Read", arguments={"file_path": str(note)})
+    # 同批里没变的内置工具：照常执行（用不碰沙箱的 echo）。
+    read = ToolCall(id="call-r", tool_name="echo", arguments={"text": "内容"})
     changed = _variants(calls)[change]
     source = _TurnSource(ScopedTools(tools=(first,)), ScopedTools(tools=changed))
     llm = _scripted(_call(first), second_call, read)

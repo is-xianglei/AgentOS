@@ -7,6 +7,7 @@ harness/bootstrap.py 的同一套工厂，只把要替换的依赖作为关键�
 不传时显式关掉作用域工具来源（``scoped_tools=()``），测试不碰网络和数据库；
 需要作用域工具时传 ``replace(default_harness(), scoped_tools=(假来源,))``。
 调度器提示口换成只记录的替身（不启动认领循环）；需要观察调度的测试自己传 ``scheduler``。
+会话沙箱用内存替身驱动（tests/fixtures/fake_sandbox_driver.py），不碰本机与集群；需要观察时传自己的 ``sandbox_driver``。
 """
 
 from dataclasses import replace
@@ -23,6 +24,7 @@ from runtime.lead import LeadExecution, LeadRun, TurnFences
 from runtime.subagent import SubAgentRunner
 from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
+from tests.fixtures.fake_sandbox_driver import FakeSandboxDriver, fake_sandbox_config
 from tools.actions import ToolGateway
 
 
@@ -52,10 +54,13 @@ def harness_for_tests(**overrides: Any) -> Harness:
 
     overrides 按字段替换（如接上测试自己的 session_factory）。
     """
+    driver = FakeSandboxDriver()
     defaults: dict[str, Any] = {
         "scoped_tools": (),
         "scheduler": RecordingHints(),
         "session_factory": _NoDatabase,
+        "sandbox_driver": lambda: driver,
+        "sandbox_config": fake_sandbox_config,
     }
     return replace(default_harness(), **{**defaults, **overrides})
 

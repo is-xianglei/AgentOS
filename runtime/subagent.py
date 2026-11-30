@@ -10,12 +10,10 @@ LeaseLostError；读库（会话的模型选项、继承的记忆、权限）都
 import asyncio
 import json
 import logging
-import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -49,6 +47,7 @@ from harness.app.ports import (
     ResolvedModel,
     ToolCallReviewer,
 )
+from harness.app.sandbox_port import SandboxAccess
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.budget import ToolCallBudget
@@ -56,6 +55,7 @@ from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, UserMessage
 from harness.domain.review import SOURCE_BUDGET, ReviewRequest
+from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.subagent import SubAgent, SubAgentSpec
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolProfile
 from runtime.calls import RunCalls
@@ -476,15 +476,17 @@ class SubAgentRunner:
         models: ModelResolver,
         tools: ToolSet,
         subagent_model: Callable[[SubAgentSpec], str | None],
+        sandboxes: SandboxAccess,
     ):
         """初始化子代理运行器依赖，具体实现全部由组装根（harness/bootstrap.py）注入。
 
         bus 是父执行的事件出口；uow 是绑定它的工作单元网关：运行记录、工具调用的账本与读库都经它，写带根运行的围栏；
         llm 是注入的模型客户端，注入后不再按会话解析模型；models 是不借用调用方事务的模型解析器；
         tools 是平台工具集，既是裁剪的底集，也是没有作用域工具时网关与审核按名查策略的策略全集；
-        subagent_model 按 spec 给出 .env 端点上要覆盖的模型名。
+        subagent_model 按 spec 给出 .env 端点上要覆盖的模型名；sandboxes 是会话沙箱入口（子代理共用父会话的沙箱）。
         """
         self.bus = bus
+        self.sandboxes = sandboxes
         self.uow = uow
         # 客户端持 subagent 默认档模型;Explore 等速度档由 subagent_model
         # 写进每次调用的 ModelSettings.model_id,见 _configure_model。
@@ -679,6 +681,7 @@ class SubAgentRunner:
                 bus=self.bus,
                 agent_id=spec.agent_id,
                 policies=policies,
+                sandboxes=self.sandboxes,
             )
             tool_gateway = ToolGateway.from_registry(
                 calls,
@@ -689,7 +692,7 @@ class SubAgentRunner:
                 agent_id=spec.agent_id,
                 allowed_skill_names=allowed_skill_names,
                 shell_access=spec.shell_access,
-                shell_tmp_root=spec.shell_tmp_root(Path(tempfile.gettempdir())),
+                shell_tmp_root=spec.shell_tmp_root(SANDBOX_TMP_ROOT),
                 scoped=scoped,
             )
             # tool_use 事件按策略全集查来源，作用域工具（如 MCP）带上 source，内置工具不变。

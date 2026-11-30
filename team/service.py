@@ -27,6 +27,7 @@ from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT
 from harness.domain.prompts.team import render_mail
 from harness.domain.tool import ToolCaller, ToolCallKey
+from sandbox.service import TEAMMATE_RECIPIENT_PREFIX, SandboxService
 from session.service import SessionService, TurnExecutionState
 from task.service import TaskService
 from team.models import (
@@ -517,6 +518,16 @@ class TeamService:
         self.repo.flush()
         return (WakeHint("activation", activation_id),)
 
+    def wake_member_for_notice(self, session_id: int, name: str) -> tuple[WakeHint, ...]:
+        """后台命令的完成通知已写给该队友（docs/sandbox-design.md 9.2 节）：按收到队友消息的同一规则唤醒。
+
+        锁成员行后判断，与激活终态在同一把锁上串行；已关停或自主周期用尽的成员不唤醒，通知留到它下次工作时认领。
+        """
+        member = self.repo.lock_member(session_id, name)
+        if member is None or member.autonomous_cycles >= TEAMMATE_MAX_AUTONOMOUS_CYCLES:
+            return ()
+        return self._wake_member(member)
+
     # ----- 投递 -----
 
     def send(
@@ -860,6 +871,13 @@ class TeamService:
         if any(mail.sender == LEAD_NAME for mail in mails):
             member.autonomous_cycles = 0
         rows.extend(_user_row(render_team_mail(mail)) for mail in mails)
+        # 该队友发起的后台命令的完成通知，与收件一起入史（docs/sandbox-design.md 9.2 节）。
+        sandboxes = SandboxService(self.db)
+        notices = sandboxes.lock_notices(
+            member.session_id, f"{TEAMMATE_RECIPIENT_PREFIX}{member.name}", INBOX_CLAIM_LIMIT
+        )
+        rows.extend(_user_row(notice.content) for notice in notices)
+        sandboxes.consume_notices([notice.command_id for notice in notices], None)
         events: list[BusEvent] = []
         tasks = TaskService(self.db)
         for task in tasks.list_claimable_tasks(member.session_id):
@@ -926,7 +944,13 @@ class TeamService:
             return CycleEnd(CycleOutcome.SHUTDOWN)
         exhausted = member.autonomous_cycles >= TEAMMATE_MAX_AUTONOMOUS_CYCLES
         pending = self.repo.has_unread(member.session_id, member.name, sender=LEAD_NAME) or (
-            not exhausted and self.repo.has_unread(member.session_id, member.name)
+            not exhausted
+            and (
+                self.repo.has_unread(member.session_id, member.name)
+                or SandboxService(self.db).has_pending_notice(
+                    member.session_id, f"{TEAMMATE_RECIPIENT_PREFIX}{member.name}"
+                )
+            )
         )
         if pending and not last_cycle:
             # 阶段回到周期边界：在下一个轮次边界之前续跑，从新周期开始，不再重复本周期的收尾。

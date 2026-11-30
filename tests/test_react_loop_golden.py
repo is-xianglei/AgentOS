@@ -61,6 +61,7 @@ SSE 归属改造（docs/stream-attribution-design.md 第 3 节、9.3）按同一
 删除极速模式（会话字段 mode_slug）按同一条重新生成：被覆盖的极速分支与 mode_slug 字段本身被删除，
 main/turbo_last_round_without_tools、main/turbo_exhausted_raises 两个情况随之删去，情况的 mode_slug、turbo_tools 字段
 与会话替身的 mode_slug 一并删除；其余情况逐字不变。
+会话沙箱（docs/sandbox-design.md）按 CLAUDE.md 第 12 条用实际产出重新生成：新增 BashOutput、BashStop、BashList 三个工具（工具清单变化），Bash 入参与重放策略改变；轮次边界认领输入时多查一次后台命令的完成通知（sandbox.lock_notices，替身返回空）。
 """
 
 import hashlib
@@ -103,6 +104,7 @@ from core.wake import WakeHint
 from runtime.agent import AgentRuntime
 from runtime.subagent import TeammateLaunch
 from runtime.teammate import ActivationRef
+from sandbox.service import SandboxService
 from session.repository import SessionRepository
 from session.service import derive_session_status
 from skill.service import SkillService
@@ -1336,6 +1338,13 @@ class _Fakes:
     def mark_lead_mail_read(self, mail_ids: list[int]) -> None:
         self.world.record("team.mark_lead_mail_read", mail_ids=list(mail_ids))
 
+    def lock_notices(self, session_id: int, recipient: str, limit: int) -> list[Any]:
+        """会话域认领 lead 的输入时锁住的后台命令完成通知（沙箱域）：本组情况都没有。"""
+        self.world.record(
+            "sandbox.lock_notices", session_id=session_id, recipient=recipient, limit=limit
+        )
+        return []
+
     def _next_mail(self) -> list[Any]:
         batch: tuple[Mail, ...] = ()
         if self.mail_batches:
@@ -1668,6 +1677,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "fail_activation",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
+    monkeypatch.setattr(SandboxService, "lock_notices", fakes.lock_notices)
     monkeypatch.setattr(SkillService, "get_catalog", fakes.get_catalog)
     monkeypatch.setattr(PlanService, "get_active", fakes.get_active)
     monkeypatch.setattr(TaskService, "snapshot_event", fakes.snapshot_event)

@@ -1,6 +1,11 @@
 from harness.adapters.tools.builtin.agent import AgentTool
 from harness.adapters.tools.builtin.ask_user_question import AskUserQuestionTool
-from harness.adapters.tools.builtin.bash import BashTool
+from harness.adapters.tools.builtin.bash import (
+    BashListTool,
+    BashOutputTool,
+    BashStopTool,
+    BashTool,
+)
 from harness.adapters.tools.builtin.echo import EchoTool
 from harness.adapters.tools.builtin.edit import EditTool
 from harness.adapters.tools.builtin.glob import GlobTool
@@ -29,6 +34,9 @@ __all__ = [
     "AgentTool",
     "AskUserQuestionTool",
     "BashTool",
+    "BashOutputTool",
+    "BashStopTool",
+    "BashListTool",
     "EchoTool",
     # 文件工具
     "ReadTool",

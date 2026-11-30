@@ -1,32 +1,27 @@
-"""Skill 的动作层：SKILL.md 的 YAML 解析与序列化、zip bundle 的读写、上传与导出的编排、脚本执行。
+"""Skill 的动作层：SKILL.md 的 YAML 解析与序列化、zip bundle 的读写、上传与导出的编排、脚本执行前的准备。
 
 解析与打包是 CPU 与解析工作，按 docs/short-transaction-design.md §3.4 在这里算好，结构化结果
-（SkillBundle、SkillMdParses）作参数交给同步数据层 SkillService；临时目录、写文件与子进程同样在这里。
+（SkillBundle、SkillMdParses）作参数交给同步数据层 SkillService；脚本本身在会话沙箱里执行（SkillRun 工具）。
 写入与导出拆成「读脚本前置校验 → 动作层解析 → 写脚本」，报错先后与解析挪出之前一致；脚本在 skill/service.py 末尾，
 经工作单元网关执行（docs/short-transaction-design.md §5.6）。JSON 更新沿用原有的 frontmatter 与附属文件，写回按读到的
 内容哈希条件写，期间被别人改过即报 409。
 """
 
-import asyncio
 import io
 import json
 import mimetypes
 import os
 import re
-import shutil
-import tempfile
 import zipfile
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import yaml
 
 from core.config import SKILL_EXEC_INTERPRETERS, settings
 from core.errors import AgentException
-from core.executor import ExecResult, Executor
 from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.tool import ScriptReader
 from skill.bundle import (
@@ -43,7 +38,6 @@ from skill.bundle import (
 from skill import service as skill_scripts
 from skill.schemas import SkillDetailResponse, SkillResponse, SkillValidateResult
 from skill.service import (
-    SkillSource,
     read_enabled_skill_content,
     read_script_source,
 )
@@ -382,19 +376,25 @@ async def load_body(read: ScriptReader, workspace_id: int, name: str) -> str:
 # ---------- 脚本执行 ----------
 
 
-async def run_script(
+@dataclass(frozen=True)
+class SkillScript:
+    """要在会话沙箱里运行的技能脚本：整个 bundle 的文件（相对技能根）、解释器与脚本相对路径。"""
+
+    name: str
+    files: dict[str, bytes]
+    interpreter: tuple[str, ...]
+    relative_path: str
+
+
+async def prepare_script(
     read: ScriptReader,
     workspace_id: int,
     name: str,
     relative_path: str,
-    args: list[str] | None = None,
-    stdin_text: str | None = None,
-    *,
-    executor: Executor,
-) -> ExecResult:
-    """把整个 bundle 物化到临时目录后执行 scripts/ 下脚本,cwd 为 skill 根。
+) -> SkillScript:
+    """校验脚本路径与解释器白名单，取出整个 bundle；执行在会话沙箱里，由 SkillRun 工具经 ctx.sandbox 完成。
 
-    skill 内容经读脚本取出，读事务在执行脚本之前就已结束。
+    skill 内容经读脚本取出，读事务在执行脚本之前就已结束；名称与路径都按 bundle 规则规范化，不越出技能根。
     """
     if not settings.skill_exec_enabled:
         raise AgentException.message(
@@ -408,42 +408,12 @@ async def run_script(
     if not interpreter:
         raise AgentException.message(f"脚本扩展名 {ext!r} 不在解释器白名单内,拒绝执行")
     source = await read(read_script_source, workspace_id, name, rel)
-
-    workdir = tempfile.mkdtemp(prefix="skillrun-")
-    try:
-        skill_root = await asyncio.to_thread(_materialize, Path(workdir).resolve(), source)
-        argv = [*interpreter, str(skill_root / rel), *(args or [])]
-        stdin_bytes = None
-        if stdin_text is not None:
-            stdin_bytes = stdin_text.encode("utf-8")
-        # 最小 env 白名单:严禁下发 API Key、数据库连接串等敏感变量。
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "LANG": os.environ.get("LANG", "C.UTF-8"),
-        }
-        return await executor.run(
-            workdir=str(skill_root),
-            argv=argv,
-            stdin=stdin_bytes,
-            timeout=settings.skill_exec_timeout,
-            env=env,
-        )
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
-
-
-def _materialize(workdir: Path, source: SkillSource) -> Path:
-    """把 bundle 解码写入 workdir/{name}/,返回 skill 根;写盘前逐个校验路径不越出根目录。"""
-    root = (workdir / normalize_relative_path(source.name)).resolve()
-    if not root.is_relative_to(workdir):
+    skill_name = normalize_relative_path(source.name)
+    if "/" in skill_name:
         raise AgentException.message(f"skill 名称非法: {source.name!r}")
     files: dict[str, bytes] = {SKILL_MD: source.content.encode("utf-8")}
-    for rel, entry in source.extra_files.items():
-        files[rel] = decode_file(entry)
-    for rel, data in files.items():
-        dest = (root / normalize_relative_path(rel)).resolve()
-        if not dest.is_relative_to(root):
-            raise AgentException.message(f"资源路径越出 skill 根目录: {rel!r}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-    return root
+    for path, entry in source.extra_files.items():
+        files[normalize_relative_path(path)] = decode_file(entry)
+    return SkillScript(
+        name=skill_name, files=files, interpreter=tuple(interpreter), relative_path=rel
+    )

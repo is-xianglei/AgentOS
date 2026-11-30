@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from core.event_bus import RunBus
     from harness.app.ports import SubAgentLauncher
+    from harness.app.sandbox_port import SessionSandbox
     from harness.app.uow_port import Outcome, RunFence
 
 ToolProfile = Literal[
@@ -272,11 +273,18 @@ class ToolContext:
     fence: RunFence | None = None
     # 这次调用在账本里的键（根运行、发起方、tool_use id）；Agent 工具据此让子运行指回父调用，对账时据此找回子运行。
     call: ToolCallKey | None = None
+    # 会话沙箱门面，由运行时经工具网关按调用注入；Bash、文件工具与 SkillRun 经它执行，缺失时报错而不回落到本机。
+    sandbox: SessionSandbox | None = None
 
     def require_read(self) -> ScriptReader:
         if self.read is None:
             raise AgentException.message("当前执行没有读库入口，不能调用该工具")
         return self.read
+
+    def require_sandbox(self) -> SessionSandbox:
+        if self.sandbox is None:
+            raise AgentException.message("当前执行没有会话沙箱入口，不能调用该工具")
+        return self.sandbox
 
 
 class ReconcileVerdict(StrEnum):

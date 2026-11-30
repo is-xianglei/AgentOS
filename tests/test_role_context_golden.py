@@ -29,6 +29,7 @@ Actor.task，随它们删除）；本测试不观测事件，EXPECTED 逐字不�
 删除极速模式（会话字段 mode_slug）按同一条重新生成：被覆盖的极速分支与 mode_slug 字段本身被删除，
 「情况：主 Agent」区删去 main/turbo/session、main/turbo/agent 与情况的 turbo 字段，驱动不再覆盖回合配置的 mode_slug；
 其余情况逐字不变。
+会话沙箱（docs/sandbox-design.md）按 CLAUDE.md 第 12 条用实际产出重新生成：新增 BashOutput、BashStop、BashList 三个工具（工具清单变化），Bash 入参与重放策略改变；轮次边界认领输入时多查一次后台命令的完成通知（sandbox.lock_notices，替身返回空）。
 """
 
 import hashlib
@@ -79,6 +80,7 @@ from runtime.subagent import TeammateLaunch
 from runtime.scripts import interaction as interaction_scripts
 from runtime.scripts.turn import save_turn_snapshot
 from runtime.teammate import ActivationRef
+from sandbox.service import SandboxService
 from session.repository import SessionRepository
 from skill.service import SkillService
 from team.service import (
@@ -861,6 +863,13 @@ class _Fakes:
         self.world.record("team.lock_lead_mail", session_id=session_id, limit=limit)
         return []
 
+    def lock_notices(self, session_id: int, recipient: str, limit: int) -> list[Any]:
+        """会话域认领 lead 的输入时锁住的后台命令完成通知（沙箱域）：本组情况都没有。"""
+        self.world.record(
+            "sandbox.lock_notices", session_id=session_id, recipient=recipient, limit=limit
+        )
+        return []
+
     def member_status(self, session_id: int, name: str) -> str:
         self.world.record("team.member_status", name=name)
         return "working"
@@ -1019,6 +1028,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, fakes: _Fakes, overrides: dict[str
         "lock_lead_mail",
     ):
         monkeypatch.setattr(TeamService, name, getattr(fakes, name))
+    monkeypatch.setattr(SandboxService, "lock_notices", fakes.lock_notices)
     monkeypatch.setattr(SubAgentRunRepository, "create", fakes.run_create)
     monkeypatch.setattr(SubAgentRunRepository, "finish", fakes.run_finish)
     monkeypatch.setattr(SubAgentRunRepository, "interrupt_running", fakes.run_interrupt_running)

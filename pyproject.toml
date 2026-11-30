@@ -22,6 +22,7 @@ dependencies = [
     "mcp>=2.3,<3",
     "jsonschema>=4.26.0",
     "pyjwt>=2.13.0",
+    "cubesandbox==0.8.0",
 ]
 
 [tool.pytest.ini_options]

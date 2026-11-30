@@ -167,9 +167,46 @@ class Settings(BaseSettings):
     instance_id: str | None = None
 
     # --- skill 脚本执行 -----------------------
+    # 脚本在会话沙箱里执行,输出上限沿用沙箱统一的 sandbox_output_limit_chars。
     skill_exec_enabled: bool = True
-    skill_exec_timeout: int = 30  # 单次执行超时(秒)
-    skill_exec_max_output: int = 65536  # stdout/stderr 各自字节上限
+    skill_exec_timeout: int = Field(default=30, ge=1)  # 单次执行期限(秒)
+
+    # --- 会话沙箱(docs/sandbox-design.md 第 13 节) -----------------------
+    # 驱动: cube / host(host 只用于开发,没有隔离)。必填:未配置或取值不认识时,用到沙箱即报中文错误,不回落。
+    sandbox_driver: str | None = None
+    # 写进沙箱标签,多套 AgentOS 共用一个集群时区分归属;用到沙箱时必填。
+    sandbox_deployment_tag: str | None = None
+    sandbox_io_threads: int = Field(default=16, ge=1)  # 驱动专用线程池大小
+    sandbox_idle_pause_seconds: int = Field(default=900, ge=30)  # 平台空闲暂停阈值
+    sandbox_create_deadline_seconds: int = Field(default=120, ge=10)  # 认领创建的期限
+    sandbox_max_per_workspace: int = Field(default=50, ge=1)  # 每工作区存活沙箱上限
+    sandbox_max_running_commands: int = Field(default=8, ge=1)  # 每会话运行中命令上限
+    # 是否允许出公网;用到沙箱时必填。
+    sandbox_allow_internet: bool | None = None
+    # 逗号分隔的 CIDR;部署时必须写上 AgentOS 自身的内网段(数据库、Redis、后端、沙箱控制面)。
+    sandbox_deny_out: str = ""
+    sandbox_allow_out: str = ""  # 逗号分隔的 CIDR 或主机名
+    sandbox_bash_yield_seconds: int = Field(default=60, ge=1)  # Bash 同步等待窗口
+    sandbox_command_default_timeout_seconds: int = Field(default=600, ge=1)
+    sandbox_command_max_timeout_seconds: int = Field(default=7200, ge=1)
+    sandbox_output_limit_chars: int = Field(default=30000, ge=1000)  # 单次交给模型的输出上限
+    sandbox_command_log_max_bytes: int = Field(default=64 * 1024 * 1024, ge=1024 * 1024)
+    sandbox_file_max_bytes: int = Field(default=100 * 1024 * 1024, ge=1024)  # Read 的文件上限
+    sandbox_exec_timeout_seconds: int = Field(default=60, ge=1)  # Glob / Grep 这类短调用的期限
+    sandbox_watch_poll_seconds: float = Field(default=2, gt=0)  # 后台命令看护的轮询间隔
+    sandbox_watch_lease_seconds: int = Field(default=30, ge=5)  # 看护租约
+    sandbox_host_root: str | None = None  # host 驱动的沙箱目录根;driver=host 时必填
+
+    # --- CubeSandbox(driver=cube 时使用) -----------------------
+    cube_api_url: str | None = None  # CubeAPI 地址,driver=cube 时必填
+    cube_api_key: str | None = None
+    cube_template_id: str | None = None  # deploy/cube-template 注册得到,driver=cube 时必填
+    cube_proxy_node_ip: str | None = None  # 后端不在集群节点上时必填,绕过 *.cube.app 的 DNS
+    cube_proxy_port_http: int = Field(default=80, ge=1, le=65535)
+    cube_sandbox_domain: str = "cube.app"
+    cube_request_timeout_seconds: float = Field(default=30, gt=0)  # 控制面短路由时限
+    # 是否允许 http 的 CubeAPI 地址:API Key 会明文传输,只在可信内网调试时打开。
+    cube_allow_insecure_http: bool = False
 
     # --- 长期 Memory -----------------------
     # Selector/Extractor/Dream 的模型配置已并入 LLM provider 组
@@ -253,6 +290,36 @@ class Settings(BaseSettings):
                 "MCP 超时配置须满足 AGENTOS_MCP_CONNECT_TIMEOUT_SECONDS < "
                 "AGENTOS_MCP_LIST_TIMEOUT_SECONDS < AGENTOS_MCP_RESOLVE_TIMEOUT_SECONDS,"
                 f"当前为 {connect} / {list_timeout} / {resolve}"
+            )
+        return self
+
+    @field_validator(
+        "sandbox_driver",
+        "sandbox_deployment_tag",
+        "sandbox_host_root",
+        "cube_api_url",
+        "cube_api_key",
+        "cube_template_id",
+        "cube_proxy_node_ip",
+        "sandbox_allow_internet",
+        mode="before",
+    )
+    @classmethod
+    def _empty_to_none(cls, value: object) -> object:
+        """.env 留空的可选键读成空串,归一成 None(用到时按驱动报缺失)。"""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _check_sandbox_timeouts(self) -> Settings:
+        """省略 timeout 时的执行期限不能超过执行期限上限。"""
+        default = self.sandbox_command_default_timeout_seconds
+        maximum = self.sandbox_command_max_timeout_seconds
+        if default > maximum:
+            raise ValueError(
+                "AGENTOS_SANDBOX_COMMAND_DEFAULT_TIMEOUT_SECONDS 不能大于 "
+                f"AGENTOS_SANDBOX_COMMAND_MAX_TIMEOUT_SECONDS,当前为 {default} / {maximum}"
             )
         return self
 

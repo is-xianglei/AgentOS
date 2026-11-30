@@ -22,6 +22,7 @@ from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunBus
 from core.events import ORCHESTRATOR_ACTOR, Actor
 from harness.app.ports import SubAgentLauncher
+from harness.app.sandbox_port import SessionSandbox
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.review import check_capability
@@ -115,6 +116,20 @@ class CallBinding(Protocol):
 
     def ledger(self, site: CallSite) -> CallLedger: ...
 
+    def sandbox(
+        self,
+        *,
+        session_id: int,
+        workspace_id: int | None,
+        user_id: int | None,
+        profile: ToolProfile,
+        access: ShellAccess,
+        tmp_root: Path | None,
+        call: ToolCallKey | None,
+    ) -> SessionSandbox | None:
+        """这次调用的会话沙箱门面（命令登记经本执行的网关、带本执行的围栏）；执行没有沙箱入口时为 None。"""
+        ...
+
 
 @dataclass(frozen=True)
 class ToolExecutionContext:
@@ -205,6 +220,7 @@ class ToolExecutor:
         scoped: ScopedGrant | None = None,
         fence: RunFence | None = None,
         call: ToolCallKey | None = None,
+        sandbox: SessionSandbox | None = None,
     ) -> ToolOutput:
         """执行工具并记录调用状态。
 
@@ -212,7 +228,7 @@ class ToolExecutor:
         因此把 PreToolUse / PostToolUse 两个 hook 挂在此处,一处覆盖全部产出者。
         ledger 决定调用记录与事务型工具的写入落在哪个工作单元里；read 是 I/O 型工具的读库入口，原样放进工具上下文；
         subagents 是运行时注入的子代理启动器,scoped 是本执行的作用域工具,fence 与 call 是本执行写库的围栏与
-        这次调用的账本键(都放进工具上下文,Agent 工具交给子运行)。
+        这次调用的账本键(都放进工具上下文,Agent 工具交给子运行);sandbox 是这次调用的会话沙箱门面。
         能力拒绝与 Hook 拦截的文本以 ToolOutput.ok 返回,与原先回给模型的结果一致。
         工具自身抛出失租(子运行的写在根运行的围栏上失败)时不记结果、原样上抛:效果是否完整未知,
         意图保持执行中,由接手者对账或终态脚本收尾。
@@ -325,6 +341,7 @@ class ToolExecutor:
                 read=read,
                 fence=fence,
                 call=call,
+                sandbox=sandbox,
             )
             recorded = True
             if isinstance(tool, TransactionalTool):
@@ -624,6 +641,7 @@ class ToolGateway:
         existing 是账本里已有的记录（审批后执行、safe 重放），None 表示新调用。
         """
         binding = self._require_binding()
+        call = binding.key_of(tool_use_id) if tool_use_id is not None else None
         ledger = binding.ledger(
             CallSite(
                 session_id=session_id,
@@ -660,5 +678,14 @@ class ToolGateway:
             subagents=self.subagents,
             scoped=self.scoped,
             fence=binding.fence(),
-            call=binding.key_of(tool_use_id) if tool_use_id is not None else None,
+            call=call,
+            sandbox=binding.sandbox(
+                session_id=session_id,
+                workspace_id=workspace_id,
+                user_id=user_id,
+                profile=self.context.profile,
+                access=self.context.shell_access,
+                tmp_root=self.context.shell_tmp_root,
+                call=call,
+            ),
         )

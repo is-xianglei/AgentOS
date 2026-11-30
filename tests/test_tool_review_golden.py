@@ -23,6 +23,7 @@ subagent_event 外层（agent_name 为 Explore、general-purpose、审稿人）�
 删除极速模式（会话字段 mode_slug）按同一条重新生成：被覆盖的极速分支与 mode_slug 字段本身被删除，
 「情况：主运行时」区删去 main/turbo_ignores_plan 与情况的 mode_slug 字段，驱动不再覆盖回合配置的 mode_slug；
 其余情况逐字不变。
+会话沙箱（docs/sandbox-design.md）按 CLAUDE.md 第 12 条用实际产出重新生成：新增 BashOutput、BashStop、BashList 三个工具（工具清单变化），Bash 入参与重放策略改变；轮次边界认领输入时多查一次后台命令的完成通知（sandbox.lock_notices，替身返回空）。
 """
 
 import hashlib

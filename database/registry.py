@@ -35,6 +35,11 @@ from mcp_server.models import (  # noqa: F401
 from model_service.models import ModelProviderRecord, ModelRoleRecord  # noqa: F401
 from permission.models import PermissionRuleRecord  # noqa: F401
 from plan.models import SessionPlanRecord  # noqa: F401
+from sandbox.models import (  # noqa: F401
+    SandboxCommandRecord,
+    SandboxRecord,
+    SandboxReleaseRecord,
+)
 from session.models import (  # noqa: F401
     SessionInputRecord,
     SessionMessage,

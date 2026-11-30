@@ -30,6 +30,9 @@ class _RecordingBinding:
         self.sites.append(site)
         return object()
 
+    def sandbox(self, **scope: object) -> None:
+        return None
+
 
 def test_lead_gateway_exposes_control_plane_tools() -> None:
     gateway = ToolGateway.create(

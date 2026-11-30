@@ -25,6 +25,8 @@ from harness.domain.prompts.runs import (
 )
 from harness.domain.prompts.team import render_lead_inbox
 from harness.domain.tool import ToolCaller
+from sandbox.schemas import CommandNotice
+from sandbox.service import LEAD_RECIPIENT, SandboxService
 from session.models import (
     CLIENT_INPUT_INDEX,
     TURN_ACTIVE_STATUSES,
@@ -319,15 +321,16 @@ class Admission:
 
 @dataclass(frozen=True)
 class ClaimedInputs:
-    """一次认领到的输入：用户发言、发给 lead 的队友消息，与渲染好的 user 消息正文。"""
+    """一次认领到的输入：用户发言、发给 lead 的队友消息、后台命令的完成通知，与渲染好的 user 消息正文。"""
 
     inputs: tuple[SessionInputRecord, ...]
     mails: tuple["LeadMail", ...]
     text: str
+    notices: tuple[CommandNotice, ...] = ()
 
     @property
     def origin(self) -> str:
-        """认领到的输入里有用户发言 → user，否则 team（§8.4）。"""
+        """认领到的输入里有用户发言 → user，否则 team（§8.4）：只有队友消息或完成通知的回合计入自动回合上限。"""
         return "user" if self.inputs else "team"
 
 
@@ -389,12 +392,12 @@ def _accepts_team_mail(session: SessionRecord) -> bool:
     return session.workflow_id is None
 
 
-def _render_inputs(items: Sequence["SessionInputRecord | LeadMail"]) -> str:
-    """按到达先后渲染：用户发言原文，相邻的队友消息合成一个 <team-inbox> 块，段间空一行。"""
+def _render_inputs(items: Sequence["SessionInputRecord | LeadMail | CommandNotice"]) -> str:
+    """按到达先后渲染：用户发言原文，完成通知是自带标签的一段，相邻的队友消息合成一个 <team-inbox> 块，段间空一行。"""
     segments: list[str] = []
     mails: list[str] = []
     for item in items:
-        if isinstance(item, SessionInputRecord):
+        if isinstance(item, (SessionInputRecord, CommandNotice)):
             if mails:
                 segments.append(render_lead_inbox(mails))
                 mails = []
@@ -816,9 +819,10 @@ class SessionService:
         actor_user_id: int,
         workspace_id: int,
     ) -> None:
-        """软删除单个会话(级联标记消息/快照/任务等子表)。提交交给工作单元网关统一处理。"""
+        """软删除单个会话(级联标记消息/快照/任务等子表),会话沙箱转释放并写销毁 outbox。提交交给工作单元网关统一处理。"""
         session = self.require_write_access(session_id, actor_user_id, workspace_id)
         self.repo.delete(session)
+        SandboxService(self.db).release_session(session_id)
 
     def delete_many(
         self,
@@ -831,6 +835,9 @@ class SessionService:
         # 先逐个校验写权限，任一无权限即整批失败，不会出现只删掉一部分的情况。
         for session_id in normalized_ids:
             self.require_write_access(session_id, actor_user_id, workspace_id)
+        sandboxes = SandboxService(self.db)
+        for session_id in normalized_ids:
+            sandboxes.release_session(session_id)
         return self.repo.delete_by_ids(normalized_ids)
 
     def lock_interaction_turn(
@@ -1255,7 +1262,7 @@ class SessionService:
         # 局部导入：team.service 顶层导入了本模块，改顶层会成环。
         from team.service import TeamService
 
-        pending: list[tuple[Any, int, int, SessionInputRecord | LeadMail]] = [
+        pending: list[tuple[Any, int, Any, SessionInputRecord | LeadMail | CommandNotice]] = [
             (item.created_at, 0, item.id, item)
             for item in self.repo.lock_pending_inputs(session_id, INPUT_CLAIM_LIMIT)
         ]
@@ -1264,8 +1271,15 @@ class SessionService:
                 (mail.created_at, 1, mail.id, mail)
                 for mail in TeamService(self.db).lock_lead_mail(session_id, INPUT_CLAIM_LIMIT)
             )
+            # 后台命令的完成通知是第三种输入（docs/sandbox-design.md 9.2 节），与队友消息同受自动回合上限约束。
+            pending.extend(
+                (notice.created_at, 2, notice.command_id, notice)
+                for notice in SandboxService(self.db).lock_notices(
+                    session_id, LEAD_RECIPIENT, INPUT_CLAIM_LIMIT
+                )
+            )
         pending.sort(key=lambda entry: entry[:3])
-        chosen: list[SessionInputRecord | LeadMail] = []
+        chosen: list[SessionInputRecord | LeadMail | CommandNotice] = []
         total = 0
         for *_, item in pending[:INPUT_CLAIM_LIMIT]:
             total += len(item.content)
@@ -1276,8 +1290,11 @@ class SessionService:
             return None
         return ClaimedInputs(
             inputs=tuple(item for item in chosen if isinstance(item, SessionInputRecord)),
-            mails=tuple(item for item in chosen if not isinstance(item, SessionInputRecord)),
+            mails=tuple(
+                item for item in chosen if not isinstance(item, (SessionInputRecord, CommandNotice))
+            ),
             text=_render_inputs(chosen),
+            notices=tuple(item for item in chosen if isinstance(item, CommandNotice)),
         )
 
     def _consume(self, claimed: ClaimedInputs, turn_id: UUID, message_id: int) -> None:
@@ -1288,6 +1305,10 @@ class SessionService:
             self.repo.mark_inputs_consumed(list(claimed.inputs), turn_id, message_id)
         if claimed.mails:
             TeamService(self.db).mark_lead_mail_read([mail.id for mail in claimed.mails])
+        if claimed.notices:
+            SandboxService(self.db).consume_notices(
+                [notice.command_id for notice in claimed.notices], turn_id
+            )
 
     def claim_round_inputs(
         self,

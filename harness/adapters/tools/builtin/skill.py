@@ -2,29 +2,43 @@
 
 - SkillTool(Skill):加载指定 skill 的正文 + 附属文件清单。
 - SkillResourceTool(SkillResource):读取单个资源文件(文本内联,二进制只给描述)。
-- SkillRunTool(SkillRun):执行 scripts/ 下脚本,返回退出码 + 截断后的 stdout/stderr。
+- SkillRunTool(SkillRun):在会话沙箱里执行 scripts/ 下脚本,返回退出码 + 有界的 stdout/stderr。
 
 均继承 harness.domain.tool.PydanticTool,run async 返回 str;读 Skill 经 ctx.read 执行 skill.service 的
-读脚本(只读短事务,不持有调用方的会话),正文解析、MIME 推断与脚本执行经动作层
-skill.actions(load_body、guess_mime、run_script)。正文要按 YAML 解析、MIME 要读系统文件推断,都属动作层,
+读脚本(只读短事务,不持有调用方的会话),正文解析、MIME 推断与脚本准备经动作层
+skill.actions(load_body、guess_mime、prepare_script),脚本经 ctx.sandbox 在会话沙箱里执行。正文要按 YAML 解析、MIME 要读系统文件推断,都属动作层,
 所以三个工具都是 I/O 型而不是事务型(docs/short-transaction-design.md §7.2);
 领域错误在 run 内捕获转可读中文文本,不抛给框架。
 禁用的 skill 由 SkillService 拒绝访问,与不存在报同一条错误。
 """
 
+import posixpath
+import shlex
+from typing import Any
+
 from pydantic import BaseModel, Field
 
+from core.config import settings
 from core.errors import AgentException
-from core.executor import get_executor
+from harness.adapters.tools.builtin.bash import reconcile_command, sandbox_error_text
+from harness.domain.sandbox import (
+    CommandState,
+    CommandView,
+    SandboxError,
+    render_backgrounded,
+    render_status,
+)
 from harness.domain.tool import (
     ALL_PROFILES_AND_DELEGATE,
     PydanticTool,
+    Reconcilable,
+    Reconciliation,
     ReplayPolicy,
     ToolContext,
     ToolProfile,
     tool_policy,
 )
-from skill.actions import guess_mime, load_body, run_script
+from skill.actions import guess_mime, load_body, prepare_script
 from skill.service import read_skill_resource, read_skill_resources
 
 # Skill 工具由已绑定 Skill 自动注入；不允许普通 Agent 伪造基础工具绑定。
@@ -106,7 +120,7 @@ class SkillTool(PydanticTool):
             f"以下资源可用 SkillResource 工具按 relative_path 读取:\n"
             f"{resource_block}\n"
             f"脚本(scripts/)可读取查看;如需运行,使用 SkillRun 工具"
-            f"(当前为进程内执行,受超时与输出上限约束)。\n"
+            f"(在会话沙箱里执行,受执行期限与输出上限约束)。\n"
             f"</skill_resources>"
         )
 
@@ -163,11 +177,11 @@ class SkillRunInput(BaseModel):
     stdin: str | None = Field(default=None, description="写入脚本标准输入的文本")
 
 
-class SkillRunTool(PydanticTool):
+class SkillRunTool(PydanticTool, Reconcilable):
     name = "SkillRun"
     description = (
-        "执行指定 skill 的脚本(scripts/ 下),返回退出码与截断后的 stdout/stderr。"
-        "进程内执行,受超时与输出上限约束。"
+        "在会话沙箱里执行指定 skill 的脚本(scripts/ 下),返回退出码与 stdout/stderr。"
+        "工作目录是会话工作区,技能目录只读,受执行期限与输出上限约束。"
     )
     input_model = SkillRunInput
     policy = tool_policy(
@@ -179,30 +193,54 @@ class SkillRunTool(PydanticTool):
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         requires_approval=True,
         requires_bound_skill=True,
-        replay=ReplayPolicy.NEVER,
+        # 命令 ID 由账本键推导，与 Bash 一样按 ID 查沙箱对账。
+        replay=ReplayPolicy.RECONCILE,
     )
 
     async def run(self, args: SkillRunInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.skill_name, ctx):
             return _unknown_skill(args.skill_name)
         try:
-            result = await run_script(
-                ctx.require_read(),
-                ctx.workspace_id,
-                args.skill_name,
-                args.relative_path,
-                args.args,
-                args.stdin,
-                executor=get_executor(),
+            script = await prepare_script(
+                ctx.require_read(), ctx.workspace_id, args.skill_name, args.relative_path
             )
         except AgentException as exc:
             return f"错误:{exc.message}"
-        status = "超时被终止" if result.timed_out else f"退出码 {result.exit_code}"
-        parts = [
-            f"执行结果:{status}",
-        ]
-        if result.truncated:
-            parts.append("(输出已按上限截断)")
-        parts.append(f"--- stdout ---\n{result.stdout}")
-        parts.append(f"--- stderr ---\n{result.stderr}")
-        return "\n".join(parts)
+        sandbox = ctx.require_sandbox()
+        try:
+            root = await sandbox.ensure_skill(script.name, script.files)
+            command = shlex.join(
+                [*script.interpreter, posixpath.join(root, script.relative_path), *(args.args or [])]
+            )
+            view = await sandbox.run_command(
+                command,
+                cwd=None,
+                timeout_seconds=settings.skill_exec_timeout,
+                background=False,
+                stdin=None if args.stdin is None else args.stdin.encode("utf-8"),
+                env={"SKILL_DIR": root},
+            )
+        except SandboxError as exc:
+            return sandbox_error_text(exc)
+        return render_skill_result(view)
+
+    async def reconcile(self, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
+        return await reconcile_command(ctx)
+
+
+def render_skill_result(view: CommandView) -> str:
+    """脚本结果：执行状态、省略说明与两个流；超窗转后台时给后台说明。"""
+    if not view.state.terminal:
+        return render_backgrounded(view)
+    if view.state is CommandState.TIMED_OUT:
+        status = "超时被终止"
+    elif view.state is CommandState.EXITED:
+        status = f"退出码 {view.exit_code}"
+    else:
+        status = render_status(view)
+    parts = [f"执行结果:{status}"]
+    if view.omitted_bytes > 0:
+        parts.append(f"(已省略较早的输出 {view.omitted_bytes} 字节)")
+    parts.append(f"--- stdout ---\n{view.stdout}")
+    parts.append(f"--- stderr ---\n{view.stderr}")
+    return "\n".join(parts)

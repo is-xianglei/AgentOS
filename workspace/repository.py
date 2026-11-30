@@ -73,6 +73,15 @@ class WorkspaceRepository:
         )
         return list(self.db.scalars(stmt))
 
+    def lock(self, workspace_id: int) -> WorkspaceRecord | None:
+        """FOR NO KEY UPDATE 锁工作区行：串行化同一工作区的配额核对，不挡外键检查。"""
+        stmt = (
+            select(WorkspaceRecord)
+            .where(WorkspaceRecord.id == workspace_id)
+            .with_for_update(key_share=True)
+        )
+        return self.db.scalars(stmt).first()
+
     def update(self, workspace: WorkspaceRecord) -> WorkspaceRecord:
         self.db.flush()
         self.db.refresh(workspace)

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
@@ -29,6 +29,7 @@ from runtime import execution
 from runtime import team as team_module
 from runtime.scheduler import RunScheduler
 from runtime.team import TeamRuntime
+from sandbox.models import SandboxCommandRecord, SandboxRecord, SandboxReleaseRecord
 from session.models import SessionRecord
 from session.repository import SessionRepository
 from session.service import derive_session_status
@@ -36,6 +37,7 @@ from team.repository import TeamRepository
 from team.service import derive_member_status
 from team_definition.models import TeamDefinitionRecord
 from tools.models import ToolCallRecord
+from tests.fixtures.fake_sandbox_driver import FakeSandboxDriver, fake_sandbox_config
 from tests.fixtures.harness_factory import make_agent_runtime
 from tests.fixtures.pg_engine import pg_engine
 from user.models import UserRecord
@@ -61,13 +63,18 @@ class TeamPg:
     lead_turns: list[uuid.UUID] = field(default_factory=list)
     # 用例里经准入新建的会话（Team 会话），认领范围要包含它们。
     extra_sessions: set[int] = field(default_factory=set)
+    # 会话沙箱的内存替身驱动：本用例的沙箱、命令与文件都在它里面。
+    sandbox_driver: FakeSandboxDriver = field(default_factory=FakeSandboxDriver)
 
     def harness(self, **overrides: Any) -> Harness:
-        """组装根的默认装配，会话、调度器换成本测试的；默认不带作用域工具来源（overrides 可换）。"""
+        """组装根的默认装配，会话、调度器换成本测试的；默认不带作用域工具来源，会话沙箱用本用例的内存替身驱动
+        （overrides 可换）。"""
         fields: dict[str, Any] = {
             "scoped_tools": (),
             "session_factory": self.sessions,
             "scheduler": self.scheduler,
+            "sandbox_driver": lambda: self.sandbox_driver,
+            "sandbox_config": fake_sandbox_config,
         }
         return replace(default_harness(), **{**fields, **overrides})
 
@@ -182,6 +189,16 @@ async def cleanup(engine: AsyncEngine, user_id: int, workspace_id: int) -> None:
     """物理删除本测试的数据：会话（级联消息、轮次、团队、成员、激活、任务、Workflow 回合）、Team 定义、Workflow、
     Agent、用户与工作区（Workflow 成员绑定按 RESTRICT 引用 Agent，先删 Workflow）。"""
     async with engine.begin() as conn:
+        # 沙箱三张表按 RESTRICT 引用会话与工作区：先删它们，再删会话。
+        sessions = select(SessionRecord.id).where(SessionRecord.user_id == user_id)
+        sandboxes = select(SandboxRecord.id).where(SandboxRecord.session_id.in_(sessions))
+        await conn.execute(
+            delete(SandboxReleaseRecord).where(SandboxReleaseRecord.sandbox_id.in_(sandboxes))
+        )
+        await conn.execute(
+            delete(SandboxCommandRecord).where(SandboxCommandRecord.session_id.in_(sessions))
+        )
+        await conn.execute(delete(SandboxRecord).where(SandboxRecord.session_id.in_(sessions)))
         await conn.execute(delete(SessionRecord).where(SessionRecord.user_id == user_id))
         await conn.execute(
             delete(TeamDefinitionRecord).where(TeamDefinitionRecord.workspace_id == workspace_id)

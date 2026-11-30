@@ -3,6 +3,9 @@
 from harness.adapters.tools.builtin import (
     AgentTool,
     AskUserQuestionTool,
+    BashListTool,
+    BashOutputTool,
+    BashStopTool,
     BashTool,
     EchoTool,
     EditTool,
@@ -49,8 +52,11 @@ class BuiltinToolProvider(ToolProvider):
             EditTool(),
             GlobTool(),
             GrepTool(),
-            # Shell 工具
+            # Shell 工具：命令在会话沙箱里执行，后三个查看、停止、列出后台命令
             BashTool(),
+            BashOutputTool(),
+            BashStopTool(),
+            BashListTool(),
             # 任务工具
             TaskCreateTool(),
             TaskGetTool(),

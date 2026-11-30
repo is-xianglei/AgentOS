@@ -34,6 +34,7 @@ from harness.app.ports import (
 )
 from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
+from harness.app.sandbox_port import SandboxAccess
 from harness.app.tool_set import ToolSet
 from harness.app.uow_port import RequestUnitOfWork, SchedulerHints, UnitOfWork
 from harness.domain.messages import UserMessage
@@ -92,6 +93,7 @@ class AgentRuntime:
         tool_resolver: TurnToolResolver,
         compact_model: Callable[[], ResolvedModel],
         subagents: SubAgentLauncher,
+        sandboxes: SandboxAccess,
         unit_of_work: UnitOfWorkFactory,
         requests: RequestUnitOfWork,
         hints: SchedulerHints,
@@ -103,7 +105,8 @@ class AgentRuntime:
         reviewer_for、memory_for 按本执行的工作单元网关构造审核员（权限判定经读脚本）与记忆 Provider；
         models 是模型解析器（读脚本取工作区模型配置，不绑定会话）；tools 是平台工具集，tool_resolver 在后台
         执行里每回合解析一次作用域工具；compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
-        subagents 是 Agent 工具用的子代理启动器；unit_of_work 按事件总线构造属于本执行的工作单元网关；
+        subagents 是 Agent 工具用的子代理启动器；sandboxes 是会话沙箱入口（工具经它按调用拿门面）；
+        unit_of_work 按事件总线构造属于本执行的工作单元网关；
         requests 是请求路径上的读写入口（准入、人工交互的决定与取消）：不属于任何执行、没有事件出口，
         唤醒提示提交后交给调度器；hints 是本进程调度器的提示口；leases 是回合的租约存储（执行包装层的心跳、
         offset 预留与收尾经它）。运行时不持有数据库会话：调度器认领后按认领现建一个实例、绑定执行即可。
@@ -119,6 +122,7 @@ class AgentRuntime:
         self.tools = tools
         self.tool_resolver = tool_resolver
         self.subagents = subagents
+        self.sandboxes = sandboxes
         self.unit_of_work = unit_of_work
         self.requests = requests
         self.hints = hints
@@ -467,6 +471,7 @@ class AgentRuntime:
             bus=self.bus,
             agent_id=agent_id,
             policies=policies,
+            sandboxes=self.sandboxes,
         )
 
     def lead_execution(self, fences: TurnFences, calls: RunCalls) -> LeadExecution:

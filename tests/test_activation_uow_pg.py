@@ -24,7 +24,7 @@ from harness.adapters.tools.builtin.echo import EchoTool
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
 from harness.app.uow_port import RunFence
 from harness.domain.messages import AssistantMessage, ToolCall
-from harness.domain.tool import ToolCaller, ToolContext
+from harness.domain.tool import ReplayPolicy, ToolCaller, ToolContext
 from runtime import execution
 from runtime.calls import RunCalls
 from runtime.scripts.activation import append_activation_step, begin_activation_round
@@ -299,10 +299,16 @@ def execution_clock_past() -> Any:
     return datetime.now(UTC) - timedelta(minutes=5)
 
 
-async def _dangling(env: TeamPg, *calls: ToolCall, started: tuple[str, ...] = ()) -> uuid.UUID:
+async def _dangling(
+    env: TeamPg,
+    *calls: ToolCall,
+    started: tuple[str, ...] = (),
+    replay: dict[str, ReplayPolicy] | None = None,
+) -> uuid.UUID:
     """构造工具阶段中断的现场：认领激活、跑一个轮次边界、落 assistant 消息（含工具调用），然后租约到期。
 
-    started 里的调用已记意图（账本 running、还没有结果）：执行中崩溃，结果未知。
+    started 里的调用已记意图（账本 running、还没有结果）：执行中崩溃，结果未知。replay 按调用 ID 覆盖意图里
+    快照的重放策略（模拟策略变更之前记下的意图），其余取工具当前的策略。
     """
     await _spawn(env)
     owners = ("crashed-owner",)
@@ -334,7 +340,7 @@ async def _dangling(env: TeamPg, *calls: ToolCall, started: tuple[str, ...] = ()
             session_id=env.session_id,
             tool_name=call.tool_name,
             key=ToolCaller.teammate(claim.activation_id, claim.member_name).key(call.id),
-            replay=policies.policy_for(call.tool_name).replay,
+            replay=(replay or {}).get(call.id, policies.policy_for(call.tool_name).replay),
         )
         await uow.write(fence, start_call, RunCall(ledger, call, None), call.arguments, None)
     async with env.sessions() as db:
@@ -395,6 +401,8 @@ async def test_tools_phase_resume_with_never_tool_needs_attention(env) -> None:
         ToolCall(id="b1", tool_name="Bash", arguments={"command": "rm -rf build"}),
         ToolCall(id="e1", tool_name="echo", arguments={"text": "之后的"}),
         started=("b1",),
+        # Bash 现在是 reconcile；这条意图是改为沙箱执行之前记下的，快照的重放策略仍是 never。
+        replay={"b1": ReplayPolicy.NEVER},
     )
     llm = _ScriptedLLM()
 
@@ -495,6 +503,7 @@ def _lead_gateway(env: TeamPg, turn_id: uuid.UUID) -> ToolGateway:
         bus=NullStreamBus(),
         agent_id=None,
         policies=harness.tools,
+        sandboxes=harness.sandbox_access(),
     )
     return ToolGateway.create(calls, "lead", principal_name="lead", policies=harness.tools)
 

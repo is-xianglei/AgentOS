@@ -187,7 +187,7 @@ Memory Worker 已按「准备（短事务）→ 无事务调模型 → 应用（
 | --- | --- | --- |
 | R1 | 第三方导入白名单：`sqlalchemy`（不含 `sqlalchemy.ext.asyncio`、`sqlalchemy.util`）、`pydantic`；其余第三方一律禁止 | httpx、redis、anthropic、openai、mcp、greenlet、anyio 等任何库带来的网络 I/O 或手工 await（`sqlalchemy.util.await_only` 是同步代码里 await 任意协程的逃生口，`_concurrency_py3k.py:109-132`） |
 | R2 | 标准库黑名单：asyncio、threading、concurrent、multiprocessing、subprocess、socket、ssl、select、selectors、http、urllib、smtplib、ftplib、signal、shutil、tempfile、glob、importlib、mimetypes；pathlib 只许 PurePath 系列 | 事件循环原语（sleep、Event、Lock、to_thread、create_task）、线程、进程、网络、文件、动态导入；mimetypes 首次推断会读系统 MIME 文件 |
-| R3 | 项目内导入黑名单：`database.engine`、`database.uow`、`runtime`（`runtime.scripts` 内部互引除外）、`harness.adapters`（事务型工具模块之间除外）、`hooks`、`core.event_bus`、`core.executor`、任何 `actions` 模块 | 引擎与会话工厂、运行时编排、Hook、真实 emit、进程执行、绕道动作层 |
+| R3 | 项目内导入黑名单：`database.engine`、`database.uow`、`runtime`（`runtime.scripts` 内部互引除外）、`harness.adapters`（事务型工具模块之间除外）、`hooks`、`core.event_bus`、任何 `actions` 模块 | 引擎与会话工厂、运行时编排、Hook、真实 emit、绕道动作层 |
 | R4 | 调用黑名单：`open`、`io.open`、`input`、`print`、`eval`、`exec`、`__import__`、`time.sleep`、`os.system`、`os.popen`；构造 `Session`、`sessionmaker`、`create_engine`；任意对象的 `.get_bind()`、`.connection()`、`.commit()`、`.rollback()`、`.close()`、`.begin()`（`.begin_nested()` 允许） | 文件 I/O、阻塞等待、动态调用、另开会话或取原始驱动连接、脚本自行提交 |
 | R5 | 不得 `except BaseException`、裸 `except:`、捕获 `CancelledError` / `GeneratorExit` | 吞掉 run_sync 抛进脚本的取消，让被取消的任务继续发 SQL（§4.1） |
 | R6 | 全仓只有 `database/uow.py` 可以导入 `sqlalchemy.ext.asyncio` 与 `database.engine`；例外：`database/engine.py` 建引擎要用前者，组装根可导入后者（它只把引擎交给网关） | 第二种数据库访问方式 |
@@ -572,11 +572,13 @@ HugAgentOS 有只追加的 chat_run_operations（`(run_id, operation_seq)` 唯�
 | --- | --- | --- | --- |
 | TaskCreate、TaskGet、TaskUpdate、TaskList、WritePlan、TeamList、ListMessages、TeamCreate、TeamSpawn、SendMessage | 事务型 | safe（由类别决定，不可声明别的） | 业务写入与结果同一次提交：有结果 ⇔ 已生效。WritePlan 第 5 步仍是 I/O 型、留在 lead 事务里（见 §7.3 过渡期） |
 | Skill、SkillResource | I/O 型，只读，经 `ctx.read` | safe | 只读。不能做成事务型：正文要按 YAML 解析剥离 frontmatter、附属文件要按路径推断 MIME，两者都属动作层（R1 禁 yaml、R2 禁 mimetypes，§3.1 批次 E）；读脚本取原文，解析在脚本外（第 5 步） |
-| Read、Glob、Grep、echo、Weather | I/O 型 | safe | 只读 |
+| Read、Glob、Grep、echo、Weather | I/O 型 | safe | 只读（文件工具经会话沙箱，docs/sandbox-design.md 8.3 节） |
+| BashOutput、BashStop、BashList | I/O 型 | safe | 只读，或只停本会话的命令；停止已结束的命令没有副作用（docs/sandbox-design.md 8.2 节） |
 | Write | I/O 型 | safe | 整文件覆盖，幂等 |
 | Edit | I/O 型 | reconcile | 读文件：old_string 已不在且 new_string 已在 → 已生效；old_string 在且 new_string 不在 → 未生效，重新执行；删除（new_string 为空）只看 old_string；其余（new_string 包含 old_string 的追加、两者都不在、读不到文件）判断不了 → needs_attention。原稿只写了「已生效」一条，追加式编辑在已生效后两者都在，按「未生效」重放会写两遍 |
 | Agent | I/O 型 | reconcile（第 9 步起；第 3 步先声明 never） | subagent_runs 已 completed → 取回报告；否则子运行账本（caller_key=subagent:{id}）里没有 safe 以外的已执行效果 → 重新执行，有则 needs_attention。前提是能从父调用找到子运行：第 9 步补了指回父调用的列（run_id、caller_key、tool_use_id，迁移 0040），实现见 §13.1「第 9 步已实现」 |
-| Bash、SkillRun、MCP 工具 | I/O 型 | never | 任意副作用 |
+| Bash、SkillRun | I/O 型 | reconcile（会话沙箱起） | 命令 ID 由账本键推导（uuid5），沙箱里的命令助手按 ID 幂等启动：命令账本没有这一行 → 未执行；终态 → 按行补结果；沙箱里没有 → 未执行，重新执行仍用同一个 ID；仍在运行 → 按已转后台补结果；沙箱不在了 → needs_attention（docs/sandbox-design.md 8.1 节） |
+| MCP 工具 | I/O 型 | never | 任意副作用 |
 | EnterPlanMode、ExitPlanMode、AskUserQuestion | 交互型 | never（默认，不声明） | 不执行，走挂起（§11）；账本里只会是 awaiting_interaction 或终态，不会悬空 |
 
 TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`runtime/team.py:151-263`）改为事务型：写入在结果脚本里，
@@ -643,6 +645,10 @@ TeamCreate、TeamSpawn、SendMessage 由「自开短事务 + 后台唤醒」（`
 | lead | 运行中追加的用户发言 | 新表 `session_inputs` |
 | lead | 队友发给 lead 的消息（含空闲通知、关停回应） | `team_messages`（recipient = lead） |
 | 队友 | 发给该成员的消息 | `team_messages`（recipient = 成员名） |
+| lead | 后台命令的完成通知（lead 与子代理发起的命令） | `sandbox_commands`（recipient = lead、notice_state = pending） |
+| 队友 | 该成员发起的后台命令的完成通知 | `sandbox_commands`（recipient = teammate:{成员名}） |
+
+完成通知与队友消息同受自动回合上限约束，认领时随入史标 consumed（docs/sandbox-design.md 9.2 节）。
 
 - `session_inputs`（session 域）：id、session_id、user_id、content、created_at、consumed_at、consumed_turn_id、consumed_message_id；
   部分索引 `(session_id) WHERE consumed_at IS NULL`。前端联调时加 `client_input_id`（客户端发言ID，迁移 0042）与部分唯一索引

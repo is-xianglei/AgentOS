@@ -8,7 +8,6 @@ save 的启用与复活规则、JSONB 往返、软删过滤与 HTTP 路由由 te
 
 import inspect
 import io
-import os
 import zipfile
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -18,7 +17,6 @@ from sqlalchemy.exc import IntegrityError
 
 import database.registry  # noqa: F401  构造 ORM 实例前需全部映射在册
 from core.errors import AgentException
-from core.executor import ExecResult, Executor
 from harness.adapters.tools.builtin.skill import SkillResourceTool, SkillTool
 from harness.domain.tool import ToolContext
 from skill import actions as skill_actions
@@ -147,21 +145,6 @@ class _FakeRepo:
         self.soft_deleted.append(record.id)
 
 
-class _FakeExecutor(Executor):
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-        self.snapshot: dict[str, bytes] = {}
-
-    async def run(self, *, workdir, argv, stdin, timeout, env) -> ExecResult:
-        self.calls.append({"workdir": workdir, "argv": argv, "stdin": stdin, "env": env})
-        for base, _, names in os.walk(workdir):
-            for file_name in names:
-                path = os.path.join(base, file_name)
-                with open(path, "rb") as fp:
-                    self.snapshot[os.path.relpath(path, workdir)] = fp.read()
-        return ExecResult(exit_code=0, stdout="ok", stderr="", timed_out=False, truncated=False)
-
-
 @pytest.fixture(autouse=True)
 def _fake_workspace(monkeypatch):
     _FakeWorkspaceService.calls = []
@@ -191,10 +174,10 @@ def _service(repo: _FakeRepo) -> SkillService:
     return service
 
 
-async def _run_script(monkeypatch, service: SkillService, executor: Executor, *args, **kwargs):
-    """脚本执行在动作层：读 Skill 经读脚本交给给定的数据层服务。"""
+async def _prepare(service: SkillService, *args):
+    """脚本准备在动作层：读 Skill 经读脚本交给给定的数据层服务；执行在会话沙箱里，不在这里。"""
     _ROUTED["service"] = service
-    return await skill_actions.run_script(_read, *args, executor=executor, **kwargs)
+    return await skill_actions.prepare_script(_read, *args)
 
 
 def _zip(files: dict[str, str | bytes]) -> bytes:
@@ -525,7 +508,6 @@ async def test_runtime_access_rejects_disabled_skill(monkeypatch):
     monkeypatch.setattr(skill_actions.settings, "skill_exec_enabled", True)
     repo = _FakeRepo(_record(is_enabled=False))
     service = _service(repo)
-    executor = _FakeExecutor()
     calls = [
         lambda: skill_actions.load_body(_read, 1, "demo"),
         lambda: service.list_resources(1, "demo"),
@@ -541,10 +523,9 @@ async def test_runtime_access_rejects_disabled_skill(monkeypatch):
         assert exc_info.value.status_code == 404
         assert "不存在或已禁用" in exc_info.value.message
     with pytest.raises(AgentException) as exc_info:
-        await _run_script(monkeypatch, service, executor, 1, "demo", "scripts/run.py")
+        await _prepare(service, 1, "demo", "scripts/run.py")
     assert exc_info.value.status_code == 404
     assert "不存在或已禁用" in exc_info.value.message
-    assert executor.calls == []
 
 
 async def test_detail_and_export_remain_available_when_disabled():
@@ -602,61 +583,48 @@ async def test_read_resource_inlines_text_and_describes_binary():
         service.read_resource(1, "demo", "../etc/passwd")
 
 
-async def test_run_script_materializes_bundle_and_cleans_up(monkeypatch):
+async def test_prepare_script_collects_bundle_and_interpreter(monkeypatch):
+    """准备脚本：整个 bundle（含 SKILL.md）按相对路径交出，解释器取白名单；执行交给会话沙箱。"""
     monkeypatch.setattr(skill_actions.settings, "skill_exec_enabled", True)
-    monkeypatch.setenv("AGENTOS_FAKE_SECRET", "should-not-leak")
     extra = {
         "scripts/run.py": encode_file(b"print(1)"),
         "assets/a.bin": encode_file(b"\xff\x00"),
     }
-    executor = _FakeExecutor()
     service = _service(_FakeRepo(_record(extra_files=extra)))
 
-    result = await _run_script(
-        monkeypatch, service, executor, 1, "demo", "scripts/run.py", ["--x"], "输入",
-    )
+    script = await _prepare(service, 1, "demo", "scripts\\run.py")
 
-    (call,) = executor.calls
-    assert result.exit_code == 0
-    assert executor.snapshot == {
+    assert script.name == "demo"
+    assert script.interpreter == ("python",)
+    assert script.relative_path == "scripts/run.py"
+    assert script.files == {
         "SKILL.md": _skill_md().encode("utf-8"),
         "scripts/run.py": b"print(1)",
         "assets/a.bin": b"\xff\x00",
     }
-    assert os.path.basename(call["workdir"]) == "demo"
-    assert call["argv"] == ["python", os.path.join(call["workdir"], "scripts/run.py"), "--x"]
-    assert call["stdin"] == "输入".encode("utf-8")
-    assert set(call["env"]) == {"PATH", "LANG"}
-    assert not os.path.exists(os.path.dirname(call["workdir"]))
 
 
 @pytest.mark.parametrize(
     ("path", "keyword"),
     [("run.py", "scripts/"), ("scripts/run.rb", "白名单"), ("scripts/missing.py", "脚本不存在")],
 )
-async def test_run_script_rejects_invalid_targets(monkeypatch, path, keyword):
+async def test_prepare_script_rejects_invalid_targets(monkeypatch, path, keyword):
     monkeypatch.setattr(skill_actions.settings, "skill_exec_enabled", True)
-    executor = _FakeExecutor()
     service = _service(_FakeRepo(_record()))
 
     with pytest.raises(AgentException) as exc_info:
-        await _run_script(monkeypatch, service, executor, 1, "demo", path)
+        await _prepare(service, 1, "demo", path)
 
     assert keyword in exc_info.value.message
-    assert executor.calls == []
 
 
-async def test_run_script_respects_global_switch(monkeypatch):
+async def test_prepare_script_respects_global_switch(monkeypatch):
     monkeypatch.setattr(skill_actions.settings, "skill_exec_enabled", False)
-    executor = _FakeExecutor()
 
     with pytest.raises(AgentException) as exc_info:
-        await _run_script(
-            monkeypatch, _service(_FakeRepo(_record())), executor, 1, "demo", "scripts/a.py",
-        )
+        await _prepare(_service(_FakeRepo(_record())), 1, "demo", "scripts/a.py")
 
     assert "已被禁用" in exc_info.value.message
-    assert executor.calls == []
 
 
 async def test_enabled_names_filter_disabled_but_binding_allows_them():
