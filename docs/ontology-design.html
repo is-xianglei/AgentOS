@@ -1,0 +1,1777 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AgentOS 本体模型设计</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* 布局：左侧固定目录 + 右侧规格正文；表与接口由页尾数据渲染，改设计只改数据 */
+:root {
+  --bg: #f5f7f7;
+  --surface: #ffffff;
+  --sunken: #edf1f1;
+  --fg: #142120;
+  --muted: #586a68;
+  --line: #d8e0df;
+  --accent: #0b766e;
+  --pkg-ontology: #0b766e;
+  --pkg-runtime: #a85a07;
+  --pkg-dataset: #2c5db0;
+  --get: #2a5fc0;
+  --post: #18804a;
+  --put: #a9700f;
+  --del: #bf3d12;
+  --ok: #18804a;
+  --pending: #a9700f;
+  --font-body: "IBM Plex Sans", -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1514; --surface: #141d1c; --sunken: #1a2524; --fg: #e2ebe9; --muted: #92a4a2; --line: #283634;
+    --accent: #3ec0b3; --pkg-ontology: #3ec0b3; --pkg-runtime: #e3a356; --pkg-dataset: #7ea5f2;
+    --get: #7ea5f2; --post: #5cc98d; --put: #e3b45a; --del: #f08a62; --ok: #5cc98d; --pending: #e3b45a;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1514; --surface: #141d1c; --sunken: #1a2524; --fg: #e2ebe9; --muted: #92a4a2; --line: #283634;
+  --accent: #3ec0b3; --pkg-ontology: #3ec0b3; --pkg-runtime: #e3a356; --pkg-dataset: #7ea5f2;
+  --get: #7ea5f2; --post: #5cc98d; --put: #e3b45a; --del: #f08a62; --ok: #5cc98d; --pending: #e3b45a;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 16px; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body {
+  margin: 0;
+  background: var(--bg); color: var(--fg);
+  font-family: var(--font-body); font-size: 15px; line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px;
+}
+code, .mono { font-family: var(--font-mono); font-size: 0.86em; }
+p code, li code, td code, dd code {
+  background: var(--sunken); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere;
+}
+h1, h2, h3 { text-wrap: balance; line-height: 1.3; }
+
+.page {
+  max-width: 1320px; margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 0 80px;
+}
+.masthead { padding-block: 44px 28px; border-bottom: 1px solid var(--line); margin-bottom: 32px; }
+.masthead h1 { margin: 0 0 12px; font-size: 30px; font-weight: 600; letter-spacing: -0.01em; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 20px; color: var(--muted); font-size: 13px; }
+.meta b { color: var(--fg); font-weight: 500; }
+
+.layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; }
+@media (min-width: 1080px) { .layout { grid-template-columns: 200px minmax(0, 1fr); gap: 56px; } }
+.toc { display: none; }
+@media (min-width: 1080px) {
+  .toc { display: block; position: sticky; top: calc(env(safe-area-inset-top, 0px) + 24px); align-self: start; font-size: 13.5px; }
+}
+.toc ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.toc a { display: block; color: var(--muted); padding: 4px 10px; border-left: 2px solid transparent; }
+.toc a:hover { color: var(--fg); text-decoration: none; border-left-color: var(--line); }
+.toc a.on { color: var(--fg); border-left-color: var(--accent); }
+
+main { min-width: 0; }
+section { padding-block: 8px 40px; }
+section + section { border-top: 1px solid var(--line); padding-top: 36px; }
+h2 { font-size: 22px; font-weight: 600; margin: 0 0 18px; }
+h3 { font-size: 16px; font-weight: 600; margin: 28px 0 10px; }
+.prose { max-width: 72ch; }
+.prose p { margin: 0 0 12px; }
+ul.plain { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+ol.steps { margin: 0; padding-left: 22px; display: grid; gap: 6px; max-width: 80ch; }
+
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table.grid { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+table.grid th, table.grid td { text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+table.grid th { font-weight: 500; color: var(--muted); font-size: 12.5px; white-space: nowrap; background: var(--sunken); }
+table.grid td.k { font-family: var(--font-mono); font-size: 12.5px; white-space: nowrap; }
+table.grid tr:last-child td { border-bottom: 0; }
+.framed { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500;
+  padding: 1px 9px; border-radius: 999px; white-space: nowrap;
+  color: var(--c, var(--muted)); background: color-mix(in srgb, var(--c, var(--muted)) 13%, transparent);
+}
+.pill.ok { --c: var(--ok); }
+.pill.pending { --c: var(--pending); }
+.pkg { --c: var(--muted); }
+.pkg::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: var(--c); }
+.pkg-ontology { --c: var(--pkg-ontology); }
+.pkg-ontology_runtime { --c: var(--pkg-runtime); }
+.pkg-dataset { --c: var(--pkg-dataset); }
+
+/* 决策 */
+.decisions { display: grid; gap: 0; }
+.decision { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 4px 16px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.decision:last-child { border-bottom: 0; }
+.decision .id { font-family: var(--font-mono); font-size: 13px; color: var(--muted); padding-top: 2px; }
+.decision h4 { margin: 0 0 4px; font-size: 15px; font-weight: 600; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.decision p { margin: 0; max-width: 80ch; color: var(--fg); }
+.decision .opts { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+.decision p + p, .decision .opts + p { margin-top: 8px; }
+
+/* 领域包 */
+.modules { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 900px) { .modules { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.module { padding: 18px 18px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); display: grid; gap: 10px; align-content: start; }
+.module header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.module h3 { margin: 0; font-family: var(--font-mono); font-size: 15px; }
+.module dl { margin: 0; display: grid; gap: 8px; font-size: 13.5px; }
+.module dt { color: var(--muted); font-size: 12px; }
+.module dd { margin: 0; }
+.module .tlist { display: flex; flex-wrap: wrap; gap: 4px 10px; font-family: var(--font-mono); font-size: 12.5px; }
+
+/* 主链路 */
+.chain { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; margin: 4px 0 8px; }
+.chain .node { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); min-width: 0; flex: 1 1 140px; }
+.chain .node b { display: block; font-weight: 500; font-size: 14px; }
+.chain .node span { display: block; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.chain .node.release { border-color: var(--accent); }
+.chain .sep { align-self: center; color: var(--muted); font-size: 16px; }
+
+.diagram { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 12px; }
+.diagram svg { display: block; width: 100%; min-width: 640px; height: auto; }
+.lc-box { fill: var(--sunken); stroke: var(--line); }
+.lc-box.rel { stroke: var(--accent); }
+.lc-t { fill: var(--fg); font-family: var(--font-mono); font-size: 13px; }
+.lc-s { fill: var(--muted); font-family: var(--font-body); font-size: 12px; }
+.lc-a { fill: none; stroke: var(--muted); stroke-width: 1.4; }
+.lc-a.dash { stroke-dasharray: 5 4; }
+.lc-h { fill: var(--muted); }
+.lc-l { fill: var(--muted); font-family: var(--font-body); font-size: 12px; }
+.lc-lane { fill: var(--muted); font-family: var(--font-body); font-size: 12px; font-weight: 500; }
+
+.flows { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 900px) { .flows { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.flow h3 { margin-top: 0; }
+
+pre.code {
+  margin: 0; padding: 14px 16px; background: var(--sunken); border-radius: 8px;
+  font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; overflow-x: auto; color: var(--fg);
+}
+pre.code .c { color: var(--muted); }
+.two { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 900px) { .two { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.two > * { min-width: 0; }
+
+/* 工具条 */
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 16px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--surface); color: var(--muted);
+}
+.chip:hover { color: var(--fg); }
+.chip[aria-pressed="true"] { color: var(--fg); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.search {
+  font: inherit; font-size: 13.5px; padding: 5px 12px; border-radius: 8px; min-width: 0; flex: 1 1 200px; max-width: 320px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--fg);
+}
+.btn { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; }
+.btn:hover { border-color: var(--muted); }
+.count { color: var(--muted); font-size: 13px; margin-left: auto; font-variant-numeric: tabular-nums; }
+.basecols { font-size: 13.5px; color: var(--muted); margin: 0 0 16px; }
+
+/* 表卡片 */
+.tables { display: grid; gap: 20px; }
+.tbl { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.tbl > header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 14px 16px 4px; }
+.tbl .tname { font-family: var(--font-mono); font-size: 15px; font-weight: 500; }
+.tbl .ttitle { font-weight: 500; }
+.tbl .tdesc { margin: 0; padding: 0 16px 12px; color: var(--muted); font-size: 13.5px; max-width: 90ch; }
+.tbl table.grid { border-top: 1px solid var(--line); }
+.tbl table.grid td:nth-child(3) { font-family: var(--font-mono); font-size: 12px; color: var(--muted); min-width: 180px; }
+.tbl table.grid td:nth-child(4) { min-width: 220px; }
+.tbl .foot { padding: 12px 16px 14px; border-top: 1px solid var(--line); display: grid; gap: 8px; font-size: 13px; }
+.tbl .foot .row { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 10px; }
+.tbl .foot .lab { color: var(--muted); }
+.tbl .foot ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 3px; }
+.tbl .foot .idx li { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
+.tbl .foot .uses { display: flex; flex-wrap: wrap; gap: 4px 12px; font-family: var(--font-mono); font-size: 12px; }
+
+/* 接口 */
+.apigroup { margin-bottom: 28px; }
+.apigroup h3 { margin: 0 0 8px; display: flex; gap: 10px; align-items: baseline; }
+.apigroup h3 small { color: var(--muted); font-weight: 400; font-size: 13px; font-variant-numeric: tabular-nums; }
+.apilist { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+details.api { border-bottom: 1px solid var(--line); }
+details.api:last-child { border-bottom: 0; }
+details.api > summary {
+  list-style: none; cursor: pointer; padding: 10px 14px;
+  display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 2px 12px; align-items: baseline;
+}
+details.api > summary::-webkit-details-marker { display: none; }
+details.api > summary:hover { background: var(--sunken); }
+details.api[open] > summary { background: var(--sunken); }
+.m { font-family: var(--font-mono); font-size: 12px; font-weight: 500; color: var(--c); }
+.m-GET { --c: var(--get); } .m-POST { --c: var(--post); } .m-PUT { --c: var(--put); } .m-DELETE { --c: var(--del); }
+.apath { font-family: var(--font-mono); font-size: 13px; overflow-wrap: anywhere; }
+.asum { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13.5px; color: var(--muted); }
+.asum .fe { font-family: var(--font-mono); font-size: 12px; }
+.asum .new { --c: var(--pending); }
+@media (min-width: 900px) {
+  details.api > summary { grid-template-columns: 62px minmax(0, 1.3fr) minmax(0, 1fr); }
+  .asum { grid-column: 3; justify-content: space-between; }
+}
+.abody { padding: 4px 14px 16px 88px; }
+@media (max-width: 700px) { .abody { padding-left: 14px; } }
+.abody dl { margin: 0; display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 6px 14px; font-size: 13.5px; }
+.abody dt { color: var(--muted); }
+.abody dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.abody .codes { display: flex; flex-wrap: wrap; gap: 4px 12px; font-family: var(--font-mono); font-size: 12.5px; }
+.abody .codes span { color: var(--muted); }
+
+.cmp td:nth-child(1) { white-space: nowrap; font-weight: 500; }
+.cmp td { min-width: 160px; }
+.empty { padding: 24px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 10px; }
+.phase { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px 14px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.phase:last-child { border-bottom: 0; }
+.phase .id { font-family: var(--font-mono); color: var(--accent); font-weight: 500; }
+.phase h4 { margin: 0 0 2px; font-size: 15px; font-weight: 600; }
+.phase p { margin: 0; color: var(--muted); font-size: 14px; max-width: 86ch; }
+</style>
+</head>
+<body>
+
+<div class="page">
+  <header class="masthead">
+    <h1>AgentOS 本体模型设计</h1>
+    <div class="meta">
+      <span><b>草案 v0.5</b> · 2026-11-30</span>
+      <span>参考 <code>OpenOntology/backend</code></span>
+      <span>前端 <code>console/src/http/ontology</code></span>
+      <span>后端 <code>AgentOS</code></span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="toc" aria-label="目录">
+      <ol>
+        <li><a href="#scope">范围</a></li>
+        <li><a href="#decisions">关键决策</a></li>
+        <li><a href="#diff">与参考项目的差异</a></li>
+        <li><a href="#conventions">约定</a></li>
+        <li><a href="#modules">领域划分</a></li>
+        <li><a href="#flows">主流程</a></li>
+        <li><a href="#snapshot">快照与键</a></li>
+        <li><a href="#tables">库表</a></li>
+        <li><a href="#apis">接口</a></li>
+        <li><a href="#errors">错误码</a></li>
+        <li><a href="#frontend">前端适配</a></li>
+        <li><a href="#phases">实施分期</a></li>
+        <li><a href="#open">待讨论</a></li>
+      </ol>
+    </nav>
+
+    <main>
+      <section id="scope">
+        <h2>范围</h2>
+        <div class="prose">
+          <p>在 AgentOS 里实现 console 已复刻的本体模型模块：本体管理、版本治理（草稿 → 试跑 → 影响分析 → 发布）、图谱编辑、映射工作台、实例浏览、治理推演（哨兵、动作、审批、自治等级）、本体网络，以及这些页面依赖的数据集只读接口。接口形状以 <code>console/src/interfaces/ontology/model.ts</code> 为准。</p>
+        </div>
+        <h3>本期不做</h3>
+        <ul class="plain prose">
+          <li>数据通道的连接同步和流水线执行引擎，包括参考项目用 NATS 派发流水线任务的部分。数据集只提供上传、新版本和审核三个补充接口。</li>
+          <li>非结构化文件数据集（参考项目存在 MinIO）、API Hub。</li>
+          <li>推演服务（world_model_impact）、映射智能建议、旧 v1 扁平模型、回滚到历史发布。</li>
+          <li>TypeScript 函数执行。第一版只支持 expression 函数。</li>
+        </ul>
+      </section>
+
+      <section id="decisions">
+        <h2>关键决策</h2>
+        <div class="decisions">
+          <div class="decision"><div class="id">D1</div><div>
+            <h4>结构存整版快照 <span class="pill ok">已定</span></h4>
+            <p>一个版本一行，对象类型、关系类型、动作、函数、哨兵、对象映射、关系映射七类元素整份存在 <code>ontology_versions.snapshot</code>（JSONB）。不建参考项目的 <code>fo_*</code> 物化表：运行时直接读发布快照；需要按数据集反查映射的场景由 <code>ontology_mapping_sources</code> 承担。理由有四条：保存时整份提交；发布后不可变；影响分析就是两份文档做 diff；分草稿就是复制一行。</p>
+          </div></div>
+          <div class="decision"><div class="id">D2</div><div>
+            <h4>元素 ID 用全局 UUID <span class="pill ok">已定</span></h4>
+            <p>沿用参考项目。快照里每个元素的 ID 是 UUID v4，由前端生成，跨版本保持不变；后端校验格式，并保证同一版本内不重复。导入时全部重新生成，同时改写嵌套引用：关系两端，动作、函数、哨兵、映射里的引用，以及画布布局的键。</p>
+          </div></div>
+          <div class="decision"><div class="id">D3</div><div>
+            <h4>哈希和影响分析排除展示字段 <span class="pill ok">已定</span></h4>
+            <p><code>snapshot_hash</code> 和影响分析都忽略 <code>created_at</code>、<code>updated_at</code> 和画布坐标；保存时只给内容变了的元素刷新 <code>updated_at</code>。参考项目每次保存都会刷新全部元素的时间戳，导致所有元素都显示为「已修改」，这里修掉。</p>
+          </div></div>
+          <div class="decision"><div class="id">D4</div><div>
+            <h4>发布不可变，运行开关单独存 <span class="pill ok">已定</span></h4>
+            <p>发布行的快照写入后不再修改，只有画布布局可改。哨兵启停与静默、动作审批闸门（L1 / L2）、映射灌入状态，放在按发布划分的运行表里，生效值 = 运行表 ?? 快照初值。</p>
+          </div></div>
+          <div class="decision"><div class="id">D5</div><div>
+            <h4>发布时整批重写实例 <span class="pill ok">已定</span></h4>
+            <p>沿用参考项目。正式实例和关系各用一张表，<code>release_id</code> 为空的是历史未归属实例；试跑投影另存在 <code>ontology_trial_objects</code> / <code>ontology_trial_links</code> 两张表里，和正式数据隔离。发布时在一个事务里删除本体的全部正式实例和关系（含历史未归属），再从试跑表按同一批 <code>instance_key</code> 写入正式表，打上新发布 ID；同时补写存在、属性、墓碑事实，重算派生属性，并要求结果与试跑冻结的值一致。任一时刻每个本体只有一套正式投影，所有读路径只认 <code>ontologies.current_release_id</code>。这是一个长写事务，脚本要用 <code>script_limits</code> 放宽时限。</p>
+          </div></div>
+          <div class="decision"><div class="id">D6</div><div>
+            <h4>实例物理删除 + 墓碑事实 <span class="pill ok">已定</span></h4>
+            <p>实例表和关系表只存当前状态，历史都在 <code>ontology_facts</code> 里。源数据删掉一行时，先写墓碑事实，再物理删除对应实例。这是对 AgentOS「默认软删除」规则的有意例外。</p>
+          </div></div>
+          <div class="decision"><div class="id">D7</div><div>
+            <h4>统计实时聚合，结果放 Redis 短缓存 <span class="pill ok">已定</span></h4>
+            <p>沿用参考项目。总览、运行汇总、自治等级按发布实时聚合，不建汇总表。列表、详情、版本树、总览、运行汇总、待审批、实例计数、网络总览的结果放进 Redis，TTL 15～60 秒。失效方式是递增全局版本键：写操作提交后递增，旧键随 TTL 过期。Redis 出错时直接查库。数据层不能做 Redis I/O，所以缓存的读写和失效都放在动作层。</p>
+          </div></div>
+          <div class="decision"><div class="id">D8</div><div>
+            <h4>事件走 CDC outbox <span class="pill ok">已定</span></h4>
+            <p>沿用参考项目。写实例和关系时，<code>before_flush</code> 监听在同一事务里写 <code>ontology_cdc_outbox</code> 和 <code>ontology_sentinel_events</code>。提交后把 outbox 行放进进程内队列，加快分发；库里的 outbox 才是权威，这对应 AgentOS「提交后发出唤醒提示」的做法。两个 Worker 随 API 进程的 lifespan 启动：</p>
+            <ul class="opts">
+              <li>CDC Worker：用 <code>SKIP LOCKED</code> 加 <code>claim_token</code> 认领 outbox 行。900 秒未完成可被接管，最多尝试 4 次，级联深度不超过 8。</li>
+              <li>扫描 Worker：每 15 秒把到期的定时扫描写成 <code>scheduled_scan</code> 事件。</li>
+            </ul>
+            <p>灌入产生的 outbox 行先置为 <code>held</code>，映射完成后才释放，请求同步等待哨兵评估完成。数据集出新版本、审核通过的事件写进 <code>dataset_version_events</code>，同样由 Worker 认领，触发自动灌入。参考项目的 NATS 只用来派发流水线任务，随流水线执行引擎一起做，本期不做。</p>
+            <p>运行锁要做一处适配。参考项目用会话级 advisory 锁，由独立连接持有；AgentOS 的数据层不能另取连接，改为每个写脚本拿事务级 advisory 锁加本体行锁。发布、灌入这类跨多个事务的流程，靠 <code>projection_status</code> 围栏挡住并发写入。</p>
+          </div></div>
+          <div class="decision"><div class="id">D9</div><div>
+            <h4>错误码进入响应外壳 <span class="pill pending">前置改动</span></h4>
+            <p>AgentOS 的 <code>error_payload</code> 目前不写 <code>error.code</code>，前端本体模块却依赖 30 多个错误码。需要先给 <code>AgentException.message()</code> 加 <code>code</code> 参数，再由 <code>error_payload</code> 写出。这是对全仓的小改动，不影响已有接口。</p>
+          </div></div>
+          <div class="decision"><div class="id">D10</div><div>
+            <h4>路由不分 v1 / v2 <span class="pill ok">已定</span></h4>
+            <p>所有接口统一挂在 <code>/api</code> 下：<code>/api/ontologies</code>、<code>/api/ontology-domains</code>、<code>/api/ontology-network</code>、<code>/api/datasets</code>、<code>/api/pipelines</code>。参考项目的 <code>/v1</code>、<code>/v2/formal</code> 前缀都去掉。</p>
+          </div></div>
+          <div class="decision"><div class="id">D11</div><div>
+            <h4>接口字段统一 snake_case <span class="pill ok">已定</span></h4>
+            <p>请求体、响应体、查询参数、路径参数、错误 details 一律 snake_case，和 AgentOS 其他模块一致，Pydantic Schema 不配别名。快照 JSON 和语义层也按 snake_case 存储，接口原样返回，不做转换。</p>
+            <p>三类内容不转换：实例 <code>properties</code> 的键（用户定义的属性名）、<code>field_mapping</code> 的值（数据集列名）、<code>field_mapping</code> 的 <code>__</code> 保留键（本来就是 snake_case）。</p>
+            <p>代价：console 要改 <code>model.ts</code>、<code>api.ts</code>，以及引用本体类型的 99 个源文件和 21 个测试，mock 数据一起改；导出包也是 snake_case，和 OpenOntology 的导出文件不再互通。</p>
+          </div></div>
+          <div class="decision"><div class="id">D12</div><div>
+            <h4>平台资源 ID 输出为 number <span class="pill ok">已定</span></h4>
+            <p>库内主键一律 BIGINT，接口原样输出 number，和 console 里 agent、memory、mcp 等模块一致。涉及本体、领域、版本、试跑、动作日志、哨兵触发、事实、数据集、数据集版本、流水线，以及引用它们的字段，如 <code>current_release_id</code>、<code>version_id</code>、<code>related_log_id</code>。元素 ID（UUID）、<code>instance_key</code>、<code>link_key</code> 仍是 string。</p>
+          </div></div>
+          <div class="decision"><div class="id">D13</div><div>
+            <h4>PostgreSQL 为准，Neo4j 是可重建的投影 <span class="pill ok">已定</span></h4>
+            <p>沿用参考项目。本体网络页的图、路径、影响分析直接查实例表，逐层 BFS，预算 800 节点、2000 边、深度 6。实例和关系另外投影到 Neo4j，节点合并键为 <code>&lt;ontology_id&gt;::&lt;instance_key&gt;</code>，供 <code>/graph</code> 系列接口使用：邻居、最短路径、度数、Top 节点、自然语言查询、只读 Cypher。发布和灌入时先把 <code>projection_status</code> 置为 <code>projecting</code> 并提交，PostgreSQL 写完后全量重建 Neo4j，成功置 <code>ready</code>，失败置 <code>failed</code>。投影未就绪时，<code>/graph</code> 接口返回 503。</p>
+          </div></div>
+          <div class="decision"><div class="id">D14</div><div>
+            <h4>数据集行：成品物理表 + Parquet <span class="pill ok">已定</span></h4>
+            <p>沿用参考项目。每个成品数据集一张物理表 <code>lake.ds_{id}</code>，列全为 <code>TEXT NOT NULL</code>，主键契约建成主键。出新版本时持写锁，用临时表算出差异，写变更集，再 upsert 进物理表。上传和人工数据集的版本内容转成 Parquet，存在 <code>dataset_versions.data_blob</code>。</p>
+            <p>物理表是运行时建的，和 AgentOS「表结构只由 Alembic 迁移建立」的规则冲突，已作为唯一例外登记在 CLAUDE.md 和 AGENTS.md 的「架构与职责」第 7 条：只有 dataset 域的数据层脚本可以建表和删表，表只能放在 <code>lake</code> schema 下，其余场景仍不得在运行时执行 DDL。物理表放进单独的 <code>lake</code> schema，schema 本身由迁移创建；Alembic autogenerate 默认只比对 public，不会把这些表误判成要删除。Parquet 用 pyarrow 解析，数据层不能导入它，只能放在动作层。</p>
+          </div></div>
+        </div>
+      </section>
+
+      <section id="diff">
+        <h2>与参考项目的差异</h2>
+        <div class="framed scroll">
+          <table class="grid cmp">
+            <thead><tr><th>方面</th><th>OpenOntology</th><th>本设计</th></tr></thead>
+            <tbody>
+              <tr><td>结构存储</td><td>版本快照 JSON，外加当前发布物化成 <code>fo_*</code>、<code>sentinels</code>、映射表</td><td>只有版本快照；运行期开关放按发布划分的运行表</td></tr>
+              <tr><td>领域关联</td><td>领域名称字符串，两边长度还不一致</td><td><code>domain_id</code> 外键，接口输出领域名称</td></tr>
+              <tr><td>版本号保留</td><td>从 <code>audit_logs</code> 里读出已删除的编号</td><td>删除草稿是软删除，唯一约束包含已删除的行</td></tr>
+              <tr><td>映射运行态</td><td>写进 <code>fieldMapping</code> 的 <code>__applied_*__</code> 键</td><td><code>ontology_mapping_sources</code> 单独存，接口回填这些键</td></tr>
+              <tr><td>运行锁</td><td>会话级 advisory 锁，由独立连接持有</td><td>每个写脚本拿事务级 advisory 锁，跨事务的流程靠 <code>projection_status</code> 围栏</td></tr>
+              <tr><td>成品物理表位置</td><td>public 下的 <code>lake_ds_*</code></td><td>单独的 <code>lake</code> schema，避开 Alembic 比对</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="conventions">
+        <h2>约定</h2>
+        <ul class="plain prose">
+          <li>所有表继承 <code>database.base.Base</code>，自带 <code>created_at</code>、<code>updated_at</code>、<code>is_deleted</code>、<code>deleted_at</code>，下文的表格不再重复列出。表和列都写中文 comment，并登记到 <code>database/registry.py</code>，同时提供显式的 Alembic upgrade / downgrade。</li>
+          <li>本域主键一律 BIGINT 自增。指向 <code>workspaces</code>、<code>users</code>、<code>sessions</code> 的外键按对方类型用 INTEGER。</li>
+          <li>工作区隔离：<code>ontology_domains</code>、<code>ontologies</code>、<code>datasets</code>、<code>pipelines</code> 带 <code>workspace_id</code>；其余表经 <code>ontology_id</code> 或 <code>dataset_id</code> 归属，由 Service 入口统一校验。</li>
+          <li>JSON 列用 <code>json_type()</code>（JSONB），可变列包 <code>MutableDict</code> / <code>MutableList</code>；CHECK 约束用 <code>sql_in()</code> 渲染。时间一律 TIMESTAMPTZ，接口输出 ISO 8601 UTC。</li>
+          <li>响应外壳沿用 <code>{data, error, request_id}</code>。只有哨兵 Skill 导出返回 zip，不走外壳。分页统一用查询参数 <code>page</code> / <code>page_size</code>，响应为 <code>{items, total, page, page_size}</code>。</li>
+          <li>字段命名一律 snake_case（D11），平台资源 ID 为 number（D12）。</li>
+          <li>修订令牌：接口里的 <code>revision</code> 输出为 <code>"&lt;revision&gt;:&lt;snapshot_hash&gt;"</code>，保存时原样作为 <code>base_revision</code> 带回。版本树里的 <code>revision</code> 仍是整数。</li>
+          <li>分层遵守 AgentOS：接口层只做路由和外壳；数据层是同步脚本；调模型、访问 Neo4j 和 Redis、解析 Parquet、发 webhook 都放在动作层（<code>actions.py</code>）。发布、灌入、删除本体是长写事务，脚本用 <code>script_limits</code> 声明，并登记到 <code>tests/test_database_limits.py</code>。</li>
+        </ul>
+        <h3>新增依赖与配置</h3>
+        <div class="framed scroll">
+          <table class="grid">
+            <thead><tr><th>依赖</th><th>用途</th><th>配置</th></tr></thead>
+            <tbody>
+              <tr><td>Neo4j</td><td>图投影与 <code>/graph</code> 接口，Python 驱动 <code>neo4j</code></td><td><code>AGENTOS_NEO4J_URI</code>、<code>AGENTOS_NEO4J_USER</code>、<code>AGENTOS_NEO4J_PASSWORD</code></td></tr>
+              <tr><td>Redis（已有）</td><td>统计缓存</td><td>复用 <code>AGENTOS_REDIS_URL</code>；新增 <code>AGENTOS_ONTOLOGY_CACHE_ENABLED</code> 和各项 TTL</td></tr>
+              <tr><td>pyarrow</td><td>读写上传和人工数据集的 Parquet</td><td>—</td></tr>
+              <tr><td>NATS JetStream</td><td>流水线任务派发，本期不做</td><td><code>AGENTOS_NATS_URL</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="prose" style="margin-top:12px">新增配置按 AgentOS 的规则同步更新 <code>.env</code>、<code>.env.example</code> 和 <code>Settings</code>。设置 <code>AGENTOS_DISABLE_REDIS_EVENTS=true</code> 时，缓存也一并关闭。</p>
+      </section>
+
+      <section id="modules">
+        <h2>领域划分</h2>
+        <div class="modules" id="module-cards"></div>
+      </section>
+
+      <section id="flows">
+        <h2>主流程</h2>
+        <div class="chain" aria-label="数据到动作的主链路">
+          <div class="node"><b>数据集版本</b><span>dataset_versions · lake.ds_{id}</span></div>
+          <div class="sep" aria-hidden="true">→</div>
+          <div class="node"><b>映射</b><span>snapshot.mappings</span></div>
+          <div class="sep" aria-hidden="true">→</div>
+          <div class="node"><b>试跑投影</b><span>trial_objects · trial_links</span></div>
+          <div class="sep" aria-hidden="true">→</div>
+          <div class="node"><b>影响分析</b><span>impact_hash</span></div>
+          <div class="sep" aria-hidden="true">→</div>
+          <div class="node release"><b>发布</b><span>current_release_id</span></div>
+          <div class="sep" aria-hidden="true">→</div>
+          <div class="node"><b>正式实例与事实</b><span>instances · facts</span></div>
+          <div class="sep" aria-hidden="true">→</div>
+          <div class="node"><b>哨兵</b><span>cdc_outbox · firings</span></div>
+          <div class="sep" aria-hidden="true">→</div>
+          <div class="node"><b>动作与审批</b><span>action_logs</span></div>
+        </div>
+
+        <h3>版本生命周期</h3>
+        <div class="diagram scroll">
+          <svg viewBox="0 0 760 252" role="img" aria-label="版本生命周期：草稿编辑中，试跑通过后冻结，发布时新建发布节点并把草稿置为已替代；发布节点被下一次发布替代；任意版本都可以分出新草稿">
+            <defs>
+              <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" class="lc-h"></path>
+              </marker>
+            </defs>
+            <text x="12" y="88" class="lc-lane">草稿</text>
+            <text x="12" y="218" class="lc-lane">发布</text>
+
+            <rect x="70" y="60" width="150" height="48" rx="8" class="lc-box"></rect>
+            <text x="145" y="81" text-anchor="middle" class="lc-t">editing</text>
+            <text x="145" y="99" text-anchor="middle" class="lc-s">编辑中</text>
+
+            <rect x="320" y="60" width="150" height="48" rx="8" class="lc-box"></rect>
+            <text x="395" y="81" text-anchor="middle" class="lc-t">trial_ready</text>
+            <text x="395" y="99" text-anchor="middle" class="lc-s">试跑通过 · 冻结</text>
+
+            <rect x="570" y="60" width="150" height="48" rx="8" class="lc-box"></rect>
+            <text x="645" y="81" text-anchor="middle" class="lc-t">superseded</text>
+            <text x="645" y="99" text-anchor="middle" class="lc-s">已替代</text>
+
+            <rect x="320" y="190" width="150" height="48" rx="8" class="lc-box rel"></rect>
+            <text x="395" y="211" text-anchor="middle" class="lc-t">released</text>
+            <text x="395" y="229" text-anchor="middle" class="lc-s">发布</text>
+
+            <path d="M120,60 C112,24 178,24 170,60" class="lc-a" marker-end="url(#ah)"></path>
+            <text x="145" y="20" text-anchor="middle" class="lc-l">保存 · revision + 1</text>
+
+            <path d="M220,84 L318,84" class="lc-a" marker-end="url(#ah)"></path>
+            <text x="269" y="76" text-anchor="middle" class="lc-l">试跑通过</text>
+
+            <path d="M470,84 L568,84" class="lc-a" marker-end="url(#ah)"></path>
+            <text x="519" y="76" text-anchor="middle" class="lc-l">发布</text>
+
+            <path d="M395,108 L395,188" class="lc-a dash" marker-end="url(#ah)"></path>
+            <text x="404" y="152" class="lc-l">新建发布节点</text>
+
+            <path d="M470,214 L645,214 L645,110" class="lc-a" marker-end="url(#ah)"></path>
+            <text x="557" y="206" text-anchor="middle" class="lc-l">被下一次发布替代</text>
+
+            <path d="M320,214 L145,214 L145,110" class="lc-a dash" marker-end="url(#ah)"></path>
+            <text x="232" y="206" text-anchor="middle" class="lc-l">从任意版本分出草稿</text>
+          </svg>
+        </div>
+
+        <h3>关键流程</h3>
+        <div class="flows">
+          <div class="flow">
+            <h3>保存草稿</h3>
+            <ol class="steps">
+              <li>锁版本行（<code>FOR NO KEY UPDATE</code>），确认 <code>node_kind=draft</code> 且 <code>lifecycle=editing</code>，否则返回 <code>version_not_editable</code>。</li>
+              <li>比对 <code>base_revision</code> 与 <code>revision:snapshot_hash</code>，不一致返回 <code>conflict</code>，并在 <code>details.current_revision</code> 带上最新值。</li>
+              <li>校验元素 ID 格式、引用、主键、重名，规范化后写入 <code>snapshot</code>、<code>stats</code>、<code>snapshot_hash</code>，<code>revision</code> 加 1。</li>
+              <li>该版本已通过的试跑置为 <code>stale</code>。</li>
+            </ol>
+          </div>
+          <div class="flow">
+            <h3>试跑</h3>
+            <ol class="steps">
+              <li>在请求内同步执行。先回收租约过期的试跑；预检通过后写一条 <code>running</code> 记录，带上 <code>claim_token</code> 和租约（默认 3600 秒），部分唯一索引保证同一草稿只有一个在跑。删除该草稿旧试跑的投影行。</li>
+              <li>钉住各数据集当时的最新版本：成品数据集读物理表，上传和人工数据集读 Parquet。按映射在内存里算出候选投影和派生属性。</li>
+              <li>哨兵只预览命中和计划动作，不执行动作，也不写事实。门禁通过才把候选投影分批写进两张试跑表；不通过只在 <code>result</code> 里留摘要和样例。</li>
+              <li>终态脚本校验 <code>claim_token</code>，复核草稿的 revision、hash、base 和当前发布指针。任何一项变了就置 <code>stale</code>；否则写 <code>passed</code> 或 <code>failed</code> 以及 <code>impact_hash</code>，通过时版本转为 <code>trial_ready</code>。</li>
+            </ol>
+          </div>
+          <div class="flow">
+            <h3>发布</h3>
+            <ol class="steps">
+              <li>拿本体运行锁，依次锁本体行和草稿行，核对门禁：版本为 <code>trial_ready</code>；试跑的 revision、hash 与草稿一致；请求、重算、试跑三方的 <code>impact_hash</code> 相同；base 是当前发布；没有阻断项和运行态冲突；钉住的数据版本仍是最新，且 checksum 未变；两张试跑表的行数与试跑计数一致；<code>projection_status</code> 为 <code>ready</code>。</li>
+              <li>把 <code>projection_status</code> 置为 <code>projecting</code> 并提交，作为持久围栏。</li>
+              <li>长写事务：删除本体全部正式实例和关系（含历史未归属）；从试跑表按同一批 <code>instance_key</code> 写入正式表，打上新发布 ID；补写存在、属性、墓碑事实；重算派生属性，要求与试跑冻结的值一致。</li>
+              <li>同一事务：新建发布行，编号 v{max+1}，快照复制自草稿；按快照生成 <code>mapping_sources</code>、<code>sentinel_runtimes</code>、<code>action_runtimes</code>，审批闸门沿用旧发布的设置，草稿里改过的除外；清空内置哨兵的命中和模式状态；<code>current_release_id</code> 指向新发布，草稿和旧发布置为 <code>superseded</code>；停用动态哨兵；写一条 <code>release_activation</code> 事件。</li>
+              <li>提交后全量重建 Neo4j，成功置 <code>ready</code>，失败置 <code>failed</code>；递增缓存版本键。</li>
+            </ol>
+          </div>
+          <div class="flow">
+            <h3>从数据集灌入</h3>
+            <ol class="steps">
+              <li>拿本体运行锁并锁本体行，把线上的 <code>mapping_sources</code> 和当前发布快照逐项比对，不一致返回 <code>mapping_not_in_current_release</code>。</li>
+              <li>读数据集最新版本，成品数据集必须已审核通过。按 <code>instance_key</code> upsert 正式实例，写属性事实并带上来源数据版本，重算派生属性。源数据里已经没有的 pipeline 实例，先写墓碑事实再删除，关系同理。这一步产生的 outbox 行置为 <code>held</code>，并记下映射 ID。</li>
+              <li>再确认读取的仍是最新版本；<code>mapping_sources</code> 置为 <code>applying</code>，<code>projection_status</code> 置为 <code>projecting</code>，提交。</li>
+              <li>全量重建 Neo4j：成功则映射置 <code>applied</code>、投影置 <code>ready</code>；失败则两者都置 <code>failed</code>。</li>
+              <li>释放 <code>held</code> 的 outbox 行，按 <code>chain_id</code> 同步等待哨兵评估完成，返回实例数、关系数和评估结果。</li>
+            </ol>
+          </div>
+          <div class="flow">
+            <h3>哨兵评估</h3>
+            <ol class="steps">
+              <li>CDC Worker 认领一条 outbox 事件，检查它所属的发布仍是当前发布，不是就置为 <code>superseded</code>。</li>
+              <li>从发布快照读哨兵定义，叠加运行开关，再加上已启用的动态哨兵；只评估绑定了变化类型的哨兵。</li>
+              <li>计算命中集，和 <code>sentinel_matches</code> 比较，得出 entered 和 left。<code>on_pattern</code> 哨兵从 <code>sentinel_events</code> 按游标消费事件，推进模式状态。</li>
+              <li>写 firing。静默的哨兵只记录不执行；其余按 <code>action_parameters</code> 生成动作调用：需要审批的写 <code>pending</code> 日志，其余直接执行，幂等键为 <code>sentinel:&lt;sha256&gt;</code>。动作引起的实例变化再写进 outbox，级联深度超过 8 就停止。</li>
+            </ol>
+          </div>
+          <div class="flow">
+            <h3>动作执行与审批</h3>
+            <ol class="steps">
+              <li>校验参数和 validation 函数，失败写 <code>failed</code> 日志；<code>dry_run</code> 写 <code>validated</code> 日志，不改数据。</li>
+              <li>审批闸门生效值为 true 时写 <code>pending</code> 日志，等待裁决。</li>
+              <li>执行：在同一个写脚本里改实例、写事实、写 <code>success</code> 日志，实例变化经监听写进 outbox。webhook 和通知在提交后由动作层发出，结果回写到 <code>effects</code>。</li>
+              <li>裁决：锁住 pending 日志。已裁决过返回 <code>decision_already_made</code>；日志所属发布不是当前发布返回 <code>release_context_changed</code>。然后写决策事实；批准时执行动作并新增一条执行日志，两条日志用 <code>related_log_id</code> 互相指向。</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <section id="snapshot">
+        <h2>快照与键</h2>
+        <div class="two">
+          <div>
+            <h3 style="margin-top:0">ontology_versions.snapshot</h3>
+<pre class="code">{
+  "object_types":  ObjectType[],         <span class="c">// 属性内嵌在 properties</span>
+  "link_types":    LinkType[],
+  "actions":       OntologyAction[],
+  "functions":     OntologyFunction[],
+  "sentinels":     Sentinel[],           <span class="c">// 只放内置哨兵</span>
+  "mappings":      OntologyMapping[],
+  "link_mappings": OntologyLinkMapping[]
+}</pre>
+            <h3>ontology_versions.semantic</h3>
+<pre class="code">{
+  "document_title": "设备运维业务说明",
+  "document_md": "# …",
+  "document_fingerprint": "sha256",
+  "canvas": BusinessCanvas,              <span class="c">// 七类业务模型</span>
+  "canvas_fingerprint": "sha256",
+  "semantic_revision": 3,
+  "source_session_id": 128,              <span class="c">// AgentOS 会话</span>
+  "updated_at": "2026-11-30T08:00:00Z"
+}</pre>
+            <h3>ontology_versions.canvas_layout</h3>
+<pre class="code">{
+  "l1:&lt;对象类型 ID&gt;": { "x": 120, "y": 80 },
+  "l2:&lt;对象类型 ID&gt;": { "x": 40,  "y": 60 },
+  "l2:property:&lt;对象类型 ID&gt;:serial_no": { "x": 0, "y": 140 }
+}</pre>
+          </div>
+          <div>
+            <h3 style="margin-top:0">哈希</h3>
+            <ol class="steps">
+              <li>补齐七个集合，各集合按 <code>id</code> 排序。</li>
+              <li>递归删除 <code>created_at</code>、<code>updated_at</code>、<code>position_x</code>、<code>position_y</code>，以及 <code>field_mapping</code> 里以 <code>__applied</code> 开头的键。</li>
+              <li><code>json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)</code> 后取 SHA-256。</li>
+              <li><code>impact_hash</code> 对影响报告的结构差异部分（resources、total、breaking）用同样方式计算，不含 readiness 等实时附加项。</li>
+            </ol>
+            <h3>键的格式</h3>
+            <div class="framed scroll">
+              <table class="grid">
+                <thead><tr><th>键</th><th>规则</th></tr></thead>
+                <tbody>
+                  <tr><td class="k">元素 ID</td><td>UUID v4，前端生成，跨版本不变；导入时重新生成。属性另用 <code>name</code> 作实例属性键</td></tr>
+                  <tr><td class="k">instance_key</td><td><code>oi_</code> + sha256(ontology_id | object_type_id | 主键身份) 前 24 位</td></tr>
+                  <tr><td class="k">link_key</td><td><code>li_</code> + sha256(ontology_id | link_type_id | 源 key | 目标 key | 边主键) 前 24 位</td></tr>
+                  <tr><td class="k">主键身份</td><td>单主键 <code>列:值</code>；复合主键为按列名排序的紧凑 JSON；没有主键的映射不允许发布</td></tr>
+                  <tr><td class="k">match_key</td><td>sha256(按别名排序的 <code>别名=instance_key</code>)</td></tr>
+                  <tr><td class="k">Neo4j 节点键</td><td><code>&lt;ontology_id&gt;::&lt;instance_key&gt;</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <h3>field_mapping 保留键</h3>
+            <ul class="plain">
+              <li>留在快照里：<code>__primary_key__</code>、<code>__auto_apply_on_review__</code>、<code>__auto_apply_on_version__</code>。</li>
+              <li>移到 <code>ontology_mapping_sources</code>：<code>__applied_dataset_version_id__</code>、<code>__last_apply_error__</code>。读工作区时由接口回填，前端不受影响。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="tables">
+        <h2>库表</h2>
+        <p class="basecols">每张表都继承 Base 的 <code>created_at</code> · <code>updated_at</code> · <code>is_deleted</code> · <code>deleted_at</code>，表格里不再列出。</p>
+        <div class="toolbar">
+          <div class="chips" id="tbl-chips" role="group" aria-label="按领域筛选"></div>
+          <input id="tbl-search" class="search" type="search" placeholder="搜索表名、列名、说明" aria-label="搜索库表">
+          <span class="count" id="tbl-count"></span>
+        </div>
+        <div class="tables" id="tbl-list"></div>
+      </section>
+
+      <section id="apis">
+        <h2>接口</h2>
+        <p class="basecols">请求和响应的类型名对应 <code>console/src/interfaces/ontology/</code>，字段按 D11 改为 snake_case；「前端函数」是 <code>src/http/ontology/</code> 里要替换实现的函数。</p>
+        <div class="toolbar">
+          <div class="chips" id="api-chips" role="group" aria-label="按方法筛选"></div>
+          <input id="api-search" class="search" type="search" placeholder="搜索路径、说明、前端函数" aria-label="搜索接口">
+          <button class="btn" id="api-toggle" type="button">全部展开</button>
+          <span class="count" id="api-count"></span>
+        </div>
+        <div id="api-list"></div>
+      </section>
+
+      <section id="errors">
+        <h2>错误码</h2>
+        <div class="framed scroll">
+          <table class="grid">
+            <thead><tr><th>code</th><th>HTTP</th><th>含义</th></tr></thead>
+            <tbody id="err-rows"></tbody>
+          </table>
+        </div>
+        <h3>门禁问题码</h3>
+        <p class="prose">这些码出现在试跑结果、试跑预检、影响分析的问题列表里（<code>ReleaseGateIssue.code</code>），不作为接口错误返回：<code>dangling_reference</code>、<code>primary_key_missing</code>、<code>object_type_mapping_required</code>、<code>link_type_mapping_required</code>、<code>mapping_dataset_missing</code>、<code>mapping_property_missing</code>、<code>mapping_field_mapping_invalid</code>、<code>computed_function_missing</code>、<code>sentinel_reference_missing</code>、<code>semantic_business_missing</code>、<code>semantic_structure_missing</code>、<code>semantic_document_stale</code>、<code>trial_stale</code>、<code>runtime_state_conflict</code>、<code>dataset_review_pending</code>。</p>
+      </section>
+
+      <section id="frontend">
+        <h2>前端适配</h2>
+        <ol class="steps">
+          <li>先改类型：<code>src/interfaces/ontology/model.ts</code>、<code>api.ts</code> 的字段全部改成 snake_case，平台资源 ID 改成 number（D11、D12）。引用这些类型的 99 个源文件和 21 个测试跟着改，<code>src/constants/ontology</code> 的 mock 数据一起改。建议接真实接口之前单独做这一步，用 mock 跑通全部页面和测试。</li>
+          <li>路由参数里的本体 ID、版本 ID 用 <code>Number()</code> 转换；元素 ID、<code>instance_key</code> 仍是 string。</li>
+          <li><code>src/http/ontology/*</code> 换成真实请求，路径按上方接口表逐个对应，函数名不变。</li>
+          <li><code>src/routes/ontology/graph/model.ts</code> 的 <code>newId</code> 改为生成完整的 UUID v4。现在生成的是前缀加 8 位随机字符。</li>
+          <li><code>exportSentinelSkill</code> 改为接收 zip Blob。导出的包可以直接上传到 <code>/api/skills/upload</code>，供 Agent 使用。</li>
+          <li><code>getBusinessModel</code> 改为调用单个接口，不再走探索会话的两个接口。</li>
+          <li><code>setAutonomyLevel</code> 换路径，请求体改为 <code>{ level }</code>。</li>
+          <li><code>listObjects</code> / <code>listLinks</code> 的 <code>filters</code> 序列化成 JSON 字符串，放在查询参数里传。</li>
+          <li><code>OntologyStatus</code> 去掉 <code>creating</code> 和 <code>created</code>。</li>
+        </ol>
+      </section>
+
+      <section id="phases">
+        <h2>实施分期</h2>
+        <div>
+          <div class="phase"><div class="id">P0</div><div><h4>前置</h4><p>给 <code>AgentException</code> 加 code；建立 <code>ontology</code>、<code>ontology_runtime</code>、<code>dataset</code> 三个包的骨架并登记 registry；写建表迁移，包括创建 <code>lake</code> schema；新增 Neo4j 和缓存配置。console 侧同步把本体类型和 mock 改成 snake_case、number ID。</p></div></div>
+          <div class="phase"><div class="id">P1</div><div><h4>建模</h4><p>领域、本体 CRUD、版本树、草稿创建与删除、工作区读写、布局、导入导出、语义层读取、Redis 缓存。验收：列表、详情的结构页、全屏图谱编辑、历史版本弹窗（不含试跑）可用。</p></div></div>
+          <div class="phase"><div class="id">P2</div><div><h4>数据资产</h4><p>数据集、版本、Parquet 存储、成品物理表与变更集、写锁、版本事件、流水线登记，上传与审核接口，保存映射时的校验。验收：映射工作台能选数据集并预览数据。</p></div></div>
+          <div class="phase"><div class="id">P3</div><div><h4>试跑与发布</h4><p>试跑、影响分析、发布、实例投影、映射数据源、Neo4j 投影与围栏、实例浏览、总览、从数据集灌入。验收：一个本体能从草稿走到发布，实例数据页有数据。</p></div></div>
+          <div class="phase"><div class="id">P4</div><div><h4>治理运行</h4><p>CDC outbox、CDC Worker 与扫描 Worker、哨兵评估（含 CEP 模式）、动作执行、审批、自治等级、事实流、运行汇总、自动灌入。验收：治理推演页的全部面板有真实数据。</p></div></div>
+          <div class="phase"><div class="id">P5</div><div><h4>本体网络与图查询</h4><p>本体网络的五个接口，以及 <code>/graph</code> 系列接口。</p></div></div>
+          <div class="phase"><div class="id">P6</div><div><h4>Agent 衔接</h4><p>助手创建动态哨兵；业务探索会话把文档和画布写进草稿的语义层；给 Agent 提供本体查询和动作执行工具，动作审批接入 AgentOS 已有的工具审批。</p></div></div>
+        </div>
+      </section>
+
+      <section id="open">
+        <h2>待讨论</h2>
+        <ol class="steps">
+          <li>Neo4j 的部署和连接信息由你提供；按 AgentOS 的规范，不在本地自建服务。</li>
+          <li>流水线执行引擎和它的 NATS 派发要不要纳入范围。另外，非结构化文件数据集需要对象存储，AgentOS 目前没有。</li>
+          <li>实例关键词搜索要用 <code>pg_trgm</code> 扩展建 GIN 索引，需要数据库权限。不开的话只能 ILIKE 全表扫描。</li>
+          <li>事实表要不要按月分区，保留多久。</li>
+          <li>要不要做「激活历史发布」（回滚）。前端目前只能从历史版本分出草稿再发布。</li>
+          <li>权限：发布、审批裁决是否要求单独的权限点（AgentOS 的 permission 模块），还是工作区成员都能操作。</li>
+          <li>动作的 notification 和 webhook 怎么落地：通知是否接 AgentOS 的站内交互，webhook 是否需要出站白名单。</li>
+          <li>单次试跑、灌入的行数上限和超时时间。</li>
+        </ol>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script>
+// ============================================================
+// 设计数据：改表、改接口只改这里，页面自动重绘
+// 列：[列名, 类型, 约束, 说明]；约束里的「→ 表名」会自动链到该表
+// ============================================================
+
+const PKGS = {
+  ontology: '建模与版本',
+  ontology_runtime: '运行态',
+  dataset: '数据资产',
+};
+
+const MODULES = [
+  {
+    pkg: 'ontology',
+    duty: '本体、领域、版本树、草稿工作区、试跑及其投影、影响分析、发布、语义层、导入导出，以及列表、详情、版本树的缓存。',
+    prefix: '/api/ontologies（结构、版本、语义、导入导出）、/api/ontology-domains',
+    cross: '发布时调用 ontology_runtime 重写正式投影、写 release_activation 事件、重建 Neo4j；试跑投影写在本域的两张试跑表里。',
+  },
+  {
+    pkg: 'ontology_runtime',
+    duty: '实例、关系、事实、映射数据源、哨兵与动作的运行开关、CDC outbox 与两个 Worker、哨兵评估（含 CEP 模式）、动作执行与审批、Neo4j 投影、本体网络与图查询。',
+    prefix: '/api/ontologies/{id} 下的 overview、instances、mappings、graph、治理与运行接口；/api/ontology-network',
+    cross: '读结构经 ontology Service 取发布快照；读数据经 dataset 取物理表的行或 Parquet 内容（解析在动作层）。',
+  },
+  {
+    pkg: 'dataset',
+    duty: '数据集、不可变版本、Parquet 内容、成品数据集物理表与变更集、写锁、版本事件、审核、流水线登记。',
+    prefix: '/api/datasets、/api/pipelines',
+    cross: '出新版本或审核通过时写 dataset_version_events，由 ontology_runtime 的 Worker 为开启了自动灌入的映射执行灌入。',
+  },
+];
+
+const TABLES = [
+  // ---------------- ontology ----------------
+  {
+    name: 'ontology_domains', pkg: 'ontology', title: '业务领域',
+    desc: '本体按领域分组和筛选。新建或导入本体时按名称自动创建领域。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '领域 ID'],
+      ['workspace_id', 'INTEGER', 'FK → workspaces · CASCADE', '所属工作区'],
+      ['name', 'VARCHAR(64)', 'NOT NULL', '领域名称'],
+      ['description', 'TEXT', "NOT NULL DEFAULT ''", '说明'],
+      ['created_by_user_id', 'INTEGER', 'FK → users · RESTRICT · NULL', '创建者'],
+    ],
+    idx: ['UNIQUE (workspace_id, name) WHERE is_deleted = false'],
+    notes: ['仍被有效本体引用时不能删除（domain_in_use）。'],
+  },
+  {
+    name: 'ontologies', pkg: 'ontology', title: '本体',
+    desc: '本体的基本信息、当前发布指针和图投影状态。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '本体 ID'],
+      ['workspace_id', 'INTEGER', 'FK → workspaces · CASCADE', '所属工作区'],
+      ['domain_id', 'BIGINT', 'FK → ontology_domains · RESTRICT', '所属领域，接口输出领域名称'],
+      ['name', 'VARCHAR(128)', 'NOT NULL', '本体名称'],
+      ['description', 'TEXT', "NOT NULL DEFAULT ''", '描述'],
+      ['icon', 'VARCHAR(64)', 'NULL', '图标名，如 i-lucide-wrench'],
+      ['status', 'VARCHAR(16)', 'CHECK draft / published / archived', '首次发布后变为 published'],
+      ['build_mode', 'VARCHAR(16)', "NOT NULL DEFAULT 'manual'", 'manual / import / assistant'],
+      ['current_release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '当前发布指针，运行态读写只认它'],
+      ['projection_status', 'VARCHAR(16)', 'CHECK ready / projecting / failed / repair_required', 'Neo4j 投影围栏。不是 ready 时发布被阻断，/graph 接口返回 503'],
+      ['projection_error', 'TEXT', 'NULL', '最近一次投影失败的原因'],
+      ['created_by_user_id', 'INTEGER', 'FK → users · RESTRICT · NULL', '创建者'],
+    ],
+    idx: [
+      'UNIQUE (workspace_id, name) WHERE is_deleted = false',
+      'INDEX (workspace_id, updated_at DESC)',
+    ],
+    notes: [
+      '列表里的 version、current_release_version 和四类计数，取当前发布的 stats 列；未发布时取最新草稿。不读快照。',
+      'current_release_id 和 ontology_versions 互相引用，外键用 use_alter 创建。',
+      '删除时本体和版本软删除，运行态数据物理删除，同时删除 Neo4j 投影。',
+    ],
+  },
+  {
+    name: 'ontology_versions', pkg: 'ontology', title: '版本节点',
+    desc: '草稿和发布共用一张表。一行就是一份完整快照。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '版本 ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['version_number', 'VARCHAR(32)', 'NOT NULL', '发布为 v0、v1…；草稿为 v1.1、v1.1.1…'],
+      ['version_label', 'VARCHAR(100)', "NOT NULL DEFAULT ''", '版本标签'],
+      ['description', 'TEXT', "NOT NULL DEFAULT ''", '本次变化的目标'],
+      ['node_kind', 'VARCHAR(16)', 'CHECK release / draft', '节点类型'],
+      ['lifecycle_status', 'VARCHAR(16)', 'CHECK editing / trial_ready / released / superseded', '生命周期'],
+      ['parent_version_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '草稿：分出它的源节点；发布：上一个当前发布'],
+      ['base_release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '草稿：所基于的发布；发布：指向自身'],
+      ['promoted_from_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '发布由哪个草稿晋级而来'],
+      ['revision', 'INTEGER', 'NOT NULL DEFAULT 0', '草稿每次保存加 1；发布恒为 0'],
+      ['snapshot', 'JSONB', 'NOT NULL', '七类元素的整版结构，见「快照与键」'],
+      ['snapshot_hash', 'CHAR(64)', 'NOT NULL', '规范化后的 SHA-256'],
+      ['stats', 'JSONB', 'NOT NULL', '各集合计数，列表页直接读'],
+      ['canvas_layout', 'JSONB', "NOT NULL DEFAULT '{}'", '画布坐标，不进哈希，不推进 revision'],
+      ['semantic', 'JSONB', 'NULL', '业务语义层，不进哈希'],
+      ['change_summary', 'JSONB', 'NULL', '草稿：分支时相对基线的差异；发布：影响报告'],
+      ['published_at', 'TIMESTAMPTZ', 'NULL', '发布时间，只有发布节点有值'],
+      ['created_by_user_id', 'INTEGER', 'FK → users · RESTRICT · NULL', '创建者'],
+    ],
+    idx: [
+      'UNIQUE (ontology_id, version_number)  -- 包含软删除行，编号不复用',
+      'INDEX (ontology_id, created_at)',
+      'INDEX (parent_version_id)',
+      'INDEX (base_release_id)',
+    ],
+    notes: [
+      '发布行写入后，snapshot 和 snapshot_hash 不再修改，只有 canvas_layout 可以改。',
+      '列表和版本树查询用 load_only 排除 snapshot、semantic、canvas_layout 这几个大列。',
+      '编号：发布为 v{所有发布的最大主版本号 + 1}；草稿为「源编号.N」，N 取同级最大值 + 1。',
+    ],
+  },
+  {
+    name: 'ontology_trial_runs', pkg: 'ontology', title: '试跑记录',
+    desc: '对草稿做隔离试跑，记录门禁结果。投影写在 ontology_trial_objects 和 ontology_trial_links。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '试跑 ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['version_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '被试跑的草稿'],
+      ['revision', 'INTEGER', 'NOT NULL', '发起时草稿的 revision'],
+      ['snapshot_hash', 'CHAR(64)', 'NOT NULL', '发起时草稿的哈希'],
+      ['base_release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '发起时的当前发布'],
+      ['status', 'VARCHAR(16)', 'CHECK running / passed / failed / stale', '状态'],
+      ['dataset_versions', 'JSONB', "NOT NULL DEFAULT '[]'", '钉住的数据版本：[{dataset_id, version_id, version_no, checksum, row_count}]'],
+      ['result', 'JSONB', 'NULL', 'TrialRunResult：计数、门禁问题、哨兵预览'],
+      ['impact_hash', 'CHAR(64)', 'NULL', '通过时的影响分析哈希，发布时必须一致'],
+      ['claim_token', 'VARCHAR(36)', 'NULL', '执行权令牌，写终态时校验'],
+      ['lease_until', 'TIMESTAMPTZ', 'NULL', '执行租约到期时间，默认 3600 秒'],
+      ['completed_at', 'TIMESTAMPTZ', 'NULL', '完成时间'],
+      ['created_by_user_id', 'INTEGER', 'FK → users · RESTRICT · NULL', '发起人'],
+    ],
+    idx: [
+      "UNIQUE (version_id) WHERE status = 'running'",
+      'INDEX (version_id, created_at DESC)',
+    ],
+    notes: [
+      '试跑在请求内同步执行。租约过期的 running 试跑，在下一次发起时回收并置为 stale。',
+      '只有通过门禁的试跑才写投影；同一草稿发起新试跑时，删除旧试跑的投影行。',
+    ],
+  },
+  {
+    name: 'ontology_trial_objects', pkg: 'ontology', title: '试跑对象投影',
+    desc: '通过门禁的试跑按映射算出的候选对象实例，和正式实例隔离。发布时从这里写入正式实例表。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['trial_run_id', 'BIGINT', 'FK → ontology_trial_runs · CASCADE', '所属试跑'],
+      ['object_type_id', 'UUID', 'NOT NULL', '对象类型 ID'],
+      ['instance_key', 'VARCHAR(64)', 'NOT NULL', '实例 key，和发布后的正式实例相同'],
+      ['primary_key_value', 'TEXT', 'NOT NULL', '主键原值；复合主键为 JSON 文本'],
+      ['properties', 'JSONB', "NOT NULL DEFAULT '{}'", '存储属性'],
+      ['computed', 'JSONB', "NOT NULL DEFAULT '{}'", '试跑时冻结的派生属性；发布时重算，必须与它一致'],
+      ['external_id', 'VARCHAR(255)', 'NULL', '外部系统 ID'],
+      ['source_dataset_id', 'BIGINT', 'FK → datasets · SET NULL · NULL', '来源数据集'],
+      ['source_dataset_version_id', 'BIGINT', 'FK → dataset_versions · SET NULL · NULL', '来源数据版本'],
+    ],
+    idx: [
+      'UNIQUE (trial_run_id, instance_key)',
+      'INDEX (trial_run_id, object_type_id)',
+    ],
+    notes: ['发布时，两张试跑表的行数必须等于试跑结果里的计数，否则阻断发布。'],
+  },
+  {
+    name: 'ontology_trial_links', pkg: 'ontology', title: '试跑关系投影',
+    desc: '试跑算出的候选关系实例，两端用 instance_key 指向同一次试跑的对象。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['trial_run_id', 'BIGINT', 'FK → ontology_trial_runs · CASCADE', '所属试跑'],
+      ['link_type_id', 'UUID', 'NOT NULL', '关系类型 ID'],
+      ['link_key', 'VARCHAR(64)', 'NOT NULL', '关系 key，和发布后的正式关系相同'],
+      ['source_instance_key', 'VARCHAR(64)', 'NOT NULL', '源端实例 key'],
+      ['target_instance_key', 'VARCHAR(64)', 'NOT NULL', '目标端实例 key'],
+      ['properties', 'JSONB', "NOT NULL DEFAULT '{}'", '关系属性'],
+      ['source_dataset_version_id', 'BIGINT', 'FK → dataset_versions · SET NULL · NULL', '来源数据版本'],
+    ],
+    idx: [
+      'UNIQUE (trial_run_id, link_key)',
+      'INDEX (trial_run_id, link_type_id)',
+    ],
+    notes: [],
+  },
+
+  // ---------------- ontology_runtime ----------------
+  {
+    name: 'ontology_object_instances', pkg: 'ontology_runtime', title: '对象实例',
+    desc: '正式实例的当前态投影，每个本体只有一套。试跑投影另存在 ontology_trial_objects。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '库内主键，只用于表间关联'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE · NULL', '所属发布；为空表示历史未归属实例'],
+      ['object_type_id', 'UUID', 'NOT NULL', '快照里的对象类型 ID'],
+      ['instance_key', 'VARCHAR(64)', 'NOT NULL', '对外的实例 ID，确定性生成'],
+      ['primary_key_value', 'TEXT', 'NOT NULL', '主键原值；复合主键为 JSON 文本'],
+      ['properties', 'JSONB', "NOT NULL DEFAULT '{}'", '存储属性'],
+      ['computed', 'JSONB', "NOT NULL DEFAULT '{}'", '派生属性的当前值'],
+      ['source', 'VARCHAR(16)', 'CHECK pipeline / manual / import / action / collector', '数据出处'],
+      ['external_id', 'VARCHAR(255)', 'NULL', '外部系统 ID'],
+      ['source_dataset_version_id', 'BIGINT', 'FK → dataset_versions · SET NULL · NULL', '来源数据版本'],
+    ],
+    idx: [
+      'UNIQUE (ontology_id, instance_key)',
+      'INDEX (release_id, object_type_id, updated_at DESC)',
+      'GIN (properties jsonb_path_ops)  -- 属性筛选',
+    ],
+    notes: [
+      '发布时整批删除再从试跑表重写（D5）；灌入和动作按 instance_key upsert。',
+      '删除走物理删除，删除前先写墓碑事实（D6）。增删改由 before_flush 监听写入 CDC outbox 和变更事件（D8）。',
+      '关键词搜索可以再加 GIN (properties::text gin_trgm_ops)，需要 pg_trgm 扩展，见「待讨论」。',
+    ],
+  },
+  {
+    name: 'ontology_link_instances', pkg: 'ontology_runtime', title: '关系实例',
+    desc: '正式关系实例。两端实例必须属于同一本体、同一发布，由写入脚本校验。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '库内主键'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE · NULL', '所属发布；为空表示历史未归属'],
+      ['link_type_id', 'UUID', 'NOT NULL', '快照里的关系类型 ID'],
+      ['link_key', 'VARCHAR(64)', 'NOT NULL', '对外的关系 ID，确定性生成'],
+      ['source_instance_id', 'BIGINT', 'FK → ontology_object_instances · CASCADE', '源端实例'],
+      ['target_instance_id', 'BIGINT', 'FK → ontology_object_instances · CASCADE', '目标端实例'],
+      ['properties', 'JSONB', "NOT NULL DEFAULT '{}'", '关系属性'],
+      ['source', 'VARCHAR(16)', 'CHECK pipeline / manual / import / action', '数据出处'],
+      ['source_dataset_version_id', 'BIGINT', 'FK → dataset_versions · SET NULL · NULL', '来源数据版本'],
+    ],
+    idx: [
+      'UNIQUE (ontology_id, link_key)',
+      'INDEX (release_id, link_type_id, source_instance_id)',
+      'INDEX (release_id, link_type_id, target_instance_id)',
+      'INDEX (target_instance_id)  -- 网络反向展开',
+    ],
+    notes: [],
+  },
+  {
+    name: 'ontology_facts', pkg: 'ontology_runtime', title: '事实流',
+    desc: '属性级历史，只追加，不修改。实例删了，历史仍然在这里。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '事实 ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '写入时的发布'],
+      ['subject_kind', 'VARCHAR(16)', 'CHECK object / link / action_log / sentinel', '主语类型'],
+      ['subject_key', 'VARCHAR(64)', 'NOT NULL', '实例 key、关系 key、动作日志 ID 或哨兵 ID'],
+      ['type_id', 'UUID', 'NULL', '对象类型或关系类型 ID'],
+      ['kind', 'VARCHAR(16)', 'CHECK property / derived / link / object / decision / absence', '事实类型'],
+      ['property_name', 'VARCHAR(128)', 'NOT NULL', '属性名；存在性事实为 exists'],
+      ['value', 'JSONB', 'NULL', '值'],
+      ['present', 'BOOLEAN', 'NOT NULL DEFAULT true', 'false 表示属性被移除，或对象已删除（墓碑）'],
+      ['source', 'VARCHAR(200)', 'NOT NULL', 'pipeline、action://<id>、fn:<id>、user://<id>、sentinel://<id>、release://<id>'],
+      ['actor_user_id', 'INTEGER', 'FK → users · SET NULL · NULL', '操作人'],
+      ['caused_by', 'VARCHAR(64)', 'NULL', '起因：log:<id> 或 fact:<id>'],
+      ['supersedes_id', 'BIGINT', 'NULL', '同一条链上的前一条事实'],
+      ['derived_from', 'JSONB', 'NULL', '派生事实的输入事实 ID 列表'],
+      ['seq', 'INTEGER', 'NOT NULL', '同一 (subject_key, kind, property_name) 链内递增'],
+      ['source_dataset_version_id', 'BIGINT', 'FK → dataset_versions · SET NULL · NULL', '来源数据版本'],
+      ['recorded_at', 'TIMESTAMPTZ', 'NOT NULL DEFAULT now()', '记录时间'],
+    ],
+    idx: [
+      'INDEX (ontology_id, subject_key, recorded_at DESC, id DESC)',
+      'INDEX (ontology_id, release_id, kind, recorded_at DESC)',
+      'BRIN (recorded_at)',
+    ],
+    notes: ['seq 和 supersedes_id 在持有本体运行锁时计算（D8）。数据量大以后是否按月分区，见「待讨论」。'],
+  },
+  {
+    name: 'ontology_mapping_sources', pkg: 'ontology_runtime', title: '映射数据源',
+    desc: '发布时按快照里的 mappings、link_mappings 物化。每个映射的每个数据源一行，记录灌入状态。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '所属发布'],
+      ['mapping_id', 'UUID', 'NOT NULL', '快照里的映射 ID'],
+      ['mapping_kind', 'VARCHAR(8)', 'CHECK object / link', '对象映射或关系映射'],
+      ['role', 'VARCHAR(8)', 'CHECK object / source / target / edge', '数据集在映射里的角色'],
+      ['dataset_id', 'BIGINT', 'FK → datasets · RESTRICT', '数据集'],
+      ['auto_apply_on_review', 'BOOLEAN', 'NOT NULL DEFAULT false', '成品数据集审核通过后自动灌入'],
+      ['auto_apply_on_version', 'BOOLEAN', 'NOT NULL DEFAULT false', '人工数据集出新版本后自动灌入'],
+      ['status', 'VARCHAR(16)', 'CHECK pending / applying / applied / failed', '灌入状态'],
+      ['applied_dataset_version_id', 'BIGINT', 'FK → dataset_versions · SET NULL · NULL', '最近一次灌入的数据版本'],
+      ['last_applied_at', 'TIMESTAMPTZ', 'NULL', '最近一次灌入时间'],
+      ['last_error', 'TEXT', 'NULL', '最近一次灌入的错误'],
+    ],
+    idx: [
+      'UNIQUE (release_id, mapping_id, role)',
+      'INDEX (dataset_id)  -- 自动灌入、数据集的使用方',
+    ],
+    notes: ['替代参考项目写进 fieldMapping 的 __applied_dataset_version_id__ 和 __last_apply_error__ 两个键。'],
+  },
+  {
+    name: 'ontology_sentinel_runtimes', pkg: 'ontology_runtime', title: '内置哨兵运行开关',
+    desc: '哨兵定义只读发布快照，这里只放运行期可变的开关和扫描水位。发布时按快照里的初值生成。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '所属发布'],
+      ['sentinel_id', 'UUID', 'NOT NULL', '快照里的哨兵 ID'],
+      ['enabled', 'BOOLEAN', 'NOT NULL', '是否启用'],
+      ['muted', 'BOOLEAN', 'NOT NULL', '影子模式：只记录不执行'],
+      ['enable_generation', 'INTEGER', 'NOT NULL DEFAULT 1', '每次从停用切到启用加 1'],
+      ['last_scanned_at', 'TIMESTAMPTZ', 'NULL', '最近一次成功扫描的时间'],
+    ],
+    idx: ['UNIQUE (release_id, sentinel_id)'],
+    notes: ['扫描 Worker 每 15 秒检查开启了定时扫描的哨兵：last_scanned_at 加上扫描间隔已到期，就写一条 scheduled_scan 事件。去重键包含上次成功扫描的时间，多个进程并发扫描也只落一行。'],
+  },
+  {
+    name: 'ontology_action_runtimes', pkg: 'ontology_runtime', title: '动作审批闸门',
+    desc: '自治等级在 L1（人审）和 L2（自动）之间切换时写这里，生效值 = 本表 ?? 快照里的 requires_approval。L0 不落库，由绑定的哨兵是否全部静默推导。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '所属发布'],
+      ['action_id', 'UUID', 'NOT NULL', '快照里的动作 ID'],
+      ['requires_approval', 'BOOLEAN', 'NOT NULL', '是否需要人工审批'],
+      ['changed_by_user_id', 'INTEGER', 'FK → users · SET NULL · NULL', '最近一次切换人'],
+    ],
+    idx: ['UNIQUE (release_id, action_id)'],
+    notes: ['发布新版本时，如果草稿没改过某个动作的 requires_approval，沿用旧发布的设置；改过的以草稿为准。'],
+  },
+  {
+    name: 'ontology_dynamic_sentinels', pkg: 'ontology_runtime', title: '助手动态哨兵',
+    desc: 'Agent 在会话里创建的哨兵，不进版本快照，绑定到某个发布。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['sentinel_id', 'UUID', 'NOT NULL', '哨兵 ID，不能和当前发布快照里的哨兵重复'],
+      ['bound_release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '绑定的发布'],
+      ['definition', 'JSONB', 'NOT NULL', '与快照里的哨兵同形'],
+      ['definition_revision', 'INTEGER', 'NOT NULL DEFAULT 1', '乐观锁'],
+      ['status', 'VARCHAR(16)', 'CHECK online / shadow / disabled', '运行状态'],
+      ['enabled', 'BOOLEAN', 'NOT NULL DEFAULT false', '是否启用'],
+      ['muted', 'BOOLEAN', 'NOT NULL DEFAULT true', '影子模式'],
+      ['enable_generation', 'INTEGER', 'NOT NULL DEFAULT 1', '启用代数'],
+      ['validation_report', 'JSONB', 'NULL', '契约校验结果'],
+      ['last_trial_at', 'TIMESTAMPTZ', 'NULL', '最近一次试跑时间'],
+      ['last_trial_release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '最近一次试跑所基于的发布'],
+      ['last_trial_revision', 'INTEGER', 'NULL', '最近一次试跑时的 definition_revision'],
+      ['last_trial_report', 'JSONB', 'NULL', '试跑报告'],
+      ['retired_at', 'TIMESTAMPTZ', 'NULL', '退役时间'],
+      ['session_id', 'INTEGER', 'FK → sessions · SET NULL · NULL', '创建它的 Agent 会话'],
+      ['created_by_user_id', 'INTEGER', 'FK → users · SET NULL · NULL', '创建者'],
+    ],
+    idx: ['UNIQUE (sentinel_id) WHERE is_deleted = false'],
+    notes: ['启用前必须在当前发布和当前 revision 下试跑通过。当前发布切换后统一停用，并清空试跑字段。'],
+  },
+  {
+    name: 'ontology_sentinel_matches', pkg: 'ontology_runtime', title: '哨兵命中状态',
+    desc: '边沿触发用：本轮命中集和上一轮比较，得出 entered 和 left。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '所属发布'],
+      ['sentinel_id', 'UUID', 'NOT NULL', '内置或动态哨兵 ID'],
+      ['match_key', 'CHAR(64)', 'NOT NULL', '命中组合的哈希'],
+      ['match_detail', 'JSONB', 'NOT NULL', '{别名: instance_key}，外加命中时的属性快照'],
+      ['runtime_status', 'VARCHAR(24)', 'CHECK processing_enter / processing_leave / pending_enter / pending_leave / failed_enter / failed_leave / completed', '进入或离开时动作的处理进度；pending 表示等待审批'],
+      ['execution_epoch', 'INTEGER', 'NOT NULL DEFAULT 0', 'run_on_all 模式每轮加 1'],
+      ['first_seen_at', 'TIMESTAMPTZ', 'NOT NULL', '首次命中'],
+      ['last_seen_at', 'TIMESTAMPTZ', 'NOT NULL', '最近命中'],
+    ],
+    idx: ['UNIQUE (release_id, sentinel_id, match_key)'],
+    notes: ['表里现有的行就是上一轮命中集；离开的组合在动作处理完后删除。命中时保存属性快照：对象删除后，离开和人工审批仍能还原当时的参数。'],
+  },
+  {
+    name: 'ontology_sentinel_firings', pkg: 'ontology_runtime', title: '哨兵触发记录',
+    desc: '每次评估写一行。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '触发 ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '所属发布'],
+      ['sentinel_id', 'UUID', 'NOT NULL', '哨兵 ID'],
+      ['sentinel_name', 'VARCHAR(200)', 'NOT NULL', '哨兵名称快照'],
+      ['trigger_source', 'VARCHAR(32)', 'NOT NULL', 'on_change / schedule / manual / approval'],
+      ['status', 'VARCHAR(16)', 'CHECK fired / pending / no_match / no_change / muted / error / skipped', '结果'],
+      ['match_count', 'INTEGER', 'NOT NULL DEFAULT 0', '命中数'],
+      ['matches', 'JSONB', "NOT NULL DEFAULT '[]'", '[{别名: instance_key}]'],
+      ['entered', 'JSONB', "NOT NULL DEFAULT '[]'", '本次进入的 match_key'],
+      ['left_keys', 'JSONB', "NOT NULL DEFAULT '[]'", '本次离开的 match_key，接口字段名为 left'],
+      ['action_results', 'JSONB', "NOT NULL DEFAULT '[]'", '[{action_id, log_id, status}]'],
+      ['error', 'TEXT', 'NULL', '错误信息'],
+      ['duration_ms', 'INTEGER', 'NULL', '耗时'],
+    ],
+    idx: [
+      'INDEX (ontology_id, release_id, created_at DESC)',
+      'INDEX (ontology_id, sentinel_id, created_at DESC)',
+    ],
+    notes: [],
+  },
+  {
+    name: 'ontology_action_logs', pkg: 'ontology_runtime', title: '动作执行日志',
+    desc: '手动执行、哨兵触发、助手调用、审批，都在这里留记录。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '日志 ID，即审批接口路径里的 log_id'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '执行时的发布'],
+      ['action_id', 'UUID', 'NOT NULL', '动作 ID'],
+      ['action_name', 'VARCHAR(200)', 'NOT NULL', '动作名称快照'],
+      ['object_type_id', 'UUID', 'NOT NULL', '作用的对象类型'],
+      ['target_instance_key', 'VARCHAR(64)', 'NULL', '目标实例'],
+      ['parameters', 'JSONB', "NOT NULL DEFAULT '{}'", '入参'],
+      ['status', 'VARCHAR(16)', 'CHECK pending / executing / validated / success / failed / approved / rejected', '状态'],
+      ['dry_run', 'BOOLEAN', 'NOT NULL DEFAULT false', '只校验不执行'],
+      ['validation_errors', 'JSONB', "NOT NULL DEFAULT '[]'", '校验错误'],
+      ['effects', 'JSONB', "NOT NULL DEFAULT '[]'", '实际效果'],
+      ['error_message', 'TEXT', 'NULL', '错误信息'],
+      ['target_snapshot', 'JSONB', 'NULL', '目标对象已删除时保留的证据'],
+      ['trigger_source', 'VARCHAR(64)', 'NOT NULL', 'manual / assistant / sentinel:<id>'],
+      ['sentinel_match_id', 'BIGINT', 'FK → ontology_sentinel_matches · SET NULL · NULL', '由哨兵命中触发时对应的命中行'],
+      ['actor_user_id', 'INTEGER', 'FK → users · SET NULL · NULL', '发起人'],
+      ['session_id', 'INTEGER', 'FK → sessions · SET NULL · NULL', '助手调用时的会话'],
+      ['decided_by_user_id', 'INTEGER', 'FK → users · SET NULL · NULL', '裁决人'],
+      ['decided_at', 'TIMESTAMPTZ', 'NULL', '裁决时间'],
+      ['decision_reason', 'TEXT', 'NULL', '裁决理由'],
+      ['related_log_id', 'BIGINT', 'FK → ontology_action_logs · SET NULL · NULL', '审批记录与执行日志互相指向'],
+      ['idempotency_key', 'VARCHAR(128)', 'NULL', '幂等键；失败或被拒时清空，允许重试'],
+      ['executed_at', 'TIMESTAMPTZ', 'NOT NULL', '执行时间'],
+      ['duration_ms', 'INTEGER', 'NULL', '耗时'],
+    ],
+    idx: [
+      'UNIQUE (ontology_id, idempotency_key) WHERE idempotency_key IS NOT NULL',
+      'INDEX (ontology_id, release_id, executed_at DESC)',
+      "INDEX (ontology_id, executed_at DESC) WHERE status = 'pending'",
+      'INDEX (ontology_id, action_id, executed_at DESC)  -- 自治统计',
+    ],
+    notes: [],
+  },
+  {
+    name: 'ontology_cdc_outbox', pkg: 'ontology_runtime', title: 'CDC outbox',
+    desc: '哨兵的事件源。实例和关系的变更由 before_flush 监听在业务事务内写入；发布、定时扫描、启用哨兵时写控制事件。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '事件 ID'],
+      ['chain_id', 'UUID', 'NOT NULL', '因果链 ID；灌入时按它同步等待评估完成'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '捕获时的发布；确定不了就不写事件'],
+      ['event_kind', 'VARCHAR(24)', 'CHECK object_change / link_change / release_activation / scheduled_scan / dynamic_activation / builtin_activation', '事件类型'],
+      ['type_id', 'UUID', 'NULL', '变化的对象类型或关系类型'],
+      ['sentinel_id', 'UUID', 'NULL', '控制事件指向的哨兵'],
+      ['changed_keys', 'JSONB', "NOT NULL DEFAULT '[]'", '变化的属性键并集'],
+      ['mapping_ids', 'JSONB', "NOT NULL DEFAULT '[]'", 'held 事件要等待的映射'],
+      ['cascade_depth', 'INTEGER', 'NOT NULL DEFAULT 0', '动作引起的级联深度，上限 8'],
+      ['dedupe_key', 'VARCHAR(100)', 'NULL', '控制事件去重：<kind>:<sha256>'],
+      ['status', 'VARCHAR(16)', 'CHECK held / pending / processing / retry / completed / superseded / dead', '状态'],
+      ['attempts', 'INTEGER', 'NOT NULL DEFAULT 0', '已尝试次数，上限 4'],
+      ['available_at', 'TIMESTAMPTZ', 'NOT NULL DEFAULT now()', '允许认领的时间'],
+      ['claimed_at', 'TIMESTAMPTZ', 'NULL', '认领时间，900 秒后可被接管'],
+      ['claim_token', 'VARCHAR(36)', 'NULL', '认领令牌，写结果时校验'],
+      ['last_error', 'TEXT', 'NULL', '最近一次错误'],
+      ['result', 'JSONB', 'NULL', '评估结果'],
+      ['processed_at', 'TIMESTAMPTZ', 'NULL', '完成时间'],
+    ],
+    idx: [
+      "INDEX (status, available_at, created_at) WHERE status IN ('pending', 'retry', 'processing')",
+      'INDEX (chain_id)',
+      'INDEX (ontology_id, release_id, status, created_at)',
+      'UNIQUE (dedupe_key) WHERE dedupe_key IS NOT NULL',
+    ],
+    notes: [
+      '同一事务内，同一 (本体, 发布, 类型, 是否关系) 的变更合并成一行。发布用批量语句重写投影，不经过监听，改由一条 release_activation 事件触发全量评估。',
+      '事件所属的发布已不是当前发布时置为 superseded。completed 行保留 168 小时，最多 1 万行，由 Worker 定期清理。',
+    ],
+  },
+  {
+    name: 'ontology_sentinel_events', pkg: 'ontology_runtime', title: '实例变更事件',
+    desc: '「实例 × 属性键」粒度的时间事实，和 outbox 在同一个 flush 点写入，供 on_pattern 哨兵（CEP）按顺序消费。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '自增 ID，消费顺序以它为准'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '所属发布'],
+      ['object_type_id', 'UUID', 'NOT NULL', '对象类型'],
+      ['instance_key', 'VARCHAR(64)', 'NOT NULL', '实例'],
+      ['change_kind', 'VARCHAR(8)', 'CHECK created / updated / deleted', '变化类型'],
+      ['property_key', 'VARCHAR(128)', 'NOT NULL', '属性键；删除事件为 __deleted__'],
+      ['old_value', 'JSONB', 'NULL', '旧值'],
+      ['new_value', 'JSONB', 'NULL', '新值'],
+      ['source', 'VARCHAR(24)', 'CHECK organic / release_activation', '来源'],
+      ['cascade_depth', 'INTEGER', 'NOT NULL DEFAULT 0', '级联深度'],
+      ['chain_id', 'UUID', 'NOT NULL', '因果链 ID'],
+      ['occurred_at', 'TIMESTAMPTZ', 'NOT NULL DEFAULT now()', '发生时间'],
+    ],
+    idx: [
+      'INDEX (ontology_id, object_type_id, instance_key, id)',
+      'INDEX (instance_key, property_key, id)',
+      'INDEX (occurred_at, id)',
+    ],
+    notes: ['保留 7 天，最多 100 万行。'],
+  },
+  {
+    name: 'ontology_sentinel_pattern_cursors', pkg: 'ontology_runtime', title: '模式消费游标',
+    desc: '每个 on_pattern 哨兵一行，记录已经消费到哪个事件。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '所属发布'],
+      ['sentinel_id', 'UUID', 'NOT NULL', '哨兵 ID'],
+      ['event_id', 'BIGINT', 'NOT NULL DEFAULT 0', '已消费到的 ontology_sentinel_events.id'],
+    ],
+    idx: ['UNIQUE (release_id, sentinel_id)'],
+    notes: [],
+  },
+  {
+    name: 'ontology_sentinel_pattern_states', pkg: 'ontology_runtime', title: '模式在途状态',
+    desc: 'CEP 状态机：按关联键记录走到第几个阶段、截止时间和沿途快照。模式完成后合成一行命中状态，复用同一条动作链。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '冻结的发布'],
+      ['sentinel_id', 'UUID', 'NOT NULL', '哨兵 ID'],
+      ['correlation_key', 'VARCHAR(255)', 'NOT NULL', '关联键，如同一台设备的实例 key'],
+      ['stage_index', 'INTEGER', 'NOT NULL', '当前阶段'],
+      ['deadline', 'TIMESTAMPTZ', 'NULL', '本阶段的截止时间'],
+      ['snapshots', 'JSONB', "NOT NULL DEFAULT '{}'", '各阶段命中时的实例快照'],
+      ['status', 'VARCHAR(16)', 'CHECK active / completed', '状态'],
+      ['definition_revision', 'INTEGER', 'NOT NULL DEFAULT 1', '冻结的定义修订号（动态哨兵用）'],
+      ['enable_generation', 'INTEGER', 'NOT NULL DEFAULT 1', '冻结的启用代数'],
+    ],
+    idx: [
+      "UNIQUE (release_id, sentinel_id, correlation_key) WHERE status = 'active'",
+      "INDEX (deadline) WHERE status = 'active'",
+    ],
+    notes: [],
+  },
+
+  // ---------------- dataset ----------------
+  {
+    name: 'datasets', pkg: 'dataset', title: '数据集',
+    desc: '成品数据集（curated）和人工数据集（upload / manual）共用一张表。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '数据集 ID'],
+      ['workspace_id', 'INTEGER', 'FK → workspaces · CASCADE', '所属工作区'],
+      ['name', 'VARCHAR(200)', 'NOT NULL', '名称'],
+      ['kind', 'VARCHAR(16)', 'CHECK raw / curated', '原始或成品'],
+      ['source', 'VARCHAR(16)', 'CHECK upload / manual / sync / pipeline', '来源'],
+      ['primary_key', 'VARCHAR(255)', "NOT NULL DEFAULT ''", '主键契约；复合主键用逗号分隔'],
+      ['columns', 'JSONB', "NOT NULL DEFAULT '[]'", '最新版本的列定义：[{name, display_name, type, nullable, is_primary_key}]'],
+      ['lake_table', 'VARCHAR(63)', 'NULL', '成品数据集的物理表名，如 lake.ds_42'],
+      ['lake_columns', 'JSONB', "NOT NULL DEFAULT '{}'", '成品数据集的 {逻辑列名: 物理列名}'],
+      ['write_mode', 'VARCHAR(16)', 'CHECK overwrite / append / upsert / append_dedup · NULL', '成品数据集出新版本时的写入方式'],
+      ['quality_score', 'NUMERIC(5,2)', 'NULL', '质量分 0~100'],
+      ['connection_name', 'VARCHAR(200)', "NOT NULL DEFAULT ''", '同步来源的展示名'],
+      ['producer_pipeline_id', 'BIGINT', 'FK → pipelines · SET NULL · NULL', '产出它的流水线'],
+      ['output_key', 'VARCHAR(100)', 'NULL', '流水线输出口'],
+      ['latest_version_id', 'BIGINT', 'FK → dataset_versions · SET NULL · NULL', '最新版本'],
+      ['created_by_user_id', 'INTEGER', 'FK → users · RESTRICT · NULL', '创建者'],
+    ],
+    idx: ['UNIQUE (workspace_id, name) WHERE is_deleted = false'],
+    notes: [
+      '成品数据集的审核状态，取最新版本的 review_status。',
+      'latest_version_id 与 dataset_versions 互相引用，外键用 use_alter 创建。',
+    ],
+  },
+  {
+    name: 'dataset_versions', pkg: 'dataset', title: '数据集版本',
+    desc: '版本不可变，新数据写成新版本。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '版本 ID'],
+      ['dataset_id', 'BIGINT', 'FK → datasets · CASCADE', '所属数据集'],
+      ['version_no', 'INTEGER', 'NOT NULL', '版本号，从 1 开始'],
+      ['rowcount', 'INTEGER', 'NOT NULL DEFAULT 0', '行数'],
+      ['checksum', 'CHAR(64)', 'NOT NULL', '内容哈希；试跑钉版本、发布前复核都用它'],
+      ['columns', 'JSONB', "NOT NULL DEFAULT '[]'", '该版本的列定义'],
+      ['data_blob', 'BYTEA', 'NULL', '上传和人工数据集的版本内容（Parquet）'],
+      ['data_size', 'BIGINT', 'NULL', 'data_blob 的字节数'],
+      ['storage_uri', 'VARCHAR(500)', 'NULL', '非结构化文件的位置（预留，参考项目存 MinIO）'],
+      ['review_status', 'VARCHAR(16)', 'CHECK not_required / pending_review / approved / rejected', '成品数据集的审核状态'],
+      ['reviewed_by_user_id', 'INTEGER', 'FK → users · SET NULL · NULL', '审核人'],
+      ['reviewed_at', 'TIMESTAMPTZ', 'NULL', '审核时间'],
+      ['review_note', 'TEXT', 'NULL', '审核意见'],
+      ['processed_at', 'TIMESTAMPTZ', 'NULL', '处理完成时间'],
+    ],
+    idx: ['UNIQUE (dataset_id, version_no)'],
+    notes: [
+      '成品数据集的版本不带 data_blob：最新内容在物理表里，历史版本靠变更集回溯。',
+      'ORM 里 data_blob 设为 deferred，列版本时不读它。',
+    ],
+  },
+  {
+    name: 'lake.ds_{id}', pkg: 'dataset', title: '成品数据集物理表',
+    desc: '每个成品数据集一张，运行时由数据层脚本建表（D14），存最新版本的全部行。',
+    cols: [
+      ['<物理列>', 'TEXT', 'NOT NULL', '每个逻辑列对应一列，列名见 datasets.lake_columns；值统一存文本，读取时按 datasets.columns 转换类型'],
+    ],
+    idx: ['PRIMARY KEY (主键契约列)'],
+    notes: ['放在 lake schema 下，Alembic 不管理。删除数据集时一并 DROP。'],
+  },
+  {
+    name: 'dataset_changesets', pkg: 'dataset', title: '成品数据集变更集',
+    desc: '成品数据集每个版本相对上一版本的行级差异汇总。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['dataset_id', 'BIGINT', 'FK → datasets · CASCADE', '数据集'],
+      ['dataset_version_id', 'BIGINT', 'FK → dataset_versions · CASCADE', '版本'],
+      ['change_type', 'VARCHAR(16)', 'CHECK baseline / run', 'baseline 为首个版本'],
+      ['added_count', 'INTEGER', 'NOT NULL DEFAULT 0', '新增行数'],
+      ['updated_count', 'INTEGER', 'NOT NULL DEFAULT 0', '修改行数'],
+      ['deleted_count', 'INTEGER', 'NOT NULL DEFAULT 0', '删除行数'],
+      ['checksum', 'CHAR(64)', 'NOT NULL', '变更内容的哈希'],
+    ],
+    idx: ['UNIQUE (dataset_version_id)'],
+    notes: [],
+  },
+  {
+    name: 'dataset_changeset_rows', pkg: 'dataset', title: '变更集明细',
+    desc: '逐行记录新增、修改、删除。',
+    cols: [
+      ['id', 'BIGINT', 'PK', 'ID'],
+      ['changeset_id', 'BIGINT', 'FK → dataset_changesets · CASCADE', '变更集'],
+      ['row_pk', 'TEXT', 'NOT NULL', '主键值；复合主键为紧凑 JSON 数组'],
+      ['change_type', 'VARCHAR(8)', 'CHECK added / updated / deleted', '变化类型'],
+      ['old_row', 'JSONB', 'NULL', '旧行'],
+      ['new_row', 'JSONB', 'NULL', '新行'],
+    ],
+    idx: ['INDEX (changeset_id, row_pk)'],
+    notes: [],
+  },
+  {
+    name: 'dataset_write_locks', pkg: 'dataset', title: '数据集写锁',
+    desc: '跨事务的写锁，一行就是一把锁。出新版本要分多步完成，期间一直持有它，每一步再对数据集行加 FOR UPDATE。',
+    cols: [
+      ['lock_key', 'VARCHAR(100)', 'PK', '如 dataset:42'],
+      ['owner', 'VARCHAR(64)', 'NOT NULL', '持有者（进程和请求）'],
+      ['acquired_at', 'TIMESTAMPTZ', 'NOT NULL', '获取时间'],
+    ],
+    idx: [],
+    notes: ['超过 1800 秒未释放视为过期，可以被接管。释放就是物理删除这一行。'],
+  },
+  {
+    name: 'dataset_version_events', pkg: 'dataset', title: '数据集版本事件',
+    desc: '和版本、审核结果在同一事务写入。Worker 认领后，为开启了自动灌入的映射执行灌入。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '事件 ID'],
+      ['dataset_id', 'BIGINT', 'FK → datasets · CASCADE', '数据集'],
+      ['dataset_version_id', 'BIGINT', 'FK → dataset_versions · CASCADE', '版本'],
+      ['event_type', 'VARCHAR(24)', 'CHECK version_published / review_approved', '事件类型'],
+      ['status', 'VARCHAR(16)', 'CHECK pending / processing / retry / completed', '状态'],
+      ['attempts', 'INTEGER', 'NOT NULL DEFAULT 0', '已尝试次数'],
+      ['available_at', 'TIMESTAMPTZ', 'NOT NULL DEFAULT now()', '允许认领的时间'],
+      ['claim_token', 'VARCHAR(36)', 'NULL', '认领令牌'],
+      ['claimed_at', 'TIMESTAMPTZ', 'NULL', '认领时间'],
+      ['last_error', 'TEXT', 'NULL', '最近一次错误'],
+      ['result', 'JSONB', 'NULL', '灌入结果'],
+      ['processed_at', 'TIMESTAMPTZ', 'NULL', '完成时间'],
+    ],
+    idx: [
+      'UNIQUE (dataset_version_id, event_type)',
+      "INDEX (status, available_at) WHERE status IN ('pending', 'retry', 'processing')",
+    ],
+    notes: ['哨兵评估成功后才标记 completed；失败按指数退避重试，没有 dead 状态。'],
+  },
+  {
+    name: 'pipelines', pkg: 'dataset', title: '流水线',
+    desc: '本期只登记流水线和产出关系，供页面展示，不实现执行引擎。',
+    cols: [
+      ['id', 'BIGINT', 'PK', '流水线 ID'],
+      ['workspace_id', 'INTEGER', 'FK → workspaces · CASCADE', '所属工作区'],
+      ['name', 'VARCHAR(200)', 'NOT NULL', '名称'],
+      ['domain', 'VARCHAR(64)', "NOT NULL DEFAULT ''", '业务领域'],
+      ['description', 'TEXT', "NOT NULL DEFAULT ''", '说明'],
+      ['engine', 'VARCHAR(16)', 'CHECK n8n / python', '执行引擎'],
+      ['status', 'VARCHAR(16)', 'CHECK draft / published / archived', '状态'],
+      ['enabled', 'BOOLEAN', 'NOT NULL DEFAULT true', '是否启用'],
+      ['version', 'INTEGER', 'NOT NULL DEFAULT 1', '定义版本'],
+      ['source_dataset_id', 'BIGINT', 'FK → datasets · SET NULL · NULL', '输入数据集'],
+      ['definition', 'JSONB', "NOT NULL DEFAULT '{}'", '流水线定义'],
+      ['last_run_status', 'VARCHAR(16)', 'NULL', '最近一次运行状态'],
+      ['last_run_at', 'TIMESTAMPTZ', 'NULL', '最近一次运行时间'],
+      ['last_run_error', 'TEXT', 'NULL', '最近一次运行错误'],
+      ['created_by_user_id', 'INTEGER', 'FK → users · RESTRICT · NULL', '创建者'],
+    ],
+    idx: ['UNIQUE (workspace_id, name) WHERE is_deleted = false'],
+    notes: ['接口里的 target_curated_ids 由 datasets.producer_pipeline_id 反查得到。'],
+  },
+];
+
+// 接口：fe 为 console 里要替换的函数；isNew 表示前端暂时没有这个调用
+const API_GROUPS = ['本体与领域', '版本治理', '工作区与结构', '总览', '实例浏览', '数据映射', '治理推演', '图谱运行', '本体网络', '图投影', '数据资产'];
+
+const APIS = [
+  // 本体与领域
+  { g: '本体与领域', m: 'GET', p: '/api/ontologies', s: '本体列表', fe: 'ontologies.list',
+    req: 'query：name（模糊）、domain（领域名称）、page = 1、page_size = 11（最大 100）', res: 'OntologyPage',
+    note: '按 updated_at 倒序，计数取版本的 stats 列。Redis 缓存 60 秒。', t: ['ontologies', 'ontology_domains', 'ontology_versions'] },
+  { g: '本体与领域', m: 'POST', p: '/api/ontologies', s: '新建本体', fe: 'ontologies.create',
+    req: 'OntologyCreatePayload', res: 'OntologyDetail', err: ['ontology_name_conflict', 'validation_failed'],
+    note: '领域按名称查找，不存在就创建。同一事务生成 v0 草稿（editing、空快照）。', t: ['ontologies', 'ontology_domains', 'ontology_versions'] },
+  { g: '本体与领域', m: 'GET', p: '/api/ontologies/{id}', s: '本体详情', fe: 'ontologies.get',
+    res: 'OntologyDetail', err: ['ontology_not_found'], note: 'Redis 缓存 60 秒。', t: ['ontologies', 'ontology_versions'] },
+  { g: '本体与领域', m: 'PUT', p: '/api/ontologies/{id}', s: '更新基本信息', fe: 'ontologies.update',
+    req: 'OntologyUpdatePayload', res: 'OntologyDetail', err: ['ontology_not_found', 'ontology_name_conflict'],
+    note: 'status 只能在 archived 与原状态之间切换，不能手动改成 published。', t: ['ontologies', 'ontology_domains'] },
+  { g: '本体与领域', m: 'DELETE', p: '/api/ontologies/{id}', s: '删除本体', fe: 'ontologies.remove',
+    err: ['ontology_not_found'],
+    note: '本体和版本软删除；运行态数据物理删除，并删除 Neo4j 投影。长写事务。',
+    t: ['ontologies', 'ontology_versions', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts'] },
+  { g: '本体与领域', m: 'POST', p: '/api/ontologies/import', s: '导入结构', fe: 'ontologies.importStructure',
+    req: 'OntologyExportPackage', res: 'OntologyImportResult', err: ['ontology_import_validation_failed', 'ontology_name_conflict'],
+    note: '所有元素 ID 重新生成并改写嵌套引用，生成 v0 草稿。参考项目导入后直接发布；这里要走试跑和发布。', t: ['ontologies', 'ontology_domains', 'ontology_versions'] },
+  { g: '本体与领域', m: 'GET', p: '/api/ontologies/{id}/export', s: '导出结构', fe: 'ontologies.exportOntology',
+    res: 'OntologyExportPackage', err: ['ontology_not_found'],
+    note: '取当前发布，未发布时取最新草稿。剥掉 data_binding；布局只保留 l1: 和 l2: 开头的键。', t: ['ontology_versions'] },
+  { g: '本体与领域', m: 'GET', p: '/api/ontology-domains', s: '领域列表', fe: 'ontologies.listDomains',
+    req: 'query：search', res: 'OntologyDomain[]', t: ['ontology_domains'] },
+
+  // 版本治理
+  { g: '版本治理', m: 'GET', p: '/api/ontologies/{id}/version-tree', s: '版本树', fe: 'versions.getVersionTree',
+    res: 'VersionTree', err: ['ontology_not_found'], note: '每个节点带 latest_trial。Redis 缓存 15 秒。', t: ['ontology_versions', 'ontology_trial_runs'] },
+  { g: '版本治理', m: 'POST', p: '/api/ontologies/{id}/versions/{version_id}/drafts', s: '从任意版本分出草稿', fe: 'versions.createDraft',
+    req: 'DraftCreatePayload', res: 'VersionNode', err: ['version_not_found'],
+    note: '复制 snapshot、canvas_layout、semantic，元素 ID 不变。源是发布时，base_release_id 取源本身；源是草稿时继承源的 base。', t: ['ontology_versions'] },
+  { g: '版本治理', m: 'DELETE', p: '/api/ontologies/{id}/versions/{version_id}', s: '删除草稿', fe: 'versions.deleteVersion',
+    res: 'VersionDeleteResult', err: ['version_not_found', 'version_not_deletable'],
+    note: '只能删没有下级分支、也没有运行中试跑的草稿。软删除，编号不复用；它的试跑投影一并物理删除。', t: ['ontology_versions', 'ontology_trial_runs', 'ontology_trial_objects', 'ontology_trial_links'] },
+  { g: '版本治理', m: 'POST', p: '/api/ontologies/{id}/versions/{version_id}/trial-preflight', s: '试跑预检', fe: 'versions.trialPreflight',
+    res: 'TrialPreflight', err: ['version_not_found'],
+    note: '只读。六项检查：editable_draft、single_flight、base_up_to_date、structure、mapping_contract、semantic_consistency。', t: ['ontology_versions', 'ontology_trial_runs', 'datasets'] },
+  { g: '版本治理', m: 'POST', p: '/api/ontologies/{id}/versions/{version_id}/trial-runs', s: '发起试跑', fe: 'versions.runTrial',
+    res: 'TrialRun', err: ['trial_requires_editing_draft', 'trial_already_running', 'draft_base_outdated'],
+    note: '在请求内同步执行，返回终态。门禁不过返回 failed；通过后版本变为 trial_ready。步骤见「主流程 · 试跑」。',
+    t: ['ontology_trial_runs', 'ontology_versions', 'ontology_trial_objects', 'ontology_trial_links', 'dataset_versions', 'lake.ds_{id}'] },
+  { g: '版本治理', m: 'GET', p: '/api/ontologies/{id}/versions/{version_id}/trial-runs/{run_id}', s: '查询试跑', fe: '—', isNew: true,
+    res: 'TrialRun', err: ['version_not_found'], note: '查看某次试跑的结果。', t: ['ontology_trial_runs'] },
+  { g: '版本治理', m: 'GET', p: '/api/ontologies/{id}/versions/{version_id}/impact', s: '发布前影响分析', fe: 'versions.getImpact',
+    res: 'ImpactReport', err: ['impact_requires_draft'],
+    note: '与当前发布做对比，实时计算，不落库。', t: ['ontology_versions', 'ontology_trial_runs', 'ontology_facts'] },
+  { g: '版本治理', m: 'POST', p: '/api/ontologies/{id}/versions/{version_id}/promote', s: '发布', fe: 'versions.promote',
+    req: 'PromotePayload', res: 'VersionNode',
+    err: ['promotion_requires_draft', 'trial_ready_required', 'trial_run_mismatch', 'impact_hash_mismatch', 'draft_base_outdated', 'release_blocked', 'ontology_projection_not_ready'],
+    note: '步骤见「主流程 · 发布」。',
+    t: ['ontologies', 'ontology_versions', 'ontology_trial_runs', 'ontology_trial_objects', 'ontology_trial_links', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_mapping_sources', 'ontology_sentinel_runtimes', 'ontology_action_runtimes', 'ontology_dynamic_sentinels', 'ontology_sentinel_matches', 'ontology_sentinel_pattern_cursors', 'ontology_sentinel_pattern_states', 'ontology_cdc_outbox'] },
+
+  // 工作区与结构
+  { g: '工作区与结构', m: 'GET', p: '/api/ontologies/{id}/current-release/workspace', s: '当前发布的工作区', fe: 'workspace.getCurrentReleaseWorkspace',
+    res: 'OntologyWorkspace', err: ['current_release_missing'],
+    note: '哨兵叠加运行开关，映射回填 __applied_*__ 键。', t: ['ontology_versions', 'ontology_sentinel_runtimes', 'ontology_mapping_sources'] },
+  { g: '工作区与结构', m: 'GET', p: '/api/ontologies/{id}/versions/{version_id}/workspace', s: '指定版本的工作区', fe: 'workspace.getVersionWorkspace',
+    res: 'OntologyWorkspace', err: ['version_not_found'],
+    note: '试跑版本附带试跑投影的样例，每类最多 50 条。', t: ['ontology_versions', 'ontology_trial_runs', 'ontology_trial_objects', 'ontology_trial_links'] },
+  { g: '工作区与结构', m: 'PUT', p: '/api/ontologies/{id}/versions/{version_id}/workspace', s: '保存草稿结构', fe: 'workspace.saveVersionWorkspace',
+    req: 'WorkspaceSavePayload', res: 'OntologyWorkspace', err: ['version_not_editable', 'conflict', 'validation_failed'],
+    note: 'sentinels、mappings、link_mappings 省略时保持原值。只有内容变了的元素才刷新 updated_at。', t: ['ontology_versions', 'ontology_trial_runs'] },
+  { g: '工作区与结构', m: 'PUT', p: '/api/ontologies/{id}/versions/{version_id}/workspace/mappings', s: '保存映射', fe: 'mapping.saveMappings',
+    req: 'MappingSavePayload', res: 'MappingWorkspace', err: ['version_not_editable', 'conflict', 'validation_failed'], t: ['ontology_versions', 'datasets'] },
+  { g: '工作区与结构', m: 'PUT', p: '/api/ontologies/{id}/layout', s: '保存画布布局', fe: 'workspace.saveLayout',
+    req: 'CanvasLayoutSavePayload', res: 'CanvasLayoutSaveResult', err: ['validation_failed'],
+    note: '任何版本都能写，包括发布。合并写入，不改 revision；version_id 省略时写当前发布。', t: ['ontology_versions'] },
+  { g: '工作区与结构', m: 'GET', p: '/api/ontologies/{id}/versions/{version_id}/semantic', s: '版本业务语义层', fe: 'workspace.getVersionSemantic',
+    res: 'VersionSemantic', err: ['version_not_found'], t: ['ontology_versions'] },
+  { g: '工作区与结构', m: 'GET', p: '/api/ontologies/{id}/business-model', s: '业务模型画布', fe: 'workspace.getBusinessModel',
+    res: 'BusinessModelSnapshot | null',
+    note: '取最新草稿的 semantic.canvas，没有草稿时取当前发布。', t: ['ontology_versions'] },
+  { g: '工作区与结构', m: 'GET', p: '/api/ontologies/{id}/dynamic-sentinels', s: '助手动态哨兵', fe: 'workspace.getDynamicSentinels',
+    req: 'query：release_id', res: 'DynamicSentinel[]', t: ['ontology_dynamic_sentinels'] },
+  { g: '工作区与结构', m: 'GET', p: '/api/ontologies/{id}/sentinels/{sentinel_id}/skill', s: '导出哨兵 Skill', fe: 'workspace.exportSentinelSkill',
+    res: 'application/zip（不走外壳）', err: ['sentinel_not_found'],
+    note: 'zip 里有 SKILL.md、references/sentinel-definition.json 和可选的业务文档，可以直接上传到 /api/skills/upload。', t: ['ontology_versions', 'ontology_sentinel_runtimes', 'ontology_dynamic_sentinels'] },
+
+  // 总览
+  { g: '总览', m: 'GET', p: '/api/ontologies/{id}/overview', s: '当前发布总览', fe: 'overview.getOverview',
+    res: 'OntologyOverview', err: ['current_release_missing'],
+    note: '模型计数读快照；数据、运行、事实按当前发布实时聚合，只统计 published_at 之后的数据。Redis 缓存 20 秒。',
+    t: ['ontology_versions', 'ontology_object_instances', 'ontology_link_instances', 'ontology_mapping_sources', 'ontology_sentinel_runtimes', 'ontology_sentinel_firings', 'ontology_action_logs', 'ontology_facts'] },
+  { g: '总览', m: 'GET', p: '/api/ontologies/{id}/runtime-summary', s: '运行汇总', fe: 'overview.getRuntimeSummary',
+    req: 'query：start、end（YYYY-MM-DD，含两端，最长 92 天）', res: 'RuntimeSummary', err: ['validation_failed', 'current_release_missing'],
+    note: '按 UTC 日期分桶。Redis 缓存 20 秒。', t: ['ontology_sentinel_firings', 'ontology_action_logs'] },
+
+  // 实例浏览
+  { g: '实例浏览', m: 'GET', p: '/api/ontologies/{id}/instances/catalog', s: '实例目录', fe: 'instances.getCatalog',
+    res: 'InstanceCatalog', err: ['current_release_missing'],
+    note: '实例计数缓存 60 秒；发布的结构计数按发布分键缓存 24 小时（快照不可变）。',
+    t: ['ontology_versions', 'ontology_object_instances', 'ontology_link_instances', 'ontology_mapping_sources', 'datasets'] },
+  { g: '实例浏览', m: 'GET', p: '/api/ontologies/{id}/instances/objects', s: '对象实例分页', fe: 'instances.listObjects',
+    req: 'query：object_type_id、page、page_size、keyword、filters（JSON 字符串）、source', res: 'InstancePage<ObjectRow>', err: ['object_type_not_found'],
+    note: '按更新时间倒序。keyword 匹配实例 ID 和任意属性值；filters 是「属性名 → 允许值列表」，计算属性也能筛。', t: ['ontology_object_instances'] },
+  { g: '实例浏览', m: 'GET', p: '/api/ontologies/{id}/instances/links', s: '关系实例分页', fe: 'instances.listLinks',
+    req: 'query：link_type_id、page、page_size、keyword、filters', res: 'InstancePage<LinkRow>', err: ['link_type_not_found'],
+    note: '每行带两端实例的摘要。', t: ['ontology_link_instances', 'ontology_object_instances'] },
+  { g: '实例浏览', m: 'GET', p: '/api/ontologies/{id}/instances/stats', s: '类型数据画像', fe: 'instances.getStats',
+    req: 'query：object_type_id 或 link_type_id', res: 'InstanceTypeStats',
+    note: '最多扫描 5 万行，超出时 truncated = true。', t: ['ontology_object_instances', 'ontology_link_instances'] },
+  { g: '实例浏览', m: 'GET', p: '/api/ontologies/{id}/instances/{instance_id}/facts', s: '实例属性事实', fe: 'instances.getInstanceFacts',
+    req: 'query：limit = 20、offset、property_name', res: 'InstanceFact[]', err: ['instance_not_found'],
+    note: 'instance_id 即 instance_key。按时间倒序。', t: ['ontology_facts'] },
+  { g: '实例浏览', m: 'POST', p: '/api/ontologies/{id}/instances/adopt-legacy', s: '认领历史实例', fe: 'instances.adoptLegacy',
+    req: 'AdoptLegacyPayload', res: 'AdoptLegacyResult', err: ['legacy_projection_changed', 'legacy_projection_empty', 'current_release_missing'],
+    note: '比对期望值后，把历史未归属的实例、关系、事实归到当前发布。', t: ['ontology_object_instances', 'ontology_link_instances', 'ontology_facts'] },
+
+  // 数据映射
+  { g: '数据映射', m: 'POST', p: '/api/ontologies/{id}/mappings/{mapping_id}/apply', s: '从数据集重新灌入', fe: 'datasets.applyMappingFromDataset',
+    res: 'MappingApplyResult',
+    err: ['mapping_not_found', 'mapping_target_unbound', 'mapping_not_in_current_release', 'dataset_review_pending', 'dataset_rejected', 'current_release_missing', 'ontology_projection_not_ready'],
+    note: '同步执行，返回前等待哨兵评估完成，sentinel_dispatch 就是评估结果。步骤见「主流程 · 从数据集灌入」。',
+    t: ['ontology_mapping_sources', 'datasets', 'dataset_versions', 'lake.ds_{id}', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_cdc_outbox', 'ontology_sentinel_events'] },
+
+  // 治理推演
+  { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/pending-actions', s: '待审批动作', fe: 'governance.listPendingActions',
+    req: 'query：release_id', res: 'ActionExecutionLog[]', note: '带可读的 object_type_name 和 object_instance_label。Redis 缓存 15 秒。', t: ['ontology_action_logs', 'ontology_object_instances'] },
+  { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/autonomy', s: '自治等级与建议', fe: 'governance.getAutonomy',
+    req: 'query：release_id', res: 'AutonomyActionStat[]',
+    note: '晋升：近 20 次裁决至少 10 次，且批准率 ≥ 95%；观察：批准率 < 50%；降级：自动执行失败率 > 20%。', t: ['ontology_action_logs', 'ontology_action_runtimes', 'ontology_sentinel_runtimes'] },
+  { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/sentinels', s: '当前发布的哨兵', fe: 'governance.listSentinels',
+    req: 'query：release_id', res: 'Sentinel[]', note: '快照里的定义叠加运行开关。', t: ['ontology_versions', 'ontology_sentinel_runtimes'] },
+  { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/sentinel-firings', s: '哨兵触发记录', fe: 'governance.listSentinelFirings',
+    req: 'query：release_id、limit = 100', res: 'SentinelFiring[]', t: ['ontology_sentinel_firings'] },
+  { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/facts/recent', s: '本体事实流', fe: 'governance.listRecentFacts',
+    req: 'query：limit = 30、kind、release_id', res: 'RecentFact[]', t: ['ontology_facts', 'ontology_object_instances'] },
+  { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/action-logs', s: '动作执行日志', fe: 'governance.listExecutionLogs',
+    req: 'query：limit = 200', res: 'ActionExecutionLog[]', t: ['ontology_action_logs'] },
+  { g: '治理推演', m: 'POST', p: '/api/ontologies/{id}/action-logs/{log_id}/decision', s: '审批裁决', fe: 'governance.decide',
+    req: 'DecidePayload', res: 'DecideResult', err: ['action_log_not_found', 'decision_already_made', 'release_context_changed'],
+    note: '步骤见「主流程 · 动作执行与审批」。', t: ['ontology_action_logs', 'ontology_facts', 'ontology_object_instances', 'ontology_sentinel_matches', 'ontology_cdc_outbox'] },
+
+  // 图谱运行
+  { g: '图谱运行', m: 'POST', p: '/api/ontologies/{id}/actions/{action_id}/run', s: '执行动作', fe: 'editor.runAction',
+    req: 'RunActionPayload', res: 'ActionExecutionLog', err: ['current_release_missing', 'action_not_found', 'instance_not_found'],
+    t: ['ontology_action_logs', 'ontology_action_runtimes', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_cdc_outbox'] },
+  { g: '图谱运行', m: 'POST', p: '/api/ontologies/{id}/functions/{function_id}/test', s: '测试函数', fe: 'editor.testFunction',
+    req: 'TestFunctionPayload', res: 'FunctionExecutionResult', err: ['function_not_found'],
+    note: '在当前发布上求值，未发布时用最新草稿。只支持 expression；TypeScript 函数返回 success = false。', t: ['ontology_versions', 'ontology_object_instances'] },
+  { g: '图谱运行', m: 'PUT', p: '/api/ontologies/{id}/actions/{action_id}/autonomy', s: '切换自治等级', fe: 'editor.setAutonomyLevel',
+    req: '{ level: "L1" | "L2" }', res: 'AutonomyActionStat', err: ['action_not_found', 'validation_failed', 'current_release_missing'],
+    note: '写入 ontology_action_runtimes，不改发布快照。', t: ['ontology_action_runtimes'] },
+
+  // 本体网络
+  { g: '本体网络', m: 'GET', p: '/api/ontology-network/overview', s: '网络总览', fe: 'network.getOverview',
+    res: 'NetworkOntologySection[]', note: '未发布的本体读最新草稿的结构，实例数为 0。Redis 缓存 60 秒。', t: ['ontologies', 'ontology_versions', 'ontology_object_instances'] },
+  { g: '本体网络', m: 'GET', p: '/api/ontology-network/graph', s: '网络图', fe: 'network.getGraph',
+    req: 'query：ontology_ids（逗号分隔）、level、query、limit_per_type、bridge_same_name', res: 'NetworkGraphData',
+    note: '直接查 PostgreSQL。超过 800 节点或 2000 边时截断，并置 meta.truncated。', t: ['ontology_versions', 'ontology_object_instances', 'ontology_link_instances'] },
+  { g: '本体网络', m: 'GET', p: '/api/ontology-network/{ontology_id}/instances/{instance_id}', s: '实例详情', fe: 'network.getInstanceDetail',
+    res: 'NetworkInstanceDetail', err: ['instance_not_found'], t: ['ontology_object_instances'] },
+  { g: '本体网络', m: 'POST', p: '/api/ontology-network/{ontology_id}/paths', s: '路径查找', fe: 'network.findPaths',
+    req: 'NetworkPathPayload', res: 'NetworkPathResult', err: ['instance_not_found'],
+    note: '在 PostgreSQL 上逐层 BFS，默认最多 3 条路径、5 跳；上限 5 条、6 跳。', t: ['ontology_link_instances', 'ontology_object_instances'] },
+  { g: '本体网络', m: 'POST', p: '/api/ontology-network/{ontology_id}/impact', s: '变更影响分析', fe: 'network.analyzeImpact',
+    req: 'NetworkImpactPayload', res: 'NetworkImpactResult', err: ['instance_not_found', 'validation_failed'],
+    note: '只做关联试算，结果带 disclaimer。', t: ['ontology_link_instances', 'ontology_object_instances'] },
+
+  // 图投影（Neo4j）
+  { g: '图投影', m: 'GET', p: '/api/ontologies/{id}/graph', s: '本体图', fe: '—', isNew: true,
+    req: 'query：limit = 200、label_filter', res: '{ nodes, edges }（Neovis 兼容）', err: ['ontology_projection_not_ready', 'neo4j_unavailable'], t: ['ontologies'] },
+  { g: '图投影', m: 'GET', p: '/api/ontologies/{id}/graph/neighbors/{node_id}', s: '节点邻居', fe: '—', isNew: true,
+    req: 'query：depth = 1（最大 5）', res: '{ nodes, edges }', err: ['ontology_projection_not_ready', 'neo4j_unavailable'], t: ['ontologies'] },
+  { g: '图投影', m: 'GET', p: '/api/ontologies/{id}/graph/path', s: '两节点最短路径', fe: '—', isNew: true,
+    req: 'query：src、tgt', res: '{ nodes, edges }', err: ['ontology_projection_not_ready', 'neo4j_unavailable'],
+    note: '用 Cypher 的 shortestPath。', t: ['ontologies'] },
+  { g: '图投影', m: 'GET', p: '/api/ontologies/{id}/graph/degree/{node_id}', s: '节点度数', fe: '—', isNew: true,
+    res: '{ in, out, total }', err: ['ontology_projection_not_ready', 'neo4j_unavailable'], t: ['ontologies'] },
+  { g: '图投影', m: 'GET', p: '/api/ontologies/{id}/graph/top-nodes', s: '连接最多的节点', fe: '—', isNew: true,
+    req: 'query：limit = 10', res: '{ nodes }', err: ['ontology_projection_not_ready', 'neo4j_unavailable'], t: ['ontologies'] },
+  { g: '图投影', m: 'POST', p: '/api/ontologies/{id}/graph/ask', s: '自然语言查询', fe: '—', isNew: true,
+    req: '{ question, schema }', res: '{ cypher, nodes, edges }', err: ['ontology_projection_not_ready', 'neo4j_unavailable', 'validation_failed'],
+    note: '动作层经 ModelResolver 调模型，把问题翻译成 Cypher，校验只读后执行。', t: ['ontologies'] },
+  { g: '图投影', m: 'POST', p: '/api/ontologies/{id}/graph/cypher', s: '只读 Cypher（工作区管理员）', fe: '—', isNew: true,
+    req: '{ query, params }', res: '{ records }', err: ['ontology_projection_not_ready', 'neo4j_unavailable', 'validation_failed'],
+    note: '校验只读，并强制带上本体过滤。', t: ['ontologies'] },
+  { g: '图投影', m: 'POST', p: '/api/ontologies/{id}/graph/sync', s: '从 PostgreSQL 重建投影（工作区管理员）', fe: '—', isNew: true,
+    res: '{ projection_status }', err: ['ontology_not_found', 'neo4j_unavailable'],
+    note: '用于修复 failed 和 repair_required。', t: ['ontologies', 'ontology_object_instances', 'ontology_link_instances'] },
+
+  // 数据资产
+  { g: '数据资产', m: 'GET', p: '/api/datasets', s: '数据集总览', fe: 'datasets.getDatasetsOverview',
+    req: 'query：page、page_size、source', res: 'DatasetOverviewPage', note: 'consumers 由 ontology_mapping_sources 反查。', t: ['datasets', 'dataset_versions', 'ontology_mapping_sources'] },
+  { g: '数据资产', m: 'GET', p: '/api/datasets/curated', s: '成品数据集', fe: 'datasets.listCurated',
+    res: 'CuratedDataset[]', note: '路由要排在 /api/datasets/{dataset_id} 之前注册。', t: ['datasets', 'dataset_versions'] },
+  { g: '数据资产', m: 'GET', p: '/api/datasets/{dataset_id}/schema', s: '数据集字段', fe: 'datasets.getDatasetSchema',
+    res: 'DatasetSchema', err: ['dataset_not_found'], note: 'sample_values 取最新版本的前 5 行。', t: ['datasets', 'dataset_versions', 'lake.ds_{id}'] },
+  { g: '数据资产', m: 'GET', p: '/api/datasets/{dataset_id}/versions', s: '数据集版本', fe: 'datasets.getDatasetVersions',
+    res: 'DatasetVersionItem[]', err: ['dataset_not_found'], t: ['dataset_versions'] },
+  { g: '数据资产', m: 'GET', p: '/api/datasets/{dataset_id}/preview', s: '数据预览', fe: 'datasets.previewDataset',
+    req: 'query：limit = 20、offset', res: 'DatasetPreview', err: ['dataset_not_found', 'dataset_review_pending', 'dataset_rejected'],
+    note: '成品数据集读物理表，上传和人工数据集读 Parquet。', t: ['dataset_versions', 'lake.ds_{id}'] },
+  { g: '数据资产', m: 'GET', p: '/api/pipelines', s: '流水线列表', fe: 'datasets.listPipelines',
+    res: 'Pipeline[]', t: ['pipelines', 'datasets'] },
+  { g: '数据资产', m: 'POST', p: '/api/datasets', s: '上传文件建数据集', fe: '—', isNew: true,
+    req: 'multipart：file（csv / xlsx / json）、name、kind、primary_key', res: 'DatasetOverviewItem', err: ['validation_failed'],
+    note: '解析文件并推断列类型。上传和人工数据集把内容转成 Parquet 写进 data_blob；成品数据集建物理表并写 baseline 变更集。同一事务写 version_published 事件。',
+    t: ['datasets', 'dataset_versions', 'lake.ds_{id}', 'dataset_changesets', 'dataset_version_events'] },
+  { g: '数据资产', m: 'POST', p: '/api/datasets/{dataset_id}/versions', s: '上传新版本', fe: '—', isNew: true,
+    req: 'multipart：file', res: 'DatasetVersionItem', err: ['dataset_not_found', 'validation_failed'],
+    note: '成品数据集：持写锁，用临时表算差异，写变更集并 upsert 物理表，新版本进入待审核。人工数据集：写新的 Parquet 版本，同一事务写 version_published 事件。',
+    t: ['dataset_versions', 'lake.ds_{id}', 'dataset_changesets', 'dataset_changeset_rows', 'dataset_write_locks', 'dataset_version_events'] },
+  { g: '数据资产', m: 'POST', p: '/api/datasets/{dataset_id}/versions/{version_id}/review', s: '审核成品数据集版本', fe: '—', isNew: true,
+    req: '{ decision: "approved" | "rejected", note }', res: 'DatasetVersionItem', err: ['dataset_not_found'],
+    note: '审核通过时，同一事务写 review_approved 事件，由 Worker 为开启了 auto_apply_on_review 的映射执行灌入。', t: ['dataset_versions', 'dataset_version_events'] },
+];
+
+const ERRORS = [
+  ['ontology_not_found', 404, '本体不存在或已删除'],
+  ['version_not_found', 404, '版本不存在或已删除'],
+  ['object_type_not_found', 404, '对象类型不存在'],
+  ['link_type_not_found', 404, '关系类型不存在'],
+  ['instance_not_found', 404, '实例不存在'],
+  ['action_not_found', 404, '动作不存在'],
+  ['function_not_found', 404, '函数不存在'],
+  ['sentinel_not_found', 404, '哨兵不存在'],
+  ['mapping_not_found', 404, '映射不存在'],
+  ['action_log_not_found', 404, '动作日志不存在'],
+  ['dataset_not_found', 404, '数据集不存在'],
+  ['version_not_editable', 403, '只有编辑中的草稿可以写'],
+  ['ontology_name_conflict', 409, '工作区内已有同名本体'],
+  ['domain_in_use', 409, '领域仍被本体使用'],
+  ['conflict', 409, 'base_revision 已落后，details.current_revision 是最新值'],
+  ['version_not_deletable', 409, '不是草稿，或有下级分支，或有运行中的试跑'],
+  ['trial_requires_editing_draft', 409, '只有编辑中的草稿可以试跑'],
+  ['trial_already_running', 409, '该草稿已有试跑在运行'],
+  ['draft_base_outdated', 409, '草稿基线不是当前发布，需要从最新发布重新分草稿'],
+  ['impact_requires_draft', 409, '只有草稿可以做影响分析'],
+  ['promotion_requires_draft', 409, '只有草稿可以发布'],
+  ['trial_ready_required', 409, '草稿还没有试跑通过'],
+  ['trial_run_mismatch', 409, '试跑记录已变化，需要刷新'],
+  ['impact_hash_mismatch', 409, '影响分析已变化，details.impact_hash 是最新值'],
+  ['release_blocked', 409, '仍有阻断项，details.errors 是问题列表'],
+  ['current_release_missing', 409, '本体还没有发布'],
+  ['legacy_projection_changed', 409, '历史实例的数量和期望值不一致'],
+  ['legacy_projection_empty', 409, '没有可认领的历史实例'],
+  ['mapping_target_unbound', 409, '映射没有绑定对象类型'],
+  ['mapping_not_in_current_release', 409, '线上映射与当前发布快照不一致'],
+  ['dataset_review_pending', 409, '成品数据集还在待审核'],
+  ['dataset_rejected', 409, '成品数据集已被驳回'],
+  ['decision_already_made', 409, '这条审批已经裁决过'],
+  ['release_context_changed', 409, '待审批动作所属的发布已不是当前发布'],
+  ['ontology_import_validation_failed', 422, '导入包校验失败，details.errors 是问题列表'],
+  ['validation_failed', 422, '参数或结构校验失败'],
+  ['ontology_projection_not_ready', 503, '图投影正在重建或已失败，稍后重试，或调用重建接口'],
+  ['neo4j_unavailable', 503, 'Neo4j 连接不上'],
+];
+
+// ============================================================
+// 渲染
+// ============================================================
+
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const TABLE_NAMES = new Set(TABLES.map((t) => t.name));
+const apiId = (a) => 'a-' + (a.m + a.p).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-+$/, '');
+const tslug = (name) => 't-' + name.replace(/[^a-z0-9_]+/gi, '-');
+const tableLink = (name) => TABLE_NAMES.has(name) ? `<a href="#${tslug(name)}">${esc(name)}</a>` : esc(name);
+const linkConstraint = (text) => esc(text).replace(/→ ([a-z_]+)/g, (_, n) => '→ ' + tableLink(n));
+const pkgPill = (pkg) => `<span class="pill pkg pkg-${pkg}">${esc(PKGS[pkg])}</span>`;
+
+const usesByTable = {};
+APIS.forEach((a) => (a.t || []).forEach((n) => { (usesByTable[n] ||= []).push(a); }));
+
+function renderModules() {
+  document.getElementById('module-cards').innerHTML = MODULES.map((m) => {
+    const tables = TABLES.filter((t) => t.pkg === m.pkg).map((t) => tableLink(t.name)).join('');
+    return `<article class="module">
+      <header><h3>${m.pkg}/</h3>${pkgPill(m.pkg)}</header>
+      <dl>
+        <div><dt>职责</dt><dd>${esc(m.duty)}</dd></div>
+        <div><dt>表</dt><dd class="tlist">${tables}</dd></div>
+        <div><dt>接口</dt><dd>${esc(m.prefix)}</dd></div>
+        <div><dt>跨域</dt><dd>${esc(m.cross)}</dd></div>
+      </dl>
+    </article>`;
+  }).join('');
+}
+
+const tblState = { pkg: 'all', q: '' };
+function renderTableChips() {
+  const opts = [['all', '全部'], ...Object.entries(PKGS)];
+  document.getElementById('tbl-chips').innerHTML = opts.map(([k, label]) => {
+    const n = k === 'all' ? TABLES.length : TABLES.filter((t) => t.pkg === k).length;
+    return `<button type="button" class="chip" data-k="${k}" aria-pressed="${tblState.pkg === k}">${esc(label)} ${n}</button>`;
+  }).join('');
+}
+function renderTables() {
+  const q = tblState.q.trim().toLowerCase();
+  const list = TABLES.filter((t) => (tblState.pkg === 'all' || t.pkg === tblState.pkg) &&
+    (!q || [t.name, t.title, t.desc, ...t.cols.flat(), ...(t.idx || []), ...(t.notes || [])].join(' ').toLowerCase().includes(q)));
+  document.getElementById('tbl-count').textContent = `${list.length} / ${TABLES.length} 张表`;
+  document.getElementById('tbl-list').innerHTML = list.length ? list.map((t) => {
+    const rows = t.cols.map((c) => `<tr><td class="k">${esc(c[0])}</td><td class="k">${esc(c[1])}</td><td>${linkConstraint(c[2])}</td><td>${esc(c[3])}</td></tr>`).join('');
+    const uses = (usesByTable[t.name] || []).map((a) => `<a href="#${apiId(a)}" data-open="${apiId(a)}">${a.m} ${esc(a.p.replace('/api', ''))}</a>`).join('');
+    const foot = [
+      t.idx?.length ? `<div class="row"><span class="lab">索引</span><ul class="idx">${t.idx.map((i) => `<li>${esc(i)}</li>`).join('')}</ul></div>` : '',
+      t.notes?.length ? `<div class="row"><span class="lab">说明</span><ul>${t.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : '',
+      uses ? `<div class="row"><span class="lab">接口</span><div class="uses">${uses}</div></div>` : '',
+    ].join('');
+    return `<article class="tbl" id="${tslug(t.name)}">
+      <header><span class="tname">${esc(t.name)}</span><span class="ttitle">${esc(t.title)}</span>${pkgPill(t.pkg)}</header>
+      <p class="tdesc">${esc(t.desc)}</p>
+      <div class="scroll"><table class="grid"><thead><tr><th>列</th><th>类型</th><th>约束</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${foot ? `<div class="foot">${foot}</div>` : ''}
+    </article>`;
+  }).join('') : '<div class="empty">没有匹配的表</div>';
+}
+
+const apiState = { m: 'all', q: '', open: false };
+function renderApiChips() {
+  const methods = ['GET', 'POST', 'PUT', 'DELETE'];
+  const opts = [['all', '全部'], ...methods.map((m) => [m, m])];
+  document.getElementById('api-chips').innerHTML = opts.map(([k, label]) => {
+    const n = k === 'all' ? APIS.length : APIS.filter((a) => a.m === k).length;
+    return `<button type="button" class="chip" data-k="${k}" aria-pressed="${apiState.m === k}">${label} ${n}</button>`;
+  }).join('');
+}
+function renderApis() {
+  const q = apiState.q.trim().toLowerCase();
+  const match = (a) => (apiState.m === 'all' || a.m === apiState.m) &&
+    (!q || [a.p, a.s, a.fe, a.note, a.req, a.res, ...(a.err || []), ...(a.t || [])].join(' ').toLowerCase().includes(q));
+  const shown = APIS.filter(match);
+  document.getElementById('api-count').textContent = `${shown.length} / ${APIS.length} 个接口`;
+  const html = API_GROUPS.map((g) => {
+    const items = shown.filter((a) => a.g === g);
+    if (!items.length) return '';
+    return `<div class="apigroup"><h3>${esc(g)} <small>${items.length}</small></h3><div class="apilist">${items.map((a) => {
+      const errs = (a.err || []).map((c) => {
+        const e = ERRORS.find((x) => x[0] === c);
+        return `<a href="#e-${c}">${c}</a>${e ? ` <span>${e[1]}</span>` : ''}`;
+      }).join('');
+      return `<details class="api" id="${apiId(a)}"${apiState.open ? ' open' : ''}>
+        <summary><span class="m m-${a.m}">${a.m}</span><span class="apath">${esc(a.p)}</span>
+          <span class="asum"><span>${esc(a.s)}</span><span class="fe">${a.isNew ? '<span class="pill new">新增</span> ' : ''}${esc(a.fe)}</span></span></summary>
+        <div class="abody"><dl>
+          ${a.req ? `<dt>请求</dt><dd>${esc(a.req)}</dd>` : ''}
+          ${a.res ? `<dt>响应</dt><dd><code>${esc(a.res)}</code></dd>` : ''}
+          ${errs ? `<dt>错误</dt><dd class="codes">${errs}</dd>` : ''}
+          ${a.t?.length ? `<dt>涉及表</dt><dd class="codes">${a.t.map(tableLink).join('')}</dd>` : ''}
+          ${a.note ? `<dt>说明</dt><dd>${esc(a.note)}</dd>` : ''}
+        </dl></div>
+      </details>`;
+    }).join('')}</div></div>`;
+  }).join('');
+  document.getElementById('api-list').innerHTML = html || '<div class="empty">没有匹配的接口</div>';
+}
+
+function renderErrors() {
+  document.getElementById('err-rows').innerHTML = ERRORS.map(([c, h, d]) =>
+    `<tr id="e-${c}"><td class="k">${c}</td><td class="k">${h}</td><td>${esc(d)}</td></tr>`).join('');
+}
+
+renderModules();
+renderTableChips(); renderTables();
+renderApiChips(); renderApis();
+renderErrors();
+
+// 库表和接口由脚本渲染，打开带锚点的链接时，渲染完再定位一次
+if (location.hash) {
+  const target = document.getElementById(location.hash.slice(1));
+  if (target) { if (target.tagName === 'DETAILS') target.open = true; target.scrollIntoView(); }
+}
+
+document.getElementById('tbl-chips').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-k]'); if (!b) return;
+  tblState.pkg = b.dataset.k; renderTableChips(); renderTables();
+});
+document.getElementById('tbl-search').addEventListener('input', (e) => { tblState.q = e.target.value; renderTables(); });
+document.getElementById('api-chips').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-k]'); if (!b) return;
+  apiState.m = b.dataset.k; renderApiChips(); renderApis();
+});
+document.getElementById('api-search').addEventListener('input', (e) => { apiState.q = e.target.value; renderApis(); });
+document.getElementById('api-toggle').addEventListener('click', (e) => {
+  apiState.open = !apiState.open;
+  e.target.textContent = apiState.open ? '全部收起' : '全部展开';
+  document.querySelectorAll('details.api').forEach((d) => { d.open = apiState.open; });
+});
+
+// 从库表跳到接口时，先清掉筛选再展开目标
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[data-open]'); if (!a) return;
+  const id = a.dataset.open;
+  if (!document.getElementById(id)) {
+    apiState.m = 'all'; apiState.q = ''; document.getElementById('api-search').value = '';
+    renderApiChips(); renderApis();
+  }
+  const d = document.getElementById(id); if (d) d.open = true;
+});
+// 从接口跳到被筛掉的表时同理
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[href^="#t-"]'); if (!a) return;
+  const id = a.getAttribute('href').slice(1);
+  if (!document.getElementById(id)) {
+    tblState.pkg = 'all'; tblState.q = ''; document.getElementById('tbl-search').value = '';
+    renderTableChips(); renderTables();
+  }
+});
+
+// 目录高亮当前章节
+const tocLinks = [...document.querySelectorAll('.toc a')];
+const sections = tocLinks.map((a) => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+if ('IntersectionObserver' in window) {
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach((en) => {
+      if (!en.isIntersecting) return;
+      tocLinks.forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#' + en.target.id));
+    });
+  }, { rootMargin: '-10% 0px -80% 0px' });
+  sections.forEach((s) => io.observe(s));
+}
+</script>
+</body>
+</html>

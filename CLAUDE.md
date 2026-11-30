@@ -52,6 +52,10 @@ PostgreSQL、Alembic、Anthropic SDK、OpenAI SDK 和 pytest，依赖使用 uv �
    跨包字符串式 relationship 也会解析失败。database/engine.py 已副作用导入 registry，
    保证「能拿到会话（只有网关拿得到）就一定已注册全部映射」。
    表结构只由 Alembic 迁移建立，启动不建表。
+   唯一例外是成品数据集的物理表 `lake.ds_{id}`（docs/ontology-design.html D14）：由 dataset 域的
+   数据层脚本在建数据集时建表、删数据集时删表，不建 ORM、不登记 registry。这些表只能放在 `lake`
+   schema 下，`lake` schema 本身由迁移创建；autogenerate 只比对默认 schema，不会把它们误判为删表。
+   除此之外不得在运行时执行 DDL。
 8. feature 包之间只允许 Service 调 Service，不得跨域直接使用别的域的
    Repository 或自行拼写别域表的 SQL；本域 Service 才能访问本域 Repository。
 9. 需要读写别域数据时，在数据所属域的 Service 上补公开方法，由该域负责
@@ -249,7 +253,7 @@ API、错误与日志：
 11. 执行注册、登录或连接外部服务后，应如实报告操作结果；错误日志可记录异常类型、
     堆栈和非敏感上下文。
 12. 表结构只由 Alembic 迁移建立（`uv run alembic upgrade head`），新增或修改 ORM 必须带迁移；
-    启动不建表，没有建表开关。
+    启动不建表，没有建表开关。成品数据集物理表的例外见「架构与职责」第 7 条。
 13. 数据库时限与连接池由 `AGENTOS_DB_*`（core/config.py 的 Settings「数据库」组）配置，
     database/engine.py 经建连参数对每条连接生效，事务总时长由工作单元网关核对；取值必须为正
     （0 在 PostgreSQL 里表示不限）。不得用 `ALTER ROLE / ALTER DATABASE … SET` 或在应用代码里
