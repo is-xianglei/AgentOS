@@ -50,6 +50,12 @@ class _FakeLLM:
         )
 
 
+
+def _lead_platform_names() -> frozenset[str]:
+    """lead 只拿平台工具里它能调用的（本体工具只绑定到自建 Agent，见 runtime/turn_config.py）。"""
+    tools = platform_tools()
+    return frozenset(tools.callable_names([tool.name for tool in tools.tools], "lead"))
+
 def _install_services(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """替换回合配置用到的 agent 域与 team 域 Service，返回名单查询记录（按会话 ID）。"""
     roster_requests: list[int] = []
@@ -108,7 +114,7 @@ async def test_team_session_hides_team_create_and_spawn_but_keeps_policies(
     assert configuration.team_roster == _ROSTER
     assert configuration.profile == "lead" and configuration.delegate_catalog is not None
     names = configuration.tools.names
-    assert names == platform_tools().names - set(TEAM_SESSION_HIDDEN_TOOLS)
+    assert names == _lead_platform_names() - set(TEAM_SESSION_HIDDEN_TOOLS)
     assert {"Agent", "SendMessage", "TeamList", "ListMessages"} <= names
     assert not set(TEAM_SESSION_HIDDEN_TOOLS) & configuration.tools_for_mode(False).names
     # 按名查策略的全集不裁：被隐藏的工具仍按真实策略审核，不会变成未知工具。
@@ -134,7 +140,7 @@ async def test_plain_session_keeps_full_tools_and_no_roster(
 
     assert requests == []
     assert runtime.configuration.team_roster is None
-    assert runtime.configuration.tools.names == platform_tools().names
+    assert runtime.configuration.tools.names == _lead_platform_names()
 
 
 # ---------- 系统提示 ----------

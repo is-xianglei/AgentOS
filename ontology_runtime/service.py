@@ -1,0 +1,1272 @@
+"""本体运行态的数据层：运行态叠加、清理、发布激活、映射灌入、实例浏览；末尾是事务脚本。
+
+结构定义只读发布快照，经 OntologyService 取（Service 调 Service）；数据集内容经 dataset 域读出。
+"""
+
+import hashlib
+import json
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import insert
+from sqlalchemy.orm import Session
+
+from dataset.repository import DatasetRepository
+from harness.app.uow_port import script_limits
+from ontology import snapshot as snap
+from ontology.errors import ontology_error
+from ontology.models import OntologyRecord, OntologyVersionRecord
+from ontology.projection import object_label
+from ontology.sentinels import sentinel_status
+from ontology.service import OntologyService, require_manager
+from ontology_runtime.capture import CaptureContext, set_capture_context
+from ontology_runtime.facts import FactDraft, FactWriter, lock_ontology_runtime, property_facts
+from ontology_runtime.models import (
+    OntologyCdcOutboxRecord,
+    OntologyFactRecord,
+    OntologyLinkInstanceRecord,
+    OntologyMappingSourceRecord,
+    OntologyObjectInstanceRecord,
+    OntologySentinelRuntimeRecord,
+)
+from ontology_runtime.repository import OntologyRuntimeRepository
+from ontology_runtime.views import fact_view, iso, link_row, object_row
+
+STATS_SCAN_LIMIT = 50_000
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def dedupe_key(kind: str, *parts: Any) -> str:
+    digest = hashlib.sha256("|".join(str(part) for part in parts).encode("utf-8")).hexdigest()
+    return f"{kind}:{digest}"[:100]
+
+
+@dataclass(frozen=True)
+class ActivationStats:
+    objects: int
+    links: int
+    facts: int
+
+
+@dataclass(frozen=True)
+class ApplyOutcome:
+    total_entities: int
+    total_relations: int
+    chain_id: str
+    released: bool
+
+
+class OntologyRuntimeService:
+    def __init__(self, db: Session):
+        self.db = db
+        self.repo = OntologyRuntimeRepository(db)
+        self.ontologies = OntologyService(db)
+
+    # -------------------------------------------------------------- 叠加运行态
+
+    def sentinel_views(
+        self,
+        ontology: OntologyRecord,
+        version: OntologyVersionRecord,
+        sentinels: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """快照里的哨兵叠加运行开关：发布节点读运行表，草稿取快照初值。"""
+        runtimes = self.repo.sentinel_runtimes(version.id) if version.node_kind == "release" else {}
+        result: list[dict[str, Any]] = []
+        for item in sentinels:
+            runtime = runtimes.get(str(item.get("id")))
+            enabled = runtime.enabled if runtime is not None else bool(item.get("enabled", False))
+            muted = runtime.muted if runtime is not None else bool(item.get("muted", True))
+            result.append(
+                {
+                    **dict(item),
+                    "ontology_id": ontology.id,
+                    "release_id": version.id if version.node_kind == "release" else None,
+                    "enabled": enabled,
+                    "muted": muted,
+                    "enable_generation": runtime.enable_generation if runtime is not None else 1,
+                    "last_scanned_at": iso(runtime.last_scanned_at)
+                    if runtime is not None
+                    else None,
+                    "origin": "release_builtin",
+                    "status": sentinel_status(enabled, muted),
+                }
+            )
+        return result
+
+    def action_views(
+        self, version: OntologyVersionRecord, actions: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """快照里的动作叠加审批闸门的生效值：发布节点读运行表（自治切换过才有记录），草稿取快照原值。"""
+        runtimes = self.repo.action_runtimes(version.id) if version.node_kind == "release" else {}
+        result: list[dict[str, Any]] = []
+        for item in actions:
+            runtime = runtimes.get(str(item.get("id")))
+            view = dict(item)
+            if runtime is not None:
+                view["requires_approval"] = runtime.requires_approval
+            result.append(view)
+        return result
+
+    def backfill_mappings(
+        self,
+        version: OntologyVersionRecord,
+        mappings: Sequence[Mapping[str, Any]],
+        link_mappings: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """发布节点的映射回填运行态键：对象映射回填 __applied_dataset_version_id__，关系映射按边、源、目标
+        角色回填 __applied_{edge,source,target}_version_id__；有灌入错误时回填 __last_apply_error__。"""
+        if version.node_kind != "release":
+            return [dict(item) for item in mappings], [dict(item) for item in link_mappings]
+        sources: dict[str, list[OntologyMappingSourceRecord]] = {}
+        for source in self.repo.mapping_sources(version.id):
+            sources.setdefault(str(source.mapping_id), []).append(source)
+
+        def fill(item: Mapping[str, Any]) -> dict[str, Any]:
+            copy = dict(item)
+            rows = sources.get(str(item.get("id")))
+            if not rows:
+                return copy
+            field_mapping = dict(copy.get("field_mapping") or {})
+            for source in rows:
+                key = (
+                    "__applied_dataset_version_id__"
+                    if source.role == "object"
+                    else snap.APPLIED_LINK_VERSION_KEYS.get(source.role)
+                )
+                if key and source.applied_dataset_version_id is not None:
+                    field_mapping[key] = source.applied_dataset_version_id
+                if source.last_error:
+                    field_mapping["__last_apply_error__"] = source.last_error
+            copy["field_mapping"] = field_mapping
+            return copy
+
+        return [fill(item) for item in mappings], [fill(item) for item in link_mappings]
+
+    def purge_ontology(self, ontology_id: int) -> None:
+        self.repo.purge(ontology_id)
+
+    def dataset_consumers(self, dataset_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+        sources = self.repo.mapping_sources_by_dataset(dataset_ids)
+        consumers: dict[int, dict[int, dict[str, Any]]] = {}
+        ontology_ids = {item.ontology_id for item in sources}
+        records = {item.id: item for item in self.ontologies.repo.list_by_ids(ontology_ids)}
+        for source in sources:
+            ontology = records.get(source.ontology_id)
+            if ontology is None or ontology.current_release_id != source.release_id:
+                continue
+            consumers.setdefault(source.dataset_id, {})[ontology.id] = {
+                "id": ontology.id,
+                "name": ontology.name,
+                "status": ontology.status,
+                "domain": "",
+                "kind": "ontology",
+            }
+        return {key: list(value.values()) for key, value in consumers.items()}
+
+    def dynamic_sentinel_views(
+        self, ontology: OntologyRecord, release_id: int | None
+    ) -> list[dict[str, Any]]:
+        names = self.ontologies.user_names(
+            [item.created_by_user_id for item in self.repo.dynamic_sentinels(ontology.id)]
+        )
+        current = ontology.current_release_id
+        views = []
+        for item in self.repo.dynamic_sentinels(ontology.id, release_id=release_id):
+            definition = dict(item.definition or {})
+            trial_current = (
+                item.last_trial_release_id == current
+                and item.last_trial_revision == item.definition_revision
+                and bool((item.last_trial_report or {}).get("passed"))
+            )
+            views.append(
+                {
+                    **definition,
+                    "id": str(item.sentinel_id),
+                    "ontology_id": ontology.id,
+                    "enabled": item.enabled,
+                    "muted": item.muted,
+                    "status": item.status,
+                    "enable_generation": item.enable_generation,
+                    "origin": "assistant_dynamic",
+                    "bound_release_id": item.bound_release_id,
+                    "created_by": names.get(item.created_by_user_id or 0),
+                    "definition_revision": item.definition_revision,
+                    "validation_report": item.validation_report,
+                    "last_trial_at": iso(item.last_trial_at),
+                    "last_trial_report": item.last_trial_report,
+                    "trial_current": trial_current,
+                    "can_enable": trial_current and item.bound_release_id == current,
+                    "created_at": iso(item.created_at),
+                    "updated_at": iso(item.updated_at),
+                }
+            )
+        return views
+
+    # -------------------------------------------------------------- 发布激活（D5）
+
+    def activate_release(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        previous: OntologyVersionRecord | None,
+        base_snapshot: Mapping[str, Any] | None,
+        objects: Sequence[Mapping[str, Any]],
+        links: Sequence[Mapping[str, Any]],
+        dataset_pins: Mapping[int, int],
+        actor_user_id: int | None,
+    ) -> ActivationStats:
+        """整批重写正式投影并补写事实；物化映射数据源与运行开关；写 release_activation 事件。"""
+        lock_ontology_runtime(self.db, ontology.id)
+        snapshot = snap.normalize_snapshot(release.snapshot)
+        old_objects = {
+            item.instance_key: item
+            for item in self.repo.instances(ontology.id, previous.id if previous else None)
+        }
+        legacy = self.repo.instances(ontology.id, None) if previous is not None else []
+        for item in legacy:
+            old_objects.setdefault(item.instance_key, item)
+        old_links = {
+            item.link_key: item
+            for item in self.repo.links(ontology.id, previous.id if previous else None)
+        }
+        old_values = {
+            key: (dict(item.properties or {}), dict(item.computed or {}), str(item.object_type_id))
+            for key, item in old_objects.items()
+        }
+        old_link_keys = {key: str(item.link_type_id) for key, item in old_links.items()}
+        self.repo.delete_projection(ontology.id)
+        rows = [
+            {
+                "ontology_id": ontology.id,
+                "release_id": release.id,
+                "object_type_id": item["object_type_id"],
+                "instance_key": item["instance_key"],
+                "primary_key_value": item["primary_key_value"],
+                "properties": dict(item.get("properties") or {}),
+                "computed": dict(item.get("computed") or {}),
+                "source": item.get("source") or "pipeline",
+                "external_id": item.get("external_id"),
+                "source_dataset_version_id": item.get("source_dataset_version_id"),
+            }
+            for item in objects
+        ]
+        ids: dict[str, int] = {}
+        for start in range(0, len(rows), 1000):
+            result = self.db.execute(
+                insert(OntologyObjectInstanceRecord).returning(
+                    OntologyObjectInstanceRecord.id, OntologyObjectInstanceRecord.instance_key
+                ),
+                rows[start : start + 1000],
+            )
+            ids.update({key: identifier for identifier, key in result.all()})
+        link_rows = [
+            {
+                "ontology_id": ontology.id,
+                "release_id": release.id,
+                "link_type_id": item["link_type_id"],
+                "link_key": item["link_key"],
+                "source_instance_id": ids[item["source_instance_key"]],
+                "target_instance_id": ids[item["target_instance_key"]],
+                "properties": dict(item.get("properties") or {}),
+                "source": "pipeline",
+                "source_dataset_version_id": item.get("source_dataset_version_id"),
+            }
+            for item in links
+            if item["source_instance_key"] in ids and item["target_instance_key"] in ids
+        ]
+        for start in range(0, len(link_rows), 1000):
+            self.db.execute(insert(OntologyLinkInstanceRecord), link_rows[start : start + 1000])
+        writer = FactWriter(self.db, ontology.id, release.id)
+        source = f"release://{release.id}"
+        new_keys = set()
+        for item in objects:
+            key = item["instance_key"]
+            new_keys.add(key)
+            before = old_values.get(key)
+            writer.extend(
+                property_facts(
+                    subject_key=key,
+                    type_id=item["object_type_id"],
+                    old=before[0] if before else None,
+                    new=dict(item.get("properties") or {}),
+                    computed_old=before[1] if before else None,
+                    computed_new=dict(item.get("computed") or {}),
+                    source=source,
+                    actor_user_id=actor_user_id,
+                    dataset_version_id=item.get("source_dataset_version_id"),
+                )
+            )
+        for key, (_, _, type_id) in old_values.items():
+            if key not in new_keys:
+                writer.extend(
+                    property_facts(
+                        subject_key=key,
+                        type_id=type_id,
+                        old={},
+                        new=None,
+                        computed_old=None,
+                        computed_new=None,
+                        source=source,
+                        actor_user_id=actor_user_id,
+                    )
+                )
+        new_link_keys = {item["link_key"]: item["link_type_id"] for item in links}
+        for key, type_id in new_link_keys.items():
+            if key not in old_link_keys:
+                writer.add(
+                    FactDraft(
+                        "link",
+                        key,
+                        "link",
+                        "exists",
+                        True,
+                        source,
+                        type_id=type_id,
+                        actor_user_id=actor_user_id,
+                    )
+                )
+        for key, type_id in old_link_keys.items():
+            if key not in new_link_keys:
+                writer.add(
+                    FactDraft(
+                        "link",
+                        key,
+                        "link",
+                        "exists",
+                        False,
+                        source,
+                        type_id=type_id,
+                        present=False,
+                        actor_user_id=actor_user_id,
+                    )
+                )
+        facts = writer.flush()
+        self._materialize_mapping_sources(ontology, release, snapshot, dataset_pins)
+        self._materialize_runtimes(ontology, release, previous, snapshot, base_snapshot)
+        for item in self.repo.dynamic_sentinels(ontology.id):
+            item.enabled = False
+            item.status = "disabled"
+            item.last_trial_at = None
+            item.last_trial_release_id = None
+            item.last_trial_revision = None
+            item.last_trial_report = None
+        self.db.add(
+            OntologyCdcOutboxRecord(
+                chain_id=str(uuid.uuid4()),
+                ontology_id=ontology.id,
+                release_id=release.id,
+                event_kind="release_activation",
+                dedupe_key=dedupe_key("release_activation", release.id),
+                status="pending",
+            )
+        )
+        self.db.flush()
+        return ActivationStats(objects=len(rows), links=len(link_rows), facts=facts)
+
+    def _materialize_mapping_sources(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        snapshot: Mapping[str, Any],
+        dataset_pins: Mapping[int, int],
+    ) -> None:
+        now = utc_now()
+        rows: list[dict[str, Any]] = []
+
+        def add(mapping: Mapping[str, Any], kind: str, role: str, dataset_id: Any) -> None:
+            if not isinstance(dataset_id, int):
+                return
+            field_mapping = mapping.get("field_mapping") or {}
+            pinned = dataset_pins.get(dataset_id)
+            rows.append(
+                {
+                    "ontology_id": ontology.id,
+                    "release_id": release.id,
+                    "mapping_id": str(mapping.get("id")),
+                    "mapping_kind": kind,
+                    "role": role,
+                    "dataset_id": dataset_id,
+                    "auto_apply_on_review": bool(field_mapping.get("__auto_apply_on_review__")),
+                    "auto_apply_on_version": bool(field_mapping.get("__auto_apply_on_version__")),
+                    "status": "applied" if pinned else "pending",
+                    "applied_dataset_version_id": pinned,
+                    "last_applied_at": now if pinned else None,
+                }
+            )
+
+        for mapping in snapshot["mappings"]:
+            add(mapping, "object", "object", mapping.get("curated_dataset_id"))
+        for mapping in snapshot["link_mappings"]:
+            if isinstance(mapping.get("edge_dataset_id"), int):
+                add(mapping, "link", "edge", mapping.get("edge_dataset_id"))
+            else:
+                add(mapping, "link", "source", mapping.get("src_dataset_id"))
+                add(mapping, "link", "target", mapping.get("tgt_dataset_id"))
+        if rows:
+            self.db.execute(insert(OntologyMappingSourceRecord), rows)
+
+    def _materialize_runtimes(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        previous: OntologyVersionRecord | None,
+        snapshot: Mapping[str, Any],
+        base_snapshot: Mapping[str, Any] | None,
+    ) -> None:
+        previous_sentinels = self.repo.sentinel_runtimes(previous.id) if previous else {}
+        previous_actions = self.repo.action_runtimes(previous.id) if previous else {}
+        base = snap.normalize_snapshot(base_snapshot)
+        base_sentinels = {str(item.get("id")): item for item in base["sentinels"]}
+        base_actions = {str(item.get("id")): item for item in base["actions"]}
+        for sentinel in snapshot["sentinels"]:
+            sentinel_id = str(sentinel.get("id"))
+            carried = previous_sentinels.get(sentinel_id)
+            unchanged = sentinel_id in base_sentinels and snap.element_fingerprint(
+                base_sentinels[sentinel_id]
+            ) == snap.element_fingerprint(sentinel)
+            self.db.add(
+                OntologySentinelRuntimeRecord(
+                    ontology_id=ontology.id,
+                    release_id=release.id,
+                    sentinel_id=sentinel_id,
+                    enabled=carried.enabled
+                    if carried and unchanged
+                    else bool(sentinel.get("enabled", False)),
+                    muted=carried.muted
+                    if carried and unchanged
+                    else bool(sentinel.get("muted", True)),
+                    enable_generation=carried.enable_generation if carried and unchanged else 1,
+                    last_scanned_at=carried.last_scanned_at if carried and unchanged else None,
+                )
+            )
+        for action in snapshot["actions"]:
+            action_id = str(action.get("id"))
+            carried = previous_actions.get(action_id)
+            base_action = base_actions.get(action_id)
+            if carried is None or base_action is None:
+                continue
+            if bool(base_action.get("requires_approval")) == bool(action.get("requires_approval")):
+                self.repo.upsert_action_runtime(
+                    ontology.id,
+                    release.id,
+                    action_id,
+                    carried.requires_approval,
+                    carried.changed_by_user_id,
+                )
+
+    # -------------------------------------------------------------- 映射灌入（写）
+
+    def apply_projection(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        mapping_id: str,
+        dataset_id: int,
+        dataset_version_id: int | None,
+        objects: Sequence[Mapping[str, Any]],
+        links: Sequence[Mapping[str, Any]],
+        object_type_ids: Sequence[str],
+        link_type_ids: Sequence[str],
+        chain_id: str,
+        actor_user_id: int | None,
+    ) -> ApplyOutcome:
+        """按 instance_key upsert 本数据集产出的实例；源数据里已没有的先写墓碑再删。outbox 置 held。"""
+        lock_ontology_runtime(self.db, ontology.id)
+        set_capture_context(
+            self.db, CaptureContext(chain_id=chain_id, held=True, mapping_ids=(mapping_id,))
+        )
+        writer = FactWriter(self.db, ontology.id, release.id)
+        source = "pipeline"
+        prefix = f"{dataset_id}:"
+        existing = {
+            item.instance_key: item
+            for item in self.repo.instances(ontology.id, release.id, list(object_type_ids))
+        }
+        seen: set[str] = set()
+        for item in objects:
+            key = item["instance_key"]
+            seen.add(key)
+            props = dict(item.get("properties") or {})
+            computed = dict(item.get("computed") or {})
+            record = existing.get(key)
+            if record is None:
+                record = OntologyObjectInstanceRecord(
+                    ontology_id=ontology.id,
+                    release_id=release.id,
+                    object_type_id=item["object_type_id"],
+                    instance_key=key,
+                    primary_key_value=item["primary_key_value"],
+                    properties=props,
+                    computed=computed,
+                    source=item.get("source") or "pipeline",
+                    external_id=item.get("external_id"),
+                    source_dataset_version_id=dataset_version_id,
+                )
+                self.db.add(record)
+                writer.extend(
+                    property_facts(
+                        subject_key=key,
+                        type_id=item["object_type_id"],
+                        old=None,
+                        new=props,
+                        computed_old=None,
+                        computed_new=computed,
+                        source=source,
+                        actor_user_id=actor_user_id,
+                        dataset_version_id=dataset_version_id,
+                    )
+                )
+                existing[key] = record
+                continue
+            old_props, old_computed = dict(record.properties or {}), dict(record.computed or {})
+            if old_props != props or old_computed != computed:
+                record.properties = props
+                record.computed = computed
+                record.source_dataset_version_id = dataset_version_id
+                writer.extend(
+                    property_facts(
+                        subject_key=key,
+                        type_id=str(record.object_type_id),
+                        old=old_props,
+                        new=props,
+                        computed_old=old_computed,
+                        computed_new=computed,
+                        source=source,
+                        actor_user_id=actor_user_id,
+                        dataset_version_id=dataset_version_id,
+                    )
+                )
+        removed = [
+            record
+            for key, record in existing.items()
+            if key not in seen and (record.external_id or "").startswith(prefix)
+        ]
+        for record in removed:
+            writer.extend(
+                property_facts(
+                    subject_key=record.instance_key,
+                    type_id=str(record.object_type_id),
+                    old={},
+                    new=None,
+                    computed_old=None,
+                    computed_new=None,
+                    source=source,
+                    actor_user_id=actor_user_id,
+                    dataset_version_id=dataset_version_id,
+                )
+            )
+        removed_ids = {record.id for record in removed if record.id is not None}
+        self.db.flush()
+        for link in self.repo.links_touching(list(removed_ids)):
+            writer.add(
+                FactDraft(
+                    "link",
+                    link.link_key,
+                    "link",
+                    "exists",
+                    False,
+                    source,
+                    type_id=str(link.link_type_id),
+                    present=False,
+                )
+            )
+            self.db.delete(link)
+        for record in removed:
+            self.db.delete(record)
+        self.db.flush()
+        all_instances = {
+            item.instance_key: item for item in self.repo.instances(ontology.id, release.id)
+        }
+        existing_links = (
+            {
+                item.link_key: item
+                for item in self.repo.links(ontology.id, release.id, list(link_type_ids))
+            }
+            if link_type_ids
+            else {}
+        )
+        seen_links: set[str] = set()
+        for item in links:
+            key = item["link_key"]
+            seen_links.add(key)
+            source_record = all_instances.get(item["source_instance_key"])
+            target_record = all_instances.get(item["target_instance_key"])
+            if source_record is None or target_record is None:
+                continue
+            record = existing_links.get(key)
+            props = dict(item.get("properties") or {})
+            if record is None:
+                self.db.add(
+                    OntologyLinkInstanceRecord(
+                        ontology_id=ontology.id,
+                        release_id=release.id,
+                        link_type_id=item["link_type_id"],
+                        link_key=key,
+                        source_instance_id=source_record.id,
+                        target_instance_id=target_record.id,
+                        properties=props,
+                        source="pipeline",
+                        source_dataset_version_id=item.get("source_dataset_version_id"),
+                    )
+                )
+                writer.add(
+                    FactDraft(
+                        "link", key, "link", "exists", True, source, type_id=item["link_type_id"]
+                    )
+                )
+            elif dict(record.properties or {}) != props:
+                record.properties = props
+        for key, record in existing_links.items():
+            if key not in seen_links and record.source == "pipeline":
+                writer.add(
+                    FactDraft(
+                        "link",
+                        key,
+                        "link",
+                        "exists",
+                        False,
+                        source,
+                        type_id=str(record.link_type_id),
+                        present=False,
+                    )
+                )
+                self.db.delete(record)
+        self.db.flush()
+        writer.flush()
+        now = utc_now()
+        for source_row in self.repo.mapping_sources_for(release.id, mapping_id, for_update=True):
+            source_row.status = "applied"
+            if source_row.dataset_id == dataset_id:
+                source_row.applied_dataset_version_id = dataset_version_id
+            source_row.last_applied_at = now
+            source_row.last_error = None
+        self.db.flush()
+        return ApplyOutcome(
+            total_entities=len(objects),
+            total_relations=len(links),
+            chain_id=chain_id,
+            released=False,
+        )
+
+    # -------------------------------------------------------------- 实例浏览
+
+    def release_summary(self, release: OntologyVersionRecord) -> dict[str, Any]:
+        return {
+            "id": release.id,
+            "version": release.version_number,
+            "published_at": iso(release.published_at),
+        }
+
+    def labels_for(
+        self, snapshot: Mapping[str, Any], records: Sequence[OntologyObjectInstanceRecord]
+    ) -> dict[str, str]:
+        types = {str(item.get("id")): item for item in snapshot.get("object_types") or []}
+        return {
+            record.instance_key: object_label(
+                types.get(str(record.object_type_id)),
+                record.primary_key_value,
+                dict(record.properties or {}),
+            )
+            for record in records
+        }
+
+    def catalog(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        datasets: Mapping[int, Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        snapshot = snap.normalize_snapshot(release.snapshot)
+        instance_counts = self.repo.instance_counts(ontology.id, release.id)
+        link_counts = self.repo.link_counts(ontology.id, release.id)
+        sources = self.repo.mapping_sources(release.id)
+        mapping_by_id = {
+            str(item.get("id")): item for item in snapshot["mappings"] + snapshot["link_mappings"]
+        }
+
+        def associated(type_id: str, *, link: bool) -> list[dict[str, Any]]:
+            found: dict[int, dict[str, Any]] = {}
+            for source in sources:
+                mapping = mapping_by_id.get(str(source.mapping_id))
+                if mapping is None:
+                    continue
+                target = str(
+                    mapping.get("link_type_id") if link else mapping.get("target_object_type_id")
+                )
+                if source.mapping_kind != ("link" if link else "object") or target != type_id:
+                    continue
+                info = datasets.get(source.dataset_id) or {}
+                entry = found.setdefault(
+                    source.dataset_id,
+                    {
+                        "id": source.dataset_id,
+                        "name": info.get("name") or str(source.dataset_id),
+                        "kind": "curated"
+                        if info.get("kind") == "curated"
+                        else "manual"
+                        if info
+                        else None,
+                        "roles": [],
+                        "available": bool(info),
+                    },
+                )
+                if source.role not in entry["roles"]:
+                    entry["roles"].append(source.role)
+            return list(found.values())
+
+        def schema_props(element: Mapping[str, Any]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": str(prop.get("id")),
+                    "name": prop.get("name"),
+                    "display_name": prop.get("display_name"),
+                    "type": prop.get("type"),
+                    "required": prop.get("required"),
+                    "source": prop.get("source", "stored"),
+                }
+                for prop in element.get("properties") or []
+                if isinstance(prop, Mapping)
+            ]
+
+        legacy_objects, legacy_links = self.repo.legacy_counts(ontology.id)
+        total_legacy = legacy_objects + legacy_links
+        return {
+            "release": self.release_summary(release),
+            "object_types": [
+                {
+                    "id": str(item.get("id")),
+                    "name": item.get("name"),
+                    "display_name": item.get("display_name"),
+                    "description": item.get("description"),
+                    "icon": item.get("icon"),
+                    "color": item.get("color"),
+                    "primary_key": item.get("primary_key"),
+                    "properties": schema_props(item),
+                    "instance_count": instance_counts.get(str(item.get("id")), 0),
+                    "associated_datasets": associated(str(item.get("id")), link=False),
+                }
+                for item in snapshot["object_types"]
+            ],
+            "link_types": [
+                {
+                    "id": str(item.get("id")),
+                    "name": item.get("name"),
+                    "display_name": item.get("display_name"),
+                    "description": item.get("description"),
+                    "icon": item.get("icon"),
+                    "color": item.get("color"),
+                    "source_object_type_id": item.get("source_object_type_id"),
+                    "target_object_type_id": item.get("target_object_type_id"),
+                    "cardinality": item.get("cardinality"),
+                    "properties": schema_props(item),
+                    "instance_count": link_counts.get(str(item.get("id")), 0),
+                    "associated_datasets": associated(str(item.get("id")), link=True),
+                }
+                for item in snapshot["link_types"]
+            ],
+            "legacy_projection": {
+                "object_instances": legacy_objects,
+                "link_instances": legacy_links,
+                "total": total_legacy,
+                "can_adopt": total_legacy > 0,
+                "recommended_action": "adopt_legacy" if total_legacy else "none",
+                "blocking_reasons": [],
+            },
+        }
+
+    def object_page(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        object_type_id: str,
+        *,
+        page: int,
+        page_size: int,
+        keyword: str | None,
+        filters: dict[str, list[Any]],
+        source: str | None,
+    ) -> dict[str, Any]:
+        object_type = snap.find_element(release.snapshot, "object_types", object_type_id)
+        if object_type is None:
+            raise ontology_error(
+                "object_type_not_found", details={"object_type_id": object_type_id}
+            )
+        computed = {
+            str(prop.get("name"))
+            for prop in object_type.get("properties") or []
+            if isinstance(prop, Mapping) and prop.get("source") == "computed"
+        }
+        stmt = self.repo.object_page_query(
+            ontology.id,
+            release.id,
+            object_type_id,
+            keyword=keyword,
+            filters=filters,
+            source=source,
+            computed_names=computed,
+        )
+        rows, total = self.repo.page(
+            stmt,
+            (
+                OntologyObjectInstanceRecord.updated_at.desc(),
+                OntologyObjectInstanceRecord.id.desc(),
+            ),
+            (page - 1) * page_size,
+            page_size,
+        )
+        return {
+            "release": self.release_summary(release),
+            "items": [object_row(item) for item in rows],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+
+    def link_page(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        link_type_id: str,
+        *,
+        page: int,
+        page_size: int,
+        keyword: str | None,
+        filters: dict[str, list[Any]],
+    ) -> dict[str, Any]:
+        if snap.find_element(release.snapshot, "link_types", link_type_id) is None:
+            raise ontology_error("link_type_not_found", details={"link_type_id": link_type_id})
+        stmt = self.repo.link_page_query(
+            ontology.id, release.id, link_type_id, keyword=keyword, filters=filters
+        )
+        rows, total = self.repo.page(
+            stmt,
+            (OntologyLinkInstanceRecord.updated_at.desc(), OntologyLinkInstanceRecord.id.desc()),
+            (page - 1) * page_size,
+            page_size,
+        )
+        endpoints = self.repo.instances_by_ids(
+            [item.source_instance_id for item in rows] + [item.target_instance_id for item in rows]
+        )
+        labels = self.labels_for(release.snapshot, list(endpoints.values()))
+        return {
+            "release": self.release_summary(release),
+            "items": [
+                link_row(
+                    item,
+                    endpoints.get(item.source_instance_id),
+                    endpoints.get(item.target_instance_id),
+                    labels,
+                )
+                for item in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+
+    def type_stats(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        *,
+        object_type_id: str | None,
+        link_type_id: str | None,
+    ) -> dict[str, Any]:
+        if object_type_id:
+            element = snap.find_element(release.snapshot, "object_types", object_type_id)
+            if element is None:
+                raise ontology_error("object_type_not_found")
+            records: Sequence[Any] = self.repo.instances(ontology.id, release.id, [object_type_id])
+        elif link_type_id:
+            element = snap.find_element(release.snapshot, "link_types", link_type_id)
+            if element is None:
+                raise ontology_error("link_type_not_found")
+            records = self.repo.links(ontology.id, release.id, [link_type_id])
+        else:
+            raise ontology_error("validation_failed", "需要 object_type_id 或 link_type_id")
+        truncated = len(records) > STATS_SCAN_LIMIT
+        records = list(records)[:STATS_SCAN_LIMIT]
+
+        def daily(values: Sequence[datetime]) -> list[dict[str, Any]]:
+            counts: dict[str, int] = {}
+            for value in values:
+                day = value.astimezone(UTC).strftime("%Y-%m-%d")
+                counts[day] = counts.get(day, 0) + 1
+            return [{"date": day, "count": counts[day]} for day in sorted(counts)]
+
+        fields: list[dict[str, Any]] = []
+        for prop in element.get("properties") or []:
+            if not isinstance(prop, Mapping):
+                continue
+            name = str(prop.get("name"))
+            values = [
+                (
+                    dict(item.computed or {})
+                    if prop.get("source") == "computed" and hasattr(item, "computed")
+                    else dict(item.properties or {})
+                ).get(name)
+                for item in records
+            ]
+            fields.append(
+                _field_stats(name, str(prop.get("display_name") or name), prop.get("type"), values)
+            )
+        result: dict[str, Any] = {
+            "release": self.release_summary(release),
+            "kind": "object" if object_type_id else "link",
+            "object_type_id": object_type_id,
+            "link_type_id": link_type_id,
+            "total": len(records),
+            "truncated": truncated,
+            "created_daily": daily([item.created_at for item in records]),
+            "fields": fields,
+        }
+        if object_type_id:
+            result["updated_daily"] = daily([item.updated_at for item in records])
+            by_source: dict[str, int] = {}
+            for item in records:
+                by_source[item.source] = by_source.get(item.source, 0) + 1
+            result["by_source"] = [
+                {"source": key, "count": value} for key, value in sorted(by_source.items())
+            ]
+        return result
+
+    def instance_facts(
+        self,
+        ontology: OntologyRecord,
+        instance_key: str,
+        *,
+        property_name: str | None,
+        offset: int,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        facts = self.repo.facts_for_subject(
+            ontology.id, instance_key, property_name=property_name, offset=offset, limit=limit
+        )
+        if not facts and offset == 0 and self.repo.instance(ontology.id, instance_key) is None:
+            raise ontology_error("instance_not_found", details={"instance_id": instance_key})
+        names = self.ontologies.user_names([item.actor_user_id for item in facts])
+        versions = self.dataset_version_labels(ontology.workspace_id, facts)
+        return [fact_view(item, names, versions) for item in facts]
+
+    def instance_as_of(
+        self, ontology: OntologyRecord, instance_key: str, cutoff: datetime
+    ) -> dict[str, Any]:
+        """时态回放（同参考 instance_as_of）：时刻 cutoff 的实例 = 该时刻前每条属性链未被替代的最新事实。
+
+        存在性看 object / link 的 exists 链：该时刻前最新一条为墓碑就是已删除；该时刻前没有存在性事实时，
+        如果整条链的第一条是「创建」，说明实例在这之后才出现，也算不存在；更早的历史实例没有存在性事实，算存在。
+        """
+        latest, total = self.repo.facts_as_of(ontology.id, instance_key, cutoff)
+        if total == 0 and self.repo.instance(ontology.id, instance_key) is None:
+            first = self.repo.first_existence_fact(ontology.id, instance_key)
+            if first is None:
+                raise ontology_error("instance_not_found", details={"instance_id": instance_key})
+        exists = True
+        existence = next(
+            (
+                item
+                for item in latest
+                if item.kind in ("object", "link") and item.property_name == "exists"
+            ),
+            None,
+        )
+        if existence is not None:
+            exists = bool(existence.present and existence.value)
+        else:
+            first = self.repo.first_existence_fact(ontology.id, instance_key)
+            if first is not None and first.present and first.value:
+                exists = False
+        names = self.ontologies.user_names([item.actor_user_id for item in latest])
+        versions = self.dataset_version_labels(ontology.workspace_id, latest)
+        properties: dict[str, Any] = {}
+        computed: dict[str, Any] = {}
+        detail: dict[str, Any] = {}
+        for item in latest:
+            if item.property_name == "exists" and item.kind in ("object", "link"):
+                continue
+            if item.kind in ("decision", "absence"):
+                continue
+            bucket = computed if item.kind == "derived" else properties
+            if item.present:
+                bucket[item.property_name] = item.value
+            detail[item.property_name] = fact_view(item, names, versions)
+        return {
+            "instance_id": instance_key,
+            "as_of": iso(cutoff),
+            "exists": exists,
+            "properties": properties,
+            "computed": computed,
+            "facts": detail,
+            "total_facts": total,
+        }
+
+    def dataset_version_labels(
+        self, workspace_id: int, facts: Sequence[OntologyFactRecord]
+    ) -> dict[int, str]:
+        """事实的来源数据版本 → 「数据集名 vN」（同参考事实抽屉的来源数据版本）；数据集已删的不列。"""
+        version_ids = sorted(
+            {item.source_dataset_version_id for item in facts if item.source_dataset_version_id}
+        )
+        if not version_ids:
+            return {}
+        datasets = DatasetRepository(self.db)
+        versions = datasets.versions_by_ids(version_ids)
+        owners = datasets.by_ids(
+            workspace_id, sorted({item.dataset_id for item in versions.values()})
+        )
+        return {
+            version.id: f"{owners[version.dataset_id].name} v{version.version_no}"
+            for version in versions.values()
+            if version.dataset_id in owners
+        }
+
+    def adopt_legacy(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        expected_release_id: int,
+        expected_objects: int,
+        expected_links: int,
+    ) -> dict[str, Any]:
+        lock_ontology_runtime(self.db, ontology.id)
+        if expected_release_id != release.id:
+            raise ontology_error("release_context_changed", "当前发布已变化，请刷新后重试")
+        objects, links = self.repo.legacy_counts(ontology.id)
+        if objects + links == 0:
+            raise ontology_error("legacy_projection_empty")
+        if objects != expected_objects or links != expected_links:
+            raise ontology_error(
+                "legacy_projection_changed",
+                details={"object_instances": objects, "link_instances": links},
+            )
+        self.repo.adopt_legacy(ontology.id, release.id)
+        return {
+            "release_id": release.id,
+            "adopted_object_instances": objects,
+            "adopted_link_instances": links,
+        }
+
+
+def _field_stats(name: str, label: str, type_: Any, values: Sequence[Any]) -> dict[str, Any]:
+    present = [value for value in values if value not in (None, "")]
+    coverage = round(len(present) / len(values), 4) if values else 0.0
+    numbers = [
+        value
+        for value in present
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    ]
+    base: dict[str, Any] = {"name": name, "label": label, "type": type_, "coverage": coverage}
+    if type_ in {"date", "datetime"}:
+        texts = sorted(str(value) for value in present)
+        return {
+            **base,
+            "kind": "date",
+            "min": texts[0] if texts else None,
+            "max": texts[-1] if texts else None,
+        }
+    if numbers and len(numbers) == len(present):
+        low, high = min(numbers), max(numbers)
+        buckets: list[dict[str, Any]] = []
+        if high > low:
+            width = (high - low) / 10
+            counts = [0] * 10
+            for value in numbers:
+                counts[min(9, int((value - low) / width))] += 1
+            buckets = [
+                {"from": low + width * index, "to": low + width * (index + 1), "count": count}
+                for index, count in enumerate(counts)
+            ]
+        return {
+            **base,
+            "kind": "number",
+            "min": low,
+            "max": high,
+            "avg": sum(numbers) / len(numbers),
+            "histogram": buckets,
+        }
+    counts: dict[str, int] = {}
+    originals: dict[str, Any] = {}
+    for value in present:
+        text = (
+            json.dumps(value, ensure_ascii=False, sort_keys=True)
+            if isinstance(value, (dict, list))
+            else str(value)
+        )
+        counts[text] = counts.get(text, 0) + 1
+        originals.setdefault(text, value if isinstance(value, (str, int, float, bool)) else text)
+    distinct = len(counts)
+    if distinct <= 50 or distinct <= len(present) * 0.2:
+        ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        top = ordered[:20]
+        return {
+            **base,
+            "kind": "category",
+            "distinct": distinct,
+            "values": [{"value": originals[key], "count": count} for key, count in top],
+            "other_count": sum(count for _, count in ordered[20:]),
+        }
+    return {**base, "kind": "text", "distinct": distinct}
+
+
+# ====================================================================== 脚本
+
+
+def _context(
+    db: Session, workspace_id: int, ontology_id: int, release_id: int | None = None
+) -> tuple[OntologyRuntimeService, OntologyRecord, OntologyVersionRecord]:
+    service = OntologyRuntimeService(db)
+    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
+    release = service.ontologies.require_release(ontology, release_id)
+    return service, ontology, release
+
+
+def read_catalog(db: Session, workspace_id: int, ontology_id: int) -> dict[str, Any]:
+    from dataset.service import DatasetService
+
+    service, ontology, release = _context(db, workspace_id, ontology_id)
+    sources = service.repo.mapping_sources(release.id)
+    datasets = DatasetService(db).by_ids(workspace_id, [item.dataset_id for item in sources])
+    info = {key: {"name": value.name, "kind": value.kind} for key, value in datasets.items()}
+    return service.catalog(ontology, release, info)
+
+
+def read_object_page(
+    db: Session,
+    workspace_id: int,
+    ontology_id: int,
+    object_type_id: str,
+    page: int,
+    page_size: int,
+    keyword: str | None,
+    filters: dict[str, list[Any]],
+    source: str | None,
+) -> dict[str, Any]:
+    service, ontology, release = _context(db, workspace_id, ontology_id)
+    return service.object_page(
+        ontology,
+        release,
+        object_type_id,
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        filters=filters,
+        source=source,
+    )
+
+
+def read_link_page(
+    db: Session,
+    workspace_id: int,
+    ontology_id: int,
+    link_type_id: str,
+    page: int,
+    page_size: int,
+    keyword: str | None,
+    filters: dict[str, list[Any]],
+) -> dict[str, Any]:
+    service, ontology, release = _context(db, workspace_id, ontology_id)
+    return service.link_page(
+        ontology,
+        release,
+        link_type_id,
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        filters=filters,
+    )
+
+
+def read_type_stats(
+    db: Session,
+    workspace_id: int,
+    ontology_id: int,
+    object_type_id: str | None,
+    link_type_id: str | None,
+) -> dict[str, Any]:
+    service, ontology, release = _context(db, workspace_id, ontology_id)
+    return service.type_stats(
+        ontology, release, object_type_id=object_type_id, link_type_id=link_type_id
+    )
+
+
+def read_instance_as_of(
+    db: Session, workspace_id: int, ontology_id: int, instance_key: str, cutoff: datetime
+) -> dict[str, Any]:
+    service = OntologyRuntimeService(db)
+    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
+    return service.instance_as_of(ontology, instance_key, cutoff)
+
+
+def read_instance_facts(
+    db: Session,
+    workspace_id: int,
+    ontology_id: int,
+    instance_key: str,
+    property_name: str | None,
+    offset: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    service = OntologyRuntimeService(db)
+    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
+    return service.instance_facts(
+        ontology, instance_key, property_name=property_name, offset=offset, limit=limit
+    )
+
+
+@script_limits(statement_seconds=60, transaction_seconds=120)
+def adopt_legacy(
+    db: Session,
+    workspace_id: int,
+    ontology_id: int,
+    actor_user_id: int,
+    expected_release_id: int,
+    expected_objects: int,
+    expected_links: int,
+) -> dict[str, Any]:
+    require_manager(db, workspace_id, actor_user_id, "只有工作区管理员可以归属历史实例")
+    service = OntologyRuntimeService(db)
+    ontology = service.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+    release = service.ontologies.require_release(ontology)
+    return service.adopt_legacy(
+        ontology, release, expected_release_id, expected_objects, expected_links
+    )
+
+
+def read_dynamic_sentinels(
+    db: Session, workspace_id: int, ontology_id: int, release_id: int | None
+) -> list[dict[str, Any]]:
+    service = OntologyRuntimeService(db)
+    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
+    return service.dynamic_sentinel_views(ontology, release_id)
+
+
+def dataset_consumers(db: Session, dataset_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    return OntologyRuntimeService(db).dataset_consumers(dataset_ids)
+
+
+def release_held_events(db: Session, chain_id: str) -> int:
+    return OntologyRuntimeRepository(db).release_held(chain_id)
+
+
+def chain_progress(db: Session, chain_id: str) -> dict[str, Any]:
+    """因果链上 outbox 事件的处理进度：灌入时同步等待哨兵评估完成。"""
+    events = OntologyRuntimeRepository(db).chain_status(chain_id)
+    done = [item for item in events if item.status in {"completed", "superseded", "dead"}]
+    evaluated = fired = 0
+    for item in done:
+        result = dict(item.result or {})
+        evaluated += int(result.get("evaluated", 0))
+        fired += int(result.get("fired", 0))
+    return {
+        "total": len(events),
+        "done": len(done),
+        "evaluated": evaluated,
+        "fired": fired,
+    }

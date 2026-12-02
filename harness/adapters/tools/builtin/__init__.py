@@ -10,6 +10,14 @@ from harness.adapters.tools.builtin.echo import EchoTool
 from harness.adapters.tools.builtin.edit import EditTool
 from harness.adapters.tools.builtin.glob import GlobTool
 from harness.adapters.tools.builtin.grep import GrepTool
+from harness.adapters.tools.builtin.ontology import (
+    OntologyDescribeTool,
+    OntologyListTool,
+    OntologyQueryTool,
+    OntologyRunActionTool,
+    OntologySemanticWriteTool,
+    OntologySentinelTool,
+)
 from harness.adapters.tools.builtin.plan_mode import EnterPlanModeTool, ExitPlanModeTool
 from harness.adapters.tools.builtin.read import ReadTool
 from harness.adapters.tools.builtin.skill import SkillResourceTool, SkillRunTool, SkillTool
@@ -31,6 +39,13 @@ from harness.adapters.tools.builtin.write import WriteTool
 from harness.adapters.tools.builtin.write_plan import WritePlanTool
 
 __all__ = [
+    # 本体工具（只绑定到自建 Agent 与 Workflow 节点）
+    "OntologyListTool",
+    "OntologyDescribeTool",
+    "OntologyQueryTool",
+    "OntologyRunActionTool",
+    "OntologySentinelTool",
+    "OntologySemanticWriteTool",
     "AgentTool",
     "AskUserQuestionTool",
     "BashTool",

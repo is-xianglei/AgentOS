@@ -118,7 +118,11 @@ async def test_default_agent_resolves_models_and_loads_delegate_catalog() -> Non
     assert configuration.agent_prompt is None and configuration.skill_ids is None
     assert configuration.allowed_skill_names is None
     assert configuration.delegate_catalog == "- agent_id=7 名称:审稿人 描述:(无描述) 工具:(无)"
-    assert configuration.tools.names == builtin_tool_set().names
+    # lead 只拿平台工具里它能调用的（本体工具只绑定到自建 Agent）。
+    builtin = builtin_tool_set()
+    assert configuration.tools.names == frozenset(
+        builtin.callable_names([tool.name for tool in builtin.tools], "lead")
+    )
     assert configuration.gateway.context.profile == "lead"
     assert configuration.gateway.context.principal_name == "lead"
     assert (

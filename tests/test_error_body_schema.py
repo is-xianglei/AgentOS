@@ -1,6 +1,6 @@
 """统一错误外壳契约：OpenAPI 中 ErrorBody 的声明须与异常处理器的实际输出一致。
 
-error_payload 不输出 code；若 ErrorBody.code 声明为必填，按 OpenAPI 生成的强类型客户端会解析失败。
+error_payload 只在业务异常带错误码时输出 code；若 ErrorBody.code 声明为必填，按 OpenAPI 生成的强类型客户端会解析失败。
 """
 
 from typing import Any
@@ -39,6 +39,12 @@ def _build_app() -> FastAPI:
     @app.get("/business")
     async def business() -> None:
         raise AgentException.message("资源不存在", {"id": 1}, status_code=404)
+
+    @app.get("/coded")
+    async def coded() -> None:
+        raise AgentException.message(
+            "版本不存在", {"version_id": 7}, status_code=404, code="version_not_found"
+        )
 
     @app.get("/items/{item_id}")
     async def item(item_id: int) -> int:
@@ -104,3 +110,15 @@ async def test_error_response_validates_against_api_response(
     assert parsed.error is not None
     assert parsed.error.code is None
     assert parsed.error.message == message
+
+
+async def test_error_response_body_carries_code_when_given() -> None:
+    response = await _get("/coded")
+    body = response.json()
+
+    assert response.status_code == 404
+    assert body["error"] == {
+        "code": "version_not_found",
+        "message": "版本不存在",
+        "details": {"version_id": 7},
+    }

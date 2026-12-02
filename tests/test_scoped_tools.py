@@ -65,8 +65,10 @@ _USER_ID = 3
 _WORKSPACE_ID = 2
 _SCOPE = ToolScope(workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
 _PLATFORM = default_harness().tools
+# lead 只拿平台工具里它能调用的（本体工具只绑定到自建 Agent，见 runtime/turn_config.py）。
+_LEAD_PLATFORM = _PLATFORM.only(*_PLATFORM.callable_names([t.name for t in _PLATFORM.tools], "lead"))
 # 主回合平时可见的平台工具：去掉两个 Plan 工具，顺序同进程级工具集。
-_LEAD_ROUND_NAMES = [tool.name for tool in _PLATFORM.without("ExitPlanMode", "WritePlan").tools]
+_LEAD_ROUND_NAMES = [tool.name for tool in _LEAD_PLATFORM.without("ExitPlanMode", "WritePlan").tools]
 
 
 class _ScriptedLLM:
@@ -478,7 +480,7 @@ async def test_lead_sees_scoped_tools_after_builtin_tools(monkeypatch: pytest.Mo
     configuration = await _configure(_session(), resolved, monkeypatch)
 
     names = [tool.name for tool in configuration.tools.tools]
-    assert names == [*(tool.name for tool in _PLATFORM.tools), _GH_ISSUE.name, _JIRA.name]
+    assert names == [*(tool.name for tool in _LEAD_PLATFORM.tools), _GH_ISSUE.name, _JIRA.name]
     assert configuration.policies is resolved.policies
     assert configuration.scoped is resolved
     assert [tool.name for tool in configuration.gateway.registry.tools] == names
@@ -513,7 +515,7 @@ async def test_request_path_uses_platform_only(monkeypatch: pytest.MonkeyPatch) 
 
     assert configuration.scoped == ResolvedScope.platform_only(_PLATFORM)
     assert configuration.policies is _PLATFORM
-    assert configuration.tools.names == _PLATFORM.names
+    assert configuration.tools.names == _LEAD_PLATFORM.names
     assert configuration.gateway.scoped is None
 
 

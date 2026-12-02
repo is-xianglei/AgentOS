@@ -165,7 +165,10 @@ class TurnConfiguration:
             agent_model_name = None
             skill_ids = None
             allowed_skill_names = None
-            tools = base_tools
+            # 平台工具里只给 lead 能调用的：本体工具这类只绑定到自建 Agent 的工具不进 lead 的默认工具集。
+            tools = base_tools.only(
+                *base_tools.callable_names([tool.name for tool in base_tools.tools], "lead")
+            )
         else:
             runtime_names = base_tools.callable_names(
                 agent.tool_runtime_names,

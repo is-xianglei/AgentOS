@@ -208,6 +208,26 @@ class Settings(BaseSettings):
     # 是否允许 http 的 CubeAPI 地址:API Key 会明文传输,只在可信内网调试时打开。
     cube_allow_insecure_http: bool = False
 
+    # --- 本体模型(docs/ontology-design.html) -----------------------
+    # Neo4j 图投影:三项都配置才启用;未配置时 PostgreSQL 照常是权威数据,/graph 系列接口返回 503。
+    neo4j_uri: str | None = None
+    neo4j_user: str | None = None
+    neo4j_password: str | None = None
+    neo4j_timeout_seconds: float = Field(default=30, gt=0)  # 连接与单次查询的时限
+    # 统计缓存(D7):复用 redis_url;disable_redis_events=true 或这里为 false 时直接查库。
+    ontology_cache_enabled: bool = True
+    ontology_cache_ttl_seconds: int = Field(default=60, ge=1)  # 列表、详情、实例计数、网络总览
+    ontology_cache_overview_ttl_seconds: int = Field(default=20, ge=1)  # 总览、运行汇总
+    ontology_cache_short_ttl_seconds: int = Field(default=15, ge=1)  # 版本树、待审批
+    # CDC Worker 与扫描 Worker 随 API 进程启动;多进程部署时可只在部分进程打开。
+    ontology_workers_enabled: bool = True
+    ontology_cdc_poll_seconds: float = Field(default=1, gt=0)  # 队列空闲时回库扫 outbox 的间隔
+    ontology_scan_interval_seconds: int = Field(default=15, ge=1)  # 定时扫描哨兵的检查间隔
+    # 单次试跑、灌入读取的数据行上限;超出时门禁报错而不是截断。
+    ontology_max_rows_per_dataset: int = Field(default=200_000, ge=1)
+    # 数据集上传文件的大小上限(字节)。
+    dataset_upload_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
+
     # --- 长期 Memory -----------------------
     # Selector/Extractor/Dream 的模型配置已并入 LLM provider 组
     # ({provider}_memory_selector_model 等),由 harness/adapters/models/factory.py 统一解析。

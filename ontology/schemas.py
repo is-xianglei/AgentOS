@@ -1,0 +1,308 @@
+"""本体接口的请求与响应 Schema（字段 snake_case，D11；平台资源 ID 为 int，D12）。
+
+快照里的七类元素形状由前端定义、整份存取，这里按 dict 透传，结构校验在 ontology/snapshot.py。
+"""
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+Element = dict[str, Any]
+OntologyStatus = Literal["draft", "published", "archived"]
+WorkspaceMode = Literal["runtime", "draft", "trial", "release", "archived"]
+
+
+def _strip(value: str) -> str:
+    return value.strip()
+
+
+# ------------------------------------------------------------------ 本体与领域
+
+
+class OntologyCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128, description="本体名称")
+    domain: str = Field(min_length=1, max_length=64, description="领域名称，不存在时自动创建")
+    description: str = Field(default="", max_length=4000, description="描述")
+    icon: str | None = Field(default=None, max_length=64, description="图标名")
+    build_mode: Literal["manual", "import", "assistant"] = Field(default="manual")
+
+    _strip_name = field_validator("name", "domain")(_strip)
+
+
+class OntologyUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    domain: str | None = Field(default=None, min_length=1, max_length=64)
+    description: str | None = Field(default=None, max_length=4000)
+    icon: str | None = Field(default=None, max_length=64)
+    status: OntologyStatus | None = None
+
+
+class OntologyListItem(BaseModel):
+    id: int
+    name: str
+    domain: str
+    description: str
+    icon: str | None
+    status: OntologyStatus
+    version: str
+    current_release_id: int | None
+    current_release_version: str | None
+    build_mode: str
+    entity_count: int
+    relation_count: int
+    action_count: int
+    sentinel_count: int
+    projection_status: str
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class OntologyPage(BaseModel):
+    items: list[OntologyListItem]
+    total: int
+    page: int
+    page_size: int
+
+
+class OntologyDomainItem(BaseModel):
+    id: int
+    name: str
+    description: str
+    ontology_count: int = Field(description="使用该领域的本体数")
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class OntologyDomainCreateRequest(BaseModel):
+    # 先去掉首尾空白再校验长度，全空白的名称按缺失处理
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=64, description="领域名称，工作区内唯一")
+    description: str = Field(default="", max_length=500, description="领域说明")
+
+
+class OntologyDomainUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str | None = Field(default=None, min_length=1, max_length=64, description="新名称")
+    description: str | None = Field(default=None, max_length=500, description="新说明")
+
+
+class DomainDeleteResult(BaseModel):
+    deleted: bool
+
+
+class ImportedVersion(BaseModel):
+    id: int
+    version_number: str
+    version_label: str
+
+
+class OntologyImportResult(BaseModel):
+    ontology: OntologyListItem
+    version: ImportedVersion
+    counts: dict[str, int]
+
+
+class ExportOntologyInfo(BaseModel):
+    id: int
+    name: str
+    domain: str
+    description: str
+    icon: str
+    source_version: str
+    source_status: str
+
+
+class OntologyExportPackage(BaseModel):
+    format: Literal["ontology-structure"] = "ontology-structure"
+    format_version: Literal[1] = 1
+    exported_at: datetime
+    ontology: ExportOntologyInfo
+    structure: dict[str, list[Element]]
+    canvas_layout: dict[str, Any] | None
+
+
+class OntologyDeleteResult(BaseModel):
+    deleted: bool
+
+
+# ------------------------------------------------------------------ 版本树
+
+
+class TrialRunItem(BaseModel):
+    id: int
+    version_id: int
+    revision: int
+    snapshot_hash: str
+    status: str
+    base_release_id: int | None
+    dataset_versions: list[dict[str, Any]]
+    result: dict[str, Any]
+    impact_hash: str | None
+    created_by: str
+    created_at: datetime
+    completed_at: datetime | None
+
+
+class VersionNodeItem(BaseModel):
+    id: int
+    version_number: str
+    version_label: str
+    description: str
+    parent_version_id: int | None
+    base_release_id: int | None
+    promoted_from_id: int | None
+    node_kind: str
+    lifecycle_status: str
+    revision: int
+    snapshot_hash: str
+    has_semantic_layer: bool
+    semantic_revision: int
+    created_by: str
+    created_at: datetime
+    published_at: datetime | None
+    latest_trial: TrialRunItem | None
+
+
+class VersionTree(BaseModel):
+    current_release_id: int | None
+    current_release_number: str | None
+    current_release_version: str | None
+    versions: list[VersionNodeItem]
+
+
+class DraftCreateRequest(BaseModel):
+    version_label: str = Field(default="", max_length=100)
+    description: str = Field(default="", max_length=4000)
+    recovery_mode: Literal["current_release_trial"] | None = Field(
+        default=None, description="从历史发布恢复：草稿以当前发布作验证基线"
+    )
+    expected_current_release_id: int | None = Field(
+        default=None, description="恢复模式必填：客户端确认过的当前发布 ID"
+    )
+
+
+class VersionDeleteResult(BaseModel):
+    id: int
+    version_number: str
+
+
+# ------------------------------------------------------------------ 工作区
+
+
+class OntologyWorkspace(BaseModel):
+    id: int
+    name: str
+    description: str
+    version: str
+    version_id: int
+    revision: str
+    workspace_mode: WorkspaceMode
+    editable: bool
+    is_current_release: bool
+    node_kind: str
+    lifecycle_status: str
+    published_at: datetime | None
+    object_types: list[Element]
+    link_types: list[Element]
+    actions: list[Element]
+    functions: list[Element]
+    sentinels: list[Element]
+    mappings: list[Element]
+    link_mappings: list[Element]
+    canvas_layout: dict[str, Any]
+    instances: list[Element]
+    link_instances: list[Element]
+    execution_logs: list[Element]
+    trial_run: TrialRunItem | None
+
+
+class WorkspaceSaveRequest(BaseModel):
+    # 必须显式给出；null 表示强制覆盖（同参考：用户在冲突提示里选「强制覆盖」后才传 null）
+    base_revision: str | None = Field(min_length=1, max_length=100)
+    object_types: list[Element]
+    link_types: list[Element]
+    actions: list[Element]
+    functions: list[Element]
+    sentinels: list[Element] | None = None
+    mappings: list[Element] | None = None
+    link_mappings: list[Element] | None = None
+
+
+class MappingSaveRequest(BaseModel):
+    base_revision: str = Field(min_length=1, max_length=100)
+    mappings: list[Element]
+    link_mappings: list[Element]
+
+
+class MappingWorkspace(BaseModel):
+    mappings: list[Element]
+    link_mappings: list[Element]
+    sentinels: list[Element]
+    revision: str
+    version_id: int
+    version_number: str
+    workspace_mode: WorkspaceMode
+    editable: bool
+    is_current_release: bool
+
+
+class CanvasPosition(BaseModel):
+    x: float
+    y: float
+
+
+class CanvasLayoutSaveRequest(BaseModel):
+    version_id: int | None = None
+    positions: dict[str, CanvasPosition]
+
+
+class CanvasLayoutSaveResult(BaseModel):
+    version_id: int
+    positions: dict[str, Any]
+
+
+# ------------------------------------------------------------------ 语义层
+
+
+class SemanticLayer(BaseModel):
+    document_title: str
+    document_md: str
+    semantic_revision: int
+    updated_at: str | None
+
+
+class SemanticIssue(BaseModel):
+    code: str
+    kind: str
+    id: str
+    name: str
+    message: str
+    field: str | None = None
+
+
+class SemanticOverview(BaseModel):
+    has_semantic_layer: bool
+    document_title: str | None
+    document_stale: bool
+    canvas_counts: dict[str, int]
+    structure_counts: dict[str, int]
+    consistency: dict[str, Any]
+
+
+class VersionSemantic(BaseModel):
+    semantic: SemanticLayer | None
+    overview: SemanticOverview
+    issues: list[SemanticIssue]
+
+
+class BusinessModelSnapshot(BaseModel):
+    session_id: int | None
+    ontology_id: int
+    version: int
+    updated_at: str | None
+    canvas: dict[str, Any]

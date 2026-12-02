@@ -1,0 +1,520 @@
+"""本体建模接口：/api/ontologies（结构、版本、语义、导入导出）与 /api/ontology-domains。"""
+
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, Body, Query, Request, Response
+from pydantic import BaseModel, Field
+
+from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from core.config import settings
+from core.responses import ApiResponse, ok
+from ontology import actions as ontology_actions
+from ontology import service as ontology_scripts
+from ontology import trial as trial_scripts
+from ontology import workspace as workspace_scripts
+from ontology.release import PromoteRequestValues
+from ontology.schemas import (
+    BusinessModelSnapshot,
+    CanvasLayoutSaveRequest,
+    CanvasLayoutSaveResult,
+    DomainDeleteResult,
+    DraftCreateRequest,
+    MappingSaveRequest,
+    MappingWorkspace,
+    OntologyCreateRequest,
+    OntologyDeleteResult,
+    OntologyDomainCreateRequest,
+    OntologyDomainItem,
+    OntologyDomainUpdateRequest,
+    OntologyExportPackage,
+    OntologyImportResult,
+    OntologyListItem,
+    OntologyPage,
+    OntologyUpdateRequest,
+    OntologyWorkspace,
+    TrialRunItem,
+    VersionDeleteResult,
+    VersionNodeItem,
+    VersionSemantic,
+    VersionTree,
+    WorkspaceSaveRequest,
+)
+from ontology_runtime import service as runtime_scripts
+
+router = APIRouter()
+domain_router = APIRouter()
+
+
+class PromoteRequest(BaseModel):
+    trial_run_id: int = Field(gt=0)
+    impact_hash: str = Field(min_length=1, max_length=100)
+    version_label: str | None = Field(default=None, max_length=100)
+
+
+# ------------------------------------------------------------------ 本体与领域
+
+
+@router.get("", summary="本体列表", response_model=ApiResponse[OntologyPage])
+async def list_ontologies(
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+    name: str | None = Query(default=None, max_length=128),
+    domain: str | None = Query(default=None, max_length=64),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=11, ge=1, le=100),
+):
+    data = await ontology_actions.cached(
+        "list",
+        (workspace_id, name, domain, page, page_size),
+        settings.ontology_cache_ttl_seconds,
+        lambda: uow.read(
+            ontology_scripts.list_ontologies, workspace_id, name, domain, page, page_size
+        ),
+        OntologyPage,
+    )
+    return ok(data, request)
+
+
+@router.post("", summary="新建本体", response_model=ApiResponse[OntologyListItem])
+async def create_ontology(
+    payload: OntologyCreateRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await uow.write(ontology_scripts.create_ontology, workspace_id, current_user.id, payload)
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@router.post("/import", summary="导入结构", response_model=ApiResponse[OntologyImportResult])
+async def import_ontology(
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    package: dict[str, Any] = Body(...),
+):
+    data = await uow.write(ontology_scripts.import_ontology, workspace_id, current_user.id, package)
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@router.get("/{ontology_id}", summary="本体详情", response_model=ApiResponse[OntologyListItem])
+async def get_ontology(
+    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+):
+    data = await ontology_actions.cached(
+        "detail",
+        (workspace_id, ontology_id),
+        settings.ontology_cache_ttl_seconds,
+        lambda: uow.read(ontology_scripts.read_ontology, workspace_id, ontology_id),
+        OntologyListItem,
+    )
+    return ok(data, request)
+
+
+@router.put("/{ontology_id}", summary="更新基本信息", response_model=ApiResponse[OntologyListItem])
+async def update_ontology(
+    ontology_id: int,
+    payload: OntologyUpdateRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await uow.write(
+        ontology_scripts.update_ontology, workspace_id, ontology_id, current_user.id, payload
+    )
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@router.delete(
+    "/{ontology_id}", summary="删除本体", response_model=ApiResponse[OntologyDeleteResult]
+)
+async def delete_ontology(
+    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+):
+    await ontology_actions.remove_ontology(uow, workspace_id, ontology_id)
+    return ok(OntologyDeleteResult(deleted=True), request)
+
+
+@router.get(
+    "/{ontology_id}/export", summary="导出结构", response_model=ApiResponse[OntologyExportPackage]
+)
+async def export_ontology(
+    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+):
+    return ok(await uow.read(ontology_scripts.export_ontology, workspace_id, ontology_id), request)
+
+
+@domain_router.get("", summary="领域列表", response_model=ApiResponse[list[OntologyDomainItem]])
+async def list_domains(
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+    search: str | None = Query(default=None, max_length=64),
+):
+    return ok(await uow.read(ontology_scripts.list_domains, workspace_id, search), request)
+
+
+@domain_router.post("", summary="新建领域", response_model=ApiResponse[OntologyDomainItem])
+async def create_domain(
+    payload: OntologyDomainCreateRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await uow.write(ontology_scripts.create_domain, workspace_id, current_user.id, payload)
+    return ok(data, request)
+
+
+@domain_router.put(
+    "/{domain_id}", summary="修改领域", response_model=ApiResponse[OntologyDomainItem]
+)
+async def update_domain(
+    domain_id: int,
+    payload: OntologyDomainUpdateRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await uow.write(ontology_scripts.update_domain, workspace_id, domain_id, payload)
+    # 本体列表、详情、本体网络的缓存里带着领域名称
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@domain_router.delete(
+    "/{domain_id}", summary="删除领域", response_model=ApiResponse[DomainDeleteResult]
+)
+async def delete_domain(
+    domain_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+):
+    data = await uow.write(ontology_scripts.delete_domain, workspace_id, domain_id)
+    return ok(data, request)
+
+
+# ------------------------------------------------------------------ 版本治理
+
+
+@router.get(
+    "/{ontology_id}/version-tree", summary="版本树", response_model=ApiResponse[VersionTree]
+)
+async def version_tree(
+    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+):
+    data = await ontology_actions.cached(
+        "version_tree",
+        (workspace_id, ontology_id),
+        settings.ontology_cache_short_ttl_seconds,
+        lambda: uow.read(ontology_scripts.read_version_tree, workspace_id, ontology_id),
+        VersionTree,
+    )
+    return ok(data, request)
+
+
+@router.post(
+    "/{ontology_id}/versions/{version_id}/drafts",
+    summary="从任意版本分出草稿",
+    response_model=ApiResponse[VersionNodeItem],
+)
+async def create_draft(
+    ontology_id: int,
+    version_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    payload: DraftCreateRequest | None = None,
+):
+    data = await uow.write(
+        ontology_scripts.create_draft,
+        workspace_id,
+        ontology_id,
+        version_id,
+        current_user.id,
+        payload or DraftCreateRequest(),
+    )
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@router.delete(
+    "/{ontology_id}/versions/{version_id}",
+    summary="删除草稿",
+    response_model=ApiResponse[VersionDeleteResult],
+)
+async def delete_draft(
+    ontology_id: int,
+    version_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await uow.write(ontology_scripts.delete_draft, workspace_id, ontology_id, version_id)
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@router.post(
+    "/{ontology_id}/versions/{version_id}/trial-preflight",
+    summary="试跑预检",
+    response_model=ApiResponse[dict[str, Any]],
+)
+async def trial_preflight(
+    ontology_id: int,
+    version_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    return ok(
+        await uow.read(trial_scripts.read_preflight, workspace_id, ontology_id, version_id), request
+    )
+
+
+@router.post(
+    "/{ontology_id}/versions/{version_id}/trial-runs",
+    summary="发起试跑",
+    response_model=ApiResponse[TrialRunItem],
+)
+async def run_trial(
+    ontology_id: int,
+    version_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await ontology_actions.run_trial(
+        uow, workspace_id, ontology_id, version_id, current_user.id
+    )
+    return ok(data, request)
+
+
+@router.get(
+    "/{ontology_id}/versions/{version_id}/trial-runs/{run_id}",
+    summary="查询试跑",
+    response_model=ApiResponse[TrialRunItem],
+)
+async def get_trial(
+    ontology_id: int,
+    version_id: int,
+    run_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    return ok(
+        await uow.read(trial_scripts.read_trial, workspace_id, ontology_id, version_id, run_id),
+        request,
+    )
+
+
+@router.get(
+    "/{ontology_id}/versions/{version_id}/impact",
+    summary="发布前影响分析",
+    response_model=ApiResponse[dict[str, Any]],
+)
+async def impact(
+    ontology_id: int,
+    version_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    return ok(
+        await uow.read(trial_scripts.read_impact, workspace_id, ontology_id, version_id), request
+    )
+
+
+@router.post(
+    "/{ontology_id}/versions/{version_id}/promote",
+    summary="发布（工作区管理员）",
+    response_model=ApiResponse[VersionNodeItem],
+)
+async def promote(
+    ontology_id: int,
+    version_id: int,
+    payload: PromoteRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+):
+    values = PromoteRequestValues(payload.trial_run_id, payload.impact_hash, payload.version_label)
+    data = await ontology_actions.promote(
+        uow, workspace_id, ontology_id, version_id, current_user.id, values
+    )
+    return ok(data, request)
+
+
+# ------------------------------------------------------------------ 工作区与结构
+
+
+@router.get(
+    "/{ontology_id}/current-release/workspace",
+    summary="当前发布的工作区",
+    response_model=ApiResponse[OntologyWorkspace],
+)
+async def current_workspace(
+    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+):
+    return ok(
+        await uow.read(workspace_scripts.read_current_workspace, workspace_id, ontology_id), request
+    )
+
+
+@router.get(
+    "/{ontology_id}/versions/{version_id}/workspace",
+    summary="指定版本的工作区",
+    response_model=ApiResponse[OntologyWorkspace],
+)
+async def version_workspace(
+    ontology_id: int,
+    version_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    return ok(
+        await uow.read(
+            workspace_scripts.read_version_workspace, workspace_id, ontology_id, version_id
+        ),
+        request,
+    )
+
+
+@router.put(
+    "/{ontology_id}/versions/{version_id}/workspace",
+    summary="保存草稿结构",
+    response_model=ApiResponse[OntologyWorkspace],
+)
+async def save_workspace(
+    ontology_id: int,
+    version_id: int,
+    payload: WorkspaceSaveRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await uow.write(
+        workspace_scripts.save_version_workspace, workspace_id, ontology_id, version_id, payload
+    )
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@router.put(
+    "/{ontology_id}/versions/{version_id}/workspace/mappings",
+    summary="保存映射",
+    response_model=ApiResponse[MappingWorkspace],
+)
+async def save_mappings(
+    ontology_id: int,
+    version_id: int,
+    payload: MappingSaveRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    data = await uow.write(
+        workspace_scripts.save_mappings, workspace_id, ontology_id, version_id, payload
+    )
+    await ontology_actions.invalidate()
+    return ok(data, request)
+
+
+@router.put(
+    "/{ontology_id}/layout",
+    summary="保存画布布局",
+    response_model=ApiResponse[CanvasLayoutSaveResult],
+)
+async def save_layout(
+    ontology_id: int,
+    payload: CanvasLayoutSaveRequest,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    return ok(
+        await uow.write(workspace_scripts.save_layout, workspace_id, ontology_id, payload), request
+    )
+
+
+@router.get(
+    "/{ontology_id}/versions/{version_id}/semantic",
+    summary="版本业务语义层",
+    response_model=ApiResponse[VersionSemantic],
+)
+async def version_semantic(
+    ontology_id: int,
+    version_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+):
+    return ok(
+        await uow.read(
+            workspace_scripts.read_version_semantic, workspace_id, ontology_id, version_id
+        ),
+        request,
+    )
+
+
+@router.get(
+    "/{ontology_id}/business-model",
+    summary="业务模型画布",
+    response_model=ApiResponse[BusinessModelSnapshot | None],
+)
+async def business_model(
+    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+):
+    return ok(
+        await uow.read(workspace_scripts.read_business_model, workspace_id, ontology_id), request
+    )
+
+
+@router.get(
+    "/{ontology_id}/dynamic-sentinels",
+    summary="助手动态哨兵",
+    response_model=ApiResponse[list[dict[str, Any]]],
+)
+async def dynamic_sentinels(
+    ontology_id: int,
+    request: Request,
+    uow: UnitOfWorkDep,
+    workspace_id: CurrentWorkspaceId,
+    release_id: int | None = Query(default=None),
+):
+    return ok(
+        await uow.read(
+            runtime_scripts.read_dynamic_sentinels, workspace_id, ontology_id, release_id
+        ),
+        request,
+    )
+
+
+@router.get("/{ontology_id}/sentinels/{sentinel_id}/skill", summary="导出哨兵 Skill（zip）")
+async def export_sentinel_skill(
+    ontology_id: int, sentinel_id: str, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+) -> Response:
+    filename, content = await ontology_actions.export_sentinel_skill(
+        uow, workspace_id, ontology_id, sentinel_id
+    )
+    return Response(
+        content=content,
+        media_type="application/zip",
+        # 哨兵名可能是中文：按 RFC 5987 给 UTF-8 文件名，另给一个 ASCII 兜底名。
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"sentinel-skill.zip\"; filename*=UTF-8''{quote(filename)}"
+            )
+        },
+    )

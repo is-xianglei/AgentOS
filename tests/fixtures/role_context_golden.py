@@ -8,6 +8,7 @@ subagent/ 是一次性子代理与队友的模型请求、读写（含写回的�
 protocol 是输出协议解析与路由目录；trigger 是验收触发判定与提示；enter_plan_mode/ 是进入 Plan Mode
 写回的工具结果。日志只记级别、正文、extra 与异常，不含 logger 名，耗时字段归一化为 <ms>。
 EXPECTED_SHA256 是 EXPECTED 经 json.dumps(ensure_ascii=False) 序列化后的 SHA-256。
+本体模型（docs/ontology-design.html P6）新增六个本体工具后，按 CLAUDE.md 第 12 条用实际产出重新生成 spec/builtin/general-purpose 的 resolved_tools：规格层不按档位裁剪，运行时按 subagent 档位的调用策略再筛掉这六个工具，发给模型的请求不变。
 """
 
 from typing import Any
@@ -11315,7 +11316,13 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                                      'Weather',
                                                      'Skill',
                                                      'SkillResource',
-                                                     'SkillRun'],
+                                                     'SkillRun',
+                                                     'OntologyList',
+                                                     'OntologyDescribe',
+                                                     'OntologyQuery',
+                                                     'OntologyRunAction',
+                                                     'OntologySentinel',
+                                                     'OntologySemanticWrite'],
                                   'shell_tmp_root': None,
                                   'resolve_model': {'fast_configured': {'none': None,
                                                                         'blank': None,
@@ -11895,4 +11902,4 @@ EXPECTED: dict[str, dict[str, Any]] = {'main/matrix/no_skills/session/no_memory/
                                          'output': '用户拒绝进入Plan Mode。\n\n用户反馈：先别规划',
                                          'is_error': True}]}}
 
-EXPECTED_SHA256 = "35c93078d76256cec7ad7196765f4c018a5ae5d5e09da56f1cd78b729c598207"
+EXPECTED_SHA256 = "0502c1a4154f1e5fb135df0b98e11fac4945e9778436be069604b4a1aff5ac7a"

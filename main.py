@@ -28,6 +28,7 @@ from harness.bootstrap import (
 from hooks.builtin import register_builtin_hooks
 from market.actions import sync_official_presets
 from memory.jobs.actions import start_memory_worker, stop_memory_worker
+from ontology_runtime.actions import start_ontology_workers, stop_ontology_workers
 from runtime.execution import shutdown_executions, stop_accepting_executions
 from tools.service import sync_builtin_tools
 
@@ -51,6 +52,8 @@ async def lifespan(app: FastAPI):
     # 每段经不属于任何执行的网关提交,模型解析器由组装根给出。
     harness = default_harness()
     start_memory_worker(harness.detached_uow(), harness.model_resolver())
+    # 本体的 CDC Worker 与扫描 Worker（docs/ontology-design.html D8）：outbox 靠 SKIP LOCKED 认领，多进程安全。
+    start_ontology_workers(harness.detached_uow())
     # 会话沙箱的配置与驱动必填:缺配置或驱动取值不认识时启动即失败,不回落到本机执行。
     # 维护循环每进程一个:看护后台命令(SKIP LOCKED 认领)、执行销毁 outbox、孤儿对账。
     sandbox_config()
@@ -68,6 +71,7 @@ async def lifespan(app: FastAPI):
         await shutdown_executions()
         # 回合已全部收尾,不会再唤醒 Worker;限时等在途 Job,未完成的交还队列。
         await stop_memory_worker()
+        await stop_ontology_workers()
         # 执行已全部收尾、不会再借 MCP 连接;运行时没创建过就不创建。
         await close_mcp_runtime()
         await close_sandbox_driver()

@@ -14,6 +14,12 @@ from harness.adapters.tools.builtin import (
     GlobTool,
     GrepTool,
     ListMessagesTool,
+    OntologyDescribeTool,
+    OntologyListTool,
+    OntologyQueryTool,
+    OntologyRunActionTool,
+    OntologySemanticWriteTool,
+    OntologySentinelTool,
     ReadTool,
     SendMessageTool,
     SkillResourceTool,
@@ -74,6 +80,13 @@ class BuiltinToolProvider(ToolProvider):
             SkillTool(),
             SkillResourceTool(),
             SkillRunTool(),
+            # 本体工具组（docs/ontology-design.html P6）：只绑定到自建 Agent 与 Workflow 节点。
+            OntologyListTool(),
+            OntologyDescribeTool(),
+            OntologyQueryTool(),
+            OntologyRunActionTool(),
+            OntologySentinelTool(),
+            OntologySemanticWriteTool(),
         ]
 
 

@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 
 class AgentException(Exception):
-    """业务异常，携带可读消息、可选详情和 HTTP 状态码。"""
+    """业务异常，携带可读消息、可选详情、HTTP 状态码和可选的机器可读错误码。"""
 
     status_code = 500
 
@@ -20,11 +20,14 @@ class AgentException(Exception):
         message: str,
         details: dict[str, Any] | None = None,
         status_code: int | None = None,
+        code: str | None = None,
     ) -> None:
         # 实例属性 message 会遮蔽同名类方法:实例上取到的是消息文本,类上仍是构造入口。
         self.message = message
         self.details = details or {}
         self.status_code = status_code or type(self).status_code
+        # 错误码只在调用方显式给出时写进响应外壳，前端按它分支；没有错误码的已有接口外壳不变。
+        self.code = code
         super().__init__(message)
 
     @classmethod
@@ -34,9 +37,10 @@ class AgentException(Exception):
         details: dict[str, Any] | None = None,
         *,
         status_code: int | None = None,
+        code: str | None = None,
     ) -> AgentException:
         """业务异常唯一入口。"""
-        return cls(message, details, status_code)
+        return cls(message, details, status_code, code)
 
 
 class LeaseLostError(AgentException):
@@ -70,14 +74,18 @@ def error_payload(
     request: Request,
     message: str,
     details: dict[str, Any] | None = None,
+    code: str | None = None,
 ) -> dict[str, Any]:
-    """构造错误响应外壳;request_id 由请求上下文中间件写入 request.state。"""
+    """构造错误响应外壳;request_id 由请求上下文中间件写入 request.state。
+
+    code 为空时不写这个键，没有错误码的接口外壳与原来一致。
+    """
+    error: dict[str, Any] = {"message": message, "details": details or {}}
+    if code is not None:
+        error = {"code": code, **error}
     return {
         "data": None,
-        "error": {
-            "message": message,
-            "details": details or {},
-        },
+        "error": error,
         "request_id": getattr(request.state, "request_id", None),
     }
 

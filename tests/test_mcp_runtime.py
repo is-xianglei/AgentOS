@@ -63,6 +63,8 @@ pytestmark = pytest.mark.anyio
 
 _SCOPE = ToolScope(workspace_id=_WORKSPACE_ID, user_id=_USER_ID)
 _PLATFORM = default_harness().tools
+# lead 只拿平台工具里它能调用的（本体工具只绑定到自建 Agent，见 runtime/turn_config.py）。
+_LEAD_PLATFORM = _PLATFORM.only(*_PLATFORM.callable_names([t.name for t in _PLATFORM.tools], "lead"))
 _SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {"query": {"type": "string"}},
@@ -227,7 +229,7 @@ async def test_model_request_lists_builtin_then_mcp_tools_sorted(
         _SESSION_ID, turn.id
     )
 
-    builtin = [tool.name for tool in _PLATFORM.without("ExitPlanMode", "WritePlan").tools]
+    builtin = [tool.name for tool in _LEAD_PLATFORM.without("ExitPlanMode", "WritePlan").tools]
     # 内置工具按 BuiltinToolProvider 顺序在前，MCP 工具按模型名字典序在后。
     assert _tool_names(llm.requests[0]) == [
         *builtin,

@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from agent import api as agent_api
 from auth import api as auth_api
+from dataset import api as dataset_api
 from department import api as department_api
 from group import api as group_api
 from interaction import api as interaction_api
@@ -9,6 +10,8 @@ from market import api as market_api
 from mcp_server import api as mcp_server_api
 from memory import api as memory_api
 from model_service import api as model_service_api
+from ontology import api as ontology_api
+from ontology_runtime import api as ontology_runtime_api
 from permission import api as permission_api
 from plan import api as plan_api
 from session import api as session_api
@@ -50,3 +53,13 @@ api_router.include_router(skill_api.router, prefix="/skills", tags=["skills"])
 api_router.include_router(user_api.router, prefix="/users", tags=["users"])
 api_router.include_router(workflow_api.router, prefix="/workflows", tags=["workflows"])
 api_router.include_router(workspace_api.router, prefix="/workspaces", tags=["workspaces"])
+api_router.include_router(ontology_api.router, prefix="/ontologies", tags=["ontologies"])
+api_router.include_router(ontology_runtime_api.router, prefix="/ontologies", tags=["ontologies"])
+api_router.include_router(ontology_api.domain_router, prefix="/ontology-domains", tags=["ontologies"])
+api_router.include_router(
+    ontology_runtime_api.network_router,
+    prefix="/ontology-network",
+    tags=["ontology-network"],
+)
+api_router.include_router(dataset_api.router, prefix="/datasets", tags=["datasets"])
+api_router.include_router(dataset_api.pipeline_router, prefix="/pipelines", tags=["datasets"])

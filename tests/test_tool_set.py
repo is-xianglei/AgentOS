@@ -123,7 +123,8 @@ def test_builtin_provider_order_is_reproducible() -> None:
     names = [tool.name for tool in BuiltinToolProvider().list_tools()]
 
     assert names == [tool.name for tool in builtin_tool_set().tools]
-    assert len(names) == len(set(names)) == 28
+    # 28 个通用工具 + 6 个本体工具（docs/ontology-design.html P6）。
+    assert len(names) == len(set(names)) == 34
 
 
 def test_unknown_tool_policy_cannot_bind_or_call() -> None:

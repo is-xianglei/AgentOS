@@ -21,8 +21,14 @@ from core.errors import AgentException, DatabaseTimeoutError
 from database import uow as uow_module
 from database.engine import build_engine, connect_args, milliseconds
 from harness.app.uow_port import ScriptLimits, declared_limits, script_limits
+from dataset.service import add_dataset_version, create_dataset
 from memory.jobs.service import cleanup_retention
 from memory.service import purge_memories
+from ontology.release import promote_version
+from ontology.service import delete_ontology
+from ontology.trial import finish_trial, read_trial_datasets
+from ontology_runtime.apply import read_apply_datasets, write_apply
+from ontology_runtime.service import adopt_legacy
 from runtime.lead import turn_failure_info
 from session.service import delete_sessions
 
@@ -121,6 +127,16 @@ _WIDENED_SCRIPTS = {
     "memory.jobs.service.cleanup_retention": cleanup_retention,
     "memory.service.purge_memories": purge_memories,
     "session.service.delete_sessions": delete_sessions,
+    # 本体（docs/ontology-design.html）：发布整批重写投影、删除本体清运行态、试跑与灌入读写整份数据集。
+    "dataset.service.add_dataset_version": add_dataset_version,
+    "dataset.service.create_dataset": create_dataset,
+    "ontology.release.promote_version": promote_version,
+    "ontology.service.delete_ontology": delete_ontology,
+    "ontology.trial.finish_trial": finish_trial,
+    "ontology.trial.read_trial_datasets": read_trial_datasets,
+    "ontology_runtime.apply.read_apply_datasets": read_apply_datasets,
+    "ontology_runtime.apply.write_apply": write_apply,
+    "ontology_runtime.service.adopt_legacy": adopt_legacy,
 }
 
 
