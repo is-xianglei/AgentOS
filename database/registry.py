@@ -13,11 +13,21 @@ from agent.models import (  # noqa: F401
 from dataset.models import (  # noqa: F401
     DatasetChangesetRecord,
     DatasetChangesetRowRecord,
+    DatasetImportJobRecord,
+    DatasetMigrationJobRecord,
     DatasetRecord,
+    DatasetReviewEditRecord,
+    DatasetShareChangeRecord,
+    DatasetShareRecord,
     DatasetVersionEventRecord,
     DatasetVersionRecord,
     DatasetWriteLockRecord,
+    PipelineFileAssetRecord,
     PipelineRecord,
+    PipelineRunRecord,
+    PipelineScriptVersionRecord,
+    PipelineTaskRecord,
+    PipelineVersionRecord,
 )
 from department.models import DepartmentRecord  # noqa: F401
 from group.models import GroupMemberRecord, GroupRecord  # noqa: F401

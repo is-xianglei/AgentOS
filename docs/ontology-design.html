@@ -1615,8 +1615,8 @@ const APIS = [
   // 数据资产
   { g: '数据资产', m: 'GET', p: '/api/datasets', s: '数据集总览', fe: 'datasets.getDatasetsOverview',
     req: 'query：page、page_size、source', res: 'DatasetOverviewPage', note: 'consumers 由 ontology_mapping_sources 反查。', t: ['datasets', 'dataset_versions', 'ontology_mapping_sources'] },
-  { g: '数据资产', m: 'GET', p: '/api/datasets/curated', s: '成品数据集', fe: 'datasets.listCurated',
-    res: 'CuratedDataset[]', note: '路由要排在 /api/datasets/{dataset_id} 之前注册。', t: ['datasets', 'dataset_versions'] },
+  { g: '数据资产', m: 'GET', p: '/api/curated', s: '成品数据集', fe: 'datasets.listCurated',
+    res: 'CuratedDataset[]', note: '不带 paginated 时返回数组；分页、筛选与审核接口见 docs/data-integration-design.html 的 D2。', t: ['datasets', 'dataset_versions'] },
   { g: '数据资产', m: 'GET', p: '/api/datasets/{dataset_id}/schema', s: '数据集字段', fe: 'datasets.getDatasetSchema',
     res: 'DatasetSchema', err: ['dataset_not_found'], note: 'sample_values 取最新版本的前 5 行。', t: ['datasets', 'dataset_versions', 'lake.ds_{id}'] },
   { g: '数据资产', m: 'GET', p: '/api/datasets/{dataset_id}/versions', s: '数据集版本', fe: 'datasets.getDatasetVersions',
@@ -1627,16 +1627,12 @@ const APIS = [
   { g: '数据资产', m: 'GET', p: '/api/pipelines', s: '流水线列表', fe: 'datasets.listPipelines',
     res: 'Pipeline[]', t: ['pipelines', 'datasets'] },
   { g: '数据资产', m: 'POST', p: '/api/datasets', s: '上传文件建数据集', fe: '—', isNew: true,
-    req: 'multipart：file（csv / xlsx / json）、name、kind、primary_key', res: 'DatasetOverviewItem', err: ['validation_failed'],
-    note: '解析文件并推断列类型。上传和人工数据集把内容转成 Parquet 写进 data_blob；成品数据集建物理表并写 baseline 变更集。同一事务写 version_published 事件。',
-    t: ['datasets', 'dataset_versions', 'lake.ds_{id}', 'dataset_changesets', 'dataset_version_events'] },
-  { g: '数据资产', m: 'POST', p: '/api/datasets/{dataset_id}/versions', s: '上传新版本', fe: '—', isNew: true,
-    req: 'multipart：file', res: 'DatasetVersionItem', err: ['dataset_not_found', 'validation_failed'],
-    note: '成品数据集：持写锁，用临时表算差异，写变更集并 upsert 物理表，新版本进入待审核。人工数据集：写新的 Parquet 版本，同一事务写 version_published 事件。',
-    t: ['dataset_versions', 'lake.ds_{id}', 'dataset_changesets', 'dataset_changeset_rows', 'dataset_write_locks', 'dataset_version_events'] },
-  { g: '数据资产', m: 'POST', p: '/api/datasets/{dataset_id}/versions/{version_id}/review', s: '审核成品数据集版本', fe: '—', isNew: true,
-    req: '{ decision: "approved" | "rejected", note }', res: 'DatasetVersionItem', err: ['dataset_not_found'],
-    note: '审核通过时，同一事务写 review_approved 事件，由 Worker 为开启了 auto_apply_on_review 的映射执行灌入。', t: ['dataset_versions', 'dataset_version_events'] },
+    req: 'multipart：file（csv / xlsx / json）、name、kind（只收 raw）、primary_key', res: 'DatasetOverviewItem', err: ['validation_failed'],
+    note: '解析文件并推断列类型，内容转成 Parquet 写进 data_blob，同一事务写 version_published 事件。成品数据集只由数据任务入湖产生，见 docs/data-integration-design.html 的 D4。',
+    t: ['datasets', 'dataset_versions', 'dataset_version_events'] },
+  { g: '数据资产', m: 'POST', p: '/api/curated/reviews/{review_id}/approve', s: '批准成品数据集版本', fe: '—', isNew: true,
+    res: 'ReviewDecision', err: ['review_not_found', 'review_already_decided', 'review_version_stale'],
+    note: 'review_id 即版本 ID。审核通过时，同一事务写入行级修正与 review_approved 事件，由 Worker 为开启了 auto_apply_on_review 的映射执行灌入。完整审核流程见 docs/data-integration-design.html 的 D2。', t: ['dataset_versions', 'dataset_review_edits', 'dataset_version_events'] },
 ];
 
 const ERRORS = [

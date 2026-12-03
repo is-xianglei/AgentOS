@@ -277,6 +277,26 @@ class OntologyRepository:
         )
         return [(int(row.id), dict(row.semantic)) for row in self.db.execute(stmt) if row.semantic]
 
+    def binding_snapshots(self, workspace_id: int) -> list[tuple[int, str, dict[str, Any]]]:
+        """工作区内各本体可编辑草稿与当前发布的快照：(本体ID, 本体名, 快照)。"""
+        version = OntologyVersionRecord
+        ontology = OntologyRecord
+        stmt = (
+            select(ontology.id, ontology.name, version.snapshot)
+            .join(version, version.ontology_id == ontology.id)
+            .where(
+                ontology.workspace_id == workspace_id,
+                ontology.is_deleted.is_(False),
+                version.is_deleted.is_(False),
+                (version.lifecycle_status.in_(("editing", "trial_ready")))
+                | (version.id == ontology.current_release_id),
+            )
+            .order_by(ontology.id, version.id)
+        )
+        return [
+            (int(row.id), str(row.name), dict(row.snapshot or {})) for row in self.db.execute(stmt)
+        ]
+
     def latest_draft(self, ontology_id: int) -> OntologyVersionRecord | None:
         stmt = (
             select(OntologyVersionRecord)

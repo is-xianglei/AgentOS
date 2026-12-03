@@ -1,0 +1,742 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AgentOS 数据集成设计</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* 版式沿用 docs/ontology-design.html：左侧目录 + 右侧规格正文 */
+:root {
+  --bg: #f5f7f7; --surface: #ffffff; --sunken: #edf1f1; --fg: #142120; --muted: #586a68; --line: #d8e0df;
+  --accent: #0b766e; --get: #2a5fc0; --post: #18804a; --put: #a9700f; --del: #bf3d12; --ok: #18804a; --pending: #a9700f;
+  --font-body: "IBM Plex Sans", -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1514; --surface: #141d1c; --sunken: #1a2524; --fg: #e2ebe9; --muted: #92a4a2; --line: #283634;
+    --accent: #3ec0b3; --get: #7ea5f2; --post: #5cc98d; --put: #e3b45a; --del: #f08a62; --ok: #5cc98d; --pending: #e3b45a;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1514; --surface: #141d1c; --sunken: #1a2524; --fg: #e2ebe9; --muted: #92a4a2; --line: #283634;
+  --accent: #3ec0b3; --get: #7ea5f2; --post: #5cc98d; --put: #e3b45a; --del: #f08a62; --ok: #5cc98d; --pending: #e3b45a;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 16px; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.7; -webkit-font-smoothing: antialiased; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code { font-family: var(--font-mono); font-size: 0.86em; background: var(--sunken); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+h1, h2, h3, h4 { text-wrap: balance; line-height: 1.3; }
+.page { max-width: 1320px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 0 80px; }
+.masthead { padding-block: 44px 28px; border-bottom: 1px solid var(--line); margin-bottom: 32px; }
+.masthead h1 { margin: 0 0 12px; font-size: 30px; font-weight: 600; letter-spacing: -0.01em; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 20px; color: var(--muted); font-size: 13px; }
+.meta b { color: var(--fg); font-weight: 500; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; }
+@media (min-width: 1080px) { .layout { grid-template-columns: 200px minmax(0, 1fr); gap: 56px; } }
+.toc { display: none; }
+@media (min-width: 1080px) { .toc { display: block; position: sticky; top: calc(env(safe-area-inset-top, 0px) + 24px); align-self: start; font-size: 13.5px; } }
+.toc ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.toc a { display: block; color: var(--muted); padding: 4px 10px; border-left: 2px solid transparent; }
+.toc a:hover { color: var(--fg); text-decoration: none; border-left-color: var(--line); }
+.toc a.on { color: var(--fg); border-left-color: var(--accent); }
+main { min-width: 0; }
+section { padding-block: 8px 40px; }
+section + section { border-top: 1px solid var(--line); padding-top: 36px; }
+h2 { font-size: 22px; font-weight: 600; margin: 0 0 18px; }
+h3 { font-size: 16px; font-weight: 600; margin: 28px 0 10px; }
+.prose { max-width: 78ch; }
+.prose p { margin: 0 0 12px; }
+ul.plain, ol.steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; max-width: 86ch; }
+ul.plain ul { margin-top: 4px; padding-left: 18px; display: grid; gap: 3px; }
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.framed { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+table.grid { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+table.grid th, table.grid td { text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+table.grid th { font-weight: 500; color: var(--muted); font-size: 12.5px; white-space: nowrap; background: var(--sunken); }
+table.grid td.k { font-family: var(--font-mono); font-size: 12.5px; white-space: nowrap; }
+table.grid tr:last-child td { border-bottom: 0; }
+.pill { display: inline-flex; align-items: center; font-size: 12px; font-weight: 500; padding: 1px 9px; border-radius: 999px; white-space: nowrap; color: var(--c, var(--muted)); background: color-mix(in srgb, var(--c, var(--muted)) 13%, transparent); }
+.pill.ok { --c: var(--ok); }
+.pill.pending { --c: var(--pending); }
+.decision { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 4px 16px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.decision:last-child { border-bottom: 0; }
+.decision .id { font-family: var(--font-mono); font-size: 13px; color: var(--muted); padding-top: 2px; }
+.decision h4 { margin: 0 0 4px; font-size: 15px; font-weight: 600; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.decision p { margin: 0; max-width: 82ch; }
+.decision ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 3px; max-width: 82ch; }
+pre.code { margin: 0; padding: 14px 16px; background: var(--sunken); border-radius: 8px; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; overflow-x: auto; }
+.tbl { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; margin-bottom: 20px; }
+.tbl > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; padding: 14px 16px 4px; }
+.tbl .tname { font-family: var(--font-mono); font-size: 15px; font-weight: 500; }
+.tbl .tdesc { margin: 0; padding: 0 16px 12px; color: var(--muted); font-size: 13.5px; max-width: 90ch; }
+.tbl table.grid { border-top: 1px solid var(--line); }
+.tbl table.grid td:nth-child(2) { font-family: var(--font-mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+.tbl .foot { padding: 10px 16px 12px; border-top: 1px solid var(--line); font-family: var(--font-mono); font-size: 12px; display: grid; gap: 3px; }
+.api { border-bottom: 1px solid var(--line); padding: 12px 16px; display: grid; gap: 6px; }
+.api:last-child { border-bottom: 0; }
+.api .line { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 2px 12px; align-items: baseline; }
+.m { font-family: var(--font-mono); font-size: 12px; font-weight: 500; color: var(--c); }
+.m-GET { --c: var(--get); } .m-POST { --c: var(--post); } .m-PUT { --c: var(--put); } .m-DELETE { --c: var(--del); }
+.apath { font-family: var(--font-mono); font-size: 13px; overflow-wrap: anywhere; }
+.api .sum { font-size: 14px; }
+.api dl { margin: 0 0 0 74px; display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
+@media (max-width: 700px) { .api dl { margin-left: 0; } }
+.api dt { color: var(--muted); }
+.api dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.apigroup { margin-bottom: 26px; }
+.apigroup h3 { margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="masthead">
+    <h1>AgentOS 数据集成设计</h1>
+    <div class="meta">
+      <span><b>v0.5 · D1～D4</b> · 2026-12-02</span>
+      <span>参考 <code>OpenOntology/backend/app/data_channel</code></span>
+      <span>计划 <code>console/docs/data-integration-plan.html</code></span>
+      <span>前端 <code>console/src/http/data-integration</code></span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="toc" aria-label="目录">
+      <ol>
+        <li><a href="#scope">范围</a></li>
+        <li><a href="#decisions">关键决策</a></li>
+        <li><a href="#infra">基础设施</a></li>
+        <li><a href="#contract">字段契约</a></li>
+        <li><a href="#flows">主流程</a></li>
+        <li><a href="#tables">库表</a></li>
+        <li><a href="#apis">接口</a></li>
+        <li><a href="#curated">D2 成品数据集</a></li>
+        <li><a href="#pipelines">D3 数据流水线</a></li>
+        <li><a href="#tasks">D4 数据任务池</a></li>
+        <li><a href="#diff">与参考项目的差异</a></li>
+        <li><a href="#phases">分期</a></li>
+      </ol>
+    </nav>
+
+    <main>
+      <section id="scope">
+        <h2>范围</h2>
+        <div class="prose">
+          <p>复刻参考项目「数据集成」菜单：数据资产湖、数据流水线、数据任务池。本稿按期补充，当前写到 <b>D1：资产湖 · 人工数据集</b>，包括导入、建空表、上传新版本、在线编辑、声明主键、导出、删除、外部分享与审批，以及它们依赖的 NATS 派发和 MinIO 对象存储。</p>
+          <p>代码落在已有的 <code>dataset</code> 域；NATS 与 MinIO 客户端放在 <code>core</code>，和 Redis 客户端同级。数据集版本事件与本体自动灌入沿用 <code>docs/ontology-design.html</code> 的链路，不变。</p>
+        </div>
+      </section>
+
+      <section id="decisions">
+        <h2>关键决策</h2>
+        <div class="decision"><div class="id">I1</div><div>
+          <h4>导入任务状态存数据库，原始文件存 MinIO <span class="pill ok">已定</span></h4>
+          <p>参考把任务状态写在本地目录的 status.json，原始文件放本地磁盘。AgentOS 的 API 进程可能多副本，消费者不一定和接收上传的进程在同一台机器，所以状态放 <code>dataset_import_jobs</code> 表，原始文件放 MinIO <code>imports/{job_id}/source.{ext}</code>。任务完成后删除原始文件；失败的任务保留文件，便于改字段后重提。</p>
+        </div></div>
+        <div class="decision"><div class="id">I2</div><div>
+          <h4>NATS 用独立 stream 与主题前缀 <span class="pill ok">已定</span></h4>
+          <p>stream <code>AGENTOS_DATA</code>（工作队列保留策略、7 天兜底、10 分钟 Msg-Id 去重），主题统一为 <code>{AGENTOS_NATS_SUBJECT_PREFIX}.{name}</code>。本机 NATS 与参考项目共用，参考的 <code>PIPELINE_TASKS</code> 不受影响。</p>
+        </div></div>
+        <div class="decision"><div class="id">I3</div><div>
+          <h4>版本内容沿用 Parquet <span class="pill ok">已定</span></h4>
+          <p>参考的人工数据集版本按来源存 JSON 或 CSV。AgentOS 已有的人工数据集一律存全字符串 Parquet（<code>dataset/actions.py</code>），本体试跑与灌入按它读取，这里不改。列类型在列定义里，读取时再转换。</p>
+        </div></div>
+        <div class="decision"><div class="id">I4</div><div>
+          <h4>写锁不等待 <span class="pill ok">已定</span></h4>
+          <p>参考的写锁最多等 30 秒，超时返回 423。AgentOS 的 <code>dataset_write_locks</code> 拿不到锁立即返回 409「数据集正在写入新版本，请稍后重试」，长事务不在请求里阻塞。</p>
+        </div></div>
+        <div class="decision"><div class="id">I5</div><div>
+          <h4>权限按工作区角色 <span class="pill ok">已定</span></h4>
+          <p>参考按 admin / editor / viewer 和菜单权限控制。AgentOS 工作区成员都能读写人工数据集；删除数据集要工作区管理员（owner、admin）；吊销分享要创建者或管理员；非管理员只看得到自己建的分享。</p>
+        </div></div>
+        <div class="decision"><div class="id">I6</div><div>
+          <h4>分享令牌加密密钥由 JWT 密钥派生 <span class="pill ok">已定</span></h4>
+          <p>令牌 <code>secrets.token_urlsafe(32)</code>，库里存 SHA-256 作查找键，另存 Fernet 加密副本供列表回显链接。Fernet 密钥取 <code>sha256("dataset-share:" + jwt_secret_key)</code> 的 urlsafe base64，不新增配置；JWT 密钥轮换后旧链接仍可用，只是列表里无法回显原地址（照参考提示停用重建）。</p>
+        </div></div>
+        <div class="decision"><div class="id">I7</div><div>
+          <h4>旧版本不清理 <span class="pill ok">已定</span></h4>
+          <p>参考每个数据集只保留最近 5 个版本。AgentOS 的数据集版本被本体试跑钉住、被事实的 <code>source_dataset_version_id</code> 引用，清理会断血缘，所以不清理。</p>
+        </div></div>
+        <div class="decision"><div class="id">I8</div><div>
+          <h4>映射绑定按草稿和当前发布判断 <span class="pill ok">已定</span></h4>
+          <p>参考查映射定义表。AgentOS 的映射在版本快照里，「被绑定」指工作区内未删除本体的可编辑草稿（editing、trial_ready）或当前发布的快照引用了该数据集：对象映射的 <code>curated_dataset_id</code>，关系映射的源、目标、边三个数据集。删除守卫和主键锁定都用这个口径；在线编辑禁止改主键只看对象映射，和参考一致。</p>
+        </div></div>
+      </section>
+
+      <section id="infra">
+        <h2>基础设施</h2>
+        <h3><code>core/task_queue.py</code> · NATS JetStream</h3>
+        <ul class="plain">
+          <li><code>publish(name, payload, msg_id)</code>：懒连接，首次发布时确保 stream 存在（已存在则合并主题、核对保留策略）；带 <code>Nats-Msg-Id</code> 去重。未配置或发布失败抛 <code>TaskQueueUnavailable</code>，调用方转成 503。只在事务提交之后调用。</li>
+          <li><code>start_consumers(specs)</code>：每个主题一个 durable pull 消费者，后台循环 <code>fetch(1)</code>；处理函数正常返回即 ack（业务失败由处理函数自己写失败状态），抛异常则 <code>nak(delay=5)</code> 重投。连接断开时退避重连，不影响 API 启动。</li>
+          <li><code>stop_consumers()</code>：lifespan 收尾时取消循环、关闭连接。</li>
+          <li>第一个主题 <code>dataset.import</code>，durable <code>agentos-dataset-import</code>，消息 <code>{"job_id": "…", "kind": "inspect" | "commit"}</code>，Msg-Id <code>dataset.import:{job_id}:{kind}:{time_ns}</code>。</li>
+        </ul>
+        <h3><code>core/object_storage.py</code> · MinIO</h3>
+        <ul class="plain">
+          <li>四项配置（端点、access key、secret key、桶）缺一即未配置，抛 <code>ObjectStorageUnavailable</code>，调用方转成 503。</li>
+          <li><code>put_object</code>、<code>get_object</code>、<code>remove_object</code>；同步 SDK 经 <code>asyncio.to_thread</code> 调用；首次使用时建桶。</li>
+          <li>对象键前缀：<code>imports/</code>（D1）、<code>dry-runs/</code> 与 <code>file-assets/</code>（D3）。</li>
+        </ul>
+        <h3>进程</h3>
+        <p class="prose">API 进程 lifespan 在配置了 NATS 时启动数据集导入消费者；没配置时跳过并记一条日志，导入接口返回 503。</p>
+      </section>
+
+      <section id="contract">
+        <h2>字段契约</h2>
+        <div class="prose"><p>人工数据集的列定义存在 <code>datasets.columns</code>，每列一个对象。D1 给它加 <code>source_key</code>（原始表头）。旧数据缺这个键时按 <code>name</code> 处理。</p></div>
+        <pre class="code">{"name": "device_name",        <span>// 字段标识 ^[a-z][a-z0-9_]*$，唯一</span>
+ "display_name": "设备名称",   <span>// 中文名；导入时缺省为原始表头，空表缺省为字段标识</span>
+ "source_key": "设备名称",     <span>// 原始表头；空表必须等于字段标识</span>
+ "type": "string",             <span>// string integer float boolean timestamp json</span>
+ "nullable": true,             <span>// 主键列恒为 false</span>
+ "is_primary_key": false}</pre>
+        <h3>取值校验（照参考 <code>_cell_type_ok</code>）</h3>
+        <ul class="plain">
+          <li>空值（缺失或空白串）一律放行，非空约束另行检查。</li>
+          <li>integer：去掉千分位逗号后能被 <code>int()</code> 解析；float：同理能被 <code>float()</code> 解析；boolean：<code>true/false/yes/no/1/0</code>（不区分大小写）。</li>
+          <li>timestamp：前缀匹配 <code>YYYY[-/]M[-/]D</code>、<code>M[-/]D[-/]YYYY</code>、8 位数字或 <code>YYYY-MM-DD[T ]HH:MM</code>。</li>
+          <li>json：能被 <code>json.loads</code> 解析；string 恒通过。</li>
+          <li>报错 <code>数据集「{name}」类型校验未通过：列「{col}」的值「{v}」不符合声明类型 {type}（{中文}）；…。请修正后再保存</code>，最多列 5 条。</li>
+        </ul>
+        <h3>表头匹配</h3>
+        <ul class="plain">
+          <li>导入提交：文件表头必须与各列 <code>source_key</code> 完全一致（含顺序）。</li>
+          <li>上传新版本：文件表头等于 <code>source_key</code> 列表或字段标识列表之一（含顺序），不允许混用、增删或调换。</li>
+          <li>通过后行按定义顺序改写为 <code>{字段标识: 值}</code>，再做非空、类型、主键三项校验。</li>
+        </ul>
+        <h3>类型推断（导入解析）</h3>
+        <p class="prose">照参考：取前 50 行每列第一个非空值定候选类型（日期 → 布尔 → 整数 → 小数 → 文本），再用这 50 行的全部非空值验证，不满足就按 布尔 → 整数 → 小数 → 文本 降级。</p>
+      </section>
+
+      <section id="flows">
+        <h2>主流程</h2>
+        <h3>导入文件建数据集</h3>
+        <ol class="steps">
+          <li><code>POST /datasets/imports</code>：校验扩展名 csv/xlsx/xls 与大小 → 原始文件写 MinIO → 写任务行（queued，progress 5，「文件上传完成，等待后台解析」）→ 提交后发布 <code>inspect</code>。发布失败时把任务置为 failed（「后台任务投递失败」/「后台任务通道不可用」）并返回 503。</li>
+          <li>消费者 <code>inspect</code>：parsing 15「正在读取上传文件」→ 35「正在解析全部数据行」→ 85「正在识别字段与生成预览」→ ready 100「表格解析完成」，写入 sheet_name、rowcount、columns（name、type）、preview_rows（前 200 行）。失败写 failed「表格解析失败」。</li>
+          <li><code>POST /datasets/imports/{job_id}/commit</code>：状态须为 ready，或 failed 且已解析出列；同步校验字段契约 → 保存提交内容，import_queued 5「字段设置已确认，等待后台导入」→ 发布 <code>commit</code>。</li>
+          <li>消费者 <code>commit</code>：importing 15「正在读取字段设置与源文件」→ 40「正在解析并校验全部数据」→ 75「数据校验通过，正在创建数据集」→ 90「正在保存数据集首个版本」→ completed 100「数据集创建完成」，写 result 并删除原始文件。失败写 failed「数据集创建失败」，保留解析结果，可改字段后重提。</li>
+        </ol>
+        <h3>上传新版本 / 在线编辑 / 分享审批</h3>
+        <ol class="steps">
+          <li>写脚本拿写锁（拿不到即 409）。</li>
+          <li>读脚本取最新版本内容与契约；动作层解码 Parquet、解析文件或应用编辑、按契约校验、编码 Parquet。</li>
+          <li>写脚本复核基线版本与映射绑定，写新版本和 <code>version_published</code> 事件并释放写锁；分享审批在同一事务把变更置为 approved。</li>
+          <li>任何一步失败都释放写锁。</li>
+        </ol>
+        <h3>在线编辑的校验顺序（照参考 edit_service）</h3>
+        <ol class="steps">
+          <li>三个数组全空：「没有任何修改」。基线版本不是最新：409「数据已更新到 v{latest}（你正在编辑的是 v{base}），请刷新后重新修改」。</li>
+          <li>有修改或删除但没有主键：「修改/删除行需要先声明主键契约（用于定位行并保证身份稳定）；未声明主键时仅支持新增行」。</li>
+          <li>被对象映射绑定且修改了主键值：409 <code>mapped_primary_key_rekey_forbidden</code>。</li>
+          <li>逐条应用修改、删除、新增（未知列、缺定位值、找不到行各有原文报错）；主键值不允许修改；非空、类型、主键唯一校验。</li>
+        </ol>
+      </section>
+
+      <section id="tables">
+        <h2>库表</h2>
+        <p class="prose">迁移 <code>0048_dataset_manual_lake</code>。三张新表都继承 Base 的审计与软删除字段（<code>created_at</code>、<code>updated_at</code>、<code>is_deleted</code>、<code>deleted_at</code>）。</p>
+
+        <div class="tbl">
+          <header><span class="tname">dataset_import_jobs</span><span>数据集导入任务</span></header>
+          <p class="tdesc">一次上传一个任务；消费者按 id 认领处理。</p>
+          <div class="scroll"><table class="grid">
+            <thead><tr><th>列</th><th>类型</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>id</td><td>VARCHAR(36) PK</td><td>任务 ID（uuid4）</td></tr>
+              <tr><td>workspace_id</td><td>BIGINT → workspaces · CASCADE</td><td>所属工作区</td></tr>
+              <tr><td>owner_user_id</td><td>BIGINT → users · CASCADE</td><td>上传者；只有本人能查询、提交</td></tr>
+              <tr><td>filename</td><td>VARCHAR(255)</td><td>原始文件名</td></tr>
+              <tr><td>extension</td><td>VARCHAR(8)</td><td>csv / xlsx / xls</td></tr>
+              <tr><td>file_size</td><td>BIGINT</td><td>字节数</td></tr>
+              <tr><td>object_key</td><td>VARCHAR(255) NULL</td><td>MinIO 对象键；完成后清空</td></tr>
+              <tr><td>status</td><td>VARCHAR(16)</td><td>queued / parsing / ready / import_queued / importing / completed / failed</td></tr>
+              <tr><td>progress</td><td>INTEGER</td><td>0～100</td></tr>
+              <tr><td>phase</td><td>VARCHAR(100)</td><td>阶段文案</td></tr>
+              <tr><td>error</td><td>TEXT NULL</td><td>失败原因</td></tr>
+              <tr><td>sheet_name</td><td>VARCHAR(100) NULL</td><td>工作表名；CSV 为「CSV」</td></tr>
+              <tr><td>rowcount</td><td>INTEGER NULL</td><td>全量行数</td></tr>
+              <tr><td>columns</td><td>JSONB</td><td>解析出的 <code>[{name, type}]</code></td></tr>
+              <tr><td>preview_rows</td><td>JSONB</td><td>前 200 行，<code>{原始表头: 文本}</code></td></tr>
+              <tr><td>request</td><td>JSONB NULL</td><td>最近一次提交的字段设置</td></tr>
+              <tr><td>result</td><td>JSONB NULL</td><td>完成后的数据集摘要</td></tr>
+              <tr><td>dataset_id</td><td>BIGINT → datasets · SET NULL · NULL</td><td>创建出的数据集</td></tr>
+            </tbody>
+          </table></div>
+          <div class="foot"><span>INDEX (workspace_id, owner_user_id)</span><span>CHECK status IN (…)</span></div>
+        </div>
+
+        <div class="tbl">
+          <header><span class="tname">dataset_shares</span><span>人工数据集分享链接</span></header>
+          <p class="tdesc">一行一个链接；吊销只写 revoked_at。</p>
+          <div class="scroll"><table class="grid">
+            <thead><tr><th>列</th><th>类型</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>id</td><td>BIGINT PK</td><td>分享 ID</td></tr>
+              <tr><td>dataset_id</td><td>BIGINT → datasets · CASCADE</td><td>数据集</td></tr>
+              <tr><td>token_hash</td><td>VARCHAR(64) UNIQUE</td><td>令牌 SHA-256，公开接口的查找键</td></tr>
+              <tr><td>token_encrypted</td><td>TEXT</td><td>Fernet 加密的令牌，列表回显用</td></tr>
+              <tr><td>permission</td><td>VARCHAR(8)</td><td>view / edit</td></tr>
+              <tr><td>label</td><td>VARCHAR(200)</td><td>备注</td></tr>
+              <tr><td>created_by_user_id</td><td>BIGINT → users · SET NULL · NULL</td><td>创建者</td></tr>
+              <tr><td>expires_at</td><td>TIMESTAMPTZ NULL</td><td>到期时间；空表示长期有效</td></tr>
+              <tr><td>revoked_at</td><td>TIMESTAMPTZ NULL</td><td>停用时间</td></tr>
+            </tbody>
+          </table></div>
+          <div class="foot"><span>INDEX (dataset_id)</span><span>CHECK permission IN ('view', 'edit')</span></div>
+        </div>
+
+        <div class="tbl">
+          <header><span class="tname">dataset_share_changes</span><span>外部提交的修改</span></header>
+          <p class="tdesc">外部维护者经 edit 链接提交，审批通过才生成新版本。submitted_at 即 created_at。</p>
+          <div class="scroll"><table class="grid">
+            <thead><tr><th>列</th><th>类型</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>id</td><td>BIGINT PK</td><td>变更 ID</td></tr>
+              <tr><td>share_id</td><td>BIGINT → dataset_shares · CASCADE</td><td>来源链接</td></tr>
+              <tr><td>dataset_id</td><td>BIGINT → datasets · CASCADE</td><td>数据集</td></tr>
+              <tr><td>base_version_no</td><td>INTEGER</td><td>提交时看到的版本</td></tr>
+              <tr><td>edits</td><td>JSONB</td><td><code>{base_version_no, updates, inserts, deletes}</code></td></tr>
+              <tr><td>summary</td><td>JSONB</td><td><code>{updated, inserted, deleted, result_rows}</code></td></tr>
+              <tr><td>status</td><td>VARCHAR(16)</td><td>pending / approved / rejected</td></tr>
+              <tr><td>review_comment</td><td>TEXT</td><td>审批意见；驳回必填</td></tr>
+              <tr><td>reviewed_by_user_id</td><td>BIGINT → users · SET NULL · NULL</td><td>审批人</td></tr>
+              <tr><td>reviewed_at</td><td>TIMESTAMPTZ NULL</td><td>审批时间</td></tr>
+              <tr><td>applied_version_no</td><td>INTEGER NULL</td><td>通过后生成的版本号</td></tr>
+            </tbody>
+          </table></div>
+          <div class="foot"><span>INDEX (dataset_id, status)</span><span>INDEX (share_id)</span><span>UNIQUE (share_id) WHERE status = 'pending'  -- 每个链接同时只有一份待审批</span><span>CHECK status IN (…)</span></div>
+        </div>
+      </section>
+
+      <section id="apis">
+        <h2>接口</h2>
+        <div class="prose"><p>都在 <code>/api</code> 下，响应外壳 <code>{data, error, request_id}</code>，导出接口返回文件。ID 为整数，导入任务 ID 为 uuid 字符串。业务错误码：<code>dataset_not_found</code> 404、<code>validation_failed</code> 422、<code>conflict</code> 409、<code>dataset_permission_denied</code> 403、<code>task_queue_unavailable</code> 与 <code>object_storage_unavailable</code> 503。</p></div>
+
+        <div class="apigroup">
+          <h3>数据集 <code>/api/datasets</code></h3>
+          <div class="framed">
+            <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/datasets?source=&amp;search=&amp;sort_by=&amp;page=&amp;page_size=</span></div>
+              <div class="sum">非成品数据集分页。<code>source=manual</code> 表示人工（upload 与 manual）；<code>search</code> 按名称模糊匹配；<code>sort_by</code> 取 created_at 或 updated_at（缺省），倒序。</div>
+              <dl><dt>返回</dt><dd><code>{items: DatasetOverviewItem[], total, page, page_size}</code>，item 字段不变。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/datasets/imports</span></div>
+              <div class="sum">上传表格，异步解析。multipart 字段 <code>file</code>，csv/xlsx/xls，不超过 <code>dataset_upload_max_bytes</code>（200 MB）。</div>
+              <dl><dt>返回</dt><dd><code>DatasetImportJob</code></dd><dt>错误</dt><dd>422「在线新建表格仅支持 CSV、XLSX 或 XLS 文件」「文件超过大小限制 200MB」；503 MinIO 或 NATS 不可用。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/datasets/imports/{job_id}</span></div>
+              <div class="sum">查询导入进度（前端每 1.2 秒轮询）。</div>
+              <dl><dt>返回</dt><dd><code>DatasetImportJob {job_id, status, progress, phase, error, filename, file_size, sheet_name, rowcount, columns: [{name, type}], preview_rows, result, created_at, updated_at}</code></dd><dt>错误</dt><dd>404「导入任务不存在或已被清理」；403「无权访问该导入任务」。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/datasets/imports/{job_id}/commit</span></div>
+              <div class="sum">确认字段契约，异步导入。</div>
+              <dl><dt>请求</dt><dd><code>CreateTableRequest {name, columns: [{name, source_key, display_name, type, nullable}], primary_key: "a,b"}</code></dd><dt>返回</dt><dd><code>DatasetImportJob</code>；完成后 <code>result = {id, name, kind, columns, primary_key, version_no, rowcount, source: "upload"}</code></dd><dt>错误</dt><dd>409「导入任务当前状态为 {status}，不能提交」；422 字段契约报错。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/datasets/create-table</span></div>
+              <div class="sum">直接定义空表，v1 零行。</div>
+              <dl><dt>请求</dt><dd><code>CreateTableRequest</code>（<code>source_key</code> 必须等于 <code>name</code>）</dd><dt>返回</dt><dd><code>{id, name, kind, columns: [字段标识], primary_key, version_no: 1, rowcount: 0, source: "manual"}</code></dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/datasets/{id}/upload</span></div>
+              <div class="sum">人工数据集上传新版本。multipart 字段 <code>file</code>，csv/xlsx/xls/json。</div>
+              <dl><dt>返回</dt><dd><code>{dataset_id, dataset_name, version_no, rowcount, columns_added: [], columns_removed: [], consumers}</code></dd><dt>错误</dt><dd>422「成品数据集由流水线生成，不支持手动上传数据」、表头不一致、校验失败；409 写锁占用。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-PUT">PUT</span><span class="apath">/datasets/{id}/contract</span></div>
+              <div class="sum">声明主键，全量校验，不出新版本。</div>
+              <dl><dt>请求</dt><dd><code>{primary_key: "a,b"}</code></dd><dt>返回</dt><dd><code>{dataset_id, primary_key, rows_validated}</code></dd><dt>错误</dt><dd>422「主键不能为空（支持逗号分隔的复合主键）」、主键三校验；409 被映射绑定时主键已锁定。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/datasets/{id}/rows/edit</span></div>
+              <div class="sum">在线编辑，生成新版本。</div>
+              <dl><dt>请求</dt><dd><code>{base_version_no, updates: [{key, values}], inserts: [{values}], deletes: [{key}]}</code></dd><dt>返回</dt><dd><code>{dataset_id, version_no, rowcount, updated, inserted, deleted}</code></dd><dt>错误</dt><dd>409 版本冲突（<code>details.current_version_no</code>）、改映射主键；422 校验失败。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/datasets/{id}/preview?limit=&amp;offset=</span></div>
+              <div class="sum">最新版本分页，limit 上限放宽到 1000。返回新增 <code>offset</code>、<code>limit</code>。</div></div>
+            <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/datasets/{id}/export?format=csv|xlsx</span></div>
+              <div class="sum">导出人工数据集最新版本，列为字段标识。CSV 带 BOM；XLSX 工作表名「数据」。文件名 <code>{名称}.{format}</code>（去掉 <code>\/:*?"&lt;&gt;|</code>，空则「人工数据集」）。</div></div>
+            <div class="api"><div class="line"><span class="m m-DELETE">DELETE</span><span class="apath">/datasets/{id}</span></div>
+              <div class="sum">删除人工数据集（工作区管理员）。被流水线或本体映射引用时拒绝，没有强制删除。</div>
+              <dl><dt>返回</dt><dd><code>{status: "deleted", id}</code></dd><dt>错误</dt><dd>403「删除数据集需要管理员权限」；422「成品数据集请在资产湖「成品数据集」中删除」；409「数据集被 {n} 条流水线、{m} 个本体映射引用，删除后这些流水线将无法运行、本体投影将断源」，<code>details = {consumers: [{id, name, status}], mappings: [{ontology_id, ontology_name, mapping_id, kind, name}]}</code>。</dd></dl></div>
+          </div>
+        </div>
+
+        <div class="apigroup">
+          <h3>分享管理 <code>/api/manual-dataset-sharing</code></h3>
+          <div class="framed">
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/manual-dataset-sharing/{dataset_id}/shares</span></div>
+              <div class="sum">生成分享链接。</div>
+              <dl><dt>请求</dt><dd><code>{permission: "view" | "edit", label, expires_in_days: 1～365 | null}</code>，缺省 view、30 天</dd><dt>返回</dt><dd><code>{id, token, permission, dataset_name, expires_at}</code>（令牌明文只在这里返回）</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/manual-dataset-sharing/{dataset_id}/shares</span></div>
+              <div class="sum">分享列表，按创建时间倒序；非管理员只看到自己建的。</div>
+              <dl><dt>返回</dt><dd><code>[{id, token | null, permission, label, expires_at, revoked_at, created_at}]</code></dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-DELETE">DELETE</span><span class="apath">/manual-dataset-sharing/shares/{share_id}</span></div>
+              <div class="sum">停用链接（幂等）。</div>
+              <dl><dt>返回</dt><dd><code>{status: "revoked", id}</code></dd><dt>错误</dt><dd>403「仅分享创建者或管理员可以吊销分享」。</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/manual-dataset-sharing/changes?dataset_id=&amp;status=&amp;search=&amp;page=&amp;page_size=</span></div>
+              <div class="sum">审批任务分页，按提交时间倒序；<code>search</code> 匹配数据集名或分享备注；page_size 1～100，缺省 10。</div>
+              <dl><dt>返回</dt><dd><code>{items: [{id, dataset_id, base_version_no, status, summary, review_comment, submitted_at, reviewed_at, applied_version_no, dataset_name, share_label, permission, edits}], total, page, page_size}</code></dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/manual-dataset-sharing/changes/{change_id}/review</span></div>
+              <div class="sum">批准或驳回。批准时按当时最新版本复核并生成新版本。</div>
+              <dl><dt>请求</dt><dd><code>{decision: "approve" | "reject", comment}</code></dd><dt>错误</dt><dd>422「驳回时必须填写具体原因」；409「该任务已是 {status} 状态，不能重复审批」「该数据集已更新到 v{cur}，外部修改基于 v{base}。为避免覆盖新数据，请驳回并让维护者刷新后重新提交。」</dd></dl></div>
+          </div>
+        </div>
+
+        <div class="apigroup">
+          <h3>公开分享 <code>/api/public/manual-datasets</code>（免登录）</h3>
+          <div class="framed">
+            <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/public/manual-datasets/{token}?offset=&amp;limit=</span></div>
+              <div class="sum">按令牌读最新版本，limit 1～500，缺省 50。不存在、已停用、已过期都返回 404「分享链接不存在或已失效」。</div>
+              <dl><dt>返回</dt><dd><code>{dataset: {id, name, version_no, total_rows, columns, column_types, column_meta: {列: {display_name, nullable}}, primary_key, rows}, share: {permission, label, expires_at}, changes}</code>；edit 链接带本链接最近 20 条提交</dd></dl></div>
+            <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/public/manual-datasets/{token}/changes</span></div>
+              <div class="sum">edit 链接提交修改，预演校验通过后生成待审批变更。</div>
+              <dl><dt>请求</dt><dd>同 rows/edit</dd><dt>错误</dt><dd>403「该分享链接仅支持查看，不能提交修改」；422「没有任何修改」「单次最多提交 1000 行修改，请分批维护」；409「数据已更新到 v{n}，请刷新页面后重新修改」「已有一份修改正在审批，请等待审批完成后再提交」。</dd></dl></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="curated">
+        <h2>D2 成品数据集</h2>
+        <div class="prose"><p>成品数据集的审核、行级修正、差异视图、导出、删除与迁移到人工数据集。路径照参考放在 <code>/api/curated</code>；原 <code>GET /api/datasets/curated</code> 并入 <code>GET /api/curated</code>（不分页时返回数组），原一步审核接口 <code>POST /api/datasets/{id}/versions/{vid}/review</code> 删除。</p></div>
+
+        <h3>决策</h3>
+        <div class="decision"><div class="id">R1</div><div>
+          <h4>审核记录就是版本 <span class="pill ok">已定</span></h4>
+          <p>参考另建审核表，但一个版本最多一条有效审核、决定后不能重开。AgentOS 的 <code>dataset_versions</code> 已有审核状态、审核人、意见与时间，本体也按它判断「已批准」，所以 <code>review_id</code> 直接用版本 ID：<code>pending_review</code> 即待审核，批准、驳回写在版本行上。审核所对应的版本不再是最新版本时即「过期」，所有写操作拒绝。</p>
+        </div></div>
+        <div class="decision"><div class="id">R2</div><div>
+          <h4>行级修正在批准时写进物理表与变更集 <span class="pill ok">已定</span></h4>
+          <p>参考把修正存在单独的表里，读取时再叠加，每个读取方（预览、导出、本体灌入、迁移）都要记得叠加。AgentOS 把修正追加写进 <code>dataset_review_edits</code>；批准时（版本必然是最新版本）把修正 upsert 进 <code>lake.ds_{id}</code>，同时写进该版本的变更集（已在变更集里的行改 new_row，否则补一条 updated），并重算校验和。这样所有读取方读到的就是批准后的数据，按变更集倒推历史版本也仍然正确。待审核期间，差异视图在内存里叠加已保存的修正，所以「审核影响」确实包含人工修正。</p>
+        </div></div>
+        <div class="decision"><div class="id">R3</div><div>
+          <h4>差异相对上一已批准版本 <span class="pill ok">已定</span></h4>
+          <p>参考后端取紧邻的上一版本，与它自己前端文案「上一已批准版本」不一致，按参考缺陷修：取版本号更小的最近一个已批准版本。若它恰好是紧邻的上一版本，审核影响直接取本版本的变更集（每类样本 200 行）；否则（中间有被驳回或未审的版本，或者没有已批准版本）在内存里整表比较。</p>
+        </div></div>
+        <div class="decision"><div class="id">R4</div><div>
+          <h4>迁移只拷最新已批准版本 <span class="pill ok">已定</span></h4>
+          <p>参考迁移时读最新版本，未审核甚至已驳回的数据也能拷出去，按参考缺陷修。任务状态存 <code>dataset_migration_jobs</code>，经 NATS 主题 <code>dataset.migrate</code> 异步执行；副本名「{源名}（人工副本）」，重名时依次加「 2」「 3」。字段契约（类型、中文名、主键）带过去，原始表头等于字段标识。</p>
+        </div></div>
+        <div class="decision"><div class="id">R5</div><div>
+          <h4>权限 <span class="pill ok">已定</span></h4>
+          <p>批准、驳回、删除要工作区管理员；发起审核、保存修正、提交迁移成员即可。数据任务筛选（<code>task_id</code>）D4 有任务池后再加。</p>
+        </div></div>
+
+        <h3>库表（迁移 <code>0049_dataset_curated_review</code>）</h3>
+        <div class="tbl">
+          <header><span class="tname">dataset_review_edits</span><span>成品数据集审核中的行级修正</span></header>
+          <p class="tdesc">只追加；同一单元格多次保存以最后一条为准。批准时写进物理表与变更集，驳回时留作审计。</p>
+          <div class="scroll"><table class="grid">
+            <thead><tr><th>列</th><th>类型</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>id</td><td>BIGINT PK</td><td>修正ID</td></tr>
+              <tr><td>dataset_id</td><td>BIGINT → datasets · CASCADE</td><td>数据集</td></tr>
+              <tr><td>dataset_version_id</td><td>BIGINT → dataset_versions · CASCADE</td><td>审核的版本（即 review_id）</td></tr>
+              <tr><td>row_pk</td><td>TEXT</td><td>行主键：单主键为值本身，复合主键为紧凑 JSON 数组</td></tr>
+              <tr><td>field_name</td><td>VARCHAR(200)</td><td>字段标识</td></tr>
+              <tr><td>old_value</td><td>TEXT NULL</td><td>客户端看到的原值（只记录不校验）</td></tr>
+              <tr><td>new_value</td><td>TEXT NULL</td><td>新值</td></tr>
+              <tr><td>edited_by_user_id</td><td>BIGINT → users · SET NULL · NULL</td><td>修改人</td></tr>
+            </tbody>
+          </table></div>
+          <div class="foot"><span>INDEX (dataset_version_id, id)</span></div>
+        </div>
+        <div class="tbl">
+          <header><span class="tname">dataset_migration_jobs</span><span>成品数据集迁移到人工数据集的任务</span></header>
+          <div class="scroll"><table class="grid">
+            <thead><tr><th>列</th><th>类型</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>id</td><td>VARCHAR(36) PK</td><td>任务ID（uuid4）</td></tr>
+              <tr><td>workspace_id</td><td>BIGINT → workspaces · CASCADE</td><td>工作区</td></tr>
+              <tr><td>owner_user_id</td><td>BIGINT → users · CASCADE</td><td>提交人；列表只看自己的任务</td></tr>
+              <tr><td>source_dataset_id</td><td>BIGINT → datasets · SET NULL · NULL</td><td>源成品数据集</td></tr>
+              <tr><td>source_dataset_name</td><td>VARCHAR(200)</td><td>源名称（源被删后仍可显示）</td></tr>
+              <tr><td>target_name</td><td>VARCHAR(220)</td><td>副本名称</td></tr>
+              <tr><td>status</td><td>VARCHAR(16)</td><td>queued / running / completed / failed</td></tr>
+              <tr><td>progress</td><td>INTEGER</td><td>0～100</td></tr>
+              <tr><td>phase</td><td>VARCHAR(100)</td><td>阶段文案</td></tr>
+              <tr><td>error</td><td>TEXT NULL</td><td>失败原因</td></tr>
+              <tr><td>result</td><td>JSONB NULL</td><td>完成后的副本摘要</td></tr>
+              <tr><td>dataset_id</td><td>BIGINT → datasets · SET NULL · NULL</td><td>生成的人工数据集</td></tr>
+            </tbody>
+          </table></div>
+          <div class="foot"><span>INDEX (workspace_id, owner_user_id, created_at)</span></div>
+        </div>
+
+        <h3>接口</h3>
+        <div class="framed">
+          <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/curated?paginated=&amp;pipeline=&amp;status=&amp;page=&amp;page_size=</span></div>
+            <div class="sum">成品数据集。<code>paginated=true</code> 返回 <code>{items, total, page, page_size}</code>，否则返回数组。<code>pipeline</code> 可传流水线 ID 或名称；<code>status</code> 取 <code>pending_review</code>、<code>reviewed</code>（已批准与已驳回）或具体状态。按更新时间倒序。</div>
+            <dl><dt>item</dt><dd><code>{id, name, status: approved | pending_review | rejected, row_count, quality_score, primary_key, producer_pipeline_id, output_key, has_review_evidence, created_at, updated_at}</code></dd></dl></div>
+          <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/curated/{id}</span></div><div class="sum">单个成品数据集，字段同上。</div></div>
+          <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/curated/{id}/review-diff?limit=&amp;offset=&amp;review_id=</span></div>
+            <div class="sum">审核视图数据。缺省审核最新版本；limit 1～1000，缺省 200。</div>
+            <dl><dt>返回</dt><dd><code>{pk, row_pk_encoding: "plain-string" | "json-array", current_row_pks, current: {version_no, dataset_version_id, total, rows, offset, limit, has_more}, previous: {version_no, total, rows, offset, limit, has_more}, delta: {keyed_by, total_before, total_after, added_count, updated_count, deleted_count, unchanged_count, added_sample, updated_sample: [{before, after}], deleted_sample, sample_truncated} | null, review: {id, dataset_version_id, status: pending | approved | rejected, stale, latest_dataset_version_id, latest_version_no}}</code>。current 叠加了该版本已保存、尚未批准的修正；previous 是上一已批准版本，没有时 version_no 为 null。</dd></dl></div>
+          <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/curated/{id}/reviews</span></div>
+            <div class="sum">发起（或复用）对最新版本的审核。</div>
+            <dl><dt>返回</dt><dd><code>{review_id, status: "pending", dataset_version_id}</code></dd><dt>错误</dt><dd>409 <code>review_version_already_decided</code>「当前数据版本 v{n} {已通过|已拒绝}，审核决定不可重开；请由流水线产生新版本后再发起审核。」</dd></dl></div>
+          <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/curated/reviews/{review_id}/edits</span></div>
+            <div class="sum">保存行级修正（整批原子）。</div>
+            <dl><dt>请求</dt><dd><code>{edits: [{row_pk, field_name, old_value, new_value}]}</code>；row_pk 用 review-diff 返回的 current_row_pks</dd><dt>返回</dt><dd><code>{saved}</code></dd><dt>错误</dt><dd>409 <code>review_already_decided</code>、<code>review_version_stale</code>、<code>primary_key_edit_forbidden</code>、<code>review_row_not_found</code>；422 字段为空、<code>review_unknown_field</code>、<code>review_null_forbidden</code>、<code>review_type_mismatch</code>、复合主键格式不对。文案照参考。</dd></dl></div>
+          <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/curated/reviews/{review_id}/approve?notes=</span></div>
+            <div class="sum">批准（工作区管理员）。同一事务写入修正、置为已批准、写 <code>review_approved</code> 事件，由本体 Worker 为开了审核自动灌入的映射执行灌入。</div>
+            <dl><dt>返回</dt><dd><code>{review_id, status: "approved", mapping_dispatch: {status: "queued", event_id, event_status, durable: true}}</code></dd></dl></div>
+          <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/curated/reviews/{review_id}/reject?notes=</span></div>
+            <div class="sum">驳回（工作区管理员），意见可空。返回 <code>{review_id, status: "rejected"}</code>。</div></div>
+          <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/curated/{id}/export?format=csv|xlsx</span></div>
+            <div class="sum">导出最新版本，要求它已批准，否则 409「当前数据版本 v{n} 尚未通过审核，不能用于普通生产导出或进入本体。」/「…已拒绝，仅保留用于审核审计…」。列为字段标识；文件名缺省「成品数据集」。</div></div>
+          <div class="api"><div class="line"><span class="m m-DELETE">DELETE</span><span class="apath">/curated/{id}</span></div>
+            <div class="sum">删除（工作区管理员）：软删除数据集并 DROP 物理表。被流水线或本体映射引用时 409 <code>in_use</code>「该数据集被 {n} 条流水线、{m} 个本体映射引用，请先解除依赖后再删除。」，details 为 <code>{pipelines, mappings}</code>。返回 <code>{status: "deleted", id}</code>。</div></div>
+          <div class="api"><div class="line"><span class="m m-POST">POST</span><span class="apath">/datasets/migrations</span></div>
+            <div class="sum">提交迁移。请求 <code>{curated_dataset_id}</code>；没有已批准版本时 409「该成品数据集尚无已审核通过的版本，不能迁移」；NATS 不可用 503「后台任务通道不可用，迁移任务未投递」。</div>
+            <dl><dt>返回</dt><dd><code>DatasetMigrationJob {job_id, status, progress, phase, error, source_dataset_id, source_dataset_name, target_name, result, created_at, updated_at}</code></dd></dl></div>
+          <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/datasets/migrations?limit=</span></div><div class="sum">当前用户的迁移任务，新的在前，limit 1～100，缺省 20。</div></div>
+          <div class="api"><div class="line"><span class="m m-GET">GET</span><span class="apath">/datasets/migrations/{job_id}</span></div><div class="sum">单个迁移任务。</div></div>
+        </div>
+
+        <h3>迁移任务阶段</h3>
+        <p class="prose">queued 0「等待后台执行迁移」→ 派发后 5 → running 10「正在读取成品数据集最新已批准版本」→ 70「正在转换字段结构」→ 80「正在序列化副本数据」→ 90「正在创建人工数据集首个版本」→ completed 100「迁移完成」；失败 failed「迁移执行失败」。</p>
+      </section>
+
+      <section id="pipelines">
+        <h2>D3 数据流水线</h2>
+        <div class="prose"><p>分两步：<b>D3a</b> 做 Python 流水线的全流程（列表、新建、编辑向导、试运行、字段契约校验、发布、启停、克隆、归档、脚本编辑页、运行记录）与 n8n 可用性状态；<b>D3b</b> 做 n8n 引擎（骨架工作流、试运行、发布激活、启停）与文件资产。代码在 <code>dataset/pipeline/</code> 子包，表仍属数据资产域。</p></div>
+
+        <h3>决策</h3>
+        <div class="decision"><div class="id">P1</div><div>
+          <h4>Python 脚本在 AgentOS 沙箱执行 <span class="pill ok">已定</span></h4>
+          <p>参考用 Jupyter Kernel Gateway，这里改用会话沙箱的驱动（开发期 host，生产 cube）：每次执行起一台沙箱，写入脚本与执行器，命令结束读回结果文件，最后销毁。沙箱带 <code>agentos-pipeline</code> 标签，不带部署标签，不进会话沙箱的孤儿对账。脚本约定照参考：</p>
+          <ul>
+            <li>把结果赋给 <code>result</code>，类型 list[dict]，pandas DataFrame 自动转 records；dict 变一行，其他值包成 <code>{"value": x}</code>。</li>
+            <li><code>OB_RUN_PARAMS</code> 只在任务池运行时注入（D4）。</li>
+            <li>单次输出上限 50,000 行，超过即失败；回传样本 50 行；stdout 保留末尾 200,000 字符。</li>
+            <li>时限 <code>AGENTOS_PYTHON_SCRIPT_TIMEOUT_SECONDS</code>（缺省 120，5～1800）；取消按「流水线 + 用户」找本进程在途执行并停止命令。</li>
+            <li>脚本报错不算接口错误，返回 <code>ok=false</code> 与 traceback（编译文件名 <code>&lt;string&gt;</code>，前端据此定位行号）；沙箱不可用、超时、取消返回 502。</li>
+          </ul>
+        </div></div>
+        <div class="decision"><div class="id">P2</div><div>
+          <h4>试运行结果存 MinIO <span class="pill ok">已定</span></h4>
+          <p>照参考：<code>dry-runs/{pipeline_id}/{dry_run_id}.json</code>，每条流水线只保留最近一次，暂存上限 100,000 行（超出截断，发布校验拒绝）。内容含原始输出与输出校验和。</p>
+        </div></div>
+        <div class="decision"><div class="id">P3</div><div>
+          <h4>发布凭证照参考 <span class="pill ok">已定</span></h4>
+          <p>全量校验通过后写 <code>validation_attestation = {version, engine, column_definitions_hash, execution_hash, dry_run_id, output_checksum, dry_run_created_at, validated_at}</code>。执行哈希取 <code>{definition, source_dataset_id}</code>（AgentOS 没有参考的 route、spec 遗留列）。保存脚本、改字段契约或执行内容都会让凭证失效；发布时逐项复核，暂存对象缺失或校验和不符即拒绝并作废凭证。</p>
+        </div></div>
+        <div class="decision"><div class="id">P4</div><div>
+          <h4>运行记录表本期建、D4 写入 <span class="pill ok">已定</span></h4>
+          <p>列表的「最近执行」沿用 <code>pipelines.last_run_*</code> 列，近 7 日趋势与执行历史读 <code>pipeline_runs</code>；正式运行只由任务池触发（D4），本期这些位置显示为空。</p>
+        </div></div>
+        <div class="decision"><div class="id">P5</div><div>
+          <h4>权限 <span class="pill ok">已定</span></h4>
+          <p>照参考「所有者或管理员」：创建者或工作区管理员才能修改、试运行、校验、发布、启停、归档、执行脚本；其他成员只读。</p>
+        </div></div>
+        <div class="decision"><div class="id">P6</div><div>
+          <h4>字段契约照参考 lake_gate <span class="pill ok">已定</span></h4>
+          <p>每项 <code>{source_key, field_key, field_name, field_type, is_primary_key, nullable}</code>，字段标识正则 <code>^[A-Za-z_][A-Za-z0-9_]*$</code>（与人工数据集不同），类型别名与结构、全量校验的报错原文照参考。</p>
+        </div></div>
+
+        <h3>库表（迁移 <code>0050_pipeline_release</code>）</h3>
+        <ul class="plain">
+          <li><code>pipelines</code> 加 <code>column_definitions</code>（JSONB，缺省 []）、<code>validation_attestation</code>（JSONB NULL）；<code>enabled</code> 缺省改为 false，<code>domain</code> 缺省改为「通用」（同参考）。</li>
+          <li><code>pipeline_versions</code>：发布快照，<code>(pipeline_id, version)</code> 唯一，存 definition 与 column_definitions；运行时（D4）比对。</li>
+          <li><code>pipeline_runs</code>：运行记录，status ∈ pending / running / success / failed / cancelled，trigger_type ∈ manual / scheduled，stats JSONB，error_log，dataset_version_id；D4 补 task_id。</li>
+          <li><code>pipeline_script_versions</code>：每次保存冻结一版，<code>(pipeline_id, version_no)</code> 唯一，只保留最近 20 版。</li>
+        </ul>
+
+        <h3>接口（<code>/api/pipelines</code>，路径与字段照参考）</h3>
+        <div class="framed scroll"><table class="grid">
+          <thead><tr><th>方法与路径</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td class="k">GET /pipelines</td><td><code>paginated=true</code> 返回 <code>{items, total, page, page_size, overview: {total, published, enabled, latest_failed, trend_7d: [{date, runs, errors}]}}</code>，否则返回数组（最多 100 条）；筛选 search、engine、status（缺省排除 archived）、enabled。item 含 definition、column_definitions、target_curated_ids、task_count、last_run_*</td></tr>
+            <tr><td class="k">GET /pipelines/{id}</td><td>单条</td></tr>
+            <tr><td class="k">POST /pipelines</td><td>新建 Python：<code>{name, description, definition: {engine: "python", python: {}}}</code></td></tr>
+            <tr><td class="k">PUT /pipelines/{id}</td><td>改 name、domain、description、column_definitions；已发布只能改名称与描述；Python 不能经此改 definition</td></tr>
+            <tr><td class="k">DELETE /pipelines/{id}</td><td>归档：<code>{status: "archived", id}</code></td></tr>
+            <tr><td class="k">POST /pipelines/{id}/clone</td><td>草稿副本，名称加「_复制」「_复制2」…</td></tr>
+            <tr><td class="k">POST /pipelines/{id}/publish</td><td><code>{enable}</code> → <code>{id, status, version, enabled, warnings}</code></td></tr>
+            <tr><td class="k">PATCH /pipelines/{id}/enabled</td><td><code>{enabled}</code>；只有已发布才能启用</td></tr>
+            <tr><td class="k">POST /pipelines/{id}/dry-run?max_rows=</td><td>同步执行一次，不入湖：<code>{dry_run_id, engine, rows_in, rows_out, outputs: [{dataset_name, dataset_exists, rows_out, columns, sample, gate_error, pk, pk_source, warnings, drift}]}</code></td></tr>
+            <tr><td class="k">GET /pipelines/{id}/dry-run/{dry_run_id}/rows</td><td><code>output_index, page, page_size(≤500)</code> → <code>{total, page, page_size, columns, rows}</code>，单产物且有契约时按契约改名</td></tr>
+            <tr><td class="k">POST /pipelines/{id}/validate-definitions?dry_run_id=</td><td><code>{column_definitions}</code> → <code>{valid, errors: [{field_key, severity, message}]}</code>；通过即写发布凭证</td></tr>
+            <tr><td class="k">GET /pipelines/{id}/runs</td><td>最近运行，limit 缺省 50</td></tr>
+            <tr><td class="k">GET /pipelines/runs/{run_id}</td><td>单次运行（含 error_log）</td></tr>
+            <tr><td class="k">POST /pipelines/{id}/script/execute</td><td><code>{script}</code> → <code>{ok, format_valid, format_error, row_count, columns, sample, stdout, error, traceback, duration_ms, timeout_seconds}</code></td></tr>
+            <tr><td class="k">POST /pipelines/{id}/script/cancel</td><td><code>{cancelled}</code></td></tr>
+            <tr><td class="k">PUT /pipelines/{id}/script</td><td>服务端重新执行并复验后保存：<code>{pipeline, execution}</code></td></tr>
+            <tr><td class="k">GET /pipelines/{id}/script/versions</td><td><code>{items: [{id, version_no, script, output_columns, row_count, duration_ms, created_at}]}</code></td></tr>
+            <tr><td class="k">GET /steward/status</td><td><code>{n8n: {configured, enabled, api_url, reachable?, error?}, python: {configured}, llmReady, pipelineCounts}</code>；给出 n8n 配置与探活；<code>llmReady</code> 恒为 false。数据管家的对话、会话、文件、浏览器协作接口暂不做（D5 只做页面）</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>D3b · n8n 引擎与文件资产</h3>
+        <div class="decision"><div class="id">N1</div><div>
+          <h4>n8n 信息存在流水线定义里，不另建治理表 <span class="pill ok">已定</span></h4>
+          <p>参考另有 <code>v2_n8n_pipelines</code>，主要服务数据管家对话（D5 后端暂不做）。这里写在 <code>definition.n8n</code>：<code>{workflow_id, webhook_path, managed_contract, revision}</code>，后两项发布时写入。参考列表页「编排」读 <code>n8n_workflow_id</code> 而后端写 <code>workflow_id</code>，刷新后打不开编排页，按缺陷修：统一用 <code>workflow_id</code>。</p>
+        </div></div>
+        <div class="decision"><div class="id">N2</div><div>
+          <h4>执行内容以 n8n 工作流版本为准 <span class="pill ok">已定</span></h4>
+          <p>试运行时记下工作流证据 <code>{revision: {versionId, activeVersionId, updatedAt}, snapshot_hash}</code>（快照哈希取 name、nodes、connections、settings、staticData）；校验通过时凭证的 <code>execution_hash</code> 取这份证据的哈希并保存证据本身。发布时重新读取工作流比对，漂移即作废凭证并拒绝（文案照参考）。修改流水线时 n8n 只核对字段契约哈希。</p>
+        </div></div>
+        <div class="decision"><div class="id">N3</div><div>
+          <h4>托管工作流约束照参考 <span class="pill ok">已定</span></h4>
+          <ul>
+            <li>唯一已启用的 Webhook 根节点（POST、responseMode=lastNode、无认证、路径以 128 bit 随机串结尾），禁止定时与手动触发器，所有节点从 Webhook 可达，唯一末端输出节点。</li>
+            <li>新建（bootstrap）建骨架「Webhook → 输出(NoOp)」，路径 <code>ob-{slug}-{32 位十六进制}</code>，不激活。</li>
+            <li>试运行：未发布时临时激活 → POST webhook（带 run_id）→ 轮询 execution 并按 run_id 精确关联 → 只读输出节点的一次、单分支 items → 停用 → 复核快照未变；已发布时核对发布版本，必要时临时激活后恢复。</li>
+            <li>发布：激活并固化 revision，<code>enable=false</code> 时随即停用；启用时激活并核对版本，停用时停用；归档时停用远端工作流（n8n 不可用即拒绝归档）；克隆时在 n8n 复制工作流并换新 webhook 路径。</li>
+            <li>同一工作流的预览、发布、启停经数据集写锁表的 <code>n8n:{workflow_id}</code> 互斥，占用时 409「该 n8n 流水线正在执行预览、运行或切换状态，请稍后重试。」</li>
+          </ul>
+        </div></div>
+        <div class="decision"><div class="id">N4</div><div>
+          <h4>文件资产照参考 <span class="pill ok">已定</span></h4>
+          <ul>
+            <li>调用 webhook 时下发 <code>file_gateway = {contract_version: 1, upload_url, token, invocation_id, purpose, max_bytes}</code>；token 是 15 分钟有效的 HS256 JWT（JWT 密钥签名）。<code>AGENTOS_PIPELINE_FILE_GATEWAY_URL</code> 是 n8n 能访问到的上传地址，没配置时不下发。</li>
+            <li>n8n 上传后在输出行里放 <code>{"$type": "file_ref", "id": …}</code>；平台校验归属与有效期，签发匿名分享令牌，替换为规范 file_ref <code>{$type, id, name, size, content_type, sha256, download_url, authenticated_url, share_url}</code>。</li>
+            <li>生命周期：上传后 ready，预览 24 小时、正式运行 2 小时过期；预览成功时被引用的永久保留、未引用的删除；正式运行成功时提交为 committed（D4）；失败时整次删除；每 5 分钟清理过期文件。对象存 MinIO <code>file-assets/{pipeline_id}/{purpose}/{YYYY/MM/DD}/{invocation_id}/{asset_id}{ext}</code>。</li>
+            <li>上传接口的响应同样是 <code>{data: {file_ref}}</code> 外壳，n8n 节点读 <code>data.file_ref</code>（参考不带外壳）。</li>
+          </ul>
+        </div></div>
+
+        <h4>表（迁移 <code>0051_pipeline_file_assets</code>）</h4>
+        <p class="prose"><code>pipeline_file_assets</code>：id（uuid）、workspace_id、pipeline_id（SET NULL）、workflow_id、invocation_id、owner_user_id、dataset_version_id（CASCADE）、purpose（preview / run）、status（ready / committed / deleted）、idempotency_key、original_name、object_key、size、content_type、sha256、expires_at、share_token_hash（唯一）、share_token_encrypted、share_created_at、share_revoked_at、committed_at。唯一索引 (pipeline_id, invocation_id, idempotency_key)。</p>
+
+        <h4>接口</h4>
+        <div class="framed scroll"><table class="grid">
+          <thead><tr><th>方法与路径</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td class="k">POST /steward/pipelines/bootstrap</td><td><code>{name, description}</code> → <code>{record: {id, name, description, n8nWorkflowId, status, pipelineId, pipelineStatus, conversationId, createdAt, updatedAt, active, summary}}</code>；n8n 未配置 400，n8n 报错 502</td></tr>
+            <tr><td class="k">POST /file-transfer/upload</td><td>无用户登录，<code>Authorization: Bearer &lt;上传令牌&gt;</code>，multipart <code>file</code> + <code>idempotency_key</code> → <code>{file_ref}</code>；同一幂等键同一文件直接返回已有记录</td></tr>
+            <tr><td class="k">GET /file-assets/{id}</td><td>规范 file_ref；不存在、已删除或已过期 404「附件不存在或已过期」</td></tr>
+            <tr><td class="k">GET /file-assets/{id}/download</td><td>下载（attachment，nosniff，no-store）</td></tr>
+            <tr><td class="k">GET · POST · DELETE /file-assets/{id}/share</td><td>匿名分享状态、生成（<code>?regenerate=</code>）、吊销；所有者或管理员</td></tr>
+            <tr><td class="k">GET /public/file-assets/{token}/download</td><td>免登录下载；无效 404「分享附件不存在或已失效」</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section id="tasks">
+        <h2>D4 数据任务池</h2>
+        <div class="prose"><p>任务把一条已发布的流水线按计划执行，产物按入库方式写进成品数据集。代码在 <code>dataset/tasks/</code> 子包：<code>service.py</code>（任务增删改查、校验、统计、执行记录、租约）、<code>ingest.py</code>（入湖）、<code>actions.py</code>（派发、调度、执行、对账）、<code>api.py</code>。</p></div>
+
+        <h3>决策</h3>
+        <div class="decision"><div class="id">T1</div><div>
+          <h4>任务表与执行租约照参考 <span class="pill ok">已定</span></h4>
+          <p>一个任务挂一条流水线（多对一，流水线外键 RESTRICT），任务里的主键只存契约主键快照。执行前用条件 UPDATE 领取 6 小时租约（<code>execution_token</code>、<code>lease_expires_at</code>），结束时按 token 释放并写状态；token 对不上说明被别的执行接管，本次结果丢弃。<code>status</code> 只用于展示：idle / running / success / failed。</p>
+        </div></div>
+        <div class="decision"><div class="id">T2</div><div>
+          <h4>调度在 API 进程，执行在独立进程 <span class="pill ok">已定</span></h4>
+          <ul>
+            <li>API 进程 lifespan 起 APScheduler（AsyncIOScheduler，时区 Asia/Shanghai），每个启用的 CRON / INTERVAL 任务一个 job <code>pipe_task:{id}</code>（coalesce、max_instances=1、misfire_grace_time=60）；任务增删改、启停后重载该 job。到点只发 NATS 消息。</li>
+            <li>执行进程 <code>uv run python main.py pipeline-executor</code>：durable <code>agentos-pipeline-executor</code>，并发 <code>AGENTOS_PIPELINE_EXECUTOR_CONCURRENCY</code>（缺省 2），处理中每 20 秒报 in_progress；SIGTERM 时停止拉取，在途执行最多等 25 秒。</li>
+            <li>主题 <code>pipeline.task.execute</code>，消息 <code>{workspace_id, task_id, trigger_type, full_refresh}</code>。手动触发的 Msg-Id 带纳秒时间；定时触发带计划触发时刻，多个 API 进程同时到点时被 JetStream 去重，漏网的再由租约兜底。</li>
+            <li>CRON 表达式按标准 crontab 解释：周字段 0 和 7 是周日（参考用 APScheduler 3.x 的 0=周一，并且触发器落在服务器本机时区，按缺陷修）。</li>
+          </ul>
+        </div></div>
+        <div class="decision"><div class="id">T3</div><div>
+          <h4>执行主链照参考 engine <span class="pill ok">已定</span></h4>
+          <ol>
+            <li>领取租约，拿不到即结束（「任务正在执行中」）。</li>
+            <li>前置检查：流水线不存在、未发布、手动触发时已停用、主键合并而契约无主键 → 任务置 failed，不建运行记录；定时触发而流水线已停用 → 任务回到 idle，写跳过文案。</li>
+            <li>建运行记录（running），stats 写 <code>triggered_by、trigger_type、config_snapshot、run_params</code>；发布快照与当前定义不一致即失败「Pipeline live 配置与发布快照不一致，拒绝执行漂移版本」。</li>
+            <li>执行引擎：Python 每次注入 <code>OB_RUN_PARAMS = {cursor_column, cursor_since, full_refresh}</code>；n8n 核对发布版本与远端激活状态后 POST webhook（<code>source: "agentos-task"</code>、run_id、声明了游标时带 <code>incremental</code>、配置了网关时带用途为 run 的 <code>file_gateway</code>）。</li>
+            <li>入湖、提交文件资产、写运行成功、释放租约、推进水位、回写流水线 <code>last_run_*</code> 在同一个写事务里，事务开头核对 token。失败时运行置 failed、任务置 failed，n8n 本次上传的文件整次删除。</li>
+          </ol>
+        </div></div>
+        <div class="decision"><div class="id">T4</div><div>
+          <h4>入湖照参考 lake_gate 与 lake_store <span class="pill ok">已定</span></h4>
+          <ul>
+            <li>产物数据集按 <code>(producer_pipeline_id, output_key="default")</code> 定位，首次运行建「{流水线名} curated」；重名时加 <code>[sha256(pipeline_id:default) 前 8 位]</code>。加锁顺序：流水线行 → 数据集行。</li>
+            <li>闸门：行必须是对象、不能是二进制；有契约时按契约改名重排并做非空、类型、主键非空与唯一校验（报错原文照参考）；主键仲裁照参考 <code>resolve_pk</code>，只有全量覆盖能改写湖内主键声明。</li>
+            <li>入库方式：overwrite（删除本次没出现的行，列或主键变化时重建表）、upsert（不删行；可选软删除列，命中行打 <code>__deleted__</code>、<code>__deleted_at__</code> 标记）、append（与湖内或批内主键冲突即失败）、append_dedup（先剔除与湖内整行相同的行再按 append 处理）。没有主键时行身份是整行内容。</li>
+            <li>每次入湖写一个待审核版本、一个 run 变更集（逐行明细）和 <code>version_published</code> 事件；成品数据集的灌入仍只由审核通过触发。质量分 = 0.4 × 保留率 + 0.6 × 填充率（外部引擎保留率恒为 1）。</li>
+            <li>空输出保护开启且本次 0 行：不出版本、不推进水位，运行记成功并记 <code>skipped_outputs</code>；首次运行就为空时不建数据集（参考会留下一个没有版本的空资产，按缺陷修）。</li>
+            <li>差异在内存里算（单次输出上限 50,000 行），不建临时表；旧版本不清理（I7）。</li>
+          </ul>
+        </div></div>
+        <div class="decision"><div class="id">T5</div><div>
+          <h4>增量水位 <span class="pill ok">已定</span></h4>
+          <p>水位取本次入湖行游标列文本的字典序最大值，只在运行成功且有输出时推进。普通运行取新旧水位的较大者（参考直接覆盖，会回退）；全量回填直接用本次最大值。修改任务的游标列时水位清空。</p>
+        </div></div>
+        <div class="decision"><div class="id">T6</div><div>
+          <h4>对账 <span class="pill ok">已定</span></h4>
+          <p>API 进程每 300 秒一次：租约过期的 running 任务置 failed「执行中断（进程退出），租约过期后由对账器收口」；任务租约为空或已过期时，挂着的 pending / running 运行置 failed「执行中断（进程退出），由对账器收口」。</p>
+        </div></div>
+        <div class="decision"><div class="id">T7</div><div>
+          <h4>列表口径按缺陷修 <span class="pill ok">已定</span></h4>
+          <p>参考的「增改删」徽标读运行 stats 顶层的 <code>lake_impact</code>，但没有代码写这个键，徽标永远是空的；任务的 <code>last_rows</code> 存湖内总行数，页面却显示成「产出 N 行」。这里 stats 顶层写 <code>lake_impact = {added, updated, deleted}</code> 汇总（明细仍在 <code>meta.outputs[i].lake_impact</code>），<code>last_rows</code> 存本次输出行数。</p>
+        </div></div>
+        <div class="decision"><div class="id">T8</div><div>
+          <h4>关联约束与权限 <span class="pill ok">已定</span></h4>
+          <p>有任务引用的流水线不能归档、不能切换启用状态（文案照参考）；流水线列表的 <code>task_count</code> 取任务数；成品数据集列表支持 <code>task_id</code> 筛选。工作区成员都能管理任务（对应参考的 editor）。收件箱通知、接口缓存、同步触发（<code>sync=true</code>）不做。</p>
+        </div></div>
+
+        <h3>库表（迁移 <code>0052_pipeline_tasks</code>）</h3>
+        <ul class="plain">
+          <li><code>pipeline_tasks</code>：id、workspace_id、pipeline_id（RESTRICT）、name、description、write_mode（overwrite / append / upsert / append_dedup）、primary_key、soft_delete_column、skip_empty、cursor_column、last_cursor_value、schedule_type（MANUAL / CRON / INTERVAL）、cron_expression、interval_seconds、enabled、status、execution_token、lease_expires_at、last_run_at、last_rows、last_error、created_by_user_id。</li>
+          <li><code>pipeline_runs</code> 加 <code>task_id</code>（SET NULL）与索引 <code>(task_id, created_at)</code>。</li>
+        </ul>
+
+        <h3>接口（<code>/api/pipeline-tasks</code>）</h3>
+        <div class="framed scroll"><table class="grid">
+          <thead><tr><th>方法与路径</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td class="k">GET /pipeline-tasks/stats</td><td><code>{total, running, success, idle, failed, enabled, today_runs, today_errors, total_runs, total_errors, trend_7d: [{date, runs, errors}], recent_runs: [{id, task_id, task_name, pipeline_name, status, trigger_type, started_at, finished_at, rows_out, lake_impact, error_message}]}</code>，「今天」按上海时区</td></tr>
+            <tr><td class="k">GET /pipeline-tasks</td><td><code>search, status, enabled, pipeline_id, page, page_size(≤100，缺省 50)</code> → <code>{total, items, page, page_size}</code>；item 是任务全部字段（不含 token）加 <code>pipeline_name, pipeline_status, pipeline_enabled, pipeline_version, next_run_at, last_impact</code></td></tr>
+            <tr><td class="k">GET /pipeline-tasks/pipeline-options</td><td>有任务挂接的流水线 <code>{items: [{id, name, task_count}]}</code></td></tr>
+            <tr><td class="k">GET /pipeline-tasks/selectable-pipelines</td><td>已发布且启用的流水线 <code>{items: [{id, name, version, domain, status, total_rows, contract: {primary_key, columns: [{name, type, field_name, is_primary_key, nullable}]} | null, curated_datasets: [{id, name, rowcount, version_no, primary_key, review_status, columns: [{name, type}]}], updated_at}], total}</code></td></tr>
+            <tr><td class="k">GET /pipeline-tasks/histories</td><td>全部执行记录：<code>page, page_size, search, pipeline_id, status, trigger_type, created_from, created_to</code></td></tr>
+            <tr><td class="k">GET · PUT · DELETE /pipeline-tasks/{id}</td><td>单条、编辑（游标列变化时清空水位）、删除（运行记录保留，task_id 置空）</td></tr>
+            <tr><td class="k">POST /pipeline-tasks</td><td><code>{name, description, pipeline_id, write_mode, soft_delete_column, cursor_column, skip_empty, schedule_type, cron_expression, interval_seconds, enabled}</code>，校验顺序与文案照参考</td></tr>
+            <tr><td class="k">POST /pipeline-tasks/{id}/toggle?enabled=</td><td>启用时要求流水线已发布且启用</td></tr>
+            <tr><td class="k">POST /pipeline-tasks/{id}/trigger?full_refresh=</td><td>派发到执行进程：<code>{status: "triggered", task_id}</code>；执行中 409，消息通道不可用 503</td></tr>
+            <tr><td class="k">GET /pipeline-tasks/{id}/histories</td><td>该任务的执行记录：<code>page, page_size, status, trigger_type, created_from, created_to</code></td></tr>
+            <tr><td class="k">GET /pipeline-tasks/{id}/runs/{run_id}/audit</td><td>单次执行审计：配置快照、增量水位、调用的流水线、每个产物的输出样本与入湖影响</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section id="diff">
+        <h2>与参考项目的差异</h2>
+        <div class="framed scroll"><table class="grid">
+          <thead><tr><th>项</th><th>参考</th><th>AgentOS</th></tr></thead>
+          <tbody>
+            <tr><td>接口前缀</td><td><code>/api/v2/…</code></td><td><code>/api/…</code>，路径其余部分照参考</td></tr>
+            <tr><td>导入任务状态</td><td>本地目录 status.json</td><td><code>dataset_import_jobs</code> 表（I1）</td></tr>
+            <tr><td>导入原始文件</td><td>本地磁盘</td><td>MinIO，完成后删除（I1）</td></tr>
+            <tr><td>版本内容</td><td>JSON / CSV 字节</td><td>全字符串 Parquet（I3）</td></tr>
+            <tr><td>写锁</td><td>等 30 秒，超时 423</td><td>立即 409（I4）</td></tr>
+            <tr><td>状态码</td><td>业务校验多为 400</td><td>422 <code>validation_failed</code>，前端只用文案</td></tr>
+            <tr><td>旧版本</td><td>保留最近 5 个</td><td>不清理（I7）</td></tr>
+            <tr><td>CRON 周字段与时区</td><td>0=周一，按服务器本机时区</td><td>标准 crontab（0、7=周日），Asia/Shanghai（T2）</td></tr>
+            <tr><td>任务「增改删」与「产出 N 行」</td><td>徽标永远为空，行数是湖内总数</td><td>按缺陷修（T7）</td></tr>
+            <tr><td>上传新版本白名单</td><td>前端允许 pdf、docx 等，后端拒绝</td><td>只收 csv、xlsx、xls、json（参考缺陷）</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section id="phases">
+        <h2>分期</h2>
+        <ul class="plain">
+          <li><b>D1</b> 本稿内容。验收：页面上能导入、建表、改行、声明主键、出新版本、分享与审批；本体映射开了自动灌入时跟着更新。</li>
+          <li><b>D2</b> 成品数据集审核、差异、导出、删除、迁移到人工（主题 <code>dataset.migrate</code>），见上节。</li>
+          <li><b>D3</b> 流水线：D3a Python 全流程与沙箱执行（见上节），D3b n8n 引擎与文件资产。</li>
+          <li><b>D4</b> 任务池、APScheduler、独立执行进程，见上节。成品数据集的开发期上传入口（<code>POST /datasets</code> 的 curated、<code>POST /datasets/{id}/versions</code>）随 D4 删除，入湖只经任务。</li>
+          <li><b>D5</b> 数据管家页面：右侧可编排流水线读 <code>GET /pipelines</code> 与 <code>GET /steward/status</code>，对话、会话、文件、浏览器协作的后端暂不做，页面上这些操作不可用。</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+</div>
+<script>
+const tocLinks = [...document.querySelectorAll('.toc a')];
+const sections = tocLinks.map((a) => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+if ('IntersectionObserver' in window) {
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach((en) => {
+      if (!en.isIntersecting) return;
+      tocLinks.forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#' + en.target.id));
+    });
+  }, { rootMargin: '-10% 0px -80% 0px' });
+  sections.forEach((s) => io.observe(s));
+}
+</script>
+</body>
+</html>

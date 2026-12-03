@@ -17,8 +17,8 @@ from sqlalchemy.orm import Session
 from core.config import settings
 from core.errors import AgentException
 from dataset import lake
+from dataset.contract import ContractError
 from dataset.models import (
-    DatasetChangesetRecord,
     DatasetRecord,
     DatasetVersionEventRecord,
     DatasetVersionRecord,
@@ -27,28 +27,57 @@ from dataset.models import (
 from dataset.repository import DatasetRepository
 from dataset.rows import (
     Row,
-    changes_checksum,
-    diff_rows,
     parse_primary_key,
     row_pk,
 )
 from dataset.schemas import (
+    ContractResult,
     CuratedDataset,
     DatasetConsumer,
+    DatasetDeleteResult,
     DatasetOverviewItem,
     DatasetOverviewPage,
     DatasetVersionItem,
-    PipelineItem,
-    ReviewRequest,
+    RowEditResult,
+    UploadVersionResult,
 )
 from harness.app.uow_port import script_limits
+from workspace.service import WorkspaceService
 
 WRITE_LOCK_SECONDS = 1800
 EVENT_LEASE_SECONDS = 900
 
 
+_ERROR_STATUS = {
+    "dataset_not_found": 404,
+    "import_job_not_found": 404,
+    "share_not_found": 404,
+    "change_not_found": 404,
+    "review_not_found": 404,
+    "migration_job_not_found": 404,
+    "pipeline_not_found": 404,
+    "file_asset_not_found": 404,
+    "file_upload_unauthorized": 401,
+    "run_not_found": 404,
+    "task_not_found": 404,
+    "dry_run_not_found": 404,
+    "pipeline_retired": 410,
+    "pipeline_engine_unavailable": 502,
+    "validation_failed": 422,
+    "invalid_composite_row_pk": 422,
+    "review_unknown_field": 422,
+    "review_null_forbidden": 422,
+    "review_type_mismatch": 422,
+    "dataset_permission_denied": 403,
+    "task_queue_unavailable": 503,
+    "object_storage_unavailable": 503,
+}
+MANUAL_SOURCES = ("upload", "manual")
+MANAGER_ROLES = frozenset({"owner", "admin"})
+
+
 def dataset_error(code: str, message: str, details: dict[str, Any] | None = None) -> AgentException:
-    status = {"dataset_not_found": 404, "validation_failed": 422}.get(code, 409)
+    status = _ERROR_STATUS.get(code, 409)
     return AgentException.message(message, details, status_code=status, code=code)
 
 
@@ -74,7 +103,7 @@ class DatasetContent:
 
 @dataclass(frozen=True)
 class NewDatasetSpec:
-    """动作层解析上传文件后交给写脚本的内容。blob 只给人工数据集，rows 只给成品数据集。"""
+    """动作层解析上传文件后交给写脚本的人工数据集内容：版本内容是 Parquet 字节。"""
 
     name: str
     kind: str
@@ -82,7 +111,6 @@ class NewDatasetSpec:
     columns: tuple[dict[str, Any], ...]
     checksum: str
     row_count: int
-    rows: tuple[Row, ...] = ()
     blob: bytes | None = None
     write_mode: str = "upsert"
     source: str = "upload"
@@ -107,6 +135,22 @@ class VersionEventTicket:
     dataset_version_id: int
     event_type: str
     workspace_id: int
+
+
+@dataclass(frozen=True)
+class ManualSnapshot:
+    """人工数据集最新版本与字段契约：动作层据此解码 Parquet、校验并应用修改。"""
+
+    dataset_id: int
+    workspace_id: int
+    name: str
+    version_id: int | None
+    version_no: int
+    columns: tuple[dict[str, Any], ...]
+    primary_key: tuple[str, ...]
+    blob: bytes | None
+    mapped_object_count: int = 0
+    binding_count: int = 0
 
 
 def utc_now() -> datetime:
@@ -255,8 +299,10 @@ class DatasetService:
 
     # -------------------------------------------------------------- 写入
 
-    def _version_event(self, dataset_id: int, version_id: int, event_type: str) -> None:
-        self.repo.add(
+    def _version_event(
+        self, dataset_id: int, version_id: int, event_type: str
+    ) -> DatasetVersionEventRecord:
+        return self.repo.add(
             DatasetVersionEventRecord(
                 dataset_id=dataset_id,
                 dataset_version_id=version_id,
@@ -266,10 +312,11 @@ class DatasetService:
         )
 
     def create(self, workspace_id: int, actor_user_id: int, spec: NewDatasetSpec) -> DatasetRecord:
+        """建人工数据集与第 1 版；成品数据集只由数据任务入湖产生（docs/data-integration-design.html T4）。"""
+        if spec.kind == "curated":
+            raise dataset_error("validation_failed", "成品数据集只能由数据任务池执行流水线入湖产生")
         if self.repo.name_taken(workspace_id, spec.name):
             raise dataset_error("validation_failed", f"数据集名称「{spec.name}」已存在")
-        if spec.kind == "curated" and not spec.primary_key:
-            raise dataset_error("validation_failed", "成品数据集必须声明主键")
         record = DatasetRecord(
             workspace_id=workspace_id,
             name=spec.name,
@@ -277,7 +324,7 @@ class DatasetService:
             source=spec.source,
             primary_key=",".join(spec.primary_key),
             columns=[dict(item) for item in spec.columns],
-            write_mode=spec.write_mode if spec.kind == "curated" else None,
+            write_mode=None,
             created_by_user_id=actor_user_id,
         )
         try:
@@ -291,31 +338,12 @@ class DatasetService:
             rowcount=spec.row_count,
             checksum=spec.checksum,
             columns=[dict(item) for item in spec.columns],
-            review_status="pending_review" if spec.kind == "curated" else "not_required",
+            review_status="not_required",
             processed_at=utc_now(),
+            data_blob=spec.blob,
+            data_size=len(spec.blob or b""),
         )
-        if spec.kind == "curated":
-            names = [str(item["name"]) for item in spec.columns]
-            lake_columns = lake.physical_columns(names)
-            record.lake_columns = lake_columns
-            record.lake_table = lake.create_table(
-                self.db, record.id, lake_columns, spec.primary_key
-            )
-            lake.upsert_rows(self.db, record.id, lake_columns, spec.primary_key, list(spec.rows))
-            self.repo.add(version)
-            self.repo.add(
-                DatasetChangesetRecord(
-                    dataset_id=record.id,
-                    dataset_version_id=version.id,
-                    change_type="baseline",
-                    added_count=spec.row_count,
-                    checksum=spec.checksum,
-                )
-            )
-        else:
-            version.data_blob = spec.blob
-            version.data_size = len(spec.blob or b"")
-            self.repo.add(version)
+        self.repo.add(version)
         record.latest_version_id = version.id
         self._version_event(record.id, version.id, "version_published")
         self.db.flush()
@@ -351,101 +379,30 @@ class DatasetService:
         spec: NewDatasetSpec,
         owner: str,
     ) -> DatasetVersionRecord:
+        """人工数据集持写锁出新版本（上传、在线编辑、分享审批）；成品数据集的新版本只由入湖产生。"""
         dataset = self.get(workspace_id, dataset_id, for_update=True)
         lock = self.repo.lock(f"dataset:{dataset.id}")
         if lock is None or lock.owner != owner:
             raise dataset_error("conflict", "数据集写锁已失效，请重新上传")
+        if dataset.kind == "curated":
+            raise dataset_error("validation_failed", "成品数据集只能由数据任务池执行流水线入湖产生")
         latest = self.latest_version(dataset)
-        version_no = (latest.version_no if latest is not None else 0) + 1
         version = DatasetVersionRecord(
             dataset_id=dataset.id,
-            version_no=version_no,
+            version_no=(latest.version_no if latest is not None else 0) + 1,
             rowcount=spec.row_count,
             checksum=spec.checksum,
             columns=[dict(item) for item in spec.columns],
-            review_status="pending_review" if dataset.kind == "curated" else "not_required",
+            review_status="not_required",
             processed_at=utc_now(),
+            data_blob=spec.blob,
+            data_size=len(spec.blob or b""),
         )
-        if dataset.kind == "curated":
-            primary_key = parse_primary_key(dataset.primary_key)
-            lake_columns = dict(dataset.lake_columns or {})
-            names = [str(item["name"]) for item in spec.columns]
-            if sorted(names) != sorted(lake_columns):
-                raise dataset_error(
-                    "validation_failed",
-                    "成品数据集的新版本必须与原有列一致",
-                    {"expected": sorted(lake_columns), "actual": sorted(names)},
-                )
-            old_rows = lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
-            changes = diff_rows(
-                old_rows, list(spec.rows), primary_key, dataset.write_mode or "upsert"
-            )
-            upserts = [change.new_row for change in changes if change.new_row is not None]
-            deletes = [
-                change.old_row
-                for change in changes
-                if change.change_type == "deleted" and change.old_row
-            ]
-            lake.upsert_rows(self.db, dataset.id, lake_columns, primary_key, upserts)
-            lake.delete_rows(self.db, dataset.id, lake_columns, primary_key, deletes)
-            version.rowcount = lake.count_rows(self.db, dataset.id, lake_columns, primary_key)
-            self.repo.add(version)
-            changeset = self.repo.add(
-                DatasetChangesetRecord(
-                    dataset_id=dataset.id,
-                    dataset_version_id=version.id,
-                    change_type="run",
-                    added_count=sum(1 for item in changes if item.change_type == "added"),
-                    updated_count=sum(1 for item in changes if item.change_type == "updated"),
-                    deleted_count=sum(1 for item in changes if item.change_type == "deleted"),
-                    checksum=changes_checksum(changes),
-                )
-            )
-            self.repo.add_changeset_rows(
-                [
-                    {
-                        "changeset_id": changeset.id,
-                        "row_pk": change.row_pk,
-                        "change_type": change.change_type,
-                        "old_row": change.old_row,
-                        "new_row": change.new_row,
-                    }
-                    for change in changes
-                ]
-            )
-        else:
-            version.data_blob = spec.blob
-            version.data_size = len(spec.blob or b"")
-            self.repo.add(version)
+        self.repo.add(version)
         dataset.columns = [dict(item) for item in spec.columns]
         dataset.latest_version_id = version.id
         self._version_event(dataset.id, version.id, "version_published")
         self.repo.release_lock(f"dataset:{dataset.id}", owner)
-        self.db.flush()
-        return version
-
-    def review(
-        self,
-        workspace_id: int,
-        actor_user_id: int,
-        dataset_id: int,
-        version_id: int,
-        payload: ReviewRequest,
-    ) -> DatasetVersionRecord:
-        dataset = self.get(workspace_id, dataset_id, for_update=True)
-        if dataset.kind != "curated":
-            raise dataset_error("validation_failed", "只有成品数据集需要审核")
-        version = self.repo.version(dataset.id, version_id, for_update=True)
-        if version is None:
-            raise dataset_error("dataset_not_found", "数据集版本不存在", {"version_id": version_id})
-        if version.review_status != "pending_review":
-            raise dataset_error("conflict", "该版本已经审核过")
-        version.review_status = payload.decision
-        version.reviewed_by_user_id = actor_user_id
-        version.reviewed_at = utc_now()
-        version.review_note = payload.note or None
-        if payload.decision == "approved":
-            self._version_event(dataset.id, version.id, "review_approved")
         self.db.flush()
         return version
 
@@ -506,10 +463,25 @@ class DatasetService:
     # -------------------------------------------------------------- 列表
 
     def overview(
-        self, workspace_id: int, *, page: int, page_size: int, source: str | None
+        self,
+        workspace_id: int,
+        *,
+        page: int,
+        page_size: int,
+        source: str | None,
+        search: str = "",
+        sort_by: str = "updated_at",
     ) -> DatasetOverviewPage:
+        # 同参考：source=manual 指人工数据集（文件上传与在线建表），其余取值按来源精确过滤。
+        sources = MANUAL_SOURCES if source == "manual" else ((source,) if source else None)
         records, total = self.repo.list(
-            workspace_id, kind="raw", source=source, offset=(page - 1) * page_size, limit=page_size
+            workspace_id,
+            kind="raw",
+            sources=sources,
+            search=search.strip(),
+            sort_by=sort_by,
+            offset=(page - 1) * page_size,
+            limit=page_size,
         )
         ids = [item.id for item in records]
         stats = self.repo.version_stats(ids)
@@ -532,8 +504,12 @@ class DatasetService:
         # 这里在调用时导入，避免加载期循环。
         from ontology_runtime.service import OntologyRuntimeService
 
-        for dataset_id, ontologies in OntologyRuntimeService(self.db).dataset_consumers(ids).items():
-            consumers.setdefault(dataset_id, []).extend(DatasetConsumer(**item) for item in ontologies)
+        for dataset_id, ontologies in (
+            OntologyRuntimeService(self.db).dataset_consumers(ids).items()
+        ):
+            consumers.setdefault(dataset_id, []).extend(
+                DatasetConsumer(**item) for item in ontologies
+            )
         items = []
         for record in records:
             count, latest_no = stats.get(record.id, (0, 0))
@@ -592,30 +568,167 @@ class DatasetService:
         dataset = self.get(workspace_id, dataset_id)
         return [version_item(item) for item in self.repo.versions(dataset.id)]
 
-    def pipelines(self, workspace_id: int) -> list[PipelineItem]:
-        records = self.repo.pipelines(workspace_id)
-        targets = self.repo.curated_by_pipeline([item.id for item in records])
-        return [
-            PipelineItem(
-                id=item.id,
-                name=item.name,
-                domain=item.domain,
-                description=item.description,
-                source_dataset_id=item.source_dataset_id,
-                status=item.status,
-                engine=item.engine,
-                enabled=item.enabled,
-                version=item.version,
-                target_curated_ids=sorted(targets.get(item.id, [])),
-                task_count=0,
-                created_at=item.created_at,
-                updated_at=item.updated_at,
-                last_run_status=item.last_run_status,
-                last_run_at=item.last_run_at,
-                last_run_error=item.last_run_error,
+    # -------------------------------------------------------------- 人工数据集（D1）
+
+    def require_manual(self, dataset: DatasetRecord, action: str) -> None:
+        """照参考 require_manual_dataset：成品与同步数据集不支持人工维护。"""
+        if dataset.kind == "curated":
+            if action == "手动上传":
+                raise dataset_error(
+                    "validation_failed", "成品数据集由流水线生成，不支持手动上传数据"
+                )
+            raise dataset_error(
+                "validation_failed",
+                f"成品数据集不支持{action}：主键契约由入湖闸门维护，行级修正请走审核编辑",
             )
-            for item in records
+        if dataset.source not in MANUAL_SOURCES:
+            raise dataset_error(
+                "validation_failed",
+                f"该数据集由同步任务维护，不支持{action}——人工改动会在下次同步时被覆盖",
+            )
+
+    def is_manager(self, workspace_id: int, user_id: int) -> bool:
+        member = WorkspaceService(self.db).require_active_membership(workspace_id, user_id)
+        return member.role in MANAGER_ROLES
+
+    def bindings(self, workspace_id: int, dataset_id: int) -> list[dict[str, Any]]:
+        # 本体依赖本域，调用时导入，避免加载期循环。
+        from ontology.service import OntologyService
+
+        return OntologyService(self.db).dataset_bindings(workspace_id, dataset_id)
+
+    def manual_snapshot(
+        self,
+        workspace_id: int | None,
+        dataset_id: int,
+        action: str,
+        *,
+        with_bindings: bool,
+        with_blob: bool = True,
+    ) -> ManualSnapshot:
+        dataset = self.get(workspace_id, dataset_id)
+        self.require_manual(dataset, action)
+        latest = self.latest_version(dataset)
+        blob = None
+        if latest is not None and with_blob:
+            loaded = self.repo.version(dataset.id, latest.id, with_blob=True)
+            blob = loaded.data_blob if loaded is not None else None
+        bindings = self.bindings(dataset.workspace_id, dataset.id) if with_bindings else []
+        return ManualSnapshot(
+            dataset_id=dataset.id,
+            workspace_id=dataset.workspace_id,
+            name=dataset.name,
+            version_id=latest.id if latest is not None else None,
+            version_no=latest.version_no if latest is not None else 0,
+            columns=tuple(dict(item) for item in dataset.columns or []),
+            primary_key=tuple(parse_primary_key(dataset.primary_key)),
+            blob=blob,
+            mapped_object_count=sum(1 for item in bindings if item["kind"] == "object"),
+            binding_count=len(bindings),
+        )
+
+    def acquire_manual_lock(
+        self, workspace_id: int, dataset_id: int, owner: str, action: str
+    ) -> WriteLockGrant:
+        self.require_manual(self.get(workspace_id, dataset_id), action)
+        return self.acquire_write_lock(workspace_id, dataset_id, owner)
+
+    def add_manual_version(
+        self,
+        workspace_id: int | None,
+        dataset_id: int,
+        spec: NewDatasetSpec,
+        owner: str,
+        expected_version_no: int,
+    ) -> DatasetVersionRecord:
+        """持锁出新版本前复核基线：拿锁之后若已有别的版本落地（锁过期被接管）即拒绝。"""
+        dataset = self.get(workspace_id, dataset_id, for_update=True)
+        latest = self.latest_version(dataset)
+        current = latest.version_no if latest is not None else 0
+        if current != expected_version_no:
+            # 抛错会回滚本事务，写锁由动作层的失败分支释放。
+            raise dataset_error(
+                "conflict",
+                f"数据已更新到 v{current}（你正在编辑的是 v{expected_version_no}），请刷新后重新修改",
+                {"current_version_no": current},
+            )
+        return self.add_version(dataset.workspace_id, dataset_id, spec, owner)
+
+    def manual_version_result(
+        self, dataset_id: int, version: DatasetVersionRecord
+    ) -> UploadVersionResult:
+        dataset = self.get(None, dataset_id)
+        consumers = [
+            DatasetConsumer(
+                id=item.id, name=item.name, status=item.status, domain=item.domain, kind="pipeline"
+            )
+            for item in self.repo.pipelines_consuming([dataset.id])
         ]
+        return UploadVersionResult(
+            dataset_id=dataset.id,
+            dataset_name=dataset.name,
+            version_no=version.version_no,
+            rowcount=version.rowcount,
+            columns_added=[],
+            columns_removed=[],
+            consumers=consumers,
+        )
+
+    def set_primary_key(
+        self,
+        workspace_id: int,
+        dataset_id: int,
+        primary_key: tuple[str, ...],
+        expected_version_id: int | None,
+        rows_validated: int,
+        columns: list[dict[str, Any]],
+    ) -> ContractResult:
+        """声明主键：已有主键且被映射绑定时锁定；只改契约，不出新版本（同参考）。"""
+        dataset = self.get(workspace_id, dataset_id, for_update=True)
+        self.require_manual(dataset, "主键契约声明")
+        if dataset.latest_version_id != expected_version_id:
+            raise dataset_error("conflict", "数据集已出新版本，请刷新后重新声明主键")
+        current = tuple(parse_primary_key(dataset.primary_key))
+        if current and current != primary_key:
+            bindings = self.bindings(workspace_id, dataset.id)
+            if bindings:
+                objects = sum(1 for item in bindings if item["kind"] == "object")
+                raise dataset_error(
+                    "conflict",
+                    f"该数据集已被 {len(bindings)} 个本体映射绑定（对象映射 {objects} 个、关系映射 "
+                    f"{len(bindings) - objects} 个），主键已锁定（改主键会让对象、关系端点或关系实例"
+                    "身份作废）。如确需变更，请先删除相关映射",
+                )
+        dataset.primary_key = ",".join(primary_key)
+        dataset.columns = columns
+        self.db.flush()
+        return ContractResult(
+            dataset_id=dataset.id, primary_key=dataset.primary_key, rows_validated=rows_validated
+        )
+
+    def delete_manual(
+        self, workspace_id: int, user_id: int, dataset_id: int
+    ) -> DatasetDeleteResult:
+        if not self.is_manager(workspace_id, user_id):
+            raise dataset_error("dataset_permission_denied", "删除数据集需要管理员权限")
+        dataset = self.get(workspace_id, dataset_id, for_update=True)
+        if dataset.kind == "curated":
+            raise dataset_error("validation_failed", "成品数据集请在资产湖「成品数据集」中删除")
+        consumers = [
+            {"id": item.id, "name": item.name, "status": item.status}
+            for item in self.repo.pipelines_consuming([dataset.id])
+        ]
+        mappings = self.bindings(workspace_id, dataset.id)
+        if consumers or mappings:
+            raise dataset_error(
+                "conflict",
+                f"数据集被 {len(consumers)} 条流水线、{len(mappings)} 个本体映射引用，"
+                "删除后这些流水线将无法运行、本体投影将断源",
+                {"consumers": consumers, "mappings": mappings},
+            )
+        self.purge(dataset)
+        self.db.flush()
+        return DatasetDeleteResult(status="deleted", id=dataset.id)
 
     def purge(self, dataset: DatasetRecord) -> None:
         """删除数据集：软删除记录，物理表一并 DROP。"""
@@ -661,21 +774,21 @@ def overview_item(service: DatasetService, record: DatasetRecord) -> DatasetOver
 
 
 def list_overview(
-    db: Session, workspace_id: int, page: int, page_size: int, source: str | None
+    db: Session,
+    workspace_id: int,
+    page: int,
+    page_size: int,
+    source: str | None,
+    search: str = "",
+    sort_by: str = "updated_at",
 ) -> DatasetOverviewPage:
-    return DatasetService(db).overview(workspace_id, page=page, page_size=page_size, source=source)
-
-
-def list_curated(db: Session, workspace_id: int) -> list[CuratedDataset]:
-    return DatasetService(db).curated(workspace_id)
+    return DatasetService(db).overview(
+        workspace_id, page=page, page_size=page_size, source=source, search=search, sort_by=sort_by
+    )
 
 
 def list_versions(db: Session, workspace_id: int, dataset_id: int) -> list[DatasetVersionItem]:
     return DatasetService(db).version_items(workspace_id, dataset_id)
-
-
-def list_pipelines(db: Session, workspace_id: int) -> list[PipelineItem]:
-    return DatasetService(db).pipelines(workspace_id)
 
 
 def read_dataset_content(
@@ -713,26 +826,6 @@ def release_write_lock(db: Session, dataset_id: int, owner: str) -> None:
     DatasetService(db).release_write_lock(dataset_id, owner)
 
 
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def add_dataset_version(
-    db: Session, workspace_id: int, dataset_id: int, spec: NewDatasetSpec, owner: str
-) -> DatasetVersionItem:
-    return version_item(DatasetService(db).add_version(workspace_id, dataset_id, spec, owner))
-
-
-def review_dataset_version(
-    db: Session,
-    workspace_id: int,
-    actor_user_id: int,
-    dataset_id: int,
-    version_id: int,
-    payload: ReviewRequest,
-) -> DatasetVersionItem:
-    return version_item(
-        DatasetService(db).review(workspace_id, actor_user_id, dataset_id, version_id, payload)
-    )
-
-
 def claim_version_events(db: Session, limit: int) -> list[VersionEventTicket]:
     return DatasetService(db).claim_events(limit)
 
@@ -745,3 +838,88 @@ def finish_version_event(
     error: str | None,
 ) -> None:
     DatasetService(db).finish_event(event_id, claim_token, result=result, error=error)
+
+
+# ---------------------------------------------------------------------- 人工数据集（D1）
+
+
+def read_manual_snapshot(
+    db: Session,
+    workspace_id: int,
+    dataset_id: int,
+    action: str,
+    with_bindings: bool,
+    with_blob: bool = True,
+) -> ManualSnapshot:
+    return DatasetService(db).manual_snapshot(
+        workspace_id, dataset_id, action, with_bindings=with_bindings, with_blob=with_blob
+    )
+
+
+def acquire_manual_write_lock(
+    db: Session, workspace_id: int, dataset_id: int, owner: str, action: str
+) -> WriteLockGrant:
+    return DatasetService(db).acquire_manual_lock(workspace_id, dataset_id, owner, action)
+
+
+@script_limits(statement_seconds=120, transaction_seconds=300)
+def add_manual_upload_version(
+    db: Session,
+    workspace_id: int,
+    dataset_id: int,
+    spec: NewDatasetSpec,
+    owner: str,
+    expected_version_no: int,
+) -> UploadVersionResult:
+    service = DatasetService(db)
+    version = service.add_manual_version(workspace_id, dataset_id, spec, owner, expected_version_no)
+    return service.manual_version_result(dataset_id, version)
+
+
+@script_limits(statement_seconds=120, transaction_seconds=300)
+def add_edited_version(
+    db: Session,
+    workspace_id: int,
+    dataset_id: int,
+    spec: NewDatasetSpec,
+    owner: str,
+    expected_version_no: int,
+    counts: tuple[int, int, int],
+) -> RowEditResult:
+    version = DatasetService(db).add_manual_version(
+        workspace_id, dataset_id, spec, owner, expected_version_no
+    )
+    updated, inserted, deleted = counts
+    return RowEditResult(
+        dataset_id=dataset_id,
+        version_no=version.version_no,
+        rowcount=version.rowcount,
+        updated=updated,
+        inserted=inserted,
+        deleted=deleted,
+    )
+
+
+def declare_primary_key(
+    db: Session,
+    workspace_id: int,
+    dataset_id: int,
+    primary_key: tuple[str, ...],
+    expected_version_id: int | None,
+    rows_validated: int,
+    columns: list[dict[str, Any]],
+) -> ContractResult:
+    return DatasetService(db).set_primary_key(
+        workspace_id, dataset_id, primary_key, expected_version_id, rows_validated, columns
+    )
+
+
+def delete_dataset(
+    db: Session, workspace_id: int, user_id: int, dataset_id: int
+) -> DatasetDeleteResult:
+    return DatasetService(db).delete_manual(workspace_id, user_id, dataset_id)
+
+
+def contract_error(exc: ContractError) -> AgentException:
+    """契约与数据校验的中文原文统一转成 422。"""
+    return dataset_error("validation_failed", str(exc))

@@ -19,8 +19,8 @@ import database.engine  # noqa: F401  副作用注册全部映射、软删过滤
 from core.config import settings
 from core.errors import AgentException
 from dataset import actions as dataset_actions
+from dataset import curated as curated_scripts
 from dataset import service as dataset_scripts
-from dataset.schemas import ReviewRequest
 from ontology import actions as ontology_actions
 from ontology import service as ontology_scripts
 from ontology import trial as trial_scripts
@@ -537,7 +537,9 @@ async def test_ontology_end_to_end(env) -> None:
     assert function["success"] and function["result"] == 158, function
 
     # ---------- 新版本 + 重新灌入：D2 升温进入命中
-    await dataset_actions.upload_version(uow, ws, devices.id, filename="devices.csv", data=DEVICES_V2)
+    await dataset_actions.upload_manual_version(
+        uow, ws, devices.id, filename="devices.csv", data=DEVICES_V2
+    )
     mapping_id = structure["mappings"][1]["id"]
     applied = await runtime_actions.apply_mapping(uow, ws, created.id, mapping_id, user_id)
     assert applied["total_entities"] == 3 and applied["total_relations"] == 3
@@ -673,26 +675,26 @@ async def test_ontology_end_to_end(env) -> None:
 
 
 async def test_curated_dataset_review_and_history(env) -> None:
+    # 成品数据集只由数据任务入湖产生；夹具在 test_dataset_curated_pg（它也从本文件取样例数据，故在此处导入）。
+    from tests.test_dataset_curated_pg import _curated, _version
+
     uow, (user_id, ws) = env
-    curated = await dataset_actions.upload_dataset(
-        uow, ws, user_id, filename="sites.csv", data=SITES, name="sites_curated", kind="curated",
-        primary_key="site_id", write_mode="overwrite",
-    )
+    curated = await _curated(uow, ws, user_id, "sites_curated", SITES, "site_id")
     with pytest.raises(AgentException) as pending:
         await dataset_actions.preview_dataset(uow, ws, curated.id, 0, 20)
     assert pending.value.code == "dataset_review_pending"
     versions = await uow.read(dataset_scripts.list_versions, ws, curated.id)
-    await uow.write(dataset_scripts.review_dataset_version, ws, user_id, curated.id, versions[0].id, ReviewRequest(decision="approved"))
+    await uow.write(curated_scripts.approve_review, ws, user_id, versions[0].id, "")
     preview = await dataset_actions.preview_dataset(uow, ws, curated.id, 0, 20)
     assert preview.total_rows == 2
-    second = await dataset_actions.upload_version(
-        uow, ws, curated.id, filename="sites.csv", data=b"site_id,name,region\nS1,North Plant,east\nS3,West,west\n"
+    second = await _version(
+        uow, curated.id, b"site_id,name,region\nS1,North Plant,east\nS3,West,west\n", ws
     )
     assert second.version_no == 2 and second.review_status == "pending_review"
     # 待审核的新版本已写进物理表；按变更集倒推能还原已批准的第 1 版。
     service_content = await uow.read(dataset_scripts.read_dataset_content, ws, curated.id, False, 0, None)
     assert service_content.total_rows == 2
-    listed = await uow.read(dataset_scripts.list_curated, ws)
+    listed = await uow.read(curated_scripts.list_curated_page, ws, "", "", 1, 20, False)
     assert listed[0].status == "pending_review"
 
 

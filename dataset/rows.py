@@ -137,7 +137,9 @@ def parse_primary_key(value: str | None) -> list[str]:
 
 
 def row_pk(row: Mapping[str, str | None], primary_key: Sequence[str]) -> str:
-    """主键值：单主键是值本身，复合主键为紧凑 JSON 数组。"""
+    """主键值：单主键是值本身，复合主键为紧凑 JSON 数组；没有主键时用整行内容（同参考 lake_store）。"""
+    if not primary_key:
+        return json.dumps(dict(row), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if len(primary_key) == 1:
         return row.get(primary_key[0]) or ""
     return json.dumps(

@@ -20,8 +20,17 @@ from core.config import Settings, settings
 from core.errors import AgentException, DatabaseTimeoutError
 from database import uow as uow_module
 from database.engine import build_engine, connect_args, milliseconds
+from dataset.curated import approve_review, read_curated_export, read_review_diff
+from dataset.imports import complete_import
+from dataset.migrations import complete_migration, read_migration_source
+from dataset.service import (
+    add_edited_version,
+    add_manual_upload_version,
+    create_dataset,
+)
+from dataset.sharing import approve_share_change
+from dataset.tasks.service import complete_task_run
 from harness.app.uow_port import ScriptLimits, declared_limits, script_limits
-from dataset.service import add_dataset_version, create_dataset
 from memory.jobs.service import cleanup_retention
 from memory.service import purge_memories
 from ontology.release import promote_version
@@ -128,7 +137,6 @@ _WIDENED_SCRIPTS = {
     "memory.service.purge_memories": purge_memories,
     "session.service.delete_sessions": delete_sessions,
     # 本体（docs/ontology-design.html）：发布整批重写投影、删除本体清运行态、试跑与灌入读写整份数据集。
-    "dataset.service.add_dataset_version": add_dataset_version,
     "dataset.service.create_dataset": create_dataset,
     "ontology.release.promote_version": promote_version,
     "ontology.service.delete_ontology": delete_ontology,
@@ -137,6 +145,19 @@ _WIDENED_SCRIPTS = {
     "ontology_runtime.apply.read_apply_datasets": read_apply_datasets,
     "ontology_runtime.apply.write_apply": write_apply,
     "ontology_runtime.service.adopt_legacy": adopt_legacy,
+    # 数据集成（docs/data-integration-design.html）：人工数据集出新版本时整份写 Parquet。
+    "dataset.imports.complete_import": complete_import,
+    "dataset.service.add_edited_version": add_edited_version,
+    "dataset.service.add_manual_upload_version": add_manual_upload_version,
+    "dataset.sharing.approve_share_change": approve_share_change,
+    # 成品数据集（D2）：审核视图与导出整表读取、批准时写回修正、迁移读整版并建副本。
+    "dataset.curated.approve_review": approve_review,
+    "dataset.curated.read_curated_export": read_curated_export,
+    "dataset.curated.read_review_diff": read_review_diff,
+    "dataset.migrations.complete_migration": complete_migration,
+    "dataset.migrations.read_migration_source": read_migration_source,
+    # 数据任务（D4）：一次运行的入湖、版本与收尾在同一事务里，整表比较与写物理表可能较慢。
+    "dataset.tasks.service.complete_task_run": complete_task_run,
 }
 
 

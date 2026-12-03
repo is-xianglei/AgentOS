@@ -225,8 +225,35 @@ class Settings(BaseSettings):
     ontology_scan_interval_seconds: int = Field(default=15, ge=1)  # 定时扫描哨兵的检查间隔
     # 单次试跑、灌入读取的数据行上限;超出时门禁报错而不是截断。
     ontology_max_rows_per_dataset: int = Field(default=200_000, ge=1)
-    # 数据集上传文件的大小上限(字节)。
-    dataset_upload_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
+    # 数据集上传文件的大小上限(字节),同参考项目 200 MB。
+    dataset_upload_max_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
+
+    # --- 数据集成 -----------------------
+    # NATS JetStream:导入、迁移等异步任务经它派发;未配置时用到它的接口返回 503。
+    # 本机 NATS 可能与其他项目共用,stream 名与主题前缀各自独立,避免互相抢消息。
+    nats_url: str | None = None
+    nats_stream: str = "AGENTOS_DATA"
+    nats_subject_prefix: str = "agentos"
+    # MinIO 对象存储:导入原始文件、试运行结果、文件资产;只用一个桶,按前缀分目录。
+    # 四项缺一即视为未配置,用到它的接口返回 503。
+    minio_endpoint: str | None = None
+    minio_access_key: str | None = None
+    minio_secret_key: str | None = None
+    minio_secure: bool = False
+    minio_bucket: str = "agentos-data"
+    # Python 流水线脚本在会话沙箱驱动里执行的时限(秒),同参考项目缺省 120。
+    python_script_timeout_seconds: int = Field(default=120, ge=5, le=1800)
+    # n8n 引擎:地址与 API Key 都配置才可用;未配置时新建流水线的 n8n 选项置灰。
+    n8n_api_url: str | None = None
+    n8n_api_key: str | None = None
+    n8n_timeout_seconds: float = Field(default=30, ge=3, le=120)
+    # 调 n8n webhook 后等待 execution 落库并关联的最长秒数(同参考缺省 120)。
+    n8n_wait_seconds: int = Field(default=120, ge=5, le=1800)
+    # n8n 回传文件的上传地址(须是 n8n 能访问到的 AgentOS 后端地址,如
+    # http://host.docker.internal:8000/api/file-transfer/upload);未配置时调用 n8n 不下发上传入口。
+    pipeline_file_gateway_url: str | None = None
+    # 数据任务执行进程(python main.py pipeline-executor)同时执行的任务数。
+    pipeline_executor_concurrency: int = Field(default=2, ge=1, le=16)
 
     # --- 长期 Memory -----------------------
     # Selector/Extractor/Dream 的模型配置已并入 LLM provider 组

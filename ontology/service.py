@@ -154,6 +154,43 @@ class OntologyService:
             return None
         return self.repo.get_version(ontology.id, ontology.current_release_id)
 
+    def dataset_bindings(self, workspace_id: int, dataset_id: int) -> list[dict[str, Any]]:
+        """引用该数据集的映射：工作区内可编辑草稿与当前发布的快照（docs/data-integration-design.html I8）。
+
+        对象映射看 curated_dataset_id，关系映射看源、目标、边三个数据集；同一本体的同一映射只算一次。
+        """
+        bindings: dict[tuple[int, str], dict[str, Any]] = {}
+        for ontology_id, ontology_name, raw in self.repo.binding_snapshots(workspace_id):
+            data = snap.normalize_snapshot(raw)
+            for item in data["mappings"]:
+                if item.get("curated_dataset_id") == dataset_id:
+                    bindings.setdefault(
+                        (ontology_id, str(item.get("id"))),
+                        {
+                            "ontology_id": ontology_id,
+                            "ontology_name": ontology_name,
+                            "mapping_id": str(item.get("id")),
+                            "kind": "object",
+                            "name": str(item.get("entity_class") or item.get("name") or ""),
+                        },
+                    )
+            for item in data["link_mappings"]:
+                ids = {
+                    item.get(key) for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id")
+                }
+                if dataset_id in ids:
+                    bindings.setdefault(
+                        (ontology_id, str(item.get("id"))),
+                        {
+                            "ontology_id": ontology_id,
+                            "ontology_name": ontology_name,
+                            "mapping_id": str(item.get("id")),
+                            "kind": "link",
+                            "name": str(item.get("relation_type") or item.get("name") or ""),
+                        },
+                    )
+        return list(bindings.values())
+
     def require_release(
         self, ontology: OntologyRecord, release_id: int | None = None
     ) -> OntologyVersionRecord:

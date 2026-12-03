@@ -53,7 +53,8 @@ PostgreSQL、Alembic、Anthropic SDK、OpenAI SDK 和 pytest，依赖使用 uv �
    保证「能拿到会话（只有网关拿得到）就一定已注册全部映射」。
    表结构只由 Alembic 迁移建立，启动不建表。
    唯一例外是成品数据集的物理表 `lake.ds_{id}`（docs/ontology-design.html D14）：由 dataset 域的
-   数据层脚本在建数据集时建表、删数据集时删表，不建 ORM、不登记 registry。这些表只能放在 `lake`
+   数据层脚本在建数据集时建表、数据任务入湖时重建表或加列（docs/data-integration-design.html T4）、
+   删数据集时删表，不建 ORM、不登记 registry。这些表只能放在 `lake`
    schema 下，`lake` schema 本身由迁移创建；autogenerate 只比对默认 schema，不会把它们误判为删表。
    除此之外不得在运行时执行 DDL。
 8. feature 包之间只允许 Service 调 Service，不得跨域直接使用别的域的

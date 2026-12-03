@@ -1,3 +1,5 @@
+import asyncio
+import sys
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -15,6 +17,9 @@ from core.error_handlers import (
 from core.errors import AgentException, DatabaseTimeoutError
 from core.logging import request_context_middleware, setup_logging
 from core.run_events import check_run_event_store, close_run_event_store
+from dataset.actions import start_dataset_workers, stop_dataset_workers
+from dataset.assets.actions import start_file_cleanup, stop_file_cleanup
+from dataset.tasks.actions import run_executor, start_task_scheduler, stop_task_scheduler
 from harness.bootstrap import (
     close_mcp_runtime,
     close_sandbox_driver,
@@ -54,6 +59,12 @@ async def lifespan(app: FastAPI):
     start_memory_worker(harness.detached_uow(), harness.model_resolver())
     # 本体的 CDC Worker 与扫描 Worker（docs/ontology-design.html D8）：outbox 靠 SKIP LOCKED 认领，多进程安全。
     start_ontology_workers(harness.detached_uow())
+    # 数据集导入消费者（docs/data-integration-design.html）：配置了 NATS 才起，连不上时后台退避重连。
+    start_dataset_workers(harness.detached_uow())
+    # 流水线附件的过期清理（docs/data-integration-design.html N4）：每 5 分钟删一批过期文件。
+    start_file_cleanup(harness.detached_uow())
+    # 数据任务调度（docs/data-integration-design.html T2）：到点只发 NATS 消息，执行在独立进程；另挂对账。
+    await start_task_scheduler(harness.detached_uow())
     # 会话沙箱的配置与驱动必填:缺配置或驱动取值不认识时启动即失败,不回落到本机执行。
     # 维护循环每进程一个:看护后台命令(SKIP LOCKED 认领)、执行销毁 outbox、孤儿对账。
     sandbox_config()
@@ -72,6 +83,9 @@ async def lifespan(app: FastAPI):
         # 回合已全部收尾,不会再唤醒 Worker;限时等在途 Job,未完成的交还队列。
         await stop_memory_worker()
         await stop_ontology_workers()
+        stop_task_scheduler()
+        await stop_dataset_workers()
+        await stop_file_cleanup()
         # 执行已全部收尾、不会再借 MCP 连接;运行时没创建过就不创建。
         await close_mcp_runtime()
         await close_sandbox_driver()
@@ -98,8 +112,20 @@ def create_app() -> FastAPI:
     return app
 
 
-# 模块级 app 供 `uvicorn main:app` 和测试导入；直接运行本文件时用它启动开发服务。
+async def pipeline_executor() -> int:
+    """数据任务执行进程（docs/data-integration-design.html T2）：只消费 NATS 执行消息，不起 HTTP 服务。"""
+    setup_logging()
+    try:
+        return await run_executor(default_harness().detached_uow())
+    finally:
+        await close_sandbox_driver()
+
+
+# 模块级 app 供 `uvicorn main:app` 和测试导入；直接运行本文件时用它启动开发服务，
+# `python main.py pipeline-executor` 启动数据任务执行进程。
 app = create_app()
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["pipeline-executor"]:
+        sys.exit(asyncio.run(pipeline_executor()))
     uvicorn.run(app, host="0.0.0.0", port=8000)

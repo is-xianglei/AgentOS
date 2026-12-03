@@ -1,6 +1,6 @@
 """成品数据集物理表 lake.ds_{id} 的数据层操作（docs/ontology-design.html D14）。
 
-全仓唯一允许在运行时执行 DDL 的地方（CLAUDE.md 架构与职责第 7 条）：只建、删 lake schema 下的表。
+全仓唯一允许在运行时执行 DDL 的地方（CLAUDE.md 架构与职责第 7 条）：只建表、删表、给表加列，都在 lake schema 下。
 表名由数据集 ID 生成，列名由序号生成（c0、c1…），都不来自用户输入；逻辑列名到物理列名的映射存在
 datasets.lake_columns。每列 TEXT NOT NULL，缺失值存空串；主键契约建成主键。
 """
@@ -13,8 +13,10 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     Table,
     Text,
+    and_,
     delete,
     func,
+    or_,
     select,
     text,
 )
@@ -51,6 +53,26 @@ def create_table(
     table = _table(dataset_id, lake_columns, primary_key)
     db.execute(CreateTable(table))
     return f"{LAKE_SCHEMA}.{table.name}"
+
+
+def add_columns(db: Session, dataset_id: int, physical: Sequence[str]) -> None:
+    """增量入湖时补新列：TEXT NOT NULL DEFAULT ''，物理列名由序号生成。"""
+    for name in physical:
+        if not name.startswith("c") or not name[1:].isdigit():
+            raise ValueError(f"非法物理列名 {name}")
+        db.execute(
+            text(
+                f'ALTER TABLE {LAKE_SCHEMA}."{lake_table_name(dataset_id)}" '
+                f"ADD COLUMN \"{name}\" TEXT NOT NULL DEFAULT ''"
+            )
+        )
+
+
+def next_physical(lake_columns: Mapping[str, str], names: Sequence[str]) -> dict[str, str]:
+    """给新列分配物理列名，从现有最大序号之后接着编。"""
+    used = [int(value[1:]) for value in lake_columns.values() if value[1:].isdigit()]
+    start = max(used, default=-1) + 1
+    return {name: f"c{start + index}" for index, name in enumerate(names)}
 
 
 def drop_table(db: Session, dataset_id: int) -> None:
@@ -90,6 +112,27 @@ def upsert_rows(
         db.execute(stmt)
 
 
+def insert_rows(
+    db: Session,
+    dataset_id: int,
+    lake_columns: Mapping[str, str],
+    primary_key: Sequence[str],
+    rows: Sequence[Row],
+) -> None:
+    """直接插入，不处理冲突：追加类入库与没有主键的表用。"""
+    table = _table(dataset_id, lake_columns, primary_key)
+    for start in range(0, len(rows), _BATCH):
+        batch = [_to_physical(row, lake_columns) for row in rows[start : start + _BATCH]]
+        if batch:
+            db.execute(insert(table).values(batch))
+
+
+def clear_rows(
+    db: Session, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+) -> None:
+    db.execute(delete(_table(dataset_id, lake_columns, primary_key)))
+
+
 def delete_rows(
     db: Session,
     dataset_id: int,
@@ -127,3 +170,25 @@ def count_rows(
 ) -> int:
     table = _table(dataset_id, lake_columns, primary_key)
     return int(db.scalar(select(func.count()).select_from(table)) or 0)
+
+
+def rows_by_keys(
+    db: Session,
+    dataset_id: int,
+    lake_columns: Mapping[str, str],
+    primary_key: Sequence[str],
+    keys: Sequence[Row],
+) -> list[Row]:
+    """按主键值取行；keys 是只含主键列的行。"""
+    if not keys or not primary_key:
+        return []
+    table = _table(dataset_id, lake_columns, primary_key)
+    found: list[Row] = []
+    for start in range(0, len(keys), _BATCH):
+        conditions = [
+            and_(*(table.c[lake_columns[name]] == (key.get(name) or "") for name in primary_key))
+            for key in keys[start : start + _BATCH]
+        ]
+        stmt = select(table).where(or_(*conditions))
+        found.extend(_to_logical(dict(row._mapping), lake_columns) for row in db.execute(stmt))
+    return found

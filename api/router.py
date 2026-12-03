@@ -3,6 +3,9 @@ from fastapi import APIRouter
 from agent import api as agent_api
 from auth import api as auth_api
 from dataset import api as dataset_api
+from dataset.assets import api as asset_api
+from dataset.pipeline import api as pipeline_api
+from dataset.tasks import api as pipeline_task_api
 from department import api as department_api
 from group import api as group_api
 from interaction import api as interaction_api
@@ -62,4 +65,18 @@ api_router.include_router(
     tags=["ontology-network"],
 )
 api_router.include_router(dataset_api.router, prefix="/datasets", tags=["datasets"])
-api_router.include_router(dataset_api.pipeline_router, prefix="/pipelines", tags=["datasets"])
+api_router.include_router(pipeline_api.router, prefix="/pipelines", tags=["pipelines"])
+api_router.include_router(pipeline_api.steward_router, prefix="/steward", tags=["pipelines"])
+api_router.include_router(pipeline_task_api.router, prefix="/pipeline-tasks", tags=["pipelines"])
+api_router.include_router(asset_api.transfer_router, prefix="/file-transfer", tags=["pipelines"])
+api_router.include_router(asset_api.asset_router, prefix="/file-assets", tags=["pipelines"])
+api_router.include_router(
+    asset_api.public_router, prefix="/public/file-assets", tags=["pipelines"]
+)
+api_router.include_router(
+    dataset_api.share_router, prefix="/manual-dataset-sharing", tags=["datasets"]
+)
+api_router.include_router(
+    dataset_api.public_router, prefix="/public/manual-datasets", tags=["datasets"]
+)
+api_router.include_router(dataset_api.curated_router, prefix="/curated", tags=["datasets"])

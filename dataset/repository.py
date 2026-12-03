@@ -10,12 +10,21 @@ from sqlalchemy.orm import Session, undefer
 from dataset.models import (
     DatasetChangesetRecord,
     DatasetChangesetRowRecord,
+    DatasetImportJobRecord,
+    DatasetMigrationJobRecord,
     DatasetRecord,
+    DatasetReviewEditRecord,
+    DatasetShareChangeRecord,
+    DatasetShareRecord,
     DatasetVersionEventRecord,
     DatasetVersionRecord,
     DatasetWriteLockRecord,
     PipelineRecord,
 )
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class DatasetRepository:
@@ -51,19 +60,22 @@ class DatasetRepository:
         workspace_id: int,
         *,
         kind: str | None = None,
-        source: str | None = None,
+        sources: Sequence[str] | None = None,
+        search: str = "",
+        sort_by: str = "updated_at",
         offset: int = 0,
         limit: int | None = None,
     ) -> tuple[list[DatasetRecord], int]:
         stmt = select(DatasetRecord).where(DatasetRecord.workspace_id == workspace_id)
         if kind is not None:
             stmt = stmt.where(DatasetRecord.kind == kind)
-        if source is not None:
-            stmt = stmt.where(DatasetRecord.source == source)
+        if sources is not None:
+            stmt = stmt.where(DatasetRecord.source.in_(tuple(sources)))
+        if search:
+            stmt = stmt.where(DatasetRecord.name.ilike(f"%{_escape_like(search)}%", escape="\\"))
         total = int(self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
-        stmt = stmt.order_by(DatasetRecord.updated_at.desc(), DatasetRecord.id.desc()).offset(
-            offset
-        )
+        order = DatasetRecord.created_at if sort_by == "created_at" else DatasetRecord.updated_at
+        stmt = stmt.order_by(order.desc(), DatasetRecord.id.desc()).offset(offset)
         if limit is not None:
             stmt = stmt.limit(limit)
         return list(self.db.scalars(stmt)), total
@@ -224,6 +236,24 @@ class DatasetRepository:
         stmt = select(PipelineRecord).where(PipelineRecord.source_dataset_id.in_(set(dataset_ids)))
         return list(self.db.scalars(stmt))
 
+    def curated_by_producer(self, workspace_id: int, pipeline_id: int) -> list[DatasetRecord]:
+        stmt = (
+            select(DatasetRecord)
+            .where(
+                DatasetRecord.workspace_id == workspace_id,
+                DatasetRecord.kind == "curated",
+                DatasetRecord.producer_pipeline_id == pipeline_id,
+            )
+            .order_by(DatasetRecord.id)
+        )
+        return list(self.db.scalars(stmt))
+
+    def max_version_no(self, dataset_id: int) -> int:
+        stmt = select(func.max(DatasetVersionRecord.version_no)).where(
+            DatasetVersionRecord.dataset_id == dataset_id
+        )
+        return int(self.db.scalar(stmt) or 0)
+
     def curated_by_pipeline(self, pipeline_ids: Sequence[int]) -> dict[int, list[int]]:
         if not pipeline_ids:
             return {}
@@ -234,3 +264,175 @@ class DatasetRepository:
         for pipeline_id, dataset_id in self.db.execute(stmt):
             result.setdefault(pipeline_id, []).append(dataset_id)
         return result
+
+    # -------------------------------------------------------------- 导入任务
+
+    def import_job(self, job_id: str, *, for_update: bool = False) -> DatasetImportJobRecord | None:
+        stmt = select(DatasetImportJobRecord).where(DatasetImportJobRecord.id == job_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return self.db.scalars(stmt).first()
+
+    # -------------------------------------------------------------- 分享
+
+    def share(self, share_id: int, *, for_update: bool = False) -> DatasetShareRecord | None:
+        stmt = select(DatasetShareRecord).where(DatasetShareRecord.id == share_id)
+        if for_update:
+            stmt = stmt.with_for_update(key_share=True)
+        return self.db.scalars(stmt).first()
+
+    def share_by_hash(self, token_hash: str) -> DatasetShareRecord | None:
+        stmt = select(DatasetShareRecord).where(DatasetShareRecord.token_hash == token_hash)
+        return self.db.scalars(stmt).first()
+
+    def shares(self, dataset_id: int, created_by: int | None) -> list[DatasetShareRecord]:
+        stmt = select(DatasetShareRecord).where(DatasetShareRecord.dataset_id == dataset_id)
+        if created_by is not None:
+            stmt = stmt.where(DatasetShareRecord.created_by_user_id == created_by)
+        stmt = stmt.order_by(DatasetShareRecord.created_at.desc(), DatasetShareRecord.id.desc())
+        return list(self.db.scalars(stmt))
+
+    def change(
+        self, change_id: int, *, for_update: bool = False
+    ) -> DatasetShareChangeRecord | None:
+        stmt = select(DatasetShareChangeRecord).where(DatasetShareChangeRecord.id == change_id)
+        if for_update:
+            stmt = stmt.with_for_update(key_share=True)
+        return self.db.scalars(stmt).first()
+
+    def pending_change(self, share_id: int) -> DatasetShareChangeRecord | None:
+        stmt = select(DatasetShareChangeRecord).where(
+            DatasetShareChangeRecord.share_id == share_id,
+            DatasetShareChangeRecord.status == "pending",
+        )
+        return self.db.scalars(stmt).first()
+
+    def share_changes(self, share_id: int, limit: int) -> list[DatasetShareChangeRecord]:
+        stmt = (
+            select(DatasetShareChangeRecord)
+            .where(DatasetShareChangeRecord.share_id == share_id)
+            .order_by(
+                DatasetShareChangeRecord.created_at.desc(), DatasetShareChangeRecord.id.desc()
+            )
+            .limit(limit)
+        )
+        return list(self.db.scalars(stmt))
+
+    def changes_page(
+        self,
+        workspace_id: int,
+        *,
+        dataset_id: int | None,
+        status: str | None,
+        search: str,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[tuple[DatasetShareChangeRecord, DatasetRecord, DatasetShareRecord]], int]:
+        change = DatasetShareChangeRecord
+        stmt = (
+            select(change, DatasetRecord, DatasetShareRecord)
+            .join(DatasetRecord, DatasetRecord.id == change.dataset_id)
+            .join(DatasetShareRecord, DatasetShareRecord.id == change.share_id)
+            .where(DatasetRecord.workspace_id == workspace_id)
+        )
+        if dataset_id is not None:
+            stmt = stmt.where(change.dataset_id == dataset_id)
+        if status is not None:
+            stmt = stmt.where(change.status == status)
+        if search:
+            pattern = f"%{_escape_like(search)}%"
+            stmt = stmt.where(
+                DatasetRecord.name.ilike(pattern, escape="\\")
+                | DatasetShareRecord.label.ilike(pattern, escape="\\")
+            )
+        total = int(self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        stmt = stmt.order_by(change.created_at.desc(), change.id.desc()).offset(offset).limit(limit)
+        return [(row[0], row[1], row[2]) for row in self.db.execute(stmt)], total
+
+    # -------------------------------------------------------------- 成品数据集审核
+
+    def version_by_id(self, version_id: int, *, for_update: bool = False) -> DatasetVersionRecord | None:
+        stmt = select(DatasetVersionRecord).where(DatasetVersionRecord.id == version_id)
+        if for_update:
+            stmt = stmt.with_for_update(key_share=True)
+        return self.db.scalars(stmt).first()
+
+    def approved_before(self, dataset_id: int, version_no: int) -> DatasetVersionRecord | None:
+        stmt = (
+            select(DatasetVersionRecord)
+            .where(
+                DatasetVersionRecord.dataset_id == dataset_id,
+                DatasetVersionRecord.version_no < version_no,
+                DatasetVersionRecord.review_status == "approved",
+            )
+            .order_by(DatasetVersionRecord.version_no.desc())
+        )
+        return self.db.scalars(stmt).first()
+
+    def review_edits(self, version_id: int) -> list[DatasetReviewEditRecord]:
+        stmt = (
+            select(DatasetReviewEditRecord)
+            .where(DatasetReviewEditRecord.dataset_version_id == version_id)
+            .order_by(DatasetReviewEditRecord.id)
+        )
+        return list(self.db.scalars(stmt))
+
+    def add_review_edits(self, rows: Sequence[dict[str, Any]]) -> None:
+        if rows:
+            self.db.add_all(DatasetReviewEditRecord(**row) for row in rows)
+            self.db.flush()
+
+    def changeset_for_version(self, version_id: int) -> DatasetChangesetRecord | None:
+        stmt = select(DatasetChangesetRecord).where(
+            DatasetChangesetRecord.dataset_version_id == version_id
+        )
+        return self.db.scalars(stmt).first()
+
+    def changeset_sample(
+        self, changeset_id: int, change_type: str, limit: int
+    ) -> list[DatasetChangesetRowRecord]:
+        stmt = (
+            select(DatasetChangesetRowRecord)
+            .where(
+                DatasetChangesetRowRecord.changeset_id == changeset_id,
+                DatasetChangesetRowRecord.change_type == change_type,
+            )
+            .order_by(DatasetChangesetRowRecord.row_pk)
+            .limit(limit)
+        )
+        return list(self.db.scalars(stmt))
+
+    def changeset_rows_by_pk(
+        self, changeset_id: int, row_pks: Sequence[str]
+    ) -> dict[str, DatasetChangesetRowRecord]:
+        if not row_pks:
+            return {}
+        stmt = select(DatasetChangesetRowRecord).where(
+            DatasetChangesetRowRecord.changeset_id == changeset_id,
+            DatasetChangesetRowRecord.row_pk.in_(set(row_pks)),
+        )
+        return {record.row_pk: record for record in self.db.scalars(stmt)}
+
+    # -------------------------------------------------------------- 迁移任务
+
+    def migration_job(
+        self, job_id: str, *, for_update: bool = False
+    ) -> DatasetMigrationJobRecord | None:
+        stmt = select(DatasetMigrationJobRecord).where(DatasetMigrationJobRecord.id == job_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return self.db.scalars(stmt).first()
+
+    def migration_jobs(
+        self, workspace_id: int, owner_user_id: int, limit: int
+    ) -> list[DatasetMigrationJobRecord]:
+        stmt = (
+            select(DatasetMigrationJobRecord)
+            .where(
+                DatasetMigrationJobRecord.workspace_id == workspace_id,
+                DatasetMigrationJobRecord.owner_user_id == owner_user_id,
+            )
+            .order_by(DatasetMigrationJobRecord.created_at.desc(), DatasetMigrationJobRecord.id)
+            .limit(limit)
+        )
+        return list(self.db.scalars(stmt))

@@ -61,7 +61,7 @@ async def test_ontology_http_flow(client: httpx.AsyncClient) -> None:
     assert _data(await client.get("/api/datasets"))["total"] == 2
     assert _data(await client.get(f"/api/datasets/{devices['id']}/preview?limit=2"))["total_rows"] == 3
     assert _data(await client.get(f"/api/datasets/{devices['id']}/schema"))["columns"]
-    assert _data(await client.get("/api/datasets/curated")) == []
+    assert _data(await client.get("/api/curated")) == []
     assert _data(await client.get("/api/pipelines")) == []
 
     created = _data(await client.post("/api/ontologies", json={"name": "HTTP 本体", "domain": "制造"}))
