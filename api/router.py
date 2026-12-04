@@ -14,6 +14,7 @@ from mcp_server import api as mcp_server_api
 from memory import api as memory_api
 from model_service import api as model_service_api
 from ontology import api as ontology_api
+from ontology.exploration import api as exploration_api
 from ontology_runtime import api as ontology_runtime_api
 from permission import api as permission_api
 from plan import api as plan_api
@@ -57,6 +58,9 @@ api_router.include_router(user_api.router, prefix="/users", tags=["users"])
 api_router.include_router(workflow_api.router, prefix="/workflows", tags=["workflows"])
 api_router.include_router(workspace_api.router, prefix="/workspaces", tags=["workspaces"])
 api_router.include_router(ontology_api.router, prefix="/ontologies", tags=["ontologies"])
+api_router.include_router(
+    exploration_api.router, prefix="/ontologies", tags=["ontology-exploration"]
+)
 api_router.include_router(ontology_runtime_api.router, prefix="/ontologies", tags=["ontologies"])
 api_router.include_router(ontology_api.domain_router, prefix="/ontology-domains", tags=["ontologies"])
 api_router.include_router(

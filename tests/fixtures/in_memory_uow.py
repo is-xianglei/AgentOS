@@ -50,11 +50,27 @@ from tools.service import LedgerEntry, LedgerTicket
 from workflow.service import WorkflowPlan
 
 
+class _NullScalars:
+    """空会话没有行：供新增的上下文读取等查询返回空结果。"""
+
+    def first(self) -> None:
+        return None
+
+    def all(self) -> list[Any]:
+        return []
+
+    def __iter__(self):
+        return iter(())
+
+
 class _NullSync:
-    """没有给同步会话替身时的占位：数据层 flush 是空操作。"""
+    """没有给同步会话替身时的占位：数据层 flush 是空操作，查询返回空结果。"""
 
     def flush(self) -> None:
         return None
+
+    def scalars(self, statement: Any) -> _NullScalars:
+        return _NullScalars()
 
 
 class InMemoryUnitOfWork:

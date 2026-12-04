@@ -46,6 +46,8 @@ TURN_STATUSES = (
 TURN_ACTIVE_STATUSES = ("queued", "running", "awaiting_interaction")
 # 会话表只存生命周期；接口的运行态 status 由最近的回合派生（docs/short-transaction-design.md §6.1）。
 SESSION_LIFECYCLES = ("active", "archived")
+# 会话上下文的生命周期：同一会话同一时间只有一个 active，其余挂起或关闭。
+CONTEXT_STATUSES = ("active", "suspended", "closed")
 
 
 class SessionRecord(Base):
@@ -192,6 +194,67 @@ class SessionRecord(Base):
     )
 
 
+class SessionContextRecord(Base):
+    """会话上下文：会话当前在哪个领域、围绕哪个目标工作（docs/ontology-exploration-design.html）。
+
+    同一会话同一时间只有一个 active，由部分唯一索引保证；旧的转 suspended 保留画布与未决问题。
+    state 存该领域的小工作态（本体探索画布、canvas_version、目标摘要等），全员按 kind 注册表解释。
+    """
+
+    __tablename__ = "session_contexts"
+    __table_args__ = (
+        # 每会话一个活跃上下文：并行工作靠多会话，不靠一个会话塞多个上下文。
+        Index(
+            "uq_session_contexts_active_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text("status = 'active' AND is_deleted = false"),
+        ),
+        CheckConstraint(sql_in("status", CONTEXT_STATUSES), name="ck_session_contexts_status"),
+        {"comment": "会话上下文：会话当前在哪个领域、哪个目标上工作"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="上下文ID")
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        index=True,
+        comment="所属会话ID",
+    )
+    kind: Mapped[str] = mapped_column(
+        String(64), comment="上下文类型，如 ontology_exploration / pipeline_steward"
+    )
+    target_kind: Mapped[str] = mapped_column(
+        String(64), comment="目标类型，如 ontology_draft_version"
+    )
+    target_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True, index=True, comment="目标ID；目标删除后保留历史"
+    )
+    state: Mapped[dict[str, Any]] = mapped_column(
+        MutableDict.as_mutable(json_type()),
+        default=dict,
+        comment="该领域的小工作态：画布、canvas_version、目标摘要等",
+    )
+    state_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1"), comment="state 的结构版本，用于迁移"
+    )
+    revision: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), comment="state 的乐观锁版本，每次写入加 1"
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        default="active",
+        server_default="active",
+        index=True,
+        comment="状态: active 当前使用 / suspended 已挂起 / closed 已关闭",
+    )
+    created_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="创建该上下文的用户ID",
+    )
+
+
 class SessionMessage(Base):
     __tablename__ = "session_messages"
     __table_args__: ClassVar[dict[str, str]] = {"comment": "会话上下文消息"}
@@ -305,6 +368,12 @@ class SessionTurnRecord(Base):
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="可信工作区ID",
+    )
+    context_id: Mapped[int | None] = mapped_column(
+        ForeignKey("session_contexts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="执行该回合时所属的会话上下文ID；切换上下文后历史回合仍指向旧上下文",
     )
     status: Mapped[str] = mapped_column(
         String(32),

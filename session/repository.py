@@ -377,11 +377,16 @@ class SessionRepository:
         origin: str,
     ) -> SessionTurnRecord:
         """建待认领的轮次（queued，阶段 queued）；同会话已有活跃轮次时撞写者槽索引，flush 时抛 IntegrityError。"""
+        # 回合归属执行时的 active 上下文；切换上下文后历史回合仍指向旧上下文。
+        from session.contexts import active_context
+
+        context = active_context(self.db, session.id)
         turn = SessionTurnRecord(
             id=turn_id,
             session_id=session.id,
             user_id=session.user_id,
             workspace_id=session.workspace_id,
+            context_id=context.id if context is not None else None,
             status="queued",
             phase="queued",
             started_message_id=started_message_id,

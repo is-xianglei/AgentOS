@@ -372,6 +372,13 @@ async def run_lead_turn(
         session_prompt = configuration.agent_prompt
     else:
         session_prompt = session.system_prompt
+    # 上下文片段追加在会话提示之后：切换上下文是换世界观，不换 Agent。
+    if configuration.context_prompt:
+        session_prompt = (
+            f"{session_prompt}\n\n{configuration.context_prompt}"
+            if session_prompt
+            else configuration.context_prompt
+        )
     active_plan = await execution.executor.active_plan()
     active_tools = configuration.tools_for_mode(active_plan is not None)
     # 系统指令按回合冻结：块形式携带缓存断点，tools + 稳定段跨回合复用，

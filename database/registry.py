@@ -60,6 +60,11 @@ from ontology.models import (  # noqa: F401
     OntologyTrialRunRecord,
     OntologyVersionRecord,
 )
+from ontology.exploration.models import (  # noqa: F401
+    OntologyExplorationDocumentRecord,
+    OntologyExplorationDraftRecord,
+    OntologyExplorationQuestionRecord,
+)
 from ontology_runtime.models import (  # noqa: F401
     OntologyActionLogRecord,
     OntologyActionRuntimeRecord,

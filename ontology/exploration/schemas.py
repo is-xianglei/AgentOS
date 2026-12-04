@@ -1,0 +1,184 @@
+"""业务澄清的接口与状态模型。state 存在 session_contexts.state，拒绝未知字段。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ExplorationState(BaseModel):
+    """探索上下文的小工作态：绑定目标 + 画布 + 画布版本 + 未决问题计数。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ontology_id: int
+    ontology_name: str
+    version_id: int
+    version_number: str
+    canvas: dict[str, Any] = Field(default_factory=dict)
+    canvas_version: int = 0
+    open_blocking: int = 0
+    open_advisory: int = 0
+
+
+class GateIssue(BaseModel):
+    code: str
+    kind: str
+    id: int | str | None = None
+    name: str | None = None
+    message: str
+    field: str | None = None
+    target_id: int | str | None = None
+    target_name: str | None = None
+
+
+class GateResult(BaseModel):
+    key: str
+    label: str
+    stage: int
+    blocking: list[GateIssue] = Field(default_factory=list)
+    advisory: list[GateIssue] = Field(default_factory=list)
+    passed: bool
+
+
+class GateSummary(BaseModel):
+    gates: list[GateResult]
+    blocking_count: int
+    advisory_count: int
+    ready: bool
+    current_gate: str | None = None
+    current_label: str | None = None
+
+
+class ExplorationDocumentSummary(BaseModel):
+    id: int
+    context_id: int
+    version: int
+    title: str
+    status: str
+    forced: bool
+    stale: bool
+    created_at: datetime | None
+
+
+class ExplorationDocumentItem(ExplorationDocumentSummary):
+    markdown: str
+    canvas_fingerprint: str
+    failed_gates: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExplorationDocumentCreateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    force: bool = Field(default=False, description="门禁未过时强制生成；会记录未过的门")
+
+
+class ExplorationDraftSummary(BaseModel):
+    id: int
+    context_id: int
+    version: int
+    document_id: int | None
+    status: str
+    canvas_fingerprint: str
+    created_count: int
+    skipped_count: int
+    warning_count: int
+    conflict_count: int
+    target_version_id: int | None
+    stale: bool
+    created_at: datetime | None
+
+
+class ExplorationDraftItem(ExplorationDraftSummary):
+    created_items: list[dict[str, Any]] = Field(default_factory=list)
+    skipped_items: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExplorationDraftCreateRequest(BaseModel):
+    document_id: int | None = Field(
+        default=None,
+        gt=0,
+        description="基于哪份文档生成；省略时用最新 current 文档",
+    )
+
+
+class ExplorationDraftApplyRequest(BaseModel):
+    confirm: bool = Field(description="必须为 true 才执行；保护误操作")
+    selected_ids: list[str] = Field(
+        default_factory=list,
+        description="要应用的元素 target_id 白名单；空列表表示全部应用",
+    )
+
+
+class ExplorationSessionCreateRequest(BaseModel):
+    draft_version_id: int = Field(gt=0, description="绑定的编辑中草稿版本ID")
+    title: str | None = Field(default=None, max_length=200, description="会话标题")
+
+
+class QuestionItem(BaseModel):
+    id: int
+    kind: Literal["blocking", "advisory"]
+    question: str
+    target: dict[str, Any]
+    options: list[str]
+    suggestion: str
+    status: str
+    answer: str | None
+    created_at: datetime | None
+    resolved_at: datetime | None
+
+
+class ContextItem(BaseModel):
+    id: int
+    kind: str
+    target_kind: str
+    target_id: int | None
+    status: str
+    revision: int
+    state_version: int
+
+
+class ExplorationSessionItem(BaseModel):
+    session_id: int
+    title: str
+    context_id: int
+    status: str
+    version_id: int | None
+    version_number: str | None
+    canvas_version: int
+    counts: dict[str, int]
+    blocking_open: int
+    updated_at: datetime | None
+
+
+class ExplorationSessionDetail(BaseModel):
+    session_id: int
+    title: str
+    session_status: str
+    editable: bool
+    ontology_id: int
+    ontology_name: str
+    version_number: str
+    context: ContextItem
+    canvas: dict[str, Any]
+    counts: dict[str, int]
+    blocking_open: int
+    readiness: GateSummary
+    questions: list[QuestionItem]
+
+
+class CanvasResponse(BaseModel):
+    context_id: int
+    canvas: dict[str, Any]
+    canvas_version: int
+    counts: dict[str, int]
+    blocking_open: int
+    readiness: GateSummary
+    editable: bool
+
+
+class ResolveQuestionRequest(BaseModel):
+    answer: str = Field(min_length=1, max_length=4000, description="用户给出的答案")

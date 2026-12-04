@@ -18,6 +18,13 @@ from harness.adapters.tools.builtin.ontology import (
     OntologySemanticWriteTool,
     OntologySentinelTool,
 )
+from ontology.exploration.tools import (
+    GetCanvasElementsTool,
+    RaiseQuestionsTool,
+    RemoveElementsTool,
+    ResolveQuestionsTool,
+    UpsertElementsTool,
+)
 from harness.adapters.tools.builtin.plan_mode import EnterPlanModeTool, ExitPlanModeTool
 from harness.adapters.tools.builtin.read import ReadTool
 from harness.adapters.tools.builtin.skill import SkillResourceTool, SkillRunTool, SkillTool
@@ -46,6 +53,12 @@ __all__ = [
     "OntologyRunActionTool",
     "OntologySentinelTool",
     "OntologySemanticWriteTool",
+    # 业务澄清工具（只在带 active 业务澄清上下文的会话里可见）
+    "GetCanvasElementsTool",
+    "UpsertElementsTool",
+    "RemoveElementsTool",
+    "RaiseQuestionsTool",
+    "ResolveQuestionsTool",
     "AgentTool",
     "AskUserQuestionTool",
     "BashTool",
