@@ -196,6 +196,7 @@ def test_behaviors_become_actions_with_parameters_and_approval():
     action_names = {item["name"] for item in snapshot["actions"]}
     assert "create_order" in action_names
     assert "pay_order" in action_names
+    assert all(item["rules"] == [] for item in snapshot["actions"])
     create = next(item for item in snapshot["actions"] if item["name"] == "create_order")
     param_names = {p["name"] for p in create["parameters"]}
     assert "customer_id" in param_names

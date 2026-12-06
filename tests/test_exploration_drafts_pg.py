@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -16,6 +17,8 @@ from core.errors import AgentException
 from ontology import service as ontology_scripts
 from ontology.exploration import canvas as canvas_ops
 from ontology.exploration import service as exploration_scripts
+from harness.domain.tool import ToolContext
+from ontology.exploration.tools import ApplyDraftInput, ApplyDraftTool
 from ontology.schemas import DraftCreateRequest, OntologyCreateRequest
 from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.shared_uow import SharedConnectionGateway
@@ -386,6 +389,99 @@ async def test_apply_draft_writes_to_version_and_marks_applied(env):
 
     names = await gateway.read(_check)
     assert "order" in names
+
+
+async def test_apply_draft_tool_requires_confirmation_and_applies(env):
+    gateway, (user_id, workspace_id) = env
+    detail, doc = await _prepare_with_doc(gateway, workspace_id, user_id)
+
+    def _gen(db):
+        context = exploration_scripts._latest_context(db, detail.session_id)
+        assert context is not None
+        return exploration_scripts.generate_draft(db, context, user_id, doc.id).id
+
+    draft_id = await gateway.write(_gen)
+    tool_ctx = ToolContext(
+        session_id=detail.session_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
+    )
+
+    def _without_confirmation(db):
+        outcome = ApplyDraftTool().apply(
+            db,
+            ApplyDraftInput(draft_id=draft_id),
+            tool_ctx,
+        )
+        assert outcome.value.is_error
+        return outcome.value
+
+    rejected = await gateway.write(_without_confirmation)
+    assert "confirm=true" in rejected.text
+
+    def _still_pending(db):
+        context = exploration_scripts._latest_context(db, detail.session_id)
+        assert context is not None
+        return exploration_scripts.draft_detail(db, context, draft_id).status
+
+    assert await gateway.read(_still_pending) == "pending"
+
+    def _apply(db):
+        outcome = ApplyDraftTool().apply(
+            db,
+            ApplyDraftInput(draft_id=draft_id, confirm=True),
+            tool_ctx,
+        )
+        assert not outcome.value.is_error, outcome.value.text
+        return json.loads(outcome.value.text)
+
+    applied = await gateway.write(_apply)
+    assert applied["status"] == "applied"
+    assert applied["draft_id"] == draft_id
+    assert applied["target_version_id"] is not None
+
+
+@pytest.mark.parametrize("legacy_rules", ["missing", "null"])
+async def test_workspace_supplies_legacy_action_rules_without_changing_snapshot(env, legacy_rules):
+    from ontology import workspace as workspace_scripts
+    from ontology.models import OntologyVersionRecord
+
+    gateway, (user_id, workspace_id) = env
+    detail, _ = await _prepare_with_doc(gateway, workspace_id, user_id)
+
+    def _legacy_snapshot(db):
+        version = db.get(OntologyVersionRecord, detail.context.target_id)
+        action = {
+            "id": str(uuid.uuid4()),
+            "name": "legacy_action",
+            "parameters": [],
+        }
+        if legacy_rules == "null":
+            action["rules"] = None
+        configured = {
+            "id": str(uuid.uuid4()),
+            "name": "configured_action",
+            "rules": [{"id": "rule-1", "enabled": False}],
+        }
+        version.snapshot = {"actions": [action, configured]}
+        db.flush()
+        return dict(version.snapshot), version.revision, version.snapshot_hash
+
+    before = await gateway.write(_legacy_snapshot)
+    workspace = await gateway.read(
+        workspace_scripts.read_version_workspace,
+        workspace_id,
+        detail.ontology_id,
+        detail.context.target_id,
+    )
+    assert workspace.actions[0]["rules"] == []
+    assert workspace.actions[1]["rules"] == [{"id": "rule-1", "enabled": False}]
+
+    def _stored_snapshot(db):
+        version = db.get(OntologyVersionRecord, detail.context.target_id)
+        return dict(version.snapshot), version.revision, version.snapshot_hash
+
+    assert await gateway.read(_stored_snapshot) == before
 
 
 async def test_apply_twice_is_blocked(env):

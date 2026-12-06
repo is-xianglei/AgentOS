@@ -59,6 +59,7 @@ from runtime.scripts.interaction import (
     interaction_turn,
 )
 from runtime.scripts.activation import read_teammate_source
+from runtime.scripts.config import read_context_kind
 from runtime.scripts.admission import (
     MessageTarget,
     NewSession,
@@ -71,6 +72,7 @@ from runtime.scripts.calls import TurnResults
 from runtime.scripts.turn import load_turn_start
 from runtime.subagent import TeammateLaunch
 from runtime.turn_config import TurnConfiguration, configure_turn
+from session.contexts import get_context_kind
 from session.service import SessionView, TurnClaim, TurnStart
 from tools.actions import UnitOfWorkFactory
 
@@ -373,6 +375,16 @@ class AgentRuntime:
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
+        # 人工审批请求在 HTTP 请求路径执行；此时 self.tools 通常只有平台工具。
+        # 只有审批修改参数时才需要 schema 校验，在线配置的 apply_draft 等上下文工具
+        # 必须补回同一份注册表；普通 allow_once / always_allow 不增加额外读事务。
+        decision_tools = self.tools
+        if kind == "tool_approval" and response_payload.get("updated_input") is not None:
+            context_kind = await self.requests.read(read_context_kind, session_id)
+            if context_kind is not None:
+                context = get_context_kind(context_kind)
+                if context is not None and context.tools:
+                    decision_tools = decision_tools.with_tools(*context.tools)
         decision = DecisionInput(
             session_id=session_id,
             request_id=request_id,
@@ -380,7 +392,7 @@ class AgentRuntime:
             response_payload=response_payload,
             user_id=self.user_id,
             workspace_id=self.workspace_id,
-            tools=self.tools,
+            tools=decision_tools,
         )
         decided = await self.requests.write(None, decide_interaction, decision)
         termination = decided.termination

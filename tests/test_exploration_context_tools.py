@@ -38,6 +38,7 @@ def test_active_context_adds_pack_and_prompt_only():
     # 全局工具照常可用，别的领域工具不会因为上下文出现。
     assert "TaskCreate" in config.tools.names
     assert "OntologyList" not in config.tools.names
+    assert config.tools.policy_for("apply_draft").requires_approval is True
 
 
 def test_unknown_context_kind_does_not_leak_tools():

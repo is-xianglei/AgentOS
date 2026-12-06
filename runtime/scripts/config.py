@@ -67,3 +67,9 @@ def read_turn_config(
     return TurnConfigSource(
         agent=None, delegate_catalog=catalog, roster=roster, **context_fields
     )
+
+
+def read_context_kind(db: Session, session_id: int) -> str | None:
+    """读取会话当前激活的上下文类型，供请求路径校验上下文工具入参。"""
+    context = active_context(db, session_id) if session_id else None
+    return context.kind if context is not None else None

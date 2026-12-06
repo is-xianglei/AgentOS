@@ -377,6 +377,7 @@ def convert(
             "description": str(behavior.get("description") or behavior.get("outcome") or ""),
             "object_type_id": obj_type_id,
             "parameters": params,
+            "rules": [],
             "requires_approval": requires_approval,
             "source": {**source_meta, "canvas_kind": "behaviors", "canvas_id": canvas_id},
         }

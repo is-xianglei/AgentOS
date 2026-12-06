@@ -1362,6 +1362,9 @@ def _prompt(state: Mapping[str, Any]) -> str:
         "可以先假设但需要跨回合追踪的问题用 raise_questions 登记，用户回答后 resolve_questions。",
         "场景与流程只进需求文档，不要硬塞成对象或动作。",
         "质量门全部通过后调用 generate_document 生成需求文档；用户明确要求带缺陷先出文档时才用 force。",
+        "需求文档确认后调用 generate_draft 生成草稿；先向用户说明草稿的新增、跳过、警告和冲突，"
+        "取得用户明确确认并通过工具审批后，才用 apply_draft(confirm=true) 应用到本体模型。"
+        "应用后仍需试跑或发布才会运行生效。",
     ]
     if state.get("open_blocking"):
         lines.append(f"账本还有 {state['open_blocking']} 个未解决的阻塞问题，先销账。")

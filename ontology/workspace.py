@@ -51,6 +51,10 @@ class WorkspaceService:
         self, ontology: OntologyRecord, version: OntologyVersionRecord
     ) -> OntologyWorkspace:
         data = snap.normalize_snapshot(version.snapshot)
+        # 早期转换草稿遗漏动作规则；只补响应，避免改变已存快照的哈希和修订。
+        for action in data["actions"]:
+            if action.get("rules") is None:
+                action["rules"] = []
         mode = workspace_mode(version)
         trials = self.ontologies.repo.latest_trials([version.id])
         trial = trials.get(version.id)

@@ -440,6 +440,68 @@ class GenerateDraftTool(TransactionalTool):
         return Outcome(ToolOutput.ok(_dump(summary)))
 
 
+# ---------------------------------------------------------------------------
+class ApplyDraftInput(BaseModel):
+    draft_id: int = Field(gt=0, description="要应用的草稿ID")
+    selected_ids: list[str] = Field(
+        default_factory=list,
+        description="要应用的元素 target_id 白名单；空列表表示全部应用",
+    )
+    confirm: bool = Field(
+        default=False,
+        description="用户已明确确认应用草稿后才传 true；false 时不会写入本体",
+    )
+
+
+class ApplyDraftTool(TransactionalTool):
+    name = "apply_draft"
+    description = (
+        "把指定草稿合并到绑定的本体编辑中草稿版本。此操作会修改本体模型，"
+        "必须先向用户说明新增、跳过、警告和冲突，再取得用户明确确认并通过工具审批；"
+        "只有 confirm=true 才会实际写入。应用后仍需在本体工作台试跑或发布才会生效。"
+    )
+    input_model = ApplyDraftInput
+    policy = tool_policy(
+        "apply_draft",
+        "mutation",
+        bindable_profiles=ALL_PROFILES,
+        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        requires_approval=True,
+        replay=ReplayPolicy.SAFE,
+    )
+
+    @_guard
+    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
+        parsed = ApplyDraftInput.model_validate(args)
+        if not parsed.confirm:
+            return Outcome(
+                ToolOutput.error(
+                    "应用草稿前必须先向用户说明变更并取得明确确认；确认后请将 confirm=true 重试。"
+                )
+            )
+        context = _context(db, ctx)
+        if ctx.workspace_id is None:
+            raise AgentException.message("应用草稿需要在工作区会话里使用")
+        item = exploration_service.apply_draft(
+            db,
+            context,
+            int(ctx.user_id or 0),
+            ctx.workspace_id,
+            parsed.draft_id,
+            parsed.selected_ids or None,
+        )
+        summary = {
+            "status": item.status,
+            "draft_id": item.id,
+            "target_version_id": item.target_version_id,
+            "created_count": item.created_count,
+            "skipped_count": item.skipped_count,
+            "warning_count": item.warning_count,
+            "conflict_count": item.conflict_count,
+        }
+        return Outcome(ToolOutput.ok(_dump(summary)))
+
+
 # 上下文激活时由 runtime/turn_config.py 注入回合；不进入平台默认工具集。
 _EXPLORATION_CONTEXT_TOOLS = (
     GetCanvasElementsTool(),
@@ -450,5 +512,6 @@ _EXPLORATION_CONTEXT_TOOLS = (
     GenerateDocumentTool(),
     ShowDiagramTool(),
     GenerateDraftTool(),
+    ApplyDraftTool(),
 )
 register_context_tools(EXPLORATION_KIND, _EXPLORATION_CONTEXT_TOOLS)

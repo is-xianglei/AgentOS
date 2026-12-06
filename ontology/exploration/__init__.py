@@ -15,4 +15,5 @@ EXPLORATION_TOOLS = (
     "generate_document",
     "show_diagram",
     "generate_draft",
+    "apply_draft",
 )
