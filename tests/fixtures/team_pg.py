@@ -293,9 +293,19 @@ def _owned_sessions(env: TeamPg) -> set[int]:
     return {env.session_id, *env.extra_sessions}
 
 
-def apply_tool(db: Session, tool: Any, args: Any, ctx: Any) -> Outcome[Any]:
-    """测试用的写脚本：只执行事务型工具的业务写入（不记账本），模拟别的执行在自己的工作单元里写。"""
-    return tool.apply(db, args, ctx)
+def tool_ctx(uow: Any, base: Any, *, hints: Any = None) -> Any:
+    """测试用的工具上下文：读写各经一次短事务执行，唤醒提示交给调度器（模拟运行时的注入）。"""
+
+    def as_outcome(db: Any, script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return Outcome(script(db, *args, **kwargs))
+
+    async def write(script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return await uow.write(None, as_outcome, script, *args, **kwargs)
+
+    async def read(script: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return await uow.read(script, *args, **kwargs)
+
+    return replace(base, read=read, write=write, wake=None if hints is None else hints.hint)
 
 
 def insert_tool_call(
@@ -367,7 +377,7 @@ async def history(env: TeamPg, member_name: str) -> list[tuple[str, Any]]:
 
 __all__ = [
     "TeamPg",
-    "apply_tool",
+    "tool_ctx",
     "cleanup",
     "history",
     "idle_in_transaction",

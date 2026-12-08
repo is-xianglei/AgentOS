@@ -1689,7 +1689,7 @@ def test_mcp_server_package_checker_reports_imports(source: str, expected: list[
 # 第 1 步按现状计数建的白名单在 §18 第 10 步清零后删除：每条规则没有例外，违规一律为零。
 
 _NON_FEATURE_PACKAGES = frozenset({"api", "core", "database", "harness", "hooks", "runtime"})
-_ACTION_LAYER_MODULE_NAMES = frozenset({"api", "actions"})
+_ACTION_LAYER_MODULE_NAMES = frozenset({"api", "actions", "tools"})
 _SCRIPT_PACKAGE = "runtime.scripts"
 _TRANSACTIONAL_TOOL_BASE = "TransactionalTool"
 _ORM_BASE = "database.base.Base"
@@ -2217,7 +2217,8 @@ def test_transaction_rules_have_no_violations(rule: str) -> None:
         ("runtime.scripts", True),
         ("runtime.scripts.turn", True),
         ("runtime.execution", False),
-        ("harness.adapters.tools.builtin.task", True),
+        ("harness.adapters.tools.builtin.ontology", True),
+        ("harness.adapters.tools.builtin.team", False),
         ("harness.adapters.tools.builtin.bash", False),
         ("harness.app.loop", False),
         ("database.uow", False),
@@ -2226,7 +2227,7 @@ def test_transaction_rules_have_no_violations(rule: str) -> None:
 )
 def test_data_layer_classifier(module: str, expected: bool) -> None:
     """检查器自测：定义事务型工具的模块按探测结果算数据层。"""
-    tools = frozenset({"harness.adapters.tools.builtin.task"})
+    tools = frozenset({"harness.adapters.tools.builtin.ontology"})
     ctx = replace(_rule_context(), transactional_tools=tools)
 
     assert _is_data_layer(module, ctx) is expected
@@ -2261,7 +2262,10 @@ def test_orm_entity_detector_follows_base_inheritance() -> None:
 
 
 _TOOLS_CTX_MODULES = frozenset(
-    {"harness.adapters.tools.builtin.task", "harness.adapters.tools.builtin.team"}
+    {
+        "harness.adapters.tools.builtin.write_plan",
+        "harness.adapters.tools.builtin.ontology",
+    }
 )
 _TYPE_CHECKING_ANTHROPIC = (
     "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import anthropic"
@@ -2331,13 +2335,13 @@ _RULE_CHECKER_CASES: list[tuple[str, str, str, list[str]]] = [
     ("R3", "runtime.scripts.turn", "from runtime.team import TeamRuntime", ["runtime"]),
     (
         "R3",
-        "harness.adapters.tools.builtin.task",
-        "from harness.adapters.tools.builtin.team import T",
+        "harness.adapters.tools.builtin.ontology",
+        "from harness.adapters.tools.builtin.write_plan import T",
         [],
     ),
     (
         "R3",
-        "harness.adapters.tools.builtin.task",
+        "harness.adapters.tools.builtin.ontology",
         "from harness.adapters.tools.builtin.bash import B",
         ["harness.adapters"],
     ),

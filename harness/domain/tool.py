@@ -1,11 +1,31 @@
 """工具领域类型：与来源无关的工具、工具能力策略与工具执行上下文。
 
-``Tool`` 以 JSON Schema（``parameters``）描述参数，自带 ``ToolPolicy``，因此内置工具和
-外部来源（如 MCP server 下发的工具）都能被同一套 ToolSet 聚合、按策略裁剪与审核。
-内置工具的参数 schema 由 Pydantic 输入模型派生：I/O 型继承 ``PydanticTool``，实现 async ``run``；
-事务型继承 ``TransactionalTool``，实现同步 ``apply``，在调用方的工作单元里执行
-（docs/short-transaction-design.md §7.3）。
-随工作区和用户变化的作用域工具（如 MCP）另有身份、绑定与传递三个值类型，见文件末尾。
+工具有两个来源：
+    1. 我们在 Python 里写的内置工具。
+    2. MCP 服务器提供的外部工具。
+
+两者最后都长成同一个样子：有名字、有说明、有参数格式（JSON Schema），还带一份权限规则（``ToolPolicy``）
+规定哪些运行身份能绑定或调用它。
+
+``ToolSet`` 把工具收在一起，按权限规则给每个身份筛出它能用的工具。
+
+内置工具不用手写 JSON Schema，参数格式由 Pydantic 模型自动生成。
+
+内置工具统一继承 ``PydanticTool``：在数据库事务之外执行，要读写库经 ``ToolContext.read`` / ``write``
+（各是一次短事务），等待外部操作时不占数据库连接。
+
+MCP 这类工具会随工作区和用户变化，它的身份、可见范围和传递方式见文件末尾。
+
+类的继承关系：
+
+```
+Tool (ABC)                    与来源无关：JSON Schema 参数 + policy
+└── PydanticTool              async run，在事务之外执行
+```
+
+Tool: 工具的统一模板，规定名字、说明、参数格式和谁能用。本地工具和 MCP 工具都用它。
+
+PydanticTool: 内置工具，如跑命令、读写文件、建任务、发消息，在事务之外执行。
 """
 
 from abc import ABC, abstractmethod
@@ -26,9 +46,10 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
     from core.event_bus import RunBus
+    from core.wake import WakeHint
     from harness.app.ports import SubAgentLauncher
     from harness.app.sandbox_port import SessionSandbox
-    from harness.app.uow_port import Outcome, RunFence
+    from harness.app.uow_port import RunFence
 
 ToolProfile = Literal[
     "lead",
@@ -63,7 +84,7 @@ class ShellAccess(str, Enum):
 
 
 class ReplayPolicy(StrEnum):
-    """工具效果的重放策略：执行中崩溃、结果未知时怎么处理（docs/short-transaction-design.md §7.2）。
+    """工具效果的重放策略：执行中崩溃、结果未知时怎么处理。
 
     值随意图快照进 tool_calls.replay，保持稳定。不声明即 NEVER，失败即关闭。
     """
@@ -236,12 +257,33 @@ class ScriptReader(Protocol):
     ) -> T: ...
 
 
+class ScriptWriter(Protocol):
+    """执行写脚本的入口：每次调用一个短事务，脚本提交后返回。
+
+    工具要写库时经它，不持有会话，也不会把事务挂过外部 I/O。
+    脚本是同步函数、首参是数据库会话，返回值必须是值对象或响应 Schema，不能是 ORM 实体。
+    """
+
+    async def __call__[**P, T](
+        self,
+        script: Callable[Concatenate[Session, P], T],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T: ...
+
+
+class WakeSink(Protocol):
+    """唤醒提示的出口：写入提交之后把提示交给本进程调度器；只置位，不做 I/O。"""
+
+    def __call__(self, wakes: Iterable[WakeHint], /) -> None: ...
+
+
 @dataclass
 class ToolContext:
     """一次工具调用的上下文，由工具执行器按调用方的可信身份构造。
 
-    没有数据库会话：I/O 型工具在事务之外执行，要读库经 read（读脚本，缺失时报错而不回落）；
-    事务型工具的写入在调用方的工作单元里执行（TransactionalTool.apply 收工作单元的会话）。
+    不持有数据库会话：工具在事务之外执行，要读写库经 read / write（各是一次短事务，缺失时报错而不回落）。
     """
 
     session_id: int
@@ -269,6 +311,10 @@ class ToolContext:
     scoped: ScopedGrant | None = None
     # 读库入口，由运行时经工具网关注入；Skill 系列工具经它读取。
     read: ScriptReader | None = None
+    # 写库入口，由运行时经工具网关注入；每次调用一个短事务。
+    write: ScriptWriter | None = None
+    # 唤醒出口，由运行时经工具网关注入；写入提交之后把提示交给调度器。
+    wake: WakeSink | None = None
     # 本执行写库的围栏（根运行的检查点），由运行时经工具网关注入；Agent 工具把它交给子运行（§13.1）。
     fence: RunFence | None = None
     # 这次调用在账本里的键（根运行、发起方、tool_use id）；Agent 工具据此让子运行指回父调用，对账时据此找回子运行。
@@ -280,6 +326,16 @@ class ToolContext:
         if self.read is None:
             raise AgentException.message("当前执行没有读库入口，不能调用该工具")
         return self.read
+
+    def require_write(self) -> ScriptWriter:
+        if self.write is None:
+            raise AgentException.message("当前执行没有写库入口，不能调用该工具")
+        return self.write
+
+    def require_wake(self) -> WakeSink:
+        if self.wake is None:
+            raise AgentException.message("当前执行没有唤醒出口，不能唤醒运行")
+        return self.wake
 
     def require_sandbox(self) -> SessionSandbox:
         if self.sandbox is None:
@@ -334,10 +390,11 @@ class Reconcilable(ABC):
 
 
 class Tool(ABC):
-    """与来源无关的工具：参数以 JSON Schema 描述，自带能力策略。
+    """工具的通用模板：规定工具叫什么、怎么说明、要传哪些参数、谁能用。
 
-    ``parameters`` 是发给模型的参数 schema，以它为准；外部来源的工具（如 MCP）
-    直接使用对方下发的 schema。``policy`` 决定哪些运行身份可以绑定、调用该工具。
+    不管工具是本地写的，还是从 MCP 服务器拿来的，模型看到的都是同一种样子。
+    参数格式直接用 JSON Schema（``parameters``），发给模型的就是这一份。
+    ``policy`` 决定哪些运行身份能绑定、调用它。
     """
 
     name: str
@@ -372,9 +429,12 @@ class Tool(ABC):
         """执行工具；参数不合法时把错误文本作为结果返回，让模型修正参数后重试。"""
 
 
-class PydanticSchemaTool(Tool):
-    """用 Pydantic 输入模型声明参数的工具：``parameters`` 由 ``input_model.model_json_schema()`` 派生，
-    校验与规范化也走同一个模型。I/O 型与事务型内置工具共用。"""
+class PydanticTool(Tool):
+    """会和外部世界打交道的内置工具，比如跑命令、读写文件、调服务。
+
+    执行时不占数据库事务，等待外部操作时不会占着数据库连接。
+    子类只需要实现 ``run`` 方法，参数已经校验好了再传进来。
+    """
 
     input_model: type[BaseModel]
 
@@ -397,45 +457,18 @@ class PydanticSchemaTool(Tool):
         try:
             return self.input_model.model_validate(arguments)
         except ValidationError as err:
-            return f"error: {err}. hint: Please fix the parameters and try again"
-
-
-class PydanticTool(PydanticSchemaTool):
-    """I/O 型内置工具基类：子类实现 async ``run``，在事务之外执行。"""
+            return f"错误: {err}. 提示: 请修复参数并重试"
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolOutput:
-        # 参数校验失败不抛异常，把错误作为工具结果回给模型，让它修正参数后重试。
-        # 内置工具一律包成 ok：is_error 维持原来的 False，模型看到的结果不变。
+        # 参数校验失败是执行失败：标成 error，与审核链拒绝入参同一语义（账本记 failed，模型仍能看到错误文本）。
         args = self.parse_arguments(arguments)
         if isinstance(args, str):
-            return ToolOutput.ok(args)
+            return ToolOutput.error(args)
         return ToolOutput.ok(await self.run(args, ctx))
 
     @abstractmethod
     async def run(self, args: BaseModel, ctx: ToolContext) -> str:
         pass
-
-
-class TransactionalTool(PydanticSchemaTool):
-    """事务型内置工具（§7.3）：业务写入在调用方的工作单元里执行，与调用记录、结果消息同一次提交。
-
-    子类实现同步 ``apply``，收调用方工作单元的同步 Session，返回 Outcome（值是工具结果，事件与唤醒提示
-    提交后才发出）；所在模块属数据层（R1～R8）。有结果即已生效，所以重放策略只能是 safe。
-    不经 ``execute`` 执行：工具执行器认出事务型工具后交给自己的工作单元。
-    """
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        policy = getattr(cls, "policy", None)
-        if policy is not None and policy.replay is not ReplayPolicy.SAFE:
-            raise TypeError(f"事务型工具 {cls.__name__} 的重放策略只能是 safe")
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolOutput:
-        raise AgentException.message("事务型工具须在工作单元里执行", {"tool_name": self.name})
-
-    @abstractmethod
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        """在调用方的事务里执行业务写入；业务校验失败抛中文 AgentException（随事务回滚）。"""
 
 
 # ---------- 作用域工具：随工作区和用户变化的工具（如 MCP），每回合解析一次 ----------

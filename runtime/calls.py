@@ -14,13 +14,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
 from core.errors import AgentException, LeaseLostError
 from core.event_bus import RunBus
+from core.wake import WakeHint
 from harness.app.sandbox_port import SandboxAccess, SandboxCallScope, SessionSandbox
 from harness.app.tool_set import ToolSet
-from harness.app.uow_port import Outcome, RunFence, UnitOfWork
+from harness.app.uow_port import Outcome, RunFence, SchedulerHints, UnitOfWork
 from harness.domain.messages import ToolCall
 from harness.domain.tool import (
     Reconcilable,
@@ -34,12 +35,10 @@ from harness.domain.tool import (
     ToolContext,
     ToolOutput,
     ToolProfile,
-    TransactionalTool,
 )
 from runtime.scripts.calls import (
     ResultTarget,
     RunCall,
-    apply_call,
     fail_call,
     finish_call,
     read_ledger,
@@ -47,7 +46,6 @@ from runtime.scripts.calls import (
     record_late_result,
     reject_call,
     settle_awaiting_call,
-    settle_call,
     settle_recorded_call,
     start_call,
 )
@@ -71,6 +69,17 @@ async def write_reserved[T](
         await bus.release(offset)
 
 
+def _plain_write[T](
+    db: Session,
+    script: Callable[..., T],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> Outcome[T]:
+    """把工具的普通写脚本包成网关要求的 Outcome：工具脚本自己不用碰 Outcome。"""
+    return Outcome(script(db, *args, **kwargs))
+
+
 class RunCalls:
     """一次执行的工具调用落库方式，构造参数全部由运行时按执行给出。
 
@@ -92,9 +101,11 @@ class RunCalls:
         agent_id: int | None,
         policies: ToolSet,
         sandboxes: SandboxAccess,
+        hints: SchedulerHints | None = None,
     ) -> None:
         self._uow = uow
         self._sandboxes = sandboxes
+        self._hints = hints
         self._session_id = session_id
         self._caller = caller
         self._target = target
@@ -108,6 +119,17 @@ class RunCalls:
     @property
     def read(self) -> ScriptReader:
         return self._uow.read
+
+    async def write[T](self, script: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        """工具直接写库的入口（旧写法）：一次调用一个短事务，不看围栏。"""
+        return await self._uow.write(None, _plain_write, script, *args, **kwargs)
+
+    def wake(self, wakes: Iterable[WakeHint], /) -> None:
+        """写入提交之后把唤醒提示交给本进程调度器；只置位，不做 I/O。"""
+        for wake in wakes:
+            if self._hints is None:
+                raise AgentException.message("当前执行没有调度器提示口，不能唤醒运行")
+            self._hints.hint(wake)
 
     def key_of(self, tool_use_id: str) -> ToolCallKey | None:
         """这次调用在账本里的键；没有根运行时为 None。"""
@@ -302,49 +324,6 @@ class _RunLedger:
         """结果写的围栏失败：效果已经发生，不带围栏、只按账本 CAS 记一笔迟到结果（§7.3），再把失租交出去。"""
         await self._uow.write(None, record_late_result, ticket, output)
 
-    async def settle(self, tool_name: str, input_args: dict[str, Any], output: ToolOutput) -> None:
-        await self._calls.write_result(
-            self._calls.fence(), settle_call, self._call, input_args, output
-        )
-        self._written()
-
-    async def apply(
-        self,
-        tool: TransactionalTool,
-        args: BaseModel,
-        ctx: ToolContext,
-        tool_name: str,
-        input_args: dict[str, Any],
-    ) -> ToolOutput:
-        try:
-            output = await self._calls.write_result(
-                self._calls.fence(),
-                apply_call,
-                self._call,
-                input_args,
-                self._existing,
-                tool,
-                args,
-                ctx,
-            )
-        except LeaseLostError:
-            raise
-        except Exception as exc:
-            # 业务写入已随它的工作单元回滚：另记一笔失败的调用与错误结果，再把异常交给调用方。
-            await self._calls.write_result(
-                self._calls.fence(),
-                fail_call,
-                self._call,
-                input_args,
-                str(exc),
-                None,
-                self._existing,
-            )
-            self._written()
-            raise
-        self._written()
-        return output
-
 
 @dataclass(frozen=True)
 class DanglingResolution:
@@ -378,8 +357,6 @@ async def resolve_dangling(
         return DanglingResolution("settled", output=output)
     if entry.status != "running" or tool is None:
         return DanglingResolution("abandon")
-    if isinstance(tool, TransactionalTool):
-        return DanglingResolution("execute", entry)
     replay = ReplayPolicy(entry.replay) if entry.replay else ReplayPolicy.NEVER
     if replay is ReplayPolicy.SAFE:
         return DanglingResolution("execute", entry)

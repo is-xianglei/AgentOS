@@ -525,18 +525,21 @@ class Harness:
 
     def teammate_runner(self, bus: RunBus) -> TeammateRunner:
         """队友激活的执行体：工作单元属于这次激活的执行。"""
-        return self.teammate_runner_on(self.unit_of_work(bus), bus)
+        return self.teammate_runner_on(self.unit_of_work(bus), bus, hints=self.scheduler)
 
-    def teammate_runner_on(self, uow: UnitOfWork, bus: RunBus) -> TeammateRunner:
+    def teammate_runner_on(
+        self, uow: UnitOfWork, bus: RunBus, hints: SchedulerHints | None = None
+    ) -> TeammateRunner:
         """在给定的工作单元上装配队友执行体：权限判定经它的读脚本，不借用任何长事务。
 
-        生产路径由 teammate_runner 给出本执行的网关；黄金测试给记账网关。
+        生产路径由 teammate_runner 给出本执行的网关；黄金测试给记账网关（不给提示口）。
         """
         return TeammateRunner(
             uow=uow,
             bus=bus,
             reviewer=self.subagent_reviewer(PermissionReads(uow)),
             sandboxes=self.sandbox_access(),
+            hints=hints,
         )
 
     def tool_resolver(self) -> TurnToolResolver:

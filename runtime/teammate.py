@@ -25,7 +25,7 @@ from harness.app.loop import (
 )
 from harness.app.ports import ToolCallReviewer
 from harness.app.sandbox_port import SandboxAccess
-from harness.app.uow_port import RunFence, UnitOfWork
+from harness.app.uow_port import RunFence, SchedulerHints, UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.messages import (
@@ -234,12 +234,15 @@ class TeammateRunner:
         bus: RunBus,
         reviewer: ToolCallReviewer,
         sandboxes: SandboxAccess,
+        hints: SchedulerHints | None = None,
     ) -> None:
         self.uow = uow
         self._bus = bus
         self._reviewer = reviewer
         # 会话沙箱入口：队友与 lead 共用会话的沙箱，命令以自己的档位运行。
         self._sandboxes = sandboxes
+        # 唤醒提示口：发消息类工具写入提交后经它唤醒对方运行。
+        self._hints = hints
 
     def offset(self) -> int | None:
         """写历史时记下的落库水位：事件流已折叠到的 offset（工具结果行另由 RunCalls 预留，§13.2）。"""
@@ -348,6 +351,7 @@ class TeammateRunner:
             agent_id=spec.agent_id,
             policies=plan.policies,
             sandboxes=self._sandboxes,
+            hints=self._hints,
         )
         gateway = ToolGateway.from_registry(
             calls,

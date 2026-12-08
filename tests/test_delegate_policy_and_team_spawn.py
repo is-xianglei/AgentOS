@@ -121,7 +121,10 @@ def team_service(monkeypatch: pytest.MonkeyPatch) -> type[_RecordingTeamService]
 
 
 def _ctx() -> ToolContext:
-    return ToolContext(session_id=1, principal_name="lead")
+    async def write(script, *args, **kwargs):  # noqa: ANN001, ANN202
+        return script(SimpleNamespace(), *args, **kwargs)
+
+    return ToolContext(session_id=1, principal_name="lead", write=write)
 
 
 def test_team_spawn_with_invalid_agent_type_never_reaches_team_service(team_service) -> None:
@@ -129,23 +132,23 @@ def test_team_spawn_with_invalid_agent_type_never_reaches_team_service(team_serv
 
     output = team_tools.TeamSpawnTool().parse_arguments(payload)
 
-    assert isinstance(output, str) and output.startswith("error:")
+    assert isinstance(output, str) and output.startswith("错误: ")
     assert "队友子代理类型无效" in output
     assert team_service.spawned == []
 
 
 @pytest.mark.parametrize("agent_type", [item.value for item in AgentType])
-def test_team_spawn_accepts_every_builtin_agent_type(team_service, agent_type: str) -> None:
+async def test_team_spawn_accepts_every_builtin_agent_type(team_service, agent_type: str) -> None:
     args = team_tools.TeamSpawnInput(name="w", role="执行", prompt="干活", agent_type=agent_type)
 
-    team_tools.TeamSpawnTool().apply(SimpleNamespace(), args, _ctx())
+    await team_tools.TeamSpawnTool().run(args, _ctx())
 
     assert team_service.spawned[0]["agent_type"] == agent_type
 
 
-async def test_team_spawn_outside_unit_of_work_raises_instead_of_writing_elsewhere() -> None:
-    """团队写工具只在调用方的工作单元里执行；不经工作单元直接执行属装配错误，不回落到别的事务。"""
-    with pytest.raises(AgentException, match="事务型工具须在工作单元里执行"):
+async def test_team_spawn_without_write_entrance_raises_instead_of_writing_elsewhere() -> None:
+    """团队写工具只在调用方给的写入口里执行；没有写入口属装配错误，不回落到别的事务。"""
+    with pytest.raises(AgentException, match="当前执行没有写库入口"):
         await team_tools.TeamSpawnTool().execute(
-            {"name": "w", "role": "执行", "prompt": "干活"}, _ctx()
+            {"name": "w", "role": "执行", "prompt": "干活"}, ToolContext(session_id=1)
         )

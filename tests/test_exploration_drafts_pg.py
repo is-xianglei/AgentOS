@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ from ontology import service as ontology_scripts
 from ontology.exploration import canvas as canvas_ops
 from ontology.exploration import service as exploration_scripts
 from harness.domain.tool import ToolContext
-from ontology.exploration.tools import ApplyDraftInput, ApplyDraftTool
+from ontology.exploration.tools import ApplyDraftTool
 from ontology.schemas import DraftCreateRequest, OntologyCreateRequest
 from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.shared_uow import SharedConnectionGateway
@@ -407,16 +408,13 @@ async def test_apply_draft_tool_requires_confirmation_and_applies(env):
         workspace_id=workspace_id,
     )
 
-    def _without_confirmation(db):
-        outcome = ApplyDraftTool().apply(
-            db,
-            ApplyDraftInput(draft_id=draft_id),
-            tool_ctx,
-        )
-        assert outcome.value.is_error
-        return outcome.value
+    async def write(script, /, *args, **kwargs):  # noqa: ANN001, ANN202
+        return await gateway.write(script, *args, **kwargs)
 
-    rejected = await gateway.write(_without_confirmation)
+    ctx = replace(tool_ctx, write=write)
+
+    rejected = await ApplyDraftTool().execute({"draft_id": draft_id}, ctx)
+    assert rejected.is_error
     assert "confirm=true" in rejected.text
 
     def _still_pending(db):
@@ -426,16 +424,9 @@ async def test_apply_draft_tool_requires_confirmation_and_applies(env):
 
     assert await gateway.read(_still_pending) == "pending"
 
-    def _apply(db):
-        outcome = ApplyDraftTool().apply(
-            db,
-            ApplyDraftInput(draft_id=draft_id, confirm=True),
-            tool_ctx,
-        )
-        assert not outcome.value.is_error, outcome.value.text
-        return json.loads(outcome.value.text)
-
-    applied = await gateway.write(_apply)
+    output = await ApplyDraftTool().execute({"draft_id": draft_id, "confirm": True}, ctx)
+    assert not output.is_error, output.text
+    applied = json.loads(output.text)
     assert applied["status"] == "applied"
     assert applied["draft_id"] == draft_id
     assert applied["target_version_id"] is not None

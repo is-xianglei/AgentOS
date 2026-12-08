@@ -597,16 +597,6 @@ class InMemoryUnitOfWork:
         self._settle(record, error)
         return Outcome(None, events=await self._append_result(call, error, offset))
 
-    async def _w_settle_call(
-        self,
-        call: RunCall,
-        input_args: dict[str, Any],
-        output: Any,
-        offset: int | None,
-    ) -> Outcome[None]:
-        self._settle(self._record(call, input_args, "running", 0), output)
-        return Outcome(None, events=await self._append_result(call, output, offset))
-
     async def _w_settle_awaiting_call(
         self, call: RunCall, record_id: int, output: Any, offset: int | None
     ) -> Outcome[None]:
@@ -619,25 +609,6 @@ class InMemoryUnitOfWork:
         self, call: RunCall, entry: LedgerEntry, offset: int | None
     ) -> Outcome[None]:
         return Outcome(None, events=await self._append_result(call, entry.to_output(), offset))
-
-    async def _w_apply_call(
-        self,
-        call: RunCall,
-        input_args: dict[str, Any],
-        existing: LedgerEntry | None,
-        tool: Any,
-        args: Any,
-        ctx: Any,
-        offset: int | None,
-    ) -> Outcome[Any]:
-        applied = tool.apply(self.sync, args, ctx)
-        if existing is None:
-            record = self._record(call, input_args, "running", 1)
-        else:
-            record = self.records[existing.record_id]
-        self._settle(record, applied.value)
-        result = await self._append_result(call, applied.value, offset)
-        return Outcome(applied.value, events=(*result, *applied.events), wake=applied.wake)
 
     # ---- 内部 ----
 

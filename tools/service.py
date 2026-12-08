@@ -412,18 +412,6 @@ class ToolService:
             extra={"error_message": message, "finished_at": datetime.now(UTC)},
         )
 
-    def record_settled(
-        self, call: LedgerCall, input_args: dict[str, Any], output: ToolOutput
-    ) -> int:
-        """不执行就有结果的调用（事务型工具入参不合法、续跑时对账确认已生效）：一条已完成的记录。"""
-        status = "failed" if output.is_error else "succeeded"
-        extra: dict[str, Any] = {"finished_at": datetime.now(UTC)}
-        if output.is_error:
-            extra["error_message"] = output.text
-        else:
-            extra["output_data"] = output.text
-        return self._insert(call, input_args, status=status, attempt=0, extra=extra)
-
     def record_awaiting(self, call: LedgerCall, input_args: dict[str, Any]) -> int:
         """挂起等人：需审批的调用记为 awaiting_interaction（唯一键已占，§11.1），返回记录 ID。"""
         return self._insert(call, input_args, status="awaiting_interaction", attempt=0)

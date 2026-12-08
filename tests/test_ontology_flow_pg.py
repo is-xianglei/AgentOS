@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import database.engine  # noqa: F401  副作用注册全部映射、软删过滤与变更捕获监听
 from core.config import settings
 from core.errors import AgentException
+from harness.domain.tool import ToolContext
 from dataset import actions as dataset_actions
 from dataset import curated as curated_scripts
 from dataset import service as dataset_scripts
@@ -974,8 +975,18 @@ async def test_agent_tools_query_run_and_semantic(env) -> None:
     await uow.write(workspace_scripts.save_version_workspace, ws, created.id, draft_id, payload)
     ctx = SimpleNamespace(workspace_id=ws, user_id=user_id, session_id=None)
 
-    def call(tool, args):  # noqa: ANN001, ANN202
-        return uow.write(lambda db: tool.apply(db, tool.input_model.model_validate(args), ctx).value)
+    async def write(script, /, *args, **kwargs):  # noqa: ANN001, ANN202
+        return await uow.write(script, *args, **kwargs)
+
+    async def read(script, /, *args, **kwargs):  # noqa: ANN001, ANN202
+        return await uow.read(script, *args, **kwargs)
+
+    tool_ctx = ToolContext(
+        workspace_id=ws, user_id=user_id, session_id=None, write=write, read=read
+    )
+
+    async def call(tool, args):  # noqa: ANN001, ANN202
+        return await tool.execute(args, tool_ctx)
 
     written = await call(
         OntologySemanticWriteTool(),

@@ -157,9 +157,9 @@ def test_validate_input_delegates_to_tool_normalize_arguments() -> None:
 async def test_pydantic_tool_returns_validation_error_as_result() -> None:
     output = await _pydantic_tool("A").execute({}, _ctx())
 
-    assert output.is_error is False
-    assert output.text.startswith("error: ")
-    assert output.text.endswith(". hint: Please fix the parameters and try again")
+    assert output.is_error is True
+    assert output.text.startswith("错误: ")
+    assert output.text.endswith(". 提示: 请修复参数并重试")
 
 
 async def test_json_schema_tool_aggregates_specs_and_executes() -> None:

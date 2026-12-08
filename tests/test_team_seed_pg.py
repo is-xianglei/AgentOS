@@ -45,7 +45,7 @@ from tests.fixtures.harness_factory import harness_for_tests, make_agent_runtime
 from tests.fixtures.pg_engine import pg_engine
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.shared_uow import SharedConnectionRequests
-from tests.fixtures.team_pg import apply_tool, team_pg_env
+from tests.fixtures.team_pg import team_pg_env, tool_ctx
 from tests.test_team_mailbox_pg import _Shared
 from user.models import UserRecord
 from workspace.models import WorkspaceRecord
@@ -421,10 +421,10 @@ async def test_lead_message_activates_member_by_agent_spec_then_idles_and_wakes_
         workspace_id=team.workspace_id,
     )
     args = SendMessageInput(sender="lead", recipient="writer", content="写本周周报")
-    output = await uow.write(None, apply_tool, SendMessageTool(), args, ctx)
+    output = await SendMessageTool().run(args, tool_ctx(uow, ctx, hints=team.scheduler))
     await team.settle(runtime)
 
-    assert json.loads(output.text)["recipient"] == "writer"
+    assert json.loads(output)["recipient"] == "writer"
     assert log.launches == [(None, committed.agents["writer"])]
     activations = await team.rows(
         "SELECT a.id, a.status, a.error_message, m.name FROM team_activations a "

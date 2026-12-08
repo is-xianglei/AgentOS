@@ -12,13 +12,12 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from core.events import MAIN, BusEvent, StreamEvent, ToolInfo
 from harness.app.uow_port import Outcome
 from harness.domain.messages import ToolCall, ToolResult
-from harness.domain.tool import ToolContext, ToolOutput, TransactionalTool
+from harness.domain.tool import ToolOutput
 from session.service import SessionService
 from team.service import TeamService
 from tools.service import LedgerCall, LedgerEntry, LedgerTicket, ToolService
@@ -191,18 +190,6 @@ def fail_call(
     return Outcome(None, events=_append_result(db, call, ToolOutput.error(message), offset))
 
 
-def settle_call(
-    db: Session,
-    call: RunCall,
-    input_args: dict[str, Any],
-    output: ToolOutput,
-    offset: int | None,
-) -> Outcome[None]:
-    """不执行就有结果的调用（事务型工具入参不合法、续跑时对账确认已生效）：已完成的记录与结果行。"""
-    ToolService(db).record_settled(call.ledger, input_args, output)
-    return Outcome(None, events=_append_result(db, call, output, offset))
-
-
 def settle_awaiting_call(
     db: Session,
     call: RunCall,
@@ -223,31 +210,6 @@ def settle_recorded_call(
 ) -> Outcome[None]:
     """账本里已有终态、历史里却没有结果行（执行期间失租留下的迟到结果）：按记录补结果行，不再执行。"""
     return Outcome(None, events=_append_result(db, call, entry.to_output(), offset))
-
-
-def apply_call(
-    db: Session,
-    call: RunCall,
-    input_args: dict[str, Any],
-    existing: LedgerEntry | None,
-    tool: TransactionalTool,
-    args: BaseModel,
-    ctx: ToolContext,
-    offset: int | None,
-) -> Outcome[ToolOutput]:
-    """事务型工具：意图、业务写入、账本终态与结果行同一次提交；工具交回的事件与唤醒提示一并交回。
-
-    tool_result 排在工具交回的事件之前：它的 offset 在提交之前预留，工具的事件提交后才分配。
-    """
-    service = ToolService(db)
-    if existing is None:
-        ticket = service.record_intent(call.ledger, input_args)
-    else:
-        ticket = service.resume_intent(existing, input_args)
-    applied = tool.apply(db, args, ctx)
-    service.finish_intent(ticket, applied.value)
-    result = _append_result(db, call, applied.value, offset)
-    return Outcome(applied.value, events=(*result, *applied.events), wake=applied.wake)
 
 
 def record_late_result(db: Session, ticket: LedgerTicket, output: ToolOutput) -> Outcome[bool]:

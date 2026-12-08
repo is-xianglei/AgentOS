@@ -16,6 +16,8 @@ class _RecordingBinding:
     """网关绑定替身：记下每次调用的落库身份，不落库。"""
 
     read = None
+    write = None
+    wake = None
 
     def __init__(self) -> None:
         self.sites: list[CallSite] = []

@@ -17,7 +17,10 @@ pytestmark = pytest.mark.anyio
 
 
 def _ctx(principal_name: str = "alice") -> ToolContext:
-    return ToolContext(session_id=1, principal_name=principal_name)
+    async def write(script, *args, **kwargs):
+        return script(SimpleNamespace(), *args, **kwargs)
+
+    return ToolContext(session_id=1, principal_name=principal_name, write=write)
 
 
 class _RecordingLedger:
@@ -74,24 +77,24 @@ class _Dumped:
         return {}
 
 
-def test_team_spawn_default_uses_canonical_agent_type(team_service) -> None:
+async def test_team_spawn_default_uses_canonical_agent_type(team_service) -> None:
     args = team_tools.TeamSpawnInput(name="worker", role="执行", prompt="处理任务")
-    team_tools.TeamSpawnTool().apply(SimpleNamespace(), args, _ctx("lead"))
+    await team_tools.TeamSpawnTool().run(args, _ctx("lead"))
 
     assert args.agent_type == "general-purpose"
     assert team_service.calls["spawn"]["agent_type"] == "general-purpose"
     assert team_service.calls["spawn"]["creator_id"] == "lead"
 
 
-def test_send_message_ignores_forged_sender(team_service) -> None:
+async def test_send_message_ignores_forged_sender(team_service) -> None:
     args = team_tools.SendMessageInput(sender="mallory", recipient="bob", content="hello")
-    team_tools.SendMessageTool().apply(SimpleNamespace(), args, _ctx("alice"))
+    await team_tools.SendMessageTool().run(args, _ctx("alice"))
 
     assert team_service.calls["send"]["sender"] == "alice"
     assert team_service.calls["send"]["recipient"] == "bob"
 
 
-def test_task_create_ignores_forged_owner(monkeypatch) -> None:
+async def test_task_create_ignores_forged_owner(monkeypatch) -> None:
     captured = {}
 
     class FakeTaskService:
@@ -106,12 +109,12 @@ def test_task_create_ignores_forged_owner(monkeypatch) -> None:
     monkeypatch.setattr(task_tools, "_task_data", lambda task: {})
 
     args = task_tools.TaskCreateInput(subject="任务", owner="mallory")
-    task_tools.TaskCreateTool().apply(SimpleNamespace(), args, _ctx("alice"))
+    await task_tools.TaskCreateTool().run(args, _ctx("alice"))
 
     assert captured["owner"] == "alice"
 
 
-def test_task_update_ignores_forged_owner(monkeypatch) -> None:
+async def test_task_update_ignores_forged_owner(monkeypatch) -> None:
     captured = {}
 
     class FakeTaskService:
@@ -126,7 +129,7 @@ def test_task_update_ignores_forged_owner(monkeypatch) -> None:
     monkeypatch.setattr(task_tools, "_task_data", lambda task: {})
 
     args = task_tools.TaskUpdateInput(id=1, owner="mallory")
-    task_tools.TaskUpdateTool().apply(SimpleNamespace(), args, _ctx("alice"))
+    await task_tools.TaskUpdateTool().run(args, _ctx("alice"))
 
     assert captured["owner"] == "alice"
 

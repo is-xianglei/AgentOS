@@ -484,6 +484,7 @@ class AgentRuntime:
             agent_id=agent_id,
             policies=policies,
             sandboxes=self.sandboxes,
+            hints=self.hints,
         )
 
     def lead_execution(self, fences: TurnFences, calls: RunCalls) -> LeadExecution:

@@ -33,7 +33,7 @@ from tests.fixtures.lead_turns import LeaseTestStore, start_lead_turn
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import (
     TeamPg,
-    apply_tool,
+    tool_ctx,
     insert_tool_call,
     member_status,
     session_status,
@@ -248,14 +248,14 @@ async def test_lead_message_inside_turn_starts_member_activation(env) -> None:
         )
         args = SendMessageInput(sender="lead", recipient="reviewer", content="再看一遍")
         sent = await _within(
-            uow.write(None, apply_tool, SendMessageTool(), args, ctx),
+            SendMessageTool().run(args, tool_ctx(uow, ctx, hints=env.scheduler)),
             LIMIT_SECONDS,
             "lead 回合里 SendMessage",
         )
         await _within(env.settle(runtime), LIMIT_SECONDS, "被唤醒的队友激活")
         await lead_db.rollback()
 
-    assert "再看一遍" in sent.text
+    assert "再看一遍" in sent
     activations = await env.rows(
         "SELECT status FROM team_activations WHERE session_id = :s ORDER BY created_at",
         s=env.session_id,
@@ -288,7 +288,9 @@ async def test_reply_to_idle_lead_is_not_blocked_by_session_row_lock(env) -> Non
         await holder.execute(
             select(SessionRecord.id).where(SessionRecord.id == env.session_id).with_for_update()
         )
-        sending = asyncio.create_task(uow.write(None, apply_tool, SendMessageTool(), args, ctx))
+        sending = asyncio.create_task(
+            SendMessageTool().run(args, tool_ctx(uow, ctx, hints=env.scheduler))
+        )
         await asyncio.sleep(0.3)
         await holder.rollback()
     await _within(sending, LOCK_LIMIT_SECONDS, "持锁方释放后回信 lead")

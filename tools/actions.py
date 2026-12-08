@@ -29,12 +29,13 @@ from harness.domain.review import check_capability
 from harness.domain.tool import (
     ScopedGrant,
     ScriptReader,
+    ScriptWriter,
     ShellAccess,
+    WakeSink,
     ToolCallKey,
     ToolContext,
     ToolOutput,
     ToolProfile,
-    TransactionalTool,
 )
 from hooks import HookContext, HookEvent, get_hook_registry
 from tools.service import LedgerEntry
@@ -67,21 +68,6 @@ class CallLedger(Protocol):
         """I/O 型工具执行完毕：按结果收尾。"""
         ...
 
-    async def settle(self, tool_name: str, input_args: dict[str, Any], output: ToolOutput) -> None:
-        """事务型工具没走到写入（入参不合法）：记一条已完成的调用。"""
-        ...
-
-    async def apply(
-        self,
-        tool: TransactionalTool,
-        args: BaseModel,
-        ctx: ToolContext,
-        tool_name: str,
-        input_args: dict[str, Any],
-    ) -> ToolOutput:
-        """事务型工具：业务写入在工作单元里执行并提交；抛错时自己记下失败再重抛。"""
-        ...
-
 
 @dataclass(frozen=True)
 class CallSite:
@@ -101,10 +87,20 @@ class CallSite:
 
 
 class CallBinding(Protocol):
-    """工具网关与它所属执行的绑定：读库入口、本执行写库的围栏、调用的账本键与每次调用的落库方式。"""
+    """工具网关与它所属执行的绑定：读写入口、本执行写库的围栏、调用的账本键与每次调用的落库方式。"""
 
     @property
     def read(self) -> ScriptReader | None: ...
+
+    @property
+    def write(self) -> ScriptWriter | None:
+        """工具直接写库的入口，一次调用一个短事务；没有绑定执行时为 None。"""
+        ...
+
+    @property
+    def wake(self) -> WakeSink | None:
+        """写入提交之后把唤醒提示交给调度器的出口；没有绑定执行时为 None。"""
+        ...
 
     def fence(self) -> RunFence | None:
         """本执行写库的围栏，放进工具上下文交给子运行（Agent 工具，§13.1）。"""
@@ -204,6 +200,8 @@ class ToolExecutor:
         *,
         ledger: CallLedger,
         read: ScriptReader | None,
+        write: ScriptWriter | None = None,
+        wake: WakeSink | None = None,
         bus: RunBus | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
@@ -339,16 +337,15 @@ class ToolExecutor:
                 subagents=subagents,
                 scoped=scoped,
                 read=read,
+                write=write,
+                wake=wake,
                 fence=fence,
                 call=call,
                 sandbox=sandbox,
             )
             recorded = True
-            if isinstance(tool, TransactionalTool):
-                output = await self._apply(ledger, tool, ctx, tool_name, input_args)
-            else:
-                ref = await ledger.start(tool_name, input_args)
-                output = await tool.execute(input_args, ctx)
+            ref = await ledger.start(tool_name, input_args)
+            output = await tool.execute(input_args, ctx)
         except LeaseLostError:
             logger.info(
                 "执行租约已失效，工具执行中止，不记结果",
@@ -386,8 +383,8 @@ class ToolExecutor:
             )
             raise
         if ref is not None:
-            # is_error 的结果（如 MCP 的 isError、调用超时）记为失败，失败文本仍原样交给模型；
-            # 文本已由工具自己截断（MCP 按 mcp_max_output_chars）。内置工具不会返回 is_error。
+            # is_error 的结果记为失败，文本仍原样交给模型。除 MCP 的 isError、调用超时外，
+            # 内置工具也会因入参校验失败返回 is_error。文本已由工具自己截断（MCP 按 mcp_max_output_chars）。
             await ledger.finish(ref, output)
         logger.info(
             "工具执行完成",
@@ -414,23 +411,6 @@ class ToolExecutor:
             )
         )
         return output
-
-    @staticmethod
-    async def _apply(
-        ledger: CallLedger,
-        tool: TransactionalTool,
-        ctx: ToolContext,
-        tool_name: str,
-        input_args: dict[str, Any],
-    ) -> ToolOutput:
-        """事务型工具：入参不合法时不写入，错误文本作为结果回给模型（与 I/O 型一致）。"""
-        args = tool.parse_arguments(input_args)
-        if isinstance(args, str):
-            output = ToolOutput.ok(args)
-            await ledger.settle(tool_name, input_args, output)
-            return output
-        return await ledger.apply(tool, args, ctx, tool_name, input_args)
-
 
 @dataclass
 class ToolGateway:
@@ -661,6 +641,8 @@ class ToolGateway:
             input_args,
             ledger=ledger,
             read=binding.read,
+            write=binding.write,
+            wake=binding.wake,
             bus=bus,
             actor=actor,
             turn_id=turn_id,

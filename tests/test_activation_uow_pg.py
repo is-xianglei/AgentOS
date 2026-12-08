@@ -504,6 +504,7 @@ def _lead_gateway(env: TeamPg, turn_id: uuid.UUID) -> ToolGateway:
         agent_id=None,
         policies=harness.tools,
         sandboxes=harness.sandbox_access(),
+        hints=harness.scheduler,
     )
     return ToolGateway.create(calls, "lead", principal_name="lead", policies=harness.tools)
 

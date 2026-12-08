@@ -1,7 +1,8 @@
 """业务澄清工具组：读 / 写画布、登记 / 销账澄清问题。
 
-都是事务型工具：写入与调用记录同一次提交。只允许在带 active 业务澄清上下文的会话里调用；
+读写各经 ``ctx.read`` / ``ctx.write`` 走一次短事务。只允许在带 active 业务澄清上下文的会话里调用；
 没有上下文时运行时不会把它们放进模型可见工具集，执行前仍再校验一次目标仍在编辑中。
+业务错误按工具错误文本返回，回合继续；基础设施错误照常抛出。
 """
 
 from __future__ import annotations
@@ -13,14 +14,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.errors import AgentException
-from harness.app.uow_port import Outcome
 from harness.domain.tool import (
     ALL_PROFILES,
     ALL_PROFILES_AND_DELEGATE,
+    PydanticTool,
     ReplayPolicy,
     ToolContext,
     ToolOutput,
-    TransactionalTool,
     tool_policy,
 )
 from ontology.exploration import EXPLORATION_KIND
@@ -35,17 +35,15 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _guard(apply: Any) -> Any:
-    """业务错误按工具错误文本返回，回合继续；基础设施错误照常抛出。"""
+class _ExplorationTool(PydanticTool):
+    """业务澄清工具：业务错误按工具错误文本返回，回合继续；基础设施错误照常抛出。"""
 
-    def wrapped(self: Any, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         try:
-            return apply(self, db, args, ctx)
+            return await super().execute(arguments, ctx)
         except AgentException as exc:
             code = f"[{exc.code}] " if exc.code else ""
-            return Outcome(ToolOutput.error(f"{code}{exc.message}"))
-
-    return wrapped
+            return ToolOutput.error(f"{code}{exc.message}")
 
 
 def _context(db: Session, ctx: ToolContext):
@@ -82,7 +80,30 @@ class GetCanvasInput(BaseModel):
     limit: int = Field(default=100, ge=1, le=canvas_ops.MAX_PROJECT_LIMIT, description="每页条数")
 
 
-class GetCanvasElementsTool(TransactionalTool):
+def get_canvas(
+    db: Session,
+    ctx: ToolContext,
+    kind: str | None,
+    fields: list[str] | None,
+    nested_field: str | None,
+    offset: int,
+    limit: int,
+) -> dict[str, Any]:
+    context = _context(db, ctx)
+    state = _state(context)
+    data = canvas_ops.project_elements(
+        state.canvas,
+        kind=kind,
+        fields=fields,
+        nested_field=nested_field,
+        offset=offset,
+        limit=limit,
+    )
+    data["counts"] = canvas_ops.canvas_counts(state.canvas)
+    return data
+
+
+class GetCanvasElementsTool(_ExplorationTool):
     name = "get_canvas_elements"
     description = (
         "读取业务画布的权威内容。大画布请按 kind、fields 或 nested_field 投影分页读取；"
@@ -97,21 +118,17 @@ class GetCanvasElementsTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = GetCanvasInput.model_validate(args)
-        context = _context(db, ctx)
-        state = _state(context)
-        data = canvas_ops.project_elements(
-            state.canvas,
-            kind=parsed.kind,
-            fields=parsed.fields,
-            nested_field=parsed.nested_field,
-            offset=parsed.offset,
-            limit=parsed.limit,
+    async def run(self, args: GetCanvasInput, ctx: ToolContext) -> str:
+        data = await ctx.require_read()(
+            get_canvas,
+            ctx,
+            args.kind,
+            args.fields,
+            args.nested_field,
+            args.offset,
+            args.limit,
         )
-        data["counts"] = canvas_ops.canvas_counts(state.canvas)
-        return Outcome(ToolOutput.ok(_dump(data)))
+        return _dump(data)
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +143,34 @@ class UpsertElementsInput(BaseModel):
     )
 
 
-class UpsertElementsTool(TransactionalTool):
+def upsert_elements(
+    db: Session,
+    ctx: ToolContext,
+    kind: str,
+    elements: list[dict[str, Any]],
+    expected_canvas_version: int | None,
+) -> dict[str, Any]:
+    context = _context(db, ctx)
+    state = _state(context)
+    before = {int(item["id"]) for item in state.canvas.get(kind) or []}
+    merged = canvas_ops.merge_elements(
+        state.canvas,
+        kind,
+        elements,
+        expected_revision=expected_canvas_version,
+    )
+    saved = exploration_service.save_canvas(db, context, merged)
+    after = {int(item["id"]) for item in saved[kind]}
+    return {
+        "canvas_version": saved["revision"],
+        "kind": kind,
+        "created_ids": sorted(after - before),
+        "updated_ids": sorted(after & before),
+        "counts": canvas_ops.canvas_counts(saved),
+    }
+
+
+class UpsertElementsTool(_ExplorationTool):
     name = "upsert_elements"
     description = (
         "增量写入业务画布元素。按 id 或 name 匹配已有元素，只合并提供的字段；"
@@ -141,28 +185,15 @@ class UpsertElementsTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = UpsertElementsInput.model_validate(args)
-        context = _context(db, ctx)
-        state = _state(context)
-        before = {int(item["id"]) for item in state.canvas.get(parsed.kind) or []}
-        merged = canvas_ops.merge_elements(
-            state.canvas,
-            parsed.kind,
-            parsed.elements,
-            expected_revision=parsed.expected_canvas_version,
+    async def run(self, args: UpsertElementsInput, ctx: ToolContext) -> str:
+        result = await ctx.require_write()(
+            upsert_elements,
+            ctx,
+            args.kind,
+            args.elements,
+            args.expected_canvas_version,
         )
-        saved = exploration_service.save_canvas(db, context, merged)
-        after = {int(item["id"]) for item in saved[parsed.kind]}
-        result = {
-            "canvas_version": saved["revision"],
-            "kind": parsed.kind,
-            "created_ids": sorted(after - before),
-            "updated_ids": sorted(after & before),
-            "counts": canvas_ops.canvas_counts(saved),
-        }
-        return Outcome(ToolOutput.ok(_dump(result)))
+        return _dump(result)
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +205,32 @@ class RemoveElementsInput(BaseModel):
     )
 
 
-class RemoveElementsTool(TransactionalTool):
+def remove_elements(
+    db: Session,
+    ctx: ToolContext,
+    kind: str,
+    ids: list[int | str],
+    expected_canvas_version: int | None,
+) -> dict[str, Any]:
+    context = _context(db, ctx)
+    state = _state(context)
+    canvas, removed = canvas_ops.remove_elements(
+        state.canvas,
+        kind,
+        ids,
+        expected_revision=expected_canvas_version,
+    )
+    if removed:
+        canvas = exploration_service.save_canvas(db, context, canvas)
+    return {
+        "canvas_version": canvas["revision"],
+        "kind": kind,
+        "removed_ids": removed,
+        "counts": canvas_ops.canvas_counts(canvas),
+    }
+
+
+class RemoveElementsTool(_ExplorationTool):
     name = "remove_elements"
     description = "按 id 或 name 移除画布元素；返回新 canvas_version 与被移除的元素 id。"
     input_model = RemoveElementsInput
@@ -186,31 +242,15 @@ class RemoveElementsTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = RemoveElementsInput.model_validate(args)
-        context = _context(db, ctx)
-        state = _state(context)
-        canvas, removed = canvas_ops.remove_elements(
-            state.canvas,
-            parsed.kind,
-            parsed.ids,
-            expected_revision=parsed.expected_canvas_version,
+    async def run(self, args: RemoveElementsInput, ctx: ToolContext) -> str:
+        result = await ctx.require_write()(
+            remove_elements,
+            ctx,
+            args.kind,
+            args.ids,
+            args.expected_canvas_version,
         )
-        if removed:
-            canvas = exploration_service.save_canvas(db, context, canvas)
-        return Outcome(
-            ToolOutput.ok(
-                _dump(
-                    {
-                        "canvas_version": canvas["revision"],
-                        "kind": parsed.kind,
-                        "removed_ids": removed,
-                        "counts": canvas_ops.canvas_counts(canvas),
-                    }
-                )
-            )
-        )
+        return _dump(result)
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +270,23 @@ class RaiseQuestionsInput(BaseModel):
     questions: list[QuestionInput] = Field(min_length=1, description="要登记的问题")
 
 
-class RaiseQuestionsTool(TransactionalTool):
+def raise_questions(
+    db: Session, ctx: ToolContext, questions: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    context = _context(db, ctx)
+    records = exploration_service.raise_questions(db, context, questions)
+    return [
+        {
+            "id": record.id,
+            "kind": record.kind,
+            "question": record.question,
+            "status": record.status,
+        }
+        for record in records
+    ]
+
+
+class RaiseQuestionsTool(_ExplorationTool):
     name = "raise_questions"
     description = (
         "把需要跨回合追踪的澄清问题登记到账本；同一问题按归一化文本与目标去重。"
@@ -245,28 +301,11 @@ class RaiseQuestionsTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = RaiseQuestionsInput.model_validate(args)
-        context = _context(db, ctx)
-        records = exploration_service.raise_questions(
-            db, context, [item.model_dump() for item in parsed.questions]
+    async def run(self, args: RaiseQuestionsInput, ctx: ToolContext) -> str:
+        records = await ctx.require_write()(
+            raise_questions, ctx, [item.model_dump() for item in args.questions]
         )
-        return Outcome(
-            ToolOutput.ok(
-                _dump(
-                    [
-                        {
-                            "id": record.id,
-                            "kind": record.kind,
-                            "question": record.question,
-                            "status": record.status,
-                        }
-                        for record in records
-                    ]
-                )
-            )
-        )
+        return _dump(records)
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +318,27 @@ class ResolveQuestionsInput(BaseModel):
     answers: list[AnswerInput] = Field(min_length=1, description="要销账的问题与答案")
 
 
-class ResolveQuestionsTool(TransactionalTool):
+def resolve_questions(
+    db: Session, ctx: ToolContext, answers: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    context = _context(db, ctx)
+    records = exploration_service.resolve_questions(
+        db,
+        context,
+        int(ctx.user_id or 0),
+        answers,
+    )
+    return [
+        {
+            "id": record.id,
+            "status": record.status,
+            "answer": record.answer,
+        }
+        for record in records
+    ]
+
+
+class ResolveQuestionsTool(_ExplorationTool):
     name = "resolve_questions"
     description = "回答账本里的澄清问题并销账；答案必须具体，不能写「已确认」这类空话。"
     input_model = ResolveQuestionsInput
@@ -291,30 +350,11 @@ class ResolveQuestionsTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = ResolveQuestionsInput.model_validate(args)
-        context = _context(db, ctx)
-        records = exploration_service.resolve_questions(
-            db,
-            context,
-            int(ctx.user_id or 0),
-            [item.model_dump() for item in parsed.answers],
+    async def run(self, args: ResolveQuestionsInput, ctx: ToolContext) -> str:
+        records = await ctx.require_write()(
+            resolve_questions, ctx, [item.model_dump() for item in args.answers]
         )
-        return Outcome(
-            ToolOutput.ok(
-                _dump(
-                    [
-                        {
-                            "id": record.id,
-                            "status": record.status,
-                            "answer": record.answer,
-                        }
-                        for record in records
-                    ]
-                )
-            )
-        )
+        return _dump(records)
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +368,15 @@ class GenerateDocumentInput(BaseModel):
     )
 
 
-class GenerateDocumentTool(TransactionalTool):
+def generate_document(
+    db: Session, ctx: ToolContext, title: str | None, force: bool
+) -> dict[str, Any]:
+    context = _context(db, ctx)
+    item = exploration_service.generate_document(db, context, int(ctx.user_id or 0), title, force)
+    return item.model_dump(mode="json")
+
+
+class GenerateDocumentTool(_ExplorationTool):
     name = "generate_document"
     description = (
         "把当前业务画布确定性渲染成需求文档。质量门全部通过才允许生成；"
@@ -343,14 +391,9 @@ class GenerateDocumentTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = GenerateDocumentInput.model_validate(args)
-        context = _context(db, ctx)
-        item = exploration_service.generate_document(
-            db, context, int(ctx.user_id or 0), parsed.title, parsed.force
-        )
-        return Outcome(ToolOutput.ok(_dump(item.model_dump(mode="json"))))
+    async def run(self, args: GenerateDocumentInput, ctx: ToolContext) -> str:
+        item = await ctx.require_write()(generate_document, ctx, args.title, args.force)
+        return _dump(item)
 
 
 # ---------------------------------------------------------------------------
@@ -364,7 +407,18 @@ class ShowDiagramInput(BaseModel):
     )
 
 
-class ShowDiagramTool(TransactionalTool):
+def show_diagram(db: Session, ctx: ToolContext, kind: str, name: str | None) -> dict[str, Any]:
+    context = _context(db, ctx)
+    state = _state(context)
+    code = diagram_ops.render(state.canvas, kind, name)
+    return {
+        "kind": kind,
+        "name": name,
+        "mermaid": code,
+    }
+
+
+class ShowDiagramTool(_ExplorationTool):
     name = "show_diagram"
     description = (
         "从业务画布确定性渲染 Mermaid 图，用于在回复里向用户展示对象关系、流程、状态机或场景时序。"
@@ -379,23 +433,9 @@ class ShowDiagramTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = ShowDiagramInput.model_validate(args)
-        context = _context(db, ctx)
-        state = _state(context)
-        code = diagram_ops.render(state.canvas, parsed.kind, parsed.name)
-        return Outcome(
-            ToolOutput.ok(
-                _dump(
-                    {
-                        "kind": parsed.kind,
-                        "name": parsed.name,
-                        "mermaid": code,
-                    }
-                )
-            )
-        )
+    async def run(self, args: ShowDiagramInput, ctx: ToolContext) -> str:
+        result = await ctx.require_read()(show_diagram, ctx, args.kind, args.name)
+        return _dump(result)
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +447,22 @@ class GenerateDraftInput(BaseModel):
     )
 
 
-class GenerateDraftTool(TransactionalTool):
+def generate_draft(
+    db: Session, ctx: ToolContext, document_id: int | None
+) -> dict[str, Any]:
+    context = _context(db, ctx)
+    item = exploration_service.generate_draft(db, context, int(ctx.user_id or 0), document_id)
+    return {
+        "version": item.version,
+        "created_count": item.created_count,
+        "skipped_count": item.skipped_count,
+        "warning_count": item.warning_count,
+        "conflict_count": item.conflict_count,
+        "status": item.status,
+    }
+
+
+class GenerateDraftTool(_ExplorationTool):
     name = "generate_draft"
     description = (
         "把当前业务画布确定性转换为草稿留档，准备写入绑定的本体编辑中草稿版本。"
@@ -422,22 +477,9 @@ class GenerateDraftTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = GenerateDraftInput.model_validate(args)
-        context = _context(db, ctx)
-        item = exploration_service.generate_draft(
-            db, context, int(ctx.user_id or 0), parsed.document_id
-        )
-        summary = {
-            "version": item.version,
-            "created_count": item.created_count,
-            "skipped_count": item.skipped_count,
-            "warning_count": item.warning_count,
-            "conflict_count": item.conflict_count,
-            "status": item.status,
-        }
-        return Outcome(ToolOutput.ok(_dump(summary)))
+    async def run(self, args: GenerateDraftInput, ctx: ToolContext) -> str:
+        summary = await ctx.require_write()(generate_draft, ctx, args.document_id)
+        return _dump(summary)
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +495,7 @@ class ApplyDraftInput(BaseModel):
     )
 
 
-class ApplyDraftTool(TransactionalTool):
+class ApplyDraftTool(_ExplorationTool):
     name = "apply_draft"
     description = (
         "把指定草稿合并到绑定的本体编辑中草稿版本。此操作会修改本体模型，"
@@ -470,36 +512,48 @@ class ApplyDraftTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    @_guard
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = ApplyDraftInput.model_validate(args)
-        if not parsed.confirm:
-            return Outcome(
-                ToolOutput.error(
-                    "应用草稿前必须先向用户说明变更并取得明确确认；确认后请将 confirm=true 重试。"
-                )
+    async def run(self, args: ApplyDraftInput, ctx: ToolContext) -> str:
+        if not args.confirm:
+            raise AgentException.message(
+                "应用草稿前必须先向用户说明变更并取得明确确认；确认后请将 confirm=true 重试。"
             )
-        context = _context(db, ctx)
         if ctx.workspace_id is None:
             raise AgentException.message("应用草稿需要在工作区会话里使用")
-        item = exploration_service.apply_draft(
-            db,
-            context,
-            int(ctx.user_id or 0),
+        summary = await ctx.require_write()(
+            apply_draft,
+            ctx,
             ctx.workspace_id,
-            parsed.draft_id,
-            parsed.selected_ids or None,
+            args.draft_id,
+            args.selected_ids or None,
         )
-        summary = {
-            "status": item.status,
-            "draft_id": item.id,
-            "target_version_id": item.target_version_id,
-            "created_count": item.created_count,
-            "skipped_count": item.skipped_count,
-            "warning_count": item.warning_count,
-            "conflict_count": item.conflict_count,
-        }
-        return Outcome(ToolOutput.ok(_dump(summary)))
+        return _dump(summary)
+
+
+def apply_draft(
+    db: Session,
+    ctx: ToolContext,
+    workspace_id: int,
+    draft_id: int,
+    selected_ids: list[str] | None,
+) -> dict[str, Any]:
+    context = _context(db, ctx)
+    item = exploration_service.apply_draft(
+        db,
+        context,
+        int(ctx.user_id or 0),
+        workspace_id,
+        draft_id,
+        selected_ids,
+    )
+    return {
+        "status": item.status,
+        "draft_id": item.id,
+        "target_version_id": item.target_version_id,
+        "created_count": item.created_count,
+        "skipped_count": item.skipped_count,
+        "warning_count": item.warning_count,
+        "conflict_count": item.conflict_count,
+    }
 
 
 # 上下文激活时由 runtime/turn_config.py 注入回合；不进入平台默认工具集。

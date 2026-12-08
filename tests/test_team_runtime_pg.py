@@ -31,7 +31,7 @@ from team.service import TeamService, successor_activation_id
 from tests.fixtures.run_sync_session import RunSyncProxy
 from tests.fixtures.team_pg import (
     TeamPg,
-    apply_tool,
+    tool_ctx,
     member_activation,
     member_status,
     team_pg_env,
@@ -95,7 +95,8 @@ async def _spawn(env: TeamPg, name: str = "writer") -> None:
     """lead 的 TeamSpawn：事务型工具在属于 lead 执行、不带围栏的工作单元里提交，唤醒提示交给调度器。"""
     uow = env.harness().unit_of_work(NullStreamBus())
     args = TeamSpawnInput(name=name, role="写手", prompt="写一段问候语")
-    await uow.write(None, apply_tool, TeamSpawnTool(), args, _lead_ctx(env))
+    ctx = tool_ctx(uow, _lead_ctx(env), hints=env.scheduler)
+    await TeamSpawnTool().run(args, ctx)
 
 
 async def _activation_rows(env: TeamPg) -> list[Any]:
@@ -228,7 +229,8 @@ async def test_send_message_tool_from_lead_creates_one_queued_activation(env) ->
     await _spawn(env)
     uow = env.harness().unit_of_work(NullStreamBus())
     args = SendMessageInput(sender="lead", recipient="writer", content="先别动")
-    await uow.write(None, apply_tool, SendMessageTool(), args, _lead_ctx(env))
+    ctx = tool_ctx(uow, _lead_ctx(env), hints=env.scheduler)
+    await SendMessageTool().run(args, ctx)
 
     rows = await _activation_rows(env)
     assert [(row.status, row.attempt) for row in rows] == [("queued", 0)]

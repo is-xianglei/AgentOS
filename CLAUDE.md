@@ -26,10 +26,10 @@ PostgreSQL、Alembic、Anthropic SDK、OpenAI SDK 和 pytest，依赖使用 uv �
      谁能导入谁以 docs/agent-architecture.md 第 1 节为准，由 tests/test_import_isolation.py
      静态检查。
    两种组织之上按事务分三层（docs/short-transaction-design.md §3.1）：
-   - 数据层：同步的事务脚本（各域除 api.py、actions.py 外的模块、runtime/scripts/、
-     事务型工具模块），只做 SQL 与业务规则。
-   - 动作层：async（api.py、actions.py、runtime/ 除 scripts、harness/app、harness/adapters 除事务型
-     工具、hooks/），调模型、MCP、Hook、文件、进程、Redis，数据库只经网关。
+   - 数据层：同步的事务脚本（各域除 api.py、actions.py、tools.py 外的模块、runtime/scripts/），
+     只做 SQL 与业务规则。
+   - 动作层：async（api.py、actions.py、tools.py、runtime/ 除 scripts、harness/app、
+     harness/adapters、hooks/），调模型、MCP、Hook、文件、进程、Redis，数据库只经网关。
    - 网关：database/uow.py，唯一持有 AsyncSession 并提交的地方。
 2. API 层保持轻薄：负责路由、Depends 注入、认证/权限入口、Schema 转换和响应包装。
    一个接口操作经网关执行一个脚本，或「读脚本 → 事务外 I/O → 条件写脚本」：不含外部 I/O 的业务校验与
@@ -188,13 +188,12 @@ API、错误与日志：
 2. 所有 ORM 默认继承 Base 的审计字段和软删除机制，不要随意物理删除。
 3. JSON 可变字段使用 MutableDict/MutableList 和 default=dict/list，
    禁止使用可变字面量作为默认值。
-4. 内置工具分两类（设计稿 §7.3），基类都在 harness/domain/tool.py：I/O 型继承 PydanticTool、
-   实现 async run，在事务之外执行，读库经 ctx.read（读脚本）；事务型继承 TransactionalTool、
-   实现同步 apply(db, args, ctx) -> Outcome[ToolOutput]，业务写入与调用记录、结果消息同一次提交，
-   所在模块属数据层（R1～R8），重放策略恒为 safe。两类都用 Pydantic BaseModel 定义输入，通过
-   ToolContext 获取上下文，声明自身的 policy（ToolPolicy；replay 取 safe / reconcile / never，
-   默认 never，reconcile 须实现 Reconcilable），并在 harness/adapters/tools/builtin/__init__.py
-   导出、在 BuiltinToolProvider
+4. 内置工具统一继承 PydanticTool（基类在 harness/domain/tool.py），实现 async run，在事务之外执行，
+   等待外部操作时不占数据库连接。读库经 ctx.read、写库经 ctx.write，各是一次短事务，缺入口时报错
+   而不回落；交给它们的脚本是模块级同步函数、首参是 Session，事务里只做 SQL 与业务规则，返回值必须是
+   值对象或响应 Schema（R8）。工具用 Pydantic BaseModel 定义输入，通过 ToolContext 获取上下文，
+   声明自身的 policy（ToolPolicy；replay 取 safe / reconcile / never，默认 never，reconcile 须实现
+   Reconcilable），并在 harness/adapters/tools/builtin/__init__.py 导出、在 BuiltinToolProvider
    （harness/adapters/tools/builtin_provider.py）中登记，列表顺序即发给模型的工具顺序；
    组装根的 platform_tool_set() 经它装配进程级工具集。
 5. Bash、文件类工具与 SkillRun 经 ctx.sandbox 访问会话沙箱（不在后端本机读写文件、起进程），先校验路径与参数；
