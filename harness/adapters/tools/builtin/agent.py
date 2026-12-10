@@ -112,7 +112,7 @@ class AgentTool(PydanticTool, Reconcilable):
         "orchestration",
         bindable_profiles=LEAD_ONLY,
         callable_profiles=LEAD_ONLY,
-        # 续跑时按子运行记录对账（docs/short-transaction-design.md §7.2 Agent 行）：子运行指回这次调用。
+        # 续跑时按子运行记录对账：子运行指回这次调用。
         replay=ReplayPolicy.RECONCILE,
     )
 
@@ -140,7 +140,7 @@ class AgentTool(PydanticTool, Reconcilable):
 
         if ctx.call is None:
             return Reconciliation.unknown()
-        state = await ctx.require_read()(read_parent_call, ctx.call)
+        state = await read_parent_call(ctx.require_db(), ctx.call)
         if state is None:
             return Reconciliation.not_applied()
         if state.report is not None:
@@ -197,8 +197,8 @@ class AgentTool(PydanticTool, Reconcilable):
         if ctx.workspace_id is None:
             return self._delegate_error(agent_id, "缺少可信工作区上下文")
         try:
-            # 读脚本：只读短事务，读完即结束，不把事务挂过后面的子代理运行。
-            config = await ctx.require_read()(read_runtime_config, ctx.workspace_id, agent_id)
+            # 运行配置由当前执行会话读取。
+            config = await read_runtime_config(ctx.require_db(), ctx.workspace_id, agent_id)
         except AgentException as exc:
             logger.warning(
                 "委派自建 Agent 失败,目标不可用,会话 ID=%s agent_id=%s 原因=%s",
@@ -286,22 +286,22 @@ class AgentTool(PydanticTool, Reconcilable):
         *,
         scoped: ScopedGrant | None,
     ) -> str:
-        """经运行时注入的子代理启动器运行子代理；事件经父 bus 发出，子运行沿用根运行的围栏、指回这次调用（§13.1）。
+        """经运行时注入的子代理启动器运行子代理；事件经父 bus 发出，子运行沿用根运行的执行权检查、指回这次调用（§13.1）。
 
         scoped 是按规格或绑定选好的作用域工具，None 表示父回合没有作用域工具。
         """
         launcher: SubAgentLauncher | None = ctx.subagents
-        # 启动器、事件出口、围栏与账本键都由运行时经工具网关注入，缺失属装配错误，不回落到任何默认实现。
+        # 启动器、事件出口、执行权检查与账本键都由运行时经工具网关注入，缺失属装配错误，不回落到任何默认实现。
         if launcher is None:
             raise AgentException.message("Agent 工具缺少子代理启动器，无法启动子代理")
-        if ctx.bus is None or ctx.fence is None or ctx.call is None:
-            raise AgentException.message("Agent 工具缺少根运行的事件出口、围栏或调用键，无法启动子代理")
+        if ctx.bus is None or ctx.call is None:
+            raise AgentException.message("Agent 工具缺少事件出口或调用键，无法启动子代理")
         return await launcher.run(
+            ctx.require_db(),
             ctx.session_id,
             prompt,
             spec,
             bus=ctx.bus,
-            fence=ctx.fence,
             parent=ctx.call,
             user_id=ctx.user_id,
             workspace_id=ctx.workspace_id,

@@ -20,7 +20,7 @@ class ToolUseIds:
     """一次运行里已经用过的 tool_use ID：模型给出重复的 ID 时改写成本运行内唯一的。
 
     账本键 (run_id, caller_key, tool_use_id) 要求同一发起方在同一运行的多轮调用之间 ID 不重复
-    （docs/short-transaction-design.md §7.1）；部分 OpenAI 兼容网关每次响应都从 call_0 编号，测试替身也常复用
+    ；部分 OpenAI 兼容网关每次响应都从 call_0 编号，测试替身也常复用
     固定 ID，所以不能只靠网关。改写在事件发出之前完成，事件流、落库消息与工具结果用的是同一个 ID。
     """
 

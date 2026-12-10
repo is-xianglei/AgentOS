@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy import Text, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
@@ -139,16 +139,16 @@ def _format(value: Any) -> str:
 
 
 class NetworkService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.ontologies = OntologyService(db)
         self.repo = OntologyRuntimeRepository(db)
 
-    def _section(
+    async def _section(
         self, ontology: OntologyRecord, domains: Mapping[int, str], counts: Mapping[int, int]
     ) -> dict[str, Any]:
-        release = self.ontologies.current_release(ontology)
-        version = release or self.ontologies.effective_version(ontology)
+        release = await self.ontologies.current_release(ontology)
+        version = release or await self.ontologies.effective_version(ontology)
         stats = dict(version.stats or {}) if version is not None else {}
         return {
             "id": ontology.id,
@@ -162,11 +162,11 @@ class NetworkService:
             "instance_count": counts.get(ontology.id, 0) if release else 0,
         }
 
-    def overview(self, workspace_id: int) -> list[dict[str, Any]]:
-        ontologies = self.ontologies.repo.list_all(workspace_id)
-        domains = self.ontologies.repo.domain_names([item.domain_id for item in ontologies])
-        counts = self.repo.total_instances([item.id for item in ontologies])
-        return [self._section(item, domains, counts) for item in ontologies]
+    async def overview(self, workspace_id: int) -> list[dict[str, Any]]:
+        ontologies = await self.ontologies.list_ontology_records(workspace_id)
+        domains = await self.ontologies.domain_names([item.domain_id for item in ontologies])
+        counts = await self.repo.total_instances([item.id for item in ontologies])
+        return [await self._section(item, domains, counts) for item in ontologies]
 
     def _instance_node(
         self,
@@ -225,7 +225,7 @@ class NetworkService:
             "ontology_name": ontology.name,
         }
 
-    def graph(
+    async def graph(
         self,
         workspace_id: int,
         ontology_ids: Sequence[int],
@@ -238,24 +238,24 @@ class NetworkService:
         errors: list[dict[str, Any]] = []
         selected: list[OntologyRecord] = []
         for ontology_id in graph_ontology_ids(ontology_ids):
-            record = self.ontologies.repo.get(workspace_id, ontology_id)
+            record = await self.ontologies.find_ontology(workspace_id, ontology_id)
             if record is None:
                 errors.append({"ontology_id": ontology_id, "message": "本体不存在或已删除"})
             else:
                 selected.append(record)
-        domains = self.ontologies.repo.domain_names([item.domain_id for item in selected])
-        counts_total = self.repo.total_instances([item.id for item in selected])
+        domains = await self.ontologies.domain_names([item.domain_id for item in selected])
+        counts_total = await self.repo.total_instances([item.id for item in selected])
         nodes: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
         for ontology in selected:
-            release = self.ontologies.current_release(ontology)
-            version: OntologyVersionRecord | None = release or self.ontologies.effective_version(
+            release = await self.ontologies.current_release(ontology)
+            version: OntologyVersionRecord | None = release or await self.ontologies.effective_version(
                 ontology
             )
             if version is None:
                 continue
             data = snap.normalize_snapshot(version.snapshot)
-            counts = self.repo.instance_counts(ontology.id, release.id) if release else {}
+            counts = await self.repo.instance_counts(ontology.id, release.id) if release else {}
             types = {str(item.get("id")): item for item in data["object_types"]}
             link_types = {str(item.get("id")): item for item in data["link_types"]}
             for type_id, item in types.items():
@@ -314,7 +314,7 @@ class NetworkService:
                             OntologyObjectInstanceRecord.computed.cast(Text()).ilike(pattern),
                         )
                     )
-                for record in self.db.scalars(stmt.limit(limit_per_type)):
+                for record in await self.db.scalars(stmt.limit(limit_per_type)):
                     visible[record.id] = record.instance_key
                     node = self._instance_node(ontology, object_type, record)
                     nodes.append(node)
@@ -368,7 +368,7 @@ class NetworkService:
                     OntologyLinkInstanceRecord.source_instance_id.in_(ids),
                     OntologyLinkInstanceRecord.target_instance_id.in_(ids),
                 )
-                for link in self.db.scalars(stmt.limit(EDGE_BUDGET)):
+                for link in await self.db.scalars(stmt.limit(EDGE_BUDGET)):
                     edges.append(self._relation_edge(ontology, link_types, link, visible))
         groups: list[dict[str, Any]] = []
         if bridge_same_name:
@@ -381,7 +381,7 @@ class NetworkService:
         ]
         kept_edges = valid[:EDGE_BUDGET]
         dropped = len(edges) - len(kept_edges)
-        sections = [self._section(item, domains, counts_total) for item in selected]
+        sections = [await self._section(item, domains, counts_total) for item in selected]
         return {
             "level": level,
             "query": (query or "").strip() or None,
@@ -403,12 +403,12 @@ class NetworkService:
             },
         }
 
-    def _runtime(
+    async def _runtime(
         self, workspace_id: int, ontology_id: int, release_id: int | None = None
     ) -> tuple[OntologyRecord, OntologyVersionRecord, dict[str, Any]]:
         """读当前发布；带了 release_id（建图时所用发布）就先比对，不是当前发布直接拒绝，避免画布和分析混两个版本。"""
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
-        release = self.ontologies.require_release(ontology)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
+        release = await self.ontologies.require_release(ontology)
         if release_id is not None and release_id != release.id:
             raise ontology_error(
                 "release_context_changed",
@@ -417,17 +417,17 @@ class NetworkService:
             )
         return ontology, release, snap.normalize_snapshot(release.snapshot)
 
-    def _instance(self, ontology: OntologyRecord, key: str) -> OntologyObjectInstanceRecord:
-        record = self.repo.instance(ontology.id, key)
+    async def _instance(self, ontology: OntologyRecord, key: str) -> OntologyObjectInstanceRecord:
+        record = await self.repo.instance(ontology.id, key)
         if record is None:
             raise ontology_error("instance_not_found", f"实例 {key} 不存在")
         return record
 
-    def instance_detail(
+    async def instance_detail(
         self, workspace_id: int, ontology_id: int, key: str, release_id: int | None = None
     ) -> dict[str, Any]:
-        ontology, _, data = self._runtime(workspace_id, ontology_id, release_id)
-        record = self._instance(ontology, key)
+        ontology, _, data = await self._runtime(workspace_id, ontology_id, release_id)
+        record = await self._instance(ontology, key)
         object_type = snap.find_element(data, "object_types", str(record.object_type_id)) or {}
         return {
             "id": record.instance_key,
@@ -455,7 +455,7 @@ class NetworkService:
             "external_id": record.external_id,
         }
 
-    def _neighbors(
+    async def _neighbors(
         self, ontology: OntologyRecord, release_id: int, frontier: Sequence[int], direction: str
     ) -> list[OntologyLinkInstanceRecord]:
         if not frontier:
@@ -470,9 +470,9 @@ class NetworkService:
             OntologyLinkInstanceRecord.release_id == release_id,
             or_(*conditions),
         )
-        return list(self.db.scalars(stmt.limit(EDGE_BUDGET * 2)))
+        return list(await self.db.scalars(stmt.limit(EDGE_BUDGET * 2)))
 
-    def paths(
+    async def paths(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -483,9 +483,9 @@ class NetworkService:
         max_paths: int,
         release_id: int | None = None,
     ) -> dict[str, Any]:
-        ontology, release, data = self._runtime(workspace_id, ontology_id, release_id)
-        source = self._instance(ontology, source_key)
-        target = self._instance(ontology, target_key)
+        ontology, release, data = await self._runtime(workspace_id, ontology_id, release_id)
+        source = await self._instance(ontology, source_key)
+        target = await self._instance(ontology, target_key)
         max_depth = max(1, min(MAX_DEPTH, max_depth))
         max_paths = max(1, min(5, max_paths))
         # 逐层 BFS：记下每个节点的全部前驱（同层多条），再从目标回溯出最多 max_paths 条最短路径。
@@ -497,7 +497,7 @@ class NetworkService:
             if not frontier or target.id in depth_of:
                 break
             next_frontier: list[int] = []
-            for link in self._neighbors(ontology, release.id, frontier, direction):
+            for link in await self._neighbors(ontology, release.id, frontier, direction):
                 pairs = []
                 if direction != "incoming" and link.source_instance_id in frontier:
                     pairs.append((link.source_instance_id, link.target_instance_id))
@@ -529,7 +529,7 @@ class NetworkService:
 
         if target.id in depth_of:
             walk(target.id, [target.id], [])
-        records = self.repo.instances_by_ids(sorted({node for path, _ in found for node in path}))
+        records = await self.repo.instances_by_ids(sorted({node for path, _ in found for node in path}))
         keys = {item.id: item.instance_key for item in records.values()}
         types = {str(item.get("id")): item for item in data["object_types"]}
         link_types = {str(item.get("id")): item for item in data["link_types"]}
@@ -569,7 +569,7 @@ class NetworkService:
             "truncated": truncated,
         }
 
-    def impact(
+    async def impact(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -580,8 +580,8 @@ class NetworkService:
         max_depth: int,
         release_id: int | None = None,
     ) -> dict[str, Any]:
-        ontology, release, data = self._runtime(workspace_id, ontology_id, release_id)
-        origin = self._instance(ontology, key)
+        ontology, release, data = await self._runtime(workspace_id, ontology_id, release_id)
+        origin = await self._instance(ontology, key)
         types = {str(item.get("id")): item for item in data["object_types"]}
         link_types = {str(item.get("id")): item for item in data["link_types"]}
         object_type = types.get(str(origin.object_type_id)) or {}
@@ -604,7 +604,7 @@ class NetworkService:
             if not frontier:
                 break
             next_frontier: list[int] = []
-            for link in self._neighbors(ontology, release.id, frontier, direction):
+            for link in await self._neighbors(ontology, release.id, frontier, direction):
                 for origin_id, node in (
                     (link.source_instance_id, link.target_instance_id),
                     (link.target_instance_id, link.source_instance_id),
@@ -624,7 +624,7 @@ class NetworkService:
                 break
         entries = sorted(depth_of.items(), key=lambda item: item[1])[:200]
         truncated = truncated or len(depth_of) > 200
-        records = self.repo.instances_by_ids([node for node, _ in entries])
+        records = await self.repo.instances_by_ids([node for node, _ in entries])
         keys = {item.id: item.instance_key for item in records.values()}
         impacts = []
         for node, depth in entries:
@@ -693,12 +693,12 @@ class NetworkService:
 # ====================================================================== 脚本
 
 
-def read_network_overview(db: Session, workspace_id: int) -> list[dict[str, Any]]:
-    return NetworkService(db).overview(workspace_id)
+async def read_network_overview(db: AsyncSession, workspace_id: int) -> list[dict[str, Any]]:
+    return await NetworkService(db).overview(workspace_id)
 
 
-def read_network_graph(
-    db: Session,
+async def read_network_graph(
+    db: AsyncSession,
     workspace_id: int,
     ontology_ids: list[int],
     level: int,
@@ -706,19 +706,19 @@ def read_network_graph(
     limit_per_type: int,
     bridge_same_name: bool,
 ) -> dict[str, Any]:
-    return NetworkService(db).graph(
+    return await NetworkService(db).graph(
         workspace_id, ontology_ids, level, query, limit_per_type, bridge_same_name
     )
 
 
-def read_instance_detail(
-    db: Session, workspace_id: int, ontology_id: int, key: str, release_id: int | None = None
+async def read_instance_detail(
+    db: AsyncSession, workspace_id: int, ontology_id: int, key: str, release_id: int | None = None
 ) -> dict[str, Any]:
-    return NetworkService(db).instance_detail(workspace_id, ontology_id, key, release_id)
+    return await NetworkService(db).instance_detail(workspace_id, ontology_id, key, release_id)
 
 
-def find_paths(
-    db: Session,
+async def find_paths(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     source_key: str,
@@ -728,7 +728,7 @@ def find_paths(
     max_paths: int,
     release_id: int | None = None,
 ) -> dict[str, Any]:
-    return NetworkService(db).paths(
+    return await NetworkService(db).paths(
         workspace_id,
         ontology_id,
         source_key,
@@ -740,8 +740,8 @@ def find_paths(
     )
 
 
-def analyze_impact(
-    db: Session,
+async def analyze_impact(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     key: str,
@@ -751,6 +751,6 @@ def analyze_impact(
     max_depth: int,
     release_id: int | None = None,
 ) -> dict[str, Any]:
-    return NetworkService(db).impact(
+    return await NetworkService(db).impact(
         workspace_id, ontology_id, key, prop, proposed, direction, max_depth, release_id
     )

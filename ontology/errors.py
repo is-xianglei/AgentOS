@@ -77,5 +77,5 @@ def ontology_error(
     """按错误码构造业务异常；码不在目录里是编程错误。"""
     status, default_message = ERRORS[code]
     return AgentException.message(
-        message or default_message, details, status_code=status, code=code
+        message or default_message, details, status_code=status, error_code=code
     )

@@ -501,7 +501,7 @@ run_end、last_offset、truncated、session、tasks、interaction、workflow、e
 
 实现：parent_id、turn_id 在 Schema 上用 `validation_alias` 从 tool_use_id、run_id 取，sub_run_id 用 `computed_field`
 调 `subagent_run_key`，脚本 `list_subagent_runs`（team/service.py:1256-1260）仍是 `model_validate`，不改。team/schemas.py 属数据层，
-导入 core.events 不违反 R3（禁的是 core.event_bus），runtime/scripts/calls.py:18 已有先例。
+导入 core.events 不违反 R3（禁的是 core.event_bus），runtime/operations/calls.py:18 已有先例。
 
 示意：
 
@@ -540,7 +540,7 @@ UnknownToolCallResponse.actor_run_id 改名 sub_run_id（session/schemas.py:195-
 
 | 文件 | 改动 | 提交 |
 |---|---|---|
-| core/events.py | 新增归属和类型：`MainLine`（单值枚举，唯一取值 `MAIN`，单例由语言保证）与 `SubRun(parent_id, sub_run_id, agent_id, agent_name)`（frozen），`type Attribution = MainLine \| SubRun`。放这里是因为数据层脚本本来就从这里导入（runtime/scripts/calls.py:18） | 3 |
+| core/events.py | 新增归属和类型：`MainLine`（单值枚举，唯一取值 `MAIN`，单例由语言保证）与 `SubRun(parent_id, sub_run_id, agent_id, agent_name)`（frozen），`type Attribution = MainLine \| SubRun`。放这里是因为数据层脚本本来就从这里导入（runtime/operations/calls.py:18） | 3 |
 | | StreamEvent（:305-466）：actor 字段换成 `origin: Attribution`，新增 `task`；11 个工厂的第一个参数换成归属值，turn_start 加 `task` 关键字参数；`__post_init__` 拦下 origin 不是 MainLine / SubRun（TypeError）、SubRun + interaction_request / workflow_progress、SubRun + 非 fatal error、SubRun 的 turn_start 缺 task 或非 turn_start 带 task、主线带 task | 3 |
 | | `to_dict`（:437-466）是唯一的包装点：主线输出 type、session_id、sequence、载荷；SubRun 输出 3.2 的外层与键序（type 取常量 `SUBAGENT_EVENT_TYPE`，run_state 分派共用） | 3 |
 | | WorkflowProgressInfo（:267-302）加 member_id，member 阶段必带、其他阶段不得带，to_dict 末尾输出 | 3 |
@@ -566,11 +566,11 @@ UnknownToolCallResponse.actor_run_id 改名 sub_run_id（session/schemas.py:195-
 | runtime/cancel_partial.py | 删 ActorRole / ActorState 导入与 _orchestrator（:21-22、47-51），extract_unsaved_messages 直接读 state.main（:29-44，D12）。队友激活流改成主线后 extract 会读到队友的块，但激活收尾忽略 partial（runtime/execution.py:190-200），行为不变 | 3 |
 | runtime/lead.py | :626、657-658、744 三处 error_event 用 MAIN；:215（Stop hook）、325、510、542（交给网关与 Hook 的内部 actor）保留 ORCHESTRATOR_ACTOR | 3 |
 | runtime/lead_loop.py | turn_end（:319-325）、装配器与 turn_start（:342-355）用 MAIN；注释 :354 | 3 |
-| runtime/scripts/calls.py | 删 TurnResults.actor 与 MemberResults.actor（:27-48）；result_events（:69-85）一律 MAIN（lead 与队友的结果都在各自的主线上） | 3 |
-| runtime/scripts/turn.py | interaction_request（:42-52）、tool_result（:266-275）用 MAIN | 3 |
-| runtime/scripts/interaction.py | turn_end（:528-534）用 MAIN | 3 |
-| runtime/scripts/workflow.py | lanes（:21-35、61）按 sub_run_id 理解，字段名不改，docstring :24-27 | 3 |
-| runtime/scripts/subagent.py | SubAgentRunStart 加 agent_name，open_subagent_run 透传（:34-43） | 2 |
+| runtime/operations/calls.py | 删 TurnResults.actor 与 MemberResults.actor（:27-48）；result_events（:69-85）一律 MAIN（lead 与队友的结果都在各自的主线上） | 3 |
+| runtime/operations/turn.py | interaction_request（:42-52）、tool_result（:266-275）用 MAIN | 3 |
+| runtime/operations/interaction.py | turn_end（:528-534）用 MAIN | 3 |
+| runtime/operations/workflow.py | lanes（:21-35、61）按 sub_run_id 理解，字段名不改，docstring :24-27 | 3 |
+| runtime/operations/subagent.py | SubAgentRunStart 加 agent_name，open_subagent_run 透传（:34-43） | 2 |
 
 ### 8.3 harness、业务域与迁移
 
@@ -856,7 +856,6 @@ HugAgentOS 路径相对其 src/backend。前五行是 D13 逐条，后四行是�
 
 | 文档 | 位置 | 改法 |
 |---|---|---|
-| docs/short-transaction-design.md | :507-509 | Workflow 续跑按成员子运行给出各自水位：`actor_watermarks` 改 `sub_run_watermarks` |
 | | :1127-1131 | 「按 `actor.run_id` 给出」改「按 sub_run_id 给出」；「覆盖这些 actor」「留下内容的成员 actor」改称子运行 |
 | | :1465 | 前端契约「run_resumed（含 actor_watermarks）」改名 |
 | | :1481、1483 | 回合列表的 `actor_run_id` 改 `sub_run_id`；「事件里的 `actor.run_id`」改「subagent_event 的 sub_run_id」 |
@@ -872,7 +871,7 @@ HugAgentOS 路径相对其 src/backend。前五行是 D13 逐条，后四行是�
 代码内的说明随代码在提交 3 一起改：core/events.py:1-13、23-34、68-76、116-118、307-311、438、564-567；
 core/run_state.py:3-44；core/delta_coalescer.py:7；harness/app/ports.py:56；harness/app/loop.py:35；
 runtime/stream_assembler.py:52-72；runtime/subagent.py:441、458、658-659、816；runtime/workflow.py:105、1024-1026；
-runtime/scripts/workflow.py:24-27；runtime/lead_loop.py:354；team/service.py:1226；session/service.py:2343、2370；
+runtime/operations/workflow.py:24-27；runtime/lead_loop.py:354；team/service.py:1226；session/service.py:2343、2370；
 session/schemas.py:197。core/events.py:83、128 关于 agent_id「仅 workflow 成员携带」的注释已与代码不符（委派也带），
 随 Actor 收窄一并删除。hooks/__init__.py:43 说的是内部 Actor，不改。
 
@@ -1047,8 +1046,8 @@ async def _fail(
 - 测试归属：9.1 漏列 tests/test_mcp_bindings_runtime.py，test_react_loop_golden.py 不是「不变」；test_subrun_ordering 跑真实执行体，
   回合列表单测放在 tests/test_turn_attention_pg.py（9.1、9.2）。
 - 第 14 节之外还改了几处 docstring：core/events.py 的 EventType / ActorRole / RuntimeEvent，runtime/subagent.py 的 SubAgentLoopRun，
-  runtime/workflow.py 的 `_emit_progress`，runtime/cancel_partial.py 模块，runtime/scripts/calls.py 的 TurnResults / MemberResults / result_events。
+  runtime/workflow.py 的 `_emit_progress`，runtime/cancel_partial.py 模块，runtime/operations/calls.py 的 TurnResults / MemberResults / result_events。
 
 ### 提交 4
 
-- 第 14 节漏列 README.md 的 SSE 一节与 docs/short-transaction-design.md:1447，本提交一并改。
+- 第 14 节漏列 README.md 的 SSE 一节，本提交一并改。

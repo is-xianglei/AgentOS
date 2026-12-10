@@ -1,7 +1,6 @@
-"""WritePlan：计划写入经 ``ctx.write`` 走一次短事务，计划行的锁只持续这一次写。"""
+"""WritePlan：直接拿执行器开的会话写入计划，锁随这次工具执行的事务一起结束。"""
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy.orm import Session
 
 from harness.domain.tool import (
     LEAD_ONLY,
@@ -23,11 +22,6 @@ class WritePlanInput(BaseModel):
     )
 
 
-def write_plan(db: Session, session_id: int, content: str) -> str:
-    plan = PlanService(db).write(session_id, content)
-    return f"计划已保存，版本={plan.version}，字符数={len(plan.content)}。"
-
-
 class WritePlanTool(PydanticTool):
     name = "WritePlan"
     description = (
@@ -45,4 +39,5 @@ class WritePlanTool(PydanticTool):
     )
 
     async def run(self, args: WritePlanInput, ctx: ToolContext) -> str:
-        return await ctx.require_write()(write_plan, ctx.session_id, args.plan)
+        plan = await PlanService(ctx.require_db()).write(ctx.session_id, args.plan)
+        return f"计划已保存，版本={plan.version}，字符数={len(plan.content)}。"

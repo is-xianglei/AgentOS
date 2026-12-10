@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentAdmin, CurrentUser, UnitOfWorkDep
+from api.deps import CurrentAdmin, CurrentUser, DatabaseSession
 from core.responses import ApiResponse, ok
 from user import service as user_scripts
 from user.schemas import (
@@ -33,10 +33,10 @@ async def get_current_user_info(
 async def get_current_user_workspaces(
     request: Request,
     current_user: CurrentUser,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """获取当前用户加入的所有工作区列表，额外带上当前用户在该工作区中的角色。"""
-    workspaces = await uow.read(workspace_scripts.list_my_workspaces, current_user.id)
+    workspaces = await workspace_scripts.list_my_workspaces(db, current_user.id)
     return ok(workspaces, request)
 
 
@@ -45,11 +45,11 @@ async def update_current_user(
     payload: UserUpdateRequest,
     request: Request,
     current_user: CurrentUser,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """更新当前登录用户的信息"""
-    user = await uow.write(
-        user_scripts.update_user, current_user.id, payload.model_dump(exclude_unset=True)
+    user = await user_scripts.update_user(
+        db, current_user.id, payload.model_dump(exclude_unset=True)
     )
     return ok(user, request)
 
@@ -61,10 +61,10 @@ async def change_current_user_password(
     payload: UserChangePasswordRequest,
     request: Request,
     current_user: CurrentUser,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """修改当前登录用户的密码"""
-    user = await uow.write(user_scripts.change_password, current_user.id, payload)
+    user = await user_scripts.change_password(db, current_user.id, payload)
     return ok(user, request)
 
 
@@ -72,10 +72,10 @@ async def change_current_user_password(
 async def delete_current_user(
     request: Request,
     current_user: CurrentUser,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """删除当前登录用户（软删除）"""
-    await uow.write(user_scripts.delete_user, current_user.id)
+    await user_scripts.delete_user(db, current_user.id)
     return ok({"deleted": True}, request)
 
 
@@ -84,10 +84,10 @@ async def create_user(
     payload: UserCreateRequest,
     request: Request,
     current_user: CurrentAdmin,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """由当前工作区管理员创建用户；普通注册走认证域的公开注册接口。"""
-    user = await uow.write(user_scripts.create_user, payload)
+    user = await user_scripts.create_user(db, payload)
     return ok(user, request)
 
 
@@ -95,12 +95,12 @@ async def create_user(
 async def list_users(
     request: Request,
     current_user: CurrentAdmin,
-    uow: UnitOfWorkDep,
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
+    *, db: DatabaseSession,
 ):
     """查询用户列表，仅当前工作区 owner/admin 可用。"""
-    users = await uow.read(user_scripts.list_users, limit, offset)
+    users = await user_scripts.list_users(db, limit, offset)
     return ok(users, request)
 
 
@@ -109,10 +109,10 @@ async def get_user(
     user_id: int,
     request: Request,
     current_user: CurrentAdmin,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """查询指定用户，仅当前工作区 owner/admin 可用。"""
-    user = await uow.read(user_scripts.read_user, user_id)
+    user = await user_scripts.read_user(db, user_id)
     return ok(user, request)
 
 
@@ -122,11 +122,11 @@ async def update_user(
     payload: UserUpdateRequest,
     request: Request,
     current_user: CurrentAdmin,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """更新指定用户，仅当前工作区 owner/admin 可用。"""
-    user = await uow.write(
-        user_scripts.update_user, user_id, payload.model_dump(exclude_unset=True)
+    user = await user_scripts.update_user(
+        db, user_id, payload.model_dump(exclude_unset=True)
     )
     return ok(user, request)
 
@@ -141,10 +141,10 @@ async def change_password(
     payload: UserChangePasswordRequest,
     request: Request,
     current_user: CurrentAdmin,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """修改指定用户密码，仅当前工作区 owner/admin 可用。"""
-    user = await uow.write(user_scripts.change_password, user_id, payload)
+    user = await user_scripts.change_password(db, user_id, payload)
     return ok(user, request)
 
 
@@ -153,8 +153,8 @@ async def delete_user(
     user_id: int,
     request: Request,
     current_user: CurrentAdmin,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
     """删除指定用户，仅当前工作区 owner/admin 可用。"""
-    await uow.write(user_scripts.delete_user, user_id)
+    await user_scripts.delete_user(db, user_id)
     return ok({"deleted": True}, request)

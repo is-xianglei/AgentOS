@@ -1,10 +1,8 @@
 """子代理运行器：一次性子代理(Agent 工具、Workflow 成员)的 ReAct 循环，子代理与队友共用的工具审核执行，
 以及队友激活开始时的准备（模型、工具边界、继承的记忆，见 prepare_activation）。
 
-运行器不持有数据库会话（docs/short-transaction-design.md §13.1）：先排并发闸门，再一次写建运行记录；
-运行记录、每个工具调用的账本与结束都经工作单元网关、带根运行的检查点围栏提交，根失租后下一次写即抛
-LeaseLostError；读库（会话的模型选项、继承的记忆、权限）都是读脚本，模型解析在独立短会话里查完即关。
-队友激活的工作周期在 runtime/teammate.py，同样每一步经工作单元网关落库。
+运行器复用父运行的 AsyncSession，运行记录、工具调用账本、会话配置、继承记忆与权限判断均经异步 Service 访问。
+模型解析使用当前运行会话。队友激活的工作周期由 runtime/teammate.py 运行。
 """
 
 import asyncio
@@ -17,8 +15,10 @@ from enum import StrEnum
 from typing import Any, Protocol
 from uuid import UUID
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from core.config import settings
-from core.errors import AgentException, LeaseLostError
+from core.errors import AgentException
 from core.event_bus import RunBus
 from core.events import (
     Actor,
@@ -49,7 +49,6 @@ from harness.app.ports import (
 )
 from harness.app.sandbox_port import SandboxAccess
 from harness.app.tool_set import ToolSet
-from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
@@ -59,7 +58,7 @@ from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.subagent import SubAgent, SubAgentSpec
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolProfile
 from runtime.calls import RunCalls
-from runtime.scripts.subagent import (
+from runtime.operations.subagent import (
     SubAgentRunStart,
     finish_subagent_run,
     open_subagent_run,
@@ -94,7 +93,7 @@ class SubAgentRunnerFactory(Protocol):
     bus 是父执行的事件出口：子运行的事件发到父执行的事件流，根运行失租时经它停止写入。
     """
 
-    def __call__(self, *, bus: RunBus) -> SubAgentRunner: ...
+    def __call__(self, *, bus: RunBus, db: AsyncSession) -> SubAgentRunner: ...
 
 
 @dataclass(frozen=True)
@@ -126,7 +125,7 @@ class ActivationEnd(StrEnum):
 
 @dataclass(frozen=True)
 class TeammatePlan:
-    """激活开始时在短事务里准备好的执行参数：之后各周期不再持有数据库会话。
+    """激活开始时准备好的执行参数。
 
     tool_registry 是可见工具，policies 是按名查策略的全集；llm 是解析出的模型客户端（注入替身时即替身），
     model_settings 是每轮调用参数；memory_prefix 是继承的父回合记忆正文，没有时为 None。
@@ -264,7 +263,7 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
         return None
 
     async def flush(self) -> None:
-        """每一步已在自己的工作单元里提交，没有待刷新的写入。"""
+        """循环策略接口要求的收尾钩子；数据库写入由根执行统一提交。"""
 
     async def on_no_tool_calls(
         self,
@@ -468,26 +467,28 @@ class SubAgentRunner:
     def __init__(
         self,
         bus: RunBus,
+        db: AsyncSession,
         llm: ModelClient | None = None,
         *,
-        uow: UnitOfWork,
         reviewer: ToolCallReviewer,
         memory: MemoryProvider,
         models: ModelResolver,
         tools: ToolSet,
         subagent_model: Callable[[SubAgentSpec], str | None],
         sandboxes: SandboxAccess,
+        wake: WakeSink,
     ):
         """初始化子代理运行器依赖，具体实现全部由组装根（harness/bootstrap.py）注入。
 
-        bus 是父执行的事件出口；uow 是绑定它的工作单元网关：运行记录、工具调用的账本与读库都经它，写带根运行的围栏；
-        llm 是注入的模型客户端，注入后不再按会话解析模型；models 是不借用调用方事务的模型解析器；
+        bus 是父执行的事件出口；运行记录、工具调用账本与读库共用调用方的会话；
+        llm 是注入的模型客户端，注入后不再按会话解析模型；models 是模型解析器；
         tools 是平台工具集，既是裁剪的底集，也是没有作用域工具时网关与审核按名查策略的策略全集；
         subagent_model 按 spec 给出 .env 端点上要覆盖的模型名；sandboxes 是会话沙箱入口（子代理共用父会话的沙箱）。
         """
         self.bus = bus
+        self.db = db
         self.sandboxes = sandboxes
-        self.uow = uow
+        self.wake = wake
         # 客户端持 subagent 默认档模型;Explore 等速度档由 subagent_model
         # 写进每次调用的 ModelSettings.model_id,见 _configure_model。
         self.llm = llm
@@ -550,13 +551,14 @@ class SubAgentRunner:
         provider_id = None
         effort = None
         if workspace_id is not None:
-            session = await self.uow.read(read_session_options, session_id)
+            session = await read_session_options(self.db, session_id)
             if session.workspace_id != workspace_id or session.user_id != user_id:
                 raise AgentException.message("子智能体会话归属无效")
             if session.extra.get("model_provider_override"):
                 provider_id = session.model_provider_id
             effort = Effort.parse(session.thinking_effort)
         resolved = await self.models.resolve(
+            self.db,
             workspace_id,
             user_id,
             spec.model_scenario or "subagent",
@@ -581,7 +583,6 @@ class SubAgentRunner:
         prompt: str,
         spec: SubAgentSpec,
         *,
-        fence: RunFence,
         parent: ToolCallKey,
         user_id: int | None = None,
         workspace_id: int | None = None,
@@ -592,18 +593,13 @@ class SubAgentRunner:
         """无状态执行一次子代理:按 spec 配置跑 ReAct 并返回报告。
 
         不依赖团队成员或收件箱,prompt 由调用方(Agent 工具、Workflow 编排)直接给出。
-        fence 是根运行的检查点围栏,子运行的每次写都带它;parent 是发起它的父调用,运行记录据此指回;
-        父回合即根运行(fence.run_id),记忆继承按它。
+        parent 是发起它的父调用,运行记录据此指回;
+        父回合即根运行(parent.run_id),记忆继承按它。
         member_name 是 spec 的运行标识(内置即 agent_type 值),记进运行记录并作网关的 principal_name;
         事件归属是 SubRun:父键取 parent.tool_use_id,显示名取 spec.public_name。
         scoped 是父执行交来的作用域工具：全部工具进策略全集，visible 内的进可见集；None 表示没有。
         """
-        if parent.run_id != fence.run_id:
-            raise AgentException.message(
-                "子代理的父调用不属于根运行",
-                {"run_id": str(fence.run_id), "parent_run_id": str(parent.run_id)},
-            )
-        parent_turn_id = fence.run_id
+        parent_turn_id = parent.run_id
         member_name = spec.runtime_name
         # 显示名只算一次：不带运行标识的前缀、不截断，运行记录记下的是运行当时的名字。
         agent_name = spec.public_name
@@ -639,7 +635,7 @@ class SubAgentRunner:
         denied_calls: list[DeniedToolCall] | None = None
         if profile == "delegate":
             denied_calls = []
-        # 并发闸门先于建运行记录（修 F4）：排队期间不建记录、不占连接（运行器没有数据库会话，读写都是短事务）。
+        # 并发闸门先于建运行记录：排队期间不建记录，也不占用数据库会话。
         async with _get_concurrency_gate():
             started_at = time.perf_counter()
             # omit_inherited_memory 的 spec(如 Explore)不继承父 Turn 记忆:
@@ -648,16 +644,16 @@ class SubAgentRunner:
                 rendered_memories = None
             else:
                 rendered_memories = await self._load_frozen_memories(
+                    self.db,
                     session_id,
                     parent_turn_id,
                     user_id,
                     workspace_id,
                 )
             role = SubAgent(spec=spec, memory_prefix=rendered_memories)
-            # 建记录一次写即提交，带根运行的围栏；运行记录属 team 域，经其 Service 写入。
-            run_id = await self.uow.write(
-                fence,
-                open_subagent_run,
+            # 建记录一次写即提交，带根运行的执行权检查；运行记录属 team 域，经其 Service 写入。
+            run_id = await open_subagent_run(
+                self.db,
                 SubAgentRunStart(
                     session_id=session_id,
                     member_name=member_name,
@@ -673,15 +669,15 @@ class SubAgentRunner:
             origin = SubRun(parent.tool_use_id, subagent_run_key(run_id), spec.agent_id, agent_name)
             # 子代理的工具调用记在根运行名下，发起方是这次子代理运行；结果只在内存历史里，不写结果行。
             calls = RunCalls(
-                self.uow,
+                db=self.db,
                 session_id=session_id,
                 caller=ToolCaller.subagent(parent_turn_id, run_id),
                 target=None,
-                fence=lambda: fence,
                 bus=self.bus,
                 agent_id=spec.agent_id,
                 policies=policies,
                 sandboxes=self.sandboxes,
+                wake=self.wake,
             )
             tool_gateway = ToolGateway.from_registry(
                 calls,
@@ -718,33 +714,30 @@ class SubAgentRunner:
                     denied_calls=denied_calls,
                     policies=policies,
                 )
-            except LeaseLostError:
-                # 根运行失租：不再写任何东西，运行记录由根运行的终态或续跑时的重新执行收尾。
-                logger.info(
-                    "执行租约已失效，子代理停止写入",
-                    extra={"session_id": session_id, "turn_id": str(parent_turn_id)},
-                )
-                raise
             except Exception as exc:
-                await self._fail(origin, member_name, session_id, run_id, fence, exc, started_at)
+                await self._fail(
+                    origin, member_name, session_id, parent_turn_id, run_id, exc, started_at
+                )
                 raise
         if denied_calls:
             report = f"{report}\n\n{_render_denied_summary(denied_calls)}"
+        await self.bus.flush()
+        stream_offset = await self.bus.reserve()
         try:
-            await self.uow.write(
-                fence, finish_subagent_run, run_id, report, None, self.bus.folded_offset
+            await finish_subagent_run(
+                self.db, run_id, report, None, stream_offset=stream_offset
             )
-        except LeaseLostError:
-            # 失租不发收尾帧（bus 已停止写入），由 run_end / run_resumed 收口。
-            raise
         except Exception as exc:
+            await self.bus.release(stream_offset)
             # 成功写失败按失败收尾：发 error、不发 turn_end。
-            await self._fail(origin, member_name, session_id, run_id, fence, exc, started_at)
+            await self._fail(
+                origin, member_name, session_id, parent_turn_id, run_id, exc, started_at
+            )
             raise
         result = assembler.last_result
-        await self._emit_event(
-            StreamEvent.turn_end(origin, session_id, result.stop_reason, result.usage)
-        )
+        event = StreamEvent.turn_end(origin, session_id, result.stop_reason, result.usage)
+        event.sequence = stream_offset
+        await self._emit_event(event)
         logger.info(
             "子代理运行完成",
             extra={
@@ -762,8 +755,8 @@ class SubAgentRunner:
         origin: SubRun,
         member_name: str,
         session_id: int,
+        parent_turn_id: UUID,
         run_id: int,
-        fence: RunFence,
         exc: Exception,
         started_at: float,
     ) -> None:
@@ -774,37 +767,38 @@ class SubAgentRunner:
         """
         context = {
             "session_id": session_id,
-            "turn_id": str(fence.run_id),
+            "turn_id": str(parent_turn_id),
             "agent_type": member_name,
             "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
         }
         logger.exception("子代理运行失败", extra=context)
+        stream_offset = await self.bus.reserve()
         try:
-            await self.uow.write(
-                fence, finish_subagent_run, run_id, None, str(exc), self.bus.folded_offset
+            await finish_subagent_run(
+                self.db, run_id, None, str(exc), stream_offset=stream_offset
             )
-        except LeaseLostError:
-            raise
         except Exception:
+            await self.bus.release(stream_offset)
             logger.exception(
                 "子代理失败收尾写入失败，仍发出子运行 error，子运行记录 ID=%s",
                 run_id,
                 extra={**context, "subagent_run_id": run_id},
             )
-        await self._emit_event(
-            StreamEvent.error_event(
-                origin,
-                session_id,
-                ErrorInfo(code="SUBAGENT_RUN_FAILED", message=str(exc), fatal=True),
-            )
+        event = StreamEvent.error_event(
+            origin,
+            session_id,
+            ErrorInfo(code="SUBAGENT_RUN_FAILED", message=str(exc), fatal=True),
         )
+        event.sequence = stream_offset
+        await self._emit_event(event)
 
     async def prepare_activation(self, session_id: int, launch: TeammateLaunch) -> TeammatePlan:
-        """队友激活的准备（阶段 preparing）：继承记忆、工具边界与模型；读库都是读脚本，模型解析在独立短会话里，
+        """队友激活的准备（阶段 preparing）：继承记忆、工具边界与模型；读库都是读取操作，模型解析在独立短会话里，
         不持有事务，之后的工作周期同样不在任何事务里。
         """
         spec = launch.spec
         memory_prefix = await self._load_frozen_memories(
+            self.db,
             session_id,
             launch.parent_turn_id,
             launch.user_id,
@@ -832,6 +826,7 @@ class SubAgentRunner:
 
     async def _load_frozen_memories(
         self,
+        db: AsyncSession,
         session_id: int,
         parent_turn_id: UUID | None,
         user_id: int | None,
@@ -841,6 +836,7 @@ class SubAgentRunner:
         if parent_turn_id is None or user_id is None or workspace_id is None:
             return None
         recall = await self.memory.inherited(
+            db,
             TurnRef(
                 workspace_id=workspace_id,
                 user_id=user_id,

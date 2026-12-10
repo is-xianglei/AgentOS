@@ -196,7 +196,7 @@ def mcp_tool_policy(model_name: str, *, requires_approval: bool) -> ToolPolicy:
 
     哪些档位能看到 MCP 工具由 ToolBinding 决定，不靠档位策略；Agent 按 server 绑定，
     不经 tools 表的 tool_id 绑定，所以不需要 bindable。readOnlyHint、idempotentHint 等注解是 server
-    自报的提示，不作为重放依据，管理员也不能按 server 改（docs/short-transaction-design.md §7.2、P5）。
+    自报的提示，不作为重放依据，管理员也不能按 server 改。
     """
     return ToolPolicy(
         name=model_name,

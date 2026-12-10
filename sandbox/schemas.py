@@ -1,4 +1,4 @@
-"""会话沙箱脚本交回网关的值对象（R8：不含 ORM 实体）。"""
+"""会话沙箱操作使用的值对象。"""
 
 from dataclasses import dataclass, field
 from datetime import datetime

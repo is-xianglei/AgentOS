@@ -6,6 +6,7 @@ API 进程：任务增删改查后重载调度 job，手动触发与定时触发
 Cron 按标准 crontab 解释（周字段 0、7 为周日），时区 Asia/Shanghai。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import logging
@@ -39,7 +40,7 @@ from dataset.tasks.schemas import (
     TriggerResult,
 )
 from dataset.tasks.service import RunPrecheck, RunTicket, ScheduleSpec
-from harness.app.uow_port import DetachedUnitOfWork
+from database.engine import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -161,10 +162,10 @@ async def dispatch(
     )
 
 
-async def trigger(
-    uow: DetachedUnitOfWork, workspace_id: int, task_id: int, full_refresh: bool
+async def trigger(db: AsyncSession,
+    workspace_id: int, task_id: int, full_refresh: bool
 ) -> TriggerResult:
-    await uow.read(task_scripts.check_task_trigger, workspace_id, task_id)
+    await task_scripts.check_task_trigger(db, workspace_id, task_id)
     try:
         await dispatch(workspace_id, task_id, "manual", full_refresh, str(time.time_ns()))
     except TaskQueueUnavailable as exc:
@@ -218,12 +219,12 @@ def _add_job(spec: ScheduleSpec) -> None:
     )
 
 
-async def reload_task_job(uow: DetachedUnitOfWork, task_id: int) -> None:
+async def reload_task_job(db: AsyncSession, task_id: int) -> None:
     """任务增删改、启停之后重载它的 job；调度器没启动时什么也不做，异常只记日志。"""
     if _scheduler is None:
         return
     try:
-        spec = await uow.read(task_scripts.read_schedule_spec, task_id)
+        spec = await task_scripts.read_schedule_spec(db, task_id)
         if spec is None:
             with contextlib.suppress(Exception):
                 _scheduler.remove_job(f"{JOB_PREFIX}{task_id}")
@@ -233,16 +234,18 @@ async def reload_task_job(uow: DetachedUnitOfWork, task_id: int) -> None:
         logger.exception("重载数据任务调度失败，任务=%s", task_id)
 
 
-async def _reconcile(uow: DetachedUnitOfWork) -> None:
+async def _reconcile() -> None:
     try:
-        tasks, runs = await uow.write(task_scripts.reconcile_tasks)
-        if tasks or runs:
-            logger.info("数据任务对账：收口任务 %s 个、运行 %s 条", tasks, runs)
+        async with AsyncSessionLocal() as db:
+            tasks, runs = await task_scripts.reconcile_tasks(db)
+            await db.commit()
+            if tasks or runs:
+                logger.info("数据任务对账：收口任务 %s 个、运行 %s 条", tasks, runs)
     except Exception:
         logger.exception("数据任务对账失败")
 
 
-async def start_task_scheduler(uow: DetachedUnitOfWork) -> None:
+async def start_task_scheduler() -> None:
     """lifespan 启动：注册全部启用的定时任务与对账 job；读库失败只记日志，不阻止 API 启动。"""
     global _scheduler
     if _scheduler is not None:
@@ -256,7 +259,7 @@ async def start_task_scheduler(uow: DetachedUnitOfWork) -> None:
     scheduler.add_job(
         _reconcile,
         IntervalTrigger(seconds=RECONCILE_SECONDS, timezone=_SHANGHAI),
-        args=[uow],
+        args=[],
         id=_RECONCILE_JOB,
         replace_existing=True,
         misfire_grace_time=60,
@@ -264,7 +267,8 @@ async def start_task_scheduler(uow: DetachedUnitOfWork) -> None:
         max_instances=1,
     )
     try:
-        specs = await uow.read(task_scripts.list_schedulable_tasks)
+        async with AsyncSessionLocal() as db:
+            specs = await task_scripts.list_schedulable_tasks(db)
     except Exception:
         logger.exception("加载数据任务调度失败")
         return
@@ -282,11 +286,11 @@ def stop_task_scheduler() -> None:
 # ------------------------------------------------------------------ 接口包装（写后重载 job）
 
 
-async def list_tasks(
-    uow: DetachedUnitOfWork, workspace_id: int, **filters: Any
+async def list_tasks(db: AsyncSession,
+    workspace_id: int, **filters: Any
 ) -> PipelineTaskPage:
-    page = await uow.read(
-        task_scripts.list_tasks,
+    page = await task_scripts.list_tasks(
+        db,
         workspace_id,
         filters["search"],
         filters["status"],
@@ -299,45 +303,45 @@ async def list_tasks(
     return page
 
 
-async def read_task(uow: DetachedUnitOfWork, workspace_id: int, task_id: int) -> PipelineTaskItem:
-    item = await uow.read(task_scripts.read_task, workspace_id, task_id)
+async def read_task(db: AsyncSession, workspace_id: int, task_id: int) -> PipelineTaskItem:
+    item = await task_scripts.read_task(db, workspace_id, task_id)
     with_next_runs([item])
     return item
 
 
-async def create_task(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, body: PipelineTaskCreate
+async def create_task(db: AsyncSession,
+    workspace_id: int, user_id: int, body: PipelineTaskCreate
 ) -> PipelineTaskItem:
     validate_cron(body.schedule_type, body.cron_expression)
-    item = await uow.write(task_scripts.create_task, workspace_id, user_id, body)
-    await reload_task_job(uow, item.id)
+    item = await task_scripts.create_task(db, workspace_id, user_id, body)
+    await reload_task_job(db, item.id)
     with_next_runs([item])
     return item
 
 
-async def update_task(
-    uow: DetachedUnitOfWork, workspace_id: int, task_id: int, body: PipelineTaskUpdate
+async def update_task(db: AsyncSession,
+    workspace_id: int, task_id: int, body: PipelineTaskUpdate
 ) -> PipelineTaskItem:
     if body.cron_expression is not None:
-        current = await uow.read(task_scripts.read_task, workspace_id, task_id)
+        current = await task_scripts.read_task(db, workspace_id, task_id)
         validate_cron(body.schedule_type or current.schedule_type, body.cron_expression)
-    item = await uow.write(task_scripts.update_task, workspace_id, task_id, body)
-    await reload_task_job(uow, item.id)
+    item = await task_scripts.update_task(db, workspace_id, task_id, body)
+    await reload_task_job(db, item.id)
     with_next_runs([item])
     return item
 
 
-async def delete_task(uow: DetachedUnitOfWork, workspace_id: int, task_id: int) -> TaskDeleteResult:
-    result = await uow.write(task_scripts.delete_task, workspace_id, task_id)
-    await reload_task_job(uow, task_id)
+async def delete_task(db: AsyncSession, workspace_id: int, task_id: int) -> TaskDeleteResult:
+    result = await task_scripts.delete_task(db, workspace_id, task_id)
+    await reload_task_job(db, task_id)
     return result
 
 
-async def toggle_task(
-    uow: DetachedUnitOfWork, workspace_id: int, task_id: int, enabled: bool
+async def toggle_task(db: AsyncSession,
+    workspace_id: int, task_id: int, enabled: bool
 ) -> PipelineTaskItem:
-    item = await uow.write(task_scripts.toggle_task, workspace_id, task_id, enabled)
-    await reload_task_job(uow, task_id)
+    item = await task_scripts.toggle_task(db, workspace_id, task_id, enabled)
+    await reload_task_job(db, task_id)
     with_next_runs([item])
     return item
 
@@ -361,13 +365,13 @@ def _owner() -> str:
     return f"{os.getpid()}:{uuid.uuid4().hex[:16]}"
 
 
-async def _run_n8n(
-    uow: DetachedUnitOfWork, ticket: RunTicket, invocation_id: str
+async def _run_n8n(db: AsyncSession,
+    ticket: RunTicket, invocation_id: str
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     """持工作流锁调 webhook（带 run_id、增量参数与用途为 run 的上传入口），输出里的 file_ref 换成规范形式。"""
     owner = _owner()
-    await uow.write(
-        pipeline_scripts.acquire_engine_lock,
+    await pipeline_scripts.acquire_engine_lock(
+        db,
         ticket.workspace_id,
         ticket.pipeline_id,
         owner,
@@ -396,11 +400,11 @@ async def _run_n8n(
                 "末端输出包含本次文件网关短时令牌。请删除该字段，只保留上传响应中的 file_ref。"
             )
         rows, file_ids = await asset_actions.resolve_run_refs(
-            uow, ticket.workspace_id, ticket.pipeline_id, invocation_id, rows
+            db, ticket.workspace_id, ticket.pipeline_id, invocation_id, rows
         )
     finally:
-        await uow.write(
-            pipeline_scripts.release_engine_lock, ticket.workspace_id, ticket.pipeline_id, owner
+        await pipeline_scripts.release_engine_lock(
+            db, ticket.workspace_id, ticket.pipeline_id, owner
         )
     return rows, {**meta, "file_invocation_id": invocation_id, "file_asset_ids": file_ids}, file_ids
 
@@ -411,7 +415,7 @@ def _error_text(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
-async def execute_ticket(uow: DetachedUnitOfWork, ticket: RunTicket) -> str:
+async def execute_ticket(db: AsyncSession, ticket: RunTicket) -> str:
     """跑引擎并入湖；返回运行结果 success / failed / superseded。"""
     invocation_id = f"task-run-{ticket.run_id}" if ticket.engine == "n8n" else None
     try:
@@ -419,45 +423,45 @@ async def execute_ticket(uow: DetachedUnitOfWork, ticket: RunTicket) -> str:
             rows, meta = await _run_python(ticket)
             file_ids: list[str] = []
         elif ticket.engine == "n8n" and invocation_id is not None:
-            rows, meta, file_ids = await _run_n8n(uow, ticket, invocation_id)
+            rows, meta, file_ids = await _run_n8n(db, ticket, invocation_id)
         else:
             raise PipelineRunError(
                 f"未知采集引擎「{ticket.engine}」，已注册引擎：['n8n', 'python']。"
                 "系统自定义（canvas）与 route A/B/C 流水线已下线。"
             )
-        completion = await uow.write(
-            task_scripts.complete_task_run, ticket, rows, meta, file_ids, invocation_id
+        completion = await task_scripts.complete_task_run(
+            db, ticket, rows, meta, file_ids, invocation_id
         )
     except asyncio.CancelledError:
-        await asyncio.shield(_fail(uow, ticket, "执行进程退出，本次执行已中断", invocation_id))
+        await asyncio.shield(_fail(db, ticket, "执行进程退出，本次执行已中断", invocation_id))
         raise
     except Exception as exc:
         if not isinstance(exc, (AgentException, PipelineRunError)):
             logger.exception("数据任务执行异常，任务=%s，运行=%s", ticket.task_id, ticket.run_id)
-        await _fail(uow, ticket, _error_text(exc), invocation_id)
+        await _fail(db, ticket, _error_text(exc), invocation_id)
         return "failed"
     if completion.object_keys:
         await asset_actions.delete_objects(completion.object_keys)
     if completion.status == "superseded" and invocation_id is not None:
-        await asset_actions.abandon_refs(uow, ticket.pipeline_id, invocation_id)
+        await asset_actions.abandon_refs(db, ticket.pipeline_id, invocation_id)
     return completion.status
 
 
-async def _fail(
-    uow: DetachedUnitOfWork, ticket: RunTicket, error: str, invocation_id: str | None
+async def _fail(db: AsyncSession,
+    ticket: RunTicket, error: str, invocation_id: str | None
 ) -> None:
     try:
-        await uow.write(task_scripts.fail_task_run, ticket, error[:4000])
+        await task_scripts.fail_task_run(db, ticket, error[:4000])
     except Exception:
         logger.exception("记录数据任务失败状态出错，任务=%s", ticket.task_id)
     if invocation_id is not None:
         try:
-            await asset_actions.abandon_refs(uow, ticket.pipeline_id, invocation_id)
+            await asset_actions.abandon_refs(db, ticket.pipeline_id, invocation_id)
         except Exception:
             logger.warning("删除本次运行上传的附件失败，运行=%s", ticket.run_id, exc_info=True)
 
 
-async def handle_task_message(uow: DetachedUnitOfWork, payload: dict[str, Any]) -> None:
+async def handle_task_message(db: AsyncSession, payload: dict[str, Any]) -> None:
     """一条执行消息：领取租约 → 前置检查并建运行记录 → 执行。业务失败都落库后正常返回（ack）。"""
     try:
         workspace_id = int(payload["workspace_id"])
@@ -467,13 +471,13 @@ async def handle_task_message(uow: DetachedUnitOfWork, payload: dict[str, Any]) 
         return
     trigger_type = "scheduled" if payload.get("trigger_type") == "scheduled" else "manual"
     full_refresh = bool(payload.get("full_refresh"))
-    claim = await uow.write(task_scripts.claim_task, workspace_id, task_id)
+    claim = await task_scripts.claim_task(db, workspace_id, task_id)
     if claim is None:
         logger.info("数据任务正在执行中或已删除，跳过本次消息，任务=%s", task_id)
         return
     try:
-        ticket = await uow.write(
-            task_scripts.begin_task_run,
+        ticket = await task_scripts.begin_task_run(
+            db,
             workspace_id,
             task_id,
             claim.token,
@@ -482,8 +486,8 @@ async def handle_task_message(uow: DetachedUnitOfWork, payload: dict[str, Any]) 
         )
     except Exception as exc:
         logger.exception("数据任务运行记录初始化失败，任务=%s", task_id)
-        await uow.write(
-            task_scripts.release_task_claim,
+        await task_scripts.release_task_claim(
+            db,
             claim,
             "failed",
             f"流水线运行记录初始化失败：{_error_text(exc)}",
@@ -491,17 +495,23 @@ async def handle_task_message(uow: DetachedUnitOfWork, payload: dict[str, Any]) 
         return
     if isinstance(ticket, RunPrecheck):
         return
-    await execute_ticket(uow, ticket)
+    await execute_ticket(db, ticket)
 
 
-async def run_executor(uow: DetachedUnitOfWork) -> int:
+async def run_executor() -> int:
     """执行进程主循环：没配置 NATS 返回 1；收到 SIGTERM / SIGINT 后停止拉取，在途执行最多等 25 秒。"""
     if not task_queue.task_queue_configured():
         logger.error("执行进程需要 AGENTOS_NATS_URL（JetStream 消息通道），请先配置后再启动")
         return 1
 
     async def handler(payload: dict[str, Any]) -> None:
-        await handle_task_message(uow, payload)
+        async with AsyncSessionLocal() as db:
+            try:
+                await handle_task_message(db, payload)
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

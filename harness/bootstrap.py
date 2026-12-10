@@ -10,26 +10,20 @@
 """
 
 import ipaddress
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from types import MappingProxyType
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
 from core.event_bus import RunBus
 from core.redis_client import build_redis_clients
-from core.wake import RunKind
-from database.engine import AsyncSessionLocal
-from database.uow import (
-    DetachedSqlUnitOfWork,
-    RequestSqlUnitOfWork,
-    SessionMaker,
-    SqlUnitOfWork,
-)
 from harness.adapters.mcp.connector import McpConnector
 from harness.adapters.mcp.http import McpHttpFactory, parse_allowed_hosts, system_resolver
 from harness.adapters.mcp.oauth import McpOAuth, OAuthClientSettings
@@ -59,104 +53,30 @@ from harness.app.sandbox import SandboxConfig, SessionSandboxes
 from harness.app.sandbox_port import SandboxDriver
 from harness.app.tool_resolver import TurnToolResolver
 from harness.app.tool_set import ToolSet, register_platform_tools
-from harness.app.uow_port import (
-    DetachedUnitOfWork,
-    FenceCheck,
-    RequestUnitOfWork,
-    RunFence,
-    SchedulerHints,
-    UnitOfWork,
-)
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.sandbox import EgressPolicy, SandboxSpec
-from harness.domain.tool import ScopedGrant, ScriptReader, ToolCallKey
+from harness.domain.tool import ScopedGrant, ToolCallKey, WakeSink
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerGatewayRegistry
 from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
 from runtime.command_watch import SandboxMaintenance
 from runtime.execution import (
-    ActivationLeases,
-    RunLeases,
-    TurnLeases,
     cancel_turn,
-    lease_seconds,
-    new_lease_owner,
+    wake,
 )
-from runtime.scheduler import RunScheduler
 from runtime.subagent import SubAgentRunner
 from runtime.team import TeamRuntime
 from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
-from session.service import TurnTermination, fence_turn
-from team.service import fence_activation
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 
 @cache
 def platform_tool_set() -> ToolSet:
     """进程级工具集：只放进程级工具（目前是内置工具）；作用域来源见 Harness.scoped_tools。"""
     return builtin_tool_set()
-
-
-@cache
-def run_fences() -> Mapping[RunKind, FenceCheck]:
-    """进程级围栏注册表：运行种类 → 所属域的围栏函数。网关不导入 feature 包，由组装根在这里注册。"""
-    return MappingProxyType({"turn": fence_turn, "activation": fence_activation})
-
-
-def sql_unit_of_work(
-    sessions: SessionMaker,
-    *,
-    bus: RunBus,
-    hints: SchedulerHints,
-) -> UnitOfWork:
-    """构造工作单元网关：全仓唯一实例化 SqlUnitOfWork 的地方，按执行给出事件总线与调度器提示口。
-
-    会话工厂由调用方给出：生产路径在组装根内传 AsyncSessionLocal，测试传自己的引擎。
-    三种网关的事务总时长上限都取 Settings 的 db_transaction_timeout_seconds（§14）。
-    """
-    return SqlUnitOfWork(
-        sessions,
-        bus=bus,
-        hints=hints,
-        fences=run_fences(),
-        transaction_seconds=settings.db_transaction_timeout_seconds,
-    )
-
-
-def detached_unit_of_work(sessions: SessionMaker) -> DetachedUnitOfWork:
-    """不属于任何执行的网关：进程级组件（MCP OAuth 存储、调度器认领）与 HTTP 请求执行与运行无关的短事务。
-
-    没有围栏、事件出口与调度器提示口：写脚本直接返回值，交回 Outcome 在提交前报错回滚。
-    """
-    return DetachedSqlUnitOfWork(
-        sessions, transaction_seconds=settings.db_transaction_timeout_seconds
-    )
-
-
-def request_unit_of_work(sessions: SessionMaker, *, hints: SchedulerHints) -> RequestUnitOfWork:
-    """请求里要唤醒运行的写入口（建会话、人工交互的决定与取消）：不带围栏，唤醒提示提交后交给 hints；
-    请求路径没有事件流的写入权，写脚本交回事件在提交前报错回滚。"""
-    return RequestSqlUnitOfWork(
-        sessions, hints=hints, transaction_seconds=settings.db_transaction_timeout_seconds
-    )
-
-
-def run_scheduler_for(sessions: SessionMaker) -> RunScheduler:
-    """按会话工厂构造调度器：认领经不属于任何执行的网关，额度与重试上限取 Settings。"""
-    return RunScheduler(
-        uow=detached_unit_of_work(sessions),
-        new_owner=new_lease_owner,
-        poll_seconds=settings.run_scheduler_poll_seconds,
-        max_local=settings.run_max_local_executions,
-        lease_seconds=lease_seconds,
-        max_attempts=settings.run_max_attempts,
-    )
-
-
-@cache
-def run_scheduler() -> RunScheduler:
-    """进程级调度器（每进程一个）：网关提交后的唤醒提示交给它，lifespan 启停它的认领循环。"""
-    return run_scheduler_for(AsyncSessionLocal)
 
 
 def _mcp_http() -> McpHttpFactory:
@@ -195,7 +115,7 @@ def mcp_oauth_state_store() -> OAuthStateStore:
 def mcp_runtime() -> McpRuntime:
     """进程级 MCP 运行时：连接池、共享响应缓存与 OAuth（token 缓存与刷新）。首次取用时惰性创建，不建任何连接。
 
-    OAuth 的持久化经 McpOAuthCatalog 走不属于任何执行的网关（会话来自 AsyncSessionLocal），刷新租约的持有者
+    OAuth 的持久化经 McpOAuthCatalog 的各次数据库事务（会话来自 AsyncSessionLocal），刷新租约的持有者
     沿用运行租约的进程实例标识；state 存储惰性创建。
     """
     http = _mcp_http()
@@ -210,9 +130,8 @@ def mcp_runtime() -> McpRuntime:
         oauth=McpOAuth(
             http=http,
             store=McpOAuthCatalog(
-                detached_unit_of_work(AsyncSessionLocal),
                 refresh_timeout=settings.mcp_oauth_refresh_timeout_seconds,
-                lease_owner=new_lease_owner,
+                lease_owner=lambda: uuid4().hex,
             ),
             states=mcp_oauth_state_store,
             settings=OAuthClientSettings(
@@ -242,15 +161,15 @@ def mcp_connector() -> McpServerConnector:
     )
 
 
-def mcp_tool_provider(uow: DetachedUnitOfWork) -> McpToolProvider:
-    """MCP 作用域工具来源：用进程级运行时，按 Settings 组装上限；每回合经不属于任何执行的网关
-    执行读脚本取 server 配置与凭证（McpServerCatalog），不占用回合的事务。
+def mcp_tool_provider() -> McpToolProvider:
+    """MCP 作用域工具来源：用进程级运行时，按 Settings 组装上限；每回合读取操作取 server 配置与凭证
+    （McpServerCatalog），读完事务即结束，不占用回合的事务。
 
     mcp_enabled 打开时由 builtin_harness() 接进 Harness.scoped_tools；构造本身不建连接。
     """
     return McpToolProvider(
         runtime=mcp_runtime(),
-        servers=McpServerCatalog(uow),
+        servers=McpServerCatalog(),
         limits=McpProviderLimits(
             list_timeout=settings.mcp_list_timeout_seconds,
             call_timeout=settings.mcp_call_timeout_seconds,
@@ -358,9 +277,8 @@ def sandbox_maintenance() -> SandboxMaintenance:
     harness = default_harness()
     return SandboxMaintenance(
         sandboxes=harness.sandbox_access(),
-        detached=harness.detached_uow(),
-        requests=harness.request_uow(),
-        owner=new_lease_owner,
+        owner=lambda: uuid4().hex,
+        wake=harness.wake,
         poll_seconds=settings.sandbox_watch_poll_seconds,
         lease_seconds=settings.sandbox_watch_lease_seconds,
     )
@@ -386,13 +304,11 @@ class Harness:
     - tools：平台工具集（进程级），按档位裁剪以它为底；按名查策略查本回合的策略全集；
     - scoped_tools：作用域工具来源（如 MCP），主 Agent 运行时每回合经 TurnToolResolver 解析；
       为空时不做任何 I/O，策略全集就是 tools；
-    - session_factory：工作单元网关开短会话的会话工厂，只交给网关（三种网关都由它构造），运行时不持有会话；
-    - scheduler：本进程调度器的提示口，网关提交后、准入与取消提交后把唤醒提示交给它；
-    - models：按读脚本入口构造模型解析器（经它取工作区模型配置，读完事务即结束，不绑定任何数据库会话）；
+    - wake：提交后直接启动回合与队友激活；后台执行会收集提示并在事务提交后分发；
+    - models：按读取操作入口构造模型解析器（经它取工作区模型配置，读完事务即结束，不绑定任何数据库会话）；
       model_resolver() 是唯一的取法，回合配置、准入校验、子代理、记忆选择器与 Memory Job 共用；
-    - memory：按本执行的工作单元网关、不属于任何执行的网关（就地执行的提取任务）与模型解析器构造记忆 Provider；
-    - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员，
-      权限判定一律经工作单元的读脚本（PermissionReads），不借用任何长事务；
+    - memory：按模型解析器构造记忆 Provider；
+    - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员；
     - compact_model：会话没有解析出压缩模型时现建的模型；
     - subagent_model：.env 端点上按子代理规格覆盖的模型名，None 表示沿用场景模型；
     - subagent_launcher：按本装配构造 Agent 工具用的子代理启动器；
@@ -401,10 +317,9 @@ class Harness:
     """
 
     tools: ToolSet
-    session_factory: SessionMaker
-    scheduler: SchedulerHints
-    memory: Callable[[UnitOfWork, DetachedUnitOfWork, ModelResolver], MemoryProvider]
-    models: Callable[[ScriptReader], ModelResolver]
+    wake: WakeSink
+    memory: Callable[[ModelResolver], MemoryProvider]
+    models: Callable[[], ModelResolver]
     main_reviewer: Callable[[PermissionEvaluator], ToolCallReviewer]
     subagent_reviewer: Callable[[PermissionEvaluator], ToolCallReviewer]
     compact_model: Callable[[], ResolvedModel]
@@ -416,45 +331,23 @@ class Harness:
     mcp_connector: Callable[[], McpServerConnector] | None = None
 
     def model_resolver(self) -> ModelResolver:
-        """模型解析器：读脚本经本装配不属于任何执行的网关，读完事务即结束，建客户端在事务之外。"""
-        return self.models(self.detached_uow().read)
+        """模型解析器：工作区配置查询使用调用方传入的会话。"""
+        return self.models()
 
-    def memory_provider(self, uow: UnitOfWork) -> MemoryProvider:
-        """属于一次执行的记忆 Provider：召回与继承经这个工作单元网关，就地执行的提取任务经不属于任何执行的网关。"""
-        return self.memory(uow, self.detached_uow(), self.model_resolver())
-
-    def unit_of_work(self, bus: RunBus) -> UnitOfWork:
-        """属于一次执行的工作单元网关：会话来自本装配的 session_factory，提交后的提示交给本装配的调度器。"""
-        return sql_unit_of_work(self.session_factory, bus=bus, hints=self.scheduler)
-
-    def detached_uow(self) -> DetachedUnitOfWork:
-        """不属于任何执行的工作单元网关（HTTP 请求的 get_uow）：会话来自本装配的 session_factory。"""
-        return detached_unit_of_work(self.session_factory)
-
-    def request_uow(self) -> RequestUnitOfWork:
-        """请求路径上要唤醒运行的写入口：会话来自本装配的 session_factory，唤醒提示交给本装配的调度器。"""
-        return request_unit_of_work(self.session_factory, hints=self.scheduler)
+    def memory_provider(self) -> MemoryProvider:
+        """记忆 Provider：召回与继承各自使用异步会话，就地执行的提取任务逐段提交。"""
+        return self.memory(self.model_resolver())
 
     def sandbox_access(self) -> SessionSandboxes:
-        """会话沙箱入口：认领与绑定经不属于任何执行的网关，丢失通知的唤醒经请求网关；驱动与配置惰性取。"""
+        """会话沙箱入口：认领与绑定各自使用异步会话，丢失通知的唤醒提交后交给本装配的提示口。"""
         return SessionSandboxes(
             driver=self.sandbox_driver,
             config=self.sandbox_config,
-            detached=self.detached_uow(),
-            requests=self.request_uow(),
+            wake=self.wake,
         )
-
-    def turn_leases(self) -> RunLeases:
-        """lead 与 Workflow 回合的租约存储：执行包装层的租约操作各是一个事务脚本，经不属于任何执行的网关。"""
-        return TurnLeases(self.detached_uow())
-
-    def activation_leases(self) -> RunLeases:
-        """队友激活的租约存储，同上。"""
-        return ActivationLeases(self.detached_uow())
 
     def agent_runtime(
         self,
-        requests: RequestUnitOfWork,
         *,
         user_id: int | None,
         workspace_id: int | None,
@@ -464,20 +357,18 @@ class Harness:
     ) -> AgentRuntime:
         """装配主 Agent 运行时；llm、reviewer、memory 是本次调用的显式覆盖项。
 
-        requests 是请求路径的读写入口：HTTP 请求给 get_request_uow 的请求网关，调度器认领的后台执行给本装配的
-        request_uow()（后台执行只用它的读准备队友激活，执行内的读写经属于本执行的网关）。审核员与记忆 Provider
-        按执行的工作单元网关现建（权限判定、召回经它的读脚本）；显式传入时直接用。
+        审核员与记忆 Provider 按本装配现建（权限判定与召回各是一次读取操作）；显式传入时直接用。
         """
 
-        def reviewer_for(uow: UnitOfWork) -> ToolCallReviewer:
+        def reviewer_for(db: AsyncSession) -> ToolCallReviewer:
             if reviewer is not None:
                 return reviewer
-            return self.main_reviewer(PermissionReads(uow))
+            return self.main_reviewer(PermissionReads(db))
 
-        def memory_for(uow: UnitOfWork) -> MemoryProvider:
+        def memory_for() -> MemoryProvider:
             if memory is not None:
                 return memory
-            return self.memory_provider(uow)
+            return self.memory_provider()
 
         return AgentRuntime(
             user_id=user_id,
@@ -491,55 +382,37 @@ class Harness:
             compact_model=self.compact_model,
             subagents=self.subagent_launcher(self),
             sandboxes=self.sandbox_access(),
-            unit_of_work=self.unit_of_work,
-            requests=requests,
-            hints=self.scheduler,
-            leases=self.turn_leases(),
+            wake=self.wake,
         )
 
     def team_runtime(self) -> TeamRuntime:
-        """调度器认领到的运行的启动：lead 与 Workflow 回合、队友激活。
+        """装配 lead、Workflow 与队友运行时。
 
-        运行以会话所有者的身份执行，lead 运行时、Workflow 运行时、子代理运行器与队友执行体都按本装配、按认领现建；
+        运行以会话所有者的身份执行，lead 运行时、Workflow 运行时、子代理运行器与队友执行体按本装配现建；
         无状态，每次现建即可。
         """
 
         def lead(user_id: int, workspace_id: int) -> AgentRuntime:
-            return self.agent_runtime(
-                self.request_uow(), user_id=user_id, workspace_id=workspace_id
-            )
+            return self.agent_runtime(user_id=user_id, workspace_id=workspace_id)
 
         def workflow(user_id: int, workspace_id: int) -> WorkflowRuntime:
-            return self.workflow_runtime(
-                self.request_uow(), user_id=user_id, workspace_id=workspace_id
-            )
+            return self.workflow_runtime(user_id=user_id, workspace_id=workspace_id)
 
         return TeamRuntime(
-            uow=self.detached_uow(),
             runners=self.subagent_runner,
             teammates=self.teammate_runner,
             lead=lead,
             workflow=workflow,
-            leases=self.activation_leases(),
         )
 
-    def teammate_runner(self, bus: RunBus) -> TeammateRunner:
-        """队友激活的执行体：工作单元属于这次激活的执行。"""
-        return self.teammate_runner_on(self.unit_of_work(bus), bus, hints=self.scheduler)
-
-    def teammate_runner_on(
-        self, uow: UnitOfWork, bus: RunBus, hints: SchedulerHints | None = None
-    ) -> TeammateRunner:
-        """在给定的工作单元上装配队友执行体：权限判定经它的读脚本，不借用任何长事务。
-
-        生产路径由 teammate_runner 给出本执行的网关；黄金测试给记账网关（不给提示口）。
-        """
+    def teammate_runner(self, bus: RunBus, db: AsyncSession) -> TeammateRunner:
+        """队友激活的执行体：事件出口是这次激活的事件流。"""
         return TeammateRunner(
-            uow=uow,
             bus=bus,
-            reviewer=self.subagent_reviewer(PermissionReads(uow)),
+            db=db,
+            reviewer=self.subagent_reviewer(PermissionReads(db)),
             sandboxes=self.sandbox_access(),
-            hints=hints,
+            wake=self.wake,
         )
 
     def tool_resolver(self) -> TurnToolResolver:
@@ -557,43 +430,42 @@ class Harness:
         self,
         *,
         bus: RunBus,
+        db: AsyncSession,
         llm: ModelClient | None = None,
         reviewer: ToolCallReviewer | None = None,
         memory: MemoryProvider | None = None,
     ) -> SubAgentRunner:
         """装配子代理运行器（一次性子代理、队友准备、Workflow 成员共用）；后三项是显式覆盖项。
 
-        不开数据库会话：运行记录、工具调用的账本、权限判定与记忆继承都经绑定父执行事件出口的工作单元网关
-        （子运行的写带根运行的围栏，§13.1），模型解析经读脚本。
+        子运行的写沿用根运行的执行权检查（§13.1），模型解析经读取操作。
         """
-        uow = self.unit_of_work(bus)
         resolved_reviewer = reviewer
         if resolved_reviewer is None:
-            resolved_reviewer = self.subagent_reviewer(PermissionReads(uow))
+            resolved_reviewer = self.subagent_reviewer(PermissionReads(db))
         resolved_memory = memory
         if resolved_memory is None:
-            resolved_memory = self.memory_provider(uow)
+            resolved_memory = self.memory_provider()
         return SubAgentRunner(
             bus,
+            db,
             llm,
-            uow=uow,
             reviewer=resolved_reviewer,
             memory=resolved_memory,
             models=self.model_resolver(),
             tools=self.tools,
             subagent_model=self.subagent_model,
             sandboxes=self.sandbox_access(),
+            wake=self.wake,
         )
 
     def workflow_runtime(
         self,
-        requests: RequestUnitOfWork,
         *,
         user_id: int | None,
         workspace_id: int | None,
         llm: ModelClient | None = None,
     ) -> WorkflowRuntime:
-        """装配 Workflow 运行时；requests 同 agent_runtime，llm 是显式覆盖项。"""
+        """装配 Workflow 运行时；llm 是显式覆盖项。"""
         return WorkflowRuntime(
             user_id=user_id,
             workspace_id=workspace_id,
@@ -601,51 +473,45 @@ class Harness:
             models=self.model_resolver(),
             runners=self.subagent_runner,
             tool_resolver=self.tool_resolver(),
-            unit_of_work=self.unit_of_work,
-            requests=requests,
-            hints=self.scheduler,
-            leases=self.turn_leases(),
         )
 
     def agent_service(
         self,
-        requests: RequestUnitOfWork,
         *,
         user_id: int,
         workspace_id: int,
     ) -> AgentService:
-        """按请求装配应用层入口：运行时绑定本次请求的请求网关与可信用户、工作区，不持有数据库会话。"""
-
-        async def _cancel_turn(session_id: int, turn_id: UUID) -> TurnTermination:
-            # 取消写经请求网关：后继回合（停止不停放队列）的唤醒提示在提交后交给调度器。
-            return await cancel_turn(requests, session_id, turn_id)
-
+        """按请求装配应用层入口：运行时绑定本次请求的可信用户、工作区，不持有数据库会话。"""
         return AgentService(
             agent_runner=lambda: self.agent_runtime(
-                requests,
                 user_id=user_id,
                 workspace_id=workspace_id,
             ),
             workflow_runner=lambda: self.workflow_runtime(
-                requests,
                 user_id=user_id,
                 workspace_id=workspace_id,
             ),
-            cancel_turn=_cancel_turn,
+            cancel_turn=lambda db, session_id, turn_id: cancel_turn(
+                db,
+                session_id,
+                turn_id,
+                self.wake,
+            ),
         )
 
     def mcp_admin_service(
         self,
-        uow: DetachedUnitOfWork,
         *,
+        db: AsyncSession,
         user_id: int,
         workspace_id: int,
     ) -> McpAdminService:
-        """按请求装配 MCP 管理入口：server 配置读写经 McpServerGatewayRegistry（请求的网关），网络动作经 mcp_connector。"""
+        """按请求装配 MCP 管理入口：server 配置读写经 McpServerGatewayRegistry，网络动作经 mcp_connector。"""
         if self.mcp_connector is None:
             raise AgentException.message("当前装配未提供 MCP 连接器，无法管理 MCP server")
         return McpAdminService(
-            registry=McpServerGatewayRegistry(uow),
+            db=db,
+            registry=McpServerGatewayRegistry(db),
             connector=self.mcp_connector(),
             workspace_id=workspace_id,
             user_id=user_id,
@@ -655,7 +521,7 @@ class Harness:
 class IsolatedSubAgentLauncher:
     """SubAgentLauncher 的实现：经组装根构造子代理运行器执行，不开数据库会话。
 
-    事件经调用方的 bus 发到父回合的事件流；子运行的每次写是自己的短事务，带根运行的围栏（§13.1）。
+    事件经调用方的 bus 发到父回合的事件流；子运行的每次写是自己的数据库事务，带根运行的执行权检查（§13.1）。
     """
 
     def __init__(self, harness: Harness) -> None:
@@ -663,12 +529,12 @@ class IsolatedSubAgentLauncher:
 
     async def run(
         self,
+        db: AsyncSession,
         session_id: int,
         prompt: str,
         spec: SubAgentSpec,
         *,
         bus: RunBus,
-        fence: RunFence,
         parent: ToolCallKey,
         user_id: int | None,
         workspace_id: int | None,
@@ -676,11 +542,10 @@ class IsolatedSubAgentLauncher:
         allowed_skill_names: frozenset[str] | None,
         scoped: ScopedGrant | None = None,
     ) -> str:
-        return await self._harness.subagent_runner(bus=bus).run(
+        return await self._harness.subagent_runner(bus=bus, db=db).run(
             session_id,
             prompt,
             spec,
-            fence=fence,
             parent=parent,
             user_id=user_id,
             workspace_id=workspace_id,
@@ -694,16 +559,15 @@ def _scoped_tool_sources() -> tuple[ScopedToolProvider, ...]:
     """作用域工具来源：MCP 总开关打开时接上 MCP 来源，关闭时为空，回合不做任何 MCP I/O。"""
     if not settings.mcp_enabled:
         return ()
-    return (mcp_tool_provider(detached_unit_of_work(AsyncSessionLocal)),)
+    return (mcp_tool_provider(),)
 
 
 def builtin_harness() -> Harness:
-    """内置实现的完整装配：工作单元网关、内置记忆、数据库 + .env 模型解析、规则链审核员。"""
+    """内置实现的完整装配：内置记忆、数据库 + .env 模型解析、规则链审核员。"""
     tools = platform_tool_set()
     return Harness(
         tools=tools,
-        session_factory=AsyncSessionLocal,
-        scheduler=run_scheduler(),
+        wake=wake,
         memory=BuiltinMemoryProvider,
         models=DatabaseModelResolver,
         main_reviewer=lambda permissions: PolicyReviewer.for_main_agent(

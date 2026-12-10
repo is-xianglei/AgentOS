@@ -8,9 +8,8 @@ Redis key 布局(format 即 STREAM_FORMAT,事件与快照的线路格式版本):
 格式版本进 key 名:Stream 里的事件本身不带版本,换格式后新旧事件不能混在同一个 key 里(否则 reducer 要解析两种格式),
 换版本即换一组 key,旧格式的 key 新代码读不到,由 TTL 或部署后的补过期清理(docs/stream-attribution-design.md 10.1)。
 
-游标是 Stream entry id("毫秒-序号"),两个后端语法一致;事件自身的 sequence 是
-session_turns.last_event_offset 分配的全局 offset,与游标是两套编号。
-写入方由执行租约保证单写者,故不需要 WATCH 乐观锁。
+游标是 Stream entry id("毫秒-序号"),两个后端语法一致,也是订阅方唯一的定位方式;事件本身不带编号。
+执行只在数据库状态从 queued 转为 running 后启动，同一运行只有一个获准的启动者。
 """
 
 from __future__ import annotations

@@ -1,8 +1,8 @@
 """内置记忆 Provider：把应用层的记忆端口接到 memory 域的召回与提取任务上。
 
-召回包装 MemoryRecallRunner（按回合冻结召回结果，子代理只读继承），事务脚本经本执行的工作单元网关执行；
-回合写入在回合终态脚本的事务里同步登记提取任务（MemoryJobService，SAVEPOINT 隔离失败），提交后就地执行
-（MemoryJobRunner，逐段经不属于任何执行的网关提交）。memory 域内部的 Worker、Dream、保留清理与管理接口属于内置实现自己的功能，不经过这里；
+召回包装 MemoryRecallRunner（按回合冻结召回结果，子代理只读继承），数据库操作一次数据库事务；
+回合写入在回合终态操作的事务里同步登记提取任务（MemoryJobService，SAVEPOINT 隔离失败），提交后就地执行
+（MemoryJobRunner，逐段提交）。memory 域内部的 Worker、Dream、保留清理与管理接口属于内置实现自己的功能，不经过这里；
 提交后只负责唤醒本进程的 Memory Worker（随 lifespan 启动），不管理它的生命周期。
 """
 
@@ -10,13 +10,12 @@ import asyncio
 import logging
 from uuid import UUID
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from harness.adapters.models.factory import resolve_scenario_model
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import ModelResolver
-from harness.app.uow_port import DetachedUnitOfWork, RunFence, UnitOfWork
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
 from memory.jobs.actions import MemoryJobRunner, wake_memory_worker
 from memory.jobs.service import MemoryJobService
@@ -35,28 +34,31 @@ def _recall(memory: FrozenMemory | None) -> MemoryRecall | None:
 
 
 class BuiltinMemoryProvider(MemoryProvider):
-    """内置记忆实现：召回与继承经本执行的工作单元网关，选择器端点经 models 解析；提交后就地执行的提取任务
-    经 jobs（不属于任何执行的网关）逐段提交。"""
+    """内置记忆实现：召回与继承一次数据库事务，选择器端点经 models 解析；提交后就地执行的提取任务逐段提交。"""
 
-    def __init__(self, uow: UnitOfWork, jobs: DetachedUnitOfWork, models: ModelResolver) -> None:
-        self.recall_runner = MemoryRecallRunner(uow, models)
-        self.jobs = jobs
+    def __init__(self, models: ModelResolver) -> None:
+        self.recall_runner = MemoryRecallRunner(models)
         self.models = models
 
-    async def recall(self, turn: TurnRef, fence: RunFence) -> MemoryRecall | None:
+    async def recall(
+        self,
+        db: AsyncSession,
+        turn: TurnRef,
+    ) -> MemoryRecall | None:
         """读取或冻结本轮的召回结果：目录进系统指令，正文进本轮用户消息前缀。"""
         memory = await self.recall_runner.get_or_create_context(
+            db,
             turn.workspace_id,
             turn.user_id,
             turn.turn_id,
             session_id=turn.session_id,
-            fence=fence,
         )
         return _recall(memory)
 
-    async def inherited(self, turn: TurnRef) -> MemoryRecall | None:
+    async def inherited(self, db: AsyncSession, turn: TurnRef) -> MemoryRecall | None:
         """只读父回合已冻结的召回结果；父回合须属于同一租户和子代理所在的会话。"""
         memory = await self.recall_runner.get_frozen_context(
+            db,
             turn.workspace_id,
             turn.user_id,
             turn.turn_id,
@@ -64,16 +66,16 @@ class BuiltinMemoryProvider(MemoryProvider):
         )
         return _recall(memory)
 
-    def on_turn_completed(self, db: Session, turn: TurnRef) -> MemoryWriteTicket | None:
+    async def on_turn_completed(self, db: AsyncSession, turn: TurnRef) -> MemoryWriteTicket | None:
         """按提取开关幂等登记提取任务；入队与回合终态同一事务，失败只回滚 SAVEPOINT。"""
         if not settings.memory_extraction_enabled:
             return None
         # Memory 是旁路子系统，入队失败不得回滚 Turn 完成与 Session 恢复。
         # 失败语句会让事务进入 aborted，故用 SAVEPOINT 隔离后回滚，
-        # 保证终态脚本随后的提交仍能写入主链路状态；本轮记忆则直接放弃。
+        # 保证终态操作随后的提交仍能写入主链路状态；本轮记忆则直接放弃。
         try:
-            with db.begin_nested():
-                job = MemoryJobService(db).enqueue_extract(
+            async with db.begin_nested():
+                job = await MemoryJobService(db).enqueue_extract(
                     turn.session_id,
                     turn.turn_id,
                     env_model=resolve_scenario_model,
@@ -114,11 +116,11 @@ class BuiltinMemoryProvider(MemoryProvider):
             extra={"job_id": str(job_id)},
         )
         try:
-            # 就地执行只认领本回合所属用户的 Job；每段经不属于任何执行的网关提交。
+            # 就地执行只认领本回合所属用户的 Job；每段经不属于任何执行的事务提交。
             scope = (ticket.turn.workspace_id, ticket.turn.user_id)
             if None in scope:
                 raise RuntimeError("就地执行Memory任务缺少可信作用域")
-            runner = MemoryJobRunner(uow=self.jobs, models=self.models, claim_scope=scope)
+            runner = MemoryJobRunner(models=self.models, claim_scope=scope)
             await runner.run_once(job_id=job_id)
         except asyncio.CancelledError:
             raise

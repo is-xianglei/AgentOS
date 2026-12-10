@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import String, cast, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset.models import (
     PipelineRecord,
@@ -20,15 +20,15 @@ def _escape_like(text: str) -> str:
 
 
 class PipelineRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def add(self, record: Any) -> Any:
+    async def add(self, record: Any) -> Any:
         self.db.add(record)
-        self.db.flush()
+        await self.db.flush()
         return record
 
-    def get(
+    async def get(
         self, workspace_id: int, pipeline_id: int, *, for_update: bool = False
     ) -> PipelineRecord | None:
         stmt = select(PipelineRecord).where(
@@ -36,17 +36,17 @@ class PipelineRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def name_taken(self, workspace_id: int, name: str, *, exclude_id: int | None = None) -> bool:
+    async def name_taken(self, workspace_id: int, name: str, *, exclude_id: int | None = None) -> bool:
         stmt = select(PipelineRecord.id).where(
             PipelineRecord.workspace_id == workspace_id, PipelineRecord.name == name
         )
         if exclude_id is not None:
             stmt = stmt.where(PipelineRecord.id != exclude_id)
-        return self.db.scalars(stmt).first() is not None
+        return (await self.db.scalars(stmt)).first() is not None
 
-    def page(
+    async def page(
         self,
         workspace_id: int,
         *,
@@ -73,65 +73,65 @@ class PipelineRepository:
         )
         if enabled is not None:
             stmt = stmt.where(PipelineRecord.enabled.is_(enabled))
-        total = int(self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        total = int(await self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
         stmt = stmt.order_by(PipelineRecord.created_at.desc(), PipelineRecord.id.desc())
-        return list(self.db.scalars(stmt.offset(offset).limit(limit))), total
+        return list(await self.db.scalars(stmt.offset(offset).limit(limit))), total
 
-    def active(self, workspace_id: int) -> list[PipelineRecord]:
+    async def active(self, workspace_id: int) -> list[PipelineRecord]:
         stmt = select(PipelineRecord).where(
             PipelineRecord.workspace_id == workspace_id, PipelineRecord.status != "archived"
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def run_days(self, pipeline_ids: Sequence[int], since: datetime) -> list[tuple[datetime, str]]:
+    async def run_days(self, pipeline_ids: Sequence[int], since: datetime) -> list[tuple[datetime, str]]:
         if not pipeline_ids:
             return []
         stmt = select(PipelineRunRecord.created_at, PipelineRunRecord.status).where(
             PipelineRunRecord.pipeline_id.in_(set(pipeline_ids)),
             PipelineRunRecord.created_at >= since,
         )
-        return [(row[0], str(row[1])) for row in self.db.execute(stmt)]
+        return [(row[0], str(row[1])) for row in await self.db.execute(stmt)]
 
-    def has_published_version(self, pipeline_id: int) -> bool:
+    async def has_published_version(self, pipeline_id: int) -> bool:
         stmt = select(PipelineVersionRecord.id).where(
             PipelineVersionRecord.pipeline_id == pipeline_id
         )
-        return self.db.scalars(stmt).first() is not None
+        return (await self.db.scalars(stmt)).first() is not None
 
     # -------------------------------------------------------------- 运行记录
 
-    def runs(self, pipeline_id: int, limit: int) -> list[PipelineRunRecord]:
+    async def runs(self, pipeline_id: int, limit: int) -> list[PipelineRunRecord]:
         stmt = (
             select(PipelineRunRecord)
             .where(PipelineRunRecord.pipeline_id == pipeline_id)
             .order_by(PipelineRunRecord.created_at.desc(), PipelineRunRecord.id.desc())
             .limit(limit)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def run(self, workspace_id: int, run_id: int) -> PipelineRunRecord | None:
+    async def run(self, workspace_id: int, run_id: int) -> PipelineRunRecord | None:
         stmt = (
             select(PipelineRunRecord)
             .join(PipelineRecord, PipelineRecord.id == PipelineRunRecord.pipeline_id)
             .where(PipelineRunRecord.id == run_id, PipelineRecord.workspace_id == workspace_id)
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
     # -------------------------------------------------------------- 脚本版本
 
-    def script_versions(self, pipeline_id: int) -> list[PipelineScriptVersionRecord]:
+    async def script_versions(self, pipeline_id: int) -> list[PipelineScriptVersionRecord]:
         stmt = (
             select(PipelineScriptVersionRecord)
             .where(PipelineScriptVersionRecord.pipeline_id == pipeline_id)
             .order_by(PipelineScriptVersionRecord.version_no.desc())
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def max_script_version_no(self, pipeline_id: int) -> int:
+    async def max_script_version_no(self, pipeline_id: int) -> int:
         """含已软删的旧版本：版本号只增不复用，避免撞上唯一索引。"""
         stmt = (
             select(func.max(PipelineScriptVersionRecord.version_no))
             .where(PipelineScriptVersionRecord.pipeline_id == pipeline_id)
             .execution_options(include_deleted=True)
         )
-        return int(self.db.scalar(stmt) or 0)
+        return int(await self.db.scalar(stmt) or 0)

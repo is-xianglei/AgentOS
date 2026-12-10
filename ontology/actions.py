@@ -1,8 +1,9 @@
-"""本体建模域的动作层：Redis 统计缓存（D7）、试跑编排、发布与删除的提交后处理、哨兵 Skill 导出。
+"""本体建模域的动作层：Redis 统计缓存、试跑编排、发布与删除的提交后处理、哨兵 Skill 导出。
 
 缓存键带全局版本号：写操作提交后递增版本号，旧键随 TTL 过期；Redis 出错时直接查库，不影响结果。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import io
 import json
@@ -18,7 +19,6 @@ from core.config import settings
 from core.errors import AgentException
 from dataset.actions import decode_parquet
 from dataset.rows import typed_row
-from harness.app.uow_port import DetachedUnitOfWork
 from ontology import trial as trial_scripts
 from ontology.projection import ProjectionDataset
 from ontology.release import PromoteOutcome, PromoteRequestValues, promote_version
@@ -112,19 +112,18 @@ async def close_cache() -> None:
 # ------------------------------------------------------------------ 试跑
 
 
-async def run_trial(
-    uow: DetachedUnitOfWork,
+async def run_trial(db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     version_id: int,
     actor_user_id: int,
 ) -> TrialRunItem:
     """在请求内同步执行试跑并返回终态；任一步失败都把试跑置为 failed，不留 running。"""
-    ticket = await uow.write(
-        trial_scripts.begin_trial, workspace_id, ontology_id, version_id, actor_user_id
+    ticket = await trial_scripts.begin_trial(
+        db, workspace_id, ontology_id, version_id, actor_user_id
     )
     try:
-        contents = await uow.read(trial_scripts.read_trial_datasets, workspace_id, ticket.pins)
+        contents = await trial_scripts.read_trial_datasets(db, workspace_id, ticket.pins)
         datasets: dict[int, ProjectionDataset] = {}
         for content in contents:
             rows = content.rows if content.rows is not None else tuple(decode_parquet(content.blob))
@@ -140,13 +139,13 @@ async def run_trial(
         outcome = await asyncio.to_thread(
             trial_scripts.compute_trial, ticket, datasets, datetime.now(UTC)
         )
-        result = await uow.write(
-            trial_scripts.finish_trial, ticket.trial_id, ticket.claim_token, outcome
+        result = await trial_scripts.finish_trial(
+            db, ticket.trial_id, ticket.claim_token, outcome
         )
     except Exception as exc:
         logger.exception("试跑执行失败，试跑ID=%s", ticket.trial_id)
-        await uow.write(
-            trial_scripts.fail_trial,
+        await trial_scripts.fail_trial(
+            db,
             ticket.trial_id,
             ticket.claim_token,
             f"{type(exc).__name__}: {exc}",
@@ -154,12 +153,12 @@ async def run_trial(
         await invalidate()
         if isinstance(exc, AgentException):
             raise
-        return await uow.read(
-            trial_scripts.read_trial, workspace_id, ontology_id, version_id, ticket.trial_id
+        return await trial_scripts.read_trial(
+            db, workspace_id, ontology_id, version_id, ticket.trial_id
         )
     except BaseException:
         # 取消：网关照常跑完这次写，试跑不会停在 running。
-        await uow.write(trial_scripts.fail_trial, ticket.trial_id, ticket.claim_token, "试跑被取消")
+        await trial_scripts.fail_trial(db, ticket.trial_id, ticket.claim_token, "试跑被取消")
         raise
     await invalidate()
     return result
@@ -168,31 +167,30 @@ async def run_trial(
 # ------------------------------------------------------------------ 发布与删除
 
 
-async def promote(
-    uow: DetachedUnitOfWork,
+async def promote(db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     version_id: int,
     actor_user_id: int,
     values: PromoteRequestValues,
 ) -> VersionNodeItem:
-    outcome: PromoteOutcome = await uow.write(
-        promote_version, workspace_id, ontology_id, version_id, actor_user_id, values
+    outcome: PromoteOutcome = await promote_version(
+        db, workspace_id, ontology_id, version_id, actor_user_id, values
     )
     await invalidate()
     from ontology_runtime.actions import after_runtime_change
     from ontology_runtime.graph.actions import rebuild_projection
 
     if outcome.needs_projection:
-        await rebuild_projection(uow, outcome.ontology_id)
+        await rebuild_projection(outcome.ontology_id)
     after_runtime_change()
     return outcome.node
 
 
-async def remove_ontology(uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int) -> None:
+async def remove_ontology(db: AsyncSession, workspace_id: int, ontology_id: int) -> None:
     from ontology_runtime.graph.actions import drop_projection
 
-    await uow.write(delete_ontology, workspace_id, ontology_id)
+    await delete_ontology(db, workspace_id, ontology_id)
     await invalidate()
     await drop_projection(ontology_id)
 
@@ -250,10 +248,10 @@ def _skill_markdown(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-async def export_sentinel_skill(
-    uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int, sentinel_id: str
+async def export_sentinel_skill(db: AsyncSession,
+    workspace_id: int, ontology_id: int, sentinel_id: str
 ) -> tuple[str, bytes]:
-    data = await uow.read(read_sentinel_export, workspace_id, ontology_id, sentinel_id)
+    data = await read_sentinel_export(db, workspace_id, ontology_id, sentinel_id)
     name = str(data["sentinel"].get("name") or "sentinel")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:

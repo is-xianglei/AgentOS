@@ -9,13 +9,13 @@ kind 不是自由字符串：每个领域在导入时登记一个 ContextKind，
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from harness.domain.tool import Tool
 from session.models import SessionContextRecord
@@ -36,8 +36,8 @@ class ContextKind:
     state_model: type[BaseModel]
     tool_pack: tuple[str, ...]
     prompt_fragment: Callable[[Mapping[str, Any]], str]
-    resolve_target: Callable[[Session, SessionContextRecord, int, int], Any]
-    can_write: Callable[[Session, SessionContextRecord, int, int], bool]
+    resolve_target: Callable[[AsyncSession, SessionContextRecord, int, int], Awaitable[Any]]
+    can_write: Callable[[AsyncSession, SessionContextRecord, int, int], Awaitable[bool]]
     # 上下文激活时真正注入回合的工具实例；tool_pack 是它们的名字，供无上下文时从可见集剔除。
     tools: tuple[Tool, ...] = ()
 
@@ -76,12 +76,12 @@ def context_only_tool_names() -> frozenset[str]:
     return frozenset(name for kind in _REGISTRY.values() for name in kind.tool_pack)
 
 
-def active_context(db: Session, session_id: int) -> SessionContextRecord | None:
+async def active_context(db: AsyncSession, session_id: int) -> SessionContextRecord | None:
     """读取会话当前的 active 上下文；没有时返回 None。
 
-    非 SQLAlchemy 会话（内存工作单元替身）没有查询接口，也没有上下文，直接返回 None。
+    非 SQLAlchemy 会话（测试里的内存替身）没有查询接口，也没有上下文，直接返回 None。
     """
-    if not isinstance(db, Session):
+    if not isinstance(db, AsyncSession):
         return None
     stmt = (
         select(SessionContextRecord)
@@ -92,7 +92,7 @@ def active_context(db: Session, session_id: int) -> SessionContextRecord | None:
         )
         .order_by(SessionContextRecord.id.desc())
     )
-    return db.scalars(stmt).first()
+    return (await db.scalars(stmt)).first()
 
 
 def render_context_prompt(kind_key: str, state: Mapping[str, Any]) -> str | None:

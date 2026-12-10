@@ -116,7 +116,7 @@ class Settings(BaseSettings):
     mcp_max_private_servers_per_user: int = Field(default=10, ge=0)
     # OAuth 提前刷新的时间窗(秒):回合开始时离过期不到这么久就先刷新,另加 0~30 秒随机抖动。
     mcp_oauth_refresh_skew_seconds: int = Field(default=300, ge=0)
-    # 一次 OAuth 刷新请求(事务外)的总时限;刷新租约时长为它加 5 秒余量,活着的刷新者不会失租。
+    # 一次 OAuth 刷新请求的总时限；刷新租约时长为它加 5 秒余量。
     mcp_oauth_refresh_timeout_seconds: float = Field(default=10.0, gt=0)
 
     # --- 对外地址 ------------------------------------------------------------
@@ -128,36 +128,27 @@ class Settings(BaseSettings):
     database_url: str | None = None
     # pytest 专用库：tests/conftest.py 在建引擎之前把 database_url 换成它；未配置或与开发库相同则拒绝启动。
     test_database_url: str | None = None
-    # 连接池（docs/short-transaction-design.md §14）：常驻条数；溢出条数按 run_max_local_executions 推导，
-    # 不单独配置，见 database/engine.py 的 build_engine()。
+    # 连接池常驻连接数；溢出条数按本进程可同时运行的 Agent 数量推导。
     db_pool_size: int = Field(default=10, ge=1)
     db_pool_timeout_seconds: float = Field(default=10, gt=0)  # 等连接上限
     # 每条连接的数据库时限，经建连启动参数设置；都必须大于 0：每一种数据库等待都有上界。
     # 须满足 LOCK < STATEMENT <= TRANSACTION，见 _check_db_timeouts()。
     db_lock_timeout_seconds: float = Field(default=5, gt=0)  # 等锁上限
     db_statement_timeout_seconds: float = Field(default=30, gt=0)  # 单条语句上限
-    db_idle_in_transaction_timeout_seconds: float = Field(default=10, gt=0)  # 事务内空闲上限
-    # 事务总时长上限：由工作单元网关在每条语句之前核对，与 PostgreSQL 版本无关（17 的 transaction_timeout 不用）。
-    db_transaction_timeout_seconds: float = Field(default=60, gt=0)
+    db_idle_in_transaction_timeout_seconds: float = Field(default=60, gt=0)  # 事务内空闲上限
 
     # --- Redis ---------------------------------------------------------------
     redis_url: str | None = None
     redis_password: str | None = None
     disable_redis_events: bool = False  # true 时 run 事件流改用进程内本地后端(仅单进程)
 
-    # --- Run 事件流与执行租约 ------------------------------------------------
+    # --- Run 事件流与本地执行 ------------------------------------------------
     # 执行结束后 events/projection 两个 key 的保留时长;等待交互期间过期属可接受边界。
     run_stream_ttl_seconds: int = Field(default=9000, ge=1)
     # 单条 Stream 近似裁剪上限(XADD MAXLEN ~);被裁剪的历史靠 projection 快照兜底。
     run_stream_maxlen: int = Field(default=5000, ge=128)
-    # 执行租约时长;心跳间隔为其 1/3,过期未续约的执行由调度器认领续跑。
-    run_lease_seconds: int = Field(default=90, ge=15)
-    # 调度器轮询间隔:唤醒提示丢了最多晚这么久被认领(docs/short-transaction-design.md §9)。
-    run_scheduler_poll_seconds: float = Field(default=1, gt=0)
-    # 本进程同时执行的运行上限,调度器只认领跑得动的运行;连接池的溢出条数也按它推导(database/engine.py)。
+    # 本进程同时运行的 Agent 上限；连接池溢出条数按此值推导。
     run_max_local_executions: int = Field(default=32, ge=1)
-    # 单个运行的执行尝试上限,到上限转 failed(crash_loop)。
-    run_max_attempts: int = Field(default=3, ge=1)
 
     # --- Team 邮箱 -----------------------------------------------------------
     # 自上次用户发言以来,队友消息最多触发几个 lead 自动回合;到上限后消息停放,由用户下次发言的回合一并认领。
@@ -372,18 +363,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_db_timeouts(self) -> Settings:
-        """数据库时限须满足 LOCK < STATEMENT <= TRANSACTION：等锁在语句之内，语句在事务之内。
+        """数据库时限须满足 LOCK < STATEMENT：等锁超时应先于语句超时触发。
 
-        否则等锁超时会先被语句超时打断，锁冲突被当成语句超时报出、不再重做；事务上限也短于它包含的单条语句。
+        否则等锁超时会先被语句超时打断，锁冲突会被当成语句超时报出。
         """
         lock = self.db_lock_timeout_seconds
         statement = self.db_statement_timeout_seconds
-        transaction = self.db_transaction_timeout_seconds
-        if not lock < statement <= transaction:
+        if not lock < statement:
             raise ValueError(
                 "数据库时限须满足 AGENTOS_DB_LOCK_TIMEOUT_SECONDS < "
-                "AGENTOS_DB_STATEMENT_TIMEOUT_SECONDS <= AGENTOS_DB_TRANSACTION_TIMEOUT_SECONDS,"
-                f"当前为 {lock} / {statement} / {transaction}"
+                f"AGENTOS_DB_STATEMENT_TIMEOUT_SECONDS,当前为 {lock} / {statement}"
             )
         return self
 

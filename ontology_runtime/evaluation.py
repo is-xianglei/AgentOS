@@ -1,4 +1,4 @@
-"""哨兵评估（docs/ontology-design.html「主流程 · 哨兵评估」）：CDC Worker 认领一条 outbox 事件后在一个写脚本里执行。
+"""哨兵评估（docs/ontology-design.html「主流程 · 哨兵评估」）：CDC Worker 认领一条 outbox 事件后在一个写入操作里执行。
 
 步骤：事件所属发布已不是当前发布就置为 superseded；按事件类型挑出要评估的哨兵（快照定义叠加运行开关，
 加上已启用的动态哨兵）；算命中集，与 ontology_sentinel_matches 比较得出 entered / left；on_pattern 哨兵
@@ -18,7 +18,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology import snapshot as snap
 from ontology.expression import ExpressionError, evaluate, evaluate_bool
@@ -109,16 +109,16 @@ def _sha(*parts: Any) -> str:
 
 
 class SentinelEvaluator:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = OntologyRuntimeRepository(db)
         self.ontologies = OntologyService(db)
 
     # -------------------------------------------------------------- 认领与收尾
 
-    def claim(self, limit: int) -> list[OutboxTicket]:
+    async def claim(self, limit: int) -> list[OutboxTicket]:
         now = utc_now()
-        records = self.repo.claim_outbox(
+        records = await self.repo.claim_outbox(
             now=now, stale_before=now - timedelta(seconds=CLAIM_LEASE_SECONDS), limit=limit
         )
         tickets = []
@@ -133,11 +133,11 @@ class SentinelEvaluator:
             record.claimed_at = now
             record.attempts += 1
             tickets.append(OutboxTicket(record.id, token))
-        self.db.flush()
+        await self.db.flush()
         return tickets
 
-    def fail(self, event_id: int, token: str, message: str) -> None:
-        record = self.repo.outbox(event_id, for_update=True)
+    async def fail(self, event_id: int, token: str, message: str) -> None:
+        record = await self.repo.outbox(event_id, for_update=True)
         if record is None or record.claim_token != token or record.status != "processing":
             return
         record.claim_token = None
@@ -151,11 +151,11 @@ class SentinelEvaluator:
 
     # -------------------------------------------------------------- 评估
 
-    def _sentinels(
+    async def _sentinels(
         self, ontology: OntologyRecord, release: OntologyVersionRecord
     ) -> list[_Sentinel]:
         data = snap.normalize_snapshot(release.snapshot)
-        runtimes = self.repo.sentinel_runtimes(release.id)
+        runtimes = await self.repo.sentinel_runtimes(release.id)
         items = []
         for definition in data["sentinels"]:
             runtime = runtimes.get(str(definition.get("id")))
@@ -168,7 +168,7 @@ class SentinelEvaluator:
                     dynamic=False,
                 )
             )
-        for record in self.repo.dynamic_sentinels(ontology.id, release_id=release.id):
+        for record in await self.repo.dynamic_sentinels(ontology.id, release_id=release.id):
             if not record.enabled:
                 continue
             items.append(
@@ -210,12 +210,12 @@ class SentinelEvaluator:
                 selected.append(item)
         return selected
 
-    def process(self, ticket: OutboxTicket) -> EvaluationOutcome:
-        event = self.repo.outbox(ticket.event_id, for_update=True)
+    async def process(self, ticket: OutboxTicket) -> EvaluationOutcome:
+        event = await self.repo.outbox(ticket.event_id, for_update=True)
         if event is None or event.claim_token != ticket.claim_token or event.status != "processing":
             return EvaluationOutcome(ticket.event_id, "skipped", 0, 0)
         now = utc_now()
-        ontology = self.ontologies.repo.get_by_id(event.ontology_id, for_update=True)
+        ontology = await self.ontologies.find_ontology_by_id(event.ontology_id, for_update=True)
         if (
             ontology is None
             or ontology.current_release_id != event.release_id
@@ -225,9 +225,9 @@ class SentinelEvaluator:
             event.processed_at = now
             event.claim_token = None
             return EvaluationOutcome(event.id, "superseded", 0, 0)
-        release = self.ontologies.get_version(ontology, event.release_id)
+        release = await self.ontologies.get_version(ontology, event.release_id)
         set_capture_context(
-            self.db,
+            self.db.sync_session,
             CaptureContext(chain_id=str(event.chain_id), cascade_depth=event.cascade_depth + 1),
         )
         run = _Run()
@@ -237,34 +237,34 @@ class SentinelEvaluator:
             "dynamic_activation": "manual",
             "builtin_activation": "manual",
         }.get(event.event_kind, "on_change")
-        for sentinel in self._selected(event, self._sentinels(ontology, release)):
+        for sentinel in self._selected(event, await self._sentinels(ontology, release)):
             run.evaluated += 1
             # 模式哨兵的触发记录一直记为 on_change，保持原口径
-            self._evaluate_one(
+            await self._evaluate_one(
                 ontology, release, sentinel, event.cascade_depth, trigger, "on_change", now, run
             )
             if event.event_kind == "scheduled_scan" and not sentinel.dynamic:
-                runtime = self.repo.sentinel_runtimes(release.id).get(sentinel.id)
+                runtime = (await self.repo.sentinel_runtimes(release.id)).get(sentinel.id)
                 if runtime is not None:
                     runtime.last_scanned_at = now
         event.status = "completed"
         event.processed_at = utc_now()
         event.claim_token = None
         event.result = {"evaluated": run.evaluated, "fired": run.fired}
-        self.db.flush()
+        await self.db.flush()
         cascaded = bool(
-            self.db.scalars(
+            (await self.db.scalars(
                 select(OntologyCdcOutboxRecord.id).where(
                     OntologyCdcOutboxRecord.chain_id == str(event.chain_id),
                     OntologyCdcOutboxRecord.status == "pending",
                 )
-            ).first()
+            )).first()
         )
         return EvaluationOutcome(
             event.id, "completed", run.evaluated, run.fired, tuple(run.external), cascaded
         )
 
-    def _evaluate_one(
+    async def _evaluate_one(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -278,13 +278,13 @@ class SentinelEvaluator:
         """评估一个哨兵；单个哨兵出错只写一条 error 触发记录，不影响同批的其他哨兵。"""
         started = time.monotonic()
         try:
-            with self.db.begin_nested():
+            async with self.db.begin_nested():
                 if sentinel.definition.get("trigger_mode") == "on_pattern":
-                    firing = self._evaluate_pattern(
+                    firing = await self._evaluate_pattern(
                         ontology, release, sentinel, cascade_depth, pattern_trigger, now, run
                     )
                 else:
-                    firing = self._evaluate(
+                    firing = await self._evaluate(
                         ontology, release, sentinel, cascade_depth, trigger, now, run
                     )
                 if firing is not None:
@@ -307,7 +307,7 @@ class SentinelEvaluator:
             self.db.add(firing)
             return firing
 
-    def run_manual(
+    async def run_manual(
         self, ontology: OntologyRecord, release: OntologyVersionRecord
     ) -> tuple[list[OntologySentinelFiringRecord], _Run]:
         """手动触发（同参考 run_manual）：当场评估当前发布里所有启用的哨兵，触发来源记为 manual。
@@ -316,14 +316,17 @@ class SentinelEvaluator:
         动作引起的实例变化照常写进 outbox，由 CDC Worker 级联评估。
         """
         now = utc_now()
-        set_capture_context(self.db, CaptureContext(chain_id=str(uuid.uuid4()), cascade_depth=1))
+        set_capture_context(
+            self.db.sync_session,
+            CaptureContext(chain_id=str(uuid.uuid4()), cascade_depth=1),
+        )
         run = _Run()
         firings: list[OntologySentinelFiringRecord] = []
-        for sentinel in self._sentinels(ontology, release):
+        for sentinel in await self._sentinels(ontology, release):
             if not sentinel.enabled:
                 continue
             run.evaluated += 1
-            firing = self._evaluate_one(
+            firing = await self._evaluate_one(
                 ontology, release, sentinel, 0, "manual", "manual", now, run
             )
             if firing is None:
@@ -331,17 +334,17 @@ class SentinelEvaluator:
                 firing = self._firing(ontology, release, sentinel, "manual")
                 firing.status = "no_change"
             firings.append(firing)
-        self.db.flush()
+        await self.db.flush()
         return firings, run
 
-    def _views(
+    async def _views(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
         definition: Mapping[str, Any],
     ) -> tuple[dict[str, list[InstanceView]], list[LinkView], dict[str, InstanceView]]:
         types = sorted(bound_type_ids(definition))
-        records = self.repo.instances(ontology.id, release.id, types)
+        records = await self.repo.instances(ontology.id, release.id, types)
         by_type: dict[str, list[InstanceView]] = {}
         by_key: dict[str, InstanceView] = {}
         ids: dict[int, str] = {}
@@ -353,7 +356,7 @@ class SentinelEvaluator:
         link_types = sorted(bound_link_type_ids(definition))
         links = []
         if link_types:
-            for link in self.repo.links(ontology.id, release.id, link_types):
+            for link in await self.repo.links(ontology.id, release.id, link_types):
                 source, target = ids.get(link.source_instance_id), ids.get(link.target_instance_id)
                 if source and target:
                     links.append(LinkView(link.link_key, str(link.link_type_id), source, target))
@@ -381,7 +384,7 @@ class SentinelEvaluator:
         self.db.add(firing)
         return firing
 
-    def _evaluate(
+    async def _evaluate(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -391,10 +394,10 @@ class SentinelEvaluator:
         now: datetime,
         run: _Run,
     ) -> OntologySentinelFiringRecord:
-        by_type, links, by_key = self._views(ontology, release, sentinel.definition)
+        by_type, links, by_key = await self._views(ontology, release, sentinel.definition)
         result = match_sentinel(sentinel.definition, by_type, links, now)
         current = {snap.match_key(item): item for item in result.matches}
-        previous = self.repo.matches(release.id, sentinel.id)
+        previous = await self.repo.matches(release.id, sentinel.id)
         mode = sentinel.definition.get("trigger_mode") or "on_enter"
         entered = [key for key in current if key not in previous]
         left = [key for key in previous if key not in current]
@@ -423,7 +426,7 @@ class SentinelEvaluator:
             else:
                 record.last_seen_at = now
                 record.match_detail = {"binding": match, "values": values}
-        self.db.flush()
+        await self.db.flush()
         targets: list[tuple[str, str, dict[str, str]]] = []
         if mode == "run_on_all":
             targets = [(key, "enter", match) for key, match in current.items()]
@@ -444,19 +447,19 @@ class SentinelEvaluator:
             firing.status = "skipped"
             firing.error = f"级联深度超过 {MAX_CASCADE_DEPTH}，不再执行动作"
         else:
-            firing.status = self._act(
+            firing.status = await self._act(
                 ontology, release, sentinel, targets, previous, by_key, firing, now, run
             )
         for key in left:
             record = previous.get(key)
             if record is not None and record.runtime_status not in {"pending_leave"}:
-                self.db.delete(record)
+                await self.db.delete(record)
         if firing.status in {"fired", "pending"}:
             run.fired += 1
-        self.db.flush()
+        await self.db.flush()
         return firing
 
-    def _act(
+    async def _act(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -522,7 +525,7 @@ class SentinelEvaluator:
                 idempotency = "sentinel:" + _sha(
                     release.id, sentinel.id, key, edge, epoch, sentinel.enable_generation, action_id
                 )
-                outcome = engine.run(
+                outcome = await engine.run(
                     ActionRequest(
                         action_id=str(action_id),
                         target_instance_key=target_key,
@@ -567,7 +570,7 @@ class SentinelEvaluator:
 
     # -------------------------------------------------------------- 事件模式（CEP）
 
-    def _evaluate_pattern(
+    async def _evaluate_pattern(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -581,14 +584,14 @@ class SentinelEvaluator:
         stages = [stage for stage in pattern.get("stages") or [] if isinstance(stage, Mapping)]
         if not stages:
             return None
-        cursor = self.repo.cursor(ontology.id, release.id, sentinel.id)
+        cursor = await self.repo.cursor(ontology.id, release.id, sentinel.id)
         type_ids = sorted({str(stage.get("object_type_id")) for stage in stages})
-        events = self.repo.events_after(
+        events = await self.repo.events_after(
             ontology.id, release.id, type_ids, cursor.event_id, PATTERN_EVENT_BATCH
         )
-        states = self.repo.pattern_states(release.id, sentinel.id)
+        states = await self.repo.pattern_states(release.id, sentinel.id)
         keys = sorted({item.instance_key for item in events} | set(states))
-        records = self.repo.instances_by_keys(ontology.id, keys)
+        records = await self.repo.instances_by_keys(ontology.id, keys)
         views = {key: view_of(record) for key, record in records.items()}
         absence = bool((pattern.get("absence") or {}).get("enabled"))
         total_window = pattern.get("within")
@@ -635,7 +638,7 @@ class SentinelEvaluator:
                 view = views.get(item.instance_key)
                 if view is None:
                     continue
-                samples = self.repo.event_values(
+                samples = await self.repo.event_values(
                     ontology.id,
                     release.id,
                     item.instance_key,
@@ -739,7 +742,7 @@ class SentinelEvaluator:
                     finish(state)
                 else:
                     state.status = "completed"
-        self.db.flush()
+        await self.db.flush()
         matches = filter_by_condition(
             str(pattern.get("condition") or "").strip(),
             [str(stage.get("alias") or f"s{index}") for index, stage in enumerate(stages)],
@@ -771,7 +774,7 @@ class SentinelEvaluator:
                 last_seen_at=now,
             )
             self.db.add(record)
-            self.db.flush()
+            await self.db.flush()
             targets.append((record.match_key, "enter", match, record))
         firing.entered = [item[0] for item in targets]
         if sentinel.muted:
@@ -781,7 +784,7 @@ class SentinelEvaluator:
             firing.error = f"级联深度超过 {MAX_CASCADE_DEPTH}，不再执行动作"
         else:
             records_map = {item[0]: item[3] for item in targets}
-            firing.status = self._act(
+            firing.status = await self._act(
                 ontology,
                 release,
                 sentinel,
@@ -863,18 +866,18 @@ def filter_by_condition(
 # ====================================================================== 定时扫描
 
 
-def enqueue_scheduled_scans(db: Session, now: datetime) -> int:
+async def enqueue_scheduled_scans(db: AsyncSession, now: datetime) -> int:
     """到期的定时扫描写成 scheduled_scan 事件；去重键含上次成功扫描时间，多进程并发也只落一行。"""
     from ontology.models import OntologyRecord as Ontology
 
-    ontologies = list(db.scalars(select(Ontology).where(Ontology.current_release_id.is_not(None))))
+    ontologies = list(await db.scalars(select(Ontology).where(Ontology.current_release_id.is_not(None))))
     repo = OntologyRuntimeRepository(db)
     created = 0
     for ontology in ontologies:
-        release = db.get(OntologyVersionRecord, ontology.current_release_id)
+        release = await db.get(OntologyVersionRecord, ontology.current_release_id)
         if release is None:
             continue
-        runtimes = repo.sentinel_runtimes(release.id)
+        runtimes = await repo.sentinel_runtimes(release.id)
         for definition in snap.normalize_snapshot(release.snapshot)["sentinels"]:
             runtime = runtimes.get(str(definition.get("id")))
             if runtime is None or not runtime.enabled:
@@ -907,31 +910,32 @@ def enqueue_scheduled_scans(db: Session, now: datetime) -> int:
                     index_where=OntologyCdcOutboxRecord.dedupe_key.is_not(None),
                 )
             )
-            created += int(db.execute(stmt).rowcount or 0)
+            result = await db.execute(stmt)
+            created += int(result.rowcount or 0)
     return created
 
 
 # ====================================================================== 脚本
 
 
-def claim_outbox_events(db: Session, limit: int) -> list[OutboxTicket]:
-    return SentinelEvaluator(db).claim(limit)
+async def claim_outbox_events(db: AsyncSession, limit: int) -> list[OutboxTicket]:
+    return await SentinelEvaluator(db).claim(limit)
 
 
-def process_outbox_event(db: Session, ticket: OutboxTicket) -> EvaluationOutcome:
-    return SentinelEvaluator(db).process(ticket)
+async def process_outbox_event(db: AsyncSession, ticket: OutboxTicket) -> EvaluationOutcome:
+    return await SentinelEvaluator(db).process(ticket)
 
 
-def fail_outbox_event(db: Session, ticket: OutboxTicket, message: str) -> None:
-    SentinelEvaluator(db).fail(ticket.event_id, ticket.claim_token, message)
+async def fail_outbox_event(db: AsyncSession, ticket: OutboxTicket, message: str) -> None:
+    await SentinelEvaluator(db).fail(ticket.event_id, ticket.claim_token, message)
 
 
-def run_sentinels_manually(db: Session, workspace_id: int, ontology_id: int) -> ManualRunOutcome:
+async def run_sentinels_manually(db: AsyncSession, workspace_id: int, ontology_id: int) -> ManualRunOutcome:
     """手动触发当前发布的全部启用哨兵；锁本体行，与 CDC Worker 的评估串行。"""
     ontologies = OntologyService(db)
-    ontology = ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
-    release = ontologies.require_release(ontology)
-    firings, run = SentinelEvaluator(db).run_manual(ontology, release)
+    ontology = await ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+    release = await ontologies.require_release(ontology)
+    firings, run = await SentinelEvaluator(db).run_manual(ontology, release)
 
     def count(status: str) -> int:
         return sum(1 for item in firings if item.status == status)
@@ -979,8 +983,8 @@ def _outbox_view(record: OntologyCdcOutboxRecord, *, detail: bool = False) -> di
     return view
 
 
-def read_cdc_status(
-    db: Session,
+async def read_cdc_status(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     release_id: int | None,
@@ -991,9 +995,9 @@ def read_cdc_status(
     旧发布的死信不影响当前发布的健康判断；Worker 是否在跑由动作层补上。
     """
     ontologies = OntologyService(db)
-    ontology = ontologies.get_ontology(workspace_id, ontology_id)
+    ontology = await ontologies.get_ontology(workspace_id, ontology_id)
     selected = (
-        ontologies.require_release(ontology, release_id).id
+        (await ontologies.require_release(ontology, release_id)).id
         if release_id is not None
         else None
         if include_history
@@ -1002,17 +1006,17 @@ def read_cdc_status(
     history = include_history and release_id is None
     repo = OntologyRuntimeRepository(db)
     durable = dict.fromkeys(OUTBOX_COUNTED_STATUSES, 0)
-    durable.update(repo.outbox_status_counts(ontology.id, selected, history=history))
+    durable.update(await repo.outbox_status_counts(ontology.id, selected, history=history))
     errors = [
         _outbox_view(item)
-        for item in repo.outbox_rows(
+        for item in await repo.outbox_rows(
             ontology.id, selected, history=history, errors_only=True, limit=20
         )
     ]
     recent = (
         [
             _outbox_view(item, detail=True)
-            for item in repo.outbox_rows(ontology.id, selected, history=history, limit=100)
+            for item in await repo.outbox_rows(ontology.id, selected, history=history, limit=100)
         ]
         if include_history
         else []
@@ -1034,13 +1038,13 @@ def read_cdc_status(
     }
 
 
-def schedule_scans(db: Session) -> int:
-    return enqueue_scheduled_scans(db, utc_now())
+async def schedule_scans(db: AsyncSession) -> int:
+    return await enqueue_scheduled_scans(db, utc_now())
 
 
-def cleanup_runtime_events(db: Session) -> int:
+async def cleanup_runtime_events(db: AsyncSession) -> int:
     repo = OntologyRuntimeRepository(db)
     now = utc_now()
-    return repo.cleanup_outbox(now - timedelta(hours=168), 10_000) + repo.cleanup_events(
+    return await repo.cleanup_outbox(now - timedelta(hours=168), 10_000) + await repo.cleanup_events(
         now - timedelta(days=7), 1_000_000
     )

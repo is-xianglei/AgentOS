@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset.assets.repository import FileAssetRepository
 from dataset.models import PipelineFileAssetRecord
@@ -90,14 +90,14 @@ def _delete(records: Sequence[PipelineFileAssetRecord], now: datetime) -> list[s
 
 
 class FileAssetService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = FileAssetRepository(db)
 
     # -------------------------------------------------------------- 上传
 
-    def check_scope(self, scope: UploadScope) -> None:
-        pipeline = PipelineRepository(self.db).get(scope.workspace_id, scope.pipeline_id)
+    async def check_scope(self, scope: UploadScope) -> None:
+        pipeline = await PipelineRepository(self.db).get(scope.workspace_id, scope.pipeline_id)
         workflow = (
             str(((pipeline.definition or {}).get("n8n") or {}).get("workflow_id") or "")
             if pipeline
@@ -106,8 +106,8 @@ class FileAssetService:
         if pipeline is None or pipeline.engine != "n8n" or workflow != scope.workflow_id:
             raise dataset_error("validation_failed", "上传令牌对应的受管流水线已不存在或绑定已失效")
 
-    def existing(self, scope: UploadScope, idempotency_key: str, sha256: str) -> AssetView | None:
-        record = self.repo.by_key(scope.pipeline_id, scope.invocation_id, idempotency_key)
+    async def existing(self, scope: UploadScope, idempotency_key: str, sha256: str) -> AssetView | None:
+        record = await self.repo.by_key(scope.pipeline_id, scope.invocation_id, idempotency_key)
         if record is None:
             return None
         if record.status not in ("ready", "committed") or not record.object_key:
@@ -118,7 +118,7 @@ class FileAssetService:
             raise dataset_error("validation_failed", "同一 idempotency_key 已用于不同文件")
         return asset_view(record)
 
-    def create(
+    async def create(
         self,
         scope: UploadScope,
         *,
@@ -130,7 +130,7 @@ class FileAssetService:
         content_type: str,
         sha256: str,
     ) -> AssetView:
-        self.check_scope(scope)
+        await self.check_scope(scope)
         retention = PREVIEW_RETENTION if scope.purpose == "preview" else RUN_RETENTION
         record = PipelineFileAssetRecord(
             id=asset_id,
@@ -150,16 +150,16 @@ class FileAssetService:
             expires_at=utc_now() + retention,
         )
         try:
-            with self.db.begin_nested():
-                self.repo.add(record)
+            async with self.db.begin_nested():
+                await self.repo.add(record)
         except IntegrityError as exc:
             raise dataset_error("conflict", "并发幂等上传冲突") from exc
         return asset_view(record)
 
     # -------------------------------------------------------------- 读取与分享
 
-    def accessible(self, workspace_id: int, asset_id: str) -> AssetView:
-        record = self.repo.get(asset_id)
+    async def accessible(self, workspace_id: int, asset_id: str) -> AssetView:
+        record = await self.repo.get(asset_id)
         if (
             record is None
             or record.workspace_id != workspace_id
@@ -168,8 +168,8 @@ class FileAssetService:
             raise dataset_error("file_asset_not_found", _NOT_FOUND)
         return asset_view(record)
 
-    def by_share(self, token_hash: str) -> AssetView:
-        record = self.repo.by_share(token_hash)
+    async def by_share(self, token_hash: str) -> AssetView:
+        record = await self.repo.by_share(token_hash)
         if (
             record is None
             or record.share_revoked_at is not None
@@ -178,23 +178,23 @@ class FileAssetService:
             raise dataset_error("file_asset_not_found", "分享附件不存在或已失效")
         return asset_view(record)
 
-    def _manageable(
+    async def _manageable(
         self, workspace_id: int, user_id: int, asset_id: str
     ) -> PipelineFileAssetRecord:
-        record = self.repo.get(asset_id, for_update=True)
+        record = await self.repo.get(asset_id, for_update=True)
         if (
             record is None
             or record.workspace_id != workspace_id
             or not _accessible(record, utc_now())
         ):
             raise dataset_error("file_asset_not_found", _NOT_FOUND)
-        if record.owner_user_id != user_id and not DatasetService(self.db).is_manager(
+        if record.owner_user_id != user_id and not await DatasetService(self.db).is_manager(
             workspace_id, user_id
         ):
             raise dataset_error("dataset_permission_denied", "仅附件所有者或管理员可以管理匿名分享")
         return record
 
-    def share(
+    async def share(
         self,
         workspace_id: int,
         user_id: int,
@@ -204,29 +204,29 @@ class FileAssetService:
         regenerate: bool,
     ) -> AssetView:
         """生成匿名分享并永久保留文件；已有有效分享且不要求重新生成时沿用。"""
-        record = self._manageable(workspace_id, user_id, asset_id)
+        record = await self._manageable(workspace_id, user_id, asset_id)
         record.expires_at = None
         if regenerate or not record.share_token_hash or record.share_revoked_at is not None:
             record.share_token_hash = token_hash
             record.share_token_encrypted = encrypted
             record.share_created_at = utc_now()
             record.share_revoked_at = None
-        self.db.flush()
+        await self.db.flush()
         return asset_view(record)
 
-    def revoke(self, workspace_id: int, user_id: int, asset_id: str) -> AssetView:
-        record = self._manageable(workspace_id, user_id, asset_id)
+    async def revoke(self, workspace_id: int, user_id: int, asset_id: str) -> AssetView:
+        record = await self._manageable(workspace_id, user_id, asset_id)
         if record.share_token_hash and record.share_revoked_at is None:
             record.share_revoked_at = utc_now()
-        self.db.flush()
+        await self.db.flush()
         return asset_view(record)
 
     # -------------------------------------------------------------- 输出行里的引用
 
-    def check_refs(
+    async def check_refs(
         self, workspace_id: int, pipeline_id: int, invocation_id: str, ids: Sequence[str]
     ) -> list[AssetView]:
-        records = self.repo.by_ids(ids)
+        records = await self.repo.by_ids(ids)
         found = {record.id: record for record in records}
         missing = sorted(set(ids) - set(found))
         if missing:
@@ -252,7 +252,7 @@ class FileAssetService:
                 )
         return [asset_view(found[item]) for item in sorted(found)]
 
-    def keep_preview(
+    async def keep_preview(
         self,
         pipeline_id: int,
         invocation_id: str,
@@ -260,7 +260,7 @@ class FileAssetService:
     ) -> list[str]:
         """预览成功：被引用的文件签发匿名分享并永久保留，没被引用的删除；交回要删的对象键。"""
         now = utc_now()
-        records = self.repo.ready_in_invocation(pipeline_id, invocation_id)
+        records = await self.repo.ready_in_invocation(pipeline_id, invocation_id)
         for record in records:
             if record.id in shares:
                 record.expires_at = None
@@ -269,7 +269,7 @@ class FileAssetService:
                 record.share_revoked_at = None
         return _delete([record for record in records if record.id not in shares], now)
 
-    def commit_run(
+    async def commit_run(
         self,
         workspace_id: int,
         pipeline_id: int,
@@ -279,7 +279,7 @@ class FileAssetService:
     ) -> list[str]:
         """正式运行成功：被引用的文件提交为 committed 并绑定版本，其余删除；交回要删的对象键。"""
         now = utc_now()
-        records = self.repo.ready_in_invocation(pipeline_id, invocation_id)
+        records = await self.repo.ready_in_invocation(pipeline_id, invocation_id)
         if dataset_version_id is None:
             return _delete(records, now)
         by_id = {record.id: record for record in records}
@@ -303,30 +303,30 @@ class FileAssetService:
             record.committed_at = now
         return _delete([record for record in records if record.id not in wanted], now)
 
-    def abandon(self, pipeline_id: int, invocation_id: str) -> list[str]:
+    async def abandon(self, pipeline_id: int, invocation_id: str) -> list[str]:
         """执行失败：整次删除。"""
-        return _delete(self.repo.ready_in_invocation(pipeline_id, invocation_id), utc_now())
+        return _delete(await self.repo.ready_in_invocation(pipeline_id, invocation_id), utc_now())
 
-    def expired(self, limit: int) -> list[str]:
+    async def expired(self, limit: int) -> list[str]:
         now = utc_now()
-        return _delete(self.repo.expired(now, limit), now)
+        return _delete(await self.repo.expired(now, limit), now)
 
 
 # ====================================================================== 脚本
 
 
-def check_upload_scope(db: Session, scope: UploadScope) -> None:
-    FileAssetService(db).check_scope(scope)
+async def check_upload_scope(db: AsyncSession, scope: UploadScope) -> None:
+    await FileAssetService(db).check_scope(scope)
 
 
-def find_existing_upload(
-    db: Session, scope: UploadScope, idempotency_key: str, sha256: str
+async def find_existing_upload(
+    db: AsyncSession, scope: UploadScope, idempotency_key: str, sha256: str
 ) -> AssetView | None:
-    return FileAssetService(db).existing(scope, idempotency_key, sha256)
+    return await FileAssetService(db).existing(scope, idempotency_key, sha256)
 
 
-def create_file_asset(
-    db: Session,
+async def create_file_asset(
+    db: AsyncSession,
     scope: UploadScope,
     asset_id: str,
     idempotency_key: str,
@@ -336,7 +336,7 @@ def create_file_asset(
     content_type: str,
     sha256: str,
 ) -> AssetView:
-    return FileAssetService(db).create(
+    return await FileAssetService(db).create(
         scope,
         asset_id=asset_id,
         idempotency_key=idempotency_key,
@@ -348,16 +348,16 @@ def create_file_asset(
     )
 
 
-def read_file_asset(db: Session, workspace_id: int, asset_id: str) -> AssetView:
-    return FileAssetService(db).accessible(workspace_id, asset_id)
+async def read_file_asset(db: AsyncSession, workspace_id: int, asset_id: str) -> AssetView:
+    return await FileAssetService(db).accessible(workspace_id, asset_id)
 
 
-def read_shared_asset(db: Session, token_hash: str) -> AssetView:
-    return FileAssetService(db).by_share(token_hash)
+async def read_shared_asset(db: AsyncSession, token_hash: str) -> AssetView:
+    return await FileAssetService(db).by_share(token_hash)
 
 
-def share_file_asset(
-    db: Session,
+async def share_file_asset(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     asset_id: str,
@@ -365,30 +365,30 @@ def share_file_asset(
     encrypted: str,
     regenerate: bool,
 ) -> AssetView:
-    return FileAssetService(db).share(
+    return await FileAssetService(db).share(
         workspace_id, user_id, asset_id, token_hash, encrypted, regenerate
     )
 
 
-def revoke_file_share(db: Session, workspace_id: int, user_id: int, asset_id: str) -> AssetView:
-    return FileAssetService(db).revoke(workspace_id, user_id, asset_id)
+async def revoke_file_share(db: AsyncSession, workspace_id: int, user_id: int, asset_id: str) -> AssetView:
+    return await FileAssetService(db).revoke(workspace_id, user_id, asset_id)
 
 
-def check_file_refs(
-    db: Session, workspace_id: int, pipeline_id: int, invocation_id: str, ids: list[str]
+async def check_file_refs(
+    db: AsyncSession, workspace_id: int, pipeline_id: int, invocation_id: str, ids: list[str]
 ) -> list[AssetView]:
-    return FileAssetService(db).check_refs(workspace_id, pipeline_id, invocation_id, ids)
+    return await FileAssetService(db).check_refs(workspace_id, pipeline_id, invocation_id, ids)
 
 
-def keep_preview_files(
-    db: Session, pipeline_id: int, invocation_id: str, shares: dict[str, tuple[str, str]]
+async def keep_preview_files(
+    db: AsyncSession, pipeline_id: int, invocation_id: str, shares: dict[str, tuple[str, str]]
 ) -> list[str]:
-    return FileAssetService(db).keep_preview(pipeline_id, invocation_id, shares)
+    return await FileAssetService(db).keep_preview(pipeline_id, invocation_id, shares)
 
 
-def abandon_files(db: Session, pipeline_id: int, invocation_id: str) -> list[str]:
-    return FileAssetService(db).abandon(pipeline_id, invocation_id)
+async def abandon_files(db: AsyncSession, pipeline_id: int, invocation_id: str) -> list[str]:
+    return await FileAssetService(db).abandon(pipeline_id, invocation_id)
 
 
-def expire_files(db: Session, limit: int) -> list[str]:
-    return FileAssetService(db).expired(limit)
+async def expire_files(db: AsyncSession, limit: int) -> list[str]:
+    return await FileAssetService(db).expired(limit)

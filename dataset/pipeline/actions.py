@@ -5,6 +5,7 @@ Python 脚本在会话沙箱驱动里执行（P1）：每次起一台带 agentos
 n8n 在本期只做配置与探活（D3b 接入引擎）。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import dataclasses
@@ -53,7 +54,6 @@ from dataset.pipeline.service import (
     require_runnable,
 )
 from dataset.service import dataset_error, utc_now
-from harness.app.uow_port import DetachedUnitOfWork
 
 logger = logging.getLogger(__name__)
 
@@ -255,11 +255,11 @@ def execution_view(run: ScriptRun) -> ScriptExecution:
 # ------------------------------------------------------------------ 脚本页
 
 
-async def _python_context(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int
+async def _python_context(db: AsyncSession,
+    workspace_id: int, user_id: int, pipeline_id: int
 ) -> PipelineContext:
-    context = await uow.read(
-        pipeline_scripts.read_pipeline_context, workspace_id, user_id, pipeline_id
+    context = await pipeline_scripts.read_pipeline_context(
+        db, workspace_id, user_id, pipeline_id
     )
     if context.engine != "python":
         raise dataset_error("validation_failed", "该流水线不是 Python 脚本流水线。")
@@ -276,9 +276,9 @@ async def _run_script(script: str, cancel: asyncio.Event | None = None) -> Scrip
 
 
 async def execute_script(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int, script: str
+    workspace_id: int, user_id: int, pipeline_id: int, script: str
 ) -> ScriptExecution:
-    await _python_context(uow, workspace_id, user_id, pipeline_id)
+    await _python_context(workspace_id, user_id, pipeline_id)
     if not script.strip():
         raise dataset_error("validation_failed", "脚本内容为空，无法执行。")
     key = f"{pipeline_id}:{user_id}"
@@ -300,11 +300,11 @@ def cancel_script(user_id: int, pipeline_id: int) -> ScriptCancelResult:
     return ScriptCancelResult(cancelled=True)
 
 
-async def save_script(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int, script: str
+async def save_script(db: AsyncSession,
+    workspace_id: int, user_id: int, pipeline_id: int, script: str
 ) -> ScriptSaveResult:
     """照参考：服务端重新执行并复验，通过才保存。"""
-    context = await _python_context(uow, workspace_id, user_id, pipeline_id)
+    context = await _python_context(db, workspace_id, user_id, pipeline_id)
     if context.status == "published":
         raise dataset_error(
             "conflict", "流水线已发布，脚本已封版不可修改。如需变更，请新建流水线。"
@@ -315,8 +315,8 @@ async def save_script(
     if run.error is not None:
         raise dataset_error("validation_failed", f"保存前校验执行失败，脚本未保存：{run.error}")
     execution = execution_view(run)
-    pipeline = await uow.write(
-        pipeline_scripts.save_pipeline_script,
+    pipeline = await pipeline_scripts.save_pipeline_script(
+        db,
         workspace_id,
         user_id,
         pipeline_id,
@@ -387,8 +387,7 @@ def _lock_seconds() -> int:
     return settings.n8n_wait_seconds + 60
 
 
-async def _n8n_preview(
-    uow: DetachedUnitOfWork,
+async def _n8n_preview(db: AsyncSession,
     workspace_id: int,
     user_id: int,
     context: PipelineContext,
@@ -397,8 +396,8 @@ async def _n8n_preview(
     """n8n 试运行：持工作流锁调 webhook 取数，校验输出里的 file_ref；失败时删掉本次上传的文件。"""
     pipeline_id = context.pipeline_id
     owner = _owner()
-    await uow.write(
-        pipeline_scripts.acquire_engine_lock, workspace_id, pipeline_id, owner, _lock_seconds()
+    await pipeline_scripts.acquire_engine_lock(
+        db, workspace_id, pipeline_id, owner, _lock_seconds()
     )
     try:
         scope = UploadScope(
@@ -423,30 +422,30 @@ async def _n8n_preview(
                     "末端输出包含本次文件网关短时令牌。请删除该字段，只保留上传响应中的 file_ref。"
                 )
             rows = await asset_actions.keep_preview_refs(
-                uow, workspace_id, pipeline_id, dry_run_id, rows
+                db, workspace_id, pipeline_id, dry_run_id, rows
             )
         except n8n_actions.N8nEngineError as exc:
-            await asset_actions.abandon_refs(uow, pipeline_id, dry_run_id)
+            await asset_actions.abandon_refs(db, pipeline_id, dry_run_id)
             raise dataset_error("validation_failed", f"试运行失败：{exc}") from exc
         except AgentException as exc:
-            await asset_actions.abandon_refs(uow, pipeline_id, dry_run_id)
+            await asset_actions.abandon_refs(db, pipeline_id, dry_run_id)
             raise dataset_error("validation_failed", f"试运行失败：{exc.message}") from exc
     finally:
-        await uow.write(pipeline_scripts.release_engine_lock, workspace_id, pipeline_id, owner)
+        await pipeline_scripts.release_engine_lock(db, workspace_id, pipeline_id, owner)
     return rows, {**result.meta, "workflow_evidence": result.evidence}
 
 
-async def dry_run(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int, max_rows: int
+async def dry_run(db: AsyncSession,
+    workspace_id: int, user_id: int, pipeline_id: int, max_rows: int
 ) -> DryRunResult:
     """同步执行一次，不建运行记录、不入湖；结果暂存 MinIO，每条流水线只留最近一次（P2）。"""
-    context = await uow.read(
-        pipeline_scripts.read_pipeline_context, workspace_id, user_id, pipeline_id
+    context = await pipeline_scripts.read_pipeline_context(
+        db, workspace_id, user_id, pipeline_id
     )
     require_runnable(context, purpose="试运行")
     dry_run_id = str(uuid.uuid4())
     if context.engine == "n8n":
-        rows, engine_meta = await _n8n_preview(uow, workspace_id, user_id, context, dry_run_id)
+        rows, engine_meta = await _n8n_preview(db, workspace_id, user_id, context, dry_run_id)
     else:
         try:
             run = await run_python(context.script, timeout=settings.python_script_timeout_seconds)
@@ -516,8 +515,7 @@ async def _load_dry_run(pipeline_id: int, dry_run_id: str, missing: str) -> dict
     return payload
 
 
-async def dry_run_rows(
-    uow: DetachedUnitOfWork,
+async def dry_run_rows(db: AsyncSession,
     workspace_id: int,
     pipeline_id: int,
     dry_run_id: str,
@@ -525,8 +523,8 @@ async def dry_run_rows(
     page: int,
     page_size: int,
 ) -> DryRunRows:
-    context = await uow.read(
-        pipeline_scripts.read_pipeline_context, workspace_id, None, pipeline_id
+    context = await pipeline_scripts.read_pipeline_context(
+        db, workspace_id, None, pipeline_id
     )
     payload = await _load_dry_run(pipeline_id, dry_run_id, "试运行结果不存在或已过期，请重新执行")
     outputs = list(payload.get("outputs") or [])
@@ -551,8 +549,7 @@ async def dry_run_rows(
 # ------------------------------------------------------------------ 校验与发布
 
 
-async def validate_definitions(
-    uow: DetachedUnitOfWork,
+async def validate_definitions(db: AsyncSession,
     workspace_id: int,
     user_id: int,
     pipeline_id: int,
@@ -560,8 +557,8 @@ async def validate_definitions(
     definitions: list[dict[str, Any]],
 ) -> ValidationResult:
     """照参考：核对暂存结果后全量校验，通过即写发布凭证，否则清空凭证。"""
-    context = await uow.read(
-        pipeline_scripts.read_pipeline_context, workspace_id, user_id, pipeline_id
+    context = await pipeline_scripts.read_pipeline_context(
+        db, workspace_id, user_id, pipeline_id
     )
     payload = await _load_dry_run(
         pipeline_id,
@@ -631,8 +628,8 @@ async def validate_definitions(
         if valid
         else None
     )
-    await uow.write(
-        pipeline_scripts.record_pipeline_attestation,
+    await pipeline_scripts.record_pipeline_attestation(
+        db,
         workspace_id,
         user_id,
         pipeline_id,
@@ -643,12 +640,12 @@ async def validate_definitions(
     )
 
 
-async def publish(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int, enable: bool
+async def publish(db: AsyncSession,
+    workspace_id: int, user_id: int, pipeline_id: int, enable: bool
 ) -> PublishResult:
     """照参考 require_publish_attestation：凭证任一项对不上就作废并拒绝发布。"""
-    context = await uow.read(
-        pipeline_scripts.read_pipeline_context, workspace_id, user_id, pipeline_id
+    context = await pipeline_scripts.read_pipeline_context(
+        db, workspace_id, user_id, pipeline_id
     )
     publish_precheck(context)
     if not attestation_complete(context.attestation):
@@ -658,8 +655,8 @@ async def publish(
         )
     attestation = dict(context.attestation or {})
 
-    async def reject(message: str) -> AgentException:
-        await uow.write(pipeline_scripts.invalidate_pipeline_attestation, workspace_id, pipeline_id)
+    async def reject(db: AsyncSession, message: str) -> AgentException:
+        await pipeline_scripts.invalidate_pipeline_attestation(db, workspace_id, pipeline_id)
         return dataset_error("validation_failed", message)
 
     if attestation["column_definitions_hash"] != contract.definitions_hash(context.definitions):
@@ -691,8 +688,8 @@ async def publish(
     ):
         raise await reject(_PUBLISH_STALE)
     if context.engine != "n8n":
-        return await uow.write(
-            pipeline_scripts.publish_pipeline,
+        return await pipeline_scripts.publish_pipeline(
+            db,
             workspace_id,
             user_id,
             pipeline_id,
@@ -700,8 +697,8 @@ async def publish(
             attestation,
         )
     owner = _owner()
-    await uow.write(
-        pipeline_scripts.acquire_engine_lock, workspace_id, pipeline_id, owner, _lock_seconds()
+    await pipeline_scripts.acquire_engine_lock(
+        db, workspace_id, pipeline_id, owner, _lock_seconds()
     )
     try:
         try:
@@ -714,8 +711,8 @@ async def publish(
             raise dataset_error("validation_failed", str(exc)) from exc
         release["webhook_path"] = release["managed_contract"]["webhook_path"]
         try:
-            return await uow.write(
-                pipeline_scripts.publish_pipeline,
+            return await pipeline_scripts.publish_pipeline(
+                db,
                 workspace_id,
                 user_id,
                 pipeline_id,
@@ -729,27 +726,27 @@ async def publish(
                     await n8n_actions.restore_active(context.definition, False)
             raise
     finally:
-        await uow.write(pipeline_scripts.release_engine_lock, workspace_id, pipeline_id, owner)
+        await pipeline_scripts.release_engine_lock(db, workspace_id, pipeline_id, owner)
 
 
 # ------------------------------------------------------------------ 启停、归档、克隆、新建（n8n 要同步远端）
 
 
-async def set_enabled(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int, enabled: bool
+async def set_enabled(db: AsyncSession,
+    workspace_id: int, user_id: int, pipeline_id: int, enabled: bool
 ) -> PipelineItem:
-    current = await uow.read(pipeline_scripts.read_pipeline, workspace_id, pipeline_id)
+    current = await pipeline_scripts.read_pipeline(db, workspace_id, pipeline_id)
     if current.engine != "n8n" or current.status != "published" or current.enabled == enabled:
-        return await uow.write(
-            pipeline_scripts.set_pipeline_enabled, workspace_id, user_id, pipeline_id, enabled
+        return await pipeline_scripts.set_pipeline_enabled(
+            db, workspace_id, user_id, pipeline_id, enabled
         )
-    await uow.read(pipeline_scripts.read_pipeline_context, workspace_id, user_id, pipeline_id)
-    await uow.read(
-        pipeline_scripts.check_pipeline_unreferenced, workspace_id, pipeline_id, "enable"
+    await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
+    await pipeline_scripts.check_pipeline_unreferenced(
+        db, workspace_id, pipeline_id, "enable"
     )
     owner = _owner()
-    await uow.write(
-        pipeline_scripts.acquire_engine_lock, workspace_id, pipeline_id, owner, _lock_seconds()
+    await pipeline_scripts.acquire_engine_lock(
+        db, workspace_id, pipeline_id, owner, _lock_seconds()
     )
     try:
         try:
@@ -757,33 +754,33 @@ async def set_enabled(
         except n8n_actions.N8nEngineError as exc:
             raise dataset_error("validation_failed", str(exc)) from exc
         try:
-            return await uow.write(
-                pipeline_scripts.set_pipeline_enabled, workspace_id, user_id, pipeline_id, enabled
+            return await pipeline_scripts.set_pipeline_enabled(
+                db, workspace_id, user_id, pipeline_id, enabled
             )
         except BaseException:
             with contextlib.suppress(n8n_actions.N8nEngineError):
                 await n8n_actions.restore_active(current.definition, was_active)
             raise
     finally:
-        await uow.write(pipeline_scripts.release_engine_lock, workspace_id, pipeline_id, owner)
+        await pipeline_scripts.release_engine_lock(db, workspace_id, pipeline_id, owner)
 
 
-async def archive(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int
+async def archive(db: AsyncSession,
+    workspace_id: int, user_id: int, pipeline_id: int
 ) -> ArchiveResult:
-    context = await uow.read(
-        pipeline_scripts.read_pipeline_context, workspace_id, user_id, pipeline_id
+    context = await pipeline_scripts.read_pipeline_context(
+        db, workspace_id, user_id, pipeline_id
     )
     workflow_id = n8n_workflow_id(context.definition)
     if context.engine == "n8n" and workflow_id:
-        await uow.read(
-            pipeline_scripts.check_pipeline_unreferenced, workspace_id, pipeline_id, "archive"
+        await pipeline_scripts.check_pipeline_unreferenced(
+            db, workspace_id, pipeline_id, "archive"
         )
         try:
             await n8n_actions.deactivate_for_archive(workflow_id)
         except n8n_actions.N8nEngineError as exc:
             raise dataset_error("validation_failed", str(exc)) from exc
-    return await uow.write(pipeline_scripts.archive_pipeline, workspace_id, user_id, pipeline_id)
+    return await pipeline_scripts.archive_pipeline(db, workspace_id, user_id, pipeline_id)
 
 
 def _n8n_definition(created: n8n_actions.CreatedWorkflow) -> dict[str, Any]:
@@ -795,24 +792,24 @@ def _n8n_definition(created: n8n_actions.CreatedWorkflow) -> dict[str, Any]:
     }
 
 
-async def clone(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, pipeline_id: int
+async def clone(db: AsyncSession,
+    workspace_id: int, user_id: int, pipeline_id: int
 ) -> PipelineItem:
-    context = await uow.read(
-        pipeline_scripts.read_pipeline_context, workspace_id, user_id, pipeline_id
+    context = await pipeline_scripts.read_pipeline_context(
+        db, workspace_id, user_id, pipeline_id
     )
     workflow_id = n8n_workflow_id(context.definition)
     if context.engine != "n8n" or not workflow_id:
-        return await uow.write(pipeline_scripts.clone_pipeline, workspace_id, user_id, pipeline_id)
-    name = await uow.read(pipeline_scripts.next_clone_name, workspace_id, user_id, pipeline_id)
+        return await pipeline_scripts.clone_pipeline(db, workspace_id, user_id, pipeline_id)
+    name = await pipeline_scripts.next_clone_name(db, workspace_id, user_id, pipeline_id)
     try:
         n8n = n8n_actions.client()
         created = await n8n_actions.clone_workflow(n8n, workflow_id, name)
     except n8n_actions.N8nEngineError as exc:
         raise dataset_error("validation_failed", str(exc)) from exc
     try:
-        return await uow.write(
-            pipeline_scripts.clone_pipeline,
+        return await pipeline_scripts.clone_pipeline(
+            db,
             workspace_id,
             user_id,
             pipeline_id,
@@ -825,14 +822,14 @@ async def clone(
         raise
 
 
-async def bootstrap(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, name: str, description: str
+async def bootstrap(db: AsyncSession,
+    workspace_id: int, user_id: int, name: str, description: str
 ) -> dict[str, Any]:
     """新建 n8n 流水线：在 n8n 建骨架工作流（不激活），同时建草稿流水线（照参考 bootstrap）。"""
     title = name.strip()
     if not title:
         raise dataset_error("validation_failed", "流水线名称不能为空。")
-    if await uow.read(pipeline_scripts.pipeline_name_taken, workspace_id, title):
+    if await pipeline_scripts.pipeline_name_taken(db, workspace_id, title):
         raise dataset_error("validation_failed", f"已存在同名受管流水线「{title}」，请换一个名称。")
     try:
         n8n = n8n_actions.client()
@@ -844,8 +841,8 @@ async def bootstrap(
     except n8n_actions.N8nEngineError as exc:
         raise dataset_error("validation_failed", str(exc)) from exc
     try:
-        pipeline = await uow.write(
-            pipeline_scripts.create_pipeline,
+        pipeline = await pipeline_scripts.create_pipeline(
+            db,
             workspace_id,
             user_id,
             PipelineCreate(
@@ -900,7 +897,7 @@ async def _probe_n8n(base: str, key: str) -> tuple[bool, str | None]:
     return reachable, error
 
 
-async def steward_status(uow: DetachedUnitOfWork, workspace_id: int) -> StewardStatus:
+async def steward_status(db: AsyncSession, workspace_id: int) -> StewardStatus:
     url = (settings.n8n_api_url or "").strip()
     key = (settings.n8n_api_key or "").strip()
     configured = bool(url and key)
@@ -909,7 +906,7 @@ async def steward_status(uow: DetachedUnitOfWork, workspace_id: int) -> StewardS
     )
     if configured:
         n8n.reachable, n8n.error = await _probe_n8n(n8n.api_url, key)
-    counts = await uow.read(pipeline_scripts.pipeline_status_counts, workspace_id)
+    counts = await pipeline_scripts.pipeline_status_counts(db, workspace_id)
     return StewardStatus(
         n8n=n8n,
         python=PythonStatus(configured=bool((settings.sandbox_driver or "").strip())),

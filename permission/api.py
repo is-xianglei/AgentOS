@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from permission import service as permission_scripts
 from permission.schemas import (
@@ -19,14 +19,14 @@ router = APIRouter()
 )
 async def list_rules(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     scope: str | None = Query(default=None, description="按作用域过滤: global / session"),
     session_id: int | None = Query(default=None, description="按会话ID过滤"),
+    *, db: DatabaseSession,
 ):
-    rules = await uow.read(
-        permission_scripts.list_rules, scope, session_id, current_user.id, workspace_id
+    rules = await permission_scripts.list_rules(
+        db, scope, session_id, current_user.id, workspace_id
     )
     return ok(rules, request)
 
@@ -39,12 +39,12 @@ async def list_rules(
 async def upsert_rule(
     payload: PermissionRuleCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    rule = await uow.write(
-        permission_scripts.upsert_rule, payload, current_user.id, workspace_id
+    rule = await permission_scripts.upsert_rule(
+        db, payload, current_user.id, workspace_id
     )
     return ok(rule, request)
 
@@ -57,11 +57,11 @@ async def upsert_rule(
 async def delete_rule(
     rule_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    deleted = await uow.write(
-        permission_scripts.delete_rule, rule_id, current_user.id, workspace_id
+    deleted = await permission_scripts.delete_rule(
+        db, rule_id, current_user.id, workspace_id
     )
     return ok(PermissionRuleDeleteResult(deleted=deleted), request)

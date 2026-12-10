@@ -1,6 +1,6 @@
 """动作执行（docs/ontology-design.html「主流程 · 动作执行与审批」）：校验 → 审批闸门 → 执行规则。
 
-执行在一个写脚本里改实例、写事实、写 success 日志；实例变化经捕获监听写进 outbox（级联深度取上下文）。
+执行在一个写入操作里改实例、写事实、写 success 日志；实例变化经捕获监听写进 outbox（级联深度取上下文）。
 站内通知在同一事务里写进 ontology_notifications（同参考）；webhook 在提交后由动作层发出，结果回写到 effects
 （见 ontology_runtime/actions.py）。
 """
@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
@@ -82,10 +82,10 @@ def view_of(record: OntologyObjectInstanceRecord) -> InstanceView:
     )
 
 
-def effective_requires_approval(
+async def effective_requires_approval(
     repo: OntologyRuntimeRepository, release_id: int, action: Mapping[str, Any]
 ) -> bool:
-    runtime = repo.action_runtimes(release_id).get(str(action.get("id")))
+    runtime = (await repo.action_runtimes(release_id)).get(str(action.get("id")))
     if runtime is not None:
         return runtime.requires_approval
     return bool(action.get("requires_approval"))
@@ -94,7 +94,7 @@ def effective_requires_approval(
 class ActionEngine:
     def __init__(
         self,
-        db: Session,
+        db: AsyncSession,
         ontology_id: int,
         release_id: int,
         snapshot: Mapping[str, Any],
@@ -140,17 +140,17 @@ class ActionEngine:
         self.db.add(log)
         return log
 
-    def run(self, request: ActionRequest) -> ActionRun:
+    async def run(self, request: ActionRequest) -> ActionRun:
         """校验并按闸门决定 pending / validated / 执行；幂等键命中时返回已有日志。"""
         started = time.monotonic()
         action = self.action(request.action_id)
         if request.idempotency_key:
-            existing = self.repo.log_by_idempotency(self.ontology_id, request.idempotency_key)
+            existing = await self.repo.log_by_idempotency(self.ontology_id, request.idempotency_key)
             if existing is not None:
                 return ActionRun(existing)
         target_record = None
         if request.target_instance_key:
-            target_record = self.repo.instance(
+            target_record = await self.repo.instance(
                 self.ontology_id, request.target_instance_key, for_update=True
             )
             if target_record is None or str(target_record.object_type_id) != str(
@@ -159,7 +159,7 @@ class ActionEngine:
                 raise ontology_error("instance_not_found", "目标实例不存在或类型不匹配")
         target = view_of(target_record) if target_record is not None else None
         planned = plan_effects(action, target, request.parameters, self.snapshot, self.now)
-        link_errors = self._resolve_link_recipients(planned, target_record)
+        link_errors = await self._resolve_link_recipients(planned, target_record)
         errors = [
             *validate_action(action, target, request.parameters, self.functions, self.now),
             *link_errors,
@@ -171,13 +171,13 @@ class ActionEngine:
             log.error_message = "动作校验未通过"
             log.effects = planned
             log.idempotency_key = None
-            return self._finish(ActionRun(log), started)
+            return await self._finish(ActionRun(log), started)
         if request.dry_run:
             log = self._new_log(action, request, "validated")
             log.effects = planned
             log.idempotency_key = None
-            return self._finish(ActionRun(log), started)
-        if not request.force_execute and effective_requires_approval(
+            return await self._finish(ActionRun(log), started)
+        if not request.force_execute and await effective_requires_approval(
             self.repo, self.release_id, action
         ):
             log = self._new_log(action, request, "pending")
@@ -189,14 +189,14 @@ class ActionEngine:
                     "properties": dict(target_record.properties or {}),
                     "computed": dict(target_record.computed or {}),
                 }
-            return self._finish(ActionRun(log), started)
+            return await self._finish(ActionRun(log), started)
         log = self._new_log(action, request, "executing")
-        self.db.flush()
+        await self.db.flush()
         run = ActionRun(log)
-        self.execute(action, target_record, request, run, planned)
-        return self._finish(run, started)
+        await self.execute(action, target_record, request, run, planned)
+        return await self._finish(run, started)
 
-    def _resolve_link_recipients(
+    async def _resolve_link_recipients(
         self, planned: list[dict[str, Any]], target: OntologyObjectInstanceRecord | None
     ) -> list[str]:
         """沿关系取收件人（同参考 _resolve_recipient 的 link 分支）：从目标实例出发的这类关系必须恰好一条，
@@ -208,14 +208,16 @@ class ActionEngine:
             if target is None:
                 errors.append("沿链接解析通知收件人需要目标实例")
                 continue
-            links = self.repo.links_from(target.id, str(effect.get("link_type_id") or ""))[:2]
+            links = (await self.repo.links_from(
+                target.id, str(effect.get("link_type_id") or "")
+            ))[:2]
             if not links:
                 errors.append("通知收件人链接不存在")
                 continue
             if len(links) > 1:
                 errors.append("通知收件人链接不唯一；请通过动作参数明确传入本次匹配对象")
                 continue
-            related = self.repo.instance_by_id(links[0].target_instance_id)
+            related = await self.repo.instance_by_id(links[0].target_instance_id)
             if related is None:
                 errors.append("通知收件人关联对象不存在")
                 continue
@@ -231,12 +233,12 @@ class ActionEngine:
             effect["description"] = f"通知 {values[prop]}：{effect.get('message') or ''}"
         return errors
 
-    def _finish(self, run: ActionRun, started: float) -> ActionRun:
+    async def _finish(self, run: ActionRun, started: float) -> ActionRun:
         run.log.duration_ms = int((time.monotonic() - started) * 1000)
-        self.db.flush()
+        await self.db.flush()
         return run
 
-    def execute(
+    async def execute(
         self,
         action: Mapping[str, Any],
         target: OntologyObjectInstanceRecord | None,
@@ -245,13 +247,13 @@ class ActionEngine:
         planned: list[dict[str, Any]],
     ) -> None:
         """执行规则；失败时整个 SAVEPOINT 回滚，日志记 failed、清空幂等键（允许重试）。"""
-        lock_ontology_runtime(self.db, self.ontology_id)
+        await lock_ontology_runtime(self.db, self.ontology_id)
         writer = FactWriter(self.db, self.ontology_id, self.release_id)
         source = f"action://{run.log.id}"
         caused_by = f"log:{run.log.id}"
         effects: list[dict[str, Any]] = []
         try:
-            with self.db.begin_nested():
+            async with self.db.begin_nested():
                 created: OntologyObjectInstanceRecord | None = None
                 for effect in planned:
                     kind = effect["type"]
@@ -262,30 +264,30 @@ class ActionEngine:
                             target, effect, writer, source, caused_by, request.actor_user_id
                         )
                     elif kind == "create_object":
-                        created = self._create_object(
+                        created = await self._create_object(
                             effect, writer, source, caused_by, request.actor_user_id, run.log.id
                         )
                     elif kind == "create_link":
-                        self._create_link(
+                        await self._create_link(
                             effect, target, created, request, writer, source, caused_by
                         )
                     elif kind == "delete_link":
                         effect = {
                             **effect,
-                            **self._delete_links(
+                            **await self._delete_links(
                                 effect, target, request.parameters, writer, source, caused_by
                             ),
                         }
                     elif kind == "notification":
-                        effects.append(self._notify(action, effect, target, request, run))
+                        effects.append(await self._notify(action, effect, target, request, run))
                         continue
                     elif kind in EXTERNAL_EFFECTS:
                         run.external.append(effect)
                     effects.append(
                         {**effect, "status": "pending" if kind in EXTERNAL_EFFECTS else "applied"}
                     )
-                self.db.flush()
-                writer.flush()
+                await self.db.flush()
+                await writer.flush()
         except (ValueError, KeyError, IntegrityError) as exc:
             run.log.status = "failed"
             run.log.error_message = str(exc)[:1000]
@@ -296,7 +298,7 @@ class ActionEngine:
         run.log.status = "success"
         run.log.effects = effects
 
-    def _notify(
+    async def _notify(
         self,
         action: Mapping[str, Any],
         effect: Mapping[str, Any],
@@ -310,7 +312,7 @@ class ActionEngine:
         if request.trigger_source.startswith("sentinel:"):
             sentinel_id = request.trigger_source.removeprefix("sentinel:")
         elif request.sentinel_match_id is not None:
-            match = self.repo.match(request.sentinel_match_id)
+            match = await self.repo.match(request.sentinel_match_id)
             sentinel_id = str(match.sentinel_id) if match is not None else None
         self.db.add(
             OntologyNotificationRecord(
@@ -370,7 +372,7 @@ class ActionEngine:
             )
         )
 
-    def _create_object(
+    async def _create_object(
         self,
         effect: Mapping[str, Any],
         writer: FactWriter,
@@ -389,7 +391,7 @@ class ActionEngine:
             properties[primary] = f"act-{log_id}"
         identity = snap.primary_key_identity({primary: properties[primary]})
         key = snap.instance_key(self.ontology_id, type_id, identity)
-        if self.repo.instance(self.ontology_id, key) is not None:
+        if await self.repo.instance(self.ontology_id, key) is not None:
             raise ValueError(f"主键 {properties[primary]} 的实例已存在")
         computed = compute_derived(object_type, properties, self.functions, self.now)
         record = OntologyObjectInstanceRecord(
@@ -404,7 +406,7 @@ class ActionEngine:
             external_id=None,
         )
         self.db.add(record)
-        self.db.flush()
+        await self.db.flush()
         writer.extend(
             property_facts(
                 subject_key=key,
@@ -420,7 +422,7 @@ class ActionEngine:
         )
         return record
 
-    def _create_link(
+    async def _create_link(
         self,
         effect: Mapping[str, Any],
         target: OntologyObjectInstanceRecord | None,
@@ -445,7 +447,7 @@ class ActionEngine:
             other = target
         else:
             value = effect.get("new_value")
-            other = self.repo.instance(self.ontology_id, str(value)) if value else None
+            other = await self.repo.instance(self.ontology_id, str(value)) if value else None
             if other is None and value:
                 other_type = str(link_type.get("target_object_type_id"))
                 object_type = self.object_types.get(other_type) or {}
@@ -453,7 +455,7 @@ class ActionEngine:
                 key = snap.instance_key(
                     self.ontology_id, other_type, snap.primary_key_identity({primary: value})
                 )
-                other = self.repo.instance(self.ontology_id, key)
+                other = await self.repo.instance(self.ontology_id, key)
         if other is None:
             raise ValueError("关系的另一端实例不存在")
         source_record, target_record = target, other
@@ -465,7 +467,7 @@ class ActionEngine:
             source_record.instance_key,
             target_record.instance_key,
         )
-        if self.repo.links_by_keys(self.ontology_id, [key]):
+        if await self.repo.links_by_keys(self.ontology_id, [key]):
             return
         self.db.add(
             OntologyLinkInstanceRecord(
@@ -492,7 +494,7 @@ class ActionEngine:
             )
         )
 
-    def _delete_links(
+    async def _delete_links(
         self,
         effect: Mapping[str, Any],
         target: OntologyObjectInstanceRecord | None,
@@ -508,7 +510,7 @@ class ActionEngine:
         condition = str(effect.get("condition") or "").strip()
         own = {**dict(target.properties or {}), **dict(target.computed or {})}
         deleted: list[str] = []
-        for link in self.repo.links_touching([target.id]):
+        for link in await self.repo.links_touching([target.id]):
             if str(link.link_type_id) != type_id:
                 continue
             if condition:
@@ -517,7 +519,7 @@ class ActionEngine:
                     if link.source_instance_id == target.id
                     else link.source_instance_id
                 )
-                other = self.repo.instance_by_id(other_id)
+                other = await self.repo.instance_by_id(other_id)
                 if other is None:
                     raise ValueError(f"删除条件无法读取链接目标实例: {other_id}")
                 scope = {
@@ -548,7 +550,7 @@ class ActionEngine:
                     caused_by=caused_by,
                 )
             )
-            self.db.delete(link)
+            await self.db.delete(link)
         return {
             "description": f"{effect.get('description') or '解除关系'} × {len(deleted)}",
             "old_value": len(deleted),

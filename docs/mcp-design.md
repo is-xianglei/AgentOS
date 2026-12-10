@@ -117,11 +117,10 @@ MCP 接入不新开架构，只是在 harness 这个六边形上新增一个驱�
 - `mcp_server/` 是普通 feature 包，遵守 API → Service → Repository。它只做持久化和业务规则，
   不导入 SDK，也不导入 `harness.adapters`；需要网络的用例由应用层的 `McpAdminService` 编排。
 - `McpAdminService` 经 `McpServerRegistry` 端口读写 server 配置。实现是 `mcp_server/actions.py` 的
-  `McpServerGatewayRegistry`：每个方法经请求的工作单元网关执行 `mcp_server/service.py` 末尾的一个事务脚本
-  （docs/short-transaction-design.md §18 第 10 步）。设这个端口是为了让应用层测试可以换成内存替身。
-- 适配器 `McpToolProvider` 不持有回合的数据库会话：每回合解析时，经组装根注入的独立网关执行读脚本
-  `list_usable_servers` 读配置和凭证，读完事务即结束，不占用回合的事务。
-  这和 `BuiltinMemoryProvider` 不同，后者直接用调用方传进来的 db。
+  `McpServerGatewayRegistry`，它使用当前请求的 `AsyncSession` 调用 `mcp_server/service.py` 中的服务操作，
+  请求依赖负责提交或回滚。设这个端口是为了让应用层测试可以换成内存替身。
+- 适配器 `McpToolProvider` 使用回合执行传入的 `AsyncSession`。每回合解析时，`McpServerCatalog` 通过
+  `list_usable_servers` 读取配置和凭证，并沿用该执行会话。
 
 ## 3. 领域层（harness/domain）
 
@@ -378,16 +377,15 @@ class McpServerSource(Protocol):
     """按身份列出可用 server 配置与凭证的窄接口，M1b 由 mcp_server 域实现。
 
     返回 scope 所在工作区已启用的共享 server，加上 scope.user_id 本人的私有 server；
-    server_id 一律非空。实现自己开短数据库会话，读完即关，不占用回合的事务。
+    server_id 一律非空。实现使用回合执行传入的 `AsyncSession`。
     """
 
-    async def list_servers(self, scope: ToolScope) -> Sequence[McpServerEntry]: ...
+    async def list_servers(self, db: AsyncSession, scope: ToolScope) -> Sequence[McpServerEntry]: ...
 ```
 
   放在应用层而不是适配层：mcp_server 域不能导入 `harness.adapters`（12.1 节），而它要满足这个协议、构造 `McpServerEntry`。
-  实现是 `mcp_server/actions.py` 的 `McpServerCatalog`，每次经不属于任何执行的网关执行一个读脚本（第 10 步前半起，
-  不再经 run_sync 转发给绑定会话的 `McpServerService`）。第 2 节说的「经 `session_factory` 开短会话」由网关负责，
-  适配器只认这个协议。
+  实现是 `mcp_server/actions.py` 的 `McpServerCatalog`，使用调用方的 `AsyncSession` 调用 `McpServerService`，
+  不创建或管理会话，适配器只认这个协议。
 
 M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：
 - `McpServerConnector` 新增五个抽象方法：`begin_oauth(config, *, workspace_id, user_id) -> str`；
@@ -396,11 +394,12 @@ M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：
   返回值不是上文的 `int` 而是 `McpOAuthGrant(server_id, config_rev, token)`：连接器只做网络动作，token 由 registry 写进请求事务；
   `refresh_oauth_snapshot(config, user_id, token) -> bool`（授权成功后拉清单回写快照）；`forget_user(server_id, user_id)`（撤销后本进程缓存作废）。
 - 新增两个端口：
-  - `McpOAuthStore`（`Protocol`）：`get_client` / `save_client` / `get_token` /
-    `refresh_token_leased(server_id, user_id, stale_access_token, refresh)` / `invalidate_token(server_id, user_id, access_token) -> bool` /
-    `record_tools_snapshot(server_id, config_rev, tools) -> bool`。实现是 `mcp_server/actions.py` 的
-    `McpOAuthCatalog(uow: DetachedUnitOfWork, *, refresh_timeout, lease_owner)`，经不属于任何执行的工作单元网关（组装根 `detached_unit_of_work`，脚本直接返回值）
-    每次调用开独立短事务并提交；适配器只认这个协议。刷新租约见 8.2 节第 2 条。
+  - `McpOAuthStore`（`Protocol`）：`get_client(db, server_id)` / `save_client(db, server_id, client)` /
+    `get_token(db, server_id, user_id)` / `refresh_token_leased(db, server_id, user_id, stale_access_token, refresh)` /
+    `invalidate_token(db, server_id, user_id, access_token)` / `record_tools_snapshot(db, server_id, config_rev, tools)`。
+    实现是 `mcp_server/actions.py` 的
+    `McpOAuthCatalog(*, refresh_timeout, lease_owner)`，各方法接收调用方的 `AsyncSession`，由调用方控制事务；
+    适配器只认这个协议。刷新流程见 8.2 节第 2 条。
   - `OAuthStateStore`（ABC）：`put(state, pending, *, ttl_seconds)`、`take(state)`（一次性读删）、`aclose()`。实现见 8.2 节末尾。
 - `McpServerRegistry` 新增 `require_oauth_server` / `save_oauth_token` / `revoke_oauth_token`（签名见第 7 节 M3 落地）。
 - 领域值类型放在新模块 `harness/domain/mcp_oauth.py`：`McpOAuthToken`（凭证字段不进 repr，`payload()` 即落库形状）、`McpOAuthClient`、
@@ -409,11 +408,10 @@ M3 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_oauth.py`）：
   `McpServerEntry` 新增 `oauth_token`（repr 不输出），`McpProbeResult` 新增 `tools_listed` 与工厂 `metadata_only()`，`McpServerView` 新增 `oauth`。
 
 M1b 落地（`harness/app/mcp_port.py`、`harness/domain/mcp_config.py`）：
-- **`McpServerSource` 的生产实现**是 `mcp_server/actions.py` 的 `McpServerCatalog(uow)`：每次 `list_servers(scope)`
-  经不属于任何执行的网关执行读脚本 `list_usable_servers`（调 `McpServerService.list_usable`）读配置与凭证。放在 mcp_server 包而不是
-  组装根旁边：它只依赖本域脚本和应用层端口，不碰适配器；组装根只负责注入网关。
-- **`McpServerRegistry`** 是 `Protocol`，实现是 `mcp_server/actions.py` 的 `McpServerGatewayRegistry(uow)`：每个方法经请求的网关
-  执行一个事务脚本（docs/short-transaction-design.md §18 第 10 步），探测在两次工作单元之间、不持有事务。工作区和当前用户按参数传入，
+- **`McpServerSource` 的生产实现**是 `mcp_server/actions.py` 的 `McpServerCatalog()`：`list_servers(db, scope)` 使用回合执行传入的 `AsyncSession`，调用 `list_usable_servers` 读取配置与凭证。
+  放在 mcp_server 包而不是组装根旁边：它只依赖本域 Service 和应用层端口，不碰适配器。
+- **`McpServerRegistry`** 是 `Protocol`，实现是 `mcp_server/actions.py` 的 `McpServerGatewayRegistry(db)`：每个方法
+  使用当前请求的 `AsyncSession` 调用 MCP 服务操作。探测期间请求会话仍由请求依赖管理。工作区和当前用户按参数传入，
   与仓库里其他 Service 的写法一致；看不到的 server（别人的私有 server、别的工作区、已删除、普通成员眼里停用的共享 server）一律 404：
 
 ```python
@@ -531,8 +529,8 @@ class TurnToolResolver:
 
 管理接口的顺序固定为：先在库里校验角色和重名（读脚本），再做网络探测，最后写库（写脚本，按 `config_rev` 条件写回）。
 
-- 探测包括建连和翻页拉取工具清单，整体用 `mcp_probe_timeout_seconds` 设上限。第 10 步起探测夹在两次工作单元之间，
-  期间不持有事务（初稿让请求事务空闲挂着跨过探测，docs/short-transaction-design.md §5.6 改掉了）。
+- 探测包括建连和翻页拉取工具清单，整体用 `mcp_probe_timeout_seconds` 设上限。管理入口按「读取配置 → 探测 → 写入结果」执行，
+  读写使用同一个请求 `AsyncSession`。
 - 和 HugAgentOS 一样，探测成功之后才写库，失败的探测不会留下半条配置。
 - 「先查重名 → 探测 → 写库」之间存在并发竞态：两个请求可能都通过了重名检查。
   最后由部分唯一索引兜底，Service 捕获 `IntegrityError` 后转成 `AgentException.message("server_key 已被占用", status_code=409)`，
@@ -572,9 +570,8 @@ class McpAdminService:
     **M1c 已补**：`McpServerConnector.drop_cached_tools(server_id)`（`McpConnector` 转给 `McpRuntime.drop_cached_tools`），
     `refresh_tools` 探测成功后调用，失败时不调用；仍不改 `config_rev`、不让连接失效。只作用于本进程，其他实例照旧按 TTL 过期。实现见 5.3 节末尾。
   - 停用状态下改地址也会探测，不留「重新启用时从没验证过新地址」的口子。
-- 写脚本先给 server 行加锁（`SELECT ... FOR UPDATE`），同一个 server 的写因此串行执行。第 10 步起 `load_for_write` 是读脚本、
-  不加锁（探测在两次工作单元之间，不持有事务）；`apply_update` 与 `record_probe` 在锁内核对 `config_rev` 与计划或探测所依据的
-  版本是否一致，不一致报 409「MCP server 配置已被修改，请刷新后重试」，不覆盖对方的改动。
+`load_for_write` 读取 server 和 `config_rev`；探测完成后，`apply_update` 与 `record_probe` 在写入时锁定 server 行，
+  核对配置版本与计划或探测所依据的版本是否一致。不一致报 409「MCP server 配置已被修改，请刷新后重试」，不覆盖对方的改动。
 - 私有 server 的上限查两次：`prepare_create` 先查一次，写库时在按用户的事务级咨询锁 `pg_advisory_xact_lock(0x4D435053 /* "MCPS" */, user_id)` 里再查一次，
   防止同一用户的并发请求越过上限。共享 server 的角色在写库时也重新查一次，因为探测可能持续数十秒。
 
@@ -1029,7 +1026,7 @@ MCP 工具**不进** `tools` 表。这张表是全局的，`tool_key` 和 `runti
 - 恢复路径 `_produce_resume` 同样在 `_configure_agent` 之前解析。WorkflowRuntime 在自己的执行体开头解析一次，全部成员共用这一份结果
   （M0b 调整：WorkflowRuntime 的解析推迟到 M2，本阶段 Workflow 成员一律只用平台工具，见第 13 节；M2 已按原设计接入，见本节「传给子代理、队友、委派」）。
 - 请求路径里保存人工响应的 `prepare_interaction_response` 同样不解析，用 `platform_only`，与 `start` 一致。
-  （短事务第 8 步起：决定由 `runtime/scripts/interaction.py` 的决定脚本记录，按平台工具集校验改参，不解析作用域工具；
+  （当前决定操作由 `runtime/operations/interaction.py` 记录，按平台工具集校验改参，不解析作用域工具；
   恢复改由调度器认领已决定的回合后的执行体 `_produce_interaction` 在 `_configure_agent` 之前解析，`_produce_resume`、
   `prepare_interaction_response` 删除。）
 
@@ -1097,7 +1094,7 @@ MCP 工具**不进** `tools` 表。这张表是全局的，`tool_key` 和 `runti
   `AgentException.message(..., status_code=422)`。判断依据是载荷里的标志，不是工具名前缀；检查也不放在路由层，
   这样不会碰到 agent_service 黄金测试替身化的路由依赖。
 - 内置工具的载荷不变，`can_update_input` 仍为 True。要支持修改 MCP 工具的参数，需要把校验推迟到后台恢复时再做，这一项列入 M4。
-- 短事务第 8 步起这项检查与全局「始终允许」的角色核对移到决定脚本的 `normalize_decision`（`runtime/scripts/interaction.py`），
+- 这项检查与全局「始终允许」的角色核对由 `normalize_decision`（`runtime/operations/interaction.py`）完成，
   判断依据仍是已落库的请求载荷；「始终允许」规则改由执行体核对路由快照之后、执行已批准调用之前写入（`grant_always_allow`）。
 - M1c 落地：`_build_payload` 按 `configuration.policies.source_of(name)`（`ToolSet.source_of`）判断，来源非 None 时 `tool` 里多一个 `source`，
   `can_update_input = source is None`。`_normalize_response(request, kind, response_payload)` 改为接收 `save_response` 已读出的请求，不再多查一次库；
@@ -1144,7 +1141,7 @@ MCP 工具**不进** `tools` 表。这张表是全局的，`tool_key` 和 `runti
 `tools_snapshot` 的来源：
 - 静态请求头或无认证的 server，由管理员探测时写入；
 - OAuth server 的管理员探测不带 token（8.4 节），拿不到工具清单。所以每当有用户授权成功或者回合解析成功时，
-  只要清单和快照不一致，就由 `McpServerService.record_tools_snapshot` 在独立短事务里回写快照，
+  只要清单和快照不一致，就由 `McpServerService.record_tools_snapshot` 使用当前 `AsyncSession` 回写快照，
   内容只有工具元数据，不含任何用户数据。快照为空时，权限规则改为按 server 前缀校验（9.1 节）。
 
 **`mcp_server_secrets`**：静态请求头，一个 server 一行。
@@ -1253,7 +1250,7 @@ M3 落地（`mcp_server/`，迁移 `alembic/versions/0034_mcp_oauth.py`，revisi
   - 普通索引 `server_id`、`user_id`、`is_deleted`；外键 `server_id → mcp_servers` CASCADE、`user_id → users` CASCADE。
 - 迁移在开发库上执行过 `upgrade head` → `downgrade -1` → `upgrade head`；用 alembic 的 `compare_metadata` 比较，库表结构与 ORM 无差异。
 - 写法：客户端注册与 token 变更都是软删旧行再插新行，有效行始终只有一行（同 `mcp_server_secrets`）。
-- `McpServerService` 新增的方法（前三个是 `McpServerRegistry`，走请求事务；其余由 `McpOAuthCatalog` 经网关在独立短事务里调用，事务脚本在 `mcp_server/service.py` 末尾）：
+- `McpServerService` 新增的方法（前三个由 `McpServerRegistry` 使用请求会话调用；其余由 `McpOAuthCatalog` 使用调用方会话调用）：
 
 | 方法 | 规则 |
 |---|---|
@@ -1403,19 +1400,17 @@ M3 开始时先做一次 spike，确认具体能复用哪些函数，结论回�
    - 收到 401 就刷新一次再重发；刷新也失败，就返回 401。适配器把它映射成 `auth_required`（5.4 节）。
      这里不发起完整授权，因为服务端不能替用户打开浏览器。
    - 收到 403 `insufficient_scope`（step-up）同样映射成 `auth_required`，提示用户重新授权更大的 scope。
-2. **刷新租约**（M3 原为持行锁跨 HTTP，docs/short-transaction-design.md §12.1 第 4 步改为租约）：
-   - 不借用回合的会话，也不在任何事务里跨 HTTP。三段：
-     1. 短事务：读 token，库里已不是手里那份（别的实例刷新过）就直接用；否则 CAS 写 `refresh_lease_owner`、
-        `refresh_lease_expires_at`（数据库时钟）后提交。token 行正被别的事务锁着时不等锁（`SKIP LOCKED`），按别人在刷处理；
-     2. 事务外向授权服务器发刷新请求，总时限 `AGENTOS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS`（默认 10 秒），
-        租约时长为它加 5 秒，活着的刷新者不会失租；
-     3. 短事务：按租约持有者与 `version` 条件写回、`version + 1`、清租约；落空（租约被接手、token 已被更新或撤销）丢弃结果、
-        回到第 1 段重读，重读时 token 未变且租约空闲就用已拿到的结果写回，不发第二次刷新请求。授权服务器明确拒绝时同条件软删。
-   - 取不到租约的一方每 200 毫秒重读：持有者写回就用新 token，失联、租约过期就接手；总等待不超过租约时长，超过报 `auth_required`。
-     刷新失败、超时或被取消时放手租约，等待者不必等到期。
+2. **刷新租约**：
+   - OAuth 存储沿用调用方的 `AsyncSession`，租约写入、刷新请求和条件写回都由该会话承载。数据库事务会保持打开，直到外层请求或后台执行结束：
+     1. 读取 token，库里已不是手里那份（别的实例刷新过）就直接用；否则 CAS 写 `refresh_lease_owner` 和
+        `refresh_lease_expires_at`。token 行正被别的事务锁着时不等锁（`SKIP LOCKED`），按别人在刷新处理；
+     2. 在外层事务结束前向授权服务器发刷新请求，总时限 `AGENTOS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS`（默认 10 秒）；
+     3. 按租约持有者与 `version` 条件写回、`version + 1`、清租约。写回落空时重读当前 token；授权服务器明确拒绝时同条件软删。
+   - 竞争中的调用每 200 毫秒重读。首个事务提交后，其他调用会看到新 token；首个事务回滚后，其他调用可以重新竞争。等待超过租约时长会报 `auth_required`。
+     刷新失败、超时或被取消时，外层事务回滚并释放行锁。
    - 职责划分：租约与条件写的 SQL 放在 mcp_server 的 Repository；刷新的 HTTP 请求由适配器以回调形式传给
      `McpOAuthStore.refresh_token_leased(server_id, user_id, stale_access_token, refresh)`。mcp_server 域自己不做网络 I/O。
-   - 新 token 必须落库，不能随回合回滚而丢：授权服务器那边旧的 refresh_token 可能已经失效。
+   - token 更新和调用方事务同进退。若执行后续失败导致回滚，授权服务器已轮换的 refresh_token 可能已失效，用户需要重新授权。
    - 串行是为了防止多个实例同时用同一个 refresh_token 刷新，被授权服务器当成重放攻击而吊销整组授权（LibreChat #15977）。
    - 提前刷新：回合开始解析工具时，如果离过期不到 `mcp_oauth_refresh_skew_seconds`（默认 300），就主动刷新，
      并加 0～30 秒的随机抖动，避免大量用户同时到期时集中刷新（LibreChat #12802）。
@@ -1459,8 +1454,7 @@ M3 开始时先做一次 spike，确认具体能复用哪些函数，结论回�
   （`application_type="web"`、`token_endpoint_auth_method="none"`；授权服务器另行签发 secret 时按它返回的方法认证）。注册信息写入 `mcp_oauth_clients`。
   CIMD 文档由后端 `GET /api/mcp/oauth/client-metadata.json` 发布（不鉴权，只有公开的客户端元数据），经前端同域的 `/api` 代理对外。
 - **`McpTokenAuth(httpx2.Auth)`**：按 token 来源构造；`TokenCell` 是本进程里一个 `(server, config_rev, 用户)` 的 token 缓存，同一身份的连接共用，
-  内部 `asyncio.Lock` 让本进程内的刷新只做一次。授权完成后拉快照用 `GrantedToken`：只用刚换到的 token，不读库、不刷新
-  （那时请求事务持有本人旧 token 行的锁，刷新路径不能在它里面走）。认证插件**不抛异常**（spike 实测，见上），没有 token 时不带 `Authorization` 照常发出，
+  内部 `asyncio.Lock` 让本进程内的刷新只做一次。授权完成后拉快照用 `GrantedToken`：只用刚换到的 token，不读库、不刷新。认证插件**不抛异常**（spike 实测，见上），没有 token 时不带 `Authorization` 照常发出，
   401 与 403 `insufficient_scope` 的结论写进 contextvar `AuthOutcome`（`track_auth()` 上下文），调用方据此映射。
 - **回合解析**（`McpToolProvider._list_oauth_server`）：`McpServerEntry.oauth_token` 为 None（从未授权、已撤销或已失效）就丢掉本进程缓存、不发请求，
   记 `auth_required` fault；否则用它预置 `TokenCell`，离过期不到 `refresh_skew_seconds + jitter()` 就先刷新，`jitter` 是
@@ -1626,11 +1620,10 @@ M3 落地（`mcp_server/api.py`、`mcp_server/schemas.py`）：
   `expired` 表示已过期且没有 refresh_token；有 refresh_token 的过期 token 仍算 `authorized`（下一回合会自动刷新）。
 - `McpAdminService` 新增 `begin_oauth(server_id) -> str`、`complete_oauth(callback) -> McpServerView`、`revoke_oauth(server_id) -> bool`。编排：
   - 发起：`registry.require_oauth_server` → `connector.begin_oauth`；
-  - 完成：`connector.complete_oauth(config_for=registry.require_oauth_server)` → `registry.save_oauth_token`（请求事务）→ `connector.forget_user` →
-    `connector.refresh_oauth_snapshot`（独立短事务）；
+  - 完成：`connector.complete_oauth(config_for=registry.require_oauth_server)` → `registry.save_oauth_token`（请求会话）→ `connector.forget_user` →
+    `connector.refresh_oauth_snapshot`（沿用调用方会话）；
   - 撤销：`registry.revoke_oauth_token` → `connector.forget_user`。
-- `save_oauth_token` 不给 server 行加锁：随后的快照回写在独立短事务里要 `FOR UPDATE SKIP LOCKED` 这一行，请求事务持锁会让它一直跳过。
-  授权期间 server 被改的竞态由 `config_rev` 核对兜底。
+- 快照回写按 `config_rev` 条件更新，授权期间 server 被修改时不覆盖新配置。
 - 别人的私有 server：三个接口都经 `require_oauth_server` / `revoke_oauth_token` 的可见性规则，一律 404「MCP server 不存在」；
   完成接口的 state 若属于别人，先在 `require_owner` 处 403，state 同时作废。
 
@@ -1697,8 +1690,8 @@ M1b 落地（`harness/bootstrap.py`、`main.py`）：
 
 M3 落地（`harness/bootstrap.py`）：
 - `mcp_runtime()` 额外装配 `oauth=McpOAuth(http=同一个 McpHttpFactory, store=McpOAuthCatalog(...), states=mcp_oauth_state_store,
-  settings=OAuthClientSettings(public_base_url, refresh_skew_seconds))`。store 经 short-transaction-design §18 第 4 步改为
-  `McpOAuthCatalog(detached_unit_of_work(AsyncSessionLocal), refresh_timeout=mcp_oauth_refresh_timeout_seconds, lease_owner=new_lease_owner)`。`states` 传的是工厂函数：只有发起或完成授权时才连 Redis。
+  settings=OAuthClientSettings(public_base_url, refresh_skew_seconds))`。`McpOAuthCatalog` 不创建会话，OAuth 操作使用调用方传入的 `AsyncSession`。
+  `states` 传的是工厂函数：只有发起或完成授权时才连 Redis。
 - `mcp_oauth_state_store()`（`@cache`）与 `close_mcp_runtime()` 见 8.2 节 M3 落地。`main.py` 的 lifespan 不用改。
 
 ### 10.3 落库与事件
@@ -1726,9 +1719,8 @@ M1c 落地（迁移 `alembic/versions/0032_tool_calls_source.py`，revision `003
   **M2 已补**：子代理与队友的 `TurnEventAssembler` 传 `source_of=policies.source_of`（本次执行的策略全集），
   `_emit_tool_result` 新增关键字参数 `source`，`_execute_tool_calls` 按 `policies.source_of(name)` 填，被拒、预算耗尽的结果同样带。
   `tool_calls.source` 不用改：子代理网关的 `ToolService` 本来就用策略全集 `policies` 作 `policy_source`，`start_call` 照常写入。
-  **落库水位修正后**：lead 与队友的 tool_result 改由结果行的写脚本给出（`runtime/scripts/calls.py` 的 `result_events`），来源取
-  记录里的 `LedgerCall.source`（同样按策略全集查），执行者不再另发；子代理没有结果行，照旧由 `emit_tool_result` 发出
-  （docs/short-transaction-design.md §13.2）。
+  **落库水位修正后**：lead 与队友的 tool_result 改由结果行的写脚本给出（`runtime/operations/calls.py` 的 `result_events`），来源取
+  记录里的 `LedgerCall.source`（同样按策略全集查），执行者不再另发；子代理没有结果行，照旧由 `emit_tool_result` 发出。
 
 ## 11. 配置项
 
@@ -2075,8 +2067,8 @@ OAuth 在 M3（均已实现）。
 Agent 绑定接口按 `tools_snapshot` 校验白名单原名（本期不校验，不存在的原名只是匹配不到）；Agent 导出导入一并设计 MCP 绑定（14 节已搁置）。
 
 **M3 已实现**（2026-11-13）：spike 结论回写在 8.2 节；`mcp_oauth_clients`、`mcp_oauth_tokens` 两张表与迁移 `0034_mcp_oauth`；
-`McpServerService` 的 OAuth 方法与 `McpOAuthCatalog`（`McpOAuthStore` 的实现，自开短事务）；`harness/domain/mcp_oauth.py`；
-`harness/adapters/mcp/oauth.py`（两个半程、`McpTokenAuth`、`TokenCell`、刷新回调；持锁刷新已由 short-transaction-design §18 第 4 步改为刷新租约）与 `oauth_state.py`（Redis / 进程内 state 存储）；
+`McpServerService` 的 OAuth 方法与 `McpOAuthCatalog`（`McpOAuthStore` 的实现，复用调用方会话）；`harness/domain/mcp_oauth.py`；
+`harness/adapters/mcp/oauth.py`（两个半程、`McpTokenAuth`、`TokenCell`、刷新回调与刷新租约）与 `oauth_state.py`（Redis / 进程内 state 存储）；
 回合解析的 `auth_required` fault、提前刷新与快照回写；调用中 401 映射「需要重新授权」并标记失效；OAuth server 的探测只查元数据；
 三个 OAuth 接口、CIMD 文档接口与列表里的授权状态；`AGENTOS_PUBLIC_BASE_URL`、`AGENTOS_MCP_OAUTH_REFRESH_SKEW_SECONDS`。
 签名回写在 4.1、5.4、第 7 节、8.2～8.4、10.1、10.2、第 11 节、12.2、12.3。与设计不一致之处见第 14 节待定事项 2～5。

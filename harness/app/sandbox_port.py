@@ -3,7 +3,7 @@
 实现在 harness/adapters/sandbox（cube、host），只有组装根实例化；替身在 tests/fixtures/fake_sandbox_driver.py。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
@@ -26,12 +26,12 @@ from harness.domain.sandbox import (
 from harness.domain.tool import ShellAccess, ToolCallKey
 
 if TYPE_CHECKING:
-    from harness.app.uow_port import RunFence, UnitOfWork
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @dataclass(frozen=True)
 class SandboxCallScope:
-    """一次工具调用的沙箱作用域：会话身份、运行档位、本执行的网关与围栏、这次调用的账本键（没有根运行时为 None）。"""
+    """一次工具调用的沙箱作用域：会话身份、数据库会话、运行档位与这次调用的账本键。"""
 
     session_id: int
     workspace_id: int | None
@@ -39,8 +39,7 @@ class SandboxCallScope:
     profile: str | None
     access: ShellAccess
     tmp_root: str | None
-    uow: UnitOfWork
-    fence: RunFence | None
+    db: AsyncSession
     call: ToolCallKey | None
 
 

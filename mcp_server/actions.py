@@ -1,21 +1,12 @@
-"""mcp_server 域对 harness 端口的生产实现（动作层，docs/short-transaction-design.md §3.1）。
-
-数据层 McpServerService 是同步的，应用层端口是 async 的，这里的转发器把两者接起来，每次调用都经不属于任何执行的
-工作单元网关执行 mcp_server/service.py 末尾的一个事务脚本（独立短事务）：
-- McpServerCatalog（McpServerSource）：每回合读 server 配置、凭证与当前用户的 OAuth token，只读；
-- McpOAuthCatalog（McpOAuthStore）：OAuth 适配器读写客户端注册与 token；刷新持租约，HTTP 在事务之外（§12.1）；
-- McpServerGatewayRegistry（McpServerRegistry）：McpAdminService 的 server 配置读写，探测在两次工作单元之间，
-  写回按 config_rev 条件写。
-
-读写规则仍归 McpServerService，这里只负责事务的划分与等待。
-"""
+"""mcp_server 域对 harness 端口的生产实现。"""
 
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from core.errors import AgentException
-from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.mcp import (
     McpProbeResult,
     McpServerConfig,
@@ -60,54 +51,42 @@ class McpTokenRefreshTimeout(AgentException):
 class McpServerCatalog:
     """按回合身份列出可用 server 的配置与凭证，结构化满足 harness/app/mcp_port.py 的 McpServerSource。"""
 
-    def __init__(self, uow: DetachedUnitOfWork) -> None:
-        self._uow = uow
-
-    async def list_servers(self, scope: ToolScope) -> Sequence[McpServerEntry]:
-        """已启用的共享 server 加上 scope.user_id 本人的私有 server；一个读脚本，不占用回合的事务。"""
-        return await self._uow.read(
-            mcp_scripts.list_usable_servers, scope.workspace_id, scope.user_id
-        )
+    async def list_servers(self, db: AsyncSession, scope: ToolScope) -> Sequence[McpServerEntry]:
+        """已启用的共享 server 加上 scope.user_id 本人的私有 server。"""
+        return await mcp_scripts.list_usable_servers(db, scope.workspace_id, scope.user_id)
 
 
 class McpOAuthCatalog:
-    """OAuth 客户端注册与 token 的读写，结构化满足 harness/app/mcp_port.py 的 McpOAuthStore。
-
-    不借用回合或请求的事务：每次调用经网关开独立短事务并当场提交。刷新换来的新 token 必须落库，授权服务器那边
-    旧的 refresh_token 可能已经作废，不能随回合回滚而丢。调用方即使处在外层事务里（回合、请求），这里的短事务
-    也在另一条连接上，彼此不等待；外层事务不持有 token 行锁（回合事务不写 token 表，完成授权的请求拉快照时不走
-    刷新路径），取租约也不等行锁（见 McpServerService.claim_token_refresh）。
-    """
+    """OAuth 客户端注册与 token 的持久化，复用调用方的异步数据库会话。"""
 
     def __init__(
         self,
-        uow: DetachedUnitOfWork,
         *,
         refresh_timeout: float,
         lease_owner: Callable[[], str],
     ) -> None:
-        self._uow = uow
         self._refresh_timeout = refresh_timeout
         self._lease_seconds = refresh_timeout + REFRESH_LEASE_MARGIN_SECONDS
         self._lease_owner = lease_owner
 
-    async def get_client(self, server_id: int) -> McpOAuthClient | None:
-        return await self._uow.read(read_oauth_client, server_id)
+    async def get_client(self, db: AsyncSession, server_id: int) -> McpOAuthClient | None:
+        return await read_oauth_client(db, server_id)
 
-    async def save_client(self, server_id: int, client: McpOAuthClient) -> None:
-        await self._uow.write(write_oauth_client, server_id, client)
+    async def save_client(self, db: AsyncSession, server_id: int, client: McpOAuthClient) -> None:
+        await write_oauth_client(db, server_id, client)
 
-    async def get_token(self, server_id: int, user_id: int) -> McpOAuthToken | None:
-        return await self._uow.read(read_oauth_token, server_id, user_id)
+    async def get_token(self, db: AsyncSession, server_id: int, user_id: int) -> McpOAuthToken | None:
+        return await read_oauth_token(db, server_id, user_id)
 
     async def refresh_token_leased(
         self,
+        db: AsyncSession,
         server_id: int,
         user_id: int,
         stale_access_token: str,
         refresh: McpTokenRefresh,
     ) -> McpOAuthToken | None:
-        """持刷新租约刷新：短事务取租约 → 事务外调 refresh → 短事务按租约条件写回（§12.1）。
+        """持刷新租约刷新：取租约后在事务之外调用 refresh，再按租约条件写回。
 
         库里已不是 stale_access_token 就直接返回库里的（没有有效 token 返回 None）；别人持租约时每 200 毫秒重读，
         持有者写回就用新 token，持有者失联、租约过期就接手，总等待不超过租约时长，超过抛 McpTokenRefreshTimeout。
@@ -120,8 +99,8 @@ class McpOAuthCatalog:
         exchanged = False
         refreshed: McpOAuthToken | None = None
         while True:
-            claim = await self._uow.write(
-                claim_oauth_refresh,
+            claim = await claim_oauth_refresh(
+                db,
                 server_id,
                 user_id,
                 stale_access_token,
@@ -140,13 +119,14 @@ class McpOAuthCatalog:
                 await asyncio.sleep(min(REFRESH_POLL_SECONDS, remaining))
                 continue
             if not exchanged:
-                refreshed = await self._exchange(claim.lease, refresh)
+                refreshed = await self._exchange(db, claim.lease, refresh)
                 exchanged = True
-            if await self._uow.write(finish_oauth_refresh, claim.lease, refreshed):
+            if await finish_oauth_refresh(db, claim.lease, refreshed):
                 return refreshed
 
     async def _exchange(
         self,
+        db: AsyncSession,
         lease: TokenRefreshLease,
         refresh: McpTokenRefresh,
     ) -> McpOAuthToken | None:
@@ -155,20 +135,20 @@ class McpOAuthCatalog:
             async with asyncio.timeout(self._refresh_timeout):
                 return await refresh(lease.token)
         except TimeoutError as exc:
-            await self._release(lease)
+            await self._release(db, lease)
             raise McpTokenRefreshTimeout.message(
                 "刷新 MCP 授权超时",
                 {"server_id": lease.server_id},
             ) from exc
         except BaseException:
-            # 含取消：网关把放手这个工作单元跑完再重抛取消，等待者不必等到租约过期。
-            await self._release(lease)
+            # 含取消：释放租约后再重抛取消，等待者不必等到租约过期。
+            await self._release(db, lease)
             raise
 
-    async def _release(self, lease: TokenRefreshLease) -> None:
+    async def _release(self, db: AsyncSession, lease: TokenRefreshLease) -> None:
         """放手失败只记日志：租约到期后照样可以被接手，不能用它盖掉刷新本身的异常。"""
         try:
-            await self._uow.write(release_oauth_refresh, lease)
+            await release_oauth_refresh(db, lease)
         except Exception as exc:  # noqa: BLE001  见上
             logger.warning(
                 "MCP OAuth 刷新租约放手失败，等它到期，server_id=%s，错误类型=%s",
@@ -177,9 +157,11 @@ class McpOAuthCatalog:
                 extra={"mcp_server_id": lease.server_id, "user_id": lease.user_id},
             )
 
-    async def invalidate_token(self, server_id: int, user_id: int, access_token: str) -> bool:
-        return await self._uow.write(
-            expire_oauth_token,
+    async def invalidate_token(
+        self, db: AsyncSession, server_id: int, user_id: int, access_token: str
+    ) -> bool:
+        return await expire_oauth_token(
+            db,
             server_id,
             user_id,
             access_token,
@@ -187,40 +169,32 @@ class McpOAuthCatalog:
 
     async def record_tools_snapshot(
         self,
+        db: AsyncSession,
         server_id: int,
         config_rev: int,
         tools: Sequence[McpToolSummary],
     ) -> bool:
-        return await self._uow.write(write_tools_snapshot, server_id, config_rev, tools)
+        return await write_tools_snapshot(db, server_id, config_rev, tools)
 
 
 class McpServerGatewayRegistry:
-    """server 配置读写，结构化满足 harness/app/mcp_port.py 的 McpServerRegistry。
+    """MCP 管理入口在当前请求会话中读写 server 配置。"""
 
-    每个方法经不属于任何执行的工作单元网关执行一个事务脚本，校验与规则都在数据层；探测在两次调用之间，不持有事务。
-    """
-
-    def __init__(self, uow: DetachedUnitOfWork) -> None:
-        self._uow = uow
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
 
     async def list_servers(self, workspace_id: int, actor_user_id: int) -> list[McpServerView]:
-        return await self._uow.read(mcp_scripts.list_visible_servers, workspace_id, actor_user_id)
+        return await mcp_scripts.list_visible_servers(self._db, workspace_id, actor_user_id)
 
     async def get_server(
-        self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        self, workspace_id: int, actor_user_id: int, server_id: int
     ) -> McpServerView:
-        return await self._uow.read(mcp_scripts.read_server, workspace_id, actor_user_id, server_id)
+        return await mcp_scripts.read_server(self._db, workspace_id, actor_user_id, server_id)
 
     async def prepare_create(
-        self,
-        workspace_id: int,
-        actor_user_id: int,
-        draft: McpServerDraft,
+        self, workspace_id: int, actor_user_id: int, draft: McpServerDraft
     ) -> None:
-        await self._uow.read(mcp_scripts.check_create, workspace_id, actor_user_id, draft)
+        await mcp_scripts.check_create(self._db, workspace_id, actor_user_id, draft)
 
     async def create_server(
         self,
@@ -229,18 +203,15 @@ class McpServerGatewayRegistry:
         draft: McpServerDraft,
         probe: McpProbeResult,
     ) -> McpServerView:
-        return await self._uow.write(
-            mcp_scripts.create_server, workspace_id, actor_user_id, draft, probe
+        return await mcp_scripts.create_server(
+            self._db, workspace_id, actor_user_id, draft, probe
         )
 
     async def load_for_write(
-        self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        self, workspace_id: int, actor_user_id: int, server_id: int
     ) -> McpWritableServer:
-        return await self._uow.read(
-            mcp_scripts.load_server_for_write, workspace_id, actor_user_id, server_id
+        return await mcp_scripts.load_server_for_write(
+            self._db, workspace_id, actor_user_id, server_id
         )
 
     async def apply_update(
@@ -251,12 +222,14 @@ class McpServerGatewayRegistry:
         update: McpServerUpdate,
         probe: McpProbeResult | None,
     ) -> McpServerView:
-        return await self._uow.write(
-            mcp_scripts.apply_server_update, workspace_id, actor_user_id, server_id, update, probe
+        return await mcp_scripts.apply_server_update(
+            self._db, workspace_id, actor_user_id, server_id, update, probe
         )
 
-    async def delete_server(self, workspace_id: int, actor_user_id: int, server_id: int) -> None:
-        await self._uow.write(mcp_scripts.delete_server, workspace_id, actor_user_id, server_id)
+    async def delete_server(
+        self, workspace_id: int, actor_user_id: int, server_id: int
+    ) -> None:
+        await mcp_scripts.delete_server(self._db, workspace_id, actor_user_id, server_id)
 
     async def record_probe(
         self,
@@ -266,41 +239,27 @@ class McpServerGatewayRegistry:
         probe: McpProbeResult,
         base_rev: int,
     ) -> McpServerView:
-        return await self._uow.write(
-            mcp_scripts.record_server_probe,
-            workspace_id,
-            actor_user_id,
-            server_id,
-            probe,
-            base_rev,
+        return await mcp_scripts.record_server_probe(
+            self._db, workspace_id, actor_user_id, server_id, probe, base_rev
         )
 
     async def require_oauth_server(
-        self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        self, workspace_id: int, actor_user_id: int, server_id: int
     ) -> McpServerConfig:
-        return await self._uow.read(
-            mcp_scripts.read_oauth_server, workspace_id, actor_user_id, server_id
+        return await mcp_scripts.read_oauth_server(
+            self._db, workspace_id, actor_user_id, server_id
         )
 
     async def save_oauth_token(
-        self,
-        workspace_id: int,
-        actor_user_id: int,
-        grant: McpOAuthGrant,
+        self, workspace_id: int, actor_user_id: int, grant: McpOAuthGrant
     ) -> McpServerView:
-        return await self._uow.write(
-            mcp_scripts.save_oauth_grant, workspace_id, actor_user_id, grant
+        return await mcp_scripts.save_oauth_grant(
+            self._db, workspace_id, actor_user_id, grant
         )
 
     async def revoke_oauth_token(
-        self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        self, workspace_id: int, actor_user_id: int, server_id: int
     ) -> bool:
-        return await self._uow.write(
-            mcp_scripts.revoke_oauth_grant, workspace_id, actor_user_id, server_id
+        return await mcp_scripts.revoke_oauth_grant(
+            self._db, workspace_id, actor_user_id, server_id
         )

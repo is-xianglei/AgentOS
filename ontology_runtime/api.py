@@ -7,7 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.config import settings
 from core.responses import ApiResponse, ok
 from ontology.actions import cached, invalidate
@@ -105,13 +105,16 @@ def _filters(raw: str | None) -> dict[str, list[Any]]:
 
 @router.get("/{ontology_id}/overview", summary="当前发布总览", response_model=ApiResponse[Json])
 async def overview(
-    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+    ontology_id: int,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     data = await cached(
         "overview",
         (workspace_id, ontology_id),
         settings.ontology_cache_overview_ttl_seconds,
-        lambda: uow.read(governance_scripts.read_overview, workspace_id, ontology_id),
+        lambda: governance_scripts.read_overview(db, workspace_id, ontology_id),
     )
     return ok(data, request)
 
@@ -120,18 +123,16 @@ async def overview(
 async def runtime_summary(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     start: date = Query(),
     end: date = Query(),
+    *, db: DatabaseSession,
 ):
     data = await cached(
         "runtime_summary",
         (workspace_id, ontology_id, start.isoformat(), end.isoformat()),
         settings.ontology_cache_overview_ttl_seconds,
-        lambda: uow.read(
-            governance_scripts.read_runtime_summary, workspace_id, ontology_id, start, end
-        ),
+        lambda: governance_scripts.read_runtime_summary(db, workspace_id, ontology_id, start, end),
     )
     return ok(data, request)
 
@@ -143,13 +144,16 @@ async def runtime_summary(
     "/{ontology_id}/instances/catalog", summary="实例目录", response_model=ApiResponse[Json]
 )
 async def catalog(
-    ontology_id: int, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+    ontology_id: int,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     data = await cached(
         "catalog",
         (workspace_id, ontology_id),
         settings.ontology_cache_ttl_seconds,
-        lambda: uow.read(runtime_scripts.read_catalog, workspace_id, ontology_id),
+        lambda: runtime_scripts.read_catalog(db, workspace_id, ontology_id),
     )
     return ok(data, request)
 
@@ -160,7 +164,6 @@ async def catalog(
 async def list_objects(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     object_type_id: str = Query(max_length=64),
     page: int = Query(default=1, ge=1),
@@ -168,9 +171,10 @@ async def list_objects(
     keyword: str | None = Query(default=None, max_length=200),
     filters: str | None = Query(default=None, max_length=8000),
     source: str | None = Query(default=None, max_length=16),
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        runtime_scripts.read_object_page,
+    data = await runtime_scripts.read_object_page(
+        db,
         workspace_id,
         ontology_id,
         object_type_id,
@@ -189,16 +193,16 @@ async def list_objects(
 async def list_links(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     link_type_id: str = Query(max_length=64),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     keyword: str | None = Query(default=None, max_length=200),
     filters: str | None = Query(default=None, max_length=8000),
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        runtime_scripts.read_link_page,
+    data = await runtime_scripts.read_link_page(
+        db,
         workspace_id,
         ontology_id,
         link_type_id,
@@ -216,13 +220,13 @@ async def list_links(
 async def instance_stats(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     object_type_id: str | None = Query(default=None, max_length=64),
     link_type_id: str | None = Query(default=None, max_length=64),
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        runtime_scripts.read_type_stats, workspace_id, ontology_id, object_type_id, link_type_id
+    data = await runtime_scripts.read_type_stats(
+        db, workspace_id, ontology_id, object_type_id, link_type_id
     )
     return ok(data, request)
 
@@ -236,14 +240,14 @@ async def instance_facts(
     ontology_id: int,
     instance_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=20, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     property_name: str | None = Query(default=None, max_length=128),
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        runtime_scripts.read_instance_facts,
+    data = await runtime_scripts.read_instance_facts(
+        db,
         workspace_id,
         ontology_id,
         instance_id,
@@ -263,13 +267,13 @@ async def instance_as_of(
     ontology_id: int,
     instance_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     t: datetime = Query(description="回放时刻，ISO 8601；不带时区按 UTC"),
+    *, db: DatabaseSession,
 ):
     cutoff = t if t.tzinfo is not None else t.replace(tzinfo=UTC)
-    data = await uow.read(
-        runtime_scripts.read_instance_as_of, workspace_id, ontology_id, instance_id, cutoff
+    data = await runtime_scripts.read_instance_as_of(
+        db, workspace_id, ontology_id, instance_id, cutoff
     )
     return ok(data, request)
 
@@ -283,12 +287,12 @@ async def adopt_legacy(
     ontology_id: int,
     payload: AdoptLegacyRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.write(
-        runtime_scripts.adopt_legacy,
+    data = await runtime_scripts.adopt_legacy(
+        db,
         workspace_id,
         ontology_id,
         current_user.id,
@@ -309,15 +313,15 @@ async def adopt_legacy(
     response_model=ApiResponse[Json],
 )
 async def apply_mapping(
+    db: DatabaseSession,
     ontology_id: int,
     mapping_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await runtime_actions.apply_mapping(
-        uow, workspace_id, ontology_id, mapping_id, current_user.id
+        db, workspace_id, ontology_id, mapping_id, current_user.id
     )
     return ok(data, request)
 
@@ -331,17 +335,15 @@ async def apply_mapping(
 async def pending_actions(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     release_id: int | None = Query(default=None),
+    *, db: DatabaseSession,
 ):
     data = await cached(
         "pending",
         (workspace_id, ontology_id, release_id),
         settings.ontology_cache_short_ttl_seconds,
-        lambda: uow.read(
-            governance_scripts.read_pending_actions, workspace_id, ontology_id, release_id
-        ),
+        lambda: governance_scripts.read_pending_actions(db, workspace_id, ontology_id, release_id),
     )
     return ok(data, request)
 
@@ -352,12 +354,12 @@ async def pending_actions(
 async def autonomy(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     release_id: int | None = Query(default=None),
+    *, db: DatabaseSession,
 ):
     return ok(
-        await uow.read(governance_scripts.read_autonomy, workspace_id, ontology_id, release_id),
+        await governance_scripts.read_autonomy(db, workspace_id, ontology_id, release_id),
         request,
     )
 
@@ -368,12 +370,12 @@ async def autonomy(
 async def sentinels(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     release_id: int | None = Query(default=None),
+    *, db: DatabaseSession,
 ):
     return ok(
-        await uow.read(governance_scripts.read_sentinels, workspace_id, ontology_id, release_id),
+        await governance_scripts.read_sentinels(db, workspace_id, ontology_id, release_id),
         request,
     )
 
@@ -387,12 +389,12 @@ async def object_set_aggregates(
     ontology_id: int,
     object_type_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     return ok(
-        await uow.read(
-            governance_scripts.read_object_set_aggregates, workspace_id, ontology_id, object_type_id
+        await governance_scripts.read_object_set_aggregates(
+            db, workspace_id, ontology_id, object_type_id
         ),
         request,
     )
@@ -406,15 +408,15 @@ async def object_set_aggregates(
 async def sentinel_notifications(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     release_id: int | None = Query(default=None),
     include_history: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=500),
+    *, db: DatabaseSession,
 ):
     return ok(
-        await uow.read(
-            governance_scripts.read_notifications,
+        await governance_scripts.read_notifications(
+            db,
             workspace_id,
             ontology_id,
             release_id,
@@ -431,15 +433,15 @@ async def sentinel_notifications(
     response_model=ApiResponse[Json],
 )
 async def sentinel_cdc_status(
+    db: DatabaseSession,
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     release_id: int | None = Query(default=None),
     include_history: bool = Query(default=False),
 ):
     data = await runtime_actions.cdc_status(
-        uow, workspace_id, ontology_id, release_id, include_history
+        db, workspace_id, ontology_id, release_id, include_history
     )
     return ok(data, request)
 
@@ -448,12 +450,12 @@ async def sentinel_cdc_status(
     "/{ontology_id}/sentinels/run", summary="手动触发哨兵", response_model=ApiResponse[Json]
 )
 async def run_sentinels(
+    db: DatabaseSession,
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await runtime_actions.run_sentinels(uow, workspace_id, ontology_id), request)
+    return ok(await runtime_actions.run_sentinels(db, workspace_id, ontology_id), request)
 
 
 @router.patch(
@@ -462,16 +464,15 @@ async def run_sentinels(
     response_model=ApiResponse[Json],
 )
 async def set_sentinel_state(
+    db: DatabaseSession,
     ontology_id: int,
     sentinel_id: str,
     payload: SentinelStateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await runtime_actions.set_sentinel_state(
-        uow,
-        workspace_id,
+        db, workspace_id,
         ontology_id,
         sentinel_id,
         payload.enabled,
@@ -490,14 +491,14 @@ async def set_sentinel_state(
 async def sentinel_firings(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     release_id: int | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    *, db: DatabaseSession,
 ):
     return ok(
-        await uow.read(
-            governance_scripts.read_firings, workspace_id, ontology_id, release_id, limit
+        await governance_scripts.read_firings(
+            db, workspace_id, ontology_id, release_id, limit
         ),
         request,
     )
@@ -509,14 +510,14 @@ async def sentinel_firings(
 async def recent_facts(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=30, ge=1, le=200),
     kind: str | None = Query(default=None, max_length=16),
     release_id: int | None = Query(default=None),
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        governance_scripts.read_recent_facts, workspace_id, ontology_id, release_id, kind, limit
+    data = await governance_scripts.read_recent_facts(
+        db, workspace_id, ontology_id, release_id, kind, limit
     )
     return ok(data, request)
 
@@ -527,12 +528,12 @@ async def recent_facts(
 async def action_logs(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=500),
+    *, db: DatabaseSession,
 ):
     return ok(
-        await uow.read(governance_scripts.read_action_logs, workspace_id, ontology_id, limit),
+        await governance_scripts.read_action_logs(db, workspace_id, ontology_id, limit),
         request,
     )
 
@@ -543,17 +544,16 @@ async def action_logs(
     response_model=ApiResponse[Json],
 )
 async def decide(
+    db: DatabaseSession,
     ontology_id: int,
     log_id: int,
     payload: DecideRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await runtime_actions.decide(
-        uow,
-        workspace_id,
+        db, workspace_id,
         ontology_id,
         log_id,
         payload.decision,
@@ -571,17 +571,16 @@ async def decide(
     "/{ontology_id}/actions/{action_id}/run", summary="执行动作", response_model=ApiResponse[Json]
 )
 async def run_action(
+    db: DatabaseSession,
     ontology_id: int,
     action_id: str,
     payload: RunActionRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await runtime_actions.run_action(
-        uow,
-        workspace_id,
+        db, workspace_id,
         ontology_id,
         action_id,
         payload.target_instance_id,
@@ -602,11 +601,11 @@ async def test_function(
     function_id: str,
     payload: TestFunctionRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        governance_scripts.run_function_test,
+    data = await governance_scripts.run_function_test(
+        db,
         workspace_id,
         ontology_id,
         function_id,
@@ -627,12 +626,12 @@ async def set_autonomy(
     action_id: str,
     payload: AutonomyRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.write(
-        governance_scripts.set_autonomy_level,
+    data = await governance_scripts.set_autonomy_level(
+        db,
         workspace_id,
         ontology_id,
         action_id,
@@ -650,13 +649,12 @@ async def set_autonomy(
 async def graph(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=2000),
     label_filter: str | None = Query(default=None, max_length=200),
 ):
     return ok(
-        await graph_actions.graph(uow, workspace_id, ontology_id, limit, label_filter), request
+        await graph_actions.graph(workspace_id, ontology_id, limit, label_filter), request
     )
 
 
@@ -667,12 +665,11 @@ async def graph_neighbors(
     ontology_id: int,
     node_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     depth: int = Query(default=1, ge=1, le=5),
 ):
     return ok(
-        await graph_actions.neighbors(uow, workspace_id, ontology_id, node_id, depth), request
+        await graph_actions.neighbors(workspace_id, ontology_id, node_id, depth), request
     )
 
 
@@ -680,12 +677,11 @@ async def graph_neighbors(
 async def graph_path(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     src: str = Query(max_length=200),
     tgt: str = Query(max_length=200),
 ):
-    return ok(await graph_actions.shortest_path(uow, workspace_id, ontology_id, src, tgt), request)
+    return ok(await graph_actions.shortest_path(workspace_id, ontology_id, src, tgt), request)
 
 
 @router.get(
@@ -695,10 +691,9 @@ async def graph_degree(
     ontology_id: int,
     node_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await graph_actions.degree(uow, workspace_id, ontology_id, node_id), request)
+    return ok(await graph_actions.degree(workspace_id, ontology_id, node_id), request)
 
 
 @router.get(
@@ -707,24 +702,23 @@ async def graph_degree(
 async def graph_top_nodes(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=10, ge=1, le=100),
 ):
-    return ok(await graph_actions.top_nodes(uow, workspace_id, ontology_id, limit), request)
+    return ok(await graph_actions.top_nodes(workspace_id, ontology_id, limit), request)
 
 
 @router.post("/{ontology_id}/graph/ask", summary="自然语言查询", response_model=ApiResponse[Json])
 async def graph_ask(
+    db: DatabaseSession,
     ontology_id: int,
     payload: AskRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await graph_actions.ask(
-        uow, workspace_id, ontology_id, current_user.id, payload.question, payload.schema_
+        db, workspace_id, ontology_id, current_user.id, payload.question, payload.schema_
     )
     return ok(data, request)
 
@@ -738,12 +732,11 @@ async def graph_cypher(
     ontology_id: int,
     payload: CypherRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await graph_actions.cypher(
-        uow, workspace_id, ontology_id, current_user.id, payload.query, payload.params
+        workspace_id, ontology_id, current_user.id, payload.query, payload.params
     )
     return ok(data, request)
 
@@ -754,13 +747,13 @@ async def graph_cypher(
     response_model=ApiResponse[Json],
 )
 async def graph_sync(
+    db: DatabaseSession,
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    data = await graph_actions.resync(uow, workspace_id, ontology_id, current_user.id)
+    data = await graph_actions.resync(db, workspace_id, ontology_id, current_user.id)
     await invalidate()
     return ok(data, request)
 
@@ -771,12 +764,12 @@ async def graph_sync(
 @network_router.get("/overview", summary="网络总览", response_model=ApiResponse[list[Json]])
 async def network_overview(
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     fresh: bool = Query(default=False, description="跳过缓存直接查库，手动刷新时用"),
+    *, db: DatabaseSession,
 ):
-    def load():
-        return uow.read(network_scripts.read_network_overview, workspace_id)
+    async def load():
+        return await network_scripts.read_network_overview(db, workspace_id)
 
     if fresh:
         return ok(await load(), request)
@@ -789,7 +782,6 @@ async def network_overview(
 @network_router.get("/graph", summary="网络图", response_model=ApiResponse[Json])
 async def network_graph(
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     ontology_ids: str = Query(max_length=2000, description="逗号分隔，最多 12 个，超过 422"),
     level: int = Query(default=1, ge=1, le=2),
@@ -799,13 +791,14 @@ async def network_graph(
     fresh: bool = Query(
         default=False, description="与总览同口径的刷新标记；建图本身不缓存，实例计数总是直查"
     ),
+    *, db: DatabaseSession,
 ):
     try:
         ids = [int(item) for item in ontology_ids.split(",") if item.strip()]
     except ValueError as exc:
         raise ontology_error("validation_failed", "ontology_ids 必须是逗号分隔的整数") from exc
-    data = await uow.read(
-        network_scripts.read_network_graph,
+    data = await network_scripts.read_network_graph(
+        db,
         workspace_id,
         ids,
         level,
@@ -823,13 +816,13 @@ async def network_instance(
     ontology_id: int,
     instance_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
     release_id: int | None = Query(default=None, description="建图时所用发布；不是当前发布时 409"),
+    *, db: DatabaseSession,
 ):
     return ok(
-        await uow.read(
-            network_scripts.read_instance_detail,
+        await network_scripts.read_instance_detail(
+            db,
             workspace_id,
             ontology_id,
             instance_id,
@@ -844,11 +837,11 @@ async def network_paths(
     ontology_id: int,
     payload: PathRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        network_scripts.find_paths,
+    data = await network_scripts.find_paths(
+        db,
         workspace_id,
         ontology_id,
         payload.source_instance_id,
@@ -868,11 +861,11 @@ async def network_impact(
     ontology_id: int,
     payload: ImpactRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        network_scripts.analyze_impact,
+    data = await network_scripts.analyze_impact(
+        db,
         workspace_id,
         ontology_id,
         payload.instance_id,

@@ -113,33 +113,61 @@ def evaluate_gates(
             )
 
     # 2 对象齐备
-    for obj in objects:
-        attributes = _dicts(obj.get("attributes"))
-        names = [str(attribute.get("name") or "").strip() for attribute in attributes]
-        key = str(obj.get("key_attribute") or "").strip()
-        if not key:
-            blocking("objects", "exploration_object_missing_key", "objects", obj, "对象缺少业务主键", field="key_attribute")
-        elif key not in names:
-            blocking(
-                "objects",
-                "exploration_object_key_not_attribute",
-                "objects",
-                obj,
-                f"业务主键「{key}」不在属性列表里",
-                field="key_attribute",
-            )
-        if len(names) != len(set(names)):
-            blocking("objects", "exploration_object_duplicate_attribute", "objects", obj, "属性名重复")
-        for attribute in attributes:
-            if not str(attribute.get("type_hint") or "").strip():
+    data_actors = [actor for actor in actors if actor.get("kind") in {"person", "org"}]
+    for kind, elements in (("objects", objects), ("actors", data_actors)):
+        for item in elements:
+            attributes = item["attributes"]
+            names = {attribute["name"] for attribute in attributes}
+            key = str(item.get("key_attribute") or "").strip()
+            if not attributes or not key:
                 blocking(
                     "objects",
-                    "exploration_object_attribute_missing_type",
-                    "objects",
-                    obj,
-                    f"属性「{attribute.get('name')}」缺少类型提示",
-                    field="attributes",
+                    "exploration_object_missing_key",
+                    kind,
+                    item,
+                    "请定义数据实体的属性与业务主键",
+                    field="key_attribute" if attributes else "attributes",
                 )
+            elif key not in names:
+                blocking(
+                    "objects",
+                    "exploration_object_key_not_attribute",
+                    kind,
+                    item,
+                    f"业务主键「{key}」不在属性列表里",
+                    field="key_attribute",
+                )
+    for kind, elements, field in (
+        ("objects", objects, "attributes"),
+        ("actors", actors, "attributes"),
+        ("behaviors", behaviors, "inputs"),
+    ):
+        for item in elements:
+            for attribute in item[field]:
+                values = attribute["enum"]
+                if attribute["type_hint"] == "enum":
+                    valid = (
+                        len(values) >= 2
+                        and all(value and value == value.strip() for value in values)
+                        and len(values) == len(set(values))
+                    )
+                    if valid:
+                        continue
+                    problem = "枚举至少需要两个互不重复的非空值，且值的首尾不能有空格"
+                elif values:
+                    problem = "只有 enum 类型的字段可以定义枚举值"
+                else:
+                    continue
+                blocking(
+                    "behaviors" if kind == "behaviors" else "objects",
+                    "exploration_field_invalid_enum",
+                    kind,
+                    item,
+                    f"字段「{attribute['name']}」{problem}",
+                    field=f"{field}.{attribute['name']}.enum",
+                )
+    for obj in objects:
+        attributes = obj["attributes"]
         if len(attributes) > 20:
             advisory("objects", "exploration_object_many_attributes", "objects", obj, "属性超过 20 个，建议拆分对象")
         if not str(obj.get("description") or "").strip():

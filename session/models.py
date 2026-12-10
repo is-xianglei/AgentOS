@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from workflow.models import WorkflowRecord
     from workspace.models import WorkspaceRecord
 
-# 轮次状态（docs/short-transaction-design.md §6.1）：queued 待认领；
+# 轮次状态：queued 待启动；
 # needs_attention 是结果未知、需要人工处理的终态。
 TURN_STATUSES = (
     "queued",
@@ -44,7 +44,7 @@ TURN_STATUSES = (
 )
 # 占写者槽的活跃状态：每会话至多一个，由部分唯一索引保证。
 TURN_ACTIVE_STATUSES = ("queued", "running", "awaiting_interaction")
-# 会话表只存生命周期；接口的运行态 status 由最近的回合派生（docs/short-transaction-design.md §6.1）。
+# 会话表只存生命周期；接口的运行态 status 由最近的回合派生。
 SESSION_LIFECYCLES = ("active", "archived")
 # 会话上下文的生命周期：同一会话同一时间只有一个 active，其余挂起或关闭。
 CONTEXT_STATUSES = ("active", "suspended", "closed")
@@ -289,9 +289,8 @@ class SessionMessage(Base):
     stream_offset: Mapped[int | None] = mapped_column(
         BigInteger,
         nullable=True,
-        comment="写入时事件流已折叠到的offset(落库水位),空表示写入时未记录",
+        comment="写入时事件流已折叠到的offset（落库水位）",
     )
-
     session: Mapped[SessionRecord] = relationship(back_populates="messages")
     turn: Mapped[SessionTurnRecord | None] = relationship(
         back_populates="messages",
@@ -323,12 +322,6 @@ class SessionTurnRecord(Base):
             name="ck_session_turns_completion",
         ),
         CheckConstraint("origin IN ('user', 'team')", name="ck_session_turns_origin"),
-        # 孤儿回收只扫持有租约的行,部分索引让扫描不随历史轮次增长。
-        Index(
-            "ix_session_turns_lease_expires_at",
-            "lease_expires_at",
-            postgresql_where=text("lease_owner IS NOT NULL"),
-        ),
         # 写者槽：每会话至多一个活跃轮次，单写者由约束保证而不是靠锁会话行（§6.1）。
         Index(
             "uq_session_turns_active_session",
@@ -337,12 +330,6 @@ class SessionTurnRecord(Base):
             postgresql_where=text(
                 f"{sql_in('status', TURN_ACTIVE_STATUSES)} AND is_deleted = false"
             ),
-        ),
-        # 调度器按创建先后认领待执行的轮次（§9）。
-        Index(
-            "ix_session_turns_queued",
-            "created_at",
-            postgresql_where=text("status = 'queued'"),
         ),
         # 会话的最近一轮（派生会话运行态、跟随最新回合）按起始消息倒序取第一条，同时承担按会话查轮次。
         Index("ix_session_turns_session_latest", "session_id", "started_message_id"),
@@ -424,24 +411,7 @@ class SessionTurnRecord(Base):
         nullable=True,
         comment="轮次成功完成时间",
     )
-    # 执行租约:lease_owner 非空且未过期即表示有执行中的任务;status 只表示业务结果。
-    lease_owner: Mapped[str | None] = mapped_column(
-        String(160),
-        nullable=True,
-        comment="执行租约持有者(进程实例ID加执行ID),为空表示没有执行中的任务",
-    )
-    lease_expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-        comment="执行租约到期时间,心跳续约,过期后可被回收或重新认领",
-    )
-    last_event_offset: Mapped[int] = mapped_column(
-        BigInteger,
-        default=0,
-        server_default=text("0"),
-        comment="已分配的最大事件offset,跨多次执行连续递增、不复用",
-    )
-    # 持久化执行：最后提交的阶段与它概括的数据同一次提交，孤儿回收据此决定续跑或收尾（§6.2、§6.3）。
+    # 保存当前阶段，等待人工交互时用来区分新回合与已批准后的恢复。
     phase: Mapped[str | None] = mapped_column(
         String(32),
         nullable=True,
@@ -450,19 +420,19 @@ class SessionTurnRecord(Base):
             "空表示阶段记录上线前的轮次"
         ),
     )
-    attempt: Mapped[int] = mapped_column(
-        Integer,
-        default=0,
-        server_default=text("0"),
-        comment="执行尝试次数,每次认领执行加一,到上限转 failed",
-    )
     end_reason: Mapped[str | None] = mapped_column(
         String(32),
         nullable=True,
         comment=(
-            "终态原因: completed / user_cancelled / interaction_cancelled / failed / crash_loop / "
+            "终态原因: completed / user_cancelled / interaction_cancelled / failed / "
             "needs_attention,未结束或阶段记录上线前为空"
         ),
+    )
+    last_event_offset: Mapped[int] = mapped_column(
+        BigInteger,
+        default=0,
+        server_default=text("0"),
+        comment="已分配的最大事件offset，跨多次执行连续递增、不复用",
     )
 
     session: Mapped[SessionRecord] = relationship(back_populates="turns")

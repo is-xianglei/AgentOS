@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from group import service as group_scripts
@@ -32,13 +32,13 @@ async def create_group(
     workspace_id: int,
     payload: GroupCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await uow.write(
-        group_scripts.create_group, workspace_id, current_user.id, payload.model_dump()
+    group = await group_scripts.create_group(
+        db, workspace_id, current_user.id, payload.model_dump()
     )
     return ok(group, request)
 
@@ -51,15 +51,15 @@ async def create_group(
 async def list_groups(
     workspace_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
     group_type: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=128),
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    groups = await uow.read(
-        group_scripts.list_groups, workspace_id, current_user.id, group_type, search
+    groups = await group_scripts.list_groups(
+        db, workspace_id, current_user.id, group_type, search
     )
     return ok(groups, request)
 
@@ -73,12 +73,12 @@ async def get_group(
     workspace_id: int,
     group_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await uow.read(group_scripts.read_group, workspace_id, group_id, current_user.id)
+    group = await group_scripts.read_group(db, workspace_id, group_id, current_user.id)
     return ok(group, request)
 
 
@@ -92,13 +92,13 @@ async def update_group(
     group_id: int,
     payload: GroupUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await uow.write(
-        group_scripts.update_group,
+    group = await group_scripts.update_group(
+        db,
         workspace_id,
         group_id,
         current_user.id,
@@ -116,12 +116,12 @@ async def delete_group(
     workspace_id: int,
     group_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await uow.write(group_scripts.delete_group, workspace_id, group_id, current_user.id)
+    await group_scripts.delete_group(db, workspace_id, group_id, current_user.id)
     return ok({"deleted": True}, request)
 
 
@@ -134,14 +134,14 @@ async def list_group_members(
     workspace_id: int,
     group_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
     include_pending: bool = Query(default=False),
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    members = await uow.read(
-        group_scripts.list_group_members,
+    members = await group_scripts.list_group_members(
+        db,
         workspace_id,
         group_id,
         current_user.id,
@@ -160,13 +160,13 @@ async def invite_group_member(
     group_id: int,
     payload: GroupMemberInviteRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await uow.write(
-        group_scripts.invite_member,
+    member = await group_scripts.invite_member(
+        db,
         workspace_id,
         group_id,
         current_user.id,
@@ -185,12 +185,12 @@ async def join_group(
     workspace_id: int,
     group_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await uow.write(group_scripts.join_group, workspace_id, group_id, current_user.id)
+    member = await group_scripts.join_group(db, workspace_id, group_id, current_user.id)
     return ok(member, request)
 
 
@@ -203,13 +203,13 @@ async def leave_group(
     workspace_id: int,
     group_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await uow.write(
-        group_scripts.remove_member, workspace_id, group_id, current_user.id, current_user.id
+    await group_scripts.remove_member(
+        db, workspace_id, group_id, current_user.id, current_user.id
     )
     return ok({"left": True}, request)
 
@@ -224,13 +224,13 @@ async def approve_group_member(
     group_id: int,
     user_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await uow.write(
-        group_scripts.approve_member, workspace_id, group_id, user_id, current_user.id
+    member = await group_scripts.approve_member(
+        db, workspace_id, group_id, user_id, current_user.id
     )
     return ok(member, request)
 
@@ -245,13 +245,13 @@ async def reject_group_member(
     group_id: int,
     user_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await uow.write(
-        group_scripts.reject_member, workspace_id, group_id, user_id, current_user.id
+    await group_scripts.reject_member(
+        db, workspace_id, group_id, user_id, current_user.id
     )
     return ok({"rejected": True}, request)
 
@@ -267,13 +267,13 @@ async def update_group_member_role(
     user_id: int,
     payload: GroupMemberRoleUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await uow.write(
-        group_scripts.update_member_role,
+    member = await group_scripts.update_member_role(
+        db,
         workspace_id,
         group_id,
         user_id,
@@ -293,13 +293,13 @@ async def remove_group_member(
     group_id: int,
     user_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await uow.write(
-        group_scripts.remove_member, workspace_id, group_id, user_id, current_user.id
+    await group_scripts.remove_member(
+        db, workspace_id, group_id, user_id, current_user.id
     )
     return ok({"removed": True}, request)
 
@@ -314,13 +314,13 @@ async def transfer_group_owner(
     group_id: int,
     payload: GroupOwnerTransferRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    group = await uow.write(
-        group_scripts.transfer_owner, workspace_id, group_id, payload.user_id, current_user.id
+    group = await group_scripts.transfer_owner(
+        db, workspace_id, group_id, payload.user_id, current_user.id
     )
     return ok(group, request)
 
@@ -332,9 +332,9 @@ async def transfer_group_owner(
 )
 async def list_my_groups(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    groups = await uow.read(group_scripts.list_my_groups, workspace_id, current_user.id)
+    groups = await group_scripts.list_my_groups(db, workspace_id, current_user.id)
     return ok(groups, request)

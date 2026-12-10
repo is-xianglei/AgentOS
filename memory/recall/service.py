@@ -1,8 +1,8 @@
 """记忆召回的数据层：读取已冻结结果、准备选择器输入、词法降级与冻结写入（同步，只 flush 不提交）。
 
 选择器模型调用夹在「准备输入」与「冻结写入」之间，由 memory/recall/actions.py 的 MemoryRecallRunner 编排：
-读脚本取已冻结结果与选择器输入 → 事务外调选择器模型 → 带轮次围栏的冻结写（条件：本轮还没冻结），
-冻结后同一轮次再召回直接读回，续跑幂等（docs/short-transaction-design.md §12）。脚本在本模块末尾。
+读取操作取已冻结结果与选择器输入 → 事务外调选择器模型 → 带轮次执行权检查的冻结写（条件：本轮还没冻结），
+冻结后同一轮次再召回直接读回，续跑幂等。脚本在本模块末尾。
 """
 
 import html
@@ -12,9 +12,7 @@ import unicodedata
 from dataclasses import dataclass
 from uuid import UUID
 
-from harness.app.uow_port import Outcome
-
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from memory.models import MemoryRevisionRecord, TurnMemoryContextRecord
@@ -72,22 +70,22 @@ def deduplicate_ids(values: list[int]) -> list[int]:
 
 
 class MemoryRecallService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = MemoryRecallRepository(db)
         self.memory_repo = MemoryRepository(db)
         self.memory_service = MemoryService(db)
 
-    def get_context(
+    async def get_context(
         self,
         workspace_id: int,
         user_id: int,
         turn_id: UUID,
     ) -> TurnMemoryContextRecord | None:
         """读取当前 Turn 已冻结的 Memory 上下文（召回时用，不限定会话）；未冻结时返回 None。"""
-        return self.repo.get_context(workspace_id, user_id, turn_id)
+        return await self.repo.get_context(workspace_id, user_id, turn_id)
 
-    def get_frozen_context(
+    async def get_frozen_context(
         self,
         workspace_id: int,
         user_id: int,
@@ -99,9 +97,9 @@ class MemoryRecallService:
 
         子代理据此继承父 Turn 的召回结果；父 Turn 未冻结或不在该会话下时返回 None。
         """
-        return self.repo.get_context(workspace_id, user_id, turn_id, session_id=session_id)
+        return await self.repo.get_context(workspace_id, user_id, turn_id, session_id=session_id)
 
-    def load_input(
+    async def load_input(
         self,
         workspace_id: int,
         user_id: int,
@@ -110,10 +108,10 @@ class MemoryRecallService:
         session_id: int,
     ) -> RecallInput:
         """渲染 Catalog，读取截至本轮起始消息的最近用户请求并按字符上限截取。"""
-        catalog = self.memory_service.get_rendered_catalog(workspace_id, user_id)
+        catalog = await self.memory_service.get_rendered_catalog(workspace_id, user_id)
         # 选择器只看截至本轮起始消息的用户请求；起始消息记在会话域的轮次上。
-        turn = SessionService(self.db).get_turn_required(turn_id)
-        recent_texts = self.repo.list_recent_user_texts(
+        turn = await SessionService(self.db).get_turn_required(turn_id)
+        recent_texts = await self.repo.list_recent_user_texts(
             workspace_id,
             user_id,
             session_id,
@@ -122,7 +120,7 @@ class MemoryRecallService:
         )
         return RecallInput(catalog, tuple(self._limit_recent_texts(recent_texts)))
 
-    def fallback_select(
+    async def fallback_select(
         self,
         workspace_id: int,
         user_id: int,
@@ -133,8 +131,8 @@ class MemoryRecallService:
         query = "\n".join(recent_texts)
         # pg_trgm 查询失败会让事务进入 aborted，用 SAVEPOINT 隔离，失败时本轮不注入正文。
         try:
-            with self.db.begin_nested():
-                candidates = self.repo.search_lexical_candidates(
+            async with self.db.begin_nested():
+                candidates = await self.repo.search_lexical_candidates(
                     workspace_id,
                     user_id,
                     query,
@@ -146,7 +144,7 @@ class MemoryRecallService:
             return []
         return self._rank_lexical_candidates(query, candidates)
 
-    def freeze(
+    async def freeze(
         self,
         workspace_id: int,
         user_id: int,
@@ -168,12 +166,12 @@ class MemoryRecallService:
             for memory_id in selection.memory_ids
             if memory_id in entries_by_id
         ]
-        revisions = self.repo.get_catalog_revisions(
+        revisions = await self.repo.get_catalog_revisions(
             workspace_id,
             user_id,
             selected_entries,
         )
-        selected_revisions, rendered_memories = self._apply_session_budget(
+        selected_revisions, rendered_memories = await self._apply_session_budget(
             workspace_id,
             user_id,
             session_id,
@@ -187,7 +185,7 @@ class MemoryRecallService:
         else:
             selector_status = "empty"
         byte_count = len((catalog.content + rendered_memories).encode("utf-8"))
-        context = self.repo.freeze_context(
+        context = await self.repo.freeze_context(
             workspace_id,
             user_id,
             turn_id,
@@ -206,8 +204,8 @@ class MemoryRecallService:
         if selected_revisions:
             item_ids = list({revision.memory_id for revision in selected_revisions})
             try:
-                with self.db.begin_nested():
-                    self.memory_repo.touch_used_items(
+                async with self.db.begin_nested():
+                    await self.memory_repo.touch_used_items(
                         workspace_id,
                         user_id,
                         item_ids,
@@ -219,7 +217,7 @@ class MemoryRecallService:
                 )
         return FrozenRecall(FrozenMemory.of(context), len(selected_revisions), selector_status)
 
-    def _apply_session_budget(
+    async def _apply_session_budget(
         self,
         workspace_id: int,
         user_id: int,
@@ -228,14 +226,14 @@ class MemoryRecallService:
         revisions: list[MemoryRevisionRecord],
     ) -> tuple[list[MemoryRevisionRecord], str]:
         previous_ids = deduplicate_ids(
-            self.repo.list_surfaced_revision_ids(
+            await self.repo.list_surfaced_revision_ids(
                 workspace_id,
                 user_id,
                 session_id,
                 exclude_turn_id=turn_id,
             )
         )
-        previous_revisions = self.repo.get_revisions_by_ids(
+        previous_revisions = await self.repo.get_revisions_by_ids(
             workspace_id,
             user_id,
             previous_ids,
@@ -356,11 +354,11 @@ class MemoryRecallService:
         return tokens
 
 
-# ---------- 事务脚本：经工作单元网关执行（召回自管，§12） ----------
+# ---------- 数据库操作：由 AsyncSession 执行（召回自管，§12） ----------
 
 
-def read_frozen_memory(
-    db: Session,
+async def read_frozen_memory(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     turn_id: UUID,
@@ -369,45 +367,45 @@ def read_frozen_memory(
     """本轮已冻结的记忆上下文；session_id 非空时轮次须属于该会话（子代理继承），未冻结返回 None。"""
     service = MemoryRecallService(db)
     if session_id is None:
-        context = service.get_context(workspace_id, user_id, turn_id)
+        context = await service.get_context(workspace_id, user_id, turn_id)
     else:
-        context = service.get_frozen_context(workspace_id, user_id, turn_id, session_id=session_id)
+        context = await service.get_frozen_context(workspace_id, user_id, turn_id, session_id=session_id)
     if context is None:
         return None
     return FrozenMemory.of(context)
 
 
-def read_recall_input(
-    db: Session,
+async def read_recall_input(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     turn_id: UUID,
     session_id: int,
 ) -> RecallInput:
-    return MemoryRecallService(db).load_input(workspace_id, user_id, turn_id, session_id=session_id)
+    return await MemoryRecallService(db).load_input(workspace_id, user_id, turn_id, session_id=session_id)
 
 
-def read_fallback_selection(
-    db: Session,
+async def read_fallback_selection(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     entries: tuple[MemoryCatalogEntry, ...],
     recent_texts: tuple[str, ...],
 ) -> list[int]:
-    return MemoryRecallService(db).fallback_select(workspace_id, user_id, entries, recent_texts)
+    return await MemoryRecallService(db).fallback_select(workspace_id, user_id, entries, recent_texts)
 
 
-def freeze_recall(
-    db: Session,
+async def freeze_recall(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     turn_id: UUID,
     session_id: int,
     recall_input: RecallInput,
     selection: MemorySelection,
-) -> Outcome[FrozenRecall]:
+) -> FrozenRecall:
     """冻结写：轮次行加锁后再查一次，已冻结（并发或续跑）就读回先写入的那份，热度回写同一事务。"""
-    frozen = MemoryRecallService(db).freeze(
+    return await MemoryRecallService(db).freeze(
         workspace_id,
         user_id,
         turn_id,
@@ -415,4 +413,3 @@ def freeze_recall(
         recall_input=recall_input,
         selection=selection,
     )
-    return Outcome(frozen)

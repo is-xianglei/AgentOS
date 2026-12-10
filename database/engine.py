@@ -1,10 +1,7 @@
-"""数据库引擎、会话工厂与全局软删除读过滤（docs/short-transaction-design.md §5、§14、R6）。
-
-引擎与会话工厂只交给工作单元网关：组装根（harness/bootstrap.py）把 AsyncSessionLocal 交给三种网关，
-全仓其余代码只经网关执行事务脚本，不直接打开会话。连接池大小与每条连接的数据库时限都取自 Settings。
-"""
+"""数据库引擎、异步会话工厂与全局软删除读过滤。"""
 
 import math
+from collections.abc import AsyncIterator
 from typing import Any
 
 from sqlalchemy import event
@@ -17,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import Session, with_loader_criteria
 
 from core.config import Settings, settings
+from database.errors import database_timeout_error
 from database.base import Base
 
 # 实体分散到各 feature 包后，导入单个模型不再连带注册其余实体，
@@ -31,7 +29,7 @@ def connect_args(config: Settings, *, application_name: str | None = None) -> di
 
     走连接参数而不是 ALTER ROLE / ALTER DATABASE：后者改的是共享服务器上同一角色、同一库的全部会话。
     事务模式的连接池（如 Supabase pooler 的事务模式）可能不转发启动参数，接入时须用 SHOW 核对。
-    事务总时长不在这里：由工作单元网关核对（database/uow.py），不依赖 PostgreSQL 17 的 transaction_timeout。
+    事务空闲时限由连接参数统一设置，事务生命周期由请求或后台执行的会话上下文管理。
     """
     limits = {
         "lock_timeout": config.db_lock_timeout_seconds,
@@ -57,11 +55,8 @@ def milliseconds(seconds: float) -> int:
 def build_engine(config: Settings) -> AsyncEngine:
     """按配置建引擎：连接池大小、等连接上限与每条连接的数据库时限都取自 config。
 
-    连接池按并发执行数推导（§14）：工作单元毫秒级，执行绝大部分时间在等模型与工具、不占连接，常驻 db_pool_size 条
-    承载请求、调度器与 Memory Worker 的稳态；溢出按本进程每个执行一条（run_max_local_executions），所有执行同时
-    落在工作单元里也都拿得到连接，再多的在 db_pool_timeout_seconds 内排队。没有工作单元持着连接去等另一条连接
-    （G1 禁止脚本内再检出），池满只会排队、不会死锁。服务端 max_connections 须不小于
-    进程数 × (db_pool_size + run_max_local_executions) 再加管理余量。
+    连接池按并发执行数推导。常驻连接承载请求与后台 Worker，溢出按本进程可同时运行的 Agent 数量预留。
+    服务端 max_connections 须不小于进程数 × (db_pool_size + run_max_local_executions) 再加管理余量。
     """
     return create_async_engine(
         config.database_url,
@@ -81,6 +76,20 @@ AsyncSessionLocal = async_sessionmaker(
     expire_on_commit=False,
     class_=AsyncSession,
 )
+
+
+async def get_db() -> AsyncIterator[AsyncSession]:
+    """提供一个请求级会话，请求成功后提交，异常时回滚。"""
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception as exc:
+            await session.rollback()
+            translated = database_timeout_error(exc)
+            if translated is not None:
+                raise translated from exc
+            raise
 
 
 @event.listens_for(Session, "do_orm_execute")

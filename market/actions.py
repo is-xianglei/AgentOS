@@ -1,17 +1,18 @@
-"""market 域的动作层：官方预置的读取与同步，以及要解析 SKILL.md 的审核、详情、安装与升级（docs/short-transaction-design.md §3.1）。
+"""market 域的动作层：官方预置的读取与同步，以及要解析 SKILL.md 的审核、详情、安装与升级。
 
 官方预置的目录结构（目录名就是条目的 official_key）：
     presets/skills/<skill-name>/SKILL.md   加上其他资源文件；目录名必须等于 SKILL.md 里的 name
     presets/agents/<key>/AGENT.md          YAML frontmatter 加正文，正文就是系统提示词
 
 先把全部预置读完、校验完再写库：预置内容是代码的一部分，任何一处不合法都直接抛错，让启动失败。
-读文件与解析 YAML 在这里；写库是同步数据层 market/presets.py 的写脚本 sync_presets，经不属于任何执行的网关提交。
+读文件与解析 YAML 在这里；写库由 market/presets.py 的异步写入操作 sync_presets 完成。
 
-审核通过、条目详情、安装与升级要用到快照里 SKILL.md 的解析结果：先经读脚本取出要解析的原文，在这里解析
-（失败的记下报错），再把解析结果交给写脚本（或读脚本），报错先后与解析挪出之前一致；原文在解析之后变了，
+审核通过、条目详情、安装与升级要用到快照里 SKILL.md 的解析结果：先经读取操作取出要解析的原文，在这里解析
+（失败的记下报错），再把解析结果交给写入操作（或读取操作），报错先后与解析挪出之前一致；原文在解析之后变了，
 脚本按原文取不到解析结果，报冲突（SkillMdParses）。脚本在 market/service.py 末尾。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import io
 import re
 import zipfile
@@ -21,8 +22,6 @@ from typing import Any
 import yaml
 
 from core.errors import AgentException
-from harness.app.uow_port import DetachedUnitOfWork
-from harness.domain.tool import ScriptReader
 from market import service as market_scripts
 from market.presets import (
     OfficialPreset,
@@ -59,37 +58,34 @@ AGENT_NAME_MAX_LENGTH = 128
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)", re.DOTALL)
 
 
-async def sync_official_presets(
-    uow: DetachedUnitOfWork,
+async def sync_official_presets(db: AsyncSession,
     root: Path = PRESETS_DIR,
 ) -> list[PresetSyncOutcome]:
-    """读取并校验预置目录，再在一个写脚本里同步进市场，返回每个官方条目的同步结果。"""
+    """读取并校验预置目录，再在一个写入操作里同步进市场，返回每个官方条目的同步结果。"""
     # 1. 先读完、校验完全部预置文件，任何一处不合法都在写库之前失败。
     presets = load_presets(root)
     texts = [text for preset in presets for text in snapshot_skill_texts(preset.snapshot)]
     parses = parse_skill_mds(texts)
-    return await uow.write(sync_presets, presets, parses)
+    return await sync_presets(db, presets, parses)
 
 
 # ---------- 审核、详情、安装与升级：先解析快照里的 SKILL.md，再交给脚本 ----------
 
 
-async def approve_version(
-    uow: DetachedUnitOfWork,
+async def approve_version(db: AsyncSession,
     reviewer_user_id: int,
     version_id: int,
     comment: str | None,
 ) -> MarketVersionResponse:
     """审核通过；上架展示字段要的 Skill frontmatter 由这里先行解析。"""
-    texts = await uow.read(market_scripts.read_version_skill_texts, version_id)
+    texts = await market_scripts.read_version_skill_texts(db, version_id)
     parses = parse_skill_mds(texts)
-    return await uow.write(
-        market_scripts.approve_version, reviewer_user_id, version_id, comment, parses
+    return await market_scripts.approve_version(
+        db, reviewer_user_id, version_id, comment, parses
     )
 
 
-async def get_listing_detail(
-    read: ScriptReader,
+async def get_listing_detail(db: AsyncSession,
     workspace_id: int,
     actor_user_id: int,
     listing_id: int,
@@ -97,9 +93,9 @@ async def get_listing_detail(
     is_platform_admin: bool,
 ) -> MarketListingDetailResponse:
     """条目详情与安装或升级预览；预览要的 Skill 解析结果由这里先行算好。"""
-    parses = await _current_skill_parses(read, listing_id)
-    return await read(
-        market_scripts.read_listing_detail,
+    parses = await _current_skill_parses(db, listing_id)
+    return await market_scripts.read_listing_detail(
+        db,
         workspace_id,
         actor_user_id,
         listing_id,
@@ -108,35 +104,33 @@ async def get_listing_detail(
     )
 
 
-async def install_listing(
-    uow: DetachedUnitOfWork,
+async def install_listing(db: AsyncSession,
     workspace_id: int,
     actor_user_id: int,
     listing_id: int,
 ) -> MarketInstallResult:
     """把条目的当前版本安装到当前工作区。"""
-    parses = await _current_skill_parses(uow.read, listing_id)
-    return await uow.write(
-        market_scripts.install_listing, workspace_id, actor_user_id, listing_id, parses
+    parses = await _current_skill_parses(db, listing_id)
+    return await market_scripts.install_listing(
+        db, workspace_id, actor_user_id, listing_id, parses
     )
 
 
-async def upgrade_listing(
-    uow: DetachedUnitOfWork,
+async def upgrade_listing(db: AsyncSession,
     workspace_id: int,
     actor_user_id: int,
     listing_id: int,
 ) -> MarketInstallResult:
     """把已安装的条目原地升级到当前版本。"""
-    parses = await _current_skill_parses(uow.read, listing_id)
-    return await uow.write(
-        market_scripts.upgrade_listing, workspace_id, actor_user_id, listing_id, parses
+    parses = await _current_skill_parses(db, listing_id)
+    return await market_scripts.upgrade_listing(
+        db, workspace_id, actor_user_id, listing_id, parses
     )
 
 
-async def _current_skill_parses(read: ScriptReader, listing_id: int) -> SkillMdParses:
+async def _current_skill_parses(db: AsyncSession, listing_id: int) -> SkillMdParses:
     """条目当前版本快照里全部 SKILL.md 的解析结果，失败的记下报错，由数据层在原位置抛出。"""
-    texts = await read(market_scripts.read_current_skill_texts, listing_id)
+    texts = await market_scripts.read_current_skill_texts(db, listing_id)
     return parse_skill_mds(texts)
 
 

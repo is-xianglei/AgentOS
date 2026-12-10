@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset.models import DatasetShareChangeRecord, DatasetShareRecord
 from dataset.repository import DatasetRepository
@@ -27,7 +27,6 @@ from dataset.service import (
     dataset_error,
     utc_now,
 )
-from harness.app.uow_port import script_limits
 
 _PUBLIC_CHANGES = 20
 _ACTION = "分享维护"
@@ -105,14 +104,14 @@ def share_active(share: DatasetShareRecord, now: datetime) -> bool:
 
 
 class DatasetShareService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = DatasetRepository(db)
         self.datasets = DatasetService(db)
 
     # -------------------------------------------------------------- 管理端
 
-    def create(
+    async def create(
         self,
         workspace_id: int,
         user_id: int,
@@ -121,7 +120,7 @@ class DatasetShareService:
         token_hash: str,
         token_encrypted: str,
     ) -> NewShare:
-        dataset = self.datasets.get(workspace_id, dataset_id)
+        dataset = await self.datasets.get(workspace_id, dataset_id)
         self.datasets.require_manual(dataset, _ACTION)
         permission = request.permission.strip().lower()
         if permission not in {"view", "edit"}:
@@ -129,7 +128,7 @@ class DatasetShareService:
         days = request.expires_in_days
         if days is not None and not 1 <= days <= 365:
             raise dataset_error("validation_failed", "有效期须为 1 至 365 天，或留空表示长期有效")
-        record = self.repo.add(
+        record = await self.repo.add(
             DatasetShareRecord(
                 dataset_id=dataset.id,
                 token_hash=token_hash,
@@ -147,10 +146,10 @@ class DatasetShareService:
             expires_at=record.expires_at,
         )
 
-    def secrets(self, workspace_id: int, user_id: int, dataset_id: int) -> list[ShareSecretRow]:
-        dataset = self.datasets.get(workspace_id, dataset_id)
+    async def secrets(self, workspace_id: int, user_id: int, dataset_id: int) -> list[ShareSecretRow]:
+        dataset = await self.datasets.get(workspace_id, dataset_id)
         self.datasets.require_manual(dataset, _ACTION)
-        created_by = None if self.datasets.is_manager(workspace_id, user_id) else user_id
+        created_by = None if await self.datasets.is_manager(workspace_id, user_id) else user_id
         return [
             ShareSecretRow(
                 id=item.id,
@@ -162,15 +161,15 @@ class DatasetShareService:
                 revoked_at=item.revoked_at,
                 created_at=item.created_at,
             )
-            for item in self.repo.shares(dataset.id, created_by)
+            for item in await self.repo.shares(dataset.id, created_by)
         ]
 
-    def revoke(self, workspace_id: int, user_id: int, share_id: int) -> ShareRevoked:
-        share = self.repo.share(share_id, for_update=True)
-        dataset = self.datasets.repo.get(workspace_id, share.dataset_id) if share else None
+    async def revoke(self, workspace_id: int, user_id: int, share_id: int) -> ShareRevoked:
+        share = await self.repo.share(share_id, for_update=True)
+        dataset = await self.datasets.find(workspace_id, share.dataset_id) if share else None
         if share is None or dataset is None:
             raise dataset_error("share_not_found", "分享记录不存在")
-        if share.created_by_user_id != user_id and not self.datasets.is_manager(
+        if share.created_by_user_id != user_id and not await self.datasets.is_manager(
             workspace_id, user_id
         ):
             raise dataset_error("dataset_permission_denied", "仅分享创建者或管理员可以吊销分享")
@@ -178,7 +177,7 @@ class DatasetShareService:
             share.revoked_at = utc_now()
         return ShareRevoked(status="revoked", id=share.id)
 
-    def changes(
+    async def changes(
         self,
         workspace_id: int,
         *,
@@ -190,7 +189,7 @@ class DatasetShareService:
     ) -> ShareChangePage:
         if status is not None and status not in {"pending", "approved", "rejected"}:
             raise dataset_error("validation_failed", "status 仅支持 pending、approved 或 rejected")
-        rows, total = self.repo.changes_page(
+        rows, total = await self.repo.changes_page(
             workspace_id,
             dataset_id=dataset_id,
             status=status,
@@ -214,19 +213,19 @@ class DatasetShareService:
             page_size=page_size,
         )
 
-    def _pending(
+    async def _pending(
         self, workspace_id: int, change_id: int, *, for_update: bool = True
     ) -> DatasetShareChangeRecord:
-        change = self.repo.change(change_id, for_update=for_update)
-        if change is None or self.datasets.repo.get(workspace_id, change.dataset_id) is None:
+        change = await self.repo.change(change_id, for_update=for_update)
+        if change is None or await self.datasets.find(workspace_id, change.dataset_id) is None:
             raise dataset_error("change_not_found", "审批任务不存在")
         if change.status != "pending":
             raise dataset_error("conflict", f"该任务已是 {change.status} 状态，不能重复审批")
         return change
 
-    def review_ticket(self, workspace_id: int, change_id: int) -> ReviewTicket:
-        # 读脚本走只读事务，不加锁；批准的写脚本里会再锁住复核。
-        change = self._pending(workspace_id, change_id, for_update=False)
+    async def review_ticket(self, workspace_id: int, change_id: int) -> ReviewTicket:
+        # 读取操作走只读事务，不加锁；批准的写入操作里会再锁住复核。
+        change = await self._pending(workspace_id, change_id, for_update=False)
         return ReviewTicket(
             change_id=change.id,
             dataset_id=change.dataset_id,
@@ -235,16 +234,16 @@ class DatasetShareService:
             edits=dict(change.edits or {}),
         )
 
-    def reject(self, workspace_id: int, user_id: int, change_id: int, comment: str) -> ShareChange:
-        change = self._pending(workspace_id, change_id)
+    async def reject(self, workspace_id: int, user_id: int, change_id: int, comment: str) -> ShareChange:
+        change = await self._pending(workspace_id, change_id)
         change.status = "rejected"
         change.review_comment = comment.strip()
         change.reviewed_by_user_id = user_id
         change.reviewed_at = utc_now()
-        self.db.flush()
+        await self.db.flush()
         return change_view(change)
 
-    def approve(
+    async def approve(
         self,
         workspace_id: int,
         user_id: int,
@@ -253,9 +252,9 @@ class DatasetShareService:
         spec: NewDatasetSpec,
         owner: str,
     ) -> ShareChange:
-        change = self._pending(workspace_id, change_id)
-        dataset = self.datasets.get(workspace_id, change.dataset_id, for_update=True)
-        latest = self.datasets.latest_version(dataset)
+        change = await self._pending(workspace_id, change_id)
+        dataset = await self.datasets.get(workspace_id, change.dataset_id, for_update=True)
+        latest = await self.datasets.latest_version(dataset)
         current = latest.version_no if latest is not None else 0
         if current != change.base_version_no:
             raise dataset_error(
@@ -264,33 +263,32 @@ class DatasetShareService:
                 "为避免覆盖新数据，请驳回并让维护者刷新后重新提交。",
                 {"current_version_no": current},
             )
-        version = self.datasets.add_version(workspace_id, dataset.id, spec, owner)
+        version = await self.datasets.add_version(workspace_id, dataset.id, spec, owner)
         change.status = "approved"
         change.review_comment = comment.strip()
         change.reviewed_by_user_id = user_id
         change.reviewed_at = utc_now()
         change.applied_version_no = version.version_no
-        self.db.flush()
+        await self.db.flush()
         return change_view(change)
 
     # -------------------------------------------------------------- 公开端
 
-    def _active_share(self, token_hash: str) -> DatasetShareRecord:
-        share = self.repo.share_by_hash(token_hash)
+    async def _active_share(self, token_hash: str) -> DatasetShareRecord:
+        share = await self.repo.share_by_hash(token_hash)
         if share is None or not share_active(share, utc_now()):
             raise dataset_error("share_not_found", "分享链接不存在或已失效")
         return share
 
-    def public_context(self, token_hash: str) -> PublicContext:
-        share = self._active_share(token_hash)
-        snapshot = self.datasets.manual_snapshot(
+    async def public_context(self, token_hash: str) -> PublicContext:
+        share = await self._active_share(token_hash)
+        snapshot = await self.datasets.manual_snapshot(
             None, share.dataset_id, _ACTION, with_bindings=True
         )
-        changes = (
-            tuple(change_view(item) for item in self.repo.share_changes(share.id, _PUBLIC_CHANGES))
-            if share.permission == "edit"
-            else ()
-        )
+        changes = ()
+        if share.permission == "edit":
+            share_changes = await self.repo.share_changes(share.id, _PUBLIC_CHANGES)
+            changes = tuple(change_view(item) for item in share_changes)
         return PublicContext(
             share_id=share.id,
             share=PublicShareInfo(
@@ -298,20 +296,20 @@ class DatasetShareService:
             ),
             snapshot=snapshot,
             changes=changes,
-            has_pending=self.repo.pending_change(share.id) is not None,
+            has_pending=await self.repo.pending_change(share.id) is not None,
         )
 
-    def submit(
+    async def submit(
         self,
         token_hash: str,
         edits: Mapping[str, Any],
         summary: Mapping[str, Any],
     ) -> ShareChange:
-        share = self._active_share(token_hash)
+        share = await self._active_share(token_hash)
         if share.permission != "edit":
             raise dataset_error("dataset_permission_denied", "该分享链接仅支持查看，不能提交修改")
-        dataset = self.datasets.get(None, share.dataset_id, for_update=True)
-        latest = self.datasets.latest_version(dataset)
+        dataset = await self.datasets.get(None, share.dataset_id, for_update=True)
+        latest = await self.datasets.latest_version(dataset)
         current = latest.version_no if latest is not None else 0
         base = int(edits.get("base_version_no") or 0)
         if current != base:
@@ -320,14 +318,14 @@ class DatasetShareService:
                 f"数据已更新到 v{current}，请刷新页面后重新修改",
                 {"current_version_no": current},
             )
-        pending = self.repo.pending_change(share.id)
+        pending = await self.repo.pending_change(share.id)
         if pending is not None:
             raise dataset_error(
                 "conflict",
                 "已有一份修改正在审批，请等待审批完成后再提交",
                 {"change_id": pending.id},
             )
-        record = self.repo.add(
+        record = await self.repo.add(
             DatasetShareChangeRecord(
                 share_id=share.id,
                 dataset_id=dataset.id,
@@ -343,8 +341,8 @@ class DatasetShareService:
 # ====================================================================== 脚本
 
 
-def create_share(
-    db: Session,
+async def create_share(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     dataset_id: int,
@@ -352,23 +350,23 @@ def create_share(
     token_hash: str,
     token_encrypted: str,
 ) -> NewShare:
-    return DatasetShareService(db).create(
+    return await DatasetShareService(db).create(
         workspace_id, user_id, dataset_id, request, token_hash, token_encrypted
     )
 
 
-def read_share_secrets(
-    db: Session, workspace_id: int, user_id: int, dataset_id: int
+async def read_share_secrets(
+    db: AsyncSession, workspace_id: int, user_id: int, dataset_id: int
 ) -> list[ShareSecretRow]:
-    return DatasetShareService(db).secrets(workspace_id, user_id, dataset_id)
+    return await DatasetShareService(db).secrets(workspace_id, user_id, dataset_id)
 
 
-def revoke_share(db: Session, workspace_id: int, user_id: int, share_id: int) -> ShareRevoked:
-    return DatasetShareService(db).revoke(workspace_id, user_id, share_id)
+async def revoke_share(db: AsyncSession, workspace_id: int, user_id: int, share_id: int) -> ShareRevoked:
+    return await DatasetShareService(db).revoke(workspace_id, user_id, share_id)
 
 
-def list_share_changes(
-    db: Session,
+async def list_share_changes(
+    db: AsyncSession,
     workspace_id: int,
     dataset_id: int | None,
     status: str | None,
@@ -376,7 +374,7 @@ def list_share_changes(
     page: int,
     page_size: int,
 ) -> ShareChangePage:
-    return DatasetShareService(db).changes(
+    return await DatasetShareService(db).changes(
         workspace_id,
         dataset_id=dataset_id,
         status=status,
@@ -386,19 +384,18 @@ def list_share_changes(
     )
 
 
-def read_review_ticket(db: Session, workspace_id: int, change_id: int) -> ReviewTicket:
-    return DatasetShareService(db).review_ticket(workspace_id, change_id)
+async def read_review_ticket(db: AsyncSession, workspace_id: int, change_id: int) -> ReviewTicket:
+    return await DatasetShareService(db).review_ticket(workspace_id, change_id)
 
 
-def reject_share_change(
-    db: Session, workspace_id: int, user_id: int, change_id: int, comment: str
+async def reject_share_change(
+    db: AsyncSession, workspace_id: int, user_id: int, change_id: int, comment: str
 ) -> ShareChange:
-    return DatasetShareService(db).reject(workspace_id, user_id, change_id, comment)
+    return await DatasetShareService(db).reject(workspace_id, user_id, change_id, comment)
 
 
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def approve_share_change(
-    db: Session,
+async def approve_share_change(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     change_id: int,
@@ -406,14 +403,14 @@ def approve_share_change(
     spec: NewDatasetSpec,
     owner: str,
 ) -> ShareChange:
-    return DatasetShareService(db).approve(workspace_id, user_id, change_id, comment, spec, owner)
+    return await DatasetShareService(db).approve(workspace_id, user_id, change_id, comment, spec, owner)
 
 
-def read_public_context(db: Session, token_hash: str) -> PublicContext:
-    return DatasetShareService(db).public_context(token_hash)
+async def read_public_context(db: AsyncSession, token_hash: str) -> PublicContext:
+    return await DatasetShareService(db).public_context(token_hash)
 
 
-def submit_share_change(
-    db: Session, token_hash: str, edits: dict[str, Any], summary: dict[str, Any]
+async def submit_share_change(
+    db: AsyncSession, token_hash: str, edits: dict[str, Any], summary: dict[str, Any]
 ) -> ShareChange:
-    return DatasetShareService(db).submit(token_hash, edits, summary)
+    return await DatasetShareService(db).submit(token_hash, edits, summary)

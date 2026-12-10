@@ -27,7 +27,7 @@ class MemoryRetentionService:
     def __init__(self, db: Session):
         self.repo = MemoryRepository(db)
 
-    def cleanup_batch(
+    async def cleanup_batch(
         self,
         *,
         now: datetime | None = None,
@@ -53,7 +53,7 @@ class MemoryRetentionService:
         page_size = min(max(effective_batch_size, 100), 500)
 
         while remaining_items > 0 or remaining_jobs > 0:
-            spaces = self.repo.list_spaces_for_retention(
+            spaces = await self.repo.list_spaces_for_retention(
                 after_space_id=current_space_id,
                 limit=page_size,
                 space_id=space_id,
@@ -69,7 +69,7 @@ class MemoryRetentionService:
                         _ARCHIVED_ITEM_DAYS_KEY,
                         settings.memory_archived_item_retention_days,
                     )
-                    item_counts = self.repo.purge_archived_items_before(
+                    item_counts = await self.repo.purge_archived_items_before(
                         space.id,
                         cutoff=effective_now - timedelta(days=item_days),
                         limit=remaining_items,
@@ -82,7 +82,7 @@ class MemoryRetentionService:
                         _TERMINAL_JOB_DAYS_KEY,
                         settings.memory_terminal_job_retention_days,
                     )
-                    job_counts = self.repo.purge_terminal_jobs_before(
+                    job_counts = await self.repo.purge_terminal_jobs_before(
                         space.id,
                         cutoff=effective_now - timedelta(days=job_days),
                         limit=remaining_jobs,

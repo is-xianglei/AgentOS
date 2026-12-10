@@ -5,11 +5,14 @@
 成员之间经只追加的收件箱通信，lead 每轮开始前排空自己的收件箱。
 可复用 Team（在工作区预先定义队友名单，新建会话时选用）见 docs/team-definition-design.md。
 
+> 本文保留团队邮箱功能的演进记录。当前数据库会话生命周期和运行执行方式以
+> [agent-architecture.md](agent-architecture.md) 第 2、3 节及现行代码为准；本文早期的工作单元网关和调度器说明已过时。
+
 ## 1. 范围与拍板
 
 - 做 s09 全部能力，加持久化的 s10 关停握手；计划审批不做，`plan_approval_response` 仍只是普通消息类型。
 - lead 回合结束后收到队友消息：自动起一个系统回合（方案 B），没有用户输入时连续自动回合有上限。
-- 用户发言撞上执行中的回合（含自动回合）：第 7 步起注入它，在下一个轮次边界认领入史（docs/short-transaction-design.md P1）；
+- 用户发言撞上执行中的回合（含自动回合）：在下一个轮次边界认领入史；
   之前是按用户取消中断自动回合再开始用户回合。
 
 ## 2. 现状问题
@@ -38,9 +41,8 @@
 
 ## 4. 执行模型
 
-> 第 5 步（docs/short-transaction-design.md §9、§10、§18）起，队友一侧改为持久化执行：激活的每一步是工作单元网关里的一个短事务，
-> 认领与续跑由每进程一个的调度器（runtime/scheduler.py）负责，收件认领即入史，历史在 team_member_messages。下面 4.2、4.3 与
-> 第 6、8 节按第 5 步改写；lead 一侧（4.4）第 7 步再改。
+> 当前 lead 回合与队友激活都由 `runtime.execution._run` 持有一个 `AsyncSession`，执行体成功后提交，异常或取消时回滚。
+> 下面的分步提交与调度器说明记录了历史方案；现行执行边界以 [agent-architecture.md](agent-architecture.md) 第 2、3 节为准。
 
 ### 4.1 激活复用后台执行
 
@@ -68,21 +70,21 @@ lead 回合用 TurnLeases（session_turns），队友激活用 ActivationLeases�
 
 ### 4.3 一次激活
 
-循环若干个工作周期，每个周期跑 ReAct（上限 TEAMMATE_MAX_ROUNDS），每一步各是一个带激活围栏的工作单元：
+循环若干个工作周期，每个周期跑 ReAct（上限 TEAMMATE_MAX_ROUNDS）。当前执行会话覆盖整个激活：
 1. 每轮开头（含第 1 轮）是轮次边界：没有历史时先写身份块与初始任务；认领未读（每次至多 20 条、正文 2 万字，超出留给下一轮）
-   与可认领任务，写进历史，同一次提交（认领即入史，不再回滚重投）；收到 lead 的消息时 autonomous_cycles 清零；
-2. assistant 消息一行；工具调用的记录与结果行同一次提交（事务型工具的业务写入也在其中）；
+   与可认领任务，写进历史；收到 lead 的消息时 autonomous_cycles 清零；
+2. assistant 消息、工具调用、工具结果与事务型工具的业务写入在当前执行会话中依次处理；
 3. 周期收尾：锁成员行，autonomous_cycles 加一；已关停则结束；还有 lead 的未读、或自主周期没用尽且有未读，则继续下一个周期；
-   否则原子转空闲并给 lead 发 idle_notification（本周期最终答复）。
+   否则转空闲并给 lead 发 idle_notification（本周期最终答复）。激活结束时由执行包装层统一提交。
 
 autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息能让它继续，通知里说明等待 lead 指示，
 防止队友之间互相对话无限循环；单次激活最多 TEAMMATE_MAX_CYCLES_PER_ACTIVATION 个周期，到达后还有未读时结束本激活、
 建确定性 ID 的后继激活接着干。激活失败时激活记 failed（成员随之派生为 idle），给 lead 发失败通知，不自动重试，已入史的内容保留。
-进程关闭或崩溃时激活按最后提交的阶段续跑（见 docs/short-transaction-design.md §10.1）。
+进程关闭或崩溃时激活按最后提交的阶段续跑。
 
 ### 4.4 lead 收件与自动回合
 
-第 7 步起 lead 收件并入会话的输入队列（docs/short-transaction-design.md §8），下面是现状：
+第 7 步起 lead 收件并入会话的输入队列，下面是当时的实现记录：
 
 - 发给 lead 的消息（含空闲通知、关停回应）写入后走入队握手（`SessionService.ensure_lead_turn`）：lead 有活跃回合
   由它认领；没有则在同一事务里认领未读建 queued 回合（origin=team），提交后以唤醒提示交给调度器，调度器认领后启动，
@@ -93,7 +95,7 @@ autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息
 - 自动回合上限派生（§8.4）：最近一次用户发言之后新建的 origin=team 回合数到 AGENTOS_TEAM_MAX_AUTO_TURNS 时，纯队友
   输入停放到用户下次发言，由用户发言的回合一并认领；Workflow 会话不收队友消息。
   到达上限后消息留在收件箱，等用户下一次发言时由 before_round 注入。
-- 用户发言时若有活跃回合（含 origin=team），发言注入它，在下一个轮次边界认领入史（P1，docs/short-transaction-design.md §8.5）。
+- 用户发言时若有活跃回合（含 origin=team），发言注入它，在下一个轮次边界认领入史。
 - 自动回合不触发 UserPromptSubmit Hook，也不写记忆：起始消息是队友消息，不是用户的话。
   记忆召回照常进行，但选择器取「最近用户原话」时跳过 origin=team 的回合（memory/recall/repository.py）。
 
@@ -114,9 +116,8 @@ autonomous_cycles 达到 TEAMMATE_MAX_AUTONOMOUS_CYCLES 时只有 lead 的消息
 
 ## 6. 工具与端口
 
-- 团队工具（TeamCreate、TeamSpawn、SendMessage、TeamList、ListMessages）是事务型工具（harness/adapters/tools/builtin/team.py，
-  `apply(db, args, ctx)`）：在调用方（队友激活或 lead 回合）的工作单元里执行，业务写入与调用记录、结果消息同一次提交，
-  收件人提交后即可见，唤醒以提示在提交后交给调度器。TeamList、TeamSpawn 返回的成员状态按 3 节派生。
+- 团队工具（TeamCreate、TeamSpawn、SendMessage、TeamList、ListMessages）使用调用方的 `AsyncSession`：
+  业务写入与工具调用、结果消息一起由后台执行结束时提交。TeamList、TeamSpawn 返回的成员状态按 3 节派生。
 - lead 收件是会话域的输入队列（轮次边界与终态脚本认领，4.4 节）。
 - 删除 ReadInbox：收件改为自动注入。
 - SendMessage 新增 request_id、approve 两个字段，仅关停回应使用。

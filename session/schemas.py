@@ -160,10 +160,11 @@ class SessionMessageResponse(BaseModel):
     token_estimate: int = Field(description="预估token数")
     created_at: datetime = Field(description="创建时间")
     stream_offset: int | None = Field(
-        default=None, description="写入时事件流已折叠到的offset（落库水位），没有事件流时为空"
+        default=None,
+        description="消息写入时事件流已折叠到的位置",
     )
     in_flight: bool = Field(
-        default=False, description="是否属于执行中的运行（按租约现算）；执行中的运行以订阅快照为准"
+        default=False, description="是否属于当前仍在执行的运行；执行中的运行以订阅快照为准"
     )
     input_ids: list[int] = Field(
         default_factory=list,
@@ -234,8 +235,8 @@ class ActiveTurnResponse(BaseModel):
 
     turn_id: UUID = Field(description="最新交互轮次ID")
     status: str = Field(description="轮次业务状态")
-    executing: bool = Field(description="是否有执行中的任务(执行租约有效)")
-    last_event_offset: int = Field(description="已分配的最大事件offset")
+    executing: bool = Field(description="是否有执行中的任务")
+    last_event_offset: int = Field(description="已分配的最大事件序号")
 
 
 class TurnCancelResponse(BaseModel):

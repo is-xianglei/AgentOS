@@ -8,52 +8,13 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
 from ontology.exploration import canvas as canvas_ops
 
-# ---------------------------------------------------------------------- 类型提示映射
-
-_TYPE_MAP: dict[str, str] = {
-    "string": "string",
-    "text": "string",
-    "str": "string",
-    "名称": "string",
-    "编号": "string",
-    "code": "string",
-    "int": "integer",
-    "integer": "integer",
-    "数量": "integer",
-    "count": "integer",
-    "decimal": "decimal",
-    "number": "decimal",
-    "float": "decimal",
-    "金额": "decimal",
-    "amount": "decimal",
-    "bool": "boolean",
-    "boolean": "boolean",
-    "date": "datetime",
-    "datetime": "datetime",
-    "时间": "datetime",
-    "timestamp": "datetime",
-    "enum": "enum",
-}
-
 _SNAKE_PATTERN = re.compile(r"[^A-Za-z0-9]+")
-
-
-def _type_hint(hint: str, warnings: list[str], where: str) -> str:
-    key = hint.strip().lower()
-    mapped = _TYPE_MAP.get(key)
-    if mapped:
-        return mapped
-    for token, result in _TYPE_MAP.items():
-        if token in key:
-            return result
-    warnings.append(f"{where}: 类型提示「{hint}」无法识别，退回 string")
-    return "string"
 
 
 def _to_snake(text: str) -> str:
@@ -66,6 +27,26 @@ def _stable_id(seed: str, used_ids: dict[str, str]) -> str:
     new_id = str(uuid.uuid4())
     used_ids[seed] = new_id
     return new_id
+
+
+def _snapshot_fields(
+    fields: list[dict[str, Any]], seed: str, id_map: dict[str, str]
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for field in fields:
+        item = {
+            "id": _stable_id(f"{seed}:{field['name']}", id_map),
+            "name": field["name"],
+            "display_name": field["display_name"],
+            "type": field["type_hint"],
+            "required": field["required"],
+        }
+        if field["enum"]:
+            item["allowed_values"] = list(field["enum"])
+        if field["notes"]:
+            item["description"] = field["notes"]
+        result.append(item)
+    return result
 
 
 def _tech_name(item: Mapping[str, Any], kind: str, used_names: dict[str, str]) -> str:
@@ -155,8 +136,6 @@ def convert(
 
     # canvas object name → snapshot object_type UUID
     obj_name_to_id: dict[str, str] = {}
-    # canvas actor name → snapshot object_type UUID (only person/org get structural types)
-    actor_name_to_id: dict[str, str] = {}
     # canvas behavior name → snapshot action UUID
     behavior_name_to_id: dict[str, str] = {}
 
@@ -173,37 +152,8 @@ def convert(
         type_id = _stable_id(seed, id_map)
         tech = _tech_name(obj, "object", used_obj_names)
         display = _display(obj) or tech
-        props: list[dict[str, Any]] = []
-        for attribute in obj.get("attributes") or []:
-            attr_name = str(attribute.get("name") or "").strip()
-            if not attr_name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", attr_name):
-                warnings.append(f"object {tech}: 属性「{attr_name}」名不合法，已跳过")
-                continue
-            attr_type = str(attribute.get("type_hint") or "string")
-            mapped_type = _type_hint(attr_type, warnings, f"object {tech}.{attr_name}")
-            prop: dict[str, Any] = {
-                "id": _stable_id(f"prop:{canvas_id}:{attr_name}", id_map),
-                "name": attr_name,
-                "type": mapped_type,
-                "required": bool(attribute.get("required")),
-                "display_name": attr_name,
-            }
-            if mapped_type == "enum":
-                values = [str(v) for v in attribute.get("enum") or [] if str(v).strip()]
-                if len(values) < 2:
-                    warnings.append(
-                        f"object {tech}: 属性「{attr_name}」枚举值不足 2 个，退回 string"
-                    )
-                    prop["type"] = "string"
-                else:
-                    prop["allowed_values"] = values
-            if attribute.get("notes"):
-                prop["description"] = str(attribute["notes"])
-            props.append(prop)
+        props = _snapshot_fields(obj["attributes"], f"prop:{canvas_id}", id_map)
         primary = str(obj.get("key_attribute") or "").strip()
-        if not primary and props:
-            primary = props[0]["name"]
-            warnings.append(f"object {tech}: 未填业务主键，自动取第一个属性「{primary}」")
         entry: dict[str, Any] = {
             "id": type_id,
             "name": tech,
@@ -224,8 +174,7 @@ def convert(
     for actor in data["actors"]:
         actor_kind = str(actor.get("kind") or "person")
         canvas_id = int(actor["id"])
-        actor_name = str(actor.get("name") or "")
-        display = _display(actor) or actor_name
+        display = _display(actor)
         if actor_kind not in {"person", "org"}:
             skipped.append(
                 _result(
@@ -241,24 +190,8 @@ def convert(
         seed = f"actor:{canvas_id}"
         type_id = _stable_id(seed, id_map)
         tech = _tech_name(actor, "actor", used_obj_names)
-        props = []
-        for attribute in actor.get("attributes") or []:
-            attr_name = str(attribute.get("name") or "").strip()
-            if not attr_name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", attr_name):
-                continue
-            attr_type = str(attribute.get("type_hint") or "string")
-            mapped_type = _type_hint(attr_type, warnings, f"actor {tech}.{attr_name}")
-            prop = {
-                "id": _stable_id(f"actor_prop:{canvas_id}:{attr_name}", id_map),
-                "name": attr_name,
-                "type": mapped_type,
-                "required": bool(attribute.get("required")),
-                "display_name": attr_name,
-            }
-            props.append(prop)
+        props = _snapshot_fields(actor["attributes"], f"actor_prop:{canvas_id}", id_map)
         primary = str(actor.get("key_attribute") or "").strip()
-        if not primary and props:
-            primary = props[0]["name"]
         entry = {
             "id": type_id,
             "name": tech,
@@ -270,7 +203,6 @@ def convert(
         if primary:
             entry["primary_key"] = primary
         object_types.append(entry)
-        actor_name_to_id[actor_name] = type_id
         created.append(
             _result(
                 "object_type", "actors", canvas_id, display or tech, type_id, "从参与方（person/org）转换"
@@ -337,7 +269,6 @@ def convert(
     for behavior in data["behaviors"]:
         canvas_id = int(behavior["id"])
         display = _display(behavior)
-        actor_name = str(behavior.get("actor") or "").strip()
         obj_name = str(behavior.get("object") or "").strip()
         obj_type_id = obj_name_to_id.get(obj_name)
         if obj_type_id is None:
@@ -355,20 +286,7 @@ def convert(
         seed = f"action:{canvas_id}"
         action_id = _stable_id(seed, id_map)
         tech = _tech_name(behavior, "action", used_act_names)
-        params: list[dict[str, Any]] = []
-        for index, inp in enumerate(behavior.get("inputs") or []):
-            inp_name = _to_snake(str(inp))
-            if not inp_name:
-                continue
-            params.append(
-                {
-                    "id": _stable_id(f"param:{canvas_id}:{index}", id_map),
-                    "name": inp_name,
-                    "type": "string",
-                    "required": True,
-                    "display_name": str(inp),
-                }
-            )
+        params = _snapshot_fields(behavior["inputs"], f"param:{canvas_id}", id_map)
         requires_approval = bool(behavior.get("needs_approval"))
         entry: dict[str, Any] = {
             "id": action_id,
@@ -402,9 +320,8 @@ def convert(
             seed = f"function:{canvas_id}"
             fn_id = _stable_id(seed, id_map)
             tech = _tech_name(rule, "rule", used_fn_names)
-            obj_type_id_ref = (
-                obj_name_to_id.get(applies_to) or behavior_name_to_id.get(applies_to)
-            )
+            obj_type_id_ref = obj_name_to_id.get(applies_to)
+            action_id_ref = behavior_name_to_id.get(applies_to)
             fn_entry: dict[str, Any] = {
                 "id": fn_id,
                 "name": tech,
@@ -417,6 +334,8 @@ def convert(
             }
             if obj_type_id_ref:
                 fn_entry["target_object_type_id"] = obj_type_id_ref
+            elif action_id_ref:
+                fn_entry["target_action_id"] = action_id_ref
             if rule.get("error_message"):
                 fn_entry["error_message"] = str(rule["error_message"])
             functions.append(fn_entry)
@@ -502,7 +421,7 @@ def convert(
             )
         )
 
-    # ---- 7. scenarios / processes → document only
+    # ---- 7. scenarios / processes → 业务画布和需求文档
     for scenario in data["scenarios"]:
         skipped.append(
             _result(
@@ -511,7 +430,7 @@ def convert(
                 int(scenario["id"]),
                 _display(scenario),
                 "",
-                "业务场景只进需求文档，不产生结构元素",
+                "业务场景保留在业务画布和需求文档中",
             )
         )
     for process in data["processes"]:
@@ -522,7 +441,7 @@ def convert(
                 int(process["id"]),
                 _display(process),
                 "",
-                "业务流程只进需求文档，不产生结构元素",
+                "业务流程保留在业务画布和需求文档中",
             )
         )
 

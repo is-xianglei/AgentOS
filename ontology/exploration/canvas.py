@@ -40,10 +40,25 @@ class _Strict(BaseModel):
 class Attribute(_Strict):
     id: int | None = Field(default=None, ge=1)
     name: str = Field(min_length=1, max_length=120)
-    type_hint: str = Field(default="string", max_length=40)
+    display_name: str = Field(min_length=1, max_length=200)
+    type_hint: Literal["string", "integer", "decimal", "boolean", "date", "datetime", "enum"]
     required: bool = False
     enum: list[str] = Field(default_factory=list)
     notes: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        if not snap.PROPERTY_NAME_PATTERN.fullmatch(value):
+            raise ValueError("字段名必须是英文标识符，例如 customer_id")
+        return value
+
+    @field_validator("display_name")
+    @classmethod
+    def _check_display_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("业务显示名不能为空")
+        return value.strip()
 
 
 class Relation(_Strict):
@@ -90,7 +105,7 @@ class BehaviorElement(_Strict):
     actor: str = ""
     object: str = ""
     trigger: str = ""
-    inputs: list[str] = Field(default_factory=list)
+    inputs: list[Attribute] = Field(default_factory=list)
     outcome: str = ""
     from_state: str = ""
     to_state: str = ""
@@ -181,19 +196,15 @@ _MODELS: dict[str, type[_Strict]] = {
     "processes": ProcessElement,
 }
 
-# 需要按子项增量合并的字段；其余数组字段（inputs、constraints、objects 等）整体替换。
+# 需要按子项增量合并的字段；其余数组字段整体替换。
 _SUBITEMS: dict[str, tuple[str, ...]] = {
     "objects": ("attributes", "relations"),
+    "actors": ("attributes",),
+    "behaviors": ("inputs",),
     "processes": ("steps", "branches", "metrics"),
 }
 
-_SUBITEM_MODELS: dict[tuple[str, str], type[_Strict]] = {
-    ("objects", "attributes"): Attribute,
-    ("objects", "relations"): Relation,
-    ("processes", "steps"): ProcessStep,
-    ("processes", "branches"): ProcessBranch,
-    ("processes", "metrics"): Metric,
-}
+_FIELD_LISTS = {"objects": "attributes", "actors": "attributes", "behaviors": "inputs"}
 
 
 def empty_canvas() -> dict[str, Any]:
@@ -201,7 +212,9 @@ def empty_canvas() -> dict[str, Any]:
 
 
 def _subitem_key(kind: str, field: str, item: Mapping[str, Any]) -> tuple[Any, ...] | None:
-    if (kind, field) in (("objects", "attributes"), ("objects", "relations"), ("processes", "metrics")):
+    if _FIELD_LISTS.get(kind) == field or (kind, field) in {
+        ("objects", "relations"), ("processes", "metrics")
+    }:
         name = item.get("name")
         return (name,) if name else None
     if (kind, field) == ("processes", "steps"):
@@ -254,9 +267,28 @@ def _validate_items(kind: str, items: Sequence[Mapping[str, Any]]) -> list[dict[
             location = ".".join(str(part) for part in first.get("loc") or ())
             raise _invalid(
                 f"{kind}[{index}] 的 {location} 不合法：{first.get('msg')}",
-                {"kind": kind, "index": index, "field": location},
-            )
+                {"kind": kind, "index": index, "name": item.get("name"), "field": location},
+            ) from exc
+        field = _FIELD_LISTS.get(kind)
+        if field is not None:
+            _check_field_names(result[-1][field], kind, field, result[-1]["name"])
     return result
+
+
+def _check_field_names(
+    fields: Sequence[Mapping[str, Any]], kind: str, field: str, owner: str
+) -> None:
+    names: set[str] = set()
+    for item in fields:
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        if name in names:
+            raise _invalid(
+                f"{kind}「{owner}」的 {field} 中字段「{name}」重复",
+                {"kind": kind, "name": owner, "field": field, "field_name": name},
+            )
+        names.add(name)
 
 
 def _check_unique_names(canvas: Mapping[str, Any]) -> None:
@@ -347,10 +379,16 @@ def _merge_subitems(
     patches: Sequence[Any],
     kind: str,
     field: str,
+    owner: str,
 ) -> list[dict[str, Any]]:
     # 显式传 [] 是清空整表；没有提供这个字段时调用方不会进来。
     if not patches:
         return []
+    if _FIELD_LISTS.get(kind) == field:
+        named_patches = [
+            patch for patch in patches if isinstance(patch, Mapping) and not patch.get("_delete")
+        ]
+        _check_field_names(named_patches, kind, field, owner)
     result = [deepcopy(dict(item)) for item in existing]
     for patch in patches:
         if not isinstance(patch, Mapping):
@@ -383,7 +421,8 @@ def _merge_element(
         if key == "id":
             continue
         if key in _SUBITEMS.get(kind, ()) and isinstance(value, list):
-            merged[key] = _merge_subitems(merged.get(key) or [], value, kind, key)
+            owner = str(patch.get("name") or merged.get("name") or "")
+            merged[key] = _merge_subitems(merged.get(key) or [], value, kind, key, owner)
         else:
             merged[key] = deepcopy(value)
     if not str(merged.get("name") or "").strip():
@@ -523,10 +562,26 @@ def project_elements(
 # ------------------------------------------------------------------ 快照反向投影
 
 
+def _fields_from_snapshot(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    fields: list[dict[str, Any]] = []
+    for item in items:
+        name = item.get("name")
+        if not name:
+            continue
+        fields.append({
+            "name": name,
+            "display_name": item.get("display_name") or name,
+            "type_hint": item.get("type") or "string",
+            "required": bool(item.get("required", False)),
+            "enum": list(item.get("allowed_values") or []),
+            "notes": item.get("description") or "",
+        })
+    return fields
+
+
 def canvas_from_snapshot(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     """把本体快照反向投影成初始画布：对象类型、属性、链接与动作；主体 / 事件 / 规则等留空。"""
     data = snap.normalize_snapshot(snapshot)
-    objects = {str(item.get("id")): item for item in data["object_types"]}
     object_names = {
         str(item.get("id")): str(item.get("name") or item.get("display_name") or "")
         for item in data["object_types"]
@@ -534,15 +589,7 @@ def canvas_from_snapshot(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     object_canvas: list[dict[str, Any]] = []
     for item in data["object_types"]:
         object_id = str(item.get("id"))
-        attributes = [
-            {
-                "name": str(prop.get("name") or ""),
-                "type_hint": str(prop.get("type") or "string"),
-                "required": bool(prop.get("required", False)),
-            }
-            for prop in item.get("properties") or []
-            if prop.get("name")
-        ]
+        attributes = _fields_from_snapshot(item.get("properties") or [])
         relations: list[dict[str, Any]] = []
         for link in data["link_types"]:
             if str(link.get("source_object_type_id")) != object_id:
@@ -578,11 +625,7 @@ def canvas_from_snapshot(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
                 "display_name": action.get("display_name"),
                 "description": str(action.get("description") or ""),
                 "object": object_names.get(object_type_id, ""),
-                "inputs": [
-                    str(param.get("name") or "")
-                    for param in action.get("parameters") or []
-                    if param.get("name")
-                ],
+                "inputs": _fields_from_snapshot(action.get("parameters") or []),
                 "needs_approval": bool(action.get("requires_approval", False)),
             }
         )

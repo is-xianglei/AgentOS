@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
-from api.deps import CurrentAdmin, CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentAdmin, CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from model_service import actions
 from model_service import service as model_scripts
@@ -30,84 +30,84 @@ async def schemas(request: Request, user: CurrentUser, workspace_id: CurrentWork
 
 @router.get("/providers", response_model=ApiResponse[list[ModelProviderResponse]])
 async def providers(
-    request: Request, uow: UnitOfWorkDep, user: CurrentAdmin, workspace_id: CurrentWorkspaceId
+    request: Request, user: CurrentAdmin, workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    return ok(await uow.read(model_scripts.list_providers, workspace_id), request)
+    return ok(await model_scripts.list_providers(db, workspace_id), request)
 
 
 @router.post("/providers", response_model=ApiResponse[ModelProviderResponse])
 async def create_provider(
+    db: DatabaseSession,
     payload: ModelProviderInput,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await actions.save_provider(uow, workspace_id, payload), request)
+    return ok(await actions.save_provider(db, workspace_id, payload), request)
 
 
 @router.put("/providers/{provider_id}", response_model=ApiResponse[ModelProviderResponse])
 async def update_provider(
+    db: DatabaseSession,
     provider_id: str,
     payload: ModelProviderUpdate,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await actions.save_provider(uow, workspace_id, payload, provider_id), request)
+    return ok(await actions.save_provider(db, workspace_id, payload, provider_id), request)
 
 
 @router.delete("/providers/{provider_id}", response_model=ApiResponse[dict[str, bool]])
 async def delete_provider(
     provider_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    await uow.write(model_scripts.delete_provider, workspace_id, provider_id)
+    await model_scripts.delete_provider(db, workspace_id, provider_id)
     return ok({"deleted": True}, request)
 
 
 @router.post("/providers/{provider_id}/test", response_model=ApiResponse[ModelTestResponse])
 async def test_provider(
+    db: DatabaseSession,
     provider_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await actions.test_provider(uow, workspace_id, provider_id), request)
+    return ok(await actions.test_provider(db, workspace_id, provider_id), request)
 
 
 @router.post("/providers/detect-context", response_model=ApiResponse[dict[str, Any]])
 async def detect_context(
     payload: ModelProbeRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await actions.detect_context(uow, workspace_id, payload), request)
+    return ok(await actions.detect_context(workspace_id, payload), request)
 
 
 @router.post("/providers/detect-reasoning", response_model=ApiResponse[dict[str, Any]])
 async def detect_reasoning(
     payload: ModelProbeRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await actions.detect_reasoning(uow, workspace_id, payload), request)
+    return ok(await actions.detect_reasoning(workspace_id, payload), request)
 
 
 @router.get("/roles", response_model=ApiResponse[list[ModelRoleResponse]])
 async def roles(
-    request: Request, uow: UnitOfWorkDep, user: CurrentAdmin, workspace_id: CurrentWorkspaceId
+    request: Request, user: CurrentAdmin, workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    return ok(await uow.read(model_scripts.list_roles, workspace_id), request)
+    return ok(await model_scripts.list_roles(db, workspace_id), request)
 
 
 @router.put("/roles/{role_key}", response_model=ApiResponse[dict[str, bool]])
@@ -115,11 +115,11 @@ async def assign_role(
     role_key: str,
     payload: ModelRoleRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    await uow.write(model_scripts.assign_role, workspace_id, role_key, payload.provider_id)
+    await model_scripts.assign_role(db, workspace_id, role_key, payload.provider_id)
     return ok({"assigned": True}, request)
 
 
@@ -127,31 +127,32 @@ async def assign_role(
 async def unassign_role(
     role_key: str,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    await uow.write(model_scripts.assign_role, workspace_id, role_key, None)
+    await model_scripts.assign_role(db, workspace_id, role_key, None)
     return ok({"assigned": False}, request)
 
 
 @router.get("/preferences", response_model=ApiResponse[ModelPreferencesRequest])
 async def preferences(
-    request: Request, uow: UnitOfWorkDep, user: CurrentUser, workspace_id: CurrentWorkspaceId
+    request: Request, user: CurrentUser, workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    return ok(await uow.read(model_scripts.read_preferences, workspace_id, user.id), request)
+    return ok(await model_scripts.read_preferences(db, workspace_id, user.id), request)
 
 
 @router.put("/preferences", response_model=ApiResponse[ModelPreferencesRequest])
 async def update_preferences(
     payload: ModelPreferencesRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    preferences = await uow.write(
-        model_scripts.update_preferences,
+    preferences = await model_scripts.update_preferences(
+        db,
         workspace_id,
         user.id,
         payload.default_model_provider_id,
@@ -161,6 +162,7 @@ async def update_preferences(
 
 @router.get("/capabilities", response_model=ApiResponse[dict[str, Any]])
 async def capabilities(
-    request: Request, uow: UnitOfWorkDep, user: CurrentUser, workspace_id: CurrentWorkspaceId
+    request: Request, user: CurrentUser, workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    return ok(await uow.read(model_scripts.read_capabilities, workspace_id, user.id), request)
+    return ok(await model_scripts.read_capabilities(db, workspace_id, user.id), request)

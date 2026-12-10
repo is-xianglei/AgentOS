@@ -106,7 +106,7 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 | 类别 | type | 说明 |
 |---|---|---|
-| 执行边界（RunEvent） | `run_started`、`run_resumed`、`run_end` | 第一帧是带 `turn_id` 的 `run_started`（发言注入已有轮次时第一帧是 `input_queued`，切到认领它的后继轮次时有 `run_switched`）；`run_resumed` 表示执行中断后由新的尝试续跑，带 `attempt` 与落库水位 `watermark`（丢弃水位之后、本次执行之前流出的内容），Workflow 回合另带 `sub_run_watermarks`（按 `sub_run_id` 给出各成员子运行自己的水位，覆盖这些子运行的 `watermark`：已结束的成员保留到结束时，没结束的整段丢弃）；`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention，读到它即结束（发言注入的流按上文切到后继轮次的除外） |
+| 执行边界（RunEvent） | `run_started`、`run_end` | 新运行以带 `turn_id` 的 `run_started` 开始；发言注入已有轮次时先收到 `input_queued`，切到认领该发言的后继轮次时收到 `run_switched`。`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention。 |
 | 会话级（RuntimeEvent） | `session_ready`、`task_snapshot` | 会话元信息；任务全量快照 |
 | 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress` | 带 `session_id`、`sequence`；主线帧（主 Agent、Workflow 编排者、队友激活流）不带归属，子运行帧（子代理、Workflow 成员）的 `type` 为 `subagent_event`，原事件名放在 `sub_type` |
 
@@ -130,7 +130,7 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":1,"sequence"
 - `GET /api/sessions/{session_id}/turns/{turn_id}/subscription`：断线重连。先发一帧 `run_snapshot`，再接着推送后续事件。
 - `POST /api/sessions/{session_id}/turns/{turn_id}/cancel`：取消执行中或排队待执行的轮次；已排队的发言不受影响，由后继轮次处理。
 - `POST /api/interactions/sessions/{session_id}/requests/{request_id}/resolve`：提交人工交互的决定。决定记下即返回，
-  请求里不执行工具；轮次回到排队，由调度器认领后接着执行，流从这次运行的 `run_started` 跟随到它的 `run_end`。
+  请求里不执行工具；本进程接着执行，流从新的 `run_started` 跟随到它的 `run_end`。
   同一决定重复提交只生效一次（返回现状），不同决定 409；已决定、还没执行的轮次可以用取消接口停止。
 - `GET /api/teams/stream?session_id=`：会话团队通知流，推送 `team_activation`（队友开始一次激活，带
   `activation_id`）与 `team_lead_turn`（队友消息触发的 lead 自动回合，带 `turn_id`），每帧带 `cursor`，

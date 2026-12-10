@@ -234,7 +234,7 @@ class McpOAuthTokenRecord(Base):
         nullable=True,
         comment="授权的 scope，用于展示与排查",
     )
-    # 刷新租约（docs/short-transaction-design.md §12.1）：按用户串行刷新靠持租约而不是持行锁跨 HTTP。
+    # 刷新租约：按用户串行刷新靠持租约而不是持行锁跨 HTTP。
     refresh_lease_owner: Mapped[str | None] = mapped_column(
         String(160),
         nullable=True,

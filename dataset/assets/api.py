@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, Header, Query, Request, Response, UploadFile
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from dataset.assets import actions as asset_actions
 from dataset.assets import service as asset_scripts
@@ -35,8 +35,8 @@ def _file_response(content: bytes, view: AssetView) -> Response:
 
 @transfer_router.post("/upload", summary="n8n 上传文件（上传令牌鉴权）")
 async def upload_file(
+    db: DatabaseSession,
     request: Request,
-    uow: UnitOfWorkDep,
     file: UploadFile = File(...),  # noqa: B008  FastAPI 的表单声明方式
     idempotency_key: str = Form(default=""),
     authorization: str | None = Header(default=None),
@@ -48,8 +48,7 @@ async def upload_file(
             f"附件超过 {asset_actions.MAX_UPLOAD_BYTES // 1024 // 1024} MB 上限",
         )
     ref = await asset_actions.upload(
-        uow,
-        authorization,
+        db, authorization,
         filename=file.filename or "",
         content_type=file.content_type or "",
         data=data,
@@ -60,36 +59,36 @@ async def upload_file(
 
 @asset_router.get("/{asset_id}", summary="附件信息", response_model=ApiResponse[dict])
 async def get_asset(
-    asset_id: str, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+    asset_id: str, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ):
-    view = await uow.read(asset_scripts.read_file_asset, workspace_id, asset_id)
+    view = await asset_scripts.read_file_asset(db, workspace_id, asset_id)
     return ok(asset_actions.file_ref(view), request)
 
 
 @asset_router.get("/{asset_id}/download", summary="下载附件", response_class=Response)
-async def download_asset(asset_id: str, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId):
-    content, view = await asset_actions.download(uow, workspace_id, asset_id)
+async def download_asset(db: DatabaseSession, asset_id: str, workspace_id: CurrentWorkspaceId):
+    content, view = await asset_actions.download(db, workspace_id, asset_id)
     return _file_response(content, view)
 
 
 @asset_router.get("/{asset_id}/share", summary="匿名分享状态", response_model=ApiResponse[dict])
 async def get_share(
-    asset_id: str, request: Request, uow: UnitOfWorkDep, workspace_id: CurrentWorkspaceId
+    asset_id: str, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ):
-    view = await uow.read(asset_scripts.read_file_asset, workspace_id, asset_id)
+    view = await asset_scripts.read_file_asset(db, workspace_id, asset_id)
     return ok(asset_actions.share_view(view), request)
 
 
 @asset_router.post("/{asset_id}/share", summary="生成匿名分享", response_model=ApiResponse[dict])
 async def create_share(
+    db: DatabaseSession,
     asset_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     regenerate: bool = Query(default=False),
 ):
-    data = await asset_actions.share(uow, workspace_id, current_user.id, asset_id, regenerate)
+    data = await asset_actions.share(db, workspace_id, current_user.id, asset_id, regenerate)
     return ok(data, request)
 
 
@@ -97,15 +96,14 @@ async def create_share(
 async def revoke_share(
     asset_id: str,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
-    workspace_id: CurrentWorkspaceId,
+    workspace_id: CurrentWorkspaceId, db: DatabaseSession,
 ):
-    view = await uow.write(asset_scripts.revoke_file_share, workspace_id, current_user.id, asset_id)
+    view = await asset_scripts.revoke_file_share(db, workspace_id, current_user.id, asset_id)
     return ok({**asset_actions.share_view(view), "status": "revoked"}, request)
 
 
 @public_router.get("/{token}/download", summary="匿名下载附件", response_class=Response)
-async def public_download(token: str, uow: UnitOfWorkDep):
-    content, view = await asset_actions.public_download(uow, token)
+async def public_download(db: DatabaseSession, token: str):
+    content, view = await asset_actions.public_download(db, token)
     return _file_response(content, view)

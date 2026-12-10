@@ -3,16 +3,16 @@
 只用领域值类型，不涉及 SDK 类型，也不认识 mcp_server 域的 ORM。
 - McpServerConnector 的实现在 harness/adapters/mcp/connector.py；
 - McpServerSource 的实现是 mcp_server/actions.py 的 McpServerCatalog，供 McpToolProvider 每回合读取配置与凭证；
-- McpServerRegistry 的实现是 mcp_server/actions.py 的 McpServerRequestRegistry（转发给同步的 McpServerService），
+- McpServerRegistry 的实现是 mcp_server/actions.py 的 McpServerGatewayRegistry（转发给 McpServerService），
   供 McpAdminService 编排管理操作；
 - McpOAuthStore 的实现是 mcp_server/actions.py 的 McpOAuthCatalog，供 OAuth 适配器读写客户端注册与 token，
-  每次调用自开短事务，不借用回合或请求的会话；
+  使用当前请求或运行的数据库会话；
 - OAuthStateStore 存授权进行中的 state，实现在 harness/adapters/mcp/oauth_state.py（Redis 与进程内两种）。
 """
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from harness.domain.mcp import (
     McpProbeResult,
@@ -36,6 +36,9 @@ from harness.domain.mcp_oauth import (
     OAuthCallback,
 )
 from harness.domain.tool import ToolScope
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class McpServerConnector(ABC):
@@ -61,13 +64,21 @@ class McpServerConnector(ABC):
         """
 
     @abstractmethod
-    async def begin_oauth(self, config: McpServerConfig, *, workspace_id: int, user_id: int) -> str:
+    async def begin_oauth(
+        self,
+        db: AsyncSession,
+        config: McpServerConfig,
+        *,
+        workspace_id: int,
+        user_id: int,
+    ) -> str:
         """授权前半程：发现元数据、校验 issuer、注册客户端（CIMD 优先，其次 DCR），生成 PKCE 与 state，
         把流程状态写进 state 存储，返回带 resource 参数的授权地址。失败抛中文 AgentException。"""
 
     @abstractmethod
     async def complete_oauth(
         self,
+        db: AsyncSession,
         callback: OAuthCallback,
         *,
         workspace_id: int,
@@ -81,11 +92,12 @@ class McpServerConnector(ABC):
     @abstractmethod
     async def refresh_oauth_snapshot(
         self,
+        db: AsyncSession,
         config: McpServerConfig,
         user_id: int,
         token: McpOAuthToken,
     ) -> bool:
-        """授权成功后用新 token 拉一次工具清单，与快照不一致时在独立短事务里回写；返回是否写入。
+        """授权成功后用新 token 拉一次工具清单，与快照不一致时回写；返回是否写入。
 
         失败只记日志、返回 False，不影响授权本身。
         """
@@ -96,21 +108,23 @@ class McpServerConnector(ABC):
 
 
 class McpOAuthStore(Protocol):
-    """OAuth 客户端注册与用户 token 的持久化，供 OAuth 适配器使用；实现每次调用自开短事务并提交。
+    """使用当前请求或运行会话读写 OAuth 客户端注册与 token。"""
 
-    不借用回合或请求的会话：刷新换来的新 token 必须落库，不能随回合回滚而丢（旧 refresh_token 可能已失效）。
-    """
+    async def get_client(self, db: AsyncSession, server_id: int) -> McpOAuthClient | None: ...
 
-    async def get_client(self, server_id: int) -> McpOAuthClient | None: ...
-
-    async def save_client(self, server_id: int, client: McpOAuthClient) -> None:
+    async def save_client(
+        self, db: AsyncSession, server_id: int, client: McpOAuthClient
+    ) -> None:
         """写入或替换这个 server 的客户端注册（软删旧行再插新行）。"""
         ...
 
-    async def get_token(self, server_id: int, user_id: int) -> McpOAuthToken | None: ...
+    async def get_token(
+        self, db: AsyncSession, server_id: int, user_id: int
+    ) -> McpOAuthToken | None: ...
 
     async def refresh_token_leased(
         self,
+        db: AsyncSession,
         server_id: int,
         user_id: int,
         stale_access_token: str,
@@ -121,12 +135,15 @@ class McpOAuthStore(Protocol):
         等别处的刷新或本次刷新超过时限、刷新失败都抛异常，调用方据此判为需要重新授权。"""
         ...
 
-    async def invalidate_token(self, server_id: int, user_id: int, access_token: str) -> bool:
+    async def invalidate_token(
+        self, db: AsyncSession, server_id: int, user_id: int, access_token: str
+    ) -> bool:
         """把 token 标记为失效（软删），下一回合判为需要重新授权；库里已是别的 token 时不动，返回是否软删。"""
         ...
 
     async def record_tools_snapshot(
         self,
+        db: AsyncSession,
         server_id: int,
         config_rev: int,
         tools: Sequence[McpToolSummary],
@@ -154,17 +171,19 @@ class McpServerSource(Protocol):
     """按身份列出可用 server 配置与凭证的窄接口，M1b 由 mcp_server 域实现。
 
     返回 scope 所在工作区已启用的共享 server，加上 scope.user_id 本人的私有 server；
-    server_id 一律非空。实现自己开短数据库会话，读完即关，不占用回合的事务。
+    server_id 一律非空；数据库访问复用当前回合的会话。
     """
 
-    async def list_servers(self, scope: ToolScope) -> Sequence[McpServerEntry]: ...
+    async def list_servers(
+        self, db: AsyncSession, scope: ToolScope
+    ) -> Sequence[McpServerEntry]: ...
 
 
 class McpServerRegistry(Protocol):
     """server 配置的读写：角色与可见性校验、重名检查、持久化与探测结果，不做网络 I/O。
 
-    实现是 mcp_server/actions.py 的 McpServerGatewayRegistry：规则都在同步数据层 McpServerService，每个方法经
-    不属于任何执行的工作单元网关执行一个事务脚本；应用层测试换成内存实现。actor_user_id 是当前登录用户；
+    实现是 mcp_server/actions.py 的 McpServerGatewayRegistry：业务规则都在 McpServerService；
+    应用层测试可换成内存实现。actor_user_id 是当前登录用户；
     看不到的 server（别人的私有 server、别的工作区、已删除、普通成员眼里停用的共享 server）一律报 404，
     不区分原因。
     """

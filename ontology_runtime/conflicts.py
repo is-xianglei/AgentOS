@@ -13,7 +13,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from sqlalchemy import func, select, tuple_
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology.models import OntologyTrialLinkRecord, OntologyTrialObjectRecord
 from ontology_runtime.models import (
@@ -96,8 +96,8 @@ def empty_report() -> dict[str, Any]:
     }
 
 
-def _latest_facts(
-    db: Session,
+async def _latest_facts(
+    db: AsyncSession,
     ontology_id: int,
     kind: str,
     coordinates: Sequence[tuple[str, str]],
@@ -125,15 +125,15 @@ def _latest_facts(
             .subquery()
         )
         stmt = select(model).join(ranked, model.id == ranked.c.fact_id).where(ranked.c.rank == 1)
-        for fact in db.scalars(stmt):
+        for fact in await db.scalars(stmt):
             latest[(fact.subject_key, fact.property_name)] = fact
     return latest
 
 
-def _existence(
-    db: Session, ontology_id: int, kind: str, keys: Iterable[str]
+async def _existence(
+    db: AsyncSession, ontology_id: int, kind: str, keys: Iterable[str]
 ) -> dict[str, OntologyFactRecord]:
-    facts = _latest_facts(db, ontology_id, kind, [(key, "exists") for key in sorted(set(keys))])
+    facts = await _latest_facts(db, ontology_id, kind, [(key, "exists") for key in sorted(set(keys))])
     return {key: fact for (key, _), fact in facts.items()}
 
 
@@ -141,8 +141,8 @@ def _object_state(object_type_id: str, properties: dict[str, Any]) -> dict[str, 
     return redact({"exists": True, "object_type_id": object_type_id, "properties": properties})
 
 
-def runtime_state_conflicts(
-    db: Session,
+async def runtime_state_conflicts(
+    db: AsyncSession,
     ontology_id: int,
     release_id: int,
     trial_objects: Sequence[OntologyTrialObjectRecord],
@@ -151,7 +151,7 @@ def runtime_state_conflicts(
     """当前发布的正式实例与试跑候选逐项比对：属性、对象存在性、关系。"""
     repo = OntologyRuntimeRepository(db)
     current: dict[str, OntologyObjectInstanceRecord] = {
-        item.instance_key: item for item in repo.instances(ontology_id, release_id)
+        item.instance_key: item for item in await repo.instances(ontology_id, release_id)
     }
     candidates = {item.instance_key: item for item in trial_objects}
     conflicts: list[dict[str, Any]] = []
@@ -184,7 +184,7 @@ def runtime_state_conflicts(
                     candidate_present,
                     str(record.object_type_id),
                 )
-    latest = _latest_facts(db, ontology_id, "property", sorted(differing))
+    latest = await _latest_facts(db, ontology_id, "property", sorted(differing))
     for (key, name), values in sorted(differing.items()):
         current_value, current_present, candidate_value, candidate_present, type_id = values
         fact = latest.get((key, name))
@@ -212,7 +212,7 @@ def runtime_state_conflicts(
         )
 
     # ---------- 对象存在性：候选会删掉运行态建的对象，或复活运行态删掉的对象
-    exists = _existence(db, ontology_id, "object", current.keys() | candidates.keys())
+    exists = await _existence(db, ontology_id, "object", current.keys() | candidates.keys())
     for key in sorted(current.keys() - candidates.keys()):
         record = current[key]
         fact = exists.get(key)
@@ -250,7 +250,7 @@ def runtime_state_conflicts(
     # ---------- 关系：存在性、端点或属性不同
     keys_by_id = {record.id: key for key, record in current.items()}
     current_links: dict[str, OntologyLinkInstanceRecord] = {
-        item.link_key: item for item in repo.links(ontology_id, release_id)
+        item.link_key: item for item in await repo.links(ontology_id, release_id)
     }
     candidate_links = {item.link_key: item for item in trial_links}
 
@@ -263,7 +263,7 @@ def runtime_state_conflicts(
             "properties": dict(props or {}),
         }
 
-    link_facts = _existence(db, ontology_id, "link", current_links.keys() | candidate_links.keys())
+    link_facts = await _existence(db, ontology_id, "link", current_links.keys() | candidate_links.keys())
     for key in sorted(current_links.keys() | candidate_links.keys()):
         record = current_links.get(key)
         candidate_link = candidate_links.get(key)

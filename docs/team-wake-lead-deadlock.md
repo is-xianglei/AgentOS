@@ -1,6 +1,9 @@
 # 队友回信唤醒 lead 时死锁
 
-队友在一个工作周期里用 `SendMessage` 回复 lead，工具调用会同步等 `wake_lead` 返回。`wake_lead` 新开一个事务去锁会话行，而这一行已经被队友自己还没提交的周期事务锁住。等待环里有一条边在 Python 里，PostgreSQL 的死锁检测看不到，库里也没配锁等待超时，于是会话一直卡在执行中，相关连接一直不释放。
+> 本文记录 2026-11-15 的事故现场与修复过程。后续实现已调整，当前数据库会话和执行边界以
+> [agent-architecture.md](agent-architecture.md) 第 2、3 节及现行代码为准。
+
+此文记录的现场和修复发生于旧事务实现。当前执行采用显式 `AsyncSession` 操作边界，工具写入与唤醒提示在提交后按序处理。以下历史代码路径、锁等待分析和行号仅用于事故归档，不描述当前实现。
 
 | 项 | 内容 |
 | --- | --- |
@@ -59,7 +62,7 @@
 
 1. `runtime/subagent.py:996` `_run_cycle`：一个工作周期从收件、ReAct 到 `finish_cycle` 是同一个事务，第 1030 行才提交。周期里的工具调用都在这个事务里执行。
 2. `tools/service.py:260` `start_call` → `tools/repository.py:137` `ToolRepository.start`：执行工具前先插入 `tool_calls` 并 flush。`tool_calls.session_id` 有外键 `tool_calls_session_id_fkey` 指向 `sessions`，外键检查会对这一行会话加 `FOR KEY SHARE`，持有到事务结束。
-3. `harness/adapters/tools/builtin/team.py:206` `SendMessageTool.run` → `runtime/team.py:145` `TeamRuntime.send`：消息在独立的短事务里提交，这一步没有问题。但提交后在工具调用内部直接 `await self._after_delivery(...)`（第 173 行），收件人是 lead 时进入 `wake_lead`（第 176 行）。`spawn` 在第 142 行有同样的写法。
+3. 旧实现中 `SendMessageTool.run` → `TeamRuntime.send` 会在独立事务里提交消息，并在工具调用内部直接等待 `_after_delivery(...)`。当前代码路径已移除，相关旧行号仅保留用于事故说明。
 4. `runtime/agent.py:299` `start_team_turn` → `session/service.py:428` `lock_for_team_turn` → `session/repository.py:217` `get_for_update`：新事务对会话行 `SELECT … FOR UPDATE`。它先加锁再判断 `status != "idle"`，所以 lead 正在执行时也会去抢这把锁。
 5. `runtime/agent.py:745` `_complete_turn` → `:407` `_fence_lease` → `session/service.py:803` `lock_owned_turn`：lead 回合收尾时同样对会话行 `FOR UPDATE`。本次现场里它被 reviewer 周期事务的 `FOR KEY SHARE` 挡住。
 
@@ -123,15 +126,8 @@ order by xact_start;
 
 ### 8.2 工具调用里的唤醒交给后台任务
 
-> 已被持久化执行取代（docs/short-transaction-design.md §18 第 5 步）：队友激活的每一步是独立的短事务，团队写工具是事务型工具，
-> 唤醒以提示交给每进程一个的调度器；`_pending_wakes`、`wait_pending_wakes`、`_wake_in_background` 已删除。下文记录的是当时的修复。
-> docs/short-transaction-design.md 第 7 步起 lead 一侧同样只靠数据库唤醒：发给 lead 的消息走入队握手建 queued 回合，
-> 终态脚本建后继回合，`wake_lead`、`lock_for_team_turn`、`sweep` 与 `AGENTOS_RUN_REAPER_INTERVAL_SECONDS` 已删除；
-> 对应回归改为「入队不等会话行」（`test_reply_to_idle_lead_is_not_blocked_by_session_row_lock`）。
-> 第 8 步起人工交互路径不再锁会话行互斥（`lock_required` 删除），决定与取消先锁轮次行；
-> `test_child_row_insert_does_not_block_session_state_locks` 随之改为断言 `lock_interaction_turn`（FOR UPDATE）与
-> `lock_owned_turn` 不被子表插入的 KEY SHARE 挡住。
-> 第 12 步起会话表只存生命周期（active / archived），运行态由最近一轮派生，会话行不再承担状态机，也没有路径为改状态锁它。
+> 当前执行边界见 [agent-architecture.md](agent-architecture.md)。每个后台执行共享一个 `AsyncSession`，成功时由执行包装层提交，
+> 异常或取消时回滚；提交后再运行 `defer_after_commit` 动作并派发待唤醒项。下文记录 2026-11-15 的死锁修复及后续演进。
 
 - `runtime/team.py:249` `_wake_in_background`：`spawn`、`send` 提交投递后把 `_after_delivery` 交给后台任务，工具立即返回，
   「开着事务等另一个事务」这条 Python 里的边没有了。
@@ -141,8 +137,8 @@ order by xact_start;
   `main.py:74` 关停时在 `shutdown_executions()` 之后调用，时限与执行的关停相同（`LOCAL_STOP_TIMEOUT_SECONDS`，5 秒）；
   测试也用它等唤醒。被取消的唤醒不丢消息，消息已在收件箱里，由其他进程或重启后的兜底补上。
 - 没采用「登记后等调用方提交再唤醒」：当时 lead 回合的事务贯穿整个回合，推迟到提交会让队友直到 lead 回合结束才开工。
-  持久化执行之后这个前提不存在了：lead 回合每一步都是短事务，团队写工具与调用记录同一次提交，唤醒以提示在提交后交给调度器
-  （docs/short-transaction-design.md §5.5、§7.3）。
+  当前实现已移除旧事务划分。团队写入与调用账本由持有 `AsyncSession` 的运行时操作协调，唤醒提示在提交后交给调度器
+  （事务外唤醒与工具结果提交边界的历史方案）。
 - `_run_activation`、`_fail_before_start`、`sweep` 和 lead 回合收尾之后的唤醒本来就在事务之外，仍然同步 await。
 
 ### 8.3 会话行锁改为 FOR NO KEY UPDATE

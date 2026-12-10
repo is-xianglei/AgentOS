@@ -5,6 +5,7 @@ OntologyInstance，关系类型固定为 ONTOLOGY_LINK（类型名放属性里�
 未配置 Neo4j 时投影跳过，/graph 接口返回 503 neo4j_unavailable。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import json
 import logging
 import re
@@ -13,7 +14,6 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from core.config import settings
-from harness.app.uow_port import DetachedUnitOfWork
 from ontology.errors import ontology_error
 from ontology_runtime.graph import service as graph_scripts
 
@@ -86,13 +86,13 @@ async def drop_projection(ontology_id: int) -> None:
         logger.warning("删除 Neo4j 投影失败，本体ID=%s", ontology_id, exc_info=True)
 
 
-async def rebuild_projection(uow: DetachedUnitOfWork, ontology_id: int) -> str:
+async def rebuild_projection(db: AsyncSession, ontology_id: int) -> str:
     """全量重建一个本体的投影，成功置 ready，失败置 failed；返回最终状态。"""
     if not configured():
-        await uow.write(graph_scripts.set_projection_status, ontology_id, "ready", None)
+        await graph_scripts.set_projection_status(db, ontology_id, "ready", None)
         return "ready"
     try:
-        rows = await uow.read(graph_scripts.read_projection_rows, ontology_id)
+        rows = await graph_scripts.read_projection_rows(db, ontology_id)
         await _run(
             "MATCH (n:OntologyInstance {ontology_id: $ontology_id}) DETACH DELETE n",
             {"ontology_id": ontology_id},
@@ -120,14 +120,14 @@ async def rebuild_projection(uow: DetachedUnitOfWork, ontology_id: int) -> str:
             )
     except Exception as exc:  # noqa: BLE001  失败写进投影状态，由重建接口修复
         logger.exception("重建 Neo4j 投影失败，本体ID=%s", ontology_id)
-        await uow.write(
-            graph_scripts.set_projection_status,
+        await graph_scripts.set_projection_status(
+            db,
             ontology_id,
             "failed",
             f"{type(exc).__name__}: {exc}",
         )
         return "failed"
-    await uow.write(graph_scripts.set_projection_status, ontology_id, "ready", None)
+    await graph_scripts.set_projection_status(db, ontology_id, "ready", None)
     return "ready"
 
 
@@ -174,22 +174,21 @@ def _graph(records: list[dict[str, Any]]) -> dict[str, Any]:
 _EDGE = "{link_key: r.link_key, type_id: r.type_id, type_name: r.type_name, source: startNode(r).key, target: endNode(r).key}"
 
 
-async def _ready(
-    uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int, admin: int | None = None
+async def _ready(db: AsyncSession,
+    workspace_id: int, ontology_id: int, admin: int | None = None
 ) -> None:
     if not configured():
         raise ontology_error("neo4j_unavailable", "没有配置 Neo4j（AGENTOS_NEO4J_URI 等）")
-    await uow.read(graph_scripts.check_projection, workspace_id, ontology_id, admin)
+    await graph_scripts.check_projection(db, workspace_id, ontology_id, admin)
 
 
 async def graph(
-    uow: DetachedUnitOfWork,
     workspace_id: int,
     ontology_id: int,
     limit: int,
     label_filter: str | None,
 ) -> dict[str, Any]:
-    await _ready(uow, workspace_id, ontology_id)
+    await _ready(workspace_id, ontology_id)
     records = await _run(
         "MATCH (n:OntologyInstance {ontology_id: $ontology_id}) "
         "WHERE $label IS NULL OR n.type_name = $label OR n.type_id = $label "
@@ -202,9 +201,9 @@ async def graph(
 
 
 async def neighbors(
-    uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int, node_id: str, depth: int
+    workspace_id: int, ontology_id: int, node_id: str, depth: int
 ) -> dict[str, Any]:
-    await _ready(uow, workspace_id, ontology_id)
+    await _ready(workspace_id, ontology_id)
     key = node_id if "::" in node_id else f"{ontology_id}::{node_id}"
     records = await _run(
         f"MATCH p = (n:OntologyInstance {{key: $key}})-[:ONTOLOGY_LINK*1..{depth}]-(m:OntologyInstance) "
@@ -217,9 +216,9 @@ async def neighbors(
 
 
 async def shortest_path(
-    uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int, src: str, tgt: str
+    workspace_id: int, ontology_id: int, src: str, tgt: str
 ) -> dict[str, Any]:
-    await _ready(uow, workspace_id, ontology_id)
+    await _ready(workspace_id, ontology_id)
     records = await _run(
         "MATCH (a:OntologyInstance {key: $src}), (b:OntologyInstance {key: $tgt}) "
         "MATCH p = shortestPath((a)-[:ONTOLOGY_LINK*..15]-(b)) "
@@ -234,9 +233,9 @@ async def shortest_path(
 
 
 async def degree(
-    uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int, node_id: str
+    workspace_id: int, ontology_id: int, node_id: str
 ) -> dict[str, int]:
-    await _ready(uow, workspace_id, ontology_id)
+    await _ready(workspace_id, ontology_id)
     records = await _run(
         "MATCH (n:OntologyInstance {key: $key}) "
         "RETURN COUNT { (n)<-[:ONTOLOGY_LINK]-() } AS in_degree, COUNT { (n)-[:ONTOLOGY_LINK]->() } AS out_degree",
@@ -249,9 +248,9 @@ async def degree(
 
 
 async def top_nodes(
-    uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int, limit: int
+    workspace_id: int, ontology_id: int, limit: int
 ) -> dict[str, Any]:
-    await _ready(uow, workspace_id, ontology_id)
+    await _ready(workspace_id, ontology_id)
     records = await _run(
         "MATCH (n:OntologyInstance {ontology_id: $ontology_id}) "
         "WITH n, COUNT { (n)-[:ONTOLOGY_LINK]-() } AS degree ORDER BY degree DESC LIMIT $limit "
@@ -269,14 +268,13 @@ def validate_read_only(query: str) -> None:
 
 
 async def cypher(
-    uow: DetachedUnitOfWork,
     workspace_id: int,
     ontology_id: int,
     user_id: int,
     query: str,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    await _ready(uow, workspace_id, ontology_id, admin=user_id)
+    await _ready(workspace_id, ontology_id, admin=user_id)
     validate_read_only(query)
     records = await _run(query, {**params, "ontology_id": ontology_id})
     return {"records": json.loads(json.dumps(records[:1000], default=str))}
@@ -289,7 +287,7 @@ class CypherDraft(BaseModel):
 
 
 async def ask(
-    uow: DetachedUnitOfWork,
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     user_id: int,
@@ -301,9 +299,9 @@ async def ask(
     from harness.domain.context import Context
     from harness.domain.messages import UserMessage
 
-    await _ready(uow, workspace_id, ontology_id)
-    resolved = (
-        await default_harness().model_resolver().resolve(workspace_id, user_id, "subagent_fast")
+    await _ready(workspace_id, ontology_id)
+    resolved = await default_harness().model_resolver().resolve(
+        db, workspace_id, user_id, "subagent_fast"
     )
     instruction = (
         "你把用户的自然语言问题翻译成一条只读 Cypher。图模型：节点标签 OntologyInstance，属性 key、instance_key、"
@@ -334,10 +332,10 @@ async def ask(
     }
 
 
-async def resync(
-    uow: DetachedUnitOfWork, workspace_id: int, ontology_id: int, user_id: int
+async def resync(db: AsyncSession,
+    workspace_id: int, ontology_id: int, user_id: int
 ) -> dict[str, str]:
     if not configured():
         raise ontology_error("neo4j_unavailable", "没有配置 Neo4j（AGENTOS_NEO4J_URI 等）")
-    await uow.write(graph_scripts.begin_resync, workspace_id, ontology_id, user_id)
-    return {"projection_status": await rebuild_projection(uow, ontology_id)}
+    await graph_scripts.begin_resync(db, workspace_id, ontology_id, user_id)
+    return {"projection_status": await rebuild_projection(db, ontology_id)}

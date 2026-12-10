@@ -184,15 +184,19 @@ class InteractionInfo:
     kind: str
     request_payload: dict[str, Any] = field(default_factory=dict)
     schema_version: int = 1
+    tool_use_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "request_id": self.request_id,
             "suspension_id": self.suspension_id,
             "kind": self.kind,
             "schema_version": self.schema_version,
             "request_payload": self.request_payload,
         }
+        if self.tool_use_id is not None:
+            data["tool_use_id"] = self.tool_use_id
+        return data
 
 
 @dataclass(frozen=True)
@@ -562,7 +566,7 @@ class RuntimeEvent:
         """排队的用户发言在轮次边界被认领入史(P3):input_ids 是合并进同一条 user 消息的输入,按到达先后;
         client_input_ids 与它平行,是客户端提交时带的发言ID(没有提供的为 None)。
 
-        只在提交之后发出,sequence 即这条消息的落库水位(stream_offset);前端据此结束这些发言的「排队中」显示。
+        数据库会话写入后立即发出,sequence 即这条消息的事件水位(stream_offset);前端据此结束这些发言的「排队中」显示。
         """
         if len(input_ids) != len(client_input_ids):
             raise ValueError("input_ids 与 client_input_ids 必须一一对应")
@@ -585,7 +589,7 @@ class RuntimeEvent:
 
 
 # 执行结束事件允许的状态:取消记为 interrupted 并带 cancelled=true。
-# needs_attention：结果未知且不可重放，运行停在需要人工处理（取值原样暴露给前端，docs/short-transaction-design.md P4）。
+# needs_attention：结果未知且不可重放，运行停在需要人工处理；状态值会原样发给前端。
 RUN_END_STATUSES = frozenset(
     {"completed", "awaiting_interaction", "failed", "interrupted", "needs_attention"}
 )

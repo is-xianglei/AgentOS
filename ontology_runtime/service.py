@@ -1,4 +1,4 @@
-"""本体运行态的数据层：运行态叠加、清理、发布激活、映射灌入、实例浏览；末尾是事务脚本。
+"""本体运行态的数据层：运行态叠加、清理、发布激活、映射灌入、实例浏览；末尾是数据库操作。
 
 结构定义只读发布快照，经 OntologyService 取（Service 调 Service）；数据集内容经 dataset 域读出。
 """
@@ -12,10 +12,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import insert
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from dataset.repository import DatasetRepository
-from harness.app.uow_port import script_limits
+from dataset.service import DatasetService
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.models import OntologyRecord, OntologyVersionRecord
@@ -63,21 +62,21 @@ class ApplyOutcome:
 
 
 class OntologyRuntimeService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = OntologyRuntimeRepository(db)
         self.ontologies = OntologyService(db)
 
     # -------------------------------------------------------------- 叠加运行态
 
-    def sentinel_views(
+    async def sentinel_views(
         self,
         ontology: OntologyRecord,
         version: OntologyVersionRecord,
         sentinels: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
         """快照里的哨兵叠加运行开关：发布节点读运行表，草稿取快照初值。"""
-        runtimes = self.repo.sentinel_runtimes(version.id) if version.node_kind == "release" else {}
+        runtimes = await self.repo.sentinel_runtimes(version.id) if version.node_kind == "release" else {}
         result: list[dict[str, Any]] = []
         for item in sentinels:
             runtime = runtimes.get(str(item.get("id")))
@@ -100,11 +99,11 @@ class OntologyRuntimeService:
             )
         return result
 
-    def action_views(
+    async def action_views(
         self, version: OntologyVersionRecord, actions: Sequence[Mapping[str, Any]]
     ) -> list[dict[str, Any]]:
         """快照里的动作叠加审批闸门的生效值：发布节点读运行表（自治切换过才有记录），草稿取快照原值。"""
-        runtimes = self.repo.action_runtimes(version.id) if version.node_kind == "release" else {}
+        runtimes = await self.repo.action_runtimes(version.id) if version.node_kind == "release" else {}
         result: list[dict[str, Any]] = []
         for item in actions:
             runtime = runtimes.get(str(item.get("id")))
@@ -114,7 +113,7 @@ class OntologyRuntimeService:
             result.append(view)
         return result
 
-    def backfill_mappings(
+    async def backfill_mappings(
         self,
         version: OntologyVersionRecord,
         mappings: Sequence[Mapping[str, Any]],
@@ -125,7 +124,7 @@ class OntologyRuntimeService:
         if version.node_kind != "release":
             return [dict(item) for item in mappings], [dict(item) for item in link_mappings]
         sources: dict[str, list[OntologyMappingSourceRecord]] = {}
-        for source in self.repo.mapping_sources(version.id):
+        for source in await self.repo.mapping_sources(version.id):
             sources.setdefault(str(source.mapping_id), []).append(source)
 
         def fill(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -149,14 +148,15 @@ class OntologyRuntimeService:
 
         return [fill(item) for item in mappings], [fill(item) for item in link_mappings]
 
-    def purge_ontology(self, ontology_id: int) -> None:
-        self.repo.purge(ontology_id)
+    async def purge_ontology(self, ontology_id: int) -> None:
+        await self.repo.purge(ontology_id)
 
-    def dataset_consumers(self, dataset_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
-        sources = self.repo.mapping_sources_by_dataset(dataset_ids)
+    async def dataset_consumers(self, dataset_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+        sources = await self.repo.mapping_sources_by_dataset(dataset_ids)
         consumers: dict[int, dict[int, dict[str, Any]]] = {}
         ontology_ids = {item.ontology_id for item in sources}
-        records = {item.id: item for item in self.ontologies.repo.list_by_ids(ontology_ids)}
+        ontology_records = await self.ontologies.list_ontology_records_by_ids(ontology_ids)
+        records = {item.id: item for item in ontology_records}
         for source in sources:
             ontology = records.get(source.ontology_id)
             if ontology is None or ontology.current_release_id != source.release_id:
@@ -170,15 +170,15 @@ class OntologyRuntimeService:
             }
         return {key: list(value.values()) for key, value in consumers.items()}
 
-    def dynamic_sentinel_views(
+    async def dynamic_sentinel_views(
         self, ontology: OntologyRecord, release_id: int | None
     ) -> list[dict[str, Any]]:
-        names = self.ontologies.user_names(
-            [item.created_by_user_id for item in self.repo.dynamic_sentinels(ontology.id)]
+        names = await self.ontologies.user_names(
+            [item.created_by_user_id for item in await self.repo.dynamic_sentinels(ontology.id)]
         )
         current = ontology.current_release_id
         views = []
-        for item in self.repo.dynamic_sentinels(ontology.id, release_id=release_id):
+        for item in await self.repo.dynamic_sentinels(ontology.id, release_id=release_id):
             definition = dict(item.definition or {})
             trial_current = (
                 item.last_trial_release_id == current
@@ -211,7 +211,7 @@ class OntologyRuntimeService:
 
     # -------------------------------------------------------------- 发布激活（D5）
 
-    def activate_release(
+    async def activate_release(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -223,25 +223,25 @@ class OntologyRuntimeService:
         actor_user_id: int | None,
     ) -> ActivationStats:
         """整批重写正式投影并补写事实；物化映射数据源与运行开关；写 release_activation 事件。"""
-        lock_ontology_runtime(self.db, ontology.id)
+        await lock_ontology_runtime(self.db, ontology.id)
         snapshot = snap.normalize_snapshot(release.snapshot)
         old_objects = {
             item.instance_key: item
-            for item in self.repo.instances(ontology.id, previous.id if previous else None)
+            for item in await self.repo.instances(ontology.id, previous.id if previous else None)
         }
-        legacy = self.repo.instances(ontology.id, None) if previous is not None else []
+        legacy = await self.repo.instances(ontology.id, None) if previous is not None else []
         for item in legacy:
             old_objects.setdefault(item.instance_key, item)
         old_links = {
             item.link_key: item
-            for item in self.repo.links(ontology.id, previous.id if previous else None)
+            for item in await self.repo.links(ontology.id, previous.id if previous else None)
         }
         old_values = {
             key: (dict(item.properties or {}), dict(item.computed or {}), str(item.object_type_id))
             for key, item in old_objects.items()
         }
         old_link_keys = {key: str(item.link_type_id) for key, item in old_links.items()}
-        self.repo.delete_projection(ontology.id)
+        await self.repo.delete_projection(ontology.id)
         rows = [
             {
                 "ontology_id": ontology.id,
@@ -259,7 +259,7 @@ class OntologyRuntimeService:
         ]
         ids: dict[str, int] = {}
         for start in range(0, len(rows), 1000):
-            result = self.db.execute(
+            result = await self.db.execute(
                 insert(OntologyObjectInstanceRecord).returning(
                     OntologyObjectInstanceRecord.id, OntologyObjectInstanceRecord.instance_key
                 ),
@@ -282,7 +282,7 @@ class OntologyRuntimeService:
             if item["source_instance_key"] in ids and item["target_instance_key"] in ids
         ]
         for start in range(0, len(link_rows), 1000):
-            self.db.execute(insert(OntologyLinkInstanceRecord), link_rows[start : start + 1000])
+            await self.db.execute(insert(OntologyLinkInstanceRecord), link_rows[start : start + 1000])
         writer = FactWriter(self.db, ontology.id, release.id)
         source = f"release://{release.id}"
         new_keys = set()
@@ -347,10 +347,10 @@ class OntologyRuntimeService:
                         actor_user_id=actor_user_id,
                     )
                 )
-        facts = writer.flush()
-        self._materialize_mapping_sources(ontology, release, snapshot, dataset_pins)
-        self._materialize_runtimes(ontology, release, previous, snapshot, base_snapshot)
-        for item in self.repo.dynamic_sentinels(ontology.id):
+        facts = await writer.flush()
+        await self._materialize_mapping_sources(ontology, release, snapshot, dataset_pins)
+        await self._materialize_runtimes(ontology, release, previous, snapshot, base_snapshot)
+        for item in await self.repo.dynamic_sentinels(ontology.id):
             item.enabled = False
             item.status = "disabled"
             item.last_trial_at = None
@@ -367,10 +367,10 @@ class OntologyRuntimeService:
                 status="pending",
             )
         )
-        self.db.flush()
+        await self.db.flush()
         return ActivationStats(objects=len(rows), links=len(link_rows), facts=facts)
 
-    def _materialize_mapping_sources(
+    async def _materialize_mapping_sources(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -410,9 +410,9 @@ class OntologyRuntimeService:
                 add(mapping, "link", "source", mapping.get("src_dataset_id"))
                 add(mapping, "link", "target", mapping.get("tgt_dataset_id"))
         if rows:
-            self.db.execute(insert(OntologyMappingSourceRecord), rows)
+            await self.db.execute(insert(OntologyMappingSourceRecord), rows)
 
-    def _materialize_runtimes(
+    async def _materialize_runtimes(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -420,8 +420,8 @@ class OntologyRuntimeService:
         snapshot: Mapping[str, Any],
         base_snapshot: Mapping[str, Any] | None,
     ) -> None:
-        previous_sentinels = self.repo.sentinel_runtimes(previous.id) if previous else {}
-        previous_actions = self.repo.action_runtimes(previous.id) if previous else {}
+        previous_sentinels = await self.repo.sentinel_runtimes(previous.id) if previous else {}
+        previous_actions = await self.repo.action_runtimes(previous.id) if previous else {}
         base = snap.normalize_snapshot(base_snapshot)
         base_sentinels = {str(item.get("id")): item for item in base["sentinels"]}
         base_actions = {str(item.get("id")): item for item in base["actions"]}
@@ -453,7 +453,7 @@ class OntologyRuntimeService:
             if carried is None or base_action is None:
                 continue
             if bool(base_action.get("requires_approval")) == bool(action.get("requires_approval")):
-                self.repo.upsert_action_runtime(
+                await self.repo.upsert_action_runtime(
                     ontology.id,
                     release.id,
                     action_id,
@@ -463,7 +463,7 @@ class OntologyRuntimeService:
 
     # -------------------------------------------------------------- 映射灌入（写）
 
-    def apply_projection(
+    async def apply_projection(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -478,16 +478,17 @@ class OntologyRuntimeService:
         actor_user_id: int | None,
     ) -> ApplyOutcome:
         """按 instance_key upsert 本数据集产出的实例；源数据里已没有的先写墓碑再删。outbox 置 held。"""
-        lock_ontology_runtime(self.db, ontology.id)
+        await lock_ontology_runtime(self.db, ontology.id)
         set_capture_context(
-            self.db, CaptureContext(chain_id=chain_id, held=True, mapping_ids=(mapping_id,))
+            self.db.sync_session,
+            CaptureContext(chain_id=chain_id, held=True, mapping_ids=(mapping_id,)),
         )
         writer = FactWriter(self.db, ontology.id, release.id)
         source = "pipeline"
         prefix = f"{dataset_id}:"
         existing = {
             item.instance_key: item
-            for item in self.repo.instances(ontology.id, release.id, list(object_type_ids))
+            for item in await self.repo.instances(ontology.id, release.id, list(object_type_ids))
         }
         seen: set[str] = set()
         for item in objects:
@@ -563,8 +564,8 @@ class OntologyRuntimeService:
                 )
             )
         removed_ids = {record.id for record in removed if record.id is not None}
-        self.db.flush()
-        for link in self.repo.links_touching(list(removed_ids)):
+        await self.db.flush()
+        for link in await self.repo.links_touching(list(removed_ids)):
             writer.add(
                 FactDraft(
                     "link",
@@ -577,17 +578,17 @@ class OntologyRuntimeService:
                     present=False,
                 )
             )
-            self.db.delete(link)
+            await self.db.delete(link)
         for record in removed:
-            self.db.delete(record)
-        self.db.flush()
+            await self.db.delete(record)
+        await self.db.flush()
         all_instances = {
-            item.instance_key: item for item in self.repo.instances(ontology.id, release.id)
+            item.instance_key: item for item in await self.repo.instances(ontology.id, release.id)
         }
         existing_links = (
             {
                 item.link_key: item
-                for item in self.repo.links(ontology.id, release.id, list(link_type_ids))
+                for item in await self.repo.links(ontology.id, release.id, list(link_type_ids))
             }
             if link_type_ids
             else {}
@@ -637,17 +638,17 @@ class OntologyRuntimeService:
                         present=False,
                     )
                 )
-                self.db.delete(record)
-        self.db.flush()
-        writer.flush()
+                await self.db.delete(record)
+        await self.db.flush()
+        await writer.flush()
         now = utc_now()
-        for source_row in self.repo.mapping_sources_for(release.id, mapping_id, for_update=True):
+        for source_row in await self.repo.mapping_sources_for(release.id, mapping_id, for_update=True):
             source_row.status = "applied"
             if source_row.dataset_id == dataset_id:
                 source_row.applied_dataset_version_id = dataset_version_id
             source_row.last_applied_at = now
             source_row.last_error = None
-        self.db.flush()
+        await self.db.flush()
         return ApplyOutcome(
             total_entities=len(objects),
             total_relations=len(links),
@@ -677,16 +678,16 @@ class OntologyRuntimeService:
             for record in records
         }
 
-    def catalog(
+    async def catalog(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
         datasets: Mapping[int, Mapping[str, Any]],
     ) -> dict[str, Any]:
         snapshot = snap.normalize_snapshot(release.snapshot)
-        instance_counts = self.repo.instance_counts(ontology.id, release.id)
-        link_counts = self.repo.link_counts(ontology.id, release.id)
-        sources = self.repo.mapping_sources(release.id)
+        instance_counts = await self.repo.instance_counts(ontology.id, release.id)
+        link_counts = await self.repo.link_counts(ontology.id, release.id)
+        sources = await self.repo.mapping_sources(release.id)
         mapping_by_id = {
             str(item.get("id")): item for item in snapshot["mappings"] + snapshot["link_mappings"]
         }
@@ -735,7 +736,7 @@ class OntologyRuntimeService:
                 if isinstance(prop, Mapping)
             ]
 
-        legacy_objects, legacy_links = self.repo.legacy_counts(ontology.id)
+        legacy_objects, legacy_links = await self.repo.legacy_counts(ontology.id)
         total_legacy = legacy_objects + legacy_links
         return {
             "release": self.release_summary(release),
@@ -781,7 +782,7 @@ class OntologyRuntimeService:
             },
         }
 
-    def object_page(
+    async def object_page(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -812,7 +813,7 @@ class OntologyRuntimeService:
             source=source,
             computed_names=computed,
         )
-        rows, total = self.repo.page(
+        rows, total = await self.repo.page(
             stmt,
             (
                 OntologyObjectInstanceRecord.updated_at.desc(),
@@ -829,7 +830,7 @@ class OntologyRuntimeService:
             "page_size": page_size,
         }
 
-    def link_page(
+    async def link_page(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -845,13 +846,13 @@ class OntologyRuntimeService:
         stmt = self.repo.link_page_query(
             ontology.id, release.id, link_type_id, keyword=keyword, filters=filters
         )
-        rows, total = self.repo.page(
+        rows, total = await self.repo.page(
             stmt,
             (OntologyLinkInstanceRecord.updated_at.desc(), OntologyLinkInstanceRecord.id.desc()),
             (page - 1) * page_size,
             page_size,
         )
-        endpoints = self.repo.instances_by_ids(
+        endpoints = await self.repo.instances_by_ids(
             [item.source_instance_id for item in rows] + [item.target_instance_id for item in rows]
         )
         labels = self.labels_for(release.snapshot, list(endpoints.values()))
@@ -871,7 +872,7 @@ class OntologyRuntimeService:
             "page_size": page_size,
         }
 
-    def type_stats(
+    async def type_stats(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -883,12 +884,12 @@ class OntologyRuntimeService:
             element = snap.find_element(release.snapshot, "object_types", object_type_id)
             if element is None:
                 raise ontology_error("object_type_not_found")
-            records: Sequence[Any] = self.repo.instances(ontology.id, release.id, [object_type_id])
+            records: Sequence[Any] = await self.repo.instances(ontology.id, release.id, [object_type_id])
         elif link_type_id:
             element = snap.find_element(release.snapshot, "link_types", link_type_id)
             if element is None:
                 raise ontology_error("link_type_not_found")
-            records = self.repo.links(ontology.id, release.id, [link_type_id])
+            records = await self.repo.links(ontology.id, release.id, [link_type_id])
         else:
             raise ontology_error("validation_failed", "需要 object_type_id 或 link_type_id")
         truncated = len(records) > STATS_SCAN_LIMIT
@@ -937,7 +938,46 @@ class OntologyRuntimeService:
             ]
         return result
 
-    def instance_facts(
+    async def instance_detail(
+        self, ontology: OntologyRecord, instance_key: str
+    ) -> dict[str, Any] | None:
+        record = await self.repo.instance(ontology.id, instance_key)
+        if record is None:
+            return None
+        links = await self.repo.links_touching([record.id])
+        other_ids = [
+            link.target_instance_id
+            if link.source_instance_id == record.id
+            else link.source_instance_id
+            for link in links
+        ]
+        others = await self.repo.instances_by_ids(other_ids)
+        related: list[dict[str, Any]] = []
+        for link in links[:50]:
+            other_id = (
+                link.target_instance_id
+                if link.source_instance_id == record.id
+                else link.source_instance_id
+            )
+            other = others.get(other_id)
+            if other is None:
+                continue
+            related.append(
+                {
+                    "link_type_id": str(link.link_type_id),
+                    "direction": "out" if link.source_instance_id == record.id else "in",
+                    "other": other.instance_key,
+                }
+            )
+        return {
+            "id": record.instance_key,
+            "object_type_id": str(record.object_type_id),
+            "properties": dict(record.properties or {}),
+            "computed": dict(record.computed or {}),
+            "links": related,
+        }
+
+    async def instance_facts(
         self,
         ontology: OntologyRecord,
         instance_key: str,
@@ -946,16 +986,16 @@ class OntologyRuntimeService:
         offset: int,
         limit: int,
     ) -> list[dict[str, Any]]:
-        facts = self.repo.facts_for_subject(
+        facts = await self.repo.facts_for_subject(
             ontology.id, instance_key, property_name=property_name, offset=offset, limit=limit
         )
-        if not facts and offset == 0 and self.repo.instance(ontology.id, instance_key) is None:
+        if not facts and offset == 0 and await self.repo.instance(ontology.id, instance_key) is None:
             raise ontology_error("instance_not_found", details={"instance_id": instance_key})
-        names = self.ontologies.user_names([item.actor_user_id for item in facts])
-        versions = self.dataset_version_labels(ontology.workspace_id, facts)
+        names = await self.ontologies.user_names([item.actor_user_id for item in facts])
+        versions = await self.dataset_version_labels(ontology.workspace_id, facts)
         return [fact_view(item, names, versions) for item in facts]
 
-    def instance_as_of(
+    async def instance_as_of(
         self, ontology: OntologyRecord, instance_key: str, cutoff: datetime
     ) -> dict[str, Any]:
         """时态回放（同参考 instance_as_of）：时刻 cutoff 的实例 = 该时刻前每条属性链未被替代的最新事实。
@@ -963,9 +1003,9 @@ class OntologyRuntimeService:
         存在性看 object / link 的 exists 链：该时刻前最新一条为墓碑就是已删除；该时刻前没有存在性事实时，
         如果整条链的第一条是「创建」，说明实例在这之后才出现，也算不存在；更早的历史实例没有存在性事实，算存在。
         """
-        latest, total = self.repo.facts_as_of(ontology.id, instance_key, cutoff)
-        if total == 0 and self.repo.instance(ontology.id, instance_key) is None:
-            first = self.repo.first_existence_fact(ontology.id, instance_key)
+        latest, total = await self.repo.facts_as_of(ontology.id, instance_key, cutoff)
+        if total == 0 and await self.repo.instance(ontology.id, instance_key) is None:
+            first = await self.repo.first_existence_fact(ontology.id, instance_key)
             if first is None:
                 raise ontology_error("instance_not_found", details={"instance_id": instance_key})
         exists = True
@@ -980,11 +1020,11 @@ class OntologyRuntimeService:
         if existence is not None:
             exists = bool(existence.present and existence.value)
         else:
-            first = self.repo.first_existence_fact(ontology.id, instance_key)
+            first = await self.repo.first_existence_fact(ontology.id, instance_key)
             if first is not None and first.present and first.value:
                 exists = False
-        names = self.ontologies.user_names([item.actor_user_id for item in latest])
-        versions = self.dataset_version_labels(ontology.workspace_id, latest)
+        names = await self.ontologies.user_names([item.actor_user_id for item in latest])
+        versions = await self.dataset_version_labels(ontology.workspace_id, latest)
         properties: dict[str, Any] = {}
         computed: dict[str, Any] = {}
         detail: dict[str, Any] = {}
@@ -1007,7 +1047,7 @@ class OntologyRuntimeService:
             "total_facts": total,
         }
 
-    def dataset_version_labels(
+    async def dataset_version_labels(
         self, workspace_id: int, facts: Sequence[OntologyFactRecord]
     ) -> dict[int, str]:
         """事实的来源数据版本 → 「数据集名 vN」（同参考事实抽屉的来源数据版本）；数据集已删的不列。"""
@@ -1016,18 +1056,9 @@ class OntologyRuntimeService:
         )
         if not version_ids:
             return {}
-        datasets = DatasetRepository(self.db)
-        versions = datasets.versions_by_ids(version_ids)
-        owners = datasets.by_ids(
-            workspace_id, sorted({item.dataset_id for item in versions.values()})
-        )
-        return {
-            version.id: f"{owners[version.dataset_id].name} v{version.version_no}"
-            for version in versions.values()
-            if version.dataset_id in owners
-        }
+        return await DatasetService(self.db).version_labels(workspace_id, version_ids)
 
-    def adopt_legacy(
+    async def adopt_legacy(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
@@ -1035,10 +1066,10 @@ class OntologyRuntimeService:
         expected_objects: int,
         expected_links: int,
     ) -> dict[str, Any]:
-        lock_ontology_runtime(self.db, ontology.id)
+        await lock_ontology_runtime(self.db, ontology.id)
         if expected_release_id != release.id:
             raise ontology_error("release_context_changed", "当前发布已变化，请刷新后重试")
-        objects, links = self.repo.legacy_counts(ontology.id)
+        objects, links = await self.repo.legacy_counts(ontology.id)
         if objects + links == 0:
             raise ontology_error("legacy_projection_empty")
         if objects != expected_objects or links != expected_links:
@@ -1046,7 +1077,7 @@ class OntologyRuntimeService:
                 "legacy_projection_changed",
                 details={"object_instances": objects, "link_instances": links},
             )
-        self.repo.adopt_legacy(ontology.id, release.id)
+        await self.repo.adopt_legacy(ontology.id, release.id)
         return {
             "release_id": release.id,
             "adopted_object_instances": objects,
@@ -1118,27 +1149,29 @@ def _field_stats(name: str, label: str, type_: Any, values: Sequence[Any]) -> di
 # ====================================================================== 脚本
 
 
-def _context(
-    db: Session, workspace_id: int, ontology_id: int, release_id: int | None = None
+async def _context(
+    db: AsyncSession, workspace_id: int, ontology_id: int, release_id: int | None = None
 ) -> tuple[OntologyRuntimeService, OntologyRecord, OntologyVersionRecord]:
     service = OntologyRuntimeService(db)
-    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
-    release = service.ontologies.require_release(ontology, release_id)
+    ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
+    release = await service.ontologies.require_release(ontology, release_id)
     return service, ontology, release
 
 
-def read_catalog(db: Session, workspace_id: int, ontology_id: int) -> dict[str, Any]:
+async def read_catalog(db: AsyncSession, workspace_id: int, ontology_id: int) -> dict[str, Any]:
     from dataset.service import DatasetService
 
-    service, ontology, release = _context(db, workspace_id, ontology_id)
-    sources = service.repo.mapping_sources(release.id)
-    datasets = DatasetService(db).by_ids(workspace_id, [item.dataset_id for item in sources])
+    service, ontology, release = await _context(db, workspace_id, ontology_id)
+    sources = await service.repo.mapping_sources(release.id)
+    datasets = await DatasetService(db).by_ids(
+        workspace_id, [item.dataset_id for item in sources]
+    )
     info = {key: {"name": value.name, "kind": value.kind} for key, value in datasets.items()}
-    return service.catalog(ontology, release, info)
+    return await service.catalog(ontology, release, info)
 
 
-def read_object_page(
-    db: Session,
+async def read_object_page(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     object_type_id: str,
@@ -1148,8 +1181,8 @@ def read_object_page(
     filters: dict[str, list[Any]],
     source: str | None,
 ) -> dict[str, Any]:
-    service, ontology, release = _context(db, workspace_id, ontology_id)
-    return service.object_page(
+    service, ontology, release = await _context(db, workspace_id, ontology_id)
+    return await service.object_page(
         ontology,
         release,
         object_type_id,
@@ -1161,8 +1194,8 @@ def read_object_page(
     )
 
 
-def read_link_page(
-    db: Session,
+async def read_link_page(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     link_type_id: str,
@@ -1171,8 +1204,8 @@ def read_link_page(
     keyword: str | None,
     filters: dict[str, list[Any]],
 ) -> dict[str, Any]:
-    service, ontology, release = _context(db, workspace_id, ontology_id)
-    return service.link_page(
+    service, ontology, release = await _context(db, workspace_id, ontology_id)
+    return await service.link_page(
         ontology,
         release,
         link_type_id,
@@ -1183,29 +1216,29 @@ def read_link_page(
     )
 
 
-def read_type_stats(
-    db: Session,
+async def read_type_stats(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     object_type_id: str | None,
     link_type_id: str | None,
 ) -> dict[str, Any]:
-    service, ontology, release = _context(db, workspace_id, ontology_id)
-    return service.type_stats(
+    service, ontology, release = await _context(db, workspace_id, ontology_id)
+    return await service.type_stats(
         ontology, release, object_type_id=object_type_id, link_type_id=link_type_id
     )
 
 
-def read_instance_as_of(
-    db: Session, workspace_id: int, ontology_id: int, instance_key: str, cutoff: datetime
+async def read_instance_as_of(
+    db: AsyncSession, workspace_id: int, ontology_id: int, instance_key: str, cutoff: datetime
 ) -> dict[str, Any]:
     service = OntologyRuntimeService(db)
-    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
-    return service.instance_as_of(ontology, instance_key, cutoff)
+    ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
+    return await service.instance_as_of(ontology, instance_key, cutoff)
 
 
-def read_instance_facts(
-    db: Session,
+async def read_instance_facts(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     instance_key: str,
@@ -1214,15 +1247,14 @@ def read_instance_facts(
     limit: int,
 ) -> list[dict[str, Any]]:
     service = OntologyRuntimeService(db)
-    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
-    return service.instance_facts(
+    ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
+    return await service.instance_facts(
         ontology, instance_key, property_name=property_name, offset=offset, limit=limit
     )
 
 
-@script_limits(statement_seconds=60, transaction_seconds=120)
-def adopt_legacy(
-    db: Session,
+async def adopt_legacy(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     actor_user_id: int,
@@ -1230,34 +1262,34 @@ def adopt_legacy(
     expected_objects: int,
     expected_links: int,
 ) -> dict[str, Any]:
-    require_manager(db, workspace_id, actor_user_id, "只有工作区管理员可以归属历史实例")
+    await require_manager(db, workspace_id, actor_user_id, "只有工作区管理员可以归属历史实例")
     service = OntologyRuntimeService(db)
-    ontology = service.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
-    release = service.ontologies.require_release(ontology)
-    return service.adopt_legacy(
+    ontology = await service.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+    release = await service.ontologies.require_release(ontology)
+    return await service.adopt_legacy(
         ontology, release, expected_release_id, expected_objects, expected_links
     )
 
 
-def read_dynamic_sentinels(
-    db: Session, workspace_id: int, ontology_id: int, release_id: int | None
+async def read_dynamic_sentinels(
+    db: AsyncSession, workspace_id: int, ontology_id: int, release_id: int | None
 ) -> list[dict[str, Any]]:
     service = OntologyRuntimeService(db)
-    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
-    return service.dynamic_sentinel_views(ontology, release_id)
+    ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
+    return await service.dynamic_sentinel_views(ontology, release_id)
 
 
-def dataset_consumers(db: Session, dataset_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
-    return OntologyRuntimeService(db).dataset_consumers(dataset_ids)
+async def dataset_consumers(db: AsyncSession, dataset_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    return await OntologyRuntimeService(db).dataset_consumers(dataset_ids)
 
 
-def release_held_events(db: Session, chain_id: str) -> int:
-    return OntologyRuntimeRepository(db).release_held(chain_id)
+async def release_held_events(db: AsyncSession, chain_id: str) -> int:
+    return await OntologyRuntimeRepository(db).release_held(chain_id)
 
 
-def chain_progress(db: Session, chain_id: str) -> dict[str, Any]:
+async def chain_progress(db: AsyncSession, chain_id: str) -> dict[str, Any]:
     """因果链上 outbox 事件的处理进度：灌入时同步等待哨兵评估完成。"""
-    events = OntologyRuntimeRepository(db).chain_status(chain_id)
+    events = await OntologyRuntimeRepository(db).chain_status(chain_id)
     done = [item for item in events if item.status in {"completed", "superseded", "dead"}]
     evaluated = fired = 0
     for item in done:

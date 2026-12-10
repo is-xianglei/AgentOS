@@ -1,20 +1,15 @@
-"""队友的一次激活：若干工作周期，每个时点经工作单元网关落库（docs/short-transaction-design.md §10.2）。
-
-执行体不持有数据库会话：轮次边界（收件认领入史、认领任务、阶段推进到 model）、assistant 消息、每个工具调用
-（调用记录、事务型工具的写入与结果行同一次提交）、周期收尾、激活终态，各是一个带激活围栏的工作单元；
-模型调用与 I/O 型工具都在事务之外。周期收尾在锁内判断继续、转空闲、关停或交给后继激活。
-被调度器续跑的激活从已落库的历史接着跑（§6.3）：模型阶段重新发起本轮调用；工具阶段从第一个没有结果的调用
-接着执行，它若是 I/O 型工具按重放策略处理；收尾阶段以已落库的最终答复收尾，不再调模型。
-"""
+"""队友的一次激活，由一个后台执行会话贯穿工作周期和工具调用。"""
 
 import logging
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from core.errors import AgentException, LeaseLostError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.errors import AgentException
 from core.event_bus import RunBus, StreamBus
-from core.events import MAIN, ErrorInfo, RunEvent, StreamEvent, teammate_actor
+from core.events import MAIN, ErrorInfo, StreamEvent, teammate_actor
 from harness.app.loop import (
     LoopExit,
     LoopPolicy,
@@ -25,7 +20,6 @@ from harness.app.loop import (
 )
 from harness.app.ports import ToolCallReviewer
 from harness.app.sandbox_port import SandboxAccess
-from harness.app.uow_port import RunFence, SchedulerHints, UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.messages import (
@@ -39,7 +33,7 @@ from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.teammate import Teammate, is_identity_block
 from harness.domain.tool import ToolCaller, ToolContext, ToolOutput
 from runtime.calls import RunCalls, resolve_dangling
-from runtime.scripts.activation import (
+from runtime.operations.activation import (
     abandon_activation,
     append_activation_step,
     begin_activation_round,
@@ -48,7 +42,7 @@ from runtime.scripts.activation import (
     load_activation,
     read_member_status,
 )
-from runtime.scripts.calls import MemberResults
+from runtime.operations.calls import MemberResults
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.subagent import (
@@ -67,7 +61,7 @@ logger = logging.getLogger(__name__)
 # teammate 每个工作周期的 ReAct 轮次上限。比一次性子代理默认值略放宽,因为 teammate 还要
 # 处理收件箱与认领任务;但仍设硬上限以防失控空转。
 TEAMMATE_MAX_ROUNDS = 12
-# 一次激活最多连续跑几个工作周期;到达后交给后继激活,避免单个执行的事件流与租约无限延长。
+# 一次激活最多连续跑几个工作周期，到达后交给后继激活，限制单次后台执行的时长。
 TEAMMATE_MAX_CYCLES_PER_ACTIVATION = 5
 
 _CYCLE_ENDS = {
@@ -79,22 +73,11 @@ _CYCLE_ENDS = {
 
 @dataclass(frozen=True)
 class ActivationRef:
-    """一次激活执行的身份：会话、成员、激活与本次执行的租约持有者。"""
+    """一次激活执行的身份：会话、成员与激活。"""
 
     session_id: int
     member_id: int
     activation_id: UUID
-    owner: str
-
-    @property
-    def fence(self) -> RunFence:
-        """执行中的检查点：只改激活行的普通列，与外键检查的 KEY SHARE 兼容。"""
-        return RunFence("activation", self.activation_id, self.owner)
-
-    @property
-    def terminal(self) -> RunFence:
-        """周期收尾与激活终态：可能结束激活，与投递在成员行锁上握手（§8.3）。"""
-        return RunFence("activation", self.activation_id, self.owner, lock="terminal")
 
     def caller(self, member_name: str) -> ToolCaller:
         """账本里的发起方：本次激活里的这个成员。"""
@@ -138,7 +121,7 @@ class _Activation:
 
 
 class TeammateLoopPolicy(LoopPolicy[str]):
-    """队友一个工作周期的循环策略：每一步经工作单元落库，内存里的历史与落库的一致。
+    """队友一个工作周期的循环策略，内存里的历史与数据库记录保持一致。
 
     每轮开始是轮次边界（认领收件与任务入史，阶段推进到 model）；assistant 消息落库时阶段推进到 tools 或
     finalizing；工具调用的记录与结果行同一次写。同意关停后不再调模型，直接结束本周期。
@@ -151,13 +134,11 @@ class TeammateLoopPolicy(LoopPolicy[str]):
 
     async def before_round(self, loop_round: LoopRound) -> None:
         work = self._work
-        start = await self._runner.uow.write(
-            work.ref.fence,
-            begin_activation_round,
+        start = await begin_activation_round(
+            self._runner.db,
             work.ref.member_id,
             work.ref.activation_id,
             work.teammate.identity_block(),
-            self._runner.offset(),
         )
         work.messages.extend({"role": role, "content": content} for role, content in start.rows)
 
@@ -178,25 +159,25 @@ class TeammateLoopPolicy(LoopPolicy[str]):
         phase = "finalizing"
         if result.tool_calls:
             phase = "tools"
-        await self._runner.uow.write(
-            work.ref.fence,
-            append_activation_step,
+        await self._runner._bus.flush()
+        await append_activation_step(
+            self._runner.db,
             work.ref.member_id,
             work.ref.activation_id,
             (("assistant", content),),
             phase,
             getattr(work.plan.llm, "provider", None),
             work.run.model_settings.model_id or None,
-            self._runner.offset(),
+            stream_offset=self._runner._bus.folded_offset,
         )
         work.messages.append({"role": "assistant", "content": content})
 
     async def execute_tools(self, loop_round: LoopRound, reply: StepResult) -> LoopExit[str] | None:
         work = self._work
         await self._runner.execute(work, reply.tool_calls)
-        # 关停回应在它自己的工作单元里已提交，这里读到的是已提交的成员状态。
-        status = await self._runner.uow.read(
-            read_member_status, work.ref.session_id, work.member.name
+        # 关停回应已在它自己的事务里提交，这里读到的是已提交的成员状态。
+        status = await read_member_status(
+            self._runner.db, work.ref.session_id, work.member.name
         )
         if status == "shutdown":
             return LoopExit(reply.text or "已同意关停，结束工作。")
@@ -206,7 +187,7 @@ class TeammateLoopPolicy(LoopPolicy[str]):
         return LoopExit(reply.text)
 
     async def flush(self) -> None:
-        """每一步已在自己的工作单元里提交，没有待刷新的写入。"""
+        """循环策略接口要求的收尾钩子；当前激活的数据库写入在执行结束时统一提交。"""
 
     async def on_exhausted(self) -> str:
         session_id = self._work.ref.session_id
@@ -222,39 +203,31 @@ class TeammateLoopPolicy(LoopPolicy[str]):
 
 
 class TeammateRunner:
-    """运行队友的一次激活：执行体不持有数据库会话，每个时点经 uow（属于本次执行，事件出口是激活的事件流）落库。
-
-    reviewer 判定权限经读脚本（PermissionReads），不借用任何长事务；组装根按执行构造。
-    """
+    """运行队友的一次激活，复用本次后台执行的数据库会话和激活事件流。"""
 
     def __init__(
         self,
         *,
-        uow: UnitOfWork,
         bus: RunBus,
+        db: AsyncSession,
         reviewer: ToolCallReviewer,
         sandboxes: SandboxAccess,
-        hints: SchedulerHints | None = None,
+        wake: Callable[[tuple[Any, ...]], None],
     ) -> None:
-        self.uow = uow
         self._bus = bus
+        self.db = db
         self._reviewer = reviewer
         # 会话沙箱入口：队友与 lead 共用会话的沙箱，命令以自己的档位运行。
         self._sandboxes = sandboxes
-        # 唤醒提示口：发消息类工具写入提交后经它唤醒对方运行。
-        self._hints = hints
-
-    def offset(self) -> int | None:
-        """写历史时记下的落库水位：事件流已折叠到的 offset（工具结果行另由 RunCalls 预留，§13.2）。"""
-        return self._bus.folded_offset
+        # 唤醒提示口：写入提交后经它唤醒对方运行。
+        self._wake = wake
 
     async def run(self, ref: ActivationRef, plan: TeammatePlan) -> ActivationEnd:
         """连续若干个工作周期，直到转空闲、关停或交给后继激活。
 
-        出错时成员转空闲并通知 lead，不自动重试；租约丢失（被接手）与取消（进程关闭）原样抛出，
-        执行包装层交还租约，调度器按最后提交的阶段续跑。
+        出错时成员转空闲并通知 lead，不自动重试；进程关闭时执行包装层取消当前任务。
         """
-        state = await self.uow.read(load_activation, ref.activation_id, ref.member_id)
+        state = await load_activation(self.db, ref.activation_id, ref.member_id)
         logger.info(
             "队友激活开始",
             extra={
@@ -265,13 +238,6 @@ class TeammateRunner:
         )
         work = self._prepare(ref, plan, state.member, state.history)
         resume = state.phase
-        if state.attempt > 1:
-            # 续跑：订阅方据此丢弃水位之后已流式显示、上一次尝试没落库的内容（§6.3、P3）。
-            await self._bus.emit(
-                RunEvent.run_resumed(
-                    str(ref.activation_id), attempt=state.attempt, watermark=state.watermark
-                )
-            )
         try:
             for index in range(TEAMMATE_MAX_CYCLES_PER_ACTIVATION):
                 last_cycle = index == TEAMMATE_MAX_CYCLES_PER_ACTIVATION - 1
@@ -279,8 +245,6 @@ class TeammateRunner:
                 resume = None
                 if outcome is not CycleOutcome.CONTINUE:
                     return _CYCLE_ENDS[outcome]
-        except LeaseLostError:
-            raise
         except _Abandoned:
             return ActivationEnd.NEEDS_ATTENTION
         except Exception as exc:
@@ -311,14 +275,12 @@ class TeammateRunner:
 
     async def _fail(self, ref: ActivationRef, exc: Exception) -> None:
         try:
-            await self.uow.write(
-                ref.terminal, fail_activation, ref.member_id, ref.activation_id, str(exc)
+            await fail_activation(
+                self.db, ref.member_id, ref.activation_id, str(exc)
             )
-        except LeaseLostError:
-            return
         except Exception:
             logger.exception(
-                "记录队友激活失败状态失败，等待租约过期后续跑",
+                "记录队友激活失败状态失败",
                 extra={"session_id": ref.session_id, "activation_id": str(ref.activation_id)},
             )
 
@@ -342,16 +304,15 @@ class TeammateRunner:
         # 激活流只有这个队友一个产出者,事件都在主线上;身份由团队流的 team_activation 给出。
         actor = teammate_actor(member.name)
         calls = RunCalls(
-            self.uow,
+            db=self.db,
             session_id=ref.session_id,
             caller=ref.caller(member.name),
             target=MemberResults(ref.member_id, ref.activation_id),
-            fence=lambda: ref.fence,
             bus=self._bus,
             agent_id=spec.agent_id,
             policies=plan.policies,
             sandboxes=self._sandboxes,
-            hints=self._hints,
+            wake=self._wake,
         )
         gateway = ToolGateway.from_registry(
             calls,
@@ -411,7 +372,7 @@ class TeammateRunner:
         last_cycle: bool,
         resume: str | None,
     ) -> CycleOutcome:
-        """一个工作周期：跑 ReAct（每一步各自落库），再在一个工作单元里收尾并决定去向。"""
+        """一个工作周期：跑 ReAct（每一步各自落库），再一次写收尾并决定去向。"""
         ref = work.ref
         await self._bus.emit(StreamEvent.turn_start(MAIN, ref.session_id))
         report: str | None = None
@@ -421,15 +382,16 @@ class TeammateRunner:
         if report is None and resume == "tools":
             await self._resume_tools(work)
             # 中断前最后执行的可能是同意关停的回应：已关停就不再调模型，直接收尾。
-            status = await self.uow.read(read_member_status, ref.session_id, work.member.name)
+            status = await read_member_status(
+                self.db, ref.session_id, work.member.name
+            )
             if status == "shutdown":
                 report = "已同意关停，结束工作。"
         if report is None:
             policy = TeammateLoopPolicy(self, work)
             report = await run_react_loop(policy, work.step, max_rounds=TEAMMATE_MAX_ROUNDS)
-        outcome = await self.uow.write(
-            ref.terminal,
-            end_activation_cycle,
+        outcome = await end_activation_cycle(
+            self.db,
             ref.member_id,
             ref.activation_id,
             report,
@@ -521,9 +483,8 @@ class TeammateRunner:
             tool_call.tool_name,
             extra={"session_id": ref.session_id, "activation_id": str(ref.activation_id)},
         )
-        await self.uow.write(
-            ref.terminal,
-            abandon_activation,
+        await abandon_activation(
+            self.db,
             ref.member_id,
             ref.activation_id,
             tool_call.id,
@@ -553,7 +514,6 @@ class TeammateRunner:
             allowed_skill_names=launch.allowed_skill_names,
             shell_access=launch.spec.shell_access,
             shell_tmp_root=launch.spec.shell_tmp_root(SANDBOX_TMP_ROOT),
-            read=self.uow.read,
         )
 
 

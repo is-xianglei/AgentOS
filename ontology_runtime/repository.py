@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy import Select, Text, and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology_runtime.models import (
     OntologyActionLogRecord,
@@ -46,12 +46,12 @@ PURGE_ORDER = (
 
 
 class OntologyRuntimeRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
     # -------------------------------------------------------------- 实例
 
-    def instances(
+    async def instances(
         self, ontology_id: int, release_id: int | None, type_ids: Sequence[str] | None = None
     ) -> list[OntologyObjectInstanceRecord]:
         stmt = select(OntologyObjectInstanceRecord).where(
@@ -60,9 +60,9 @@ class OntologyRuntimeRepository:
         )
         if type_ids is not None:
             stmt = stmt.where(OntologyObjectInstanceRecord.object_type_id.in_(list(type_ids)))
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def instances_by_keys(
+    async def instances_by_keys(
         self, ontology_id: int, keys: Sequence[str], *, for_update: bool = False
     ) -> dict[str, OntologyObjectInstanceRecord]:
         if not keys:
@@ -75,18 +75,18 @@ class OntologyRuntimeRepository:
             )
             if for_update:
                 stmt = stmt.with_for_update()
-            result.update({item.instance_key: item for item in self.db.scalars(stmt)})
+            result.update({item.instance_key: item for item in await self.db.scalars(stmt)})
         return result
 
-    def instances_by_ids(self, ids: Sequence[int]) -> dict[int, OntologyObjectInstanceRecord]:
+    async def instances_by_ids(self, ids: Sequence[int]) -> dict[int, OntologyObjectInstanceRecord]:
         if not ids:
             return {}
         stmt = select(OntologyObjectInstanceRecord).where(
             OntologyObjectInstanceRecord.id.in_(set(ids))
         )
-        return {item.id: item for item in self.db.scalars(stmt)}
+        return {item.id: item for item in await self.db.scalars(stmt)}
 
-    def instance(
+    async def instance(
         self, ontology_id: int, key: str, *, for_update: bool = False
     ) -> OntologyObjectInstanceRecord | None:
         stmt = select(OntologyObjectInstanceRecord).where(
@@ -95,9 +95,9 @@ class OntologyRuntimeRepository:
         )
         if for_update:
             stmt = stmt.with_for_update()
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def instance_counts(self, ontology_id: int, release_id: int | None) -> dict[str, int]:
+    async def instance_counts(self, ontology_id: int, release_id: int | None) -> dict[str, int]:
         stmt = (
             select(OntologyObjectInstanceRecord.object_type_id, func.count())
             .where(
@@ -106,9 +106,9 @@ class OntologyRuntimeRepository:
             )
             .group_by(OntologyObjectInstanceRecord.object_type_id)
         )
-        return {str(row[0]): int(row[1]) for row in self.db.execute(stmt)}
+        return {str(row[0]): int(row[1]) for row in await self.db.execute(stmt)}
 
-    def instance_source_counts(self, ontology_id: int, release_id: int) -> dict[str, int]:
+    async def instance_source_counts(self, ontology_id: int, release_id: int) -> dict[str, int]:
         stmt = (
             select(OntologyObjectInstanceRecord.source, func.count())
             .where(
@@ -117,9 +117,9 @@ class OntologyRuntimeRepository:
             )
             .group_by(OntologyObjectInstanceRecord.source)
         )
-        return {str(row[0]): int(row[1]) for row in self.db.execute(stmt)}
+        return {str(row[0]): int(row[1]) for row in await self.db.execute(stmt)}
 
-    def link_counts(self, ontology_id: int, release_id: int | None) -> dict[str, int]:
+    async def link_counts(self, ontology_id: int, release_id: int | None) -> dict[str, int]:
         stmt = (
             select(OntologyLinkInstanceRecord.link_type_id, func.count())
             .where(
@@ -128,9 +128,9 @@ class OntologyRuntimeRepository:
             )
             .group_by(OntologyLinkInstanceRecord.link_type_id)
         )
-        return {str(row[0]): int(row[1]) for row in self.db.execute(stmt)}
+        return {str(row[0]): int(row[1]) for row in await self.db.execute(stmt)}
 
-    def total_instances(self, ontology_ids: Sequence[int]) -> dict[int, int]:
+    async def total_instances(self, ontology_ids: Sequence[int]) -> dict[int, int]:
         if not ontology_ids:
             return {}
         stmt = (
@@ -141,7 +141,7 @@ class OntologyRuntimeRepository:
             )
             .group_by(OntologyObjectInstanceRecord.ontology_id)
         )
-        return {int(row[0]): int(row[1]) for row in self.db.execute(stmt)}
+        return {int(row[0]): int(row[1]) for row in await self.db.execute(stmt)}
 
     def object_page_query(
         self,
@@ -211,14 +211,14 @@ class OntologyRuntimeRepository:
                 stmt = stmt.where(or_(*options))
         return stmt
 
-    def page(
+    async def page(
         self, stmt: Select[Any], order: Sequence[Any], offset: int, limit: int
     ) -> tuple[list[Any], int]:
-        total = int(self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
-        rows = list(self.db.scalars(stmt.order_by(*order).offset(offset).limit(limit)))
+        total = int(await self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        rows = list(await self.db.scalars(stmt.order_by(*order).offset(offset).limit(limit)))
         return rows, total
 
-    def links(
+    async def links(
         self, ontology_id: int, release_id: int | None, type_ids: Sequence[str] | None = None
     ) -> list[OntologyLinkInstanceRecord]:
         stmt = select(OntologyLinkInstanceRecord).where(
@@ -227,9 +227,9 @@ class OntologyRuntimeRepository:
         )
         if type_ids is not None:
             stmt = stmt.where(OntologyLinkInstanceRecord.link_type_id.in_(list(type_ids)))
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def links_by_keys(
+    async def links_by_keys(
         self, ontology_id: int, keys: Sequence[str]
     ) -> dict[str, OntologyLinkInstanceRecord]:
         if not keys:
@@ -240,10 +240,10 @@ class OntologyRuntimeRepository:
                 OntologyLinkInstanceRecord.ontology_id == ontology_id,
                 OntologyLinkInstanceRecord.link_key.in_(list(keys[start : start + 1000])),
             )
-            result.update({item.link_key: item for item in self.db.scalars(stmt)})
+            result.update({item.link_key: item for item in await self.db.scalars(stmt)})
         return result
 
-    def links_from(self, instance_id: int, link_type_id: str) -> list[OntologyLinkInstanceRecord]:
+    async def links_from(self, instance_id: int, link_type_id: str) -> list[OntologyLinkInstanceRecord]:
         """以该实例为源端的某类关系，按 link_key 排序。"""
         model = OntologyLinkInstanceRecord
         stmt = (
@@ -251,12 +251,12 @@ class OntologyRuntimeRepository:
             .where(model.source_instance_id == instance_id, model.link_type_id == link_type_id)
             .order_by(model.link_key)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def instance_by_id(self, record_id: int) -> OntologyObjectInstanceRecord | None:
-        return self.db.get(OntologyObjectInstanceRecord, record_id)
+    async def instance_by_id(self, record_id: int) -> OntologyObjectInstanceRecord | None:
+        return await self.db.get(OntologyObjectInstanceRecord, record_id)
 
-    def links_touching(self, instance_ids: Sequence[int]) -> list[OntologyLinkInstanceRecord]:
+    async def links_touching(self, instance_ids: Sequence[int]) -> list[OntologyLinkInstanceRecord]:
         if not instance_ids:
             return []
         ids = list(set(instance_ids))
@@ -266,28 +266,28 @@ class OntologyRuntimeRepository:
                 OntologyLinkInstanceRecord.target_instance_id.in_(ids),
             )
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def delete_projection(self, ontology_id: int) -> None:
-        self.db.execute(
+    async def delete_projection(self, ontology_id: int) -> None:
+        await self.db.execute(
             delete(OntologyLinkInstanceRecord).where(
                 OntologyLinkInstanceRecord.ontology_id == ontology_id
             )
         )
-        self.db.execute(
+        await self.db.execute(
             delete(OntologyObjectInstanceRecord).where(
                 OntologyObjectInstanceRecord.ontology_id == ontology_id
             )
         )
 
-    def legacy_counts(self, ontology_id: int) -> tuple[int, int]:
-        objects = self.db.scalar(
+    async def legacy_counts(self, ontology_id: int) -> tuple[int, int]:
+        objects = await self.db.scalar(
             select(func.count()).where(
                 OntologyObjectInstanceRecord.ontology_id == ontology_id,
                 OntologyObjectInstanceRecord.release_id.is_(None),
             )
         )
-        links = self.db.scalar(
+        links = await self.db.scalar(
             select(func.count()).where(
                 OntologyLinkInstanceRecord.ontology_id == ontology_id,
                 OntologyLinkInstanceRecord.release_id.is_(None),
@@ -295,9 +295,9 @@ class OntologyRuntimeRepository:
         )
         return int(objects or 0), int(links or 0)
 
-    def adopt_legacy(self, ontology_id: int, release_id: int) -> None:
+    async def adopt_legacy(self, ontology_id: int, release_id: int) -> None:
         for model in (OntologyObjectInstanceRecord, OntologyLinkInstanceRecord, OntologyFactRecord):
-            self.db.execute(
+            await self.db.execute(
                 update(model)
                 .where(model.ontology_id == ontology_id, model.release_id.is_(None))
                 .values(release_id=release_id)
@@ -305,7 +305,7 @@ class OntologyRuntimeRepository:
 
     # -------------------------------------------------------------- 事实
 
-    def facts_for_subject(
+    async def facts_for_subject(
         self,
         ontology_id: int,
         subject_key: str,
@@ -321,9 +321,9 @@ class OntologyRuntimeRepository:
         if property_name:
             stmt = stmt.where(OntologyFactRecord.property_name == property_name)
         stmt = stmt.order_by(OntologyFactRecord.recorded_at.desc(), OntologyFactRecord.id.desc())
-        return list(self.db.scalars(stmt.offset(offset).limit(limit)))
+        return list(await self.db.scalars(stmt.offset(offset).limit(limit)))
 
-    def facts_as_of(
+    async def facts_as_of(
         self, ontology_id: int, subject_key: str, cutoff: datetime
     ) -> tuple[list[OntologyFactRecord], int]:
         """时刻 cutoff 的事实投影：每条 (kind, property_name) 链在该时刻前的最新一条，以及该时刻前的事实总数。
@@ -342,10 +342,10 @@ class OntologyRuntimeRepository:
             .distinct(model.kind, model.property_name)
             .order_by(model.kind, model.property_name, model.seq.desc(), model.id.desc())
         )
-        total = self.db.scalar(select(func.count()).select_from(model).where(*scope)) or 0
-        return list(self.db.scalars(latest)), int(total)
+        total = await self.db.scalar(select(func.count()).select_from(model).where(*scope)) or 0
+        return list(await self.db.scalars(latest)), int(total)
 
-    def first_existence_fact(self, ontology_id: int, subject_key: str) -> OntologyFactRecord | None:
+    async def first_existence_fact(self, ontology_id: int, subject_key: str) -> OntologyFactRecord | None:
         model = OntologyFactRecord
         stmt = (
             select(model)
@@ -358,9 +358,9 @@ class OntologyRuntimeRepository:
             .order_by(model.seq, model.id)
             .limit(1)
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def recent_facts(
+    async def recent_facts(
         self, ontology_id: int, release_id: int | None, *, kind: str | None, limit: int
     ) -> list[OntologyFactRecord]:
         stmt = select(OntologyFactRecord).where(OntologyFactRecord.ontology_id == ontology_id)
@@ -369,9 +369,9 @@ class OntologyRuntimeRepository:
         if kind:
             stmt = stmt.where(OntologyFactRecord.kind == kind)
         stmt = stmt.order_by(OntologyFactRecord.recorded_at.desc(), OntologyFactRecord.id.desc())
-        return list(self.db.scalars(stmt.limit(limit)))
+        return list(await self.db.scalars(stmt.limit(limit)))
 
-    def fact_counts(
+    async def fact_counts(
         self, ontology_id: int, release_id: int, since: datetime | None
     ) -> dict[str, int]:
         stmt = select(OntologyFactRecord.kind, func.count()).where(
@@ -381,17 +381,17 @@ class OntologyRuntimeRepository:
         if since is not None:
             stmt = stmt.where(OntologyFactRecord.recorded_at >= since)
         stmt = stmt.group_by(OntologyFactRecord.kind)
-        return {str(row[0]): int(row[1]) for row in self.db.execute(stmt)}
+        return {str(row[0]): int(row[1]) for row in await self.db.execute(stmt)}
 
     # -------------------------------------------------------------- 映射数据源与运行开关
 
-    def mapping_sources(self, release_id: int) -> list[OntologyMappingSourceRecord]:
+    async def mapping_sources(self, release_id: int) -> list[OntologyMappingSourceRecord]:
         stmt = select(OntologyMappingSourceRecord).where(
             OntologyMappingSourceRecord.release_id == release_id
         )
-        return list(self.db.scalars(stmt.order_by(OntologyMappingSourceRecord.id)))
+        return list(await self.db.scalars(stmt.order_by(OntologyMappingSourceRecord.id)))
 
-    def mapping_sources_for(
+    async def mapping_sources_for(
         self, release_id: int, mapping_id: str, *, for_update: bool = False
     ) -> list[OntologyMappingSourceRecord]:
         stmt = select(OntologyMappingSourceRecord).where(
@@ -400,9 +400,9 @@ class OntologyRuntimeRepository:
         )
         if for_update:
             stmt = stmt.with_for_update()
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def mapping_sources_by_dataset(
+    async def mapping_sources_by_dataset(
         self, dataset_ids: Sequence[int]
     ) -> list[OntologyMappingSourceRecord]:
         if not dataset_ids:
@@ -410,15 +410,15 @@ class OntologyRuntimeRepository:
         stmt = select(OntologyMappingSourceRecord).where(
             OntologyMappingSourceRecord.dataset_id.in_(set(dataset_ids))
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def sentinel_runtimes(self, release_id: int) -> dict[str, OntologySentinelRuntimeRecord]:
+    async def sentinel_runtimes(self, release_id: int) -> dict[str, OntologySentinelRuntimeRecord]:
         stmt = select(OntologySentinelRuntimeRecord).where(
             OntologySentinelRuntimeRecord.release_id == release_id
         )
-        return {str(item.sentinel_id): item for item in self.db.scalars(stmt)}
+        return {str(item.sentinel_id): item for item in await self.db.scalars(stmt)}
 
-    def sentinel_runtime(
+    async def sentinel_runtime(
         self, release_id: int, sentinel_id: str, *, for_update: bool = False
     ) -> OntologySentinelRuntimeRecord | None:
         stmt = select(OntologySentinelRuntimeRecord).where(
@@ -427,28 +427,28 @@ class OntologyRuntimeRepository:
         )
         if for_update:
             stmt = stmt.with_for_update()
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def clear_sentinel_state(self, release_id: int, sentinel_id: str) -> None:
+    async def clear_sentinel_state(self, release_id: int, sentinel_id: str) -> None:
         """清掉一个哨兵的命中、模式状态和事件游标；动作日志对命中行的引用由外键置空。"""
         for model in (
             OntologySentinelMatchRecord,
             OntologySentinelPatternStateRecord,
             OntologySentinelPatternCursorRecord,
         ):
-            self.db.execute(
+            await self.db.execute(
                 delete(model).where(
                     model.release_id == release_id, model.sentinel_id == sentinel_id
                 )
             )
 
-    def action_runtimes(self, release_id: int) -> dict[str, OntologyActionRuntimeRecord]:
+    async def action_runtimes(self, release_id: int) -> dict[str, OntologyActionRuntimeRecord]:
         stmt = select(OntologyActionRuntimeRecord).where(
             OntologyActionRuntimeRecord.release_id == release_id
         )
-        return {str(item.action_id): item for item in self.db.scalars(stmt)}
+        return {str(item.action_id): item for item in await self.db.scalars(stmt)}
 
-    def dynamic_sentinels(
+    async def dynamic_sentinels(
         self, ontology_id: int, *, release_id: int | None = None
     ) -> list[OntologyDynamicSentinelRecord]:
         stmt = select(OntologyDynamicSentinelRecord).where(
@@ -457,9 +457,9 @@ class OntologyRuntimeRepository:
         )
         if release_id is not None:
             stmt = stmt.where(OntologyDynamicSentinelRecord.bound_release_id == release_id)
-        return list(self.db.scalars(stmt.order_by(OntologyDynamicSentinelRecord.id)))
+        return list(await self.db.scalars(stmt.order_by(OntologyDynamicSentinelRecord.id)))
 
-    def dynamic_sentinel(
+    async def dynamic_sentinel(
         self, ontology_id: int, sentinel_id: str, *, for_update: bool = False
     ) -> OntologyDynamicSentinelRecord | None:
         stmt = select(OntologyDynamicSentinelRecord).where(
@@ -468,9 +468,9 @@ class OntologyRuntimeRepository:
         )
         if for_update:
             stmt = stmt.with_for_update()
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def upsert_action_runtime(
+    async def upsert_action_runtime(
         self,
         ontology_id: int,
         release_id: int,
@@ -485,7 +485,7 @@ class OntologyRuntimeRepository:
             requires_approval=requires_approval,
             changed_by_user_id=actor,
         )
-        self.db.execute(
+        await self.db.execute(
             stmt.on_conflict_do_update(
                 index_elements=["release_id", "action_id"],
                 set_={
@@ -498,14 +498,14 @@ class OntologyRuntimeRepository:
 
     # -------------------------------------------------------------- 哨兵命中与触发
 
-    def matches(self, release_id: int, sentinel_id: str) -> dict[str, OntologySentinelMatchRecord]:
+    async def matches(self, release_id: int, sentinel_id: str) -> dict[str, OntologySentinelMatchRecord]:
         stmt = select(OntologySentinelMatchRecord).where(
             OntologySentinelMatchRecord.release_id == release_id,
             OntologySentinelMatchRecord.sentinel_id == sentinel_id,
         )
-        return {item.match_key: item for item in self.db.scalars(stmt.with_for_update())}
+        return {item.match_key: item for item in await self.db.scalars(stmt.with_for_update())}
 
-    def notifications(
+    async def notifications(
         self, ontology_id: int, release_id: int | None, *, history: bool, limit: int
     ) -> list[OntologyNotificationRecord]:
         model = OntologyNotificationRecord
@@ -513,13 +513,13 @@ class OntologyRuntimeRepository:
         if not history:
             stmt = stmt.where(model.release_id == release_id)
         return list(
-            self.db.scalars(stmt.order_by(model.created_at.desc(), model.id.desc()).limit(limit))
+            await self.db.scalars(stmt.order_by(model.created_at.desc(), model.id.desc()).limit(limit))
         )
 
-    def match(self, match_id: int) -> OntologySentinelMatchRecord | None:
-        return self.db.get(OntologySentinelMatchRecord, match_id)
+    async def match(self, match_id: int) -> OntologySentinelMatchRecord | None:
+        return await self.db.get(OntologySentinelMatchRecord, match_id)
 
-    def firings(
+    async def firings(
         self, ontology_id: int, release_id: int | None, limit: int
     ) -> list[OntologySentinelFiringRecord]:
         stmt = select(OntologySentinelFiringRecord).where(
@@ -530,9 +530,9 @@ class OntologyRuntimeRepository:
         stmt = stmt.order_by(
             OntologySentinelFiringRecord.created_at.desc(), OntologySentinelFiringRecord.id.desc()
         )
-        return list(self.db.scalars(stmt.limit(limit)))
+        return list(await self.db.scalars(stmt.limit(limit)))
 
-    def firing_days(
+    async def firing_days(
         self, ontology_id: int, release_id: int, start: datetime, end: datetime
     ) -> list[tuple[str, str, int]]:
         day = func.to_char(
@@ -548,11 +548,11 @@ class OntologyRuntimeRepository:
             )
             .group_by(day, OntologySentinelFiringRecord.status)
         )
-        return [(str(row[0]), str(row[1]), int(row[2])) for row in self.db.execute(stmt)]
+        return [(str(row[0]), str(row[1]), int(row[2])) for row in await self.db.execute(stmt)]
 
     # -------------------------------------------------------------- 动作日志
 
-    def action_logs(
+    async def action_logs(
         self,
         ontology_id: int,
         *,
@@ -570,9 +570,9 @@ class OntologyRuntimeRepository:
         stmt = stmt.order_by(
             OntologyActionLogRecord.executed_at.desc(), OntologyActionLogRecord.id.desc()
         )
-        return list(self.db.scalars(stmt.limit(limit)))
+        return list(await self.db.scalars(stmt.limit(limit)))
 
-    def action_log(
+    async def action_log(
         self, ontology_id: int, log_id: int, *, for_update: bool = False
     ) -> OntologyActionLogRecord | None:
         stmt = select(OntologyActionLogRecord).where(
@@ -580,16 +580,16 @@ class OntologyRuntimeRepository:
         )
         if for_update:
             stmt = stmt.with_for_update()
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def log_by_idempotency(self, ontology_id: int, key: str) -> OntologyActionLogRecord | None:
+    async def log_by_idempotency(self, ontology_id: int, key: str) -> OntologyActionLogRecord | None:
         stmt = select(OntologyActionLogRecord).where(
             OntologyActionLogRecord.ontology_id == ontology_id,
             OntologyActionLogRecord.idempotency_key == key,
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def action_log_days(
+    async def action_log_days(
         self, ontology_id: int, release_id: int, start: datetime, end: datetime
     ) -> list[tuple[str, str, int]]:
         day = func.to_char(func.timezone("UTC", OntologyActionLogRecord.executed_at), "YYYY-MM-DD")
@@ -604,9 +604,9 @@ class OntologyRuntimeRepository:
             )
             .group_by(day, OntologyActionLogRecord.status)
         )
-        return [(str(row[0]), str(row[1]), int(row[2])) for row in self.db.execute(stmt)]
+        return [(str(row[0]), str(row[1]), int(row[2])) for row in await self.db.execute(stmt)]
 
-    def decided_logs(
+    async def decided_logs(
         self, ontology_id: int, release_id: int, limit: int
     ) -> list[OntologyActionLogRecord]:
         stmt = (
@@ -621,9 +621,9 @@ class OntologyRuntimeRepository:
                 OntologyActionLogRecord.id.desc(),
             )
         )
-        return list(self.db.scalars(stmt.limit(limit)))
+        return list(await self.db.scalars(stmt.limit(limit)))
 
-    def logs_by_action(
+    async def logs_by_action(
         self, ontology_id: int, release_id: int, per_action: int
     ) -> list[OntologyActionLogRecord]:
         ranked = (
@@ -651,11 +651,11 @@ class OntologyRuntimeRepository:
             .join(ranked, ranked.c.id == OntologyActionLogRecord.id)
             .where(ranked.c.rank <= per_action)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
     # -------------------------------------------------------------- outbox 与事件
 
-    def claim_outbox(
+    async def claim_outbox(
         self, *, now: datetime, stale_before: datetime, limit: int
     ) -> list[OntologyCdcOutboxRecord]:
         model = OntologyCdcOutboxRecord
@@ -671,7 +671,7 @@ class OntologyRuntimeRepository:
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
     def _outbox_scope(self, ontology_id: int, release_id: int | None, history: bool) -> Select[Any]:
         """CDC 状态的统计范围：history 时取本体全部事件，否则只取指定发布的事件。"""
@@ -681,14 +681,14 @@ class OntologyRuntimeRepository:
             stmt = stmt.where(model.release_id == release_id)
         return stmt
 
-    def outbox_status_counts(
+    async def outbox_status_counts(
         self, ontology_id: int, release_id: int | None, *, history: bool = False
     ) -> dict[str, int]:
         scoped = self._outbox_scope(ontology_id, release_id, history).subquery()
         stmt = select(scoped.c.status, func.count()).group_by(scoped.c.status)
-        return {str(status): int(count) for status, count in self.db.execute(stmt)}
+        return {str(status): int(count) for status, count in await self.db.execute(stmt)}
 
-    def outbox_rows(
+    async def outbox_rows(
         self,
         ontology_id: int,
         release_id: int | None,
@@ -701,20 +701,20 @@ class OntologyRuntimeRepository:
         stmt = self._outbox_scope(ontology_id, release_id, history)
         if errors_only:
             stmt = stmt.where(model.last_error.is_not(None))
-        return list(self.db.scalars(stmt.order_by(model.updated_at.desc(), model.id).limit(limit)))
+        return list(await self.db.scalars(stmt.order_by(model.updated_at.desc(), model.id).limit(limit)))
 
-    def outbox(self, event_id: int, *, for_update: bool = False) -> OntologyCdcOutboxRecord | None:
+    async def outbox(self, event_id: int, *, for_update: bool = False) -> OntologyCdcOutboxRecord | None:
         stmt = select(OntologyCdcOutboxRecord).where(OntologyCdcOutboxRecord.id == event_id)
         if for_update:
             stmt = stmt.with_for_update()
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def chain_status(self, chain_id: str) -> list[OntologyCdcOutboxRecord]:
+    async def chain_status(self, chain_id: str) -> list[OntologyCdcOutboxRecord]:
         stmt = select(OntologyCdcOutboxRecord).where(OntologyCdcOutboxRecord.chain_id == chain_id)
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def release_held(self, chain_id: str) -> int:
-        result = self.db.execute(
+    async def release_held(self, chain_id: str) -> int:
+        result = await self.db.execute(
             update(OntologyCdcOutboxRecord)
             .where(
                 OntologyCdcOutboxRecord.chain_id == chain_id,
@@ -724,7 +724,7 @@ class OntologyRuntimeRepository:
         )
         return int(result.rowcount or 0)
 
-    def events_after(
+    async def events_after(
         self, ontology_id: int, release_id: int, type_ids: Sequence[str], after_id: int, limit: int
     ) -> list[OntologySentinelEventRecord]:
         stmt = (
@@ -738,9 +738,9 @@ class OntologyRuntimeRepository:
             .order_by(OntologySentinelEventRecord.id)
             .limit(limit)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def event_values(
+    async def event_values(
         self,
         ontology_id: int,
         release_id: int,
@@ -764,25 +764,25 @@ class OntologyRuntimeRepository:
             )
             .order_by(model.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def cursor(
+    async def cursor(
         self, ontology_id: int, release_id: int, sentinel_id: str
     ) -> OntologySentinelPatternCursorRecord:
         stmt = select(OntologySentinelPatternCursorRecord).where(
             OntologySentinelPatternCursorRecord.release_id == release_id,
             OntologySentinelPatternCursorRecord.sentinel_id == sentinel_id,
         )
-        record = self.db.scalars(stmt.with_for_update()).first()
+        record = (await self.db.scalars(stmt.with_for_update())).first()
         if record is None:
             record = OntologySentinelPatternCursorRecord(
                 ontology_id=ontology_id, release_id=release_id, sentinel_id=sentinel_id, event_id=0
             )
             self.db.add(record)
-            self.db.flush()
+            await self.db.flush()
         return record
 
-    def pattern_states(
+    async def pattern_states(
         self, release_id: int, sentinel_id: str
     ) -> dict[str, OntologySentinelPatternStateRecord]:
         stmt = select(OntologySentinelPatternStateRecord).where(
@@ -790,21 +790,21 @@ class OntologyRuntimeRepository:
             OntologySentinelPatternStateRecord.sentinel_id == sentinel_id,
             OntologySentinelPatternStateRecord.status == "active",
         )
-        return {item.correlation_key: item for item in self.db.scalars(stmt.with_for_update())}
+        return {item.correlation_key: item for item in await self.db.scalars(stmt.with_for_update())}
 
-    def purge(self, ontology_id: int) -> None:
+    async def purge(self, ontology_id: int) -> None:
         # 动作日志自引用、互相引用命中行：先断开再删，避免外键顺序问题。
-        self.db.execute(
+        await self.db.execute(
             update(OntologyActionLogRecord)
             .where(OntologyActionLogRecord.ontology_id == ontology_id)
             .values(related_log_id=None, sentinel_match_id=None)
         )
         for model in PURGE_ORDER:
-            self.db.execute(delete(model).where(model.ontology_id == ontology_id))
+            await self.db.execute(delete(model).where(model.ontology_id == ontology_id))
 
-    def cleanup_outbox(self, before: datetime, keep: int) -> int:
+    async def cleanup_outbox(self, before: datetime, keep: int) -> int:
         model = OntologyCdcOutboxRecord
-        old = self.db.execute(
+        old = await self.db.execute(
             delete(model).where(
                 model.status.in_(("completed", "superseded")), model.processed_at < before
             )
@@ -815,12 +815,12 @@ class OntologyRuntimeRepository:
             .order_by(model.id.desc())
             .offset(keep)
         )
-        extra = self.db.execute(delete(model).where(model.id.in_(surplus_ids)))
+        extra = await self.db.execute(delete(model).where(model.id.in_(surplus_ids)))
         return int((old.rowcount or 0) + (extra.rowcount or 0))
 
-    def cleanup_events(self, before: datetime, keep: int) -> int:
+    async def cleanup_events(self, before: datetime, keep: int) -> int:
         model = OntologySentinelEventRecord
-        old = self.db.execute(delete(model).where(model.occurred_at < before))
+        old = await self.db.execute(delete(model).where(model.occurred_at < before))
         surplus_ids = select(model.id).order_by(model.id.desc()).offset(keep)
-        extra = self.db.execute(delete(model).where(model.id.in_(surplus_ids)))
+        extra = await self.db.execute(delete(model).where(model.id.in_(surplus_ids)))
         return int((old.rowcount or 0) + (extra.rowcount or 0))

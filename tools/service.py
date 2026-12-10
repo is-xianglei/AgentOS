@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from harness.app.tool_set import ToolSet, platform_tools
@@ -46,24 +46,24 @@ class ToolKeyResolution:
 class ToolCatalogService:
     """提供内置工具目录同步、查询与绑定校验。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = ToolCatalogRepository(db)
 
-    def sync_builtins(self, tool_set: ToolSet | None = None) -> None:
+    async def sync_builtins(self, tool_set: ToolSet | None = None) -> None:
         active_tool_set = tool_set or platform_tools()
         for tool in active_tool_set.tools:
-            self.repo.sync_builtin(
+            await self.repo.sync_builtin(
                 tool_key=tool.name,
                 name=tool.name,
                 description=tool.description,
                 runtime_name=tool.name,
                 input_schema=tool.parameters,
             )
-        self.repo.mark_missing_deleted(set(active_tool_set.names))
-        self.db.flush()
+        await self.repo.mark_missing_deleted(set(active_tool_set.names))
+        await self.db.flush()
 
-    def list_tools(
+    async def list_tools(
         self,
         *,
         keyword: str | None,
@@ -71,7 +71,7 @@ class ToolCatalogService:
         limit: int,
         offset: int,
     ) -> ToolCatalogPage:
-        records, total = self.repo.list_page(
+        records, total = await self.repo.list_page(
             keyword=keyword,
             is_enabled=is_enabled,
             limit=limit,
@@ -79,13 +79,13 @@ class ToolCatalogService:
         )
         return ToolCatalogPage(tuple(records), total, limit, offset)
 
-    def get_required(self, tool_id: int) -> ToolRecord:
-        record = self.repo.get_by_id(tool_id)
+    async def get_required(self, tool_id: int) -> ToolRecord:
+        record = await self.repo.get_by_id(tool_id)
         if record is None:
             raise AgentException.message("工具不存在", status_code=404)
         return record
 
-    def require_bindable_tool_ids(
+    async def require_bindable_tool_ids(
         self,
         tool_ids: list[int],
         *,
@@ -97,7 +97,7 @@ class ToolCatalogService:
         创建和更新必须显式传入 ``user_agent``，避免把控制平面工具绑定到普通 Agent。
         """
         normalized = list(dict.fromkeys(tool_ids))
-        records = self.repo.list_by_ids(normalized)
+        records = await self.repo.list_by_ids(normalized)
         records_by_id = {record.id: record for record in records}
         missing = [tool_id for tool_id in normalized if tool_id not in records_by_id]
         if missing:
@@ -144,27 +144,27 @@ class ToolCatalogService:
             )
         return normalized
 
-    def get_runtime_names(
+    async def get_runtime_names(
         self,
         tool_ids: list[int],
         *,
         profile: ToolProfile | None = None,
     ) -> tuple[str, ...]:
-        normalized = self.require_bindable_tool_ids(tool_ids, profile=profile)
-        records = self.repo.list_by_ids(normalized)
+        normalized = await self.require_bindable_tool_ids(tool_ids, profile=profile)
+        records = await self.repo.list_by_ids(normalized)
         names_by_id = {record.id: record.runtime_name for record in records}
         return tuple(names_by_id[tool_id] for tool_id in normalized)
 
-    def get_enabled_runtime_names_by_ids(self, tool_ids: list[int]) -> dict[int, str]:
+    async def get_enabled_runtime_names_by_ids(self, tool_ids: list[int]) -> dict[int, str]:
         """按工具 ID 取运行时名称,只含仍启用的工具;不做绑定校验也不抛错,仅供只读展示。"""
-        records = self.repo.list_by_ids(list(dict.fromkeys(tool_ids)))
+        records = await self.repo.list_by_ids(list(dict.fromkeys(tool_ids)))
         names_by_id: dict[int, str] = {}
         for record in records:
             if record.is_enabled:
                 names_by_id[record.id] = record.runtime_name
         return names_by_id
 
-    def resolve_tool_keys(
+    async def resolve_tool_keys(
         self,
         tool_keys: list[str],
         *,
@@ -177,7 +177,7 @@ class ToolCatalogService:
         “没有实现”对使用方来说和“目录里没有”一样，都归为 not_found。
         """
         normalized = list(dict.fromkeys(tool_keys))
-        records = self.repo.list_by_tool_keys(normalized)
+        records = await self.repo.list_by_tool_keys(normalized)
         records_by_key = {record.tool_key: record for record in records}
         tool_set = platform_tools()
 
@@ -197,17 +197,17 @@ class ToolCatalogService:
                 tool_ids[tool_key] = record.id
         return ToolKeyResolution(tool_ids=tool_ids, unavailable=unavailable)
 
-    def get_tool_keys_by_ids(self, tool_ids: list[int]) -> dict[int, str]:
+    async def get_tool_keys_by_ids(self, tool_ids: list[int]) -> dict[int, str]:
         """按工具 ID 取 tool_key，已停用的也返回；目录里已删除的工具不出现在结果中。"""
-        records = self.repo.list_by_ids(list(dict.fromkeys(tool_ids)))
+        records = await self.repo.list_by_ids(list(dict.fromkeys(tool_ids)))
         tool_keys: dict[int, str] = {}
         for record in records:
             tool_keys[record.id] = record.tool_key
         return tool_keys
 
-    def require_runtime_names(self, runtime_names: list[str]) -> tuple[str, ...]:
+    async def require_runtime_names(self, runtime_names: list[str]) -> tuple[str, ...]:
         normalized = list(dict.fromkeys(runtime_names))
-        records = self.repo.list_by_runtime_names(normalized)
+        records = await self.repo.list_by_runtime_names(normalized)
         records_by_name = {record.runtime_name: record for record in records}
         registry_names = platform_tools().names
         # 目录中不存在、已停用、或代码里没有实现，任一情况都视为不可用。
@@ -227,7 +227,7 @@ class ToolCatalogService:
 
 @dataclass(frozen=True)
 class LedgerCall:
-    """一次工具调用在账本里的身份（docs/short-transaction-design.md §7.1）。
+    """一次工具调用在账本里的身份。
 
     key 是幂等键（根运行、发起方、tool_use id），None 表示调用方没有根运行、记录不带账本键（只在测试里出现）；
     replay 是记意图时的重放策略快照；source、agent_id、message_id 是归属（工具来源、发起的 Agent、
@@ -300,12 +300,12 @@ class ToolService:
     已有记录的续执行（审批后、safe 重放）与结果写按状态与执行次数 CAS。
     """
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.tool_repo = ToolRepository(db)
         self.catalog_repo = ToolCatalogRepository(db)
 
-    def _ledger_values(
+    async def _ledger_values(
         self,
         call: LedgerCall,
         input_args: dict[str, Any],
@@ -314,7 +314,7 @@ class ToolService:
         attempt: int,
     ) -> dict[str, Any]:
         """作用域工具（如 MCP）不在工具目录里，tool_id 为 NULL。"""
-        tool_record = self.catalog_repo.get_by_runtime_name(call.tool_name)
+        tool_record = await self.catalog_repo.get_by_runtime_name(call.tool_name)
         return {
             "session_id": call.session_id,
             "message_id": call.message_id,
@@ -331,7 +331,7 @@ class ToolService:
             "attempt": attempt,
         }
 
-    def _insert(
+    async def _insert(
         self,
         call: LedgerCall,
         input_args: dict[str, Any],
@@ -340,10 +340,10 @@ class ToolService:
         attempt: int,
         extra: dict[str, Any] | None = None,
     ) -> int:
-        values = self._ledger_values(call, input_args, status=status, attempt=attempt)
+        values = await self._ledger_values(call, input_args, status=status, attempt=attempt)
         if extra:
             values.update(extra)
-        record_id = self.tool_repo.insert_ledger(values)
+        record_id = await self.tool_repo.insert_ledger(values)
         if record_id is None:
             tool_use_id = call.key.tool_use_id if call.key else None
             raise AgentException.message(
@@ -352,16 +352,16 @@ class ToolService:
             )
         return record_id
 
-    def record_intent(self, call: LedgerCall, input_args: dict[str, Any]) -> LedgerTicket:
+    async def record_intent(self, call: LedgerCall, input_args: dict[str, Any]) -> LedgerTicket:
         """新调用记意图（running，第 1 次执行）；同一 tool_use 已有记录时抛中文异常，不执行。"""
-        return LedgerTicket(self._insert(call, input_args, status="running", attempt=1), 1)
+        return LedgerTicket(await self._insert(call, input_args, status="running", attempt=1), 1)
 
-    def resume_intent(self, entry: LedgerEntry, input_args: dict[str, Any]) -> LedgerTicket:
+    async def resume_intent(self, entry: LedgerEntry, input_args: dict[str, Any]) -> LedgerTicket:
         """已有记录再执行一次：审批后执行（awaiting_interaction）或 safe 重放（running），执行次数加一。
 
         CAS 落空说明已被执行或已决定（另一个执行者先到、交互已取消），抛中文异常，不执行。
         """
-        attempt = self.tool_repo.claim_ledger(
+        attempt = await self.tool_repo.claim_ledger(
             entry.record_id,
             from_status=entry.status,
             attempt=entry.attempt,
@@ -374,27 +374,27 @@ class ToolService:
             )
         return LedgerTicket(entry.record_id, attempt)
 
-    def finish_intent(self, ticket: LedgerTicket, output: ToolOutput) -> None:
+    async def finish_intent(self, ticket: LedgerTicket, output: ToolOutput) -> None:
         """按结果收尾：is_error 的结果（如 MCP 的 isError、调用超时）记失败，文本原样写入。"""
-        if not self.late_result(ticket, output):
+        if not await self.late_result(ticket, output):
             raise AgentException.message(
                 "工具调用记录已不在执行中，结果没有写入", {"tool_call_id": ticket.record_id}
             )
 
-    def fail_intent(self, ticket: LedgerTicket, message: str) -> None:
-        self.finish_intent(ticket, ToolOutput.error(message))
+    async def fail_intent(self, ticket: LedgerTicket, message: str) -> None:
+        await self.finish_intent(ticket, ToolOutput.error(message))
 
-    def late_result(self, ticket: LedgerTicket, output: ToolOutput) -> bool:
+    async def late_result(self, ticket: LedgerTicket, output: ToolOutput) -> bool:
         """只按账本 CAS 记结果，不写结果消息；执行期间失租时记迟到结果用（§7.3），返回是否命中。"""
         if output.is_error:
-            return self.tool_repo.settle_ledger(
+            return await self.tool_repo.settle_ledger(
                 ticket.record_id,
                 ticket.attempt,
                 status="failed",
                 output_data=None,
                 error_message=output.text,
             )
-        return self.tool_repo.settle_ledger(
+        return await self.tool_repo.settle_ledger(
             ticket.record_id,
             ticket.attempt,
             status="succeeded",
@@ -402,9 +402,9 @@ class ToolService:
             error_message=None,
         )
 
-    def record_rejected(self, call: LedgerCall, input_args: dict[str, Any], message: str) -> int:
-        """没有执行就失败的调用（能力拒绝、PreToolUse 拦截、事务型写入回滚）：一条失败记录。"""
-        return self._insert(
+    async def record_rejected(self, call: LedgerCall, input_args: dict[str, Any], message: str) -> int:
+        """没有执行就失败的调用（能力拒绝、PreToolUse 拦截、执行抛错回滚）：一条失败记录。"""
+        return await self._insert(
             call,
             input_args,
             status="failed",
@@ -412,11 +412,11 @@ class ToolService:
             extra={"error_message": message, "finished_at": datetime.now(UTC)},
         )
 
-    def record_awaiting(self, call: LedgerCall, input_args: dict[str, Any]) -> int:
+    async def record_awaiting(self, call: LedgerCall, input_args: dict[str, Any]) -> int:
         """挂起等人：需审批的调用记为 awaiting_interaction（唯一键已占，§11.1），返回记录 ID。"""
-        return self._insert(call, input_args, status="awaiting_interaction", attempt=0)
+        return await self._insert(call, input_args, status="awaiting_interaction", attempt=0)
 
-    def ledger_entries(
+    async def ledger_entries(
         self,
         run_id: UUID,
         caller_key: str,
@@ -426,7 +426,7 @@ class ToolService:
         if not tool_use_ids:
             return {}
         entries: dict[str, LedgerEntry] = {}
-        for record in self.tool_repo.list_ledger(run_id, caller_key, tool_use_ids):
+        for record in await self.tool_repo.list_ledger(run_id, caller_key, tool_use_ids):
             assert record.tool_use_id is not None
             output = record.error_message if record.status == "failed" else record.output_data
             entries[record.tool_use_id] = LedgerEntry(
@@ -440,26 +440,26 @@ class ToolService:
             )
         return entries
 
-    def close_run(self, run_id: UUID, message: str) -> None:
+    async def close_run(self, run_id: UUID, message: str) -> None:
         """运行走到终态：它名下（含子代理）仍在执行中的记录改 unknown（结果未知、未自动重试），
-        等待审批的改 rejected；终态脚本先补齐历史里的配对结果再调它（§6.3、I8）。"""
-        self.tool_repo.close_ledger(
+        等待审批的改 rejected；终态操作先补齐历史里的配对结果再调它（§6.3、I8）。"""
+        await self.tool_repo.close_ledger(
             run_id, from_status="running", status="unknown", message=message
         )
-        self.tool_repo.close_ledger(
+        await self.tool_repo.close_ledger(
             run_id, from_status="awaiting_interaction", status="rejected", message=message
         )
 
-    def close_caller(self, run_id: UUID, caller_key: str, message: str) -> None:
+    async def close_caller(self, run_id: UUID, caller_key: str, message: str) -> None:
         """一个发起方被打断（子运行被重新执行取代）：它在本运行里仍在执行中的记录改 unknown。"""
-        self.tool_repo.close_ledger(
+        await self.tool_repo.close_ledger(
             run_id, from_status="running", status="unknown", message=message, caller_key=caller_key
         )
 
-    def unknown_calls(self, run_ids: Sequence[UUID]) -> dict[UUID, list[UnknownCall]]:
+    async def unknown_calls(self, run_ids: Sequence[UUID]) -> dict[UUID, list[UnknownCall]]:
         """这些运行（含其下子代理、Workflow 成员）账本里结果未知的调用，按运行分组、按开始先后（P2 提示卡）。"""
         found: dict[UUID, list[UnknownCall]] = {}
-        for record in self.tool_repo.list_by_status(run_ids, "unknown"):
+        for record in await self.tool_repo.list_by_status(run_ids, "unknown"):
             assert record.run_id is not None
             found.setdefault(record.run_id, []).append(
                 UnknownCall(
@@ -474,25 +474,25 @@ class ToolService:
             )
         return found
 
-    def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
+    async def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
         """这些发起方里，账本有 safe 以外、已开始执行的调用的那些（子运行对账，§7.2 Agent 行）。"""
-        return self.tool_repo.callers_with_unsafe_effects(run_id, caller_keys)
+        return await self.tool_repo.callers_with_unsafe_effects(run_id, caller_keys)
 
-    # ---- 人工交互的决定与取消（docs/short-transaction-design.md §11.2、§11.3） ----
+    # ---- 人工交互的决定与取消 ----
 
-    def get_call(self, tool_call_id: int) -> ToolCallRecord | None:
+    async def get_call(self, tool_call_id: int) -> ToolCallRecord | None:
         """按 ID 读取工具调用记录，不存在时返回 None，不校验会话归属。"""
-        return self.tool_repo.get(tool_call_id)
+        return await self.tool_repo.get(tool_call_id)
 
-    def settle_awaiting(self, record_id: int, output: ToolOutput) -> None:
+    async def settle_awaiting(self, record_id: int, output: ToolOutput) -> None:
         """等待人工交互的调用不经执行就有了结果（拒绝、回答、Plan Mode 进出、取消、路由已变）：按 CAS 收尾，
         出错的结果记 rejected，否则 succeeded。记录已不在等待（已执行或已决定）时抛中文异常，不改任何东西。"""
         if output.is_error:
-            settled = self.tool_repo.settle_awaiting_ledger(
+            settled = await self.tool_repo.settle_awaiting_ledger(
                 record_id, status="rejected", output_data=None, error_message=output.text
             )
         else:
-            settled = self.tool_repo.settle_awaiting_ledger(
+            settled = await self.tool_repo.settle_awaiting_ledger(
                 record_id, status="succeeded", output_data=output.text, error_message=None
             )
         if not settled:
@@ -501,17 +501,17 @@ class ToolService:
             )
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- HTTP 接口调用的异步数据库操作 ----------
 
 
-def list_catalog(
-    db: Session,
+async def list_catalog(
+    db: AsyncSession,
     keyword: str | None,
     is_enabled: bool | None,
     limit: int,
     offset: int,
 ) -> ToolListResponse:
-    page = ToolCatalogService(db).list_tools(
+    page = await ToolCatalogService(db).list_tools(
         keyword=keyword, is_enabled=is_enabled, limit=limit, offset=offset
     )
     return ToolListResponse(
@@ -522,10 +522,10 @@ def list_catalog(
     )
 
 
-def read_catalog_tool(db: Session, tool_id: int) -> ToolDetailResponse:
-    return ToolDetailResponse.model_validate(ToolCatalogService(db).get_required(tool_id))
+async def read_catalog_tool(db: AsyncSession, tool_id: int) -> ToolDetailResponse:
+    return ToolDetailResponse.model_validate(await ToolCatalogService(db).get_required(tool_id))
 
 
-def sync_builtin_tools(db: Session, tool_set: ToolSet) -> None:
-    """启动时把进程级工具集同步进工具目录（写脚本）：失败即回滚并中止启动。"""
-    ToolCatalogService(db).sync_builtins(tool_set)
+async def sync_builtin_tools(db: AsyncSession, tool_set: ToolSet) -> None:
+    """启动时把进程级工具集同步进工具目录（写入操作）：失败即回滚并中止启动。"""
+    await ToolCatalogService(db).sync_builtins(tool_set)

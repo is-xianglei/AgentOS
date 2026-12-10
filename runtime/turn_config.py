@@ -1,12 +1,14 @@
 """回合配置：一次运行按会话绑定解析出的 Agent 绑定、工具边界与模型，解析后不再变化。
 
-configure_turn 负责读配置（读脚本）与解析模型，TurnConfiguration 只是结果；运行时、循环策略、工具执行与人工交互
+configure_turn 负责读配置（读取操作）与解析模型，TurnConfiguration 只是结果；运行时、循环策略、工具执行与人工交互
 都读同一份配置，不再各自持有一组可变的 active_* 属性。
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentRuntimeConfig, DelegateCatalogEntry
 from core.errors import AgentException
@@ -23,12 +25,11 @@ from harness.domain.prompts.team import render_team_roster
 from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from harness.domain.tool import (
     ScopedGrant,
-    ScriptReader,
     ToolBinding,
     ToolProfile,
     select_scoped,
 )
-from runtime.scripts.config import read_turn_config
+from runtime.operations.config import read_turn_config
 from session.contexts import context_only_tool_names, get_context_kind
 from session.service import SessionView
 from tools.actions import CallBinding, ToolGateway
@@ -97,8 +98,8 @@ class TurnConfiguration:
     ) -> TurnConfiguration:
         """默认 Agent（会话未绑定自建 Agent）：完整工具集，可以委派。
 
-        binding 是本回合工具调用的落库方式（执行体的 RunCalls：账本与结果行经本执行的工作单元），
-        None 表示网关不能执行工具（请求路径只用配置做校验）；tools 是组装根注入的平台工具集；
+        binding 是本回合工具调用的落库方式（执行体的 RunCalls：账本与结果行经当前异步会话写入），
+        None 表示当前路径不能执行工具（请求路径只用配置做校验）；tools 是组装根注入的平台工具集；
         subagents 是 Agent 工具用的子代理启动器，None 表示本回合不能启动子代理（Agent 工具被调用时报错）；
         resolved 为 None 表示只用平台工具；team_roster 非空表示 Team 会话。
         context_kind 非空表示会话有 active 上下文：只把该上下文的工具包放进模型可见集，并注入提示片段。
@@ -310,7 +311,7 @@ class TurnConfiguration:
 
 
 async def configure_turn(
-    read: ScriptReader,
+    db: AsyncSession,
     session: SessionView,
     *,
     user_id: int | None,
@@ -324,8 +325,7 @@ async def configure_turn(
 ) -> TurnConfiguration:
     """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
-    read 是读脚本入口（工作单元网关的 read）：Agent 绑定、可委派目录与 Team 名单在一个读脚本里读完（runtime/scripts/
-    config.py），事务随即结束；模型解析经 models（另一次读），两者都不持有调用方的会话。
+    Agent 绑定、可委派目录与 Team 名单由 runtime/operations/config.py 一次读取；模型配置经 models 解析。
     models、tools、subagents 由运行时转交组装根注入的模型解析器、平台工具集与子代理启动器；
     binding 是执行体的工具调用落库方式，请求路径为 None（网关只做校验，不能执行工具）。
     injected 是构造运行时注入的客户端：此时不解析模型，模型参数取客户端自带的默认值，
@@ -335,8 +335,8 @@ async def configure_turn(
     session_agent_id = getattr(session, "agent_id", None)
     if session_agent_id is not None and workspace_id is None:
         raise AgentException.message("缺少可信工作区上下文")
-    source = await read(
-        read_turn_config,
+    source = await read_turn_config(
+        db,
         getattr(session, "id", 0),
         workspace_id,
         session_agent_id,
@@ -348,9 +348,9 @@ async def configure_turn(
     if injected is not None:
         model = ResolvedModel.from_client(injected)
     else:
-        model = await models.for_session(session, "agent")
+        model = await models.for_session(db, session, "agent")
         database_model = model.provider_record_id is not None
-        compact_model = await models.resolve(workspace_id, user_id, "compact")
+        compact_model = await models.resolve(db, workspace_id, user_id, "compact")
         # 端点声明了上下文长度时，压缩阈值取其 3/4。
         if model.context_length is not None:
             compact_threshold = max(1, model.context_length * 3 // 4)

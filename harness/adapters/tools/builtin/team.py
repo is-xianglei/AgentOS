@@ -7,19 +7,16 @@
 - ListMessages 列出本会话所有消息
 
 收件不需要工具：lead 每轮开始、队友每个轮次边界，未读消息自动注入上下文。
-写入经 ``ctx.write`` 走一次短事务，脚本在事务里把记录序列化成 dict，交回的只能是值对象；
-收件人的唤醒以提示随值对象交回，写入提交之后交给本进程调度器，工具里不等任何唤醒。
+工具直接拿执行器开的会话调用 TeamService；收件人的唤醒以提示交给 ctx.wake，
+由执行器登记到事务上，提交成功后才交给本进程调度器。
 """
 
 import json
-from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy.orm import Session
 
-from core.wake import WakeHint
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import (
     LEAD_AND_TEAM,
@@ -31,97 +28,6 @@ from harness.domain.tool import (
 )
 from team.schemas import TeamMessageResponse, TeamResponse
 from team.service import TeamService
-
-
-def _json(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False)
-
-
-@dataclass(frozen=True)
-class _Delivered:
-    """写脚本交回的结果：已序列化的响应，与提交后要交给调度器的唤醒提示。"""
-
-    data: Any
-    wakes: tuple[WakeHint, ...]
-
-
-def _wake(ctx: ToolContext, wakes: tuple[WakeHint, ...]) -> None:
-    """写入已经提交，把唤醒提示交给本进程调度器；没有提示时不要求出口。"""
-    if wakes:
-        ctx.require_wake()(wakes)
-
-
-# ----- 写脚本：事务里只做 SQL 与业务规则，交回值对象 -----
-
-
-def create_team(db: Session, session_id: int, team_name: str, creator_id: str) -> dict[str, Any]:
-    team = TeamService(db).get_or_create_team(
-        session_id,
-        team_name=team_name,
-        creator_type="agent",
-        creator_id=creator_id,
-    )
-    return TeamResponse.model_validate(team).model_dump(mode="json")
-
-
-def spawn_member(
-    db: Session,
-    session_id: int,
-    name: str,
-    role: str,
-    prompt: str,
-    agent_type: str,
-    creator_id: str,
-) -> _Delivered:
-    team = TeamService(db)
-    member, delivery = team.spawn_member(
-        session_id,
-        name=name,
-        role=role,
-        prompt=prompt,
-        agent_type=agent_type,
-        creator_type="agent",
-        creator_id=creator_id,
-    )
-    data = team.member_responses([member])[0].model_dump(mode="json")
-    return _Delivered(data, delivery.wake)
-
-
-def list_members(db: Session, session_id: int) -> list[dict[str, Any]]:
-    team = TeamService(db)
-    members = team.member_responses(team.list_members(session_id))
-    return [member.model_dump(mode="json") for member in members]
-
-
-def send_message(
-    db: Session,
-    session_id: int,
-    sender: str,
-    recipient: str,
-    content: str,
-    message_type: str,
-    request_id: UUID | None,
-    approve: bool | None,
-) -> _Delivered:
-    delivery = TeamService(db).send(
-        session_id,
-        sender=sender,
-        recipient=recipient,
-        content=content,
-        message_type=message_type,
-        request_id=request_id,
-        approve=approve,
-    )
-    if recipient == "*":
-        data: Any = {"delivered": len(delivery.messages)}
-    else:
-        data = TeamMessageResponse.model_validate(delivery.messages[0]).model_dump(mode="json")
-    return _Delivered(data, delivery.wake)
-
-
-def list_messages(db: Session, session_id: int) -> list[dict[str, Any]]:
-    messages = TeamService(db).list_messages(session_id)
-    return [TeamMessageResponse.model_validate(m).model_dump(mode="json") for m in messages]
 
 
 # ----- TeamCreate -----
@@ -152,13 +58,15 @@ class TeamCreateTool(PydanticTool):
     )
 
     async def run(self, args: TeamCreateInput, ctx: ToolContext) -> str:
-        data = await ctx.require_write()(
-            create_team,
+        team = await TeamService(ctx.require_db()).get_or_create_team(
             ctx.session_id,
-            args.team_name or "default",
-            ctx.principal_name or "lead",
+            team_name=args.team_name or "default",
+            creator_type="agent",
+            creator_id=ctx.principal_name or "lead",
         )
-        return _json(data)
+        return json.dumps(
+            TeamResponse.model_validate(team).model_dump(mode="json"), ensure_ascii=False
+        )
 
 
 # ----- TeamSpawn -----
@@ -204,17 +112,21 @@ class TeamSpawnTool(PydanticTool):
     )
 
     async def run(self, args: TeamSpawnInput, ctx: ToolContext) -> str:
-        spawned = await ctx.require_write()(
-            spawn_member,
+        team = TeamService(ctx.require_db())
+        member, delivery = await team.spawn_member(
             ctx.session_id,
-            args.name,
-            args.role,
-            args.prompt,
-            args.agent_type,
-            ctx.principal_name or "lead",
+            name=args.name,
+            role=args.role,
+            prompt=args.prompt,
+            agent_type=args.agent_type,
+            creator_type="agent",
+            creator_id=ctx.principal_name or "lead",
         )
-        _wake(ctx, spawned.wakes)
-        return _json(spawned.data)
+        members = await team.member_responses([member])
+        data = members[0].model_dump(mode="json")
+        if delivery.wake:
+            ctx.require_wake()(delivery.wake)
+        return json.dumps(data, ensure_ascii=False)
 
 
 # ----- TeamList -----
@@ -241,8 +153,11 @@ class TeamListTool(PydanticTool):
     )
 
     async def run(self, args: TeamListInput, ctx: ToolContext) -> str:
-        members = await ctx.require_read()(list_members, ctx.session_id)
-        return _json(members)
+        team = TeamService(ctx.require_db())
+        members = await team.member_responses(await team.list_members(ctx.session_id))
+        return json.dumps(
+            [member.model_dump(mode="json") for member in members], ensure_ascii=False
+        )
 
 
 # ----- SendMessage(聚合:普通消息 / 广播 / 关停握手 / 计划批复) -----
@@ -303,18 +218,22 @@ class SendMessageTool(PydanticTool):
     )
 
     async def run(self, args: SendMessageInput, ctx: ToolContext) -> str:
-        sent = await ctx.require_write()(
-            send_message,
+        delivery = await TeamService(ctx.require_db()).send(
             ctx.session_id,
-            ctx.principal_name or "lead",
-            args.recipient,
-            args.content,
-            args.type,
-            args.request_id,
-            args.approve,
+            sender=ctx.principal_name or "lead",
+            recipient=args.recipient,
+            content=args.content,
+            message_type=args.type,
+            request_id=args.request_id,
+            approve=args.approve,
         )
-        _wake(ctx, sent.wakes)
-        return _json(sent.data)
+        if args.recipient == "*":
+            data: Any = {"delivered": len(delivery.messages)}
+        else:
+            data = TeamMessageResponse.model_validate(delivery.messages[0]).model_dump(mode="json")
+        if delivery.wake:
+            ctx.require_wake()(delivery.wake)
+        return json.dumps(data, ensure_ascii=False)
 
 
 # ----- ListMessages -----
@@ -341,5 +260,9 @@ class ListMessagesTool(PydanticTool):
     )
 
     async def run(self, args: ListMessagesInput, ctx: ToolContext) -> str:
-        messages = await ctx.require_read()(list_messages, ctx.session_id)
-        return _json(messages)
+        messages = await TeamService(ctx.require_db()).list_messages(ctx.session_id)
+        items = [
+            TeamMessageResponse.model_validate(message).model_dump(mode="json")
+            for message in messages
+        ]
+        return json.dumps(items, ensure_ascii=False)

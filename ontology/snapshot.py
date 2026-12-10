@@ -40,7 +40,7 @@ MAPPING_OVERLAY_KEYS = frozenset({"binding_mode", "resolved_object_type"})
 SENTINEL_OVERLAY_KEYS = frozenset(
     {"ontology_id", "release_id", "enable_generation", "origin", "last_scanned_at", "status"}
 )
-_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PROPERTY_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _MAX_ELEMENTS = 2000
 
 
@@ -195,7 +195,7 @@ def _check_properties(properties: Any, path: str) -> list[dict[str, str]]:
             errors.append(_issue(where, "属性必须是对象"))
             continue
         name = item.get("name")
-        if not isinstance(name, str) or not _NAME_PATTERN.match(name):
+        if not isinstance(name, str) or not PROPERTY_NAME_PATTERN.fullmatch(name):
             errors.append(
                 _issue(f"{where}.name", "属性名只能包含字母、数字和下划线，且不能以数字开头")
             )

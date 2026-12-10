@@ -21,7 +21,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.schema import CreateTable
 
 from dataset.rows import Row
@@ -47,20 +47,20 @@ def _table(dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequen
     return Table(lake_table_name(dataset_id), metadata, *columns)
 
 
-def create_table(
-    db: Session, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+async def create_table(
+    db: AsyncSession, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
 ) -> str:
     table = _table(dataset_id, lake_columns, primary_key)
-    db.execute(CreateTable(table))
+    await db.execute(CreateTable(table))
     return f"{LAKE_SCHEMA}.{table.name}"
 
 
-def add_columns(db: Session, dataset_id: int, physical: Sequence[str]) -> None:
+async def add_columns(db: AsyncSession, dataset_id: int, physical: Sequence[str]) -> None:
     """增量入湖时补新列：TEXT NOT NULL DEFAULT ''，物理列名由序号生成。"""
     for name in physical:
         if not name.startswith("c") or not name[1:].isdigit():
             raise ValueError(f"非法物理列名 {name}")
-        db.execute(
+        await db.execute(
             text(
                 f'ALTER TABLE {LAKE_SCHEMA}."{lake_table_name(dataset_id)}" '
                 f"ADD COLUMN \"{name}\" TEXT NOT NULL DEFAULT ''"
@@ -75,8 +75,8 @@ def next_physical(lake_columns: Mapping[str, str], names: Sequence[str]) -> dict
     return {name: f"c{start + index}" for index, name in enumerate(names)}
 
 
-def drop_table(db: Session, dataset_id: int) -> None:
-    db.execute(text(f'DROP TABLE IF EXISTS {LAKE_SCHEMA}."{lake_table_name(dataset_id)}"'))
+async def drop_table(db: AsyncSession, dataset_id: int) -> None:
+    await db.execute(text(f'DROP TABLE IF EXISTS {LAKE_SCHEMA}."{lake_table_name(dataset_id)}"'))
 
 
 def _to_physical(row: Row, lake_columns: Mapping[str, str]) -> dict[str, str]:
@@ -87,8 +87,8 @@ def _to_logical(values: Mapping[str, str], lake_columns: Mapping[str, str]) -> R
     return {name: (values.get(physical) or None) for name, physical in lake_columns.items()}
 
 
-def upsert_rows(
-    db: Session,
+async def upsert_rows(
+    db: AsyncSession,
     dataset_id: int,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
@@ -109,11 +109,11 @@ def upsert_rows(
             if others
             else (stmt.on_conflict_do_nothing(index_elements=keys))
         )
-        db.execute(stmt)
+        await db.execute(stmt)
 
 
-def insert_rows(
-    db: Session,
+async def insert_rows(
+    db: AsyncSession,
     dataset_id: int,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
@@ -124,17 +124,17 @@ def insert_rows(
     for start in range(0, len(rows), _BATCH):
         batch = [_to_physical(row, lake_columns) for row in rows[start : start + _BATCH]]
         if batch:
-            db.execute(insert(table).values(batch))
+            await db.execute(insert(table).values(batch))
 
 
-def clear_rows(
-    db: Session, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+async def clear_rows(
+    db: AsyncSession, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
 ) -> None:
-    db.execute(delete(_table(dataset_id, lake_columns, primary_key)))
+    await db.execute(delete(_table(dataset_id, lake_columns, primary_key)))
 
 
-def delete_rows(
-    db: Session,
+async def delete_rows(
+    db: AsyncSession,
     dataset_id: int,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
@@ -145,11 +145,11 @@ def delete_rows(
     table = _table(dataset_id, lake_columns, primary_key)
     for row in rows:
         conditions = [table.c[lake_columns[name]] == (row.get(name) or "") for name in primary_key]
-        db.execute(delete(table).where(*conditions))
+        await db.execute(delete(table).where(*conditions))
 
 
-def read_rows(
-    db: Session,
+async def read_rows(
+    db: AsyncSession,
     dataset_id: int,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
@@ -162,18 +162,18 @@ def read_rows(
     stmt = select(table).order_by(*order).offset(offset)
     if limit is not None:
         stmt = stmt.limit(limit)
-    return [_to_logical(dict(row._mapping), lake_columns) for row in db.execute(stmt)]
+    return [_to_logical(dict(row._mapping), lake_columns) for row in await db.execute(stmt)]
 
 
-def count_rows(
-    db: Session, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+async def count_rows(
+    db: AsyncSession, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
 ) -> int:
     table = _table(dataset_id, lake_columns, primary_key)
-    return int(db.scalar(select(func.count()).select_from(table)) or 0)
+    return int(await db.scalar(select(func.count()).select_from(table)) or 0)
 
 
-def rows_by_keys(
-    db: Session,
+async def rows_by_keys(
+    db: AsyncSession,
     dataset_id: int,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
@@ -190,5 +190,6 @@ def rows_by_keys(
             for key in keys[start : start + _BATCH]
         ]
         stmt = select(table).where(or_(*conditions))
-        found.extend(_to_logical(dict(row._mapping), lake_columns) for row in db.execute(stmt))
+        result = await db.execute(stmt)
+        found.extend(_to_logical(dict(row._mapping), lake_columns) for row in result)
     return found

@@ -1,9 +1,10 @@
-"""模型服务的动作层：连通性探测与上游元数据探测（docs/short-transaction-design.md §3.1、§12）。
+"""模型服务的动作层：连通性探测与上游元数据探测。
 
-探测要发 HTTP 或调模型，不属于数据层；供应商的读写是数据层 model_service/service.py 末尾的事务脚本，经工作单元网关执行。
-保存与手动测试的形状是「读脚本 → 事务外探测 → 条件写回」：探测期间不持有事务，写回时库里的配置已不是读到的那份即报 409。
+探测要发 HTTP 或调模型，不属于数据层；供应商的读写是数据层 model_service/service.py 末尾的数据库操作，由 AsyncSession 执行。
+保存与手动测试的形状是「读取操作 → 事务外探测 → 条件写回」：探测期间不持有事务，写回时库里的配置已不是读到的那份即报 409。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import io
 import logging
@@ -20,7 +21,6 @@ import httpx
 from core.config import settings
 from core.errors import AgentException
 from harness.app.ports import Effort, ResolvedModel, error_type_name
-from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
 from model_service.policy import REASONING_KEYS, reasoning_capabilities, validate_reasoning_config
@@ -227,8 +227,7 @@ async def _probe_http(record: ProviderEndpoint) -> None:
         raise ValueError("上游未返回转写结果")
 
 
-async def save_provider(
-    uow: DetachedUnitOfWork,
+async def save_provider(db: AsyncSession,
     workspace_id: int,
     payload: ModelProviderInput | ModelProviderUpdate,
     provider_id: str | None = None,
@@ -238,9 +237,9 @@ async def save_provider(
     读出与补齐、校验、核对角色引用、探测、写库的先后与报错顺序都与拆分前一致；探测在事务之外，
     写回时已有供应商的配置已被别人改过即报 409，不覆盖。
     """
-    save = await uow.read(model_scripts.read_save_input, workspace_id, payload, provider_id)
+    save = await model_scripts.read_save_input(db, workspace_id, payload, provider_id)
     validate_provider(save.payload, save.key)
-    plan = await uow.read(model_scripts.plan_provider_save, workspace_id, save)
+    plan = await model_scripts.plan_provider_save(db, workspace_id, save)
     tested_at = None
     if plan.needs_test:
         result = await ping(plan.endpoint)
@@ -249,23 +248,21 @@ async def save_provider(
                 "模型服务连通性校验失败", {"error": result.error}, status_code=400
             )
         tested_at = datetime.now(UTC)
-    return await uow.write(model_scripts.apply_provider_save, workspace_id, plan, tested_at)
+    return await model_scripts.apply_provider_save(db, workspace_id, plan, tested_at)
 
 
-async def test_provider(
-    uow: DetachedUnitOfWork,
+async def test_provider(db: AsyncSession,
     workspace_id: int,
     provider_id: str,
 ) -> ModelTestResponse:
     """手动测试已保存的供应商，并按测试时的连接参数条件记下本次测试时间与结果。"""
-    endpoint = await uow.read(model_scripts.read_provider_endpoint, workspace_id, provider_id)
+    endpoint = await model_scripts.read_provider_endpoint(db, workspace_id, provider_id)
     result = await ping(endpoint)
-    await uow.write(model_scripts.record_provider_test, workspace_id, endpoint, result.success)
+    await model_scripts.record_provider_test(db, workspace_id, endpoint, result.success)
     return result
 
 
-async def probe_metadata(
-    uow: DetachedUnitOfWork,
+async def probe_metadata(db: AsyncSession,
     workspace_id: int,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
@@ -273,8 +270,8 @@ async def probe_metadata(
     key = payload.api_key.get_secret_value().strip()
     # 编辑已有供应商且未重新填写密钥时，沿用已保存的密钥。
     if payload.provider_id:
-        endpoint = await uow.read(
-            model_scripts.read_provider_endpoint, workspace_id, payload.provider_id
+        endpoint = await model_scripts.read_provider_endpoint(
+            db, workspace_id, payload.provider_id
         )
         key = key or endpoint.api_key
     # 先校验地址再带密钥发请求，避免把已保存的密钥发往不合规的地址。
@@ -330,12 +327,11 @@ async def probe_metadata(
 
 
 async def detect_context(
-    uow: DetachedUnitOfWork,
     workspace_id: int,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """从模型元数据中识别上下文窗口；各家字段名不同，按顺序取第一个有效值。"""
-    metadata = await probe_metadata(uow, workspace_id, payload)
+    metadata = await probe_metadata(workspace_id, payload)
     for key in ("context_length", "max_model_len", "context_window", "max_context_length"):
         value = metadata.get(key)
         if type(value) is int and value > 0:
@@ -356,12 +352,11 @@ async def detect_context(
 
 
 async def detect_reasoning(
-    uow: DetachedUnitOfWork,
     workspace_id: int,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """从模型元数据中识别支持的思考档位，只保留系统认识的档位名。"""
-    metadata = await probe_metadata(uow, workspace_id, payload)
+    metadata = await probe_metadata(workspace_id, payload)
     values = metadata.get("supported_reasoning_efforts", metadata.get("reasoning_efforts"))
 
     levels: list[dict[str, str]] = []

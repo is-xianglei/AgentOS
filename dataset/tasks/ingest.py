@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset import lake
 from dataset.models import (
@@ -222,17 +222,17 @@ class _Gate:
 
 
 class LakeIngest:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = DatasetRepository(db)
 
     # -------------------------------------------------------------- 产物数据集
 
-    def target(self, pipeline: PipelineRecord) -> tuple[DatasetRecord | None, str]:
+    async def target(self, pipeline: PipelineRecord) -> tuple[DatasetRecord | None, str]:
         """按 (producer_pipeline_id, default) 定位；首次运行按「{流水线名} curated」取名，重名加摘要。"""
         found = [
             item
-            for item in self.repo.curated_by_producer(pipeline.workspace_id, pipeline.id)
+            for item in await self.repo.curated_by_producer(pipeline.workspace_id, pipeline.id)
             if item.output_key in (None, OUTPUT_KEY)
         ]
         if len(found) > 1:
@@ -242,16 +242,16 @@ class LakeIngest:
                 f"{sorted(item.id for item in found)}，无法安全决定写入目标。请先保留正确资产并解除其余重复绑定。",
             )
         if found:
-            dataset = self.repo.get(pipeline.workspace_id, found[0].id, for_update=True)
+            dataset = await self.repo.get(pipeline.workspace_id, found[0].id, for_update=True)
             return dataset, found[0].name
         base = f"{pipeline.name} curated"
-        if not self.repo.name_taken(pipeline.workspace_id, base):
+        if not await self.repo.name_taken(pipeline.workspace_id, base):
             return None, base
         digest = hashlib.sha256(f"{pipeline.id}:{OUTPUT_KEY}".encode()).hexdigest()[:8]
         for index in range(1, 100):
             suffix = f" [{digest}]" if index == 1 else f" [{digest}-{index}]"
             candidate = f"{base[: 200 - len(suffix)].rstrip()}{suffix}"
-            if not self.repo.name_taken(pipeline.workspace_id, candidate):
+            if not await self.repo.name_taken(pipeline.workspace_id, candidate):
                 return None, candidate
         raise dataset_error("conflict", f"流水线「{pipeline.name}」的成品资产名称已无可用候选。")
 
@@ -334,9 +334,9 @@ class LakeIngest:
 
     # -------------------------------------------------------------- 入湖
 
-    def ingest(self, pipeline: PipelineRecord, request: IngestRequest) -> IngestOutcome:
+    async def ingest(self, pipeline: PipelineRecord, request: IngestRequest) -> IngestOutcome:
         mode = normalize_write_mode(request.write_mode)
-        dataset, name = self.target(pipeline)
+        dataset, name = await self.target(pipeline)
         lake_pk = parse_primary_key(dataset.primary_key) if dataset is not None else []
         gate = self._gate(request, name, mode, lake_pk)
         row_count = len(gate.rows)
@@ -380,35 +380,35 @@ class LakeIngest:
         rebuilt = False
         total_before = 0
         if dataset is None:
-            dataset = self._create(pipeline, request, name, columns, primary_key, mode)
+            dataset = await self._create(pipeline, request, name, columns, primary_key, mode)
             lake_columns = dict(dataset.lake_columns or {})
         else:
             lake_columns = dict(dataset.lake_columns or {})
-            total_before = lake.count_rows(self.db, dataset.id, lake_columns, lake_pk)
+            total_before = await lake.count_rows(self.db, dataset.id, lake_columns, lake_pk)
             old_names = [str(item["name"]) for item in dataset.columns or []]
             if mode == "overwrite" and (names != old_names or primary_key != lake_pk):
-                lake.drop_table(self.db, dataset.id)
+                await lake.drop_table(self.db, dataset.id)
                 lake_columns = lake.physical_columns(names)
                 dataset.lake_columns = lake_columns
-                dataset.lake_table = lake.create_table(
+                dataset.lake_table = await lake.create_table(
                     self.db, dataset.id, lake_columns, primary_key
                 )
                 rebuilt = True
             elif mode != "overwrite":
-                lake_columns = self._evolve(
+                lake_columns = await self._evolve(
                     dataset, mode, names, primary_key, lake_columns, definitions
                 )
         staged = [self._stage(row, names, primary_key) for row in gate.rows]
         old_rows = (
             []
             if created or rebuilt
-            else lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
+            else await lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
         )
-        changes = self._apply(
+        changes = await self._apply(
             dataset, name, mode, staged, old_rows, primary_key, lake_columns, request
         )
-        total_after = lake.count_rows(self.db, dataset.id, lake_columns, primary_key)
-        version = self._publish(dataset, columns, primary_key, mode, gate, changes, total_after)
+        total_after = await lake.count_rows(self.db, dataset.id, lake_columns, primary_key)
+        version = await self._publish(dataset, columns, primary_key, mode, gate, changes, total_after)
         impact = _impact(primary_key, total_before, total_after, changes)
         output = {
             "source_dataset_id": None,
@@ -546,7 +546,7 @@ class LakeIngest:
             ]
         return columns
 
-    def _create(
+    async def _create(
         self,
         pipeline: PipelineRecord,
         request: IngestRequest,
@@ -567,13 +567,13 @@ class LakeIngest:
             output_key=OUTPUT_KEY,
             created_by_user_id=request.actor_user_id,
         )
-        self.repo.add(record)
+        await self.repo.add(record)
         lake_columns = lake.physical_columns([str(item["name"]) for item in columns])
         record.lake_columns = lake_columns
-        record.lake_table = lake.create_table(self.db, record.id, lake_columns, primary_key)
+        record.lake_table = await lake.create_table(self.db, record.id, lake_columns, primary_key)
         return record
 
-    def _evolve(
+    async def _evolve(
         self,
         dataset: DatasetRecord,
         mode: str,
@@ -601,7 +601,7 @@ class LakeIngest:
             )
         if new:
             added = lake.next_physical(lake_columns, new)
-            lake.add_columns(self.db, dataset.id, list(added.values()))
+            await lake.add_columns(self.db, dataset.id, list(added.values()))
             lake_columns = {**lake_columns, **added}
             dataset.lake_columns = lake_columns
         return lake_columns
@@ -617,7 +617,7 @@ class LakeIngest:
             staged[name] = value
         return staged
 
-    def _apply(
+    async def _apply(
         self,
         dataset: DatasetRecord,
         name: str,
@@ -629,7 +629,7 @@ class LakeIngest:
         request: IngestRequest,
     ) -> list[RowChange]:
         if not primary_key:
-            return self._apply_keyless(dataset, mode, staged, old_rows, lake_columns)
+            return await self._apply_keyless(dataset, mode, staged, old_rows, lake_columns)
         old_by_pk = {row_pk(row, primary_key): row for row in old_rows}
         if mode in ("append", "append_dedup"):
             if mode == "append_dedup":
@@ -653,7 +653,7 @@ class LakeIngest:
                     "追加模式不会合并同主键行；当前使用追加模式，有主键的资产应改用 upsert，或确保各批次主键互不重复。"
                     "为保护既有版本，本次数据不会入湖。",
                 )
-            lake.insert_rows(self.db, dataset.id, lake_columns, primary_key, staged)
+            await lake.insert_rows(self.db, dataset.id, lake_columns, primary_key, staged)
             return [RowChange(row_pk(row, primary_key), "added", None, dict(row)) for row in staged]
         soft = request.soft_delete_column.strip()
         if mode == "upsert" and soft:
@@ -696,11 +696,11 @@ class LakeIngest:
             for change in changes
             if change.change_type == "deleted" and change.old_row
         ]
-        lake.upsert_rows(self.db, dataset.id, lake_columns, primary_key, upserts)
-        lake.delete_rows(self.db, dataset.id, lake_columns, primary_key, deletes)
+        await lake.upsert_rows(self.db, dataset.id, lake_columns, primary_key, upserts)
+        await lake.delete_rows(self.db, dataset.id, lake_columns, primary_key, deletes)
         return changes
 
-    def _apply_keyless(
+    async def _apply_keyless(
         self,
         dataset: DatasetRecord,
         mode: str,
@@ -721,18 +721,18 @@ class LakeIngest:
                 for key, row in old_keys.items()
                 if key not in new_keys
             ]
-            lake.clear_rows(self.db, dataset.id, lake_columns, ())
-            lake.insert_rows(self.db, dataset.id, lake_columns, (), staged)
+            await lake.clear_rows(self.db, dataset.id, lake_columns, ())
+            await lake.insert_rows(self.db, dataset.id, lake_columns, (), staged)
             return changes
         if mode == "append_dedup":
             unique: dict[str, Row] = {}
             for row in staged:
                 unique.setdefault(row_pk(row, ()), row)
             staged = [row for key, row in unique.items() if key not in old_keys]
-        lake.insert_rows(self.db, dataset.id, lake_columns, (), staged)
+        await lake.insert_rows(self.db, dataset.id, lake_columns, (), staged)
         return [RowChange(row_pk(row, ()), "added", None, dict(row)) for row in staged]
 
-    def _publish(
+    async def _publish(
         self,
         dataset: DatasetRecord,
         columns: list[dict[str, Any]],
@@ -744,10 +744,10 @@ class LakeIngest:
     ) -> DatasetVersionRecord:
         """写待审核版本、run 变更集与 version_published 事件；同一事务内更新数据集声明。"""
         checksum = changes_checksum(changes)
-        version = self.repo.add(
+        version = await self.repo.add(
             DatasetVersionRecord(
                 dataset_id=dataset.id,
-                version_no=self.repo.max_version_no(dataset.id) + 1,
+                version_no=await self.repo.max_version_no(dataset.id) + 1,
                 rowcount=total_after,
                 checksum=checksum,
                 columns=[dict(item) for item in columns],
@@ -755,7 +755,7 @@ class LakeIngest:
                 processed_at=datetime.now(UTC),
             )
         )
-        changeset = self.repo.add(
+        changeset = await self.repo.add(
             DatasetChangesetRecord(
                 dataset_id=dataset.id,
                 dataset_version_id=version.id,
@@ -766,7 +766,7 @@ class LakeIngest:
                 checksum=checksum,
             )
         )
-        self.repo.add_changeset_rows(
+        await self.repo.add_changeset_rows(
             [
                 {
                     "changeset_id": changeset.id,
@@ -784,7 +784,7 @@ class LakeIngest:
         dataset.quality_score = Decimal(str(round(gate.quality * 100, 1)))
         dataset.output_key = dataset.output_key or OUTPUT_KEY
         dataset.latest_version_id = version.id
-        self.repo.add(
+        await self.repo.add(
             DatasetVersionEventRecord(
                 dataset_id=dataset.id,
                 dataset_version_id=version.id,
@@ -792,5 +792,5 @@ class LakeIngest:
                 status="pending",
             )
         )
-        self.db.flush()
+        await self.db.flush()
         return version

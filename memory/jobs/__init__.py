@@ -1,7 +1,7 @@
 """记忆异步作业：抽取、整理（dream）、保留清理，以及作业调度与 Memory Worker。
 
 actions.py 是动作层：Memory Worker 随 API 进程的 lifespan 启动和关闭（main.py），每个进程各跑一个，
-驱动 MemoryJobRunner 与 MemoryRetentionRunner（短事务边界与模型调用），保留清理的跨进程互斥与扫描游标
+驱动 MemoryJobRunner 与 MemoryRetentionRunner（数据库事务边界与模型调用），保留清理的跨进程互斥与扫描游标
 （Redis 周期锁）也在这里；service.py、extraction.py、dream.py、retention.py 是同步的数据层。
 
 多数能力仅由 Worker 触发，但 dream 的回滚是用户主动操作，

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """工具领域类型：与来源无关的工具、工具能力策略与工具执行上下文。
 
 工具有两个来源：
@@ -11,8 +13,7 @@
 
 内置工具不用手写 JSON Schema，参数格式由 Pydantic 模型自动生成。
 
-内置工具统一继承 ``PydanticTool``：在数据库事务之外执行，要读写库经 ``ToolContext.read`` / ``write``
-（各是一次短事务），等待外部操作时不占数据库连接。
+内置工具统一继承 ``PydanticTool``：异步运行并通过 ``ToolContext`` 使用当前执行的数据库会话。
 
 MCP 这类工具会随工作区和用户变化，它的身份、可见范围和传递方式见文件末尾。
 
@@ -20,20 +21,20 @@ MCP 这类工具会随工作区和用户变化，它的身份、可见范围和�
 
 ```
 Tool (ABC)                    与来源无关：JSON Schema 参数 + policy
-└── PydanticTool              async run，在事务之外执行
+└── PydanticTool              async run，使用本次执行提供的数据库会话
 ```
 
 Tool: 工具的统一模板，规定名字、说明、参数格式和谁能用。本地工具和 MCP 工具都用它。
 
-PydanticTool: 内置工具，如跑命令、读写文件、建任务、发消息，在事务之外执行。
+PydanticTool: 内置工具，如跑命令、读写文件、建任务、发消息。
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Concatenate, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
@@ -43,13 +44,12 @@ from harness.domain.context import ToolSpec
 
 if TYPE_CHECKING:
     # 仅作类型标注：领域层加载期不依赖 SQLAlchemy、事件总线实现与应用层端口。
-    from sqlalchemy.orm import Session
+    from sqlalchemy.ext.asyncio import AsyncSession
 
     from core.event_bus import RunBus
     from core.wake import WakeHint
     from harness.app.ports import SubAgentLauncher
     from harness.app.sandbox_port import SessionSandbox
-    from harness.app.uow_port import RunFence
 
 ToolProfile = Literal[
     "lead",
@@ -172,7 +172,7 @@ def unknown_tool_policy(name: str) -> ToolPolicy:
 
 @dataclass(frozen=True)
 class ToolCallKey:
-    """工具效果账本的幂等键（docs/short-transaction-design.md §7.1）：同一键至多一条调用记录。"""
+    """工具效果账本的幂等键：同一键至多一条调用记录。"""
 
     run_id: UUID
     caller_key: str
@@ -242,37 +242,6 @@ class ToolOutput:
         return cls(text=text, is_error=True)
 
 
-class ScriptReader(Protocol):
-    """执行读脚本的入口：运行时用工作单元的 read 实现（REPEATABLE READ 只读短事务，返回值对象）。
-
-    I/O 型工具要读库时经它，不持有会话，读完事务即结束，不会把事务挂过工具自己的外部 I/O。
-    """
-
-    async def __call__[**P, T](
-        self,
-        script: Callable[Concatenate[Session, P], T],
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> T: ...
-
-
-class ScriptWriter(Protocol):
-    """执行写脚本的入口：每次调用一个短事务，脚本提交后返回。
-
-    工具要写库时经它，不持有会话，也不会把事务挂过外部 I/O。
-    脚本是同步函数、首参是数据库会话，返回值必须是值对象或响应 Schema，不能是 ORM 实体。
-    """
-
-    async def __call__[**P, T](
-        self,
-        script: Callable[Concatenate[Session, P], T],
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> T: ...
-
-
 class WakeSink(Protocol):
     """唤醒提示的出口：写入提交之后把提示交给本进程调度器；只置位，不做 I/O。"""
 
@@ -283,10 +252,12 @@ class WakeSink(Protocol):
 class ToolContext:
     """一次工具调用的上下文，由工具执行器按调用方的可信身份构造。
 
-    不持有数据库会话：工具在事务之外执行，要读写库经 read / write（各是一次短事务，缺失时报错而不回落）。
+    工具通过 ``db`` 与服务共用本次请求或后台执行的异步数据库会话。
     """
 
     session_id: int
+    # 本次工具执行所在的数据库会话，由执行器传入；缺失时报错而不回落。
+    db: AsyncSession | None = None
     # 本执行的事件出口；子代理沿用它（事件发到父执行的事件流，根运行失租时经它停止写入）。
     bus: RunBus | None = None
     turn_id: UUID | None = None
@@ -309,28 +280,16 @@ class ToolContext:
     subagents: SubAgentLauncher | None = None
     # 本执行的作用域工具，由运行时经工具网关注入，留给 Agent 工具交给子执行；None 表示没有。
     scoped: ScopedGrant | None = None
-    # 读库入口，由运行时经工具网关注入；Skill 系列工具经它读取。
-    read: ScriptReader | None = None
-    # 写库入口，由运行时经工具网关注入；每次调用一个短事务。
-    write: ScriptWriter | None = None
-    # 唤醒出口，由运行时经工具网关注入；写入提交之后把提示交给调度器。
+    # 唤醒出口，由运行时经工具网关注入；写入提交之后启动本进程内的运行。
     wake: WakeSink | None = None
-    # 本执行写库的围栏（根运行的检查点），由运行时经工具网关注入；Agent 工具把它交给子运行（§13.1）。
-    fence: RunFence | None = None
     # 这次调用在账本里的键（根运行、发起方、tool_use id）；Agent 工具据此让子运行指回父调用，对账时据此找回子运行。
     call: ToolCallKey | None = None
     # 会话沙箱门面，由运行时经工具网关按调用注入；Bash、文件工具与 SkillRun 经它执行，缺失时报错而不回落到本机。
     sandbox: SessionSandbox | None = None
-
-    def require_read(self) -> ScriptReader:
-        if self.read is None:
-            raise AgentException.message("当前执行没有读库入口，不能调用该工具")
-        return self.read
-
-    def require_write(self) -> ScriptWriter:
-        if self.write is None:
-            raise AgentException.message("当前执行没有写库入口，不能调用该工具")
-        return self.write
+    def require_db(self) -> AsyncSession:
+        if self.db is None:
+            raise AgentException.message("当前执行没有数据库会话，不能调用该工具")
+        return self.db
 
     def require_wake(self) -> WakeSink:
         if self.wake is None:

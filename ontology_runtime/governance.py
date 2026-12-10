@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
@@ -47,13 +47,13 @@ class ActionOutcome:
 
 
 class GovernanceService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = OntologyRuntimeRepository(db)
         self.ontologies = OntologyService(db)
         self.runtime = OntologyRuntimeService(db)
 
-    def context(
+    async def context(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -61,31 +61,28 @@ class GovernanceService:
         *,
         for_update: bool = False,
     ) -> tuple[OntologyRecord, OntologyVersionRecord]:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id, for_update=for_update)
-        return ontology, self.ontologies.require_release(ontology, release_id)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=for_update)
+        return ontology, await self.ontologies.require_release(ontology, release_id)
 
-    def _release_numbers(self, ontology: OntologyRecord) -> dict[int, str]:
-        return {
-            item.id: item.version_number
-            for item in self.ontologies.repo.list_versions_light(ontology.id)
-        }
+    async def _release_numbers(self, ontology: OntologyRecord) -> dict[int, str]:
+        return await self.ontologies.version_numbers(ontology.id)
 
-    def _log_views(
+    async def _log_views(
         self,
         ontology: OntologyRecord,
         release: OntologyVersionRecord,
         logs: Sequence[OntologyActionLogRecord],
     ) -> list[dict[str, Any]]:
-        names = self.ontologies.user_names(
+        names = await self.ontologies.user_names(
             [item.actor_user_id for item in logs] + [item.decided_by_user_id for item in logs]
         )
-        numbers = self._release_numbers(ontology)
+        numbers = await self._release_numbers(ontology)
         snapshot = snap.normalize_snapshot(release.snapshot)
         type_names = {
             str(item.get("id")): snap.display_name(item) for item in snapshot["object_types"]
         }
         keys = sorted({item.target_instance_key for item in logs if item.target_instance_key})
-        records = self.repo.instances_by_keys(ontology.id, keys)
+        records = await self.repo.instances_by_keys(ontology.id, keys)
         labels = self.runtime.labels_for(snapshot, list(records.values()))
         return [
             log_view(
@@ -96,7 +93,7 @@ class GovernanceService:
 
     # -------------------------------------------------------------- 统计
 
-    def _days(
+    async def _days(
         self, ontology: OntologyRecord, release: OntologyVersionRecord, days: list[str]
     ) -> list[dict[str, Any]]:
         start = datetime.fromisoformat(days[0]).replace(tzinfo=UTC)
@@ -109,7 +106,7 @@ class GovernanceService:
             }
             for day in days
         }
-        for day, status, count in self.repo.firing_days(ontology.id, release.id, start, end):
+        for day, status, count in await self.repo.firing_days(ontology.id, release.id, start, end):
             bucket = buckets.get(day)
             if bucket is None:
                 continue
@@ -117,7 +114,7 @@ class GovernanceService:
                 bucket["firings"]["fired"] += count
             elif status == "error":
                 bucket["firings"]["error"] += count
-        for day, status, count in self.repo.action_log_days(ontology.id, release.id, start, end):
+        for day, status, count in await self.repo.action_log_days(ontology.id, release.id, start, end):
             bucket = buckets.get(day)
             if bucket is None:
                 continue
@@ -127,33 +124,34 @@ class GovernanceService:
                 bucket["action_runs"]["failed"] += count
         return [buckets[day] for day in days]
 
-    def runtime_summary(
+    async def runtime_summary(
         self, workspace_id: int, ontology_id: int, start: date, end: date
     ) -> dict[str, Any]:
         if end < start or (end - start).days + 1 > MAX_SUMMARY_DAYS:
             raise ontology_error(
                 "validation_failed", f"日期区间必须有效且不超过 {MAX_SUMMARY_DAYS} 天"
             )
-        ontology, release = self.context(workspace_id, ontology_id)
+        ontology, release = await self.context(workspace_id, ontology_id)
         days = [
             (start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)
         ]
         return {
             "start": start.isoformat(),
             "end": end.isoformat(),
-            "days": self._days(ontology, release, days),
+            "days": await self._days(ontology, release, days),
         }
 
-    def overview(self, workspace_id: int, ontology_id: int) -> dict[str, Any]:
+    async def overview(self, workspace_id: int, ontology_id: int) -> dict[str, Any]:
         from dataset.service import DatasetService
 
-        ontology, release = self.context(workspace_id, ontology_id)
+        ontology, release = await self.context(workspace_id, ontology_id)
         snapshot = snap.normalize_snapshot(release.snapshot)
-        sentinels = self.runtime.sentinel_views(ontology, release, snapshot["sentinels"])
-        action_runtimes = self.repo.action_runtimes(release.id)
-        counts = self.repo.instance_counts(ontology.id, release.id)
-        by_source = self.repo.instance_source_counts(ontology.id, release.id)
-        link_total = sum(self.repo.link_counts(ontology.id, release.id).values())
+        sentinels = await self.runtime.sentinel_views(ontology, release, snapshot["sentinels"])
+        action_runtimes = await self.repo.action_runtimes(release.id)
+        counts = await self.repo.instance_counts(ontology.id, release.id)
+        by_source = await self.repo.instance_source_counts(ontology.id, release.id)
+        link_counts = await self.repo.link_counts(ontology.id, release.id)
+        link_total = sum(link_counts.values())
         modes = [
             mapping_binding_mode(item, snapshot["object_types"]) for item in snapshot["mappings"]
         ]
@@ -165,21 +163,21 @@ class GovernanceService:
         )
         today = utc_now().date()
         days = [(today - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
-        daily = self._days(ontology, release, days)
+        daily = await self._days(ontology, release, days)
         pending = len(
-            self.repo.action_logs(
+            await self.repo.action_logs(
                 ontology.id, release_id=release.id, status="pending", limit=10_000
             )
         )
-        decided = self.repo.decided_logs(ontology.id, release.id, 10_000)
+        decided = await self.repo.decided_logs(ontology.id, release.id, 10_000)
         recent = decided[:20]
         approved_recent = sum(1 for item in recent if item.status == "approved")
-        facts = self.repo.fact_counts(ontology.id, release.id, release.published_at)
+        facts = await self.repo.fact_counts(ontology.id, release.id, release.published_at)
         fired = sum(day["firings"]["fired"] for day in daily)
         errored = sum(day["firings"]["error"] for day in daily)
         success = sum(day["action_runs"]["success"] for day in daily)
         failed = sum(day["action_runs"]["failed"] for day in daily)
-        datasets = DatasetService(self.db).by_ids(
+        datasets = await DatasetService(self.db).by_ids(
             workspace_id,
             [
                 item["curated_dataset_id"]
@@ -188,12 +186,12 @@ class GovernanceService:
             ],
         )
         service = DatasetService(self.db)
-        review_blocked = sum(
-            1
-            for item in datasets.values()
-            if item.kind == "curated"
-            and service.review_status(item) in {"pending_review", "rejected"}
-        )
+        review_blocked = 0
+        for item in datasets.values():
+            if item.kind != "curated":
+                continue
+            if await service.review_status(item) in {"pending_review", "rejected"}:
+                review_blocked += 1
         health: list[dict[str, Any]] = []
         if pending:
             health.append(
@@ -240,7 +238,7 @@ class GovernanceService:
                     "target": "data-mapping",
                 }
             )
-        legacy_objects, legacy_links = self.repo.legacy_counts(ontology.id)
+        legacy_objects, legacy_links = await self.repo.legacy_counts(ontology.id)
         if legacy_objects + legacy_links:
             health.append(
                 {
@@ -349,26 +347,27 @@ class GovernanceService:
             "health": health,
         }
 
-    def autonomy(
+    async def autonomy(
         self, workspace_id: int, ontology_id: int, release_id: int | None
     ) -> list[dict[str, Any]]:
-        ontology, release = self.context(workspace_id, ontology_id, release_id)
+        ontology, release = await self.context(workspace_id, ontology_id, release_id)
         return [
-            self._autonomy_stat(ontology, release, action)
+            await self._autonomy_stat(ontology, release, action)
             for action in snap.normalize_snapshot(release.snapshot)["actions"]
         ]
 
-    def _autonomy_stat(
+    async def _autonomy_stat(
         self, ontology: OntologyRecord, release: OntologyVersionRecord, action: Mapping[str, Any]
     ) -> dict[str, Any]:
         snapshot = snap.normalize_snapshot(release.snapshot)
         action_id = str(action.get("id"))
         sentinels = [
             item
-            for item in self.runtime.sentinel_views(ontology, release, snapshot["sentinels"])
+            for item in await self.runtime.sentinel_views(ontology, release, snapshot["sentinels"])
             if action_id in [str(value) for value in item.get("action_ids") or []]
         ]
-        runtime = self.repo.action_runtimes(release.id).get(action_id)
+        runtimes = await self.repo.action_runtimes(release.id)
+        runtime = runtimes.get(action_id)
         requires = (
             runtime.requires_approval
             if runtime is not None
@@ -379,7 +378,7 @@ class GovernanceService:
         level = "L0" if shadow else "L1" if requires else "L2"
         logs = [
             item
-            for item in self.repo.logs_by_action(ontology.id, release.id, 500)
+            for item in await self.repo.logs_by_action(ontology.id, release.id, 500)
             if str(item.action_id) == action_id
         ]
         decisions = sorted(
@@ -448,39 +447,39 @@ class GovernanceService:
             },
         }
 
-    def set_autonomy(
+    async def set_autonomy(
         self, workspace_id: int, ontology_id: int, action_id: str, level: str, actor: int
     ) -> dict[str, Any]:
         if level not in {"L1", "L2"}:
             raise ontology_error("validation_failed", "只能在 L1（人审）与 L2（自动）之间切换")
-        ontology, release = self.context(workspace_id, ontology_id, for_update=True)
+        ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
         action = snap.find_element(release.snapshot, "actions", action_id)
         if action is None:
             raise ontology_error("action_not_found", details={"action_id": action_id})
-        self.repo.upsert_action_runtime(ontology.id, release.id, action_id, level == "L1", actor)
-        self.db.flush()
-        return self._autonomy_stat(ontology, release, action)
+        await self.repo.upsert_action_runtime(ontology.id, release.id, action_id, level == "L1", actor)
+        await self.db.flush()
+        return await self._autonomy_stat(ontology, release, action)
 
     # -------------------------------------------------------------- 列表
 
-    def sentinels(
+    async def sentinels(
         self, workspace_id: int, ontology_id: int, release_id: int | None
     ) -> list[dict[str, Any]]:
-        ontology, release = self.context(workspace_id, ontology_id, release_id)
-        return self.runtime.sentinel_views(
+        ontology, release = await self.context(workspace_id, ontology_id, release_id)
+        return await self.runtime.sentinel_views(
             ontology, release, snap.normalize_snapshot(release.snapshot)["sentinels"]
         )
 
-    def firings(
+    async def firings(
         self, workspace_id: int, ontology_id: int, release_id: int | None, limit: int
     ) -> list[dict[str, Any]]:
-        ontology, release = self.context(workspace_id, ontology_id, release_id)
-        numbers = self._release_numbers(ontology)
+        ontology, release = await self.context(workspace_id, ontology_id, release_id)
+        numbers = await self._release_numbers(ontology)
         return [
-            firing_view(item, numbers) for item in self.repo.firings(ontology.id, release.id, limit)
+            firing_view(item, numbers) for item in await self.repo.firings(ontology.id, release.id, limit)
         ]
 
-    def notifications(
+    async def notifications(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -489,19 +488,21 @@ class GovernanceService:
         limit: int,
     ) -> list[dict[str, Any]]:
         """站内通知（同参考 list_notifications）：默认只看当前发布，include_history 时看本体全部。"""
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         selected = (
-            None if include_history else self.ontologies.require_release(ontology, release_id).id
+            None
+            if include_history
+            else (await self.ontologies.require_release(ontology, release_id)).id
         )
-        numbers = self._release_numbers(ontology)
+        numbers = await self._release_numbers(ontology)
         return [
             notification_view(item, numbers)
-            for item in self.repo.notifications(
+            for item in await self.repo.notifications(
                 ontology.id, selected, history=include_history, limit=limit
             )
         ]
 
-    def recent_facts(
+    async def recent_facts(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -509,23 +510,23 @@ class GovernanceService:
         kind: str | None,
         limit: int,
     ) -> list[dict[str, Any]]:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         release = (
-            self.ontologies.current_release(ontology)
+            await self.ontologies.current_release(ontology)
             if release_id is None
-            else self.ontologies.require_release(ontology, release_id)
+            else await self.ontologies.require_release(ontology, release_id)
         )
-        facts = self.repo.recent_facts(
+        facts = await self.repo.recent_facts(
             ontology.id, release.id if release else None, kind=kind, limit=limit
         )
-        names = self.ontologies.user_names([item.actor_user_id for item in facts])
-        numbers = self._release_numbers(ontology)
+        names = await self.ontologies.user_names([item.actor_user_id for item in facts])
+        numbers = await self._release_numbers(ontology)
         keys = sorted({item.subject_key for item in facts if item.subject_kind == "object"})
-        records = self.repo.instances_by_keys(ontology.id, keys)
+        records = await self.repo.instances_by_keys(ontology.id, keys)
         labels = self.runtime.labels_for(
             release.snapshot if release else {}, list(records.values())
         )
-        versions = self.runtime.dataset_version_labels(ontology.workspace_id, facts)
+        versions = await self.runtime.dataset_version_labels(ontology.workspace_id, facts)
         result = []
         for item in facts:
             view = fact_view(item, names, versions)
@@ -534,27 +535,27 @@ class GovernanceService:
             result.append(view)
         return result
 
-    def logs(self, workspace_id: int, ontology_id: int, limit: int) -> list[dict[str, Any]]:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
-        release = self.ontologies.current_release(ontology)
-        logs = self.repo.action_logs(ontology.id, limit=limit)
+    async def logs(self, workspace_id: int, ontology_id: int, limit: int) -> list[dict[str, Any]]:
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
+        release = await self.ontologies.current_release(ontology)
+        logs = await self.repo.action_logs(ontology.id, limit=limit)
         if release is None:
-            names = self.ontologies.user_names([item.actor_user_id for item in logs])
+            names = await self.ontologies.user_names([item.actor_user_id for item in logs])
             return [log_view(item, names=names, release_numbers={}) for item in logs]
-        return self._log_views(ontology, release, logs)
+        return await self._log_views(ontology, release, logs)
 
-    def pending(
+    async def pending(
         self, workspace_id: int, ontology_id: int, release_id: int | None
     ) -> list[dict[str, Any]]:
-        ontology, release = self.context(workspace_id, ontology_id, release_id)
-        logs = self.repo.action_logs(
+        ontology, release = await self.context(workspace_id, ontology_id, release_id)
+        logs = await self.repo.action_logs(
             ontology.id, release_id=release.id, status="pending", limit=500
         )
-        return self._log_views(ontology, release, logs)
+        return await self._log_views(ontology, release, logs)
 
     # -------------------------------------------------------------- 执行与裁决
 
-    def run_action(
+    async def run_action(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -567,10 +568,10 @@ class GovernanceService:
         trigger_source: str = "manual",
         session_id: int | None = None,
     ) -> ActionOutcome:
-        ontology, release = self.context(workspace_id, ontology_id, for_update=True)
-        set_capture_context(self.db, CaptureContext())
+        ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
+        set_capture_context(self.db.sync_session, CaptureContext())
         engine = ActionEngine(self.db, ontology.id, release.id, release.snapshot, utc_now())
-        run = engine.run(
+        run = await engine.run(
             ActionRequest(
                 action_id=action_id,
                 target_instance_key=target_key,
@@ -584,9 +585,9 @@ class GovernanceService:
         external = (
             (ExternalEffect(run.log.id, ontology.id, tuple(run.external)),) if run.external else ()
         )
-        return ActionOutcome(self._log_views(ontology, release, [run.log])[0], external)
+        return ActionOutcome((await self._log_views(ontology, release, [run.log]))[0], external)
 
-    def decide(
+    async def decide(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -596,9 +597,9 @@ class GovernanceService:
         release_id: int | None,
         actor: int,
     ) -> ActionOutcome:
-        require_manager(self.db, workspace_id, actor, "只有工作区管理员可以审批")
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
-        log = self.repo.action_log(ontology.id, log_id, for_update=True)
+        await require_manager(self.db, workspace_id, actor, "只有工作区管理员可以审批")
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+        log = await self.repo.action_log(ontology.id, log_id, for_update=True)
         if log is None:
             raise ontology_error("action_log_not_found", details={"log_id": log_id})
         if log.status != "pending":
@@ -607,8 +608,8 @@ class GovernanceService:
             release_id is not None and release_id != log.release_id
         ):
             raise ontology_error("release_context_changed")
-        release = self.ontologies.require_release(ontology)
-        lock_ontology_runtime(self.db, ontology.id)
+        release = await self.ontologies.require_release(ontology)
+        await lock_ontology_runtime(self.db, ontology.id)
         now = utc_now()
         log.status = decision
         log.decided_by_user_id = actor
@@ -627,20 +628,20 @@ class GovernanceService:
                 caused_by=f"log:{log.id}",
             )
         )
-        writer.flush()
-        fact = self.repo.facts_for_subject(
+        await writer.flush()
+        fact = await self.repo.facts_for_subject(
             ontology.id, str(log.id), property_name="decision", offset=0, limit=1
         )
-        match = self.repo.match(log.sentinel_match_id) if log.sentinel_match_id else None
+        match = await self.repo.match(log.sentinel_match_id) if log.sentinel_match_id else None
         execution_view: dict[str, Any] | None = None
         external: tuple[ExternalEffect, ...] = ()
         if decision == "approved":
-            set_capture_context(self.db, CaptureContext())
+            set_capture_context(self.db.sync_session, CaptureContext())
             engine = ActionEngine(self.db, ontology.id, release.id, release.snapshot, now)
             target_key = log.target_instance_key
-            if target_key and self.repo.instance(ontology.id, target_key) is None:
+            if target_key and await self.repo.instance(ontology.id, target_key) is None:
                 target_key = None
-            run = engine.run(
+            run = await engine.run(
                 ActionRequest(
                     action_id=str(log.action_id),
                     target_instance_key=target_key,
@@ -653,8 +654,8 @@ class GovernanceService:
             )
             run.log.related_log_id = log.id
             log.related_log_id = run.log.id
-            self.db.flush()
-            execution_view = self._log_views(ontology, release, [run.log])[0]
+            await self.db.flush()
+            execution_view = (await self._log_views(ontology, release, [run.log]))[0]
             if run.external:
                 external = (ExternalEffect(run.log.id, ontology.id, tuple(run.external)),)
             if match is not None:
@@ -665,18 +666,18 @@ class GovernanceService:
             log.idempotency_key = None
             if match is not None:
                 match.runtime_status = "completed"
-        self.db.flush()
+        await self.db.flush()
         return ActionOutcome(
-            self._log_views(ontology, release, [log])[0],
+            (await self._log_views(ontology, release, [log]))[0],
             external,
             execution_log=execution_view,
             decision_fact_id=fact[0].id if fact else None,
         )
 
-    def record_external(
+    async def record_external(
         self, log_id: int, ontology_id: int, results: Sequence[dict[str, Any]]
     ) -> None:
-        log = self.repo.action_log(ontology_id, log_id, for_update=True)
+        log = await self.repo.action_log(ontology_id, log_id, for_update=True)
         if log is None:
             return
         by_description = {item.get("description"): item for item in results}
@@ -688,7 +689,7 @@ class GovernanceService:
         if any(item.get("status") == "failed" for item in results):
             log.error_message = "部分外部效果执行失败"
 
-    def test_function(
+    async def test_function(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -697,8 +698,8 @@ class GovernanceService:
         instance_key: str | None,
         object_props: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
-        version = self.ontologies.effective_version(ontology)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
+        version = await self.ontologies.effective_version(ontology)
         fn = snap.find_element(version.snapshot if version else {}, "functions", function_id)
         if fn is None:
             raise ontology_error("function_not_found", details={"function_id": function_id})
@@ -717,7 +718,7 @@ class GovernanceService:
             return result(
                 success=False, error="第一版只支持 expression 函数，TypeScript 函数暂不执行"
             )
-        record = self.repo.instance(ontology.id, instance_key) if instance_key else None
+        record = await self.repo.instance(ontology.id, instance_key) if instance_key else None
         if instance_key and record is None:
             return result(success=False, error=f"实例 {instance_key} 不存在")
         target = dict(view_of(record).values) if record is not None else dict(object_props or {})
@@ -728,7 +729,7 @@ class GovernanceService:
             and fn.get("target_object_type_id")
             and ontology.current_release_id
         ):
-            records = self.repo.instances(
+            records = await self.repo.instances(
                 ontology.id, ontology.current_release_id, [str(fn["target_object_type_id"])]
             )
             scope["objects"] = [dict(view_of(item).values) for item in records]
@@ -741,14 +742,14 @@ class GovernanceService:
             return result(success=False, error=str(exc), logs=logs)
         return result(success=True, result=value, logs=logs)
 
-    def object_set_aggregates(
+    async def object_set_aggregates(
         self, workspace_id: int, ontology_id: int, object_type_id: str
     ) -> list[dict[str, Any]]:
         """集合指标（同参考 compute_object_set_aggregates）：该类型下所有启用的对象集函数，在当前发布的全部实例上求值。
 
         参考里 TypeScript 函数交前端引擎计算；这里不做前端沙箱，和测试函数一样直接报不支持。
         """
-        ontology, release = self.context(workspace_id, ontology_id)
+        ontology, release = await self.context(workspace_id, ontology_id)
         functions = [
             item
             for item in snap.normalize_snapshot(release.snapshot)["functions"]
@@ -760,7 +761,7 @@ class GovernanceService:
             return []
         objects = [
             dict(view_of(item).values)
-            for item in self.repo.instances(ontology.id, release.id, [object_type_id])
+            for item in await self.repo.instances(ontology.id, release.id, [object_type_id])
         ]
         now = utc_now()
         result: list[dict[str, Any]] = []
@@ -793,7 +794,7 @@ class GovernanceService:
 
     # -------------------------------------------------------------- 动态哨兵（助手）
 
-    def upsert_dynamic_sentinel(
+    async def upsert_dynamic_sentinel(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -804,7 +805,7 @@ class GovernanceService:
         from ontology.gates import structure_issues
         from ontology_runtime.models import OntologyDynamicSentinelRecord
 
-        ontology, release = self.context(workspace_id, ontology_id, for_update=True)
+        ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
         snapshot = snap.normalize_snapshot(release.snapshot)
         sentinel_id = str(definition.get("id") or "")
         if not snap.is_uuid(sentinel_id):
@@ -819,7 +820,7 @@ class GovernanceService:
             "errors": [{"message": item["message"]} for item in issues],
             "compatibility": "current_release",
         }
-        record = self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
+        record = await self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
         if record is None:
             record = OntologyDynamicSentinelRecord(
                 ontology_id=ontology.id,
@@ -841,14 +842,13 @@ class GovernanceService:
             record.validation_report = report
             record.enabled = False
             record.status = "disabled"
-        self.db.flush()
+        await self.db.flush()
+        sentinel_views = await self.runtime.dynamic_sentinel_views(ontology, None)
         return next(
-            item
-            for item in self.runtime.dynamic_sentinel_views(ontology, None)
-            if item["id"] == sentinel_id
+            item for item in sentinel_views if item["id"] == sentinel_id
         )
 
-    def trial_dynamic_sentinel(
+    async def trial_dynamic_sentinel(
         self, workspace_id: int, ontology_id: int, sentinel_id: str
     ) -> dict[str, Any]:
         from ontology.sentinels import (
@@ -859,13 +859,13 @@ class GovernanceService:
             match_sentinel,
         )
 
-        ontology, release = self.context(workspace_id, ontology_id, for_update=True)
-        record = self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
+        ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
+        record = await self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
         if record is None:
             raise ontology_error("sentinel_not_found")
         definition = dict(record.definition or {})
         types = sorted(bound_type_ids(definition))
-        records = self.repo.instances(ontology.id, release.id, types)
+        records = await self.repo.instances(ontology.id, release.id, types)
         views: dict[str, list[InstanceView]] = {}
         ids: dict[int, str] = {}
         for item in records:
@@ -879,7 +879,7 @@ class GovernanceService:
                 ids[item.source_instance_id],
                 ids[item.target_instance_id],
             )
-            for item in self.repo.links(
+            for item in await self.repo.links(
                 ontology.id, release.id, sorted(bound_link_type_ids(definition))
             )
             if item.source_instance_id in ids and item.target_instance_id in ids
@@ -898,14 +898,14 @@ class GovernanceService:
         record.last_trial_release_id = release.id
         record.last_trial_revision = record.definition_revision
         record.last_trial_report = report
-        self.db.flush()
+        await self.db.flush()
         return report
 
-    def set_dynamic_sentinel_state(
+    async def set_dynamic_sentinel_state(
         self, workspace_id: int, ontology_id: int, sentinel_id: str, enabled: bool, muted: bool
     ) -> dict[str, Any]:
-        ontology, release = self.context(workspace_id, ontology_id, for_update=True)
-        record = self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
+        ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
+        record = await self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
         if record is None:
             raise ontology_error("sentinel_not_found")
         if enabled:
@@ -938,14 +938,13 @@ class GovernanceService:
         record.enabled = enabled
         record.muted = muted
         record.status = "disabled" if not enabled else "shadow" if muted else "online"
-        self.db.flush()
+        await self.db.flush()
+        sentinel_views = await self.runtime.dynamic_sentinel_views(ontology, None)
         return next(
-            item
-            for item in self.runtime.dynamic_sentinel_views(ontology, None)
-            if item["id"] == sentinel_id
+            item for item in sentinel_views if item["id"] == sentinel_id
         )
 
-    def set_sentinel_state(
+    async def set_sentinel_state(
         self,
         workspace_id: int,
         ontology_id: int,
@@ -960,16 +959,16 @@ class GovernanceService:
         停用时清掉命中、模式状态和事件游标，再启用就是新的生命周期。从停用到启用、或启用中解除静默时
         enable_generation 加 1；监听变化的哨兵另写一条 builtin_activation 事件，按现有实例评估一次。
         """
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
         if ontology.current_release_id != expected_release_id:
             raise ontology_error(
                 "release_context_changed",
                 "当前发布已变化，请刷新后重试",
                 {"current_release_id": ontology.current_release_id},
             )
-        release = self.ontologies.require_release(ontology)
+        release = await self.ontologies.require_release(ontology)
         definition = snap.find_element(release.snapshot, "sentinels", sentinel_id)
-        runtime = self.repo.sentinel_runtime(release.id, sentinel_id, for_update=True)
+        runtime = await self.repo.sentinel_runtime(release.id, sentinel_id, for_update=True)
         if definition is None or runtime is None:
             raise ontology_error(
                 "sentinel_not_found",
@@ -994,7 +993,7 @@ class GovernanceService:
         runtime.enabled = target_enabled
         runtime.muted = target_muted
         if was_enabled and not target_enabled:
-            self.repo.clear_sentinel_state(release.id, sentinel_id)
+            await self.repo.clear_sentinel_state(release.id, sentinel_id)
         if activation:
             runtime.enable_generation += 1
             if definition.get("on_change", True):
@@ -1011,43 +1010,43 @@ class GovernanceService:
                         status="pending",
                     )
                 )
-        self.db.flush()
-        return self.runtime.sentinel_views(ontology, release, [definition])[0]
+        await self.db.flush()
+        return (await self.runtime.sentinel_views(ontology, release, [definition]))[0]
 
 
 # ====================================================================== 脚本
 
 
-def read_overview(db: Session, workspace_id: int, ontology_id: int) -> dict[str, Any]:
-    return GovernanceService(db).overview(workspace_id, ontology_id)
+async def read_overview(db: AsyncSession, workspace_id: int, ontology_id: int) -> dict[str, Any]:
+    return await GovernanceService(db).overview(workspace_id, ontology_id)
 
 
-def read_runtime_summary(
-    db: Session, workspace_id: int, ontology_id: int, start: date, end: date
+async def read_runtime_summary(
+    db: AsyncSession, workspace_id: int, ontology_id: int, start: date, end: date
 ) -> dict[str, Any]:
-    return GovernanceService(db).runtime_summary(workspace_id, ontology_id, start, end)
+    return await GovernanceService(db).runtime_summary(workspace_id, ontology_id, start, end)
 
 
-def read_autonomy(
-    db: Session, workspace_id: int, ontology_id: int, release_id: int | None
+async def read_autonomy(
+    db: AsyncSession, workspace_id: int, ontology_id: int, release_id: int | None
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).autonomy(workspace_id, ontology_id, release_id)
+    return await GovernanceService(db).autonomy(workspace_id, ontology_id, release_id)
 
 
-def set_autonomy_level(
-    db: Session, workspace_id: int, ontology_id: int, action_id: str, level: str, actor: int
+async def set_autonomy_level(
+    db: AsyncSession, workspace_id: int, ontology_id: int, action_id: str, level: str, actor: int
 ) -> dict[str, Any]:
-    return GovernanceService(db).set_autonomy(workspace_id, ontology_id, action_id, level, actor)
+    return await GovernanceService(db).set_autonomy(workspace_id, ontology_id, action_id, level, actor)
 
 
-def read_sentinels(
-    db: Session, workspace_id: int, ontology_id: int, release_id: int | None
+async def read_sentinels(
+    db: AsyncSession, workspace_id: int, ontology_id: int, release_id: int | None
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).sentinels(workspace_id, ontology_id, release_id)
+    return await GovernanceService(db).sentinels(workspace_id, ontology_id, release_id)
 
 
-def set_sentinel_state(
-    db: Session,
+async def set_sentinel_state(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     sentinel_id: str,
@@ -1056,7 +1055,7 @@ def set_sentinel_state(
     expected_release_id: int,
     expected_generation: int,
 ) -> dict[str, Any]:
-    return GovernanceService(db).set_sentinel_state(
+    return await GovernanceService(db).set_sentinel_state(
         workspace_id,
         ontology_id,
         sentinel_id,
@@ -1067,56 +1066,56 @@ def set_sentinel_state(
     )
 
 
-def read_notifications(
-    db: Session,
+async def read_notifications(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     release_id: int | None,
     include_history: bool,
     limit: int,
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).notifications(
+    return await GovernanceService(db).notifications(
         workspace_id, ontology_id, release_id, include_history, limit
     )
 
 
-def read_object_set_aggregates(
-    db: Session, workspace_id: int, ontology_id: int, object_type_id: str
+async def read_object_set_aggregates(
+    db: AsyncSession, workspace_id: int, ontology_id: int, object_type_id: str
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).object_set_aggregates(workspace_id, ontology_id, object_type_id)
+    return await GovernanceService(db).object_set_aggregates(workspace_id, ontology_id, object_type_id)
 
 
-def read_firings(
-    db: Session, workspace_id: int, ontology_id: int, release_id: int | None, limit: int
+async def read_firings(
+    db: AsyncSession, workspace_id: int, ontology_id: int, release_id: int | None, limit: int
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).firings(workspace_id, ontology_id, release_id, limit)
+    return await GovernanceService(db).firings(workspace_id, ontology_id, release_id, limit)
 
 
-def read_recent_facts(
-    db: Session,
+async def read_recent_facts(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     release_id: int | None,
     kind: str | None,
     limit: int,
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).recent_facts(workspace_id, ontology_id, release_id, kind, limit)
+    return await GovernanceService(db).recent_facts(workspace_id, ontology_id, release_id, kind, limit)
 
 
-def read_action_logs(
-    db: Session, workspace_id: int, ontology_id: int, limit: int
+async def read_action_logs(
+    db: AsyncSession, workspace_id: int, ontology_id: int, limit: int
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).logs(workspace_id, ontology_id, limit)
+    return await GovernanceService(db).logs(workspace_id, ontology_id, limit)
 
 
-def read_pending_actions(
-    db: Session, workspace_id: int, ontology_id: int, release_id: int | None
+async def read_pending_actions(
+    db: AsyncSession, workspace_id: int, ontology_id: int, release_id: int | None
 ) -> list[dict[str, Any]]:
-    return GovernanceService(db).pending(workspace_id, ontology_id, release_id)
+    return await GovernanceService(db).pending(workspace_id, ontology_id, release_id)
 
 
-def run_action(
-    db: Session,
+async def run_action(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     action_id: str,
@@ -1127,7 +1126,7 @@ def run_action(
     trigger_source: str = "manual",
     session_id: int | None = None,
 ) -> ActionOutcome:
-    return GovernanceService(db).run_action(
+    return await GovernanceService(db).run_action(
         workspace_id,
         ontology_id,
         action_id,
@@ -1140,8 +1139,8 @@ def run_action(
     )
 
 
-def decide_action(
-    db: Session,
+async def decide_action(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     log_id: int,
@@ -1150,19 +1149,19 @@ def decide_action(
     release_id: int | None,
     actor: int,
 ) -> ActionOutcome:
-    return GovernanceService(db).decide(
+    return await GovernanceService(db).decide(
         workspace_id, ontology_id, log_id, decision, reason, release_id, actor
     )
 
 
-def record_external_effects(
-    db: Session, log_id: int, ontology_id: int, results: list[dict[str, Any]]
+async def record_external_effects(
+    db: AsyncSession, log_id: int, ontology_id: int, results: list[dict[str, Any]]
 ) -> None:
-    GovernanceService(db).record_external(log_id, ontology_id, results)
+    await GovernanceService(db).record_external(log_id, ontology_id, results)
 
 
-def run_function_test(
-    db: Session,
+async def run_function_test(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     function_id: str,
@@ -1170,33 +1169,33 @@ def run_function_test(
     instance_key: str | None,
     object_props: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    return GovernanceService(db).test_function(
+    return await GovernanceService(db).test_function(
         workspace_id, ontology_id, function_id, params, instance_key, object_props
     )
 
 
-def upsert_dynamic_sentinel(
-    db: Session,
+async def upsert_dynamic_sentinel(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     definition: dict[str, Any],
     actor: int | None,
     session_id: int | None,
 ) -> dict[str, Any]:
-    return GovernanceService(db).upsert_dynamic_sentinel(
+    return await GovernanceService(db).upsert_dynamic_sentinel(
         workspace_id, ontology_id, definition, actor, session_id
     )
 
 
-def trial_dynamic_sentinel(
-    db: Session, workspace_id: int, ontology_id: int, sentinel_id: str
+async def trial_dynamic_sentinel(
+    db: AsyncSession, workspace_id: int, ontology_id: int, sentinel_id: str
 ) -> dict[str, Any]:
-    return GovernanceService(db).trial_dynamic_sentinel(workspace_id, ontology_id, sentinel_id)
+    return await GovernanceService(db).trial_dynamic_sentinel(workspace_id, ontology_id, sentinel_id)
 
 
-def set_dynamic_sentinel_state(
-    db: Session, workspace_id: int, ontology_id: int, sentinel_id: str, enabled: bool, muted: bool
+async def set_dynamic_sentinel_state(
+    db: AsyncSession, workspace_id: int, ontology_id: int, sentinel_id: str, enabled: bool, muted: bool
 ) -> dict[str, Any]:
-    return GovernanceService(db).set_dynamic_sentinel_state(
+    return await GovernanceService(db).set_dynamic_sentinel_state(
         workspace_id, ontology_id, sentinel_id, enabled, muted
     )

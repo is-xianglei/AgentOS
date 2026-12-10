@@ -10,14 +10,13 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset.models import DatasetMigrationJobRecord
 from dataset.repository import DatasetRepository
 from dataset.rows import Row, parse_primary_key
 from dataset.schemas import DatasetMigrationJob
 from dataset.service import DatasetService, NewDatasetSpec, dataset_error, utc_now
-from harness.app.uow_port import script_limits
 
 _STALE_RUN = timedelta(minutes=15)
 
@@ -75,48 +74,48 @@ def manual_columns(
 
 
 class DatasetMigrationService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = DatasetRepository(db)
         self.datasets = DatasetService(db)
 
-    def _target_name(self, workspace_id: int, source_name: str) -> str:
+    async def _target_name(self, workspace_id: int, source_name: str) -> str:
         base = f"{source_name}（人工副本）"
-        if not self.repo.name_taken(workspace_id, base):
+        if not await self.repo.name_taken(workspace_id, base):
             return base
         number = 2
-        while self.repo.name_taken(workspace_id, f"{source_name}（人工副本 {number}）"):
+        while await self.repo.name_taken(workspace_id, f"{source_name}（人工副本 {number}）"):
             number += 1
         return f"{source_name}（人工副本 {number}）"
 
-    def submit(self, workspace_id: int, user_id: int, dataset_id: int) -> DatasetMigrationJobRecord:
-        dataset = self.repo.get(workspace_id, dataset_id)
+    async def submit(self, workspace_id: int, user_id: int, dataset_id: int) -> DatasetMigrationJobRecord:
+        dataset = await self.repo.get(workspace_id, dataset_id)
         if dataset is None or dataset.kind != "curated":
             raise dataset_error("dataset_not_found", "成品数据集不存在或已被删除")
-        if self.repo.latest_approved(dataset.id) is None:
+        if await self.repo.latest_approved(dataset.id) is None:
             raise dataset_error("conflict", "该成品数据集尚无已审核通过的版本，不能迁移")
-        return self.repo.add(
+        return await self.repo.add(
             DatasetMigrationJobRecord(
                 id=str(uuid.uuid4()),
                 workspace_id=workspace_id,
                 owner_user_id=user_id,
                 source_dataset_id=dataset.id,
                 source_dataset_name=dataset.name,
-                target_name=self._target_name(workspace_id, dataset.name),
+                target_name=await self._target_name(workspace_id, dataset.name),
                 status="queued",
                 progress=0,
                 phase="等待后台执行迁移",
             )
         )
 
-    def dispatched(self, job_id: str) -> DatasetMigrationJobRecord | None:
-        record = self.repo.migration_job(job_id, for_update=True)
+    async def dispatched(self, job_id: str) -> DatasetMigrationJobRecord | None:
+        record = await self.repo.migration_job(job_id, for_update=True)
         if record is not None and record.status == "queued":
             record.progress = 5
         return record
 
-    def dispatch_failed(self, job_id: str) -> None:
-        record = self.repo.migration_job(job_id, for_update=True)
+    async def dispatch_failed(self, job_id: str) -> None:
+        record = await self.repo.migration_job(job_id, for_update=True)
         if record is None:
             return
         record.status = "failed"
@@ -124,9 +123,9 @@ class DatasetMigrationService:
         record.phase = "后台任务投递失败"
         record.error = "后台任务通道不可用"
 
-    def claim(self, job_id: str) -> MigrationTicket | None:
+    async def claim(self, job_id: str) -> MigrationTicket | None:
         """认领：只处理排队中的任务；运行中超过 15 分钟没有进展视为进程失联，允许重新认领。"""
-        record = self.repo.migration_job(job_id, for_update=True)
+        record = await self.repo.migration_job(job_id, for_update=True)
         if record is None:
             return None
         stale = record.status == "running" and record.updated_at < utc_now() - _STALE_RUN
@@ -142,16 +141,16 @@ class DatasetMigrationService:
             source_dataset_id=record.source_dataset_id,
         )
 
-    def source(self, ticket: MigrationTicket) -> MigrationSource:
+    async def source(self, ticket: MigrationTicket) -> MigrationSource:
         dataset = (
-            self.repo.get(ticket.workspace_id, ticket.source_dataset_id)
+            await self.repo.get(ticket.workspace_id, ticket.source_dataset_id)
             if ticket.source_dataset_id is not None
             else None
         )
-        approved = self.repo.latest_approved(dataset.id) if dataset is not None else None
+        approved = await self.repo.latest_approved(dataset.id) if dataset is not None else None
         if dataset is None or approved is None:
             raise dataset_error("dataset_not_found", "源成品数据集不存在或已被删除")
-        content = self.datasets.read_content(dataset, version_id=approved.id)
+        content = await self.datasets.read_content(dataset, version_id=approved.id)
         return MigrationSource(
             name=dataset.name,
             version_no=approved.version_no,
@@ -160,28 +159,28 @@ class DatasetMigrationService:
             rows=tuple(content.rows or ()),
         )
 
-    def advance(self, job_id: str, progress: int, phase: str) -> None:
-        record = self.repo.migration_job(job_id, for_update=True)
+    async def advance(self, job_id: str, progress: int, phase: str) -> None:
+        record = await self.repo.migration_job(job_id, for_update=True)
         if record is not None and record.status == "running":
             record.progress = progress
             record.phase = phase
 
-    def fail(self, job_id: str, error: str) -> None:
-        record = self.repo.migration_job(job_id, for_update=True)
+    async def fail(self, job_id: str, error: str) -> None:
+        record = await self.repo.migration_job(job_id, for_update=True)
         if record is None or record.status != "running":
             return
         record.status = "failed"
         record.phase = "迁移执行失败"
         record.error = error[:2000]
 
-    def complete(self, job_id: str, spec: NewDatasetSpec) -> DatasetMigrationJob:
-        record = self.repo.migration_job(job_id, for_update=True)
+    async def complete(self, job_id: str, spec: NewDatasetSpec) -> DatasetMigrationJob:
+        record = await self.repo.migration_job(job_id, for_update=True)
         if record is None or record.status != "running":
             raise dataset_error("conflict", "迁移任务状态已变化，未创建副本")
         name = record.target_name
-        if self.repo.name_taken(record.workspace_id, name):
-            name = self._target_name(record.workspace_id, record.source_dataset_name)
-        dataset = self.datasets.create(
+        if await self.repo.name_taken(record.workspace_id, name):
+            name = await self._target_name(record.workspace_id, record.source_dataset_name)
+        dataset = await self.datasets.create(
             record.workspace_id, record.owner_user_id, dataclasses.replace(spec, name=name)
         )
         record.status = "completed"
@@ -200,15 +199,15 @@ class DatasetMigrationService:
             "source_dataset_id": record.source_dataset_id,
             "source": "upload",
         }
-        self.db.flush()
+        await self.db.flush()
         return job_view(record)
 
-    def owned(self, workspace_id: int, user_id: int, job_id: str) -> DatasetMigrationJobRecord:
+    async def owned(self, workspace_id: int, user_id: int, job_id: str) -> DatasetMigrationJobRecord:
         try:
             uuid.UUID(job_id)
         except ValueError as exc:
             raise dataset_error("validation_failed", "无效的迁移任务 ID") from exc
-        record = self.repo.migration_job(job_id)
+        record = await self.repo.migration_job(job_id)
         if record is None or record.workspace_id != workspace_id:
             raise dataset_error("migration_job_not_found", "迁移任务不存在或已被清理")
         if record.owner_user_id != user_id:
@@ -219,45 +218,43 @@ class DatasetMigrationService:
 # ====================================================================== 脚本
 
 
-def submit_migration(
-    db: Session, workspace_id: int, user_id: int, dataset_id: int
+async def submit_migration(
+    db: AsyncSession, workspace_id: int, user_id: int, dataset_id: int
 ) -> DatasetMigrationJob:
-    return job_view(DatasetMigrationService(db).submit(workspace_id, user_id, dataset_id))
+    return job_view(await DatasetMigrationService(db).submit(workspace_id, user_id, dataset_id))
 
 
-def mark_migration_dispatched(db: Session, job_id: str) -> DatasetMigrationJob | None:
-    record = DatasetMigrationService(db).dispatched(job_id)
+async def mark_migration_dispatched(db: AsyncSession, job_id: str) -> DatasetMigrationJob | None:
+    record = await DatasetMigrationService(db).dispatched(job_id)
     return job_view(record) if record is not None else None
 
 
-def mark_migration_dispatch_failed(db: Session, job_id: str) -> None:
-    DatasetMigrationService(db).dispatch_failed(job_id)
+async def mark_migration_dispatch_failed(db: AsyncSession, job_id: str) -> None:
+    await DatasetMigrationService(db).dispatch_failed(job_id)
 
 
-def claim_migration(db: Session, job_id: str) -> MigrationTicket | None:
-    return DatasetMigrationService(db).claim(job_id)
+async def claim_migration(db: AsyncSession, job_id: str) -> MigrationTicket | None:
+    return await DatasetMigrationService(db).claim(job_id)
 
 
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def read_migration_source(db: Session, ticket: MigrationTicket) -> MigrationSource:
-    return DatasetMigrationService(db).source(ticket)
+async def read_migration_source(db: AsyncSession, ticket: MigrationTicket) -> MigrationSource:
+    return await DatasetMigrationService(db).source(ticket)
 
 
-def advance_migration(db: Session, job_id: str, progress: int, phase: str) -> None:
-    DatasetMigrationService(db).advance(job_id, progress, phase)
+async def advance_migration(db: AsyncSession, job_id: str, progress: int, phase: str) -> None:
+    await DatasetMigrationService(db).advance(job_id, progress, phase)
 
 
-def fail_migration(db: Session, job_id: str, error: str) -> None:
-    DatasetMigrationService(db).fail(job_id, error)
+async def fail_migration(db: AsyncSession, job_id: str, error: str) -> None:
+    await DatasetMigrationService(db).fail(job_id, error)
 
 
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def complete_migration(db: Session, job_id: str, spec: NewDatasetSpec) -> DatasetMigrationJob:
-    return DatasetMigrationService(db).complete(job_id, spec)
+async def complete_migration(db: AsyncSession, job_id: str, spec: NewDatasetSpec) -> DatasetMigrationJob:
+    return await DatasetMigrationService(db).complete(job_id, spec)
 
 
-def list_migrations(
-    db: Session, workspace_id: int, user_id: int, limit: int
+async def list_migrations(
+    db: AsyncSession, workspace_id: int, user_id: int, limit: int
 ) -> list[DatasetMigrationJob]:
     return [
         job_view(item)
@@ -265,7 +262,7 @@ def list_migrations(
     ]
 
 
-def read_migration(
-    db: Session, workspace_id: int, user_id: int, job_id: str
+async def read_migration(
+    db: AsyncSession, workspace_id: int, user_id: int, job_id: str
 ) -> DatasetMigrationJob:
-    return job_view(DatasetMigrationService(db).owned(workspace_id, user_id, job_id))
+    return job_view(await DatasetMigrationService(db).owned(workspace_id, user_id, job_id))

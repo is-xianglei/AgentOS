@@ -1,4 +1,4 @@
-"""Workflow 域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+"""Workflow 域的数据层；模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作。"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -6,7 +6,7 @@ from typing import TypedDict, cast
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentDefinitionService
 from core.errors import AgentException
@@ -58,15 +58,13 @@ class WorkflowPlanMember:
 class WorkflowPlan:
     """Workflow 回合冻结的编排计划与已落库的决策（§13.1）：续跑按它继续，不重新读定义、不重新路由。
 
-    routed_agent_id 是智能路由已落库的决策；merge_agent_ids 是并行汇总已落库的输入（参与汇总的成员，按计划顺序）；
-    stream_offset 是最近一次编排步骤落库时的落库水位。
+    routed_agent_id 是智能路由已落库的决策；merge_agent_ids 是并行汇总已落库的输入（参与汇总的成员，按计划顺序）。
     """
 
     mode: WorkflowMode
     members: tuple[WorkflowPlanMember, ...]
     routed_agent_id: int | None = None
     merge_agent_ids: tuple[int, ...] | None = None
-    stream_offset: int | None = None
 
     def member(self, agent_id: int) -> WorkflowPlanMember:
         for item in self.members:
@@ -85,7 +83,6 @@ class WorkflowPlan:
             ),
             routed_agent_id=record.routed_agent_id,
             merge_agent_ids=tuple(int(item) for item in merge) if merge is not None else None,
-            stream_offset=record.stream_offset,
         )
 
 
@@ -127,12 +124,12 @@ _MODE_METAS: tuple[WorkflowModeMeta, ...] = (
 class WorkflowService:
     """Workflow 定义、成员绑定与工作区权限的业务入口。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = WorkflowRepository(db)
         self.agent_definition_service = AgentDefinitionService(db)
 
-    def create_workflow(
+    async def create_workflow(
         self,
         *,
         workspace_id: int,
@@ -143,12 +140,12 @@ class WorkflowService:
         is_enabled: bool,
         members: Sequence[WorkflowMemberInput],
     ) -> WorkflowRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        self._require_name_available(workspace_id, name)
-        normalized_members = self._require_bindable_members(workspace_id, members)
+        await self._require_write_access(workspace_id, actor_user_id)
+        await self._require_name_available(workspace_id, name)
+        normalized_members = await self._require_bindable_members(workspace_id, members)
         # 名称预检查无法阻止并发创建同名 Workflow，由唯一索引兜底并转成 409。
         try:
-            workflow = self.repo.create(
+            workflow = await self.repo.create(
                 workspace_id=workspace_id,
                 name=name,
                 description=description,
@@ -159,10 +156,10 @@ class WorkflowService:
         except IntegrityError as exc:
             raise AgentException.message("Workflow名称已存在", status_code=409) from exc
 
-        self.repo.replace_members(workflow.id, normalized_members)
-        return self._get_required(workspace_id, workflow.id)
+        await self.repo.replace_members(workflow.id, normalized_members)
+        return await self._get_required(workspace_id, workflow.id)
 
-    def list_workflows(
+    async def list_workflows(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -172,11 +169,11 @@ class WorkflowService:
         limit: int,
         offset: int,
     ) -> WorkflowPage:
-        WorkspaceService(self.db).require_active_membership(
+        await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
         )
-        records, total = self.repo.list_and_count(
+        records, total = await self.repo.list_and_count(
             workspace_id,
             keyword=keyword,
             is_enabled=is_enabled,
@@ -185,19 +182,19 @@ class WorkflowService:
         )
         return WorkflowPage(tuple(records), total, limit, offset)
 
-    def get_workflow(
+    async def get_workflow(
         self,
         workspace_id: int,
         workflow_id: int,
         actor_user_id: int,
     ) -> WorkflowRecord:
-        WorkspaceService(self.db).require_active_membership(
+        await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
         )
-        return self._get_required(workspace_id, workflow_id)
+        return await self._get_required(workspace_id, workflow_id)
 
-    def update_workflow(
+    async def update_workflow(
         self,
         workspace_id: int,
         workflow_id: int,
@@ -206,10 +203,10 @@ class WorkflowService:
         *,
         members: Sequence[WorkflowMemberInput] | None = None,
     ) -> WorkflowRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        workflow = self._get_required_for_update(workspace_id, workflow_id)
+        await self._require_write_access(workspace_id, actor_user_id)
+        workflow = await self._get_required_for_update(workspace_id, workflow_id)
         if "name" in updates and updates["name"] != workflow.name:
-            self._require_name_available(
+            await self._require_name_available(
                 workspace_id,
                 updates["name"],
                 exclude_workflow_id=workflow.id,
@@ -217,7 +214,7 @@ class WorkflowService:
         # members 为 None 表示不调整成员；成员校验放在改字段之前，校验失败时 workflow 不被改动。
         normalized_members: dict[int, int] | None = None
         if members is not None:
-            normalized_members = self._require_bindable_members(workspace_id, members)
+            normalized_members = await self._require_bindable_members(workspace_id, members)
 
         # updates 只包含客户端显式提交的字段；mode 在库里存字符串，需要取枚举值。
         for field_name, value in updates.items():
@@ -226,31 +223,31 @@ class WorkflowService:
             setattr(workflow, field_name, value)
         # 预检查之后仍可能有并发请求抢先占用同名，由唯一索引兜底并转成 409。
         try:
-            self.repo.update(workflow)
+            await self.repo.update(workflow)
         except IntegrityError as exc:
             raise AgentException.message("Workflow名称已存在", status_code=409) from exc
         if normalized_members is not None:
-            self.repo.replace_members(workflow.id, normalized_members)
-        return self._get_required(workspace_id, workflow.id)
+            await self.repo.replace_members(workflow.id, normalized_members)
+        return await self._get_required(workspace_id, workflow.id)
 
-    def delete_workflow(
+    async def delete_workflow(
         self,
         workspace_id: int,
         workflow_id: int,
         actor_user_id: int,
     ) -> None:
-        self._require_write_access(workspace_id, actor_user_id)
-        workflow = self._get_required_for_update(workspace_id, workflow_id)
-        self.repo.soft_delete(workflow)
+        await self._require_write_access(workspace_id, actor_user_id)
+        workflow = await self._get_required_for_update(workspace_id, workflow_id)
+        await self.repo.soft_delete(workflow)
 
-    def require_runnable(self, workflow_id: int, workspace_id: int) -> WorkflowRecord:
+    async def require_runnable(self, workflow_id: int, workspace_id: int) -> WorkflowRecord:
         """按可信工作区读取可运行Workflow，供Session和编排运行时复用。"""
-        workflow = self._get_required(workspace_id, workflow_id)
+        workflow = await self._get_required(workspace_id, workflow_id)
         if not workflow.is_enabled:
             raise AgentException.message("Workflow已停用", status_code=409)
         return workflow
 
-    def get_run_members(
+    async def get_run_members(
         self,
         workflow_id: int,
         workspace_id: int,
@@ -260,7 +257,7 @@ class WorkflowService:
         成员 Agent 自身是否可运行由运行时逐个经 AgentDefinitionService.require_runnable 校验，
         这里只负责编排顺序，不重复查询 Agent。
         """
-        workflow = self.require_runnable(workflow_id, workspace_id)
+        workflow = await self.require_runnable(workflow_id, workspace_id)
         # 关系声明里已有同样的 order_by，这里再排一次，不依赖加载方式。
         ordered = sorted(workflow.agents, key=lambda item: (item.sort_order, item.agent_id))
         run_members: list[WorkflowRunMember] = []
@@ -269,16 +266,16 @@ class WorkflowService:
             run_members.append(member)
         return tuple(run_members)
 
-    # ---- Workflow 回合的编排状态（§13.1）：由回合的工作单元写入，调用方带回合围栏 ----
+    # ---- Workflow 回合的编排状态（§13.1） ----
 
-    def turn_plan(self, turn_id: UUID) -> WorkflowPlan | None:
+    async def turn_plan(self, turn_id: UUID) -> WorkflowPlan | None:
         """回合已冻结的编排计划与已落库的决策；还没冻结时为 None。"""
-        record = self.repo.get_turn(turn_id)
+        record = await self.repo.get_turn(turn_id)
         if record is None:
             return None
         return WorkflowPlan.of(record)
 
-    def freeze_turn_plan(
+    async def freeze_turn_plan(
         self,
         session_id: int,
         turn_id: UUID,
@@ -287,10 +284,10 @@ class WorkflowService:
     ) -> WorkflowPlan:
         """冻结本回合的编排计划：可运行校验、模式与按 (sort_order, agent_id) 排好的成员（含名称）。已冻结过时
         原样返回（续跑重进同一步）。成员 Agent 自身是否可运行由运行时在执行它之前校验。"""
-        existing = self.turn_plan(turn_id)
+        existing = await self.turn_plan(turn_id)
         if existing is not None:
             return existing
-        workflow = self.require_runnable(workflow_id, workspace_id)
+        workflow = await self.require_runnable(workflow_id, workspace_id)
         try:
             mode = WorkflowMode(workflow.mode)
         except ValueError as exc:
@@ -305,28 +302,37 @@ class WorkflowService:
             mode=mode.value,
             members=[{"agent_id": item.agent_id, "name": item.agent.name} for item in ordered],
         )
-        return WorkflowPlan.of(self.repo.add_turn(record))
+        return WorkflowPlan.of(await self.repo.add_turn(record))
 
-    def record_route(self, turn_id: UUID, agent_id: int, stream_offset: int | None) -> None:
+    async def record_route(self, turn_id: UUID, agent_id: int) -> None:
         """智能路由的决策落库；已有决策时不改（续跑按已落库的决策继续）。"""
-        record = self._require_turn(turn_id)
+        record = await self._require_turn(turn_id)
         if record.routed_agent_id is None:
             record.routed_agent_id = agent_id
-            record.stream_offset = stream_offset
-        self.db.flush()
+        await self.db.flush()
 
-    def record_merge_inputs(
-        self, turn_id: UUID, agent_ids: Sequence[int], stream_offset: int | None
-    ) -> None:
+    async def record_merge_inputs(self, turn_id: UUID, agent_ids: Sequence[int]) -> None:
         """并行汇总的输入（参与汇总的成员）落库；已有时不改。"""
-        record = self._require_turn(turn_id)
+        record = await self._require_turn(turn_id)
         if record.merge_agent_ids is None:
             record.merge_agent_ids = list(agent_ids)
-            record.stream_offset = stream_offset
-        self.db.flush()
+        await self.db.flush()
 
-    def _require_turn(self, turn_id: UUID) -> WorkflowTurnRecord:
-        record = self.repo.get_turn(turn_id)
+    async def checkpoint(self, turn_id: UUID, stream_offset: int | None) -> None:
+        """记录已折叠进事件流的编排状态水位。"""
+        if stream_offset is None:
+            return
+        record = await self._require_turn(turn_id)
+        record.stream_offset = stream_offset
+        await self.db.flush()
+
+    async def turn_stream_watermark(self, turn_id: UUID) -> int:
+        """Workflow 已持久化编排状态对应的最大事件序号。"""
+        record = await self.repo.get_turn(turn_id)
+        return 0 if record is None else record.stream_offset or 0
+
+    async def _require_turn(self, turn_id: UUID) -> WorkflowTurnRecord:
+        record = await self.repo.get_turn(turn_id)
         if record is None:
             raise AgentException.message("Workflow回合还没有冻结编排计划", {"turn_id": str(turn_id)})
         return record
@@ -336,7 +342,7 @@ class WorkflowService:
         """三种内置编排模式的静态元数据，不查库。"""
         return _MODE_METAS
 
-    def _require_bindable_members(
+    async def _require_bindable_members(
         self,
         workspace_id: int,
         members: Sequence[WorkflowMemberInput],
@@ -357,42 +363,42 @@ class WorkflowService:
                 {"agent_ids": sorted(duplicated_ids)},
                 status_code=422,
             )
-        self.agent_definition_service.require_bindable_agent_ids(workspace_id, agent_ids)
+        await self.agent_definition_service.require_bindable_agent_ids(workspace_id, agent_ids)
         # 上面已排除重复 agent_id，转成字典不会丢成员。
         return {member.agent_id: member.sort_order for member in members}
 
-    def _get_required(self, workspace_id: int, workflow_id: int) -> WorkflowRecord:
-        workflow = self.repo.get(workspace_id, workflow_id)
+    async def _get_required(self, workspace_id: int, workflow_id: int) -> WorkflowRecord:
+        workflow = await self.repo.get(workspace_id, workflow_id)
         if workflow is None:
             raise AgentException.message("Workflow不存在", status_code=404)
         return workflow
 
-    def _get_required_for_update(
+    async def _get_required_for_update(
         self,
         workspace_id: int,
         workflow_id: int,
     ) -> WorkflowRecord:
         """加行锁读取，串行化同一 Workflow 的并发更新、删除与成员替换。"""
-        workflow = self.repo.get_for_update(workspace_id, workflow_id)
+        workflow = await self.repo.get_for_update(workspace_id, workflow_id)
         if workflow is None:
             raise AgentException.message("Workflow不存在", status_code=404)
         return workflow
 
-    def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        WorkspaceService(self.db).require_workspace_role(
+    async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+        await WorkspaceService(self.db).require_workspace_role(
             workspace_id,
             actor_user_id,
             {"owner", "admin"},
         )
 
-    def _require_name_available(
+    async def _require_name_available(
         self,
         workspace_id: int,
         name: str,
         *,
         exclude_workflow_id: int | None = None,
     ) -> None:
-        existing = self.repo.get_by_name(
+        existing = await self.repo.get_by_name(
             workspace_id,
             name,
             exclude_workflow_id=exclude_workflow_id,
@@ -401,7 +407,7 @@ class WorkflowService:
             raise AgentException.message("Workflow名称已存在", status_code=409)
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
 def _member_inputs(items: list[WorkflowAgentItem]) -> list[WorkflowMemberInput]:
@@ -431,10 +437,10 @@ def workflow_response(record: WorkflowRecord) -> WorkflowResponse:
     return response.model_copy(update={"agents": agents})
 
 
-def create_workflow(
-    db: Session, workspace_id: int, actor_user_id: int, payload: WorkflowCreateRequest
+async def create_workflow(
+    db: AsyncSession, workspace_id: int, actor_user_id: int, payload: WorkflowCreateRequest
 ) -> WorkflowResponse:
-    record = WorkflowService(db).create_workflow(
+    record = await WorkflowService(db).create_workflow(
         workspace_id=workspace_id,
         actor_user_id=actor_user_id,
         name=payload.name,
@@ -446,8 +452,8 @@ def create_workflow(
     return workflow_response(record)
 
 
-def list_workflows(
-    db: Session,
+async def list_workflows(
+    db: AsyncSession,
     workspace_id: int,
     actor_user_id: int,
     keyword: str | None,
@@ -455,7 +461,7 @@ def list_workflows(
     limit: int,
     offset: int,
 ) -> WorkflowListResponse:
-    page = WorkflowService(db).list_workflows(
+    page = await WorkflowService(db).list_workflows(
         workspace_id,
         actor_user_id,
         keyword=keyword,
@@ -471,15 +477,15 @@ def list_workflows(
     )
 
 
-def read_workflow(
-    db: Session, workspace_id: int, workflow_id: int, actor_user_id: int
+async def read_workflow(
+    db: AsyncSession, workspace_id: int, workflow_id: int, actor_user_id: int
 ) -> WorkflowResponse:
-    record = WorkflowService(db).get_workflow(workspace_id, workflow_id, actor_user_id)
+    record = await WorkflowService(db).get_workflow(workspace_id, workflow_id, actor_user_id)
     return workflow_response(record)
 
 
-def update_workflow(
-    db: Session,
+async def update_workflow(
+    db: AsyncSession,
     workspace_id: int,
     workflow_id: int,
     actor_user_id: int,
@@ -493,11 +499,11 @@ def update_workflow(
     members = None
     if payload.agents is not None:
         members = _member_inputs(payload.agents)
-    record = WorkflowService(db).update_workflow(
+    record = await WorkflowService(db).update_workflow(
         workspace_id, workflow_id, actor_user_id, updates, members=members
     )
     return workflow_response(record)
 
 
-def delete_workflow(db: Session, workspace_id: int, workflow_id: int, actor_user_id: int) -> None:
-    WorkflowService(db).delete_workflow(workspace_id, workflow_id, actor_user_id)
+async def delete_workflow(db: AsyncSession, workspace_id: int, workflow_id: int, actor_user_id: int) -> None:
+    await WorkflowService(db).delete_workflow(workspace_id, workflow_id, actor_user_id)

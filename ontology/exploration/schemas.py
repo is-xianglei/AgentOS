@@ -91,6 +91,7 @@ class ExplorationDraftSummary(BaseModel):
 
 
 class ExplorationDraftItem(ExplorationDraftSummary):
+    snapshot: dict[str, list[dict[str, Any]]] = Field(description="供审阅的转换结果，包含属性与入参")
     created_items: list[dict[str, Any]] = Field(default_factory=list)
     skipped_items: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

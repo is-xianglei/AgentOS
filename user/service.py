@@ -1,9 +1,9 @@
-"""用户域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+"""用户域的数据层；模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作。"""
 
 import hashlib
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from database.integrity import unique_conflicts
@@ -23,7 +23,7 @@ EMAIL_INDEX = "ix_users_email"
 
 
 class UserService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = UserRepository(db)
 
@@ -35,7 +35,7 @@ class UserService:
         """验证密码"""
         return self._hash_password(password) == hashed_password
 
-    def create_user(
+    async def create_user(
         self,
         username: str,
         email: str,
@@ -45,10 +45,10 @@ class UserService:
         """管理员创建用户。
 
         用户名和邮箱是否被占用只由唯一索引判定（见 USERNAME_INDEX、EMAIL_INDEX），flush 抛 IntegrityError，
-        由写脚本 create_user 转成 409。
+        由写入操作 create_user 转成 409。
         """
         hashed_password = self._hash_password(password)
-        user = self.repo.create(
+        user = await self.repo.create(
             username=username,
             email=email,
             password=hashed_password,
@@ -56,40 +56,40 @@ class UserService:
         )
         return user
 
-    def lock_and_check_first_user(self) -> bool:
+    async def lock_and_check_first_user(self) -> bool:
         """判断即将注册的用户是否为平台首个用户，是则应设为平台管理员。
 
         必须在注册事务里、插入新用户之前调用。先取咨询锁再查表：并发注册会在锁上排队，
         后到者拿到锁时先到者已提交，能查到对方的用户，不会两人都被判成首个用户。
         软删除的用户也算已有用户，平台管理员不会因为删号而转给后来者。
         """
-        self.repo.lock_first_user_check()
-        has_user = self.repo.has_any_user()
+        await self.repo.lock_first_user_check()
+        has_user = await self.repo.has_any_user()
         return not has_user
 
-    def get_user(self, user_id: int) -> UserRecord:
+    async def get_user(self, user_id: int) -> UserRecord:
         """获取用户详情"""
-        user = self.repo.get_by_id(user_id)
+        user = await self.repo.get_by_id(user_id)
         if not user or user.is_deleted:
             raise AgentException.message("用户不存在")
         return user
 
-    def get_user_by_email(self, email: str) -> UserRecord | None:
+    async def get_user_by_email(self, email: str) -> UserRecord | None:
         """按邮箱查询有效用户，供其他业务域通过 Service 调用。"""
-        user = self.repo.get_by_email(email)
+        user = await self.repo.get_by_email(email)
         if user is None or user.is_deleted:
             return None
         return user
 
-    def list_users(self, limit: int = 100, offset: int = 0) -> list[UserRecord]:
+    async def list_users(self, limit: int = 100, offset: int = 0) -> list[UserRecord]:
         """获取用户列表"""
-        return self.repo.list_all(limit=limit, offset=offset)
+        return await self.repo.list_all(limit=limit, offset=offset)
 
-    def list_users_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
+    async def list_users_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
         """批量获取有效用户，供跨域编排使用。"""
-        return self.repo.list_by_ids(user_ids)
+        return await self.repo.list_by_ids(user_ids)
 
-    def update_user(
+    async def update_user(
         self,
         user_id: int,
         full_name: str | None | _Unset = UNSET,
@@ -98,7 +98,7 @@ class UserService:
         preferences: dict | None | _Unset = UNSET,
     ) -> UserRecord:
         """更新用户资料：未传的字段保持不变，显式传 None 表示清空。"""
-        user = self.get_user(user_id)
+        user = await self.get_user(user_id)
 
         if not isinstance(full_name, _Unset):
             user.full_name = full_name
@@ -110,30 +110,30 @@ class UserService:
             # preferences 列不允许为空，清空时存成空字典。
             user.preferences = preferences or {}
 
-        self.repo.update(user)
+        await self.repo.update(user)
         return user
 
-    def change_password(
+    async def change_password(
         self, user_id: int, old_password: str, new_password: str
     ) -> UserRecord:
         """修改密码，必须先校验旧密码；管理员代改他人密码时同样要求旧密码。"""
-        user = self.get_user(user_id)
+        user = await self.get_user(user_id)
 
         if not self._verify_password(old_password, user.password):
             raise AgentException.message("旧密码错误")
 
         user.password = self._hash_password(new_password)
-        self.repo.update(user)
+        await self.repo.update(user)
         return user
 
-    def delete_user(self, user_id: int) -> None:
+    async def delete_user(self, user_id: int) -> None:
         """删除用户（软删除）"""
-        user = self.get_user(user_id)
-        self.repo.delete(user)
+        user = await self.get_user(user_id)
+        await self.repo.delete(user)
 
-    def authenticate(self, username: str, password: str) -> UserRecord | None:
+    async def authenticate(self, username: str, password: str) -> UserRecord | None:
         """按用户名和密码认证：用户不存在、密码错误或已删除返回 None，密码正确但已停用则报错。"""
-        user = self.repo.get_by_username(username)
+        user = await self.repo.get_by_username(username)
         # 先验密码再查状态：不知道密码的人只能拿到 None，无法探测用户名是否存在或已停用。
         if not user or not self._verify_password(password, user.password):
             return None
@@ -148,10 +148,10 @@ class UserService:
         return user
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
-def create_user(db: Session, payload: UserCreateRequest) -> UserResponse:
+async def create_user(db: AsyncSession, payload: UserCreateRequest) -> UserResponse:
     """管理员建用户；用户名或邮箱已被占用（含并发建同一用户名或邮箱）返回 409。"""
     conflicts = {
         USERNAME_INDEX: AgentException.message(
@@ -162,7 +162,7 @@ def create_user(db: Session, payload: UserCreateRequest) -> UserResponse:
         ),
     }
     with unique_conflicts(conflicts):
-        user = UserService(db).create_user(
+        user = await UserService(db).create_user(
             username=payload.username,
             email=payload.email,
             password=payload.password,
@@ -171,26 +171,26 @@ def create_user(db: Session, payload: UserCreateRequest) -> UserResponse:
     return UserResponse.model_validate(user)
 
 
-def list_users(db: Session, limit: int, offset: int) -> list[UserResponse]:
-    users = UserService(db).list_users(limit=limit, offset=offset)
+async def list_users(db: AsyncSession, limit: int, offset: int) -> list[UserResponse]:
+    users = await UserService(db).list_users(limit=limit, offset=offset)
     return [UserResponse.model_validate(user) for user in users]
 
 
-def read_user(db: Session, user_id: int) -> UserResponse:
-    return UserResponse.model_validate(UserService(db).get_user(user_id))
+async def read_user(db: AsyncSession, user_id: int) -> UserResponse:
+    return UserResponse.model_validate(await UserService(db).get_user(user_id))
 
 
-def update_user(db: Session, user_id: int, changes: dict[str, Any]) -> UserResponse:
+async def update_user(db: AsyncSession, user_id: int, changes: dict[str, Any]) -> UserResponse:
     """部分更新用户资料；changes 只含客户端显式提交的字段。"""
-    return UserResponse.model_validate(UserService(db).update_user(user_id=user_id, **changes))
+    return UserResponse.model_validate(await UserService(db).update_user(user_id=user_id, **changes))
 
 
-def change_password(
-    db: Session,
+async def change_password(
+    db: AsyncSession,
     user_id: int,
     payload: UserChangePasswordRequest,
 ) -> UserResponse:
-    user = UserService(db).change_password(
+    user = await UserService(db).change_password(
         user_id=user_id,
         old_password=payload.old_password,
         new_password=payload.new_password,
@@ -198,5 +198,5 @@ def change_password(
     return UserResponse.model_validate(user)
 
 
-def delete_user(db: Session, user_id: int) -> None:
-    UserService(db).delete_user(user_id)
+async def delete_user(db: AsyncSession, user_id: int) -> None:
+    await UserService(db).delete_user(user_id)

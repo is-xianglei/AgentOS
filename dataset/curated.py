@@ -9,7 +9,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset import lake
 from dataset.contract import TYPE_LABELS, cell_type_ok
@@ -41,7 +41,6 @@ from dataset.schemas import (
 )
 from dataset.service import DatasetService, dataset_error, utc_now
 from dataset.tasks.repository import TaskRepository
-from harness.app.uow_port import script_limits
 
 SAMPLE_LIMIT = 200
 _SLIM_CHARS = 200
@@ -71,35 +70,36 @@ def _key_complete(row: Row, primary_key: Sequence[str]) -> bool:
 
 
 class CuratedService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = DatasetRepository(db)
         self.datasets = DatasetService(db)
 
     # -------------------------------------------------------------- 查找
 
-    def require(
+    async def require(
         self, workspace_id: int, dataset_id: int, *, for_update: bool = False
     ) -> DatasetRecord:
-        dataset = self.repo.get(workspace_id, dataset_id, for_update=for_update)
+        dataset = await self.repo.get(workspace_id, dataset_id, for_update=for_update)
         if dataset is None or dataset.kind != "curated":
             raise dataset_error("dataset_not_found", "成品数据集不存在", {"dataset_id": dataset_id})
         return dataset
 
-    def items(
+    async def items(
         self, workspace_id: int, *, pipeline: str = "", status: str = "", task_id: int | None = None
     ) -> list[CuratedDataset]:
         """task_id 优先于 pipeline：按任务挂接的流水线筛选，任务不存在时结果为空（同参考）。"""
-        items = self.datasets.curated(workspace_id)
+        items = await self.datasets.curated(workspace_id)
         if task_id is not None:
-            task = TaskRepository(self.db).get(workspace_id, task_id)
+            task = await TaskRepository(self.db).get(workspace_id, task_id)
             target_id = task.pipeline_id if task is not None else -1
             items = [item for item in items if item.producer_pipeline_id == target_id]
         elif pipeline:
+            pipelines = await self.repo.pipelines(workspace_id)
             match = next(
                 (
                     item
-                    for item in self.repo.pipelines(workspace_id)
+                    for item in pipelines
                     if str(item.id) == pipeline or item.name == pipeline
                 ),
                 None,
@@ -116,24 +116,25 @@ class CuratedService:
             items = [item for item in items if item.status == status]
         return items
 
-    def item(self, workspace_id: int, dataset_id: int) -> CuratedDataset:
-        self.require(workspace_id, dataset_id)
-        return next(item for item in self.datasets.curated(workspace_id) if item.id == dataset_id)
+    async def item(self, workspace_id: int, dataset_id: int) -> CuratedDataset:
+        await self.require(workspace_id, dataset_id)
+        items = await self.datasets.curated(workspace_id)
+        return next(item for item in items if item.id == dataset_id)
 
-    def _review(
+    async def _review(
         self, workspace_id: int, review_id: int, *, for_update: bool
     ) -> tuple[DatasetRecord, DatasetVersionRecord]:
         """加锁顺序：先数据集行，再版本行（同参考）。"""
-        version = self.repo.version_by_id(review_id)
+        version = await self.repo.version_by_id(review_id)
         dataset = (
-            self.repo.get(workspace_id, version.dataset_id, for_update=for_update)
+            await self.repo.get(workspace_id, version.dataset_id, for_update=for_update)
             if version is not None
             else None
         )
         if version is None or dataset is None or dataset.kind != "curated":
             raise dataset_error("review_not_found", "审核记录不存在", {"review_id": review_id})
         if for_update:
-            version = self.repo.version(dataset.id, version.id, for_update=True) or version
+            version = await self.repo.version(dataset.id, version.id, for_update=True) or version
         return dataset, version
 
     @staticmethod
@@ -144,10 +145,10 @@ class CuratedService:
                 f"审核已处于 {version.review_status} 状态，不能继续编辑或重复决定。",
             )
 
-    def _ensure_current(self, dataset: DatasetRecord, version: DatasetVersionRecord) -> None:
+    async def _ensure_current(self, dataset: DatasetRecord, version: DatasetVersionRecord) -> None:
         if dataset.latest_version_id == version.id:
             return
-        latest = self.datasets.latest_version(dataset)
+        latest = await self.datasets.latest_version(dataset)
         raise dataset_error(
             "review_version_stale",
             "审核发起后数据集已产生新版本，本次审核仅对应旧版本，不能继续保存、批准或拒绝。"
@@ -159,8 +160,8 @@ class CuratedService:
             },
         )
 
-    def _require_manager(self, workspace_id: int, user_id: int, message: str) -> None:
-        if not self.datasets.is_manager(workspace_id, user_id):
+    async def _require_manager(self, workspace_id: int, user_id: int, message: str) -> None:
+        if not await self.datasets.is_manager(workspace_id, user_id):
             raise dataset_error("dataset_permission_denied", message)
 
     # -------------------------------------------------------------- 取行
@@ -168,7 +169,7 @@ class CuratedService:
     def _context(self, dataset: DatasetRecord) -> tuple[dict[str, str], tuple[str, ...]]:
         return dict(dataset.lake_columns or {}), tuple(parse_primary_key(dataset.primary_key))
 
-    def _rows(
+    async def _rows(
         self,
         dataset: DatasetRecord,
         version: DatasetVersionRecord,
@@ -179,21 +180,21 @@ class CuratedService:
         """某一版本的行：最新版本直接分页读物理表，历史版本按变更集倒推后切片。"""
         lake_columns, primary_key = self._context(dataset)
         if version.id == dataset.latest_version_id:
-            rows = lake.read_rows(
+            rows = await lake.read_rows(
                 self.db, dataset.id, lake_columns, primary_key, offset=offset, limit=limit
             )
-            return rows, lake.count_rows(self.db, dataset.id, lake_columns, primary_key)
-        all_rows = self.datasets._rows_at(dataset, version, lake_columns, primary_key)
+            return rows, await lake.count_rows(self.db, dataset.id, lake_columns, primary_key)
+        all_rows = await self.datasets._rows_at(dataset, version, lake_columns, primary_key)
         end = offset + limit if limit is not None else None
         return all_rows[offset:end], len(all_rows)
 
-    def _rows_by_keys(
+    async def _rows_by_keys(
         self, dataset: DatasetRecord, version: DatasetVersionRecord, keys: Sequence[str]
     ) -> dict[str, Row]:
         lake_columns, primary_key = self._context(dataset)
         wanted = set(keys)
         if version.id == dataset.latest_version_id:
-            rows = lake.rows_by_keys(
+            rows = await lake.rows_by_keys(
                 self.db,
                 dataset.id,
                 lake_columns,
@@ -201,7 +202,7 @@ class CuratedService:
                 [self._decode_key(key, primary_key) for key in wanted],
             )
         else:
-            rows = self.datasets._rows_at(dataset, version, lake_columns, primary_key)
+            rows = await self.datasets._rows_at(dataset, version, lake_columns, primary_key)
         return {row_pk(row, primary_key): row for row in rows if row_pk(row, primary_key) in wanted}
 
     @staticmethod
@@ -210,18 +211,18 @@ class CuratedService:
             return {primary_key[0]: key}
         return dict(zip(primary_key, json.loads(key), strict=True))
 
-    def _edits(self, version_id: int) -> EditMap:
+    async def _edits(self, version_id: int) -> EditMap:
         """同一单元格多次保存以最后一条为准。"""
         merged: EditMap = {}
-        for record in self.repo.review_edits(version_id):
+        for record in await self.repo.review_edits(version_id):
             merged.setdefault(record.row_pk, {})[record.field_name] = record.new_value
         return merged
 
     # -------------------------------------------------------------- 审核
 
-    def start_review(self, workspace_id: int, dataset_id: int) -> ReviewStarted:
-        dataset = self.require(workspace_id, dataset_id, for_update=True)
-        latest = self.datasets.latest_version(dataset)
+    async def start_review(self, workspace_id: int, dataset_id: int) -> ReviewStarted:
+        dataset = await self.require(workspace_id, dataset_id, for_update=True)
+        latest = await self.datasets.latest_version(dataset)
         if latest is None:
             raise dataset_error(
                 "dataset_has_no_version", "该成品数据集尚无可审核版本，请先成功执行流水线入湖。"
@@ -239,13 +240,13 @@ class CuratedService:
             )
         return ReviewStarted(review_id=latest.id, status="pending", dataset_version_id=latest.id)
 
-    def review_diff(
+    async def review_diff(
         self, workspace_id: int, dataset_id: int, review_id: int | None, offset: int, limit: int
     ) -> CuratedReviewDiff:
-        dataset = self.require(workspace_id, dataset_id)
+        dataset = await self.require(workspace_id, dataset_id)
         _, primary_key = self._context(dataset)
         encoding = "plain-string" if len(primary_key) == 1 else "json-array"
-        latest = self.datasets.latest_version(dataset)
+        latest = await self.datasets.latest_version(dataset)
         empty = DiffPage(
             version_no=None, total=0, rows=[], offset=offset, limit=limit, has_more=False
         )
@@ -261,16 +262,18 @@ class CuratedService:
             )
         target = latest
         if review_id is not None:
-            found = self.repo.version(dataset.id, review_id)
+            found = await self.repo.version(dataset.id, review_id)
             if found is None:
                 raise dataset_error("review_not_found", "该数据集下没有这条审核记录")
             target = found
-        edits = {} if target.review_status == "approved" else self._edits(target.id)
-        rows, total = self._rows(dataset, target, offset=offset, limit=limit)
+        edits = {} if target.review_status == "approved" else await self._edits(target.id)
+        rows, total = await self._rows(dataset, target, offset=offset, limit=limit)
         rows = [_overlay(row, primary_key, edits) for row in rows]
-        previous_version = self.repo.approved_before(dataset.id, target.version_no)
+        previous_version = await self.repo.approved_before(dataset.id, target.version_no)
         previous_rows = (
-            self._rows(dataset, previous_version)[0] if previous_version is not None else []
+            (await self._rows(dataset, previous_version))[0]
+            if previous_version is not None
+            else []
         )
         return CuratedReviewDiff(
             pk=list(primary_key),
@@ -297,7 +300,7 @@ class CuratedService:
                 limit=limit,
                 has_more=offset + limit < len(previous_rows),
             ),
-            delta=self._delta(dataset, target, previous_version, previous_rows, edits),
+            delta=await self._delta(dataset, target, previous_version, previous_rows, edits),
             review=ReviewInfo(
                 id=target.id,
                 dataset_version_id=target.id,
@@ -308,7 +311,7 @@ class CuratedService:
             ),
         )
 
-    def _delta(
+    async def _delta(
         self,
         dataset: DatasetRecord,
         target: DatasetVersionRecord,
@@ -318,11 +321,14 @@ class CuratedService:
     ) -> DiffDelta:
         """上一已批准版本恰好紧邻时直接用本版本变更集；否则在内存里整表比较（R3）。"""
         _, primary_key = self._context(dataset)
-        changeset = self.repo.changeset_for_version(target.id)
+        changeset = await self.repo.changeset_for_version(target.id)
         immediate = previous is not None and previous.version_no == target.version_no - 1
         if immediate and changeset is not None and changeset.change_type == "run":
-            return self._delta_from_changeset(dataset, target, changeset, edits)
-        current_rows = [_overlay(row, primary_key, edits) for row in self._rows(dataset, target)[0]]
+            return await self._delta_from_changeset(dataset, target, changeset, edits)
+        current_rows = [
+            _overlay(row, primary_key, edits)
+            for row in (await self._rows(dataset, target))[0]
+        ]
         changes = diff_rows(previous_rows, current_rows, primary_key, "overwrite")
         by_type: dict[str, list[RowChange]] = {"added": [], "updated": [], "deleted": []}
         for change in sorted(changes, key=lambda item: item.row_pk):
@@ -345,7 +351,7 @@ class CuratedService:
             sample_truncated=max(added, updated, deleted) > SAMPLE_LIMIT,
         )
 
-    def _delta_from_changeset(
+    async def _delta_from_changeset(
         self,
         dataset: DatasetRecord,
         target: DatasetVersionRecord,
@@ -357,7 +363,7 @@ class CuratedService:
         samples = {
             name: [
                 (record.row_pk, record.old_row, record.new_row)
-                for record in self.repo.changeset_sample(changeset_id, name, SAMPLE_LIMIT)
+                for record in await self.repo.changeset_sample(changeset_id, name, SAMPLE_LIMIT)
             ]
             for name in ("added", "updated", "deleted")
         }
@@ -368,8 +374,8 @@ class CuratedService:
         )
         truncated = max(added, updated, deleted) > SAMPLE_LIMIT
         if edits:
-            existing = self.repo.changeset_rows_by_pk(changeset_id, list(edits))
-            originals = self._rows_by_keys(dataset, target, list(edits))
+            existing = await self.repo.changeset_rows_by_pk(changeset_id, list(edits))
+            originals = await self._rows_by_keys(dataset, target, list(edits))
             for key, fields in edits.items():
                 original = originals.get(key)
                 if original is None:
@@ -452,12 +458,12 @@ class CuratedService:
             row[name] = text
         return row
 
-    def save_edits(
+    async def save_edits(
         self, workspace_id: int, user_id: int, review_id: int, items: Sequence[ReviewEditItem]
     ) -> ReviewEditsResult:
-        dataset, version = self._review(workspace_id, review_id, for_update=True)
+        dataset, version = await self._review(workspace_id, review_id, for_update=True)
         self._ensure_pending(version)
-        self._ensure_current(dataset, version)
+        await self._ensure_current(dataset, version)
         lake_columns, primary_key = self._context(dataset)
         if not primary_key:
             raise dataset_error(
@@ -513,7 +519,7 @@ class CuratedService:
             )
         found = {
             row_pk(row, primary_key)
-            for row in lake.rows_by_keys(
+            for row in await lake.rows_by_keys(
                 self.db, dataset.id, lake_columns, primary_key, list(keys.values())
             )
         }
@@ -523,15 +529,15 @@ class CuratedService:
                 "review_row_not_found",
                 f"行主键 {missing[:5]} 不存在于审核绑定的数据版本。请刷新审核页面后重新选择行。",
             )
-        self.repo.add_review_edits(records)
+        await self.repo.add_review_edits(records)
         return ReviewEditsResult(saved=len(records))
 
-    def _materialize(
+    async def _materialize(
         self, dataset: DatasetRecord, version: DatasetVersionRecord, edits: EditMap
     ) -> None:
         """批准时把修正写进物理表与本版本变更集，并重算校验和（R2）。"""
         lake_columns, primary_key = self._context(dataset)
-        originals = self._rows_by_keys(dataset, version, list(edits))
+        originals = await self._rows_by_keys(dataset, version, list(edits))
         changed: list[tuple[str, Row, Row]] = []
         for key, fields in edits.items():
             original = originals.get(key)
@@ -545,12 +551,12 @@ class CuratedService:
                 changed.append((key, original, edited))
         if not changed:
             return
-        lake.upsert_rows(
+        await lake.upsert_rows(
             self.db, dataset.id, lake_columns, primary_key, [edited for _, _, edited in changed]
         )
-        changeset = self.repo.changeset_for_version(version.id)
+        changeset = await self.repo.changeset_for_version(version.id)
         if changeset is not None and changeset.change_type == "run":
-            existing = self.repo.changeset_rows_by_pk(changeset.id, [key for key, _, _ in changed])
+            existing = await self.repo.changeset_rows_by_pk(changeset.id, [key for key, _, _ in changed])
             additions = []
             for key, original, edited in changed:
                 record = existing.get(key)
@@ -566,37 +572,37 @@ class CuratedService:
                     )
                 else:
                     record.new_row = edited
-            self.repo.add_changeset_rows(additions)
+            await self.repo.add_changeset_rows(additions)
             changeset.updated_count += len(additions)
-            self.db.flush()
+            await self.db.flush()
             changeset.checksum = changes_checksum(
                 [
                     RowChange(item.row_pk, item.change_type, item.old_row, item.new_row)
-                    for item in self.repo.changeset_rows(changeset.id)
+                    for item in await self.repo.changeset_rows(changeset.id)
                 ]
             )
         names = list(lake_columns)
         version.checksum = rows_checksum(
-            names, lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
+            names, await lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
         )
 
-    def approve(
+    async def approve(
         self, workspace_id: int, user_id: int, review_id: int, notes: str
     ) -> ReviewDecision:
-        self._require_manager(workspace_id, user_id, "批准成品数据集需要工作区管理员权限")
-        dataset, version = self._review(workspace_id, review_id, for_update=True)
+        await self._require_manager(workspace_id, user_id, "批准成品数据集需要工作区管理员权限")
+        dataset, version = await self._review(workspace_id, review_id, for_update=True)
         self._ensure_pending(version)
-        self._ensure_current(dataset, version)
-        edits = self._edits(version.id)
+        await self._ensure_current(dataset, version)
+        edits = await self._edits(version.id)
         if edits:
-            self._materialize(dataset, version, edits)
+            await self._materialize(dataset, version, edits)
         version.review_status = "approved"
         version.reviewed_by_user_id = user_id
         version.reviewed_at = utc_now()
         version.review_note = notes.strip() or None
         # 同一事务写 review_approved 事件，由本体 Worker 为开了审核自动灌入的映射执行灌入。
-        event = self.datasets._version_event(dataset.id, version.id, "review_approved")
-        self.db.flush()
+        event = await self.datasets._version_event(dataset.id, version.id, "review_approved")
+        await self.db.flush()
         return ReviewDecision(
             review_id=version.id,
             status="approved",
@@ -605,24 +611,24 @@ class CuratedService:
             ),
         )
 
-    def reject(self, workspace_id: int, user_id: int, review_id: int, notes: str) -> ReviewDecision:
-        self._require_manager(workspace_id, user_id, "驳回成品数据集需要工作区管理员权限")
-        dataset, version = self._review(workspace_id, review_id, for_update=True)
+    async def reject(self, workspace_id: int, user_id: int, review_id: int, notes: str) -> ReviewDecision:
+        await self._require_manager(workspace_id, user_id, "驳回成品数据集需要工作区管理员权限")
+        dataset, version = await self._review(workspace_id, review_id, for_update=True)
         self._ensure_pending(version)
-        self._ensure_current(dataset, version)
+        await self._ensure_current(dataset, version)
         version.review_status = "rejected"
         version.reviewed_by_user_id = user_id
         version.reviewed_at = utc_now()
         version.review_note = notes.strip() or None
-        self.db.flush()
+        await self.db.flush()
         return ReviewDecision(review_id=version.id, status="rejected")
 
     # -------------------------------------------------------------- 导出与删除
 
-    def export_rows(self, workspace_id: int, dataset_id: int) -> tuple[str, list[str], list[Row]]:
+    async def export_rows(self, workspace_id: int, dataset_id: int) -> tuple[str, list[str], list[Row]]:
         """导出要求最新版本已批准（同参考 require_approved_version）。"""
-        dataset = self.require(workspace_id, dataset_id)
-        latest = self.datasets.latest_version(dataset)
+        dataset = await self.require(workspace_id, dataset_id)
+        latest = await self.datasets.latest_version(dataset)
         if latest is None:
             raise dataset_error(
                 "dataset_version_not_approved", "该成品数据集尚无可用于生产导出的数据版本。"
@@ -641,17 +647,17 @@ class CuratedService:
                 {"dataset_version_id": latest.id, "version_no": latest.version_no},
             )
         lake_columns, primary_key = self._context(dataset)
-        rows = lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
+        rows = await lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
         return dataset.name, list(lake_columns), rows
 
-    def delete(self, workspace_id: int, user_id: int, dataset_id: int) -> DatasetDeleteResult:
-        self._require_manager(workspace_id, user_id, "删除数据集需要管理员权限")
-        dataset = self.require(workspace_id, dataset_id, for_update=True)
+    async def delete(self, workspace_id: int, user_id: int, dataset_id: int) -> DatasetDeleteResult:
+        await self._require_manager(workspace_id, user_id, "删除数据集需要管理员权限")
+        dataset = await self.require(workspace_id, dataset_id, for_update=True)
         pipelines = [
             {"id": item.id, "name": item.name, "status": item.status, "domain": item.domain}
-            for item in self.repo.pipelines_consuming([dataset.id])
+            for item in await self.repo.pipelines_consuming([dataset.id])
         ]
-        mappings = self.datasets.bindings(workspace_id, dataset.id)
+        mappings = await self.datasets.bindings(workspace_id, dataset.id)
         if pipelines or mappings:
             raise dataset_error(
                 "in_use",
@@ -659,16 +665,16 @@ class CuratedService:
                 "请先解除依赖后再删除。",
                 {"pipelines": pipelines, "mappings": mappings},
             )
-        self.datasets.purge(dataset)
-        self.db.flush()
+        await self.datasets.purge(dataset)
+        await self.db.flush()
         return DatasetDeleteResult(status="deleted", id=dataset.id)
 
 
 # ====================================================================== 脚本
 
 
-def list_curated_page(
-    db: Session,
+async def list_curated_page(
+    db: AsyncSession,
     workspace_id: int,
     pipeline: str,
     status: str,
@@ -677,7 +683,7 @@ def list_curated_page(
     paginated: bool,
     task_id: int | None = None,
 ) -> CuratedPage | list[CuratedDataset]:
-    items = CuratedService(db).items(
+    items = await CuratedService(db).items(
         workspace_id, pipeline=pipeline, status=status, task_id=task_id
     )
     if not paginated:
@@ -688,53 +694,50 @@ def list_curated_page(
     )
 
 
-def read_curated(db: Session, workspace_id: int, dataset_id: int) -> CuratedDataset:
-    return CuratedService(db).item(workspace_id, dataset_id)
+async def read_curated(db: AsyncSession, workspace_id: int, dataset_id: int) -> CuratedDataset:
+    return await CuratedService(db).item(workspace_id, dataset_id)
 
 
-def start_review(db: Session, workspace_id: int, dataset_id: int) -> ReviewStarted:
-    return CuratedService(db).start_review(workspace_id, dataset_id)
+async def start_review(db: AsyncSession, workspace_id: int, dataset_id: int) -> ReviewStarted:
+    return await CuratedService(db).start_review(workspace_id, dataset_id)
 
 
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def read_review_diff(
-    db: Session,
+async def read_review_diff(
+    db: AsyncSession,
     workspace_id: int,
     dataset_id: int,
     review_id: int | None,
     offset: int,
     limit: int,
 ) -> CuratedReviewDiff:
-    return CuratedService(db).review_diff(workspace_id, dataset_id, review_id, offset, limit)
+    return await CuratedService(db).review_diff(workspace_id, dataset_id, review_id, offset, limit)
 
 
-def save_review_edits(
-    db: Session, workspace_id: int, user_id: int, review_id: int, items: list[ReviewEditItem]
+async def save_review_edits(
+    db: AsyncSession, workspace_id: int, user_id: int, review_id: int, items: list[ReviewEditItem]
 ) -> ReviewEditsResult:
-    return CuratedService(db).save_edits(workspace_id, user_id, review_id, items)
+    return await CuratedService(db).save_edits(workspace_id, user_id, review_id, items)
 
 
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def approve_review(
-    db: Session, workspace_id: int, user_id: int, review_id: int, notes: str
+async def approve_review(
+    db: AsyncSession, workspace_id: int, user_id: int, review_id: int, notes: str
 ) -> ReviewDecision:
-    return CuratedService(db).approve(workspace_id, user_id, review_id, notes)
+    return await CuratedService(db).approve(workspace_id, user_id, review_id, notes)
 
 
-def reject_review(
-    db: Session, workspace_id: int, user_id: int, review_id: int, notes: str
+async def reject_review(
+    db: AsyncSession, workspace_id: int, user_id: int, review_id: int, notes: str
 ) -> ReviewDecision:
-    return CuratedService(db).reject(workspace_id, user_id, review_id, notes)
+    return await CuratedService(db).reject(workspace_id, user_id, review_id, notes)
 
 
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def read_curated_export(
-    db: Session, workspace_id: int, dataset_id: int
+async def read_curated_export(
+    db: AsyncSession, workspace_id: int, dataset_id: int
 ) -> tuple[str, list[str], list[Row]]:
-    return CuratedService(db).export_rows(workspace_id, dataset_id)
+    return await CuratedService(db).export_rows(workspace_id, dataset_id)
 
 
-def delete_curated(
-    db: Session, workspace_id: int, user_id: int, dataset_id: int
+async def delete_curated(
+    db: AsyncSession, workspace_id: int, user_id: int, dataset_id: int
 ) -> DatasetDeleteResult:
-    return CuratedService(db).delete(workspace_id, user_id, dataset_id)
+    return await CuratedService(db).delete(workspace_id, user_id, dataset_id)

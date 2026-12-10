@@ -1,9 +1,8 @@
 """主 Agent 的工具执行：逐个审核工具调用，按审核结论拒绝、停下等待人工交互，或经网关执行并写回结果。
 
-主循环与人工交互恢复后的续跑共用这一份实现，执行体不持有数据库会话（docs/short-transaction-design.md §7.3）：
-每个工具调用的账本与结果行经 RunCalls 在本执行的工作单元里落库——I/O 型「意图 → 事务外执行 → 结果」、
-事务型一次写；没经网关的（被拒、路由已变）只写结果行；每个工具前的 Plan 状态经读脚本读取。
-审核要求人工交互时只停在该调用并返回 ToolApprovalRequired，挂起由执行体经挂起脚本负责。
+主循环与人工交互恢复后的续跑共用这一份实现，工具调用通过 RunCalls 使用执行体的数据库会话：
+没经网关的（被拒、路由已变）只写结果行；每个工具前的 Plan 状态经读取操作读取。
+审核要求人工交互时只停在该调用并返回 ToolApprovalRequired，挂起由执行体经挂起操作负责。
 恢复续跑时，挂起时冻结了路由快照的调用（MCP 工具）先核对快照，工具已变的不再审核和执行。
 """
 
@@ -17,12 +16,11 @@ from core.config import settings
 from core.event_bus import RunBus
 from core.events import Actor
 from harness.app.ports import ToolCallReviewer
-from harness.app.uow_port import UnitOfWork
 from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall
 from harness.domain.review import SOURCE_PERMISSION, ReviewRequest
 from runtime.calls import RunCalls
-from runtime.scripts.turn import read_active_plan
+from runtime.operations.turn import read_active_plan
 from runtime.turn_config import TurnConfiguration
 from tools.service import LedgerEntry
 
@@ -69,7 +67,6 @@ class LeadToolExecutor:
         configuration: TurnConfiguration,
         reviewer: ToolCallReviewer,
         calls: RunCalls,
-        uow: UnitOfWork,
         bus: RunBus,
         session_id: int,
         turn_id: UUID,
@@ -79,7 +76,6 @@ class LeadToolExecutor:
         self._configuration = configuration
         self._reviewer = reviewer
         self._calls = calls
-        self._uow = uow
         self._bus = bus
         self._session_id = session_id
         self._turn_id = turn_id
@@ -88,7 +84,7 @@ class LeadToolExecutor:
 
     async def active_plan(self) -> str | None:
         """进行中的计划正文（读已提交的数据）。"""
-        return await self._uow.read(read_active_plan, self._session_id)
+        return await read_active_plan(self._calls.db, self._session_id)
 
     async def execute(
         self,
@@ -200,7 +196,7 @@ class LeadToolExecutor:
         existing: LedgerEntry | None = None,
         round_tool_names: frozenset[str] | None = None,
     ) -> str:
-        """执行单个工具：经网关执行，账本、结果行与 tool_result 随结果的写提交并发出。
+        """执行单个工具：经工具网关运行，写入账本与结果行后发出 tool_result。
 
         existing 非空时沿用账本里那条记录再执行一次（审批通过后的 awaiting 记录、续跑时 safe 重放的
         running 记录），不新记意图。round_tool_names 是本轮实际生效的工具名单，透传给工具上下文，
@@ -223,7 +219,7 @@ class LeadToolExecutor:
             allowed_skill_names=configuration.allowed_skill_names,
             round_tool_names=round_tool_names,
         )
-        # 结果行已随调用记录落库、tool_result 已随提交发出：这里只清掉「已写过」的标记，不再写第二遍。
+        # 结果行与 tool_result 已在工具网关流程中处理：这里只清掉「已写过」的标记，不再写第二遍。
         await self._calls.settle(tool_call, result.text, result.is_error)
         return result.text
 
@@ -234,5 +230,5 @@ class LeadToolExecutor:
         *,
         is_error: bool,
     ) -> None:
-        """不经真实执行的合成结果（审核拒绝、路由已变）：写结果行，tool_result 随提交发出。"""
+        """不经真实执行的合成结果（审核拒绝、路由已变）：写结果行并发出 tool_result。"""
         await self._calls.settle(tool_call, output, is_error)

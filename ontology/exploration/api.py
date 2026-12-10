@@ -6,7 +6,7 @@ REST 只读画布与账本；画布的所有修改走 Agent 工具。创建会�
 
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from ontology.exploration import service as exploration_scripts
 from ontology.exploration.schemas import (
@@ -38,12 +38,12 @@ async def create_exploration_session(
     ontology_id: int,
     payload: ExplorationSessionCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.write(
-        exploration_scripts.create_session,
+    data = await exploration_scripts.create_session(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -61,13 +61,13 @@ async def create_exploration_session(
 async def list_exploration_sessions(
     ontology_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     draft_version_id: int | None = Query(default=None, gt=0),
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        exploration_scripts.list_sessions,
+    data = await exploration_scripts.list_sessions(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -85,12 +85,12 @@ async def get_exploration_session(
     ontology_id: int,
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        exploration_scripts.session_detail,
+    data = await exploration_scripts.session_detail(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -108,12 +108,12 @@ async def get_exploration_canvas(
     ontology_id: int,
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        exploration_scripts.canvas_response,
+    data = await exploration_scripts.canvas_response(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -131,12 +131,12 @@ async def list_exploration_questions(
     ontology_id: int,
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    detail = await uow.read(
-        exploration_scripts.session_detail,
+    detail = await exploration_scripts.session_detail(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -154,12 +154,12 @@ async def get_exploration_readiness(
     ontology_id: int,
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    detail = await uow.read(
-        exploration_scripts.session_detail,
+    detail = await exploration_scripts.session_detail(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -178,12 +178,12 @@ async def create_exploration_document(
     session_id: int,
     payload: ExplorationDocumentCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.write(
-        exploration_scripts.generate_session_document,
+    data = await exploration_scripts.generate_session_document(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -203,12 +203,12 @@ async def list_exploration_documents(
     ontology_id: int,
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        exploration_scripts.session_documents,
+    data = await exploration_scripts.session_documents(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -227,12 +227,12 @@ async def get_exploration_document(
     session_id: int,
     document_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        exploration_scripts.session_document,
+    data = await exploration_scripts.session_document(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -252,12 +252,12 @@ async def create_exploration_draft(
     session_id: int,
     payload: ExplorationDraftCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.write(
-        exploration_scripts.generate_session_draft,
+    data = await exploration_scripts.generate_session_draft(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -276,12 +276,12 @@ async def list_exploration_drafts(
     ontology_id: int,
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        exploration_scripts.session_drafts,
+    data = await exploration_scripts.session_drafts(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -300,12 +300,12 @@ async def get_exploration_draft(
     session_id: int,
     draft_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.read(
-        exploration_scripts.session_draft,
+    data = await exploration_scripts.session_draft(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -326,15 +326,15 @@ async def apply_exploration_draft(
     draft_id: int,
     payload: ExplorationDraftApplyRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     if not payload.confirm:
         from ontology.errors import ontology_error as _err
         raise _err("validation_failed", "confirm 必须为 true 才能应用草稿")
-    data = await uow.write(
-        exploration_scripts.apply_session_draft,
+    data = await exploration_scripts.apply_session_draft(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -355,12 +355,12 @@ async def activate_exploration_context(
     session_id: int,
     context_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.write(
-        exploration_scripts.activate_context,
+    data = await exploration_scripts.activate_context(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,
@@ -381,12 +381,12 @@ async def resolve_exploration_question(
     question_id: int,
     payload: ResolveQuestionRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    data = await uow.write(
-        exploration_scripts.resolve_question,
+    data = await exploration_scripts.resolve_question(
+        db,
         workspace_id,
         current_user.id,
         ontology_id,

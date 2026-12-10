@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, PlatformAdmin, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, PlatformAdmin, DatabaseSession
 from core.responses import ApiResponse, ok
 from market import actions as market_actions
 from market import service as market_scripts
@@ -56,12 +56,12 @@ async def list_categories(request: Request, current_user: CurrentUser):
 async def submit(
     payload: MarketSubmitRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    version = await uow.write(
-        market_scripts.submit_version, workspace_id, current_user.id, payload
+    version = await market_scripts.submit_version(
+        db, workspace_id, current_user.id, payload
     )
     return ok(version, request)
 
@@ -74,12 +74,12 @@ async def submit(
 async def withdraw_version(
     version_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    version = await uow.write(
-        market_scripts.withdraw_version, workspace_id, current_user.id, version_id
+    version = await market_scripts.withdraw_version(
+        db, workspace_id, current_user.id, version_id
     )
     return ok(version, request)
 
@@ -92,12 +92,12 @@ async def withdraw_version(
 async def delist_listing(
     listing_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    listing = await uow.write(
-        market_scripts.delist_listing, workspace_id, current_user.id, listing_id
+    listing = await market_scripts.delist_listing(
+        db, workspace_id, current_user.id, listing_id
     )
     return ok(listing, request)
 
@@ -110,12 +110,12 @@ async def delist_listing(
 async def relist_listing(
     listing_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    listing = await uow.write(
-        market_scripts.relist_listing, workspace_id, current_user.id, listing_id
+    listing = await market_scripts.relist_listing(
+        db, workspace_id, current_user.id, listing_id
     )
     return ok(listing, request)
 
@@ -127,11 +127,11 @@ async def relist_listing(
 )
 async def list_my_listings(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    items = await uow.read(market_scripts.list_my_listings, workspace_id, current_user.id)
+    items = await market_scripts.list_my_listings(db, workspace_id, current_user.id)
     return ok(items, request)
 
 
@@ -142,15 +142,15 @@ async def list_my_listings(
 )
 async def get_my_listing_by_source(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     kind: Annotated[ListingKind, Query()],
     source_id: Annotated[int, Query(gt=0)],
+    *, db: DatabaseSession,
 ):
     # 没有条目是正常情况（前端据此显示「申请上架」），data 返回 null，不报 404。
-    item = await uow.read(
-        market_scripts.read_my_listing_by_source, workspace_id, current_user.id, kind, source_id
+    item = await market_scripts.read_my_listing_by_source(
+        db, workspace_id, current_user.id, kind, source_id
     )
     return ok(item, request)
 
@@ -165,13 +165,13 @@ async def get_my_listing_by_source(
 )
 async def list_versions_for_review(
     request: Request,
-    uow: UnitOfWorkDep,
     admin_user: PlatformAdmin,
     status: Annotated[VersionStatus, Query()] = "pending",
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    *, db: DatabaseSession,
 ):
-    page = await uow.read(market_scripts.list_versions_for_review, status, limit, offset)
+    page = await market_scripts.list_versions_for_review(db, status, limit, offset)
     return ok(page, request)
 
 
@@ -181,9 +181,9 @@ async def list_versions_for_review(
     response_model=ApiResponse[MarketVersionResponse],
 )
 async def approve_version(
+    db: DatabaseSession,
     version_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     admin_user: PlatformAdmin,
     payload: MarketApproveRequest | None = None,
 ):
@@ -191,7 +191,7 @@ async def approve_version(
     comment = None
     if payload is not None:
         comment = payload.comment
-    version = await market_actions.approve_version(uow, admin_user.id, version_id, comment)
+    version = await market_actions.approve_version(db, admin_user.id, version_id, comment)
     return ok(version, request)
 
 
@@ -204,11 +204,11 @@ async def reject_version(
     version_id: int,
     payload: MarketReasonRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     admin_user: PlatformAdmin,
+    *, db: DatabaseSession,
 ):
-    version = await uow.write(
-        market_scripts.reject_version, admin_user.id, version_id, payload.reason
+    version = await market_scripts.reject_version(
+        db, admin_user.id, version_id, payload.reason
     )
     return ok(version, request)
 
@@ -222,11 +222,11 @@ async def remove_listing(
     listing_id: int,
     payload: MarketReasonRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     admin_user: PlatformAdmin,
+    *, db: DatabaseSession,
 ):
-    listing = await uow.write(
-        market_scripts.remove_listing, admin_user.id, listing_id, payload.reason
+    listing = await market_scripts.remove_listing(
+        db, admin_user.id, listing_id, payload.reason
     )
     return ok(listing, request)
 
@@ -241,7 +241,6 @@ async def remove_listing(
 )
 async def list_listings(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     kind: Annotated[ListingKind | None, Query()] = None,
@@ -252,9 +251,10 @@ async def list_listings(
     is_official: bool | None = Query(default=None, description="按是否官方条目筛选"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    *, db: DatabaseSession,
 ):
-    page = await uow.read(
-        market_scripts.list_listings,
+    page = await market_scripts.list_listings(
+        db,
         workspace_id,
         current_user.id,
         {
@@ -277,14 +277,14 @@ async def list_listings(
     response_model=ApiResponse[MarketListingDetailResponse],
 )
 async def get_listing_detail(
+    db: DatabaseSession,
     listing_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     detail = await market_actions.get_listing_detail(
-        uow.read,
+        db, read,
         workspace_id,
         current_user.id,
         listing_id,
@@ -303,15 +303,15 @@ async def get_listing_detail(
 )
 async def get_install_by_target(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     kind: Annotated[ListingKind, Query()],
     target_id: Annotated[int, Query(gt=0)],
+    *, db: DatabaseSession,
 ):
     # 不是从市场装来的是正常情况（前端据此显示「申请上架」），data 返回 null，不报 404。
-    installed_from = await uow.read(
-        market_scripts.read_install_by_target, workspace_id, current_user.id, kind, target_id
+    installed_from = await market_scripts.read_install_by_target(
+        db, workspace_id, current_user.id, kind, target_id
     )
     return ok(installed_from, request)
 
@@ -322,13 +322,13 @@ async def get_install_by_target(
     response_model=ApiResponse[MarketInstallResult],
 )
 async def install_listing(
+    db: DatabaseSession,
     listing_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    result = await market_actions.install_listing(uow, workspace_id, current_user.id, listing_id)
+    result = await market_actions.install_listing(db, workspace_id, current_user.id, listing_id)
     return ok(result, request)
 
 
@@ -338,11 +338,11 @@ async def install_listing(
     response_model=ApiResponse[MarketInstallResult],
 )
 async def upgrade_listing(
+    db: DatabaseSession,
     listing_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    result = await market_actions.upgrade_listing(uow, workspace_id, current_user.id, listing_id)
+    result = await market_actions.upgrade_listing(db, workspace_id, current_user.id, listing_id)
     return ok(result, request)

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset.service import DatasetService
 from ontology import snapshot as snap
@@ -34,20 +34,20 @@ _LAYOUT_KEY = re.compile(r"^l[12]:")
 
 
 class WorkspaceService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.ontologies = OntologyService(db)
         self.runtime = OntologyRuntimeService(db)
 
-    def _base_snapshot(
+    async def _base_snapshot(
         self, ontology: OntologyRecord, version: OntologyVersionRecord
     ) -> dict[str, Any] | None:
         if version.base_release_id is None or version.base_release_id == version.id:
             return None
-        base = self.ontologies.repo.get_version(ontology.id, version.base_release_id)
+        base = await self.ontologies.repo.get_version(ontology.id, version.base_release_id)
         return dict(base.snapshot) if base is not None else None
 
-    def workspace(
+    async def workspace(
         self, ontology: OntologyRecord, version: OntologyVersionRecord
     ) -> OntologyWorkspace:
         data = snap.normalize_snapshot(version.snapshot)
@@ -56,14 +56,17 @@ class WorkspaceService:
             if action.get("rules") is None:
                 action["rules"] = []
         mode = workspace_mode(version)
-        trials = self.ontologies.repo.latest_trials([version.id])
+        trials = await self.ontologies.repo.latest_trials([version.id])
         trial = trials.get(version.id)
-        names = self.ontologies.user_names([trial.created_by_user_id] if trial else [])
+        names = await self.ontologies.user_names([trial.created_by_user_id] if trial else [])
         instances: list[dict[str, Any]] = []
         link_instances: list[dict[str, Any]] = []
         if mode == "trial" and trial is not None and trial.status == "passed":
             stamp = iso(trial.completed_at or trial.created_at)
-            for item in self.ontologies.repo.trial_objects_sample(trial.id, TRIAL_SAMPLE_PER_TYPE):
+            object_samples = await self.ontologies.repo.trial_objects_sample(
+                trial.id, TRIAL_SAMPLE_PER_TYPE
+            )
+            for item in object_samples:
                 instances.append(
                     {
                         "id": item.instance_key,
@@ -76,7 +79,10 @@ class WorkspaceService:
                         "updated_at": stamp,
                     }
                 )
-            for item in self.ontologies.repo.trial_links_sample(trial.id, TRIAL_SAMPLE_PER_TYPE):
+            link_samples = await self.ontologies.repo.trial_links_sample(
+                trial.id, TRIAL_SAMPLE_PER_TYPE
+            )
+            for item in link_samples:
                 link_instances.append(
                     {
                         "id": item.link_key,
@@ -87,7 +93,7 @@ class WorkspaceService:
                         "created_at": stamp,
                     }
                 )
-        mappings, link_mappings = self.runtime.backfill_mappings(
+        mappings, link_mappings = await self.runtime.backfill_mappings(
             version, data["mappings"], data["link_mappings"]
         )
         return OntologyWorkspace(
@@ -105,9 +111,9 @@ class WorkspaceService:
             published_at=version.published_at,
             object_types=data["object_types"],
             link_types=data["link_types"],
-            actions=self.runtime.action_views(version, data["actions"]),
+            actions=await self.runtime.action_views(version, data["actions"]),
             functions=data["functions"],
-            sentinels=self.runtime.sentinel_views(ontology, version, data["sentinels"]),
+            sentinels=await self.runtime.sentinel_views(ontology, version, data["sentinels"]),
             mappings=mapping_views(mappings, data["object_types"]),
             link_mappings=link_mappings,
             canvas_layout=dict(version.canvas_layout or {}),
@@ -129,13 +135,13 @@ class WorkspaceService:
                 "conflict", "其他会话已修改该草稿，请刷新后再保存", {"current_revision": current}
             )
 
-    def _validate_mapping_datasets(self, workspace_id: int, snapshot: Mapping[str, Any]) -> None:
+    async def _validate_mapping_datasets(self, workspace_id: int, snapshot: Mapping[str, Any]) -> None:
         from ontology.gates import mapping_dataset_ids
 
         ids = mapping_dataset_ids(snapshot)
         if not ids:
             return
-        found = DatasetService(self.db).by_ids(workspace_id, sorted(ids))
+        found = await DatasetService(self.db).by_ids(workspace_id, sorted(ids))
         missing = sorted(ids - found.keys())
         if missing:
             raise ontology_error(
@@ -144,7 +150,7 @@ class WorkspaceService:
                 {"dataset_ids": missing},
             )
 
-    def _commit_snapshot(
+    async def _commit_snapshot(
         self, version: OntologyVersionRecord, candidate: Mapping[str, Any]
     ) -> None:
         errors = snap.validate_snapshot(candidate)
@@ -161,13 +167,54 @@ class WorkspaceService:
         if digest != version.snapshot_hash:
             version.snapshot_hash = digest
         version.revision += 1
-        self.db.flush()
+        await self.db.flush()
 
-    def save(
+    def _store_semantic(
+        self,
+        version: OntologyVersionRecord,
+        document_title: str,
+        document_md: str,
+        canvas: dict[str, Any] | None,
+        session_id: int | None,
+    ) -> int:
+        previous = dict(version.semantic or {})
+        next_canvas = canvas if canvas is not None else previous.get("canvas")
+        revision = int(previous.get("semantic_revision") or 0) + 1
+        version.semantic = {
+            **previous,
+            "document_title": document_title,
+            "document_md": document_md,
+            "document_fingerprint": snap.sha256_text(document_md),
+            "canvas": next_canvas,
+            "canvas_fingerprint": snap.sha256_text(snap.canonical_json(next_canvas or {})),
+            "semantic_revision": revision,
+            "source_session_id": session_id,
+            "structure_hash": version.snapshot_hash,
+            "updated_at": iso(utc_now()),
+        }
+        return revision
+
+    async def commit_exploration_snapshot(
+        self,
+        version: OntologyVersionRecord,
+        candidate: Mapping[str, Any],
+        *,
+        document_title: str,
+        document_md: str,
+        canvas: dict[str, Any],
+        session_id: int,
+    ) -> None:
+        """应用到调用方已加锁的草稿，语义层锚定本次写入后的结构指纹。"""
+        await self._commit_snapshot(version, candidate)
+        self._store_semantic(version, document_title, document_md, canvas, session_id)
+        await self.ontologies.repo.touch(version.ontology_id)
+        await self.db.flush()
+
+    async def save(
         self, workspace_id: int, ontology_id: int, version_id: int, payload: WorkspaceSaveRequest
     ) -> OntologyWorkspace:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
-        version = self.ontologies.get_version(ontology, version_id, for_update=True)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+        version = await self.ontologies.get_version(ontology, version_id, for_update=True)
         self._require_editable(version, payload.base_revision)
         current = snap.normalize_snapshot(version.snapshot)
         candidate = {
@@ -184,30 +231,30 @@ class WorkspaceService:
             else current["link_mappings"],
         }
         if payload.mappings is not None or payload.link_mappings is not None:
-            self._validate_mapping_datasets(workspace_id, candidate)
-        self._commit_snapshot(version, candidate)
-        self.ontologies.repo.touch(ontology.id)
-        return self.workspace(ontology, version)
+            await self._validate_mapping_datasets(workspace_id, candidate)
+        await self._commit_snapshot(version, candidate)
+        await self.ontologies.repo.touch(ontology.id)
+        return await self.workspace(ontology, version)
 
-    def save_mappings(
+    async def save_mappings(
         self, workspace_id: int, ontology_id: int, version_id: int, payload: MappingSaveRequest
     ) -> MappingWorkspace:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
-        version = self.ontologies.get_version(ontology, version_id, for_update=True)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+        version = await self.ontologies.get_version(ontology, version_id, for_update=True)
         self._require_editable(version, payload.base_revision)
         candidate = {
             **snap.normalize_snapshot(version.snapshot),
             "mappings": payload.mappings,
             "link_mappings": payload.link_mappings,
         }
-        self._validate_mapping_datasets(workspace_id, candidate)
-        self._commit_snapshot(version, candidate)
-        self.ontologies.repo.touch(ontology.id)
+        await self._validate_mapping_datasets(workspace_id, candidate)
+        await self._commit_snapshot(version, candidate)
+        await self.ontologies.repo.touch(ontology.id)
         data = snap.normalize_snapshot(version.snapshot)
         return MappingWorkspace(
             mappings=mapping_views(data["mappings"], data["object_types"]),
             link_mappings=data["link_mappings"],
-            sentinels=self.runtime.sentinel_views(ontology, version, data["sentinels"]),
+            sentinels=await self.runtime.sentinel_views(ontology, version, data["sentinels"]),
             revision=revision_of(version),
             version_id=version.id,
             version_number=version.version_number,
@@ -216,15 +263,15 @@ class WorkspaceService:
             is_current_release=False,
         )
 
-    def save_layout(
+    async def save_layout(
         self, workspace_id: int, ontology_id: int, payload: CanvasLayoutSaveRequest
     ) -> CanvasLayoutSaveResult:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         if payload.version_id is not None:
-            version = self.ontologies.get_version(ontology, payload.version_id, for_update=True)
+            version = await self.ontologies.get_version(ontology, payload.version_id, for_update=True)
         else:
-            release = self.ontologies.require_release(ontology)
-            version = self.ontologies.get_version(ontology, release.id, for_update=True)
+            release = await self.ontologies.require_release(ontology)
+            version = await self.ontologies.get_version(ontology, release.id, for_update=True)
         invalid = [key for key in payload.positions if not _LAYOUT_KEY.match(key)]
         if invalid:
             raise ontology_error(
@@ -234,18 +281,18 @@ class WorkspaceService:
         for key, position in payload.positions.items():
             layout[key] = {"x": round(position.x), "y": round(position.y)}
         version.canvas_layout = layout
-        self.db.flush()
+        await self.db.flush()
         return CanvasLayoutSaveResult(version_id=version.id, positions=layout)
 
-    def semantic(self, workspace_id: int, ontology_id: int, version_id: int) -> VersionSemantic:
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
-        version = self.ontologies.get_version(ontology, version_id)
+    async def semantic(self, workspace_id: int, ontology_id: int, version_id: int) -> VersionSemantic:
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
+        version = await self.ontologies.get_version(ontology, version_id)
         semantic = dict(version.semantic) if version.semantic else None
         issues = semantic_issues(
             semantic,
             version.snapshot,
             version.snapshot_hash,
-            self._base_snapshot(ontology, version),
+            await self._base_snapshot(ontology, version),
         )
         overview = semantic_overview(semantic, version.snapshot, version.snapshot_hash, issues)
         layer = None
@@ -262,13 +309,12 @@ class WorkspaceService:
             issues=[SemanticIssue(**item) for item in issues],
         )
 
-    def business_model(self, workspace_id: int, ontology_id: int) -> BusinessModelSnapshot | None:
-        """业务模型（同参考 BusinessModelDialog 的取数口径）：参考取绑定该本体、最近更新的业务澄清会话的画布；
-        这里业务模型由 OntologySemanticWrite 写进各版本的语义层，所以在本体全部版本里取最后一次写入的画布。
+    async def business_model(self, workspace_id: int, ontology_id: int) -> BusinessModelSnapshot | None:
+        """从本体各版本的语义层中取最后一次写入的业务画布。
 
         分草稿时语义层会原样带过去，同一时刻的多份取较新的版本。
         """
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
 
         def written_at(semantic: Mapping[str, Any]) -> datetime:
             try:
@@ -278,7 +324,8 @@ class WorkspaceService:
             return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
         latest: dict[str, Any] | None = None
-        for _, semantic in self.ontologies.repo.version_semantics(ontology.id):
+        semantics = await self.ontologies.repo.version_semantics(ontology.id)
+        for _, semantic in semantics:
             if not isinstance(semantic.get("canvas"), Mapping):
                 continue
             if latest is None or written_at(semantic) > written_at(latest):
@@ -293,22 +340,19 @@ class WorkspaceService:
             canvas=dict(latest["canvas"]),
         )
 
-    def sentinel_export(
+    async def sentinel_export(
         self, workspace_id: int, ontology_id: int, sentinel_id: str
     ) -> dict[str, Any]:
         """哨兵 Skill 导出的素材：定义叠加运行态、引用元素的名称、业务文档。zip 在动作层打包。"""
-        ontology = self.ontologies.get_ontology(workspace_id, ontology_id)
-        release = self.ontologies.require_release(ontology)
+        ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
+        release = await self.ontologies.require_release(ontology)
         data = snap.normalize_snapshot(release.snapshot)
-        views = self.runtime.sentinel_views(ontology, release, data["sentinels"])
+        views = await self.runtime.sentinel_views(ontology, release, data["sentinels"])
         sentinel = next((item for item in views if item.get("id") == sentinel_id), None)
         if sentinel is None:
+            dynamic_views = await self.runtime.dynamic_sentinel_views(ontology, None)
             sentinel = next(
-                (
-                    item
-                    for item in self.runtime.dynamic_sentinel_views(ontology, None)
-                    if item.get("id") == sentinel_id
-                ),
+                (item for item in dynamic_views if item.get("id") == sentinel_id),
                 None,
             )
         if sentinel is None:
@@ -336,58 +380,60 @@ class WorkspaceService:
 # ====================================================================== 脚本
 
 
-def read_current_workspace(db: Session, workspace_id: int, ontology_id: int) -> OntologyWorkspace:
+async def read_current_workspace(db: AsyncSession, workspace_id: int, ontology_id: int) -> OntologyWorkspace:
     service = WorkspaceService(db)
-    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
-    return service.workspace(ontology, service.ontologies.require_release(ontology))
+    ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
+    release = await service.ontologies.require_release(ontology)
+    return await service.workspace(ontology, release)
 
 
-def read_version_workspace(
-    db: Session, workspace_id: int, ontology_id: int, version_id: int
+async def read_version_workspace(
+    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int
 ) -> OntologyWorkspace:
     service = WorkspaceService(db)
-    ontology = service.ontologies.get_ontology(workspace_id, ontology_id)
-    return service.workspace(ontology, service.ontologies.get_version(ontology, version_id))
+    ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
+    version = await service.ontologies.get_version(ontology, version_id)
+    return await service.workspace(ontology, version)
 
 
-def save_version_workspace(
-    db: Session, workspace_id: int, ontology_id: int, version_id: int, payload: WorkspaceSaveRequest
+async def save_version_workspace(
+    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int, payload: WorkspaceSaveRequest
 ) -> OntologyWorkspace:
-    return WorkspaceService(db).save(workspace_id, ontology_id, version_id, payload)
+    return await WorkspaceService(db).save(workspace_id, ontology_id, version_id, payload)
 
 
-def save_mappings(
-    db: Session, workspace_id: int, ontology_id: int, version_id: int, payload: MappingSaveRequest
+async def save_mappings(
+    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int, payload: MappingSaveRequest
 ) -> MappingWorkspace:
-    return WorkspaceService(db).save_mappings(workspace_id, ontology_id, version_id, payload)
+    return await WorkspaceService(db).save_mappings(workspace_id, ontology_id, version_id, payload)
 
 
-def save_layout(
-    db: Session, workspace_id: int, ontology_id: int, payload: CanvasLayoutSaveRequest
+async def save_layout(
+    db: AsyncSession, workspace_id: int, ontology_id: int, payload: CanvasLayoutSaveRequest
 ) -> CanvasLayoutSaveResult:
-    return WorkspaceService(db).save_layout(workspace_id, ontology_id, payload)
+    return await WorkspaceService(db).save_layout(workspace_id, ontology_id, payload)
 
 
-def read_version_semantic(
-    db: Session, workspace_id: int, ontology_id: int, version_id: int
+async def read_version_semantic(
+    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int
 ) -> VersionSemantic:
-    return WorkspaceService(db).semantic(workspace_id, ontology_id, version_id)
+    return await WorkspaceService(db).semantic(workspace_id, ontology_id, version_id)
 
 
-def read_business_model(
-    db: Session, workspace_id: int, ontology_id: int
+async def read_business_model(
+    db: AsyncSession, workspace_id: int, ontology_id: int
 ) -> BusinessModelSnapshot | None:
-    return WorkspaceService(db).business_model(workspace_id, ontology_id)
+    return await WorkspaceService(db).business_model(workspace_id, ontology_id)
 
 
-def read_sentinel_export(
-    db: Session, workspace_id: int, ontology_id: int, sentinel_id: str
+async def read_sentinel_export(
+    db: AsyncSession, workspace_id: int, ontology_id: int, sentinel_id: str
 ) -> dict[str, Any]:
-    return WorkspaceService(db).sentinel_export(workspace_id, ontology_id, sentinel_id)
+    return await WorkspaceService(db).sentinel_export(workspace_id, ontology_id, sentinel_id)
 
 
-def write_semantic(
-    db: Session,
+async def write_semantic(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     version_id: int | None,
@@ -397,38 +443,23 @@ def write_semantic(
     session_id: int | None,
 ) -> dict[str, Any]:
     """业务探索会话把业务文档和七类业务模型写进草稿的语义层（P6）；只有编辑中的草稿可写，不推进 revision。"""
-    import hashlib
-
-    service = OntologyService(db)
-    ontology = service.get_ontology(workspace_id, ontology_id, for_update=True)
+    workspace = WorkspaceService(db)
+    service = workspace.ontologies
+    ontology = await service.get_ontology(workspace_id, ontology_id, for_update=True)
     if version_id is None:
-        version = service.repo.latest_draft(ontology.id)
+        version = await service.repo.latest_draft(ontology.id)
         if version is None:
             raise ontology_error("version_not_found", "本体没有草稿，请先分出草稿")
-        version = service.get_version(ontology, version.id, for_update=True)
+        version = await service.get_version(ontology, version.id, for_update=True)
     else:
-        version = service.get_version(ontology, version_id, for_update=True)
+        version = await service.get_version(ontology, version_id, for_update=True)
     if workspace_mode(version) != "draft":
         raise ontology_error("version_not_editable", "只有编辑中的草稿可以写入业务语义层")
-    previous = dict(version.semantic or {})
-    next_canvas = canvas if canvas is not None else previous.get("canvas")
-    semantic = {
-        **previous,
-        "document_title": document_title,
-        "document_md": document_md,
-        "document_fingerprint": hashlib.sha256(document_md.encode("utf-8")).hexdigest(),
-        "canvas": next_canvas,
-        "canvas_fingerprint": snap.sha256_text(snap.canonical_json(next_canvas or {})),
-        "semantic_revision": int(previous.get("semantic_revision") or 0) + 1,
-        "source_session_id": session_id,
-        "structure_hash": version.snapshot_hash,
-        "updated_at": iso(utc_now()),
-    }
-    version.semantic = semantic
-    db.flush()
+    revision = workspace._store_semantic(version, document_title, document_md, canvas, session_id)
+    await db.flush()
     return {
         "ontology_id": ontology.id,
         "version_id": version.id,
         "version_number": version.version_number,
-        "semantic_revision": semantic["semantic_revision"],
+        "semantic_revision": revision,
     }

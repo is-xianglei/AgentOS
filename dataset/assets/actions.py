@@ -4,6 +4,7 @@
 密文（密钥与人工数据集分享相同）。文件存 MinIO file-assets/ 前缀。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import hashlib
@@ -24,7 +25,7 @@ from dataset.actions import share_cipher, token_hash
 from dataset.assets import service as asset_scripts
 from dataset.assets.service import AssetView, UploadScope
 from dataset.service import dataset_error
-from harness.app.uow_port import DetachedUnitOfWork
+from database.engine import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -152,8 +153,7 @@ def _extension(name: str) -> str:
     return base.rsplit(".", 1)[-1].lower() if "." in base else ""
 
 
-async def upload(
-    uow: DetachedUnitOfWork,
+async def upload(db: AsyncSession,
     authorization: str | None,
     *,
     filename: str,
@@ -180,9 +180,9 @@ async def upload(
         )
     if not data:
         raise dataset_error("validation_failed", "不能上传空文件")
-    await uow.read(asset_scripts.check_upload_scope, scope)
+    await asset_scripts.check_upload_scope(db, scope)
     digest = hashlib.sha256(data).hexdigest()
-    existing = await uow.read(asset_scripts.find_existing_upload, scope, key, digest)
+    existing = await asset_scripts.find_existing_upload(db, scope, key, digest)
     if existing is not None:
         return file_ref(existing, share_token="")
     asset_id = str(uuid.uuid4())
@@ -198,8 +198,8 @@ async def upload(
     except ObjectStorageUnavailable as exc:
         raise dataset_error("object_storage_unavailable", "附件存储暂时不可用") from exc
     try:
-        view = await uow.write(
-            asset_scripts.create_file_asset,
+        view = await asset_scripts.create_file_asset(
+            db,
             scope,
             asset_id,
             key,
@@ -223,27 +223,27 @@ async def _read_bytes(view: AssetView) -> bytes:
         raise dataset_error("object_storage_unavailable", "附件存储暂时不可用") from exc
 
 
-async def download(
-    uow: DetachedUnitOfWork, workspace_id: int, asset_id: str
+async def download(db: AsyncSession,
+    workspace_id: int, asset_id: str
 ) -> tuple[bytes, AssetView]:
-    view = await uow.read(asset_scripts.read_file_asset, workspace_id, asset_id)
+    view = await asset_scripts.read_file_asset(db, workspace_id, asset_id)
     return await _read_bytes(view), view
 
 
-async def public_download(uow: DetachedUnitOfWork, token: str) -> tuple[bytes, AssetView]:
-    view = await uow.read(asset_scripts.read_shared_asset, token_hash(token))
+async def public_download(db: AsyncSession, token: str) -> tuple[bytes, AssetView]:
+    view = await asset_scripts.read_shared_asset(db, token_hash(token))
     try:
         return await object_storage.get_object(view.object_key or ""), view
     except ObjectStorageUnavailable as exc:
         raise dataset_error("file_asset_not_found", "分享附件不存在或已失效") from exc
 
 
-async def share(
-    uow: DetachedUnitOfWork, workspace_id: int, user_id: int, asset_id: str, regenerate: bool
+async def share(db: AsyncSession,
+    workspace_id: int, user_id: int, asset_id: str, regenerate: bool
 ) -> dict[str, Any]:
     _, hashed, encrypted = _new_share()
-    view = await uow.write(
-        asset_scripts.share_file_asset,
+    view = await asset_scripts.share_file_asset(
+        db,
         workspace_id,
         user_id,
         asset_id,
@@ -287,8 +287,7 @@ async def _delete_objects(keys: Sequence[str]) -> None:
             logger.warning("删除附件对象失败，对象键=%s", key)
 
 
-async def keep_preview_refs(
-    uow: DetachedUnitOfWork,
+async def keep_preview_refs(db: AsyncSession,
     workspace_id: int,
     pipeline_id: int,
     invocation_id: str,
@@ -298,8 +297,8 @@ async def keep_preview_refs(
     ids: set[str] = set()
     collect_ref_ids(rows, ids)
     views = (
-        await uow.read(
-            asset_scripts.check_file_refs, workspace_id, pipeline_id, invocation_id, sorted(ids)
+        await asset_scripts.check_file_refs(
+            db, workspace_id, pipeline_id, invocation_id, sorted(ids)
         )
         if ids
         else []
@@ -310,14 +309,13 @@ async def keep_preview_refs(
         token, hashed, encrypted = _new_share()
         tokens[view.id] = token
         shares[view.id] = (hashed, encrypted)
-    keys = await uow.write(asset_scripts.keep_preview_files, pipeline_id, invocation_id, shares)
+    keys = await asset_scripts.keep_preview_files(db, pipeline_id, invocation_id, shares)
     await _delete_objects(keys)
     refs = {view.id: file_ref(view, share_token=tokens[view.id]) for view in views}
     return _replace_refs(rows, refs) if refs else rows
 
 
-async def resolve_run_refs(
-    uow: DetachedUnitOfWork,
+async def resolve_run_refs(db: AsyncSession,
     workspace_id: int,
     pipeline_id: int,
     invocation_id: str,
@@ -328,8 +326,8 @@ async def resolve_run_refs(
     collect_ref_ids(rows, ids)
     if not ids:
         return rows, []
-    views = await uow.read(
-        asset_scripts.check_file_refs, workspace_id, pipeline_id, invocation_id, sorted(ids)
+    views = await asset_scripts.check_file_refs(
+        db, workspace_id, pipeline_id, invocation_id, sorted(ids)
     )
     refs = {view.id: file_ref(view, share_token="") for view in views}
     return _replace_refs(rows, refs), sorted(ids)
@@ -339,24 +337,26 @@ async def delete_objects(keys: Sequence[str]) -> None:
     await _delete_objects(keys)
 
 
-async def abandon_refs(uow: DetachedUnitOfWork, pipeline_id: int, invocation_id: str) -> None:
-    keys = await uow.write(asset_scripts.abandon_files, pipeline_id, invocation_id)
+async def abandon_refs(db: AsyncSession, pipeline_id: int, invocation_id: str) -> None:
+    keys = await asset_scripts.abandon_files(db, pipeline_id, invocation_id)
     await _delete_objects(keys)
 
 
 # ------------------------------------------------------------------ 过期清理
 
 
-async def cleanup_once(uow: DetachedUnitOfWork, limit: int = 200) -> int:
-    keys = await uow.write(asset_scripts.expire_files, limit)
+async def cleanup_once(db: AsyncSession, limit: int = 200) -> int:
+    keys = await asset_scripts.expire_files(db, limit)
     await _delete_objects(keys)
     return len(keys)
 
 
-async def _cleanup_loop(uow: DetachedUnitOfWork) -> None:
+async def _cleanup_loop() -> None:
     while True:
         try:
-            await cleanup_once(uow)
+            async with AsyncSessionLocal() as db:
+                await cleanup_once(db)
+                await db.commit()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -364,10 +364,10 @@ async def _cleanup_loop(uow: DetachedUnitOfWork) -> None:
         await asyncio.sleep(CLEANUP_SECONDS)
 
 
-def start_file_cleanup(uow: DetachedUnitOfWork) -> None:
+def start_file_cleanup() -> None:
     global _cleanup_task
     if _cleanup_task is None:
-        _cleanup_task = asyncio.create_task(_cleanup_loop(uow), name="pipeline-file-cleanup")
+        _cleanup_task = asyncio.create_task(_cleanup_loop(), name="pipeline-file-cleanup")
 
 
 async def stop_file_cleanup() -> None:

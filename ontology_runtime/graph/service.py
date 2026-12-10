@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
@@ -21,17 +21,17 @@ class ProjectionRows:
     edges: tuple[dict[str, Any], ...]
 
 
-def read_projection_rows(db: Session, ontology_id: int) -> ProjectionRows:
+async def read_projection_rows(db: AsyncSession, ontology_id: int) -> ProjectionRows:
     ontologies = OntologyService(db)
-    ontology = ontologies.get_ontology_by_id(ontology_id)
-    release = ontologies.current_release(ontology)
+    ontology = await ontologies.get_ontology_by_id(ontology_id)
+    release = await ontologies.current_release(ontology)
     if release is None:
         return ProjectionRows(ontology.id, None, (), ())
     data = snap.normalize_snapshot(release.snapshot)
     types = {str(item.get("id")): item for item in data["object_types"]}
     link_types = {str(item.get("id")): item for item in data["link_types"]}
     repo = OntologyRuntimeRepository(db)
-    instances = repo.instances(ontology.id, release.id)
+    instances = await repo.instances(ontology.id, release.id)
     keys = {item.id: item.instance_key for item in instances}
     nodes = tuple(
         {
@@ -50,6 +50,7 @@ def read_projection_rows(db: Session, ontology_id: int) -> ProjectionRows:
         }
         for item in instances
     )
+    links = await repo.links(ontology.id, release.id)
     edges = tuple(
         {
             "link_key": item.link_key,
@@ -58,34 +59,34 @@ def read_projection_rows(db: Session, ontology_id: int) -> ProjectionRows:
             "source": f"{ontology.id}::{keys[item.source_instance_id]}",
             "target": f"{ontology.id}::{keys[item.target_instance_id]}",
         }
-        for item in repo.links(ontology.id, release.id)
+        for item in links
         if item.source_instance_id in keys and item.target_instance_id in keys
     )
     return ProjectionRows(ontology.id, release.id, nodes, edges)
 
 
-def set_projection_status(db: Session, ontology_id: int, status: str, error: str | None) -> None:
-    ontology = OntologyService(db).get_ontology_by_id(ontology_id, for_update=True)
+async def set_projection_status(db: AsyncSession, ontology_id: int, status: str, error: str | None) -> None:
+    ontology = await OntologyService(db).get_ontology_by_id(ontology_id, for_update=True)
     ontology.projection_status = status
     ontology.projection_error = error[:2000] if error else None
 
 
-def begin_resync(db: Session, workspace_id: int, ontology_id: int, user_id: int) -> None:
+async def begin_resync(db: AsyncSession, workspace_id: int, ontology_id: int, user_id: int) -> None:
     """工作区管理员手动重建：置为 projecting 作围栏。"""
-    WorkspaceService(db).require_workspace_role(workspace_id, user_id, {"owner", "admin"})
-    ontology = OntologyService(db).get_ontology(workspace_id, ontology_id, for_update=True)
+    await WorkspaceService(db).require_workspace_role(workspace_id, user_id, {"owner", "admin"})
+    ontology = await OntologyService(db).get_ontology(workspace_id, ontology_id, for_update=True)
     if ontology.projection_status == "projecting":
         raise ontology_error("ontology_projection_not_ready", "图投影正在重建")
     ontology.projection_status = "projecting"
 
 
-def check_projection(
-    db: Session, workspace_id: int, ontology_id: int, admin_user_id: int | None = None
+async def check_projection(
+    db: AsyncSession, workspace_id: int, ontology_id: int, admin_user_id: int | None = None
 ) -> int:
     """/graph 接口的前置检查：投影就绪才可查；admin_user_id 给出时还要求工作区管理员。"""
     if admin_user_id is not None:
-        WorkspaceService(db).require_workspace_role(workspace_id, admin_user_id, {"owner", "admin"})
-    ontology = OntologyService(db).get_ontology(workspace_id, ontology_id)
+        await WorkspaceService(db).require_workspace_role(workspace_id, admin_user_id, {"owner", "admin"})
+    ontology = await OntologyService(db).get_ontology(workspace_id, ontology_id)
     if ontology.projection_status != "ready":
         raise ontology_error("ontology_projection_not_ready")
     return ontology.id

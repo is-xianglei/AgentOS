@@ -6,10 +6,9 @@
 
 from dataclasses import dataclass
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
-from harness.app.uow_port import script_limits
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.schemas import VersionNodeItem
@@ -40,31 +39,30 @@ def neo4j_configured() -> bool:
     return bool(settings.neo4j_uri and settings.neo4j_user and settings.neo4j_password)
 
 
-@script_limits(statement_seconds=300, transaction_seconds=900)
-def promote_version(
-    db: Session,
+async def promote_version(
+    db: AsyncSession,
     workspace_id: int,
     ontology_id: int,
     version_id: int,
     actor_user_id: int,
     values: PromoteRequestValues,
 ) -> PromoteOutcome:
-    require_manager(db, workspace_id, actor_user_id, "只有工作区管理员可以发布")
+    await require_manager(db, workspace_id, actor_user_id, "只有工作区管理员可以发布")
     ontologies = OntologyService(db)
-    ontology = ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+    ontology = await ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
     # 运行态冲突要在写入前、和动作执行同一把锁下再查一次，比对之后不能再有动作改正式数据（同参考）
-    lock_ontology_runtime(db, ontology.id)
-    draft = ontologies.get_version(ontology, version_id, for_update=True)
+    await lock_ontology_runtime(db, ontology.id)
+    draft = await ontologies.get_version(ontology, version_id, for_update=True)
     if draft.node_kind != "draft":
         raise ontology_error("promotion_requires_draft", "只能晋级草稿分支")
     if draft.lifecycle_status != "trial_ready":
         raise ontology_error("trial_ready_required", "只有已通过并冻结的试跑态版本可以发布")
     if ontology.projection_status != "ready":
         raise ontology_error("ontology_projection_not_ready")
-    trial = ontologies.repo.latest_trials([draft.id]).get(draft.id)
+    trial = (await ontologies.repo.latest_trials([draft.id])).get(draft.id)
     if trial is None or trial.id != values.trial_run_id or trial.status != "passed":
         raise ontology_error("trial_run_mismatch", "试跑记录已变化，请刷新后重试")
-    report = impact_report(TrialService(db), ontology, draft)
+    report = await impact_report(TrialService(db), ontology, draft)
     if values.impact_hash != report["impact_hash"]:
         raise ontology_error(
             "impact_hash_mismatch",
@@ -87,18 +85,18 @@ def promote_version(
             f"仍有 {readiness['blocking_count']} 项发布条件未满足",
             {"errors": readiness["errors"]},
         )
-    previous = ontologies.current_release(ontology)
+    previous = await ontologies.current_release(ontology)
     base_snapshot = previous.snapshot if previous is not None else None
     number = next_release_number(
         [
             item.version_number
-            for item in ontologies.repo.list_versions_light(ontology.id)
+            for item in await ontologies.repo.list_versions_light(ontology.id)
             if item.node_kind == "release"
         ]
     )
     now = utc_now()
     frozen = snap.normalize_snapshot(draft.snapshot)
-    release = ontologies.repo.add_version(
+    release = await ontologies.repo.add_version(
         ontology_id=ontology.id,
         version_number=number,
         version_label=(values.version_label or "").strip() or draft.version_label,
@@ -134,7 +132,7 @@ def promote_version(
             "source_dataset_version_id": item.source_dataset_version_id,
             "source": "pipeline",
         }
-        for item in ontologies.repo.trial_objects(trial.id)
+        for item in await ontologies.repo.trial_objects(trial.id)
     ]
     links = [
         {
@@ -145,7 +143,7 @@ def promote_version(
             "properties": dict(item.properties or {}),
             "source_dataset_version_id": item.source_dataset_version_id,
         }
-        for item in ontologies.repo.trial_links(trial.id)
+        for item in await ontologies.repo.trial_links(trial.id)
     ]
     counts = (trial.result or {}).get("counts") or {}
     if len(objects) != int(counts.get("objects", -1)) or len(links) != int(counts.get("links", -1)):
@@ -159,7 +157,7 @@ def promote_version(
         for item in trial.dataset_versions or []
         if item.get("version_id") is not None
     }
-    stats = OntologyRuntimeService(db).activate_release(
+    stats = await OntologyRuntimeService(db).activate_release(
         ontology, release, previous, base_snapshot, objects, links, pins, actor_user_id
     )
     ontology.current_release_id = release.id
@@ -169,10 +167,10 @@ def promote_version(
     if needs_projection:
         ontology.projection_status = "projecting"
         ontology.projection_error = None
-    ontologies.repo.delete_trial_projection(draft.id)
-    db.flush()
+    await ontologies.repo.delete_trial_projection(draft.id)
+    await db.flush()
     return PromoteOutcome(
-        node=ontologies.version_nodes([release])[0],
+        node=(await ontologies.version_nodes([release]))[0],
         ontology_id=ontology.id,
         release_id=release.id,
         needs_projection=needs_projection,

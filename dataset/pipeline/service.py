@@ -1,7 +1,7 @@
 """数据流水线的数据层（docs/data-integration-design.html「D3 数据流水线」）。
 
 只做库表与规则：沙箱执行、MinIO 暂存与 n8n 调用在 dataset/pipeline/actions.py。试运行、校验、发布这类夹着外部
-I/O 的流程拆成「读脚本给上下文 → 动作层 I/O → 写脚本复核并落库」。报错原文照参考项目。
+I/O 的流程拆成「读取操作给上下文 → 动作层 I/O → 写入操作复核并落库」。报错原文照参考项目。
 """
 
 import copy
@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset.models import (
     DatasetWriteLockRecord,
@@ -75,7 +75,7 @@ class PipelineContext:
 
 
 class PipelineService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = PipelineRepository(db)
         self.datasets = DatasetService(db)
@@ -83,38 +83,38 @@ class PipelineService:
 
     # -------------------------------------------------------------- 查找与权限
 
-    def get(
+    async def get(
         self, workspace_id: int, pipeline_id: int, *, for_update: bool = False
     ) -> PipelineRecord:
-        record = self.repo.get(workspace_id, pipeline_id, for_update=for_update)
+        record = await self.repo.get(workspace_id, pipeline_id, for_update=for_update)
         if record is None:
             raise dataset_error("pipeline_not_found", "流水线不存在", {"pipeline_id": pipeline_id})
         return record
 
-    def require_editor(self, workspace_id: int, user_id: int, record: PipelineRecord) -> None:
+    async def require_editor(self, workspace_id: int, user_id: int, record: PipelineRecord) -> None:
         """照参考 pipeline_access_guard：所有者或管理员才能修改（P5）。"""
-        if record.created_by_user_id == user_id or self.datasets.is_manager(workspace_id, user_id):
+        if record.created_by_user_id == user_id or await self.datasets.is_manager(workspace_id, user_id):
             return
         raise dataset_error("dataset_permission_denied", "仅流水线创建者或工作区管理员可以修改")
 
-    def views(self, records: Sequence[PipelineRecord]) -> list[PipelineItem]:
+    async def views(self, records: Sequence[PipelineRecord]) -> list[PipelineItem]:
         ids = [item.id for item in records]
-        targets = self.dataset_repo.curated_by_pipeline(ids)
-        counts = task_counts(self.db, ids)
+        targets = await self.dataset_repo.curated_by_pipeline(ids)
+        counts = await task_counts(self.db, ids)
         return [
-            self.view(item, targets.get(item.id, []), counts.get(item.id, 0)) for item in records
+            await self.view(item, targets.get(item.id, []), counts.get(item.id, 0)) for item in records
         ]
 
-    def view(
+    async def view(
         self,
         record: PipelineRecord,
         targets: Sequence[int] | None = None,
         task_count: int | None = None,
     ) -> PipelineItem:
         if targets is None:
-            targets = self.dataset_repo.curated_by_pipeline([record.id]).get(record.id, [])
+            targets = (await self.dataset_repo.curated_by_pipeline([record.id])).get(record.id, [])
         if task_count is None:
-            task_count = task_counts(self.db, [record.id]).get(record.id, 0)
+            task_count = (await task_counts(self.db, [record.id])).get(record.id, 0)
         return PipelineItem(
             id=record.id,
             name=record.name,
@@ -138,7 +138,7 @@ class PipelineService:
 
     # -------------------------------------------------------------- 列表
 
-    def page(
+    async def page(
         self,
         workspace_id: int,
         *,
@@ -151,7 +151,7 @@ class PipelineService:
         paginated: bool,
     ) -> PipelinePage | list[PipelineItem]:
         if not paginated:
-            records, _ = self.repo.page(
+            records, _ = await self.repo.page(
                 workspace_id,
                 search=search,
                 engine=engine,
@@ -160,8 +160,8 @@ class PipelineService:
                 offset=0,
                 limit=100,
             )
-            return self.views(records)
-        records, total = self.repo.page(
+            return await self.views(records)
+        records, total = await self.repo.page(
             workspace_id,
             search=search,
             engine=engine,
@@ -171,20 +171,20 @@ class PipelineService:
             limit=page_size,
         )
         return PipelinePage(
-            items=self.views(records),
+            items=await self.views(records),
             total=total,
             page=page,
             page_size=page_size,
-            overview=self.overview(workspace_id),
+            overview=await self.overview(workspace_id),
         )
 
-    def overview(self, workspace_id: int) -> PipelineOverview:
+    async def overview(self, workspace_id: int) -> PipelineOverview:
         """全量口径，不受筛选影响；「今日」按上海时区（同参考）。"""
-        active = self.repo.active(workspace_id)
+        active = await self.repo.active(workspace_id)
         today = utc_now().astimezone(_SHANGHAI).date()
         start = datetime.combine(today - timedelta(days=6), datetime.min.time(), tzinfo=_SHANGHAI)
         days = {(today - timedelta(days=offset)).isoformat(): [0, 0] for offset in range(6, -1, -1)}
-        for created_at, status in self.repo.run_days([item.id for item in active], start):
+        for created_at, status in await self.repo.run_days([item.id for item in active], start):
             key = created_at.astimezone(_SHANGHAI).date().isoformat()
             if key in days:
                 days[key][0] += 1
@@ -199,15 +199,15 @@ class PipelineService:
             ],
         )
 
-    def status_counts(self, workspace_id: int) -> dict[str, int]:
+    async def status_counts(self, workspace_id: int) -> dict[str, int]:
         counts: dict[str, int] = {}
-        for item in self.repo.active(workspace_id):
+        for item in await self.repo.active(workspace_id):
             counts[item.status] = counts.get(item.status, 0) + 1
         return counts
 
     # -------------------------------------------------------------- 新建、修改、归档、克隆、启停
 
-    def create(self, workspace_id: int, user_id: int, body: PipelineCreate) -> PipelineItem:
+    async def create(self, workspace_id: int, user_id: int, body: PipelineCreate) -> PipelineItem:
         definition = dict(body.definition or {})
         engine = str(definition.get("engine") or "")
         if engine not in ENGINES:
@@ -215,9 +215,9 @@ class PipelineService:
                 "validation_failed",
                 "仅支持创建 n8n 流水线或 Python 脚本流水线；系统自定义（canvas）流水线已下线。",
             )
-        if self.repo.name_taken(workspace_id, body.name):
+        if await self.repo.name_taken(workspace_id, body.name):
             raise dataset_error("validation_failed", "已存在同名 Pipeline，请更换名称。")
-        record = self.repo.add(
+        record = await self.repo.add(
             PipelineRecord(
                 workspace_id=workspace_id,
                 name=body.name,
@@ -232,13 +232,13 @@ class PipelineService:
                 created_by_user_id=user_id,
             )
         )
-        return self.view(record, [])
+        return await self.view(record, [])
 
-    def update(
+    async def update(
         self, workspace_id: int, user_id: int, pipeline_id: int, body: PipelineUpdate
     ) -> PipelineItem:
-        record = self.get(workspace_id, pipeline_id, for_update=True)
-        self.require_editor(workspace_id, user_id, record)
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
+        await self.require_editor(workspace_id, user_id, record)
         fields = set(body.model_fields_set)
         if record.engine == "n8n":
             blocked = sorted(fields - {"name", "description", "domain", "column_definitions"})
@@ -278,13 +278,13 @@ class PipelineService:
             name = body.name.strip()
             if not name:
                 raise dataset_error("validation_failed", "流水线名称不能为空")
-            if self.repo.name_taken(workspace_id, name, exclude_id=record.id):
+            if await self.repo.name_taken(workspace_id, name, exclude_id=record.id):
                 raise dataset_error("validation_failed", "已存在同名 Pipeline，请更换名称。")
             record.name = name
         self._expire_attestation(record)
         record.updated_at = utc_now()
-        self.db.flush()
-        return self.view(record)
+        await self.db.flush()
+        return await self.view(record)
 
     def _expire_attestation(self, record: PipelineRecord) -> None:
         """契约或执行内容变了，旧校验凭证作废（P3）。"""
@@ -302,17 +302,17 @@ class PipelineService:
         ):
             record.validation_attestation = None
 
-    def archive(self, workspace_id: int, user_id: int, pipeline_id: int) -> ArchiveResult:
-        record = self.get(workspace_id, pipeline_id, for_update=True)
-        self.require_editor(workspace_id, user_id, record)
-        self.ensure_unreferenced(record, "archive")
+    async def archive(self, workspace_id: int, user_id: int, pipeline_id: int) -> ArchiveResult:
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
+        await self.require_editor(workspace_id, user_id, record)
+        await self.ensure_unreferenced(record, "archive")
         record.status = "archived"
         record.enabled = False
         record.updated_at = utc_now()
-        self.db.flush()
+        await self.db.flush()
         return ArchiveResult(status="archived", id=record.id)
 
-    def clone(
+    async def clone(
         self,
         workspace_id: int,
         user_id: int,
@@ -321,8 +321,8 @@ class PipelineService:
         definition: dict[str, Any] | None = None,
     ) -> PipelineItem:
         """克隆为草稿；n8n 由动作层先在远端复制工作流，再传入新名称与新定义。"""
-        source = self.get(workspace_id, pipeline_id)
-        self.require_editor(workspace_id, user_id, source)
+        source = await self.get(workspace_id, pipeline_id)
+        await self.require_editor(workspace_id, user_id, source)
         if source.engine == "n8n" and definition is None:
             raise dataset_error(
                 "conflict",
@@ -333,8 +333,8 @@ class PipelineService:
                 "validation_failed",
                 "仅支持克隆 n8n 流水线或 Python 脚本流水线；该流水线引擎已下线。",
             )
-        name = name or self.clone_name(workspace_id, source.name)
-        record = self.repo.add(
+        name = name or await self.clone_name(workspace_id, source.name)
+        record = await self.repo.add(
             PipelineRecord(
                 workspace_id=workspace_id,
                 name=name,
@@ -352,36 +352,36 @@ class PipelineService:
                 created_by_user_id=user_id,
             )
         )
-        return self.view(record, [])
+        return await self.view(record, [])
 
-    def clone_name(self, workspace_id: int, base: str) -> str:
+    async def clone_name(self, workspace_id: int, base: str) -> str:
         for index in range(1, 100):
             suffix = "_复制" if index == 1 else f"_复制{index}"
             candidate = base[: 200 - len(suffix)] + suffix
-            if not self.repo.name_taken(workspace_id, candidate):
+            if not await self.repo.name_taken(workspace_id, candidate):
                 return candidate
         raise dataset_error("validation_failed", "可用克隆名称已耗尽，请先整理历史副本。")
 
-    def set_enabled(
+    async def set_enabled(
         self, workspace_id: int, user_id: int, pipeline_id: int, enabled: bool
     ) -> PipelineItem:
-        record = self.get(workspace_id, pipeline_id, for_update=True)
-        self.require_editor(workspace_id, user_id, record)
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
+        await self.require_editor(workspace_id, user_id, record)
         if enabled and record.status != "published":
             raise dataset_error(
                 "validation_failed", "只有已发布的流水线才能启用。请先在编辑向导中完成发布。"
             )
         if bool(record.enabled) == enabled:
-            return self.view(record)
-        self.ensure_unreferenced(record, "enable")
+            return await self.view(record)
+        await self.ensure_unreferenced(record, "enable")
         record.enabled = enabled
         record.updated_at = utc_now()
-        self.db.flush()
-        return self.view(record)
+        await self.db.flush()
+        return await self.view(record)
 
-    def ensure_unreferenced(self, record: PipelineRecord, purpose: str) -> None:
+    async def ensure_unreferenced(self, record: PipelineRecord, purpose: str) -> None:
         """被数据任务引用（不区分是否启用）时不能归档、不能切换启用状态（文案照参考）。"""
-        refs = pipeline_task_refs(self.db, record.id)
+        refs = await pipeline_task_refs(self.db, record.id)
         if not refs:
             return
         if purpose == "archive":
@@ -390,12 +390,12 @@ class PipelineService:
 
     # -------------------------------------------------------------- 动作层上下文
 
-    def context(self, workspace_id: int, user_id: int | None, pipeline_id: int) -> PipelineContext:
+    async def context(self, workspace_id: int, user_id: int | None, pipeline_id: int) -> PipelineContext:
         """user_id 为 None 表示只读访问（如分页读试运行结果），否则要求所有者或管理员。"""
-        record = self.get(workspace_id, pipeline_id)
+        record = await self.get(workspace_id, pipeline_id)
         if user_id is not None:
-            self.require_editor(workspace_id, user_id, record)
-        target = self._target(record)
+            await self.require_editor(workspace_id, user_id, record)
+        target = await self._target(record)
         python = dict((record.definition or {}).get("python") or {})
         return PipelineContext(
             pipeline_id=record.id,
@@ -415,10 +415,11 @@ class PipelineService:
             target_columns=target[3],
         )
 
-    def _target(self, record: PipelineRecord) -> tuple[str, bool, tuple[str, ...], tuple[str, ...]]:
+    async def _target(self, record: PipelineRecord) -> tuple[str, bool, tuple[str, ...], tuple[str, ...]]:
         """产物数据集：已有则取其名称、主键与列，否则按参考命名「{流水线名} curated」。"""
-        ids = self.dataset_repo.curated_by_pipeline([record.id]).get(record.id, [])
-        dataset = self.dataset_repo.get(None, ids[0]) if ids else None
+        ids_by_pipeline = await self.dataset_repo.curated_by_pipeline([record.id])
+        ids = ids_by_pipeline.get(record.id, [])
+        dataset = await self.dataset_repo.get(None, ids[0]) if ids else None
         if dataset is None:
             return f"{record.name} curated", False, (), ()
         return (
@@ -428,18 +429,18 @@ class PipelineService:
             tuple(str(item["name"]) for item in dataset.columns or []),
         )
 
-    def record_attestation(
+    async def record_attestation(
         self, workspace_id: int, user_id: int, pipeline_id: int, attestation: dict[str, Any] | None
     ) -> None:
-        record = self.get(workspace_id, pipeline_id, for_update=True)
-        self.require_editor(workspace_id, user_id, record)
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
+        await self.require_editor(workspace_id, user_id, record)
         record.validation_attestation = attestation
 
-    def invalidate_attestation(self, workspace_id: int, pipeline_id: int) -> None:
-        record = self.get(workspace_id, pipeline_id, for_update=True)
+    async def invalidate_attestation(self, workspace_id: int, pipeline_id: int) -> None:
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
         record.validation_attestation = None
 
-    def publish(
+    async def publish(
         self,
         workspace_id: int,
         user_id: int,
@@ -449,8 +450,8 @@ class PipelineService:
         n8n_release: Mapping[str, Any] | None = None,
     ) -> PublishResult:
         """写发布：复核凭证没被并发改动，写版本快照；主键与资产湖不一致只警告（同参考）。"""
-        record = self.get(workspace_id, pipeline_id, for_update=True)
-        self.require_editor(workspace_id, user_id, record)
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
+        await self.require_editor(workspace_id, user_id, record)
         if record.status == "published":
             raise dataset_error("validation_failed", "流水线已是已发布状态。")
         if dict(record.validation_attestation or {}) != dict(expected):
@@ -461,8 +462,9 @@ class PipelineService:
         keys = ",".join(
             contract.primary_keys(contract.normalize_definitions(record.column_definitions))
         )
-        for dataset_id in self.dataset_repo.curated_by_pipeline([record.id]).get(record.id, []):
-            dataset = self.dataset_repo.get(None, dataset_id)
+        curated_by_pipeline = await self.dataset_repo.curated_by_pipeline([record.id])
+        for dataset_id in curated_by_pipeline.get(record.id, []):
+            dataset = await self.dataset_repo.get(None, dataset_id)
             if dataset is not None and keys and dataset.primary_key and dataset.primary_key != keys:
                 warnings.append(
                     f"契约主键（{keys}）与资产湖数据集「{dataset.name}」已固化的主键（{dataset.primary_key}）"
@@ -472,12 +474,12 @@ class PipelineService:
             definition = dict(record.definition or {})
             definition["n8n"] = {**dict(definition.get("n8n") or {}), **dict(n8n_release)}
             record.definition = definition
-        if self.repo.has_published_version(record.id):
+        if await self.repo.has_published_version(record.id):
             record.version = (record.version or 1) + 1
         record.status = "published"
         record.enabled = enable
         record.updated_at = utc_now()
-        self.repo.add(
+        await self.repo.add(
             PipelineVersionRecord(
                 pipeline_id=record.id,
                 version=record.version or 1,
@@ -496,14 +498,14 @@ class PipelineService:
 
     # -------------------------------------------------------------- n8n 工作流互斥
 
-    def acquire_engine_lock(
+    async def acquire_engine_lock(
         self, workspace_id: int, pipeline_id: int, owner: str, stale_seconds: int
     ) -> None:
         """同一 n8n 工作流的预览、发布、启停互斥：锁住流水线行后占用写锁表的 n8n:{workflow_id}。"""
-        record = self.get(workspace_id, pipeline_id, for_update=True)
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
         key = f"n8n:{n8n_workflow_id(record.definition or {}) or record.id}"
         now = utc_now()
-        existing = self.dataset_repo.lock(key)
+        existing = await self.dataset_repo.lock(key)
         if existing is not None:
             if existing.acquired_at > now - timedelta(seconds=stale_seconds):
                 raise dataset_error(
@@ -512,13 +514,13 @@ class PipelineService:
             existing.owner = owner
             existing.acquired_at = now
             return
-        self.dataset_repo.add(DatasetWriteLockRecord(lock_key=key, owner=owner, acquired_at=now))
+        await self.dataset_repo.add(DatasetWriteLockRecord(lock_key=key, owner=owner, acquired_at=now))
 
-    def release_engine_lock(self, workspace_id: int, pipeline_id: int, owner: str) -> None:
-        record = self.repo.get(workspace_id, pipeline_id)
+    async def release_engine_lock(self, workspace_id: int, pipeline_id: int, owner: str) -> None:
+        record = await self.repo.get(workspace_id, pipeline_id)
         if record is not None:
             key = f"n8n:{n8n_workflow_id(record.definition or {}) or record.id}"
-            self.dataset_repo.release_lock(key, owner)
+            await self.dataset_repo.release_lock(key, owner)
 
     # -------------------------------------------------------------- 运行记录
 
@@ -533,20 +535,20 @@ class PipelineService:
             finished_at=record.finished_at,
         )
 
-    def runs(self, workspace_id: int, pipeline_id: int, limit: int) -> list[PipelineRunView]:
-        if self.repo.get(workspace_id, pipeline_id) is None:
+    async def runs(self, workspace_id: int, pipeline_id: int, limit: int) -> list[PipelineRunView]:
+        if await self.repo.get(workspace_id, pipeline_id) is None:
             return []
-        return [self.run_view(item) for item in self.repo.runs(pipeline_id, limit)]
+        return [self.run_view(item) for item in await self.repo.runs(pipeline_id, limit)]
 
-    def run(self, workspace_id: int, run_id: int) -> PipelineRunView:
-        record = self.repo.run(workspace_id, run_id)
+    async def run(self, workspace_id: int, run_id: int) -> PipelineRunView:
+        record = await self.repo.run(workspace_id, run_id)
         if record is None:
             raise dataset_error("run_not_found", "运行记录不存在", {"run_id": run_id})
         return self.run_view(record)
 
     # -------------------------------------------------------------- 脚本
 
-    def save_script(
+    async def save_script(
         self,
         workspace_id: int,
         user_id: int,
@@ -557,8 +559,8 @@ class PipelineService:
         duration_ms: int,
     ) -> PipelineItem:
         """复验通过后保存：写 definition.python、作废校验凭证、冻结一个脚本版本并只留最近 20 版。"""
-        record = self.get(workspace_id, pipeline_id, for_update=True)
-        self.require_editor(workspace_id, user_id, record)
+        record = await self.get(workspace_id, pipeline_id, for_update=True)
+        await self.require_editor(workspace_id, user_id, record)
         if record.status == "published":
             raise dataset_error(
                 "conflict", "流水线已发布，脚本已封版不可修改。如需变更，请新建流水线。"
@@ -572,10 +574,10 @@ class PipelineService:
         record.definition = definition
         record.validation_attestation = None
         record.updated_at = utc_now()
-        self.repo.add(
+        await self.repo.add(
             PipelineScriptVersionRecord(
                 pipeline_id=record.id,
-                version_no=self.repo.max_script_version_no(record.id) + 1,
+                version_no=await self.repo.max_script_version_no(record.id) + 1,
                 script=script,
                 output_columns=list(columns),
                 row_count=row_count,
@@ -584,14 +586,14 @@ class PipelineService:
             )
         )
         now = utc_now()
-        for stale in self.repo.script_versions(record.id)[SCRIPT_VERSION_KEEP:]:
+        for stale in (await self.repo.script_versions(record.id))[SCRIPT_VERSION_KEEP:]:
             stale.is_deleted = True
             stale.deleted_at = now
-        self.db.flush()
-        return self.view(record)
+        await self.db.flush()
+        return await self.view(record)
 
-    def script_versions(self, workspace_id: int, pipeline_id: int) -> ScriptVersionList:
-        record = self.get(workspace_id, pipeline_id)
+    async def script_versions(self, workspace_id: int, pipeline_id: int) -> ScriptVersionList:
+        record = await self.get(workspace_id, pipeline_id)
         if record.engine != "python":
             raise dataset_error("validation_failed", "该流水线不是 Python 脚本流水线。")
         return ScriptVersionList(
@@ -605,7 +607,7 @@ class PipelineService:
                     duration_ms=item.duration_ms,
                     created_at=item.created_at,
                 )
-                for item in self.repo.script_versions(record.id)
+                for item in await self.repo.script_versions(record.id)
             ]
         )
 
@@ -668,8 +670,8 @@ def attestation_complete(attestation: Mapping[str, Any] | None) -> bool:
 # ====================================================================== 脚本
 
 
-def list_pipelines(
-    db: Session,
+async def list_pipelines(
+    db: AsyncSession,
     workspace_id: int,
     search: str,
     engine: str,
@@ -679,7 +681,7 @@ def list_pipelines(
     page_size: int,
     paginated: bool,
 ) -> PipelinePage | list[PipelineItem]:
-    return PipelineService(db).page(
+    return await PipelineService(db).page(
         workspace_id,
         search=search,
         engine=engine,
@@ -691,89 +693,89 @@ def list_pipelines(
     )
 
 
-def pipeline_name_taken(db: Session, workspace_id: int, name: str) -> bool:
-    return PipelineRepository(db).name_taken(workspace_id, name)
+async def pipeline_name_taken(db: AsyncSession, workspace_id: int, name: str) -> bool:
+    return await PipelineRepository(db).name_taken(workspace_id, name)
 
 
-def read_pipeline(db: Session, workspace_id: int, pipeline_id: int) -> PipelineItem:
+async def read_pipeline(db: AsyncSession, workspace_id: int, pipeline_id: int) -> PipelineItem:
     service = PipelineService(db)
-    return service.view(service.get(workspace_id, pipeline_id))
+    return await service.view(await service.get(workspace_id, pipeline_id))
 
 
-def create_pipeline(
-    db: Session, workspace_id: int, user_id: int, body: PipelineCreate
+async def create_pipeline(
+    db: AsyncSession, workspace_id: int, user_id: int, body: PipelineCreate
 ) -> PipelineItem:
-    return PipelineService(db).create(workspace_id, user_id, body)
+    return await PipelineService(db).create(workspace_id, user_id, body)
 
 
-def update_pipeline(
-    db: Session, workspace_id: int, user_id: int, pipeline_id: int, body: PipelineUpdate
+async def update_pipeline(
+    db: AsyncSession, workspace_id: int, user_id: int, pipeline_id: int, body: PipelineUpdate
 ) -> PipelineItem:
-    return PipelineService(db).update(workspace_id, user_id, pipeline_id, body)
+    return await PipelineService(db).update(workspace_id, user_id, pipeline_id, body)
 
 
-def archive_pipeline(
-    db: Session, workspace_id: int, user_id: int, pipeline_id: int
+async def archive_pipeline(
+    db: AsyncSession, workspace_id: int, user_id: int, pipeline_id: int
 ) -> ArchiveResult:
-    return PipelineService(db).archive(workspace_id, user_id, pipeline_id)
+    return await PipelineService(db).archive(workspace_id, user_id, pipeline_id)
 
 
-def clone_pipeline(
-    db: Session,
+async def clone_pipeline(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     pipeline_id: int,
     name: str | None = None,
     definition: dict[str, Any] | None = None,
 ) -> PipelineItem:
-    return PipelineService(db).clone(workspace_id, user_id, pipeline_id, name, definition)
+    return await PipelineService(db).clone(workspace_id, user_id, pipeline_id, name, definition)
 
 
-def next_clone_name(db: Session, workspace_id: int, user_id: int, pipeline_id: int) -> str:
+async def next_clone_name(db: AsyncSession, workspace_id: int, user_id: int, pipeline_id: int) -> str:
     service = PipelineService(db)
-    source = service.get(workspace_id, pipeline_id)
-    service.require_editor(workspace_id, user_id, source)
-    return service.clone_name(workspace_id, source.name)
+    source = await service.get(workspace_id, pipeline_id)
+    await service.require_editor(workspace_id, user_id, source)
+    return await service.clone_name(workspace_id, source.name)
 
 
-def acquire_engine_lock(
-    db: Session, workspace_id: int, pipeline_id: int, owner: str, stale_seconds: int
+async def acquire_engine_lock(
+    db: AsyncSession, workspace_id: int, pipeline_id: int, owner: str, stale_seconds: int
 ) -> None:
-    PipelineService(db).acquire_engine_lock(workspace_id, pipeline_id, owner, stale_seconds)
+    await PipelineService(db).acquire_engine_lock(workspace_id, pipeline_id, owner, stale_seconds)
 
 
-def release_engine_lock(db: Session, workspace_id: int, pipeline_id: int, owner: str) -> None:
-    PipelineService(db).release_engine_lock(workspace_id, pipeline_id, owner)
+async def release_engine_lock(db: AsyncSession, workspace_id: int, pipeline_id: int, owner: str) -> None:
+    await PipelineService(db).release_engine_lock(workspace_id, pipeline_id, owner)
 
 
-def set_pipeline_enabled(
-    db: Session, workspace_id: int, user_id: int, pipeline_id: int, enabled: bool
+async def set_pipeline_enabled(
+    db: AsyncSession, workspace_id: int, user_id: int, pipeline_id: int, enabled: bool
 ) -> PipelineItem:
-    return PipelineService(db).set_enabled(workspace_id, user_id, pipeline_id, enabled)
+    return await PipelineService(db).set_enabled(workspace_id, user_id, pipeline_id, enabled)
 
 
-def read_pipeline_context(
-    db: Session, workspace_id: int, user_id: int | None, pipeline_id: int
+async def read_pipeline_context(
+    db: AsyncSession, workspace_id: int, user_id: int | None, pipeline_id: int
 ) -> PipelineContext:
-    return PipelineService(db).context(workspace_id, user_id, pipeline_id)
+    return await PipelineService(db).context(workspace_id, user_id, pipeline_id)
 
 
-def record_pipeline_attestation(
-    db: Session,
+async def record_pipeline_attestation(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     pipeline_id: int,
     attestation: dict[str, Any] | None,
 ) -> None:
-    PipelineService(db).record_attestation(workspace_id, user_id, pipeline_id, attestation)
+    await PipelineService(db).record_attestation(workspace_id, user_id, pipeline_id, attestation)
 
 
-def invalidate_pipeline_attestation(db: Session, workspace_id: int, pipeline_id: int) -> None:
-    PipelineService(db).invalidate_attestation(workspace_id, pipeline_id)
+async def invalidate_pipeline_attestation(db: AsyncSession, workspace_id: int, pipeline_id: int) -> None:
+    await PipelineService(db).invalidate_attestation(workspace_id, pipeline_id)
 
 
-def publish_pipeline(
-    db: Session,
+async def publish_pipeline(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     pipeline_id: int,
@@ -781,23 +783,23 @@ def publish_pipeline(
     expected: dict[str, Any],
     n8n_release: dict[str, Any] | None = None,
 ) -> PublishResult:
-    return PipelineService(db).publish(
+    return await PipelineService(db).publish(
         workspace_id, user_id, pipeline_id, enable, expected, n8n_release
     )
 
 
-def list_pipeline_runs(
-    db: Session, workspace_id: int, pipeline_id: int, limit: int
+async def list_pipeline_runs(
+    db: AsyncSession, workspace_id: int, pipeline_id: int, limit: int
 ) -> list[PipelineRunView]:
-    return PipelineService(db).runs(workspace_id, pipeline_id, limit)
+    return await PipelineService(db).runs(workspace_id, pipeline_id, limit)
 
 
-def read_pipeline_run(db: Session, workspace_id: int, run_id: int) -> PipelineRunView:
-    return PipelineService(db).run(workspace_id, run_id)
+async def read_pipeline_run(db: AsyncSession, workspace_id: int, run_id: int) -> PipelineRunView:
+    return await PipelineService(db).run(workspace_id, run_id)
 
 
-def save_pipeline_script(
-    db: Session,
+async def save_pipeline_script(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     pipeline_id: int,
@@ -806,22 +808,22 @@ def save_pipeline_script(
     row_count: int,
     duration_ms: int,
 ) -> PipelineItem:
-    return PipelineService(db).save_script(
+    return await PipelineService(db).save_script(
         workspace_id, user_id, pipeline_id, script, columns, row_count, duration_ms
     )
 
 
-def list_script_versions(db: Session, workspace_id: int, pipeline_id: int) -> ScriptVersionList:
-    return PipelineService(db).script_versions(workspace_id, pipeline_id)
+async def list_script_versions(db: AsyncSession, workspace_id: int, pipeline_id: int) -> ScriptVersionList:
+    return await PipelineService(db).script_versions(workspace_id, pipeline_id)
 
 
-def pipeline_status_counts(db: Session, workspace_id: int) -> dict[str, int]:
-    return PipelineService(db).status_counts(workspace_id)
+async def pipeline_status_counts(db: AsyncSession, workspace_id: int) -> dict[str, int]:
+    return await PipelineService(db).status_counts(workspace_id)
 
 
-def check_pipeline_unreferenced(
-    db: Session, workspace_id: int, pipeline_id: int, purpose: str
+async def check_pipeline_unreferenced(
+    db: AsyncSession, workspace_id: int, pipeline_id: int, purpose: str
 ) -> None:
     """动作层在改远端 n8n 状态之前先查任务引用，避免远端已改、本地被拒。"""
     service = PipelineService(db)
-    service.ensure_unreferenced(service.get(workspace_id, pipeline_id), purpose)
+    await service.ensure_unreferenced(await service.get(workspace_id, pipeline_id), purpose)

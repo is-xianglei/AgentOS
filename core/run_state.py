@@ -304,6 +304,7 @@ class TurnState:
     session_id: int | None = None
     status: str | None = None
     cancelled: bool = False
+    attempt: int = 0
     execution_start_offset: int = 0
     run_end: dict[str, Any] | None = None
     last_offset: int = 0
@@ -328,6 +329,7 @@ class TurnState:
             "session_id": self.session_id,
             "status": self.status,
             "cancelled": self.cancelled,
+            "attempt": self.attempt,
             "execution_start_offset": self.execution_start_offset,
             "run_end": self.run_end,
             "last_offset": self.last_offset,
@@ -350,6 +352,7 @@ class TurnState:
             session_id=data.get("session_id"),
             status=data.get("status"),
             cancelled=data.get("cancelled", False),
+            attempt=data.get("attempt", 0),
             execution_start_offset=data.get("execution_start_offset", 0),
             run_end=data.get("run_end"),
             last_offset=data.get("last_offset", 0),
@@ -416,6 +419,7 @@ def _on_run_started(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         session_id=event.get("session_id", state.session_id),
         status="running",
         cancelled=False,
+        attempt=state.attempt + 1,
         run_end=None,
         interaction=None,
         execution_start_offset=event.get("sequence", state.last_offset),
@@ -439,7 +443,13 @@ def _on_run_resumed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         _close(_drop_after(run, _sub_run_watermark(run, lanes, watermark), start))
         for run in state.sub_runs
     )
-    return replace(state, main=_drop_after(state.main, watermark, start), sub_runs=sub_runs)
+    attempt = event.get("attempt")
+    return replace(
+        state,
+        attempt=max(state.attempt, attempt) if isinstance(attempt, int) else state.attempt,
+        main=_drop_after(state.main, watermark, start),
+        sub_runs=sub_runs,
+    )
 
 
 def _sub_run_watermark(run: SubRunState, lanes: Mapping[str, Any], default: int) -> int:

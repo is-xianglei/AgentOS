@@ -5,33 +5,33 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataset.models import PipelineFileAssetRecord
 
 
 class FileAssetRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def add(self, record: Any) -> Any:
+    async def add(self, record: Any) -> Any:
         self.db.add(record)
-        self.db.flush()
+        await self.db.flush()
         return record
 
-    def get(self, asset_id: str, *, for_update: bool = False) -> PipelineFileAssetRecord | None:
+    async def get(self, asset_id: str, *, for_update: bool = False) -> PipelineFileAssetRecord | None:
         stmt = select(PipelineFileAssetRecord).where(PipelineFileAssetRecord.id == asset_id)
         if for_update:
             stmt = stmt.with_for_update()
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def by_ids(self, ids: Sequence[str]) -> list[PipelineFileAssetRecord]:
+    async def by_ids(self, ids: Sequence[str]) -> list[PipelineFileAssetRecord]:
         if not ids:
             return []
         stmt = select(PipelineFileAssetRecord).where(PipelineFileAssetRecord.id.in_(set(ids)))
-        return list(self.db.scalars(stmt.with_for_update()))
+        return list(await self.db.scalars(stmt.with_for_update()))
 
-    def by_key(
+    async def by_key(
         self, pipeline_id: int, invocation_id: str, idempotency_key: str
     ) -> PipelineFileAssetRecord | None:
         stmt = select(PipelineFileAssetRecord).where(
@@ -39,15 +39,15 @@ class FileAssetRepository:
             PipelineFileAssetRecord.invocation_id == invocation_id,
             PipelineFileAssetRecord.idempotency_key == idempotency_key,
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def by_share(self, token_hash: str) -> PipelineFileAssetRecord | None:
+    async def by_share(self, token_hash: str) -> PipelineFileAssetRecord | None:
         stmt = select(PipelineFileAssetRecord).where(
             PipelineFileAssetRecord.share_token_hash == token_hash
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def ready_in_invocation(
+    async def ready_in_invocation(
         self, pipeline_id: int, invocation_id: str
     ) -> list[PipelineFileAssetRecord]:
         stmt = select(PipelineFileAssetRecord).where(
@@ -55,9 +55,9 @@ class FileAssetRepository:
             PipelineFileAssetRecord.invocation_id == invocation_id,
             PipelineFileAssetRecord.status == "ready",
         )
-        return list(self.db.scalars(stmt.with_for_update()))
+        return list(await self.db.scalars(stmt.with_for_update()))
 
-    def expired(self, now: datetime, limit: int) -> list[PipelineFileAssetRecord]:
+    async def expired(self, now: datetime, limit: int) -> list[PipelineFileAssetRecord]:
         stmt = (
             select(PipelineFileAssetRecord)
             .where(
@@ -69,4 +69,4 @@ class FileAssetRepository:
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))

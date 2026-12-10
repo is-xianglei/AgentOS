@@ -1,6 +1,6 @@
 """事实流写入：只追加；同一 (subject_key, kind, property_name) 链内 seq 递增、supersedes_id 指向前一条。
 
-seq 与 supersedes_id 在持有本体运行锁时计算（D8）：写脚本先调 lock_ontology_runtime，再成批取各链的
+seq 与 supersedes_id 在持有本体运行锁时计算（D8）：写入操作先调 lock_ontology_runtime，再成批取各链的
 最新一条，内存里推进，最后一条 INSERT 写入。
 """
 
@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import func, insert, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology_runtime.models import OntologyFactRecord
 
@@ -18,9 +18,9 @@ from ontology_runtime.models import OntologyFactRecord
 _LOCK_NAMESPACE = 0x0A70 << 48
 
 
-def lock_ontology_runtime(db: Session, ontology_id: int) -> None:
+async def lock_ontology_runtime(db: AsyncSession, ontology_id: int) -> None:
     """事务级 advisory 锁：同一本体的运行态写串行化，提交或回滚即释放。"""
-    db.execute(
+    await db.execute(
         text("SELECT pg_advisory_xact_lock(:key)"), {"key": _LOCK_NAMESPACE + int(ontology_id)}
     )
 
@@ -45,7 +45,7 @@ class FactDraft:
 class FactWriter:
     """收集一个事务要写的事实，flush 时一次计算链并写入。"""
 
-    db: Session
+    db: AsyncSession
     ontology_id: int
     release_id: int | None
     recorded_at: datetime | None = None
@@ -57,7 +57,7 @@ class FactWriter:
     def extend(self, drafts: Iterable[FactDraft]) -> None:
         self.drafts.extend(drafts)
 
-    def _heads(self, subjects: Sequence[str]) -> dict[tuple[str, str, str], tuple[int, int]]:
+    async def _heads(self, subjects: Sequence[str]) -> dict[tuple[str, str, str], tuple[int, int]]:
         heads: dict[tuple[str, str, str], tuple[int, int]] = {}
         for start in range(0, len(subjects), 1000):
             chunk = subjects[start : start + 1000]
@@ -79,15 +79,15 @@ class FactWriter:
                     OntologyFactRecord.property_name,
                 )
             )
-            for row in self.db.execute(ranked):
+            for row in await self.db.execute(ranked):
                 heads[(row.subject_key, row.kind, row.property_name)] = (int(row.seq), int(row.id))
         return heads
 
-    def flush(self) -> int:
+    async def flush(self) -> int:
         if not self.drafts:
             return 0
         subjects = sorted({draft.subject_key for draft in self.drafts})
-        heads = self._heads(subjects)
+        heads = await self._heads(subjects)
         rows: list[dict[str, Any]] = []
         for draft in self.drafts:
             chain = (draft.subject_key, draft.kind, draft.property_name)
@@ -117,7 +117,7 @@ class FactWriter:
             heads[chain] = (seq + 1, previous)  # type: ignore[assignment]
         count = 0
         for start in range(0, len(rows), 1000):
-            result = self.db.execute(
+            result = await self.db.execute(
                 insert(OntologyFactRecord).returning(OntologyFactRecord.id),
                 rows[start : start + 1000],
             )

@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from core.events import RuntimeEvent
@@ -30,53 +30,53 @@ class TaskClaim:
 
 
 class TaskService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         """初始化任务服务依赖。
 
-        数据层不持有事件总线：写入方法把全量快照事件交回，由调用方发出（docs/short-transaction-design.md §5.5）。
+        数据层不持有事件总线：写入方法把全量快照事件交回，由调用方发出。
         """
         self.db = db
         self.repo = TaskRepository(db)
 
-    def snapshot_event(self, session_id: int, reason: str | None = None) -> RuntimeEvent:
+    async def snapshot_event(self, session_id: int, reason: str | None = None) -> RuntimeEvent:
         """拉当前 session 全量任务，构造一帧 task_snapshot 事件。
 
         读取的是当前事务内的数据（可能未 commit），与主循环回合末尾的落库一致；
         若该回合后续异常回滚，前端会先看到一个乐观快照，由下次操作或首帧 baseline 自愈。
         """
-        tasks: list[TaskRecord] = self.repo.list_by_session(session_id)
+        tasks: list[TaskRecord] = await self.repo.list_by_session(session_id)
         payload = [TaskResponse.model_validate(t).model_dump(mode="json") for t in tasks]
         return RuntimeEvent.task_snapshot(session_id, payload, reason)
 
-    def list_by_session(self, session_id: int) -> list[TaskRecord]:
+    async def list_by_session(self, session_id: int) -> list[TaskRecord]:
         """查询指定会话下的任务列表。"""
-        SessionService(self.db).get_required(session_id)
-        return self.repo.list_by_session(session_id)
+        await SessionService(self.db).get_required(session_id)
+        return await self.repo.list_by_session(session_id)
 
-    def get(self, session_id: int, task_id: int) -> TaskRecord | None:
+    async def get(self, session_id: int, task_id: int) -> TaskRecord | None:
         """按会话读取单个任务。
 
         任务工具和其他跨域调用统一通过本 Service 访问任务表，避免绕过会话校验
         直接触碰 ``TaskRepository``。
         """
-        SessionService(self.db).get_required(session_id)
-        return self.repo.get(session_id, task_id)
+        await SessionService(self.db).get_required(session_id)
+        return await self.repo.get(session_id, task_id)
 
-    def list_by_session_for_user(
+    async def list_by_session_for_user(
         self,
         session_id: int,
         user_id: int,
         workspace_id: int,
     ) -> list[TaskRecord]:
         """按会话读取权限查询任务，供 HTTP API 使用。"""
-        SessionService(self.db).require_read_access(
+        await SessionService(self.db).require_read_access(
             session_id,
             user_id,
             workspace_id,
         )
-        return self.repo.list_by_session(session_id)
+        return await self.repo.list_by_session(session_id)
 
-    def create(
+    async def create(
         self,
         session_id: int,
         subject: str,
@@ -85,21 +85,21 @@ class TaskService:
         blocked_by: list[int] | None = None,
     ) -> TaskChange:
         """创建任务，初始状态固定为 pending；连同创建后的全量快照事件一起交回。"""
-        SessionService(self.db).get_required(session_id)
+        await SessionService(self.db).get_required(session_id)
         self._validate_status("pending")
-        normalized_blocked_by: list[int] = self._validate_blocked_by(
+        normalized_blocked_by: list[int] = await self._validate_blocked_by(
             session_id, blocked_by or []
         )
-        task: TaskRecord = self.repo.create(
+        task: TaskRecord = await self.repo.create(
             session_id=session_id,
             subject=subject,
             description=description,
             owner=owner,
             blocked_by=normalized_blocked_by,
         )
-        return TaskChange(task, self.snapshot_event(session_id, "created"))
+        return TaskChange(task, await self.snapshot_event(session_id, "created"))
 
-    def update(
+    async def update(
         self,
         session_id: int,
         task_id: int,
@@ -115,8 +115,8 @@ class TaskService:
 
         连同更新后的全量快照事件一起交回。
         """
-        SessionService(self.db).get_required(session_id)
-        task = self.repo.get(session_id, task_id)
+        await SessionService(self.db).get_required(session_id)
+        task = await self.repo.get(session_id, task_id)
         if task is None:
             raise AgentException.message("任务不存在")
         if status is not None:
@@ -128,12 +128,12 @@ class TaskService:
             remove=remove_blocked_by,
         )
         if normalized_blocked_by is not None:
-            normalized_blocked_by = self._validate_blocked_by(
+            normalized_blocked_by = await self._validate_blocked_by(
                 session_id,
                 normalized_blocked_by,
                 current_task_id=task_id,
             )
-        updated: TaskRecord = self.repo.update(
+        updated: TaskRecord = await self.repo.update(
             task,
             subject=subject,
             description=description,
@@ -142,30 +142,30 @@ class TaskService:
             blocked_by=normalized_blocked_by,
         )
         if status == "completed":
-            self.repo.remove_blocker_from_others(session_id, task_id)
+            await self.repo.remove_blocker_from_others(session_id, task_id)
         # 级联解锁后再拉快照:被摘除 blocker 的下游任务的新 blocked_by 天然进快照。
-        return TaskChange(updated, self.snapshot_event(session_id, "updated"))
+        return TaskChange(updated, await self.snapshot_event(session_id, "updated"))
 
     # ----- 任务认领(多实例安全) -----
     # 供 team 域子代理认领任务;跨域调用一律经本 service,不暴露 repository。
 
-    def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
+    async def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
         """查本会话可认领的任务: 待处理、无负责人、无阻塞。"""
-        SessionService(self.db).get_required(session_id)
-        return self.repo.list_claimable_tasks(session_id)
+        await SessionService(self.db).get_required(session_id)
+        return await self.repo.list_claimable_tasks(session_id)
 
-    def claim_task(self, session_id: int, task_id: int, owner: str) -> TaskClaim:
+    async def claim_task(self, session_id: int, task_id: int, owner: str) -> TaskClaim:
         """以条件 UPDATE 认领任务,返回是否成功与原因。
 
         并发下多个子代理可能同时抢同一条,失败方拿到 (False, "unavailable"),
         由调用方跳过即可,不视为错误。
         认领成功会把状态推进到 in_progress,故与 update() 一致交回一帧快照事件;失败不改数据,不带快照。
         """
-        SessionService(self.db).get_required(session_id)
-        claimed, reason = self.repo.claim_task(session_id, task_id, owner)
+        await SessionService(self.db).get_required(session_id)
+        claimed, reason = await self.repo.claim_task(session_id, task_id, owner)
         if not claimed:
             return TaskClaim(claimed, reason)
-        return TaskClaim(claimed, reason, self.snapshot_event(session_id, "claimed"))
+        return TaskClaim(claimed, reason, await self.snapshot_event(session_id, "claimed"))
 
     def _validate_status(self, status: str) -> None:
         """校验任务状态是否合法。"""
@@ -193,7 +193,7 @@ class TaskService:
             base = [item for item in base if item not in removal]
         return base
 
-    def _validate_blocked_by(
+    async def _validate_blocked_by(
         self,
         session_id: int,
         blocked_by: list[int],
@@ -203,7 +203,7 @@ class TaskService:
         normalized = sorted(set(blocked_by))
         if current_task_id is not None and current_task_id in normalized:
             raise AgentException.message("任务不能阻塞自己")
-        found_tasks = self.repo.get_many(session_id, normalized)
+        found_tasks = await self.repo.get_many(session_id, normalized)
         existing = {task.id for task in found_tasks}
         missing = [task_id for task_id in normalized if task_id not in existing]
         if missing:
@@ -211,15 +211,15 @@ class TaskService:
         return normalized
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
-def list_session_tasks(
-    db: Session,
+async def list_session_tasks(
+    db: AsyncSession,
     session_id: int,
     user_id: int,
     workspace_id: int,
 ) -> list[TaskResponse]:
     """可读会话的全部任务。"""
-    tasks = TaskService(db).list_by_session_for_user(session_id, user_id, workspace_id)
+    tasks = await TaskService(db).list_by_session_for_user(session_id, user_id, workspace_id)
     return [TaskResponse.model_validate(item) for item in tasks]
