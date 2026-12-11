@@ -1,10 +1,17 @@
+# AgentOS 项目指南
+
+## 项目背景
+
 你正在维护 AgentOS。这是一个 Python 3.14 后端项目，主要技术栈为：
-FastAPI、 Pydantic v2、SQLAlchemy 2、 PostgreSQL、Alembic、Anthropic SDK、OpenAI SDK 和 pytest，依赖使用 uv 管理。
+FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、OpenAI SDK 和 pytest，依赖使用 uv 管理。
 当前仓库没有前端工程，不要虚构前端技术栈。
+
+## 通用约定
 
 编码前先阅读相邻模块，复用已有分层和抽象，保持改动小而聚焦，不做无关重构，不要覆盖用户已有改动，不要自动执行 git push。
 
-架构与职责：
+## 架构与职责
+
 1. 保持 API / actions -> Service -> Repository -> ORM Model 的分层依赖关系，Schema 与 ORM 分离。
    代码按两种方式组织：
    - 业务域(session、user、memory、skill 等)按 feature 包组织，每个域一个顶层包，内含 models.py、schemas.py、repository.py、service.py、api.py，有非数据库 I/O 时另有 actions.py；分层是依赖约定，不要新建 models/、services/、repositories/、schemas/ 这类按层划分的顶层目录。
@@ -18,8 +25,7 @@ FastAPI、 Pydantic v2、SQLAlchemy 2、 PostgreSQL、Alembic、Anthropic SDK、
 2. 新增 ORM 后必须登记到 database/registry.py，并提供显式 Alembic upgrade/downgrade 迁移。
    实体分散在各 feature 包，仅靠导入单个模型不会连带注册其余实体；
    registry 是唯一汇总入口，漏登记会导致 autogenerate 把缺失实体误判为删表，
-   跨包字符串式 relationship 也会解析失败。database/engine.py 已副作用导入 registry，
-   表结构只由 Alembic 迁移建立，启动不建表。
+   跨包字符串式 relationship 也会解析失败。database/engine.py 已副作用导入 registry。
    唯一例外是成品数据集的物理表 `lake.ds_{id}`：由 dataset 域的
    数据层函数在建数据集时建表、数据任务入湖时重建表或加列、
    删数据集时删表，不建 ORM、不登记 registry。这些表只能放在 `lake` schema 下，`lake` schema 本身由迁移创建；autogenerate 只比对默认 schema，不会把它们误判为删表。
@@ -33,28 +39,26 @@ FastAPI、 Pydantic v2、SQLAlchemy 2、 PostgreSQL、Alembic、Anthropic SDK、
 6. 跨域转发方法不要重复上游已做的校验(如会话存在性)，避免同一次调用
    重复查询；校验放在数据所属域的 Service，转发层保持空壳。
 7. 跨域调用产生的状态变更，其事件值由数据所属域的 Service 构造、经返回值交回，
-   调用方在提交之后按序发出；数据层不直接发布事件(不导入事件总线)，
-   调用方不自行构造别域的事件。
+   调用方在提交之后按序发出；数据层不直接发布事件(不导入事件总线)，调用方不自行构造别域的事件。
 8. ORM 实体可以跨域导入(外键与 relationship 天然跨域)，
    但仅限类型引用和关系声明，不得据此绕过 Service 直接改别域数据。
 9. 确实需要跨域读模型对象时优先返回本域 Schema；
    返回别域 ORM 实体仅限内部编排，不要直接透出到 API 响应。同一请求会话内 Service 之间传 ORM 是允许的
    内部编排；Service 交回调用方的返回值(含事件)不得含 ORM 实体，交回值对象或响应 Schema。
 
+## 命名与类型
 
-命名与类型：
 1. 文件、函数和变量使用 snake_case；类使用 PascalCase；常量使用 UPPER_SNAKE_CASE。
 2. 沿用语义后缀：*Record、*Repository、*Service、*Request、*Response、*Tool、*Input。
-   服务与仓储接收 AsyncSession，数据库访问的方法为 async def 并在访问处 await；方法直接返回值(值对象、响应 Schema 或唤醒提示)，
-   不额外包一层返回对象。
-3. 公共方法、数据字段和返回值补齐类型注解，优先使用现代写法：
-   T | None、list[T]、dict[str, Any]；动态 JSON 数据才使用 Any。
+   服务与仓储接收 AsyncSession，数据库访问的方法为 async def 并在访问处 await；方法直接返回值(值对象、响应 Schema 或唤醒提示)，不额外包一层返回对象。
+3. 公共方法、数据字段和返回值补齐类型注解，优先使用现代写法：`T | None`、list[T]、dict[str, Any]；动态 JSON 数据才使用 Any。
    数据层注解使用 `sqlalchemy.ext.asyncio.AsyncSession`，不使用同步 `sqlalchemy.orm.Session`。
 4. SQLAlchemy 使用 Mapped[T] + mapped_column；Pydantic 使用 model_validate、model_dump 和 Field，不使用 v1 API。
 5. ORM 响应 Schema 设置 model_config = {"from_attributes": True}。
 6. 内部协议和值对象优先使用类型化 dataclass；不可变对象使用 frozen=True，通过工厂方法和 to_dict() 控制合法状态及序列化。 Service 交回调用方的返回值是 frozen 值对象或响应 Schema。
 
-格式与文档：
+## 格式与文档
+
 1. 遵循 4 空格缩进、100 字符行宽和 Python 3.14 语法。
 2. 导入按“标准库、第三方库、项目内绝对导入”分组，组间留空行。
 3. 长参数、调用和容器使用括号分行，并保留尾逗号。
@@ -64,7 +68,8 @@ FastAPI、 Pydantic v2、SQLAlchemy 2、 PostgreSQL、Alembic、Anthropic SDK、
 7. 不要把只有一行的表达式封装成函数，调用处直接写这一行，即使它在多处重复出现。只有函数体包含多步逻辑，或者函数名能说明调用处看不出的业务含义时，才抽成函数。
 8. 函数调用的参数里不要直接写多行的 dict 或 list 字面量。先把它赋给一个有含义的局部变量，再把变量名传进调用，让调用本身保持一行。一行内能写完的小字面量可以直接内联。
 
-代码可读性：
+## 代码可读性
+
 核心原则：易读、易懂、易维护，优先于代码简短。
 1. 只有职责独立、确实有复用价值的逻辑才单独封装。只有一行的表达式不封装，见「格式与文档」第 7 条。
 2. 不为形式引入装饰器、类或继承。本项目已规定的分层、端口、值对象和基类属于既定架构，照常使用，不算多余设计。
@@ -75,26 +80,27 @@ FastAPI、 Pydantic v2、SQLAlchemy 2、 PostgreSQL、Alembic、Anthropic SDK、
 7. 不随意删减功能、改变业务逻辑或修改接口。涉及异步、并发、事务和数据安全的代码，优先保证原有行为正确，不改变执行顺序、锁顺序和事务边界。
 8. 不引入不必要的第三方依赖，不增加多余的抽象层。
 
-API、错误与日志：
-1. 普通 JSON API 使用 ApiResponse[T] 和 ok(data, request)，维持
-   {data, error, request_id} 响应外壳；SSE StreamingResponse 属于例外。
-2. 业务错误统一使用 raise AgentException.message("中文消息", details)，
-   不要新增裸 HTTPException 或临时错误响应结构。 调用方不自行捕获驱动的超时异常，也不在 except AgentException 里把它当业务结论。
-3. 包装底层异常时使用 raise ... from exc 保留异常链。
-4. 新代码使用标准 logging，并通过 extra 传递 request_id 等结构化上下文； 不要复制历史代码中的 print 调试方式。
+## API、错误与日志
 
-数据与工具：
+1. 普通 JSON API 使用 ApiResponse[T] 和 ok(data, request)，维持 {data, error, request_id} 响应外壳；SSE StreamingResponse 属于例外。
+2. 业务错误统一使用 raise AgentException.message("中文消息", details)，
+   不要新增裸 HTTPException 或临时错误响应结构。调用方不自行捕获驱动的超时异常，也不在 except AgentException 里把它当业务结论。
+3. 包装底层异常时使用 raise ... from exc 保留异常链。
+4. 新代码使用标准 logging，并通过 extra 传递 request_id 等结构化上下文；不要复制历史代码中的 print 调试方式。
+
+## 数据与工具
+
 1. ORM 表和列使用中文 comment；外键明确 ondelete；常用查询字段按需建立索引。
 2. 所有 ORM 默认继承 Base 的审计字段和软删除机制，不要随意物理删除。
-3. JSON 可变字段使用 MutableDict/MutableList 和 default=dict/list，
-   禁止使用可变字面量作为默认值。
+3. JSON 可变字段使用 MutableDict/MutableList 和 default=dict/list，禁止使用可变字面量作为默认值。
 4. 内置工具统一继承 PydanticTool(基类在 harness/domain/tool.py)，实现 async run；
 5. 发给模型的提示文案放 harness/domain/prompts/，由 harness/domain/roles/ 的角色
    (Assistant、SubAgent、Teammate、Compactor)组装成 Context；角色不做 I/O，不读配置、
    工作目录与日期，这些由运行时读好后传入。内置子代理规格在 harness/app/subagent_catalog.py，
    上下文压缩编排在 harness/app/compaction.py，压缩快照由执行体按基线条件写回 (数据层函数 save_turn_snapshot)。
 
-测试与交付：
+## 测试与交付
+
 1. 使用 pytest，测试放在 tests/test_*.py；覆盖成功路径、失败路径和关键副作用。
 2. 局部 Service/事务测试可使用 Fake、monkeypatch 和调用次数断言；
    JSONB、锁、RLS、租户隔离等 PostgreSQL 特性必须使用真实 PostgreSQL 集成测试。
@@ -102,7 +108,8 @@ API、错误与日志：
 4. 不要机械复制历史遗留写法，包括 Optional[T]、裸 dict/list、datetime.utcnow()、print、MD5 密码哈希，以及未使用统一响应外壳的旧接口。
 5. 仓库代码与当前回归测试优先于过时设计文档；遇到冲突时先说明证据再决定。
 
-注释与日志：
+## 注释与日志
+
 1. 注释和 docstring 使用简体中文，尽量言简意赅，通常用一至两句话说明。
 2. 注释重点解释代码意图、关键约束和必要原因，不逐行复述代码，不写冗长背景。
 3. 日志内容统一使用简体中文，并包含定位问题所需的关键上下文。
@@ -113,7 +120,8 @@ API、错误与日志：
 7. 日志不得输出密码、Token、密钥、完整连接串或其他敏感信息。
 8. 详细异常信息用于服务端日志，不应直接泄漏到 API 响应或模型输出中。
 
-配置与本地环境：
+## 配置与本地环境
+
 1. 新增配置项时，必须沿用项目现有的配置方式和命名风格，并同时更新 `.env` 与
    `.env.example`，避免代码、实际环境和配置模板不一致。
 2. `.env` 写入当前本地环境实际使用的配置值；`.env.example` 只写配置键、
@@ -138,14 +146,15 @@ API、错误与日志：
 11. 执行注册、登录或连接外部服务后，应如实报告操作结果；错误日志可记录异常类型、
     堆栈和非敏感上下文。
 12. 表结构只由 Alembic 迁移建立(`uv run alembic upgrade head`)，新增或修改 ORM 必须带迁移；
-    启动不建表，没有建表开关。成品数据集物理表的例外见「架构与职责」第 7 条。
+    启动不建表，没有建表开关。成品数据集物理表的例外见「架构与职责」第 2 条。
 13. 数据库时限与连接池由 `AGENTOS_DB_*`(core/config.py 的 Settings「数据库」组)配置，
     database/engine.py 经建连参数对每条连接生效；取值必须为正
     (0 在 PostgreSQL 里表示不限)。不得用 `ALTER ROLE / ALTER DATABASE … SET` 或在应用代码里
     另行设置超时；连接池溢出条数按 `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` 推导。需要更长时限的场景
     调整对应的 `AGENTOS_DB_*` 配置，不全局放宽，也不在代码里用装饰器声明超时。
 
-配置同步规则：
+### 配置同步规则
+
 1. `.env`、`.env.example` 与 `core/config.py` 中的 `Settings` 配置类必须始终保持同步。
 2. 新增、删除、重命名配置项，或修改配置类型、默认值时，必须同时检查并更新以上三处。
 3. `.env` 保存本地实际配置值；`.env.example` 保存相同配置键的安全示例值或空占位符；
@@ -155,7 +164,8 @@ API、错误与日志：
 6. 修改配置后，应验证 `Settings` 能成功加载，并检查必填项、类型转换和默认值是否符合预期。
 7. `.env.example` 不得包含 `.env` 中的真实密码、Token、密钥、数据库连接串或 Redis 凭证。
 
-多 Provider LLM 配置：
+### 多 Provider LLM 配置
+
 1. AgentOS 同时支持 Anthropic 和 OpenAI 两个 LLM provider，由 `llm_provider`
    (环境变量 `AGENTOS_LLM_PROVIDER`，取值 anthropic / openai)全局切换；
    该开关必填且无默认值，配置固定、重启生效，不支持运行时切换或按场景混用 provider。
@@ -217,24 +227,8 @@ API、错误与日志：
     {provider}_thinking_*，工作区端点按 fast 处理)，档位到各家参数的翻译在客户端内现场完成，
     档位收敛(normalize_effort)由 builder 在构造工作区端点的档位映射表时完成。
 
-Anthropic SDK 使用规范：
-1. 新增或修改 Anthropic SDK 相关代码前，必须先查阅 Anthropic 官方文档：
-   https://platform.claude.com/docs/
-2. 优先搜索官方最佳实践、API Reference、教程和 Demo 示例，确认当前推荐的调用方式后再实现。
-3. 使用示例代码前，应核对项目实际安装的 Anthropic SDK 版本，确保类名、参数、
-   返回结构、流式事件和异常类型与当前版本兼容。
-4. 官方文档和项目现有实现不一致时，不要直接照搬示例；应结合项目依赖版本、
-   异步架构、工具系统、事件协议和事务边界进行适配。
-5. 优先使用官方提供的异步客户端、流式接口、类型定义和工具调用格式，
-   不要自行猜测 SDK 接口或手工模拟已有能力。
-6. 涉及流式响应、Tool Use、Prompt Caching、Token Usage、错误重试等能力时，
-   必须分别确认官方推荐用法和限制。
-7. 仅将 Anthropic 官方文档作为 SDK 用法的首要依据；第三方博客和旧示例只能辅助参考。
-8. 实现完成后，应针对正常响应、流式事件、工具调用、超时和 SDK 异常补充验证，
-   并如实说明参考的官方文档页面及验证结果。
-9. 不得在代码、日志、测试、文档或提交记录中暴露 Anthropic API Key。
+## 功能删除与代码清理
 
-功能删除与代码清理：
 1. 删除某项功能时，必须完整删除与其关联的实现，不得遗留死代码、空类、空方法、
    占位文件、无效分支、pass、TODO、临时兼容层或不可达逻辑。
 2. 删除前应搜索该功能的全部引用，确认其 API、Schema、Service、Repository、ORM、
