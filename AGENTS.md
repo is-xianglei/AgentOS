@@ -12,39 +12,66 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
 
 ## 架构与职责
 
-1. 保持 API / actions -> Service -> Repository -> ORM Model 的分层依赖关系，Schema 与 ORM 分离。
-   代码按两种方式组织：
-   - 业务域(session、user、memory、skill 等)按 feature 包组织，每个域一个顶层包，内含 models.py、schemas.py、repository.py、service.py、api.py，有非数据库 I/O 时另有 actions.py；分层是依赖约定，不要新建 models/、services/、repositories/、schemas/ 这类按层划分的顶层目录。
-   - Agent 核心在 harness/ 内按层分包，依赖方向为 adapters → app → domain，外加组装根：
-     - harness/domain(领域层)：系统语言，消息、Context、工具、审核结论等值类型与角色，纯逻辑、不做 I/O；新的值类型和纯规则放这里。
-     - harness/app(应用层)：声明端口并编排流程(ReAct 循环、AgentService、ToolSet)；新的端口和不依赖具体实现的编排放这里。
-     - harness/adapters(适配层)：端口的具体实现(模型 SDK、内置工具、审核规则链、内置记忆)；对接外部系统的新实现放这里。
-     - harness/bootstrap.py(组装根)：唯一实例化适配器、把实现接到运行时上的地方。
-     runtime/ 是 Agent 运行时的编排层(循环策略、子代理、Workflow、后台执行与租约)，不借用请求的数据库会话，只认端口与服务；后台执行各自开会话。
+### 分层与模块职责
 
-2. 新增 ORM 后必须登记到 database/registry.py，并提供显式 Alembic upgrade/downgrade 迁移。
-   实体分散在各 feature 包，仅靠导入单个模型不会连带注册其余实体；
-   registry 是唯一汇总入口，漏登记会导致 autogenerate 把缺失实体误判为删表，
-   跨包字符串式 relationship 也会解析失败。database/engine.py 已副作用导入 registry。
-   唯一例外是成品数据集的物理表 `lake.ds_{id}`：由 dataset 域的
-   数据层函数在建数据集时建表、数据任务入湖时重建表或加列、
-   删数据集时删表，不建 ORM、不登记 registry。这些表只能放在 `lake` schema 下，`lake` schema 本身由迁移创建；autogenerate 只比对默认 schema，不会把它们误判为删表。
-   除此之外不得在运行时执行 DDL。
-3. feature 包之间只允许 Service 调 Service，不得跨域直接使用别的域的
-   Repository 或自行拼写别域表的 SQL；本域 Service 才能访问本域 Repository。
-4. 需要读写别域数据时，在数据所属域的 Service 上补公开方法，由该域负责
-   参数校验、业务规则和事务内的副作用；调用方只做转发，不重复实现规则。
-5. 判断归属看表的所有者：操作哪张表就归哪个域，不看谁先需要这个功能。
-   例如任务认领由 team 域触发，但 tasks 表属 task 域，方法就应放在 task 域。
-6. 跨域转发方法不要重复上游已做的校验(如会话存在性)，避免同一次调用
-   重复查询；校验放在数据所属域的 Service，转发层保持空壳。
-7. 跨域调用产生的状态变更，其事件值由数据所属域的 Service 构造、经返回值交回，
-   调用方在提交之后按序发出；数据层不直接发布事件(不导入事件总线)，调用方不自行构造别域的事件。
-8. ORM 实体可以跨域导入(外键与 relationship 天然跨域)，
-   但仅限类型引用和关系声明，不得据此绕过 Service 直接改别域数据。
-9. 确实需要跨域读模型对象时优先返回本域 Schema；
-   返回别域 ORM 实体仅限内部编排，不要直接透出到 API 响应。同一请求会话内 Service 之间传 ORM 是允许的
-   内部编排；Service 交回调用方的返回值(含事件)不得含 ORM 实体，交回值对象或响应 Schema。
+- 保持 `API / actions → Service → Repository → ORM Model` 的依赖方向，并分离
+  Schema 与 ORM。
+- 业务域(session、user、memory、skill 等)按 feature 包组织，每个域一个顶层包。
+  包含 `models.py`、`schemas.py`、`repository.py`、`service.py` 和 `api.py`。
+  有非数据库 I/O 时再设 `actions.py`。分层是依赖约定，不要新建 `models/`、
+  `services/`、`repositories/`、`schemas/` 这类按层划分的顶层目录。
+- Agent 核心在 `harness/` 内按层分包，依赖方向为 `adapters → app → domain`，
+  并由组装根连接实现。
+  - `harness/domain/`（领域层）定义 Agent 的领域语言，包括消息、Context、工具、审核结论等
+    值类型与角色。这里只包含纯逻辑，不做 I/O。新的值类型和纯规则放这里。
+  - `harness/app/`（应用层）声明端口并编排流程，例如 ReAct 循环、AgentService 和 ToolSet。
+    新的端口与不依赖具体实现的编排放这里。
+  - `harness/adapters/`（适配层）实现端口，例如模型 SDK、内置工具、审核规则链和内置记忆。
+    对接外部系统的新实现放这里。
+  - `harness/bootstrap.py` 是唯一组装根，负责实例化适配器并将实现接入运行时。
+- `runtime/` 负责 Agent 运行时编排，包括循环策略、子代理、Workflow、后台执行与租约；
+  它不借用请求的数据库会话，只依赖端口与服务，后台执行各自开启会话。
+
+### ORM 注册与表结构
+
+- 新增 ORM 后，必须登记到 `database/registry.py`，并提供显式 Alembic
+  upgrade/downgrade 迁移。
+- 实体分散在各 feature 包，导入单个模型不会连带注册其他实体。
+  `database/registry.py` 是唯一汇总入口。漏登记会导致 autogenerate 把缺失实体误判为删表。
+  跨包字符串式 relationship 也会解析失败。`database/engine.py` 已副作用导入 registry。
+- 成品数据集的物理表 `lake.ds_{id}` 是唯一例外。
+  dataset 域的数据层函数在建数据集时建表，数据任务入湖时重建表或加列，
+  删数据集时删表。这些表不建 ORM、不登记 registry。
+  物理表只能放在 `lake` schema 下，`lake` schema 本身由迁移创建。
+  autogenerate 只比对默认 schema，不会把这些表误判为删除对象。
+- 除上述物理表外，不得在运行时执行 DDL。
+
+### 跨域 Service 协作
+
+- feature 包之间只允许 Service 调用 Service。Service 只能访问本域 Repository，
+  不得跨域直接使用其他域的 Repository 或自行拼写其他域表的 SQL。
+- 操作哪张表，功能就归该表所属域，不由最先提出需求的域决定。
+  例如，任务认领由 team 域触发，但 tasks 表属于 task 域，相关方法应放在 task 域。
+- 需要读写其他域数据时，在数据所属域的 Service 上增加公开方法。
+  由该域负责参数校验、业务规则和事务内副作用，调用方只负责转发，不重复实现规则。
+- 跨域转发方法不重复上游已经完成的校验，例如会话存在性检查，
+  以免同一次调用重复查询。
+  校验由数据所属域的 Service 负责，转发层保持空壳。
+
+### 事件与事务顺序
+
+- 跨域状态变更的事件由数据所属域的 Service 构造，并通过返回值交回调用方。
+- 调用方在提交之后按序发出事件。数据层不直接发布事件或导入事件总线。
+  调用方也不自行构造其他域的事件。
+
+### ORM 引用与返回值
+
+- ORM 实体可以跨域导入，用于类型引用和关系声明。
+  不得借此绕过 Service 直接修改其他域的数据。
+- 跨域读取数据时，优先由数据所属域的 Service 返回其 Schema。
+  别域 ORM 实体只用于内部编排，不直接透出到 API 响应。
+- 同一请求会话内，Service 之间可以传递 ORM 实体用于内部编排。
+  Service 返回给调用方的值（包括事件）不得包含 ORM 实体，应返回值对象或响应 Schema。
 
 ## 命名与类型
 
@@ -146,7 +173,7 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
 11. 执行注册、登录或连接外部服务后，应如实报告操作结果；错误日志可记录异常类型、
     堆栈和非敏感上下文。
 12. 表结构只由 Alembic 迁移建立(`uv run alembic upgrade head`)，新增或修改 ORM 必须带迁移；
-    启动不建表，没有建表开关。成品数据集物理表的例外见「架构与职责」第 2 条。
+    启动不建表，没有建表开关。成品数据集物理表例外见「架构与职责」中的「ORM 注册与表结构」小节。
 13. 数据库时限与连接池由 `AGENTOS_DB_*`(core/config.py 的 Settings「数据库」组)配置，
     database/engine.py 经建连参数对每条连接生效；取值必须为正
     (0 在 PostgreSQL 里表示不限)。不得用 `ALTER ROLE / ALTER DATABASE … SET` 或在应用代码里

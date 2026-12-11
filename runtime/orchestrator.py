@@ -14,6 +14,7 @@ from uuid import UUID
 
 from core.event_bus import StreamBus
 from core.events import Actor
+from harness.domain.messages import UserMessage
 
 
 @dataclass
@@ -51,5 +52,5 @@ class Orchestrator(ABC):
     """所有控制流编排器遵循的最小异步协议。"""
 
     @abstractmethod
-    async def run(self, user_content: str) -> Any:
+    async def run(self, user_content: str | UserMessage) -> Any:
         """执行一次编排并返回最终结果。"""

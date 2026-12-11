@@ -8,6 +8,7 @@ from uuid import UUID, uuid4, uuid5
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from artifact.service import ArtifactService, ArtifactView
 from core.config import settings
 from core.errors import AgentException
 from core.events import BusEvent, subagent_run_key
@@ -15,7 +16,12 @@ from core.wake import WakeHint
 from database.integrity import violated_constraint
 from department.service import DepartmentService
 from group.service import GroupService
-from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
+from harness.domain.messages import (
+    ArtifactReference,
+    ToolResult,
+    UserMessage,
+    dangling_tool_calls,
+)
 from harness.domain.prompts.runs import (
     CANCELLED_TOOL_OUTPUT,
     INTERRUPTED_TOOL_RESULT,
@@ -280,6 +286,7 @@ class ClaimedInputs:
     inputs: tuple[SessionInputRecord, ...]
     mails: tuple["LeadMail", ...]
     text: str
+    artifacts: tuple[ArtifactReference, ...] = ()
     notices: tuple[CommandNotice, ...] = ()
 
     @property
@@ -320,6 +327,7 @@ class PendingInput:
     session_id: int
     turn_id: UUID | None
     content: str
+    artifact_ids: tuple[str, ...]
     created_at: datetime
 
 
@@ -852,6 +860,8 @@ class SessionService:
         additional_context: str | None = None,
         *,
         client_input_id: str | None = None,
+        artifact_ids: list[str] | None = None,
+        artifact_references: tuple[ArtifactView, ...] | None = None,
         new_session: bool = False,
     ) -> Admission | ClientInputReplay:
         """发消息的准入：取或建会话并校验，用户发言入队，按入队握手（§8.3）落到活跃回合或新建的 queued 回合。
@@ -860,11 +870,20 @@ class SessionService:
         由后继回合认领（P1）；没有时建 queued 回合并在提交后启动。模型选项在握手之后才写：会话行一律在
         轮次行之后加锁，与终态操作的加锁顺序一致；运行中改的选项只影响之后的回合。
         additional_context 是动作层在入队之前执行 UserPromptSubmit 得到的附加上下文，作为这条输入的数据落库（§8.1）。
+        附件引用由调用方在外部 Hook 前校验并随值对象传入；直接调用本方法时由附件域完成校验。
         client_input_id 是客户端发言ID（幂等键，§8.5）：同一发起用户的同一 ID 已经入队（并发的重复提交在插入时撞唯一
         索引，等先到的一方提交后才报出）时不建第二条输入，取或建的会话随 SAVEPOINT 撤回，交回 ClientInputReplay；
         new_session 表示 session_id 是本次请求先建的新会话（open_session 已提交），重复时一并软删除，不留下空会话。
         """
         text = UserMessage(text=content).text
+        referenced_artifact_ids = list(artifact_ids or [])
+        if referenced_artifact_ids or artifact_references is not None:
+            await ArtifactService(self.db).require_submission_references(
+                referenced_artifact_ids,
+                workspace_id,
+                user_id,
+                references=artifact_references,
+            )
         try:
             async with self.db.begin_nested():
                 session = await self._session_for_message(
@@ -877,13 +896,24 @@ class SessionService:
                     team_definition_id,
                 )
                 received = await self.repo.add_input(
-                    session.id, user_id, text, additional_context, client_input_id
+                    session.id,
+                    user_id,
+                    text,
+                    referenced_artifact_ids,
+                    additional_context,
+                    client_input_id,
                 )
         except IntegrityError as exc:
             if client_input_id is None or violated_constraint(exc) != CLIENT_INPUT_INDEX:
                 raise
             return await self._duplicate_client_input(
-                user_id, workspace_id, client_input_id, session_id, content, new_session=new_session
+                user_id,
+                workspace_id,
+                client_input_id,
+                session_id,
+                content,
+                referenced_artifact_ids,
+                new_session=new_session,
             )
         turn_id, wake = await self._ensure_lead_turn(session)
         if turn_id is None:
@@ -909,6 +939,7 @@ class SessionService:
         client_input_id: str,
         session_id: int | None,
         content: str,
+        artifact_ids: list[str],
         *,
         new_session: bool,
     ) -> ClientInputReplay:
@@ -920,7 +951,12 @@ class SessionService:
             await self._discard_opened_session(session_id)
             requested = None
         replay = await self.client_input_replay(
-            user_id, workspace_id, client_input_id, requested, content
+            user_id,
+            workspace_id,
+            client_input_id,
+            requested,
+            content,
+            artifact_ids,
         )
         if replay is None:
             raise AgentException.message(
@@ -941,6 +977,7 @@ class SessionService:
         client_input_id: str,
         session_id: int | None,
         content: str,
+        artifact_ids: list[str] | None = None,
     ) -> ClientInputReplay | None:
         """同一发起用户的这个客户端发言ID已经入队时，核对是同一条发言并交回负责它的回合；还没有时为 None。
 
@@ -958,6 +995,7 @@ class SessionService:
             session.workspace_id == workspace_id
             and (session_id is None or session_id == record.session_id)
             and record.content == UserMessage(text=content).text
+            and record.artifact_ids == list(artifact_ids or [])
         )
         if not same:
             raise AgentException.message(
@@ -1169,10 +1207,15 @@ class SessionService:
             await self.repo.has_pending_input(session.id)
             or await self.repo.team_turns_since_user(session.id) < settings.team_max_auto_turns
         )
-        claimed = await self._claim_inputs(session.id, team=team)
+        claimed = await self._claim_inputs(
+            session.id,
+            team=team,
+            workspace_id=session.workspace_id,
+        )
         if claimed is None:
             return None
-        message = await self.add_message(session.id, "user", UserMessage(text=claimed.text).to_content())
+        user_message = UserMessage(text=claimed.text, artifacts=claimed.artifacts)
+        message = await self.add_message(session.id, "user", user_message.to_content())
         turn = await self.repo.insert_queued_turn(turn_id, session, message.id, claimed.origin)
         await self.repo.bind_message_to_turn(message, turn.id)
         await self._consume(claimed, turn.id, message.id)
@@ -1205,10 +1248,16 @@ class SessionService:
                 raise
             return None
 
-    async def _claim_inputs(self, session_id: int, *, team: bool) -> ClaimedInputs | None:
+    async def _claim_inputs(
+        self,
+        session_id: int,
+        *,
+        team: bool,
+        workspace_id: int | None,
+    ) -> ClaimedInputs | None:
         """按到达先后合并两类未消费输入（用户发言、发给 lead 的队友消息），FOR UPDATE SKIP LOCKED 取前
-        INPUT_CLAIM_LIMIT 条，按正文累计 INPUT_CLAIM_MAX_CHARS 字截断（首条总取），渲染成一条 user 消息的正文：
-        队友消息合成 <team-inbox> 块，用户发言原文（§8.2）。team 为 False 时只取用户发言。"""
+        INPUT_CLAIM_LIMIT 条，按正文累计 INPUT_CLAIM_MAX_CHARS 字截断（首条总取）。
+        带附件的发言单独入史，以保留该发言正文与附件的对应关系。"""
         # 局部导入：team.service 顶层导入了本模块，改顶层会成环。
         from team.service import TeamService
 
@@ -1239,15 +1288,40 @@ class SessionService:
             total += len(item.content)
             if chosen and total > INPUT_CLAIM_MAX_CHARS:
                 break
+            if isinstance(item, SessionInputRecord) and item.artifact_ids:
+                if chosen:
+                    break
+                chosen.append(item)
+                break
             chosen.append(item)
         if not chosen:
             return None
+        artifacts: list[ArtifactReference] = []
+        for item in chosen:
+            if not isinstance(item, SessionInputRecord) or not item.artifact_ids:
+                continue
+            if workspace_id is None:
+                raise AgentException.message("附件发言缺少工作区上下文")
+            references = await ArtifactService(self.db).require_message_references(
+                item.artifact_ids,
+                workspace_id,
+                item.user_id,
+            )
+            artifacts.extend(
+                ArtifactReference(
+                    artifact_id=reference.id,
+                    filename=reference.filename,
+                    content_type=reference.content_type,
+                )
+                for reference in references
+            )
         return ClaimedInputs(
             inputs=tuple(item for item in chosen if isinstance(item, SessionInputRecord)),
             mails=tuple(
                 item for item in chosen if not isinstance(item, (SessionInputRecord, CommandNotice))
             ),
             text=_render_inputs(chosen),
+            artifacts=tuple(artifacts),
             notices=tuple(item for item in chosen if isinstance(item, CommandNotice)),
         )
 
@@ -1272,7 +1346,12 @@ class SessionService:
     ) -> RoundInputs:
         """轮次边界（§8.2）：认领未消费输入合并成一条 user 消息入史，阶段 → model，同一次提交；
         超出限额的留给下一个边界或终态操作。"""
-        claimed = await self._claim_inputs(session_id, team=True)
+        session = await self.get_required(session_id)
+        claimed = await self._claim_inputs(
+            session_id,
+            team=True,
+            workspace_id=session.workspace_id,
+        )
         if claimed is None:
             await self.repo.set_turn_phase(turn_id, "model")
             return RoundInputs(user_inputs=0, team_mails=0)
@@ -1280,7 +1359,7 @@ class SessionService:
             session_id,
             turn_id,
             "user",
-            UserMessage(text=claimed.text).to_content(),
+            UserMessage(text=claimed.text, artifacts=claimed.artifacts).to_content(),
             phase="model",
             stream_offset=stream_offset,
         )
@@ -1306,6 +1385,7 @@ class SessionService:
                 session_id=record.session_id,
                 turn_id=turn_id,
                 content=record.content,
+                artifact_ids=tuple(record.artifact_ids),
                 created_at=record.created_at,
             )
             for record in records
@@ -1350,13 +1430,13 @@ class SessionService:
         """查询交互轮次，不存在时返回 None；需要报错时用 get_turn_required。"""
         return await self.repo.get_turn(turn_id)
 
-    async def started_text(self, turn_id: UUID) -> str:
-        """回合起始用户消息的正文（Workflow 编排的输入）。"""
+    async def started_message(self, turn_id: UUID) -> UserMessage:
+        """回合起始用户消息（Workflow 编排的输入）。"""
         turn = await self.get_turn_required(turn_id)
         message = await self.repo.get_message(turn.started_message_id)
-        if message is None or not isinstance(message.content, str):
+        if message is None or message.role != "user":
             raise AgentException.message("交互轮次缺少起始用户消息", {"turn_id": str(turn_id)})
-        return message.content
+        return UserMessage.from_content(message.content)
 
     async def get_turn_required(self, turn_id: UUID) -> SessionTurnRecord:
         """查询交互轮次，不存在时抛出业务错误。"""
@@ -1569,7 +1649,7 @@ class SessionService:
 
         additional_contexts 按消息 ID 给出要追加在正文之后的附加上下文（多条按到达先后，段间空一行）。
 
-        三类角色均原样透出库中的中立形状（user 纯文本、assistant 中立块数组、
+        三类角色均原样透出库中的中立形状（user 文本或附件块数组、assistant 中立块数组、
         tool 为 ToolResult dict），不做任何 provider wire 编码——
         编码（含 Anthropic 的连续工具结果合并）由各 LLM Client 的出站翻译私有完成。
         deepcopy 隔离 ORM 可变字段：下游压缩会原地改写上下文，不得写回落库对象。
@@ -1579,16 +1659,21 @@ class SessionService:
             if message.role not in {"user", "assistant", "tool"}:
                 continue
             content = deepcopy(message.content)
-            if (
-                message.id == rendered_memories_message_id
-                and rendered_memories
-                and isinstance(content, str)
-            ):
-                content = f"{rendered_memories}\n\n{content}"
             extras = (additional_contexts or {}).get(message.id)
-            if extras and isinstance(content, str):
-                joined = "\n\n".join(extras)
-                content = f"{content}\n\n{joined}"
+            memory_prefix = (
+                rendered_memories
+                if message.id == rendered_memories_message_id and rendered_memories
+                else None
+            )
+            if message.role == "user" and (memory_prefix or extras):
+                user_message = UserMessage.from_content(content)
+                text_parts = [part for part in (memory_prefix, user_message.text) if part]
+                if extras:
+                    text_parts.extend(extras)
+                content = UserMessage(
+                    text="\n\n".join(text_parts),
+                    artifacts=user_message.artifacts,
+                ).to_content()
             context.append({"role": message.role, "content": content})
         return context
 
@@ -2158,6 +2243,7 @@ async def list_pending_inputs(
             session_id=item.session_id,
             turn_id=item.turn_id,
             content=item.content,
+            artifact_ids=list(item.artifact_ids),
             created_at=item.created_at,
         )
         for item in await service.pending_inputs(session_id)

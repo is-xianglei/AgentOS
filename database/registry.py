@@ -10,6 +10,7 @@ from agent.models import (  # noqa: F401
     AgentSkillRecord,
     AgentToolRecord,
 )
+from artifact.models import ArtifactRecord  # noqa: F401
 from dataset.models import (  # noqa: F401
     DatasetChangesetRecord,
     DatasetChangesetRowRecord,

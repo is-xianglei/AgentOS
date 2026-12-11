@@ -1,5 +1,6 @@
 """Anthropic 客户端实现:中立消息出站编码、流式事件适配与结构化输出。"""
 
+import base64
 import json
 import logging
 from collections.abc import AsyncIterator, Sequence
@@ -44,6 +45,7 @@ from harness.domain.messages import (
     ToolResult,
     UserMessage,
 )
+from harness.domain.prompts.artifacts import DOCUMENT_ATTACHMENT, IMAGE_ATTACHMENT
 
 logger = logging.getLogger(__name__)
 
@@ -479,7 +481,47 @@ class AnthropicClient(ModelClient):
         # 角色分派与形状校验已在还原领域消息时完成(harness.domain.context.messages_from_rows)。
         for domain_message in messages:
             if isinstance(domain_message, UserMessage):
-                encoded.append({"role": "user", "content": domain_message.text})
+                if not domain_message.artifacts:
+                    encoded.append({"role": "user", "content": domain_message.text})
+                    continue
+                blocks: list[dict[str, Any]] = []
+                if domain_message.text:
+                    blocks.append({"type": "text", "text": domain_message.text})
+                for artifact in domain_message.artifacts:
+                    template = DOCUMENT_ATTACHMENT
+                    if (
+                        artifact.data is not None
+                        or artifact.content_type.startswith("image/")
+                    ):
+                        template = IMAGE_ATTACHMENT
+                    label = template.format(
+                        filename=artifact.filename,
+                        artifact_id=artifact.artifact_id,
+                    )
+                    blocks.append({"type": "text", "text": label})
+                    if artifact.data is None:
+                        continue
+                    media_type = artifact.content_type.lower()
+                    if media_type not in {"image/gif", "image/jpeg", "image/png", "image/webp"}:
+                        raise AgentException.message(
+                            "模型不支持该图片格式",
+                            {
+                                "artifact_id": artifact.artifact_id,
+                                "content_type": media_type,
+                            },
+                        )
+                    encoded_image = base64.b64encode(artifact.data).decode("ascii")
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": encoded_image,
+                            },
+                        }
+                    )
+                encoded.append({"role": "user", "content": blocks})
             elif isinstance(domain_message, AssistantMessage):
                 # 原样遍历不重排:思考块的落库序即 Anthropic 要求的回传序。
                 blocks: list[dict[str, Any]] = []

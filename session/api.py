@@ -96,6 +96,7 @@ async def send_message(
         db,
         payload.session_id,
         payload.content,
+        artifact_ids=payload.artifact_ids,
         agent_id=payload.agent_id,
         workflow_id=effective_workflow_id,
         team_definition_id=payload.team_definition_id,

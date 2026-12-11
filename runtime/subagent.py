@@ -57,6 +57,7 @@ from harness.domain.review import SOURCE_BUDGET, ReviewRequest
 from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.subagent import SubAgent, SubAgentSpec
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolProfile
+from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls
 from runtime.operations.subagent import (
     SubAgentRunStart,
@@ -139,11 +140,6 @@ class TeammatePlan:
     memory_prefix: str | None
 
 
-def _user_content(text: str) -> str:
-    """user 消息经领域消息进入历史：空字符换成替换字符，内存里的与落库的一致。"""
-    return UserMessage(text=text).to_content()
-
-
 @dataclass(frozen=True)
 class DeniedToolCall:
     """被委派 Agent 一次被权限裁决拒绝的工具调用,用于在结果末尾生成被拒摘要。"""
@@ -221,8 +217,14 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
         self._last_text = ""
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
-        context = self._role.context(
+        messages = await load_model_artifacts(
+            self._runner.db,
             messages_from_rows(self.messages),
+            workspace_id=self._run.workspace_id,
+            user_id=self._run.user_id,
+        )
+        context = self._role.context(
+            messages,
             self._run.tool_registry.to_specs(),
         )
         return ModelRequest(context=context, settings=self._run.model_settings)
@@ -580,7 +582,7 @@ class SubAgentRunner:
     async def run(
         self,
         session_id: int,
-        prompt: str,
+        prompt: str | UserMessage,
         spec: SubAgentSpec,
         *,
         parent: ToolCallKey,
@@ -599,6 +601,7 @@ class SubAgentRunner:
         事件归属是 SubRun:父键取 parent.tool_use_id,显示名取 spec.public_name。
         scoped 是父执行交来的作用域工具：全部工具进策略全集，visible 内的进可见集；None 表示没有。
         """
+        user_message = UserMessage(text=prompt) if isinstance(prompt, str) else prompt
         parent_turn_id = parent.run_id
         member_name = spec.runtime_name
         # 显示名只算一次：不带运行标识的前缀、不截断，运行记录记下的是运行当时的名字。
@@ -657,7 +660,7 @@ class SubAgentRunner:
                 SubAgentRunStart(
                     session_id=session_id,
                     member_name=member_name,
-                    prompt=prompt,
+                    prompt=user_message.text,
                     agent_id=spec.agent_id,
                     parent=parent,
                     agent_name=agent_name,
@@ -695,13 +698,15 @@ class SubAgentRunner:
             assembler = TurnEventAssembler(
                 origin, session_id, turn_id=parent_turn_id, source_of=policies.source_of
             )
-            await self._emit_event(StreamEvent.turn_start(origin, session_id, task=prompt))
+            await self._emit_event(
+                StreamEvent.turn_start(origin, session_id, task=user_message.text)
+            )
             try:
                 report, rounds = await self._run_react_loop(
                     session_id,
                     actor,
                     assembler,
-                    prompt,
+                    user_message,
                     role,
                     tool_registry,
                     tool_gateway,
@@ -904,7 +909,7 @@ class SubAgentRunner:
         session_id: int,
         actor: Actor,
         assembler: TurnEventAssembler,
-        prompt: str,
+        prompt: UserMessage,
         role: SubAgent,
         tool_registry: ToolSet,
         tool_gateway: ToolGateway,
@@ -945,7 +950,7 @@ class SubAgentRunner:
         policy = SubAgentLoopPolicy(
             self,
             run,
-            [{"role": "user", "content": _user_content(prompt)}],
+            [{"role": "user", "content": prompt.to_content()}],
             role,
             denied_calls=denied_calls,
         )

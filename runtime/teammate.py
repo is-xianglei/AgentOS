@@ -32,6 +32,7 @@ from harness.domain.messages import (
 from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.teammate import Teammate, is_identity_block
 from harness.domain.tool import ToolCaller, ToolContext, ToolOutput
+from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls, resolve_dangling
 from runtime.operations.activation import (
     abandon_activation,
@@ -144,8 +145,14 @@ class TeammateLoopPolicy(LoopPolicy[str]):
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         work = self._work
-        context = work.teammate.context(
+        messages = await load_model_artifacts(
+            self._runner.db,
             messages_from_rows(work.messages),
+            workspace_id=work.run.workspace_id,
+            user_id=work.run.user_id,
+        )
+        context = work.teammate.context(
+            messages,
             work.run.tool_registry.to_specs(),
         )
         return ModelRequest(context=context, settings=work.run.model_settings)

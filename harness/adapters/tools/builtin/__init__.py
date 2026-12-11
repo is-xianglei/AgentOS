@@ -27,6 +27,7 @@ from ontology.exploration.tools import (
 )
 from harness.adapters.tools.builtin.plan_mode import EnterPlanModeTool, ExitPlanModeTool
 from harness.adapters.tools.builtin.read import ReadTool
+from harness.adapters.tools.builtin.read_artifact import ReadArtifactTool
 from harness.adapters.tools.builtin.skill import SkillResourceTool, SkillRunTool, SkillTool
 from harness.adapters.tools.builtin.task import (
     TaskCreateTool,
@@ -68,6 +69,7 @@ __all__ = [
     "EchoTool",
     # 文件工具
     "ReadTool",
+    "ReadArtifactTool",
     "WriteTool",
     "EditTool",
     "GlobTool",

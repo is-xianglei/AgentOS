@@ -192,7 +192,7 @@ class TurnConfiguration:
             )
         else:
             runtime_names = base_tools.callable_names(
-                agent.tool_runtime_names,
+                (*agent.tool_runtime_names, "read_artifact"),
                 "user_agent",
                 strict=True,
             )

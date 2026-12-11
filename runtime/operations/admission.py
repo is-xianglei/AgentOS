@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from artifact.service import ArtifactView
 from core.wake import WakeHint
 from session.service import ClientInputReplay, MessagePreview, SessionService
 from team.service import TeamService
@@ -62,6 +63,8 @@ class MessageTarget:
     team_definition_id: int | None = None
     model_options: dict[str, Any] | None = None
     client_input_id: str | None = None
+    artifact_ids: list[str] | None = None
+    artifact_references: tuple[ArtifactView, ...] | None = None
     new_session: bool = False
 
     @property
@@ -107,6 +110,7 @@ async def replay_client_input(
         target.client_input_id,
         target.requested_session_id,
         content,
+        target.artifact_ids,
     )
 
 
@@ -127,6 +131,8 @@ async def admit_message(
         target.team_definition_id,
         additional_context,
         client_input_id=target.client_input_id,
+        artifact_ids=target.artifact_ids,
+        artifact_references=target.artifact_references,
         new_session=target.new_session,
     )
     if isinstance(admission, ClientInputReplay):

@@ -315,7 +315,7 @@ async def complete_turn(
     wake = await SessionService(db).complete_turn(session_id, turn_id, completed_message_id)
     ticket = None
     if memory is not None and memory_turn is not None:
-        ticket = memory.on_turn_completed(db, memory_turn)
+        ticket = await memory.on_turn_completed(db, memory_turn)
     return TurnCompleted(ticket, wake=wake)
 
 

@@ -35,6 +35,7 @@ from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.domain.context import Context
 from harness.domain.messages import AssistantMessage, UserMessage
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolScope, select_scoped
+from runtime.artifact_context import load_model_artifacts
 from runtime.execution import admitted_handle, dispatch_wakes, launch_turn_execution
 from runtime.orchestrator import OrchestrationContext, Orchestrator
 from runtime.operations.admission import (
@@ -189,9 +190,15 @@ class BaseOrchestrator(Orchestrator):
             bus=bus,
         )
 
-    async def run(self, user_content: str) -> OrchestrationResult:
+    async def run(self, user_content: str | UserMessage) -> OrchestrationResult:
         """执行编排并返回最终产出;最终文本由子类负责推送到 bus。"""
         raise NotImplementedError
+
+    @staticmethod
+    def _user_message(user_content: str | UserMessage) -> UserMessage:
+        if isinstance(user_content, UserMessage):
+            return user_content
+        return UserMessage(text=user_content)
 
     def _require_min_members(self, minimum: int, mode_label: str) -> None:
         """运行期模式最小成员数校验(AC6);保存期的「至少 1 个」由 WorkflowService 负责。"""
@@ -243,7 +250,7 @@ class BaseOrchestrator(Orchestrator):
                 ) from exc
             raise
 
-    async def _execute_member(self, config: AgentRuntimeConfig, prompt: str) -> str:
+    async def _execute_member(self, config: AgentRuntimeConfig, prompt: UserMessage) -> str:
         """把数据库 Agent 桥接成 SubAgentSpec 交给 SubAgentRunner 执行,返回其最终报告。
 
         成员是沿用本回合围栏的子运行,运行记录指回本回合的成员步骤,完成即记录结果(续跑时据此取回)。
@@ -308,7 +315,7 @@ class BaseOrchestrator(Orchestrator):
     async def run_member(
         self,
         agent_id: int,
-        prompt: str,
+        prompt: UserMessage,
         *,
         ordinal: int | None = None,
         total: int | None = None,
@@ -386,7 +393,7 @@ class BaseOrchestrator(Orchestrator):
     async def _run_member_with_progress(
         self,
         config: AgentRuntimeConfig,
-        prompt: str,
+        prompt: UserMessage,
         *,
         ordinal: int | None = None,
         total: int | None = None,
@@ -434,18 +441,22 @@ class SequentialOrchestrator(BaseOrchestrator):
     不调 LLM,故不创建客户端。交接提示里的上一步成员名取冻结计划里的名称。
     """
 
-    async def run(self, user_content: str) -> OrchestrationResult:
+    async def run(self, user_content: str | UserMessage) -> OrchestrationResult:
+        user_message = self._user_message(user_content)
         previous_member: str | None = None
         previous_output: str | None = None
         total = len(self.members)
         for ordinal, member in enumerate(self.members, start=1):
             if previous_output is None:
-                prompt = user_content
+                prompt = user_message
             else:
-                prompt = SEQUENTIAL_HANDOFF_PROMPT_TEMPLATE.format(
-                    user_content=user_content,
-                    previous_member=previous_member,
-                    previous_output=previous_output,
+                prompt = UserMessage(
+                    text=SEQUENTIAL_HANDOFF_PROMPT_TEMPLATE.format(
+                        user_content=user_message.text,
+                        previous_member=previous_member,
+                        previous_output=previous_output,
+                    ),
+                    artifacts=user_message.artifacts,
                 )
             try:
                 output = self._settled(member)
@@ -504,10 +515,11 @@ class ParallelOrchestrator(BaseOrchestrator):
         super().__init__(**kwargs)
         self.llm, self.model_settings = _workflow_model(llm, model_settings)
 
-    async def run(self, user_content: str) -> OrchestrationResult:
+    async def run(self, user_content: str | UserMessage) -> OrchestrationResult:
+        user_message = self._user_message(user_content)
         self._require_min_members(2, "并行编排")
         if self.plan.merge_agent_ids is None:
-            succeeded = await self._run_members(user_content)
+            succeeded = await self._run_members(user_message)
             await record_workflow_merge(
                 self.db,
                 self.turn_id,
@@ -521,7 +533,7 @@ class ParallelOrchestrator(BaseOrchestrator):
         await self._emit_progress(_MERGING, _RUNNING)
         try:
             result = await self._merge(
-                user_content, [(member.name, output) for member, output in succeeded]
+                user_message, [(member.name, output) for member, output in succeeded]
             )
         except asyncio.CancelledError:
             raise
@@ -541,7 +553,10 @@ class ParallelOrchestrator(BaseOrchestrator):
             )
         return output
 
-    async def _run_members(self, user_content: str) -> list[tuple[WorkflowPlanMember, str]]:
+    async def _run_members(
+        self,
+        user_content: UserMessage,
+    ) -> list[tuple[WorkflowPlanMember, str]]:
         """派发还没跑完的成员,连同已完成的按计划顺序返回成功的 (成员, 输出);全败时整体失败。"""
         outputs: dict[int, str] = {}
         pending: list[WorkflowPlanMember] = []
@@ -589,7 +604,11 @@ class ParallelOrchestrator(BaseOrchestrator):
             )
         return succeeded
 
-    async def _run_member_isolated(self, config: AgentRuntimeConfig, prompt: str) -> str:
+    async def _run_member_isolated(
+        self,
+        config: AgentRuntimeConfig,
+        prompt: UserMessage,
+    ) -> str:
         """执行单个已加载配置的成员,返回输出;每个成员是自己的子运行、各走自己的写,只共享 self.bus,
         让各成员增量流到同一条 SSE。running 进度已由 run() 在派发前统一发出,这里只负责终态 done / failed。
         """
@@ -616,7 +635,7 @@ class ParallelOrchestrator(BaseOrchestrator):
 
     async def _merge(
         self,
-        user_content: str,
+        user_content: UserMessage,
         succeeded: Sequence[tuple[str, str]],
     ) -> OrchestrationResult:
         """调 LLM 把各成功成员的输出合并成单一回答,并以编排者身份流式推送到前端。"""
@@ -625,17 +644,23 @@ class ParallelOrchestrator(BaseOrchestrator):
             for name, output in succeeded
         )
         prompt = PARALLEL_MERGE_PROMPT_TEMPLATE.format(
-            user_content=user_content,
+            user_content=user_content.text,
             member_outputs=member_outputs,
         )
         # 汇总文本就是本轮最终回答,统一经 AgentStep 走既有 block/text_delta 事件，
         # 让 Workflow 汇总与主 Agent/SubAgent 使用同一个单步 LLM 原语。
         assembler = TurnEventAssembler(MAIN, self.session_id, turn_id=self.turn_id)
         step = AgentStep(self.llm, assembler, self.bus.emit)
+        messages = await load_model_artifacts(
+            self.db,
+            (UserMessage(text=prompt, artifacts=user_content.artifacts),),
+            workspace_id=self.workspace_id,
+            user_id=self.user_id,
+        )
         step_result = await step.run(
             Context(
                 instruction=PARALLEL_MERGE_SYSTEM_PROMPT,
-                messages=(UserMessage(text=prompt),),
+                messages=messages,
             ),
             self.model_settings,
         )
@@ -670,11 +695,12 @@ class LlmRoutingOrchestrator(BaseOrchestrator):
         super().__init__(**kwargs)
         self.llm, self.model_settings = _workflow_model(llm, model_settings)
 
-    async def run(self, user_content: str) -> OrchestrationResult:
+    async def run(self, user_content: str | UserMessage) -> OrchestrationResult:
+        user_message = self._user_message(user_content)
         self._require_min_members(2, "智能路由编排")
         chosen: AgentRuntimeConfig | None = None
         if self.plan.routed_agent_id is None:
-            chosen = await self._decide(user_content)
+            chosen = await self._decide(user_message)
             member = self.plan.member(chosen.agent_id)
         else:
             member = self.plan.member(self.plan.routed_agent_id)
@@ -682,11 +708,11 @@ class LlmRoutingOrchestrator(BaseOrchestrator):
         if output is None:
             if chosen is None:
                 chosen = await self._load_member_config(member.agent_id)
-            output = await self._run_member_with_progress(chosen, user_content)
+            output = await self._run_member_with_progress(chosen, user_message)
         await self._emit_final_text(output)
         return OrchestrationResult(text=output)
 
-    async def _decide(self, user_content: str) -> AgentRuntimeConfig:
+    async def _decide(self, user_content: UserMessage) -> AgentRuntimeConfig:
         """路由决策:加载全部成员配置,在脚本之外调路由模型,决策落库之后才发 routing/done。"""
         # 路由依据是各成员的 description,需先加载全部成员配置;顺带完成 AC7 的可运行校验。
         configs: list[AgentRuntimeConfig] = []
@@ -707,7 +733,7 @@ class LlmRoutingOrchestrator(BaseOrchestrator):
 
     async def _route(
         self,
-        user_content: str,
+        user_content: UserMessage,
         configs: Sequence[AgentRuntimeConfig],
     ) -> AgentRuntimeConfig:
         """让 LLM 在候选成员中选出恰好一个;定位不到直接抛错,不回落第一个成员。"""
@@ -720,16 +746,22 @@ class LlmRoutingOrchestrator(BaseOrchestrator):
             for config in configs
         )
         prompt = LLM_ROUTING_PROMPT_TEMPLATE.format(
-            user_content=user_content, candidates=candidates
+            user_content=user_content.text, candidates=candidates
         )
         try:
             # 结构化输出只有一个整数字段,沿用接口默认的 max_tokens 即可。
             # 超时不在此处单独设置:客户端构造时已带 SDK 层超时
             # ({provider}_timeout_seconds,留空则由 SDK 自动计算),此处再叠一层需新增配置项,超出本次范围。
+            messages = await load_model_artifacts(
+                self.db,
+                (UserMessage(text=prompt, artifacts=user_content.artifacts),),
+                workspace_id=self.workspace_id,
+                user_id=self.user_id,
+            )
             choice = await self.llm.complete_structured(
                 Context(
                     instruction=LLM_ROUTING_SYSTEM_PROMPT,
-                    messages=(UserMessage(text=prompt),),
+                    messages=messages,
                     output_type=_RoutingChoice,
                 ),
                 self.model_settings,
@@ -831,6 +863,7 @@ class WorkflowRuntime:
         workflow_id: int,
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
+        artifact_ids: list[str] | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入：校验目标与模型选项、校验模型配置，再创建或更新会话并入队用户发言。
         请求提交后把唤醒提示交给本地执行器。
@@ -848,6 +881,7 @@ class WorkflowRuntime:
             workflow_id=workflow_id,
             model_options=model_options or None,
             client_input_id=client_input_id,
+            artifact_ids=artifact_ids or None,
         )
         self.db = db
         if client_input_id is not None:

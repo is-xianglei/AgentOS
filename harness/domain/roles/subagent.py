@@ -181,7 +181,10 @@ def prepend_memory_prefix(
         if isinstance(message, UserMessage) and not message.text.startswith(
             IDENTITY_BLOCK_PREFIX
         ):
-            result[index] = UserMessage(text=f"{memory_prefix}\n\n{message.text}")
+            result[index] = UserMessage(
+                text=f"{memory_prefix}\n\n{message.text}",
+                artifacts=message.artifacts,
+            )
             break
     return tuple(result)
 

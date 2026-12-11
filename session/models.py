@@ -513,6 +513,12 @@ class SessionInputRecord(Base):
         comment="发言用户ID",
     )
     content: Mapped[str] = mapped_column(Text, comment="发言原文")
+    artifact_ids: Mapped[list[str]] = mapped_column(
+        MutableList.as_mutable(json_type()),
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        comment="随发言提交的附件ID列表",
+    )
     client_input_id: Mapped[str | None] = mapped_column(
         String(CLIENT_INPUT_ID_MAX_LENGTH),
         nullable=True,

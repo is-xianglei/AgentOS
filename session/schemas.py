@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from artifact.constants import MAX_MESSAGE_ARTIFACTS
 from session.models import CLIENT_INPUT_ID_MAX_LENGTH
 
 
@@ -28,6 +29,11 @@ class SessionSendMessageRequest(_StrictRequest):
         description="新会话选用的Team ID，与agent_id、workflow_id互斥，会话建立后不能切换",
     )
     content: str = Field(description="用户消息")
+    artifact_ids: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_MESSAGE_ARTIFACTS,
+        description="随本条消息发送的已上传附件ID",
+    )
     client_input_id: str | None = Field(
         default=None,
         min_length=1,
@@ -222,6 +228,7 @@ class PendingInputResponse(BaseModel):
         default=None, description="负责认领它的回合（会话的活跃回合），会话已归档时为空"
     )
     content: str = Field(description="发言原文")
+    artifact_ids: list[str] = Field(default_factory=list, description="随发言提交的附件ID")
     created_at: datetime = Field(description="发言提交时间")
 
 

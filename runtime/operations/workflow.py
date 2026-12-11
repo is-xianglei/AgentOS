@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from core.wake import WakeHint
+from harness.domain.messages import UserMessage
 from harness.domain.tool import ToolCaller
 from session.service import AssistantReply, SessionService, SessionView
 from team.service import ParentCallState, TeamService
@@ -19,7 +20,7 @@ class WorkflowTurnStart:
     各成员的子运行现状（按成员步骤的 tool_use_id）。"""
 
     session: SessionView
-    question: str
+    question: UserMessage
     plan: WorkflowPlan | None
     members: dict[str, ParentCallState]
 
@@ -36,7 +37,7 @@ async def load_workflow_turn(db: AsyncSession, session_id: int, turn_id: UUID) -
     members = await TeamService(db).parent_call_states(caller.run_id, caller.caller_key)
     return WorkflowTurnStart(
         session=await sessions.view(session),
-        question=await sessions.started_text(turn_id),
+        question=await sessions.started_message(turn_id),
         plan=plan,
         members=members,
     )

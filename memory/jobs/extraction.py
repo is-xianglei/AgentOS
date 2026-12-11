@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from harness.app.ports import ModelClient
+from harness.domain.messages import UserMessage
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryItemRecord
 from memory.repository import MemoryCatalogEntry, MemoryRepository
@@ -588,8 +589,8 @@ class MemoryExtractionService:
     def _project_message(message: SessionMessage) -> ExtractionMessage:
         """把会话消息投影成 Extractor 输入：只保留文本，工具结果压缩成一行摘要。"""
         if message.role == "user":
-            content = message.content if isinstance(message.content, str) else ""
-            return ExtractionMessage(message.id, "user", content)
+            user_message = UserMessage.from_content(message.content)
+            return ExtractionMessage(message.id, "user", user_message.text)
         if message.role == "assistant":
             text_parts: list[str] = []
             if isinstance(message.content, list):

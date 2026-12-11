@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from harness.domain.context import Context
-from harness.domain.messages import UserMessage
+from harness.domain.messages import ArtifactReference, UserMessage
 from harness.domain.prompts.compaction import (
     COMPACT_INSTRUCTION,
     COMPRESSED_PREFIX,
@@ -19,7 +19,7 @@ from harness.domain.prompts.compaction import (
 )
 
 # L1 保留的参考资料工具：这类工具的输出一旦被替换，模型只能重读文件，反而更费 token。
-_PRESERVE_TOOL_NAMES: frozenset[str] = frozenset({"read_file"})
+_PRESERVE_TOOL_NAMES: frozenset[str] = frozenset({"read_file", "read_artifact"})
 
 # L1 跳过的最近工具结果条数。
 _MICRO_KEEP_RECENT = 3
@@ -41,7 +41,7 @@ class Compactor:
 
         工具结果是 role="tool" 的中立 dict，自带 tool_name，语义不随 provider 变：
         - 仅当工具结果超过 3 条时才动手，且跳过最近 3 条（保留近期上下文完整）；
-        - read_file 类参考资料原样保留；
+        - read_file、read_artifact 类参考资料原样保留；
         - 输出不是字符串或不超过 500 字符的不压（收益太小）。
         """
         result = list(messages)
@@ -69,11 +69,44 @@ class Compactor:
         return result
 
     def context(self, messages: Sequence[dict[str, Any]]) -> Context[None]:
-        """L2：让模型总结整段历史；没有系统指令，历史 JSON 拼在唯一一条用户消息里。"""
+        """L2：让模型总结整段历史，并附上历史中引用过的图片供模型识别。"""
         history = json.dumps(list(messages), ensure_ascii=False, default=str)
-        return Context(instruction=None, messages=(UserMessage(text=COMPACT_INSTRUCTION + history),))
+        artifacts: list[ArtifactReference] = []
+        seen_ids: set[str] = set()
+        for message in messages:
+            if message.get("role") != "user":
+                continue
+            user_message = UserMessage.from_content(message.get("content"))
+            for artifact in user_message.artifacts:
+                if artifact.artifact_id in seen_ids:
+                    continue
+                seen_ids.add(artifact.artifact_id)
+                artifacts.append(artifact)
+        summary_message = UserMessage(
+            text=COMPACT_INSTRUCTION + history,
+            artifacts=tuple(artifacts),
+        )
+        return Context(instruction=None, messages=(summary_message,))
 
-    def summary_messages(self, summary: str) -> list[dict[str, Any]]:
-        """摘要替换整段历史后的消息列表：一条带压缩标记的用户消息。"""
-        content = UserMessage(text=f"{COMPRESSED_PREFIX}{summary}").to_content()
+    def summary_messages(
+        self,
+        summary: str,
+        messages: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """摘要替换历史后保留附件引用，避免压缩后附件失去读取入口。"""
+        artifacts = []
+        seen_ids: set[str] = set()
+        for message in messages:
+            if message.get("role") != "user":
+                continue
+            user_message = UserMessage.from_content(message.get("content"))
+            for artifact in user_message.artifacts:
+                if artifact.artifact_id in seen_ids:
+                    continue
+                seen_ids.add(artifact.artifact_id)
+                artifacts.append(artifact)
+        content = UserMessage(
+            text=f"{COMPRESSED_PREFIX}{summary}",
+            artifacts=tuple(artifacts),
+        ).to_content()
         return [{"role": "user", "content": content}]

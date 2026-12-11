@@ -1,6 +1,6 @@
 """成品数据集物理表 lake.ds_{id} 的数据层操作（docs/ontology-design.html D14）。
 
-全仓唯一允许在运行时执行 DDL 的地方（CLAUDE.md 架构与职责第 7 条）：只建表、删表、给表加列，都在 lake schema 下。
+全仓唯一允许在运行时执行 DDL 的地方：只建表、删表、给表加列，都在 lake schema 下。
 表名由数据集 ID 生成，列名由序号生成（c0、c1…），都不来自用户输入；逻辑列名到物理列名的映射存在
 datasets.lake_columns。每列 TEXT NOT NULL，缺失值存空串；主键契约建成主键。
 """

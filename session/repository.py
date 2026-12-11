@@ -551,6 +551,7 @@ class SessionRepository:
         session_id: int,
         user_id: int,
         content: str,
+        artifact_ids: list[str],
         additional_context: str | None = None,
         client_input_id: str | None = None,
     ) -> SessionInputRecord:
@@ -558,6 +559,7 @@ class SessionRepository:
             session_id=session_id,
             user_id=user_id,
             content=content,
+            artifact_ids=artifact_ids,
             additional_context=additional_context,
             client_input_id=client_input_id,
         )

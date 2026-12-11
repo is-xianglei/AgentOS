@@ -21,6 +21,7 @@ from harness.adapters.tools.builtin import (
     OntologySemanticWriteTool,
     OntologySentinelTool,
     ReadTool,
+    ReadArtifactTool,
     SendMessageTool,
     SkillResourceTool,
     SkillRunTool,
@@ -54,6 +55,7 @@ class BuiltinToolProvider(ToolProvider):
             WritePlanTool(),
             # 文件工具
             ReadTool(),
+            ReadArtifactTool(),
             WriteTool(),
             EditTool(),
             GlobTool(),

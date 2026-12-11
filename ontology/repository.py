@@ -111,7 +111,7 @@ class OntologyRepository:
             OntologyRecord.id == ontology_id, OntologyRecord.workspace_id == workspace_id
         )
         if for_update:
-            # 只改普通列：对行取 FOR NO KEY UPDATE，不挡子表的外键检查（CLAUDE.md 架构 14）。
+            # 只改普通列：对行取 FOR NO KEY UPDATE，不挡子表的外键检查。
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 

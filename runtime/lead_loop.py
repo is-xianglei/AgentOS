@@ -27,10 +27,11 @@ from harness.app.loop import (
 from harness.app.ports import ModelSettings
 from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
-from harness.domain.context import messages_from_rows
+from harness.domain.context import Context, messages_from_rows
 from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage, tool_use_ids
 from harness.domain.roles.assistant import Assistant
+from runtime.artifact_context import load_model_artifacts
 from runtime.operations.turn import (
     SuspendedInteraction,
     append_turn_message,
@@ -138,6 +139,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         # 只压缩当前 Turn 之前的历史，原始请求和本轮工具轨迹始终完整保留。
+        execution = self._execution
         self._context = await self._load_messages()
         self._round_settings = self._configuration.round_settings(self._session)
         self._rounds += 1
@@ -153,7 +155,13 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
                 "msg_count": len(self._context),
             },
         )
-        context = self._role.context(messages_from_rows(self._context), self._tools.to_specs())
+        messages = await load_model_artifacts(
+            execution.calls.db,
+            messages_from_rows(self._context),
+            workspace_id=execution.run.workspace_id,
+            user_id=execution.run.user_id,
+        )
+        context = self._role.context(messages, self._tools.to_specs())
         return ModelRequest(context=context, settings=self._round_settings)
 
     async def record_assistant(self, loop_round: LoopRound, reply: StepResult) -> None:
@@ -233,8 +241,25 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             context.history,
             through_message_id=context.through_message_id,
             save=self._snapshot_saver(context.snapshot_id),
+            prepare_context=self._prepare_compaction_context,
         )
         return history + context.current
+
+    async def _prepare_compaction_context(self, context: Context[None]) -> Context[None]:
+        """L2 摘要实际读取图片，附件字节只在压缩模型调用期间存在于内存。"""
+        execution = self._execution
+        messages = await load_model_artifacts(
+            execution.calls.db,
+            context.messages,
+            workspace_id=execution.run.workspace_id,
+            user_id=execution.run.user_id,
+        )
+        return Context(
+            instruction=context.instruction,
+            messages=messages,
+            tools=context.tools,
+            output_type=context.output_type,
+        )
 
     def _snapshot_saver(self, base_snapshot_id: int | None) -> Any:
         """压缩快照的条件写回：以读上下文时的最新快照为基线。"""
@@ -280,8 +305,14 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         """
         round_settings = self._configuration.round_settings(self._session)
         context = await self._load_messages()
+        messages = await load_model_artifacts(
+            self._execution.calls.db,
+            messages_from_rows(context),
+            workspace_id=self._execution.run.workspace_id,
+            user_id=self._execution.run.user_id,
+        )
         reply = await self._step.run(
-            self._role.final_context(messages_from_rows(context)),
+            self._role.final_context(messages),
             round_settings,
         )
         return await self._add_assistant(reply, round_settings)

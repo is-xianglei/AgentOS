@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
 
 if TYPE_CHECKING:
-    # 仅作类型标注：on_turn_completed 收终态操作的同步会话，应用层加载期不导入 SQLAlchemy。
+    # 仅作类型标注，应用层加载期不导入 SQLAlchemy。
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -44,7 +44,7 @@ class MemoryProvider(ABC):
     async def on_turn_completed(self, db: AsyncSession, turn: TurnRef) -> MemoryWriteTicket | None:
         """回合完成时写入记忆（内置实现为登记提取任务），在回合终态操作的事务里、提交之前调用。
 
-        同步、属数据层：只能经 db 做数据库读写，不得有其他 I/O。写入失败不得影响回合终态：实现自行隔离失败
+        只能经 db 异步读写数据库，不得有其他 I/O。写入失败不得影响回合终态：实现自行隔离失败
         （内置实现用 SAVEPOINT 包住入队，失败只回滚 SAVEPOINT 并记日志），不向上抛出。返回的回执由调用方
         在提交之后交给 after_commit；返回 None 表示本轮没有写入。
         """
