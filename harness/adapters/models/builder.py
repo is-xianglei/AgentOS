@@ -1,4 +1,4 @@
-"""按工作区模型端点（ProviderEndpoint，读脚本交回的值对象）构造模型客户端与解析结果。
+"""按工作区模型端点（ProviderEndpoint，读取操作交回的值对象）构造模型客户端与解析结果。
 
 档位收敛（normalize_effort）在这里对每个 Effort 预先算好，写成客户端的档位映射表：
 收敛规则属于模型服务域（model_service.policy），与端点配置一起在构造时一次落定，

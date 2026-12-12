@@ -1,12 +1,14 @@
 """回合配置：一次运行按会话绑定解析出的 Agent 绑定、工具边界与模型，解析后不再变化。
 
-configure_turn 负责读配置（读脚本）与解析模型，TurnConfiguration 只是结果；运行时、循环策略、工具执行与人工交互
+configure_turn 负责读配置（读取操作）与解析模型，TurnConfiguration 只是结果；运行时、循环策略、工具执行与人工交互
 都读同一份配置，不再各自持有一组可变的 active_* 属性。
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentRuntimeConfig, DelegateCatalogEntry
 from core.errors import AgentException
@@ -23,12 +25,12 @@ from harness.domain.prompts.team import render_team_roster
 from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
 from harness.domain.tool import (
     ScopedGrant,
-    ScriptReader,
     ToolBinding,
     ToolProfile,
     select_scoped,
 )
-from runtime.scripts.config import read_turn_config
+from runtime.operations.config import read_turn_config
+from session.contexts import context_only_tool_names, get_context_kind
 from session.service import SessionView
 from tools.actions import CallBinding, ToolGateway
 
@@ -71,6 +73,9 @@ class TurnConfiguration:
     compact_model: ResolvedModel | None
     compact_threshold: int | None
     database_model: bool
+    context_kind: str | None = None
+    context_id: int | None = None
+    context_prompt: str | None = None
     team_roster: str | None = None
 
     @classmethod
@@ -86,14 +91,18 @@ class TurnConfiguration:
         compact_model: ResolvedModel | None = None,
         compact_threshold: int | None = None,
         database_model: bool = False,
+        context_kind: str | None = None,
+        context_id: int | None = None,
+        context_state: dict[str, Any] | None = None,
         team_roster: str | None = None,
     ) -> TurnConfiguration:
         """默认 Agent（会话未绑定自建 Agent）：完整工具集，可以委派。
 
-        binding 是本回合工具调用的落库方式（执行体的 RunCalls：账本与结果行经本执行的工作单元），
-        None 表示网关不能执行工具（请求路径只用配置做校验）；tools 是组装根注入的平台工具集；
+        binding 是本回合工具调用的落库方式（执行体的 RunCalls：账本与结果行经当前异步会话写入），
+        None 表示当前路径不能执行工具（请求路径只用配置做校验）；tools 是组装根注入的平台工具集；
         subagents 是 Agent 工具用的子代理启动器，None 表示本回合不能启动子代理（Agent 工具被调用时报错）；
         resolved 为 None 表示只用平台工具；team_roster 非空表示 Team 会话。
+        context_kind 非空表示会话有 active 上下文：只把该上下文的工具包放进模型可见集，并注入提示片段。
         """
         return cls._assemble(
             binding,
@@ -106,6 +115,9 @@ class TurnConfiguration:
             compact_model=compact_model,
             compact_threshold=compact_threshold,
             database_model=database_model,
+            context_kind=context_kind,
+            context_id=context_id,
+            context_state=context_state,
             team_roster=team_roster,
         )
 
@@ -122,6 +134,9 @@ class TurnConfiguration:
         compact_model: ResolvedModel | None = None,
         compact_threshold: int | None = None,
         database_model: bool = False,
+        context_kind: str | None = None,
+        context_id: int | None = None,
+        context_state: dict[str, Any] | None = None,
     ) -> TurnConfiguration:
         """绑定自建 Agent 的会话：工具与 Skill 以 Agent 配置为准，不能再委派（委派深度为 1）。"""
         return cls._assemble(
@@ -135,6 +150,9 @@ class TurnConfiguration:
             compact_model=compact_model,
             compact_threshold=compact_threshold,
             database_model=database_model,
+            context_kind=context_kind,
+            context_id=context_id,
+            context_state=context_state,
             team_roster=None,
         )
 
@@ -152,6 +170,9 @@ class TurnConfiguration:
         compact_model: ResolvedModel | None,
         compact_threshold: int | None,
         database_model: bool,
+        context_kind: str | None = None,
+        context_id: int | None = None,
+        context_state: dict[str, Any] | None = None,
         team_roster: str | None,
     ) -> TurnConfiguration:
         if resolved is None:
@@ -165,10 +186,13 @@ class TurnConfiguration:
             agent_model_name = None
             skill_ids = None
             allowed_skill_names = None
-            tools = base_tools
+            # 平台工具里只给 lead 能调用的：本体工具这类只绑定到自建 Agent 的工具不进 lead 的默认工具集。
+            tools = base_tools.only(
+                *base_tools.callable_names([tool.name for tool in base_tools.tools], "lead")
+            )
         else:
             runtime_names = base_tools.callable_names(
-                agent.tool_runtime_names,
+                (*agent.tool_runtime_names, "read_artifact"),
                 "user_agent",
                 strict=True,
             )
@@ -181,6 +205,17 @@ class TurnConfiguration:
             skill_ids = agent.skill_ids
             allowed_skill_names = frozenset(agent.skill_names)
             tools = base_tools.only(*runtime_names)
+        # 上下文专用工具：先统一剔除，再把当前上下文的工具实例注入回合与策略全集。
+        context_prompt: str | None = None
+        context_tools = context_only_tool_names()
+        tools = tools.without(*context_tools)
+        context_policies = resolved.policies
+        if context_kind is not None:
+            kind = get_context_kind(context_kind)
+            if kind is not None and kind.tools:
+                tools = tools.with_tools(*kind.tools)
+                context_policies = context_policies.with_tools(*kind.tools)
+                context_prompt = kind.prompt_fragment(context_state or {})
         if team_roster is not None:
             tools = tools.without(*TEAM_SESSION_HIDDEN_TOOLS)
         # 作用域工具接在平台工具裁剪结果之后；Plan Mode 的逐轮裁剪仍由 tools_for_mode 负责。
@@ -198,7 +233,7 @@ class TurnConfiguration:
             tools,
             profile,
             principal_name=principal_name,
-            policies=resolved.policies,
+            policies=context_policies,
             agent_id=agent_id,
             allowed_skill_names=allowed_skill_names,
             subagents=subagents,
@@ -214,13 +249,16 @@ class TurnConfiguration:
             allowed_skill_names=allowed_skill_names,
             delegate_catalog=delegate_catalog,
             tools=tools,
-            policies=resolved.policies,
+            policies=context_policies,
             scoped=resolved,
             gateway=gateway,
             model=model,
             compact_model=compact_model,
             compact_threshold=compact_threshold,
             database_model=database_model,
+            context_kind=context_kind,
+            context_id=context_id,
+            context_prompt=context_prompt,
             team_roster=team_roster,
         )
 
@@ -273,7 +311,7 @@ class TurnConfiguration:
 
 
 async def configure_turn(
-    read: ScriptReader,
+    db: AsyncSession,
     session: SessionView,
     *,
     user_id: int | None,
@@ -287,8 +325,7 @@ async def configure_turn(
 ) -> TurnConfiguration:
     """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
-    read 是读脚本入口（工作单元网关的 read）：Agent 绑定、可委派目录与 Team 名单在一个读脚本里读完（runtime/scripts/
-    config.py），事务随即结束；模型解析经 models（另一次读），两者都不持有调用方的会话。
+    Agent 绑定、可委派目录与 Team 名单由 runtime/operations/config.py 一次读取；模型配置经 models 解析。
     models、tools、subagents 由运行时转交组装根注入的模型解析器、平台工具集与子代理启动器；
     binding 是执行体的工具调用落库方式，请求路径为 None（网关只做校验，不能执行工具）。
     injected 是构造运行时注入的客户端：此时不解析模型，模型参数取客户端自带的默认值，
@@ -298,8 +335,8 @@ async def configure_turn(
     session_agent_id = getattr(session, "agent_id", None)
     if session_agent_id is not None and workspace_id is None:
         raise AgentException.message("缺少可信工作区上下文")
-    source = await read(
-        read_turn_config,
+    source = await read_turn_config(
+        db,
         getattr(session, "id", 0),
         workspace_id,
         session_agent_id,
@@ -311,9 +348,9 @@ async def configure_turn(
     if injected is not None:
         model = ResolvedModel.from_client(injected)
     else:
-        model = await models.for_session(session, "agent")
+        model = await models.for_session(db, session, "agent")
         database_model = model.provider_record_id is not None
-        compact_model = await models.resolve(workspace_id, user_id, "compact")
+        compact_model = await models.resolve(db, workspace_id, user_id, "compact")
         # 端点声明了上下文长度时，压缩阈值取其 3/4。
         if model.context_length is not None:
             compact_threshold = max(1, model.context_length * 3 // 4)
@@ -335,9 +372,19 @@ async def configure_turn(
             binding,
             delegate_catalog=render_delegate_catalog(source.delegate_catalog),
             team_roster=team_roster,
+            context_kind=source.context_kind,
+            context_id=source.context_id,
+            context_state=source.context_state,
             **model_fields,
         )
-    return TurnConfiguration.for_agent(binding, source.agent, **model_fields)
+    return TurnConfiguration.for_agent(
+        binding,
+        source.agent,
+        context_kind=source.context_kind,
+        context_id=source.context_id,
+        context_state=source.context_state,
+        **model_fields,
+    )
 
 
 def _scoped_binding(agent: AgentRuntimeConfig | None) -> ToolBinding:

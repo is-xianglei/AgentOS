@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from core.sse import sse_response
 from runtime.turn_follow import follow_team_notifications, subscribe_activation
@@ -24,12 +24,12 @@ router = APIRouter()
 async def list_members(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    members = await uow.read(
-        team_scripts.list_team_members, session_id, current_user.id, workspace_id
+    members = await team_scripts.list_team_members(
+        db, session_id, current_user.id, workspace_id
     )
     return ok(members, request)
 
@@ -42,12 +42,12 @@ async def list_members(
 async def list_team_messages(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    messages = await uow.read(
-        team_scripts.list_team_messages, session_id, current_user.id, workspace_id
+    messages = await team_scripts.list_team_messages(
+        db, session_id, current_user.id, workspace_id
     )
     return ok(messages, request)
 
@@ -60,12 +60,12 @@ async def list_team_messages(
 async def list_subagent_runs(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    runs = await uow.read(
-        team_scripts.list_subagent_runs, session_id, current_user.id, workspace_id
+    runs = await team_scripts.list_subagent_runs(
+        db, session_id, current_user.id, workspace_id
     )
     return ok(runs, request)
 
@@ -78,14 +78,14 @@ async def list_subagent_runs(
 async def list_activations(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    *, db: DatabaseSession,
 ):
     """最近的激活在前；前端重连时据此找回执行中的激活并订阅其事件流。"""
-    activations = await uow.read(
-        team_scripts.list_activations, session_id, current_user.id, workspace_id, limit
+    activations = await team_scripts.list_activations(
+        db, session_id, current_user.id, workspace_id, limit
     )
     return ok(activations, request)
 
@@ -97,32 +97,32 @@ async def list_activations(
 async def subscribe_activation_events(
     activation_id: UUID,
     session_id: int,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    # 鉴权是一个读脚本，读完事务即结束；SSE 期间请求不持有会话，跟随时的探测各是一次读。
-    await uow.read(
-        team_scripts.check_activation_access,
+    # 鉴权是一个读取操作，读完事务即结束；SSE 期间请求不持有会话，跟随时的探测各是一次读。
+    await team_scripts.check_activation_access(
+        db,
         session_id,
         activation_id,
         current_user.id,
         workspace_id,
     )
-    return sse_response(subscribe_activation(activation_id, uow.read))
+    return sse_response(subscribe_activation(activation_id))
 
 
 @router.get("/stream", summary="订阅会话团队通知流(新激活、自动回合)")
 async def subscribe_team_stream(
     session_id: int,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     after: Annotated[
         str | None,
         Query(pattern=r"^\d+-\d+$", description="上次收到的 cursor,缺省从现存第一条开始"),
     ] = None,
+    *, db: DatabaseSession,
 ):
     """只推通知不推正文:team_activation 带 activation_id,team_lead_turn 带 turn_id,前端据此订阅对应事件流。"""
-    await uow.read(team_scripts.check_read_access, session_id, current_user.id, workspace_id)
+    await team_scripts.check_read_access(db, session_id, current_user.id, workspace_id)
     return sse_response(follow_team_notifications(session_id, after))

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep, get_current_active_user
+from api.deps import CurrentUser, CurrentWorkspaceId, get_current_active_user, DatabaseSession
 from core.responses import ApiResponse, ok
 from workflow import service as workflow_scripts
 from workflow.schemas import (
@@ -24,12 +24,12 @@ router = APIRouter()
 async def create_workflow(
     payload: WorkflowCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    workflow = await uow.write(
-        workflow_scripts.create_workflow, workspace_id, current_user.id, payload
+    workflow = await workflow_scripts.create_workflow(
+        db, workspace_id, current_user.id, payload
     )
     return ok(workflow, request)
 
@@ -41,16 +41,16 @@ async def create_workflow(
 )
 async def list_workflows(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     keyword: str | None = Query(default=None, max_length=128),
     is_enabled: bool | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    *, db: DatabaseSession,
 ):
-    page = await uow.read(
-        workflow_scripts.list_workflows,
+    page = await workflow_scripts.list_workflows(
+        db,
         workspace_id,
         current_user.id,
         keyword,
@@ -84,12 +84,12 @@ async def list_workflow_modes(request: Request):
 async def get_workflow(
     workflow_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    workflow = await uow.read(
-        workflow_scripts.read_workflow, workspace_id, workflow_id, current_user.id
+    workflow = await workflow_scripts.read_workflow(
+        db, workspace_id, workflow_id, current_user.id
     )
     return ok(workflow, request)
 
@@ -103,12 +103,12 @@ async def update_workflow(
     workflow_id: int,
     payload: WorkflowUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    workflow = await uow.write(
-        workflow_scripts.update_workflow, workspace_id, workflow_id, current_user.id, payload
+    workflow = await workflow_scripts.update_workflow(
+        db, workspace_id, workflow_id, current_user.id, payload
     )
     return ok(workflow, request)
 
@@ -121,9 +121,9 @@ async def update_workflow(
 async def delete_workflow(
     workflow_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    await uow.write(workflow_scripts.delete_workflow, workspace_id, workflow_id, current_user.id)
+    await workflow_scripts.delete_workflow(db, workspace_id, workflow_id, current_user.id)
     return ok(WorkflowDeleteResult(deleted=True), request)

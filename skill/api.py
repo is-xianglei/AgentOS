@@ -2,7 +2,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, Request, Response, UploadFile
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from skill.schemas import (
@@ -40,14 +40,14 @@ def _check_bundle_size(data: bytes) -> bytes:
     response_model=ApiResponse[SkillResponse],
 )
 async def upload_skill(
+    db: DatabaseSession,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     file: SkillZipFile,
 ):
     data = _check_bundle_size(await file.read())
-    skill = await skill_actions.create_from_zip(uow, workspace_id, current_user.id, data)
+    skill = await skill_actions.create_from_zip(db, workspace_id, current_user.id, data)
     return ok(skill, request)
 
 
@@ -72,15 +72,14 @@ async def validate_skill(
     response_model=ApiResponse[SkillResponse],
 )
 async def create_skill(
+    db: DatabaseSession,
     payload: SkillCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     skill = await skill_actions.create_from_fields(
-        uow,
-        workspace_id,
+        db, workspace_id,
         current_user.id,
         **payload.model_dump(),
     )
@@ -94,11 +93,11 @@ async def create_skill(
 )
 async def list_skills(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    skills = await uow.read(skill_scripts.list_skills, workspace_id)
+    skills = await skill_scripts.list_skills(db, workspace_id)
     return ok(skills, request)
 
 
@@ -108,13 +107,13 @@ async def list_skills(
     response_model=ApiResponse[SkillDetailResponse],
 )
 async def get_skill(
+    db: DatabaseSession,
     skill_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    detail = await skill_actions.get_detail(uow.read, workspace_id, skill_id)
+    detail = await skill_actions.get_detail(db, workspace_id, skill_id)
     return ok(detail, request)
 
 
@@ -124,16 +123,15 @@ async def get_skill(
     response_model=ApiResponse[SkillResponse],
 )
 async def update_skill(
+    db: DatabaseSession,
     skill_id: int,
     payload: SkillUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     skill = await skill_actions.update_from_fields(
-        uow,
-        workspace_id,
+        db, workspace_id,
         skill_id,
         current_user.id,
         **payload.model_dump(),
@@ -147,17 +145,16 @@ async def update_skill(
     response_model=ApiResponse[SkillResponse],
 )
 async def replace_skill_bundle(
+    db: DatabaseSession,
     skill_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     file: SkillZipFile,
 ):
     data = _check_bundle_size(await file.read())
     skill = await skill_actions.replace_from_zip(
-        uow,
-        workspace_id,
+        db, workspace_id,
         skill_id,
         current_user.id,
         data,
@@ -174,12 +171,12 @@ async def set_skill_enabled(
     skill_id: int,
     payload: SkillEnabledRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    skill = await uow.write(
-        skill_scripts.set_skill_enabled, workspace_id, skill_id, current_user.id, payload.enabled
+    skill = await skill_scripts.set_skill_enabled(
+        db, workspace_id, skill_id, current_user.id, payload.enabled
     )
     return ok(skill, request)
 
@@ -191,12 +188,12 @@ async def set_skill_enabled(
     responses={200: {"content": {"application/zip": {}}}},
 )
 async def export_skill(
+    db: DatabaseSession,
     skill_id: int,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> Response:
-    archive = await skill_actions.export_zip(uow.read, workspace_id, skill_id)
+    archive = await skill_actions.export_zip(db, workspace_id, skill_id)
     # 与 SSE 一样属于统一响应外壳的例外:二进制下载无法套 {data, error, request_id}。
     return Response(
         content=archive.data,
@@ -213,9 +210,9 @@ async def export_skill(
 async def delete_skill(
     skill_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    deleted = await uow.write(skill_scripts.delete_skill, workspace_id, skill_id, current_user.id)
+    deleted = await skill_scripts.delete_skill(db, workspace_id, skill_id, current_user.id)
     return ok({"deleted": deleted}, request)

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from team_definition import service as definition_scripts
 from team_definition.schemas import (
@@ -22,12 +22,12 @@ router = APIRouter()
 async def create_team_definition(
     payload: TeamDefinitionCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    definition = await uow.write(
-        definition_scripts.create_definition, workspace_id, current_user.id, payload
+    definition = await definition_scripts.create_definition(
+        db, workspace_id, current_user.id, payload
     )
     return ok(definition, request)
 
@@ -39,16 +39,16 @@ async def create_team_definition(
 )
 async def list_team_definitions(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     keyword: str | None = Query(default=None, max_length=128),
     is_enabled: bool | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    *, db: DatabaseSession,
 ):
-    page = await uow.read(
-        definition_scripts.list_definitions,
+    page = await definition_scripts.list_definitions(
+        db,
         workspace_id,
         current_user.id,
         keyword,
@@ -67,12 +67,12 @@ async def list_team_definitions(
 async def get_team_definition(
     definition_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    definition = await uow.read(
-        definition_scripts.read_definition, workspace_id, definition_id, current_user.id
+    definition = await definition_scripts.read_definition(
+        db, workspace_id, definition_id, current_user.id
     )
     return ok(definition, request)
 
@@ -86,12 +86,12 @@ async def update_team_definition(
     definition_id: int,
     payload: TeamDefinitionUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    definition = await uow.write(
-        definition_scripts.update_definition,
+    definition = await definition_scripts.update_definition(
+        db,
         workspace_id,
         definition_id,
         current_user.id,
@@ -108,11 +108,11 @@ async def update_team_definition(
 async def delete_team_definition(
     definition_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    await uow.write(
-        definition_scripts.delete_definition, workspace_id, definition_id, current_user.id
+    await definition_scripts.delete_definition(
+        db, workspace_id, definition_id, current_user.id
     )
     return ok(TeamDefinitionDeleteResult(deleted=True), request)

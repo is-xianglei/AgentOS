@@ -4,9 +4,6 @@
 探测成功才写库 → 让本进程的连接与缓存失效（手动刷新只清工具清单缓存）。角色、上限与重名这些业务规则归数据所属域
 （mcp_server 的 McpServerService），这里只编排，不重复校验。
 
-registry 的每个方法是经工作单元网关执行的一个短事务（docs/short-transaction-design.md §5.6）：探测与授权等网络动作
-夹在两次工作单元之间，期间不持有事务；写回按读到的 config_rev 条件写，期间被别人改过即报 409。
-
 OAuth 的两个半程：发起时先经 registry 核对当前用户能授权这个 server（看不到即 404，私有 server 因此只有 owner
 本人能授权），再由连接器发现、注册并返回授权地址；完成时连接器核对 state 的发起人就是当前用户、换 token，
 token 经 registry 写入（授权期间 config_rev 变了拒绝）。客户端注册信息由适配器经 McpOAuthStore 写入。
@@ -14,6 +11,8 @@ token 经 registry 写入（授权期间 config_rev 变了拒绝）。客户端�
 
 import logging
 from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from harness.app.mcp_port import McpServerConnector, McpServerRegistry
@@ -48,11 +47,13 @@ class McpAdminService:
     def __init__(
         self,
         *,
+        db: AsyncSession,
         registry: McpServerRegistry,
         connector: McpServerConnector,
         workspace_id: int,
         user_id: int,
     ) -> None:
+        self._db = db
         self._registry = registry
         self._connector = connector
         self._workspace_id = workspace_id
@@ -141,14 +142,16 @@ class McpAdminService:
             server_id,
         )
         return await self._connector.begin_oauth(
+            self._db,
             config,
             workspace_id=self._workspace_id,
             user_id=self._user_id,
         )
 
     async def complete_oauth(self, callback: OAuthCallback) -> McpServerView:
-        """授权后半程：换 token → 写库（提交）→ 本进程旧缓存作废 → 用新 token 回写快照（另一个短事务）。"""
+        """授权后半程：换 token → 写库 → 本进程旧缓存作废 → 用新 token 回写快照。"""
         grant = await self._connector.complete_oauth(
+            self._db,
             callback,
             workspace_id=self._workspace_id,
             user_id=self._user_id,
@@ -156,7 +159,9 @@ class McpAdminService:
         )
         server = await self._registry.save_oauth_token(self._workspace_id, self._user_id, grant)
         await self._connector.forget_user(grant.server_id, self._user_id)
-        await self._connector.refresh_oauth_snapshot(server.config, self._user_id, grant.token)
+        await self._connector.refresh_oauth_snapshot(
+            self._db, server.config, self._user_id, grant.token
+        )
         return server
 
     async def revoke_oauth(self, server_id: int) -> bool:

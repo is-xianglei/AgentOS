@@ -2,8 +2,8 @@
 
 > 状态：S1～S3 与 S4 的释放、孤儿对账已实现（2026-11-27），第 16 节按推荐项落地；S0 实测、归档层、管理 API 未做。
 > 实现与本文不同的地方、已知限制见第 18 节。
-> 上位文档：[agent-architecture.md](agent-architecture.md)（分层、端口、组装根）、
-> [short-transaction-design.md](short-transaction-design.md)（事务脚本、网关、工具账本、输入队列）。本文只写沙箱的增量。
+> 本文保留沙箱功能的设计与实施记录。当前数据库会话生命周期和执行提交边界以
+> [agent-architecture.md](agent-architecture.md) 第 2 节为准；本文早期的网关与事务脚本描述已不代表当前实现。
 > 参照：
 > - HugAgentOS `src/backend/core/sandbox/`：OpenSandbox provider 的分层，第 2 节逐层对照。
 > - CubeSandbox Python SDK `cubesandbox` 0.8.0：`sdk/python/README.zh.md` 与 `sdk/python/cubesandbox/*.py` 源码；
@@ -152,7 +152,6 @@ flowchart TB
         SESS["SandboxSessions"]
         CMDS["SessionCommands"]
         DRIVER{{"SandboxDriver 端口"}}
-        UOW{{"UnitOfWork 端口"}}
     end
 
     subgraph DOM["harness/domain"]
@@ -178,13 +177,13 @@ flowchart TB
     FACADE --> SESS
     FACADE --> CMDS
     SESS --> DRIVER
-    SESS --> UOW
     CMDS --> DRIVER
-    CMDS --> UOW
     WATCH --> CMDS
     LIFE --> WATCH
     API --> SVC
-    UOW -.->|database/uow.py| SVC --> DB
+    SESS --> SVC
+    CMDS --> SVC
+    SVC --> DB
     DRIVER -.->|实现| CUBE
     DRIVER -.->|实现| HOST
     CUBE --> HELPER
@@ -244,7 +243,7 @@ flowchart LR
 | 应用层：驱动端口 | `harness/app/sandbox_admin.py`（新，S4） | `SandboxAdminService`：管理视图、重置、停止命令 |
 | 适配层 | `harness/adapters/sandbox/`（新） | `cube/`（唯一导入 SDK）、`host/`（开发用）、`helper/`（命令助手本体与编解码） |
 | 业务域 | `sandbox/`（新 feature 包） | ORM、Repository、`SandboxService` 与脚本、HTTP 路由；不做网络 I/O |
-| 编排层 | `runtime/command_watch.py`（新）、`runtime/scripts/`（改） | 后台命令看护；轮次边界认领完成通知 |
+| 编排层 | `runtime/command_watch.py`（新）、`runtime/operations/`（改） | 后台命令看护；轮次边界认领完成通知 |
 | 工具 | `harness/adapters/tools/builtin/`（改） | Bash 改写、新增 BashOutput / BashStop / BashList、文件工具与 SkillRun 改经 `ctx.sandbox` |
 | 组装根 | `harness/bootstrap.py`（改） | `Harness.sandbox_driver`、`sandbox_driver()` 进程单例、看护进程的装配 |
 | 模板 | `deploy/cube-template/`（新） | Dockerfile：基于官方 `sandbox-code` 镜像，加用户、目录与命令助手 |
@@ -478,8 +477,8 @@ class SandboxDriver(Protocol):
 4. 建成但 bind 之前进程崩溃：VM 带着 creation-token 标签成了孤儿，由 10.5 节的对账销毁
 ```
 
-- 绑定与认领经**不属于任何执行的网关**（`DetachedUnitOfWork`）：会话沙箱是会话级资源，子代理、队友都会触发，不属于某个运行。
-  真正产生效果的命令写入走本执行的网关、带围栏（5.3 节），所以已经失租的运行最多建出一台没人用的 VM，不会启动命令。
+- 绑定与认领由运行时操作在自己的 `AsyncSession` 中调用 `SandboxService`：会话沙箱是会话级资源，子代理、队友都会触发，不专属某个运行。
+  命令写入沿用执行租约围栏（5.3 节），所以失租运行不会启动命令。
 - **句柄缓存：** 以 `external_id` 为键，只存在于本进程，有效期短于空闲暂停阈值。丢了无害，下次 `resume` 即可。
 - **规格漂移：** 现行 `spec.fingerprint()` 与行上的 `spec_hash` 不一致时，分两种情况：
   - 只有出口策略变了，且驱动支持 `egress_update`：调用 `update_egress`，再写回新的 hash（V6）。
@@ -769,8 +768,8 @@ cubemastercli tpl create-from-image \
 | `record_command_started`、`detach_command`、`finish_command` | 本执行（带围栏） | 前台路径的状态推进 |
 | `claim_command_watch` | 不属于执行 | `FOR UPDATE SKIP LOCKED` 认领一批：已转后台的，或前台超过等待窗口加宽限、租约过期的 |
 | `record_command_progress` | 不属于执行 | 写尾部、游标，续租 |
-| `finish_watched_command` | 唤醒型（`RequestUnitOfWork`） | 按 `state='running' AND watch_owner=?` CAS 写终态；有接收方的置 pending，交回 WakeHint（9.2 节） |
-| `claim_command_notices` | 由 `runtime/scripts` 的认领脚本组合调用 | `SandboxService` 的公开方法：把本轮认领的通知标 consumed、记 notice_turn_id，返回渲染所需的值 |
+| `finish_watched_command` | 运行时操作 | 按 `state='running' AND watch_owner=?` CAS 写终态；有接收方的置 pending，交回 WakeHint（9.2 节） |
+| `claim_command_notices` | 由 `runtime/operations` 的认领脚本组合调用 | `SandboxService` 的公开方法：把本轮认领的通知标 consumed、记 notice_turn_id，返回渲染所需的值 |
 | `release_session_sandboxes` | 由 session 域的删除脚本组合调用 | 存活行转 released，写 outbox |
 | `claim_releases`、`complete_release` | 不属于执行 | outbox 的认领与完成 |
 | `select_archive_candidates`、`begin_archive`、`complete_archive`、`abort_archive` | 不属于执行 | 归档（S4） |
@@ -1181,10 +1180,9 @@ S2 必须一次切换全部碰文件的工具（8.3 节的不变量），不保�
   和「runtime/、harness/app、harness/domain 导入 `harness.adapters.sandbox`」。
 - **CLAUDE.md「数据与工具」第 5 条：** 由「文件类工具使用 pathlib.Path、显式 UTF-8」改为「文件类工具经 `ctx.sandbox` 访问会话沙箱，
   先校验路径与参数」。
-- **short-transaction-design.md §7.2 工具表：** Bash、SkillRun 改为 reconcile；新增 BashOutput、BashStop、BashList，均为 safe。
-- **short-transaction-design.md §8.1 输入来源：** 增加 `sandbox_commands` 的完成通知。
-- **`RequestUnitOfWork` 的文档串：** 由「HTTP 请求里要唤醒运行的写入口」扩为「不属于任何执行、需要唤醒运行的写入口」，
-  因为看护进程也要用它。
+- **工具策略：** Bash、SkillRun 使用 reconcile；新增 BashOutput、BashStop、BashList，均为 safe。
+- **命令完成通知：** 增加 `sandbox_commands` 的完成通知。
+- **结束通知的事务边界：** 看护进程通过运行时操作调用 `SandboxService`，使用操作自身的 `AsyncSession`，并在提交后派发唤醒提示。
 - **agent-architecture.md 第 1 节：** `Harness` 字段增加 `sandbox_driver`。
 - **删除：** `core/executor.py`、`AGENTOS_SKILL_EXEC_MAX_OUTPUT`。
 

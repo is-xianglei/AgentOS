@@ -1,7 +1,7 @@
 """Memory Job 的数据层：入队、Dream 门控、认领、交还、收尾与失败记录（同步，只 flush 不提交）。
 
-模型调用与 Memory Worker 在 memory/jobs/actions.py（docs/short-transaction-design.md §3.1 F12）；
-MemoryJobRunner 的每一段是本模块末尾的一个事务脚本，经不属于任何执行的网关提交。
+模型调用与 Memory Worker 在 memory/jobs/actions.py；
+MemoryJobRunner 的每一段是本模块末尾的一个数据库操作，经不属于任何执行的事务提交。
 """
 
 from collections.abc import Callable
@@ -9,11 +9,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
-from harness.app.uow_port import script_limits
 from memory.jobs.dream import (
     DreamApplyResult,
     DreamModelRef,
@@ -45,14 +44,14 @@ EnvModel = Callable[[str], str]
 
 
 class MemoryJobService:
-    """在业务事务中可靠创建 Memory Job，并承载 Runner 各段短事务里的数据读写。"""
+    """在业务事务中可靠创建 Memory Job，并承载 Runner 各段数据库事务里的数据读写。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
 
-    def enqueue_extract(
+    async def enqueue_extract(
         self,
         session_id: int,
         turn_id: UUID,
@@ -64,8 +63,8 @@ class MemoryJobService:
         会话与轮次经会话域按 ID 读取，须在提交回合终态的同一事务里调用，才能读到已完成的轮次。
         """
         sessions = SessionService(self.db)
-        session = sessions.get_required(session_id)
-        turn = sessions.get_turn_required(turn_id)
+        session = await sessions.get_required(session_id)
+        turn = await sessions.get_turn_required(turn_id)
         if (
             turn.status != "completed"
             or turn.completed_message_id is None
@@ -83,7 +82,7 @@ class MemoryJobService:
                 },
             )
 
-        space = self.memory_repo.get_or_create_space_for_update(
+        space = await self.memory_repo.get_or_create_space_for_update(
             turn.workspace_id,
             turn.user_id,
         )
@@ -100,7 +99,7 @@ class MemoryJobService:
         # 由调用方的 SAVEPOINT 隔离,不影响主链路。
         from model_service.service import ModelService
 
-        provider = ModelService(self.db).select_provider(
+        provider = await ModelService(self.db).select_provider(
             turn.workspace_id,
             turn.user_id,
             scenario="memory_extractor",
@@ -111,7 +110,7 @@ class MemoryJobService:
             payload["model_provider_id"] = provider.provider_id
         else:
             model = env_model("memory_extractor")
-        return self.job_repo.enqueue_extract(
+        return await self.job_repo.enqueue_extract(
             space_id=space.id,
             session_id=session.id,
             turn_id=turn.id,
@@ -123,7 +122,7 @@ class MemoryJobService:
             payload=payload,
         )
 
-    def record_extract_success_and_maybe_enqueue_dream(
+    async def record_extract_success_and_maybe_enqueue_dream(
         self,
         job: MemoryJobRecord,
         *,
@@ -134,19 +133,19 @@ class MemoryJobService:
         if job.job_type != "extract" or job.session_id is None:
             raise RuntimeError("只有来源完整的提取Job才能推进Dream门控")
 
-        space = self.memory_repo.get_space_for_worker(job.space_id, for_update=True)
+        space = await self.memory_repo.get_space_for_worker(job.space_id, for_update=True)
         if space is None:
             raise RuntimeError("提取Job所属Memory空间不存在")
         # 计数单位是「会话」：同一会话在上次 Dream 之后已有成功提取时不重复计数。
         # 本 Job 尚未标记成功，不会被这次查询统计到。
         since = space.last_dream_at or datetime.min.replace(tzinfo=UTC)
-        already_counted = self.job_repo.has_succeeded_extract_for_session_since(
+        already_counted = await self.job_repo.has_succeeded_extract_for_session_since(
             space.id,
             job.session_id,
             since,
         )
         if not already_counted:
-            self.memory_repo.increment_sessions_since_dream(
+            await self.memory_repo.increment_sessions_since_dream(
                 space.workspace_id,
                 space.user_id,
                 space.id,
@@ -156,7 +155,7 @@ class MemoryJobService:
             return None
         if not MemoryRolloutService.dream_enabled(space.user_id):
             return None
-        active_count = self.memory_repo.count_active_items(
+        active_count = await self.memory_repo.count_active_items(
             space.workspace_id,
             space.user_id,
             space.id,
@@ -180,13 +179,13 @@ class MemoryJobService:
 
         # 门控全部通过即记为一次扫描，即使下面因已有 Dream 而不入队，
         # 也要按扫描间隔节流，避免每次提取成功都重复检查。
-        self.memory_repo.mark_dream_scan(
+        await self.memory_repo.mark_dream_scan(
             space.workspace_id,
             space.user_id,
             space,
             scanned_at=completed_at,
         )
-        if self.job_repo.has_live_dream(space.id):
+        if await self.job_repo.has_live_dream(space.id):
             return None
 
         # 幂等键带上扫描时间窗编号，同一窗口内的重复触发只会入队一次。
@@ -198,7 +197,7 @@ class MemoryJobService:
         # Dream 直接按自身场景解析,不再继承 Extractor 的模型配置。
         from model_service.service import ModelService
 
-        provider = ModelService(self.db).select_provider(
+        provider = await ModelService(self.db).select_provider(
             space.workspace_id,
             space.user_id,
             scenario="memory_dream",
@@ -209,7 +208,7 @@ class MemoryJobService:
             payload["model_provider_id"] = provider.provider_id
         else:
             model = env_model("memory_dream")
-        return self.job_repo.enqueue_dream(
+        return await self.job_repo.enqueue_dream(
             space_id=space.id,
             idempotency_key=idempotency_key,
             max_attempts=settings.memory_job_max_attempts,
@@ -219,9 +218,9 @@ class MemoryJobService:
             payload=payload,
         )
 
-    # ----- MemoryJobRunner 各段短事务的数据部分（提交与回滚在 memory/jobs/actions.py） -----
+    # ----- MemoryJobRunner 各段数据库事务的数据部分（提交与回滚在 memory/jobs/actions.py） -----
 
-    def claim(
+    async def claim(
         self,
         *,
         worker_id: str,
@@ -234,7 +233,7 @@ class MemoryJobService:
         user_id: int | None,
     ) -> tuple[tuple[UUID, str], ...]:
         """认领一批可执行的 Job，返回 (Job ID, 类型)；提交之后才允许进入读取和模型调用阶段。"""
-        jobs = self.job_repo.claim_available(
+        jobs = await self.job_repo.claim_available(
             worker_id=worker_id,
             lease_seconds=lease_seconds,
             limit=limit,
@@ -246,11 +245,11 @@ class MemoryJobService:
         )
         return tuple((job.id, job.job_type) for job in jobs)
 
-    def release_worker_leases(self, worker_id: str) -> int:
+    async def release_worker_leases(self, worker_id: str) -> int:
         """把 worker_id 认领中的 Job 交还队列，返回交还数量。"""
-        return self.job_repo.release_worker_leases(worker_id)
+        return await self.job_repo.release_worker_leases(worker_id)
 
-    def finish_extraction(
+    async def finish_extraction(
         self,
         job_id: UUID,
         worker_id: str,
@@ -262,7 +261,7 @@ class MemoryJobService:
         """应用提取结果、推进 Dream 门控并标记成功，三者在调用方的同一事务内。"""
         # 影子模式只记录候选数量供灰度对比，不写任何 Memory 数据。
         if mode == "shadow":
-            job = self.job_repo.require_owned_lease(job_id, worker_id)
+            job = await self.job_repo.require_owned_lease(job_id, worker_id)
             if (job.payload or {}).get("mode") != "shadow":
                 raise MemoryExtractionFailure(
                     "mode_changed",
@@ -284,11 +283,11 @@ class MemoryJobService:
                     "catalog_version": job.base_catalog_version,
                 },
             }
-            self.job_repo.mark_succeeded(job, worker_id)
+            await self.job_repo.mark_succeeded(job, worker_id)
             return applied
 
-        applied = MemoryExtractionService(self.db).apply(job_id, worker_id, result)
-        job = self.job_repo.require_owned_lease(job_id, worker_id)
+        applied = await MemoryExtractionService(self.db).apply(job_id, worker_id, result)
+        job = await self.job_repo.require_owned_lease(job_id, worker_id)
         if (job.payload or {}).get("mode", "active") != mode:
             raise MemoryExtractionFailure(
                 "mode_changed",
@@ -297,19 +296,19 @@ class MemoryJobService:
             )
         job.payload = {**(job.payload or {}), "result": applied.to_payload()}
         completed_at = datetime.now(UTC)
-        self.record_extract_success_and_maybe_enqueue_dream(
+        await self.record_extract_success_and_maybe_enqueue_dream(
             job,
             completed_at=completed_at,
             env_model=env_model,
         )
-        self.job_repo.mark_succeeded(
+        await self.job_repo.mark_succeeded(
             job,
             worker_id,
             finished_at=completed_at,
         )
         return applied
 
-    def finish_dream(
+    async def finish_dream(
         self,
         job_id: UUID,
         worker_id: str,
@@ -317,31 +316,31 @@ class MemoryJobService:
         result: MemoryDreamResult,
     ) -> DreamApplyResult:
         """应用 Dream 操作集并标记成功，两者在调用方的同一事务内。"""
-        applied = MemoryDreamService(self.db).apply(
+        applied = await MemoryDreamService(self.db).apply(
             job_id,
             worker_id,
             prepared,
             result,
         )
-        job = self.job_repo.require_owned_lease(job_id, worker_id)
+        job = await self.job_repo.require_owned_lease(job_id, worker_id)
         job.payload = {**(job.payload or {}), "result": applied.to_payload()}
-        self.job_repo.mark_succeeded(job, worker_id)
+        await self.job_repo.mark_succeeded(job, worker_id)
         return applied
 
-    def record_failure(
+    async def record_failure(
         self,
         job_id: UUID,
         worker_id: str,
         failure: MemoryExtractionFailure | MemoryDreamFailure,
     ) -> None:
         """按失败语义记录 Job：可重试的按退避时间重新排队，否则进入终态。"""
-        job = self.job_repo.require_owned_lease(job_id, worker_id)
+        job = await self.job_repo.require_owned_lease(job_id, worker_id)
         # attempts 在认领时已加一，第 1 次失败对应第一档退避。
         delay_index = min(max(job.attempts - 1, 0), len(_RETRY_DELAYS_SECONDS) - 1)
         # 重试退避基于 DB 时钟，与认领条件的 func.now() 使用同一时间源。
         retry_at = func.now() + timedelta(seconds=_RETRY_DELAYS_SECONDS[delay_index])
         # 截断到列宽 String(64) / String(1000)。
-        self.job_repo.mark_failed(
+        await self.job_repo.mark_failed(
             job,
             worker_id,
             retryable=failure.retryable,
@@ -351,13 +350,13 @@ class MemoryJobService:
         )
 
 
-# ---------- 事务脚本：Memory Worker 与就地执行经不属于任何执行的网关逐段提交（docs/short-transaction-design.md §12） ----------
-# 每段一个短事务：认领、读取来源、冻结 Dream 快照、应用结果、记录失败、交还租约与保留清理；模型端点的解析与模型调用
+# ---------- 数据库操作：Memory Worker 与就地执行经不属于任何执行的事务逐段提交 ----------
+# 每段一个数据库事务：认领、读取来源、冻结 Dream 快照、应用结果、记录失败、交还租约与保留清理；模型端点的解析与模型调用
 # 都在脚本之外。Job 租约由认领写入，之后每段都在锁内或读时校验租约仍属本 Worker。
 
 
-def claim_jobs(
-    db: Session,
+async def claim_jobs(
+    db: AsyncSession,
     *,
     worker_id: str,
     lease_seconds: float,
@@ -369,7 +368,7 @@ def claim_jobs(
     user_id: int | None,
 ) -> tuple[tuple[UUID, str], ...]:
     """认领一批可执行的 Job（SKIP LOCKED + 租约），提交之后才进入读取与模型调用。"""
-    return MemoryJobService(db).claim(
+    return await MemoryJobService(db).claim(
         worker_id=worker_id,
         lease_seconds=lease_seconds,
         limit=limit,
@@ -381,28 +380,28 @@ def claim_jobs(
     )
 
 
-def release_worker_leases(db: Session, worker_id: str) -> int:
+async def release_worker_leases(db: AsyncSession, worker_id: str) -> int:
     """把本 Worker 认领中的 Job 交还队列（Worker 关闭时），返回交还数量。"""
-    return MemoryJobService(db).release_worker_leases(worker_id)
+    return await MemoryJobService(db).release_worker_leases(worker_id)
 
 
-def load_extraction_source(db: Session, job_id: UUID, worker_id: str) -> ExtractionSource:
-    """读脚本：提取来源（租约只读校验），模型端点由动作层在事务之外按 Job 冻结的模型解析。"""
-    return MemoryExtractionService(db).load_source(job_id, worker_id)
+async def load_extraction_source(db: AsyncSession, job_id: UUID, worker_id: str) -> ExtractionSource:
+    """读取操作：提取来源（租约只读校验），模型端点由动作层在事务之外按 Job 冻结的模型解析。"""
+    return await MemoryExtractionService(db).load_source(job_id, worker_id)
 
 
-def read_dream_model(db: Session, job_id: UUID, worker_id: str) -> DreamModelRef:
-    """读脚本：Dream 的预检（租约、Job、输入上限）与解析模型端点要的值。"""
-    return MemoryDreamService(db).model_ref(job_id, worker_id)
+async def read_dream_model(db: AsyncSession, job_id: UUID, worker_id: str) -> DreamModelRef:
+    """读取操作：Dream 的预检（租约、Job、输入上限）与解析模型端点要的值。"""
+    return await MemoryDreamService(db).model_ref(job_id, worker_id)
 
 
-def freeze_dream(db: Session, job_id: UUID, worker_id: str, model: str) -> PreparedDream:
+async def freeze_dream(db: AsyncSession, job_id: UUID, worker_id: str, model: str) -> PreparedDream:
     """锁住 Job 校验租约，重读来源并冻结 Catalog 版本与 Revision 集合（模型端点已在事务之外解析）。"""
-    return MemoryDreamService(db).freeze(job_id, worker_id, model=model)
+    return await MemoryDreamService(db).freeze(job_id, worker_id, model=model)
 
 
-def finish_extraction(
-    db: Session,
+async def finish_extraction(
+    db: AsyncSession,
     job_id: UUID,
     worker_id: str,
     result: MemoryExtractionResult,
@@ -410,36 +409,32 @@ def finish_extraction(
     env_model: EnvModel,
 ) -> MemoryApplyResult:
     """应用提取结果、推进 Dream 门控并标记成功，一次提交。"""
-    return MemoryJobService(db).finish_extraction(
+    return await MemoryJobService(db).finish_extraction(
         job_id, worker_id, result, mode=mode, env_model=env_model
     )
 
 
-def finish_dream(
-    db: Session,
+async def finish_dream(
+    db: AsyncSession,
     job_id: UUID,
     worker_id: str,
     prepared: PreparedDream,
     result: MemoryDreamResult,
 ) -> DreamApplyResult:
     """应用 Dream 操作集并标记成功，一次提交。"""
-    return MemoryJobService(db).finish_dream(job_id, worker_id, prepared, result)
+    return await MemoryJobService(db).finish_dream(job_id, worker_id, prepared, result)
 
 
-def record_job_failure(
-    db: Session,
+async def record_job_failure(
+    db: AsyncSession,
     job_id: UUID,
     worker_id: str,
     failure: MemoryExtractionFailure | MemoryDreamFailure,
 ) -> None:
     """按失败语义记录 Job：可重试的退避后重新排队，否则进入终态。"""
-    MemoryJobService(db).record_failure(job_id, worker_id, failure)
+    await MemoryJobService(db).record_failure(job_id, worker_id, failure)
 
 
-# 保留清理一批的数据库时限（docs/short-transaction-design.md §14）：一条 DELETE 最多删
-# memory_retention_batch_size（上限 1 万）条 Item 并级联 Revision 与 Source，扫描按 Space 分页直到额度用完，
-# 语句数随 Space 数增长。全局时限按毫秒级的事务脚本定，这里在脚本上显式放宽，不全局放宽。
-@script_limits(statement_seconds=120, transaction_seconds=300)
-def cleanup_retention(db: Session, after_space_id: int) -> MemoryRetentionResult:
+async def cleanup_retention(db: AsyncSession, after_space_id: int) -> MemoryRetentionResult:
     """保留清理一批（一次提交），返回值带下一批的起点。"""
-    return MemoryRetentionService(db).cleanup_batch(after_space_id=after_space_id)
+    return await MemoryRetentionService(db).cleanup_batch(after_space_id=after_space_id)

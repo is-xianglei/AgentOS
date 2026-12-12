@@ -2,7 +2,8 @@ from datetime import UTC, datetime
 
 from sqlalchemy import Integer, all_, func, literal, select
 from sqlalchemy.dialects.postgresql import ARRAY, array
-from sqlalchemy.orm import aliased, Session
+from sqlalchemy.orm import aliased
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from department.models import DepartmentRecord
 
@@ -14,19 +15,19 @@ DEPARTMENT_TREE_LOCK_NAMESPACE = 0x44455054
 class DepartmentRepository:
     """部门持久化，仅操作 department 域拥有的表。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def lock_tree(self, workspace_id: int) -> None:
+    async def lock_tree(self, workspace_id: int) -> None:
         """对工作区的部门树加事务级咨询锁，串行化层级调整与删除，防止成环或挂在已删除部门下。
 
         锁在事务提交或回滚时自动释放，同一事务内重复获取不会阻塞自己。
         """
-        self.db.execute(
+        await self.db.execute(
             select(func.pg_advisory_xact_lock(DEPARTMENT_TREE_LOCK_NAMESPACE, workspace_id))
         )
 
-    def create(
+    async def create(
         self,
         workspace_id: int,
         name: str,
@@ -48,11 +49,11 @@ class DepartmentRepository:
             is_active=is_active,
         )
         self.db.add(department)
-        self.db.flush()
-        self.db.refresh(department)
+        await self.db.flush()
+        await self.db.refresh(department)
         return department
 
-    def get_by_id(
+    async def get_by_id(
         self,
         workspace_id: int,
         department_id: int,
@@ -61,9 +62,9 @@ class DepartmentRepository:
             DepartmentRecord.id == department_id,
             DepartmentRecord.workspace_id == workspace_id,
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def list_by_ids(
+    async def list_by_ids(
         self,
         workspace_id: int,
         department_ids: list[int],
@@ -78,17 +79,17 @@ class DepartmentRepository:
             )
             .order_by(DepartmentRecord.sort_order, DepartmentRecord.name, DepartmentRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_workspace(self, workspace_id: int) -> list[DepartmentRecord]:
+    async def list_by_workspace(self, workspace_id: int) -> list[DepartmentRecord]:
         stmt = (
             select(DepartmentRecord)
             .where(DepartmentRecord.workspace_id == workspace_id)
             .order_by(DepartmentRecord.sort_order, DepartmentRecord.name, DepartmentRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_ancestors(
+    async def list_ancestors(
         self,
         workspace_id: int,
         department_id: int,
@@ -132,9 +133,9 @@ class DepartmentRepository:
             .where(tree.c.depth > 0)
             .order_by(tree.c.depth)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_descendants(
+    async def list_descendants(
         self,
         workspace_id: int,
         department_id: int,
@@ -182,9 +183,9 @@ class DepartmentRepository:
                 DepartmentRecord.id,
             )
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def has_children(self, workspace_id: int, department_id: int) -> bool:
+    async def has_children(self, workspace_id: int, department_id: int) -> bool:
         stmt = (
             select(DepartmentRecord.id)
             .where(
@@ -193,15 +194,15 @@ class DepartmentRepository:
             )
             .limit(1)
         )
-        return self.db.scalar(stmt) is not None
+        return await self.db.scalar(stmt) is not None
 
-    def update(self, department: DepartmentRecord) -> DepartmentRecord:
-        self.db.flush()
-        self.db.refresh(department)
+    async def update(self, department: DepartmentRecord) -> DepartmentRecord:
+        await self.db.flush()
+        await self.db.refresh(department)
         return department
 
-    def delete(self, department: DepartmentRecord) -> None:
+    async def delete(self, department: DepartmentRecord) -> None:
         """软删除部门，记录保留在表中。"""
         department.is_deleted = True
         department.deleted_at = datetime.now(UTC)
-        self.db.flush()
+        await self.db.flush()

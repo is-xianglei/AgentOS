@@ -70,7 +70,7 @@ class ToolRecord(Base):
 
 
 class ToolCallRecord(Base):
-    """工具调用记录，兼作工具效果账本（docs/short-transaction-design.md §7.1）。
+    """工具调用记录，兼作工具效果账本。
 
     账本键 (run_id, caller_key, tool_use_id) 三者同时有值或同时为空；有值时唯一，同一 tool_use 至多一条记录。
     """

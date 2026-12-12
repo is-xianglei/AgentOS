@@ -1,14 +1,15 @@
 """SSE 跟随:流式接口从本次执行起点跟随,订阅接口先发快照再跟随,读到 run_end 结束。
 
-发言注入了已有回合时,流式接口按这条输入跟随(docs/short-transaction-design.md §8.5):跟随的回合以终态结束而输入
+发言注入了已有回合时，流式接口按这条输入跟随：跟随的回合以终态结束而输入
 不是它认领的,就切到负责这条输入的回合(认领它的后继,或还没认领时会话的活跃回合),推一帧 run_switched 再按订阅语义
 跟随,直到认领该输入的回合结束;回合挂起等人(run_end 为 awaiting_interaction)时与新回合的流一样在此结束。
 
 两条路径共用 _tail:XREAD BLOCK 等新事件;Stream 头部被裁剪越过游标时重发 run_snapshot;
-已离开执行(不在执行中、也不待调度器认领或续跑)却迟迟等不到 run_end(写入方与补写方都失败)时,按数据库状态合成 run_end;
-待认领(queued)与中断后待续跑(running 而租约已过期)的运行还会有事件与 run_end,与执行中一样继续等。
+执行已结束却迟迟等不到 run_end（写入方与补写方都失败）时，按数据库状态合成 run_end；
+事件按写入 Stream 的先后到达,不带编号,也不按编号去重;
+待启动（queued）的运行由写入请求直接启动。
 lead 回合与队友激活的事件流形状相同,只是执行状态分别从 session_turns 与 team_activations 读取。
-跟随不持有数据库会话:每次探测是调用方给的 read 执行的一个读脚本(runtime/scripts/follow.py),读完事务即结束。
+跟随请求使用自己的 AsyncSession 读取运行状态，读完即关闭会话。
 会话团队流只承载通知(新激活、新的自动回合),按游标持续跟随,不会结束。
 """
 
@@ -26,10 +27,10 @@ from core.run_events import (
     get_run_event_store,
 )
 from core.run_state import TurnState, restore, snapshot_frame
+from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
-from harness.domain.tool import ScriptReader
 from runtime.execution import run_end_status
-from runtime.scripts.follow import activation_execution, input_turn, turn_execution
+from runtime.operations.follow import activation_execution, input_turn, turn_execution
 from runtime.team import team_stream_key
 from session.service import TurnExecutionState
 
@@ -43,16 +44,18 @@ _ORPHAN_IDLE_POLLS = 3
 type ExecutionProbe = Callable[[UUID], Awaitable[TurnExecutionState | None]]
 
 
-def _turn_probe(read: ScriptReader) -> ExecutionProbe:
+def _turn_probe() -> ExecutionProbe:
     async def probe(turn_id: UUID) -> TurnExecutionState | None:
-        return await read(turn_execution, turn_id)
+        async with AsyncSessionLocal() as db:
+            return await turn_execution(db, turn_id)
 
     return probe
 
 
-def _activation_probe(read: ScriptReader) -> ExecutionProbe:
+def _activation_probe() -> ExecutionProbe:
     async def probe(activation_id: UUID) -> TurnExecutionState | None:
-        return await read(activation_execution, activation_id)
+        async with AsyncSessionLocal() as db:
+            return await activation_execution(db, activation_id)
 
     return probe
 
@@ -60,17 +63,11 @@ def _activation_probe(read: ScriptReader) -> ExecutionProbe:
 def _synth_run_end(
     turn_id: UUID,
     execution: TurnExecutionState | None,
-    sequence: int,
 ) -> dict[str, Any]:
     """写入方与回收方都没写出 run_end 时，按数据库状态补一个；查不到轮次则视为中断。"""
-    if execution is not None:
-        status = run_end_status(execution.status)
-        offset = execution.last_event_offset
-    else:
-        status = "interrupted"
-        offset = sequence
+    status = run_end_status(execution.status) if execution is not None else "interrupted"
     event = RunEvent.run_end(str(turn_id), status)
-    event.sequence = offset
+    event.sequence = execution.last_event_offset if execution is not None else 0
     return event.to_dict()
 
 
@@ -98,7 +95,7 @@ async def _tail(
     *,
     next_run: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
-    """ended 是已折叠进快照、但尚未下发的最近一次 run_end(订阅时执行方正在清租约)。
+    """ended 是已折叠进快照、但尚未下发的最近一次 run_end。
 
     next_run 为 True 时跟随下一次运行:读到 run_started 之前的 run_end(awaiting_interaction)不下发。
     人工交互决定之后回合一定会继续(被认领执行,或被停止并另写终态的 run_end),挂起的 run_end 不会是结尾。
@@ -118,7 +115,7 @@ async def _tail(
                 return
             idle_polls += 1
             if idle_polls >= _ORPHAN_IDLE_POLLS:
-                yield _synth_run_end(turn_id, execution, last_seq)
+                yield _synth_run_end(turn_id, execution)
                 return
             continue
         idle_polls = 0
@@ -132,7 +129,6 @@ async def _tail(
         for entry_cursor, event in batch:
             cursor = entry_cursor
             sequence = event.get("sequence")
-            # 迟到或重复的事件(sequence 不大于已发出的)不再下发,与 reducer 的折叠规则一致。
             if not isinstance(sequence, int) or sequence <= last_seq:
                 continue
             last_seq = sequence
@@ -145,7 +141,7 @@ async def _tail(
                 and event.get("status") == "awaiting_interaction"
             ):
                 # 跟随决定之后的下一次运行:挂起那次执行的 run_end 晚于决定写出,不是本次跟随的结尾
-                # (docs/short-transaction-design.md §11.2)。
+                # 决定对应的下一次运行，其 run_end 不代表本次跟随结束。
                 continue
             yield event
             if event.get("type") == "run_end":
@@ -153,16 +149,16 @@ async def _tail(
 
 
 async def follow_execution(
-    handle: ExecutionHandle, read: ScriptReader
+    handle: ExecutionHandle,
 ) -> AsyncIterator[dict[str, Any]]:
-    """流式接口:新回合从执行起点跟随,第一帧是带 turn_id 的 run_started(调度器认领之后才有)。
+    """流式接口：新回合从执行起点跟随，第一帧是带 turn_id 的 run_started。
 
     发言注入了已有的活跃回合时(handle.input_id 非空),第一帧是 input_queued(带 input_id、client_input_id 与
     turn_id),之后按这条输入跟随(_follow_input)。人工交互的决定从决定时的位置跟随下一次运行;同一决定的重放
-    与提问被取消按订阅语义返回现状(handle.follow)。read 执行探测用的读脚本。
+    与提问被取消按订阅语义返回现状(handle.follow)。read 执行探测用的读取操作。
     """
     if handle.follow == "subscribe":
-        async for event in subscribe_turn(handle.turn_id, read):
+        async for event in subscribe_turn(handle.turn_id):
             yield event
         return
     if handle.input_id is not None:
@@ -174,7 +170,7 @@ async def follow_execution(
             "client_input_id": handle.client_input_id,
         }
         async for event in _follow_input(
-            handle.session_id, handle.turn_id, handle.input_id, handle.client_input_id, read
+            handle.session_id, handle.turn_id, handle.input_id, handle.client_input_id
         ):
             yield event
         return
@@ -183,8 +179,8 @@ async def follow_execution(
         store,
         handle.turn_id,
         handle.start_cursor,
-        handle.start_offset,
-        _turn_probe(read),
+        0,
+        _turn_probe(),
         next_run=handle.follow == "next_run",
     ):
         yield event
@@ -195,7 +191,6 @@ async def _follow_input(
     turn_id: UUID,
     input_id: int,
     client_input_id: str | None,
-    read: ScriptReader,
 ) -> AsyncIterator[dict[str, Any]]:
     """按订阅语义跟随负责这条输入的回合(快照、之后的事件、run_end),直到认领它的回合结束。
 
@@ -208,13 +203,14 @@ async def _follow_input(
     current = turn_id
     while True:
         ended: dict[str, Any] | None = None
-        async for event in subscribe_turn(current, read):
+        async for event in subscribe_turn(current):
             if event.get("type") == "run_end":
                 ended = event
             yield event
         if ended is None or ended.get("status") == "awaiting_interaction":
             return
-        target = await read(input_turn, input_id)
+        async with AsyncSessionLocal() as db:
+            target = await input_turn(db, input_id)
         if target is None or target == current:
             return
         yield {
@@ -228,17 +224,15 @@ async def _follow_input(
         current = target
 
 
-async def subscribe_turn(turn_id: UUID, read: ScriptReader) -> AsyncIterator[dict[str, Any]]:
+async def subscribe_turn(turn_id: UUID) -> AsyncIterator[dict[str, Any]]:
     """订阅 lead 回合:先发 run_snapshot,再跟随;已无执行中任务且已有 run_end 时补发后结束。"""
-    async for event in _subscribe(turn_id, _turn_probe(read)):
+    async for event in _subscribe(turn_id, _turn_probe()):
         yield event
 
 
-async def subscribe_activation(
-    activation_id: UUID, read: ScriptReader
-) -> AsyncIterator[dict[str, Any]]:
+async def subscribe_activation(activation_id: UUID) -> AsyncIterator[dict[str, Any]]:
     """订阅队友激活:语义与 subscribe_turn 相同,事件的 turn_id 字段即激活 ID。"""
-    async for event in _subscribe(activation_id, _activation_probe(read)):
+    async for event in _subscribe(activation_id, _activation_probe()):
         yield event
 
 
@@ -264,19 +258,21 @@ async def _subscribe(turn_id: UUID, probe: ExecutionProbe) -> AsyncIterator[dict
     executing = execution is not None and execution.live
     if not exists and not executing:
         # key 已过期:明确告知客户端改用消息历史接口加载。
-        if execution is not None:
-            status = run_end_status(execution.status)
-            offset = execution.last_event_offset
-        else:
-            status = "interrupted"
-            offset = 0
+        status = run_end_status(execution.status) if execution is not None else "interrupted"
         event = RunEvent.run_end(str(turn_id), status, expired=True)
-        event.sequence = offset
+        event.sequence = execution.last_event_offset if execution is not None else 0
         yield event.to_dict()
         return
     yield snapshot_frame(str(turn_id), state)
     if state.run_end is not None and not executing:
         yield state.run_end
         return
-    async for event in _tail(store, turn_id, cursor, state.last_offset, probe, state.run_end):
+    async for event in _tail(
+        store,
+        turn_id,
+        cursor,
+        state.last_offset,
+        probe,
+        state.run_end,
+    ):
         yield event

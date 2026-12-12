@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from market.models import MarketListingRecord
@@ -68,7 +68,7 @@ def build_skill_snapshot(bundle: SkillBundle) -> dict[str, Any]:
     }
 
 
-def check_preset_tools(
+async def check_preset_tools(
     presets: list[OfficialPreset],
     tool_catalog_service: ToolCatalogService,
 ) -> None:
@@ -76,7 +76,7 @@ def check_preset_tools(
     for preset in presets:
         if preset.kind != "agent":
             continue
-        resolution = tool_catalog_service.resolve_tool_keys(
+        resolution = await tool_catalog_service.resolve_tool_keys(
             preset.snapshot["agent"]["tool_keys"],
             profile="user_agent",
         )
@@ -94,8 +94,8 @@ def check_preset_tools(
 # ---------- 同步进市场 ----------
 
 
-def sync_presets(
-    db: Session,
+async def sync_presets(
+    db: AsyncSession,
     presets: list[OfficialPreset],
     parses: SkillMdParses,
 ) -> list[PresetSyncOutcome]:
@@ -109,29 +109,29 @@ def sync_presets(
     """
     # 2. 多个进程同时启动时，咨询锁让同步排队执行；后到的进程拿到锁时能看到先到者提交的结果。
     repo = MarketRepository(db)
-    repo.lock_official_sync()
+    await repo.lock_official_sync()
 
     # 3. 工具要对照库里的工具目录校验，所以启动时排在内置工具目录同步之后。
-    check_preset_tools(presets, ToolCatalogService(db))
+    await check_preset_tools(presets, ToolCatalogService(db))
 
     # 4. 逐个同步代码里的预置。
     service = MarketService(db)
     outcomes: list[PresetSyncOutcome] = []
     synced_keys: set[tuple[str, str]] = set()
     for preset in presets:
-        outcome = _sync_preset(repo, service, preset, parses)
+        outcome = await _sync_preset(repo, service, preset, parses)
         outcomes.append(outcome)
         synced_keys.add((preset.kind, preset.key))
 
     # 5. 库里有、代码里已删除的官方条目改为 removed；已安装出去的副本不受影响。
-    for listing in repo.list_official_listings():
+    for listing in await repo.list_official_listings():
         if (listing.kind, listing.official_key) in synced_keys:
             continue
         if listing.status == "removed":
             continue
         listing.status = "removed"
         listing.status_reason = REMOVED_REASON
-        listing = repo.update(listing)
+        listing = await repo.update(listing)
         outcomes.append(_outcome(listing, "removed"))
 
     for outcome in outcomes:
@@ -151,7 +151,7 @@ def sync_presets(
     return outcomes
 
 
-def _sync_preset(
+async def _sync_preset(
     repo: MarketRepository,
     service: MarketService,
     preset: OfficialPreset,
@@ -160,11 +160,11 @@ def _sync_preset(
     """同步一个预置：新建、新增版本、从 removed 恢复上架，或者不动。"""
     snapshot_hash = compute_snapshot_hash(preset.snapshot)
     # 已经持有同步咨询锁，这里仍加行锁，是 publish_version 的约定：调用方先锁住条目。
-    listing = repo.get_official_listing_for_update(preset.kind, preset.key)
+    listing = await repo.get_official_listing_for_update(preset.kind, preset.key)
 
     # 代码里有、库里没有：新建条目，再建版本 1 并上架。
     if listing is None:
-        listing = repo.create_listing(
+        listing = await repo.create_listing(
             kind=preset.kind,
             status="unlisted",
             is_official=True,
@@ -174,28 +174,28 @@ def _sync_preset(
             source_skill_id=None,
             created_by_user_id=None,
         )
-        listing = _publish_new_version(repo, service, listing, preset, snapshot_hash, parses)
+        listing = await _publish_new_version(repo, service, listing, preset, snapshot_hash, parses)
         return _outcome(listing, "created")
 
     current_hash = None
     if listing.current_version_number is not None:
-        current_hash = repo.get_snapshot_hash(listing.id, listing.current_version_number)
+        current_hash = await repo.get_snapshot_hash(listing.id, listing.current_version_number)
 
     # 内容变了：新增一个版本并设为当前版本；之前被标为 removed 的也随之重新上架。
     if current_hash != snapshot_hash:
-        listing = _publish_new_version(repo, service, listing, preset, snapshot_hash, parses)
+        listing = await _publish_new_version(repo, service, listing, preset, snapshot_hash, parses)
         return _outcome(listing, "updated")
 
     # 内容没变：不建新版本。之前从代码里删过、被标为 removed 的恢复上架。
     if listing.status == "removed":
         listing.status = "listed"
         listing.status_reason = None
-        listing = repo.update(listing)
+        listing = await repo.update(listing)
         return _outcome(listing, "restored")
     return _outcome(listing, "unchanged")
 
 
-def _publish_new_version(
+async def _publish_new_version(
     repo: MarketRepository,
     service: MarketService,
     listing: MarketListingRecord,
@@ -204,8 +204,8 @@ def _publish_new_version(
     parses: SkillMdParses,
 ) -> MarketListingRecord:
     """新增一个已通过的版本并设为当前版本。官方内容不经审核，提交人和审核人都为空。"""
-    version_number = repo.get_max_version_number(listing.id) + 1
-    version = repo.create_version(
+    version_number = await repo.get_max_version_number(listing.id) + 1
+    version = await repo.create_version(
         listing_id=listing.id,
         version_number=version_number,
         status="approved",
@@ -217,7 +217,7 @@ def _publish_new_version(
         reviewed_by_user_id=None,
         reviewed_at=None,
     )
-    return service.publish_version(listing, version, parses)
+    return await service.publish_version(listing, version, parses)
 
 
 def _outcome(listing: MarketListingRecord, action: str) -> PresetSyncOutcome:

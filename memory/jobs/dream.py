@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
@@ -168,7 +168,7 @@ class DreamSource:
 
 @dataclass(frozen=True)
 class DreamModelRef:
-    """解析 Dream 模型端点要的值：目标 Space 的归属与 Job 冻结的模型名、供应商（读脚本交回，动作层在事务外解析）。"""
+    """解析 Dream 模型端点要的值：目标 Space 的归属与 Job 冻结的模型名、供应商（读取操作交回，动作层在事务外解析）。"""
 
     workspace_id: int
     user_id: int
@@ -244,31 +244,31 @@ class _DreamAudit(BaseModel):
 class MemoryDreamService:
     """准备、执行、应用和按作用域回滚 Dream 操作集。"""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: AsyncSession) -> None:
         self.db = db
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
 
-    def load_source(self, job_id: UUID, worker_id: str, *, lock: bool = True) -> DreamSource:
+    async def load_source(self, job_id: UUID, worker_id: str, *, lock: bool = True) -> DreamSource:
         """校验 Lease，读取目标 Space 与全部 active 条目；输入超限时整体失败。
 
         lock 为 False 时只读校验 Lease（只读事务里不能加锁），用于解析模型端点之前的预检；冻结快照时加锁重读。
         """
         if lock:
-            job = self.job_repo.require_owned_lease(job_id, worker_id)
+            job = await self.job_repo.require_owned_lease(job_id, worker_id)
         else:
-            found = self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
+            found = await self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
             if found is None:
                 raise RuntimeError("Memory Job Lease已过期或不属于当前Worker")
             job = found
         if job.job_type != "dream":
             raise MemoryDreamFailure("invalid_job", "Job不是Dream任务", retryable=False)
-        space = self.memory_repo.get_space_for_worker(job.space_id)
+        space = await self.memory_repo.get_space_for_worker(job.space_id)
         if space is None:
             raise MemoryDreamFailure("space_missing", "Dream目标空间不存在", retryable=False)
 
         entries = tuple(
-            self.memory_repo.list_active_dream_entries(
+            await self.memory_repo.list_active_dream_entries(
                 space.workspace_id,
                 space.user_id,
                 space.id,
@@ -284,9 +284,9 @@ class MemoryDreamService:
             )
         return DreamSource(job, space, entries)
 
-    def model_ref(self, job_id: UUID, worker_id: str) -> DreamModelRef:
+    async def model_ref(self, job_id: UUID, worker_id: str) -> DreamModelRef:
         """解析模型端点之前的预检：与冻结时同样校验 Lease、Job 与输入上限（报错先后不变），交回端点解析要的值。"""
-        source = self.load_source(job_id, worker_id, lock=False)
+        source = await self.load_source(job_id, worker_id, lock=False)
         job, space = source.job, source.space
         return DreamModelRef(
             workspace_id=space.workspace_id,
@@ -295,14 +295,14 @@ class MemoryDreamService:
             provider_id=(job.payload or {}).get("model_provider_id"),
         )
 
-    def freeze(self, job_id: UUID, worker_id: str, *, model: str) -> PreparedDream:
+    async def freeze(self, job_id: UUID, worker_id: str, *, model: str) -> PreparedDream:
         """加锁重读来源并冻结快照：模型端点已在事务之外解析好，model 是本次请求的模型名。"""
-        return self.freeze_source(self.load_source(job_id, worker_id), model=model)
+        return await self.freeze_source(await self.load_source(job_id, worker_id), model=model)
 
-    def freeze_source(self, source: DreamSource, *, model: str) -> PreparedDream:
+    async def freeze_source(self, source: DreamSource, *, model: str) -> PreparedDream:
         """冻结 Catalog 版本和 active Revision ID 集合；客户端由动作层在事务之外补上。"""
         job, space, entries = source.job, source.space, source.entries
-        self.job_repo.update_dream_snapshot(
+        await self.job_repo.update_dream_snapshot(
             job,
             base_catalog_version=space.catalog_version,
             revision_ids=[entry.revision_id for entry in entries],
@@ -318,21 +318,21 @@ class MemoryDreamService:
             entries=entries,
         )
 
-    def apply(
+    async def apply(
         self,
         job_id: UUID,
         worker_id: str,
         prepared: PreparedDream,
         result: MemoryDreamResult,
     ) -> DreamApplyResult:
-        """CAS 校验通过后，在一个短事务内应用完整 Dream 操作集。"""
-        job = self.job_repo.require_owned_lease(job_id, worker_id)
+        """CAS 校验通过后，在一个同一数据库事务中应用完整 Dream 操作集。"""
+        job = await self.job_repo.require_owned_lease(job_id, worker_id)
         if job.job_type != "dream" or job.id != prepared.job_id:
             raise MemoryDreamFailure("invalid_job", "Dream Job引用无效", retryable=False)
         if job.space_id != prepared.space_id:
             raise MemoryDreamFailure("space_scope_invalid", "Dream目标空间无效", retryable=False)
 
-        space = self.memory_repo.get_space_for_worker(job.space_id, for_update=True)
+        space = await self.memory_repo.get_space_for_worker(job.space_id, for_update=True)
         if (
             space is None
             or space.workspace_id != prepared.workspace_id
@@ -343,7 +343,7 @@ class MemoryDreamService:
         self._validate_catalog_cas(job, space, prepared)
 
         current_entries = tuple(
-            self.memory_repo.list_active_dream_entries(
+            await self.memory_repo.list_active_dream_entries(
                 prepared.workspace_id,
                 prepared.user_id,
                 prepared.space_id,
@@ -358,7 +358,7 @@ class MemoryDreamService:
 
         # 按 ID 升序锁定所有被引用的 Item；查不全说明引用了非 active 或他人的 Memory。
         required_ids = self._required_item_ids(result.operations)
-        locked_items = self.memory_repo.get_active_items_by_ids_for_update(
+        locked_items = await self.memory_repo.get_active_items_by_ids_for_update(
             prepared.workspace_id,
             prepared.user_id,
             prepared.space_id,
@@ -377,7 +377,7 @@ class MemoryDreamService:
         audit_changes: list[_DreamAuditChange] = []
         for operation in result.operations:
             if isinstance(operation, DreamMergeOperation):
-                self._apply_merge(
+                await self._apply_merge(
                     job.id,
                     worker_id,
                     space,
@@ -387,7 +387,7 @@ class MemoryDreamService:
                     audit_changes,
                 )
             elif isinstance(operation, DreamUpdateOperation):
-                self._apply_update(
+                await self._apply_update(
                     job.id,
                     worker_id,
                     space,
@@ -397,7 +397,7 @@ class MemoryDreamService:
                     audit_changes,
                 )
             elif isinstance(operation, DreamSupersedeOperation):
-                self._apply_state_change(
+                await self._apply_state_change(
                     job.id,
                     worker_id,
                     space,
@@ -410,7 +410,7 @@ class MemoryDreamService:
                     audit_changes=audit_changes,
                 )
             else:
-                self._apply_state_change(
+                await self._apply_state_change(
                     job.id,
                     worker_id,
                     space,
@@ -423,7 +423,7 @@ class MemoryDreamService:
                     audit_changes=audit_changes,
                 )
 
-        catalog_version = self.memory_repo.finalize_dream(
+        catalog_version = await self.memory_repo.finalize_dream(
             prepared.workspace_id,
             prepared.user_id,
             space,
@@ -435,7 +435,7 @@ class MemoryDreamService:
             after_catalog_version=catalog_version,
             changes=audit_changes,
         )
-        self.job_repo.merge_payload(job, {"dream_audit": audit.model_dump(mode="json")})
+        await self.job_repo.merge_payload(job, {"dream_audit": audit.model_dump(mode="json")})
         return DreamApplyResult(
             changed_item_ids=tuple(change.item_id for change in audit_changes),
             operation_count=len(result.operations),
@@ -443,7 +443,7 @@ class MemoryDreamService:
             catalog_version=catalog_version,
         )
 
-    def rollback_dream(
+    async def rollback_dream(
         self,
         workspace_id: int,
         user_id: int,
@@ -453,7 +453,7 @@ class MemoryDreamService:
         actor_id: str | None = None,
     ) -> DreamRollbackResult:
         """在可信作用域内按 Dream 前 Revision 恢复，并追加新的 Revision。"""
-        job = self.job_repo.get_by_id_for_scope(
+        job = await self.job_repo.get_by_id_for_scope(
             workspace_id,
             user_id,
             dream_job_id,
@@ -482,7 +482,7 @@ class MemoryDreamService:
                 retryable=False,
             )
 
-        space = self.memory_repo.get_space(workspace_id, user_id, for_update=True)
+        space = await self.memory_repo.get_space(workspace_id, user_id, for_update=True)
         if space is None or space.id != job.space_id:
             raise MemoryDreamFailure("space_scope_invalid", "Dream目标空间越界", retryable=False)
         if space.catalog_version != expected_after_catalog_version:
@@ -497,13 +497,13 @@ class MemoryDreamService:
         items_by_id: dict[int, MemoryItemRecord] = {}
         revisions_by_id: dict[int, MemoryRevisionRecord] = {}
         for change in sorted(audit.changes, key=lambda value: value.item_id):
-            item = self.memory_repo.get_item(
+            item = await self.memory_repo.get_item(
                 workspace_id,
                 user_id,
                 change.item_id,
                 for_update=True,
             )
-            before_revision = self.memory_repo.get_revision_by_id_for_scope(
+            before_revision = await self.memory_repo.get_revision_by_id_for_scope(
                 workspace_id,
                 user_id,
                 space.id,
@@ -519,7 +519,7 @@ class MemoryDreamService:
                     "Dream回滚所需Item或Revision不存在",
                     retryable=False,
                 )
-            current_revision = self.memory_repo.get_current_revision(
+            current_revision = await self.memory_repo.get_current_revision(
                 workspace_id,
                 user_id,
                 item,
@@ -549,14 +549,14 @@ class MemoryDreamService:
         rollback_revisions: list[dict[str, int | str]] = []
         effective_actor_id = actor_id or f"rollback:{dream_job_id}"
         for change in reversed(audit.changes):
-            item = self.memory_repo.restore_item_from_revision(
+            item = await self.memory_repo.restore_item_from_revision(
                 workspace_id,
                 user_id,
                 space,
                 items_by_id[change.item_id],
                 revisions_by_id[change.before_revision_id],
             )
-            revision = self._create_dream_revision(
+            revision = await self._create_dream_revision(
                 dream_job_id,
                 effective_actor_id,
                 space,
@@ -573,12 +573,12 @@ class MemoryDreamService:
                 }
             )
 
-        catalog_version = self.memory_repo.increment_catalog_version(
+        catalog_version = await self.memory_repo.increment_catalog_version(
             workspace_id,
             user_id,
             space,
         )
-        self.job_repo.merge_payload(
+        await self.job_repo.merge_payload(
             job,
             {
                 "dream_rollback": {
@@ -595,7 +595,7 @@ class MemoryDreamService:
             catalog_version=catalog_version,
         )
 
-    def rollback_dream_for_api(
+    async def rollback_dream_for_api(
         self,
         workspace_id: int,
         user_id: int,
@@ -606,7 +606,7 @@ class MemoryDreamService:
     ) -> DreamRollbackResult:
         """API 入口：委托 rollback_dream，并将 MemoryDreamFailure 映射为 AgentException。"""
         try:
-            return self.rollback_dream(
+            return await self.rollback_dream(
                 workspace_id,
                 user_id,
                 dream_job_id,
@@ -787,7 +787,7 @@ class MemoryDreamService:
             retryable=False,
         )
 
-    def _apply_merge(
+    async def _apply_merge(
         self,
         job_id: UUID,
         worker_id: str,
@@ -798,12 +798,12 @@ class MemoryDreamService:
         audit_changes: list[_DreamAuditChange],
     ) -> None:
         survivor_id = operation.source_ids[0]
-        survivor = self._update_content(
+        survivor = await self._update_content(
             space,
             items_by_id[survivor_id],
             operation.target,
         )
-        survivor_revision = self._create_dream_revision(
+        survivor_revision = await self._create_dream_revision(
             job_id,
             worker_id,
             space,
@@ -822,7 +822,7 @@ class MemoryDreamService:
         )
 
         for source_id in operation.source_ids[1:]:
-            self._apply_state_change(
+            await self._apply_state_change(
                 job_id,
                 worker_id,
                 space,
@@ -835,7 +835,7 @@ class MemoryDreamService:
                 audit_changes=audit_changes,
             )
 
-    def _apply_update(
+    async def _apply_update(
         self,
         job_id: UUID,
         worker_id: str,
@@ -845,12 +845,12 @@ class MemoryDreamService:
         items_by_id: dict[int, MemoryItemRecord],
         audit_changes: list[_DreamAuditChange],
     ) -> None:
-        item = self._update_content(
+        item = await self._update_content(
             space,
             items_by_id[operation.item_id],
             operation.target,
         )
-        revision = self._create_dream_revision(
+        revision = await self._create_dream_revision(
             job_id,
             worker_id,
             space,
@@ -868,13 +868,13 @@ class MemoryDreamService:
             )
         )
 
-    def _update_content(
+    async def _update_content(
         self,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         target: DreamMemoryTarget,
     ) -> MemoryItemRecord:
-        return self.memory_repo.update_item(
+        return await self.memory_repo.update_item(
             space.workspace_id,
             space.user_id,
             space,
@@ -885,7 +885,7 @@ class MemoryDreamService:
             body=target.body,
         )
 
-    def _apply_state_change(
+    async def _apply_state_change(
         self,
         job_id: UUID,
         worker_id: str,
@@ -899,7 +899,7 @@ class MemoryDreamService:
         related_item_ids: list[int],
         audit_changes: list[_DreamAuditChange],
     ) -> None:
-        item = self.memory_repo.update_item_state(
+        item = await self.memory_repo.update_item_state(
             space.workspace_id,
             space.user_id,
             space,
@@ -907,7 +907,7 @@ class MemoryDreamService:
             status=status,
             superseded_by_id=superseded_by_id,
         )
-        revision = self._create_dream_revision(
+        revision = await self._create_dream_revision(
             job_id,
             worker_id,
             space,
@@ -917,7 +917,7 @@ class MemoryDreamService:
         )
         audit_changes.append(self._audit_change(action, before, item, revision, related_item_ids))
 
-    def _create_dream_revision(
+    async def _create_dream_revision(
         self,
         run_id: UUID,
         actor_id: str,
@@ -928,7 +928,7 @@ class MemoryDreamService:
         user_id: int,
     ) -> MemoryRevisionRecord:
         # actor_id 截断到列宽 String(120)。
-        revision = self.memory_repo.create_revision(
+        revision = await self.memory_repo.create_revision(
             workspace_id,
             user_id,
             space,
@@ -937,7 +937,7 @@ class MemoryDreamService:
             actor_id=actor_id[:120],
             run_id=run_id,
         )
-        self.memory_repo.create_source(
+        await self.memory_repo.create_source(
             workspace_id,
             user_id,
             space=space,
@@ -996,18 +996,18 @@ class MemoryDreamService:
         return {"active_memories": active_memories}
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
-def rollback_dream_by_user(
-    db: Session,
+async def rollback_dream_by_user(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     dream_job_id: UUID,
     expected_after_catalog_version: int,
 ) -> MemoryDreamRollbackResponse:
     """按审计快照回滚一次已完成的 Dream；Catalog 版本与预期不符时报冲突。"""
-    result = MemoryDreamService(db).rollback_dream_for_api(
+    result = await MemoryDreamService(db).rollback_dream_for_api(
         workspace_id,
         user_id,
         dream_job_id,

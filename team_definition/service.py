@@ -1,11 +1,11 @@
-"""可复用 Team 定义的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+"""可复用 Team 定义的数据层；模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作。"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypedDict, cast
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentDefinitionService
 from core.errors import AgentException
@@ -67,12 +67,12 @@ class TeamDefinitionPage:
 class TeamDefinitionService:
     """Team 定义、成员名单与工作区权限的业务入口；读写权限、隔离与软删除语义同 Workflow。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = TeamDefinitionRepository(db)
         self.agent_definition_service = AgentDefinitionService(db)
 
-    def create_definition(
+    async def create_definition(
         self,
         *,
         workspace_id: int,
@@ -82,12 +82,12 @@ class TeamDefinitionService:
         is_enabled: bool,
         members: Sequence[TeamDefinitionMemberInput],
     ) -> TeamDefinitionRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        self._require_name_available(workspace_id, name)
-        rows = self._require_valid_members(workspace_id, members)
+        await self._require_write_access(workspace_id, actor_user_id)
+        await self._require_name_available(workspace_id, name)
+        rows = await self._require_valid_members(workspace_id, members)
         # 名称预检查无法阻止并发创建同名 Team，由部分唯一索引兜底并转成 409。
         try:
-            definition = self.repo.create(
+            definition = await self.repo.create(
                 workspace_id=workspace_id,
                 name=name,
                 description=description,
@@ -96,10 +96,10 @@ class TeamDefinitionService:
             )
         except IntegrityError as exc:
             raise AgentException.message("Team名称已存在", status_code=409) from exc
-        self.repo.replace_members(definition.id, rows)
-        return self._get_required(workspace_id, definition.id)
+        await self.repo.replace_members(definition.id, rows)
+        return await self._get_required(workspace_id, definition.id)
 
-    def list_definitions(
+    async def list_definitions(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -109,11 +109,11 @@ class TeamDefinitionService:
         limit: int,
         offset: int,
     ) -> TeamDefinitionPage:
-        WorkspaceService(self.db).require_active_membership(
+        await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
         )
-        records, total = self.repo.list_and_count(
+        records, total = await self.repo.list_and_count(
             workspace_id,
             keyword=keyword,
             is_enabled=is_enabled,
@@ -122,19 +122,19 @@ class TeamDefinitionService:
         )
         return TeamDefinitionPage(tuple(records), total, limit, offset)
 
-    def get_definition(
+    async def get_definition(
         self,
         workspace_id: int,
         definition_id: int,
         actor_user_id: int,
     ) -> TeamDefinitionRecord:
-        WorkspaceService(self.db).require_active_membership(
+        await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
         )
-        return self._get_required(workspace_id, definition_id)
+        return await self._get_required(workspace_id, definition_id)
 
-    def update_definition(
+    async def update_definition(
         self,
         workspace_id: int,
         definition_id: int,
@@ -143,10 +143,10 @@ class TeamDefinitionService:
         *,
         members: Sequence[TeamDefinitionMemberInput] | None = None,
     ) -> TeamDefinitionRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        definition = self._get_required_for_update(workspace_id, definition_id)
+        await self._require_write_access(workspace_id, actor_user_id)
+        definition = await self._get_required_for_update(workspace_id, definition_id)
         if "name" in updates and updates["name"] != definition.name:
-            self._require_name_available(
+            await self._require_name_available(
                 workspace_id,
                 updates["name"],
                 exclude_definition_id=definition.id,
@@ -154,31 +154,31 @@ class TeamDefinitionService:
         # members 为 None 表示不调整名单；名单校验放在改字段之前，失败时定义不被改动。
         rows: list[MemberRow] | None = None
         if members is not None:
-            rows = self._require_valid_members(workspace_id, members)
+            rows = await self._require_valid_members(workspace_id, members)
 
         # updates 只包含客户端显式提交的字段，字段名与 TeamDefinitionRecord 列名一致。
         for field_name, value in updates.items():
             setattr(definition, field_name, value)
         # 预检查之后仍可能有并发请求抢先占用同名，由部分唯一索引兜底并转成 409。
         try:
-            self.repo.update(definition)
+            await self.repo.update(definition)
         except IntegrityError as exc:
             raise AgentException.message("Team名称已存在", status_code=409) from exc
         if rows is not None:
-            self.repo.replace_members(definition.id, rows)
-        return self._get_required(workspace_id, definition.id)
+            await self.repo.replace_members(definition.id, rows)
+        return await self._get_required(workspace_id, definition.id)
 
-    def delete_definition(
+    async def delete_definition(
         self,
         workspace_id: int,
         definition_id: int,
         actor_user_id: int,
     ) -> None:
-        self._require_write_access(workspace_id, actor_user_id)
-        definition = self._get_required_for_update(workspace_id, definition_id)
-        self.repo.soft_delete(definition)
+        await self._require_write_access(workspace_id, actor_user_id)
+        definition = await self._get_required_for_update(workspace_id, definition_id)
+        await self.repo.soft_delete(definition)
 
-    def require_launch_roster(
+    async def require_launch_roster(
         self,
         definition_id: int,
         workspace_id: int,
@@ -188,7 +188,7 @@ class TeamDefinitionService:
         定义不存在 404、已停用 409；任一成员的 Agent 不可运行时沿用 Agent 的错误码，
         details 带上成员名。名单在建会话时快照，之后改定义不影响已有会话。
         """
-        definition = self._get_required(workspace_id, definition_id)
+        definition = await self._get_required(workspace_id, definition_id)
         if not definition.is_enabled:
             raise AgentException.message("Team已停用", status_code=409)
         # 关系声明里已有同样的 order_by，这里再排一次，不依赖加载方式。
@@ -196,7 +196,7 @@ class TeamDefinitionService:
         members: list[TeamRosterMember] = []
         for item in ordered:
             try:
-                self.agent_definition_service.require_runnable(item.agent_id, workspace_id)
+                await self.agent_definition_service.require_runnable(item.agent_id, workspace_id)
             except AgentException as exc:
                 raise AgentException.message(
                     f"Team成员「{item.name}」不可用：{exc.message}",
@@ -210,7 +210,7 @@ class TeamDefinitionService:
             members=tuple(members),
         )
 
-    def _require_valid_members(
+    async def _require_valid_members(
         self,
         workspace_id: int,
         members: Sequence[TeamDefinitionMemberInput],
@@ -236,7 +236,7 @@ class TeamDefinitionService:
                 {"names": sorted(duplicated)},
                 status_code=422,
             )
-        self.agent_definition_service.require_bindable_agent_ids(
+        await self.agent_definition_service.require_bindable_agent_ids(
             workspace_id,
             [member.agent_id for member in members],
         )
@@ -250,38 +250,38 @@ class TeamDefinitionService:
             for member in members
         ]
 
-    def _get_required(self, workspace_id: int, definition_id: int) -> TeamDefinitionRecord:
-        definition = self.repo.get(workspace_id, definition_id)
+    async def _get_required(self, workspace_id: int, definition_id: int) -> TeamDefinitionRecord:
+        definition = await self.repo.get(workspace_id, definition_id)
         if definition is None:
             raise AgentException.message("Team不存在", status_code=404)
         return definition
 
-    def _get_required_for_update(
+    async def _get_required_for_update(
         self,
         workspace_id: int,
         definition_id: int,
     ) -> TeamDefinitionRecord:
         """加行锁读取，串行化同一 Team 定义的并发更新、删除与名单替换。"""
-        definition = self.repo.get_for_update(workspace_id, definition_id)
+        definition = await self.repo.get_for_update(workspace_id, definition_id)
         if definition is None:
             raise AgentException.message("Team不存在", status_code=404)
         return definition
 
-    def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        WorkspaceService(self.db).require_workspace_role(
+    async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+        await WorkspaceService(self.db).require_workspace_role(
             workspace_id,
             actor_user_id,
             {"owner", "admin"},
         )
 
-    def _require_name_available(
+    async def _require_name_available(
         self,
         workspace_id: int,
         name: str,
         *,
         exclude_definition_id: int | None = None,
     ) -> None:
-        existing = self.repo.get_by_name(
+        existing = await self.repo.get_by_name(
             workspace_id,
             name,
             exclude_definition_id=exclude_definition_id,
@@ -290,7 +290,7 @@ class TeamDefinitionService:
             raise AgentException.message("Team名称已存在", status_code=409)
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
 def _member_inputs(items: list[TeamDefinitionMemberItem]) -> list[TeamDefinitionMemberInput]:
@@ -328,10 +328,10 @@ def definition_response(record: TeamDefinitionRecord) -> TeamDefinitionResponse:
     return response.model_copy(update={"members": members})
 
 
-def create_definition(
-    db: Session, workspace_id: int, actor_user_id: int, payload: TeamDefinitionCreateRequest
+async def create_definition(
+    db: AsyncSession, workspace_id: int, actor_user_id: int, payload: TeamDefinitionCreateRequest
 ) -> TeamDefinitionResponse:
-    record = TeamDefinitionService(db).create_definition(
+    record = await TeamDefinitionService(db).create_definition(
         workspace_id=workspace_id,
         actor_user_id=actor_user_id,
         name=payload.name,
@@ -342,8 +342,8 @@ def create_definition(
     return definition_response(record)
 
 
-def list_definitions(
-    db: Session,
+async def list_definitions(
+    db: AsyncSession,
     workspace_id: int,
     actor_user_id: int,
     keyword: str | None,
@@ -351,7 +351,7 @@ def list_definitions(
     limit: int,
     offset: int,
 ) -> TeamDefinitionListResponse:
-    page = TeamDefinitionService(db).list_definitions(
+    page = await TeamDefinitionService(db).list_definitions(
         workspace_id,
         actor_user_id,
         keyword=keyword,
@@ -367,15 +367,15 @@ def list_definitions(
     )
 
 
-def read_definition(
-    db: Session, workspace_id: int, definition_id: int, actor_user_id: int
+async def read_definition(
+    db: AsyncSession, workspace_id: int, definition_id: int, actor_user_id: int
 ) -> TeamDefinitionResponse:
-    record = TeamDefinitionService(db).get_definition(workspace_id, definition_id, actor_user_id)
+    record = await TeamDefinitionService(db).get_definition(workspace_id, definition_id, actor_user_id)
     return definition_response(record)
 
 
-def update_definition(
-    db: Session,
+async def update_definition(
+    db: AsyncSession,
     workspace_id: int,
     definition_id: int,
     actor_user_id: int,
@@ -389,13 +389,13 @@ def update_definition(
     members = None
     if payload.members is not None:
         members = _member_inputs(payload.members)
-    record = TeamDefinitionService(db).update_definition(
+    record = await TeamDefinitionService(db).update_definition(
         workspace_id, definition_id, actor_user_id, updates, members=members
     )
     return definition_response(record)
 
 
-def delete_definition(
-    db: Session, workspace_id: int, definition_id: int, actor_user_id: int
+async def delete_definition(
+    db: AsyncSession, workspace_id: int, definition_id: int, actor_user_id: int
 ) -> None:
-    TeamDefinitionService(db).delete_definition(workspace_id, definition_id, actor_user_id)
+    await TeamDefinitionService(db).delete_definition(workspace_id, definition_id, actor_user_id)

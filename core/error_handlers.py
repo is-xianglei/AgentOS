@@ -17,7 +17,7 @@ from core.errors import AgentException, DatabaseTimeoutError, error_payload
 async def agent_error_handler(request: Request, exc: AgentException) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_payload(request, exc.message, exc.details),
+        content=error_payload(request, exc.message, exc.details, exc.error_code),
     )
 
 

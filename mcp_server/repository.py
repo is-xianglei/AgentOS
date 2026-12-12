@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, Select, Update, func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from mcp_server.models import (
     McpOAuthClientRecord,
@@ -20,18 +20,18 @@ PRIVATE_QUOTA_LOCK_NAMESPACE = 0x4D435053
 
 
 class McpServerRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
     @staticmethod
     def _in_workspace(workspace_id: int) -> Select[tuple[McpServerRecord]]:
         return select(McpServerRecord).where(McpServerRecord.workspace_id == workspace_id)
 
-    def get(self, workspace_id: int, server_id: int) -> McpServerRecord | None:
+    async def get(self, workspace_id: int, server_id: int) -> McpServerRecord | None:
         stmt = self._in_workspace(workspace_id).where(McpServerRecord.id == server_id)
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)
 
-    def get_for_update(self, workspace_id: int, server_id: int) -> McpServerRecord | None:
+    async def get_for_update(self, workspace_id: int, server_id: int) -> McpServerRecord | None:
         """加行锁读：更新、删除与写探测结果之间串行，配置版本按锁内读到的值核对。"""
         stmt = (
             self._in_workspace(workspace_id)
@@ -39,9 +39,9 @@ class McpServerRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)
 
-    def list_visible(
+    async def list_visible(
         self,
         workspace_id: int,
         user_id: int,
@@ -57,9 +57,9 @@ class McpServerRepository:
             .where(or_(shared, McpServerRecord.owner_user_id == user_id))
             .order_by(McpServerRecord.owner_user_id.is_not(None), McpServerRecord.server_key)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_enabled_usable(self, workspace_id: int, user_id: int) -> list[McpServerRecord]:
+    async def list_enabled_usable(self, workspace_id: int, user_id: int) -> list[McpServerRecord]:
         """回合可用的 server：已启用的共享 server，加上 user_id 本人已启用的私有 server。"""
         stmt = (
             self._in_workspace(workspace_id)
@@ -72,9 +72,9 @@ class McpServerRepository:
             )
             .order_by(McpServerRecord.server_key)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_ids(
+    async def list_by_ids(
         self,
         workspace_id: int,
         server_ids: Sequence[int],
@@ -87,9 +87,9 @@ class McpServerRepository:
             .where(McpServerRecord.id.in_(list(server_ids)))
             .order_by(McpServerRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def key_taken(self, workspace_id: int, server_key: str) -> bool:
+    async def key_taken(self, workspace_id: int, server_key: str) -> bool:
         """server_key 是否已被本工作区任一有效 server 占用，共享和私有一起算。"""
         stmt = (
             select(McpServerRecord.id)
@@ -99,54 +99,54 @@ class McpServerRepository:
             )
             .limit(1)
         )
-        return self.db.scalar(stmt) is not None
+        return await self.db.scalar(stmt) is not None
 
-    def count_private(self, workspace_id: int, owner_user_id: int) -> int:
+    async def count_private(self, workspace_id: int, owner_user_id: int) -> int:
         stmt = select(func.count(McpServerRecord.id)).where(
             McpServerRecord.workspace_id == workspace_id,
             McpServerRecord.owner_user_id == owner_user_id,
         )
-        return int(self.db.scalar(stmt) or 0)
+        return int(await self.db.scalar(stmt) or 0)
 
-    def add(self, record: McpServerRecord) -> McpServerRecord:
+    async def add(self, record: McpServerRecord) -> McpServerRecord:
         """插入一条 server；撞部分唯一索引时 flush 抛 IntegrityError，由 Service 转成 409。"""
         self.db.add(record)
-        self.db.flush()
-        self.db.refresh(record)
+        await self.db.flush()
+        await self.db.refresh(record)
         return record
 
-    def save(
+    async def save(
         self,
         record: (
             McpServerRecord | McpServerSecretRecord | McpOAuthClientRecord | McpOAuthTokenRecord
         ),
     ) -> None:
         self.db.add(record)
-        self.db.flush()
-        self.db.refresh(record)
+        await self.db.flush()
+        await self.db.refresh(record)
 
-    def soft_delete(self, record: McpServerRecord) -> None:
+    async def soft_delete(self, record: McpServerRecord) -> None:
         record.is_deleted = True
         record.deleted_at = datetime.now(UTC)
-        self.db.flush()
+        await self.db.flush()
 
     # ---------- 凭证：只有需要凭证的方法才调用，列表与详情不读这张表 ----------
 
-    def get_secret(self, server_id: int) -> McpServerSecretRecord | None:
+    async def get_secret(self, server_id: int) -> McpServerSecretRecord | None:
         stmt = select(McpServerSecretRecord).where(McpServerSecretRecord.server_id == server_id)
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)
 
-    def list_secrets(self, server_ids: Sequence[int]) -> dict[int, McpServerSecretRecord]:
+    async def list_secrets(self, server_ids: Sequence[int]) -> dict[int, McpServerSecretRecord]:
         if not server_ids:
             return {}
         stmt = select(McpServerSecretRecord).where(
             McpServerSecretRecord.server_id.in_(list(server_ids)),
         )
-        return {row.server_id: row for row in self.db.scalars(stmt)}
+        return {row.server_id: row for row in await self.db.scalars(stmt)}
 
-    def soft_delete_secrets(self, server_id: int) -> None:
+    async def soft_delete_secrets(self, server_id: int) -> None:
         """软删这个 server 的有效凭证行；没有凭证时什么也不做。"""
-        self.db.execute(
+        await self.db.execute(
             update(McpServerSecretRecord)
             .where(
                 McpServerSecretRecord.server_id == server_id,
@@ -155,27 +155,27 @@ class McpServerRepository:
             .values(is_deleted=True, deleted_at=datetime.now(UTC)),
         )
 
-    def get_shared_by_key(self, workspace_id: int, server_key: str) -> McpServerRecord | None:
+    async def get_shared_by_key(self, workspace_id: int, server_key: str) -> McpServerRecord | None:
         stmt = self._in_workspace(workspace_id).where(
             McpServerRecord.owner_user_id.is_(None),
             McpServerRecord.server_key == server_key,
         )
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)
 
-    def lock_private_quota(self, owner_user_id: int) -> None:
+    async def lock_private_quota(self, owner_user_id: int) -> None:
         """按用户加事务级咨询锁，让同一用户并发创建私有 server 时串行核对上限；提交或回滚时释放。"""
-        self.db.execute(
+        await self.db.execute(
             select(func.pg_advisory_xact_lock(PRIVATE_QUOTA_LOCK_NAMESPACE, owner_user_id)),
         )
 
     # ---------- OAuth：客户端注册与用户 token，只有建连、刷新与授权流程才读 ----------
 
-    def get_oauth_client(self, server_id: int) -> McpOAuthClientRecord | None:
+    async def get_oauth_client(self, server_id: int) -> McpOAuthClientRecord | None:
         stmt = select(McpOAuthClientRecord).where(McpOAuthClientRecord.server_id == server_id)
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)
 
-    def soft_delete_oauth_clients(self, server_id: int) -> None:
-        self.db.execute(
+    async def soft_delete_oauth_clients(self, server_id: int) -> None:
+        await self.db.execute(
             update(McpOAuthClientRecord)
             .where(
                 McpOAuthClientRecord.server_id == server_id,
@@ -184,15 +184,15 @@ class McpServerRepository:
             .values(is_deleted=True, deleted_at=datetime.now(UTC)),
         )
 
-    def get_oauth_token(self, server_id: int, user_id: int) -> McpOAuthTokenRecord | None:
+    async def get_oauth_token(self, server_id: int, user_id: int) -> McpOAuthTokenRecord | None:
         """读一个用户的有效 token，不加锁。"""
         stmt = select(McpOAuthTokenRecord).where(
             McpOAuthTokenRecord.server_id == server_id,
             McpOAuthTokenRecord.user_id == user_id,
         )
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)
 
-    def lock_oauth_token_skip_locked(
+    async def lock_oauth_token_skip_locked(
         self,
         server_id: int,
         user_id: int,
@@ -207,9 +207,9 @@ class McpServerRepository:
             .with_for_update(key_share=True, skip_locked=True)
             .execution_options(populate_existing=True)
         )
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)
 
-    def acquire_refresh_lease(
+    async def acquire_refresh_lease(
         self,
         token_id: int,
         version: int,
@@ -235,9 +235,9 @@ class McpServerRepository:
                 refresh_lease_expires_at=now + timedelta(seconds=seconds),
             )
         )
-        return self._applied(stmt)
+        return await self._applied(stmt)
 
-    def write_refreshed_token(
+    async def write_refreshed_token(
         self,
         token_id: int,
         owner: str,
@@ -255,9 +255,9 @@ class McpServerRepository:
                 refresh_lease_expires_at=None,
             )
         )
-        return self._applied(stmt)
+        return await self._applied(stmt)
 
-    def soft_delete_leased_token(self, token_id: int, owner: str, version: int) -> bool:
+    async def soft_delete_leased_token(self, token_id: int, owner: str, version: int) -> bool:
         """与写回同条件的软删：授权服务器明确拒绝刷新时把 token 标记为失效。"""
         stmt = (
             update(McpOAuthTokenRecord)
@@ -269,9 +269,9 @@ class McpServerRepository:
                 refresh_lease_expires_at=None,
             )
         )
-        return self._applied(stmt)
+        return await self._applied(stmt)
 
-    def release_refresh_lease(self, token_id: int, owner: str) -> bool:
+    async def release_refresh_lease(self, token_id: int, owner: str) -> bool:
         """只清 owner 自己的租约，不动 token。"""
         stmt = (
             update(McpOAuthTokenRecord)
@@ -281,9 +281,9 @@ class McpServerRepository:
             )
             .values(refresh_lease_owner=None, refresh_lease_expires_at=None)
         )
-        return self._applied(stmt)
+        return await self._applied(stmt)
 
-    def soft_delete_token_unless_refreshing(
+    async def soft_delete_token_unless_refreshing(
         self,
         server_id: int,
         user_id: int,
@@ -304,7 +304,7 @@ class McpServerRepository:
             )
             .values(is_deleted=True, deleted_at=datetime.now(UTC))
         )
-        return self._applied(stmt)
+        return await self._applied(stmt)
 
     @staticmethod
     def _leased(token_id: int, owner: str, version: int) -> tuple[ColumnElement[bool], ...]:
@@ -315,12 +315,12 @@ class McpServerRepository:
             McpOAuthTokenRecord.is_deleted.is_(False),
         )
 
-    def _applied(self, stmt: Update) -> bool:
+    async def _applied(self, stmt: Update) -> bool:
         """执行单行条件更新，返回是否命中。条件里有数据库时钟，不回写会话里已加载的实例。"""
-        result = self.db.execute(stmt.execution_options(synchronize_session=False))
+        result = await self.db.execute(stmt.execution_options(synchronize_session=False))
         return int(result.rowcount or 0) == 1
 
-    def list_oauth_tokens(
+    async def list_oauth_tokens(
         self,
         server_ids: Sequence[int],
         user_id: int,
@@ -331,9 +331,9 @@ class McpServerRepository:
             McpOAuthTokenRecord.server_id.in_(list(server_ids)),
             McpOAuthTokenRecord.user_id == user_id,
         )
-        return {row.server_id: row for row in self.db.scalars(stmt)}
+        return {row.server_id: row for row in await self.db.scalars(stmt)}
 
-    def soft_delete_oauth_tokens(self, server_id: int, user_id: int | None = None) -> int:
+    async def soft_delete_oauth_tokens(self, server_id: int, user_id: int | None = None) -> int:
         """软删有效 token：给了 user_id 只删这个用户的，否则删这个 server 的全部；返回软删的行数。"""
         stmt = update(McpOAuthTokenRecord).where(
             McpOAuthTokenRecord.server_id == server_id,
@@ -341,10 +341,10 @@ class McpServerRepository:
         )
         if user_id is not None:
             stmt = stmt.where(McpOAuthTokenRecord.user_id == user_id)
-        result = self.db.execute(stmt.values(is_deleted=True, deleted_at=datetime.now(UTC)))
+        result = await self.db.execute(stmt.values(is_deleted=True, deleted_at=datetime.now(UTC)))
         return int(result.rowcount or 0)
 
-    def get_by_id_for_update(
+    async def get_by_id_for_update(
         self,
         server_id: int,
         *,
@@ -360,4 +360,4 @@ class McpServerRepository:
             .with_for_update(skip_locked=skip_locked)
             .execution_options(populate_existing=True)
         )
-        return self.db.scalar(stmt)
+        return await self.db.scalar(stmt)

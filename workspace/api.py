@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from workspace import service as workspace_scripts
@@ -27,22 +27,22 @@ def _require_path_workspace(workspace_id: int, current_workspace_id: int) -> Non
 async def create_workspace(
     payload: WorkspaceCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
+    *, db: DatabaseSession,
 ):
-    workspace = await uow.write(workspace_scripts.create_workspace, current_user.id, payload)
+    workspace = await workspace_scripts.create_workspace(db, current_user.id, payload)
     return ok(workspace, request)
 
 
 @router.get("", summary="查询我的工作区", response_model=ApiResponse[list[WorkspaceResponse]])
 async def list_workspaces(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
+    *, db: DatabaseSession,
 ):
-    workspaces = await uow.read(workspace_scripts.list_my_workspaces, current_user.id)
+    workspaces = await workspace_scripts.list_my_workspaces(db, current_user.id)
     # 不可用的工作区已在 Service 中过滤，这里直接在内存中分页。
     return ok(workspaces[offset : offset + limit], request)
 
@@ -55,12 +55,12 @@ async def list_workspaces(
 async def get_workspace(
     workspace_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    workspace = await uow.read(workspace_scripts.read_workspace, workspace_id, current_user.id)
+    workspace = await workspace_scripts.read_workspace(db, workspace_id, current_user.id)
     return ok(workspace, request)
 
 
@@ -73,13 +73,13 @@ async def update_workspace(
     workspace_id: int,
     payload: WorkspaceUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    workspace = await uow.write(
-        workspace_scripts.update_workspace,
+    workspace = await workspace_scripts.update_workspace(
+        db,
         workspace_id,
         current_user.id,
         payload.model_dump(exclude_unset=True),
@@ -91,12 +91,12 @@ async def update_workspace(
 async def delete_workspace(
     workspace_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await uow.write(workspace_scripts.delete_workspace, workspace_id, current_user.id)
+    await workspace_scripts.delete_workspace(db, workspace_id, current_user.id)
     return ok({"deleted": True}, request)
 
 
@@ -108,13 +108,13 @@ async def delete_workspace(
 async def list_members(
     workspace_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    members = await uow.read(
-        workspace_scripts.list_workspace_members, workspace_id, current_user.id
+    members = await workspace_scripts.list_workspace_members(
+        db, workspace_id, current_user.id
     )
     return ok(members, request)
 
@@ -128,13 +128,13 @@ async def invite_member(
     workspace_id: int,
     payload: WorkspaceMemberInviteRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await uow.write(
-        workspace_scripts.invite_member,
+    member = await workspace_scripts.invite_member(
+        db,
         workspace_id,
         current_user.id,
         str(payload.email),
@@ -151,10 +151,10 @@ async def invite_member(
 async def accept_invite(
     workspace_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
+    *, db: DatabaseSession,
 ):
-    member = await uow.write(workspace_scripts.accept_invite, workspace_id, current_user.id)
+    member = await workspace_scripts.accept_invite(db, workspace_id, current_user.id)
     return ok(member, request)
 
 
@@ -168,13 +168,13 @@ async def update_member_role(
     user_id: int,
     payload: WorkspaceMemberRoleUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    member = await uow.write(
-        workspace_scripts.update_member_role,
+    member = await workspace_scripts.update_member_role(
+        db,
         workspace_id,
         user_id,
         payload.role,
@@ -192,10 +192,10 @@ async def remove_member(
     workspace_id: int,
     user_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
-    await uow.write(workspace_scripts.remove_member, workspace_id, user_id, current_user.id)
+    await workspace_scripts.remove_member(db, workspace_id, user_id, current_user.id)
     return ok({"removed": True}, request)

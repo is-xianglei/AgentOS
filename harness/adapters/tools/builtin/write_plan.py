@@ -1,16 +1,12 @@
-"""WritePlan：事务型（docs/short-transaction-design.md §7.3），计划写入在调用方的工作单元里执行，
-与调用记录、结果同一次提交，计划行的锁只持续这一次写。本模块属数据层（R1～R8）。"""
+"""WritePlan：直接拿执行器开的会话写入计划，锁随这次工具执行的事务一起结束。"""
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy.orm import Session
 
-from harness.app.uow_port import Outcome
 from harness.domain.tool import (
     LEAD_ONLY,
+    PydanticTool,
     ReplayPolicy,
     ToolContext,
-    ToolOutput,
-    TransactionalTool,
     tool_policy,
 )
 from plan.service import PlanService
@@ -26,7 +22,7 @@ class WritePlanInput(BaseModel):
     )
 
 
-class WritePlanTool(TransactionalTool):
+class WritePlanTool(PydanticTool):
     name = "WritePlan"
     description = (
         "创建或完整替换已持久化的 Markdown 实施计划。"
@@ -42,9 +38,6 @@ class WritePlanTool(TransactionalTool):
         replay=ReplayPolicy.SAFE,
     )
 
-    def apply(self, db: Session, args: BaseModel, ctx: ToolContext) -> Outcome[ToolOutput]:
-        parsed = WritePlanInput.model_validate(args)
-        plan = PlanService(db).write(ctx.session_id, parsed.plan)
-        return Outcome(
-            ToolOutput.ok(f"计划已保存，版本={plan.version}，字符数={len(plan.content)}。")
-        )
+    async def run(self, args: WritePlanInput, ctx: ToolContext) -> str:
+        plan = await PlanService(ctx.require_db()).write(ctx.session_id, args.plan)
+        return f"计划已保存，版本={plan.version}，字符数={len(plan.content)}。"

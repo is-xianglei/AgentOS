@@ -1,13 +1,13 @@
-"""OpenAI 客户端实现:中立消息出站编码、裸 chunk 流式适配与结构化输出。"""
+"""OpenAI 客户端实现:中立消息出站编码、Responses 流式适配与结构化输出。"""
 
+import base64
 import json
-import logging
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from openai import NOT_GIVEN, APIConnectionError, APIStatusError, AsyncOpenAI, OpenAIError
-from openai.types.chat import ChatCompletionFunctionToolParam, ChatCompletionMessageParam
+from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel
 
 from core.config import settings as app_settings
@@ -30,14 +30,13 @@ from harness.domain.context import Context, PromptBlock, ToolSpec
 from harness.domain.messages import (
     AssistantMessage,
     Message,
+    TextBlock,
     ThinkingBlock,
     ToolCall,
     ToolResult,
     UserMessage,
 )
-
-logger = logging.getLogger(__name__)
-
+from harness.domain.prompts.artifacts import DOCUMENT_ATTACHMENT, IMAGE_ATTACHMENT
 
 # OpenAI 的 role="tool" 消息没有 is_error 字段(Anthropic 的 tool_result 有)。
 # 该信号不能静默丢弃——否则模型分不清工具返回的是结果还是失败原因,故编成
@@ -103,227 +102,404 @@ def _to_model_error(exc: OpenAIError) -> ModelCallError:
 
 
 def _map_usage(usage: dict[str, Any]) -> Usage:
-    """把 OpenAI 的 usage 字段映射成中立 Usage。
-
-    cache_creation_input_tokens 恒 0:OpenAI 无显式缓存写入概念,
-    Usage 该字段本就缺省 0。缓存命中读取在 prompt_tokens_details.cached_tokens。
-    """
-    details = usage.get("prompt_tokens_details") or {}
+    """把 OpenAI Responses 的 usage 字段映射成中立 Usage。"""
+    details = usage.get("input_tokens_details") or {}
     return Usage(
-        input_tokens=int(usage.get("prompt_tokens", 0) or 0),
-        output_tokens=int(usage.get("completion_tokens", 0) or 0),
+        input_tokens=int(usage.get("input_tokens", 0) or 0),
+        output_tokens=int(usage.get("output_tokens", 0) or 0),
         cache_read_input_tokens=int(details.get("cached_tokens", 0) or 0),
     )
 
 
 @dataclass
 class _PendingToolCall:
-    """适配过程中正在累积的工具调用状态。"""
+    """Responses 流中正在累积的工具调用状态。"""
 
+    output_index: int
     ref: int
     tool_id: str
     tool_name: str
     args_buffer: str = ""
 
 
-class _OpenAIChunkAdapter:
-    """把 OpenAI 裸 chunk 适配成中立 ModelStreamEvent 序列(模块私有)。
+@dataclass
+class _PendingThinking:
+    """Responses 流中正在累积的 reasoning 项。"""
+
+    output_index: int
+    ref: int
+    item_id: str | None = None
+    encrypted_content: str | None = None
+    parts: list[str] = field(default_factory=list)
+    opened: bool = False
+
+
+class _OpenAIResponsesAdapter:
+    """把 OpenAI Responses 事件适配成中立 ModelStreamEvent 序列(模块私有)。
 
     生命周期为单次 stream() 调用:流开始时创建,结束即弃。
-    OpenAI 没有块索引概念,block_ref 由本类自建:思考块恒占 0、文本块恒占 1
-    (各自首个非空增量时开块),工具块占 2 + tool_call.index;编号顺序即 DeepSeek
-    下发顺序(reasoning_content 先于 content)。block_ref 只需单次调用内唯一,
-    turn 级全局 index 由 TurnEventAssembler 分配。
-
-    收束点是 finish_reason 非空的那个 chunk(OpenAI 无显式 block_stop 事件):
-    文本块补 BLOCK_STOP,各工具块入参一次性解析并产出 TOOL_USE——工具块不发
-    BLOCK_STOP,由装配器统一补发,provider 侧不参与协议决策。终局四字段全部
-    自累积,不依赖 get_final_completion():后者在 finish_reason 为 length /
-    content_filter 时抛异常取代返回值,已生成内容会随之丢失。
-
-    THINKING_DELTA 来自 delta.reasoning_content:该字段是 DeepSeek 对 Chat
-    Completions 的私有扩展,不在 SDK 的 ChoiceDelta 类型内,故只能从裸 chunk
-    的 dict 里读——这也是本类不走 SDK .stream() helper 的又一处收益。
-    标准 OpenAI 端点不下发该字段,届时思考块自然不开,无需额外分支。
+    block_ref 按块首次出现的顺序分配,保证思考、文本和工具块引用互不冲突。
+    Responses 的终局事件携带完整 response 和 usage,工具参数在 function_call_arguments
+    事件中累积,流耗尽后统一产出 TOOL_USE 与 TURN_RESULT。
     """
 
-    # 思考块与文本块的固定 block_ref;不产出 BLOCK_START 就不会有空块,占位是安全的。
-    _THINKING_REF = 0
-    _TEXT_REF = 1
-    # 工具块的 block_ref 起点,跳开上面两个占位。
-    _TOOL_REF_BASE = 2
-
     def __init__(self) -> None:
-        self._thinking_open = False
-        self._thinking_parts: list[str] = []
+        self._thinking: dict[int, _PendingThinking] = {}
         self._text_open = False
         self._text_parts: list[str] = []
-        # 键为 OpenAI 的 tool_call.index(与 block_ref 差 _TOOL_REF_BASE)。
+        self._text_ref: int | None = None
         self._tool_calls: dict[int, _PendingToolCall] = {}
+        self._next_block_ref = 0
         self._usage: Usage | None = None
         self._stop_reason: str | None = None
         self._finished = False
         self._finished_tool_calls: list[ToolCall] = []
 
-    def adapt(self, chunk: dict[str, Any]) -> list[ModelStreamEvent]:
-        """适配单个裸 chunk 为零或多个中立事件。
-
-        usage 只在末 chunk 出现(choices 为空、需显式开启 include_usage),
-        故与 choices 分支独立记录;role-only 首 chunk、空 delta 等噪声不产出事件。
-        """
-        usage = chunk.get("usage")
-        if isinstance(usage, dict):
-            self._usage = _map_usage(usage)
-        choices = chunk.get("choices") or []
-        if not choices:
-            return []
-        choice = choices[0] or {}
-        delta = choice.get("delta") or {}
-        events: list[ModelStreamEvent] = []
-        events.extend(self._on_thinking_delta(delta.get("reasoning_content")))
-        events.extend(self._on_text_delta(delta.get("content")))
-        events.extend(self._on_tool_calls(delta.get("tool_calls") or []))
-        finish_reason = choice.get("finish_reason")
-        if finish_reason:
-            events.extend(self._on_finish(finish_reason))
-        return events
+    def adapt(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
+        """适配单个 Responses 事件为零或多个中立事件。"""
+        event_type = event.get("type")
+        if event_type == "response.output_item.added":
+            return self._on_output_item_added(event)
+        if event_type == "response.output_item.done":
+            return self._on_output_item_done(event)
+        if event_type == "response.function_call_arguments.delta":
+            return self._on_tool_arguments_delta(event)
+        if event_type == "response.function_call_arguments.done":
+            return self._on_tool_arguments_done(event)
+        if event_type in {
+            "response.reasoning_text.delta",
+            "response.reasoning_summary_text.delta",
+        }:
+            return self._on_thinking_delta(event)
+        if event_type in {
+            "response.reasoning_text.done",
+            "response.reasoning_summary_text.done",
+        }:
+            return self._on_thinking_done(event)
+        if event_type == "response.output_text.delta":
+            return self._on_text_delta(event.get("delta"))
+        if event_type == "response.refusal.delta":
+            return self._on_text_delta(event.get("delta"))
+        if event_type in {"response.output_text.done", "response.refusal.done"}:
+            return self._on_text_done(event.get("text") or event.get("refusal"))
+        if event_type == "response.completed":
+            return self._on_terminal(event.get("response") or {}, incomplete=False)
+        if event_type == "response.incomplete":
+            return self._on_terminal(event.get("response") or {}, incomplete=True)
+        if event_type == "response.failed":
+            self._raise_response_failure(event.get("response") or {})
+        if event_type == "error":
+            self._raise_response_failure(event)
+        return []
 
     def finalize(self) -> list[ModelStreamEvent]:
-        """流耗尽后产出 TURN_RESULT 终结事件。
-
-        终局必须晚于收束产出:usage 在 finish_reason 之后的末 chunk 才到达,
-        在收束点直接产出 TURN_RESULT 会恒丢用量。未见 finish_reason 即流意外
-        中断:不产出 TURN_RESULT,由装配器抛「LLM 流未产出终局结果」,
-        沿用现有失败语义,不新增分支。
-        """
+        """流耗尽后产出 TURN_RESULT 终结事件。"""
         if not self._finished:
             return []
-        thinking_text = "".join(self._thinking_parts)
+        thinking = [
+            ThinkingBlock(
+                text="".join(pending.parts),
+                signature=pending.item_id,
+                redacted_data=pending.encrypted_content,
+            )
+            for _, pending in sorted(self._thinking.items())
+            if pending.parts or pending.item_id or pending.encrypted_content
+        ]
         result = ModelTurnResult(
             text="".join(self._text_parts),
             tool_calls=self._finished_tool_calls,
-            # OpenAI 侧无签名概念,整段思考归并为单个 ThinkingBlock;
-            # 保持列表形状是为了与 Anthropic 的多段带签名思考共用中立结构。
-            thinking=[ThinkingBlock(text=thinking_text)] if thinking_text else [],
+            thinking=thinking,
             usage=self._usage,
             stop_reason=self._stop_reason,
         )
         return [ModelStreamEvent(kind=ModelEventKind.TURN_RESULT, result=result)]
 
-    def _on_thinking_delta(self, content: Any) -> list[ModelStreamEvent]:
-        """处理思考增量:首个非空增量开块,空串与非字符串视为噪声。
+    def _register_thinking(
+        self,
+        output_index: Any,
+        item_id: Any = None,
+    ) -> _PendingThinking:
+        """登记 Responses reasoning 项并保留其顺序标识。"""
+        if type(output_index) is not int:
+            output_index = len(self._thinking)
+        pending = self._thinking.get(output_index)
+        if pending is None:
+            pending = _PendingThinking(
+                output_index=output_index,
+                ref=self._next_block_ref,
+            )
+            self._next_block_ref += 1
+            self._thinking[output_index] = pending
+        if isinstance(item_id, str) and item_id:
+            if pending.item_id is not None and pending.item_id != item_id:
+                raise AgentException.message(
+                    "Responses reasoning 项 ID 不一致",
+                    {"output_index": output_index, "item_id": item_id},
+                )
+            pending.item_id = item_id
+        return pending
 
-        DeepSeek 未开启思考模式时 reasoning_content 恒为 None/缺失,
-        走噪声分支自然不开块,故无需读配置判断是否开启。
-        """
+    def _on_thinking_delta(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
+        """处理思考增量:首个非空增量开块,空串与非字符串视为噪声。"""
+        content = event.get("delta")
         if not isinstance(content, str) or not content:
             return []
+        pending = self._register_thinking(event.get("output_index"), event.get("item_id"))
         events: list[ModelStreamEvent] = []
-        if not self._thinking_open:
-            self._thinking_open = True
+        if not pending.opened:
+            pending.opened = True
             events.append(
                 ModelStreamEvent(
                     kind=ModelEventKind.BLOCK_START,
-                    block_ref=self._THINKING_REF,
+                    block_ref=pending.ref,
                     block_type=BlockType.THINKING,
                 )
             )
-        self._thinking_parts.append(content)
+        pending.parts.append(content)
         events.append(
             ModelStreamEvent(
-                kind=ModelEventKind.THINKING_DELTA, block_ref=self._THINKING_REF, text=content
+                kind=ModelEventKind.THINKING_DELTA,
+                block_ref=pending.ref,
+                text=content,
             )
         )
         return events
 
-    def _close_thinking(self) -> list[ModelStreamEvent]:
-        """思考块收束。思考先于正文下发,首个正文增量即可闭块,无需等到收束点。"""
-        if not self._thinking_open:
+    def _on_thinking_done(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
+        """在 provider 只发 done 事件时补收完整思考文本。"""
+        content = event.get("text")
+        if not isinstance(content, str):
             return []
-        self._thinking_open = False
-        return [ModelStreamEvent(kind=ModelEventKind.BLOCK_STOP, block_ref=self._THINKING_REF)]
+        pending = self._register_thinking(event.get("output_index"), event.get("item_id"))
+        if pending.parts:
+            return []
+        return self._on_thinking_delta(event | {"delta": content})
+
+    def _close_thinking(self) -> list[ModelStreamEvent]:
+        """收束思考块。"""
+        events: list[ModelStreamEvent] = []
+        for _, pending in sorted(self._thinking.items()):
+            if pending.opened:
+                pending.opened = False
+                events.append(
+                    ModelStreamEvent(kind=ModelEventKind.BLOCK_STOP, block_ref=pending.ref)
+                )
+        return events
 
     def _on_text_delta(self, content: Any) -> list[ModelStreamEvent]:
-        """处理文本增量:首个非空增量开块,空串与非字符串视为噪声。
-
-        开块前先关思考块:DeepSeek 先发完 reasoning_content 再发 content,
-        正文一开始就意味着思考已结束,提前闭块让前端能立刻收起思考区域。
-        """
+        """处理文本增量:首个非空增量开块,空串与非字符串视为噪声。"""
         if not isinstance(content, str) or not content:
             return []
-        events: list[ModelStreamEvent] = self._close_thinking()
+        events = self._close_thinking()
         if not self._text_open:
             self._text_open = True
+            self._text_ref = self._next_block_ref
+            self._next_block_ref += 1
             events.append(
                 ModelStreamEvent(
                     kind=ModelEventKind.BLOCK_START,
-                    block_ref=self._TEXT_REF,
+                    block_ref=self._text_ref,
                     block_type=BlockType.TEXT,
                 )
             )
         self._text_parts.append(content)
         events.append(
-            ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, block_ref=self._TEXT_REF, text=content)
+            ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, block_ref=self._text_ref, text=content)
         )
         return events
 
-    def _on_tool_calls(self, tool_calls: list[Any]) -> list[ModelStreamEvent]:
-        """处理工具调用增量:首个增量开块并登记 id/name,后续只累积入参字符串。"""
-        events: list[ModelStreamEvent] = []
-        for raw in tool_calls:
-            if not isinstance(raw, dict) or not isinstance(raw.get("index"), int):
+    def _on_text_done(self, content: Any) -> list[ModelStreamEvent]:
+        """在 provider 只发 done 事件时补收完整文本。"""
+        if self._text_parts or not isinstance(content, str):
+            return []
+        return self._on_text_delta(content)
+
+    def _on_output_item_added(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
+        """登记工具块并在工具开始生成时开块。"""
+        item = event.get("item") or {}
+        if item.get("type") == "reasoning":
+            pending = self._register_thinking(event.get("output_index"), item.get("id"))
+            self._remember_thinking_encrypted_content(
+                pending,
+                item.get("encrypted_content"),
+            )
+            return []
+        if item.get("type") != "function_call":
+            return []
+        pending, created = self._register_tool_call(item, event.get("output_index"))
+        if not created:
+            return []
+        return [
+            ModelStreamEvent(
+                kind=ModelEventKind.BLOCK_START,
+                block_ref=pending.ref,
+                block_type=BlockType.TOOL_USE,
+            )
+        ]
+
+    def _on_output_item_done(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
+        """接收完整工具项,兼容只发 item done 而未发 arguments done 的端点。"""
+        item = event.get("item") or {}
+        if item.get("type") != "function_call":
+            return []
+        pending, created = self._register_tool_call(item, event.get("output_index"))
+        arguments = item.get("arguments")
+        if isinstance(arguments, str):
+            pending.args_buffer = arguments
+        if not created:
+            return []
+        return [
+            ModelStreamEvent(
+                kind=ModelEventKind.BLOCK_START,
+                block_ref=pending.ref,
+                block_type=BlockType.TOOL_USE,
+            )
+        ]
+
+    def _register_tool_call(
+        self,
+        item: dict[str, Any],
+        output_index: Any,
+    ) -> tuple[_PendingToolCall, bool]:
+        """校验并登记 function_call 输出项。"""
+        if type(output_index) is not int:
+            raise AgentException.message(
+                "Responses 工具调用缺少 output_index",
+                {"tool_call_id": item.get("call_id")},
+            )
+        tool_id = item.get("call_id") or ""
+        tool_name = item.get("name") or ""
+        if not tool_id or not tool_name:
+            raise AgentException.message(
+                "Responses 工具调用缺少 call_id 或 name",
+                {"tool_name": tool_name, "tool_call_id": tool_id},
+            )
+        pending = self._tool_calls.get(output_index)
+        if pending is None:
+            pending = next(
+                (
+                    candidate
+                    for candidate in self._tool_calls.values()
+                    if candidate.tool_id == tool_id
+                ),
+                None,
+            )
+        if pending is not None:
+            if pending.tool_id != tool_id or pending.tool_name != tool_name:
                 raise AgentException.message(
-                    "工具调用增量缺少 index,无法与已开块配对",
-                    {"tool_call": str(raw)[:200]},
+                    "Responses 工具调用标识不一致",
+                    {"tool_name": tool_name, "tool_call_id": tool_id},
                 )
-            tool_call_index = raw["index"]
-            function = raw.get("function") or {}
-            pending = self._tool_calls.get(tool_call_index)
-            if pending is None:
-                tool_id = raw.get("id") or ""
-                tool_name = function.get("name") or ""
-                if not tool_id or not tool_name:
-                    # 无静默兜底:缺 id 会让后续 tool_result 无法配对,缺 name 无法路由工具。
-                    raise AgentException.message(
-                        "工具调用首个增量缺少 id 或 name",
-                        {"tool_name": tool_name, "tool_call_id": tool_id},
-                    )
-                pending = _PendingToolCall(
-                    ref=self._TOOL_REF_BASE + tool_call_index,
-                    tool_id=tool_id,
-                    tool_name=tool_name,
-                )
-                self._tool_calls[tool_call_index] = pending
-                events.append(
-                    ModelStreamEvent(
-                        kind=ModelEventKind.BLOCK_START,
-                        block_ref=pending.ref,
-                        block_type=BlockType.TOOL_USE,
-                    )
-                )
-            # 后续增量只带入参片段,拼到收束点再统一解析。
-            arguments = function.get("arguments")
-            if isinstance(arguments, str):
-                pending.args_buffer += arguments
-        return events
+            return pending, False
+        pending = _PendingToolCall(
+            output_index=output_index,
+            ref=self._next_block_ref,
+            tool_id=tool_id,
+            tool_name=tool_name,
+        )
+        self._next_block_ref += 1
+        self._tool_calls[output_index] = pending
+        arguments = item.get("arguments")
+        if isinstance(arguments, str):
+            pending.args_buffer = arguments
+        return pending, True
 
-    def _on_finish(self, finish_reason: str) -> list[ModelStreamEvent]:
-        """收束:文本块补 BLOCK_STOP,各工具块入参一次性解析产出 TOOL_USE。
+    def _on_tool_arguments_delta(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
+        """累积工具参数增量,等终局后统一解析。"""
+        output_index = event.get("output_index")
+        pending = self._tool_calls.get(output_index) if type(output_index) is int else None
+        if pending is None:
+            raise AgentException.message(
+                "Responses 工具参数增量无法匹配已登记的工具调用",
+                {"output_index": output_index, "item_id": event.get("item_id")},
+            )
+        delta = event.get("delta")
+        if isinstance(delta, str):
+            pending.args_buffer += delta
+        return []
 
-        stop_reason 原样带出不归一成 Anthropic 词汇表:该字段无枚举约束,
-        强行归一会丢失 content_filter 这类各家独有的语义,由上层判读。
-        """
+    def _on_tool_arguments_done(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
+        """用 provider 给出的完整参数替换增量缓冲。"""
+        output_index = event.get("output_index")
+        pending = self._tool_calls.get(output_index) if type(output_index) is int else None
+        arguments = event.get("arguments")
+        if pending is None or not isinstance(arguments, str):
+            raise AgentException.message(
+                "Responses 工具参数终结事件缺少工具调用或完整参数",
+                {"output_index": output_index, "item_id": event.get("item_id")},
+            )
+        pending.args_buffer = arguments
+        return []
+
+    def _on_terminal(
+        self,
+        response: dict[str, Any],
+        *,
+        incomplete: bool,
+    ) -> list[ModelStreamEvent]:
+        """读取终局对象补齐增量遗漏,并收束文本、思考和工具调用。"""
+        output = response.get("output") or []
+        events: list[ModelStreamEvent] = []
+        for output_index, item in enumerate(output):
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "reasoning":
+                pending_thinking = self._register_thinking(output_index, item.get("id"))
+                self._remember_thinking_encrypted_content(
+                    pending_thinking,
+                    item.get("encrypted_content"),
+                )
+                reasoning = self._output_reasoning(item)
+                if reasoning:
+                    if not pending_thinking.parts:
+                        events.extend(
+                            self._on_thinking_delta(
+                                {
+                                    "output_index": output_index,
+                                    "item_id": item.get("id"),
+                                    "delta": reasoning,
+                                }
+                            )
+                        )
+            elif item.get("type") == "message" and not self._text_parts:
+                text = self._output_text(item)
+                if text:
+                    events.extend(self._on_text_delta(text))
+            elif item.get("type") == "function_call":
+                pending, created = self._register_tool_call(item, output_index)
+                arguments = item.get("arguments")
+                if isinstance(arguments, str):
+                    pending.args_buffer = arguments
+                if created:
+                    events.append(
+                        ModelStreamEvent(
+                            kind=ModelEventKind.BLOCK_START,
+                            block_ref=pending.ref,
+                            block_type=BlockType.TOOL_USE,
+                        )
+                    )
+
+        usage = response.get("usage")
+        if isinstance(usage, dict):
+            self._usage = _map_usage(usage)
+        if incomplete:
+            details = response.get("incomplete_details") or {}
+            reason = details.get("reason")
+            self._stop_reason = {
+                "max_output_tokens": "length",
+                "content_filter": "content_filter",
+            }.get(reason, reason or "incomplete")
+        else:
+            self._stop_reason = "tool_calls" if self._tool_calls else "stop"
         self._finished = True
-        self._stop_reason = finish_reason
-        # 只有思考、无正文也无工具时思考块仍开着,在此兜底闭合。
-        events: list[ModelStreamEvent] = self._close_thinking()
+        events.extend(self._close_thinking())
         if self._text_open:
             self._text_open = False
             events.append(
-                ModelStreamEvent(kind=ModelEventKind.BLOCK_STOP, block_ref=self._TEXT_REF)
+                ModelStreamEvent(kind=ModelEventKind.BLOCK_STOP, block_ref=self._text_ref)
             )
-        for tc_index in sorted(self._tool_calls):
-            pending = self._tool_calls[tc_index]
+        for output_index in sorted(self._tool_calls):
+            pending = self._tool_calls[output_index]
             tool_input = self._parse_tool_input(pending)
             self._finished_tool_calls.append(
                 ToolCall(id=pending.tool_id, tool_name=pending.tool_name, arguments=tool_input)
@@ -337,6 +513,57 @@ class _OpenAIChunkAdapter:
             )
         return events
 
+    def _remember_thinking_encrypted_content(
+        self,
+        pending: _PendingThinking,
+        content: Any,
+    ) -> None:
+        """保存 Responses 返回的加密思考载荷。"""
+        if isinstance(content, str) and content:
+            pending.encrypted_content = content
+
+    @staticmethod
+    def _output_text(item: dict[str, Any]) -> str:
+        """从终局 message 中提取普通文本与拒答文本。"""
+        parts: list[str] = []
+        for part in item.get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "output_text":
+                parts.append(part.get("text") or "")
+            elif part.get("type") == "refusal":
+                parts.append(part.get("refusal") or "")
+        return "".join(parts)
+
+    @staticmethod
+    def _output_reasoning(item: dict[str, Any]) -> str:
+        """从终局 reasoning 项提取可回放的文本。"""
+        parts: list[str] = []
+        for part in item.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "reasoning_text":
+                parts.append(part.get("text") or "")
+        if parts:
+            return "".join(parts)
+        return "".join(
+            part.get("text") or ""
+            for part in item.get("summary") or []
+            if isinstance(part, dict) and part.get("type") == "summary_text"
+        )
+
+    @staticmethod
+    def _raise_response_failure(response: dict[str, Any]) -> None:
+        """把 Responses 终局错误转换成中立模型调用异常。"""
+        error = response.get("error") or response
+        message = error.get("message") or "OpenAI Responses API 调用失败"
+        code = error.get("code")
+        if code:
+            message = f"{message} ({code})"
+        raise ModelCallError(
+            message,
+            sdk_error_type="ResponseFailedError",
+            status_code=response.get("status_code"),
+        )
+
     @staticmethod
     def _parse_tool_input(pending: _PendingToolCall) -> dict[str, Any]:
         """解析累积完整的工具入参 JSON;空串视为无参数调用。"""
@@ -345,7 +572,6 @@ class _OpenAIChunkAdapter:
         try:
             return json.loads(pending.args_buffer)
         except json.JSONDecodeError as exc:
-            # 无静默兜底:兜成 {} 会让工具带空参执行,失败原因在链路上彻底消失。
             raise AgentException.message(
                 "工具调用入参 JSON 解析失败",
                 {"tool_name": pending.tool_name, "tool_call_id": pending.tool_id},
@@ -420,6 +646,66 @@ class OpenAIClient(ModelClient):
             result["reasoning_effort"] = self.fast_reasoning_effort
         return result
 
+    def _responses_reasoning_kwargs(self, effort: Effort | None) -> dict[str, Any]:
+        """把思考配置映射为 Responses API 的 reasoning 参数。"""
+        level = resolve_level(self.reasoning_levels, effort)
+        if level is None:
+            if not app_settings.openai_thinking_enabled:
+                return {}
+            configured_effort = app_settings.openai_reasoning_effort
+            if self.thinking_protocol == "openai":
+                return {"reasoning": {"effort": configured_effort or "high"}}
+            if self.thinking_protocol == "deepseek":
+                result: dict[str, Any] = {
+                    "extra_body": {"thinking": {"type": "enabled"}}
+                }
+                if configured_effort:
+                    result["reasoning_effort"] = configured_effort
+                return result
+            return {
+                "extra_body": {
+                    "chat_template_kwargs": {
+                        "thinking": True,
+                        **({"reasoning_effort": configured_effort} if configured_effort else {}),
+                    }
+                }
+            }
+
+        if not level.enabled:
+            if self.thinking_protocol == "openai":
+                if self.fast_reasoning_effort is None:
+                    return {}
+                return {"reasoning": {"effort": self.fast_reasoning_effort}}
+            if self.thinking_protocol == "deepseek":
+                return {"extra_body": {"thinking": {"type": "disabled"}}}
+            return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+        if level.value is None:
+            if self.thinking_protocol == "openai":
+                return {}
+            if self.thinking_protocol == "deepseek":
+                return {"extra_body": {"thinking": {"type": "enabled"}}}
+            return {"extra_body": {"chat_template_kwargs": {"thinking": True}}}
+        if self.thinking_protocol == "openai":
+            if not isinstance(level.value, str):
+                raise AgentException.message(
+                    "Responses API 的思考档位必须是字符串",
+                    {"value_type": type(level.value).__name__},
+                )
+            return {"reasoning": {"effort": level.value}}
+        if self.thinking_protocol == "deepseek":
+            return {
+                "extra_body": {"thinking": {"type": "enabled"}},
+                "reasoning_effort": level.value,
+            }
+        return {
+            "extra_body": {
+                "chat_template_kwargs": {
+                    "thinking": True,
+                    "reasoning_effort": level.value,
+                }
+            }
+        }
+
     @property
     def provider(self) -> str:
         return "openai"
@@ -438,21 +724,117 @@ class OpenAIClient(ModelClient):
         return "\n\n".join(block.text for block in system_prompt)
 
     @staticmethod
-    def _encode_tools(
-        tools: Sequence[ToolSpec] | None,
-    ) -> list[ChatCompletionFunctionToolParam]:
-        """把中立工具描述编成 OpenAI 嵌套的 function tool 形状。"""
+    def _encode_response_tools(tools: Sequence[ToolSpec]) -> list[dict[str, Any]]:
+        """把中立工具描述编成 Responses API 的 function tool 形状。"""
         return [
-            ChatCompletionFunctionToolParam(
-                type="function",
-                function={
-                    "name": spec.name,
-                    "description": spec.description,
-                    "parameters": spec.input_schema,
-                },
-            )
-            for spec in (tools or [])
+            {
+                "type": "function",
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": spec.input_schema,
+                "strict": False,
+            }
+            for spec in tools
         ]
+
+    @staticmethod
+    def _encode_response_input(messages: Sequence[Message]) -> list[dict[str, Any]]:
+        """把中立消息编成 Responses API 的 input 项。"""
+        encoded: list[dict[str, Any]] = []
+        for domain_message in messages:
+            if isinstance(domain_message, UserMessage):
+                if not domain_message.artifacts:
+                    encoded.append({"role": "user", "content": domain_message.text})
+                    continue
+                content: list[dict[str, Any]] = []
+                if domain_message.text:
+                    content.append({"type": "input_text", "text": domain_message.text})
+                for artifact in domain_message.artifacts:
+                    template = DOCUMENT_ATTACHMENT
+                    if (
+                        artifact.data is not None
+                        or artifact.content_type.startswith("image/")
+                    ):
+                        template = IMAGE_ATTACHMENT
+                    label = template.format(
+                        filename=artifact.filename,
+                        artifact_id=artifact.artifact_id,
+                    )
+                    content.append({"type": "input_text", "text": label})
+                    if artifact.data is None:
+                        continue
+                    media_type = artifact.content_type.lower()
+                    if media_type not in {"image/gif", "image/jpeg", "image/png", "image/webp"}:
+                        raise AgentException.message(
+                            "模型不支持该图片格式",
+                            {
+                                "artifact_id": artifact.artifact_id,
+                                "content_type": media_type,
+                            },
+                        )
+                    encoded_image = base64.b64encode(artifact.data).decode("ascii")
+                    content.append(
+                        {
+                            "type": "input_image",
+                            "image_url": f"data:{media_type};base64,{encoded_image}",
+                        }
+                    )
+                encoded.append({"role": "user", "content": content})
+            elif isinstance(domain_message, AssistantMessage):
+                for block in domain_message.blocks:
+                    if isinstance(block, ThinkingBlock):
+                        if not (block.text or block.signature or block.redacted_data):
+                            continue
+                        if block.signature:
+                            reasoning_item: dict[str, Any] = {
+                                "type": "reasoning",
+                                "id": block.signature,
+                                "summary": (
+                                    [{"type": "summary_text", "text": block.text}]
+                                    if block.text
+                                    else []
+                                ),
+                                "content": (
+                                    [{"type": "reasoning_text", "text": block.text}]
+                                    if block.text
+                                    else []
+                                ),
+                            }
+                            if block.redacted_data:
+                                reasoning_item["encrypted_content"] = block.redacted_data
+                            encoded.append(reasoning_item)
+                        elif block.text:
+                            # 旧 Chat Completions 历史没有 Responses reasoning item ID,
+                            # 以 assistant 文本回放,保留上下文且不伪造 provider ID。
+                            encoded.append({"role": "assistant", "content": block.text})
+                    elif isinstance(block, TextBlock):
+                        encoded.append(
+                            {
+                                "role": "assistant",
+                                "content": block.text,
+                            }
+                        )
+                    else:
+                        encoded.append(
+                            {
+                                "type": "function_call",
+                                "call_id": block.id,
+                                "name": block.tool_name,
+                                "arguments": json.dumps(block.arguments, ensure_ascii=False),
+                            }
+                        )
+            else:
+                output = domain_message.content
+                if domain_message.is_error:
+                    output = f"{_TOOL_ERROR_PREFIX}{output}"
+                encoded.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": domain_message.tool_call_id,
+                        "output": output,
+                    }
+                )
+        return encoded
 
     @staticmethod
     def _encode_messages(messages: Sequence[Message]) -> list[ChatCompletionMessageParam]:
@@ -478,7 +860,45 @@ class OpenAIClient(ModelClient):
         # 角色分派与形状校验已在还原领域消息时完成(harness.domain.context.messages_from_rows)。
         for domain_message in messages:
             if isinstance(domain_message, UserMessage):
-                encoded.append({"role": "user", "content": domain_message.text})
+                if not domain_message.artifacts:
+                    encoded.append({"role": "user", "content": domain_message.text})
+                    continue
+                content: list[dict[str, Any]] = []
+                if domain_message.text:
+                    content.append({"type": "text", "text": domain_message.text})
+                for artifact in domain_message.artifacts:
+                    template = DOCUMENT_ATTACHMENT
+                    if (
+                        artifact.data is not None
+                        or artifact.content_type.startswith("image/")
+                    ):
+                        template = IMAGE_ATTACHMENT
+                    label = template.format(
+                        filename=artifact.filename,
+                        artifact_id=artifact.artifact_id,
+                    )
+                    content.append({"type": "text", "text": label})
+                    if artifact.data is None:
+                        continue
+                    media_type = artifact.content_type.lower()
+                    if media_type not in {"image/gif", "image/jpeg", "image/png", "image/webp"}:
+                        raise AgentException.message(
+                            "模型不支持该图片格式",
+                            {
+                                "artifact_id": artifact.artifact_id,
+                                "content_type": media_type,
+                            },
+                        )
+                    encoded_image = base64.b64encode(artifact.data).decode("ascii")
+                    content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{media_type};base64,{encoded_image}"
+                            },
+                        }
+                    )
+                encoded.append({"role": "user", "content": content})
             elif isinstance(domain_message, AssistantMessage):
                 text = domain_message.text
                 tool_calls = _encode_tool_calls(domain_message.tool_calls)
@@ -559,66 +979,44 @@ class OpenAIClient(ModelClient):
         context: Context[None],
         settings: ModelSettings,
     ) -> AsyncIterator[ModelStreamEvent]:
-        """流式调用,产出中立 ModelStreamEvent。
-
-        走 create(stream=True) 裸 chunk 路径而非 .stream() helper:后者对每个
-        工具强制 strict=True 校验(strict 模式倒逼改全部工具 schema,且与
-        Anthropic 侧不对称),且其 get_final_completion() 在 finish_reason 为
-        length / content_filter 时抛异常取代返回值。裸 chunk 经模块私有
-        _OpenAIChunkAdapter 消化,原始格式不外露;流以恰好一个 TURN_RESULT
-        收尾(含终局文本、工具调用与用量)。
-
-        与 Anthropic 侧的结构差异:system 不是顶层参数,包成 messages 首条
-        role="system" 消息(空串时不插入);终局由适配器自累积产出。
-
-        模型名取 settings.model_id;思考参数按 settings.effort 现场计算,
-        未指定时沿用端点默认(.env 由 openai_thinking_enabled 控制,默认关)。
-        """
+        """通过 Responses API 流式调用,产出中立 ModelStreamEvent。"""
+        effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
         client = AsyncOpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
             max_retries=self.max_retries,
-            # 客户端级 timeout 显式传 None 会被 SDK 视为「禁用超时」,
-            # 此处转成 NOT_GIVEN 以保留 SDK 的默认超时计算。
-            timeout=self.timeout if self.timeout is not None else NOT_GIVEN,
+            timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
         )
 
-        openai_messages: list[Any] = []
+        response_input = self._encode_response_input(context.messages)
         system_text = self._encode_system(context.instruction)
-        if system_text:
-            openai_messages.append({"role": "system", "content": system_text})
-        openai_messages.extend(self._encode_messages(context.messages))
-
         max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
         request_kwargs: dict[str, Any] = {
             "model": settings.require_model_id(),
-            "messages": openai_messages,
-            "max_completion_tokens": max_tokens,
+            "input": response_input or "",
+            "max_output_tokens": max_tokens,
             "stream": True,
-            # 不显式开启则 usage 恒为 None(SDK 不会自动注入该选项)。
-            "stream_options": {"include_usage": True},
+            # AgentOS 自己保存中立历史并在下一轮回放,不依赖服务端 response state。
+            "store": False,
         }
-        # 空 tools 不传该参数:部分兼容网关对空 tools: [] 报 400。
+        if self.thinking_protocol == "openai":
+            request_kwargs["include"] = ["reasoning.encrypted_content"]
+        if system_text:
+            request_kwargs["instructions"] = system_text
         if context.tools:
-            request_kwargs["tools"] = self._encode_tools(context.tools)
-        request_kwargs.update(self._thinking_kwargs(settings.effort))
+            request_kwargs["tools"] = self._encode_response_tools(context.tools)
+        request_kwargs.update(self._responses_reasoning_kwargs(settings.effort))
 
-        # 适配器生命周期即单次调用:流开始创建,结束即弃。
-        adapter = _OpenAIChunkAdapter()
-        # async with 保证消费方提前中断(用户取消、Agent 提前收束)时底层 HTTP 连接
-        # 被显式关闭而非留给 GC;否则解释器回收异步生成器时会抛
-        # "generator didn't stop after athrow()"。Anthropic 侧由 messages.stream()
-        # 的上下文管理器承担同一职责。
-        # 建流和迭代都可能抛 SDK 异常(含流中途的 error 事件),统一在此转成中立异常。
+        adapter = _OpenAIResponsesAdapter()
         try:
-            async with await client.chat.completions.create(**request_kwargs) as raw_stream:
-                async for chunk in raw_stream:
-                    chunk_dict = (
-                        chunk.model_dump(mode="json", warnings=False)
-                        if hasattr(chunk, "model_dump")
-                        else cast("dict[str, Any]", chunk)
+            async with await client.responses.create(**request_kwargs) as raw_stream:
+                async for event in raw_stream:
+                    event_dict = (
+                        event.model_dump(mode="json", warnings=False)
+                        if hasattr(event, "model_dump")
+                        else cast("dict[str, Any]", event)
                     )
-                    for neutral_event in adapter.adapt(chunk_dict):
+                    for neutral_event in adapter.adapt(event_dict):
                         yield neutral_event
         except OpenAIError as exc:
             raise _to_model_error(exc) from exc

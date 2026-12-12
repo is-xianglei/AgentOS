@@ -22,6 +22,7 @@ _INTERACTION_KINDS: frozenset[str] = frozenset(get_args(InteractionKind))
 PLAN_MODE_ALLOWED_TOOLS: frozenset[str] = frozenset(
     {
         "Read",
+        "read_artifact",
         "Glob",
         "Grep",
         "Agent",

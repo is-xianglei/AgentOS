@@ -20,11 +20,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 from core.runs import RUN_END_REASONS, RUN_PHASES
 from database.base import Base, json_type, sql_in
 
-# 成员表只存生命周期：active 在团队里，shutdown 已关停（docs/short-transaction-design.md §6.1）。
+# 成员表只存生命周期：active 在团队里，shutdown 已关停。
 # 接口的成员状态由生命周期与最近一次激活派生：working 有活跃激活（待认领或执行中），idle 空闲等消息，shutdown 已关停。
 MEMBER_LIFECYCLES = ("active", "shutdown")
-# 激活状态：queued 待认领；running 执行中（租约过期的由调度器续跑）；completed 正常转空闲、关停或交给后继激活；
-# failed 出错或执行尝试到上限；interrupted 第 5 步之前被中断的旧激活（此后不再产生）；needs_attention 结果未知、
+# 激活状态：queued 待启动；running 执行中；completed 正常转空闲、关停或交给后继激活；
+# failed 出错；interrupted 表示用户主动停止；needs_attention 表示结果未知、
 # 需要人工处理（§6.1、§6.3）。
 ACTIVATION_STATUSES = ("queued", "running", "completed", "failed", "interrupted", "needs_attention")
 # 占写者槽的活跃状态：每成员至多一个，由部分唯一索引保证。
@@ -159,7 +159,7 @@ class TeamMessageRecord(Base):
 
 
 class TeamActivationRecord(Base):
-    """队友的一次激活：相当于队友的回合，租约、事件流与收尾复用后台执行包装层。"""
+    """队友的一次激活：相当于队友的回合，事件流与收尾复用后台执行包装层。"""
 
     __tablename__ = "team_activations"
     __table_args__ = (
@@ -172,12 +172,6 @@ class TeamActivationRecord(Base):
             f"end_reason IS NULL OR {sql_in('end_reason', RUN_END_REASONS)}",
             name="ck_team_activations_end_reason",
         ),
-        # 孤儿回收只扫持有租约的行。
-        Index(
-            "ix_team_activations_lease_expires_at",
-            "lease_expires_at",
-            postgresql_where=text("lease_owner IS NOT NULL"),
-        ),
         # 写者槽：每成员至多一个活跃激活（§6.1）。
         Index(
             "uq_team_activations_active_member",
@@ -186,12 +180,6 @@ class TeamActivationRecord(Base):
             postgresql_where=text(
                 f"{sql_in('status', ACTIVATION_ACTIVE_STATUSES)} AND is_deleted = false"
             ),
-        ),
-        # 调度器按创建先后认领待执行的激活（§9）。
-        Index(
-            "ix_team_activations_queued",
-            "created_at",
-            postgresql_where=text("status = 'queued'"),
         ),
         # 成员最近一次激活（派生成员状态与团队接口的 activation_id）按创建倒序取第一条，同时承担按成员查激活。
         Index("ix_team_activations_member_latest", "member_id", "created_at"),
@@ -215,16 +203,6 @@ class TeamActivationRecord(Base):
         default="running",
         comment="激活状态: queued / running / completed / failed / interrupted / needs_attention",
     )
-    lease_owner: Mapped[str | None] = mapped_column(
-        String(160),
-        nullable=True,
-        comment="执行租约持有者(进程实例ID加执行ID),为空表示没有执行中的任务",
-    )
-    lease_expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-        comment="执行租约到期时间,心跳续约,过期后可被回收",
-    )
     last_event_offset: Mapped[int] = mapped_column(
         BigInteger,
         default=0,
@@ -241,7 +219,7 @@ class TeamActivationRecord(Base):
         nullable=True,
         comment="激活失败原因",
     )
-    # 执行阶段、尝试次数与终态原因，与 session_turns 同形（§6.1、§6.2）。
+    # 执行阶段与终态原因，与 session_turns 同形。
     phase: Mapped[str | None] = mapped_column(
         String(32),
         nullable=True,
@@ -250,17 +228,11 @@ class TeamActivationRecord(Base):
             "空表示阶段记录上线前的激活"
         ),
     )
-    attempt: Mapped[int] = mapped_column(
-        Integer,
-        default=0,
-        server_default=text("0"),
-        comment="执行尝试次数,每次认领执行加一,到上限转 failed",
-    )
     end_reason: Mapped[str | None] = mapped_column(
         String(32),
         nullable=True,
         comment=(
-            "终态原因: completed / user_cancelled / interaction_cancelled / failed / crash_loop / "
+            "终态原因: completed / user_cancelled / interaction_cancelled / failed / "
             "needs_attention,未结束或阶段记录上线前为空"
         ),
     )
@@ -303,7 +275,7 @@ class TeamMemberMessageRecord(Base):
     stream_offset: Mapped[int | None] = mapped_column(
         BigInteger,
         nullable=True,
-        comment="写入时事件流已折叠到的offset(落库水位),空表示写入时未记录",
+        comment="写入时事件流已折叠到的offset（落库水位）",
     )
     token_estimate: Mapped[int] = mapped_column(
         Integer,
@@ -363,7 +335,7 @@ class TeamRequestRecord(Base):
 
 
 class SubAgentRunRecord(Base):
-    """一次性子代理与 Workflow 成员的运行记录（docs/short-transaction-design.md §13.1）。
+    """一次性子代理与 Workflow 成员的运行记录。
 
     run_id、caller_key、tool_use_id 指回父调用：Agent 工具是父回合账本里的那次调用，Workflow 成员是回合编排的
     成员步骤（caller_key=workflow，tool_use_id=member:{agent_id}）；续跑时据此对账（§7.2）。同一父调用至多一条
@@ -434,7 +406,7 @@ class SubAgentRunRecord(Base):
     stream_offset: Mapped[int | None] = mapped_column(
         BigInteger,
         nullable=True,
-        comment="结束时事件流已折叠到的offset(续跑水位),空表示未结束或未记录",
+        comment="结束时事件流已折叠到的offset（续跑水位）",
     )
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

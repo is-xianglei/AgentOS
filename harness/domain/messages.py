@@ -58,12 +58,9 @@ def _scrub_json(value: Any) -> Any:
 class ThinkingBlock:
     """模型的一段思考，既是单次调用终局的载体，也是 assistant 消息的持久化块。
 
-    signature 与 redacted_data 是 provider 下发的不透明取值,与 ToolCall.id
-    同一性质:必须原样回传,但不构成 wire 形状泄漏。
-    Anthropic 要求思考块原样返回、不得修改重排或过滤,故二者必须落库;
-    OpenAI(DeepSeek)侧无签名概念,两者恒为 None。
-    redacted_data 承载 Anthropic 的 redacted_thinking 加密块,无可读文本,
-    与 signature 恒有其一为 None。
+    signature 与 redacted_data 是 provider 下发的不透明延续状态,与 ToolCall.id
+    同一性质:必须原样保存并回传,但不构成 wire 形状泄漏。Anthropic 用它们保存思考签名与
+    redacted_thinking 加密块;Responses API 用它们保存 reasoning 项 ID 与加密思考载荷。
     """
 
     text: str = ""
@@ -165,29 +162,86 @@ def _parse_block(raw: Any) -> AssistantBlock:
 
 
 @dataclass(frozen=True)
+class ArtifactReference:
+    """用户消息引用的附件；data 只在调用模型时临时填充，不会落库。"""
+
+    artifact_id: str
+    filename: str
+    content_type: str
+    data: bytes | None = field(default=None, repr=False, compare=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化附件引用，不序列化从对象存储临时读取的二进制内容。"""
+        return {
+            "kind": "artifact",
+            "artifact_id": self.artifact_id,
+            "filename": self.filename,
+            "content_type": self.content_type,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ArtifactReference:
+        """从中立附件块还原引用。"""
+        return cls(
+            artifact_id=raw["artifact_id"],
+            filename=raw["filename"],
+            content_type=raw["content_type"],
+        )
+
+
+@dataclass(frozen=True)
 class UserMessage:
-    """用户消息。中立协议下只承载纯文本,工具结果走独立的 ToolResult。"""
+    """用户消息。附件只保存中立引用，provider 形状由客户端出站编码。"""
 
     text: str
+    artifacts: tuple[ArtifactReference, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "text", _scrub_text(self.text))
 
-    def to_content(self) -> str:
-        """序列化为落库/上下文的 content。"""
-        return self.text
+    def to_content(self) -> str | list[dict[str, Any]]:
+        """序列化为落库/上下文的中立 content。"""
+        if not self.artifacts:
+            return self.text
+        blocks: list[dict[str, Any]] = []
+        if self.text:
+            blocks.append({"kind": _KIND_TEXT, "text": self.text})
+        blocks.extend(artifact.to_dict() for artifact in self.artifacts)
+        return blocks
 
     @classmethod
     def from_content(cls, content: Any) -> UserMessage:
         """校验并还原 user 消息 content。
 
-        list 形态一律视为残留的 provider wire 形状并当场抛错。
+        list 形态只接受 AgentOS 中立的 text / artifact 块。
         """
-        if not isinstance(content, str):
+        if isinstance(content, str):
+            return cls(text=content)
+        if not isinstance(content, list):
             raise AgentException.message(
-                "user 消息 content 必须是字符串", {"content_type": type(content).__name__}
+                "user 消息 content 必须是字符串或中立块数组",
+                {"content_type": type(content).__name__},
             )
-        return cls(text=content)
+        text_parts: list[str] = []
+        artifacts: list[ArtifactReference] = []
+        for raw in content:
+            if not isinstance(raw, dict):
+                raise AgentException.message("user 消息块必须是字典")
+            kind = raw.get("kind")
+            if kind == _KIND_TEXT:
+                text_parts.append(_scrub_text(raw.get("text", "")))
+            elif kind == "artifact":
+                try:
+                    artifacts.append(ArtifactReference.from_dict(raw))
+                except KeyError as exc:
+                    raise AgentException.message(
+                        "user 附件块缺少必需字段", {"field": str(exc.args[0])}
+                    ) from exc
+            else:
+                raise AgentException.message(
+                    "user 消息块的 kind 未知或缺失", {"kind": kind}
+                )
+        return cls(text="".join(text_parts), artifacts=tuple(artifacts))
 
 
 @dataclass(frozen=True)
@@ -234,7 +288,7 @@ class AssistantMessage:
         blocks: list[AssistantBlock] = []
         for segment in thinking or []:
             # redacted_thinking 没有可读文本但必须保留,只有文本和加密载荷都为空才跳过。
-            if not segment.text and not segment.redacted_data:
+            if not segment.text and not segment.signature and not segment.redacted_data:
                 continue
             blocks.append(segment)
         if text:
@@ -334,7 +388,7 @@ type Message = UserMessage | AssistantMessage | ToolResult
 def message_from_row(role: str, content: Any) -> Message:
     """按角色把一条落库/上下文消息还原为领域消息,未知角色抛中文异常。
 
-    三种 content 形状:user 为字符串、assistant 为中立块数组、tool 为字典;
+    三种 content 形状:user 为字符串或中立文本/附件块数组、assistant 为中立块数组、tool 为字典;
     反向序列化统一走各类型的 to_content()。
     """
     if role == "user":

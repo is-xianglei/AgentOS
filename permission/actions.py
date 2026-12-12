@@ -1,12 +1,12 @@
-"""permission 域的动作层（docs/short-transaction-design.md §3.1）：工具调用审核用的权限判定。
+"""permission 域的动作层：工具调用审核用的权限判定。
 
-数据层 PermissionService 是同步的；PermissionReads 经执行的工作单元读脚本判定（lead、子代理、队友都不持有
+数据层 PermissionService 是同步的；PermissionReads 每次判定执行一个只读数据库事务（lead、子代理、队友都不持有
 长事务），组装根据此构造审核员。判定与写入规则都在 PermissionService。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Any, Protocol
 
-from harness.app.uow_port import UnitOfWork
 from harness.domain.tool import ToolPolicy
 from permission.service import Behavior, evaluate_permission
 
@@ -27,10 +27,10 @@ class PermissionEvaluator(Protocol):
 
 
 class PermissionReads:
-    """经工作单元的读脚本判定权限：每次判定一个只读短事务，不把事务挂过模型或工具调用。"""
+    """复用当前 Agent 执行的异步会话判定权限。"""
 
-    def __init__(self, uow: UnitOfWork) -> None:
-        self._uow = uow
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
 
     async def evaluate(
         self,
@@ -42,8 +42,8 @@ class PermissionReads:
         *,
         policy: ToolPolicy,
     ) -> Behavior:
-        return await self._uow.read(
-            evaluate_permission,
+        return await evaluate_permission(
+            self._db,
             session_id,
             tool_name,
             tool_input,

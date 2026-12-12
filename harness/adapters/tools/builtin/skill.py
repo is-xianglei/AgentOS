@@ -4,11 +4,9 @@
 - SkillResourceTool(SkillResource):读取单个资源文件(文本内联,二进制只给描述)。
 - SkillRunTool(SkillRun):在会话沙箱里执行 scripts/ 下脚本,返回退出码 + 有界的 stdout/stderr。
 
-均继承 harness.domain.tool.PydanticTool,run async 返回 str;读 Skill 经 ctx.read 执行 skill.service 的
-读脚本(只读短事务,不持有调用方的会话),正文解析、MIME 推断与脚本准备经动作层
-skill.actions(load_body、guess_mime、prepare_script),脚本经 ctx.sandbox 在会话沙箱里执行。正文要按 YAML 解析、MIME 要读系统文件推断,都属动作层,
-所以三个工具都是 I/O 型而不是事务型(docs/short-transaction-design.md §7.2);
-领域错误在 run 内捕获转可读中文文本,不抛给框架。
+均继承 harness.domain.tool.PydanticTool,run async 返回 str;读 Skill 直接拿执行器开的会话调
+skill.service 的读取操作与 skill.actions 的解析辅助(正文要按 YAML 解析、MIME 要读系统文件推断,属动作层),
+脚本经 ctx.sandbox 在会话沙箱里执行。领域错误在 run 内捕获转可读中文文本,不抛给框架。
 禁用的 skill 由 SkillService 拒绝访问,与不存在报同一条错误。
 """
 
@@ -45,10 +43,6 @@ from skill.service import read_skill_resource, read_skill_resources
 _SKILL_BINDABLE_PROFILES: frozenset[ToolProfile] = frozenset(
     {"lead", "orchestrator", "workflow_node", "subagent", "teammate"}
 )
-
-
-def _unknown_skill(name: str) -> str:
-    return f"错误:skill '{name}' 不存在或已禁用。"
 
 
 def _human_size(n: int) -> str:
@@ -97,11 +91,11 @@ class SkillTool(PydanticTool):
 
     async def run(self, args: SkillInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.name, ctx):
-            return _unknown_skill(args.name)
+            return f"错误:skill '{args.name}' 不存在或已禁用。"
         try:
-            read = ctx.require_read()
-            body = await load_body(read, ctx.workspace_id, args.name)
-            resources = await read(read_skill_resources, ctx.workspace_id, args.name)
+            db = ctx.require_db()
+            body = await load_body(db, ctx.workspace_id, args.name)
+            resources = await read_skill_resources(db, ctx.workspace_id, args.name)
         except AgentException as exc:
             # skill 不存在、已禁用等领域错误统一转可读文本(不抛)。
             return f"错误:{exc.message}"
@@ -148,10 +142,10 @@ class SkillResourceTool(PydanticTool):
 
     async def run(self, args: SkillResourceInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.skill_name, ctx):
-            return _unknown_skill(args.skill_name)
+            return f"错误:skill '{args.skill_name}' 不存在或已禁用。"
         try:
-            resource = await ctx.require_read()(
-                read_skill_resource,
+            resource = await read_skill_resource(
+                ctx.require_db(),
                 ctx.workspace_id,
                 args.skill_name,
                 args.relative_path,
@@ -199,19 +193,18 @@ class SkillRunTool(PydanticTool, Reconcilable):
 
     async def run(self, args: SkillRunInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.skill_name, ctx):
-            return _unknown_skill(args.skill_name)
+            return f"错误:skill '{args.skill_name}' 不存在或已禁用。"
         try:
             script = await prepare_script(
-                ctx.require_read(), ctx.workspace_id, args.skill_name, args.relative_path
+                ctx.require_db(), ctx.workspace_id, args.skill_name, args.relative_path
             )
         except AgentException as exc:
             return f"错误:{exc.message}"
         sandbox = ctx.require_sandbox()
         try:
             root = await sandbox.ensure_skill(script.name, script.files)
-            command = shlex.join(
-                [*script.interpreter, posixpath.join(root, script.relative_path), *(args.args or [])]
-            )
+            entry = posixpath.join(root, script.relative_path)
+            command = shlex.join([*script.interpreter, entry, *(args.args or [])])
             view = await sandbox.run_command(
                 command,
                 cwd=None,

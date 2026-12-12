@@ -1,7 +1,7 @@
 """会话沙箱的维护循环（docs/sandbox-design.md 9.1、10.5 节）：每进程一个，随 lifespan 启停。
 
 - 看护后台命令：认领（SKIP LOCKED，租约）已转后台的、以及前台超过等待窗口加宽限仍没写终态的命令（发起它的执行
-  已经不在了），轮询沙箱；仍在运行就写尾部、游标并续租，结束就经请求网关写终态，有接收方的置待通知并交出唤醒提示。
+  已经不在了），轮询沙箱；仍在运行就写尾部、游标并续租，结束就经请求事务写终态，有接收方的置待通知并交出唤醒提示。
   轮询本身是数据面请求，也让平台不会把正在跑命令的沙箱当成空闲暂停（V9）。
 - 执行销毁 outbox：会话删除、重置留下的销毁沙箱与删除快照，退避重试直到驱动确认（不存在也算确认）。
 - 孤儿对账：驱动清单里带本部署标签、却不在存活行里的沙箱写进 outbox 销毁；存活行的沙箱清单里没有时，
@@ -14,8 +14,9 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 
+from database.engine import AsyncSessionLocal
 from harness.app.sandbox import SessionSandboxes, command_outcome
-from harness.app.uow_port import DetachedUnitOfWork, RequestUnitOfWork
+from harness.domain.tool import WakeSink
 from harness.domain.sandbox import (
     CommandState,
     OutputCursor,
@@ -66,16 +67,14 @@ class SandboxMaintenance:
         self,
         *,
         sandboxes: SessionSandboxes,
-        detached: DetachedUnitOfWork,
-        requests: RequestUnitOfWork,
         owner: Callable[[], str],
+        wake: WakeSink,
         poll_seconds: float,
         lease_seconds: int,
     ) -> None:
         self._sandboxes = sandboxes
-        self._detached = detached
-        self._requests = requests
         self._owner = owner()
+        self._wake = wake
         self._poll_seconds = poll_seconds
         self._lease_seconds = lease_seconds
         self._task: asyncio.Task[None] | None = None
@@ -121,9 +120,11 @@ class SandboxMaintenance:
 
     async def watch_once(self) -> int:
         """认领一批命令并逐个处理；返回认领到的条数。"""
-        claimed = await self._detached.write(
-            claim_command_watch, self._owner, self._lease_seconds, _WATCH_BATCH
-        )
+        async with AsyncSessionLocal() as db:
+            claimed = await claim_command_watch(
+                db, self._owner, self._lease_seconds, _WATCH_BATCH
+            )
+            await db.commit()
         if not claimed:
             return 0
         by_sandbox: dict[int, list[WatchedCommand]] = defaultdict(list)
@@ -168,9 +169,9 @@ class SandboxMaintenance:
         status = await driver.inspect_command(ref, command_id)
         if status is None:
             # 账本里有、沙箱里没有：启动之前就崩溃了（launching），或沙箱被换过；都按丢失收尾并通知。
-            await self._requests.write(
-                None, finish_watched_command, command_id, self._owner, _LOST_OUTCOME
-            )
+            async with AsyncSessionLocal() as db:
+                await finish_watched_command(db, command_id, self._owner, _LOST_OUTCOME)
+                await db.commit()
             return
         limit = self._sandboxes.config().output_limit_chars
         progress = await driver.poll_command(
@@ -178,9 +179,12 @@ class SandboxMaintenance:
         )
         outcome = command_outcome(progress, limit)
         if progress.state.terminal:
-            await self._requests.write(
-                None, finish_watched_command, command_id, self._owner, outcome
-            )
+            async with AsyncSessionLocal() as db:
+                _, wakes = await finish_watched_command(
+                    db, command_id, self._owner, outcome
+                )
+                await db.commit()
+            self._wake(wakes)
             logger.info(
                 "后台命令已结束，命令 ID=%s 状态=%s",
                 command_id,
@@ -188,16 +192,20 @@ class SandboxMaintenance:
                 extra={"session_id": item.command.session_id, "command_id": str(command_id)},
             )
             return
-        await self._detached.write(
-            record_command_progress, command_id, self._owner, outcome, self._lease_seconds
-        )
+        async with AsyncSessionLocal() as db:
+            await record_command_progress(
+                db, command_id, self._owner, outcome, self._lease_seconds
+            )
+            await db.commit()
 
     # ---- 销毁 outbox ----
 
     async def release_once(self) -> int:
-        releases = await self._detached.write(
-            claim_sandbox_releases, _RELEASE_LEASE_SECONDS, _RELEASE_BATCH
-        )
+        async with AsyncSessionLocal() as db:
+            releases = await claim_sandbox_releases(
+                db, _RELEASE_LEASE_SECONDS, _RELEASE_BATCH
+            )
+            await db.commit()
         for release in releases:
             await self._release(release)
         return len(releases)
@@ -220,11 +228,13 @@ class SandboxMaintenance:
                 release.kind,
                 extra={"release_id": release.release_id, "error": exc.message},
             )
-            await self._detached.write(
-                retry_sandbox_release, release.release_id, exc.message, backoff
-            )
+            async with AsyncSessionLocal() as db:
+                await retry_sandbox_release(db, release.release_id, exc.message, backoff)
+                await db.commit()
             return
-        await self._detached.write(complete_sandbox_release, release.release_id)
+        async with AsyncSessionLocal() as db:
+            await complete_sandbox_release(db, release.release_id)
+            await db.commit()
 
     # ---- 孤儿对账 ----
 
@@ -238,7 +248,8 @@ class SandboxMaintenance:
         except SandboxError:
             logger.warning("沙箱清单查询失败，本轮不对账")
             return
-        live = await self._detached.read(read_live_sandboxes, driver.name)
+        async with AsyncSessionLocal() as db:
+            live = await read_live_sandboxes(db, driver.name)
         known = {row.external_id for row in live if row.external_id is not None}
         rows = {row.row_id: row for row in live}
         for item in inventory:
@@ -249,7 +260,9 @@ class SandboxMaintenance:
                 item.external_id,
                 extra={"external_id": item.external_id},
             )
-            await self._detached.write(mark_orphan_sandbox, driver.name, item.external_id)
+            async with AsyncSessionLocal() as db:
+                await mark_orphan_sandbox(db, driver.name, item.external_id)
+                await db.commit()
         listed = {item.external_id for item in inventory}
         for row in live:
             if row.state == "active" and row.external_id is not None and row.external_id not in listed:
@@ -262,7 +275,10 @@ class SandboxMaintenance:
         try:
             await driver.resume(SandboxRef(driver.name, row.external_id))
         except SandboxGone:
-            await self._requests.write(None, mark_sandbox_lost, row.row_id, row.external_id)
+            async with AsyncSessionLocal() as db:
+                wakes = await mark_sandbox_lost(db, row.row_id, row.external_id)
+                await db.commit()
+            self._wake(wakes)
         except SandboxError:
             return
 

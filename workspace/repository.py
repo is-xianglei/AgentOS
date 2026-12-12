@@ -1,16 +1,17 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import select
-from sqlalchemy.orm import joinedload, Session
+from sqlalchemy.orm import joinedload
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
 
 class WorkspaceRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def create(
+    async def create(
         self,
         name: str,
         slug: str,
@@ -39,21 +40,21 @@ class WorkspaceRepository:
             suspended=False,
         )
         self.db.add(workspace)
-        self.db.flush()
-        self.db.refresh(workspace)
+        await self.db.flush()
+        await self.db.refresh(workspace)
         return workspace
 
-    def get_by_id(self, workspace_id: int) -> WorkspaceRecord | None:
-        return self.db.get(WorkspaceRecord, workspace_id)
+    async def get_by_id(self, workspace_id: int) -> WorkspaceRecord | None:
+        return await self.db.get(WorkspaceRecord, workspace_id)
 
-    def list_by_ids(self, workspace_ids: list[int]) -> list[WorkspaceRecord]:
+    async def list_by_ids(self, workspace_ids: list[int]) -> list[WorkspaceRecord]:
         """按 ID 批量查询未软删除的工作区。"""
         if not workspace_ids:
             return []
         stmt = select(WorkspaceRecord).where(WorkspaceRecord.id.in_(workspace_ids))
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_existing_ids(self, workspace_ids: list[int]) -> list[int]:
+    async def list_existing_ids(self, workspace_ids: list[int]) -> list[int]:
         """返回其中未软删除的工作区 ID；只查 ID 列，不加载整行。"""
         if not workspace_ids:
             return []
@@ -61,9 +62,9 @@ class WorkspaceRepository:
             WorkspaceRecord.id.in_(workspace_ids),
             WorkspaceRecord.is_deleted.is_(False),
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_all(self, limit: int = 100, offset: int = 0) -> list[WorkspaceRecord]:
+    async def list_all(self, limit: int = 100, offset: int = 0) -> list[WorkspaceRecord]:
         stmt = (
             select(WorkspaceRecord)
             .where(WorkspaceRecord.is_deleted.is_(False))
@@ -71,34 +72,34 @@ class WorkspaceRepository:
             .limit(limit)
             .offset(offset)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def lock(self, workspace_id: int) -> WorkspaceRecord | None:
+    async def lock(self, workspace_id: int) -> WorkspaceRecord | None:
         """FOR NO KEY UPDATE 锁工作区行：串行化同一工作区的配额核对，不挡外键检查。"""
         stmt = (
             select(WorkspaceRecord)
             .where(WorkspaceRecord.id == workspace_id)
             .with_for_update(key_share=True)
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def update(self, workspace: WorkspaceRecord) -> WorkspaceRecord:
-        self.db.flush()
-        self.db.refresh(workspace)
+    async def update(self, workspace: WorkspaceRecord) -> WorkspaceRecord:
+        await self.db.flush()
+        await self.db.refresh(workspace)
         return workspace
 
-    def delete(self, workspace: WorkspaceRecord) -> None:
+    async def delete(self, workspace: WorkspaceRecord) -> None:
         """软删除工作区"""
         workspace.is_deleted = True
         workspace.deleted_at = datetime.now(UTC)
-        self.db.flush()
+        await self.db.flush()
 
 
 class WorkspaceMemberRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def create(
+    async def create(
         self,
         workspace_id: int,
         user_id: int,
@@ -113,7 +114,7 @@ class WorkspaceMemberRepository:
 
         唯一索引 (workspace_id, user_id) 不区分软删除，重新邀请必须复用旧行。
         """
-        existing = self.get_by_workspace_and_user(
+        existing = await self.get_by_workspace_and_user(
             workspace_id,
             user_id,
             include_deleted=True,
@@ -127,8 +128,8 @@ class WorkspaceMemberRepository:
             existing.job_title = job_title
             existing.is_deleted = False
             existing.deleted_at = None
-            self.db.flush()
-            self.db.refresh(existing)
+            await self.db.flush()
+            await self.db.refresh(existing)
             return existing
 
         member = WorkspaceMemberRecord(
@@ -142,14 +143,14 @@ class WorkspaceMemberRepository:
             job_title=job_title,
         )
         self.db.add(member)
-        self.db.flush()
-        self.db.refresh(member)
+        await self.db.flush()
+        await self.db.refresh(member)
         return member
 
-    def get_by_id(self, member_id: int) -> WorkspaceMemberRecord | None:
-        return self.db.get(WorkspaceMemberRecord, member_id)
+    async def get_by_id(self, member_id: int) -> WorkspaceMemberRecord | None:
+        return await self.db.get(WorkspaceMemberRecord, member_id)
 
-    def get_by_workspace_and_user(
+    async def get_by_workspace_and_user(
         self,
         workspace_id: int,
         user_id: int,
@@ -162,9 +163,9 @@ class WorkspaceMemberRepository:
         )
         if include_deleted:
             stmt = stmt.execution_options(include_deleted=True)
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def list_by_workspace(self, workspace_id: int) -> list[WorkspaceMemberRecord]:
+    async def list_by_workspace(self, workspace_id: int) -> list[WorkspaceMemberRecord]:
         stmt = (
             select(WorkspaceMemberRecord)
             .where(
@@ -173,9 +174,9 @@ class WorkspaceMemberRepository:
             )
             .order_by(WorkspaceMemberRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_department_ids(
+    async def list_by_department_ids(
         self,
         workspace_id: int,
         department_ids: list[int],
@@ -192,9 +193,9 @@ class WorkspaceMemberRepository:
             )
             .order_by(WorkspaceMemberRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_user_ids(
+    async def list_by_user_ids(
         self,
         workspace_id: int,
         user_ids: list[int],
@@ -207,9 +208,9 @@ class WorkspaceMemberRepository:
             WorkspaceMemberRecord.user_id.in_(user_ids),
             WorkspaceMemberRecord.joined_at.is_not(None),
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_user(self, user_id: int) -> list[WorkspaceMemberRecord]:
+    async def list_by_user(self, user_id: int) -> list[WorkspaceMemberRecord]:
         """查询用户已正式加入的成员关系，并一次性加载所属工作区。"""
         stmt = (
             select(WorkspaceMemberRecord)
@@ -220,15 +221,15 @@ class WorkspaceMemberRepository:
             )
             .order_by(WorkspaceMemberRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def update(self, member: WorkspaceMemberRecord) -> WorkspaceMemberRecord:
-        self.db.flush()
-        self.db.refresh(member)
+    async def update(self, member: WorkspaceMemberRecord) -> WorkspaceMemberRecord:
+        await self.db.flush()
+        await self.db.refresh(member)
         return member
 
-    def delete(self, member: WorkspaceMemberRecord) -> None:
+    async def delete(self, member: WorkspaceMemberRecord) -> None:
         """软删除成员"""
         member.is_deleted = True
         member.deleted_at = datetime.now(UTC)
-        self.db.flush()
+        await self.db.flush()

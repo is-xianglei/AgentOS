@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from artifact.constants import MAX_MESSAGE_ARTIFACTS
 from session.models import CLIENT_INPUT_ID_MAX_LENGTH
 
 
@@ -28,6 +29,11 @@ class SessionSendMessageRequest(_StrictRequest):
         description="新会话选用的Team ID，与agent_id、workflow_id互斥，会话建立后不能切换",
     )
     content: str = Field(description="用户消息")
+    artifact_ids: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_MESSAGE_ARTIFACTS,
+        description="随本条消息发送的已上传附件ID",
+    )
     client_input_id: str | None = Field(
         default=None,
         min_length=1,
@@ -160,10 +166,11 @@ class SessionMessageResponse(BaseModel):
     token_estimate: int = Field(description="预估token数")
     created_at: datetime = Field(description="创建时间")
     stream_offset: int | None = Field(
-        default=None, description="写入时事件流已折叠到的offset（落库水位），没有事件流时为空"
+        default=None,
+        description="消息写入时事件流已折叠到的位置",
     )
     in_flight: bool = Field(
-        default=False, description="是否属于执行中的运行（按租约现算）；执行中的运行以订阅快照为准"
+        default=False, description="是否属于当前仍在执行的运行；执行中的运行以订阅快照为准"
     )
     input_ids: list[int] = Field(
         default_factory=list,
@@ -221,6 +228,7 @@ class PendingInputResponse(BaseModel):
         default=None, description="负责认领它的回合（会话的活跃回合），会话已归档时为空"
     )
     content: str = Field(description="发言原文")
+    artifact_ids: list[str] = Field(default_factory=list, description="随发言提交的附件ID")
     created_at: datetime = Field(description="发言提交时间")
 
 
@@ -234,8 +242,8 @@ class ActiveTurnResponse(BaseModel):
 
     turn_id: UUID = Field(description="最新交互轮次ID")
     status: str = Field(description="轮次业务状态")
-    executing: bool = Field(description="是否有执行中的任务(执行租约有效)")
-    last_event_offset: int = Field(description="已分配的最大事件offset")
+    executing: bool = Field(description="是否有执行中的任务")
+    last_event_offset: int = Field(description="已分配的最大事件序号")
 
 
 class TurnCancelResponse(BaseModel):

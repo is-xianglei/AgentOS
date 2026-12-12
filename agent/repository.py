@@ -4,7 +4,8 @@ from datetime import UTC, datetime
 from typing import TypeVar
 
 from sqlalchemy import Select, func, or_, select, update
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import selectinload
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.models import AgentMcpServerRecord, AgentRecord, AgentSkillRecord, AgentToolRecord
 
@@ -22,7 +23,7 @@ class McpBindingRow:
 class AgentRepository:
     """Agent 域持久化，仅操作 Agent 及其绑定表。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
     @staticmethod
@@ -36,7 +37,7 @@ class AgentRepository:
             selectinload(AgentRecord.mcp_bindings),
         )
 
-    def create(
+    async def create(
         self,
         *,
         workspace_id: int,
@@ -57,11 +58,11 @@ class AgentRepository:
             created_by_user_id=created_by_user_id,
         )
         self.db.add(record)
-        self.db.flush()
-        self.db.refresh(record)
+        await self.db.flush()
+        await self.db.refresh(record)
         return record
 
-    def get(self, workspace_id: int, agent_id: int) -> AgentRecord | None:
+    async def get(self, workspace_id: int, agent_id: int) -> AgentRecord | None:
         # populate_existing 让同一会话里刚替换过的绑定重新加载，不复用身份映射里的旧集合。
         stmt = self._with_bindings(
             select(AgentRecord).where(
@@ -69,9 +70,9 @@ class AgentRepository:
                 AgentRecord.workspace_id == workspace_id,
             )
         ).execution_options(populate_existing=True)
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def get_for_update(self, workspace_id: int, agent_id: int) -> AgentRecord | None:
+    async def get_for_update(self, workspace_id: int, agent_id: int) -> AgentRecord | None:
         stmt = self._with_bindings(
             select(AgentRecord)
             .where(
@@ -81,9 +82,9 @@ class AgentRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def get_by_name(
+    async def get_by_name(
         self,
         workspace_id: int,
         name: str,
@@ -96,18 +97,18 @@ class AgentRepository:
         )
         if exclude_agent_id is not None:
             stmt = stmt.where(AgentRecord.id != exclude_agent_id)
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def list_by_ids(self, workspace_id: int, agent_ids: list[int]) -> list[AgentRecord]:
+    async def list_by_ids(self, workspace_id: int, agent_ids: list[int]) -> list[AgentRecord]:
         if not agent_ids:
             return []
         stmt = select(AgentRecord).where(
             AgentRecord.workspace_id == workspace_id,
             AgentRecord.id.in_(agent_ids),
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_existing_ids(self, agent_ids: list[int]) -> list[int]:
+    async def list_existing_ids(self, agent_ids: list[int]) -> list[int]:
         """不限工作区，返回其中未软删除的 Agent ID；只查 ID 列，不加载整行。"""
         if not agent_ids:
             return []
@@ -115,9 +116,9 @@ class AgentRepository:
             AgentRecord.id.in_(agent_ids),
             AgentRecord.is_deleted.is_(False),
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_enabled(self, workspace_id: int) -> list[AgentRecord]:
+    async def list_enabled(self, workspace_id: int) -> list[AgentRecord]:
         """列出工作区内全部已启用的 Agent(含绑定),按 ID 升序,让目录文本跨轮次保持稳定。"""
         stmt = self._with_bindings(
             select(AgentRecord)
@@ -127,9 +128,9 @@ class AgentRepository:
             )
             .order_by(AgentRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_and_count(
+    async def list_and_count(
         self,
         workspace_id: int,
         *,
@@ -149,7 +150,7 @@ class AgentRepository:
             )
         if is_enabled is not None:
             filters.append(AgentRecord.is_enabled.is_(is_enabled))
-        total = self.db.scalar(select(func.count(AgentRecord.id)).where(*filters))
+        total = await self.db.scalar(select(func.count(AgentRecord.id)).where(*filters))
         stmt = self._with_bindings(
             select(AgentRecord)
             .where(*filters)
@@ -157,19 +158,19 @@ class AgentRepository:
             .limit(limit)
             .offset(offset)
         )
-        return list(self.db.scalars(stmt)), int(total or 0)
+        return list(await self.db.scalars(stmt)), int(total or 0)
 
-    def update(self, record: AgentRecord) -> AgentRecord:
-        self.db.flush()
-        self.db.refresh(record)
+    async def update(self, record: AgentRecord) -> AgentRecord:
+        await self.db.flush()
+        await self.db.refresh(record)
         return record
 
-    def soft_delete(self, record: AgentRecord) -> None:
+    async def soft_delete(self, record: AgentRecord) -> None:
         """软删除 Agent，并用批量 UPDATE 同时软删除它的工具、Skill 与 MCP server 绑定。"""
         now = datetime.now(UTC)
         record.is_deleted = True
         record.deleted_at = now
-        self.db.execute(
+        await self.db.execute(
             update(AgentToolRecord)
             .where(
                 AgentToolRecord.agent_id == record.id,
@@ -177,7 +178,7 @@ class AgentRepository:
             )
             .values(is_deleted=True, deleted_at=now)
         )
-        self.db.execute(
+        await self.db.execute(
             update(AgentSkillRecord)
             .where(
                 AgentSkillRecord.agent_id == record.id,
@@ -185,7 +186,7 @@ class AgentRepository:
             )
             .values(is_deleted=True, deleted_at=now)
         )
-        self.db.execute(
+        await self.db.execute(
             update(AgentMcpServerRecord)
             .where(
                 AgentMcpServerRecord.agent_id == record.id,
@@ -193,35 +194,35 @@ class AgentRepository:
             )
             .values(is_deleted=True, deleted_at=now)
         )
-        self.db.flush()
+        await self.db.flush()
 
-    def replace_tool_bindings(
+    async def replace_tool_bindings(
         self,
         agent_id: int,
         tool_ids: list[int],
     ) -> None:
-        existing = self._list_bindings(AgentToolRecord, agent_id)
-        self._replace_bindings(
+        existing = await self._list_bindings(AgentToolRecord, agent_id)
+        await self._replace_bindings(
             existing,
             target_ids=tool_ids,
             target_attr="tool_id",
             create=lambda target_id: AgentToolRecord(agent_id=agent_id, tool_id=target_id),
         )
 
-    def replace_skill_bindings(
+    async def replace_skill_bindings(
         self,
         agent_id: int,
         skill_ids: list[int],
     ) -> None:
-        existing = self._list_bindings(AgentSkillRecord, agent_id)
-        self._replace_bindings(
+        existing = await self._list_bindings(AgentSkillRecord, agent_id)
+        await self._replace_bindings(
             existing,
             target_ids=skill_ids,
             target_attr="skill_id",
             create=lambda target_id: AgentSkillRecord(agent_id=agent_id, skill_id=target_id),
         )
 
-    def soft_delete_skill_bindings(
+    async def soft_delete_skill_bindings(
         self,
         workspace_id: int,
         skill_id: int,
@@ -233,7 +234,7 @@ class AgentRepository:
             AgentRecord.workspace_id == workspace_id,
             AgentRecord.is_deleted.is_(False),
         )
-        self.db.execute(
+        await self.db.execute(
             update(AgentSkillRecord)
             .where(
                 AgentSkillRecord.agent_id.in_(agent_ids),
@@ -242,15 +243,15 @@ class AgentRepository:
             )
             .values(is_deleted=True, deleted_at=now)
         )
-        self.db.flush()
+        await self.db.flush()
 
-    def replace_mcp_bindings(self, agent_id: int, rows: list[McpBindingRow]) -> None:
+    async def replace_mcp_bindings(self, agent_id: int, rows: list[McpBindingRow]) -> None:
         """把 MCP 绑定全量替换为 rows：已有的更新白名单，多出的软删，缺的新建。
 
         (agent_id, server_id) 只对有效行唯一，所以只读有效行；解除过又重新绑定时插新行，不复活旧行。
         """
         stmt = select(AgentMcpServerRecord).where(AgentMcpServerRecord.agent_id == agent_id)
-        existing = {record.server_id: record for record in self.db.scalars(stmt)}
+        existing = {record.server_id: record for record in await self.db.scalars(stmt)}
         desired = {row.server_id: row for row in rows}
         now = datetime.now(UTC)
         for server_id, record in existing.items():
@@ -271,11 +272,11 @@ class AgentRepository:
         ]
         if new_records:
             self.db.add_all(new_records)
-        self.db.flush()
+        await self.db.flush()
 
-    def soft_delete_mcp_bindings_for_server(self, server_id: int) -> None:
+    async def soft_delete_mcp_bindings_for_server(self, server_id: int) -> None:
         """软删全部 Agent 对该 MCP server 的有效绑定；server_id 全局唯一，不必再限定工作区。"""
-        self.db.execute(
+        await self.db.execute(
             update(AgentMcpServerRecord)
             .where(
                 AgentMcpServerRecord.server_id == server_id,
@@ -283,9 +284,9 @@ class AgentRepository:
             )
             .values(is_deleted=True, deleted_at=datetime.now(UTC))
         )
-        self.db.flush()
+        await self.db.flush()
 
-    def _list_bindings(
+    async def _list_bindings(
         self,
         model: type[BindingRecord],
         agent_id: int,
@@ -297,9 +298,9 @@ class AgentRepository:
             .where(model.agent_id == agent_id)
             .execution_options(include_deleted=True)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def _replace_bindings(
+    async def _replace_bindings(
         self,
         existing: list[BindingRecord],
         *,
@@ -326,4 +327,4 @@ class AgentRepository:
                 new_records.append(create(target_id))
         if new_records:
             self.db.add_all(new_records)
-        self.db.flush()
+        await self.db.flush()

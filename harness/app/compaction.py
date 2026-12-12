@@ -1,7 +1,7 @@
 """上下文压缩编排：L1 微压缩 → 判断阈值 → 用 Compactor 的 Context 调模型 → 经调用方给的回调写快照。
 
 压缩只要一段摘要文本，不往事件总线发事件，直接消费模型的中立流。模型调用在事务之外；快照经调用方给的
-save 回调条件写回（lead 执行体：带轮次围栏、条件是会话最新快照仍是读上下文时的基线，docs/short-transaction-design.md §12），
+save 回调条件写回（lead 执行体：带轮次围栏、条件是会话最新快照仍是读上下文时的基线， §12），
 快照只覆盖本回合之前的历史，回合失败也有效。
 """
 
@@ -12,10 +12,13 @@ from typing import Any
 
 from core.errors import AgentException
 from harness.app.ports import ModelClient, ModelEventKind, ModelTurnResult, ResolvedModel
+from harness.domain.context import Context
+from harness.domain.messages import UserMessage
 from harness.domain.roles.compactor import Compactor
 
 # 写压缩快照：(压缩后的消息, 摘要, 历史水位) -> 是否写入（条件写回落空时为 False）。
 type SnapshotSaver = Callable[[list[dict[str, Any]], str, int], Awaitable[bool]]
+type ContextPreparer = Callable[[Context[None]], Awaitable[Context[None]]]
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,7 @@ class ContextCompaction:
         through_message_id: int | None = None,
         *,
         save: SnapshotSaver | None = None,
+        prepare_context: ContextPreparer | None = None,
     ) -> list[dict[str, Any]]:
         """模型调用前的两级压缩入口。
 
@@ -79,9 +83,9 @@ class ContextCompaction:
             },
         )
         started_at = time.perf_counter()
-        compacted = await self.summarize(messages)
+        compacted = await self.summarize(messages, prepare_context=prepare_context)
         if compacted:
-            summary = compacted[0]["content"]
+            summary = UserMessage.from_content(compacted[0]["content"]).text
         else:
             summary = ""
         # 没有可锚定的消息 ID 时只返回压缩结果，不落快照；条件写回落空（别处已压缩）时同样只用于本轮。
@@ -102,9 +106,16 @@ class ContextCompaction:
         )
         return compacted
 
-    async def summarize(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    async def summarize(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        prepare_context: ContextPreparer | None = None,
+    ) -> list[dict[str, Any]]:
         """L2：让模型总结整段历史，返回替换历史用的单条摘要消息。"""
         context = self._compactor.context(messages)
+        if prepare_context is not None:
+            context = await prepare_context(context)
         model = self._resolve_model()
         result: ModelTurnResult | None = None
         async for event in model.client.stream(context, model.settings):
@@ -112,7 +123,7 @@ class ContextCompaction:
                 result = event.result
         if result is None:
             raise AgentException.message("自动压缩失败：LLM 流未产出终局结果")
-        return self._compactor.summary_messages(result.text)
+        return self._compactor.summary_messages(result.text, messages)
 
     def _resolve_model(self) -> ResolvedModel:
         if self.model is not None:

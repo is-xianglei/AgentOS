@@ -11,6 +11,7 @@ from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
@@ -22,8 +23,9 @@ from harness.domain.tool import ScopedGrant, Tool, ToolCallKey, ToolScope
 
 if TYPE_CHECKING:
     # 仅作类型标注：事件总线的实现依赖 Redis 客户端，端口模块加载期不引入。
+    from sqlalchemy.orm import Session
+
     from core.event_bus import RunBus
-    from harness.app.uow_port import RunFence
 
 
 class ModelEventKind(str, Enum):
@@ -259,11 +261,12 @@ class SessionModelOptions(Protocol):
 class ModelResolver(Protocol):
     """按场景与会话解析模型：先查工作区模型配置，查不到再用 .env 的全局 provider。
 
-    不绑定任何数据库会话：实现经读脚本取工作区模型配置，读完事务即结束，建客户端在事务之外；进程里一个实例即可。
+    工作区配置查询复用调用方的异步会话；客户端构造在查询完成后进行。
     """
 
     async def resolve(
         self,
+        db: AsyncSession,
         workspace_id: int | None,
         user_id: int | None,
         scenario: str,
@@ -274,12 +277,15 @@ class ModelResolver(Protocol):
         """显式指定 provider 与思考强度解析；workspace_id 为 None 时直接走 .env。"""
         ...
 
-    async def for_session(self, session: SessionModelOptions, scenario: str) -> ResolvedModel:
+    async def for_session(
+        self, db: AsyncSession, session: SessionModelOptions, scenario: str
+    ) -> ResolvedModel:
         """按会话保存的模型选项解析：agent 场景始终用会话的供应商，其余场景仅显式指定时沿用。"""
         ...
 
     async def for_frozen_job(
         self,
+        db: AsyncSession,
         workspace_id: int,
         user_id: int,
         scenario: str,
@@ -343,7 +349,7 @@ class ScopedToolProvider(ABC):
         """来源标识（如 "mcp"）；整个来源失败或超时时，解析器记进故障的 source。"""
 
     @abstractmethod
-    async def list_tools(self, scope: ToolScope) -> ScopedTools:
+    async def list_tools(self, db: AsyncSession, scope: ToolScope) -> ScopedTools:
         """列出 scope 身份可用的全部作用域工具；整体失败时可以直接抛异常，由解析器记为故障。"""
 
 
@@ -363,18 +369,17 @@ class SubAgentLauncher(Protocol):
     """子代理启动器：Agent 工具经它启动一次性子代理，拿回子代理的最终报告。
 
     工具只认这个端口，不认运行时；实现由组装根提供（经组装根构造子代理运行器，不开数据库会话），
-    事件经调用方传入的 bus 发到父回合的事件流。子运行沿用根运行的围栏（docs/short-transaction-design.md §13.1）：
-    它的每次写都锁根运行行并校验租约，根失租后下一次写即抛 LeaseLostError。
+    事件经调用方传入的 bus 发到父回合的事件流。
     """
 
     async def run(
         self,
+        db: AsyncSession,
         session_id: int,
         prompt: str,
         spec: SubAgentSpec,
         *,
         bus: RunBus,
-        fence: RunFence,
         parent: ToolCallKey,
         user_id: int | None,
         workspace_id: int | None,
@@ -382,6 +387,6 @@ class SubAgentLauncher(Protocol):
         allowed_skill_names: frozenset[str] | None,
         scoped: ScopedGrant | None = None,
     ) -> str:
-        """按 spec 运行一次子代理并返回报告；fence 是根运行的检查点围栏，parent 是发起它的父调用（在根运行账本里的键，
-        子运行记录据此指回）；scoped 是交给子代理的作用域工具，None 表示不给。子代理运行失败时原样上抛。"""
+        """按 spec 运行一次子代理并返回报告；parent 是发起它的父调用（在根运行账本里的键，子运行记录据此指回）；
+        scoped 是交给子代理的作用域工具，None 表示不给。子代理运行失败时原样上抛。"""
         ...

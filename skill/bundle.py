@@ -1,7 +1,7 @@
 """Skill bundle 的值类型与纯规则：数据层只用这里，不解析 YAML、不读写 zip、不推断 MIME。
 
 SKILL.md 的 YAML 解析与序列化、zip 的读写属于 CPU 与解析工作，在动作层 skill/actions.py 算好，
-解析结果经 SkillMdParses 交给数据层（docs/short-transaction-design.md §3.4）。MIME 推断用的 mimetypes
+解析结果经 SkillMdParses 交给数据层。MIME 推断用的 mimetypes
 首次调用会读系统 MIME 文件，同样在动作层算好，经 SkillMimes 交给数据层。
 """
 

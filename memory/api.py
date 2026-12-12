@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from memory import service as memory_scripts
 from memory.jobs import dream as dream_scripts
@@ -42,14 +42,14 @@ async def list_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
     status: MemoryStatusFilter = "active",
     memory_type: MemoryTypeFilter = None,
     limit: PageLimit = 20,
     offset: PageOffset = 0,
+    *, db: DatabaseSession,
 ):
-    page = await uow.read(
-        memory_scripts.list_memories,
+    page = await memory_scripts.list_memories(
+        db,
         workspace_id,
         current_user.id,
         status,
@@ -70,9 +70,9 @@ async def create_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    detail = await uow.write(memory_scripts.create_memory, workspace_id, current_user.id, payload)
+    detail = await memory_scripts.create_memory(db, workspace_id, current_user.id, payload)
     return ok(detail, request)
 
 
@@ -86,9 +86,9 @@ async def search_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    found = await uow.read(memory_scripts.search_memories, workspace_id, current_user.id, payload)
+    found = await memory_scripts.search_memories(db, workspace_id, current_user.id, payload)
     return ok(found, request)
 
 
@@ -101,10 +101,10 @@ async def export_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    # 读脚本在 REPEATABLE READ 只读快照里执行，多条查询读到一致状态。
-    exported = await uow.read(memory_scripts.export_memories, workspace_id, current_user.id)
+    # 读取操作在 REPEATABLE READ 只读快照里执行，多条查询读到一致状态。
+    exported = await memory_scripts.export_memories(db, workspace_id, current_user.id)
     return ok(exported, request)
 
 
@@ -117,10 +117,10 @@ async def issue_purge_confirmation(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    confirmation = await uow.read(
-        memory_scripts.issue_purge_confirmation, workspace_id, current_user.id
+    confirmation = await memory_scripts.issue_purge_confirmation(
+        db, workspace_id, current_user.id
     )
     return ok(confirmation, request)
 
@@ -135,10 +135,10 @@ async def purge_memories(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    counts = await uow.write(
-        memory_scripts.purge_memories,
+    counts = await memory_scripts.purge_memories(
+        db,
         workspace_id,
         current_user.id,
         payload.confirmation_token,
@@ -158,10 +158,10 @@ async def rollback_dream(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    result = await uow.write(
-        dream_scripts.rollback_dream_by_user,
+    result = await dream_scripts.rollback_dream_by_user(
+        db,
         workspace_id,
         current_user.id,
         dream_job_id,
@@ -180,9 +180,9 @@ async def get_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    detail = await uow.read(memory_scripts.read_memory, workspace_id, current_user.id, memory_id)
+    detail = await memory_scripts.read_memory(db, workspace_id, current_user.id, memory_id)
     return ok(detail, request)
 
 
@@ -197,10 +197,10 @@ async def update_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    detail = await uow.write(
-        memory_scripts.update_memory, workspace_id, current_user.id, memory_id, payload
+    detail = await memory_scripts.update_memory(
+        db, workspace_id, current_user.id, memory_id, payload
     )
     return ok(detail, request)
 
@@ -216,9 +216,9 @@ async def delete_memory(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    uow: UnitOfWorkDep,
+    *, db: DatabaseSession,
 ):
-    result = await uow.write(
-        memory_scripts.delete_memory, workspace_id, current_user.id, memory_id, payload.version
+    result = await memory_scripts.delete_memory(
+        db, workspace_id, current_user.id, memory_id, payload.version
     )
     return ok(result, request)

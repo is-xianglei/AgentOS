@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from team.models import SubAgentRunRecord
 
@@ -11,10 +11,10 @@ from team.models import SubAgentRunRecord
 class SubAgentRunRepository:
     """子代理运行记录持久化：建出即 running，结束时按 CAS 转 succeeded / failed，被打断时转 interrupted。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def create(
+    async def create(
         self,
         session_id: int,
         member_name: str,
@@ -39,17 +39,17 @@ class SubAgentRunRepository:
             tool_use_id=tool_use_id,
         )
         self.db.add(run)
-        self.db.flush()
+        await self.db.flush()
         return run.id
 
-    def finish(
+    async def finish(
         self,
         run_id: int,
         *,
         status: str,
         report: str | None,
         error_message: str | None,
-        stream_offset: int | None,
+        stream_offset: int | None = None,
     ) -> bool:
         """仍在 running 时写结束状态，返回是否命中（已被根运行的终态或重新执行打断时不改）。"""
         stmt = (
@@ -64,9 +64,22 @@ class SubAgentRunRepository:
             )
             .execution_options(synchronize_session=False)
         )
-        return (self.db.execute(stmt).rowcount or 0) > 0
+        result = await self.db.execute(stmt)
+        return (result.rowcount or 0) > 0
 
-    def interrupt_running(
+    async def stream_watermarks(self, root_run_id: UUID) -> dict[str, int]:
+        """根运行各子运行独立的已持久化事件水位。"""
+        stmt = select(SubAgentRunRecord.id, SubAgentRunRecord.stream_offset).where(
+            SubAgentRunRecord.run_id == root_run_id,
+            SubAgentRunRecord.stream_offset.is_not(None),
+        )
+        return {
+            str(run_id): offset
+            for run_id, offset in await self.db.execute(stmt)
+            if offset is not None
+        }
+
+    async def interrupt_running(
         self,
         run_id: UUID,
         *,
@@ -86,9 +99,9 @@ class SubAgentRunRepository:
             .returning(SubAgentRunRecord.id)
             .execution_options(synchronize_session=False)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_parent(
+    async def list_by_parent(
         self,
         run_id: UUID,
         caller_key: str,
@@ -100,12 +113,12 @@ class SubAgentRunRepository:
         )
         if tool_use_ids is not None:
             stmt = stmt.where(SubAgentRunRecord.tool_use_id.in_(list(tool_use_ids)))
-        return list(self.db.scalars(stmt.order_by(SubAgentRunRecord.id)))
+        return list(await self.db.scalars(stmt.order_by(SubAgentRunRecord.id)))
 
-    def list_by_session(self, session_id: int) -> list[SubAgentRunRecord]:
+    async def list_by_session(self, session_id: int) -> list[SubAgentRunRecord]:
         stmt = (
             select(SubAgentRunRecord)
             .where(SubAgentRunRecord.session_id == session_id)
             .order_by(SubAgentRunRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))

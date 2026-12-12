@@ -1,8 +1,8 @@
 """会话沙箱的编排（docs/sandbox-design.md 5.2～5.4 节）：会话到沙箱的绑定、命令的启动与等待、工具看到的门面。
 
-绑定与认领经不属于任何执行的网关（会话沙箱是会话级资源，子代理、队友都会触发）：认领 → 事务外建沙箱 → 按令牌 CAS
-绑定，建成却没绑上的沙箱当场销毁，崩溃留下的孤儿由对账清理。真正产生效果的命令登记经本执行的网关、带围栏，
-所以已经失租的运行最多建出一台没人用的沙箱，不会启动命令。驱动只认沙箱，不认会话；数据库只经事务脚本。
+绑定与认领经不属于任何执行的事务（会话沙箱是会话级资源，子代理、队友都会触发）：认领 → 事务外建沙箱 → 按令牌 CAS
+绑定，建成却没绑上的沙箱当场销毁，崩溃留下的孤儿由对账清理。真正产生效果的命令登记经本执行的事务、带围栏，
+所以已经失租的运行最多建出一台没人用的沙箱，不会启动命令。驱动只认沙箱，不认会话；数据库只经数据库操作。
 """
 
 import asyncio
@@ -14,8 +14,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from uuid import UUID, uuid4
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from harness.app.sandbox_port import SandboxCallScope, SandboxDriver, SessionSandbox
-from harness.app.uow_port import DetachedUnitOfWork, RequestUnitOfWork
 from harness.domain.sandbox import (
     CommandNotFound,
     CommandProgress,
@@ -40,7 +41,7 @@ from harness.domain.sandbox import (
     tail_text,
     user_for,
 )
-from harness.domain.tool import ShellAccess
+from harness.domain.tool import ShellAccess, WakeSink
 from sandbox.schemas import CommandOpen, CommandOutcome, CommandRow, SandboxBinding
 from sandbox.service import (
     CreationRequest,
@@ -113,9 +114,11 @@ class BoundSandbox:
 
 
 class SessionSandboxes:
-    """SandboxAccess 的实现：持有驱动与配置的工厂、不属于任何执行的网关与请求网关，按调用给出门面。
+    """SandboxAccess 的实现：持有驱动与配置的工厂，按调用给出门面。
 
+    绑定与认领经不属于任何执行的事务，命令登记经本执行的检查脚本（与写入同一个事务）。
     驱动与配置在第一次真正用到沙箱时才解析，从不调用沙箱工具的执行不会因为沙箱没配置而失败。
+    丢失通知的唤醒提示在提交之后交给 wake（本进程调度器的提示口）。
     """
 
     def __init__(
@@ -123,13 +126,11 @@ class SessionSandboxes:
         *,
         driver: Callable[[], SandboxDriver],
         config: Callable[[], SandboxConfig],
-        detached: DetachedUnitOfWork,
-        requests: RequestUnitOfWork,
+        wake: WakeSink,
     ) -> None:
         self._driver = driver
         self._config = config
-        self._detached = detached
-        self._requests = requests
+        self._wake = wake
 
     def driver(self) -> SandboxDriver:
         return self._driver()
@@ -143,23 +144,27 @@ class SessionSandboxes:
     # ---- 会话到沙箱 ----
 
     async def acquire(
-        self, session_id: int, workspace_id: int, user_id: int | None
+        self,
+        db: AsyncSession,
+        session_id: int,
+        workspace_id: int,
+        user_id: int | None,
     ) -> BoundSandbox:
         """取会话的沙箱：已有就恢复，没有就认领后新建，归档的从快照恢复（5.2 节）。"""
         driver = self.driver()
         config = self.config()
         reset_notice: str | None = None
         for _ in range(_ACQUIRE_ATTEMPTS):
-            binding = await self._detached.read(read_session_sandbox, session_id)
+            binding = await read_session_sandbox(db, session_id)
             if binding is not None and binding.state == "active":
                 try:
                     ref = await driver.resume(binding.ref())
                 except SandboxGone:
-                    await self.mark_lost(binding)
+                    await self.mark_lost(db, binding)
                     reset_notice = _RESET_NOTICE
                     continue
-                await self._reconcile_spec(driver, config, binding, ref)
-                await self._touch(binding)
+                await self._reconcile_spec(db, driver, config, binding, ref)
+                await self._touch(db, binding)
                 return BoundSandbox(binding.row_id, ref, driver.layout(ref), reset_notice)
             if binding is not None and _pending(binding):
                 await _sleep_until_deadline(binding)
@@ -174,21 +179,26 @@ class SessionSandboxes:
                 deadline_seconds=config.create_deadline_seconds,
                 max_per_workspace=config.max_per_workspace,
             )
-            claim = await self._detached.write(claim_sandbox_creation, request)
+            claim = await claim_sandbox_creation(db, request)
             if claim.kind == "existing":
                 continue
             if claim.kind == "wait":
                 await _sleep_until_deadline(claim.binding)
                 continue
             assert claim.token is not None
-            bound = await self._create(driver, config, claim.binding, claim.token)
+            bound = await self._create(db, driver, config, claim.binding, claim.token)
             if bound is None:
                 continue
             return BoundSandbox(bound.row_id, bound.ref, bound.layout, reset_notice)
         raise SandboxUnavailable("会话沙箱反复被并发重建，暂时不可用，请稍后重试")
 
     async def _create(
-        self, driver: SandboxDriver, config: SandboxConfig, binding: SandboxBinding, token: UUID
+        self,
+        db: AsyncSession,
+        driver: SandboxDriver,
+        config: SandboxConfig,
+        binding: SandboxBinding,
+        token: UUID,
     ) -> BoundSandbox | None:
         """事务外建沙箱，再按令牌 CAS 绑定；没绑上（令牌已被接管）时销毁刚建的那台，返回 None 让调用方重来。"""
         spec = config.spec.labelled(
@@ -206,12 +216,10 @@ class SessionSandboxes:
             ref = await driver.create(spec, from_snapshot=binding.snapshot_ref)
         except BaseException as exc:
             # 取消也要交还认领：否则别的执行要等到创建期限才能接管。
-            await self._detached.write(
-                abandon_sandbox_creation, binding.row_id, token, _error_text(exc)
-            )
+            await abandon_sandbox_creation(db, binding.row_id, token, _error_text(exc))
             raise
-        bound = await self._detached.write(
-            bind_created_sandbox, binding.row_id, token, ref.external_id, ref.access_token
+        bound = await bind_created_sandbox(
+            db, binding.row_id, token, ref.external_id, ref.access_token
         )
         if not bound:
             logger.warning(
@@ -230,7 +238,12 @@ class SessionSandboxes:
         return BoundSandbox(binding.row_id, ref, driver.layout(ref))
 
     async def _reconcile_spec(
-        self, driver: SandboxDriver, config: SandboxConfig, binding: SandboxBinding, ref: SandboxRef
+        self,
+        db: AsyncSession,
+        driver: SandboxDriver,
+        config: SandboxConfig,
+        binding: SandboxBinding,
+        ref: SandboxRef,
     ) -> None:
         """规格漂移：只有出口策略变了且驱动能热更新时就地更新；模板变了继续用旧沙箱，直到重置或释放（10.6 节）。"""
         fingerprint = config.spec.fingerprint()
@@ -239,30 +252,30 @@ class SessionSandboxes:
         if not driver.capabilities.egress_update:
             return
         await driver.update_egress(ref, config.spec.egress)
-        await self._detached.write(update_sandbox_spec, binding.row_id, fingerprint)
+        await update_sandbox_spec(db, binding.row_id, fingerprint)
 
-    async def _touch(self, binding: SandboxBinding) -> None:
+    async def _touch(self, db: AsyncSession, binding: SandboxBinding) -> None:
         if (binding.clock - binding.last_used_at).total_seconds() >= _TOUCH_INTERVAL_SECONDS:
-            await self._detached.write(touch_sandbox, binding.row_id)
+            await touch_sandbox(db, binding.row_id)
 
-    async def mark_lost(self, binding: SandboxBinding) -> None:
-        """驱动确认沙箱不存在：行转 lost、运行中的命令转 lost 并通知接收方（唤醒经请求网关）。"""
+    async def mark_lost(self, db: AsyncSession, binding: SandboxBinding) -> None:
+        """驱动确认沙箱不存在：行转 lost、运行中的命令转 lost 并通知接收方（提交后交出唤醒提示）。"""
         assert binding.external_id is not None
         logger.warning(
             "会话沙箱已不存在，标记丢失，沙箱记录 ID=%s",
             binding.row_id,
             extra={"session_id": binding.session_id, "sandbox_row_id": binding.row_id},
         )
-        await self._requests.write(None, mark_sandbox_lost, binding.row_id, binding.external_id)
+        self._wake(await mark_sandbox_lost(db, binding.row_id, binding.external_id))
 
-    async def handle(self, binding: SandboxBinding) -> SandboxRef:
+    async def handle(self, db: AsyncSession, binding: SandboxBinding) -> SandboxRef:
         """命令所在沙箱的可用句柄（BashOutput、BashStop、对账用）：恢复暂停中的；已不存在时标记丢失再抛 SandboxGone。"""
         if binding.state != "active":
             raise SandboxGone("命令所在的会话沙箱已不可用")
         try:
             return await self.driver().resume(binding.ref())
         except SandboxGone:
-            await self.mark_lost(binding)
+            await self.mark_lost(db, binding)
             raise
 
 
@@ -317,7 +330,7 @@ class CallSandbox:
             if scope.workspace_id is None:
                 raise SandboxMisconfigured("会话没有所属工作区，不能使用会话沙箱")
             self._bound = await self._sandboxes.acquire(
-                scope.session_id, scope.workspace_id, scope.user_id
+                scope.db, scope.session_id, scope.workspace_id, scope.user_id
             )
             if scope.access is ShellAccess.TMP_WRITABLE and scope.tmp_root is not None:
                 await self._ensure_tmp_root(self._bound, scope.tmp_root)
@@ -364,9 +377,8 @@ class CallSandbox:
         timeout = config.timeout_for(timeout_seconds)
         workdir = resolve_path(cwd or bound.layout.workspace, bound.layout.workspace)
         call = scope.call
-        row = await scope.uow.write(
-            scope.fence,
-            open_command,
+        row = await open_command(
+            scope.db,
             CommandOpen(
                 command_id=command_id,
                 sandbox_row_id=bound.row_id,
@@ -400,9 +412,11 @@ class CallSandbox:
         try:
             await self._start(driver, bound, spec)
         except SandboxGone:
-            await self._sandboxes.mark_lost(await self._binding_of(command_id))
+            await self._sandboxes.mark_lost(
+                scope.db, await self._binding_of(command_id)
+            )
             raise
-        await scope.uow.write(scope.fence, record_command_started, command_id)
+        await record_command_started(scope.db, command_id)
         if background or row.background:
             return self._with_notice(await self._detach(driver, bound, command_id, row))
         try:
@@ -461,7 +475,7 @@ class CallSandbox:
     ) -> CommandView:
         scope = self._scope
         _, outcome = await self._tail(driver, bound, row.command_id)
-        finished = await scope.uow.write(scope.fence, finish_command, row.command_id, outcome)
+        finished = await finish_command(self._scope.db, row.command_id, outcome)
         assert finished is not None
         return self._row_view(finished, bound)
 
@@ -472,10 +486,10 @@ class CallSandbox:
         progress, outcome = await self._tail(driver, bound, command_id)
         if progress.state.terminal:
             # 刚好在转后台之前结束：按前台结束收尾，不再通知。
-            finished = await scope.uow.write(scope.fence, finish_command, command_id, outcome)
+            finished = await finish_command(scope.db, command_id, outcome)
             assert finished is not None
             return self._row_view(finished, bound)
-        detached = await scope.uow.write(scope.fence, detach_command, command_id, outcome)
+        detached = await detach_command(scope.db, command_id, outcome)
         return self._row_view(detached or row, bound)
 
     async def _stop_cancelled(
@@ -485,7 +499,7 @@ class CallSandbox:
             await driver.stop_command(bound.ref, command_id, reason="turn_cancelled")
             _, outcome = await self._tail(driver, bound, command_id)
             # 回合已取消、围栏不再成立：终态按命令状态 CAS 写，不带围栏。
-            await self._scope.uow.write(None, finish_command, command_id, outcome)
+            await finish_command(self._scope.db, command_id, outcome)
         except Exception:
             logger.exception(
                 "回合取消时停止沙箱命令失败，留给看护进程，命令 ID=%s",
@@ -501,7 +515,7 @@ class CallSandbox:
             return self._row_view(row, None)
         driver = self._sandboxes.driver()
         try:
-            ref = await self._sandboxes.handle(binding)
+            ref = await self._sandboxes.handle(self._scope.db, binding)
         except SandboxGone:
             row, _ = await self._owned(command_id)
             return self._row_view(row, None)
@@ -548,15 +562,17 @@ class CallSandbox:
         if row.state.terminal or binding.state != "active":
             return self._row_view(row, None)
         driver = self._sandboxes.driver()
-        ref = await self._sandboxes.handle(binding)
+        ref = await self._sandboxes.handle(self._scope.db, binding)
         bound = BoundSandbox(binding.row_id, ref, driver.layout(ref))
         await driver.stop_command(ref, command_id, reason="requested")
         _, outcome = await self._tail(driver, bound, command_id)
-        finished = await self._scope.uow.write(None, finish_command, command_id, outcome)
+        finished = await finish_command(self._scope.db, command_id, outcome)
         return self._row_view(finished or row, bound)
 
     async def list_commands(self) -> list[CommandView]:
-        rows = await self._scope.uow.read(list_session_commands, self._scope.session_id, _LIST_LIMIT)
+        rows = await list_session_commands(
+            self._scope.db, self._scope.session_id, _LIST_LIMIT
+        )
         return [row.view() for row in rows]
 
     async def inspect_call(self) -> CommandView | None:
@@ -565,13 +581,15 @@ class CallSandbox:
         if call is None:
             return None
         command_id = command_id_for(call)
-        row = await self._scope.uow.read(read_session_command, self._scope.session_id, command_id)
+        row = await read_session_command(
+            self._scope.db, self._scope.session_id, command_id
+        )
         if row is None:
             return None
         if row.state.terminal:
             return row.view()
         binding = await self._binding_of(command_id)
-        ref = await self._sandboxes.handle(binding)
+        ref = await self._sandboxes.handle(self._scope.db, binding)
         status = await self._sandboxes.driver().inspect_command(ref, command_id)
         if status is None:
             # 命令行已登记但沙箱里没有：启动之前就崩溃了，重新执行仍用同一个 ID。
@@ -595,13 +613,15 @@ class CallSandbox:
         )
 
     async def _owned(self, command_id: UUID) -> tuple[CommandRow, SandboxBinding]:
-        row = await self._scope.uow.read(read_session_command, self._scope.session_id, command_id)
+        row = await read_session_command(
+            self._scope.db, self._scope.session_id, command_id
+        )
         if row is None:
             raise CommandNotFound(command_id)
         return row, await self._binding_of(command_id)
 
     async def _binding_of(self, command_id: UUID) -> SandboxBinding:
-        binding = await self._scope.uow.read(read_command_sandbox, command_id)
+        binding = await read_command_sandbox(self._scope.db, command_id)
         if binding is None:
             raise CommandNotFound(command_id)
         return binding

@@ -1,7 +1,12 @@
 from fastapi import APIRouter
 
 from agent import api as agent_api
+from artifact import api as artifact_api
 from auth import api as auth_api
+from dataset import api as dataset_api
+from dataset.assets import api as asset_api
+from dataset.pipeline import api as pipeline_api
+from dataset.tasks import api as pipeline_task_api
 from department import api as department_api
 from group import api as group_api
 from interaction import api as interaction_api
@@ -9,6 +14,9 @@ from market import api as market_api
 from mcp_server import api as mcp_server_api
 from memory import api as memory_api
 from model_service import api as model_service_api
+from ontology import api as ontology_api
+from ontology.exploration import api as exploration_api
+from ontology_runtime import api as ontology_runtime_api
 from permission import api as permission_api
 from plan import api as plan_api
 from session import api as session_api
@@ -24,6 +32,7 @@ from workspace import api as workspace_api
 api_router = APIRouter(prefix="/api")
 api_router.include_router(model_service_api.router, prefix="/models", tags=["models"])
 api_router.include_router(agent_api.router, prefix="/agents", tags=["agents"])
+api_router.include_router(artifact_api.router, prefix="/artifacts", tags=["artifacts"])
 api_router.include_router(auth_api.router, prefix="/auth", tags=["auth"])
 api_router.include_router(
     department_api.router,
@@ -50,3 +59,30 @@ api_router.include_router(skill_api.router, prefix="/skills", tags=["skills"])
 api_router.include_router(user_api.router, prefix="/users", tags=["users"])
 api_router.include_router(workflow_api.router, prefix="/workflows", tags=["workflows"])
 api_router.include_router(workspace_api.router, prefix="/workspaces", tags=["workspaces"])
+api_router.include_router(ontology_api.router, prefix="/ontologies", tags=["ontologies"])
+api_router.include_router(
+    exploration_api.router, prefix="/ontologies", tags=["ontology-exploration"]
+)
+api_router.include_router(ontology_runtime_api.router, prefix="/ontologies", tags=["ontologies"])
+api_router.include_router(ontology_api.domain_router, prefix="/ontology-domains", tags=["ontologies"])
+api_router.include_router(
+    ontology_runtime_api.network_router,
+    prefix="/ontology-network",
+    tags=["ontology-network"],
+)
+api_router.include_router(dataset_api.router, prefix="/datasets", tags=["datasets"])
+api_router.include_router(pipeline_api.router, prefix="/pipelines", tags=["pipelines"])
+api_router.include_router(pipeline_api.steward_router, prefix="/steward", tags=["pipelines"])
+api_router.include_router(pipeline_task_api.router, prefix="/pipeline-tasks", tags=["pipelines"])
+api_router.include_router(asset_api.transfer_router, prefix="/file-transfer", tags=["pipelines"])
+api_router.include_router(asset_api.asset_router, prefix="/file-assets", tags=["pipelines"])
+api_router.include_router(
+    asset_api.public_router, prefix="/public/file-assets", tags=["pipelines"]
+)
+api_router.include_router(
+    dataset_api.share_router, prefix="/manual-dataset-sharing", tags=["datasets"]
+)
+api_router.include_router(
+    dataset_api.public_router, prefix="/public/manual-datasets", tags=["datasets"]
+)
+api_router.include_router(dataset_api.curated_router, prefix="/curated", tags=["datasets"])

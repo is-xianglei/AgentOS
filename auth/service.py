@@ -1,13 +1,13 @@
-"""认证的数据层：注册、登录、换发、切换工作区与请求鉴权的用户与成员校验（docs/short-transaction-design.md §5.6）。
+"""认证的数据层：注册、登录、换发、切换工作区与请求鉴权的用户与成员校验。
 
-模块末尾是 HTTP 接口经工作单元网关执行的事务脚本，交回值对象；签发与校验 JWT 在动作层 auth/actions.py。
+模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作，交回值对象；签发与校验 JWT 在动作层 auth/actions.py。
 """
 
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth.schemas import LoginRequest, RegisterRequest, UserInfo
 from core.errors import AgentException
@@ -44,7 +44,7 @@ class AuthService:
     只返回用户与工作区，不碰令牌：签发与校验 JWT 在动作层 auth/actions.py。
     """
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = UserRepository(db)
 
@@ -56,7 +56,7 @@ class AuthService:
         """验证密码"""
         return self._hash_password(password) == hashed_password
 
-    def register(
+    async def register(
         self,
         email: str,
         username: str,
@@ -70,10 +70,10 @@ class AuthService:
         """
         # 平台首个注册用户自动成为平台管理员。判定规则属于 user 域，
         # 方法内会加咨询锁，必须在插入用户之前调用。
-        is_first_user = UserService(self.db).lock_and_check_first_user()
+        is_first_user = await UserService(self.db).lock_and_check_first_user()
 
         hashed_password = self._hash_password(password)
-        user = self.repo.create(
+        user = await self.repo.create(
             username=username,
             email=email,
             password=hashed_password,
@@ -83,12 +83,12 @@ class AuthService:
         # 不在此提交：user 的 INSERT 已由 repo.create 内的 flush 落到事务中，user.id 可用；
         # 与下面的工作区创建同一个注册脚本（register_account）、同一个事务，工作区创建失败则 user 一并回滚。
         workspaces = WorkspaceService(self.db)
-        workspace = workspaces.create_personal_workspace(user.id, username, full_name)
+        workspace = await workspaces.create_personal_workspace(user.id, username, full_name)
         return SignInAccount(user=user, workspace_id=workspace.id)
 
-    def login(self, email: str, password: str) -> SignInAccount:
+    async def login(self, email: str, password: str) -> SignInAccount:
         """邮箱密码登录，Token 绑定默认工作区（优先个人工作区）；没有有效工作区时不绑定。"""
-        user = self.repo.get_by_email(email)
+        user = await self.repo.get_by_email(email)
         # 先验密码再查状态：不知道密码的人只能拿到同一句报错，无法探测邮箱是否注册或已停用。
         if not user or not self._verify_password(password, user.password):
             raise AgentException.message("用户名或密码错误")
@@ -102,48 +102,48 @@ class AuthService:
         user.last_login_at = datetime.now(UTC)
 
         workspace_service = WorkspaceService(self.db)
-        user_workspaces = workspace_service.list_user_workspaces(user.id)
+        user_workspaces = await workspace_service.list_user_workspaces(user.id)
         default_workspace = _pick_default_workspace(user_workspaces)
         workspace_id = None
         if default_workspace is not None:
             workspace_id = default_workspace.id
         return SignInAccount(user=user, workspace_id=workspace_id)
 
-    def require_active_user(self, user_id: int) -> UserRecord:
+    async def require_active_user(self, user_id: int) -> UserRecord:
         """Token 验签后查用户：不存在、已删除或已停用一律拒绝。"""
-        user = self.repo.get_by_id(user_id)
+        user = await self.repo.get_by_id(user_id)
         if not user or user.is_deleted or user.suspended:
             raise AgentException.message("用户不存在或已被禁用")
         return user
 
-    def refresh_account(self, user_id: int, workspace_id: int | None) -> SignInAccount:
+    async def refresh_account(self, user_id: int, workspace_id: int | None) -> SignInAccount:
         """Refresh Token 换发前的校验：workspace_id 是 Refresh Token 里的工作区 claim。"""
-        user = self.require_active_user(user_id)
+        user = await self.require_active_user(user_id)
         if workspace_id is not None:
             # 签发时的成员关系可能已失效，换发前重新校验。
-            WorkspaceService(self.db).require_active_member(workspace_id, user.id)
+            await WorkspaceService(self.db).require_active_member(workspace_id, user.id)
             return SignInAccount(user=user, workspace_id=workspace_id)
         # 兼容升级前签发的 refresh token：只从实时有效成员关系中选择工作区。
-        workspaces = WorkspaceService(self.db).list_user_workspaces(user.id)
+        workspaces = await WorkspaceService(self.db).list_user_workspaces(user.id)
         selected = _pick_default_workspace(workspaces)
         return SignInAccount(
             user=user,
             workspace_id=selected.id if selected is not None else None,
         )
 
-    def switch_workspace(self, user_id: int, workspace_id: int) -> SignInAccount:
+    async def switch_workspace(self, user_id: int, workspace_id: int) -> SignInAccount:
         """切换工作区前的校验。
 
         Token 的 workspace_id 是后续请求的可信作用域来源，签发前必须确认成员身份，
         否则任意登录用户都能凭任意 workspace_id 换到该工作区的访问权。
         成员与工作区状态校验由数据所属的 workspace 域负责。
         """
-        user = self.require_active_user(user_id)
-        WorkspaceService(self.db).require_active_member(workspace_id, user_id)
+        user = await self.require_active_user(user_id)
+        await WorkspaceService(self.db).require_active_member(workspace_id, user_id)
         return SignInAccount(user=user, workspace_id=workspace_id)
 
 
-# ---------- 事务脚本：认证接口与鉴权依赖经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：认证接口与鉴权依赖经 AsyncSession 直接执行，交回值对象 ----------
 
 
 @dataclass(frozen=True)
@@ -156,7 +156,7 @@ class SignedInUser:
 
 @dataclass(frozen=True)
 class AuthenticatedUser:
-    """鉴权读脚本交回的当前用户：请求后续按 id 与平台管理员标记鉴权，/users/me 直接返回 profile。"""
+    """鉴权读取操作交回的当前用户：请求后续按 id 与平台管理员标记鉴权，/users/me 直接返回 profile。"""
 
     id: int
     is_deleted: bool
@@ -172,14 +172,14 @@ def _signed_in(account: SignInAccount) -> SignedInUser:
     )
 
 
-def register_account(db: Session, payload: RegisterRequest) -> SignedInUser:
+async def register_account(db: AsyncSession, payload: RegisterRequest) -> SignedInUser:
     """注册的组合脚本：建用户、个人工作区与 owner 成员在同一事务，中途失败整体回滚，不留孤儿用户。
 
     邮箱、用户名或个人工作区标识（随用户名生成）已被占用时由唯一索引识别、转成 409：并发注册同一邮箱或用户名
     在咨询锁上排队，后到者插入时撞上先到者已提交的行，同样落到这里。
     """
     with unique_conflicts(_registration_conflicts(payload)):
-        account = AuthService(db).register(
+        account = await AuthService(db).register(
             email=payload.email,
             username=payload.username,
             password=payload.password,
@@ -205,24 +205,24 @@ def _registration_conflicts(payload: RegisterRequest) -> dict[str, AgentExceptio
     }
 
 
-def login_account(db: Session, payload: LoginRequest) -> SignedInUser:
+async def login_account(db: AsyncSession, payload: LoginRequest) -> SignedInUser:
     """登录：校验密码与账号状态，记下登录时间，选出 Token 绑定的默认工作区。"""
-    return _signed_in(AuthService(db).login(email=payload.email, password=payload.password))
+    return _signed_in(await AuthService(db).login(email=payload.email, password=payload.password))
 
 
-def refresh_account(db: Session, user_id: int, workspace_id: int | None) -> SignedInUser:
+async def refresh_account(db: AsyncSession, user_id: int, workspace_id: int | None) -> SignedInUser:
     """换发前的读校验：用户仍可用，Refresh Token 里的工作区仍是有效成员关系。"""
-    return _signed_in(AuthService(db).refresh_account(user_id, workspace_id))
+    return _signed_in(await AuthService(db).refresh_account(user_id, workspace_id))
 
 
-def switch_account_workspace(db: Session, user_id: int, workspace_id: int) -> SignedInUser:
+async def switch_account_workspace(db: AsyncSession, user_id: int, workspace_id: int) -> SignedInUser:
     """切换工作区前的读校验：签发前确认成员身份。"""
-    return _signed_in(AuthService(db).switch_workspace(user_id, workspace_id))
+    return _signed_in(await AuthService(db).switch_workspace(user_id, workspace_id))
 
 
-def authenticate(db: Session, user_id: int) -> AuthenticatedUser:
-    """鉴权读脚本：Access Token 验签之后查用户，不存在、已删除或已停用一律拒绝。"""
-    user = AuthService(db).require_active_user(user_id)
+async def authenticate(db: AsyncSession, user_id: int) -> AuthenticatedUser:
+    """鉴权读取操作：Access Token 验签之后查用户，不存在、已删除或已停用一律拒绝。"""
+    user = await AuthService(db).require_active_user(user_id)
     return AuthenticatedUser(
         id=user.id,
         is_deleted=user.is_deleted,

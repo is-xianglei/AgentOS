@@ -1,0 +1,362 @@
+"""数据资产接口的 Schema（snake_case，平台资源 ID 为 int）。"""
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class DatasetConsumer(BaseModel):
+    id: int
+    name: str
+    status: str
+    domain: str
+    kind: Literal["pipeline", "ontology"] = "pipeline"
+
+
+class DatasetOverviewItem(BaseModel):
+    id: int
+    name: str
+    raw_name: str
+    kind: str
+    primary_key: str
+    source: str
+    connection_name: str
+    version_count: int
+    latest_version_no: int
+    rowcount: int | None
+    consumers: list[DatasetConsumer]
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+class DatasetOverviewPage(BaseModel):
+    items: list[DatasetOverviewItem]
+    total: int
+    page: int
+    page_size: int
+
+
+class CuratedDataset(BaseModel):
+    id: int
+    name: str
+    status: Literal["approved", "pending_review", "rejected"]
+    row_count: int | None
+    quality_score: float | None
+    primary_key: str
+    producer_pipeline_id: int | None
+    output_key: str | None
+    has_review_evidence: bool
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+class DatasetSchemaColumn(BaseModel):
+    name: str
+    display_name: str
+    display_name_configured: bool
+    type: str
+    nullable: bool
+    is_primary_key: bool
+    sample_values: list[Any]
+
+
+class DatasetSchema(BaseModel):
+    dataset_id: int
+    columns: list[DatasetSchemaColumn]
+
+
+class DatasetVersionItem(BaseModel):
+    id: int
+    version_no: int
+    rowcount: int | None
+    storage_uri: str | None
+    processed_at: datetime | None
+    review_status: str
+    checksum: str
+    created_at: datetime
+
+
+class DatasetPreview(BaseModel):
+    dataset_id: int
+    dataset_name: str
+    version_no: int
+    total_rows: int
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    offset: int = 0
+    limit: int = 0
+
+
+class CreateTableColumn(BaseModel):
+    name: str = Field(description="字段标识")
+    source_key: str = Field(default="", description="原始表头；空表等于字段标识")
+    display_name: str = Field(default="", description="中文名")
+    type: str = Field(default="string", description="string/integer/float/boolean/timestamp/json")
+    nullable: bool = True
+
+
+class CreateTableRequest(BaseModel):
+    name: str
+    columns: list[CreateTableColumn]
+    primary_key: str = Field(default="", description="逗号分隔，支持复合主键")
+
+
+class DatasetImportJob(BaseModel):
+    job_id: str
+    status: str
+    progress: int
+    phase: str
+    error: str | None
+    filename: str
+    file_size: int
+    sheet_name: str | None
+    rowcount: int | None
+    columns: list[dict[str, Any]]
+    preview_rows: list[dict[str, Any]]
+    result: dict[str, Any] | None
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+class CreatedTable(BaseModel):
+    id: int
+    name: str
+    kind: str
+    columns: list[str]
+    primary_key: str
+    version_no: int
+    rowcount: int
+    source: str
+
+
+class UploadVersionResult(BaseModel):
+    dataset_id: int
+    dataset_name: str
+    version_no: int
+    rowcount: int
+    columns_added: list[str]
+    columns_removed: list[str]
+    consumers: list[DatasetConsumer]
+
+
+class ContractRequest(BaseModel):
+    primary_key: str
+
+
+class ContractResult(BaseModel):
+    dataset_id: int
+    primary_key: str
+    rows_validated: int
+
+
+class RowEditOp(BaseModel):
+    key: dict[str, Any] | None = None
+    values: dict[str, Any] | None = None
+
+
+class RowEditsRequest(BaseModel):
+    base_version_no: int
+    updates: list[RowEditOp] = Field(default_factory=list)
+    inserts: list[RowEditOp] = Field(default_factory=list)
+    deletes: list[RowEditOp] = Field(default_factory=list)
+
+
+class RowEditResult(BaseModel):
+    dataset_id: int
+    version_no: int
+    rowcount: int
+    updated: int
+    inserted: int
+    deleted: int
+
+
+class DatasetDeleteResult(BaseModel):
+    status: Literal["deleted"]
+    id: int
+
+
+class CreateShareRequest(BaseModel):
+    permission: str = "view"
+    label: str = ""
+    expires_in_days: int | None = 30
+
+
+class ShareCreated(BaseModel):
+    id: int
+    token: str
+    permission: str
+    dataset_name: str
+    expires_at: datetime | None
+
+
+class ShareItem(BaseModel):
+    id: int
+    token: str | None
+    permission: str
+    label: str
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime | None
+
+
+class ShareRevoked(BaseModel):
+    status: Literal["revoked"]
+    id: int
+
+
+class ShareChange(BaseModel):
+    id: int
+    dataset_id: int
+    base_version_no: int
+    status: str
+    summary: dict[str, Any]
+    review_comment: str
+    submitted_at: datetime | None
+    reviewed_at: datetime | None
+    applied_version_no: int | None
+    dataset_name: str | None = None
+    share_label: str | None = None
+    permission: str | None = None
+    edits: dict[str, Any] | None = None
+
+
+class ShareChangePage(BaseModel):
+    items: list[ShareChange]
+    total: int
+    page: int
+    page_size: int
+
+
+class ReviewChangeRequest(BaseModel):
+    decision: str
+    comment: str = Field(default="", max_length=2000)
+
+
+class PublicDataset(BaseModel):
+    id: int
+    name: str
+    version_no: int
+    total_rows: int
+    columns: list[str]
+    column_types: dict[str, str]
+    column_meta: dict[str, dict[str, Any]]
+    primary_key: str
+    rows: list[dict[str, Any]]
+
+
+class PublicShareInfo(BaseModel):
+    permission: str
+    label: str
+    expires_at: datetime | None
+
+
+class PublicShareView(BaseModel):
+    dataset: PublicDataset
+    share: PublicShareInfo
+    changes: list[ShareChange]
+
+
+# ---------------------------------------------------------------- 成品数据集（D2）
+
+
+class CuratedPage(BaseModel):
+    items: list[CuratedDataset]
+    total: int
+    page: int
+    page_size: int
+
+
+class ReviewStarted(BaseModel):
+    review_id: int
+    status: str
+    dataset_version_id: int
+
+
+class ReviewEditItem(BaseModel):
+    row_pk: Any = None
+    field_name: str = ""
+    old_value: Any = None
+    new_value: Any = None
+
+
+class ReviewEditsRequest(BaseModel):
+    edits: list[ReviewEditItem] = Field(default_factory=list)
+
+
+class ReviewEditsResult(BaseModel):
+    saved: int
+
+
+class MappingDispatch(BaseModel):
+    status: str
+    event_id: int | None = None
+    event_status: str | None = None
+    durable: bool = True
+
+
+class ReviewDecision(BaseModel):
+    review_id: int
+    status: str
+    mapping_dispatch: MappingDispatch | None = None
+
+
+class DiffPage(BaseModel):
+    version_no: int | None
+    dataset_version_id: int | None = None
+    total: int
+    rows: list[dict[str, Any]]
+    offset: int
+    limit: int
+    has_more: bool
+
+
+class DiffDelta(BaseModel):
+    keyed_by: list[str] | None
+    total_before: int
+    total_after: int
+    added_count: int
+    updated_count: int
+    deleted_count: int
+    unchanged_count: int
+    added_sample: list[dict[str, Any]]
+    updated_sample: list[dict[str, Any]]
+    deleted_sample: list[dict[str, Any]]
+    sample_truncated: bool
+
+
+class ReviewInfo(BaseModel):
+    id: int
+    dataset_version_id: int
+    status: str
+    stale: bool
+    latest_dataset_version_id: int | None
+    latest_version_no: int | None
+
+
+class CuratedReviewDiff(BaseModel):
+    pk: list[str]
+    row_pk_encoding: str
+    current_row_pks: list[str | None]
+    current: DiffPage
+    previous: DiffPage
+    delta: DiffDelta | None
+    review: ReviewInfo | None
+
+
+class MigrationRequest(BaseModel):
+    curated_dataset_id: int
+
+
+class DatasetMigrationJob(BaseModel):
+    job_id: str
+    status: str
+    progress: int
+    phase: str
+    error: str | None
+    source_dataset_id: int | None
+    source_dataset_name: str
+    target_name: str
+    result: dict[str, Any] | None
+    created_at: datetime | None
+    updated_at: datetime | None

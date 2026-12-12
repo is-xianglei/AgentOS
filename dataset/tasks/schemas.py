@@ -1,0 +1,270 @@
+"""数据任务池接口的 Schema（docs/data-integration-design.html「D4 数据任务池」，字段照参考）。"""
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+WriteMode = Literal["overwrite", "append", "upsert", "append_dedup"]
+ScheduleType = Literal["MANUAL", "CRON", "INTERVAL"]
+
+
+class LakeImpactSummary(BaseModel):
+    added: int
+    updated: int
+    deleted: int
+
+
+class PipelineTaskItem(BaseModel):
+    id: int
+    name: str
+    description: str
+    pipeline_id: int
+    write_mode: str
+    primary_key: str
+    soft_delete_column: str
+    skip_empty: bool
+    cursor_column: str
+    last_cursor_value: str
+    schedule_type: str
+    cron_expression: str
+    interval_seconds: int
+    enabled: bool
+    status: str
+    lease_expires_at: datetime | None
+    last_run_at: datetime | None
+    last_rows: int
+    last_error: str
+    created_by_user_id: int | None
+    created_at: datetime | None
+    updated_at: datetime | None
+    pipeline_name: str
+    pipeline_status: str
+    pipeline_enabled: bool
+    pipeline_version: int | None
+    next_run_at: datetime | None = None
+    last_impact: LakeImpactSummary | None = None
+
+
+class PipelineTaskPage(BaseModel):
+    total: int
+    items: list[PipelineTaskItem]
+    page: int
+    page_size: int
+
+
+def _required_text(value: str) -> str:
+    text = value.strip()
+    if not text:
+        raise ValueError("不能为空")
+    return text
+
+
+class PipelineTaskCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=1000)
+    pipeline_id: int
+    write_mode: WriteMode = "overwrite"
+    primary_key: str | None = Field(default="", description="已废弃：主键只来自流水线发布契约")
+    soft_delete_column: str | None = ""
+    cursor_column: str | None = ""
+    skip_empty: bool = True
+    schedule_type: ScheduleType = "MANUAL"
+    cron_expression: str | None = ""
+    interval_seconds: int | None = 0
+    enabled: bool = True
+
+    @field_validator("name", "description")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        return _required_text(value)
+
+
+class PipelineTaskUpdate(BaseModel):
+    """只改请求里出现的字段（按 model_fields_set 判断）。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, min_length=1, max_length=1000)
+    pipeline_id: int | None = None
+    write_mode: WriteMode | None = None
+    primary_key: str | None = None
+    soft_delete_column: str | None = None
+    cursor_column: str | None = None
+    skip_empty: bool | None = None
+    schedule_type: ScheduleType | None = None
+    cron_expression: str | None = None
+    interval_seconds: int | None = None
+    enabled: bool | None = None
+
+    @field_validator("name", "description")
+    @classmethod
+    def _check_text(cls, value: str | None) -> str | None:
+        return None if value is None else _required_text(value)
+
+
+class TaskDeleteResult(BaseModel):
+    status: Literal["ok"]
+
+
+class TriggerResult(BaseModel):
+    status: Literal["triggered"]
+    task_id: int
+
+
+class TaskTrendDay(BaseModel):
+    date: str
+    runs: int
+    errors: int
+
+
+class RecentTaskRun(BaseModel):
+    id: int
+    task_id: int
+    task_name: str
+    pipeline_name: str
+    status: str
+    trigger_type: str
+    started_at: datetime | None
+    finished_at: datetime | None
+    rows_out: int
+    lake_impact: LakeImpactSummary | None
+    error_message: str
+
+
+class TaskStats(BaseModel):
+    total: int
+    running: int
+    success: int
+    idle: int
+    failed: int
+    enabled: int
+    today_runs: int
+    today_errors: int
+    total_runs: int
+    total_errors: int
+    trend_7d: list[TaskTrendDay]
+    recent_runs: list[RecentTaskRun]
+
+
+class PipelineOption(BaseModel):
+    id: int
+    name: str
+    task_count: int
+
+
+class PipelineOptions(BaseModel):
+    items: list[PipelineOption]
+
+
+class ContractColumn(BaseModel):
+    name: str
+    type: str
+    field_name: str
+    is_primary_key: bool
+    nullable: bool
+
+
+class SelectableContract(BaseModel):
+    primary_key: str
+    columns: list[ContractColumn]
+
+
+class SelectableCurated(BaseModel):
+    id: int
+    name: str
+    rowcount: int
+    version_no: int
+    primary_key: str
+    review_status: str
+    columns: list[dict[str, str]]
+
+
+class SelectablePipeline(BaseModel):
+    id: int
+    name: str
+    version: int
+    domain: str
+    status: str
+    total_rows: int
+    contract: SelectableContract | None
+    curated_datasets: list[SelectableCurated]
+    updated_at: datetime | None
+
+
+class SelectablePipelines(BaseModel):
+    items: list[SelectablePipeline]
+    total: int
+
+
+class TaskRunItem(BaseModel):
+    id: int
+    status: str
+    trigger_type: str
+    created_at: datetime | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    rows_in: int
+    rows_out: int
+    lake_rows: int | None
+    write_mode: str | None
+    skipped_outputs: list[dict[str, Any]] | None
+    curated_dataset_ids: list[int]
+    lake_impact: LakeImpactSummary | None
+    config_snapshot: dict[str, Any] | None
+    error_message: str
+    task_id: int | None = None
+    task_name: str | None = None
+    pipeline_id: int | None = None
+    pipeline_name: str | None = None
+
+
+class TaskRunPage(BaseModel):
+    total: int
+    items: list[TaskRunItem]
+    page: int
+    page_size: int
+
+
+class RunAuditPipeline(BaseModel):
+    id: int
+    name: str
+    version: int | None
+    status: str
+    domain: str
+
+
+class RunAuditOutput(BaseModel):
+    curated_dataset_id: int | None
+    curated_dataset_name: str | None
+    version_no: int | None
+    dataset_version_id: int | None
+    table_name: str | None
+    rows_out: int
+    lake_rows: int | None
+    primary_key: str | None
+    output_columns: list[str]
+    output_sample: list[dict[str, Any]]
+    lake_impact: dict[str, Any] | None
+    skipped: str | None
+    gate_warnings: list[str] | None
+
+
+class RunAudit(BaseModel):
+    id: int
+    task_id: int
+    status: str
+    trigger_type: str
+    started_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime | None
+    rows_in: int
+    rows_out: int
+    lake_rows: int | None
+    write_mode: str | None
+    lake_impact: LakeImpactSummary | None
+    config_snapshot: dict[str, Any] | None
+    run_params: dict[str, Any] | None
+    watermark_after: str | None
+    pipeline: RunAuditPipeline
+    outputs: list[RunAuditOutput]
+    error_message: str

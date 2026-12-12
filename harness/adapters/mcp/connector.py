@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 
 import anyio
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from harness.adapters.mcp.http import McpAddressError
 from harness.adapters.mcp.oauth import GrantedToken, McpOAuthError, McpTokenAuth, track_auth
@@ -97,9 +98,17 @@ class McpConnector(McpServerConnector):
             return McpProbeResult.failure("探测 MCP server 超时")
         return McpProbeResult.metadata_only()
 
-    async def begin_oauth(self, config: McpServerConfig, *, workspace_id: int, user_id: int) -> str:
+    async def begin_oauth(
+        self,
+        db: AsyncSession,
+        config: McpServerConfig,
+        *,
+        workspace_id: int,
+        user_id: int,
+    ) -> str:
         with anyio.fail_after(self._probe_timeout):
             return await self._runtime.oauth.begin(
+                db,
                 config,
                 workspace_id=workspace_id,
                 user_id=user_id,
@@ -107,6 +116,7 @@ class McpConnector(McpServerConnector):
 
     async def complete_oauth(
         self,
+        db: AsyncSession,
         callback: OAuthCallback,
         *,
         workspace_id: int,
@@ -115,6 +125,7 @@ class McpConnector(McpServerConnector):
     ) -> McpOAuthGrant:
         with anyio.fail_after(self._probe_timeout):
             return await self._runtime.oauth.complete(
+                db,
                 callback,
                 workspace_id=workspace_id,
                 user_id=user_id,
@@ -123,6 +134,7 @@ class McpConnector(McpServerConnector):
 
     async def refresh_oauth_snapshot(
         self,
+        db: AsyncSession,
         config: McpServerConfig,
         user_id: int,
         token: McpOAuthToken,
@@ -144,7 +156,7 @@ class McpConnector(McpServerConnector):
                         config,
                         None,
                         cache=None,
-                        auth=McpTokenAuth(GrantedToken(config, token)),
+                        auth=McpTokenAuth(GrantedToken(config, token), db),
                     )
                     tools = await list_all_tools(client, refresh=True)
             if outcome.auth_required:
@@ -157,7 +169,7 @@ class McpConnector(McpServerConnector):
             )
             return False
         summaries = summarize_tools(tools, max_schema_bytes=self._max_schema_bytes)
-        return await oauth.record_snapshot(config, tuple(summaries))
+        return await oauth.record_snapshot(db, config, tuple(summaries))
 
     async def forget_user(self, server_id: int, user_id: int) -> None:
         self._runtime.forget_oauth_user(server_id, user_id)

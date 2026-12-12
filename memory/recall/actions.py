@@ -1,22 +1,23 @@
-"""记忆召回的动作层（docs/short-transaction-design.md §12）：选择器模型调用与召回编排。
+"""记忆召回的动作层：选择器模型调用与召回编排。
 
-MemoryRecallRunner 自管召回：读脚本取已冻结结果（续跑幂等）→ 读脚本取选择器输入 → 事务外调选择器模型
-（失败时读脚本做词法降级）→ 带轮次围栏的冻结写（轮次行加锁后再查一次，已冻结就读回）。
-选择器的端点经组装根注入的模型解析器解析（读脚本取工作区模型配置，事务之外建客户端）。
+MemoryRecallRunner 自管召回：读取操作取已冻结结果（续跑幂等）→ 读取操作取选择器输入 → 事务外调选择器模型
+（失败时读取操作做词法降级）→ 带轮次执行权检查的冻结写（轮次行加锁后再查一次，已冻结就读回）。
+选择器的端点经组装根注入的模型解析器解析（读取操作取工作区模型配置，事务之外建客户端）。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import json
 import logging
 import time
 from dataclasses import replace
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.config import settings
 from harness.app.ports import ModelClient, ModelResolver, ResolvedModel, error_type_name
-from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
 from memory.recall.service import (
@@ -30,6 +31,9 @@ from memory.recall.service import (
 )
 from memory.repository import MemoryCatalogEntry
 from memory.rollout_service import MemoryRolloutService
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
@@ -54,33 +58,29 @@ class _MemorySelection(BaseModel):
 
 
 class MemoryRecallRunner:
-    """主 Agent 本轮的记忆召回，事务脚本经 uow 执行；llm 是测试替身的覆盖项，注入后不经模型解析器。"""
+    """主 Agent 本轮的记忆召回，每次数据库操作使用当前会话；llm 是测试替身的覆盖项，注入后不经模型解析器。"""
 
     def __init__(
         self,
-        uow: UnitOfWork,
         models: ModelResolver,
         llm: ModelClient | None = None,
     ) -> None:
         """models 解析选择器端点（memory_selector 场景）；llm 是测试替身的覆盖项，注入后不经 models。"""
-        self.uow = uow
         self.models = models
         self.llm = llm
 
-    async def get_or_create_context(
-        self,
+    async def get_or_create_context(self, db: AsyncSession,
         workspace_id: int,
         user_id: int,
         turn_id: UUID,
         *,
         session_id: int,
-        fence: RunFence,
     ) -> FrozenMemory | None:
         """读取或冻结当前 Turn 的精确 Memory 上下文；同一 Turn 首次冻结后重复调用返回同一份（续跑幂等）。
 
-        冻结写带轮次围栏，提交之后子代理与队友在各自的读脚本里即可继承。
+        冻结写带轮次执行权检查，提交之后子代理与队友在各自的读取操作里即可继承。
         """
-        existing = await self.uow.read(read_frozen_memory, workspace_id, user_id, turn_id, None)
+        existing = await read_frozen_memory(db, workspace_id, user_id, turn_id, None)
         if existing is not None:
             return existing
         if not MemoryRolloutService.recall_enabled(user_id):
@@ -100,18 +100,15 @@ class MemoryRecallRunner:
             "记忆召回开始",
             extra={"session_id": session_id, "turn_id": str(turn_id)},
         )
-        recall_input = await self.uow.read(
-            read_recall_input, workspace_id, user_id, turn_id, session_id
-        )
+        recall_input = await read_recall_input(db, workspace_id, user_id, turn_id, session_id)
         selection = await self._select_memory_ids(
             workspace_id,
             user_id,
             recall_input.catalog.snapshot.entries,
             recall_input.recent_texts,
         )
-        frozen = await self.uow.write(
-            fence,
-            freeze_recall,
+        frozen = await freeze_recall(
+            db,
             workspace_id,
             user_id,
             turn_id,
@@ -131,8 +128,7 @@ class MemoryRecallRunner:
         )
         return frozen.memory
 
-    async def get_frozen_context(
-        self,
+    async def get_frozen_context(self, db: AsyncSession,
         workspace_id: int,
         user_id: int,
         turn_id: UUID,
@@ -140,12 +136,9 @@ class MemoryRecallRunner:
         session_id: int,
     ) -> FrozenMemory | None:
         """只读取 Turn 已冻结的 Memory 上下文，不触发召回；轮次须属于给定租户和会话。"""
-        return await self.uow.read(
-            read_frozen_memory, workspace_id, user_id, turn_id, session_id
-        )
+        return await read_frozen_memory(db, workspace_id, user_id, turn_id, session_id)
 
-    async def _select_memory_ids(
-        self,
+    async def _select_memory_ids(self, db: AsyncSession,
         workspace_id: int,
         user_id: int,
         entries: tuple[MemoryCatalogEntry, ...],
@@ -186,7 +179,9 @@ class MemoryRecallRunner:
                 if self.llm is not None:
                     resolved = ResolvedModel.from_client(self.llm)
                 else:
-                    resolved = await self.models.resolve(workspace_id, user_id, "memory_selector")
+                    resolved = await self.models.resolve(
+                        db, workspace_id, user_id, "memory_selector"
+                    )
                 # 模型名取解析器按 memory_selector 场景给出的结果,输出上限与超时按本次调用传入。
                 output = await resolved.client.complete_structured(
                     Context(
@@ -214,7 +209,7 @@ class MemoryRecallRunner:
             degraded_reason = f"selector_error:{error_type_name(exc)}"[:200]
             logger.exception("Memory选择器失败，切换词法降级")
 
-        fallback_ids = await self.uow.read(
-            read_fallback_selection, workspace_id, user_id, entries, recent_texts
+        fallback_ids = await read_fallback_selection(
+            db, workspace_id, user_id, entries, recent_texts
         )
         return MemorySelection(tuple(fallback_ids), degraded_reason)

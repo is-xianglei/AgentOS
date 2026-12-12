@@ -80,8 +80,8 @@ class DeltaCoalescer:
         """刷出缓冲中的增量(合并为一个事件)。"""
         if self._key is None or self._first is None:
             return []
-        # 以本路首个增量为模板,只替换拼接后的文本;sequence 由写入方重新分配。
-        merged = replace(self._first, text="".join(self._parts), sequence=None)
+        # 以本路首个增量为模板,只替换拼接后的文本。
+        merged = replace(self._first, text="".join(self._parts))
         self._key = None
         self._first = None
         self._parts = []

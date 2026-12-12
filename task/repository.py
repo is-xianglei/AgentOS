@@ -1,22 +1,22 @@
 from sqlalchemy import or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from task.models import TaskRecord
 
 
 class TaskRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def list_by_session(self, session_id: int) -> list[TaskRecord]:
+    async def list_by_session(self, session_id: int) -> list[TaskRecord]:
         stmt = (
             select(TaskRecord)
             .where(TaskRecord.session_id == session_id)
             .order_by(TaskRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def create(
+    async def create(
         self,
         session_id: int,
         subject: str,
@@ -33,27 +33,27 @@ class TaskRepository:
             status="pending",
         )
         self.db.add(task)
-        self.db.flush()
-        self.db.refresh(task)
+        await self.db.flush()
+        await self.db.refresh(task)
         return task
 
-    def get(self, session_id: int, task_id: int) -> TaskRecord | None:
+    async def get(self, session_id: int, task_id: int) -> TaskRecord | None:
         stmt = select(TaskRecord).where(
             TaskRecord.session_id == session_id,
             TaskRecord.id == task_id,
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def get_many(self, session_id: int, task_ids: list[int]) -> list[TaskRecord]:
+    async def get_many(self, session_id: int, task_ids: list[int]) -> list[TaskRecord]:
         if not task_ids:
             return []
         stmt = select(TaskRecord).where(
             TaskRecord.session_id == session_id,
             TaskRecord.id.in_(task_ids),
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def update(
+    async def update(
         self,
         task: TaskRecord,
         subject: str | None = None,
@@ -72,22 +72,22 @@ class TaskRepository:
             task.owner = owner
         if blocked_by is not None:
             task.blocked_by = blocked_by
-        self.db.flush()
-        self.db.refresh(task)
+        await self.db.flush()
+        await self.db.refresh(task)
         return task
 
-    def remove_blocker_from_others(self, session_id: int, blocker_id: int) -> None:
+    async def remove_blocker_from_others(self, session_id: int, blocker_id: int) -> None:
         """任务完成后，把它从本会话其他任务的 blocked_by 中移除。"""
-        for task in self.list_by_session(session_id):
+        for task in await self.list_by_session(session_id):
             if blocker_id in task.blocked_by:
                 task.blocked_by = [item for item in task.blocked_by if item != blocker_id]
-        self.db.flush()
+        await self.db.flush()
 
     # ----- 任务认领(多实例安全) -----
     # 供 team 域子代理认领任务;原先写在 team repository 里直接操作本域表,
     # 现收归本域,team 侧经 TaskService 转发调用。
 
-    def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
+    async def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
         """查本会话可认领的任务: 待处理、无负责人、无阻塞。"""
         stmt = (
             select(TaskRecord)
@@ -99,9 +99,9 @@ class TaskRepository:
             )
             .order_by(TaskRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def claim_task(
+    async def claim_task(
         self,
         session_id: int,
         task_id: int,
@@ -127,8 +127,8 @@ class TaskRepository:
             )
             .values(owner=owner, status="in_progress")
         )
-        result = self.db.execute(stmt)
-        self.db.flush()
+        result = await self.db.execute(stmt)
+        await self.db.flush()
         if result.rowcount == 1:
             return True, "claimed"
         return False, "unavailable"

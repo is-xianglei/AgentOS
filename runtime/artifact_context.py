@@ -1,0 +1,102 @@
+"""把本轮消息引用的附件解析为模型可用的临时图像数据。"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import replace
+from mimetypes import guess_type
+from pathlib import PurePath
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from artifact import actions
+from artifact.constants import MAX_MODEL_IMAGE_BYTES
+from artifact.service import ArtifactService
+from core.errors import AgentException
+from harness.domain.messages import ArtifactReference, Message, UserMessage
+
+_SUPPORTED_IMAGE_TYPES = frozenset({"image/gif", "image/jpeg", "image/png", "image/webp"})
+
+
+def _image_content_type(artifact: ArtifactReference) -> str | None:
+    content_type = artifact.content_type.split(";", 1)[0].strip().lower()
+    if content_type == "image/jpg":
+        content_type = "image/jpeg"
+    if content_type in _SUPPORTED_IMAGE_TYPES:
+        return content_type
+    if content_type.startswith("image/"):
+        details = {
+            "artifact_id": artifact.artifact_id,
+            "content_type": content_type,
+        }
+        raise AgentException.message(
+            "模型不支持该图片格式",
+            details,
+        )
+
+    guessed_type, _ = guess_type(PurePath(artifact.filename).name)
+    if guessed_type in _SUPPORTED_IMAGE_TYPES:
+        return guessed_type
+    return None
+
+
+async def load_model_artifacts(
+    db: AsyncSession,
+    messages: Sequence[Message],
+    *,
+    workspace_id: int | None,
+    user_id: int | None,
+) -> tuple[Message, ...]:
+    """校验附件归属并只为图片引用临时读取字节。
+
+    文档附件仍通过 read_artifact 按需读取。
+    """
+    artifact_ids: list[str] = []
+    seen_artifact_ids: set[str] = set()
+
+    for message in messages:
+        if not isinstance(message, UserMessage):
+            continue
+        for artifact in message.artifacts:
+            if artifact.artifact_id in seen_artifact_ids:
+                continue
+            seen_artifact_ids.add(artifact.artifact_id)
+            artifact_ids.append(artifact.artifact_id)
+
+    if not artifact_ids:
+        return tuple(messages)
+    if workspace_id is None or user_id is None:
+        raise AgentException.message("附件消息缺少可信用户或工作区上下文")
+
+    artifact_references = await ArtifactService(db).require_message_references(
+        artifact_ids,
+        workspace_id,
+        user_id,
+    )
+    artifacts_by_id: dict[str, ArtifactReference] = {}
+    for view in artifact_references:
+        reference = ArtifactReference(
+            artifact_id=view.id,
+            filename=view.filename,
+            content_type=view.content_type,
+        )
+        image_content_type = _image_content_type(reference)
+        if image_content_type is None:
+            artifacts_by_id[view.id] = reference
+            continue
+        data = await actions.read_artifact_bytes(view)
+        if len(data) > MAX_MODEL_IMAGE_BYTES:
+            details = {"artifact_id": view.id, "max_bytes": MAX_MODEL_IMAGE_BYTES}
+            raise AgentException.message(
+                "图片超过模型单张图片大小上限，请压缩后重新上传",
+                details,
+            )
+        artifacts_by_id[view.id] = replace(reference, content_type=image_content_type, data=data)
+
+    resolved_messages: list[Message] = []
+    for message in messages:
+        if isinstance(message, UserMessage) and message.artifacts:
+            references = tuple(artifacts_by_id[item.artifact_id] for item in message.artifacts)
+            message = replace(message, artifacts=references)
+        resolved_messages.append(message)
+    return tuple(resolved_messages)

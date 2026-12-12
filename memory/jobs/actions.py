@@ -1,16 +1,17 @@
-"""Memory Job 的动作层（docs/short-transaction-design.md §3.1 F12、§12）：工作单元、模型调用与 Memory Worker。
+"""Memory Job 的动作层：模型调用与 Memory Worker。
 
-- MemoryJobRunner 按「认领 → 读取 → 模型调用 → 落库」执行 Job，每一段是 memory/jobs/service.py 末尾的一个事务脚本，
-  经不属于任何执行的网关（DetachedUnitOfWork）提交；模型端点的解析与模型调用都在脚本之外，不持有数据库会话；
-- prepare_extraction / prepare_dream：读脚本取来源 → 事务外按 Job 冻结的模型解析端点（ModelResolver，由组装根注入）
+- MemoryJobRunner 按「认领 → 读取 → 模型调用 → 落库」执行 Job，每一段是 memory/jobs/service.py 末尾的一个数据库操作，
+  各自使用异步会话提交；模型端点的解析与模型调用都在脚本之外，不持有数据库会话；
+- prepare_extraction / prepare_dream：读取操作取来源 → 事务外按 Job 冻结的模型解析端点（ModelResolver，由组装根注入）
   → Dream 再一次写冻结快照；
-- MemoryRetentionRunner 一次一个写脚本执行保留清理；
+- MemoryRetentionRunner 一次一个写入操作执行保留清理；
 - Memory Worker 随 API 进程的 lifespan 启动和关闭（main.py），每个进程各跑一份：
   - Job 消费：每个进程都认领，memory_jobs 的 SKIP LOCKED 与租约保证同一个 Job 只由一个进程执行；
   - 保留清理：每个进程到点都去抢周期锁，抢到的才执行，全集群每个周期只清理一次；
   - 关闭：停止认领，限时等待在途 Job，超时就取消，再把本进程认领的 Job 交还队列，其他进程可立即接手。
 """
 
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import json
@@ -36,7 +37,6 @@ from harness.app.ports import (
     ModelStatusError,
     error_type_name,
 )
-from harness.app.uow_port import DetachedUnitOfWork
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
 from memory.jobs.dream import (
@@ -64,6 +64,7 @@ from memory.jobs.service import (
     record_job_failure,
     release_worker_leases,
 )
+from database.engine import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -202,30 +203,32 @@ async def dream_with_llm(
         ) from exc
 
 
-# ---------- 读取段：读脚本取来源 → 事务外解析 Job 冻结的模型端点 ----------
+# ---------- 读取段：读取操作取来源 → 事务外解析 Job 冻结的模型端点 ----------
 
 
 async def prepare_extraction(
-    uow: DetachedUnitOfWork,
     models: ModelResolver,
     job_id: UUID,
     worker_id: str,
     llm: ModelClient | None = None,
 ) -> PreparedMemoryExtraction:
-    """读脚本取提取来源，再在事务之外按 Job 冻结的模型解析端点，得到不含 ORM 对象的提取输入。"""
-    source = await uow.read(load_extraction_source, job_id, worker_id)
+    """读取操作取提取来源，再在事务之外按 Job 冻结的模型解析端点，得到不含 ORM 对象的提取输入。"""
+    async with AsyncSessionLocal() as db:
+        source = await load_extraction_source(db, job_id, worker_id)
     # 优先沿用 Job 冻结的模型;新入队 Job 按 memory_extractor 场景解析。
     # 配置缺失属不可重试失败,转成 Job 语义错误而非让中文 AgentException 裸抛。
     client = llm
     if client is None:
         try:
-            resolved = await models.for_frozen_job(
-                source.workspace_id,
-                source.user_id,
-                "memory_extractor",
-                model=source.job_model,
-                provider_id=source.provider_id,
-            )
+            async with AsyncSessionLocal() as db:
+                resolved = await models.for_frozen_job(
+                    db,
+                    source.workspace_id,
+                    source.user_id,
+                    "memory_extractor",
+                    model=source.job_model,
+                    provider_id=source.provider_id,
+                )
         except AgentException as exc:
             raise MemoryExtractionFailure(
                 "model_missing",
@@ -247,27 +250,29 @@ async def prepare_extraction(
 
 
 async def prepare_dream(
-    uow: DetachedUnitOfWork,
     models: ModelResolver,
     job_id: UUID,
     worker_id: str,
     llm: ModelClient | None = None,
 ) -> PreparedDream:
-    """读脚本预检（租约、Job、输入上限）→ 事务外解析 Job 冻结的模型端点 → 一次写加锁重读并冻结 Catalog 版本与
+    """读取操作预检（租约、Job、输入上限）→ 事务外解析 Job 冻结的模型端点 → 一次写加锁重读并冻结 Catalog 版本与
     Revision 集合。模型端点的解析不夹在冻结的事务里；预检与冻结之间租约若已易主，冻结时报错，与模型调用前失租同类。"""
-    ref = await uow.read(read_dream_model, job_id, worker_id)
+    async with AsyncSessionLocal() as db:
+        ref = await read_dream_model(db, job_id, worker_id)
     # 优先沿用 Job 冻结的模型;新入队 Job 按 memory_dream 场景解析,
     # 不再继承 Extractor 的模型配置(2 层回落:场景覆盖 > provider 主模型)。
     client = llm
     if client is None:
         try:
-            resolved = await models.for_frozen_job(
-                ref.workspace_id,
-                ref.user_id,
-                "memory_dream",
-                model=ref.model,
-                provider_id=ref.provider_id,
-            )
+            async with AsyncSessionLocal() as db:
+                resolved = await models.for_frozen_job(
+                    db,
+                    ref.workspace_id,
+                    ref.user_id,
+                    "memory_dream",
+                    model=ref.model,
+                    provider_id=ref.provider_id,
+                )
         except AgentException as exc:
             raise MemoryDreamFailure("model_missing", exc.message, retryable=False) from exc
         client = resolved.client
@@ -277,7 +282,9 @@ async def prepare_dream(
             model = resolve_scenario_model("memory_dream")
         except AgentException as exc:
             raise MemoryDreamFailure("model_missing", exc.message, retryable=False) from exc
-    prepared = await uow.write(freeze_dream, job_id, worker_id, model)
+    async with AsyncSessionLocal() as db:
+        prepared = await freeze_dream(db, job_id, worker_id, model)
+        await db.commit()
     return replace(prepared, client=client)
 
 
@@ -285,19 +292,17 @@ async def prepare_dream(
 
 
 class MemoryJobRunner:
-    """逐段经工作单元网关执行可恢复 Memory Job：每段一个短事务，模型端点的解析与模型调用在事务之外。"""
+    """逐段执行可恢复 Memory Job：每段一个数据库事务，模型端点的解析与模型调用在事务之外。"""
 
     def __init__(
         self,
         *,
-        uow: DetachedUnitOfWork,
         models: ModelResolver,
         llm: ModelClient | None = None,
         worker_id: str | None = None,
         claim_scope: tuple[int, int] | None = None,
     ) -> None:
-        """uow 是不属于任何执行的网关，models 是组装根注入的模型解析器（按 Job 冻结的模型选端点）。"""
-        self.uow = uow
+        """models 是组装根注入的模型解析器（按 Job 冻结的模型选端点）。"""
         self.models = models
         # 不再默认创建共享客户端:extraction 与 dream 的模型档位和超时不同,
         # 保持 None 让各下游服务按自身 scenario 建客户端;注入非 None 时统一覆盖(测试用)。
@@ -315,41 +320,47 @@ class MemoryJobRunner:
 
     async def release_leases(self) -> int:
         """把本 Runner 认领中的 Job 交还队列；只在执行任务已经停止后调用，返回交还数量。"""
-        return await self.uow.write(release_worker_leases, self.worker_id)
+        async with AsyncSessionLocal() as db:
+            released = await release_worker_leases(db, self.worker_id)
+            await db.commit()
+        return released
 
     async def _claim(self, *, job_id: UUID | None) -> tuple[tuple[UUID, str], ...]:
         """优先认领提取任务；队列为空时每次只认领少量 Dream。"""
-        if job_id is not None:
-            return await self._claim_type(
-                job_type="extract",
-                lease_seconds=settings.memory_job_lease_seconds,
-                limit=1,
-                job_id=job_id,
-                payload_mode=None,
-            )
+        async with AsyncSessionLocal() as db:
+            if job_id is not None:
+                claimed_jobs = await self._claim_type(
+                    db,
+                    job_type="extract",
+                    lease_seconds=settings.memory_job_lease_seconds,
+                    limit=1,
+                    job_id=job_id,
+                    payload_mode=None,
+                )
+            else:
+                claimed_jobs = ()
+                if settings.memory_extraction_enabled:
+                    claimed_jobs = await self._claim_type(
+                        db,
+                        job_type="extract",
+                        lease_seconds=settings.memory_job_lease_seconds,
+                        limit=settings.memory_job_claim_batch_size,
+                        job_id=None,
+                        payload_mode=None,
+                    )
+                if not claimed_jobs and settings.memory_dream_enabled:
+                    claimed_jobs = await self._claim_type(
+                        db,
+                        job_type="dream",
+                        lease_seconds=settings.memory_dream_lease_seconds,
+                        limit=1,
+                        job_id=None,
+                        payload_mode=None,
+                    )
+            await db.commit()
+        return claimed_jobs
 
-        if settings.memory_extraction_enabled:
-            extracted = await self._claim_type(
-                job_type="extract",
-                lease_seconds=settings.memory_job_lease_seconds,
-                limit=settings.memory_job_claim_batch_size,
-                job_id=None,
-                payload_mode=None,
-            )
-            if extracted:
-                return extracted
-        if settings.memory_dream_enabled:
-            return await self._claim_type(
-                job_type="dream",
-                lease_seconds=settings.memory_dream_lease_seconds,
-                limit=1,
-                job_id=None,
-                payload_mode=None,
-            )
-        return ()
-
-    async def _claim_type(
-        self,
+    async def _claim_type(self, db: AsyncSession,
         *,
         job_type: str,
         lease_seconds: float,
@@ -359,8 +370,8 @@ class MemoryJobRunner:
     ) -> tuple[tuple[UUID, str], ...]:
         """一次写认领，提交后才允许进入读取和模型调用阶段。"""
         workspace_id, user_id = self.claim_scope or (None, None)
-        return await self.uow.write(
-            claim_jobs,
+        return await claim_jobs(
+            db,
             worker_id=self.worker_id,
             lease_seconds=lease_seconds,
             limit=limit,
@@ -473,7 +484,7 @@ class MemoryJobRunner:
             return False
 
     async def _prepare(self, job_id: UUID) -> PreparedMemoryExtraction:
-        return await prepare_extraction(self.uow, self.models, job_id, self.worker_id, self.llm)
+        return await prepare_extraction(self.models, job_id, self.worker_id, self.llm)
 
     async def _extract_without_transaction(
         self,
@@ -483,7 +494,7 @@ class MemoryJobRunner:
         return await extract_with_llm(prepared, self.llm)
 
     async def _prepare_dream(self, job_id: UUID) -> PreparedDream:
-        return await prepare_dream(self.uow, self.models, job_id, self.worker_id, self.llm)
+        return await prepare_dream(self.models, job_id, self.worker_id, self.llm)
 
     async def _dream_without_transaction(self, prepared: PreparedDream) -> MemoryDreamResult:
         """此方法运行时不存在打开的数据库 Session 或行锁。"""
@@ -497,9 +508,12 @@ class MemoryJobRunner:
         mode: str = "active",
     ) -> MemoryApplyResult:
         # 写入 Memory、推进 Dream 门控和标记成功在同一事务内提交。
-        return await self.uow.write(
-            finish_extraction, job_id, self.worker_id, result, mode, resolve_scenario_model
-        )
+        async with AsyncSessionLocal() as db:
+            applied = await finish_extraction(
+                db, job_id, self.worker_id, result, mode, resolve_scenario_model
+            )
+            await db.commit()
+        return applied
 
     async def _apply_dream(
         self,
@@ -509,7 +523,10 @@ class MemoryJobRunner:
     ) -> DreamApplyResult:
         # 客户端只在模型调用时用，不交给脚本。
         frozen = replace(prepared, client=None)
-        return await self.uow.write(finish_dream, job_id, self.worker_id, frozen, result)
+        async with AsyncSessionLocal() as db:
+            applied = await finish_dream(db, job_id, self.worker_id, frozen, result)
+            await db.commit()
+        return applied
 
     async def _record_failure(
         self,
@@ -517,7 +534,9 @@ class MemoryJobRunner:
         failure: MemoryExtractionFailure | MemoryDreamFailure,
     ) -> None:
         try:
-            await self.uow.write(record_job_failure, job_id, self.worker_id, failure)
+            async with AsyncSessionLocal() as db:
+                await record_job_failure(db, job_id, self.worker_id, failure)
+                await db.commit()
         except Exception as exc:
             # 此处兜底涵盖 Lease 失效、DB 连接故障和提交失败等所有异常，
             # 只能如实记录后放弃；Job 将等待 Lease 到期由其他 Worker 接管。
@@ -547,12 +566,12 @@ class MemoryRetentionRunner:
     扫描游标由调用方保存：多个进程轮流执行清理，游标要跨进程共享（见下方 RetentionCoordinator）。
     """
 
-    def __init__(self, *, uow: DetachedUnitOfWork) -> None:
-        self.uow = uow
-
     async def run_once(self, *, after_space_id: int) -> MemoryRetentionResult:
         """从 after_space_id 之后的 Space 清理一批并提交；返回值带下一批的起点。"""
-        return await self.uow.write(cleanup_retention, after_space_id)
+        async with AsyncSessionLocal() as db:
+            result = await cleanup_retention(db, after_space_id)
+            await db.commit()
+        return result
 
 
 # ---------- 保留清理的跨进程互斥与扫描游标 ----------
@@ -786,14 +805,14 @@ class MemoryWorker:
 _worker: MemoryWorker | None = None
 
 
-def start_memory_worker(uow: DetachedUnitOfWork, models: ModelResolver) -> None:
-    """lifespan 启动时调用：在本进程起一个 Memory Worker；网关与模型解析器由组装根给出（main.py 经它取）。"""
+def start_memory_worker(models: ModelResolver) -> None:
+    """lifespan 启动时调用：在本进程起一个 Memory Worker；模型解析器由组装根给出（main.py 经它取）。"""
     global _worker
     if _worker is not None:
         raise RuntimeError("本进程的Memory Worker已经启动")
     worker = MemoryWorker(
-        runner=MemoryJobRunner(uow=uow, models=models),
-        retention_runner=MemoryRetentionRunner(uow=uow),
+        runner=MemoryJobRunner(models=models),
+        retention_runner=MemoryRetentionRunner(),
         coordinator=build_retention_coordinator(),
     )
     worker.start()

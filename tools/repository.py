@@ -5,7 +5,7 @@ from uuid import UUID
 
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from tools.models import ToolCallRecord, ToolRecord
 
@@ -19,10 +19,10 @@ _LEDGER_KEY_WHERE = text(
 class ToolCatalogRepository:
     """管理数据库中的内置工具目录。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def sync_builtin(
+    async def sync_builtin(
         self,
         *,
         tool_key: str,
@@ -59,9 +59,9 @@ class ToolCatalogRepository:
                 "updated_at": func.now(),
             },
         )
-        self.db.execute(stmt)
+        await self.db.execute(stmt)
 
-    def mark_missing_deleted(self, runtime_names: set[str]) -> None:
+    async def mark_missing_deleted(self, runtime_names: set[str]) -> None:
         stmt = (
             update(ToolRecord)
             .where(
@@ -75,34 +75,34 @@ class ToolCatalogRepository:
                 updated_at=func.now(),
             )
         )
-        self.db.execute(stmt)
+        await self.db.execute(stmt)
 
-    def get_by_id(self, tool_id: int) -> ToolRecord | None:
-        return self.db.get(ToolRecord, tool_id)
+    async def get_by_id(self, tool_id: int) -> ToolRecord | None:
+        return await self.db.get(ToolRecord, tool_id)
 
-    def get_by_runtime_name(self, runtime_name: str) -> ToolRecord | None:
+    async def get_by_runtime_name(self, runtime_name: str) -> ToolRecord | None:
         stmt = select(ToolRecord).where(ToolRecord.runtime_name == runtime_name)
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def list_by_ids(self, tool_ids: list[int]) -> list[ToolRecord]:
+    async def list_by_ids(self, tool_ids: list[int]) -> list[ToolRecord]:
         if not tool_ids:
             return []
         stmt = select(ToolRecord).where(ToolRecord.id.in_(tool_ids))
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_runtime_names(self, runtime_names: list[str]) -> list[ToolRecord]:
+    async def list_by_runtime_names(self, runtime_names: list[str]) -> list[ToolRecord]:
         if not runtime_names:
             return []
         stmt = select(ToolRecord).where(ToolRecord.runtime_name.in_(runtime_names))
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_by_tool_keys(self, tool_keys: list[str]) -> list[ToolRecord]:
+    async def list_by_tool_keys(self, tool_keys: list[str]) -> list[ToolRecord]:
         if not tool_keys:
             return []
         stmt = select(ToolRecord).where(ToolRecord.tool_key.in_(tool_keys))
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_page(
+    async def list_page(
         self,
         *,
         keyword: str | None,
@@ -130,21 +130,22 @@ class ToolCatalogRepository:
             .offset(offset)
         )
         count_stmt = select(func.count(ToolRecord.id)).where(*filters)
-        records = list(self.db.scalars(stmt))
-        total = int(self.db.scalar(count_stmt) or 0)
+        records = list(await self.db.scalars(stmt))
+        total = int(await self.db.scalar(count_stmt) or 0)
         return records, total
 
 
 class ToolRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def get(self, tool_call_id: int) -> ToolCallRecord | None:
-        return self.db.get(ToolCallRecord, tool_call_id)
+    async def get(self, tool_call_id: int) -> ToolCallRecord | None:
+        # 账本的条件更新不回填会话缓存，重读时以库里的执行次数、状态和结果为准。
+        return await self.db.get(ToolCallRecord, tool_call_id, populate_existing=True)
 
-    # ---- 工具效果账本（docs/short-transaction-design.md §7）：条件写，返回是否命中 ----
+    # ---- 工具效果账本：条件写，返回是否命中 ----
 
-    def insert_ledger(self, values: dict[str, Any]) -> int | None:
+    async def insert_ledger(self, values: dict[str, Any]) -> int | None:
         """带账本键插入一条调用记录；同一键已有记录时不插入，返回 None（§7.4 冲突即不执行）。"""
         stmt = (
             insert(ToolCallRecord)
@@ -155,9 +156,9 @@ class ToolRepository:
             )
             .returning(ToolCallRecord.id)
         )
-        return self.db.execute(stmt).scalar_one_or_none()
+        return (await self.db.execute(stmt)).scalar_one_or_none()
 
-    def claim_ledger(
+    async def claim_ledger(
         self,
         record_id: int,
         *,
@@ -183,9 +184,9 @@ class ToolRepository:
             .returning(ToolCallRecord.attempt)
             .execution_options(synchronize_session=False)
         )
-        return self.db.execute(stmt).scalar_one_or_none()
+        return (await self.db.execute(stmt)).scalar_one_or_none()
 
-    def settle_awaiting_ledger(
+    async def settle_awaiting_ledger(
         self,
         record_id: int,
         *,
@@ -208,9 +209,10 @@ class ToolRepository:
             )
             .execution_options(synchronize_session=False)
         )
-        return (self.db.execute(stmt).rowcount or 0) > 0
+        result = await self.db.execute(stmt)
+        return (result.rowcount or 0) > 0
 
-    def settle_ledger(
+    async def settle_ledger(
         self,
         record_id: int,
         attempt: int,
@@ -235,22 +237,27 @@ class ToolRepository:
             )
             .execution_options(synchronize_session=False)
         )
-        return (self.db.execute(stmt).rowcount or 0) > 0
+        result = await self.db.execute(stmt)
+        return (result.rowcount or 0) > 0
 
-    def list_ledger(
+    async def list_ledger(
         self,
         run_id: UUID,
         caller_key: str,
         tool_use_ids: Sequence[str],
     ) -> list[ToolCallRecord]:
-        stmt = select(ToolCallRecord).where(
-            ToolCallRecord.run_id == run_id,
-            ToolCallRecord.caller_key == caller_key,
-            ToolCallRecord.tool_use_id.in_(list(tool_use_ids)),
+        stmt = (
+            select(ToolCallRecord)
+            .where(
+                ToolCallRecord.run_id == run_id,
+                ToolCallRecord.caller_key == caller_key,
+                ToolCallRecord.tool_use_id.in_(list(tool_use_ids)),
+            )
+            .execution_options(populate_existing=True)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def close_ledger(
+    async def close_ledger(
         self,
         run_id: UUID,
         *,
@@ -270,9 +277,10 @@ class ToolRepository:
             .values(status=status, error_message=message, finished_at=datetime.now(UTC))
             .execution_options(synchronize_session=False)
         )
-        return self.db.execute(stmt).rowcount or 0
+        result = await self.db.execute(stmt)
+        return result.rowcount or 0
 
-    def list_by_status(self, run_ids: Sequence[UUID], status: str) -> list[ToolCallRecord]:
+    async def list_by_status(self, run_ids: Sequence[UUID], status: str) -> list[ToolCallRecord]:
         """这些运行里处于 status 的记录，按开始先后。"""
         if not run_ids:
             return []
@@ -281,9 +289,9 @@ class ToolRepository:
             .where(ToolCallRecord.run_id.in_(list(run_ids)), ToolCallRecord.status == status)
             .order_by(ToolCallRecord.started_at, ToolCallRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
+    async def callers_with_unsafe_effects(self, run_id: UUID, caller_keys: Sequence[str]) -> set[str]:
         """这些发起方里，账本有 safe 以外、已开始执行（执行次数大于 0）的调用的那些。
 
         没声明重放策略的旧记录按 never 算；被拒、预算耗尽等没执行的记录执行次数为 0，不算。
@@ -300,4 +308,4 @@ class ToolRepository:
             )
             .distinct()
         )
-        return {key for key in self.db.scalars(stmt) if key is not None}
+        return {key for key in await self.db.scalars(stmt) if key is not None}

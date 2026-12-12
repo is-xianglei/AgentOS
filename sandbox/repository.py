@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from sandbox.models import (
     COMMAND_RUNNING_STATES,
@@ -14,18 +14,18 @@ from sandbox.models import (
 
 
 class SandboxRepository:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
 
-    def now(self) -> datetime:
+    async def now(self) -> datetime:
         """数据库时钟：期限与租约一律按它判断，不用各进程的本地时间。"""
-        clock = self.db.scalar(select(func.now()))
+        clock = await self.db.scalar(select(func.now()))
         assert clock is not None
         return clock
 
     # ---- sandboxes ----
 
-    def get_live(self, session_id: int, *, for_update: bool = False) -> SandboxRecord | None:
+    async def get_live(self, session_id: int, *, for_update: bool = False) -> SandboxRecord | None:
         """会话的存活行；for_update 时加 FOR NO KEY UPDATE，串行化同一会话的认领与绑定。"""
         stmt = select(SandboxRecord).where(
             SandboxRecord.session_id == session_id,
@@ -33,30 +33,30 @@ class SandboxRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def get(self, row_id: int, *, for_update: bool = False) -> SandboxRecord | None:
+    async def get(self, row_id: int, *, for_update: bool = False) -> SandboxRecord | None:
         stmt = select(SandboxRecord).where(SandboxRecord.id == row_id)
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def count_live_in_workspace(self, workspace_id: int) -> int:
+    async def count_live_in_workspace(self, workspace_id: int) -> int:
         stmt = select(func.count()).where(
             SandboxRecord.workspace_id == workspace_id,
             SandboxRecord.state.in_(SANDBOX_LIVE_STATES),
         )
-        return int(self.db.scalar(stmt) or 0)
+        return int(await self.db.scalar(stmt) or 0)
 
-    def list_live(self, driver: str) -> list[SandboxRecord]:
+    async def list_live(self, driver: str) -> list[SandboxRecord]:
         stmt = (
             select(SandboxRecord)
             .where(SandboxRecord.driver == driver, SandboxRecord.state.in_(SANDBOX_LIVE_STATES))
             .order_by(SandboxRecord.id)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def list_live_for_session(self, session_id: int) -> list[SandboxRecord]:
+    async def list_live_for_session(self, session_id: int) -> list[SandboxRecord]:
         stmt = (
             select(SandboxRecord)
             .where(
@@ -65,16 +65,16 @@ class SandboxRepository:
             )
             .with_for_update(key_share=True)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def add_sandbox(self, record: SandboxRecord) -> SandboxRecord:
+    async def add_sandbox(self, record: SandboxRecord) -> SandboxRecord:
         self.db.add(record)
-        self.db.flush()
-        self.db.refresh(record)
+        await self.db.flush()
+        await self.db.refresh(record)
         return record
 
-    def touch(self, row_id: int) -> None:
-        self.db.execute(
+    async def touch(self, row_id: int) -> None:
+        await self.db.execute(
             update(SandboxRecord)
             .where(SandboxRecord.id == row_id, SandboxRecord.state == "active")
             .values(last_used_at=func.now())
@@ -82,26 +82,26 @@ class SandboxRepository:
 
     # ---- sandbox_commands ----
 
-    def get_command(self, command_id: UUID, *, for_update: bool = False) -> SandboxCommandRecord | None:
+    async def get_command(self, command_id: UUID, *, for_update: bool = False) -> SandboxCommandRecord | None:
         stmt = select(SandboxCommandRecord).where(SandboxCommandRecord.id == command_id)
         if for_update:
             stmt = stmt.with_for_update()
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()
 
-    def add_command(self, record: SandboxCommandRecord) -> SandboxCommandRecord:
+    async def add_command(self, record: SandboxCommandRecord) -> SandboxCommandRecord:
         self.db.add(record)
-        self.db.flush()
-        self.db.refresh(record)
+        await self.db.flush()
+        await self.db.refresh(record)
         return record
 
-    def count_running(self, session_id: int) -> int:
+    async def count_running(self, session_id: int) -> int:
         stmt = select(func.count()).where(
             SandboxCommandRecord.session_id == session_id,
             SandboxCommandRecord.state.in_(COMMAND_RUNNING_STATES),
         )
-        return int(self.db.scalar(stmt) or 0)
+        return int(await self.db.scalar(stmt) or 0)
 
-    def list_session_commands(self, session_id: int, limit: int) -> list[SandboxCommandRecord]:
+    async def list_session_commands(self, session_id: int, limit: int) -> list[SandboxCommandRecord]:
         """运行中的在前，其余按开始时间倒序。"""
         running_first = SandboxCommandRecord.state.in_(COMMAND_RUNNING_STATES).desc()
         stmt = (
@@ -110,9 +110,9 @@ class SandboxRepository:
             .order_by(running_first, SandboxCommandRecord.started_at.desc())
             .limit(limit)
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def running_commands_of(self, sandbox_row_id: int) -> list[SandboxCommandRecord]:
+    async def running_commands_of(self, sandbox_row_id: int) -> list[SandboxCommandRecord]:
         stmt = (
             select(SandboxCommandRecord)
             .where(
@@ -121,9 +121,9 @@ class SandboxRepository:
             )
             .with_for_update()
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def claim_watch(
+    async def claim_watch(
         self, owner: str, now: datetime, lease: timedelta, limit: int
     ) -> list[tuple[SandboxCommandRecord, SandboxRecord]]:
         """认领一批要看护的命令：过了 watch_after，租约空着、已过期或本来就归 owner；SKIP LOCKED 让多个进程各取各的。
@@ -145,18 +145,18 @@ class SandboxRepository:
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        commands = list(self.db.scalars(stmt))
+        commands = list(await self.db.scalars(stmt))
         claimed: list[tuple[SandboxCommandRecord, SandboxRecord]] = []
         for command in commands:
             command.watch_owner = owner
             command.watch_until = now + lease
-            sandbox = self.get(command.sandbox_id)
+            sandbox = await self.get(command.sandbox_id)
             assert sandbox is not None
             claimed.append((command, sandbox))
-        self.db.flush()
+        await self.db.flush()
         return claimed
 
-    def pending_notices(
+    async def pending_notices(
         self, session_id: int, recipient: str, limit: int
     ) -> list[SandboxCommandRecord]:
         stmt = (
@@ -170,27 +170,27 @@ class SandboxRepository:
             .limit(limit)
             .with_for_update()
         )
-        return list(self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt))
 
-    def has_pending_notice(self, session_id: int, recipient: str) -> bool:
+    async def has_pending_notice(self, session_id: int, recipient: str) -> bool:
         stmt = select(SandboxCommandRecord.id).where(
             SandboxCommandRecord.session_id == session_id,
             SandboxCommandRecord.recipient == recipient,
             SandboxCommandRecord.notice_state == "pending",
         )
-        return self.db.scalars(stmt.limit(1)).first() is not None
+        return (await self.db.scalars(stmt.limit(1))).first() is not None
 
     # ---- sandbox_releases ----
 
-    def add_release(self, kind: str, driver: str, external_id: str, sandbox_id: int | None) -> None:
+    async def add_release(self, kind: str, driver: str, external_id: str, sandbox_id: int | None) -> None:
         self.db.add(
             SandboxReleaseRecord(
                 kind=kind, driver=driver, external_id=external_id, sandbox_id=sandbox_id
             )
         )
-        self.db.flush()
+        await self.db.flush()
 
-    def claim_releases(
+    async def claim_releases(
         self, now: datetime, lease: timedelta, limit: int
     ) -> list[SandboxReleaseRecord]:
         """认领到期的 outbox：把下次尝试时间推到租约之后，别的进程就不会同时处理它。"""
@@ -201,17 +201,17 @@ class SandboxRepository:
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        releases = list(self.db.scalars(stmt))
+        releases = list(await self.db.scalars(stmt))
         for release in releases:
             release.attempts += 1
             release.next_attempt_at = now + lease
-        self.db.flush()
+        await self.db.flush()
         return releases
 
-    def get_release(self, release_id: int) -> SandboxReleaseRecord | None:
+    async def get_release(self, release_id: int) -> SandboxReleaseRecord | None:
         stmt = (
             select(SandboxReleaseRecord)
             .where(SandboxReleaseRecord.id == release_id)
             .with_for_update()
         )
-        return self.db.scalars(stmt).first()
+        return (await self.db.scalars(stmt)).first()

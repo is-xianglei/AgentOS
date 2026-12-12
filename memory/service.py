@@ -8,11 +8,10 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
-from harness.app.uow_port import script_limits
 from memory.models import (
     MemoryItemRecord,
     MemoryRevisionRecord,
@@ -114,10 +113,10 @@ class MemoryPurgeConfirmation:
 
 
 class MemoryService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.repo = MemoryRepository(db)
 
-    def list_memories(
+    async def list_memories(
         self,
         workspace_id: int,
         user_id: int,
@@ -128,7 +127,7 @@ class MemoryService:
         offset: int,
     ) -> MemoryPage:
         """分页列出当前用户在工作区内的 Memory。"""
-        items, total = self.repo.list_items(
+        items, total = await self.repo.list_items(
             workspace_id,
             user_id,
             status=status,
@@ -138,7 +137,7 @@ class MemoryService:
         )
         return MemoryPage(tuple(items), total, limit, offset)
 
-    def search_memories(
+    async def search_memories(
         self,
         workspace_id: int,
         user_id: int,
@@ -148,7 +147,7 @@ class MemoryService:
         limit: int,
     ) -> tuple[MemoryItemRecord, ...]:
         """搜索当前 Space 的 active Memory。"""
-        items = self.repo.search_items(
+        items = await self.repo.search_items(
             workspace_id,
             user_id,
             query=query,
@@ -157,19 +156,19 @@ class MemoryService:
         )
         return tuple(items)
 
-    def get_memory(
+    async def get_memory(
         self,
         workspace_id: int,
         user_id: int,
         memory_id: int,
     ) -> MemoryDetail:
         """读取 Memory 正文、修订和来源。"""
-        item = self.repo.get_item(workspace_id, user_id, memory_id)
+        item = await self.repo.get_item(workspace_id, user_id, memory_id)
         if item is None:
             raise AgentException.message("Memory 不存在", status_code=404)
-        return self._build_detail(workspace_id, user_id, item)
+        return await self._build_detail(workspace_id, user_id, item)
 
-    def create_memory(
+    async def create_memory(
         self,
         workspace_id: int,
         user_id: int,
@@ -184,22 +183,22 @@ class MemoryService:
         self._validate_memory(memory_key, memory_type, name, description, body)
 
         # 先锁住 Space，后面的 key 查重和数量检查才不会被并发创建绕过。
-        space = self.repo.get_or_create_space_for_update(workspace_id, user_id)
-        existing = self.repo.get_active_item_by_key(workspace_id, user_id, memory_key)
+        space = await self.repo.get_or_create_space_for_update(workspace_id, user_id)
+        existing = await self.repo.get_active_item_by_key(workspace_id, user_id, memory_key)
         if existing is not None:
             raise AgentException.message(
                 "memory_key 已存在",
                 {"memory_key": memory_key},
                 status_code=409,
             )
-        active_count = self.repo.count_active_items(workspace_id, user_id, space.id)
+        active_count = await self.repo.count_active_items(workspace_id, user_id, space.id)
         if active_count >= MEMORY_CATALOG_MAX_ITEMS:
             raise AgentException.message(
                 f"active Memory 数量不能超过 {MEMORY_CATALOG_MAX_ITEMS} 条",
                 status_code=409,
             )
 
-        item = self.repo.create_item(
+        item = await self.repo.create_item(
             workspace_id,
             user_id,
             space=space,
@@ -210,7 +209,7 @@ class MemoryService:
             body=body,
             source_kind="explicit",
         )
-        revision = self.repo.create_revision(
+        revision = await self.repo.create_revision(
             workspace_id,
             user_id,
             space,
@@ -218,7 +217,7 @@ class MemoryService:
             actor_type="user",
             actor_id=str(user_id),
         )
-        source = self.repo.create_source(
+        source = await self.repo.create_source(
             workspace_id,
             user_id,
             space=space,
@@ -226,12 +225,12 @@ class MemoryService:
             revision=revision,
             source_kind="explicit",
         )
-        # 写入后按新状态重新渲染 Catalog 校验预算；超限时抛错，整个写脚本回滚。
-        self._validate_current_catalog(workspace_id, user_id)
-        catalog_version = self.repo.increment_catalog_version(workspace_id, user_id, space)
+        # 写入后按新状态重新渲染 Catalog 校验预算；超限时抛错，整个写入操作回滚。
+        await self._validate_current_catalog(workspace_id, user_id)
+        catalog_version = await self.repo.increment_catalog_version(workspace_id, user_id, space)
         return MemoryDetail(item, catalog_version, (revision,), (source,))
 
-    def update_memory(
+    async def update_memory(
         self,
         workspace_id: int,
         user_id: int,
@@ -244,7 +243,7 @@ class MemoryService:
         body: str | None = None,
     ) -> MemoryDetail:
         """按乐观锁版本更新 Memory；无有效变化时不产生新修订。"""
-        space, item = self._get_locked_space_and_item(
+        space, item = await self._get_locked_space_and_item(
             workspace_id,
             user_id,
             memory_id,
@@ -269,9 +268,9 @@ class MemoryService:
             and next_description == item.description
             and next_body == item.body
         ):
-            return self._build_detail(workspace_id, user_id, item, space=space)
+            return await self._build_detail(workspace_id, user_id, item, space=space)
 
-        item = self.repo.update_item(
+        item = await self.repo.update_item(
             workspace_id,
             user_id,
             space,
@@ -281,7 +280,7 @@ class MemoryService:
             description=next_description,
             body=next_body,
         )
-        revision = self.repo.create_revision(
+        revision = await self.repo.create_revision(
             workspace_id,
             user_id,
             space,
@@ -289,7 +288,7 @@ class MemoryService:
             actor_type="user",
             actor_id=str(user_id),
         )
-        self.repo.create_source(
+        await self.repo.create_source(
             workspace_id,
             user_id,
             space=space,
@@ -297,13 +296,13 @@ class MemoryService:
             revision=revision,
             source_kind="explicit",
         )
-        self._validate_current_catalog(workspace_id, user_id)
-        catalog_version = self.repo.increment_catalog_version(workspace_id, user_id, space)
-        revisions = self.repo.list_revisions(workspace_id, user_id, item.id)
-        sources = self.repo.list_sources(workspace_id, user_id, item.id)
+        await self._validate_current_catalog(workspace_id, user_id)
+        catalog_version = await self.repo.increment_catalog_version(workspace_id, user_id, space)
+        revisions = await self.repo.list_revisions(workspace_id, user_id, item.id)
+        sources = await self.repo.list_sources(workspace_id, user_id, item.id)
         return MemoryDetail(item, catalog_version, tuple(revisions), tuple(sources))
 
-    def delete_memory(
+    async def delete_memory(
         self,
         workspace_id: int,
         user_id: int,
@@ -312,14 +311,14 @@ class MemoryService:
         expected_version: int,
     ) -> MemoryDeleteResult:
         """按乐观锁版本软删除 Memory，并保留删除修订和来源。"""
-        space, item = self._get_locked_space_and_item(
+        space, item = await self._get_locked_space_and_item(
             workspace_id,
             user_id,
             memory_id,
         )
         self._validate_expected_version(item, expected_version)
-        self.repo.soft_delete_item(workspace_id, user_id, space, item)
-        revision = self.repo.create_revision(
+        await self.repo.soft_delete_item(workspace_id, user_id, space, item)
+        revision = await self.repo.create_revision(
             workspace_id,
             user_id,
             space,
@@ -327,7 +326,7 @@ class MemoryService:
             actor_type="user",
             actor_id=str(user_id),
         )
-        self.repo.create_source(
+        await self.repo.create_source(
             workspace_id,
             user_id,
             space=space,
@@ -335,17 +334,17 @@ class MemoryService:
             revision=revision,
             source_kind="explicit",
         )
-        self._validate_current_catalog(workspace_id, user_id)
-        catalog_version = self.repo.increment_catalog_version(workspace_id, user_id, space)
+        await self._validate_current_catalog(workspace_id, user_id)
+        catalog_version = await self.repo.increment_catalog_version(workspace_id, user_id, space)
         return MemoryDeleteResult(item.id, item.version, catalog_version)
 
-    def get_rendered_catalog(
+    async def get_rendered_catalog(
         self,
         workspace_id: int,
         user_id: int,
     ) -> RenderedMemoryCatalog:
         """读取并确定性渲染 Catalog。"""
-        snapshot = self.repo.get_catalog_snapshot(
+        snapshot = await self.repo.get_catalog_snapshot(
             workspace_id,
             user_id,
             limit=MEMORY_CATALOG_MAX_ITEMS + 1,
@@ -354,28 +353,28 @@ class MemoryService:
         self._validate_catalog_budget(snapshot.entries, content)
         return RenderedMemoryCatalog(snapshot, content, len(content.encode("utf-8")))
 
-    def export_memories(
+    async def export_memories(
         self,
         workspace_id: int,
         user_id: int,
     ) -> MemoryExportResult:
-        """导出由多条查询拼成：调用方须在 REPEATABLE READ 快照里执行（经网关的读脚本 export_memories），
+        """导出由多条查询拼成：调用方须在 REPEATABLE READ 快照里执行（经网关的读取操作 export_memories），
         各查询读到同一时点的一致状态，不会拼出跨 Catalog 版本的视图。"""
-        space = self.repo.get_space(workspace_id, user_id)
-        bundle = self.repo.get_export_bundle(
+        space = await self.repo.get_space(workspace_id, user_id)
+        bundle = await self.repo.get_export_bundle(
             workspace_id,
             user_id,
             space=space,
         )
         return MemoryExportResult(datetime.now(UTC), bundle)
 
-    def issue_purge_confirmation(
+    async def issue_purge_confirmation(
         self,
         workspace_id: int,
         user_id: int,
     ) -> MemoryPurgeConfirmation:
         """签发不可跨用户、工作区、Space 或 Catalog 使用的删除确认。"""
-        space = self.repo.get_space(workspace_id, user_id)
+        space = await self.repo.get_space(workspace_id, user_id)
         if space is None:
             raise AgentException.message("Memory 空间不存在", status_code=404)
         expires_at = datetime.now(UTC) + timedelta(seconds=_PURGE_CONFIRMATION_TTL_SECONDS)
@@ -393,7 +392,7 @@ class MemoryService:
             expires_at=expires_at,
         )
 
-    def purge_memories(
+    async def purge_memories(
         self,
         workspace_id: int,
         user_id: int,
@@ -402,7 +401,7 @@ class MemoryService:
         expected_catalog_version: int,
     ) -> MemoryPhysicalDeleteCounts:
         """校验双重确认后物理删除当前租户完整 Memory Space。"""
-        space = self.repo.get_space(workspace_id, user_id, for_update=True)
+        space = await self.repo.get_space(workspace_id, user_id, for_update=True)
         if space is None:
             raise AgentException.message("Memory 空间不存在", status_code=404)
         if space.catalog_version != expected_catalog_version:
@@ -425,19 +424,19 @@ class MemoryService:
         }
         if any(claims.get(key) != value for key, value in expected_claims.items()):
             raise AgentException.message("彻底删除确认令牌无效", status_code=409)
-        return self.repo.purge_space(workspace_id, user_id, space)
+        return await self.repo.purge_space(workspace_id, user_id, space)
 
-    def _get_locked_space_and_item(
+    async def _get_locked_space_and_item(
         self,
         workspace_id: int,
         user_id: int,
         memory_id: int,
     ) -> tuple[MemorySpaceRecord, MemoryItemRecord]:
         """统一锁顺序，降低不同写操作之间的死锁风险。"""
-        space = self.repo.get_space(workspace_id, user_id, for_update=True)
+        space = await self.repo.get_space(workspace_id, user_id, for_update=True)
         if space is None:
             raise AgentException.message("Memory 不存在", status_code=404)
-        item = self.repo.get_item(
+        item = await self.repo.get_item(
             workspace_id,
             user_id,
             memory_id,
@@ -447,7 +446,7 @@ class MemoryService:
             raise AgentException.message("Memory 不存在", status_code=404)
         return space, item
 
-    def _build_detail(
+    async def _build_detail(
         self,
         workspace_id: int,
         user_id: int,
@@ -455,14 +454,14 @@ class MemoryService:
         *,
         space: MemorySpaceRecord | None = None,
     ) -> MemoryDetail:
-        revisions = self.repo.list_revisions(workspace_id, user_id, item.id)
-        sources = self.repo.list_sources(workspace_id, user_id, item.id)
-        current_space = space or self.repo.get_space(workspace_id, user_id)
+        revisions = await self.repo.list_revisions(workspace_id, user_id, item.id)
+        sources = await self.repo.list_sources(workspace_id, user_id, item.id)
+        current_space = space or await self.repo.get_space(workspace_id, user_id)
         catalog_version = current_space.catalog_version if current_space is not None else 0
         return MemoryDetail(item, catalog_version, tuple(revisions), tuple(sources))
 
-    def _validate_current_catalog(self, workspace_id: int, user_id: int) -> None:
-        snapshot = self.repo.get_catalog_snapshot(
+    async def _validate_current_catalog(self, workspace_id: int, user_id: int) -> None:
+        snapshot = await self.repo.get_catalog_snapshot(
             workspace_id,
             user_id,
             limit=MEMORY_CATALOG_MAX_ITEMS + 1,
@@ -597,7 +596,7 @@ class MemoryService:
         return base64.b64decode(value + padding, altchars=b"-_", validate=True)
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
 def _detail_response(detail: MemoryDetail) -> MemoryDetailResponse:
@@ -611,8 +610,8 @@ def _detail_response(detail: MemoryDetail) -> MemoryDetailResponse:
     )
 
 
-def list_memories(
-    db: Session,
+async def list_memories(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     status: str | None,
@@ -620,7 +619,7 @@ def list_memories(
     limit: int,
     offset: int,
 ) -> MemoryListResponse:
-    page = MemoryService(db).list_memories(
+    page = await MemoryService(db).list_memories(
         workspace_id,
         user_id,
         status=status,
@@ -636,10 +635,10 @@ def list_memories(
     )
 
 
-def create_memory(
-    db: Session, workspace_id: int, user_id: int, payload: MemoryCreateRequest
+async def create_memory(
+    db: AsyncSession, workspace_id: int, user_id: int, payload: MemoryCreateRequest
 ) -> MemoryDetailResponse:
-    detail = MemoryService(db).create_memory(
+    detail = await MemoryService(db).create_memory(
         workspace_id,
         user_id,
         memory_key=payload.memory_key,
@@ -651,10 +650,10 @@ def create_memory(
     return _detail_response(detail)
 
 
-def search_memories(
-    db: Session, workspace_id: int, user_id: int, payload: MemorySearchRequest
+async def search_memories(
+    db: AsyncSession, workspace_id: int, user_id: int, payload: MemorySearchRequest
 ) -> MemorySearchResponse:
-    items = MemoryService(db).search_memories(
+    items = await MemoryService(db).search_memories(
         workspace_id,
         user_id,
         query=payload.query,
@@ -667,10 +666,10 @@ def search_memories(
     )
 
 
-def export_memories(db: Session, workspace_id: int, user_id: int) -> MemoryExportResponse:
-    """完整导出：读脚本的 REPEATABLE READ 快照保证多查询一致；先校验仍是工作区有效成员。"""
-    WorkspaceService(db).require_active_member(workspace_id, user_id)
-    export_result = MemoryService(db).export_memories(workspace_id, user_id)
+async def export_memories(db: AsyncSession, workspace_id: int, user_id: int) -> MemoryExportResponse:
+    """完整导出：读取操作的 REPEATABLE READ 快照保证多查询一致；先校验仍是工作区有效成员。"""
+    await WorkspaceService(db).require_active_member(workspace_id, user_id)
+    export_result = await MemoryService(db).export_memories(workspace_id, user_id)
     bundle = export_result.bundle
     revisions_by_item: dict[int, list[MemoryExportRevisionResponse]] = {}
     for revision in bundle.revisions:
@@ -726,11 +725,11 @@ def export_memories(db: Session, workspace_id: int, user_id: int) -> MemoryExpor
     )
 
 
-def issue_purge_confirmation(
-    db: Session, workspace_id: int, user_id: int
+async def issue_purge_confirmation(
+    db: AsyncSession, workspace_id: int, user_id: int
 ) -> MemoryPurgeConfirmationResponse:
     """签发彻底删除确认：只读，令牌绑定租户、Space 与 Catalog 版本。"""
-    confirmation = MemoryService(db).issue_purge_confirmation(workspace_id, user_id)
+    confirmation = await MemoryService(db).issue_purge_confirmation(workspace_id, user_id)
     return MemoryPurgeConfirmationResponse(
         confirmation_token=confirmation.confirmation_token,
         expected_catalog_version=confirmation.expected_catalog_version,
@@ -738,17 +737,16 @@ def issue_purge_confirmation(
     )
 
 
-# 彻底删除整个 Memory 空间（docs/short-transaction-design.md §14）：逐类计数再级联物理删除，冻结上下文按该用户
-# 全部轮次删除，耗时随用户的数据量增长，不受单次请求参数约束。全局时限按毫秒级的事务脚本定，这里显式放宽。
-@script_limits(statement_seconds=120, transaction_seconds=180)
-def purge_memories(
-    db: Session,
+# 彻底删除整个 Memory 空间：逐类计数再级联物理删除，冻结上下文按该用户全部轮次删除，
+# 耗时随用户的数据量增长，不受单次请求参数约束。
+async def purge_memories(
+    db: AsyncSession,
     workspace_id: int,
     user_id: int,
     confirmation_token: str,
     expected_catalog_version: int,
 ) -> MemoryPurgeResponse:
-    counts = MemoryService(db).purge_memories(
+    counts = await MemoryService(db).purge_memories(
         workspace_id,
         user_id,
         confirmation_token=confirmation_token,
@@ -764,17 +762,17 @@ def purge_memories(
     )
 
 
-def read_memory(
-    db: Session, workspace_id: int, user_id: int, memory_id: int
+async def read_memory(
+    db: AsyncSession, workspace_id: int, user_id: int, memory_id: int
 ) -> MemoryDetailResponse:
-    return _detail_response(MemoryService(db).get_memory(workspace_id, user_id, memory_id))
+    return _detail_response(await MemoryService(db).get_memory(workspace_id, user_id, memory_id))
 
 
-def update_memory(
-    db: Session, workspace_id: int, user_id: int, memory_id: int, payload: MemoryUpdateRequest
+async def update_memory(
+    db: AsyncSession, workspace_id: int, user_id: int, memory_id: int, payload: MemoryUpdateRequest
 ) -> MemoryDetailResponse:
     """按版本更新：版本与库里不符时报冲突，不覆盖。"""
-    detail = MemoryService(db).update_memory(
+    detail = await MemoryService(db).update_memory(
         workspace_id,
         user_id,
         memory_id,
@@ -787,10 +785,10 @@ def update_memory(
     return _detail_response(detail)
 
 
-def delete_memory(
-    db: Session, workspace_id: int, user_id: int, memory_id: int, expected_version: int
+async def delete_memory(
+    db: AsyncSession, workspace_id: int, user_id: int, memory_id: int, expected_version: int
 ) -> MemoryDeleteResponse:
-    result = MemoryService(db).delete_memory(
+    result = await MemoryService(db).delete_memory(
         workspace_id, user_id, memory_id, expected_version=expected_version
     )
     return MemoryDeleteResponse(

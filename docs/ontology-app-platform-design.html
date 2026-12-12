@@ -1,0 +1,650 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AgentOS 本体驱动应用平台技术设计</title>
+<style>
+:root{--bg:#f5f8f7;--surface:#fff;--sunken:#edf2f1;--fg:#172321;--muted:#5d706d;--line:#d8e1df;--accent:#0b766e;--warn:#95620e;--danger:#ad4935;--ok:#267a4d;--code:#10201e}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1514;--surface:#141d1c;--sunken:#1a2524;--fg:#e2ebe9;--muted:#96a8a5;--line:#2b3937;--accent:#50c8bc;--warn:#e1b25e;--danger:#ed8d78;--ok:#67c992;--code:#dce8e5}}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:20px}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.72 Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:3px}code,pre,.mono{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace}code{background:var(--sunken);padding:1px 5px;border-radius:4px;font-size:.9em}
+.page{max-width:1440px;margin:auto;padding:0 28px 88px}.hero{padding:48px 0 30px;border-bottom:1px solid var(--line);margin-bottom:30px}.hero h1{font-size:clamp(28px,4vw,42px);line-height:1.18;letter-spacing:-.025em;margin:0 0 14px}.hero p{max-width:92ch;color:var(--muted);font-size:16px;margin:0}.meta{display:flex;flex-wrap:wrap;gap:8px 18px;color:var(--muted);font-size:13px;margin-top:18px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr);gap:42px}@media(min-width:1120px){.layout{grid-template-columns:225px minmax(0,1fr)}}.toc{display:none}@media(min-width:1120px){.toc{display:block;position:sticky;top:20px;align-self:start;max-height:calc(100vh - 40px);overflow:auto;padding-right:10px}}.toc h2{font-size:12px;color:var(--muted);letter-spacing:.08em;margin:0 0 8px}.toc a{display:block;padding:5px 10px;color:var(--muted);border-left:2px solid transparent;font-size:13px}.toc a:hover{color:var(--fg);border-left-color:var(--accent);text-decoration:none}
+main{min-width:0}section{padding:6px 0 40px}section+section{border-top:1px solid var(--line);padding-top:36px}h2{font-size:24px;line-height:1.28;margin:0 0 16px}h3{font-size:17px;margin:28px 0 10px}h4{font-size:15px;margin:20px 0 8px}p{max-width:92ch;margin:0 0 12px}ul,ol{max-width:96ch}li+li{margin-top:4px}
+.cards{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin:16px 0}.card,.callout{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px}.card h3{margin-top:5px}.card p:last-child{margin-bottom:0}.kicker{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}.callout{border-left:4px solid var(--accent);margin:16px 0}.callout.warn{border-left-color:var(--warn)}.callout.danger{border-left-color:var(--danger)}.callout strong{display:block;margin-bottom:4px}
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface);margin:14px 0 20px}table{width:100%;border-collapse:collapse;min-width:720px;font-size:13.5px}th,td{padding:9px 12px;vertical-align:top;text-align:left;border-bottom:1px solid var(--line)}th{background:var(--sunken);color:var(--muted);font-size:12.5px;white-space:nowrap}tr:last-child td{border-bottom:0}
+pre{background:var(--sunken);color:var(--code);border:1px solid var(--line);border-radius:9px;padding:14px 16px;overflow-x:auto;line-height:1.58;font-size:12.5px}pre code{background:none;padding:0;font-size:inherit}pre:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.diagram{overflow-x:auto;margin:18px 0}.diagram pre{min-width:720px}.decision{display:grid;grid-template-columns:50px minmax(0,1fr);gap:8px 14px;padding:14px 0;border-bottom:1px solid var(--line)}.decision:last-child{border-bottom:0}.decision .id{font:12px "SFMono-Regular",Consolas,monospace;color:var(--muted)}.phase{border-left:3px solid var(--line);padding-left:18px;margin:20px 0}.phase h3{margin-top:0}.tag{display:inline-block;border:1px solid var(--line);background:var(--sunken);border-radius:99px;padding:1px 8px;margin:2px 3px 2px 0;color:var(--muted);font-size:12px}.tag.ok{color:var(--ok)}.tag.warn{color:var(--warn)}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}@media print{.toc{display:none!important}.layout{display:block}.page{max-width:none;padding:0}body{background:white;color:black}.card,.callout,.table-wrap,pre{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="page">
+<header class="hero">
+<h1>AgentOS 本体驱动应用平台<br>技术设计与实施规格</h1>
+<p>一个本体可以衍生多个业务应用。应用、组件和本体各自演进并保留可追溯版本。应用由 AI 原生编写的前端代码与可复用组件共同组成。AgentOS Agent 可以像正常前端开发一样实现页面、交互与任意业务 UI，也可以发现并复用平台或用户组件，再建立本体数据绑定、校验、预览和发布。</p>
+<div class="meta"><span>状态：审阅稿</span><span>日期：2026-12-11</span><span>依据：AgentOS 当前仓库与既有 ontology-app 草案</span><span>后端：Python 3.14 / FastAPI / PostgreSQL</span><span>前端构建：Deno + Vite</span></div>
+</header>
+<div class="layout">
+<nav class="toc" aria-label="目录"><h2>目录</h2>
+<a href="#summary">设计摘要</a><a href="#goals">目标与范围</a><a href="#decisions">核心决策</a><a href="#architecture">总体架构</a><a href="#domain">领域模型</a><a href="#versions">版本与依赖</a><a href="#developer-access">应用开发权限</a><a href="#scale">大规模应用构建</a><a href="#manifest">组件 Manifest</a><a href="#binding">数据绑定</a><a href="#definition">应用定义</a><a href="#runtime">运行时</a><a href="#app-agent">应用 Agent</a><a href="#agent">Agent 构建</a><a href="#storage">数据模型</a><a href="#api">API 草案</a><a href="#security">安全边界</a><a href="#lifecycle">升级与恢复</a><a href="#delivery">实施计划</a><a href="#verification">验收与测试</a><a href="#review">审阅决策</a></nav>
+<main>
+<section id="summary">
+<h2>设计摘要</h2>
+<div class="cards">
+<article class="card"><div class="kicker">业务语义</div><h3>Ontology</h3><p>对象、属性、关系、动作与语义由现有 ontology 域维护。应用发布版本固定引用一个本体发布版本。</p></article>
+<article class="card"><div class="kicker">界面能力</div><h3>Frontend Code + Component</h3><p>AI 可以直接编写应用前端代码，也可以复用平台或用户组件。组件通过 Manifest 声明输入与运行契约，代码与组件依赖一并进入应用版本快照。</p></article>
+<article class="card"><div class="kicker">组合与发布</div><h3>Application</h3><p>应用 Draft 容纳可编辑定义。发布时形成不可变版本，固定本体、组件版本、页面、绑定与交互。</p></article>
+<article class="card"><div class="kicker">AI 原生开发</div><h3>Agent</h3><p>Agent 既是应用构建器也是前端开发者。它读取本体语义后，可以直接生成页面代码、实现交互逻辑、复用现有组件并完成数据接入与发布。</p></article>
+</div>
+<div class="callout"><strong>与已有设计的关系</strong><code>docs/ontology-app-design.md</code> 中按本体快照确定性推导页面的方式保留为默认 Draft 生成器。它不再限制最终应用为固定页面类型。</div>
+<p>本文是可供审阅的技术方案，不代表相关功能已经实现。数据库字段、路由和工具名均为设计草案，落地时仍按当前代码实际接口校准。</p>
+</section>
+
+<section id="goals">
+<h2>目标与范围</h2>
+<h3>目标</h3>
+<ul><li>同一 Ontology 可创建多个面向不同角色和任务的 Application。</li><li>Ontology、Application、Component 独立版本化，发布应用可追溯所有依赖。</li><li>组件可由平台或用户提供，通过 Manifest 被发现并经受控 Runtime 加载。</li><li>组件数据源可配置。应用的绑定将本体数据整理为组件所需的标准输入。</li><li>Agent 能像正常前端开发者一样编写应用代码，完成页面、样式、交互、状态管理与业务功能。</li><li>Agent 能在合适时发现并复用平台或用户组件，配置数据源，并与自行编写的前端代码混合使用。</li><li>Agent 能完成建应用、写代码、选组件、配数据、校验、预览和发布。</li><li>历史应用版本可回滚，历史定义仍固定引用当时发布的依赖版本。</li></ul>
+<h3>首期边界</h3>
+<ul><li>单个应用绑定一个主本体。</li><li>数据 Binding 首期支持静态数据、对象列表、对象详情和一跳关系查询。</li><li>用户自定义组件以不可变静态 Bundle 分发，通过隔离 Host 运行。</li><li>AI 生成的应用前端代码作为 Application Artifact 管理，发布后不可变，并随 ApplicationVersion 固定内容哈希。</li><li>本体正式实例仍由 ontology_runtime 管理，应用不另建业务数据表。</li><li>组件市场、多本体组合、任意自定义后端、任意服务端代码执行列入后续阶段。前端代码可以自由实现交互，但访问业务数据和动作仍通过平台提供的受控 Runtime API。</li></ul>
+</section>
+
+<section id="decisions">
+<h2>核心设计决策</h2>
+<div class="decision"><div class="id">D1</div><div><strong>ApplicationVersion 是完整快照。</strong>发布版本冻结本体发布 ID 与哈希、AppDefinition、组件版本清单和 Artifact 哈希。</div></div>
+<div class="decision"><div class="id">D2</div><div><strong>组件发布不可变。</strong>组件修订必须创建新 ComponentVersion。旧应用继续解析到旧版本。</div></div>
+<div class="decision"><div class="id">D3</div><div><strong>组件只依赖输入协议。</strong>组件不知道 ontology schema。服务端 Binding Executor 把允许访问的本体查询结果转换成输入数据。</div></div>
+<div class="decision"><div class="id">D4</div><div><strong>Draft 与 Published Version 分离。</strong>人和 Agent 编辑 Draft，发布时校验并快照。发布版本不原地修改。</div></div>
+<div class="decision"><div class="id">D5</div><div><strong>结构版本固定，实例数据按现有运行时读取。</strong>应用固定本体结构快照。正式实例仍按 ontology_runtime 当前发布读，不为应用复制数据。</div></div>
+<div class="decision"><div class="id">D6</div><div><strong>Agent 提供建议，服务端决定有效性。</strong>LLM 生成的定义必须通过 Schema、引用完整性、权限和数据类型校验。</div></div>
+<div class="decision"><div class="id">D7</div><div><strong>热插拔通过新 Draft 发布实现。</strong>应用中的组件可插入、移除或替换。可见线上版本在发布切换点生效，保留回滚路径。</div></div>
+<div class="decision"><div class="id">D8</div><div><strong>应用不是组件拼装器。</strong>Agent 可以直接生成和修改应用前端源代码。组件目录是复用能力与加速手段，不是页面能力的上限。</div></div>
+<div class="decision"><div class="id">D9</div><div><strong>应用代码也是版本依赖。</strong>ApplicationVersion 固定前端源码或构建制品的 Artifact ID 与内容哈希，与本体版本、组件版本一起构成可复现发布快照。</div></div>
+<div class="decision"><div class="id">D10</div><div><strong>生成代码通过受控平台 API 访问业务能力。</strong>AI 可以自由实现前端行为，但本体查询、动作执行、Agent 会话和应用上下文都通过受权 Runtime API，不把数据库或内部 Service 暴露给浏览器代码。</div></div>
+<div class="decision"><div class="id">D11</div><div><strong>不为每个应用永久保存依赖目录。</strong>应用持久化源码快照、依赖声明、<code>deno.lock</code> 与构建 Artifact。Deno 全局缓存跨任务复用依赖内容；Vite 所需的项目本地 <code>node_modules</code> 视图只在临时 Worker 中创建并回收。</div></div>
+<div class="decision"><div class="id">D12</div><div><strong>依赖和构建结果按输入指纹复用。</strong>相同 <code>deno.lock</code>、Deno/Vite 版本、构建策略和平台输入解析到同一个 Dependency Snapshot。相同源码与依赖输入可直接命中 Build Cache。</div></div>
+<div class="decision"><div class="id">D13</div><div><strong>线上运行是静态 Artifact 启动。</strong>用户访问已发布应用时只加载 Vite 构建的 HTML、JS、CSS 和资源，不执行依赖安装，也不启动 Deno、Node 或 Vite 进程。</div></div>
+<div class="decision"><div class="id">D14</div><div><strong>构建能力平台化。</strong>共享 Build Service 使用 Deno 执行依赖管理、脚本、检查和 Vite Preview/Build，并通过预热 Worker、共享缓存和任务队列承载大量应用。</div></div>
+<div class="decision"><div class="id">D15</div><div><strong>平台统一使用 Deno + Vite。</strong>应用模板提供 <code>package.json</code>、<code>deno.json</code> 与 <code>deno.lock</code>。Deno 管理 npm 依赖和任务，Vite 提供开发预览与静态生产构建，版本由平台工具链固定。</div></div>
+<div class="decision"><div class="id">D16</div><div><strong>每个应用只有一位开发者。</strong>创建者默认成为该应用的唯一开发者，只有该用户可以使用构建 Agent 修改草稿定义和前端代码。其他用户可以按授权使用已发布应用及其运行时 Agent。</div></div>
+</section>
+
+<section id="architecture">
+<h2>总体架构</h2>
+<div class="diagram"><pre>
+用户 / Agent
+      │
+      ▼
+Application Builder ───────────── Component Catalog
+      │                               │
+      ├── Ontology Context            └── Reusable Components
+      ├── Frontend Code Workspace
+      ├── Data / Action Bindings
+      └── app.Service ──► Draft / Validate / Build / Publish
+                                  │
+                                  ▼
+                         ApplicationVersion
+                 ┌────────────────┼──────────────────┐
+                 ▼                ▼                  ▼
+          Frontend Artifact   Component Deps    Agent Binding
+                 │                │                  │
+                 └──────────┬─────┴──────────────────┘
+                            ▼
+                         App Runtime
+              ┌─────────────┼───────────────┐
+              ▼             ▼               ▼
+        App Code Host   Binding Executor  Component Host
+              │             │           ┌─────┴─────┐
+              │             ▼           ▼           ▼
+              │      ontology_runtime  Built-in   Sandboxed
+              │                                 user bundle
+              └── authenticated Runtime API
+</pre></div>
+<div class="table-wrap"><table><thead><tr><th>包 / 层</th><th>职责</th><th>边界</th></tr></thead><tbody>
+<tr><td><code>component/</code></td><td>逻辑组件、Manifest、版本、Artifact 元数据、发布与发现</td><td>不访问 ontology Repository，不修改应用</td></tr>
+<tr><td><code>app/</code></td><td>Application、Draft、Version、Binding、升级、发布</td><td>调用 ontology / component / agent Service，不跨域访问 Repository</td></tr>
+<tr><td><code>app/runtime/</code></td><td>托管发布后的应用前端 Artifact，解释 AppDefinition，执行 Binding，提供 Agent、数据和动作 Runtime API</td><td>只运行已发布 Artifact 与已校验定义。运行路径无需依赖安装或源码构建</td></tr>
+<tr><td><code>app/build/</code></td><td>应用源码工作区、Dependency Snapshot、共享依赖缓存、Build Cache、Preview 与 Artifact 构建编排</td><td>构建环境临时存在，不为 Application 长期保存 node_modules 或 dev server</td></tr>
+<tr><td><code>harness/</code></td><td>为应用构建提供代码编辑、组件发现、预览、发布与运行态 Agent 的工具和流程编排</td><td>Adapter 接入 Service，Bootstrap 唯一完成具体组装</td></tr>
+</tbody></table></div>
+<p>ORM 继续按 feature 包组织，并登记到 <code>database/registry.py</code>。所有结构变化通过显式 Alembic 迁移建立与回退。静态组件制品通过现有对象存储抽象或后续获批的制品存储实现管理。</p>
+</section>
+
+<section id="domain">
+<h2>领域模型</h2>
+<div class="table-wrap"><table><thead><tr><th>概念</th><th>所有者</th><th>说明</th></tr></thead><tbody>
+<tr><td>Ontology / OntologyVersion</td><td><code>ontology</code></td><td>本体结构与发布历史。应用只能引用可用发布版本。</td></tr>
+<tr><td>Component</td><td><code>component</code></td><td>逻辑组件身份与归属工作区。</td></tr>
+<tr><td>ComponentVersion</td><td><code>component</code></td><td>不可变 Manifest、兼容范围、Artifact 地址和哈希。</td></tr>
+<tr><td>Application</td><td><code>app</code></td><td>长期应用身份、名称、slug、唯一开发者、当前发布指针和当前草稿修订指针。</td></tr>
+<tr><td>ApplicationVersion</td><td><code>app</code></td><td>不可变 AppDefinition、Source Snapshot hash、Build Artifact hash、依赖指纹、Deno/Vite 工具链版本、本体版本、组件依赖与 Agent 绑定快照。</td></tr>
+<tr><td>DraftRevision</td><td><code>app</code></td><td>不可变的统一草稿快照，记录定义、源码、依赖锁文件及其修改历史。</td></tr>
+<tr><td>ApplicationArtifact</td><td><code>app</code></td><td>AI 或用户编写的应用前端源码快照或构建制品及内容哈希。发布后不可原地覆盖。</td></tr>
+<tr><td>DependencySnapshot</td><td><code>app</code></td><td>由 deno.lock、Deno/Vite 版本和平台计算出的依赖指纹。多个应用可以引用同一快照。</td></tr>
+<tr><td>BuildArtifact</td><td><code>app</code></td><td>由 source hash、dependency fingerprint 和 build config 确定的构建结果，可跨重复构建复用。</td></tr>
+<tr><td>ComponentInstance</td><td><code>AppDefinition</code></td><td>某组件版本在某页面的一次使用，有独立配置、Binding 与布局。</td></tr>
+<tr><td>DataBinding</td><td><code>AppDefinition</code></td><td>组件输入槽位到声明数据源的映射，随应用版本冻结。</td></tr>
+</tbody></table></div>
+<p>页面、组件实例、交互和 Binding 首期作为 Pydantic 校验后的 JSONB AppDefinition 保存，减少快照拆分与回滚复杂度。跨域状态操作由数据所属 Service 验证并产生返回值，调用方不直接拼 SQL 或改 ORM。</p>
+</section>
+
+<section id="versions">
+<h2>版本与依赖</h2>
+<div class="diagram"><pre>
+Ontology: CRM
+  ├── release v1
+  └── release v2
+          │
+          ├────────────── Application: 客户工作台
+          │                 ├── AppVersion 1 → ontology v1 + customer-table@1.2
+          │                 └── AppVersion 2 → ontology v2 + customer-table@2.0
+          │
+          └────────────── Application: 销售驾驶舱
+                            └── AppVersion 1 → ontology v2 + chart@1.4 + metric@1.0
+
+Component: customer-table
+  ├── 1.2  [被客户工作台 AppVersion 1 固定引用]
+  └── 2.0  [被客户工作台 AppVersion 2 固定引用]
+</pre></div>
+<p>每次应用发布记录明确的 ontology version ID / snapshot hash，并记录 Source Snapshot hash、Build Artifact ID / hash、dependency fingerprint、Deno/Vite/toolchain version、builder image digest、实际使用的 component version ID、manifest hash，以及运行态 Agent 绑定。不得在发布版运行时根据组件的 latest 标签、Draft 源码或未固定的依赖重新解析。</p>
+<h3>状态</h3>
+<div class="table-wrap"><table><thead><tr><th>对象</th><th>建议状态</th><th>规则</th></tr></thead><tbody>
+<tr><td>ComponentVersion</td><td><code>draft / released / retired</code></td><td>新应用只能选择 released。retired 不影响已发布应用运行。</td></tr>
+<tr><td>Application</td><td><code>draft / ready / archived</code></td><td>保存唯一开发者和当前草稿修订指针。写入接口校验开发者身份。</td></tr>
+<tr><td>ApplicationVersion</td><td><code>released</code></td><td>内容不可修改。回滚变更当前版本指针并保留审计记录。</td></tr>
+</tbody></table></div>
+</section>
+
+
+<section id="developer-access">
+<h2>应用开发权限</h2>
+<p>每个应用只指定一位开发者。创建应用时，创建者默认为开发者。只有该用户可以通过构建 Agent 修改应用 Draft、前端代码、数据绑定和组件配置，Draft 内容与修订历史也仅对该用户开放。</p>
+<p>其他用户仍可按应用权限查看或使用已发布应用，也可以与应用内的运行时 Agent 对话和操作业务数据。运行时 Agent 不获得修改应用源码或发布新版本的权限。</p>
+<p>草稿以不可变修订保存，用于查看修改历史、预览和恢复。构建 Agent 从当前修订读取内容，在临时工作区中修改；验证通过后，App Service 检查开发者身份，并将定义和源码作为一个新修订提交。</p>
+<p>首期不提供共同开发、开发者之间的编辑协调或代码合并能力。</p>
+</section>
+
+<section id="scale">
+<h2>大规模应用的依赖、构建与启动模型</h2>
+<p>平台必须按上千到上万个用户应用设计。不能为每个应用长期保留独立依赖目录和开发服务器，否则磁盘、进程数量和冷启动都会随应用数量近似线性增长。Deno + Vite 仍会在构建工作区创建临时 <code>node_modules</code> 视图，平台通过共享 Deno 缓存与依赖快照减少重复下载和重复物化。</p>
+
+<h3>核心原则</h3>
+<div class="diagram"><pre>
+Application Source
+       │
+       ├── package.json / deno.json / deno.lock
+       ├── Deno / Vite / App SDK versions
+       └── source files
+       │
+       ▼
+ Dependency Fingerprint
+       │
+       ├──────────── cache hit ────────────┐
+       │                                   │
+       ▼                                   ▼
+Shared Dependency Store             Dependency Snapshot
+(content-addressed)                 (logical reference)
+       │                                   │
+       └────────────────┬──────────────────┘
+                        ▼
+                  Build Worker
+                  (ephemeral)
+                        │
+               source + dependency links
+                        │
+                        ▼
+                 Build Artifact
+             HTML / JS / CSS / assets
+                        │
+                        ▼
+           Object Storage / CDN Cache
+                        │
+                        ▼
+                 User opens app
+             zero install / zero build
+</pre></div>
+
+<h3>共享 Deno 缓存，临时物化 Vite 依赖</h3>
+<p>每个 Application Draft 只持久化源码、<code>package.json</code>、平台生成的 <code>deno.json</code> 和 <code>deno.lock</code>。Deno 将 npm 包内容缓存在全局 DENO_DIR 中，供同一隔离 Worker 池后续任务复用。Vite 等依赖 Node 模块解析的工具使用临时工作区里的 <code>node_modules</code> 视图。依赖未变化时恢复已验证的 Dependency Snapshot，不重复安装或下载；冷缓存时由 Deno 从锁文件安装，再删除临时工作区。平台不能把 DENO_DIR 的内部目录布局当成公开存储协议，应通过 Deno 命令和锁文件指纹管理快照。</p>
+
+<div class="table-wrap"><table><thead><tr><th>内容</th><th>持久化方式</th><th>生命周期</th></tr></thead><tbody>
+<tr><td>应用源码</td><td>不可变内容寻址源码快照</td><td>随 Draft 与版本长期保存</td></tr>
+<tr><td><code>package.json</code> / <code>deno.json</code> / <code>deno.lock</code></td><td>ApplicationVersion 元数据与源码快照</td><td>随版本长期保存</td></tr>
+<tr><td>Deno 全局依赖缓存</td><td>Worker 池缓存或不可变预热层</td><td>跨任务复用，按策略清理</td></tr>
+<tr><td>Vite 的 <code>node_modules</code> 视图</td><td>Build Worker 临时工作区或可恢复快照</td><td>构建结束回收，物理包内容复用 Deno 缓存</td></tr>
+<tr><td>构建输出</td><td>不可变 Frontend Artifact</td><td>发布版本长期保存</td></tr>
+<tr><td>运行进程</td><td>共享 App Runtime / 静态托管</td><td>不为每个应用常驻 Deno、Node 或 Vite 进程</td></tr>
+</tbody></table></div>
+
+<h3>依赖快照与缓存键</h3>
+<p>构建由 Build Adapter 管理，首期实现为 Deno + Vite Adapter。平台统一固定 Deno、Vite 和 App SDK 版本，但不预设 React、Vue 或其他前端框架。依赖缓存不能只按应用 ID 建立。推荐使用确定性指纹，例如：</p>
+<pre role="region" aria-label="JSON 示例" tabindex="0"><code>{
+  "dependency_fingerprint": "sha256(...)",
+  "inputs": {
+    "package_json_hash": "...",
+    "deno_json_hash": "...",
+    "deno_lock_hash": "...",
+    "deno_version": "...",
+    "vite_version": "...",
+    "platform": "linux-x64",
+    "dependency_policy_version": "...",
+    "registry_policy_id": "...",
+    "builder_image_digest": "..."
+  }
+}</code></pre>
+<p>两个完全不同的应用只要依赖输入一致，就复用同一个 Dependency Snapshot。平台还可以预热 Deno 全局缓存中的平台 App SDK 和常用前端库，让大多数新应用跳过网络下载。依赖快照需包含 Deno/Vite 版本、平台架构、配置和依赖锁文件的哈希，缓存按工作区权限隔离并由 Build Service 执行引用追踪与 TTL/LRU 回收。</p>
+
+<h3>三级缓存</h3>
+<div class="table-wrap"><table><thead><tr><th>缓存</th><th>Key</th><th>作用</th></tr></thead><tbody>
+<tr><td>Deno Dependency Cache</td><td>deno.lock + Deno 版本 + Registry Policy</td><td>复用已校验的 npm/JSR 包内容与模块缓存</td></tr>
+<tr><td>Dependency Snapshot</td><td>lockfile + Deno/Vite toolchain + platform hash</td><td>复用依赖解析结果及 Vite 所需的临时模块视图</td></tr>
+<tr><td>Build Cache</td><td>source hash + dependency fingerprint + builder image + build config</td><td>完全相同输入直接复用已有构建 Artifact</td></tr>
+</tbody></table></div>
+<p>Agent 修改文本、样式或业务源码时，依赖指纹不变，可以直接恢复 Dependency Snapshot 并执行 Vite 增量构建。只有依赖声明或锁文件改变时才重新解析依赖。干净构建可使用 Deno 的锁定安装流程生成本地模块视图；该流程会重建项目依赖目录，因此不应在每次源码保存后执行。Deno 默认不运行 npm 生命周期脚本，平台只对明确允许的包开放构建脚本。</p>
+
+<h3>预热构建 Worker</h3>
+<p>Build Service 使用一组预热 Worker，而不是为每个已登记应用保留开发服务器。Worker 固定 Deno 与 Vite 版本，并预热常用依赖缓存。用户请求 Preview 或 Publish 时，从池中领取隔离 Worker，挂载源码与 Dependency Snapshot 后运行 Vite。未命中快照时由 Deno 根据 <code>deno.lock</code> 安装依赖；任务结束后 Worker 清理临时 <code>node_modules</code> 视图和应用工作目录，再返回池中。</p>
+<p>这样应用数量主要增加的是小型源码快照和发布 Artifact 数量，不会同时增加常驻 Deno、Node 或 Vite 进程数量。</p>
+
+<h3>按需预览会话</h3>
+<p>正在编辑的 Draft 可以启动临时 Preview Session，由预热 Worker 承载 Vite 开发服务器和热更新连接。只有活跃编辑会话占用进程。用户离开或超过空闲 TTL 后，Preview Session 释放进程与工作目录，但保留短期预览 Artifact 和依赖快照。用户再次打开时从预热池恢复。并发 Preview 按工作区配额排队，避免大量空闲草稿占用常驻资源。</p>
+<p>新应用从平台基础模板和固定版本的 AgentOS App SDK 创建，首次预览优先命中预热依赖快照。Agent 添加 npm/JSR 依赖或修改锁文件后，平台显示依赖解析与构建状态，缓存命中时复用 Dependency Snapshot，未命中时只为该指纹执行一次 Deno 安装任务。同一授权域与依赖指纹的并发依赖安装通过任务合并避免重复工作。</p>
+
+<h3>Preview 与正式运行分离</h3>
+<div class="diagram"><pre>
+编辑 / Agent 修改源码
+        │
+        ▼
+Fast Preview Build
+        │
+        ├── dependency unchanged → reuse Dependency Snapshot
+        ├── source changed       → incremental compile
+        └── identical input      → Build Cache hit
+        │
+        ▼
+Preview Artifact
+        │
+        ▼
+Browser Preview
+
+Publish
+        │
+        ▼
+immutable Production Artifact
+        │
+        ▼
+Object Storage / CDN
+        │
+        ▼
+Browser Runtime
+(no dependency install / no Deno or Vite process)
+</pre></div>
+
+<h3>缓存隔离与清理</h3>
+<p>公共 Registry 包按包完整性哈希在平台内去重。私有 Registry 与私有包必须将 Registry Policy / 凭据域纳入缓存权限范围，不能因内容哈希相同就跨工作区暴露包是否存在或复用访问权。依赖 Snapshot 以只读内容保存，Build Worker 获得隔离的工作视图，禁止应用安装脚本修改共享缓存。</p>
+<p>Build Artifact 缓存默认按工作区授权读取，并验证完整输入指纹。跨工作区可以物理去重内容，但对象读取仍由应用版本权限控制。缓存条目不对客户端暴露可枚举的全局内容键。</p>
+
+<h3>共享运行依赖</h3>
+<p>平台 SDK 与高频稳定依赖可以进一步作为版本化 Shared Runtime Vendor 提供。应用 Artifact 引用明确版本的共享资源，浏览器缓存后多个应用可以复用同一份下载内容。业务应用自身代码仍独立打包，因此一个应用升级不会隐式改变其他应用。共享 Vendor 只适用于经过平台验证的稳定依赖，用户任意安装的包仍进入应用自己的构建输入。</p>
+<p>Shared Runtime Vendor 是优化层，不成为应用正确性的隐式依赖。ApplicationVersion 必须记录 vendor version 和 hash，使历史版本始终可复现。</p>
+
+<h3>浏览器加载优化</h3>
+<p>正式 Artifact 使用内容哈希地址和长期缓存。首屏只加载应用 Shell、当前路由和必要的 Runtime SDK，次要页面与大型组件按路由或交互按需加载。首屏关键脚本和样式使用明确的 preload / fetch priority 策略，非首屏 iframe 和资源延后加载。共享 Vendor 资源按版本缓存，应用更新通过新 Artifact 地址自然切换。</p>
+<p>应用 Agent 的 SSE 连接在用户打开对话面板或发起请求时建立，页面初始化不等待 Agent 服务端启动。页面数据和 Agent 会话各自按需加载，避免打开任意应用都触发完整对话上下文恢复。应用初始 HTML 只包含 Shell 与必要启动配置，避免在请求路径中触发构建服务。</p>
+
+<h3>应用首次打开路径</h3>
+<pre role="region" aria-label="接口或消息协议示例" tabindex="0"><code>GET /app/{slug}
+      │
+      ├── resolve ApplicationVersion
+      ├── return cached HTML / bootstrap
+      ├── load immutable JS/CSS Artifact
+      └── call Runtime API for live data / Agent session
+</code></pre>
+<p>该路径不包含 package install、source compile 或 dev server startup。静态 Artifact 可以使用内容哈希命名并设置长期缓存策略。发布新版本通过新的 Artifact URL 生效，因此无需依赖频繁缓存失效。</p>
+
+<h3>垃圾回收</h3>
+<p>共享存储需要引用追踪与冷热分层。当前及保留的历史 DraftRevision、ApplicationVersion、活跃编辑与构建任务均属于引用根。源码文件、源码树及发布 Artifact 仍有引用时必须保留。可从固定锁文件恢复的依赖缓存、无引用的临时构建与过期 Preview 按 TTL / LRU 回收，回收前重新核对活跃任务引用。</p>
+
+<h3>容量与观测</h3>
+<p>首次遇到的新依赖指纹仍需解析、下载并生成 Vite 所需的模块视图。平台用基础模板缩短初始 Preview，用共享快照避免重复解析，并通过任务状态和进度让首次冷构建可见。缓存只降低重复工作，不能替代容量规划。Build Service 应记录队列等待、依赖解析、安装、构建、Preview 可用时间、缓存命中率、Artifact 大小、Worker 利用率与失败率。应用数量目标需要通过并发创建、热门与长尾依赖混合、集中发布和冷缓存场景的负载测试校准。</p>
+
+<h3>规模目标</h3>
+<div class="table-wrap"><table><thead><tr><th>指标</th><th>设计目标</th></tr></thead><tbody>
+<tr><td>应用数量</td><td>至少按 10,000 个应用设计元数据和 Artifact 生命周期</td></tr>
+<tr><td>每应用常驻 node_modules / Deno 缓存副本</td><td>0</td></tr>
+<tr><td>每应用常驻 Deno / Node / Vite 进程</td><td>0</td></tr>
+<tr><td>已发布应用启动</td><td>静态 Artifact 加载，无构建步骤</td></tr>
+<tr><td>依赖未变化的 Preview</td><td>复用 Dependency Snapshot，不执行完整 install</td></tr>
+<tr><td>相同构建输入</td><td>允许直接命中 Build Artifact</td></tr>
+<tr><td>依赖物理存储</td><td>内容寻址、跨应用去重</td></tr>
+</tbody></table></div>
+
+<div class="callout"><strong>关键结论</strong>应用数量和依赖安装数量必须解耦。平台将 Deno 依赖缓存作为共享基础设施，将 Vite 所需的 node_modules 视为临时构建工作区内容，把真正长期运行的单位定义为不可变 Frontend Artifact。</div>
+</section>
+
+<section id="manifest">
+<h2>组件 Manifest 与 Runtime 协议</h2>
+<p>Manifest 是发现、校验、Agent 选型与运行时加载共同使用的契约。建议使用版本化 Pydantic Schema，拒绝未知字段，发布时校验 JSON Schema、制品入口与哈希。</p>
+<pre role="region" aria-label="JSON 示例" tabindex="0"><code>{
+  "manifest_version": 1,
+  "name": "sales-trend-chart",
+  "display_name": "销售趋势图",
+  "description": "展示时间维度上的数值趋势",
+  "category": "chart",
+  "runtime": {"kind": "iframe_bundle", "entrypoint": "index.html"},
+  "inputs": {
+    "series": {
+      "shape": "table",
+      "required": true,
+      "fields": [
+        {"name": "x", "types": ["date", "datetime"], "required": true},
+        {"name": "y", "types": ["integer", "number"], "required": true},
+        {"name": "region", "types": ["string"], "required": false}
+      ]
+    }
+  },
+  "config_schema": {"type": "object", "additionalProperties": false},
+  "events": [{"name": "point_click", "payload_schema": {"type": "object"}}],
+  "capabilities": {"semantic_tags": ["timeseries", "metric"]},
+  "layout": {"min_width": 4, "min_height": 3, "preferred_width": 8, "preferred_height": 5}
+}</code></pre>
+<div class="table-wrap"><table><thead><tr><th>运行类型</th><th>适用组件</th><th>执行方式</th></tr></thead><tbody>
+<tr><td><code>builtin</code></td><td>AgentOS 官方组件</td><td>平台 App Shell 内的固定 renderer 映射。</td></tr>
+<tr><td><code>iframe_bundle</code></td><td>用户自定义静态组件</td><td>不可变静态 Bundle 在受限 iframe 中运行，通过版本化消息协议交互。</td></tr>
+</tbody></table></div>
+<h3>Host 消息形状</h3>
+<pre role="region" aria-label="接口或消息协议示例" tabindex="0"><code>Host → iframe
+{
+  "protocol": 1,
+  "type": "render",
+  "instance_id": "component-instance-id",
+  "config": {},
+  "inputs": {"series": {"columns": [], "rows": []}},
+  "context": {"locale": "zh-CN", "theme": {"mode": "light"}}
+}
+
+iframe → Host
+{
+  "protocol": 1,
+  "type": "event",
+  "instance_id": "component-instance-id",
+  "event": "point_click",
+  "payload": {"row_key": "..."}
+}</code></pre>
+<p>Host 验证协议版本、iframe 来源、实例 ID、已声明事件和 payload schema。需运行时推送数据时使用受控消息更新，不向 iframe 传递平台 JWT、数据库凭证或内部 Service 接口。</p>
+</section>
+
+<section id="binding">
+<h2>数据绑定契约</h2>
+<p>Manifest 描述组件需要什么。DataBinding 描述应用从哪里取得数据并映射到输入字段。Binding 保存于 Draft 和发布快照中，运行时根据服务器保存的定义执行。</p>
+<pre role="region" aria-label="JSON 示例" tabindex="0"><code>{
+  "binding_version": 1,
+  "input_name": "series",
+  "source": {
+    "type": "ontology_object_query",
+    "object_type_id": "object-type-uuid",
+    "select": {
+      "x": {"property_id": "created-at-property-uuid"},
+      "y": {"property_id": "amount-property-uuid"},
+      "region": {"property_id": "region-property-uuid"}
+    },
+    "filters": [],
+    "sort": [{"property_id": "created-at-property-uuid", "direction": "asc"}],
+    "limit": 500
+  }
+}</code></pre>
+<div class="table-wrap"><table><thead><tr><th>数据源</th><th>描述</th><th>首期</th></tr></thead><tbody>
+<tr><td><code>static</code></td><td>小型静态配置数据</td><td><span class="tag ok">纳入</span></td></tr>
+<tr><td><code>ontology_object_query</code></td><td>本体对象实例分页与字段选择</td><td><span class="tag ok">纳入</span></td></tr>
+<tr><td><code>ontology_object_detail</code></td><td>应用路由上下文中的对象详情</td><td><span class="tag ok">纳入</span></td></tr>
+<tr><td><code>ontology_relation_query</code></td><td>受限的一跳关系数据</td><td><span class="tag ok">纳入</span></td></tr>
+<tr><td><code>ontology_function</code></td><td>本体聚合函数</td><td><span class="tag warn">后续阶段</span></td></tr>
+<tr><td><code>expression / agent_output</code></td><td>受限转换或 Agent 结构化输出</td><td><span class="tag">后续评估</span></td></tr>
+</tbody></table></div>
+<h3>绑定校验时机</h3>
+<ol><li>编辑 Binding 时做 Schema 和引用基础校验，并返回可修复错误。</li><li>发布时针对固定 ontology version 检查元素存在、字段类型、访问范围和组件输入兼容性。</li><li>运行时只从 ApplicationVersion 恢复 Binding，不接受客户端传入查询条件以外的任意数据源。</li><li>分页、筛选、排序和返回行数都受服务端限制，并复用 ontology_runtime 的查询能力。</li></ol>
+</section>
+
+<section id="definition">
+<h2>AppDefinition 草案</h2>
+<pre role="region" aria-label="JSON 示例" tabindex="0"><code>{
+  "schema_version": 1,
+  "title": "销售经营驾驶舱",
+  "ontology": {"ontology_id": 42, "version_id": 311, "snapshot_hash": "..."},
+  "frontend": {"artifact_id": 901, "artifact_hash": "...", "entrypoint": "index.html"},
+  "theme": {"mode": "system", "accent": "#0b766e"},
+  "navigation": [{"page_id": "overview", "label": "经营概览"}],
+  "pages": [{
+    "id": "overview",
+    "title": "经营概览",
+    "layout": {"kind": "grid", "columns": 12},
+    "components": [{
+      "id": "sales-trend",
+      "component_version_id": 73,
+      "layout": {"x": 0, "y": 0, "w": 8, "h": 5},
+      "config": {"title": "销售趋势"},
+      "bindings": []
+    }]
+  }],
+  "interactions": [],
+  "agent": {
+    "enabled": true,
+    "agent_id": 123,
+    "mode": "application_operator",
+    "scope_object_type_ids": [],
+    "scope_action_ids": [],
+    "allowed_ui_commands": ["navigate", "set_filter", "open_detail", "refresh_component"]
+  }
+}</code></pre>
+<p>AppDefinition 描述发布结构、依赖、数据绑定、Agent 能力与前端 Artifact 引用。页面并不强制由固定 JSON 组件树完全表达，AI 可以在 Artifact 中实现任意前端页面和交互。Definition 负责声明平台需要治理和追踪的依赖边界，例如本体版本、可复用组件、Bindings、Agent Scope 与 Artifact 哈希。</p>
+</section>
+
+<section id="runtime">
+<h2>应用运行时</h2>
+<div class="diagram"><pre role="region" aria-label="接口或消息协议示例" tabindex="0"><code>
+GET /app/{slug}
+      │
+      ├── resolve visible Application + current ApplicationVersion
+      ├── load validated AppDefinition and pinned dependency manifest
+      └── render App Shell and public bootstrap (no instance data)
+                     │
+                     ▼
+                Browser App Shell
+                     │
+                     ▼
+          Published Frontend Artifact
+          ┌──────────┼───────────┐
+          ▼          ▼           ▼
+     custom UI   built-in    user component
+        code     component      iframe
+          └──────────┬───────────┘
+                     ▼
+      authenticated Runtime API
+       ┌─────────────┼──────────────┐
+       ▼             ▼              ▼
+   Data Binding   Ontology Action  Agent Session
+       │             │              │
+       └─────────────┴──────────────┘
+                     ▼
+       OntologyRuntimeService / Harness
+</code></pre></div>
+<p>服务端托管 App Shell 与已发布 Frontend Artifact。Artifact 可以包含 AI 编写的完整页面、局部交互逻辑和对组件的组合调用。浏览器侧代码通过 Runtime API 获取本体数据、执行允许的动作、建立 Agent 会话和同步页面上下文。首次响应不内嵌敏感本体实例数据。</p>
+<pre role="region" aria-label="接口或消息协议示例" tabindex="0"><code>GET  /app/{slug}
+GET  /api/apps/{slug}/runtime
+POST /api/apps/{slug}/runtime/components/{instance_id}/inputs/{input_name}
+POST /api/apps/{slug}/runtime/components/{instance_id}/events
+POST /api/apps/{slug}/runtime/actions/{action_key}
+POST /api/apps/{slug}/agent/sessions
+POST /api/apps/{slug}/agent/context
+POST /api/apps/{slug}/agent/messages</code></pre>
+<p>普通 JSON API 使用仓库现有 <code>ApiResponse[T]</code> 和 <code>ok(data, request)</code>。HTML 与 SSE 按其响应类型处理。投影未就绪时复用当前运行时的明确降级语义。</p>
+
+<h3 id="app-agent">应用 Agent 深度对话与操作闭环</h3>
+<p>每个已发布应用可以绑定一个应用专属 Agent。应用 Agent 复用现有 Session、SSE、Agent Runtime、工具审批和人工交互能力，负责持续多轮对话，并根据当前页面状态执行查询、界面操作和受权业务动作。</p>
+<div class="table-wrap"><table><thead><tr><th>上下文</th><th>内容</th><th>注入方式</th></tr></thead><tbody>
+<tr><td>应用上下文</td><td>application_id、ApplicationVersion、应用角色、页面和导航范围</td><td>应用 Session 创建时固定</td></tr>
+<tr><td>本体上下文</td><td>本体版本、允许对象、属性、关系、动作和函数范围</td><td>由服务端按 ApplicationVersion 解析</td></tr>
+<tr><td>界面上下文</td><td>当前页面、组件、筛选、排序、分页、搜索词、选中对象和最近 UI 事件</td><td>前端通过 Runtime API 增量同步</td></tr>
+<tr><td>对话上下文</td><td>消息、工具结果、审批状态、用户确认、压缩快照和长期记忆</td><td>复用现有 Session / Runtime</td></tr>
+</tbody></table></div>
+<pre>用户：只看华东区域
+      │
+      ▼
+应用 Agent 读取页面上下文
+      │
+      ▼
+生成结构化 UI 命令：set_filter
+      │
+      ▼
+App Shell 校验并执行，组件刷新
+      │
+      ▼
+Agent 继续回答当前页面结果
+
+用户：把客户等级改成重点客户
+      │
+      ▼
+Agent 识别 Ontology Action
+      │
+      ▼
+展示参数、影响范围并进入现有审批 / 人工确认
+      │
+      ▼
+执行动作，刷新相关 Binding 和组件
+</pre>
+<p>应用 Agent 允许的界面命令使用白名单，例如 <code>navigate</code>、<code>set_filter</code>、<code>clear_filter</code>、<code>select_record</code>、<code>open_detail</code>、<code>refresh_component</code>。应用代码不能伪造审批结果，也不能通过 UI 命令绕过本体动作工具的权限和审批边界。</p>
+<pre role="region" aria-label="接口或消息协议示例" tabindex="0"><code>POST /api/apps/{slug}/agent/sessions
+POST /api/apps/{slug}/agent/context
+POST /api/apps/{slug}/agent/messages
+GET  /api/apps/{slug}/agent/sessions/{session_id}/events</code></pre>
+<p>这些应用级接口只负责创建或恢复应用范围内的 Session、注入上下文和转发流式事件。具体执行继续复用现有 <code>/api/sessions/messages</code> 和 Session Runtime，避免再造一套 Agent 执行框架。</p>
+</section>
+
+<section id="agent">
+<h2>Agent 应用构建能力</h2>
+<p>Agent 的职责包含完整的前端开发工作。它可以读取本体语义、创建和修改应用源码、实现页面和交互、运行预览与验证，也可以在适合复用时搜索现有组件。组件是可选依赖，Agent 不需要为了某个界面功能先找到对应组件。</p>
+<div class="table-wrap"><table><thead><tr><th>工具组</th><th>示例能力</th><th>副作用边界</th></tr></thead><tbody>
+<tr><td>Frontend Workspace</td><td><code>AppReadFile</code>、<code>AppWriteFile</code>、<code>AppDeleteFile</code>、<code>AppListFiles</code></td><td>基于当前草稿修订操作临时工作区；修改通过新修订提交，发布版 Artifact 不可原地修改</td></tr>
+<tr><td>Component Catalog</td><td><code>ComponentSearch</code>、<code>ComponentDescribe</code></td><td>可选复用路径，只读发布组件与 Manifest</td></tr>
+<tr><td>App Draft</td><td><code>AppCreate</code>、<code>AppAddPage</code>、<code>AppAddComponent</code></td><td>修改候选定义；App Service 校验开发者身份后统一提交</td></tr>
+<tr><td>Binding</td><td><code>AppBindComponentData</code>、<code>AppValidate</code></td><td>数据范围由 App Service 校验，绑定查询由 Runtime 执行</td></tr>
+<tr><td>验证与发布</td><td><code>AppPreview</code>、<code>AppBuild</code>、<code>AppValidate</code>、<code>AppPublish</code></td><td>构建输出固定 Artifact hash，发布产生不可变版本，发布授权由 Service 校验</td></tr>
+</tbody></table></div>
+<ol><li>读取用户目标与目标工作区中的可用本体版本。</li><li>读取本体结构、语义、动作和数据访问边界，形成应用信息架构。</li><li>在应用代码工作区中直接创建页面、样式、交互逻辑和前端状态。</li><li>遇到适合复用的能力时搜索组件目录，决定复用现有组件、组合组件或自行实现。</li><li>为页面代码和组件建立本体数据 Binding、动作调用和 Agent 上下文桥。</li><li>执行构建、静态检查、契约检查和运行预览，基于错误继续修改代码。</li><li>构建不可变 Frontend Artifact，取得发布授权后创建 ApplicationVersion。</li></ol>
+<div class="callout warn"><strong>AgentOS 接入边界</strong>具体工具按现有 <code>PydanticTool</code> 与 Harness 组装方式实现。代码编辑能力作用于应用 Draft 工作区，业务数据访问仍走 Service 与 Runtime API。纯数据类型和规则放 domain，流程放 app，具体工具适配放 adapters，唯一实例组装留在 bootstrap。</div>
+</section>
+
+<section id="storage">
+<h2>数据模型草案</h2>
+<h3><code>components</code></h3><div class="table-wrap"><table><thead><tr><th>列</th><th>说明</th></tr></thead><tbody><tr><td><code>workspace_id</code></td><td>用户组件所属工作区。平台内置组件的归属策略需确定。</td></tr><tr><td><code>name</code></td><td>稳定机器名。</td></tr><tr><td><code>display_name / description / category</code></td><td>展示与目录检索字段。</td></tr><tr><td><code>created_by_user_id</code></td><td>创建者与审计主体。</td></tr></tbody></table></div>
+<h3><code>component_versions</code></h3><div class="table-wrap"><table><thead><tr><th>列</th><th>说明</th></tr></thead><tbody><tr><td><code>component_id / version_number</code></td><td>逻辑组件与语义化版本标识，组件内唯一。</td></tr><tr><td><code>manifest / manifest_hash</code></td><td>校验后的不可变 Manifest 与哈希。</td></tr><tr><td><code>artifact_key / artifact_hash</code></td><td>制品位置与内容寻址哈希。</td></tr><tr><td><code>runtime_kind / status</code></td><td>运行类型与 draft / released / retired 生命周期。</td></tr><tr><td><code>released_at</code></td><td>发布时间。</td></tr></tbody></table></div>
+<h3><code>apps</code> 与 <code>app_versions</code></h3><div class="table-wrap"><table><thead><tr><th>表</th><th>建议字段</th></tr></thead><tbody><tr><td><code>apps</code></td><td>workspace_id、name、description、icon、slug、ontology_id、developer_user_id、draft_revision_id、current_version_id、agent_id、visibility、status、created_by_user_id。</td></tr><tr><td><code>app_versions</code></td><td>app_id、version_number、draft_revision_id、definition JSONB、definition_hash、source_snapshot_hash、build_artifact_id、build_artifact_hash、dependency_fingerprint、deno_version、vite_version、toolchain_version、builder_image_digest、ontology_version_id、ontology_snapshot_hash、component_dependencies JSONB、agent_binding JSONB、created_by_user_id、published_at。</td></tr>
+<tr><td><code>app_draft_revisions</code></td><td>app_id、revision_number、parent_revision_id、definition JSONB、source_snapshot_hash、dependency_fingerprint、build_artifact_id、summary、created_by_user_id。作为统一修改历史，应用内修订号唯一。</td></tr>
+<tr><td><code>app_artifacts</code></td><td>app_id、draft_revision_id、artifact_kind、storage_key、content_hash、entrypoint、dependency_fingerprint、toolchain_version、build_metadata、created_by_user_id。发布引用的制品不可原地覆盖。</td></tr>
+<tr><td><code>dependency_snapshots</code></td><td>fingerprint、deno_lock_hash、deno_version、vite_version、toolchain_version、platform、registry_policy_id、storage_key、size_bytes、last_used_at。按授权域与指纹复用。</td></tr>
+<tr><td><code>build_cache_entries</code></td><td>cache_key、source_hash、dependency_fingerprint、build_config_hash、artifact_id、last_used_at。允许同输入直接复用产物。</td></tr><tr><td><code>app_shares</code>（后续）</td><td>token_hash、只读授权范围、有效期与撤销时间。明文令牌只在创建时返回。</td></tr></tbody></table></div>
+<p>所有表继承 Base 审计和软删除字段，外键声明明确 ondelete，常见访问键按查询模式加索引并使用中文 comment。current_version_id 与 versions 的循环外键关系需由迁移顺序明确处理。</p>
+</section>
+
+<section id="api">
+<h2>API 草案</h2>
+<h3>组件目录与版本</h3><pre role="region" aria-label="接口或消息协议示例" tabindex="0"><code>GET    /api/components
+POST   /api/components
+GET    /api/components/{id}
+GET    /api/components/{id}/versions
+POST   /api/components/{id}/versions
+POST   /api/components/{id}/versions/{version_id}/release
+POST   /api/components/{id}/versions/{version_id}/retire</code></pre>
+<h3>应用草稿与发布</h3><pre role="region" aria-label="接口或消息协议示例" tabindex="0"><code>GET    /api/apps
+POST   /api/apps
+GET    /api/apps/{id}
+GET    /api/apps/{id}/draft
+PUT    /api/apps/{id}/draft
+POST   /api/apps/{id}/validate
+POST   /api/apps/{id}/preview
+POST   /api/apps/{id}/build
+POST   /api/apps/{id}/publish
+GET    /api/apps/{id}/versions
+POST   /api/apps/{id}/versions/{version_id}/rollback
+POST   /api/apps/{id}/upgrade/preview
+POST   /api/apps/{id}/upgrade/apply
+GET    /api/apps/{id}/draft/revisions
+POST   /api/apps/{id}/draft/revisions/{revision_id}/restore</code></pre>
+<p>应用草稿、历史恢复和升级写入口仅允许指定开发者调用。构建 Agent 在临时工作区中修改源码和定义，App Service 将通过验证的变更提交为一个新草稿修订。返回值使用响应 Schema，不向 API 泄漏 ORM 实体。具体路径和请求 Schema 需在实现阶段与现有 API 命名方式核对。</p>
+</section>
+
+<section id="security">
+<h2>安全与隔离</h2>
+<ul><li>Build Worker 是临时隔离环境，执行应用和依赖构建脚本时不持有生产密钥、数据库连接或长期凭证，并受 CPU、内存、时限和网络出口策略限制。</li><li>依赖使用锁文件和内容完整性校验。包 Registry、构建工具链及允许运行的安装脚本由平台策略管理，构建结果与缓存命中都校验完整指纹。</li><li>跨工作区共享只复用经校验的包内容或构建对象，所有源码、Dependency Snapshot 和 Artifact 读取仍按工作区授权。私有包凭据不得进入缓存 key、构建日志或客户端。</li><li>应用前端代码和用户组件代码都以不可变发布制品加载。应用自身 Artifact 在受控 App Host 中运行，第三方或用户组件继续采用 sandboxed iframe 等隔离边界。</li><li>组件输入 API 由服务端身份与工作区权限控制，组件制品不持有用户 JWT。</li><li>AI 生成的前端代码不能直接访问数据库、Repository 或内部 Service。运行时只接受已发布定义允许的数据源、动作和 Agent Scope。</li><li>运行时只从已发布定义恢复 Binding，不接受客户端声明新的 ontology source。</li><li>组件只可发出 Manifest 已声明的事件，Host 对事件名和 payload 做校验。</li><li>静态页面、用户数据 API、Artifact 响应分别设置适用的 CSP、缓存和访问控制头。生成代码避免把不可信内容写入危险 DOM sink，组件消息严格校验来源与 payload。</li><li>不将敏感凭证、完整查询结果、数据库连接信息写进 Component Manifest 或客户端日志。</li><li>Artifact 发布后不可原地覆盖。发布引用内容哈希用于完整性检查与历史恢复。</li></ul>
+<div class="callout danger"><strong>需要专门验证的威胁边界</strong>iframe sandbox 的具体 flag、跨源策略、postMessage 来源校验、CSP 与对象存储域名策略必须结合部署拓扑做安全验证。仅使用 iframe 本身不自动构成完整安全保证。</div>
+</section>
+
+<section id="lifecycle">
+<h2>升级、兼容与恢复</h2>
+<h3>本体升级</h3><ol><li>加载当前应用版本与候选本体发布快照。</li><li>比较 Definition 中对象、属性、关系和动作引用。</li><li>验证引用存在性、字段类型变化和 Binding 输入兼容性。</li><li>输出可机器处理的 Compatibility Report 与面向用户的问题摘要。</li><li>由 Agent 或用户调整 Draft，重新验证并发布下一应用版本。</li></ol>
+<h3>组件升级</h3><pre>旧 ComponentVersion + 当前 config / bindings
+                       │
+                       ▼
+             比较输入、配置、事件契约
+                 ┌─────┼─────┐
+                 ▼     ▼     ▼
+            compatible 需要迁移 不兼容
+                 │     │     │
+                 └─────┴─────┘
+              输出报告，不自动改变线上版本</pre>
+<p>兼容性检查是确定性代码。Agent 可以基于报告提出 config 或 Binding 迁移草稿，但不得自动覆盖已发布版本。回滚只切换当前发布指针到历史 ApplicationVersion，并记录操作者和原因。</p>
+<h3>投影与制品故障</h3><ul><li>ontology projection 不可用时，数据输入接口沿用现有 503 业务语义，页面显示可恢复状态。</li><li>组件加载失败时隔离在组件容器内，显示组件级错误状态，其他页面仍可工作。</li><li>存储制品读取暂时失败时保留 ApplicationVersion 依赖引用，支持重试并记录结构化日志。</li></ul>
+</section>
+
+<section id="delivery">
+<h2>实施顺序与交付物</h2>
+<div class="phase"><h3>阶段 A · 契约与可运行内核</h3><ul><li>定稿 Manifest、Input Schema、Binding、AppDefinition、ApplicationArtifact 与 DependencySnapshot 等版本化契约。</li><li>创建 component 与 app feature 包、ORM、registry 登记和显式 Alembic 迁移。</li><li>实现组件注册与不可变发布版本、唯一开发者权限、统一 Draft 修订、定义与源码原子提交、修改记录和应用版本发布。</li><li>定义制品存储协议和本地可测试的内置组件装配路径。</li></ul></div>
+<div class="phase"><h3>阶段 B · App Runtime 与代码应用闭环</h3><ul><li>提供应用 Draft 代码工作区、共享 Deno 依赖缓存、Build Cache、预热 Deno + Vite Build Worker、Frontend Artifact 托管、App Shell、页面路由与错误状态。</li><li>验证 AI 能在不依赖预置组件的情况下生成一个完整可运行页面，并通过 Runtime API 读取本体数据。</li><li>交付 Text、Metric、Table、Chart 等最小内置组件。</li><li>完成对象列表、详情和一跳关系 Binding，复用 ontology_runtime Service。</li><li>完成鉴权、分页上限、发布版本固定依赖与端到端验收。</li></ul></div>
+<div class="phase"><h3>阶段 C · Agent Builder</h3><ul><li>增加应用文件读取、创建、修改、删除、构建和预览工具。</li><li>增加组件搜索与 Manifest 读取工具，作为可选复用能力。</li><li>增加应用 Draft 编辑、绑定、校验、预览和发布工具。</li><li>把现有本体确定性页面生成器接为初始化 Draft 能力。</li><li>为 Agent 加入失败修复回路与发布授权边界。</li></ul></div>
+<div class="phase"><h3>阶段 D · 用户组件热插拔</h3><ul><li>完成 Artifact 上传、哈希、入口校验和不可变发布。</li><li>实现 iframe Host、消息协议、来源校验与组件级隔离状态。</li><li>打通用户组件安装、应用引用、替换、移除和版本升级预览。</li><li>通过安全专项检查后再开放用户上传可执行 Bundle。</li></ul></div>
+<div class="phase"><h3>阶段 E · 规模化治理与演进</h3><ul><li>完善 Deno 依赖缓存、Dependency Snapshot、Build Cache、Worker 池、Preview TTL 和 Artifact / Dependency 垃圾回收。</li><li>增加构建队列、并发配额、缓存命中率、构建耗时、Artifact 体积和首次打开性能指标。</li><li>应用版本 diff、回滚、复制。</li><li>Ontology 与 Component 升级兼容性报告和 Agent 迁移建议。</li><li>按实际使用需求增加应用分享、权限细分、组件市场和多本体依赖。</li></ul></div>
+</section>
+
+<section id="verification">
+<h2>测试与验收</h2>
+<div class="table-wrap"><table><thead><tr><th>层级</th><th>验证内容</th></tr></thead><tbody>
+<tr><td>Schema / Domain</td><td>Manifest 严格校验；AppDefinition 内部引用；Binding 字段类型兼容；Schema 版本拒绝与迁移策略。</td></tr>
+<tr><td>Service</td><td>仅指定开发者可修改草稿；草稿源码与定义原子更新；组件发布后不可变；应用发布固定所有依赖；回滚指针和事件顺序。</td></tr>
+<tr><td>PostgreSQL</td><td>迁移 upgrade/downgrade；唯一索引和软删除；并发版本号；JSONB 快照；外键删除行为。</td></tr>
+<tr><td>Runtime</td><td>应用 Artifact 加载；访问已发布应用时不执行 install/build；代码调用 Runtime API；仅执行服务器绑定；超限分页；越权对象/字段；投影未就绪；组件 iframe 事件来源和 Schema 校验。</td></tr>
+<tr><td>开发者权限</td><td>创建者默认成为唯一开发者；开发者可修改草稿并发布；其他用户不能修改草稿，但可按授权使用已发布应用和运行时 Agent；历史恢复仍产生新修订。</td></tr>
+<tr><td>Build / Scale</td><td>按 10,000 个应用元数据设计；零常驻每应用依赖目录和 Deno/Vite 进程；同依赖指纹任务合并；缓存命中与回收；活跃 Preview 可恢复、空闲后释放；Artifact/Dependency GC 不删除历史版本仍引用内容；构建、预览恢复和首次打开性能可观测并经负载测试。</td></tr>
+<tr><td>端到端</td><td>一个销售本体创建两个不同应用；其中一个由 Agent 直接编写定制页面和交互，另一个混合使用 Metric/Chart/Table 组件；发布 v1；修改源码或升级组件后发布 v2；v1 仍能复现原 Artifact 和依赖；回滚 v1。</td></tr>
+</tbody></table></div>
+<div class="callout"><strong>验收重点</strong>同一 Ontology 发布可以支撑完全不同的应用。Agent 可以不依赖组件目录直接实现新的前端能力，也可以按需复用组件。源码变化、新 ComponentVersion 或 Agent 配置变化均不改变历史 ApplicationVersion。前端代码和组件只能访问发布版本允许的数据、动作和 Agent 能力。</div>
+</section>
+
+<section id="review">
+<h2>待审阅决策</h2>
+<p>下表列出待审阅的技术选项。Deno + Vite 与每个应用仅一位开发者已确认，分别见 R12 和 R16。</p>
+<div class="table-wrap"><table><thead><tr><th>ID</th><th>暂定方案</th><th>需要确认的影响</th></tr></thead><tbody>
+<tr><td>R1</td><td>应用首期只绑定一个主本体</td><td>若应用要跨本体，需要额外的依赖模型、跨本体关系与权限策略。</td></tr>
+<tr><td>R2</td><td>Draft/Version 中的页面树与 Binding 存 JSONB</td><td>结构化查询与局部字段更新能力有限，但完整快照和整版回滚直观。</td></tr>
+<tr><td>R3</td><td>用户组件按静态 Bundle + sandboxed iframe 运行</td><td>降低与平台 DOM/CSS 的耦合，消息协议和制品托管成为平台责任。</td></tr>
+<tr><td>R4</td><td>应用版本固定组件版本与 Artifact 哈希</td><td>线上更新需要显式预览并发布应用新版本。</td></tr>
+<tr><td>R5</td><td>应用固定本体结构版本，实例继续读取当前正式运行态</td><td>历史页面结构可复现，历史数据是否要回放仍由现有本体事实流能力决定。</td></tr>
+<tr><td>R6</td><td>默认确定性推导器保留为初始 Draft 生成器</td><td>提供无需 LLM 的可靠起点，同时允许后续自由组合。</td></tr>
+<tr><td>R7</td><td>Draft 使用统一不可变修订</td><td>源代码与结构配置原子生效，应用修改历史可追溯并支持恢复。</td></tr>
+<tr><td>R8</td><td>Agent 可直接编写完整前端代码，组件目录作为可选复用能力</td><td>需要引入 ApplicationArtifact、代码工作区、构建与预览协议，但不会把界面能力限制在预置组件集合内。</td></tr>
+<tr><td>R9</td><td>应用代码只能通过受控 Runtime API 使用本体、动作和 Agent 能力</td><td>需要定义稳定的浏览器 SDK / API 契约与版本策略，确保生成代码可长期运行并受权限治理。</td></tr>
+<tr><td>R10</td><td>Deno 全局缓存共享，Vite 本地模块视图按需创建</td><td>需要 Build Service、Dependency Snapshot、缓存治理与垃圾回收机制。</td></tr>
+<tr><td>R11</td><td>生产运行只托管已构建 Artifact，生产访问无需启动独占 Deno 或 Vite 进程</td><td>应用必须在发布前完成前端构建，运行时能力通过稳定 Runtime API 提供。</td></tr>
+<tr><td>R12</td><td>平台统一采用 Deno + Vite（已确认）</td><td>ApplicationVersion 固定 Deno、Vite、App SDK 和构建环境版本，使用 deno.lock 控制依赖。</td></tr>
+<tr><td>R13</td><td>首屏只加载必要资源，次要路由和大型组件按需加载</td><td>生成代码需要遵守平台 Runtime SDK、路由拆分和缓存策略。</td></tr>
+<tr><td>R14</td><td>编辑期 Preview Session 按活跃 Draft 按需启动，并按空闲 TTL 释放</td><td>要用预热 Worker 提供快速启动，同时限制每个工作区的并发 Preview 配额。</td></tr>
+<tr><td>R15</td><td>依赖缓存分包内容、依赖快照和构建产物三级管理</td><td>能分别命中下载、依赖视图与最终构建结果，也需要独立容量指标和回收策略。</td></tr>
+<tr><td>R16</td><td>每个应用只设一位开发者，创建者默认拥有开发权限（已确认）</td><td>其他用户可按授权使用已发布应用及其运行时 Agent，但不能修改应用草稿或发布新版本。</td></tr>
+</tbody></table></div>
+<div class="callout"><strong>建议从协议审阅开始</strong>请优先审阅 R1–R11、R13–R15，以及 ComponentManifest、DataBinding、AppDefinition、ApplicationArtifact、DependencySnapshot、Preview Session 与 Build Cache 等核心契约。R12 和 R16 已确认。确认后据此细化 ORM、迁移、API 和实施任务。</div>
+</section>
+</main>
+</div>
+</div>
+</body>
+</html>

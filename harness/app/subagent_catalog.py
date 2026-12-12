@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from agent.service import AgentRuntimeConfig
 
 # 只读检索类共用的工具集:能读能搜能跑只读 shell,不能写。
-_READ_ONLY_TOOLS: tuple[str, ...] = ("Read", "Glob", "Grep", "Bash")
+_READ_ONLY_TOOLS: tuple[str, ...] = ("Read", "read_artifact", "Glob", "Grep", "Bash")
 
 # 写工具黑名单。工具层直接不授予,shell 层再拦重定向等旁路。
 _WRITE_TOOLS: tuple[str, ...] = ("Write", "Edit", "SkillRun")

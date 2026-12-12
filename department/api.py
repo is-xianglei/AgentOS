@@ -2,7 +2,7 @@ from typing import cast
 
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from department import service as department_scripts
@@ -36,13 +36,13 @@ async def create_department(
     workspace_id: int,
     payload: DepartmentCreateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    department = await uow.write(
-        department_scripts.create_department, workspace_id, current_user.id, payload
+    department = await department_scripts.create_department(
+        db, workspace_id, current_user.id, payload
     )
     return ok(department, request)
 
@@ -55,13 +55,13 @@ async def create_department(
 async def list_departments(
     workspace_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await uow.read(
-        department_scripts.list_departments, workspace_id, current_user.id
+    departments = await department_scripts.list_departments(
+        db, workspace_id, current_user.id
     )
     return ok(departments, request)
 
@@ -74,12 +74,12 @@ async def list_departments(
 async def get_department_tree(
     workspace_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    tree = await uow.read(department_scripts.read_department_tree, workspace_id, current_user.id)
+    tree = await department_scripts.read_department_tree(db, workspace_id, current_user.id)
     return ok(tree, request)
 
 
@@ -92,13 +92,13 @@ async def get_department(
     workspace_id: int,
     department_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    department = await uow.read(
-        department_scripts.read_department, workspace_id, department_id, current_user.id
+    department = await department_scripts.read_department(
+        db, workspace_id, department_id, current_user.id
     )
     return ok(department, request)
 
@@ -113,9 +113,9 @@ async def update_department(
     department_id: int,
     payload: DepartmentUpdateRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
     # 只传客户端显式提交的字段，显式提交 null 的可空字段会被清空。
@@ -123,8 +123,8 @@ async def update_department(
         DepartmentUpdateFields,
         payload.model_dump(exclude_unset=True),
     )
-    department = await uow.write(
-        department_scripts.update_department,
+    department = await department_scripts.update_department(
+        db,
         workspace_id,
         department_id,
         current_user.id,
@@ -142,13 +142,13 @@ async def delete_department(
     workspace_id: int,
     department_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    await uow.write(
-        department_scripts.delete_department, workspace_id, department_id, current_user.id
+    await department_scripts.delete_department(
+        db, workspace_id, department_id, current_user.id
     )
     return ok(DepartmentDeleteResult(deleted=True), request)
 
@@ -162,13 +162,13 @@ async def list_department_ancestors(
     workspace_id: int,
     department_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await uow.read(
-        department_scripts.list_ancestors, workspace_id, department_id, current_user.id
+    departments = await department_scripts.list_ancestors(
+        db, workspace_id, department_id, current_user.id
     )
     return ok(departments, request)
 
@@ -182,13 +182,13 @@ async def list_department_descendants(
     workspace_id: int,
     department_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await uow.read(
-        department_scripts.list_descendants, workspace_id, department_id, current_user.id
+    departments = await department_scripts.list_descendants(
+        db, workspace_id, department_id, current_user.id
     )
     return ok(departments, request)
 
@@ -202,14 +202,14 @@ async def list_department_members(
     workspace_id: int,
     department_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
     include_descendants: bool = Query(default=False, description="是否包含子孙部门成员"),
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    members = await uow.read(
-        department_scripts.list_department_members,
+    members = await department_scripts.list_department_members(
+        db,
         workspace_id,
         department_id,
         current_user.id,
@@ -228,13 +228,13 @@ async def set_member_department(
     user_id: int,
     payload: DepartmentSetMemberRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    member = await uow.write(
-        department_scripts.set_member_department,
+    member = await department_scripts.set_member_department(
+        db,
         workspace_id,
         user_id,
         current_user.id,

@@ -7,8 +7,8 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
-    BigInteger,
     Boolean,
+    BigInteger,
     CheckConstraint,
     ForeignKey,
     Index,
@@ -122,7 +122,7 @@ class WorkflowAgentRecord(Base):
 
 
 class WorkflowTurnRecord(Base):
-    """Workflow 回合的编排状态（docs/short-transaction-design.md §13.1）：冻结的成员计划、已落库的路由决策与汇总输入。
+    """Workflow 回合的编排状态：冻结的成员计划、已落库的路由决策与汇总输入。
 
     一个回合一行，在执行体开头冻结计划时建出；成员的结果在 subagent_runs（父调用是本回合的成员步骤），
     这里不重复存。续跑按冻结的计划与已落库的决策继续，不重新读 Workflow 定义、不重新路由。
@@ -175,5 +175,5 @@ class WorkflowTurnRecord(Base):
     stream_offset: Mapped[int | None] = mapped_column(
         BigInteger,
         nullable=True,
-        comment="最近一次编排步骤落库时事件流已折叠到的offset(续跑水位)",
+        comment="最近一次编排步骤落库时事件流已折叠到的offset（续跑水位）",
     )

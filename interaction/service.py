@@ -1,11 +1,11 @@
-"""人工交互域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的读脚本。"""
+"""人工交互域的数据层；模块末尾是 HTTP 接口经 AsyncSession 的 read 执行的读取操作。"""
 
 import json
 from typing import Any
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from interaction.models import (
@@ -29,11 +29,11 @@ _CLOSED_REQUEST_MESSAGES = {
 
 
 class InteractionService:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = InteractionRepository(db)
 
-    def create_suspension_with_requests(
+    async def create_suspension_with_requests(
         self,
         session_id: int,
         turn_id: UUID,
@@ -45,7 +45,7 @@ class InteractionService:
         if len(requests) != 1:
             raise AgentException.message("顺序运行暂停点每次必须且只能创建一个交互请求")
 
-        suspension, request = self.create_suspension_with_request(
+        suspension, request = await self.create_suspension_with_request(
             session_id,
             turn_id,
             continuation_payload,
@@ -54,7 +54,7 @@ class InteractionService:
         )
         return suspension, [request]
 
-    def create_suspension_with_request(
+    async def create_suspension_with_request(
         self,
         session_id: int,
         turn_id: UUID,
@@ -63,25 +63,25 @@ class InteractionService:
         request: InteractionRequestCreate,
     ) -> tuple[RuntimeSuspensionRecord, InteractionRequestRecord]:
         """原子创建暂停点及单个交互请求，提交由调用方事务边界负责。"""
-        session = SessionService(self.db).get_required(session_id)
-        turn = SessionService(self.db).get_turn_required(turn_id)
+        session = await SessionService(self.db).get_required(session_id)
+        turn = await SessionService(self.db).get_turn_required(turn_id)
         if turn.session_id != session.id:
             raise AgentException.message("交互轮次不属于指定会话")
 
-        existing = self.repo.get_active_suspension_for_update(session_id)
+        existing = await self.repo.get_active_suspension_for_update(session_id)
         if existing is not None:
             raise AgentException.message(
                 "会话已有未完成的人工交互",
                 {"suspension_id": str(existing.id), "status": existing.status},
             )
 
-        suspension = self.repo.create_suspension(
+        suspension = await self.repo.create_suspension(
             session_id,
             turn_id,
             dict(continuation_payload),
             dict(resolution_policy),
         )
-        request_record = self.repo.create_request(
+        request_record = await self.repo.create_request(
             suspension,
             kind=request.kind,
             request_payload=dict(request.request_payload),
@@ -92,12 +92,12 @@ class InteractionService:
         )
         return suspension, request_record
 
-    def get_pending(
+    async def get_pending(
         self, session_id: int
     ) -> tuple[RuntimeSuspensionRecord, list[InteractionRequestRecord]] | None:
         """查询会话当前可响应的暂停点和待处理请求。"""
-        SessionService(self.db).get_required(session_id)
-        suspension = self.repo.get_pending_by_session(session_id)
+        await SessionService(self.db).get_required(session_id)
+        suspension = await self.repo.get_pending_by_session(session_id)
         if suspension is None:
             return None
         # pending 时只返回还没回答的请求；resuming 时返回全部请求，便于客户端展示已提交的回答。
@@ -107,9 +107,9 @@ class InteractionService:
             requests = list(suspension.requests)
         return suspension, requests
 
-    def get_pending_response(self, session_id: int) -> PendingInteractionResponse | None:
+    async def get_pending_response(self, session_id: int) -> PendingInteractionResponse | None:
         """get_pending 的响应 Schema 版本，没有进行中的暂停点时返回 None。"""
-        pending = self.get_pending(session_id)
+        pending = await self.get_pending(session_id)
         if pending is None:
             return None
         suspension, requests = pending
@@ -118,54 +118,54 @@ class InteractionService:
             requests=requests,
         )
 
-    def get_request_required(
+    async def get_request_required(
         self,
         request_id: UUID,
         *,
         session_id: int | None = None,
     ) -> InteractionRequestRecord:
         """查询交互请求；指定 session_id 时，不属于该会话的请求按不存在处理。"""
-        request = self.repo.get_request(request_id)
+        request = await self.repo.get_request(request_id)
         if request is None or (session_id is not None and request.session_id != session_id):
             raise AgentException.message("人工交互请求不存在")
         return request
 
-    def get_suspension_required(
+    async def get_suspension_required(
         self,
         suspension_id: UUID,
         *,
         session_id: int | None = None,
     ) -> RuntimeSuspensionRecord:
         """查询暂停点；指定 session_id 时，不属于该会话的暂停点按不存在处理。"""
-        suspension = self.repo.get_suspension(suspension_id)
+        suspension = await self.repo.get_suspension(suspension_id)
         if suspension is None or (
             session_id is not None and suspension.session_id != session_id
         ):
             raise AgentException.message("运行暂停点不存在")
         return suspension
 
-    def lock_suspension_required(
+    async def lock_suspension_required(
         self,
         suspension_id: UUID,
         *,
         session_id: int | None = None,
     ) -> RuntimeSuspensionRecord:
         """锁定并刷新暂停点，保证同一 continuation 只有一个恢复者应用。"""
-        suspension = self.repo.get_suspension_for_update(suspension_id)
+        suspension = await self.repo.get_suspension_for_update(suspension_id)
         if suspension is None or (
             session_id is not None and suspension.session_id != session_id
         ):
             raise AgentException.message("运行暂停点不存在")
         return suspension
 
-    def continue_suspension_with_request(
+    async def continue_suspension_with_request(
         self,
         suspension_id: UUID,
         continuation_payload: dict[str, Any],
         request: InteractionRequestCreate,
     ) -> tuple[RuntimeSuspensionRecord, InteractionRequestRecord]:
         """在同一 continuation 中追加下一项顺序交互，暂停点从 resuming 回到 pending。"""
-        suspension = self.repo.get_suspension_for_update(suspension_id)
+        suspension = await self.repo.get_suspension_for_update(suspension_id)
         if suspension is None:
             raise AgentException.message("运行暂停点不存在")
         if suspension.status != "resuming":
@@ -173,17 +173,17 @@ class InteractionService:
                 "只有恢复中的暂停点可以追加交互请求",
                 {"status": suspension.status},
             )
-        if self.repo.count_pending_requests(suspension.id) != 0:
+        if await self.repo.count_pending_requests(suspension.id) != 0:
             raise AgentException.message("运行暂停点仍有未处理的交互请求")
 
         # 序号按已有请求数递增；暂停点行锁保证不会并发分配出相同序号。
-        existing_requests = self.repo.list_requests(
+        existing_requests = await self.repo.list_requests(
             suspension.id,
             for_update=True,
         )
         next_sequence = len(existing_requests) + 1
-        self.repo.update_continuation(suspension, dict(continuation_payload))
-        record = self.repo.create_request(
+        await self.repo.update_continuation(suspension, dict(continuation_payload))
+        record = await self.repo.create_request(
             suspension,
             kind=request.kind,
             request_payload=dict(request.request_payload),
@@ -192,31 +192,31 @@ class InteractionService:
             schema_version=request.schema_version,
             sequence=next_sequence,
         )
-        self.repo.update_suspension_status(suspension, "pending")
+        await self.repo.update_suspension_status(suspension, "pending")
         return suspension, record
 
-    def decide(
+    async def decide(
         self,
         request: InteractionRequestRecord,
         suspension: RuntimeSuspensionRecord,
         response_payload: dict[str, Any],
         responded_by: int | None,
     ) -> bool:
-        """记录用户的决定（docs/short-transaction-design.md §11.2），首个有效决定生效。
+        """记录用户的决定，首个有效决定生效。
 
         response_payload 须已经 normalize_response 规范化；调用方已按「轮次行 → 暂停点行」加锁。
         返回 True 表示本次决定生效（暂停点下的请求都已回答时进入 resuming）；同一请求已用相同响应决定过时返回
         False（幂等重放，什么都不改）；用不同响应决定过时 409；请求已取消或失效时 409（什么都不改）。
         """
-        if self.repo.resolve_pending_request(request.id, response_payload, responded_by):
+        if await self.repo.resolve_pending_request(request.id, response_payload, responded_by):
             if suspension.status != "pending":
                 raise AgentException.message(
                     "人工交互请求已处理或已失效", {"suspension_status": suspension.status}
                 )
-            if self.repo.count_pending_requests(suspension.id) == 0:
-                self.repo.update_suspension_status(suspension, "resuming")
+            if await self.repo.count_pending_requests(suspension.id) == 0:
+                await self.repo.update_suspension_status(suspension, "resuming")
             return True
-        current = self.repo.refresh_request(request.id)
+        current = await self.repo.refresh_request(request.id)
         if current is None:
             raise AgentException.message("人工交互请求已处理或已失效", {"request_status": None})
         if current.status in _CLOSED_REQUEST_MESSAGES:
@@ -231,32 +231,32 @@ class InteractionService:
             raise AgentException.message("人工交互请求已使用不同响应处理", status_code=409)
         return False
 
-    def update_continuation(
+    async def update_continuation(
         self, suspension: RuntimeSuspensionRecord, continuation_payload: dict[str, Any]
     ) -> RuntimeSuspensionRecord:
         """改写暂停点冻结的续跑状态（批准时改了参数，执行体按审批后的入参执行）。调用方已锁住暂停点行。"""
-        return self.repo.update_continuation(suspension, dict(continuation_payload))
+        return await self.repo.update_continuation(suspension, dict(continuation_payload))
 
-    def resuming_suspension(self, turn_id: UUID) -> RuntimeSuspensionRecord | None:
+    async def resuming_suspension(self, turn_id: UUID) -> RuntimeSuspensionRecord | None:
         """轮次已决定、待接着执行本批工具的暂停点（resuming）；没有时返回 None。"""
-        return self.repo.get_turn_suspension(turn_id, ("resuming",))
+        return await self.repo.get_turn_suspension(turn_id, ("resuming",))
 
-    def waiting_suspension(self, turn_id: UUID) -> RuntimeSuspensionRecord:
-        """等人的轮次正在等的暂停点（pending）。挂起脚本在同一事务里写暂停点与轮次状态，等人的轮次一定有它，
+    async def waiting_suspension(self, turn_id: UUID) -> RuntimeSuspensionRecord:
+        """等人的轮次正在等的暂停点（pending）。挂起操作在同一事务里写暂停点与轮次状态，等人的轮次一定有它，
         查不到即数据不一致。"""
-        suspension = self.repo.get_turn_suspension(turn_id, ("pending",))
+        suspension = await self.repo.get_turn_suspension(turn_id, ("pending",))
         if suspension is None:
             raise AgentException.message(
                 "等待人工交互的轮次缺少运行暂停点", {"turn_id": str(turn_id)}
             )
         return suspension
 
-    def end_turn_suspensions(self, turn_id: UUID) -> None:
+    async def end_turn_suspensions(self, turn_id: UUID) -> None:
         """轮次走到终态时，它还没完结的暂停点（等人或已决定还没执行完）改为 failed，未回答的请求失效：
         续跑状态再也不会被执行，会话之后的挂起不被它挡住。"""
-        self.repo.end_open_suspensions(turn_id, "failed")
+        await self.repo.end_open_suspensions(turn_id, "failed")
 
-    def cancel_suspension(
+    async def cancel_suspension(
         self,
         suspension_id: UUID,
         responded_by: int | None = None,
@@ -264,7 +264,7 @@ class InteractionService:
         session_id: int | None = None,
     ) -> tuple[RuntimeSuspensionRecord, list[InteractionRequestRecord]]:
         """取消暂停点，并把其中尚未回答的请求一并取消。"""
-        suspension = self.repo.get_suspension_for_update(suspension_id)
+        suspension = await self.repo.get_suspension_for_update(suspension_id)
         if suspension is None:
             raise AgentException.message("运行暂停点不存在")
         if session_id is not None and suspension.session_id != session_id:
@@ -272,25 +272,25 @@ class InteractionService:
         if suspension.status not in {"pending", "resuming"}:
             raise AgentException.message("运行暂停点已进入终态")
 
-        requests = self.repo.list_requests(
+        requests = await self.repo.list_requests(
             suspension.id,
             for_update=True,
         )
         for request in requests:
             if request.status == "pending":
-                self.repo.cancel_request(request, responded_by)
-        suspension = self.repo.update_suspension_status(
+                await self.repo.cancel_request(request, responded_by)
+        suspension = await self.repo.update_suspension_status(
             suspension,
             "cancelled",
             terminal=True,
         )
         return suspension, requests
 
-    def mark_suspension_resolved(
+    async def mark_suspension_resolved(
         self, suspension_id: UUID
     ) -> RuntimeSuspensionRecord:
         """运行时成功恢复并持久化 continuation 后，将暂停点置为 resolved。"""
-        suspension = self.repo.get_suspension_for_update(suspension_id)
+        suspension = await self.repo.get_suspension_for_update(suspension_id)
         if suspension is None:
             raise AgentException.message("运行暂停点不存在")
         if suspension.status != "resuming":
@@ -298,7 +298,7 @@ class InteractionService:
                 "只有恢复中的暂停点可以标记为已解决",
                 {"status": suspension.status},
             )
-        return self.repo.update_suspension_status(
+        return await self.repo.update_suspension_status(
             suspension,
             "resolved",
             terminal=True,
@@ -355,11 +355,11 @@ class InteractionService:
         return normalized
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
-def check_session_access(
-    db: Session,
+async def check_session_access(
+    db: AsyncSession,
     session_id: int,
     user_id: int,
     workspace_id: int,
@@ -368,23 +368,23 @@ def check_session_access(
 ) -> None:
     """校验当前用户对会话的读或写权限，无权限时 403；人工交互接口的文案与会话接口不同，在这里单写。"""
     sessions = SessionService(db)
-    session = sessions.get_required(session_id)
+    session = await sessions.get_required(session_id)
     if write:
-        allowed = sessions.check_write_access(session, user_id, workspace_id)
+        allowed = await sessions.check_write_access(session, user_id, workspace_id)
         message = "无权限修改该会话"
     else:
-        allowed = sessions.check_access(session, user_id, workspace_id)
+        allowed = await sessions.check_access(session, user_id, workspace_id)
         message = "无权限访问该会话"
     if not allowed:
         raise AgentException.message(message, status_code=403)
 
 
-def read_pending_interaction(
-    db: Session,
+async def read_pending_interaction(
+    db: AsyncSession,
     session_id: int,
     user_id: int,
     workspace_id: int,
 ) -> PendingInteractionResponse | None:
     """可读会话里进行中的暂停点与请求；没有时为 None。"""
-    check_session_access(db, session_id, user_id, workspace_id)
-    return InteractionService(db).get_pending_response(session_id)
+    await check_session_access(db, session_id, user_id, workspace_id)
+    return await InteractionService(db).get_pending_response(session_id)

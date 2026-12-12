@@ -4,15 +4,18 @@
 工具清单走 SDK 按授权分区隔离的响应缓存；缓存过期后重新拉取失败时，沿用进程内最近一次成功的清单，
 同时记一条 unavailable fault。命名、过滤、审批推导都在每回合现算，不进缓存。
 OAuth server：没有当前用户的有效 token 或刷新失败时本回合缺席，记一条 auth_required fault（不带授权地址）；
-离过期不到 refresh_skew 加 0～30 秒抖动就先刷新；列成功后把工具元数据回写到快照（独立短事务）。
+离过期不到 refresh_skew 加 0～30 秒抖动就先刷新；列成功后把工具元数据回写到快照（独立数据库事务）。
 """
 
 import asyncio
 import json
 import logging
+from weakref import WeakKeyDictionary
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from mcp import Client
 from mcp.shared.inbound import find_invalid_x_mcp_header
@@ -184,14 +187,17 @@ class McpToolProvider(ScopedToolProvider):
         self._runtime = runtime
         self._servers = servers
         self._limits = limits
+        self._session_locks: WeakKeyDictionary[AsyncSession, asyncio.Lock] = WeakKeyDictionary()
 
     @property
     def name(self) -> str:
         return "mcp"
 
-    async def list_tools(self, scope: ToolScope) -> ScopedTools:
-        entries = list(await self._servers.list_servers(scope))
-        results = await asyncio.gather(*(self._list_server(entry, scope) for entry in entries))
+    async def list_tools(self, db: AsyncSession, scope: ToolScope) -> ScopedTools:
+        entries = list(await self._servers.list_servers(db, scope))
+        results = await asyncio.gather(
+            *(self._list_server(db, entry, scope) for entry in entries)
+        )
         tools = [tool for result in results for tool in result.tools]
         faults = [fault for result in results for fault in result.faults]
         return ScopedTools(
@@ -199,7 +205,9 @@ class McpToolProvider(ScopedToolProvider):
             faults=tuple(faults),
         )
 
-    async def _list_server(self, entry: McpServerEntry, scope: ToolScope) -> _ServerTools:
+    async def _list_server(
+        self, db: AsyncSession, entry: McpServerEntry, scope: ToolScope
+    ) -> _ServerTools:
         """列一个 server：单独限时，任何失败都只换成一条 fault，不影响其他 server。"""
         config = entry.config
         context = self._log_context(config, scope)
@@ -219,7 +227,10 @@ class McpToolProvider(ScopedToolProvider):
             logger.error("MCP server 配置与回合身份不符，已跳过：%s", exc.message, extra=context)
             return _ServerTools(tools=(), faults=(_fault(config, "invalid", exc.message),))
         if config.auth_type is McpAuthType.OAUTH:
-            return await self._list_oauth_server(entry, scope, partition, key, context)
+            async with self._session_lock(db):
+                return await self._list_oauth_server(
+                    db, entry, scope, partition, key, context
+                )
         fault: ToolSourceFault | None = None
         try:
             async with asyncio.timeout(self._limits.list_timeout):
@@ -249,6 +260,7 @@ class McpToolProvider(ScopedToolProvider):
 
     async def _list_oauth_server(
         self,
+        db: AsyncSession,
         entry: McpServerEntry,
         scope: ToolScope,
         partition: str,
@@ -271,14 +283,14 @@ class McpToolProvider(ScopedToolProvider):
                     raise McpAuthRequired("没有授权")
                 cell.seed(entry.oauth_token)
                 skew = oauth.settings.refresh_skew_seconds + oauth.settings.jitter()
-                await cell.refresh_if_expiring(skew)
+                await cell.refresh_if_expiring(db, skew)
                 with track_auth() as outcome:
                     try:
                         async with self._runtime.connection(
                             config,
                             None,
                             partition=partition,
-                            auth=McpTokenAuth(cell),
+                            auth=McpTokenAuth(cell, db),
                         ) as lease:
                             raw = tuple(await lease.run(list_all_tools(lease.client)))
                     except Exception:
@@ -308,7 +320,7 @@ class McpToolProvider(ScopedToolProvider):
             built = self._build_tools(entry, stale, context)
             return _ServerTools(tools=built.tools, faults=(*built.faults, fault))
         summaries = summarize_tools(raw, max_schema_bytes=self._limits.max_schema_bytes)
-        await self._runtime.oauth.record_snapshot(config, tuple(summaries))
+        await self._runtime.oauth.record_snapshot(db, config, tuple(summaries))
         return self._build_tools(entry, raw, context)
 
     def _list_fault(
@@ -415,10 +427,14 @@ class McpToolProvider(ScopedToolProvider):
         """用回合的可信身份重新算授权分区、借连接，再发 tools/call；超时从借到连接后开始计。"""
         if ctx.workspace_id is None or ctx.user_id is None:
             raise McpConnectFailed("缺少调用身份", retryable=False)
+        db = ctx.require_db()
         config = entry.config
         partition = auth_partition(config, workspace_id=ctx.workspace_id, user_id=ctx.user_id)
         if config.auth_type is McpAuthType.OAUTH:
-            return await self._call_oauth(entry, ref, arguments, ctx.user_id, partition, timeout)
+            async with self._session_lock(db):
+                return await self._call_oauth(
+                    db, entry, ref, arguments, ctx.user_id, partition, timeout
+                )
         async with self._runtime.connection(config, entry.secret, partition=partition) as lease:
             # SDK 的读超时到期后按传输方式通知 server 取消（HTTP 关闭响应流）。
             return await lease.run(
@@ -427,6 +443,7 @@ class McpToolProvider(ScopedToolProvider):
 
     async def _call_oauth(
         self,
+        db: AsyncSession,
         entry: McpServerEntry,
         ref: McpToolRef,
         arguments: dict[str, Any],
@@ -445,7 +462,7 @@ class McpToolProvider(ScopedToolProvider):
                     config,
                     None,
                     partition=partition,
-                    auth=McpTokenAuth(cell),
+                    auth=McpTokenAuth(cell, db),
                 ) as lease:
                     result = await lease.run(
                         lease.client.call_tool(
@@ -456,20 +473,30 @@ class McpToolProvider(ScopedToolProvider):
                     )
             except Exception:
                 if outcome.auth_required:
-                    await self._expire(entry, user_id, outcome)
+                    await self._expire(db, entry, user_id, outcome)
                     raise _auth_error(outcome) from None
                 raise
             if outcome.auth_required:
-                await self._expire(entry, user_id, outcome)
+                await self._expire(db, entry, user_id, outcome)
                 raise _auth_error(outcome)
             return result
 
-    async def _expire(self, entry: McpServerEntry, user_id: int, outcome: AuthOutcome) -> None:
+    async def _expire(
+        self, db: AsyncSession, entry: McpServerEntry, user_id: int, outcome: AuthOutcome
+    ) -> None:
         """401 且刷新失败：把这份 token 标记为失效（库里已被别处换掉就不动）；scope 不足不标记。"""
         if outcome.insufficient_scope or outcome.token is None:
             return
-        await self._runtime.oauth.invalidate(entry.config, user_id, outcome.token)
+        await self._runtime.oauth.invalidate(db, entry.config, user_id, outcome.token)
         self._runtime.oauth.forget_user(entry.config.require_id(), user_id)
+
+    def _session_lock(self, db: AsyncSession) -> asyncio.Lock:
+        """同一会话上的并发 OAuth 请求串行访问，避免并发操作 AsyncSession。"""
+        lock = self._session_locks.get(db)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[db] = lock
+        return lock
 
     @staticmethod
     def _log_context(config: McpServerConfig, scope: ToolScope) -> dict[str, Any]:

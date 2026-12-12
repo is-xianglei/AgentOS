@@ -1,54 +1,49 @@
-"""工具执行的动作层：执行身份、执行编排与统一工具网关（docs/short-transaction-design.md §3.1、§7.3）。
+"""工具执行的动作层：执行身份、执行编排与统一工具网关。
 
-``ToolSet`` 只表示某个运行时可见的工具集合，``ToolExecutor`` 负责能力检查、Hook 与实际执行，
-调用记录与事务型工具的写入落在哪个工作单元里由调用方给的 ``CallBinding`` 决定：lead、子代理、队友共用
-runtime/calls.py 的 RunCalls，每个落库动作是一个工作单元——意图、事务外执行、结果三段（工具效果账本）；
-事务型工具的意图、业务写入与结果同一次提交。
-``ToolGateway`` 把 profile、可信身份和这两个对象绑定成一个不可绕过的运行时入口，避免主 Agent、SubAgent 和
+``ToolSet`` 只表示某个运行时可见的工具集合，``ToolExecutor`` 负责能力检查、Hook 与实际执行。
+调用记录与工具服务共用调用方提供的异步数据库会话。
+``ToolGateway`` 把 profile、可信身份和这个对象绑定成一个不可绕过的运行时入口，避免主 Agent、SubAgent 和
 Workflow 节点各自拼接执行参数。
 """
 
+import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.errors import AgentException, LeaseLostError
+from core.errors import AgentException
 from core.event_bus import RunBus
 from core.events import ORCHESTRATOR_ACTOR, Actor
 from harness.app.ports import SubAgentLauncher
 from harness.app.sandbox_port import SessionSandbox
 from harness.app.tool_set import ToolSet
-from harness.app.uow_port import RunFence, UnitOfWork
 from harness.domain.review import check_capability
 from harness.domain.tool import (
     ScopedGrant,
-    ScriptReader,
     ShellAccess,
+    WakeSink,
     ToolCallKey,
     ToolContext,
     ToolOutput,
     ToolProfile,
-    TransactionalTool,
 )
 from hooks import HookContext, HookEvent, get_hook_registry
 from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
-# 按执行的事件出口构造属于该执行的工作单元网关，由组装根提供。
-type UnitOfWorkFactory = Callable[[RunBus], UnitOfWork]
-
 
 class CallLedger(Protocol):
-    """一次工具调用的落库方式：调用记录与结果写在哪些工作单元里，事务型工具在哪个工作单元里执行。
+    """一次工具调用的落库方式：调用记录与结果写在哪里、重放语义由谁决定。
 
-    ToolExecutor 只按调用的阶段调它；记录与结果写到哪张表、几次提交由实现决定。
+    ToolExecutor 只按调用的阶段调它；记录与结果落到哪张表、几次提交由实现决定。
     """
 
     async def reject(self, tool_name: str, input_args: dict[str, Any], message: str) -> None:
@@ -56,30 +51,15 @@ class CallLedger(Protocol):
         ...
 
     async def start(self, tool_name: str, input_args: dict[str, Any]) -> object:
-        """I/O 型工具开始执行前记意图（running），返回交给 fail / finish 的句柄。"""
+        """工具开始执行前记意图（running），返回交给 fail / finish 的句柄。"""
         ...
 
     async def fail(self, ref: object, message: str) -> None:
-        """I/O 型工具执行抛错。"""
+        """工具执行抛错。"""
         ...
 
     async def finish(self, ref: object, output: ToolOutput) -> None:
-        """I/O 型工具执行完毕：按结果收尾。"""
-        ...
-
-    async def settle(self, tool_name: str, input_args: dict[str, Any], output: ToolOutput) -> None:
-        """事务型工具没走到写入（入参不合法）：记一条已完成的调用。"""
-        ...
-
-    async def apply(
-        self,
-        tool: TransactionalTool,
-        args: BaseModel,
-        ctx: ToolContext,
-        tool_name: str,
-        input_args: dict[str, Any],
-    ) -> ToolOutput:
-        """事务型工具：业务写入在工作单元里执行并提交；抛错时自己记下失败再重抛。"""
+        """工具执行完毕：按结果收尾。"""
         ...
 
 
@@ -101,13 +81,16 @@ class CallSite:
 
 
 class CallBinding(Protocol):
-    """工具网关与它所属执行的绑定：读库入口、本执行写库的围栏、调用的账本键与每次调用的落库方式。"""
+    """工具网关与它所属执行的绑定：唤醒出口、调用账本键与每次调用的落库方式。"""
 
     @property
-    def read(self) -> ScriptReader | None: ...
+    def wake(self) -> WakeSink | None:
+        """写入提交之后把唤醒提示交给调度器的出口；没有绑定执行时为 None。"""
+        ...
 
-    def fence(self) -> RunFence | None:
-        """本执行写库的围栏，放进工具上下文交给子运行（Agent 工具，§13.1）。"""
+    @property
+    def db(self) -> AsyncSession:
+        """本执行持有的数据库会话，工具与调用记录共用。"""
         ...
 
     def key_of(self, tool_use_id: str) -> ToolCallKey | None:
@@ -127,7 +110,7 @@ class CallBinding(Protocol):
         tmp_root: Path | None,
         call: ToolCallKey | None,
     ) -> SessionSandbox | None:
-        """这次调用的会话沙箱门面（命令登记经本执行的网关、带本执行的围栏）；执行没有沙箱入口时为 None。"""
+        """这次调用的会话沙箱门面（命令登记经本执行的事务、带本执行的围栏）；执行没有沙箱入口时为 None。"""
         ...
 
 
@@ -185,7 +168,7 @@ def _principal_from_actor(actor: Actor) -> str:
 class ToolExecutor:
     """一次工具执行的编排：能力检查、PreToolUse / PostToolUse Hook、调用工具；落库经调用方给的 CallLedger。
 
-    事务型工具交给 ledger 在工作单元里执行，I/O 型工具在事务之外执行。
+    工具与本次执行共用 ``ToolContext.db``，事务边界由调用方管理。
     """
 
     def __init__(self, registry: ToolSet, policy_source: ToolSet):
@@ -198,12 +181,13 @@ class ToolExecutor:
 
     async def run(
         self,
+        db: AsyncSession,
         session_id: int,
         tool_name: str,
         input_args: dict[str, Any],
         *,
         ledger: CallLedger,
-        read: ScriptReader | None,
+        wake: WakeSink | None = None,
         bus: RunBus | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
@@ -218,7 +202,6 @@ class ToolExecutor:
         round_tool_names: frozenset[str] | None = None,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
-        fence: RunFence | None = None,
         call: ToolCallKey | None = None,
         sandbox: SessionSandbox | None = None,
     ) -> ToolOutput:
@@ -226,12 +209,12 @@ class ToolExecutor:
 
         这里是三类 actor(orchestrator / subagent / teammate)工具执行的唯一交汇点,
         因此把 PreToolUse / PostToolUse 两个 hook 挂在此处,一处覆盖全部产出者。
-        ledger 决定调用记录与事务型工具的写入落在哪个工作单元里；read 是 I/O 型工具的读库入口，原样放进工具上下文；
-        subagents 是运行时注入的子代理启动器,scoped 是本执行的作用域工具,fence 与 call 是本执行写库的围栏与
-        这次调用的账本键(都放进工具上下文,Agent 工具交给子运行);sandbox 是这次调用的会话沙箱门面。
+        ledger 决定调用记录的落库方式；工具在这次执行开的事务里运行，会话经工具上下文交给它；
+        subagents 是运行时注入的子代理启动器,scoped 是本执行的作用域工具,call 是这次调用的账本键;
+        sandbox 是这次调用的会话沙箱门面。
         能力拒绝与 Hook 拦截的文本以 ToolOutput.ok 返回,与原先回给模型的结果一致。
-        工具自身抛出失租(子运行的写在根运行的围栏上失败)时不记结果、原样上抛:效果是否完整未知,
-        意图保持执行中,由接手者对账或终态脚本收尾。
+        工具自身抛出失租(子运行的写在根运行的检查上失败)时不记结果、原样上抛:效果是否完整未知,
+        意图保持执行中,由接手者对账或终态操作收尾。
         """
         actor = actor or ORCHESTRATOR_ACTOR
         if execution_context is not None:
@@ -309,63 +292,68 @@ class ToolExecutor:
             return ToolOutput.ok(blocked)
 
         # 三态日志只记工具名与结果,不记入参:入参可能含敏感路径、命令或密钥。
-        logger.info(
-            "工具开始执行",
-            extra={
-                "session_id": session_id,
-                "turn_id": str(turn_id),
-                "tool_name": tool_name,
-            },
-        )
+        start_fields = {
+            "session_id": session_id,
+            "turn_id": str(turn_id),
+            "tool_name": tool_name,
+        }
+        logger.info("工具开始执行", extra=start_fields)
         started_at = time.perf_counter()
         ref: object = None
-        # ledger 已接手这次调用的记录（事务型的 apply 自己记失败；I/O 型的记录失败时不再重记）。
+        # ledger 已接手这次调用的记录（记录失败时不再重记，只补一条失败结果）。
         recorded = False
         try:
             tool = self.registry.get(tool_name)
-            ctx = ToolContext(
-                session_id=session_id,
-                bus=bus,
-                turn_id=turn_id,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                principal_name=resolved_principal,
-                profile=resolved_profile,
-                allowed_tool_names=self.registry.names,
-                round_tool_names=round_tool_names,
-                allowed_skill_names=allowed_skill_names,
-                shell_access=shell_access,
-                shell_tmp_root=shell_tmp_root,
-                subagents=subagents,
-                scoped=scoped,
-                read=read,
-                fence=fence,
-                call=call,
-                sandbox=sandbox,
-            )
             recorded = True
-            if isinstance(tool, TransactionalTool):
-                output = await self._apply(ledger, tool, ctx, tool_name, input_args)
-            else:
-                ref = await ledger.start(tool_name, input_args)
+            ref = await ledger.start(tool_name, input_args)
+            # 工具执行、调用记录和回合服务共用本次执行的异步会话。
+            try:
+                ctx = ToolContext(
+                    session_id=session_id,
+                    db=db,
+                    bus=bus,
+                    turn_id=turn_id,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    principal_name=resolved_principal,
+                    profile=resolved_profile,
+                    allowed_tool_names=self.registry.names,
+                    round_tool_names=round_tool_names,
+                    allowed_skill_names=allowed_skill_names,
+                    shell_access=shell_access,
+                    shell_tmp_root=shell_tmp_root,
+                    subagents=subagents,
+                    scoped=scoped,
+                    wake=wake,
+                    call=call,
+                    sandbox=sandbox,
+                )
                 output = await tool.execute(input_args, ctx)
-        except LeaseLostError:
-            logger.info(
-                "执行租约已失效，工具执行中止，不记结果",
-                extra={"session_id": session_id, "turn_id": str(turn_id), "tool_name": tool_name},
-            )
-            raise
-        except Exception as exc:
-            # 失败先记日志再落库,避免后续落库或 hook 抛错吞掉现场;不改变原有 raise 时序。
-            logger.exception(
-                "工具执行失败",
-                extra={
+            except AgentException as exc:
+                # 在事务块外捕获：离开块时会话已回滚，工具抛错前的写入不会提交。
+                # 错误文本（含 details，如质量门明细）回给模型，回合继续；账本记为失败。
+                error_fields = {
                     "session_id": session_id,
                     "turn_id": str(turn_id),
                     "tool_name": tool_name,
-                    "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
-                },
-            )
+                    "error_code": exc.error_code,
+                }
+                logger.info("工具返回业务错误，错误文本回给模型", extra=error_fields)
+                payload = {
+                    "error": exc.message,
+                    "error_code": exc.error_code,
+                    "details": exc.details,
+                }
+                output = ToolOutput.error(json.dumps(payload, ensure_ascii=False, default=str))
+        except Exception as exc:
+            # 失败先记日志再落库,避免后续落库或 hook 抛错吞掉现场;不改变原有 raise 时序。
+            fail_fields = {
+                "session_id": session_id,
+                "turn_id": str(turn_id),
+                "tool_name": tool_name,
+                "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
+            }
+            logger.exception("工具执行失败", extra=fail_fields)
             if ref is not None:
                 await ledger.fail(ref, str(exc))
             elif not recorded:
@@ -386,19 +374,17 @@ class ToolExecutor:
             )
             raise
         if ref is not None:
-            # is_error 的结果（如 MCP 的 isError、调用超时）记为失败，失败文本仍原样交给模型；
-            # 文本已由工具自己截断（MCP 按 mcp_max_output_chars）。内置工具不会返回 is_error。
+            # is_error 的结果记为失败，文本仍原样交给模型。除 MCP 的 isError、调用超时外，
+            # 内置工具也会因入参校验失败返回 is_error。文本已由工具自己截断（MCP 按 mcp_max_output_chars）。
             await ledger.finish(ref, output)
-        logger.info(
-            "工具执行完成",
-            extra={
-                "session_id": session_id,
-                "turn_id": str(turn_id),
-                "tool_name": tool_name,
-                "status": "error" if output.is_error else "success",
-                "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
-            },
-        )
+        done_fields = {
+            "session_id": session_id,
+            "turn_id": str(turn_id),
+            "tool_name": tool_name,
+            "status": "error" if output.is_error else "success",
+            "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        }
+        logger.info("工具执行完成", extra=done_fields)
 
         # PostToolUse:观察副作用 / 检查输出(返回值不改写结果,只做观测与副作用)。
         await hooks.trigger(
@@ -415,23 +401,6 @@ class ToolExecutor:
         )
         return output
 
-    @staticmethod
-    async def _apply(
-        ledger: CallLedger,
-        tool: TransactionalTool,
-        ctx: ToolContext,
-        tool_name: str,
-        input_args: dict[str, Any],
-    ) -> ToolOutput:
-        """事务型工具：入参不合法时不写入，错误文本作为结果回给模型（与 I/O 型一致）。"""
-        args = tool.parse_arguments(input_args)
-        if isinstance(args, str):
-            output = ToolOutput.ok(args)
-            await ledger.settle(tool_name, input_args, output)
-            return output
-        return await ledger.apply(tool, args, ctx, tool_name, input_args)
-
-
 @dataclass
 class ToolGateway:
     """一个执行身份对应的工具网关。
@@ -440,8 +409,8 @@ class ToolGateway:
     profile 再传给 ``ToolExecutor``，因此即使调用方持有旧的工具名，也会在执行层
     再次经过策略检查。``policies`` 是本回合按名查策略的策略全集（不按可见集裁剪），
     构造期裁剪与执行层兜底都查它。``subagents`` 是运行时注入的子代理启动器，``scoped`` 是本执行的
-    作用域工具，两者都随每次执行放进工具上下文，供 Agent 工具交给子执行。``binding`` 决定调用记录与
-    事务型工具的写入落在哪个事务里，None 表示网关没有绑定执行（只做裁剪与校验），执行时抛中文异常。
+    作用域工具，两者都随每次执行放进工具上下文，供 Agent 工具交给子执行。``binding`` 决定调用记录落在
+    哪里，None 表示网关没有绑定执行（只做裁剪与校验），执行时抛中文异常。
     """
 
     binding: CallBinding | None
@@ -656,11 +625,12 @@ class ToolGateway:
             )
         )
         return await self.executor.run(
-            session_id,
-            tool_name,
-            input_args,
+            db=binding.db,
+            session_id=session_id,
+            tool_name=tool_name,
+            input_args=input_args,
             ledger=ledger,
-            read=binding.read,
+            wake=binding.wake,
             bus=bus,
             actor=actor,
             turn_id=turn_id,
@@ -677,7 +647,6 @@ class ToolGateway:
             round_tool_names=round_tool_names,
             subagents=self.subagents,
             scoped=self.scoped,
-            fence=binding.fence(),
             call=call,
             sandbox=binding.sandbox(
                 session_id=session_id,

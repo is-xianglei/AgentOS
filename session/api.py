@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, UnitOfWorkDep, get_agent_service
+from api.deps import CurrentUser, CurrentWorkspaceId, get_agent_service, DatabaseSession
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from core.sse import sse_response
@@ -35,21 +35,21 @@ AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
 @router.get("", summary="查询会话列表", response_model=ApiResponse[list[SessionResponse]])
 async def list_sessions(
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    sessions = await uow.read(session_scripts.list_sessions, current_user.id, workspace_id)
+    sessions = await session_scripts.list_sessions(db, current_user.id, workspace_id)
     return ok(sessions, request)
 
 
 @router.post("/messages", summary="发送消息")
 async def send_message(
     payload: SessionSendMessageRequest,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     agent_service: AgentServiceDep,
+    *, db: DatabaseSession,
 ):
     # 链路起点日志：只记提问字符数，正文可能含敏感内容，严禁入日志。
     logger.info(
@@ -67,11 +67,11 @@ async def send_message(
         payload.agent_id is not None or payload.workflow_id is not None
     ):
         raise AgentException.message("同一次请求不能同时指定Team和Agent或Workflow", status_code=400)
-    # 已有会话的写权限与「不能切换 Agent / Workflow / Team」、新会话 Workflow 的前置校验是一个读脚本；
+    # 已有会话的写权限与「不能切换 Agent / Workflow / Team」、新会话 Workflow 的前置校验是一个读取操作；
     # 分发判据是「请求体的 workflow_id 或会话已锁定的 workflow_id」：会话锁定后前端不再带 workflow_id，
     # 只看请求体会让第二轮静默退回普通 Agent 路径且不报错。
-    effective_workflow_id = await uow.read(
-        session_scripts.check_message_target,
+    effective_workflow_id = await session_scripts.check_message_target(
+        db,
         session_scripts.MessageRequest(
             session_id=payload.session_id,
             user_id=current_user.id,
@@ -90,19 +90,20 @@ async def send_message(
     if submitted_option_fields:
         model_options = payload.model_dump(include=submitted_option_fields)
 
-    # 准入(发言入队:建 queued 轮次或注入执行中的轮次,提交并提示调度器)在返回 SSE 前完成:配置错误走普通
-    # JSON 错误响应;执行由调度器认领后在后台进行,与本次连接解耦,客户端断开只停止跟随,不取消执行。
+    # 发言准入在返回 SSE 前完成；后台执行由本进程启动，与本次连接解耦，客户端断开只停止跟随，不取消执行。
     # Agent / Workflow 由 AgentService 分发;新建 Team 会话的定义校验与名单预建也在准入里。
     handle = await agent_service.chat(
+        db,
         payload.session_id,
         payload.content,
+        artifact_ids=payload.artifact_ids,
         agent_id=payload.agent_id,
         workflow_id=effective_workflow_id,
         team_definition_id=payload.team_definition_id,
         model_options=model_options,
         client_input_id=payload.client_input_id,
     )
-    return sse_response(follow_execution(handle, uow.read))
+    return sse_response(follow_execution(handle))
 
 
 @router.get(
@@ -113,12 +114,12 @@ async def send_message(
 async def get_active_turn(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    state = await uow.read(
-        session_scripts.read_active_turn, session_id, current_user.id, workspace_id
+    state = await session_scripts.read_active_turn(
+        db, session_id, current_user.id, workspace_id
     )
     # 会话还没有任何轮次时返回 data=null。
     if state is None:
@@ -137,19 +138,19 @@ async def get_active_turn(
 async def subscribe_turn_events(
     session_id: int,
     turn_id: UUID,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    # 鉴权是一个读脚本，读完事务即结束；SSE 期间请求不持有会话，跟随时的探测各是一次读。
-    await uow.read(
-        session_scripts.check_turn_subscription,
+    # 鉴权是一个读取操作，读完事务即结束；SSE 期间请求不持有会话，跟随时的探测各是一次读。
+    await session_scripts.check_turn_subscription(
+        db,
         session_id,
         turn_id,
         current_user.id,
         workspace_id,
     )
-    return sse_response(subscribe_turn(turn_id, uow.read))
+    return sse_response(subscribe_turn(turn_id))
 
 
 @router.post(
@@ -161,13 +162,13 @@ async def cancel_turn_execution(
     session_id: int,
     turn_id: UUID,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     agent_service: AgentServiceDep,
+    *, db: DatabaseSession,
 ):
-    await uow.read(session_scripts.check_write_access, session_id, current_user.id, workspace_id)
-    termination = await agent_service.cancel_turn(session_id, turn_id)
+    await session_scripts.check_write_access(db, session_id, current_user.id, workspace_id)
+    termination = await agent_service.cancel_turn(db, session_id, turn_id)
     return ok(
         TurnCancelResponse(
             turn_id=termination.turn_id,
@@ -187,12 +188,12 @@ async def cancel_turn_execution(
 async def batch_delete_sessions(
     payload: SessionBatchDeleteRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    deleted = await uow.write(
-        session_scripts.delete_sessions, payload.ids, current_user.id, workspace_id
+    deleted = await session_scripts.delete_sessions(
+        db, payload.ids, current_user.id, workspace_id
     )
     return ok(SessionDeleteResult(deleted=deleted), request)
 
@@ -205,12 +206,12 @@ async def batch_delete_sessions(
 async def list_messages(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    messages = await uow.read(
-        session_scripts.list_session_messages, session_id, current_user.id, workspace_id
+    messages = await session_scripts.list_session_messages(
+        db, session_id, current_user.id, workspace_id
     )
     return ok(messages, request)
 
@@ -223,12 +224,12 @@ async def list_messages(
 async def list_session_turns(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    turns = await uow.read(
-        session_scripts.list_session_turns, session_id, current_user.id, workspace_id
+    turns = await session_scripts.list_session_turns(
+        db, session_id, current_user.id, workspace_id
     )
     return ok(turns, request)
 
@@ -241,12 +242,12 @@ async def list_session_turns(
 async def list_pending_inputs(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    inputs = await uow.read(
-        session_scripts.list_pending_inputs, session_id, current_user.id, workspace_id
+    inputs = await session_scripts.list_pending_inputs(
+        db, session_id, current_user.id, workspace_id
     )
     return ok(inputs, request)
 
@@ -257,12 +258,12 @@ async def list_pending_inputs(
 async def archive_session(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    session = await uow.write(
-        session_scripts.archive_session, session_id, current_user.id, workspace_id
+    session = await session_scripts.archive_session(
+        db, session_id, current_user.id, workspace_id
     )
     return ok(session, request)
 
@@ -272,12 +273,12 @@ async def rename_session(
     session_id: int,
     payload: SessionRenameRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    session = await uow.write(
-        session_scripts.update_session,
+    session = await session_scripts.update_session(
+        db,
         session_id,
         current_user.id,
         workspace_id,
@@ -290,11 +291,11 @@ async def rename_session(
 async def delete_session(
     session_id: int,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    await uow.write(session_scripts.delete_session, session_id, current_user.id, workspace_id)
+    await session_scripts.delete_session(db, session_id, current_user.id, workspace_id)
     return ok(SessionDeleteResult(deleted=1), request)
 
 
@@ -307,11 +308,11 @@ async def share_session(
     session_id: int,
     payload: SessionShareRequest,
     request: Request,
-    uow: UnitOfWorkDep,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
 ):
-    shared = await uow.write(
-        session_scripts.share_session, session_id, current_user.id, workspace_id, payload
+    shared = await session_scripts.share_session(
+        db, session_id, current_user.id, workspace_id, payload
     )
     return ok(shared, request)

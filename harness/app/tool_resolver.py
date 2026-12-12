@@ -9,6 +9,8 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from core.errors import AgentException
 from harness.app.ports import ScopedToolProvider, ScopedTools, ToolSourceFault
 from harness.app.tool_set import ToolSet
@@ -50,11 +52,11 @@ class TurnToolResolver:
         self._sources = tuple(sources)
         self._total_timeout = total_timeout
 
-    async def resolve(self, scope: ToolScope) -> ResolvedScope:
+    async def resolve(self, db: AsyncSession, scope: ToolScope) -> ResolvedScope:
         """并发解析全部来源并合并；作用域工具与平台工具重名属于编码错误，直接抛中文异常。"""
         if not self._sources:
             return ResolvedScope.platform_only(self._platform)
-        results = await self._list_all(scope)
+        results = await self._list_all(db, scope)
         tools: list[Tool] = []
         faults: list[ToolSourceFault] = []
         for result in results:
@@ -75,9 +77,15 @@ class TurnToolResolver:
             faults=tuple(faults),
         )
 
-    async def _list_all(self, scope: ToolScope) -> list[ScopedTools]:
+    async def _list_all(self, db: AsyncSession, scope: ToolScope) -> list[ScopedTools]:
         """按来源顺序返回各来源的结果；失败或超出总时长的来源换成只含一条故障的结果。"""
-        tasks = [asyncio.create_task(source.list_tools(scope)) for source in self._sources]
+        database_lock = asyncio.Lock()
+
+        async def list_source(source: ScopedToolProvider) -> ScopedTools:
+            async with database_lock:
+                return await source.list_tools(db, scope)
+
+        tasks = [asyncio.create_task(list_source(source)) for source in self._sources]
         try:
             await asyncio.wait(tasks, timeout=self._total_timeout)
         finally:

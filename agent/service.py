@@ -1,10 +1,10 @@
-"""自建 Agent 域的数据层；模块末尾是 HTTP 接口经工作单元网关执行的事务脚本。"""
+"""自建 Agent 域的数据层；模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作。"""
 
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.models import AgentRecord
 from agent.repository import AgentRepository, McpBindingRow
@@ -88,13 +88,13 @@ class DelegateCatalogEntry:
 class AgentDefinitionService:
     """Agent 定义、工作区权限和 Tool/Skill 绑定的业务入口。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = AgentRepository(db)
         self.skill_service = SkillService(db)
         self.mcp_server_service = McpServerService(db)
 
-    def create_agent(
+    async def create_agent(
         self,
         *,
         workspace_id: int,
@@ -107,19 +107,19 @@ class AgentDefinitionService:
         tool_ids: list[int],
         skill_ids: list[int],
     ) -> AgentRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        self._require_name_available(workspace_id, name)
-        normalized_tool_ids = ToolCatalogService(self.db).require_bindable_tool_ids(
+        await self._require_write_access(workspace_id, actor_user_id)
+        await self._require_name_available(workspace_id, name)
+        normalized_tool_ids = await ToolCatalogService(self.db).require_bindable_tool_ids(
             tool_ids,
             profile="user_agent",
         )
-        normalized_skill_ids = self.skill_service.require_bindable_skill_ids(
+        normalized_skill_ids = await self.skill_service.require_bindable_skill_ids(
             workspace_id,
             skill_ids,
         )
         # 名称预检查无法阻止并发创建同名 Agent，由唯一索引兜底并转成 409。
         try:
-            agent = self.repo.create(
+            agent = await self.repo.create(
                 workspace_id=workspace_id,
                 name=name,
                 description=description,
@@ -131,11 +131,11 @@ class AgentDefinitionService:
         except IntegrityError as exc:
             raise AgentException.message("Agent名称已存在", status_code=409) from exc
 
-        self.repo.replace_tool_bindings(agent.id, normalized_tool_ids)
-        self.repo.replace_skill_bindings(agent.id, normalized_skill_ids)
-        return self._get_required(workspace_id, agent.id)
+        await self.repo.replace_tool_bindings(agent.id, normalized_tool_ids)
+        await self.repo.replace_skill_bindings(agent.id, normalized_skill_ids)
+        return await self._get_required(workspace_id, agent.id)
 
-    def list_agents(
+    async def list_agents(
         self,
         workspace_id: int,
         actor_user_id: int,
@@ -145,11 +145,11 @@ class AgentDefinitionService:
         limit: int,
         offset: int,
     ) -> AgentPage:
-        WorkspaceService(self.db).require_active_membership(
+        await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
         )
-        records, total = self.repo.list_and_count(
+        records, total = await self.repo.list_and_count(
             workspace_id,
             keyword=keyword,
             is_enabled=is_enabled,
@@ -158,29 +158,29 @@ class AgentDefinitionService:
         )
         return AgentPage(tuple(records), total, limit, offset)
 
-    def get_agent(
+    async def get_agent(
         self,
         workspace_id: int,
         agent_id: int,
         actor_user_id: int,
     ) -> AgentRecord:
-        WorkspaceService(self.db).require_active_membership(
+        await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
         )
-        return self._get_required(workspace_id, agent_id)
+        return await self._get_required(workspace_id, agent_id)
 
-    def update_agent(
+    async def update_agent(
         self,
         workspace_id: int,
         agent_id: int,
         actor_user_id: int,
         updates: AgentUpdateFields,
     ) -> AgentRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        agent = self._get_required_for_update(workspace_id, agent_id)
+        await self._require_write_access(workspace_id, actor_user_id)
+        agent = await self._get_required_for_update(workspace_id, agent_id)
         if "name" in updates and updates["name"] != agent.name:
-            self._require_name_available(
+            await self._require_name_available(
                 workspace_id,
                 updates["name"],
                 exclude_agent_id=agent.id,
@@ -191,54 +191,54 @@ class AgentDefinitionService:
             setattr(agent, field_name, value)
         # 预检查之后仍可能有并发请求抢先占用同名，由唯一索引兜底并转成 409。
         try:
-            self.repo.update(agent)
+            await self.repo.update(agent)
         except IntegrityError as exc:
             raise AgentException.message("Agent名称已存在", status_code=409) from exc
-        return self._get_required(workspace_id, agent.id)
+        return await self._get_required(workspace_id, agent.id)
 
-    def delete_agent(
+    async def delete_agent(
         self,
         workspace_id: int,
         agent_id: int,
         actor_user_id: int,
     ) -> None:
-        self._require_write_access(workspace_id, actor_user_id)
-        agent = self._get_required_for_update(workspace_id, agent_id)
-        self.repo.soft_delete(agent)
+        await self._require_write_access(workspace_id, actor_user_id)
+        agent = await self._get_required_for_update(workspace_id, agent_id)
+        await self.repo.soft_delete(agent)
 
-    def replace_tool_bindings(
+    async def replace_tool_bindings(
         self,
         workspace_id: int,
         agent_id: int,
         actor_user_id: int,
         tool_ids: list[int],
     ) -> AgentRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        agent = self._get_required_for_update(workspace_id, agent_id)
-        normalized_ids = ToolCatalogService(self.db).require_bindable_tool_ids(
+        await self._require_write_access(workspace_id, actor_user_id)
+        agent = await self._get_required_for_update(workspace_id, agent_id)
+        normalized_ids = await ToolCatalogService(self.db).require_bindable_tool_ids(
             tool_ids,
             profile="user_agent",
         )
-        self.repo.replace_tool_bindings(agent.id, normalized_ids)
-        return self._get_required(workspace_id, agent.id)
+        await self.repo.replace_tool_bindings(agent.id, normalized_ids)
+        return await self._get_required(workspace_id, agent.id)
 
-    def replace_skill_bindings(
+    async def replace_skill_bindings(
         self,
         workspace_id: int,
         agent_id: int,
         actor_user_id: int,
         skill_ids: list[int],
     ) -> AgentRecord:
-        self._require_write_access(workspace_id, actor_user_id)
-        agent = self._get_required_for_update(workspace_id, agent_id)
-        normalized_ids = self.skill_service.require_bindable_skill_ids(
+        await self._require_write_access(workspace_id, actor_user_id)
+        agent = await self._get_required_for_update(workspace_id, agent_id)
+        normalized_ids = await self.skill_service.require_bindable_skill_ids(
             workspace_id,
             skill_ids,
         )
-        self.repo.replace_skill_bindings(agent.id, normalized_ids)
-        return self._get_required(workspace_id, agent.id)
+        await self.repo.replace_skill_bindings(agent.id, normalized_ids)
+        return await self._get_required(workspace_id, agent.id)
 
-    def replace_mcp_bindings(
+    async def replace_mcp_bindings(
         self,
         workspace_id: int,
         agent_id: int,
@@ -250,16 +250,16 @@ class AgentDefinitionService:
         只能绑定本工作区已启用的共享 server，校验由 mcp_server 域的 require_usable 负责；
         同一 server 不能出现两次，工具白名单写空列表报错（绑定全部工具请传 None）。
         """
-        self._require_write_access(workspace_id, actor_user_id)
-        agent = self._get_required_for_update(workspace_id, agent_id)
+        await self._require_write_access(workspace_id, actor_user_id)
+        agent = await self._get_required_for_update(workspace_id, agent_id)
         rows = self._normalize_mcp_bindings(bindings)
-        self.mcp_server_service.require_usable(
+        await self.mcp_server_service.require_usable(
             workspace_id,
             [row.server_id for row in rows],
             actor_user_id=actor_user_id,
         )
-        self.repo.replace_mcp_bindings(agent.id, rows)
-        return self._get_required(workspace_id, agent.id)
+        await self.repo.replace_mcp_bindings(agent.id, rows)
+        return await self._get_required(workspace_id, agent.id)
 
     @staticmethod
     def _normalize_mcp_bindings(bindings: list[AgentMcpBindingInput]) -> list[McpBindingRow]:
@@ -291,35 +291,35 @@ class AgentDefinitionService:
             )
         return rows
 
-    def unbind_mcp_server(self, server_id: int) -> None:
+    async def unbind_mcp_server(self, server_id: int) -> None:
         """供 mcp_server 域删除 server 时软删全部 Agent 对它的绑定；下一回合起这些 Agent 就看不到它。"""
-        self.repo.soft_delete_mcp_bindings_for_server(server_id)
+        await self.repo.soft_delete_mcp_bindings_for_server(server_id)
 
-    def require_runnable(self, agent_id: int, workspace_id: int) -> AgentRecord:
+    async def require_runnable(self, agent_id: int, workspace_id: int) -> AgentRecord:
         """按可信工作区读取可运行Agent，供Session和运行时复用。"""
-        agent = self._get_required(workspace_id, agent_id)
+        agent = await self._get_required(workspace_id, agent_id)
         if not agent.is_enabled:
             raise AgentException.message("Agent已停用", status_code=409)
         return agent
 
-    def get_runtime_config(
+    async def get_runtime_config(
         self,
         workspace_id: int,
         agent_id: int,
     ) -> AgentRuntimeConfig:
-        agent = self.require_runnable(agent_id, workspace_id)
+        agent = await self.require_runnable(agent_id, workspace_id)
         tool_ids = sorted(binding.tool_id for binding in agent.tool_bindings)
         skill_ids = sorted(binding.skill_id for binding in agent.skill_bindings)
-        tool_names = ToolCatalogService(self.db).get_runtime_names(
+        tool_names = await ToolCatalogService(self.db).get_runtime_names(
             tool_ids,
             profile="user_agent",
         )
         # skill_ids 保留全部绑定(含禁用),skill_names 只含已启用的,作为运行时可调用白名单。
-        skill_names = self.skill_service.get_enabled_names_by_ids(workspace_id, skill_ids)
+        skill_names = await self.skill_service.get_enabled_names_by_ids(workspace_id, skill_ids)
         # 有可用 Skill 时自动补上 Skill 系列工具，否则模型无法调用 Skill；
         # 合并时去重并保持原有顺序。
         if skill_names:
-            skill_tool_names = ToolCatalogService(self.db).require_runtime_names(
+            skill_tool_names = await ToolCatalogService(self.db).require_runtime_names(
                 ["Skill", "SkillResource", "SkillRun"],
             )
             tool_names = tuple(dict.fromkeys((*tool_names, *skill_tool_names)))
@@ -332,10 +332,10 @@ class AgentDefinitionService:
             skill_names=skill_names,
             name=agent.name,
             description=agent.description,
-            mcp_bindings=self._runtime_mcp_bindings(workspace_id, agent),
+            mcp_bindings=await self._runtime_mcp_bindings(workspace_id, agent),
         )
 
-    def _runtime_mcp_bindings(
+    async def _runtime_mcp_bindings(
         self,
         workspace_id: int,
         agent: AgentRecord,
@@ -347,7 +347,7 @@ class AgentDefinitionService:
         """
         if not agent.mcp_bindings:
             return ()
-        keys = self.mcp_server_service.enabled_shared_keys(
+        keys = await self.mcp_server_service.enabled_shared_keys(
             workspace_id,
             [binding.server_id for binding in agent.mcp_bindings],
         )
@@ -364,18 +364,18 @@ class AgentDefinitionService:
             )
         return tuple(sorted(result, key=lambda item: item.source))
 
-    def list_delegate_catalog(self, workspace_id: int) -> tuple[DelegateCatalogEntry, ...]:
+    async def list_delegate_catalog(self, workspace_id: int) -> tuple[DelegateCatalogEntry, ...]:
         """返回工作区内全部已启用的 Agent,供默认 Agent 的可委派目录使用;不分页、不检索。
 
         工具摘要只列仍启用的工具:个别 Agent 的绑定失效时不能让整份目录失败,
         否则默认 Agent 的整轮对话都会被拖垮;失效绑定留到委派时由运行配置校验报错。
         """
-        records = self.repo.list_enabled(workspace_id)
+        records = await self.repo.list_enabled(workspace_id)
         tool_ids: list[int] = []
         for record in records:
             for binding in record.tool_bindings:
                 tool_ids.append(binding.tool_id)
-        tool_names_by_id = ToolCatalogService(self.db).get_enabled_runtime_names_by_ids(tool_ids)
+        tool_names_by_id = await ToolCatalogService(self.db).get_enabled_runtime_names_by_ids(tool_ids)
         entries: list[DelegateCatalogEntry] = []
         for record in records:
             # 与 get_runtime_config 一致按工具 ID 排序,摘要顺序与运行时白名单一致。
@@ -394,11 +394,11 @@ class AgentDefinitionService:
             )
         return tuple(entries)
 
-    def remove_skill_bindings(self, workspace_id: int, skill_id: int) -> None:
+    async def remove_skill_bindings(self, workspace_id: int, skill_id: int) -> None:
         """供Skill域删除资产时清理本域绑定。"""
-        self.repo.soft_delete_skill_bindings(workspace_id, skill_id)
+        await self.repo.soft_delete_skill_bindings(workspace_id, skill_id)
 
-    def require_bindable_agent_ids(
+    async def require_bindable_agent_ids(
         self,
         workspace_id: int,
         agent_ids: list[int],
@@ -406,7 +406,7 @@ class AgentDefinitionService:
         """校验Agent均存在且属于当前工作区，返回去重后的ID；供Workflow域绑定成员时复用。"""
         # 去重但保留传入顺序，成员顺序由调用方决定。
         normalized = list(dict.fromkeys(agent_ids))
-        records = self.repo.list_by_ids(workspace_id, normalized)
+        records = await self.repo.list_by_ids(workspace_id, normalized)
         existing_ids = {record.id for record in records}
         missing: list[int] = []
         for agent_id in normalized:
@@ -420,24 +420,24 @@ class AgentDefinitionService:
             )
         return normalized
 
-    def build_snapshot(self, workspace_id: int, agent_id: int) -> dict[str, Any]:
+    async def build_snapshot(self, workspace_id: int, agent_id: int) -> dict[str, Any]:
         """生成 Agent 快照，供市场上架使用。
 
         tool_keys 取绑定的工具（目录里已删除的工具不再出现）；skills 取绑定的全部 Skill
         的完整快照，已禁用的也算。不带 model_name、is_enabled 和各类 ID。
         两个列表都排好序，同样的内容总是得到同样的快照。
         """
-        agent = self._get_required(workspace_id, agent_id)
+        agent = await self._get_required(workspace_id, agent_id)
 
         tool_ids: list[int] = []
         for binding in agent.tool_bindings:
             tool_ids.append(binding.tool_id)
-        tool_keys_by_id = ToolCatalogService(self.db).get_tool_keys_by_ids(tool_ids)
+        tool_keys_by_id = await ToolCatalogService(self.db).get_tool_keys_by_ids(tool_ids)
         tool_keys = sorted(tool_keys_by_id.values())
 
         skills: list[dict[str, Any]] = []
         for binding in agent.skill_bindings:
-            skill = self.skill_service.build_snapshot(workspace_id, binding.skill_id)
+            skill = await self.skill_service.build_snapshot(workspace_id, binding.skill_id)
             skills.append(skill)
         skills.sort(key=lambda skill: skill["name"])
 
@@ -451,28 +451,28 @@ class AgentDefinitionService:
             "skills": skills,
         }
 
-    def is_name_taken(self, workspace_id: int, name: str) -> bool:
+    async def is_name_taken(self, workspace_id: int, name: str) -> bool:
         """工作区内是否已有同名的有效 Agent；已停用的算，已软删除的不算，与唯一索引口径一致。"""
-        existing = self.repo.get_by_name(workspace_id, name)
+        existing = await self.repo.get_by_name(workspace_id, name)
         return existing is not None
 
-    def filter_existing_ids(self, workspace_id: int, agent_ids: list[int]) -> set[int]:
+    async def filter_existing_ids(self, workspace_id: int, agent_ids: list[int]) -> set[int]:
         """返回其中仍存在（未软删除）的 Agent ID，已停用的也算存在；不存在的不报错。"""
-        records = self.repo.list_by_ids(workspace_id, list(dict.fromkeys(agent_ids)))
+        records = await self.repo.list_by_ids(workspace_id, list(dict.fromkeys(agent_ids)))
         existing_ids: set[int] = set()
         for record in records:
             existing_ids.add(record.id)
         return existing_ids
 
-    def filter_existing_ids_across_workspaces(self, agent_ids: list[int]) -> set[int]:
+    async def filter_existing_ids_across_workspaces(self, agent_ids: list[int]) -> set[int]:
         """不限工作区，返回其中仍存在（未软删除）的 Agent ID，已停用的也算存在。
 
         供市场统计安装次数：安装记录分布在各个工作区，要一次批量确认装出来的 Agent 还在。
         """
-        existing_ids = self.repo.list_existing_ids(list(dict.fromkeys(agent_ids)))
+        existing_ids = await self.repo.list_existing_ids(list(dict.fromkeys(agent_ids)))
         return set(existing_ids)
 
-    def overwrite_for_upgrade(
+    async def overwrite_for_upgrade(
         self,
         workspace_id: int,
         agent_id: int,
@@ -491,42 +491,42 @@ class AgentDefinitionService:
             "description": description,
             "system_prompt": system_prompt,
         }
-        self.update_agent(workspace_id, agent_id, actor_user_id, updates)
-        self.replace_tool_bindings(workspace_id, agent_id, actor_user_id, tool_ids)
-        return self.replace_skill_bindings(workspace_id, agent_id, actor_user_id, skill_ids)
+        await self.update_agent(workspace_id, agent_id, actor_user_id, updates)
+        await self.replace_tool_bindings(workspace_id, agent_id, actor_user_id, tool_ids)
+        return await self.replace_skill_bindings(workspace_id, agent_id, actor_user_id, skill_ids)
 
-    def _get_required(self, workspace_id: int, agent_id: int) -> AgentRecord:
-        agent = self.repo.get(workspace_id, agent_id)
+    async def _get_required(self, workspace_id: int, agent_id: int) -> AgentRecord:
+        agent = await self.repo.get(workspace_id, agent_id)
         if agent is None:
             raise AgentException.message("Agent不存在", status_code=404)
         return agent
 
-    def _get_required_for_update(
+    async def _get_required_for_update(
         self,
         workspace_id: int,
         agent_id: int,
     ) -> AgentRecord:
         """加行锁读取，串行化同一 Agent 的并发更新、删除与绑定替换。"""
-        agent = self.repo.get_for_update(workspace_id, agent_id)
+        agent = await self.repo.get_for_update(workspace_id, agent_id)
         if agent is None:
             raise AgentException.message("Agent不存在", status_code=404)
         return agent
 
-    def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        WorkspaceService(self.db).require_workspace_role(
+    async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+        await WorkspaceService(self.db).require_workspace_role(
             workspace_id,
             actor_user_id,
             {"owner", "admin"},
         )
 
-    def _require_name_available(
+    async def _require_name_available(
         self,
         workspace_id: int,
         name: str,
         *,
         exclude_agent_id: int | None = None,
     ) -> None:
-        existing = self.repo.get_by_name(
+        existing = await self.repo.get_by_name(
             workspace_id,
             name,
             exclude_agent_id=exclude_agent_id,
@@ -535,15 +535,15 @@ class AgentDefinitionService:
             raise AgentException.message("Agent名称已存在", status_code=409)
 
 
-# ---------- 读脚本：经工作单元网关执行（docs/short-transaction-design.md §5.3） ----------
+# ---------- 读取操作：经 AsyncSession 的 read 执行 ----------
 
 
-def read_runtime_config(db: Session, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
+async def read_runtime_config(db: AsyncSession, workspace_id: int, agent_id: int) -> AgentRuntimeConfig:
     """Agent 的运行配置（委派、Team 名单成员按自建 Agent 运行时现读）；不可用时抛中文业务异常。"""
-    return AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)
+    return await AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)
 
 
-# ---------- 事务脚本：HTTP 接口经工作单元网关执行，交回值对象 ----------
+# ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
 
 
 def agent_response(record: AgentRecord) -> AgentResponse:
@@ -563,17 +563,17 @@ def agent_response(record: AgentRecord) -> AgentResponse:
     )
 
 
-def create_agent(
-    db: Session, workspace_id: int, actor_user_id: int, fields: dict[str, Any]
+async def create_agent(
+    db: AsyncSession, workspace_id: int, actor_user_id: int, fields: dict[str, Any]
 ) -> AgentResponse:
-    record = AgentDefinitionService(db).create_agent(
+    record = await AgentDefinitionService(db).create_agent(
         workspace_id=workspace_id, actor_user_id=actor_user_id, **fields
     )
     return agent_response(record)
 
 
-def list_agents(
-    db: Session,
+async def list_agents(
+    db: AsyncSession,
     workspace_id: int,
     actor_user_id: int,
     keyword: str | None,
@@ -581,7 +581,7 @@ def list_agents(
     limit: int,
     offset: int,
 ) -> AgentListResponse:
-    page = AgentDefinitionService(db).list_agents(
+    page = await AgentDefinitionService(db).list_agents(
         workspace_id,
         actor_user_id,
         keyword=keyword,
@@ -597,53 +597,53 @@ def list_agents(
     )
 
 
-def read_agent(db: Session, workspace_id: int, agent_id: int, actor_user_id: int) -> AgentResponse:
-    record = AgentDefinitionService(db).get_agent(workspace_id, agent_id, actor_user_id)
+async def read_agent(db: AsyncSession, workspace_id: int, agent_id: int, actor_user_id: int) -> AgentResponse:
+    record = await AgentDefinitionService(db).get_agent(workspace_id, agent_id, actor_user_id)
     return agent_response(record)
 
 
-def update_agent(
-    db: Session,
+async def update_agent(
+    db: AsyncSession,
     workspace_id: int,
     agent_id: int,
     actor_user_id: int,
     updates: AgentUpdateFields,
 ) -> AgentResponse:
     """部分更新；updates 只含客户端显式提交的字段。"""
-    record = AgentDefinitionService(db).update_agent(workspace_id, agent_id, actor_user_id, updates)
+    record = await AgentDefinitionService(db).update_agent(workspace_id, agent_id, actor_user_id, updates)
     return agent_response(record)
 
 
-def delete_agent(db: Session, workspace_id: int, agent_id: int, actor_user_id: int) -> None:
-    AgentDefinitionService(db).delete_agent(workspace_id, agent_id, actor_user_id)
+async def delete_agent(db: AsyncSession, workspace_id: int, agent_id: int, actor_user_id: int) -> None:
+    await AgentDefinitionService(db).delete_agent(workspace_id, agent_id, actor_user_id)
 
 
-def replace_tool_bindings(
-    db: Session, workspace_id: int, agent_id: int, actor_user_id: int, tool_ids: list[int]
+async def replace_tool_bindings(
+    db: AsyncSession, workspace_id: int, agent_id: int, actor_user_id: int, tool_ids: list[int]
 ) -> AgentResponse:
-    record = AgentDefinitionService(db).replace_tool_bindings(
+    record = await AgentDefinitionService(db).replace_tool_bindings(
         workspace_id, agent_id, actor_user_id, tool_ids
     )
     return agent_response(record)
 
 
-def replace_skill_bindings(
-    db: Session, workspace_id: int, agent_id: int, actor_user_id: int, skill_ids: list[int]
+async def replace_skill_bindings(
+    db: AsyncSession, workspace_id: int, agent_id: int, actor_user_id: int, skill_ids: list[int]
 ) -> AgentResponse:
-    record = AgentDefinitionService(db).replace_skill_bindings(
+    record = await AgentDefinitionService(db).replace_skill_bindings(
         workspace_id, agent_id, actor_user_id, skill_ids
     )
     return agent_response(record)
 
 
-def replace_mcp_bindings(
-    db: Session,
+async def replace_mcp_bindings(
+    db: AsyncSession,
     workspace_id: int,
     agent_id: int,
     actor_user_id: int,
     bindings: list[AgentMcpBindingInput],
 ) -> AgentResponse:
-    record = AgentDefinitionService(db).replace_mcp_bindings(
+    record = await AgentDefinitionService(db).replace_mcp_bindings(
         workspace_id, agent_id, actor_user_id, bindings
     )
     return agent_response(record)

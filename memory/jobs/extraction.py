@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from harness.app.ports import ModelClient
+from harness.domain.messages import UserMessage
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryItemRecord
 from memory.repository import MemoryCatalogEntry, MemoryRepository
@@ -242,22 +243,22 @@ class MemoryExtractionService:
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
 
-    def load_source(self, job_id: UUID, worker_id: str) -> ExtractionSource:
+    async def load_source(self, job_id: UUID, worker_id: str) -> ExtractionSource:
         """从原始消息和当前 Catalog 构建不含 ORM 对象的提取输入（模型端点由动作层补齐）。"""
-        job = self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
+        job = await self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
         if job is None:
             raise MemoryExtractionFailure("lease_lost", "Memory Job Lease无效", retryable=True)
         if job.job_type != "extract" or job.session_id is None or job.turn_id is None:
             raise MemoryExtractionFailure("invalid_job", "提取Job引用不完整", retryable=False)
 
         sessions = SessionService(self.db)
-        session = sessions.get(job.session_id)
-        turn = sessions.get_turn(job.turn_id)
+        session = await sessions.get(job.session_id)
+        turn = await sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
         self._validate_job_scope(job.space_id, session, turn)
 
-        messages = sessions.list_messages_for_extraction(
+        messages = await sessions.list_messages_for_extraction(
             session.id,
             through_message_id=turn.completed_message_id,
             required_message_ids=(turn.started_message_id, turn.completed_message_id),
@@ -290,7 +291,7 @@ class MemoryExtractionService:
 
         projected = tuple(self._project_message(message) for message in messages)
         projected = self._limit_message_chars(projected, required_ids)
-        catalog = self.memory_repo.get_catalog_snapshot(
+        catalog = await self.memory_repo.get_catalog_snapshot(
             turn.workspace_id,
             turn.user_id,
             limit=MEMORY_CATALOG_MAX_ITEMS + 1,
@@ -316,24 +317,24 @@ class MemoryExtractionService:
             messages=projected,
         )
 
-    def apply(
+    async def apply(
         self,
         job_id: UUID,
         worker_id: str,
         result: MemoryExtractionResult,
     ) -> MemoryApplyResult:
-        """重新校验 Lease 和来源后，在一个短事务内幂等应用整批候选。"""
-        job = self.job_repo.require_owned_lease(job_id, worker_id)
+        """重新校验 Lease 和来源后，在一个同一数据库事务中幂等应用整批候选。"""
+        job = await self.job_repo.require_owned_lease(job_id, worker_id)
         if job.job_type != "extract" or job.session_id is None or job.turn_id is None:
             raise MemoryExtractionFailure("invalid_job", "提取Job引用不完整", retryable=False)
 
         sessions = SessionService(self.db)
-        session = sessions.get(job.session_id)
-        turn = sessions.get_turn(job.turn_id)
+        session = await sessions.get(job.session_id)
+        turn = await sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
         self._validate_job_scope(job.space_id, session, turn)
-        messages = sessions.list_messages_for_extraction(
+        messages = await sessions.list_messages_for_extraction(
             session.id,
             through_message_id=turn.completed_message_id,
             required_message_ids=(turn.started_message_id, turn.completed_message_id),
@@ -378,7 +379,7 @@ class MemoryExtractionService:
             accepted.append(candidate)
 
         # 锁顺序固定为 Space→Item，与用户 CRUD 一致，避免交叉死锁。
-        space = self.memory_repo.get_space(
+        space = await self.memory_repo.get_space(
             turn.workspace_id,
             turn.user_id,
             for_update=True,
@@ -386,7 +387,7 @@ class MemoryExtractionService:
         if space is None or space.id != job.space_id:
             raise MemoryExtractionFailure("space_scope_invalid", "Job目标空间无效", retryable=False)
 
-        active_count = self.memory_repo.count_active_items(
+        active_count = await self.memory_repo.count_active_items(
             turn.workspace_id,
             turn.user_id,
             space.id,
@@ -398,7 +399,7 @@ class MemoryExtractionService:
         catalog_changed = False
 
         for candidate in accepted:
-            item = self.memory_repo.get_active_item_by_key(
+            item = await self.memory_repo.get_active_item_by_key(
                 turn.workspace_id,
                 turn.user_id,
                 candidate.memory_key,
@@ -416,7 +417,7 @@ class MemoryExtractionService:
                         {"memory_key": candidate.memory_key, "reason": "catalog_full"}
                     )
                     continue
-                item = self.memory_repo.create_item(
+                item = await self.memory_repo.create_item(
                     turn.workspace_id,
                     turn.user_id,
                     space=space,
@@ -427,7 +428,7 @@ class MemoryExtractionService:
                     body=candidate.body,
                     source_kind="extracted",
                 )
-                revision = self.memory_repo.create_revision(
+                revision = await self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -442,9 +443,9 @@ class MemoryExtractionService:
             elif action == "supersede":
                 # 规则 5：新事实明确推翻旧事实。active memory_key 存在部分唯一索引，
                 # 必须先把旧项暂置 archived 释放唯一键，再创建新项并回填 superseded
-                # 指向；三步同处一个短事务且沿用 Space→Item 锁顺序，外部不可见中间态。
+                # 指向；三步同处一个数据库事务且沿用 Space→Item 锁顺序，外部不可见中间态。
                 old_item = item
-                self.memory_repo.update_item_state(
+                await self.memory_repo.update_item_state(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -452,7 +453,7 @@ class MemoryExtractionService:
                     status="archived",
                     superseded_by_id=None,
                 )
-                item = self.memory_repo.create_item(
+                item = await self.memory_repo.create_item(
                     turn.workspace_id,
                     turn.user_id,
                     space=space,
@@ -463,7 +464,7 @@ class MemoryExtractionService:
                     body=candidate.body,
                     source_kind="extracted",
                 )
-                revision = self.memory_repo.create_revision(
+                revision = await self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -472,7 +473,7 @@ class MemoryExtractionService:
                     actor_id=worker_id,
                     run_id=job.id,
                 )
-                self.memory_repo.update_item_state(
+                await self.memory_repo.update_item_state(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -481,7 +482,7 @@ class MemoryExtractionService:
                     superseded_by_id=item.id,
                 )
                 # 与 Dream 状态迁移一致，为旧项追加审计 Revision 记录推翻动作。
-                self.memory_repo.create_revision(
+                await self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -494,7 +495,7 @@ class MemoryExtractionService:
                 superseded_ids.append(old_item.id)
                 catalog_changed = True
             elif action == "update":
-                item = self.memory_repo.update_item(
+                item = await self.memory_repo.update_item(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -504,7 +505,7 @@ class MemoryExtractionService:
                     description=candidate.description,
                     body=candidate.body,
                 )
-                revision = self.memory_repo.create_revision(
+                revision = await self.memory_repo.create_revision(
                     turn.workspace_id,
                     turn.user_id,
                     space,
@@ -516,7 +517,7 @@ class MemoryExtractionService:
                 updated_ids.append(item.id)
                 catalog_changed = True
             else:
-                revision = self.memory_repo.get_current_revision(
+                revision = await self.memory_repo.get_current_revision(
                     turn.workspace_id,
                     turn.user_id,
                     item,
@@ -532,7 +533,7 @@ class MemoryExtractionService:
             # 每条来源消息记一条来源证据；重复投递时幂等跳过，摘录含敏感信息时不保存。
             for source_message_id in candidate.source_message_ids:
                 source_message = messages_by_id[source_message_id]
-                self.memory_repo.create_source_if_absent(
+                await self.memory_repo.create_source_if_absent(
                     turn.workspace_id,
                     turn.user_id,
                     space=space,
@@ -546,7 +547,7 @@ class MemoryExtractionService:
                 )
 
         if catalog_changed:
-            catalog_version = self.memory_repo.increment_catalog_version(
+            catalog_version = await self.memory_repo.increment_catalog_version(
                 turn.workspace_id,
                 turn.user_id,
                 space,
@@ -588,8 +589,8 @@ class MemoryExtractionService:
     def _project_message(message: SessionMessage) -> ExtractionMessage:
         """把会话消息投影成 Extractor 输入：只保留文本，工具结果压缩成一行摘要。"""
         if message.role == "user":
-            content = message.content if isinstance(message.content, str) else ""
-            return ExtractionMessage(message.id, "user", content)
+            user_message = UserMessage.from_content(message.content)
+            return ExtractionMessage(message.id, "user", user_message.text)
         if message.role == "assistant":
             text_parts: list[str] = []
             if isinstance(message.content, list):

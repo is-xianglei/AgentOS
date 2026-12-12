@@ -10,6 +10,27 @@ from agent.models import (  # noqa: F401
     AgentSkillRecord,
     AgentToolRecord,
 )
+from artifact.models import ArtifactRecord  # noqa: F401
+from dataset.models import (  # noqa: F401
+    DatasetChangesetRecord,
+    DatasetChangesetRowRecord,
+    DatasetImportJobRecord,
+    DatasetMigrationJobRecord,
+    DatasetRecord,
+    DatasetReviewEditRecord,
+    DatasetShareChangeRecord,
+    DatasetShareRecord,
+    DatasetVersionEventRecord,
+    DatasetVersionRecord,
+
+    DatasetWriteLockRecord,
+    PipelineFileAssetRecord,
+    PipelineRecord,
+    PipelineRunRecord,
+    PipelineScriptVersionRecord,
+    PipelineTaskRecord,
+    PipelineVersionRecord,
+)
 from department.models import DepartmentRecord  # noqa: F401
 from group.models import GroupMemberRecord, GroupRecord  # noqa: F401
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord  # noqa: F401
@@ -33,6 +54,36 @@ from mcp_server.models import (  # noqa: F401
     McpServerSecretRecord,
 )
 from model_service.models import ModelProviderRecord, ModelRoleRecord  # noqa: F401
+from ontology.models import (  # noqa: F401
+    OntologyDomainRecord,
+    OntologyRecord,
+    OntologyTrialLinkRecord,
+    OntologyTrialObjectRecord,
+    OntologyTrialRunRecord,
+    OntologyVersionRecord,
+)
+from ontology.exploration.models import (  # noqa: F401
+    OntologyExplorationDocumentRecord,
+    OntologyExplorationDraftRecord,
+    OntologyExplorationQuestionRecord,
+)
+from ontology_runtime.models import (  # noqa: F401
+    OntologyActionLogRecord,
+    OntologyActionRuntimeRecord,
+    OntologyCdcOutboxRecord,
+    OntologyDynamicSentinelRecord,
+    OntologyFactRecord,
+    OntologyLinkInstanceRecord,
+    OntologyMappingSourceRecord,
+    OntologyNotificationRecord,
+    OntologyObjectInstanceRecord,
+    OntologySentinelEventRecord,
+    OntologySentinelFiringRecord,
+    OntologySentinelMatchRecord,
+    OntologySentinelPatternCursorRecord,
+    OntologySentinelPatternStateRecord,
+    OntologySentinelRuntimeRecord,
+)
 from permission.models import PermissionRuleRecord  # noqa: F401
 from plan.models import SessionPlanRecord  # noqa: F401
 from sandbox.models import (  # noqa: F401
@@ -63,3 +114,7 @@ from tools.models import ToolCallRecord, ToolRecord  # noqa: F401
 from user.models import UserRecord  # noqa: F401
 from workflow.models import WorkflowAgentRecord, WorkflowRecord, WorkflowTurnRecord  # noqa: F401
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord  # noqa: F401
+
+# 本体实例与关系的变更捕获监听（before_flush 写 CDC outbox，docs/ontology-design.html D8）：
+# 与映射一起在这里登记，保证「能拿到会话就一定已挂上监听」。
+import ontology_runtime.capture  # noqa: E402,F401
