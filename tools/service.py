@@ -4,6 +4,8 @@
 """
 
 import json
+import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -268,6 +270,30 @@ class LedgerEntry:
         return ToolOutput(text=self.output or "", is_error=self.is_error)
 
 
+def _fits_jsonb(value: Any) -> bool:
+    """Python 能解出非有限数、空字符和孤立代理码位，PostgreSQL JSONB 无法存储它们。"""
+    if isinstance(value, str):
+        return re.search(r"[\x00\ud800-\udfff]", value) is None
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_fits_jsonb(item) for item in value)
+    if isinstance(value, dict):
+        return all(_fits_jsonb(key) and _fits_jsonb(item) for key, item in value.items())
+    return True
+
+
+def _ledger_output_data(text: str) -> dict[str, Any] | list[Any] | str:
+    """只展开完整的 JSON 对象或数组，标量、截断输出和无法写入 JSONB 的内容保留原文。"""
+    if not text.lstrip().startswith(("{", "[")):
+        return text
+    try:
+        value = json.loads(text)
+        return value if _fits_jsonb(value) else text
+    except (ValueError, RecursionError):
+        return text
+
+
 # 参数摘要的字符上限（P2 提示卡）：紧凑 JSON 超过它时截断并以省略号结尾，完整入参看消息里的 tool_use 块。
 INPUT_SUMMARY_MAX_CHARS = 200
 
@@ -398,7 +424,7 @@ class ToolService:
             ticket.record_id,
             ticket.attempt,
             status="succeeded",
-            output_data=output.text,
+            output_data=_ledger_output_data(output.text),
             error_message=None,
         )
 
@@ -429,13 +455,15 @@ class ToolService:
         for record in await self.tool_repo.list_ledger(run_id, caller_key, tool_use_ids):
             assert record.tool_use_id is not None
             output = record.error_message if record.status == "failed" else record.output_data
+            if isinstance(output, (dict, list)):
+                output = json.dumps(output, ensure_ascii=False)
             entries[record.tool_use_id] = LedgerEntry(
                 record_id=record.id,
                 tool_use_id=record.tool_use_id,
                 status=record.status,
                 attempt=record.attempt,
                 replay=record.replay,
-                output=output if isinstance(output, str) else None,
+                output=output,
                 is_error=record.status == "failed",
             )
         return entries
@@ -493,7 +521,10 @@ class ToolService:
             )
         else:
             settled = await self.tool_repo.settle_awaiting_ledger(
-                record_id, status="succeeded", output_data=output.text, error_message=None
+                record_id,
+                status="succeeded",
+                output_data=_ledger_output_data(output.text),
+                error_message=None,
             )
         if not settled:
             raise AgentException.message(

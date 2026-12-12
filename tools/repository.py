@@ -140,7 +140,8 @@ class ToolRepository:
         self.db = db
 
     async def get(self, tool_call_id: int) -> ToolCallRecord | None:
-        return await self.db.get(ToolCallRecord, tool_call_id)
+        # 账本的条件更新不回填会话缓存，重读时以库里的执行次数、状态和结果为准。
+        return await self.db.get(ToolCallRecord, tool_call_id, populate_existing=True)
 
     # ---- 工具效果账本：条件写，返回是否命中 ----
 
@@ -245,10 +246,14 @@ class ToolRepository:
         caller_key: str,
         tool_use_ids: Sequence[str],
     ) -> list[ToolCallRecord]:
-        stmt = select(ToolCallRecord).where(
-            ToolCallRecord.run_id == run_id,
-            ToolCallRecord.caller_key == caller_key,
-            ToolCallRecord.tool_use_id.in_(list(tool_use_ids)),
+        stmt = (
+            select(ToolCallRecord)
+            .where(
+                ToolCallRecord.run_id == run_id,
+                ToolCallRecord.caller_key == caller_key,
+                ToolCallRecord.tool_use_id.in_(list(tool_use_ids)),
+            )
+            .execution_options(populate_existing=True)
         )
         return list(await self.db.scalars(stmt))
 
