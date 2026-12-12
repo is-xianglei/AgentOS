@@ -2,8 +2,10 @@
 
 import base64
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, cast
 
 from openai import NOT_GIVEN, APIConnectionError, APIStatusError, AsyncOpenAI, OpenAIError
@@ -11,8 +13,20 @@ from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel
 
 from core.config import settings as app_settings
+from core.context_usage import ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
+from harness.adapters.models.context_capacity import (
+    is_official_endpoint,
+    measure_model_capacity,
+    openai_context_capacity,
+)
+from harness.adapters.models.context_usage import (
+    MeasureContext,
+    RequestBody,
+    measure_breakdown,
+    stream_with_measurements,
+)
 from harness.adapters.models.reasoning import ReasoningLevels, resolve_level
 from harness.app.ports import (
     STRUCTURED_DEFAULT_MAX_TOKENS,
@@ -974,12 +988,22 @@ class OpenAIClient(ModelClient):
             )
         return parsed
 
+    def _encode_response_context(self, context: Context[None]) -> RequestBody:
+        """生成和计数共用 Responses API 的输入编码。"""
+        request: RequestBody = {"input": self._encode_response_input(context.messages) or ""}
+        system_text = self._encode_system(context.instruction)
+        if system_text:
+            request["instructions"] = system_text
+        if context.tools:
+            request["tools"] = self._encode_response_tools(context.tools)
+        return request
+
     async def stream(
         self,
         context: Context[None],
         settings: ModelSettings,
-    ) -> AsyncIterator[ModelStreamEvent]:
-        """通过 Responses API 流式调用,产出中立 ModelStreamEvent。"""
+    ) -> AsyncGenerator[ModelStreamEvent]:
+        """通过 Responses API 流式调用，产出中立 ModelStreamEvent。"""
         effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
         client = AsyncOpenAI(
             base_url=self.base_url,
@@ -988,12 +1012,14 @@ class OpenAIClient(ModelClient):
             timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
         )
 
-        response_input = self._encode_response_input(context.messages)
-        system_text = self._encode_system(context.instruction)
+        model_id = settings.require_model_id()
+        model_input = self._encode_response_context(context)
+        reasoning = self._responses_reasoning_kwargs(settings.effort)
         max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
-        request_kwargs: dict[str, Any] = {
-            "model": settings.require_model_id(),
-            "input": response_input or "",
+        request_kwargs: RequestBody = {
+            "model": model_id,
+            **model_input,
+            **reasoning,
             "max_output_tokens": max_tokens,
             "stream": True,
             # AgentOS 自己保存中立历史并在下一轮回放,不依赖服务端 response state。
@@ -1001,12 +1027,57 @@ class OpenAIClient(ModelClient):
         }
         if self.thinking_protocol == "openai":
             request_kwargs["include"] = ["reasoning.encrypted_content"]
-        if system_text:
-            request_kwargs["instructions"] = system_text
-        if context.tools:
-            request_kwargs["tools"] = self._encode_response_tools(context.tools)
-        request_kwargs.update(self._responses_reasoning_kwargs(settings.effort))
+        stream = self._stream_response(client, request_kwargs)
+        if settings.report_context_usage:
+            if not settings.context_length:
+                capacity = openai_context_capacity(self.base_url, model_id)
+                if capacity is not None:
+                    yield ModelStreamEvent(
+                        kind=ModelEventKind.CONTEXT_MEASUREMENT,
+                        context_measurement=ContextMeasurement(capacity=capacity),
+                    )
+            count_client = client.with_options(max_retries=0)
+            count_settings: RequestBody = {"model": model_id}
+            if "reasoning" in reasoning:
+                count_settings["reasoning"] = reasoning["reasoning"]
+            extra_body = reasoning.get("extra_body", {}).copy()
+            if "reasoning_effort" in reasoning:
+                extra_body["reasoning_effort"] = reasoning["reasoning_effort"]
+            if extra_body:
+                count_settings["extra_body"] = extra_body
 
+            async def count(request: RequestBody) -> int | None:
+                result = await count_client.responses.input_tokens.count(**request)
+                return result.input_tokens
+
+            async def measure_input() -> ContextMeasurement | None:
+                tokens = await count({**count_settings, **model_input})
+                if type(tokens) is not int or tokens < 0:
+                    return None
+                return ContextMeasurement(input_tokens=tokens)
+
+            def encode_probe(input_context: Context[None]) -> RequestBody:
+                return {**count_settings, **self._encode_response_context(input_context)}
+
+            endpoint = (self.base_url, self.api_key)
+            measurements: list[MeasureContext] = [
+                measure_input,
+                partial(measure_breakdown, context, endpoint, encode_probe, count),
+            ]
+            official = is_official_endpoint(endpoint[0], "api.openai.com")
+            if not settings.context_length and not official:
+                measurements.append(partial(
+                    measure_model_capacity, endpoint, model_id, count_client.models.retrieve,
+                ))
+            stream = stream_with_measurements(stream, measurements)
+        async with aclosing(stream):
+            async for event in stream:
+                yield event
+
+    @staticmethod
+    async def _stream_response(
+        client: AsyncOpenAI, request_kwargs: RequestBody
+    ) -> AsyncGenerator[ModelStreamEvent]:
         adapter = _OpenAIResponsesAdapter()
         try:
             async with await client.responses.create(**request_kwargs) as raw_stream:

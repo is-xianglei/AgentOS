@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import replace
 from uuid import UUID
 
+from core.context_usage import ContextWindow
 from core.errors import AgentException
 from core.events import Attribution, StreamEvent
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
@@ -108,7 +109,13 @@ class TurnEventAssembler:
             raise AgentException.message("尚未消费任何 LLM 流,无终局结果可读")
         return self._last_result
 
-    async def consume(self, stream: AsyncIterator[ModelStreamEvent]) -> AsyncIterator[StreamEvent]:
+    async def consume(
+        self,
+        stream: AsyncIterator[ModelStreamEvent],
+        *,
+        context_window: ContextWindow | None = None,
+        provider: str | None = None,
+    ) -> AsyncIterator[StreamEvent]:
         """消费一次 stream() 调用的完整中立事件流,产出协议事件。
 
         包住整个流而非逐事件 stamp:装配器需要「一次调用」的边界才能把
@@ -125,7 +132,34 @@ class TurnEventAssembler:
         stream_started_at = time.perf_counter()
         first_delta_logged = False
 
+        if context_window is not None:
+            yield StreamEvent.context_usage(self._session_id, context_window)
         async for event in stream:
+            if event.kind is ModelEventKind.CONTEXT_MEASUREMENT:
+                measured = event.context_measurement
+                if context_window is not None and measured is not None:
+                    updated = context_window
+                    if measured.capacity is not None and updated.capacity is None:
+                        updated = replace(updated, capacity=measured.capacity)
+                    if measured.input_tokens is not None:
+                        updated = replace(
+                            updated,
+                            input_tokens=measured.input_tokens,
+                            is_estimated=measured.input_is_estimated,
+                            phase="generating",
+                        )
+                    if measured.output_tokens is not None:
+                        updated = replace(updated, output_tokens_so_far=measured.output_tokens)
+                    if measured.input_breakdown is not None:
+                        updated = replace(updated, input_breakdown=measured.input_breakdown)
+                    if updated != context_window:
+                        context_window = updated
+                        yield StreamEvent.context_usage(self._session_id, context_window)
+                continue
+            if context_window is not None and context_window.phase == "assembling":
+                if event.kind is not ModelEventKind.TURN_RESULT:
+                    context_window = replace(context_window, phase="generating")
+                    yield StreamEvent.context_usage(self._session_id, context_window)
             if not first_delta_logged and event.kind in {
                 ModelEventKind.TEXT_DELTA,
                 ModelEventKind.THINKING_DELTA,
@@ -232,6 +266,22 @@ class TurnEventAssembler:
             for index in sorted(self._open):
                 yield StreamEvent.block_stop(self._origin, self._session_id, index)
             self._open.clear()
+
+        if context_window is not None:
+            usage = self._last_result.usage
+            phase = "tool_running" if self._last_result.tool_calls else "completed"
+            if usage is not None:
+                input_tokens = usage.input_tokens
+                # Anthropic 分开报告缓存写入和命中。OpenAI 的命中已包含在 input_tokens。
+                if provider == "anthropic":
+                    input_tokens += usage.cache_creation_input_tokens + usage.cache_read_input_tokens
+                context_window = replace(
+                    context_window,
+                    input_tokens=input_tokens,
+                    output_tokens_so_far=usage.output_tokens,
+                    is_estimated=False,
+                )
+            yield StreamEvent.context_usage(self._session_id, replace(context_window, phase=phase))
 
     def _align_tool_ids(self, result: ModelTurnResult) -> ModelTurnResult:
         """终局结果里的工具调用按出现顺序对上已发出的 tool_use 事件，ID 与事件一致。

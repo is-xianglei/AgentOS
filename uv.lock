@@ -57,7 +57,7 @@ requires-dist = [
     { name = "minio", specifier = ">=7.2.20" },
     { name = "nats-py", specifier = ">=2.17.0" },
     { name = "neo4j", specifier = ">=5.28" },
-    { name = "openai", specifier = ">=1.59.5" },
+    { name = "openai", specifier = ">=3.0.0" },
     { name = "openpyxl", specifier = ">=3.1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.2" },
     { name = "pyarrow", specifier = ">=20" },

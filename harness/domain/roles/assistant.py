@@ -10,9 +10,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
+from core.context_usage import ContextCategory
 from harness.domain.context import Context, PromptBlock, ToolSpec
 from harness.domain.memory import MemoryRecall
-from harness.domain.messages import Message
+from harness.domain.messages import Message, UserMessage
 from harness.domain.prompts.lead import (
     DELEGATE_CATALOG_HEADER,
     LEAD_SYSTEM_PROMPT,
@@ -54,14 +55,17 @@ class Assistant:
         缓存前缀。断点如何落成各家 SDK 形状由客户端编码决定，不支持缓存的 provider 忽略该标志。
         """
         # 段文案多以换行结尾（如 LEAD_SYSTEM_PROMPT），拼接前逐段 strip，保证段间恰好一个空行。
-        stable = "\n\n".join(section.strip() for section in self._stable_sections())
-        blocks = [PromptBlock(text=stable, cache_breakpoint=True)]
-        volatile = self._volatile_sections()
-        if volatile:
+        stable = tuple((key, text.strip()) for key, text in self._stable_sections())
+        stable_text = "\n\n".join(text for _, text in stable)
+        blocks = [PromptBlock(text=stable_text, cache_breakpoint=True, sections=stable)]
+        catalog = self.memory.instruction if self.memory is not None else None
+        if catalog and catalog.strip():
+            memory_text = f"{MEMORY_CATALOG_HEADER}\n{catalog.strip()}".strip()
             blocks.append(
                 PromptBlock(
-                    text="\n\n".join(section.strip() for section in volatile),
+                    text=memory_text,
                     cache_breakpoint=True,
+                    sections=((ContextCategory.MEMORY, memory_text),),
                 )
             )
         if self.plan_content is not None:
@@ -70,32 +74,40 @@ class Assistant:
 
     def context(self, messages: Sequence[Message], tools: Sequence[ToolSpec]) -> Context[None]:
         """本轮调用的 Context：本回合冻结的系统指令、本轮消息与本轮可见工具。"""
-        return Context(instruction=self.instruction(), messages=tuple(messages), tools=tuple(tools))
+        prefix = self.memory.message_prefix if self.memory is not None else None
+        recalled_memory = None
+        if prefix and any(
+            isinstance(message, UserMessage)
+            and (message.text == prefix or message.text.startswith(f"{prefix}\n\n"))
+            for message in messages
+        ):
+            recalled_memory = prefix
+        return Context(
+            instruction=self.instruction(),
+            messages=tuple(messages),
+            tools=tuple(tools),
+            recalled_memory=recalled_memory,
+        )
 
     def final_context(self, messages: Sequence[Message]) -> Context[None]:
         """轮次耗尽后的收尾调用：同一份系统指令，不带工具，迫使模型直接作答。"""
         return self.context(messages, ())
 
-    def _stable_sections(self) -> list[str]:
-        """跨回合稳定的段：恒定文案、环境、Memory 规则、skills、可委派目录、Team 名单、会话指令。"""
+    def _stable_sections(self) -> list[tuple[ContextCategory, str]]:
+        """保留段的归属，统计用量时沿用发送给模型的拼接顺序和缓存断点。"""
+        system = ContextCategory.SYSTEM_PROMPT
         sections = [
-            LEAD_SYSTEM_PROMPT,
-            render_environment(self.cwd, self.today),
-            MEMORY_TRUST_RULES,
+            (system, LEAD_SYSTEM_PROMPT),
+            (system, render_environment(self.cwd, self.today)),
+            (system, MEMORY_TRUST_RULES),
         ]
         if self.skills_catalog and self.skills_catalog.strip():
-            sections.append(f"{SKILLS_CATALOG_HEADER}\n{self.skills_catalog.strip()}")
+            catalog = f"{SKILLS_CATALOG_HEADER}\n{self.skills_catalog.strip()}"
+            sections.append((ContextCategory.SKILLS, catalog))
         if self.delegate_catalog and self.delegate_catalog.strip():
-            sections.append(f"{DELEGATE_CATALOG_HEADER}\n{self.delegate_catalog.strip()}")
+            sections.append((system, f"{DELEGATE_CATALOG_HEADER}\n{self.delegate_catalog.strip()}"))
         if self.team_roster and self.team_roster.strip():
-            sections.append(f"{TEAM_ROSTER_HEADER}\n{self.team_roster.strip()}")
+            sections.append((system, f"{TEAM_ROSTER_HEADER}\n{self.team_roster.strip()}"))
         if self.session_prompt and self.session_prompt.strip():
-            sections.append(self.session_prompt.strip())
+            sections.append((system, self.session_prompt))
         return sections
-
-    def _volatile_sections(self) -> list[str]:
-        """每回合可能变化的段：Memory 目录（按回合冻结，回合内恒定）。"""
-        catalog = self.memory.instruction if self.memory is not None else None
-        if catalog and catalog.strip():
-            return [f"{MEMORY_CATALOG_HEADER}\n{catalog.strip()}"]
-        return []

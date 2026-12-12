@@ -3,8 +3,10 @@
 import base64
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, cast
 
 from anthropic import (
@@ -19,8 +21,16 @@ from anthropic.types import MessageParam, TextBlockParam, ToolChoiceToolParam, T
 from pydantic import BaseModel, ValidationError
 
 from core.config import settings as app_settings
+from core.context_usage import ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
+from harness.adapters.models.context_capacity import is_official_endpoint, measure_model_capacity
+from harness.adapters.models.context_usage import (
+    MeasureContext,
+    RequestBody,
+    measure_breakdown,
+    stream_with_measurements,
+)
 from harness.adapters.models.reasoning import ReasoningLevels, resolve_level
 from harness.app.ports import (
     STRUCTURED_DEFAULT_MAX_TOKENS,
@@ -221,6 +231,17 @@ class _OpenBlock:
     json_buffer: str = ""
 
 
+def _map_usage(usage: Any) -> Usage | None:
+    if not isinstance(usage, dict):
+        return None
+    return Usage(
+        input_tokens=int(usage.get("input_tokens", 0) or 0),
+        output_tokens=int(usage.get("output_tokens", 0) or 0),
+        cache_creation_input_tokens=int(usage.get("cache_creation_input_tokens", 0) or 0),
+        cache_read_input_tokens=int(usage.get("cache_read_input_tokens", 0) or 0),
+    )
+
+
 class _AnthropicChunkAdapter:
     """把 Anthropic 原始 chunk 适配成中立 ModelStreamEvent 序列(模块私有)。
 
@@ -328,17 +349,7 @@ class _AnthropicChunkAdapter:
 
     def _on_message_final(self, chunk: dict[str, Any]) -> list[ModelStreamEvent]:
         """把合成的 message_final 组装成 TURN_RESULT 终结事件。"""
-        usage_dict = chunk.get("usage")
-        usage: Usage | None = None
-        if isinstance(usage_dict, dict):
-            usage = Usage(
-                input_tokens=int(usage_dict.get("input_tokens", 0) or 0),
-                output_tokens=int(usage_dict.get("output_tokens", 0) or 0),
-                cache_creation_input_tokens=int(
-                    usage_dict.get("cache_creation_input_tokens", 0) or 0
-                ),
-                cache_read_input_tokens=int(usage_dict.get("cache_read_input_tokens", 0) or 0),
-            )
+        usage = _map_usage(chunk.get("usage"))
         content = chunk.get("content") or []
         result = ModelTurnResult(
             text=_text_from_content(content),
@@ -542,11 +553,18 @@ class AnthropicClient(ModelClient):
         # 接口层用 dict[str, Any] 承载动态 JSON,此处收窄为 SDK 的 TypedDict。
         return cast("list[MessageParam]", encoded)
 
+    def _encode_context(self, context: Context[None]) -> RequestBody:
+        return {
+            "system": self._encode_system(context.instruction),
+            "messages": self._encode_messages(context.messages),
+            "tools": self._encode_tools(context.tools),
+        }
+
     async def stream(
         self,
         context: Context[None],
         settings: ModelSettings,
-    ) -> AsyncIterator[ModelStreamEvent]:
+    ) -> AsyncGenerator[ModelStreamEvent]:
         """流式调用,产出中立 ModelStreamEvent。instruction 传块元组时可携带 cache 断点。
 
         领域入参经私有 _encode_system / _encode_messages / _encode_tools 编成 SDK 形状;
@@ -565,15 +583,46 @@ class AnthropicClient(ModelClient):
         )
         model = settings.require_model_id()
         max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
+        thinking = self._thinking_kwargs(settings.effort, max_tokens)
         request = {
             "max_tokens": max_tokens,
             "model": model,
-            "system": self._encode_system(context.instruction),
-            "messages": self._encode_messages(context.messages),
-            "tools": self._encode_tools(context.tools),
-            **self._thinking_kwargs(settings.effort, max_tokens),
+            **self._encode_context(context),
+            **thinking,
         }
+        stream = self._stream_message(client, request, settings.report_context_usage)
+        if settings.report_context_usage:
+            count_client = client.with_options(max_retries=0)
+            endpoint = (str(client.base_url), self.api_key)
+            count_settings: RequestBody = {"model": model}
+            for key, value in thinking.items():
+                if value is not NOT_GIVEN:
+                    count_settings[key] = value
 
+            async def count(request: RequestBody) -> int | None:
+                result = await count_client.messages.count_tokens(**request)
+                return result.input_tokens
+
+            def encode_probe(input_context: Context[None]) -> RequestBody:
+                return {**count_settings, **self._encode_context(input_context)}
+
+            measurements: list[MeasureContext] = [
+                partial(measure_breakdown, context, endpoint, encode_probe, count),
+            ]
+            if not settings.context_length:
+                official = is_official_endpoint(endpoint[0], "api.anthropic.com")
+                measurements.append(partial(
+                    measure_model_capacity, endpoint, model, count_client.models.retrieve,
+                    official_anthropic=official,
+                ))
+            stream = stream_with_measurements(stream, measurements)
+        async with aclosing(stream):
+            async for event in stream:
+                yield event
+
+    async def _stream_message(
+        self, client: AsyncAnthropic, request: RequestBody, report_context_usage: bool
+    ) -> AsyncGenerator[ModelStreamEvent]:
         # 适配器生命周期即单次调用:流开始创建,结束即弃。
         adapter = _AnthropicChunkAdapter()
         # 建流和迭代都可能抛 SDK 异常(含流中途的 error 事件),统一在此转成中立异常。
@@ -585,6 +634,23 @@ class AnthropicClient(ModelClient):
                         chunk = event.model_dump(mode="json", warnings=False)
                     else:
                         chunk = {"type": str(event)}
+                    if report_context_usage and chunk.get("type") == "message_start":
+                        message = chunk.get("message") or {}
+                        usage = _map_usage(message.get("usage"))
+                        if usage is not None:
+                            # message_start 已给出本次真实输入，含缓存，生成中无需重复发送完整历史。
+                            input_tokens = (
+                                usage.input_tokens + usage.cache_creation_input_tokens
+                                + usage.cache_read_input_tokens
+                            )
+                            yield ModelStreamEvent(
+                                kind=ModelEventKind.CONTEXT_MEASUREMENT,
+                                context_measurement=ContextMeasurement(
+                                    input_tokens=input_tokens,
+                                    output_tokens=usage.output_tokens,
+                                    input_is_estimated=False,
+                                ),
+                            )
                     for neutral_event in adapter.adapt(chunk):
                         yield neutral_event
 

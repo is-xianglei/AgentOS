@@ -1,14 +1,15 @@
 """模型调用上下文：一次调用要交给模型的指令、消息、工具与输出类型。
 
 ``Context`` 只描述「说什么」，不描述「怎么调」：模型名、思考强度、输出上限等调用参数
-在应用层的 ModelSettings 里按调用传入。记忆与项目规范不单列字段，由角色渲染进
-instruction 或 messages，模型客户端不需要懂它们的语义。
+在应用层的 ModelSettings 里按调用传入。模型输入以 instruction、messages 和 tools 为准，
+分段归属、工具来源及召回正文另用于统计，不写进供应商请求。
 """
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from core.context_usage import ContextCategory
 from core.errors import AgentException
 from harness.domain.messages import Message, message_from_row
 
@@ -20,6 +21,7 @@ class ToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any] = field(default_factory=dict)
+    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ class PromptBlock:
 
     text: str
     cache_breakpoint: bool = False
+    sections: tuple[tuple[ContextCategory, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class Context[O]:
     messages: tuple[Message, ...]
     tools: tuple[ToolSpec, ...] = ()
     output_type: type[O] | None = None
+    recalled_memory: str | None = None
 
     def require_output_type(self) -> type[O]:
         """取结构化输出的目标类型，缺失时抛中文异常。"""

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.context_usage import ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
 from harness.domain.context import Context
@@ -37,6 +38,7 @@ class ModelEventKind(str, Enum):
     THINKING_DELTA = "thinking_delta"  # 思考增量
     TOOL_USE = "tool_use"  # 工具调用(入参已解析完整)
     BLOCK_STOP = "block_stop"  # 内容块结束
+    CONTEXT_MEASUREMENT = "context_measurement"  # 可选的输入计数、分项或容量
     TURN_RESULT = "turn_result"  # 本次调用终局(流的最后一个事件)
 
 
@@ -69,6 +71,7 @@ class ModelStreamEvent:
     text: str = ""  # 仅 TEXT_DELTA / THINKING_DELTA
     tool: ToolInfo | None = None  # 仅 TOOL_USE
     result: ModelTurnResult | None = None  # 仅 TURN_RESULT
+    context_measurement: ContextMeasurement | None = None
 
 
 # LLM 调用的中立异常:各家 SDK 异常在客户端内部转换成这里的类型,调用方不认供应商异常。
@@ -164,6 +167,8 @@ class ModelSettings:
     effort: Effort | None = None
     max_tokens: int | None = None
     timeout: float | None = None
+    report_context_usage: bool = False
+    context_length: int | None = None
 
     def require_model_id(self) -> str:
         """取本次调用的模型名；为空属编码错误，抛中文异常而不回落任何默认模型。"""

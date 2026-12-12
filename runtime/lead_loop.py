@@ -426,7 +426,14 @@ async def run_lead_turn(
         memory=memory_recall,
         plan_content=active_plan,
     )
-    step = AgentStep(configuration.require_model().client, assembler, execution.bus.emit)
+    model = configuration.require_model()
+    step = AgentStep(
+        model.client,
+        assembler,
+        execution.bus.emit,
+        report_context_usage=True,
+        context_length=model.context_length,
+    )
     # 一次 Turn 内跨所有 LLM 回合共享工具预算；恢复人工交互时由调用方传入
     # continuation 中持久化的同一实例，避免重建运行时后额度被重置。
     if budget is None:
