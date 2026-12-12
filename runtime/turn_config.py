@@ -322,6 +322,7 @@ async def configure_turn(
     binding: CallBinding | None,
     injected: ModelClient | None = None,
     resolved: ResolvedScope | None = None,
+    resolve_compactor: bool = True,
 ) -> TurnConfiguration:
     """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
@@ -350,7 +351,8 @@ async def configure_turn(
     else:
         model = await models.for_session(db, session, "agent")
         database_model = model.provider_record_id is not None
-        compact_model = await models.resolve(db, workspace_id, user_id, "compact")
+        if resolve_compactor:
+            compact_model = await models.resolve(db, workspace_id, user_id, "compact")
         # 端点声明了上下文长度时，压缩阈值取其 3/4。
         if model.context_length is not None:
             compact_threshold = max(1, model.context_length * 3 // 4)

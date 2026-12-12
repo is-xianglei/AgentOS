@@ -19,7 +19,12 @@ from model_service.service import select_model_endpoint
 def _env_resolved(scenario: str, effort: Effort | None) -> ResolvedModel:
     """按 .env 的全局 provider 与场景模型建客户端；模型名取工厂按场景解析出的结果。"""
     client = create_model_client(scenario=scenario)
-    return ResolvedModel(client=client, settings=ModelSettings(model_id=client.model, effort=effort))
+    return ResolvedModel(
+        client=client,
+        settings=ModelSettings(model_id=client.model, effort=effort),
+        cached_capacity=client.cached_context_capacity,
+        count_input=client.count_context_input,
+    )
 
 
 class DatabaseModelResolver:

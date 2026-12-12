@@ -243,6 +243,15 @@ class TurnContext:
 
 
 @dataclass(frozen=True)
+class SessionCompactionSource:
+    """手动压缩时读到的历史与快照基线，水位为空表示已有快照覆盖全部历史。"""
+
+    history: list[dict[str, Any]]
+    snapshot_id: int | None
+    through_message_id: int | None
+
+
+@dataclass(frozen=True)
 class TurnLaunch:
     """已提交并由当前进程启动的回合。"""
 
@@ -1923,6 +1932,73 @@ class SessionService:
             through_message_id=through_message_id,
             snapshot_id=snapshot.id if snapshot is not None else None,
         )
+
+    async def prepare_manual_compaction(
+        self, session_id: int, user_id: int, workspace_id: int,
+    ) -> SessionCompactionSource:
+        """短事务内读取历史，模型调用前由调用方释放会话锁。"""
+        await self._lock_session_for_compaction(session_id, user_id, workspace_id)
+        snapshot = await self.repo.latest_snapshot(session_id)
+        watermark = snapshot.through_message_id if snapshot is not None else None
+        messages = await self.repo.list_messages_range(session_id, after_message_id=watermark)
+        history = deepcopy(snapshot.messages) if snapshot is not None else []
+        history.extend(await self._history_context(messages))
+        return SessionCompactionSource(
+            history=history,
+            snapshot_id=snapshot.id if snapshot is not None else None,
+            through_message_id=messages[-1].id if messages else None,
+        )
+
+    async def finish_manual_compaction(
+        self,
+        session_id: int,
+        user_id: int,
+        workspace_id: int,
+        *,
+        base_snapshot_id: int | None,
+        through_message_id: int,
+        messages: list[dict[str, Any]],
+        summary: str,
+    ) -> SessionView:
+        """重读历史水位和快照基线，防止覆盖生成摘要期间发生的更新。"""
+        session = await self._lock_session_for_compaction(session_id, user_id, workspace_id)
+        if await self.repo.latest_message_id(session_id) == through_message_id:
+            if await self.save_compact_snapshot_if_current(
+                session_id, base_snapshot_id, messages, summary, through_message_id,
+            ):
+                return await self.view(session)
+        raise AgentException.message(
+            "会话上下文已更新，请重试压缩",
+            status_code=409,
+            error_code="session_compaction_stale",
+        )
+
+    async def _lock_session_for_compaction(
+        self, session_id: int, user_id: int, workspace_id: int,
+    ) -> SessionRecord:
+        """与开启轮次时刷新会话的事务串行，活跃轮次检查只读其状态。"""
+        session = await self.repo.get_for_update(session_id)
+        if session is None:
+            raise AgentException.message("会话不存在", status_code=404)
+        if not await self.check_write_access(session, user_id, workspace_id):
+            raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
+        if session.lifecycle == "archived":
+            raise AgentException.message(
+                "会话已归档", status_code=409, error_code="session_archived",
+            )
+        if session.workflow_id is not None:
+            raise AgentException.message(
+                "工作流会话不支持压缩历史上下文",
+                status_code=409,
+                error_code="session_compaction_unsupported",
+            )
+        if await self.repo.active_turn_id(session_id) is not None:
+            raise AgentException.message(
+                "请等待当前轮次结束后再压缩",
+                status_code=409,
+                error_code="session_busy",
+            )
+        return session
 
     async def save_compact_snapshot_if_current(
         self,

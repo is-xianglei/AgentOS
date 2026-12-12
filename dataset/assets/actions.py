@@ -1,7 +1,7 @@
 """流水线文件资产的动作层（docs/data-integration-design.html N4，照参考 file_assets）。
 
 上传令牌是 15 分钟有效的 HS256 JWT（JWT 密钥签名），由调用 n8n 的一方签发；匿名分享令牌存哈希与 Fernet
-密文（密钥与人工数据集分享相同）。文件存 MinIO file-assets/ 前缀。
+密文（密钥与人工数据集分享相同）。文件按流水线和调用批次存入 MinIO。
 """
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,7 @@ import jwt
 from core import object_storage
 from core.config import settings
 from core.object_storage import ObjectStorageUnavailable
+from core.storage_names import pipeline_file_asset_key
 from dataset.actions import share_cipher, token_hash
 from dataset.assets import service as asset_scripts
 from dataset.assets.service import AssetView, UploadScope
@@ -186,10 +187,13 @@ async def upload(db: AsyncSession,
     if existing is not None:
         return file_ref(existing, share_token="")
     asset_id = str(uuid.uuid4())
-    day = datetime.now(UTC).strftime("%Y/%m/%d")
-    object_key = (
-        f"file-assets/{scope.pipeline_id}/{scope.purpose}/{day}/"
-        f"{scope.invocation_id}/{asset_id}.{extension}"
+    object_key = pipeline_file_asset_key(
+        scope.pipeline_id,
+        scope.purpose,
+        datetime.now(UTC).date(),
+        scope.invocation_id,
+        asset_id,
+        extension,
     )
     try:
         await object_storage.put_object(

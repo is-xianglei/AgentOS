@@ -120,8 +120,11 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
 1. ORM 表和列使用中文 comment；外键明确 ondelete；常用查询字段按需建立索引。
 2. 所有 ORM 默认继承 Base 的审计字段和软删除机制，不要随意物理删除。
 3. JSON 可变字段使用 MutableDict/MutableList 和 default=dict/list，禁止使用可变字面量作为默认值。
-4. 内置工具统一继承 PydanticTool(基类在 harness/domain/tool.py)，实现 async run；
-5. 发给模型的提示文案放 harness/domain/prompts/，由 harness/domain/roles/ 的角色
+4. JSONB 按字段约定的类型读写。对象和数组分别以 `dict` 和 `list` 交给 ORM，字段允许纯文本时保留原字符串。
+   只在接口需要 JSON 文本时显式序列化。排查重复编码时，用 PostgreSQL 的 `jsonb_typeof` 核对实际落库类型。
+   已明确允许删除异常存量时，按授权范围清理，应用代码只实现修正后的读写规则。
+5. 内置工具统一继承 PydanticTool(基类在 harness/domain/tool.py)，实现 async run；
+6. 发给模型的提示文案放 harness/domain/prompts/，由 harness/domain/roles/ 的角色
    (Assistant、SubAgent、Teammate、Compactor)组装成 Context；角色不做 I/O，不读配置、
    工作目录与日期，这些由运行时读好后传入。内置子代理规格在 harness/app/subagent_catalog.py，
    上下文压缩编排在 harness/app/compaction.py，压缩快照由执行体按基线条件写回 (数据层函数 save_turn_snapshot)。

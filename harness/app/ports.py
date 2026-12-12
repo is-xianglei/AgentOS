@@ -5,7 +5,7 @@
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.context_usage import ContextMeasurement
+from core.context_usage import ContextCapacity, ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
 from harness.domain.context import Context
@@ -232,6 +232,16 @@ class ResolvedModel:
     settings: ModelSettings
     provider_record_id: str | None = None
     context_length: int | None = None
+    cached_capacity: Callable[[str], ContextCapacity | None] | None = None
+    count_input: Callable[[Context[None], ModelSettings], Awaitable[int | None]] | None = None
+
+    def context_capacity(self, model_id: str) -> ContextCapacity | None:
+        """预览复用配置或此前测得的容量。"""
+        if self.context_length is not None and self.context_length > 0:
+            return ContextCapacity(self.context_length, "endpoint_config")
+        if self.cached_capacity is not None:
+            return self.cached_capacity(model_id)
+        return None
 
     @classmethod
     def from_client(cls, client: ModelClient, model_id: str | None = None) -> ResolvedModel:

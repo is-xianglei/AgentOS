@@ -1,6 +1,6 @@
 """本体建模域的动作层：Redis 统计缓存、试跑编排、发布与删除的提交后处理、哨兵 Skill 导出。
 
-缓存键带全局版本号：写操作提交后递增版本号，旧键随 TTL 过期；Redis 出错时直接查库，不影响结果。
+写操作提交后递增缓存失效计数，之前的结果随 TTL 过期；Redis 出错时直接查库，不影响结果。
 """
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from core.config import settings
 from core.errors import AgentException
+from core.storage_names import ONTOLOGY_GENERATION, ontology_cache_key, redis_prefix
 from dataset.actions import decode_parquet
 from dataset.rows import typed_row
 from ontology import trial as trial_scripts
@@ -28,7 +29,6 @@ from ontology.workspace import read_sentinel_export
 
 logger = logging.getLogger(__name__)
 
-_GENERATION_KEY = "ontology:cache:generation"
 _redis: Any = None
 _redis_failed_at: float = 0.0
 
@@ -51,7 +51,7 @@ def _client() -> Any:
 
 
 async def _generation(client: Any) -> str:
-    value = await client.get(_GENERATION_KEY)
+    value = await client.get(f"{redis_prefix()}:{ONTOLOGY_GENERATION.pattern}")
     return str(value or 0)
 
 
@@ -69,7 +69,8 @@ async def cached[T](
         return await load()
     try:
         client = _client()
-        key = f"ontology:cache:{await _generation(client)}:{kind}:{json.dumps(params, default=str, separators=(',', ':'))}"
+        generation = await _generation(client)
+        key = ontology_cache_key(kind, generation, params)
         raw = await client.get(key)
         if raw is not None:
             data = json.loads(raw)
@@ -91,12 +92,12 @@ async def cached[T](
 
 
 async def invalidate() -> None:
-    """写操作提交后调用：递增全局版本号，旧缓存键随 TTL 过期。"""
+    """提交后递增失效计数，让后续读取不再命中提交前的查询结果。"""
     global _redis_failed_at
     if not _cache_enabled():
         return
     try:
-        await _client().incr(_GENERATION_KEY)
+        await _client().incr(f"{redis_prefix()}:{ONTOLOGY_GENERATION.pattern}")
     except Exception as exc:  # noqa: BLE001
         _redis_failed_at = asyncio.get_running_loop().time()
         logger.warning("本体缓存失效失败：%s", type(exc).__name__)

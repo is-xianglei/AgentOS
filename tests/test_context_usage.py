@@ -13,18 +13,19 @@ import pytest
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
-from core.context_usage import ContextWindow
+from core.context_usage import ContextCapacity, ContextCategory, ContextWindow
 from core.event_bus import RunStreamBus
 from core.events import MAIN, EventType, RunEvent, StreamEvent
 from core.run_events import LocalRunEventStore
 from core.run_state import TurnState, fold
 from harness.adapters.models.anthropic_client import AnthropicClient
 from harness.adapters.models.openai_client import OpenAIClient
-from harness.app.ports import Effort, ModelSettings
+from harness.app.ports import Effort, ModelSettings, ResolvedModel
 from harness.domain.context import Context, PromptBlock, ToolSpec
 from harness.domain.memory import MemoryRecall
 from harness.domain.messages import ArtifactReference, AssistantMessage, ToolResult, UserMessage
 from harness.domain.roles.assistant import Assistant
+from runtime.lead_context import estimate_context_window
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.turn_follow import _subscribe
@@ -277,12 +278,16 @@ async def test_anthropic_usage_uses_real_input_and_official_capacity(
     assert windows[-1]["capacity_tokens"] == 200_000
     assert windows[-1]["capacity_source"] == "official_api"
     assert not windows[-1]["is_estimated"]
+    assert llm.cached_context_capacity("claude-sonnet") == ContextCapacity(200_000, "official_api")
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("timeout", "configured_capacity"), [(False, None), (True, 9000)])
-async def test_failed_count_falls_back_to_final_usage(
-    monkeypatch: pytest.MonkeyPatch, timeout: bool, configured_capacity: int | None,
+@pytest.mark.parametrize(
+    ("count_result", "configured_capacity"),
+    [("missing", None), ("timeout", 9000), ("overcount", 9000)],
+)
+async def test_unusable_count_breakdown_falls_back_to_local_estimates(
+    monkeypatch: pytest.MonkeyPatch, count_result: str, configured_capacity: int | None,
 ) -> None:
     count_calls = 0
     models_calls = 0
@@ -297,8 +302,24 @@ async def test_failed_count_falls_back_to_final_usage(
             })
         if request.url.path == "/v1/responses/input_tokens":
             count_calls += 1
-            if timeout:
+            if count_result == "timeout":
                 await asyncio.Event().wait()
+            if count_result == "overcount":
+                body = json.loads(request.content)
+                tokens = 1
+                if body["input"][0]["content"] == "你好":
+                    tokens = 200
+                else:
+                    instructions = body.get("instructions", "")
+                    if instructions:
+                        tokens += 35
+                    if "技能目录" in instructions:
+                        tokens += 5
+                    if body.get("tools"):
+                        tokens += 20
+                return httpx2.Response(
+                    200, json={"object": "response.input_tokens", "input_tokens": tokens}
+                )
             return httpx2.Response(404, json={"error": {"message": "No token counting"}})
         terminal = {
             "type": "response.completed",
@@ -313,25 +334,45 @@ async def test_failed_count_falls_back_to_final_usage(
     async def emit(event: StreamEvent) -> None:
         emitted.append(event)
 
-    monkeypatch.setattr("harness.adapters.models.context_usage._MEASUREMENT_TIMEOUT", 0.05)
+    if count_result == "timeout":
+        monkeypatch.setattr("harness.adapters.models.context_usage._MEASUREMENT_TIMEOUT", 0.05)
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(upstream)) as http_client:
         monkeypatch.setattr(
             "harness.adapters.models.openai_client.AsyncOpenAI",
             lambda **kwargs: AsyncOpenAI(http_client=http_client, **kwargs),
         )
         llm = OpenAIClient(
-            "fallback", api_key="test-no-count", base_url="https://gateway.example/v1"
+            "fallback", api_key=f"test-count-{count_result}", base_url="https://gateway.example/v1"
         )
         assembler = TurnEventAssembler(MAIN, 1, turn_id=None)
         step = AgentStep(
             llm, assembler, emit, report_context_usage=True, context_length=configured_capacity
         )
-        context = Context(instruction="系统", messages=(UserMessage("你好"),))
+        sections = ((ContextCategory.SYSTEM_PROMPT, "系统指令"), (ContextCategory.SKILLS, "技能目录"))
+        context = Context(
+            instruction=(PromptBlock("系统指令\n\n技能目录", sections=sections),),
+            messages=(UserMessage("你好"),),
+            tools=(ToolSpec("external_query", "搜索资料", {"type": "object"}, source="mcp:example"),),
+        )
         async with asyncio.timeout(2):
             await step.run(context, ModelSettings(model_id="deepseek-flash", max_tokens=128))
 
-    assert count_calls == 2
+    if count_result == "overcount":
+        assert count_calls == 5
+        windows = [
+            e.to_dict()["context_window"] for e in emitted if e.type is EventType.CONTEXT_USAGE
+        ]
+        assert any(
+            w["phase"] == "generating" and w["input_tokens"] == 200
+            and {v["key"]: v["tokens"] for v in w["categories"]}["system_prompt"] == 35
+            for w in windows if w["categories"]
+        )
+    else:
+        assert count_calls == 2
     window = emitted[-1].to_dict()["context_window"]
+    assert window["phase"] == "completed"
+    assert window["input_tokens"] == 25
+    assert window["output_tokens_so_far"] == 3
     assert window["total_tokens"] == 28
     if configured_capacity is None:
         assert models_calls == 1
@@ -341,8 +382,70 @@ async def test_failed_count_falls_back_to_final_usage(
         assert models_calls == 0
         assert window["capacity_tokens"] == configured_capacity
         assert window["capacity_source"] == "endpoint_config"
-    assert window["categories"] == []
     assert not window["is_estimated"]
+    assert [v["key"] for v in window["categories"]] == list(ContextCategory)
+    categories = {v["key"]: v["tokens"] for v in window["categories"]}
+    assert sum(categories.values()) == 28
+    assert all(v["is_estimated"] for v in window["categories"])
+    assert 0 < categories["system_prompt"] < 25
+    assert categories["skills"] > 0
+    assert categories["mcp"] > 0
+    assert categories["conversation"] > 3
+    assert categories["tools"] == categories["memory"] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+async def test_compaction_preview_counts_inline_image_with_model_input(
+    monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    http = httpx2 if provider == "openai" else httpx
+    path = "/v1/responses/input_tokens"
+    if provider == "anthropic":
+        path = "/v1/messages/count_tokens"
+
+    async def upstream(request: httpx2.Request | httpx.Request) -> httpx2.Response | httpx.Response:
+        assert request.url.path == path
+        body = json.loads(request.content)
+        assert body["model"] == "preview-model"
+        assert body["tools"][0]["name"] == "preview_lookup"
+        payload = json.dumps(body, ensure_ascii=False)
+        assert "压缩后的会话摘要" in payload
+        assert "dGVzdC1pbWFnZQ==" in payload
+        assert "当前系统提示" in payload
+        return http.Response(200, json={"input_tokens": 240, "object": "response.input_tokens"})
+
+    image = ArtifactReference("image-1", "example.png", "image/png", data=b"test-image")
+    context = Context[None](
+        instruction="当前系统提示",
+        messages=(UserMessage("压缩后的会话摘要", artifacts=(image,)),),
+        tools=(ToolSpec("preview_lookup", "客户档案查询", source="mcp:preview"),),
+    )
+    async with http.AsyncClient(transport=http.MockTransport(upstream)) as client:
+        if provider == "openai":
+            monkeypatch.setattr(
+                "harness.adapters.models.openai_client.AsyncOpenAI",
+                lambda **kwargs: AsyncOpenAI(http_client=client, **kwargs),
+            )
+            llm = OpenAIClient(
+                "fallback", api_key="test-image", base_url="https://api.openai.com/v1",
+            )
+        else:
+            monkeypatch.setattr(
+                "harness.adapters.models.anthropic_client.AsyncAnthropic",
+                lambda **kwargs: AsyncAnthropic(http_client=client, **kwargs),
+            )
+            llm = AnthropicClient(
+                "fallback", api_key="test-image", base_url="https://api.anthropic.com",
+            )
+        settings = ModelSettings(model_id="preview-model")
+        resolved = ResolvedModel(llm, settings, count_input=llm.count_context_input)
+        window = await estimate_context_window(context, resolved, settings)
+
+    assert window is not None
+    assert window.input_tokens == 240
+    assert window.is_estimated
+    assert window.output_tokens_so_far == 0
 
 
 def test_resumed_run_drops_usage_beyond_committed_watermark() -> None:

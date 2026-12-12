@@ -1,14 +1,9 @@
 """run 事件流存储:一个 turn 一条 Stream,Redis Streams 后端与进程内本地后端接口一致。
 
-Redis key 布局(format 即 STREAM_FORMAT,事件与快照的线路格式版本):
-- {prefix}:run:{format}:{turn_id}:events —— Stream,每条 entry 只有 data 字段,值为事件 JSON;
-  XADD 时按 MAXLEN≈maxlen 近似裁剪(只会多留,不会少于 maxlen)。
-- {prefix}:run:{format}:{turn_id}:projection —— Hash,state 字段为折叠后的 TurnState JSON;
-  与对应 XADD 放在同一个 MULTI 里写入,保证 projection 永远对齐 Stream 的某个前缀。
-格式版本进 key 名:Stream 里的事件本身不带版本,换格式后新旧事件不能混在同一个 key 里(否则 reducer 要解析两种格式),
-换版本即换一组 key,旧格式的 key 新代码读不到,由 TTL 或部署后的补过期清理(docs/stream-attribution-design.md 10.1)。
+事件 Stream 的 data 字段与快照 Hash 的 state 字段在同一个 MULTI 里写入。
+命名与生命周期见 docs/storage-conventions.md。
 
-游标是 Stream entry id("毫秒-序号"),两个后端语法一致,也是订阅方唯一的定位方式;事件本身不带编号。
+订阅方用 Stream entry ID（毫秒-序号）定位，两种后端的游标语法一致，与运行事件的 sequence 无关。
 执行只在数据库状态从 queued 转为 running 后启动，同一运行只有一个获准的启动者。
 """
 
@@ -24,14 +19,18 @@ from typing import Any, Protocol
 from core.config import settings
 from core.errors import AgentException
 from core.redis_client import RedisClients, build_redis_clients
+from core.storage_names import (
+    RUN_EVENTS,
+    RUN_PROJECTION,
+    TEAM_EVENTS,
+    TEAM_STREAM_PREFIX,
+    redis_prefix,
+)
 
 START_CURSOR = "0-0"
 # 订阅方单次阻塞读时长;阻塞连接池的 socket_timeout 据此放大。
 STREAM_BLOCK_MS = 5000
 READ_BATCH = 200
-_KEY_PREFIX = "agentos"
-# 事件与快照的线路格式版本:v2 是 subagent_event 外层与 main / sub_runs 快照(删除 actor 之后)。
-STREAM_FORMAT = "v2"
 
 Entry = tuple[str, dict[str, Any]]
 
@@ -110,18 +109,36 @@ def _decode(entries: Any) -> list[Entry]:
 class RedisRunEventStore:
     """Redis Streams 后端;客户端由调用方注入,便于测试按事件循环各建一套连接。"""
 
-    def __init__(self, clients: RedisClients, *, maxlen: int, key_prefix: str = _KEY_PREFIX):
+    def __init__(
+        self,
+        clients: RedisClients,
+        *,
+        maxlen: int,
+        key_prefix: str | None = None,
+    ) -> None:
         self._clients = clients
         self.maxlen = maxlen
-        self._prefix = key_prefix
+        self._prefix = redis_prefix() if key_prefix is None else key_prefix
 
     def events_key(self, turn_id: str) -> str:
-        return f"{self._prefix}:run:{STREAM_FORMAT}:{turn_id}:events"
+        if turn_id.startswith(TEAM_STREAM_PREFIX):
+            session_id = turn_id.removeprefix(TEAM_STREAM_PREFIX)
+            suffix = TEAM_EVENTS.pattern.format(session_id=session_id)
+        else:
+            suffix = RUN_EVENTS.pattern.format(run_id=turn_id)
+        return f"{self._prefix}:{suffix}"
 
-    def projection_key(self, turn_id: str) -> str:
-        return f"{self._prefix}:run:{STREAM_FORMAT}:{turn_id}:projection"
+    def projection_key(self, turn_id: str) -> str | None:
+        """团队流仅发送通知，不读写快照，也不对不存在的快照设置过期时间。"""
+        if turn_id.startswith(TEAM_STREAM_PREFIX):
+            return None
+        suffix = RUN_PROJECTION.pattern.format(run_id=turn_id)
+        return f"{self._prefix}:{suffix}"
 
     async def append(self, turn_id: str, data: str, projection: str | None = None) -> str:
+        key = self.projection_key(turn_id) if projection is not None else None
+        if projection is not None and key is None:
+            raise AgentException.message("团队通知流不能写入运行快照")
         async with self._clients.command.pipeline(transaction=True) as pipe:
             pipe.xadd(
                 self.events_key(turn_id),
@@ -129,14 +146,18 @@ class RedisRunEventStore:
                 maxlen=self.maxlen,
                 approximate=True,
             )
-            if projection is not None:
-                pipe.hset(self.projection_key(turn_id), mapping={"state": projection})
+            if key is not None:
+                pipe.hset(key, mapping={"state": projection})
             results = await pipe.execute()
         return str(results[0])
 
     async def capture(self, turn_id: str) -> StreamCapture:
+        key = self.projection_key(turn_id)
+        if key is None:
+            entries = await self._clients.command.xrange(self.events_key(turn_id), "-", "+")
+            return StreamCapture(None, _decode(entries))
         async with self._clients.command.pipeline(transaction=True) as pipe:
-            pipe.hget(self.projection_key(turn_id), "state")
+            pipe.hget(key, "state")
             pipe.xrange(self.events_key(turn_id), "-", "+")
             raw, entries = await pipe.execute()
         return StreamCapture(json.loads(raw) if raw else None, _decode(entries))
@@ -174,13 +195,17 @@ class RedisRunEventStore:
         ttl_ms = max(1, int(ttl_seconds * 1000))
         async with self._clients.command.pipeline(transaction=True) as pipe:
             pipe.pexpire(self.events_key(turn_id), ttl_ms)
-            pipe.pexpire(self.projection_key(turn_id), ttl_ms)
+            key = self.projection_key(turn_id)
+            if key is not None:
+                pipe.pexpire(key, ttl_ms)
             await pipe.execute()
 
     async def persist(self, turn_id: str) -> None:
         async with self._clients.command.pipeline(transaction=True) as pipe:
             pipe.persist(self.events_key(turn_id))
-            pipe.persist(self.projection_key(turn_id))
+            key = self.projection_key(turn_id)
+            if key is not None:
+                pipe.persist(key)
             await pipe.execute()
 
     async def ping(self) -> None:
@@ -244,6 +269,8 @@ class LocalRunEventStore:
         return [entry for entry in log.entries if cursor_key(entry[0]) > floor][:count]
 
     async def append(self, turn_id: str, data: str, projection: str | None = None) -> str:
+        if projection is not None and turn_id.startswith(TEAM_STREAM_PREFIX):
+            raise AgentException.message("团队通知流不能写入运行快照")
         log = self._log(turn_id, create=True)
         assert log is not None
         cursor = log.mint()

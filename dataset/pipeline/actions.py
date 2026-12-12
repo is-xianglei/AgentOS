@@ -23,6 +23,7 @@ from core import object_storage
 from core.config import settings
 from core.errors import AgentException
 from core.object_storage import ObjectStorageUnavailable
+from core.storage_names import DRY_RUN
 from dataset.assets import actions as asset_actions
 from dataset.assets.service import UploadScope
 from dataset.pipeline import contract
@@ -331,8 +332,11 @@ async def save_script(db: AsyncSession,
 # ------------------------------------------------------------------ 试运行
 
 
-def _dry_run_key(pipeline_id: int, dry_run_id: str) -> str:
-    return f"dry-runs/{pipeline_id}/{dry_run_id}.json"
+async def _read_dry_run(pipeline_id: int, dry_run_id: str) -> dict[str, Any]:
+    """预览、校验与发布共用同一份暂存结果。"""
+    key = DRY_RUN.pattern.format(pipeline_id=pipeline_id, dry_run_id=dry_run_id)
+    data = await object_storage.get_object(key)
+    return json.loads(data)
 
 
 def _gate(context: PipelineContext, rows: list[dict[str, Any]], max_rows: int) -> DryRunOutput:
@@ -481,10 +485,13 @@ async def dry_run(db: AsyncSession,
         "outputs": outputs,
         "output_checksum": contract.canonical_json_hash(outputs),
     }
+    key = DRY_RUN.pattern.format(pipeline_id=pipeline_id, dry_run_id=dry_run_id)
+    # 只替换当前流水线的试运行目录，不影响同级的文件资产。
+    directory = key.rpartition("/")[0] + "/"
     try:
-        await object_storage.remove_prefix(f"dry-runs/{pipeline_id}/")
+        await object_storage.remove_prefix(directory)
         await object_storage.put_object(
-            _dry_run_key(pipeline_id, dry_run_id),
+            key,
             json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"),
             "application/json",
         )
@@ -507,7 +514,7 @@ async def _load_dry_run(pipeline_id: int, dry_run_id: str, missing: str) -> dict
     except ValueError as exc:
         raise dataset_error("validation_failed", "非法的 dry_run_id") from exc
     try:
-        payload = json.loads(await object_storage.get_object(_dry_run_key(pipeline_id, dry_run_id)))
+        payload = await _read_dry_run(pipeline_id, dry_run_id)
     except (ObjectStorageUnavailable, ValueError) as exc:
         raise dataset_error("dry_run_not_found", missing) from exc
     if payload.get("pipeline_id") != pipeline_id:
@@ -655,7 +662,7 @@ async def publish(db: AsyncSession,
         )
     attestation = dict(context.attestation or {})
 
-    async def reject(db: AsyncSession, message: str) -> AgentException:
+    async def reject(message: str) -> AgentException:
         await pipeline_scripts.invalidate_pipeline_attestation(db, workspace_id, pipeline_id)
         return dataset_error("validation_failed", message)
 
@@ -671,13 +678,11 @@ async def publish(db: AsyncSession,
             "流水线编排或数据源在最近一次校验后发生变化，旧校验结果已失效。请重新执行预览并校验字段定义。"
         )
     try:
-        payload = json.loads(
-            await object_storage.get_object(_dry_run_key(pipeline_id, attestation["dry_run_id"]))
-        )
-    except ObjectStorageUnavailable, ValueError:
+        payload = await _read_dry_run(pipeline_id, attestation["dry_run_id"])
+    except (ObjectStorageUnavailable, ValueError) as exc:
         raise await reject(
             "最近一次试运行结果不存在或已过期，请重新执行预览并校验字段定义。"
-        ) from None
+        ) from exc
     outputs = list(payload.get("outputs") or [])
     if (
         payload.get("pipeline_id") != pipeline_id

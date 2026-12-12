@@ -28,6 +28,7 @@ from pydantic import ValidationError
 from core.config import settings
 from core.errors import AgentException
 from core.redis_client import RedisClients, build_redis_clients
+from core.storage_names import memory_retention_keys
 from harness.adapters.models.factory import create_model_client, resolve_scenario_model
 from harness.app.ports import (
     ModelClient,
@@ -583,7 +584,6 @@ class MemoryRetentionRunner:
 # 这样每个周期全集群只清理一次。持锁进程崩溃时，锁到期自动释放，下个周期由其他进程接手。
 # disable_redis_events=true 时改用进程内实现，只适合单进程本地调试，与 run 事件流的取舍一致。
 
-_KEY_PREFIX = "agentos:memory:retention"
 # 维护锁只发普通命令，用不到阻塞读；阻塞池按 0 秒 BLOCK 配置，不会被占用。
 _BLOCK_MS = 0
 
@@ -609,11 +609,10 @@ class RetentionCoordinator(Protocol):
 class RedisRetentionCoordinator:
     """Redis 后端：锁用 SET NX EX，游标是一个普通字符串键。"""
 
-    def __init__(self, clients: RedisClients, *, key_prefix: str = _KEY_PREFIX) -> None:
+    def __init__(self, clients: RedisClients, *, key_prefix: str | None = None) -> None:
         self._clients = clients
         self._redis = clients.command
-        self._lock_key = f"{key_prefix}:lock"
-        self._cursor_key = f"{key_prefix}:cursor"
+        self._lock_key, self._cursor_key = memory_retention_keys(key_prefix)
 
     async def try_acquire(self, ttl_seconds: int) -> bool:
         return bool(await self._redis.set(self._lock_key, "1", nx=True, ex=ttl_seconds))

@@ -14,7 +14,9 @@ from core.errors import AgentException
 from database.engine import get_db
 from harness.app.agent_service import AgentService
 from harness.app.mcp_admin import McpAdminService
+from harness.app.ports import ModelResolver
 from harness.bootstrap import default_harness
+from runtime.lead_context import ContextWindowEstimator
 from workspace import service as workspace_scripts
 
 security = HTTPBearer(auto_error=False)
@@ -125,6 +127,20 @@ async def get_agent_service(
     )
 
 
+async def get_model_resolver() -> ModelResolver:
+    """从组装根取得场景模型解析器。"""
+    return default_harness().model_resolver()
+
+
+async def get_context_window_estimator(
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+) -> ContextWindowEstimator:
+    """装配使用当前请求身份的主 Agent 输入估算入口。"""
+    runtime = default_harness().agent_runtime(user_id=current_user.id, workspace_id=workspace_id)
+    return runtime.estimate_compacted_context
+
+
 async def get_mcp_admin_service(
     db: DatabaseSession,
     current_user: CurrentUser,
@@ -147,11 +163,13 @@ __all__ = [
     "DatabaseSession",
     "PlatformAdmin",
     "get_agent_service",
+    "get_context_window_estimator",
     "get_current_active_user",
     "get_current_admin_user",
     "get_current_platform_admin",
     "get_current_user",
     "get_current_workspace_id",
     "get_mcp_admin_service",
+    "get_model_resolver",
     "get_db",
 ]

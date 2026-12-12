@@ -27,11 +27,11 @@ from core.run_events import (
     get_run_event_store,
 )
 from core.run_state import TurnState, restore, snapshot_frame
+from core.storage_names import team_stream_key
 from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
 from runtime.execution import run_end_status
 from runtime.operations.follow import activation_execution, input_turn, turn_execution
-from runtime.team import team_stream_key
 from session.service import TurnExecutionState
 
 logger = logging.getLogger(__name__)

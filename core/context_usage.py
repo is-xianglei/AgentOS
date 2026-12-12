@@ -5,6 +5,11 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
 
+type ContextCapacitySource = Literal[
+    "endpoint_config", "endpoint_metadata", "official_api", "official_docs"
+]
+type ContextPhase = Literal["assembling", "generating", "tool_running", "completed"]
+
 
 class ContextCategory(StrEnum):
     SYSTEM_PROMPT = "system_prompt"
@@ -15,10 +20,13 @@ class ContextCategory(StrEnum):
     MEMORY = "memory"
 
 
+type ContextBreakdown = tuple[tuple[ContextCategory, int], ...]
+
+
 @dataclass(frozen=True)
 class ContextCapacity:
     tokens: int
-    source: Literal["endpoint_config", "endpoint_metadata", "official_api", "official_docs"]
+    source: ContextCapacitySource
 
 
 @dataclass(frozen=True)
@@ -29,32 +37,48 @@ class ContextMeasurement:
     input_tokens: int | None = None
     output_tokens: int | None = None
     input_is_estimated: bool = True
-    input_breakdown: tuple[tuple[ContextCategory, int], ...] | None = None
+    input_breakdown: ContextBreakdown | None = None
 
 
 @dataclass(frozen=True)
 class ContextWindow:
     model_id: str
-    phase: Literal["assembling", "generating", "tool_running", "completed"]
+    phase: ContextPhase
     capacity: ContextCapacity | None = None
     input_tokens: int | None = None
     output_tokens_so_far: int | None = None
     is_estimated: bool = True
-    input_breakdown: tuple[tuple[ContextCategory, int], ...] | None = None
+    input_breakdown: ContextBreakdown | None = None
+    local_input_breakdown: ContextBreakdown | None = None
+
+    def _input_categories(self, input_tokens: int) -> dict[ContextCategory, int] | None:
+        """优先使用可与本次输入总量对齐的供应商探针分项。"""
+        if self.input_breakdown is not None:
+            measured = dict(self.input_breakdown)
+            if sum(measured.values()) <= input_tokens:
+                return measured
+
+        if self.local_input_breakdown is None:
+            return None
+        estimated = dict(self.local_input_breakdown)
+        estimated_total = sum(estimated.values())
+        if estimated_total <= input_tokens:
+            return estimated
+        return {key: tokens * input_tokens // estimated_total for key, tokens in estimated.items()}
 
     def to_dict(self, updated_at: datetime) -> dict[str, Any]:
         """以已知输入和输出加总，分项保留估算标记。"""
-        total = self.input_tokens
-        if total is not None:
-            total += self.output_tokens_so_far or 0
-
+        total = None
         categories = []
-        if total is not None and self.input_breakdown is not None:
-            breakdown = dict(self.input_breakdown)
-            conversation = total - sum(breakdown.values())
-            # 基线估算与实际用量可能因模型格式不同而不一致，不发布无法平衡的分项。
-            if conversation >= (self.output_tokens_so_far or 0):
-                breakdown[ContextCategory.CONVERSATION] = conversation
+        if self.input_tokens is not None:
+            total = self.input_tokens + (self.output_tokens_so_far or 0)
+            breakdown = self._input_categories(self.input_tokens)
+            if breakdown is not None:
+                # 将未归类输入、取整余量及本次输出都归入对话。
+                conversation = breakdown.get(ContextCategory.CONVERSATION, 0)
+                breakdown[ContextCategory.CONVERSATION] = conversation + total - sum(
+                    breakdown.values()
+                )
                 for category in ContextCategory:
                     categories.append({
                         "key": category.value,

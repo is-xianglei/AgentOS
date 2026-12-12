@@ -6,7 +6,11 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel
 
 from core.context_usage import ContextCapacity, ContextMeasurement
-from harness.adapters.models.context_usage import RequestBody, cached_token_count
+from harness.adapters.models.context_usage import (
+    RequestBody,
+    cached_token_count,
+    read_cached_token_count,
+)
 
 _ENDPOINT_FIELDS = ("context_length", "context_window", "max_model_len", "max_context_length")
 
@@ -82,3 +86,16 @@ async def measure_model_capacity(
         return None
     source = "official_api" if official_anthropic else "endpoint_metadata"
     return ContextMeasurement(capacity=ContextCapacity(tokens, source))
+
+
+def cached_model_capacity(
+    endpoint: tuple[str, str | None], model_id: str, *, official_anthropic: bool = False,
+) -> ContextCapacity | None:
+    """复用流式路径已经获取的容量，预览不额外请求模型元数据。"""
+    fields = ("max_input_tokens",) if official_anthropic else _ENDPOINT_FIELDS
+    probe = {"model": model_id, "capacity_fields": fields}
+    tokens = read_cached_token_count(endpoint, probe)
+    if tokens is None:
+        return None
+    source = "official_api" if official_anthropic else "endpoint_metadata"
+    return ContextCapacity(tokens, source)

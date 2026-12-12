@@ -29,18 +29,33 @@ type EncodeInput = Callable[[Context[None]], RequestBody]
 type MeasureContext = Callable[[], Awaitable[ContextMeasurement | None]]
 
 
+def _count_key(endpoint: tuple[str, str | None], request: RequestBody) -> bytes:
+    encoded = json.dumps((endpoint, request), separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).digest()
+
+
+def _read_cached_count(key: bytes) -> int | None:
+    cached = _counts.get(key)
+    if cached is not None and cached[0] > time.monotonic():
+        _counts.move_to_end(key)
+        return cached[1]
+    return None
+
+
+def read_cached_token_count(endpoint: tuple[str, str | None], request: RequestBody) -> int | None:
+    return _read_cached_count(_count_key(endpoint, request))
+
+
 async def cached_token_count(
     endpoint: tuple[str, str | None],
     request: RequestBody,
     count: CountTokens,
 ) -> int | None:
     """短期复用稳定输入的计数。缓存键绑定端点、密钥和实际请求，仅保留摘要。"""
-    encoded = json.dumps((endpoint, request), separators=(",", ":")).encode()
-    key = hashlib.sha256(encoded).digest()
-    cached = _counts.get(key)
-    if cached is not None and cached[0] > time.monotonic():
-        _counts.move_to_end(key)
-        return cached[1]
+    key = _count_key(endpoint, request)
+    cached = _read_cached_count(key)
+    if cached is not None:
+        return cached
 
     tokens = await count(request)
     if type(tokens) is not int or tokens < 0:

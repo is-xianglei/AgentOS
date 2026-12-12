@@ -12,6 +12,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from artifact.service import ArtifactService
+from core.context_usage import ContextWindow
 from core.errors import AgentException
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
 from core.events import ORCHESTRATOR_ACTOR
@@ -29,10 +30,13 @@ from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.sandbox_port import SandboxAccess
 from harness.app.tool_set import ToolSet
+from harness.domain.context import messages_from_rows
+from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope, WakeSink
 from hooks import HookContext, HookEvent, get_hook_registry
+from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls
 from runtime.execution import (
     admitted_handle,
@@ -42,6 +46,7 @@ from runtime.execution import (
     write_detached_run_end,
 )
 from runtime.lead import LeadExecution, LeadRun, fail_unprepared
+from runtime.lead_context import estimate_context_window, lead_role
 from runtime.operations.interaction import (
     CancelledInteraction,
     Decided,
@@ -61,11 +66,11 @@ from runtime.operations.admission import (
     replay_client_input,
 )
 from runtime.operations.calls import TurnResults
-from runtime.operations.turn import load_turn_start
+from runtime.operations.turn import load_turn_start, read_active_plan, read_skill_catalog
 from runtime.subagent import TeammateLaunch
 from runtime.turn_config import TurnConfiguration, configure_turn
 from session.contexts import get_context_kind
-from session.service import SessionView, TurnLaunch, TurnStart
+from session.service import SessionService, SessionView, TurnLaunch, TurnStart
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +181,58 @@ class AgentRuntime:
             raise AgentException.message("缺少可信用户或工作区上下文")
         scope = ToolScope(workspace_id=self.workspace_id, user_id=self.user_id)
         return await self.tool_resolver.resolve(db, scope)
+
+    async def estimate_compacted_context(
+        self, db: AsyncSession, session: SessionView, history: list[dict[str, Any]],
+    ) -> ContextWindow | None:
+        """预览压缩后的主 Agent 输入，记忆采用最近一轮已经冻结的召回。"""
+        resolved = await self._resolve_scope(db)
+        configuration = await configure_turn(
+            db,
+            session,
+            user_id=session.user_id,
+            workspace_id=session.workspace_id,
+            models=self.models,
+            tools=self.tools,
+            subagents=self.subagents,
+            binding=None,
+            injected=self.llm,
+            resolved=resolved,
+            resolve_compactor=False,
+        )
+        model = configuration.require_model()
+        settings = configuration.round_settings(session)
+        if not settings.model_id:
+            return None
+
+        catalog = await read_skill_catalog(db, session.workspace_id, configuration.skill_ids)
+        plan = await read_active_plan(db, session.id)
+        latest_turn = await SessionService(db).latest_turn_id(session.id)
+        memory = None
+        if latest_turn is not None:
+            turn = TurnRef(session.workspace_id, session.user_id, session.id, latest_turn)
+            memory = await self.memory_for().inherited(db, turn)
+        await db.commit()
+
+        messages = await load_model_artifacts(
+            db,
+            messages_from_rows(history),
+            workspace_id=session.workspace_id,
+            user_id=session.user_id,
+        )
+        await db.commit()
+        if memory is not None and memory.message_prefix:
+            messages += (UserMessage(text=memory.message_prefix),)
+        role = lead_role(
+            session,
+            configuration,
+            skills_catalog=catalog,
+            memory=memory,
+            active_plan=plan,
+        )
+        tools = configuration.tools_for_mode(plan is not None)
+        context = role.context(messages, tools.to_specs())
+        return await estimate_context_window(context, model, settings)
 
     async def start(
         self,

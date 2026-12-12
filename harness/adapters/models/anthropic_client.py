@@ -21,10 +21,14 @@ from anthropic.types import MessageParam, TextBlockParam, ToolChoiceToolParam, T
 from pydantic import BaseModel, ValidationError
 
 from core.config import settings as app_settings
-from core.context_usage import ContextMeasurement
+from core.context_usage import ContextCapacity, ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
-from harness.adapters.models.context_capacity import is_official_endpoint, measure_model_capacity
+from harness.adapters.models.context_capacity import (
+    cached_model_capacity,
+    is_official_endpoint,
+    measure_model_capacity,
+)
 from harness.adapters.models.context_usage import (
     MeasureContext,
     RequestBody,
@@ -560,6 +564,24 @@ class AnthropicClient(ModelClient):
             "tools": self._encode_tools(context.tools),
         }
 
+    def cached_context_capacity(self, model_id: str) -> ContextCapacity | None:
+        endpoint = (self.base_url, self.api_key)
+        official = is_official_endpoint(endpoint[0], "api.anthropic.com")
+        return cached_model_capacity(endpoint, model_id, official_anthropic=official)
+
+    async def count_context_input(self, context: Context[None], settings: ModelSettings) -> int:
+        """独立统计完整的 Messages 输入，供非生成请求预览多模态用量。"""
+        max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
+        thinking = self._thinking_kwargs(settings.effort, max_tokens)
+        options = {key: value for key, value in thinking.items() if value is not NOT_GIVEN}
+        async with AsyncAnthropic(
+            base_url=self.base_url, api_key=self.api_key, max_retries=0,
+        ) as client:
+            result = await client.messages.count_tokens(
+                model=settings.require_model_id(), **self._encode_context(context), **options,
+            )
+            return result.input_tokens
+
     async def stream(
         self,
         context: Context[None],
@@ -593,7 +615,7 @@ class AnthropicClient(ModelClient):
         stream = self._stream_message(client, request, settings.report_context_usage)
         if settings.report_context_usage:
             count_client = client.with_options(max_retries=0)
-            endpoint = (str(client.base_url), self.api_key)
+            endpoint = (self.base_url, self.api_key)
             count_settings: RequestBody = {"model": model}
             for key, value in thinking.items():
                 if value is not NOT_GIVEN:

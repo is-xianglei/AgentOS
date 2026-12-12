@@ -1,6 +1,6 @@
 """OAuth 授权进行中的 state 存储：Redis 后端与进程内后端，接口一致（OAuthStateStore 端口）。
 
-Redis key 为 {prefix}:mcp:oauth:state:{sha256(state)}，值是 McpOAuthPending 的 JSON，
+Redis 保存 McpOAuthPending JSON，命名见 docs/storage-conventions.md。
 SET EX 写入、GETDEL 一次性取出，多实例共享：发起授权与回跳完成可能落在不同 worker 上。key 里不放 state 原文，state 只出现在授权地址里。
 disable_redis_events=true 时退回进程内后端，只适合单进程本地调试，与 run 事件流的取舍一致（core/run_events.py）。
 Redis 客户端复用 core/redis_client.py 的构造方式，由组装根注入。
@@ -12,10 +12,9 @@ import time
 from collections.abc import Callable
 
 from core.redis_client import RedisClients
+from core.storage_names import MCP_OAUTH_STATE, redis_prefix
 from harness.app.mcp_port import OAuthStateStore
 from harness.domain.mcp_oauth import McpOAuthPending
-
-_KEY_PREFIX = "agentos"
 
 
 def _digest(state: str) -> str:
@@ -25,13 +24,14 @@ def _digest(state: str) -> str:
 class RedisOAuthStateStore(OAuthStateStore):
     """Redis 后端：SET EX 写入，GETDEL 原子地读出并删除，同一个 state 只能完成一次。"""
 
-    def __init__(self, clients: RedisClients, *, key_prefix: str = _KEY_PREFIX) -> None:
+    def __init__(self, clients: RedisClients, *, key_prefix: str | None = None) -> None:
         self._clients = clients
         self._redis = clients.command
-        self._prefix = key_prefix
+        self._prefix = redis_prefix() if key_prefix is None else key_prefix
 
     def key(self, state: str) -> str:
-        return f"{self._prefix}:mcp:oauth:state:{_digest(state)}"
+        suffix = MCP_OAUTH_STATE.pattern.format(digest=_digest(state))
+        return f"{self._prefix}:{suffix}"
 
     async def put(self, state: str, pending: McpOAuthPending, *, ttl_seconds: int) -> None:
         data = json.dumps(pending.to_dict(), ensure_ascii=False)

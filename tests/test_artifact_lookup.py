@@ -151,6 +151,8 @@ async def test_upload_miss_stores_bytes_then_persists_server_digest(
     put_object.assert_awaited_once()
     create.assert_awaited_once()
     assert put_object.await_args.args[1] == data
+    object_key = f"artifact/workspace/7/{create.await_args.kwargs['artifact_id']}"
+    assert put_object.await_args.args[0] == create.await_args.kwargs["object_key"] == object_key
     assert create.await_args.kwargs["sha256"] == hashlib.sha256(data).hexdigest()
 
 

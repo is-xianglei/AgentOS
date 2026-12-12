@@ -13,7 +13,7 @@ from typing import Any
 from core.context_usage import ContextCapacity, ContextWindow
 from harness.app.loop import StepResult
 from harness.app.ports import ModelClient, ModelSettings
-from harness.domain.context import Context
+from harness.domain.context import Context, estimate_context_input
 from harness.domain.messages import AssistantMessage
 from runtime.stream_assembler import TurnEventAssembler
 
@@ -52,7 +52,13 @@ class AgentStep:
                 report_context_usage=True,
                 context_length=capacity.tokens if capacity is not None else None,
             )
-            window = ContextWindow(settings.model_id, "assembling", capacity=capacity)
+            breakdown, _ = estimate_context_input(context)
+            window = ContextWindow(
+                model_id=settings.model_id,
+                phase="assembling",
+                capacity=capacity,
+                local_input_breakdown=breakdown,
+            )
         stream = self._llm.stream(context, settings)
         async with AsyncExitStack() as stack:
             if isinstance(stream, AsyncGenerator):

@@ -39,14 +39,21 @@ uv run uvicorn main:app --reload
 - `AGENTOS_DB_*`：连接池与数据库时限（等连接、等锁、单条语句、事务内空闲、事务总时长），经建连参数对每条连接生效，
   不改数据库角色或库级设置；连接池溢出条数按 `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` 推导。
   事务模式的连接池（如 Supabase pooler）可能不转发建连参数，接入时用 `SHOW lock_timeout` 等核对。
-- `AGENTOS_REDIS_URL`：run 事件流。启动时会自检，连不上就启动失败；单进程本地调试可以设
-  `AGENTOS_DISABLE_REDIS_EVENTS=true`，改用进程内后端。
+- `AGENTOS_STORAGE_NAMESPACE`：同一部署的 API 和后台进程共用；不同部署使用不同名称。
+- `AGENTOS_REDIS_URL`：运行与团队事件、MCP 临时授权、记忆清理协调和本体缓存。启动时自检。
+  `AGENTOS_DISABLE_REDIS_EVENTS=true` 时前三者改用进程内后端，本体缓存关闭，仅用于单进程调试。
+- `AGENTOS_MINIO_BUCKET`：每套部署共用一个桶，默认 `agentos-<namespace>-objects`，
+  保存附件、导入原件、试运行结果和流水线文件。
 - `AGENTOS_JWT_SECRET_KEY`：签发访问令牌的密钥。
 - `AGENTOS_LLM_PROVIDER`（anthropic / openai），以及对应的 `AGENTOS_ANTHROPIC_BASE_URL`、
   `AGENTOS_ANTHROPIC_API_KEY`、`AGENTOS_ANTHROPIC_MODEL` 或 `AGENTOS_OPENAI_BASE_URL`、
   `AGENTOS_OPENAI_API_KEY`、`AGENTOS_OPENAI_MODEL`。工作区里配置了模型时优先用工作区的，这组配置只作回退。
   Anthropic 的 base_url 不带 `/v1`，OpenAI 的必须带 `/v1`。
 - `AGENTOS_TEAM_MAX_AUTO_TURNS`：用户没有发言时，队友消息最多连续触发几个 lead 自动回合，默认 5，0 表示不自动触发。
+
+**查存储用途：** `uv run python -m core.storage_catalog` 列出本部署的键和目录；在命令后加一个
+Redis key、桶名、目录（以 `/` 结尾）或对象路径可查单项。内容、保留规则和读写入口见
+[Redis 与 MinIO 存储字典](docs/storage-conventions.md)。
 
 团队（Team）是邮箱机制：lead 用 TeamSpawn 派生的队友在各自的后台执行（激活）里独立工作，
 成员之间用 SendMessage 往收件箱投递，收件人被唤醒后自动收件；队友做完转空闲并把结论发给 lead，

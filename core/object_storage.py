@@ -1,8 +1,6 @@
-"""MinIO 对象存储:数据集导入原始文件、流水线试运行结果、文件资产(console docs/data-integration-plan.html K8)。
+"""通用附件、数据集导入原件、流水线试运行结果和文件资产的 MinIO 存储。
 
-只用一个桶(AGENTOS_MINIO_BUCKET),按键前缀分目录。SDK 是同步的,经 asyncio.to_thread 调用,
-不阻塞事件循环;首次使用时建桶。四项配置缺一即视为未配置,调用方把 ObjectStorageUnavailable
-转成 503,不回落到本地磁盘。日志不输出密钥与完整端点之外的连接信息。
+同步 SDK 在线程中调用。同一部署共用一个桶，按对象路径区分业务用途。
 """
 
 from __future__ import annotations
@@ -11,13 +9,15 @@ import asyncio
 import io
 import logging
 import threading
-from typing import Any
+
+from minio import Minio
+from minio.error import S3Error
 
 from core.config import settings
 
 logger = logging.getLogger(__name__)
 
-_client: Any = None
+_client: Minio | None = None
 _bucket_ready = False
 _lock = threading.Lock()
 
@@ -37,24 +37,27 @@ def object_storage_configured() -> bool:
     )
 
 
-def _ready_client() -> Any:
-    """线程里调用:懒建客户端并确保桶存在。"""
+def _ready_client(*, ensure_bucket: bool = False) -> Minio:
+    """写入和替换目录时按需建桶，单个对象的读取和删除不建桶。"""
     global _client, _bucket_ready
     if not object_storage_configured():
         raise ObjectStorageUnavailable("对象存储未配置（AGENTOS_MINIO_*）")
     with _lock:
         if _client is None:
-            from minio import Minio
-
             _client = Minio(
                 settings.minio_endpoint,
                 access_key=settings.minio_access_key,
                 secret_key=settings.minio_secret_key,
                 secure=settings.minio_secure,
             )
-        if not _bucket_ready:
+        if ensure_bucket and not _bucket_ready:
             if not _client.bucket_exists(settings.minio_bucket):
-                _client.make_bucket(settings.minio_bucket)
+                try:
+                    _client.make_bucket(settings.minio_bucket)
+                except S3Error as exc:
+                    # 其他进程可能在检查后先建好同一个桶。
+                    if exc.code != "BucketAlreadyOwnedByYou":
+                        raise
             _bucket_ready = True
         return _client
 
@@ -65,15 +68,14 @@ def _wrap(action: str, key: str, exc: Exception) -> ObjectStorageUnavailable:
 
 
 def _put(key: str, data: bytes, content_type: str) -> None:
-    client = _ready_client()
+    client = _ready_client(ensure_bucket=True)
     client.put_object(
         settings.minio_bucket, key, io.BytesIO(data), len(data), content_type=content_type
     )
 
 
 def _get(key: str) -> bytes:
-    client = _ready_client()
-    response = client.get_object(settings.minio_bucket, key)
+    response = _ready_client().get_object(settings.minio_bucket, key)
     try:
         return response.read()
     finally:
@@ -86,9 +88,12 @@ def _remove(key: str) -> None:
 
 
 def _remove_prefix(prefix: str) -> None:
-    client = _ready_client()
-    for item in client.list_objects(settings.minio_bucket, prefix=prefix, recursive=True):
-        client.remove_object(settings.minio_bucket, item.object_name)
+    if not prefix.endswith("/") or not prefix.strip("/"):
+        raise ObjectStorageUnavailable("批量删除必须指定非空目录前缀")
+    client = _ready_client(ensure_bucket=True)
+    bucket = settings.minio_bucket
+    for item in client.list_objects(bucket, prefix=prefix, recursive=True):
+        client.remove_object(bucket, item.object_name)
 
 
 async def put_object(key: str, data: bytes, content_type: str = "application/octet-stream") -> None:

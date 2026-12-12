@@ -283,6 +283,11 @@ class SessionRepository:
         )
         return list(await self.db.scalars(stmt))
 
+    async def latest_message_id(self, session_id: int) -> int | None:
+        """取得会话当前已落库的消息水位。"""
+        stmt = select(func.max(SessionMessage.id)).where(SessionMessage.session_id == session_id)
+        return await self.db.scalar(stmt)
+
     async def list_messages_range(
         self,
         session_id: int,

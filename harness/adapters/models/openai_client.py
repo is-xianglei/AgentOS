@@ -13,10 +13,11 @@ from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel
 
 from core.config import settings as app_settings
-from core.context_usage import ContextMeasurement
+from core.context_usage import ContextCapacity, ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
 from harness.adapters.models.context_capacity import (
+    cached_model_capacity,
     is_official_endpoint,
     measure_model_capacity,
     openai_context_capacity,
@@ -998,6 +999,37 @@ class OpenAIClient(ModelClient):
             request["tools"] = self._encode_response_tools(context.tools)
         return request
 
+    def cached_context_capacity(self, model_id: str) -> ContextCapacity | None:
+        if is_official_endpoint(self.base_url, "api.openai.com"):
+            return openai_context_capacity(self.base_url, model_id)
+        return cached_model_capacity((self.base_url, self.api_key), model_id)
+
+    @staticmethod
+    def _response_count_settings(model_id: str, reasoning: RequestBody) -> RequestBody:
+        settings: RequestBody = {"model": model_id}
+        if "reasoning" in reasoning:
+            settings["reasoning"] = reasoning["reasoning"]
+        extra_body = reasoning.get("extra_body", {}).copy()
+        if "reasoning_effort" in reasoning:
+            extra_body["reasoning_effort"] = reasoning["reasoning_effort"]
+        if extra_body:
+            settings["extra_body"] = extra_body
+        return settings
+
+    async def count_context_input(self, context: Context[None], settings: ModelSettings) -> int:
+        """独立统计完整的 Responses 输入，供非生成请求预览多模态用量。"""
+        async with AsyncOpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            max_retries=0,
+        ) as client:
+            reasoning = self._responses_reasoning_kwargs(settings.effort)
+            options = self._response_count_settings(settings.require_model_id(), reasoning)
+            result = await client.responses.input_tokens.count(
+                **options, **self._encode_response_context(context),
+            )
+            return result.input_tokens
+
     async def stream(
         self,
         context: Context[None],
@@ -1037,14 +1069,7 @@ class OpenAIClient(ModelClient):
                         context_measurement=ContextMeasurement(capacity=capacity),
                     )
             count_client = client.with_options(max_retries=0)
-            count_settings: RequestBody = {"model": model_id}
-            if "reasoning" in reasoning:
-                count_settings["reasoning"] = reasoning["reasoning"]
-            extra_body = reasoning.get("extra_body", {}).copy()
-            if "reasoning_effort" in reasoning:
-                extra_body["reasoning_effort"] = reasoning["reasoning_effort"]
-            if extra_body:
-                count_settings["extra_body"] = extra_body
+            count_settings = self._response_count_settings(model_id, reasoning)
 
             async def count(request: RequestBody) -> int | None:
                 result = await count_client.responses.input_tokens.count(**request)

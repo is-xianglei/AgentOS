@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from artifact.constants import MAX_MESSAGE_ARTIFACTS
+from core.context_usage import ContextCapacitySource, ContextCategory, ContextPhase
 from session.models import CLIENT_INPUT_ID_MAX_LENGTH
 
 
@@ -235,6 +236,37 @@ class PendingInputResponse(BaseModel):
 class SendMessageAccepted(BaseModel):
     session_id: int = Field(description="会话ID")
     stream: bool = Field(description="是否返回流")
+
+
+class ContextCategoryUsage(BaseModel):
+    key: ContextCategory
+    tokens: int = Field(ge=0)
+    is_estimated: bool
+
+
+class ContextWindowResponse(BaseModel):
+    """与聊天 SSE 的 context_window 使用相同字段。"""
+
+    model_id: str
+    capacity_tokens: int | None = Field(ge=1)
+    capacity_source: ContextCapacitySource | None
+    input_tokens: int | None = Field(ge=0)
+    output_tokens_so_far: int | None = Field(ge=0)
+    total_tokens: int | None = Field(ge=0)
+    is_estimated: bool
+    phase: ContextPhase
+    categories: list[ContextCategoryUsage]
+    updated_at: datetime
+
+
+class SessionCompactResponse(BaseModel):
+    compacted: bool = Field(description="是否写入了新的压缩快照")
+    history_tokens_before: int = Field(ge=0, description="压缩前历史上下文的估算 token 数")
+    history_tokens_after: int = Field(ge=0, description="处理后历史上下文的估算 token 数")
+    context_window: ContextWindowResponse | None = Field(
+        default=None,
+        description="压缩生效后按主 Agent 输入估算的上下文窗口，暂不可用时为空",
+    )
 
 
 class ActiveTurnResponse(BaseModel):
