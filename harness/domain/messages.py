@@ -58,12 +58,9 @@ def _scrub_json(value: Any) -> Any:
 class ThinkingBlock:
     """模型的一段思考，既是单次调用终局的载体，也是 assistant 消息的持久化块。
 
-    signature 与 redacted_data 是 provider 下发的不透明取值,与 ToolCall.id
-    同一性质:必须原样回传,但不构成 wire 形状泄漏。
-    Anthropic 要求思考块原样返回、不得修改重排或过滤,故二者必须落库;
-    OpenAI(DeepSeek)侧无签名概念,两者恒为 None。
-    redacted_data 承载 Anthropic 的 redacted_thinking 加密块,无可读文本,
-    与 signature 恒有其一为 None。
+    signature 与 redacted_data 是 provider 下发的不透明延续状态,与 ToolCall.id
+    同一性质:必须原样保存并回传,但不构成 wire 形状泄漏。Anthropic 用它们保存思考签名与
+    redacted_thinking 加密块;Responses API 用它们保存 reasoning 项 ID 与加密思考载荷。
     """
 
     text: str = ""
@@ -291,7 +288,7 @@ class AssistantMessage:
         blocks: list[AssistantBlock] = []
         for segment in thinking or []:
             # redacted_thinking 没有可读文本但必须保留,只有文本和加密载荷都为空才跳过。
-            if not segment.text and not segment.redacted_data:
+            if not segment.text and not segment.signature and not segment.redacted_data:
                 continue
             blocks.append(segment)
         if text:

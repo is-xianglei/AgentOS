@@ -1,4 +1,4 @@
-"""团队协作工具（邮箱机制，见 docs/team-mailbox-design.md）
+"""团队协作工具（邮箱机制）
 
 - TeamCreate   建团队
 - TeamSpawn    派生持久队友(teammate)，派生后它在自己的激活里独立工作

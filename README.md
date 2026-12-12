@@ -165,8 +165,7 @@ uv run pytest
 
 ## MCP
 
-AgentOS 作为 MCP 客户端，按工作区接入远程 MCP server（只支持 Streamable HTTP），设计见
-[docs/mcp-design.md](docs/mcp-design.md)。
+AgentOS 作为 MCP 客户端，按工作区接入远程 MCP server（只支持 Streamable HTTP）。
 
 - 开关：`AGENTOS_MCP_ENABLED`（默认 true）。关闭时回合不加载任何 MCP 工具，管理接口返回 403。
   其余超时与上限见 `.env.example` 的 MCP 段。
