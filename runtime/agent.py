@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import replace
@@ -15,7 +14,7 @@ from artifact.service import ArtifactService
 from core.context_usage import ContextWindow
 from core.errors import AgentException
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
-from core.events import ORCHESTRATOR_ACTOR
+from core.events import MAIN, ORCHESTRATOR_ACTOR, StreamEvent
 from harness.app.agent_service import ExecutionHandle
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
@@ -45,7 +44,7 @@ from runtime.execution import (
     stream_cursor,
     write_detached_run_end,
 )
-from runtime.lead import LeadExecution, LeadRun, fail_unprepared
+from runtime.lead import LeadExecution, LeadRun, turn_failure_info
 from runtime.lead_context import estimate_context_window, lead_role
 from runtime.operations.interaction import (
     CancelledInteraction,
@@ -485,6 +484,9 @@ class AgentRuntime:
             turn_id=launch.turn_id,
             session_id=launch.session_id,
             body=body,
+            failure_event=lambda exc: StreamEvent.error_event(
+                MAIN, launch.session_id, turn_failure_info(exc)
+            ),
         )
 
     async def _prepare_execution(
@@ -535,36 +537,24 @@ class AgentRuntime:
 
     async def _begin(
         self, db: AsyncSession, session_id: int, turn_id: UUID
-    ) -> tuple[TurnStart, LeadExecution] | None:
-        """读现场、解析作用域工具、准备执行体；准备阶段失败时按回合失败收尾并返回 None。"""
+    ) -> tuple[TurnStart, LeadExecution]:
+        """读现场、解析作用域工具并准备执行体。"""
         run = self._lead_run(session_id, turn_id)
-        try:
-            start = await load_turn_start(db, session_id, turn_id)
-            resolved = await self._resolve_scope(db)
-            execution = await self._prepare_execution(db, start, resolved, run)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await fail_unprepared(db, self.bus, run, exc)
-            return None
+        start = await load_turn_start(db, session_id, turn_id)
+        resolved = await self._resolve_scope(db)
+        execution = await self._prepare_execution(db, start, resolved, run)
         return start, execution
 
     async def _produce(self, db: AsyncSession, session_id: int, turn_id: UUID) -> None:
         """准备执行体并运行完整回合；收尾由执行包装层负责。"""
-        prepared = await self._begin(db, session_id, turn_id)
-        if prepared is None:
-            return
-        start, execution = prepared
+        start, execution = await self._begin(db, session_id, turn_id)
         await execution.run_turn(start)
 
     async def _produce_interaction(
         self, db: AsyncSession, session_id: int, turn_id: UUID
     ) -> None:
         """人工交互已决定的回合：接着执行挂起时那一批工具，再回到主循环（§11.3）。"""
-        prepared = await self._begin(db, session_id, turn_id)
-        if prepared is None:
-            return
-        start, execution = prepared
+        start, execution = await self._begin(db, session_id, turn_id)
         await execution.continue_interaction(start)
 
 async def apply_user_prompt_hooks(session_id: int, user_content: str) -> str | None:

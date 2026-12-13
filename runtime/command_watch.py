@@ -16,7 +16,6 @@ from collections.abc import Callable
 
 from database.engine import AsyncSessionLocal
 from harness.app.sandbox import SessionSandboxes, command_outcome
-from harness.domain.tool import WakeSink
 from harness.domain.sandbox import (
     CommandState,
     OutputCursor,
@@ -24,6 +23,7 @@ from harness.domain.sandbox import (
     SandboxGone,
     SandboxRef,
 )
+from harness.domain.tool import WakeSink
 from sandbox.schemas import CommandOutcome, LiveSandbox, SandboxRelease, WatchedCommand
 from sandbox.service import (
     claim_command_watch,
@@ -141,17 +141,10 @@ class SandboxMaintenance:
 
     async def _watch_sandbox(self, items: list[WatchedCommand]) -> None:
         binding = items[0].binding
-        try:
-            ref = await self._sandboxes.handle(binding)
-        except SandboxGone:
-            # handle 已把沙箱与其中运行中的命令标为 lost 并通知接收方。
+        if binding.state != "active":
             return
-        except SandboxError:
-            logger.warning(
-                "沙箱暂时不可用，命令看护留到租约过期后重试，沙箱记录 ID=%s",
-                binding.row_id,
-                extra={"session_id": binding.session_id, "sandbox_row_id": binding.row_id},
-            )
+        ref = await self._resume_sandbox(binding.row_id, binding.ref())
+        if ref is None:
             return
         for item in items:
             try:
@@ -170,8 +163,9 @@ class SandboxMaintenance:
         if status is None:
             # 账本里有、沙箱里没有：启动之前就崩溃了（launching），或沙箱被换过；都按丢失收尾并通知。
             async with AsyncSessionLocal() as db:
-                await finish_watched_command(db, command_id, self._owner, _LOST_OUTCOME)
+                _, wakes = await finish_watched_command(db, command_id, self._owner, _LOST_OUTCOME)
                 await db.commit()
+            self._wake(wakes)
             return
         limit = self._sandboxes.config().output_limit_chars
         progress = await driver.poll_command(
@@ -266,21 +260,25 @@ class SandboxMaintenance:
         listed = {item.external_id for item in inventory}
         for row in live:
             if row.state == "active" and row.external_id is not None and row.external_id not in listed:
-                await self._confirm_lost(row)
+                await self._resume_sandbox(row.row_id, SandboxRef(driver.name, row.external_id))
 
-    async def _confirm_lost(self, row: LiveSandbox) -> None:
-        """清单里没有的存活沙箱：resume 核实，驱动确认不存在才转 lost。"""
-        assert row.external_id is not None
-        driver = self._sandboxes.driver()
+    async def _resume_sandbox(self, row_id: int, ref: SandboxRef) -> SandboxRef | None:
+        """看护和对账都在事务外恢复沙箱；仅在确认丢失时单独提交，再唤醒接收方。"""
         try:
-            await driver.resume(SandboxRef(driver.name, row.external_id))
+            return await self._sandboxes.driver().resume(ref)
         except SandboxGone:
             async with AsyncSessionLocal() as db:
-                wakes = await mark_sandbox_lost(db, row.row_id, row.external_id)
+                wakes = await mark_sandbox_lost(db, row_id, ref.external_id)
                 await db.commit()
             self._wake(wakes)
-        except SandboxError:
-            return
+        except SandboxError as exc:
+            logger.warning(
+                "恢复沙箱失败，稍后重试，沙箱记录 ID=%s，错误类型=%s",
+                row_id,
+                type(exc).__name__,
+                extra={"sandbox_row_id": row_id, "error": exc.message},
+            )
+        return None
 
 
 def _creating_owner(rows: dict[int, LiveSandbox], row_label: str | None) -> bool:

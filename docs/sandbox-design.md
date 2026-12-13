@@ -561,7 +561,7 @@ SDK 的事实（源码核对）与对应处理：
 | 全同步：控制面用 `requests.Session`，数据面用 `httpx.Client`，没有 asyncio 接口（`sandbox.py` 的 `_build_session` / `_build_data_client`） | 全部经专用线程池（`run_in_executor`）执行，池大小 `AGENTOS_SANDBOX_IO_THREADS`，不占默认线程池 |
 | `Config` 的各字段默认从 `CUBE_*` 环境变量读取（`_config.py:14-38`） | 一律显式传 `Config(...)`，值来自 `AGENTOS_CUBE_*`，不让 SDK 读进程环境 |
 | `request_timeout` 默认 30s；pause、resume、connect、快照这类长路由下限 160s / 280s（`_config.py:40-46`） | 显式设置；长路由只出现在恢复与归档路径 |
-| 数据面客户端没有读超时（`_commands.py` 注释） | 每次 `commands.run` 都传 `timeout`；助手调用都是短调用，默认 15s |
+| 数据面客户端没有读超时（`_commands.py` 注释） | 每次 `commands.run` 都传 `timeout`；命令助手使用 `AGENTOS_CUBE_HELPER_TIMEOUT_SECONDS`，重试时重新计时 |
 | `commands.run` 省略 `user` 时以 root 身份请求 | 助手以 root 调用，由它把命令切到 agent / agent-ro；文件写入显式传 `user` |
 | `commands.run` 只有前台执行，没有后台句柄、`list`、`kill`（`_commands.py:236-341`） | 后台由命令助手实现（6.2 节）。不用 PTY：PTY 合并 stdout/stderr，还带终端语义 |
 | `files.read(path, format="stream")` 名义上返回迭代器，实际先把整个响应读进内存（`_filesystem.py:104-160`） | 先 `files.stat` 核对大小，超过上限不读 |
@@ -1069,6 +1069,7 @@ MicroVM 有独立的内核、文件系统和网络。一台 VM 只属于一个�
 | `AGENTOS_CUBE_PROXY_PORT_HTTP` | 80 | |
 | `AGENTOS_CUBE_SANDBOX_DOMAIN` | cube.app | |
 | `AGENTOS_CUBE_REQUEST_TIMEOUT_SECONDS` | 30 | 控制面短路由时限 |
+| `AGENTOS_CUBE_HELPER_TIMEOUT_SECONDS` | 15 | Cube 数据面单次调用命令助手的时限（正整数秒），不限制用户命令的运行时长 |
 | `AGENTOS_SANDBOX_IO_THREADS` | 16 | 驱动专用线程池大小 |
 | `AGENTOS_SANDBOX_IDLE_PAUSE_SECONDS` | 900 | Cube 空闲暂停阈值 |
 | `AGENTOS_SANDBOX_ARCHIVE_AFTER_SECONDS` | 604800 | 归档阈值（S4） |
@@ -1089,6 +1090,7 @@ MicroVM 有独立的内核、文件系统和网络。一台 VM 只属于一个�
 | `AGENTOS_SANDBOX_EXEC_TIMEOUT_SECONDS` | 60 | Glob、Grep 这类短调用的期限（实现时新增） |
 | `AGENTOS_CUBE_ALLOW_INSECURE_HTTP` | false | 是否允许 http 的 CubeAPI 地址（实现时新增，取代「生产环境」的判断） |
 | `AGENTOS_SANDBOX_HOST_ROOT` | driver=host 时必填 | host 驱动的会话目录根 |
+| `AGENTOS_SANDBOX_HOST_HELPER_TIMEOUT_SECONDS` | 30 | host 驱动单次调用命令助手的时限（正整数秒） |
 
 删除：`AGENTOS_SKILL_EXEC_MAX_OUTPUT`。保留：`AGENTOS_SKILL_EXEC_ENABLED`、`AGENTOS_SKILL_EXEC_TIMEOUT`。
 

@@ -1,7 +1,7 @@
 """lead 回合的执行体。
 
 LeadExecution 与调用方共用本次后台执行的 AsyncSession。领域 Service 负责数据访问，执行体在模型、Hook、
-记忆选择器、压缩模型和工具调用之间编排；后台执行结束时统一提交，失败时回滚本次执行的数据库改动。
+记忆选择器、压缩模型和工具调用之间编排；后台执行包装层负责提交和异常终态。
 run_turn 执行新回合，continue_interaction 接续用户已决定的人工交互。
 """
 
@@ -51,7 +51,6 @@ from runtime.operations.turn import (
     SuspendRequest,
     abandon_turn,
     complete_turn,
-    fail_turn,
     publish_decided_result,
     read_task_snapshot,
     resume_turn_running,
@@ -480,10 +479,7 @@ class LeadExecution:
             defer_after_commit(lambda: memory.after_commit(ticket))
 
     async def _guard(self, work: Awaitable[None]) -> None:
-        """执行失败时已落库的部分保留，终态操作补齐配对结果、回合与会话 failed，再补发 error 事件。
-
-        取消原样抛出，由执行包装层补写中断终态。
-        """
+        """需要人工处理的回合已收尾，其余异常交给后台执行包装层。"""
         session_id, turn_id = self.run.session_id, str(self.run.turn_id)
         try:
             await work
@@ -492,23 +488,6 @@ class LeadExecution:
         except asyncio.CancelledError:
             logger.warning("会话处理被取消", extra={"session_id": session_id, "turn_id": turn_id})
             raise
-        except Exception as exc:
-            logger.exception("处理会话消息失败", extra={"session_id": session_id, "turn_id": turn_id})
-            await self.fail()
-            # 先写终态再 emit，run_end 到收尾时才发出，必然排在其后。
-            await self.bus.emit(
-                StreamEvent.error_event(MAIN, session_id, turn_failure_info(exc))
-            )
-
-    async def fail(self) -> None:
-        """写失败终态。"""
-        try:
-            await fail_turn(self.db, self.run.session_id, self.run.turn_id)
-        except Exception:
-            logger.exception(
-                "持久化交互轮次异常终态失败",
-                extra={"session_id": self.run.session_id, "turn_id": str(self.run.turn_id)},
-            )
 
     async def _abandon(self, tool_call: ToolCall) -> None:
         logger.warning(
@@ -516,8 +495,8 @@ class LeadExecution:
             tool_call.tool_name,
             extra={"session_id": self.run.session_id, "turn_id": str(self.run.turn_id)},
         )
-        await abandon_turn(
-            self.db, self.run.session_id, self.run.turn_id, tool_call.id
+        self.calls.wake(
+            await abandon_turn(self.db, self.run.session_id, self.run.turn_id, tool_call.id)
         )
         await self.bus.emit(
             StreamEvent.error_event(
@@ -585,20 +564,3 @@ async def apply_stop_hooks(
         if outcome.continuation:
             return outcome.continuation
     return None
-
-
-async def fail_unprepared(
-    db: AsyncSession, bus: RunBus, run: LeadRun, exc: Exception
-) -> None:
-    """准备阶段（读现场、解析作用域工具、回合配置）就失败：按回合失败收尾并补发 error 事件。"""
-    logger.exception(
-        "处理会话消息失败", extra={"session_id": run.session_id, "turn_id": str(run.turn_id)}
-    )
-    try:
-        await fail_turn(db, run.session_id, run.turn_id)
-    except Exception:
-        logger.exception(
-            "持久化交互轮次异常终态失败",
-            extra={"session_id": run.session_id, "turn_id": str(run.turn_id)},
-        )
-    await bus.emit(StreamEvent.error_event(MAIN, run.session_id, turn_failure_info(exc)))

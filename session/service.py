@@ -2047,9 +2047,11 @@ class SessionService:
             )
         )
 
-    async def fail_turn(self, session_id: int, turn_id: UUID) -> tuple[WakeHint, ...]:
-        """回合失败：已落库的部分保留，悬空的工具调用补配对结果，轮次 failed，会话 failed（可再发言）。"""
+    async def fail_turn(self, session_id: int, turn_id: UUID) -> tuple[WakeHint, ...] | None:
+        """失败时补齐悬空工具结果并建后继。停止等其他路径已收尾时返回 None。"""
         turn = await self._lock_turn(turn_id)
+        if turn.session_id != session_id or turn.status != "running":
+            return None
         await self._pair_dangling(turn)
         return successor_wake(
             await self._close_turn(await self.get_required(session_id), turn, "failed", "failed")

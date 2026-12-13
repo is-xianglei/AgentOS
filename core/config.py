@@ -196,6 +196,7 @@ class Settings(BaseSettings):
     sandbox_watch_poll_seconds: float = Field(default=2, gt=0)  # 后台命令看护的轮询间隔
     sandbox_watch_lease_seconds: int = Field(default=30, ge=5)  # 看护租约
     sandbox_host_root: str | None = None  # host 驱动的沙箱目录根;driver=host 时必填
+    sandbox_host_helper_timeout_seconds: int = Field(default=30, ge=1)  # 本机命令助手单次调用期限
 
     # --- CubeSandbox(driver=cube 时使用) -----------------------
     cube_api_url: str | None = None  # CubeAPI 地址,driver=cube 时必填
@@ -205,6 +206,7 @@ class Settings(BaseSettings):
     cube_proxy_port_http: int = Field(default=80, ge=1, le=65535)
     cube_sandbox_domain: str = "cube.app"
     cube_request_timeout_seconds: float = Field(default=30, gt=0)  # 控制面短路由时限
+    cube_helper_timeout_seconds: int = Field(default=15, ge=1)  # 数据面命令助手单次调用期限
     # 是否允许 http 的 CubeAPI 地址:API Key 会明文传输,只在可信内网调试时打开。
     cube_allow_insecure_http: bool = False
 

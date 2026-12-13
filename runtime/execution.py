@@ -12,13 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, text, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
-from core.errors import AgentException
+from core.errors import AgentException, DatabaseTimeoutError
 from core.event_bus import OffsetSource, RunStreamBus
-from core.events import BusEvent, RunEvent
+from core.events import BusEvent, RunEvent, StreamEvent
 from core.run_events import START_CURSOR, get_run_event_store
 from core.run_state import TurnState, restore
 from core.wake import WakeHint
@@ -39,6 +40,8 @@ from team.models import TeamActivationRecord
 logger = logging.getLogger(__name__)
 LOCAL_STOP_TIMEOUT_SECONDS = 5.0
 OFFSET_RESERVATION = 32
+
+type TurnFailureEvent = Callable[[Exception], StreamEvent]
 
 
 class _DatabaseOffsetSource(OffsetSource):
@@ -91,9 +94,11 @@ class _Execution:
     session_id: int
     start_cursor: str
     offset_model: type[SessionTurnRecord] | type[TeamActivationRecord]
+    failure_event: TurnFailureEvent | None = None
     task: asyncio.Task[None] | None = None
     bus: RunStreamBus | None = None
     cancel_requested: bool = False
+    finishing: bool = False
 
 
 _executions: dict[UUID, _Execution] = {}
@@ -111,9 +116,10 @@ async def launch_turn_execution(
     turn_id: UUID,
     session_id: int,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
+    failure_event: TurnFailureEvent | None = None,
 ) -> ExecutionHandle:
     """在本进程启动一个 lead 或 Workflow 回合。"""
-    return await _launch(turn_id, session_id, body, SessionTurnRecord)
+    return await _launch(turn_id, session_id, body, SessionTurnRecord, failure_event)
 
 
 async def launch_activation_execution(
@@ -179,6 +185,7 @@ async def _launch(
     session_id: int,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
     offset_model: type[SessionTurnRecord] | type[TeamActivationRecord],
+    failure_event: TurnFailureEvent | None = None,
 ) -> ExecutionHandle:
     if _shutting_down:
         raise AgentException.message("服务正在关闭，请稍后重试", status_code=503)
@@ -187,7 +194,7 @@ async def _launch(
         return ExecutionHandle(run_id, session_id, existing.start_cursor)
 
     start_cursor = await stream_cursor(run_id)
-    execution = _Execution(run_id, session_id, start_cursor, offset_model)
+    execution = _Execution(run_id, session_id, start_cursor, offset_model, failure_event)
     execution.task = asyncio.create_task(_run(execution, body), name=f"run:{run_id}")
     _executions[run_id] = execution
     execution.task.add_done_callback(lambda task: _on_done(execution, task))
@@ -264,7 +271,8 @@ async def _run(
         state,
     )
     execution.bus = bus
-    status = "failed"
+    failure_event = execution.failure_event
+    status = None if failure_event is not None else "failed"
     cancelled = False
     pending_wakes: list[WakeHint] = []
     wake_token = _pending_wakes.set(pending_wakes)
@@ -273,37 +281,56 @@ async def _run(
     committed = False
     try:
         async with _execution_slots:
-            async with AsyncSessionLocal() as db:
-                await bus.emit(RunEvent.run_started(run_key, execution.session_id))
-                if state.attempt > 0 or state.last_offset > 0:
-                    watermark, sub_run_watermarks = await _resume_watermarks(db, execution)
-                    await bus.emit(
-                        RunEvent.run_resumed(
-                            run_key,
-                            attempt=max(bus.state.attempt, 2),
-                            watermark=watermark,
-                            sub_run_watermarks=sub_run_watermarks,
+            try:
+                async with AsyncSessionLocal() as db:
+                    await bus.emit(RunEvent.run_started(run_key, execution.session_id))
+                    if state.attempt > 0 or state.last_offset > 0:
+                        watermark, sub_run_watermarks = await _resume_watermarks(db, execution)
+                        await bus.emit(
+                            RunEvent.run_resumed(
+                                run_key,
+                                attempt=max(bus.state.attempt, 2),
+                                watermark=watermark,
+                                sub_run_watermarks=sub_run_watermarks,
+                            )
                         )
-                    )
-                try:
-                    await body(bus, db)
+                    try:
+                        await body(bus, db)
+                    except Exception as exc:
+                        execution.finishing = True
+                        if failure_event is None or isinstance(
+                            exc, (SQLAlchemyError, DatabaseTimeoutError)
+                        ):
+                            raise
+                        logger.exception(
+                            "处理会话消息失败",
+                            extra={"session_id": execution.session_id, "turn_id": run_key},
+                        )
+                        # 业务或模型异常时尽量保留已经写入的消息和工具账本。
+                        await _stage_turn_failure(db, execution, bus, failure_event(exc))
+                    execution.finishing = True
                     await db.commit()
                     committed = True
                     status = await _run_status(db, execution.run_id)
-                except asyncio.CancelledError:
-                    cancelled = True
-                    await db.rollback()
-                    raise
-                except Exception as exc:
-                    await db.rollback()
-                    translated = database_timeout_error(exc)
-                    if translated is not None:
-                        exc = translated
-                    logger.exception(
-                        "后台执行失败",
-                        extra={"run_id": run_key, "error_type": type(exc).__name__},
-                    )
-                    status = "failed"
+            except Exception as exc:
+                execution.finishing = True
+                failure = database_timeout_error(exc) or exc
+                logger.exception(
+                    "后台执行失败",
+                    extra={
+                        "session_id": execution.session_id,
+                        "run_id": run_key,
+                        "error_type": type(failure).__name__,
+                    },
+                )
+                if not committed:
+                    pending_wakes.clear()
+                    pending_after_commit.clear()
+                    if failure_event is not None:
+                        status = await _finish_failed_turn(execution, bus, failure_event(failure))
+                        committed = status is not None
+                        if not committed:
+                            pending_wakes.clear()
             if committed:
                 for action in pending_after_commit:
                     try:
@@ -317,11 +344,14 @@ async def _run(
                         )
     except asyncio.CancelledError:
         cancelled = True
+        if not committed:
+            pending_wakes.clear()
     finally:
+        execution.finishing = True
         _pending_after_commit.reset(after_commit_token)
         _pending_wakes.reset(wake_token)
         await bus.close()
-        if not cancelled and not execution.cancel_requested:
+        if status is not None and not cancelled and not execution.cancel_requested:
             event = RunEvent.run_end(run_key, run_end_status(status))
             try:
                 await bus.write_terminal(event)
@@ -343,6 +373,36 @@ async def _run(
             "后台执行已结束",
             extra={"run_id": run_key, "status": status, "cancelled": cancelled},
         )
+
+
+async def _finish_failed_turn(
+    execution: _Execution,
+    bus: RunStreamBus,
+    event: StreamEvent,
+) -> str | None:
+    """原执行会话已关闭并回滚，在独立事务里补终态。"""
+    try:
+        async with AsyncSessionLocal.begin() as db:
+            await _stage_turn_failure(db, execution, bus, event)
+            return await _run_status(db, execution.run_id)
+    except Exception:
+        logger.exception(
+            "持久化交互轮次异常终态失败",
+            extra={"session_id": execution.session_id, "turn_id": str(execution.run_id)},
+        )
+        # 数据库仍可能留着活跃轮次，保留停止入口，不向客户端伪报终态。
+        return None
+
+
+async def _stage_turn_failure(
+    db: AsyncSession, execution: _Execution, bus: RunStreamBus, event: StreamEvent,
+) -> None:
+    """写终态，并登记提交后才发出的错误事件与后继唤醒。"""
+    wakes = await SessionService(db).fail_turn(execution.session_id, execution.run_id)
+    if wakes is None:
+        return
+    wake(wakes)
+    defer_after_commit(lambda: bus.emit(event))
 
 
 async def _run_status(db: AsyncSession, run_id: UUID) -> str:
@@ -431,9 +491,13 @@ async def cancel_turn(
 ) -> TurnTermination:
     """停止本地执行并写入轮次取消终态。"""
     execution = _executions.get(turn_id)
+    if execution is not None and execution.session_id != session_id:
+        execution = None
     if execution is not None and execution.task is not None and not execution.task.done():
-        execution.cancel_requested = True
-        execution.task.cancel()
+        # 开始收尾后由数据库决定停止请求是否还能生效，避免打断已提交的后继唤醒。
+        if not execution.finishing:
+            execution.cancel_requested = True
+            execution.task.cancel()
         await asyncio.wait({execution.task}, timeout=LOCAL_STOP_TIMEOUT_SECONDS)
 
     service = SessionService(db)
@@ -443,6 +507,8 @@ async def cancel_turn(
     else:
         termination = await service.finish_turn_cancel(session, turn)
     await db.commit()
+    if execution is not None:
+        execution.cancel_requested = True
     await write_detached_run_end(
         termination.turn_id,
         termination,

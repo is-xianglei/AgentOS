@@ -319,11 +319,6 @@ async def complete_turn(
     return TurnCompleted(ticket, wake=wake)
 
 
-async def fail_turn(db: AsyncSession, session_id: int, turn_id: UUID) -> tuple[WakeHint, ...]:
-    """终态：回合失败，已落库的部分保留，悬空调用补配对结果，会话 failed；有未消费输入时建后继回合。"""
-    return await SessionService(db).fail_turn(session_id, turn_id)
-
-
 async def abandon_turn(
     db: AsyncSession,
     session_id: int,

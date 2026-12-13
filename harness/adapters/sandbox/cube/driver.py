@@ -54,8 +54,6 @@ _LAYOUT = SandboxLayout(
     skills="/opt/agentos/skills",
     tmp="/tmp",
 )
-# 助手调用都是短调用：数据面客户端没有读超时，每次都显式给期限。
-_HELPER_TIMEOUT_SECONDS = 15
 # 句柄在这段时间内确认过存在就直接用，不再 connect；暂停中的数据面请求会被平台自动恢复。
 _HANDLE_FRESH_SECONDS = 30
 
@@ -70,6 +68,7 @@ class CubeSettings:
     proxy_port: int
     sandbox_domain: str
     request_timeout_seconds: float
+    helper_timeout_seconds: int
     io_threads: int
     log_max_bytes: int
 
@@ -275,7 +274,9 @@ class CubeSandboxDriver:
         line = shlex.join([codec.HELPER_PATH, *codec.with_root(_LAYOUT.commands, args)])
 
         def run(sandbox: Sandbox) -> str:
-            result = sandbox.commands.run(line, timeout=_HELPER_TIMEOUT_SECONDS, user="root")
+            result = sandbox.commands.run(
+                line, timeout=self._settings.helper_timeout_seconds, user="root",
+            )
             if result.exit_code != 0 and not result.stdout.strip():
                 raise SandboxUnavailable(
                     f"命令助手退出码 {result.exit_code}: {result.stderr.strip()[:200]}"
