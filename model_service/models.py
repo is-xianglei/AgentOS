@@ -21,7 +21,7 @@ class ModelProviderRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     display_name: Mapped[str] = mapped_column(String(100), comment="显示名称")
     provider_type: Mapped[str] = mapped_column(String(20), comment="用途类型")
@@ -52,11 +52,11 @@ class ModelRoleRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     role_key: Mapped[str] = mapped_column(String(40), comment="场景角色")
     provider_id: Mapped[str] = mapped_column(
         ForeignKey("model_providers.provider_id", ondelete="RESTRICT"),
         index=True,
-        comment="供应商ID",
+        comment="供应商ID（关联 model_providers.provider_id 主键）",
     )

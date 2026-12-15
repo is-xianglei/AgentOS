@@ -118,6 +118,9 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
 ## 数据与工具
 
 1. ORM 表和列使用中文 comment；外键明确 ondelete；常用查询字段按需建立索引。
+   列引用本库表的主键 ID 时，须在 `comment` 中注明关联的 `表名.主键列名`，
+   例如 `所属工作区ID（关联 workspaces.id 主键）`。显式外键、自引用、无外键的逻辑引用，
+   以及 JSON 中结构固定的 ID 字段或列表均适用。若可指向多个目标，须注明各目标及适用条件。
 2. 所有 ORM 默认继承 Base 的审计字段和软删除机制，不要随意物理删除。
 3. JSON 可变字段使用 MutableDict/MutableList 和 default=dict/list，禁止使用可变字面量作为默认值。
 4. JSONB 按字段约定的类型读写。对象和数组分别以 `dict` 和 `list` 交给 ORM，字段允许纯文本时保留原字符串。

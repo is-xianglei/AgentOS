@@ -95,10 +95,11 @@ class WorkspaceMemberRecord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员记录ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, comment="工作区ID"
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True,
+        comment="工作区ID（关联 workspaces.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True, comment="用户ID"
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, comment="用户ID（关联 users.id 主键）"
     )
     role: Mapped[str] = mapped_column(
         String(32),
@@ -110,7 +111,7 @@ class WorkspaceMemberRecord(Base):
         ForeignKey("departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="所属部门ID（一个成员只能属于一个部门）",
+        comment="所属部门ID（关联 departments.id 主键，一个成员只能属于一个部门）",
     )
     job_title: Mapped[str | None] = mapped_column(
         String(128),
@@ -120,7 +121,7 @@ class WorkspaceMemberRecord(Base):
 
     # 邀请与加入
     invited_by: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id"), nullable=True, comment="邀请人用户ID"
+        ForeignKey("users.id"), nullable=True, comment="邀请人用户ID（关联 users.id 主键）"
     )
     invited_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="邀请时间"

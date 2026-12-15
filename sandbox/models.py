@@ -56,17 +56,17 @@ class SandboxRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="RESTRICT"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="RESTRICT"),
         index=True,
-        comment="所属工作区ID,配额按工作区统计",
+        comment="所属工作区ID（关联 workspaces.id 主键），配额按工作区统计",
     )
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
-        comment="触发创建的用户ID",
+        comment="触发创建的用户ID（关联 users.id 主键）",
     )
     driver: Mapped[str] = mapped_column(String(32), comment="沙箱驱动: cube / host")
     state: Mapped[str] = mapped_column(
@@ -136,23 +136,25 @@ class SandboxCommandRecord(Base):
     sandbox_id: Mapped[int] = mapped_column(
         ForeignKey("sandboxes.id", ondelete="RESTRICT"),
         index=True,
-        comment="所在沙箱记录ID",
+        comment="所在沙箱记录ID（关联 sandboxes.id 主键）",
     )
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="RESTRICT"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
-        comment="发起用户ID",
+        comment="发起用户ID（关联 users.id 主键）",
     )
     run_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), nullable=True, comment="发起调用的根运行ID"
+        PGUUID(as_uuid=True), nullable=True,
+        comment="发起调用的根运行ID（关联 session_turns.id 或 team_activations.id 主键）",
     )
     caller_key: Mapped[str | None] = mapped_column(
-        String(160), nullable=True, comment="发起方: lead / subagent:{子运行ID} / teammate:{成员名}"
+        String(160), nullable=True,
+        comment="发起方标识 lead / subagent:<id> / teammate:<成员名>，其中 <id> 关联 subagent_runs.id 主键",
     )
     tool_use_id: Mapped[str | None] = mapped_column(
         String(128), nullable=True, comment="模型侧工具调用ID"
@@ -184,7 +186,7 @@ class SandboxCommandRecord(Base):
         comment="通知状态: none 无需通知 / pending 待认领 / consumed 已入史",
     )
     notice_turn_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), nullable=True, comment="认领通知的回合ID"
+        PGUUID(as_uuid=True), nullable=True, comment="认领通知的回合ID（关联 session_turns.id 主键）"
     )
     stdout_tail: Mapped[str] = mapped_column(
         Text, default="", server_default="", comment="标准输出的有界尾部"
@@ -241,7 +243,7 @@ class SandboxReleaseRecord(Base):
         ForeignKey("sandboxes.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="来源沙箱记录ID",
+        comment="来源沙箱记录ID（关联 sandboxes.id 主键）",
     )
     driver: Mapped[str] = mapped_column(String(32), comment="沙箱驱动")
     external_id: Mapped[str] = mapped_column(String(128), comment="驱动侧沙箱ID或快照ID")

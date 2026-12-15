@@ -102,25 +102,25 @@ class ToolCallRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     message_id: Mapped[int | None] = mapped_column(
         ForeignKey("session_messages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="关联消息ID",
+        comment="关联消息ID（关联 session_messages.id 主键）",
     )
     tool_id: Mapped[int | None] = mapped_column(
         ForeignKey("tools.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="调用的工具ID",
+        comment="调用的工具ID（关联 tools.id 主键）",
     )
     agent_id: Mapped[int | None] = mapped_column(
         ForeignKey("agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="发起调用的Agent ID",
+        comment="发起调用的Agent ID（关联 agents.id 主键）",
     )
     tool_name: Mapped[str] = mapped_column(String(120), index=True, comment="工具名称")
     source: Mapped[str | None] = mapped_column(
@@ -157,12 +157,15 @@ class ToolCallRecord(Base):
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
-        comment="根运行ID: lead / Workflow 回合ID或队友激活ID,子代理与Workflow成员取根运行",
+        comment=(
+            "根运行ID（lead 和 Workflow 关联 session_turns.id 主键，队友关联 team_activations.id 主键），子代理与 "
+            "Workflow 成员取根运行"
+        ),
     )
     caller_key: Mapped[str | None] = mapped_column(
         String(160),
         nullable=True,
-        comment="发起方: lead / subagent:{子代理运行ID} / teammate:{成员名}",
+        comment="发起方标识 lead / subagent:<id> / teammate:<成员名>，其中 <id> 关联 subagent_runs.id 主键",
     )
     tool_use_id: Mapped[str | None] = mapped_column(
         String(128),

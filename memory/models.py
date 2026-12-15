@@ -47,12 +47,12 @@ class MemorySpaceRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="工作区ID",
+        comment="工作区ID（关联 workspaces.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
-        comment="私有所有者用户ID",
+        comment="私有所有者用户ID（关联 users.id 主键）",
     )
     catalog_version: Mapped[int] = mapped_column(
         BigInteger,
@@ -128,7 +128,7 @@ class MemoryItemRecord(Base):
     space_id: Mapped[int] = mapped_column(
         ForeignKey("memory_spaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属Memory空间ID",
+        comment="所属Memory空间ID（关联 memory_spaces.id 主键）",
     )
     memory_key: Mapped[str] = mapped_column(
         String(160),
@@ -153,7 +153,7 @@ class MemoryItemRecord(Base):
         ForeignKey("memory_items.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="替代当前旧Memory的新Memory ID",
+        comment="替代当前旧Memory的新Memory ID（关联 memory_items.id 主键）",
     )
     source_kind: Mapped[str] = mapped_column(
         String(16),
@@ -207,7 +207,7 @@ class MemoryRevisionRecord(Base):
     memory_id: Mapped[int] = mapped_column(
         ForeignKey("memory_items.id", ondelete="CASCADE"),
         index=True,
-        comment="Memory ID",
+        comment="Memory ID（关联 memory_items.id 主键）",
     )
     revision: Mapped[int] = mapped_column(Integer, comment="修订序号")
     memory_type: Mapped[str] = mapped_column(String(16), comment="该修订的Memory类型")
@@ -221,13 +221,13 @@ class MemoryRevisionRecord(Base):
     actor_id: Mapped[str | None] = mapped_column(
         String(120),
         nullable=True,
-        comment="写入者标识",
+        comment="写入者标识（记录用户 ID 时关联 users.id 主键）",
     )
     run_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
-        comment="关联后台运行ID",
+        comment="关联后台任务 ID（关联 memory_jobs.id 主键）",
     )
 
     memory: Mapped[MemoryItemRecord] = relationship(back_populates="revisions")
@@ -267,37 +267,37 @@ class MemorySourceRecord(Base):
     memory_id: Mapped[int] = mapped_column(
         ForeignKey("memory_items.id", ondelete="CASCADE"),
         index=True,
-        comment="Memory ID",
+        comment="Memory ID（关联 memory_items.id 主键）",
     )
     revision_id: Mapped[int] = mapped_column(
         ForeignKey("memory_revisions.id", ondelete="CASCADE"),
         index=True,
-        comment="修订ID",
+        comment="修订ID（关联 memory_revisions.id 主键）",
     )
     session_id: Mapped[int | None] = mapped_column(
         ForeignKey("sessions.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="来源会话ID",
+        comment="来源会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("session_turns.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="来源交互轮次ID",
+        comment="来源交互轮次ID（关联 session_turns.id 主键）",
     )
     from_message_id: Mapped[int | None] = mapped_column(
         ForeignKey("session_messages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="来源消息起点ID",
+        comment="来源消息起点ID（关联 session_messages.id 主键）",
     )
     to_message_id: Mapped[int | None] = mapped_column(
         ForeignKey("session_messages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="来源消息终点ID",
+        comment="来源消息终点ID（关联 session_messages.id 主键）",
     )
     source_kind: Mapped[str] = mapped_column(String(16), comment="来源类型")
     source_excerpt: Mapped[str | None] = mapped_column(
@@ -333,13 +333,13 @@ class TurnMemoryContextRecord(Base):
     turn_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("session_turns.id", ondelete="CASCADE"),
-        comment="所属交互轮次ID",
+        comment="所属交互轮次ID（关联 session_turns.id 主键）",
     )
     space_id: Mapped[int | None] = mapped_column(
         ForeignKey("memory_spaces.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="读取时的Memory空间ID，无空间时为空",
+        comment="读取时的 Memory 空间ID（关联 memory_spaces.id 主键），无空间时为空",
     )
     catalog_version: Mapped[int] = mapped_column(
         BigInteger,
@@ -349,7 +349,7 @@ class TurnMemoryContextRecord(Base):
     selected_revision_ids: Mapped[list[int]] = mapped_column(
         MutableList.as_mutable(JSONB()),
         default=list,
-        comment="按注入顺序保存的Revision ID",
+        comment="按注入顺序保存的修订ID列表（关联 memory_revisions.id 主键）",
     )
     rendered_catalog: Mapped[str] = mapped_column(
         Text,
@@ -436,20 +436,20 @@ class MemoryJobRecord(Base):
     space_id: Mapped[int] = mapped_column(
         ForeignKey("memory_spaces.id", ondelete="CASCADE"),
         index=True,
-        comment="目标Memory空间ID",
+        comment="目标Memory空间ID（关联 memory_spaces.id 主键）",
     )
     session_id: Mapped[int | None] = mapped_column(
         ForeignKey("sessions.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="来源会话ID",
+        comment="来源会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("session_turns.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="来源交互轮次ID",
+        comment="来源交互轮次ID（关联 session_turns.id 主键）",
     )
     idempotency_key: Mapped[str] = mapped_column(
         String(255),

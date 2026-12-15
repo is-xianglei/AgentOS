@@ -36,7 +36,7 @@ class TeamDefinitionRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(128), comment="Team名称")
     description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="Team用途说明")
@@ -49,7 +49,7 @@ class TeamDefinitionRecord(Base):
     created_by_user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
         index=True,
-        comment="创建者用户ID",
+        comment="创建者用户ID（关联 users.id 主键）",
     )
 
     workspace: Mapped[WorkspaceRecord] = relationship()
@@ -85,12 +85,12 @@ class TeamDefinitionMemberRecord(Base):
     definition_id: Mapped[int] = mapped_column(
         ForeignKey("team_definitions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属Team定义ID",
+        comment="所属Team定义ID（关联 team_definitions.id 主键）",
     )
     agent_id: Mapped[int] = mapped_column(
         ForeignKey("agents.id", ondelete="RESTRICT"),
         index=True,
-        comment="成员对应的自建Agent ID",
+        comment="成员对应的自建Agent ID（关联 agents.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(120), comment="成员名，Team内唯一")
     role: Mapped[str] = mapped_column(String(120), comment="成员角色说明")

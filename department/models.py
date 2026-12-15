@@ -29,13 +29,13 @@ class DepartmentRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     parent_id: Mapped[int | None] = mapped_column(
         ForeignKey("departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="父部门ID（NULL表示顶级部门）",
+        comment="父部门ID（关联 departments.id 主键），空表示顶级部门",
     )
     name: Mapped[str] = mapped_column(String(128), comment="部门名称")
     code: Mapped[str | None] = mapped_column(
@@ -52,7 +52,7 @@ class DepartmentRecord(Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="部门负责人用户ID",
+        comment="部门负责人用户ID（关联 users.id 主键）",
     )
     sort_order: Mapped[int] = mapped_column(Integer, default=0, comment="排序顺序")
     is_active: Mapped[bool] = mapped_column(default=True, comment="是否启用")

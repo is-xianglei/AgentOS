@@ -36,13 +36,13 @@ class PermissionRuleRecord(Base):
         ForeignKey("sessions.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
-        comment="所属会话ID(scope=session 时必填, global 时为空)",
+        comment="所属会话ID（关联 sessions.id 主键），会话规则必填，全局规则为空",
     )
     workspace_id: Mapped[int | None] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
-        comment="所属工作区(scope=global 时必填; NULL 仅表示迁移前遗留规则)",
+        comment="所属工作区ID（关联 workspaces.id 主键），全局规则必填，空值限迁移前遗留规则",
     )
     tool_name: Mapped[str] = mapped_column(
         String(120), index=True, comment="规则针对的工具名"

@@ -57,7 +57,7 @@ class WorkflowRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(128), comment="Workflow名称")
     description: Mapped[str | None] = mapped_column(
@@ -78,7 +78,7 @@ class WorkflowRecord(Base):
     created_by_user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
         index=True,
-        comment="创建者用户ID",
+        comment="创建者用户ID（关联 users.id 主键）",
     )
 
     workspace: Mapped[WorkspaceRecord] = relationship()
@@ -104,12 +104,12 @@ class WorkflowAgentRecord(Base):
     workflow_id: Mapped[int] = mapped_column(
         ForeignKey("workflows.id", ondelete="CASCADE"),
         index=True,
-        comment="Workflow ID",
+        comment="Workflow ID（关联 workflows.id 主键）",
     )
     agent_id: Mapped[int] = mapped_column(
         ForeignKey("agents.id", ondelete="RESTRICT"),
         index=True,
-        comment="成员Agent ID",
+        comment="成员Agent ID（关联 agents.id 主键）",
     )
     sort_order: Mapped[int] = mapped_column(
         Integer,
@@ -141,18 +141,18 @@ class WorkflowTurnRecord(Base):
         PGUUID(as_uuid=True),
         ForeignKey("session_turns.id", ondelete="CASCADE"),
         primary_key=True,
-        comment="所属Workflow回合ID",
+        comment="所属Workflow回合ID（关联 session_turns.id 主键）",
     )
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     workflow_id: Mapped[int | None] = mapped_column(
         ForeignKey("workflows.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="冻结计划时的Workflow ID,Workflow被物理删除后为空",
+        comment="冻结计划时的 Workflow ID（关联 workflows.id 主键），Workflow 被物理删除后为空",
     )
     mode: Mapped[str] = mapped_column(
         String(32),
@@ -160,17 +160,17 @@ class WorkflowTurnRecord(Base):
     )
     members: Mapped[list[Any]] = mapped_column(
         json_type(),
-        comment="冻结的成员计划:按执行顺序的成员Agent ID列表",
+        comment="按执行顺序冻结的成员计划，成员的 agent_id 关联 agents.id 主键",
     )
     routed_agent_id: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
-        comment="智能路由已落库的决策(选中的成员Agent ID),空表示尚未决策或不是路由模式",
+        comment="智能路由已选中的成员Agent ID（关联 agents.id 主键），空表示尚未决策或当前为其他模式",
     )
     merge_agent_ids: Mapped[list[Any] | None] = mapped_column(
         json_type(none_as_null=True),
         nullable=True,
-        comment="并行汇总已落库的输入(参与汇总的成员Agent ID),空表示尚未进入汇总",
+        comment="参与并行汇总的成员Agent ID列表（关联 agents.id 主键），空表示尚未进入汇总",
     )
     stream_offset: Mapped[int | None] = mapped_column(
         BigInteger,

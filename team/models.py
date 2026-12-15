@@ -45,7 +45,7 @@ class TeamRecord(Base):
         ForeignKey("sessions.id", ondelete="CASCADE"),
         unique=True,
         index=True,
-        comment="所属会话ID(会话与团队 1:1)",
+        comment="所属会话ID（关联 sessions.id 主键，会话与团队 1:1）",
     )
     team_name: Mapped[str] = mapped_column(String(120), default="default", comment="团队名称")
     creator_type: Mapped[str] = mapped_column(
@@ -55,7 +55,7 @@ class TeamRecord(Base):
     creator_id: Mapped[str | None] = mapped_column(
         String(120),
         nullable=True,
-        comment="触发团队功能的人的唯一标识,仅用于展示不参与过滤",
+        comment="团队创建者标识（用户创建时关联 users.id 主键，Agent 创建时记录调用方名称），仅用于展示",
     )
 
 
@@ -75,13 +75,13 @@ class TeamMemberRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     team_id: Mapped[int | None] = mapped_column(
         ForeignKey("teams.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
-        comment="所属团队ID",
+        comment="所属团队ID（关联 teams.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(120), index=True, comment="成员名称")
     role: Mapped[str] = mapped_column(String(120), comment="成员角色")
@@ -100,7 +100,7 @@ class TeamMemberRecord(Base):
         ForeignKey("agents.id", ondelete="SET NULL", name="fk_team_members_agent_id_agents"),
         nullable=True,
         index=True,
-        comment="Team名单成员对应的自建Agent ID，内置类型队友为空",
+        comment="Team 名单成员的自建 Agent ID（关联 agents.id 主键），内置队友为空",
     )
     prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="成员初始任务提示")
     autonomous_cycles: Mapped[int] = mapped_column(
@@ -128,7 +128,7 @@ class TeamMessageRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     sender: Mapped[str] = mapped_column(String(120), index=True, comment="发送方")
     recipient: Mapped[str] = mapped_column(String(120), index=True, comment="接收方")
@@ -149,7 +149,7 @@ class TeamMessageRecord(Base):
             name="fk_team_messages_request_id_team_requests",
         ),
         nullable=True,
-        comment="关联的协议请求ID,仅关停请求与回应填写",
+        comment="关联的协议请求ID（关联 team_requests.id 主键），仅关停请求与回应填写",
     )
     read_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
@@ -192,11 +192,11 @@ class TeamActivationRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     member_id: Mapped[int] = mapped_column(
         ForeignKey("team_members.id", ondelete="CASCADE"),
-        comment="被激活的成员ID",
+        comment="被激活的成员ID（关联 team_members.id 主键）",
     )
     status: Mapped[str] = mapped_column(
         String(32),
@@ -254,18 +254,18 @@ class TeamMemberMessageRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     member_id: Mapped[int] = mapped_column(
         ForeignKey("team_members.id", ondelete="CASCADE"),
-        comment="所属成员ID",
+        comment="所属成员ID（关联 team_members.id 主键）",
     )
     activation_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("team_activations.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="写入该消息的激活ID,迁移回填的历史为空",
+        comment="写入该消息的激活ID（关联 team_activations.id 主键），迁移回填的历史为空",
     )
     role: Mapped[str] = mapped_column(String(32), comment="消息角色")
     content: Mapped[Any] = mapped_column(
@@ -315,7 +315,7 @@ class TeamRequestRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     kind: Mapped[str] = mapped_column(String(32), comment="请求类型: shutdown")
     requester: Mapped[str] = mapped_column(String(120), comment="发起方")
@@ -368,14 +368,14 @@ class SubAgentRunRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     member_name: Mapped[str] = mapped_column(String(120), index=True, comment="成员名称")
     agent_id: Mapped[int | None] = mapped_column(
         ForeignKey("agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="成员对应的Agent ID，委派自建Agent与Workflow成员填写，内置子代理与团队成员为空",
+        comment="成员的 Agent ID（关联 agents.id 主键），委派自建 Agent 与 Workflow 成员填写，内置子代理与团队成员为空",
     )
     # 与 agents.name 同宽：记运行当时的名字，Agent 改名、软删或物理删除后不变。
     agent_name: Mapped[str] = mapped_column(
@@ -391,17 +391,17 @@ class SubAgentRunRecord(Base):
     run_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
-        comment="根运行ID(lead / Workflow 回合),子运行沿用它的围栏;空表示第 9 步之前的记录",
+        comment="根运行ID（关联 session_turns.id 主键），子运行沿用它的围栏，空表示第 9 步之前的记录",
     )
     caller_key: Mapped[str | None] = mapped_column(
         String(160),
         nullable=True,
-        comment="父调用的发起方: lead / workflow 等,与 tool_calls.caller_key 同义",
+        comment="父调用发起方，与 tool_calls.caller_key 同义，subagent:<id> 关联 subagent_runs.id 主键",
     )
     tool_use_id: Mapped[str | None] = mapped_column(
         String(128),
         nullable=True,
-        comment="父调用ID: Agent 工具的 tool_use id,Workflow 成员为 member:{agent_id}",
+        comment="父调用ID，Agent 工具使用 tool_use id，Workflow 成员使用 member:<id>（关联 agents.id 主键）",
     )
     stream_offset: Mapped[int | None] = mapped_column(
         BigInteger,
