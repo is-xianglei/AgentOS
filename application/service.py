@@ -19,7 +19,7 @@ from application.schemas import (
     SourceResponse,
 )
 from core.errors import AgentException
-from ontology.service import OntologyService
+from ontology.service import OntologyService, ReleaseRef
 
 
 @dataclass(frozen=True)
@@ -37,13 +37,13 @@ class ApplicationService:
         self.repo = ApplicationRepository(db)
         self.ontology = OntologyService(db)
 
-    async def _require_release(self, workspace_id: int, release_id: int) -> int:
-        owners = await self.ontology.release_owners(workspace_id, release_ids=[release_id])
-        if release_id not in owners:
+    async def _require_release(self, workspace_id: int, release_id: int) -> ReleaseRef:
+        details = await self.ontology.release_details(workspace_id, release_ids=[release_id])
+        if release_id not in details:
             raise AgentException.message(
                 "本体发布版不存在或不可用", status_code=404, error_code="ontology_release_not_found"
             )
-        return owners[release_id]
+        return details[release_id]
 
     async def _require_developer(
         self, workspace_id: int, user_id: int, application_id: int, *, lock: bool = False
@@ -89,7 +89,7 @@ class ApplicationService:
             )
 
     def _view(
-        self, application: ApplicationRecord, ontology_id: int, user_id: int
+        self, application: ApplicationRecord, release: ReleaseRef, user_id: int
     ) -> ApplicationResponse:
         values = {
             "id": application.id,
@@ -98,7 +98,9 @@ class ApplicationService:
             "name": application.name,
             "description": application.description,
             "visibility": application.visibility,
-            "ontology_id": ontology_id,
+            "ontology_id": release.ontology_id,
+            "ontology_release_id": release.release_id,
+            "ontology_release_version": release.version_number,
             "current_version_id": application.current_version_id,
             "updated_at": application.updated_at,
         }
@@ -109,7 +111,7 @@ class ApplicationService:
     async def create(
         self, workspace_id: int, user_id: int, payload: ApplicationCreateRequest
     ) -> ApplicationResponse:
-        ontology_id = await self._require_release(workspace_id, payload.ontology_release_id)
+        release = await self._require_release(workspace_id, payload.ontology_release_id)
         application = ApplicationRecord(
             workspace_id=workspace_id,
             developer_user_id=user_id,
@@ -124,7 +126,7 @@ class ApplicationService:
             initial_build_input_hash(),
             application_toolchain(),
         )
-        return self._view(application, ontology_id, user_id)
+        return self._view(application, release, user_id)
 
     async def list_applications(
         self, workspace_id: int, user_id: int, *, ontology_id: int | None, page: int, page_size: int
@@ -143,13 +145,14 @@ class ApplicationService:
             offset=(page - 1) * page_size,
             limit=page_size,
         )
-        owners = await self.ontology.release_owners(
+        details = await self.ontology.release_details(
             workspace_id,
             release_ids=[release_id for _, release_id in rows],
             include_deleted=True,
         )
         items = [
-            self._view(application, owners[release_id], user_id) for application, release_id in rows
+            self._view(application, details[release_id], user_id)
+            for application, release_id in rows
         ]
         return Page[ApplicationResponse](items=items, total=total, page=page, page_size=page_size)
 
@@ -162,10 +165,10 @@ class ApplicationService:
                 "应用不存在", status_code=404, error_code="application_not_found"
             )
         application, release_id = row
-        owners = await self.ontology.release_owners(
+        details = await self.ontology.release_details(
             workspace_id, release_ids=[release_id], include_deleted=True
         )
-        return self._view(application, owners[release_id], user_id)
+        return self._view(application, details[release_id], user_id)
 
     async def upload_source(
         self, workspace_id: int, user_id: int, application_id: int, source_data: bytes
@@ -348,13 +351,13 @@ class ApplicationService:
             application.initial_ontology_release_id if base is None else base.ontology_release_id
         )
         if payload.ontology_release_id is not None and payload.ontology_release_id != release_id:
-            target_ontology_id = await self._require_release(
+            target_release = await self._require_release(
                 workspace_id, payload.ontology_release_id
             )
             owners = await self.ontology.release_owners(
                 workspace_id, release_ids=[release_id], include_deleted=True
             )
-            if target_ontology_id != owners[release_id]:
+            if target_release.ontology_id != owners[release_id]:
                 raise AgentException.message(
                     "应用草稿只能切换到同一本体的发布版",
                     status_code=409,

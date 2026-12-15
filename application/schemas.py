@@ -74,6 +74,8 @@ class ApplicationResponse(BaseModel):
     description: str
     visibility: ApplicationVisibility
     ontology_id: int
+    ontology_release_id: ApplicationId
+    ontology_release_version: str
     draft_revision_id: ApplicationId | None = None
     current_version_id: ApplicationId | None
     updated_at: datetime

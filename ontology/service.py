@@ -14,6 +14,9 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.models import (
@@ -52,9 +55,6 @@ _LAYOUT_KEY = re.compile(r"^l[12]:")
 _VERSION_MAJOR = re.compile(r"^v(\d+)$")
 
 
-# 审批裁决、认领历史实例、发布只给工作区所有者和管理员，同参考项目的 require_admin。
-MANAGER_ROLES = frozenset({"owner", "admin"})
-
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
@@ -63,7 +63,9 @@ def utc_now() -> datetime:
 async def require_manager(db: AsyncSession, workspace_id: int, user_id: int, message: str) -> None:
     """非工作区管理员返回 403 ontology_permission_denied；放在脚本最前面，先于读本体与加锁。"""
     member = await WorkspaceService(db).require_active_membership(workspace_id, user_id)
-    if member.role not in MANAGER_ROLES:
+    if not await AuthorizationService(db).allows_member(
+        workspace_id, member.id, Permission.ONTOLOGY_MANAGE
+    ):
         raise ontology_error("ontology_permission_denied", message)
 
 
@@ -193,6 +195,33 @@ class OntologyService:
         return await self.repo.release_owners(
             workspace_id, release_ids=release_ids, ontology_id=ontology_id, include_deleted=include_deleted
         )
+
+    async def release_details(
+        self,
+        workspace_id: int,
+        *,
+        release_ids: Sequence[int] | None = None,
+        ontology_id: int | None = None,
+        include_deleted: bool = False,
+    ) -> dict[int, ReleaseRef]:
+        """按发布版 ID 返回所属本体和版本号。"""
+        if release_ids == []:
+            return {}
+        rows = await self.repo.release_details(
+            workspace_id,
+            release_ids=release_ids,
+            ontology_id=ontology_id,
+            include_deleted=include_deleted,
+        )
+        return {
+            release_id: ReleaseRef(
+                ontology_id=owner_ontology_id,
+                release_id=release_id,
+                version_number=version_number,
+                published_at=None,
+            )
+            for release_id, (owner_ontology_id, version_number) in rows.items()
+        }
 
     async def current_release(self, ontology: OntologyRecord) -> OntologyVersionRecord | None:
         if ontology.current_release_id is None:
