@@ -1,17 +1,19 @@
 # CubeSandbox 模板
 
-在官方 `sandbox-code` 镜像上增加：
+镜像以官方 `sandbox-code` 为基础，提供以下环境。
 
-- 运行身份 `agent`（1000）与 `agent-ro`（1001）；
-- `/workspace`（归 agent）、`/var/lib/agentos/cmd` 与 `/opt/agentos/skills`（归 root）；
-- 命令助手 `/usr/local/bin/agentos-cmd`，复制自 `harness/adapters/sandbox/helper/agentos_cmd.py`；
-- git、ripgrep、python3（3.8+），缺了就补装。
+- 运行身份 `agent`（1000）与 `agent-ro`（1001）
+- `/workspace`（归 agent）、`/var/lib/agentos/cmd` 与 `/opt/agentos/skills`（归 root）
+- 命令助手 `/usr/local/bin/agentos-cmd`，复制自 `harness/adapters/sandbox/helper/agentos_cmd.py`
+- git、ripgrep、python3（3.8+），基础镜像缺少时补装
+- Node.js、Deno 和 pnpm，以及带 React、TypeScript 和 Vite 的前端模板
+- 模板的 Deno 依赖缓存，镜像构建时预热并验证离线安装
 
-镜像里不放任何密钥，也不放 AgentOS 的其他代码。
+Docker 构建上下文通过 `Dockerfile.dockerignore` 限定为命令助手、前端模板及其脚本。
 
 ## 构建与推送
 
-先选定基础镜像的固定 tag（不用 latest），并查它的默认用户：
+先选定基础镜像的固定 tag 或摘要，并查询默认用户。
 
 ```bash
 docker inspect -f '{{.Config.User}}' cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:<tag>
@@ -19,19 +21,45 @@ docker inspect -f '{{.Config.User}}' cube-sandbox-cn.tencentcloudcr.com/cube-san
 
 输出不是空也不是 `root` 时，构建加上 `--build-arg RUNTIME_USER=<该用户>`。
 
-在仓库根目录构建，上下文是命令助手所在目录：
+在仓库根目录构建。`--platform` 应与沙箱节点架构一致，以下示例使用 `linux/amd64`。
 
 ```bash
 docker build \
+  --platform linux/amd64 \
   -f deploy/cube-template/Dockerfile \
   --build-arg BASE_IMAGE=cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:<tag> \
   -t <镜像仓库>/agentos-sandbox:<版本> \
-  harness/adapters/sandbox/helper
+  .
 
 docker push <镜像仓库>/agentos-sandbox:<版本>
 ```
 
 基础镜像已有 uid 1000 或 1001 的其他用户时构建会失败，用 `--build-arg AGENT_UID=…`、`--build-arg AGENT_RO_UID=…` 另选 uid。
+
+需要从内网取依赖时，构建传入 `--build-arg NPM_REGISTRY=https://<内网 npm 镜像>/`。
+此地址会写入镜像作为 Deno、npm 和 pnpm 的默认 registry，请使用无凭据的 URL。
+运行时沿用镜像构建时的 registry，可以复用其对应的 Deno 缓存。
+Node.js 和 Deno 的镜像地址也可以通过 `NODE_IMAGE` 和 `DENO_IMAGE` 指定为内网镜像仓库的固定版本。
+如需更换 pnpm 版本，使用 `PNPM_VERSION`。
+
+## 沙箱内初始化和运行
+
+以 `agent` 身份在新沙箱内执行以下命令。
+
+```bash
+agentos-frontend-init
+cd /workspace/application
+deno install --cached-only --frozen
+deno task dev
+```
+
+初始化命令只向新目录复制模板，也可以传入其他目标路径。Deno 从镜像内的
+`/var/cache/agentos/deno` 复用当前平台的依赖，并在工作目录生成 `node_modules`。
+新增或修改依赖时使用 `deno install` 更新锁文件并补齐缓存，缓存缺失的依赖按 registry 配置下载。
+`deno task check` 执行类型检查，`deno task build` 生成 `dist/`。Vite 的版本随项目 `deno.lock` 固定。
+
+修改模板依赖后，在模板目录执行 `deno install` 并提交更新的 `deno.lock`。
+镜像构建会先按锁文件预热缓存，再在空目录断网安装、检查和构建一次。
 
 ## 注册模板
 
@@ -42,8 +70,9 @@ cubemastercli tpl create-from-image \
   --expose-port 49999 --expose-port 49983 --probe 49999
 ```
 
-得到的 template_id 写入 `AGENTOS_CUBE_TEMPLATE_ID`。
+得到的 `template_id` 写入 `AGENTOS_CUBE_TEMPLATE_ID`。
+开发服务器监听沙箱内的 `5173` 端口。需要经 CubeSandbox 代理访问时，注册模板时再加 `--expose-port 5173`。
 
 ## 升级
 
-改了 `agentos_cmd.py` 就重新构建、注册新模板并更新 `AGENTOS_CUBE_TEMPLATE_ID`。助手输出里的协议主版本 `v` 与后端不一致时，驱动直接报模板过期，不做兼容。
+修改命令助手、前端模板或工具链后，发布新镜像、注册新模板并更新 `AGENTOS_CUBE_TEMPLATE_ID`。助手输出里的协议主版本 `v` 与后端不一致时，驱动直接报模板过期，不做兼容。

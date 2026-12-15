@@ -1,11 +1,14 @@
+from typing import Annotated, Any
+
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentAdmin, CurrentUser, DatabaseSession
+from api.deps import CurrentAdmin, CurrentAdminRole, CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from user import service as user_scripts
 from user.schemas import (
     UserChangePasswordRequest,
     UserCreateRequest,
+    UserListRequest,
     UserResponse,
     UserUpdateRequest,
 )
@@ -13,7 +16,6 @@ from workspace import service as workspace_scripts
 from workspace.schemas import WorkspaceResponse
 
 router = APIRouter()
-# 管理员接口的权限校验完全由 CurrentAdmin 依赖完成，路由函数本身不再使用 current_user。
 
 
 @router.get("/me", summary="获取当前用户信息", response_model=ApiResponse[UserResponse])
@@ -94,13 +96,21 @@ async def create_user(
 @router.get("", summary="查询用户列表", response_model=ApiResponse[list[UserResponse]])
 async def list_users(
     request: Request,
-    current_user: CurrentAdmin,
-    limit: int = Query(default=100, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
-    *, db: DatabaseSession,
-):
-    """查询用户列表，仅当前工作区 owner/admin 可用。"""
-    users = await user_scripts.list_users(db, limit, offset)
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    workspace_role: CurrentAdminRole,
+    query: Annotated[UserListRequest, Query()],
+    *,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    """仅当前工作区 owner/admin 可用，多个筛选条件同时生效，匹配后再分页。"""
+    users = await user_scripts.list_users(
+        db,
+        query,
+        workspace_id=workspace_id,
+        actor_user_id=current_user.id,
+        workspace_role=workspace_role,
+    )
     return ok(users, request)
 
 

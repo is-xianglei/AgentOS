@@ -388,6 +388,19 @@ class GroupService:
         await self.workspace_service.require_active_membership(workspace_id, user_id)
         return await self.list_groups_for_active_member(workspace_id, user_id)
 
+    async def list_visible_member_user_ids(
+        self,
+        workspace_id: int,
+        group_id: int,
+        actor_user_id: int,
+        *,
+        workspace_role: str,
+    ) -> list[int]:
+        """按调用方已校验的工作区角色筛选可见群组中已加入的用户。"""
+        return await self.member_repo.list_visible_member_user_ids(
+            workspace_id, group_id, actor_user_id, include_private=workspace_role == "owner"
+        )
+
     async def list_groups_for_active_member(
         self,
         workspace_id: int,

@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from agent import api as agent_api
+from application import api as application_api
 from artifact import api as artifact_api
 from auth import api as auth_api
 from dataset import api as dataset_api
@@ -32,6 +33,7 @@ from workspace import api as workspace_api
 api_router = APIRouter(prefix="/api")
 api_router.include_router(model_service_api.router, prefix="/models", tags=["models"])
 api_router.include_router(agent_api.router, prefix="/agents", tags=["agents"])
+api_router.include_router(application_api.router, prefix="/applications", tags=["applications"])
 api_router.include_router(artifact_api.router, prefix="/artifacts", tags=["artifacts"])
 api_router.include_router(auth_api.router, prefix="/auth", tags=["auth"])
 api_router.include_router(

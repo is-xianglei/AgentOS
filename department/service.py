@@ -89,6 +89,10 @@ class DepartmentService:
             raise AgentException.message("部门不存在", status_code=404)
         return department
 
+    async def has_department(self, workspace_id: int, department_id: int) -> bool:
+        """列表筛选只匹配工作区内未删除的部门。"""
+        return await self.repo.get_by_id(workspace_id, department_id) is not None
+
     async def get_department(
         self,
         workspace_id: int,

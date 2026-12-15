@@ -1,0 +1,636 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AgentOS 应用后端 DDL 与 API 审阅稿</title>
+<style>
+:root{--bg:#f5f8f7;--surface:#fff;--sunken:#edf2f1;--fg:#172321;--muted:#5d706d;--line:#d8e1df;--accent:#0b766e;--warn:#95620e;--danger:#ad4935;--ok:#267a4d;--code:#10201e}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1514;--surface:#141d1c;--sunken:#1a2524;--fg:#e2ebe9;--muted:#96a8a5;--line:#2b3937;--accent:#50c8bc;--warn:#e1b25e;--danger:#ed8d78;--ok:#67c992;--code:#dce8e5}}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:20px}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.72 Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:3px}code,pre,.mono{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace}code{background:var(--sunken);padding:1px 5px;border-radius:4px;font-size:.9em}
+.page{max-width:1440px;margin:auto;padding:0 28px 88px}.hero{padding:48px 0 30px;border-bottom:1px solid var(--line);margin-bottom:30px}.hero h1{font-size:clamp(28px,4vw,42px);line-height:1.18;letter-spacing:-.025em;margin:0 0 14px}.hero p{max-width:92ch;color:var(--muted);font-size:16px;margin:0}.meta{display:flex;flex-wrap:wrap;gap:8px 18px;color:var(--muted);font-size:13px;margin-top:18px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr);gap:42px}@media(min-width:1120px){.layout{grid-template-columns:225px minmax(0,1fr)}}.toc{display:none}@media(min-width:1120px){.toc{display:block;position:sticky;top:20px;align-self:start;max-height:calc(100vh - 40px);overflow:auto;padding-right:10px}}.toc h2{font-size:12px;color:var(--muted);letter-spacing:.08em;margin:0 0 8px}.toc a{display:block;padding:5px 10px;color:var(--muted);border-left:2px solid transparent;font-size:13px}.toc a:hover{color:var(--fg);border-left-color:var(--accent);text-decoration:none}
+main{min-width:0}section{padding:6px 0 40px}section+section{border-top:1px solid var(--line);padding-top:36px}h2{font-size:24px;line-height:1.28;margin:0 0 16px}h3{font-size:17px;margin:28px 0 10px}h4{font-size:15px;margin:20px 0 8px}p{max-width:92ch;margin:0 0 12px}ul,ol{max-width:96ch}li+li{margin-top:4px}
+.cards{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin:16px 0}.card,.callout{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px}.card h3{margin-top:5px}.card p:last-child{margin-bottom:0}.kicker{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}.callout{border-left:4px solid var(--accent);margin:16px 0}.callout.warn{border-left-color:var(--warn)}.callout.danger{border-left-color:var(--danger)}.callout strong{display:block;margin-bottom:4px}
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface);margin:14px 0 20px}table{width:100%;border-collapse:collapse;min-width:720px;font-size:13.5px}th,td{padding:9px 12px;vertical-align:top;text-align:left;border-bottom:1px solid var(--line)}th{background:var(--sunken);color:var(--muted);font-size:12.5px;white-space:nowrap}tr:last-child td{border-bottom:0}
+pre{background:var(--sunken);color:var(--code);border:1px solid var(--line);border-radius:9px;padding:14px 16px;overflow-x:auto;line-height:1.58;font-size:12.5px}pre code{background:none;padding:0;font-size:inherit}pre:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.diagram{overflow-x:auto;margin:18px 0}.diagram pre{min-width:720px}.decision{display:grid;grid-template-columns:50px minmax(0,1fr);gap:8px 14px;padding:14px 0;border-bottom:1px solid var(--line)}.decision:last-child{border-bottom:0}.decision .id{font:12px "SFMono-Regular",Consolas,monospace;color:var(--muted)}.phase{border-left:3px solid var(--line);padding-left:18px;margin:20px 0}.phase h3{margin-top:0}.tag{display:inline-block;border:1px solid var(--line);background:var(--sunken);border-radius:99px;padding:1px 8px;margin:2px 3px 2px 0;color:var(--muted);font-size:12px}.tag.ok{color:var(--ok)}.tag.warn{color:var(--warn)}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}@media print{.toc{display:none!important}.layout{display:block}.page{max-width:none;padding:0}body{background:white;color:black}.card,.callout,.table-wrap,pre{break-inside:avoid}}
+</style>
+</head>
+<body><div class="page">
+<header class="hero"><h1>应用后端 DDL 与 API</h1>
+<p>本体驱动应用的数据库和接口审阅稿。涵盖创建、草稿、Deno + Vite 构建、iframe 预览、主 Agent 会话、发布与回滚。主 Agent 直接编写应用前端代码。</p>
+<div class="meta"><span>状态：待审阅</span><span>PostgreSQL · FastAPI · AgentOS</span></div></header>
+<div class="layout">
+<nav class="toc" aria-label="目录"><h2>目录</h2><a href="#ddl">数据库 DDL</a><a href="#relations">表关系</a><a href="#api">API 定义</a><a href="#contracts">请求与响应类型</a><a href="#example">一次创建与发布</a><a href="#first-preview">首次预览的等待状态</a><a href="#multi-node">多节点部署与恢复</a></nav>
+<main>
+<section id="ddl"><h2>数据库 DDL</h2>
+<p>应用闭环新增五张核心表。沿用已有的 <code>workspaces</code>、<code>users</code>、<code>ontologies</code>、<code>ontology_versions</code>、<code>sessions</code>、<code>session_contexts</code> 和 <code>session_turns</code>。</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">表</th><th scope="col">职责</th></tr></thead><tbody><tr><td><code>applications</code></td><td>应用身份、工作区、唯一开发者、草稿和发布指针。</td></tr>
+<tr><td><code>application_artifacts</code></td><td>不可变的全量源码 ZIP 和静态前端产物。同一应用按制品类型与内容哈希复用。</td></tr>
+<tr><td><code>application_draft_revisions</code></td><td>不可变的草稿修订，固定本体发布节点、源码和运行定义。</td></tr>
+<tr><td><code>application_builds</code></td><td>按修订执行的异步构建、租约、日志定位、结果和失败记录。</td></tr>
+<tr><td><code>application_versions</code></td><td>用户发布成功构建后的版本，固定本次修订和构建，并通过修订定位本体发布版。</td></tr>
+<tr><td><code>session_contexts</code>（已有）</td><td>保存应用开发和应用使用上下文。该上下文决定主 Agent 在当前会话里可使用哪些应用工具。</td></tr></tbody></table></div>
+<h3>应用、修订、构建和发布</h3>
+<pre role="region" aria-label="应用核心表 DDL" tabindex="0"><code>-- PostgreSQL 审阅稿。正式迁移由 Alembic 管理。
+-- workspaces.id 与 users.id 为 INTEGER，ontology_versions.id 为 BIGINT。
+
+CREATE TABLE applications (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
+    developer_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    initial_ontology_release_id BIGINT NOT NULL REFERENCES ontology_versions(id) ON DELETE RESTRICT,
+    name VARCHAR(80) NOT NULL CHECK (btrim(name) &lt;&gt; &#x27;&#x27;),
+    description TEXT NOT NULL DEFAULT &#x27;&#x27;,
+    visibility VARCHAR(16) NOT NULL DEFAULT &#x27;private&#x27;
+        CHECK (visibility IN (&#x27;private&#x27;, &#x27;workspace&#x27;)),
+    draft_revision_id BIGINT,
+    current_version_id BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    deleted_at TIMESTAMPTZ
+);
+
+COMMENT ON TABLE applications IS &#x27;本体驱动应用及当前草稿和发布指针&#x27;;
+COMMENT ON COLUMN applications.id IS &#x27;应用 ID&#x27;;
+COMMENT ON COLUMN applications.workspace_id IS &#x27;应用所属工作区 ID&#x27;;
+COMMENT ON COLUMN applications.developer_user_id IS &#x27;应用开发者的用户 ID&#x27;;
+COMMENT ON COLUMN applications.initial_ontology_release_id IS &#x27;创建应用时绑定的本体发布版 ID&#x27;;
+COMMENT ON COLUMN applications.name IS &#x27;应用显示名称&#x27;;
+COMMENT ON COLUMN applications.description IS &#x27;应用用途简介&#x27;;
+COMMENT ON COLUMN applications.visibility IS &#x27;应用可见范围，私有或发布后对工作区可见&#x27;;
+COMMENT ON COLUMN applications.draft_revision_id IS &#x27;当前草稿修订 ID，创建首个修订前为空&#x27;;
+COMMENT ON COLUMN applications.current_version_id IS &#x27;当前发布版本 ID，首次发布前为空&#x27;;
+COMMENT ON COLUMN applications.created_at IS &#x27;记录创建时间&#x27;;
+COMMENT ON COLUMN applications.updated_at IS &#x27;记录最后更新时间&#x27;;
+COMMENT ON COLUMN applications.is_deleted IS &#x27;是否已软删除&#x27;;
+COMMENT ON COLUMN applications.deleted_at IS &#x27;软删除时间，未删除时为空&#x27;;
+
+CREATE TABLE application_artifacts (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    application_id BIGINT NOT NULL REFERENCES applications(id) ON DELETE RESTRICT,
+    kind VARCHAR(16) NOT NULL CHECK (kind IN (&#x27;source&#x27;, &#x27;frontend&#x27;)),
+    content_hash VARCHAR(64) NOT NULL CHECK (content_hash ~ &#x27;^[0-9a-f]{64}$&#x27;),
+    storage_key TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL CHECK (size_bytes &gt; 0),
+    entrypoint TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    deleted_at TIMESTAMPTZ,
+    UNIQUE (application_id, id),
+    UNIQUE (application_id, kind, content_hash),
+    CHECK ((kind = &#x27;frontend&#x27;) = (entrypoint IS NOT NULL))
+);
+
+COMMENT ON TABLE application_artifacts IS &#x27;应用全量源码 ZIP 和静态前端制品&#x27;;
+COMMENT ON COLUMN application_artifacts.id IS &#x27;制品 ID&#x27;;
+COMMENT ON COLUMN application_artifacts.application_id IS &#x27;制品所属应用 ID&#x27;;
+COMMENT ON COLUMN application_artifacts.kind IS &#x27;制品类型，全量源码 ZIP 或静态前端产物&#x27;;
+COMMENT ON COLUMN application_artifacts.content_hash IS &#x27;制品内容哈希，用于完整性校验和同应用去重&#x27;;
+COMMENT ON COLUMN application_artifacts.storage_key IS &#x27;制品在 MinIO 中的对象键&#x27;;
+COMMENT ON COLUMN application_artifacts.size_bytes IS &#x27;制品大小，单位为字节&#x27;;
+COMMENT ON COLUMN application_artifacts.entrypoint IS &#x27;静态前端产物的入口路径，源码 ZIP 为空&#x27;;
+COMMENT ON COLUMN application_artifacts.created_at IS &#x27;记录创建时间&#x27;;
+COMMENT ON COLUMN application_artifacts.updated_at IS &#x27;记录最后更新时间&#x27;;
+COMMENT ON COLUMN application_artifacts.is_deleted IS &#x27;是否已软删除&#x27;;
+COMMENT ON COLUMN application_artifacts.deleted_at IS &#x27;软删除时间，未删除时为空&#x27;;
+
+CREATE TABLE application_draft_revisions (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    application_id BIGINT NOT NULL REFERENCES applications(id) ON DELETE RESTRICT,
+    ontology_release_id BIGINT NOT NULL REFERENCES ontology_versions(id) ON DELETE RESTRICT,
+    revision_number INTEGER NOT NULL CHECK (revision_number &gt; 0),
+    parent_revision_id BIGINT,
+    source_artifact_id BIGINT NOT NULL,
+    definition JSONB NOT NULL CHECK (jsonb_typeof(definition) = &#x27;object&#x27;),
+    summary TEXT NOT NULL DEFAULT &#x27;&#x27;,
+    created_by_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    deleted_at TIMESTAMPTZ,
+    UNIQUE (application_id, id),
+    UNIQUE (application_id, revision_number),
+    CHECK (parent_revision_id IS DISTINCT FROM id),
+    FOREIGN KEY (application_id, parent_revision_id)
+        REFERENCES application_draft_revisions(application_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (application_id, source_artifact_id)
+        REFERENCES application_artifacts(application_id, id) ON DELETE RESTRICT
+);
+
+COMMENT ON TABLE application_draft_revisions IS &#x27;可追溯的应用草稿修订&#x27;;
+COMMENT ON COLUMN application_draft_revisions.id IS &#x27;草稿修订 ID&#x27;;
+COMMENT ON COLUMN application_draft_revisions.application_id IS &#x27;草稿修订所属应用 ID&#x27;;
+COMMENT ON COLUMN application_draft_revisions.ontology_release_id IS &#x27;本次修订绑定的本体发布版 ID，所属本体通过版本表取得&#x27;;
+COMMENT ON COLUMN application_draft_revisions.revision_number IS &#x27;应用内递增的草稿修订编号&#x27;;
+COMMENT ON COLUMN application_draft_revisions.parent_revision_id IS &#x27;上一条草稿修订 ID，首个修订为空&#x27;;
+COMMENT ON COLUMN application_draft_revisions.source_artifact_id IS &#x27;本次修订固定的全量源码 ZIP 制品 ID&#x27;;
+COMMENT ON COLUMN application_draft_revisions.definition IS &#x27;应用运行定义，包括数据绑定与动作声明&#x27;;
+COMMENT ON COLUMN application_draft_revisions.summary IS &#x27;本次修订的变更摘要&#x27;;
+COMMENT ON COLUMN application_draft_revisions.created_by_user_id IS &#x27;创建该修订的用户 ID&#x27;;
+COMMENT ON COLUMN application_draft_revisions.created_at IS &#x27;记录创建时间&#x27;;
+COMMENT ON COLUMN application_draft_revisions.updated_at IS &#x27;记录最后更新时间&#x27;;
+COMMENT ON COLUMN application_draft_revisions.is_deleted IS &#x27;是否已软删除&#x27;;
+COMMENT ON COLUMN application_draft_revisions.deleted_at IS &#x27;软删除时间，未删除时为空&#x27;;
+
+CREATE TABLE application_builds (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    application_id BIGINT NOT NULL,
+    revision_id BIGINT NOT NULL,
+    input_hash VARCHAR(64) NOT NULL CHECK (input_hash ~ &#x27;^[0-9a-f]{64}$&#x27;),
+    toolchain JSONB NOT NULL CHECK (jsonb_typeof(toolchain) = &#x27;object&#x27;),
+    status VARCHAR(16) NOT NULL DEFAULT &#x27;queued&#x27;
+        CHECK (status IN (&#x27;queued&#x27;, &#x27;running&#x27;, &#x27;succeeded&#x27;, &#x27;failed&#x27;)),
+    phase VARCHAR(32) CHECK (phase IN (
+        &#x27;restoring_source&#x27;, &#x27;installing_dependencies&#x27;,
+        &#x27;building_frontend&#x27;, &#x27;uploading_preview&#x27;
+    )),
+    output_artifact_id BIGINT,
+    error_code VARCHAR(64),
+    lease_token UUID,
+    lease_expires_at TIMESTAMPTZ,
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    deleted_at TIMESTAMPTZ,
+    UNIQUE (application_id, revision_id, id),
+    FOREIGN KEY (application_id, revision_id)
+        REFERENCES application_draft_revisions(application_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (application_id, output_artifact_id)
+        REFERENCES application_artifacts(application_id, id) ON DELETE RESTRICT,
+    CHECK ((status = &#x27;succeeded&#x27;) = (output_artifact_id IS NOT NULL)),
+    CHECK ((status = &#x27;failed&#x27;) = (error_code IS NOT NULL)),
+    CHECK ((status IN (&#x27;succeeded&#x27;, &#x27;failed&#x27;)) = (finished_at IS NOT NULL)),
+    CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL)),
+    CHECK ((status = &#x27;running&#x27;) = (lease_token IS NOT NULL)),
+    CHECK ((status = &#x27;running&#x27;) = (phase IS NOT NULL)),
+    CHECK ((status &lt;&gt; &#x27;queued&#x27;) = (started_at IS NOT NULL)),
+    CHECK (finished_at IS NULL OR finished_at &gt;= started_at)
+);
+
+COMMENT ON TABLE application_builds IS &#x27;应用构建任务及执行结果&#x27;;
+COMMENT ON COLUMN application_builds.id IS &#x27;构建任务 ID&#x27;;
+COMMENT ON COLUMN application_builds.application_id IS &#x27;构建任务所属应用 ID&#x27;;
+COMMENT ON COLUMN application_builds.revision_id IS &#x27;本次构建使用的草稿修订 ID&#x27;;
+COMMENT ON COLUMN application_builds.input_hash IS &#x27;构建输入指纹，用于同一修订下的任务去重&#x27;;
+COMMENT ON COLUMN application_builds.toolchain IS &#x27;本次构建固定的工具链配置，包括 Deno 与 Vite 版本&#x27;;
+COMMENT ON COLUMN application_builds.status IS &#x27;构建状态，排队中、运行中、成功或失败&#x27;;
+COMMENT ON COLUMN application_builds.phase IS &#x27;运行中的构建阶段，包括恢复源码、准备依赖、构建前端和上传预览&#x27;;
+COMMENT ON COLUMN application_builds.output_artifact_id IS &#x27;静态前端制品 ID，构建成功时填写&#x27;;
+COMMENT ON COLUMN application_builds.error_code IS &#x27;构建失败错误码，失败时填写&#x27;;
+COMMENT ON COLUMN application_builds.lease_token IS &#x27;当前构建租约令牌，运行中填写&#x27;;
+COMMENT ON COLUMN application_builds.lease_expires_at IS &#x27;当前构建租约到期时间，运行中填写&#x27;;
+COMMENT ON COLUMN application_builds.started_at IS &#x27;构建开始时间，排队时为空&#x27;;
+COMMENT ON COLUMN application_builds.finished_at IS &#x27;构建结束时间，成功或失败时填写&#x27;;
+COMMENT ON COLUMN application_builds.created_at IS &#x27;记录创建时间&#x27;;
+COMMENT ON COLUMN application_builds.updated_at IS &#x27;记录最后更新时间&#x27;;
+COMMENT ON COLUMN application_builds.is_deleted IS &#x27;是否已软删除&#x27;;
+COMMENT ON COLUMN application_builds.deleted_at IS &#x27;软删除时间，未删除时为空&#x27;;
+
+CREATE TABLE application_versions (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    application_id BIGINT NOT NULL,
+    version_number VARCHAR(24) NOT NULL
+        CHECK (version_number ~ &#x27;^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$&#x27;),
+    revision_id BIGINT NOT NULL,
+    build_id BIGINT NOT NULL,
+    release_notes TEXT NOT NULL DEFAULT &#x27;&#x27;,
+    published_by_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    published_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    deleted_at TIMESTAMPTZ,
+    UNIQUE (application_id, id),
+    UNIQUE (application_id, version_number),
+    FOREIGN KEY (application_id, revision_id, build_id)
+        REFERENCES application_builds(application_id, revision_id, id) ON DELETE RESTRICT
+);
+
+COMMENT ON TABLE application_versions IS &#x27;发布版本与已构建修订的映射&#x27;;
+COMMENT ON COLUMN application_versions.id IS &#x27;发布版本 ID&#x27;;
+COMMENT ON COLUMN application_versions.application_id IS &#x27;发布版本所属应用 ID&#x27;;
+COMMENT ON COLUMN application_versions.version_number IS &#x27;应用内唯一的发布版本号，如 1.0.0&#x27;;
+COMMENT ON COLUMN application_versions.revision_id IS &#x27;本次发布固定的草稿修订 ID，用于追溯本体发布版&#x27;;
+COMMENT ON COLUMN application_versions.build_id IS &#x27;本次发布选用的成功构建 ID&#x27;;
+COMMENT ON COLUMN application_versions.release_notes IS &#x27;本次发布的变更说明&#x27;;
+COMMENT ON COLUMN application_versions.published_by_user_id IS &#x27;确认发布的用户 ID&#x27;;
+COMMENT ON COLUMN application_versions.published_at IS &#x27;版本发布时间&#x27;;
+COMMENT ON COLUMN application_versions.created_at IS &#x27;记录创建时间&#x27;;
+COMMENT ON COLUMN application_versions.updated_at IS &#x27;记录最后更新时间&#x27;;
+COMMENT ON COLUMN application_versions.is_deleted IS &#x27;是否已软删除&#x27;;
+COMMENT ON COLUMN application_versions.deleted_at IS &#x27;软删除时间，未删除时为空&#x27;;
+
+-- 写入草稿修订和更新草稿指针在同一事务提交。
+ALTER TABLE applications ADD CONSTRAINT fk_applications_draft_revision
+    FOREIGN KEY (id, draft_revision_id)
+    REFERENCES application_draft_revisions(application_id, id) ON DELETE RESTRICT;
+ALTER TABLE applications ADD CONSTRAINT fk_applications_current_version
+    FOREIGN KEY (id, current_version_id)
+    REFERENCES application_versions(application_id, id) ON DELETE RESTRICT;
+
+CREATE INDEX ix_applications_workspace_updated ON applications (workspace_id, updated_at DESC, id DESC)
+    WHERE is_deleted = false;
+CREATE INDEX ix_applications_initial_ontology_release_id ON applications (initial_ontology_release_id);
+CREATE INDEX ix_application_revisions_ontology_release ON application_draft_revisions (ontology_release_id);
+CREATE INDEX ix_application_versions_revision ON application_versions (revision_id);
+CREATE INDEX ix_application_builds_queue ON application_builds (created_at, id)
+    WHERE status = &#x27;queued&#x27; AND is_deleted = false;
+CREATE INDEX ix_application_builds_lease ON application_builds (lease_expires_at)
+    WHERE status = &#x27;running&#x27; AND is_deleted = false;
+CREATE UNIQUE INDEX uq_application_builds_reusable ON application_builds (application_id, revision_id, input_hash)
+    WHERE status IN (&#x27;queued&#x27;, &#x27;running&#x27;, &#x27;succeeded&#x27;) AND is_deleted = false;
+CREATE INDEX ix_application_builds_last_success ON application_builds (application_id, finished_at DESC, id DESC)
+    WHERE status = &#x27;succeeded&#x27; AND is_deleted = false;</code></pre>
+<h3>扩展现有会话上下文</h3>
+<pre role="region" aria-label="应用会话上下文 DDL" tabindex="0"><code>ALTER TABLE session_contexts ADD CONSTRAINT ck_session_contexts_application_target
+    CHECK (
+        kind NOT IN (&#x27;application_development&#x27;, &#x27;application_runtime&#x27;)
+        OR (
+            target_id IS NOT NULL
+            AND status IN (&#x27;active&#x27;, &#x27;closed&#x27;)
+            AND (
+                (kind = &#x27;application_development&#x27; AND target_kind = &#x27;application&#x27;)
+                OR (kind = &#x27;application_runtime&#x27; AND target_kind = &#x27;application_version&#x27;)
+            )
+        )
+    );</code></pre>
+<p>正式迁移沿用 <code>Base</code> 的审计和软删除字段，补齐软删除字段索引，并在 ORM 注册表登记新增模型。产品侧删除使用软删除。被历史版本引用的记录及对象存储内容需要保留。</p>
+</section>
+<section id="relations"><h2>表关系</h2>
+<pre role="region" aria-label="应用实体关系和基数" tabindex="0"><code>workspaces  1 ── N  applications
+users       1 ── N  applications
+ontologies  1 ── N  ontology_versions
+
+applications  1 ── N  application_draft_revisions
+  └─ 1 ── N  application_versions
+
+ontology_versions（发布版） 1 ── N  application_versions（经固定修订关联）
+application_versions  N ── 1  application_draft_revisions（经同修订的构建约束）
+application_draft_revisions  N ── 1  ontology_versions（固定本体发布版）
+  ├─ N ── 1     application_artifacts（源码）
+  └─ 1 ── N     application_builds ── N → 0..1 application_artifacts（前端产物）
+
+application_versions  N ── 1  application_builds（指定修订的成功构建）
+sessions       1 ── N     session_contexts（每个会话同时至多一个活跃上下文）
+session_turns  N ── 0..1  session_contexts（记录该轮所属上下文）
+session_contexts.target_id
+  ├─ application_development → applications.id（跟随当前草稿）
+  └─ application_runtime     → application_versions.id（固定发布版本）
+
+applications.draft_revision_id   → 本应用当前开发修订
+applications.current_version_id  → 本应用当前发布版本，可以为空</code></pre>
+<div class="table-wrap"><table><thead><tr><th scope="col">关系</th><th scope="col">基数</th><th scope="col">业务规则</th></tr></thead><tbody><tr><td>工作区、开发者 → 应用</td><td>各为一对多</td><td>应用创建时由当前工作区及用户确定归属。应用服务通过本体服务确认所选版本是该工作区可引用的发布版。</td></tr>
+<tr><td>本体发布版 → 草稿修订</td><td>一对多</td><td>草稿修订存储 <code>ontology_release_id</code>。一个应用后续可切换到同一本体的其他发布版，每次切换生成新修订。</td></tr>
+<tr><td>本体发布版 → 应用版本</td><td>一对多</td><td>每个应用版本通过固定的修订关联一个本体发布版。不同应用的版本，以及同一应用的多个版本，都可以引用同一个本体发布版。</td></tr>
+<tr><td>应用 → 草稿修订、构建、发布版本</td><td>一对多</td><td>应用是身份，修订是可构建输入，构建是一次异步执行。发布版本只选择一个成功构建，复合外键校验该构建确实来自同一个应用和修订。</td></tr>
+<tr><td>草稿修订 → 父修订</td><td>零或一</td><td>第一条修订的父级为空。历史恢复以当前修订为父级创建新记录，并复用目标修订内容。</td></tr>
+<tr><td>制品 → 修订、构建</td><td>一对多</td><td>源码 ZIP 和构建产物使用同一制品表。应用服务校验类型，同一应用的多次修订或构建可引用同一份内容。</td></tr>
+<tr><td>会话 → 会话上下文</td><td>一对多，同时至多一个活跃上下文</td><td>应用会话使用专用上下文。每轮通过 <code>session_turns.context_id</code> 保留上下文归属。</td></tr>
+<tr><td>应用或发布版本 → 应用会话上下文</td><td>各为一对多</td><td>同一应用可同时有多个开发会话和多个使用会话。开发会话开始编辑时从当时的草稿修订准备独立工作目录。使用上下文绑定一个发布版本。应用上线新版后，已打开的使用会话继续使用原版本。</td></tr></tbody></table></div>
+<h3>查询应用绑定的本体</h3>
+<p>应用域从修订取得 <code>ontology_release_id</code>，再由本体服务从 <code>ontology_versions.ontology_id</code> 解析本体 ID。读取入口决定使用哪条修订。</p>
+<ul>
+<li><strong>指定应用版本。</strong>沿 <code>application_versions.revision_id</code> 查该版本固定的修订。</li>
+<li><strong>应用当前版本。</strong>从 <code>applications.current_version_id</code> 进入当前发布版本。发布回滚后按回滚目标解析。</li>
+<li><strong>当前开发态。</strong>从 <code>applications.draft_revision_id</code> 查当前修订。应用尚未首次发布时，应用详情也通过这个路径取得本体 ID。</li>
+</ul>
+<pre role="region" aria-label="从指定应用版本查询本体 ID 的 SQL 示例" tabindex="0"><code>-- 查询路径示例。服务分别通过应用域与本体域读取各自的数据。
+SELECT ov.ontology_id, ov.id AS ontology_release_id
+FROM application_versions AS av
+JOIN applications AS a ON a.id = av.application_id
+JOIN application_draft_revisions AS ar
+  ON ar.id = av.revision_id AND ar.application_id = av.application_id
+JOIN ontology_versions AS ov ON ov.id = ar.ontology_release_id
+JOIN ontologies AS o ON o.id = ov.ontology_id AND o.workspace_id = a.workspace_id
+WHERE a.id = :application_id AND av.id = :version_id
+  AND a.workspace_id = :workspace_id
+  AND av.is_deleted = false AND a.is_deleted = false
+  AND ar.is_deleted = false AND ov.is_deleted = false
+  AND o.is_deleted = false AND ov.node_kind = &#x27;release&#x27;;</code></pre>
+<p>例如，「交付风险台 1.0.0」和「供应商看板 1.0.0」都可以绑定本体发布版 107。「交付风险台 1.1.0」可绑定同一本体的新发布版 119，其 1.0.0 仍绑定 107。两条本体版本记录的 <code>ontology_id</code> 都是 21。</p>
+<h3>主 Agent 会话绑定</h3>
+<p>在现有上下文注册表登记 <code>application_development</code> 和 <code>application_runtime</code>。两种上下文沿用同一个主 Agent，分别加载开发或使用工具。应用和版本目标由 <code>target_kind</code> 与 <code>target_id</code> 表达。使用会话从发布版本反查所属应用。页面选区随发送它的消息进入输入队列，主 Agent 处理该条输入时使用其选区。</p>
+<p><code>target_id</code> 是多态引用。应用域服务校验目标的存在性和归属，核对 URL 中的应用、会话归属、工作区与应用权限，并在读取数据、调用动作或写入草稿时按业务权限执行校验。应用专用会话创建时固定上下文目标。会话服务在创建和激活上下文时统一校验这项约束，归档或删除会话时在同一事务关闭应用上下文。</p>
+<p>现有约束按 <code>session_id</code> 生效，每个会话同一时间有至多一个活跃上下文。每次选择「新建对话」生成独立的 <code>session_id</code>，同一用户可开多条开发或使用会话。打开已有对话时，多个标签页共用这条会话的消息和执行状态。发送到同一会话的输入进入现有会话队列。</p>
+<p>有应用使用权限的用户可各自开启使用会话，读数和动作按各自身份授权。开发会话另行校验开发权限。当前应用定义由 <code>developer_user_id</code> 指定开发者。</p>
+<h4>会话验收场景</h4>
+<ul>
+<li>三位获授权用户各自打开同一发布版本，得到三个不同的 <code>session_id</code>，各自的对话记录独立。</li>
+<li>同一个用户在三个标签页各新建一条开发对话，可同时准备修改。如果三个标签页打开同一条已有对话，则共用一个 <code>session_id</code>。</li>
+<li>两个开发会话基于修订 12 保存。先提交者创建修订 13，另一条会话收到 <code>409</code> 和当前修订 13。</li>
+</ul>
+<h3>版本、制品和权限规则</h3>
+<ul>
+<li>同一应用的开发会话可并行准备修改，共享一条草稿修订序列。写草稿时锁定应用行并比较 <code>base_revision_id</code>，新修订和草稿指针在同一个事务内提交。两条会话基于同一修订保存时，先提交的一条生效，另一条收到 <code>409</code> 与当前修订 ID。后者应读取最新草稿并重新应用变更后再保存。</li>
+<li>应用服务先登记应用及初始本体发布版。源码就绪后，在同一事务写入首个修订和草稿指针。本体服务按 <code>ontology_release_id</code> 校验工作区以及 <code>node_kind = &#x27;release&#x27;</code>，允许引用可用的历史发布版。保存或恢复修订时，应用服务在锁定应用行并确认基准修订后，比对当前修订与目标发布版解析出的 <code>ontology_id</code>，只允许在同一本体内切换发布版。</li>
+<li>发布版本通过构建与修订固定源码、静态产物、运行定义和本体发布版本。这些快照提交后保持不可变。回滚只移动发布指针，开发指针独立。成功构建须保留其引用的制品。</li>
+<li>构建指纹包含源码与锁文件、运行定义、本体发布版本和固定工具链。相同应用修订的一致任务去重。失败保留原记录，下一次提交创建新任务。Worker 用带租约的任务领取和条件更新防止过期执行覆盖结果。构建日志按租约写入对象存储分段，服务端给已接收分段分配单个构建内递增的序号。续租失败的 Worker 不能提交新分段或更新最终状态。</li>
+<li>构建 Worker 使用 Deno 的依赖缓存，<code>node_modules</code> 随临时工作区回收。同一应用修订的相同构建输入通过 <code>application_builds</code> 复用已有任务或成功结果。成功构建引用 <code>application_artifacts</code> 中的静态制品，文件保存于 MinIO。</li>
+<li>应用绑定指定本体发布版的结构契约。正式实例由现有本体运行态读取。读取前校验当前发布版能满足绑定要求。动作执行还需核对动作定义与执行语义，当前运行态无法验证兼容时要求先升级应用的本体绑定。</li>
+<li>所属服务校验工作区、开发者身份、制品类型、本体发布节点、成功构建、绑定实例及字段权限。应用权限与本体数据、动作权限分别校验。审核和动作历史沿用现有本体动作日志。</li>
+</ul></section>
+<section id="api"><h2>API 定义</h2>
+<p>下表响应类型为 <code>ApiResponse&lt;T&gt;</code> 中的 <code>data</code>，SSE 使用独立事件流。工作区和操作者由当前登录上下文确定。应用可见性默认为 <code>private</code>，只有开发者可见。<code>workspace</code> 的应用发布后对工作区成员可见，读数和动作还需要各自的本体权限。普通读写遵循 <code>API → Service → Repository</code>，主 Agent 的工具调用同一服务。</p>
+<h3>应用、草稿与会话</h3><div class="table-wrap"><table><thead><tr><th scope="col">方法与路径</th><th scope="col">请求</th><th scope="col">成功响应</th><th scope="col">授权与行为</th></tr></thead><tbody><tr><td><code>POST /api/applications</code></td><td><code>ApplicationCreateRequest</code></td><td><code>201 · ApplicationResponse</code></td><td>工作区成员。按 <code>ontology_release_id</code> 解析本体，校验发布版后创建应用。请求体为 JSON，仅包含名称、描述和本体发布版 ID。首次保存草稿前，<code>draft_revision_id</code> 为 <code>null</code>。左侧入口和主 Agent 的创建工具共用 Application Service。</td></tr>
+<tr><td><code>GET /api/applications</code></td><td><code>page=1&amp;page_size=20&amp;ontology_id?</code></td><td><code>200 · Page&lt;ApplicationResponse&gt;</code></td><td>返回本人开发的应用以及可访问的工作区发布应用。指定 <code>ontology_id</code> 时，先由本体服务取得该本体在当前工作区的发布版 ID 集合，再按应用当前发布版所绑定的本体发布版筛选。未发布时取当前草稿，尚无草稿时取创建时绑定的本体发布版。按更新时间倒序，页容量上限 100。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}</code></td><td>—</td><td><code>200 · ApplicationResponse</code></td><td>开发者或可访问已发布应用的工作区成员。从当前应用发布版解析 <code>ontology_id</code>，未发布时取当前草稿，尚无草稿时取创建时绑定的本体发布版。发布使用者响应中的草稿指针从序列化结果中省略。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/draft</code></td><td>—</td><td><code>200 · ApplicationDraftResponse</code></td><td>开发者。读取当前草稿。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/draft/revisions</code></td><td><code>page=1&amp;page_size=20</code></td><td><code>200 · Page&lt;ApplicationDraftResponse&gt;</code></td><td>开发者。按修订号倒序。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/draft/revisions/{revision_id}</code></td><td>—</td><td><code>200 · ApplicationDraftResponse</code></td><td>开发者。读取指定修订。</td></tr>
+<tr><td><code>POST /api/applications/{application_id}/sources</code></td><td><code>multipart/form-data: file</code></td><td><code>201 · SourceResponse</code></td><td>开发者。上传全量源码 ZIP，服务校验压缩包及依赖锁文件。同一应用下内容哈希一致时返回已有制品。主 Agent 通过同一存储服务保存。</td></tr>
+<tr><td><code>PUT /api/applications/{application_id}/draft</code></td><td><code>ApplicationDraftSaveRequest</code></td><td><code>200 · ApplicationDraftResponse</code></td><td>开发者。首次保存将 <code>base_revision_id</code> 传为 <code>null</code>。基准修订失效返回 409，并返回当前修订 ID。新修订固定源码制品和运行定义。可选本体发布 ID 用于将同一本体升级到另一发布节点。</td></tr>
+<tr><td><code>POST /api/applications/{application_id}/draft/revisions/{revision_id}/restore</code></td><td><code>{base_revision_id}</code></td><td><code>201 · ApplicationDraftResponse</code></td><td>开发者。复用历史源码、运行定义和本体发布节点，创建新修订。</td></tr>
+<tr><td><code>POST /api/applications/{application_id}/sessions</code></td><td><code>ApplicationSessionRequest</code></td><td><code>201 · ApplicationSessionResponse</code></td><td>按请求模式创建独立会话和应用上下文。开发模式要求开发权限。使用模式按授权固定发布版本，未指定时选择当前发布版。继续已有对话时用该会话的 <code>session_id</code> 调用现有消息接口。</td></tr></tbody></table></div>
+<h3>构建、预览与发布</h3><div class="table-wrap"><table><thead><tr><th scope="col">方法与路径</th><th scope="col">请求</th><th scope="col">成功响应</th><th scope="col">授权与行为</th></tr></thead><tbody><tr><td><code>POST /api/applications/{application_id}/builds</code></td><td><code>ApplicationBuildRequest</code></td><td><code>202 或 200 · ApplicationBuildResponse</code></td><td>开发者。接受新任务时返回 202，重复请求有可复用任务时返回 200。首次执行或恢复时都以锁文件和工具链版本构建。失败后可重新提交。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/builds</code></td><td><code>status?&amp;revision_id?&amp;page=1&amp;page_size=20</code></td><td><code>200 · Page&lt;ApplicationBuildResponse&gt;</code></td><td>开发者。页面可查询当前草稿构建及全应用最近一次成功构建。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/builds/{build_id}</code></td><td>—</td><td><code>200 · ApplicationBuildResponse</code></td><td>开发者。查询任务状态及当前构建阶段，构建失败通过响应中的 <code>error_code</code> 说明原因。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/builds/{build_id}/logs</code></td><td><code>Last-Event-ID? (header)</code></td><td><code>200 · text/event-stream</code></td><td>开发者。Redis Streams 按构建 ID 隔离日志，使用 <code>Last-Event-ID</code> 续读，日志裁剪时发送可用游标提示。预览页浏览器日志通过 iframe 消息通道进入 Console。</td></tr>
+<tr><td><code>POST /api/applications/{application_id}/preview</code></td><td><code>ApplicationPreviewRequest</code></td><td><code>200 · ApplicationPreviewResponse</code></td><td>build_id 路径要求开发权限及构建成功。version_id 路径校验发布版使用权限，返回限时入口 URL。</td></tr>
+<tr><td><code>POST /api/applications/{application_id}/publish</code></td><td><code>ApplicationPublishRequest</code></td><td><code>201 · ApplicationVersionResponse</code></td><td>开发者确认。事务内校验当前草稿仍为指定修订、指定成功构建属于该修订、版本号可用。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/versions</code></td><td><code>page=1&amp;page_size=20</code></td><td><code>200 · Page&lt;ApplicationVersionResponse&gt;</code></td><td>按应用访问权限读取。按发布时间倒序。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/versions/{version_id}</code></td><td>—</td><td><code>200 · ApplicationVersionResponse</code></td><td>按应用访问权限读取。响应包含该版本绑定的 <code>ontology_release_id</code> 及由发布版解析的 <code>ontology_id</code>。</td></tr>
+<tr><td><code>POST /api/applications/{application_id}/versions/{version_id}/rollback</code></td><td><code>ApplicationRollbackRequest</code></td><td><code>200 · ApplicationResponse</code></td><td>开发者确认。比较发布指针，匹配时切换到目标版本。重复提交且已指向目标版本时返回当前结果。</td></tr></tbody></table></div>
+<p>iframe 使用独立应用来源的预览入口。短期入口凭证按应用和制品授权后换取制品访问，资源请求覆盖构建产物内的 JS、CSS 和静态文件。工作台使用现有 iframe 消息通道传递页面上下文，平台登录凭证保留在宿主侧。</p>
+<h3>本体数据和主 Agent</h3><div class="table-wrap"><table><thead><tr><th scope="col">方法与路径</th><th scope="col">请求</th><th scope="col">成功响应</th><th scope="col">授权与行为</th></tr></thead><tbody><tr><td><code>POST /api/applications/{application_id}/runtime/{session_id}/bindings/{binding_key}/read</code></td><td><code>ApplicationBindingReadRequest</code></td><td><code>200 · ApplicationBindingReadResponse</code></td><td>开发会话必须提供已成功且属于该应用的 <code>build_id</code>。发布会话按固定版本读取。详情和关系绑定必须提供 <code>instance_id</code>。</td></tr>
+<tr><td><code>POST /api/applications/{application_id}/runtime/{session_id}/actions/{action_key}/run</code></td><td><code>ApplicationActionRequest</code></td><td><code>200 · ApplicationActionResponse</code></td><td>使用会话。按固定版本查动作声明，复用本体的动作权限、审批和动作日志。重复请求复用待审批或成功的日志结果。</td></tr>
+<tr><td><code>GET /api/applications/{application_id}/runtime/{session_id}/actions/{action_key}/logs/{action_log_id}</code></td><td>—</td><td><code>200 · ApplicationActionResponse</code></td><td>使用会话。只读取该会话及指定动作产生的记录，审批后跟随关联执行日志读取结果。</td></tr>
+<tr><td><code>POST /api/sessions/messages</code></td><td><code>ApplicationSessionMessageRequest</code></td><td><code>现有 SSE</code></td><td>主 Agent 通过 session_id 加载活跃上下文和相应工具。同一会话的多条输入进入现有队列。开发会话可写源码、提交修订和构建。使用会话可读取页面相关业务数据和执行业务动作。</td></tr></tbody></table></div>
+<p>应用 Runtime 接口由 Console 宿主代 iframe 请求。发布会话的数据范围以服务端固定版本为准。开发会话读数时按请求指定且已通过授权校验的成功构建定位修订。生产动作仅使用发布会话。系统用应用、版本、会话、动作和 client_request_id 派生动作日志的幂等键。请求键冲突时核对目标实例与参数，不同则返回 409。失败或审批拒绝后按现有规则允许重试。</p>
+<p>页面选区通过 <code>application_context</code> 传入。服务端按会话绑定解析路径、数据源和业务实例。开发预览的选区随 <code>build_id</code> 定位，主 Agent 在已打开的开发会话中提交变更，写入时仍比较当前草稿修订。工作区管理员通过已有的 <code>POST /api/ontologies/{ontology_id}/action-logs/{log_id}/decision</code> 完成审批。公共分发和市场审核由后续阶段定义。</p>
+<h3>关键业务错误</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">HTTP</th><th scope="col">error_code</th><th scope="col">客户端处理</th></tr></thead><tbody><tr><td>404</td><td><code>application_not_found</code> 等</td><td>指定资源不存在、已删除或不在有权访问的应用范围。</td></tr>
+<tr><td>403</td><td><code>application_developer_required</code></td><td>当前用户能看应用，但没有开发或发布权限。</td></tr>
+<tr><td>409</td><td><code>application_revision_conflict</code></td><td>请求的草稿已过期。根据 details.current_revision_id 重新获取。</td></tr>
+<tr><td>409</td><td><code>application_build_not_ready</code> / <code>application_release_conflict</code></td><td>构建未成功，或版本号／发布指针发生冲突。</td></tr>
+<tr><td>409</td><td><code>application_action_request_conflict</code></td><td>同一个动作请求键对应了不同的目标实例或入参。</td></tr>
+<tr><td>409</td><td><code>application_ontology_incompatible</code></td><td>使用中的本体结构与当前运行态不兼容。</td></tr>
+<tr><td>422</td><td><code>application_definition_invalid</code> / <code>application_ontology_release_invalid</code></td><td>运行定义、数据绑定或本体发布引用校验失败。</td></tr>
+<tr><td>503</td><td><code>application_runtime_unavailable</code></td><td>本体投影或制品读取暂时不可用，可重试。</td></tr></tbody></table></div></section>
+<section id="contracts"><h2>请求与响应类型</h2>
+<p>以下类型以 TypeScript 表达 JSON 形状。后端实现使用 Pydantic v2。表中的字段后缀 <code>?</code> 表示可选。</p>
+<pre role="region" aria-label="API JSON 类型定义" tabindex="0"><code>// 新增资源的 BIGINT ID 在 JSON 中使用十进制字符串。
+// 本体 ID、用户 ID 和会话 ID 沿用现有 API 的 number。
+type Id = string
+type Timestamp = string // ISO 8601，UTC
+type JsonObject = Record&lt;string, unknown&gt;
+type Visibility = &#x27;private&#x27; | &#x27;workspace&#x27;
+type Page&lt;T&gt; = { items: T[]; total: number; page: number; page_size: number }
+type ApiResponse&lt;T&gt; = {
+  data: T | null
+  error: { error_code?: string; message: string; details: JsonObject } | null
+  request_id: string | null
+}
+
+type ApplicationBinding =
+  | { kind: &#x27;static&#x27;; data: unknown }
+  | { kind: &#x27;object_list&#x27;; object_type_id: string; fields: string[]; limit: number }
+  | { kind: &#x27;object_detail&#x27;; object_type_id: string; fields: string[] }
+  | { kind: &#x27;related_objects&#x27;; object_type_id: string; link_type_id: string;
+      direction: &#x27;outgoing&#x27; | &#x27;incoming&#x27;; fields: string[]; limit: number }
+
+type ApplicationDefinition = {
+  schema_version: 1
+  bindings: Record&lt;string, ApplicationBinding&gt;
+  actions: Record&lt;string, { ontology_action_id: string }&gt;
+}
+
+type ApplicationCreateRequest = {
+  name: string
+  description?: string
+  ontology_release_id: number
+}
+type ApplicationResponse = {
+  id: Id; workspace_id: number; developer_user_id: number
+  name: string; description: string; visibility: Visibility
+  ontology_id: number // 从当前发布版、当前草稿或初始本体发布版派生
+  draft_revision_id?: Id | null; current_version_id: Id | null; updated_at: Timestamp
+}
+type SourceResponse = { id: Id; content_hash: string; size_bytes: number }
+type ApplicationDraftSaveRequest = {
+  base_revision_id: Id | null // 首次保存时为 null
+  source_artifact_id: Id
+  ontology_release_id?: number // 省略时继承当前修订或初始本体发布版
+  definition: ApplicationDefinition
+  summary?: string
+}
+type ApplicationDraftResponse = {
+  id: Id; application_id: Id; revision_number: number; parent_revision_id: Id | null
+  ontology_release_id: number; source_artifact_id: Id
+  definition: ApplicationDefinition
+  summary: string; created_by_user_id: number; created_at: Timestamp
+}
+
+type ApplicationBuildRequest = { revision_id: Id }
+type ApplicationBuildPhase =
+  | &#x27;restoring_source&#x27; | &#x27;installing_dependencies&#x27;
+  | &#x27;building_frontend&#x27; | &#x27;uploading_preview&#x27;
+type ApplicationBuildResponse = {
+  id: Id; revision_id: Id
+  status: &#x27;queued&#x27; | &#x27;running&#x27; | &#x27;succeeded&#x27; | &#x27;failed&#x27;
+  phase: ApplicationBuildPhase | null // 仅运行中的构建填写
+  output_artifact_id: Id | null; error_code: string | null
+  created_at: Timestamp; started_at: Timestamp | null; finished_at: Timestamp | null
+}
+type ApplicationBuildLog = {
+  seq: number; timestamp: Timestamp; stream: &#x27;system&#x27; | &#x27;stdout&#x27; | &#x27;stderr&#x27;; text: string
+}
+type ApplicationBuildLogPage = { items: ApplicationBuildLog[]; next_after: number }
+// SSE 的事件名与 data 对应。构建日志事件的 id 使用 Redis Stream entry ID。
+// status 事件在连接建立、任务状态或构建阶段变化时发送。
+type ApplicationBuildEvent =
+  | { event: &#x27;log&#x27;; id: string; data: ApplicationBuildLog }
+  | { event: &#x27;status&#x27;; data: ApplicationBuildResponse }
+type ApplicationPreviewRequest =
+  | { build_id: Id; version_id?: never }
+  | { version_id: Id; build_id?: never }
+type ApplicationPreviewResponse = { url: string; expires_at: Timestamp; revision_id: Id; build_id: Id }
+
+type ApplicationPublishRequest = {
+  revision_id: Id; build_id: Id; version_number: string; release_notes?: string
+}
+type ApplicationVersionResponse = {
+  id: Id; application_id: Id; revision_id: Id; build_id: Id; version_number: string
+  ontology_release_id: number; ontology_id: number // 从该版本固定的修订和本体发布版派生
+  release_notes: string
+  published_by_user_id: number; published_at: Timestamp
+}
+type ApplicationRollbackRequest = { expected_current_version_id: Id }
+type ApplicationSessionRequest =
+  | { mode: &#x27;develop&#x27; }
+  | { mode: &#x27;runtime&#x27;; version_id?: Id }
+type ApplicationSessionResponse = {
+  session_id: number; application_id: Id; mode: &#x27;develop&#x27; | &#x27;runtime&#x27;; application_version_id: Id | null
+}
+
+type PageSelection = {
+  path: string; label?: string; binding_key?: string; instance_id?: string; build_id?: Id
+}
+// 在现有发消息请求上增加字段。提交时由服务端验证会话、构建和选区关联。
+type ApplicationSessionMessageRequest = SessionSendMessageRequest &amp; {
+  application_context?: PageSelection
+}
+type ApplicationBindingReadRequest = { cursor?: string; instance_id?: string; build_id?: Id }
+type ApplicationBindingReadResponse =
+  | { kind: &#x27;static&#x27;; data: unknown }
+  | { kind: &#x27;object_list&#x27;; items: JsonObject[]; next_cursor: string | null }
+  | { kind: &#x27;object_detail&#x27;; item: JsonObject }
+  | { kind: &#x27;related_objects&#x27;; items: JsonObject[]; next_cursor: string | null }
+type ApplicationActionRequest = {
+  target_instance_id?: string; parameters?: JsonObject; client_request_id: string
+}
+type ApplicationActionResponse = {
+  action_log_id: Id
+  status: &#x27;approval_required&#x27; | &#x27;running&#x27; | &#x27;succeeded&#x27; | &#x27;failed&#x27; | &#x27;rejected&#x27;
+  result: unknown
+}</code></pre>
+</section>
+<section id="example"><h2>一次创建与发布</h2>
+<p>创建应用后，上传源码并保存首个草稿。取得草稿 ID 后提交构建并等状态变为 <code>succeeded</code>，再用同一个构建 ID 预览和发布。开发者在工作台确认版本号后提交发布。</p>
+<pre role="region" aria-label="创建、构建、预览和发布请求示例" tabindex="0"><code>POST /api/applications
+{
+  &quot;name&quot;: &quot;交付风险台&quot;,
+  &quot;description&quot;: &quot;查看交付风险&quot;,
+  &quot;ontology_release_id&quot;: 107
+}
+
+201 Created
+{
+  &quot;data&quot;: {
+    &quot;id&quot;: &quot;42&quot;,
+    &quot;workspace_id&quot;: 3,
+    &quot;developer_user_id&quot;: 17,
+    &quot;name&quot;: &quot;交付风险台&quot;,
+    &quot;description&quot;: &quot;查看交付风险&quot;,
+    &quot;visibility&quot;: &quot;private&quot;,
+    &quot;ontology_id&quot;: 21,
+    &quot;draft_revision_id&quot;: null,
+    &quot;current_version_id&quot;: null,
+    &quot;updated_at&quot;: &quot;2026-12-14T06:30:00Z&quot;
+  },
+  &quot;error&quot;: null,
+  &quot;request_id&quot;: &quot;req_example&quot;
+}
+
+POST /api/applications/42/sources
+multipart/form-data: file=source.zip
+
+PUT /api/applications/42/draft
+{
+  &quot;base_revision_id&quot;: null,
+  &quot;source_artifact_id&quot;: &quot;301&quot;,
+  &quot;definition&quot;: {&quot;schema_version&quot;: 1, &quot;bindings&quot;: {}, &quot;actions&quot;: {}}
+}
+
+POST /api/applications/42/builds
+{&quot;revision_id&quot;: &quot;501&quot;}
+
+GET /api/applications/42/builds/703
+
+200 OK
+{
+  &quot;data&quot;: {
+    &quot;id&quot;: &quot;703&quot;,
+    &quot;revision_id&quot;: &quot;501&quot;,
+    &quot;status&quot;: &quot;succeeded&quot;,
+    &quot;phase&quot;: null,
+    &quot;output_artifact_id&quot;: &quot;901&quot;,
+    &quot;error_code&quot;: null,
+    &quot;created_at&quot;: &quot;2026-12-14T06:31:00Z&quot;,
+    &quot;started_at&quot;: &quot;2026-12-14T06:31:01Z&quot;,
+    &quot;finished_at&quot;: &quot;2026-12-14T06:31:04Z&quot;
+  },
+  &quot;error&quot;: null,
+  &quot;request_id&quot;: &quot;req_build_example&quot;
+}
+
+POST /api/applications/42/preview
+{&quot;build_id&quot;: &quot;703&quot;}
+
+POST /api/applications/42/publish
+{&quot;revision_id&quot;: &quot;501&quot;, &quot;build_id&quot;: &quot;703&quot;, &quot;version_number&quot;: &quot;1.0.0&quot;}
+
+201 Created
+{
+  &quot;data&quot;: {
+    &quot;id&quot;: &quot;302&quot;,
+    &quot;application_id&quot;: &quot;42&quot;,
+    &quot;revision_id&quot;: &quot;501&quot;,
+    &quot;build_id&quot;: &quot;703&quot;,
+    &quot;version_number&quot;: &quot;1.0.0&quot;,
+    &quot;ontology_release_id&quot;: 107,
+    &quot;ontology_id&quot;: 21,
+    &quot;release_notes&quot;: &quot;&quot;,
+    &quot;published_by_user_id&quot;: 17,
+    &quot;published_at&quot;: &quot;2026-12-14T06:32:00Z&quot;
+  },
+  &quot;error&quot;: null,
+  &quot;request_id&quot;: &quot;req_publish_example&quot;
+}
+
+POST /api/applications/42/sessions
+{&quot;mode&quot;: &quot;runtime&quot;, &quot;version_id&quot;: &quot;302&quot;}</code></pre>
+</section>
+<section id="first-preview"><h2>首次预览的等待状态</h2>
+<p>用户确认创建后，工作台直接打开。左侧保留主 Agent 对话，右侧保留顶部预览工具栏和底部可折叠的 Console。第一份应用就绪前，右侧画布中央显示当前阶段、已完成步骤和已用时，地址跳转、刷新及设备切换在页面就绪后启用。用户还在补充需求或选择本体时，右侧提示下一步操作，从任务受理时开始计时。</p>
+<figure class="callout">
+<figcaption><strong>安装依赖超过一分钟时的界面示例</strong></figcaption>
+<p>✓ 生成应用文件　→　● 安装依赖　→　○ 启动预览</p>
+<p><strong>正在安装依赖</strong>已用时 1 分 12 秒</p>
+<p>应用文件已保存。首次下载依赖可能需要几分钟，你可以继续对话或稍后回来。</p>
+<p>查看 Console</p>
+</figure>
+<div class="table-wrap">
+<table>
+<caption>首次预览各阶段的页面提示</caption>
+<thead><tr><th scope="col">阶段</th><th scope="col">右侧画布文案</th><th scope="col">状态来源与完成条件</th></tr></thead>
+<tbody>
+<tr><th scope="row">生成应用文件</th><td>正在生成应用文件<br>主 Agent 正在编写页面和业务逻辑。</td><td>复用主 Agent 的执行和文件保存事件。首个业务修订保存成功后将本阶段标记为完成。构建任务排队或恢复源码时，在下一阶段显示「正在等待构建资源」或「正在准备源码」。</td></tr>
+<tr><th scope="row">安装依赖</th><td>正在安装依赖<br>应用文件已保存，正在准备运行所需的依赖。</td><td>Worker 进入 <code>installing_dependencies</code>。依赖可从缓存复用时，准备完成后直接进入下一阶段。</td></tr>
+<tr><th scope="row">启动预览</th><td>正在构建预览 → 正在准备预览入口 → 正在加载应用</td><td>分别对应 Vite 构建、上传产物及取得预览 URL、加载 iframe。保持当前静态部署设计，由共享预览服务提供构建产物。宿主收到当前 iframe 的就绪信号后，切换为可操作的应用。</td></tr>
+</tbody>
+</table>
+</div>
+<h3>超过一分钟、断线和失败</h3>
+<ul>
+<li><strong>耗时超过 60 秒。</strong>继续显示当前阶段和已用时。仍在执行时补充「你可以继续对话或稍后回来」。执行时限由后台任务决定。等待区根据真实阶段更新，未知进度只显示持续状态。状态播报聚焦阶段变化和失败提示。</li>
+<li><strong>浏览器断线。</strong>保留最后一次已确认的阶段，显示「进度连接中断，正在重连」。已受理的后台任务继续执行。重连或重新打开工作台后，按原会话、修订和构建恢复状态与日志。</li>
+<li><strong>生成文件失败。</strong>显示阶段和简短原因，提供「继续生成」，由当前主 Agent 会话从最近一次保存的修订继续。</li>
+<li><strong>依赖安装或构建失败。</strong>显示例如「安装依赖失败，下载依赖超时」，提供「查看 Console」和「重试构建」。重试使用同一份已保存修订，需改代码时可继续交给主 Agent。</li>
+<li><strong>应用加载失败。</strong>显示「预览加载失败」，提供「重新加载预览」。重试使用同一份成功构建，必要时重新获取预览 URL。</li>
+</ul>
+<h3>状态和日志从哪里来</h3>
+<p>生成阶段读取现有主 Agent 会话的执行与修订保存状态。依赖安装、构建和产物上传读取 <code>application_builds.status</code> 与 <code>phase</code>。浏览器加载阶段由 Console 宿主跟踪。Worker 领取租约时设置当前构建阶段，以有效租约更新阶段，结束时清空。重新领取同一构建时从准备源码继续。</p>
+<p>底部 Console 默认折叠，展开后可查看已收到的构建日志。重连时读取当前构建快照，再按日志游标补读并去重。SSE 持续不可用时用间隔递增的状态查询。第一份预览就绪后，Console 也显示 iframe 上报的浏览器日志。</p>
+<p>验收场景包括正常出页、排队或下载依赖 90 秒、断线重进、三个阶段失败，以及已有成功预览时重新构建。已有应用画面时，在工具栏显示新构建状态，继续展示上一份预览，等新版就绪后再切换。</p>
+</section>
+<section id="multi-node"><h2>多节点部署与恢复</h2>
+<p>第一版使用<strong>全量源码 ZIP</strong>。同一部署的 API 节点、主 Agent 执行节点和构建 Worker 共用 PostgreSQL 与 MinIO。每份源码制品指向 MinIO 中一个不可变的完整 ZIP。ZIP 收录源码、静态素材、项目配置和锁文件。<code>node_modules</code> 由构建 Worker 使用共享依赖缓存按需准备，构建产物单独存入 MinIO。</p>
+<ol>
+<li><strong>A 节点创建。</strong>登记应用及其初始本体发布版，提交后返回 <code>201 Created</code>。初始全量源码 ZIP 就绪后上传到共享 MinIO 并登记制品，再在同一个数据库事务中写入首个草稿修订及草稿指针。</li>
+<li><strong>B 节点继续编辑。</strong>根据 <code>application_id</code> 读取草稿指针，经 <code>source_artifact_id</code> 查到 <code>application_artifacts.storage_key</code>。执行节点可以从对应源码制品的干净本地副本创建工作目录。缓存未命中时，下载完整 ZIP，校验内容哈希后解压到新目录。使用新目录可以避免已删除的文件残留。可写工作目录在任务结束后回收。</li>
+<li><strong>任意 Worker 构建。</strong>任务固定 <code>revision_id</code>，Worker 领取租约后下载该修订，使用锁文件和已记录的工具链运行 Deno + Vite。静态产物上传后才把构建标记为成功。iframe 预览与发布按授权加载指定构建的静态产物。</li>
+</ol>
+<h3>源码保存</h3>
+<ul>
+<li>纯问答可跳过源码保存。只修改数据绑定等应用定义时，新修订沿用现有的 <code>source_artifact_id</code>。</li>
+<li>一轮编辑内的多次文件修改可合并保存。保存时按固定规则生成完整 ZIP。内容哈希命中同一应用的已有制品时，复用该制品。否则先把完整 ZIP 上传到 MinIO，并确认可读。</li>
+<li>提交新修订时锁定应用行，并核对 <code>base_revision_id</code>。仅在基准修订仍有效时提交修订和草稿指针。基准修订发生变化时返回 <code>409</code>。只有事务提交后才向用户报告改动已保存。</li>
+</ul>
+<h3>故障恢复</h3>
+<ul>
+<li>对象上传失败时，保留原草稿指针。上传完成但数据库事务失败的对象，经过保留期并复查数据库引用后再回收。</li>
+<li>编辑节点中途退出时，主 Agent 从最近一次已提交的修订恢复工作目录。本轮还在临时目录里的改动可能丢失。构建 Worker 退出后，其他 Worker 等租约过期，领取同一任务并使用固定修订重跑。只有持有当前有效租约的 Worker 可以提交构建结果。</li>
+<li>当前草稿和发布指针从 PostgreSQL 主库读取。部署异步只读副本时，历史列表等允许延迟的读取可以使用副本，刚创建或保存后的续编仍从主库解析。</li>
+</ul>
+<h3>验收场景</h3>
+<p>A 节点修改一个文件并删除另一个文件，然后保存完整 ZIP。关闭 A 并清理其临时工作目录后，B 节点从 MinIO 恢复应用。主 Agent 应能读取新内容，已删除的文件应保持删除。纯问答应产生零次源码上传。构建任务换 Worker 后应基于同一修订完成，iframe 应能经任意 API 节点拿到预览入口。</p>
+</section>
+</main></div></div></body></html>

@@ -8,6 +8,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.router import api_router
+from application.build_logs import (
+    check_application_build_log_store,
+    close_application_build_log_store,
+)
+from application.worker import application_build_worker
 from core.error_handlers import (
     agent_error_handler,
     database_timeout_handler,
@@ -52,6 +57,8 @@ async def lifespan(app: FastAPI):
         await db.commit()
     # run 事件流自检:Redis 缺配置或不可达时启动即失败,不静默降级到本地后端。
     await check_run_event_store()
+    # 应用构建 Console 使用独立 Redis Stream，即使 run 事件配置为单进程模式也必须检查。
+    await check_application_build_log_store()
     # 每个进程各跑一个 Memory Worker：Job 靠 SKIP LOCKED 认领，保留清理靠 Redis 周期锁只跑一份。
     harness = default_harness()
     start_memory_worker(harness.model_resolver())
@@ -67,12 +74,15 @@ async def lifespan(app: FastAPI):
     # 维护循环每进程一个:看护后台命令(SKIP LOCKED 认领)、执行销毁 outbox、孤儿对账。
     sandbox_config()
     sandbox_driver()
+    application_worker = application_build_worker()
     maintenance = sandbox_maintenance()
-    maintenance.start()
     try:
+        maintenance.start()
+        application_worker.start()
         yield
     finally:
-        # 先停沙箱看护，再停止接收新执行并收尾本进程运行，之后关闭连接池。
+        # 先停止应用构建，再停沙箱看护与会话执行，避免 Worker 退出时仍使用已关闭的沙箱驱动。
+        await application_worker.stop()
         await maintenance.stop()
         stop_accepting_executions()
         await shutdown_executions()
@@ -85,6 +95,7 @@ async def lifespan(app: FastAPI):
         # 执行已全部收尾、不会再借 MCP 连接;运行时没创建过就不创建。
         await close_mcp_runtime()
         await close_sandbox_driver()
+        await close_application_build_log_store()
         await close_run_event_store()
 
 

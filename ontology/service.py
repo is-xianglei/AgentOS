@@ -179,6 +179,21 @@ class OntologyService:
             raise ontology_error("version_not_found", details={"version_id": version_id})
         return record
 
+    async def release_owners(
+        self,
+        workspace_id: int,
+        *,
+        release_ids: Sequence[int] | None = None,
+        ontology_id: int | None = None,
+        include_deleted: bool = False,
+    ) -> dict[int, int]:
+        """供跨域绑定验证和历史修订查询使用。"""
+        if release_ids == []:
+            return {}
+        return await self.repo.release_owners(
+            workspace_id, release_ids=release_ids, ontology_id=ontology_id, include_deleted=include_deleted
+        )
+
     async def current_release(self, ontology: OntologyRecord) -> OntologyVersionRecord | None:
         if ontology.current_release_id is None:
             return None

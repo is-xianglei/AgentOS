@@ -20,9 +20,17 @@ _QUEUE_SIZE = 64
 _END = object()
 
 
-def format_sse(event: dict[str, Any]) -> str:
+def format_sse(event: dict[str, Any], *, event_id: str | None = None) -> str:
     """把事件字典序列化为 SSE 数据帧。"""
-    return f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+    identifier = (
+        f"id: {event_id}\n"
+        if isinstance(event_id, str)
+        and event_id
+        and "\n" not in event_id
+        and "\r" not in event_id
+        else ""
+    )
+    return f"{identifier}data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
 
 
 async def with_heartbeat(
@@ -70,7 +78,9 @@ async def with_heartbeat(
                     {"type": "stream_error", "message": "事件流读取失败，请通过订阅接口重新连接"}
                 )
                 return
-            yield format_sse(item)
+            event = dict(item)
+            event_id = event.pop("_sse_id", None)
+            yield format_sse(event, event_id=event_id)
     finally:
         # 正常结束、读取失败或客户端断开都走这里:先停 pump,再关闭上游迭代器释放资源。
         task.cancel()

@@ -334,6 +334,18 @@ class WorkspaceService:
         members = await self.member_repo.list_by_department_ids(workspace_id, department_ids)
         return await self._attach_users(members)
 
+    async def list_active_member_user_ids(
+        self,
+        workspace_id: int,
+        *,
+        department_id: int | None,
+        candidate_user_ids: list[int] | None,
+    ) -> list[int]:
+        """供已完成鉴权的调用方组合组织筛选，只返回工作区正式成员的用户 ID。"""
+        return await self.member_repo.list_active_user_ids(
+            workspace_id, department_id=department_id, candidate_user_ids=candidate_user_ids
+        )
+
     async def _attach_users(
         self,
         members: list[WorkspaceMemberRecord],
@@ -441,9 +453,12 @@ async def check_workspace_role(
     workspace_id: int,
     user_id: int,
     allowed_roles: frozenset[str],
-) -> None:
-    """鉴权读取操作：用户是工作区的有效成员且角色在 allowed_roles 内。"""
-    await WorkspaceService(db).require_workspace_role(workspace_id, user_id, set(allowed_roles))
+) -> str:
+    """鉴权读取操作：校验用户是工作区有效成员，并返回允许的角色。"""
+    member = await WorkspaceService(db).require_workspace_role(
+        workspace_id, user_id, set(allowed_roles)
+    )
+    return member.role
 
 
 async def create_workspace(

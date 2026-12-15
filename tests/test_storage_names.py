@@ -172,13 +172,14 @@ async def test_ontology_cache_key_is_scoped_and_invalidation_changes_generation(
 
 def test_catalog_matches_bucket_objects_and_rejects_other_deployments() -> None:
     bucket = "agentos-qa-1-objects"
-    assert len(describe(bucket)) == 5
+    assert len(describe(bucket)) == 7
     assert describe(f"{bucket}/") == describe(bucket)
     assert len(describe("dataset/")) == 3
     assert len(describe(f"{bucket}/dataset/pipeline/12/")) == 2
     assert "文件资产" in describe("dataset/pipeline/12/file-asset/preview/2026/03/")[0]
     assert not describe("dataset/pipeline/abc/")
     assert "通用附件" in describe(f"{bucket}/artifact/workspace/3/id")[0]
+    assert "应用全量源码 ZIP" in describe(f"application/workspace/3/source/{'a' * 64}.zip")[0]
     assert "导入原件" in describe("dataset/import/job/job-id/source.csv")[0]
     assert "试运行" in describe("dataset/pipeline/12/dry-run/id.json")[0]
     asset = names.pipeline_file_asset_key(12, "run", date(2026, 3, 7), "task-run-8", "id", "pdf")
@@ -199,6 +200,7 @@ def test_catalog_cli_shows_effective_names_without_echoing_arguments(
     assert main() == 0
     output = capsys.readouterr().out
     assert f"{PREFIX}:run:execution:{{run_id}}:events" in output.splitlines()
+    assert f"{PREFIX}:application:build:{{build_id}}:logs" in output.splitlines()
     assert "清理间隔为 123 秒" in output
     assert output.count("MinIO 业务桶") == 1
 

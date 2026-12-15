@@ -38,6 +38,10 @@ TEAM_EVENTS = StorageName(
     "team:session:{session_id}:events",
     "Stream · 会话的团队通知。data 是 team_activation 或 team_lead_turn JSON，不保存正文。",
 )
+APPLICATION_BUILD_LOGS = StorageName(
+    "application:build:{build_id}:logs",
+    "Stream · 应用构建的阶段和命令输出；按构建 ID 隔离，保留期限与 run 事件流一致。",
+)
 MCP_OAUTH_STATE = StorageName(
     "mcp:oauth:state:{digest}",
     "String · MCP 授权回跳的临时上下文 JSON，含敏感校验材料。10 分钟内一次性消费。",
@@ -62,6 +66,7 @@ REDIS_KEYS = (
     RUN_EVENTS,
     RUN_PROJECTION,
     TEAM_EVENTS,
+    APPLICATION_BUILD_LOGS,
     MCP_OAUTH_STATE,
     RETENTION_LOCK,
     RETENTION_CURSOR,
@@ -88,7 +93,22 @@ FILE_ASSET = StorageName(
     "流水线文件资产 · n8n 回传的文件。预览初始保留 24 小时，正式执行初始保留 2 小时，"
     "提交或分享后可永久保留，实际期限见 pipeline_file_assets.expires_at。",
 )
-OBJECT_KEYS = (ARTIFACT, IMPORT_SOURCE, DRY_RUN, FILE_ASSET)
+APPLICATION_SOURCE = StorageName(
+    "application/workspace/{workspace_id}/source/{digest}.zip",
+    "应用全量源码 ZIP · 按工作区和 SHA-256 寻址，可被同工作区的多份修订引用。",
+)
+APPLICATION_PREVIEW = StorageName(
+    "application/workspace/{workspace_id}/preview/{application_id}/{digest}.zip",
+    "应用构建生成的不可变预览 ZIP · 当前及候选预览只由应用运行状态指针引用。",
+)
+OBJECT_KEYS = (
+    ARTIFACT,
+    IMPORT_SOURCE,
+    DRY_RUN,
+    FILE_ASSET,
+    APPLICATION_SOURCE,
+    APPLICATION_PREVIEW,
+)
 
 
 def redis_prefix() -> str:
@@ -133,4 +153,13 @@ def pipeline_file_asset_key(
         invocation_id=invocation_id,
         asset_id=asset_id,
         extension=extension,
+    )
+
+
+def application_preview_key(workspace_id: int, application_id: int, digest: str) -> str:
+    """应用预览按内容哈希寻址，成功构建不会覆盖已有对象。"""
+    return APPLICATION_PREVIEW.pattern.format(
+        workspace_id=workspace_id,
+        application_id=application_id,
+        digest=digest,
     )

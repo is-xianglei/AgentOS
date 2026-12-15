@@ -1,4 +1,5 @@
-from sqlalchemy import func, select
+from sqlalchemy import Integer, any_, func, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from user.models import UserRecord
@@ -66,14 +67,25 @@ class UserRepository:
         stmt = select(UserRecord).where(UserRecord.email == email)
         return (await self.db.scalars(stmt)).first()
 
-    async def list_all(self, limit: int = 100, offset: int = 0) -> list[UserRecord]:
-        stmt = (
-            select(UserRecord)
-            .where(UserRecord.is_deleted.is_(False))
-            .order_by(UserRecord.id.desc())
-            .limit(limit)
-            .offset(offset)
-        )
+    async def list_all(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        *,
+        username: str | None = None,
+        phone: str | None = None,
+        user_ids: list[int] | None = None,
+    ) -> list[UserRecord]:
+        stmt = select(UserRecord).where(UserRecord.is_deleted.is_(False))
+        if username is not None:
+            stmt = stmt.where(UserRecord.username.icontains(username, autoescape=True))
+        if phone is not None:
+            stmt = stmt.where(UserRecord.phone == phone)
+        if user_ids is not None:
+            # 整组 ID 绑定为一个数组，避免成员较多时超出数据库参数数量上限。
+            eligible_ids = literal(user_ids, type_=ARRAY(Integer))
+            stmt = stmt.where(UserRecord.id == any_(eligible_ids))
+        stmt = stmt.order_by(UserRecord.id.desc()).limit(limit).offset(offset)
         return list(await self.db.scalars(stmt))
 
     async def list_by_ids(self, user_ids: list[int]) -> list[UserRecord]:

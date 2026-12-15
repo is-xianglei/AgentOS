@@ -85,18 +85,27 @@ async def get_current_workspace_id(
 CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
 
 
-async def get_current_admin_user(
+async def get_current_admin_role(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession,
-) -> AuthenticatedUser:
-    """校验当前用户是当前工作区的 owner 或 admin。"""
-    await workspace_scripts.check_workspace_role(
+) -> str:
+    """校验并返回当前用户在当前工作区的 owner 或 admin 角色。"""
+    return await workspace_scripts.check_workspace_role(
         db,
         workspace_id,
         current_user.id,
         frozenset({"owner", "admin"}),
     )
+
+
+CurrentAdminRole = Annotated[str, Depends(get_current_admin_role)]
+
+
+async def get_current_admin_user(
+    current_user: CurrentUser,
+    _workspace_role: CurrentAdminRole,
+) -> AuthenticatedUser:
     return current_user
 
 
@@ -158,6 +167,7 @@ async def get_mcp_admin_service(
 
 __all__ = [
     "CurrentAdmin",
+    "CurrentAdminRole",
     "CurrentUser",
     "CurrentWorkspaceId",
     "DatabaseSession",
@@ -165,6 +175,7 @@ __all__ = [
     "get_agent_service",
     "get_context_window_estimator",
     "get_current_active_user",
+    "get_current_admin_role",
     "get_current_admin_user",
     "get_current_platform_admin",
     "get_current_user",

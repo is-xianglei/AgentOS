@@ -29,6 +29,7 @@ _FIELDS = {
     "workspace_id": r"\d+",
     "session_id": r"\d+",
     "pipeline_id": r"\d+",
+    "build_id": r"\d+",
 }
 _ONTOLOGY_QUERIES = {
     "list": "本体分页列表",
@@ -98,7 +99,7 @@ def describe(name: str | None = None) -> list[str]:
 
     bucket = settings.minio_bucket
     if bucket and name in (None, bucket, f"{bucket}/"):
-        lines.append(f"{bucket} · MinIO 业务桶，存放附件、导入原件、试运行结果和流水线文件。")
+        lines.append(f"{bucket} · MinIO 业务桶，存放附件、导入原件、试运行结果、流水线文件和应用源码。")
         name = None
     for entry in OBJECT_KEYS:
         location = f"{bucket}/{entry.pattern}" if bucket else entry.pattern
