@@ -444,6 +444,7 @@ class ApplicationService:
             record = await self.repo.get_build(application_id, runtime.latest_build_id)
             if record is not None:
                 build = ApplicationBuildResponse.model_validate(record)
+        source_ready = await self.repo.get_template_source(application_id) is not None
         return ApplicationRuntimeResponse(
             application_id=application_id,
             latest_build_id=runtime.latest_build_id,
@@ -454,6 +455,7 @@ class ApplicationService:
             candidate_build_id=runtime.candidate_build_id,
             error_code=runtime.error_code,
             error_message=runtime.error_message,
+            source_ready=source_ready,
             latest_build=build,
         )
 

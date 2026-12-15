@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.deps import get_current_active_user, get_current_workspace_id, get_db
 from application import actions
 from application.api import router
+from application.models import ApplicationBuildRecord
 from core.error_handlers import agent_error_handler, validation_error_handler
 from core.errors import AgentException
 from ontology.models import OntologyDomainRecord, OntologyRecord, OntologyVersionRecord
@@ -198,6 +199,7 @@ async def test_create_and_restore_draft(
 
         runtime = await client.get(f"{application_path}/runtime")
         assert runtime.status_code == 200, runtime.text
+        assert runtime.json()["data"]["source_ready"] is False
         build = runtime.json()["data"]["latest_build"]
         assert build["status"] == "queued"
         build_response = await client.get(f"{application_path}/builds/{build['id']}")
@@ -231,6 +233,18 @@ async def test_create_and_restore_draft(
         assert uploaded.status_code == 201, uploaded.text
         artifact_id = uploaded.json()["data"]["id"]
         assert len(stored) == 1
+        template_build = await db.scalar(
+            select(ApplicationBuildRecord).where(
+                ApplicationBuildRecord.application_id == int(application["id"]),
+                ApplicationBuildRecord.revision_id.is_(None),
+            )
+        )
+        assert template_build is not None
+        template_build.source_artifact_id = int(artifact_id)
+        await db.flush()
+        runtime = await client.get(f"{application_path}/runtime")
+        assert runtime.status_code == 200, runtime.text
+        assert runtime.json()["data"]["source_ready"] is True
         first_save = {"base_revision_id": None, "source_artifact_id": artifact_id, "definition": {}}
         response = await client.put(f"{application_path}/draft", json=first_save)
         assert response.status_code == 200, response.text

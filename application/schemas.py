@@ -133,7 +133,7 @@ class ApplicationBuildResponse(BaseModel):
 
 
 class ApplicationRuntimeResponse(BaseModel):
-    """应用最近构建状态及当前可预览版本指针。"""
+    """应用最近构建状态、源码就绪状态及当前可预览版本指针。"""
 
     application_id: ApplicationId
     latest_build_id: ApplicationId | None
@@ -144,6 +144,7 @@ class ApplicationRuntimeResponse(BaseModel):
     candidate_build_id: ApplicationId | None
     error_code: str | None
     error_message: str | None
+    source_ready: bool
     latest_build: ApplicationBuildResponse | None
 
 
