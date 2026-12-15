@@ -14,7 +14,7 @@ from application.build_logs import (
     get_application_build_log_store,
     validate_build_log_cursor,
 )
-from application.context import bind_development_context
+from application.context import bind_development_context, create_development_session
 from application.preview_api import router as preview_router
 from application.schemas import (
     ApplicationCreateRequest,
@@ -34,6 +34,7 @@ from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from core.sse import sse_response
 from database.engine import AsyncSessionLocal
+from session.schemas import SessionResponse
 
 router = APIRouter()
 router.include_router(preview_router)
@@ -98,6 +99,28 @@ async def get_application(
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_application(
         workspace_id, current_user.id, application_id
+    )
+    return ok(data, request)
+
+
+@router.post(
+    "/{application_id}/development-sessions",
+    summary="创建应用开发会话",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ApiResponse[SessionResponse],
+)
+async def create_application_development_session(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: DatabaseId,
+) -> dict[str, object]:
+    data = await create_development_session(
+        db,
+        current_user.id,
+        workspace_id,
+        application_id,
     )
     return ok(data, request)
 

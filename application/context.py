@@ -13,6 +13,7 @@ from core.errors import AgentException
 from harness.domain.prompts.application import render_application_development
 from session.contexts import ContextKind, register_context_kind
 from session.models import SessionContextRecord
+from session.schemas import SessionResponse
 from session.service import SessionContextView, SessionService
 
 if TYPE_CHECKING:
@@ -67,6 +68,40 @@ async def bind_development_context(
         target_id=application_id,
         state=state.model_dump(mode="json"),
     )
+
+
+async def create_development_session(
+    db: AsyncSession,
+    user_id: int,
+    workspace_id: int,
+    application_id: int,
+) -> SessionResponse:
+    """创建普通主 Agent 会话并在同一事务中绑定应用开发上下文。"""
+    from application.service import ApplicationService
+
+    target = await ApplicationService(db).get_development_context(
+        workspace_id,
+        user_id,
+        application_id,
+    )
+    service = SessionService(db)
+    session = await service.create(
+        title=target.name,
+        metadata={
+            "app_id": str(application_id),
+            "application_id": application_id,
+        },
+        user_id=user_id,
+        workspace_id=workspace_id,
+    )
+    await bind_development_context(
+        db,
+        session.id,
+        user_id,
+        workspace_id,
+        application_id,
+    )
+    return SessionResponse.of(session, await service.status_of(session))
 
 
 async def _resolve_target(

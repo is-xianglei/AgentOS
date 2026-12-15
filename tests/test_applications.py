@@ -5,6 +5,7 @@ import io
 import stat
 import zipfile
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -15,7 +16,7 @@ from alembic.operations import Operations
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.deps import get_current_active_user, get_current_workspace_id, get_db
@@ -24,8 +25,9 @@ from application.api import router
 from core.error_handlers import agent_error_handler, validation_error_handler
 from core.errors import AgentException
 from ontology.models import OntologyDomainRecord, OntologyRecord, OntologyVersionRecord
+from session.models import SessionContextRecord, SessionRecord
 from user.models import UserRecord
-from workspace.models import WorkspaceRecord
+from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
 pytestmark = pytest.mark.anyio
 
@@ -108,6 +110,14 @@ async def test_create_and_restore_draft(
     workspace = WorkspaceRecord(name=suffix, slug=suffix, display_name="应用测试工作区")
     developer = UserRecord(username=suffix, email=f"{suffix}@example.test", password="fixture")
     db.add_all([workspace, developer])
+    await db.flush()
+    db.add(
+        WorkspaceMemberRecord(
+            workspace_id=workspace.id,
+            user_id=developer.id,
+            joined_at=datetime.now(UTC),
+        )
+    )
     await db.flush()
     domain = OntologyDomainRecord(workspace_id=workspace.id, name="测试")
     db.add(domain)
@@ -193,6 +203,29 @@ async def test_create_and_restore_draft(
         build_response = await client.get(f"{application_path}/builds/{build['id']}")
         assert build_response.status_code == 200, build_response.text
         assert build_response.json()["data"] == build
+
+        development_session = await client.post(
+            f"{application_path}/development-sessions",
+        )
+        assert development_session.status_code == 201, development_session.text
+        session_data = development_session.json()["data"]
+        assert session_data["title"] == "订单应用"
+        assert session_data["agent_id"] is None
+        assert session_data["workflow_id"] is None
+        assert session_data["team_definition_id"] is None
+        assert session_data["metadata"]["app_id"] == application["id"]
+        assert session_data["metadata"]["application_id"] == int(application["id"])
+        context = await db.scalar(
+            select(SessionContextRecord).where(
+                SessionContextRecord.session_id == session_data["id"],
+                SessionContextRecord.kind == "application_development",
+            )
+        )
+        assert context is not None
+        assert context.status == "active"
+        session = await db.get(SessionRecord, session_data["id"])
+        assert session is not None
+        assert session.extra["app_id"] == application["id"]
 
         uploaded = await client.post(f"{application_path}/sources", files=files)
         assert uploaded.status_code == 201, uploaded.text
