@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>应用运行态、主 Agent 与版本发布 · AgentOS 设计审阅稿</title>
+  <style>
+    :root {
+      --paper: #f5f8f7;
+      --panel: #fff;
+      --ink: #172723;
+      --muted: #536963;
+      --border: #d6e2de;
+      --accent: #076b5b;
+      --soft: #e6f4ee;
+      --code: #ecf1ef;
+      --warn: #8d4815;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #101715;
+        --panel: #16201d;
+        --ink: #e3eee9;
+        --muted: #a3b9b1;
+        --border: #354640;
+        --accent: #71d8c0;
+        --soft: #17382f;
+        --code: #25322e;
+        --warn: #ffc78f;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--paper);
+      font: 15px/1.75 Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      overflow-wrap: anywhere;
+    }
+    .page { width: min(1180px, 92%); margin: auto; padding: 44px 0 72px; }
+    header { border-bottom: 1px solid var(--border); padding-bottom: 24px; }
+    .meta, nav, .small { color: var(--muted); font-size: 13px; }
+    .meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    h1, h2, h3 { line-height: 1.4; letter-spacing: -.02em; text-wrap: balance; }
+    h1 { font-size: clamp(27px, 4vw, 40px); margin: 18px 0 12px; }
+    h2 { font-size: 23px; margin: 0 0 14px; }
+    h3 { font-size: 17px; margin: 24px 0 8px; }
+    p { margin: 0 0 10px; }
+    header p { max-width: 54em; color: var(--muted); font-size: 16px; margin: 0; }
+    a { color: var(--accent); text-underline-offset: 4px; }
+    .layout { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 5%; padding-top: 32px; }
+    nav { position: sticky; top: 28px; align-self: start; }
+    nav a { display: block; padding: 6px 12px; border-left: 2px solid var(--border); color: inherit; text-decoration: none; }
+    nav a:hover, nav a:focus-visible { color: var(--accent); border-color: currentColor; }
+    main { min-width: 0; }
+    section { scroll-margin-top: 24px; }
+    section + section { border-top: 1px solid var(--border); margin-top: 34px; padding-top: 32px; }
+    ol, ul { padding-left: 1.4em; }
+    li + li { margin-top: 10px; }
+    li::marker { color: var(--accent); font-weight: 700; }
+    code, pre { font: .91em/1.62 "SFMono-Regular", Consolas, monospace; }
+    code { background: var(--code); padding: 2px 4px; border-radius: 4px; }
+    pre { background: var(--code); border-radius: 8px; padding: 16px; white-space: pre-wrap; }
+    pre code { font: inherit; padding: 0; }
+    .table, .demo { margin: 16px 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
+    th, td { vertical-align: top; padding: 11px 14px; }
+    thead { background: var(--code); color: var(--muted); }
+    tbody tr { border-top: 1px solid var(--border); }
+    tbody th { width: 19%; }
+    .routes td:first-child { width: 48%; }
+    .routes code { background: transparent; padding: 0; }
+    .demo { padding: clamp(14px, 3vw, 24px); }
+    .demo h3 { margin-top: 0; }
+    fieldset { padding: 0; border: 0; min-width: 0; margin: 14px 0; }
+    legend { padding: 0 0 6px; color: var(--muted); font-size: 13px; }
+    .choices { display: flex; flex-wrap: wrap; gap: 8px; }
+    label {
+      cursor: pointer; border: 1px solid var(--border); border-radius: 7px; padding: 8px 11px;
+      display: flex; align-items: center; gap: 7px; font-size: 14px;
+    }
+    label:has(:checked) { color: var(--accent); border-color: currentColor; background: var(--soft); }
+    input { accent-color: var(--accent); margin: 0; }
+    label:focus-within, :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .versions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; border-top: 1px solid var(--border); padding: 16px 0; margin: 20px 0 0; }
+    dt { font-size: 13px; color: var(--muted); }
+    dd { margin: 2px 0; font-weight: 600; }
+    #current { color: var(--accent); }
+    .outcome { background: var(--soft); border-radius: 8px; padding: 14px 16px; }
+    .outcome p:last-child { margin: 0; }
+    .warning { color: var(--warn); }
+    .principle { border-left: 3px solid var(--accent); padding: 5px 0 5px 15px; margin: 18px 0; }
+    .print { display: none; }
+    footer { margin-top: 36px; padding-top: 18px; border-top: 1px solid var(--border); }
+    @media (max-width: 930px) {
+      .layout { display: block; padding-top: 0; }
+      nav { display: flex; flex-wrap: wrap; position: static; gap: 6px 16px; margin: 18px 0 26px; }
+      nav a { border: none; padding: 4px 0; color: var(--accent); }
+    }
+    @media (max-width: 620px) {
+      .page { padding-top: 24px; }
+      .versions { grid-template-columns: 1fr; gap: 4px; }
+      .versions div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; }
+      .choices { display: grid; }
+      .table table, .table tbody, .table tr, .table th, .table td { display: block; width: 100%; }
+      .table thead { display: none; }
+      .table tbody tr:first-child { border: none; }
+      .table tbody th, .routes td:first-child { padding-bottom: 0; color: var(--accent); width: 100%; }
+      .table tbody td { padding-top: 6px; }
+    }
+    @media print {
+      :root { color-scheme: light; --paper: white; --panel: white; --ink: black; --muted: #444; --border: #ccc; --code: #eee; --accent: #075347; }
+      nav, .demo { display: none; }
+      .layout, .print { display: block; }
+      .page { width: 100%; padding: 0; }
+      h2, h3 { break-after: avoid; }
+      tr, pre, li { break-inside: avoid; }
+      .table { overflow: visible; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <div class="meta"><span>AgentOS / 本体驱动应用</span><span>设计审阅稿 · 2026-12-16</span></div>
+      <h1>应用运行态、主 Agent 与版本发布</h1>
+      <p>开发者在对话中生成订单看板，发布给工作区成员。成员打开看板后，可以直接操作，也可以请同一个主 Agent 筛选订单、解释风险、发起跟进。两种入口使用同一份数据和动作定义。</p>
+    </header>
+    <div class="layout">
+      <nav aria-label="章节">
+        <a href="#scenario">发布与回滚演示</a>
+        <a href="#foundation">当前能力与缺口</a>
+        <a href="#data">本体数据访问</a>
+        <a href="#release">发布与回滚</a>
+        <a href="#agent">主 Agent 操作</a>
+        <a href="#contracts">接口与存储</a>
+        <a href="#delivery">实施与验收</a>
+      </nav>
+      <main>
+        <section id="scenario">
+          <h2>版本切换时，谁看到什么？</h2>
+          <p>示例中，开发者已经发布 1.1.0，正在编辑修订 13。使用者在两个标签页打开同一条 1.1.0 会话，分别选中不同的订单。切换下面的场景，查看主 Agent 如何理解“这笔订单”。</p>
+          <div class="demo">
+            <h3>订单风险看板 <span class="small">· 本地演示数据</span></h3>
+            <fieldset>
+              <legend>发布状态</legend>
+              <div class="choices">
+                <label><input type="radio" name="release" value="published" checked>已发布 1.1.0</label>
+                <label><input type="radio" name="release" value="rollback">已回滚到 1.0.0</label>
+                <label><input type="radio" name="release" value="blocked">旧版字段失效，回滚被阻止</label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>从哪个标签页发送「打开这笔订单，标为重点跟进」</legend>
+              <div class="choices">
+                <label><input type="radio" name="tab" value="A" checked>标签页 A · SO-24081 · 辰星制造</label>
+                <label><input type="radio" name="tab" value="B">标签页 B · SO-24079 · 恒远精工</label>
+              </div>
+            </fieldset>
+            <div aria-live="polite" aria-atomic="true">
+              <dl class="versions">
+                <div><dt>新建使用会话</dt><dd id="current">1.1.0 · 修订 12</dd></div>
+                <div><dt>已打开的会话</dt><dd>1.1.0 · 修订 12</dd></div>
+                <div><dt>继续开发</dt><dd>草稿 · 修订 13</dd></div>
+              </dl>
+              <div class="outcome">
+                <p id="decision"></p>
+                <p id="command"></p>
+                <p id="effect"></p>
+              </div>
+            </div>
+          </div>
+          <p class="print">发布 1.1.0 后新会话使用修订 12。回滚成功后新会话使用 1.0.0，原会话继续读修订 12 并提示切换后再写。旧版必需字段失效时，回滚被阻止。两个标签页的界面命令分别投递给发送方。</p>
+          <p class="small">首期建议将会话固定到应用版本，查询时复核权限和本体兼容性，业务写入要求会话版本仍为当前发布版。示例假设用户有操作权限，跟进动作需要审批。</p>
+        </section>
+
+        <section id="foundation">
+          <h2>先让源码和运行定义一起保存</h2>
+          <p>目前主 Agent 能写页面。它首次保存源码时把 <code>definition</code> 设为 <code>{}</code>，后续沿用上一修订的定义。即使写出了订单列表，服务端也缺少这张列表能读哪些字段、能执行哪些动作的声明。<a href="../application/service.py">保存逻辑</a></p>
+          <div class="table">
+            <table>
+              <thead><tr><th scope="col">已有能力</th><th scope="col">下一步设计</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">修订与构建</th><td>扩展现有文件修改工具，支持在同一修订保存代码和运行定义。只改定义也可复用源码制品生成新修订。并发仍比较 <code>base_revision_id</code>。</td></tr>
+                <tr><th scope="row">开发预览</th><td>现有 <code>GET /api/applications/{application_id}/runtime</code> 返回构建和预览状态。正式入口另按发布版本解析，防止把刚构建成功的草稿展示给成员。</td></tr>
+                <tr><th scope="row">发布版本</th><td>现有 <code>application_versions</code> 已关联修订与构建。补发布、查版本、回滚、正式制品授权及审计。</td></tr>
+                <tr><th scope="row">主 Agent 会话</th><td>沿用 <code>session_contexts</code>。开发上下文指向应用，新增的 <code>application_runtime</code> 使用上下文指向 <code>application_versions.id</code>。每条会话独立绑定。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>旧修订的空定义按空能力集合解析，仍可展示静态页面。主 Agent 可以自由编写前端代码。只有调用平台数据、业务动作和可对话操作的界面功能，才需要声明相应能力。</p>
+        </section>
+
+        <section id="data">
+          <h2>本体数据如何进入页面</h2>
+          <p>开发时给主 Agent 增加读取绑定本体发布快照的工具，返回对象、属性、关系、动作和参数。Agent 同时生成页面代码与 <code>ApplicationDefinition</code>。下面展示建议增加界面命令和筛选字段后的定义，ID 为示例。</p>
+          <pre tabindex="0" aria-label="订单看板运行定义示例"><code>{
+  "schema_version": 2,
+  "bindings": {
+    "orders": {
+      "kind": "object_list",
+      "object_type_id": "order-type-id",
+      "fields": ["order_no", "customer", "risk", "follow_up"],
+      "filter_fields": ["risk"],
+      "limit": 50
+    },
+    "order_detail": {
+      "kind": "object_detail",
+      "object_type_id": "order-type-id",
+      "fields": ["order_no", "customer", "risk", "reason", "follow_up"]
+    }
+  },
+  "ui_commands": {
+    "set_filter": { "binding_key": "orders" },
+    "open_detail": { "binding_key": "order_detail" }
+  },
+  "actions": {
+    "mark_follow_up": { "ontology_action_id": "follow-up-action-id" }
+  }
+}</code></pre>
+          <p>服务端统一解析旧版定义与新版定义。保存时校验 ID、字段和命令引用，发布时再次验证。界面命令的参数由平台定义并限定类型，前端在对应页面注册处理函数。旧模板可在新草稿中引入兼容的 SDK，首屏握手协商协议版本，按页面实际支持的命令启用交互。</p>
+          <h3>一次订单查询</h3>
+          <ol>
+            <li>iframe 内代码调用模板 SDK，通过 <code>MessageChannel</code> 发送绑定名 <code>orders</code>、筛选条件和分页参数。Console 在当前 iframe 加载时建立专用端口，导航或切换会话时关闭旧端口，丢弃过期响应。</li>
+            <li>Console 以当前用户身份请求应用接口，登录凭证保留在宿主。开发预览提交当前实际显示的成功构建 ID。使用会话由服务端从固定发布版找到修订。这样新构建失败时，旧预览仍能读取匹配的数据。</li>
+            <li>应用服务校验工作区、会话归属、应用可见性与 <code>application.read</code>。读取本体实例还需 <code>ontology.read</code>。对象类型、字段和条数上限从修订取值，筛选字段也须在允许范围内。</li>
+            <li>由本体运行时服务按正式投影查询，返回允许的字段与实例标识。详情复核实例类型，关系查询同时校验起点、关系类型、方向与终点。首期优先支持列表和详情，随后补关联分页。</li>
+          </ol>
+          <p class="principle"><strong>应用固定本体结构，订单数据随业务更新。</strong> 本体发布时会重建正式投影。应用绑定的历史结构用于核对兼容性，查询使用当前正式投影。<a href="../ontology_runtime/service.py">投影与查询逻辑</a></p>
+          <p>例如本体从 3.0 升到 3.1，只增加“物流商”字段，旧看板仍可读。若删除 <code>risk</code> 或改变其类型，受影响绑定返回 <code>409 application_ontology_incompatible</code> 和字段差异。投影暂时不可用返回 503。动作还需核对目标、参数、规则、依赖函数和效果，无法确认语义一致时要求开发者升级绑定。</p>
+        </section>
+
+        <section id="release">
+          <h2>开发者如何发布和回滚</h2>
+          <p>侧栏「我的应用」中，已发布的应用默认进入「打开应用」。开发者可选「继续开发」。右侧开发面板提供「发布版本」和「版本记录」。主 Agent 也能根据对话打开同一份发布确认单。</p>
+          <pre tabindex="0" aria-label="发布版本关联路径"><code>applications.current_version_id → application_versions
+  ├─ revision_id → application_draft_revisions
+  │   ├─ definition → 页面可读数据、界面命令、业务动作
+  │   ├─ ontology_release_id → ontology_versions.ontology_id
+  │   └─ source_artifact_id → 全量源码 ZIP
+  └─ build_id → application_builds.output_artifact_id → 前端静态制品</code></pre>
+          <h3>发布</h3>
+          <ol>
+            <li>确认单展示版本号、说明、可见范围（私有或工作区）、本体发布版、修订、当前预览构建与新增数据和动作权限。模板初始化构建缺少修订，先保存首个修订并预览。</li>
+            <li>开发者确认后，校验 <code>application.write</code>、开发者身份、制品可读性与哈希。事务内锁定应用，复核当前草稿、预期发布指针、成功构建归属、定义兼容性和版本号。冲突返回 409 并提示重新预览。</li>
+            <li>在同一事务写入版本、更新发布指针和可见范围、登记发布记录。相同请求重试返回已创建的版本。正式打开时校验访问权限，给固定版本签发短期制品地址，直接加载已有构建产物，省去沙箱、安装和重建。</li>
+          </ol>
+          <h3>回滚</h3>
+          <p>从「版本记录」查看目标版本与当前版本的绑定、动作和本体差异。确认目标制品可用、本体兼容、发布指针符合预期后，原子切换 <code>current_version_id</code> 并记下操作者、原因和前后版本。目标已生效时重复请求返回成功。所有发布版本引用的制品均纳入保留范围。</p>
+          <p>回滚影响后续打开的应用。原会话展示旧版提示，用户可新开当前版会话。草稿沿自己的修订序列继续开发，已经执行的业务动作保留在本体事实和动作日志中。若需要撤销业务操作，按本体定义单独发起补偿动作。</p>
+        </section>
+
+        <section id="agent">
+          <h2>同一个主 Agent 如何操作应用</h2>
+          <p>打开应用时创建或恢复绑定发布版本的普通会话。用户开始对话时才运行主 Agent。复用消息队列、工具策略、会话 SSE 和审批机制。开发工具随开发上下文加载，使用会话只暴露当前用户和该版本共同允许的应用能力。</p>
+          <div class="table">
+            <table>
+              <thead><tr><th scope="col">用户说</th><th scope="col">执行路径与成功依据</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">这笔订单为什么有风险？</th><td>读取发送消息时选中的实例，用 <code>order_detail</code> 查询最新授权数据。回答引用订单号和风险原因，数据缺失时明确指出缺少哪项依据。</td></tr>
+                <tr><th scope="row">只看高风险订单，打开第一笔。</th><td>按会话 SSE 下发 <code>set_filter</code>。收到目标标签页实际渲染的首条实例标识后，再发 <code>open_detail</code>。空结果停止，未收到回执时提示页面未确认。</td></tr>
+                <tr><th scope="row">标为重点跟进。</th><td>页面按钮和主 Agent 都调用 <code>mark_follow_up</code>。服务端验证目标与参数，展示影响范围，按工具与本体规则处理确认和审批。执行成功后刷新列表和详情。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>多用户、多标签页和排队发言</h3>
+          <p>每条发言携带 <code>application_context</code>，含页面实例 ID、页面状态序号、路径、筛选、绑定名和选中实例。以 <code>client_input_id</code> 关联入队快照。三个用户各有独立会话，同一用户打开同一会话的三个标签页共享消息，各自持有独立页面实例。多条输入合并成一轮时，保留每条输入与页面的对应关系。</p>
+          <p>界面命令携带源输入 ID、目标页面实例、预期状态序号与命令 ID。宿主检查目标与命令声明，执行后回传结果。页面已切换、选择已改变或命令过期时返回过期状态。服务端按命令 ID 去重，跨节点通过共享状态接收回执，SSE 重播沿用已有结果。页面回执只说明界面结果，业务结果以本体动作日志为准。</p>
+          <h3>写入、审批和重复提交</h3>
+          <p>预览只开放读取。正式写入复核当前发布版本、用户权限（含 <code>ontology.execute</code>）、实例和已声明动作。服务端用应用、版本、会话、动作和 <code>client_request_id</code> 派生幂等键。相同请求复用待审批或成功结果，同键不同目标或参数返回 409。</p>
+          <p>扩展 <code>GovernanceService.run_action</code>，持锁后核对预期本体版本，将幂等键传给 <code>ActionRequest</code>。审批时从原日志关联的会话解析固定应用版本，重查发起权限、版本和目标。待审批时展示「等待审批」，审批通过后沿 <code>related_log_id</code> 读取执行结果，拒绝或执行失败时显示原因。<a href="../ontology_runtime/governance.py">现有审批流程</a></p>
+        </section>
+
+        <section id="contracts">
+          <h2>接口与存储变动建议</h2>
+          <p>以下为拟新增接口，路径统一以 <code>/api/applications/{application_id}</code> 开头。普通响应沿用 <code>ApiResponse</code>，主 Agent 继续使用 <code>POST /api/sessions/messages</code> 和现有会话事件流。</p>
+          <div class="table">
+            <table class="routes">
+              <thead><tr><th scope="col">方法与相对路径</th><th scope="col">主要契约</th></tr></thead>
+              <tbody>
+                <tr><td><code>POST /runtime/{session_id}/bindings/{binding_key}/read</code></td><td>开发预览传 build_id。按绑定接受 filters、page、page_size 或 instance_id。响应含经裁剪的数据与实际读取的本体发布版。</td></tr>
+                <tr><td><code>POST /publish</code></td><td>revision_id、build_id、version_number、release_notes、visibility、expected_current_version_id。首次发布预期值为 null。</td></tr>
+                <tr><td><code>GET /versions</code><br><code>GET /versions/{version_id}</code></td><td>版本历史、发布人、说明、绑定本体、是否当前版本及可用性。开发者可查看回滚差异。</td></tr>
+                <tr><td><code>POST /versions/{version_id}/rollback</code></td><td>expected_current_version_id、reason。返回切换结果或不兼容明细。</td></tr>
+                <tr><td><code>POST /runtime-sessions</code><br><code>GET /runtime/{session_id}/bootstrap</code></td><td>创建指向当前发布版的会话，或按现有会话加载固定版本与可用能力。短期资源地址按会话授权续签。</td></tr>
+                <tr><td><code>POST /runtime/{session_id}/commands/{command_id}/result</code></td><td>页面实例、状态序号、执行结果。首个有效回执完成命令，超时结束等待。</td></tr>
+                <tr><td><code>POST /runtime/{session_id}/actions/{action_key}/run</code><br><code>GET /runtime/{session_id}/actions/{action_key}/logs/{log_id}</code></td><td>target_instance_id、parameters、client_request_id。按会话与动作核对日志归属，返回审批状态和实际执行结果。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <ul>
+            <li><strong>复用现有表。</strong> 修订保存运行定义，应用版本固定修订和构建，使用会话复用 <code>session_contexts</code>。本体动作沿用 <code>ontology_action_logs</code> 及其幂等索引。</li>
+            <li><strong>建议增加一个可空字段。</strong> 在 <code>session_inputs</code> 用 JSONB 保存校验后的 <code>application_context</code>，随输入认领、重试和恢复。重复发言校验覆盖绑定对象和选区。</li>
+            <li><strong>建议增加一张发布操作表。</strong> <code>application_release_events</code> 记录发布和回滚的前后版本、可见范围、操作者、时间和原因。它能回答同一版本被多次切回的时间与原因。界面命令及回执仅需短期共享状态，首期使用 Redis。</li>
+          </ul>
+        </section>
+
+        <section id="delivery">
+          <h2>实施顺序与验收</h2>
+          <ol>
+            <li><strong>开发预览读真实数据。</strong> 主 Agent 读取本体结构，提交代码和定义，iframe 显示首批订单并打开详情。验证未声明字段、跨工作区请求、旧预览与最新草稿并存。</li>
+            <li><strong>发布给第二位用户并回滚。</strong> 发布 1.0.0，再发布 1.1.0，回滚后新会话打开 1.0.0。验证并发发布、过期指针、失效制品和本体不兼容。任一检查失败时保留原发布指针。</li>
+            <li><strong>主 Agent 读懂并操作当前页面。</strong> 同一会话两个标签页分别选中不同订单，排队发言、断线重连和重复回执后，操作仍命中正确标签页与订单。</li>
+            <li><strong>开放业务写入。</strong> 用“重点跟进”贯通申请、审批、执行、结果刷新。验证重复提交、拒绝、撤权、审批期间切版和执行结果查询。</li>
+          </ol>
+          <p class="principle">第一项验收从对主 Agent 说“基于订单本体创建风险看板，展示高风险订单，点击查看原因”开始。开发者应能在右侧看到来自当前正式投影的真实记录，选中一笔订单后能看到允许展示的详情。</p>
+        </section>
+        <footer class="small">
+          设计基线为 AgentOS <code>fc6d6c3</code>。
+          <a href="ontology-app-platform-design.html">平台设计</a> ·
+          <a href="ontology-app-backend-schema-api.html">原始接口草案</a> ·
+          <a href="../application/models.py">应用模型</a> ·
+          <a href="../application/context.py">开发上下文</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+  <script>
+    const demo = document.querySelector('.demo')
+    const orders = { A: 'SO-24081', B: 'SO-24079' }
+    const decisions = {
+      published: '版本 1.1.0 已上线。新建会话与当前会话都使用修订 12。',
+      rollback: '回滚成功。新建会话使用修订 8 的静态制品，原会话继续显示修订 12。',
+      blocked: '版本 1.0.0 依赖的旧字段 delivery_date 已移除。回滚校验失败，线上继续使用 1.1.0。'
+    }
+
+    function updateScenario() {
+      const state = demo.querySelector('input[name="release"]:checked').value
+      const tab = demo.querySelector('input[name="tab"]:checked').value
+      const rolledBack = state === 'rollback'
+      const order = orders[tab]
+      document.getElementById('current').textContent = rolledBack ? '1.0.0 · 修订 8' : '1.1.0 · 修订 12'
+      const decision = document.getElementById('decision')
+      decision.textContent = decisions[state]
+      decision.classList.toggle('warning', state === 'blocked')
+      document.getElementById('command').textContent =
+        '界面操作 · 仅向标签页 ' + tab + ' 发送打开 ' + order + ' 详情的命令，收到页面回执后确认打开。'
+      const effect = document.getElementById('effect')
+      effect.classList.toggle('warning', rolledBack)
+      effect.textContent = rolledBack
+        ? '业务操作 · 当前会话使用历史版。请打开线上 1.0.0，在当前版本重新核对 ' + order + ' 后再提交。'
+        : '业务操作 · 跟进申请绑定订单 ' + order + '，状态为等待审批。执行成功后刷新对应订单。'
+    }
+
+    demo.addEventListener('change', updateScenario)
+    updateScenario()
+  </script>
+</body>
+</html>

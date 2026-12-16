@@ -1,6 +1,6 @@
-"""会话沙箱的领域类型：沙箱规格、命令、出口策略、命令 ID 推导、给模型的输出渲染与错误类型（docs/sandbox-design.md 第 4 节）。
+"""会话沙箱的领域类型：沙箱规格、命令、出口策略、给模型的输出渲染与错误类型（docs/sandbox-design.md 第 4 节）。
 
-全部是 frozen 值类型与纯函数，不读进程状态；uuid5 是确定性函数。端口与编排在 harness/app，实现在 harness/adapters/sandbox。
+全部是 frozen 值类型与纯函数，不读进程状态。端口与编排在 harness/app，实现在 harness/adapters/sandbox。
 """
 
 import hashlib
@@ -10,18 +10,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from uuid import UUID, uuid5
+from uuid import UUID
 
-from harness.domain.tool import ShellAccess, ToolCallKey
+from harness.domain.tool import ShellAccess
 
 # 沙箱内的约定路径：cube 模板按这几个路径建目录（deploy/cube-template）；host 驱动按自己的布局换算。
 WORKSPACE_ROOT = "/workspace"
 # TMP_WRITABLE 档位的可写临时目录建在它下面（SubAgentSpec.shell_tmp_root）。
 SANDBOX_TMP_ROOT = Path("/tmp")
-
-# 命令 ID 的 uuid5 命名空间：固定值，改了就找不回已经在跑的命令。
-_COMMAND_NAMESPACE = UUID("6f1d2c1e-6a43-5b0e-9c4b-3d6a1f0b8e21")
-
 
 class SandboxUser(StrEnum):
     """沙箱内运行命令的用户；值是模板里的用户名。"""
@@ -202,11 +198,6 @@ class ExecResult:
 class FileWrite:
     path: str
     data: bytes
-
-
-def command_id_for(call: ToolCallKey) -> UUID:
-    """同一次工具调用无论重放几次都得到同一个命令 ID：对账与沙箱内的幂等启动都靠它。"""
-    return uuid5(_COMMAND_NAMESPACE, f"{call.run_id}|{call.caller_key}|{call.tool_use_id}")
 
 
 def notice_recipient(caller_key: str | None, profile: str | None) -> str | None:

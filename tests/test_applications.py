@@ -1,22 +1,17 @@
-"""验证应用迁移、源码校验和草稿接口。"""
+"""验证应用源码校验和草稿接口。"""
 
-import importlib.util
 import io
 import stat
 import zipfile
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid7
 
 import pytest
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import Connection, select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.deps import get_current_active_user, get_current_workspace_id, get_db
@@ -44,7 +39,7 @@ def source_zip(filename: str = "index.html") -> bytes:
 @pytest.mark.parametrize("filename", ["../outside", "/outside", "node_modules/content.js"])
 async def test_source_rejects_unsafe_zip(filename: str) -> None:
     with pytest.raises(AgentException) as error:
-        await actions.validate_source(1, source_zip(filename))
+        await actions.validate_source(uuid7(), source_zip(filename))
     assert error.value.status_code == 422
 
 
@@ -57,59 +52,14 @@ async def test_source_rejects_symbolic_links() -> None:
         link.external_attr = stat.S_IFLNK << 16
         archive.writestr(link, "../../outside")
     with pytest.raises(AgentException) as error:
-        await actions.validate_source(1, data.getvalue())
+        await actions.validate_source(uuid7(), data.getvalue())
     assert error.value.status_code == 422
 
 
-@pytest.fixture
-async def application_postgres(postgres: AsyncSession) -> AsyncIterator[AsyncSession]:
-    """在测试事务的独立 schema 执行本次迁移并验证反向迁移。"""
-    versions = Path(__file__).resolve().parents[1] / "alembic/versions"
-    migrations = []
-    for name in (
-        "0061_application_core",
-        "0062_application_initial_release",
-        "0063_application_runtime_worker",
-        "0064_application_build_logs_redis",
-    ):
-        spec = importlib.util.spec_from_file_location(name, versions / f"{name}.py")
-        assert spec is not None and spec.loader is not None
-        migration = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(migration)
-        migrations.append(migration)
-    schema = f"test_application_{uuid4().hex}"
-    await postgres.execute(text(f'CREATE SCHEMA "{schema}"'))
-    # 历史迁移用未限定的表名引用用户、工作区和本体版本，应用表仍建在独立 schema。
-    await postgres.execute(text(f'SET LOCAL search_path TO "{schema}", organization, ontology'))
-    connection = await postgres.connection()
-
-    def run_migration(conn: Connection, upgrade: bool) -> None:
-        with Operations.context(MigrationContext.configure(conn)):
-            if upgrade:
-                for migration in migrations:
-                    migration.upgrade()
-            else:
-                for migration in reversed(migrations):
-                    migration.downgrade()
-
-    await connection.run_sync(run_migration, True)
-    # 当前 ORM 显式指定了 application，须将读写指向本次迁移创建的表。
-    await connection.execution_options(schema_translate_map={"application": schema})
-    # 模板构建记录只存在于测试数据中，回滚后才能验证旧结构的降级。
-    savepoint = await postgres.begin_nested()
-    try:
-        yield postgres
-    finally:
-        await savepoint.rollback()
-    await connection.run_sync(run_migration, False)
-    result = await postgres.scalar(text(f"SELECT to_regclass('{schema}.applications')"))
-    assert result is None
-
-
 async def test_create_and_restore_draft(
-    application_postgres: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    postgres: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    db = application_postgres
+    db = postgres
     suffix = uuid4().hex
     workspace = WorkspaceRecord(name=suffix, slug=suffix, display_name="应用测试工作区")
     developer = UserRecord(username=suffix, email=f"{suffix}@example.test", password="fixture")
@@ -169,14 +119,14 @@ async def test_create_and_restore_draft(
         root = "/api/applications"
         files = {"file": ("source.zip", source_zip(), "application/zip")}
         rejected = await client.post(
-            root, json={"name": "草稿节点", "ontology_release_id": draft_node.id}
+            root, json={"name": "草稿节点", "ontology_release_id": str(draft_node.id)}
         )
         assert rejected.status_code == 404
 
         create_input = {
             "name": " 订单应用 ",
             "description": "用于查看订单",
-            "ontology_release_id": release.id,
+            "ontology_release_id": str(release.id),
         }
         schema = api.openapi()["paths"][root]["post"]["requestBody"]
         assert set(schema["content"]) == {"application/json"}
@@ -191,11 +141,12 @@ async def test_create_and_restore_draft(
         assert application["description"] == "用于查看订单"
         assert application["visibility"] == "private"
         assert application["draft_revision_id"] is None
-        assert application["ontology_id"] == ontology.id
-        assert isinstance(application["id"], str)
+        assert application["ontology_id"] == str(ontology.id)
+        application_id = UUID(application["id"])
+        assert application_id.version == 7
         assert stored == {}
         application_path = f"{root}/{application['id']}"
-        page = await client.get(root, params={"ontology_id": ontology.id})
+        page = await client.get(root, params={"ontology_id": str(ontology.id)})
         assert page.json()["data"]["items"] == [application]
         assert (await client.get(application_path)).json()["data"] == application
         assert (await client.get(f"{application_path}/draft")).status_code == 404
@@ -219,16 +170,17 @@ async def test_create_and_restore_draft(
         assert session_data["workflow_id"] is None
         assert session_data["team_definition_id"] is None
         assert session_data["metadata"]["app_id"] == application["id"]
-        assert session_data["metadata"]["application_id"] == int(application["id"])
+        assert session_data["metadata"]["application_id"] == application["id"]
+        session_id = UUID(session_data["id"])
         context = await db.scalar(
             select(SessionContextRecord).where(
-                SessionContextRecord.session_id == session_data["id"],
+                SessionContextRecord.session_id == session_id,
                 SessionContextRecord.kind == "application_development",
             )
         )
         assert context is not None
         assert context.status == "active"
-        session = await db.get(SessionRecord, session_data["id"])
+        session = await db.get(SessionRecord, session_id)
         assert session is not None
         assert session.extra["app_id"] == application["id"]
 
@@ -238,12 +190,12 @@ async def test_create_and_restore_draft(
         assert len(stored) == 1
         template_build = await db.scalar(
             select(ApplicationBuildRecord).where(
-                ApplicationBuildRecord.application_id == int(application["id"]),
+                ApplicationBuildRecord.application_id == application_id,
                 ApplicationBuildRecord.revision_id.is_(None),
             )
         )
         assert template_build is not None
-        template_build.source_artifact_id = int(artifact_id)
+        template_build.source_artifact_id = UUID(artifact_id)
         await db.flush()
         runtime = await client.get(f"{application_path}/runtime")
         assert runtime.status_code == 200, runtime.text
@@ -254,7 +206,7 @@ async def test_create_and_restore_draft(
         revision = response.json()["data"]
         assert revision["revision_number"] == 1
         assert revision["parent_revision_id"] is None
-        assert revision["ontology_release_id"] == release.id
+        assert revision["ontology_release_id"] == str(release.id)
         assert (await client.get(f"{application_path}/draft")).json()["data"] == revision
         assert (await client.put(f"{application_path}/draft", json=first_save)).status_code == 409
         duplicate = await client.post(f"{application_path}/sources", files=files)
@@ -283,8 +235,8 @@ async def test_create_and_restore_draft(
         history = (await client.get(f"{application_path}/draft/revisions")).json()["data"]
         assert [item["revision_number"] for item in history["items"]] == [3, 2, 1]
 
-        active.user_id = developer.id + 1
+        active.user_id = uuid7()
         assert (await client.get(application_path)).status_code == 404
         active.user_id = developer.id
-        active.workspace_id = workspace.id + 1
+        active.workspace_id = uuid7()
         assert (await client.get(application_path)).status_code == 404

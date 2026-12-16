@@ -2,12 +2,12 @@
 
 from datetime import UTC, datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from core.errors import AgentException
 from database.integrity import unique_conflicts
 from group.models import GroupMemberRecord, GroupRecord
@@ -33,8 +33,8 @@ class GroupService:
 
     async def create_group(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         **values: Any,
     ) -> GroupRecord:
         """创建群组，创建者同时成为负责人和第一个 owner 成员。
@@ -57,13 +57,13 @@ class GroupService:
         )
         return group
 
-    async def require_group(self, workspace_id: int, group_id: int) -> GroupRecord:
+    async def require_group(self, workspace_id: UUID, group_id: UUID) -> GroupRecord:
         group = await self.repo.get(workspace_id, group_id)
         if group is None:
             raise AgentException.message("群组不存在")
         return group
 
-    async def require_active_group(self, workspace_id: int, group_id: int) -> GroupRecord:
+    async def require_active_group(self, workspace_id: UUID, group_id: UUID) -> GroupRecord:
         group = await self.require_group(workspace_id, group_id)
         if not group.is_active:
             raise AgentException.message("群组已停用")
@@ -71,8 +71,8 @@ class GroupService:
 
     async def list_groups(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         *,
         group_type: str | None = None,
         search: str | None = None,
@@ -92,9 +92,9 @@ class GroupService:
 
     async def get_group(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
     ) -> GroupRecord:
         """查看群组详情：私有群组仅对已加入的成员和工作区群组管理员 可见。"""
         workspace_member = await self.workspace_service.require_active_membership(
@@ -114,9 +114,9 @@ class GroupService:
 
     async def update_group(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
         updates: dict[str, Any],
     ) -> GroupRecord:
         """更新群组信息，仅群组 owner/admin 或工作区群组管理员 可操作。"""
@@ -164,9 +164,9 @@ class GroupService:
 
     async def delete_group(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
     ) -> None:
         """删除群组，仅群组 owner 或工作区群组管理员 可操作；已停用的群组也允许删除。"""
         group = await self.require_group(workspace_id, group_id)
@@ -186,10 +186,10 @@ class GroupService:
 
     async def invite_member(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
-        target_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
+        target_user_id: UUID,
         role: Literal["admin", "member"] = "member",
     ) -> GroupMemberRecord:
         """管理员邀请工作区内的有效成员，被邀请人直接加入，无需审批。"""
@@ -213,9 +213,9 @@ class GroupService:
 
     async def join_group(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
     ) -> GroupMemberRecord:
         await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
         group = await self.require_active_group(workspace_id, group_id)
@@ -237,10 +237,10 @@ class GroupService:
 
     async def approve_member(
         self,
-        workspace_id: int,
-        group_id: int,
-        user_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        user_id: UUID,
+        actor_user_id: UUID,
     ) -> GroupMemberRecord:
         group, _, _ = await self._require_group_manager(
             workspace_id,
@@ -255,10 +255,10 @@ class GroupService:
 
     async def reject_member(
         self,
-        workspace_id: int,
-        group_id: int,
-        user_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        user_id: UUID,
+        actor_user_id: UUID,
     ) -> None:
         group, _, _ = await self._require_group_manager(
             workspace_id,
@@ -272,10 +272,10 @@ class GroupService:
 
     async def remove_member(
         self,
-        workspace_id: int,
-        group_id: int,
-        user_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        user_id: UUID,
+        actor_user_id: UUID,
     ) -> None:
         """移除群组成员；actor 与 user 相同时表示本人退出群组。"""
         group = await self.require_active_group(workspace_id, group_id)
@@ -302,11 +302,11 @@ class GroupService:
 
     async def update_member_role(
         self,
-        workspace_id: int,
-        group_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        user_id: UUID,
         role: Literal["admin", "member"],
-        actor_user_id: int,
+        actor_user_id: UUID,
     ) -> GroupMemberRecord:
         group = await self.require_active_group(workspace_id, group_id)
         await self._require_group_owner(workspace_id, group, actor_user_id)
@@ -320,10 +320,10 @@ class GroupService:
 
     async def transfer_owner(
         self,
-        workspace_id: int,
-        group_id: int,
-        new_owner_user_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        new_owner_user_id: UUID,
+        actor_user_id: UUID,
     ) -> GroupRecord:
         """转让群组负责人，原负责人降为 admin。"""
         # 先锁群组行并重读，串行化并发转让以及工作区移除成员时的负责人检查。
@@ -349,9 +349,9 @@ class GroupService:
 
     async def list_members(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
         *,
         include_pending: bool = False,
     ) -> list[tuple[GroupMemberRecord, dict[str, object]]]:
@@ -386,18 +386,18 @@ class GroupService:
 
     async def list_user_groups(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> list[GroupRecord]:
         await self.workspace_service.require_active_membership(workspace_id, user_id)
         return await self.list_groups_for_active_member(workspace_id, user_id)
 
     async def list_visible_member_user_ids(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
-    ) -> list[int]:
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
+    ) -> list[UUID]:
         """按调用方已校验的工作区角色筛选可见群组中已加入的用户。"""
         return await self.member_repo.list_visible_member_user_ids(
             workspace_id, group_id, actor_user_id, include_private=True
@@ -405,20 +405,20 @@ class GroupService:
 
     async def list_groups_for_active_member(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> list[GroupRecord]:
         """调用方已校验工作区成员时，返回其当前有效群组。"""
         return await self.member_repo.list_groups_for_user(workspace_id, user_id)
 
     async def require_active_group_ids(
         self,
-        workspace_id: int,
-        group_ids: list[int],
+        workspace_id: UUID,
+        group_ids: list[UUID],
     ) -> list[GroupRecord]:
         """校验共享目标群组均存在且启用，一次性报告全部无效的群组 ID。"""
         groups: list[GroupRecord] = []
-        missing: list[int] = []
+        missing: list[UUID] = []
         for group_id in group_ids:
             group = await self.repo.get(workspace_id, group_id)
             if group is None or not group.is_active:
@@ -431,16 +431,16 @@ class GroupService:
 
     async def is_user_in_groups(
         self,
-        workspace_id: int,
-        user_id: int,
-        group_ids: list[int],
+        workspace_id: UUID,
+        user_id: UUID,
+        group_ids: list[UUID],
     ) -> bool:
         return await self.member_repo.is_user_in_groups(workspace_id, user_id, group_ids)
 
     async def remove_user_from_workspace_groups(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> None:
         """工作区移除成员时同步清理群组关系，调用方已经完成成员权限校验。"""
         # 锁住相关群组后再检查负责人，避免与并发的负责人转让交错。
@@ -455,8 +455,8 @@ class GroupService:
 
     async def _require_group_member(
         self,
-        group_id: int,
-        user_id: int,
+        group_id: UUID,
+        user_id: UUID,
     ) -> GroupMemberRecord:
         member = await self.member_repo.get(group_id, user_id)
         if member is None:
@@ -465,9 +465,9 @@ class GroupService:
 
     async def _require_group_manager(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
     ) -> tuple[GroupRecord, GroupMemberRecord | None, WorkspaceMemberRecord]:
         """要求 actor 是工作区群组管理员，或已加入群组的 owner/admin。
 
@@ -491,9 +491,9 @@ class GroupService:
 
     async def _require_group_owner(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         group: GroupRecord,
-        actor_user_id: int,
+        actor_user_id: UUID,
     ) -> None:
         workspace_member = await self.workspace_service.require_active_membership(
             workspace_id,
@@ -532,7 +532,7 @@ def _member_response(
 
 
 async def create_group(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, values: dict[str, Any]
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, values: dict[str, Any]
 ) -> GroupResponse:
     """建群组；标识在工作区内已被占用（含并发建同一标识）返回 409。"""
     with unique_conflicts({SLUG_INDEX: _slug_taken(values["slug"])}):
@@ -542,8 +542,8 @@ async def create_group(
 
 async def list_groups(
     db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     group_type: str | None,
     search: str | None,
 ) -> list[GroupResponse]:
@@ -553,7 +553,12 @@ async def list_groups(
     return [GroupResponse.model_validate(item) for item in groups]
 
 
-async def read_group(db: AsyncSession, workspace_id: int, group_id: int, actor_user_id: int) -> GroupResponse:
+async def read_group(
+    db: AsyncSession,
+    workspace_id: UUID,
+    group_id: UUID,
+    actor_user_id: UUID,
+) -> GroupResponse:
     return GroupResponse.model_validate(
         await GroupService(db).get_group(workspace_id, group_id, actor_user_id)
     )
@@ -561,9 +566,9 @@ async def read_group(db: AsyncSession, workspace_id: int, group_id: int, actor_u
 
 async def update_group(
     db: AsyncSession,
-    workspace_id: int,
-    group_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    actor_user_id: UUID,
     changes: dict[str, Any],
 ) -> GroupResponse:
     """部分更新群组；changes 只含客户端显式提交的字段，改成别的群组已用的标识返回 409。"""
@@ -572,15 +577,20 @@ async def update_group(
     return GroupResponse.model_validate(group)
 
 
-async def delete_group(db: AsyncSession, workspace_id: int, group_id: int, actor_user_id: int) -> None:
+async def delete_group(
+    db: AsyncSession,
+    workspace_id: UUID,
+    group_id: UUID,
+    actor_user_id: UUID,
+) -> None:
     await GroupService(db).delete_group(workspace_id, group_id, actor_user_id)
 
 
 async def list_group_members(
     db: AsyncSession,
-    workspace_id: int,
-    group_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    actor_user_id: UUID,
     include_pending: bool,
 ) -> list[GroupMemberResponse]:
     members = await GroupService(db).list_members(
@@ -591,10 +601,10 @@ async def list_group_members(
 
 async def invite_member(
     db: AsyncSession,
-    workspace_id: int,
-    group_id: int,
-    actor_user_id: int,
-    target_user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    actor_user_id: UUID,
+    target_user_id: UUID,
     role: MemberRole,
 ) -> GroupJoinResponse:
     """邀请成员直接加入；对方已有成员或申请记录（含并发加入）返回 409。"""
@@ -606,7 +616,7 @@ async def invite_member(
 
 
 async def join_group(
-    db: AsyncSession, workspace_id: int, group_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, group_id: UUID, actor_user_id: UUID
 ) -> GroupJoinResponse:
     """加入公开群组，或对需要审批的群组提交申请；已加入或已申请（含并发提交）返回 409。"""
     with unique_conflicts({MEMBER_INDEX: _already_joined()}):
@@ -615,20 +625,20 @@ async def join_group(
 
 
 async def approve_member(
-    db: AsyncSession, workspace_id: int, group_id: int, user_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, group_id: UUID, user_id: UUID, actor_user_id: UUID
 ) -> GroupJoinResponse:
     member = await GroupService(db).approve_member(workspace_id, group_id, user_id, actor_user_id)
     return GroupJoinResponse.model_validate(member)
 
 
 async def reject_member(
-    db: AsyncSession, workspace_id: int, group_id: int, user_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, group_id: UUID, user_id: UUID, actor_user_id: UUID
 ) -> None:
     await GroupService(db).reject_member(workspace_id, group_id, user_id, actor_user_id)
 
 
 async def remove_member(
-    db: AsyncSession, workspace_id: int, group_id: int, user_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, group_id: UUID, user_id: UUID, actor_user_id: UUID
 ) -> None:
     """移除成员；user_id 与 actor_user_id 相同即退出群组。"""
     await GroupService(db).remove_member(workspace_id, group_id, user_id, actor_user_id)
@@ -636,11 +646,11 @@ async def remove_member(
 
 async def update_member_role(
     db: AsyncSession,
-    workspace_id: int,
-    group_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    user_id: UUID,
     role: MemberRole,
-    actor_user_id: int,
+    actor_user_id: UUID,
 ) -> GroupJoinResponse:
     member = await GroupService(db).update_member_role(
         workspace_id, group_id, user_id, role, actor_user_id
@@ -650,10 +660,10 @@ async def update_member_role(
 
 async def transfer_owner(
     db: AsyncSession,
-    workspace_id: int,
-    group_id: int,
-    new_owner_user_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    new_owner_user_id: UUID,
+    actor_user_id: UUID,
 ) -> GroupResponse:
     group = await GroupService(db).transfer_owner(
         workspace_id, group_id, new_owner_user_id, actor_user_id
@@ -661,7 +671,11 @@ async def transfer_owner(
     return GroupResponse.model_validate(group)
 
 
-async def list_my_groups(db: AsyncSession, workspace_id: int, user_id: int) -> list[GroupResponse]:
+async def list_my_groups(
+    db: AsyncSession,
+    workspace_id: UUID,
+    user_id: UUID,
+) -> list[GroupResponse]:
     groups = await GroupService(db).list_user_groups(workspace_id, user_id)
     return [GroupResponse.model_validate(item) for item in groups]
 
@@ -670,7 +684,7 @@ def _slug_taken(slug: object) -> AgentException:
     return AgentException.message("群组标识已被占用，请换一个标识", {"slug": slug}, status_code=409)
 
 
-def _invited_member_exists(user_id: int) -> AgentException:
+def _invited_member_exists(user_id: UUID) -> AgentException:
     return AgentException.message(
         "用户已经有群组成员或申请记录", {"user_id": user_id}, status_code=409
     )

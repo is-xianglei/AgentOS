@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol
+from uuid import UUID
 
 from core.config import settings
 from core.errors import AgentException
@@ -26,20 +27,20 @@ type BuildStatusProbe = Callable[[], Awaitable[dict[str, Any]]]
 class ApplicationBuildLogStore(Protocol):
     """应用构建日志流协议。"""
 
-    async def append(self, build_id: int, event: dict[str, Any]) -> str: ...
+    async def append(self, build_id: UUID, event: dict[str, Any]) -> str: ...
 
     async def wait(
         self,
-        build_id: int,
+        build_id: UUID,
         after: str,
         *,
         timeout_ms: int,
         count: int = READ_BATCH,
     ) -> list[BuildLogEntry]: ...
 
-    async def first_entry(self, build_id: int) -> BuildLogEntry | None: ...
+    async def first_entry(self, build_id: UUID) -> BuildLogEntry | None: ...
 
-    async def last_entry(self, build_id: int) -> BuildLogEntry | None: ...
+    async def last_entry(self, build_id: UUID) -> BuildLogEntry | None: ...
 
     async def ping(self) -> None: ...
 
@@ -62,11 +63,11 @@ class RedisApplicationBuildLogStore:
         self._ttl_seconds = ttl_seconds
         self._prefix = redis_prefix() if key_prefix is None else key_prefix
 
-    def stream_key(self, build_id: int) -> str:
+    def stream_key(self, build_id: UUID) -> str:
         suffix = APPLICATION_BUILD_LOGS.pattern.format(build_id=build_id)
         return f"{self._prefix}:{suffix}"
 
-    async def append(self, build_id: int, event: dict[str, Any]) -> str:
+    async def append(self, build_id: UUID, event: dict[str, Any]) -> str:
         key = self.stream_key(build_id)
         data = json.dumps(event, ensure_ascii=False, separators=(",", ":"), default=str)
         async with self._clients.command.pipeline(transaction=True) as pipe:
@@ -77,7 +78,7 @@ class RedisApplicationBuildLogStore:
 
     async def wait(
         self,
-        build_id: int,
+        build_id: UUID,
         after: str,
         *,
         timeout_ms: int,
@@ -92,14 +93,14 @@ class RedisApplicationBuildLogStore:
             return self._decode(entries)
         return []
 
-    async def first_entry(self, build_id: int) -> BuildLogEntry | None:
+    async def first_entry(self, build_id: UUID) -> BuildLogEntry | None:
         entries = await self._clients.command.xrange(
             self.stream_key(build_id), "-", "+", count=1
         )
         decoded = self._decode(entries)
         return decoded[0] if decoded else None
 
-    async def last_entry(self, build_id: int) -> BuildLogEntry | None:
+    async def last_entry(self, build_id: UUID) -> BuildLogEntry | None:
         entries = await self._clients.command.xrevrange(
             self.stream_key(build_id), "+", "-", count=1
         )
@@ -139,7 +140,7 @@ class RedisApplicationBuildLogStore:
 
 async def follow_application_build_logs(
     store: ApplicationBuildLogStore,
-    build_id: int,
+    build_id: UUID,
     after: str,
     probe_status: BuildStatusProbe,
 ) -> AsyncIterator[dict[str, Any]]:

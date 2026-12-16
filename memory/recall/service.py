@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 class MemorySelection:
     """选择器给出的 Memory ID（按相关性从高到低）；降级为词法选择时带原因。"""
 
-    memory_ids: tuple[int, ...]
+    memory_ids: tuple[UUID, ...]
     degraded_reason: str | None = None
 
 
@@ -64,7 +64,7 @@ class FrozenRecall:
     selector_status: str
 
 
-def deduplicate_ids(values: list[int]) -> list[int]:
+def deduplicate_ids(values: list[UUID]) -> list[UUID]:
     """按首次出现的顺序去重。"""
     return list(dict.fromkeys(values))
 
@@ -78,8 +78,8 @@ class MemoryRecallService:
 
     async def get_context(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
     ) -> TurnMemoryContextRecord | None:
         """读取当前 Turn 已冻结的 Memory 上下文（召回时用，不限定会话）；未冻结时返回 None。"""
@@ -87,11 +87,11 @@ class MemoryRecallService:
 
     async def get_frozen_context(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
         *,
-        session_id: int,
+        session_id: UUID,
     ) -> TurnMemoryContextRecord | None:
         """只读取 Turn 已冻结的 Memory 上下文，不触发召回；轮次须属于给定租户和会话。
 
@@ -101,11 +101,11 @@ class MemoryRecallService:
 
     async def load_input(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
         *,
-        session_id: int,
+        session_id: UUID,
     ) -> RecallInput:
         """渲染 Catalog，读取截至本轮起始消息的最近用户请求并按字符上限截取。"""
         catalog = await self.memory_service.get_rendered_catalog(workspace_id, user_id)
@@ -122,11 +122,11 @@ class MemoryRecallService:
 
     async def fallback_select(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         entries: tuple[MemoryCatalogEntry, ...],
         recent_texts: tuple[str, ...],
-    ) -> list[int]:
+    ) -> list[UUID]:
         """选择器不可用时的词法降级：trigram 候选按词重叠与相似度排序。"""
         query = "\n".join(recent_texts)
         # pg_trgm 查询失败会让事务进入 aborted，用 SAVEPOINT 隔离，失败时本轮不注入正文。
@@ -146,11 +146,11 @@ class MemoryRecallService:
 
     async def freeze(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
         *,
-        session_id: int,
+        session_id: UUID,
         recall_input: RecallInput,
         selection: MemorySelection,
     ) -> FrozenRecall:
@@ -219,9 +219,9 @@ class MemoryRecallService:
 
     async def _apply_session_budget(
         self,
-        workspace_id: int,
-        user_id: int,
-        session_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        session_id: UUID,
         turn_id: UUID,
         revisions: list[MemoryRevisionRecord],
     ) -> tuple[list[MemoryRevisionRecord], str]:
@@ -323,10 +323,10 @@ class MemoryRecallService:
     def _rank_lexical_candidates(
         query: str,
         candidates: list[MemoryLexicalCandidate],
-    ) -> list[int]:
+    ) -> list[UUID]:
         """标题命中词权重 3、摘要命中词权重 1，再加 trigram 相似度；同分按 key、ID 排序。"""
         query_tokens = MemoryRecallService._tokens(query)
-        scored: list[tuple[float, str, int]] = []
+        scored: list[tuple[float, str, UUID]] = []
         for candidate in candidates:
             name_overlap = len(query_tokens & MemoryRecallService._tokens(candidate.entry.name))
             description_overlap = len(
@@ -359,10 +359,10 @@ class MemoryRecallService:
 
 async def read_frozen_memory(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     turn_id: UUID,
-    session_id: int | None,
+    session_id: UUID | None,
 ) -> FrozenMemory | None:
     """本轮已冻结的记忆上下文；session_id 非空时轮次须属于该会话（子代理继承），未冻结返回 None。"""
     service = MemoryRecallService(db)
@@ -377,30 +377,30 @@ async def read_frozen_memory(
 
 async def read_recall_input(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     turn_id: UUID,
-    session_id: int,
+    session_id: UUID,
 ) -> RecallInput:
     return await MemoryRecallService(db).load_input(workspace_id, user_id, turn_id, session_id=session_id)
 
 
 async def read_fallback_selection(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     entries: tuple[MemoryCatalogEntry, ...],
     recent_texts: tuple[str, ...],
-) -> list[int]:
+) -> list[UUID]:
     return await MemoryRecallService(db).fallback_select(workspace_id, user_id, entries, recent_texts)
 
 
 async def freeze_recall(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     turn_id: UUID,
-    session_id: int,
+    session_id: UUID,
     recall_input: RecallInput,
     selection: MemorySelection,
 ) -> FrozenRecall:

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from mimetypes import guess_type
 from pathlib import PurePath
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,15 +45,15 @@ async def load_model_artifacts(
     db: AsyncSession,
     messages: Sequence[Message],
     *,
-    workspace_id: int | None,
-    user_id: int | None,
+    workspace_id: UUID | None,
+    user_id: UUID | None,
 ) -> tuple[Message, ...]:
     """校验附件归属并只为图片引用临时读取字节。
 
     文档附件仍通过 read_artifact 按需读取。
     """
-    artifact_ids: list[str] = []
-    seen_artifact_ids: set[str] = set()
+    artifact_ids: list[UUID] = []
+    seen_artifact_ids: set[UUID] = set()
 
     for message in messages:
         if not isinstance(message, UserMessage):
@@ -73,7 +74,7 @@ async def load_model_artifacts(
         workspace_id,
         user_id,
     )
-    artifacts_by_id: dict[str, ArtifactReference] = {}
+    artifacts_by_id: dict[UUID, ArtifactReference] = {}
     for view in artifact_references:
         reference = ArtifactReference(
             artifact_id=view.id,

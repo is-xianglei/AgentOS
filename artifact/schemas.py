@@ -1,4 +1,5 @@
 from datetime import datetime
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,7 +19,7 @@ class ArtifactLookupRequest(BaseModel):
 
 
 class ArtifactResponse(BaseModel):
-    id: str = Field(description="附件ID")
+    id: UUID = Field(description="附件ID")
     filename: str = Field(description="原始文件名")
     content_type: str = Field(description="媒体类型")
     size: int = Field(description="文件大小（字节）")

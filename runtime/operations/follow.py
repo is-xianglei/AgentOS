@@ -13,7 +13,7 @@ async def turn_execution(db: AsyncSession, turn_id: UUID) -> TurnExecutionState 
     return await SessionService(db).get_turn_execution(turn_id)
 
 
-async def input_turn(db: AsyncSession, input_id: int) -> UUID | None:
+async def input_turn(db: AsyncSession, input_id: UUID) -> UUID | None:
     """负责这条输入的回合：已认领的是认领它的回合，还没认领的是会话的活跃回合。"""
     return await SessionService(db).input_turn(input_id)
 

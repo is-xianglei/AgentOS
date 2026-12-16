@@ -34,7 +34,6 @@ from dataset.models import (  # noqa: F401
     DatasetReviewEditRecord,
     DatasetShareChangeRecord,
     DatasetShareRecord,
-    DatasetVersionEventRecord,
     DatasetVersionRecord,
 
     DatasetWriteLockRecord,
@@ -84,7 +83,6 @@ from ontology.exploration.models import (  # noqa: F401
 from ontology_runtime.models import (  # noqa: F401
     OntologyActionLogRecord,
     OntologyActionRuntimeRecord,
-    OntologyCdcOutboxRecord,
     OntologyDynamicSentinelRecord,
     OntologyFactRecord,
     OntologyLinkInstanceRecord,
@@ -103,7 +101,6 @@ from plan.models import SessionPlanRecord  # noqa: F401
 from sandbox.models import (  # noqa: F401
     SandboxCommandRecord,
     SandboxRecord,
-    SandboxReleaseRecord,
 )
 from session.models import (  # noqa: F401
     SessionInputRecord,
@@ -128,7 +125,3 @@ from tools.models import ToolCallRecord, ToolRecord  # noqa: F401
 from user.models import UserRecord  # noqa: F401
 from workflow.models import WorkflowAgentRecord, WorkflowRecord, WorkflowTurnRecord  # noqa: F401
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord  # noqa: F401
-
-# 本体实例与关系的变更捕获监听（before_flush 写 CDC outbox，docs/ontology-design.html D8）：
-# 与映射一起在这里登记，保证「能拿到会话就一定已挂上监听」。
-import ontology_runtime.capture  # noqa: E402,F401

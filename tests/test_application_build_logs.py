@@ -2,7 +2,7 @@
 
 from collections import deque
 from unittest.mock import AsyncMock, MagicMock, Mock
-from uuid import UUID
+from uuid import UUID, uuid7
 
 import pytest
 
@@ -19,6 +19,8 @@ from application.worker import ApplicationBuildWorker
 from core.redis_client import RedisClients
 from core.sse import format_sse, with_heartbeat
 
+BUILD_ID = uuid7()
+
 
 class FakeBuildLogStore:
     def __init__(
@@ -30,12 +32,12 @@ class FakeBuildLogStore:
         self.waits = deque(waits)
         self.wait_calls: list[tuple[str, int]] = []
 
-    async def append(self, build_id: int, event: dict[str, object]) -> str:
+    async def append(self, build_id: UUID, event: dict[str, object]) -> str:
         raise NotImplementedError
 
     async def wait(
         self,
-        build_id: int,
+        build_id: UUID,
         after: str,
         *,
         timeout_ms: int,
@@ -44,7 +46,7 @@ class FakeBuildLogStore:
         self.wait_calls.append((after, timeout_ms))
         return self.waits.popleft()
 
-    async def first_entry(self, build_id: int) -> tuple[str, dict[str, object]] | None:
+    async def first_entry(self, build_id: UUID) -> tuple[str, dict[str, object]] | None:
         return self.first
 
     async def ping(self) -> None:
@@ -66,34 +68,34 @@ async def test_build_log_stream_appends_with_ttl_and_reads_with_blocking_pool() 
     pipe = Mock(execute=AsyncMock(return_value=["10-0", True]))
     clients.command.pipeline.return_value.__aenter__.return_value = pipe
 
-    assert store.stream_key(42) == "agentos:test:application:build:42:logs"
-    assert await store.append(42, {"type": "build_started"}) == "10-0"
+    assert store.stream_key(BUILD_ID) == f"agentos:test:application:build:{BUILD_ID}:logs"
+    assert await store.append(BUILD_ID, {"type": "build_started"}) == "10-0"
     pipe.xadd.assert_called_once_with(
-        "agentos:test:application:build:42:logs",
+        f"agentos:test:application:build:{BUILD_ID}:logs",
         {"data": '{"type":"build_started"}'},
         maxlen=500,
         approximate=True,
     )
-    pipe.expire.assert_called_once_with("agentos:test:application:build:42:logs", 90)
+    pipe.expire.assert_called_once_with(f"agentos:test:application:build:{BUILD_ID}:logs", 90)
 
     clients.blocking.xread.return_value = [
         (
-            "agentos:test:application:build:42:logs",
+            f"agentos:test:application:build:{BUILD_ID}:logs",
             [("11-0", {"data": '{"type":"build_finished"}'})],
         )
     ]
-    assert await store.wait(42, "10-0", timeout_ms=250) == [
+    assert await store.wait(BUILD_ID, "10-0", timeout_ms=250) == [
         ("11-0", {"type": "build_finished"})
     ]
     clients.blocking.xread.assert_awaited_once_with(
-        {"agentos:test:application:build:42:logs": "10-0"},
+        {f"agentos:test:application:build:{BUILD_ID}:logs": "10-0"},
         count=200,
         block=250,
     )
     clients.command.xrevrange = AsyncMock(
         return_value=[("11-0", {"data": '{"type":"build_finished"}'})]
     )
-    assert await store.last_entry(42) == ("11-0", {"type": "build_finished"})
+    assert await store.last_entry(BUILD_ID) == ("11-0", {"type": "build_finished"})
 
 
 def test_build_log_decode_marks_poison_entries_so_subscriber_can_advance() -> None:
@@ -130,7 +132,7 @@ async def test_follow_emits_stream_ids_and_continues_after_unreadable_entry() ->
 
     events = [
         event
-        async for event in follow_application_build_logs(store, 42, START_CURSOR, probe_status)
+        async for event in follow_application_build_logs(store, BUILD_ID, START_CURSOR, probe_status)
     ]
     assert events == [
         {
@@ -159,11 +161,11 @@ async def test_follow_reports_trimmed_logs_and_resumes_from_requested_cursor() -
         return {"status": "running"}
 
     events = [
-        event async for event in follow_application_build_logs(store, 42, "10-0", probe_status)
+        event async for event in follow_application_build_logs(store, BUILD_ID, "10-0", probe_status)
     ]
     assert events[0] == {
         "type": "logs_trimmed",
-        "build_id": "42",
+        "build_id": str(BUILD_ID),
         "first_available_cursor": "20-0",
     }
     assert [event["type"] for event in events[1:]] == ["build_phase", "build_finished"]
@@ -183,12 +185,12 @@ async def test_terminal_status_without_entry_gets_synthetic_event() -> None:
 
     events = [
         event
-        async for event in follow_application_build_logs(store, 42, START_CURSOR, probe_status)
+        async for event in follow_application_build_logs(store, BUILD_ID, START_CURSOR, probe_status)
     ]
     assert events == [
         {
             "type": "build_finished",
-            "build_id": "42",
+            "build_id": str(BUILD_ID),
             "status": "failed",
             "error_code": "build_failed",
             "error_message": "构建失败",
@@ -205,19 +207,19 @@ async def test_worker_log_writes_are_best_effort_and_include_attempt_context(
     monkeypatch.setattr(build_logs, "get_application_build_log_store", lambda: store)
     worker = object.__new__(ApplicationBuildWorker)
     claim = BuildClaim(
-        application_id=7,
-        workspace_id=3,
-        build_id=42,
-        revision_id=11,
+        application_id=uuid7(),
+        workspace_id=uuid7(),
+        build_id=BUILD_ID,
+        revision_id=uuid7(),
         token=UUID("00000000-0000-0000-0000-000000000001"),
         toolchain={},
     )
 
     await worker._append_log(claim, "attempt-1", {"type": "build_phase", "phase": "checking"})
     store.append.assert_awaited_once_with(
-        42,
+        BUILD_ID,
         {
-            "build_id": "42",
+            "build_id": str(BUILD_ID),
             "attempt_id": "attempt-1",
             "type": "build_phase",
             "phase": "checking",

@@ -26,7 +26,7 @@ class OrchestrationContext:
     """
 
     run_id: UUID
-    session_id: int
+    session_id: UUID
     turn_id: UUID
     actor: Actor
     bus: StreamBus

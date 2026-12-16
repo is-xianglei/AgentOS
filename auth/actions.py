@@ -8,6 +8,7 @@ PyJWT 自带发 HTTP 的 PyJWKClient，不能进数据层的第三方白名单�
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import jwt
 
@@ -26,10 +27,10 @@ class TokenPair:
 
 @dataclass(frozen=True)
 class RefreshClaims:
-    """Refresh Token 里换发要用的 claims；workspace_id 为 None 表示升级前签发的、不带工作区的 Token。"""
+    """Refresh Token 续签时使用的身份与工作区。"""
 
-    user_id: int
-    workspace_id: int | None
+    user_id: UUID
+    workspace_id: UUID | None
 
 
 def _decode(
@@ -52,15 +53,25 @@ def _decode(
         raise AgentException.message(invalid, status_code=status_code) from exc
 
 
-def read_access_token(token: str) -> int:
+def _read_user_id(payload: dict[str, Any], invalid: str) -> UUID:
+    user_id = payload.get("sub")
+    if not isinstance(user_id, str):
+        raise AgentException.message(invalid)
+    try:
+        return UUID(user_id)
+    except ValueError as exc:
+        raise AgentException.message(invalid) from exc
+
+
+def read_access_token(token: str) -> UUID:
     """校验 Access Token 的签名、有效期与类型，返回用户 ID；用户状态由调用方随后查库校验。"""
     payload = _decode(token, expired="Token 已过期", invalid="无效的 Token")
     if payload.get("type") != "access":
         raise AgentException.message("无效的 Token 类型")
-    return int(payload.get("sub"))
+    return _read_user_id(payload, "无效的 Token")
 
 
-def access_token_workspace_id(token: str) -> int:
+def access_token_workspace_id(token: str) -> UUID:
     """从 Access Token 取当前工作区；签名无效、过期或缺少工作区时返回 403。"""
     payload = _decode(
         token,
@@ -68,11 +79,13 @@ def access_token_workspace_id(token: str) -> int:
         invalid="Token 无效或已过期",
         status_code=401,
     )
-    # 用 type() 而非 isinstance，避免 JSON 里的 true/false 被当作工作区 ID 1/0。
     workspace_id = payload.get("workspace_id")
-    if type(workspace_id) is not int:
+    if not isinstance(workspace_id, str):
         raise AgentException.message("请先接受邀请并切换到工作区", status_code=403)
-    return workspace_id
+    try:
+        return UUID(workspace_id)
+    except ValueError as exc:
+        raise AgentException.message("Token 工作区无效", status_code=401) from exc
 
 
 def read_refresh_token(token: str) -> RefreshClaims:
@@ -81,9 +94,17 @@ def read_refresh_token(token: str) -> RefreshClaims:
     if payload.get("type") != "refresh":
         raise AgentException.message("无效的 Token 类型")
     workspace_id = payload.get("workspace_id")
+    claimed_workspace_id = None
+    if workspace_id is not None:
+        if not isinstance(workspace_id, str):
+            raise AgentException.message("无效的 Refresh Token")
+        try:
+            claimed_workspace_id = UUID(workspace_id)
+        except ValueError as exc:
+            raise AgentException.message("无效的 Refresh Token") from exc
     return RefreshClaims(
-        user_id=int(payload.get("sub")),
-        workspace_id=workspace_id if type(workspace_id) is int else None,
+        user_id=_read_user_id(payload, "无效的 Refresh Token"),
+        workspace_id=claimed_workspace_id,
     )
 
 
@@ -92,7 +113,7 @@ def _sign(payload: dict[str, Any]) -> str:
 
 
 # 两种 claims 只差 workspace_id，刻意按分支各自写全，便于逐字段核对签发内容。
-def issue_tokens(user: UserInfo, workspace_id: int | None) -> TokenPair:
+def issue_tokens(user: UserInfo, workspace_id: UUID | None) -> TokenPair:
     """签发一对 Token；workspace_id 为 None 只用于用户没有任何有效工作区的情况。
 
     后续请求以 workspace_id claim 作为当前工作区，调用方签发前须已确认成员身份。
@@ -121,14 +142,14 @@ def issue_tokens(user: UserInfo, workspace_id: int | None) -> TokenPair:
             "sub": str(user.id),
             "email": user.email,
             "username": user.username,
-            "workspace_id": workspace_id,
+            "workspace_id": str(workspace_id),
             "type": "access",
             "exp": access_expires,
             "iat": datetime.now(UTC),
         }
         refresh_payload = {
             "sub": str(user.id),
-            "workspace_id": workspace_id,
+            "workspace_id": str(workspace_id),
             "type": "refresh",
             "exp": refresh_expires,
             "iat": datetime.now(UTC),

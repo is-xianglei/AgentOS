@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -8,7 +9,7 @@ from harness.domain.tool import ToolProfile
 
 
 class ToolResponse(BaseModel):
-    id: int = Field(description="工具ID")
+    id: UUID = Field(description="工具ID")
     tool_key: str = Field(description="工具稳定标识")
     name: str = Field(description="工具名称")
     description: str = Field(description="工具描述")

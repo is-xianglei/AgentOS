@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TypedDict
 from urllib.parse import urlsplit, urlunsplit
+from uuid import UUID
 
 from core.errors import AgentException
 from harness.domain.mcp import (
@@ -217,7 +218,7 @@ class McpServerDraft:
             secret=_build_secret(auth_type, headers),
         )
 
-    def probe_config(self, *, workspace_id: int, owner_user_id: int | None) -> McpServerConfig:
+    def probe_config(self, *, workspace_id: UUID, owner_user_id: UUID | None) -> McpServerConfig:
         """创建前探测用的配置：尚未落库，server_id 为 None。"""
         return McpServerConfig(
             server_id=None,
@@ -246,7 +247,7 @@ class McpServerView:
     config: McpServerConfig
     name: str
     description: str | None
-    created_by: int | None
+    created_by: UUID | None
     writable: bool
     last_probe_at: datetime | None
     last_probe_error: str | None
@@ -257,7 +258,7 @@ class McpServerView:
     oauth: McpOAuthAuthorization | None = None
 
     @property
-    def server_id(self) -> int:
+    def server_id(self) -> UUID:
         return self.config.require_id()
 
 

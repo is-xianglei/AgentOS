@@ -7,20 +7,21 @@ OAuth server：没有当前用户的有效 token 或刷新失败时本回合缺�
 离过期不到 refresh_skew 加 0～30 秒抖动就先刷新；列成功后把工具元数据回写到快照（独立数据库事务）。
 """
 
+
 import asyncio
 import json
 import logging
-from weakref import WeakKeyDictionary
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
-
-from sqlalchemy.ext.asyncio import AsyncSession
+from uuid import UUID
+from weakref import WeakKeyDictionary
 
 from mcp import Client
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp_types import CallToolResult, ListToolsResult
 from mcp_types import Tool as SdkTool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from harness.adapters.mcp.oauth import AuthOutcome, McpAuthRequired, McpTokenAuth, track_auth
@@ -447,7 +448,7 @@ class McpToolProvider(ScopedToolProvider):
         entry: McpServerEntry,
         ref: McpToolRef,
         arguments: dict[str, Any],
-        user_id: int,
+        user_id: UUID,
         partition: str,
         timeout: float,
     ) -> CallToolResult:
@@ -482,7 +483,7 @@ class McpToolProvider(ScopedToolProvider):
             return result
 
     async def _expire(
-        self, db: AsyncSession, entry: McpServerEntry, user_id: int, outcome: AuthOutcome
+        self, db: AsyncSession, entry: McpServerEntry, user_id: UUID, outcome: AuthOutcome
     ) -> None:
         """401 且刷新失败：把这份 token 标记为失效（库里已被别处换掉就不动）；scope 不足不标记。"""
         if outcome.insufficient_scope or outcome.token is None:

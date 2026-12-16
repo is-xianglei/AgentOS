@@ -8,8 +8,9 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from application.models import ApplicationArtifactRecord
+from uuid import UUID
 
+from application.models import ApplicationArtifactRecord
 from core import object_storage
 from core.errors import AgentException
 from core.storage_names import APPLICATION_SOURCE
@@ -71,7 +72,7 @@ def _validate_zip(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-async def validate_source(workspace_id: int, data: bytes) -> SourceArchive:
+async def validate_source(workspace_id: UUID, data: bytes) -> SourceArchive:
     digest = await asyncio.to_thread(_validate_zip, data)
     key = APPLICATION_SOURCE.pattern.format(workspace_id=workspace_id, digest=digest)
     return SourceArchive(digest=digest, size=len(data), key=key)
@@ -110,7 +111,7 @@ def validate_protected_source(data: bytes, protected_files: tuple[str, ...] | li
         raise AgentException.message("无法读取源码 ZIP", status_code=422) from exc
 
 
-async def read_source(workspace_id: int, artifact: ApplicationArtifactRecord) -> bytes:
+async def read_source(workspace_id: UUID, artifact: ApplicationArtifactRecord) -> bytes:
     """读取并校验已登记源码制品的长度和内容哈希。"""
     expected_key = APPLICATION_SOURCE.pattern.format(
         workspace_id=workspace_id,

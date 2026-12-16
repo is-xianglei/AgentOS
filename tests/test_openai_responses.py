@@ -3,6 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid7
 
 import pytest
 
@@ -15,8 +16,8 @@ from harness.adapters.models.openai_client import (
 from harness.app.ports import ModelCallError, ModelEventKind, ModelSettings
 from harness.domain.context import Context, ToolSpec
 from harness.domain.messages import (
-    AssistantMessage,
     ArtifactReference,
+    AssistantMessage,
     ThinkingBlock,
     ToolCall,
     ToolResult,
@@ -26,7 +27,7 @@ from harness.domain.messages import (
 
 def test_responses_input_encodes_messages_tools_and_images() -> None:
     image = ArtifactReference(
-        artifact_id="image-1",
+        artifact_id=uuid7(),
         filename="diagram.png",
         content_type="image/png",
         data=b"image-data",

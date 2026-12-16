@@ -2,6 +2,7 @@
 
 from collections.abc import Collection
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +24,7 @@ class AuthorizationRepository:
         stmt = select(PermissionRecord).order_by(PermissionRecord.category, PermissionRecord.code)
         return list(await self.db.scalars(stmt))
 
-    async def roles(self, workspace_id: int) -> list[RoleRecord]:
+    async def roles(self, workspace_id: UUID) -> list[RoleRecord]:
         stmt = (
             select(RoleRecord)
             .where(RoleRecord.workspace_id == workspace_id)
@@ -31,7 +32,7 @@ class AuthorizationRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def role(self, workspace_id: int, role_id: int) -> RoleRecord | None:
+    async def role(self, workspace_id: UUID, role_id: UUID) -> RoleRecord | None:
         stmt = select(RoleRecord).where(
             RoleRecord.workspace_id == workspace_id, RoleRecord.id == role_id
         )
@@ -42,7 +43,7 @@ class AuthorizationRepository:
         await self.db.flush()
         return role
 
-    async def role_codes(self, role_ids: Collection[int]) -> dict[int, list[str]]:
+    async def role_codes(self, role_ids: Collection[UUID]) -> dict[UUID, list[str]]:
         if not role_ids:
             return {}
         stmt = (
@@ -51,12 +52,12 @@ class AuthorizationRepository:
             .where(RolePermissionRecord.role_id.in_(role_ids))
             .order_by(PermissionRecord.code)
         )
-        codes: dict[int, list[str]] = {}
+        codes: dict[UUID, list[str]] = {}
         for role_id, code in await self.db.execute(stmt):
             codes.setdefault(role_id, []).append(code)
         return codes
 
-    async def member_roles(self, member_ids: Collection[int]) -> dict[int, list[RoleRecord]]:
+    async def member_roles(self, member_ids: Collection[UUID]) -> dict[UUID, list[RoleRecord]]:
         if not member_ids:
             return {}
         stmt = (
@@ -65,12 +66,12 @@ class AuthorizationRepository:
             .where(WorkspaceMemberRoleRecord.workspace_member_id.in_(member_ids))
             .order_by(RoleRecord.is_system.desc(), RoleRecord.name, RoleRecord.id)
         )
-        roles: dict[int, list[RoleRecord]] = {}
+        roles: dict[UUID, list[RoleRecord]] = {}
         for member_id, role in await self.db.execute(stmt):
             roles.setdefault(member_id, []).append(role)
         return roles
 
-    async def grants(self, workspace_id: int, member_id: int) -> list[tuple[int, str]]:
+    async def grants(self, workspace_id: UUID, member_id: UUID) -> list[tuple[UUID, str]]:
         stmt = (
             select(RoleRecord.id, PermissionRecord.code)
             .select_from(WorkspaceMemberRoleRecord)
@@ -85,7 +86,7 @@ class AuthorizationRepository:
         )
         return [(role_id, code) for role_id, code in await self.db.execute(stmt)]
 
-    async def replace_role_permissions(self, role_id: int, permission_ids: set[int]) -> None:
+    async def replace_role_permissions(self, role_id: UUID, permission_ids: set[UUID]) -> None:
         stmt = (
             select(RolePermissionRecord)
             .where(RolePermissionRecord.role_id == role_id)
@@ -105,7 +106,7 @@ class AuthorizationRepository:
         await self.db.flush()
 
     async def replace_member_roles(
-        self, workspace_id: int, member_id: int, role_ids: set[int], actor_id: int
+        self, workspace_id: UUID, member_id: UUID, role_ids: set[UUID], actor_id: UUID
     ) -> None:
         stmt = (
             select(WorkspaceMemberRoleRecord)
@@ -135,7 +136,7 @@ class AuthorizationRepository:
             self.db.add(row)
         await self.db.flush()
 
-    async def admin_member_ids(self, workspace_id: int) -> list[int]:
+    async def admin_member_ids(self, workspace_id: UUID) -> list[UUID]:
         stmt = (
             select(WorkspaceMemberRoleRecord.workspace_member_id)
             .join(RoleRecord, RoleRecord.id == WorkspaceMemberRoleRecord.role_id)

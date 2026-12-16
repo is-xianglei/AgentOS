@@ -1,17 +1,15 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from workflow.models import WorkflowMode
 
-PositiveId = Annotated[int, Field(gt=0)]
-
 
 class WorkflowAgentItem(BaseModel):
-    agent_id: PositiveId = Field(description="成员Agent ID")
+    agent_id: UUID = Field(description="成员Agent ID")
     sort_order: int = Field(default=0, ge=0, description="执行/展示顺序，越小越靠前")
 
     model_config = {"extra": "forbid"}
@@ -19,8 +17,8 @@ class WorkflowAgentItem(BaseModel):
 
 def _require_unique_agents(items: list[WorkflowAgentItem]) -> list[WorkflowAgentItem]:
     """请求层先拒绝重复成员（返回 422），Service 层仍会再校验一次。"""
-    seen: set[int] = set()
-    duplicated: list[int] = []
+    seen: set[UUID] = set()
+    duplicated: list[UUID] = []
     for item in items:
         if item.agent_id in seen:
             duplicated.append(item.agent_id)
@@ -103,7 +101,7 @@ class WorkflowUpdateRequest(BaseModel):
 
 
 class WorkflowAgentResponse(BaseModel):
-    agent_id: int = Field(description="成员Agent ID")
+    agent_id: UUID = Field(description="成员Agent ID")
     agent_name: str | None = Field(default=None, description="成员Agent名称")
     sort_order: int = Field(description="执行/展示顺序，越小越靠前")
 
@@ -111,13 +109,13 @@ class WorkflowAgentResponse(BaseModel):
 
 
 class WorkflowResponse(BaseModel):
-    id: int = Field(description="Workflow ID")
-    workspace_id: int = Field(description="所属工作区ID")
+    id: UUID = Field(description="Workflow ID")
+    workspace_id: UUID = Field(description="所属工作区ID")
     name: str = Field(description="Workflow名称")
     description: str | None = Field(default=None, description="Workflow用途说明")
     mode: WorkflowMode = Field(description="编排模式")
     is_enabled: bool = Field(description="是否启用")
-    created_by_user_id: int = Field(description="创建者用户ID")
+    created_by_user_id: UUID = Field(description="创建者用户ID")
     agents: list[WorkflowAgentResponse] = Field(
         default_factory=list,
         description="成员Agent，按 (sort_order, agent_id) 升序",

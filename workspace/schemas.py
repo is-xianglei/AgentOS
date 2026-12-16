@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -29,7 +30,7 @@ class WorkspaceUpdateRequest(BaseModel):
 
 
 class WorkspaceResponse(BaseModel):
-    id: int = Field(description="工作区ID")
+    id: UUID = Field(description="工作区ID")
     name: str = Field(description="工作区名称")
     slug: str = Field(description="工作区标识")
     display_name: str = Field(description="显示名称")
@@ -59,13 +60,13 @@ class WorkspaceMemberInviteRequest(BaseModel):
 
 
 class WorkspaceMemberResponse(BaseModel):
-    id: int = Field(description="成员记录ID")
-    workspace_id: int = Field(description="工作区ID")
-    user_id: int = Field(description="用户ID")
+    id: UUID = Field(description="成员记录ID")
+    workspace_id: UUID = Field(description="工作区ID")
+    user_id: UUID = Field(description="用户ID")
     roles: list[RoleSummary] = Field(default_factory=list)
-    department_id: int | None = Field(default=None, description="所属部门ID")
+    department_id: UUID | None = Field(default=None, description="所属部门ID")
     job_title: str | None = Field(default=None, description="职位/岗位")
-    invited_by: int | None = Field(default=None, description="邀请人用户ID")
+    invited_by: UUID | None = Field(default=None, description="邀请人用户ID")
     invited_at: datetime | None = Field(default=None, description="邀请时间")
     joined_at: datetime | None = Field(default=None, description="加入时间")
     created_at: datetime = Field(description="创建时间")
@@ -77,17 +78,17 @@ class WorkspaceMemberResponse(BaseModel):
 class WorkspaceMemberDetailResponse(BaseModel):
     """包含用户详细信息的成员响应"""
 
-    id: int = Field(description="成员记录ID")
-    workspace_id: int = Field(description="工作区ID")
-    user_id: int = Field(description="用户ID")
+    id: UUID = Field(description="成员记录ID")
+    workspace_id: UUID = Field(description="工作区ID")
+    user_id: UUID = Field(description="用户ID")
     username: str = Field(description="用户名")
     email: str = Field(description="邮箱")
     full_name: str | None = Field(default=None, description="全名")
     avatar_url: str | None = Field(default=None, description="头像URL")
     roles: list[RoleSummary] = Field(default_factory=list)
-    department_id: int | None = Field(default=None, description="所属部门ID")
+    department_id: UUID | None = Field(default=None, description="所属部门ID")
     job_title: str | None = Field(default=None, description="职位/岗位")
-    invited_by: int | None = Field(default=None, description="邀请人用户ID")
+    invited_by: UUID | None = Field(default=None, description="邀请人用户ID")
     invited_at: datetime | None = Field(default=None, description="邀请时间")
     joined_at: datetime | None = Field(default=None, description="加入时间")
     created_at: datetime = Field(description="创建时间")

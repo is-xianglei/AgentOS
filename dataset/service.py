@@ -5,25 +5,24 @@ Parquet 的编码解码、上传文件的解析都在 dataset/actions.py（数�
 """
 
 import dataclasses
-import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID, uuid7
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from core.config import settings
 from core.errors import AgentException
+from database.tasks import defer_task
 from dataset import lake
 from dataset.contract import ContractError
 from dataset.models import (
     DatasetRecord,
-    DatasetVersionEventRecord,
     DatasetVersionRecord,
     DatasetWriteLockRecord,
 )
@@ -47,7 +46,7 @@ from dataset.schemas import (
 from workspace.service import WorkspaceService
 
 WRITE_LOCK_SECONDS = 1800
-EVENT_LEASE_SECONDS = 900
+VERSION_TOPIC = "dataset.version_changed"
 
 
 _ERROR_STATUS = {
@@ -86,11 +85,11 @@ def dataset_error(code: str, message: str, details: dict[str, Any] | None = None
 class DatasetContent:
     """读出的一版数据：成品数据集直接给行，人工数据集给 Parquet 字节，由动作层解码。"""
 
-    dataset_id: int
+    dataset_id: UUID
     name: str
     kind: str
     source: str
-    version_id: int | None
+    version_id: UUID | None
     version_no: int
     checksum: str
     row_count: int
@@ -119,7 +118,7 @@ class NewDatasetSpec:
 
 @dataclass(frozen=True)
 class WriteLockGrant:
-    dataset_id: int
+    dataset_id: UUID
     owner: str
     kind: str
     primary_key: tuple[str, ...]
@@ -127,25 +126,13 @@ class WriteLockGrant:
 
 
 @dataclass(frozen=True)
-class VersionEventTicket:
-    """Worker 认领到的一条数据集版本事件。"""
-
-    event_id: int
-    claim_token: str
-    dataset_id: int
-    dataset_version_id: int
-    event_type: str
-    workspace_id: int
-
-
-@dataclass(frozen=True)
 class ManualSnapshot:
     """人工数据集最新版本与字段契约：动作层据此解码 Parquet、校验并应用修改。"""
 
-    dataset_id: int
-    workspace_id: int
+    dataset_id: UUID
+    workspace_id: UUID
     name: str
-    version_id: int | None
+    version_id: UUID | None
     version_no: int
     columns: tuple[dict[str, Any], ...]
     primary_key: tuple[str, ...]
@@ -170,17 +157,17 @@ class DatasetService:
     # -------------------------------------------------------------- 查找与审核
 
     async def get(
-        self, workspace_id: int | None, dataset_id: int, *, for_update: bool = False
+        self, workspace_id: UUID | None, dataset_id: UUID, *, for_update: bool = False
     ) -> DatasetRecord:
         record = await self.repo.get(workspace_id, dataset_id, for_update=for_update)
         if record is None:
             raise dataset_error("dataset_not_found", "数据集不存在", {"dataset_id": dataset_id})
         return record
 
-    async def find(self, workspace_id: int | None, dataset_id: int) -> DatasetRecord | None:
+    async def find(self, workspace_id: UUID | None, dataset_id: UUID) -> DatasetRecord | None:
         return await self.repo.get(workspace_id, dataset_id)
 
-    async def by_ids(self, workspace_id: int | None, ids: Sequence[int]) -> dict[int, DatasetRecord]:
+    async def by_ids(self, workspace_id: UUID | None, ids: Sequence[UUID]) -> dict[UUID, DatasetRecord]:
         return await self.repo.by_ids(workspace_id, ids)
 
     async def latest_version(self, dataset: DatasetRecord) -> DatasetVersionRecord | None:
@@ -188,12 +175,12 @@ class DatasetService:
             return None
         return await self.repo.version(dataset.id, dataset.latest_version_id)
 
-    async def has_approved_version(self, dataset_id: int) -> bool:
+    async def has_approved_version(self, dataset_id: UUID) -> bool:
         return await self.repo.latest_approved(dataset_id) is not None
 
     async def version_labels(
-        self, workspace_id: int, version_ids: Sequence[int]
-    ) -> dict[int, str]:
+        self, workspace_id: UUID, version_ids: Sequence[UUID]
+    ) -> dict[UUID, str]:
         versions = await self.repo.versions_by_ids(version_ids)
         datasets = await self.repo.by_ids(
             workspace_id, sorted({item.dataset_id for item in versions.values()})
@@ -228,7 +215,7 @@ class DatasetService:
         self,
         dataset: DatasetRecord,
         *,
-        version_id: int | None = None,
+        version_id: UUID | None = None,
         approved_only: bool = False,
         offset: int = 0,
         limit: int | None = None,
@@ -319,19 +306,20 @@ class DatasetService:
 
     # -------------------------------------------------------------- 写入
 
-    async def _version_event(
-        self, dataset_id: int, version_id: int, event_type: str
-    ) -> DatasetVersionEventRecord:
-        return await self.repo.add(
-            DatasetVersionEventRecord(
-                dataset_id=dataset_id,
-                dataset_version_id=version_id,
-                event_type=event_type,
-                status="pending",
-            )
-        )
+    def defer_version_event(self, dataset_id: UUID, version_id: UUID, event_type: str) -> UUID:
+        """自动灌入按版本和事件类型去重，审核响应保留本次派发的跟踪 ID。"""
+        event_id = uuid7()
+        payload = {
+            "event_id": str(event_id),
+            "dataset_id": str(dataset_id),
+            "version_id": str(version_id),
+            "event_type": event_type,
+        }
+        msg_id = f"{VERSION_TOPIC}:{version_id}:{event_type}"
+        defer_task(self.db, VERSION_TOPIC, payload, msg_id)
+        return event_id
 
-    async def create(self, workspace_id: int, actor_user_id: int, spec: NewDatasetSpec) -> DatasetRecord:
+    async def create(self, workspace_id: UUID, actor_user_id: UUID, spec: NewDatasetSpec) -> DatasetRecord:
         """建人工数据集与第 1 版；成品数据集只由数据任务入湖产生（docs/data-integration-design.html T4）。"""
         if spec.kind == "curated":
             raise dataset_error("validation_failed", "成品数据集只能由数据任务池执行流水线入湖产生")
@@ -365,11 +353,11 @@ class DatasetService:
         )
         await self.repo.add(version)
         record.latest_version_id = version.id
-        await self._version_event(record.id, version.id, "version_published")
+        self.defer_version_event(record.id, version.id, "version_published")
         await self.db.flush()
         return record
 
-    async def acquire_write_lock(self, workspace_id: int, dataset_id: int, owner: str) -> WriteLockGrant:
+    async def acquire_write_lock(self, workspace_id: UUID, dataset_id: UUID, owner: str) -> WriteLockGrant:
         dataset = await self.get(workspace_id, dataset_id, for_update=True)
         key = f"dataset:{dataset.id}"
         now = utc_now()
@@ -389,13 +377,13 @@ class DatasetService:
             columns=tuple(dataset.columns or []),
         )
 
-    async def release_write_lock(self, dataset_id: int, owner: str) -> None:
+    async def release_write_lock(self, dataset_id: UUID, owner: str) -> None:
         await self.repo.release_lock(f"dataset:{dataset_id}", owner)
 
     async def add_version(
         self,
-        workspace_id: int,
-        dataset_id: int,
+        workspace_id: UUID,
+        dataset_id: UUID,
         spec: NewDatasetSpec,
         owner: str,
     ) -> DatasetVersionRecord:
@@ -421,70 +409,16 @@ class DatasetService:
         await self.repo.add(version)
         dataset.columns = [dict(item) for item in spec.columns]
         dataset.latest_version_id = version.id
-        await self._version_event(dataset.id, version.id, "version_published")
+        self.defer_version_event(dataset.id, version.id, "version_published")
         await self.repo.release_lock(f"dataset:{dataset.id}", owner)
         await self.db.flush()
         return version
-
-    # -------------------------------------------------------------- 版本事件（Worker）
-
-    async def claim_events(self, limit: int) -> list[VersionEventTicket]:
-        now = utc_now()
-        records = await self.repo.claim_events(
-            now=now, stale_before=now - timedelta(seconds=EVENT_LEASE_SECONDS), limit=limit
-        )
-        tickets: list[VersionEventTicket] = []
-        datasets = await self.repo.by_ids(None, [item.dataset_id for item in records])
-        for record in records:
-            token = str(uuid.uuid4())
-            record.status = "processing"
-            record.claim_token = token
-            record.claimed_at = now
-            record.attempts += 1
-            dataset = datasets.get(record.dataset_id)
-            if dataset is None:
-                record.status = "completed"
-                record.processed_at = now
-                continue
-            tickets.append(
-                VersionEventTicket(
-                    event_id=record.id,
-                    claim_token=token,
-                    dataset_id=record.dataset_id,
-                    dataset_version_id=record.dataset_version_id,
-                    event_type=record.event_type,
-                    workspace_id=dataset.workspace_id,
-                )
-            )
-        await self.db.flush()
-        return tickets
-
-    async def finish_event(
-        self, event_id: int, claim_token: str, *, result: dict[str, Any] | None, error: str | None
-    ) -> None:
-        record = await self.repo.event(event_id, for_update=True)
-        if record is None or record.claim_token != claim_token or record.status != "processing":
-            return
-        now = utc_now()
-        if error is None:
-            record.status = "completed"
-            record.result = result
-            record.processed_at = now
-            record.last_error = None
-        else:
-            # 指数退避重试，没有 dead 状态（docs/ontology-design.html dataset_version_events）。
-            record.status = "retry"
-            record.last_error = error[:2000]
-            record.available_at = now + timedelta(
-                seconds=min(3600, 30 * 2 ** min(record.attempts, 7))
-            )
-        record.claim_token = None
 
     # -------------------------------------------------------------- 列表
 
     async def overview(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         page: int,
         page_size: int,
@@ -508,10 +442,11 @@ class DatasetService:
         latest = await self.repo.versions_by_ids(
             [item.latest_version_id for item in records if item.latest_version_id]
         )
-        consumers: dict[int, list[DatasetConsumer]] = {key: [] for key in ids}
+        consumers: dict[UUID, list[DatasetConsumer]] = {key: [] for key in ids}
         for pipeline in await self.repo.pipelines_consuming(ids):
-            if pipeline.source_dataset_id in consumers:
-                consumers[pipeline.source_dataset_id].append(
+            source_id = pipeline.source_dataset_id
+            if source_id is not None and source_id in consumers:
+                consumers[source_id].append(
                     DatasetConsumer(
                         id=pipeline.id,
                         name=pipeline.name,
@@ -532,7 +467,8 @@ class DatasetService:
         items = []
         for record in records:
             count, latest_no = stats.get(record.id, (0, 0))
-            version = latest.get(record.latest_version_id or 0)
+            version_id = record.latest_version_id
+            version = latest.get(version_id) if version_id is not None else None
             items.append(
                 DatasetOverviewItem(
                     id=record.id,
@@ -552,7 +488,7 @@ class DatasetService:
             )
         return DatasetOverviewPage(items=items, total=total, page=page, page_size=page_size)
 
-    async def curated(self, workspace_id: int) -> list[CuratedDataset]:
+    async def curated(self, workspace_id: UUID) -> list[CuratedDataset]:
         records, _ = await self.repo.list(workspace_id, kind="curated")
         latest = await self.repo.versions_by_ids(
             [item.latest_version_id for item in records if item.latest_version_id]
@@ -560,7 +496,8 @@ class DatasetService:
         evidence = await self.repo.has_review_evidence([item.id for item in records])
         result = []
         for record in records:
-            version = latest.get(record.latest_version_id or 0)
+            version_id = record.latest_version_id
+            version = latest.get(version_id) if version_id is not None else None
             status = (
                 public_review_status(version.review_status) if version is not None else "approved"
             )
@@ -583,7 +520,7 @@ class DatasetService:
             )
         return result
 
-    async def version_items(self, workspace_id: int, dataset_id: int) -> list[DatasetVersionItem]:
+    async def version_items(self, workspace_id: UUID, dataset_id: UUID) -> list[DatasetVersionItem]:
         dataset = await self.get(workspace_id, dataset_id)
         return [version_item(item) for item in await self.repo.versions(dataset.id)]
 
@@ -606,13 +543,13 @@ class DatasetService:
                 f"该数据集由同步任务维护，不支持{action}——人工改动会在下次同步时被覆盖",
             )
 
-    async def is_manager(self, workspace_id: int, user_id: int) -> bool:
+    async def is_manager(self, workspace_id: UUID, user_id: UUID) -> bool:
         member = await WorkspaceService(self.db).require_active_membership(workspace_id, user_id)
         return await AuthorizationService(self.db).allows_member(
             workspace_id, member.id, Permission.DATASET_MANAGE
         )
 
-    async def bindings(self, workspace_id: int, dataset_id: int) -> list[dict[str, Any]]:
+    async def bindings(self, workspace_id: UUID, dataset_id: UUID) -> list[dict[str, Any]]:
         # 本体依赖本域，调用时导入，避免加载期循环。
         from ontology.service import OntologyService
 
@@ -620,8 +557,8 @@ class DatasetService:
 
     async def manual_snapshot(
         self,
-        workspace_id: int | None,
-        dataset_id: int,
+        workspace_id: UUID | None,
+        dataset_id: UUID,
         action: str,
         *,
         with_bindings: bool,
@@ -649,15 +586,15 @@ class DatasetService:
         )
 
     async def acquire_manual_lock(
-        self, workspace_id: int, dataset_id: int, owner: str, action: str
+        self, workspace_id: UUID, dataset_id: UUID, owner: str, action: str
     ) -> WriteLockGrant:
         self.require_manual(await self.get(workspace_id, dataset_id), action)
         return await self.acquire_write_lock(workspace_id, dataset_id, owner)
 
     async def add_manual_version(
         self,
-        workspace_id: int | None,
-        dataset_id: int,
+        workspace_id: UUID | None,
+        dataset_id: UUID,
         spec: NewDatasetSpec,
         owner: str,
         expected_version_no: int,
@@ -676,7 +613,7 @@ class DatasetService:
         return await self.add_version(dataset.workspace_id, dataset_id, spec, owner)
 
     async def manual_version_result(
-        self, dataset_id: int, version: DatasetVersionRecord
+        self, dataset_id: UUID, version: DatasetVersionRecord
     ) -> UploadVersionResult:
         dataset = await self.get(None, dataset_id)
         consumers = [
@@ -697,10 +634,10 @@ class DatasetService:
 
     async def set_primary_key(
         self,
-        workspace_id: int,
-        dataset_id: int,
+        workspace_id: UUID,
+        dataset_id: UUID,
         primary_key: tuple[str, ...],
-        expected_version_id: int | None,
+        expected_version_id: UUID | None,
         rows_validated: int,
         columns: list[dict[str, Any]],
     ) -> ContractResult:
@@ -728,7 +665,7 @@ class DatasetService:
         )
 
     async def delete_manual(
-        self, workspace_id: int, user_id: int, dataset_id: int
+        self, workspace_id: UUID, user_id: UUID, dataset_id: UUID
     ) -> DatasetDeleteResult:
         if not await self.is_manager(workspace_id, user_id):
             raise dataset_error("dataset_permission_denied", "删除数据集需要管理员权限")
@@ -796,7 +733,7 @@ async def overview_item(service: DatasetService, record: DatasetRecord) -> Datas
 
 async def list_overview(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     page: int,
     page_size: int,
     source: str | None,
@@ -808,14 +745,14 @@ async def list_overview(
     )
 
 
-async def list_versions(db: AsyncSession, workspace_id: int, dataset_id: int) -> list[DatasetVersionItem]:
+async def list_versions(db: AsyncSession, workspace_id: UUID, dataset_id: UUID) -> list[DatasetVersionItem]:
     return await DatasetService(db).version_items(workspace_id, dataset_id)
 
 
 async def read_dataset_content(
     db: AsyncSession,
-    workspace_id: int,
-    dataset_id: int,
+    workspace_id: UUID,
+    dataset_id: UUID,
     require_reviewed: bool,
     offset: int,
     limit: int | None,
@@ -830,7 +767,7 @@ async def read_dataset_content(
 
 
 async def create_dataset(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, spec: NewDatasetSpec
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, spec: NewDatasetSpec
 ) -> DatasetOverviewItem:
     service = DatasetService(db)
     record = await service.create(workspace_id, actor_user_id, spec)
@@ -838,27 +775,13 @@ async def create_dataset(
 
 
 async def acquire_write_lock(
-    db: AsyncSession, workspace_id: int, dataset_id: int, owner: str
+    db: AsyncSession, workspace_id: UUID, dataset_id: UUID, owner: str
 ) -> WriteLockGrant:
     return await DatasetService(db).acquire_write_lock(workspace_id, dataset_id, owner)
 
 
-async def release_write_lock(db: AsyncSession, dataset_id: int, owner: str) -> None:
+async def release_write_lock(db: AsyncSession, dataset_id: UUID, owner: str) -> None:
     await DatasetService(db).release_write_lock(dataset_id, owner)
-
-
-async def claim_version_events(db: AsyncSession, limit: int) -> list[VersionEventTicket]:
-    return await DatasetService(db).claim_events(limit)
-
-
-async def finish_version_event(
-    db: AsyncSession,
-    event_id: int,
-    claim_token: str,
-    result: dict[str, Any] | None,
-    error: str | None,
-) -> None:
-    await DatasetService(db).finish_event(event_id, claim_token, result=result, error=error)
 
 
 # ---------------------------------------------------------------------- 人工数据集（D1）
@@ -866,8 +789,8 @@ async def finish_version_event(
 
 async def read_manual_snapshot(
     db: AsyncSession,
-    workspace_id: int,
-    dataset_id: int,
+    workspace_id: UUID,
+    dataset_id: UUID,
     action: str,
     with_bindings: bool,
     with_blob: bool = True,
@@ -878,15 +801,15 @@ async def read_manual_snapshot(
 
 
 async def acquire_manual_write_lock(
-    db: AsyncSession, workspace_id: int, dataset_id: int, owner: str, action: str
+    db: AsyncSession, workspace_id: UUID, dataset_id: UUID, owner: str, action: str
 ) -> WriteLockGrant:
     return await DatasetService(db).acquire_manual_lock(workspace_id, dataset_id, owner, action)
 
 
 async def add_manual_upload_version(
     db: AsyncSession,
-    workspace_id: int,
-    dataset_id: int,
+    workspace_id: UUID,
+    dataset_id: UUID,
     spec: NewDatasetSpec,
     owner: str,
     expected_version_no: int,
@@ -898,8 +821,8 @@ async def add_manual_upload_version(
 
 async def add_edited_version(
     db: AsyncSession,
-    workspace_id: int,
-    dataset_id: int,
+    workspace_id: UUID,
+    dataset_id: UUID,
     spec: NewDatasetSpec,
     owner: str,
     expected_version_no: int,
@@ -921,10 +844,10 @@ async def add_edited_version(
 
 async def declare_primary_key(
     db: AsyncSession,
-    workspace_id: int,
-    dataset_id: int,
+    workspace_id: UUID,
+    dataset_id: UUID,
     primary_key: tuple[str, ...],
-    expected_version_id: int | None,
+    expected_version_id: UUID | None,
     rows_validated: int,
     columns: list[dict[str, Any]],
 ) -> ContractResult:
@@ -934,7 +857,7 @@ async def declare_primary_key(
 
 
 async def delete_dataset(
-    db: AsyncSession, workspace_id: int, user_id: int, dataset_id: int
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, dataset_id: UUID
 ) -> DatasetDeleteResult:
     return await DatasetService(db).delete_manual(workspace_id, user_id, dataset_id)
 

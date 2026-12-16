@@ -25,7 +25,7 @@ from tools.service import ToolService
 class SuspendedInteraction:
     """挂起提交之后发布给客户端的交互事件快照。"""
 
-    session_id: int
+    session_id: UUID
     suspension_id: UUID
     request_id: UUID
     kind: str
@@ -56,7 +56,7 @@ class SuspendRequest:
     existing_suspension_id 非空表示在同一暂停点上继续挂起（恢复执行时同一批里的下一项交互）。
     """
 
-    session_id: int
+    session_id: UUID
     turn_id: UUID
     call: RunCall
     kind: str
@@ -85,7 +85,7 @@ class TurnCompleted:
 # ---------- 读取操作 ----------
 
 
-async def load_turn_start(db: AsyncSession, session_id: int, turn_id: UUID) -> TurnStart:
+async def load_turn_start(db: AsyncSession, session_id: UUID, turn_id: UUID) -> TurnStart:
     return await SessionService(db).turn_start(session_id, turn_id)
 
 
@@ -94,17 +94,17 @@ async def load_turn_context(db: AsyncSession, turn_id: UUID, rendered_memories: 
     return await SessionService(db).turn_context(turn_id, rendered_memories)
 
 
-async def read_task_snapshot(db: AsyncSession, session_id: int, reason: str) -> RuntimeEvent:
+async def read_task_snapshot(db: AsyncSession, session_id: UUID, reason: str) -> RuntimeEvent:
     """本会话全量任务的快照事件（首帧基线），读到的是已提交的数据。"""
     return await TaskService(db).snapshot_event(session_id, reason)
 
 
-async def read_skill_catalog(db: AsyncSession, workspace_id: int, skill_ids: tuple[int, ...] | None) -> str:
+async def read_skill_catalog(db: AsyncSession, workspace_id: UUID, skill_ids: tuple[UUID, ...] | None) -> str:
     ids = list(skill_ids) if skill_ids is not None else None
     return await SkillService(db).get_catalog(workspace_id, ids)
 
 
-async def read_active_plan(db: AsyncSession, session_id: int) -> str | None:
+async def read_active_plan(db: AsyncSession, session_id: UUID) -> str | None:
     """进行中的计划正文；不在 Plan Mode 时为 None。"""
     plan = await PlanService(db).get_active(session_id)
     if plan is None:
@@ -117,7 +117,7 @@ async def read_active_plan(db: AsyncSession, session_id: int) -> str | None:
 
 async def begin_turn_round(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     stream_offset: int | None = None,
 ) -> RoundStarted:
@@ -145,7 +145,7 @@ async def begin_turn_round(
 
 async def append_turn_message(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     role: str,
     content: Any,
@@ -153,7 +153,7 @@ async def append_turn_message(
     provider: str | None,
     model: str | None,
     stream_offset: int | None = None,
-) -> int:
+) -> UUID:
     """本回合的一步（assistant 消息、Stop hook 要求续跑的 user 消息），同一次写推进阶段，返回消息 ID。"""
     return await SessionService(db).append_turn_message(
         session_id,
@@ -169,11 +169,11 @@ async def append_turn_message(
 
 async def save_turn_snapshot(
     db: AsyncSession,
-    session_id: int,
-    base_snapshot_id: int | None,
+    session_id: UUID,
+    base_snapshot_id: UUID | None,
     messages: list[dict[str, Any]],
     summary: str,
-    through_message_id: int,
+    through_message_id: UUID,
 ) -> bool:
     """压缩快照的条件写回（§12）：会话最新快照仍是读上下文时的基线才写，返回是否写入。"""
     return await SessionService(db).save_compact_snapshot_if_current(
@@ -188,7 +188,7 @@ async def suspend_turn(db: AsyncSession, request: SuspendRequest) -> SuspendedIn
     record_id = await ToolService(db).record_awaiting(request.call.ledger, target.arguments)
     continuation = deepcopy(request.continuation)
     for item in continuation["pending"]:
-        item["tool_call_id"] = record_id if item["tool_use_id"] == target.id else None
+        item["tool_call_id"] = str(record_id) if item["tool_use_id"] == target.id else None
     payload = await _request_payload(db, request)
     create = InteractionRequestCreate(
         kind=request.kind,
@@ -262,7 +262,7 @@ async def _request_payload(db: AsyncSession, request: SuspendRequest) -> dict[st
 
 async def publish_decided_result(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     tool_use_id: str,
     source: str | None,
@@ -290,7 +290,7 @@ async def publish_decided_result(
 
 async def resume_turn_running(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     suspension_id: UUID,
 ) -> None:
@@ -301,9 +301,9 @@ async def resume_turn_running(
 
 async def complete_turn(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
-    completed_message_id: int,
+    completed_message_id: UUID,
     memory: MemoryProvider | None,
     memory_turn: TurnRef | None,
 ) -> TurnCompleted:
@@ -321,7 +321,7 @@ async def complete_turn(
 
 async def abandon_turn(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     uncertain_tool_use_id: str,
 ) -> tuple[WakeHint, ...]:

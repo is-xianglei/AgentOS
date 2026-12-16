@@ -1,4 +1,5 @@
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
@@ -33,7 +34,7 @@ async def list_tools(
     response_model=ApiResponse[ToolDetailResponse],
 )
 async def get_tool(
-    tool_id: int,
+    tool_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

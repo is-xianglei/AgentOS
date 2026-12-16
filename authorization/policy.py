@@ -1,6 +1,7 @@
 """从当前事务取得的授权关系在内存中交由 PyCasbin 判定。"""
 
 from collections.abc import Iterable
+from uuid import UUID
 
 from casbin import Enforcer
 from casbin.model import Model
@@ -22,17 +23,17 @@ m = r.dom == p.dom && r.obj == p.obj && r.act == p.act && g(r.sub, p.sub, r.dom)
 
 
 def allows(
-    workspace_id: int,
-    member_id: int,
+    workspace_id: UUID,
+    member_id: UUID,
     permission: Permission,
-    grants: Iterable[tuple[int, str]],
+    grants: Iterable[tuple[UUID, str]],
 ) -> bool:
     """没有匹配授权时拒绝；不同请求之间不共享可变策略。"""
     domain = str(workspace_id)
     subject = f"member:{member_id}"
     resource, action = permission.value.split(".", 1)
     policies: list[list[str]] = []
-    role_ids: set[int] = set()
+    role_ids: set[UUID] = set()
     for role_id, code in grants:
         if code not in Permission:
             continue

@@ -13,7 +13,7 @@ class PlanRepository:
 
     async def get_active(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         for_update: bool = False,
     ) -> SessionPlanRecord | None:
@@ -27,7 +27,7 @@ class PlanRepository:
             stmt = stmt.with_for_update()
         return (await self.db.scalars(stmt)).first()
 
-    async def get_latest(self, session_id: int) -> SessionPlanRecord | None:
+    async def get_latest(self, session_id: UUID) -> SessionPlanRecord | None:
         stmt = (
             select(SessionPlanRecord)
             .where(
@@ -41,7 +41,7 @@ class PlanRepository:
 
     async def create(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         previous_mode: str,
     ) -> SessionPlanRecord:
@@ -86,7 +86,7 @@ class PlanRepository:
         self,
         record: SessionPlanRecord,
         turn_id: UUID,
-        user_id: int,
+        user_id: UUID,
         allowed_prompts: list[dict[str, str]],
         feedback: str | None,
         edited_plan: str | None,

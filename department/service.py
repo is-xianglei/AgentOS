@@ -2,12 +2,12 @@
 
 from dataclasses import dataclass
 from typing import TypedDict
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from core.errors import AgentException
 from department.models import DepartmentRecord
 from department.repository import DepartmentRepository
@@ -23,11 +23,11 @@ from workspace.service import WorkspaceService
 
 
 class DepartmentUpdateFields(TypedDict, total=False):
-    parent_id: int | None
+    parent_id: UUID | None
     name: str
     code: str | None
     description: str | None
-    manager_id: int | None
+    manager_id: UUID | None
     sort_order: int
     is_active: bool
 
@@ -48,13 +48,13 @@ class DepartmentService:
 
     async def create_department(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         name: str,
-        parent_id: int | None = None,
+        parent_id: UUID | None = None,
         code: str | None = None,
         description: str | None = None,
-        manager_id: int | None = None,
+        manager_id: UUID | None = None,
         sort_order: int = 0,
         is_active: bool = True,
     ) -> DepartmentRecord:
@@ -82,48 +82,48 @@ class DepartmentService:
 
     async def get_required(
         self,
-        workspace_id: int,
-        department_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
     ) -> DepartmentRecord:
         department = await self.repo.get_by_id(workspace_id, department_id)
         if department is None:
             raise AgentException.message("部门不存在", status_code=404)
         return department
 
-    async def has_department(self, workspace_id: int, department_id: int) -> bool:
+    async def has_department(self, workspace_id: UUID, department_id: UUID) -> bool:
         """列表筛选只匹配工作区内未删除的部门。"""
         return await self.repo.get_by_id(workspace_id, department_id) is not None
 
     async def get_department(
         self,
-        workspace_id: int,
-        department_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
+        actor_user_id: UUID,
     ) -> DepartmentRecord:
         await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
         return await self.get_required(workspace_id, department_id)
 
     async def list_departments(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
     ) -> list[DepartmentRecord]:
         await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
         return await self.repo.list_by_workspace(workspace_id)
 
     async def get_department_tree(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
     ) -> tuple[DepartmentTreeNode, ...]:
         departments = await self.list_departments(workspace_id, actor_user_id)
         return self._build_tree(departments)
 
     async def update_department(
         self,
-        workspace_id: int,
-        department_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
+        actor_user_id: UUID,
         updates: DepartmentUpdateFields,
     ) -> DepartmentRecord:
         department = await self.get_required(workspace_id, department_id)
@@ -165,9 +165,9 @@ class DepartmentService:
 
     async def delete_department(
         self,
-        workspace_id: int,
-        department_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
+        actor_user_id: UUID,
     ) -> None:
         """软删除部门，要求部门管理权限；只能删除没有子部门且没有成员的叶子部门。"""
         await AuthorizationService(self.db).require(
@@ -188,9 +188,9 @@ class DepartmentService:
 
     async def list_ancestors(
         self,
-        workspace_id: int,
-        department_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
+        actor_user_id: UUID,
     ) -> list[DepartmentRecord]:
         await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
         await self.get_required(workspace_id, department_id)
@@ -198,9 +198,9 @@ class DepartmentService:
 
     async def list_descendants(
         self,
-        workspace_id: int,
-        department_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
+        actor_user_id: UUID,
     ) -> list[DepartmentRecord]:
         await self.workspace_service.require_active_membership(workspace_id, actor_user_id)
         await self.get_required(workspace_id, department_id)
@@ -208,9 +208,9 @@ class DepartmentService:
 
     async def list_members(
         self,
-        workspace_id: int,
-        department_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
+        actor_user_id: UUID,
         *,
         include_descendants: bool = False,
     ) -> list[tuple[WorkspaceMemberRecord, dict[str, object]]]:
@@ -227,10 +227,10 @@ class DepartmentService:
 
     async def set_member_department(
         self,
-        workspace_id: int,
-        user_id: int,
-        actor_user_id: int,
-        department_id: int | None,
+        workspace_id: UUID,
+        user_id: UUID,
+        actor_user_id: UUID,
+        department_id: UUID | None,
         job_title: str | None,
     ) -> WorkspaceMemberRecord:
         actor = await self.workspace_service.require_active_membership(
@@ -252,7 +252,7 @@ class DepartmentService:
         if not await AuthorizationService(self.db).allows_member(
             workspace_id, actor.id, Permission.DEPARTMENT_MANAGE
         ):
-            managed_department_ids: set[int] = set()
+            managed_department_ids: set[UUID] = set()
             if member.department_id is not None:
                 managed_department_ids.add(member.department_id)
             if target is not None:
@@ -273,15 +273,15 @@ class DepartmentService:
 
     async def require_department_ids(
         self,
-        workspace_id: int,
-        department_ids: list[int],
+        workspace_id: UUID,
+        department_ids: list[UUID],
     ) -> list[DepartmentRecord]:
         """供会话共享等跨域编排校验部门均属于工作区且处于启用状态。"""
         # 去重但保留传入顺序，报错时 invalid_ids 的顺序与请求一致。
         unique_ids = list(dict.fromkeys(department_ids))
         departments = await self.repo.list_by_ids(workspace_id, unique_ids)
         active_ids = {department.id for department in departments if department.is_active}
-        invalid_ids: list[int] = []
+        invalid_ids: list[UUID] = []
         for department_id in unique_ids:
             if department_id not in active_ids:
                 invalid_ids.append(department_id)
@@ -294,18 +294,18 @@ class DepartmentService:
 
     async def get_member_department_scope_ids(
         self,
-        workspace_id: int,
-        user_id: int,
-    ) -> list[int]:
+        workspace_id: UUID,
+        user_id: UUID,
+    ) -> list[UUID]:
         """返回成员直属部门及其有效祖先，供“共享给部门（含子部门）”判定。"""
         member = await self.workspace_service.require_active_membership(workspace_id, user_id)
         return await self.get_department_scope_ids(workspace_id, member.department_id)
 
     async def get_department_scope_ids(
         self,
-        workspace_id: int,
-        department_id: int | None,
-    ) -> list[int]:
+        workspace_id: UUID,
+        department_id: UUID | None,
+    ) -> list[UUID]:
         """调用方已校验成员时，按直属部门解析自身及有效祖先。"""
         if department_id is None:
             return []
@@ -322,9 +322,9 @@ class DepartmentService:
 
     async def is_department_in_shared_departments(
         self,
-        workspace_id: int,
-        department_id: int | None,
-        shared_department_ids: list[int],
+        workspace_id: UUID,
+        department_id: UUID | None,
+        shared_department_ids: list[UUID],
     ) -> bool:
         """调用方已校验成员时，判断直属部门或任一祖先是否在共享范围内。"""
         if not shared_department_ids:
@@ -334,9 +334,9 @@ class DepartmentService:
 
     async def is_user_in_shared_departments(
         self,
-        workspace_id: int,
-        user_id: int,
-        shared_department_ids: list[int],
+        workspace_id: UUID,
+        user_id: UUID,
+        shared_department_ids: list[UUID],
     ) -> bool:
         if not shared_department_ids:
             return False
@@ -347,14 +347,14 @@ class DepartmentService:
             shared_department_ids,
         )
 
-    async def _validate_manager(self, workspace_id: int, manager_id: int | None) -> None:
+    async def _validate_manager(self, workspace_id: UUID, manager_id: UUID | None) -> None:
         if manager_id is not None:
             await self.workspace_service.require_active_user_ids(workspace_id, [manager_id])
 
     async def _require_manager_or_roles(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         department: DepartmentRecord,
     ) -> None:
         member = await self.workspace_service.require_active_membership(
@@ -374,16 +374,16 @@ class DepartmentService:
         """按 parent_id 把平铺列表组装成树，保留列表原有的排序。"""
         department_ids = {department.id for department in departments}
         # 父部门不在列表中（如已软删除）的部门挂到根节点（键为 None）下。
-        children_by_parent: dict[int | None, list[DepartmentRecord]] = {}
+        children_by_parent: dict[UUID | None, list[DepartmentRecord]] = {}
         for department in departments:
             parent_id = department.parent_id
             if parent_id not in department_ids:
                 parent_id = None
             children_by_parent.setdefault(parent_id, []).append(department)
 
-        visited: set[int] = set()
+        visited: set[UUID] = set()
 
-        def build(department: DepartmentRecord, path: frozenset[int]) -> DepartmentTreeNode:
+        def build(department: DepartmentRecord, path: frozenset[UUID]) -> DepartmentTreeNode:
             # path 是从根到当前节点的部门 ID，重复出现说明存在环。
             if department.id in path:
                 raise AgentException.message("部门层级存在循环，无法生成部门树")
@@ -414,7 +414,7 @@ def _tree_response(node: DepartmentTreeNode) -> DepartmentTreeResponse:
 
 
 async def create_department(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, payload: DepartmentCreateRequest
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, payload: DepartmentCreateRequest
 ) -> DepartmentResponse:
     department = await DepartmentService(db).create_department(
         workspace_id=workspace_id,
@@ -431,21 +431,21 @@ async def create_department(
 
 
 async def list_departments(
-    db: AsyncSession, workspace_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID
 ) -> list[DepartmentResponse]:
     departments = await DepartmentService(db).list_departments(workspace_id, actor_user_id)
     return [DepartmentResponse.model_validate(item) for item in departments]
 
 
 async def read_department_tree(
-    db: AsyncSession, workspace_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID
 ) -> list[DepartmentTreeResponse]:
     tree = await DepartmentService(db).get_department_tree(workspace_id, actor_user_id)
     return [_tree_response(node) for node in tree]
 
 
 async def read_department(
-    db: AsyncSession, workspace_id: int, department_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, department_id: UUID, actor_user_id: UUID
 ) -> DepartmentResponse:
     department = await DepartmentService(db).get_department(workspace_id, department_id, actor_user_id)
     return DepartmentResponse.model_validate(department)
@@ -453,9 +453,9 @@ async def read_department(
 
 async def update_department(
     db: AsyncSession,
-    workspace_id: int,
-    department_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
+    actor_user_id: UUID,
     updates: DepartmentUpdateFields,
 ) -> DepartmentResponse:
     """部分更新部门；updates 只含客户端显式提交的字段，显式提交 null 的可空字段会被清空。"""
@@ -466,20 +466,20 @@ async def update_department(
 
 
 async def delete_department(
-    db: AsyncSession, workspace_id: int, department_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, department_id: UUID, actor_user_id: UUID
 ) -> None:
     await DepartmentService(db).delete_department(workspace_id, department_id, actor_user_id)
 
 
 async def list_ancestors(
-    db: AsyncSession, workspace_id: int, department_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, department_id: UUID, actor_user_id: UUID
 ) -> list[DepartmentResponse]:
     departments = await DepartmentService(db).list_ancestors(workspace_id, department_id, actor_user_id)
     return [DepartmentResponse.model_validate(item) for item in departments]
 
 
 async def list_descendants(
-    db: AsyncSession, workspace_id: int, department_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, department_id: UUID, actor_user_id: UUID
 ) -> list[DepartmentResponse]:
     departments = await DepartmentService(db).list_descendants(
         workspace_id, department_id, actor_user_id
@@ -489,9 +489,9 @@ async def list_descendants(
 
 async def list_department_members(
     db: AsyncSession,
-    workspace_id: int,
-    department_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
+    actor_user_id: UUID,
     include_descendants: bool,
 ) -> list[DepartmentMemberResponse]:
     members = await DepartmentService(db).list_members(
@@ -530,10 +530,10 @@ async def list_department_members(
 
 async def set_member_department(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    actor_user_id: int,
-    department_id: int | None,
+    workspace_id: UUID,
+    user_id: UUID,
+    actor_user_id: UUID,
+    department_id: UUID | None,
     job_title: str | None,
 ) -> DepartmentAssignmentResponse:
     member = await DepartmentService(db).set_member_department(

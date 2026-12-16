@@ -21,6 +21,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
+from uuid import UUID
+
+from pydantic_core import to_jsonable_python
 
 from core.context_usage import ContextWindow
 
@@ -86,7 +89,7 @@ class Actor:
 ORCHESTRATOR_ACTOR = Actor(role=ActorRole.ORCHESTRATOR, name="orchestrator")
 
 
-def subagent_run_key(run_id: int) -> str:
+def subagent_run_key(run_id: UUID) -> str:
     """一次子运行(subagent_runs.id)的 sub_run_id:流里的 SubRun、run_resumed 的 sub_run_watermarks 与
     REST 的 sub_run_id 都由它生成,格式只定义在这一处。"""
     return f"run-{run_id}"
@@ -126,7 +129,7 @@ class SubRun:
 
     parent_id: str
     sub_run_id: str
-    agent_id: int | None
+    agent_id: UUID | None
     agent_name: str
 
     def __post_init__(self) -> None:
@@ -275,7 +278,7 @@ class WorkflowProgressInfo:
 
     phase: WorkflowPhase
     status: WorkflowProgressStatus
-    agent_id: int | None = None
+    agent_id: UUID | None = None
     member_name: str | None = None
     ordinal: int | None = None
     total: int | None = None
@@ -298,7 +301,7 @@ class WorkflowProgressInfo:
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"phase": self.phase.value, "status": self.status.value}
         if self.agent_id is not None:
-            data["agent_id"] = self.agent_id
+            data["agent_id"] = str(self.agent_id)
         if self.member_name is not None:
             data["member_name"] = self.member_name
         if self.ordinal is not None:
@@ -321,7 +324,7 @@ class StreamEvent:
 
     type: EventType
     origin: Attribution
-    session_id: int
+    session_id: UUID
     block: BlockInfo | None = None
     tool: ToolInfo | None = None
     interaction: InteractionInfo | None = None
@@ -357,13 +360,13 @@ class StreamEvent:
 
     @classmethod
     def turn_start(
-        cls, origin: Attribution, session_id: int, *, task: str | None = None
+        cls, origin: Attribution, session_id: UUID, *, task: str | None = None
     ) -> StreamEvent:
         return cls(type=EventType.TURN_START, origin=origin, session_id=session_id, task=task)
 
     @classmethod
     def turn_end(
-        cls, origin: Attribution, session_id: int, stop_reason: str | None, usage: Usage | None
+        cls, origin: Attribution, session_id: UUID, stop_reason: str | None, usage: Usage | None
     ) -> StreamEvent:
         return cls(
             type=EventType.TURN_END,
@@ -374,7 +377,7 @@ class StreamEvent:
         )
 
     @classmethod
-    def context_usage(cls, session_id: int, window: ContextWindow) -> StreamEvent:
+    def context_usage(cls, session_id: UUID, window: ContextWindow) -> StreamEvent:
         return cls(
             type=EventType.CONTEXT_USAGE,
             origin=MAIN,
@@ -387,7 +390,7 @@ class StreamEvent:
 
     @classmethod
     def block_start(
-        cls, origin: Attribution, session_id: int, index: int, block_type: BlockType
+        cls, origin: Attribution, session_id: UUID, index: int, block_type: BlockType
     ) -> StreamEvent:
         return cls(
             type=EventType.BLOCK_START,
@@ -397,7 +400,7 @@ class StreamEvent:
         )
 
     @classmethod
-    def block_stop(cls, origin: Attribution, session_id: int, index: int) -> StreamEvent:
+    def block_stop(cls, origin: Attribution, session_id: UUID, index: int) -> StreamEvent:
         return cls(
             type=EventType.BLOCK_STOP,
             origin=origin,
@@ -409,7 +412,7 @@ class StreamEvent:
 
     @classmethod
     def thinking_delta(
-        cls, origin: Attribution, session_id: int, index: int, text: str
+        cls, origin: Attribution, session_id: UUID, index: int, text: str
     ) -> StreamEvent:
         return cls(
             type=EventType.THINKING_DELTA,
@@ -420,7 +423,7 @@ class StreamEvent:
         )
 
     @classmethod
-    def text_delta(cls, origin: Attribution, session_id: int, index: int, text: str) -> StreamEvent:
+    def text_delta(cls, origin: Attribution, session_id: UUID, index: int, text: str) -> StreamEvent:
         return cls(
             type=EventType.TEXT_DELTA,
             origin=origin,
@@ -433,7 +436,7 @@ class StreamEvent:
 
     @classmethod
     def tool_use(
-        cls, origin: Attribution, session_id: int, index: int, tool: ToolInfo
+        cls, origin: Attribution, session_id: UUID, index: int, tool: ToolInfo
     ) -> StreamEvent:
         return cls(
             type=EventType.TOOL_USE,
@@ -444,14 +447,14 @@ class StreamEvent:
         )
 
     @classmethod
-    def tool_result(cls, origin: Attribution, session_id: int, tool: ToolInfo) -> StreamEvent:
+    def tool_result(cls, origin: Attribution, session_id: UUID, tool: ToolInfo) -> StreamEvent:
         return cls(type=EventType.TOOL_RESULT, origin=origin, session_id=session_id, tool=tool)
 
     @classmethod
     def interaction_request(
         cls,
         origin: Attribution,
-        session_id: int,
+        session_id: UUID,
         interaction: InteractionInfo,
     ) -> StreamEvent:
         return cls(
@@ -464,14 +467,14 @@ class StreamEvent:
     # ---- 工厂方法:错误 ----
 
     @classmethod
-    def error_event(cls, origin: Attribution, session_id: int, error: ErrorInfo) -> StreamEvent:
+    def error_event(cls, origin: Attribution, session_id: UUID, error: ErrorInfo) -> StreamEvent:
         return cls(type=EventType.ERROR, origin=origin, session_id=session_id, error=error)
 
     # ---- 工厂方法:Workflow 编排进度 ----
 
     @classmethod
     def workflow_progress(
-        cls, origin: Attribution, session_id: int, progress: WorkflowProgressInfo
+        cls, origin: Attribution, session_id: UUID, progress: WorkflowProgressInfo
     ) -> StreamEvent:
         return cls(
             type=EventType.WORKFLOW_PROGRESS,
@@ -493,18 +496,18 @@ class StreamEvent:
             data: dict[str, Any] = {
                 "type": SUBAGENT_EVENT_TYPE,
                 "sub_type": self.type.value,
-                "session_id": self.session_id,
+                "session_id": str(self.session_id),
             }
             if self.sequence is not None:
                 data["sequence"] = self.sequence
             data["parent_id"] = origin.parent_id
             data["sub_run_id"] = origin.sub_run_id
-            data["agent_id"] = origin.agent_id
+            data["agent_id"] = str(origin.agent_id) if origin.agent_id is not None else None
             data["agent_name"] = origin.agent_name
             if self.task is not None:
                 data["task"] = self.task
         else:
-            data = {"type": self.type.value, "session_id": self.session_id}
+            data = {"type": self.type.value, "session_id": str(self.session_id)}
             if self.sequence is not None:
                 data["sequence"] = self.sequence
         if self.block is not None:
@@ -541,7 +544,7 @@ class RuntimeEvent:
     sequence: int | None = None
 
     @classmethod
-    def session_ready(cls, session_id: int, title: str, status: str) -> RuntimeEvent:
+    def session_ready(cls, session_id: UUID, title: str, status: str) -> RuntimeEvent:
         """会话就绪事件:前端据此拿 session 元信息建立 UI。
 
         首轮流式运行与审批恢复复用同一份 payload,字段名收在此处避免调用点各写一遍。
@@ -554,7 +557,7 @@ class RuntimeEvent:
 
     @classmethod
     def task_snapshot(
-        cls, session_id: int, tasks: list[dict[str, Any]], reason: str | None = None
+        cls, session_id: UUID, tasks: list[dict[str, Any]], reason: str | None = None
     ) -> RuntimeEvent:
         """会话级任务全量快照:前端收到后整体替换本地任务树(不做增量 merge)。
 
@@ -568,7 +571,7 @@ class RuntimeEvent:
         return cls(type="task_snapshot", data=data)
 
     @classmethod
-    def tool_sources(cls, session_id: int, faults: list[dict[str, Any]]) -> RuntimeEvent:
+    def tool_sources(cls, session_id: UUID, faults: list[dict[str, Any]]) -> RuntimeEvent:
         """本回合不可用的作用域工具来源(如 MCP server),只在有故障时于 turn_start 之后发出。
 
         faults 每项为 {source, server_id, kind, message}:message 是可直接展示的中文,
@@ -579,10 +582,10 @@ class RuntimeEvent:
     @classmethod
     def input_claimed(
         cls,
-        session_id: int,
+        session_id: UUID,
         turn_id: str,
-        message_id: int,
-        input_ids: Sequence[int],
+        message_id: UUID,
+        input_ids: Sequence[UUID],
         client_input_ids: Sequence[str | None],
     ) -> RuntimeEvent:
         """排队的用户发言在轮次边界被认领入史(P3):input_ids 是合并进同一条 user 消息的输入,按到达先后;
@@ -604,7 +607,7 @@ class RuntimeEvent:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"type": self.type, "data": self.data}
+        result: dict[str, Any] = {"type": self.type, "data": to_jsonable_python(self.data)}
         if self.sequence is not None:
             result["sequence"] = self.sequence
         return result
@@ -632,7 +635,7 @@ class RunEvent:
 
     type: str
     turn_id: str
-    session_id: int | None = None
+    session_id: UUID | None = None
     status: str | None = None
     cancelled: bool = False
     expired: bool = False
@@ -642,7 +645,7 @@ class RunEvent:
     sequence: int | None = None
 
     @classmethod
-    def run_started(cls, turn_id: str, session_id: int) -> RunEvent:
+    def run_started(cls, turn_id: str, session_id: UUID) -> RunEvent:
         return cls(type="run_started", turn_id=turn_id, session_id=session_id)
 
     @classmethod
@@ -684,7 +687,7 @@ class RunEvent:
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"type": self.type, "turn_id": self.turn_id}
         if self.session_id is not None:
-            data["session_id"] = self.session_id
+            data["session_id"] = str(self.session_id)
         if self.status is not None:
             data["status"] = self.status
         if self.cancelled:

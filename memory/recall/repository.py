@@ -28,11 +28,11 @@ class MemoryRecallRepository:
 
     async def get_context(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
         *,
-        session_id: int | None = None,
+        session_id: UUID | None = None,
     ) -> TurnMemoryContextRecord | None:
         """按可信租户边界读取已冻结的 Turn Memory Context。"""
         conditions = [
@@ -56,15 +56,23 @@ class MemoryRecallRepository:
 
     async def list_recent_user_texts(
         self,
-        workspace_id: int,
-        user_id: int,
-        session_id: int,
-        through_message_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        session_id: UUID,
+        through_message_id: UUID,
         *,
         limit: int,
     ) -> list[str]:
         """读取最近原始用户请求，不包含 Hook continuation、Recall 注入，
         也不包含队友消息触发的自动回合起始消息（那是队友消息摘要，不是用户的话）。"""
+        through_sequence = (
+            select(SessionMessage.sequence)
+            .where(
+                SessionMessage.session_id == session_id,
+                SessionMessage.id == through_message_id,
+            )
+            .scalar_subquery()
+        )
         stmt = (
             select(SessionMessage.content)
             .join(
@@ -79,11 +87,11 @@ class MemoryRecallRepository:
                 SessionTurnRecord.is_deleted.is_(False),
                 SessionMessage.session_id == session_id,
                 SessionMessage.turn_id == SessionTurnRecord.id,
-                SessionMessage.id <= through_message_id,
+                SessionMessage.sequence <= through_sequence,
                 SessionMessage.role == "user",
                 SessionMessage.is_deleted.is_(False),
             )
-            .order_by(SessionMessage.id.desc())
+            .order_by(SessionMessage.sequence.desc())
             .limit(limit)
         )
         values = list(await self.db.scalars(stmt))
@@ -91,8 +99,8 @@ class MemoryRecallRepository:
 
     async def get_catalog_revisions(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         entries: list[MemoryCatalogEntry],
     ) -> list[MemoryRevisionRecord]:
         """按冻结 Catalog 的 ID 和版本读取不可变 Revision。"""
@@ -126,12 +134,12 @@ class MemoryRecallRepository:
 
     async def list_surfaced_revision_ids(
         self,
-        workspace_id: int,
-        user_id: int,
-        session_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        session_id: UUID,
         *,
         exclude_turn_id: UUID,
-    ) -> list[int]:
+    ) -> list[UUID]:
         """列出同一 Session 先前已呈现过的 Revision ID，保序去重由 Service 完成。"""
         stmt = (
             select(TurnMemoryContextRecord.selected_revision_ids)
@@ -149,21 +157,20 @@ class MemoryRecallRepository:
             )
             .order_by(TurnMemoryContextRecord.id)
         )
-        # JSONB 内容不受列类型约束，只收正整数；type() 判断同时排除 bool。
-        result: list[int] = []
+        # JSONB 保存 UUID 文本，查询边界还原为领域 ID。
+        result: list[UUID] = []
         for values in await self.db.scalars(stmt):
             if not isinstance(values, list):
                 continue
             for value in values:
-                if type(value) is int and value > 0:
-                    result.append(value)
+                result.append(UUID(value))
         return result
 
     async def get_revisions_by_ids(
         self,
-        workspace_id: int,
-        user_id: int,
-        revision_ids: list[int],
+        workspace_id: UUID,
+        user_id: UUID,
+        revision_ids: list[UUID],
     ) -> list[MemoryRevisionRecord]:
         """按租户边界读取历史 Revision，包括已经归档的 Item。"""
         if not revision_ids:
@@ -186,8 +193,8 @@ class MemoryRecallRepository:
 
     async def search_lexical_candidates(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         query: str,
         catalog_entries: tuple[MemoryCatalogEntry, ...],
         *,
@@ -242,13 +249,13 @@ class MemoryRecallRepository:
 
     async def freeze_context(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
         *,
-        space_id: int | None,
+        space_id: UUID | None,
         catalog_version: int,
-        selected_revision_ids: list[int],
+        selected_revision_ids: list[UUID],
         rendered_catalog: str,
         rendered_memories: str,
         selector_status: str,
@@ -279,7 +286,7 @@ class MemoryRecallRepository:
             turn_id=turn_id,
             space_id=space_id,
             catalog_version=catalog_version,
-            selected_revision_ids=selected_revision_ids,
+            selected_revision_ids=[str(revision_id) for revision_id in selected_revision_ids],
             rendered_catalog=rendered_catalog,
             rendered_memories=rendered_memories,
             selector_status=selector_status,

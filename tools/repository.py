@@ -77,14 +77,14 @@ class ToolCatalogRepository:
         )
         await self.db.execute(stmt)
 
-    async def get_by_id(self, tool_id: int) -> ToolRecord | None:
+    async def get_by_id(self, tool_id: UUID) -> ToolRecord | None:
         return await self.db.get(ToolRecord, tool_id)
 
     async def get_by_runtime_name(self, runtime_name: str) -> ToolRecord | None:
         stmt = select(ToolRecord).where(ToolRecord.runtime_name == runtime_name)
         return (await self.db.scalars(stmt)).first()
 
-    async def list_by_ids(self, tool_ids: list[int]) -> list[ToolRecord]:
+    async def list_by_ids(self, tool_ids: list[UUID]) -> list[ToolRecord]:
         if not tool_ids:
             return []
         stmt = select(ToolRecord).where(ToolRecord.id.in_(tool_ids))
@@ -139,13 +139,13 @@ class ToolRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def get(self, tool_call_id: int) -> ToolCallRecord | None:
+    async def get(self, tool_call_id: UUID) -> ToolCallRecord | None:
         # 账本的条件更新不回填会话缓存，重读时以库里的执行次数、状态和结果为准。
         return await self.db.get(ToolCallRecord, tool_call_id, populate_existing=True)
 
     # ---- 工具效果账本：条件写，返回是否命中 ----
 
-    async def insert_ledger(self, values: dict[str, Any]) -> int | None:
+    async def insert_ledger(self, values: dict[str, Any]) -> UUID | None:
         """带账本键插入一条调用记录；同一键已有记录时不插入，返回 None（§7.4 冲突即不执行）。"""
         stmt = (
             insert(ToolCallRecord)
@@ -160,7 +160,7 @@ class ToolRepository:
 
     async def claim_ledger(
         self,
-        record_id: int,
+        record_id: UUID,
         *,
         from_status: str,
         attempt: int,
@@ -188,7 +188,7 @@ class ToolRepository:
 
     async def settle_awaiting_ledger(
         self,
-        record_id: int,
+        record_id: UUID,
         *,
         status: str,
         output_data: Any,
@@ -214,7 +214,7 @@ class ToolRepository:
 
     async def settle_ledger(
         self,
-        record_id: int,
+        record_id: UUID,
         attempt: int,
         *,
         status: str,

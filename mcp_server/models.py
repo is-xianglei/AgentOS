@@ -7,6 +7,7 @@
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
@@ -22,7 +23,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 
 class McpServerRecord(Base):
@@ -49,13 +50,13 @@ class McpServerRecord(Base):
         {"schema": "agent", "comment": "MCP server 配置（共享与私有）"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="MCP server ID")
-    workspace_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="MCP server ID")
+    workspace_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
-    owner_user_id: Mapped[int | None] = mapped_column(
+    owner_user_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
@@ -118,7 +119,7 @@ class McpServerRecord(Base):
         default=list,
         comment="最近一次成功拉到的工具元数据，只用于管理展示、差异对比与权限规则校验",
     )
-    created_by: Mapped[int | None] = mapped_column(
+    created_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -140,8 +141,8 @@ class McpServerSecretRecord(Base):
         {"schema": "agent", "comment": "MCP server 凭证（静态请求头，明文）"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="凭证记录ID")
-    server_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="凭证记录ID")
+    server_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
@@ -170,8 +171,8 @@ class McpOAuthClientRecord(Base):
         {"schema": "agent", "comment": "MCP server 的 OAuth 客户端注册信息（明文）"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="客户端注册记录ID")
-    server_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="客户端注册记录ID")
+    server_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
@@ -203,13 +204,13 @@ class McpOAuthTokenRecord(Base):
         {"schema": "agent", "comment": "MCP server 的用户 OAuth token（明文）"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="token 记录ID")
-    server_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="token 记录ID")
+    server_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
     )
-    user_id: Mapped[int] = mapped_column(
+    user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="授权用户ID（关联 users.id 主键）",

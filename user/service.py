@@ -2,6 +2,7 @@
 
 import hashlib
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -67,7 +68,7 @@ class UserService:
         has_user = await self.repo.has_any_user()
         return not has_user
 
-    async def get_user(self, user_id: int) -> UserRecord:
+    async def get_user(self, user_id: UUID) -> UserRecord:
         """获取用户详情"""
         user = await self.repo.get_by_id(user_id)
         if not user or user.is_deleted:
@@ -85,8 +86,8 @@ class UserService:
         self,
         query: UserListRequest,
         *,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         include_platform_directory: bool,
     ) -> list[UserRecord]:
         """按当前工作区的组织关系与用户资料筛选，再按用户 ID 倒序分页。"""
@@ -123,17 +124,17 @@ class UserService:
             user_ids=user_ids,
         )
 
-    async def list_users_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
+    async def list_users_by_ids(self, user_ids: list[UUID]) -> list[UserRecord]:
         """批量获取有效用户，供跨域编排使用。"""
         return await self.repo.list_by_ids(user_ids)
 
     async def update_user(
         self,
-        user_id: int,
+        user_id: UUID,
         full_name: str | None | _Unset = UNSET,
         avatar_url: str | None | _Unset = UNSET,
         phone: str | None | _Unset = UNSET,
-        preferences: dict | None | _Unset = UNSET,
+        preferences: dict[str, Any] | None | _Unset = UNSET,
     ) -> UserRecord:
         """更新用户资料：未传的字段保持不变，显式传 None 表示清空。"""
         user = await self.get_user(user_id)
@@ -152,7 +153,7 @@ class UserService:
         return user
 
     async def change_password(
-        self, user_id: int, old_password: str, new_password: str
+        self, user_id: UUID, old_password: str, new_password: str
     ) -> UserRecord:
         """修改密码，必须先校验旧密码；管理员代改他人密码时同样要求旧密码。"""
         user = await self.get_user(user_id)
@@ -164,7 +165,7 @@ class UserService:
         await self.repo.update(user)
         return user
 
-    async def delete_user(self, user_id: int) -> None:
+    async def delete_user(self, user_id: UUID) -> None:
         """删除用户（软删除）"""
         user = await self.get_user(user_id)
         from workspace.service import WorkspaceService
@@ -216,8 +217,8 @@ async def list_users(
     db: AsyncSession,
     query: UserListRequest,
     *,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     include_platform_directory: bool,
 ) -> list[UserResponse]:
     users = await UserService(db).list_users(
@@ -230,7 +231,7 @@ async def list_users(
 
 
 async def read_user(
-    db: AsyncSession, user_id: int, *, workspace_id: int | None
+    db: AsyncSession, user_id: UUID, *, workspace_id: UUID | None
 ) -> UserResponse:
     if workspace_id is not None:
         from workspace.service import WorkspaceService
@@ -241,14 +242,14 @@ async def read_user(
     return UserResponse.model_validate(await UserService(db).get_user(user_id))
 
 
-async def update_user(db: AsyncSession, user_id: int, changes: dict[str, Any]) -> UserResponse:
+async def update_user(db: AsyncSession, user_id: UUID, changes: dict[str, Any]) -> UserResponse:
     """部分更新用户资料；changes 只含客户端显式提交的字段。"""
     return UserResponse.model_validate(await UserService(db).update_user(user_id=user_id, **changes))
 
 
 async def change_password(
     db: AsyncSession,
-    user_id: int,
+    user_id: UUID,
     payload: UserChangePasswordRequest,
 ) -> UserResponse:
     user = await UserService(db).change_password(
@@ -259,5 +260,5 @@ async def change_password(
     return UserResponse.model_validate(user)
 
 
-async def delete_user(db: AsyncSession, user_id: int) -> None:
+async def delete_user(db: AsyncSession, user_id: UUID) -> None:
     await UserService(db).delete_user(user_id)

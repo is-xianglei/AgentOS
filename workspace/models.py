@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar
+from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 if TYPE_CHECKING:
     from department.models import DepartmentRecord
@@ -23,7 +24,7 @@ class WorkspaceRecord(Base):
         "comment": "工作区表（个人/团队/企业）",
     }
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="工作区ID")
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="工作区ID")
     name: Mapped[str] = mapped_column(
         String(255), unique=True, index=True, comment="工作区名称(唯一)"
     )
@@ -93,16 +94,16 @@ class WorkspaceMemberRecord(Base):
         {"schema": "organization", "comment": "工作区成员关系表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员记录ID")
-    workspace_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="成员记录ID")
+    workspace_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="CASCADE"), index=True,
         comment="工作区ID（关联 workspaces.id 主键）",
     )
-    user_id: Mapped[int] = mapped_column(
+    user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="CASCADE"), index=True,
         comment="用户ID（关联 users.id 主键）",
     )
-    department_id: Mapped[int | None] = mapped_column(
+    department_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -115,7 +116,7 @@ class WorkspaceMemberRecord(Base):
     )
 
     # 邀请与加入
-    invited_by: Mapped[int | None] = mapped_column(
+    invited_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id"), nullable=True, comment="邀请人用户ID（关联 users.id 主键）"
     )
     invited_at: Mapped[datetime | None] = mapped_column(

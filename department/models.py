@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base
+from database.base import Base, UUIDPrimaryKey
 
 if TYPE_CHECKING:
     from user.models import UserRecord
@@ -25,13 +26,13 @@ class DepartmentRecord(Base):
         {"schema": "organization", "comment": "部门表（支持层级结构）"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="部门ID")
-    workspace_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="部门ID")
+    workspace_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
-    parent_id: Mapped[int | None] = mapped_column(
+    parent_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -48,7 +49,7 @@ class DepartmentRecord(Base):
         nullable=True,
         comment="部门描述",
     )
-    manager_id: Mapped[int | None] = mapped_column(
+    manager_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,

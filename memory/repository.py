@@ -24,7 +24,7 @@ from session.models import SessionTurnRecord
 class MemoryCatalogEntry:
     """Catalog 查询的稳定投影。"""
 
-    id: int
+    id: UUID
     version: int
     memory_key: str
     memory_type: str
@@ -36,7 +36,7 @@ class MemoryCatalogEntry:
 class MemoryCatalogSnapshot:
     """同一 SQL 一致性视图中的 Catalog 版本和条目。"""
 
-    space_id: int | None
+    space_id: UUID | None
     catalog_version: int
     entries: tuple[MemoryCatalogEntry, ...]
 
@@ -45,8 +45,8 @@ class MemoryCatalogSnapshot:
 class MemoryDreamEntry:
     """Dream 读取的 active Memory 和当前 Revision 稳定投影。"""
 
-    item_id: int
-    revision_id: int
+    item_id: UUID
+    revision_id: UUID
     version: int
     memory_key: str
     memory_type: str
@@ -98,8 +98,8 @@ class MemoryRepository:
 
     async def get_space(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         for_update: bool = False,
     ) -> MemorySpaceRecord | None:
@@ -115,7 +115,7 @@ class MemoryRepository:
 
     async def get_space_for_worker(
         self,
-        space_id: int,
+        space_id: UUID,
         *,
         for_update: bool = False,
     ) -> MemorySpaceRecord | None:
@@ -130,8 +130,8 @@ class MemoryRepository:
 
     async def get_or_create_space_for_update(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> MemorySpaceRecord:
         """并发安全地创建或锁定当前用户的 Space。"""
         # 已存在 Space 时 ON CONFLICT DO NOTHING 不报错，随后统一加锁重读。
@@ -160,8 +160,8 @@ class MemoryRepository:
 
     async def list_items(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         status: str | None,
         memory_type: str | None,
@@ -194,8 +194,8 @@ class MemoryRepository:
 
     async def search_items(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         query: str,
         memory_type: str | None,
@@ -229,9 +229,9 @@ class MemoryRepository:
 
     async def get_item(
         self,
-        workspace_id: int,
-        user_id: int,
-        memory_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        memory_id: UUID,
         *,
         for_update: bool = False,
     ) -> MemoryItemRecord | None:
@@ -250,8 +250,8 @@ class MemoryRepository:
 
     async def get_active_item_by_key(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         memory_key: str,
         *,
         for_update: bool = False,
@@ -272,8 +272,8 @@ class MemoryRepository:
 
     async def get_current_revision(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         item: MemoryItemRecord,
     ) -> MemoryRevisionRecord | None:
         """按可信租户边界读取 Item 当前版本的不可变修订。"""
@@ -291,9 +291,9 @@ class MemoryRepository:
 
     async def count_active_items(
         self,
-        workspace_id: int,
-        user_id: int,
-        space_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        space_id: UUID,
     ) -> int:
         """按可信租户边界统计锁定 Space 内的 active Memory 数量。"""
         stmt = (
@@ -309,9 +309,9 @@ class MemoryRepository:
 
     async def list_active_dream_entries(
         self,
-        workspace_id: int,
-        user_id: int,
-        space_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        space_id: UUID,
     ) -> list[MemoryDreamEntry]:
         """确定性读取 Dream 所需 active Item 及其当前 Revision。"""
         stmt = (
@@ -368,10 +368,10 @@ class MemoryRepository:
 
     async def get_active_items_by_ids_for_update(
         self,
-        workspace_id: int,
-        user_id: int,
-        space_id: int,
-        item_ids: list[int],
+        workspace_id: UUID,
+        user_id: UUID,
+        space_id: UUID,
+        item_ids: list[UUID],
     ) -> list[MemoryItemRecord]:
         """按固定顺序锁定同一租户 Space 内的 active Item。"""
         if not item_ids:
@@ -395,10 +395,10 @@ class MemoryRepository:
 
     async def get_revision_by_id_for_scope(
         self,
-        workspace_id: int,
-        user_id: int,
-        space_id: int,
-        revision_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        space_id: UUID,
+        revision_id: UUID,
     ) -> MemoryRevisionRecord | None:
         """在显式租户边界内读取一条不可变 Revision。"""
         stmt = (
@@ -419,8 +419,8 @@ class MemoryRepository:
 
     async def create_item(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         space: MemorySpaceRecord,
         memory_key: str,
@@ -451,8 +451,8 @@ class MemoryRepository:
 
     async def update_item(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         *,
@@ -474,13 +474,13 @@ class MemoryRepository:
 
     async def update_item_state(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         *,
         status: str,
-        superseded_by_id: int | None,
+        superseded_by_id: UUID | None,
     ) -> MemoryItemRecord:
         """更新 Dream 状态和替代关系，并推进 Item 版本。"""
         self._assert_item_scope(space, item, workspace_id, user_id)
@@ -517,8 +517,8 @@ class MemoryRepository:
 
     async def restore_item_from_revision(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         revision: MemoryRevisionRecord,
@@ -547,8 +547,8 @@ class MemoryRepository:
 
     async def soft_delete_item(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
     ) -> None:
@@ -562,8 +562,8 @@ class MemoryRepository:
 
     async def create_revision(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         *,
@@ -597,17 +597,17 @@ class MemoryRepository:
 
     async def create_source(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         revision: MemoryRevisionRecord,
         source_kind: str,
-        session_id: int | None = None,
+        session_id: UUID | None = None,
         turn_id: UUID | None = None,
-        from_message_id: int | None = None,
-        to_message_id: int | None = None,
+        from_message_id: UUID | None = None,
+        to_message_id: UUID | None = None,
         source_excerpt: str | None = None,
     ) -> MemorySourceRecord:
         """追加一条来源证据。"""
@@ -637,16 +637,16 @@ class MemoryRepository:
 
     async def create_source_if_absent(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         revision: MemoryRevisionRecord,
         source_kind: str,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
-        message_id: int,
+        message_id: UUID,
         source_excerpt: str | None = None,
     ) -> MemorySourceRecord | None:
         """幂等追加单消息来源；重复投递时不破坏当前事务。"""
@@ -680,9 +680,9 @@ class MemoryRepository:
 
     async def list_revisions(
         self,
-        workspace_id: int,
-        user_id: int,
-        memory_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        memory_id: UUID,
     ) -> list[MemoryRevisionRecord]:
         """按租户边界列出不可变修订，最新版本在前。"""
         stmt = (
@@ -699,9 +699,9 @@ class MemoryRepository:
 
     async def list_sources(
         self,
-        workspace_id: int,
-        user_id: int,
-        memory_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        memory_id: UUID,
     ) -> list[MemorySourceRecord]:
         """按租户边界列出来源证据，最新记录在前。"""
         stmt = (
@@ -718,8 +718,8 @@ class MemoryRepository:
 
     async def get_export_bundle(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         space: MemorySpaceRecord | None,
     ) -> MemoryExportBundle:
@@ -792,8 +792,8 @@ class MemoryRepository:
 
     async def purge_space(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
     ) -> MemoryPhysicalDeleteCounts:
         """物理删除 Space；冻结上下文需先显式删除，其余数据依赖外键级联。"""
@@ -867,15 +867,14 @@ class MemoryRepository:
     async def list_spaces_for_retention(
         self,
         *,
-        after_space_id: int,
+        after_space_id: UUID | None,
         limit: int,
-        space_id: int | None = None,
+        space_id: UUID | None = None,
     ) -> list[MemorySpaceRecord]:
         """按稳定游标分页扫描需要执行保留策略的 Space。"""
-        conditions = [
-            MemorySpaceRecord.id > after_space_id,
-            MemorySpaceRecord.is_deleted.is_(False),
-        ]
+        conditions = [MemorySpaceRecord.is_deleted.is_(False)]
+        if after_space_id is not None:
+            conditions.append(MemorySpaceRecord.id > after_space_id)
         if space_id is not None:
             conditions.append(MemorySpaceRecord.id == space_id)
         stmt = (
@@ -888,7 +887,7 @@ class MemoryRepository:
 
     async def purge_archived_items_before(
         self,
-        space_id: int,
+        space_id: UUID,
         *,
         cutoff: datetime,
         limit: int,
@@ -937,7 +936,7 @@ class MemoryRepository:
 
     async def purge_terminal_jobs_before(
         self,
-        space_id: int,
+        space_id: UUID,
         *,
         cutoff: datetime,
         limit: int,
@@ -967,8 +966,8 @@ class MemoryRepository:
 
     async def increment_catalog_version(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
     ) -> int:
         """在持有 Space 行锁时原子递增 Catalog 版本，返回递增后的新版本号。"""
@@ -988,9 +987,9 @@ class MemoryRepository:
 
     async def touch_used_items(
         self,
-        workspace_id: int,
-        user_id: int,
-        item_ids: list[int],
+        workspace_id: UUID,
+        user_id: UUID,
+        item_ids: list[UUID],
     ) -> None:
         """批量原子更新被注入正文的 Memory 使用热度，SQL 层自增避免并发丢失。
 
@@ -1020,9 +1019,9 @@ class MemoryRepository:
 
     async def increment_sessions_since_dream(
         self,
-        workspace_id: int,
-        user_id: int,
-        space_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        space_id: UUID,
     ) -> int:
         """锁定 Space 后记录一个自上次 Dream 起新完成的 Session。"""
         stmt = (
@@ -1045,8 +1044,8 @@ class MemoryRepository:
 
     async def finalize_dream(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
         *,
         completed_at: datetime,
@@ -1079,8 +1078,8 @@ class MemoryRepository:
 
     async def mark_dream_scan(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         space: MemorySpaceRecord,
         *,
         scanned_at: datetime,
@@ -1092,8 +1091,8 @@ class MemoryRepository:
 
     async def get_catalog_snapshot(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         limit: int,
     ) -> MemoryCatalogSnapshot:
@@ -1154,8 +1153,8 @@ class MemoryRepository:
 
     def _scope_conditions(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> list[ColumnElement[bool]]:
         """生成所有 Item 查询共用的显式租户边界。"""
         return [
@@ -1168,8 +1167,8 @@ class MemoryRepository:
     @staticmethod
     def _assert_space_scope(
         space: MemorySpaceRecord,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> None:
         """拒绝把已锁定对象用于其他租户边界。"""
         if space.workspace_id != workspace_id or space.user_id != user_id or space.is_deleted:
@@ -1180,8 +1179,8 @@ class MemoryRepository:
         cls,
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         allow_deleted: bool = False,
     ) -> None:

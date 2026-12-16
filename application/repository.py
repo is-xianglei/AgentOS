@@ -10,15 +10,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Select
 
+from application.build_types import BuildClaim
 from application.models import (
     ApplicationArtifactRecord,
-    ApplicationDraftRevisionRecord,
     ApplicationBuildRecord,
+    ApplicationDraftRevisionRecord,
     ApplicationRecord,
     ApplicationRuntimeRecord,
     ApplicationVersionRecord,
 )
-from application.build_types import BuildClaim
 
 
 class ApplicationRepository:
@@ -29,7 +29,7 @@ class ApplicationRepository:
         self.db.add(application)
         await self.db.flush()
 
-    async def get_runtime(self, application_id: int) -> ApplicationRuntimeRecord | None:
+    async def get_runtime(self, application_id: UUID) -> ApplicationRuntimeRecord | None:
         return await self.db.scalar(
             select(ApplicationRuntimeRecord).where(
                 ApplicationRuntimeRecord.application_id == application_id
@@ -37,7 +37,7 @@ class ApplicationRepository:
         )
 
     async def get_build(
-        self, application_id: int, build_id: int
+        self, application_id: UUID, build_id: UUID
     ) -> ApplicationBuildRecord | None:
         return await self.db.scalar(
             select(ApplicationBuildRecord).where(
@@ -47,7 +47,7 @@ class ApplicationRepository:
         )
 
     async def get_artifact(
-        self, application_id: int, artifact_id: int, *, kind: str | None = None
+        self, application_id: UUID, artifact_id: UUID, *, kind: str | None = None
     ) -> ApplicationArtifactRecord | None:
         stmt = select(ApplicationArtifactRecord).where(
             ApplicationArtifactRecord.application_id == application_id,
@@ -57,7 +57,7 @@ class ApplicationRepository:
             stmt = stmt.where(ApplicationArtifactRecord.kind == kind)
         return await self.db.scalar(stmt)
 
-    async def get_template_build(self, application_id: int) -> ApplicationBuildRecord | None:
+    async def get_template_build(self, application_id: UUID) -> ApplicationBuildRecord | None:
         return await self.db.scalar(
             select(ApplicationBuildRecord)
             .where(
@@ -68,7 +68,7 @@ class ApplicationRepository:
             .limit(1)
         )
 
-    async def get_template_source(self, application_id: int) -> ApplicationArtifactRecord | None:
+    async def get_template_source(self, application_id: UUID) -> ApplicationArtifactRecord | None:
         return await self.db.scalar(
             select(ApplicationArtifactRecord)
             .join(
@@ -89,8 +89,8 @@ class ApplicationRepository:
 
     async def enqueue_build(
         self,
-        application_id: int,
-        revision_id: int | None,
+        application_id: UUID,
+        revision_id: UUID | None,
         input_hash: str,
         toolchain: dict[str, Any],
     ) -> ApplicationBuildRecord:
@@ -155,7 +155,7 @@ class ApplicationRepository:
         return build
 
     async def retry_failed_build(
-        self, application_id: int, build_id: int
+        self, application_id: UUID, build_id: UUID
     ) -> ApplicationBuildRecord | None:
         """复制当前失败构建的固定输入并排队重试，不提交调用方事务。"""
         runtime = await self.db.scalar(
@@ -200,97 +200,124 @@ class ApplicationRepository:
         await self.db.flush()
         return retried
 
-    async def claim_next_build(self, owner: str, lease_seconds: int) -> BuildClaim | None:
-        now = datetime.now(UTC)
-        candidates = await self.db.execute(
-            select(ApplicationBuildRecord.id, ApplicationRecord.workspace_id)
+    async def build_retry_delay(self, build_id: UUID) -> float | None:
+        """仅最新且尚未完成的构建需要等待当前租约或短时锁释放。"""
+        stmt = (
+            select(ApplicationBuildRecord)
             .join(
                 ApplicationRuntimeRecord,
-                and_(
-                    ApplicationRuntimeRecord.application_id == ApplicationBuildRecord.application_id,
-                    ApplicationRuntimeRecord.latest_build_id == ApplicationBuildRecord.id,
-                ),
+                ApplicationRuntimeRecord.latest_build_id == ApplicationBuildRecord.id,
             )
             .join(ApplicationRecord, ApplicationRecord.id == ApplicationBuildRecord.application_id)
             .where(
-                ApplicationBuildRecord.is_deleted.is_(False),
+                ApplicationBuildRecord.id == build_id,
+                ApplicationBuildRecord.status.in_(("queued", "running")),
+            )
+        )
+        build = await self.db.scalar(stmt)
+        if build is None:
+            return None
+        if build.lease_expires_at is None:
+            return 5.0
+        return max(1.0, (build.lease_expires_at - datetime.now(UTC)).total_seconds())
+
+    async def due_build_ids(self, min_age: timedelta, limit: int) -> list[UUID]:
+        """只补发超期未启动、租约已失效的最新构建，正常派发中的请求留给原消息。"""
+        stmt = (
+            select(ApplicationBuildRecord.id)
+            .join(
+                ApplicationRuntimeRecord,
+                ApplicationRuntimeRecord.latest_build_id == ApplicationBuildRecord.id,
+            )
+            .join(ApplicationRecord, ApplicationRecord.id == ApplicationBuildRecord.application_id)
+            .where(
                 or_(
-                    ApplicationBuildRecord.status == "queued",
+                    and_(
+                        ApplicationBuildRecord.status == "queued",
+                        ApplicationBuildRecord.created_at <= func.now() - min_age,
+                    ),
                     and_(
                         ApplicationBuildRecord.status == "running",
-                        ApplicationBuildRecord.lease_expires_at <= now,
+                        ApplicationBuildRecord.lease_expires_at <= func.now(),
                     ),
-                ),
+                )
             )
             .order_by(ApplicationBuildRecord.created_at, ApplicationBuildRecord.id)
-            .limit(20)
+            .limit(limit)
         )
-        for build_id, workspace_id in candidates:
-            runtime = await self.db.scalar(
-                select(ApplicationRuntimeRecord)
-                .where(ApplicationRuntimeRecord.latest_build_id == build_id)
-                .with_for_update(skip_locked=True)
-                .execution_options(populate_existing=True)
+        return list(await self.db.scalars(stmt))
+
+    async def claim_build(
+        self, owner: str, lease_seconds: int, build_id: UUID
+    ) -> BuildClaim | None:
+        # 先锁运行状态，再锁指定构建，保持与入队和收尾相同的锁顺序。
+        stmt = (
+            select(ApplicationRuntimeRecord, ApplicationRecord.workspace_id)
+            .join(ApplicationRecord, ApplicationRecord.id == ApplicationRuntimeRecord.application_id)
+            .where(ApplicationRuntimeRecord.latest_build_id == build_id)
+            .with_for_update(of=ApplicationRuntimeRecord, skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.db.execute(stmt)).first()
+        if row is None:
+            return None
+        runtime, workspace_id = row
+        locked_build = await self.db.scalar(
+            select(ApplicationBuildRecord)
+            .where(
+                ApplicationBuildRecord.application_id == runtime.application_id,
+                ApplicationBuildRecord.id == build_id,
+                ApplicationBuildRecord.is_deleted.is_(False),
             )
-            if runtime is None:
-                continue
-            locked_build = await self.db.scalar(
-                select(ApplicationBuildRecord)
-                .where(
-                    ApplicationBuildRecord.application_id == runtime.application_id,
-                    ApplicationBuildRecord.id == build_id,
-                    ApplicationBuildRecord.is_deleted.is_(False),
-                )
-                .with_for_update()
-                .execution_options(populate_existing=True)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if locked_build is None or locked_build.status not in ("queued", "running"):
+            return None
+        claim_time = datetime.now(UTC)
+        if (
+            locked_build.status == "running"
+            and locked_build.lease_expires_at is not None
+            and locked_build.lease_expires_at > claim_time
+        ):
+            return None
+        active_build = await self.db.scalar(
+            select(ApplicationBuildRecord.id)
+            .where(
+                ApplicationBuildRecord.application_id == locked_build.application_id,
+                ApplicationBuildRecord.id != build_id,
+                ApplicationBuildRecord.status == "running",
+                ApplicationBuildRecord.lease_expires_at > claim_time,
+                ApplicationBuildRecord.is_deleted.is_(False),
             )
-            if locked_build is None or locked_build.status not in ("queued", "running"):
-                continue
-            claim_time = datetime.now(UTC)
-            if (
-                locked_build.status == "running"
-                and locked_build.lease_expires_at is not None
-                and locked_build.lease_expires_at > claim_time
-            ):
-                continue
-            active_build = await self.db.scalar(
-                select(ApplicationBuildRecord.id)
-                .where(
-                    ApplicationBuildRecord.application_id == locked_build.application_id,
-                    ApplicationBuildRecord.id != build_id,
-                    ApplicationBuildRecord.status == "running",
-                    ApplicationBuildRecord.lease_expires_at > claim_time,
-                    ApplicationBuildRecord.is_deleted.is_(False),
-                )
-                .limit(1)
-                .with_for_update()
-            )
-            if active_build is not None:
-                continue
-            token = uuid4()
-            locked_build.status = "running"
-            locked_build.phase = "creating_sandbox"
-            locked_build.lease_owner = owner
-            locked_build.lease_token = token
-            locked_build.lease_expires_at = claim_time + timedelta(seconds=lease_seconds)
-            locked_build.started_at = locked_build.started_at or claim_time
-            locked_build.finished_at = None
-            locked_build.error_code = None
-            locked_build.error_message = None
-            runtime.status = "building"
-            runtime.phase = "creating_sandbox"
-            runtime.error_code = None
-            runtime.error_message = None
-            await self.db.flush()
-            return BuildClaim(
-                application_id=locked_build.application_id,
-                workspace_id=workspace_id,
-                build_id=locked_build.id,
-                revision_id=locked_build.revision_id,
-                token=token,
-                toolchain=dict(locked_build.toolchain),
-            )
-        return None
+            .limit(1)
+            .with_for_update()
+        )
+        if active_build is not None:
+            return None
+        token = uuid4()
+        locked_build.status = "running"
+        locked_build.phase = "creating_sandbox"
+        locked_build.lease_owner = owner
+        locked_build.lease_token = token
+        locked_build.lease_expires_at = claim_time + timedelta(seconds=lease_seconds)
+        locked_build.started_at = locked_build.started_at or claim_time
+        locked_build.finished_at = None
+        locked_build.error_code = None
+        locked_build.error_message = None
+        runtime.status = "building"
+        runtime.phase = "creating_sandbox"
+        runtime.error_code = None
+        runtime.error_message = None
+        await self.db.flush()
+        return BuildClaim(
+            application_id=locked_build.application_id,
+            workspace_id=workspace_id,
+            build_id=locked_build.id,
+            revision_id=locked_build.revision_id,
+            token=token,
+            toolchain=dict(locked_build.toolchain),
+        )
 
     async def update_build_phase(
         self, claim: BuildClaim, phase: str, lease_seconds: int
@@ -339,8 +366,8 @@ class ApplicationRepository:
     async def set_template_source(
         self, claim: BuildClaim, digest: str, key: str, size: int
     ) -> bool:
-        runtime = await self.db.scalar(
-            select(ApplicationRuntimeRecord)
+        await self.db.scalar(
+            select(ApplicationRuntimeRecord.application_id)
             .where(ApplicationRuntimeRecord.application_id == claim.application_id)
             .with_for_update()
         )
@@ -491,7 +518,7 @@ class ApplicationRepository:
         return len(released_build_ids)
 
     async def _add_frontend_artifact(
-        self, application_id: int, digest: str, key: str, size_bytes: int
+        self, application_id: UUID, digest: str, key: str, size_bytes: int
     ) -> ApplicationArtifactRecord:
         stmt = (
             insert(ApplicationArtifactRecord)
@@ -529,7 +556,7 @@ class ApplicationRepository:
         await self.db.flush()
         await self.db.refresh(application, ["updated_at"])
 
-    def _visible_applications(self, workspace_id: int, user_id: int) -> Select:
+    def _visible_applications(self, workspace_id: UUID, user_id: UUID) -> Select:
         draft = aliased(ApplicationDraftRevisionRecord)
         published = aliased(ApplicationDraftRevisionRecord)
         release_id = func.coalesce(
@@ -557,13 +584,13 @@ class ApplicationRepository:
 
     async def list_visible(
         self,
-        workspace_id: int,
-        user_id: int,
-        release_ids: list[int] | None,
+        workspace_id: UUID,
+        user_id: UUID,
+        release_ids: list[UUID] | None,
         *,
         offset: int,
         limit: int,
-    ) -> tuple[list[tuple[ApplicationRecord, int]], int]:
+    ) -> tuple[list[tuple[ApplicationRecord, UUID]], int]:
         stmt = self._visible_applications(workspace_id, user_id)
         if release_ids is not None:
             stmt = stmt.where(stmt.selected_columns.release_id.in_(release_ids))
@@ -573,8 +600,8 @@ class ApplicationRepository:
         return [(application, release_id) for application, release_id in rows], total or 0
 
     async def get_visible(
-        self, workspace_id: int, user_id: int, application_id: int
-    ) -> tuple[ApplicationRecord, int] | None:
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID
+    ) -> tuple[ApplicationRecord, UUID] | None:
         stmt = self._visible_applications(workspace_id, user_id)
         row = (
             await self.db.execute(stmt.where(ApplicationRecord.id == application_id))
@@ -582,7 +609,7 @@ class ApplicationRepository:
         return (row[0], row[1]) if row is not None else None
 
     async def get_development_target(
-        self, workspace_id: int, user_id: int, application_id: int, *, lock: bool = False
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, *, lock: bool = False
     ) -> ApplicationRecord | None:
         stmt = select(ApplicationRecord).where(
             ApplicationRecord.workspace_id == workspace_id,
@@ -594,7 +621,7 @@ class ApplicationRepository:
         return await self.db.scalar(stmt)
 
     async def get_revision(
-        self, application_id: int, revision_id: int | None
+        self, application_id: UUID, revision_id: UUID | None
     ) -> ApplicationDraftRevisionRecord | None:
         stmt = select(ApplicationDraftRevisionRecord).where(
             ApplicationDraftRevisionRecord.application_id == application_id,
@@ -603,7 +630,7 @@ class ApplicationRepository:
         return await self.db.scalar(stmt)
 
     async def list_revisions(
-        self, application_id: int, *, offset: int, limit: int
+        self, application_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[ApplicationDraftRevisionRecord], int]:
         stmt = select(ApplicationDraftRevisionRecord).where(
             ApplicationDraftRevisionRecord.application_id == application_id,
@@ -615,7 +642,7 @@ class ApplicationRepository:
         return list(records), total or 0
 
     async def get_source(
-        self, application_id: int, artifact_id: int
+        self, application_id: UUID, artifact_id: UUID
     ) -> ApplicationArtifactRecord | None:
         stmt = select(ApplicationArtifactRecord).where(
             ApplicationArtifactRecord.application_id == application_id,
@@ -625,7 +652,7 @@ class ApplicationRepository:
         return await self.db.scalar(stmt)
 
     async def find_source(
-        self, application_id: int, digest: str
+        self, application_id: UUID, digest: str
     ) -> ApplicationArtifactRecord | None:
         stmt = select(ApplicationArtifactRecord).where(
             ApplicationArtifactRecord.application_id == application_id,
@@ -635,7 +662,7 @@ class ApplicationRepository:
         return await self.db.scalar(stmt)
 
     async def add_source(
-        self, application_id: int, digest: str, key: str, size: int
+        self, application_id: UUID, digest: str, key: str, size: int
     ) -> ApplicationArtifactRecord:
         stmt = (
             insert(ApplicationArtifactRecord)

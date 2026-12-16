@@ -7,13 +7,19 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
-from ontology.snapshot import display_name, is_hidden_mapping_key, normalize_snapshot
+from ontology.snapshot import (
+    display_name,
+    is_hidden_mapping_key,
+    normalize_snapshot,
+    parse_snapshot_uuid,
+)
 
 
 @dataclass(frozen=True)
 class DatasetInfo:
-    id: int
+    id: UUID
     name: str
     kind: str
     columns: tuple[str, ...]
@@ -104,16 +110,18 @@ def mapping_views(
     return views
 
 
-def mapping_dataset_ids(snapshot: Mapping[str, Any]) -> set[int]:
+def mapping_dataset_ids(snapshot: Mapping[str, Any]) -> set[UUID]:
     normalized = normalize_snapshot(snapshot)
-    ids: set[int] = set()
+    ids: set[UUID] = set()
     for mapping in normalized["mappings"]:
-        if isinstance(mapping.get("curated_dataset_id"), int):
-            ids.add(mapping["curated_dataset_id"])
+        dataset_id = parse_snapshot_uuid(mapping.get("curated_dataset_id"))
+        if dataset_id is not None:
+            ids.add(dataset_id)
     for mapping in normalized["link_mappings"]:
         for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id"):
-            if isinstance(mapping.get(key), int):
-                ids.add(mapping[key])
+            dataset_id = parse_snapshot_uuid(mapping.get(key))
+            if dataset_id is not None:
+                ids.add(dataset_id)
     return ids
 
 
@@ -237,7 +245,7 @@ def _string_columns(mapping: Mapping[str, Any]) -> dict[str, str]:
 
 
 def mapping_issues(
-    snapshot: Mapping[str, Any], datasets: Mapping[int, DatasetInfo]
+    snapshot: Mapping[str, Any], datasets: Mapping[UUID, DatasetInfo]
 ) -> list[dict[str, Any]]:
     data = normalize_snapshot(snapshot)
     issues: list[dict[str, Any]] = []
@@ -260,8 +268,8 @@ def mapping_issues(
             )
             continue
         for mapping in mappings:
-            dataset_id = mapping.get("curated_dataset_id")
-            dataset = datasets.get(dataset_id) if isinstance(dataset_id, int) else None
+            dataset_id = parse_snapshot_uuid(mapping.get("curated_dataset_id"))
+            dataset = datasets.get(dataset_id) if dataset_id is not None else None
             label = {**mapping, "name": dataset.name if dataset else mapping.get("entity_class")}
             if dataset is None:
                 issues.append(
@@ -348,7 +356,7 @@ def mapping_issues(
     for mapping in data["link_mappings"]:
         for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id"):
             dataset_id = mapping.get(key)
-            if dataset_id is not None and dataset_id not in datasets:
+            if dataset_id is not None and parse_snapshot_uuid(dataset_id) not in datasets:
                 issues.append(
                     _issue(
                         "mapping_dataset_missing",
@@ -362,7 +370,7 @@ def mapping_issues(
 
 
 def mapping_warnings(
-    snapshot: Mapping[str, Any], datasets: Mapping[int, DatasetInfo]
+    snapshot: Mapping[str, Any], datasets: Mapping[UUID, DatasetInfo]
 ) -> list[dict[str, str]]:
     data = normalize_snapshot(snapshot)
     warnings: list[dict[str, str]] = []
@@ -377,8 +385,8 @@ def mapping_warnings(
             )
     optional_gaps = 0
     for mapping in data["mappings"]:
-        dataset_id = mapping.get("curated_dataset_id")
-        dataset = datasets.get(dataset_id) if isinstance(dataset_id, int) else None
+        dataset_id = parse_snapshot_uuid(mapping.get("curated_dataset_id"))
+        dataset = datasets.get(dataset_id) if dataset_id is not None else None
         if (
             dataset is not None
             and dataset.kind == "curated"

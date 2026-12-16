@@ -6,6 +6,7 @@ import zipfile
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid7
 
 import pytest
 from fastapi import FastAPI
@@ -20,6 +21,11 @@ from core.logging import _redact_application_preview_ticket, _redact_sensitive_a
 pytestmark = pytest.mark.anyio
 
 TEST_JWT_SECRET = "application-preview-tests-secret-key"
+WORKSPACE_ID = uuid7()
+USER_ID = uuid7()
+APPLICATION_ID = uuid7()
+BUILD_ID = uuid7()
+ARTIFACT_ID = uuid7()
 
 
 def preview_zip(*entries: tuple[str, str]) -> bytes:
@@ -106,7 +112,7 @@ async def test_authorize_preview_access_requires_owned_application_and_successfu
     monkeypatch.setattr(preview, "ApplicationRepository", FakeRepository)
 
     with pytest.raises(AgentException) as error:
-        await preview.authorize_preview_access(object(), 2, 3, 4, 5)
+        await preview.authorize_preview_access(object(), WORKSPACE_ID, USER_ID, APPLICATION_ID, BUILD_ID)
 
     assert error.value.error_code == "application_preview_not_ready"
 
@@ -115,8 +121,8 @@ async def test_authorize_preview_access_returns_immutable_artifact_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     artifact = SimpleNamespace(
-        id=7,
-        storage_key=f"application/workspace/2/preview/4/{'a' * 64}.zip",
+        id=ARTIFACT_ID,
+        storage_key=f"application/workspace/{WORKSPACE_ID}/preview/{APPLICATION_ID}/{'a' * 64}.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
@@ -127,26 +133,26 @@ async def test_authorize_preview_access_returns_immutable_artifact_metadata(
             pass
 
         async def get_development_target(self, workspace_id, user_id, application_id):
-            assert (workspace_id, user_id, application_id) == (2, 3, 4)
+            assert (workspace_id, user_id, application_id) == (WORKSPACE_ID, USER_ID, APPLICATION_ID)
             return object()
 
         async def get_build(self, application_id, build_id):
-            return SimpleNamespace(status="succeeded", output_artifact_id=7)
+            return SimpleNamespace(status="succeeded", output_artifact_id=ARTIFACT_ID)
 
         async def get_artifact(self, application_id, artifact_id, *, kind):
-            assert (application_id, artifact_id, kind) == (4, 7, "frontend")
+            assert (application_id, artifact_id, kind) == (APPLICATION_ID, ARTIFACT_ID, "frontend")
             return artifact
 
     monkeypatch.setattr(preview, "ApplicationRepository", FakeRepository)
 
-    result = await preview.authorize_preview_access(object(), 2, 3, 4, 5)
+    result = await preview.authorize_preview_access(object(), WORKSPACE_ID, USER_ID, APPLICATION_ID, BUILD_ID)
 
     assert result == preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
-        storage_key=f"application/workspace/2/preview/4/{'a' * 64}.zip",
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
+        storage_key=f"application/workspace/{WORKSPACE_ID}/preview/{APPLICATION_ID}/{'a' * 64}.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
@@ -158,10 +164,10 @@ async def test_read_preview_member_returns_only_valid_archive_member(
 ) -> None:
     data = preview_zip(("index.html", "<main>ready</main>"), ("assets/app.js", "export {};"))
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=len(data),
         content_hash=hashlib.sha256(data).hexdigest(),
@@ -185,10 +191,10 @@ async def test_read_preview_member_rejects_non_member_and_traversal(
 ) -> None:
     data = preview_zip(("index.html", "page"))
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=len(data),
         content_hash=hashlib.sha256(data).hexdigest(),
@@ -211,10 +217,10 @@ async def test_read_preview_member_can_fallback_to_entrypoint_for_spa_routes(
 ) -> None:
     data = preview_zip(("index.html", "<main>spa</main>"), ("assets/app.js", "export {};"))
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=len(data),
         content_hash=hashlib.sha256(data).hexdigest(),
@@ -238,10 +244,10 @@ async def test_read_preview_member_does_not_fallback_missing_static_assets(
 ) -> None:
     data = preview_zip(("index.html", "<main>spa</main>"))
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=len(data),
         content_hash=hashlib.sha256(data).hexdigest(),
@@ -264,10 +270,10 @@ async def test_read_preview_member_rejects_modified_artifact(
 ) -> None:
     data = preview_zip(("index.html", "page"))
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=len(data),
         content_hash="0" * 64,
@@ -290,25 +296,25 @@ async def test_preview_ticket_is_build_and_artifact_scoped(
 ) -> None:
     monkeypatch.setattr(preview.settings, "jwt_secret_key", TEST_JWT_SECRET)
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
     )
 
-    ticket, expires_at = preview.issue_preview_ticket(artifact, 3)
+    ticket, expires_at = preview.issue_preview_ticket(artifact, USER_ID)
 
     assert expires_at > datetime.now(UTC)
     assert preview.read_preview_ticket(ticket) == preview.PreviewTicket(
-        user_id=3,
-        workspace_id=2,
-        application_id=4,
-        build_id=5,
-        artifact_id=7,
+        user_id=USER_ID,
+        workspace_id=WORKSPACE_ID,
+        application_id=APPLICATION_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         expires_at=expires_at,
     )
 
@@ -318,26 +324,26 @@ async def test_preview_ticket_rejects_tampering_and_expiration(
 ) -> None:
     monkeypatch.setattr(preview.settings, "jwt_secret_key", TEST_JWT_SECRET)
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
     )
-    ticket, _ = preview.issue_preview_ticket(artifact, 3)
+    ticket, _ = preview.issue_preview_ticket(artifact, USER_ID)
     expired = preview.jwt.encode(
         {
             "iss": preview._PREVIEW_TICKET_ISSUER,
             "aud": preview._PREVIEW_TICKET_AUDIENCE,
             "typ": "application_preview",
-            "sub": "3",
-            "workspace_id": 2,
-            "application_id": 4,
-            "build_id": 5,
-            "artifact_id": 7,
+            "sub": str(USER_ID),
+            "workspace_id": str(WORKSPACE_ID),
+            "application_id": str(APPLICATION_ID),
+            "build_id": str(BUILD_ID),
+            "artifact_id": str(ARTIFACT_ID),
             "iat": 1,
             "exp": 2,
         },
@@ -362,11 +368,11 @@ async def test_preview_ticket_rejects_invalid_claim_types(
         "iss": preview._PREVIEW_TICKET_ISSUER,
         "aud": preview._PREVIEW_TICKET_AUDIENCE,
         "typ": "application_preview",
-        "sub": "3",
-        "workspace_id": "2",
-        "application_id": 4,
-        "build_id": 5,
-        "artifact_id": 7,
+        "sub": str(USER_ID),
+        "workspace_id": 2,
+        "application_id": str(APPLICATION_ID),
+        "build_id": str(BUILD_ID),
+        "artifact_id": str(ARTIFACT_ID),
         "iat": int(datetime.now(UTC).timestamp()),
         "exp": int(datetime.now(UTC).timestamp()) + 60,
     }
@@ -387,16 +393,16 @@ async def test_resolve_preview_ticket_rechecks_user_membership_and_developer_acc
 ) -> None:
     monkeypatch.setattr(preview.settings, "jwt_secret_key", TEST_JWT_SECRET)
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
     )
-    ticket, _ = preview.issue_preview_ticket(artifact, 3)
+    ticket, _ = preview.issue_preview_ticket(artifact, USER_ID)
     authenticate = AsyncMock()
     check_permission = AsyncMock()
     authorize = AsyncMock(return_value=artifact)
@@ -408,9 +414,9 @@ async def test_resolve_preview_ticket_rechecks_user_membership_and_developer_acc
     resolved = await preview.resolve_preview_ticket(db, ticket)
 
     assert resolved == artifact
-    authenticate.assert_awaited_once_with(db, 3)
-    check_permission.assert_awaited_once_with(2, 3, preview.Permission.APPLICATION_READ)
-    authorize.assert_awaited_once_with(db, 2, 3, 4, 5)
+    authenticate.assert_awaited_once_with(db, USER_ID)
+    check_permission.assert_awaited_once_with(WORKSPACE_ID, USER_ID, preview.Permission.APPLICATION_READ)
+    authorize.assert_awaited_once_with(db, WORKSPACE_ID, USER_ID, APPLICATION_ID, BUILD_ID)
 
 
 async def test_resolve_preview_ticket_rejects_revoked_permission(
@@ -418,16 +424,16 @@ async def test_resolve_preview_ticket_rejects_revoked_permission(
 ) -> None:
     monkeypatch.setattr(preview.settings, "jwt_secret_key", TEST_JWT_SECRET)
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
     )
-    ticket, _ = preview.issue_preview_ticket(artifact, 3)
+    ticket, _ = preview.issue_preview_ticket(artifact, USER_ID)
     monkeypatch.setattr("auth.service.authenticate", AsyncMock())
     monkeypatch.setattr(
         preview.AuthorizationService,
@@ -450,10 +456,10 @@ async def test_preview_url_returns_same_origin_path_and_short_lived_ticket(
 ) -> None:
     monkeypatch.setattr(preview.settings, "jwt_secret_key", TEST_JWT_SECRET)
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=120,
         content_hash="a" * 64,
@@ -468,10 +474,10 @@ async def test_preview_url_returns_same_origin_path_and_short_lived_ticket(
         yield object()
 
     async def current_user():
-        return SimpleNamespace(id=3)
+        return SimpleNamespace(id=USER_ID)
 
     async def workspace_id():
-        return 2
+        return WORKSPACE_ID
 
     app.dependency_overrides[get_db] = database
     app.dependency_overrides[get_current_active_user] = current_user
@@ -479,7 +485,7 @@ async def test_preview_url_returns_same_origin_path_and_short_lived_ticket(
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         response = await client.post(
-            "/api/applications/4/builds/5/preview-url",
+            f"/api/applications/{APPLICATION_ID}/builds/{BUILD_ID}/preview-url",
             headers={"Authorization": "Bearer ignored-by-test"},
         )
 
@@ -515,17 +521,17 @@ async def test_preview_url_rejects_unfinished_build(
         yield object()
 
     async def current_user():
-        return SimpleNamespace(id=3)
+        return SimpleNamespace(id=USER_ID)
 
     async def workspace_id():
-        return 2
+        return WORKSPACE_ID
 
     app.dependency_overrides[get_db] = database
     app.dependency_overrides[get_current_active_user] = current_user
     app.dependency_overrides[get_current_workspace_id] = workspace_id
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-        response = await client.post("/api/applications/4/builds/5/preview-url")
+        response = await client.post(f"/api/applications/{APPLICATION_ID}/builds/{BUILD_ID}/preview-url")
 
     assert response.status_code == 409
     assert response.json()["error"]["error_code"] == "application_preview_not_ready"
@@ -554,10 +560,10 @@ async def test_preview_file_route_serves_build_files_with_isolation_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=120,
         content_hash="a" * 64,
@@ -581,10 +587,10 @@ async def test_preview_file_route_serves_build_files_with_isolation_headers(
         yield object()
 
     async def current_user():
-        return SimpleNamespace(id=3)
+        return SimpleNamespace(id=USER_ID)
 
     async def workspace_id():
-        return 2
+        return WORKSPACE_ID
 
     app.dependency_overrides[get_db] = database
     app.dependency_overrides[get_current_active_user] = current_user
@@ -609,10 +615,10 @@ async def test_preview_file_route_enables_fallback_for_html_navigation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     artifact = preview.PreviewArtifact(
-        application_id=4,
-        workspace_id=2,
-        build_id=5,
-        artifact_id=7,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
+        build_id=BUILD_ID,
+        artifact_id=ARTIFACT_ID,
         storage_key="preview.zip",
         size_bytes=120,
         content_hash="a" * 64,

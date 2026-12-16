@@ -1,7 +1,7 @@
 """业务权限判定及角色管理，成员和工作区状态由工作区域提供。"""
 
 from collections.abc import Collection
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,35 +38,35 @@ class AuthorizationService:
         self.repo = AuthorizationRepository(db)
 
     async def allows_member(
-        self, workspace_id: int, member_id: int, permission: Permission
+        self, workspace_id: UUID, member_id: UUID, permission: Permission
     ) -> bool:
         """在调用方已验证有效成员身份时，直接按该成员的角色判定。"""
         grants = await self.repo.grants(workspace_id, member_id)
         return allows(workspace_id, member_id, permission, grants)
 
-    async def allowed(self, workspace_id: int, user_id: int, permission: Permission) -> bool:
+    async def allowed(self, workspace_id: UUID, user_id: UUID, permission: Permission) -> bool:
         """成员状态由所属域校验，合法成员没有匹配的权限时返回 False。"""
         from workspace.service import WorkspaceService
 
         member = await WorkspaceService(self.db).require_active_membership(workspace_id, user_id)
         return await self.allows_member(workspace_id, member.id, permission)
 
-    async def require(self, workspace_id: int, user_id: int, permission: Permission) -> None:
+    async def require(self, workspace_id: UUID, user_id: UUID, permission: Permission) -> None:
         if not await self.allowed(workspace_id, user_id, permission):
             raise AgentException.message(
                 "缺少工作区业务权限", {"permission": permission.value}, status_code=403
             )
 
     async def permissions_by_role(
-        self, assignments: dict[int, list[RoleSummary]]
-    ) -> dict[int, list[str]]:
-        role_ids: set[int] = set()
+        self, assignments: dict[UUID, list[RoleSummary]]
+    ) -> dict[UUID, list[str]]:
+        role_ids: set[UUID] = set()
         for roles in assignments.values():
             role_ids.update(role.id for role in roles)
         codes = await self.repo.role_codes(role_ids)
         return {key: [code for code in values if code in Permission] for key, values in codes.items()}
 
-    async def member_roles(self, member_ids: Collection[int]) -> dict[int, list[RoleSummary]]:
+    async def member_roles(self, member_ids: Collection[UUID]) -> dict[UUID, list[RoleSummary]]:
         """供工作区域在校验成员范围后批量拼接角色摘要。"""
         roles = await self.repo.member_roles(member_ids)
         return {
@@ -74,7 +74,7 @@ class AuthorizationService:
             for member_id, assigned in roles.items()
         }
 
-    async def initialize_admin(self, workspace_id: int, member_id: int, user_id: int) -> None:
+    async def initialize_admin(self, workspace_id: UUID, member_id: UUID, user_id: UUID) -> None:
         """仅供新建工作区，同事务内为创建者分配系统 Admin。"""
         permissions = await self.repo.permissions()
         permission_ids = {row.id for row in permissions if row.code in Permission}
@@ -92,14 +92,18 @@ class AuthorizationService:
         await self.repo.replace_role_permissions(role.id, permission_ids)
         await self.repo.replace_member_roles(workspace_id, member_id, {role.id}, user_id)
 
-    async def list_permissions(self, workspace_id: int, actor_id: int) -> list[PermissionResponse]:
+    async def list_permissions(
+        self,
+        workspace_id: UUID,
+        actor_id: UUID,
+    ) -> list[PermissionResponse]:
         await self.require(workspace_id, actor_id, Permission.ROLE_MANAGE)
         rows = await self.repo.permissions()
         return [
             PermissionResponse.model_validate(row) for row in rows if row.code in Permission
         ]
 
-    async def list_roles(self, workspace_id: int, actor_id: int) -> list[RoleResponse]:
+    async def list_roles(self, workspace_id: UUID, actor_id: UUID) -> list[RoleResponse]:
         await self.require(workspace_id, actor_id, Permission.ROLE_MANAGE)
         roles = await self.repo.roles(workspace_id)
         by_role = await self.repo.role_codes({role.id for role in roles})
@@ -109,7 +113,7 @@ class AuthorizationService:
         ]
 
     async def create_role(
-        self, workspace_id: int, actor_id: int, payload: RoleCreateRequest
+        self, workspace_id: UUID, actor_id: UUID, payload: RoleCreateRequest
     ) -> RoleResponse:
         await self._lock_role_management(workspace_id, actor_id)
         if payload.name.casefold() == ADMIN_ROLE_CODE:
@@ -132,7 +136,7 @@ class AuthorizationService:
         return _role_response(role, set(payload.permission_codes))
 
     async def update_role(
-        self, workspace_id: int, actor_id: int, role_id: int, payload: RoleUpdateRequest
+        self, workspace_id: UUID, actor_id: UUID, role_id: UUID, payload: RoleUpdateRequest
     ) -> RoleResponse:
         await self._lock_role_management(workspace_id, actor_id)
         role = await self._editable_role(workspace_id, role_id)
@@ -148,13 +152,13 @@ class AuthorizationService:
             await self.repo.replace_role_permissions(role.id, permission_ids)
         return _role_response(role, set(payload.permission_codes))
 
-    async def delete_role(self, workspace_id: int, actor_id: int, role_id: int) -> None:
+    async def delete_role(self, workspace_id: UUID, actor_id: UUID, role_id: UUID) -> None:
         await self._lock_role_management(workspace_id, actor_id)
         role = await self._editable_role(workspace_id, role_id)
         await self.repo.delete_role(role)
 
     async def replace_member_roles(
-        self, workspace_id: int, member_id: int, actor_id: int, role_ids: Collection[int]
+        self, workspace_id: UUID, member_id: UUID, actor_id: UUID, role_ids: Collection[UUID]
     ) -> list[RoleSummary]:
         """调用方持有工作区锁，并已在锁内校验操作者和目标成员。"""
         roles = [role for role in await self.repo.roles(workspace_id) if role.id in role_ids]
@@ -166,10 +170,10 @@ class AuthorizationService:
         await self.repo.replace_member_roles(workspace_id, member_id, set(role_ids), actor_id)
         return [RoleSummary.model_validate(role) for role in roles]
 
-    async def is_admin_member(self, workspace_id: int, member_id: int) -> bool:
+    async def is_admin_member(self, workspace_id: UUID, member_id: UUID) -> bool:
         return member_id in await self.repo.admin_member_ids(workspace_id)
 
-    async def ensure_other_admin(self, workspace_id: int, member_id: int) -> None:
+    async def ensure_other_admin(self, workspace_id: UUID, member_id: UUID) -> None:
         """调用方持有工作区锁。撤销 Admin 时须有另一位已加入且账号有效的管理员。"""
         from workspace.service import WorkspaceService
 
@@ -180,11 +184,11 @@ class AuthorizationService:
         if not await WorkspaceService(self.db).has_active_members(workspace_id, other_ids):
             raise AgentException.message("工作区必须保留至少一位有效管理员", status_code=409)
 
-    async def clear_member_roles(self, workspace_id: int, member_id: int, actor_id: int) -> None:
+    async def clear_member_roles(self, workspace_id: UUID, member_id: UUID, actor_id: UUID) -> None:
         """移除成员时同步清理分配，旧成员记录被重新邀请时不会继承原授权。"""
         await self.repo.replace_member_roles(workspace_id, member_id, set(), actor_id)
 
-    async def _lock_role_management(self, workspace_id: int, actor_id: int) -> None:
+    async def _lock_role_management(self, workspace_id: UUID, actor_id: UUID) -> None:
         from workspace.service import WorkspaceService
 
         # 先验证同租户权限，再取锁并重新判定，避免角色并发撤销后继续写入。
@@ -192,7 +196,7 @@ class AuthorizationService:
         await WorkspaceService(self.db).lock_for_authorization(workspace_id)
         await self.require(workspace_id, actor_id, Permission.ROLE_MANAGE)
 
-    async def _editable_role(self, workspace_id: int, role_id: int) -> RoleRecord:
+    async def _editable_role(self, workspace_id: UUID, role_id: UUID) -> RoleRecord:
         role = await self.repo.role(workspace_id, role_id)
         if role is None:
             raise AgentException.message("角色不存在", status_code=404)
@@ -200,7 +204,7 @@ class AuthorizationService:
             raise AgentException.message("系统 Admin 角色不可编辑或删除", status_code=403)
         return role
 
-    async def _delegable_ids(self, codes: list[str]) -> set[int]:
+    async def _delegable_ids(self, codes: list[str]) -> set[UUID]:
         requested = set(codes)
         rows = await self.repo.permissions()
         by_code = {row.code: row for row in rows if row.code in Permission}

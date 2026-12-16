@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, get_agent_service, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, get_agent_service
 from core.responses import ApiResponse, ok
 from core.sse import sse_response
 from harness.app.agent_service import AgentService
@@ -29,7 +29,7 @@ AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
     response_model=ApiResponse[PendingInteractionResponse | None],
 )
 async def get_pending_interaction(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -46,7 +46,7 @@ async def get_pending_interaction(
     summary="提交人工交互的决定并跟随Agent接着执行",
 )
 async def resolve_interaction(
-    session_id: int,
+    session_id: UUID,
     request_id: UUID,
     payload: InteractionResolutionRequest,
     current_user: CurrentUser,
@@ -89,7 +89,7 @@ async def resolve_interaction(
     response_model=ApiResponse[SuspensionCancelResponse],
 )
 async def cancel_interaction(
-    session_id: int,
+    session_id: UUID,
     suspension_id: UUID,
     request: Request,
     current_user: CurrentUser,

@@ -2,12 +2,12 @@
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.projection import object_label
@@ -17,13 +17,13 @@ from ontology_runtime.repository import OntologyRuntimeRepository
 
 @dataclass(frozen=True)
 class ProjectionRows:
-    ontology_id: int
-    release_id: int | None
+    ontology_id: UUID
+    release_id: UUID | None
     nodes: tuple[dict[str, Any], ...]
     edges: tuple[dict[str, Any], ...]
 
 
-async def read_projection_rows(db: AsyncSession, ontology_id: int) -> ProjectionRows:
+async def read_projection_rows(db: AsyncSession, ontology_id: UUID) -> ProjectionRows:
     ontologies = OntologyService(db)
     ontology = await ontologies.get_ontology_by_id(ontology_id)
     release = await ontologies.current_release(ontology)
@@ -67,13 +67,13 @@ async def read_projection_rows(db: AsyncSession, ontology_id: int) -> Projection
     return ProjectionRows(ontology.id, release.id, nodes, edges)
 
 
-async def set_projection_status(db: AsyncSession, ontology_id: int, status: str, error: str | None) -> None:
+async def set_projection_status(db: AsyncSession, ontology_id: UUID, status: str, error: str | None) -> None:
     ontology = await OntologyService(db).get_ontology_by_id(ontology_id, for_update=True)
     ontology.projection_status = status
     ontology.projection_error = error[:2000] if error else None
 
 
-async def begin_resync(db: AsyncSession, workspace_id: int, ontology_id: int, user_id: int) -> None:
+async def begin_resync(db: AsyncSession, workspace_id: UUID, ontology_id: UUID, user_id: UUID) -> None:
     """工作区管理员手动重建：置为 projecting 作围栏。"""
     await AuthorizationService(db).require(workspace_id, user_id, Permission.ONTOLOGY_MANAGE)
     ontology = await OntologyService(db).get_ontology(workspace_id, ontology_id, for_update=True)
@@ -83,8 +83,8 @@ async def begin_resync(db: AsyncSession, workspace_id: int, ontology_id: int, us
 
 
 async def check_projection(
-    db: AsyncSession, workspace_id: int, ontology_id: int, admin_user_id: int | None = None
-) -> int:
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, admin_user_id: UUID | None = None
+) -> UUID:
     """/graph 接口的前置检查：投影就绪才可查；admin_user_id 给出时还要求工作区管理员。"""
     if admin_user_id is not None:
         await AuthorizationService(db).require(

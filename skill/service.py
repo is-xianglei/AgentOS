@@ -1,14 +1,13 @@
 from dataclasses import dataclass
 from typing import Any, Literal
+from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from core.errors import AgentException
-from skill.models import SkillRecord
 from skill.bundle import (
     ENCODING_UTF8,
     SKILL_MD,
@@ -19,9 +18,9 @@ from skill.bundle import (
     decode_file,
     normalize_relative_path,
 )
+from skill.models import SkillRecord
 from skill.repository import SkillRepository
 from skill.schemas import SkillDetailResponse, SkillResourceItem, SkillResponse
-
 
 
 @dataclass(frozen=True)
@@ -85,7 +84,7 @@ class SkillInstallDecision:
 
     name: str
     action: SkillInstallAction
-    skill_id: int | None
+    skill_id: UUID | None
 
 
 class SkillService:
@@ -99,7 +98,7 @@ class SkillService:
         self.db = db
         self.repo = SkillRepository(db)
 
-    async def require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+    async def require_write_access(self, workspace_id: UUID, actor_user_id: UUID) -> None:
         """写操作要求技能维护权限；上传在解析 zip 之前先过这一关。"""
         await AuthorizationService(self.db).require(
             workspace_id, actor_user_id, Permission.SKILL_WRITE
@@ -107,9 +106,9 @@ class SkillService:
 
     async def require_writable_skill(
         self,
-        workspace_id: int,
-        skill_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
+        actor_user_id: UUID,
     ) -> SkillRecord:
         """zip 覆盖的前置校验：写权限，再确认 skill 存在；通过后动作层才解析 zip。"""
         await self.require_write_access(workspace_id, actor_user_id)
@@ -117,8 +116,8 @@ class SkillService:
 
     async def prepare_fields_create(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         *,
         name: str,
         description: str,
@@ -134,9 +133,9 @@ class SkillService:
 
     async def prepare_fields_update(
         self,
-        workspace_id: int,
-        skill_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
+        actor_user_id: UUID,
         *,
         name: str | None,
         description: str,
@@ -164,8 +163,8 @@ class SkillService:
 
     async def create_bundle(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         bundle: SkillBundle,
     ) -> SkillRecord:
         """用动作层解析好的 bundle 新建 skill（zip 上传与 JSON 新建）；同名有效记录返回 409，同名软删记录原地复活。"""
@@ -174,9 +173,9 @@ class SkillService:
 
     async def update_bundle(
         self,
-        workspace_id: int,
-        skill_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
+        actor_user_id: UUID,
         bundle: SkillBundle,
         *,
         base_hash: str | None | _AnyContent,
@@ -201,8 +200,8 @@ class SkillService:
 
     async def _create(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         bundle: SkillBundle,
     ) -> SkillRecord:
         """新建 skill：同名有效记录报 409，同名软删记录由 save 原地复活。"""
@@ -218,8 +217,8 @@ class SkillService:
 
     async def _update(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         record: SkillRecord,
         bundle: SkillBundle,
     ) -> SkillRecord:
@@ -230,8 +229,8 @@ class SkillService:
 
     async def _save_bundle(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         bundle: SkillBundle,
         record: SkillRecord | None,
     ) -> SkillRecord:
@@ -251,9 +250,9 @@ class SkillService:
 
     async def set_enabled(
         self,
-        workspace_id: int,
-        skill_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
+        actor_user_id: UUID,
         enabled: bool,
     ) -> SkillRecord:
         """启用或禁用;agent 绑定保留,禁用期间由运行时过滤,重新启用后原绑定直接生效。"""
@@ -265,8 +264,8 @@ class SkillService:
 
     async def get_catalog(
         self,
-        workspace_id: int,
-        skill_ids: list[int] | None = None,
+        workspace_id: UUID,
+        skill_ids: list[UUID] | None = None,
     ) -> str:
         """渲染供发现用的 catalog 文本,只列已启用 skill;每行 `- {name}: {description}`。"""
         records = await self.repo.list_enabled(workspace_id, skill_ids)
@@ -274,11 +273,11 @@ class SkillService:
             return "(当前没有可用的 skill)"
         return "\n".join(f"- {r.name}: {r.description}" for r in records)
 
-    async def list_skills(self, workspace_id: int) -> list[SkillRecord]:
+    async def list_skills(self, workspace_id: UUID) -> list[SkillRecord]:
         """列表接口:全部未软删 skill(含禁用),按创建时间倒序。"""
         return await self.repo.list_all(workspace_id)
 
-    async def get_source(self, workspace_id: int, skill_id: int) -> SkillSource:
+    async def get_source(self, workspace_id: UUID, skill_id: UUID) -> SkillSource:
         """取 skill 原文供动作层解析与导出；禁用的 skill 同样可取。"""
         record = await self._require_skill(workspace_id, skill_id)
         return SkillSource(
@@ -289,8 +288,8 @@ class SkillService:
 
     async def get_detail(
         self,
-        workspace_id: int,
-        skill_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
         parses: SkillMdParses,
         mimes: SkillMimes,
     ) -> SkillDetailResponse:
@@ -322,19 +321,19 @@ class SkillService:
             body=parses.parse(record.content).body,
         )
 
-    async def get_enabled_content(self, workspace_id: int, name: str) -> str:
+    async def get_enabled_content(self, workspace_id: UUID, name: str) -> str:
         """取已启用 skill 的 SKILL.md 原文；正文由动作层解析剥离 frontmatter。"""
         skill = await self._require_enabled_skill(workspace_id, name)
         return skill.content
 
-    async def list_resources(self, workspace_id: int, name: str) -> list[SkillResourceFile]:
+    async def list_resources(self, workspace_id: UUID, name: str) -> list[SkillResourceFile]:
         """运行时列出已启用 skill 的附属文件清单，不含 SKILL.md 本身。"""
         record = await self._require_enabled_skill(workspace_id, name)
         return _resource_files(record.extra_files)
 
     async def read_resource(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         relative_path: str,
     ) -> SkillResource:
@@ -368,7 +367,7 @@ class SkillService:
 
     async def get_script_source(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         relative_path: str,
     ) -> SkillSource:
@@ -384,9 +383,9 @@ class SkillService:
 
     async def require_bindable_skill_ids(
         self,
-        workspace_id: int,
-        skill_ids: list[int],
-    ) -> list[int]:
+        workspace_id: UUID,
+        skill_ids: list[UUID],
+    ) -> list[UUID]:
         """校验Skill均属于当前工作区且未删除，返回去重后的ID；允许绑定已禁用的Skill。"""
         normalized = list(dict.fromkeys(skill_ids))
         await self._require_records_by_ids(workspace_id, normalized)
@@ -394,8 +393,8 @@ class SkillService:
 
     async def get_enabled_names_by_ids(
         self,
-        workspace_id: int,
-        skill_ids: list[int],
+        workspace_id: UUID,
+        skill_ids: list[UUID],
     ) -> tuple[str, ...]:
         """按绑定顺序返回已启用Skill的名称；禁用的被过滤，保证运行时可调用集合不含禁用Skill。"""
         normalized = list(dict.fromkeys(skill_ids))
@@ -403,7 +402,7 @@ class SkillService:
         enabled = {record.id: record.name for record in records if record.is_enabled}
         return tuple(enabled[skill_id] for skill_id in normalized if skill_id in enabled)
 
-    async def build_snapshot(self, workspace_id: int, skill_id: int) -> dict[str, Any]:
+    async def build_snapshot(self, workspace_id: UUID, skill_id: UUID) -> dict[str, Any]:
         """生成 Skill 快照，字段与 SkillBundle 一致；已禁用的也能生成，不含 ID 和启用状态。"""
         record = await self._require_skill(workspace_id, skill_id)
         extra_files: dict[str, dict[str, str]] = {}
@@ -419,7 +418,7 @@ class SkillService:
 
     async def preview_install_from_snapshot(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         snapshot: dict[str, Any],
         parses: SkillMdParses,
     ) -> SkillInstallDecision:
@@ -433,8 +432,8 @@ class SkillService:
 
     async def install_from_snapshot(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         snapshot: dict[str, Any],
         parses: SkillMdParses,
     ) -> SkillInstallDecision:
@@ -462,9 +461,9 @@ class SkillService:
 
     async def overwrite_from_snapshot(
         self,
-        workspace_id: int,
-        skill_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
+        actor_user_id: UUID,
         snapshot: dict[str, Any],
         parses: SkillMdParses,
     ) -> SkillRecord:
@@ -480,15 +479,15 @@ class SkillService:
             )
         return await self._update(workspace_id, actor_user_id, record, bundle)
 
-    async def filter_existing_ids(self, workspace_id: int, skill_ids: list[int]) -> set[int]:
+    async def filter_existing_ids(self, workspace_id: UUID, skill_ids: list[UUID]) -> set[UUID]:
         """返回其中仍存在（未软删除）的 Skill ID，已禁用的也算存在；不存在的不报错。"""
         records = await self.repo.list_by_ids(workspace_id, list(dict.fromkeys(skill_ids)))
-        existing_ids: set[int] = set()
+        existing_ids: set[UUID] = set()
         for record in records:
             existing_ids.add(record.id)
         return existing_ids
 
-    async def filter_existing_ids_across_workspaces(self, skill_ids: list[int]) -> set[int]:
+    async def filter_existing_ids_across_workspaces(self, skill_ids: list[UUID]) -> set[UUID]:
         """不限工作区，返回其中仍存在（未软删除）的 Skill ID，已禁用的也算存在。
 
         供市场统计安装次数：安装记录分布在各个工作区，要一次批量确认装出来的 Skill 还在。
@@ -498,9 +497,9 @@ class SkillService:
 
     async def delete_skill(
         self,
-        workspace_id: int,
-        skill_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
+        actor_user_id: UUID,
     ) -> bool:
         """软删除并清理市场安装关联和 agent 绑定;记录不存在或属于别的工作区时返回 False。"""
         await self.require_write_access(workspace_id, actor_user_id)
@@ -524,8 +523,8 @@ class SkillService:
 
     async def _require_records_by_ids(
         self,
-        workspace_id: int,
-        skill_ids: list[int],
+        workspace_id: UUID,
+        skill_ids: list[UUID],
     ) -> list[SkillRecord]:
         records = await self.repo.list_by_ids(workspace_id, skill_ids)
         existing_ids = {record.id for record in records}
@@ -538,14 +537,14 @@ class SkillService:
             )
         return records
 
-    async def _require_skill(self, workspace_id: int, skill_id: int) -> SkillRecord:
+    async def _require_skill(self, workspace_id: UUID, skill_id: UUID) -> SkillRecord:
         """HTTP 管理入口:别的工作区的 ID 与不存在报同一条 404,不泄露存在性。"""
         record = await self.repo.get_by_id(workspace_id, skill_id)
         if record is None:
             raise AgentException.message(f"skill 不存在: {skill_id}", status_code=404)
         return record
 
-    async def _require_enabled_skill(self, workspace_id: int, name: str) -> SkillRecord:
+    async def _require_enabled_skill(self, workspace_id: UUID, name: str) -> SkillRecord:
         """运行时入口:禁用与不存在对模型同样不可见,统一报同一条错误。"""
         record = await self.repo.get_by_name(workspace_id, name)
         if record is None or not record.is_enabled:
@@ -612,17 +611,21 @@ def _resource_files(extra_files: dict[str, dict[str, str]]) -> list[SkillResourc
 # ---------- 读取操作：Skill 系列工具经 ToolContext.read 执行 ----------
 
 
-async def read_enabled_skill_content(db: AsyncSession, workspace_id: int, name: str) -> str:
+async def read_enabled_skill_content(db: AsyncSession, workspace_id: UUID, name: str) -> str:
     return await SkillService(db).get_enabled_content(workspace_id, name)
 
 
-async def read_skill_resources(db: AsyncSession, workspace_id: int, name: str) -> list[SkillResourceFile]:
+async def read_skill_resources(
+    db: AsyncSession,
+    workspace_id: UUID,
+    name: str,
+) -> list[SkillResourceFile]:
     return await SkillService(db).list_resources(workspace_id, name)
 
 
 async def read_skill_resource(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     name: str,
     relative_path: str,
 ) -> SkillResource:
@@ -631,7 +634,7 @@ async def read_skill_resource(
 
 async def read_script_source(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     name: str,
     relative_path: str,
 ) -> SkillSource:
@@ -642,18 +645,23 @@ async def read_script_source(
 # 上传与 JSON 写入夹着动作层的解析（YAML、zip），拆成「读取操作前置校验 → 动作层解析 → 写入操作」，报错先后不变。
 
 
-async def check_write_access(db: AsyncSession, workspace_id: int, actor_user_id: int) -> None:
+async def check_write_access(db: AsyncSession, workspace_id: UUID, actor_user_id: UUID) -> None:
     await SkillService(db).require_write_access(workspace_id, actor_user_id)
 
 
-async def check_writable_skill(db: AsyncSession, workspace_id: int, skill_id: int, actor_user_id: int) -> None:
+async def check_writable_skill(
+    db: AsyncSession,
+    workspace_id: UUID,
+    skill_id: UUID,
+    actor_user_id: UUID,
+) -> None:
     await SkillService(db).require_writable_skill(workspace_id, skill_id, actor_user_id)
 
 
 async def prepare_fields_create(
     db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     fields: dict[str, Any],
 ) -> dict[str, Any]:
     """JSON 新建的前置：校验写权限，给出要拼进 SKILL.md 的 frontmatter。fields 不含正文。"""
@@ -662,9 +670,9 @@ async def prepare_fields_create(
 
 async def prepare_fields_update(
     db: AsyncSession,
-    workspace_id: int,
-    skill_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    skill_id: UUID,
+    actor_user_id: UUID,
     fields: dict[str, Any],
 ) -> SkillFieldsDraft:
     """JSON 更新的前置：合并出 frontmatter 并带上所依据的内容哈希。fields 不含正文。"""
@@ -672,7 +680,7 @@ async def prepare_fields_update(
 
 
 async def create_skill(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, bundle: SkillBundle
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, bundle: SkillBundle
 ) -> SkillResponse:
     record = await SkillService(db).create_bundle(workspace_id, actor_user_id, bundle)
     return SkillResponse.model_validate(record)
@@ -680,9 +688,9 @@ async def create_skill(
 
 async def update_skill(
     db: AsyncSession,
-    workspace_id: int,
-    skill_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    skill_id: UUID,
+    actor_user_id: UUID,
     bundle: SkillBundle,
     base_hash: str | None,
 ) -> SkillResponse:
@@ -694,7 +702,7 @@ async def update_skill(
 
 
 async def replace_skill(
-    db: AsyncSession, workspace_id: int, skill_id: int, actor_user_id: int, bundle: SkillBundle
+    db: AsyncSession, workspace_id: UUID, skill_id: UUID, actor_user_id: UUID, bundle: SkillBundle
 ) -> SkillResponse:
     """zip 整份覆盖：不依据原内容。"""
     record = await SkillService(db).update_bundle(
@@ -703,32 +711,37 @@ async def replace_skill(
     return SkillResponse.model_validate(record)
 
 
-async def read_skill_source(db: AsyncSession, workspace_id: int, skill_id: int) -> SkillSource:
+async def read_skill_source(db: AsyncSession, workspace_id: UUID, skill_id: UUID) -> SkillSource:
     return await SkillService(db).get_source(workspace_id, skill_id)
 
 
 async def read_skill_detail(
     db: AsyncSession,
-    workspace_id: int,
-    skill_id: int,
+    workspace_id: UUID,
+    skill_id: UUID,
     parses: SkillMdParses,
     mimes: SkillMimes,
 ) -> SkillDetailResponse:
     return await SkillService(db).get_detail(workspace_id, skill_id, parses, mimes)
 
 
-async def list_skills(db: AsyncSession, workspace_id: int) -> list[SkillResponse]:
+async def list_skills(db: AsyncSession, workspace_id: UUID) -> list[SkillResponse]:
     records = await SkillService(db).list_skills(workspace_id)
     return [SkillResponse.model_validate(record) for record in records]
 
 
 async def set_skill_enabled(
-    db: AsyncSession, workspace_id: int, skill_id: int, actor_user_id: int, enabled: bool
+    db: AsyncSession, workspace_id: UUID, skill_id: UUID, actor_user_id: UUID, enabled: bool
 ) -> SkillResponse:
     record = await SkillService(db).set_enabled(workspace_id, skill_id, actor_user_id, enabled)
     return SkillResponse.model_validate(record)
 
 
-async def delete_skill(db: AsyncSession, workspace_id: int, skill_id: int, actor_user_id: int) -> bool:
+async def delete_skill(
+    db: AsyncSession,
+    workspace_id: UUID,
+    skill_id: UUID,
+    actor_user_id: UUID,
+) -> bool:
     """软删除并清理市场安装关联和 agent 绑定；记录不存在时返回 False。"""
     return await SkillService(db).delete_skill(workspace_id, skill_id, actor_user_id)

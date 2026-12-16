@@ -5,6 +5,7 @@ import json
 import sys
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, Mock
+from uuid import uuid7
 
 import pytest
 from pydantic import ValidationError
@@ -54,22 +55,23 @@ async def test_stream_writes_and_ttl_use_the_same_pair() -> None:
     store = RedisRunEventStore(clients, maxlen=500)
     pipe = Mock(execute=AsyncMock(return_value=["10-0", 1]))
     clients.command.pipeline.return_value.__aenter__.return_value = pipe
-    events = f"{PREFIX}:run:execution:run-id:events"
-    snapshot = f"{PREFIX}:run:execution:run-id:projection"
+    run_id = str(uuid7())
+    events = f"{PREFIX}:run:execution:{run_id}:events"
+    snapshot = f"{PREFIX}:run:execution:{run_id}:projection"
     data = '{"type":"run_started"}'
     state = '{"last_offset":1}'
-    assert await store.append("run-id", data, state) == "10-0"
+    assert await store.append(run_id, data, state) == "10-0"
     clients.command.pipeline.assert_called_once_with(transaction=True)
     pipe.xadd.assert_called_once_with(events, {"data": data}, maxlen=500, approximate=True)
     pipe.hset.assert_called_once_with(snapshot, mapping={"state": state})
     pipe.execute.return_value = [state, [("10-0", {"data": data})]]
-    capture = await store.capture("run-id")
+    capture = await store.capture(run_id)
     assert capture.projection == {"last_offset": 1}
     assert capture.entries == [("10-0", {"type": "run_started"})]
     pipe.hget.assert_called_once_with(snapshot, "state")
     pipe.xrange.assert_called_once_with(events, "-", "+")
-    await store.expire("run-id", 6)
-    await store.persist("run-id")
+    await store.expire(run_id, 6)
+    await store.persist(run_id)
     assert [c.args for c in pipe.pexpire.call_args_list] == [(events, 6000), (snapshot, 6000)]
     assert [c.args for c in pipe.persist.call_args_list] == [(events,), (snapshot,)]
     assert "Stream" in describe(events)[0]
@@ -82,8 +84,9 @@ async def test_team_stream_only_uses_its_notification_key() -> None:
     store = RedisRunEventStore(clients, maxlen=500)
     pipe = Mock(execute=AsyncMock(return_value=["10-0"]))
     clients.command.pipeline.return_value.__aenter__.return_value = pipe
-    team_id = names.team_stream_key(42)
-    team = f"{PREFIX}:team:session:42:events"
+    session_id = uuid7()
+    team_id = names.team_stream_key(session_id)
+    team = f"{PREFIX}:team:session:{session_id}:events"
     data = '{"type":"team_activation"}'
     assert await store.append(team_id, data) == "10-0"
     pipe.xadd.assert_called_once_with(team, {"data": data}, maxlen=500, approximate=True)
@@ -115,7 +118,9 @@ async def test_redis_oauth_state_and_retention_use_distinct_names() -> None:
     state = "test-state"
     digest = hashlib.sha256(state.encode()).hexdigest()
     key = f"{PREFIX}:mcp:oauth:state:{digest}"
-    pending = McpOAuthPending(1, 2, 3, 4, "issuer", {}, "resource", "uri", "client", "test")
+    pending = McpOAuthPending(
+        uuid7(), uuid7(), uuid7(), 4, "issuer", {}, "resource", "uri", "client", "test"
+    )
     await store.put(state, pending, ttl_seconds=600)
     raw = json.dumps(pending.to_dict(), ensure_ascii=False)
     redis.set.assert_awaited_once_with(key, raw, ex=600)
@@ -129,11 +134,12 @@ async def test_redis_oauth_state_and_retention_use_distinct_names() -> None:
     retention = RedisRetentionCoordinator(clients)
     assert await retention.try_acquire(55)
     redis.set.assert_awaited_with(f"{PREFIX}:memory:retention:lock", "1", nx=True, ex=55)
-    redis.get.return_value = "37"
-    assert await retention.load_cursor() == 37
-    await retention.save_cursor(48)
+    space_id = uuid7()
+    redis.get.return_value = str(space_id)
+    assert await retention.load_cursor() == space_id
+    await retention.save_cursor(space_id)
     redis.get.assert_awaited_once_with(f"{PREFIX}:memory:retention:cursor")
-    redis.set.assert_awaited_with(f"{PREFIX}:memory:retention:cursor", "48")
+    redis.set.assert_awaited_with(f"{PREFIX}:memory:retention:cursor", str(space_id))
     assert "周期锁" in describe(f"{PREFIX}:memory:retention:lock")[0]
     assert "Space ID" in describe(f"{PREFIX}:memory:retention:cursor")[0]
 
@@ -148,11 +154,11 @@ async def test_ontology_cache_key_is_scoped_and_invalidation_changes_generation(
     monkeypatch.setattr(ontology, "_cache_enabled", Mock(return_value=True))
     result = OntologyPage(items=[], total=0, page=1, page_size=11)
     load = AsyncMock(return_value=result)
-    params = (21, "含:搜索/词", None, 1, 11)
+    params = (uuid7(), "含:搜索/词", None, 1, 11)
     key = names.ontology_cache_key("list", "0", params)
     assert key.startswith(f"{PREFIX}:ontology:cache:entry:list:0:")
     assert len(key.split(":")[-1]) == 64 and "搜索" not in key
-    assert key != names.ontology_cache_key("list", "0", (22, *params[1:]))
+    assert key != names.ontology_cache_key("list", "0", (uuid7(), *params[1:]))
     assert key != names.ontology_cache_key("list", "1", params)
     assert key != names.ontology_cache_key("detail", "0", params)
     redis.get.side_effect = [None, None, "0", result.model_dump_json()]
@@ -175,15 +181,23 @@ def test_catalog_matches_bucket_objects_and_rejects_other_deployments() -> None:
     assert len(describe(bucket)) == 7
     assert describe(f"{bucket}/") == describe(bucket)
     assert len(describe("dataset/")) == 3
-    assert len(describe(f"{bucket}/dataset/pipeline/12/")) == 2
-    assert "文件资产" in describe("dataset/pipeline/12/file-asset/preview/2026/03/")[0]
+    pipeline_id = uuid7()
+    workspace_id = uuid7()
+    asset_id = uuid7()
+    prefix = f"dataset/pipeline/{pipeline_id}"
+    assert len(describe(f"{bucket}/{prefix}/")) == 2
+    assert "文件资产" in describe(f"{prefix}/file-asset/preview/2026/03/")[0]
     assert not describe("dataset/pipeline/abc/")
-    assert "通用附件" in describe(f"{bucket}/artifact/workspace/3/id")[0]
-    assert "应用全量源码 ZIP" in describe(f"application/workspace/3/source/{'a' * 64}.zip")[0]
-    assert "导入原件" in describe("dataset/import/job/job-id/source.csv")[0]
-    assert "试运行" in describe("dataset/pipeline/12/dry-run/id.json")[0]
-    asset = names.pipeline_file_asset_key(12, "run", date(2026, 3, 7), "task-run-8", "id", "pdf")
-    assert asset == "dataset/pipeline/12/file-asset/run/2026/03/07/task-run-8/id.pdf"
+    assert not describe("dataset/pipeline/12/")
+    assert "通用附件" in describe(f"{bucket}/artifact/workspace/{workspace_id}/{uuid7()}")[0]
+    source = f"application/workspace/{workspace_id}/source/{'a' * 64}.zip"
+    assert "应用全量源码 ZIP" in describe(source)[0]
+    assert "导入原件" in describe(f"dataset/import/job/{uuid7()}/source.csv")[0]
+    assert "试运行" in describe(f"{prefix}/dry-run/id.json")[0]
+    asset = names.pipeline_file_asset_key(
+        pipeline_id, "run", date(2026, 3, 7), "task-run-8", asset_id, "pdf"
+    )
+    assert asset == f"{prefix}/file-asset/run/2026/03/07/task-run-8/{asset_id}.pdf"
     assert "文件资产" in describe(asset)[0]
     assert not describe("agentos:other:memory:retention:lock")
     assert not describe("agentos-other-objects/" + asset)

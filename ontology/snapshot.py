@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
+from uuid import UUID
 
 COLLECTIONS: tuple[str, ...] = (
     "object_types",
@@ -130,14 +131,18 @@ def revision_token(revision: int, digest: str) -> str:
 # ------------------------------------------------------------------ 校验
 
 
-def is_uuid(value: Any) -> bool:
+def parse_snapshot_uuid(value: Any) -> UUID | None:
+    """将 JSON 快照的可选 UUID 引用还原为内部类型。"""
     if not isinstance(value, str):
-        return False
+        return None
     try:
-        uuid.UUID(value)
+        return UUID(value)
     except ValueError:
-        return False
-    return True
+        return None
+
+
+def is_uuid(value: Any) -> bool:
+    return parse_snapshot_uuid(value) is not None
 
 
 def _issue(path: str, message: str) -> dict[str, str]:
@@ -241,16 +246,12 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> list[dict[str, str]]:
     for index, item in enumerate(normalized["mappings"]):
         path = f"mappings[{index}]"
         errors.extend(_check_optional_uuid(item, "target_object_type_id", path))
-        dataset_id = item.get("curated_dataset_id")
-        if dataset_id is not None and not isinstance(dataset_id, int):
-            errors.append(_issue(f"{path}.curated_dataset_id", "数据集 ID 必须是整数或为空"))
+        errors.extend(_check_optional_uuid(item, "curated_dataset_id", path))
     for index, item in enumerate(normalized["link_mappings"]):
         path = f"link_mappings[{index}]"
         errors.extend(_check_optional_uuid(item, "link_type_id", path))
         for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id"):
-            value = item.get(key)
-            if value is not None and not isinstance(value, int):
-                errors.append(_issue(f"{path}.{key}", "数据集 ID 必须是整数或为空"))
+            errors.extend(_check_optional_uuid(item, key, path))
     return errors
 
 
@@ -386,13 +387,13 @@ def _scalar_text(value: Any) -> str:
     return str(value)
 
 
-def instance_key(ontology_id: int, object_type_id: str, identity: str) -> str:
+def instance_key(ontology_id: UUID, object_type_id: str, identity: str) -> str:
     digest = sha256_text(f"{ontology_id}|{object_type_id}|{identity}")
     return f"oi_{digest[:24]}"
 
 
 def link_key(
-    ontology_id: int,
+    ontology_id: UUID,
     link_type_id: str,
     source_key: str,
     target_key: str,

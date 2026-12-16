@@ -1,4 +1,5 @@
 from typing import cast
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
@@ -21,7 +22,7 @@ from department.service import DepartmentUpdateFields
 router = APIRouter()
 
 
-def _require_current_workspace(workspace_id: int, current_workspace_id: int) -> None:
+def _require_current_workspace(workspace_id: UUID, current_workspace_id: UUID) -> None:
     """路径中的工作区必须与 Token 中的可信工作区一致，防止越权访问其他工作区。"""
     if workspace_id != current_workspace_id:
         raise AgentException.message("路径工作区与当前工作区不一致", status_code=403)
@@ -33,7 +34,7 @@ def _require_current_workspace(workspace_id: int, current_workspace_id: int) -> 
     response_model=ApiResponse[DepartmentResponse],
 )
 async def create_department(
-    workspace_id: int,
+    workspace_id: UUID,
     payload: DepartmentCreateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -53,7 +54,7 @@ async def create_department(
     response_model=ApiResponse[list[DepartmentResponse]],
 )
 async def list_departments(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -72,7 +73,7 @@ async def list_departments(
     response_model=ApiResponse[list[DepartmentTreeResponse]],
 )
 async def get_department_tree(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -89,8 +90,8 @@ async def get_department_tree(
     response_model=ApiResponse[DepartmentResponse],
 )
 async def get_department(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -109,8 +110,8 @@ async def get_department(
     response_model=ApiResponse[DepartmentResponse],
 )
 async def update_department(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     payload: DepartmentUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -139,8 +140,8 @@ async def update_department(
     response_model=ApiResponse[DepartmentDeleteResult],
 )
 async def delete_department(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -159,8 +160,8 @@ async def delete_department(
     response_model=ApiResponse[list[DepartmentResponse]],
 )
 async def list_department_ancestors(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -179,8 +180,8 @@ async def list_department_ancestors(
     response_model=ApiResponse[list[DepartmentResponse]],
 )
 async def list_department_descendants(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -199,8 +200,8 @@ async def list_department_descendants(
     response_model=ApiResponse[list[DepartmentMemberResponse]],
 )
 async def list_department_members(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -224,8 +225,8 @@ async def list_department_members(
     response_model=ApiResponse[DepartmentAssignmentResponse],
 )
 async def set_member_department(
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     payload: DepartmentSetMemberRequest,
     request: Request,
     current_user: CurrentUser,

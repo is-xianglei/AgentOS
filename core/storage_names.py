@@ -12,6 +12,7 @@ import json
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
+from uuid import UUID
 
 from core.config import settings
 
@@ -116,7 +117,7 @@ def redis_prefix() -> str:
     return f"agentos:{settings.storage_namespace}"
 
 
-def team_stream_key(session_id: int) -> str:
+def team_stream_key(session_id: UUID) -> str:
     """供事件存储区分会话团队流和 UUID 标识的运行流。"""
     return f"{TEAM_STREAM_PREFIX}{session_id}"
 
@@ -138,11 +139,11 @@ def ontology_cache_key(kind: str, generation: str, params: tuple[Any, ...]) -> s
 
 
 def pipeline_file_asset_key(
-    pipeline_id: int,
+    pipeline_id: UUID,
     purpose: str,
     day: date,
     invocation_id: str,
-    asset_id: str,
+    asset_id: UUID,
     extension: str,
 ) -> str:
     """流水线回传的文件，按用途、UTC 日期和调用批次组织。"""
@@ -156,7 +157,7 @@ def pipeline_file_asset_key(
     )
 
 
-def application_preview_key(workspace_id: int, application_id: int, digest: str) -> str:
+def application_preview_key(workspace_id: UUID, application_id: UUID, digest: str) -> str:
     """应用预览按内容哈希寻址，成功构建不会覆盖已有对象。"""
     return APPLICATION_PREVIEW.pattern.format(
         workspace_id=workspace_id,

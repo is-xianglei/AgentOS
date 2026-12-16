@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -13,9 +14,9 @@ class ExplorationState(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    ontology_id: int
+    ontology_id: UUID
     ontology_name: str
-    version_id: int
+    version_id: UUID
     version_number: str
     canvas: dict[str, Any] = Field(default_factory=dict)
     canvas_version: int = 0
@@ -53,8 +54,8 @@ class GateSummary(BaseModel):
 
 
 class ExplorationDocumentSummary(BaseModel):
-    id: int
-    context_id: int
+    id: UUID
+    context_id: UUID
     version: int
     title: str
     status: str
@@ -75,17 +76,17 @@ class ExplorationDocumentCreateRequest(BaseModel):
 
 
 class ExplorationDraftSummary(BaseModel):
-    id: int
-    context_id: int
+    id: UUID
+    context_id: UUID
     version: int
-    document_id: int | None
+    document_id: UUID | None
     status: str
     canvas_fingerprint: str
     created_count: int
     skipped_count: int
     warning_count: int
     conflict_count: int
-    target_version_id: int | None
+    target_version_id: UUID | None
     stale: bool
     created_at: datetime | None
 
@@ -99,9 +100,8 @@ class ExplorationDraftItem(ExplorationDraftSummary):
 
 
 class ExplorationDraftCreateRequest(BaseModel):
-    document_id: int | None = Field(
+    document_id: UUID | None = Field(
         default=None,
-        gt=0,
         description="基于哪份文档生成；省略时用最新 current 文档",
     )
 
@@ -115,12 +115,12 @@ class ExplorationDraftApplyRequest(BaseModel):
 
 
 class ExplorationSessionCreateRequest(BaseModel):
-    draft_version_id: int = Field(gt=0, description="绑定的编辑中草稿版本ID")
+    draft_version_id: UUID = Field(description="绑定的编辑中草稿版本ID")
     title: str | None = Field(default=None, max_length=200, description="会话标题")
 
 
 class QuestionItem(BaseModel):
-    id: int
+    id: UUID
     kind: Literal["blocking", "advisory"]
     question: str
     target: dict[str, Any]
@@ -133,21 +133,21 @@ class QuestionItem(BaseModel):
 
 
 class ContextItem(BaseModel):
-    id: int
+    id: UUID
     kind: str
     target_kind: str
-    target_id: int | None
+    target_id: UUID | None
     status: str
     revision: int
     state_version: int
 
 
 class ExplorationSessionItem(BaseModel):
-    session_id: int
+    session_id: UUID
     title: str
-    context_id: int
+    context_id: UUID
     status: str
-    version_id: int | None
+    version_id: UUID | None
     version_number: str | None
     canvas_version: int
     counts: dict[str, int]
@@ -156,11 +156,11 @@ class ExplorationSessionItem(BaseModel):
 
 
 class ExplorationSessionDetail(BaseModel):
-    session_id: int
+    session_id: UUID
     title: str
     session_status: str
     editable: bool
-    ontology_id: int
+    ontology_id: UUID
     ontology_name: str
     version_number: str
     context: ContextItem
@@ -172,7 +172,7 @@ class ExplorationSessionDetail(BaseModel):
 
 
 class CanvasResponse(BaseModel):
-    context_id: int
+    context_id: UUID
     canvas: dict[str, Any]
     canvas_version: int
     counts: dict[str, int]

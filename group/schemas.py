@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -37,15 +38,15 @@ class GroupUpdateRequest(BaseModel):
 
 
 class GroupResponse(BaseModel):
-    id: int
-    workspace_id: int
+    id: UUID
+    workspace_id: UUID
     name: str
     slug: str
     description: str | None = None
     avatar_url: str | None = None
     group_type: str
-    created_by: int
-    owner_id: int
+    created_by: UUID
+    owner_id: UUID
     visibility: str
     join_mode: str
     settings: dict[str, Any] = Field(default_factory=dict)
@@ -57,7 +58,7 @@ class GroupResponse(BaseModel):
 
 
 class GroupMemberInviteRequest(BaseModel):
-    user_id: int = Field(description="被邀请用户ID")
+    user_id: UUID = Field(description="被邀请用户ID")
     role: Literal["admin", "member"] = Field(default="member", description="群组角色")
 
 
@@ -66,27 +67,27 @@ class GroupMemberRoleUpdateRequest(BaseModel):
 
 
 class GroupOwnerTransferRequest(BaseModel):
-    user_id: int = Field(description="新负责人用户ID")
+    user_id: UUID = Field(description="新负责人用户ID")
 
 
 class GroupMemberResponse(BaseModel):
-    id: int
-    group_id: int
-    user_id: int
+    id: UUID
+    group_id: UUID
+    user_id: UUID
     username: str
     email: str
     full_name: str | None = None
     avatar_url: str | None = None
     role: str
     status: str
-    invited_by: int | None = None
+    invited_by: UUID | None = None
     joined_at: datetime | None = None
     created_at: datetime
 
 
 class GroupJoinResponse(BaseModel):
-    group_id: int
-    user_id: int
+    group_id: UUID
+    user_id: UUID
     role: str
     status: str
     joined_at: datetime | None = None

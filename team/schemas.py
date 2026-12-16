@@ -8,8 +8,8 @@ from core.events import subagent_run_key
 
 
 class TeamResponse(BaseModel):
-    id: int = Field(description="团队ID")
-    session_id: int = Field(description="所属会话ID")
+    id: UUID = Field(description="团队ID")
+    session_id: UUID = Field(description="所属会话ID")
     team_name: str = Field(description="团队名称")
     creator_type: str = Field(description="创建者类型: user / agent")
     creator_id: str | None = Field(default=None, description="创建者标识")
@@ -20,14 +20,14 @@ class TeamResponse(BaseModel):
 
 
 class TeamMemberResponse(BaseModel):
-    id: int = Field(description="成员ID")
-    session_id: int = Field(description="所属会话ID")
-    team_id: int | None = Field(default=None, description="所属团队ID")
+    id: UUID = Field(description="成员ID")
+    session_id: UUID = Field(description="所属会话ID")
+    team_id: UUID | None = Field(default=None, description="所属团队ID")
     name: str = Field(description="成员名称")
     role: str = Field(description="成员角色")
     status: str = Field(description="成员状态: working / idle / shutdown")
     agent_type: str | None = Field(default=None, description="成员对应的子代理类型")
-    agent_id: int | None = Field(
+    agent_id: UUID | None = Field(
         default=None,
         description="Team名单成员对应的自建Agent ID，内置类型队友为空",
     )
@@ -47,8 +47,8 @@ class TeamMemberResponse(BaseModel):
 
 
 class TeamMessageResponse(BaseModel):
-    id: int = Field(description="消息ID")
-    session_id: int = Field(description="所属会话ID")
+    id: UUID = Field(description="消息ID")
+    session_id: UUID = Field(description="所属会话ID")
     sender: str = Field(description="发送方")
     recipient: str = Field(description="接收方")
     message_type: str = Field(description="消息类型")
@@ -62,8 +62,8 @@ class TeamMessageResponse(BaseModel):
 
 class TeamActivationResponse(BaseModel):
     id: UUID = Field(description="激活ID,即该激活事件流的订阅键")
-    session_id: int = Field(description="所属会话ID")
-    member_id: int = Field(description="被激活的成员ID")
+    session_id: UUID = Field(description="所属会话ID")
+    member_id: UUID = Field(description="被激活的成员ID")
     status: str = Field(
         description=(
             "激活状态: queued / running / completed / failed / interrupted / needs_attention"
@@ -77,10 +77,10 @@ class TeamActivationResponse(BaseModel):
 
 
 class SubAgentRunResponse(BaseModel):
-    id: int = Field(description="运行ID")
-    session_id: int = Field(description="所属会话ID")
+    id: UUID = Field(description="运行ID")
+    session_id: UUID = Field(description="所属会话ID")
     member_name: str = Field(description="成员名称")
-    agent_id: int | None = Field(
+    agent_id: UUID | None = Field(
         default=None,
         description="成员对应的Agent ID，委派自建Agent与Workflow成员填写，内置子代理与团队成员为空",
     )

@@ -1,11 +1,11 @@
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Boolean, DateTime, Index, String, false
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 if TYPE_CHECKING:
     from session.models import SessionRecord
@@ -15,13 +15,12 @@ if TYPE_CHECKING:
 class UserRecord(Base):
     __tablename__ = "users"
     __table_args__ = (
-        # 第三方登录按 (auth_provider, provider_user_id) 定位用户，
-        # 索引由 0011_fix_users_table_schema 建立，此处补齐声明以免 autogenerate 误判删除。
+        # 第三方登录按提供方和外部用户 ID 定位用户。
         Index("ix_users_auth_provider_provider_user_id", "auth_provider", "provider_user_id"),
         {"schema": "organization", "comment": "用户表"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True, comment="用户ID")
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="用户ID")
     email: Mapped[str] = mapped_column(
         String(255), unique=True, index=True, comment="邮箱(唯一登录标识)"
     )
@@ -46,8 +45,7 @@ class UserRecord(Base):
     suspended: Mapped[bool] = mapped_column(
         Boolean, default=False, index=True, comment="是否被暂停使用"
     )
-    # 注册时由 UserService.lock_and_check_first_user 判定写入，存量用户由迁移 0028 回填；
-    # 没有任何接口可以修改它。
+    # 仅在注册时由 UserService.lock_and_check_first_user 判定写入。
     is_platform_admin: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -64,10 +62,13 @@ class UserRecord(Base):
     )
 
     # 偏好设置
-    preferences: Mapped[dict] = mapped_column(
+    preferences: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()),
         default=dict,
-        comment="用户偏好设置",
+        comment=(
+            "用户偏好设置，model_defaults_by_workspace 的键关联 workspaces.id 主键，"
+            "值关联 model_providers.provider_id 主键"
+        ),
     )
 
     # 时间戳（created_at, updated_at, is_deleted, deleted_at 继承自 Base）

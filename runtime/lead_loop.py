@@ -11,6 +11,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from core.config import settings
 from core.events import MAIN, RuntimeEvent, StreamEvent
@@ -55,7 +56,7 @@ class TurnLoopResult:
     """一次 Turn 主循环的结果：挂起时带要发布的交互（挂起操作已提交），完成时带最终助手消息 ID。"""
 
     suspended: bool
-    completed_message_id: int | None = None
+    completed_message_id: UUID | None = None
     interaction: SuspendedInteraction | None = None
 
 
@@ -97,7 +98,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._round_started = 0.0
         self._round_settings: ModelSettings | None = None
         self._context: list[dict[str, Any]] = []
-        self._assistant_message_id: int | None = None
+        self._assistant_message_id: UUID | None = None
         self._stop_reason: str | None = None
 
     async def before_round(self, loop_round: LoopRound) -> None:
@@ -260,12 +261,12 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             output_type=context.output_type,
         )
 
-    def _snapshot_saver(self, base_snapshot_id: int | None) -> Any:
+    def _snapshot_saver(self, base_snapshot_id: UUID | None) -> Any:
         """压缩快照的条件写回：以读上下文时的最新快照为基线。"""
         execution = self._execution
 
         async def save(
-            messages: list[dict[str, Any]], summary: str, through_message_id: int
+            messages: list[dict[str, Any]], summary: str, through_message_id: UUID
         ) -> bool:
             db = execution.calls.db
             return await save_turn_snapshot(
@@ -279,7 +280,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
         return save
 
-    async def _add_assistant(self, reply: StepResult, round_settings: ModelSettings) -> int:
+    async def _add_assistant(self, reply: StepResult, round_settings: ModelSettings) -> UUID:
         """assistant 消息落库，阶段同一次写推进：带工具调用的进 tools，否则进 finalizing。"""
         provider, effective_model = self._configuration.llm_attribution(round_settings)
         phase = "tools" if reply.tool_calls else "finalizing"
@@ -297,7 +298,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             stream_offset=self._execution.bus.folded_offset,
         )
 
-    async def _finalize_without_tools(self) -> int:
+    async def _finalize_without_tools(self) -> UUID:
         """禁用工具再调一次 LLM,产出最终答复并落库。
 
         沿用同一装配器,使收尾这次调用的块 index 接在前面的块之后,不从 0 重来。

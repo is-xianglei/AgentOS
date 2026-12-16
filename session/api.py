@@ -123,7 +123,7 @@ async def send_message(
     response_model=ApiResponse[SessionCompactResponse],
 )
 async def compact_session(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -149,7 +149,7 @@ async def compact_session(
     response_model=ApiResponse[ActiveTurnResponse | None],
 )
 async def get_active_turn(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -173,7 +173,7 @@ async def get_active_turn(
 
 @router.get("/{session_id}/turns/{turn_id}/subscription", summary="订阅轮次事件流(快照续播)")
 async def subscribe_turn_events(
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -196,7 +196,7 @@ async def subscribe_turn_events(
     response_model=ApiResponse[TurnCancelResponse],
 )
 async def cancel_turn_execution(
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     request: Request,
     current_user: CurrentUser,
@@ -241,7 +241,7 @@ async def batch_delete_sessions(
     response_model=ApiResponse[list[SessionMessageResponse]],
 )
 async def list_messages(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -259,7 +259,7 @@ async def list_messages(
     response_model=ApiResponse[list[TurnSummaryResponse]],
 )
 async def list_session_turns(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -277,7 +277,7 @@ async def list_session_turns(
     response_model=ApiResponse[list[PendingInputResponse]],
 )
 async def list_pending_inputs(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -293,7 +293,7 @@ async def list_pending_inputs(
     "/{session_id}/archive", summary="归档会话", response_model=ApiResponse[SessionResponse]
 )
 async def archive_session(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -307,7 +307,7 @@ async def archive_session(
 
 @router.patch("/{session_id}", summary="重命名会话", response_model=ApiResponse[SessionResponse])
 async def rename_session(
-    session_id: int,
+    session_id: UUID,
     payload: SessionRenameRequest,
     request: Request,
     current_user: CurrentUser,
@@ -326,7 +326,7 @@ async def rename_session(
 
 @router.delete("/{session_id}", summary="删除会话", response_model=ApiResponse[SessionDeleteResult])
 async def delete_session(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -342,7 +342,7 @@ async def delete_session(
     response_model=ApiResponse[SessionShareResponse],
 )
 async def share_session(
-    session_id: int,
+    session_id: UUID,
     payload: SessionShareRequest,
     request: Request,
     current_user: CurrentUser,

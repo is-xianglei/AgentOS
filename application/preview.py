@@ -11,6 +11,7 @@ import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
+from uuid import UUID
 
 import jwt
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,10 +45,10 @@ _PREVIEW_TICKET_AUDIENCE = "application-preview"
 class PreviewArtifact:
     """已授权构建预览制品的最小元数据，不包含沙箱地址或凭据。"""
 
-    application_id: int
-    workspace_id: int
-    build_id: int
-    artifact_id: int
+    application_id: UUID
+    workspace_id: UUID
+    build_id: UUID
+    artifact_id: UUID
     storage_key: str
     size_bytes: int
     content_hash: str
@@ -67,11 +68,11 @@ class PreviewFile:
 class PreviewTicket:
     """限定到单个应用构建、用户和工作区的短时预览凭据。"""
 
-    user_id: int
-    workspace_id: int
-    application_id: int
-    build_id: int
-    artifact_id: int
+    user_id: UUID
+    workspace_id: UUID
+    application_id: UUID
+    build_id: UUID
+    artifact_id: UUID
     expires_at: datetime
 
 
@@ -137,10 +138,10 @@ async def validate_preview_archive(data: bytes) -> str:
 
 async def authorize_preview_access(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    application_id: int,
-    build_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    application_id: UUID,
+    build_id: UUID,
 ) -> PreviewArtifact:
     """仅允许应用开发者读取该应用成功构建所关联的前端制品。"""
     repository = ApplicationRepository(db)
@@ -198,7 +199,7 @@ async def authorize_preview_access(
     )
 
 
-def issue_preview_ticket(artifact: PreviewArtifact, user_id: int) -> tuple[str, datetime]:
+def issue_preview_ticket(artifact: PreviewArtifact, user_id: UUID) -> tuple[str, datetime]:
     """签发只授权读取一个构建预览的短时签名票据。"""
     now = int(time.time())
     expires_at = datetime.fromtimestamp(now + PREVIEW_TICKET_TTL_SECONDS, UTC)
@@ -207,10 +208,10 @@ def issue_preview_ticket(artifact: PreviewArtifact, user_id: int) -> tuple[str, 
         "aud": _PREVIEW_TICKET_AUDIENCE,
         "typ": "application_preview",
         "sub": str(user_id),
-        "workspace_id": artifact.workspace_id,
-        "application_id": artifact.application_id,
-        "build_id": artifact.build_id,
-        "artifact_id": artifact.artifact_id,
+        "workspace_id": str(artifact.workspace_id),
+        "application_id": str(artifact.application_id),
+        "build_id": str(artifact.build_id),
+        "artifact_id": str(artifact.artifact_id),
         "iat": now,
         "exp": int(expires_at.timestamp()),
     }
@@ -243,27 +244,18 @@ def read_preview_ticket(ticket: str) -> PreviewTicket:
             error_code="application_preview_ticket_invalid",
         )
     try:
-        user_id = int(claims["sub"])
-        workspace_id = claims["workspace_id"]
-        application_id = claims["application_id"]
-        build_id = claims["build_id"]
-        artifact_id = claims["artifact_id"]
+        user_id = UUID(claims["sub"])
+        workspace_id = UUID(claims["workspace_id"])
+        application_id = UUID(claims["application_id"])
+        build_id = UUID(claims["build_id"])
+        artifact_id = UUID(claims["artifact_id"])
         expires_at = datetime.fromtimestamp(claims["exp"], UTC)
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
         raise AgentException.message(
             "预览链接无效或已过期",
             status_code=404,
             error_code="application_preview_ticket_invalid",
         ) from exc
-    if any(
-        type(value) is not int or value <= 0
-        for value in (user_id, workspace_id, application_id, build_id, artifact_id)
-    ):
-        raise AgentException.message(
-            "预览链接无效或已过期",
-            status_code=404,
-            error_code="application_preview_ticket_invalid",
-        )
     return PreviewTicket(
         user_id=user_id,
         workspace_id=workspace_id,

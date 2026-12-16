@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,7 +25,6 @@ from harness.domain.tool import ScopedGrant, Tool, ToolCallKey, ToolScope
 
 if TYPE_CHECKING:
     # 仅作类型标注：事件总线的实现依赖 Redis 客户端，端口模块加载期不引入。
-    from sqlalchemy.orm import Session
 
     from core.event_bus import RunBus
 
@@ -230,7 +230,7 @@ class ResolvedModel:
 
     client: ModelClient
     settings: ModelSettings
-    provider_record_id: str | None = None
+    provider_record_id: UUID | None = None
     context_length: int | None = None
     cached_capacity: Callable[[str], ContextCapacity | None] | None = None
     count_input: Callable[[Context[None], ModelSettings], Awaitable[int | None]] | None = None
@@ -258,13 +258,13 @@ class SessionModelOptions(Protocol):
     """会话上与模型选择相关的只读字段（SessionRecord 天然满足）。"""
 
     @property
-    def workspace_id(self) -> int | None: ...
+    def workspace_id(self) -> UUID | None: ...
 
     @property
-    def user_id(self) -> int | None: ...
+    def user_id(self) -> UUID | None: ...
 
     @property
-    def model_provider_id(self) -> str | None: ...
+    def model_provider_id(self) -> UUID | None: ...
 
     @property
     def extra(self) -> dict[str, Any] | None: ...
@@ -282,11 +282,11 @@ class ModelResolver(Protocol):
     async def resolve(
         self,
         db: AsyncSession,
-        workspace_id: int | None,
-        user_id: int | None,
+        workspace_id: UUID | None,
+        user_id: UUID | None,
         scenario: str,
         *,
-        provider_id: str | None = None,
+        provider_id: UUID | None = None,
         effort: Effort | None = None,
     ) -> ResolvedModel:
         """显式指定 provider 与思考强度解析；workspace_id 为 None 时直接走 .env。"""
@@ -301,12 +301,12 @@ class ModelResolver(Protocol):
     async def for_frozen_job(
         self,
         db: AsyncSession,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         scenario: str,
         *,
         model: str | None,
-        provider_id: str | None,
+        provider_id: UUID | None,
     ) -> ResolvedModel:
         """按后台任务入队时冻结的模型解析：旧任务只存了 .env 模型名，不迁往后来新增的数据库端点。"""
         ...
@@ -330,7 +330,7 @@ class ToolSourceFault:
 
     source: str
     # 前端据此发起授权或跳到管理页；来源整体失败、对不上具体 server 时为 None。
-    server_id: int | None
+    server_id: UUID | None
     kind: Literal["unavailable", "auth_required", "timeout", "invalid"]
     message: str
 
@@ -338,7 +338,7 @@ class ToolSourceFault:
         """tool_sources 事件里的一项故障；不含授权地址、请求头和异常细节。"""
         return {
             "source": self.source,
-            "server_id": self.server_id,
+            "server_id": str(self.server_id) if self.server_id is not None else None,
             "kind": self.kind,
             "message": self.message,
         }
@@ -390,14 +390,14 @@ class SubAgentLauncher(Protocol):
     async def run(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         prompt: str,
         spec: SubAgentSpec,
         *,
         bus: RunBus,
         parent: ToolCallKey,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
         parent_allowed_tool_names: frozenset[str] | None,
         allowed_skill_names: frozenset[str] | None,
         scoped: ScopedGrant | None = None,

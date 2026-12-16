@@ -8,20 +8,22 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from uuid import UUID, uuid7
 
-from sqlalchemy import func, insert, select, text
+from sqlalchemy import insert, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology_runtime.models import OntologyFactRecord
 
-# 本体运行锁的 advisory 键空间：高位固定，低位是本体 ID，不与其他模块的 advisory 锁冲突。
-_LOCK_NAMESPACE = 0x0A70 << 48
+# 两个整数的 advisory lock 键空间与单个大整数的键空间独立。
+_LOCK_NAMESPACE = 0x0A70
 
 
-async def lock_ontology_runtime(db: AsyncSession, ontology_id: int) -> None:
+async def lock_ontology_runtime(db: AsyncSession, ontology_id: UUID) -> None:
     """事务级 advisory 锁：同一本体的运行态写串行化，提交或回滚即释放。"""
     await db.execute(
-        text("SELECT pg_advisory_xact_lock(:key)"), {"key": _LOCK_NAMESPACE + int(ontology_id)}
+        text("SELECT pg_advisory_xact_lock(:namespace, hashtext(:ontology_id))"),
+        {"namespace": _LOCK_NAMESPACE, "ontology_id": str(ontology_id)},
     )
 
 
@@ -35,10 +37,10 @@ class FactDraft:
     source: str
     type_id: str | None = None
     present: bool = True
-    actor_user_id: int | None = None
+    actor_user_id: UUID | None = None
     caused_by: str | None = None
     derived_from: list[Any] | None = None
-    source_dataset_version_id: int | None = None
+    source_dataset_version_id: UUID | None = None
 
 
 @dataclass
@@ -46,8 +48,8 @@ class FactWriter:
     """收集一个事务要写的事实，flush 时一次计算链并写入。"""
 
     db: AsyncSession
-    ontology_id: int
-    release_id: int | None
+    ontology_id: UUID
+    release_id: UUID | None
     recorded_at: datetime | None = None
     drafts: list[FactDraft] = field(default_factory=list)
 
@@ -57,8 +59,8 @@ class FactWriter:
     def extend(self, drafts: Iterable[FactDraft]) -> None:
         self.drafts.extend(drafts)
 
-    async def _heads(self, subjects: Sequence[str]) -> dict[tuple[str, str, str], tuple[int, int]]:
-        heads: dict[tuple[str, str, str], tuple[int, int]] = {}
+    async def _heads(self, subjects: Sequence[str]) -> dict[tuple[str, str, str], tuple[int, UUID | None]]:
+        heads: dict[tuple[str, str, str], tuple[int, UUID | None]] = {}
         for start in range(0, len(subjects), 1000):
             chunk = subjects[start : start + 1000]
             ranked = (
@@ -66,21 +68,27 @@ class FactWriter:
                     OntologyFactRecord.subject_key,
                     OntologyFactRecord.kind,
                     OntologyFactRecord.property_name,
-                    func.max(OntologyFactRecord.seq).label("seq"),
-                    func.max(OntologyFactRecord.id).label("id"),
+                    OntologyFactRecord.seq,
+                    OntologyFactRecord.id,
                 )
                 .where(
                     OntologyFactRecord.ontology_id == self.ontology_id,
                     OntologyFactRecord.subject_key.in_(chunk),
                 )
-                .group_by(
+                .distinct(
                     OntologyFactRecord.subject_key,
                     OntologyFactRecord.kind,
                     OntologyFactRecord.property_name,
                 )
+                .order_by(
+                    OntologyFactRecord.subject_key,
+                    OntologyFactRecord.kind,
+                    OntologyFactRecord.property_name,
+                    OntologyFactRecord.seq.desc(),
+                )
             )
             for row in await self.db.execute(ranked):
-                heads[(row.subject_key, row.kind, row.property_name)] = (int(row.seq), int(row.id))
+                heads[(row.subject_key, row.kind, row.property_name)] = (row.seq, row.id)
         return heads
 
     async def flush(self) -> int:
@@ -91,8 +99,11 @@ class FactWriter:
         rows: list[dict[str, Any]] = []
         for draft in self.drafts:
             chain = (draft.subject_key, draft.kind, draft.property_name)
-            seq, previous = heads.get(chain, (0, None))  # type: ignore[assignment]
+            seq, previous = heads.get(chain, (0, None))
+            # 预分配主键，让同一批内的后续事实也能指向紧邻的前一条。
+            fact_id = uuid7()
             row: dict[str, Any] = {
+                "id": fact_id,
                 "ontology_id": self.ontology_id,
                 "release_id": self.release_id,
                 "subject_kind": draft.subject_kind,
@@ -113,17 +124,11 @@ class FactWriter:
             if self.recorded_at is not None:
                 row["recorded_at"] = self.recorded_at
             rows.append(row)
-            # 同一批里同一条链出现多次时只保证 seq 连续，supersedes_id 都指向批前的链头。
-            heads[chain] = (seq + 1, previous)  # type: ignore[assignment]
-        count = 0
+            heads[chain] = (seq + 1, fact_id)
         for start in range(0, len(rows), 1000):
-            result = await self.db.execute(
-                insert(OntologyFactRecord).returning(OntologyFactRecord.id),
-                rows[start : start + 1000],
-            )
-            count += len(result.all())
+            await self.db.execute(insert(OntologyFactRecord), rows[start : start + 1000])
         self.drafts.clear()
-        return count
+        return len(rows)
 
 
 def property_facts(
@@ -135,9 +140,9 @@ def property_facts(
     computed_old: dict[str, Any] | None,
     computed_new: dict[str, Any] | None,
     source: str,
-    actor_user_id: int | None = None,
+    actor_user_id: UUID | None = None,
     caused_by: str | None = None,
-    dataset_version_id: int | None = None,
+    dataset_version_id: UUID | None = None,
 ) -> list[FactDraft]:
     """对象从 old 变到 new 时要补写的事实：存在性、属性、派生属性；new 为 None 表示删除（墓碑）。"""
     facts: list[FactDraft] = []

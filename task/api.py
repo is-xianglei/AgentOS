@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
@@ -10,7 +12,7 @@ router = APIRouter()
 
 @router.get("", summary="查询会话任务", response_model=ApiResponse[list[TaskResponse]])
 async def list_tasks(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

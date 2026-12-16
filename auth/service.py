@@ -6,6 +6,7 @@
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +36,7 @@ class SignInAccount:
     """签发 Token 所需的数据：用户与 Token 绑定的工作区（None 表示签发不带工作区的 Token）。"""
 
     user: UserRecord
-    workspace_id: int | None
+    workspace_id: UUID | None
 
 
 class AuthService:
@@ -105,14 +106,14 @@ class AuthService:
             workspace_id = default_workspace.id
         return SignInAccount(user=user, workspace_id=workspace_id)
 
-    async def require_active_user(self, user_id: int) -> UserRecord:
+    async def require_active_user(self, user_id: UUID) -> UserRecord:
         """Token 验签后查用户：不存在、已删除或已停用一律拒绝。"""
         user = await self.repo.get_by_id(user_id)
         if not user or user.is_deleted or user.suspended:
             raise AgentException.message("用户不存在或已被禁用")
         return user
 
-    async def refresh_account(self, user_id: int, workspace_id: int | None) -> SignInAccount:
+    async def refresh_account(self, user_id: UUID, workspace_id: UUID | None) -> SignInAccount:
         """Refresh Token 换发前的校验：workspace_id 是 Refresh Token 里的工作区 claim。"""
         user = await self.require_active_user(user_id)
         if workspace_id is not None:
@@ -127,7 +128,7 @@ class AuthService:
             workspace_id=selected.id if selected is not None else None,
         )
 
-    async def switch_workspace(self, user_id: int, workspace_id: int) -> SignInAccount:
+    async def switch_workspace(self, user_id: UUID, workspace_id: UUID) -> SignInAccount:
         """切换工作区前的校验。
 
         Token 的 workspace_id 是后续请求的可信作用域来源，签发前必须确认成员身份，
@@ -147,14 +148,14 @@ class SignedInUser:
     """签发 Token 所需的值对象：用户信息与 Token 绑定的工作区（None 表示签发不带工作区的 Token）。"""
 
     user: UserInfo
-    workspace_id: int | None
+    workspace_id: UUID | None
 
 
 @dataclass(frozen=True)
 class AuthenticatedUser:
     """鉴权读取操作交回的当前用户：请求后续按 id 与平台管理员标记鉴权，/users/me 直接返回 profile。"""
 
-    id: int
+    id: UUID
     is_deleted: bool
     suspended: bool
     is_platform_admin: bool
@@ -206,17 +207,17 @@ async def login_account(db: AsyncSession, payload: LoginRequest) -> SignedInUser
     return _signed_in(await AuthService(db).login(email=payload.email, password=payload.password))
 
 
-async def refresh_account(db: AsyncSession, user_id: int, workspace_id: int | None) -> SignedInUser:
+async def refresh_account(db: AsyncSession, user_id: UUID, workspace_id: UUID | None) -> SignedInUser:
     """换发前的读校验：用户仍可用，Refresh Token 里的工作区仍是有效成员关系。"""
     return _signed_in(await AuthService(db).refresh_account(user_id, workspace_id))
 
 
-async def switch_account_workspace(db: AsyncSession, user_id: int, workspace_id: int) -> SignedInUser:
+async def switch_account_workspace(db: AsyncSession, user_id: UUID, workspace_id: UUID) -> SignedInUser:
     """切换工作区前的读校验：签发前确认成员身份。"""
     return _signed_in(await AuthService(db).switch_workspace(user_id, workspace_id))
 
 
-async def authenticate(db: AsyncSession, user_id: int) -> AuthenticatedUser:
+async def authenticate(db: AsyncSession, user_id: UUID) -> AuthenticatedUser:
     """鉴权读取操作：Access Token 验签之后查用户，不存在、已删除或已停用一律拒绝。"""
     user = await AuthService(db).require_active_user(user_id)
     return AuthenticatedUser(

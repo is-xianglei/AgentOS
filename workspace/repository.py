@@ -1,7 +1,9 @@
 from datetime import UTC, datetime
+from uuid import UUID
 
-from sqlalchemy import Integer, any_, literal, select
+from sqlalchemy import any_, literal, select
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -45,17 +47,17 @@ class WorkspaceRepository:
         await self.db.refresh(workspace)
         return workspace
 
-    async def get_by_id(self, workspace_id: int) -> WorkspaceRecord | None:
+    async def get_by_id(self, workspace_id: UUID) -> WorkspaceRecord | None:
         return await self.db.get(WorkspaceRecord, workspace_id)
 
-    async def list_by_ids(self, workspace_ids: list[int]) -> list[WorkspaceRecord]:
+    async def list_by_ids(self, workspace_ids: list[UUID]) -> list[WorkspaceRecord]:
         """按 ID 批量查询未软删除的工作区。"""
         if not workspace_ids:
             return []
         stmt = select(WorkspaceRecord).where(WorkspaceRecord.id.in_(workspace_ids))
         return list(await self.db.scalars(stmt))
 
-    async def list_existing_ids(self, workspace_ids: list[int]) -> list[int]:
+    async def list_existing_ids(self, workspace_ids: list[UUID]) -> list[UUID]:
         """返回其中未软删除的工作区 ID；只查 ID 列，不加载整行。"""
         if not workspace_ids:
             return []
@@ -75,7 +77,7 @@ class WorkspaceRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def lock(self, workspace_id: int) -> WorkspaceRecord | None:
+    async def lock(self, workspace_id: UUID) -> WorkspaceRecord | None:
         """FOR NO KEY UPDATE 锁工作区行：串行化同一工作区的配额核对，不挡外键检查。"""
         stmt = (
             select(WorkspaceRecord)
@@ -102,12 +104,12 @@ class WorkspaceMemberRepository:
 
     async def create(
         self,
-        workspace_id: int,
-        user_id: int,
-        invited_by: int | None = None,
+        workspace_id: UUID,
+        user_id: UUID,
+        invited_by: UUID | None = None,
         invited_at: datetime | None = None,
         joined_at: datetime | None = None,
-        department_id: int | None = None,
+        department_id: UUID | None = None,
         job_title: str | None = None,
     ) -> WorkspaceMemberRecord:
         """新建成员记录；已有记录（含软删除）时复用该行并覆盖全部字段。
@@ -145,13 +147,13 @@ class WorkspaceMemberRepository:
         await self.db.refresh(member)
         return member
 
-    async def get_by_id(self, member_id: int) -> WorkspaceMemberRecord | None:
+    async def get_by_id(self, member_id: UUID) -> WorkspaceMemberRecord | None:
         return await self.db.get(WorkspaceMemberRecord, member_id)
 
     async def get_by_workspace_and_user(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         include_deleted: bool = False,
     ) -> WorkspaceMemberRecord | None:
@@ -163,7 +165,7 @@ class WorkspaceMemberRepository:
             stmt = stmt.execution_options(include_deleted=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def list_by_workspace(self, workspace_id: int) -> list[WorkspaceMemberRecord]:
+    async def list_by_workspace(self, workspace_id: UUID) -> list[WorkspaceMemberRecord]:
         stmt = (
             select(WorkspaceMemberRecord)
             .where(
@@ -176,8 +178,8 @@ class WorkspaceMemberRepository:
 
     async def list_by_department_ids(
         self,
-        workspace_id: int,
-        department_ids: list[int],
+        workspace_id: UUID,
+        department_ids: list[UUID],
     ) -> list[WorkspaceMemberRecord]:
         """查询指定工作区内属于目标部门的有效成员。"""
         if not department_ids:
@@ -195,8 +197,8 @@ class WorkspaceMemberRepository:
 
     async def list_by_user_ids(
         self,
-        workspace_id: int,
-        user_ids: list[int],
+        workspace_id: UUID,
+        user_ids: list[UUID],
     ) -> list[WorkspaceMemberRecord]:
         """批量查询工作区内已经正式加入的成员。"""
         if not user_ids:
@@ -210,11 +212,11 @@ class WorkspaceMemberRepository:
 
     async def list_active_user_ids(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
-        department_id: int | None,
-        candidate_user_ids: list[int] | None,
-    ) -> list[int]:
+        department_id: UUID | None,
+        candidate_user_ids: list[UUID] | None,
+    ) -> list[UUID]:
         stmt = select(WorkspaceMemberRecord.user_id).where(
             WorkspaceMemberRecord.workspace_id == workspace_id,
             WorkspaceMemberRecord.joined_at.is_not(None),
@@ -222,11 +224,11 @@ class WorkspaceMemberRepository:
         if department_id is not None:
             stmt = stmt.where(WorkspaceMemberRecord.department_id == department_id)
         if candidate_user_ids is not None:
-            candidate_ids = literal(candidate_user_ids, type_=ARRAY(Integer))
+            candidate_ids = literal(candidate_user_ids, type_=ARRAY(PGUUID(as_uuid=True)))
             stmt = stmt.where(WorkspaceMemberRecord.user_id == any_(candidate_ids))
         return list(await self.db.scalars(stmt))
 
-    async def list_by_user(self, user_id: int) -> list[WorkspaceMemberRecord]:
+    async def list_by_user(self, user_id: UUID) -> list[WorkspaceMemberRecord]:
         """查询用户已正式加入的成员关系，并一次性加载所属工作区。"""
         stmt = (
             select(WorkspaceMemberRecord)

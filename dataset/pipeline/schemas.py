@@ -2,23 +2,24 @@
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 
 class PipelineItem(BaseModel):
-    id: int
+    id: UUID
     name: str
     domain: str
     description: str
-    source_dataset_id: int | None
+    source_dataset_id: UUID | None
     definition: dict[str, Any]
     status: str
     engine: str
     enabled: bool
     column_definitions: list[dict[str, Any]]
     version: int
-    target_curated_ids: list[int]
+    target_curated_ids: list[UUID]
     task_count: int
     created_at: datetime | None
     updated_at: datetime | None
@@ -68,7 +69,7 @@ class PipelineUpdate(BaseModel):
 
 class ArchiveResult(BaseModel):
     status: Literal["archived"]
-    id: int
+    id: UUID
 
 
 class PublishBody(BaseModel):
@@ -76,7 +77,7 @@ class PublishBody(BaseModel):
 
 
 class PublishResult(BaseModel):
-    id: int
+    id: UUID
     status: str
     version: int
     enabled: bool
@@ -132,7 +133,7 @@ class ValidationResult(BaseModel):
 
 
 class PipelineRunView(BaseModel):
-    id: int
+    id: UUID
     status: str
     stats: dict[str, Any]
     error_log: str | None
@@ -168,7 +169,7 @@ class ScriptSaveResult(BaseModel):
 
 
 class ScriptVersionView(BaseModel):
-    id: int
+    id: UUID
     version_no: int
     script: str
     output_columns: list[str]

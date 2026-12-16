@@ -14,8 +14,10 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import Session, with_loader_criteria
 
 from core.config import Settings, settings
+from core.task_queue import dispatch_committed
 from database.errors import database_timeout_error
 from database.base import Base
+from database.tasks import register_dispatcher
 
 # 实体分散到各 feature 包后，导入单个模型不再连带注册其余实体，
 # 而跨包的字符串式 relationship（如 UserRecord.sessions 指向 SessionRecord）
@@ -68,6 +70,7 @@ def build_engine(config: Settings) -> AsyncEngine:
     )
 
 
+register_dispatcher(dispatch_committed)
 engine = build_engine(settings)
 
 AsyncSessionLocal = async_sessionmaker(

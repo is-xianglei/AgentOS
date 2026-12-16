@@ -2,7 +2,7 @@
 
 import json
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid7
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +14,9 @@ from ontology import snapshot
 from ontology.api import business_model
 from ontology.exploration import canvas, converter, gates, service
 from ontology.exploration.api import get_exploration_canvas
+from ontology.exploration.schemas import ExplorationDraftCreateRequest
 from ontology.exploration.tools import (
+    GenerateDraftInput,
     GetCanvasElementsTool,
     GetCanvasInput,
     UpsertElementsInput,
@@ -149,7 +151,17 @@ def test_quality_gate_blocks_missing_primary_key_and_invalid_enum(
 
 
 def test_fields_round_trip_between_canvas_and_snapshot(customer_model: dict[str, Any]) -> None:
-    converted = converter.convert(customer_model)["snapshot"]
+    document_id = uuid7()
+    session_id = uuid7()
+    payload = {"document_id": str(document_id)}
+    assert ExplorationDraftCreateRequest.model_validate(payload).document_id == document_id
+    assert GenerateDraftInput.model_validate(payload).document_id == document_id
+    converted = converter.convert(
+        customer_model, document_id=document_id, session_id=session_id
+    )["snapshot"]
+    source = converted["object_types"][0]["source"]
+    assert source["document_id"] == str(document_id)
+    assert source["session_id"] == str(session_id)
     projected = canvas.canvas_from_snapshot(converted)
     assert projected["objects"][0]["attributes"] == (
         canvas.normalize_canvas(customer_model)["objects"][0]["attributes"]
@@ -160,7 +172,7 @@ def test_fields_round_trip_between_canvas_and_snapshot(customer_model: dict[str,
 
 async def build_customer_exploration(
     db: AsyncSession, model: dict[str, Any]
-) -> tuple[ToolContext, int, int]:
+) -> tuple[ToolContext, UUID, UUID]:
     suffix = uuid4().hex
     user = UserRecord(email=f"{suffix}@example.test", username=suffix, password="unused")
     db.add(user)
@@ -169,6 +181,7 @@ async def build_customer_exploration(
     ontologies = OntologyService(db)
     payload = OntologyCreateRequest(name="客户档案", domain="客户管理", build_mode="assistant")
     ontology = await ontologies.create(workspace.id, user.id, payload)
+    assert ontology.current_release_id is not None
     version = await ontologies.create_draft(
         workspace.id, ontology.id, ontology.current_release_id, user.id, DraftCreateRequest()
     )
@@ -188,6 +201,7 @@ async def test_customer_fields_survive_application(
 ) -> None:
     db = postgres
     ctx, ontology_id, version_id = await build_customer_exploration(db, customer_model)
+    assert ctx.workspace_id is not None and ctx.user_id is not None
     coordinates = (db, ctx.workspace_id, ctx.user_id, ontology_id, ctx.session_id)
     args = GetCanvasInput(kind="objects", nested_field="attributes")
     fields = json.loads(await GetCanvasElementsTool().run(args, ctx))["items"]
@@ -195,6 +209,7 @@ async def test_customer_fields_survive_application(
     assert fields[1]["enum"] == ["active", "inactive"]
     request = Request({"type": "http", "headers": []})
     user = await db.get(UserRecord, ctx.user_id)
+    assert user is not None
     live = await get_exploration_canvas(
         ontology_id, ctx.session_id, request, user, ctx.workspace_id, db=db
     )
@@ -236,7 +251,9 @@ async def test_customer_fields_survive_application(
     ontology = await ontologies.get_ontology(ctx.workspace_id, ontology_id)
     saved = await ontologies.get_version(ontology, version_id)
     assert saved.snapshot["object_types"][0]["properties"] == customer["properties"]
+    assert saved.semantic is not None
     assert saved.semantic["structure_hash"] == saved.snapshot_hash
+    assert saved.semantic["source_session_id"] == str(ctx.session_id)
     response = await business_model(ontology_id, request, ctx.workspace_id, db=db)
     business_model_data = response["data"]
     assert business_model_data.session_id == ctx.session_id
@@ -252,6 +269,7 @@ async def test_stale_and_conflicting_drafts_cannot_be_applied(
 ) -> None:
     db = postgres
     ctx, ontology_id, version_id = await build_customer_exploration(db, customer_model)
+    assert ctx.workspace_id is not None and ctx.user_id is not None
     coordinates = (db, ctx.workspace_id, ctx.user_id, ontology_id, ctx.session_id)
     await service.generate_session_document(*coordinates)
     draft = await service.generate_session_draft(*coordinates)

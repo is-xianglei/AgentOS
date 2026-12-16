@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
@@ -16,7 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.models import (
@@ -60,7 +60,7 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-async def require_manager(db: AsyncSession, workspace_id: int, user_id: int, message: str) -> None:
+async def require_manager(db: AsyncSession, workspace_id: UUID, user_id: UUID, message: str) -> None:
     """非工作区管理员返回 403 ontology_permission_denied；放在脚本最前面，先于读本体与加锁。"""
     member = await WorkspaceService(db).require_active_membership(workspace_id, user_id)
     if not await AuthorizationService(db).allows_member(
@@ -112,8 +112,8 @@ def filter_layout(layout: Mapping[str, Any] | None) -> dict[str, Any]:
 class ReleaseRef:
     """当前发布的轻量引用，交给运行态域使用。"""
 
-    ontology_id: int
-    release_id: int
+    ontology_id: UUID
+    release_id: UUID
     version_number: str
     published_at: datetime | None
 
@@ -128,14 +128,14 @@ class OntologyService:
     # -------------------------------------------------------------- 查找
 
     async def get_ontology(
-        self, workspace_id: int, ontology_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, ontology_id: UUID, *, for_update: bool = False
     ) -> OntologyRecord:
         record = await self.repo.get(workspace_id, ontology_id, for_update=for_update)
         if record is None:
             raise ontology_error("ontology_not_found", details={"ontology_id": ontology_id})
         return record
 
-    async def get_ontology_by_id(self, ontology_id: int, *, for_update: bool = False) -> OntologyRecord:
+    async def get_ontology_by_id(self, ontology_id: UUID, *, for_update: bool = False) -> OntologyRecord:
         """后台 Worker 用：不按工作区过滤。"""
         record = await self.repo.get_by_id(ontology_id, for_update=for_update)
         if record is None:
@@ -143,38 +143,38 @@ class OntologyService:
         return record
 
     async def find_ontology_by_id(
-        self, ontology_id: int, *, for_update: bool = False
+        self, ontology_id: UUID, *, for_update: bool = False
     ) -> OntologyRecord | None:
         """后台事件需要区分本体已删除与版本变化时使用。"""
         return await self.repo.get_by_id(ontology_id, for_update=for_update)
 
-    async def list_ontology_records(self, workspace_id: int) -> list[OntologyRecord]:
+    async def list_ontology_records(self, workspace_id: UUID) -> list[OntologyRecord]:
         """返回工作区内的本体记录，供本体运行态域组合网络读模型。"""
         return await self.repo.list_all(workspace_id)
 
     async def list_ontology_records_by_ids(
-        self, ontology_ids: Sequence[int] | set[int]
+        self, ontology_ids: Sequence[UUID] | set[UUID]
     ) -> list[OntologyRecord]:
         """按 ID 批量读取本体记录，供本体运行态域内部编排。"""
         return await self.repo.list_by_ids(ontology_ids)
 
     async def find_ontology(
-        self, workspace_id: int, ontology_id: int
+        self, workspace_id: UUID, ontology_id: UUID
     ) -> OntologyRecord | None:
         """查找工作区内本体，保留调用方区分缺失记录的能力。"""
         return await self.repo.get(workspace_id, ontology_id)
 
-    async def domain_names(self, domain_ids: Sequence[int]) -> dict[int, str]:
+    async def domain_names(self, domain_ids: Sequence[UUID]) -> dict[UUID, str]:
         """按领域 ID 批量读取领域名，供本体运行态读模型组合使用。"""
         return await self.repo.domain_names(domain_ids)
 
-    async def version_numbers(self, ontology_id: int) -> dict[int, str]:
+    async def version_numbers(self, ontology_id: UUID) -> dict[UUID, str]:
         """返回本体版本 ID 到版本号的映射，供运行态日志展示版本标签。"""
         versions = await self.repo.list_versions_light(ontology_id)
         return {item.id: item.version_number for item in versions}
 
     async def get_version(
-        self, ontology: OntologyRecord, version_id: int, *, for_update: bool = False
+        self, ontology: OntologyRecord, version_id: UUID, *, for_update: bool = False
     ) -> OntologyVersionRecord:
         record = await self.repo.get_version(ontology.id, version_id, for_update=for_update)
         if record is None:
@@ -183,12 +183,12 @@ class OntologyService:
 
     async def release_owners(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
-        release_ids: Sequence[int] | None = None,
-        ontology_id: int | None = None,
+        release_ids: Sequence[UUID] | None = None,
+        ontology_id: UUID | None = None,
         include_deleted: bool = False,
-    ) -> dict[int, int]:
+    ) -> dict[UUID, UUID]:
         """供跨域绑定验证和历史修订查询使用。"""
         if release_ids == []:
             return {}
@@ -198,12 +198,12 @@ class OntologyService:
 
     async def release_details(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
-        release_ids: Sequence[int] | None = None,
-        ontology_id: int | None = None,
+        release_ids: Sequence[UUID] | None = None,
+        ontology_id: UUID | None = None,
         include_deleted: bool = False,
-    ) -> dict[int, ReleaseRef]:
+    ) -> dict[UUID, ReleaseRef]:
         """按发布版 ID 返回所属本体和版本号。"""
         if release_ids == []:
             return {}
@@ -228,16 +228,16 @@ class OntologyService:
             return None
         return await self.repo.get_version(ontology.id, ontology.current_release_id)
 
-    async def dataset_bindings(self, workspace_id: int, dataset_id: int) -> list[dict[str, Any]]:
+    async def dataset_bindings(self, workspace_id: UUID, dataset_id: UUID) -> list[dict[str, Any]]:
         """引用该数据集的映射：工作区内可编辑草稿与当前发布的快照（docs/data-integration-design.html I8）。
 
         对象映射看 curated_dataset_id，关系映射看源、目标、边三个数据集；同一本体的同一映射只算一次。
         """
-        bindings: dict[tuple[int, str], dict[str, Any]] = {}
+        bindings: dict[tuple[UUID, str], dict[str, Any]] = {}
         for ontology_id, ontology_name, raw in await self.repo.binding_snapshots(workspace_id):
             data = snap.normalize_snapshot(raw)
             for item in data["mappings"]:
-                if item.get("curated_dataset_id") == dataset_id:
+                if snap.parse_snapshot_uuid(item.get("curated_dataset_id")) == dataset_id:
                     bindings.setdefault(
                         (ontology_id, str(item.get("id"))),
                         {
@@ -250,7 +250,8 @@ class OntologyService:
                     )
             for item in data["link_mappings"]:
                 ids = {
-                    item.get(key) for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id")
+                    snap.parse_snapshot_uuid(item.get(key))
+                    for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id")
                 }
                 if dataset_id in ids:
                     bindings.setdefault(
@@ -266,7 +267,7 @@ class OntologyService:
         return list(bindings.values())
 
     async def require_release(
-        self, ontology: OntologyRecord, release_id: int | None = None
+        self, ontology: OntologyRecord, release_id: UUID | None = None
     ) -> OntologyVersionRecord:
         """取当前发布；给了 release_id 时取该发布（只能是本体的发布节点）。"""
         if release_id is not None and release_id != ontology.current_release_id:
@@ -283,11 +284,11 @@ class OntologyService:
         """当前发布，未发布时取最新草稿。"""
         return await self.current_release(ontology) or await self.repo.latest_draft(ontology.id)
 
-    async def release_ref(self, ontology: OntologyRecord, release_id: int | None = None) -> ReleaseRef:
+    async def release_ref(self, ontology: OntologyRecord, release_id: UUID | None = None) -> ReleaseRef:
         release = await self.require_release(ontology, release_id)
         return ReleaseRef(ontology.id, release.id, release.version_number, release.published_at)
 
-    async def user_names(self, user_ids: Sequence[int | None]) -> dict[int, str]:
+    async def user_names(self, user_ids: Sequence[UUID | None]) -> dict[UUID, str]:
         ids = sorted({item for item in user_ids if item is not None})
         if not ids:
             return {}
@@ -297,7 +298,7 @@ class OntologyService:
     # -------------------------------------------------------------- 领域
 
     async def resolve_domain(
-        self, workspace_id: int, name: str, actor_user_id: int | None
+        self, workspace_id: UUID, name: str, actor_user_id: UUID | None
     ) -> OntologyDomainRecord:
         """新建、导入、改本体时按名称取领域，不存在就创建。
 
@@ -326,20 +327,22 @@ class OntologyService:
                 name=item.name,
                 description=item.description,
                 ontology_count=counts.get(item.id, 0),
-                created_by=names.get(item.created_by_user_id or 0, ""),
+                created_by=names.get(item.created_by_user_id, "")
+                if item.created_by_user_id is not None
+                else "",
                 created_at=item.created_at,
                 updated_at=item.updated_at,
             )
             for item in domains
         ]
 
-    async def list_domains(self, workspace_id: int, search: str | None) -> list[OntologyDomainItem]:
+    async def list_domains(self, workspace_id: UUID, search: str | None) -> list[OntologyDomainItem]:
         return await self.domain_items(
             await self.repo.list_domains(workspace_id, (search or "").strip() or None)
         )
 
     async def _require_domain(
-        self, workspace_id: int, domain_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, domain_id: UUID, *, for_update: bool = False
     ) -> OntologyDomainRecord:
         domain = await self.repo.get_domain(workspace_id, domain_id, for_update=for_update)
         if domain is None:
@@ -355,7 +358,7 @@ class OntologyService:
             raise ontology_error("domain_name_conflict", f"领域「{name}」已存在") from exc
 
     async def create_domain(
-        self, workspace_id: int, actor_user_id: int, payload: OntologyDomainCreateRequest
+        self, workspace_id: UUID, actor_user_id: UUID, payload: OntologyDomainCreateRequest
     ) -> OntologyDomainRecord:
         if await self.repo.find_domain(workspace_id, payload.name) is not None:
             raise ontology_error("domain_name_conflict", f"领域「{payload.name}」已存在")
@@ -370,7 +373,7 @@ class OntologyService:
         return record
 
     async def update_domain(
-        self, workspace_id: int, domain_id: int, payload: OntologyDomainUpdateRequest
+        self, workspace_id: UUID, domain_id: UUID, payload: OntologyDomainUpdateRequest
     ) -> OntologyDomainRecord:
         """改名只改领域这一行：本体经 domain_id 引用，列表与详情读出时自然换成新名称。"""
         record = await self._require_domain(workspace_id, domain_id, for_update=True)
@@ -384,7 +387,7 @@ class OntologyService:
         await self._flush_domain(record.name)
         return record
 
-    async def delete_domain(self, workspace_id: int, domain_id: int) -> None:
+    async def delete_domain(self, workspace_id: UUID, domain_id: UUID) -> None:
         """软删除；仍有本体在用时拒绝。
 
         先拿行锁再数引用：正引用它的本体事务持有共享锁（resolve_domain），提交后这里才数得到。
@@ -434,7 +437,9 @@ class OntologyService:
                     action_count=int(stats.get("actions", 0)),
                     sentinel_count=int(stats.get("sentinels", 0)),
                     projection_status=record.projection_status,
-                    created_by=names.get(record.created_by_user_id or 0, ""),
+                    created_by=names.get(record.created_by_user_id, "")
+                    if record.created_by_user_id is not None
+                    else "",
                     created_at=record.created_at,
                     updated_at=record.updated_at,
                 )
@@ -443,14 +448,14 @@ class OntologyService:
 
     async def list_page(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         name: str | None,
         domain: str | None,
         page: int,
         page_size: int,
     ) -> OntologyPage:
-        domain_id: int | None = None
+        domain_id: UUID | None = None
         if domain:
             found = await self.repo.find_domain(workspace_id, domain)
             if found is None:
@@ -467,13 +472,13 @@ class OntologyService:
             items=await self.list_items(records), total=total, page=page, page_size=page_size
         )
 
-    async def detail(self, workspace_id: int, ontology_id: int) -> OntologyListItem:
+    async def detail(self, workspace_id: UUID, ontology_id: UUID) -> OntologyListItem:
         return (await self.list_items([await self.get_ontology(workspace_id, ontology_id)]))[0]
 
     async def _insert_ontology(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         *,
         name: str,
         domain: str,
@@ -506,7 +511,7 @@ class OntologyService:
     async def _insert_initial_release(
         self,
         ontology: OntologyRecord,
-        actor_user_id: int,
+        actor_user_id: UUID,
         snapshot: Mapping[str, Any],
         layout: Mapping[str, Any] | None,
         label: str,
@@ -542,7 +547,7 @@ class OntologyService:
         return release
 
     async def create(
-        self, workspace_id: int, actor_user_id: int, payload: OntologyCreateRequest
+        self, workspace_id: UUID, actor_user_id: UUID, payload: OntologyCreateRequest
     ) -> OntologyRecord:
         record = await self._insert_ontology(
             workspace_id,
@@ -565,9 +570,9 @@ class OntologyService:
 
     async def update(
         self,
-        workspace_id: int,
-        ontology_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        ontology_id: UUID,
+        actor_user_id: UUID,
         payload: OntologyUpdateRequest,
     ) -> OntologyRecord:
         record = await self.get_ontology(workspace_id, ontology_id, for_update=True)
@@ -602,7 +607,7 @@ class OntologyService:
             raise ontology_error("ontology_name_conflict") from exc
         return record
 
-    async def soft_delete(self, workspace_id: int, ontology_id: int) -> OntologyRecord:
+    async def soft_delete(self, workspace_id: UUID, ontology_id: UUID) -> OntologyRecord:
         """本体和版本软删除；试跑投影物理删除。运行态由调用方经 ontology_runtime 清掉。"""
         record = await self.get_ontology(workspace_id, ontology_id, for_update=True)
         now = utc_now()
@@ -622,7 +627,7 @@ class OntologyService:
     # -------------------------------------------------------------- 导入导出
 
     async def import_package(
-        self, workspace_id: int, actor_user_id: int, package: Mapping[str, Any]
+        self, workspace_id: UUID, actor_user_id: UUID, package: Mapping[str, Any]
     ) -> tuple[OntologyRecord, OntologyVersionRecord]:
         errors: list[dict[str, str]] = []
         meta = package.get("ontology") if isinstance(package.get("ontology"), Mapping) else {}
@@ -698,7 +703,7 @@ class OntologyService:
         )
         return record, version
 
-    async def export_package(self, workspace_id: int, ontology_id: int) -> OntologyExportPackage:
+    async def export_package(self, workspace_id: UUID, ontology_id: UUID) -> OntologyExportPackage:
         record = await self.get_ontology(workspace_id, ontology_id)
         version = await self.effective_version(record)
         snapshot = snap.normalize_snapshot(version.snapshot if version is not None else None)
@@ -728,7 +733,7 @@ class OntologyService:
 
     # -------------------------------------------------------------- 版本树与草稿
 
-    def trial_item(self, trial: OntologyTrialRunRecord, names: Mapping[int, str]) -> TrialRunItem:
+    def trial_item(self, trial: OntologyTrialRunRecord, names: Mapping[UUID, str]) -> TrialRunItem:
         return TrialRunItem(
             id=trial.id,
             version_id=trial.version_id,
@@ -739,7 +744,9 @@ class OntologyService:
             dataset_versions=list(trial.dataset_versions or []),
             result=dict(trial.result or {}),
             impact_hash=trial.impact_hash,
-            created_by=names.get(trial.created_by_user_id or 0, ""),
+            created_by=names.get(trial.created_by_user_id, "")
+            if trial.created_by_user_id is not None
+            else "",
             created_at=trial.created_at,
             completed_at=trial.completed_at,
         )
@@ -771,7 +778,9 @@ class OntologyService:
                     snapshot_hash=version.snapshot_hash,
                     has_semantic_layer=has_semantic,
                     semantic_revision=semantic_revision,
-                    created_by=names.get(version.created_by_user_id or 0, ""),
+                    created_by=names.get(version.created_by_user_id, "")
+                    if version.created_by_user_id is not None
+                    else "",
                     created_at=version.created_at,
                     published_at=version.published_at,
                     latest_trial=self.trial_item(trial, names) if trial is not None else None,
@@ -779,7 +788,7 @@ class OntologyService:
             )
         return nodes
 
-    async def version_tree(self, workspace_id: int, ontology_id: int) -> VersionTree:
+    async def version_tree(self, workspace_id: UUID, ontology_id: UUID) -> VersionTree:
         record = await self.get_ontology(workspace_id, ontology_id)
         versions = await self.repo.list_versions_light(record.id)
         current = next((item for item in versions if item.id == record.current_release_id), None)
@@ -793,10 +802,10 @@ class OntologyService:
 
     async def create_draft(
         self,
-        workspace_id: int,
-        ontology_id: int,
-        source_version_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        ontology_id: UUID,
+        source_version_id: UUID,
+        actor_user_id: UUID,
         payload: DraftCreateRequest,
     ) -> OntologyVersionRecord:
         # 锁本体行：同一本体并发分草稿时编号串行分配，唯一约束兜底。
@@ -830,7 +839,7 @@ class OntologyService:
     @staticmethod
     def _recovery_base(
         record: OntologyRecord, source: OntologyVersionRecord, payload: DraftCreateRequest
-    ) -> int | None:
+    ) -> UUID | None:
         """从历史发布恢复：复制历史快照，但以当前发布作验证基线；客户端确认过的当前发布必须仍是当前发布。"""
         current_id = record.current_release_id
         if source.node_kind != "release" or source.id == current_id:
@@ -855,7 +864,7 @@ class OntologyService:
         return current_id
 
     async def delete_draft(
-        self, workspace_id: int, ontology_id: int, version_id: int
+        self, workspace_id: UUID, ontology_id: UUID, version_id: UUID
     ) -> OntologyVersionRecord:
         record = await self.get_ontology(workspace_id, ontology_id, for_update=True)
         version = await self.get_version(record, version_id, for_update=True)
@@ -883,7 +892,7 @@ class OntologyService:
 
 async def list_ontologies(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     name: str | None,
     domain: str | None,
     page: int,
@@ -894,12 +903,12 @@ async def list_ontologies(
     )
 
 
-async def read_ontology(db: AsyncSession, workspace_id: int, ontology_id: int) -> OntologyListItem:
+async def read_ontology(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> OntologyListItem:
     return await OntologyService(db).detail(workspace_id, ontology_id)
 
 
 async def create_ontology(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, payload: OntologyCreateRequest
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, payload: OntologyCreateRequest
 ) -> OntologyListItem:
     service = OntologyService(db)
     record = await service.create(workspace_id, actor_user_id, payload)
@@ -908,9 +917,9 @@ async def create_ontology(
 
 async def update_ontology(
     db: AsyncSession,
-    workspace_id: int,
-    ontology_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    actor_user_id: UUID,
     payload: OntologyUpdateRequest,
 ) -> OntologyListItem:
     service = OntologyService(db)
@@ -918,7 +927,7 @@ async def update_ontology(
     return (await service.list_items([record]))[0]
 
 
-async def delete_ontology(db: AsyncSession, workspace_id: int, ontology_id: int) -> OntologyDeleteResult:
+async def delete_ontology(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> OntologyDeleteResult:
     """本体和版本软删除；运行态数据物理删除（长写事务）。Neo4j 投影由动作层在提交后删除。"""
     from ontology_runtime.service import OntologyRuntimeService
 
@@ -927,12 +936,12 @@ async def delete_ontology(db: AsyncSession, workspace_id: int, ontology_id: int)
     return OntologyDeleteResult(deleted=True)
 
 
-async def list_domains(db: AsyncSession, workspace_id: int, search: str | None) -> list[OntologyDomainItem]:
+async def list_domains(db: AsyncSession, workspace_id: UUID, search: str | None) -> list[OntologyDomainItem]:
     return await OntologyService(db).list_domains(workspace_id, search)
 
 
 async def create_domain(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, payload: OntologyDomainCreateRequest
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, payload: OntologyDomainCreateRequest
 ) -> OntologyDomainItem:
     service = OntologyService(db)
     record = await service.create_domain(workspace_id, actor_user_id, payload)
@@ -940,20 +949,20 @@ async def create_domain(
 
 
 async def update_domain(
-    db: AsyncSession, workspace_id: int, domain_id: int, payload: OntologyDomainUpdateRequest
+    db: AsyncSession, workspace_id: UUID, domain_id: UUID, payload: OntologyDomainUpdateRequest
 ) -> OntologyDomainItem:
     service = OntologyService(db)
     record = await service.update_domain(workspace_id, domain_id, payload)
     return (await service.domain_items([record]))[0]
 
 
-async def delete_domain(db: AsyncSession, workspace_id: int, domain_id: int) -> DomainDeleteResult:
+async def delete_domain(db: AsyncSession, workspace_id: UUID, domain_id: UUID) -> DomainDeleteResult:
     await OntologyService(db).delete_domain(workspace_id, domain_id)
     return DomainDeleteResult(deleted=True)
 
 
 async def import_ontology(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, package: dict[str, Any]
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, package: dict[str, Any]
 ) -> OntologyImportResult:
     service = OntologyService(db)
     record, version = await service.import_package(workspace_id, actor_user_id, package)
@@ -972,20 +981,20 @@ async def import_ontology(
     )
 
 
-async def export_ontology(db: AsyncSession, workspace_id: int, ontology_id: int) -> OntologyExportPackage:
+async def export_ontology(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> OntologyExportPackage:
     return await OntologyService(db).export_package(workspace_id, ontology_id)
 
 
-async def read_version_tree(db: AsyncSession, workspace_id: int, ontology_id: int) -> VersionTree:
+async def read_version_tree(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> VersionTree:
     return await OntologyService(db).version_tree(workspace_id, ontology_id)
 
 
 async def create_draft(
     db: AsyncSession,
-    workspace_id: int,
-    ontology_id: int,
-    source_version_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    source_version_id: UUID,
+    actor_user_id: UUID,
     payload: DraftCreateRequest,
 ) -> VersionNodeItem:
     service = OntologyService(db)
@@ -996,7 +1005,7 @@ async def create_draft(
 
 
 async def delete_draft(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID
 ) -> VersionDeleteResult:
     version = await OntologyService(db).delete_draft(workspace_id, ontology_id, version_id)
     return VersionDeleteResult(id=version.id, version_number=version.version_number)

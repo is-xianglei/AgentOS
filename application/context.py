@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,18 +34,18 @@ class ApplicationDevelopmentState(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    application_id: int
+    application_id: UUID
     application_name: str
-    base_revision_id: int | None
+    base_revision_id: UUID | None
     protected_files: tuple[str, ...] = ()
 
 
 async def bind_development_context(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
-    application_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
+    application_id: UUID,
 ) -> SessionContextView:
     """校验会话与应用开发权限后激活对应的应用上下文。"""
     from application.service import ApplicationService
@@ -72,9 +72,9 @@ async def bind_development_context(
 
 async def create_development_session(
     db: AsyncSession,
-    user_id: int,
-    workspace_id: int,
-    application_id: int,
+    user_id: UUID,
+    workspace_id: UUID,
+    application_id: UUID,
 ) -> SessionResponse:
     """创建普通主 Agent 会话并在同一事务中绑定应用开发上下文。"""
     from application.service import ApplicationService
@@ -89,7 +89,7 @@ async def create_development_session(
         title=target.name,
         metadata={
             "app_id": str(application_id),
-            "application_id": application_id,
+            "application_id": str(application_id),
         },
         user_id=user_id,
         workspace_id=workspace_id,
@@ -107,8 +107,8 @@ async def create_development_session(
 async def _resolve_target(
     db: AsyncSession,
     context: SessionContextRecord,
-    user_id: int,
-    workspace_id: int,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> ApplicationDevelopmentContext:
     from application.service import ApplicationService
 
@@ -125,8 +125,8 @@ async def _resolve_target(
 async def _can_write(
     db: AsyncSession,
     context: SessionContextRecord,
-    user_id: int,
-    workspace_id: int,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> bool:
     try:
         await SessionService(db).require_write_access(context.session_id, user_id, workspace_id)

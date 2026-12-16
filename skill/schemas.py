@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -18,8 +19,8 @@ class SkillResourceItem(BaseModel):
 class SkillResponse(BaseModel):
     """列表精简视图:仅元数据,无正文、无资源清单。"""
 
-    id: int = Field(description="skillID")
-    workspace_id: int = Field(description="所属工作区ID")
+    id: UUID = Field(description="skillID")
+    workspace_id: UUID = Field(description="所属工作区ID")
     name: str = Field(description="skill 名称(kebab-case)")
     description: str = Field(description="skill 描述")
     version: str | None = Field(default=None, description="版本号")

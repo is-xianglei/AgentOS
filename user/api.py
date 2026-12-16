@@ -1,4 +1,5 @@
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
@@ -50,9 +51,8 @@ async def update_current_user(
     *, db: DatabaseSession,
 ):
     """更新当前登录用户的信息"""
-    user = await user_scripts.update_user(
-        db, current_user.id, payload.model_dump(exclude_unset=True)
-    )
+    changes = payload.model_dump(mode="json", exclude_unset=True)
+    user = await user_scripts.update_user(db, current_user.id, changes)
     return ok(user, request)
 
 
@@ -115,7 +115,7 @@ async def list_users(
 
 @router.get("/{user_id}", summary="查询用户详情", response_model=ApiResponse[UserResponse])
 async def get_user(
-    user_id: int,
+    user_id: UUID,
     request: Request,
     current_user: CurrentAdmin,
     workspace_id: CurrentWorkspaceId,
@@ -129,16 +129,15 @@ async def get_user(
 
 @router.patch("/{user_id}", summary="更新用户信息", response_model=ApiResponse[UserResponse])
 async def update_user(
-    user_id: int,
+    user_id: UUID,
     payload: UserUpdateRequest,
     request: Request,
     current_user: PlatformAdmin,
     *, db: DatabaseSession,
 ):
     """更新指定用户，仅平台管理员可用。"""
-    user = await user_scripts.update_user(
-        db, user_id, payload.model_dump(exclude_unset=True)
-    )
+    changes = payload.model_dump(mode="json", exclude_unset=True)
+    user = await user_scripts.update_user(db, user_id, changes)
     return ok(user, request)
 
 
@@ -148,7 +147,7 @@ async def update_user(
     response_model=ApiResponse[UserResponse],
 )
 async def change_password(
-    user_id: int,
+    user_id: UUID,
     payload: UserChangePasswordRequest,
     request: Request,
     current_user: PlatformAdmin,
@@ -161,7 +160,7 @@ async def change_password(
 
 @router.delete("/{user_id}", summary="删除用户", response_model=ApiResponse[dict])
 async def delete_user(
-    user_id: int,
+    user_id: UUID,
     request: Request,
     current_user: PlatformAdmin,
     *, db: DatabaseSession,

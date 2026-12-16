@@ -1,4 +1,5 @@
 from typing import cast
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
@@ -71,7 +72,7 @@ async def list_agents(
     response_model=ApiResponse[AgentResponse],
 )
 async def get_agent(
-    agent_id: int,
+    agent_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -87,7 +88,7 @@ async def get_agent(
     response_model=ApiResponse[AgentResponse],
 )
 async def update_agent(
-    agent_id: int,
+    agent_id: UUID,
     payload: AgentUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -107,7 +108,7 @@ async def update_agent(
     response_model=ApiResponse[AgentDeleteResult],
 )
 async def delete_agent(
-    agent_id: int,
+    agent_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -123,7 +124,7 @@ async def delete_agent(
     response_model=ApiResponse[AgentResponse],
 )
 async def replace_agent_tools(
-    agent_id: int,
+    agent_id: UUID,
     payload: AgentToolBindingsRequest,
     request: Request,
     current_user: CurrentUser,
@@ -146,7 +147,7 @@ async def replace_agent_tools(
     response_model=ApiResponse[AgentResponse],
 )
 async def replace_agent_skills(
-    agent_id: int,
+    agent_id: UUID,
     payload: AgentSkillBindingsRequest,
     request: Request,
     current_user: CurrentUser,
@@ -169,7 +170,7 @@ async def replace_agent_skills(
     response_model=ApiResponse[AgentResponse],
 )
 async def replace_agent_mcp_servers(
-    agent_id: int,
+    agent_id: UUID,
     payload: AgentMcpBindingsRequest,
     request: Request,
     current_user: CurrentUser,

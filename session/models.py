@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar
-from uuid import UUID, uuid4
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
@@ -17,12 +17,11 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from core.runs import RUN_END_REASONS, RUN_PHASES
-from database.base import Base, json_type, sql_in
+from database.base import Base, UUIDPrimaryKey, WriteSequence, json_type, sql_in
 
 if TYPE_CHECKING:
     from agent.models import AgentRecord
@@ -73,7 +72,7 @@ class SessionRecord(Base):
         {"schema": "runtime", "comment": "会话主记录"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="会话ID")
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="会话ID")
     title: Mapped[str] = mapped_column(String(200), default="新会话", comment="会话标题")
     lifecycle: Mapped[str] = mapped_column(
         String(16),
@@ -82,7 +81,7 @@ class SessionRecord(Base):
         comment="生命周期: active 使用中 / archived 已归档;运行态由最近的回合派生,不存",
     )
     model_name: Mapped[str | None] = mapped_column(String(120), nullable=True, comment="模型名称")
-    model_provider_id: Mapped[str | None] = mapped_column(
+    model_provider_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.model_providers.provider_id", ondelete="SET NULL"),
         nullable=True,
         comment="本会话指定的模型供应商ID（关联 model_providers.provider_id 主键）",
@@ -102,31 +101,31 @@ class SessionRecord(Base):
     )
 
     # 归属：创建者、工作区，以及会话绑定的 Agent、锁定的 Workflow 或选用的 Team
-    user_id: Mapped[int | None] = mapped_column(
+    user_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
         comment="创建用户ID（关联 users.id 主键）",
     )
-    workspace_id: Mapped[int | None] = mapped_column(
+    workspace_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
-    agent_id: Mapped[int | None] = mapped_column(
+    agent_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="会话绑定的 Agent ID（关联 agents.id 主键），空表示使用默认 Agent",
     )
-    workflow_id: Mapped[int | None] = mapped_column(
+    workflow_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.workflows.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="会话锁定的 Workflow ID（关联 workflows.id 主键），空表示普通 Agent 会话",
     )
-    team_definition_id: Mapped[int | None] = mapped_column(
+    team_definition_id: Mapped[UUID | None] = mapped_column(
         ForeignKey(
             "agent.team_definitions.id",
             ondelete="SET NULL",
@@ -144,17 +143,17 @@ class SessionRecord(Base):
         index=True,
         comment="可见性: private/workspace/public",
     )
-    shared_with: Mapped[list[int]] = mapped_column(
+    shared_with: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="共享用户ID列表（关联 users.id 主键）",
     )
-    shared_with_departments: Mapped[list[int]] = mapped_column(
+    shared_with_departments: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="共享部门ID列表（关联 departments.id 主键，访问时动态包含子部门）",
     )
-    shared_with_groups: Mapped[list[int]] = mapped_column(
+    shared_with_groups: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="共享群组ID列表（关联 groups.id 主键）",
@@ -214,8 +213,8 @@ class SessionContextRecord(Base):
         {"schema": "runtime", "comment": "会话上下文：会话当前在哪个领域、哪个目标上工作"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="上下文ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="上下文ID")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
@@ -226,9 +225,13 @@ class SessionContextRecord(Base):
     target_kind: Mapped[str] = mapped_column(
         String(64), comment="目标类型，如 ontology_draft_version"
     )
-    target_id: Mapped[int | None] = mapped_column(
-        BigInteger, nullable=True, index=True,
-        comment="由 target_kind 指定的目标ID，ontology_draft_version 关联 ontology_versions.id 主键，目标删除后保留历史",
+    target_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        index=True,
+        comment=(
+            "目标ID，ontology_draft_version 关联 ontology_versions.id 主键，"
+            "application 关联 applications.id 主键"
+        ),
     )
     state: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()),
@@ -248,7 +251,7 @@ class SessionContextRecord(Base):
         index=True,
         comment="状态: active 当前使用 / suspended 已挂起 / closed 已关闭",
     )
-    created_by: Mapped[int | None] = mapped_column(
+    created_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -258,16 +261,19 @@ class SessionContextRecord(Base):
 
 class SessionMessage(Base):
     __tablename__ = "session_messages"
-    __table_args__: ClassVar[dict[str, str]] = {"schema": "runtime", "comment": "会话上下文消息"}
+    __table_args__ = (
+        Index("ix_session_messages_session_sequence", "session_id", "sequence"),
+        {"schema": "runtime", "comment": "会话上下文消息"},
+    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="消息ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="消息ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
         # 轮次也引用起止消息，沿用迁移中后建的反向外键，避免元数据排序成环。
         ForeignKey(
             "runtime.session_turns.id",
@@ -311,6 +317,7 @@ class SessionMessage(Base):
 class SessionTurnRecord(Base):
     __tablename__ = "session_turns"
     __table_args__ = (
+        UniqueConstraint("predecessor_id", name="uq_session_turns_predecessor"),
         UniqueConstraint(
             "memory_context_id",
             name="uq_session_turns_memory_context_id",
@@ -341,32 +348,37 @@ class SessionTurnRecord(Base):
                 f"{sql_in('status', TURN_ACTIVE_STATUSES)} AND is_deleted = false"
             ),
         ),
-        # 会话的最近一轮（派生会话运行态、跟随最新回合）按起始消息倒序取第一条，同时承担按会话查轮次。
-        Index("ix_session_turns_session_latest", "session_id", "started_message_id"),
+        # 轮次按数据库分配的顺序取最近一条，身份 ID 不承担顺序语义。
+        Index("ix_session_turns_session_latest", "session_id", "sequence"),
         {"schema": "runtime", "comment": "Agent交互轮次记录"},
     )
 
-    id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        primary_key=True,
-        default=uuid4,
-        comment="轮次ID",
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="轮次ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    predecessor_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "runtime.session_turns.id",
+            ondelete="SET NULL",
+            name="fk_session_turns_predecessor",
+        ),
+        nullable=True,
+        comment="前驱ID（关联 session_turns.id 主键），同一前驱至多创建一个后继",
     )
-    session_id: Mapped[int] = mapped_column(
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    user_id: Mapped[int] = mapped_column(
+    user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="发起用户ID（关联 users.id 主键）",
     )
-    workspace_id: Mapped[int] = mapped_column(
+    workspace_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="可信工作区ID（关联 workspaces.id 主键）",
     )
-    context_id: Mapped[int | None] = mapped_column(
+    context_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("runtime.session_contexts.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -384,7 +396,7 @@ class SessionTurnRecord(Base):
         server_default="user",
         comment="轮次来源: user 用户发言 / team 队友消息自动触发",
     )
-    started_message_id: Mapped[int] = mapped_column(
+    started_message_id: Mapped[UUID] = mapped_column(
         ForeignKey(
             "runtime.session_messages.id",
             ondelete="RESTRICT",
@@ -394,7 +406,7 @@ class SessionTurnRecord(Base):
         unique=True,
         comment="启动轮次的原始用户消息ID（关联 session_messages.id 主键）",
     )
-    completed_message_id: Mapped[int | None] = mapped_column(
+    completed_message_id: Mapped[UUID | None] = mapped_column(
         ForeignKey(
             "runtime.session_messages.id",
             ondelete="RESTRICT",
@@ -405,8 +417,7 @@ class SessionTurnRecord(Base):
         unique=True,
         comment="成功完成轮次的最终助手消息ID（关联 session_messages.id 主键）",
     )
-    memory_context_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    memory_context_id: Mapped[UUID | None] = mapped_column(
         # 先定义轮次及依赖它的记忆快照，再建立轮次到快照的反向引用。
         ForeignKey(
             "runtime.turn_memory_contexts.id",
@@ -460,15 +471,19 @@ class SessionTurnRecord(Base):
 
 class SessionSnapshot(Base):
     __tablename__ = "session_snapshots"
-    __table_args__: ClassVar[dict[str, str]] = {"schema": "runtime", "comment": "会话压缩快照"}
+    __table_args__ = (
+        Index("ix_session_snapshots_session_sequence", "session_id", "sequence"),
+        {"schema": "runtime", "comment": "会话压缩快照"},
+    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="快照ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="快照ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    through_message_id: Mapped[int | None] = mapped_column(
+    through_message_id: Mapped[UUID | None] = mapped_column(
         ForeignKey(
             "runtime.session_messages.id",
             ondelete="RESTRICT",
@@ -504,6 +519,7 @@ class SessionInputRecord(Base):
         Index(
             "ix_session_inputs_pending",
             "session_id",
+            "sequence",
             postgresql_where=text("consumed_at IS NULL"),
         ),
         # 客户端发言ID是幂等键，范围是发起用户（新会话的请求还没有会话ID）；已软删除的行仍占着它，重复提交不会重新执行。
@@ -517,13 +533,14 @@ class SessionInputRecord(Base):
         {"schema": "runtime", "comment": "会话待消费输入"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="输入ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="输入ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    user_id: Mapped[int] = mapped_column(
+    user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="发言用户ID（关联 users.id 主键）",
@@ -552,13 +569,12 @@ class SessionInputRecord(Base):
         comment="认领入史时间,空表示待消费",
     )
     consumed_turn_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
         ForeignKey("runtime.session_turns.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="认领该输入的轮次ID（关联 session_turns.id 主键）",
     )
-    consumed_message_id: Mapped[int | None] = mapped_column(
+    consumed_message_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("runtime.session_messages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,

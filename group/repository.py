@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import Select, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,8 +8,8 @@ from group.models import GroupMemberRecord, GroupRecord
 
 
 def _visible_groups(
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     *,
     include_private: bool,
 ) -> Select[tuple[GroupRecord]]:
@@ -47,14 +48,14 @@ class GroupRepository:
         await self.db.refresh(group)
         return group
 
-    async def get(self, workspace_id: int, group_id: int) -> GroupRecord | None:
+    async def get(self, workspace_id: UUID, group_id: UUID) -> GroupRecord | None:
         stmt = select(GroupRecord).where(
             GroupRecord.id == group_id,
             GroupRecord.workspace_id == workspace_id,
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def get_for_update(self, workspace_id: int, group_id: int) -> GroupRecord | None:
+    async def get_for_update(self, workspace_id: UUID, group_id: UUID) -> GroupRecord | None:
         """锁定群组并刷新状态，串行化负责人转让。"""
         stmt = (
             select(GroupRecord)
@@ -69,8 +70,8 @@ class GroupRepository:
 
     async def list_visible(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         include_private: bool,
         group_type: str | None = None,
@@ -113,10 +114,10 @@ class GroupMemberRepository:
     async def create_or_restore(
         self,
         *,
-        group_id: int,
-        user_id: int,
+        group_id: UUID,
+        user_id: UUID,
         role: str,
-        invited_by: int | None,
+        invited_by: UUID | None,
         joined_at: datetime | None,
     ) -> GroupMemberRecord:
         """新建成员记录；该用户已有记录（含软删除的旧记录）时复用该行并覆盖字段。
@@ -147,8 +148,8 @@ class GroupMemberRepository:
 
     async def get(
         self,
-        group_id: int,
-        user_id: int,
+        group_id: UUID,
+        user_id: UUID,
         *,
         include_deleted: bool = False,
     ) -> GroupMemberRecord | None:
@@ -162,7 +163,7 @@ class GroupMemberRepository:
 
     async def list_by_group(
         self,
-        group_id: int,
+        group_id: UUID,
         *,
         include_pending: bool,
     ) -> list[GroupMemberRecord]:
@@ -173,12 +174,12 @@ class GroupMemberRepository:
 
     async def list_visible_member_user_ids(
         self,
-        workspace_id: int,
-        group_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        group_id: UUID,
+        actor_user_id: UUID,
         *,
         include_private: bool,
-    ) -> list[int]:
+    ) -> list[UUID]:
         visible_group = _visible_groups(workspace_id, actor_user_id, include_private=include_private)
         visible_group_id = visible_group.with_only_columns(GroupRecord.id).where(
             GroupRecord.id == group_id
@@ -191,8 +192,8 @@ class GroupMemberRepository:
 
     async def list_groups_for_user(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> list[GroupRecord]:
         stmt = (
             select(GroupRecord)
@@ -209,9 +210,9 @@ class GroupMemberRepository:
 
     async def is_user_in_groups(
         self,
-        workspace_id: int,
-        user_id: int,
-        group_ids: list[int],
+        workspace_id: UUID,
+        user_id: UUID,
+        group_ids: list[UUID],
     ) -> bool:
         if not group_ids:
             return False
@@ -241,8 +242,8 @@ class GroupMemberRepository:
 
     async def soft_delete_by_workspace_user(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> None:
         group_ids = select(GroupRecord.id).where(GroupRecord.workspace_id == workspace_id)
         await self.db.execute(
@@ -258,8 +259,8 @@ class GroupMemberRepository:
 
     async def list_user_groups_for_update(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> list[GroupRecord]:
         """锁定用户参与的群组，串行化工作区移除与负责人转让。"""
         stmt = (

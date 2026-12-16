@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint,
@@ -14,11 +14,10 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 
 class RuntimeSuspensionRecord(Base):
@@ -42,19 +41,13 @@ class RuntimeSuspensionRecord(Base):
         {"schema": "runtime", "comment": "Agent运行暂停点"},
     )
 
-    id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        primary_key=True,
-        default=uuid4,
-        comment="暂停点ID",
-    )
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="暂停点ID")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
         ForeignKey("runtime.session_turns.id", ondelete="CASCADE"),
         index=True,
         comment="所属交互轮次ID（关联 session_turns.id 主键）",
@@ -129,30 +122,23 @@ class InteractionRequestRecord(Base):
         {"schema": "runtime", "comment": "人工交互请求"},
     )
 
-    id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        primary_key=True,
-        default=uuid4,
-        comment="交互请求ID",
-    )
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="交互请求ID")
     suspension_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
         ForeignKey("runtime.runtime_suspensions.id", ondelete="CASCADE"),
         index=True,
         comment="所属暂停点ID（关联 runtime_suspensions.id 主键）",
     )
-    session_id: Mapped[int] = mapped_column(
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
         ForeignKey("runtime.session_turns.id", ondelete="CASCADE"),
         index=True,
         comment="所属交互轮次ID（关联 session_turns.id 主键）",
     )
-    tool_call_id: Mapped[int | None] = mapped_column(
+    tool_call_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("runtime.tool_calls.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -197,7 +183,7 @@ class InteractionRequestRecord(Base):
         nullable=True,
         comment="用户响应载荷",
     )
-    responded_by: Mapped[int | None] = mapped_column(
+    responded_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,

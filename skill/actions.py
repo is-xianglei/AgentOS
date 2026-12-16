@@ -17,12 +17,14 @@ import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 import yaml
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import SKILL_EXEC_INTERPRETERS, settings
 from core.errors import AgentException
+from skill import service as skill_scripts
 from skill.bundle import (
     SKILL_MD,
     ParsedSkill,
@@ -34,7 +36,6 @@ from skill.bundle import (
     invalid_bundle,
     normalize_relative_path,
 )
-from skill import service as skill_scripts
 from skill.schemas import SkillDetailResponse, SkillResponse, SkillValidateResult
 from skill.service import (
     read_enabled_skill_content,
@@ -234,8 +235,8 @@ def _decode_skill_md(data: bytes) -> str:
 
 
 async def create_from_zip(db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     file_bytes: bytes,
 ) -> SkillResponse:
     """上传 zip 新建 skill；先校验写权限再解析，同名规则见 SkillService.create_bundle。"""
@@ -245,8 +246,8 @@ async def create_from_zip(db: AsyncSession,
 
 
 async def create_from_fields(db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     *,
     name: str,
     description: str,
@@ -274,9 +275,9 @@ async def create_from_fields(db: AsyncSession,
 
 
 async def update_from_fields(db: AsyncSession,
-    workspace_id: int,
-    skill_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    skill_id: UUID,
+    actor_user_id: UUID,
     *,
     name: str | None,
     description: str,
@@ -313,9 +314,9 @@ async def update_from_fields(db: AsyncSession,
 
 
 async def replace_from_zip(db: AsyncSession,
-    workspace_id: int,
-    skill_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    skill_id: UUID,
+    actor_user_id: UUID,
     file_bytes: bytes,
 ) -> SkillResponse:
     """用 zip 覆盖指定 skill；先校验写权限与存在性再解析，name 一致性见 SkillService.update_bundle。"""
@@ -348,7 +349,7 @@ def guess_mimes(relative_paths: Iterable[str]) -> SkillMimes:
     return SkillMimes({path: guess_mime(path) for path in relative_paths})
 
 
-async def get_detail(db: AsyncSession, workspace_id: int, skill_id: int) -> SkillDetailResponse:
+async def get_detail(db: AsyncSession, workspace_id: UUID, skill_id: UUID) -> SkillDetailResponse:
     """详情：先确认 skill 存在并取原文，解析正文、推断附属文件 MIME 后由数据层组装（附属文件在两次读取之间
     变了按冲突处理）。"""
     source = await skill_scripts.read_skill_source(db, workspace_id, skill_id)
@@ -357,14 +358,14 @@ async def get_detail(db: AsyncSession, workspace_id: int, skill_id: int) -> Skil
     return await skill_scripts.read_skill_detail(db, workspace_id, skill_id, parses, mimes)
 
 
-async def export_zip(db: AsyncSession, workspace_id: int, skill_id: int) -> SkillArchive:
+async def export_zip(db: AsyncSession, workspace_id: UUID, skill_id: UUID) -> SkillArchive:
     """导出 zip,结构与上传一致,可直接用于 zip 覆盖或删除后重新上传。"""
     source = await skill_scripts.read_skill_source(db, workspace_id, skill_id)
     bundle = parse_skill_bundle(source.content, source.extra_files)
     return SkillArchive(name=source.name, data=build_skill_zip(bundle))
 
 
-async def load_body(db: AsyncSession, workspace_id: int, name: str) -> str:
+async def load_body(db: AsyncSession, workspace_id: UUID, name: str) -> str:
     """取已启用 skill 的 SKILL.md 正文,剥离 frontmatter(避免把 YAML 头喂给模型)。
 
     读写在同一事务里执行：db 是调用方（工具执行器）打开的会话。
@@ -388,7 +389,7 @@ class SkillScript:
 
 async def prepare_script(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     name: str,
     relative_path: str,
 ) -> SkillScript:

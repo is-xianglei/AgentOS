@@ -2,13 +2,11 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import TYPE_CHECKING
-
-from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
-    Boolean,
     BigInteger,
+    Boolean,
     CheckConstraint,
     ForeignKey,
     Index,
@@ -18,10 +16,9 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type, sql_in
+from database.base import Base, UUIDPrimaryKey, json_type, sql_in
 
 if TYPE_CHECKING:
     from agent.models import AgentRecord
@@ -53,8 +50,8 @@ class WorkflowRecord(Base):
         {"schema": "agent", "comment": "Workflow编排定义表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="Workflow ID")
-    workspace_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="Workflow ID")
+    workspace_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
@@ -75,7 +72,7 @@ class WorkflowRecord(Base):
         index=True,
         comment="是否启用，停用后拒绝运行",
     )
-    created_by_user_id: Mapped[int] = mapped_column(
+    created_by_user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
         index=True,
         comment="创建者用户ID（关联 users.id 主键）",
@@ -100,13 +97,13 @@ class WorkflowAgentRecord(Base):
         {"schema": "agent", "comment": "Workflow成员Agent绑定表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
-    workflow_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="绑定ID")
+    workflow_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.workflows.id", ondelete="CASCADE"),
         index=True,
         comment="Workflow ID（关联 workflows.id 主键）",
     )
-    agent_id: Mapped[int] = mapped_column(
+    agent_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="RESTRICT"),
         index=True,
         comment="成员Agent ID（关联 agents.id 主键）",
@@ -138,17 +135,16 @@ class WorkflowTurnRecord(Base):
     )
 
     turn_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
         ForeignKey("runtime.session_turns.id", ondelete="CASCADE"),
         primary_key=True,
         comment="所属Workflow回合ID（关联 session_turns.id 主键）",
     )
-    session_id: Mapped[int] = mapped_column(
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    workflow_id: Mapped[int | None] = mapped_column(
+    workflow_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.workflows.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -158,16 +154,15 @@ class WorkflowTurnRecord(Base):
         String(32),
         comment="冻结的编排模式: sequential/parallel/llm_routing",
     )
-    members: Mapped[list[Any]] = mapped_column(
+    members: Mapped[list[dict[str, str]]] = mapped_column(
         json_type(),
         comment="按执行顺序冻结的成员计划，成员的 agent_id 关联 agents.id 主键",
     )
-    routed_agent_id: Mapped[int | None] = mapped_column(
-        Integer,
+    routed_agent_id: Mapped[UUID | None] = mapped_column(
         nullable=True,
         comment="智能路由已选中的成员Agent ID（关联 agents.id 主键），空表示尚未决策或当前为其他模式",
     )
-    merge_agent_ids: Mapped[list[Any] | None] = mapped_column(
+    merge_agent_ids: Mapped[list[str] | None] = mapped_column(
         json_type(none_as_null=True),
         nullable=True,
         comment="参与并行汇总的成员Agent ID列表（关联 agents.id 主键），空表示尚未进入汇总",

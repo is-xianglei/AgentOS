@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import desc, func, select, update
@@ -16,11 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from ontology import snapshot as snap
-from ontology.snapshot import canonical_json, sha256_text
 from ontology.errors import ontology_error
-from ontology.exploration import EXPLORATION_KIND, EXPLORATION_TOOLS, TARGET_KIND
+from ontology.exploration import EXPLORATION_KIND, EXPLORATION_TOOLS, TARGET_KIND, converter
 from ontology.exploration import canvas as canvas_ops
-from ontology.exploration import converter
 from ontology.exploration import gates as gate_ops
 from ontology.exploration.models import (
     QUESTION_KINDS,
@@ -44,6 +43,7 @@ from ontology.exploration.schemas import (
 from ontology.gates import structure_issues
 from ontology.models import OntologyVersionRecord
 from ontology.service import OntologyService, iso
+from ontology.snapshot import canonical_json, sha256_text
 from session.contexts import ContextKind, active_context, register_context_kind
 from session.models import SessionContextRecord, SessionRecord
 from session.service import SessionService
@@ -96,7 +96,7 @@ def _context_item(context: SessionContextRecord) -> ContextItem:
     )
 
 
-async def _open_counts(db: AsyncSession, context_id: int) -> dict[str, int]:
+async def _open_counts(db: AsyncSession, context_id: UUID) -> dict[str, int]:
     rows = (await db.execute(
         select(
             OntologyExplorationQuestionRecord.kind,
@@ -115,7 +115,7 @@ async def _open_counts(db: AsyncSession, context_id: int) -> dict[str, int]:
     return counts
 
 
-async def _blocking_open(db: AsyncSession, context_id: int) -> int:
+async def _blocking_open(db: AsyncSession, context_id: UUID) -> int:
     return (await _open_counts(db, context_id))["blocking"]
 
 
@@ -125,10 +125,10 @@ async def _sync_question_counts(db: AsyncSession, context: SessionContextRecord)
     state = _state(context)
     state.open_blocking = counts["blocking"]
     state.open_advisory = counts["advisory"]
-    context.state = state.model_dump()
+    context.state = state.model_dump(mode="json")
 
 
-async def _questions(db: AsyncSession, context_id: int) -> list[OntologyExplorationQuestionRecord]:
+async def _questions(db: AsyncSession, context_id: UUID) -> list[OntologyExplorationQuestionRecord]:
     stmt = (
         select(OntologyExplorationQuestionRecord)
         .where(
@@ -143,7 +143,7 @@ async def _questions(db: AsyncSession, context_id: int) -> list[OntologyExplorat
     return list(await db.scalars(stmt))
 
 
-async def _latest_context(db: AsyncSession, session_id: int) -> SessionContextRecord | None:
+async def _latest_context(db: AsyncSession, session_id: UUID) -> SessionContextRecord | None:
     current = await active_context(db, session_id)
     if current is not None:
         return current
@@ -169,10 +169,10 @@ def _initial_canvas(version: OntologyVersionRecord) -> dict[str, Any]:
 
 async def create_session(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    draft_version_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    draft_version_id: UUID,
     title: str | None = None,
 ) -> ExplorationSessionDetail:
     """新建探索会话：复用 sessions，额外写一条 active 上下文并初始化画布。"""
@@ -190,11 +190,12 @@ async def create_session(
         canvas=canvas,
         canvas_version=int(canvas.get("revision") or 0),
     )
+    metadata = {"exploration": {"ontology_id": str(ontology.id), "version_id": str(version.id)}}
     session = await SessionService(db).create(
         title=title or f"{ontology.name} · {version.version_number} 业务澄清",
         model_name=None,
         system_prompt=None,
-        metadata={"exploration": {"ontology_id": ontology.id, "version_id": version.id}},
+        metadata=metadata,
         user_id=user_id,
         workspace_id=workspace_id,
     )
@@ -203,7 +204,7 @@ async def create_session(
         kind=EXPLORATION_KIND,
         target_kind=TARGET_KIND,
         target_id=version.id,
-        state=state.model_dump(),
+        state=state.model_dump(mode="json"),
         state_version=1,
         revision=state.canvas_version,
         status="active",
@@ -216,10 +217,10 @@ async def create_session(
 
 async def list_sessions(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    draft_version_id: int | None = None,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    draft_version_id: UUID | None = None,
 ) -> list[ExplorationSessionItem]:
     service = OntologyService(db)
     ontology = await service.get_ontology(workspace_id, ontology_id)
@@ -275,10 +276,10 @@ async def list_sessions(
 
 async def session_detail(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
 ) -> ExplorationSessionDetail:
     session_service = SessionService(db)
     session = await session_service.require_read_access(session_id, user_id, workspace_id)
@@ -304,7 +305,7 @@ async def session_detail(
     canvas = canvas_ops.normalize_canvas(state.canvas)
     records = await _questions(db, context.id)
     questions = [_question_item(item) for item in records]
-    readiness = gate_ops.evaluate_gates(canvas, [item.model_dump() for item in questions])
+    readiness = gate_ops.evaluate_gates(canvas, [item.model_dump(mode="json") for item in questions])
     # 目标被删除或已发布时仍能读历史画布，但明确标成只读，不让后续写入。
     editable = False
     try:
@@ -332,10 +333,10 @@ async def session_detail(
 
 async def canvas_response(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
 ) -> CanvasResponse:
     detail = await session_detail(db, workspace_id, user_id, ontology_id, session_id)
     return CanvasResponse(
@@ -351,11 +352,11 @@ async def canvas_response(
 
 async def activate_context(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
-    context_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
+    context_id: UUID,
 ) -> ExplorationSessionDetail:
     """切换会话的 active 上下文；旧的挂起保留画布与未决问题。"""
     await SessionService(db).require_write_access(session_id, user_id, workspace_id)
@@ -395,11 +396,11 @@ async def activate_context(
 
 async def resolve_question(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
-    question_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
+    question_id: UUID,
     answer: str,
 ) -> QuestionItem:
     await SessionService(db).require_write_access(session_id, user_id, workspace_id)
@@ -506,16 +507,20 @@ async def raise_questions(
 async def resolve_questions(
     db: AsyncSession,
     context: SessionContextRecord,
-    user_id: int,
+    user_id: UUID,
     answers: Sequence[Mapping[str, Any]],
 ) -> list[OntologyExplorationQuestionRecord]:
     await db.refresh(context, with_for_update={"key_share": True})
     records: list[OntologyExplorationQuestionRecord] = []
     for item in answers:
-        question_id = int(item.get("id") or 0)
+        raw_id = item.get("id")
+        try:
+            question_id = UUID(str(raw_id))
+        except ValueError as exc:
+            raise ontology_error("validation_failed", "销账需要有效的问题 ID") from exc
         answer = str(item.get("answer") or "").strip()
-        if not question_id or not answer:
-            raise ontology_error("validation_failed", "销账需要 id 与非空 answer")
+        if not answer:
+            raise ontology_error("validation_failed", "销账需要非空 answer")
         record = (await db.scalars(
             select(OntologyExplorationQuestionRecord).where(
                 OntologyExplorationQuestionRecord.id == question_id,
@@ -550,7 +555,7 @@ async def save_canvas(
     state = _state(context)
     state.canvas = normalized
     state.canvas_version = int(normalized["revision"])
-    context.state = state.model_dump()
+    context.state = state.model_dump(mode="json")
     context.revision = state.canvas_version
     await db.flush()
     return normalized
@@ -807,11 +812,11 @@ def _document_item(
 
 
 async def _open_question_rows(
-    db: AsyncSession, context_id: int
+    db: AsyncSession, context_id: UUID
 ) -> list[dict[str, Any]]:
     return [
         {
-            "id": record.id,
+            "id": str(record.id),
             "kind": record.kind,
             "question": record.question,
             "status": record.status,
@@ -824,7 +829,7 @@ async def _open_question_rows(
 async def generate_document(
     db: AsyncSession,
     context: SessionContextRecord,
-    user_id: int,
+    user_id: UUID,
     title: str | None = None,
     force: bool = False,
 ) -> ExplorationDocumentItem:
@@ -918,7 +923,7 @@ async def list_documents(db: AsyncSession, context: SessionContextRecord) -> lis
 
 
 async def document_detail(
-    db: AsyncSession, context: SessionContextRecord, document_id: int
+    db: AsyncSession, context: SessionContextRecord, document_id: UUID
 ) -> ExplorationDocumentItem:
     record = (await db.scalars(
         select(OntologyExplorationDocumentRecord).where(
@@ -936,7 +941,7 @@ async def document_detail(
 
 
 async def _document_context(
-    db: AsyncSession, workspace_id: int, user_id: int, ontology_id: int, session_id: int
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, ontology_id: UUID, session_id: UUID
 ) -> SessionContextRecord:
     await SessionService(db).require_read_access(session_id, user_id, workspace_id)
     context = await _latest_context(db, session_id)
@@ -955,10 +960,10 @@ async def _document_context(
 
 async def generate_session_document(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
     title: str | None = None,
     force: bool = False,
 ) -> ExplorationDocumentItem:
@@ -969,10 +974,10 @@ async def generate_session_document(
 
 async def session_documents(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
 ) -> list[ExplorationDocumentSummary]:
     context = await _document_context(db, workspace_id, user_id, ontology_id, session_id)
     return await list_documents(db, context)
@@ -980,11 +985,11 @@ async def session_documents(
 
 async def session_document(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
-    document_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
+    document_id: UUID,
 ) -> ExplorationDocumentItem:
     context = await _document_context(db, workspace_id, user_id, ontology_id, session_id)
     return await document_detail(db, context, document_id)
@@ -1033,7 +1038,7 @@ def _draft_stale(
 
 
 async def _require_current_document(
-    db: AsyncSession, context_id: int, document_id: int | None
+    db: AsyncSession, context_id: UUID, document_id: UUID | None
 ) -> "OntologyExplorationDocumentRecord":
     if document_id is not None:
         record = (await db.scalars(
@@ -1069,10 +1074,10 @@ async def _require_current_document(
 async def generate_draft(
     db: AsyncSession,
     context: "SessionContextRecord",
-    user_id: int,
-    document_id: int | None = None,
+    user_id: UUID,
+    document_id: UUID | None = None,
     *,
-    workspace_id: int,
+    workspace_id: UUID,
 ) -> "ExplorationDraftItem":
     """把画布转换为草稿留档；旧 pending 一律转 discarded。"""
     await db.refresh(context, with_for_update={"key_share": True})
@@ -1177,7 +1182,7 @@ async def list_drafts(
 
 
 async def draft_detail(
-    db: AsyncSession, context: "SessionContextRecord", draft_id: int
+    db: AsyncSession, context: "SessionContextRecord", draft_id: UUID
 ) -> "ExplorationDraftItem":
     record = (await db.scalars(
         select(OntologyExplorationDraftRecord).where(
@@ -1197,9 +1202,9 @@ async def draft_detail(
 async def apply_draft(
     db: AsyncSession,
     context: "SessionContextRecord",
-    user_id: int,
-    workspace_id: int,
-    draft_id: int,
+    user_id: UUID,
+    workspace_id: UUID,
+    draft_id: UUID,
     selected_ids: list[str] | None = None,
 ) -> "ExplorationDraftItem":
     """复检所选草稿元素后，在同一事务保存版本结构与完整业务语义。"""
@@ -1257,7 +1262,7 @@ async def apply_draft(
     service = OntologyService(db)
     ontology = await service.get_ontology(workspace_id, state.ontology_id, for_update=True)
     version = await service.get_version(
-        ontology, int(context.target_id or state.version_id), for_update=True
+        ontology, context.target_id or state.version_id, for_update=True
     )
     # 工具前置校验可能已加载目标对象，合并必须使用加锁后的版本内容。
     await db.refresh(version)
@@ -1301,21 +1306,21 @@ async def apply_draft(
 
 async def _draft_context(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
 ) -> "SessionContextRecord":
     return await _document_context(db, workspace_id, user_id, ontology_id, session_id)
 
 
 async def generate_session_draft(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
-    document_id: int | None = None,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
+    document_id: UUID | None = None,
 ) -> "ExplorationDraftItem":
     await SessionService(db).require_write_access(session_id, user_id, workspace_id)
     context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
@@ -1324,10 +1329,10 @@ async def generate_session_draft(
 
 async def session_drafts(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
 ) -> list["ExplorationDraftSummary"]:
     context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
     return await list_drafts(db, context)
@@ -1335,11 +1340,11 @@ async def session_drafts(
 
 async def session_draft(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
-    draft_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
+    draft_id: UUID,
 ) -> "ExplorationDraftItem":
     context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
     return await draft_detail(db, context, draft_id)
@@ -1347,11 +1352,11 @@ async def session_draft(
 
 async def apply_session_draft(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    ontology_id: int,
-    session_id: int,
-    draft_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
+    draft_id: UUID,
     selected_ids: list[str] | None = None,
 ) -> "ExplorationDraftItem":
     await SessionService(db).require_write_access(session_id, user_id, workspace_id)
@@ -1365,13 +1370,13 @@ async def apply_session_draft(
 async def _resolve_target(
     db: AsyncSession,
     context: SessionContextRecord,
-    _user_id: int,
-    workspace_id: int,
+    _user_id: UUID,
+    workspace_id: UUID,
 ) -> OntologyVersionRecord:
     state = _state(context)
     service = OntologyService(db)
     ontology = await service.get_ontology(workspace_id, state.ontology_id)
-    version = await service.get_version(ontology, int(context.target_id or state.version_id))
+    version = await service.get_version(ontology, context.target_id or state.version_id)
     _require_editable(version)
     return version
 
@@ -1379,8 +1384,8 @@ async def _resolve_target(
 async def _can_write(
     db: AsyncSession,
     context: SessionContextRecord,
-    user_id: int,
-    workspace_id: int,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> bool:
     try:
         await SessionService(db).require_write_access(context.session_id, user_id, workspace_id)

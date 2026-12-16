@@ -18,7 +18,7 @@ from tools.service import LedgerCall, LedgerEntry, LedgerTicket, ToolService
 class TurnResults:
     """lead 的结果行写进本回合的会话消息，tool_result 在回合流的主线上发出。"""
 
-    session_id: int
+    session_id: UUID
     turn_id: UUID
 
 
@@ -26,7 +26,7 @@ class TurnResults:
 class MemberResults:
     """队友的结果行写进成员历史（记本次激活），tool_result 在这次激活流的主线上发出（激活流只有这个队友）。"""
 
-    member_id: int
+    member_id: UUID
     activation_id: UUID
 
 
@@ -197,7 +197,7 @@ async def fail_call(
 async def settle_awaiting_call(
     db: AsyncSession,
     call: RunCall,
-    record_id: int,
+    record_id: UUID,
     output: ToolOutput,
     *,
     stream_offset: int | None = None,

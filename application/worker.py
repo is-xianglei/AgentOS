@@ -7,26 +7,26 @@ import io
 import json
 import logging
 import socket
-import time
+import zipfile
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
-import zipfile
 
 from application import actions
-from application.build_types import BuildClaim
+from application.build_types import BUILD_TOPIC, BuildClaim
 from application.development import DevelopmentError, prepare_development
 from application.models import ApplicationArtifactRecord
 from core import object_storage
+from core.config import settings
 from core.storage_names import application_preview_key
+from core.task_queue import ConsumerSpec, RetryTask
 from database.engine import AsyncSessionLocal
 from harness.app.sandbox import SandboxConfig
 from harness.app.sandbox_port import SandboxDriver
-from harness.domain.sandbox import CommandProgress, FileWrite, SandboxRef, SandboxUser
+from harness.domain.sandbox import CommandProgress, SandboxRef, SandboxUser
 
 logger = logging.getLogger(__name__)
 
-_POLL_SECONDS = 1.0
 _LEASE_SECONDS = 90
 _HEARTBEAT_SECONDS = 20.0
 _STOP_GRACE_SECONDS = 10.0
@@ -36,8 +36,6 @@ _BUILD_LOG_CHUNK_CHARS = 16_000
 
 def application_toolchain() -> dict[str, Any]:
     """返回构建所绑定的沙箱镜像与平台保护清单。"""
-    from core.config import settings
-
     template_ref = settings.cube_template_id
     if not template_ref:
         from harness.bootstrap import sandbox_config
@@ -98,7 +96,7 @@ def _overlay_protected_files(
 
 
 class ApplicationBuildWorker:
-    """从数据库认领构建，异步生成并持久化候选预览。"""
+    """按消息中的构建 ID 认领并生成候选预览，低频补发未送达或失租的任务。"""
 
     def __init__(
         self,
@@ -106,30 +104,50 @@ class ApplicationBuildWorker:
         driver: SandboxDriver,
         config: SandboxConfig,
         owner: str | None = None,
-        poll_seconds: float = _POLL_SECONDS,
     ) -> None:
         self.driver = driver
         self.config = config
         self.owner = owner or f"{socket.gethostname()}-{uuid4().hex}"
-        self.poll_seconds = poll_seconds
         self._stop_event = asyncio.Event()
-        self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         if self._task is not None:
             raise RuntimeError("应用构建 Worker 已启动")
-        self._task = asyncio.create_task(self._run(), name="application-build-worker")
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._recover(), name="application-build-recovery")
 
-    def wake(self) -> None:
-        self._wake_event.set()
+    def consumers(self) -> list[ConsumerSpec]:
+        consumer = ConsumerSpec(
+            name=BUILD_TOPIC,
+            durable="agentos-application-build",
+            handler=self._handle_build,
+        )
+        return [consumer]
+
+    async def _handle_build(self, payload: dict[str, Any]) -> None:
+        try:
+            build_id = UUID(payload["build_id"])
+        except (KeyError, TypeError, AttributeError, ValueError):
+            logger.error("应用构建消息缺少有效的 build_id，已丢弃")
+            return
+        from application.service import ApplicationService
+
+        async with AsyncSessionLocal() as db:
+            claim, delay = await ApplicationService(db).claim_build(
+                self.owner, _LEASE_SECONDS, build_id
+            )
+            await db.commit()
+        if delay is not None:
+            raise RetryTask(delay)
+        if claim is not None:
+            await self._execute(claim)
 
     async def stop(self, grace_seconds: float = _STOP_GRACE_SECONDS) -> None:
         task = self._task
         if task is None:
             return
         self._stop_event.set()
-        self._wake_event.set()
         done, _ = await asyncio.wait({task}, timeout=grace_seconds)
         if not done:
             task.cancel()
@@ -146,33 +164,20 @@ class ApplicationBuildWorker:
             await repository.release_worker_claims(self.owner)
             await db.commit()
 
-    async def _run(self) -> None:
+    async def _recover(self) -> None:
+        """启动后和每个恢复周期只补发消息，不在扫描时执行构建。"""
+        from application.service import ApplicationService
+
+        interval = settings.task_recovery_interval_seconds
         while not self._stop_event.is_set():
             try:
-                claim = await self._claim()
-                if claim is None:
-                    await self._wait_for_work()
-                    continue
-                await self._execute(claim)
-            except asyncio.CancelledError:
-                raise
+                async with AsyncSessionLocal() as db:
+                    await ApplicationService(db).recover_builds(interval)
+                    await db.commit()
             except Exception:
-                logger.exception("应用构建 Worker 轮询失败", extra={"worker_id": self.owner})
-                await self._wait_for_work()
-
-    async def _wait_for_work(self) -> None:
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._wake_event.wait(), timeout=self.poll_seconds)
-        self._wake_event.clear()
-
-    async def _claim(self) -> BuildClaim | None:
-        from application.repository import ApplicationRepository
-
-        async with AsyncSessionLocal() as db:
-            repository = ApplicationRepository(db)
-            claim = await repository.claim_next_build(self.owner, _LEASE_SECONDS)
-            await db.commit()
-            return claim
+                logger.exception("恢复应用构建失败", extra={"worker_id": self.owner})
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
 
     async def _load_artifact(self, claim: BuildClaim) -> tuple[bytes | None, bytes | None]:
         from application.repository import ApplicationRepository

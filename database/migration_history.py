@@ -4,7 +4,8 @@ from typing import Any
 import sqlalchemy as sa
 from alembic.runtime.migration import MigrationContext, MigrationInfo
 
-HISTORY_TABLE_NAME = "alembic_version_history"
+from database.system_tables import HISTORY_TABLE
+
 BUSINESS_SCHEMAS = {
     "agent",
     "application",
@@ -17,17 +18,6 @@ BUSINESS_SCHEMAS = {
     "pipeline",
     "runtime",
 }
-
-_history_table = sa.table(
-    HISTORY_TABLE_NAME,
-    sa.column("revision", sa.String()),
-    sa.column("operation", sa.String()),
-    sa.column("source_revisions", sa.JSON()),
-    sa.column("destination_revisions", sa.JSON()),
-    sa.column("resulting_heads", sa.JSON()),
-    sa.column("is_backfilled", sa.Boolean()),
-    schema="public",
-)
 
 
 def include_alembic_name(
@@ -58,7 +48,7 @@ def record_version_apply(
 
     connection = ctx.connection
     if connection is None or not sa.inspect(connection).has_table(
-        HISTORY_TABLE_NAME, schema="public"
+        HISTORY_TABLE.name, schema=HISTORY_TABLE.schema
     ):
         return
 
@@ -74,7 +64,7 @@ def record_version_apply(
         raise RuntimeError("无法确定本次 Alembic 版本变化对应的 revision")
 
     connection.execute(
-        sa.insert(_history_table).values(
+        sa.insert(HISTORY_TABLE).values(
             revision=revision,
             operation=operation,
             source_revisions=list(step.source_revision_ids),

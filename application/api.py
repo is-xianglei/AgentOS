@@ -1,6 +1,7 @@
 """本体驱动应用和草稿修订接口。"""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, File, Header, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -17,15 +18,14 @@ from application.build_logs import (
 from application.context import bind_development_context, create_development_session
 from application.preview_api import router as preview_router
 from application.schemas import (
+    ApplicationBuildResponse,
     ApplicationCreateRequest,
+    ApplicationDevelopmentContextRequest,
     ApplicationDraftResponse,
     ApplicationDraftRestoreRequest,
     ApplicationDraftSaveRequest,
-    ApplicationBuildResponse,
-    ApplicationRuntimeResponse,
-    ApplicationDevelopmentContextRequest,
     ApplicationResponse,
-    DatabaseId,
+    ApplicationRuntimeResponse,
     Page,
     SourceResponse,
 )
@@ -70,7 +70,7 @@ async def list_applications(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    ontology_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+    ontology_id: UUID | None = None,
     page: Annotated[int, Query(ge=1, le=2**31 - 1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> dict[str, object]:
@@ -95,7 +95,7 @@ async def get_application(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_application(
         workspace_id, current_user.id, application_id
@@ -114,7 +114,7 @@ async def create_application_development_session(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
 ) -> dict[str, object]:
     data = await create_development_session(
         db,
@@ -135,7 +135,7 @@ async def bind_application_development_context(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
     payload: ApplicationDevelopmentContextRequest,
 ) -> dict[str, object]:
     context = await bind_development_context(
@@ -166,7 +166,7 @@ async def get_application_runtime(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_runtime(
         workspace_id, current_user.id, application_id
@@ -184,8 +184,8 @@ async def get_application_build(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    build_id: DatabaseId,
+    application_id: UUID,
+    build_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_build(
         workspace_id, current_user.id, application_id, build_id
@@ -201,8 +201,8 @@ async def subscribe_application_build_logs(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    build_id: DatabaseId,
+    application_id: UUID,
+    build_id: UUID,
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
 ) -> StreamingResponse:
     service = ApplicationService(db)
@@ -254,8 +254,8 @@ async def retry_application_build(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    build_id: DatabaseId,
+    application_id: UUID,
+    build_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).retry_build(
         workspace_id, current_user.id, application_id, build_id
@@ -274,7 +274,7 @@ async def upload_source(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
     file: SourceFile,
 ) -> dict[str, object]:
     contents = await file.read(MAX_SOURCE_BYTES + 1)
@@ -294,7 +294,7 @@ async def get_draft(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_draft(workspace_id, current_user.id, application_id)
     return ok(data, request)
@@ -310,7 +310,7 @@ async def list_draft_revisions(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
     page: Annotated[int, Query(ge=1, le=2**31 - 1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> dict[str, object]:
@@ -334,8 +334,8 @@ async def get_draft_revision(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    revision_id: DatabaseId,
+    application_id: UUID,
+    revision_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_draft_revision(
         workspace_id, current_user.id, application_id, revision_id
@@ -353,7 +353,7 @@ async def save_draft(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
     payload: ApplicationDraftSaveRequest,
 ) -> dict[str, object]:
     data = await ApplicationService(db).save_draft(
@@ -373,8 +373,8 @@ async def restore_draft(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    revision_id: DatabaseId,
+    application_id: UUID,
+    revision_id: UUID,
     payload: ApplicationDraftRestoreRequest,
 ) -> dict[str, object]:
     data = await ApplicationService(db).restore_draft(

@@ -6,7 +6,7 @@ import io
 import json
 import stat
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -271,6 +271,8 @@ class ApplicationApplyFileChangesTool(PydanticTool):
             raise AgentException.message("至少提供一个文件修改或删除操作")
         if ctx.user_id is None or ctx.workspace_id is None:
             raise AgentException.message("应用开发工具缺少可信用户或工作区")
+        if ctx.turn_id is None:
+            raise AgentException.message("保存应用源码需要当前会话轮次")
         context, state, files = await _source_files(ctx, Permission.APPLICATION_WRITE)
         changed_paths = [_checked_path(item.path, state.protected_files) for item in args.changes]
         deleted_paths = [_checked_path(path, state.protected_files) for path in args.delete_paths]
@@ -296,7 +298,7 @@ class ApplicationApplyFileChangesTool(PydanticTool):
             source_data,
             args.summary,
         )
-        updated_state = state.model_copy(update={"base_revision_id": int(revision.id)})
+        updated_state = state.model_copy(update={"base_revision_id": revision.id})
         await SessionService(ctx.require_db()).update_turn_context_state(
             ctx.session_id,
             ctx.turn_id,

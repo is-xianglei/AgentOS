@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from core.errors import AgentException
 
@@ -132,9 +133,9 @@ class McpOAuthPending:
     （规范要求把它与 code_verifier 记在同一条记录里），后半程不再重新发现。code_verifier 不进 repr。
     """
 
-    workspace_id: int
-    user_id: int
-    server_id: int
+    workspace_id: UUID
+    user_id: UUID
+    server_id: UUID
     config_rev: int
     issuer: str
     as_metadata: dict[str, Any] = field(repr=False)
@@ -146,9 +147,9 @@ class McpOAuthPending:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "workspace_id": self.workspace_id,
-            "user_id": self.user_id,
-            "server_id": self.server_id,
+            "workspace_id": str(self.workspace_id),
+            "user_id": str(self.user_id),
+            "server_id": str(self.server_id),
             "config_rev": self.config_rev,
             "issuer": self.issuer,
             "as_metadata": self.as_metadata,
@@ -162,9 +163,9 @@ class McpOAuthPending:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> McpOAuthPending:
         return cls(
-            workspace_id=int(data["workspace_id"]),
-            user_id=int(data["user_id"]),
-            server_id=int(data["server_id"]),
+            workspace_id=UUID(data["workspace_id"]),
+            user_id=UUID(data["user_id"]),
+            server_id=UUID(data["server_id"]),
             config_rev=int(data["config_rev"]),
             issuer=str(data["issuer"]),
             as_metadata=dict(data["as_metadata"]),
@@ -175,7 +176,7 @@ class McpOAuthPending:
             scope=data.get("scope"),
         )
 
-    def require_owner(self, *, workspace_id: int, user_id: int) -> None:
+    def require_owner(self, *, workspace_id: UUID, user_id: UUID) -> None:
         """核对 state 的发起人就是当前登录用户，防止把受害者的授权绑到攻击者账户上（LibreChat GHSA-vf7j）。"""
         if self.workspace_id != workspace_id or self.user_id != user_id:
             raise AgentException.message(
@@ -211,6 +212,6 @@ def oauth_client_metadata_document(public_base_url: str) -> dict[str, Any]:
 class McpOAuthGrant:
     """授权后半程换到的 token：属于哪个 server、发起时的配置版本；写库前要核对配置没有变。"""
 
-    server_id: int
+    server_id: UUID
     config_rev: int
     token: McpOAuthToken

@@ -1,7 +1,7 @@
 """应用开发沙箱的身份、恢复、命令编排与预览失败约束。"""
 
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import uuid4, uuid7
 
 import pytest
 
@@ -25,6 +25,8 @@ from harness.domain.sandbox import (
 )
 
 pytestmark = pytest.mark.anyio
+APPLICATION_ID = uuid7()
+WORKSPACE_ID = uuid7()
 CONFIG = SandboxConfig(
     spec=SandboxSpec("frontend", 900, EgressPolicy(False)),
     deployment_tag="test",
@@ -84,8 +86,8 @@ async def test_initialize_application_with_isolated_preview(driver: Mock) -> Non
     preview = await prepare_development(
         driver,
         CONFIG,
-        application_id=4,
-        workspace_id=5,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
         token=token,
         ref=None,
         command_id=None,
@@ -95,8 +97,8 @@ async def test_initialize_application_with_isolated_preview(driver: Mock) -> Non
     assert preview == b"preview"
     assert driver.create.await_args.args[0].label_map() == {
         "agentos-application-deployment": "test",
-        "agentos-application": "4",
-        "agentos-workspace": "5",
+        "agentos-application": str(APPLICATION_ID),
+        "agentos-workspace": str(WORKSPACE_ID),
         "agentos-creation-token": str(token),
     }
     driver.write_files.assert_not_awaited()
@@ -106,6 +108,7 @@ async def test_initialize_application_with_isolated_preview(driver: Mock) -> Non
     assert probe.kwargs["run_as"] == cleanup.kwargs["run_as"] == SandboxUser.AGENT
     assert "5173" in probe.args[1][-1]
     specs = [call.args[1] for call in driver.start_command.await_args_list]
+    assert all(spec.command_id.version == 7 for spec in specs)
     assert all(spec.run_as == SandboxUser.AGENT for spec in specs)
     assert all(spec.cwd == "/workspace/application" for spec in specs)
     assert [spec.script for spec in specs] == [
@@ -130,13 +133,13 @@ async def test_initialize_application_with_isolated_preview(driver: Mock) -> Non
 async def test_resume_reuses_server_and_retains_workspace(driver: Mock) -> None:
     existing = SandboxRef("cube", "existing")
     driver.resume.return_value = existing
-    command = uuid4()
+    command = uuid7()
     progress = AsyncMock()
     await prepare_development(
         driver,
         CONFIG,
-        application_id=4,
-        workspace_id=5,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
         token=uuid4(),
         ref=existing,
         command_id=command,
@@ -155,11 +158,11 @@ async def test_lost_sandbox_restores_source(driver: Mock) -> None:
     await prepare_development(
         driver,
         CONFIG,
-        application_id=4,
-        workspace_id=5,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
         token=uuid4(),
         ref=SandboxRef("cube", "lost"),
-        command_id=uuid4(),
+        command_id=uuid7(),
         source=b"source",
         progress=AsyncMock(),
     )
@@ -176,11 +179,11 @@ async def test_transient_error_does_not_replace_sandbox(driver: Mock) -> None:
         await prepare_development(
             driver,
             CONFIG,
-            application_id=4,
-            workspace_id=5,
+            application_id=APPLICATION_ID,
+            workspace_id=WORKSPACE_ID,
             token=uuid4(),
             ref=SandboxRef("cube", "existing"),
-            command_id=uuid4(),
+            command_id=uuid7(),
             source=None,
             progress=AsyncMock(),
         )
@@ -193,8 +196,8 @@ async def test_creation_lost_lease_releases_sandbox(driver: Mock) -> None:
         await prepare_development(
             driver,
             CONFIG,
-            application_id=4,
-            workspace_id=5,
+            application_id=APPLICATION_ID,
+            workspace_id=WORKSPACE_ID,
             token=uuid4(),
             ref=None,
             command_id=None,
@@ -242,8 +245,8 @@ async def test_command_error_never_returns_preview(driver: Mock, step: str, code
         await prepare_development(
             driver,
             CONFIG,
-            application_id=4,
-            workspace_id=5,
+            application_id=APPLICATION_ID,
+            workspace_id=WORKSPACE_ID,
             token=uuid4(),
             ref=None,
             command_id=None,
@@ -311,8 +314,8 @@ async def test_log_output_receives_incremental_stdout_and_stderr(driver: Mock) -
     await prepare_development(
         driver,
         CONFIG,
-        application_id=4,
-        workspace_id=5,
+        application_id=APPLICATION_ID,
+        workspace_id=WORKSPACE_ID,
         token=uuid4(),
         ref=None,
         command_id=None,

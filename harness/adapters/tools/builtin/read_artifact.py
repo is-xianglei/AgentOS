@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -34,7 +35,7 @@ def _parse_artifact(data: bytes, filename: str, content_type: str) -> ParsedArti
 
 
 class ReadArtifactInput(BaseModel):
-    file_id: str = Field(min_length=1, description="附件ID")
+    file_id: UUID = Field(description="附件ID")
     offset: int = Field(default=0, ge=0, description="字符偏移量")
     limit: int = Field(default=4000, ge=1, le=20000, description="最多返回的字符数")
     sheet: str | None = Field(default=None, description="Excel 工作表名称")
@@ -124,7 +125,7 @@ class ReadArtifactTool(PydanticTool):
         ):
             notice = "MarkItDown 未提取到可读取的文本内容"
         response = {
-            "file_id": view.id,
+            "file_id": str(view.id),
             "filename": view.filename,
             "content_type": view.content_type,
             "content": content,

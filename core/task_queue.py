@@ -1,13 +1,7 @@
-"""NATS JetStream 任务队列:数据集导入、迁移等后台任务的派发与消费(docs/data-integration-design.html)。
+"""NATS JetStream 工作队列。全进程共享连接，按主题注册持久拉取消费者。
 
-一个 stream(AGENTOS_NATS_STREAM,工作队列保留策略)覆盖 `{前缀}.>` 全部主题;本机 NATS 可能与
-其他项目共用,stream 名与主题前缀都独立,不抢别人的消息。发布只在事务提交之后调用,带 Nats-Msg-Id
-去重;未配置或发布失败抛 TaskQueueUnavailable,由接口转成 503。
-
-消费者每个主题一个 durable pull 订阅,以后台任务运行(API 进程,或数据任务的独立执行进程):
-处理函数正常返回即 ack(业务失败由处理函数自己落库),抛异常则 nak 并延迟重投;处理中每 20 秒报一次
-in_progress 续期;同一主题最多并发 concurrency 条;连接断开时退避重连,不影响进程启动。
-停止时取消拉取循环,在途处理最多等 25 秒再取消。
+事务提交后等待 JetStream 发布确认。消费成功才确认，临时失败交由服务器延迟重投，
+长任务用 in_progress 续期。关停时停止拉取，并限时等待在途处理结束。
 """
 
 from __future__ import annotations
@@ -15,18 +9,27 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+import nats
+from nats.aio.msg import Msg
+from nats.errors import TimeoutError as NatsTimeoutError
+from nats.js.api import AckPolicy, ConsumerConfig, Header, RetentionPolicy, StreamConfig
+from nats.js.client import JetStreamContext
+from nats.js.errors import NotFoundError
+
 from core.config import settings
+from core.errors import AgentException
+from database.tasks import TaskRequest
 
 logger = logging.getLogger(__name__)
 
 _STREAM_MAX_AGE_SECONDS = 7 * 24 * 3600
 _DUPLICATE_WINDOW_SECONDS = 10 * 60
-# 导入大文件时单条消息可能处理数分钟;处理中也会定期报 in_progress 续期。
+# 导入大文件时单条消息可能处理数分钟，处理中也会定期报 in_progress 续期。
 _ACK_WAIT_SECONDS = 600
 _MAX_DELIVER = 10
 _NAK_DELAY_SECONDS = 5
@@ -41,17 +44,34 @@ class TaskQueueUnavailable(RuntimeError):
     """任务队列未配置或不可用。"""
 
 
+class RetryTask(Exception):
+    """业务记录尚未到期或正在被认领，由 JetStream 延迟重投。"""
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+        super().__init__(f"任务将在 {delay} 秒后重试")
+
+
+_attempt = ContextVar("task_delivery_attempt", default=1)
+
+
+def delivery_attempt() -> int:
+    """当前消息的投递次数，首次为 1。"""
+    return _attempt.get()
+
+
 @dataclass(frozen=True)
 class ConsumerSpec:
-    """一个主题的消费者:name 是去掉前缀的主题名,durable 是持久消费者名,concurrency 是并发上限。"""
+    """一个主题的持久消费者，name 不含部署前缀，concurrency 限制进程内并发。"""
 
     name: str
     durable: str
     handler: Handler
     concurrency: int = 1
+    max_deliver: int = _MAX_DELIVER
 
 
-_nc: Any = None
+_nc: nats.NATS | None = None
 _stream_ready = False
 _connect_lock = asyncio.Lock()
 _consumers: list[asyncio.Task[None]] = []
@@ -65,21 +85,21 @@ def subject(name: str) -> str:
     return f"{settings.nats_subject_prefix}.{name}"
 
 
-async def _connection() -> Any:
-    """懒连接并确保 stream 存在;连接断开后下一次调用重建。"""
+async def _connection() -> nats.NATS:
+    """按需建立连接和工作队列，连接中断时由 SDK 自动重连。"""
     global _nc, _stream_ready
     if not task_queue_configured():
         raise TaskQueueUnavailable("任务队列未配置（AGENTOS_NATS_URL）")
     async with _connect_lock:
         if _nc is None or _nc.is_closed:
-            import nats
-
-            _nc = await nats.connect(
-                settings.nats_url,
-                connect_timeout=3,
-                max_reconnect_attempts=-1,
-                reconnect_time_wait=2,
-            )
+            # SDK 的无限重连也覆盖首次建连，限制首次等待，避免派发请求一直占用连接锁。
+            async with asyncio.timeout(5):
+                _nc = await nats.connect(
+                    settings.nats_url,
+                    connect_timeout=3,
+                    max_reconnect_attempts=-1,
+                    reconnect_time_wait=2,
+                )
             _stream_ready = False
         if not _stream_ready:
             await _ensure_stream(_nc.jetstream())
@@ -87,11 +107,8 @@ async def _connection() -> Any:
         return _nc
 
 
-async def _ensure_stream(js: Any) -> None:
-    """建 stream;已存在时只合并主题,保留策略不一致即拒绝派发,不静默改动持久性语义。"""
-    from nats.js.api import RetentionPolicy, StreamConfig
-    from nats.js.errors import NotFoundError
-
+async def _ensure_stream(js: JetStreamContext) -> None:
+    """已有流只合并主题，保留策略不一致时拒绝派发。"""
     wanted = f"{settings.nats_subject_prefix}.>"
     config = StreamConfig(
         name=settings.nats_stream,
@@ -111,18 +128,18 @@ async def _ensure_stream(js: Any) -> None:
         )
     existing = [str(item) for item in (info.config.subjects or [])]
     if wanted not in existing:
-        config.subjects = sorted({*existing, wanted})
-        await js.update_stream(config)
+        info.config.subjects = sorted({*existing, wanted})
+        await js.update_stream(info.config)
 
 
 async def publish(name: str, payload: Mapping[str, Any], msg_id: str) -> None:
-    """发布一条任务消息;只在写库事务提交之后调用。"""
+    """等待 JetStream 确认，涉及写库时只在事务提交之后调用。"""
     try:
         nc = await _connection()
         await nc.jetstream().publish(
             subject(name),
             json.dumps(dict(payload), ensure_ascii=False).encode("utf-8"),
-            headers={"Nats-Msg-Id": msg_id},
+            headers={Header.MSG_ID.value: msg_id},
             timeout=5,
         )
     except TaskQueueUnavailable:
@@ -132,19 +149,44 @@ async def publish(name: str, payload: Mapping[str, Any], msg_id: str) -> None:
         raise TaskQueueUnavailable(f"任务消息派发失败：{type(exc).__name__}") from exc
 
 
-def message_id(name: str, key: str) -> str:
-    return f"{name}:{key}:{time.time_ns()}"
+async def dispatch_committed(requests: list[TaskRequest]) -> None:
+    """按登记顺序派发，同一批中某条失败仍继续尝试其他任务。"""
+    failed: TaskQueueUnavailable | None = None
+    for request in requests:
+        try:
+            await publish(request.name, request.payload, request.msg_id)
+        except TaskQueueUnavailable as exc:
+            logger.error(
+                "业务已提交，任务派发未确认，主题=%s，消息ID=%s，允许自动恢复=%s",
+                request.name,
+                request.msg_id,
+                request.recoverable,
+                exc_info=True,
+            )
+            if not request.recoverable:
+                failed = exc
+    if failed is not None:
+        raise AgentException.message(
+            "业务数据已保存，后台任务派发未确认，请检查任务状态",
+            status_code=503,
+            error_code="task_queue_unavailable",
+        ) from failed
 
 
 async def _consume(spec: ConsumerSpec) -> None:
-    from nats.errors import TimeoutError as NatsTimeoutError
-    from nats.js.api import AckPolicy, ConsumerConfig
-
     backoff = 1
     limit = max(1, spec.concurrency)
     inflight: set[asyncio.Task[None]] = set()
+
+    def finished(task: asyncio.Task[None]) -> None:
+        inflight.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            # ACK/NAK 发送失败时不能假设服务端已收到，让原消息按确认时限重投。
+            logger.error("任务消息处理或确认异常，主题=%s", spec.name, exc_info=error)
+
     try:
         while True:
+            sub = None
             try:
                 nc = await _connection()
                 sub = await nc.jetstream().pull_subscribe(
@@ -154,7 +196,7 @@ async def _consume(spec: ConsumerSpec) -> None:
                     config=ConsumerConfig(
                         ack_policy=AckPolicy.EXPLICIT,
                         ack_wait=_ACK_WAIT_SECONDS,
-                        max_deliver=_MAX_DELIVER,
+                        max_deliver=spec.max_deliver,
                     ),
                 )
                 backoff = 1
@@ -170,13 +212,19 @@ async def _consume(spec: ConsumerSpec) -> None:
                     for message in messages:
                         task = asyncio.create_task(_handle(spec, message))
                         inflight.add(task)
-                        task.add_done_callback(inflight.discard)
+                        task.add_done_callback(finished)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("任务消费者异常，%s 秒后重连，主题=%s", backoff, spec.name)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, _RECONNECT_BACKOFF_MAX)
+            finally:
+                if sub is not None:
+                    try:
+                        await sub.unsubscribe()
+                    except Exception:
+                        logger.warning("取消拉取订阅失败，主题=%s", spec.name, exc_info=True)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, _RECONNECT_BACKOFF_MAX)
     finally:
         if inflight:
             _, pending = await asyncio.wait(set(inflight), timeout=_DRAIN_SECONDS)
@@ -186,29 +234,43 @@ async def _consume(spec: ConsumerSpec) -> None:
                 await asyncio.gather(*pending, return_exceptions=True)
 
 
-async def _handle(spec: ConsumerSpec, message: Any) -> None:
+async def _handle(spec: ConsumerSpec, message: Msg) -> None:
     try:
-        payload = json.loads(message.data.decode("utf-8"))
-    except ValueError:
-        logger.error("任务消息不是合法 JSON，已丢弃，主题=%s", spec.name)
-        await message.ack()
+        payload = json.loads(message.data)
+        if not isinstance(payload, dict):
+            raise ValueError("任务消息必须是对象")
+    except ValueError as exc:
+        logger.error("任务消息无效，主题=%s，异常=%s", spec.name, type(exc).__name__)
+        await message.term()
         return
+    attempt = message.metadata.num_delivered
+    token = _attempt.set(attempt)
     beat = asyncio.create_task(_heartbeat(message))
     try:
         await spec.handler(payload)
-    except asyncio.CancelledError:
-        raise
+    except RetryTask as exc:
+        delay = exc.delay
     except Exception:
-        logger.exception("任务处理失败，稍后重投，主题=%s", spec.name)
-        await message.nak(delay=_NAK_DELAY_SECONDS)
+        logger.exception("任务处理失败，主题=%s，投递次数=%s", spec.name, attempt)
+        delay = _NAK_DELAY_SECONDS
+    else:
+        await message.ack()
         return
     finally:
+        _attempt.reset(token)
         beat.cancel()
-    await message.ack()
+        await asyncio.gather(beat, return_exceptions=True)
+    if spec.max_deliver > 0 and attempt >= spec.max_deliver:
+        logger.error(
+            "任务已达投递上限，主题=%s，流序号=%s，需检查并重放",
+            spec.name,
+            message.metadata.sequence.stream,
+        )
+    await message.nak(delay=delay)
 
 
-async def _heartbeat(message: Any) -> None:
-    """处理时间可能超过 ack 等待时长:定期报 in_progress,避免被重投给别的消费者。"""
+async def _heartbeat(message: Msg) -> None:
+    """长任务定期报 in_progress，避免处理中途重投给别的消费者。"""
     while True:
         await asyncio.sleep(_HEARTBEAT_SECONDS)
         try:
@@ -218,18 +280,18 @@ async def _heartbeat(message: Any) -> None:
 
 
 def start_consumers(specs: Sequence[ConsumerSpec]) -> None:
-    """lifespan 启动时调用;未配置 NATS 时跳过,依赖它的接口返回 503。"""
+    """在进程启动时统一注册消费者。"""
     if _consumers:
         return
     if not task_queue_configured():
-        logger.info("未配置 AGENTOS_NATS_URL，跳过任务消费者")
+        logger.error("未配置 AGENTOS_NATS_URL，无法派发或消费后台任务")
         return
     for spec in specs:
         _consumers.append(asyncio.create_task(_consume(spec), name=f"task-consumer:{spec.name}"))
 
 
 async def stop_consumers() -> None:
-    global _nc, _stream_ready
+    """停止拉取并等待在途任务，后台调度器完全退出前仍允许发布。"""
     tasks = list(_consumers)
     _consumers.clear()
     for task in tasks:
@@ -239,6 +301,11 @@ async def stop_consumers() -> None:
             await task
         except asyncio.CancelledError:
             pass
+
+
+async def close_connection() -> None:
+    """所有生产者停止后再排空并关闭共享连接。"""
+    global _nc, _stream_ready
     nc, _nc = _nc, None
     _stream_ready = False
     if nc is not None and not nc.is_closed:
@@ -246,3 +313,4 @@ async def stop_consumers() -> None:
             await nc.drain()
         except Exception:
             logger.warning("关闭 NATS 连接失败", exc_info=True)
+            await nc.close()

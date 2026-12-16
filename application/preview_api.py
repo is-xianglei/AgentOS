@@ -3,13 +3,13 @@
 import html
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Path, Request, Response, status
 from pydantic import BaseModel
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from application import preview
-from application.schemas import DatabaseId
 from core.responses import ApiResponse, ok
 
 router = APIRouter()
@@ -33,8 +33,8 @@ async def create_preview_url(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    build_id: DatabaseId,
+    application_id: UUID,
+    build_id: UUID,
 ) -> dict[str, object]:
     artifact = await preview.authorize_preview_access(
         db, workspace_id, current_user.id, application_id, build_id

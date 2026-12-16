@@ -1,10 +1,11 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import Select, func, or_, select, update
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRecord
 
@@ -13,7 +14,7 @@ from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRec
 class MemberRow:
     """一条待写入的成员行。"""
 
-    agent_id: int
+    agent_id: UUID
     name: str
     role: str
     sort_order: int
@@ -39,11 +40,11 @@ class TeamDefinitionRepository:
     async def create(
         self,
         *,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         description: str | None,
         is_enabled: bool,
-        created_by_user_id: int,
+        created_by_user_id: UUID,
     ) -> TeamDefinitionRecord:
         record = TeamDefinitionRecord(
             workspace_id=workspace_id,
@@ -57,7 +58,7 @@ class TeamDefinitionRepository:
         await self.db.refresh(record)
         return record
 
-    async def get(self, workspace_id: int, definition_id: int) -> TeamDefinitionRecord | None:
+    async def get(self, workspace_id: UUID, definition_id: UUID) -> TeamDefinitionRecord | None:
         # populate_existing 让同一会话里刚替换过的成员重新加载，不复用身份映射里的旧集合。
         stmt = self._with_members(
             select(TeamDefinitionRecord).where(
@@ -69,8 +70,8 @@ class TeamDefinitionRepository:
 
     async def get_for_update(
         self,
-        workspace_id: int,
-        definition_id: int,
+        workspace_id: UUID,
+        definition_id: UUID,
     ) -> TeamDefinitionRecord | None:
         stmt = self._with_members(
             select(TeamDefinitionRecord)
@@ -85,10 +86,10 @@ class TeamDefinitionRepository:
 
     async def get_by_name(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         *,
-        exclude_definition_id: int | None = None,
+        exclude_definition_id: UUID | None = None,
     ) -> TeamDefinitionRecord | None:
         stmt = select(TeamDefinitionRecord).where(
             TeamDefinitionRecord.workspace_id == workspace_id,
@@ -100,7 +101,7 @@ class TeamDefinitionRepository:
 
     async def list_and_count(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         keyword: str | None = None,
         is_enabled: bool | None = None,
@@ -141,7 +142,7 @@ class TeamDefinitionRepository:
         await self._soft_delete_members(record.id, now)
         await self.db.flush()
 
-    async def replace_members(self, definition_id: int, members: Sequence[MemberRow]) -> None:
+    async def replace_members(self, definition_id: UUID, members: Sequence[MemberRow]) -> None:
         """整体替换成员名单：软删全部现有成员，再按给定顺序插入新行。
 
         成员名唯一索引只覆盖未删除的行，先软删再插入，同名成员换 Agent 或角色也不会冲突。
@@ -161,7 +162,7 @@ class TeamDefinitionRepository:
         )
         await self.db.flush()
 
-    async def _soft_delete_members(self, definition_id: int, now: datetime) -> None:
+    async def _soft_delete_members(self, definition_id: UUID, now: datetime) -> None:
         await self.db.execute(
             update(TeamDefinitionMemberRecord)
             .where(

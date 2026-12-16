@@ -9,6 +9,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import UUID
 
 from core.errors import AgentException
 from harness.app.ports import ModelClient, ModelEventKind, ModelTurnResult, ResolvedModel
@@ -17,7 +18,7 @@ from harness.domain.messages import UserMessage
 from harness.domain.roles.compactor import Compactor
 
 # 写压缩快照：(压缩后的消息, 摘要, 历史水位) -> 是否写入（条件写回落空时为 False）。
-type SnapshotSaver = Callable[[list[dict[str, Any]], str, int], Awaitable[bool]]
+type SnapshotSaver = Callable[[list[dict[str, Any]], str, UUID], Awaitable[bool]]
 type ContextPreparer = Callable[[Context[None]], Awaitable[Context[None]]]
 
 logger = logging.getLogger(__name__)
@@ -47,9 +48,9 @@ class ContextCompaction:
 
     async def maybe_compact(
         self,
-        session_id: int,
+        session_id: UUID,
         messages: list[dict[str, Any]],
-        through_message_id: int | None = None,
+        through_message_id: UUID | None = None,
         *,
         save: SnapshotSaver | None = None,
         prepare_context: ContextPreparer | None = None,

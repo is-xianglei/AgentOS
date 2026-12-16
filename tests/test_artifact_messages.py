@@ -1,5 +1,7 @@
 """附件消息的中立协议测试。"""
 
+from uuid import uuid7
+
 import pytest
 
 from core.errors import AgentException
@@ -10,7 +12,7 @@ from harness.domain.messages import ArtifactReference, UserMessage
 
 def test_user_message_round_trips_text_and_artifact_reference_without_bytes() -> None:
     artifact = ArtifactReference(
-        artifact_id="b3656d49-9df4-49e7-9a9b-02df191a415a",
+        artifact_id=uuid7(),
         filename="report.png",
         content_type="image/png",
         data=b"private image bytes",
@@ -24,7 +26,7 @@ def test_user_message_round_trips_text_and_artifact_reference_without_bytes() ->
         {"kind": "text", "text": "请看这张图片"},
         {
             "kind": "artifact",
-            "artifact_id": artifact.artifact_id,
+            "artifact_id": str(artifact.artifact_id),
             "filename": "report.png",
             "content_type": "image/png",
         },
@@ -45,7 +47,7 @@ def test_user_message_accepts_attachment_without_text() -> None:
         text="",
         artifacts=(
             ArtifactReference(
-                artifact_id="b3656d49-9df4-49e7-9a9b-02df191a415a",
+                artifact_id=uuid7(),
                 filename="report.pdf",
                 content_type="application/pdf",
             ),
@@ -65,7 +67,7 @@ def test_user_message_rejects_provider_wire_blocks() -> None:
 
 def test_provider_encoders_keep_text_and_image_order() -> None:
     artifact = ArtifactReference(
-        artifact_id="b3656d49-9df4-49e7-9a9b-02df191a415a",
+        artifact_id=uuid7(),
         filename="report.png",
         content_type="image/png",
         data=b"image-bytes",

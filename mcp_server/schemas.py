@@ -6,6 +6,7 @@
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -148,7 +149,7 @@ class McpOAuthStatusResponse(BaseModel):
 class McpServerResponse(BaseModel):
     """server 的对外视图：不含凭证；没有写权限的成员看不到地址里的查询参数和请求头名称。"""
 
-    id: int
+    id: UUID
     server_key: str
     visibility: Visibility
     name: str
@@ -169,7 +170,7 @@ class McpServerResponse(BaseModel):
     tool_count: int
     last_probe_at: datetime | None = None
     last_probe_error: str | None = None
-    created_by: int | None = None
+    created_by: UUID | None = None
     created_at: datetime
     updated_at: datetime
     oauth: McpOAuthStatusResponse | None = Field(

@@ -10,7 +10,6 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
-    Identity,
     Index,
     String,
     Text,
@@ -21,7 +20,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 
 class ApplicationRecord(Base):
@@ -54,16 +53,16 @@ class ApplicationRecord(Base):
         {"schema": "application", "comment": "本体驱动应用及当前草稿和发布指针"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="应用 ID")
-    workspace_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="应用 ID")
+    workspace_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="RESTRICT"),
         comment="所属工作区 ID（关联 workspaces.id 主键）",
     )
-    developer_user_id: Mapped[int] = mapped_column(
+    developer_user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="应用开发者用户 ID（关联 users.id 主键）",
     )
-    initial_ontology_release_id: Mapped[int] = mapped_column(
+    initial_ontology_release_id: Mapped[UUID] = mapped_column(
         ForeignKey(
             "ontology.ontology_versions.id",
             name="fk_applications_initial_ontology_release",
@@ -77,12 +76,10 @@ class ApplicationRecord(Base):
     visibility: Mapped[str] = mapped_column(
         String(16), server_default="private", comment="应用可见范围，私有或发布后对工作区可见"
     )
-    draft_revision_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    draft_revision_id: Mapped[UUID | None] = mapped_column(
         comment="当前草稿修订 ID（关联 application_draft_revisions.id 主键）",
     )
-    current_version_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    current_version_id: Mapped[UUID | None] = mapped_column(
         comment="当前发布版本 ID（关联 application_versions.id 主键）",
     )
 
@@ -115,8 +112,8 @@ class ApplicationArtifactRecord(Base):
         {"schema": "application", "comment": "应用全量源码 ZIP 和静态前端制品"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="制品 ID")
-    application_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="制品 ID")
+    application_id: Mapped[UUID] = mapped_column(
         ForeignKey("application.applications.id", ondelete="RESTRICT"),
         comment="所属应用 ID（关联 applications.id 主键）",
     )
@@ -163,29 +160,27 @@ class ApplicationDraftRevisionRecord(Base):
         {"schema": "application", "comment": "应用的不可变草稿修订"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="修订 ID")
-    application_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="修订 ID")
+    application_id: Mapped[UUID] = mapped_column(
         ForeignKey("application.applications.id", ondelete="RESTRICT"),
         comment="所属应用 ID（关联 applications.id 主键）",
     )
-    ontology_release_id: Mapped[int] = mapped_column(
+    ontology_release_id: Mapped[UUID] = mapped_column(
         ForeignKey("ontology.ontology_versions.id", ondelete="RESTRICT"),
         comment="绑定的本体发布版 ID（关联 ontology_versions.id 主键）",
     )
     revision_number: Mapped[int] = mapped_column(comment="应用内递增的修订编号")
-    parent_revision_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    parent_revision_id: Mapped[UUID | None] = mapped_column(
         comment="父修订 ID（关联 application_draft_revisions.id 主键）",
     )
-    source_artifact_id: Mapped[int] = mapped_column(
-        BigInteger,
+    source_artifact_id: Mapped[UUID] = mapped_column(
         comment="全量源码 ZIP 制品 ID（关联 application_artifacts.id 主键）",
     )
     definition: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()), default=dict, comment="本次修订的运行定义"
     )
     summary: Mapped[str] = mapped_column(Text, server_default="", comment="修订变更摘要")
-    created_by_user_id: Mapped[int] = mapped_column(
+    created_by_user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="创建修订的用户 ID（关联 users.id 主键）",
     )
@@ -278,9 +273,10 @@ class ApplicationBuildRecord(Base):
         Index(
             "uq_application_builds_reusable",
             "application_id",
-            func.coalesce(text("revision_id"), 0),
+            "revision_id",
             "input_hash",
             unique=True,
+            postgresql_nulls_not_distinct=True,
             postgresql_where=text(
                 "status IN ('queued', 'running', 'succeeded') AND is_deleted = false"
             ),
@@ -288,8 +284,8 @@ class ApplicationBuildRecord(Base):
         {"schema": "application", "comment": "应用构建任务及执行结果"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="构建 ID")
-    application_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="构建 ID")
+    application_id: Mapped[UUID] = mapped_column(
         ForeignKey(
             "application.applications.id",
             name="fk_application_builds_application_id",
@@ -297,8 +293,7 @@ class ApplicationBuildRecord(Base):
         ),
         comment="所属应用 ID（关联 applications.id 主键）",
     )
-    revision_id: Mapped[int] = mapped_column(
-        BigInteger,
+    revision_id: Mapped[UUID | None] = mapped_column(
         nullable=True,
         comment="构建使用的草稿修订 ID（关联 application_draft_revisions.id 主键），空表示镜像模板",
     )
@@ -308,12 +303,10 @@ class ApplicationBuildRecord(Base):
     )
     status: Mapped[str] = mapped_column(String(16), server_default="queued", comment="构建状态")
     phase: Mapped[str | None] = mapped_column(String(32), comment="运行中的构建阶段")
-    output_artifact_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    output_artifact_id: Mapped[UUID | None] = mapped_column(
         comment="静态前端制品 ID（关联 application_artifacts.id 主键）",
     )
-    source_artifact_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    source_artifact_id: Mapped[UUID | None] = mapped_column(
         comment="本次构建固定的全量源码制品 ID（关联 application_artifacts.id 主键）",
     )
     error_code: Mapped[str | None] = mapped_column(String(64), comment="构建失败错误码")
@@ -406,33 +399,32 @@ class ApplicationRuntimeRecord(Base):
         {"schema": "application", "comment": "应用开发运行状态及可预览制品指针"},
     )
 
-    application_id: Mapped[int] = mapped_column(
+    application_id: Mapped[UUID] = mapped_column(
         ForeignKey("application.applications.id", ondelete="RESTRICT"),
         primary_key=True,
         comment="应用 ID（关联 applications.id 主键）",
     )
-    latest_build_id: Mapped[int | None] = mapped_column(
-        BigInteger, comment="最近排队构建 ID（关联 application_builds.id 主键）"
+    latest_build_id: Mapped[UUID | None] = mapped_column(
+        comment="最近排队构建 ID（关联 application_builds.id 主键）"
     )
-    target_revision_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    target_revision_id: Mapped[UUID | None] = mapped_column(
         comment="最近构建目标修订 ID（关联 application_draft_revisions.id 主键），空表示模板",
     )
     status: Mapped[str] = mapped_column(
         String(24), server_default="queued", comment="最近构建状态"
     )
     phase: Mapped[str | None] = mapped_column(String(32), comment="最近构建阶段")
-    active_artifact_id: Mapped[int | None] = mapped_column(
-        BigInteger, comment="当前活跃预览制品 ID（关联 application_artifacts.id 主键）"
+    active_artifact_id: Mapped[UUID | None] = mapped_column(
+        comment="当前活跃预览制品 ID（关联 application_artifacts.id 主键）"
     )
-    active_build_id: Mapped[int | None] = mapped_column(
-        BigInteger, comment="当前活跃预览构建 ID（关联 application_builds.id 主键）"
+    active_build_id: Mapped[UUID | None] = mapped_column(
+        comment="当前活跃预览构建 ID（关联 application_builds.id 主键）"
     )
-    candidate_artifact_id: Mapped[int | None] = mapped_column(
-        BigInteger, comment="待确认的候选预览制品 ID（关联 application_artifacts.id 主键）"
+    candidate_artifact_id: Mapped[UUID | None] = mapped_column(
+        comment="待确认的候选预览制品 ID（关联 application_artifacts.id 主键）"
     )
-    candidate_build_id: Mapped[int | None] = mapped_column(
-        BigInteger, comment="待确认的候选预览构建 ID（关联 application_builds.id 主键）"
+    candidate_build_id: Mapped[UUID | None] = mapped_column(
+        comment="待确认的候选预览构建 ID（关联 application_builds.id 主键）"
     )
     error_code: Mapped[str | None] = mapped_column(String(64), comment="最近构建失败错误码")
     error_message: Mapped[str | None] = mapped_column(Text, comment="最近构建失败的用户可读说明")
@@ -460,21 +452,19 @@ class ApplicationVersionRecord(Base):
         {"schema": "application", "comment": "应用发布版本及其固定的构建和修订"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="发布版本 ID")
-    application_id: Mapped[int] = mapped_column(
-        BigInteger,
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="发布版本 ID")
+    application_id: Mapped[UUID] = mapped_column(
         comment="所属应用 ID（关联 applications.id 主键）",
     )
     version_number: Mapped[str] = mapped_column(String(24), comment="应用内唯一的发布版本号")
-    revision_id: Mapped[int] = mapped_column(
-        BigInteger, index=True, comment="发布绑定的草稿修订 ID（关联 application_draft_revisions.id 主键）"
+    revision_id: Mapped[UUID] = mapped_column(
+        index=True, comment="发布绑定的草稿修订 ID（关联 application_draft_revisions.id 主键）"
     )
-    build_id: Mapped[int] = mapped_column(
-        BigInteger,
+    build_id: Mapped[UUID] = mapped_column(
         comment="发布使用的成功构建 ID（关联 application_builds.id 主键）",
     )
     release_notes: Mapped[str] = mapped_column(Text, server_default="", comment="发布说明")
-    published_by_user_id: Mapped[int] = mapped_column(
+    published_by_user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="确认发布的用户 ID（关联 users.id 主键）",
     )

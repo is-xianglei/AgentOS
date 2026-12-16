@@ -5,7 +5,7 @@ import json
 from datetime import date
 from itertools import count
 from typing import Any
-from uuid import uuid4
+from uuid import uuid7
 
 import httpx
 import httpx2
@@ -106,7 +106,7 @@ async def test_responses_usage_survives_tool_loop_and_reconnect(
         )
 
     store = LocalRunEventStore(maxlen=8)
-    turn_id = uuid4()
+    session_id, turn_id = uuid7(), uuid7()
     bus = RunStreamBus(store, str(turn_id), _Offsets(), TurnState())
     windows: list[dict[str, Any]] = []
 
@@ -130,7 +130,7 @@ async def test_responses_usage_survives_tool_loop_and_reconnect(
         ToolSpec("external_query", "搜索", {"type": "object"}, source="mcp:connected"),
     )
     artifact = ArtifactReference(
-        artifact_id="a1", filename="sample.pdf", content_type="application/pdf"
+        artifact_id=uuid7(), filename="sample.pdf", content_type="application/pdf"
     )
     messages = (UserMessage(text="召回正文\n\n实际请求", artifacts=(artifact,)),)
     settings = ModelSettings(model_id="gpt-5.4-2026-03-05", effort=Effort.LOW, max_tokens=128)
@@ -145,9 +145,9 @@ async def test_responses_usage_survives_tool_loop_and_reconnect(
             base_url="https://api.openai.com/v1",
             thinking_protocol="openai",
         )
-        assembler = TurnEventAssembler(MAIN, 13, turn_id=turn_id)
+        assembler = TurnEventAssembler(MAIN, session_id, turn_id=turn_id)
         step = AgentStep(llm, assembler, emit, report_context_usage=True)
-        await bus.emit(RunEvent.run_started(str(turn_id), 13))
+        await bus.emit(RunEvent.run_started(str(turn_id), session_id))
         async with asyncio.timeout(5):
             first = await step.run(role.context(messages, tools), settings)
             tool_result = ToolResult("call_1", "external_query", {}, "工具返回")
@@ -189,6 +189,7 @@ async def test_responses_usage_survives_tool_loop_and_reconnect(
     monkeypatch.setattr("runtime.turn_follow.get_run_event_store", lambda: store)
     frames = [frame async for frame in _subscribe(turn_id, probe)]
     assert frames[0]["type"] == "run_snapshot"
+    assert frames[0]["state"]["session_id"] == str(session_id)
     assert frames[0]["state"]["context_usage"] == latest
     assert frames[0]["state"]["context_usage_sequence"] < frames[0]["sequence"]
     assert frames[1]["type"] == "run_end"
@@ -262,7 +263,7 @@ async def test_anthropic_usage_uses_real_input_and_official_capacity(
         llm = AnthropicClient(
             "fallback", api_key="test-context-claude", base_url="https://api.anthropic.com"
         )
-        assembler = TurnEventAssembler(MAIN, 1, turn_id=None)
+        assembler = TurnEventAssembler(MAIN, uuid7(), turn_id=None)
         step = AgentStep(llm, assembler, emit, report_context_usage=True)
         settings = ModelSettings(model_id="claude-sonnet", max_tokens=128, effort=Effort.LOW)
         await step.run(context, settings)
@@ -344,7 +345,7 @@ async def test_unusable_count_breakdown_falls_back_to_local_estimates(
         llm = OpenAIClient(
             "fallback", api_key=f"test-count-{count_result}", base_url="https://gateway.example/v1"
         )
-        assembler = TurnEventAssembler(MAIN, 1, turn_id=None)
+        assembler = TurnEventAssembler(MAIN, uuid7(), turn_id=None)
         step = AgentStep(
             llm, assembler, emit, report_context_usage=True, context_length=configured_capacity
         )
@@ -415,7 +416,7 @@ async def test_compaction_preview_counts_inline_image_with_model_input(
         assert "当前系统提示" in payload
         return http.Response(200, json={"input_tokens": 240, "object": "response.input_tokens"})
 
-    image = ArtifactReference("image-1", "example.png", "image/png", data=b"test-image")
+    image = ArtifactReference(uuid7(), "example.png", "image/png", data=b"test-image")
     context = Context[None](
         instruction="当前系统提示",
         messages=(UserMessage("压缩后的会话摘要", artifacts=(image,)),),
@@ -449,10 +450,11 @@ async def test_compaction_preview_counts_inline_image_with_model_input(
 
 
 def test_resumed_run_drops_usage_beyond_committed_watermark() -> None:
-    turn_id = str(uuid4())
-    initial = RunEvent.run_started(turn_id, 1)
-    snapshot = StreamEvent.context_usage(1, ContextWindow("model", "generating", input_tokens=12))
-    resumed = RunEvent.run_started(turn_id, 1)
+    session_id, turn_id = uuid7(), str(uuid7())
+    initial = RunEvent.run_started(turn_id, session_id)
+    window = ContextWindow("model", "generating", input_tokens=12)
+    snapshot = StreamEvent.context_usage(session_id, window)
+    resumed = RunEvent.run_started(turn_id, session_id)
     for sequence, event in enumerate((initial, snapshot, resumed), start=1):
         event.sequence = sequence
 

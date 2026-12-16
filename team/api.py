@@ -22,7 +22,7 @@ router = APIRouter()
     "/members", summary="查询团队成员", response_model=ApiResponse[list[TeamMemberResponse]]
 )
 async def list_members(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -40,7 +40,7 @@ async def list_members(
     response_model=ApiResponse[list[TeamMessageResponse]],
 )
 async def list_team_messages(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -58,7 +58,7 @@ async def list_team_messages(
     response_model=ApiResponse[list[SubAgentRunResponse]],
 )
 async def list_subagent_runs(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -76,7 +76,7 @@ async def list_subagent_runs(
     response_model=ApiResponse[list[TeamActivationResponse]],
 )
 async def list_activations(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -96,7 +96,7 @@ async def list_activations(
 )
 async def subscribe_activation_events(
     activation_id: UUID,
-    session_id: int,
+    session_id: UUID,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -114,7 +114,7 @@ async def subscribe_activation_events(
 
 @router.get("/stream", summary="订阅会话团队通知流(新激活、自动回合)")
 async def subscribe_team_stream(
-    session_id: int,
+    session_id: UUID,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     after: Annotated[

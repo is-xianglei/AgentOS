@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import String, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +30,7 @@ class PipelineRepository:
         return record
 
     async def get(
-        self, workspace_id: int, pipeline_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, pipeline_id: UUID, *, for_update: bool = False
     ) -> PipelineRecord | None:
         stmt = select(PipelineRecord).where(
             PipelineRecord.id == pipeline_id, PipelineRecord.workspace_id == workspace_id
@@ -38,7 +39,7 @@ class PipelineRepository:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def name_taken(self, workspace_id: int, name: str, *, exclude_id: int | None = None) -> bool:
+    async def name_taken(self, workspace_id: UUID, name: str, *, exclude_id: UUID | None = None) -> bool:
         stmt = select(PipelineRecord.id).where(
             PipelineRecord.workspace_id == workspace_id, PipelineRecord.name == name
         )
@@ -48,7 +49,7 @@ class PipelineRepository:
 
     async def page(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         search: str,
         engine: str,
@@ -77,13 +78,13 @@ class PipelineRepository:
         stmt = stmt.order_by(PipelineRecord.created_at.desc(), PipelineRecord.id.desc())
         return list(await self.db.scalars(stmt.offset(offset).limit(limit))), total
 
-    async def active(self, workspace_id: int) -> list[PipelineRecord]:
+    async def active(self, workspace_id: UUID) -> list[PipelineRecord]:
         stmt = select(PipelineRecord).where(
             PipelineRecord.workspace_id == workspace_id, PipelineRecord.status != "archived"
         )
         return list(await self.db.scalars(stmt))
 
-    async def run_days(self, pipeline_ids: Sequence[int], since: datetime) -> list[tuple[datetime, str]]:
+    async def run_days(self, pipeline_ids: Sequence[UUID], since: datetime) -> list[tuple[datetime, str]]:
         if not pipeline_ids:
             return []
         stmt = select(PipelineRunRecord.created_at, PipelineRunRecord.status).where(
@@ -92,7 +93,7 @@ class PipelineRepository:
         )
         return [(row[0], str(row[1])) for row in await self.db.execute(stmt)]
 
-    async def has_published_version(self, pipeline_id: int) -> bool:
+    async def has_published_version(self, pipeline_id: UUID) -> bool:
         stmt = select(PipelineVersionRecord.id).where(
             PipelineVersionRecord.pipeline_id == pipeline_id
         )
@@ -100,7 +101,7 @@ class PipelineRepository:
 
     # -------------------------------------------------------------- 运行记录
 
-    async def runs(self, pipeline_id: int, limit: int) -> list[PipelineRunRecord]:
+    async def runs(self, pipeline_id: UUID, limit: int) -> list[PipelineRunRecord]:
         stmt = (
             select(PipelineRunRecord)
             .where(PipelineRunRecord.pipeline_id == pipeline_id)
@@ -109,7 +110,7 @@ class PipelineRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def run(self, workspace_id: int, run_id: int) -> PipelineRunRecord | None:
+    async def run(self, workspace_id: UUID, run_id: UUID) -> PipelineRunRecord | None:
         stmt = (
             select(PipelineRunRecord)
             .join(PipelineRecord, PipelineRecord.id == PipelineRunRecord.pipeline_id)
@@ -119,7 +120,7 @@ class PipelineRepository:
 
     # -------------------------------------------------------------- 脚本版本
 
-    async def script_versions(self, pipeline_id: int) -> list[PipelineScriptVersionRecord]:
+    async def script_versions(self, pipeline_id: UUID) -> list[PipelineScriptVersionRecord]:
         stmt = (
             select(PipelineScriptVersionRecord)
             .where(PipelineScriptVersionRecord.pipeline_id == pipeline_id)
@@ -127,7 +128,7 @@ class PipelineRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def max_script_version_no(self, pipeline_id: int) -> int:
+    async def max_script_version_no(self, pipeline_id: UUID) -> int:
         """含已软删的旧版本：版本号只增不复用，避免撞上唯一索引。"""
         stmt = (
             select(func.max(PipelineScriptVersionRecord.version_no))

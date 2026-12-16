@@ -12,14 +12,15 @@
 脚本按原文取不到解析结果，报冲突（SkillMdParses）。脚本在 market/service.py 末尾。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import io
 import re
 import zipfile
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import yaml
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from market import service as market_scripts
@@ -73,8 +74,8 @@ async def sync_official_presets(db: AsyncSession,
 
 
 async def approve_version(db: AsyncSession,
-    reviewer_user_id: int,
-    version_id: int,
+    reviewer_user_id: UUID,
+    version_id: UUID,
     comment: str | None,
 ) -> MarketVersionResponse:
     """审核通过；上架展示字段要的 Skill frontmatter 由这里先行解析。"""
@@ -86,9 +87,9 @@ async def approve_version(db: AsyncSession,
 
 
 async def get_listing_detail(db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
-    listing_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    listing_id: UUID,
     *,
     is_platform_admin: bool,
 ) -> MarketListingDetailResponse:
@@ -105,9 +106,9 @@ async def get_listing_detail(db: AsyncSession,
 
 
 async def install_listing(db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
-    listing_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    listing_id: UUID,
 ) -> MarketInstallResult:
     """把条目的当前版本安装到当前工作区。"""
     parses = await _current_skill_parses(db, listing_id)
@@ -117,9 +118,9 @@ async def install_listing(db: AsyncSession,
 
 
 async def upgrade_listing(db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
-    listing_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    listing_id: UUID,
 ) -> MarketInstallResult:
     """把已安装的条目原地升级到当前版本。"""
     parses = await _current_skill_parses(db, listing_id)
@@ -128,7 +129,7 @@ async def upgrade_listing(db: AsyncSession,
     )
 
 
-async def _current_skill_parses(db: AsyncSession, listing_id: int) -> SkillMdParses:
+async def _current_skill_parses(db: AsyncSession, listing_id: UUID) -> SkillMdParses:
     """条目当前版本快照里全部 SKILL.md 的解析结果，失败的记下报错，由数据层在原位置抛出。"""
     texts = await market_scripts.read_current_skill_texts(db, listing_id)
     return parse_skill_mds(texts)

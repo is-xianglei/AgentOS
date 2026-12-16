@@ -5,9 +5,9 @@
 """
 
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import (
-    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -21,7 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column
 
-from database.base import Base, json_type, sql_in
+from database.base import Base, UUIDPrimaryKey, json_type, sql_in
 
 QUESTION_KINDS = ("blocking", "advisory")
 QUESTION_STATUSES = ("open", "resolved", "dismissed")
@@ -49,8 +49,8 @@ class OntologyExplorationQuestionRecord(Base):
         {"schema": "ontology", "comment": "业务澄清账本：阻塞 / 建议两级问题"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="问题ID")
-    context_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="问题ID")
+    context_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.session_contexts.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话上下文ID（关联 session_contexts.id 主键）",
@@ -78,7 +78,7 @@ class OntologyExplorationQuestionRecord(Base):
         String(16), default="open", server_default="open", index=True, comment="状态"
     )
     answer: Mapped[str | None] = mapped_column(Text, nullable=True, comment="用户给出的答案")
-    resolved_by: Mapped[int | None] = mapped_column(
+    resolved_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         comment="销账用户ID（关联 users.id 主键）",
@@ -107,8 +107,8 @@ class OntologyExplorationDocumentRecord(Base):
         {"schema": "ontology", "comment": "业务澄清需求文档版本"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="文档ID")
-    context_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="文档ID")
+    context_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.session_contexts.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话上下文ID（关联 session_contexts.id 主键）",
@@ -137,7 +137,7 @@ class OntologyExplorationDocumentRecord(Base):
         default=list,
         comment="强制生成时未过门的快照",
     )
-    created_by: Mapped[int | None] = mapped_column(
+    created_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -164,14 +164,14 @@ class OntologyExplorationDraftRecord(Base):
         {"schema": "ontology", "comment": "业务探索草稿转换结果留档"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="留档ID")
-    context_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="留档ID")
+    context_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.session_contexts.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话上下文ID（关联 session_contexts.id 主键）",
     )
     version: Mapped[int] = mapped_column(Integer, comment="同一上下文内的版本号，从 1 递增")
-    document_id: Mapped[int | None] = mapped_column(
+    document_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("ontology.ontology_exploration_documents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -220,13 +220,12 @@ class OntologyExplorationDraftRecord(Base):
         index=True,
         comment="pending 待应用 / applied 已应用 / discarded 已丢弃",
     )
-    target_version_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+    target_version_id: Mapped[UUID | None] = mapped_column(
         nullable=True,
         index=True,
         comment="应用后写入的本体草稿版本ID（关联 ontology_versions.id 主键）",
     )
-    created_by: Mapped[int | None] = mapped_column(
+    created_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,

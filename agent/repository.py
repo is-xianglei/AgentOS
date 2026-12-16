@@ -2,10 +2,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TypeVar
+from uuid import UUID
 
 from sqlalchemy import Select, func, or_, select, update
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from agent.models import AgentMcpServerRecord, AgentRecord, AgentSkillRecord, AgentToolRecord
 
@@ -16,7 +17,7 @@ BindingRecord = TypeVar("BindingRecord", AgentToolRecord, AgentSkillRecord)
 class McpBindingRow:
     """一条已校验的 MCP 绑定：tool_names 为 None 表示全部工具，非 None 时已去重且非空。"""
 
-    server_id: int
+    server_id: UUID
     tool_names: list[str] | None
 
 
@@ -40,13 +41,13 @@ class AgentRepository:
     async def create(
         self,
         *,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         description: str | None,
         system_prompt: str,
         model_name: str | None,
         is_enabled: bool,
-        created_by_user_id: int,
+        created_by_user_id: UUID,
     ) -> AgentRecord:
         record = AgentRecord(
             workspace_id=workspace_id,
@@ -62,7 +63,7 @@ class AgentRepository:
         await self.db.refresh(record)
         return record
 
-    async def get(self, workspace_id: int, agent_id: int) -> AgentRecord | None:
+    async def get(self, workspace_id: UUID, agent_id: UUID) -> AgentRecord | None:
         # populate_existing 让同一会话里刚替换过的绑定重新加载，不复用身份映射里的旧集合。
         stmt = self._with_bindings(
             select(AgentRecord).where(
@@ -72,7 +73,7 @@ class AgentRepository:
         ).execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def get_for_update(self, workspace_id: int, agent_id: int) -> AgentRecord | None:
+    async def get_for_update(self, workspace_id: UUID, agent_id: UUID) -> AgentRecord | None:
         stmt = self._with_bindings(
             select(AgentRecord)
             .where(
@@ -86,10 +87,10 @@ class AgentRepository:
 
     async def get_by_name(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         *,
-        exclude_agent_id: int | None = None,
+        exclude_agent_id: UUID | None = None,
     ) -> AgentRecord | None:
         stmt = select(AgentRecord).where(
             AgentRecord.workspace_id == workspace_id,
@@ -99,7 +100,7 @@ class AgentRepository:
             stmt = stmt.where(AgentRecord.id != exclude_agent_id)
         return (await self.db.scalars(stmt)).first()
 
-    async def list_by_ids(self, workspace_id: int, agent_ids: list[int]) -> list[AgentRecord]:
+    async def list_by_ids(self, workspace_id: UUID, agent_ids: list[UUID]) -> list[AgentRecord]:
         if not agent_ids:
             return []
         stmt = select(AgentRecord).where(
@@ -108,7 +109,7 @@ class AgentRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_existing_ids(self, agent_ids: list[int]) -> list[int]:
+    async def list_existing_ids(self, agent_ids: list[UUID]) -> list[UUID]:
         """不限工作区，返回其中未软删除的 Agent ID；只查 ID 列，不加载整行。"""
         if not agent_ids:
             return []
@@ -118,7 +119,7 @@ class AgentRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_enabled(self, workspace_id: int) -> list[AgentRecord]:
+    async def list_enabled(self, workspace_id: UUID) -> list[AgentRecord]:
         """列出工作区内全部已启用的 Agent(含绑定),按 ID 升序,让目录文本跨轮次保持稳定。"""
         stmt = self._with_bindings(
             select(AgentRecord)
@@ -132,7 +133,7 @@ class AgentRepository:
 
     async def list_and_count(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         keyword: str | None = None,
         is_enabled: bool | None = None,
@@ -198,8 +199,8 @@ class AgentRepository:
 
     async def replace_tool_bindings(
         self,
-        agent_id: int,
-        tool_ids: list[int],
+        agent_id: UUID,
+        tool_ids: list[UUID],
     ) -> None:
         existing = await self._list_bindings(AgentToolRecord, agent_id)
         await self._replace_bindings(
@@ -211,8 +212,8 @@ class AgentRepository:
 
     async def replace_skill_bindings(
         self,
-        agent_id: int,
-        skill_ids: list[int],
+        agent_id: UUID,
+        skill_ids: list[UUID],
     ) -> None:
         existing = await self._list_bindings(AgentSkillRecord, agent_id)
         await self._replace_bindings(
@@ -224,8 +225,8 @@ class AgentRepository:
 
     async def soft_delete_skill_bindings(
         self,
-        workspace_id: int,
-        skill_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
     ) -> None:
         """软删除当前工作区内所有 Agent 对该 Skill 的绑定。"""
         now = datetime.now(UTC)
@@ -245,7 +246,7 @@ class AgentRepository:
         )
         await self.db.flush()
 
-    async def replace_mcp_bindings(self, agent_id: int, rows: list[McpBindingRow]) -> None:
+    async def replace_mcp_bindings(self, agent_id: UUID, rows: list[McpBindingRow]) -> None:
         """把 MCP 绑定全量替换为 rows：已有的更新白名单，多出的软删，缺的新建。
 
         (agent_id, server_id) 只对有效行唯一，所以只读有效行；解除过又重新绑定时插新行，不复活旧行。
@@ -274,7 +275,7 @@ class AgentRepository:
             self.db.add_all(new_records)
         await self.db.flush()
 
-    async def soft_delete_mcp_bindings_for_server(self, server_id: int) -> None:
+    async def soft_delete_mcp_bindings_for_server(self, server_id: UUID) -> None:
         """软删全部 Agent 对该 MCP server 的有效绑定；server_id 全局唯一，不必再限定工作区。"""
         await self.db.execute(
             update(AgentMcpServerRecord)
@@ -289,7 +290,7 @@ class AgentRepository:
     async def _list_bindings(
         self,
         model: type[BindingRecord],
-        agent_id: int,
+        agent_id: UUID,
     ) -> list[BindingRecord]:
         # 连同已软删除的绑定一起读出：(agent_id, 目标 ID) 有唯一约束，
         # 重新绑定时只能恢复旧行，不能再插入新行。
@@ -304,9 +305,9 @@ class AgentRepository:
         self,
         existing: list[BindingRecord],
         *,
-        target_ids: list[int],
+        target_ids: list[UUID],
         target_attr: str,
-        create: Callable[[int], BindingRecord],
+        create: Callable[[UUID], BindingRecord],
     ) -> None:
         """把绑定全量替换为 target_ids：目标内的恢复或新建，目标外的软删除。"""
         desired = set(target_ids)

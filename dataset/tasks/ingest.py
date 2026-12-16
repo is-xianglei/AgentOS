@@ -1,7 +1,7 @@
 """数据任务入湖的数据层（docs/data-integration-design.html T4，照参考 lake_gate 与 lake_store）。
 
 一次运行的产物写进该流水线唯一的成品数据集（输出口 default）：闸门校验 → 主键仲裁 → 对齐表结构 →
-按入库方式算行差异并落物理表 → 写待审核版本、run 变更集与版本事件。差异在内存里算，单次输出上限由
+按入库方式算行差异并落物理表 → 写待审核版本和 run 变更集。差异在内存里算，单次输出上限由
 引擎侧保证（50,000 行）。调用方负责锁住流水线行并在同一事务里写运行记录。
 """
 
@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +20,6 @@ from dataset import lake
 from dataset.models import (
     DatasetChangesetRecord,
     DatasetRecord,
-    DatasetVersionEventRecord,
     DatasetVersionRecord,
     PipelineRecord,
 )
@@ -52,7 +52,7 @@ _SLIM_CHARS = 200
 class IngestRequest:
     """一次入湖的输入：任务配置、发布契约与引擎原始输出。"""
 
-    workspace_id: int
+    workspace_id: UUID
     write_mode: str
     skip_empty: bool
     soft_delete_column: str
@@ -60,14 +60,14 @@ class IngestRequest:
     definitions: tuple[dict[str, Any], ...]
     engine_columns: tuple[str, ...]
     rows: tuple[dict[str, Any], ...]
-    actor_user_id: int | None = None
+    actor_user_id: UUID | None = None
 
 
 @dataclass(frozen=True)
 class IngestOutcome:
     output: dict[str, Any]
-    curated_dataset_id: int | None
-    dataset_version_id: int | None
+    curated_dataset_id: UUID | None
+    dataset_version_id: UUID | None
     rows_out: int
     lake_rows: int | None
     watermark: str | None
@@ -415,9 +415,9 @@ class LakeIngest:
             "source_file": pipeline.name,
             "route": "A",
             "table_name": None,
-            "curated_dataset_id": dataset.id,
+            "curated_dataset_id": str(dataset.id),
             "curated_dataset_name": dataset.name,
-            "dataset_version_id": version.id,
+            "dataset_version_id": str(version.id),
             "version_no": version.version_no,
             "rows_in": row_count,
             "rows_out": row_count,
@@ -458,7 +458,7 @@ class LakeIngest:
             "source_file": pipeline.name,
             "route": "A",
             "table_name": None,
-            "curated_dataset_id": dataset.id if dataset is not None else None,
+            "curated_dataset_id": str(dataset.id) if dataset is not None else None,
             "dataset_version_id": None,
             "rows_in": 0,
             "rows_out": 0,
@@ -742,7 +742,7 @@ class LakeIngest:
         changes: list[RowChange],
         total_after: int,
     ) -> DatasetVersionRecord:
-        """写待审核版本、run 变更集与 version_published 事件；同一事务内更新数据集声明。"""
+        """写待审核版本和 run 变更集。成品数据集在审核通过时才派发自动灌入任务。"""
         checksum = changes_checksum(changes)
         version = await self.repo.add(
             DatasetVersionRecord(
@@ -784,13 +784,5 @@ class LakeIngest:
         dataset.quality_score = Decimal(str(round(gate.quality * 100, 1)))
         dataset.output_key = dataset.output_key or OUTPUT_KEY
         dataset.latest_version_id = version.id
-        await self.repo.add(
-            DatasetVersionEventRecord(
-                dataset_id=dataset.id,
-                dataset_version_id=version.id,
-                event_type="version_published",
-                status="pending",
-            )
-        )
         await self.db.flush()
         return version

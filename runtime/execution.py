@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, text, update
@@ -28,13 +26,8 @@ from database.errors import database_timeout_error
 from harness.app.agent_service import ExecutionHandle
 from runtime.operations.admission import Admitted
 from runtime.operations.interaction import stop_waiting_turn
-from session.service import (
-    ClientInputReplay,
-    SessionService,
-    TurnLaunch,
-    TurnTermination,
-)
 from session.models import SessionTurnRecord
+from session.service import ClientInputReplay, SessionService, TurnLaunch, TurnTermination
 from team.models import TeamActivationRecord
 
 logger = logging.getLogger(__name__)
@@ -91,7 +84,7 @@ class _DatabaseOffsetSource(OffsetSource):
 @dataclass
 class _Execution:
     run_id: UUID
-    session_id: int
+    session_id: UUID
     start_cursor: str
     offset_model: type[SessionTurnRecord] | type[TeamActivationRecord]
     failure_event: TurnFailureEvent | None = None
@@ -114,7 +107,7 @@ _pending_after_commit: ContextVar[list[Callable[[], Awaitable[None]]] | None] = 
 async def launch_turn_execution(
     *,
     turn_id: UUID,
-    session_id: int,
+    session_id: UUID,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
     failure_event: TurnFailureEvent | None = None,
 ) -> ExecutionHandle:
@@ -125,7 +118,7 @@ async def launch_turn_execution(
 async def launch_activation_execution(
     *,
     activation_id: UUID,
-    session_id: int,
+    session_id: UUID,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
 ) -> ExecutionHandle:
     """在本进程启动一次队友激活。"""
@@ -169,7 +162,7 @@ async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
                 await db.commit()
             if launch is None:
                 continue
-            if hint.kind == "turn":
+            if isinstance(launch, TurnLaunch):
                 await starter.launch_turn(launch)
             else:
                 await starter.launch_activation(launch)
@@ -182,7 +175,7 @@ async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
 
 async def _launch(
     run_id: UUID,
-    session_id: int,
+    session_id: UUID,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
     offset_model: type[SessionTurnRecord] | type[TeamActivationRecord],
     failure_event: TurnFailureEvent | None = None,
@@ -212,6 +205,14 @@ async def stream_cursor(run_id: UUID) -> str:
     except Exception:
         logger.exception("读取 Run 事件流尾部游标失败，从头跟随", extra={"run_id": str(run_id)})
         return START_CURSOR
+
+
+async def commit_admission(db: AsyncSession, admitted: Admitted | ClientInputReplay) -> ExecutionHandle:
+    """提交准入事务。并发重复发言只跟随已有回合，由首次提交方负责唤醒。"""
+    await db.commit()
+    if isinstance(admitted, Admitted) and admitted.wake:
+        await dispatch_wakes(admitted.wake)
+    return admitted_handle(admitted)
 
 
 def admitted_handle(admitted: Admitted | ClientInputReplay) -> ExecutionHandle:
@@ -309,7 +310,13 @@ async def _run(
                         # 业务或模型异常时尽量保留已经写入的消息和工具账本。
                         await _stage_turn_failure(db, execution, bus, failure_event(exc))
                     execution.finishing = True
-                    await db.commit()
+                    try:
+                        await db.commit()
+                    except AgentException as exc:
+                        if exc.error_code != "task_queue_unavailable":
+                            raise
+                        # 事务已经提交，不能再写失败终态或丢掉本回合登记的后继唤醒。
+                        logger.exception("回合已提交，后台任务派发未确认，运行 ID=%s", run_key)
                     committed = True
                     status = await _run_status(db, execution.run_id)
             except Exception as exc:
@@ -485,7 +492,7 @@ async def _persist_last_event_offset(
 
 async def cancel_turn(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     wake: Callable[[Iterable[WakeHint]], None],
 ) -> TurnTermination:

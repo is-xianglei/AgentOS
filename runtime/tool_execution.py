@@ -68,10 +68,10 @@ class LeadToolExecutor:
         reviewer: ToolCallReviewer,
         calls: RunCalls,
         bus: RunBus,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
     ) -> None:
         self._configuration = configuration
         self._reviewer = reviewer
@@ -89,7 +89,7 @@ class LeadToolExecutor:
     async def execute(
         self,
         actor: Actor,
-        assistant_message_id: int,
+        assistant_message_id: UUID,
         tool_calls: list[ToolCall],
         done_ids: list[str],
         budget: ToolCallBudget | None = None,
@@ -190,7 +190,7 @@ class LeadToolExecutor:
     async def execute_one(
         self,
         actor: Actor,
-        assistant_message_id: int,
+        assistant_message_id: UUID,
         tool_call: ToolCall,
         *,
         existing: LedgerEntry | None = None,

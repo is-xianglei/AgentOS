@@ -1,6 +1,7 @@
 """角色与权限目录。路径工作区必须与当前登录工作区一致。"""
 
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
@@ -21,13 +22,13 @@ from workspace.service import WorkspaceService
 router = APIRouter(prefix="/workspaces/{workspace_id}")
 
 
-async def scoped_workspace(workspace_id: int, current: CurrentWorkspaceId) -> int:
+async def scoped_workspace(workspace_id: UUID, current: CurrentWorkspaceId) -> UUID:
     if workspace_id != current:
         raise AgentException.message("工作区与当前登录身份不一致", status_code=403)
     return current
 
 
-Workspace = Annotated[int, Depends(scoped_workspace)]
+Workspace = Annotated[UUID, Depends(scoped_workspace)]
 
 
 @router.get("/permissions", response_model=ApiResponse[list[PermissionResponse]])
@@ -54,7 +55,7 @@ async def create_role(
 
 @router.put("/roles/{role_id}", response_model=ApiResponse[RoleResponse])
 async def update_role(
-    role_id: int, payload: RoleUpdateRequest, request: Request, scope: Workspace,
+    role_id: UUID, payload: RoleUpdateRequest, request: Request, scope: Workspace,
     user: CurrentUser, db: DatabaseSession,
 ) -> dict[str, Any]:
     role = await AuthorizationService(db).update_role(scope, user.id, role_id, payload)
@@ -63,7 +64,7 @@ async def update_role(
 
 @router.delete("/roles/{role_id}", response_model=ApiResponse[dict[str, bool]])
 async def delete_role(
-    role_id: int, request: Request, scope: Workspace, user: CurrentUser, db: DatabaseSession,
+    role_id: UUID, request: Request, scope: Workspace, user: CurrentUser, db: DatabaseSession,
 ) -> dict[str, Any]:
     await AuthorizationService(db).delete_role(scope, user.id, role_id)
     return ok({"deleted": True}, request)
@@ -71,7 +72,7 @@ async def delete_role(
 
 @router.put("/members/{user_id}/roles", response_model=ApiResponse[list[RoleSummary]])
 async def set_member_roles(
-    user_id: int, payload: MemberRolesUpdateRequest, request: Request, scope: Workspace,
+    user_id: UUID, payload: MemberRolesUpdateRequest, request: Request, scope: Workspace,
     user: CurrentUser, db: DatabaseSession,
 ) -> dict[str, Any]:
     roles = await WorkspaceService(db).set_member_roles(scope, user_id, user.id, payload.role_ids)

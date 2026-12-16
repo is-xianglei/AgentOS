@@ -1,12 +1,13 @@
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
 
 class PermissionRuleCreateRequest(BaseModel):
     scope: Literal["global", "session"] = Field(description="作用域: global 全局 / session 会话级")
-    session_id: int | None = Field(default=None, description="会话ID(scope=session 时必填)")
+    session_id: UUID | None = Field(default=None, description="会话ID(scope=session 时必填)")
     tool_name: str = Field(min_length=1, max_length=120, description="规则针对的工具名")
     behavior: Literal["allow", "ask", "deny"] = Field(description="判定行为")
     matcher: dict[str, Any] | None = Field(default=None, description="细化匹配条件(预留)")
@@ -22,9 +23,9 @@ class PermissionRuleCreateRequest(BaseModel):
 
 
 class PermissionRuleResponse(BaseModel):
-    id: int = Field(description="规则ID")
+    id: UUID = Field(description="规则ID")
     scope: str = Field(description="作用域")
-    session_id: int | None = Field(default=None, description="所属会话ID")
+    session_id: UUID | None = Field(default=None, description="所属会话ID")
     tool_name: str = Field(description="工具名")
     behavior: str = Field(description="判定行为")
     matcher: dict[str, Any] | None = Field(default=None, description="细化匹配条件")

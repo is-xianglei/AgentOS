@@ -97,10 +97,10 @@ def turn_failure_info(exc: Exception) -> ErrorInfo:
 class LeadRun:
     """lead 一次执行的身份：会话、轮次与可信的用户、工作区。"""
 
-    session_id: int
+    session_id: UUID
     turn_id: UUID
-    user_id: int
-    workspace_id: int
+    user_id: UUID
+    workspace_id: UUID
 
     def memory_turn(self) -> TurnRef:
         return TurnRef(
@@ -206,7 +206,7 @@ class LeadExecution:
 
     async def run_tool_calls(
         self,
-        assistant_message_id: int,
+        assistant_message_id: UUID,
         tool_calls: list[ToolCall],
         done_ids: list[str],
         budget: ToolCallBudget,
@@ -239,7 +239,7 @@ class LeadExecution:
 
     async def _suspend(
         self,
-        assistant_message_id: int,
+        assistant_message_id: UUID,
         approval: ToolApprovalRequired,
         done_ids: list[str],
         budget: ToolCallBudget,
@@ -253,7 +253,7 @@ class LeadExecution:
         remaining = approval.remaining
         target = remaining[0]
         continuation: dict[str, Any] = {
-            "assistant_message_id": assistant_message_id,
+            "assistant_message_id": str(assistant_message_id),
             "pending": [
                 {
                     "tool_use_id": call.id,
@@ -402,7 +402,7 @@ class LeadExecution:
             self.configuration.policies.source_of(target.tool_name),
         )
 
-    async def _resolve_first(self, message_id: int, first: ToolCall, done_ids: list[str]) -> None:
+    async def _resolve_first(self, message_id: UUID, first: ToolCall, done_ids: list[str]) -> None:
         """第一个缺结果的调用按账本处理：补上结果或沿用记录再执行一次的记入 done_ids；结果未知且不可重放的
         转需要人工处理（抛 _Abandoned）；账本里没有意图的什么都不做，交给后面照常审核执行。"""
         tools = self.configuration.tools
@@ -512,7 +512,7 @@ class LeadExecution:
         raise _Abandoned
 
 
-def _final_message_id(start: TurnStart) -> int | None:
+def _final_message_id(start: TurnStart) -> UUID | None:
     """本回合以不带工具调用的 assistant 消息结尾时返回它的 ID（finalizing 阶段的最终答复），否则 None。"""
     if not start.messages:
         return None
@@ -522,7 +522,7 @@ def _final_message_id(start: TurnStart) -> int | None:
     return last.id
 
 
-def _results_after(start: TurnStart, assistant_message_id: int) -> list[ToolResult]:
+def _results_after(start: TurnStart, assistant_message_id: UUID) -> list[ToolResult]:
     """这条 assistant 消息之后已有的结果行。"""
     results: list[ToolResult] = []
     after = False
@@ -535,13 +535,13 @@ def _results_after(start: TurnStart, assistant_message_id: int) -> list[ToolResu
     return results
 
 
-def _answered_ids(start: TurnStart, assistant_message_id: int) -> set[str]:
+def _answered_ids(start: TurnStart, assistant_message_id: UUID) -> set[str]:
     """这条 assistant 消息之后已经有结果行的调用。"""
     return {result.tool_call_id for result in _results_after(start, assistant_message_id)}
 
 
 async def apply_stop_hooks(
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     actor: Actor,
     messages: list[dict[str, Any]] | None = None,

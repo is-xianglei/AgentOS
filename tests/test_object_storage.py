@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import uuid4, uuid7
 
 import pytest
 from minio import Minio
@@ -22,7 +22,10 @@ from dataset.pipeline import contract
 from dataset.pipeline.service import PipelineContext
 
 BUCKET = "agentos-qa-objects"
-PREVIEW = "dataset/pipeline/12/dry-run/"
+WORKSPACE_ID = uuid7()
+USER_ID = uuid7()
+PIPELINE_ID = uuid7()
+PREVIEW = f"dataset/pipeline/{PIPELINE_ID}/dry-run/"
 
 
 @pytest.fixture
@@ -40,7 +43,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Mock:
 @pytest.fixture
 def pipeline(monkeypatch: pytest.MonkeyPatch) -> PipelineContext:
     context = PipelineContext(
-        pipeline_id=12,
+        pipeline_id=PIPELINE_ID,
         name="示例流水线",
         engine="python",
         status="draft",
@@ -69,7 +72,7 @@ async def test_import_upload_persists_exact_object_key(
     monkeypatch.setattr(datasets.import_scripts, "create_import_job", create)
     monkeypatch.setattr(datasets, "_dispatch_import", dispatch)
     async with AsyncSession() as db:
-        await datasets.start_import(db, 7, 4, filename="示例.CSV", data=b"a,b")
+        await datasets.start_import(db, WORKSPACE_ID, USER_ID, filename="示例.CSV", data=b"a,b")
     job_id = create.await_args.args[3]
     key = f"dataset/import/job/{job_id}/source.csv"
     client.make_bucket.assert_called_once_with(BUCKET)
@@ -85,7 +88,7 @@ async def test_asset_record_failure_removes_only_the_new_upload(
     monkeypatch: pytest.MonkeyPatch,
     client: Mock,
 ) -> None:
-    scope = UploadScope(7, 12, "workflow", "task-run-8", "run", 4)
+    scope = UploadScope(WORKSPACE_ID, PIPELINE_ID, "workflow", "task-run-8", "run", USER_ID)
     create = AsyncMock(side_effect=AgentException.message("记录写入失败"))
     monkeypatch.setattr(assets, "verify_upload_token", Mock(return_value=scope))
     monkeypatch.setattr(assets.asset_scripts, "check_upload_scope", AsyncMock())
@@ -103,7 +106,7 @@ async def test_asset_record_failure_removes_only_the_new_upload(
             )
     asset_id = create.await_args.args[2]
     key = create.await_args.args[5]
-    assert key.startswith("dataset/pipeline/12/file-asset/run/")
+    assert key.startswith(f"dataset/pipeline/{PIPELINE_ID}/file-asset/run/")
     assert key.endswith(f"/task-run-8/{asset_id}.pdf")
     assert client.put_object.call_args.args[:2] == (BUCKET, key)
     client.remove_object.assert_called_once_with(BUCKET, key)
@@ -113,9 +116,9 @@ async def test_asset_record_failure_removes_only_the_new_upload(
 @pytest.mark.parametrize(
     "key",
     (
-        "artifact/workspace/7/id",
+        f"artifact/workspace/{WORKSPACE_ID}/id",
         "dataset/import/job/job-id/source.csv",
-        "dataset/pipeline/12/file-asset/run/2026/03/07/task-run-2/id.pdf",
+        f"dataset/pipeline/{PIPELINE_ID}/file-asset/run/2026/03/07/task-run-2/id.pdf",
     ),
 )
 async def test_read_and_remove_use_the_configured_bucket(client: Mock, key: str) -> None:
@@ -137,7 +140,7 @@ async def test_preview_read_error_is_reported_after_one_lookup(client: Mock, cod
     error = S3Error(Mock(), code, "测试异常", None, None, None)
     client.get_object.side_effect = error
     with pytest.raises(storage.ObjectStorageUnavailable) as failure:
-        await pipelines._read_dry_run(12, dry_run_id)
+        await pipelines._read_dry_run(PIPELINE_ID, dry_run_id)
     assert failure.value.__cause__ is error
     client.get_object.assert_called_once_with(BUCKET, f"{PREVIEW}{dry_run_id}.json")
     client.make_bucket.assert_not_called()
@@ -153,7 +156,7 @@ async def test_dry_run_replaces_only_its_own_directory(
     monkeypatch.setattr(pipelines, "run_python", AsyncMock(return_value=run))
     client.list_objects.return_value = [SimpleNamespace(object_name=f"{PREVIEW}recent.json")]
     async with AsyncSession() as db:
-        result = await pipelines.dry_run(db, 7, 4, pipeline.pipeline_id, 10)
+        result = await pipelines.dry_run(db, WORKSPACE_ID, USER_ID, pipeline.pipeline_id, 10)
     client.list_objects.assert_called_once_with(BUCKET, prefix=PREVIEW, recursive=True)
     client.remove_object.assert_called_once_with(BUCKET, f"{PREVIEW}recent.json")
     client.make_bucket.assert_called_once_with(BUCKET)
@@ -161,7 +164,7 @@ async def test_dry_run_replaces_only_its_own_directory(
     assert client.put_object.call_args.args[:2] == (BUCKET, key)
     assert client.put_object.call_args.kwargs["content_type"] == "application/json"
     client.get_object.return_value.read.return_value = client.put_object.call_args.args[2].read()
-    payload = await pipelines._load_dry_run(12, result.dry_run_id, "无预览")
+    payload = await pipelines._load_dry_run(PIPELINE_ID, result.dry_run_id, "无预览")
     assert payload["dry_run_id"] == result.dry_run_id
     client.get_object.assert_called_once_with(BUCKET, key)
 
@@ -205,7 +208,7 @@ async def test_publish_checks_result_or_invalidates_missing_attestation(
     not_found = S3Error(Mock(), "NoSuchKey", "不存在", None, None, None)
     response = Mock()
     payload = {
-        "pipeline_id": 12,
+        "pipeline_id": str(pipeline.pipeline_id),
         "dry_run_id": dry_run_id,
         "output_checksum": checksum,
         "outputs": [],
@@ -218,11 +221,11 @@ async def test_publish_checks_result_or_invalidates_missing_attestation(
     async with AsyncSession() as db:
         if missing:
             with pytest.raises(AgentException, match="最近一次试运行结果不存在"):
-                await pipelines.publish(db, 7, 4, 12, True)
-            invalidate.assert_awaited_once_with(db, 7, 12)
+                await pipelines.publish(db, WORKSPACE_ID, USER_ID, PIPELINE_ID, True)
+            invalidate.assert_awaited_once_with(db, WORKSPACE_ID, PIPELINE_ID)
             publish.assert_not_awaited()
         else:
-            await pipelines.publish(db, 7, 4, 12, True)
-            publish.assert_awaited_once_with(db, 7, 4, 12, True, attestation)
+            await pipelines.publish(db, WORKSPACE_ID, USER_ID, PIPELINE_ID, True)
+            publish.assert_awaited_once_with(db, WORKSPACE_ID, USER_ID, PIPELINE_ID, True, attestation)
             invalidate.assert_not_awaited()
     client.get_object.assert_called_once_with(BUCKET, f"{PREVIEW}{dry_run_id}.json")

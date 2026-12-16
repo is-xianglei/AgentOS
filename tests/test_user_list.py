@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from secrets import token_hex
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
@@ -29,8 +29,8 @@ USERS_PATH = "/api/users"
 
 @dataclass(frozen=True)
 class UserListContext:
-    workspace_id: int
-    other_workspace_id: int
+    workspace_id: UUID
+    other_workspace_id: UUID
     owner: UserRecord
     admin: UserRecord
     member: UserRecord
@@ -83,16 +83,16 @@ async def add_users(db: AsyncSession, tag: str, names: list[str]) -> list[UserRe
     return users
 
 
-def auth_headers(user: UserRecord, workspace_id: int) -> dict[str, str]:
+def auth_headers(user: UserRecord, workspace_id: UUID) -> dict[str, str]:
     tokens = issue_tokens(UserInfo.model_validate(user), workspace_id)
     return {"Authorization": f"Bearer {tokens.access_token}"}
 
 
-def response_user_ids(response: Response) -> list[int]:
+def response_user_ids(response: Response) -> list[UUID]:
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["error"] is None
-    return [user["id"] for user in body["data"]]
+    return [UUID(user["id"]) for user in body["data"]]
 
 
 async def test_username_substring_and_exact_phone(
@@ -197,14 +197,14 @@ async def test_department_and_group_filters_intersect_before_pagination(
     headers = auth_headers(directory.admin, directory.workspace_id)
 
     dept = await user_client.get(
-        USERS_PATH, params={"department_id": department.id}, headers=headers
+        USERS_PATH, params={"department_id": str(department.id)}, headers=headers
     )
     assert response_user_ids(dept) == [dept_only.id, second.id, first.id]
-    members = await user_client.get(USERS_PATH, params={"group_id": group.id}, headers=headers)
+    members = await user_client.get(USERS_PATH, params={"group_id": str(group.id)}, headers=headers)
     assert response_user_ids(members) == [group_only.id, second.id, first.id]
     filters = {
-        "department_id": department.id,
-        "group_id": group.id,
+        "department_id": str(department.id),
+        "group_id": str(group.id),
         "username": tag.upper(),
         "phone": phone,
         "limit": 1,
@@ -213,13 +213,13 @@ async def test_department_and_group_filters_intersect_before_pagination(
     page = await user_client.get(USERS_PATH, params=filters, headers=headers)
     assert response_user_ids(page) == [first.id]
 
-    for outside_workspace in ({"department_id": other_department.id}, {"group_id": other_group.id}):
+    for outside_workspace in ({"department_id": str(other_department.id)}, {"group_id": str(other_group.id)}):
         miss = await user_client.get(USERS_PATH, params=outside_workspace, headers=headers)
         assert response_user_ids(miss) == []
 
     group.visibility = "private"
     await postgres.flush()
-    filters = {"group_id": group.id}
+    filters = {"group_id": str(group.id)}
     visible = await user_client.get(USERS_PATH, params=filters, headers=headers)
     assert response_user_ids(visible) == [group_only.id, second.id, first.id]
     owner_headers = auth_headers(directory.owner, directory.workspace_id)

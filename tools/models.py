@@ -14,18 +14,17 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 
 class ToolRecord(Base):
     __tablename__ = "tools"
     __table_args__ = {"schema": "agent", "comment": "内置工具目录"}
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="工具ID")
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="工具ID")
     tool_key: Mapped[str] = mapped_column(
         String(120),
         unique=True,
@@ -98,25 +97,25 @@ class ToolCallRecord(Base):
         {"schema": "runtime", "comment": "工具调用记录"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="工具调用ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="工具调用ID")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    message_id: Mapped[int | None] = mapped_column(
+    message_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("runtime.session_messages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="关联消息ID（关联 session_messages.id 主键）",
     )
-    tool_id: Mapped[int | None] = mapped_column(
+    tool_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.tools.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="调用的工具ID（关联 tools.id 主键）",
     )
-    agent_id: Mapped[int | None] = mapped_column(
+    agent_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -154,7 +153,6 @@ class ToolCallRecord(Base):
     )
     # 工具效果账本（§7.1）：run_id 在两张运行表之间多态，不建外键，由围栏保证只写自己的运行。
     run_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
         nullable=True,
         index=True,
         comment=(

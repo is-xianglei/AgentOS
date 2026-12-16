@@ -8,8 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, DateTime, and_, case, desc, exists, func, or_, select, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import ColumnElement, DateTime, and_, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from team.models import (
@@ -28,15 +27,7 @@ def _db_clock() -> ColumnElement[datetime]:
     return func.clock_timestamp(type_=DateTime(timezone=True))
 
 
-# 成员最近一次激活在前：按创建倒序；同一时刻创建的（同一事务里结束旧的、建后继）活跃的那一次在前，
-# 活跃激活（写者槽）总是最近的一次。
-_LATEST_ACTIVATION_FIRST = (
-    desc(TeamActivationRecord.created_at),
-    case((TeamActivationRecord.status.in_(ACTIVATION_ACTIVE_STATUSES), 0), else_=1),
-)
-
-
-def _unread(session_id: int, recipient: str) -> ColumnElement[bool]:
+def _unread(session_id: UUID, recipient: str) -> ColumnElement[bool]:
     return and_(
         TeamMessageRecord.session_id == session_id,
         TeamMessageRecord.recipient == recipient,
@@ -53,13 +44,13 @@ class TeamRepository:
 
     # ----- 团队(会话 1:1) -----
 
-    async def get_team(self, session_id: int) -> TeamRecord | None:
+    async def get_team(self, session_id: UUID) -> TeamRecord | None:
         stmt = select(TeamRecord).where(TeamRecord.session_id == session_id)
         return (await self.db.scalars(stmt)).first()
 
     async def create_team(
         self,
-        session_id: int,
+        session_id: UUID,
         team_name: str,
         creator_type: str,
         creator_id: str | None,
@@ -77,22 +68,22 @@ class TeamRepository:
 
     # ----- 成员 -----
 
-    async def list_members(self, session_id: int) -> list[TeamMemberRecord]:
+    async def list_members(self, session_id: UUID) -> list[TeamMemberRecord]:
         stmt = (
             select(TeamMemberRecord)
             .where(TeamMemberRecord.session_id == session_id)
-            .order_by(TeamMemberRecord.id)
+            .order_by(TeamMemberRecord.created_at, TeamMemberRecord.id)
         )
         return list(await self.db.scalars(stmt))
 
-    async def get_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
+    async def get_member(self, session_id: UUID, name: str) -> TeamMemberRecord | None:
         stmt = select(TeamMemberRecord).where(
             TeamMemberRecord.session_id == session_id,
             TeamMemberRecord.name == name,
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def get_member_state(self, session_id: int, name: str) -> tuple[str, str | None] | None:
+    async def get_member_state(self, session_id: UUID, name: str) -> tuple[str, str | None] | None:
         """成员的生命周期与最近一次激活的状态（没有激活为 None），成员不存在时为 None；按列读，不经 identity map。"""
         latest = (
             select(TeamActivationRecord.status)
@@ -100,7 +91,7 @@ class TeamRepository:
                 TeamActivationRecord.member_id == TeamMemberRecord.id,
                 TeamActivationRecord.is_deleted.is_(False),
             )
-            .order_by(*_LATEST_ACTIVATION_FIRST)
+            .order_by(TeamActivationRecord.sequence.desc())
             .limit(1)
             .scalar_subquery()
         )
@@ -111,7 +102,7 @@ class TeamRepository:
         row = (await self.db.execute(stmt)).first()
         return None if row is None else (row[0], row[1])
 
-    async def latest_activations(self, member_ids: Sequence[int]) -> dict[int, tuple[UUID, str]]:
+    async def latest_activations(self, member_ids: Sequence[UUID]) -> dict[UUID, tuple[UUID, str]]:
         """成员最近一次激活的 ID 与状态（按创建倒序取第一条）；活跃激活（写者槽）一定是最近的一次。"""
         if not member_ids:
             return {}
@@ -123,11 +114,11 @@ class TeamRepository:
             )
             .where(TeamActivationRecord.member_id.in_(member_ids))
             .distinct(TeamActivationRecord.member_id)
-            .order_by(TeamActivationRecord.member_id, *_LATEST_ACTIVATION_FIRST)
+            .order_by(TeamActivationRecord.member_id, TeamActivationRecord.sequence.desc())
         )
         return {row[0]: (row[1], row[2]) for row in await self.db.execute(stmt)}
 
-    async def lock_member(self, session_id: int, name: str) -> TeamMemberRecord | None:
+    async def lock_member(self, session_id: UUID, name: str) -> TeamMemberRecord | None:
         """锁定成员行：投递、转空闲、认领与关停都先拿这把锁，互相串行。"""
         stmt = (
             select(TeamMemberRecord)
@@ -139,14 +130,14 @@ class TeamRepository:
 
     async def create_member(
         self,
-        session_id: int,
-        team_id: int,
+        session_id: UUID,
+        team_id: UUID,
         *,
         name: str,
         role: str,
         agent_type: str | None,
         prompt: str | None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
     ) -> TeamMemberRecord:
         member = TeamMemberRecord(
             session_id=session_id,
@@ -162,7 +153,7 @@ class TeamRepository:
         await self.db.refresh(member)
         return member
 
-    async def get_member_by_id(self, member_id: int) -> TeamMemberRecord | None:
+    async def get_member_by_id(self, member_id: UUID) -> TeamMemberRecord | None:
         stmt = (
             select(TeamMemberRecord)
             .where(TeamMemberRecord.id == member_id)
@@ -170,7 +161,7 @@ class TeamRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def lock_member_by_id(self, member_id: int) -> TeamMemberRecord | None:
+    async def lock_member_by_id(self, member_id: UUID) -> TeamMemberRecord | None:
         """按 ID 锁成员行，与 lock_member 是同一把锁。"""
         stmt = (
             select(TeamMemberRecord)
@@ -184,7 +175,7 @@ class TeamRepository:
 
     async def add_message(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         sender: str,
         recipient: str,
@@ -205,17 +196,17 @@ class TeamRepository:
         await self.db.refresh(message)
         return message
 
-    async def list_messages(self, session_id: int) -> list[TeamMessageRecord]:
+    async def list_messages(self, session_id: UUID) -> list[TeamMessageRecord]:
         stmt = (
             select(TeamMessageRecord)
             .where(TeamMessageRecord.session_id == session_id)
-            .order_by(TeamMessageRecord.id)
+            .order_by(TeamMessageRecord.sequence)
         )
         return list(await self.db.scalars(stmt))
 
     async def claim_unread(
         self,
-        session_id: int,
+        session_id: UUID,
         recipient: str,
         *,
         limit: int | None = None,
@@ -238,7 +229,7 @@ class TeamRepository:
 
     async def lock_unread(
         self,
-        session_id: int,
+        session_id: UUID,
         recipient: str,
         limit: int | None = None,
     ) -> list[TeamMessageRecord]:
@@ -246,7 +237,7 @@ class TeamRepository:
         stmt = (
             select(TeamMessageRecord)
             .where(_unread(session_id, recipient))
-            .order_by(TeamMessageRecord.id)
+            .order_by(TeamMessageRecord.sequence)
             .with_for_update(skip_locked=True)
             .execution_options(populate_existing=True)
         )
@@ -260,7 +251,7 @@ class TeamRepository:
             message.read_at = now
         await self.db.flush()
 
-    async def mark_read_ids(self, message_ids: Sequence[int]) -> None:
+    async def mark_read_ids(self, message_ids: Sequence[UUID]) -> None:
         """按 ID 标已读（调用方已在本事务锁住这些行）。"""
         if not message_ids:
             return
@@ -272,7 +263,7 @@ class TeamRepository:
         )
         await self.db.execute(stmt)
 
-    async def has_unread(self, session_id: int, recipient: str, *, sender: str | None = None) -> bool:
+    async def has_unread(self, session_id: UUID, recipient: str, *, sender: str | None = None) -> bool:
         """有没有未读；sender 非空时只看该发送方的。"""
         condition = _unread(session_id, recipient)
         if sender is not None:
@@ -281,7 +272,7 @@ class TeamRepository:
 
     # ----- 激活 -----
 
-    async def get_active_activation(self, member_id: int) -> TeamActivationRecord | None:
+    async def get_active_activation(self, member_id: UUID) -> TeamActivationRecord | None:
         """成员当前占写者槽的激活（queued 或 running），没有返回 None；部分唯一索引保证至多一个。"""
         stmt = (
             select(TeamActivationRecord)
@@ -293,24 +284,29 @@ class TeamRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def insert_queued_activation(self, member: TeamMemberRecord, activation_id: UUID) -> bool:
-        """插入待认领的激活（status、phase 都是 queued），同一 ID 已存在时什么都不做，返回是否插入。
-
-        后继激活用确定性 ID：终态操作被重跑时收敛到同一行（§8.3）。
-        """
-        stmt = (
-            insert(TeamActivationRecord)
-            .values(
-                id=activation_id,
-                session_id=member.session_id,
-                member_id=member.id,
-                status="queued",
-                phase="queued",
-            )
-            .on_conflict_do_nothing(index_elements=[TeamActivationRecord.id])
-            .returning(TeamActivationRecord.id)
+    async def insert_queued_activation(
+        self, member: TeamMemberRecord, *, predecessor_id: UUID | None = None
+    ) -> UUID:
+        """持成员行锁创建待认领的激活，返回新激活 ID。"""
+        activation = TeamActivationRecord(
+            session_id=member.session_id,
+            member_id=member.id,
+            predecessor_id=predecessor_id,
+            status="queued",
+            phase="queued",
         )
-        return (await self.db.execute(stmt)).scalar_one_or_none() is not None
+        self.db.add(activation)
+        await self.db.flush()
+        return activation.id
+
+    async def get_successor_activation_id(self, activation_id: UUID) -> UUID | None:
+        """返回已为该激活创建的后继 ID，包含软删除的激活。"""
+        stmt = (
+            select(TeamActivationRecord.id)
+            .where(TeamActivationRecord.predecessor_id == activation_id)
+            .execution_options(include_deleted=True)
+        )
+        return await self.db.scalar(stmt)
 
     async def set_activation_phase(self, activation_id: UUID, phase: str) -> None:
         stmt = (
@@ -339,27 +335,27 @@ class TeamRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def list_activations(self, session_id: int, limit: int) -> list[TeamActivationRecord]:
+    async def list_activations(self, session_id: UUID, limit: int) -> list[TeamActivationRecord]:
         stmt = (
             select(TeamActivationRecord)
             .where(TeamActivationRecord.session_id == session_id)
-            .order_by(TeamActivationRecord.created_at.desc(), TeamActivationRecord.id)
+            .order_by(TeamActivationRecord.sequence.desc())
             .limit(limit)
         )
         return list(await self.db.scalars(stmt))
 
-    # ----- 队友历史追加表（§10.1）：每一步追加一行，按 (member_id, id) 顺序读出即历史 -----
+    # ----- 队友历史追加表（§10.1）：每一步追加一行，按 (member_id, sequence) 顺序读出即历史 -----
 
-    async def list_member_message_bodies(self, member_id: int) -> list[tuple[str, Any]]:
+    async def list_member_message_bodies(self, member_id: UUID) -> list[tuple[str, Any]]:
         """成员已落库的历史消息 (role, content)，按写入顺序。"""
         stmt = (
             select(TeamMemberMessageRecord.role, TeamMemberMessageRecord.content)
             .where(TeamMemberMessageRecord.member_id == member_id)
-            .order_by(TeamMemberMessageRecord.id)
+            .order_by(TeamMemberMessageRecord.sequence)
         )
         return [(row.role, row.content) for row in await self.db.execute(stmt)]
 
-    async def has_member_messages(self, member_id: int) -> bool:
+    async def has_member_messages(self, member_id: UUID) -> bool:
         stmt = select(exists().where(TeamMemberMessageRecord.member_id == member_id))
         return bool(await self.db.scalar(stmt))
 
@@ -407,7 +403,7 @@ class TeamRepository:
 
     async def create_request(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         kind: str,
         requester: str,
@@ -427,7 +423,7 @@ class TeamRepository:
         await self.db.refresh(request)
         return request
 
-    async def lock_request(self, session_id: int, request_id: UUID) -> TeamRequestRecord | None:
+    async def lock_request(self, session_id: UUID, request_id: UUID) -> TeamRequestRecord | None:
         stmt = (
             select(TeamRequestRecord)
             .where(

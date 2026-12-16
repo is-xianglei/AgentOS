@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,8 +34,8 @@ from session.models import SessionContextRecord
 
 async def _context(
     db: AsyncSession, ctx: ToolContext, *, check_target: bool = True
-) -> SessionContextRecord:
-    if ctx.session_id is None or ctx.user_id is None or ctx.workspace_id is None:
+) -> tuple[SessionContextRecord, UUID]:
+    if ctx.user_id is None or ctx.workspace_id is None:
         raise AgentException.message("业务澄清工具需要在工作区会话里使用")
     context = await active_context(db, ctx.session_id)
     if context is None or context.kind != EXPLORATION_KIND:
@@ -44,7 +45,7 @@ async def _context(
         raise AgentException.message("只有会话创建者可以修改业务画布", status_code=403)
     if check_target:
         await kind.resolve_target(db, context, ctx.user_id, ctx.workspace_id)
-    return context
+    return context, ctx.user_id
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +84,7 @@ class GetCanvasElementsTool(PydanticTool):
     )
 
     async def run(self, args: GetCanvasInput, ctx: ToolContext) -> str:
-        context = await _context(ctx.require_db(), ctx)
+        context, _ = await _context(ctx.require_db(), ctx)
         state = ExplorationState.model_validate(context.state or {})
         data = canvas_ops.project_elements(
             state.canvas,
@@ -130,7 +131,7 @@ class UpsertElementsTool(PydanticTool):
 
     async def run(self, args: UpsertElementsInput, ctx: ToolContext) -> str:
         db = ctx.require_db()
-        context = await _context(db, ctx)
+        context, _ = await _context(db, ctx)
         # 先读取加锁后的 revision，再按调用方预期版本合并。
         await db.refresh(context, with_for_update={"key_share": True})
         state = ExplorationState.model_validate(context.state or {})
@@ -176,7 +177,7 @@ class RemoveElementsTool(PydanticTool):
 
     async def run(self, args: RemoveElementsInput, ctx: ToolContext) -> str:
         db = ctx.require_db()
-        context = await _context(db, ctx)
+        context, _ = await _context(db, ctx)
         await db.refresh(context, with_for_update={"key_share": True})
         state = ExplorationState.model_validate(context.state or {})
         canvas, removed = canvas_ops.remove_elements(
@@ -230,7 +231,7 @@ class RaiseQuestionsTool(PydanticTool):
 
     async def run(self, args: RaiseQuestionsInput, ctx: ToolContext) -> str:
         db = ctx.require_db()
-        context = await _context(db, ctx)
+        context, _ = await _context(db, ctx)
         records = await exploration_service.raise_questions(
             db, context, [item.model_dump() for item in args.questions]
         )
@@ -248,7 +249,7 @@ class RaiseQuestionsTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class AnswerInput(BaseModel):
-    id: int = Field(gt=0, description="问题ID")
+    id: UUID = Field(description="问题ID")
     answer: str = Field(min_length=1, max_length=4000, description="答案")
 
 
@@ -270,11 +271,11 @@ class ResolveQuestionsTool(PydanticTool):
 
     async def run(self, args: ResolveQuestionsInput, ctx: ToolContext) -> str:
         db = ctx.require_db()
-        context = await _context(db, ctx)
+        context, user_id = await _context(db, ctx)
         records = await exploration_service.resolve_questions(
             db,
             context,
-            int(ctx.user_id or 0),
+            user_id,
             [item.model_dump() for item in args.answers],
         )
         items = [
@@ -316,9 +317,9 @@ class GenerateDocumentTool(PydanticTool):
 
     async def run(self, args: GenerateDocumentInput, ctx: ToolContext) -> str:
         db = ctx.require_db()
-        context = await _context(db, ctx)
+        context, user_id = await _context(db, ctx)
         item = await exploration_service.generate_document(
-            db, context, int(ctx.user_id or 0), args.title, args.force
+            db, context, user_id, args.title, args.force
         )
         return json.dumps(item.model_dump(mode="json"), ensure_ascii=False, default=str)
 
@@ -350,7 +351,7 @@ class ShowDiagramTool(PydanticTool):
     )
 
     async def run(self, args: ShowDiagramInput, ctx: ToolContext) -> str:
-        context = await _context(ctx.require_db(), ctx)
+        context, _ = await _context(ctx.require_db(), ctx)
         state = ExplorationState.model_validate(context.state or {})
         payload = {
             "kind": args.kind,
@@ -362,9 +363,8 @@ class ShowDiagramTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class GenerateDraftInput(BaseModel):
-    document_id: int | None = Field(
+    document_id: UUID | None = Field(
         default=None,
-        gt=0,
         description="基于哪份文档生成；省略时用最新 current 文档",
     )
 
@@ -388,9 +388,9 @@ class GenerateDraftTool(PydanticTool):
         if ctx.workspace_id is None:
             raise AgentException.message("生成草稿需要在工作区会话里使用")
         db = ctx.require_db()
-        context = await _context(db, ctx, check_target=False)
+        context, user_id = await _context(db, ctx, check_target=False)
         item = await exploration_service.generate_draft(
-            db, context, int(ctx.user_id or 0), args.document_id, workspace_id=ctx.workspace_id
+            db, context, user_id, args.document_id, workspace_id=ctx.workspace_id
         )
         payload = {
             "draft_id": item.id,
@@ -406,7 +406,7 @@ class GenerateDraftTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class ApplyDraftInput(BaseModel):
-    draft_id: int = Field(gt=0, description="要应用的草稿ID")
+    draft_id: UUID = Field(description="要应用的草稿ID")
     selected_ids: list[str] = Field(
         default_factory=list,
         description="要应用的元素 target_id 白名单；空列表表示全部应用",
@@ -442,11 +442,11 @@ class ApplyDraftTool(PydanticTool):
         if ctx.workspace_id is None:
             raise AgentException.message("应用草稿需要在工作区会话里使用")
         db = ctx.require_db()
-        context = await _context(db, ctx, check_target=False)
+        context, user_id = await _context(db, ctx, check_target=False)
         item = await exploration_service.apply_draft(
             db,
             context,
-            int(ctx.user_id or 0),
+            user_id,
             ctx.workspace_id,
             args.draft_id,
             args.selected_ids or None,

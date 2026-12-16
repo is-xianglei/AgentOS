@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,7 +10,7 @@ class TaskRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def list_by_session(self, session_id: int) -> list[TaskRecord]:
+    async def list_by_session(self, session_id: UUID) -> list[TaskRecord]:
         stmt = (
             select(TaskRecord)
             .where(TaskRecord.session_id == session_id)
@@ -18,18 +20,18 @@ class TaskRepository:
 
     async def create(
         self,
-        session_id: int,
+        session_id: UUID,
         subject: str,
         description: str,
         owner: str,
-        blocked_by: list[int],
+        blocked_by: list[UUID],
     ) -> TaskRecord:
         task = TaskRecord(
             session_id=session_id,
             subject=subject,
             description=description,
             owner=owner,
-            blocked_by=blocked_by,
+            blocked_by=[str(task_id) for task_id in blocked_by],
             status="pending",
         )
         self.db.add(task)
@@ -37,14 +39,14 @@ class TaskRepository:
         await self.db.refresh(task)
         return task
 
-    async def get(self, session_id: int, task_id: int) -> TaskRecord | None:
+    async def get(self, session_id: UUID, task_id: UUID) -> TaskRecord | None:
         stmt = select(TaskRecord).where(
             TaskRecord.session_id == session_id,
             TaskRecord.id == task_id,
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def get_many(self, session_id: int, task_ids: list[int]) -> list[TaskRecord]:
+    async def get_many(self, session_id: UUID, task_ids: list[UUID]) -> list[TaskRecord]:
         if not task_ids:
             return []
         stmt = select(TaskRecord).where(
@@ -60,7 +62,7 @@ class TaskRepository:
         description: str | None = None,
         status: str | None = None,
         owner: str | None = None,
-        blocked_by: list[int] | None = None,
+        blocked_by: list[UUID] | None = None,
     ) -> TaskRecord:
         if subject is not None:
             task.subject = subject
@@ -71,23 +73,24 @@ class TaskRepository:
         if owner is not None:
             task.owner = owner
         if blocked_by is not None:
-            task.blocked_by = blocked_by
+            task.blocked_by = [str(task_id) for task_id in blocked_by]
         await self.db.flush()
         await self.db.refresh(task)
         return task
 
-    async def remove_blocker_from_others(self, session_id: int, blocker_id: int) -> None:
+    async def remove_blocker_from_others(self, session_id: UUID, blocker_id: UUID) -> None:
         """任务完成后，把它从本会话其他任务的 blocked_by 中移除。"""
+        blocker = str(blocker_id)
         for task in await self.list_by_session(session_id):
-            if blocker_id in task.blocked_by:
-                task.blocked_by = [item for item in task.blocked_by if item != blocker_id]
+            if blocker in task.blocked_by:
+                task.blocked_by = [item for item in task.blocked_by if item != blocker]
         await self.db.flush()
 
     # ----- 任务认领(多实例安全) -----
     # 供 team 域子代理认领任务;原先写在 team repository 里直接操作本域表,
     # 现收归本域,team 侧经 TaskService 转发调用。
 
-    async def list_claimable_tasks(self, session_id: int) -> list[TaskRecord]:
+    async def list_claimable_tasks(self, session_id: UUID) -> list[TaskRecord]:
         """查本会话可认领的任务: 待处理、无负责人、无阻塞。"""
         stmt = (
             select(TaskRecord)
@@ -103,8 +106,8 @@ class TaskRepository:
 
     async def claim_task(
         self,
-        session_id: int,
-        task_id: int,
+        session_id: UUID,
+        task_id: UUID,
         owner: str,
     ) -> tuple[bool, str]:
         """用条件 UPDATE 实现多实例安全认领。

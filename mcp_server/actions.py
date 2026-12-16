@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -69,20 +70,25 @@ class McpOAuthCatalog:
         self._lease_seconds = refresh_timeout + REFRESH_LEASE_MARGIN_SECONDS
         self._lease_owner = lease_owner
 
-    async def get_client(self, db: AsyncSession, server_id: int) -> McpOAuthClient | None:
+    async def get_client(self, db: AsyncSession, server_id: UUID) -> McpOAuthClient | None:
         return await read_oauth_client(db, server_id)
 
-    async def save_client(self, db: AsyncSession, server_id: int, client: McpOAuthClient) -> None:
+    async def save_client(self, db: AsyncSession, server_id: UUID, client: McpOAuthClient) -> None:
         await write_oauth_client(db, server_id, client)
 
-    async def get_token(self, db: AsyncSession, server_id: int, user_id: int) -> McpOAuthToken | None:
+    async def get_token(
+        self,
+        db: AsyncSession,
+        server_id: UUID,
+        user_id: UUID,
+    ) -> McpOAuthToken | None:
         return await read_oauth_token(db, server_id, user_id)
 
     async def refresh_token_leased(
         self,
         db: AsyncSession,
-        server_id: int,
-        user_id: int,
+        server_id: UUID,
+        user_id: UUID,
         stale_access_token: str,
         refresh: McpTokenRefresh,
     ) -> McpOAuthToken | None:
@@ -158,7 +164,7 @@ class McpOAuthCatalog:
             )
 
     async def invalidate_token(
-        self, db: AsyncSession, server_id: int, user_id: int, access_token: str
+        self, db: AsyncSession, server_id: UUID, user_id: UUID, access_token: str
     ) -> bool:
         return await expire_oauth_token(
             db,
@@ -170,7 +176,7 @@ class McpOAuthCatalog:
     async def record_tools_snapshot(
         self,
         db: AsyncSession,
-        server_id: int,
+        server_id: UUID,
         config_rev: int,
         tools: Sequence[McpToolSummary],
     ) -> bool:
@@ -183,23 +189,23 @@ class McpServerGatewayRegistry:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def list_servers(self, workspace_id: int, actor_user_id: int) -> list[McpServerView]:
+    async def list_servers(self, workspace_id: UUID, actor_user_id: UUID) -> list[McpServerView]:
         return await mcp_scripts.list_visible_servers(self._db, workspace_id, actor_user_id)
 
     async def get_server(
-        self, workspace_id: int, actor_user_id: int, server_id: int
+        self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
     ) -> McpServerView:
         return await mcp_scripts.read_server(self._db, workspace_id, actor_user_id, server_id)
 
     async def prepare_create(
-        self, workspace_id: int, actor_user_id: int, draft: McpServerDraft
+        self, workspace_id: UUID, actor_user_id: UUID, draft: McpServerDraft
     ) -> None:
         await mcp_scripts.check_create(self._db, workspace_id, actor_user_id, draft)
 
     async def create_server(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         draft: McpServerDraft,
         probe: McpProbeResult,
     ) -> McpServerView:
@@ -208,7 +214,7 @@ class McpServerGatewayRegistry:
         )
 
     async def load_for_write(
-        self, workspace_id: int, actor_user_id: int, server_id: int
+        self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
     ) -> McpWritableServer:
         return await mcp_scripts.load_server_for_write(
             self._db, workspace_id, actor_user_id, server_id
@@ -216,9 +222,9 @@ class McpServerGatewayRegistry:
 
     async def apply_update(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         update: McpServerUpdate,
         probe: McpProbeResult | None,
     ) -> McpServerView:
@@ -227,15 +233,15 @@ class McpServerGatewayRegistry:
         )
 
     async def delete_server(
-        self, workspace_id: int, actor_user_id: int, server_id: int
+        self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
     ) -> None:
         await mcp_scripts.delete_server(self._db, workspace_id, actor_user_id, server_id)
 
     async def record_probe(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         probe: McpProbeResult,
         base_rev: int,
     ) -> McpServerView:
@@ -244,21 +250,21 @@ class McpServerGatewayRegistry:
         )
 
     async def require_oauth_server(
-        self, workspace_id: int, actor_user_id: int, server_id: int
+        self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
     ) -> McpServerConfig:
         return await mcp_scripts.read_oauth_server(
             self._db, workspace_id, actor_user_id, server_id
         )
 
     async def save_oauth_token(
-        self, workspace_id: int, actor_user_id: int, grant: McpOAuthGrant
+        self, workspace_id: UUID, actor_user_id: UUID, grant: McpOAuthGrant
     ) -> McpServerView:
         return await mcp_scripts.save_oauth_grant(
             self._db, workspace_id, actor_user_id, grant
         )
 
     async def revoke_oauth_token(
-        self, workspace_id: int, actor_user_id: int, server_id: int
+        self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
     ) -> bool:
         return await mcp_scripts.revoke_oauth_grant(
             self._db, workspace_id, actor_user_id, server_id

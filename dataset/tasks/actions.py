@@ -6,7 +6,6 @@ API 进程：任务增删改查后重载调度 job，手动触发与定时触发
 Cron 按标准 crontab 解释（周字段 0、7 为周日），时区 Asia/Shanghai。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import logging
@@ -17,12 +16,16 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 from zoneinfo import ZoneInfo
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import task_queue
 from core.config import settings
 from core.errors import AgentException
 from core.task_queue import ConsumerSpec, TaskQueueUnavailable
+from database.engine import AsyncSessionLocal
 from dataset.assets import actions as asset_actions
 from dataset.assets.service import UploadScope
 from dataset.pipeline import actions as pipeline_actions
@@ -40,7 +43,6 @@ from dataset.tasks.schemas import (
     TriggerResult,
 )
 from dataset.tasks.service import RunPrecheck, RunTicket, ScheduleSpec
-from database.engine import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -142,10 +144,10 @@ def with_next_runs(items: Sequence[PipelineTaskItem]) -> None:
 # ------------------------------------------------------------------ 派发
 
 
-def _message(workspace_id: int, task_id: int, trigger_type: str, full_refresh: bool) -> dict:
+def _message(workspace_id: UUID, task_id: UUID, trigger_type: str, full_refresh: bool) -> dict:
     return {
-        "workspace_id": workspace_id,
-        "task_id": task_id,
+        "workspace_id": str(workspace_id),
+        "task_id": str(task_id),
         "trigger_type": trigger_type,
         "full_refresh": full_refresh,
         "dispatched_at": datetime.now(UTC).isoformat(),
@@ -153,7 +155,7 @@ def _message(workspace_id: int, task_id: int, trigger_type: str, full_refresh: b
 
 
 async def dispatch(
-    workspace_id: int, task_id: int, trigger_type: str, full_refresh: bool, msg_key: str
+    workspace_id: UUID, task_id: UUID, trigger_type: str, full_refresh: bool, msg_key: str
 ) -> None:
     await task_queue.publish(
         TOPIC,
@@ -163,7 +165,7 @@ async def dispatch(
 
 
 async def trigger(db: AsyncSession,
-    workspace_id: int, task_id: int, full_refresh: bool
+    workspace_id: UUID, task_id: UUID, full_refresh: bool
 ) -> TriggerResult:
     await task_scripts.check_task_trigger(db, workspace_id, task_id)
     try:
@@ -219,7 +221,7 @@ def _add_job(spec: ScheduleSpec) -> None:
     )
 
 
-async def reload_task_job(db: AsyncSession, task_id: int) -> None:
+async def reload_task_job(db: AsyncSession, task_id: UUID) -> None:
     """任务增删改、启停之后重载它的 job；调度器没启动时什么也不做，异常只记日志。"""
     if _scheduler is None:
         return
@@ -287,7 +289,7 @@ def stop_task_scheduler() -> None:
 
 
 async def list_tasks(db: AsyncSession,
-    workspace_id: int, **filters: Any
+    workspace_id: UUID, **filters: Any
 ) -> PipelineTaskPage:
     page = await task_scripts.list_tasks(
         db,
@@ -303,14 +305,14 @@ async def list_tasks(db: AsyncSession,
     return page
 
 
-async def read_task(db: AsyncSession, workspace_id: int, task_id: int) -> PipelineTaskItem:
+async def read_task(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> PipelineTaskItem:
     item = await task_scripts.read_task(db, workspace_id, task_id)
     with_next_runs([item])
     return item
 
 
 async def create_task(db: AsyncSession,
-    workspace_id: int, user_id: int, body: PipelineTaskCreate
+    workspace_id: UUID, user_id: UUID, body: PipelineTaskCreate
 ) -> PipelineTaskItem:
     validate_cron(body.schedule_type, body.cron_expression)
     item = await task_scripts.create_task(db, workspace_id, user_id, body)
@@ -320,7 +322,7 @@ async def create_task(db: AsyncSession,
 
 
 async def update_task(db: AsyncSession,
-    workspace_id: int, task_id: int, body: PipelineTaskUpdate
+    workspace_id: UUID, task_id: UUID, body: PipelineTaskUpdate
 ) -> PipelineTaskItem:
     if body.cron_expression is not None:
         current = await task_scripts.read_task(db, workspace_id, task_id)
@@ -331,14 +333,14 @@ async def update_task(db: AsyncSession,
     return item
 
 
-async def delete_task(db: AsyncSession, workspace_id: int, task_id: int) -> TaskDeleteResult:
+async def delete_task(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> TaskDeleteResult:
     result = await task_scripts.delete_task(db, workspace_id, task_id)
     await reload_task_job(db, task_id)
     return result
 
 
 async def toggle_task(db: AsyncSession,
-    workspace_id: int, task_id: int, enabled: bool
+    workspace_id: UUID, task_id: UUID, enabled: bool
 ) -> PipelineTaskItem:
     item = await task_scripts.toggle_task(db, workspace_id, task_id, enabled)
     await reload_task_job(db, task_id)
@@ -367,7 +369,7 @@ def _owner() -> str:
 
 async def _run_n8n(db: AsyncSession,
     ticket: RunTicket, invocation_id: str
-) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[UUID]]:
     """持工作流锁调 webhook（带 run_id、增量参数与用途为 run 的上传入口），输出里的 file_ref 换成规范形式。"""
     owner = _owner()
     await pipeline_scripts.acquire_engine_lock(
@@ -406,7 +408,12 @@ async def _run_n8n(db: AsyncSession,
         await pipeline_scripts.release_engine_lock(
             db, ticket.workspace_id, ticket.pipeline_id, owner
         )
-    return rows, {**meta, "file_invocation_id": invocation_id, "file_asset_ids": file_ids}, file_ids
+    metadata = {
+        **meta,
+        "file_invocation_id": invocation_id,
+        "file_asset_ids": [str(asset_id) for asset_id in file_ids],
+    }
+    return rows, metadata, file_ids
 
 
 def _error_text(exc: BaseException) -> str:
@@ -421,7 +428,7 @@ async def execute_ticket(db: AsyncSession, ticket: RunTicket) -> str:
     try:
         if ticket.engine == "python":
             rows, meta = await _run_python(ticket)
-            file_ids: list[str] = []
+            file_ids: list[UUID] = []
         elif ticket.engine == "n8n" and invocation_id is not None:
             rows, meta, file_ids = await _run_n8n(db, ticket, invocation_id)
         else:
@@ -464,9 +471,9 @@ async def _fail(db: AsyncSession,
 async def handle_task_message(db: AsyncSession, payload: dict[str, Any]) -> None:
     """一条执行消息：领取租约 → 前置检查并建运行记录 → 执行。业务失败都落库后正常返回（ack）。"""
     try:
-        workspace_id = int(payload["workspace_id"])
-        task_id = int(payload["task_id"])
-    except KeyError, TypeError, ValueError:
+        workspace_id = UUID(payload["workspace_id"])
+        task_id = UUID(payload["task_id"])
+    except (KeyError, TypeError, ValueError, AttributeError):
         logger.error("数据任务消息缺少 workspace_id / task_id，已丢弃")
         return
     trigger_type = "scheduled" if payload.get("trigger_type") == "scheduled" else "manual"
@@ -533,4 +540,5 @@ async def run_executor() -> int:
         await stop.wait()
     finally:
         await task_queue.stop_consumers()
+        await task_queue.close_connection()
     return 0

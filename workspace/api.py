@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, PlatformAdmin
@@ -16,7 +18,7 @@ from workspace.schemas import (
 router = APIRouter()
 
 
-def _require_path_workspace(workspace_id: int, current_workspace_id: int) -> None:
+def _require_path_workspace(workspace_id: UUID, current_workspace_id: UUID) -> None:
     """路径中的租户必须与 Token 的可信工作区一致。"""
     if workspace_id != current_workspace_id:
         raise AgentException.message("路径工作区与当前工作区不一致", status_code=403)
@@ -52,7 +54,7 @@ async def list_workspaces(
     response_model=ApiResponse[WorkspaceResponse],
 )
 async def get_workspace(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -69,7 +71,7 @@ async def get_workspace(
     response_model=ApiResponse[WorkspaceResponse],
 )
 async def update_workspace(
-    workspace_id: int,
+    workspace_id: UUID,
     payload: WorkspaceUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -88,7 +90,7 @@ async def update_workspace(
 
 @router.delete("/{workspace_id}", summary="删除工作区", response_model=ApiResponse[dict])
 async def delete_workspace(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -105,7 +107,7 @@ async def delete_workspace(
     response_model=ApiResponse[list[WorkspaceMemberDetailResponse]],
 )
 async def list_members(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -124,7 +126,7 @@ async def list_members(
     response_model=ApiResponse[WorkspaceMemberResponse],
 )
 async def invite_member(
-    workspace_id: int,
+    workspace_id: UUID,
     payload: WorkspaceMemberInviteRequest,
     request: Request,
     current_user: CurrentUser,
@@ -147,7 +149,7 @@ async def invite_member(
     response_model=ApiResponse[WorkspaceMemberResponse],
 )
 async def accept_invite(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     *, db: DatabaseSession,
@@ -162,8 +164,8 @@ async def accept_invite(
     response_model=ApiResponse[dict],
 )
 async def remove_member(
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,

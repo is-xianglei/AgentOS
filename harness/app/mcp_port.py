@@ -13,6 +13,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Protocol
+from uuid import UUID
 
 from harness.domain.mcp import (
     McpProbeResult,
@@ -53,11 +54,11 @@ class McpServerConnector(ABC):
         """
 
     @abstractmethod
-    async def invalidate(self, server_id: int) -> None:
+    async def invalidate(self, server_id: UUID) -> None:
         """配置变更后让本进程里这个 server 的连接和目录缓存失效；其他实例靠 config_rev 变化自然失效。"""
 
     @abstractmethod
-    async def drop_cached_tools(self, server_id: int) -> None:
+    async def drop_cached_tools(self, server_id: UUID) -> None:
         """清掉本进程里这个 server 的工具清单缓存（全部授权分区），连接与 config_rev 不动。
 
         管理员手动刷新探测成功后调用，下一回合重新拉取清单；其他实例仍按缓存 TTL 过期。
@@ -69,8 +70,8 @@ class McpServerConnector(ABC):
         db: AsyncSession,
         config: McpServerConfig,
         *,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> str:
         """授权前半程：发现元数据、校验 issuer、注册客户端（CIMD 优先，其次 DCR），生成 PKCE 与 state，
         把流程状态写进 state 存储，返回带 resource 参数的授权地址。失败抛中文 AgentException。"""
@@ -81,9 +82,9 @@ class McpServerConnector(ABC):
         db: AsyncSession,
         callback: OAuthCallback,
         *,
-        workspace_id: int,
-        user_id: int,
-        config_for: Callable[[int], Awaitable[McpServerConfig]],
+        workspace_id: UUID,
+        user_id: UUID,
+        config_for: Callable[[UUID], Awaitable[McpServerConfig]],
     ) -> McpOAuthGrant:
         """授权后半程：一次性取出 state 并核对发起人就是当前用户，校验 iss，带 code_verifier 与 resource
         换 token。config_for(server_id) 由调用方给出当前用户能授权的 server 配置（看不到即 404）。
@@ -94,7 +95,7 @@ class McpServerConnector(ABC):
         self,
         db: AsyncSession,
         config: McpServerConfig,
-        user_id: int,
+        user_id: UUID,
         token: McpOAuthToken,
     ) -> bool:
         """授权成功后用新 token 拉一次工具清单，与快照不一致时回写；返回是否写入。
@@ -103,30 +104,30 @@ class McpServerConnector(ABC):
         """
 
     @abstractmethod
-    async def forget_user(self, server_id: int, user_id: int) -> None:
+    async def forget_user(self, server_id: UUID, user_id: UUID) -> None:
         """撤销授权后让本进程里这个用户在这个 server 上的连接与 token 缓存失效。"""
 
 
 class McpOAuthStore(Protocol):
     """使用当前请求或运行会话读写 OAuth 客户端注册与 token。"""
 
-    async def get_client(self, db: AsyncSession, server_id: int) -> McpOAuthClient | None: ...
+    async def get_client(self, db: AsyncSession, server_id: UUID) -> McpOAuthClient | None: ...
 
     async def save_client(
-        self, db: AsyncSession, server_id: int, client: McpOAuthClient
+        self, db: AsyncSession, server_id: UUID, client: McpOAuthClient
     ) -> None:
         """写入或替换这个 server 的客户端注册（软删旧行再插新行）。"""
         ...
 
     async def get_token(
-        self, db: AsyncSession, server_id: int, user_id: int
+        self, db: AsyncSession, server_id: UUID, user_id: UUID
     ) -> McpOAuthToken | None: ...
 
     async def refresh_token_leased(
         self,
         db: AsyncSession,
-        server_id: int,
-        user_id: int,
+        server_id: UUID,
+        user_id: UUID,
         stale_access_token: str,
         refresh: McpTokenRefresh,
     ) -> McpOAuthToken | None:
@@ -136,7 +137,7 @@ class McpOAuthStore(Protocol):
         ...
 
     async def invalidate_token(
-        self, db: AsyncSession, server_id: int, user_id: int, access_token: str
+        self, db: AsyncSession, server_id: UUID, user_id: UUID, access_token: str
     ) -> bool:
         """把 token 标记为失效（软删），下一回合判为需要重新授权；库里已是别的 token 时不动，返回是否软删。"""
         ...
@@ -144,7 +145,7 @@ class McpOAuthStore(Protocol):
     async def record_tools_snapshot(
         self,
         db: AsyncSession,
-        server_id: int,
+        server_id: UUID,
         config_rev: int,
         tools: Sequence[McpToolSummary],
     ) -> bool:
@@ -188,23 +189,23 @@ class McpServerRegistry(Protocol):
     不区分原因。
     """
 
-    async def list_servers(self, workspace_id: int, actor_user_id: int) -> list[McpServerView]:
+    async def list_servers(self, workspace_id: UUID, actor_user_id: UUID) -> list[McpServerView]:
         """管理员看全部共享 server，成员只看已启用的，另加本人的私有 server；不读凭证。"""
         ...
 
     async def get_server(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> McpServerView:
         """读一个可见的 server，不读凭证。"""
         ...
 
     async def prepare_create(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         draft: McpServerDraft,
     ) -> None:
         """探测前的业务校验：角色、私有 server 上限、server_key 是否已被占用（不透露被谁占用）。"""
@@ -212,8 +213,8 @@ class McpServerRegistry(Protocol):
 
     async def create_server(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         draft: McpServerDraft,
         probe: McpProbeResult,
     ) -> McpServerView:
@@ -222,33 +223,33 @@ class McpServerRegistry(Protocol):
 
     async def load_for_write(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> McpWritableServer:
         """校验写权限并读出配置与凭证，供更新、重新探测使用；看不到报 404，看得到但无权修改报 403。"""
         ...
 
     async def apply_update(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         update: McpServerUpdate,
         probe: McpProbeResult | None,
     ) -> McpServerView:
         """按更新计划写库；计划之后配置被别人改过（config_rev 不符）报 409，不覆盖对方的改动。"""
         ...
 
-    async def delete_server(self, workspace_id: int, actor_user_id: int, server_id: int) -> None:
+    async def delete_server(self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID) -> None:
         """软删 server 与它的凭证。"""
         ...
 
     async def record_probe(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         probe: McpProbeResult,
         base_rev: int,
     ) -> McpServerView:
@@ -260,17 +261,17 @@ class McpServerRegistry(Protocol):
 
     async def require_oauth_server(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> McpServerConfig:
         """当前用户能对它发起授权的 OAuth server：看不到（含别人的私有 server）404，停用 409，非 OAuth 400。"""
         ...
 
     async def save_oauth_token(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         grant: McpOAuthGrant,
     ) -> McpServerView:
         """授权完成后写入或替换当前用户的 token，返回带授权状态的视图；server 已不可用或配置版本已变时拒绝。"""
@@ -278,9 +279,9 @@ class McpServerRegistry(Protocol):
 
     async def revoke_oauth_token(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> bool:
         """撤销自己的授权（软删自己的 token），返回是否确有 token 被撤销。"""
         ...

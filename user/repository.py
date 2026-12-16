@@ -1,5 +1,9 @@
-from sqlalchemy import Integer, any_, func, literal, select
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import any_, func, literal, select
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from user.models import UserRecord
@@ -24,7 +28,7 @@ class UserRepository:
         phone: str | None = None,
         auth_provider: str = "local",
         provider_user_id: str | None = None,
-        preferences: dict | None = None,
+        preferences: dict[str, Any] | None = None,
         is_platform_admin: bool = False,
     ) -> UserRecord:
         user = UserRecord(
@@ -56,7 +60,7 @@ class UserRepository:
         stmt = select(UserRecord.id).limit(1).execution_options(include_deleted=True)
         return await self.db.scalar(stmt) is not None
 
-    async def get_by_id(self, user_id: int) -> UserRecord | None:
+    async def get_by_id(self, user_id: UUID) -> UserRecord | None:
         return await self.db.get(UserRecord, user_id)
 
     async def get_by_username(self, username: str) -> UserRecord | None:
@@ -74,7 +78,7 @@ class UserRepository:
         *,
         username: str | None = None,
         phone: str | None = None,
-        user_ids: list[int] | None = None,
+        user_ids: list[UUID] | None = None,
     ) -> list[UserRecord]:
         stmt = select(UserRecord).where(UserRecord.is_deleted.is_(False))
         if username is not None:
@@ -83,12 +87,12 @@ class UserRepository:
             stmt = stmt.where(UserRecord.phone == phone)
         if user_ids is not None:
             # 整组 ID 绑定为一个数组，避免成员较多时超出数据库参数数量上限。
-            eligible_ids = literal(user_ids, type_=ARRAY(Integer))
+            eligible_ids = literal(user_ids, type_=ARRAY(PGUUID(as_uuid=True)))
             stmt = stmt.where(UserRecord.id == any_(eligible_ids))
         stmt = stmt.order_by(UserRecord.id.desc()).limit(limit).offset(offset)
         return list(await self.db.scalars(stmt))
 
-    async def list_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
+    async def list_by_ids(self, user_ids: list[UUID]) -> list[UserRecord]:
         """批量查询有效用户，供其他域通过 UserService 获取用户摘要。"""
         if not user_ids:
             return []

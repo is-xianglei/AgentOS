@@ -2,14 +2,14 @@
 
 import asyncio
 from dataclasses import dataclass
-from uuid import UUID, uuid4
+from uuid import UUID, uuid7
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from core.event_bus import RunStreamBus
 from core.errors import AgentException
+from core.event_bus import RunStreamBus
 from core.events import MAIN, StreamEvent
 from core.run_events import LocalRunEventStore
 from core.wake import WakeHint
@@ -18,8 +18,8 @@ from harness.domain.tool import ToolCaller
 from interaction.models import RuntimeSuspensionRecord
 from runtime import execution
 from runtime.lead import turn_failure_info
-from session.models import SessionRecord, SessionTurnRecord
-from session.service import SessionService, successor_turn_id
+from session.models import SessionMessage, SessionRecord, SessionTurnRecord
+from session.service import SessionService
 from team.models import TeamActivationRecord
 from tools.models import ToolCallRecord
 from user.models import UserRecord
@@ -30,11 +30,11 @@ pytestmark = pytest.mark.anyio
 
 @dataclass(frozen=True)
 class WaitingTurn:
-    session_id: int
+    session_id: UUID
     turn_id: UUID
-    input_id: int
+    input_id: UUID
     suspension_id: UUID
-    ledger_id: int
+    ledger_id: UUID
 
 
 @pytest.fixture
@@ -53,7 +53,7 @@ async def sessions(
 
 async def test_runtime_offset_reservations(sessions: async_sessionmaker[AsyncSession]) -> None:
     """切换执行实例后从已预留的上限继续，轮次和队友激活各自计数。"""
-    run_id = uuid4()
+    run_id = uuid7()
     first = execution._DatabaseOffsetSource(SessionTurnRecord, run_id)
     assert await first.take() == 1
     resumed = execution._DatabaseOffsetSource(SessionTurnRecord, run_id)
@@ -62,10 +62,37 @@ async def test_runtime_offset_reservations(sessions: async_sessionmaker[AsyncSes
     assert await activation.take() == 1
 
 
+async def test_message_windows_follow_database_order(postgres: AsyncSession) -> None:
+    """模拟多进程逆序提交 UUID，快照与记忆提取都按实际入史顺序截取。"""
+    session = SessionRecord()
+    postgres.add(session)
+    await postgres.flush()
+    assert session.id.version == 7
+    repo = SessionService(postgres).repo
+    ids = sorted((uuid7() for _ in range(5)), reverse=True)
+    for index, message_id in enumerate(ids):
+        message = SessionMessage(
+            id=message_id, session_id=session.id, role="user", content=str(index),
+        )
+        postgres.add(message)
+        await postgres.flush()
+
+    assert await repo.latest_message_id(session.id) == ids[-1]
+    window = await repo.list_messages_range(
+        session.id, after_message_id=ids[0], before_message_id=ids[3],
+    )
+    assert [item.id for item in window] == ids[1:3]
+    required = (ids[0], ids[3])
+    extraction = await repo.list_messages_for_extraction(
+        session.id, through_message_id=ids[3], required_message_ids=required, limit=3,
+    )
+    assert [item.id for item in extraction] == [ids[0], ids[2], ids[3]]
+
+
 @pytest.fixture
 async def waiting_turn(sessions: async_sessionmaker[AsyncSession]) -> WaitingTurn:
     async with sessions.begin() as db:
-        name = uuid4().hex
+        name = uuid7().hex
         user = UserRecord(email=f"{name}@example.test", username=name, password="unused")
         db.add(user)
         await db.flush()
@@ -76,7 +103,8 @@ async def waiting_turn(sessions: async_sessionmaker[AsyncSession]) -> WaitingTur
 
         service = SessionService(db)
         user_message = await service.add_message(session.id, "user", "首条发言")
-        turn = await service.repo.insert_queued_turn(uuid4(), session, user_message.id, "user")
+        turn = await service.repo.insert_queued_turn(session, user_message.id, "user")
+        assert turn.id.version == 7
         await service.repo.bind_message_to_turn(user_message, turn.id)
         await service.start_queued_turn(turn.id)
         await service.repo.set_turn_phase(turn.id, "awaiting_interaction")
@@ -118,7 +146,6 @@ async def test_failed_turn_releases_writer_slot_and_dispatches_successor(
     database_failure: bool,
 ) -> None:
     case = waiting_turn
-    successor = successor_turn_id(case.turn_id)
     dispatched: list[WakeHint] = []
 
     async def dispatch(wakes: list[WakeHint]) -> None:
@@ -126,7 +153,10 @@ async def test_failed_turn_releases_writer_slot_and_dispatches_successor(
         async with sessions() as db:
             service = SessionService(db)
             assert (await service.get_turn_required(case.turn_id)).status == "failed"
+            successor = await service.repo.get_successor_turn_id(case.turn_id)
+            assert successor is not None and successor.version == 7
             assert await service.input_turn(case.input_id) == successor
+            assert wakes == [WakeHint("turn", successor)]
         assert (await store.capture(str(case.turn_id))).entries[-1][1]["status"] == "failed"
         dispatched.extend(wakes)
 
@@ -136,7 +166,7 @@ async def test_failed_turn_releases_writer_slot_and_dispatches_successor(
         service = SessionService(db)
         await service.add_message(case.session_id, "user", "本次执行已写入的消息", case.turn_id)
         if database_failure:
-            execution.wake((WakeHint("turn", uuid4()),))
+            execution.wake((WakeHint("turn", uuid7()),))
             await db.execute(text("SELECT 1 / 0"))
         raise AgentException.message("执行失败")
 
@@ -153,7 +183,9 @@ async def test_failed_turn_releases_writer_slot_and_dispatches_successor(
     assert task is not None
     await task
 
-    assert dispatched == [WakeHint("turn", successor)]
+    assert len(dispatched) == 1
+    successor = dispatched[0].run_id
+    assert successor.version == 7
     capture = await store.capture(str(case.turn_id))
     assert [event["type"] for _, event in capture.entries] == ["run_started", "error", "run_end"]
     async with sessions() as db:
@@ -219,7 +251,10 @@ async def test_stop_cannot_cancel_the_wake_after_failure_commit(
         assert error.value.status_code == 409
     await asyncio.gather(task, return_exceptions=True)
 
-    assert dispatched == [WakeHint("turn", successor_turn_id(case.turn_id))]
+    async with sessions() as db:
+        successor = await SessionService(db).repo.get_successor_turn_id(case.turn_id)
+    assert successor is not None and successor.version == 7
+    assert dispatched == [WakeHint("turn", successor)]
     assert (await store.capture(str(case.turn_id))).entries[-1][1]["status"] == "failed"
     assert not task.cancelled() and task.exception() is None
 
@@ -235,7 +270,7 @@ async def test_stop_persisted_running_turn_when_failure_could_not_commit(
     async def body(bus: RunStreamBus, db: AsyncSession) -> None:
         await db.execute(text("SELECT 1 / 0"))
 
-    async def fail_turn(service: SessionService, session_id: int, turn_id: UUID) -> None:
+    async def fail_turn(service: SessionService, session_id: UUID, turn_id: UUID) -> None:
         await service.db.execute(text("SELECT 1 / 0"))
 
     def failure_event(exc: Exception) -> StreamEvent:
@@ -258,7 +293,10 @@ async def test_stop_persisted_running_turn_when_failure_could_not_commit(
         result = await execution.cancel_turn(db, case.session_id, case.turn_id, dispatched.extend)
 
     assert result.status == "interrupted"
-    assert result.successor_turn_id == successor_turn_id(case.turn_id)
+    assert result.successor_turn_id is not None and result.successor_turn_id.version == 7
+    async with sessions() as db:
+        successor = await SessionService(db).repo.get_successor_turn_id(case.turn_id)
+    assert result.successor_turn_id == successor
     assert dispatched == [WakeHint("turn", result.successor_turn_id)]
     async with sessions.begin() as db:
         service = SessionService(db)

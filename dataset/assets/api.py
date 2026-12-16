@@ -6,6 +6,7 @@
 """
 
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import APIRouter, File, Form, Header, Query, Request, Response, UploadFile
 
@@ -59,21 +60,21 @@ async def upload_file(
 
 @asset_router.get("/{asset_id}", summary="附件信息", response_model=ApiResponse[dict])
 async def get_asset(
-    asset_id: str, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
+    asset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ):
     view = await asset_scripts.read_file_asset(db, workspace_id, asset_id)
     return ok(asset_actions.file_ref(view), request)
 
 
 @asset_router.get("/{asset_id}/download", summary="下载附件", response_class=Response)
-async def download_asset(db: DatabaseSession, asset_id: str, workspace_id: CurrentWorkspaceId):
+async def download_asset(db: DatabaseSession, asset_id: UUID, workspace_id: CurrentWorkspaceId):
     content, view = await asset_actions.download(db, workspace_id, asset_id)
     return _file_response(content, view)
 
 
 @asset_router.get("/{asset_id}/share", summary="匿名分享状态", response_model=ApiResponse[dict])
 async def get_share(
-    asset_id: str, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
+    asset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ):
     view = await asset_scripts.read_file_asset(db, workspace_id, asset_id)
     return ok(asset_actions.share_view(view), request)
@@ -82,7 +83,7 @@ async def get_share(
 @asset_router.post("/{asset_id}/share", summary="生成匿名分享", response_model=ApiResponse[dict])
 async def create_share(
     db: DatabaseSession,
-    asset_id: str,
+    asset_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -94,7 +95,7 @@ async def create_share(
 
 @asset_router.delete("/{asset_id}/share", summary="吊销匿名分享", response_model=ApiResponse[dict])
 async def revoke_share(
-    asset_id: str,
+    asset_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId, db: DatabaseSession,

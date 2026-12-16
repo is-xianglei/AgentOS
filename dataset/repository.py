@@ -1,12 +1,12 @@
 """数据资产域的持久化：数据集、版本、变更集、写锁、版本事件、流水线。"""
 
 from collections.abc import Sequence
-from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import delete, func, select
-from sqlalchemy.orm import undefer
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import undefer
 
 from dataset.models import (
     DatasetChangesetRecord,
@@ -17,7 +17,6 @@ from dataset.models import (
     DatasetReviewEditRecord,
     DatasetShareChangeRecord,
     DatasetShareRecord,
-    DatasetVersionEventRecord,
     DatasetVersionRecord,
     DatasetWriteLockRecord,
     PipelineRecord,
@@ -33,7 +32,7 @@ class DatasetRepository:
         self.db = db
 
     async def get(
-        self, workspace_id: int | None, dataset_id: int, *, for_update: bool = False
+        self, workspace_id: UUID | None, dataset_id: UUID, *, for_update: bool = False
     ) -> DatasetRecord | None:
         stmt = select(DatasetRecord).where(DatasetRecord.id == dataset_id)
         if workspace_id is not None:
@@ -42,7 +41,7 @@ class DatasetRepository:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def by_ids(self, workspace_id: int | None, ids: Sequence[int]) -> dict[int, DatasetRecord]:
+    async def by_ids(self, workspace_id: UUID | None, ids: Sequence[UUID]) -> dict[UUID, DatasetRecord]:
         if not ids:
             return {}
         stmt = select(DatasetRecord).where(DatasetRecord.id.in_(set(ids)))
@@ -50,7 +49,7 @@ class DatasetRepository:
             stmt = stmt.where(DatasetRecord.workspace_id == workspace_id)
         return {record.id: record for record in await self.db.scalars(stmt)}
 
-    async def name_taken(self, workspace_id: int, name: str) -> bool:
+    async def name_taken(self, workspace_id: UUID, name: str) -> bool:
         stmt = select(DatasetRecord.id).where(
             DatasetRecord.workspace_id == workspace_id, DatasetRecord.name == name
         )
@@ -58,7 +57,7 @@ class DatasetRepository:
 
     async def list(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         kind: str | None = None,
         sources: Sequence[str] | None = None,
@@ -88,7 +87,7 @@ class DatasetRepository:
 
     # -------------------------------------------------------------- 版本
 
-    async def versions(self, dataset_id: int) -> list[DatasetVersionRecord]:
+    async def versions(self, dataset_id: UUID) -> list[DatasetVersionRecord]:
         stmt = (
             select(DatasetVersionRecord)
             .where(DatasetVersionRecord.dataset_id == dataset_id)
@@ -97,7 +96,7 @@ class DatasetRepository:
         return list(await self.db.scalars(stmt))
 
     async def version(
-        self, dataset_id: int, version_id: int, *, with_blob: bool = False, for_update: bool = False
+        self, dataset_id: UUID, version_id: UUID, *, with_blob: bool = False, for_update: bool = False
     ) -> DatasetVersionRecord | None:
         stmt = select(DatasetVersionRecord).where(
             DatasetVersionRecord.id == version_id, DatasetVersionRecord.dataset_id == dataset_id
@@ -108,7 +107,7 @@ class DatasetRepository:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def version_stats(self, dataset_ids: Sequence[int]) -> dict[int, tuple[int, int]]:
+    async def version_stats(self, dataset_ids: Sequence[UUID]) -> dict[UUID, tuple[int, int]]:
         """每个数据集的版本数与最新版本号。"""
         if not dataset_ids:
             return {}
@@ -123,13 +122,13 @@ class DatasetRepository:
         )
         return {row[0]: (int(row[1]), int(row[2] or 0)) for row in await self.db.execute(stmt)}
 
-    async def versions_by_ids(self, version_ids: Sequence[int]) -> dict[int, DatasetVersionRecord]:
+    async def versions_by_ids(self, version_ids: Sequence[UUID]) -> dict[UUID, DatasetVersionRecord]:
         if not version_ids:
             return {}
         stmt = select(DatasetVersionRecord).where(DatasetVersionRecord.id.in_(set(version_ids)))
         return {record.id: record for record in await self.db.scalars(stmt)}
 
-    async def latest_approved(self, dataset_id: int) -> DatasetVersionRecord | None:
+    async def latest_approved(self, dataset_id: UUID) -> DatasetVersionRecord | None:
         stmt = (
             select(DatasetVersionRecord)
             .where(
@@ -140,7 +139,7 @@ class DatasetRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def has_review_evidence(self, dataset_ids: Sequence[int]) -> set[int]:
+    async def has_review_evidence(self, dataset_ids: Sequence[UUID]) -> set[UUID]:
         if not dataset_ids:
             return set()
         stmt = select(DatasetVersionRecord.dataset_id).where(
@@ -151,7 +150,7 @@ class DatasetRepository:
 
     # -------------------------------------------------------------- 变更集
 
-    async def changesets_after(self, dataset_id: int, version_no: int) -> list[DatasetChangesetRecord]:
+    async def changesets_after(self, dataset_id: UUID, version_no: int) -> list[DatasetChangesetRecord]:
         """比 version_no 更新的版本的变更集，从新到旧。"""
         stmt = (
             select(DatasetChangesetRecord)
@@ -167,7 +166,7 @@ class DatasetRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def changeset_rows(self, changeset_id: int) -> list[DatasetChangesetRowRecord]:
+    async def changeset_rows(self, changeset_id: UUID) -> list[DatasetChangesetRowRecord]:
         stmt = (
             select(DatasetChangesetRowRecord)
             .where(DatasetChangesetRowRecord.changeset_id == changeset_id)
@@ -192,38 +191,9 @@ class DatasetRepository:
             )
         )
 
-    # -------------------------------------------------------------- 事件
-
-    async def claim_events(
-        self, *, now: datetime, stale_before: datetime, limit: int
-    ) -> list[DatasetVersionEventRecord]:
-        stmt = (
-            select(DatasetVersionEventRecord)
-            .where(
-                (
-                    DatasetVersionEventRecord.status.in_(("pending", "retry"))
-                    & (DatasetVersionEventRecord.available_at <= now)
-                )
-                | (
-                    (DatasetVersionEventRecord.status == "processing")
-                    & (DatasetVersionEventRecord.claimed_at < stale_before)
-                )
-            )
-            .order_by(DatasetVersionEventRecord.available_at, DatasetVersionEventRecord.id)
-            .limit(limit)
-            .with_for_update(skip_locked=True)
-        )
-        return list(await self.db.scalars(stmt))
-
-    async def event(self, event_id: int, *, for_update: bool = False) -> DatasetVersionEventRecord | None:
-        stmt = select(DatasetVersionEventRecord).where(DatasetVersionEventRecord.id == event_id)
-        if for_update:
-            stmt = stmt.with_for_update()
-        return (await self.db.scalars(stmt)).first()
-
     # -------------------------------------------------------------- 流水线
 
-    async def pipelines(self, workspace_id: int) -> list[PipelineRecord]:
+    async def pipelines(self, workspace_id: UUID) -> list[PipelineRecord]:
         stmt = (
             select(PipelineRecord)
             .where(PipelineRecord.workspace_id == workspace_id)
@@ -231,13 +201,13 @@ class DatasetRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def pipelines_consuming(self, dataset_ids: Sequence[int]) -> list[PipelineRecord]:
+    async def pipelines_consuming(self, dataset_ids: Sequence[UUID]) -> list[PipelineRecord]:
         if not dataset_ids:
             return []
         stmt = select(PipelineRecord).where(PipelineRecord.source_dataset_id.in_(set(dataset_ids)))
         return list(await self.db.scalars(stmt))
 
-    async def curated_by_producer(self, workspace_id: int, pipeline_id: int) -> list[DatasetRecord]:
+    async def curated_by_producer(self, workspace_id: UUID, pipeline_id: UUID) -> list[DatasetRecord]:
         stmt = (
             select(DatasetRecord)
             .where(
@@ -249,26 +219,26 @@ class DatasetRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def max_version_no(self, dataset_id: int) -> int:
+    async def max_version_no(self, dataset_id: UUID) -> int:
         stmt = select(func.max(DatasetVersionRecord.version_no)).where(
             DatasetVersionRecord.dataset_id == dataset_id
         )
         return int(await self.db.scalar(stmt) or 0)
 
-    async def curated_by_pipeline(self, pipeline_ids: Sequence[int]) -> dict[int, list[int]]:
+    async def curated_by_pipeline(self, pipeline_ids: Sequence[UUID]) -> dict[UUID, list[UUID]]:
         if not pipeline_ids:
             return {}
         stmt = select(DatasetRecord.producer_pipeline_id, DatasetRecord.id).where(
             DatasetRecord.producer_pipeline_id.in_(set(pipeline_ids))
         )
-        result: dict[int, list[int]] = {}
+        result: dict[UUID, list[UUID]] = {}
         for pipeline_id, dataset_id in await self.db.execute(stmt):
             result.setdefault(pipeline_id, []).append(dataset_id)
         return result
 
     # -------------------------------------------------------------- 导入任务
 
-    async def import_job(self, job_id: str, *, for_update: bool = False) -> DatasetImportJobRecord | None:
+    async def import_job(self, job_id: UUID, *, for_update: bool = False) -> DatasetImportJobRecord | None:
         stmt = select(DatasetImportJobRecord).where(DatasetImportJobRecord.id == job_id)
         if for_update:
             stmt = stmt.with_for_update()
@@ -276,7 +246,7 @@ class DatasetRepository:
 
     # -------------------------------------------------------------- 分享
 
-    async def share(self, share_id: int, *, for_update: bool = False) -> DatasetShareRecord | None:
+    async def share(self, share_id: UUID, *, for_update: bool = False) -> DatasetShareRecord | None:
         stmt = select(DatasetShareRecord).where(DatasetShareRecord.id == share_id)
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
@@ -286,7 +256,7 @@ class DatasetRepository:
         stmt = select(DatasetShareRecord).where(DatasetShareRecord.token_hash == token_hash)
         return (await self.db.scalars(stmt)).first()
 
-    async def shares(self, dataset_id: int, created_by: int | None) -> list[DatasetShareRecord]:
+    async def shares(self, dataset_id: UUID, created_by: UUID | None) -> list[DatasetShareRecord]:
         stmt = select(DatasetShareRecord).where(DatasetShareRecord.dataset_id == dataset_id)
         if created_by is not None:
             stmt = stmt.where(DatasetShareRecord.created_by_user_id == created_by)
@@ -294,21 +264,21 @@ class DatasetRepository:
         return list(await self.db.scalars(stmt))
 
     async def change(
-        self, change_id: int, *, for_update: bool = False
+        self, change_id: UUID, *, for_update: bool = False
     ) -> DatasetShareChangeRecord | None:
         stmt = select(DatasetShareChangeRecord).where(DatasetShareChangeRecord.id == change_id)
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def pending_change(self, share_id: int) -> DatasetShareChangeRecord | None:
+    async def pending_change(self, share_id: UUID) -> DatasetShareChangeRecord | None:
         stmt = select(DatasetShareChangeRecord).where(
             DatasetShareChangeRecord.share_id == share_id,
             DatasetShareChangeRecord.status == "pending",
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def share_changes(self, share_id: int, limit: int) -> list[DatasetShareChangeRecord]:
+    async def share_changes(self, share_id: UUID, limit: int) -> list[DatasetShareChangeRecord]:
         stmt = (
             select(DatasetShareChangeRecord)
             .where(DatasetShareChangeRecord.share_id == share_id)
@@ -321,9 +291,9 @@ class DatasetRepository:
 
     async def changes_page(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
-        dataset_id: int | None,
+        dataset_id: UUID | None,
         status: str | None,
         search: str,
         offset: int,
@@ -352,13 +322,13 @@ class DatasetRepository:
 
     # -------------------------------------------------------------- 成品数据集审核
 
-    async def version_by_id(self, version_id: int, *, for_update: bool = False) -> DatasetVersionRecord | None:
+    async def version_by_id(self, version_id: UUID, *, for_update: bool = False) -> DatasetVersionRecord | None:
         stmt = select(DatasetVersionRecord).where(DatasetVersionRecord.id == version_id)
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def approved_before(self, dataset_id: int, version_no: int) -> DatasetVersionRecord | None:
+    async def approved_before(self, dataset_id: UUID, version_no: int) -> DatasetVersionRecord | None:
         stmt = (
             select(DatasetVersionRecord)
             .where(
@@ -370,11 +340,11 @@ class DatasetRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def review_edits(self, version_id: int) -> list[DatasetReviewEditRecord]:
+    async def review_edits(self, version_id: UUID) -> list[DatasetReviewEditRecord]:
         stmt = (
             select(DatasetReviewEditRecord)
             .where(DatasetReviewEditRecord.dataset_version_id == version_id)
-            .order_by(DatasetReviewEditRecord.id)
+            .order_by(DatasetReviewEditRecord.sequence)
         )
         return list(await self.db.scalars(stmt))
 
@@ -383,14 +353,14 @@ class DatasetRepository:
             self.db.add_all(DatasetReviewEditRecord(**row) for row in rows)
             await self.db.flush()
 
-    async def changeset_for_version(self, version_id: int) -> DatasetChangesetRecord | None:
+    async def changeset_for_version(self, version_id: UUID) -> DatasetChangesetRecord | None:
         stmt = select(DatasetChangesetRecord).where(
             DatasetChangesetRecord.dataset_version_id == version_id
         )
         return (await self.db.scalars(stmt)).first()
 
     async def changeset_sample(
-        self, changeset_id: int, change_type: str, limit: int
+        self, changeset_id: UUID, change_type: str, limit: int
     ) -> list[DatasetChangesetRowRecord]:
         stmt = (
             select(DatasetChangesetRowRecord)
@@ -404,7 +374,7 @@ class DatasetRepository:
         return list(await self.db.scalars(stmt))
 
     async def changeset_rows_by_pk(
-        self, changeset_id: int, row_pks: Sequence[str]
+        self, changeset_id: UUID, row_pks: Sequence[str]
     ) -> dict[str, DatasetChangesetRowRecord]:
         if not row_pks:
             return {}
@@ -417,7 +387,7 @@ class DatasetRepository:
     # -------------------------------------------------------------- 迁移任务
 
     async def migration_job(
-        self, job_id: str, *, for_update: bool = False
+        self, job_id: UUID, *, for_update: bool = False
     ) -> DatasetMigrationJobRecord | None:
         stmt = select(DatasetMigrationJobRecord).where(DatasetMigrationJobRecord.id == job_id)
         if for_update:
@@ -425,7 +395,7 @@ class DatasetRepository:
         return (await self.db.scalars(stmt)).first()
 
     async def migration_jobs(
-        self, workspace_id: int, owner_user_id: int, limit: int
+        self, workspace_id: UUID, owner_user_id: UUID, limit: int
     ) -> list[DatasetMigrationJobRecord]:
         stmt = (
             select(DatasetMigrationJobRecord)

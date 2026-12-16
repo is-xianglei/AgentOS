@@ -16,13 +16,13 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from core.config import settings
 from core.errors import AgentException
 from database.integrity import unique_conflicts
@@ -111,9 +111,9 @@ def record_secret(record: McpServerSecretRecord | None) -> McpSecret | None:
 class TokenRefreshLease:
     """一次刷新持有的租约与要刷新的那份 token；写回、软删与释放都以 token 行、持有者和取租约时的版本为条件。"""
 
-    token_id: int
-    server_id: int
-    user_id: int
+    token_id: UUID
+    server_id: UUID
+    user_id: UUID
     owner: str
     version: int
     token: McpOAuthToken = field(repr=False)
@@ -204,7 +204,7 @@ class McpServerService:
 
     # ---------- 访问规则 ----------
 
-    async def _is_admin(self, workspace_id: int, actor_user_id: int) -> bool:
+    async def _is_admin(self, workspace_id: UUID, actor_user_id: UUID) -> bool:
         """校验活跃成员身份，返回是否拥有共享管理权限。"""
         member = await WorkspaceService(self.db).require_active_membership(
             workspace_id,
@@ -215,22 +215,22 @@ class McpServerService:
         )
 
     @staticmethod
-    def _visible(record: McpServerRecord, actor_user_id: int, *, is_admin: bool) -> bool:
+    def _visible(record: McpServerRecord, actor_user_id: UUID, *, is_admin: bool) -> bool:
         if record.owner_user_id is not None:
             return record.owner_user_id == actor_user_id
         return is_admin or record.is_enabled
 
     @staticmethod
-    def _writable(record: McpServerRecord, actor_user_id: int, *, is_admin: bool) -> bool:
+    def _writable(record: McpServerRecord, actor_user_id: UUID, *, is_admin: bool) -> bool:
         if record.owner_user_id is not None:
             return record.owner_user_id == actor_user_id
         return is_admin
 
     async def _require_visible(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         *,
         for_update: bool = False,
     ) -> tuple[McpServerRecord, bool]:
@@ -246,9 +246,9 @@ class McpServerService:
 
     async def _require_writable(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         *,
         lock: bool,
     ) -> McpServerRecord:
@@ -265,7 +265,7 @@ class McpServerService:
 
     # ---------- 读：列表与详情不读凭证表 ----------
 
-    async def list_servers(self, workspace_id: int, actor_user_id: int) -> list[McpServerView]:
+    async def list_servers(self, workspace_id: UUID, actor_user_id: UUID) -> list[McpServerView]:
         """管理员看全部共享 server，成员只看已启用的，另加本人的私有 server；共享在前。"""
         is_admin = await self._is_admin(workspace_id, actor_user_id)
         records = await self.repo.list_visible(
@@ -285,9 +285,9 @@ class McpServerService:
 
     async def get_server(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> McpServerView:
         record, is_admin = await self._require_visible(workspace_id, actor_user_id, server_id)
         authorizations = await self._oauth_authorizations([record], actor_user_id)
@@ -300,8 +300,8 @@ class McpServerService:
     async def _oauth_authorizations(
         self,
         records: Sequence[McpServerRecord],
-        user_id: int,
-    ) -> dict[int, McpOAuthAuthorization]:
+        user_id: UUID,
+    ) -> dict[UUID, McpOAuthAuthorization]:
         """当前用户在这些 OAuth server 上的授权状态；只读 token 表的状态字段，不回显 token。"""
         oauth_ids = [r.id for r in records if r.auth_type == McpAuthType.OAUTH.value]
         if not oauth_ids:
@@ -317,8 +317,8 @@ class McpServerService:
 
     async def prepare_create(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         draft: McpServerDraft,
     ) -> None:
         """探测前的业务校验：共享 server 要共享管理权限；私有 server 要活跃成员且没超过每人上限；
@@ -336,7 +336,7 @@ class McpServerService:
         if await self.repo.key_taken(workspace_id, draft.server_key):
             raise _key_taken(draft.server_key)
 
-    async def _require_private_quota(self, workspace_id: int, owner_user_id: int) -> None:
+    async def _require_private_quota(self, workspace_id: UUID, owner_user_id: UUID) -> None:
         limit = settings.mcp_max_private_servers_per_user
         if await self.repo.count_private(workspace_id, owner_user_id) >= limit:
             raise AgentException.message(
@@ -347,8 +347,8 @@ class McpServerService:
 
     async def create_server(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         draft: McpServerDraft,
         probe: McpProbeResult,
     ) -> McpServerView:
@@ -359,7 +359,7 @@ class McpServerService:
         """
         if not probe.ok:
             raise AgentException.message("探测失败的 MCP server 不能写库", status_code=400)
-        owner_user_id: int | None = None
+        owner_user_id: UUID | None = None
         if draft.private:
             await WorkspaceService(self.db).require_active_membership(
                 workspace_id,
@@ -410,9 +410,9 @@ class McpServerService:
 
     async def load_for_write(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> McpWritableServer:
         """校验写权限并读出配置与凭证（读取操作，不加锁）：探测在事务之外，写回时加锁并按 config_rev 核对。"""
         record = await self._require_writable(workspace_id, actor_user_id, server_id, lock=False)
@@ -426,9 +426,9 @@ class McpServerService:
 
     async def apply_update(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         update: McpServerUpdate,
         probe: McpProbeResult | None,
     ) -> McpServerView:
@@ -469,7 +469,7 @@ class McpServerService:
         )
         return _view(record, writable=True, header_names=headers)
 
-    async def _replace_secret(self, server_id: int, update: McpServerUpdate) -> list[str]:
+    async def _replace_secret(self, server_id: UUID, update: McpServerUpdate) -> list[str]:
         """凭证有变化时软删旧行再写新行，返回更新后的请求头名称；没变化时原样保留。"""
         headers = update.secret.as_dict() if update.secret is not None else {}
         if not update.secret_changed:
@@ -479,7 +479,7 @@ class McpServerService:
             await self.repo.save(McpServerSecretRecord(server_id=server_id, headers=headers))
         return list(headers)
 
-    async def delete_server(self, workspace_id: int, actor_user_id: int, server_id: int) -> None:
+    async def delete_server(self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID) -> None:
         """软删 server 与它的凭证（含 OAuth 注册与全部用户的 token），并经 agent 域解除全部 Agent 绑定，同一事务。"""
         # 局部导入打破导入环：agent.service 在模块级导入本模块（绑定时校验 server）。
         from agent.service import AgentDefinitionService
@@ -498,9 +498,9 @@ class McpServerService:
 
     async def record_probe(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
         probe: McpProbeResult,
         base_rev: int,
     ) -> McpServerView:
@@ -530,7 +530,7 @@ class McpServerService:
             record.last_probe_error = probe.error
 
     @staticmethod
-    def _log_context(record: McpServerRecord) -> dict[str, int | str | None]:
+    def _log_context(record: McpServerRecord) -> dict[str, UUID | str]:
         return {
             "workspace_id": record.workspace_id,
             "mcp_server_id": record.id,
@@ -539,7 +539,7 @@ class McpServerService:
 
     # ---------- 给回合与别的域用的查询 ----------
 
-    async def list_usable(self, workspace_id: int, user_id: int) -> list[McpServerEntry]:
+    async def list_usable(self, workspace_id: UUID, user_id: UUID) -> list[McpServerEntry]:
         """回合可用的 server 配置与凭证：已启用的共享 server，加上 user_id 本人已启用的私有 server。
 
         McpServerSource 的数据来源；身份由运行时从可信回合身份给出，这里不再校验成员资格。
@@ -560,11 +560,11 @@ class McpServerService:
 
     async def require_usable(
         self,
-        workspace_id: int,
-        server_ids: Sequence[int],
+        workspace_id: UUID,
+        server_ids: Sequence[UUID],
         *,
-        actor_user_id: int,
-    ) -> dict[int, str]:
+        actor_user_id: UUID,
+    ) -> dict[UUID, str]:
         """校验这些 server 都能绑定到 Agent，返回 server_id → server_key。
 
         - 查不到（别的工作区、已删除）报 404；别人的私有 server 同样 404，不泄露它的存在；
@@ -608,9 +608,9 @@ class McpServerService:
 
     async def enabled_shared_keys(
         self,
-        workspace_id: int,
-        server_ids: Sequence[int],
-    ) -> dict[int, str]:
+        workspace_id: UUID,
+        server_ids: Sequence[UUID],
+    ) -> dict[UUID, str]:
         """这些 server 里仍可用（本工作区、未删除、已启用的共享 server）的 server_id → server_key。
 
         给 Agent 的运行配置用：不可用的直接略过、不报错，停用的 server 重新启用后绑定随之恢复。
@@ -622,7 +622,7 @@ class McpServerService:
             if record.owner_user_id is None and record.is_enabled
         }
 
-    async def is_known_shared_tool(self, workspace_id: int, tool_name: str) -> bool:
+    async def is_known_shared_tool(self, workspace_id: UUID, tool_name: str) -> bool:
         """权限规则的工具名校验（9.1 节）：工具名是否属于本工作区某个共享 server。
 
         - 有快照的 server：按快照里的原名算出模型名，精确匹配；
@@ -646,9 +646,9 @@ class McpServerService:
 
     async def require_oauth_server(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> McpServerConfig:
         """当前用户能对它发起授权的 OAuth server。
 
@@ -660,8 +660,8 @@ class McpServerService:
 
     async def save_oauth_token(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         grant: McpOAuthGrant,
     ) -> McpServerView:
         """授权完成后写入或替换当前用户的 token（软删旧行再插新行），返回带授权状态的视图。
@@ -701,9 +701,9 @@ class McpServerService:
 
     async def _require_oauth_record(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> McpServerRecord:
         record, _ = await self._require_visible(workspace_id, actor_user_id, server_id)
         if record.auth_type != McpAuthType.OAUTH.value:
@@ -714,9 +714,9 @@ class McpServerService:
 
     async def revoke_oauth_token(
         self,
-        workspace_id: int,
-        actor_user_id: int,
-        server_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+        server_id: UUID,
     ) -> bool:
         """撤销自己的授权：软删自己的 token，之后可以重新授权。看不到的 server 404；停用的也能撤销。"""
         record, _ = await self._require_visible(workspace_id, actor_user_id, server_id)
@@ -734,7 +734,7 @@ class McpServerService:
 
     # ---------- OAuth：给适配器用（经 McpOAuthCatalog 的数据库事务调用，身份来自可信回合）----------
 
-    async def get_oauth_client(self, server_id: int) -> McpOAuthClient | None:
+    async def get_oauth_client(self, server_id: UUID) -> McpOAuthClient | None:
         row = await self.repo.get_oauth_client(server_id)
         if row is None or not row.client_info.get("client_id"):
             return None
@@ -744,7 +744,7 @@ class McpServerService:
             info=dict(row.client_info),
         )
 
-    async def save_oauth_client(self, server_id: int, client: McpOAuthClient) -> None:
+    async def save_oauth_client(self, server_id: UUID, client: McpOAuthClient) -> None:
         """写入或替换客户端注册：软删旧行再插新行，有效行始终只有一行。"""
         await self.repo.soft_delete_oauth_clients(server_id)
         await self.repo.save(
@@ -761,13 +761,13 @@ class McpServerService:
             extra={"mcp_server_id": server_id},
         )
 
-    async def get_oauth_token(self, server_id: int, user_id: int) -> McpOAuthToken | None:
+    async def get_oauth_token(self, server_id: UUID, user_id: UUID) -> McpOAuthToken | None:
         return record_token(await self.repo.get_oauth_token(server_id, user_id))
 
     async def claim_token_refresh(
         self,
-        server_id: int,
-        user_id: int,
+        server_id: UUID,
+        user_id: UUID,
         stale_access_token: str,
         owner: str,
         lease_seconds: float,
@@ -849,8 +849,8 @@ class McpServerService:
 
     async def invalidate_oauth_token(
         self,
-        server_id: int,
-        user_id: int,
+        server_id: UUID,
+        user_id: UUID,
         access_token: str,
     ) -> bool:
         """把 token 标记为失效（软删），返回是否软删了。
@@ -874,7 +874,7 @@ class McpServerService:
 
     async def record_tools_snapshot(
         self,
-        server_id: int,
+        server_id: UUID,
         config_rev: int,
         tools: Sequence[McpToolSummary],
     ) -> bool:
@@ -906,11 +906,11 @@ class McpServerService:
 # 写入操作直接返回值：OAuth 存储不属于任何执行，产生不了事件与唤醒提示。
 
 
-async def read_oauth_client(db: AsyncSession, server_id: int) -> McpOAuthClient | None:
+async def read_oauth_client(db: AsyncSession, server_id: UUID) -> McpOAuthClient | None:
     return await McpServerService(db).get_oauth_client(server_id)
 
 
-async def write_oauth_client(db: AsyncSession, server_id: int, client: McpOAuthClient) -> None:
+async def write_oauth_client(db: AsyncSession, server_id: UUID, client: McpOAuthClient) -> None:
     """保存客户端注册；还没有有效注册时并发发起授权都会插入，后到者撞 OAUTH_CLIENT_INDEX 返回 409。"""
     conflict = AgentException.message(
         "该 MCP server 的 OAuth 客户端正由另一个授权请求注册，请稍后重新发起授权",
@@ -921,14 +921,18 @@ async def write_oauth_client(db: AsyncSession, server_id: int, client: McpOAuthC
         await McpServerService(db).save_oauth_client(server_id, client)
 
 
-async def read_oauth_token(db: AsyncSession, server_id: int, user_id: int) -> McpOAuthToken | None:
+async def read_oauth_token(
+    db: AsyncSession,
+    server_id: UUID,
+    user_id: UUID,
+) -> McpOAuthToken | None:
     return await McpServerService(db).get_oauth_token(server_id, user_id)
 
 
 async def claim_oauth_refresh(
     db: AsyncSession,
-    server_id: int,
-    user_id: int,
+    server_id: UUID,
+    user_id: UUID,
     stale_access_token: str,
     owner: str,
     lease_seconds: float,
@@ -956,8 +960,8 @@ async def release_oauth_refresh(db: AsyncSession, lease: TokenRefreshLease) -> b
 
 async def expire_oauth_token(
     db: AsyncSession,
-    server_id: int,
-    user_id: int,
+    server_id: UUID,
+    user_id: UUID,
     access_token: str,
 ) -> bool:
     return await McpServerService(db).invalidate_oauth_token(server_id, user_id, access_token)
@@ -965,7 +969,7 @@ async def expire_oauth_token(
 
 async def write_tools_snapshot(
     db: AsyncSession,
-    server_id: int,
+    server_id: UUID,
     config_rev: int,
     tools: Sequence[McpToolSummary],
 ) -> bool:
@@ -977,30 +981,43 @@ async def write_tools_snapshot(
 # 探测、授权等网络动作在应用层执行，使用读取结果完成外部调用，再按 config_rev 条件写回。
 
 
-async def list_usable_servers(db: AsyncSession, workspace_id: int, user_id: int) -> list[McpServerEntry]:
+async def list_usable_servers(
+    db: AsyncSession,
+    workspace_id: UUID,
+    user_id: UUID,
+) -> list[McpServerEntry]:
     """回合可用的 server 配置与凭证（McpServerSource 的读取操作）。"""
     return await McpServerService(db).list_usable(workspace_id, user_id)
 
 
-async def list_visible_servers(db: AsyncSession, workspace_id: int, actor_user_id: int) -> list[McpServerView]:
+async def list_visible_servers(
+    db: AsyncSession,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+) -> list[McpServerView]:
     return await McpServerService(db).list_servers(workspace_id, actor_user_id)
 
 
 async def read_server(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, server_id: int
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
 ) -> McpServerView:
     return await McpServerService(db).get_server(workspace_id, actor_user_id, server_id)
 
 
-async def check_create(db: AsyncSession, workspace_id: int, actor_user_id: int, draft: McpServerDraft) -> None:
+async def check_create(
+    db: AsyncSession,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    draft: McpServerDraft,
+) -> None:
     """探测前的业务校验（读取操作）；写回时 create_server 再校验一次。"""
     await McpServerService(db).prepare_create(workspace_id, actor_user_id, draft)
 
 
 async def create_server(
     db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     draft: McpServerDraft,
     probe: McpProbeResult,
 ) -> McpServerView:
@@ -1008,16 +1025,16 @@ async def create_server(
 
 
 async def load_server_for_write(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, server_id: int
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
 ) -> McpWritableServer:
     return await McpServerService(db).load_for_write(workspace_id, actor_user_id, server_id)
 
 
 async def apply_server_update(
     db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
-    server_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    server_id: UUID,
     update: McpServerUpdate,
     probe: McpProbeResult | None,
 ) -> McpServerView:
@@ -1025,15 +1042,20 @@ async def apply_server_update(
     return await McpServerService(db).apply_update(workspace_id, actor_user_id, server_id, update, probe)
 
 
-async def delete_server(db: AsyncSession, workspace_id: int, actor_user_id: int, server_id: int) -> None:
+async def delete_server(
+    db: AsyncSession,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    server_id: UUID,
+) -> None:
     await McpServerService(db).delete_server(workspace_id, actor_user_id, server_id)
 
 
 async def record_server_probe(
     db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
-    server_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    server_id: UUID,
     probe: McpProbeResult,
     base_rev: int,
 ) -> McpServerView:
@@ -1044,17 +1066,22 @@ async def record_server_probe(
 
 
 async def read_oauth_server(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, server_id: int
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, server_id: UUID
 ) -> McpServerConfig:
     return await McpServerService(db).require_oauth_server(workspace_id, actor_user_id, server_id)
 
 
 async def save_oauth_grant(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, grant: McpOAuthGrant
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, grant: McpOAuthGrant
 ) -> McpServerView:
     """条件写回：授权期间配置版本没变才写 token。"""
     return await McpServerService(db).save_oauth_token(workspace_id, actor_user_id, grant)
 
 
-async def revoke_oauth_grant(db: AsyncSession, workspace_id: int, actor_user_id: int, server_id: int) -> bool:
+async def revoke_oauth_grant(
+    db: AsyncSession,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    server_id: UUID,
+) -> bool:
     return await McpServerService(db).revoke_oauth_token(workspace_id, actor_user_id, server_id)

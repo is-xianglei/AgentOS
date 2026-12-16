@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, ClassVar
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
@@ -11,14 +11,14 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.runs import RUN_END_REASONS, RUN_PHASES
-from database.base import Base, json_type, sql_in
+from database.base import Base, UUIDPrimaryKey, WriteSequence, json_type, sql_in
 
 # 成员表只存生命周期：active 在团队里，shutdown 已关停。
 # 接口的成员状态由生命周期与最近一次激活派生：working 有活跃激活（待认领或执行中），idle 空闲等消息，shutdown 已关停。
@@ -40,8 +40,8 @@ class TeamRecord(Base):
     __tablename__ = "teams"
     __table_args__: ClassVar[dict[str, str]] = {"schema": "runtime", "comment": "会话团队"}
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="团队ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="团队ID")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         unique=True,
         index=True,
@@ -71,13 +71,13 @@ class TeamMemberRecord(Base):
         {"schema": "runtime", "comment": "会话团队成员"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="成员ID")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    team_id: Mapped[int | None] = mapped_column(
+    team_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("runtime.teams.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
@@ -96,7 +96,7 @@ class TeamMemberRecord(Base):
         nullable=True,
         comment="成员对应的子代理类型",
     )
-    agent_id: Mapped[int | None] = mapped_column(
+    agent_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="SET NULL", name="fk_team_members_agent_id_agents"),
         nullable=True,
         index=True,
@@ -119,13 +119,15 @@ class TeamMessageRecord(Base):
             "ix_team_messages_unread",
             "session_id",
             "recipient",
+            "sequence",
             postgresql_where=text("read_at IS NULL"),
         ),
         {"schema": "runtime", "comment": "会话团队消息"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="消息ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="消息ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
@@ -142,7 +144,6 @@ class TeamMessageRecord(Base):
     )
     content: Mapped[str] = mapped_column(Text, comment="消息内容")
     request_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
         ForeignKey(
             "runtime.team_requests.id",
             ondelete="SET NULL",
@@ -163,6 +164,7 @@ class TeamActivationRecord(Base):
 
     __tablename__ = "team_activations"
     __table_args__ = (
+        UniqueConstraint("predecessor_id", name="uq_team_activations_predecessor"),
         CheckConstraint(sql_in("status", ACTIVATION_STATUSES), name="ck_team_activations_status"),
         CheckConstraint(
             f"phase IS NULL OR {sql_in('phase', RUN_PHASES)}",
@@ -182,19 +184,27 @@ class TeamActivationRecord(Base):
             ),
         ),
         # 成员最近一次激活（派生成员状态与团队接口的 activation_id）按创建倒序取第一条，同时承担按成员查激活。
-        Index("ix_team_activations_member_latest", "member_id", "created_at"),
+        Index("ix_team_activations_member_latest", "member_id", "sequence"),
         {"schema": "runtime", "comment": "团队成员激活记录"},
     )
 
-    id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True), primary_key=True, default=uuid4, comment="激活ID"
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="激活ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    predecessor_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "runtime.team_activations.id",
+            ondelete="SET NULL",
+            name="fk_team_activations_predecessor",
+        ),
+        nullable=True,
+        comment="前驱ID（关联 team_activations.id 主键），同一前驱至多创建一个后继",
     )
-    session_id: Mapped[int] = mapped_column(
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    member_id: Mapped[int] = mapped_column(
+    member_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.team_members.id", ondelete="CASCADE"),
         comment="被激活的成员ID（关联 team_members.id 主键）",
     )
@@ -239,29 +249,29 @@ class TeamActivationRecord(Base):
 
 
 class TeamMemberMessageRecord(Base):
-    """队友对话历史的一条消息，与 session_messages 同构（§10.1）；按 (member_id, id) 顺序读出即历史。
+    """队友对话历史的一条消息，与 session_messages 同构（§10.1）；按 (member_id, sequence) 顺序读出即历史。
 
     第 5 步起是队友历史的唯一来源：激活的每一步追加一行（轮次边界的收件与任务、assistant、工具结果）。
     """
 
     __tablename__ = "team_member_messages"
     __table_args__ = (
-        Index("ix_team_member_messages_member_id_id", "member_id", "id"),
+        Index("ix_team_member_messages_member_sequence", "member_id", "sequence"),
         {"schema": "runtime", "comment": "团队成员对话历史消息"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="消息ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="消息ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
-    member_id: Mapped[int] = mapped_column(
+    member_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.team_members.id", ondelete="CASCADE"),
         comment="所属成员ID（关联 team_members.id 主键）",
     )
     activation_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
         ForeignKey("runtime.team_activations.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -309,10 +319,8 @@ class TeamRequestRecord(Base):
         {"schema": "runtime", "comment": "团队协议请求"},
     )
 
-    id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True), primary_key=True, default=uuid4, comment="请求ID"
-    )
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="请求ID")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
@@ -364,14 +372,15 @@ class SubAgentRunRecord(Base):
         {"schema": "runtime", "comment": "子代理运行记录"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="运行ID")
-    session_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="运行ID")
+    sequence: Mapped[WriteSequence] = mapped_column(comment="表内写入序号，用于按序回放")
+    session_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     member_name: Mapped[str] = mapped_column(String(120), index=True, comment="成员名称")
-    agent_id: Mapped[int | None] = mapped_column(
+    agent_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
@@ -389,7 +398,6 @@ class SubAgentRunRecord(Base):
     report: Mapped[str | None] = mapped_column(Text, nullable=True, comment="运行报告")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True, comment="错误信息")
     run_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
         nullable=True,
         comment="根运行ID（关联 session_turns.id 主键），子运行沿用它的围栏，空表示第 9 步之前的记录",
     )

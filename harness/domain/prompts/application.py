@@ -1,7 +1,9 @@
 """应用开发上下文的主 Agent 提示片段。"""
 
+from uuid import UUID
 
-def render_application_development(application_name: str, application_id: int) -> str:
+
+def render_application_development(application_name: str, application_id: UUID) -> str:
     """为主 Agent 提供当前应用开发目标与受控源码编辑方式。"""
     return (
         f"当前正在开发应用「{application_name}」（ID {application_id}）。"

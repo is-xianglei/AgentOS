@@ -1,10 +1,13 @@
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, File, Request, Response, UploadFile
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
+from skill import actions as skill_actions
+from skill import service as skill_scripts
 from skill.schemas import (
     SkillCreateRequest,
     SkillDetailResponse,
@@ -13,8 +16,6 @@ from skill.schemas import (
     SkillUpdateRequest,
     SkillValidateResult,
 )
-from skill import actions as skill_actions
-from skill import service as skill_scripts
 
 router = APIRouter()
 SkillZipFile = Annotated[UploadFile, File(description="skill 的 zip 打包文件")]
@@ -108,7 +109,7 @@ async def list_skills(
 )
 async def get_skill(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -124,7 +125,7 @@ async def get_skill(
 )
 async def update_skill(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     payload: SkillUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -146,7 +147,7 @@ async def update_skill(
 )
 async def replace_skill_bundle(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -168,7 +169,7 @@ async def replace_skill_bundle(
     response_model=ApiResponse[SkillResponse],
 )
 async def set_skill_enabled(
-    skill_id: int,
+    skill_id: UUID,
     payload: SkillEnabledRequest,
     request: Request,
     current_user: CurrentUser,
@@ -189,7 +190,7 @@ async def set_skill_enabled(
 )
 async def export_skill(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> Response:
@@ -208,7 +209,7 @@ async def export_skill(
     response_model=ApiResponse[dict],
 )
 async def delete_skill(
-    skill_id: int,
+    skill_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

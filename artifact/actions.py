@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import uuid
 from mimetypes import guess_type
 from pathlib import PurePath
+from uuid import UUID, uuid7
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,8 +45,8 @@ def _extension(filename: str) -> str:
 async def upload_artifact(
     db: AsyncSession,
     *,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     filename: str,
     data: bytes,
 ) -> ArtifactView:
@@ -85,7 +85,7 @@ async def upload_artifact(
     if existing is not None:
         return existing
 
-    artifact_id = str(uuid.uuid4())
+    artifact_id = uuid7()
     object_key = ARTIFACT.pattern.format(workspace_id=workspace_id, artifact_id=artifact_id)
     inferred_content_type, _ = guess_type(safe_name)
     resolved_content_type = inferred_content_type or "application/octet-stream"

@@ -4,11 +4,11 @@
 短写入操作：认领阶段时锁住任务行并核对状态，消息重投时不会重复处理。
 """
 
-import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,9 +32,9 @@ _STAGES = {
 class ImportTicket:
     """消费者认领到的一个阶段：动作层据此下载原始文件并解析。"""
 
-    job_id: str
-    workspace_id: int
-    owner_user_id: int
+    job_id: UUID
+    workspace_id: UUID
+    owner_user_id: UUID
     object_key: str
     extension: str
     filename: str
@@ -72,12 +72,8 @@ class DatasetImportService:
         self.repo = DatasetRepository(db)
 
     async def owned(
-        self, workspace_id: int, user_id: int, job_id: str, *, for_update: bool = False
+        self, workspace_id: UUID, user_id: UUID, job_id: UUID, *, for_update: bool = False
     ) -> DatasetImportJobRecord:
-        try:
-            uuid.UUID(job_id)
-        except ValueError as exc:
-            raise dataset_error("validation_failed", "无效的导入任务 ID") from exc
         record = await self.repo.import_job(job_id, for_update=for_update)
         if record is None or record.workspace_id != workspace_id:
             raise dataset_error("import_job_not_found", "导入任务不存在或已被清理")
@@ -87,10 +83,10 @@ class DatasetImportService:
 
     async def create(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
-        job_id: str,
+        job_id: UUID,
         filename: str,
         extension: str,
         file_size: int,
@@ -113,9 +109,10 @@ class DatasetImportService:
             )
         )
 
-    async def dispatch_failed(self, job_id: str) -> None:
+    async def dispatch_failed(self, job_id: UUID) -> None:
         record = await self.repo.import_job(job_id, for_update=True)
-        if record is None:
+        # 发布确认超时也可能已经送达，不能覆盖消费者提交的状态。
+        if record is None or record.status not in {"queued", "import_queued"}:
             return
         record.status = "failed"
         record.progress = 5
@@ -123,7 +120,7 @@ class DatasetImportService:
         record.error = "后台任务通道不可用"
 
     async def queue_commit(
-        self, workspace_id: int, user_id: int, job_id: str, request: CreateTableRequest
+        self, workspace_id: UUID, user_id: UUID, job_id: UUID, request: CreateTableRequest
     ) -> DatasetImportJobRecord:
         record = await self.owned(workspace_id, user_id, job_id, for_update=True)
         retry = record.status == "failed" and bool(record.columns)
@@ -140,14 +137,14 @@ class DatasetImportService:
             )
         except ContractError as exc:
             raise dataset_error("validation_failed", str(exc)) from exc
-        record.request = request.model_dump()
+        record.request = request.model_dump(mode="json")
         record.status = "import_queued"
         record.progress = 5
         record.phase = "字段设置已确认，等待后台导入"
         record.error = None
         return record
 
-    async def claim_stage(self, job_id: str, stage: str) -> ImportTicket | None:
+    async def claim_stage(self, job_id: UUID, stage: str) -> ImportTicket | None:
         """认领阶段：状态不对（已处理过或被重投）就返回 None，消费者直接确认消息。"""
         expected, status, phase = _STAGES[stage]
         record = await self.repo.import_job(job_id, for_update=True)
@@ -170,7 +167,7 @@ class DatasetImportService:
             request=dict(record.request) if record.request is not None else None,
         )
 
-    async def advance(self, job_id: str, status: str, progress: int, phase: str) -> None:
+    async def advance(self, job_id: UUID, status: str, progress: int, phase: str) -> None:
         record = await self.repo.import_job(job_id, for_update=True)
         if record is not None and record.status == status:
             record.progress = progress
@@ -178,7 +175,7 @@ class DatasetImportService:
 
     async def finish_inspect(
         self,
-        job_id: str,
+        job_id: UUID,
         *,
         sheet_name: str,
         rowcount: int,
@@ -196,7 +193,7 @@ class DatasetImportService:
         record.columns = [dict(item) for item in columns]
         record.preview_rows = [dict(item) for item in preview_rows[:PREVIEW_ROWS]]
 
-    async def fail(self, job_id: str, phase: str, error: str) -> None:
+    async def fail(self, job_id: UUID, phase: str, error: str) -> None:
         """失败只改状态与原因，保留已解析的列与样例，改字段后可直接重提。"""
         record = await self.repo.import_job(job_id, for_update=True)
         if record is None or record.status not in {"parsing", "importing"}:
@@ -205,7 +202,7 @@ class DatasetImportService:
         record.phase = phase
         record.error = error[:2000]
 
-    async def complete(self, job_id: str, spec: NewDatasetSpec) -> ImportCompletion:
+    async def complete(self, job_id: UUID, spec: NewDatasetSpec) -> ImportCompletion:
         record = await self.repo.import_job(job_id, for_update=True)
         if record is None or record.status != "importing":
             raise dataset_error("conflict", "导入任务状态已变化，未创建数据集")
@@ -217,7 +214,7 @@ class DatasetImportService:
         record.dataset_id = dataset.id
         record.object_key = None
         record.result = {
-            "id": dataset.id,
+            "id": str(dataset.id),
             "name": dataset.name,
             "kind": dataset.kind,
             "columns": [str(item["name"]) for item in spec.columns],
@@ -235,9 +232,9 @@ class DatasetImportService:
 
 async def create_import_job(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    job_id: str,
+    workspace_id: UUID,
+    user_id: UUID,
+    job_id: UUID,
     filename: str,
     extension: str,
     file_size: int,
@@ -255,31 +252,31 @@ async def create_import_job(
     return job_view(record)
 
 
-async def read_import_job(db: AsyncSession, workspace_id: int, user_id: int, job_id: str) -> DatasetImportJob:
+async def read_import_job(db: AsyncSession, workspace_id: UUID, user_id: UUID, job_id: UUID) -> DatasetImportJob:
     return job_view(await DatasetImportService(db).owned(workspace_id, user_id, job_id))
 
 
-async def mark_import_dispatch_failed(db: AsyncSession, job_id: str) -> None:
+async def mark_import_dispatch_failed(db: AsyncSession, job_id: UUID) -> None:
     await DatasetImportService(db).dispatch_failed(job_id)
 
 
 async def queue_import_commit(
-    db: AsyncSession, workspace_id: int, user_id: int, job_id: str, request: CreateTableRequest
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, job_id: UUID, request: CreateTableRequest
 ) -> DatasetImportJob:
     return job_view(await DatasetImportService(db).queue_commit(workspace_id, user_id, job_id, request))
 
 
-async def begin_import_stage(db: AsyncSession, job_id: str, stage: str) -> ImportTicket | None:
+async def begin_import_stage(db: AsyncSession, job_id: UUID, stage: str) -> ImportTicket | None:
     return await DatasetImportService(db).claim_stage(job_id, stage)
 
 
-async def advance_import(db: AsyncSession, job_id: str, status: str, progress: int, phase: str) -> None:
+async def advance_import(db: AsyncSession, job_id: UUID, status: str, progress: int, phase: str) -> None:
     await DatasetImportService(db).advance(job_id, status, progress, phase)
 
 
 async def finish_import_inspect(
     db: AsyncSession,
-    job_id: str,
+    job_id: UUID,
     sheet_name: str,
     rowcount: int,
     columns: list[dict[str, Any]],
@@ -290,9 +287,9 @@ async def finish_import_inspect(
     )
 
 
-async def fail_import(db: AsyncSession, job_id: str, phase: str, error: str) -> None:
+async def fail_import(db: AsyncSession, job_id: UUID, phase: str, error: str) -> None:
     await DatasetImportService(db).fail(job_id, phase, error)
 
 
-async def complete_import(db: AsyncSession, job_id: str, spec: NewDatasetSpec) -> ImportCompletion:
+async def complete_import(db: AsyncSession, job_id: UUID, spec: NewDatasetSpec) -> ImportCompletion:
     return await DatasetImportService(db).complete(job_id, spec)

@@ -9,7 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
 from core.errors import AgentException
 from core.events import MAIN, BusEvent, RuntimeEvent, StreamEvent
 from core.wake import WakeHint
@@ -56,12 +55,12 @@ class DecisionInput:
     """一次提交的决定：会话、请求、响应载荷与可信的用户、工作区；tools 是平台工具集（审批时改参数按它的 schema
     校验，作用域工具不允许改参数）。"""
 
-    session_id: int
+    session_id: UUID
     request_id: UUID
     kind: str
     response_payload: dict[str, Any]
-    user_id: int
-    workspace_id: int
+    user_id: UUID
+    workspace_id: UUID
     tools: ToolSet
 
 
@@ -72,7 +71,7 @@ class Decided:
     wake 是提交后要交给调度器的唤醒提示。"""
 
     turn_id: UUID
-    session_id: int
+    session_id: UUID
     replay: bool = False
     termination: TurnTermination | None = None
     wake: tuple[WakeHint, ...] = ()
@@ -83,7 +82,7 @@ class SuspensionView:
     """取消之后的暂停点（客户端可见的元数据）。"""
 
     id: UUID
-    session_id: int
+    session_id: UUID
     turn_id: UUID
     status: str
     version: int
@@ -129,7 +128,7 @@ class InteractionBatch:
     工具预算与路由快照。"""
 
     suspension_id: UUID
-    assistant_message_id: int
+    assistant_message_id: UUID
     tool_calls: tuple[ToolCall, ...]
     done_ids: tuple[str, ...]
     approved: ApprovedCall | None
@@ -140,7 +139,7 @@ class InteractionBatch:
 # ---------- 读取操作 ----------
 
 
-async def interaction_turn(db: AsyncSession, session_id: int, request_id: UUID) -> UUID:
+async def interaction_turn(db: AsyncSession, session_id: UUID, request_id: UUID) -> UUID:
     """交互请求所属的轮次（请求不属于该会话时按不存在处理）。"""
     request = await InteractionService(db).get_request_required(
         request_id, session_id=session_id
@@ -161,9 +160,10 @@ async def load_interaction_batch(db: AsyncSession, turn_id: UUID) -> Interaction
     items = continuation.get("pending", [])
     if not items:
         raise AgentException.message("运行暂停点缺少待处理工具", {"suspension_id": str(suspension.id)})
-    assistant_message_id = continuation.get("assistant_message_id")
-    if not isinstance(assistant_message_id, int):
-        raise AgentException.message("运行暂停点缺少关联的助手消息")
+    try:
+        assistant_message_id = UUID(continuation["assistant_message_id"])
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise AgentException.message("运行暂停点缺少关联的助手消息") from exc
     tool_calls = tuple(
         ToolCall(
             id=item["tool_use_id"],
@@ -192,14 +192,19 @@ async def load_interaction_batch(db: AsyncSession, turn_id: UUID) -> Interaction
     )
 
 
-async def _record(db: AsyncSession, record_id: Any) -> ToolCallRecord | None:
+async def _record(db: AsyncSession, record_id: UUID | str | None) -> ToolCallRecord | None:
     if record_id is None:
         return None
+    if isinstance(record_id, str):
+        try:
+            record_id = UUID(record_id)
+        except ValueError as exc:
+            raise AgentException.message("运行暂停点的工具调用记录ID无效") from exc
     return await ToolService(db).get_call(record_id)
 
 
 def _decided_request(
-    suspension: RuntimeSuspensionRecord, record_id: int
+    suspension: RuntimeSuspensionRecord, record_id: UUID
 ) -> InteractionRequestRecord:
     """暂停点里批准了这条调用记录的那项请求（同一暂停点上可能先后挂起过几次，取最后一次）。"""
     for request in sorted(suspension.requests, key=lambda item: item.sequence, reverse=True):
@@ -257,10 +262,10 @@ async def decide_interaction(db: AsyncSession, decision: DecisionInput) -> Decid
 
 async def cancel_interaction(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     suspension_id: UUID,
-    user_id: int,
-    workspace_id: int,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> CancelledInteraction:
     """取消等人的暂停点（§11.3）：轮次行（FOR UPDATE）→ 暂停点行与请求 → 目标调用配对「用户取消」、账本 rejected，
     本批其余悬空调用补「已取消」→ 轮次 interrupted（interaction_cancelled）、会话 idle，有排队的发言时建后继回合；
@@ -306,8 +311,8 @@ def _require_waiting(turn: SessionTurnRecord) -> None:
 
 async def grant_always_allow(
     db: AsyncSession,
-    session_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    workspace_id: UUID,
     tool_name: str,
     scope: str,
 ) -> None:
@@ -391,7 +396,7 @@ async def _apply(
     target: ToolCall,
     record: ToolCallRecord,
     response: dict[str, Any],
-    user_id: int,
+    user_id: UUID,
 ) -> None:
     """把决定翻译成目标调用的结果与副作用（计划）；批准只把审批后的入参记进续跑状态，不执行工具。"""
     decision = response["decision"]
@@ -455,7 +460,7 @@ async def _exit_plan_output(
     turn: SessionTurnRecord,
     request: InteractionRequestRecord,
     response: dict[str, Any],
-    user_id: int,
+    user_id: UUID,
 ) -> ToolOutput:
     edited_plan = response.get("edited_plan")
     feedback = response.get("feedback")
@@ -521,7 +526,7 @@ async def _cancel(
     turn: SessionTurnRecord,
     suspension_id: UUID,
     why: _WaitEnd,
-    user_id: int,
+    user_id: UUID,
 ) -> _Cancelled:
     """等人的回合不再续跑的唯一收尾：取消暂停点与待处理的请求（回应者 user_id），等待中的调用配对 why 的结果，
     轮次按 why 的终态原因中断，收尾事件随终态一并交回。调用方已锁住轮次行。"""

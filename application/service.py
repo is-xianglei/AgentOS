@@ -1,13 +1,16 @@
 """应用创建、读取与草稿修订事务。"""
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application import actions
+from application.build_types import BUILD_TOPIC, BuildClaim
 from application.models import ApplicationDraftRevisionRecord, ApplicationRecord
 from application.repository import ApplicationRepository
-from application.worker import application_toolchain, build_input_hash, initial_build_input_hash
 from application.schemas import (
     ApplicationBuildResponse,
     ApplicationCreateRequest,
@@ -18,7 +21,9 @@ from application.schemas import (
     Page,
     SourceResponse,
 )
+from application.worker import application_toolchain, build_input_hash, initial_build_input_hash
 from core.errors import AgentException
+from database.tasks import defer_task
 from ontology.service import OntologyService, ReleaseRef
 
 
@@ -26,18 +31,54 @@ from ontology.service import OntologyService, ReleaseRef
 class ApplicationDevelopmentContext:
     """主 Agent 可编辑应用的最小上下文。"""
 
-    application_id: int
+    application_id: UUID
     name: str
-    draft_revision_id: int | None
+    draft_revision_id: UUID | None
     protected_files: tuple[str, ...]
 
 
 class ApplicationService:
     def __init__(self, db: AsyncSession) -> None:
+        self.db = db
         self.repo = ApplicationRepository(db)
         self.ontology = OntologyService(db)
 
-    async def _require_release(self, workspace_id: int, release_id: int) -> ReleaseRef:
+    async def _enqueue_build(
+        self,
+        application_id: UUID,
+        revision_id: UUID | None,
+        input_hash: str,
+        toolchain: dict[str, Any],
+    ) -> None:
+        build = await self.repo.enqueue_build(application_id, revision_id, input_hash, toolchain)
+        self._dispatch_build(build.id)
+
+    def _dispatch_build(self, build_id: UUID, *, recovery_period: int | None = None) -> None:
+        """构建与修订一同提交。投递失败时，恢复任务仍能从构建记录接手。"""
+        payload = {"build_id": str(build_id)}
+        msg_id = f"{BUILD_TOPIC}:{build_id}"
+        if recovery_period is not None:
+            msg_id += f":recover:{recovery_period}"
+        defer_task(self.db, BUILD_TOPIC, payload, msg_id, recoverable=True)
+
+    async def recover_builds(self, interval: int) -> None:
+        """按恢复周期生成补发键，同一周期内多进程补发同一个构建时去重。"""
+        period = int(datetime.now(UTC).timestamp()) // interval
+        due_ids = await self.repo.due_build_ids(timedelta(seconds=interval), limit=20)
+        for build_id in due_ids:
+            self._dispatch_build(build_id, recovery_period=period)
+
+    async def claim_build(
+        self, owner: str, lease_seconds: int, build_id: UUID
+    ) -> tuple[BuildClaim | None, float | None]:
+        """消息只允许认领指定构建 ID。"""
+        claim = await self.repo.claim_build(owner, lease_seconds, build_id)
+        if claim is not None:
+            return claim, None
+        # 跳过锁定行或租约仍有效时需要延后重投。过期修订、终态和删除记录可以直接确认。
+        return None, await self.repo.build_retry_delay(build_id)
+
+    async def _require_release(self, workspace_id: UUID, release_id: UUID) -> ReleaseRef:
         details = await self.ontology.release_details(workspace_id, release_ids=[release_id])
         if release_id not in details:
             raise AgentException.message(
@@ -46,7 +87,7 @@ class ApplicationService:
         return details[release_id]
 
     async def _require_developer(
-        self, workspace_id: int, user_id: int, application_id: int, *, lock: bool = False
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, *, lock: bool = False
     ) -> ApplicationRecord:
         application = await self.repo.get_development_target(
             workspace_id, user_id, application_id, lock=lock
@@ -64,7 +105,7 @@ class ApplicationService:
         )
 
     async def _require_revision(
-        self, application_id: int, revision_id: int | None
+        self, application_id: UUID, revision_id: UUID | None
     ) -> ApplicationDraftRevisionRecord:
         revision = await self.repo.get_revision(application_id, revision_id)
         if revision is None:
@@ -74,7 +115,7 @@ class ApplicationService:
         return revision
 
     def _check_base_revision(
-        self, application: ApplicationRecord, base_revision_id: int | None
+        self, application: ApplicationRecord, base_revision_id: UUID | None
     ) -> None:
         if application.draft_revision_id != base_revision_id:
             raise AgentException.message(
@@ -89,7 +130,7 @@ class ApplicationService:
             )
 
     def _view(
-        self, application: ApplicationRecord, release: ReleaseRef, user_id: int
+        self, application: ApplicationRecord, release: ReleaseRef, user_id: UUID
     ) -> ApplicationResponse:
         values = {
             "id": application.id,
@@ -109,7 +150,7 @@ class ApplicationService:
         return ApplicationResponse.model_validate(values)
 
     async def create(
-        self, workspace_id: int, user_id: int, payload: ApplicationCreateRequest
+        self, workspace_id: UUID, user_id: UUID, payload: ApplicationCreateRequest
     ) -> ApplicationResponse:
         release = await self._require_release(workspace_id, payload.ontology_release_id)
         application = ApplicationRecord(
@@ -120,7 +161,7 @@ class ApplicationService:
             description=payload.description,
         )
         await self.repo.add_application(application)
-        await self.repo.enqueue_build(
+        await self._enqueue_build(
             application.id,
             None,
             initial_build_input_hash(),
@@ -129,7 +170,7 @@ class ApplicationService:
         return self._view(application, release, user_id)
 
     async def list_applications(
-        self, workspace_id: int, user_id: int, *, ontology_id: int | None, page: int, page_size: int
+        self, workspace_id: UUID, user_id: UUID, *, ontology_id: UUID | None, page: int, page_size: int
     ) -> Page[ApplicationResponse]:
         release_ids = None
         if ontology_id is not None:
@@ -157,7 +198,7 @@ class ApplicationService:
         return Page[ApplicationResponse](items=items, total=total, page=page, page_size=page_size)
 
     async def get_application(
-        self, workspace_id: int, user_id: int, application_id: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID
     ) -> ApplicationResponse:
         row = await self.repo.get_visible(workspace_id, user_id, application_id)
         if row is None:
@@ -171,7 +212,7 @@ class ApplicationService:
         return self._view(application, details[release_id], user_id)
 
     async def upload_source(
-        self, workspace_id: int, user_id: int, application_id: int, source_data: bytes
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, source_data: bytes
     ) -> SourceResponse:
         await self._require_developer(workspace_id, user_id, application_id)
         template = await self.repo.get_template_build(application_id)
@@ -192,7 +233,7 @@ class ApplicationService:
         return SourceResponse.model_validate(record)
 
     async def get_development_context(
-        self, workspace_id: int, user_id: int, application_id: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID
     ) -> ApplicationDevelopmentContext:
         application = await self._require_developer(workspace_id, user_id, application_id)
         template = await self.repo.get_template_build(application_id)
@@ -218,10 +259,10 @@ class ApplicationService:
 
     async def get_development_source(
         self,
-        workspace_id: int,
-        user_id: int,
-        application_id: int,
-        revision_id: int | None,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID,
+        revision_id: UUID | None,
     ) -> bytes:
         application = await self._require_developer(workspace_id, user_id, application_id)
         self._check_base_revision(application, revision_id)
@@ -240,10 +281,10 @@ class ApplicationService:
 
     async def save_development_source(
         self,
-        workspace_id: int,
-        user_id: int,
-        application_id: int,
-        base_revision_id: int | None,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID,
+        base_revision_id: UUID | None,
         source_data: bytes,
         summary: str,
     ) -> ApplicationDraftResponse:
@@ -283,7 +324,7 @@ class ApplicationService:
         )
         await self.repo.add_revision(application, revision)
         toolchain = dict(template.toolchain)
-        await self.repo.enqueue_build(
+        await self._enqueue_build(
             application_id,
             revision.id,
             build_input_hash(record.content_hash, toolchain),
@@ -292,21 +333,21 @@ class ApplicationService:
         return ApplicationDraftResponse.model_validate(revision)
 
     async def get_draft(
-        self, workspace_id: int, user_id: int, application_id: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID
     ) -> ApplicationDraftResponse:
         application = await self._require_developer(workspace_id, user_id, application_id)
         revision = await self._require_revision(application_id, application.draft_revision_id)
         return ApplicationDraftResponse.model_validate(revision)
 
     async def get_draft_revision(
-        self, workspace_id: int, user_id: int, application_id: int, revision_id: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, revision_id: UUID
     ) -> ApplicationDraftResponse:
         await self._require_developer(workspace_id, user_id, application_id)
         revision = await self._require_revision(application_id, revision_id)
         return ApplicationDraftResponse.model_validate(revision)
 
     async def list_draft_revisions(
-        self, workspace_id: int, user_id: int, application_id: int, *, page: int, page_size: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, *, page: int, page_size: int
     ) -> Page[ApplicationDraftResponse]:
         await self._require_developer(workspace_id, user_id, application_id)
         rows, total = await self.repo.list_revisions(
@@ -321,9 +362,9 @@ class ApplicationService:
 
     async def save_draft(
         self,
-        workspace_id: int,
-        user_id: int,
-        application_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID,
         payload: ApplicationDraftSaveRequest,
     ) -> ApplicationDraftResponse:
         application = await self._require_developer(
@@ -376,7 +417,7 @@ class ApplicationService:
         )
         await self.repo.add_revision(application, revision)
         toolchain = dict(template.toolchain)
-        await self.repo.enqueue_build(
+        await self._enqueue_build(
             application_id,
             revision.id,
             build_input_hash(artifact.content_hash, toolchain),
@@ -386,11 +427,11 @@ class ApplicationService:
 
     async def restore_draft(
         self,
-        workspace_id: int,
-        user_id: int,
-        application_id: int,
-        revision_id: int,
-        base_revision_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID,
+        revision_id: UUID,
+        base_revision_id: UUID,
     ) -> ApplicationDraftResponse:
         application = await self._require_developer(
             workspace_id, user_id, application_id, lock=True
@@ -422,7 +463,7 @@ class ApplicationService:
         )
         await self.repo.add_revision(application, revision)
         toolchain = dict(template.toolchain)
-        await self.repo.enqueue_build(
+        await self._enqueue_build(
             application_id,
             revision.id,
             build_input_hash(artifact.content_hash, toolchain),
@@ -431,7 +472,7 @@ class ApplicationService:
         return ApplicationDraftResponse.model_validate(revision)
 
     async def get_runtime(
-        self, workspace_id: int, user_id: int, application_id: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID
     ) -> ApplicationRuntimeResponse:
         await self._require_developer(workspace_id, user_id, application_id)
         runtime = await self.repo.get_runtime(application_id)
@@ -460,7 +501,7 @@ class ApplicationService:
         )
 
     async def get_build(
-        self, workspace_id: int, user_id: int, application_id: int, build_id: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, build_id: UUID
     ) -> ApplicationBuildResponse:
         await self._require_developer(workspace_id, user_id, application_id)
         build = await self.repo.get_build(application_id, build_id)
@@ -471,7 +512,7 @@ class ApplicationService:
         return ApplicationBuildResponse.model_validate(build)
 
     async def retry_build(
-        self, workspace_id: int, user_id: int, application_id: int, build_id: int
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, build_id: UUID
     ) -> ApplicationBuildResponse:
         await self._require_developer(workspace_id, user_id, application_id, lock=True)
         build = await self.repo.get_build(application_id, build_id)
@@ -492,4 +533,5 @@ class ApplicationService:
                 status_code=409,
                 error_code="application_build_not_retryable",
             )
+        self._dispatch_build(retried.id)
         return ApplicationBuildResponse.model_validate(retried)

@@ -15,9 +15,9 @@ class TurnRef:
     主 Agent 召回与回合结束写入时指本轮；子代理继承时指父回合。
     """
 
-    workspace_id: int
-    user_id: int
-    session_id: int
+    workspace_id: UUID
+    user_id: UUID
+    session_id: UUID
     turn_id: UUID
 
 

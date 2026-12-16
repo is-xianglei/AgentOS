@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 from fastapi import Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -15,9 +16,10 @@ from core.errors import AgentException, DatabaseTimeoutError, error_payload
 
 
 async def agent_error_handler(request: Request, exc: AgentException) -> JSONResponse:
+    payload = error_payload(request, exc.message, exc.details, exc.error_code)
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_payload(request, exc.message, exc.details, exc.error_code),
+        content=jsonable_encoder(payload),
     )
 
 

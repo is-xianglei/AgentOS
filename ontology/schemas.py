@@ -1,10 +1,11 @@
-"""本体接口的请求与响应 Schema（字段 snake_case，D11；平台资源 ID 为 int，D12）。
+"""本体接口的请求与响应 Schema（字段 snake_case，D11；平台资源 ID 为 UUID，D12）。
 
 快照里的七类元素形状由前端定义、整份存取，这里按 dict 透传，结构校验在 ontology/snapshot.py。
 """
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -39,14 +40,14 @@ class OntologyUpdateRequest(BaseModel):
 
 
 class OntologyListItem(BaseModel):
-    id: int
+    id: UUID
     name: str
     domain: str
     description: str
     icon: str | None
     status: OntologyStatus
     version: str
-    current_release_id: int | None
+    current_release_id: UUID | None
     current_release_version: str | None
     build_mode: str
     entity_count: int
@@ -67,7 +68,7 @@ class OntologyPage(BaseModel):
 
 
 class OntologyDomainItem(BaseModel):
-    id: int
+    id: UUID
     name: str
     description: str
     ontology_count: int = Field(description="使用该领域的本体数")
@@ -96,7 +97,7 @@ class DomainDeleteResult(BaseModel):
 
 
 class ImportedVersion(BaseModel):
-    id: int
+    id: UUID
     version_number: str
     version_label: str
 
@@ -108,7 +109,7 @@ class OntologyImportResult(BaseModel):
 
 
 class ExportOntologyInfo(BaseModel):
-    id: int
+    id: UUID
     name: str
     domain: str
     description: str
@@ -134,12 +135,12 @@ class OntologyDeleteResult(BaseModel):
 
 
 class TrialRunItem(BaseModel):
-    id: int
-    version_id: int
+    id: UUID
+    version_id: UUID
     revision: int
     snapshot_hash: str
     status: str
-    base_release_id: int | None
+    base_release_id: UUID | None
     dataset_versions: list[dict[str, Any]]
     result: dict[str, Any]
     impact_hash: str | None
@@ -149,13 +150,13 @@ class TrialRunItem(BaseModel):
 
 
 class VersionNodeItem(BaseModel):
-    id: int
+    id: UUID
     version_number: str
     version_label: str
     description: str
-    parent_version_id: int | None
-    base_release_id: int | None
-    promoted_from_id: int | None
+    parent_version_id: UUID | None
+    base_release_id: UUID | None
+    promoted_from_id: UUID | None
     node_kind: str
     lifecycle_status: str
     revision: int
@@ -169,7 +170,7 @@ class VersionNodeItem(BaseModel):
 
 
 class VersionTree(BaseModel):
-    current_release_id: int | None
+    current_release_id: UUID | None
     current_release_number: str | None
     current_release_version: str | None
     versions: list[VersionNodeItem]
@@ -181,13 +182,13 @@ class DraftCreateRequest(BaseModel):
     recovery_mode: Literal["current_release_trial"] | None = Field(
         default=None, description="从历史发布恢复：草稿以当前发布作验证基线"
     )
-    expected_current_release_id: int | None = Field(
+    expected_current_release_id: UUID | None = Field(
         default=None, description="恢复模式必填：客户端确认过的当前发布 ID"
     )
 
 
 class VersionDeleteResult(BaseModel):
-    id: int
+    id: UUID
     version_number: str
 
 
@@ -195,11 +196,11 @@ class VersionDeleteResult(BaseModel):
 
 
 class OntologyWorkspace(BaseModel):
-    id: int
+    id: UUID
     name: str
     description: str
     version: str
-    version_id: int
+    version_id: UUID
     revision: str
     workspace_mode: WorkspaceMode
     editable: bool
@@ -244,7 +245,7 @@ class MappingWorkspace(BaseModel):
     link_mappings: list[Element]
     sentinels: list[Element]
     revision: str
-    version_id: int
+    version_id: UUID
     version_number: str
     workspace_mode: WorkspaceMode
     editable: bool
@@ -257,12 +258,12 @@ class CanvasPosition(BaseModel):
 
 
 class CanvasLayoutSaveRequest(BaseModel):
-    version_id: int | None = None
+    version_id: UUID | None = None
     positions: dict[str, CanvasPosition]
 
 
 class CanvasLayoutSaveResult(BaseModel):
-    version_id: int
+    version_id: UUID
     positions: dict[str, Any]
 
 
@@ -301,8 +302,8 @@ class VersionSemantic(BaseModel):
 
 
 class BusinessModelSnapshot(BaseModel):
-    session_id: int | None
-    ontology_id: int
+    session_id: UUID | None
+    ontology_id: UUID
     version: int
     updated_at: str | None
     canvas: dict[str, Any]

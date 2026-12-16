@@ -210,7 +210,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "overview", "runtime_summary", "catalog", "list_objects", "list_links",
             "instance_stats", "instance_facts", "instance_as_of", "pending_actions", "autonomy",
             "sentinels", "object_set_aggregates", "sentinel_notifications",
-            "sentinel_cdc_status", "sentinel_firings", "recent_facts", "action_logs", "graph",
+            "sentinel_firings", "recent_facts", "action_logs", "graph",
             "graph_neighbors", "graph_path", "graph_degree", "graph_top_nodes", "graph_ask",
             "network_overview", "network_graph", "network_instance", "network_paths",
             "network_impact",

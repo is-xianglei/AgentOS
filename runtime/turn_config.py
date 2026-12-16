@@ -7,6 +7,7 @@ configure_turn 负责读配置（读取操作）与解析模型，TurnConfigurat
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,12 +58,12 @@ class TurnConfiguration:
       只有默认 Agent 的 Team 会话才有。
     """
 
-    agent_id: int | None
+    agent_id: UUID | None
     profile: ToolProfile
     principal_name: str
     agent_prompt: str | None
     agent_model_name: str | None
-    skill_ids: tuple[int, ...] | None
+    skill_ids: tuple[UUID, ...] | None
     allowed_skill_names: frozenset[str] | None
     delegate_catalog: str | None
     tools: ToolSet
@@ -74,7 +75,7 @@ class TurnConfiguration:
     compact_threshold: int | None
     database_model: bool
     context_kind: str | None = None
-    context_id: int | None = None
+    context_id: UUID | None = None
     context_prompt: str | None = None
     team_roster: str | None = None
 
@@ -92,7 +93,7 @@ class TurnConfiguration:
         compact_threshold: int | None = None,
         database_model: bool = False,
         context_kind: str | None = None,
-        context_id: int | None = None,
+        context_id: UUID | None = None,
         context_state: dict[str, Any] | None = None,
         team_roster: str | None = None,
     ) -> TurnConfiguration:
@@ -135,7 +136,7 @@ class TurnConfiguration:
         compact_threshold: int | None = None,
         database_model: bool = False,
         context_kind: str | None = None,
-        context_id: int | None = None,
+        context_id: UUID | None = None,
         context_state: dict[str, Any] | None = None,
     ) -> TurnConfiguration:
         """绑定自建 Agent 的会话：工具与 Skill 以 Agent 配置为准，不能再委派（委派深度为 1）。"""
@@ -171,7 +172,7 @@ class TurnConfiguration:
         compact_threshold: int | None,
         database_model: bool,
         context_kind: str | None = None,
-        context_id: int | None = None,
+        context_id: UUID | None = None,
         context_state: dict[str, Any] | None = None,
         team_roster: str | None,
     ) -> TurnConfiguration:
@@ -314,8 +315,8 @@ async def configure_turn(
     db: AsyncSession,
     session: SessionView,
     *,
-    user_id: int | None,
-    workspace_id: int | None,
+    user_id: UUID | None,
+    workspace_id: UUID | None,
     models: ModelResolver,
     tools: ToolSet,
     subagents: SubAgentLauncher | None,
@@ -333,15 +334,14 @@ async def configure_turn(
     也不改压缩模型与阈值，但 Agent 绑定、委派目录与工具边界照常计算。
     resolved 是后台执行体本回合解析出的作用域工具；None 表示只用平台工具（请求路径不解析）。
     """
-    session_agent_id = getattr(session, "agent_id", None)
-    if session_agent_id is not None and workspace_id is None:
+    if session.agent_id is not None and workspace_id is None:
         raise AgentException.message("缺少可信工作区上下文")
     source = await read_turn_config(
         db,
-        getattr(session, "id", 0),
+        session.id,
         workspace_id,
-        session_agent_id,
-        getattr(session, "team_definition_id", None),
+        session.agent_id,
+        session.team_definition_id,
     )
     compact_model: ResolvedModel | None = None
     compact_threshold: int | None = None

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,16 +27,16 @@ class TurnConfigSource:
     delegate_catalog: tuple[DelegateCatalogEntry, ...]
     roster: tuple[tuple[str, str], ...] | None
     context_kind: str | None = None
-    context_id: int | None = None
+    context_id: UUID | None = None
     context_state: dict[str, Any] = field(default_factory=dict)
 
 
 async def read_turn_config(
     db: AsyncSession,
-    session_id: int,
-    workspace_id: int | None,
-    agent_id: int | None,
-    team_definition_id: int | None,
+    session_id: UUID,
+    workspace_id: UUID | None,
+    agent_id: UUID | None,
+    team_definition_id: UUID | None,
 ) -> TurnConfigSource:
     """读取操作：会话绑定的 Agent 运行配置，或（默认 Agent）可委派目录与 Team 名单，以及当前 active 上下文。
 
@@ -65,7 +66,7 @@ async def read_turn_config(
     )
 
 
-async def read_context_kind(db: AsyncSession, session_id: int) -> str | None:
+async def read_context_kind(db: AsyncSession, session_id: UUID) -> str | None:
     """读取会话当前激活的上下文类型，供请求路径校验上下文工具入参。"""
     context = await active_context(db, session_id) if session_id else None
     return context.kind if context is not None else None

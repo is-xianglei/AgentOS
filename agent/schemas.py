@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
-
-PositiveId = Annotated[int, Field(gt=0)]
 
 
 class _AgentFields(BaseModel):
@@ -36,8 +35,8 @@ class _AgentFields(BaseModel):
 
 
 class AgentCreateRequest(_AgentFields):
-    tool_ids: list[PositiveId] = Field(default_factory=list, description="绑定工具ID")
-    skill_ids: list[PositiveId] = Field(default_factory=list, description="绑定Skill ID")
+    tool_ids: list[UUID] = Field(default_factory=list, description="绑定工具ID")
+    skill_ids: list[UUID] = Field(default_factory=list, description="绑定Skill ID")
 
 
 class AgentUpdateRequest(BaseModel):
@@ -79,19 +78,19 @@ class AgentUpdateRequest(BaseModel):
 
 
 class AgentToolBindingsRequest(BaseModel):
-    tool_ids: list[PositiveId] = Field(default_factory=list, description="工具ID全集")
+    tool_ids: list[UUID] = Field(default_factory=list, description="工具ID全集")
 
     model_config = {"extra": "forbid"}
 
 
 class AgentSkillBindingsRequest(BaseModel):
-    skill_ids: list[PositiveId] = Field(default_factory=list, description="Skill ID全集")
+    skill_ids: list[UUID] = Field(default_factory=list, description="Skill ID全集")
 
     model_config = {"extra": "forbid"}
 
 
 class AgentMcpBindingItem(BaseModel):
-    server_id: PositiveId = Field(description="MCP server ID，只能是本工作区已启用的共享 server")
+    server_id: UUID = Field(description="MCP server ID，只能是本工作区已启用的共享 server")
     tool_names: list[Annotated[str, Field(min_length=1)]] | None = Field(
         default=None,
         description="MCP 原名白名单；null 表示该 server 的全部工具，不允许空列表",
@@ -110,7 +109,7 @@ class AgentMcpBindingsRequest(BaseModel):
 
 
 class AgentMcpBindingResponse(BaseModel):
-    server_id: int = Field(description="MCP server ID")
+    server_id: UUID = Field(description="MCP server ID")
     tool_names: list[str] | None = Field(
         default=None,
         description="MCP 原名白名单，null 表示该 server 的全部工具",
@@ -118,16 +117,16 @@ class AgentMcpBindingResponse(BaseModel):
 
 
 class AgentResponse(BaseModel):
-    id: int = Field(description="Agent ID")
-    workspace_id: int = Field(description="所属工作区ID")
+    id: UUID = Field(description="Agent ID")
+    workspace_id: UUID = Field(description="所属工作区ID")
     name: str = Field(description="Agent名称")
     description: str | None = Field(default=None, description="Agent描述")
     system_prompt: str = Field(description="系统提示词")
     model_name: str | None = Field(default=None, description="模型名称")
     is_enabled: bool = Field(description="是否启用")
-    created_by_user_id: int = Field(description="创建者用户ID")
-    tool_ids: list[int] = Field(default_factory=list, description="绑定工具ID")
-    skill_ids: list[int] = Field(default_factory=list, description="绑定Skill ID")
+    created_by_user_id: UUID = Field(description="创建者用户ID")
+    tool_ids: list[UUID] = Field(default_factory=list, description="绑定工具ID")
+    skill_ids: list[UUID] = Field(default_factory=list, description="绑定Skill ID")
     mcp_servers: list[AgentMcpBindingResponse] = Field(
         default_factory=list,
         description="绑定的 MCP server 与工具白名单，按 server_id 排序",

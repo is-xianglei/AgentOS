@@ -16,9 +16,9 @@ from core.errors import AgentException
 
 @dataclass(frozen=True)
 class ArtifactView:
-    id: str
-    workspace_id: int
-    owner_user_id: int
+    id: UUID
+    workspace_id: UUID
+    owner_user_id: UUID
     filename: str
     content_type: str
     size: int
@@ -49,8 +49,8 @@ class ArtifactService:
     async def find_by_content(
         self,
         *,
-        workspace_id: int,
-        owner_user_id: int,
+        workspace_id: UUID,
+        owner_user_id: UUID,
         sha256: str,
         size: int,
         lock_for_upload: bool = False,
@@ -77,9 +77,9 @@ class ArtifactService:
     async def create(
         self,
         *,
-        artifact_id: str,
-        workspace_id: int,
-        owner_user_id: int,
+        artifact_id: UUID,
+        workspace_id: UUID,
+        owner_user_id: UUID,
         filename: str,
         content_type: str,
         size: int,
@@ -100,17 +100,10 @@ class ArtifactService:
 
     async def require_readable(
         self,
-        artifact_id: str,
-        workspace_id: int,
-        user_id: int,
+        artifact_id: UUID,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> ArtifactView:
-        try:
-            UUID(artifact_id)
-        except (TypeError, ValueError):
-            raise AgentException.message(
-                "附件不存在或无权访问",
-                status_code=404,
-            ) from None
         record = await self.repo.get(artifact_id)
         if (
             record is None
@@ -122,20 +115,11 @@ class ArtifactService:
 
     async def require_message_references(
         self,
-        artifact_ids: list[str],
-        workspace_id: int,
-        user_id: int,
+        artifact_ids: list[UUID],
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> tuple[ArtifactView, ...]:
         """校验发言引用的附件，并按请求顺序返回其元数据。"""
-        for artifact_id in artifact_ids:
-            try:
-                UUID(artifact_id)
-            except (TypeError, ValueError):
-                raise AgentException.message(
-                    "附件不存在或无权访问",
-                    status_code=404,
-                ) from None
-
         records = await self.repo.get_many(artifact_ids)
         references: list[ArtifactView] = []
         for artifact_id in artifact_ids:
@@ -151,9 +135,9 @@ class ArtifactService:
 
     async def require_submission_references(
         self,
-        artifact_ids: list[str],
-        workspace_id: int,
-        user_id: int,
+        artifact_ids: list[UUID],
+        workspace_id: UUID,
+        user_id: UUID,
         references: tuple[ArtifactView, ...] | None = None,
     ) -> tuple[ArtifactView, ...]:
         """准入时检查本条发言的附件数量、归属及图片大小。"""

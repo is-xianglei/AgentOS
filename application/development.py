@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from uuid import UUID, uuid4
+from uuid import UUID, uuid7
 
 from harness.app.sandbox import SandboxConfig
 from harness.app.sandbox_port import SandboxDriver
@@ -58,8 +58,8 @@ async def prepare_development(
     driver: SandboxDriver,
     config: SandboxConfig,
     *,
-    application_id: int,
-    workspace_id: int,
+    application_id: UUID,
+    workspace_id: UUID,
     token: UUID,
     ref: SandboxRef | None,
     command_id: UUID | None,
@@ -143,7 +143,7 @@ async def _run_step(
 ) -> None:
     """用命令助手限制构建时长和日志大小，避免把项目的任意输出完整载入后端。"""
     spec = CommandSpec(
-        command_id=uuid4(),
+        command_id=uuid7(),
         script=script,
         cwd=APPLICATION_DIRECTORY,
         run_as=SandboxUser.AGENT,
@@ -227,7 +227,7 @@ async def _ensure_vite(
             await driver.stop_command(ref, command_id, reason="requested")
 
     spec = CommandSpec(
-        command_id=uuid4(),
+        command_id=uuid7(),
         script="deno task dev",
         cwd=APPLICATION_DIRECTORY,
         run_as=SandboxUser.AGENT,

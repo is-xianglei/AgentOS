@@ -25,7 +25,7 @@ class WorkflowTurnStart:
     members: dict[str, ParentCallState]
 
 
-async def load_workflow_turn(db: AsyncSession, session_id: int, turn_id: UUID) -> WorkflowTurnStart:
+async def load_workflow_turn(db: AsyncSession, session_id: UUID, turn_id: UUID) -> WorkflowTurnStart:
     """读取操作：执行体的现场。轮次不属于该会话时按不存在处理。"""
     sessions = SessionService(db)
     session = await sessions.get_required(session_id)
@@ -45,10 +45,10 @@ async def load_workflow_turn(db: AsyncSession, session_id: int, turn_id: UUID) -
 
 async def freeze_workflow_plan(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
-    workflow_id: int,
-    workspace_id: int,
+    workflow_id: UUID,
+    workspace_id: UUID,
 ) -> WorkflowPlan:
     """冻结本回合的编排计划（已冻结过时原样返回），阶段推进到 tools：之后的成员是子运行。"""
     plan = await WorkflowService(db).freeze_turn_plan(session_id, turn_id, workflow_id, workspace_id)
@@ -56,12 +56,12 @@ async def freeze_workflow_plan(
     return plan
 
 
-async def record_workflow_route(db: AsyncSession, turn_id: UUID, agent_id: int) -> None:
+async def record_workflow_route(db: AsyncSession, turn_id: UUID, agent_id: UUID) -> None:
     """智能路由的决策落库（模型调用在脚本之外）。"""
     await WorkflowService(db).record_route(turn_id, agent_id)
 
 
-async def record_workflow_merge(db: AsyncSession, turn_id: UUID, agent_ids: tuple[int, ...]) -> None:
+async def record_workflow_merge(db: AsyncSession, turn_id: UUID, agent_ids: tuple[UUID, ...]) -> None:
     """并行汇总的输入（参与汇总的成员）落库，之后才在脚本之外调汇总模型。"""
     await WorkflowService(db).record_merge_inputs(turn_id, agent_ids)
 
@@ -73,7 +73,7 @@ async def checkpoint_workflow(db: AsyncSession, turn_id: UUID, stream_offset: in
 
 async def complete_workflow_turn(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     final: AssistantReply,
     stream_offset: int | None = None,
@@ -85,7 +85,7 @@ async def complete_workflow_turn(
 
 
 async def end_workflow_turn(
-    db: AsyncSession, session_id: int, turn_id: UUID, end_reason: str
+    db: AsyncSession, session_id: UUID, turn_id: UUID, end_reason: str
 ) -> tuple[WakeHint, ...]:
     """终态操作：回合失败（failed）或转需要人工处理（needs_attention）；有未消费输入时建后继回合。"""
     return await SessionService(db).end_workflow_turn(session_id, turn_id, end_reason)

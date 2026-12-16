@@ -7,7 +7,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from harness.app.ports import ModelClient
@@ -15,6 +15,7 @@ from harness.domain.messages import UserMessage
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryItemRecord
 from memory.repository import MemoryCatalogEntry, MemoryRepository
+from memory.schemas import MemoryReference
 from memory.service import MEMORY_BODY_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService
@@ -52,7 +53,7 @@ class ExtractedMemory(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=500)
     body: str = Field(min_length=1)
-    source_message_ids: list[int] = Field(min_length=1, max_length=10)
+    source_message_ids: list[MemoryReference] = Field(min_length=1, max_length=10)
     supersedes_existing: bool = Field(
         default=False,
         description=(
@@ -84,9 +85,7 @@ class ExtractedMemory(BaseModel):
 
     @field_validator("source_message_ids")
     @classmethod
-    def validate_source_message_ids(cls, value: list[int]) -> list[int]:
-        if any(message_id <= 0 for message_id in value):
-            raise ValueError("来源消息ID必须为正整数")
+    def validate_source_message_ids(cls, value: list[UUID]) -> list[UUID]:
         if len(value) != len(set(value)):
             raise ValueError("来源消息ID不能重复")
         return value
@@ -124,12 +123,12 @@ class MemoryExtractionResult(BaseModel):
 class ExtractionMessage:
     """发给 Extractor 的脱敏消息投影。"""
 
-    id: int
+    id: UUID
     role: str
     content: str
 
-    def to_dict(self) -> dict[str, int | str]:
-        return {"id": self.id, "role": self.role, "content": self.content}
+    def to_dict(self) -> dict[str, str]:
+        return {"id": str(self.id), "role": self.role, "content": self.content}
 
 
 @dataclass(frozen=True)
@@ -137,11 +136,11 @@ class PreparedMemoryExtraction:
     """关闭读取事务后仍可安全使用的提取输入。"""
 
     job_id: UUID
-    space_id: int
-    session_id: int
+    space_id: UUID
+    session_id: UUID
     turn_id: UUID
-    user_id: int
-    workspace_id: int
+    user_id: UUID
+    workspace_id: UUID
     model: str
     prompt_version: str
     mode: str
@@ -159,13 +158,13 @@ class ExtractionSource:
     """
 
     job_id: UUID
-    space_id: int
-    session_id: int
+    space_id: UUID
+    session_id: UUID
     turn_id: UUID
-    user_id: int
-    workspace_id: int
+    user_id: UUID
+    workspace_id: UUID
     job_model: str | None
-    provider_id: str | None
+    provider_id: UUID | None
     prompt_version: str
     mode: str
     catalog_version: int
@@ -205,21 +204,21 @@ class MemoryApplyResult:
     供人工排查规则 6 的保守拒绝，禁止携带 Memory 正文或对话内容。
     """
 
-    created_ids: tuple[int, ...]
-    updated_ids: tuple[int, ...]
-    unchanged_ids: tuple[int, ...]
+    created_ids: tuple[UUID, ...]
+    updated_ids: tuple[UUID, ...]
+    unchanged_ids: tuple[UUID, ...]
     rejected_count: int
     catalog_version: int
     mode: str = "active"
-    superseded_ids: tuple[int, ...] = ()
+    superseded_ids: tuple[UUID, ...] = ()
     rejected_candidates: tuple[dict[str, str], ...] = ()
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "created_memory_ids": list(self.created_ids),
-            "updated_memory_ids": list(self.updated_ids),
-            "unchanged_memory_ids": list(self.unchanged_ids),
-            "superseded_memory_ids": list(self.superseded_ids),
+            "created_memory_ids": [str(memory_id) for memory_id in self.created_ids],
+            "updated_memory_ids": [str(memory_id) for memory_id in self.updated_ids],
+            "unchanged_memory_ids": [str(memory_id) for memory_id in self.unchanged_ids],
+            "superseded_memory_ids": [str(memory_id) for memory_id in self.superseded_ids],
             "rejected_count": self.rejected_count,
             "rejected_candidates": [dict(entry) for entry in self.rejected_candidates],
             "catalog_version": self.catalog_version,
@@ -238,7 +237,7 @@ class MemoryExtractionFailure(Exception):
 class MemoryExtractionService:
     """读取提取来源，并应用严格校验后的候选；调用 Extractor 在动作层（memory/jobs/actions.py）。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
@@ -256,34 +255,35 @@ class MemoryExtractionService:
         turn = await sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
-        self._validate_job_scope(job.space_id, session, turn)
+        completed_id = self._require_completed_message(session, turn)
 
         messages = await sessions.list_messages_for_extraction(
             session.id,
-            through_message_id=turn.completed_message_id,
-            required_message_ids=(turn.started_message_id, turn.completed_message_id),
+            through_message_id=completed_id,
+            required_message_ids=(turn.started_message_id, completed_id),
             limit=settings.memory_extractor_max_messages,
         )
-        required_ids = {turn.started_message_id, turn.completed_message_id}
-        if not required_ids.issubset({message.id for message in messages}):
+        required_ids = {turn.started_message_id, completed_id}
+        boundary_messages = {
+            message.id: message for message in messages if message.id in required_ids
+        }
+        if not required_ids.issubset(boundary_messages):
             raise MemoryExtractionFailure(
                 "source_boundary_missing",
                 "提取窗口缺少当前轮次起止消息",
                 retryable=False,
             )
+        completed_sequence = boundary_messages[completed_id].sequence
         for message in messages:
-            if message.session_id != session.id or message.id > turn.completed_message_id:
+            if message.session_id != session.id or message.sequence > completed_sequence:
                 raise MemoryExtractionFailure(
                     "source_scope_invalid", "来源消息越界", retryable=False
                 )
         # 起止消息必须属于当前轮次，且分别是用户请求和助手终答。
-        boundary_messages = {
-            message.id: message for message in messages if message.id in required_ids
-        }
         if (
             any(message.turn_id != turn.id for message in boundary_messages.values())
             or boundary_messages[turn.started_message_id].role != "user"
-            or boundary_messages[turn.completed_message_id].role != "assistant"
+            or boundary_messages[completed_id].role != "assistant"
         ):
             raise MemoryExtractionFailure(
                 "source_turn_invalid", "轮次边界消息归属无效", retryable=False
@@ -301,6 +301,7 @@ class MemoryExtractionService:
         if len(catalog.entries) > MEMORY_CATALOG_MAX_ITEMS:
             raise MemoryExtractionFailure("catalog_full", "Memory Catalog已满", retryable=False)
 
+        provider_id = job.payload.get("model_provider_id")
         return ExtractionSource(
             job_id=job.id,
             space_id=job.space_id,
@@ -309,7 +310,7 @@ class MemoryExtractionService:
             user_id=turn.user_id,
             workspace_id=turn.workspace_id,
             job_model=job.model,
-            provider_id=(job.payload or {}).get("model_provider_id"),
+            provider_id=UUID(provider_id) if provider_id else None,
             prompt_version=job.prompt_version or settings.memory_extractor_prompt_version,
             mode=(job.payload or {}).get("mode", "active"),
             catalog_version=catalog.catalog_version,
@@ -333,14 +334,14 @@ class MemoryExtractionService:
         turn = await sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
-        self._validate_job_scope(job.space_id, session, turn)
+        completed_id = self._require_completed_message(session, turn)
         messages = await sessions.list_messages_for_extraction(
             session.id,
-            through_message_id=turn.completed_message_id,
-            required_message_ids=(turn.started_message_id, turn.completed_message_id),
+            through_message_id=completed_id,
+            required_message_ids=(turn.started_message_id, completed_id),
             limit=settings.memory_extractor_max_messages,
         )
-        required_ids = {turn.started_message_id, turn.completed_message_id}
+        required_ids = {turn.started_message_id, completed_id}
         raw_messages_by_id = {message.id: message for message in messages}
         if not required_ids.issubset(raw_messages_by_id):
             raise MemoryExtractionFailure(
@@ -351,7 +352,7 @@ class MemoryExtractionService:
         if (
             any(raw_messages_by_id[message_id].turn_id != turn.id for message_id in required_ids)
             or raw_messages_by_id[turn.started_message_id].role != "user"
-            or raw_messages_by_id[turn.completed_message_id].role != "assistant"
+            or raw_messages_by_id[completed_id].role != "assistant"
         ):
             raise MemoryExtractionFailure(
                 "source_turn_invalid",
@@ -392,10 +393,10 @@ class MemoryExtractionService:
             turn.user_id,
             space.id,
         )
-        created_ids: list[int] = []
-        updated_ids: list[int] = []
-        unchanged_ids: list[int] = []
-        superseded_ids: list[int] = []
+        created_ids: list[UUID] = []
+        updated_ids: list[UUID] = []
+        unchanged_ids: list[UUID] = []
+        superseded_ids: list[UUID] = []
         catalog_changed = False
 
         for candidate in accepted:
@@ -565,11 +566,11 @@ class MemoryExtractionService:
         )
 
     @staticmethod
-    def _validate_job_scope(
-        space_id: int,
+    def _require_completed_message(
         session: SessionRecord,
         turn: SessionTurnRecord,
-    ) -> None:
+    ) -> UUID:
+        """校验提取窗口对应的会话和轮次，取已完成轮次的终答消息 ID。"""
         if (
             turn.status != "completed"
             or turn.completed_message_id is None
@@ -582,8 +583,7 @@ class MemoryExtractionService:
                 "Job、会话和轮次归属不一致",
                 retryable=False,
             )
-        if space_id <= 0:
-            raise MemoryExtractionFailure("space_scope_invalid", "Job目标空间无效", retryable=False)
+        return turn.completed_message_id
 
     @staticmethod
     def _project_message(message: SessionMessage) -> ExtractionMessage:
@@ -618,7 +618,7 @@ class MemoryExtractionService:
     @staticmethod
     def _limit_message_chars(
         messages: tuple[ExtractionMessage, ...],
-        required_ids: set[int],
+        required_ids: set[UUID],
     ) -> tuple[ExtractionMessage, ...]:
         """按字符预算裁剪消息窗口，当前轮次的起止消息必定保留。"""
         limit = settings.memory_extractor_max_chars
@@ -630,7 +630,7 @@ class MemoryExtractionService:
 
         # 必选消息平分预算，超出部分从开头截断。
         required_budget = max(1, limit // max(1, len(required)))
-        selected: dict[int, ExtractionMessage] = {}
+        selected: dict[UUID, ExtractionMessage] = {}
         for message in required:
             truncated = MemoryExtractionService._truncate_text(message.content, required_budget)
             selected[message.id] = ExtractionMessage(message.id, message.role, truncated)
@@ -645,8 +645,8 @@ class MemoryExtractionService:
                 continue
             selected[message.id] = message
             used += len(message.content)
-        # 按消息 ID 升序返回，恢复对话的原始顺序。
-        return tuple(selected[message_id] for message_id in sorted(selected))
+        # 沿用会话域按 sequence 读取的消息顺序。
+        return tuple(selected[message.id] for message in messages if message.id in selected)
 
     @staticmethod
     def _classify_candidate(

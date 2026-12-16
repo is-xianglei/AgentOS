@@ -219,7 +219,7 @@ class SubRunState:
 
     sub_run_id: str
     parent_id: str
-    agent_id: int | None
+    agent_id: str | None
     agent_name: str
     task: str | None = None
     in_turn: bool = True
@@ -300,10 +300,10 @@ class SubRunState:
 
 @dataclass(frozen=True)
 class TurnState:
-    """客户端渲染一个 turn 所需的全部状态,结构见模块 docstring。"""
+    """折叠已序列化的事件，保留线路格式中的字符串标识。"""
 
     turn_id: str | None = None
-    session_id: int | None = None
+    session_id: str | None = None
     status: str | None = None
     cancelled: bool = False
     attempt: int = 0

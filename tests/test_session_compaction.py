@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid7
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -101,7 +101,7 @@ async def compaction_http(
     compaction_db: AsyncSession, monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[CompactionHttp]:
     db = compaction_db
-    suffix = uuid4().hex
+    suffix = uuid7().hex
     user = UserRecord(email=f"{suffix}@example.test", username=suffix, password="unused")
     db.add(user)
     await db.flush()
@@ -123,7 +123,7 @@ async def compaction_http(
         instruction="已冻结的记忆目录。", message_prefix="已冻结的召回正文。",
     )
     call_tool = AsyncMock()
-    ref = McpToolRef(1, "preview", 1, "lookup", "preview_lookup", "test-sha")
+    ref = McpToolRef(uuid7(), "preview", 1, "lookup", "preview_lookup", "test-sha")
     policy = ToolPolicy(ref.model_name, "mcp", frozenset({"lead"}), frozenset({"lead"}))
     tool = McpTool(
         ref=ref,
@@ -147,7 +147,7 @@ async def compaction_http(
     async def current_user() -> UserRecord:
         return user
 
-    async def workspace_id() -> int:
+    async def workspace_id() -> UUID:
         return workspace.id
 
     async def database() -> AsyncIterator[AsyncSession]:
@@ -172,7 +172,7 @@ async def test_compact_persists_summary_for_next_turn(compaction_http: Compactio
     session_id = case.session.id
     original = UserMessage(text="讨论客户档案和跟进计划。" * 40).to_content()
     history = await service.add_message(session_id, "user", original)
-    old_turn = await service.repo.insert_queued_turn(uuid4(), case.session, history.id, "user")
+    old_turn = await service.repo.insert_queued_turn(case.session, history.id, "user")
     await service.repo.bind_message_to_turn(history, old_turn.id)
     await service.repo.update_turn_status(old_turn, "failed")
     skill = SkillRecord(
@@ -195,6 +195,7 @@ async def test_compact_persists_summary_for_next_turn(compaction_http: Compactio
     )
     case.models.for_session.assert_awaited_once()
     assert case.models.for_session.await_args.args[-1] == "agent"
+    assert case.session.workspace_id is not None and case.session.user_id is not None
     identity = ToolScope(workspace_id=case.session.workspace_id, user_id=case.session.user_id)
     case.scope.list_tools.assert_awaited_once_with(case.db, identity)
     turn_ref = TurnRef(case.session.workspace_id, case.session.user_id, session_id, old_turn.id)
@@ -232,7 +233,7 @@ async def test_compact_persists_summary_for_next_turn(compaction_http: Compactio
 
     new_content = UserMessage(text="继续跟进").to_content()
     message = await service.add_message(session_id, "user", new_content)
-    turn = await service.repo.insert_queued_turn(uuid4(), case.session, message.id, "user")
+    turn = await service.repo.insert_queued_turn(case.session, message.id, "user")
     await service.repo.bind_message_to_turn(message, turn.id)
     context = await service.turn_context(turn.id, None)
     assert context.history == snapshot.messages
@@ -244,7 +245,7 @@ async def test_compact_rejects_turn_awaiting_interaction(compaction_http: Compac
     case = compaction_http
     service = SessionService(case.db)
     message = await service.add_message(case.session.id, "user", "需要人工确认")
-    turn = await service.repo.insert_queued_turn(uuid4(), case.session, message.id, "user")
+    turn = await service.repo.insert_queued_turn(case.session, message.id, "user")
     await service.repo.bind_message_to_turn(message, turn.id)
     await service.suspend_turn(case.session.id, turn.id)
 

@@ -4,6 +4,7 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -135,7 +136,7 @@ class WorkspaceService:
                 "conflict", "其他会话已修改该草稿，请刷新后再保存", {"current_revision": current}
             )
 
-    async def _validate_mapping_datasets(self, workspace_id: int, snapshot: Mapping[str, Any]) -> None:
+    async def _validate_mapping_datasets(self, workspace_id: UUID, snapshot: Mapping[str, Any]) -> None:
         from ontology.gates import mapping_dataset_ids
 
         ids = mapping_dataset_ids(snapshot)
@@ -175,7 +176,7 @@ class WorkspaceService:
         document_title: str,
         document_md: str,
         canvas: dict[str, Any] | None,
-        session_id: int | None,
+        session_id: UUID | None,
     ) -> int:
         previous = dict(version.semantic or {})
         next_canvas = canvas if canvas is not None else previous.get("canvas")
@@ -188,7 +189,7 @@ class WorkspaceService:
             "canvas": next_canvas,
             "canvas_fingerprint": snap.sha256_text(snap.canonical_json(next_canvas or {})),
             "semantic_revision": revision,
-            "source_session_id": session_id,
+            "source_session_id": str(session_id) if session_id is not None else None,
             "structure_hash": version.snapshot_hash,
             "updated_at": iso(utc_now()),
         }
@@ -202,7 +203,7 @@ class WorkspaceService:
         document_title: str,
         document_md: str,
         canvas: dict[str, Any],
-        session_id: int,
+        session_id: UUID,
     ) -> None:
         """应用到调用方已加锁的草稿，语义层锚定本次写入后的结构指纹。"""
         await self._commit_snapshot(version, candidate)
@@ -211,7 +212,7 @@ class WorkspaceService:
         await self.db.flush()
 
     async def save(
-        self, workspace_id: int, ontology_id: int, version_id: int, payload: WorkspaceSaveRequest
+        self, workspace_id: UUID, ontology_id: UUID, version_id: UUID, payload: WorkspaceSaveRequest
     ) -> OntologyWorkspace:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
         version = await self.ontologies.get_version(ontology, version_id, for_update=True)
@@ -237,7 +238,7 @@ class WorkspaceService:
         return await self.workspace(ontology, version)
 
     async def save_mappings(
-        self, workspace_id: int, ontology_id: int, version_id: int, payload: MappingSaveRequest
+        self, workspace_id: UUID, ontology_id: UUID, version_id: UUID, payload: MappingSaveRequest
     ) -> MappingWorkspace:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
         version = await self.ontologies.get_version(ontology, version_id, for_update=True)
@@ -264,7 +265,7 @@ class WorkspaceService:
         )
 
     async def save_layout(
-        self, workspace_id: int, ontology_id: int, payload: CanvasLayoutSaveRequest
+        self, workspace_id: UUID, ontology_id: UUID, payload: CanvasLayoutSaveRequest
     ) -> CanvasLayoutSaveResult:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         if payload.version_id is not None:
@@ -284,7 +285,7 @@ class WorkspaceService:
         await self.db.flush()
         return CanvasLayoutSaveResult(version_id=version.id, positions=layout)
 
-    async def semantic(self, workspace_id: int, ontology_id: int, version_id: int) -> VersionSemantic:
+    async def semantic(self, workspace_id: UUID, ontology_id: UUID, version_id: UUID) -> VersionSemantic:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         version = await self.ontologies.get_version(ontology, version_id)
         semantic = dict(version.semantic) if version.semantic else None
@@ -309,7 +310,7 @@ class WorkspaceService:
             issues=[SemanticIssue(**item) for item in issues],
         )
 
-    async def business_model(self, workspace_id: int, ontology_id: int) -> BusinessModelSnapshot | None:
+    async def business_model(self, workspace_id: UUID, ontology_id: UUID) -> BusinessModelSnapshot | None:
         """从本体各版本的语义层中取最后一次写入的业务画布。
 
         分草稿时语义层会原样带过去，同一时刻的多份取较新的版本。
@@ -341,7 +342,7 @@ class WorkspaceService:
         )
 
     async def sentinel_export(
-        self, workspace_id: int, ontology_id: int, sentinel_id: str
+        self, workspace_id: UUID, ontology_id: UUID, sentinel_id: str
     ) -> dict[str, Any]:
         """哨兵 Skill 导出的素材：定义叠加运行态、引用元素的名称、业务文档。zip 在动作层打包。"""
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
@@ -380,7 +381,7 @@ class WorkspaceService:
 # ====================================================================== 脚本
 
 
-async def read_current_workspace(db: AsyncSession, workspace_id: int, ontology_id: int) -> OntologyWorkspace:
+async def read_current_workspace(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> OntologyWorkspace:
     service = WorkspaceService(db)
     ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
     release = await service.ontologies.require_release(ontology)
@@ -388,7 +389,7 @@ async def read_current_workspace(db: AsyncSession, workspace_id: int, ontology_i
 
 
 async def read_version_workspace(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID
 ) -> OntologyWorkspace:
     service = WorkspaceService(db)
     ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
@@ -397,50 +398,50 @@ async def read_version_workspace(
 
 
 async def save_version_workspace(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int, payload: WorkspaceSaveRequest
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID, payload: WorkspaceSaveRequest
 ) -> OntologyWorkspace:
     return await WorkspaceService(db).save(workspace_id, ontology_id, version_id, payload)
 
 
 async def save_mappings(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int, payload: MappingSaveRequest
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID, payload: MappingSaveRequest
 ) -> MappingWorkspace:
     return await WorkspaceService(db).save_mappings(workspace_id, ontology_id, version_id, payload)
 
 
 async def save_layout(
-    db: AsyncSession, workspace_id: int, ontology_id: int, payload: CanvasLayoutSaveRequest
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, payload: CanvasLayoutSaveRequest
 ) -> CanvasLayoutSaveResult:
     return await WorkspaceService(db).save_layout(workspace_id, ontology_id, payload)
 
 
 async def read_version_semantic(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID
 ) -> VersionSemantic:
     return await WorkspaceService(db).semantic(workspace_id, ontology_id, version_id)
 
 
 async def read_business_model(
-    db: AsyncSession, workspace_id: int, ontology_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID
 ) -> BusinessModelSnapshot | None:
     return await WorkspaceService(db).business_model(workspace_id, ontology_id)
 
 
 async def read_sentinel_export(
-    db: AsyncSession, workspace_id: int, ontology_id: int, sentinel_id: str
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, sentinel_id: str
 ) -> dict[str, Any]:
     return await WorkspaceService(db).sentinel_export(workspace_id, ontology_id, sentinel_id)
 
 
 async def write_semantic(
     db: AsyncSession,
-    workspace_id: int,
-    ontology_id: int,
-    version_id: int | None,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    version_id: UUID | None,
     document_title: str,
     document_md: str,
     canvas: dict[str, Any] | None,
-    session_id: int | None,
+    session_id: UUID | None,
 ) -> dict[str, Any]:
     """业务探索会话把业务文档和七类业务模型写进草稿的语义层（P6）；只有编辑中的草稿可写，不推进 revision。"""
     workspace = WorkspaceService(db)

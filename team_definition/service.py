@@ -3,14 +3,14 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypedDict, cast
+from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent.service import AgentDefinitionService
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
-
-from agent.service import AgentDefinitionService
 from core.errors import AgentException
 from team_definition.models import RESERVED_MEMBER_NAMES, TeamDefinitionRecord
 from team_definition.repository import MemberRow, TeamDefinitionRepository
@@ -35,7 +35,7 @@ class TeamDefinitionUpdateFields(TypedDict, total=False):
 class TeamDefinitionMemberInput:
     """保存期的成员输入：成员名、角色、对应的自建 Agent 与顺序。"""
 
-    agent_id: int
+    agent_id: UUID
     name: str
     role: str
     sort_order: int = 0
@@ -47,14 +47,14 @@ class TeamRosterMember:
 
     name: str
     role: str
-    agent_id: int
+    agent_id: UUID
 
 
 @dataclass(frozen=True)
 class TeamLaunchRoster:
     """可用于新建会话的 Team 名单：name 作运行时团队名，成员按 (sort_order, id) 升序。"""
 
-    definition_id: int
+    definition_id: UUID
     name: str
     members: tuple[TeamRosterMember, ...]
 
@@ -78,8 +78,8 @@ class TeamDefinitionService:
     async def create_definition(
         self,
         *,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         name: str,
         description: str | None,
         is_enabled: bool,
@@ -104,8 +104,8 @@ class TeamDefinitionService:
 
     async def list_definitions(
         self,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         *,
         keyword: str | None = None,
         is_enabled: bool | None = None,
@@ -127,9 +127,9 @@ class TeamDefinitionService:
 
     async def get_definition(
         self,
-        workspace_id: int,
-        definition_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        definition_id: UUID,
+        actor_user_id: UUID,
     ) -> TeamDefinitionRecord:
         await WorkspaceService(self.db).require_active_membership(
             workspace_id,
@@ -139,9 +139,9 @@ class TeamDefinitionService:
 
     async def update_definition(
         self,
-        workspace_id: int,
-        definition_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        definition_id: UUID,
+        actor_user_id: UUID,
         updates: TeamDefinitionUpdateFields,
         *,
         members: Sequence[TeamDefinitionMemberInput] | None = None,
@@ -173,9 +173,9 @@ class TeamDefinitionService:
 
     async def delete_definition(
         self,
-        workspace_id: int,
-        definition_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        definition_id: UUID,
+        actor_user_id: UUID,
     ) -> None:
         await self._require_write_access(workspace_id, actor_user_id)
         definition = await self._get_required_for_update(workspace_id, definition_id)
@@ -183,8 +183,8 @@ class TeamDefinitionService:
 
     async def require_launch_roster(
         self,
-        definition_id: int,
-        workspace_id: int,
+        definition_id: UUID,
+        workspace_id: UUID,
     ) -> TeamLaunchRoster:
         """按可信工作区取可用于新建会话的名单，供运行时准入时预建运行时团队。
 
@@ -215,7 +215,7 @@ class TeamDefinitionService:
 
     async def _require_valid_members(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         members: Sequence[TeamDefinitionMemberInput],
     ) -> list[MemberRow]:
         """校验名单非空、成员名不重复且不是保留名、Agent 均属于本工作区；同一 Agent 可出现多次。"""
@@ -253,7 +253,7 @@ class TeamDefinitionService:
             for member in members
         ]
 
-    async def _get_required(self, workspace_id: int, definition_id: int) -> TeamDefinitionRecord:
+    async def _get_required(self, workspace_id: UUID, definition_id: UUID) -> TeamDefinitionRecord:
         definition = await self.repo.get(workspace_id, definition_id)
         if definition is None:
             raise AgentException.message("Team不存在", status_code=404)
@@ -261,8 +261,8 @@ class TeamDefinitionService:
 
     async def _get_required_for_update(
         self,
-        workspace_id: int,
-        definition_id: int,
+        workspace_id: UUID,
+        definition_id: UUID,
     ) -> TeamDefinitionRecord:
         """加行锁读取，串行化同一 Team 定义的并发更新、删除与名单替换。"""
         definition = await self.repo.get_for_update(workspace_id, definition_id)
@@ -270,17 +270,17 @@ class TeamDefinitionService:
             raise AgentException.message("Team不存在", status_code=404)
         return definition
 
-    async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
+    async def _require_write_access(self, workspace_id: UUID, actor_user_id: UUID) -> None:
         await AuthorizationService(self.db).require(
             workspace_id, actor_user_id, Permission.TEAM_DEFINITION_WRITE
         )
 
     async def _require_name_available(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         *,
-        exclude_definition_id: int | None = None,
+        exclude_definition_id: UUID | None = None,
     ) -> None:
         existing = await self.repo.get_by_name(
             workspace_id,
@@ -330,7 +330,7 @@ def definition_response(record: TeamDefinitionRecord) -> TeamDefinitionResponse:
 
 
 async def create_definition(
-    db: AsyncSession, workspace_id: int, actor_user_id: int, payload: TeamDefinitionCreateRequest
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, payload: TeamDefinitionCreateRequest
 ) -> TeamDefinitionResponse:
     record = await TeamDefinitionService(db).create_definition(
         workspace_id=workspace_id,
@@ -345,8 +345,8 @@ async def create_definition(
 
 async def list_definitions(
     db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     keyword: str | None,
     is_enabled: bool | None,
     limit: int,
@@ -369,7 +369,7 @@ async def list_definitions(
 
 
 async def read_definition(
-    db: AsyncSession, workspace_id: int, definition_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, definition_id: UUID, actor_user_id: UUID
 ) -> TeamDefinitionResponse:
     record = await TeamDefinitionService(db).get_definition(workspace_id, definition_id, actor_user_id)
     return definition_response(record)
@@ -377,9 +377,9 @@ async def read_definition(
 
 async def update_definition(
     db: AsyncSession,
-    workspace_id: int,
-    definition_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    definition_id: UUID,
+    actor_user_id: UUID,
     payload: TeamDefinitionUpdateRequest,
 ) -> TeamDefinitionResponse:
     """普通字段只改客户端显式提交的；名单单独传，未提交 members 时不调整名单。"""
@@ -397,6 +397,6 @@ async def update_definition(
 
 
 async def delete_definition(
-    db: AsyncSession, workspace_id: int, definition_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, definition_id: UUID, actor_user_id: UUID
 ) -> None:
     await TeamDefinitionService(db).delete_definition(workspace_id, definition_id, actor_user_id)

@@ -221,21 +221,22 @@ class Settings(BaseSettings):
     ontology_cache_ttl_seconds: int = Field(default=60, ge=1)  # 列表、详情、实例计数、网络总览
     ontology_cache_overview_ttl_seconds: int = Field(default=20, ge=1)  # 总览、运行汇总
     ontology_cache_short_ttl_seconds: int = Field(default=15, ge=1)  # 版本树、待审批
-    # CDC Worker 与扫描 Worker 随 API 进程启动;多进程部署时可只在部分进程打开。
+    # 哨兵评估和数据集自动灌入消费者、定时扫描可只在部分进程开启。
     ontology_workers_enabled: bool = True
-    ontology_cdc_poll_seconds: float = Field(default=1, gt=0)  # 队列空闲时回库扫 outbox 的间隔
     ontology_scan_interval_seconds: int = Field(default=15, ge=1)  # 定时扫描哨兵的检查间隔
     # 单次试跑、灌入读取的数据行上限;超出时门禁报错而不是截断。
     ontology_max_rows_per_dataset: int = Field(default=200_000, ge=1)
     # 数据集上传文件的大小上限(字节),同参考项目 200 MB。
     dataset_upload_max_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
 
-    # --- 数据集成 -----------------------
-    # NATS JetStream:导入、迁移等异步任务经它派发;未配置时用到它的接口返回 503。
-    # 本机 NATS 可能与其他项目共用,stream 名与主题前缀各自独立,避免互相抢消息。
+    # --- 后台任务 -----------------------
+    # 共用 NATS JetStream 时，每套部署的流名和主题前缀必须独立。
+    task_recovery_interval_seconds: int = Field(default=300, ge=1)  # 超时任务和失效租约补偿周期
     nats_url: str | None = None
     nats_stream: str = "AGENTOS_DATA"
     nats_subject_prefix: str = "agentos"
+
+    # --- 数据集成 -----------------------
     # MinIO 每套部署使用一个桶，默认按命名空间生成桶名。
     minio_endpoint: str | None = None
     minio_access_key: str | None = None
@@ -277,7 +278,6 @@ class Settings(BaseSettings):
     memory_job_max_attempts: int = 5
     memory_job_lease_seconds: int = 300
     memory_job_claim_batch_size: int = 10
-    memory_worker_poll_seconds: float = 1.0
     memory_dream_enabled: bool = True
     memory_dream_timeout_seconds: float = 60.0
     memory_dream_prompt_version: str = "v1"

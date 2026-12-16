@@ -3,7 +3,7 @@
 实现在 harness/adapters/sandbox（cube、host），只有组装根实例化；替身在 tests/fixtures/fake_sandbox_driver.py。
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
@@ -33,9 +33,9 @@ if TYPE_CHECKING:
 class SandboxCallScope:
     """一次工具调用的沙箱作用域：会话身份、数据库会话、运行档位与这次调用的账本键。"""
 
-    session_id: int
-    workspace_id: int | None
-    user_id: int | None
+    session_id: UUID
+    workspace_id: UUID | None
+    user_id: UUID | None
     profile: str | None
     access: ShellAccess
     tmp_root: str | None

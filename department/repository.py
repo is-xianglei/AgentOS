@@ -1,14 +1,15 @@
 from datetime import UTC, datetime
+from uuid import UUID
 
-from sqlalchemy import Integer, all_, func, literal, select
-from sqlalchemy.dialects.postgresql import ARRAY, array
-from sqlalchemy.orm import aliased
+from sqlalchemy import all_, func, literal, select
+from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from department.models import DepartmentRecord
 
 # 部门树咨询锁的命名空间，即 pg_advisory_xact_lock(int4, int4) 的第一个键（ASCII "DEPT"），
-# 第二个键是 workspace_id。新增其他咨询锁必须另选命名空间，否则会和部门树锁互相阻塞。
+# 第二个键是工作区 UUID 的哈希。新增其他咨询锁必须另选命名空间，否则会和部门树锁互相阻塞。
 DEPARTMENT_TREE_LOCK_NAMESPACE = 0x44455054
 
 
@@ -18,23 +19,27 @@ class DepartmentRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def lock_tree(self, workspace_id: int) -> None:
+    async def lock_tree(self, workspace_id: UUID) -> None:
         """对工作区的部门树加事务级咨询锁，串行化层级调整与删除，防止成环或挂在已删除部门下。
 
         锁在事务提交或回滚时自动释放，同一事务内重复获取不会阻塞自己。
         """
         await self.db.execute(
-            select(func.pg_advisory_xact_lock(DEPARTMENT_TREE_LOCK_NAMESPACE, workspace_id))
+            select(
+                func.pg_advisory_xact_lock(
+                    DEPARTMENT_TREE_LOCK_NAMESPACE, func.hashtext(str(workspace_id))
+                )
+            )
         )
 
     async def create(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
-        parent_id: int | None = None,
+        parent_id: UUID | None = None,
         code: str | None = None,
         description: str | None = None,
-        manager_id: int | None = None,
+        manager_id: UUID | None = None,
         sort_order: int = 0,
         is_active: bool = True,
     ) -> DepartmentRecord:
@@ -55,8 +60,8 @@ class DepartmentRepository:
 
     async def get_by_id(
         self,
-        workspace_id: int,
-        department_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
     ) -> DepartmentRecord | None:
         stmt = select(DepartmentRecord).where(
             DepartmentRecord.id == department_id,
@@ -66,8 +71,8 @@ class DepartmentRepository:
 
     async def list_by_ids(
         self,
-        workspace_id: int,
-        department_ids: list[int],
+        workspace_id: UUID,
+        department_ids: list[UUID],
     ) -> list[DepartmentRecord]:
         if not department_ids:
             return []
@@ -81,7 +86,7 @@ class DepartmentRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_by_workspace(self, workspace_id: int) -> list[DepartmentRecord]:
+    async def list_by_workspace(self, workspace_id: UUID) -> list[DepartmentRecord]:
         stmt = (
             select(DepartmentRecord)
             .where(DepartmentRecord.workspace_id == workspace_id)
@@ -91,8 +96,8 @@ class DepartmentRepository:
 
     async def list_ancestors(
         self,
-        workspace_id: int,
-        department_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
     ) -> list[DepartmentRecord]:
         """按从父部门到根部门的顺序查询全部祖先。"""
         # 递归 CTE：起点是部门自身（depth=0），每轮沿 parent_id 向上找一层父部门。
@@ -118,7 +123,7 @@ class DepartmentRepository:
                 parent.id,
                 parent.parent_id,
                 (tree.c.depth + 1).label("depth"),
-                func.array_append(tree.c.path, parent.id, type_=ARRAY(Integer)).label("path"),
+                func.array_append(tree.c.path, parent.id).label("path"),
             )
             .join(tree, parent.id == tree.c.parent_id)
             .where(
@@ -137,8 +142,8 @@ class DepartmentRepository:
 
     async def list_descendants(
         self,
-        workspace_id: int,
-        department_id: int,
+        workspace_id: UUID,
+        department_id: UUID,
     ) -> list[DepartmentRecord]:
         """按层级、排序值和名称查询全部子孙部门，不包含起始部门。"""
         # 递归 CTE：起点是部门自身（depth=0），每轮找出 parent_id 指向上一层的子部门。
@@ -163,7 +168,7 @@ class DepartmentRepository:
                 child.id,
                 child.parent_id,
                 (tree.c.depth + 1).label("depth"),
-                func.array_append(tree.c.path, child.id, type_=ARRAY(Integer)).label("path"),
+                func.array_append(tree.c.path, child.id).label("path"),
             )
             .join(tree, child.parent_id == tree.c.id)
             .where(
@@ -185,7 +190,7 @@ class DepartmentRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def has_children(self, workspace_id: int, department_id: int) -> bool:
+    async def has_children(self, workspace_id: UUID, department_id: UUID) -> bool:
         stmt = (
             select(DepartmentRecord.id)
             .where(

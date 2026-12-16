@@ -7,9 +7,11 @@ OAuth server 的探测只验证 PRM 与授权服务器元数据能被发现，�
 两个半程与快照回写交给运行时持有的 McpOAuth。
 """
 
+
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from uuid import UUID
 
 import anyio
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -103,8 +105,8 @@ class McpConnector(McpServerConnector):
         db: AsyncSession,
         config: McpServerConfig,
         *,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> str:
         with anyio.fail_after(self._probe_timeout):
             return await self._runtime.oauth.begin(
@@ -119,9 +121,9 @@ class McpConnector(McpServerConnector):
         db: AsyncSession,
         callback: OAuthCallback,
         *,
-        workspace_id: int,
-        user_id: int,
-        config_for: Callable[[int], Awaitable[McpServerConfig]],
+        workspace_id: UUID,
+        user_id: UUID,
+        config_for: Callable[[UUID], Awaitable[McpServerConfig]],
     ) -> McpOAuthGrant:
         with anyio.fail_after(self._probe_timeout):
             return await self._runtime.oauth.complete(
@@ -136,7 +138,7 @@ class McpConnector(McpServerConnector):
         self,
         db: AsyncSession,
         config: McpServerConfig,
-        user_id: int,
+        user_id: UUID,
         token: McpOAuthToken,
     ) -> bool:
         """授权成功后用新 token 建一条临时连接拉清单并回写快照；任何失败只记日志、返回 False。
@@ -171,13 +173,13 @@ class McpConnector(McpServerConnector):
         summaries = summarize_tools(tools, max_schema_bytes=self._max_schema_bytes)
         return await oauth.record_snapshot(db, config, tuple(summaries))
 
-    async def forget_user(self, server_id: int, user_id: int) -> None:
+    async def forget_user(self, server_id: UUID, user_id: UUID) -> None:
         self._runtime.forget_oauth_user(server_id, user_id)
 
-    async def invalidate(self, server_id: int) -> None:
+    async def invalidate(self, server_id: UUID) -> None:
         self._runtime.invalidate(server_id)
 
-    async def drop_cached_tools(self, server_id: int) -> None:
+    async def drop_cached_tools(self, server_id: UUID) -> None:
         await self._runtime.drop_cached_tools(server_id)
 
     @staticmethod

@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -16,10 +17,10 @@ class LakeImpactSummary(BaseModel):
 
 
 class PipelineTaskItem(BaseModel):
-    id: int
+    id: UUID
     name: str
     description: str
-    pipeline_id: int
+    pipeline_id: UUID
     write_mode: str
     primary_key: str
     soft_delete_column: str
@@ -35,7 +36,7 @@ class PipelineTaskItem(BaseModel):
     last_run_at: datetime | None
     last_rows: int
     last_error: str
-    created_by_user_id: int | None
+    created_by_user_id: UUID | None
     created_at: datetime | None
     updated_at: datetime | None
     pipeline_name: str
@@ -63,7 +64,7 @@ def _required_text(value: str) -> str:
 class PipelineTaskCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=1000)
-    pipeline_id: int
+    pipeline_id: UUID
     write_mode: WriteMode = "overwrite"
     primary_key: str | None = Field(default="", description="已废弃：主键只来自流水线发布契约")
     soft_delete_column: str | None = ""
@@ -85,7 +86,7 @@ class PipelineTaskUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, min_length=1, max_length=1000)
-    pipeline_id: int | None = None
+    pipeline_id: UUID | None = None
     write_mode: WriteMode | None = None
     primary_key: str | None = None
     soft_delete_column: str | None = None
@@ -108,7 +109,7 @@ class TaskDeleteResult(BaseModel):
 
 class TriggerResult(BaseModel):
     status: Literal["triggered"]
-    task_id: int
+    task_id: UUID
 
 
 class TaskTrendDay(BaseModel):
@@ -118,8 +119,8 @@ class TaskTrendDay(BaseModel):
 
 
 class RecentTaskRun(BaseModel):
-    id: int
-    task_id: int
+    id: UUID
+    task_id: UUID
     task_name: str
     pipeline_name: str
     status: str
@@ -147,7 +148,7 @@ class TaskStats(BaseModel):
 
 
 class PipelineOption(BaseModel):
-    id: int
+    id: UUID
     name: str
     task_count: int
 
@@ -170,7 +171,7 @@ class SelectableContract(BaseModel):
 
 
 class SelectableCurated(BaseModel):
-    id: int
+    id: UUID
     name: str
     rowcount: int
     version_no: int
@@ -180,7 +181,7 @@ class SelectableCurated(BaseModel):
 
 
 class SelectablePipeline(BaseModel):
-    id: int
+    id: UUID
     name: str
     version: int
     domain: str
@@ -197,7 +198,7 @@ class SelectablePipelines(BaseModel):
 
 
 class TaskRunItem(BaseModel):
-    id: int
+    id: UUID
     status: str
     trigger_type: str
     created_at: datetime | None
@@ -208,13 +209,13 @@ class TaskRunItem(BaseModel):
     lake_rows: int | None
     write_mode: str | None
     skipped_outputs: list[dict[str, Any]] | None
-    curated_dataset_ids: list[int]
+    curated_dataset_ids: list[UUID]
     lake_impact: LakeImpactSummary | None
     config_snapshot: dict[str, Any] | None
     error_message: str
-    task_id: int | None = None
+    task_id: UUID | None = None
     task_name: str | None = None
-    pipeline_id: int | None = None
+    pipeline_id: UUID | None = None
     pipeline_name: str | None = None
 
 
@@ -226,7 +227,7 @@ class TaskRunPage(BaseModel):
 
 
 class RunAuditPipeline(BaseModel):
-    id: int
+    id: UUID
     name: str
     version: int | None
     status: str
@@ -234,10 +235,10 @@ class RunAuditPipeline(BaseModel):
 
 
 class RunAuditOutput(BaseModel):
-    curated_dataset_id: int | None
+    curated_dataset_id: UUID | None
     curated_dataset_name: str | None
     version_no: int | None
-    dataset_version_id: int | None
+    dataset_version_id: UUID | None
     table_name: str | None
     rows_out: int
     lake_rows: int | None
@@ -250,8 +251,8 @@ class RunAuditOutput(BaseModel):
 
 
 class RunAudit(BaseModel):
-    id: int
-    task_id: int
+    id: UUID
+    task_id: UUID
     status: str
     trigger_type: str
     started_at: datetime | None

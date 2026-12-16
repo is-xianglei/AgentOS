@@ -1,7 +1,6 @@
-"""Memory Job 的数据层：入队、Dream 门控、认领、交还、收尾与失败记录（同步，只 flush 不提交）。
+"""记忆任务的入队、整理门控、消息补发、认领、收尾和失败记录。
 
-模型调用与 Memory Worker 在 memory/jobs/actions.py；
-MemoryJobRunner 的每一段是本模块末尾的一个数据库操作，经不属于任何执行的事务提交。
+由调用方提交事务，模型解析与调用在 memory/jobs/actions.py 中执行。
 """
 
 from collections.abc import Callable
@@ -13,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
+from database.tasks import defer_task
 from memory.jobs.dream import (
     DreamApplyResult,
     DreamModelRef,
@@ -35,6 +35,9 @@ from memory.repository import MemoryRepository
 from memory.rollout_service import MemoryRolloutService
 from session.service import SessionService
 
+EXTRACT_TOPIC = "memory.extract"
+DREAM_TOPIC = "memory.dream"
+
 # 第 N 次失败后等待 _RETRY_DELAYS_SECONDS[N-1] 秒再重试，超出部分沿用最后一档。
 _RETRY_DELAYS_SECONDS = (5, 30, 120, 600, 1800)
 
@@ -53,7 +56,7 @@ class MemoryJobService:
 
     async def enqueue_extract(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         *,
         env_model: EnvModel,
@@ -107,7 +110,7 @@ class MemoryJobService:
         payload: dict[str, str] = {"mode": mode}
         if provider is not None:
             model = provider.model_name
-            payload["model_provider_id"] = provider.provider_id
+            payload["model_provider_id"] = str(provider.provider_id)
         else:
             model = env_model("memory_extractor")
         return await self.job_repo.enqueue_extract(
@@ -205,10 +208,10 @@ class MemoryJobService:
         payload: dict[str, str] = {}
         if provider is not None:
             model = provider.model_name
-            payload["model_provider_id"] = provider.provider_id
+            payload["model_provider_id"] = str(provider.provider_id)
         else:
             model = env_model("memory_dream")
-        return await self.job_repo.enqueue_dream(
+        dream = await self.job_repo.enqueue_dream(
             space_id=space.id,
             idempotency_key=idempotency_key,
             max_attempts=settings.memory_job_max_attempts,
@@ -217,33 +220,60 @@ class MemoryJobService:
             base_catalog_version=space.catalog_version,
             payload=payload,
         )
+        task = {"job_id": str(dream.id)}
+        defer_task(self.db, DREAM_TOPIC, task, f"{DREAM_TOPIC}:{dream.id}", recoverable=True)
+        return dream
 
     # ----- MemoryJobRunner 各段数据库事务的数据部分（提交与回滚在 memory/jobs/actions.py） -----
 
+    async def recover_jobs(self, interval: int) -> None:
+        """仅补发长时间未启动或已失租的任务。多个进程在同一周期使用相同消息 ID。"""
+        period = int(datetime.now(UTC).timestamp()) // interval
+        scenarios = []
+        if settings.memory_extraction_enabled:
+            scenarios.append(("extract", EXTRACT_TOPIC))
+        if settings.memory_dream_enabled:
+            scenarios.append(("dream", DREAM_TOPIC))
+        for job_type, topic in scenarios:
+            job_ids = await self.job_repo.due_job_ids(
+                job_type, timedelta(seconds=interval), settings.memory_job_claim_batch_size
+            )
+            for job_id in job_ids:
+                task = {"job_id": str(job_id)}
+                msg_id = f"{topic}:{job_id}:recover:{period}"
+                defer_task(self.db, topic, task, msg_id, recoverable=True)
+
     async def claim(
         self,
-        *,
-        worker_id: str,
-        lease_seconds: float,
-        limit: int,
-        job_id: UUID | None,
+        job_id: UUID,
         job_type: str,
-        payload_mode: str | None,
-        workspace_id: int | None,
-        user_id: int | None,
-    ) -> tuple[tuple[UUID, str], ...]:
-        """认领一批可执行的 Job，返回 (Job ID, 类型)；提交之后才允许进入读取和模型调用阶段。"""
-        jobs = await self.job_repo.claim_available(
-            worker_id=worker_id,
-            lease_seconds=lease_seconds,
-            limit=limit,
-            job_id=job_id,
-            job_type=job_type,
-            payload_mode=payload_mode,
-            workspace_id=workspace_id,
-            user_id=user_id,
+        worker_id: str,
+        scope: tuple[UUID, UUID] | None,
+    ) -> bool:
+        """按任务类型确定租约时长，提交认领之后才允许进入模型调用阶段。"""
+        lease_seconds = settings.memory_job_lease_seconds
+        if job_type == "dream":
+            lease_seconds = settings.memory_dream_lease_seconds
+        return await self.job_repo.claim_job(
+            job_id, job_type, worker_id=worker_id, lease_seconds=lease_seconds, scope=scope
         )
-        return tuple((job.id, job.job_type) for job in jobs)
+
+    async def retry_delay(
+        self, job_id: UUID, job_type: str, scope: tuple[UUID, UUID] | None
+    ) -> float | None:
+        """查询未完成任务的下一次可认领时间，已处理或不属于此消息的任务无需重投。"""
+        if scope is None:
+            job = await self.job_repo.get_by_id(job_id)
+        else:
+            job = await self.job_repo.get_by_id_for_scope(*scope, job_id)
+        if job is None or job.job_type != job_type:
+            return None
+        if job.status not in ("pending", "retry", "running"):
+            return None
+        next_attempt = job.available_at
+        if job.lease_until is not None:
+            next_attempt = max(next_attempt, job.lease_until)
+        return max(1.0, (next_attempt - datetime.now(UTC)).total_seconds())
 
     async def release_worker_leases(self, worker_id: str) -> int:
         """把 worker_id 认领中的 Job 交还队列，返回交还数量。"""
@@ -355,37 +385,16 @@ class MemoryJobService:
 # 都在脚本之外。Job 租约由认领写入，之后每段都在锁内或读时校验租约仍属本 Worker。
 
 
-async def claim_jobs(
-    db: AsyncSession,
-    *,
-    worker_id: str,
-    lease_seconds: float,
-    limit: int,
-    job_id: UUID | None,
-    job_type: str,
-    payload_mode: str | None,
-    workspace_id: int | None,
-    user_id: int | None,
-) -> tuple[tuple[UUID, str], ...]:
-    """认领一批可执行的 Job（SKIP LOCKED + 租约），提交之后才进入读取与模型调用。"""
-    return await MemoryJobService(db).claim(
-        worker_id=worker_id,
-        lease_seconds=lease_seconds,
-        limit=limit,
-        job_id=job_id,
-        job_type=job_type,
-        payload_mode=payload_mode,
-        workspace_id=workspace_id,
-        user_id=user_id,
-    )
-
-
 async def release_worker_leases(db: AsyncSession, worker_id: str) -> int:
     """把本 Worker 认领中的 Job 交还队列（Worker 关闭时），返回交还数量。"""
     return await MemoryJobService(db).release_worker_leases(worker_id)
 
 
-async def load_extraction_source(db: AsyncSession, job_id: UUID, worker_id: str) -> ExtractionSource:
+async def load_extraction_source(
+    db: AsyncSession,
+    job_id: UUID,
+    worker_id: str,
+) -> ExtractionSource:
     """读取操作：提取来源（租约只读校验），模型端点由动作层在事务之外按 Job 冻结的模型解析。"""
     return await MemoryExtractionService(db).load_source(job_id, worker_id)
 
@@ -435,6 +444,6 @@ async def record_job_failure(
     await MemoryJobService(db).record_failure(job_id, worker_id, failure)
 
 
-async def cleanup_retention(db: AsyncSession, after_space_id: int) -> MemoryRetentionResult:
+async def cleanup_retention(db: AsyncSession, after_space_id: UUID | None) -> MemoryRetentionResult:
     """保留清理一批（一次提交），返回值带下一批的起点。"""
     return await MemoryRetentionService(db).cleanup_batch(after_space_id=after_space_id)

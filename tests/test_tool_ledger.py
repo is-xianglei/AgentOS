@@ -1,7 +1,7 @@
 """用 PostgreSQL 验证工具账本的 JSONB 存储类型和恢复时的文本协议。"""
 
 import json
-from uuid import uuid4
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import func, select
@@ -38,7 +38,7 @@ async def call(postgres: AsyncSession) -> LedgerCall:
     session = SessionRecord()
     postgres.add(session)
     await postgres.flush()
-    key = ToolCaller.lead(uuid4()).key("call-1")
+    key = ToolCaller.lead(uuid7()).key("call-1")
     return LedgerCall(session.id, "test_tool", key, ReplayPolicy.NEVER)
 
 

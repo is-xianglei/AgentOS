@@ -1,8 +1,15 @@
 from datetime import datetime
+from typing import Annotated
+from uuid import UUID, uuid7
 
-from sqlalchemy import Boolean, DateTime, MetaData, false, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Identity, MetaData, false, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+# 实体主键在 INSERT 时生成。共享父表主键的记录直接映射外键，不生成新 ID。
+UUIDPrimaryKey = Annotated[UUID, mapped_column(primary_key=True, default=uuid7)]
+# 需要按写入顺序回放的记录，单独使用数据库分配的序号。
+WriteSequence = Annotated[int, mapped_column(BigInteger, Identity(always=True), unique=True)]
 
 
 def json_type(*, none_as_null: bool = False) -> JSONB:

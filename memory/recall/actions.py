@@ -5,16 +5,15 @@ MemoryRecallRunner 自管召回：读取操作取已冻结结果（续跑幂等�
 选择器的端点经组装根注入的模型解析器解析（读取操作取工作区模型配置，事务之外建客户端）。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import json
 import logging
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from harness.app.ports import ModelClient, ModelResolver, ResolvedModel, error_type_name
@@ -31,9 +30,7 @@ from memory.recall.service import (
 )
 from memory.repository import MemoryCatalogEntry
 from memory.rollout_service import MemoryRolloutService
-
-if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+from memory.schemas import MemoryReference
 
 logger = logging.getLogger(__name__)
 
@@ -47,14 +44,7 @@ _SELECTOR_SYSTEM_PROMPT = """\
 class _MemorySelection(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    selected_memory_ids: list[int] = Field(max_length=5)
-
-    @field_validator("selected_memory_ids")
-    @classmethod
-    def validate_ids(cls, values: list[int]) -> list[int]:
-        if any(value <= 0 for value in values):
-            raise ValueError("Memory ID 必须为正整数")
-        return values
+    selected_memory_ids: list[MemoryReference] = Field(max_length=5)
 
 
 class MemoryRecallRunner:
@@ -70,11 +60,11 @@ class MemoryRecallRunner:
         self.llm = llm
 
     async def get_or_create_context(self, db: AsyncSession,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
         *,
-        session_id: int,
+        session_id: UUID,
     ) -> FrozenMemory | None:
         """读取或冻结当前 Turn 的精确 Memory 上下文；同一 Turn 首次冻结后重复调用返回同一份（续跑幂等）。
 
@@ -129,18 +119,18 @@ class MemoryRecallRunner:
         return frozen.memory
 
     async def get_frozen_context(self, db: AsyncSession,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         turn_id: UUID,
         *,
-        session_id: int,
+        session_id: UUID,
     ) -> FrozenMemory | None:
         """只读取 Turn 已冻结的 Memory 上下文，不触发召回；轮次须属于给定租户和会话。"""
         return await read_frozen_memory(db, workspace_id, user_id, turn_id, session_id)
 
     async def _select_memory_ids(self, db: AsyncSession,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         entries: tuple[MemoryCatalogEntry, ...],
         recent_texts: tuple[str, ...],
     ) -> MemorySelection:
@@ -158,20 +148,18 @@ class MemoryRecallRunner:
             },
         )
         catalog_ids = {entry.id for entry in entries}
-        prompt = json.dumps(
-            {
-                "recent_user_messages": list(recent_texts),
-                "memory_catalog": [
-                    {
-                        "id": entry.id,
-                        "name": entry.name,
-                        "description": entry.description,
-                    }
-                    for entry in entries
-                ],
-            },
-            ensure_ascii=False,
-        )
+        payload = {
+            "recent_user_messages": list(recent_texts),
+            "memory_catalog": [
+                {
+                    "id": str(entry.id),
+                    "name": entry.name,
+                    "description": entry.description,
+                }
+                for entry in entries
+            ],
+        }
+        prompt = json.dumps(payload, ensure_ascii=False)
         degraded_reason: str
         try:
             # 超时预算同时覆盖客户端解析和模型调用。

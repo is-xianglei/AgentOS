@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
     ForeignKey,
     Index,
-    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -16,7 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 if TYPE_CHECKING:
     from skill.models import SkillRecord
@@ -41,8 +41,8 @@ class AgentRecord(Base):
         {"schema": "agent", "comment": "自定义Agent定义表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="Agent ID")
-    workspace_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="Agent ID")
+    workspace_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
@@ -65,7 +65,7 @@ class AgentRecord(Base):
         index=True,
         comment="是否启用",
     )
-    created_by_user_id: Mapped[int] = mapped_column(
+    created_by_user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
         index=True,
         comment="创建者用户ID（关联 users.id 主键）",
@@ -96,13 +96,13 @@ class AgentToolRecord(Base):
         {"schema": "agent", "comment": "Agent工具绑定表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
-    agent_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="绑定ID")
+    agent_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="CASCADE"),
         index=True,
         comment="Agent ID（关联 agents.id 主键）",
     )
-    tool_id: Mapped[int] = mapped_column(
+    tool_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.tools.id", ondelete="RESTRICT"),
         index=True,
         comment="工具定义ID（关联 tools.id 主键）",
@@ -121,13 +121,13 @@ class AgentSkillRecord(Base):
         {"schema": "agent", "comment": "Agent Skill绑定表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
-    agent_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="绑定ID")
+    agent_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="CASCADE"),
         index=True,
         comment="Agent ID（关联 agents.id 主键）",
     )
-    skill_id: Mapped[int] = mapped_column(
+    skill_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.skills.id", ondelete="RESTRICT"),
         index=True,
         comment="Skill ID（关联 skills.id 主键）",
@@ -161,13 +161,13 @@ class AgentMcpServerRecord(Base):
         {"schema": "agent", "comment": "Agent MCP server绑定表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
-    agent_id: Mapped[int] = mapped_column(
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="绑定ID")
+    agent_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.agents.id", ondelete="CASCADE"),
         index=True,
         comment="Agent ID（关联 agents.id 主键）",
     )
-    server_id: Mapped[int] = mapped_column(
+    server_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="MCP server ID（关联 mcp_servers.id 主键）",

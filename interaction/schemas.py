@@ -173,7 +173,7 @@ class ExitPlanModeResponsePayload(StrictSchema):
 class InteractionRequestCreate(StrictSchema):
     kind: InteractionKind
     request_payload: dict[str, Any] = Field(default_factory=dict)
-    tool_call_id: int | None = Field(default=None, ge=1)
+    tool_call_id: UUID | None = None
     tool_use_id: str | None = Field(default=None, min_length=1, max_length=255)
     schema_version: int = Field(default=1, ge=1)
 
@@ -188,9 +188,9 @@ class InteractionRequestCreate(StrictSchema):
 class InteractionRequestResponse(BaseModel):
     id: UUID
     suspension_id: UUID
-    session_id: int
+    session_id: UUID
     turn_id: UUID
-    tool_call_id: int | None = None
+    tool_call_id: UUID | None = None
     tool_use_id: str | None = None
     kind: InteractionKind
     schema_version: int
@@ -198,7 +198,7 @@ class InteractionRequestResponse(BaseModel):
     status: InteractionRequestStatus
     request_payload: dict[str, Any]
     response_payload: dict[str, Any] | None = None
-    responded_by: int | None = None
+    responded_by: UUID | None = None
     responded_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
@@ -210,7 +210,7 @@ class RuntimeSuspensionResponse(BaseModel):
     """客户端可见的暂停点元数据；continuation 与恢复策略仅在服务端使用。"""
 
     id: UUID
-    session_id: int
+    session_id: UUID
     turn_id: UUID
     status: RuntimeSuspensionStatus
     version: int

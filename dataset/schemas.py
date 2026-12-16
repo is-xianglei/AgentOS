@@ -1,13 +1,14 @@
-"""数据资产接口的 Schema（snake_case，平台资源 ID 为 int）。"""
+"""数据资产接口的 Schema（snake_case，平台资源 ID 为 UUID）。"""
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 
 class DatasetConsumer(BaseModel):
-    id: int
+    id: UUID
     name: str
     status: str
     domain: str
@@ -15,7 +16,7 @@ class DatasetConsumer(BaseModel):
 
 
 class DatasetOverviewItem(BaseModel):
-    id: int
+    id: UUID
     name: str
     raw_name: str
     kind: str
@@ -38,13 +39,13 @@ class DatasetOverviewPage(BaseModel):
 
 
 class CuratedDataset(BaseModel):
-    id: int
+    id: UUID
     name: str
     status: Literal["approved", "pending_review", "rejected"]
     row_count: int | None
     quality_score: float | None
     primary_key: str
-    producer_pipeline_id: int | None
+    producer_pipeline_id: UUID | None
     output_key: str | None
     has_review_evidence: bool
     created_at: datetime | None
@@ -62,12 +63,12 @@ class DatasetSchemaColumn(BaseModel):
 
 
 class DatasetSchema(BaseModel):
-    dataset_id: int
+    dataset_id: UUID
     columns: list[DatasetSchemaColumn]
 
 
 class DatasetVersionItem(BaseModel):
-    id: int
+    id: UUID
     version_no: int
     rowcount: int | None
     storage_uri: str | None
@@ -78,7 +79,7 @@ class DatasetVersionItem(BaseModel):
 
 
 class DatasetPreview(BaseModel):
-    dataset_id: int
+    dataset_id: UUID
     dataset_name: str
     version_no: int
     total_rows: int
@@ -103,7 +104,7 @@ class CreateTableRequest(BaseModel):
 
 
 class DatasetImportJob(BaseModel):
-    job_id: str
+    job_id: UUID
     status: str
     progress: int
     phase: str
@@ -120,7 +121,7 @@ class DatasetImportJob(BaseModel):
 
 
 class CreatedTable(BaseModel):
-    id: int
+    id: UUID
     name: str
     kind: str
     columns: list[str]
@@ -131,7 +132,7 @@ class CreatedTable(BaseModel):
 
 
 class UploadVersionResult(BaseModel):
-    dataset_id: int
+    dataset_id: UUID
     dataset_name: str
     version_no: int
     rowcount: int
@@ -145,7 +146,7 @@ class ContractRequest(BaseModel):
 
 
 class ContractResult(BaseModel):
-    dataset_id: int
+    dataset_id: UUID
     primary_key: str
     rows_validated: int
 
@@ -163,7 +164,7 @@ class RowEditsRequest(BaseModel):
 
 
 class RowEditResult(BaseModel):
-    dataset_id: int
+    dataset_id: UUID
     version_no: int
     rowcount: int
     updated: int
@@ -173,7 +174,7 @@ class RowEditResult(BaseModel):
 
 class DatasetDeleteResult(BaseModel):
     status: Literal["deleted"]
-    id: int
+    id: UUID
 
 
 class CreateShareRequest(BaseModel):
@@ -183,7 +184,7 @@ class CreateShareRequest(BaseModel):
 
 
 class ShareCreated(BaseModel):
-    id: int
+    id: UUID
     token: str
     permission: str
     dataset_name: str
@@ -191,7 +192,7 @@ class ShareCreated(BaseModel):
 
 
 class ShareItem(BaseModel):
-    id: int
+    id: UUID
     token: str | None
     permission: str
     label: str
@@ -202,12 +203,12 @@ class ShareItem(BaseModel):
 
 class ShareRevoked(BaseModel):
     status: Literal["revoked"]
-    id: int
+    id: UUID
 
 
 class ShareChange(BaseModel):
-    id: int
-    dataset_id: int
+    id: UUID
+    dataset_id: UUID
     base_version_no: int
     status: str
     summary: dict[str, Any]
@@ -234,7 +235,7 @@ class ReviewChangeRequest(BaseModel):
 
 
 class PublicDataset(BaseModel):
-    id: int
+    id: UUID
     name: str
     version_no: int
     total_rows: int
@@ -268,9 +269,9 @@ class CuratedPage(BaseModel):
 
 
 class ReviewStarted(BaseModel):
-    review_id: int
+    review_id: UUID
     status: str
-    dataset_version_id: int
+    dataset_version_id: UUID
 
 
 class ReviewEditItem(BaseModel):
@@ -290,20 +291,20 @@ class ReviewEditsResult(BaseModel):
 
 class MappingDispatch(BaseModel):
     status: str
-    event_id: int | None = None
+    event_id: UUID | None = None
     event_status: str | None = None
     durable: bool = True
 
 
 class ReviewDecision(BaseModel):
-    review_id: int
+    review_id: UUID
     status: str
     mapping_dispatch: MappingDispatch | None = None
 
 
 class DiffPage(BaseModel):
     version_no: int | None
-    dataset_version_id: int | None = None
+    dataset_version_id: UUID | None = None
     total: int
     rows: list[dict[str, Any]]
     offset: int
@@ -326,11 +327,11 @@ class DiffDelta(BaseModel):
 
 
 class ReviewInfo(BaseModel):
-    id: int
-    dataset_version_id: int
+    id: UUID
+    dataset_version_id: UUID
     status: str
     stale: bool
-    latest_dataset_version_id: int | None
+    latest_dataset_version_id: UUID | None
     latest_version_no: int | None
 
 
@@ -345,16 +346,16 @@ class CuratedReviewDiff(BaseModel):
 
 
 class MigrationRequest(BaseModel):
-    curated_dataset_id: int
+    curated_dataset_id: UUID
 
 
 class DatasetMigrationJob(BaseModel):
-    job_id: str
+    job_id: UUID
     status: str
     progress: int
     phase: str
     error: str | None
-    source_dataset_id: int | None
+    source_dataset_id: UUID | None
     source_dataset_name: str
     target_name: str
     result: dict[str, Any] | None

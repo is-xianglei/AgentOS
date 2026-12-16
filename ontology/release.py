@@ -5,6 +5,7 @@
 """
 
 from dataclasses import dataclass
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +21,7 @@ from ontology_runtime.service import OntologyRuntimeService
 
 @dataclass(frozen=True)
 class PromoteRequestValues:
-    trial_run_id: int
+    trial_run_id: UUID
     impact_hash: str
     version_label: str | None
 
@@ -28,8 +29,8 @@ class PromoteRequestValues:
 @dataclass(frozen=True)
 class PromoteOutcome:
     node: VersionNodeItem
-    ontology_id: int
-    release_id: int
+    ontology_id: UUID
+    release_id: UUID
     needs_projection: bool
     objects: int
     links: int
@@ -41,10 +42,10 @@ def neo4j_configured() -> bool:
 
 async def promote_version(
     db: AsyncSession,
-    workspace_id: int,
-    ontology_id: int,
-    version_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    version_id: UUID,
+    actor_user_id: UUID,
     values: PromoteRequestValues,
 ) -> PromoteOutcome:
     await require_manager(db, workspace_id, actor_user_id, "只有工作区管理员可以发布")
@@ -153,7 +154,7 @@ async def promote_version(
             {"errors": [{"code": "trial_stale", "message": "试跑投影计数不一致"}]},
         )
     pins = {
-        int(item["dataset_id"]): int(item["version_id"])
+        UUID(item["dataset_id"]): UUID(item["version_id"])
         for item in trial.dataset_versions or []
         if item.get("version_id") is not None
     }

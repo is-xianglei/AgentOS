@@ -1,5 +1,5 @@
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import uuid7
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,14 +21,15 @@ async def test_complete_turn_awaits_memory_write_ticket(
     monkeypatch: pytest.MonkeyPatch,
     writes_memory: bool,
 ) -> None:
+    completed_message_id = uuid7()
     turn = TurnRef(
-        workspace_id=7,
-        user_id=11,
-        session_id=13,
-        turn_id=uuid4(),
+        workspace_id=uuid7(),
+        user_id=uuid7(),
+        session_id=uuid7(),
+        turn_id=uuid7(),
     )
-    expected_ticket = MemoryWriteTicket(turn=turn, ref=str(uuid4())) if writes_memory else None
-    wakes = (WakeHint("turn", uuid4()),)
+    expected_ticket = MemoryWriteTicket(turn=turn, ref=str(uuid7())) if writes_memory else None
+    wakes = (WakeHint("turn", uuid7()),)
     session_service = Mock(spec=turn_operations.SessionService)
     session_service.complete_turn.return_value = wakes
     service_factory = Mock(return_value=session_service)
@@ -41,13 +42,13 @@ async def test_complete_turn_awaits_memory_write_ticket(
             db,
             turn.session_id,
             turn.turn_id,
-            completed_message_id=17,
+            completed_message_id=completed_message_id,
             memory=memory,
             memory_turn=turn,
         )
 
     service_factory.assert_called_once_with(db)
-    session_service.complete_turn.assert_awaited_once_with(turn.session_id, turn.turn_id, 17)
+    session_service.complete_turn.assert_awaited_once_with(turn.session_id, turn.turn_id, completed_message_id)
     memory.on_turn_completed.assert_awaited_once_with(db, turn)
     assert completed.ticket is expected_ticket
     assert completed.wake == wakes

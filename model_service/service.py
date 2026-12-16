@@ -7,6 +7,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -109,8 +110,8 @@ _EDITABLE_FIELDS = (
 class ProviderEndpoint:
     """连通性测试用的端点配置（值对象）：动作层据此建模型客户端或直接发 HTTP，不持有 ORM 实例。"""
 
-    provider_id: str | None
-    workspace_id: int
+    provider_id: UUID | None
+    workspace_id: UUID
     provider: str
     provider_type: str
     base_url: str
@@ -139,7 +140,7 @@ class ProviderEndpoint:
 class SavedProvider:
     """保存前读到的已有供应商：写回时库里的可编辑字段仍是 state，才说明期间没有被别人改过。"""
 
-    provider_id: str
+    provider_id: UUID
     state: dict[str, Any]
 
     @classmethod
@@ -179,8 +180,8 @@ class ModelService:
 
     async def require_provider(
         self,
-        workspace_id: int,
-        provider_id: str,
+        workspace_id: UUID,
+        provider_id: UUID,
         *,
         chat: bool = False,
     ) -> ModelProviderRecord:
@@ -192,14 +193,14 @@ class ModelService:
             raise AgentException.message("请选择已启用的对话模型", status_code=400)
         return record
 
-    async def list_providers(self, workspace_id: int) -> list[ModelProviderResponse]:
+    async def list_providers(self, workspace_id: UUID) -> list[ModelProviderResponse]:
         return [public_provider(row) for row in await self.repo.list_providers(workspace_id)]
 
     async def resolve_save_input(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         payload: ModelProviderInput | ModelProviderUpdate,
-        provider_id: str | None = None,
+        provider_id: UUID | None = None,
     ) -> ProviderSaveInput:
         """保存第一步：读出已保存的供应商，部分更新用已保存的值补齐，算出最终生效的密钥。"""
         existing = None
@@ -226,7 +227,7 @@ class ModelService:
             key = existing.state["api_key"]
         return ProviderSaveInput(existing=existing, payload=payload, key=key)
 
-    async def plan_save(self, workspace_id: int, save: ProviderSaveInput) -> ProviderSavePlan:
+    async def plan_save(self, workspace_id: UUID, save: ProviderSaveInput) -> ProviderSavePlan:
         """保存第二步（输入已由动作层校验）：核对角色引用，算出要写的值与是否需要连通性测试。"""
         existing = save.existing
         payload = save.payload
@@ -260,7 +261,7 @@ class ModelService:
 
     async def _check_role_refs(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         existing: SavedProvider | None,
         provider_type: str,
         is_active: bool,
@@ -281,7 +282,7 @@ class ModelService:
 
     async def apply_save(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         plan: ProviderSavePlan,
         tested_at: datetime | None,
     ) -> ModelProviderResponse:
@@ -308,14 +309,14 @@ class ModelService:
         await self.repo.save(record)
         return public_provider(record)
 
-    async def _lock_provider(self, workspace_id: int, provider_id: str) -> ModelProviderRecord:
+    async def _lock_provider(self, workspace_id: UUID, provider_id: UUID) -> ModelProviderRecord:
         """锁住供应商行（只改普通列，与角色外键检查的 KEY SHARE 兼容）。"""
         record = await self.repo.get_provider_for_update(workspace_id, provider_id)
         if record is None or record.is_deleted:
             raise AgentException.message("模型供应商不存在或不属于当前工作区", status_code=404)
         return record
 
-    async def delete_provider(self, workspace_id: int, provider_id: str) -> None:
+    async def delete_provider(self, workspace_id: UUID, provider_id: UUID) -> None:
         """软删除供应商，仍被模型角色引用时拒绝。"""
         record = await self.require_provider(workspace_id, provider_id)
         role_rows = await self.repo.list_roles(workspace_id)
@@ -330,7 +331,7 @@ class ModelService:
 
     async def record_test_result(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         endpoint: ProviderEndpoint,
         success: bool,
     ) -> None:
@@ -349,7 +350,7 @@ class ModelService:
             record.last_test_status = "failed"
         await self.repo.save(record)
 
-    async def list_roles(self, workspace_id: int) -> list[dict[str, Any]]:
+    async def list_roles(self, workspace_id: UUID) -> list[dict[str, Any]]:
         """列出全部场景角色及其当前指派；未指派的角色 provider_id 为 None。"""
         role_rows = await self.repo.list_roles(workspace_id)
         provider_rows = await self.repo.list_providers(workspace_id)
@@ -360,7 +361,7 @@ class ModelService:
         for key, label in ROLE_LABELS.items():
             provider_id = provider_id_by_role.get(key)
             provider_name = None
-            if provider_id in provider_by_id:
+            if provider_id is not None and provider_id in provider_by_id:
                 provider_name = provider_by_id[provider_id].display_name
             result.append(
                 {
@@ -373,7 +374,12 @@ class ModelService:
             )
         return result
 
-    async def assign_role(self, workspace_id: int, role_key: str, provider_id: str | None) -> None:
+    async def assign_role(
+        self,
+        workspace_id: UUID,
+        role_key: str,
+        provider_id: UUID | None,
+    ) -> None:
         """给场景角色指派对话模型；provider_id 为 None 表示取消指派。"""
         if role_key not in ROLE_LABELS:
             raise AgentException.message("模型角色不存在", status_code=404)
@@ -393,12 +399,12 @@ class ModelService:
 
     async def preferences(
         self,
-        workspace_id: int,
-        user_id: int,
-        provider_id: str | None = None,
+        workspace_id: UUID,
+        user_id: UUID,
+        provider_id: UUID | None = None,
         *,
         update: bool = False,
-    ) -> dict[str, str | None]:
+    ) -> dict[str, UUID | None]:
         """读取（update=True 时先写入）用户在该工作区的默认对话模型。
 
         偏好按工作区分别保存在用户 preferences 中；update 时 provider_id 为 None 表示清除。
@@ -409,7 +415,7 @@ class ModelService:
                 await self.require_provider(workspace_id, provider_id, chat=True)
             new_preferences = dict(user.preferences or {})
             defaults = dict(new_preferences.get("model_defaults_by_workspace") or {})
-            defaults[str(workspace_id)] = provider_id
+            defaults[str(workspace_id)] = str(provider_id) if provider_id is not None else None
             new_preferences["model_defaults_by_workspace"] = defaults
             user = await UserService(self.db).update_user(
                 user_id,
@@ -418,8 +424,8 @@ class ModelService:
 
         preferences = user.preferences or {}
         defaults = preferences.get("model_defaults_by_workspace") or {}
-        # 该工作区从未设置过时才回落到旧版全局字段；显式清除（存为 None）不回落。
-        value = defaults.get(str(workspace_id), preferences.get("default_model_provider_id"))
+        stored_id = defaults.get(str(workspace_id))
+        value = UUID(stored_id) if stored_id else None
         # 偏好指向的模型已删除、停用或改了用途时，视为没有偏好。
         if value:
             record = await self.repo.get_provider(workspace_id, value)
@@ -429,9 +435,9 @@ class ModelService:
 
     async def select_provider(
         self,
-        workspace_id: int,
-        user_id: int | None,
-        provider_id: str | None = None,
+        workspace_id: UUID,
+        user_id: UUID | None,
+        provider_id: UUID | None = None,
         scenario: str = "agent",
     ) -> ModelProviderRecord | None:
         """按优先级选择本次使用的对话模型。
@@ -461,7 +467,7 @@ class ModelService:
                 return row
         return None
 
-    async def capabilities(self, workspace_id: int, user_id: int) -> dict[str, Any]:
+    async def capabilities(self, workspace_id: UUID, user_id: UUID) -> dict[str, Any]:
         """汇总前端模型选择器所需信息；顶层能力字段取当前主模型的配置。"""
         provider_rows = await self.repo.list_providers(workspace_id)
         rows = [row for row in provider_rows if row.is_active and row.provider_type == "chat"]
@@ -504,20 +510,24 @@ class ModelService:
 
 async def read_save_input(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     payload: ModelProviderInput | ModelProviderUpdate,
-    provider_id: str | None,
+    provider_id: UUID | None,
 ) -> ProviderSaveInput:
     return await ModelService(db).resolve_save_input(workspace_id, payload, provider_id)
 
 
-async def plan_provider_save(db: AsyncSession, workspace_id: int, save: ProviderSaveInput) -> ProviderSavePlan:
+async def plan_provider_save(
+    db: AsyncSession,
+    workspace_id: UUID,
+    save: ProviderSaveInput,
+) -> ProviderSavePlan:
     return await ModelService(db).plan_save(workspace_id, save)
 
 
 async def apply_provider_save(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     plan: ProviderSavePlan,
     tested_at: datetime | None,
 ) -> ModelProviderResponse:
@@ -525,15 +535,19 @@ async def apply_provider_save(
     return await ModelService(db).apply_save(workspace_id, plan, tested_at)
 
 
-async def read_provider_endpoint(db: AsyncSession, workspace_id: int, provider_id: str) -> ProviderEndpoint:
+async def read_provider_endpoint(
+    db: AsyncSession,
+    workspace_id: UUID,
+    provider_id: UUID,
+) -> ProviderEndpoint:
     return ProviderEndpoint.of(await ModelService(db).require_provider(workspace_id, provider_id))
 
 
 async def select_model_endpoint(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int | None,
-    provider_id: str | None,
+    workspace_id: UUID,
+    user_id: UUID | None,
+    provider_id: UUID | None,
     scenario: str,
 ) -> ProviderEndpoint | None:
     """读取操作：一次模型解析选中的工作区端点（选择顺序见 ModelService.select_provider）；工作区没有可用配置时为 None。
@@ -547,25 +561,30 @@ async def select_model_endpoint(
 
 
 async def record_provider_test(
-    db: AsyncSession, workspace_id: int, endpoint: ProviderEndpoint, success: bool
+    db: AsyncSession, workspace_id: UUID, endpoint: ProviderEndpoint, success: bool
 ) -> None:
     """条件写回手动测试的结果：连接参数仍是测试时的那组才记。"""
     await ModelService(db).record_test_result(workspace_id, endpoint, success)
 
 
-async def list_providers(db: AsyncSession, workspace_id: int) -> list[ModelProviderResponse]:
+async def list_providers(db: AsyncSession, workspace_id: UUID) -> list[ModelProviderResponse]:
     return await ModelService(db).list_providers(workspace_id)
 
 
-async def delete_provider(db: AsyncSession, workspace_id: int, provider_id: str) -> None:
+async def delete_provider(db: AsyncSession, workspace_id: UUID, provider_id: UUID) -> None:
     await ModelService(db).delete_provider(workspace_id, provider_id)
 
 
-async def list_roles(db: AsyncSession, workspace_id: int) -> list[dict[str, Any]]:
+async def list_roles(db: AsyncSession, workspace_id: UUID) -> list[dict[str, Any]]:
     return await ModelService(db).list_roles(workspace_id)
 
 
-async def assign_role(db: AsyncSession, workspace_id: int, role_key: str, provider_id: str | None) -> None:
+async def assign_role(
+    db: AsyncSession,
+    workspace_id: UUID,
+    role_key: str,
+    provider_id: UUID | None,
+) -> None:
     """给场景角色指派对话模型；provider_id 为 None 表示取消指派。
 
     同一角色还没有指派行时没有行可锁，并发首次指派都插入，后到者撞 ROLE_INDEX 返回 409。
@@ -577,15 +596,19 @@ async def assign_role(db: AsyncSession, workspace_id: int, role_key: str, provid
         await ModelService(db).assign_role(workspace_id, role_key, provider_id)
 
 
-async def read_preferences(db: AsyncSession, workspace_id: int, user_id: int) -> dict[str, str | None]:
+async def read_preferences(
+    db: AsyncSession,
+    workspace_id: UUID,
+    user_id: UUID,
+) -> dict[str, UUID | None]:
     return await ModelService(db).preferences(workspace_id, user_id)
 
 
 async def update_preferences(
-    db: AsyncSession, workspace_id: int, user_id: int, provider_id: str | None
-) -> dict[str, str | None]:
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, provider_id: UUID | None
+) -> dict[str, UUID | None]:
     return await ModelService(db).preferences(workspace_id, user_id, provider_id, update=True)
 
 
-async def read_capabilities(db: AsyncSession, workspace_id: int, user_id: int) -> dict[str, Any]:
+async def read_capabilities(db: AsyncSession, workspace_id: UUID, user_id: UUID) -> dict[str, Any]:
     return await ModelService(db).capabilities(workspace_id, user_id)

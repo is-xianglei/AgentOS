@@ -22,7 +22,7 @@ from memory.models import (
     MemorySpaceRecord,
 )
 from memory.repository import MemoryDreamEntry, MemoryRepository
-from memory.schemas import MemoryDreamRollbackResponse
+from memory.schemas import MemoryDreamRollbackResponse, MemoryReference
 from memory.service import MEMORY_BODY_MAX_BYTES
 
 logger = logging.getLogger(__name__)
@@ -69,14 +69,12 @@ class DreamMergeOperation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     action: Literal["merge"]
-    source_ids: list[int] = Field(min_length=2)
+    source_ids: list[MemoryReference] = Field(min_length=2)
     target: DreamMemoryTarget
 
     @field_validator("source_ids")
     @classmethod
-    def validate_source_ids(cls, value: list[int]) -> list[int]:
-        if any(item_id <= 0 for item_id in value):
-            raise ValueError("merge来源ID必须为正整数")
+    def validate_source_ids(cls, value: list[UUID]) -> list[UUID]:
         if len(value) != len(set(value)):
             raise ValueError("merge来源ID不能重复")
         return value
@@ -88,7 +86,7 @@ class DreamUpdateOperation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     action: Literal["update"]
-    item_id: int = Field(gt=0)
+    item_id: MemoryReference
     expected_version: int = Field(gt=0)
     target: DreamMemoryTarget
 
@@ -99,8 +97,8 @@ class DreamSupersedeOperation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     action: Literal["supersede"]
-    item_id: int = Field(gt=0)
-    by_item_id: int = Field(gt=0)
+    item_id: MemoryReference
+    by_item_id: MemoryReference
 
     @model_validator(mode="after")
     def validate_distinct_items(self) -> DreamSupersedeOperation:
@@ -115,7 +113,7 @@ class DreamArchiveOperation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     action: Literal["archive"]
-    item_id: int = Field(gt=0)
+    item_id: MemoryReference
 
 
 DreamOperation = Annotated[
@@ -143,9 +141,9 @@ class PreparedDream:
     """关闭 Prepare 事务后可安全传给模型的不可变 Dream 输入。"""
 
     job_id: UUID
-    space_id: int
-    user_id: int
-    workspace_id: int
+    space_id: UUID
+    user_id: UUID
+    workspace_id: UUID
     model: str
     prompt_version: str
     base_catalog_version: int
@@ -153,7 +151,7 @@ class PreparedDream:
     client: ModelClient | None = field(default=None, repr=False, compare=False)
 
     @property
-    def revision_ids(self) -> tuple[int, ...]:
+    def revision_ids(self) -> tuple[UUID, ...]:
         return tuple(entry.revision_id for entry in self.entries)
 
 
@@ -170,24 +168,24 @@ class DreamSource:
 class DreamModelRef:
     """解析 Dream 模型端点要的值：目标 Space 的归属与 Job 冻结的模型名、供应商（读取操作交回，动作层在事务外解析）。"""
 
-    workspace_id: int
-    user_id: int
+    workspace_id: UUID
+    user_id: UUID
     model: str | None
-    provider_id: str | None
+    provider_id: UUID | None
 
 
 @dataclass(frozen=True)
 class DreamApplyResult:
     """一次 Dream Apply 的非正文结果摘要。"""
 
-    changed_item_ids: tuple[int, ...]
+    changed_item_ids: tuple[UUID, ...]
     operation_count: int
     base_catalog_version: int
     catalog_version: int
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "changed_item_ids": list(self.changed_item_ids),
+            "changed_item_ids": [str(item_id) for item_id in self.changed_item_ids],
             "operation_count": self.operation_count,
             "base_catalog_version": self.base_catalog_version,
             "catalog_version": self.catalog_version,
@@ -198,7 +196,7 @@ class DreamApplyResult:
 class DreamRollbackResult:
     """一次 Dream 回滚的非正文结果摘要。"""
 
-    restored_item_ids: tuple[int, ...]
+    restored_item_ids: tuple[UUID, ...]
     rolled_back_catalog_version: int
     catalog_version: int
 
@@ -218,16 +216,16 @@ class _DreamAuditChange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     action: Literal["merge", "update", "supersede", "archive"]
-    item_id: int = Field(gt=0)
-    related_item_ids: list[int] = Field(default_factory=list)
-    before_revision_id: int = Field(gt=0)
+    item_id: MemoryReference
+    related_item_ids: list[MemoryReference] = Field(default_factory=list)
+    before_revision_id: MemoryReference
     before_version: int = Field(gt=0)
     before_status: Literal["active", "superseded", "archived"]
-    before_superseded_by_id: int | None = Field(default=None, gt=0)
-    after_revision_id: int = Field(gt=0)
+    before_superseded_by_id: MemoryReference | None = Field(default=None)
+    after_revision_id: MemoryReference
     after_version: int = Field(gt=0)
     after_status: Literal["active", "superseded", "archived"]
-    after_superseded_by_id: int | None = Field(default=None, gt=0)
+    after_superseded_by_id: MemoryReference | None = Field(default=None)
 
 
 class _DreamAudit(BaseModel):
@@ -288,11 +286,12 @@ class MemoryDreamService:
         """解析模型端点之前的预检：与冻结时同样校验 Lease、Job 与输入上限（报错先后不变），交回端点解析要的值。"""
         source = await self.load_source(job_id, worker_id, lock=False)
         job, space = source.job, source.space
+        provider_id = job.payload.get("model_provider_id")
         return DreamModelRef(
             workspace_id=space.workspace_id,
             user_id=space.user_id,
             model=job.model,
-            provider_id=(job.payload or {}).get("model_provider_id"),
+            provider_id=UUID(provider_id) if provider_id else None,
         )
 
     async def freeze(self, job_id: UUID, worker_id: str, *, model: str) -> PreparedDream:
@@ -445,8 +444,8 @@ class MemoryDreamService:
 
     async def rollback_dream(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         dream_job_id: UUID,
         *,
         expected_after_catalog_version: int,
@@ -494,8 +493,8 @@ class MemoryDreamService:
 
         # 第一遍：按 Item ID 升序加锁，并确认每条 Item 仍停留在 Dream 刚完成时的状态，
         # 任何一条被改过都拒绝回滚，避免覆盖 Dream 之后的修改。
-        items_by_id: dict[int, MemoryItemRecord] = {}
-        revisions_by_id: dict[int, MemoryRevisionRecord] = {}
+        items_by_id: dict[UUID, MemoryItemRecord] = {}
+        revisions_by_id: dict[UUID, MemoryRevisionRecord] = {}
         for change in sorted(audit.changes, key=lambda value: value.item_id):
             item = await self.memory_repo.get_item(
                 workspace_id,
@@ -566,8 +565,8 @@ class MemoryDreamService:
             )
             rollback_revisions.append(
                 {
-                    "item_id": item.id,
-                    "revision_id": revision.id,
+                    "item_id": str(item.id),
+                    "revision_id": str(revision.id),
                     "version": item.version,
                     "status": item.status,
                 }
@@ -597,8 +596,8 @@ class MemoryDreamService:
 
     async def rollback_dream_for_api(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         dream_job_id: UUID,
         *,
         expected_after_catalog_version: int,
@@ -644,7 +643,7 @@ class MemoryDreamService:
         if (
             job.base_catalog_version != prepared.base_catalog_version
             or space.catalog_version != prepared.base_catalog_version
-            or payload_revision_ids != list(prepared.revision_ids)
+            or payload_revision_ids != [str(revision_id) for revision_id in prepared.revision_ids]
         ):
             raise MemoryDreamFailure(
                 "catalog_changed",
@@ -655,13 +654,13 @@ class MemoryDreamService:
     @staticmethod
     def _entry_versions(
         entries: tuple[MemoryDreamEntry, ...],
-    ) -> tuple[tuple[int, int, int], ...]:
+    ) -> tuple[tuple[UUID, UUID, int], ...]:
         return tuple((entry.item_id, entry.revision_id, entry.version) for entry in entries)
 
     @staticmethod
-    def _required_item_ids(operations: list[DreamOperation]) -> set[int]:
+    def _required_item_ids(operations: list[DreamOperation]) -> set[UUID]:
         """收集操作集引用到的全部 Item ID，supersede 的替代目标也要锁定。"""
-        required: set[int] = set()
+        required: set[UUID] = set()
         for operation in operations:
             if isinstance(operation, DreamMergeOperation):
                 required.update(operation.source_ids)
@@ -676,14 +675,14 @@ class MemoryDreamService:
     def _validate_complete_operation_set(
         cls,
         operations: list[DreamOperation],
-        entries_by_id: dict[int, MemoryDreamEntry],
-        items_by_id: dict[int, MemoryItemRecord],
+        entries_by_id: dict[UUID, MemoryDreamEntry],
+        items_by_id: dict[UUID, MemoryItemRecord],
     ) -> None:
         """在任何写入前校验引用、版本、依赖、key 和 user 类型保护。"""
         # 被本操作集修改的 Item（merge 的全部来源 + 其余操作的目标）
-        mutated_ids: list[int] = []
+        mutated_ids: list[UUID] = []
         # supersede 指向的替代 Item，它们在同一操作集里不能再被修改
-        supersede_targets: set[int] = set()
+        supersede_targets: set[UUID] = set()
         key_owners = {entry.memory_key: entry.item_id for entry in entries_by_id.values()}
 
         for operation in operations:
@@ -769,7 +768,7 @@ class MemoryDreamService:
     def _validate_stable_key(
         proposed_key: str,
         entry: MemoryDreamEntry,
-        key_owners: dict[str, int],
+        key_owners: dict[str, UUID],
     ) -> None:
         """memory_key 不允许改动；占用了别人的 key 时报冲突，否则报不可修改。"""
         if proposed_key == entry.memory_key:
@@ -793,8 +792,8 @@ class MemoryDreamService:
         worker_id: str,
         space: MemorySpaceRecord,
         operation: DreamMergeOperation,
-        entries_by_id: dict[int, MemoryDreamEntry],
-        items_by_id: dict[int, MemoryItemRecord],
+        entries_by_id: dict[UUID, MemoryDreamEntry],
+        items_by_id: dict[UUID, MemoryItemRecord],
         audit_changes: list[_DreamAuditChange],
     ) -> None:
         survivor_id = operation.source_ids[0]
@@ -841,8 +840,8 @@ class MemoryDreamService:
         worker_id: str,
         space: MemorySpaceRecord,
         operation: DreamUpdateOperation,
-        entries_by_id: dict[int, MemoryDreamEntry],
-        items_by_id: dict[int, MemoryItemRecord],
+        entries_by_id: dict[UUID, MemoryDreamEntry],
+        items_by_id: dict[UUID, MemoryItemRecord],
         audit_changes: list[_DreamAuditChange],
     ) -> None:
         item = await self._update_content(
@@ -895,8 +894,8 @@ class MemoryDreamService:
         before: MemoryDreamEntry,
         action: Literal["merge", "supersede", "archive"],
         status: Literal["superseded", "archived"],
-        superseded_by_id: int | None,
-        related_item_ids: list[int],
+        superseded_by_id: UUID | None,
+        related_item_ids: list[UUID],
         audit_changes: list[_DreamAuditChange],
     ) -> None:
         item = await self.memory_repo.update_item_state(
@@ -924,8 +923,8 @@ class MemoryDreamService:
         space: MemorySpaceRecord,
         item: MemoryItemRecord,
         *,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> MemoryRevisionRecord:
         # actor_id 截断到列宽 String(120)。
         revision = await self.memory_repo.create_revision(
@@ -953,7 +952,7 @@ class MemoryDreamService:
         before: MemoryDreamEntry,
         item: MemoryItemRecord,
         revision: MemoryRevisionRecord,
-        related_item_ids: list[int],
+        related_item_ids: list[UUID],
     ) -> _DreamAuditChange:
         # Dream 只处理 active Item，前置状态固定为 active 且没有替代关系。
         return _DreamAuditChange(
@@ -980,8 +979,8 @@ class MemoryDreamService:
                 last_used_at = entry.last_used_at.isoformat()
             active_memories.append(
                 {
-                    "item_id": entry.item_id,
-                    "revision_id": entry.revision_id,
+                    "item_id": str(entry.item_id),
+                    "revision_id": str(entry.revision_id),
                     "version": entry.version,
                     "memory_key": entry.memory_key,
                     "type": entry.memory_type,
@@ -1001,8 +1000,8 @@ class MemoryDreamService:
 
 async def rollback_dream_by_user(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     dream_job_id: UUID,
     expected_after_catalog_version: int,
 ) -> MemoryDreamRollbackResponse:

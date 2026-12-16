@@ -4,8 +4,10 @@
 长事务），组装根据此构造审核员。判定与写入规则都在 PermissionService。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Any, Protocol
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from harness.domain.tool import ToolPolicy
 from permission.service import Behavior, evaluate_permission
@@ -16,11 +18,11 @@ class PermissionEvaluator(Protocol):
 
     async def evaluate(
         self,
-        session_id: int,
+        session_id: UUID,
         tool_name: str,
         tool_input: dict[str, Any] | None = None,
         agent_type: str | None = None,
-        workspace_id: int | None = None,
+        workspace_id: UUID | None = None,
         *,
         policy: ToolPolicy,
     ) -> Behavior: ...
@@ -34,11 +36,11 @@ class PermissionReads:
 
     async def evaluate(
         self,
-        session_id: int,
+        session_id: UUID,
         tool_name: str,
         tool_input: dict[str, Any] | None = None,
         agent_type: str | None = None,
-        workspace_id: int | None = None,
+        workspace_id: UUID | None = None,
         *,
         policy: ToolPolicy,
     ) -> Behavior:
