@@ -1,12 +1,12 @@
 """用户域的数据层；模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作。"""
 
-import hashlib
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
+from core.passwords import hash_password, needs_password_rehash, verify_password
 from database.integrity import unique_conflicts
 from user.models import UserRecord
 from user.repository import UserRepository
@@ -29,12 +29,32 @@ class UserService:
         self.repo = UserRepository(db)
 
     def _hash_password(self, password: str) -> str:
-        """密码哈希（MD5）"""
-        return hashlib.md5(password.encode("utf-8")).hexdigest()
+        """使用当前安全哈希格式保存密码。"""
+        return hash_password(password)
 
     def _verify_password(self, password: str, hashed_password: str) -> bool:
         """验证密码"""
-        return self._hash_password(password) == hashed_password
+        return verify_password(password, hashed_password)
+
+    async def ensure_initial_platform_admin(
+        self,
+        *,
+        username: str,
+        email: str,
+        password: str,
+    ) -> UUID | None:
+        """仅在用户表为空时创建平台管理员，锁与插入必须处于同一事务。"""
+        if not await self.lock_and_check_first_user():
+            return None
+
+        user = await self.repo.create(
+            username=username,
+            email=str(email),
+            password=self._hash_password(password),
+            full_name="系统管理员",
+            is_platform_admin=True,
+        )
+        return user.id
 
     async def create_user(
         self,
@@ -186,6 +206,10 @@ class UserService:
 
         if user.suspended:
             raise AgentException.message("用户已被禁用")
+
+        if needs_password_rehash(user.password):
+            user.password = self._hash_password(password)
+            await self.repo.update(user)
 
         return user
 

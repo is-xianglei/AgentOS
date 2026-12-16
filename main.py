@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 from contextlib import asynccontextmanager
 
@@ -39,6 +40,7 @@ from harness.bootstrap import (
     sandbox_maintenance,
 )
 from hooks.builtin import register_builtin_hooks
+from installation.service import InstallationService
 from market.actions import sync_official_presets
 from memory.jobs.actions import memory_consumers, start_memory_worker, stop_memory_worker
 from ontology_runtime.actions import (
@@ -48,6 +50,8 @@ from ontology_runtime.actions import (
 )
 from runtime.execution import shutdown_executions, stop_accepting_executions
 from tools.service import sync_builtin_tools
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -62,6 +66,20 @@ async def lifespan(app: FastAPI):
     async with AsyncSessionLocal() as db:
         await sync_official_presets(db)
         await db.commit()
+    # 首次安装只创建管理员与示例工作区；后续资源由示例内容包功能补充。
+    async with AsyncSessionLocal() as db:
+        installation = await InstallationService(db).ensure_initial_installation()
+        await db.commit()
+    if installation.created:
+        logger.warning(
+            "首次安装已创建管理员与示例工作区，初始密码=%s，请登录后立即修改",
+            installation.initial_password,
+            extra={
+                "admin_email": installation.admin_email,
+                "admin_username": installation.admin_username,
+                "workspace_name": "示例工作区",
+            },
+        )
     # run 事件流自检:Redis 缺配置或不可达时启动即失败,不静默降级到本地后端。
     await check_run_event_store()
     # 应用构建 Console 使用独立 Redis Stream，即使 run 事件配置为单进程模式也必须检查。

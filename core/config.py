@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from minio.helpers import check_bucket_name
-from pydantic import Field, field_validator, model_validator
+from pydantic import EmailStr, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     # 根日志级别,仅支持 DEBUG/INFO/WARNING/ERROR/CRITICAL(大小写不敏感);
     # 非法取值由 core/logging.py 的 setup_logging() 抛中文 AgentException,不静默回落。
     log_level: str = "INFO"
+
+    # --- 首次安装 ------------------------------------------------------------
+    # 仅在 organization.users 为空时使用；初始密码由安装编排生成一次性随机值。
+    bootstrap_admin_email: EmailStr = "admin@example.com"
+    bootstrap_admin_username: str = Field(default="admin", min_length=3, max_length=64)
 
     # --- LLM Provider 全局开关 -----------------------------------------------
     # 工作区数据库没有可用模型时才使用环境配置；启动不要求声明环境模型。

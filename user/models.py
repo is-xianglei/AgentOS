@@ -27,7 +27,7 @@ class UserRecord(Base):
     username: Mapped[str] = mapped_column(
         String(64), unique=True, index=True, comment="用户名(唯一)"
     )
-    password: Mapped[str] = mapped_column(String(255), comment="密码哈希(MD5)")
+    password: Mapped[str] = mapped_column(String(255), comment="密码哈希")
     full_name: Mapped[str | None] = mapped_column(
         String(128), nullable=True, comment="真实姓名"
     )
@@ -45,12 +45,12 @@ class UserRecord(Base):
     suspended: Mapped[bool] = mapped_column(
         Boolean, default=False, index=True, comment="是否被暂停使用"
     )
-    # 仅在注册时由 UserService.lock_and_check_first_user 判定写入。
+    # 由首位注册用户流程或首次安装初始化设置，接口不允许修改。
     is_platform_admin: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
         server_default=false(),
-        comment="是否平台管理员（平台首个注册用户）",
+        comment="是否平台管理员",
     )
 
     # OAuth 字段

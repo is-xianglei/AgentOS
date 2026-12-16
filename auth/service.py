@@ -3,7 +3,6 @@
 模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作，交回值对象；签发与校验 JWT 在动作层 auth/actions.py。
 """
 
-import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
@@ -12,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth.schemas import LoginRequest, RegisterRequest, UserInfo
 from core.errors import AgentException
+from core.passwords import hash_password, needs_password_rehash, verify_password
 from database.integrity import unique_conflicts
 from user.models import UserRecord
 from user.repository import UserRepository
@@ -50,12 +50,12 @@ class AuthService:
         self.repo = UserRepository(db)
 
     def _hash_password(self, password: str) -> str:
-        """密码哈希（MD5）"""
-        return hashlib.md5(password.encode("utf-8")).hexdigest()
+        """使用当前安全哈希格式保存密码。"""
+        return hash_password(password)
 
     def _verify_password(self, password: str, hashed_password: str) -> bool:
         """验证密码"""
-        return self._hash_password(password) == hashed_password
+        return verify_password(password, hashed_password)
 
     async def register(
         self,
@@ -94,6 +94,9 @@ class AuthService:
             raise AgentException.message("账号已被删除")
         if user.suspended:
             raise AgentException.message("账号已被禁用")
+
+        if needs_password_rehash(user.password):
+            user.password = self._hash_password(password)
 
         # 只改实体字段，随登录脚本（login_account）的事务提交。
         user.last_login_at = datetime.now(UTC)
