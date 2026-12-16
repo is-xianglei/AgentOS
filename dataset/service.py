@@ -14,6 +14,9 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from core.config import settings
 from core.errors import AgentException
 from dataset import lake
@@ -72,7 +75,6 @@ _ERROR_STATUS = {
     "object_storage_unavailable": 503,
 }
 MANUAL_SOURCES = ("upload", "manual")
-MANAGER_ROLES = frozenset({"owner", "admin"})
 
 
 def dataset_error(code: str, message: str, details: dict[str, Any] | None = None) -> AgentException:
@@ -606,7 +608,9 @@ class DatasetService:
 
     async def is_manager(self, workspace_id: int, user_id: int) -> bool:
         member = await WorkspaceService(self.db).require_active_membership(workspace_id, user_id)
-        return member.role in MANAGER_ROLES
+        return await AuthorizationService(self.db).allows_member(
+            workspace_id, member.id, Permission.DATASET_MANAGE
+        )
 
     async def bindings(self, workspace_id: int, dataset_id: int) -> list[dict[str, Any]]:
         # 本体依赖本域，调用时导入，避免加载期循环。

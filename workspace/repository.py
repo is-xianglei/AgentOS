@@ -1,8 +1,9 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import select
-from sqlalchemy.orm import joinedload
+from sqlalchemy import Integer, any_, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
 from workspace.models import WorkspaceMemberRecord, WorkspaceRecord
 
@@ -106,7 +107,6 @@ class WorkspaceMemberRepository:
         invited_by: int | None = None,
         invited_at: datetime | None = None,
         joined_at: datetime | None = None,
-        role: str = "member",
         department_id: int | None = None,
         job_title: str | None = None,
     ) -> WorkspaceMemberRecord:
@@ -123,7 +123,6 @@ class WorkspaceMemberRepository:
             existing.invited_by = invited_by
             existing.invited_at = invited_at
             existing.joined_at = joined_at
-            existing.role = role
             existing.department_id = department_id
             existing.job_title = job_title
             existing.is_deleted = False
@@ -138,7 +137,6 @@ class WorkspaceMemberRepository:
             invited_by=invited_by,
             invited_at=invited_at,
             joined_at=joined_at,
-            role=role,
             department_id=department_id,
             job_title=job_title,
         )
@@ -208,6 +206,24 @@ class WorkspaceMemberRepository:
             WorkspaceMemberRecord.user_id.in_(user_ids),
             WorkspaceMemberRecord.joined_at.is_not(None),
         )
+        return list(await self.db.scalars(stmt))
+
+    async def list_active_user_ids(
+        self,
+        workspace_id: int,
+        *,
+        department_id: int | None,
+        candidate_user_ids: list[int] | None,
+    ) -> list[int]:
+        stmt = select(WorkspaceMemberRecord.user_id).where(
+            WorkspaceMemberRecord.workspace_id == workspace_id,
+            WorkspaceMemberRecord.joined_at.is_not(None),
+        )
+        if department_id is not None:
+            stmt = stmt.where(WorkspaceMemberRecord.department_id == department_id)
+        if candidate_user_ids is not None:
+            candidate_ids = literal(candidate_user_ids, type_=ARRAY(Integer))
+            stmt = stmt.where(WorkspaceMemberRecord.user_id == any_(candidate_ids))
         return list(await self.db.scalars(stmt))
 
     async def list_by_user(self, user_id: int) -> list[WorkspaceMemberRecord]:

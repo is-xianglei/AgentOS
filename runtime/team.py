@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from core.event_bus import RunBus, RunStreamBus
 from core.run_events import get_run_event_store
+from core.storage_names import team_stream_key
 from harness.app.agent_service import ExecutionHandle
 from harness.domain.roles.subagent import AgentType
 from runtime.execution import launch_activation_execution
@@ -26,11 +27,6 @@ from session.service import TurnLaunch
 from team.service import ActivationLaunch
 
 logger = logging.getLogger(__name__)
-
-
-def team_stream_key(session_id: int) -> str:
-    """会话团队流在运行事件存储里的 key。"""
-    return f"team:{session_id}"
 
 
 class TurnLauncher(Protocol):

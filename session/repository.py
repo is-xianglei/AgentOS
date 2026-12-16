@@ -14,6 +14,7 @@ from session.models import (
     SessionInputRecord,
     SessionMessage,
     SessionRecord,
+    SessionContextRecord,
     SessionSnapshot,
     SessionTurnRecord,
 )
@@ -242,6 +243,45 @@ class SessionRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
+    async def get_context_for_update(
+        self,
+        session_id: int,
+        kind: str,
+        target_kind: str,
+        target_id: int,
+    ) -> SessionContextRecord | None:
+        """读取同目标的最近上下文并加锁，供 Service 在会话行锁内复用。"""
+        stmt = (
+            select(SessionContextRecord)
+            .where(
+                SessionContextRecord.session_id == session_id,
+                SessionContextRecord.kind == kind,
+                SessionContextRecord.target_kind == target_kind,
+                SessionContextRecord.target_id == target_id,
+                SessionContextRecord.is_deleted.is_(False),
+                SessionContextRecord.status != "closed",
+            )
+            .order_by(SessionContextRecord.id.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        return (await self.db.scalars(stmt)).first()
+
+    async def list_active_contexts_for_update(
+        self, session_id: int
+    ) -> list[SessionContextRecord]:
+        """锁定会话内当前 active 上下文，切换时统一挂起。"""
+        stmt = (
+            select(SessionContextRecord)
+            .where(
+                SessionContextRecord.session_id == session_id,
+                SessionContextRecord.status == "active",
+                SessionContextRecord.is_deleted.is_(False),
+            )
+            .with_for_update()
+        )
+        return list(await self.db.scalars(stmt))
+
     async def touch(self, session: SessionRecord) -> SessionRecord:
         """最后活跃时间记为当前：会话列表按它排序，回合建立、挂起、决定、终态与归档时刷新。"""
         session.last_active_at = datetime.now(UTC)
@@ -282,6 +322,11 @@ class SessionRepository:
             .order_by(SessionMessage.id)
         )
         return list(await self.db.scalars(stmt))
+
+    async def latest_message_id(self, session_id: int) -> int | None:
+        """取得会话当前已落库的消息水位。"""
+        stmt = select(func.max(SessionMessage.id)).where(SessionMessage.session_id == session_id)
+        return await self.db.scalar(stmt)
 
     async def list_messages_range(
         self,

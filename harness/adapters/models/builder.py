@@ -79,9 +79,12 @@ def build_resolved_model(record: ProviderEndpoint, effort: Effort | None) -> Res
     # type() 判断排除 bool 等 int 子类，与保存时的校验口径一致。
     if type(context_length) is not int:
         context_length = None
+    client = build_model_client(record)
     return ResolvedModel(
-        client=build_model_client(record),
+        client=client,
         settings=ModelSettings(model_id=record.model_name, effort=effort),
         provider_record_id=record.provider_id,
         context_length=context_length,
+        cached_capacity=client.cached_context_capacity,
+        count_input=client.count_context_input,
     )

@@ -4,6 +4,9 @@ from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from core.errors import AgentException
 from harness.app.tool_set import platform_tools
 from harness.domain.mcp import MCP_PREFIX
@@ -251,15 +254,14 @@ async def validate_tool_name(db: AsyncSession, tool_name: str, workspace_id: int
 
 async def _require_global_admin(db: AsyncSession, user_id: int, workspace_id: int) -> None:
     """全局规则会影响所有会话，只允许当前工作区管理员维护。"""
-    from workspace.service import WorkspaceService
-
-    WorkspaceService(db).require_workspace_role(workspace_id, user_id, {"owner", "admin"})
+    await AuthorizationService(db).require(workspace_id, user_id, Permission.TOOL_RULE_MANAGE)
 
 
 async def _require_session_owner(db: AsyncSession, session_id: int, user_id: int, workspace_id: int) -> None:
     """会话级规则只允许会话创建者维护，避免共享读取者修改审批策略。"""
     from session.service import SessionService
 
+    await AuthorizationService(db).require(workspace_id, user_id, Permission.TOOL_RULE_SESSION)
     await SessionService(db).require_write_access(session_id, user_id, workspace_id)
 
 

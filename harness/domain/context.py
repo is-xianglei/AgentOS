@@ -1,16 +1,19 @@
 """模型调用上下文：一次调用要交给模型的指令、消息、工具与输出类型。
 
 ``Context`` 只描述「说什么」，不描述「怎么调」：模型名、思考强度、输出上限等调用参数
-在应用层的 ModelSettings 里按调用传入。记忆与项目规范不单列字段，由角色渲染进
-instruction 或 messages，模型客户端不需要懂它们的语义。
+在应用层的 ModelSettings 里按调用传入。模型输入以 instruction、messages 和 tools 为准，
+分段归属、工具来源及召回正文另用于统计，不写进供应商请求。
 """
 
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from core.context_usage import ContextBreakdown, ContextCategory
 from core.errors import AgentException
-from harness.domain.messages import Message, message_from_row
+from harness.domain.messages import Message, UserMessage, message_from_row
+from harness.domain.prompts.artifacts import DOCUMENT_ATTACHMENT, IMAGE_ATTACHMENT
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,7 @@ class ToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any] = field(default_factory=dict)
+    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,7 @@ class PromptBlock:
 
     text: str
     cache_breakpoint: bool = False
+    sections: tuple[tuple[ContextCategory, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,7 @@ class Context[O]:
     messages: tuple[Message, ...]
     tools: tuple[ToolSpec, ...] = ()
     output_type: type[O] | None = None
+    recalled_memory: str | None = None
 
     def require_output_type(self) -> type[O]:
         """取结构化输出的目标类型，缺失时抛中文异常。"""
@@ -59,6 +65,56 @@ class Context[O]:
         if isinstance(self.instruction, tuple):
             raise AgentException.message("结构化输出的指令只支持纯文本")
         return self.instruction
+
+
+def estimate_context_input(context: Context[None]) -> tuple[ContextBreakdown, bool]:
+    """估算已组装输入的文本分项，并标记是否包含需要单独计数的内联图片。"""
+    breakdown = dict.fromkeys(ContextCategory, 0)
+    instruction = context.instruction
+    if isinstance(instruction, str):
+        breakdown[ContextCategory.SYSTEM_PROMPT] = (len(instruction.encode()) + 3) // 4
+    elif instruction is not None:
+        for block in instruction:
+            sections = block.sections or ((ContextCategory.SYSTEM_PROMPT, block.text),)
+            for category, text in sections:
+                # 每段保留拼接分隔符的近似开销。
+                breakdown[category] += (len(text.encode()) + 5) // 4
+
+    for tool in context.tools:
+        definition = {
+            "name": tool.name,
+            "description": tool.description,
+            "schema": tool.input_schema,
+        }
+        text = json.dumps(definition, ensure_ascii=False, separators=(",", ":"))
+        category = ContextCategory.TOOLS
+        if (tool.source or "").startswith("mcp:"):
+            category = ContextCategory.MCP
+        breakdown[category] += (len(text.encode()) + 3) // 4
+
+    has_images = False
+    for message in context.messages:
+        if isinstance(message, UserMessage):
+            text = message.text
+            for artifact in message.artifacts:
+                template = DOCUMENT_ATTACHMENT
+                if artifact.data is not None or artifact.content_type.startswith("image/"):
+                    template = IMAGE_ATTACHMENT
+                if artifact.data is not None:
+                    has_images = True
+                text += template.format(
+                    filename=artifact.filename, artifact_id=artifact.artifact_id,
+                )
+        else:
+            text = json.dumps(message.to_content(), ensure_ascii=False, separators=(",", ":"))
+        breakdown[ContextCategory.CONVERSATION] += (len(text.encode()) + 3) // 4 + 3
+
+    if context.recalled_memory:
+        tokens = (len(context.recalled_memory.encode()) + 3) // 4
+        breakdown[ContextCategory.CONVERSATION] -= tokens
+        breakdown[ContextCategory.MEMORY] += tokens
+
+    return tuple(breakdown.items()), has_images
 
 
 def messages_from_rows(rows: Iterable[Mapping[str, Any]]) -> tuple[Message, ...]:

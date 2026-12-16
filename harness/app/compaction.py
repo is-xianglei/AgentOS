@@ -122,7 +122,7 @@ class ContextCompaction:
             if event.kind is ModelEventKind.TURN_RESULT:
                 result = event.result
         if result is None:
-            raise AgentException.message("自动压缩失败：LLM 流未产出终局结果")
+            raise AgentException.message("上下文压缩失败：模型流未产出终局结果")
         return self._compactor.summary_messages(result.text, messages)
 
     def _resolve_model(self) -> ResolvedModel:

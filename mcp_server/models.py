@@ -53,13 +53,13 @@ class McpServerRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     owner_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
-        comment="私有 server 的所有者用户ID，空表示工作区共享 server",
+        comment="私有 server 的所有者用户ID（关联 users.id 主键），空表示工作区共享 server",
     )
     server_key: Mapped[str] = mapped_column(
         String(24),
@@ -122,7 +122,7 @@ class McpServerRecord(Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="创建者用户ID",
+        comment="创建者用户ID（关联 users.id 主键）",
     )
 
 
@@ -144,7 +144,7 @@ class McpServerSecretRecord(Base):
     server_id: Mapped[int] = mapped_column(
         ForeignKey("mcp_servers.id", ondelete="CASCADE"),
         index=True,
-        comment="所属 MCP server ID",
+        comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
     )
     headers: Mapped[dict[str, str]] = mapped_column(
         MutableDict.as_mutable(json_type()),
@@ -174,7 +174,7 @@ class McpOAuthClientRecord(Base):
     server_id: Mapped[int] = mapped_column(
         ForeignKey("mcp_servers.id", ondelete="CASCADE"),
         index=True,
-        comment="所属 MCP server ID",
+        comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
     )
     issuer: Mapped[str | None] = mapped_column(
         String(2048),
@@ -207,12 +207,12 @@ class McpOAuthTokenRecord(Base):
     server_id: Mapped[int] = mapped_column(
         ForeignKey("mcp_servers.id", ondelete="CASCADE"),
         index=True,
-        comment="所属 MCP server ID",
+        comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
-        comment="授权用户ID",
+        comment="授权用户ID（关联 users.id 主键）",
     )
     issuer: Mapped[str | None] = mapped_column(
         String(2048),

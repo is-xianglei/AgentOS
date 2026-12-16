@@ -18,8 +18,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
+
+from core.context_usage import ContextWindow
 
 
 class ActorRole(str, Enum):
@@ -38,6 +41,7 @@ class EventType(str, Enum):
 
     TURN_START = "turn_start"
     TURN_END = "turn_end"
+    CONTEXT_USAGE = "context_usage"
     BLOCK_START = "block_start"
     BLOCK_STOP = "block_stop"
     THINKING_DELTA = "thinking_delta"
@@ -53,7 +57,11 @@ class EventType(str, Enum):
 SUBAGENT_EVENT_TYPE = "subagent_event"
 
 # 子运行不会产出的事件类型:子代理与成员不能发起人工交互,编排进度只由编排者产出。
-_MAIN_ONLY_TYPES = frozenset({EventType.INTERACTION_REQUEST, EventType.WORKFLOW_PROGRESS})
+_MAIN_ONLY_TYPES = frozenset({
+    EventType.INTERACTION_REQUEST,
+    EventType.WORKFLOW_PROGRESS,
+    EventType.CONTEXT_USAGE,
+})
 
 
 class BlockType(str, Enum):
@@ -324,6 +332,8 @@ class StreamEvent:
     progress: WorkflowProgressInfo | None = None
     task: str | None = None
     sequence: int | None = None
+    context_window: ContextWindow | None = None
+    context_updated_at: datetime | None = None
 
     def __post_init__(self) -> None:
         """构造期校验归属:reducer 的「子运行 error 即收口」与外层字段齐全都依赖这里,不靠约定。"""
@@ -361,6 +371,16 @@ class StreamEvent:
             session_id=session_id,
             stop_reason=stop_reason,
             usage=usage,
+        )
+
+    @classmethod
+    def context_usage(cls, session_id: int, window: ContextWindow) -> StreamEvent:
+        return cls(
+            type=EventType.CONTEXT_USAGE,
+            origin=MAIN,
+            session_id=session_id,
+            context_window=window,
+            context_updated_at=datetime.now(UTC),
         )
 
     # ---- 工厂方法:内容块 ----
@@ -495,6 +515,8 @@ class StreamEvent:
             data["interaction"] = self.interaction.to_dict()
         if self.usage is not None:
             data["usage"] = self.usage.to_dict()
+        if self.context_window is not None and self.context_updated_at is not None:
+            data["context_window"] = self.context_window.to_dict(self.context_updated_at)
         if self.error is not None:
             data["error"] = self.error.to_dict()
         if self.progress is not None:

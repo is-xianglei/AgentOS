@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from minio.helpers import check_bucket_name
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
@@ -137,6 +138,14 @@ class Settings(BaseSettings):
     db_statement_timeout_seconds: float = Field(default=30, gt=0)  # 单条语句上限
     db_idle_in_transaction_timeout_seconds: float = Field(default=60, gt=0)  # 事务内空闲上限
 
+    # 同一部署的 API 与后台进程共享，不使用随进程变化的 instance_id。
+    storage_namespace: str = Field(
+        default="local",
+        min_length=1,
+        max_length=32,
+        pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    )
+
     # --- Redis ---------------------------------------------------------------
     redis_url: str | None = None
     redis_password: str | None = None
@@ -187,6 +196,7 @@ class Settings(BaseSettings):
     sandbox_watch_poll_seconds: float = Field(default=2, gt=0)  # 后台命令看护的轮询间隔
     sandbox_watch_lease_seconds: int = Field(default=30, ge=5)  # 看护租约
     sandbox_host_root: str | None = None  # host 驱动的沙箱目录根;driver=host 时必填
+    sandbox_host_helper_timeout_seconds: int = Field(default=30, ge=1)  # 本机命令助手单次调用期限
 
     # --- CubeSandbox(driver=cube 时使用) -----------------------
     cube_api_url: str | None = None  # CubeAPI 地址,driver=cube 时必填
@@ -196,6 +206,7 @@ class Settings(BaseSettings):
     cube_proxy_port_http: int = Field(default=80, ge=1, le=65535)
     cube_sandbox_domain: str = "cube.app"
     cube_request_timeout_seconds: float = Field(default=30, gt=0)  # 控制面短路由时限
+    cube_helper_timeout_seconds: int = Field(default=15, ge=1)  # 数据面命令助手单次调用期限
     # 是否允许 http 的 CubeAPI 地址:API Key 会明文传输,只在可信内网调试时打开。
     cube_allow_insecure_http: bool = False
 
@@ -225,13 +236,14 @@ class Settings(BaseSettings):
     nats_url: str | None = None
     nats_stream: str = "AGENTOS_DATA"
     nats_subject_prefix: str = "agentos"
-    # MinIO 对象存储:导入原始文件、试运行结果、文件资产;只用一个桶,按前缀分目录。
-    # 四项缺一即视为未配置,用到它的接口返回 503。
+    # MinIO 每套部署使用一个桶，默认按命名空间生成桶名。
     minio_endpoint: str | None = None
     minio_access_key: str | None = None
     minio_secret_key: str | None = None
     minio_secure: bool = False
-    minio_bucket: str = "agentos-data"
+    minio_bucket: str = Field(
+        default_factory=lambda data: f"agentos-{data['storage_namespace']}-objects",
+    )
     # Python 流水线脚本在会话沙箱驱动里执行的时限(秒),同参考项目缺省 120。
     python_script_timeout_seconds: int = Field(default=120, ge=5, le=1800)
     # n8n 引擎:地址与 API Key 都配置才可用;未配置时新建流水线的 n8n 选项置灰。
@@ -298,6 +310,14 @@ class Settings(BaseSettings):
         """.env 留空的键会被读成空串,归一成 None(交给 SDK 自动计算超时)。"""
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("minio_bucket")
+    @classmethod
+    def _check_bucket_name(cls, value: str) -> str:
+        """显式留空表示禁用对象存储。"""
+        if value:
+            check_bucket_name(value, strict=True)
         return value
 
     @field_validator("public_base_url", mode="before")

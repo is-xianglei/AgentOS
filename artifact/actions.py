@@ -13,6 +13,7 @@ from artifact.service import ArtifactService, ArtifactView
 from core import object_storage
 from core.errors import AgentException
 from core.object_storage import ObjectStorageUnavailable
+from core.storage_names import ARTIFACT
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ async def upload_artifact(
         return existing
 
     artifact_id = str(uuid.uuid4())
-    object_key = f"artifacts/{workspace_id}/{artifact_id}"
+    object_key = ARTIFACT.pattern.format(workspace_id=workspace_id, artifact_id=artifact_id)
     inferred_content_type, _ = guess_type(safe_name)
     resolved_content_type = inferred_content_type or "application/octet-stream"
     try:

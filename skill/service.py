@@ -4,6 +4,9 @@ from typing import Any, Literal
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from core.errors import AgentException
 from skill.models import SkillRecord
 from skill.bundle import (
@@ -18,9 +21,7 @@ from skill.bundle import (
 )
 from skill.repository import SkillRepository
 from skill.schemas import SkillDetailResponse, SkillResourceItem, SkillResponse
-from workspace.service import WorkspaceService
 
-_WRITE_ROLES = {"owner", "admin"}
 
 
 @dataclass(frozen=True)
@@ -99,11 +100,9 @@ class SkillService:
         self.repo = SkillRepository(db)
 
     async def require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        """写操作仅限工作区 owner 和 admin；上传在解析 zip 之前先过这一关。"""
-        await WorkspaceService(self.db).require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            _WRITE_ROLES,
+        """写操作要求技能维护权限；上传在解析 zip 之前先过这一关。"""
+        await AuthorizationService(self.db).require(
+            workspace_id, actor_user_id, Permission.SKILL_WRITE
         )
 
     async def require_writable_skill(

@@ -1,0 +1,1397 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hyperreal · 应用会话工作台</title>
+<style>
+:root {
+  color-scheme: dark;
+  --deep:#101010; --panel:#1c1c1c; --surface:#232323; --hover:#2a2a2a; --border:#363636;
+  --subtle:#2a2a2a; --text:#eeece8; --muted:#aaa49f; --dim:#918b86; --accent:#2dd4bf;
+  --tint:#15312d; --amber:#e9ae65; --amber-bg:#362a1b; --red:#f59489; --red-bg:#36221f;
+  --green:#75d5a6; --green-bg:#1b3127; --shade:rgb(0 0 0 / 60%);
+  --font:MiSans,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:"JetBrains Mono Variable",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --deep:#f4f6f7; --panel:#fff; --surface:#eef1f3; --hover:#e7ecef; --border:#d8dfe3;
+  --subtle:#e7ecef; --text:#252c30; --muted:#5f6b73; --dim:#5f6b73; --accent:#0f766e;
+  --tint:#d9f4ed; --amber:#86500e; --amber-bg:#faecd9; --red:#a63d32; --red-bg:#fae6e2;
+  --green:#186c4e; --green-bg:#e2f3e9; --shade:rgb(20 32 48 / 35%);
+}
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+body { margin:0; background:var(--deep); color:var(--text); font:13px/1.55 var(--font); overflow:hidden }
+button,input,select,textarea { color:inherit; font:inherit }
+button { cursor:pointer }
+button:disabled { opacity:.45; cursor:default }
+button,textarea,input,select,summary { -webkit-tap-highlight-color:transparent }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+button { white-space:nowrap }
+input,textarea,select { min-width:0 }
+svg.icon { width:15px; height:15px; flex:none; vertical-align:middle; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
+.mono { font-family:var(--mono); font-size:11px; font-variant-numeric:tabular-nums }
+.muted { color:var(--muted) }
+.dim { color:var(--dim) }
+.ellipsis { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0 }
+.dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; flex:none }
+.sep { width:1px; height:17px; background:var(--border); flex:none }
+.push { margin-inline-start:auto }
+.btn { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-height:28px; padding:0 9px; border:1px solid transparent; border-radius:5px; background:transparent; color:var(--muted); font-size:12px; font-weight:500 }
+.btn:hover:not(:disabled),.btn[aria-pressed="true"] { color:var(--text); background:var(--hover) }
+.btn.outline { border-color:var(--border); color:var(--text) }
+.btn.primary { background:var(--accent); color:var(--deep); border-color:var(--accent); font-weight:650 }
+[data-theme="light"] .btn.primary { color:#fff }
+.btn.primary:hover:not(:disabled) { background:color-mix(in srgb,var(--accent),var(--surface) 13%) }
+.btn.square { width:29px; padding:0 }
+.btn.link { color:var(--accent); padding-inline:5px }
+.btn svg.icon { width:14px; height:14px }
+.shell { display:grid; grid-template-rows:48px minmax(0,1fr); height:100vh; height:100dvh }
+.command { display:flex; min-width:0; align-items:center; gap:10px; padding:0 13px; background:var(--panel); border-bottom:1px solid var(--border) }
+.brand { display:flex; align-items:center; gap:8px; font-size:15px; font-weight:650; letter-spacing:.01em }
+.brand-mark { width:17px; height:19px; color:var(--accent); flex:none }
+.enterprise { font-size:10px; padding:0 5px; color:var(--dim); border:1px solid var(--border); border-radius:3px; font-weight:400; letter-spacing:0 }
+.command .search { justify-content:flex-start; min-width:220px; padding-inline:8px; border:1px solid var(--border); background:var(--deep); gap:8px }
+.command kbd { margin-inline-start:auto; line-height:17px; font:10px var(--mono); padding:2px 4px; border:1px solid var(--border); border-radius:3px; color:var(--dim) }
+.health { display:flex; align-items:center; gap:6px; color:var(--accent); padding:0 5px }
+.user-menu { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--muted); padding:0 5px }
+.avatar { width:23px; height:23px; display:inline-grid; place-items:center; color:var(--accent); border-radius:5px; background:var(--tint); flex:none; font-weight:700 }
+.avatar.user { color:var(--text); background:var(--hover); border-radius:50%; font-size:10px }
+.workspace { display:grid; grid-template-columns:48px 276px minmax(0,1fr); min-height:0; position:relative }
+.workspace.collapsed { grid-template-columns:48px minmax(0,1fr) }
+.workspace.collapsed .sidebar { display:none }
+.rail { background:var(--panel); border-right:1px solid var(--border); display:flex; flex-direction:column; align-items:center; gap:5px; padding:8px 0; z-index:3 }
+.rail .btn { width:36px; height:36px; color:var(--dim); position:relative }
+.rail svg.icon { width:17px; height:17px }
+.rail .btn[aria-pressed="true"] { color:var(--accent); background:var(--tint) }
+.rail .btn[aria-pressed="true"]::before { content:""; position:absolute; inset-inline-start:-6px; width:2px; height:16px; background:var(--accent); border-radius:2px }
+.rail .rail-end { margin-block-start:auto }
+.rail [aria-disabled="true"] { opacity:.75 }
+.sidebar { display:flex; flex-direction:column; min-height:0; background:var(--panel); border-right:1px solid var(--border) }
+.sidebar-top { padding:10px 10px 7px; border-bottom:1px solid var(--subtle) }
+.workspace-picker { width:100%; height:41px; justify-content:flex-start; border:1px solid var(--border); background:var(--surface); color:var(--text); text-align:left; margin-bottom:9px }
+.picker-mark { display:grid; place-items:center; width:24px; height:24px; border-radius:5px; color:var(--accent); background:var(--tint) }
+.workspace-picker span:nth-child(2) { line-height:1.3 }
+.workspace-picker small { display:block; font-size:10px; color:var(--dim) }
+.quick { display:flex; gap:4px }
+.quick .btn { flex:1; justify-content:flex-start }
+.quick #create-entry { color:var(--accent) }
+.sidebar-scroll { overflow:auto; padding:8px 8px 16px; flex:1 }
+.group { margin-block-end:15px }
+.group > summary { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:11px; cursor:pointer; padding:4px 5px 6px; list-style:none }
+.group > summary::-webkit-details-marker { display:none }
+.group > summary .icon { width:12px; height:12px }
+.group:not([open]) > summary .icon { rotate:-90deg }
+.side-row { display:flex; align-items:center; gap:7px; margin:2px 0; width:100%; height:29px; text-align:left; justify-content:flex-start; color:var(--muted); padding:0 7px }
+.side-row .label { flex:1 }
+.side-row .side-meta { color:var(--dim); flex:none; font-size:10px }
+.side-row.current { background:var(--hover); color:var(--text); border-color:var(--border) }
+.side-row.current .icon { color:var(--accent) }
+.side-child { margin-inline-start:15px; width:calc(100% - 15px); padding-inline-start:10px; position:relative }
+.side-child::before { content:""; position:absolute; left:-2px; top:0; bottom:0; width:1px; background:var(--border) }
+.side-empty { font-size:12px; margin:5px 7px; color:var(--dim) }
+.scrim { display:none }
+.workbench { min-width:0; min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr) }
+.workhead { height:58px; display:flex; align-items:center; gap:10px; padding:0 15px; border-bottom:1px solid var(--border); background:var(--deep); min-width:0 }
+.work-title { min-width:0; line-height:1.4 }
+.work-title h1 { margin:0; font-size:13px; font-weight:650 }
+.work-title p { margin:3px 0 0; font-size:11px; color:var(--dim) }
+.segment { display:flex; align-items:center; gap:2px; border:1px solid var(--border); padding:2px; border-radius:6px; background:var(--panel); flex:none }
+.segment .btn { min-height:25px; padding:0 8px }
+.segment .btn[aria-pressed="true"] { background:var(--accent); color:var(--deep) }
+[data-theme="light"] .segment .btn[aria-pressed="true"] { color:#fff }
+.workbody { display:grid; grid-template-columns:minmax(0,1fr); min-height:0 }
+.workbody[data-view="split"] { grid-template-columns:minmax(0,.88fr) minmax(0,1.12fr) }
+.workbody[data-view="split"] .app-panel { border-left:1px solid var(--border) }
+.chat { display:flex; flex-direction:column; min-height:0; min-width:0; background:var(--deep) }
+.chat-scroll { flex:1; overflow:auto; min-height:0; scrollbar-width:thin }
+.messages { max-width:790px; margin:auto; padding:22px clamp(16px,2.6vw,40px) 18px; display:flex; flex-direction:column; gap:21px }
+.thread-meta { display:flex; align-items:center; gap:9px; color:var(--dim); font-size:11px; margin-bottom:2px }
+.thread-meta::before,.thread-meta::after { content:""; background:var(--subtle); height:1px; flex:1 }
+.msg { min-width:0 }
+.msg.user-msg { align-self:flex-end; width:fit-content; max-width:90% }
+.msg-head { display:flex; gap:8px; align-items:center; margin-bottom:8px; font-size:12px; font-weight:600 }
+.msg-head .avatar { width:24px; height:24px }
+.msg-head .time { color:var(--dim); font-weight:400; margin-left:2px }
+.user-msg .msg-head { justify-content:flex-end; margin-bottom:5px; color:var(--muted) }
+.bubble { border:1px solid var(--border); background:var(--panel); border-radius:8px 8px 3px 8px; padding:9px 12px; line-height:1.65; overflow-wrap:anywhere; white-space:pre-wrap }
+.reply { color:var(--text); line-height:1.7; overflow-wrap:anywhere; white-space:pre-wrap }
+.agent-card { margin-top:10px; border:1px solid var(--border); border-radius:6px; background:var(--panel); padding:9px 10px }
+.agent-card .card-title { display:flex; align-items:center; gap:7px; font-size:12px; font-weight:600 }
+.agent-card .card-title .icon { color:var(--accent) }
+.agent-card p { margin:4px 0 0; color:var(--muted); font-size:11px }
+.agent-card .card-action { margin-top:8px }
+.agent-card .card-action .btn { min-height:26px }
+.chat-empty { margin:auto; padding:32px 22px; width:min(100%,480px) }
+.chat-empty .avatar { width:30px; height:30px; margin-bottom:8px }
+.chat-empty h2 { margin:0 0 3px; font-size:18px; font-weight:600 }
+.chat-empty p { margin:0 0 13px; color:var(--muted) }
+.composer { border-top:1px solid var(--border); padding:10px clamp(16px,2.6vw,40px) 15px }
+.composer-inner { max-width:710px; margin:0 auto }
+.suggestions { display:flex; gap:5px; margin-bottom:8px; overflow:auto; scrollbar-width:thin; padding:2px 2px 3px }
+.suggestions .btn { min-height:25px; font-size:11px; background:var(--panel); border-color:var(--subtle); padding:0 7px }
+.frame { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:8px 9px }
+.frame:focus-within { border-color:color-mix(in srgb,var(--accent) 55%,var(--border)) }
+.frame textarea { display:block; border:0; outline:0; resize:vertical; background:transparent; min-height:45px; max-height:105px; width:100%; padding:3px; font-size:13px }
+.compose-tools { display:flex; align-items:center; gap:4px }
+.compose-tools .context-label { display:flex; align-items:center; gap:5px; padding:0 5px; color:var(--muted); font-size:11px }
+.compose-tools .send { width:29px; min-height:27px; margin-left:auto }
+.app-panel { display:grid; grid-template-rows:auto auto auto minmax(0,1fr) auto; min-width:0; min-height:0; background:var(--deep) }
+.statusline,.toolbar { display:flex; align-items:center; min-width:0; gap:8px; padding:0 12px; border-bottom:1px solid var(--border) }
+.statusline { height:34px; background:var(--panel); font-size:11px }
+.statusline .app-symbol { color:var(--accent) }
+.toolbar { min-height:42px; background:var(--deep) }
+.toolbar .btn { min-height:26px; gap:5px; padding-inline:7px; flex:none }
+.toolbar .btn.square { padding:0; width:26px }
+.toolbar .active-tab { color:var(--accent); background:var(--tint) }
+.tag { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; color:var(--muted); background:var(--hover); border-radius:4px; padding:1px 5px; font-size:10px; font-weight:550; width:max-content }
+.tag.teal { color:var(--accent); background:var(--tint) }
+.tag.amber { color:var(--amber); background:var(--amber-bg) }
+.tag.red { color:var(--red); background:var(--red-bg) }
+.tag.green { color:var(--green); background:var(--green-bg) }
+.preview-tools { display:flex; align-items:center; gap:5px; min-width:0; min-height:39px; padding:5px 9px; background:var(--panel); border-bottom:1px solid var(--border) }
+.preview-tools .btn { width:25px; min-height:25px; padding:0 }
+.preview-tools .btn[aria-pressed="true"] { background:var(--tint); color:var(--accent) }
+.preview-controls,.preview-device { display:flex; gap:2px; align-items:center; flex:none }
+.preview-device { border:1px solid var(--border); border-radius:5px; padding:1px }
+.preview-device .btn { min-height:22px; width:24px }
+.preview-address { flex:1; min-width:42px; margin:0 }
+.preview-address input { width:100%; height:26px; padding:0 8px }
+.preview-tools[data-picking] .preview-address input { border-color:var(--accent) }
+.app-scroll { grid-row:4 }
+.dev-console { grid-row:5 }
+.app-scroll { overflow:auto; min-height:0; scrollbar-width:thin }
+.preview-frame { container-type:inline-size; min-height:100% }
+.app-scroll[data-viewport="mobile"] { background:var(--surface); padding:10px }
+.app-scroll[data-viewport="mobile"] .preview-frame { width:min(100%,390px); margin-inline:auto; background:var(--deep); border:1px solid var(--border); border-radius:8px }
+.preview-frame[data-inspecting] [data-inspect] { cursor:crosshair }
+.preview-frame[data-inspecting] [data-inspect]:hover,.preview-frame[data-inspecting] [data-inspect]:focus-visible { outline:1px solid var(--accent); outline-offset:2px }
+.preview-frame [data-inspect][data-picked] { outline:1px solid var(--accent); outline-offset:2px }
+.compose-context-chip { display:flex; align-items:center; gap:5px; width:max-content; max-width:100%; padding:2px 4px 2px 7px; margin:0 0 4px; border:1px solid var(--border); border-radius:5px; color:var(--accent); background:var(--tint); font-size:11px }
+.compose-context-chip .btn { min-height:20px; width:20px; color:inherit }
+.msg-attachment { display:flex; align-items:center; gap:5px; margin-bottom:5px; color:var(--accent); font-size:11px }
+.dev-console { min-width:0; border-top:1px solid var(--border); background:var(--panel) }
+.dev-console summary { display:flex; align-items:center; gap:7px; width:max-content; max-width:100%; min-height:32px; padding:0 10px; list-style:none; cursor:pointer; font-size:12px }
+.dev-console summary::-webkit-details-marker { display:none }
+.dev-console summary .icon { width:13px; height:13px; color:var(--dim) }
+.dev-console[open] summary > .icon:first-child { rotate:180deg }
+.console-state { display:flex; align-items:center; gap:5px; color:var(--dim); font-size:10px }
+.dev-console[open] .console-state .dot { color:var(--accent) }
+.console-drawer { position:relative }
+.console-controls { display:flex; align-items:center; gap:9px; position:absolute; right:7px; top:-32px; min-height:32px; font-size:11px; color:var(--muted) }
+.console-controls label { display:flex; align-items:center; gap:3px; cursor:pointer }
+.console-controls input { margin:0; accent-color:var(--accent) }
+.console-controls .btn { min-height:24px; gap:3px; font-size:11px }
+.console-log { height:clamp(100px,23dvh,224px); margin:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; padding:6px 10px; background:var(--deep); border-top:1px solid var(--border); color:var(--muted); font:11px/1.65 var(--mono); overflow-wrap:anywhere }
+.console-line { display:grid; grid-template-columns:max-content max-content minmax(0,1fr); align-items:baseline; gap:7px }
+.console-line time { color:var(--dim) }
+.console-line .log-source { color:var(--accent) }
+.console-line[data-level="warn"] .log-source,.console-line[data-level="warn"] .log-message { color:var(--amber) }
+.console-line[data-level="error"] .log-source,.console-line[data-level="error"] .log-message { color:var(--red) }
+@media (max-width:420px) {
+  .preview-tools { padding-inline:6px; gap:3px }
+  .preview-controls { gap:0 }
+  .console-controls { gap:5px; right:4px }
+}
+@media (max-height:480px) {
+  .console-log { height:clamp(60px,19dvh,95px) }
+}
+.app-content { padding:18px; max-width:1150px; margin-inline:auto }
+.app-content h2 { margin:0; font-size:20px; line-height:1.3; font-weight:630; letter-spacing:-.015em }
+.app-content h3 { margin:0; font-size:13px; font-weight:620 }
+.app-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px }
+.app-heading p { margin:4px 0 0; color:var(--dim); font-size:11px }
+.meta-row { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:14px }
+.meta-row .meta-chip { display:flex; align-items:center; gap:6px; padding:3px 7px; background:var(--panel); border:1px solid var(--subtle); border-radius:5px; color:var(--muted); font-size:11px; text-align:left }
+.meta-row .meta-chip:hover { border-color:var(--border); color:var(--text) }
+.meta-chip .icon { width:13px; height:13px }
+.stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-bottom:14px }
+.stat { min-width:0; padding:9px 10px; border:1px solid var(--border); border-radius:6px; background:var(--panel) }
+.stat-top { display:flex; align-items:center; justify-content:space-between; gap:5px; font-size:11px; color:var(--muted) }
+.stat-top .icon { width:13px; height:13px; color:var(--dim) }
+.stat strong { display:block; font:600 21px/1.45 var(--mono); color:var(--text); margin-top:3px }
+.stat.risk strong { color:var(--amber) }
+.box { border:1px solid var(--border); background:var(--panel); border-radius:6px; min-width:0; overflow:hidden }
+.box + .box { margin-top:11px }
+.boxbar { display:flex; align-items:center; gap:7px; padding:8px 9px; border-bottom:1px solid var(--border); min-height:43px }
+.boxbar h3 { white-space:nowrap }
+.field { background:var(--deep); border:1px solid var(--border); border-radius:5px; padding:5px 7px; font-size:12px; color:var(--text) }
+.boxbar input { width:clamp(68px,24%,146px); min-width:60px; padding:4px 6px }
+.boxbar select { padding:4px 5px }
+.table-wrap { overflow-x:auto }
+table { border-collapse:collapse; width:100%; text-align:left; font-size:12px }
+th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--subtle); white-space:nowrap }
+th:first-child,td:first-child { padding-left:10px }
+th:last-child,td:last-child { padding-right:10px }
+th { color:var(--dim); background:var(--surface); font-weight:500; font-size:11px }
+td { color:var(--muted) }
+tr:last-child td { border-bottom:0 }
+tr[data-selected] td { background:color-mix(in srgb,var(--accent) 8%,var(--panel)) }
+.table-select { background:none; padding:0; border:0; color:var(--text); font-weight:550; font-size:12px }
+.table-select:hover,.table-select[aria-pressed="true"] { color:var(--accent) }
+.table-foot { padding:6px 10px; font-size:11px; color:var(--dim); border-top:1px solid var(--subtle) }
+.detail-body { padding:10px 12px; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px }
+.detail-body dl { margin:0 }
+.detail-body dt { color:var(--dim); font-size:11px }
+.detail-body dd { margin:3px 0 0; font-size:12px; overflow-wrap:anywhere }
+.trend { display:flex; align-items:flex-end; gap:10px; min-height:95px; padding:11px 12px 8px }
+.trend div { display:grid; gap:4px; width:100%; text-align:center; color:var(--dim); font-size:10px }
+.trend span { display:block; background:var(--tint); border-top:2px solid var(--accent); border-radius:2px 2px 0 0 }
+.version-list { display:grid; gap:9px }
+.version-card { border:1px solid var(--border); border-radius:6px; background:var(--panel); padding:11px 12px }
+.version-card header { display:flex; gap:7px; align-items:center; flex-wrap:wrap }
+.version-card header strong { font-size:13px }
+.version-card p { margin:6px 0 9px; color:var(--muted); font-size:12px }
+.version-actions { display:flex; gap:5px; flex-wrap:wrap }
+.empty-panel { padding:26px 14px; text-align:center; color:var(--muted); border:1px dashed var(--border); border-radius:6px }
+.market { overflow:auto; background:var(--deep); padding:18px }
+.market .box { max-width:760px }
+.market-row { display:flex; gap:8px; padding:10px; align-items:center; border-bottom:1px solid var(--border) }
+.market-row:last-child { border:0 }
+.toast { position:fixed; inset:auto 19px 18px auto; max-width:min(350px,calc(100% - 36px)); display:flex; align-items:center; gap:8px; z-index:7; border:1px solid var(--border); border-radius:6px; background:var(--surface); box-shadow:0 6px 18px var(--shade); padding:9px 13px; font-size:12px }
+.toast .icon { color:var(--accent) }
+dialog { width:min(462px,calc(100% - 28px)); max-height:calc(100dvh - 28px); padding:0; overflow:auto; overscroll-behavior:contain; color:var(--text); background:var(--panel); border:1px solid var(--border); border-radius:9px; box-shadow:0 16px 55px var(--shade) }
+dialog::backdrop { background:var(--shade) }
+.dialog-head { display:flex; align-items:flex-start; gap:12px; justify-content:space-between; padding:14px 16px 11px; border-bottom:1px solid var(--subtle) }
+.dialog-head h2 { font-size:15px; margin:1px 0 0 }
+.dialog-body { padding:14px 16px; display:grid; gap:11px }
+.dialog-body p { margin:0; color:var(--muted); font-size:12px }
+.dialog-body label { display:grid; gap:5px; font-size:12px; color:var(--muted) }
+.dialog-body .scope-pair { display:grid; grid-template-columns:1fr 1fr; gap:9px }
+.dialog-body input,.dialog-body select { width:100% }
+.dialog-body .mini { color:var(--muted); padding:8px 9px; border:1px solid var(--subtle); border-radius:5px; background:var(--deep); font-size:12px }
+.dialog-body .error { color:var(--red) }
+.dialog-footer { display:flex; justify-content:flex-end; gap:7px; padding:10px 16px 13px; border-top:1px solid var(--subtle) }
+@container (max-width:420px) {
+  .app-content { padding:13px 11px }
+  .app-heading { gap:5px }
+  .stat { padding:7px 6px }
+  .stat-top .icon { display:none }
+  .detail-body { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  th,td { padding-inline:6px }
+}
+@media (max-width:1090px) {
+  .workbody[data-view="split"] { grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr) }
+  .workspace { grid-template-columns:48px 230px minmax(0,1fr) }
+  .toolbar { gap:4px; padding-inline:8px }
+}
+@media (max-width:900px) {
+  .workbody[data-view="split"] { grid-template-columns:minmax(0,1fr) }
+  .workbody[data-view="split"] .app-panel { display:none }
+  .segment [data-mode="split"] { display:none }
+  .command .running { display:none }
+}
+@media (max-width:760px) {
+  .command { padding:0 8px; gap:5px }
+  .workspace,.workspace.collapsed { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) 46px }
+  .enterprise,.command .user-name,.command .health,.command .search .search-text,.command kbd { display:none }
+  .command .search { min-width:0; height:28px; width:29px; padding:0; justify-content:center }
+  .rail { flex-direction:row; grid-row:2; border-top:1px solid var(--border); border-right:0; padding:0 4px; justify-content:space-around; gap:1px }
+  .rail .btn { width:clamp(28px,9vw,36px); height:34px }
+  .rail .btn[aria-pressed="true"]::before { width:16px; height:2px; inset:-7px auto auto }
+  .rail .rail-end { margin:0 }
+  .sidebar,.workspace.collapsed .sidebar { display:none }
+  .workspace.mobile-open .sidebar { display:flex; position:absolute; inset:0 auto 46px 0; width:min(276px,85vw); z-index:5 }
+  .workspace.mobile-open .scrim { display:block; position:absolute; z-index:4; inset:0 0 46px; border:0; background:var(--shade) }
+  .workhead { padding-inline:9px; gap:6px }
+  .work-title p { max-width:100% }
+  .toast { bottom:54px }
+  .messages { padding-top:16px }
+}
+@media (max-width:420px) {
+  .segment .btn { padding-inline:6px }
+  .segment .icon { display:none }
+  .statusline { gap:5px; padding-inline:8px }
+  .toolbar .btn { padding-inline:5px }
+  .toolbar .toolbar-icon { display:none }
+  .app-heading .btn { padding-inline:6px }
+}
+</style>
+</head>
+<body>
+<!-- Inline Lucide icons from Console.
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+-->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14" />
+  <path d="m12 5 7 7-7 7" /></symbol>
+<symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7" />
+  <path d="M12 19V5" /></symbol>
+<symbol id="i-blocks" viewBox="0 0 24 24"><rect width="7" height="7" x="14" y="3" rx="1" />
+  <path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3" /></symbol>
+<symbol id="i-boxes" viewBox="0 0 24 24"><path d="M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z" />
+  <path d="m7 16.5-4.74-2.85" />
+  <path d="m7 16.5 5-3" />
+  <path d="M7 16.5v5.17" />
+  <path d="M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z" />
+  <path d="m17 16.5-5-3" />
+  <path d="m17 16.5 4.74-2.85" />
+  <path d="M17 16.5v5.17" />
+  <path d="M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z" />
+  <path d="M12 8 7.26 5.15" />
+  <path d="m12 8 4.74-2.85" />
+  <path d="M12 13.5V8" /></symbol>
+<symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+  <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+  <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
+  <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
+  <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
+  <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
+  <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
+  <path d="M6 18a4 4 0 0 1-1.967-.516" />
+  <path d="M19.967 17.484A4 4 0 0 1 18 18" /></symbol>
+<symbol id="i-building-2" viewBox="0 0 24 24"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z" />
+  <path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2" />
+  <path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" />
+  <path d="M10 6h4" />
+  <path d="M10 10h4" />
+  <path d="M10 14h4" />
+  <path d="M10 18h4" /></symbol>
+<symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+<symbol id="i-chevrons-up-down" viewBox="0 0 24 24"><path d="m7 15 5 5 5-5" />
+  <path d="m7 9 5-5 5 5" /></symbol>
+<symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <path d="m9 12 2 2 4-4" /></symbol>
+<symbol id="i-columns-2" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M12 3v18" /></symbol>
+<symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3" />
+  <path d="M3 5V19A9 3 0 0 0 21 19V5" />
+  <path d="M3 12A9 3 0 0 0 21 12" /></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+  <circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="i-hexagon" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" /></symbol>
+<symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+  <path d="M3 3v5h5" />
+  <path d="M12 7v5l4 2" /></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
+<symbol id="i-message-square-more" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+  <path d="M8 10h.01" />
+  <path d="M12 10h.01" />
+  <path d="M16 10h.01" /></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></symbol>
+<symbol id="i-orbit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" />
+  <circle cx="19" cy="5" r="2" />
+  <circle cx="5" cy="19" r="2" />
+  <path d="M10.4 21.9a10 10 0 0 0 9.941-15.416" />
+  <path d="M13.5 2.1a10 10 0 0 0-9.841 15.416" /></symbol>
+<symbol id="i-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M9 3v18" /></symbol>
+<symbol id="i-panels-top-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M3 9h18" />
+  <path d="M9 21V9" /></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14" />
+  <path d="M12 5v14" /></symbol>
+<symbol id="i-refresh-cw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+  <path d="M21 3v5h-5" />
+  <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+  <path d="M8 16H3v5" /></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" />
+  <path d="m21 21-4.3-4.3" /></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+  <circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+  <path d="m9 12 2 2 4-4" /></symbol>
+<symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+  <path d="M20 3v4" />
+  <path d="M22 5h-4" />
+  <path d="M4 17v2" />
+  <path d="M5 18H3" /></symbol>
+<symbol id="i-square-pen" viewBox="0 0 24 24"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+  <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" /></symbol>
+<symbol id="i-store" viewBox="0 0 24 24"><path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7" />
+  <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+  <path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4" />
+  <path d="M2 7h20" />
+  <path d="M22 7v3a2 2 0 0 1-2 2a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 16 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 12 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 8 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 4 12a2 2 0 0 1-2-2V7" /></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" />
+  <path d="M12 2v2" />
+  <path d="M12 20v2" />
+  <path d="m4.93 4.93 1.41 1.41" />
+  <path d="m17.66 17.66 1.41 1.41" />
+  <path d="M2 12h2" />
+  <path d="M20 12h2" />
+  <path d="m6.34 17.66-1.41 1.41" />
+  <path d="m19.07 4.93-1.41 1.41" /></symbol>
+<symbol id="i-triangle-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+  <path d="M12 9v4" />
+  <path d="M12 17h.01" /></symbol>
+<symbol id="i-undo-2" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5" />
+  <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" /></symbol>
+<symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+  <polyline points="17 8 12 3 7 8" />
+  <line x1="12" x2="12" y1="3" y2="15" /></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" />
+  <path d="m6 6 12 12" /></symbol>
+<symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7" />
+  <path d="M19 12H5" /></symbol>
+<symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6" /></symbol>
+<symbol id="i-house" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" />
+  <path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2" />
+  <line x1="8" x2="16" y1="21" y2="21" />
+  <line x1="12" x2="12" y1="17" y2="21" /></symbol>
+<symbol id="i-mouse-pointer-2" viewBox="0 0 24 24"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z" /></symbol>
+<symbol id="i-smartphone" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2" ry="2" />
+  <path d="M12 18h.01" /></symbol>
+<symbol id="i-trash-2" viewBox="0 0 24 24"><path d="M3 6h18" />
+  <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+  <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+  <line x1="10" x2="10" y1="11" y2="17" />
+  <line x1="14" x2="14" y1="11" y2="17" /></symbol>
+</svg>
+<div class="shell">
+  <header class="command">
+    <div class="brand"><svg class="brand-mark" viewBox="0 0 20 22" aria-hidden="true"><path fill="currentColor" d="M10 0L19.66 5.5V16.5L10 22L.34 16.5V5.5Z"/></svg>Hyperreal <span class="enterprise mono">Enterprise</span></div>
+    <button class="btn square" id="sidebar-toggle" aria-expanded="true" title="切换会话侧栏" aria-label="切换会话侧栏" data-action="sidebar"><svg class="icon" aria-hidden="true"><use href="#i-panel-left"/></svg></button>
+    <button class="btn search" aria-label="搜索资源、应用和人员" data-action="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="search-text">搜索资源、应用和人员</span><kbd>⌘ K</kbd></button>
+    <span class="push"></span><span class="health mono"><i class="dot"></i> HEALTHY</span><span class="running mono dim">◇ 0 RUNNING</span>
+    <span class="user-menu"><span class="avatar user">X</span><span class="user-name">xianglei</span></span>
+    <button class="btn square" id="theme-button" title="切换浅色" aria-label="切换浅色" data-action="theme"><svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg></button>
+  </header>
+  <div class="workspace" id="workspace">
+    <nav class="rail" id="rail" aria-label="平台主导航"></nav>
+    <aside class="sidebar" aria-label="应用会话">
+      <div class="sidebar-top">
+        <button class="btn workspace-picker" data-action="workspace-info"><span class="picker-mark"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span><span>默认工作区<small>当前工作区</small></span><svg class="icon push" aria-hidden="true"><use href="#i-chevrons-up-down"/></svg></button>
+        <div class="quick"><button class="btn" data-action="new-chat"><svg class="icon" aria-hidden="true"><use href="#i-square-pen"/></svg>新建对话</button><button class="btn" id="create-entry" data-action="create"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>创建应用</button></div>
+      </div>
+      <div class="sidebar-scroll">
+        <details class="group" open><summary><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg>应用</summary><div id="app-list"></div></details>
+        <details class="group" open><summary><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg>普通对话</summary><div id="chat-list"></div></details>
+      </div>
+    </aside>
+    <button class="scrim" type="button" aria-label="关闭会话侧栏" data-action="sidebar"></button>
+    <main class="workbench" id="workbench">
+      <header class="workhead">
+        <span class="avatar" id="work-icon"></span>
+        <div class="work-title"><h1 class="ellipsis" id="work-title"></h1><p class="ellipsis" id="work-subtitle"></p></div>
+        <div class="segment push" id="mode-control" aria-label="工作台布局"></div>
+      </header>
+      <div class="workbody" id="workbody" data-view="split">
+        <section class="chat" id="chat" aria-label="主 Agent 对话">
+          <div class="chat-scroll" id="chat-scroll"><div class="messages" id="messages" aria-live="polite"></div><div id="chat-empty" class="chat-empty" hidden></div></div>
+          <div class="composer">
+            <div class="composer-inner">
+              <div class="suggestions" id="suggestions" aria-label="可试用的指令"></div>
+              <form class="frame" id="compose">
+                <div id="preview-context" class="compose-context-chip" hidden></div>
+                <textarea id="prompt" rows="2" aria-label="发给主 Agent"></textarea>
+                <div class="compose-tools"><span class="context-label" id="compose-context"></span><button class="btn primary square send" id="send" type="submit" aria-label="发送消息" title="发送消息"><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button></div>
+              </form>
+            </div>
+          </div>
+        </section>
+        <section class="app-panel" id="app-panel" aria-label="应用运行面板">
+          <div class="statusline" id="app-status"></div>
+          <div class="toolbar" id="toolbar" aria-label="应用工具栏"></div>
+          <div class="preview-tools" id="preview-tools" role="group" aria-label="预览工具栏" hidden>
+            <div class="preview-controls" id="preview-controls"></div>
+            <div class="preview-device" id="preview-device" role="group" aria-label="预览设备"></div>
+            <form class="preview-address" id="preview-address"><input class="field mono" id="preview-path" aria-label="预览路径" title="预览路径。可输入 / 或 /orders" value="/" maxlength="120" spellcheck="false" autocomplete="off"></form>
+          </div>
+          <div class="app-scroll" id="app-scroll"><div class="preview-frame" id="preview-frame"><div class="app-content" id="app-content"></div></div></div>
+          <details class="dev-console" id="dev-console" hidden>
+            <summary><svg class="icon" aria-hidden="true"><use href="#i-chevron-up"/></svg>Console <span class="console-state"><i class="dot" aria-hidden="true"></i>本地模拟</span></summary>
+            <div class="console-drawer">
+              <div class="console-controls"><label><input type="checkbox" id="console-follow" checked>自动滚动</label><button class="btn" type="button" data-action="clear-console"><svg class="icon" aria-hidden="true"><use href="#i-trash-2"/></svg>清空</button></div>
+              <div class="console-log" id="console-log" role="log" aria-label="预览日志" tabindex="0"></div>
+            </div>
+          </details>
+        </section>
+      </div>
+      <section class="market" id="market" aria-label="应用市场" hidden></section>
+    </main>
+  </div>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form id="dialog-form" method="dialog" novalidate>
+    <div class="dialog-head"><h2 id="dialog-title"></h2><button class="btn square" type="submit" value="cancel" title="关闭" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <div class="dialog-body" id="dialog-body"></div>
+    <div class="dialog-footer"><button class="btn outline" id="dialog-cancel" type="submit" value="cancel" autofocus>取消</button><button class="btn primary" id="dialog-action" type="submit" value="confirm"></button></div>
+  </form>
+</dialog>
+<script>
+'use strict';
+const $ = (selector) => document.querySelector(selector);
+const escapeText = (value) => String(value).replace(/[&<>"']/g, (character) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+})[character]);
+const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+function button(label, action, { glyph, kind = '', extra = '' } = {}) {
+  return `<button type="button" class="btn ${kind}" data-action="${action}" ${extra}>${glyph ? icon(glyph) : ''}${escapeText(label)}</button>`;
+}
+const tag = (label, tone = '') => `<span class="tag ${tone}">${escapeText(label)}</span>`;
+const records = [
+  { id:'SO-24081', customer:'辰星制造', date:'12-18', amount:186000, risk:'high', reason:'关键物料晚到 3 天，影响装配排程。', owner:'李宁' },
+  { id:'SO-24079', customer:'恒远精工', date:'12-19', amount:124500, risk:'medium', reason:'供应商交期仍待确认。', owner:'周洋' },
+  { id:'SO-24076', customer:'云川设备', date:'12-20', amount:98000, risk:'normal', reason:'当前排程可覆盖需求。', owner:'李宁' },
+  { id:'SO-24073', customer:'北陆工业', date:'12-21', amount:215000, risk:'high', reason:'工序产能缺口 12 小时。', owner:'陈明' },
+  { id:'SO-24070', customer:'景行智造', date:'12-23', amount:76000, risk:'normal', reason:'物料已经齐套。', owner:'周洋' },
+];
+const riskLabels = { all:'全部风险', high:'高风险', medium:'需关注', normal:'正常' };
+const riskTones = { high:'red', medium:'amber', normal:'green' };
+const ontologies = {
+  delivery: { label:'制造交付', versions:['2.4.0','2.3.0'], source:'交付订单' },
+  supply: { label:'采购供应', versions:['1.8.0','1.7.0'], source:'采购履约订单' },
+};
+const componentVersions = ['1.3.0','1.2.0'];
+const baseDraft = { revision:1, component:'1.3.0', trend:false, order:false, notes:['生成列表、订单详情与风险筛选'] };
+const defaultName = '交付风险台';
+const initialApp = {
+  id:1, name:defaultName, ontology:'delivery', ontologyVersion:'2.4.0', current:null, versions:[],
+  draft:{ ...baseDraft, revision:3 },
+  dev:[
+    { role:'user', text:'用「制造交付」本体做个交付风险台。能筛选风险订单，也能点开看原因。', time:'10:42' },
+    { role:'agent', text:'草稿已就绪。右侧可以筛选订单，点订单号查看风险原因。需要补充页面或调整组件，可以直接告诉我。', time:'10:43', card:'draft' },
+  ],
+  run:[],
+};
+const secondApp = {
+  id:2, name:'采购履约查询', ontology:'supply', ontologyVersion:'1.8.0', current:'1.0.0', draft:null,
+  versions:[{ number:'1.0.0', spec:structuredClone(baseDraft), scope:'当前工作区', rights:'只读', market:false }],
+  dev:[], run:[],
+};
+const apps = [initialApp, secondApp];
+const sampleChats = [
+  { id:'summary', name:'周度交付例会', messages:[{ role:'agent', text:'本周有 2 笔高风险订单。我可以按负责人汇总风险与待跟进事项。' }] },
+  { id:'ontology', name:'查询制造交付本体', messages:[{ role:'agent', text:'制造交付本体提供交付订单、物料与工序对象。当前可选 v2.4.0 和 v2.3.0。' }] },
+];
+const state = {
+  appId:1, chatId:null, mode:'dev', view:'split', tab:'preview', page:'workbench',
+  risk:'all', query:'', selected:records[0].id, history:null, pendingCreate:false,
+  previewHistory:['/'], previewIndex:0, viewport:'desktop', inspecting:false, picked:null,
+};
+const app = () => apps.find((item) => item.id === state.appId);
+const release = (item = app()) => item?.versions.find((version) => version.number === item.current);
+const displayVersion = () => state.history || release();
+const spec = () => state.mode === 'dev' ? app()?.draft : displayVersion()?.spec;
+const ontologyName = (item = app()) => `${ontologies[item.ontology].label} v${item.ontologyVersion}`;
+const isCompact = matchMedia('(max-width:900px)');
+const isMobile = matchMedia('(max-width:760px)');
+const now = () => new Intl.DateTimeFormat('zh-CN', { hour:'2-digit', minute:'2-digit' }).format(new Date());
+const activeChat = () => sampleChats.find((chat) => chat.id === state.chatId);
+const messages = () => app() ? app()[state.mode] : activeChat()?.messages || [];
+const navItems = [
+  ['应用会话','message-square-more','home'], ['长期记忆','brain'], ['构建资源','boxes'], ['本体模型','orbit'],
+  ['数据集成','database'], ['应用市场','store','market'], ['治理控制台','shield-check'], ['组织与权限','building-2'], ['设置','settings'],
+];
+let toastTimer;
+let modal;
+const consoleBuffers = new Map();
+let renderedConsoleBuffer;
+const previewPath = () => state.previewHistory[state.previewIndex];
+const orderAtPath = (path) => records.find((record) => path.toUpperCase() === `/ORDERS/${record.id}`);
+const isKnownPath = (path) => path === '/' || path === '/orders' || Boolean(orderAtPath(path));
+
+function previewLogs() {
+  const item = app();
+  const version = state.mode === 'dev' ? 'draft' : displayVersion()?.number;
+  const key = `${item.id}:${version}`;
+  if (!consoleBuffers.has(key)) {
+    const target = state.mode === 'dev' ? `草稿 r${String(item.draft.revision).padStart(2,'0')}` : `v${version}`;
+    consoleBuffers.set(key, [
+      { time:now(), source:'runtime', text:`${item.name} · ${target} · 预览已就绪`, level:'info' },
+      { time:now(), source:'preview', text:'GET / 200', level:'info' },
+    ]);
+  }
+  return consoleBuffers.get(key);
+}
+
+function logRow({time, source, text, level}) {
+  return `<div class="console-line" data-level="${level}"><time>${time}</time><span class="log-source">[${source}]</span><span class="log-message">${escapeText(text)}</span></div>`;
+}
+
+function followConsole() {
+  const log = $('#console-log');
+  if ($('#dev-console').open && $('#console-follow').checked) log.scrollTop = log.scrollHeight;
+}
+
+function renderConsole() {
+  const log = $('#console-log');
+  const entries = previewLogs();
+  log.innerHTML = entries.length ? entries.map(logRow).join('') : '<span class="dim" data-empty>暂无日志</span>';
+  log.scrollTop = 0;
+  followConsole();
+}
+
+function addPreviewLog(source, text, level = 'info') {
+  if (!app()) return;
+  const entries = previewLogs();
+  const entry = { time:now(), source, text, level };
+  entries.push(entry);
+  if (entries.length > 250) entries.shift();
+  if (state.tab !== 'preview') return;
+  const log = $('#console-log');
+  log.querySelector('[data-empty]')?.remove();
+  if (log.childElementCount >= 250) log.firstElementChild.remove();
+  log.insertAdjacentHTML('beforeend', logRow(entry));
+  followConsole();
+}
+
+function previewControl(label, action, glyph, attributes = '') {
+  return button('',action,{glyph,kind:'square',extra:`aria-label="${label}" title="${label}" ${attributes}`});
+}
+
+function renderPreviewChrome() {
+  const path = previewPath();
+  const canPick = isKnownPath(path) && !state.history;
+  const back = state.previewIndex === 0 ? 'disabled' : '';
+  const forward = state.previewIndex + 1 === state.previewHistory.length ? 'disabled' : '';
+  $('#preview-controls').innerHTML = previewControl('后退','preview-back','arrow-left',back)
+    + previewControl('前进','preview-forward','arrow-right',forward)
+    + previewControl('刷新预览','preview-refresh','refresh-cw')
+    + previewControl('预览首页','preview-home','house')
+    + previewControl('选择元素发给主 Agent','preview-inspect','mouse-pointer-2',`aria-pressed="${state.inspecting}" ${canPick ? '' : 'disabled'}`);
+  $('#preview-device').innerHTML = previewControl('桌面预览','preview-device','monitor',`data-viewport="desktop" aria-pressed="${state.viewport === 'desktop'}"`)
+    + previewControl('手机预览','preview-device','smartphone',`data-viewport="mobile" aria-pressed="${state.viewport === 'mobile'}"`);
+  $('#preview-path').value = path;
+  $('#preview-path').title = `${path} · 可输入 / 或 /orders`;
+  $('#app-scroll').dataset.viewport = state.viewport;
+  $('#preview-tools').toggleAttribute('data-picking', state.inspecting);
+  $('#preview-frame').toggleAttribute('data-inspecting', state.inspecting);
+}
+
+function applyPreviewPath() {
+  const path = previewPath();
+  const order = orderAtPath(path);
+  if (order) state.selected = order.id;
+  state.inspecting = false;
+  renderPreviewChrome();
+  renderPreview(app());
+  $('#app-scroll').scrollTop = 0;
+  const found = isKnownPath(path);
+  addPreviewLog('preview', `GET ${path} ${found ? 200 : 404}`, found ? 'info' : 'error');
+}
+
+function goToPreview(path) {
+  const order = orderAtPath(path);
+  if (order) path = `/orders/${order.id}`;
+  if (path !== previewPath()) {
+    state.previewHistory = [...state.previewHistory.slice(0, state.previewIndex + 1), path];
+    state.previewIndex += 1;
+  }
+  applyPreviewPath();
+}
+
+function stepPreview(step, control) {
+  const next = state.previewIndex + step;
+  if (next < 0 || next >= state.previewHistory.length) return;
+  state.previewIndex = next;
+  applyPreviewPath();
+  const current = $(`[data-action="${control}"]`);
+  if (current.disabled) $('#preview-path').focus();
+  else current.focus();
+}
+
+function renderPicked() {
+  const chip = $('#preview-context');
+  const target = state.picked;
+  chip.hidden = !target;
+  chip.innerHTML = target ? `${icon('mouse-pointer-2')}<span class="ellipsis">${escapeText(target.label)}</span>${button('', 'remove-pick', {glyph:'x',kind:'square',extra:'aria-label="移除预览元素" title="移除预览元素"'})}` : '';
+  for (const element of $('#app-content').querySelectorAll('[data-inspect]')) {
+    element.toggleAttribute('data-picked', target?.path === previewPath() && target.label === element.dataset.inspect);
+  }
+}
+
+function setInspecting(active) {
+  state.inspecting = active;
+  renderPreviewChrome();
+  for (const element of $('#app-content').querySelectorAll('[data-inspect]')) {
+    if (active) element.tabIndex = 0;
+    else element.removeAttribute('tabindex');
+  }
+}
+
+function pickPreviewElement(element) {
+  const label = element.dataset.inspect;
+  state.picked = { label, path:previewPath() };
+  setInspecting(false);
+  $('#toast').hidden = true;
+  renderPicked();
+  addPreviewLog('browser', `已选中「${label}」 · ${previewPath()}`);
+  if (effectiveView() === 'app') state.view = isCompact.matches ? 'chat' : 'split';
+  renderHeader();
+  syncView();
+  $('#prompt').focus();
+}
+
+function resetPreview() {
+  state.query = '';
+  state.risk = 'all';
+  state.selected = records[0].id;
+  state.previewHistory = ['/'];
+  state.previewIndex = 0;
+  state.inspecting = false;
+  state.picked = null;
+  state.history = null;
+}
+
+function openApp(item, mode = item.draft ? 'dev' : 'run', tab = 'preview') {
+  state.page = 'workbench';
+  state.appId = item.id;
+  state.chatId = null;
+  state.mode = mode;
+  state.tab = tab;
+  state.view = 'split';
+  state.pendingCreate = false;
+  resetPreview();
+  if (mode === 'run' && !item.run.length) {
+    item.run.push({ role:'agent', text:'我能读取当前页面的筛选条件和选中订单。试试让我筛出高风险订单，或问我这笔订单为什么有风险。', time:now() });
+  }
+  closeMobileSidebar();
+  render();
+}
+
+function openChat(id) {
+  state.page = 'workbench';
+  state.appId = null;
+  state.chatId = id;
+  state.picked = null;
+  state.view = 'chat';
+  state.pendingCreate = false;
+  closeMobileSidebar();
+  render();
+}
+
+function newChat() {
+  const id = `chat-${Date.now()}`;
+  sampleChats.unshift({ id, name:'新对话', messages:[] });
+  openChat(id);
+  $('#prompt').focus();
+}
+
+function closeMobileSidebar() {
+  $('#workspace').classList.remove('mobile-open');
+  syncSidebar();
+}
+function syncSidebar() {
+  const workspace = $('#workspace');
+  const open = isMobile.matches ? workspace.classList.contains('mobile-open') : !workspace.classList.contains('collapsed');
+  $('#sidebar-toggle').setAttribute('aria-expanded', String(open));
+}
+
+function row(label, glyph, action, id, { active = false, meta = '', child = false } = {}) {
+  return `<button type="button" class="btn side-row ${active ? 'current' : ''} ${child ? 'side-child' : ''}" data-action="${action}" data-id="${id}" ${active ? 'aria-current="true"' : ''}>
+    ${icon(glyph)}<span class="label ellipsis">${escapeText(label)}</span>${meta ? `<span class="side-meta mono">${escapeText(meta)}</span>` : ''}</button>`;
+}
+
+function renderSidebar() {
+  $('#rail').innerHTML = navItems.map(([label, glyph, action], index) => {
+    const active = (action === 'home' && state.page === 'workbench') || action === state.page;
+    return `<button type="button" class="btn square ${index === 8 ? 'rail-end' : ''}" aria-label="${label}" title="${label}" data-action="${action || 'outside'}" ${!action ? 'aria-disabled="true"' : ''} aria-pressed="${active}">${icon(glyph)}</button>`;
+  }).join('');
+  $('#app-list').innerHTML = apps.map((item) => {
+    const active = item.id === state.appId && state.page === 'workbench';
+    const appRow = row(item.name, 'panels-top-left', 'open-app', item.id, { active, meta:item.draft ? '草稿' : `v${item.current}` });
+    const draftRow = item.draft ? row('开发会话', 'square-pen', 'open-draft', item.id, { child:true, active:state.mode === 'dev', meta:`r${String(item.draft.revision).padStart(2,'0')}` }) : '';
+    const releaseRow = item.current ? row('应用会话', 'message-square-more', 'open-runtime', item.id, { child:true, active:state.mode === 'run', meta:`v${item.current}` }) : '';
+    return appRow + (active ? draftRow + releaseRow : '');
+  }).join('');
+  $('#chat-list').innerHTML = sampleChats.map((chat) => row(chat.name, 'message-square-more', 'open-chat', chat.id, { active:state.chatId === chat.id && state.page === 'workbench' })).join('');
+}
+
+function renderHeader() {
+  const item = app();
+  const market = state.page === 'market';
+  $('#work-icon').innerHTML = icon(market ? 'store' : item ? 'panels-top-left' : 'message-square-more');
+  $('#work-title').textContent = market ? '应用市场' : item?.name || activeChat()?.name || '新对话';
+  $('#work-subtitle').textContent = market ? '当前工作区 · 上架申请' : item ? `${state.mode === 'dev' ? '开发会话' : '应用会话'} · ${ontologyName()}` : '普通对话 · 默认工作区';
+  const view = effectiveView();
+  $('#mode-control').hidden = market || !item;
+  $('#mode-control').innerHTML = [['chat','对话','message-square-more'],['split','分屏','columns-2'],['app','应用','panels-top-left']].map(([mode,label,glyph]) => button(label,'layout', {
+    glyph, extra:`data-mode="${mode}" aria-pressed="${view === mode}"`,
+  })).join('');
+}
+function effectiveView() {
+  return state.view === 'split' && isCompact.matches ? 'app' : state.view;
+}
+function syncView() {
+  const view = effectiveView();
+  $('#workbody').dataset.view = view;
+  $('#chat').hidden = view === 'app';
+  $('#app-panel').hidden = view === 'chat' || !app();
+}
+
+function renderChat(scrollToBottom = false) {
+  const item = app();
+  const thread = messages();
+  const box = $('#chat-scroll');
+  const previousScroll = box.scrollTop;
+  const isEmpty = !item && !thread.length;
+  $('#chat-empty').hidden = !isEmpty;
+  $('#messages').hidden = isEmpty;
+  $('#chat-empty').innerHTML = `<span class="avatar">${icon('hexagon')}</span><h2>今天想做什么？</h2><p>告诉主 Agent 你的需求，或基于已有本体创建应用。</p>${button('创建应用','create',{glyph:'plus',kind:'outline'})}`;
+  $('#messages').innerHTML = `<div class="thread-meta">${item ? (state.mode === 'dev' ? '开发会话' : '应用会话') : '普通对话'}</div>` + thread.map((message) => {
+    if (message.role === 'user') {
+      return `<article class="msg user-msg"><div class="msg-head">你 <span class="time mono">${message.time || ''}</span></div><div class="bubble">${message.preview ? `<div class="msg-attachment">${icon('mouse-pointer-2')}${escapeText(message.preview.label)} · ${escapeText(message.preview.path)}</div>` : ''}${escapeText(message.text)}</div></article>`;
+    }
+    let card = '';
+    if (message.card === 'draft' && item) {
+      card = `<div class="agent-card"><div class="card-title">${icon('panels-top-left')}${escapeText(item.name)}</div><p>${escapeText(ontologyName())} · 应用草稿</p><div class="card-action">${button('查看草稿','draft-preview',{glyph:'arrow-right',kind:'outline',extra:item.draft ? '' : 'disabled'})}</div></div>`;
+    }
+    if (message.card === 'create' && !item) {
+      card = `<div class="agent-card"><div class="card-title">${icon('orbit')}选择应用本体</div><p>一个本体版本可以用于多个应用。</p><div class="card-action">${button('选择本体','create',{glyph:'arrow-right',kind:'outline'})}</div></div>`;
+    }
+    return `<article class="msg"><div class="msg-head"><span class="avatar">${icon('hexagon')}</span>主 Agent <span class="time mono">${message.time || ''}</span></div><div class="reply">${escapeText(message.text)}</div>${card}</article>`;
+  }).join('');
+  const examples = !item
+    ? ['用制造交付本体做个交付风险台']
+    : state.mode === 'dev'
+      ? ['加一个近七天风险趋势','增加按金额排序']
+      : ['筛出高风险订单','解释当前订单'];
+  $('#suggestions').innerHTML = examples.map((text) => button(text,'suggest',{glyph:'sparkles',extra:`data-text="${escapeText(text)}"`})).join('');
+  $('#compose-context').innerHTML = `${icon('hexagon')}主 Agent${item ? ` <span class="dim">· ${state.mode === 'dev' ? '应用草稿' : '应用上下文'}</span>` : ''}`;
+  $('#prompt').placeholder = state.mode === 'dev' && item ? '告诉主 Agent 要怎样修改应用…' : '发消息给主 Agent…';
+  renderPicked();
+  box.scrollTop = scrollToBottom ? box.scrollHeight : previousScroll;
+}
+
+function renderPanel() {
+  const item = app();
+  if (!item) return;
+  const draft = state.mode === 'dev';
+  const version = displayVersion();
+  const history = Boolean(state.history);
+  const revision = item.draft ? `r${String(item.draft.revision).padStart(2,'0')}` : '';
+  const status = draft ? tag(`草稿 ${revision}`,'teal') : history ? tag(`历史 v${version.number}`,'amber') : tag(`已发布 v${version?.number || ''}`,'green');
+  $('#app-status').innerHTML = `<span class="app-symbol">${icon('panels-top-left')}</span><strong class="ellipsis">${escapeText(item.name)}</strong>${status}<span class="push"></span><span class="dim ellipsis">${escapeText(ontologyName())}</span>`;
+  const tabs = [['preview',draft || history ? '预览' : '概览','eye'], ['versions','版本记录','history']];
+  $('#toolbar').innerHTML = tabs.map(([tab,label,glyph]) => button(label,'tab', {
+    glyph, kind:state.tab === tab ? 'active-tab' : '', extra:`id="${tab}-tab" data-tab="${tab}" aria-pressed="${state.tab === tab}"`,
+  })).join('') + '<span class="push"></span>';
+  const toolbarActions = draft
+    ? button('发布版本','publish',{glyph:'upload',kind:'primary',extra:'id="publish"'})
+    : button(history ? '返回当前版' : '继续开发',history ? 'current-version' : 'revise',{glyph:history ? 'undo-2' : 'square-pen',kind:'outline'});
+  $('#toolbar').insertAdjacentHTML('beforeend', toolbarActions);
+  const showingPreview = state.tab === 'preview';
+  const previewWasHidden = $('#preview-tools').hidden;
+  $('#preview-tools').hidden = !showingPreview;
+  $('#dev-console').hidden = !showingPreview;
+  if (showingPreview) {
+    renderPreviewChrome();
+    renderPreview(item);
+    const entries = previewLogs();
+    if (previewWasHidden || renderedConsoleBuffer !== entries) {
+      renderConsole();
+      renderedConsoleBuffer = entries;
+    }
+  } else {
+    $('#app-scroll').removeAttribute('data-viewport');
+    renderVersions(item);
+  }
+}
+
+function renderPreview(item) {
+  const settings = spec();
+  if (!settings) {
+    $('#app-content').innerHTML = '<div class="empty-panel">暂无可用版本</div>';
+    return;
+  }
+  const path = previewPath();
+  const detailOrder = orderAtPath(path);
+  if (detailOrder) {
+    $('#app-content').innerHTML = `<div class="app-heading"><div><h2 id="preview-page-title" tabindex="-1">订单 ${detailOrder.id}</h2><p>${detailOrder.customer} · ${tag(riskLabels[detailOrder.risk],riskTones[detailOrder.risk])}</p></div>${button('订单列表','preview-orders',{glyph:'arrow-left',kind:'outline'})}</div>
+      <section class="box" data-inspect="订单详情" aria-labelledby="detail-title"><div class="boxbar"><h3 id="detail-title">订单详情</h3><span class="push"></span>${button('问主 Agent','ask-selection',{glyph:'message-square-more',kind:'link',extra:state.history ? 'id="ask-selection" disabled' : 'id="ask-selection"'})}</div>${orderDetail(detailOrder)}</section>`;
+    finishPreview();
+    return;
+  }
+  if (!isKnownPath(path)) {
+    $('#app-content').innerHTML = `<div class="empty-panel"><h2 id="preview-page-title" tabindex="-1">404 · 找不到预览页面</h2><p class="mono">${escapeText(path)}</p>${button('返回预览首页','preview-home',{glyph:'house',kind:'outline'})}</div>`;
+    return;
+  }
+  const component = settings.component;
+  const editing = state.mode === 'dev';
+  const componentButton = component || editing ? `<button class="meta-chip" type="button" data-action="components">${icon('blocks')}${component ? `风险摘要 <span class="mono">v${component}</span>` : '挂载风险摘要'}</button>` : '';
+  const componentRecords = settings.componentSource === '风险订单视图' ? records.filter((record) => record.risk !== 'normal') : records;
+  const componentStats = component ? `<section class="stats" data-inspect="风险摘要" aria-label="风险摘要">${[
+    ['订单总数',componentRecords.length,'layers',''], ['高风险',componentRecords.filter((record) => record.risk === 'high').length,'triangle-alert','risk'],
+    ['正常',componentRecords.filter((record) => record.risk === 'normal').length,'circle-check',''],
+  ].map(([label,count,glyph,kind]) => `<div class="stat ${kind}"><div class="stat-top">${label}${icon(glyph)}</div><strong>${String(count).padStart(2,'0')}</strong></div>`).join('')}</section>` : '';
+  const trend = settings.trend ? `<section class="box" data-inspect="近七天风险趋势" aria-label="近七天风险趋势"><div class="boxbar"><h3>近七天风险趋势</h3>${tag('生成的功能','teal')}</div><div class="trend">${[24,45,31,37,54,29,37].map((height,index) => `<div><span style="height:${height}px"></span>${index + 8} 日</div>`).join('')}</div></section>` : '';
+  const onHome = path === '/';
+  const heading = onHome ? item.name : '订单列表';
+  const summary = onHome ? `${componentButton ? `<div class="meta-row">${componentButton}</div>` : ''}${componentStats}` : '';
+  $('#app-content').innerHTML = `<div class="app-heading"><div><h2 id="preview-page-title" tabindex="-1">${escapeText(heading)}</h2><p>${escapeText(ontologies[item.ontology].source)} · ${editing || state.history ? '预览数据' : '工作区数据（示例）'}</p></div>${onHome ? button('订单列表','preview-orders',{glyph:'arrow-right',kind:'outline'}) : button('返回概览','preview-home',{glyph:'house',kind:'outline'})}</div>
+    ${summary}
+    <section class="box" data-inspect="订单列表" aria-labelledby="list-title">
+      <div class="boxbar"><h3 id="list-title">订单列表</h3><span class="push"></span>
+      <input class="field" id="order-search" type="search" aria-label="搜索订单" placeholder="订单号 / 客户" value="${escapeText(state.query)}">
+      <select class="field" id="risk" aria-label="风险级别">${Object.entries(riskLabels).map(([key,label]) => `<option value="${key}" ${key === state.risk ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
+      <div class="table-wrap"><table><thead><tr><th scope="col">订单号</th><th scope="col">客户</th><th scope="col">交付日</th><th scope="col">风险</th>${settings.order ? '<th scope="col">金额</th>' : ''}</tr></thead><tbody id="orders"></tbody></table></div><div class="table-foot" id="order-count"></div>
+    </section>
+    <section class="box" data-inspect="订单详情" aria-labelledby="detail-title"><div class="boxbar"><h3 id="detail-title">订单详情</h3><span id="detail-id" class="mono dim"></span><span class="push"></span>${button('问主 Agent','ask-selection',{glyph:'message-square-more',kind:'link',extra:'id="ask-selection"'})}</div><div id="order-detail"></div></section>
+    ${onHome ? trend : ''}`;
+  renderOrders();
+  finishPreview();
+}
+
+function finishPreview() {
+  if (state.inspecting) {
+    for (const element of $('#app-content').querySelectorAll('[data-inspect]')) element.tabIndex = 0;
+  }
+  renderPicked();
+}
+
+function orderDetail(record) {
+  return `<div class="detail-body"><dl><dt>客户</dt><dd>${record.customer}</dd></dl><dl><dt>负责人</dt><dd>${record.owner}</dd></dl><dl><dt>风险原因</dt><dd>${record.reason}</dd></dl></div>`;
+}
+
+function matchingRecords() {
+  const query = state.query.trim().toLowerCase();
+  const filtered = records.filter((record) => (state.risk === 'all' || state.risk === record.risk)
+    && `${record.id} ${record.customer}`.toLowerCase().includes(query));
+  if (spec()?.order) filtered.sort((first, second) => second.amount - first.amount);
+  return filtered;
+}
+
+function renderOrders() {
+  if (!$('#orders')) return;
+  const filtered = matchingRecords();
+  const showAmount = spec()?.order;
+  const selected = filtered.find((record) => record.id === state.selected) || filtered[0];
+  state.selected = selected?.id || null;
+  $('#orders').innerHTML = filtered.map((record) => `<tr ${record === selected ? 'data-selected' : ''}>
+    <td><button type="button" class="table-select mono" data-action="select-order" data-id="${record.id}" aria-pressed="${record === selected}">${record.id}</button></td>
+    <td>${record.customer}</td><td class="mono">${record.date}</td><td>${tag(riskLabels[record.risk],riskTones[record.risk])}</td>
+    ${showAmount ? `<td class="mono">¥${record.amount.toLocaleString('zh-CN')}</td>` : ''}</tr>`).join('')
+    || `<tr><td colspan="${showAmount ? 5 : 4}">没有匹配的订单</td></tr>`;
+  $('#order-count').textContent = `共 ${filtered.length} 条订单${showAmount ? ' · 按金额从高到低' : ''}`;
+  $('#detail-id').textContent = selected?.id || '';
+  $('#ask-selection').disabled = !selected || Boolean(state.history);
+  $('#order-detail').innerHTML = selected ? orderDetail(selected) : '<div class="detail-body muted">请选择一笔订单</div>';
+}
+
+function renderVersions(item) {
+  const entries = item.versions.map((version) => {
+    const isCurrent = item.current === version.number;
+    const attrs = `data-version="${version.number}"`;
+    return `<article class="version-card"><header><strong class="mono">v${version.number}</strong>${isCurrent ? tag('当前发布','green') : tag('历史版本')}${version.market ? tag('市场审核中','amber') : ''}</header>
+      <p>${escapeText(version.scope)} · ${escapeText(version.rights)} · ${escapeText(version.spec.notes.at(-1))}</p>
+      <div class="version-actions">${button(isCurrent ? '打开应用' : '预览此版本',isCurrent ? 'open-runtime' : 'history-preview',{glyph:'eye',kind:'outline',extra:`data-id="${item.id}" ${attrs}`})}
+      ${isCurrent ? button('申请上架','listing',{glyph:'store',extra:version.market ? 'disabled' : ''}) : button('恢复为当前发布版','restore',{glyph:'undo-2',extra:attrs})}</div></article>`;
+  }).join('');
+  const draft = item.draft ? `<article class="version-card"><header><strong>开发草稿</strong>${tag(`r${String(item.draft.revision).padStart(2,'0')}`,'teal')}</header><p>${escapeText(item.draft.notes.at(-1))}</p>${button('返回草稿','open-draft',{glyph:'square-pen',kind:'outline',extra:`data-id="${item.id}"`})}</article>` : '';
+  $('#app-content').innerHTML = `<div class="app-heading"><div><h2>版本记录</h2><p id="versions-summary">${item.current ? `当前发布 v${item.current}` : '尚未发布'}</p></div></div>
+    <div class="version-list">${draft}${entries || '<div class="empty-panel">发布首个版本后，版本记录会显示在这里。</div>'}</div>`;
+}
+
+function renderMarket() {
+  const submitted = apps.flatMap((item) => item.versions.filter((version) => version.market).map((version) => ({ item, version })));
+  $('#market').innerHTML = `<div class="app-heading"><div><h2>我的上架申请</h2><p>查看当前工作区提交的应用版本。</p></div></div><div class="box">${submitted.length ? submitted.map(({item, version}) => `<div class="market-row"><span class="avatar">${icon('panels-top-left')}</span><strong>${escapeText(item.name)}</strong><span class="mono muted">v${version.number}</span>${tag('审核中','amber')}<span class="push"></span>${button('版本记录','manage-versions',{extra:`data-id="${item.id}"`})}</div>`).join('') : '<div class="empty-panel">暂无上架申请</div>'}</div>`;
+}
+
+function render() {
+  renderSidebar();
+  renderHeader();
+  const market = state.page === 'market';
+  $('#market').hidden = !market;
+  $('#workbody').hidden = market;
+  if (market) {
+    renderMarket();
+    return;
+  }
+  syncView();
+  renderChat();
+  renderPanel();
+}
+
+function reply(text, card) {
+  messages().push({ role:'agent', text, card, time:now() });
+}
+function reviseDraft(change, summary) {
+  const draft = app().draft;
+  Object.assign(draft, change);
+  draft.revision += 1;
+  draft.notes.push(summary);
+  addPreviewLog('runtime', `r${String(draft.revision).padStart(2,'0')} · ${summary}`);
+  state.tab = 'preview';
+  if (!isCompact.matches) state.view = 'split';
+}
+
+function send(text) {
+  const prompt = text.trim();
+  if (!prompt) return;
+  if (!app() && !activeChat()) newChat();
+  const thread = messages();
+  const item = app();
+  if (!item && activeChat().name === '新对话') activeChat().name = prompt.slice(0, 22);
+  const picked = state.picked;
+  state.picked = null;
+  thread.push({role:'user',text:prompt,time:now(),preview:picked});
+  if (picked && item) addPreviewLog('agent', `随消息传入「${picked.label}」 · ${picked.path}`);
+  const askedOrder = records.find((record) => prompt.includes(record.id)) || records.find((record) => record.id === state.selected);
+  if (!item) {
+    if (/应用|本体.{0,8}(做|创建)|风险台/.test(prompt)) {
+      state.pendingCreate = true;
+      reply('可以。先确认要用的本体和版本，我会在这条会话里生成应用草稿。','create');
+    } else {
+      reply('你可以告诉我想做的应用或想查询的本体。试试「用制造交付本体做个交付风险台」。');
+    }
+  } else if (state.mode === 'dev' && /趋势|图表|按金额|排序/.test(prompt)) {
+    const wantsTrend = /趋势|图表/.test(prompt);
+    const wantsSort = /按金额|排序/.test(prompt);
+    const change = {};
+    if (wantsTrend) change.trend = !/去掉|删除|移除/.test(prompt);
+    if (wantsSort) change.order = !/去掉|删除|移除/.test(prompt);
+    const changes = [wantsTrend && (change.trend ? '新增近七天风险趋势' : '移除风险趋势'), wantsSort && (change.order ? '增加按订单金额降序排列' : '恢复订单默认排序')].filter(Boolean).join('，');
+    reviseDraft(change, changes);
+    if (wantsTrend && previewPath() !== '/') goToPreview('/');
+    else if (wantsSort && !['/','/orders'].includes(previewPath())) goToPreview('/orders');
+    reply(`已改好草稿。${changes}。${isCompact.matches ? '切到「应用」即可查看。' : '可以在右侧预览。'}`, 'draft');
+  } else if (state.mode === 'dev' && /发布/.test(prompt)) {
+    reply('可以在右侧「发布版本」确认版本号、可见范围和数据权限。');
+    state.tab = 'preview';
+    if (!isCompact.matches) state.view = 'split';
+  } else if (state.mode === 'run' && /改版|修改应用|增加功能/.test(prompt)) {
+    reply('可以从「继续开发」打开开发草稿，接着告诉我页面需要哪些改动。');
+  } else if (/筛|只看|高风险.*订单/.test(prompt) && /高风险|全部|正常|需关注/.test(prompt) && !/解释|为什么|原因/.test(prompt)) {
+    const filter = /高风险/.test(prompt) ? 'high' : /需关注/.test(prompt) ? 'medium' : /正常/.test(prompt) ? 'normal' : 'all';
+    state.risk = filter;
+    state.query = '';
+    if (!['/','/orders'].includes(previewPath())) goToPreview('/orders');
+    addPreviewLog('agent', `已应用筛选条件 · ${riskLabels[filter]}`);
+    state.tab = 'preview';
+    if (!isCompact.matches) state.view = 'split';
+    const count = matchingRecords().length;
+    reply(`已将应用列表筛选为「${riskLabels[filter]}」，共 ${count} 条。${isCompact.matches ? '切到「应用」即可查看。' : ''}`);
+  } else if (/解释|当前|选中|原因|详情|SO-/i.test(prompt) && askedOrder) {
+    if (prompt.includes(askedOrder.id)) {
+      state.risk = 'all';
+      state.query = '';
+      state.selected = askedOrder.id;
+      if (orderAtPath(previewPath())?.id !== askedOrder.id) goToPreview(`/orders/${askedOrder.id}`);
+    }
+    state.tab = 'preview';
+    reply(`${askedOrder.customer}（${askedOrder.id}）的状态是「${riskLabels[askedOrder.risk]}」。${askedOrder.reason}负责人是${askedOrder.owner}。`);
+  } else if (picked) {
+    reply(`已收到你选中的「${picked.label}」（${picked.path}）。可以试试「增加按金额排序」或「筛出高风险订单」。`);
+  } else {
+    const examples = state.mode === 'dev' ? '「加一个近七天风险趋势」或「增加按金额排序」' : '「筛出高风险订单」或「解释当前订单」';
+    reply(`这份原型可以演示${examples}。`);
+  }
+  render();
+  renderChat(true);
+}
+
+const dialog = $('#dialog');
+function showDialog(title, body, actionLabel, onConfirm) {
+  modal = onConfirm;
+  $('#dialog-title').textContent = title;
+  $('#dialog-body').innerHTML = body;
+  $('#dialog-action').textContent = actionLabel || '';
+  $('#dialog-action').hidden = !actionLabel;
+  $('#dialog-cancel').textContent = actionLabel ? '取消' : '关闭';
+  dialog.returnValue = '';
+  dialog.showModal();
+}
+$('#dialog-form').addEventListener('submit', (event) => {
+  if (event.submitter?.value === 'cancel') return;
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (!form.reportValidity()) return;
+  if (modal?.(new FormData(form)) !== false) dialog.close('confirm');
+});
+
+function notify(message) {
+  const toast = $('#toast');
+  toast.innerHTML = `${icon('circle-check')}${escapeText(message)}`;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3400);
+}
+
+function showCreate() {
+  const fromChat = state.pendingCreate ? activeChat() : null;
+  showDialog('创建应用', `<p>${fromChat ? '确认主 Agent 用来生成草稿的本体版本。' : '选定本体版本后，进入主 Agent 的应用开发会话。'}</p>
+    <label>应用名称<input id="app-name" name="name" class="field" placeholder="例如交付风险台" maxlength="36" ${fromChat ? `value="${apps.some((item) => item.name === defaultName) ? '交付风险台演示' : defaultName}"` : ''} required></label>
+    <div class="scope-pair"><label>本体<select id="ontology-select" name="ontology" class="field">${Object.entries(ontologies).map(([key,value]) => `<option value="${key}">${value.label}</option>`).join('')}</select></label>
+    <label>本体版本<select id="ontology-version" name="ontologyVersion" class="field" required></select></label></div><p id="dialog-error" class="error" role="alert" hidden></p>`,
+  '生成草稿', (data) => {
+    const name = String(data.get('name')).trim();
+    if (!name || apps.some((item) => item.name === name)) {
+      $('#dialog-error').textContent = name ? '已有同名应用，请换一个名称。' : '请输入应用名称。';
+      $('#dialog-error').hidden = false;
+      $('#app-name').focus();
+      return false;
+    }
+    const item = {
+      id:Math.max(...apps.map((entry) => entry.id)) + 1, name, ontology:data.get('ontology'), ontologyVersion:data.get('ontologyVersion'),
+      current:null, versions:[], draft:structuredClone(baseDraft), dev:fromChat ? fromChat.messages : [], run:[],
+    };
+    if (fromChat) {
+      sampleChats.splice(sampleChats.indexOf(fromChat), 1);
+    } else {
+      item.dev.push({ role:'user', text:`用「${ontologyName(item)}」创建${name}。`, time:now() });
+    }
+    item.dev.push({ role:'agent', text:`「${name}」的草稿已就绪。可以试用订单列表，或让我给这个应用增加功能。`, time:now(), card:'draft' });
+    apps.unshift(item);
+    openApp(item);
+    renderChat(true);
+    notify('草稿已生成');
+  });
+  const ontologySelect = $('#ontology-select');
+  if (fromChat?.messages.some((message) => message.role === 'user' && message.text.includes('采购供应'))) ontologySelect.value = 'supply';
+  const setVersions = () => {
+    $('#ontology-version').innerHTML = ontologies[ontologySelect.value].versions.map((version) => `<option value="${version}">v${version}</option>`).join('');
+  };
+  ontologySelect.addEventListener('change', setVersions);
+  setVersions();
+  const requestedVersion = fromChat ? ontologies[ontologySelect.value].versions.find((version) => fromChat.messages.some((message) => message.role === 'user' && message.text.includes(version))) : null;
+  if (requestedVersion) $('#ontology-version').value = requestedVersion;
+  $('#app-name').focus();
+}
+
+function showPublish() {
+  const item = app();
+  const latest = item.versions[0];
+  const [major, minor] = latest ? latest.number.split('.') : ['1', '-1'];
+  const next = `${major}.${BigInt(minor) + 1n}.0`;
+  showDialog('发布应用版本', `<p>发布后，拥有权限的成员即可从应用会话打开此版本。</p>
+    <div class="mini">${escapeText(item.name)} · 草稿 r${String(item.draft.revision).padStart(2,'0')}<br>${escapeText(ontologyName())}${item.draft.component ? ` · 风险摘要 v${item.draft.component}` : ''}</div>
+    <label>版本号<input class="field mono" name="version" id="publish-version" value="${next}" required pattern="[0-9]+[.][0-9]+[.][0-9]+" title="请输入三段式版本号，例如 1.0.0"></label>
+    <div class="scope-pair"><label>可见范围<select class="field" name="scope"><option>当前工作区</option><option>仅自己</option></select></label><label>数据权限<select class="field" name="rights"><option>只读</option><option>读取与执行已授权操作</option></select></label></div>
+    <p id="dialog-error" class="error" role="alert" hidden></p>`, '确认发布', (data) => {
+    const number = data.get('version');
+    if (item.versions.some((version) => version.number === number)) {
+      $('#dialog-error').textContent = '该版本号已存在，请输入新的版本号。';
+      $('#dialog-error').hidden = false;
+      $('#publish-version').focus();
+      return false;
+    }
+    item.versions.unshift({ number, spec:structuredClone(item.draft), scope:data.get('scope'), rights:data.get('rights'), market:false });
+    item.current = number;
+    item.draft = null;
+    openApp(item, 'run', 'versions');
+    notify(`v${number} 已发布`);
+  });
+}
+
+function startRevision() {
+  const item = app();
+  if (!item.draft) {
+    const current = release(item);
+    item.draft = structuredClone(current.spec);
+    item.draft.revision = Math.max(...item.versions.map((version) => version.spec.revision)) + 1;
+    item.draft.notes.push(`从 v${current.number} 创建开发草稿`);
+    item.dev.push({ role:'agent', text:`已从 v${current.number} 创建新草稿。你可以接着告诉我页面需要怎么改。`, time:now(), card:'draft' });
+  }
+  openApp(item, 'dev');
+  renderChat(true);
+}
+
+function selectVisibleVersion(number) {
+  const item = app();
+  openApp(item, 'run');
+  state.history = item.versions.find((version) => version.number === number);
+  state.view = 'app';
+  render();
+}
+
+function showListing() {
+  const item = app();
+  const current = release();
+  showDialog('申请上架', `<p>将当前发布版提交到应用市场。审核通过后，成员可在市场发现该应用。</p><div class="mini">${escapeText(item.name)} · v${current.number}<br>${escapeText(ontologyName())}</div>`, '提交审核', () => {
+    current.market = true;
+    renderPanel();
+    notify('已提交上架审核');
+  });
+}
+
+function showRestore(number) {
+  const item = app();
+  showDialog('恢复发布版本', `<p>恢复后，打开应用将使用 v${number}。</p><div class="mini">当前发布 v${item.current} → v${number}</div>`, '确认恢复', () => {
+    item.current = number;
+    openApp(item,'run','versions');
+    notify(`已恢复 v${number}`);
+  });
+}
+
+function showComponents() {
+  const item = app();
+  const current = spec();
+  const selected = current.component;
+  const sources = [ontologies[item.ontology].source, '风险订单视图'];
+  const source = current.componentSource || sources[0];
+  const editing = state.mode === 'dev';
+  const config = editing ? `<label>组件版本<select name="version" class="field"><option value="">卸载组件</option>${componentVersions.map((version) => `<option value="${version}" ${(selected || componentVersions[0]) === version ? 'selected' : ''}>v${version}</option>`).join('')}</select></label>
+    <label>数据输入源<select name="source" class="field">${sources.map((value) => `<option ${value === source ? 'selected' : ''}>${value}</option>`).join('')}</select></label>` : `<div class="mini">风险摘要 v${selected}<br>数据输入源 · ${escapeText(source)}</div>`;
+  showDialog('风险摘要组件', `<p>用户自定义组件 · 输入为订单记录</p>${config}`, editing ? '应用到草稿' : '', (data) => {
+    const version = data.get('version') || null;
+    const source = data.get('source');
+    const summary = version ? `已挂载风险摘要 v${version}，数据源为「${source}」。` : '已卸载风险摘要。';
+    reviseDraft({component:version, componentSource:source}, summary);
+    render();
+    notify(summary);
+  });
+}
+
+function showSearch() {
+  showDialog('搜索资源、应用和人员', '<label>搜索应用<input class="field" type="search" id="app-search" placeholder="输入应用名称"></label><div id="search-results"></div>', '');
+  const input = $('#app-search');
+  const update = () => {
+    const hits = apps.filter((item) => item.name.includes(input.value.trim()));
+    $('#search-results').innerHTML = hits.map((item) => row(item.name,'panels-top-left','search-result',item.id)).join('') || '<p>没有匹配的应用</p>';
+  };
+  input.addEventListener('input', update);
+  update();
+  input.focus();
+}
+
+const actions = {
+  sidebar() {
+    $('#workspace').classList.toggle(isMobile.matches ? 'mobile-open' : 'collapsed');
+    syncSidebar();
+  },
+  theme() {
+    const root = document.documentElement;
+    const dark = root.dataset.theme === 'dark';
+    root.dataset.theme = dark ? 'light' : 'dark';
+    const toggle = $('#theme-button');
+    toggle.innerHTML = icon(dark ? 'moon' : 'sun');
+    toggle.title = dark ? '切换深色' : '切换浅色';
+    toggle.setAttribute('aria-label', toggle.title);
+  },
+  search: showSearch,
+  'workspace-info'() { showDialog('切换工作区', '<div class="mini">默认工作区 · 当前工作区</div>', ''); },
+  'new-chat': newChat,
+  create: showCreate,
+  home() { state.page = 'workbench'; render(); },
+  market() { state.page = 'market'; closeMobileSidebar(); render(); },
+  'open-app'(data) { openApp(apps.find((item) => item.id === Number(data.id))); },
+  'open-chat'(data) { openChat(data.id); },
+  'open-draft'(data) { openApp(apps.find((item) => item.id === Number(data.id)), 'dev'); },
+  'open-runtime'(data) { openApp(apps.find((item) => item.id === Number(data.id)), 'run'); },
+  'manage-versions'(data) { const item = apps.find((entry) => entry.id === Number(data.id)); openApp(item, 'run', 'versions'); },
+  'search-result'(data) { dialog.close(); actions['open-app'](data); },
+  'draft-preview'() { state.view = 'split'; state.tab = 'preview'; render(); },
+  layout(data) {
+    if (data.mode === 'chat' && state.inspecting) setInspecting(false);
+    state.view = data.mode;
+    renderHeader();
+    syncView();
+    $(`[data-mode="${data.mode}"]`).focus();
+  },
+  tab(data) { state.tab = data.tab; state.inspecting = false; renderPanel(); $('#app-scroll').scrollTop = 0; $(`#${data.tab}-tab`).focus(); },
+  suggest(data) { $('#prompt').value = data.text; $('#prompt').focus(); },
+  'ask-selection'() {
+    const id = state.selected;
+    if (!id) return;
+    if (isCompact.matches) state.view = 'chat';
+    else state.view = 'split';
+    send(`解释订单 ${id} 的风险原因`);
+    $('#prompt').focus();
+  },
+  'select-order'(data) { goToPreview(`/orders/${data.id}`); $('#preview-page-title').focus(); },
+  'preview-orders'() { goToPreview('/orders'); $('#preview-page-title').focus(); },
+  'preview-home'() { goToPreview('/'); $('[data-action="preview-home"]').focus(); },
+  'preview-back'() { stepPreview(-1,'preview-back'); },
+  'preview-forward'() { stepPreview(1,'preview-forward'); },
+  'preview-refresh'() { applyPreviewPath(); $('[data-action="preview-refresh"]').focus(); },
+  'preview-device'(data) {
+    state.viewport = data.viewport;
+    renderPreviewChrome();
+    $(`[data-action="preview-device"][data-viewport="${data.viewport}"]`).focus();
+  },
+  'preview-inspect'() {
+    setInspecting(!state.inspecting);
+    $('[data-action="preview-inspect"]').focus();
+    if (state.inspecting) notify('点击预览中的元素，将它带到主 Agent 对话。');
+  },
+  'remove-pick'() { state.picked = null; renderPicked(); $('#prompt').focus(); },
+  'clear-console'() { previewLogs().length = 0; renderConsole(); },
+  components: showComponents,
+  publish: showPublish,
+  revise: startRevision,
+  listing: showListing,
+  'history-preview'(data) { selectVisibleVersion(data.version); },
+  'current-version'() { openApp(app(), 'run', 'versions'); },
+  restore(data) { showRestore(data.version); },
+};
+$('#preview-address').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const path = $('#preview-path').value.trim();
+  if (!path || !path.startsWith('/') || path.startsWith('//')) {
+    notify('请输入以 / 开头的应用内路径，例如 /orders。');
+    $('#preview-path').select();
+    return;
+  }
+  goToPreview(path);
+});
+$('#dev-console').addEventListener('toggle', followConsole);
+$('#console-follow').addEventListener('change', followConsole);
+$('#app-content').addEventListener('click', (event) => {
+  const element = event.target.closest('[data-inspect]');
+  if (!state.inspecting || !element) return;
+  event.preventDefault();
+  event.stopPropagation();
+  pickPreviewElement(element);
+});
+$('#app-content').addEventListener('keydown', (event) => {
+  if (!state.inspecting || !event.target.matches('[data-inspect]') || !['Enter',' '].includes(event.key)) return;
+  event.preventDefault();
+  pickPreviewElement(event.target);
+});
+document.addEventListener('click', (event) => {
+  const target = event.target.closest('button[data-action]');
+  if (target) actions[target.dataset.action]?.(target.dataset);
+});
+document.addEventListener('input', (event) => {
+  if (event.target.id !== 'order-search') return;
+  state.query = event.target.value;
+  renderOrders();
+});
+document.addEventListener('change', (event) => {
+  if (event.target.id !== 'risk') return;
+  state.risk = event.target.value;
+  renderOrders();
+});
+$('#compose').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const prompt = $('#prompt');
+  const text = prompt.value;
+  if (!text.trim()) return;
+  prompt.value = '';
+  send(text);
+});
+$('#prompt').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  $('#compose').requestSubmit();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.inspecting && !dialog.open) {
+    setInspecting(false);
+    $('[data-action="preview-inspect"]').focus();
+    return;
+  }
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && !dialog.open) {
+    event.preventDefault();
+    showSearch();
+  }
+});
+isCompact.addEventListener('change', () => { renderHeader(); syncView(); });
+isMobile.addEventListener('change', closeMobileSidebar);
+syncSidebar();
+render();
+</script>
+</body>
+</html>

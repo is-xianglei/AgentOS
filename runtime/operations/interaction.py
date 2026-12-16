@@ -7,6 +7,9 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from core.errors import AgentException
 from core.events import MAIN, BusEvent, RuntimeEvent, StreamEvent
 from core.wake import WakeHint
@@ -28,13 +31,10 @@ from session.models import TURN_ACTIVE_STATUSES, SessionRecord, SessionTurnRecor
 from session.service import SessionService, TurnTermination
 from tools.models import ToolCallRecord
 from tools.service import ToolService
-from workspace.service import WorkspaceService
 
 # continuation 里冻结路由快照的键：{tool_use_id: 路由快照}，只在待执行调用里有作用域工具时出现。
 # 目前只有 MCP 工具冻结快照，值是 McpToolRef 的字典形状。
 ROUTES_KEY = "mcp_refs"
-# 可以把「始终允许」写成工作区全局规则的角色：MCP 工具的 always_scope=global 只对它们开放。
-_GLOBAL_RULE_ROLES = {"owner", "admin"}
 
 
 @dataclass(frozen=True)
@@ -326,7 +326,7 @@ async def normalize_decision(
     """响应落库前的校验与规范化，结果用于落库与幂等比对。
 
     工具审批先按已保存的请求载荷判断（不是看工具名前缀）：载荷声明不能改参数（MCP 工具）却带了 updated_input 时
-    422；来源是 MCP 的工具要写工作区全局的「始终允许」时，只有工作区 owner / admin 可以，其余成员 403；
+    422；写入「始终允许」时要求对应作用域的规则权限，其余成员 403；
     内置工具的 updated_input 按平台工具的 schema 规范化。之后按请求类型校验响应结构。
     """
     payload = decision.response_payload
@@ -340,23 +340,17 @@ async def _normalize_approval(
 ) -> dict[str, Any]:
     payload = decision.response_payload
     has_updated_input = payload.get("updated_input") is not None
-    global_rule = (
-        payload.get("decision") == "always_allow" and payload.get("always_scope") == "global"
-    )
-    if not has_updated_input and not global_rule:
+    if payload.get("decision") == "always_allow":
+        permission = Permission.TOOL_RULE_SESSION
+        if payload.get("always_scope") == "global":
+            permission = Permission.TOOL_RULE_MANAGE
+        await AuthorizationService(db).require(decision.workspace_id, decision.user_id, permission)
+    if not has_updated_input:
         return payload
     tool = request.request_payload.get("tool") or {}
     tool_name = tool.get("name")
     if not isinstance(tool_name, str):
         raise AgentException.message("工具审批请求缺少有效工具名")
-    source = tool.get("source")
-    if global_rule and isinstance(source, str) and source.startswith("mcp:"):
-        # 否则任何成员审批一次，就能把管理员给 server 设的「每次审批」变成全工作区放行。
-        await WorkspaceService(db).require_workspace_role(
-            decision.workspace_id, decision.user_id, _GLOBAL_RULE_ROLES
-        )
-    if not has_updated_input:
-        return payload
     if request.request_payload.get("can_update_input") is False:
         raise AgentException.message(
             "该工具不支持在审批时修改参数", {"tool_name": tool_name}, status_code=422

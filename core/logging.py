@@ -53,6 +53,35 @@ class _KeyValueFormatter(logging.Formatter):
         return f"{message} {' '.join(pairs)}"
 
 
+def _redact_sensitive_access_target(record: logging.LogRecord) -> bool:
+    """清理用户列表查询参数和应用预览路径中的临时凭据。"""
+    args = record.args
+    if not isinstance(args, tuple) or len(args) != 5:
+        return True
+    client, method, target, version, status = args
+    if isinstance(target, str):
+        path, separator, _ = target.partition("?")
+        path = _redact_application_preview_ticket(path)
+        is_preview_request = "/api/applications/preview/" in target
+        is_user_list_query = separator and path.rstrip("/").endswith("/api/users")
+        if is_preview_request or is_user_list_query:
+            record.args = client, method, path, version, status
+    return True
+
+
+def _redact_application_preview_ticket(path: str) -> str:
+    """预览 JWT 位于路径以支持 iframe 相对资源，日志中隐藏该 bearer 凭据。"""
+    marker = "/api/applications/preview/"
+    marker_index = path.find(marker)
+    if marker_index < 0:
+        return path
+    ticket_start = marker_index + len(marker)
+    ticket_end = path.find("/", ticket_start)
+    if ticket_end < 0:
+        ticket_end = len(path)
+    return f"{path[:ticket_start]}[redacted]{path[ticket_end:]}"
+
+
 def setup_logging() -> None:
     """装配根日志:级别读 AGENTOS_LOG_LEVEL,extra 字段经 KV Formatter 渲染可见。
 
@@ -78,6 +107,7 @@ def setup_logging() -> None:
     floor = max(logging.getLevelNamesMapping()[level_name], logging.INFO)
     for name in _THIRD_PARTY_FLOOR_LOGGERS:
         logging.getLogger(name).setLevel(floor)
+    logging.getLogger("uvicorn.access").addFilter(_redact_sensitive_access_target)
 
 
 async def request_context_middleware(
@@ -100,7 +130,7 @@ async def request_context_middleware(
             extra={
                 "request_id": request_id,
                 "method": request.method,
-                "path": request.url.path,
+                "path": _redact_application_preview_ticket(request.url.path),
                 "duration_ms": duration_ms,
             },
         )

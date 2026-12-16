@@ -17,6 +17,8 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
                               awaiting_interaction 之外的状态结束后为 null,不保留「已取消」的交互
     workflow                  workflow_progress 节点列表,member 按 member_id、其余按 phase 去重保序
     errors                    [{error, sequence}],只放主线的 error,按出现顺序累积
+    context_usage             最近一次主 Agent 模型调用的 context_window 快照，未收到时为 null
+    context_usage_sequence    该快照的事件序号，续跑时与已落库的水位比较
     main                      主线(本条流的主产出者){segment, in_turn, usage, stop_reason, blocks}
         segment               主线已开始的 turn_start 次数;交互恢复、续跑后块 index 从 0 重新编号,
                               故主线块以 (segment, index) 定位
@@ -317,6 +319,8 @@ class TurnState:
     main: MainState = field(default_factory=MainState)
     sub_runs: tuple[SubRunState, ...] = ()
     inputs: tuple[dict[str, Any], ...] = ()
+    context_usage: dict[str, Any] | None = None
+    context_usage_sequence: int | None = None
 
     @property
     def ended(self) -> bool:
@@ -342,6 +346,8 @@ class TurnState:
             "main": self.main.to_dict(),
             "sub_runs": [run.to_dict() for run in self.sub_runs],
             "inputs": list(self.inputs),
+            "context_usage": self.context_usage,
+            "context_usage_sequence": self.context_usage_sequence,
         }
 
     @classmethod
@@ -365,6 +371,8 @@ class TurnState:
             main=MainState.from_dict(main) if main is not None else MainState(),
             sub_runs=tuple(SubRunState.from_dict(item) for item in data.get("sub_runs", ())),
             inputs=tuple(dict(item) for item in data.get("inputs", ())),
+            context_usage=data.get("context_usage"),
+            context_usage_sequence=data.get("context_usage_sequence"),
         )
 
 
@@ -443,6 +451,8 @@ def _on_run_resumed(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         _close(_drop_after(run, _sub_run_watermark(run, lanes, watermark), start))
         for run in state.sub_runs
     )
+    if _stale(state.context_usage_sequence, watermark, start):
+        state = replace(state, context_usage=None, context_usage_sequence=None)
     attempt = event.get("attempt")
     return replace(
         state,
@@ -672,6 +682,13 @@ def _on_main_turn_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
     return replace(state, main=main)
 
 
+def _on_context_usage(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    window = event.get("context_window")
+    if not isinstance(window, Mapping):
+        return state
+    return replace(state, context_usage=dict(window), context_usage_sequence=_sequence(event))
+
+
 def _on_main_error(state: TurnState, event: Mapping[str, Any]) -> TurnState:
     return replace(state, errors=(*state.errors, _error_item(event)))
 
@@ -740,6 +757,7 @@ _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
     "workflow_progress": _on_workflow_progress,
     "turn_start": _on_main_turn_start,
     "turn_end": _on_main_turn_end,
+    "context_usage": _on_context_usage,
     "error": _on_main_error,
     **{name: _main_block_handler(handle) for name, handle in _BLOCK_HANDLERS.items()},
     SUBAGENT_EVENT_TYPE: _on_subagent_event,

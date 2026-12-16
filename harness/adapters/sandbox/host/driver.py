@@ -43,17 +43,16 @@ logger = logging.getLogger(__name__)
 
 DRIVER_NAME = "host"
 _HELPER = Path(__file__).resolve().parents[1] / "helper" / "agentos_cmd.py"
-# 助手调用都是短调用（start 只等监护进程起来），给足余量。
-_HELPER_TIMEOUT_SECONDS = 30
 _LABELS_FILE = "labels.json"
 
 
 class HostSandboxDriver:
     """SandboxDriver 的本机实现。"""
 
-    def __init__(self, root: Path, *, log_max_bytes: int) -> None:
+    def __init__(self, root: Path, *, log_max_bytes: int, helper_timeout_seconds: int) -> None:
         self._root = root
         self._log_max_bytes = log_max_bytes
+        self._helper_timeout_seconds = helper_timeout_seconds
         logger.warning(
             "沙箱驱动为 host：命令在本机以后端用户身份执行，没有隔离，只读档位只靠命令静态校验；仅用于开发",
             extra={"sandbox_root": str(root)},
@@ -156,7 +155,7 @@ class HostSandboxDriver:
         result = await self._run(
             [sys.executable, str(_HELPER), *codec.with_root(root, args)],
             cwd=str(self._dir(ref.external_id)),
-            deadline_seconds=_HELPER_TIMEOUT_SECONDS,
+            deadline_seconds=self._helper_timeout_seconds,
         )
         return codec.parse(result.stdout)
 

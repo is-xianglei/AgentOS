@@ -1,0 +1,12 @@
+{
+  "nodeModulesDir": "manual",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "lib": ["dom", "dom.iterable", "deno.ns"]
+  },
+  "tasks": {
+    "dev": "vite --host 0.0.0.0 --port 5173 --strictPort",
+    "build": "vite build",
+    "check": "deno check src/main.tsx vite.config.ts"
+  }
+}

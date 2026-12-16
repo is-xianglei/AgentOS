@@ -46,7 +46,7 @@ class GroupRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(128), comment="群组名称")
     slug: Mapped[str] = mapped_column(String(64), comment="群组标识（URL友好）")
@@ -67,11 +67,11 @@ class GroupRecord(Base):
     )
     created_by: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
-        comment="创建者用户ID",
+        comment="创建者用户ID（关联 users.id 主键）",
     )
     owner_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
-        comment="负责人用户ID",
+        comment="负责人用户ID（关联 users.id 主键）",
     )
     visibility: Mapped[str] = mapped_column(
         String(32),
@@ -122,12 +122,12 @@ class GroupMemberRecord(Base):
     group_id: Mapped[int] = mapped_column(
         ForeignKey("groups.id", ondelete="CASCADE"),
         index=True,
-        comment="群组ID",
+        comment="群组ID（关联 groups.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
-        comment="用户ID",
+        comment="用户ID（关联 users.id 主键）",
     )
     role: Mapped[str] = mapped_column(
         String(32),
@@ -137,7 +137,7 @@ class GroupMemberRecord(Base):
     invited_by: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
-        comment="邀请人用户ID",
+        comment="邀请人用户ID（关联 users.id 主键）",
     )
     joined_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),

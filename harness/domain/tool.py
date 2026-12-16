@@ -369,6 +369,7 @@ class Tool(ABC):
             name=self.name,
             description=self.description,
             input_schema=self.parameters,
+            source=self.source,
         )
 
     def route_snapshot(self) -> dict[str, Any] | None:

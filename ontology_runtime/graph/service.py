@@ -5,12 +5,14 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.projection import object_label
 from ontology.service import OntologyService
 from ontology_runtime.repository import OntologyRuntimeRepository
-from workspace.service import WorkspaceService
 
 
 @dataclass(frozen=True)
@@ -73,7 +75,7 @@ async def set_projection_status(db: AsyncSession, ontology_id: int, status: str,
 
 async def begin_resync(db: AsyncSession, workspace_id: int, ontology_id: int, user_id: int) -> None:
     """工作区管理员手动重建：置为 projecting 作围栏。"""
-    await WorkspaceService(db).require_workspace_role(workspace_id, user_id, {"owner", "admin"})
+    await AuthorizationService(db).require(workspace_id, user_id, Permission.ONTOLOGY_MANAGE)
     ontology = await OntologyService(db).get_ontology(workspace_id, ontology_id, for_update=True)
     if ontology.projection_status == "projecting":
         raise ontology_error("ontology_projection_not_ready", "图投影正在重建")
@@ -85,7 +87,9 @@ async def check_projection(
 ) -> int:
     """/graph 接口的前置检查：投影就绪才可查；admin_user_id 给出时还要求工作区管理员。"""
     if admin_user_id is not None:
-        await WorkspaceService(db).require_workspace_role(workspace_id, admin_user_id, {"owner", "admin"})
+        await AuthorizationService(db).require(
+            workspace_id, admin_user_id, Permission.ONTOLOGY_MANAGE
+        )
     ontology = await OntologyService(db).get_ontology(workspace_id, ontology_id)
     if ontology.projection_status != "ready":
         raise ontology_error("ontology_projection_not_ready")

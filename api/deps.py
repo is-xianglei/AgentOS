@@ -2,19 +2,24 @@
 
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import service as auth_scripts
 from auth.actions import access_token_workspace_id, read_access_token
 from auth.service import AuthenticatedUser
+from authorization.catalog import Permission
+from authorization.endpoints import required_permission
+from authorization.service import AuthorizationService
 from core.config import settings
 from core.errors import AgentException
 from database.engine import get_db
 from harness.app.agent_service import AgentService
 from harness.app.mcp_admin import McpAdminService
+from harness.app.ports import ModelResolver
 from harness.bootstrap import default_harness
+from runtime.lead_context import ContextWindowEstimator
 from workspace import service as workspace_scripts
 
 security = HTTPBearer(auto_error=False)
@@ -58,6 +63,7 @@ CurrentUser = Annotated[AuthenticatedUser, Depends(get_current_active_user)]
 
 
 async def get_current_workspace_id(
+    request: Request,
     credentials: SecurityCredentials,
     current_user: CurrentUser,
     db: DatabaseSession,
@@ -70,7 +76,12 @@ async def get_current_workspace_id(
 
     # 已认证但不再是该工作区的有效成员，按无权访问返回 403。
     try:
-        await workspace_scripts.check_active_member(db, workspace_id, current_user.id)
+        endpoint = request.scope["endpoint"]
+        permission = required_permission(endpoint.__module__, endpoint.__name__)
+        if permission is None:
+            await workspace_scripts.check_active_member(db, workspace_id, current_user.id)
+        else:
+            await AuthorizationService(db).require(workspace_id, current_user.id, permission)
     except AgentException as exc:
         raise AgentException.message(
             exc.message,
@@ -84,17 +95,9 @@ CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
 
 
 async def get_current_admin_user(
-    current_user: CurrentUser,
-    workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
+    current_user: CurrentUser, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ) -> AuthenticatedUser:
-    """校验当前用户是当前工作区的 owner 或 admin。"""
-    await workspace_scripts.check_workspace_role(
-        db,
-        workspace_id,
-        current_user.id,
-        frozenset({"owner", "admin"}),
-    )
+    await AuthorizationService(db).require(workspace_id, current_user.id, Permission.ROLE_MANAGE)
     return current_user
 
 
@@ -125,6 +128,20 @@ async def get_agent_service(
     )
 
 
+async def get_model_resolver() -> ModelResolver:
+    """从组装根取得场景模型解析器。"""
+    return default_harness().model_resolver()
+
+
+async def get_context_window_estimator(
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+) -> ContextWindowEstimator:
+    """装配使用当前请求身份的主 Agent 输入估算入口。"""
+    runtime = default_harness().agent_runtime(user_id=current_user.id, workspace_id=workspace_id)
+    return runtime.estimate_compacted_context
+
+
 async def get_mcp_admin_service(
     db: DatabaseSession,
     current_user: CurrentUser,
@@ -147,11 +164,13 @@ __all__ = [
     "DatabaseSession",
     "PlatformAdmin",
     "get_agent_service",
+    "get_context_window_estimator",
     "get_current_active_user",
     "get_current_admin_user",
     "get_current_platform_admin",
     "get_current_user",
     "get_current_workspace_id",
     "get_mcp_admin_service",
+    "get_model_resolver",
     "get_db",
 ]

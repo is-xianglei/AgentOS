@@ -66,17 +66,17 @@ class MarketListingRecord(Base):
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
-        comment="发布条目的工作区ID，官方条目为空",
+        comment="发布条目的工作区ID（关联 workspaces.id 主键），官方条目为空",
     )
     source_agent_id: Mapped[int | None] = mapped_column(
         ForeignKey("agents.id", ondelete="SET NULL"),
         nullable=True,
-        comment="源Agent ID，仅agent条目有值",
+        comment="源 Agent ID（关联 agents.id 主键），仅 agent 条目有值",
     )
     source_skill_id: Mapped[int | None] = mapped_column(
         ForeignKey("skills.id", ondelete="SET NULL"),
         nullable=True,
-        comment="源Skill ID，仅skill条目有值",
+        comment="源 Skill ID（关联 skills.id 主键），仅 skill 条目有值",
     )
     status: Mapped[str] = mapped_column(
         String(16),
@@ -102,7 +102,7 @@ class MarketListingRecord(Base):
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
-        comment="创建条目的用户ID，官方条目为空",
+        comment="创建条目的用户ID（关联 users.id 主键），官方条目为空",
     )
 
 
@@ -134,7 +134,7 @@ class MarketVersionRecord(Base):
     listing_id: Mapped[int] = mapped_column(
         ForeignKey("market_listings.id", ondelete="CASCADE"),
         index=True,
-        comment="所属市场条目ID",
+        comment="所属市场条目ID（关联 market_listings.id 主键）",
     )
     version_number: Mapped[int] = mapped_column(Integer, comment="版本号，从1开始递增")
     status: Mapped[str] = mapped_column(
@@ -162,13 +162,13 @@ class MarketVersionRecord(Base):
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
-        comment="提交人用户ID，官方条目为空",
+        comment="提交人用户ID（关联 users.id 主键），官方条目为空",
     )
     reviewed_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="审核人用户ID，官方条目为空",
+        comment="审核人用户ID（关联 users.id 主键），官方条目为空",
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
@@ -205,33 +205,33 @@ class MarketInstallRecord(Base):
     listing_id: Mapped[int] = mapped_column(
         ForeignKey("market_listings.id", ondelete="CASCADE"),
         index=True,
-        comment="市场条目ID",
+        comment="市场条目ID（关联 market_listings.id 主键）",
     )
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="安装到的工作区ID",
+        comment="安装到的工作区ID（关联 workspaces.id 主键）",
     )
     installed_version_number: Mapped[int] = mapped_column(Integer, comment="已安装的版本号")
     target_agent_id: Mapped[int | None] = mapped_column(
         ForeignKey("agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="安装出来的Agent ID",
+        comment="安装出来的Agent ID（关联 agents.id 主键）",
     )
     target_skill_id: Mapped[int | None] = mapped_column(
         ForeignKey("skills.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="安装出来的Skill ID",
+        comment="安装出来的Skill ID（关联 skills.id 主键）",
     )
     managed_skill_ids: Mapped[list[int]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
-        comment="安装Agent时新建或恢复的Skill ID，升级时只覆盖这些Skill",
+        comment="安装 Agent 时新建或恢复的 Skill ID 列表（关联 skills.id 主键），升级时只覆盖这些 Skill",
     )
     installed_by_user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
         index=True,
-        comment="安装人用户ID",
+        comment="安装人用户ID（关联 users.id 主键）",
     )

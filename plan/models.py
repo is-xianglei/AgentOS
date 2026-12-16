@@ -38,20 +38,20 @@ class SessionPlanRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     entered_turn_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("session_turns.id", ondelete="CASCADE"),
         index=True,
-        comment="进入Plan Mode的交互轮次ID",
+        comment="进入Plan Mode的交互轮次ID（关联 session_turns.id 主键）",
     )
     exited_turn_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("session_turns.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="退出Plan Mode的交互轮次ID",
+        comment="退出Plan Mode的交互轮次ID（关联 session_turns.id 主键）",
     )
     status: Mapped[str] = mapped_column(
         String(16),
@@ -79,7 +79,7 @@ class SessionPlanRecord(Base):
     approved_by: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
-        comment="批准退出的用户ID",
+        comment="批准退出的用户ID（关联 users.id 主键）",
     )
     approved_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),

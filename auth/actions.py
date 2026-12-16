@@ -61,7 +61,7 @@ def read_access_token(token: str) -> int:
 
 
 def access_token_workspace_id(token: str) -> int:
-    """从 Access Token 取当前工作区；签名无效、过期或缺少有效工作区一律 401。"""
+    """从 Access Token 取当前工作区；签名无效、过期或缺少工作区时返回 403。"""
     payload = _decode(
         token,
         expired="Token 无效或已过期",
@@ -71,7 +71,7 @@ def access_token_workspace_id(token: str) -> int:
     # 用 type() 而非 isinstance，避免 JSON 里的 true/false 被当作工作区 ID 1/0。
     workspace_id = payload.get("workspace_id")
     if type(workspace_id) is not int:
-        raise AgentException.message("Token 中缺少有效的工作区", status_code=401)
+        raise AgentException.message("请先接受邀请并切换到工作区", status_code=403)
     return workspace_id
 
 

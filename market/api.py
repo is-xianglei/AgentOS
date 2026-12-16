@@ -1,6 +1,6 @@
 """市场接口：分类、社区上架、平台管理员审核、浏览、安装与升级。
 
-普通接口要求当前工作区的有效成员，写操作由 Service 再校验 owner/admin；
+普通接口要求当前工作区的有效成员，写操作由 Service 再校验市场写权限；
 审核接口使用 get_current_platform_admin，不看工作区。
 """
 
@@ -38,7 +38,7 @@ router = APIRouter()
     summary="查询市场分类",
     response_model=ApiResponse[list[MarketCategoryResponse]],
 )
-async def list_categories(request: Request, current_user: CurrentUser):
+async def list_categories(request: Request, current_user: CurrentUser, workspace_id: CurrentWorkspaceId):
     categories: list[MarketCategoryResponse] = []
     for key, label in MARKET_CATEGORIES.items():
         categories.append(MarketCategoryResponse(key=key, label=label))

@@ -1,10 +1,10 @@
-"""模型服务接口，写操作仅限工作区管理员。"""
+"""模型服务接口，供应商与场景配置要求模型管理权限。"""
 
 from typing import Any
 
 from fastapi import APIRouter, Request
 
-from api.deps import CurrentAdmin, CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
 from model_service import actions
 from model_service import service as model_scripts
@@ -30,7 +30,7 @@ async def schemas(request: Request, user: CurrentUser, workspace_id: CurrentWork
 
 @router.get("/providers", response_model=ApiResponse[list[ModelProviderResponse]])
 async def providers(
-    request: Request, user: CurrentAdmin, workspace_id: CurrentWorkspaceId,
+    request: Request, user: CurrentUser, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await model_scripts.list_providers(db, workspace_id), request)
@@ -41,7 +41,7 @@ async def create_provider(
     db: DatabaseSession,
     payload: ModelProviderInput,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     return ok(await actions.save_provider(db, workspace_id, payload), request)
@@ -53,7 +53,7 @@ async def update_provider(
     provider_id: str,
     payload: ModelProviderUpdate,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     return ok(await actions.save_provider(db, workspace_id, payload, provider_id), request)
@@ -63,7 +63,7 @@ async def update_provider(
 async def delete_provider(
     provider_id: str,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
@@ -76,7 +76,7 @@ async def test_provider(
     db: DatabaseSession,
     provider_id: str,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     return ok(await actions.test_provider(db, workspace_id, provider_id), request)
@@ -86,7 +86,7 @@ async def test_provider(
 async def detect_context(
     payload: ModelProbeRequest,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     return ok(await actions.detect_context(workspace_id, payload), request)
@@ -96,7 +96,7 @@ async def detect_context(
 async def detect_reasoning(
     payload: ModelProbeRequest,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     return ok(await actions.detect_reasoning(workspace_id, payload), request)
@@ -104,7 +104,7 @@ async def detect_reasoning(
 
 @router.get("/roles", response_model=ApiResponse[list[ModelRoleResponse]])
 async def roles(
-    request: Request, user: CurrentAdmin, workspace_id: CurrentWorkspaceId,
+    request: Request, user: CurrentUser, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await model_scripts.list_roles(db, workspace_id), request)
@@ -115,7 +115,7 @@ async def assign_role(
     role_key: str,
     payload: ModelRoleRequest,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
@@ -127,7 +127,7 @@ async def assign_role(
 async def unassign_role(
     role_key: str,
     request: Request,
-    user: CurrentAdmin,
+    user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):

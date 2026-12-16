@@ -1,11 +1,14 @@
+from typing import Annotated, Any
+
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentAdmin, CurrentUser, DatabaseSession
+from api.deps import CurrentAdmin, CurrentUser, CurrentWorkspaceId, DatabaseSession, PlatformAdmin
 from core.responses import ApiResponse, ok
 from user import service as user_scripts
 from user.schemas import (
     UserChangePasswordRequest,
     UserCreateRequest,
+    UserListRequest,
     UserResponse,
     UserUpdateRequest,
 )
@@ -13,7 +16,6 @@ from workspace import service as workspace_scripts
 from workspace.schemas import WorkspaceResponse
 
 router = APIRouter()
-# 管理员接口的权限校验完全由 CurrentAdmin 依赖完成，路由函数本身不再使用 current_user。
 
 
 @router.get("/me", summary="获取当前用户信息", response_model=ApiResponse[UserResponse])
@@ -83,10 +85,10 @@ async def delete_current_user(
 async def create_user(
     payload: UserCreateRequest,
     request: Request,
-    current_user: CurrentAdmin,
+    current_user: PlatformAdmin,
     *, db: DatabaseSession,
 ):
-    """由当前工作区管理员创建用户；普通注册走认证域的公开注册接口。"""
+    """由平台管理员创建用户；普通注册走认证域的公开注册接口。"""
     user = await user_scripts.create_user(db, payload)
     return ok(user, request)
 
@@ -95,12 +97,19 @@ async def create_user(
 async def list_users(
     request: Request,
     current_user: CurrentAdmin,
-    limit: int = Query(default=100, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
-    *, db: DatabaseSession,
-):
-    """查询用户列表，仅当前工作区 owner/admin 可用。"""
-    users = await user_scripts.list_users(db, limit, offset)
+    workspace_id: CurrentWorkspaceId,
+    query: Annotated[UserListRequest, Query()],
+    *,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    """工作区管理员查看本工作区成员，平台管理员可查全局用户目录。"""
+    users = await user_scripts.list_users(
+        db,
+        query,
+        workspace_id=workspace_id,
+        actor_user_id=current_user.id,
+        include_platform_directory=current_user.is_platform_admin,
+    )
     return ok(users, request)
 
 
@@ -109,10 +118,12 @@ async def get_user(
     user_id: int,
     request: Request,
     current_user: CurrentAdmin,
+    workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
-    """查询指定用户，仅当前工作区 owner/admin 可用。"""
-    user = await user_scripts.read_user(db, user_id)
+    """查询指定用户，仅工作区管理员可用。"""
+    scope = None if current_user.is_platform_admin else workspace_id
+    user = await user_scripts.read_user(db, user_id, workspace_id=scope)
     return ok(user, request)
 
 
@@ -121,10 +132,10 @@ async def update_user(
     user_id: int,
     payload: UserUpdateRequest,
     request: Request,
-    current_user: CurrentAdmin,
+    current_user: PlatformAdmin,
     *, db: DatabaseSession,
 ):
-    """更新指定用户，仅当前工作区 owner/admin 可用。"""
+    """更新指定用户，仅平台管理员可用。"""
     user = await user_scripts.update_user(
         db, user_id, payload.model_dump(exclude_unset=True)
     )
@@ -140,10 +151,10 @@ async def change_password(
     user_id: int,
     payload: UserChangePasswordRequest,
     request: Request,
-    current_user: CurrentAdmin,
+    current_user: PlatformAdmin,
     *, db: DatabaseSession,
 ):
-    """修改指定用户密码，仅当前工作区 owner/admin 可用。"""
+    """修改指定用户密码，仅平台管理员可用。"""
     user = await user_scripts.change_password(db, user_id, payload)
     return ok(user, request)
 
@@ -152,9 +163,9 @@ async def change_password(
 async def delete_user(
     user_id: int,
     request: Request,
-    current_user: CurrentAdmin,
+    current_user: PlatformAdmin,
     *, db: DatabaseSession,
 ):
-    """删除指定用户，仅当前工作区 owner/admin 可用。"""
+    """删除指定用户，仅平台管理员可用。"""
     await user_scripts.delete_user(db, user_id)
     return ok({"deleted": True}, request)

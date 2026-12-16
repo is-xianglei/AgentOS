@@ -1,4 +1,9 @@
 from harness.adapters.tools.builtin.agent import AgentTool
+from harness.adapters.tools.builtin.application_development import (
+    ApplicationApplyFileChangesTool,
+    ApplicationListFilesTool,
+    ApplicationReadFileTool,
+)
 from harness.adapters.tools.builtin.ask_user_question import AskUserQuestionTool
 from harness.adapters.tools.builtin.bash import (
     BashListTool,
@@ -61,6 +66,9 @@ __all__ = [
     "RaiseQuestionsTool",
     "ResolveQuestionsTool",
     "AgentTool",
+    "ApplicationListFilesTool",
+    "ApplicationReadFileTool",
+    "ApplicationApplyFileChangesTool",
     "AskUserQuestionTool",
     "BashTool",
     "BashOutputTool",

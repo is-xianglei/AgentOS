@@ -24,7 +24,7 @@ class SkillRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(
         String(64),
@@ -74,5 +74,5 @@ class SkillRecord(Base):
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
-        comment="创建者用户ID,改PG存储前的历史记录为空",
+        comment="创建者用户ID（关联 users.id 主键），改用 PostgreSQL 存储前的历史记录为空",
     )

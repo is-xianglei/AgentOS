@@ -27,6 +27,7 @@ from core import object_storage, task_queue
 from core.config import settings
 from core.errors import AgentException
 from core.object_storage import ObjectStorageUnavailable
+from core.storage_names import IMPORT_SOURCE
 from core.task_queue import ConsumerSpec, TaskQueueUnavailable
 from dataset import curated as curated_scripts
 from dataset import imports as import_scripts
@@ -391,7 +392,7 @@ async def start_import(db: AsyncSession,
     if extension not in IMPORT_EXTENSIONS:
         raise dataset_error("validation_failed", "在线新建表格仅支持 CSV、XLSX 或 XLS 文件")
     job_id = str(uuid.uuid4())
-    key = f"imports/{job_id}/source.{extension}"
+    key = IMPORT_SOURCE.pattern.format(job_id=job_id, extension=extension)
     try:
         await object_storage.put_object(key, data)
     except ObjectStorageUnavailable as exc:

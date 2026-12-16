@@ -10,7 +10,21 @@ from agent.models import (  # noqa: F401
     AgentSkillRecord,
     AgentToolRecord,
 )
+from application.models import (  # noqa: F401
+    ApplicationArtifactRecord,
+    ApplicationBuildRecord,
+    ApplicationDraftRevisionRecord,
+    ApplicationRecord,
+    ApplicationRuntimeRecord,
+    ApplicationVersionRecord,
+)
 from artifact.models import ArtifactRecord  # noqa: F401
+from authorization.models import (  # noqa: F401
+    PermissionRecord,
+    RolePermissionRecord,
+    RoleRecord,
+    WorkspaceMemberRoleRecord,
+)
 from dataset.models import (  # noqa: F401
     DatasetChangesetRecord,
     DatasetChangesetRowRecord,

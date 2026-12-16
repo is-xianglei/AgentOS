@@ -39,14 +39,21 @@ uv run uvicorn main:app --reload
 - `AGENTOS_DB_*`：连接池与数据库时限（等连接、等锁、单条语句、事务内空闲、事务总时长），经建连参数对每条连接生效，
   不改数据库角色或库级设置；连接池溢出条数按 `AGENTOS_RUN_MAX_LOCAL_EXECUTIONS` 推导。
   事务模式的连接池（如 Supabase pooler）可能不转发建连参数，接入时用 `SHOW lock_timeout` 等核对。
-- `AGENTOS_REDIS_URL`：run 事件流。启动时会自检，连不上就启动失败；单进程本地调试可以设
-  `AGENTOS_DISABLE_REDIS_EVENTS=true`，改用进程内后端。
+- `AGENTOS_STORAGE_NAMESPACE`：同一部署的 API 和后台进程共用；不同部署使用不同名称。
+- `AGENTOS_REDIS_URL`：运行与团队事件、MCP 临时授权、记忆清理协调和本体缓存。启动时自检。
+  `AGENTOS_DISABLE_REDIS_EVENTS=true` 时前三者改用进程内后端，本体缓存关闭，仅用于单进程调试。
+- `AGENTOS_MINIO_BUCKET`：每套部署共用一个桶，默认 `agentos-<namespace>-objects`，
+  保存附件、导入原件、试运行结果和流水线文件。
 - `AGENTOS_JWT_SECRET_KEY`：签发访问令牌的密钥。
 - `AGENTOS_LLM_PROVIDER`（anthropic / openai），以及对应的 `AGENTOS_ANTHROPIC_BASE_URL`、
   `AGENTOS_ANTHROPIC_API_KEY`、`AGENTOS_ANTHROPIC_MODEL` 或 `AGENTOS_OPENAI_BASE_URL`、
   `AGENTOS_OPENAI_API_KEY`、`AGENTOS_OPENAI_MODEL`。工作区里配置了模型时优先用工作区的，这组配置只作回退。
   Anthropic 的 base_url 不带 `/v1`，OpenAI 的必须带 `/v1`。
 - `AGENTOS_TEAM_MAX_AUTO_TURNS`：用户没有发言时，队友消息最多连续触发几个 lead 自动回合，默认 5，0 表示不自动触发。
+
+**查存储用途：** `uv run python -m core.storage_catalog` 列出本部署的键和目录；在命令后加一个
+Redis key、桶名、目录（以 `/` 结尾）或对象路径可查单项。内容、保留规则和读写入口见
+[Redis 与 MinIO 存储字典](docs/storage-conventions.md)。
 
 团队（Team）是邮箱机制：lead 用 TeamSpawn 派生的队友在各自的后台执行（激活）里独立工作，
 成员之间用 SendMessage 往收件箱投递，收件人被唤醒后自动收件；队友做完转空闲并把结论发给 lead，
@@ -108,7 +115,7 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 |---|---|---|
 | 执行边界（RunEvent） | `run_started`、`run_end` | 新运行以带 `turn_id` 的 `run_started` 开始；发言注入已有轮次时先收到 `input_queued`，切到认领该发言的后继轮次时收到 `run_switched`。`run_end` 的 `status` 取 completed / awaiting_interaction / failed / interrupted / needs_attention。 |
 | 会话级（RuntimeEvent） | `session_ready`、`task_snapshot` | 会话元信息；任务全量快照 |
-| 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress` | 带 `session_id`、`sequence`；主线帧（主 Agent、Workflow 编排者、队友激活流）不带归属，子运行帧（子代理、Workflow 成员）的 `type` 为 `subagent_event`，原事件名放在 `sub_type` |
+| 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress`、`context_usage` | 带 `session_id`、`sequence`；主线帧（主 Agent、Workflow 编排者、队友激活流）不带归属，子运行帧（子代理、Workflow 成员）的 `type` 为 `subagent_event`，原事件名放在 `sub_type` |
 
 ```text
 data: {"type":"text_delta","session_id":1,"sequence":5,"block":{"index":0},"text":"你好"}
@@ -118,11 +125,54 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":1,"sequence"
 - 子运行帧在 `sequence` 之后带 `parent_id`（Agent 子代理为父调用 `tool_use` 的 `tool.id`，Workflow 成员为 `member:{agent_id}`）、
   `sub_run_id`（`run-{子运行记录ID}`，与 `GET /api/teams/subagent-runs` 的 `sub_run_id` 同源）、`agent_id`（内置子代理为 null）与
   `agent_name`（显示名），再平铺与主线同名事件相同的载荷；`sub_type` 为 turn_start 时另带 `task`（子运行收到的完整 prompt）。
-  子运行不产出 `interaction_request` 与 `workflow_progress`。
+  子运行不产出 `interaction_request`、`workflow_progress` 或 `context_usage`。
 - `workflow_progress` 只出现在 Workflow 会话里：`progress.phase` 取 member / routing / merging，
   `progress.status` 取 running / done / failed；member 阶段带 `agent_id` 与 `member_id`（即该成员子运行帧的 `parent_id`），
   用来把子运行挂到工作流图的成员节点。
 - `interaction_request` 表示本轮挂起、等待人工答复，此时 `run_end` 的 status 为 awaiting_interaction。
+
+主 Agent 将 `context_usage` 追加到会话现有的 SSE 流。每帧用 `session_id` 和 `sequence` 定位，
+`context_window` 是最近一次模型调用的完整快照。工具执行后的下一次调用会生成新的快照，前端按序覆盖显示。
+断线重连可从 `run_snapshot.state.context_usage` 恢复，`state.context_usage_sequence` 是该快照的原始序号。
+空闲时也可订阅最近一轮，事件流过期后等下一次模型调用再更新用量。
+
+```json
+{
+  "type": "context_usage",
+  "session_id": 13661,
+  "sequence": 17,
+  "context_window": {
+    "model_id": "example-model",
+    "capacity_tokens": 200000,
+    "capacity_source": "endpoint_config",
+    "input_tokens": 175600,
+    "output_tokens_so_far": 120,
+    "total_tokens": 175720,
+    "is_estimated": false,
+    "phase": "completed",
+    "categories": [
+      {"key": "system_prompt", "tokens": 4200, "is_estimated": true},
+      {"key": "tools", "tokens": 12800, "is_estimated": true},
+      {"key": "skills", "tokens": 6100, "is_estimated": true},
+      {"key": "mcp", "tokens": 40000, "is_estimated": true},
+      {"key": "conversation", "tokens": 108720, "is_estimated": true},
+      {"key": "memory", "tokens": 3900, "is_estimated": true}
+    ],
+    "updated_at": "2026-12-12T03:00:00+00:00"
+  }
+}
+```
+
+- `phase` 随调用从 `assembling` 进入 `generating`，随后进入 `tool_running` 或 `completed`。
+  `total_tokens` 是输入加已取得的输出量。数值未知时为 `null`，只取得输入时显示输入作为当前已知用量。
+  生成结束以模型返回的 `usage` 校准。窗口剩余量可用 `max(0, capacity_tokens - total_tokens)`，任一值未知时显示暂无数据。
+- 容量优先取模型端点配置 `extra_config.context_length`，来源为 `endpoint_config`。OpenAI 官方端点按型号文档
+  给出 `official_docs`，Anthropic 官方接口通过 Models API 的 `max_input_tokens` 给出 `official_api`。
+  兼容端点从自身模型元数据提供 `endpoint_metadata`。无法确认时容量及来源为 `null`。
+- `skills` 统计本次注入的 Skill 目录，`mcp` 统计本次发送的 MCP 工具名称、说明和入参定义。`tools` 统计其他工具定义，
+  `memory` 统计记忆目录和召回内容。工具返回、读取进历史的 Skill 正文和附件内容计入 `conversation`。
+- 分项通过供应商计数接口比较请求片段得到，始终标记为估算，合计等于 `total_tokens`。
+  `categories: []` 表示没有可靠的分项数据，例如网关未实现计数接口。此时可展示总量和容量，分项显示暂无数据。
 
 相关接口：
 

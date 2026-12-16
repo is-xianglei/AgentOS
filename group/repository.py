@@ -1,9 +1,39 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import Select, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from group.models import GroupMemberRecord, GroupRecord
+
+
+def _visible_groups(
+    workspace_id: int,
+    user_id: int,
+    *,
+    include_private: bool,
+) -> Select[tuple[GroupRecord]]:
+    """群组列表与成员筛选共用可见范围。"""
+    stmt = select(GroupRecord).where(
+        GroupRecord.workspace_id == workspace_id,
+        GroupRecord.is_active.is_(True),
+    )
+    if include_private:
+        return stmt
+
+    return stmt.outerjoin(
+        GroupMemberRecord,
+        and_(
+            GroupMemberRecord.group_id == GroupRecord.id,
+            GroupMemberRecord.user_id == user_id,
+            GroupMemberRecord.joined_at.is_not(None),
+            GroupMemberRecord.is_deleted.is_(False),
+        ),
+    ).where(
+        or_(
+            GroupRecord.visibility.in_(("workspace", "public")),
+            GroupMemberRecord.id.is_not(None),
+        )
+    )
 
 
 class GroupRepository:
@@ -47,27 +77,7 @@ class GroupRepository:
         search: str | None = None,
     ) -> list[GroupRecord]:
         """列出启用的群组；不含私有群组时，只保留非私有群组和用户已加入的私有群组。"""
-        stmt = select(GroupRecord)
-        if not include_private:
-            # 左连接当前用户已加入的成员记录，连得上说明用户是该群组成员。
-            stmt = stmt.outerjoin(
-                GroupMemberRecord,
-                and_(
-                    GroupMemberRecord.group_id == GroupRecord.id,
-                    GroupMemberRecord.user_id == user_id,
-                    GroupMemberRecord.joined_at.is_not(None),
-                    GroupMemberRecord.is_deleted.is_(False),
-                ),
-            ).where(
-                or_(
-                    GroupRecord.visibility.in_(("workspace", "public")),
-                    GroupMemberRecord.id.is_not(None),
-                )
-            )
-        stmt = stmt.where(
-            GroupRecord.workspace_id == workspace_id,
-            GroupRecord.is_active.is_(True),
-        )
+        stmt = _visible_groups(workspace_id, user_id, include_private=include_private)
         if group_type is not None:
             stmt = stmt.where(GroupRecord.group_type == group_type)
         if search:
@@ -160,6 +170,24 @@ class GroupMemberRepository:
         if not include_pending:
             stmt = stmt.where(GroupMemberRecord.joined_at.is_not(None))
         return list(await self.db.scalars(stmt.order_by(GroupMemberRecord.id)))
+
+    async def list_visible_member_user_ids(
+        self,
+        workspace_id: int,
+        group_id: int,
+        actor_user_id: int,
+        *,
+        include_private: bool,
+    ) -> list[int]:
+        visible_group = _visible_groups(workspace_id, actor_user_id, include_private=include_private)
+        visible_group_id = visible_group.with_only_columns(GroupRecord.id).where(
+            GroupRecord.id == group_id
+        )
+        stmt = select(GroupMemberRecord.user_id).where(
+            GroupMemberRecord.group_id.in_(visible_group_id),
+            GroupMemberRecord.joined_at.is_not(None),
+        )
+        return list(await self.db.scalars(stmt))
 
     async def list_groups_for_user(
         self,

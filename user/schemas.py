@@ -3,6 +3,17 @@ from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field
 
 
+class UserListRequest(BaseModel):
+    limit: int = Field(default=100, ge=1, le=1000, description="每页返回的用户数")
+    offset: int = Field(default=0, ge=0, description="跳过的匹配用户数")
+    department_id: int | None = Field(default=None, gt=0, description="当前工作区的直属部门 ID")
+    group_id: int | None = Field(default=None, gt=0, description="当前工作区的群组 ID")
+    username: str | None = Field(
+        default=None, min_length=1, max_length=64, description="用户名包含的文本，不区分大小写"
+    )
+    phone: str | None = Field(default=None, min_length=1, max_length=32, description="完整手机号")
+
+
 class UserCreateRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64, description="用户名")
     email: EmailStr = Field(description="邮箱")

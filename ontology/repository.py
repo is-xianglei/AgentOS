@@ -4,8 +4,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import Integer, delete, func, select, update
-from sqlalchemy.orm import load_only
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from ontology.models import (
     OntologyDomainRecord,
@@ -192,6 +192,61 @@ class OntologyRepository:
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
+
+    async def release_owners(
+        self,
+        workspace_id: int,
+        *,
+        release_ids: Sequence[int] | None,
+        ontology_id: int | None,
+        include_deleted: bool,
+    ) -> dict[int, int]:
+        """按工作区查询发布版 ID 和所属本体 ID，避免读取完整快照。"""
+        stmt = (
+            select(OntologyVersionRecord.id, OntologyVersionRecord.ontology_id)
+            .join(OntologyRecord, OntologyRecord.id == OntologyVersionRecord.ontology_id)
+            .where(
+                OntologyRecord.workspace_id == workspace_id,
+                OntologyVersionRecord.node_kind == "release",
+            )
+            .execution_options(include_deleted=include_deleted)
+        )
+        if release_ids is not None:
+            stmt = stmt.where(OntologyVersionRecord.id.in_(release_ids))
+        if ontology_id is not None:
+            stmt = stmt.where(OntologyVersionRecord.ontology_id == ontology_id)
+        return {row.id: row.ontology_id for row in await self.db.execute(stmt)}
+
+    async def release_details(
+        self,
+        workspace_id: int,
+        *,
+        release_ids: Sequence[int] | None,
+        ontology_id: int | None,
+        include_deleted: bool,
+    ) -> dict[int, tuple[int, str]]:
+        """按工作区返回发布版所属本体和版本号，避免读取完整快照。"""
+        stmt = (
+            select(
+                OntologyVersionRecord.id,
+                OntologyVersionRecord.ontology_id,
+                OntologyVersionRecord.version_number,
+            )
+            .join(OntologyRecord, OntologyRecord.id == OntologyVersionRecord.ontology_id)
+            .where(
+                OntologyRecord.workspace_id == workspace_id,
+                OntologyVersionRecord.node_kind == "release",
+            )
+            .execution_options(include_deleted=include_deleted)
+        )
+        if release_ids is not None:
+            stmt = stmt.where(OntologyVersionRecord.id.in_(release_ids))
+        if ontology_id is not None:
+            stmt = stmt.where(OntologyVersionRecord.ontology_id == ontology_id)
+        return {
+            row.id: (row.ontology_id, row.version_number)
+            for row in await self.db.execute(stmt)
+        }
 
     async def list_versions_light(self, ontology_id: int) -> list[OntologyVersionRecord]:
         stmt = (

@@ -39,6 +39,7 @@ from session.models import (
     SessionMessage,
     SessionRecord,
     SessionSnapshot,
+    SessionContextRecord,
     SessionTurnRecord,
 )
 from session.repository import SessionRepository
@@ -160,6 +161,20 @@ class SessionView:
 
 
 @dataclass(frozen=True)
+class SessionContextView:
+    """会话上下文的不可变视图，供上下文领域服务协作。"""
+
+    id: int
+    session_id: int
+    kind: str
+    target_kind: str
+    target_id: int
+    state: dict[str, Any]
+    state_version: int
+    status: str
+
+
+@dataclass(frozen=True)
 class ModelOptionsView:
     """会话冻结的模型选项（值对象）：子代理与队友据此解析自己的模型，满足 SessionModelOptions。"""
 
@@ -240,6 +255,15 @@ class TurnContext:
     current: list[dict[str, Any]]
     through_message_id: int | None
     snapshot_id: int | None
+
+
+@dataclass(frozen=True)
+class SessionCompactionSource:
+    """手动压缩时读到的历史与快照基线，水位为空表示已有快照覆盖全部历史。"""
+
+    history: list[dict[str, Any]]
+    snapshot_id: int | None
+    through_message_id: int | None
 
 
 @dataclass(frozen=True)
@@ -597,6 +621,175 @@ class SessionService:
         if not await self.check_write_access(session, user_id, workspace_id):
             raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
         return session
+
+    async def bind_context(
+        self,
+        session_id: int,
+        user_id: int,
+        workspace_id: int,
+        *,
+        kind: str,
+        target_kind: str,
+        target_id: int,
+        state: dict[str, Any],
+        state_version: int = 1,
+    ) -> SessionContextView:
+        """复用或创建目标上下文，并在同一事务内挂起旧上下文、激活目标。"""
+        await self.require_write_access(session_id, user_id, workspace_id)
+        session = await self.repo.get_for_update(session_id)
+        if session is None:
+            raise AgentException.message("会话不存在", status_code=404)
+        if not await self.check_write_access(session, user_id, workspace_id):
+            raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
+        if session.lifecycle == "archived":
+            raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
+        if session.agent_id is not None or session.workflow_id is not None or session.team_definition_id is not None:
+            raise AgentException.message(
+                "该会话已绑定 Agent、Workflow 或 Team，不能切换到领域上下文",
+                status_code=409,
+                error_code="session_context_binding_conflict",
+            )
+        if await self.repo.lock_active_turn(session_id) is not None:
+            raise AgentException.message(
+                "请等待当前轮次结束后再切换应用上下文",
+                status_code=409,
+                error_code="session_busy",
+            )
+        context = await self.repo.get_context_for_update(
+            session_id, kind, target_kind, target_id
+        )
+        active_contexts = await self.repo.list_active_contexts_for_update(session_id)
+        for active in active_contexts:
+            if context is not None and active.id == context.id:
+                continue
+            active.status = "suspended"
+        await self.db.flush()
+
+        if context is None:
+            context = SessionContextRecord(
+                session_id=session_id,
+                kind=kind,
+                target_kind=target_kind,
+                target_id=target_id,
+                state=state,
+                state_version=state_version,
+                status="active",
+                created_by=user_id,
+            )
+            self.db.add(context)
+        else:
+            context.state = state
+            context.state_version = state_version
+            context.status = "active"
+        await self.db.flush()
+        return SessionContextView(
+            id=context.id,
+            session_id=context.session_id,
+            kind=context.kind,
+            target_kind=context.target_kind,
+            target_id=context.target_id,
+            state=dict(context.state or {}),
+            state_version=context.state_version,
+            status=context.status,
+        )
+
+    async def _require_turn_context_record(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        user_id: int,
+        workspace_id: int,
+        context_kind: str,
+        expected_context_id: int | None = None,
+    ) -> SessionContextRecord:
+        """校验本轮冻结的上下文仍是会话当前上下文，并锁住两行供同事务读写。"""
+        session = await self.require_write_access(session_id, user_id, workspace_id)
+        turn = await self.repo.get_turn_for_update(turn_id, key_share=True)
+        if (
+            turn is None
+            or turn.session_id != session_id
+            or turn.user_id != user_id
+            or turn.workspace_id != workspace_id
+            or turn.status not in TURN_ACTIVE_STATUSES
+            or turn.context_id is None
+        ):
+            raise AgentException.message(
+                "应用开发工具只能在绑定应用上下文的活跃轮次中调用",
+                status_code=409,
+                error_code="application_context_stale",
+            )
+        if expected_context_id is not None and turn.context_id != expected_context_id:
+            raise AgentException.message(
+                "当前轮次的应用上下文已变化，请在新轮次中继续",
+                status_code=409,
+                error_code="application_context_stale",
+            )
+        contexts = await self.repo.list_active_contexts_for_update(session_id)
+        context = next((item for item in contexts if item.id == turn.context_id), None)
+        if context is None or context.kind != context_kind:
+            raise AgentException.message(
+                "当前应用上下文已暂停，请在新轮次中继续",
+                status_code=409,
+                error_code="application_context_stale",
+            )
+        if session.lifecycle == "archived":
+            raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
+        return context
+
+    async def require_turn_context(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        user_id: int,
+        workspace_id: int,
+        context_kind: str,
+    ) -> SessionContextView:
+        """取得本轮开始时绑定的活跃上下文，并验证其仍可用于本次调用。"""
+        context = await self._require_turn_context_record(
+            session_id, turn_id, user_id, workspace_id, context_kind
+        )
+        return SessionContextView(
+            id=context.id,
+            session_id=context.session_id,
+            kind=context.kind,
+            target_kind=context.target_kind,
+            target_id=context.target_id,
+            state=dict(context.state or {}),
+            state_version=context.state_version,
+            status=context.status,
+        )
+
+    async def update_turn_context_state(
+        self,
+        session_id: int,
+        turn_id: UUID,
+        user_id: int,
+        workspace_id: int,
+        context_id: int,
+        context_kind: str,
+        state: dict[str, Any],
+    ) -> SessionContextView:
+        """在校验轮次和上下文绑定后更新本会话的领域工作态。"""
+        context = await self._require_turn_context_record(
+            session_id,
+            turn_id,
+            user_id,
+            workspace_id,
+            context_kind,
+            expected_context_id=context_id,
+        )
+        context.state = state
+        await self.db.flush()
+        return SessionContextView(
+            id=context.id,
+            session_id=context.session_id,
+            kind=context.kind,
+            target_kind=context.target_kind,
+            target_id=context.target_id,
+            state=dict(context.state or {}),
+            state_version=context.state_version,
+            status=context.status,
+        )
 
     async def share(
         self,
@@ -1924,6 +2117,73 @@ class SessionService:
             snapshot_id=snapshot.id if snapshot is not None else None,
         )
 
+    async def prepare_manual_compaction(
+        self, session_id: int, user_id: int, workspace_id: int,
+    ) -> SessionCompactionSource:
+        """短事务内读取历史，模型调用前由调用方释放会话锁。"""
+        await self._lock_session_for_compaction(session_id, user_id, workspace_id)
+        snapshot = await self.repo.latest_snapshot(session_id)
+        watermark = snapshot.through_message_id if snapshot is not None else None
+        messages = await self.repo.list_messages_range(session_id, after_message_id=watermark)
+        history = deepcopy(snapshot.messages) if snapshot is not None else []
+        history.extend(await self._history_context(messages))
+        return SessionCompactionSource(
+            history=history,
+            snapshot_id=snapshot.id if snapshot is not None else None,
+            through_message_id=messages[-1].id if messages else None,
+        )
+
+    async def finish_manual_compaction(
+        self,
+        session_id: int,
+        user_id: int,
+        workspace_id: int,
+        *,
+        base_snapshot_id: int | None,
+        through_message_id: int,
+        messages: list[dict[str, Any]],
+        summary: str,
+    ) -> SessionView:
+        """重读历史水位和快照基线，防止覆盖生成摘要期间发生的更新。"""
+        session = await self._lock_session_for_compaction(session_id, user_id, workspace_id)
+        if await self.repo.latest_message_id(session_id) == through_message_id:
+            if await self.save_compact_snapshot_if_current(
+                session_id, base_snapshot_id, messages, summary, through_message_id,
+            ):
+                return await self.view(session)
+        raise AgentException.message(
+            "会话上下文已更新，请重试压缩",
+            status_code=409,
+            error_code="session_compaction_stale",
+        )
+
+    async def _lock_session_for_compaction(
+        self, session_id: int, user_id: int, workspace_id: int,
+    ) -> SessionRecord:
+        """与开启轮次时刷新会话的事务串行，活跃轮次检查只读其状态。"""
+        session = await self.repo.get_for_update(session_id)
+        if session is None:
+            raise AgentException.message("会话不存在", status_code=404)
+        if not await self.check_write_access(session, user_id, workspace_id):
+            raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
+        if session.lifecycle == "archived":
+            raise AgentException.message(
+                "会话已归档", status_code=409, error_code="session_archived",
+            )
+        if session.workflow_id is not None:
+            raise AgentException.message(
+                "工作流会话不支持压缩历史上下文",
+                status_code=409,
+                error_code="session_compaction_unsupported",
+            )
+        if await self.repo.active_turn_id(session_id) is not None:
+            raise AgentException.message(
+                "请等待当前轮次结束后再压缩",
+                status_code=409,
+                error_code="session_busy",
+            )
+        return session
+
     async def save_compact_snapshot_if_current(
         self,
         session_id: int,
@@ -1971,9 +2231,11 @@ class SessionService:
             )
         )
 
-    async def fail_turn(self, session_id: int, turn_id: UUID) -> tuple[WakeHint, ...]:
-        """回合失败：已落库的部分保留，悬空的工具调用补配对结果，轮次 failed，会话 failed（可再发言）。"""
+    async def fail_turn(self, session_id: int, turn_id: UUID) -> tuple[WakeHint, ...] | None:
+        """失败时补齐悬空工具结果并建后继。停止等其他路径已收尾时返回 None。"""
         turn = await self._lock_turn(turn_id)
+        if turn.session_id != session_id or turn.status != "running":
+            return None
         await self._pair_dangling(turn)
         return successor_wake(
             await self._close_turn(await self.get_required(session_id), turn, "failed", "failed")

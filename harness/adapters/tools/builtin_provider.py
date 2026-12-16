@@ -2,6 +2,9 @@
 
 from harness.adapters.tools.builtin import (
     AgentTool,
+    ApplicationApplyFileChangesTool,
+    ApplicationListFilesTool,
+    ApplicationReadFileTool,
     AskUserQuestionTool,
     BashListTool,
     BashOutputTool,
@@ -89,6 +92,10 @@ class BuiltinToolProvider(ToolProvider):
             OntologyRunActionTool(),
             OntologySentinelTool(),
             OntologySemanticWriteTool(),
+            # 应用开发工具始终登记策略，但只由 active application_development 上下文注入回合。
+            ApplicationListFilesTool(),
+            ApplicationReadFileTool(),
+            ApplicationApplyFileChangesTool(),
         ]
 
 

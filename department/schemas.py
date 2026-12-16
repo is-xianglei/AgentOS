@@ -4,6 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
 
+from authorization.schemas import RoleSummary
+
 
 class DepartmentCreateRequest(BaseModel):
     parent_id: int | None = Field(default=None, gt=0, description="父部门ID")
@@ -74,7 +76,7 @@ class DepartmentMemberResponse(BaseModel):
     email: str = Field(description="邮箱")
     full_name: str | None = Field(default=None, description="全名")
     avatar_url: str | None = Field(default=None, description="头像URL")
-    role: str = Field(description="工作区角色")
+    roles: list[RoleSummary] = Field(default_factory=list)
     department_id: int | None = Field(default=None, description="所属部门ID")
     job_title: str | None = Field(default=None, description="职位/岗位")
     joined_at: datetime | None = Field(default=None, description="加入时间")

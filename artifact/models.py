@@ -20,12 +20,12 @@ class ArtifactRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     owner_user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
-        comment="上传用户ID",
+        comment="上传用户ID（关联 users.id 主键）",
     )
     original_name: Mapped[str] = mapped_column(String(500), comment="原始文件名")
     content_type: Mapped[str] = mapped_column(String(200), comment="媒体类型")

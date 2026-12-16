@@ -250,6 +250,7 @@ def _cube_settings() -> CubeSettings:
         proxy_port=settings.cube_proxy_port_http,
         sandbox_domain=settings.cube_sandbox_domain,
         request_timeout_seconds=settings.cube_request_timeout_seconds,
+        helper_timeout_seconds=settings.cube_helper_timeout_seconds,
         io_threads=settings.sandbox_io_threads,
         log_max_bytes=settings.sandbox_command_log_max_bytes,
     )
@@ -265,7 +266,11 @@ def sandbox_driver() -> SandboxDriver:
         )
     if driver == "host":
         root = Path(_required(settings.sandbox_host_root, "AGENTOS_SANDBOX_HOST_ROOT", driver))
-        return HostSandboxDriver(root, log_max_bytes=settings.sandbox_command_log_max_bytes)
+        return HostSandboxDriver(
+            root,
+            log_max_bytes=settings.sandbox_command_log_max_bytes,
+            helper_timeout_seconds=settings.sandbox_host_helper_timeout_seconds,
+        )
     raise AgentException.message(
         f"AGENTOS_SANDBOX_DRIVER 取值 {driver!r} 不支持，只能是 cube 或 host"
     )

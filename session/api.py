@@ -4,17 +4,28 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, get_agent_service, DatabaseSession
+from api.deps import (
+    CurrentUser,
+    CurrentWorkspaceId,
+    DatabaseSession,
+    get_agent_service,
+    get_context_window_estimator,
+    get_model_resolver,
+)
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from core.sse import sse_response
 from harness.app.agent_service import AgentService
+from harness.app.ports import ModelResolver
+from runtime.lead_context import ContextWindowEstimator
 from runtime.turn_follow import follow_execution, subscribe_turn
+from session import actions as session_actions
 from session import service as session_scripts
 from session.schemas import (
     ActiveTurnResponse,
     PendingInputResponse,
     SessionBatchDeleteRequest,
+    SessionCompactResponse,
     SessionDeleteResult,
     SessionMessageResponse,
     SessionRenameRequest,
@@ -104,6 +115,32 @@ async def send_message(
         client_input_id=payload.client_input_id,
     )
     return sse_response(follow_execution(handle))
+
+
+@router.post(
+    "/{session_id}/compact",
+    summary="手动压缩会话历史",
+    response_model=ApiResponse[SessionCompactResponse],
+)
+async def compact_session(
+    session_id: int,
+    request: Request,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    models: Annotated[ModelResolver, Depends(get_model_resolver)],
+    estimate_context: Annotated[ContextWindowEstimator, Depends(get_context_window_estimator)],
+    *,
+    db: DatabaseSession,
+) -> ApiResponse[SessionCompactResponse]:
+    data = await session_actions.compact_session(
+        db,
+        session_id,
+        current_user.id,
+        workspace_id,
+        models,
+        estimate_context,
+    )
+    return ok(data, request)
 
 
 @router.get(

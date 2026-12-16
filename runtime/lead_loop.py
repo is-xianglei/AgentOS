@@ -10,8 +10,6 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from datetime import date
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.config import settings
@@ -32,6 +30,7 @@ from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage, tool_use_ids
 from harness.domain.roles.assistant import Assistant
 from runtime.artifact_context import load_model_artifacts
+from runtime.lead_context import lead_role
 from runtime.operations.turn import (
     SuspendedInteraction,
     append_turn_message,
@@ -399,34 +398,24 @@ async def run_lead_turn(
         # 正文由会话加载拼到本轮起始的用户消息前面，目录由角色放进系统提示末段。
         rendered_memories = memory_recall.message_prefix
 
-    # 会话绑定了 Agent 时用 Agent 的提示词，否则用会话自带的系统提示。
-    if configuration.agent_id is not None:
-        session_prompt = configuration.agent_prompt
-    else:
-        session_prompt = session.system_prompt
-    # 上下文片段追加在会话提示之后：切换上下文是换世界观，不换 Agent。
-    if configuration.context_prompt:
-        session_prompt = (
-            f"{session_prompt}\n\n{configuration.context_prompt}"
-            if session_prompt
-            else configuration.context_prompt
-        )
     active_plan = await execution.executor.active_plan()
     active_tools = configuration.tools_for_mode(active_plan is not None)
-    # 系统指令按回合冻结：块形式携带缓存断点，tools + 稳定段跨回合复用，
-    # 完整指令供本回合内多轮工具迭代复用。工作目录与日期在这里读取，角色不读进程状态。
-    role = Assistant(
-        cwd=str(Path.cwd()),
-        today=date.today(),
+    # 系统指令按回合冻结，完整指令供本回合内多轮工具迭代复用。
+    role = lead_role(
+        session,
+        configuration,
         skills_catalog=skills_catalog,
-        # 可委派 Agent 目录与 Team 名单已在回合配置的 lead 分支加载。
-        delegate_catalog=configuration.delegate_catalog,
-        team_roster=configuration.team_roster,
-        session_prompt=session_prompt,
         memory=memory_recall,
-        plan_content=active_plan,
+        active_plan=active_plan,
     )
-    step = AgentStep(configuration.require_model().client, assembler, execution.bus.emit)
+    model = configuration.require_model()
+    step = AgentStep(
+        model.client,
+        assembler,
+        execution.bus.emit,
+        report_context_usage=True,
+        context_length=model.context_length,
+    )
     # 一次 Turn 内跨所有 LLM 回合共享工具预算；恢复人工交互时由调用方传入
     # continuation 中持久化的同一实例，避免重建运行时后额度被重置。
     if budget is None:

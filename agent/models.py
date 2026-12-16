@@ -45,7 +45,7 @@ class AgentRecord(Base):
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         index=True,
-        comment="所属工作区ID",
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(128), comment="Agent名称")
     description: Mapped[str | None] = mapped_column(
@@ -68,7 +68,7 @@ class AgentRecord(Base):
     created_by_user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
         index=True,
-        comment="创建者用户ID",
+        comment="创建者用户ID（关联 users.id 主键）",
     )
 
     workspace: Mapped[WorkspaceRecord] = relationship()
@@ -100,12 +100,12 @@ class AgentToolRecord(Base):
     agent_id: Mapped[int] = mapped_column(
         ForeignKey("agents.id", ondelete="CASCADE"),
         index=True,
-        comment="Agent ID",
+        comment="Agent ID（关联 agents.id 主键）",
     )
     tool_id: Mapped[int] = mapped_column(
         ForeignKey("tools.id", ondelete="RESTRICT"),
         index=True,
-        comment="工具定义ID",
+        comment="工具定义ID（关联 tools.id 主键）",
     )
 
     agent: Mapped[AgentRecord] = relationship(back_populates="tool_bindings")
@@ -125,12 +125,12 @@ class AgentSkillRecord(Base):
     agent_id: Mapped[int] = mapped_column(
         ForeignKey("agents.id", ondelete="CASCADE"),
         index=True,
-        comment="Agent ID",
+        comment="Agent ID（关联 agents.id 主键）",
     )
     skill_id: Mapped[int] = mapped_column(
         ForeignKey("skills.id", ondelete="RESTRICT"),
         index=True,
-        comment="Skill ID",
+        comment="Skill ID（关联 skills.id 主键）",
     )
 
     agent: Mapped[AgentRecord] = relationship(back_populates="skill_bindings")
@@ -165,12 +165,12 @@ class AgentMcpServerRecord(Base):
     agent_id: Mapped[int] = mapped_column(
         ForeignKey("agents.id", ondelete="CASCADE"),
         index=True,
-        comment="Agent ID",
+        comment="Agent ID（关联 agents.id 主键）",
     )
     server_id: Mapped[int] = mapped_column(
         ForeignKey("mcp_servers.id", ondelete="CASCADE"),
         index=True,
-        comment="MCP server ID",
+        comment="MCP server ID（关联 mcp_servers.id 主键）",
     )
     tool_names: Mapped[list[str] | None] = mapped_column(
         MutableList.as_mutable(json_type(none_as_null=True)),

@@ -8,6 +8,9 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from agent.service import AgentDefinitionService
 from core.errors import AgentException
 from workflow.models import WorkflowMode, WorkflowRecord, WorkflowTurnRecord
@@ -385,10 +388,8 @@ class WorkflowService:
         return workflow
 
     async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        await WorkspaceService(self.db).require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            {"owner", "admin"},
+        await AuthorizationService(self.db).require(
+            workspace_id, actor_user_id, Permission.WORKFLOW_WRITE
         )
 
     async def _require_name_available(

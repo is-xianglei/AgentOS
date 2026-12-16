@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -85,32 +85,24 @@ class WorkspaceRecord(Base):
 class WorkspaceMemberRecord(Base):
     __tablename__ = "workspace_members"
     __table_args__ = (
-        CheckConstraint(
-            "role IN ('owner', 'admin', 'member')",
-            name="ck_workspace_members_role",
-        ),
+        UniqueConstraint("workspace_id", "id", name="uq_workspace_members_workspace_id"),
         Index("ix_workspace_members_workspace_user", "workspace_id", "user_id", unique=True),
         {"comment": "工作区成员关系表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员记录ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, comment="工作区ID"
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True,
+        comment="工作区ID（关联 workspaces.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True, comment="用户ID"
-    )
-    role: Mapped[str] = mapped_column(
-        String(32),
-        default="member",
-        index=True,
-        comment="工作区角色: owner/admin/member",
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, comment="用户ID（关联 users.id 主键）"
     )
     department_id: Mapped[int | None] = mapped_column(
         ForeignKey("departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="所属部门ID（一个成员只能属于一个部门）",
+        comment="所属部门ID（关联 departments.id 主键，一个成员只能属于一个部门）",
     )
     job_title: Mapped[str | None] = mapped_column(
         String(128),
@@ -120,7 +112,7 @@ class WorkspaceMemberRecord(Base):
 
     # 邀请与加入
     invited_by: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id"), nullable=True, comment="邀请人用户ID"
+        ForeignKey("users.id"), nullable=True, comment="邀请人用户ID（关联 users.id 主键）"
     )
     invited_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="邀请时间"

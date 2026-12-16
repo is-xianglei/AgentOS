@@ -253,7 +253,9 @@ async def execute_script(
     summary="取消执行",
     response_model=ApiResponse[ScriptCancelResult],
 )
-async def cancel_script(pipeline_id: int, request: Request, current_user: CurrentUser):
+async def cancel_script(
+    pipeline_id: int, request: Request, current_user: CurrentUser, workspace_id: CurrentWorkspaceId,
+):
     return ok(pipeline_actions.cancel_script(current_user.id, pipeline_id), request)
 
 

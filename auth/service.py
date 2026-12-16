@@ -63,11 +63,7 @@ class AuthService:
         password: str,
         full_name: str | None = None,
     ) -> SignInAccount:
-        """用户注册：创建用户和个人工作区，Token 绑定该工作区。
-
-        邮箱、用户名与个人工作区标识是否被占用只由唯一索引判定（含已软删除的行），flush 抛 IntegrityError，
-        由注册脚本 register_account 转成 409。
-        """
+        """仅首个平台注册用户初始化工作区，其余账号等候邀请和授权。"""
         # 平台首个注册用户自动成为平台管理员。判定规则属于 user 域，
         # 方法内会加咨询锁，必须在插入用户之前调用。
         is_first_user = await UserService(self.db).lock_and_check_first_user()
@@ -80,8 +76,8 @@ class AuthService:
             full_name=full_name,
             is_platform_admin=is_first_user,
         )
-        # 不在此提交：user 的 INSERT 已由 repo.create 内的 flush 落到事务中，user.id 可用；
-        # 与下面的工作区创建同一个注册脚本（register_account）、同一个事务，工作区创建失败则 user 一并回滚。
+        if not is_first_user:
+            return SignInAccount(user=user, workspace_id=None)
         workspaces = WorkspaceService(self.db)
         workspace = await workspaces.create_personal_workspace(user.id, username, full_name)
         return SignInAccount(user=user, workspace_id=workspace.id)
@@ -173,7 +169,7 @@ def _signed_in(account: SignInAccount) -> SignedInUser:
 
 
 async def register_account(db: AsyncSession, payload: RegisterRequest) -> SignedInUser:
-    """注册的组合脚本：建用户、个人工作区与 owner 成员在同一事务，中途失败整体回滚，不留孤儿用户。
+    """注册的组合脚本：首个用户及初始工作区在同一事务创建，中途失败整体回滚，不留孤儿用户。
 
     邮箱、用户名或个人工作区标识（随用户名生成）已被占用时由唯一索引识别、转成 409：并发注册同一邮箱或用户名
     在咨询锁上排队，后到者插入时撞上先到者已提交的行，同样落到这里。

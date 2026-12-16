@@ -6,6 +6,9 @@ from typing import Any, TypedDict
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from agent.models import AgentRecord
 from agent.repository import AgentRepository, McpBindingRow
 from agent.schemas import AgentListResponse, AgentMcpBindingResponse, AgentResponse
@@ -513,10 +516,8 @@ class AgentDefinitionService:
         return agent
 
     async def _require_write_access(self, workspace_id: int, actor_user_id: int) -> None:
-        await WorkspaceService(self.db).require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            {"owner", "admin"},
+        await AuthorizationService(self.db).require(
+            workspace_id, actor_user_id, Permission.AGENT_WRITE
         )
 
     async def _require_name_available(

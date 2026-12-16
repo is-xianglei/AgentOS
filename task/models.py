@@ -15,7 +15,7 @@ class TaskRecord(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"),
         index=True,
-        comment="所属会话ID",
+        comment="所属会话ID（关联 sessions.id 主键）",
     )
     subject: Mapped[str] = mapped_column(String(200), comment="任务主题")
     description: Mapped[str] = mapped_column(Text, default="", comment="任务描述")
@@ -24,5 +24,5 @@ class TaskRecord(Base):
     blocked_by: Mapped[list[Any]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
-        comment="阻塞任务列表",
+        comment="阻塞任务ID列表（关联 tasks.id 主键）",
     )
