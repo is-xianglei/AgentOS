@@ -13,17 +13,17 @@ class ArtifactRecord(Base):
     __table_args__ = (
         Index("ix_artifacts_workspace_created", "workspace_id", "created_at"),
         Index("ix_artifacts_workspace_sha256", "workspace_id", "sha256"),
-        {"comment": "会话附件资源元数据"},
+        {"schema": "runtime", "comment": "会话附件资源元数据"},
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="附件ID（UUID）")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     owner_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="上传用户ID（关联 users.id 主键）",
     )

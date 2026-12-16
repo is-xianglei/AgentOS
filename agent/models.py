@@ -38,12 +38,12 @@ class AgentRecord(Base):
             postgresql_where=text("is_deleted = false"),
         ),
         Index("ix_agents_workspace_enabled", "workspace_id", "is_enabled"),
-        {"comment": "自定义Agent定义表"},
+        {"schema": "agent", "comment": "自定义Agent定义表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="Agent ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
@@ -66,7 +66,7 @@ class AgentRecord(Base):
         comment="是否启用",
     )
     created_by_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         index=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
@@ -93,17 +93,17 @@ class AgentToolRecord(Base):
     __tablename__ = "agent_tools"
     __table_args__ = (
         UniqueConstraint("agent_id", "tool_id", name="uq_agent_tools_agent_tool"),
-        {"comment": "Agent工具绑定表"},
+        {"schema": "agent", "comment": "Agent工具绑定表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
     agent_id: Mapped[int] = mapped_column(
-        ForeignKey("agents.id", ondelete="CASCADE"),
+        ForeignKey("agent.agents.id", ondelete="CASCADE"),
         index=True,
         comment="Agent ID（关联 agents.id 主键）",
     )
     tool_id: Mapped[int] = mapped_column(
-        ForeignKey("tools.id", ondelete="RESTRICT"),
+        ForeignKey("agent.tools.id", ondelete="RESTRICT"),
         index=True,
         comment="工具定义ID（关联 tools.id 主键）",
     )
@@ -118,17 +118,17 @@ class AgentSkillRecord(Base):
     __tablename__ = "agent_skills"
     __table_args__ = (
         UniqueConstraint("agent_id", "skill_id", name="uq_agent_skills_agent_skill"),
-        {"comment": "Agent Skill绑定表"},
+        {"schema": "agent", "comment": "Agent Skill绑定表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
     agent_id: Mapped[int] = mapped_column(
-        ForeignKey("agents.id", ondelete="CASCADE"),
+        ForeignKey("agent.agents.id", ondelete="CASCADE"),
         index=True,
         comment="Agent ID（关联 agents.id 主键）",
     )
     skill_id: Mapped[int] = mapped_column(
-        ForeignKey("skills.id", ondelete="RESTRICT"),
+        ForeignKey("agent.skills.id", ondelete="RESTRICT"),
         index=True,
         comment="Skill ID（关联 skills.id 主键）",
     )
@@ -158,17 +158,17 @@ class AgentMcpServerRecord(Base):
             "tool_names IS NULL OR tool_names <> '[]'::jsonb",
             name="ck_agent_mcp_servers_tool_names",
         ),
-        {"comment": "Agent MCP server绑定表"},
+        {"schema": "agent", "comment": "Agent MCP server绑定表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
     agent_id: Mapped[int] = mapped_column(
-        ForeignKey("agents.id", ondelete="CASCADE"),
+        ForeignKey("agent.agents.id", ondelete="CASCADE"),
         index=True,
         comment="Agent ID（关联 agents.id 主键）",
     )
     server_id: Mapped[int] = mapped_column(
-        ForeignKey("mcp_servers.id", ondelete="CASCADE"),
+        ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="MCP server ID（关联 mcp_servers.id 主键）",
     )

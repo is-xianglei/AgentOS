@@ -22,17 +22,17 @@ class DepartmentRecord(Base):
             name="ck_departments_parent_not_self",
         ),
         Index("ix_departments_workspace_parent", "workspace_id", "parent_id"),
-        {"comment": "部门表（支持层级结构）"},
+        {"schema": "organization", "comment": "部门表（支持层级结构）"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="部门ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     parent_id: Mapped[int | None] = mapped_column(
-        ForeignKey("departments.id", ondelete="SET NULL"),
+        ForeignKey("organization.departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="父部门ID（关联 departments.id 主键），空表示顶级部门",
@@ -49,7 +49,7 @@ class DepartmentRecord(Base):
         comment="部门描述",
     )
     manager_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="部门负责人用户ID（关联 users.id 主键）",

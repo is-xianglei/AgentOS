@@ -90,7 +90,7 @@ def _json_array(comment: str) -> Any:
 
 def _ontology_fk() -> Any:
     return mapped_column(
-        ForeignKey("ontologies.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontologies.id", ondelete="CASCADE"),
         comment="所属本体ID（关联 ontologies.id 主键）",
     )
 
@@ -121,7 +121,7 @@ class OntologyObjectInstanceRecord(Base):
         CheckConstraint(
             sql_in("source", INSTANCE_SOURCES), name="ck_ontology_object_instances_source"
         ),
-        {"comment": "本体对象实例表"},
+        {"schema": "ontology", "comment": "本体对象实例表"},
     )
 
     id: Mapped[int] = mapped_column(
@@ -129,7 +129,7 @@ class OntologyObjectInstanceRecord(Base):
     )
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         nullable=True,
         comment="所属发布ID（关联 ontology_versions.id 主键），为空表示历史未归属实例",
     )
@@ -145,7 +145,7 @@ class OntologyObjectInstanceRecord(Base):
         String(255), nullable=True, comment="外部系统ID"
     )
     source_dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="来源数据版本ID（关联 dataset_versions.id 主键）",
     )
@@ -171,24 +171,24 @@ class OntologyLinkInstanceRecord(Base):
         ),
         Index("ix_ontology_link_instances_target", "target_instance_id"),
         CheckConstraint(sql_in("source", LINK_SOURCES), name="ck_ontology_link_instances_source"),
-        {"comment": "本体关系实例表"},
+        {"schema": "ontology", "comment": "本体关系实例表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="库内主键")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         nullable=True,
         comment="所属发布ID（关联 ontology_versions.id 主键），为空表示历史未归属",
     )
     link_type_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="快照里的关系类型ID")
     link_key: Mapped[str] = mapped_column(String(64), comment="对外的关系ID，确定性生成")
     source_instance_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_object_instances.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_object_instances.id", ondelete="CASCADE"),
         comment="源端实例ID（关联 ontology_object_instances.id 主键）",
     )
     target_instance_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_object_instances.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_object_instances.id", ondelete="CASCADE"),
         comment="目标端实例ID（关联 ontology_object_instances.id 主键）",
     )
     properties: Mapped[dict[str, Any]] = _json_object("关系属性")
@@ -196,7 +196,7 @@ class OntologyLinkInstanceRecord(Base):
         String(16), comment="数据出处：pipeline / manual / import / action"
     )
     source_dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="来源数据版本ID（关联 dataset_versions.id 主键）",
     )
@@ -226,13 +226,13 @@ class OntologyFactRecord(Base):
             sql_in("subject_kind", FACT_SUBJECT_KINDS), name="ck_ontology_facts_subject_kind"
         ),
         CheckConstraint(sql_in("kind", FACT_KINDS), name="ck_ontology_facts_kind"),
-        {"comment": "本体事实流表"},
+        {"schema": "ontology", "comment": "本体事实流表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="事实ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="写入时的发布ID（关联 ontology_versions.id 主键）",
     )
@@ -264,7 +264,7 @@ class OntologyFactRecord(Base):
         ),
     )
     actor_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="操作人用户ID（关联 users.id 主键）",
     )
     caused_by: Mapped[str | None] = mapped_column(
@@ -282,7 +282,7 @@ class OntologyFactRecord(Base):
         Integer, comment="同一 (subject_key, kind, property_name) 链内递增"
     )
     source_dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="来源数据版本ID（关联 dataset_versions.id 主键）",
     )
@@ -310,13 +310,13 @@ class OntologyMappingSourceRecord(Base):
         CheckConstraint(
             sql_in("status", MAPPING_SOURCE_STATUSES), name="ck_ontology_mapping_sources_status"
         ),
-        {"comment": "本体映射数据源表"},
+        {"schema": "ontology", "comment": "本体映射数据源表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         comment="所属发布ID（关联 ontology_versions.id 主键）",
     )
     mapping_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="快照里的映射ID")
@@ -325,7 +325,7 @@ class OntologyMappingSourceRecord(Base):
         String(8), comment="数据集在映射里的角色：object / source / target / edge"
     )
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("datasets.id", ondelete="RESTRICT"), index=True,
+        ForeignKey("dataset.datasets.id", ondelete="RESTRICT"), index=True,
         comment="数据集ID（关联 datasets.id 主键）",
     )
     auto_apply_on_review: Mapped[bool] = mapped_column(
@@ -338,7 +338,7 @@ class OntologyMappingSourceRecord(Base):
         String(16), default="pending", comment="灌入状态：pending / applying / applied / failed"
     )
     applied_dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="最近一次灌入的数据版本ID（关联 dataset_versions.id 主键）",
     )
@@ -361,13 +361,13 @@ class OntologySentinelRuntimeRecord(Base):
             "sentinel_id",
             unique=True,
         ),
-        {"comment": "本体内置哨兵运行开关表"},
+        {"schema": "ontology", "comment": "本体内置哨兵运行开关表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         comment="所属发布ID（关联 ontology_versions.id 主键）",
     )
     sentinel_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="快照里的哨兵ID")
@@ -387,19 +387,19 @@ class OntologyActionRuntimeRecord(Base):
     __tablename__ = "ontology_action_runtimes"
     __table_args__ = (
         Index("uq_ontology_action_runtimes_release_action", "release_id", "action_id", unique=True),
-        {"comment": "本体动作审批闸门表"},
+        {"schema": "ontology", "comment": "本体动作审批闸门表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         comment="所属发布ID（关联 ontology_versions.id 主键）",
     )
     action_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="快照里的动作ID")
     requires_approval: Mapped[bool] = mapped_column(Boolean, comment="是否需要人工审批")
     changed_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="最近一次切换人用户ID（关联 users.id 主键）",
     )
 
@@ -419,19 +419,19 @@ class OntologyDynamicSentinelRecord(Base):
             sql_in("status", DYNAMIC_SENTINEL_STATUSES),
             name="ck_ontology_dynamic_sentinels_status",
         ),
-        {"comment": "本体助手动态哨兵表"},
+        {"schema": "ontology", "comment": "本体助手动态哨兵表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     ontology_id: Mapped[int] = mapped_column(
-        ForeignKey("ontologies.id", ondelete="CASCADE"), index=True,
+        ForeignKey("ontology.ontologies.id", ondelete="CASCADE"), index=True,
         comment="所属本体ID（关联 ontologies.id 主键）",
     )
     sentinel_id: Mapped[str] = mapped_column(
         PGUUID(as_uuid=False), comment="哨兵ID，不能和当前发布快照里的哨兵重复"
     )
     bound_release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="绑定的发布ID（关联 ontology_versions.id 主键）",
     )
@@ -462,7 +462,7 @@ class OntologyDynamicSentinelRecord(Base):
         DateTime(timezone=True), nullable=True, comment="最近一次试跑时间"
     )
     last_trial_release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="最近一次试跑所基于的发布ID（关联 ontology_versions.id 主键）",
     )
@@ -478,12 +478,12 @@ class OntologyDynamicSentinelRecord(Base):
         DateTime(timezone=True), nullable=True, comment="退役时间"
     )
     session_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sessions.id", ondelete="SET NULL"),
+        ForeignKey("runtime.sessions.id", ondelete="SET NULL"),
         nullable=True,
         comment="创建它的 Agent 会话ID（关联 sessions.id 主键）",
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
 
@@ -504,13 +504,13 @@ class OntologySentinelMatchRecord(Base):
             sql_in("runtime_status", MATCH_RUNTIME_STATUSES),
             name="ck_ontology_sentinel_matches_runtime_status",
         ),
-        {"comment": "本体哨兵命中状态表"},
+        {"schema": "ontology", "comment": "本体哨兵命中状态表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         comment="所属发布ID（关联 ontology_versions.id 主键）",
     )
     sentinel_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="内置或动态哨兵ID")
@@ -550,13 +550,13 @@ class OntologySentinelFiringRecord(Base):
         CheckConstraint(
             sql_in("status", FIRING_STATUSES), name="ck_ontology_sentinel_firings_status"
         ),
-        {"comment": "本体哨兵触发记录表"},
+        {"schema": "ontology", "comment": "本体哨兵触发记录表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="触发ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"), nullable=True,
         comment="所属发布ID（关联 ontology_versions.id 主键）",
     )
     sentinel_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="哨兵ID")
@@ -611,13 +611,13 @@ class OntologyActionLogRecord(Base):
         CheckConstraint(
             sql_in("status", ACTION_LOG_STATUSES), name="ck_ontology_action_logs_status"
         ),
-        {"comment": "本体动作执行日志表"},
+        {"schema": "ontology", "comment": "本体动作执行日志表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="日志ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="执行时的发布ID（关联 ontology_versions.id 主键）",
     )
@@ -644,20 +644,20 @@ class OntologyActionLogRecord(Base):
         String(64), comment="触发来源：manual / assistant / sentinel:<id>"
     )
     sentinel_match_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_sentinel_matches.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_sentinel_matches.id", ondelete="SET NULL"),
         nullable=True,
         comment="由哨兵命中触发时对应的命中行ID（关联 ontology_sentinel_matches.id 主键）",
     )
     actor_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="发起人用户ID（关联 users.id 主键）",
     )
     session_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("runtime.sessions.id", ondelete="SET NULL"), nullable=True,
         comment="助手调用时的会话ID（关联 sessions.id 主键）",
     )
     decided_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="裁决人用户ID（关联 users.id 主键）",
     )
     decided_at: Mapped[datetime | None] = mapped_column(
@@ -665,7 +665,7 @@ class OntologyActionLogRecord(Base):
     )
     decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True, comment="裁决理由")
     related_log_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_action_logs.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_action_logs.id", ondelete="SET NULL"),
         nullable=True,
         comment="审批记录与执行日志互相指向（关联 ontology_action_logs.id 主键）",
     )
@@ -690,18 +690,18 @@ class OntologyNotificationRecord(Base):
         CheckConstraint(
             sql_in("status", NOTIFICATION_STATUSES), name="ck_ontology_notifications_status"
         ),
-        {"comment": "本体站内通知表"},
+        {"schema": "ontology", "comment": "本体站内通知表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="通知ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="写入时的发布ID（关联 ontology_versions.id 主键）",
     )
     action_log_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_action_logs.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_action_logs.id", ondelete="SET NULL"),
         nullable=True,
         comment="写下这条通知的动作日志ID（关联 ontology_action_logs.id 主键）",
     )
@@ -749,7 +749,7 @@ class OntologyCdcOutboxRecord(Base):
             sql_in("event_kind", OUTBOX_EVENT_KINDS), name="ck_ontology_cdc_outbox_event_kind"
         ),
         CheckConstraint(sql_in("status", OUTBOX_STATUSES), name="ck_ontology_cdc_outbox_status"),
-        {"comment": "本体 CDC outbox 表"},
+        {"schema": "ontology", "comment": "本体 CDC outbox 表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="事件ID")
@@ -758,7 +758,7 @@ class OntologyCdcOutboxRecord(Base):
     )
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="捕获时的发布ID（关联 ontology_versions.id 主键）",
     )
@@ -817,7 +817,7 @@ class OntologySentinelEventRecord(Base):
             sql_in("change_kind", CHANGE_KINDS), name="ck_ontology_sentinel_events_change_kind"
         ),
         CheckConstraint(sql_in("source", EVENT_SOURCES), name="ck_ontology_sentinel_events_source"),
-        {"comment": "本体实例变更事件表"},
+        {"schema": "ontology", "comment": "本体实例变更事件表"},
     )
 
     id: Mapped[int] = mapped_column(
@@ -825,7 +825,7 @@ class OntologySentinelEventRecord(Base):
     )
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"), nullable=True,
         comment="所属发布ID（关联 ontology_versions.id 主键）",
     )
     object_type_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="对象类型ID")
@@ -863,13 +863,13 @@ class OntologySentinelPatternCursorRecord(Base):
             "sentinel_id",
             unique=True,
         ),
-        {"comment": "本体哨兵模式消费游标表"},
+        {"schema": "ontology", "comment": "本体哨兵模式消费游标表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         comment="所属发布ID（关联 ontology_versions.id 主键）",
     )
     sentinel_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="哨兵ID")
@@ -901,13 +901,13 @@ class OntologySentinelPatternStateRecord(Base):
             sql_in("status", PATTERN_STATE_STATUSES),
             name="ck_ontology_sentinel_pattern_states_status",
         ),
-        {"comment": "本体哨兵模式在途状态表"},
+        {"schema": "ontology", "comment": "本体哨兵模式在途状态表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     ontology_id: Mapped[int] = _ontology_fk()
     release_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         comment="冻结的发布ID（关联 ontology_versions.id 主键）",
     )
     sentinel_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="哨兵ID")

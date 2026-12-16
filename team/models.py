@@ -38,11 +38,11 @@ SUBAGENT_RUN_STATUS_COMMENT = "运行状态: running / succeeded / failed / inte
 
 class TeamRecord(Base):
     __tablename__ = "teams"
-    __table_args__: ClassVar[dict[str, str]] = {"comment": "会话团队"}
+    __table_args__: ClassVar[dict[str, str]] = {"schema": "runtime", "comment": "会话团队"}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="团队ID")
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         unique=True,
         index=True,
         comment="所属会话ID（关联 sessions.id 主键，会话与团队 1:1）",
@@ -68,17 +68,17 @@ class TeamMemberRecord(Base):
             "agent_id IS NULL OR agent_type IS NULL",
             name="ck_team_members_agent_source",
         ),
-        {"comment": "会话团队成员"},
+        {"schema": "runtime", "comment": "会话团队成员"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员ID")
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     team_id: Mapped[int | None] = mapped_column(
-        ForeignKey("teams.id", ondelete="CASCADE"),
+        ForeignKey("runtime.teams.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
         comment="所属团队ID（关联 teams.id 主键）",
@@ -97,7 +97,7 @@ class TeamMemberRecord(Base):
         comment="成员对应的子代理类型",
     )
     agent_id: Mapped[int | None] = mapped_column(
-        ForeignKey("agents.id", ondelete="SET NULL", name="fk_team_members_agent_id_agents"),
+        ForeignKey("agent.agents.id", ondelete="SET NULL", name="fk_team_members_agent_id_agents"),
         nullable=True,
         index=True,
         comment="Team 名单成员的自建 Agent ID（关联 agents.id 主键），内置队友为空",
@@ -121,12 +121,12 @@ class TeamMessageRecord(Base):
             "recipient",
             postgresql_where=text("read_at IS NULL"),
         ),
-        {"comment": "会话团队消息"},
+        {"schema": "runtime", "comment": "会话团队消息"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="消息ID")
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
@@ -144,7 +144,7 @@ class TeamMessageRecord(Base):
     request_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey(
-            "team_requests.id",
+            "runtime.team_requests.id",
             ondelete="SET NULL",
             name="fk_team_messages_request_id_team_requests",
         ),
@@ -183,19 +183,19 @@ class TeamActivationRecord(Base):
         ),
         # 成员最近一次激活（派生成员状态与团队接口的 activation_id）按创建倒序取第一条，同时承担按成员查激活。
         Index("ix_team_activations_member_latest", "member_id", "created_at"),
-        {"comment": "团队成员激活记录"},
+        {"schema": "runtime", "comment": "团队成员激活记录"},
     )
 
     id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True), primary_key=True, default=uuid4, comment="激活ID"
     )
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     member_id: Mapped[int] = mapped_column(
-        ForeignKey("team_members.id", ondelete="CASCADE"),
+        ForeignKey("runtime.team_members.id", ondelete="CASCADE"),
         comment="被激活的成员ID（关联 team_members.id 主键）",
     )
     status: Mapped[str] = mapped_column(
@@ -247,22 +247,22 @@ class TeamMemberMessageRecord(Base):
     __tablename__ = "team_member_messages"
     __table_args__ = (
         Index("ix_team_member_messages_member_id_id", "member_id", "id"),
-        {"comment": "团队成员对话历史消息"},
+        {"schema": "runtime", "comment": "团队成员对话历史消息"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="消息ID")
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     member_id: Mapped[int] = mapped_column(
-        ForeignKey("team_members.id", ondelete="CASCADE"),
+        ForeignKey("runtime.team_members.id", ondelete="CASCADE"),
         comment="所属成员ID（关联 team_members.id 主键）",
     )
     activation_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey("team_activations.id", ondelete="SET NULL"),
+        ForeignKey("runtime.team_activations.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="写入该消息的激活ID（关联 team_activations.id 主键），迁移回填的历史为空",
@@ -306,14 +306,14 @@ class TeamRequestRecord(Base):
             "status IN ('pending', 'approved', 'rejected')",
             name="ck_team_requests_status",
         ),
-        {"comment": "团队协议请求"},
+        {"schema": "runtime", "comment": "团队协议请求"},
     )
 
     id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True), primary_key=True, default=uuid4, comment="请求ID"
     )
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
@@ -361,18 +361,18 @@ class SubAgentRunRecord(Base):
                 "status = 'running' AND run_id IS NOT NULL AND is_deleted = false"
             ),
         ),
-        {"comment": "子代理运行记录"},
+        {"schema": "runtime", "comment": "子代理运行记录"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="运行ID")
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     member_name: Mapped[str] = mapped_column(String(120), index=True, comment="成员名称")
     agent_id: Mapped[int | None] = mapped_column(
-        ForeignKey("agents.id", ondelete="SET NULL"),
+        ForeignKey("agent.agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="成员的 Agent ID（关联 agents.id 主键），委派自建 Agent 与 Workflow 成员填写，内置子代理与团队成员为空",

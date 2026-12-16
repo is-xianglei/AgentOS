@@ -79,7 +79,8 @@ async def application_postgres(postgres: AsyncSession) -> AsyncIterator[AsyncSes
         migrations.append(migration)
     schema = f"test_application_{uuid4().hex}"
     await postgres.execute(text(f'CREATE SCHEMA "{schema}"'))
-    await postgres.execute(text(f'SET LOCAL search_path TO "{schema}", public'))
+    # 历史迁移用未限定的表名引用用户、工作区和本体版本，应用表仍建在独立 schema。
+    await postgres.execute(text(f'SET LOCAL search_path TO "{schema}", organization, ontology'))
     connection = await postgres.connection()
 
     def run_migration(conn: Connection, upgrade: bool) -> None:
@@ -92,6 +93,8 @@ async def application_postgres(postgres: AsyncSession) -> AsyncIterator[AsyncSes
                     migration.downgrade()
 
     await connection.run_sync(run_migration, True)
+    # 当前 ORM 显式指定了 application，须将读写指向本次迁移创建的表。
+    await connection.execution_options(schema_translate_map={"application": schema})
     # 模板构建记录只存在于测试数据中，回滚后才能验证旧结构的降级。
     savepoint = await postgres.begin_nested()
     try:

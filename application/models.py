@@ -33,31 +33,39 @@ class ApplicationRecord(Base):
         ),
         ForeignKeyConstraint(
             ["id", "draft_revision_id"],
-            ["application_draft_revisions.application_id", "application_draft_revisions.id"],
+            [
+                "application.application_draft_revisions.application_id",
+                "application.application_draft_revisions.id",
+            ],
             ondelete="RESTRICT",
             use_alter=True,
             name="fk_applications_draft_revision",
         ),
         ForeignKeyConstraint(
             ["id", "current_version_id"],
-            ["application_versions.application_id", "application_versions.id"],
+            [
+                "application.application_versions.application_id",
+                "application.application_versions.id",
+            ],
             ondelete="RESTRICT",
             use_alter=True,
             name="fk_applications_current_version",
         ),
-        {"comment": "本体驱动应用及当前草稿和发布指针"},
+        {"schema": "application", "comment": "本体驱动应用及当前草稿和发布指针"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="应用 ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="RESTRICT"), comment="所属工作区 ID（关联 workspaces.id 主键）"
+        ForeignKey("organization.workspaces.id", ondelete="RESTRICT"),
+        comment="所属工作区 ID（关联 workspaces.id 主键）",
     )
     developer_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), comment="应用开发者用户 ID（关联 users.id 主键）"
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
+        comment="应用开发者用户 ID（关联 users.id 主键）",
     )
     initial_ontology_release_id: Mapped[int] = mapped_column(
         ForeignKey(
-            "ontology_versions.id",
+            "ontology.ontology_versions.id",
             name="fk_applications_initial_ontology_release",
             ondelete="RESTRICT",
         ),
@@ -104,12 +112,13 @@ class ApplicationArtifactRecord(Base):
             "(kind = 'frontend') = (entrypoint IS NOT NULL)",
             name="ck_application_artifacts_entrypoint",
         ),
-        {"comment": "应用全量源码 ZIP 和静态前端制品"},
+        {"schema": "application", "comment": "应用全量源码 ZIP 和静态前端制品"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="制品 ID")
     application_id: Mapped[int] = mapped_column(
-        ForeignKey("applications.id", ondelete="RESTRICT"), comment="所属应用 ID（关联 applications.id 主键）"
+        ForeignKey("application.applications.id", ondelete="RESTRICT"),
+        comment="所属应用 ID（关联 applications.id 主键）",
     )
     kind: Mapped[str] = mapped_column(String(16), comment="制品类型，源码或静态前端产物")
     content_hash: Mapped[str] = mapped_column(String(64), comment="制品 SHA-256 哈希")
@@ -127,13 +136,19 @@ class ApplicationDraftRevisionRecord(Base):
         ),
         ForeignKeyConstraint(
             ["application_id", "parent_revision_id"],
-            ["application_draft_revisions.application_id", "application_draft_revisions.id"],
+            [
+                "application.application_draft_revisions.application_id",
+                "application.application_draft_revisions.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_revisions_parent",
         ),
         ForeignKeyConstraint(
             ["application_id", "source_artifact_id"],
-            ["application_artifacts.application_id", "application_artifacts.id"],
+            [
+                "application.application_artifacts.application_id",
+                "application.application_artifacts.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_revisions_source",
         ),
@@ -145,15 +160,16 @@ class ApplicationDraftRevisionRecord(Base):
             "jsonb_typeof(definition) = 'object'", name="ck_application_revisions_definition"
         ),
         Index("ix_application_revisions_ontology_release", "ontology_release_id"),
-        {"comment": "应用的不可变草稿修订"},
+        {"schema": "application", "comment": "应用的不可变草稿修订"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="修订 ID")
     application_id: Mapped[int] = mapped_column(
-        ForeignKey("applications.id", ondelete="RESTRICT"), comment="所属应用 ID（关联 applications.id 主键）"
+        ForeignKey("application.applications.id", ondelete="RESTRICT"),
+        comment="所属应用 ID（关联 applications.id 主键）",
     )
     ontology_release_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="RESTRICT"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="RESTRICT"),
         comment="绑定的本体发布版 ID（关联 ontology_versions.id 主键）",
     )
     revision_number: Mapped[int] = mapped_column(comment="应用内递增的修订编号")
@@ -170,7 +186,8 @@ class ApplicationDraftRevisionRecord(Base):
     )
     summary: Mapped[str] = mapped_column(Text, server_default="", comment="修订变更摘要")
     created_by_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), comment="创建修订的用户 ID（关联 users.id 主键）"
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
+        comment="创建修订的用户 ID（关联 users.id 主键）",
     )
 
 
@@ -181,19 +198,28 @@ class ApplicationBuildRecord(Base):
         UniqueConstraint("application_id", "revision_id", "id", name="uq_application_builds_revision_id"),
         ForeignKeyConstraint(
             ["application_id", "revision_id"],
-            ["application_draft_revisions.application_id", "application_draft_revisions.id"],
+            [
+                "application.application_draft_revisions.application_id",
+                "application.application_draft_revisions.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_builds_revision",
         ),
         ForeignKeyConstraint(
             ["application_id", "source_artifact_id"],
-            ["application_artifacts.application_id", "application_artifacts.id"],
+            [
+                "application.application_artifacts.application_id",
+                "application.application_artifacts.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_builds_source",
         ),
         ForeignKeyConstraint(
             ["application_id", "output_artifact_id"],
-            ["application_artifacts.application_id", "application_artifacts.id"],
+            [
+                "application.application_artifacts.application_id",
+                "application.application_artifacts.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_builds_output",
         ),
@@ -259,13 +285,15 @@ class ApplicationBuildRecord(Base):
                 "status IN ('queued', 'running', 'succeeded') AND is_deleted = false"
             ),
         ),
-        {"comment": "应用构建任务及执行结果"},
+        {"schema": "application", "comment": "应用构建任务及执行结果"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="构建 ID")
     application_id: Mapped[int] = mapped_column(
         ForeignKey(
-            "applications.id", name="fk_application_builds_application_id", ondelete="RESTRICT"
+            "application.applications.id",
+            name="fk_application_builds_application_id",
+            ondelete="RESTRICT",
         ),
         comment="所属应用 ID（关联 applications.id 主键）",
     )
@@ -317,37 +345,46 @@ class ApplicationRuntimeRecord(Base):
     __table_args__ = (
         ForeignKeyConstraint(
             ["application_id", "active_artifact_id"],
-            ["application_artifacts.application_id", "application_artifacts.id"],
+            [
+                "application.application_artifacts.application_id",
+                "application.application_artifacts.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_runtimes_active_artifact",
         ),
         ForeignKeyConstraint(
             ["application_id", "candidate_artifact_id"],
-            ["application_artifacts.application_id", "application_artifacts.id"],
+            [
+                "application.application_artifacts.application_id",
+                "application.application_artifacts.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_runtimes_candidate_artifact",
         ),
         ForeignKeyConstraint(
             ["application_id", "candidate_build_id"],
-            ["application_builds.application_id", "application_builds.id"],
+            ["application.application_builds.application_id", "application.application_builds.id"],
             ondelete="RESTRICT",
             name="fk_application_runtimes_candidate_build",
         ),
         ForeignKeyConstraint(
             ["application_id", "active_build_id"],
-            ["application_builds.application_id", "application_builds.id"],
+            ["application.application_builds.application_id", "application.application_builds.id"],
             ondelete="RESTRICT",
             name="fk_application_runtimes_active_build",
         ),
         ForeignKeyConstraint(
             ["application_id", "latest_build_id"],
-            ["application_builds.application_id", "application_builds.id"],
+            ["application.application_builds.application_id", "application.application_builds.id"],
             ondelete="RESTRICT",
             name="fk_application_runtimes_latest_build",
         ),
         ForeignKeyConstraint(
             ["application_id", "target_revision_id"],
-            ["application_draft_revisions.application_id", "application_draft_revisions.id"],
+            [
+                "application.application_draft_revisions.application_id",
+                "application.application_draft_revisions.id",
+            ],
             ondelete="RESTRICT",
             name="fk_application_runtimes_target_revision",
         ),
@@ -366,11 +403,11 @@ class ApplicationRuntimeRecord(Base):
             name="ck_application_runtimes_phase",
         ),
         Index("ix_application_runtimes_updated", "updated_at"),
-        {"comment": "应用开发运行状态及可预览制品指针"},
+        {"schema": "application", "comment": "应用开发运行状态及可预览制品指针"},
     )
 
     application_id: Mapped[int] = mapped_column(
-        ForeignKey("applications.id", ondelete="RESTRICT"),
+        ForeignKey("application.applications.id", ondelete="RESTRICT"),
         primary_key=True,
         comment="应用 ID（关联 applications.id 主键）",
     )
@@ -409,9 +446,9 @@ class ApplicationVersionRecord(Base):
         ForeignKeyConstraint(
             ["application_id", "revision_id", "build_id"],
             [
-                "application_builds.application_id",
-                "application_builds.revision_id",
-                "application_builds.id",
+                "application.application_builds.application_id",
+                "application.application_builds.revision_id",
+                "application.application_builds.id",
             ],
             ondelete="RESTRICT",
             name="fk_application_versions_build",
@@ -420,7 +457,7 @@ class ApplicationVersionRecord(Base):
             r"version_number ~ '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'",
             name="ck_application_versions_number",
         ),
-        {"comment": "应用发布版本及其固定的构建和修订"},
+        {"schema": "application", "comment": "应用发布版本及其固定的构建和修订"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True, comment="发布版本 ID")
@@ -438,7 +475,8 @@ class ApplicationVersionRecord(Base):
     )
     release_notes: Mapped[str] = mapped_column(Text, server_default="", comment="发布说明")
     published_by_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), comment="确认发布的用户 ID（关联 users.id 主键）"
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
+        comment="确认发布的用户 ID（关联 users.id 主键）",
     )
     published_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="发布时间"

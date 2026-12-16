@@ -9,11 +9,11 @@ from database.base import Base, json_type
 
 class TaskRecord(Base):
     __tablename__ = "tasks"
-    __table_args__: ClassVar[dict[str, str]] = {"comment": "会话任务记录"}
+    __table_args__: ClassVar[dict[str, str]] = {"schema": "runtime", "comment": "会话任务记录"}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="任务ID")
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )

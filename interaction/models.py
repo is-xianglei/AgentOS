@@ -39,7 +39,7 @@ class RuntimeSuspensionRecord(Base):
                 "is_deleted = false AND status IN ('pending', 'resuming')"
             ),
         ),
-        {"comment": "Agent运行暂停点"},
+        {"schema": "runtime", "comment": "Agent运行暂停点"},
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -49,13 +49,13 @@ class RuntimeSuspensionRecord(Base):
         comment="暂停点ID",
     )
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey("session_turns.id", ondelete="CASCADE"),
+        ForeignKey("runtime.session_turns.id", ondelete="CASCADE"),
         index=True,
         comment="所属交互轮次ID（关联 session_turns.id 主键）",
     )
@@ -126,7 +126,7 @@ class InteractionRequestRecord(Base):
             "status",
             "created_at",
         ),
-        {"comment": "人工交互请求"},
+        {"schema": "runtime", "comment": "人工交互请求"},
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -137,23 +137,23 @@ class InteractionRequestRecord(Base):
     )
     suspension_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey("runtime_suspensions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.runtime_suspensions.id", ondelete="CASCADE"),
         index=True,
         comment="所属暂停点ID（关联 runtime_suspensions.id 主键）",
     )
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey("session_turns.id", ondelete="CASCADE"),
+        ForeignKey("runtime.session_turns.id", ondelete="CASCADE"),
         index=True,
         comment="所属交互轮次ID（关联 session_turns.id 主键）",
     )
     tool_call_id: Mapped[int | None] = mapped_column(
-        ForeignKey("tool_calls.id", ondelete="SET NULL"),
+        ForeignKey("runtime.tool_calls.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="关联工具调用记录ID（关联 tool_calls.id 主键）",
@@ -198,7 +198,7 @@ class InteractionRequestRecord(Base):
         comment="用户响应载荷",
     )
     responded_by: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="响应用户ID（关联 users.id 主键）",

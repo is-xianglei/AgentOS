@@ -43,7 +43,10 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
   dataset 域的数据层函数在建数据集时建表，数据任务入湖时重建表或加列，
   删数据集时删表。这些表不建 ORM、不登记 registry。
   物理表只能放在 `lake` schema 下，`lake` schema 本身由迁移创建。
-  autogenerate 只比对默认 schema，不会把这些表误判为删除对象。
+  autogenerate 只比对 `database/migration_history.py` 中列出的业务 schema，
+  跳过 `lake`、`public` 和迁移单独维护的 `runtime.run_event_offsets`。
+- 固定业务表按 README 的数据库 Schema 划分，ORM 在 `__table_args__` 中显式声明
+  `schema`，外键和原生 SQL 使用带 schema 的限定名。
 - 除上述物理表外，不得在运行时执行 DDL。
 
 ### 跨域 Service 协作

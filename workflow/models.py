@@ -50,12 +50,12 @@ class WorkflowRecord(Base):
             postgresql_where=text("is_deleted = false"),
         ),
         Index("ix_workflows_workspace_enabled", "workspace_id", "is_enabled"),
-        {"comment": "Workflow编排定义表"},
+        {"schema": "agent", "comment": "Workflow编排定义表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="Workflow ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
@@ -76,7 +76,7 @@ class WorkflowRecord(Base):
         comment="是否启用，停用后拒绝运行",
     )
     created_by_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         index=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
@@ -97,17 +97,17 @@ class WorkflowAgentRecord(Base):
     __tablename__ = "workflow_agents"
     __table_args__ = (
         UniqueConstraint("workflow_id", "agent_id", name="uq_workflow_agents_workflow_agent"),
-        {"comment": "Workflow成员Agent绑定表"},
+        {"schema": "agent", "comment": "Workflow成员Agent绑定表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="绑定ID")
     workflow_id: Mapped[int] = mapped_column(
-        ForeignKey("workflows.id", ondelete="CASCADE"),
+        ForeignKey("agent.workflows.id", ondelete="CASCADE"),
         index=True,
         comment="Workflow ID（关联 workflows.id 主键）",
     )
     agent_id: Mapped[int] = mapped_column(
-        ForeignKey("agents.id", ondelete="RESTRICT"),
+        ForeignKey("agent.agents.id", ondelete="RESTRICT"),
         index=True,
         comment="成员Agent ID（关联 agents.id 主键）",
     )
@@ -134,22 +134,22 @@ class WorkflowTurnRecord(Base):
             sql_in("mode", tuple(mode.value for mode in WorkflowMode)),
             name="ck_workflow_turns_mode",
         ),
-        {"comment": "Workflow回合的编排状态"},
+        {"schema": "runtime", "comment": "Workflow回合的编排状态"},
     )
 
     turn_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey("session_turns.id", ondelete="CASCADE"),
+        ForeignKey("runtime.session_turns.id", ondelete="CASCADE"),
         primary_key=True,
         comment="所属Workflow回合ID（关联 session_turns.id 主键）",
     )
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     workflow_id: Mapped[int | None] = mapped_column(
-        ForeignKey("workflows.id", ondelete="SET NULL"),
+        ForeignKey("agent.workflows.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="冻结计划时的 Workflow ID（关联 workflows.id 主键），Workflow 被物理删除后为空",

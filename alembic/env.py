@@ -29,6 +29,8 @@ def run_migrations_offline() -> None:
     context.configure(
         url=database_url,
         target_metadata=target_metadata,
+        version_table_schema="public",
+        include_schemas=True,
         include_name=include_alembic_name,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -42,6 +44,8 @@ def _run_migrations(connection: Connection) -> None:
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
+        version_table_schema="public",
+        include_schemas=True,
         include_name=include_alembic_name,
         on_version_apply=record_version_apply,
     )

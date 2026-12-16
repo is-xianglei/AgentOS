@@ -42,12 +42,12 @@ class OntologyDomainRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "本体业务领域表"},
+        {"schema": "ontology", "comment": "本体业务领域表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="领域ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True,
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"), index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(64), comment="领域名称")
@@ -55,7 +55,7 @@ class OntologyDomainRecord(Base):
         Text, default="", server_default="", comment="领域说明"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="RESTRICT"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
 
@@ -78,15 +78,16 @@ class OntologyRecord(Base):
             sql_in("projection_status", PROJECTION_STATUSES),
             name="ck_ontologies_projection_status",
         ),
-        {"comment": "本体表"},
+        {"schema": "ontology", "comment": "本体表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="本体ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), comment="所属工作区ID（关联 workspaces.id 主键）"
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     domain_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_domains.id", ondelete="RESTRICT"),
+        ForeignKey("ontology.ontology_domains.id", ondelete="RESTRICT"),
         index=True,
         comment="所属领域ID（关联 ontology_domains.id 主键），接口输出领域名称",
     )
@@ -110,7 +111,7 @@ class OntologyRecord(Base):
     )
     current_release_id: Mapped[int | None] = mapped_column(
         ForeignKey(
-            "ontology_versions.id",
+            "ontology.ontology_versions.id",
             ondelete="SET NULL",
             use_alter=True,
             name="fk_ontologies_current_release_id",
@@ -128,7 +129,7 @@ class OntologyRecord(Base):
         Text, nullable=True, comment="最近一次投影失败的原因"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="RESTRICT"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
 
@@ -151,12 +152,13 @@ class OntologyVersionRecord(Base):
             sql_in("lifecycle_status", LIFECYCLE_STATUSES),
             name="ck_ontology_versions_lifecycle_status",
         ),
-        {"comment": "本体版本节点表"},
+        {"schema": "ontology", "comment": "本体版本节点表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="版本ID")
     ontology_id: Mapped[int] = mapped_column(
-        ForeignKey("ontologies.id", ondelete="CASCADE"), comment="所属本体ID（关联 ontologies.id 主键）"
+        ForeignKey("ontology.ontologies.id", ondelete="CASCADE"),
+        comment="所属本体ID（关联 ontologies.id 主键）",
     )
     version_number: Mapped[str] = mapped_column(
         String(32), comment="版本编号：发布为 v0、v1…；草稿为 v1.1、v1.1.1…"
@@ -172,19 +174,19 @@ class OntologyVersionRecord(Base):
         String(16), comment="生命周期：editing / trial_ready / released / superseded"
     )
     parent_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="关联 ontology_versions.id 主键，草稿指向源节点，发布指向上一个当前发布",
     )
     base_release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="关联 ontology_versions.id 主键，草稿指向基线发布，发布指向自身",
     )
     promoted_from_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="发布由哪个草稿晋级而来（关联 ontology_versions.id 主键）",
     )
@@ -218,7 +220,7 @@ class OntologyVersionRecord(Base):
         DateTime(timezone=True), nullable=True, comment="发布时间，只有发布节点有值"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="RESTRICT"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
 
@@ -236,22 +238,22 @@ class OntologyTrialRunRecord(Base):
         ),
         Index("ix_ontology_trial_runs_version_created", "version_id", "created_at"),
         CheckConstraint(sql_in("status", TRIAL_STATUSES), name="ck_ontology_trial_runs_status"),
-        {"comment": "本体试跑记录表"},
+        {"schema": "ontology", "comment": "本体试跑记录表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="试跑ID")
     ontology_id: Mapped[int] = mapped_column(
-        ForeignKey("ontologies.id", ondelete="CASCADE"), index=True,
+        ForeignKey("ontology.ontologies.id", ondelete="CASCADE"), index=True,
         comment="所属本体ID（关联 ontologies.id 主键）",
     )
     version_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
         comment="被试跑的草稿ID（关联 ontology_versions.id 主键）",
     )
     revision: Mapped[int] = mapped_column(Integer, comment="发起时草稿的 revision")
     snapshot_hash: Mapped[str] = mapped_column(String(64), comment="发起时草稿的快照哈希")
     base_release_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ontology_versions.id", ondelete="SET NULL"),
+        ForeignKey("ontology.ontology_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="发起时的当前发布ID（关联 ontology_versions.id 主键）",
     )
@@ -285,7 +287,7 @@ class OntologyTrialRunRecord(Base):
         DateTime(timezone=True), nullable=True, comment="完成时间"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="RESTRICT"), nullable=True,
         comment="发起人用户ID（关联 users.id 主键）",
     )
 
@@ -297,12 +299,12 @@ class OntologyTrialObjectRecord(Base):
     __table_args__ = (
         Index("uq_ontology_trial_objects_run_key", "trial_run_id", "instance_key", unique=True),
         Index("ix_ontology_trial_objects_run_type", "trial_run_id", "object_type_id"),
-        {"comment": "本体试跑对象投影表"},
+        {"schema": "ontology", "comment": "本体试跑对象投影表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     trial_run_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_trial_runs.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_trial_runs.id", ondelete="CASCADE"),
         comment="所属试跑ID（关联 ontology_trial_runs.id 主键）",
     )
     object_type_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="对象类型ID")
@@ -326,11 +328,11 @@ class OntologyTrialObjectRecord(Base):
         String(255), nullable=True, comment="外部系统ID"
     )
     source_dataset_id: Mapped[int | None] = mapped_column(
-        ForeignKey("datasets.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("dataset.datasets.id", ondelete="SET NULL"), nullable=True,
         comment="来源数据集ID（关联 datasets.id 主键）",
     )
     source_dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="来源数据版本ID（关联 dataset_versions.id 主键）",
     )
@@ -343,12 +345,12 @@ class OntologyTrialLinkRecord(Base):
     __table_args__ = (
         Index("uq_ontology_trial_links_run_key", "trial_run_id", "link_key", unique=True),
         Index("ix_ontology_trial_links_run_type", "trial_run_id", "link_type_id"),
-        {"comment": "本体试跑关系投影表"},
+        {"schema": "ontology", "comment": "本体试跑关系投影表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     trial_run_id: Mapped[int] = mapped_column(
-        ForeignKey("ontology_trial_runs.id", ondelete="CASCADE"),
+        ForeignKey("ontology.ontology_trial_runs.id", ondelete="CASCADE"),
         comment="所属试跑ID（关联 ontology_trial_runs.id 主键）",
     )
     link_type_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), comment="关系类型ID")
@@ -362,7 +364,7 @@ class OntologyTrialLinkRecord(Base):
         comment="关系属性",
     )
     source_dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="来源数据版本ID（关联 dataset_versions.id 主键）",
     )

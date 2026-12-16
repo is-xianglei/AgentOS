@@ -29,12 +29,12 @@ class TeamDefinitionRecord(Base):
             postgresql_where=text("is_deleted = false"),
         ),
         Index("ix_team_definitions_workspace_enabled", "workspace_id", "is_enabled"),
-        {"comment": "Team定义表"},
+        {"schema": "agent", "comment": "Team定义表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="Team定义ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
@@ -47,7 +47,7 @@ class TeamDefinitionRecord(Base):
         comment="是否启用，停用后不能用于新建会话",
     )
     created_by_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         index=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
@@ -78,17 +78,17 @@ class TeamDefinitionMemberRecord(Base):
             "name NOT IN ('lead', '*')",
             name="ck_team_definition_members_name_reserved",
         ),
-        {"comment": "Team定义成员表"},
+        {"schema": "agent", "comment": "Team定义成员表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员ID")
     definition_id: Mapped[int] = mapped_column(
-        ForeignKey("team_definitions.id", ondelete="CASCADE"),
+        ForeignKey("agent.team_definitions.id", ondelete="CASCADE"),
         index=True,
         comment="所属Team定义ID（关联 team_definitions.id 主键）",
     )
     agent_id: Mapped[int] = mapped_column(
-        ForeignKey("agents.id", ondelete="RESTRICT"),
+        ForeignKey("agent.agents.id", ondelete="RESTRICT"),
         index=True,
         comment="成员对应的自建Agent ID（关联 agents.id 主键）",
     )

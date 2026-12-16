@@ -49,22 +49,22 @@ class SandboxRecord(Base):
             postgresql_where=text(sql_in("state", SANDBOX_LIVE_STATES)),
         ),
         Index("ix_sandboxes_state_last_used", "state", "last_used_at"),
-        {"comment": "会话沙箱"},
+        {"schema": "runtime", "comment": "会话沙箱"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="沙箱记录ID")
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="RESTRICT"),
+        ForeignKey("runtime.sessions.id", ondelete="RESTRICT"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="RESTRICT"),
+        ForeignKey("organization.workspaces.id", ondelete="RESTRICT"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键），配额按工作区统计",
     )
     user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         comment="触发创建的用户ID（关联 users.id 主键）",
     )
@@ -129,22 +129,22 @@ class SandboxCommandRecord(Base):
             "recipient",
             postgresql_where=text("notice_state = 'pending'"),
         ),
-        {"comment": "沙箱命令账本"},
+        {"schema": "runtime", "comment": "沙箱命令账本"},
     )
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, comment="命令ID")
     sandbox_id: Mapped[int] = mapped_column(
-        ForeignKey("sandboxes.id", ondelete="RESTRICT"),
+        ForeignKey("runtime.sandboxes.id", ondelete="RESTRICT"),
         index=True,
         comment="所在沙箱记录ID（关联 sandboxes.id 主键）",
     )
     session_id: Mapped[int] = mapped_column(
-        ForeignKey("sessions.id", ondelete="RESTRICT"),
+        ForeignKey("runtime.sessions.id", ondelete="RESTRICT"),
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
     user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         comment="发起用户ID（关联 users.id 主键）",
     )
@@ -232,7 +232,7 @@ class SandboxReleaseRecord(Base):
             "next_attempt_at",
             postgresql_where=text("done_at IS NULL"),
         ),
-        {"comment": "沙箱销毁outbox"},
+        {"schema": "runtime", "comment": "沙箱销毁outbox"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="outbox记录ID")
@@ -240,7 +240,7 @@ class SandboxReleaseRecord(Base):
         String(32), comment="动作: destroy_sandbox 销毁沙箱 / delete_snapshot 删除快照"
     )
     sandbox_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sandboxes.id", ondelete="SET NULL"),
+        ForeignKey("runtime.sandboxes.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="来源沙箱记录ID（关联 sandboxes.id 主键）",

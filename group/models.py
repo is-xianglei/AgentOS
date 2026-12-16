@@ -39,12 +39,12 @@ class GroupRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "群组表（扁平结构，用于灵活协作）"},
+        {"schema": "organization", "comment": "群组表（扁平结构，用于灵活协作）"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="群组ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
@@ -66,11 +66,11 @@ class GroupRecord(Base):
         comment="群组类型: team/community/region/custom",
     )
     created_by: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="创建者用户ID（关联 users.id 主键）",
     )
     owner_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="负责人用户ID（关联 users.id 主键）",
     )
     visibility: Mapped[str] = mapped_column(
@@ -115,17 +115,17 @@ class GroupMemberRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "群组成员关系表"},
+        {"schema": "organization", "comment": "群组成员关系表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="群组成员记录ID")
     group_id: Mapped[int] = mapped_column(
-        ForeignKey("groups.id", ondelete="CASCADE"),
+        ForeignKey("organization.groups.id", ondelete="CASCADE"),
         index=True,
         comment="群组ID（关联 groups.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="用户ID（关联 users.id 主键）",
     )
@@ -135,7 +135,7 @@ class GroupMemberRecord(Base):
         comment="群组内角色: owner/admin/member",
     )
     invited_by: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         comment="邀请人用户ID（关联 users.id 主键）",
     )

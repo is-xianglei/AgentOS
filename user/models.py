@@ -18,7 +18,7 @@ class UserRecord(Base):
         # 第三方登录按 (auth_provider, provider_user_id) 定位用户，
         # 索引由 0011_fix_users_table_schema 建立，此处补齐声明以免 autogenerate 误判删除。
         Index("ix_users_auth_provider_provider_user_id", "auth_provider", "provider_user_id"),
-        {"comment": "用户表"},
+        {"schema": "organization", "comment": "用户表"},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, comment="用户ID")

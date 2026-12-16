@@ -64,7 +64,7 @@ class _DatabaseOffsetSource(OffsetSource):
             async with AsyncSessionLocal() as db:
                 last_offset = await db.scalar(
                     text(
-                        "INSERT INTO run_event_offsets (run_type, run_id, last_offset) "
+                        "INSERT INTO runtime.run_event_offsets (run_type, run_id, last_offset) "
                         "VALUES (:run_type, :run_id, :reservation) "
                         "ON CONFLICT (run_type, run_id) DO UPDATE "
                         "SET last_offset = run_event_offsets.last_offset + :reservation "

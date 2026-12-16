@@ -23,7 +23,7 @@ class PermissionRuleRecord(Base):
             "session_id",
             "tool_name",
         ),
-        {"comment": "工具权限规则(全局 / 会话双作用域)"},
+        {"schema": "permission", "comment": "工具权限规则(全局 / 会话双作用域)"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="规则ID")
@@ -33,13 +33,13 @@ class PermissionRuleRecord(Base):
         comment="作用域: global 全局 / session 会话级",
     )
     session_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"),
+        ForeignKey("runtime.sessions.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
         comment="所属会话ID（关联 sessions.id 主键），会话规则必填，全局规则为空",
     )
     workspace_id: Mapped[int | None] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键），全局规则必填，空值限迁移前遗留规则",

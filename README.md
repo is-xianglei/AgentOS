@@ -22,6 +22,32 @@ api/               路由汇总（router.py）与依赖注入（deps.py）
 database/          ORM 基类与实体登记（registry.py）；迁移在 alembic/
 ```
 
+## 数据库 Schema
+
+从 `0066_business_schemas` 起，固定业务表按下面的职责划分，原有表名保持不变。
+
+| Schema | 范围 |
+|---|---|
+| `organization` | 用户、工作区、成员、部门和群组 |
+| `permission` | 角色、授权关系和工具权限规则 |
+| `agent` | Agent、团队与工作流定义，模型、工具、技能和 MCP 配置 |
+| `runtime` | 会话、消息、轮次、记忆快照、事件序号、团队运行、任务、附件、交互和沙箱 |
+| `memory` | 跨会话记忆空间、条目、修订、来源和后台任务 |
+| `dataset` | 数据集元数据、版本、变更、审核、分享和导入迁移任务 |
+| `pipeline` | 流水线、发布、脚本、文件资产、数据任务与运行记录 |
+| `ontology` | 本体建模、探索、实例、动作、哨兵和通知 |
+| `application` | 应用、草稿、构建、制品、版本和运行状态 |
+| `market` | 市场条目、版本与安装记录 |
+
+迁移表保留在 `public`，动态数据集物理表保留在 `lake`。ORM 的 `__table_args__` 声明
+`schema`，外键和原生 SQL 写全限定名，例如 `runtime.sessions` 引用 `organization.users.id`。
+Alembic 仅自动比对受管业务 schema，跳过由迁移单独维护的 `runtime.run_event_offsets`。
+
+升级或降级前暂停旧版 API 和后台进程，避免迁表时锁等待或旧代码访问已移动的表。
+升级用 `uv run alembic upgrade head`，从 0066 回退用 `uv run alembic downgrade 0065_workspace_rbac`。
+迁移会新建上述十个 schema，遇到同名 schema 会中止。应用与迁移分角色部署时，
+需为应用角色配置对应 schema 的 `USAGE` 权限，再启动配套版本的进程。
+
 ## 启动
 
 依赖用 uv 管理。首次启动前把 `.env.example` 复制为 `.env` 并填写，再执行迁移：

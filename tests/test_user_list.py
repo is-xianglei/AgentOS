@@ -111,6 +111,8 @@ async def test_username_substring_and_exact_phone(
     assert (await user_client.get(f"{USERS_PATH}/{alice.id}", headers=headers)).status_code == 404
     directory.admin.is_platform_admin = True
     await postgres.flush()
+    # 请求复用测试会话，鉴权读取同一用户前需加载数据库更新的审计时间。
+    await postgres.refresh(directory.admin, attribute_names=["updated_at"])
 
     search = await user_client.get(
         USERS_PATH, params={"username": f"{tag[12:].upper()}-a"}, headers=headers

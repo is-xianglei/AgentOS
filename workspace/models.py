@@ -18,7 +18,10 @@ if TYPE_CHECKING:
 
 class WorkspaceRecord(Base):
     __tablename__ = "workspaces"
-    __table_args__: ClassVar[dict[str, str]] = {"comment": "工作区表（个人/团队/企业）"}
+    __table_args__: ClassVar[dict[str, str]] = {
+        "schema": "organization",
+        "comment": "工作区表（个人/团队/企业）",
+    }
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="工作区ID")
     name: Mapped[str] = mapped_column(
@@ -87,19 +90,20 @@ class WorkspaceMemberRecord(Base):
     __table_args__ = (
         UniqueConstraint("workspace_id", "id", name="uq_workspace_members_workspace_id"),
         Index("ix_workspace_members_workspace_user", "workspace_id", "user_id", unique=True),
-        {"comment": "工作区成员关系表"},
+        {"schema": "organization", "comment": "工作区成员关系表"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="成员记录ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True,
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"), index=True,
         comment="工作区ID（关联 workspaces.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True, comment="用户ID（关联 users.id 主键）"
+        ForeignKey("organization.users.id", ondelete="CASCADE"), index=True,
+        comment="用户ID（关联 users.id 主键）",
     )
     department_id: Mapped[int | None] = mapped_column(
-        ForeignKey("departments.id", ondelete="SET NULL"),
+        ForeignKey("organization.departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="所属部门ID（关联 departments.id 主键，一个成员只能属于一个部门）",
@@ -112,7 +116,7 @@ class WorkspaceMemberRecord(Base):
 
     # 邀请与加入
     invited_by: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id"), nullable=True, comment="邀请人用户ID（关联 users.id 主键）"
+        ForeignKey("organization.users.id"), nullable=True, comment="邀请人用户ID（关联 users.id 主键）"
     )
     invited_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="邀请时间"

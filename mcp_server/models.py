@@ -46,17 +46,17 @@ class McpServerRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "MCP server 配置（共享与私有）"},
+        {"schema": "agent", "comment": "MCP server 配置（共享与私有）"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="MCP server ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     owner_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("organization.users.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
         comment="私有 server 的所有者用户ID（关联 users.id 主键），空表示工作区共享 server",
@@ -119,7 +119,7 @@ class McpServerRecord(Base):
         comment="最近一次成功拉到的工具元数据，只用于管理展示、差异对比与权限规则校验",
     )
     created_by: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="创建者用户ID（关联 users.id 主键）",
@@ -137,12 +137,12 @@ class McpServerSecretRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "MCP server 凭证（静态请求头，明文）"},
+        {"schema": "agent", "comment": "MCP server 凭证（静态请求头，明文）"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="凭证记录ID")
     server_id: Mapped[int] = mapped_column(
-        ForeignKey("mcp_servers.id", ondelete="CASCADE"),
+        ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
     )
@@ -167,12 +167,12 @@ class McpOAuthClientRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "MCP server 的 OAuth 客户端注册信息（明文）"},
+        {"schema": "agent", "comment": "MCP server 的 OAuth 客户端注册信息（明文）"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="客户端注册记录ID")
     server_id: Mapped[int] = mapped_column(
-        ForeignKey("mcp_servers.id", ondelete="CASCADE"),
+        ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
     )
@@ -200,17 +200,17 @@ class McpOAuthTokenRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "MCP server 的用户 OAuth token（明文）"},
+        {"schema": "agent", "comment": "MCP server 的用户 OAuth token（明文）"},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="token 记录ID")
     server_id: Mapped[int] = mapped_column(
-        ForeignKey("mcp_servers.id", ondelete="CASCADE"),
+        ForeignKey("agent.mcp_servers.id", ondelete="CASCADE"),
         index=True,
         comment="所属 MCP server ID（关联 mcp_servers.id 主键）",
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="授权用户ID（关联 users.id 主键）",
     )

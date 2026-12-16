@@ -78,12 +78,12 @@ class DatasetRecord(Base):
             f"write_mode IS NULL OR {sql_in('write_mode', WRITE_MODES)}",
             name="ck_datasets_write_mode",
         ),
-        {"comment": "数据集表"},
+        {"schema": "dataset", "comment": "数据集表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="数据集ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True,
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"), index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(200), comment="数据集名称")
@@ -120,7 +120,7 @@ class DatasetRecord(Base):
     )
     producer_pipeline_id: Mapped[int | None] = mapped_column(
         ForeignKey(
-            "pipelines.id",
+            "pipeline.pipelines.id",
             ondelete="SET NULL",
             use_alter=True,
             name="fk_datasets_producer_pipeline_id",
@@ -133,7 +133,7 @@ class DatasetRecord(Base):
     )
     latest_version_id: Mapped[int | None] = mapped_column(
         ForeignKey(
-            "dataset_versions.id",
+            "dataset.dataset_versions.id",
             ondelete="SET NULL",
             use_alter=True,
             name="fk_datasets_latest_version_id",
@@ -142,7 +142,7 @@ class DatasetRecord(Base):
         comment="最新版本ID（关联 dataset_versions.id 主键）",
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="RESTRICT"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
 
@@ -156,12 +156,12 @@ class DatasetVersionRecord(Base):
         CheckConstraint(
             sql_in("review_status", REVIEW_STATUSES), name="ck_dataset_versions_review_status"
         ),
-        {"comment": "数据集版本表"},
+        {"schema": "dataset", "comment": "数据集版本表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="版本ID")
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("datasets.id", ondelete="CASCADE"), comment="所属数据集ID（关联 datasets.id 主键）"
+        ForeignKey("dataset.datasets.id", ondelete="CASCADE"), comment="所属数据集ID（关联 datasets.id 主键）"
     )
     version_no: Mapped[int] = mapped_column(Integer, comment="版本号，从 1 开始")
     rowcount: Mapped[int] = mapped_column(Integer, default=0, server_default="0", comment="行数")
@@ -186,7 +186,7 @@ class DatasetVersionRecord(Base):
         String(16), default="not_required", comment="成品数据集的审核状态"
     )
     reviewed_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="审核人用户ID（关联 users.id 主键）",
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(
@@ -207,16 +207,16 @@ class DatasetChangesetRecord(Base):
         CheckConstraint(
             sql_in("change_type", CHANGESET_TYPES), name="ck_dataset_changesets_change_type"
         ),
-        {"comment": "成品数据集变更集表"},
+        {"schema": "dataset", "comment": "成品数据集变更集表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("datasets.id", ondelete="CASCADE"), index=True,
+        ForeignKey("dataset.datasets.id", ondelete="CASCADE"), index=True,
         comment="数据集ID（关联 datasets.id 主键）",
     )
     dataset_version_id: Mapped[int] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="CASCADE"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="CASCADE"),
         comment="版本ID（关联 dataset_versions.id 主键）",
     )
     change_type: Mapped[str] = mapped_column(String(16), comment="baseline 为首个版本")
@@ -241,12 +241,12 @@ class DatasetChangesetRowRecord(Base):
         CheckConstraint(
             sql_in("change_type", ROW_CHANGE_TYPES), name="ck_dataset_changeset_rows_change_type"
         ),
-        {"comment": "成品数据集变更集明细表"},
+        {"schema": "dataset", "comment": "成品数据集变更集明细表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="ID")
     changeset_id: Mapped[int] = mapped_column(
-        ForeignKey("dataset_changesets.id", ondelete="CASCADE"),
+        ForeignKey("dataset.dataset_changesets.id", ondelete="CASCADE"),
         comment="变更集ID（关联 dataset_changesets.id 主键）",
     )
     row_pk: Mapped[str] = mapped_column(Text, comment="主键值；复合主键为紧凑 JSON 数组")
@@ -265,7 +265,7 @@ class DatasetWriteLockRecord(Base):
     """跨事务的数据集写锁，一行就是一把锁；释放即物理删除。"""
 
     __tablename__ = "dataset_write_locks"
-    __table_args__ = ({"comment": "数据集写锁表"},)
+    __table_args__ = ({"schema": "dataset", "comment": "数据集写锁表"},)
 
     lock_key: Mapped[str] = mapped_column(
         String(100), primary_key=True,
@@ -298,16 +298,16 @@ class DatasetVersionEventRecord(Base):
         CheckConstraint(
             sql_in("status", VERSION_EVENT_STATUSES), name="ck_dataset_version_events_status"
         ),
-        {"comment": "数据集版本事件表"},
+        {"schema": "dataset", "comment": "数据集版本事件表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="事件ID")
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("datasets.id", ondelete="CASCADE"), index=True,
+        ForeignKey("dataset.datasets.id", ondelete="CASCADE"), index=True,
         comment="数据集ID（关联 datasets.id 主键）",
     )
     dataset_version_id: Mapped[int] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="CASCADE"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="CASCADE"),
         comment="版本ID（关联 dataset_versions.id 主键）",
     )
     event_type: Mapped[str] = mapped_column(
@@ -347,12 +347,12 @@ class PipelineRecord(Base):
         ),
         CheckConstraint(sql_in("engine", PIPELINE_ENGINES), name="ck_pipelines_engine"),
         CheckConstraint(sql_in("status", PIPELINE_STATUSES), name="ck_pipelines_status"),
-        {"comment": "流水线表"},
+        {"schema": "pipeline", "comment": "流水线表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="流水线ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True,
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"), index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(200), comment="流水线名称")
@@ -367,7 +367,7 @@ class PipelineRecord(Base):
     )
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="定义版本")
     source_dataset_id: Mapped[int | None] = mapped_column(
-        ForeignKey("datasets.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("dataset.datasets.id", ondelete="SET NULL"), nullable=True,
         comment="输入数据集ID（关联 datasets.id 主键）",
     )
     definition: Mapped[dict[str, Any]] = mapped_column(
@@ -397,7 +397,7 @@ class PipelineRecord(Base):
         Text, nullable=True, comment="最近一次运行错误"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="RESTRICT"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
 
@@ -411,15 +411,16 @@ class DatasetImportJobRecord(Base):
         CheckConstraint(
             sql_in("status", IMPORT_JOB_STATUSES), name="ck_dataset_import_jobs_status"
         ),
-        {"comment": "数据集导入任务表"},
+        {"schema": "dataset", "comment": "数据集导入任务表"},
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="任务ID（uuid4）")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), comment="所属工作区ID（关联 workspaces.id 主键）"
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     owner_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), comment="上传者用户ID（关联 users.id 主键）"
+        ForeignKey("organization.users.id", ondelete="CASCADE"), comment="上传者用户ID（关联 users.id 主键）"
     )
     filename: Mapped[str] = mapped_column(String(255), comment="原始文件名")
     extension: Mapped[str] = mapped_column(String(8), comment="扩展名：csv / xlsx / xls")
@@ -458,7 +459,7 @@ class DatasetImportJobRecord(Base):
         comment="完成后的数据集摘要",
     )
     dataset_id: Mapped[int | None] = mapped_column(
-        ForeignKey("datasets.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("dataset.datasets.id", ondelete="SET NULL"), nullable=True,
         comment="创建出的数据集ID（关联 datasets.id 主键）",
     )
 
@@ -472,12 +473,12 @@ class DatasetShareRecord(Base):
         CheckConstraint(
             sql_in("permission", SHARE_PERMISSIONS), name="ck_dataset_shares_permission"
         ),
-        {"comment": "人工数据集分享链接表"},
+        {"schema": "dataset", "comment": "人工数据集分享链接表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="分享ID")
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("datasets.id", ondelete="CASCADE"), index=True,
+        ForeignKey("dataset.datasets.id", ondelete="CASCADE"), index=True,
         comment="数据集ID（关联 datasets.id 主键）",
     )
     token_hash: Mapped[str] = mapped_column(String(64), comment="令牌 SHA-256，公开接口的查找键")
@@ -487,7 +488,7 @@ class DatasetShareRecord(Base):
     permission: Mapped[str] = mapped_column(String(8), comment="权限：view / edit")
     label: Mapped[str] = mapped_column(String(200), default="", server_default="", comment="备注")
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )
     expires_at: Mapped[datetime | None] = mapped_column(
@@ -514,16 +515,16 @@ class DatasetShareChangeRecord(Base):
         CheckConstraint(
             sql_in("status", SHARE_CHANGE_STATUSES), name="ck_dataset_share_changes_status"
         ),
-        {"comment": "人工数据集外部修改表"},
+        {"schema": "dataset", "comment": "人工数据集外部修改表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="变更ID")
     share_id: Mapped[int] = mapped_column(
-        ForeignKey("dataset_shares.id", ondelete="CASCADE"),
+        ForeignKey("dataset.dataset_shares.id", ondelete="CASCADE"),
         comment="来源分享ID（关联 dataset_shares.id 主键）",
     )
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("datasets.id", ondelete="CASCADE"), comment="数据集ID（关联 datasets.id 主键）"
+        ForeignKey("dataset.datasets.id", ondelete="CASCADE"), comment="数据集ID（关联 datasets.id 主键）"
     )
     base_version_no: Mapped[int] = mapped_column(Integer, comment="提交时看到的版本号")
     edits: Mapped[dict[str, Any]] = mapped_column(
@@ -540,7 +541,7 @@ class DatasetShareChangeRecord(Base):
         Text, default="", server_default="", comment="审批意见"
     )
     reviewed_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="审批人用户ID（关联 users.id 主键）",
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(
@@ -557,15 +558,15 @@ class DatasetReviewEditRecord(Base):
     __tablename__ = "dataset_review_edits"
     __table_args__ = (
         Index("ix_dataset_review_edits_version", "dataset_version_id", "id"),
-        {"comment": "成品数据集审核行级修正表"},
+        {"schema": "dataset", "comment": "成品数据集审核行级修正表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="修正ID")
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("datasets.id", ondelete="CASCADE"), comment="数据集ID（关联 datasets.id 主键）"
+        ForeignKey("dataset.datasets.id", ondelete="CASCADE"), comment="数据集ID（关联 datasets.id 主键）"
     )
     dataset_version_id: Mapped[int] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="CASCADE"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="CASCADE"),
         comment="审核的版本ID（关联 dataset_versions.id 主键，即审核ID）",
     )
     row_pk: Mapped[str] = mapped_column(Text, comment="行主键：单主键为值本身，复合主键为紧凑 JSON 数组")
@@ -573,7 +574,7 @@ class DatasetReviewEditRecord(Base):
     old_value: Mapped[str | None] = mapped_column(Text, nullable=True, comment="客户端看到的原值")
     new_value: Mapped[str | None] = mapped_column(Text, nullable=True, comment="新值")
     edited_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="修改人用户ID（关联 users.id 主键）",
     )
 
@@ -587,18 +588,19 @@ class DatasetMigrationJobRecord(Base):
         CheckConstraint(
             sql_in("status", MIGRATION_JOB_STATUSES), name="ck_dataset_migration_jobs_status"
         ),
-        {"comment": "成品数据集迁移任务表"},
+        {"schema": "dataset", "comment": "成品数据集迁移任务表"},
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="任务ID（uuid4）")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), comment="所属工作区ID（关联 workspaces.id 主键）"
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     owner_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), comment="提交人用户ID（关联 users.id 主键）"
+        ForeignKey("organization.users.id", ondelete="CASCADE"), comment="提交人用户ID（关联 users.id 主键）"
     )
     source_dataset_id: Mapped[int | None] = mapped_column(
-        ForeignKey("datasets.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("dataset.datasets.id", ondelete="SET NULL"), nullable=True,
         comment="源成品数据集ID（关联 datasets.id 主键）",
     )
     source_dataset_name: Mapped[str] = mapped_column(String(200), comment="源成品数据集名称")
@@ -613,7 +615,7 @@ class DatasetMigrationJobRecord(Base):
         comment="完成后的副本摘要",
     )
     dataset_id: Mapped[int | None] = mapped_column(
-        ForeignKey("datasets.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("dataset.datasets.id", ondelete="SET NULL"), nullable=True,
         comment="生成的人工数据集ID（关联 datasets.id 主键）",
     )
 
@@ -624,12 +626,12 @@ class PipelineVersionRecord(Base):
     __tablename__ = "pipeline_versions"
     __table_args__ = (
         Index("uq_pipeline_versions_pipeline_version", "pipeline_id", "version", unique=True),
-        {"comment": "流水线发布快照表"},
+        {"schema": "pipeline", "comment": "流水线发布快照表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="快照ID")
     pipeline_id: Mapped[int] = mapped_column(
-        ForeignKey("pipelines.id", ondelete="CASCADE"), comment="流水线ID（关联 pipelines.id 主键）"
+        ForeignKey("pipeline.pipelines.id", ondelete="CASCADE"), comment="流水线ID（关联 pipelines.id 主键）"
     )
     version: Mapped[int] = mapped_column(Integer, comment="发布版本号")
     definition: Mapped[dict[str, Any]] = mapped_column(
@@ -639,7 +641,7 @@ class PipelineVersionRecord(Base):
         MutableList.as_mutable(json_type()), comment="发布时的字段契约"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="发布人用户ID（关联 users.id 主键）",
     )
 
@@ -657,15 +659,15 @@ class PipelineRunRecord(Base):
             f"trigger_type IS NULL OR {sql_in('trigger_type', PIPELINE_TRIGGER_TYPES)}",
             name="ck_pipeline_runs_trigger_type",
         ),
-        {"comment": "流水线运行记录表"},
+        {"schema": "pipeline", "comment": "流水线运行记录表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="运行ID")
     pipeline_id: Mapped[int] = mapped_column(
-        ForeignKey("pipelines.id", ondelete="CASCADE"), comment="流水线ID（关联 pipelines.id 主键）"
+        ForeignKey("pipeline.pipelines.id", ondelete="CASCADE"), comment="流水线ID（关联 pipelines.id 主键）"
     )
     task_id: Mapped[int | None] = mapped_column(
-        ForeignKey("pipeline_tasks.id", ondelete="SET NULL"),
+        ForeignKey("pipeline.pipeline_tasks.id", ondelete="SET NULL"),
         nullable=True,
         comment="触发它的数据任务ID（关联 pipeline_tasks.id 主键），任务删除后置空",
     )
@@ -690,7 +692,7 @@ class PipelineRunRecord(Base):
     )
     error_log: Mapped[str | None] = mapped_column(Text, nullable=True, comment="错误日志")
     dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="SET NULL"),
         nullable=True,
         comment="产出的数据集版本ID（关联 dataset_versions.id 主键）",
     )
@@ -704,12 +706,12 @@ class PipelineScriptVersionRecord(Base):
         Index(
             "uq_pipeline_script_versions_pipeline_no", "pipeline_id", "version_no", unique=True
         ),
-        {"comment": "流水线脚本版本表"},
+        {"schema": "pipeline", "comment": "流水线脚本版本表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="脚本版本ID")
     pipeline_id: Mapped[int] = mapped_column(
-        ForeignKey("pipelines.id", ondelete="CASCADE"), comment="流水线ID（关联 pipelines.id 主键）"
+        ForeignKey("pipeline.pipelines.id", ondelete="CASCADE"), comment="流水线ID（关联 pipelines.id 主键）"
     )
     version_no: Mapped[int] = mapped_column(Integer, comment="版本号，从 1 开始")
     script: Mapped[str] = mapped_column(Text, comment="脚本全文")
@@ -724,7 +726,7 @@ class PipelineScriptVersionRecord(Base):
         Integer, default=0, server_default="0", comment="复验执行耗时（毫秒）"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="保存人用户ID（关联 users.id 主键）",
     )
 
@@ -749,15 +751,16 @@ class PipelineFileAssetRecord(Base):
         CheckConstraint(
             sql_in("status", FILE_ASSET_STATUSES), name="ck_pipeline_file_assets_status"
         ),
-        {"comment": "流水线文件资产表"},
+        {"schema": "pipeline", "comment": "流水线文件资产表"},
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="资产ID（uuid4）")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), comment="所属工作区ID（关联 workspaces.id 主键）"
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     pipeline_id: Mapped[int | None] = mapped_column(
-        ForeignKey("pipelines.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("pipeline.pipelines.id", ondelete="SET NULL"), nullable=True,
         comment="流水线ID（关联 pipelines.id 主键）",
     )
     workflow_id: Mapped[str] = mapped_column(String(100), comment="n8n 工作流ID")
@@ -766,11 +769,11 @@ class PipelineFileAssetRecord(Base):
         comment="执行ID，task-run-<id> 关联 pipeline_runs.id 主键，试运行使用临时 UUID",
     )
     owner_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="触发执行的用户ID（关联 users.id 主键）",
     )
     dataset_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dataset_versions.id", ondelete="CASCADE"),
+        ForeignKey("dataset.dataset_versions.id", ondelete="CASCADE"),
         nullable=True,
         comment="提交后关联的数据集版本ID（关联 dataset_versions.id 主键）",
     )
@@ -817,15 +820,17 @@ class PipelineTaskRecord(Base):
             sql_in("schedule_type", TASK_SCHEDULE_TYPES), name="ck_pipeline_tasks_schedule_type"
         ),
         CheckConstraint(sql_in("status", TASK_STATUSES), name="ck_pipeline_tasks_status"),
-        {"comment": "数据任务表"},
+        {"schema": "pipeline", "comment": "数据任务表"},
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="任务ID")
     workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"), comment="所属工作区ID（关联 workspaces.id 主键）"
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
+        comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     pipeline_id: Mapped[int] = mapped_column(
-        ForeignKey("pipelines.id", ondelete="RESTRICT"), comment="调度的流水线ID（关联 pipelines.id 主键）"
+        ForeignKey("pipeline.pipelines.id", ondelete="RESTRICT"),
+        comment="调度的流水线ID（关联 pipelines.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(200), comment="任务名称")
     description: Mapped[str] = mapped_column(Text, default="", server_default="", comment="任务描述")
@@ -878,6 +883,6 @@ class PipelineTaskRecord(Base):
         Text, default="", server_default="", comment="最近一次运行的错误"
     )
     created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+        ForeignKey("organization.users.id", ondelete="SET NULL"), nullable=True,
         comment="创建者用户ID（关联 users.id 主键）",
     )

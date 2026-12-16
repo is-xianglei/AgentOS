@@ -18,8 +18,9 @@ from harness.domain.tool import ToolCaller
 from interaction.models import RuntimeSuspensionRecord
 from runtime import execution
 from runtime.lead import turn_failure_info
-from session.models import SessionRecord
+from session.models import SessionRecord, SessionTurnRecord
 from session.service import SessionService, successor_turn_id
+from team.models import TeamActivationRecord
 from tools.models import ToolCallRecord
 from user.models import UserRecord
 from workspace.service import WorkspaceService
@@ -48,6 +49,17 @@ async def sessions(
     )
     monkeypatch.setattr(execution, "AsyncSessionLocal", sessions)
     return sessions
+
+
+async def test_runtime_offset_reservations(sessions: async_sessionmaker[AsyncSession]) -> None:
+    """切换执行实例后从已预留的上限继续，轮次和队友激活各自计数。"""
+    run_id = uuid4()
+    first = execution._DatabaseOffsetSource(SessionTurnRecord, run_id)
+    assert await first.take() == 1
+    resumed = execution._DatabaseOffsetSource(SessionTurnRecord, run_id)
+    assert await resumed.take() == execution.OFFSET_RESERVATION + 1
+    activation = execution._DatabaseOffsetSource(TeamActivationRecord, run_id)
+    assert await activation.take() == 1
 
 
 @pytest.fixture

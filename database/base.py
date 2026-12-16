@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, false, func
+from sqlalchemy import Boolean, DateTime, MetaData, false, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -25,6 +25,9 @@ class Base(DeclarativeBase):
 
     sort_order 取 100 起，让这四列排在各表自有列之后；软删除的读过滤见 database/engine.py。
     """
+
+    # 默认 column_0_label 会带上 schema 前缀，沿用迁移前的索引名以免误判为重建。
+    metadata = MetaData(naming_convention={"ix": "ix_%(table_name)s_%(column_0_name)s"})
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
