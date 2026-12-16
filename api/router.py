@@ -4,6 +4,7 @@ from agent import api as agent_api
 from application import api as application_api
 from artifact import api as artifact_api
 from auth import api as auth_api
+from authorization import api as authorization_api
 from dataset import api as dataset_api
 from dataset.assets import api as asset_api
 from dataset.pipeline import api as pipeline_api
@@ -31,6 +32,7 @@ from workflow import api as workflow_api
 from workspace import api as workspace_api
 
 api_router = APIRouter(prefix="/api")
+api_router.include_router(authorization_api.router, tags=["authorization"])
 api_router.include_router(model_service_api.router, prefix="/models", tags=["models"])
 api_router.include_router(agent_api.router, prefix="/agents", tags=["agents"])
 api_router.include_router(application_api.router, prefix="/applications", tags=["applications"])

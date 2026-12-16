@@ -11,6 +11,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.errors import AgentException
 from harness.domain.tool import (
     PydanticTool,
@@ -29,9 +31,10 @@ _PROFILES: frozenset[ToolProfile] = frozenset({"user_agent", "workflow_node", "d
 _MAX_ROWS = 50
 
 
-def _workspace(ctx: ToolContext) -> int:
-    if ctx.workspace_id is None:
-        raise AgentException.message("本体工具需要在工作区内的会话里使用")
+async def _authorize_workspace(ctx: ToolContext, permission: Permission) -> int:
+    if ctx.workspace_id is None or ctx.user_id is None:
+        raise AgentException.message("本体工具需要可信用户与工作区")
+    await AuthorizationService(ctx.require_db()).require(ctx.workspace_id, ctx.user_id, permission)
     return ctx.workspace_id
 
 
@@ -66,8 +69,9 @@ class OntologyListTool(PydanticTool):
     )
 
     async def run(self, args: OntologyListInput, ctx: ToolContext) -> str:
+        workspace_id = await _authorize_workspace(ctx, Permission.ONTOLOGY_READ)
         page = await OntologyService(ctx.require_db()).list_page(
-            _workspace(ctx), name=args.name, domain=None, page=1, page_size=100
+            workspace_id, name=args.name, domain=None, page=1, page_size=100
         )
         items = [
             {
@@ -107,8 +111,9 @@ class OntologyDescribeTool(PydanticTool):
     )
 
     async def run(self, args: OntologyDescribeInput, ctx: ToolContext) -> str:
+        workspace_id = await _authorize_workspace(ctx, Permission.ONTOLOGY_READ)
         service = OntologyService(ctx.require_db())
-        ontology = await service.get_ontology(_workspace(ctx), args.ontology_id)
+        ontology = await service.get_ontology(workspace_id, args.ontology_id)
         version = await service.effective_version(ontology)
         data = snap.normalize_snapshot(version.snapshot if version else None)
         payload = {
@@ -200,8 +205,9 @@ class OntologyQueryTool(PydanticTool):
     )
 
     async def run(self, args: OntologyQueryInput, ctx: ToolContext) -> str:
+        workspace_id = await _authorize_workspace(ctx, Permission.ONTOLOGY_READ)
         runtime = OntologyRuntimeService(ctx.require_db())
-        ontology = await runtime.ontologies.get_ontology(_workspace(ctx), args.ontology_id)
+        ontology = await runtime.ontologies.get_ontology(workspace_id, args.ontology_id)
         release = await runtime.ontologies.require_release(ontology)
         data = snap.normalize_snapshot(release.snapshot)
         if args.instance_id:
@@ -260,14 +266,15 @@ class OntologyRunActionTool(PydanticTool):
     )
 
     async def run(self, args: OntologyRunActionInput, ctx: ToolContext) -> str:
+        workspace_id = await _authorize_workspace(ctx, Permission.ONTOLOGY_EXECUTE)
         governance = GovernanceService(ctx.require_db())
-        ontology = await governance.ontologies.get_ontology(_workspace(ctx), args.ontology_id)
+        ontology = await governance.ontologies.get_ontology(workspace_id, args.ontology_id)
         release = await governance.ontologies.require_release(ontology)
         action = _resolve(snap.normalize_snapshot(release.snapshot)["actions"], args.action)
         if action is None:
             raise AgentException.message(f"动作 {args.action} 不存在，可先调用 OntologyDescribe")
         outcome = await governance.run_action(
-            _workspace(ctx),
+            workspace_id,
             ontology.id,
             str(action.get("id")),
             args.target_instance_id,
@@ -319,7 +326,14 @@ class OntologySentinelTool(PydanticTool):
 
     async def run(self, args: OntologySentinelInput, ctx: ToolContext) -> str:
         governance = GovernanceService(ctx.require_db())
-        workspace_id = _workspace(ctx)
+        permissions = {
+            "list": Permission.ONTOLOGY_READ,
+            "save": Permission.ONTOLOGY_WRITE,
+            "trial": Permission.ONTOLOGY_EXECUTE,
+            "enable": Permission.ONTOLOGY_MANAGE,
+            "disable": Permission.ONTOLOGY_MANAGE,
+        }
+        workspace_id = await _authorize_workspace(ctx, permissions[args.operation])
         if args.operation == "list":
             ontology = await governance.ontologies.get_ontology(workspace_id, args.ontology_id)
             return json.dumps(
@@ -385,9 +399,10 @@ class OntologySemanticWriteTool(PydanticTool):
     )
 
     async def run(self, args: OntologySemanticWriteInput, ctx: ToolContext) -> str:
+        workspace_id = await _authorize_workspace(ctx, Permission.ONTOLOGY_WRITE)
         result = await write_semantic(
             ctx.require_db(),
-            _workspace(ctx),
+            workspace_id,
             args.ontology_id,
             args.version_id,
             args.document_title,

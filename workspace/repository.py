@@ -107,7 +107,6 @@ class WorkspaceMemberRepository:
         invited_by: int | None = None,
         invited_at: datetime | None = None,
         joined_at: datetime | None = None,
-        role: str = "member",
         department_id: int | None = None,
         job_title: str | None = None,
     ) -> WorkspaceMemberRecord:
@@ -124,7 +123,6 @@ class WorkspaceMemberRepository:
             existing.invited_by = invited_by
             existing.invited_at = invited_at
             existing.joined_at = joined_at
-            existing.role = role
             existing.department_id = department_id
             existing.job_title = job_title
             existing.is_deleted = False
@@ -139,7 +137,6 @@ class WorkspaceMemberRepository:
             invited_by=invited_by,
             invited_at=invited_at,
             joined_at=joined_at,
-            role=role,
             department_id=department_id,
             job_title=job_title,
         )

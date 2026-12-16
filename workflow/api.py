@@ -68,7 +68,7 @@ async def list_workflows(
     response_model=ApiResponse[list[WorkflowModeInfo]],
     dependencies=[Depends(get_current_active_user)],
 )
-async def list_workflow_modes(request: Request):
+async def list_workflow_modes(request: Request, workspace_id: CurrentWorkspaceId):
     modes = [
         WorkflowModeInfo(mode=meta.mode, name=meta.name, description=meta.description)
         for meta in WorkflowService.list_modes()

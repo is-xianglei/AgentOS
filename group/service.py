@@ -5,6 +5,9 @@ from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from core.errors import AgentException
 from database.integrity import unique_conflicts
 from group.models import GroupMemberRecord, GroupRecord
@@ -22,6 +25,7 @@ MEMBER_INDEX = "ix_group_members_group_user"
 class GroupService:
     def __init__(self, db: AsyncSession):
         self.db = db
+        self.authz = AuthorizationService(db)
         self.repo = GroupRepository(db)
         self.member_repo = GroupMemberRepository(db)
         self.workspace_service = WorkspaceService(db)
@@ -77,11 +81,11 @@ class GroupService:
             workspace_id,
             actor_user_id,
         )
-        # 工作区 owner 能看到全部群组；其他成员看不到自己未加入的私有群组。
+        # 工作区群组管理员 能看到全部群组；其他成员看不到自己未加入的私有群组。
         return await self.repo.list_visible(
             workspace_id,
             actor_user_id,
-            include_private=workspace_member.role == "owner",
+            include_private=await self.authz.allows_member(workspace_id, workspace_member.id, Permission.GROUP_MANAGE),
             group_type=group_type,
             search=search,
         )
@@ -92,7 +96,7 @@ class GroupService:
         group_id: int,
         actor_user_id: int,
     ) -> GroupRecord:
-        """查看群组详情：私有群组仅对已加入的成员和工作区 owner 可见。"""
+        """查看群组详情：私有群组仅对已加入的成员和工作区群组管理员 可见。"""
         workspace_member = await self.workspace_service.require_active_membership(
             workspace_id,
             actor_user_id,
@@ -100,7 +104,7 @@ class GroupService:
         group = await self.require_active_group(workspace_id, group_id)
         if group.visibility != "private":
             return group
-        if workspace_member.role == "owner":
+        if await self.authz.allows_member(workspace_id, workspace_member.id, Permission.GROUP_MANAGE):
             return group
         # 待审批的申请（joined_at 为空）不算已加入。
         membership = await self.member_repo.get(group.id, actor_user_id)
@@ -115,7 +119,7 @@ class GroupService:
         actor_user_id: int,
         updates: dict[str, Any],
     ) -> GroupRecord:
-        """更新群组信息，仅群组 owner/admin 或工作区 owner 可操作。"""
+        """更新群组信息，仅群组 owner/admin 或工作区群组管理员 可操作。"""
         if not updates:
             raise AgentException.message("至少需要提供一个待更新字段")
         group, _, _ = await self._require_group_manager(
@@ -164,7 +168,7 @@ class GroupService:
         group_id: int,
         actor_user_id: int,
     ) -> None:
-        """删除群组，仅群组 owner 或工作区 owner 可操作；已停用的群组也允许删除。"""
+        """删除群组，仅群组 owner 或工作区群组管理员 可操作；已停用的群组也允许删除。"""
         group = await self.require_group(workspace_id, group_id)
         workspace_member = await self.workspace_service.require_active_membership(
             workspace_id,
@@ -176,8 +180,8 @@ class GroupService:
             and group_member.joined_at is not None
             and group_member.role == "owner"
         )
-        if workspace_member.role != "owner" and not is_group_owner:
-            raise AgentException.message("只有群组或工作区 owner 可以删除群组", status_code=403)
+        if not await self.authz.allows_member(workspace_id, workspace_member.id, Permission.GROUP_MANAGE) and not is_group_owner:
+            raise AgentException.message("只有群组或工作区群组管理员 可以删除群组", status_code=403)
         await self.repo.soft_delete(group)
 
     async def invite_member(
@@ -289,7 +293,7 @@ class GroupService:
             )
             if (
                 target.role == "admin"
-                and workspace_member.role != "owner"
+                and not await self.authz.allows_member(workspace_id, workspace_member.id, Permission.GROUP_MANAGE)
                 and actor_group_member is not None
                 and actor_group_member.role != "owner"
             ):
@@ -393,12 +397,10 @@ class GroupService:
         workspace_id: int,
         group_id: int,
         actor_user_id: int,
-        *,
-        workspace_role: str,
     ) -> list[int]:
         """按调用方已校验的工作区角色筛选可见群组中已加入的用户。"""
         return await self.member_repo.list_visible_member_user_ids(
-            workspace_id, group_id, actor_user_id, include_private=workspace_role == "owner"
+            workspace_id, group_id, actor_user_id, include_private=True
         )
 
     async def list_groups_for_active_member(
@@ -467,9 +469,9 @@ class GroupService:
         group_id: int,
         actor_user_id: int,
     ) -> tuple[GroupRecord, GroupMemberRecord | None, WorkspaceMemberRecord]:
-        """要求 actor 是工作区 owner，或已加入群组的 owner/admin。
+        """要求 actor 是工作区群组管理员，或已加入群组的 owner/admin。
 
-        工作区 owner 不必是群组成员，此时返回的群组成员记录可能为 None。
+        工作区群组管理员 不必是群组成员，此时返回的群组成员记录可能为 None。
         """
         group = await self.require_active_group(workspace_id, group_id)
         workspace_member = await self.workspace_service.require_active_membership(
@@ -477,7 +479,7 @@ class GroupService:
             actor_user_id,
         )
         group_member = await self.member_repo.get(group.id, actor_user_id)
-        if workspace_member.role == "owner":
+        if await self.authz.allows_member(workspace_id, workspace_member.id, Permission.GROUP_MANAGE):
             return group, group_member, workspace_member
         if (
             group_member is None
@@ -497,11 +499,11 @@ class GroupService:
             workspace_id,
             actor_user_id,
         )
-        if workspace_member.role == "owner":
+        if await self.authz.allows_member(workspace_id, workspace_member.id, Permission.GROUP_MANAGE):
             return
         group_member = await self.member_repo.get(group.id, actor_user_id)
         if group_member is None or group_member.joined_at is None or group_member.role != "owner":
-            raise AgentException.message("只有群组或工作区 owner 可以执行该操作", status_code=403)
+            raise AgentException.message("只有群组或工作区群组管理员 可以执行该操作", status_code=403)
 
 
 # ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------

@@ -3,7 +3,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
-# ===== 工作区相关 Schema =====
+from authorization.schemas import RoleSummary
 
 
 class WorkspaceCreateRequest(BaseModel):
@@ -42,10 +42,8 @@ class WorkspaceResponse(BaseModel):
     plan: str = Field(description="订阅计划")
     quotas: dict[str, Any] = Field(default_factory=dict, description="配额配置")
     settings: dict[str, Any] = Field(default_factory=dict, description="工作区设置")
-    membership_role: Literal["owner", "admin", "member"] | None = Field(
-        default=None,
-        description="当前用户在该工作区中的角色；仅我的工作区列表返回",
-    )
+    roles: list[RoleSummary] = Field(default_factory=list)
+    permission_codes: list[str] = Field(default_factory=list)
     created_at: datetime = Field(description="创建时间")
     updated_at: datetime = Field(description="更新时间")
 
@@ -57,18 +55,14 @@ class WorkspaceResponse(BaseModel):
 
 class WorkspaceMemberInviteRequest(BaseModel):
     email: EmailStr = Field(description="被邀请用户的邮箱")
-    role: Literal["admin", "member"] = Field(default="member", description="工作区角色")
-
-
-class WorkspaceMemberRoleUpdateRequest(BaseModel):
-    role: Literal["admin", "member"] = Field(description="新的工作区角色")
+    model_config = {"extra": "forbid"}
 
 
 class WorkspaceMemberResponse(BaseModel):
     id: int = Field(description="成员记录ID")
     workspace_id: int = Field(description="工作区ID")
     user_id: int = Field(description="用户ID")
-    role: str = Field(description="工作区角色")
+    roles: list[RoleSummary] = Field(default_factory=list)
     department_id: int | None = Field(default=None, description="所属部门ID")
     job_title: str | None = Field(default=None, description="职位/岗位")
     invited_by: int | None = Field(default=None, description="邀请人用户ID")
@@ -90,7 +84,7 @@ class WorkspaceMemberDetailResponse(BaseModel):
     email: str = Field(description="邮箱")
     full_name: str | None = Field(default=None, description="全名")
     avatar_url: str | None = Field(default=None, description="头像URL")
-    role: str = Field(description="工作区角色")
+    roles: list[RoleSummary] = Field(default_factory=list)
     department_id: int | None = Field(default=None, description="所属部门ID")
     job_title: str | None = Field(default=None, description="职位/岗位")
     invited_by: int | None = Field(default=None, description="邀请人用户ID")

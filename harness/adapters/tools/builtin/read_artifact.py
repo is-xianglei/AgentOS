@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field, model_validator
 from artifact import actions
 from artifact.reader import MarkItDownArtifactReader, ParsedArtifact
 from artifact.service import ArtifactService
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.errors import AgentException
 from harness.domain.tool import (
     ALL_PROFILES_AND_DELEGATE,
@@ -63,6 +65,7 @@ class ReadArtifactTool(PydanticTool):
         db = ctx.require_db()
         if ctx.workspace_id is None or ctx.user_id is None:
             raise AgentException.message("当前执行缺少可信用户或工作区上下文")
+        await AuthorizationService(db).require(ctx.workspace_id, ctx.user_id, Permission.ARTIFACT_READ)
         view = await ArtifactService(db).require_readable(
             args.file_id,
             ctx.workspace_id,

@@ -16,6 +16,8 @@ from application.context import (
     ApplicationDevelopmentState,
     load_development_context,
 )
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.errors import AgentException
 from harness.domain.tool import LEAD_ONLY, PydanticTool, ReplayPolicy, ToolContext, tool_policy
 from session.contexts import register_context_tools
@@ -133,13 +135,14 @@ def _write_archive(files: dict[str, bytes]) -> bytes:
 
 
 async def _source_files(
-    ctx: ToolContext,
+    ctx: ToolContext, permission: Permission = Permission.APPLICATION_READ,
 ) -> tuple[object, ApplicationDevelopmentState, dict[str, bytes]]:
     from application.service import ApplicationService
 
     db = ctx.require_db()
     if ctx.user_id is None or ctx.workspace_id is None:
         raise AgentException.message("应用开发工具缺少可信用户或工作区")
+    await AuthorizationService(db).require(ctx.workspace_id, ctx.user_id, permission)
     context, state = await load_development_context(db, ctx)
     source = await ApplicationService(db).get_development_source(
         ctx.workspace_id,
@@ -268,7 +271,7 @@ class ApplicationApplyFileChangesTool(PydanticTool):
             raise AgentException.message("至少提供一个文件修改或删除操作")
         if ctx.user_id is None or ctx.workspace_id is None:
             raise AgentException.message("应用开发工具缺少可信用户或工作区")
-        context, state, files = await _source_files(ctx)
+        context, state, files = await _source_files(ctx, Permission.APPLICATION_WRITE)
         changed_paths = [_checked_path(item.path, state.protected_files) for item in args.changes]
         deleted_paths = [_checked_path(path, state.protected_files) for path in args.delete_paths]
         all_paths = changed_paths + deleted_paths

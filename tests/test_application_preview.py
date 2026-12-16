@@ -398,10 +398,10 @@ async def test_resolve_preview_ticket_rechecks_user_membership_and_developer_acc
     )
     ticket, _ = preview.issue_preview_ticket(artifact, 3)
     authenticate = AsyncMock()
-    check_member = AsyncMock()
+    check_permission = AsyncMock()
     authorize = AsyncMock(return_value=artifact)
     monkeypatch.setattr("auth.service.authenticate", authenticate)
-    monkeypatch.setattr("workspace.service.check_active_member", check_member)
+    monkeypatch.setattr(preview.AuthorizationService, "require", check_permission)
     monkeypatch.setattr(preview, "authorize_preview_access", authorize)
     db = object()
 
@@ -409,11 +409,11 @@ async def test_resolve_preview_ticket_rechecks_user_membership_and_developer_acc
 
     assert resolved == artifact
     authenticate.assert_awaited_once_with(db, 3)
-    check_member.assert_awaited_once_with(db, 2, 3)
+    check_permission.assert_awaited_once_with(2, 3, preview.Permission.APPLICATION_READ)
     authorize.assert_awaited_once_with(db, 2, 3, 4, 5)
 
 
-async def test_resolve_preview_ticket_rejects_revoked_membership(
+async def test_resolve_preview_ticket_rejects_revoked_permission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(preview.settings, "jwt_secret_key", TEST_JWT_SECRET)
@@ -430,8 +430,9 @@ async def test_resolve_preview_ticket_rejects_revoked_membership(
     ticket, _ = preview.issue_preview_ticket(artifact, 3)
     monkeypatch.setattr("auth.service.authenticate", AsyncMock())
     monkeypatch.setattr(
-        "workspace.service.check_active_member",
-        AsyncMock(side_effect=AgentException.message("成员已移除", status_code=403)),
+        preview.AuthorizationService,
+        "require",
+        AsyncMock(side_effect=AgentException.message("权限已撤销", status_code=403)),
     )
     authorize = AsyncMock()
     monkeypatch.setattr(preview, "authorize_preview_access", authorize)

@@ -31,6 +31,7 @@ dependencies = [
     "xlrd>=2.0.2",
     "apscheduler>=3.11,<4",
     "markitdown[docx,pdf,pptx,xls,xlsx]>=0.1.10",
+    "casbin==1.43.0",
 ]
 
 [tool.pytest.ini_options]

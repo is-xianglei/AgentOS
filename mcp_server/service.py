@@ -3,7 +3,7 @@
 只处理数据库与业务规则，不做网络 I/O：探测由应用层 McpAdminService 经 McpServerConnector 完成。
 应用层的 McpServerRegistry、McpServerSource、McpOAuthStore 端口由 mcp_server/actions.py 实现，
 使用调用方提供的 AsyncSession 调用本服务。
-- 共享 server 只有工作区 owner / admin 能写；私有 server 只有 owner 本人能写，普通成员可以建私有 server；
+- 共享 server 需要共享管理权限；私有 server 只有 owner 本人能写，普通成员可以建私有 server；
 - 别人的私有 server 一律按不存在处理（404），列表里也看不到；
 - 凭证表只在需要凭证的方法里读，列表与详情不读它；
 - OAuth：客户端注册按 server 一行，token 按 (server, 用户) 一行，都只经本类读写；列表与详情只附带
@@ -19,6 +19,9 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 
 from core.config import settings
 from core.errors import AgentException
@@ -60,7 +63,6 @@ logger = logging.getLogger(__name__)
 # 每个 server 只有一条有效的 OAuth 客户端注册（部分唯一索引）：并发发起授权时按它识别后到的注册。
 OAUTH_CLIENT_INDEX = "uq_mcp_oauth_clients_active_server"
 
-_ADMIN_ROLES = frozenset({"owner", "admin"})
 
 
 def _server_not_found() -> AgentException:
@@ -203,12 +205,14 @@ class McpServerService:
     # ---------- 访问规则 ----------
 
     async def _is_admin(self, workspace_id: int, actor_user_id: int) -> bool:
-        """校验活跃成员身份，返回是否是工作区 owner / admin。"""
+        """校验活跃成员身份，返回是否拥有共享管理权限。"""
         member = await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             actor_user_id,
         )
-        return member.role in _ADMIN_ROLES
+        return await AuthorizationService(self.db).allows_member(
+            workspace_id, member.id, Permission.MCP_MANAGE
+        )
 
     @staticmethod
     def _visible(record: McpServerRecord, actor_user_id: int, *, is_admin: bool) -> bool:
@@ -317,7 +321,7 @@ class McpServerService:
         actor_user_id: int,
         draft: McpServerDraft,
     ) -> None:
-        """探测前的业务校验：共享 server 要 owner / admin；私有 server 要活跃成员且没超过每人上限；
+        """探测前的业务校验：共享 server 要共享管理权限；私有 server 要活跃成员且没超过每人上限；
         server_key 共享和私有一起算，已被占用时只说「已被占用」，不透露是谁。"""
         if draft.private:
             await WorkspaceService(self.db).require_active_membership(
@@ -326,10 +330,8 @@ class McpServerService:
             )
             await self._require_private_quota(workspace_id, actor_user_id)
         else:
-            await WorkspaceService(self.db).require_workspace_role(
-                workspace_id,
-                actor_user_id,
-                set(_ADMIN_ROLES),
+            await AuthorizationService(self.db).require(
+                workspace_id, actor_user_id, Permission.MCP_MANAGE
             )
         if await self.repo.key_taken(workspace_id, draft.server_key):
             raise _key_taken(draft.server_key)
@@ -367,10 +369,8 @@ class McpServerService:
             await self._require_private_quota(workspace_id, actor_user_id)
             owner_user_id = actor_user_id
         else:
-            await WorkspaceService(self.db).require_workspace_role(
-                workspace_id,
-                actor_user_id,
-                set(_ADMIN_ROLES),
+            await AuthorizationService(self.db).require(
+                workspace_id, actor_user_id, Permission.MCP_MANAGE
             )
         record = McpServerRecord(
             workspace_id=workspace_id,

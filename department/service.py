@@ -5,6 +5,9 @@ from typing import TypedDict
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+
 from core.errors import AgentException
 from department.models import DepartmentRecord
 from department.repository import DepartmentRepository
@@ -55,10 +58,8 @@ class DepartmentService:
         sort_order: int = 0,
         is_active: bool = True,
     ) -> DepartmentRecord:
-        await self.workspace_service.require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            {"owner", "admin"},
+        await AuthorizationService(self.db).require(
+            workspace_id, actor_user_id, Permission.DEPARTMENT_MANAGE
         )
         if parent_id is not None:
             # 父部门被并发删除且未提交时仍能读到它，新部门会挂在已删除部门下；
@@ -168,11 +169,9 @@ class DepartmentService:
         department_id: int,
         actor_user_id: int,
     ) -> None:
-        """软删除部门，仅 owner 可操作；只能删除没有子部门且没有成员的叶子部门。"""
-        await self.workspace_service.require_workspace_role(
-            workspace_id,
-            actor_user_id,
-            {"owner"},
+        """软删除部门，要求部门管理权限；只能删除没有子部门且没有成员的叶子部门。"""
+        await AuthorizationService(self.db).require(
+            workspace_id, actor_user_id, Permission.DEPARTMENT_MANAGE
         )
         # 并发建子部门或移入部门未提交时，叶子检查看不到新子部门，删除后它会挂在已删除部门下；
         # 与 create_department、update_department 共用部门树锁串行化，锁内再加载和检查。
@@ -248,9 +247,11 @@ class DepartmentService:
             if not target.is_active:
                 raise AgentException.message("不能向已停用部门分配成员")
 
-        # owner/admin 可任意调整；部门负责人只能在自己负责的部门之间调动成员，
+        # 有部门管理权限的成员可任意调整；部门负责人只能在自己负责的部门之间调动成员，
         # 成员原部门和目标部门（存在的那些）都必须由当前操作者负责。
-        if actor.role not in {"owner", "admin"}:
+        if not await AuthorizationService(self.db).allows_member(
+            workspace_id, actor.id, Permission.DEPARTMENT_MANAGE
+        ):
             managed_department_ids: set[int] = set()
             if member.department_id is not None:
                 managed_department_ids.add(member.department_id)
@@ -360,7 +361,9 @@ class DepartmentService:
             workspace_id,
             actor_user_id,
         )
-        if member.role in {"owner", "admin"} or department.manager_id == actor_user_id:
+        if department.manager_id == actor_user_id or await AuthorizationService(self.db).allows_member(
+            workspace_id, member.id, Permission.DEPARTMENT_MANAGE
+        ):
             return
         raise AgentException.message("无权管理该部门", status_code=403)
 
@@ -497,6 +500,7 @@ async def list_department_members(
         actor_user_id,
         include_descendants=include_descendants,
     )
+    roles = await AuthorizationService(db).member_roles([member.id for member, _ in members])
     response: list[DepartmentMemberResponse] = []
     for member, user in members:
         # 用户信息来自跨域返回的 dict[str, object]，可空字段只接受字符串。
@@ -515,7 +519,7 @@ async def list_department_members(
                 email=str(user["email"]),
                 full_name=full_name,
                 avatar_url=avatar_url,
-                role=member.role,
+                roles=roles.get(member.id, []),
                 department_id=member.department_id,
                 job_title=member.job_title,
                 joined_at=member.joined_at,

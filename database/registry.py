@@ -19,6 +19,12 @@ from application.models import (  # noqa: F401
     ApplicationVersionRecord,
 )
 from artifact.models import ArtifactRecord  # noqa: F401
+from authorization.models import (  # noqa: F401
+    PermissionRecord,
+    RolePermissionRecord,
+    RoleRecord,
+    WorkspaceMemberRoleRecord,
+)
 from dataset.models import (  # noqa: F401
     DatasetChangesetRecord,
     DatasetChangesetRowRecord,

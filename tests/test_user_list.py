@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth.actions import issue_tokens
 from auth.schemas import UserInfo
+from authorization.service import AuthorizationService
 from core.config import settings
 from database.engine import get_db
 from department.models import DepartmentRecord
@@ -59,12 +60,16 @@ async def directory(postgres: AsyncSession) -> UserListContext:
     joined_at = datetime.now(UTC)
     memberships = [
         WorkspaceMemberRecord(
-            workspace_id=workspace.id, user_id=user.id, role=role, joined_at=joined_at
+            workspace_id=workspace.id, user_id=user.id, joined_at=joined_at
         )
-        for user, role in ((owner, "owner"), (admin, "admin"), (member, "member"))
+        for user in (owner, admin, member)
     ]
     postgres.add_all(memberships)
     await postgres.flush()
+    authz = AuthorizationService(postgres)
+    await authz.initialize_admin(workspace.id, memberships[0].id, owner.id)
+    roles = await authz.list_roles(workspace.id, owner.id)
+    await authz.replace_member_roles(workspace.id, memberships[1].id, owner.id, [roles[0].id])
     return UserListContext(workspace.id, other_workspace.id, owner, admin, member)
 
 
@@ -101,6 +106,11 @@ async def test_username_substring_and_exact_phone(
     deleted.is_deleted = True
     await postgres.flush()
     headers = auth_headers(directory.admin, directory.workspace_id)
+    outside = await user_client.get(USERS_PATH, params={"phone": phone}, headers=headers)
+    assert response_user_ids(outside) == []
+    assert (await user_client.get(f"{USERS_PATH}/{alice.id}", headers=headers)).status_code == 404
+    directory.admin.is_platform_admin = True
+    await postgres.flush()
 
     search = await user_client.get(
         USERS_PATH, params={"username": f"{tag[12:].upper()}-a"}, headers=headers
@@ -208,8 +218,8 @@ async def test_department_and_group_filters_intersect_before_pagination(
     group.visibility = "private"
     await postgres.flush()
     filters = {"group_id": group.id}
-    hidden = await user_client.get(USERS_PATH, params=filters, headers=headers)
-    assert response_user_ids(hidden) == []
+    visible = await user_client.get(USERS_PATH, params=filters, headers=headers)
+    assert response_user_ids(visible) == [group_only.id, second.id, first.id]
     owner_headers = auth_headers(directory.owner, directory.workspace_id)
     visible = await user_client.get(USERS_PATH, params=filters, headers=owner_headers)
     assert response_user_ids(visible) == [group_only.id, second.id, first.id]

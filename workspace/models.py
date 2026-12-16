@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -85,10 +85,7 @@ class WorkspaceRecord(Base):
 class WorkspaceMemberRecord(Base):
     __tablename__ = "workspace_members"
     __table_args__ = (
-        CheckConstraint(
-            "role IN ('owner', 'admin', 'member')",
-            name="ck_workspace_members_role",
-        ),
+        UniqueConstraint("workspace_id", "id", name="uq_workspace_members_workspace_id"),
         Index("ix_workspace_members_workspace_user", "workspace_id", "user_id", unique=True),
         {"comment": "工作区成员关系表"},
     )
@@ -100,12 +97,6 @@ class WorkspaceMemberRecord(Base):
     )
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True, comment="用户ID（关联 users.id 主键）"
-    )
-    role: Mapped[str] = mapped_column(
-        String(32),
-        default="member",
-        index=True,
-        comment="工作区角色: owner/admin/member",
     )
     department_id: Mapped[int | None] = mapped_column(
         ForeignKey("departments.id", ondelete="SET NULL"),

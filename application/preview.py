@@ -16,6 +16,8 @@ import jwt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application.repository import ApplicationRepository
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core import object_storage
 from core.config import settings
 from core.errors import AgentException
@@ -275,13 +277,12 @@ def read_preview_ticket(ticket: str) -> PreviewTicket:
 async def resolve_preview_ticket(db: AsyncSession, ticket: str) -> PreviewArtifact:
     """每次静态文件请求都重查用户、工作区成员资格和应用开发权限。"""
     from auth import service as auth_service
-    from workspace import service as workspace_service
 
     claims = read_preview_ticket(ticket)
     try:
         await auth_service.authenticate(db, claims.user_id)
-        await workspace_service.check_active_member(
-            db, claims.workspace_id, claims.user_id
+        await AuthorizationService(db).require(
+            claims.workspace_id, claims.user_id, Permission.APPLICATION_READ
         )
         artifact = await authorize_preview_access(
             db,

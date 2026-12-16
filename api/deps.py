@@ -2,13 +2,16 @@
 
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import service as auth_scripts
 from auth.actions import access_token_workspace_id, read_access_token
 from auth.service import AuthenticatedUser
+from authorization.catalog import Permission
+from authorization.endpoints import required_permission
+from authorization.service import AuthorizationService
 from core.config import settings
 from core.errors import AgentException
 from database.engine import get_db
@@ -60,6 +63,7 @@ CurrentUser = Annotated[AuthenticatedUser, Depends(get_current_active_user)]
 
 
 async def get_current_workspace_id(
+    request: Request,
     credentials: SecurityCredentials,
     current_user: CurrentUser,
     db: DatabaseSession,
@@ -72,7 +76,12 @@ async def get_current_workspace_id(
 
     # 已认证但不再是该工作区的有效成员，按无权访问返回 403。
     try:
-        await workspace_scripts.check_active_member(db, workspace_id, current_user.id)
+        endpoint = request.scope["endpoint"]
+        permission = required_permission(endpoint.__module__, endpoint.__name__)
+        if permission is None:
+            await workspace_scripts.check_active_member(db, workspace_id, current_user.id)
+        else:
+            await AuthorizationService(db).require(workspace_id, current_user.id, permission)
     except AgentException as exc:
         raise AgentException.message(
             exc.message,
@@ -85,27 +94,10 @@ async def get_current_workspace_id(
 CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
 
 
-async def get_current_admin_role(
-    current_user: CurrentUser,
-    workspace_id: CurrentWorkspaceId,
-    db: DatabaseSession,
-) -> str:
-    """校验并返回当前用户在当前工作区的 owner 或 admin 角色。"""
-    return await workspace_scripts.check_workspace_role(
-        db,
-        workspace_id,
-        current_user.id,
-        frozenset({"owner", "admin"}),
-    )
-
-
-CurrentAdminRole = Annotated[str, Depends(get_current_admin_role)]
-
-
 async def get_current_admin_user(
-    current_user: CurrentUser,
-    _workspace_role: CurrentAdminRole,
+    current_user: CurrentUser, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ) -> AuthenticatedUser:
+    await AuthorizationService(db).require(workspace_id, current_user.id, Permission.ROLE_MANAGE)
     return current_user
 
 
@@ -167,7 +159,6 @@ async def get_mcp_admin_service(
 
 __all__ = [
     "CurrentAdmin",
-    "CurrentAdminRole",
     "CurrentUser",
     "CurrentWorkspaceId",
     "DatabaseSession",
@@ -175,7 +166,6 @@ __all__ = [
     "get_agent_service",
     "get_context_window_estimator",
     "get_current_active_user",
-    "get_current_admin_role",
     "get_current_admin_user",
     "get_current_platform_admin",
     "get_current_user",

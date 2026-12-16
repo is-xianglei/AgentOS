@@ -87,7 +87,7 @@ class UserService:
         *,
         workspace_id: int,
         actor_user_id: int,
-        workspace_role: str,
+        include_platform_directory: bool,
     ) -> list[UserRecord]:
         """按当前工作区的组织关系与用户资料筛选，再按用户 ID 倒序分页。"""
         from department.service import DepartmentService
@@ -102,13 +102,13 @@ class UserService:
         group_user_ids = None
         if query.group_id is not None:
             group_user_ids = await GroupService(self.db).list_visible_member_user_ids(
-                workspace_id, query.group_id, actor_user_id, workspace_role=workspace_role
+                workspace_id, query.group_id, actor_user_id
             )
             if not group_user_ids:
                 return []
 
         user_ids = None
-        if department_id is not None or group_user_ids is not None:
+        if not include_platform_directory or department_id is not None or group_user_ids is not None:
             user_ids = await WorkspaceService(self.db).list_active_member_user_ids(
                 workspace_id, department_id=department_id, candidate_user_ids=group_user_ids
             )
@@ -167,6 +167,9 @@ class UserService:
     async def delete_user(self, user_id: int) -> None:
         """删除用户（软删除）"""
         user = await self.get_user(user_id)
+        from workspace.service import WorkspaceService
+
+        await WorkspaceService(self.db).ensure_user_removable(user_id)
         await self.repo.delete(user)
 
     async def authenticate(self, username: str, password: str) -> UserRecord | None:
@@ -215,15 +218,26 @@ async def list_users(
     *,
     workspace_id: int,
     actor_user_id: int,
-    workspace_role: str,
+    include_platform_directory: bool,
 ) -> list[UserResponse]:
     users = await UserService(db).list_users(
-        query, workspace_id=workspace_id, actor_user_id=actor_user_id, workspace_role=workspace_role
+        query,
+        workspace_id=workspace_id,
+        actor_user_id=actor_user_id,
+        include_platform_directory=include_platform_directory,
     )
     return [UserResponse.model_validate(user) for user in users]
 
 
-async def read_user(db: AsyncSession, user_id: int) -> UserResponse:
+async def read_user(
+    db: AsyncSession, user_id: int, *, workspace_id: int | None
+) -> UserResponse:
+    if workspace_id is not None:
+        from workspace.service import WorkspaceService
+
+        member = await WorkspaceService(db).get_membership(workspace_id, user_id)
+        if member is None:
+            raise AgentException.message("工作区成员不存在", status_code=404)
     return UserResponse.model_validate(await UserService(db).get_user(user_id))
 
 

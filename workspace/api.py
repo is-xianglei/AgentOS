@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, PlatformAdmin
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from workspace import service as workspace_scripts
@@ -9,7 +9,6 @@ from workspace.schemas import (
     WorkspaceMemberDetailResponse,
     WorkspaceMemberInviteRequest,
     WorkspaceMemberResponse,
-    WorkspaceMemberRoleUpdateRequest,
     WorkspaceResponse,
     WorkspaceUpdateRequest,
 )
@@ -27,7 +26,7 @@ def _require_path_workspace(workspace_id: int, current_workspace_id: int) -> Non
 async def create_workspace(
     payload: WorkspaceCreateRequest,
     request: Request,
-    current_user: CurrentUser,
+    current_user: PlatformAdmin,
     *, db: DatabaseSession,
 ):
     workspace = await workspace_scripts.create_workspace(db, current_user.id, payload)
@@ -138,7 +137,6 @@ async def invite_member(
         workspace_id,
         current_user.id,
         str(payload.email),
-        payload.role,
     )
     return ok(member, request)
 
@@ -155,31 +153,6 @@ async def accept_invite(
     *, db: DatabaseSession,
 ):
     member = await workspace_scripts.accept_invite(db, workspace_id, current_user.id)
-    return ok(member, request)
-
-
-@router.patch(
-    "/{workspace_id}/members/{user_id}/role",
-    summary="更新工作区成员角色",
-    response_model=ApiResponse[WorkspaceMemberResponse],
-)
-async def update_member_role(
-    workspace_id: int,
-    user_id: int,
-    payload: WorkspaceMemberRoleUpdateRequest,
-    request: Request,
-    current_user: CurrentUser,
-    current_workspace_id: CurrentWorkspaceId,
-    *, db: DatabaseSession,
-):
-    _require_path_workspace(workspace_id, current_workspace_id)
-    member = await workspace_scripts.update_member_role(
-        db,
-        workspace_id,
-        user_id,
-        payload.role,
-        current_user.id,
-    )
     return ok(member, request)
 
 
