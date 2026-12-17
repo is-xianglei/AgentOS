@@ -1,6 +1,6 @@
 {
   "template_name": "react-vite",
-  "version_number": "1.0.0",
+  "version_number": "1.0.1",
   "runtime_sdk_version": "1.0.0",
   "toolchain": {
     "node": "24.24.0",

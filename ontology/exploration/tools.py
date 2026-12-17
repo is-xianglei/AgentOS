@@ -11,7 +11,7 @@ import json
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
@@ -23,6 +23,7 @@ from harness.domain.tool import (
     ToolContext,
     tool_policy,
 )
+from ontology.errors import ontology_error
 from ontology.exploration import EXPLORATION_KIND
 from ontology.exploration import canvas as canvas_ops
 from ontology.exploration import diagrams as diagram_ops
@@ -60,8 +61,9 @@ class GetCanvasInput(BaseModel):
     nested_field: str | None = Field(
         default=None,
         description=(
-            "子项：objects.attributes / relations、actors.attributes、behaviors.inputs、"
-            "processes.steps / branches / metrics"
+            "仅传字段名并同时指定 kind，例如 kind=objects、nested_field=relations。"
+            "objects 支持 attributes、relations，actors 支持 attributes，behaviors 支持 inputs，"
+            "processes 支持 steps、branches、metrics"
         ),
     )
     offset: int = Field(default=0, ge=0, description="分页偏移")
@@ -73,6 +75,8 @@ class GetCanvasElementsTool(PydanticTool):
     description = (
         "读取业务画布的权威内容。大画布请按 kind、fields 或 nested_field 投影分页读取；"
         "返回 canvas_version，写回时作为 expected_canvas_version。"
+        "混合类别结果用 canvas_kind 标记类别，主体和规则的 kind 仍是业务字段。"
+        "canvas_kind、element_id、element_name 是只读标记，写入时只传要修改的字段。"
     )
     input_model = GetCanvasInput
     policy = tool_policy(
@@ -100,25 +104,47 @@ class GetCanvasElementsTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class UpsertElementsInput(BaseModel):
-    kind: str = Field(description="画布类别：objects / actors / behaviors / events / rules / scenarios / processes")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    kind: str = Field(
+        description="画布类别。elements 中的字段取决于 kind",
+        json_schema_extra={"enum": list(canvas_ops.CANVAS_KINDS)},
+    )
     elements: list[dict[str, Any]] = Field(
-        min_length=1, description="要写入的元素；按 id、其次 name 匹配已有元素，只合并本次提供的字段"
+        min_length=1,
+        description="新增时提供 name；更新时按 id 或已有 name 匹配，只合并本次提供的字段",
     )
     expected_canvas_version: int | None = Field(
         default=None,
         description="读取时的 canvas_version；同一回合内连续写入可省略",
     )
 
+    @field_validator("kind")
+    @classmethod
+    def _validate_kind(cls, kind: str) -> str:
+        if kind not in canvas_ops.CANVAS_KINDS:
+            raise ValueError(f"画布类别必须是 {' / '.join(canvas_ops.CANVAS_KINDS)}")
+        return kind
+
+    @model_validator(mode="after")
+    def _validate_patches(self) -> UpsertElementsInput:
+        # 审核与执行各自经过本模型，防止 PreToolUse 改写后的补丁绕过锁前校验。
+        canvas_ops.validate_element_patches(self.kind, self.elements)
+        return self
+
 
 class UpsertElementsTool(PydanticTool):
     name = "upsert_elements"
     description = (
-        "增量写入业务画布元素。按 id 或 name 匹配已有元素，只合并提供的字段；"
-        "子项（属性 / 关系 / 步骤等）按 id、自然键合并，显式传 [] 才清空，删除单个子项用 {id, _delete: true}。"
-        "objects.attributes、actors.attributes 和 behaviors.inputs 都使用字段对象，示例："
+        "增量写入业务画布元素。新增时提供 name；更新时按 id 或已有 name 匹配，只合并提供的字段。"
+        "子项（属性 / 关系 / 步骤等）按 id、自然键合并，传 [] 清空，"
+        '删除子项传 {"id":1,"_delete":true}。'
+        "新增属性示例："
         '{"name":"customer_id","display_name":"客户编号","type_hint":"string","required":true}。'
-        "type_hint 可取 string / integer / decimal / boolean / date / datetime / enum。"
         "enum 类型用 enum 数组声明至少两个选项，notes 填业务约束。key_attribute 引用字段的英文 name。"
+        '对象关系示例：{"target":"material","name":"supplies","cardinality":"many-to-many"}。'
+        '流程步骤示例：{"seq":1,"name":"发起采购","actor":"buyer"}，'
+        "display_name 和 description 属于流程本身。"
     )
     input_model = UpsertElementsInput
     policy = tool_policy(
@@ -128,6 +154,25 @@ class UpsertElementsTool(PydanticTool):
         callable_profiles=ALL_PROFILES_AND_DELEGATE,
         replay=ReplayPolicy.SAFE,
     )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        schema = UpsertElementsInput.model_json_schema()
+        schema["properties"]["elements"]["items"] = {"type": "object"}
+        return schema | canvas_ops.element_patch_schema()
+
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            args = UpsertElementsInput.model_validate(arguments)
+        except ValidationError as exc:
+            errors = exc.errors(include_url=False, include_input=False, include_context=False)
+            details = {"errors": errors[:20], "error_count": len(errors)}
+            raise ontology_error(
+                "exploration_canvas_invalid",
+                "画布写入参数不合法，请按字段修正后重试",
+                details,
+            ) from exc
+        return args.model_dump(mode="json", exclude_none=True)
 
     async def run(self, args: UpsertElementsInput, ctx: ToolContext) -> str:
         db = ctx.require_db()

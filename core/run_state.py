@@ -66,7 +66,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Protocol
 
-from core.events import SUBAGENT_EVENT_TYPE
+from core.events import MODEL_ATTEMPT_DISCARDED, SUBAGENT_EVENT_TYPE
 
 
 @dataclass(frozen=True)
@@ -494,6 +494,17 @@ def _drop_after[L: _Lane](lane: L, watermark: int, start: int) -> L:
     return replace(lane, blocks=tuple(blocks))
 
 
+def _on_model_attempt_discarded(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    """撤回主线未落库的生成片段，保留同一执行中的子运行和其他事件。"""
+    watermark = event.get("watermark")
+    sequence = event.get("sequence")
+    if type(watermark) is not int or type(sequence) is not int:
+        return state
+    if _stale(state.context_usage_sequence, watermark, sequence):
+        state = replace(state, context_usage=None, context_usage_sequence=None)
+    return replace(state, main=_drop_after(state.main, watermark, sequence))
+
+
 def _close(run: SubRunState) -> SubRunState:
     """收口:只把 in_turn 置为 false,usage、stop_reason 与块保持原样。"""
     if not run.in_turn:
@@ -772,6 +783,7 @@ def _on_subagent_event(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
     "run_started": _on_run_started,
     "run_resumed": _on_run_resumed,
+    MODEL_ATTEMPT_DISCARDED: _on_model_attempt_discarded,
     "run_end": _on_run_end,
     "session_ready": _on_session_ready,
     "application_development_ready": _on_application_event,

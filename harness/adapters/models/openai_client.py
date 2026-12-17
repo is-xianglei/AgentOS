@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from functools import partial
+from math import isfinite
 from typing import Any, cast
 
 from openai import NOT_GIVEN, APIConnectionError, APIStatusError, AsyncOpenAI, OpenAIError
@@ -23,8 +24,10 @@ from harness.adapters.models.context_capacity import (
     openai_context_capacity,
 )
 from harness.adapters.models.context_usage import (
+    CountEndpointUnsupported,
     MeasureContext,
     RequestBody,
+    count_with_capability_cache,
     measure_breakdown,
     stream_with_measurements,
 )
@@ -39,6 +42,7 @@ from harness.app.ports import (
     ModelSettings,
     ModelStatusError,
     ModelStreamEvent,
+    ModelToolArgumentsError,
     ModelTurnResult,
 )
 from harness.domain.context import Context, PromptBlock, ToolSpec
@@ -58,6 +62,7 @@ from harness.domain.prompts.artifacts import DOCUMENT_ATTACHMENT, IMAGE_ATTACHME
 # 内容前缀显式下发。前缀刻意用方括号中文标记而非裸 "error:",避免与工具自身
 # 输出的 "error: ..." 文本(如 subagent 的权限拒绝语)混淆。
 _TOOL_ERROR_PREFIX = "[工具执行失败] "
+_MISSING_TOOL_ARGUMENTS = object()
 
 
 def _encode_tool_calls(blocks: Sequence[ToolCall]) -> list[dict[str, Any]]:
@@ -126,6 +131,14 @@ def _map_usage(usage: dict[str, Any]) -> Usage:
     )
 
 
+def _parse_tool_json_number(number: str) -> float:
+    """拒绝非标准常量和超出浮点范围的值，避免无穷值进入消息持久化。"""
+    value = float(number)
+    if not isfinite(value):
+        raise ValueError("工具参数中的 JSON 数值超出有效范围")
+    return value
+
+
 @dataclass
 class _PendingToolCall:
     """Responses 流中正在累积的工具调用状态。"""
@@ -134,7 +147,13 @@ class _PendingToolCall:
     ref: int
     tool_id: str
     tool_name: str
-    args_buffer: str = ""
+    initial_arguments: object = _MISSING_TOOL_ARGUMENTS
+    delta_arguments: list[str] = field(default_factory=list)
+    invalid_delta: bool = False
+    arguments_done: object = _MISSING_TOOL_ARGUMENTS
+    output_item_arguments: object = _MISSING_TOOL_ARGUMENTS
+    terminal_arguments: object = _MISSING_TOOL_ARGUMENTS
+    status: str | None = None
 
 
 @dataclass
@@ -158,7 +177,8 @@ class _OpenAIResponsesAdapter:
     事件中累积,流耗尽后统一产出 TOOL_USE 与 TURN_RESULT。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, no_argument_tools: frozenset[str] = frozenset()) -> None:
+        self._no_argument_tools = no_argument_tools
         self._thinking: dict[int, _PendingThinking] = {}
         self._text_open = False
         self._text_parts: list[str] = []
@@ -344,6 +364,7 @@ class _OpenAIResponsesAdapter:
         pending, created = self._register_tool_call(item, event.get("output_index"))
         if not created:
             return []
+        pending.initial_arguments = item.get("arguments", _MISSING_TOOL_ARGUMENTS)
         return [
             ModelStreamEvent(
                 kind=ModelEventKind.BLOCK_START,
@@ -358,9 +379,10 @@ class _OpenAIResponsesAdapter:
         if item.get("type") != "function_call":
             return []
         pending, created = self._register_tool_call(item, event.get("output_index"))
-        arguments = item.get("arguments")
-        if isinstance(arguments, str):
-            pending.args_buffer = arguments
+        pending.output_item_arguments = item.get("arguments", _MISSING_TOOL_ARGUMENTS)
+        status = item.get("status")
+        if isinstance(status, str):
+            pending.status = status
         if not created:
             return []
         return [
@@ -414,9 +436,6 @@ class _OpenAIResponsesAdapter:
         )
         self._next_block_ref += 1
         self._tool_calls[output_index] = pending
-        arguments = item.get("arguments")
-        if isinstance(arguments, str):
-            pending.args_buffer = arguments
         return pending, True
 
     def _on_tool_arguments_delta(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
@@ -430,20 +449,21 @@ class _OpenAIResponsesAdapter:
             )
         delta = event.get("delta")
         if isinstance(delta, str):
-            pending.args_buffer += delta
+            pending.delta_arguments.append(delta)
+        else:
+            pending.invalid_delta = True
         return []
 
     def _on_tool_arguments_done(self, event: dict[str, Any]) -> list[ModelStreamEvent]:
-        """用 provider 给出的完整参数替换增量缓冲。"""
+        """单独保留参数终结事件，供终局缺少工具项时使用。"""
         output_index = event.get("output_index")
         pending = self._tool_calls.get(output_index) if type(output_index) is int else None
-        arguments = event.get("arguments")
-        if pending is None or not isinstance(arguments, str):
+        if pending is None:
             raise AgentException.message(
-                "Responses 工具参数终结事件缺少工具调用或完整参数",
+                "Responses 工具参数终结事件无法匹配已登记的工具调用",
                 {"output_index": output_index, "item_id": event.get("item_id")},
             )
-        pending.args_buffer = arguments
+        pending.arguments_done = event.get("arguments", _MISSING_TOOL_ARGUMENTS)
         return []
 
     def _on_terminal(
@@ -454,6 +474,16 @@ class _OpenAIResponsesAdapter:
     ) -> list[ModelStreamEvent]:
         """读取终局对象补齐增量遗漏,并收束文本、思考和工具调用。"""
         output = response.get("output") or []
+        details = response.get("incomplete_details") or {}
+        reason = details.get("reason") if incomplete else None
+        if reason == "content_filter":
+            has_terminal_tool = any(
+                isinstance(item, dict) and item.get("type") == "function_call"
+                for item in output
+            )
+            if self._tool_calls or has_terminal_tool:
+                raise AgentException.message("模型响应被内容过滤，工具调用未执行")
+
         events: list[ModelStreamEvent] = []
         for output_index, item in enumerate(output):
             if not isinstance(item, dict):
@@ -482,9 +512,10 @@ class _OpenAIResponsesAdapter:
                     events.extend(self._on_text_delta(text))
             elif item.get("type") == "function_call":
                 pending, created = self._register_tool_call(item, output_index)
-                arguments = item.get("arguments")
-                if isinstance(arguments, str):
-                    pending.args_buffer = arguments
+                pending.terminal_arguments = item.get("arguments", _MISSING_TOOL_ARGUMENTS)
+                status = item.get("status")
+                if isinstance(status, str):
+                    pending.status = status
                 if created:
                     events.append(
                         ModelStreamEvent(
@@ -498,14 +529,28 @@ class _OpenAIResponsesAdapter:
         if isinstance(usage, dict):
             self._usage = _map_usage(usage)
         if incomplete:
-            details = response.get("incomplete_details") or {}
-            reason = details.get("reason")
             self._stop_reason = {
                 "max_output_tokens": "length",
                 "content_filter": "content_filter",
             }.get(reason, reason or "incomplete")
         else:
             self._stop_reason = "tool_calls" if self._tool_calls else "stop"
+        # 整批工具参数解析成功后再产出调用事件，失败的批次没有可执行工具。
+        tool_calls: list[tuple[_PendingToolCall, ToolCall]] = []
+        for output_index in sorted(self._tool_calls):
+            pending = self._tool_calls[output_index]
+            try:
+                tool_input = self._parse_tool_input(pending, incomplete=incomplete)
+            except ModelToolArgumentsError as exc:
+                if not incomplete:
+                    raise
+                message = "模型响应未完整生成，工具调用未执行"
+                if reason == "max_output_tokens":
+                    message = "模型输出达到长度上限，工具调用未执行"
+                raise AgentException.message(message) from exc
+            call = ToolCall(id=pending.tool_id, tool_name=pending.tool_name, arguments=tool_input)
+            tool_calls.append((pending, call))
+
         self._finished = True
         events.extend(self._close_thinking())
         if self._text_open:
@@ -513,17 +558,13 @@ class _OpenAIResponsesAdapter:
             events.append(
                 ModelStreamEvent(kind=ModelEventKind.BLOCK_STOP, block_ref=self._text_ref)
             )
-        for output_index in sorted(self._tool_calls):
-            pending = self._tool_calls[output_index]
-            tool_input = self._parse_tool_input(pending)
-            self._finished_tool_calls.append(
-                ToolCall(id=pending.tool_id, tool_name=pending.tool_name, arguments=tool_input)
-            )
+        for pending, call in tool_calls:
+            self._finished_tool_calls.append(call)
             events.append(
                 ModelStreamEvent(
                     kind=ModelEventKind.TOOL_USE,
                     block_ref=pending.ref,
-                    tool=ToolInfo(id=pending.tool_id, name=pending.tool_name, input=tool_input),
+                    tool=ToolInfo(id=call.id, name=call.tool_name, input=call.arguments),
                 )
             )
         return events
@@ -579,18 +620,71 @@ class _OpenAIResponsesAdapter:
             status_code=response.get("status_code"),
         )
 
-    @staticmethod
-    def _parse_tool_input(pending: _PendingToolCall) -> dict[str, Any]:
-        """解析累积完整的工具入参 JSON;空串视为无参数调用。"""
-        if not pending.args_buffer:
-            return {}
-        try:
-            return json.loads(pending.args_buffer)
-        except json.JSONDecodeError as exc:
-            raise AgentException.message(
-                "工具调用入参 JSON 解析失败",
-                {"tool_name": pending.tool_name, "tool_call_id": pending.tool_id},
-            ) from exc
+    def _parse_tool_input(self, pending: _PendingToolCall, *, incomplete: bool) -> dict[str, Any]:
+        """优先采用终局的完整参数，只有来源缺失时才采用较早的事件。"""
+        terminal_source = "response.incomplete" if incomplete else "response.completed"
+        candidates = (
+            (terminal_source, pending.terminal_arguments),
+            ("response.output_item.done", pending.output_item_arguments),
+            ("response.function_call_arguments.done", pending.arguments_done),
+        )
+        for source, arguments in candidates:
+            if arguments is not _MISSING_TOOL_ARGUMENTS:
+                break
+        else:
+            arguments = pending.initial_arguments
+            if pending.invalid_delta:
+                source = "response.function_call_arguments.delta"
+                arguments = _MISSING_TOOL_ARGUMENTS
+            elif pending.delta_arguments:
+                source = "response.function_call_arguments.delta"
+                if arguments is _MISSING_TOOL_ARGUMENTS:
+                    arguments = ""
+                if isinstance(arguments, str):
+                    arguments += "".join(pending.delta_arguments)
+            elif arguments is not _MISSING_TOOL_ARGUMENTS:
+                source = "response.output_item.added"
+            else:
+                source = "missing"
+
+        if incomplete:
+            complete_item = pending.status == "completed"
+        else:
+            complete_item = pending.status not in {"in_progress", "incomplete"}
+        parse_error: ValueError | RecursionError | None = None
+        if complete_item and isinstance(arguments, str):
+            # 兼容无参数工具的空串，仍要求明确完成且各事件都没有参数内容。
+            if (
+                arguments == ""
+                and pending.tool_name in self._no_argument_tools
+                and source != "response.output_item.added"
+                and source != "response.function_call_arguments.delta"
+                and pending.initial_arguments in (_MISSING_TOOL_ARGUMENTS, "")
+                and not pending.invalid_delta
+                and not any(pending.delta_arguments)
+                and all(previous in (_MISSING_TOOL_ARGUMENTS, "") for _, previous in candidates)
+            ):
+                return {}
+            try:
+                value = json.loads(
+                    arguments,
+                    parse_constant=_parse_tool_json_number,
+                    parse_float=_parse_tool_json_number,
+                )
+            except (ValueError, RecursionError) as exc:
+                parse_error = exc
+            else:
+                if isinstance(value, dict):
+                    return value
+
+        error_position = parse_error.pos if isinstance(parse_error, json.JSONDecodeError) else None
+        raise ModelToolArgumentsError(
+            tool_name=pending.tool_name,
+            tool_call_id=pending.tool_id,
+            arguments_source=source,
+            error_position=error_position,
+            argument_length=len(arguments) if isinstance(arguments, str) else 0,
+        ) from parse_error
 
 
 class OpenAIClient(ModelClient):
@@ -1016,19 +1110,37 @@ class OpenAIClient(ModelClient):
             settings["extra_body"] = extra_body
         return settings
 
-    async def count_context_input(self, context: Context[None], settings: ModelSettings) -> int:
+    async def _count_response_input(
+        self, client: AsyncOpenAI, model_id: str, request: RequestBody,
+    ) -> int | None:
+        async def request_count(body: RequestBody) -> int:
+            try:
+                result = await client.responses.input_tokens.count(**body)
+            except APIStatusError as exc:
+                if exc.status_code in {404, 405, 501}:
+                    raise CountEndpointUnsupported() from exc
+                raise
+            return result.input_tokens
+
+        endpoint = (self.base_url, self.api_key)
+        return await count_with_capability_cache(endpoint, model_id, request, request_count)
+
+    async def count_context_input(
+        self, context: Context[None], settings: ModelSettings,
+    ) -> int | None:
         """独立统计完整的 Responses 输入，供非生成请求预览多模态用量。"""
+        model_id = settings.require_model_id()
+        effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
+        reasoning = self._responses_reasoning_kwargs(settings.effort)
+        count_settings = self._response_count_settings(model_id, reasoning)
+        request = {**count_settings, **self._encode_response_context(context)}
         async with AsyncOpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
             max_retries=0,
+            timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
         ) as client:
-            reasoning = self._responses_reasoning_kwargs(settings.effort)
-            options = self._response_count_settings(settings.require_model_id(), reasoning)
-            result = await client.responses.input_tokens.count(
-                **options, **self._encode_response_context(context),
-            )
-            return result.input_tokens
+            return await self._count_response_input(client, model_id, request)
 
     async def stream(
         self,
@@ -1070,21 +1182,18 @@ class OpenAIClient(ModelClient):
                     )
             count_client = client.with_options(max_retries=0)
             count_settings = self._response_count_settings(model_id, reasoning)
-
-            async def count(request: RequestBody) -> int | None:
-                result = await count_client.responses.input_tokens.count(**request)
-                return result.input_tokens
+            endpoint = (self.base_url, self.api_key)
+            count = partial(self._count_response_input, count_client, model_id)
 
             async def measure_input() -> ContextMeasurement | None:
                 tokens = await count({**count_settings, **model_input})
-                if type(tokens) is not int or tokens < 0:
+                if tokens is None:
                     return None
                 return ContextMeasurement(input_tokens=tokens)
 
             def encode_probe(input_context: Context[None]) -> RequestBody:
                 return {**count_settings, **self._encode_response_context(input_context)}
 
-            endpoint = (self.base_url, self.api_key)
             measurements: list[MeasureContext] = [
                 measure_input,
                 partial(measure_breakdown, context, endpoint, encode_probe, count),
@@ -1103,12 +1212,23 @@ class OpenAIClient(ModelClient):
     async def _stream_response(
         client: AsyncOpenAI, request_kwargs: RequestBody
     ) -> AsyncGenerator[ModelStreamEvent]:
-        adapter = _OpenAIResponsesAdapter()
+        no_argument_tools: set[str] = set()
+        for tool in request_kwargs.get("tools", ()):
+            schema = tool["parameters"]
+            if (
+                schema.get("type") == "object"
+                and schema.get("properties") == {}
+                and schema.get("additionalProperties") in (None, False)
+                and not schema.get("required")
+                and not schema.keys() & {"$ref", "allOf", "anyOf", "oneOf"}
+            ):
+                no_argument_tools.add(tool["name"])
+        adapter = _OpenAIResponsesAdapter(no_argument_tools=frozenset(no_argument_tools))
         try:
             async with await client.responses.create(**request_kwargs) as raw_stream:
                 async for event in raw_stream:
                     event_dict = (
-                        event.model_dump(mode="json", warnings=False)
+                        event.model_dump(mode="json", warnings=False, exclude_unset=True)
                         if hasattr(event, "model_dump")
                         else cast("dict[str, Any]", event)
                     )

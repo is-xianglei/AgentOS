@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
-from core.events import RunEvent
+from core.events import MODEL_ATTEMPT_DISCARDED, RunEvent
 from core.run_events import (
     START_CURSOR,
     STREAM_BLOCK_MS,
@@ -142,6 +142,11 @@ async def _tail(
             ):
                 # 跟随决定之后的下一次运行:挂起那次执行的 run_end 晚于决定写出,不是本次跟随的结尾
                 # 决定对应的下一次运行，其 run_end 不代表本次跟随结束。
+                continue
+            if event.get("type") == MODEL_ATTEMPT_DISCARDED:
+                snapshot = event.get("snapshot")
+                if isinstance(snapshot, dict):
+                    yield snapshot
                 continue
             yield event
             if event.get("type") == "run_end":

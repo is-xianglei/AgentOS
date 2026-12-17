@@ -115,6 +115,29 @@ class ModelStatusError(ModelCallError):
         super().__init__(message, sdk_error_type=sdk_error_type, status_code=status_code)
 
 
+class ModelToolArgumentsError(ModelCallError):
+    """已完成的模型响应包含无法执行的工具参数，尚未向运行时交付任何调用。"""
+
+    def __init__(
+        self,
+        *,
+        tool_name: str,
+        tool_call_id: str,
+        arguments_source: str,
+        error_position: int | None,
+        argument_length: int,
+    ) -> None:
+        super().__init__(
+            "模型返回的工具参数不是有效的 JSON 对象",
+            sdk_error_type="InvalidToolArguments",
+        )
+        self.tool_name = tool_name
+        self.tool_call_id = tool_call_id
+        self.arguments_source = arguments_source
+        self.error_position = error_position
+        self.argument_length = argument_length
+
+
 def error_type_name(exc: BaseException) -> str:
     """返回用于排障记录的异常类名:中立 LLM 异常取原始 SDK 类名,其余取自身类名。"""
     if isinstance(exc, ModelCallError):

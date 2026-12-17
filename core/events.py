@@ -620,6 +620,9 @@ RUN_END_STATUSES = frozenset(
 )
 
 
+MODEL_ATTEMPT_DISCARDED = "model_attempt_discarded"
+
+
 @dataclass
 class RunEvent:
     """一次执行的边界事件,扁平序列化,turn_id 是订阅方定位执行的唯一键。
@@ -647,6 +650,11 @@ class RunEvent:
     @classmethod
     def run_started(cls, turn_id: str, session_id: UUID) -> RunEvent:
         return cls(type="run_started", turn_id=turn_id, session_id=session_id)
+
+    @classmethod
+    def model_attempt_discarded(cls, turn_id: str, watermark: int) -> RunEvent:
+        """内部事件：撤回主线本次模型生成的内容，订阅方收到对应快照。"""
+        return cls(type=MODEL_ATTEMPT_DISCARDED, turn_id=turn_id, watermark=watermark)
 
     @classmethod
     def run_resumed(

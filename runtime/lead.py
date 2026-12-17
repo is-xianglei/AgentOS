@@ -30,6 +30,7 @@ from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
     ModelConnectionError,
     ModelStatusError,
+    ModelToolArgumentsError,
     ToolCallReviewer,
 )
 from harness.domain.budget import ToolCallBudget
@@ -81,6 +82,13 @@ def turn_failure_info(exc: Exception) -> ErrorInfo:
         return ErrorInfo(code="TURN_FAILED", message=exc.message, fatal=True)
     if isinstance(exc, DatabaseTimeoutError):
         return ErrorInfo(code="TURN_FAILED", message=exc.message, retriable=True, fatal=True)
+    if isinstance(exc, ModelToolArgumentsError):
+        return ErrorInfo(
+            code="TURN_FAILED",
+            message="模型连续返回无效的工具参数，请从当前会话继续",
+            retriable=True,
+            fatal=True,
+        )
     transient = isinstance(exc, ModelConnectionError) or (
         isinstance(exc, ModelStatusError) and (exc.status_code == 429 or exc.status_code >= 500)
     )

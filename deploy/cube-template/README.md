@@ -6,11 +6,12 @@
 - `/workspace`（归 agent）、`/var/lib/agentos/cmd` 与 `/opt/agentos/skills`（归 root）
 - 命令助手 `/usr/local/bin/agentos-cmd`，复制自 `harness/adapters/sandbox/helper/agentos_cmd.py`
 - git、ripgrep、python3（3.8+），基础镜像缺少时补装
+- Python 常用库 requests、httpx、pandas、PyMySQL、openpyxl 和 psycopg2-binary
 - Node.js、Deno 和 pnpm，以及带 React、TypeScript 和 Vite 的前端模板
 - 模板的 Deno 依赖缓存，镜像构建时预热并验证离线安装
 - 只读运行 SDK 目录 `/opt/agentos/application-runtime-sdk/<版本>/`，由 Deno 与 Vite 共同引用
 
-Docker 构建上下文通过 `Dockerfile.dockerignore` 限定为命令助手、前端模板及其脚本。
+Docker 构建上下文通过 `Dockerfile.dockerignore` 限定为命令助手、Python 依赖清单、前端模板及其脚本。
 
 ## 构建与推送
 
@@ -42,6 +43,8 @@ docker push <镜像仓库>/agentos-sandbox:<版本>
 运行时沿用镜像构建时的 registry，可以复用其对应的 Deno 缓存。
 Node.js 和 Deno 的镜像地址也可以通过 `NODE_IMAGE` 和 `DENO_IMAGE` 指定为内网镜像仓库的固定版本。
 如需更换 pnpm 版本，使用 `PNPM_VERSION`。
+Python 依赖从 `deploy/cube-template/python-requirements.txt` 安装。需要使用内网 Python
+镜像时，构建传入 `--build-arg PYTHON_INDEX_URL=https://<内网 Python 镜像>/simple`。
 
 ## 沙箱内初始化和运行
 
@@ -87,7 +90,7 @@ uv run main.py register-application-template
 
 ## 升级
 
-修改前端模板、SDK、保护清单或工具链后，递增清单中的 `version_number`，发布新镜像、
+修改前端模板、SDK、保护清单、工具链或 Python 依赖后，递增清单中的 `version_number`，发布新镜像、
 注册新模板并更新 `AGENTOS_CUBE_TEMPLATE_ID`。SDK 代码有变动时使用新 SDK 版本目录，
 同步更新模板内的 Deno 和 Vite 引用。保留历史发布版所引用的 Cube 模板和 SDK 目录，
 以便基于旧版本继续开发。命令助手的协议主版本 `v` 与后端不一致时，驱动会报模板过期。

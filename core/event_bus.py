@@ -17,16 +17,23 @@ import time
 from typing import Protocol
 
 from core.delta_coalescer import DeltaCoalescer
-from core.events import BusEvent, RunEvent
+from core.events import MODEL_ATTEMPT_DISCARDED, BusEvent, RunEvent
 from core.run_events import RunEventStore
-from core.run_state import TurnState, fold
+from core.run_state import TurnState, fold, snapshot_frame
 
 logger = logging.getLogger(__name__)
 
 # projection 写入节奏:每 PROJECTION_INTERVAL 个 offset,以及关键事件。
 PROJECTION_INTERVAL = 64
 _CHECKPOINT_TYPES = frozenset(
-    {"run_started", "run_resumed", "run_end", "session_ready", "interaction_request"}
+    {
+        "run_started",
+        "run_resumed",
+        "run_end",
+        "session_ready",
+        "interaction_request",
+        MODEL_ATTEMPT_DISCARDED,
+    }
 )
 # 写入失败持续发生时,每隔这么多次才再记一条完整异常日志,避免刷屏。
 _FAILURE_LOG_EVERY = 100
@@ -55,6 +62,10 @@ class RunBus(StreamBus, Protocol):
 
     async def flush(self) -> None: ...
 
+    async def model_attempt_watermark(self) -> int | None: ...
+
+    async def discard_model_attempt(self, watermark: int) -> None: ...
+
     async def reserve(self) -> int | None: ...
 
     async def release(self, offset: int | None) -> None: ...
@@ -77,6 +88,12 @@ class NullStreamBus:
         return None
 
     async def flush(self) -> None:
+        return None
+
+    async def model_attempt_watermark(self) -> int | None:
+        return None
+
+    async def discard_model_attempt(self, watermark: int) -> None:
         return None
 
     async def reserve(self) -> int | None:
@@ -185,6 +202,18 @@ class RunStreamBus:
                 if not await self._write_live(ready):
                     break
 
+    async def model_attempt_watermark(self) -> int:
+        """以已分配的最大序号为界，保护等待预留事件写出的上一轮结果。"""
+        async with self._lock:
+            for ready in self._coalescer.drain():
+                if not await self._write_live(ready):
+                    break
+            held_offset = max((offset for offset, _ in self._held), default=0)
+            return max(self._state.last_offset, held_offset, max(self._slots, default=0))
+
+    async def discard_model_attempt(self, watermark: int) -> None:
+        await self.emit(RunEvent.model_attempt_discarded(self._turn_id, watermark))
+
     async def close(self) -> None:
         """刷出缓冲中的增量并停止计时器;之后的 emit 一律丢弃。幂等。
 
@@ -277,6 +306,10 @@ class RunStreamBus:
         payload = json.loads(data)
         # 内存 projection 先折叠:即使本次写入失败,后续 projection 也只会更完整。
         self._state = fold(self._state, payload)
+        if event.type == MODEL_ATTEMPT_DISCARDED:
+            # 固定在撤回位置的快照，在线订阅方可继续消费后续事件且无需协商新的 SSE 类型。
+            payload["snapshot"] = snapshot_frame(self._turn_id, self._state)
+            data = json.dumps(payload, ensure_ascii=False)
         # 关键事件或距上次快照满间隔时,随本条事件一并写入完整 projection。
         checkpoint = (
             payload["type"] in _CHECKPOINT_TYPES

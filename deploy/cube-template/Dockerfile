@@ -1,5 +1,5 @@
 # AgentOS 沙箱模板：基于官方 sandbox-code 配置运行身份、命令助手及前端环境。
-# 从仓库根目录构建，Dockerfile.dockerignore 只放行命令助手和前端模板。
+# 从仓库根目录构建，Dockerfile.dockerignore 只放行模板构建所需文件。
 
 # 基础镜像必须固定 tag，不用 latest：模板 ID 要对应确定的镜像内容。
 # 默认值里的 tag 是占位符，原样构建会拉取失败；换成实测过的 tag，或用 --build-arg BASE_IMAGE=... 覆盖。
@@ -20,6 +20,7 @@ ARG RUNTIME_USER=root
 
 ARG PNPM_VERSION=10.34.10
 ARG NPM_REGISTRY=https://registry.npmjs.org/
+ARG PYTHON_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 
 USER root
 
@@ -27,6 +28,7 @@ COPY --from=node_runtime /usr/local/bin/node /opt/agentos/frontend/bin/node
 COPY --from=node_runtime /usr/local/lib/node_modules/npm /opt/agentos/frontend/lib/node_modules/npm
 COPY --from=deno_runtime /deno /opt/agentos/frontend/bin/deno
 COPY --chmod=0755 deploy/cube-template/frontend-command.sh /opt/agentos/frontend/frontend-command
+COPY deploy/cube-template/python-requirements.txt /opt/agentos/python-requirements.txt
 
 # 命令助手使用固定 PATH 和精简环境，工具入口也要能独立找到镜像的缓存与镜像源。
 RUN set -eu; \
@@ -71,7 +73,14 @@ RUN set -eu; \
     fi; \
     git --version; \
     rg --version | head -n 1; \
-    python3 -c 'import sys; assert sys.version_info >= (3, 8), sys.version; print(sys.version)'
+    python3 -c 'import sys; assert sys.version_info >= (3, 8), sys.version; print(sys.version)'; \
+    python3 -m pip --version >/dev/null 2>&1 || { echo '镜像缺少 python3-pip' >&2; exit 1; }; \
+    python3 -m pip install \
+        --break-system-packages \
+        --disable-pip-version-check \
+        --no-cache-dir \
+        --index-url "$PYTHON_INDEX_URL" \
+        --requirement /opt/agentos/python-requirements.txt
 
 # 基础镜像可能已有 uid 1000 的用户（e2b 系镜像常见）。不改名也不复用：镜像里的服务可能按名字引用它，
 # 改名会让 49999 端口的探活服务起不来；同一 uid 挂两个名字又会让文件属主含糊。冲突时直接构建失败，
@@ -97,6 +106,13 @@ RUN set -eu; \
     }; \
     ensure_user agent "$AGENT_UID"; \
     ensure_user agent-ro "$AGENT_RO_UID"
+
+# 流水线脚本和沙箱工具都通过 python3 运行，构建阶段用实际运行身份验证常用库可导入。
+USER agent
+RUN set -eu; \
+    python3 -c 'import openpyxl, pandas, pymysql, psycopg2, requests, httpx; print("Python 数据处理依赖检查通过")'
+
+USER root
 
 # /workspace 归 agent；命令状态目录与技能目录归 root，命令改不了。
 RUN set -eu; \

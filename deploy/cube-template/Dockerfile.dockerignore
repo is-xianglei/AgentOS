@@ -6,6 +6,7 @@
 !deploy/cube-template/application.py
 !deploy/cube-template/protected-files.txt
 !deploy/cube-template/manifest.json
+!deploy/cube-template/python-requirements.txt
 !deploy/cube-template/application-runtime-sdk/
 !deploy/cube-template/application-runtime-sdk/**
 !deploy/cube-template/frontend-template/
