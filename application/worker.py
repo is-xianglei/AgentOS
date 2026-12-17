@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from application import actions
+from application.build_diagnostics import parse_build_diagnostics
 from application.build_types import BUILD_TOPIC, BuildClaim
 from application.development import DevelopmentError, prepare_development
 from application.retention import run_application_retention
@@ -249,11 +250,19 @@ class ApplicationBuildWorker:
             message = (
                 exc.message if isinstance(exc, DevelopmentError) else "应用构建失败，请稍后重试"
             )
+            parsed = parse_build_diagnostics(
+                phase=exc.phase if isinstance(exc, DevelopmentError) else None,
+                error_code=code,
+                message=message,
+                stdout=exc.stdout if isinstance(exc, DevelopmentError) else "",
+                stderr=exc.stderr if isinstance(exc, DevelopmentError) else "",
+            )
+            diagnostics = [item.model_dump(mode="json", exclude_none=True) for item in parsed]
             logger.exception(
                 "应用构建失败",
                 extra={"application_id": claim.application_id, "build_id": claim.build_id},
             )
-            failed = await self._fail(claim, code, message)
+            failed = await self._fail(claim, code, message, diagnostics)
             if failed:
                 await self._append_log(
                     claim,
@@ -354,12 +363,18 @@ class ApplicationBuildWorker:
             await db.commit()
             return completed
 
-    async def _fail(self, claim: BuildClaim, code: str, message: str) -> bool:
+    async def _fail(
+        self,
+        claim: BuildClaim,
+        code: str,
+        message: str,
+        diagnostics: list[dict[str, Any]],
+    ) -> bool:
         from application.repository import ApplicationRepository
 
         async with AsyncSessionLocal() as db:
             repository = ApplicationRepository(db)
-            failed = await repository.fail_build(claim, code, message)
+            failed = await repository.fail_build(claim, code, message, diagnostics)
             await db.commit()
             return failed
 

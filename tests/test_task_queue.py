@@ -116,6 +116,36 @@ async def test_committed_turn_keeps_wakes_and_callbacks_when_publication_fails(
     assert capture.entries[-1][1]["status"] == "completed"
 
 
+async def test_committed_tool_batch_keeps_its_wake_when_next_round_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = LocalRunEventStore(maxlen=20)
+    turn = execution._Execution(uuid7(), uuid7(), "0-0", SessionTurnRecord)
+    committed_wake = WakeHint("turn", uuid7())
+    uncommitted_wake = WakeHint("turn", uuid7())
+    dispatch = AsyncMock()
+    monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
+    monkeypatch.setattr(execution, "AsyncSessionLocal", AsyncSession)
+    monkeypatch.setattr(execution._DatabaseOffsetSource, "take", AsyncMock(return_value=1))
+    monkeypatch.setattr(execution, "_persist_last_event_offset", AsyncMock())
+    monkeypatch.setattr(execution, "dispatch_wakes", dispatch)
+
+    async def body(bus: RunStreamBus, db: AsyncSession) -> None:
+        await db.begin()
+        execution.wake([committed_wake])
+        await execution.commit_tool_batch(db)
+        assert not db.in_transaction()
+        dispatch.assert_not_awaited()
+
+        await db.begin()
+        execution.wake([uncommitted_wake])
+        raise asyncio.CancelledError
+
+    await execution._run(turn, body)
+
+    dispatch.assert_awaited_once_with([committed_wake])
+
+
 async def test_version_event_uses_stable_message_id(monkeypatch: pytest.MonkeyPatch) -> None:
     published = AsyncMock()
     monkeypatch.setattr(queue, "publish", published)

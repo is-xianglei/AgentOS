@@ -29,6 +29,7 @@ MAX_PREVIEW_BYTES = 32 * 1024 * 1024
 type Progress = Callable[[str, SandboxRef | None, UUID | None], Awaitable[None]]
 type LogOutput = Callable[[str, UUID, CommandProgress], Awaitable[None]]
 _LOG_POLL_BYTES = 64 * 1024
+_DIAGNOSTIC_OUTPUT_CHARS = 32_000
 
 # 从沙箱内直连，不向浏览器暴露数据面凭据。镜像已有 python3，探活不依赖项目依赖。
 _PROBE = """\
@@ -48,12 +49,23 @@ finally:
 
 
 class DevelopmentError(Exception):
-    """可向开发者展示的阶段错误，命令输出仅保留在沙箱的命令日志。"""
+    """可向开发者展示的阶段错误及有界命令输出。"""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        phase: str | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.phase = phase
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 async def prepare_development(
@@ -143,7 +155,9 @@ async def prepare_development(
     )
     if result.exit_code != 0:
         raise DevelopmentError(
-            "initialization_failed", "应用源码初始化失败，请检查模板与受保护文件"
+            "initialization_failed",
+            "应用源码初始化失败，请检查模板与受保护文件",
+            phase="initializing",
         )
     return await _build_preview(
         driver,
@@ -178,24 +192,39 @@ async def _run_step(
     deadline = time.monotonic() + spec.timeout_seconds + config.exec_timeout_seconds
     interval = 0.2
     status: CommandProgress | None = None
+    stdout = ""
+    stderr = ""
     while time.monotonic() < deadline:
+        # 终态也可能有一整页未读输出。只补取一次尾部，由游标统计跳过的字节。
+        fetch_tail = status is not None and status.state.terminal
         status = await driver.poll_command(
             ref,
             spec.command_id,
             status.cursor if status is not None else OutputCursor(),
             max_bytes=_LOG_POLL_BYTES,
-            tail=False,
+            tail=fetch_tail,
         )
-        if log_output is not None and (status.stdout or status.stderr):
+        if log_output is not None and (status.stdout or status.stderr or status.omitted_bytes):
             await log_output(phase, spec.command_id, status)
+        separator = "\n" if status.omitted_bytes else ""
+        stdout = (stdout + separator + status.stdout)[-_DIAGNOSTIC_OUTPUT_CHARS:]
+        stderr = (stderr + separator + status.stderr)[-_DIAGNOSTIC_OUTPUT_CHARS:]
         if status.state.terminal:
-            break
+            if fetch_tail or not status.remaining_bytes:
+                break
+            continue
         await asyncio.sleep(interval)
         interval = min(interval * 2, 2.0)
     if status and status.state == CommandState.EXITED and status.exit_code == 0:
         return
     logger.warning("应用开发命令失败，阶段错误码=%s，命令 ID=%s", error_code, spec.command_id)
-    raise DevelopmentError(error_code, message)
+    raise DevelopmentError(
+        error_code,
+        message,
+        phase=phase,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 async def _vite_ready(
@@ -262,7 +291,22 @@ async def _ensure_vite(
     if status.state.terminal or not await _vite_ready(
         driver, ref, spec.command_id, config.exec_timeout_seconds, log_output
     ):
-        raise DevelopmentError("dev_server_failed", "Vite 开发服务器启动失败")
+        output = await driver.poll_command(
+            ref,
+            spec.command_id,
+            OutputCursor(),
+            max_bytes=_LOG_POLL_BYTES,
+            tail=True,
+        )
+        if status.state.terminal and log_output is not None:
+            await log_output("starting_dev_server", spec.command_id, output)
+        raise DevelopmentError(
+            "dev_server_failed",
+            "Vite 开发服务器启动失败",
+            phase="starting_dev_server",
+            stdout=output.stdout[-_DIAGNOSTIC_OUTPUT_CHARS:],
+            stderr=output.stderr[-_DIAGNOSTIC_OUTPUT_CHARS:],
+        )
     return spec.command_id
 
 
@@ -311,7 +355,7 @@ async def _build_preview(
         deadline_seconds=config.exec_timeout_seconds,
     )
     if cleanup.exit_code != 0:
-        raise DevelopmentError("build_failed", "清理旧构建产物失败")
+        raise DevelopmentError("build_failed", "清理旧构建产物失败", phase="building_frontend")
     await _run_step(
         driver,
         ref,

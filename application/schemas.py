@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from application.build_diagnostics import ApplicationBuildDiagnostic
 from application.definition import ApplicationDefinition
 
 ApplicationVisibility = Literal["private", "workspace"]
@@ -149,6 +150,7 @@ class ApplicationBuildResponse(BaseModel):
     phase: str | None
     error_code: str | None
     error_message: str | None
+    diagnostics: list[ApplicationBuildDiagnostic] = Field(default_factory=list)
     started_at: datetime | None
     finished_at: datetime | None
 

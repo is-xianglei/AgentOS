@@ -158,7 +158,7 @@ class McpConnector(McpServerConnector):
                         config,
                         None,
                         cache=None,
-                        auth=McpTokenAuth(GrantedToken(config, token), db),
+                        auth=McpTokenAuth(GrantedToken(config, token)),
                     )
                     tools = await list_all_tools(client, refresh=True)
             if outcome.auth_required:

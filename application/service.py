@@ -52,6 +52,7 @@ class ApplicationDevelopmentContext:
     description: str
     application_version_id: UUID
     edit_sequence: int
+    latest_build_id: UUID | None
     ontology_release_ids: tuple[UUID, ...]
     definition: ApplicationDefinition
     protected_files: tuple[str, ...]
@@ -383,12 +384,14 @@ class ApplicationService:
         application = await self._require_developer(workspace_id, user_id, version.application_id)
         _check_draft(version)
         template = await self._template(version.template_release_id)
+        latest_builds = await self.repo.latest_builds([version.id])
         return ApplicationDevelopmentContext(
             application_id=application.id,
             name=application.name,
             description=application.description,
             application_version_id=version.id,
             edit_sequence=version.edit_sequence,
+            latest_build_id=latest_builds.get(version.id),
             protected_files=tuple(template.protected_files),
             ontology_release_ids=tuple(await self.repo.binding_ids(version.id)),
             definition=ApplicationDefinition.model_validate(version.definition),
@@ -555,6 +558,31 @@ class ApplicationService:
         if build is None:
             raise AgentException.message(
                 "应用构建不存在", status_code=404, error_code="application_build_not_found"
+            )
+        return ApplicationBuildResponse.model_validate(build)
+
+    async def get_draft_build(
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID,
+        version_id: UUID,
+        build_id: UUID,
+    ) -> ApplicationBuildResponse | None:
+        """只返回与草稿当前编辑状态一致的构建，避免应用旧诊断。"""
+        await self._require_developer(workspace_id, user_id, application_id)
+        result = await self.repo.get_build_with_version(application_id, version_id, build_id)
+        if result is None:
+            return None
+        build, version, latest_build_id = result
+        _check_draft(version)
+        if latest_build_id != build.id or version.edit_sequence != build.edit_sequence:
+            details = {"current_edit_sequence": version.edit_sequence}
+            raise AgentException.message(
+                "构建已过时，请调用 application_describe_draft 刷新草稿后继续",
+                details,
+                status_code=409,
+                error_code="build_superseded",
             )
         return ApplicationBuildResponse.model_validate(build)
 

@@ -292,7 +292,27 @@ async def test_version_lifecycle(postgres: AsyncSession, monkeypatch: pytest.Mon
         assert len(updated.ontology_bindings) == 1
         assert updated.edit_sequence == 1
         failed = await repo.claim_build("node-c", 90, updated.build_id)
-        assert await repo.fail_build(failed, "check_failed", "类型检查失败")
+        diagnostics = [
+            {
+                "phase": "checking",
+                "severity": "error",
+                "stream": "stderr",
+                "path": "src/App.tsx",
+                "line": 12,
+                "column": 8,
+                "code": "TS2322",
+                "message": "类型不匹配",
+                "excerpt": "const value: number = 'text'",
+            }
+        ]
+        assert failed is not None
+        assert await repo.fail_build(failed, "check_failed", "类型检查失败", diagnostics)
+        build_response = await client.get(f"{path}/builds/{updated.build_id}")
+        assert build_response.status_code == 200, build_response.text
+        assert build_response.json()["data"]["diagnostics"] == diagnostics
+        runtime_response = await client.get(f"{versions}/{updated.id}/runtime")
+        assert runtime_response.status_code == 200, runtime_response.text
+        assert runtime_response.json()["data"]["latest_build"]["diagnostics"] == diagnostics
         preview = await repo.get_runtime(updated.id)
         assert preview.status == "failed"
         assert str(preview.active_build_id) == parallel["build_id"]

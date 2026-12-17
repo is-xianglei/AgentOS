@@ -15,6 +15,7 @@ from core.context_usage import ContextWindow
 from core.errors import AgentException
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
 from core.events import MAIN, ORCHESTRATOR_ACTOR, StreamEvent
+from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
@@ -172,7 +173,7 @@ class AgentRuntime:
             self.compact_service.threshold = configuration.compact_threshold
         self.configuration = configuration
 
-    async def _resolve_scope(self, db: AsyncSession) -> ResolvedScope:
+    async def _resolve_scope(self) -> ResolvedScope:
         """后台执行每回合解析一次作用域工具，身份取运行时可信的用户与工作区。
 
         请求路径（start、保存人工响应）不调用：解析远程工具可能要几秒，不能拖慢准入。
@@ -180,13 +181,13 @@ class AgentRuntime:
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         scope = ToolScope(workspace_id=self.workspace_id, user_id=self.user_id)
-        return await self.tool_resolver.resolve(db, scope)
+        return await self.tool_resolver.resolve(scope)
 
     async def estimate_compacted_context(
         self, db: AsyncSession, session: SessionView, history: list[dict[str, Any]],
     ) -> ContextWindow | None:
         """预览压缩后的主 Agent 输入，记忆采用最近一轮已经冻结的召回。"""
-        resolved = await self._resolve_scope(db)
+        resolved = await self._resolve_scope()
         configuration = await configure_turn(
             db,
             session,
@@ -215,12 +216,10 @@ class AgentRuntime:
         await db.commit()
 
         messages = await load_model_artifacts(
-            db,
             messages_from_rows(history),
             workspace_id=session.workspace_id,
             user_id=session.user_id,
         )
-        await db.commit()
         if memory is not None and memory.message_prefix:
             messages += (UserMessage(text=memory.message_prefix),)
         role = lead_role(
@@ -326,7 +325,7 @@ class AgentRuntime:
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         # 先解析作用域工具（MCP 走网络），再读库：网络往返不落在读事务里。
-        resolved = await self._resolve_scope(db)
+        resolved = await self._resolve_scope()
         source = await read_teammate_source(db, session_id, self.workspace_id, agent_id)
         await self._configure_agent(db, source.session, resolved)
         parent_names = self.configuration.tools.names
@@ -499,7 +498,8 @@ class AgentRuntime:
     ) -> LeadExecution:
         """准备阶段（§6.2 preparing）：按会话解析回合配置，配置与模型各是一次读取操作；作用域工具已在读之外解析好。"""
         calls = self.turn_calls(db, run, start.session.agent_id, resolved.policies)
-        await self._configure_agent(db, start.session, resolved, calls=calls)
+        async with AsyncSessionLocal() as config_db:
+            await self._configure_agent(config_db, start.session, resolved, calls=calls)
         return self.lead_execution(run, calls, db)
 
     def turn_calls(
@@ -541,8 +541,9 @@ class AgentRuntime:
     ) -> tuple[TurnStart, LeadExecution]:
         """读现场、解析作用域工具并准备执行体。"""
         run = self._lead_run(session_id, turn_id)
-        start = await load_turn_start(db, session_id, turn_id)
-        resolved = await self._resolve_scope(db)
+        async with AsyncSessionLocal() as read_db:
+            start = await load_turn_start(read_db, session_id, turn_id)
+        resolved = await self._resolve_scope()
         execution = await self._prepare_execution(db, start, resolved, run)
         return start, execution
 

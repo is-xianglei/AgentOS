@@ -9,6 +9,7 @@ import stat
 import zipfile
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -22,6 +23,7 @@ from application.schemas import ReleaseIds
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
+from database.engine import AsyncSessionLocal
 from harness.adapters.tools.builtin.application_runtime import APPLICATION_PREVIEW_CONTEXT_TOOLS
 from harness.domain.tool import LEAD_ONLY, PydanticTool, ReplayPolicy, ToolContext, tool_policy
 from session.contexts import register_context_tools
@@ -234,6 +236,7 @@ class ApplicationDescribeDraftTool(PydanticTool):
             "application_id": target.application_id,
             "application_version_id": target.application_version_id,
             "expected_edit_sequence": target.edit_sequence,
+            "latest_build_id": target.latest_build_id,
             "ontology_release_ids": target.ontology_release_ids,
             "definition": target.definition.model_dump(mode="json"),
             "protected_files": target.protected_files,
@@ -405,11 +408,102 @@ class ApplicationApplyFileChangesTool(PydanticTool):
         return json.dumps(data, ensure_ascii=False, default=str)
 
 
+class ApplicationWaitForBuildInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    build_id: UUID
+    wait_seconds: int = Field(default=20, ge=1, le=30, description="单次等待秒数，最多 30 秒")
+
+
+class ApplicationWaitForBuildTool(PydanticTool):
+    name = "application_wait_for_build"
+    description = (
+        "等待当前应用草稿的指定构建，最多等待 30 秒并返回状态与结构化错误诊断。"
+        "若仍在构建中，可再次等待。构建失败时先读取诊断涉及的源码文件，再修复并重新提交。"
+    )
+    input_model = ApplicationWaitForBuildInput
+    policy = tool_policy(
+        name,
+        "read",
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=LEAD_ONLY,
+        replay=ReplayPolicy.SAFE,
+    )
+
+    async def run(self, args: ApplicationWaitForBuildInput, ctx: ToolContext) -> str:
+        from application.service import ApplicationService
+
+        if ctx.user_id is None or ctx.workspace_id is None:
+            raise AgentException.message("应用开发工具缺少可信用户或工作区")
+        db = ctx.require_db()
+        _, target = await load_development_context(db, ctx, lock=False)
+        build_target = (
+            ctx.workspace_id,
+            ctx.user_id,
+            target.application_id,
+            target.application_version_id,
+            args.build_id,
+        )
+        build = await ApplicationService(db).get_draft_build(*build_target)
+        if build is None:
+            raise AgentException.message(
+                "当前应用草稿中不存在该构建",
+                status_code=404,
+                error_code="application_build_not_found",
+            )
+        deadline = asyncio.get_running_loop().time() + args.wait_seconds
+        next_action = "wait_for_build_again"
+        seen_committed = False
+        while True:
+            async with AsyncSessionLocal() as read_db:
+                committed = await ApplicationService(read_db).get_draft_build(*build_target)
+            if committed is None:
+                if not seen_committed and build.status == "queued":
+                    # 同批保存的构建只有执行事务可见，外层提交后 Worker 才能认领。
+                    next_action = "wait_for_build_next_tool_batch"
+                    break
+                raise AgentException.message(
+                    "当前应用草稿中不存在该构建", status_code=404,
+                    error_code="application_build_not_found",
+                )
+            seen_committed = True
+            build = committed
+            if build.status == "succeeded":
+                next_action = "continue"
+                break
+            if build.status == "failed":
+                next_action = "inspect_diagnostics"
+                break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(1.0, remaining))
+        diagnostic_data = [
+            item.model_dump(mode="json", exclude_none=True) for item in build.diagnostics
+        ]
+        return json.dumps(
+            {
+                "build_id": build.id,
+                "application_version_id": build.application_version_id,
+                "edit_sequence": build.edit_sequence,
+                "status": build.status,
+                "phase": build.phase,
+                "error_code": build.error_code,
+                "error_message": build.error_message,
+                "diagnostics": diagnostic_data,
+                "next_action": next_action,
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+
+
 APPLICATION_DEVELOPMENT_CONTEXT_TOOLS = (
     ApplicationDescribeDraftTool(),
     ApplicationListFilesTool(),
     ApplicationReadFileTool(),
     ApplicationApplyFileChangesTool(),
+    ApplicationWaitForBuildTool(),
     *APPLICATION_PREVIEW_CONTEXT_TOOLS,
 )
 register_context_tools(APPLICATION_DEVELOPMENT_KIND, APPLICATION_DEVELOPMENT_CONTEXT_TOOLS)

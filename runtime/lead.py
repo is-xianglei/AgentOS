@@ -24,6 +24,7 @@ from core.events import (
     RuntimeEvent,
     StreamEvent,
 )
+from database.engine import AsyncSessionLocal
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
@@ -37,7 +38,7 @@ from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput
 from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.calls import RunCalls, resolve_dangling
-from runtime.execution import defer_after_commit
+from runtime.execution import commit_tool_batch, defer_after_commit
 from runtime.lead_loop import TurnLoopResult, run_lead_turn
 from runtime.operations.interaction import (
     ROUTES_KEY,
@@ -199,6 +200,7 @@ class LeadExecution:
             self.run.turn_id,
             batch.suspension_id,
         )
+        await commit_tool_batch(self.db)
         result = await run_lead_turn(self, start.session, start.turn, budget)
         await self._finish(start, result)
 
@@ -451,7 +453,8 @@ class LeadExecution:
         """会话级控制事件与首帧任务基线：前端据此建立 UI；断线重连后同样据此重建，无需额外轮询。"""
         session = start.session
         await self.bus.emit(RuntimeEvent.session_ready(session.id, session.title, session.status))
-        snapshot = await read_task_snapshot(self.db, session.id, "baseline")
+        async with AsyncSessionLocal() as db:
+            snapshot = await read_task_snapshot(db, session.id, "baseline")
         await self.bus.emit(snapshot)
 
     async def _finish(self, start: TurnStart, result: TurnLoopResult) -> None:

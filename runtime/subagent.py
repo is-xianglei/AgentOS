@@ -218,7 +218,6 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         messages = await load_model_artifacts(
-            self._runner.db,
             messages_from_rows(self.messages),
             workspace_id=self._run.workspace_id,
             user_id=self._run.user_id,

@@ -803,10 +803,15 @@ class SessionService:
         workspace_id: UUID,
         context_kind: str,
         expected_context_id: UUID | None = None,
+        *,
+        lock: bool = True,
     ) -> SessionContextRecord:
-        """校验本轮冻结的上下文仍是会话当前上下文，并锁住两行供同事务读写。"""
+        """校验本轮冻结的上下文仍为当前上下文，写入时锁定轮次和上下文。"""
         session = await self.require_write_access(session_id, user_id, workspace_id)
-        turn = await self.repo.get_turn_for_update(turn_id, key_share=True)
+        if lock:
+            turn = await self.repo.get_turn_for_update(turn_id, key_share=True)
+        else:
+            turn = await self.repo.get_turn(turn_id)
         if (
             turn is None
             or turn.session_id != session_id
@@ -826,9 +831,14 @@ class SessionService:
                 status_code=409,
                 error_code="application_context_stale",
             )
-        contexts = await self.repo.list_active_contexts_for_update(session_id)
-        context = next((item for item in contexts if item.id == turn.context_id), None)
-        if context is None or context.kind != context_kind:
+        if lock:
+            contexts = await self.repo.list_active_contexts_for_update(session_id)
+            context = next((item for item in contexts if item.id == turn.context_id), None)
+        else:
+            from session.contexts import active_context
+
+            context = await active_context(self.db, session_id)
+        if context is None or context.id != turn.context_id or context.kind != context_kind:
             raise AgentException.message(
                 "当前应用上下文已暂停，请在新轮次中继续",
                 status_code=409,
@@ -845,10 +855,12 @@ class SessionService:
         user_id: UUID,
         workspace_id: UUID,
         context_kind: str,
+        *,
+        lock: bool = True,
     ) -> SessionContextView:
         """取得本轮开始时绑定的活跃上下文，并验证其仍可用于本次调用。"""
         context = await self._require_turn_context_record(
-            session_id, turn_id, user_id, workspace_id, context_kind
+            session_id, turn_id, user_id, workspace_id, context_kind, lock=lock
         )
         return SessionContextView.of(context)
 

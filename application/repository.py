@@ -44,11 +44,36 @@ class ApplicationRepository:
         self, application_id: UUID, build_id: UUID
     ) -> ApplicationBuildRecord | None:
         return await self.db.scalar(
-            select(ApplicationBuildRecord).where(
+            select(ApplicationBuildRecord)
+            .where(
                 ApplicationBuildRecord.application_id == application_id,
                 ApplicationBuildRecord.id == build_id,
             )
         )
+
+    async def get_build_with_version(
+        self, application_id: UUID, version_id: UUID, build_id: UUID
+    ) -> tuple[ApplicationBuildRecord, ApplicationVersionRecord, UUID | None] | None:
+        """同一查询读取构建、编辑序号和最新构建指针。"""
+        build = ApplicationBuildRecord
+        version = ApplicationVersionRecord
+        runtime = ApplicationRuntimeRecord
+        stmt = (
+            select(build, version, runtime.latest_build_id)
+            .join(version, version.id == build.application_version_id)
+            .outerjoin(runtime, runtime.application_version_id == version.id)
+            .where(
+                build.id == build_id,
+                build.application_id == application_id,
+                build.application_version_id == version_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.db.execute(stmt)).tuples().one_or_none()
+        if row is None:
+            return None
+        record, current_version, latest_build_id = row
+        return record, current_version, latest_build_id
 
     async def retain_preview(self, application_id: UUID, build_id: UUID) -> None:
         """签发开发预览票据时延长构建寿命，与回收方串行。"""
@@ -409,6 +434,7 @@ class ApplicationRepository:
         locked_build.finished_at = None
         locked_build.error_code = None
         locked_build.error_message = None
+        locked_build.diagnostics = []
         runtime.status = "building"
         runtime.phase = "creating_sandbox"
         runtime.error_code = None
@@ -517,7 +543,13 @@ class ApplicationRepository:
         await self.db.flush()
         return True
 
-    async def fail_build(self, claim: BuildClaim, code: str, message: str) -> bool:
+    async def fail_build(
+        self,
+        claim: BuildClaim,
+        code: str,
+        message: str,
+        diagnostics: list[dict[str, Any]] | None = None,
+    ) -> bool:
         now = datetime.now(UTC)
         runtime = await self.db.scalar(
             select(ApplicationRuntimeRecord)
@@ -546,6 +578,7 @@ class ApplicationRepository:
         build.phase = None
         build.error_code = code
         build.error_message = message
+        build.diagnostics = diagnostics or []
         build.lease_owner = None
         build.lease_token = None
         build.lease_expires_at = None

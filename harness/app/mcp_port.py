@@ -109,9 +109,9 @@ class McpServerConnector(ABC):
 
 
 class McpOAuthStore(Protocol):
-    """使用当前请求或运行会话读写 OAuth 客户端注册与 token。"""
+    """管理授权使用请求事务。运行时的 token 操作各自管理数据库事务。"""
 
-    async def get_client(self, db: AsyncSession, server_id: UUID) -> McpOAuthClient | None: ...
+    async def get_client(self, db: AsyncSession | None, server_id: UUID) -> McpOAuthClient | None: ...
 
     async def save_client(
         self, db: AsyncSession, server_id: UUID, client: McpOAuthClient
@@ -120,12 +120,11 @@ class McpOAuthStore(Protocol):
         ...
 
     async def get_token(
-        self, db: AsyncSession, server_id: UUID, user_id: UUID
+        self, server_id: UUID, user_id: UUID
     ) -> McpOAuthToken | None: ...
 
     async def refresh_token_leased(
         self,
-        db: AsyncSession,
         server_id: UUID,
         user_id: UUID,
         stale_access_token: str,
@@ -137,19 +136,19 @@ class McpOAuthStore(Protocol):
         ...
 
     async def invalidate_token(
-        self, db: AsyncSession, server_id: UUID, user_id: UUID, access_token: str
+        self, server_id: UUID, user_id: UUID, access_token: str
     ) -> bool:
         """把 token 标记为失效（软删），下一回合判为需要重新授权；库里已是别的 token 时不动，返回是否软删。"""
         ...
 
     async def record_tools_snapshot(
         self,
-        db: AsyncSession,
+        db: AsyncSession | None,
         server_id: UUID,
         config_rev: int,
         tools: Sequence[McpToolSummary],
     ) -> bool:
-        """OAuth server 的快照回写：清单与快照不一致且配置版本未变时写入，返回是否写入。"""
+        """清单变化且配置版本未变时回写。后台调用传 None，由实现提交事务。"""
         ...
 
 
@@ -172,12 +171,10 @@ class McpServerSource(Protocol):
     """按身份列出可用 server 配置与凭证的窄接口，M1b 由 mcp_server 域实现。
 
     返回 scope 所在工作区已启用的共享 server，加上 scope.user_id 本人的私有 server；
-    server_id 一律非空；数据库访问复用当前回合的会话。
+    server_id 一律非空；实现自行完成数据库读取后交回配置。
     """
 
-    async def list_servers(
-        self, db: AsyncSession, scope: ToolScope
-    ) -> Sequence[McpServerEntry]: ...
+    async def list_servers(self, scope: ToolScope) -> Sequence[McpServerEntry]: ...
 
 
 class McpServerRegistry(Protocol):

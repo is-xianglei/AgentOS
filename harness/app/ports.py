@@ -364,8 +364,8 @@ class ScopedToolProvider(ABC):
         """来源标识（如 "mcp"）；整个来源失败或超时时，解析器记进故障的 source。"""
 
     @abstractmethod
-    async def list_tools(self, db: AsyncSession, scope: ToolScope) -> ScopedTools:
-        """列出 scope 身份可用的全部作用域工具；整体失败时可以直接抛异常，由解析器记为故障。"""
+    async def list_tools(self, scope: ToolScope) -> ScopedTools:
+        """列出身份可用的作用域工具。实现自管数据库操作，整体失败由解析器记为故障。"""
 
 
 class ToolCallReviewer(ABC):

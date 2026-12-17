@@ -183,6 +183,7 @@ class CommandProgress:
     omitted_bytes: int = 0
     # output_limit / timeout / requested
     stop_reason: str | None = None
+    remaining_bytes: int = 0
 
 
 @dataclass(frozen=True)

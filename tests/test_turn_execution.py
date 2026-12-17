@@ -1,25 +1,48 @@
-"""用 PostgreSQL 验证人工交互续跑失败后的收尾和队列交接。"""
+"""用 PostgreSQL 验证主回合事务、失败收尾和队列交接。"""
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, replace
+from itertools import count
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid7
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from core.errors import AgentException
 from core.event_bus import RunStreamBus
-from core.events import MAIN, StreamEvent
+from core.events import MAIN, RuntimeEvent, StreamEvent
 from core.run_events import LocalRunEventStore
 from core.wake import WakeHint
+from harness.app.memory_port import MemoryProvider
+from harness.app.ports import (
+    ModelClient,
+    ModelEventKind,
+    ModelSettings,
+    ModelStreamEvent,
+    ModelTurnResult,
+)
+from harness.bootstrap import default_harness
+from harness.domain.context import Context
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
 from harness.domain.tool import ToolCaller
 from interaction.models import RuntimeSuspensionRecord
-from runtime import execution
+from runtime import agent, execution, lead, lead_loop, turn_config
 from runtime.lead import turn_failure_info
+from runtime.operations.config import TurnConfigSource
+from runtime.operations.turn import RoundStarted, TurnCompleted
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
-from session.service import SessionService
+from session.service import (
+    RoundInputs,
+    SessionService,
+    SessionView,
+    TurnContext,
+    TurnLaunch,
+    TurnStart,
+    TurnView,
+)
 from team.models import TeamActivationRecord
 from tools.models import ToolCallRecord
 from user.models import UserRecord
@@ -135,6 +158,135 @@ def store(monkeypatch: pytest.MonkeyPatch) -> LocalRunEventStore:
     store = LocalRunEventStore(maxlen=200)
     monkeypatch.setattr(execution, "get_run_event_store", lambda: store)
     return store
+
+
+@pytest.mark.parametrize("after_tool", [False, True], ids=["first_round", "after_tool"])
+async def test_lead_model_stream_releases_database_transaction(
+    postgres: AsyncSession,
+    store: LocalRunEventStore,
+    monkeypatch: pytest.MonkeyPatch,
+    after_tool: bool,
+) -> None:
+    observer = postgres.bind
+    assert isinstance(observer, AsyncConnection)
+    sessions = async_sessionmaker(bind=observer.engine, expire_on_commit=False, autoflush=False)
+    for module in (agent, execution, lead, lead_loop):
+        monkeypatch.setattr(module, "AsyncSessionLocal", sessions)
+
+    user_id, workspace_id, session_id, turn_id = uuid7(), uuid7(), uuid7(), uuid7()
+    launch = TurnLaunch(turn_id, session_id, user_id, workspace_id, fresh=True, interaction=False)
+    session = SessionView(
+        id=session_id,
+        title="测试会话",
+        status="running",
+        user_id=user_id,
+        workspace_id=workspace_id,
+        agent_id=None,
+        team_definition_id=None,
+        workflow_id=None,
+        model_name=None,
+        model_provider_id=None,
+        thinking_effort="fast",
+        extra=None,
+        system_prompt=None,
+    )
+    turn = TurnView(turn_id, session_id, user_id, workspace_id, "running", "user", uuid7())
+    start = TurnStart(session, turn, "preparing", ())
+
+    # 替换业务表操作，仍用真实 SQL 启动事务并从另一条连接观察。
+    backend_pids: set[int] = set()
+
+    def probe[T](result: T) -> Callable[..., Awaitable[T]]:
+        async def query(db: AsyncSession, *args: object, **kwargs: object) -> T:
+            pid = await db.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            backend_pids.add(pid)
+            return result
+
+        return query
+
+    monkeypatch.setattr(agent, "load_turn_start", probe(start))
+    monkeypatch.setattr(turn_config, "read_turn_config", probe(TurnConfigSource(None, (), None)))
+    snapshot = RuntimeEvent.task_snapshot(session_id, [])
+    monkeypatch.setattr(lead, "read_task_snapshot", probe(snapshot))
+    monkeypatch.setattr(lead_loop, "read_skill_catalog", probe(""))
+    monkeypatch.setattr(lead_loop, "read_active_plan", probe(None))
+    monkeypatch.setattr(lead_loop, "begin_turn_round", probe(RoundStarted(RoundInputs(0, 0))))
+    rows = [{"role": "user", "content": "测试发言"}]
+    monkeypatch.setattr(lead_loop, "load_turn_context", probe(TurnContext([], rows, None, None)))
+    append = AsyncMock(side_effect=probe(uuid7()))
+    monkeypatch.setattr(lead_loop, "append_turn_message", append)
+    monkeypatch.setattr(lead, "complete_turn", probe(TurnCompleted(ticket=None)))
+    monkeypatch.setattr(execution, "_run_status", probe("completed"))
+    offsets = count(1)
+    monkeypatch.setattr(execution._DatabaseOffsetSource, "take", AsyncMock(side_effect=offsets))
+
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
+    stream_rounds = count(1)
+    record_tool_sql = AsyncMock(side_effect=probe(None))
+
+    async def run_tool_calls(self: lead.LeadExecution, *args: object, **kwargs: object) -> None:
+        await record_tool_sql(self.db)
+
+    monkeypatch.setattr(lead.LeadExecution, "run_tool_calls", run_tool_calls)
+
+    async def stream(
+        context: Context[None], settings: ModelSettings,
+    ) -> AsyncIterator[ModelStreamEvent]:
+        if next(stream_rounds) == 1 and after_tool:
+            call = ToolCall(id="call-1", tool_name="test_tool", arguments={})
+            yield ModelStreamEvent(
+                ModelEventKind.TURN_RESULT,
+                result=ModelTurnResult(tool_calls=[call], stop_reason="tool_use"),
+            )
+            return
+        stream_started.set()
+        await release_stream.wait()
+        yield ModelStreamEvent(
+            ModelEventKind.TURN_RESULT,
+            result=ModelTurnResult(text="模型答复", stop_reason="end_turn"),
+        )
+
+    model = MagicMock(spec=ModelClient)
+    model.model = "test-model"
+    model.provider = "openai"
+    model.stream.side_effect = stream
+    memory = MagicMock(spec=MemoryProvider)
+    memory.recall.return_value = None
+    memory.on_turn_completed.return_value = None
+    harness = replace(default_harness(), scoped_tools=())
+    runtime = harness.agent_runtime(
+        user_id=user_id, workspace_id=workspace_id, llm=model, memory=memory,
+    )
+    await runtime.launch_turn(launch)
+    task = execution.local_execution_task(turn_id)
+    assert task is not None
+    try:
+        await asyncio.wait_for(stream_started.wait(), timeout=5)
+        assert backend_pids
+        active = await postgres.execute(
+            text(
+                "SELECT pid, state FROM pg_stat_activity "
+                "WHERE pid = ANY(:pids) AND xact_start IS NOT NULL"
+            ),
+            {"pids": list(backend_pids)},
+        )
+        assert active.all() == [], "主模型等待期间不能留有运行时事务"
+        assert record_tool_sql.await_count == int(after_tool)
+        assert append.await_count == int(after_tool)
+    finally:
+        release_stream.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    assert append.await_count == 1 + int(after_tool)
+    assert append.await_args is not None
+    _, _, _, role, content, phase, *_ = append.await_args.args
+    assert role == "assistant"
+    assert phase == "finalizing"
+    assert AssistantMessage.from_content(content).text == "模型答复"
+    events = (await store.capture(str(turn_id))).entries
+    assert events[-1][1]["status"] == "completed"
 
 
 @pytest.mark.parametrize("database_failure", [True, False])

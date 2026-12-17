@@ -8,11 +8,9 @@ from runtime.lead_loop import LeadLoopPolicy
 
 
 def test_lead_load_context_resolves_execution_for_artifacts(monkeypatch) -> None:
-    """主 Agent 构造上下文时应使用当前执行体的数据库和身份上下文读取附件。"""
+    """主 Agent 用当前执行身份读取附件。"""
     workspace_id, user_id, session_id = uuid7(), uuid7(), uuid7()
-    database = object()
     execution = SimpleNamespace(
-        calls=SimpleNamespace(db=database),
         run=SimpleNamespace(workspace_id=workspace_id, user_id=user_id),
     )
     policy = object.__new__(LeadLoopPolicy)
@@ -41,7 +39,6 @@ def test_lead_load_context_resolves_execution_for_artifacts(monkeypatch) -> None
     captured: dict[str, object] = {}
 
     async def fake_load_model_artifacts(
-        db: object,
         messages: tuple[object, ...],
         *,
         workspace_id: UUID | None,
@@ -49,7 +46,6 @@ def test_lead_load_context_resolves_execution_for_artifacts(monkeypatch) -> None
     ) -> tuple[object, ...]:
         captured.update(
             {
-                "db": db,
                 "messages": messages,
                 "workspace_id": workspace_id,
                 "user_id": user_id,
@@ -62,7 +58,6 @@ def test_lead_load_context_resolves_execution_for_artifacts(monkeypatch) -> None
 
     request = asyncio.run(policy.load_context(LoopRound(index=0)))
 
-    assert captured["db"] is database
     assert captured["workspace_id"] == workspace_id
     assert captured["user_id"] == user_id
     assert request.context.messages[0].text == "请读取附件"

@@ -1,8 +1,7 @@
 """主 Agent 的回合循环：组装本回合的角色与工具，按 LeadLoopPolicy 跑共用的 ReAct 骨架。
 
-执行体（runtime/lead.py 的 LeadExecution）使用本次后台执行的数据库会话。轮次边界认领用户发言与队友收件并把阶段推进到 model、assistant 消息落库时
-阶段推进到 tools 或 finalizing、Stop hook 要求续跑的 user 消息、工具调用的账本与结果行；上下文经读取操作加载，
-压缩在事务外调模型、按读到的快照条件写回。模型调用、Hook 与 I/O 型工具都在事务之外。
+轮次认领、读取上下文和保存模型结果各有事务边界。主模型、压缩模型与图片下载在事务外执行。
+一批工具正常结束后提交本批写入，下一轮再读取模型上下文。
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from uuid import UUID
 
 from core.config import settings
 from core.events import MAIN, RuntimeEvent, StreamEvent
+from database.engine import AsyncSessionLocal
 from harness.app.loop import (
     LoopExit,
     LoopPolicy,
@@ -31,12 +31,14 @@ from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage, tool_use_ids
 from harness.domain.roles.assistant import Assistant
 from runtime.artifact_context import load_model_artifacts
+from runtime.execution import commit_tool_batch
 from runtime.lead_context import lead_role
 from runtime.operations.turn import (
     SuspendedInteraction,
     append_turn_message,
     begin_turn_round,
     load_turn_context,
+    read_active_plan,
     read_skill_catalog,
     save_turn_snapshot,
 )
@@ -103,20 +105,21 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
     async def before_round(self, loop_round: LoopRound) -> None:
         # 轮次边界：认领运行中追加的用户发言与 lead 收件（合计至多 20 条、2 万字）合并成一条用户消息入史，
-        # 阶段推进到 model；认领事件在当前数据库会话写入后发出。
+        # 阶段推进到 model；认领事件在提交后发出。
         execution = self._execution
-        db = execution.calls.db
         stream_offset = await execution.bus.reserve()
-        started = await begin_turn_round(
-            db,
-            self._session_id,
-            self._turn.id,
-            stream_offset=stream_offset,
-        )
-        if not started.events:
+        try:
+            async with AsyncSessionLocal.begin() as db:
+                started = await begin_turn_round(
+                    db,
+                    self._session_id,
+                    self._turn.id,
+                    stream_offset=stream_offset,
+                )
+            for event in started.events:
+                await execution.bus.emit(event)
+        finally:
             await execution.bus.release(stream_offset)
-        for event in started.events:
-            await execution.bus.emit(event)
         claimed = started.inputs
         if claimed.user_inputs:
             logger.info(
@@ -156,7 +159,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             },
         )
         messages = await load_model_artifacts(
-            execution.calls.db,
             messages_from_rows(self._context),
             workspace_id=execution.run.workspace_id,
             user_id=execution.run.user_id,
@@ -190,17 +192,17 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         if continuation is None:
             return LoopExit(await self._finish())
         # 续跑的 user 消息落库时阶段回到 model：此后中断从已落库的历史重新发起本轮调用。
-        db = self._execution.calls.db
-        await append_turn_message(
-            db,
-            self._session_id,
-            self._turn.id,
-            "user",
-            UserMessage(text=continuation).to_content(),
-            "model",
-            None,
-            None,
-        )
+        async with AsyncSessionLocal.begin() as db:
+            await append_turn_message(
+                db,
+                self._session_id,
+                self._turn.id,
+                "user",
+                UserMessage(text=continuation).to_content(),
+                "model",
+                None,
+                None,
+            )
         return None
 
     async def execute_tools(
@@ -216,11 +218,12 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             budget=self._budget,
         )
         if interaction is None:
+            await commit_tool_batch(self._execution.calls.db)
             return None
         return LoopExit(TurnLoopResult(suspended=True, interaction=interaction))
 
     async def flush(self) -> None:
-        """每一步已各自提交，没有待刷新的写入。"""
+        """正常工具批次已提交，挂起由执行包装层提交。"""
 
     async def on_exhausted(self) -> TurnLoopResult:
         # 达到轮数上限:禁用工具最后调一次 LLM,产出最终答复(优雅降级)。
@@ -231,9 +234,8 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
     async def _load_messages(self) -> list[dict[str, Any]]:
         """加载本轮上下文：可压缩的历史在前（按需先压缩），本轮消息在后。"""
         execution = self._execution
-        context = await load_turn_context(
-            execution.calls.db, self._turn.id, self._rendered_memories
-        )
+        async with AsyncSessionLocal() as db:
+            context = await load_turn_context(db, self._turn.id, self._rendered_memories)
         # 本回合已落库的工具调用（恢复人工交互、续跑时含此前的）占用的 ID 不再分给模型的新调用。
         self._assembler.tool_ids.reserve(tool_use_ids(context.current))
         history = await execution.compaction.maybe_compact(
@@ -249,7 +251,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         """L2 摘要实际读取图片，附件字节只在压缩模型调用期间存在于内存。"""
         execution = self._execution
         messages = await load_model_artifacts(
-            execution.calls.db,
             context.messages,
             workspace_id=execution.run.workspace_id,
             user_id=execution.run.user_id,
@@ -263,20 +264,18 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
     def _snapshot_saver(self, base_snapshot_id: UUID | None) -> Any:
         """压缩快照的条件写回：以读上下文时的最新快照为基线。"""
-        execution = self._execution
-
         async def save(
             messages: list[dict[str, Any]], summary: str, through_message_id: UUID
         ) -> bool:
-            db = execution.calls.db
-            return await save_turn_snapshot(
-                db,
-                self._session_id,
-                base_snapshot_id,
-                messages,
-                summary,
-                through_message_id,
-            )
+            async with AsyncSessionLocal.begin() as db:
+                return await save_turn_snapshot(
+                    db,
+                    self._session_id,
+                    base_snapshot_id,
+                    messages,
+                    summary,
+                    through_message_id,
+                )
 
         return save
 
@@ -284,19 +283,19 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         """assistant 消息落库，阶段同一次写推进：带工具调用的进 tools，否则进 finalizing。"""
         provider, effective_model = self._configuration.llm_attribution(round_settings)
         phase = "tools" if reply.tool_calls else "finalizing"
-        db = self._execution.calls.db
         await self._execution.bus.flush()
-        return await append_turn_message(
-            db,
-            self._session_id,
-            self._turn.id,
-            "assistant",
-            reply.assistant_blocks,
-            phase,
-            provider,
-            effective_model,
-            stream_offset=self._execution.bus.folded_offset,
-        )
+        async with AsyncSessionLocal.begin() as db:
+            return await append_turn_message(
+                db,
+                self._session_id,
+                self._turn.id,
+                "assistant",
+                reply.assistant_blocks,
+                phase,
+                provider,
+                effective_model,
+                stream_offset=self._execution.bus.folded_offset,
+            )
 
     async def _finalize_without_tools(self) -> UUID:
         """禁用工具再调一次 LLM,产出最终答复并落库。
@@ -306,7 +305,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         round_settings = self._configuration.round_settings(self._session)
         context = await self._load_messages()
         messages = await load_model_artifacts(
-            self._execution.calls.db,
             messages_from_rows(context),
             workspace_id=self._execution.run.workspace_id,
             user_id=self._execution.run.user_id,
@@ -382,11 +380,10 @@ async def run_lead_turn(
 
     # skill catalog 每次 run 取一次缓存复用(仅主代理注入,§15.2):进 for 循环前取一次,
     # 循环内各轮共用,避免每轮 loop 都打 DB。
-    db = execution.calls.db
-    skills_catalog = await read_skill_catalog(db, workspace_id, configuration.skill_ids)
-    # 已冻结时复用同一回合的召回结果，否则选择后写入本次执行会话。
+    async with AsyncSessionLocal() as db:
+        skills_catalog = await read_skill_catalog(db, workspace_id, configuration.skill_ids)
+    # 召回内部在事务外调用选择器模型，并单独写入冻结结果。
     memory_recall = await execution.memory.recall(
-        db,
         TurnRef(
             workspace_id=turn.workspace_id,
             user_id=turn.user_id,
@@ -399,7 +396,8 @@ async def run_lead_turn(
         # 正文由会话加载拼到本轮起始的用户消息前面，目录由角色放进系统提示末段。
         rendered_memories = memory_recall.message_prefix
 
-    active_plan = await execution.executor.active_plan()
+    async with AsyncSessionLocal() as db:
+        active_plan = await read_active_plan(db, session_id)
     active_tools = configuration.tools_for_mode(active_plan is not None)
     # 系统指令按回合冻结，完整指令供本回合内多轮工具迭代复用。
     role = lead_role(

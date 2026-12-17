@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid7
@@ -12,10 +16,12 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application import actions, commands
+from application.build_diagnostics import ApplicationBuildDiagnostic
 from application.context import create_development_session
 from application.definition import ApplicationDefinition, RuntimeCapabilities, UICommandDefinition
 from application.runtime_context import create_runtime_session
 from application.runtime_service import ApplicationRuntimeService, RuntimeAccess
+from application.schemas import ApplicationBuildResponse
 from core.errors import AgentException
 from core.events import RuntimeEvent
 from core.run_state import TurnState, fold
@@ -68,6 +74,172 @@ def test_application_tools_are_scoped_to_the_lead_and_context() -> None:
         "application_apply_file_changes"
         not in require_context_kind("application_runtime").tool_pack
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("pending_commit", [False, True])
+async def test_wait_for_build_returns_structured_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    pending_commit: bool,
+) -> None:
+    from application import service as application_service
+    from harness.adapters.tools.builtin import application_development
+
+    application_id = uuid7()
+    version_id = uuid7()
+    diagnostic = ApplicationBuildDiagnostic(
+        phase="checking",
+        stream="stderr",
+        message="Property 'missing' does not exist",
+        path="src/App.tsx",
+        line=12,
+        column=17,
+        code="TS2339",
+    )
+    build = ApplicationBuildResponse(
+        id=uuid7(),
+        application_version_id=version_id,
+        edit_sequence=4,
+        input_hash="0" * 64,
+        status="failed",
+        phase=None,
+        error_code="check_failed",
+        error_message="应用检查失败",
+        diagnostics=[diagnostic],
+        started_at=None,
+        finished_at=None,
+    )
+
+    execution_db = AsyncMock(spec=AsyncSession)
+    queued_fields = {"status": "queued", "error_code": None, "error_message": None, "diagnostics": []}
+    queued = build.model_copy(update=queued_fields)
+    running = queued.model_copy(update={"status": "running", "phase": "checking"})
+    responses = iter([None] if pending_commit else [queued, running, build])
+    reads: list[AsyncSession] = []
+    closed_reads: list[AsyncSession] = []
+
+    @asynccontextmanager
+    async def read_session() -> AsyncIterator[AsyncSession]:
+        db = AsyncMock(spec=AsyncSession)
+        reads.append(db)
+        try:
+            yield db
+        finally:
+            closed_reads.append(db)
+
+    async def sleep(seconds: float) -> None:
+        assert reads == closed_reads
+
+    class FakeApplicationService:
+        def __init__(self, db: AsyncSession) -> None:
+            self.db = db
+
+        async def get_draft_build(
+            self,
+            workspace_id: UUID,
+            user_id: UUID,
+            requested_application_id: UUID,
+            requested_version_id: UUID,
+            build_id: UUID,
+        ) -> ApplicationBuildResponse | None:
+            assert requested_application_id == application_id
+            assert requested_version_id == version_id
+            assert build_id == build.id
+            if self.db is execution_db:
+                return queued
+            assert self.db is reads[-1]
+            return next(responses)
+
+    async def fake_load_development_context(
+        db: AsyncSession, ctx: ToolContext, *, lock: bool
+    ) -> tuple[object, SimpleNamespace]:
+        assert db is execution_db
+        assert lock is False
+        return object(), SimpleNamespace(
+            application_id=application_id,
+            application_version_id=version_id,
+        )
+
+    monkeypatch.setattr(application_service, "ApplicationService", FakeApplicationService)
+    monkeypatch.setattr(application_development, "AsyncSessionLocal", read_session)
+    fake_asyncio = SimpleNamespace(get_running_loop=asyncio.get_running_loop, sleep=sleep)
+    monkeypatch.setattr(application_development, "asyncio", fake_asyncio)
+    monkeypatch.setattr(
+        application_development,
+        "load_development_context",
+        fake_load_development_context,
+    )
+    ctx = ToolContext(
+        db=execution_db,
+        session_id=uuid7(),
+        user_id=uuid7(),
+        workspace_id=uuid7(),
+        profile="lead",
+    )
+    result = await application_development.ApplicationWaitForBuildTool().run(
+        application_development.ApplicationWaitForBuildInput(build_id=build.id),
+        ctx,
+    )
+
+    data = json.loads(result)
+    assert reads == closed_reads
+    if pending_commit:
+        assert len(reads) == 1
+        assert data["status"] == "queued"
+        assert data["next_action"] == "wait_for_build_next_tool_batch"
+        assert data["diagnostics"] == []
+        return
+    assert len(reads) == 3
+    assert data["status"] == "failed"
+    assert data["next_action"] == "inspect_diagnostics"
+    assert data["diagnostics"] == [
+        {
+            "severity": "error",
+            "phase": "checking",
+            "stream": "stderr",
+            "message": "Property 'missing' does not exist",
+            "path": "src/App.tsx",
+            "line": 12,
+            "column": 17,
+            "code": "TS2339",
+        }
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("version_type", "latest", "edit_sequence", "error_code"),
+    [
+        ("draft", False, 4, "build_superseded"),
+        ("draft", True, 5, "build_superseded"),
+        ("release", True, 4, "application_version_frozen"),
+    ],
+)
+async def test_draft_build_rejects_stale_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    version_type: str,
+    latest: bool,
+    edit_sequence: int,
+    error_code: str,
+) -> None:
+    from application.service import ApplicationService
+
+    workspace_id, user_id, application_id, version_id, build_id = (uuid7() for _ in range(5))
+    service = ApplicationService(AsyncMock(spec=AsyncSession))
+    build = SimpleNamespace(id=build_id, edit_sequence=4)
+    version = SimpleNamespace(version_type=version_type, edit_sequence=edit_sequence)
+    current_build_id = build_id if latest else uuid7()
+    read_build = AsyncMock(return_value=(build, version, current_build_id))
+    require_developer = AsyncMock()
+    monkeypatch.setattr(service, "_require_developer", require_developer)
+    monkeypatch.setattr(service.repo, "get_build_with_version", read_build)
+
+    with pytest.raises(AgentException) as error:
+        await service.get_draft_build(workspace_id, user_id, application_id, version_id, build_id)
+
+    assert error.value.error_code == error_code
+    require_developer.assert_awaited_once_with(workspace_id, user_id, application_id)
+    read_build.assert_awaited_once_with(application_id, version_id, build_id)
 
 
 @pytest.mark.anyio
@@ -268,6 +440,7 @@ async def test_agent_creates_draft_and_detects_stale_second_session(
         await _invoke("application_apply_file_changes", second, changes)
     assert exc.value.error_code == "application_version_conflict"
     latest = await _invoke("application_describe_draft", second, {})
+    assert latest["latest_build_id"] == saved["build_id"]
     assert latest["definition"]["ontologies"][0]["ontology_id"] == str(ontology.id)
     source = await _invoke("application_read_file", second, {"path": "src/example.ts"})
     assert source["content"] == "export const amount = 42"

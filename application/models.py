@@ -257,6 +257,10 @@ class ApplicationBuildRecord(Base):
             "jsonb_typeof(definition_snapshot) = 'object' AND jsonb_typeof(ontology_release_ids) = 'array'",
             name="ck_application_builds_snapshot",
         ),
+        CheckConstraint(
+            "jsonb_typeof(diagnostics) = 'array'",
+            name="ck_application_builds_diagnostics",
+        ),
         CheckConstraint("input_hash ~ '^[0-9a-f]{64}$'", name="ck_application_builds_input_hash"),
         CheckConstraint(
             "jsonb_typeof(toolchain) = 'object'", name="ck_application_builds_toolchain"
@@ -367,6 +371,11 @@ class ApplicationBuildRecord(Base):
     )
     error_code: Mapped[str | None] = mapped_column(String(64), comment="构建失败错误码")
     error_message: Mapped[str | None] = mapped_column(Text, comment="构建失败的用户可读说明")
+    diagnostics: Mapped[list[dict[str, Any]]] = mapped_column(
+        MutableList.as_mutable(json_type()),
+        default=list,
+        comment="构建诊断列表，包含阶段、文件、行列号、错误码和消息",
+    )
     lease_owner: Mapped[str | None] = mapped_column(String(128), comment="当前构建租约持有者")
     lease_token: Mapped[UUID | None] = mapped_column(comment="当前构建租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(

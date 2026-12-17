@@ -26,6 +26,7 @@ APPLICATION_DEVELOPMENT_TOOLS = (
     "application_list_files",
     "application_read_file",
     "application_apply_file_changes",
+    "application_wait_for_build",
     *APPLICATION_PREVIEW_TOOLS,
 )
 
@@ -157,6 +158,8 @@ register_context_kind(APPLICATION_DEVELOPMENT_CONTEXT_KIND)
 async def load_development_context(
     db: AsyncSession,
     ctx: ToolContext,
+    *,
+    lock: bool = True,
 ) -> tuple[SessionContextView, ApplicationDevelopmentContext]:
     """每次工具执行都重新解析本轮固定的草稿，发布后禁止继续写入。"""
     if (
@@ -169,7 +172,12 @@ async def load_development_context(
             "应用开发工具仅允许主 Agent 在工作区会话中调用", status_code=403
         )
     context = await SessionService(db).require_turn_context(
-        ctx.session_id, ctx.turn_id, ctx.user_id, ctx.workspace_id, APPLICATION_DEVELOPMENT_KIND
+        ctx.session_id,
+        ctx.turn_id,
+        ctx.user_id,
+        ctx.workspace_id,
+        APPLICATION_DEVELOPMENT_KIND,
+        lock=lock,
     )
     target = await _resolve_target(db, context, ctx.user_id, ctx.workspace_id)
     return context, target

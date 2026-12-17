@@ -651,7 +651,6 @@ class ParallelOrchestrator(BaseOrchestrator):
         assembler = TurnEventAssembler(MAIN, self.session_id, turn_id=self.turn_id)
         step = AgentStep(self.llm, assembler, self.bus.emit)
         messages = await load_model_artifacts(
-            self.db,
             (UserMessage(text=prompt, artifacts=user_content.artifacts),),
             workspace_id=self.workspace_id,
             user_id=self.user_id,
@@ -752,7 +751,6 @@ class LlmRoutingOrchestrator(BaseOrchestrator):
             # 超时不在此处单独设置:客户端构造时已带 SDK 层超时
             # ({provider}_timeout_seconds,留空则由 SDK 自动计算),此处再叠一层需新增配置项,超出本次范围。
             messages = await load_model_artifacts(
-                self.db,
                 (UserMessage(text=prompt, artifacts=user_content.artifacts),),
                 workspace_id=self.workspace_id,
                 user_id=self.user_id,
@@ -937,7 +935,7 @@ class WorkflowRuntime:
                 RuntimeEvent.session_ready(session.id, session.title, session.status)
             )
             # 每回合解析一次作用域工具，全部成员共用；成员各按自己的 server 绑定选可见集。
-            resolved = await self._resolve_scope(db)
+            resolved = await self._resolve_scope()
             await self._configure_model(session)
             plan = start.plan
             if plan is None:
@@ -1051,12 +1049,12 @@ class WorkflowRuntime:
             )
         )
 
-    async def _resolve_scope(self, db: AsyncSession) -> ResolvedScope:
+    async def _resolve_scope(self) -> ResolvedScope:
         """按运行时可信的用户与工作区解析本回合的作用域工具；请求路径（start）不调用。"""
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         scope = ToolScope(workspace_id=self.workspace_id, user_id=self.user_id)
-        return await self.tool_resolver.resolve(db, scope)
+        return await self.tool_resolver.resolve(scope)
 
     def _build_orchestrator(
         self,

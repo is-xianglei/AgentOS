@@ -130,15 +130,19 @@ def progress(payload: dict[str, Any], command_id: UUID) -> CommandProgress | Non
     if state is None:
         raise SandboxMisconfigured(f"命令助手返回了未知的命令状态: {raw_state!r}")
     omitted = int(payload.get("stdout_omitted") or 0) + int(payload.get("stderr_omitted") or 0)
+    stdout_offset = int(payload.get("stdout_offset") or 0)
+    stderr_offset = int(payload.get("stderr_offset") or 0)
+    remaining = max(0, int(payload.get("stdout_size") or 0) - stdout_offset) + max(
+        0, int(payload.get("stderr_size") or 0) - stderr_offset
+    )
     return CommandProgress(
         command_id=command_id,
         state=state,
         exit_code=payload.get("exit_code"),
         stdout=_decode(payload.get("stdout_b64")),
         stderr=_decode(payload.get("stderr_b64")),
-        cursor=OutputCursor(
-            int(payload.get("stdout_offset") or 0), int(payload.get("stderr_offset") or 0)
-        ),
+        cursor=OutputCursor(stdout_offset, stderr_offset),
         omitted_bytes=omitted,
         stop_reason=payload.get("reason"),
+        remaining_bytes=remaining,
     )

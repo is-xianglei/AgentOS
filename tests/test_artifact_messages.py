@@ -1,13 +1,19 @@
 """附件消息的中立协议测试。"""
 
-from uuid import uuid7
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid7
 
 import pytest
 
+from artifact.service import ArtifactView
 from core.errors import AgentException
 from harness.adapters.models.anthropic_client import AnthropicClient
 from harness.adapters.models.openai_client import OpenAIClient
 from harness.domain.messages import ArtifactReference, UserMessage
+from runtime import artifact_context
 
 
 def test_user_message_round_trips_text_and_artifact_reference_without_bytes() -> None:
@@ -87,3 +93,69 @@ def test_provider_encoders_keep_text_and_image_order() -> None:
     assert openai[0]["content"][2]["image_url"]["url"].endswith(
         "data:image/png;base64,aW1hZ2UtYnl0ZXM="
     )
+
+
+@pytest.mark.anyio
+async def test_model_artifacts_close_metadata_session_before_downloading_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace_id, user_id = uuid7(), uuid7()
+    view = ArtifactView(
+        id=uuid7(),
+        workspace_id=workspace_id,
+        owner_user_id=user_id,
+        filename="report.png",
+        content_type="image/png",
+        size=5,
+        sha256="digest",
+        object_key="report",
+        created_at=datetime.now(UTC),
+    )
+    reference = ArtifactReference(view.id, view.filename, view.content_type)
+    message = UserMessage(text="请识别", artifacts=(reference,))
+    db = object()
+    session_open = False
+
+    @asynccontextmanager
+    async def open_session() -> AsyncIterator[object]:
+        nonlocal session_open
+        session_open = True
+        try:
+            yield db
+        finally:
+            session_open = False
+
+    async def read_metadata(
+        service: artifact_context.ArtifactService,
+        ids: list[UUID],
+        workspace: UUID,
+        user: UUID,
+    ) -> tuple[ArtifactView, ...]:
+        assert session_open
+        assert service.db is db
+        assert ids == [view.id]
+        assert (workspace, user) == (workspace_id, user_id)
+        return (view,)
+
+    async def download(target: ArtifactView) -> bytes:
+        assert not session_open
+        assert target == view
+        return b"image"
+
+    monkeypatch.setattr(artifact_context, "AsyncSessionLocal", open_session)
+    monkeypatch.setattr(artifact_context.ArtifactService, "require_message_references", read_metadata)
+    download_image = AsyncMock(side_effect=download)
+    monkeypatch.setattr(artifact_context.actions, "read_artifact_bytes", download_image)
+
+    messages = await artifact_context.load_model_artifacts(
+        (message, message),
+        workspace_id=workspace_id,
+        user_id=user_id,
+    )
+
+    assert len(messages) == 2
+    for resolved in messages:
+        assert isinstance(resolved, UserMessage)
+        assert resolved.artifacts[0].data == b"image"
+    assert reference.data is None
+    download_image.assert_awaited_once_with(view)

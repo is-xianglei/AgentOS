@@ -32,20 +32,15 @@ def _recall(memory: FrozenMemory | None) -> MemoryRecall | None:
 
 
 class BuiltinMemoryProvider(MemoryProvider):
-    """召回与继承各用一次数据库事务，提交后的提取任务分段提交。"""
+    """召回使用独立短事务，继承与登记提取任务复用调用方的会话。"""
 
     def __init__(self, models: ModelResolver) -> None:
         self.recall_runner = MemoryRecallRunner(models)
         self.models = models
 
-    async def recall(
-        self,
-        db: AsyncSession,
-        turn: TurnRef,
-    ) -> MemoryRecall | None:
+    async def recall(self, turn: TurnRef) -> MemoryRecall | None:
         """读取或冻结本轮的召回结果：目录进系统指令，正文进本轮用户消息前缀。"""
         memory = await self.recall_runner.get_or_create_context(
-            db,
             turn.workspace_id,
             turn.user_id,
             turn.turn_id,

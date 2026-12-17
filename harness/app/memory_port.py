@@ -6,7 +6,8 @@ from __future__ import annotations
 内置实现包装 memory 域（harness.adapters.memory.builtin_provider），以后接外部记忆框架时
 新增一个实现即可，不改主循环。端口与模型端口互不相关，单独成模块，不并入 ports.py。
 
-recall、inherited 与回合结束处理共享调用方提供的异步会话；after_commit 在会话提交之后执行。
+recall 自行管理数据库会话。inherited 与回合结束处理复用调用方提供的异步会话，
+after_commit 在会话提交之后执行。
 """
 
 from abc import ABC, abstractmethod
@@ -26,18 +27,14 @@ class MemoryProvider(ABC):
     """
 
     @abstractmethod
-    async def recall(
-        self,
-        db: AsyncSession,
-        turn: TurnRef,
-    ) -> MemoryRecall | None:
-        """为主 Agent 的本轮召回记忆；返回 None 表示本轮没有记忆。"""
+    async def recall(self, turn: TurnRef) -> MemoryRecall | None:
+        """为主 Agent 的本轮召回记忆。实现自行管理会话，在事务外调用外部服务。"""
 
     @abstractmethod
     async def inherited(self, db: AsyncSession, turn: TurnRef) -> MemoryRecall | None:
         """子代理继承父回合已冻结的召回结果；turn 指父回合，会话取子代理所在的会话。
 
-        只读、自管事务；父回合没有冻结结果时返回 None，绝不触发新的召回。
+        复用调用方的会话只读。父回合没有冻结结果时返回 None。
         """
 
     @abstractmethod

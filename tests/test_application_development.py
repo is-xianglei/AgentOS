@@ -6,6 +6,7 @@ from uuid import uuid4, uuid7
 import pytest
 
 from application import actions
+from application.build_diagnostics import parse_build_diagnostics
 from application.development import DevelopmentError, prepare_development
 from harness.app.sandbox import SandboxConfig
 from harness.app.sandbox_port import SandboxDriver
@@ -285,8 +286,77 @@ async def test_command_error_never_returns_preview(driver: Mock, step: str, code
             progress=AsyncMock(),
         )
     assert exc.value.code == code
+    assert exc.value.stderr == "内部详情"
     assert "内部详情" not in str(exc.value)
     driver.read_file.assert_not_awaited()
+
+
+async def test_terminal_build_uses_tail_for_unread_diagnostics(driver: Mock) -> None:
+    original_poll = driver.poll_command.side_effect
+    first_cursor = OutputCursor(stderr=65536)
+    diagnostic = "TS2322: Type 'string' is not assignable to type 'number'."
+    error_output = f"{diagnostic}\n    at file:///workspace/application/src/App.tsx:2:7\n"
+    terminal_attempts: list[bool] = []
+    log_output = AsyncMock()
+
+    def poll(
+        ref: SandboxRef,
+        command_id,
+        cursor: OutputCursor,
+        *,
+        max_bytes: int,
+        tail: bool,
+    ) -> CommandProgress:
+        spec = driver.start_command.await_args.args[1]
+        if spec.script != "deno task check":
+            return original_poll(ref, command_id, cursor, max_bytes=max_bytes, tail=tail)
+        terminal_attempts.append(tail)
+        if not tail:
+            return CommandProgress(
+                command_id,
+                CommandState.EXITED,
+                1,
+                "",
+                "x" * first_cursor.stderr,
+                first_cursor,
+                remaining_bytes=3 * max_bytes,
+            )
+        assert cursor == first_cursor
+        return CommandProgress(
+            command_id,
+            CommandState.EXITED,
+            1,
+            "",
+            error_output,
+            OutputCursor(stderr=4 * max_bytes),
+            omitted_bytes=3 * max_bytes - len(error_output),
+        )
+
+    driver.poll_command.side_effect = poll
+    with pytest.raises(DevelopmentError) as exc:
+        await prepare_development(
+            driver,
+            CONFIG,
+            application_id=APPLICATION_ID,
+            version_id=VERSION_ID,
+            sdk_hash=SDK_HASH,
+            sdk_version="1.0.0",
+            workspace_id=WORKSPACE_ID,
+            token=uuid4(),
+            ref=None,
+            command_id=None,
+            source=None,
+            progress=AsyncMock(),
+            log_output=log_output,
+        )
+    assert terminal_attempts == [False, True]
+    assert exc.value.phase == "checking"
+    assert exc.value.stderr.endswith(error_output)
+    assert len(exc.value.stderr) <= 32000
+    assert log_output.await_args.args[2].omitted_bytes > 0
+    parsed = parse_build_diagnostics(exc.value.phase, exc.value.code, "", exc.value.stderr)
+    assert parsed[0].code == "TS2322"
+    assert parsed[0].path == "src/App.tsx"
 
 
 async def test_log_output_receives_incremental_stdout_and_stderr(driver: Mock) -> None:

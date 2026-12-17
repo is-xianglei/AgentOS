@@ -98,6 +98,7 @@ _executions: dict[UUID, _Execution] = {}
 _shutting_down = False
 _execution_slots = asyncio.Semaphore(settings.run_max_local_executions)
 _pending_wakes: ContextVar[list[WakeHint] | None] = ContextVar("pending_wakes", default=None)
+_committed_wakes: ContextVar[list[WakeHint] | None] = ContextVar("committed_wakes", default=None)
 _pending_after_commit: ContextVar[list[Callable[[], Awaitable[None]]] | None] = ContextVar(
     "pending_after_commit",
     default=None,
@@ -143,6 +144,22 @@ def defer_after_commit(action: Callable[[], Awaitable[None]]) -> None:
     if actions is None:
         raise RuntimeError("提交后动作只能在后台执行期间登记")
     actions.append(action)
+
+
+async def commit_tool_batch(db: AsyncSession) -> None:
+    """提交已完成的主线工具批次，保留其唤醒提示直到回合收尾。"""
+    try:
+        await db.commit()
+    except AgentException as exc:
+        if exc.error_code != "task_queue_unavailable":
+            raise
+        logger.exception("工具批次已提交，后台任务派发未确认")
+
+    pending = _pending_wakes.get()
+    committed = _committed_wakes.get()
+    if pending is not None and committed is not None:
+        committed.extend(pending)
+        pending.clear()
 
 
 async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
@@ -277,6 +294,8 @@ async def _run(
     cancelled = False
     pending_wakes: list[WakeHint] = []
     wake_token = _pending_wakes.set(pending_wakes)
+    committed_wakes: list[WakeHint] = []
+    committed_wake_token = _committed_wakes.set(committed_wakes)
     pending_after_commit: list[Callable[[], Awaitable[None]]] = []
     after_commit_token = _pending_after_commit.set(pending_after_commit)
     committed = False
@@ -286,7 +305,10 @@ async def _run(
                 async with AsyncSessionLocal() as db:
                     await bus.emit(RunEvent.run_started(run_key, execution.session_id))
                     if state.attempt > 0 or state.last_offset > 0:
-                        watermark, sub_run_watermarks = await _resume_watermarks(db, execution)
+                        async with AsyncSessionLocal() as read_db:
+                            watermark, sub_run_watermarks = await _resume_watermarks(
+                                read_db, execution
+                            )
                         await bus.emit(
                             RunEvent.run_resumed(
                                 run_key,
@@ -357,6 +379,7 @@ async def _run(
         execution.finishing = True
         _pending_after_commit.reset(after_commit_token)
         _pending_wakes.reset(wake_token)
+        _committed_wakes.reset(committed_wake_token)
         await bus.close()
         if status is not None and not cancelled and not execution.cancel_requested:
             event = RunEvent.run_end(run_key, run_end_status(status))
@@ -373,8 +396,8 @@ async def _run(
             )
         except Exception:
             logger.exception("持久化事件序号上界失败", extra={"run_id": run_key})
-        if pending_wakes:
-            await dispatch_wakes(pending_wakes)
+        if committed_wakes or pending_wakes:
+            await dispatch_wakes(committed_wakes + pending_wakes)
         execution.bus = None
         logger.info(
             "后台执行已结束",

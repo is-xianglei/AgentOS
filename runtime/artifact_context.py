@@ -8,12 +8,11 @@ from mimetypes import guess_type
 from pathlib import PurePath
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from artifact import actions
 from artifact.constants import MAX_MODEL_IMAGE_BYTES
 from artifact.service import ArtifactService
 from core.errors import AgentException
+from database.engine import AsyncSessionLocal
 from harness.domain.messages import ArtifactReference, Message, UserMessage
 
 _SUPPORTED_IMAGE_TYPES = frozenset({"image/gif", "image/jpeg", "image/png", "image/webp"})
@@ -42,13 +41,12 @@ def _image_content_type(artifact: ArtifactReference) -> str | None:
 
 
 async def load_model_artifacts(
-    db: AsyncSession,
     messages: Sequence[Message],
     *,
     workspace_id: UUID | None,
     user_id: UUID | None,
 ) -> tuple[Message, ...]:
-    """校验附件归属并只为图片引用临时读取字节。
+    """在短会话内校验附件归属，结束会话后才读取图片字节。
 
     文档附件仍通过 read_artifact 按需读取。
     """
@@ -69,11 +67,12 @@ async def load_model_artifacts(
     if workspace_id is None or user_id is None:
         raise AgentException.message("附件消息缺少可信用户或工作区上下文")
 
-    artifact_references = await ArtifactService(db).require_message_references(
-        artifact_ids,
-        workspace_id,
-        user_id,
-    )
+    async with AsyncSessionLocal() as db:
+        artifact_references = await ArtifactService(db).require_message_references(
+            artifact_ids,
+            workspace_id,
+            user_id,
+        )
     artifacts_by_id: dict[UUID, ArtifactReference] = {}
     for view in artifact_references:
         reference = ArtifactReference(

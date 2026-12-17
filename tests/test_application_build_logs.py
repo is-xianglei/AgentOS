@@ -1,12 +1,13 @@
 """应用构建 Redis Stream 与 SSE 续读契约。"""
 
+import asyncio
 from collections import deque
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID, uuid7
 
 import pytest
 
-from application import build_logs
+from application import build_logs, worker as application_worker
 from application.build_logs import (
     START_CURSOR,
     RedisApplicationBuildLogStore,
@@ -15,6 +16,7 @@ from application.build_logs import (
     validate_build_log_cursor,
 )
 from application.build_types import BuildClaim
+from application.development import DevelopmentError
 from application.worker import ApplicationBuildWorker
 from core.redis_client import RedisClients
 from core.sse import format_sse, with_heartbeat
@@ -236,6 +238,56 @@ async def test_worker_log_writes_are_best_effort_and_include_attempt_context(
 
     store.append.side_effect = ConnectionError("Redis unavailable")
     await worker._append_log(claim, "attempt-1", {"type": "build_started"})
+
+
+@pytest.mark.anyio
+async def test_worker_persists_build_diagnostic_before_finishing_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claim = BuildClaim(
+        application_id=uuid7(),
+        workspace_id=uuid7(),
+        build_id=BUILD_ID,
+        application_version_id=uuid7(),
+        template_release_id=uuid7(),
+        source_artifact_id=uuid7(),
+        edit_sequence=1,
+        token=uuid7(),
+        toolchain={"runtime_sdk_version": "1.0.0", "sdk_sha256": "0" * 64},
+    )
+    error = DevelopmentError(
+        "check_failed",
+        "应用类型检查失败",
+        phase="checking",
+        stderr=(
+            "TS2322 [ERROR]: Type 'string' is not assignable to type 'number'.\n"
+            "    at file:///workspace/application/src/App.tsx:12:7"
+        ),
+    )
+    monkeypatch.setattr(application_worker, "prepare_development", AsyncMock(side_effect=error))
+    worker = object.__new__(ApplicationBuildWorker)
+    worker.driver = Mock()
+    worker._build_config = Mock()
+    worker._load_artifact = AsyncMock(return_value=(b"source", False))
+    worker._fail = AsyncMock(return_value=True)
+
+    async def heartbeat(claim: BuildClaim) -> None:
+        await asyncio.Event().wait()
+
+    async def publish_log(claim: BuildClaim, attempt_id: str, event: dict[str, object]) -> None:
+        if event["type"] == "build_finished":
+            worker._fail.assert_awaited_once()
+
+    worker._heartbeat = AsyncMock(side_effect=heartbeat)
+    worker._append_log = AsyncMock(side_effect=publish_log)
+    await worker._execute(claim)
+
+    record_claim, code, _, diagnostics = worker._fail.await_args.args
+    assert (record_claim, code) == (claim, "check_failed")
+    assert [(item["code"], item["path"], item["line"], item["column"]) for item in diagnostics] == [
+        ("TS2322", "src/App.tsx", 12, 7),
+    ]
+    assert worker._append_log.await_args.args[2]["status"] == "failed"
 
 
 def test_build_log_cursor_requires_ascii_stream_id() -> None:

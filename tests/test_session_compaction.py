@@ -197,7 +197,7 @@ async def test_compact_persists_summary_for_next_turn(compaction_http: Compactio
     assert case.models.for_session.await_args.args[-1] == "agent"
     assert case.session.workspace_id is not None and case.session.user_id is not None
     identity = ToolScope(workspace_id=case.session.workspace_id, user_id=case.session.user_id)
-    case.scope.list_tools.assert_awaited_once_with(case.db, identity)
+    case.scope.list_tools.assert_awaited_once_with(identity)
     turn_ref = TurnRef(case.session.workspace_id, case.session.user_id, session_id, old_turn.id)
     case.memory.inherited.assert_awaited_once_with(case.db, turn_ref)
     case.memory.recall.assert_not_awaited()

@@ -146,7 +146,6 @@ class TeammateLoopPolicy(LoopPolicy[str]):
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         work = self._work
         messages = await load_model_artifacts(
-            self._runner.db,
             messages_from_rows(work.messages),
             workspace_id=work.run.workspace_id,
             user_id=work.run.user_id,
