@@ -304,10 +304,18 @@ class Settings(BaseSettings):
     memory_extraction_shadow_enabled: bool = True
 
     # --- JWT 认证 -----------------------
-    jwt_secret_key: str = "change-this-secret-key-in-production"
+    jwt_secret_key: str
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 15
     jwt_refresh_token_expire_days: int = 7
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def _check_jwt_secret_key(cls, value: str) -> str:
+        """HS256 密钥至少需要 32 字节，避免弱密钥继续运行。"""
+        if len(value.encode("utf-8")) < 32:
+            raise ValueError("JWT 密钥至少需要 32 字节，请使用安全随机值")
+        return value
 
     @field_validator("anthropic_timeout_seconds", "openai_timeout_seconds", mode="before")
     @classmethod

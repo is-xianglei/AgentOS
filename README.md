@@ -60,7 +60,7 @@ API、事件及 JSON 中使用带连字符的 UUID 字符串。数据集物理�
 
 ```bash
 uv sync
-uv run uvicorn main:app --reload
+uv run uvicorn main:app --reload --no-access-log
 ```
 
 API 和独立流水线执行进程启动时都会检查数据库。空库会在同一事务内创建业务 schema 和
@@ -88,7 +88,9 @@ API 和独立流水线执行进程启动时都会检查数据库。空库会在�
   `AGENTOS_NATS_STREAM` 和 `AGENTOS_NATS_SUBJECT_PREFIX`，不同部署应分别设置独立的流和主题前缀。
 - `AGENTOS_MINIO_BUCKET`：每套部署共用一个桶，默认 `agentos-<namespace>-objects`，
   保存附件、导入原件、试运行结果和流水线文件。
-- `AGENTOS_JWT_SECRET_KEY`：签发访问令牌的密钥。
+- `AGENTOS_JWT_SECRET_KEY` 用于 JWT 签名，至少需要 32 字节。可用
+  `python -c 'import secrets; print(secrets.token_hex(32))'` 生成随机值；更换后已有令牌失效，
+  由该密钥派生的分享令牌密文也无法再回显。
 - `AGENTOS_LLM_PROVIDER`（anthropic / openai），以及对应的 `AGENTOS_ANTHROPIC_BASE_URL`、
   `AGENTOS_ANTHROPIC_API_KEY`、`AGENTOS_ANTHROPIC_MODEL` 或 `AGENTOS_OPENAI_BASE_URL`、
   `AGENTOS_OPENAI_API_KEY`、`AGENTOS_OPENAI_MODEL`。工作区里配置了模型时优先用工作区的，这组配置只作回退。

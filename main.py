@@ -180,4 +180,4 @@ if __name__ == "__main__":
         sys.exit(asyncio.run(pipeline_executor()))
     if sys.argv[1:2] == ["register-application-template"]:
         sys.exit(asyncio.run(register_application_template()))
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)
