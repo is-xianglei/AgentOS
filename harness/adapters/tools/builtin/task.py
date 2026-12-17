@@ -24,18 +24,6 @@ from task.service import TaskService
 _STATUS_MARKERS = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
 
 
-def _render_tasks(tasks: list[TaskRecord]) -> str:
-    """把任务列表渲染成带状态标记的多行文本。"""
-    if not tasks:
-        return "(no tasks)"
-    lines: list[str] = []
-    for task in tasks:
-        marker = _STATUS_MARKERS.get(task.status, "[?]")
-        blocked = f" (blocked by: {list(task.blocked_by)})" if task.blocked_by else ""
-        lines.append(f"{marker} #{task.id}: {task.subject}{blocked}")
-    return "\n".join(lines)
-
-
 # ---------------------------------------------------------------------------
 # TaskCreate:创建任务
 # ---------------------------------------------------------------------------
@@ -190,4 +178,13 @@ class TaskListTool(PydanticTool):
     )
 
     async def run(self, args: TaskListInput, ctx: ToolContext) -> str:
-        return _render_tasks(await TaskService(ctx.require_db()).list_by_session(ctx.session_id))
+        """把任务列表渲染成带状态标记的多行文本。"""
+        tasks:list[TaskRecord] = await TaskService(ctx.require_db()).list_by_session(ctx.session_id)
+        if not tasks:
+            return "(no tasks)"
+        lines: list[str] = []
+        for task in tasks:
+            marker = _STATUS_MARKERS.get(task.status, "[?]")
+            blocked = f" (blocked by: {list(task.blocked_by)})" if task.blocked_by else ""
+            lines.append(f"{marker} #{task.id}: {task.subject}{blocked}")
+        return "\n".join(lines)

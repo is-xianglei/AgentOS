@@ -37,7 +37,7 @@ async def create_preview_url(
     build_id: UUID,
 ) -> dict[str, object]:
     artifact = await preview.authorize_preview_access(
-        db, workspace_id, current_user.id, application_id, build_id
+        db, workspace_id, current_user.id, application_id, build_id, reserve=True
     )
     ticket, expires_at = preview.issue_preview_ticket(artifact, current_user.id)
     # 仅返回同源路径，避免信任客户端可控的 Host 头生成绝对 URL。

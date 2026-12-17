@@ -15,13 +15,22 @@ from workspace.models import WorkspaceRecord
 
 def test_entity_keys_and_foreign_keys_use_native_uuid() -> None:
     shared_keys = {
-        "application.application_runtimes": "application.applications.id",
+        "application.application_runtimes": "application.application_versions.id",
         "runtime.workflow_turns": "runtime.session_turns.id",
     }
     for table in Base.metadata.tables.values():
         for fk in table.foreign_keys:
             assert fk.parent.type.python_type is fk.column.type.python_type is UUID, fk
 
+        if table.fullname == "application.application_version_ontology_bindings":
+            assert list(table.primary_key.columns.keys()) == [
+                "application_version_id",
+                "ontology_release_id",
+            ]
+            assert all(
+                key.foreign_keys and key.default is None for key in table.primary_key.columns
+            )
+            continue
         (key,) = table.primary_key.columns
         if table.fullname == "dataset.dataset_write_locks":
             assert key.name == "lock_key" and key.type.python_type is str

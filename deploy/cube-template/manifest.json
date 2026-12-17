@@ -1,0 +1,12 @@
+{
+  "template_name": "react-vite",
+  "version_number": "1.0.0",
+  "runtime_sdk_version": "1.0.0",
+  "toolchain": {
+    "node": "24.24.0",
+    "deno": "2.9.9",
+    "vite": "8.4.2",
+    "react": "19.2.9",
+    "pnpm": "10.34.10"
+  }
+}

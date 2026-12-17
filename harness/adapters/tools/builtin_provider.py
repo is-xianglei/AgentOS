@@ -3,8 +3,17 @@
 from harness.adapters.tools.builtin import (
     AgentTool,
     ApplicationApplyFileChangesTool,
+    ApplicationCatalogTool,
+    ApplicationCreateTool,
+    ApplicationDescribeDraftTool,
+    ApplicationDevelopTool,
     ApplicationListFilesTool,
+    ApplicationOntologyReleasesTool,
     ApplicationReadFileTool,
+    ApplicationRuntimeGetPageContextTool,
+    ApplicationRuntimeReadTool,
+    ApplicationRuntimeRunActionTool,
+    ApplicationUICommandTool,
     AskUserQuestionTool,
     BashListTool,
     BashOutputTool,
@@ -92,10 +101,19 @@ class BuiltinToolProvider(ToolProvider):
             OntologyRunActionTool(),
             OntologySentinelTool(),
             OntologySemanticWriteTool(),
-            # 应用开发工具始终登记策略，但只由 active application_development 上下文注入回合。
+            # 普通主 Agent 可创建应用或选择草稿，源码和运行工具按会话上下文注入。
+            ApplicationCatalogTool(),
+            ApplicationOntologyReleasesTool(),
+            ApplicationCreateTool(),
+            ApplicationDevelopTool(),
+            ApplicationDescribeDraftTool(),
             ApplicationListFilesTool(),
             ApplicationReadFileTool(),
             ApplicationApplyFileChangesTool(),
+            ApplicationRuntimeGetPageContextTool(),
+            ApplicationRuntimeReadTool(),
+            ApplicationRuntimeRunActionTool(),
+            ApplicationUICommandTool(),
         ]
 
 

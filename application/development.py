@@ -1,11 +1,13 @@
 """在独立的 Cube 开发沙箱中准备应用，生成与 HMR 隔离的候选预览。"""
 
 import asyncio
+import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from uuid import UUID, uuid7
 
+from application import actions
 from harness.app.sandbox import SandboxConfig
 from harness.app.sandbox_port import SandboxDriver
 from harness.domain.sandbox import (
@@ -65,10 +67,13 @@ async def prepare_development(
     command_id: UUID | None,
     source: bytes | None,
     progress: Progress,
+    version_id: UUID,
+    sdk_version: str,
+    sdk_hash: str,
     offline: bool | None = None,
     log_output: LogOutput | None = None,
 ) -> bytes:
-    """优先复用当前修订的沙箱。仅在确认丢失时重建，连接超时不能视为丢失。"""
+    """优先复用当前版本的沙箱。仅在确认丢失时重建，连接超时不能视为丢失。"""
     capabilities = driver.capabilities
     if driver.name != "cube" or not capabilities.isolated or not capabilities.user_switch:
         raise DevelopmentError("sandbox_unsupported", "应用开发需要支持用户隔离的 Cube 沙箱")
@@ -93,6 +98,7 @@ async def prepare_development(
     labels = {
         "agentos-application-deployment": config.deployment_tag,
         "agentos-application": str(application_id),
+        "agentos-application-version": str(version_id),
         "agentos-workspace": str(workspace_id),
         "agentos-creation-token": str(token),
     }
@@ -107,19 +113,38 @@ async def prepare_development(
             logger.exception("释放未登记的开发沙箱失败，应用 ID=%s", application_id)
         raise
 
+    sdk = await asyncio.to_thread(actions.sdk_archive, sdk_version)
+    if hashlib.sha256(sdk).hexdigest() != sdk_hash:
+        raise DevelopmentError("sdk_mismatch", "运行 SDK 与模板发布版不匹配")
+    files = [
+        FileWrite(
+            "/workspace/application.py", (actions.TEMPLATE_ROOT / "application.py").read_bytes()
+        ),
+        FileWrite("/workspace/runtime-sdk.zip", sdk),
+    ]
     if source is not None:
-        files = [FileWrite("/workspace/source.zip", source)]
-        await driver.write_files(ref, files, run_as=None)
+        files.append(FileWrite("/workspace/source.zip", source))
+    await driver.write_files(ref, files, run_as=None)
     # 管理身份只在全新镜像上初始化目录和权限，后续所有项目命令均降权。
     result = await driver.exec(
         ref,
-        ["/usr/local/bin/agentos-application-prepare"],
+        [
+            "python3",
+            "-I",
+            "/workspace/application.py",
+            "prepare",
+            str(application_id),
+            str(version_id),
+            sdk_version,
+        ],
         run_as=None,
         cwd="/workspace",
         deadline_seconds=config.exec_timeout_seconds,
     )
     if result.exit_code != 0:
-        raise DevelopmentError("initialization_failed", "应用源码初始化失败，请检查模板与受保护文件")
+        raise DevelopmentError(
+            "initialization_failed", "应用源码初始化失败，请检查模板与受保护文件"
+        )
     return await _build_preview(
         driver,
         config,
@@ -218,9 +243,7 @@ async def _ensure_vite(
 ) -> UUID:
     if command_id is not None:
         await progress("starting_dev_server", ref, command_id)
-        if await _vite_ready(
-            driver, ref, command_id, config.exec_timeout_seconds, log_output
-        ):
+        if await _vite_ready(driver, ref, command_id, config.exec_timeout_seconds, log_output):
             return command_id
         status = await driver.inspect_command(ref, command_id)
         if status is not None and not status.state.terminal:
@@ -304,7 +327,7 @@ async def _build_preview(
         driver,
         ref,
         config,
-        "/usr/local/bin/agentos-application-pack",
+        "python3 -I /workspace/application.py pack",
         "packaging_failed",
         "应用预览打包失败",
         "packaging",

@@ -1,14 +1,14 @@
-"""主 Agent 的应用开发上下文绑定。"""
+"""主 Agent 的应用开发上下文。每个会话固定到一个可编辑的草稿版本。"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from application.runtime_context import APPLICATION_PREVIEW_TOOLS, APPLICATION_TARGET_KIND
 from core.errors import AgentException
 from harness.domain.prompts.application import render_application_development
 from session.contexts import ContextKind, register_context_kind
@@ -21,23 +21,45 @@ if TYPE_CHECKING:
     from harness.domain.tool import ToolContext
 
 APPLICATION_DEVELOPMENT_KIND = "application_development"
-APPLICATION_TARGET_KIND = "application"
 APPLICATION_DEVELOPMENT_TOOLS = (
+    "application_describe_draft",
     "application_list_files",
     "application_read_file",
     "application_apply_file_changes",
+    *APPLICATION_PREVIEW_TOOLS,
 )
 
 
 class ApplicationDevelopmentState(BaseModel):
-    """每个会话独立保存目标应用和乐观并发基线。"""
+    """仅保存会话的乐观并发基线，源码和绑定始终按目标版本解析。"""
 
     model_config = ConfigDict(extra="forbid")
+    expected_edit_sequence: int = Field(ge=0)
 
-    application_id: UUID
-    application_name: str
-    base_revision_id: UUID | None
-    protected_files: tuple[str, ...] = ()
+
+async def _bind(
+    service: SessionService,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
+    target: ApplicationDevelopmentContext,
+) -> SessionContextView:
+    state = ApplicationDevelopmentState(expected_edit_sequence=target.edit_sequence)
+    metadata = {
+        "application_id": str(target.application_id),
+        "application_version_id": str(target.application_version_id),
+        "mode": "development",
+    }
+    return await service.bind_context(
+        session_id,
+        user_id,
+        workspace_id,
+        kind=APPLICATION_DEVELOPMENT_KIND,
+        target_kind=APPLICATION_TARGET_KIND,
+        target_id=target.application_version_id,
+        state=state.model_dump(mode="json"),
+        metadata=metadata,
+    )
 
 
 async def bind_development_context(
@@ -46,28 +68,15 @@ async def bind_development_context(
     user_id: UUID,
     workspace_id: UUID,
     application_id: UUID,
+    version_id: UUID,
 ) -> SessionContextView:
-    """校验会话与应用开发权限后激活对应的应用上下文。"""
+    """校验会话与应用开发权限后激活对应的草稿。"""
     from application.service import ApplicationService
 
     target = await ApplicationService(db).get_development_context(
-        workspace_id, user_id, application_id
+        workspace_id, user_id, application_id, version_id
     )
-    state = ApplicationDevelopmentState(
-        application_id=target.application_id,
-        application_name=target.name,
-        base_revision_id=target.draft_revision_id,
-        protected_files=target.protected_files,
-    )
-    return await SessionService(db).bind_context(
-        session_id,
-        user_id,
-        workspace_id,
-        kind=APPLICATION_DEVELOPMENT_KIND,
-        target_kind=APPLICATION_TARGET_KIND,
-        target_id=application_id,
-        state=state.model_dump(mode="json"),
-    )
+    return await _bind(SessionService(db), session_id, user_id, workspace_id, target)
 
 
 async def create_development_session(
@@ -75,50 +84,34 @@ async def create_development_session(
     user_id: UUID,
     workspace_id: UUID,
     application_id: UUID,
+    version_id: UUID,
 ) -> SessionResponse:
-    """创建普通主 Agent 会话并在同一事务中绑定应用开发上下文。"""
+    """创建普通主 Agent 会话并在同一事务中绑定草稿。"""
     from application.service import ApplicationService
 
     target = await ApplicationService(db).get_development_context(
-        workspace_id,
-        user_id,
-        application_id,
+        workspace_id, user_id, application_id, version_id
     )
     service = SessionService(db)
-    session = await service.create(
-        title=target.name,
-        metadata={
-            "app_id": str(application_id),
-            "application_id": str(application_id),
-        },
-        user_id=user_id,
-        workspace_id=workspace_id,
-    )
-    await bind_development_context(
-        db,
-        session.id,
-        user_id,
-        workspace_id,
-        application_id,
-    )
-    return SessionResponse.of(session, await service.status_of(session))
+    session = await service.create(title=target.name, user_id=user_id, workspace_id=workspace_id)
+    await _bind(service, session.id, user_id, workspace_id, target)
+    return await service.response(session, user_id, workspace_id)
 
 
 async def _resolve_target(
     db: AsyncSession,
-    context: SessionContextRecord,
+    context: SessionContextRecord | SessionContextView,
     user_id: UUID,
     workspace_id: UUID,
 ) -> ApplicationDevelopmentContext:
     from application.service import ApplicationService
 
-    state = ApplicationDevelopmentState.model_validate(context.state or {})
-    if state.application_id != context.target_id:
+    if context.target_kind != APPLICATION_TARGET_KIND or context.target_id is None:
         raise AgentException.message(
             "应用开发上下文目标无效", status_code=409, error_code="application_context_invalid"
         )
     return await ApplicationService(db).get_development_context(
-        workspace_id, user_id, state.application_id
+        workspace_id, user_id, None, context.target_id
     )
 
 
@@ -136,17 +129,25 @@ async def _can_write(
         return False
 
 
-def _prompt(state: Mapping[str, Any]) -> str:
-    parsed = ApplicationDevelopmentState.model_validate(state)
-    return render_application_development(parsed.application_name, parsed.application_id)
-
-
 APPLICATION_DEVELOPMENT_CONTEXT_KIND = ContextKind(
     key=APPLICATION_DEVELOPMENT_KIND,
     target_kind=APPLICATION_TARGET_KIND,
     state_model=ApplicationDevelopmentState,
     tool_pack=APPLICATION_DEVELOPMENT_TOOLS,
-    prompt_fragment=_prompt,
+    # 会话沙箱与应用构建沙箱是两个工作区。技能仍可查阅，源码统一经草稿工具读写。
+    hidden_tools=(
+        "Read",
+        "Write",
+        "Edit",
+        "Glob",
+        "Grep",
+        "Bash",
+        "BashOutput",
+        "BashStop",
+        "BashList",
+        "SkillRun",
+    ),
+    prompt_fragment=render_application_development,
     resolve_target=_resolve_target,
     can_write=_can_write,
 )
@@ -154,20 +155,21 @@ register_context_kind(APPLICATION_DEVELOPMENT_CONTEXT_KIND)
 
 
 async def load_development_context(
-    db: AsyncSession, ctx: ToolContext
-) -> tuple[SessionContextView, ApplicationDevelopmentState]:
-    """只读取本轮开始时绑定并且仍处于活跃状态的应用上下文。"""
+    db: AsyncSession,
+    ctx: ToolContext,
+) -> tuple[SessionContextView, ApplicationDevelopmentContext]:
+    """每次工具执行都重新解析本轮固定的草稿，发布后禁止继续写入。"""
     if (
-        ctx.profile != "lead" or ctx.turn_id is None
-        or ctx.user_id is None or ctx.workspace_id is None
+        ctx.profile != "lead"
+        or ctx.turn_id is None
+        or ctx.user_id is None
+        or ctx.workspace_id is None
     ):
-        raise AgentException.message("应用开发工具仅允许主 Agent 在工作区会话中调用", status_code=403)
+        raise AgentException.message(
+            "应用开发工具仅允许主 Agent 在工作区会话中调用", status_code=403
+        )
     context = await SessionService(db).require_turn_context(
         ctx.session_id, ctx.turn_id, ctx.user_id, ctx.workspace_id, APPLICATION_DEVELOPMENT_KIND
     )
-    state = ApplicationDevelopmentState.model_validate(context.state)
-    if state.application_id != context.target_id or context.target_kind != APPLICATION_TARGET_KIND:
-        raise AgentException.message(
-            "应用开发上下文目标无效", status_code=409, error_code="application_context_invalid"
-        )
-    return context, state
+    target = await _resolve_target(db, context, ctx.user_id, ctx.workspace_id)
+    return context, target

@@ -116,6 +116,19 @@ class ReleaseRef:
     release_id: UUID
     version_number: str
     published_at: datetime | None
+    ontology_name: str
+
+
+@dataclass(frozen=True)
+class ReleaseContract:
+    """应用固定的本体结构和当前正式投影，同一版本可共享快照。"""
+
+    ontology_id: UUID
+    release_id: UUID
+    version_number: str
+    snapshot: dict[str, Any]
+    current_release_id: UUID | None
+    current_snapshot: dict[str, Any] | None
 
 
 class OntologyService:
@@ -218,9 +231,29 @@ class OntologyService:
                 ontology_id=owner_ontology_id,
                 release_id=release_id,
                 version_number=version_number,
-                published_at=None,
+                published_at=published_at,
+                ontology_name=name,
             )
-            for release_id, (owner_ontology_id, version_number) in rows.items()
+            for release_id, (owner_ontology_id, version_number, name, published_at) in rows.items()
+        }
+
+    async def release_contracts(
+        self, workspace_id: UUID, release_ids: Sequence[UUID], *, lock: bool = False
+    ) -> dict[UUID, ReleaseContract]:
+        """按发布版 ID 查找工作区内的本体结构，未就绪的投影没有当前快照。"""
+        if not release_ids:
+            return {}
+        rows = await self.repo.release_contracts(workspace_id, release_ids, lock=lock)
+        return {
+            pinned.id: ReleaseContract(
+                ontology_id=pinned.ontology_id,
+                release_id=pinned.id,
+                version_number=pinned.version_number,
+                snapshot=pinned.snapshot,
+                current_release_id=current.id if current else None,
+                current_snapshot=current.snapshot if current else None,
+            )
+            for pinned, current in rows
         }
 
     async def current_release(self, ontology: OntologyRecord) -> OntologyVersionRecord | None:
@@ -286,7 +319,9 @@ class OntologyService:
 
     async def release_ref(self, ontology: OntologyRecord, release_id: UUID | None = None) -> ReleaseRef:
         release = await self.require_release(ontology, release_id)
-        return ReleaseRef(ontology.id, release.id, release.version_number, release.published_at)
+        return ReleaseRef(
+            ontology.id, release.id, release.version_number, release.published_at, ontology.name
+        )
 
     async def user_names(self, user_ids: Sequence[UUID | None]) -> dict[UUID, str]:
         ids = sorted({item for item in user_ids if item is not None})

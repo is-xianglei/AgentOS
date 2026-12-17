@@ -5,10 +5,13 @@ import os
 import stat
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from uuid import uuid7
 from zipfile import ZipFile, ZipInfo
 
 import pytest
 
+APPLICATION_ID = str(uuid7())
+VERSION_ID = str(uuid7())
 ROOT = Path(__file__).resolve().parents[1] / "deploy" / "cube-template"
 
 
@@ -39,8 +42,9 @@ def test_restore_application_protects_entry(helper: ModuleType, tmp_path: Path) 
         archive.writestr("src/App.tsx", "example")
         for name, content in protected_files.items():
             archive.writestr(name, content)
-    helper.prepare()
+    helper.prepare(APPLICATION_ID, VERSION_ID)
     project = tmp_path / "application"
+    assert project.resolve() == tmp_path / APPLICATION_ID / VERSION_ID / "application_source"
     assert not (tmp_path / "source.zip").exists()
     for directory in (tmp_path, project, project / "src"):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o1775
@@ -52,7 +56,7 @@ def test_restore_application_protects_entry(helper: ModuleType, tmp_path: Path) 
     assert any(path.name == "App.tsx" and owner == (1000, 1000) for path, owner in owners.items())
     assert (project / "src/App.tsx").read_text() == "example"
     with pytest.raises(FileExistsError):
-        helper.prepare()
+        helper.prepare(APPLICATION_ID, VERSION_ID)
 
 
 @pytest.mark.parametrize("name", ["../x", "/absolute", "src/main.tsx", "src/link", "deno.json"])
@@ -66,7 +70,7 @@ def test_bad_source_never_publishes_directory(
             entry.external_attr = stat.S_IFLNK << 16
         archive.writestr(entry, "changed")
     with pytest.raises(ValueError):
-        helper.prepare()
+        helper.prepare(APPLICATION_ID, VERSION_ID)
     assert not (tmp_path / "application").exists()
 
 
@@ -81,6 +85,8 @@ def test_preview_uses_dist_and_rejects_links(helper: ModuleType, tmp_path: Path)
     with ZipFile(package) as archive:
         assert archive.namelist() == ["index.html"]
     original = package.read_bytes()
+    assert (tmp_path / "application_dict" / "index.html").read_text() == "preview"
+    dist.mkdir()
     os.symlink("../package.json", dist / "linked")
     with pytest.raises(ValueError):
         helper.pack()

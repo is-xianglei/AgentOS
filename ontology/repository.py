@@ -1,12 +1,13 @@
 """本体建模域的持久化：领域、本体、版本节点、试跑及试跑投影。"""
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Integer, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import aliased, load_only
 
 from ontology.models import (
     OntologyDomainRecord,
@@ -113,7 +114,7 @@ class OntologyRepository:
         )
         if for_update:
             # 只改普通列：对行取 FOR NO KEY UPDATE，不挡子表的外键检查。
-            stmt = stmt.with_for_update(key_share=True)
+            stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
     async def get_by_id(self, ontology_id: UUID, *, for_update: bool = False) -> OntologyRecord | None:
@@ -225,13 +226,15 @@ class OntologyRepository:
         release_ids: Sequence[UUID] | None,
         ontology_id: UUID | None,
         include_deleted: bool,
-    ) -> dict[UUID, tuple[UUID, str]]:
-        """按工作区返回发布版所属本体和版本号，避免读取完整快照。"""
+    ) -> dict[UUID, tuple[UUID, str, str, datetime | None]]:
+        """批量读取发布清单，避免为应用列表加载完整快照。"""
         stmt = (
             select(
                 OntologyVersionRecord.id,
                 OntologyVersionRecord.ontology_id,
                 OntologyVersionRecord.version_number,
+                OntologyRecord.name,
+                OntologyVersionRecord.published_at,
             )
             .join(OntologyRecord, OntologyRecord.id == OntologyVersionRecord.ontology_id)
             .where(
@@ -245,9 +248,42 @@ class OntologyRepository:
         if ontology_id is not None:
             stmt = stmt.where(OntologyVersionRecord.ontology_id == ontology_id)
         return {
-            row.id: (row.ontology_id, row.version_number)
+            row.id: (row.ontology_id, row.version_number, row.name, row.published_at)
             for row in await self.db.execute(stmt)
         }
+
+    async def release_contracts(
+        self, workspace_id: UUID, release_ids: Sequence[UUID], *, lock: bool
+    ) -> list[tuple[OntologyVersionRecord, OntologyVersionRecord | None]]:
+        """一次读取固定版与当前可查询的正式投影。发布应用时按本体 ID 顺序锁定指针。"""
+        pinned = OntologyVersionRecord
+        owner = OntologyRecord
+        current = aliased(OntologyVersionRecord)
+        stmt = (
+            select(pinned, current)
+            .options(
+                load_only(pinned.id, pinned.ontology_id, pinned.version_number, pinned.snapshot),
+                load_only(current.id, current.snapshot),
+            )
+            .join(owner, owner.id == pinned.ontology_id)
+            .outerjoin(
+                current,
+                (current.id == owner.current_release_id)
+                & (current.ontology_id == owner.id)
+                & (current.node_kind == "release")
+                & (owner.status == "published")
+                & (owner.projection_status == "ready"),
+            )
+            .where(
+                owner.workspace_id == workspace_id,
+                pinned.node_kind == "release",
+                pinned.id.in_(release_ids),
+            )
+            .order_by(owner.id)
+        )
+        if lock:
+            stmt = stmt.with_for_update(read=True, of=owner)
+        return [(fixed, active) for fixed, active in await self.db.execute(stmt)]
 
     async def list_versions_light(self, ontology_id: UUID) -> list[OntologyVersionRecord]:
         stmt = (

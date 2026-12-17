@@ -1,13 +1,14 @@
-"""主 Agent 应用开发上下文的文件读取与整批修订工具。"""
+"""主 Agent 应用开发上下文的文件读取与草稿保存工具。"""
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import stat
 import zipfile
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -16,12 +17,18 @@ from application.context import (
     ApplicationDevelopmentState,
     load_development_context,
 )
+from application.definition import ApplicationDefinition
+from application.schemas import ReleaseIds
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
+from harness.adapters.tools.builtin.application_runtime import APPLICATION_PREVIEW_CONTEXT_TOOLS
 from harness.domain.tool import LEAD_ONLY, PydanticTool, ReplayPolicy, ToolContext, tool_policy
 from session.contexts import register_context_tools
-from session.service import SessionService
+from session.service import SessionContextView, SessionService
+
+if TYPE_CHECKING:
+    from application.service import ApplicationDevelopmentContext
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_BATCH_FILES = 100
@@ -84,7 +91,9 @@ def _read_archive(data: bytes, protected_files: tuple[str, ...]) -> dict[str, by
                 len(entries) > _APPLICATION_SOURCE_FILE_LIMIT
                 or sum(item.file_size for item in entries) > _APPLICATION_SOURCE_EXPANDED_LIMIT
             ):
-                raise AgentException.message("应用源码解压后超过大小或文件数量限制", status_code=422)
+                raise AgentException.message(
+                    "应用源码解压后超过大小或文件数量限制", status_code=422
+                )
             entry_paths: set[str] = set()
             file_paths: set[str] = set()
             for item in entries:
@@ -102,7 +111,9 @@ def _read_archive(data: bytes, protected_files: tuple[str, ...]) -> dict[str, by
                 if path in file_paths:
                     raise AgentException.message("应用源码包含重复文件路径", status_code=422)
                 if item.file_size > MAX_FILE_BYTES:
-                    raise AgentException.message("应用文件超过 2 MiB", {"path": path}, status_code=413)
+                    raise AgentException.message(
+                        "应用文件超过 2 MiB", {"path": path}, status_code=413
+                    )
                 file_paths.add(path)
                 if any(_paths_overlap(path, protected) for protected in protected_files):
                     continue
@@ -127,7 +138,7 @@ def _write_archive(files: dict[str, bytes]) -> bytes:
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(files):
-            archive.writestr(path, files[path])
+            archive.writestr(zipfile.ZipInfo(path), files[path], compress_type=zipfile.ZIP_DEFLATED)
     result = stream.getvalue()
     if len(result) > _APPLICATION_SOURCE_LIMIT:
         raise AgentException.message("应用源码超过 32 MiB", status_code=413)
@@ -135,31 +146,99 @@ def _write_archive(files: dict[str, bytes]) -> bytes:
 
 
 async def _source_files(
-    ctx: ToolContext, permission: Permission = Permission.APPLICATION_READ,
-) -> tuple[object, ApplicationDevelopmentState, dict[str, bytes]]:
+    ctx: ToolContext,
+    *,
+    expected_edit_sequence: int | None = None,
+) -> tuple[SessionContextView, ApplicationDevelopmentContext, dict[str, bytes]]:
     from application.service import ApplicationService
 
     db = ctx.require_db()
     if ctx.user_id is None or ctx.workspace_id is None:
         raise AgentException.message("应用开发工具缺少可信用户或工作区")
+    permission = Permission.APPLICATION_READ
+    if expected_edit_sequence is not None:
+        permission = Permission.APPLICATION_WRITE
     await AuthorizationService(db).require(ctx.workspace_id, ctx.user_id, permission)
-    context, state = await load_development_context(db, ctx)
+    context, target = await load_development_context(db, ctx)
+    baseline = ApplicationDevelopmentState.model_validate(context.state)
+    if (
+        baseline.expected_edit_sequence != target.edit_sequence
+        or expected_edit_sequence is not None
+        and expected_edit_sequence != target.edit_sequence
+    ):
+        raise AgentException.message(
+            "草稿已变化，请先调用 application_describe_draft，再重新读取并合并源码",
+            {"current_edit_sequence": target.edit_sequence},
+            status_code=409,
+            error_code="application_version_conflict",
+        )
     source = await ApplicationService(db).get_development_source(
         ctx.workspace_id,
         ctx.user_id,
-        state.application_id,
-        state.base_revision_id,
+        target.application_id,
+        target.application_version_id,
+        target.edit_sequence,
     )
-    target = await ApplicationService(db).get_development_context(
-        ctx.workspace_id, ctx.user_id, state.application_id
+    files = await asyncio.to_thread(_read_archive, source, target.protected_files)
+    return context, target, files
+
+
+async def _update_baseline(ctx: ToolContext, context: SessionContextView, sequence: int) -> None:
+    assert ctx.user_id is not None and ctx.workspace_id is not None and ctx.turn_id is not None
+    state = ApplicationDevelopmentState(expected_edit_sequence=sequence)
+    await SessionService(ctx.require_db()).update_turn_context_state(
+        ctx.session_id,
+        ctx.turn_id,
+        ctx.user_id,
+        ctx.workspace_id,
+        context.id,
+        APPLICATION_DEVELOPMENT_KIND,
+        state.model_dump(mode="json"),
     )
-    if tuple(target.protected_files) != state.protected_files:
-        raise AgentException.message(
-            "应用固定的受保护文件清单已变化，请重新绑定开发上下文",
-            status_code=409,
-            error_code="application_context_stale",
+
+
+class ApplicationDescribeDraftInput(BaseModel):
+    """描述本轮上下文已选中的草稿。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ApplicationDescribeDraftTool(PydanticTool):
+    name = "application_describe_draft"
+    description = (
+        "查看草稿、本体发布版、运行定义和受保护文件，并同步本会话编辑基线。"
+        "发生冲突时先刷新，再读取最新源码合并修改。"
+    )
+    input_model = ApplicationDescribeDraftInput
+    policy = tool_policy(
+        name,
+        "read",
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=LEAD_ONLY,
+        replay=ReplayPolicy.SAFE,
+    )
+
+    async def run(self, args: ApplicationDescribeDraftInput, ctx: ToolContext) -> str:
+        db = ctx.require_db()
+        if ctx.user_id is None or ctx.workspace_id is None:
+            raise AgentException.message("应用开发工具缺少可信用户或工作区")
+        await AuthorizationService(db).require(
+            ctx.workspace_id, ctx.user_id, Permission.APPLICATION_READ
         )
-    return context, state, _read_archive(source, state.protected_files)
+        context, target = await load_development_context(db, ctx)
+        if context.state.get("expected_edit_sequence") != target.edit_sequence:
+            await _update_baseline(ctx, context, target.edit_sequence)
+        data = {
+            "name": target.name,
+            "description": target.description,
+            "application_id": target.application_id,
+            "application_version_id": target.application_version_id,
+            "expected_edit_sequence": target.edit_sequence,
+            "ontology_release_ids": target.ontology_release_ids,
+            "definition": target.definition.model_dump(mode="json"),
+            "protected_files": target.protected_files,
+        }
+        return json.dumps(data, ensure_ascii=False, default=str)
 
 
 class ApplicationListFilesInput(BaseModel):
@@ -182,11 +261,16 @@ class ApplicationListFilesTool(PydanticTool):
     )
 
     async def run(self, args: ApplicationListFilesInput, ctx: ToolContext) -> str:
-        _, _, files = await _source_files(ctx)
+        _, target, files = await _source_files(ctx)
         prefix = _archive_path(args.prefix).rstrip("/") + "/" if args.prefix else ""
         paths = sorted(path for path in files if path.startswith(prefix))
         return json.dumps(
-            {"files": paths[: args.limit], "total": len(paths), "truncated": len(paths) > args.limit},
+            {
+                "expected_edit_sequence": target.edit_sequence,
+                "files": paths[: args.limit],
+                "total": len(paths),
+                "truncated": len(paths) > args.limit,
+            },
             ensure_ascii=False,
         )
 
@@ -212,8 +296,8 @@ class ApplicationReadFileTool(PydanticTool):
     )
 
     async def run(self, args: ApplicationReadFileInput, ctx: ToolContext) -> str:
-        _, state, files = await _source_files(ctx)
-        path = _checked_path(args.path, state.protected_files)
+        _, target, files = await _source_files(ctx)
+        path = _checked_path(args.path, target.protected_files)
         content = files.get(path)
         if content is None:
             raise AgentException.message("应用文件不存在", {"path": path}, status_code=404)
@@ -224,10 +308,13 @@ class ApplicationReadFileTool(PydanticTool):
         segment = text[args.offset : args.offset + args.limit]
         return json.dumps(
             {
+                "expected_edit_sequence": target.edit_sequence,
                 "path": path,
                 "content": segment,
                 "total_characters": len(text),
-                "next_offset": args.offset + len(segment) if args.offset + len(segment) < len(text) else None,
+                "next_offset": args.offset + len(segment)
+                if args.offset + len(segment) < len(text)
+                else None,
             },
             ensure_ascii=False,
         )
@@ -245,14 +332,16 @@ class ApplicationApplyFileChangesInput(BaseModel):
 
     changes: list[ApplicationFileChange] = Field(default_factory=list, max_length=MAX_BATCH_FILES)
     delete_paths: list[ApplicationPath] = Field(default_factory=list, max_length=MAX_BATCH_FILES)
-    summary: str = Field(default="", max_length=500)
+    expected_edit_sequence: int = Field(ge=0)
+    definition: ApplicationDefinition | None = Field(default=None, description="完整 V2 运行定义")
+    ontology_release_ids: ReleaseIds | None = Field(default=None, description="完整本体发布版绑定")
 
 
 class ApplicationApplyFileChangesTool(PydanticTool):
     name = "application_apply_file_changes"
     description = (
-        "一次性提交当前应用的多文件新增、修改和删除。系统按当前会话基准修订校验并保存完整源码修订，"
-        "随后排队构建候选预览。"
+        "将源码修改、V2 运行定义和本体发布版绑定整批保存到当前草稿。"
+        "需提供本次读取时的编辑序号，省略定义或绑定则保留已有值。"
     )
     input_model = ApplicationApplyFileChangesInput
     policy = tool_policy(
@@ -267,15 +356,17 @@ class ApplicationApplyFileChangesTool(PydanticTool):
     async def run(self, args: ApplicationApplyFileChangesInput, ctx: ToolContext) -> str:
         from application.service import ApplicationService
 
-        if not args.changes and not args.delete_paths:
-            raise AgentException.message("至少提供一个文件修改或删除操作")
+        if not (args.changes or args.delete_paths or args.definition or args.ontology_release_ids):
+            raise AgentException.message("请提供源码、运行定义或本体绑定变更")
         if ctx.user_id is None or ctx.workspace_id is None:
             raise AgentException.message("应用开发工具缺少可信用户或工作区")
         if ctx.turn_id is None:
             raise AgentException.message("保存应用源码需要当前会话轮次")
-        context, state, files = await _source_files(ctx, Permission.APPLICATION_WRITE)
-        changed_paths = [_checked_path(item.path, state.protected_files) for item in args.changes]
-        deleted_paths = [_checked_path(path, state.protected_files) for path in args.delete_paths]
+        context, target, files = await _source_files(
+            ctx, expected_edit_sequence=args.expected_edit_sequence
+        )
+        changed_paths = [_checked_path(item.path, target.protected_files) for item in args.changes]
+        deleted_paths = [_checked_path(path, target.protected_files) for path in args.delete_paths]
         all_paths = changed_paths + deleted_paths
         if len(set(all_paths)) != len(all_paths):
             raise AgentException.message("同一批次不能重复修改或删除相同路径")
@@ -289,41 +380,36 @@ class ApplicationApplyFileChangesTool(PydanticTool):
         for path, content in files.items():
             if len(content) > MAX_FILE_BYTES:
                 raise AgentException.message("应用文件超过 2 MiB", {"path": path}, status_code=413)
-        source_data = _write_archive(files)
-        revision = await ApplicationService(ctx.require_db()).save_development_source(
-            ctx.workspace_id,
-            ctx.user_id,
-            state.application_id,
-            state.base_revision_id,
-            source_data,
-            args.summary,
-        )
-        updated_state = state.model_copy(update={"base_revision_id": revision.id})
-        await SessionService(ctx.require_db()).update_turn_context_state(
-            ctx.session_id,
-            ctx.turn_id,
-            ctx.user_id,
-            ctx.workspace_id,
-            context.id,
-            APPLICATION_DEVELOPMENT_KIND,
-            updated_state.model_dump(mode="json"),
-        )
-        return json.dumps(
-            {
-                "status": "saved",
-                "revision_id": str(revision.id),
-                "revision_number": revision.revision_number,
-                "changed_paths": changed_paths,
-                "deleted_paths": deleted_paths,
-                "build_status": "queued",
-            },
-            ensure_ascii=False,
-        )
+        source_data = await asyncio.to_thread(_write_archive, files)
+        db = ctx.require_db()
+        async with db.begin_nested():
+            version = await ApplicationService(db).save_development_source(
+                ctx.workspace_id,
+                ctx.user_id,
+                target.application_id,
+                target.application_version_id,
+                args.expected_edit_sequence,
+                source_data,
+                definition=args.definition,
+                ontology_release_ids=args.ontology_release_ids,
+            )
+            await _update_baseline(ctx, context, version.edit_sequence)
+        data = {
+            "status": "saved",
+            "application_version_id": version.id,
+            "expected_edit_sequence": version.edit_sequence,
+            "changed_paths": changed_paths,
+            "deleted_paths": deleted_paths,
+            "build_id": version.build_id,
+        }
+        return json.dumps(data, ensure_ascii=False, default=str)
 
 
 APPLICATION_DEVELOPMENT_CONTEXT_TOOLS = (
+    ApplicationDescribeDraftTool(),
     ApplicationListFilesTool(),
     ApplicationReadFileTool(),
     ApplicationApplyFileChangesTool(),
+    *APPLICATION_PREVIEW_CONTEXT_TOOLS,
 )
 register_context_tools(APPLICATION_DEVELOPMENT_KIND, APPLICATION_DEVELOPMENT_CONTEXT_TOOLS)

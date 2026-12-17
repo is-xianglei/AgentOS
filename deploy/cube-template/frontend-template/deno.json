@@ -1,5 +1,8 @@
 {
   "nodeModulesDir": "manual",
+  "imports": {
+    "@agentos/application-runtime": "file:///opt/agentos/application-runtime-sdk/1.0.0/mod.ts"
+  },
   "compilerOptions": {
     "jsx": "react-jsx",
     "lib": ["dom", "dom.iterable", "deno.ns"]

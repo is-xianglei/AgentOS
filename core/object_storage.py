@@ -9,6 +9,9 @@ import asyncio
 import io
 import logging
 import threading
+from dataclasses import dataclass
+from datetime import datetime
+from itertools import islice
 
 from minio import Minio
 from minio.error import S3Error
@@ -24,6 +27,13 @@ _lock = threading.Lock()
 
 class ObjectStorageUnavailable(RuntimeError):
     """对象存储未配置或不可用。"""
+
+
+@dataclass(frozen=True)
+class StoredObject:
+    key: str
+    size: int | None
+    last_modified: datetime | None
 
 
 def object_storage_configured() -> bool:
@@ -87,6 +97,18 @@ def _remove(key: str) -> None:
     _ready_client().remove_object(settings.minio_bucket, key)
 
 
+def _list_page(prefix: str, start_after: str | None, limit: int) -> list[StoredObject]:
+    items = _ready_client().list_objects(
+        settings.minio_bucket, prefix=prefix, recursive=True, start_after=start_after
+    )
+    page = []
+    for item in islice(items, limit):
+        if not item.object_name:
+            raise ObjectStorageUnavailable("对象存储返回了空对象键")
+        page.append(StoredObject(item.object_name, item.size, item.last_modified))
+    return page
+
+
 def _remove_prefix(prefix: str) -> None:
     if not prefix.endswith("/") or not prefix.strip("/"):
         raise ObjectStorageUnavailable("批量删除必须指定非空目录前缀")
@@ -121,6 +143,22 @@ async def remove_object(key: str) -> None:
         raise
     except Exception as exc:
         raise _wrap("删除", key, exc) from exc
+
+
+async def list_object_page(
+    prefix: str, *, start_after: str | None = None, limit: int = 1000
+) -> list[StoredObject]:
+    """只枚举指定目录下的一页元数据。满页时用最后一个对象键继续读取。"""
+    if not prefix.endswith("/") or not prefix.strip("/"):
+        raise ValueError("列举对象必须指定非空目录前缀")
+    if not 1 <= limit <= 1000 or (start_after is not None and not start_after.startswith(prefix)):
+        raise ValueError("对象分页参数无效")
+    try:
+        return await asyncio.to_thread(_list_page, prefix, start_after, limit)
+    except ObjectStorageUnavailable:
+        raise
+    except Exception as exc:
+        raise _wrap("列举", prefix, exc) from exc
 
 
 async def remove_prefix(prefix: str) -> None:

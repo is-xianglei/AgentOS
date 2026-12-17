@@ -66,6 +66,7 @@ class MessageTarget:
     artifact_ids: list[UUID] | None = None
     artifact_references: tuple[ArtifactView, ...] | None = None
     new_session: bool = False
+    application_context: dict[str, Any] | None = None
 
     @property
     def requested_session_id(self) -> UUID | None:
@@ -111,6 +112,7 @@ async def replay_client_input(
         target.requested_session_id,
         content,
         target.artifact_ids,
+        application_context=target.application_context,
     )
 
 
@@ -134,6 +136,7 @@ async def admit_message(
         artifact_ids=target.artifact_ids,
         artifact_references=target.artifact_references,
         new_session=target.new_session,
+        application_context=target.application_context,
     )
     if isinstance(admission, ClientInputReplay):
         return admission

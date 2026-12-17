@@ -95,6 +95,7 @@ class AgentRunner(Protocol):
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ExecutionHandle: ...
 
     async def start_resume(
@@ -166,6 +167,7 @@ class AgentService:
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
         """发一条用户消息：指定了 Workflow 走 Workflow 运行时，否则走主 Agent 运行时（含 Team 会话）。
         client_input_id（客户端发言ID）只在请求带了时传给运行时，没带时运行时入参与之前相同。"""
@@ -194,6 +196,8 @@ class AgentService:
             agent_kwargs["client_input_id"] = client_input_id
         if artifact_ids:
             agent_kwargs["artifact_ids"] = artifact_ids
+        if application_context is not None:
+            agent_kwargs["application_context"] = application_context
         return await self._agent_runner().start(db, session_id, content, **agent_kwargs)
 
     async def resume(

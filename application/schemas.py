@@ -1,10 +1,12 @@
-"""应用接口的请求、响应与保存到修订的运行定义。"""
+"""应用接口的请求、响应与版本发布契约。"""
 
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from application.definition import ApplicationDefinition
 
 ApplicationVisibility = Literal["private", "workspace"]
 ApplicationName = Annotated[
@@ -12,107 +14,126 @@ ApplicationName = Annotated[
 ]
 
 
-class StaticBinding(BaseModel):
-    kind: Literal["static"]
-    data: JsonValue
-
-
-class ObjectListBinding(BaseModel):
-    kind: Literal["object_list"]
-    object_type_id: str
-    fields: list[str]
-    limit: int = Field(gt=0)
-
-
-class ObjectDetailBinding(BaseModel):
-    kind: Literal["object_detail"]
-    object_type_id: str
-    fields: list[str]
-
-
-class RelatedObjectsBinding(BaseModel):
-    kind: Literal["related_objects"]
-    object_type_id: str
-    link_type_id: str
-    direction: Literal["outgoing", "incoming"]
-    fields: list[str]
-    limit: int = Field(gt=0)
-
-
-ApplicationBinding = Annotated[
-    StaticBinding | ObjectListBinding | ObjectDetailBinding | RelatedObjectsBinding,
-    Field(discriminator="kind"),
+VersionNumber = Annotated[
+    str,
+    StringConstraints(
+        max_length=32, pattern=r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+    ),
 ]
-
-
-class ApplicationActionDefinition(BaseModel):
-    ontology_action_id: str
-
-
-class ApplicationDefinition(BaseModel):
-    schema_version: Literal[1] = 1
-    bindings: dict[str, ApplicationBinding] = Field(default_factory=dict)
-    actions: dict[str, ApplicationActionDefinition] = Field(default_factory=dict)
+ReleaseIds = Annotated[list[UUID], Field(min_length=1)]
+VersionType = Literal["draft", "release"]
 
 
 class ApplicationCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
     name: ApplicationName
     description: str = ""
+    ontology_release_ids: ReleaseIds
+
+
+class ApplicationOntologyBinding(BaseModel):
+    ontology_id: UUID
+    ontology_name: str
     ontology_release_id: UUID
+    version_number: str
 
 
 class ApplicationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
     id: UUID
     workspace_id: UUID
     developer_user_id: UUID
     name: str
     description: str
     visibility: ApplicationVisibility
-    ontology_id: UUID
-    ontology_release_id: UUID
-    ontology_release_version: str
-    draft_revision_id: UUID | None = None
     current_version_id: UUID | None
     updated_at: datetime
+    can_develop: bool
+    application_version_id: UUID
+    edit_sequence: int
+    version_type: VersionType
+    build_id: UUID
+    ontology_bindings: list[ApplicationOntologyBinding]
 
 
 class SourceResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
     id: UUID
     content_hash: str
     size_bytes: int
 
 
+class ApplicationDevelopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version_number: VersionNumber | None = None
+
+
 class ApplicationDraftSaveRequest(BaseModel):
-    base_revision_id: UUID | None = Field(description="基准草稿修订 ID，首次保存时为 null")
+    model_config = ConfigDict(extra="forbid")
+    expected_edit_sequence: int = Field(ge=0)
     source_artifact_id: UUID
-    ontology_release_id: UUID | None = None
+    template_release_id: UUID
+    ontology_release_ids: ReleaseIds
     definition: ApplicationDefinition
-    summary: str = ""
 
 
-class ApplicationDraftRestoreRequest(BaseModel):
-    base_revision_id: UUID
-
-
-class ApplicationDraftResponse(BaseModel):
+class ApplicationVersionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
     id: UUID
     application_id: UUID
-    revision_number: int
-    parent_revision_id: UUID | None
-    ontology_release_id: UUID
+    version_type: VersionType
+    version_number: str | None
+    base_version_id: UUID | None
+    edit_sequence: int
+    template_release_id: UUID
     source_artifact_id: UUID
     definition: ApplicationDefinition
-    summary: str
-    created_by_user_id: UUID
+    build_id: UUID | None
+    ontology_bindings: list[ApplicationOntologyBinding] = Field(default_factory=list)
+    release_notes: str | None
+    published_by_user_id: UUID | None
+    published_at: datetime | None
     created_at: datetime
+    updated_at: datetime
+
+
+class ApplicationPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    application_version_id: UUID
+    expected_edit_sequence: int = Field(ge=0)
+    build_id: UUID
+    version_number: VersionNumber
+    release_notes: str = ""
+    visibility: ApplicationVisibility
+    expected_current_version_id: UUID | None
+    client_request_id: UUID
+
+
+class ApplicationRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_current_version_id: UUID
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    client_request_id: UUID
+
+
+class ApplicationReleaseEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    application_id: UUID
+    event_type: Literal["publish", "rollback"]
+    from_version_id: UUID | None
+    to_version_id: UUID
+    from_visibility: ApplicationVisibility
+    to_visibility: ApplicationVisibility
+    operator_user_id: UUID
+    reason: str
+    client_request_id: UUID
+    created_at: datetime
+
+
+class ApplicationConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    success: bool = Field(strict=True)
 
 
 class ApplicationBuildResponse(BaseModel):
@@ -121,7 +142,8 @@ class ApplicationBuildResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
-    revision_id: UUID | None
+    application_version_id: UUID
+    edit_sequence: int
     input_hash: str
     status: str
     phase: str | None
@@ -136,7 +158,7 @@ class ApplicationRuntimeResponse(BaseModel):
 
     application_id: UUID
     latest_build_id: UUID | None
-    target_revision_id: UUID | None
+    application_version_id: UUID
     status: str
     phase: str | None
     active_build_id: UUID | None

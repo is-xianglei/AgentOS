@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from artifact.constants import MAX_MESSAGE_ARTIFACTS
 from core.context_usage import ContextCapacitySource, ContextCategory, ContextPhase
@@ -13,6 +13,31 @@ class _StrictRequest(BaseModel):
     """会话写接口的严格请求基类，避免客户端字段被静默丢弃。"""
 
     model_config = ConfigDict(extra="forbid")
+
+
+class ApplicationSelection(_StrictRequest):
+    ontology_id: UUID
+    object_type_id: UUID
+    instance_id: str = Field(min_length=1, max_length=512)
+
+
+class ApplicationPageContext(_StrictRequest):
+    """绑定到单条发言的页面状态，限于定位对象和交互，业务数据另行鉴权读取。"""
+
+    application_version_id: UUID
+    build_id: UUID
+    page_instance_id: UUID
+    state_version: int = Field(ge=0, le=2**53 - 1, strict=True)
+    route: str = Field(min_length=1, max_length=2048)
+    selected: list[ApplicationSelection] = Field(default_factory=list, max_length=100)
+    filters: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_size(self) -> ApplicationPageContext:
+        encoded = self.model_dump_json().encode()
+        if len(encoded) > 32 * 1024 or b"\\u0000" in encoded:
+            raise ValueError("页面快照不能超过 32 KiB 或包含空字符")
+        return self
 
 
 class SessionSendMessageRequest(_StrictRequest):
@@ -30,6 +55,9 @@ class SessionSendMessageRequest(_StrictRequest):
         description="新会话选用的Team ID，与agent_id、workflow_id互斥，会话建立后不能切换",
     )
     content: str = Field(description="用户消息")
+    application_context: ApplicationPageContext | None = Field(
+        default=None, description="发言时绑定的应用页面快照"
+    )
     artifact_ids: list[UUID] = Field(
         default_factory=list,
         max_length=MAX_MESSAGE_ARTIFACTS,
@@ -48,6 +76,12 @@ class SessionSendMessageRequest(_StrictRequest):
         description="指定模型供应商；新会话可显式传 null 使用默认",
     )
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] = "fast"
+
+    @model_validator(mode="after")
+    def require_application_session(self) -> SessionSendMessageRequest:
+        if self.application_context and (self.session_id is None or self.workflow_id is not None):
+            raise ValueError("应用页面快照需要已绑定应用的主 Agent 会话")
+        return self
 
     @model_validator(mode="before")
     @classmethod

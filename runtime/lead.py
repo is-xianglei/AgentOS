@@ -376,6 +376,11 @@ class LeadExecution:
             )
             await self.calls.settle_awaiting(call, entry, ToolOutput.error(ROUTE_CHANGED_MESSAGE))
             return
+        # 暂停期间可能更新领域工具边界。过期审批不能执行或写入长期授权。
+        if call.tool_name not in self.configuration.gateway.registry.names:
+            unavailable = ToolOutput.error("当前会话已禁用该工具，请改用当前可用的工具。")
+            await self.calls.settle_awaiting(call, entry, unavailable)
+            return
         if approved.always_allow_scope is not None:
             await grant_always_allow(
                 self.db,

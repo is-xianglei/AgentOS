@@ -39,9 +39,21 @@ TEAM_EVENTS = StorageName(
     "team:session:{session_id}:events",
     "Stream · 会话的团队通知。data 是 team_activation 或 team_lead_turn JSON，不保存正文。",
 )
+APPLICATION_SOURCE_GRANT = StorageName(
+    "application:source:{version_id}:{user_id}:{artifact_id}",
+    "String · 用户上传全量源码后，允许该草稿在一小时内引用此制品。",
+)
 APPLICATION_BUILD_LOGS = StorageName(
     "application:build:{build_id}:logs",
     "Stream · 应用构建的阶段和命令输出；按构建 ID 隔离，保留期限与 run 事件流一致。",
+)
+APPLICATION_UI_COMMAND = StorageName(
+    "application:session:{session_id}:command:{command_id}",
+    "Stream · 主 Agent 页面命令的投递凭据和首个有效回执，保留 5 分钟。",
+)
+APPLICATION_UI_STATE = StorageName(
+    "application:session:{session_id}:input:{input_id}",
+    "Hash · 同一发言连续页面命令的最新状态序号和等待中的命令，保留 5 分钟。",
 )
 MCP_OAUTH_STATE = StorageName(
     "mcp:oauth:state:{digest}",
@@ -68,6 +80,9 @@ REDIS_KEYS = (
     RUN_PROJECTION,
     TEAM_EVENTS,
     APPLICATION_BUILD_LOGS,
+    APPLICATION_UI_COMMAND,
+    APPLICATION_UI_STATE,
+    APPLICATION_SOURCE_GRANT,
     MCP_OAUTH_STATE,
     RETENTION_LOCK,
     RETENTION_CURSOR,
@@ -95,12 +110,12 @@ FILE_ASSET = StorageName(
     "提交或分享后可永久保留，实际期限见 pipeline_file_assets.expires_at。",
 )
 APPLICATION_SOURCE = StorageName(
-    "application/workspace/{workspace_id}/source/{digest}.zip",
-    "应用全量源码 ZIP · 按工作区和 SHA-256 寻址，可被同工作区的多份修订引用。",
+    "applications/source/{shard}/{digest}.zip",
+    "应用全量源码 ZIP · 按 SHA-256 寻址，模板和应用版本共享制品。",
 )
 APPLICATION_PREVIEW = StorageName(
-    "application/workspace/{workspace_id}/preview/{application_id}/{digest}.zip",
-    "应用构建生成的不可变预览 ZIP · 当前及候选预览只由应用运行状态指针引用。",
+    "applications/frontend/{shard}/{digest}.zip",
+    "应用构建生成的不可变预览 ZIP · 由预览及正式发布构建引用。",
 )
 OBJECT_KEYS = (
     ARTIFACT,
@@ -157,10 +172,6 @@ def pipeline_file_asset_key(
     )
 
 
-def application_preview_key(workspace_id: UUID, application_id: UUID, digest: str) -> str:
-    """应用预览按内容哈希寻址，成功构建不会覆盖已有对象。"""
-    return APPLICATION_PREVIEW.pattern.format(
-        workspace_id=workspace_id,
-        application_id=application_id,
-        digest=digest,
-    )
+def application_preview_key(digest: str) -> str:
+    """静态制品按哈希前两位分目录。"""
+    return APPLICATION_PREVIEW.pattern.format(shard=digest[:2],digest=digest)

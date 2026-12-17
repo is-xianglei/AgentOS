@@ -19,7 +19,7 @@ from ontology.errors import ontology_error
 from ontology.models import OntologyRecord, OntologyVersionRecord
 from ontology.projection import object_label
 from ontology.sentinels import sentinel_status
-from ontology.service import OntologyService, require_manager
+from ontology.service import OntologyService, ReleaseContract, require_manager
 from ontology_runtime.facts import FactDraft, FactWriter, lock_ontology_runtime, property_facts
 from ontology_runtime.models import (
     OntologyFactRecord,
@@ -28,6 +28,7 @@ from ontology_runtime.models import (
     OntologyObjectInstanceRecord,
     OntologySentinelRuntimeRecord,
 )
+from ontology_runtime.queries import AggregateQuery, ObjectQuery, RelatedQuery, RelationScope
 from ontology_runtime.repository import OntologyRuntimeRepository
 from ontology_runtime.triggers import InstanceChanges, SentinelTrigger
 from ontology_runtime.views import fact_view, iso, link_row, object_row
@@ -772,6 +773,87 @@ class OntologyRuntimeService:
                 "recommended_action": "adopt_legacy" if total_legacy else "none",
                 "blocking_reasons": [],
             },
+        }
+
+    async def _scoped_instance(
+        self, ontology_id: UUID, release_id: UUID, type_id: str, key: str
+    ) -> OntologyObjectInstanceRecord:
+        record = await self.repo.instance(ontology_id, key)
+        if not record or record.release_id != release_id or record.object_type_id != type_id:
+            raise ontology_error("instance_not_found", "实例不存在或不属于当前发布版的对象类型")
+        return record
+
+    async def query_objects(
+        self,
+        contract: ReleaseContract,
+        type_id: str,
+        fields: Sequence[str],
+        query: ObjectQuery | AggregateQuery,
+        *,
+        instance_id: str | None = None,
+        link_type_id: str | None = None,
+    ) -> dict[str, Any]:
+        """应用与主 Agent 共用正式实例投影，返回值限定为授权字段和对外实例键。"""
+        ontology_id = contract.ontology_id
+        release_id = contract.current_release_id
+        snapshot = contract.current_snapshot
+        if not release_id or snapshot is None:
+            raise ontology_error("current_release_missing")
+        object_type = snap.find_element(snapshot, "object_types", type_id)
+        if not object_type:
+            raise ontology_error("object_type_not_found")
+        computed = {
+            x["name"] for x in object_type.get("properties") or [] if x.get("source") == "computed"
+        }
+
+        def project(row: OntologyObjectInstanceRecord) -> dict[str, Any]:
+            values = {}
+            for field in fields:
+                data = row.computed if field in computed else row.properties
+                values[field] = data.get(field)
+            return {"id": row.instance_key, "fields": values}
+
+        if instance_id is not None:
+            record = await self._scoped_instance(ontology_id, release_id, type_id, instance_id)
+            return project(record)
+        stmt = self.repo.object_page_query(
+            ontology_id, release_id, type_id,
+            keyword=None, filters=query.filters, source=None, computed_names=computed,
+        )
+        if isinstance(query, AggregateQuery):
+            values = await self.repo.aggregate_objects(stmt, query.metrics, computed)
+            items = []
+            for metric, value in zip(query.metrics, values, strict=True):
+                items.append({**metric.model_dump(exclude_none=True), "value": value})
+            return {"metrics": items}
+
+        relation = None
+        if isinstance(query, RelatedQuery):
+            link = snap.find_element(snapshot, "link_types", link_type_id or "")
+            if not link:
+                raise ontology_error("link_type_not_found")
+            start = link["source_object_type_id"]
+            end = link["target_object_type_id"]
+            if query.direction == "incoming":
+                start, end = end, start
+            if end != type_id:
+                raise ontology_error("object_type_not_found")
+            origin = await self._scoped_instance(ontology_id, release_id, start, query.instance_id)
+            relation = RelationScope(ontology_id, release_id, link["id"], origin.id, query.direction)
+        size = query.page_size or 20
+        records, total = await self.repo.scoped_objects(
+            stmt,
+            sort=query.sort,
+            computed_names=computed,
+            offset=(query.page - 1) * size,
+            limit=size,
+            relation=relation,
+        )
+        return {
+            "items": [project(row) for row in records],
+            "total": total,
+            "page": query.page,
+            "page_size": size,
         }
 
     async def object_page(

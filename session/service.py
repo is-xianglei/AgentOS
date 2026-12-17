@@ -44,6 +44,7 @@ from session.models import (
 )
 from session.repository import SessionRepository
 from session.schemas import (
+    ApplicationPageContext,
     PendingInputResponse,
     SessionMessageResponse,
     SessionResponse,
@@ -181,6 +182,16 @@ class SessionContextView:
             state_version=context.state_version,
             status=context.status,
         )
+
+
+@dataclass(frozen=True)
+class ApplicationInputView:
+    """本轮已认领的单条用户输入，使用客户端发言 ID 定位页面命令。"""
+
+    input_id: UUID
+    source_input_id: str
+    content: str
+    page: ApplicationPageContext | None
 
 
 @dataclass(frozen=True)
@@ -520,6 +531,38 @@ class SessionService:
         """执行体与准入读到的会话值对象，带派生的运行态。"""
         return session_view(session, await self.status_of(session))
 
+    async def response(
+        self, session: SessionRecord, user_id: UUID, workspace_id: UUID
+    ) -> SessionResponse:
+        response = SessionResponse.of(session, await self.status_of(session))
+        await self.populate_application_versions([response], user_id, workspace_id)
+        return response
+
+    async def populate_application_versions(
+        self, responses: list[SessionResponse], user_id: UUID, workspace_id: UUID
+    ) -> None:
+        """版本号在发布时才确定，展示时批量补全，避免会话存储过期的版本号。"""
+        from application.service import ApplicationService
+
+        targets: dict[UUID, list[SessionResponse]] = {}
+        for response in responses:
+            value = response.metadata.get("application_version_id")
+            if not isinstance(value, str):
+                continue
+            try:
+                version_id = UUID(value)
+            except ValueError:
+                continue
+            targets.setdefault(version_id, []).append(response)
+        if not targets:
+            return
+        numbers = await ApplicationService(self.db).session_version_numbers(
+            workspace_id, user_id, set(targets)
+        )
+        for version_id, number in numbers.items():
+            for response in targets[version_id]:
+                response.metadata["application_version_number"] = number
+
     async def list_accessible(
         self,
         user_id: UUID,
@@ -640,6 +683,51 @@ class SessionService:
             raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
         return session
 
+    async def require_active_context(
+        self, session_id: UUID, user_id: UUID, workspace_id: UUID
+    ) -> SessionContextView:
+        """会话所有者可在当前工作区使用活跃的领域上下文。"""
+        from session.contexts import active_context
+
+        session = await self.require_write_access(session_id, user_id, workspace_id)
+        if session.lifecycle == "archived":
+            raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
+        context = await active_context(self.db, session_id)
+        if context is None:
+            raise AgentException.message("会话未绑定活跃上下文", status_code=409)
+        return SessionContextView.of(context)
+
+    async def application_inputs(
+        self, session_id: UUID, turn_id: UUID, user_id: UUID, workspace_id: UUID
+    ) -> list[ApplicationInputView]:
+        """限定本轮草稿或正式版本，防止工具从其他页面、其他轮次取到发言。"""
+        context = await self.require_active_context(session_id, user_id, workspace_id)
+        turn = await self.get_turn_required(turn_id)
+        if (
+            context.kind not in {"application_runtime", "application_development"}
+            or turn.context_id != context.id
+            or turn.session_id != session_id
+            or turn.user_id != user_id
+            or turn.workspace_id != workspace_id
+            or turn.status not in TURN_ACTIVE_STATUSES
+        ):
+            raise AgentException.message("当前轮次的应用上下文已失效", status_code=409)
+        inputs = await self.repo.claimed_turn_inputs(session_id, turn_id, user_id)
+        result = []
+        for item in inputs:
+            page = None
+            if item.application_context is not None:
+                page = ApplicationPageContext.model_validate(item.application_context)
+            result.append(
+                ApplicationInputView(
+                    input_id=item.id,
+                    source_input_id=item.client_input_id or str(item.id),
+                    content=item.content,
+                    page=page,
+                )
+            )
+        return result
+
     async def bind_context(
         self,
         session_id: UUID,
@@ -651,6 +739,7 @@ class SessionService:
         target_id: UUID,
         state: dict[str, Any],
         state_version: int = 1,
+        metadata: dict[str, Any] | None = None,
     ) -> SessionContextView:
         """复用或创建目标上下文，并在同一事务内挂起旧上下文、激活目标。"""
         await self.require_write_access(session_id, user_id, workspace_id)
@@ -699,7 +788,11 @@ class SessionService:
             context.state = state
             context.state_version = state_version
             context.status = "active"
+        if metadata:
+            session.extra = {**session.extra, **metadata}
         await self.db.flush()
+        if metadata:
+            await self.db.refresh(session, attribute_names=["updated_at"])
         return SessionContextView.of(context)
 
     async def _require_turn_context_record(
@@ -1047,6 +1140,7 @@ class SessionService:
         artifact_ids: list[UUID] | None = None,
         artifact_references: tuple[ArtifactView, ...] | None = None,
         new_session: bool = False,
+        application_context: dict[str, Any] | None = None,
     ) -> Admission | ClientInputReplay:
         """发消息的准入：取或建会话并校验，用户发言入队，按入队握手（§8.3）落到活跃回合或新建的 queued 回合。
 
@@ -1086,7 +1180,15 @@ class SessionService:
                     referenced_artifact_ids,
                     additional_context,
                     client_input_id,
+                    application_context=application_context,
                 )
+                if application_context is not None:
+                    from application.runtime_service import ApplicationRuntimeService
+
+                    page = ApplicationPageContext.model_validate(application_context)
+                    await ApplicationRuntimeService(self.db).validate_application_context(
+                        workspace_id, user_id, session.id, page
+                    )
         except IntegrityError as exc:
             if client_input_id is None or violated_constraint(exc) != CLIENT_INPUT_INDEX:
                 raise
@@ -1098,6 +1200,7 @@ class SessionService:
                 content,
                 referenced_artifact_ids,
                 new_session=new_session,
+                application_context=application_context,
             )
         turn_id, wake = await self._ensure_lead_turn(session)
         if turn_id is None:
@@ -1126,6 +1229,7 @@ class SessionService:
         artifact_ids: list[UUID],
         *,
         new_session: bool,
+        application_context: dict[str, Any] | None = None,
     ) -> ClientInputReplay:
         """并发的重复提交在插入时撞上客户端发言ID的唯一索引：先到的那条已经提交，按它返回。本次请求先建的新会话
         还没有输入与回合、也没有交给客户端，软删除它。"""
@@ -1141,6 +1245,7 @@ class SessionService:
             requested,
             content,
             artifact_ids,
+            application_context=application_context,
         )
         if replay is None:
             raise AgentException.message(
@@ -1162,6 +1267,7 @@ class SessionService:
         session_id: UUID | None,
         content: str,
         artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ClientInputReplay | None:
         """同一发起用户的这个客户端发言ID已经入队时，核对是同一条发言并交回负责它的回合；还没有时为 None。
 
@@ -1180,6 +1286,7 @@ class SessionService:
             and (session_id is None or session_id == record.session_id)
             and record.content == UserMessage(text=content).text
             and record.artifact_ids == [str(item) for item in artifact_ids or ()]
+            and record.application_context == application_context
         )
         if not same:
             raise AgentException.message(
@@ -2379,8 +2486,11 @@ async def check_message_target(db: AsyncSession, request: MessageRequest) -> UUI
 
 async def list_sessions(db: AsyncSession, user_id: UUID, workspace_id: UUID) -> list[SessionResponse]:
     """当前工作区内由所有权、可见性或共享范围授予读取权的会话。"""
-    sessions = await SessionService(db).list_accessible(user_id, workspace_id)
-    return [SessionResponse.of(session, status) for session, status in sessions]
+    service = SessionService(db)
+    sessions = await service.list_accessible(user_id, workspace_id)
+    responses = [SessionResponse.of(session, status) for session, status in sessions]
+    await service.populate_application_versions(responses, user_id, workspace_id)
+    return responses
 
 
 async def check_read_access(db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
@@ -2510,7 +2620,7 @@ async def archive_session(
 ) -> SessionResponse:
     service = SessionService(db)
     session = await service.archive(session_id, user_id, workspace_id)
-    return SessionResponse.of(session, await service.status_of(session))
+    return await service.response(session, user_id, workspace_id)
 
 
 async def update_session(
@@ -2523,7 +2633,7 @@ async def update_session(
     """改标题或模型选项；changes 只含客户端显式提交的字段。"""
     service = SessionService(db)
     session = await service.update_options(session_id, user_id, workspace_id, changes)
-    return SessionResponse.of(session, await service.status_of(session))
+    return await service.response(session, user_id, workspace_id)
 
 
 async def delete_session(db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:

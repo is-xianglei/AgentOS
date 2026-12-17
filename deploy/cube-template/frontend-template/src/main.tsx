@@ -1,3 +1,5 @@
+// 在首屏挂载前接收宿主端口，按需调用 SDK 的页面也能完成握手。
+import '@agentos/application-runtime'
 import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'

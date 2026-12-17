@@ -245,6 +245,7 @@ class AgentRuntime:
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入：新会话先建会话 → 读取目标与模型选项 → 校验模型配置、执行 UserPromptSubmit →
         写入操作让用户发言连同附加上下文入队（注入活跃回合或建 queued 回合）并写入模型选项。
@@ -269,6 +270,7 @@ class AgentRuntime:
             team_definition_id=team_definition_id,
             model_options=model_options or None,
             client_input_id=client_input_id,
+            application_context=application_context,
             artifact_ids=artifact_ids or None,
         )
         if client_input_id is not None:

@@ -5,6 +5,9 @@
 !deploy/cube-template/frontend-command.sh
 !deploy/cube-template/application.py
 !deploy/cube-template/protected-files.txt
+!deploy/cube-template/manifest.json
+!deploy/cube-template/application-runtime-sdk/
+!deploy/cube-template/application-runtime-sdk/**
 !deploy/cube-template/frontend-template/
 !deploy/cube-template/frontend-template/**
 **/node_modules

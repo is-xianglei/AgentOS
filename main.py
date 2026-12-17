@@ -13,6 +13,8 @@ from application.build_logs import (
     check_application_build_log_store,
     close_application_build_log_store,
 )
+from application.commands import close_application_commands
+from application.service import ApplicationService
 from application.worker import application_build_worker
 from core import task_queue
 from core.error_handlers import (
@@ -123,6 +125,7 @@ async def lifespan(app: FastAPI):
         # 执行已全部收尾、不会再借 MCP 连接;运行时没创建过就不创建。
         await close_mcp_runtime()
         await close_sandbox_driver()
+        await close_application_commands()
         await close_application_build_log_store()
         await close_run_event_store()
 
@@ -157,6 +160,17 @@ async def pipeline_executor() -> int:
         await close_sandbox_driver()
 
 
+async def register_application_template() -> None:
+    """在部署时把模板源码归档、校验同版本清单并登记发布版。"""
+    async with AsyncSessionLocal() as db:
+        template_id, source_id = await ApplicationService(db).register_deployment_template()
+        await db.commit()
+    logger.info(
+        "应用模板已登记",
+        extra={"template_release_id": template_id, "source_artifact_id": source_id},
+    )
+
+
 # 模块级 app 供 `uvicorn main:app` 和测试导入；直接运行本文件时用它启动开发服务，
 # `python main.py pipeline-executor` 启动数据任务执行进程。
 app = create_app()
@@ -164,4 +178,6 @@ app = create_app()
 if __name__ == "__main__":
     if sys.argv[1:2] == ["pipeline-executor"]:
         sys.exit(asyncio.run(pipeline_executor()))
+    if sys.argv[1:2] == ["register-application-template"]:
+        sys.exit(asyncio.run(register_application_template()))
     uvicorn.run(app, host="0.0.0.0", port=8000)

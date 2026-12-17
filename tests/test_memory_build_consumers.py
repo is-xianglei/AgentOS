@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from application import worker as builds
 from application.build_types import BUILD_TOPIC
-from application.models import ApplicationRecord
+from application.schemas import ApplicationCreateRequest
 from application.service import ApplicationService
 from core import task_queue
 from core.config import settings
@@ -34,15 +34,14 @@ async def test_build_dispatches_only_after_commit(monkeypatch: pytest.MonkeyPatc
     build_id = uuid7()
     async with AsyncSession() as db:
         service = ApplicationService(db)
-        service.repo.enqueue_build = AsyncMock(return_value=SimpleNamespace(id=build_id))
         async with db.begin():
-            await service._enqueue_build(uuid7(), None, "hash", {})
+            service._dispatch_build(build_id)
             publish.assert_not_awaited()
         publish.assert_awaited_once_with(
             BUILD_TOPIC, {"build_id": str(build_id)}, f"{BUILD_TOPIC}:{build_id}"
         )
         await db.begin()
-        await service._enqueue_build(uuid7(), None, "hash", {})
+        service._dispatch_build(build_id)
         await db.rollback()
         assert publish.await_count == 1
 
@@ -72,7 +71,7 @@ async def test_build_only_claims_requested_id_and_retries_contention(
     worker._execute.assert_awaited_once_with(claim)
 
 
-async def test_build_claim_is_idempotent_and_scoped_to_message(postgres: AsyncSession) -> None:
+async def test_build_claim_is_idempotent_and_scoped_to_message(postgres: AsyncSession, monkeypatch:pytest.MonkeyPatch) -> None:
     """同一事务中有两个待构建应用，重投和失效消息都不能认领另一应用。"""
     suffix = uuid7().hex
     workspace = WorkspaceRecord(name=suffix, slug=suffix, display_name="构建消息测试")
@@ -95,16 +94,12 @@ async def test_build_claim_is_idempotent_and_scoped_to_message(postgres: AsyncSe
     postgres.add(release)
     await postgres.flush()
     service = ApplicationService(postgres)
+    monkeypatch.setattr("application.actions.store_source",AsyncMock())
     queued = []
     for name in ("甲", "乙"):
-        app = ApplicationRecord(
-            workspace_id=workspace.id,
-            developer_user_id=user.id,
-            initial_ontology_release_id=release.id,
-            name=name,
-        )
-        await service.repo.add_application(app)
-        queued.append(await service.repo.enqueue_build(app.id, None, "0" * 64, {}))
+        payload=ApplicationCreateRequest(name=name,ontology_release_ids=[release.id])
+        created=await service.create(workspace.id,user.id,payload)
+        queued.append(await service.repo.get_build(created.id,created.build_id))
     first, second = queued
     age = timedelta(minutes=5)
     first.created_at = func.now() - age

@@ -1,8 +1,21 @@
 from harness.adapters.tools.builtin.agent import AgentTool
 from harness.adapters.tools.builtin.application_development import (
     ApplicationApplyFileChangesTool,
+    ApplicationDescribeDraftTool,
     ApplicationListFilesTool,
     ApplicationReadFileTool,
+)
+from harness.adapters.tools.builtin.application_runtime import (
+    ApplicationRuntimeGetPageContextTool,
+    ApplicationRuntimeReadTool,
+    ApplicationRuntimeRunActionTool,
+    ApplicationUICommandTool,
+)
+from harness.adapters.tools.builtin.application_workspace import (
+    ApplicationCatalogTool,
+    ApplicationCreateTool,
+    ApplicationDevelopTool,
+    ApplicationOntologyReleasesTool,
 )
 from harness.adapters.tools.builtin.ask_user_question import AskUserQuestionTool
 from harness.adapters.tools.builtin.bash import (
@@ -66,9 +79,18 @@ __all__ = [
     "RaiseQuestionsTool",
     "ResolveQuestionsTool",
     "AgentTool",
+    "ApplicationCatalogTool",
+    "ApplicationCreateTool",
+    "ApplicationDevelopTool",
+    "ApplicationOntologyReleasesTool",
+    "ApplicationDescribeDraftTool",
     "ApplicationListFilesTool",
     "ApplicationReadFileTool",
     "ApplicationApplyFileChangesTool",
+    "ApplicationRuntimeGetPageContextTool",
+    "ApplicationRuntimeReadTool",
+    "ApplicationRuntimeRunActionTool",
+    "ApplicationUICommandTool",
     "AskUserQuestionTool",
     "BashTool",
     "BashOutputTool",

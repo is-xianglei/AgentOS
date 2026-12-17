@@ -3,6 +3,7 @@
 
 import os
 import pwd
+import re
 import shutil
 import stat
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from uuid import UUID
 
 WORKSPACE = Path("/workspace")
 TEMPLATE = Path("/opt/agentos/frontend-template")
@@ -92,11 +94,39 @@ def protect(project: Path, uid: int, gid: int, *, use_image_template: bool) -> N
         directory.chmod(0o1775)
 
 
-def prepare() -> None:
+def install_runtime(version: str) -> None:
+    """只接受平台传入的 SDK，校验镜像内已存在的同版本文件。"""
+    if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version):
+        raise ValueError("运行 SDK 版本号无效")
+    destination = Path("/opt/agentos/application-runtime-sdk") / version
+    destination.mkdir(parents=True, exist_ok=True)
+    package = WORKSPACE / "runtime-sdk.zip"
+    with zipfile.ZipFile(package) as archive:
+        if "mod.ts" not in archive.namelist():
+            raise ValueError("SDK 入口缺失")
+        for name in archive.namelist():
+            if not re.fullmatch(r"[A-Za-z0-9_-]+[.]ts", name):
+                raise ValueError("SDK 文件名无效")
+            target = destination / name
+            content = archive.read(name)
+            if target.exists():
+                if target.read_bytes() != content:
+                    raise ValueError("沙箱镜像中的 SDK 与模板发布版不一致")
+                continue
+            target.write_bytes(content)
+            target.chmod(0o444)
+    package.unlink()
+
+
+def prepare(application_id: str, version_id: str) -> None:
     if os.geteuid() != 0:
         raise PermissionError("应用初始化需要管理身份")
     agent = pwd.getpwnam("agent")
-    destination = WORKSPACE / "application"
+    version = WORKSPACE / str(UUID(application_id)) / str(UUID(version_id))
+    destination = version / "application_source"
+    version.mkdir(parents=True, exist_ok=False)
+    os.chown(version, 0, agent.pw_gid)
+    version.chmod(0o1775)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("应用工作目录已存在")
     os.chown(WORKSPACE, 0, agent.pw_gid)
@@ -111,6 +141,8 @@ def prepare() -> None:
             subprocess.run(["/usr/local/bin/agentos-frontend-init", str(project)], check=True)
         protect(project, agent.pw_uid, agent.pw_gid, use_image_template=not has_source_snapshot)
         project.rename(destination)
+    # 每个构建独享沙箱，沙箱命令统一从固定入口进入本版本。
+    (WORKSPACE / "application").symlink_to(destination, target_is_directory=True)
     source.unlink(missing_ok=True)
 
 
@@ -118,14 +150,15 @@ def pack() -> None:
     """仅打包本轮构建的普通文件，完整写入后再替换上次的预览包。"""
     if os.geteuid() != pwd.getpwnam("agent").pw_uid:
         raise PermissionError("预览打包需要 agent 身份")
-    dist = WORKSPACE / "application" / "dist"
+    project = (WORKSPACE / "application").resolve(strict=True)
+    dist = project / "dist"
     if dist.is_symlink() or not dist.is_dir():
         raise ValueError("缺少预览构建目录")
     with tempfile.TemporaryDirectory(dir=WORKSPACE) as stage:
         package = Path(stage) / "preview.zip"
         total = 0
         with zipfile.ZipFile(package, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-            for path in dist.rglob("*"):
+            for path in sorted(dist.rglob("*")):
                 metadata = path.lstat()
                 if stat.S_ISDIR(metadata.st_mode):
                     continue
@@ -136,57 +169,36 @@ def pack() -> None:
                 total += metadata.st_size
                 if total > MAX_EXPANDED_BYTES or len(archive.filelist) >= MAX_FILES:
                     raise ValueError("预览产物超出限制")
-                archive.write(path, name)
+                archive.writestr(
+                    zipfile.ZipInfo(name), path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED
+                )
             if "index.html" not in archive.namelist():
                 raise ValueError("缺少预览入口")
             if not archive.getinfo("index.html").file_size:
                 raise ValueError("缺少有效的预览入口")
         if package.stat().st_size > MAX_ZIP_BYTES:
             raise ValueError("预览 ZIP 超出限制")
+        output = project.parent / "application_dict"
+        if output.exists():
+            shutil.rmtree(output)
+        dist.rename(output)
         package.replace(WORKSPACE / "preview.zip")
-
-
-def source() -> None:
-    """导出安装依赖前的完整模板源码，排除运行时缓存与构建结果。"""
-    if os.geteuid() != pwd.getpwnam("agent").pw_uid:
-        raise PermissionError("模板源码导出需要 agent 身份")
-    project = WORKSPACE / "application"
-    if project.is_symlink() or not project.is_dir():
-        raise ValueError("缺少应用模板目录")
-    with tempfile.TemporaryDirectory(dir=WORKSPACE) as stage:
-        package = Path(stage) / "source.zip"
-        total = 0
-        with zipfile.ZipFile(package, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-            for path in project.rglob("*"):
-                relative = path.relative_to(project)
-                if any(part in {".git", "node_modules", "dist"} for part in relative.parts):
-                    continue
-                metadata = path.lstat()
-                if stat.S_ISDIR(metadata.st_mode):
-                    continue
-                if not stat.S_ISREG(metadata.st_mode):
-                    raise ValueError("模板源码只允许普通文件和目录")
-                name = relative.as_posix()
-                check_path(name)
-                total += metadata.st_size
-                if total > MAX_EXPANDED_BYTES or len(archive.filelist) >= MAX_FILES:
-                    raise ValueError("模板源码超出限制")
-                archive.write(path, name)
-            if "package.json" not in archive.namelist():
-                raise ValueError("模板源码缺少 package.json")
-        if package.stat().st_size > MAX_ZIP_BYTES:
-            raise ValueError("模板源码 ZIP 超出限制")
-        package.replace(WORKSPACE / "source-snapshot.zip")
 
 
 if __name__ == "__main__":
     try:
         command = Path(sys.argv[0]).name
+        if command == "application.py":
+            command = "agentos-application-" + sys.argv[1]
+            del sys.argv[1]
         if command == "agentos-application-prepare":
-            prepare()
-        elif command == "agentos-application-source":
-            source()
-        else:
+            if len(sys.argv) != 4:
+                raise ValueError("请指定应用、版本和 SDK 版本")
+            install_runtime(sys.argv[3])
+            prepare(sys.argv[1], sys.argv[2])
+        elif command == "agentos-application-pack":
             pack()
+        else:
+            raise ValueError("未知的应用沙箱命令")
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         raise SystemExit(f"应用沙箱操作失败：{error}") from error

@@ -13,9 +13,11 @@ from agent.models import (  # noqa: F401
 from application.models import (  # noqa: F401
     ApplicationArtifactRecord,
     ApplicationBuildRecord,
-    ApplicationDraftRevisionRecord,
     ApplicationRecord,
+    ApplicationReleaseEventRecord,
     ApplicationRuntimeRecord,
+    ApplicationTemplateReleaseRecord,
+    ApplicationVersionOntologyBindingRecord,
     ApplicationVersionRecord,
 )
 from artifact.models import ArtifactRecord  # noqa: F401

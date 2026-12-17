@@ -11,6 +11,8 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
     last_offset               已折叠的最大 sequence,续播事件从其后开始
     truncated                 Stream 头部已不可得(过期或裁剪),早期内容需走消息历史接口
     session                   最近一次 session_ready.data
+    application_development_ready 最近一次创建的开发会话入口
+    application_ui_command    等待回执的页面命令，重连时沿用原命令 ID
     tasks                     最新 task_snapshot.data.tasks(全量替换语义)
     interaction               待处理的 interaction_request.interaction;已答复、被取消(交互取消
                               接口或停止按钮补写的 run_end(interrupted, cancelled=true))或执行以
@@ -312,6 +314,8 @@ class TurnState:
     last_offset: int = 0
     truncated: bool = False
     session: dict[str, Any] | None = None
+    application_development_ready: dict[str, Any] | None = None
+    application_ui_command: dict[str, Any] | None = None
     tasks: list[dict[str, Any]] | None = None
     interaction: dict[str, Any] | None = None
     workflow: tuple[dict[str, Any], ...] = ()
@@ -339,6 +343,8 @@ class TurnState:
             "last_offset": self.last_offset,
             "truncated": self.truncated,
             "session": self.session,
+            "application_development_ready": self.application_development_ready,
+            "application_ui_command": self.application_ui_command,
             "tasks": self.tasks,
             "interaction": self.interaction,
             "workflow": list(self.workflow),
@@ -364,6 +370,8 @@ class TurnState:
             last_offset=data.get("last_offset", 0),
             truncated=data.get("truncated", False),
             session=data.get("session"),
+            application_development_ready=data.get("application_development_ready"),
+            application_ui_command=data.get("application_ui_command"),
             tasks=data.get("tasks"),
             interaction=data.get("interaction"),
             workflow=tuple(dict(item) for item in data.get("workflow", ())),
@@ -429,6 +437,7 @@ def _on_run_started(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         cancelled=False,
         attempt=state.attempt + 1,
         run_end=None,
+        application_ui_command=None,
         interaction=None,
         execution_start_offset=event.get("sequence", state.last_offset),
     )
@@ -506,6 +515,7 @@ def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         status=status,
         cancelled=bool(event.get("cancelled")),
         run_end=dict(event),
+        application_ui_command=None,
         interaction=interaction,
         sub_runs=tuple(_close(run) for run in state.sub_runs),
     )
@@ -514,6 +524,13 @@ def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 def _on_session_ready(state: TurnState, event: Mapping[str, Any]) -> TurnState:
     data = dict(event.get("data") or {})
     return replace(state, session=data, session_id=data.get("session_id", state.session_id))
+
+
+def _on_application_event(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    data = dict(event.get("data") or {})
+    if event["type"] == "application_ui_command":
+        return replace(state, application_ui_command=data)
+    return replace(state, application_development_ready=data)
 
 
 def _on_task_snapshot(state: TurnState, event: Mapping[str, Any]) -> TurnState:
@@ -697,6 +714,12 @@ def _main_block_handler(
     handle: Callable[[MainState, Mapping[str, Any]], MainState],
 ) -> Callable[[TurnState, Mapping[str, Any]], TurnState]:
     def on_event(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+        if (
+            state.application_ui_command is not None
+            and event.get("type") == "tool_result"
+            and (event.get("tool") or {}).get("name") == "application_ui_command"
+        ):
+            state = replace(state, application_ui_command=None)
         return replace(state, main=handle(state.main, event))
 
     return on_event
@@ -751,6 +774,8 @@ _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
     "run_resumed": _on_run_resumed,
     "run_end": _on_run_end,
     "session_ready": _on_session_ready,
+    "application_development_ready": _on_application_event,
+    "application_ui_command": _on_application_event,
     "task_snapshot": _on_task_snapshot,
     "input_claimed": _on_input_claimed,
     "interaction_request": _on_interaction,

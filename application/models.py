@@ -1,4 +1,4 @@
-"""本体驱动应用、不可变修订、制品及构建记录。"""
+"""本体驱动应用、多版本草稿、制品及构建记录。"""
 
 from datetime import datetime
 from typing import Any
@@ -14,10 +14,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    func,
     text,
 )
-from sqlalchemy.ext.mutable import MutableDict
+from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database.base import Base, UUIDPrimaryKey, json_type
@@ -31,16 +30,6 @@ class ApplicationRecord(Base):
             "visibility IN ('private', 'workspace')", name="ck_applications_visibility"
         ),
         ForeignKeyConstraint(
-            ["id", "draft_revision_id"],
-            [
-                "application.application_draft_revisions.application_id",
-                "application.application_draft_revisions.id",
-            ],
-            ondelete="RESTRICT",
-            use_alter=True,
-            name="fk_applications_draft_revision",
-        ),
-        ForeignKeyConstraint(
             ["id", "current_version_id"],
             [
                 "application.application_versions.application_id",
@@ -50,7 +39,7 @@ class ApplicationRecord(Base):
             use_alter=True,
             name="fk_applications_current_version",
         ),
-        {"schema": "application", "comment": "本体驱动应用及当前草稿和发布指针"},
+        {"schema": "application", "comment": "本体驱动应用及线上版本指针"},
     )
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="应用 ID")
@@ -62,22 +51,10 @@ class ApplicationRecord(Base):
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="应用开发者用户 ID（关联 users.id 主键）",
     )
-    initial_ontology_release_id: Mapped[UUID] = mapped_column(
-        ForeignKey(
-            "ontology.ontology_versions.id",
-            name="fk_applications_initial_ontology_release",
-            ondelete="RESTRICT",
-        ),
-        index=True,
-        comment="创建应用时绑定的本体发布版 ID（关联 ontology_versions.id 主键）",
-    )
     name: Mapped[str] = mapped_column(String(80), comment="应用显示名称")
     description: Mapped[str] = mapped_column(Text, server_default="", comment="应用简介")
     visibility: Mapped[str] = mapped_column(
         String(16), server_default="private", comment="应用可见范围，私有或发布后对工作区可见"
-    )
-    draft_revision_id: Mapped[UUID | None] = mapped_column(
-        comment="当前草稿修订 ID（关联 application_draft_revisions.id 主键）",
     )
     current_version_id: Mapped[UUID | None] = mapped_column(
         comment="当前发布版本 ID（关联 application_versions.id 主键）",
@@ -96,10 +73,7 @@ Index(
 class ApplicationArtifactRecord(Base):
     __tablename__ = "application_artifacts"
     __table_args__ = (
-        UniqueConstraint("application_id", "id", name="uq_application_artifacts_application_id"),
-        UniqueConstraint(
-            "application_id", "kind", "content_hash", name="uq_application_artifacts_content"
-        ),
+        UniqueConstraint("kind", "content_hash", name="uq_application_artifacts_content"),
         CheckConstraint("kind IN ('source', 'frontend')", name="ck_application_artifacts_kind"),
         CheckConstraint(
             "content_hash ~ '^[0-9a-f]{64}$'", name="ck_application_artifacts_content_hash"
@@ -113,10 +87,6 @@ class ApplicationArtifactRecord(Base):
     )
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="制品 ID")
-    application_id: Mapped[UUID] = mapped_column(
-        ForeignKey("application.applications.id", ondelete="RESTRICT"),
-        comment="所属应用 ID（关联 applications.id 主键）",
-    )
     kind: Mapped[str] = mapped_column(String(16), comment="制品类型，源码或静态前端产物")
     content_hash: Mapped[str] = mapped_column(String(64), comment="制品 SHA-256 哈希")
     storage_key: Mapped[str] = mapped_column(Text, comment="制品在 MinIO 中的对象键")
@@ -124,99 +94,168 @@ class ApplicationArtifactRecord(Base):
     entrypoint: Mapped[str | None] = mapped_column(Text, comment="静态前端入口文件的相对路径")
 
 
-class ApplicationDraftRevisionRecord(Base):
-    __tablename__ = "application_draft_revisions"
+class ApplicationTemplateReleaseRecord(Base):
+    __tablename__ = "application_template_releases"
     __table_args__ = (
-        UniqueConstraint("application_id", "id", name="uq_application_revisions_application_id"),
-        UniqueConstraint(
-            "application_id", "revision_number", name="uq_application_revisions_number"
-        ),
-        ForeignKeyConstraint(
-            ["application_id", "parent_revision_id"],
-            [
-                "application.application_draft_revisions.application_id",
-                "application.application_draft_revisions.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_revisions_parent",
-        ),
-        ForeignKeyConstraint(
-            ["application_id", "source_artifact_id"],
-            [
-                "application.application_artifacts.application_id",
-                "application.application_artifacts.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_revisions_source",
-        ),
-        CheckConstraint("revision_number > 0", name="ck_application_revisions_number"),
+        UniqueConstraint("template_name", "version_number", name="uq_application_template_release"),
         CheckConstraint(
-            "parent_revision_id IS DISTINCT FROM id", name="ck_application_revisions_parent"
+            "jsonb_typeof(protected_files) = 'array' AND jsonb_array_length(protected_files) > 0",
+            name="ck_application_template_files",
         ),
         CheckConstraint(
-            "jsonb_typeof(definition) = 'object'", name="ck_application_revisions_definition"
+            "jsonb_typeof(toolchain) = 'object'", name="ck_application_template_toolchain"
         ),
-        Index("ix_application_revisions_ontology_release", "ontology_release_id"),
-        {"schema": "application", "comment": "应用的不可变草稿修订"},
+        {"schema": "application", "comment": "固定镜像、模板源码和运行 SDK 的模板发布版"},
     )
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="模板发布版 ID")
+    template_name: Mapped[str] = mapped_column(String(80), comment="模板名称")
+    version_number: Mapped[str] = mapped_column(String(32), comment="模板版本号")
+    sandbox_template_id: Mapped[str] = mapped_column(String(128), comment="沙箱平台模板标识")
+    image_digest: Mapped[str] = mapped_column(String(128), comment="沙箱镜像内容摘要")
+    source_artifact_id: Mapped[UUID] = mapped_column(
+        ForeignKey("application.application_artifacts.id", ondelete="RESTRICT"),
+        comment="模板完整源码 ID（关联 application_artifacts.id 主键）",
+    )
+    runtime_sdk_version: Mapped[str] = mapped_column(String(32), comment="运行 SDK 版本")
+    toolchain: Mapped[dict[str, Any]] = mapped_column(
+        MutableDict.as_mutable(json_type()), default=dict, comment="构建工具及版本"
+    )
+    protected_files: Mapped[list[str]] = mapped_column(
+        MutableList.as_mutable(json_type()), default=list, comment="受保护的文件相对路径"
+    )
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), comment="模板发布时间")
 
-    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="修订 ID")
+
+class ApplicationVersionRecord(Base):
+    __tablename__ = "application_versions"
+    __table_args__ = (
+        UniqueConstraint("application_id", "id", name="uq_application_versions_application_id"),
+        ForeignKeyConstraint(
+            ["application_id", "base_version_id"],
+            [
+                "application.application_versions.application_id",
+                "application.application_versions.id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_application_versions_base",
+        ),
+        ForeignKeyConstraint(
+            ["id", "build_id"],
+            [
+                "application.application_builds.application_version_id",
+                "application.application_builds.id",
+            ],
+            ondelete="RESTRICT",
+            use_alter=True,
+            name="fk_application_versions_build",
+        ),
+        CheckConstraint(
+            "base_version_id IS DISTINCT FROM id AND edit_sequence >= 0",
+            name="ck_application_versions_base",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(definition) = 'object'", name="ck_application_versions_definition"
+        ),
+        CheckConstraint(
+            "(version_type = 'draft' AND build_id IS NULL AND published_at IS NULL "
+            "AND published_by_user_id IS NULL AND release_notes IS NULL) OR "
+            "(version_type = 'release' AND version_number IS NOT NULL AND build_id IS NOT NULL "
+            "AND published_at IS NOT NULL AND published_by_user_id IS NOT NULL)",
+            name="ck_application_versions_state",
+        ),
+        CheckConstraint(
+            r"version_number ~ '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'",
+            name="ck_application_versions_number",
+        ),
+        Index(
+            "uq_application_versions_number",
+            "application_id",
+            "version_number",
+            unique=True,
+            postgresql_where=text("version_type = 'release'"),
+        ),
+        Index(
+            "ix_application_versions_drafts",
+            "application_id",
+            text("updated_at DESC"),
+            postgresql_where=text("version_type = 'draft' AND is_deleted = false"),
+        ),
+        {"schema": "application", "comment": "独立开发草稿与原位冻结的正式版本"},
+    )
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="应用版本 ID")
     application_id: Mapped[UUID] = mapped_column(
         ForeignKey("application.applications.id", ondelete="RESTRICT"),
         comment="所属应用 ID（关联 applications.id 主键）",
     )
-    ontology_release_id: Mapped[UUID] = mapped_column(
-        ForeignKey("ontology.ontology_versions.id", ondelete="RESTRICT"),
-        comment="绑定的本体发布版 ID（关联 ontology_versions.id 主键）",
+    version_type: Mapped[str] = mapped_column(
+        String(16), server_default="draft", comment="草稿或正式发布版"
     )
-    revision_number: Mapped[int] = mapped_column(comment="应用内递增的修订编号")
-    parent_revision_id: Mapped[UUID | None] = mapped_column(
-        comment="父修订 ID（关联 application_draft_revisions.id 主键）",
+    version_number: Mapped[str | None] = mapped_column(String(32), comment="目标版本号，发布时确定")
+    base_version_id: Mapped[UUID | None] = mapped_column(
+        comment="派生来源正式版 ID（关联 application_versions.id 主键）"
+    )
+    edit_sequence: Mapped[int] = mapped_column(
+        BigInteger, server_default="0", comment="版本内编辑序号，用于并发控制"
+    )
+    template_release_id: Mapped[UUID] = mapped_column(
+        ForeignKey("application.application_template_releases.id", ondelete="RESTRICT"),
+        comment="模板发布版 ID（关联 application_template_releases.id 主键）",
     )
     source_artifact_id: Mapped[UUID] = mapped_column(
-        comment="全量源码 ZIP 制品 ID（关联 application_artifacts.id 主键）",
+        ForeignKey("application.application_artifacts.id", ondelete="RESTRICT"),
+        index=True,
+        comment="完整源码 ID（关联 application_artifacts.id 主键）",
     )
     definition: Mapped[dict[str, Any]] = mapped_column(
-        MutableDict.as_mutable(json_type()), default=dict, comment="本次修订的运行定义"
+        MutableDict.as_mutable(json_type()),
+        default=dict,
+        comment="运行定义，本体 ID 关联 ontologies.id 主键，存放对象、关系、动作和页面命令",
     )
-    summary: Mapped[str] = mapped_column(Text, server_default="", comment="修订变更摘要")
-    created_by_user_id: Mapped[UUID] = mapped_column(
+    build_id: Mapped[UUID | None] = mapped_column(
+        comment="正式发布构建 ID（关联 application_builds.id 主键）"
+    )
+    release_notes: Mapped[str | None] = mapped_column(Text, comment="发布说明")
+    published_by_user_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
-        comment="创建修订的用户 ID（关联 users.id 主键）",
+        comment="发布人 ID（关联 users.id 主键）",
+    )
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), comment="正式发布时间"
+    )
+
+
+class ApplicationVersionOntologyBindingRecord(Base):
+    __tablename__ = "application_version_ontology_bindings"
+    __table_args__ = ({"schema": "application", "comment": "按版本固定的本体发布版集合"},)
+    application_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("application.application_versions.id", ondelete="RESTRICT"),
+        primary_key=True,
+        comment="应用版本 ID（关联 application_versions.id 主键）",
+    )
+    ontology_release_id: Mapped[UUID] = mapped_column(
+        ForeignKey("ontology.ontology_versions.id", ondelete="RESTRICT"),
+        primary_key=True,
+        index=True,
+        comment="本体发布版 ID（关联 ontology_versions.id 主键）",
     )
 
 
 class ApplicationBuildRecord(Base):
     __tablename__ = "application_builds"
     __table_args__ = (
-        UniqueConstraint("application_id", "id", name="uq_application_builds_application_id"),
-        UniqueConstraint("application_id", "revision_id", "id", name="uq_application_builds_revision_id"),
+        UniqueConstraint("application_version_id", "id", name="uq_application_builds_version_id"),
         ForeignKeyConstraint(
-            ["application_id", "revision_id"],
+            ["application_id", "application_version_id"],
             [
-                "application.application_draft_revisions.application_id",
-                "application.application_draft_revisions.id",
+                "application.application_versions.application_id",
+                "application.application_versions.id",
             ],
             ondelete="RESTRICT",
-            name="fk_application_builds_revision",
+            name="fk_application_builds_version",
         ),
-        ForeignKeyConstraint(
-            ["application_id", "source_artifact_id"],
-            [
-                "application.application_artifacts.application_id",
-                "application.application_artifacts.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_builds_source",
-        ),
-        ForeignKeyConstraint(
-            ["application_id", "output_artifact_id"],
-            [
-                "application.application_artifacts.application_id",
-                "application.application_artifacts.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_builds_output",
+        CheckConstraint(
+            "jsonb_typeof(definition_snapshot) = 'object' AND jsonb_typeof(ontology_release_ids) = 'array'",
+            name="ck_application_builds_snapshot",
         ),
         CheckConstraint("input_hash ~ '^[0-9a-f]{64}$'", name="ck_application_builds_input_hash"),
         CheckConstraint(
@@ -272,11 +311,10 @@ class ApplicationBuildRecord(Base):
         ),
         Index(
             "uq_application_builds_reusable",
-            "application_id",
-            "revision_id",
+            "application_version_id",
+            "edit_sequence",
             "input_hash",
             unique=True,
-            postgresql_nulls_not_distinct=True,
             postgresql_where=text(
                 "status IN ('queued', 'running', 'succeeded') AND is_deleted = false"
             ),
@@ -293,9 +331,23 @@ class ApplicationBuildRecord(Base):
         ),
         comment="所属应用 ID（关联 applications.id 主键）",
     )
-    revision_id: Mapped[UUID | None] = mapped_column(
-        nullable=True,
-        comment="构建使用的草稿修订 ID（关联 application_draft_revisions.id 主键），空表示镜像模板",
+    application_version_id: Mapped[UUID] = mapped_column(
+        comment="应用版本 ID（关联 application_versions.id 主键）"
+    )
+    edit_sequence: Mapped[int] = mapped_column(BigInteger, comment="构建排队时的草稿编辑序号")
+    template_release_id: Mapped[UUID] = mapped_column(
+        ForeignKey("application.application_template_releases.id", ondelete="RESTRICT"),
+        comment="模板发布版 ID（关联 application_template_releases.id 主键）",
+    )
+    definition_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        MutableDict.as_mutable(json_type()),
+        default=dict,
+        comment="构建运行定义快照，本体 ID 关联 ontologies.id 主键",
+    )
+    ontology_release_ids: Mapped[list[str]] = mapped_column(
+        MutableList.as_mutable(json_type()),
+        default=list,
+        comment="本体发布版 ID 列表（关联 ontology_versions.id 主键）",
     )
     input_hash: Mapped[str] = mapped_column(String(64), comment="构建输入指纹")
     toolchain: Mapped[dict[str, Any]] = mapped_column(
@@ -304,9 +356,13 @@ class ApplicationBuildRecord(Base):
     status: Mapped[str] = mapped_column(String(16), server_default="queued", comment="构建状态")
     phase: Mapped[str | None] = mapped_column(String(32), comment="运行中的构建阶段")
     output_artifact_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("application.application_artifacts.id", ondelete="RESTRICT"),
+        index=True,
         comment="静态前端制品 ID（关联 application_artifacts.id 主键）",
     )
-    source_artifact_id: Mapped[UUID | None] = mapped_column(
+    source_artifact_id: Mapped[UUID] = mapped_column(
+        ForeignKey("application.application_artifacts.id", ondelete="RESTRICT"),
+        index=True,
         comment="本次构建固定的全量源码制品 ID（关联 application_artifacts.id 主键）",
     )
     error_code: Mapped[str | None] = mapped_column(String(64), comment="构建失败错误码")
@@ -336,50 +392,21 @@ Index(
 class ApplicationRuntimeRecord(Base):
     __tablename__ = "application_runtimes"
     __table_args__ = (
-        ForeignKeyConstraint(
-            ["application_id", "active_artifact_id"],
-            [
-                "application.application_artifacts.application_id",
-                "application.application_artifacts.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_runtimes_active_artifact",
+        *(
+            ForeignKeyConstraint(
+                ["application_version_id", field],
+                [
+                    "application.application_builds.application_version_id",
+                    "application.application_builds.id",
+                ],
+                ondelete="RESTRICT",
+                name=f"fk_application_runtimes_{field}",
+            )
+            for field in ("latest_build_id", "active_build_id", "candidate_build_id")
         ),
-        ForeignKeyConstraint(
-            ["application_id", "candidate_artifact_id"],
-            [
-                "application.application_artifacts.application_id",
-                "application.application_artifacts.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_runtimes_candidate_artifact",
-        ),
-        ForeignKeyConstraint(
-            ["application_id", "candidate_build_id"],
-            ["application.application_builds.application_id", "application.application_builds.id"],
-            ondelete="RESTRICT",
-            name="fk_application_runtimes_candidate_build",
-        ),
-        ForeignKeyConstraint(
-            ["application_id", "active_build_id"],
-            ["application.application_builds.application_id", "application.application_builds.id"],
-            ondelete="RESTRICT",
-            name="fk_application_runtimes_active_build",
-        ),
-        ForeignKeyConstraint(
-            ["application_id", "latest_build_id"],
-            ["application.application_builds.application_id", "application.application_builds.id"],
-            ondelete="RESTRICT",
-            name="fk_application_runtimes_latest_build",
-        ),
-        ForeignKeyConstraint(
-            ["application_id", "target_revision_id"],
-            [
-                "application.application_draft_revisions.application_id",
-                "application.application_draft_revisions.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_runtimes_target_revision",
+        CheckConstraint(
+            "(status = 'candidate_ready') = (candidate_build_id IS NOT NULL)",
+            name="ck_application_runtime_candidate",
         ),
         CheckConstraint(
             "status IN ('queued', 'building', 'candidate_ready', 'ready', 'failed')",
@@ -399,29 +426,18 @@ class ApplicationRuntimeRecord(Base):
         {"schema": "application", "comment": "应用开发运行状态及可预览制品指针"},
     )
 
-    application_id: Mapped[UUID] = mapped_column(
-        ForeignKey("application.applications.id", ondelete="RESTRICT"),
+    application_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("application.application_versions.id", ondelete="RESTRICT"),
         primary_key=True,
-        comment="应用 ID（关联 applications.id 主键）",
+        comment="草稿版本 ID（关联 application_versions.id 主键）",
     )
-    latest_build_id: Mapped[UUID | None] = mapped_column(
-        comment="最近排队构建 ID（关联 application_builds.id 主键）"
+    latest_build_id: Mapped[UUID] = mapped_column(
+        index=True, comment="最近排队构建 ID（关联 application_builds.id 主键）"
     )
-    target_revision_id: Mapped[UUID | None] = mapped_column(
-        comment="最近构建目标修订 ID（关联 application_draft_revisions.id 主键），空表示模板",
-    )
-    status: Mapped[str] = mapped_column(
-        String(24), server_default="queued", comment="最近构建状态"
-    )
+    status: Mapped[str] = mapped_column(String(24), server_default="queued", comment="最近构建状态")
     phase: Mapped[str | None] = mapped_column(String(32), comment="最近构建阶段")
-    active_artifact_id: Mapped[UUID | None] = mapped_column(
-        comment="当前活跃预览制品 ID（关联 application_artifacts.id 主键）"
-    )
     active_build_id: Mapped[UUID | None] = mapped_column(
         comment="当前活跃预览构建 ID（关联 application_builds.id 主键）"
-    )
-    candidate_artifact_id: Mapped[UUID | None] = mapped_column(
-        comment="待确认的候选预览制品 ID（关联 application_artifacts.id 主键）"
     )
     candidate_build_id: Mapped[UUID | None] = mapped_column(
         comment="待确认的候选预览构建 ID（关联 application_builds.id 主键）"
@@ -430,44 +446,49 @@ class ApplicationRuntimeRecord(Base):
     error_message: Mapped[str | None] = mapped_column(Text, comment="最近构建失败的用户可读说明")
 
 
-class ApplicationVersionRecord(Base):
-    __tablename__ = "application_versions"
+class ApplicationReleaseEventRecord(Base):
+    __tablename__ = "application_release_events"
     __table_args__ = (
-        UniqueConstraint("application_id", "id", name="uq_application_versions_application_id"),
-        UniqueConstraint("application_id", "version_number", name="uq_application_versions_number"),
-        ForeignKeyConstraint(
-            ["application_id", "revision_id", "build_id"],
-            [
-                "application.application_builds.application_id",
-                "application.application_builds.revision_id",
-                "application.application_builds.id",
-            ],
-            ondelete="RESTRICT",
-            name="fk_application_versions_build",
+        UniqueConstraint(
+            "application_id", "client_request_id", name="uq_application_release_request"
         ),
+        *(
+            ForeignKeyConstraint(
+                ["application_id", field],
+                [
+                    "application.application_versions.application_id",
+                    "application.application_versions.id",
+                ],
+                ondelete="RESTRICT",
+                name=f"fk_application_release_{field}",
+            )
+            for field in ("from_version_id", "to_version_id")
+        ),
+        CheckConstraint("event_type IN ('publish','rollback')", name="ck_application_release_type"),
         CheckConstraint(
-            r"version_number ~ '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'",
-            name="ck_application_versions_number",
+            "from_visibility IN ('private','workspace') AND to_visibility IN ('private','workspace')",
+            name="ck_application_release_visibility",
         ),
-        {"schema": "application", "comment": "应用发布版本及其固定的构建和修订"},
+        Index("ix_application_release_history", "application_id", "created_at"),
+        {"schema": "application", "comment": "应用发布和回滚操作记录"},
     )
-
-    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="发布版本 ID")
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="发布操作 ID")
     application_id: Mapped[UUID] = mapped_column(
-        comment="所属应用 ID（关联 applications.id 主键）",
+        ForeignKey("application.applications.id", ondelete="RESTRICT"),
+        comment="应用 ID（关联 applications.id 主键）",
     )
-    version_number: Mapped[str] = mapped_column(String(24), comment="应用内唯一的发布版本号")
-    revision_id: Mapped[UUID] = mapped_column(
-        index=True, comment="发布绑定的草稿修订 ID（关联 application_draft_revisions.id 主键）"
+    event_type: Mapped[str] = mapped_column(String(16), comment="发布或回滚")
+    from_version_id: Mapped[UUID | None] = mapped_column(
+        comment="原正式版 ID（关联 application_versions.id 主键）"
     )
-    build_id: Mapped[UUID] = mapped_column(
-        comment="发布使用的成功构建 ID（关联 application_builds.id 主键）",
+    to_version_id: Mapped[UUID] = mapped_column(
+        comment="目标正式版 ID（关联 application_versions.id 主键）"
     )
-    release_notes: Mapped[str] = mapped_column(Text, server_default="", comment="发布说明")
-    published_by_user_id: Mapped[UUID] = mapped_column(
+    from_visibility: Mapped[str] = mapped_column(String(16), comment="操作前可见范围")
+    to_visibility: Mapped[str] = mapped_column(String(16), comment="操作后可见范围")
+    operator_user_id: Mapped[UUID] = mapped_column(
         ForeignKey("organization.users.id", ondelete="RESTRICT"),
-        comment="确认发布的用户 ID（关联 users.id 主键）",
+        comment="操作人 ID（关联 users.id 主键）",
     )
-    published_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="发布时间"
-    )
+    reason: Mapped[str] = mapped_column(Text, comment="发布说明或回滚原因")
+    client_request_id: Mapped[UUID] = mapped_column(comment="客户端操作幂等 ID")

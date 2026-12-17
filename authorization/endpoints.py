@@ -27,13 +27,22 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
         Permission.APPLICATION_WRITE: {
             "create_application", "create_application_development_session",
             "bind_application_development_context", "retry_application_build", "upload_source",
-            "save_draft", "restore_draft",
+            "save_draft", "develop", "publish", "rollback", "confirm_build",
         },
         Permission.APPLICATION_READ: {
             "list_applications", "get_application", "get_application_runtime",
             "get_application_build", "subscribe_application_build_logs", "get_draft",
-            "list_draft_revisions", "get_draft_revision",
+            "list_versions", "get_version", "release_events",
         },
+    },
+    "application.runtime_api": {
+        Permission.APPLICATION_READ: {
+            "create_runtime_session", "bootstrap", "object_list", "object_detail", "object_aggregate",
+            "related_objects", "run_action", "action_status",
+        },
+    },
+    "application.commands": {
+        Permission.APPLICATION_READ: {"submit_command_result"},
     },
     "application.preview_api": {
         Permission.APPLICATION_READ: {

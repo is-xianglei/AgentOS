@@ -13,6 +13,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.expression import ExpressionError, evaluate
@@ -568,8 +569,16 @@ class GovernanceService:
         *,
         trigger_source: str = "manual",
         session_id: UUID | None = None,
+        expected_release_id: UUID | None = None,
+        idempotency_key: str | None = None,
     ) -> ActionOutcome:
         ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
+        if expected_release_id is not None and (
+            release.id != expected_release_id
+            or ontology.status != "published"
+            or ontology.projection_status != "ready"
+        ):
+            raise ontology_error("release_context_changed")
         engine = ActionEngine(self.db, ontology.id, release.id, release.snapshot, utc_now())
         run = await engine.run(
             ActionRequest(
@@ -580,6 +589,7 @@ class GovernanceService:
                 trigger_source=trigger_source,
                 actor_user_id=actor,
                 session_id=session_id,
+                idempotency_key=idempotency_key,
             )
         )
         for trigger in run.triggers:
@@ -588,6 +598,65 @@ class GovernanceService:
             (ExternalEffect(run.log.id, ontology.id, tuple(run.external)),) if run.external else ()
         )
         return ActionOutcome((await self._log_views(ontology, release, [run.log]))[0], external)
+
+    async def application_status(
+        self,
+        ontology_id: UUID,
+        action_id: str,
+        log_id: UUID,
+        version_id: UUID,
+        session_id: UUID,
+        user_id: UUID,
+    ) -> dict[str, Any]:
+        """应用只可读取当前用户、会话和版本发起的动作，审批通过后查实际执行结果。"""
+        log = await self.repo.action_log(ontology_id, log_id)
+        if (
+            not log
+            or log.action_id != action_id
+            or log.trigger_source != f"application:{version_id}"
+            or log.session_id != session_id
+            or log.actor_user_id != user_id
+        ):
+            raise ontology_error("action_log_not_found")
+        if log.status == "approved":
+            execution = None
+            if log.related_log_id:
+                execution = await self.repo.action_log(ontology_id, log.related_log_id)
+            if not execution or execution.related_log_id != log.id:
+                return {"log_id": log_id, "status": "executing"}
+            log = execution
+        status = log.status
+        if any(effect.get("status") == "failed" for effect in log.effects):
+            status = "failed"
+        elif status == "success" and any(x.get("status") == "pending" for x in log.effects):
+            status = "executing"
+        result = {"log_id": log_id, "status": status}
+        if status == "pending":
+            result["message"] = "该操作需要管理员审批"
+        elif status == "failed":
+            result["message"] = "业务动作执行失败，请检查参数和目标状态"
+        return result
+
+    async def _check_application_approval(
+        self, workspace_id: UUID, ontology_id: UUID, log_id: UUID
+    ) -> None:
+        from application.runtime_service import ApplicationRuntimeService
+
+        log = await self.repo.action_log(ontology_id, log_id)
+        if not log or log.status != "pending" or not log.trigger_source.startswith("application:"):
+            return
+        if not log.actor_user_id or not log.session_id:
+            raise AgentException.message("动作原发起人或会话已失效", status_code=409)
+        service = ApplicationRuntimeService(self.db)
+        access = await service.resolve(
+            workspace_id, log.actor_user_id, log.session_id, for_write=True
+        )
+        contract = service.require_action(access, ontology_id, log.action_id)
+        if (
+            log.trigger_source != f"application:{access.application_version_id}"
+            or contract.current_release_id != log.release_id
+        ):
+            raise ontology_error("release_context_changed")
 
     async def decide(
         self,
@@ -600,6 +669,9 @@ class GovernanceService:
         actor: UUID,
     ) -> ActionOutcome:
         await require_manager(self.db, workspace_id, actor, "只有工作区管理员可以审批")
+        # 与发布、执行动作保持一致，先锁应用，再锁本体与审批日志。
+        if decision == "approved":
+            await self._check_application_approval(workspace_id, ontology_id, log_id)
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
         log = await self.repo.action_log(ontology.id, log_id, for_update=True)
         if log is None:
@@ -640,8 +712,17 @@ class GovernanceService:
         if decision == "approved":
             engine = ActionEngine(self.db, ontology.id, release.id, release.snapshot, now)
             target_key = log.target_instance_key
-            if target_key and await self.repo.instance(ontology.id, target_key) is None:
-                target_key = None
+            if target_key:
+                target = await self.repo.instance(ontology.id, target_key, for_update=True)
+                if log.trigger_source.startswith("application:"):
+                    if (
+                        not target
+                        or target.object_type_id != log.object_type_id
+                        or target.release_id != release.id
+                    ):
+                        raise ontology_error("instance_not_found", "动作目标已失效")
+                elif target is None:
+                    target_key = None
             run = await engine.run(
                 ActionRequest(
                     action_id=str(log.action_id),
@@ -666,7 +747,8 @@ class GovernanceService:
                     "completed" if run.log.status == "success" else "failed_enter"
                 )
         else:
-            log.idempotency_key = None
+            if not log.trigger_source.startswith("application:"):
+                log.idempotency_key = None
             if match is not None:
                 match.runtime_status = "completed"
         await self.db.flush()

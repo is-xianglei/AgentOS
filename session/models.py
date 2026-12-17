@@ -230,7 +230,7 @@ class SessionContextRecord(Base):
         index=True,
         comment=(
             "目标ID，ontology_draft_version 关联 ontology_versions.id 主键，"
-            "application 关联 applications.id 主键"
+            "application_version 关联 application_versions.id 主键"
         ),
     )
     state: Mapped[dict[str, Any]] = mapped_column(
@@ -546,6 +546,14 @@ class SessionInputRecord(Base):
         comment="发言用户ID（关联 users.id 主键）",
     )
     content: Mapped[str] = mapped_column(Text, comment="发言原文")
+    application_context: Mapped[dict[str, Any] | None] = mapped_column(
+        MutableDict.as_mutable(json_type(none_as_null=True)),
+        nullable=True,
+        comment=(
+            "发言时的应用页面快照，application_version_id 关联 application_versions.id 主键，"
+            "build_id 关联 application_builds.id 主键，selected 中 ontology_id 关联 ontologies.id 主键"
+        ),
+    )
     artifact_ids: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,

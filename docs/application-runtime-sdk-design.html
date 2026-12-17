@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Application Runtime SDK 深入设计 · AgentOS</title>
+  <style>
+    :root { --paper:#f4f7f6; --panel:#fff; --ink:#182723; --muted:#526761; --border:#d6e1dd; --accent:#08705d; --soft:#e5f3ee; --code:#edf1ef; --warn:#8a4515; }
+    @media (prefers-color-scheme:dark) { :root { --paper:#101715; --panel:#17211e; --ink:#e4efea; --muted:#a5b9b2; --border:#354640; --accent:#76d7c0; --soft:#19382f; --code:#25322e; --warn:#ffc58b; } }
+    * { box-sizing:border-box; }
+    html { scroll-behavior:smooth; }
+    body { margin:0; color:var(--ink); background:var(--paper); font:15px/1.72 Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif; overflow-wrap:anywhere; }
+    .page { width:min(1240px,94%); margin:auto; padding:40px 0 72px; }
+    header { padding:28px clamp(20px,4vw,42px); background:var(--panel); border:1px solid var(--border); border-radius:16px; }
+    .meta,nav,.small { color:var(--muted); font-size:13px; }
+    .meta { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+    h1,h2,h3 { line-height:1.35; letter-spacing:-.025em; text-wrap:balance; }
+    h1 { font-size:clamp(30px,4vw,46px); margin:15px 0 10px; }
+    h2 { font-size:24px; margin:0 0 14px; }
+    h3 { font-size:17px; margin:26px 0 8px; }
+    p { margin:0 0 11px; }
+    header p { max-width:68em; color:var(--muted); font-size:16px; margin:0; }
+    a { color:var(--accent); text-underline-offset:4px; }
+    .layout { display:grid; grid-template-columns:210px minmax(0,1fr); gap:4%; padding-top:30px; }
+    nav { position:sticky; top:22px; align-self:start; }
+    nav a { display:block; padding:6px 12px; border-left:2px solid var(--border); color:inherit; text-decoration:none; }
+    nav a:hover,nav a:focus-visible { color:var(--accent); border-color:currentColor; }
+    main { min-width:0; }
+    section { scroll-margin-top:24px; }
+    section+section { border-top:1px solid var(--border); margin-top:36px; padding-top:32px; }
+    ol,ul { padding-left:1.45em; }
+    li+li { margin-top:8px; }
+    li::marker { color:var(--accent); font-weight:700; }
+    code,pre { font: .91em/1.62 "SFMono-Regular",Consolas,monospace; }
+    code { background:var(--code); padding:2px 5px; border-radius:4px; }
+    pre { overflow:auto; background:var(--code); border:1px solid var(--border); border-radius:10px; padding:16px; tab-size:2; }
+    pre code { background:transparent; padding:0; white-space:pre; }
+    .table { margin:15px 0; background:var(--panel); border:1px solid var(--border); border-radius:10px; overflow:auto; }
+    table { width:100%; border-collapse:collapse; text-align:left; font-size:14px; }
+    th,td { vertical-align:top; padding:11px 14px; }
+    thead { background:var(--code); color:var(--muted); }
+    tbody tr { border-top:1px solid var(--border); }
+    tbody th { width:21%; }
+    .callout { border-left:3px solid var(--accent); background:var(--soft); padding:12px 16px; margin:16px 0; border-radius:0 9px 9px 0; }
+    .warning { border-left-color:var(--warn); }
+    .flow { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:18px 0; }
+    .flow div { min-width:0; padding:13px; border:1px solid var(--border); border-radius:9px; background:var(--panel); }
+    .flow b { display:block; color:var(--accent); margin-bottom:4px; }
+    :focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+    footer { margin-top:40px; padding-top:18px; border-top:1px solid var(--border); color:var(--muted); font-size:13px; }
+    @media (max-width:960px) { .layout { display:block; padding-top:0; } nav { display:flex; flex-wrap:wrap; position:static; gap:4px 16px; margin:18px 0 26px; } nav a { border:0; padding:4px 0; color:var(--accent); } }
+    @media (max-width:650px) { .page { width:92%; padding-top:20px; } .flow { grid-template-columns:1fr 1fr; } .table table,.table tbody,.table tr,.table th,.table td { display:block; width:100%; } .table thead { display:none; } .table tbody tr:first-child { border:0; } .table tbody th { padding-bottom:0; color:var(--accent); } .table tbody td { padding-top:6px; } }
+    @media print { :root { color-scheme:light; --paper:#fff; --panel:#fff; --ink:#111; --muted:#444; --border:#ccc; --code:#eee; --accent:#075347; } nav { display:none; } .layout { display:block; } .page { width:100%; padding:0; } h2,h3 { break-after:avoid; } tr,pre,li { break-inside:avoid; } .table { overflow:visible; } }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <div class="meta"><span>AgentOS / 本体驱动应用</span><span>Application Runtime SDK · 设计审阅稿 · 2026-12-16</span></div>
+      <h1>Application Runtime SDK 深入设计</h1>
+      <p>为用户自定义应用提供稳定的运行时能力。应用页面可按声明读取本体数据、执行受控动作、把当前界面上下文交给现有主 Agent，并接收 Agent 发出的界面命令。应用代码在受 sandbox 限制的 iframe 中运行，宿主保管登录态，服务端逐次执行授权。</p>
+    </header>
+    <div class="layout">
+      <nav aria-label="文档章节">
+        <a href="#decisions">设计结论</a><a href="#current">当前实现边界</a><a href="#architecture">整体架构</a><a href="#api">前端 SDK API</a><a href="#wire">iframe 通信协议</a><a href="#backend">后端接口契约</a><a href="#agent">主 Agent 深度操作</a><a href="#security">安全与授权</a><a href="#versions">版本与分发</a><a href="#delivery">实施与验收</a><a href="#decisions-needed">运行语义与能力边界</a>
+      </nav>
+      <main>
+        <section id="decisions">
+          <h2>建议先冻结的设计结论</h2>
+          <div class="table"><table>
+            <thead><tr><th>主题</th><th>设计决定</th><th>理由</th></tr></thead>
+            <tbody>
+              <tr><th>运行边界</th><td>SDK 运行在应用 iframe 内，宿主 Console 提供认证代理和 Agent 对话桥。</td><td>应用可以编写任意前端代码，同时不能直接拿到平台凭证或越过服务端策略。</td></tr>
+              <tr><th>通信</th><td>宿主与 iframe 握手后使用专属 MessageChannel，按请求 ID 进行 RPC。</td><td>不同应用实例、标签页和重载之间不共享消息通道。</td></tr>
+              <tr><th>本体授权</th><td>应用版本中的 binding/action 声明是 allowlist，服务端按已保存版本定义逐次校验。</td><td>SDK 和 iframe 自报的 ID 都不构成授权依据。</td></tr>
+              <tr><th>Agent</th><td>继续使用 AgentOS 现有主 Agent 和 sessions。应用运行会话是带 application_runtime 上下文的普通 Agent 会话。</td><td>聊天历史、工具调用和审计继续走现有会话机制。</td></tr>
+              <tr><th>模板分发</th><td>SDK 按不可变版本放入 Sandbox 镜像，Deno 与 Vite 配置解析固定版本路径。</td><td>私有化安装不依赖公共 npm、JSR 或 Git 仓库，构建离线可完成。</td></tr>
+              <tr><th>版本固定</th><td>应用修订是唯一不可变版本边界，固定完整源码、应用定义和本体绑定集合，并引用一个不可变模板发布版。模板发布版固定 SDK 与构建工具链。</td><td>相同修订在多节点构建、运行和回滚时解析出相同的源码、绑定及工具链。</td></tr>
+            </tbody>
+          </table></div>
+          <p class="callout">SDK 只是一层前端运行时接口。它不承载授权规则，也不直接访问数据库、本体引擎、Agent 模型或对象存储。</p>
+        </section>
+
+        <section id="current">
+          <h2>当前仓库提供了什么</h2>
+          <p>现有代码已经有应用草稿修订、构建、预览、发布版本模型和开发会话上下文。Application Runtime SDK 所需的正式运行数据 API、运行态 Agent 上下文、UI 命令桥和包分发仍未实现。</p>
+          <div class="table"><table>
+            <thead><tr><th>现有事实</th><th>SDK 设计影响</th></tr></thead>
+            <tbody>
+              <tr><th>预览 iframe 设置 sandbox="allow-scripts"，预览响应也加 Content-Security-Policy: sandbox allow-scripts。</th><td>内容是 opaque origin，消息事件 origin 序列化为 null。不能用字符串 null 识别可信页面。</td></tr>
+              <tr><th>正式预览还没有 SDK 通信通道。原型工作台已使用 MessageChannel。</th><td>需要把握手、重载撤销、消息 schema 校验做成生产协议，不能直接复制原型的宽松握手。</td></tr>
+              <tr><th>ApplicationDefinition 当前为 schema v1，包含 static、object_list、object_detail、related_objects 与 ontology action ID。</th><td>沿用已有绑定能力并演进定义版本，为 action 参数、UI commands 和分页边界增加可验证声明。</td></tr>
+              <tr><th>现有模型把单一本体发布版放在应用和修订字段中，并允许模板构建没有修订。</th><td>目标模型删除应用级本体字段和无修订构建。每个修订拥有完整绑定集合，创建应用时原子创建修订 1 和它的构建。</td></tr>
+              <tr><th>模板已有 Deno、Vite、package.json、deno.lock 和受保护文件列表，尚未配置 SDK。</th><td>通过模板和 Sandbox 镜像提供 SDK，不要求每个应用单独 npm install SDK。</td></tr>
+            </tbody>
+          </table></div>
+          <p>应用创建必须引用部署时已经登记的不可变模板发布版。发布版包含内容寻址的完整模板源码制品、沙箱镜像 digest、Deno/Vite 工具链、Runtime SDK 版本和受保护文件清单。创建事务一次写入应用、修订 1、本体绑定行和构建任务，构建任务始终有 <code>revision_id</code>。Worker 从共享制品存储读取修订的完整源码，按该修订固定的模板发布版启动沙箱。源码保存时按该发布版校验受保护文件，构建前再次校验，修订归档与实际构建输入保持一致。模板升级只影响新建应用，或通过新修订显式升级的应用。</p>
+          <p>模板源码制品按 SHA-256 内容寻址并全局去重。同一模板创建一万个应用时，修订可引用同一份不可变源码制品；后续每个应用修订仍保存完整源码归档，内容相同的归档继续共享存储对象。</p>
+          <p>相关实现可查看 <a href="../application/schemas.py">应用定义 Schema</a>、<a href="../application/preview_api.py">预览路由</a>、<a href="../application/context.py">开发会话上下文</a>、<a href="../ontology_runtime/service.py">本体运行服务</a> 与 <a href="../deploy/cube-template/frontend-template/deno.json">前端模板 Deno 配置</a>。</p>
+        </section>
+
+        <section id="architecture">
+          <h2>组件边界与调用路径</h2>
+          <pre tabindex="0" aria-label="应用 Runtime SDK 组件关系"><code>┌──────────────────────────── AgentOS Console ────────────────────────────┐
+│  登录态 / API Client     Agent 聊天与会话流      Runtime Host             │
+│       │                         │                    │                   │
+│       └────────────── authenticated requests ───────┤                   │
+│                                                    MessageChannel       │
+└──────────────────────────────────────────────────────┬─────────────────┘
+                                                       │
+                              sandbox allow-scripts    │ 专属 RPC 端口
+┌──────────────────────────────────────────────────────▼─────────────────┐
+│ 应用 iframe                                                            │
+│ 用户页面代码  →  @agentos/application-runtime  →  MessagePort           │
+└────────────────────────────────────────────────────────────────────────┘
+                                                       │
+┌──────────────────────────────────────────────────────▼─────────────────┐
+│ AgentOS 后端                                                          │
+│ ApplicationRuntimeService → 应用版本定义 / session_contexts             │
+│                       → OntologyRuntimeService / Action Governance     │
+│                       → 现有主 Agent / Agent UI command                 │
+└────────────────────────────────────────────────────────────────────────┘</code></pre>
+          <div class="flow"><div><b>01 · 页面</b>SDK 发起 binding 查询，或报告当前选中对象 ID。</div><div><b>02 · Host</b>校验 iframe 代次，把调用代理到已认证 API Client。</div><div><b>03 · Server</b>解析会话绑定的应用版本并核对定义、权限和本体状态。</div><div><b>04 · Agent</b>主 Agent 使用同一会话内的上下文、数据工具和界面命令。</div></div>
+          <h3>三个平面</h3>
+          <ul><li><strong>数据平面</strong> 页面通过 SDK 读取绑定数据、执行应用声明的动作。</li><li><strong>对话平面</strong> Console 中的主 Agent 聊天继续使用现有会话 API。SDK 只提供受约束的页面上下文和界面控制能力。</li><li><strong>控制平面</strong> 发布版本、应用可见性、权限和本体兼容性由后端管理，应用 JavaScript 无法修改。</li></ul>
+        </section>
+
+        <section id="api">
+          <h2>前端 SDK 的公开 API</h2>
+          <p>建议包名为 <code>@agentos/application-runtime</code>。SDK 使用浏览器标准 TypeScript API，不引入 React、Vue 或网络库依赖。应用框架负责自己的组件状态，SDK 返回普通 Promise、事件订阅和取消函数。</p>
+          <pre tabindex="0" aria-label="应用 Runtime SDK 类型定义"><code>type RuntimeIdentity = {
+  applicationId: string;
+  applicationVersionId: string;
+  ontologies: Array&lt;{
+    ontologyKey: string;
+    ontologyId: string;
+    ontologyReleaseId: string;
+    version: string;
+    compatibility: "compatible" | "incompatible";
+  }&gt;;
+  sessionId: string;
+  sdkVersion: string;
+  protocolVersion: 1;
+  compatibility: "compatible" | "degraded";
+};
+
+type PageContext = {
+  route?: string;
+  selected?: Array&lt;{ ontologyKey: string; bindingKey: string; instanceId: string }&gt;;
+  filters?: Record&lt;string, string | number | boolean | null&gt;;
+};
+
+interface ApplicationRuntime {
+  readonly identity: RuntimeIdentity;
+  readonly data: {
+    list(bindingKey: string, query?: ListQuery, options?: RequestOptions): Promise&lt;Page&lt;ObjectRecord&gt;&gt;;
+    detail(bindingKey: string, instanceId: string, options?: RequestOptions): Promise&lt;ObjectRecord&gt;;
+    related(bindingKey: string, instanceId: string, query?: ListQuery, options?: RequestOptions): Promise&lt;Page&lt;ObjectRecord&gt;&gt;;
+  };
+  readonly actions: {
+    run(actionKey: string, input: ActionInput, options?: RequestOptions): Promise&lt;ActionResult&gt;;
+  };
+  readonly context: {
+    update(context: PageContext): Promise&lt;void&gt;;
+  };
+  readonly ui: {
+    onCommand(key: string, handler: UiCommandHandler): () =&gt; void;
+  };
+  onStatusChange(handler: (status: RuntimeStatus) =&gt; void): () =&gt; void;
+  close(): void;
+}
+
+const runtime = await connectApplicationRuntime({ timeoutMs: 5000 });
+const page = await runtime.data.list("orders", { pageSize: 25 });
+const stop = runtime.ui.onCommand("open_order", async ({ instanceId }) =&gt; {
+  selectOrder(instanceId);
+  return { handled: true };
+});
+await runtime.context.update({
+  selected: [{ ontologyKey: "sales", bindingKey: "orders", instanceId: page.items[0].id }],
+});</code></pre>
+          <p>应用定义中的每个数据 binding 和 action 都声明 <code>ontology_key</code>。SDK 查询仍按 <code>bindingKey</code> 定位，后端从会话固定的应用修订解析 ontology key、发布版和实体类型。页面上下文显式带 key，便于 Agent 区分不同本体中的对象。manifest 逐 key 返回兼容状态，整体状态在任一 key 不兼容时为 <code>degraded</code>。不兼容 key 下的 binding 和 action 被拒绝，其他兼容 key 仍可使用。</p>
+          <pre tabindex="0" aria-label="多本体应用定义片段"><code>{
+  "schema_version": 2,
+  "bindings": {
+    "orders": {
+      "kind": "object_list",
+      "ontology_key": "sales",
+      "object_type_id": "order-type-id",
+      "fields": ["order_no", "risk"]
+    },
+    "customers": {
+      "kind": "object_list",
+      "ontology_key": "crm",
+      "object_type_id": "customer-type-id",
+      "fields": ["name", "region"]
+    }
+  },
+  "actions": {
+    "mark_follow_up": {
+      "ontology_key": "sales",
+      "ontology_action_id": "follow-up-action-id"
+    }
+  }
+}</code></pre>
+          <p>修订的 ontology binding 清单把 <code>sales</code> 与 <code>crm</code> 分别映射到发布版 ID。binding key 在修订内唯一，所有数据 binding 和 action 必须引用清单中的 key。发布版对应的 ontology ID 从 ontology release 关系读取，不在绑定行重复存储。</p>
+          <div class="table"><table>
+            <thead><tr><th>API</th><th>输入约束</th><th>语义</th></tr></thead>
+            <tbody>
+              <tr><th><code>data.list(bindingKey, query)</code></th><td>只接受已声明 binding 的过滤字段、排序字段、游标和 pageSize。</td><td>服务端按 binding 的 object type、字段投影和分页上限查询。</td></tr>
+              <tr><th><code>data.detail(bindingKey, instanceId)</code></th><td>实例 ID 只是定位符。服务端重新检查实例类型与字段 allowlist。</td><td>仅返回定义中声明的字段，不透出底层全量 properties 或任意关系。</td></tr>
+              <tr><th><code>data.related(bindingKey, instanceId)</code></th><td>binding 固定关系类型、方向、字段和最大条数。</td><td>实例起点、关系与终点类型都由服务端校验。</td></tr>
+              <tr><th><code>actions.run(actionKey, input)</code></th><td>key 必须在发布版本定义里。参数按 action schema 验证，支持幂等键。</td><td>经过权限和本体治理规则。需要审批时返回审批状态，不能假装动作已完成。</td></tr>
+              <tr><th><code>context.update(context)</code></th><td>只接受短小的路由、binding key、实例 ID 与筛选值。拒绝任意指令文本和原始对象快照。</td><td>同步页面状态，供用户下一轮 Agent 对话引用。</td></tr>
+              <tr><th><code>ui.onCommand(key, handler)</code></th><td>key 在版本定义中的 ui_commands 内，payload 符合 schema。</td><td>接收主 Agent 请求的结构化页面命令，并回传处理结果。</td></tr>
+            </tbody>
+          </table></div>
+          <p>SDK 不提供任意 URL fetch、SQL、Cypher、原始本体 API、任意工具执行或平台 Token 读取接口。应用可以照常写任意 UI 和本地业务逻辑，受控能力只经运行时入口访问。</p>
+        </section>
+
+        <section id="wire">
+          <h2>MessageChannel 与 RPC 协议</h2>
+          <h3>握手</h3>
+          <ol><li>Host 先获取已授权的应用预览 URL 和已绑定的 Agent session，再加载 iframe。</li><li>iframe 首次加载完成后，Host 创建新的 MessageChannel 和不可预测的一次性 challenge。opaque origin 下将 <code>*</code> 仅用于向已持有引用的 iframe 转移端口。握手载荷不放 API Token、对象数据或凭证。</li><li>SDK 确认消息来源是 <code>parent</code>、协议版本可协商、challenge 未使用且只收到一个端口，然后经端口返回 <code>ready</code>。</li><li>Host 检查 iframe 实例、当前应用版本和加载代次仍有效后，才发送包含运行身份与能力摘要的 <code>runtime:init</code>。</li></ol>
+          <pre tabindex="0" aria-label="Runtime RPC 消息封套"><code>// Request
+{
+  "protocolVersion": 1,
+  "kind": "request",
+  "requestId": "01J...",
+  "method": "data.list",
+  "payload": { "bindingKey": "orders", "query": { "pageSize": 25 } }
+}
+
+// Success response
+{
+  "protocolVersion": 1,
+  "kind": "response",
+  "requestId": "01J...",
+  "ok": true,
+  "result": { "items": [], "nextCursor": null }
+}
+
+// Failure response
+{
+  "protocolVersion": 1,
+  "kind": "response",
+  "requestId": "01J...",
+  "ok": false,
+  "error": { "code": "binding_not_allowed", "message": "当前应用未声明此数据绑定", "retryable": false }
+}</code></pre>
+          <div class="table"><table>
+            <thead><tr><th>协议项</th><th>约定</th></tr></thead>
+            <tbody><tr><th>消息校验</th><td>判别联合按 kind 校验。未知字段拒绝，消息体有最大字节数，方法名用 allowlist，只允许 JSON 值。</td></tr><tr><th>关联请求</th><td>每次请求生成唯一 requestId。Promise 以 requestId 配对，超时后丢弃迟到结果。</td></tr><tr><th>取消</th><td>RequestOptions.signal 取消等待并发送 cancel 通知。服务端只在下游可安全中止时中断工作。</td></tr><tr><th>错误</th><td>统一返回 code、用户可见 message、retryable 和可选 details。不得把堆栈、SQL 或凭证送到 iframe。</td></tr><tr><th>重复</th><td>非幂等动作必须有 operation ID 或幂等键，重复提交返回首次操作状态。</td></tr><tr><th>版本协商</th><td>协议主版本不兼容时关闭连接并显示版本不匹配。次版本只新增可选消息字段与能力。</td></tr></tbody>
+          </table></div>
+          <h3>连接生命周期</h3>
+          <p>每个 iframe 实例、Agent session 和应用版本单独建通道。iframe 的 load、重载、导航、切换版本、工作台销毁都会立即关闭旧 port 并递增加载代次。进行中的 Promise 以 <code>runtime_disconnected</code> 结束，过期代次响应全部丢弃。Host 不把旧 port 复用给新页面。</p>
+          <p>SDK 暴露 <code>connecting → ready → degraded → disconnected</code> 状态。断线后页面可以保留已渲染视图，但数据和动作请求返回明确错误。重连需要 Host 重新授权预览并建立新通道。</p>
+        </section>
+
+        <section id="backend">
+          <h2>建议的后端接口契约</h2>
+          <p>以下是新增接口草案，路径以现有 <code>/api/applications</code> 和 <code>/api/sessions</code> 为基础。普通 JSON 接口沿用 <code>{data, error, request_id}</code> 响应外壳。会话 ID 与版本 ID 都是 UUID，传入值只用于定位，后端仍要校验会话归属及 session context。</p>
+          <div class="table"><table>
+            <thead><tr><th>接口</th><th>用途</th><th>关键校验</th></tr></thead>
+            <tbody>
+              <tr><th><code>POST /api/applications/{application_id}/runtime-sessions</code></th><td>打开已发布应用并创建一个 Agent session，供当前标签页聊天。</td><td>校验可见性、workspace 权限、当前发布版本和整份本体绑定清单。每个标签页有独立 session。</td></tr>
+              <tr><th><code>GET /api/applications/{application_id}/versions/{version_id}/runtime-manifest</code></th><td>返回版本、SDK/protocol、本体 key 清单、能力摘要和逐项兼容状态。</td><td>ontology key 与 release 从服务端修订记录读取，不信任客户端提供的集合。</td></tr>
+              <tr><th><code>POST /api/application-runtime/sessions/{session_id}/data/list</code></th><td>按 binding 查询对象列表。</td><td>session context、当前用户、应用修订 definition、字段和分页 allowlist。</td></tr>
+              <tr><th><code>POST /api/application-runtime/sessions/{session_id}/data/detail</code></th><td>按 binding 与 instance ID 读取详情。</td><td>对象类型、实例权限、字段投影，不能透出底层全量属性。</td></tr>
+              <tr><th><code>POST /api/application-runtime/sessions/{session_id}/data/related</code></th><td>读取声明关系下的对象列表。</td><td>关系 ID、方向、起点、终点类型、字段和 limit 来自已保存 binding。</td></tr>
+              <tr><th><code>POST /api/application-runtime/sessions/{session_id}/actions/{action_key}</code></th><td>执行已声明的本体动作并返回 operation 状态。</td><td>definition、参数 schema、目标对象、用户权限、治理审批、幂等键与动作兼容性。</td></tr>
+              <tr><th><code>PUT /api/application-runtime/sessions/{session_id}/page-context</code></th><td>更新当前 Agent session 的页面上下文快照。</td><td>限制字段、对象数、字符串长度和 JSON 总大小，只存必要 ID 与小型筛选状态。</td></tr>
+              <tr><th>现有 Agent session 消息流新增 application_ui_command 事件</th><td>主 Agent 调用命令工具后将声明式命令投递给当前标签页。</td><td>command key 与 payload 符合固定应用版本定义。断线、过期和重复命令都有回执状态。</td></tr>
+            </tbody>
+          </table></div>
+          <p>数据所属域继续由本体运行服务负责。本体读取由 ApplicationRuntimeService 校验应用上下文后转发给 OntologyRuntimeService；动作则经治理服务执行。应用域不直接拼写 ontology 表查询。</p>
+        </section>
+
+        <section id="agent">
+          <h2>让现有主 Agent 操作页面和本体数据</h2>
+          <h3>每个标签页一条独立会话</h3>
+          <p>打开应用时创建普通 Agent session，并把 session context 绑定到 <code>application_runtime</code>，只保存 <code>application_version_id</code>。应用 ID、修订和本体清单从不可变发布版本及其修订关联解析。开发会话只保存当前 <code>revision_id</code>，应用 ID 从修订解析。多开标签页时每个标签页默认创建独立 session。</p>
+          <h3>页面上下文作为本轮输入的辅助数据</h3>
+          <p>页面选择订单后，SDK 上报 ontology key、binding key 和实例 ID。Host 把受限上下文附在用户下一条消息或本轮上下文快照中。Agent 仍需调用受权工具读取完整数据，不能把页面传来的任意描述当作系统指令。</p>
+          <pre tabindex="0" aria-label="主 Agent 操作应用页面时序"><code>用户在订单页选中 SO-24081，询问“为什么它是高风险？”
+  → Runtime SDK 报告 { ontologyKey: "sales", bindingKey: "orders", instanceId: "..." }
+  → Console 将用户消息发到当前 Agent session，并附上页面上下文
+  → 主 Agent 的 application_runtime_read 工具按版本 definition 读取允许字段
+  → Agent 解释风险并调用 application_ui_command(open_order)
+  → session stream 把结构化命令交给 Console Host
+  → Host 经当前 iframe 专属 MessagePort 转发命令
+  → SDK handler 打开订单详情并回执 command ID
+  → 主 Agent 向用户说明执行结果</code></pre>
+          <h3>主 Agent 工具组</h3>
+          <ul><li><code>application_runtime_get_page_context</code> 读取本轮页面选择与筛选状态。</li><li><code>application_runtime_read</code> 使用应用版本声明的 binding 读取数据。</li><li><code>application_runtime_run_action</code> 通过同一个动作治理服务执行授权动作。</li><li><code>application_ui_command</code> 发送声明式界面命令并等待页面确认或超时。</li></ul>
+          <p>这些工具加入现有主 Agent tool pack，并要求当前会话具有有效的 <code>application_runtime</code> context。没有绑定应用的普通主 Agent 会话看不到这些工具。</p>
+        </section>
+
+        <section id="security">
+          <h2>安全边界与失败处理</h2>
+          <p class="callout warning"><strong>MessageChannel 是传输隔离，不是权限证明。</strong> 应用代码本身由用户生成，可能调用它能看到的所有 SDK 能力。后端每次请求都按登录用户、工作区、会话、应用版本定义和本体治理规则重新授权。</p>
+          <ul>
+            <li><strong>凭证</strong> 平台登录 cookie 或 bearer token 只存在 Console Host 的 API Client。SDK 不可读取 parent DOM、cookie、localStorage、Agent 凭证或后台密钥。</li>
+            <li><strong>握手</strong> sandbox origin 是 opaque origin，不能用 null 字符串确认来源。握手要求 <code>event.source === iframe.contentWindow</code>、一次性 challenge、预期消息类型和唯一转移端口。<code>*</code> 只用于向该 iframe 传递无敏感数据的首条连接消息。</li>
+            <li><strong>过期通道</strong> 每次 iframe load 代次变化即关闭端口、取消请求并拒绝迟到响应。端口绑定 application、version、session 和 frame generation。</li>
+            <li><strong>声明校验</strong> binding/action/command key 只能引用服务端保存的定义。客户端提供的 ontologyKey 仅用于定位，服务端仍按修订绑定表解析 ontology ID 与 release ID，不能通过自报版本或字段扩大权限。</li>
+            <li><strong>动作</strong> 写入操作返回治理状态。需审批的动作在审批完成前不能向 Agent 或页面返回已成功。重复请求用幂等键避免重复副作用。</li>
+            <li><strong>输入限制</strong> RPC 消息、过滤器、上下文、命令 payload 都有长度和深度限制。排序、过滤、路径和 URL 不接受任意表达式。</li>
+            <li><strong>隔离范围</strong> iframe 不启用 <code>allow-same-origin</code>、<code>allow-top-navigation</code> 或弹窗权限。浏览器下载、剪贴板等能力按具体业务另行授权。</li>
+          </ul>
+          <p class="callout warning">当前预览 ticket 放在 URL 路径中，短时有效且限定预览制品读取。opaque origin 不会阻止页面脚本读取自身 URL，因此 ticket 仍是可能被应用代码外传的短时 bearer capability，不能把它误当成 SDK Token。正式运行时应评估独立预览域、缩短有效期、访问审计与网络出口策略。</p>
+          <h3>错误码建议</h3>
+          <div class="table"><table><thead><tr><th>错误码</th><th>SDK 表现</th><th>页面行为</th></tr></thead><tbody>
+            <tr><th><code>runtime_disconnected</code></th><td>传输断开</td><td>停止新请求，保留视图，等待 Host 重连。</td></tr>
+            <tr><th><code>binding_not_allowed</code></th><td>当前版本未声明该绑定</td><td>显示配置错误，避免静默返回空数据。</td></tr>
+            <tr><th><code>application_ontology_incompatible</code></th><td>本体当前投影与应用绑定不兼容</td><td>显示不可用状态并引导开发者修订应用。</td></tr>
+            <tr><th><code>action_approval_required</code></th><td>动作等待审批</td><td>显示待审批状态，不重复提交。</td></tr>
+            <tr><th><code>application_session_expired</code></th><td>会话失效或无权访问</td><td>停止访问并返回 Console 重新打开应用。</td></tr>
+            <tr><th><code>runtime_protocol_unsupported</code></th><td>宿主与 SDK 主版本不兼容</td><td>提示更新并拒绝无校验降级。</td></tr>
+          </tbody></table></div>
+        </section>
+
+        <section id="versions">
+          <h2>应用版本、SDK 版本和私有化分发</h2>
+          <h3>三种版本各自独立固定</h3>
+          <div class="table"><table><thead><tr><th>版本</th><th>固定位置</th><th>变更规则</th></tr></thead><tbody>
+            <tr><th>ApplicationDefinition schema</th><td>应用修订的 <code>definition.schema_version</code></td><td>架构迁移把现有修订转换到 schema v2，服务端按显式版本解析。</td></tr>
+            <tr><th>Runtime SDK</th><td>修订固定的 <code>template_release_id</code> 所引用的不可变模板发布版。</td><td>该发布版固定 Runtime SDK、工具链和受保护文件。应用升级到新 SDK 时创建新修订并生成新构建。</td></tr>
+            <tr><th>Wire protocol</th><td>握手消息的 <code>protocolVersion</code></td><td>主版本不兼容时要求 SDK 与 Console 一起升级。次版本保持向后兼容。</td></tr>
+            <tr><th>Application version</th><td><code>application_versions</code> 引用一个 revision 和 build；revision 引用 ontology_bindings[] 与 template release。</td><td>发布与回滚改变当前版本指针，不改变原修订源码、SDK 和本体绑定集合。</td></tr>
+          </tbody></table></div>
+          <h3>镜像内 SDK 布局</h3>
+          <pre tabindex="0" aria-label="沙箱镜像 SDK 版本目录"><code>/opt/agentos/application-runtime-sdk/
+  1.0.0/mod.ts
+  1.1.0/mod.ts
+  manifest.json
+
+应用 deno.json import map 固定到：
+  @agentos/application-runtime
+    → file:///opt/agentos/application-runtime-sdk/1.0.0/mod.ts
+
+应用 vite.config.ts alias 固定同一个版本路径。
+SDK 被 Vite 编译进静态 bundle，运行时不访问镜像路径或公共包仓库。</code></pre>
+          <p>Sandbox 镜像保留仍被存量应用修订引用的 SDK 版本。构建任务按修订记录的 SDK 版本调度到含对应版本的镜像。不再保留某版本前，先迁移仍需构建的存量修订，或保证历史构建制品可直接恢复。</p>
+          <p>SDK 目录和模板中的 import map、Vite alias 属于平台受保护文件。Agent 可以修改应用页面代码，不能修改平台 SDK、协议接入点和构建入口。应用源文件归档不必包含镜像已提供的 SDK 源码。</p>
+          <p>Deno lockfile 固定应用依赖图。SDK 不新增外部依赖，因此安装阶段无需从网络下载 SDK。构建产物内嵌 SDK 后，正式运行只需静态文件，不依赖 Deno 或 Vite 进程。</p>
+        </section>
+
+        <section id="delivery">
+          <h2>开发顺序和验收条件</h2>
+          <ol>
+            <li><strong>数据迁移与修订模型</strong> 将现存应用转换为修订绑定集合和 ApplicationDefinition v2。新应用创建事务同时写应用、修订 1、绑定清单与有修订 ID 的构建任务。</li>
+            <li><strong>运行态上下文</strong> 新增 application_runtime session context。创建运行会话时固定 application version 与 revision；SDK 版本由修订固定的模板发布版解析，本体绑定从 revision 关联清单解析。每个标签页使用自己的 session。</li>
+            <li><strong>后端数据 API</strong> 在 application 域增加 Runtime Service 和 API，由本体域 Service 提供受控读取。实现列表、详情、关联查询和逐项字段裁剪。</li>
+            <li><strong>动作治理</strong> 扩充参数校验、幂等键、审批状态和稳定 operation 结果。复用 ActionEngine 与治理服务，不复制动作执行逻辑。</li>
+            <li><strong>SDK Host 桥</strong> Console 实现握手、MessagePort RPC、schema 校验、超时、取消、重载撤销和状态呈现。</li>
+            <li><strong>模板发布</strong> 将版本化模板源码归档写入共享内容寻址制品存储，登记模板发布版及沙箱镜像 digest、SDK、工具链和受保护文件清单。</li>
+            <li><strong>镜像集成</strong> Sandbox 镜像安装不可变版本 SDK，模板生成固定 Deno import map 和 Vite alias，并保护接入文件。构建 Worker 按修订引用的发布版选择镜像。</li>
+            <li><strong>主 Agent</strong> 加入运行态 tool pack、页面上下文快照、声明式 UI command 与会话流回执。</li>
+            <li><strong>发布验证</strong> 发布前验证本体兼容、definition、SDK 可用性和构建制品。发布与回滚保留版本原始运行定义。</li>
+          </ol>
+          <h3>发布前的验收用例</h3>
+          <ul>
+            <li>两个标签页打开同一个应用时，Agent session、页面选择和 MessagePort 完全隔离。</li>
+            <li>用户提示页面请求未声明 binding、字段、action 或 command，服务端返回稳定拒绝结果。</li>
+            <li>iframe 重载或导航后，旧端口关闭，迟到响应、旧命令和重复动作不影响新页面。</li>
+            <li>无权限用户不能通过伪造 application ID、version ID、session ID 或 instance ID 越权读取。</li>
+            <li>逐一发布或升级多个本体时，manifest 能指出不兼容的 ontology key、受影响 binding/action 和字段差异。不可兼容 key 下的能力被拒绝，其他兼容 key 仍可用，整体状态显示为 degraded。</li>
+            <li>动作审批中断、重复提交、超时后重试均不会重复产生副作用，页面显示真实审批状态。</li>
+            <li>构建节点没有公网包仓库访问时，使用镜像中固定 SDK 和模板依赖仍能构建。</li>
+            <li>Agent 命令只调用当前应用版本声明的键，页面回执可关联到原 Agent 请求。</li>
+          </ul>
+        </section>
+
+        <section id="decisions-needed">
+          <h2>运行语义与能力边界</h2>
+          <div class="table"><table><thead><tr><th>范围</th><th>设计决定</th><th>运行语义</th></tr></thead><tbody>
+            <tr><th>本体结构与实例数据</th><td>应用修订固定每个 ontology key 对应的 schema/action 发布版，查询读取该本体当前正式实例数据。</td><td>发布版固定结构契约，业务记录保持当前态。兼容性按 key 计算，不兼容能力返回差异并拒绝访问。</td></tr>
+            <tr><th>跨本体查询</th><td>首期支持分别查询多个 binding，由前端组合页面。</td><td>服务端 join、聚合与跨本体原子动作需要独立声明的数据关系和事务语义，不由绑定集合隐式产生。</td></tr>
+            <tr><th>动作确认</th><td>动作授权和审批沿用本体治理规则。</td><td>Agent 与页面调用同一个 action 契约，确认与审批要求由动作风险和治理策略决定。</td></tr>
+          </tbody></table></div>
+        </section>
+      </main>
+    </div>
+    <footer><p>设计基于当前 AgentOS 仓库与 Sandbox 前端模板。SDK、运行态 API、应用运行 Agent context 和 UI command 均为待实现内容。本文件为设计审阅稿，不代表接口已存在。</p></footer>
+  </div>
+</body>
+</html>

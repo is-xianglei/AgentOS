@@ -106,7 +106,7 @@ async def test_authorize_preview_access_requires_owned_application_and_successfu
         async def get_build(self, application_id, build_id):
             return SimpleNamespace(status="failed", output_artifact_id=None)
 
-        async def get_artifact(self, application_id, artifact_id, *, kind):
+        async def get_artifact(self, artifact_id, *, kind):
             raise AssertionError("失败构建不能读取制品")
 
     monkeypatch.setattr(preview, "ApplicationRepository", FakeRepository)
@@ -122,7 +122,7 @@ async def test_authorize_preview_access_returns_immutable_artifact_metadata(
 ) -> None:
     artifact = SimpleNamespace(
         id=ARTIFACT_ID,
-        storage_key=f"application/workspace/{WORKSPACE_ID}/preview/{APPLICATION_ID}/{'a' * 64}.zip",
+        storage_key=f"applications/frontend/aa/{'a' * 64}.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
@@ -139,8 +139,8 @@ async def test_authorize_preview_access_returns_immutable_artifact_metadata(
         async def get_build(self, application_id, build_id):
             return SimpleNamespace(status="succeeded", output_artifact_id=ARTIFACT_ID)
 
-        async def get_artifact(self, application_id, artifact_id, *, kind):
-            assert (application_id, artifact_id, kind) == (APPLICATION_ID, ARTIFACT_ID, "frontend")
+        async def get_artifact(self, artifact_id, *, kind):
+            assert (artifact_id, kind) == (ARTIFACT_ID, "frontend")
             return artifact
 
     monkeypatch.setattr(preview, "ApplicationRepository", FakeRepository)
@@ -152,7 +152,7 @@ async def test_authorize_preview_access_returns_immutable_artifact_metadata(
         workspace_id=WORKSPACE_ID,
         build_id=BUILD_ID,
         artifact_id=ARTIFACT_ID,
-        storage_key=f"application/workspace/{WORKSPACE_ID}/preview/{APPLICATION_ID}/{'a' * 64}.zip",
+        storage_key=f"applications/frontend/aa/{'a' * 64}.zip",
         size_bytes=120,
         content_hash="a" * 64,
         entrypoint="index.html",
@@ -416,7 +416,7 @@ async def test_resolve_preview_ticket_rechecks_user_membership_and_developer_acc
     assert resolved == artifact
     authenticate.assert_awaited_once_with(db, USER_ID)
     check_permission.assert_awaited_once_with(WORKSPACE_ID, USER_ID, preview.Permission.APPLICATION_READ)
-    authorize.assert_awaited_once_with(db, WORKSPACE_ID, USER_ID, APPLICATION_ID, BUILD_ID)
+    authorize.assert_awaited_once_with(db, WORKSPACE_ID, USER_ID, APPLICATION_ID, BUILD_ID,published=False)
 
 
 async def test_resolve_preview_ticket_rejects_revoked_permission(

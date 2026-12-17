@@ -190,7 +190,7 @@ def test_catalog_matches_bucket_objects_and_rejects_other_deployments() -> None:
     assert not describe("dataset/pipeline/abc/")
     assert not describe("dataset/pipeline/12/")
     assert "通用附件" in describe(f"{bucket}/artifact/workspace/{workspace_id}/{uuid7()}")[0]
-    source = f"application/workspace/{workspace_id}/source/{'a' * 64}.zip"
+    source = f"applications/source/aa/{'a' * 64}.zip"
     assert "应用全量源码 ZIP" in describe(source)[0]
     assert "导入原件" in describe(f"dataset/import/job/{uuid7()}/source.csv")[0]
     assert "试运行" in describe(f"{prefix}/dry-run/id.json")[0]

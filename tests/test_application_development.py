@@ -5,6 +5,7 @@ from uuid import uuid4, uuid7
 
 import pytest
 
+from application import actions
 from application.development import DevelopmentError, prepare_development
 from harness.app.sandbox import SandboxConfig
 from harness.app.sandbox_port import SandboxDriver
@@ -25,6 +26,8 @@ from harness.domain.sandbox import (
 )
 
 pytestmark = pytest.mark.anyio
+VERSION_ID = uuid4()
+SDK_HASH = actions.hashlib.sha256(actions.sdk_archive("1.0.0")).hexdigest()
 APPLICATION_ID = uuid7()
 WORKSPACE_ID = uuid7()
 CONFIG = SandboxConfig(
@@ -87,6 +90,9 @@ async def test_initialize_application_with_isolated_preview(driver: Mock) -> Non
         driver,
         CONFIG,
         application_id=APPLICATION_ID,
+        version_id=VERSION_ID,
+        sdk_hash=SDK_HASH,
+        sdk_version="1.0.0",
         workspace_id=WORKSPACE_ID,
         token=token,
         ref=None,
@@ -98,13 +104,22 @@ async def test_initialize_application_with_isolated_preview(driver: Mock) -> Non
     assert driver.create.await_args.args[0].label_map() == {
         "agentos-application-deployment": "test",
         "agentos-application": str(APPLICATION_ID),
+        "agentos-application-version": str(VERSION_ID),
         "agentos-workspace": str(WORKSPACE_ID),
         "agentos-creation-token": str(token),
     }
-    driver.write_files.assert_not_awaited()
+    driver.write_files.assert_awaited_once()
     prepare, probe, cleanup = driver.exec.await_args_list
     assert prepare.kwargs["run_as"] is None
-    assert prepare.args[1] == ["/usr/local/bin/agentos-application-prepare"]
+    assert prepare.args[1] == [
+        "python3",
+        "-I",
+        "/workspace/application.py",
+        "prepare",
+        str(APPLICATION_ID),
+        str(VERSION_ID),
+        "1.0.0",
+    ]
     assert probe.kwargs["run_as"] == cleanup.kwargs["run_as"] == SandboxUser.AGENT
     assert "5173" in probe.args[1][-1]
     specs = [call.args[1] for call in driver.start_command.await_args_list]
@@ -116,7 +131,7 @@ async def test_initialize_application_with_isolated_preview(driver: Mock) -> Non
         "deno task dev",
         "deno task check",
         "deno task build",
-        "/usr/local/bin/agentos-application-pack",
+        "python3 -I /workspace/application.py pack",
     ]
     assert [call.args[0] for call in progress.await_args_list] == [
         "creating_sandbox",
@@ -139,6 +154,9 @@ async def test_resume_reuses_server_and_retains_workspace(driver: Mock) -> None:
         driver,
         CONFIG,
         application_id=APPLICATION_ID,
+        version_id=VERSION_ID,
+        sdk_hash=SDK_HASH,
+        sdk_version="1.0.0",
         workspace_id=WORKSPACE_ID,
         token=uuid4(),
         ref=existing,
@@ -159,6 +177,9 @@ async def test_lost_sandbox_restores_source(driver: Mock) -> None:
         driver,
         CONFIG,
         application_id=APPLICATION_ID,
+        version_id=VERSION_ID,
+        sdk_hash=SDK_HASH,
+        sdk_version="1.0.0",
         workspace_id=WORKSPACE_ID,
         token=uuid4(),
         ref=SandboxRef("cube", "lost"),
@@ -168,7 +189,8 @@ async def test_lost_sandbox_restores_source(driver: Mock) -> None:
     )
     upload = driver.write_files.await_args
     expected_files = [FileWrite("/workspace/source.zip", b"source")]
-    assert upload.args == (driver.create.return_value, expected_files)
+    assert upload.args[0] == driver.create.return_value
+    assert upload.args[1][-1:] == expected_files
     assert upload.kwargs["run_as"] is None
     assert driver.start_command.await_args_list[0].args[1].script == "deno install --frozen"
 
@@ -180,6 +202,9 @@ async def test_transient_error_does_not_replace_sandbox(driver: Mock) -> None:
             driver,
             CONFIG,
             application_id=APPLICATION_ID,
+            version_id=VERSION_ID,
+            sdk_hash=SDK_HASH,
+            sdk_version="1.0.0",
             workspace_id=WORKSPACE_ID,
             token=uuid4(),
             ref=SandboxRef("cube", "existing"),
@@ -197,6 +222,9 @@ async def test_creation_lost_lease_releases_sandbox(driver: Mock) -> None:
             driver,
             CONFIG,
             application_id=APPLICATION_ID,
+            version_id=VERSION_ID,
+            sdk_hash=SDK_HASH,
+            sdk_version="1.0.0",
             workspace_id=WORKSPACE_ID,
             token=uuid4(),
             ref=None,
@@ -246,6 +274,9 @@ async def test_command_error_never_returns_preview(driver: Mock, step: str, code
             driver,
             CONFIG,
             application_id=APPLICATION_ID,
+            version_id=VERSION_ID,
+            sdk_hash=SDK_HASH,
+            sdk_version="1.0.0",
             workspace_id=WORKSPACE_ID,
             token=uuid4(),
             ref=None,
@@ -315,6 +346,9 @@ async def test_log_output_receives_incremental_stdout_and_stderr(driver: Mock) -
         driver,
         CONFIG,
         application_id=APPLICATION_ID,
+        version_id=VERSION_ID,
+        sdk_hash=SDK_HASH,
+        sdk_version="1.0.0",
         workspace_id=WORKSPACE_ID,
         token=uuid4(),
         ref=None,

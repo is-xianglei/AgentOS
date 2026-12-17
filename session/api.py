@@ -101,6 +101,12 @@ async def send_message(
     if submitted_option_fields:
         model_options = payload.model_dump(include=submitted_option_fields)
 
+    application_context = None
+    if payload.application_context is not None:
+        if effective_workflow_id is not None:
+            raise AgentException.message("工作流会话不能接收应用页面快照")
+        application_context = payload.application_context.model_dump(mode="json")
+
     # 发言准入在返回 SSE 前完成；后台执行由本进程启动，与本次连接解耦，客户端断开只停止跟随，不取消执行。
     # Agent / Workflow 由 AgentService 分发;新建 Team 会话的定义校验与名单预建也在准入里。
     handle = await agent_service.chat(
@@ -113,6 +119,7 @@ async def send_message(
         team_definition_id=payload.team_definition_id,
         model_options=model_options,
         client_input_id=payload.client_input_id,
+        application_context=application_context,
     )
     return sse_response(follow_execution(handle))
 

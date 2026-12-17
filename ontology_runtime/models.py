@@ -627,7 +627,7 @@ class OntologyActionLogRecord(Base):
         comment="目标对象已删除时保留的证据",
     )
     trigger_source: Mapped[str] = mapped_column(
-        String(64), comment="触发来源：manual / assistant / sentinel:<id>"
+        String(64), comment="触发来源，application: 后的版本ID关联 application_versions.id 主键"
     )
     sentinel_match_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("ontology.ontology_sentinel_matches.id", ondelete="SET NULL"),
@@ -656,7 +656,7 @@ class OntologyActionLogRecord(Base):
         comment="审批记录与执行日志互相指向（关联 ontology_action_logs.id 主键）",
     )
     idempotency_key: Mapped[str | None] = mapped_column(
-        String(128), nullable=True, comment="幂等键；失败或被拒时清空，允许重试"
+        String(128), nullable=True, comment="幂等键，应用请求保留失败和拒绝记录，其他来源允许重试"
     )
     executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), comment="执行时间")
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="耗时毫秒")

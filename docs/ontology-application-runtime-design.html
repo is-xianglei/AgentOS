@@ -180,26 +180,35 @@
           <p>目前主 Agent 能写页面。它首次保存源码时把 <code>definition</code> 设为 <code>{}</code>，后续沿用上一修订的定义。即使写出了订单列表，服务端也缺少这张列表能读哪些字段、能执行哪些动作的声明。<a href="../application/service.py">保存逻辑</a></p>
           <div class="table">
             <table>
-              <thead><tr><th scope="col">已有能力</th><th scope="col">下一步设计</th></tr></thead>
+              <thead><tr><th scope="col">架构边界</th><th scope="col">目标设计</th></tr></thead>
               <tbody>
-                <tr><th scope="row">修订与构建</th><td>扩展现有文件修改工具，支持在同一修订保存代码和运行定义。只改定义也可复用源码制品生成新修订。并发仍比较 <code>base_revision_id</code>。</td></tr>
-                <tr><th scope="row">开发预览</th><td>现有 <code>GET /api/applications/{application_id}/runtime</code> 返回构建和预览状态。正式入口另按发布版本解析，防止把刚构建成功的草稿展示给成员。</td></tr>
-                <tr><th scope="row">发布版本</th><td>现有 <code>application_versions</code> 已关联修订与构建。补发布、查版本、回滚、正式制品授权及审计。</td></tr>
-                <tr><th scope="row">主 Agent 会话</th><td>沿用 <code>session_contexts</code>。开发上下文指向应用，新增的 <code>application_runtime</code> 使用上下文指向 <code>application_versions.id</code>。每条会话独立绑定。</td></tr>
+                <tr><th scope="row">应用修订</th><td>修订是源码、运行定义、SDK 与模板版本、本体绑定集合的唯一不可变快照。应用创建事务直接生成修订 1。</td></tr>
+                <tr><th scope="row">源码与构建</th><td>修订引用完整源码制品。每个构建必须引用一个修订，并记录该修订固定的模板和工具链版本。</td></tr>
+                <tr><th scope="row">本体绑定</th><td>应用级记录不保存本体 ID 或发布版。应用列表和运行会话从草稿或发布版本所指向的修订绑定集合解析。</td></tr>
+                <tr><th scope="row">Agent 会话</th><td>开发与运行会话都使用 <code>session_contexts</code>。上下文指向应用及具体修订或发布版本，不复制本体绑定集合。</td></tr>
               </tbody>
             </table>
           </div>
-          <p>旧修订的空定义按空能力集合解析，仍可展示静态页面。主 Agent 可以自由编写前端代码。只有调用平台数据、业务动作和可对话操作的界面功能，才需要声明相应能力。</p>
+          <p>主 Agent 可以自由编写前端代码。只有调用平台数据、业务动作和可对话操作的界面功能，才需要在该修订的运行定义中声明相应能力。上线前通过明确的数据迁移把现存应用转换成同一修订模型，运行时不保留应用级本体字段与无修订构建的双轨语义。</p>
+          <p>迁移时，已有修订的单一本体发布版转成绑定 key <code>primary</code>，对应 definition 中的 binding 与 action 一并写入该 key。尚无修订的应用从其模板构建记录关联的完整源码制品创建修订 1，并把原应用级本体发布版转成 <code>primary</code> 绑定。已有发布版本继续引用原修订和构建。完成校验后移除应用级本体字段，并将构建的修订引用设为必填。</p>
+          <h3>创建应用时就建立修订 1</h3>
+          <ol>
+            <li>部署流程把完整脚手架源码归档写入共享制品存储，并登记不可变模板发布版。发布版固定源码哈希、沙箱镜像 digest、Deno/Vite 工具链、SDK 版本和受保护文件清单。</li>
+            <li><code>POST /api/applications</code> 接收名称、描述和完整的 <code>ontology_bindings</code>。至少绑定一个本体发布版。服务端验证每个 key 唯一、发布版属于当前工作区，并在一个数据库事务中创建应用、修订 1、绑定行与构建记录。</li>
+            <li>修订 1 的源码制品引用共享脚手架归档，definition 初始为空能力集合，创建请求提供的本体绑定清单完整写入修订 1。构建记录必须引用修订 1。提交后投递构建 ID，数据库构建记录负责失败恢复和重复投递。</li>
+            <li>Worker 根据修订固定的模板发布版创建沙箱，从共享制品存储完整下载源码后安装和启动。预览构建结果属于修订 1。Agent 首次生成页面时创建修订 2，保存完整源码归档、完整定义与完整本体绑定集合。</li>
+          </ol>
         </section>
 
         <section id="data">
           <h2>本体数据如何进入页面</h2>
-          <p>开发时给主 Agent 增加读取绑定本体发布快照的工具，返回对象、属性、关系、动作和参数。Agent 同时生成页面代码与 <code>ApplicationDefinition</code>。下面展示建议增加界面命令和筛选字段后的定义，ID 为示例。</p>
+          <p>应用修订关联一组带稳定 key 的本体发布版。每个数据 binding 和 action 显式声明 <code>ontology_key</code>，服务端通过该 key 找到修订绑定记录，再用绑定中的发布版校验类型、字段与动作。示例中订单和客户来自不同本体，发布版 ID 为示例。</p>
           <pre tabindex="0" aria-label="订单看板运行定义示例"><code>{
   "schema_version": 2,
   "bindings": {
     "orders": {
       "kind": "object_list",
+      "ontology_key": "sales",
       "object_type_id": "order-type-id",
       "fields": ["order_no", "customer", "risk", "follow_up"],
       "filter_fields": ["risk"],
@@ -207,8 +216,15 @@
     },
     "order_detail": {
       "kind": "object_detail",
+      "ontology_key": "sales",
       "object_type_id": "order-type-id",
       "fields": ["order_no", "customer", "risk", "reason", "follow_up"]
+    },
+    "customers": {
+      "kind": "object_list",
+      "ontology_key": "crm",
+      "object_type_id": "customer-type-id",
+      "fields": ["name", "region"]
     }
   },
   "ui_commands": {
@@ -216,19 +232,22 @@
     "open_detail": { "binding_key": "order_detail" }
   },
   "actions": {
-    "mark_follow_up": { "ontology_action_id": "follow-up-action-id" }
+    "mark_follow_up": {
+      "ontology_key": "sales",
+      "ontology_action_id": "follow-up-action-id"
+    }
   }
 }</code></pre>
-          <p>服务端统一解析旧版定义与新版定义。保存时校验 ID、字段和命令引用，发布时再次验证。界面命令的参数由平台定义并限定类型，前端在对应页面注册处理函数。旧模板可在新草稿中引入兼容的 SDK，首屏握手协商协议版本，按页面实际支持的命令启用交互。</p>
+          <p>修订绑定表保存 <code>ontology_key</code> 与 <code>ontology_release_id</code>。<code>ontology_id</code> 通过 <code>ontology_versions</code> 关联得到，不重复存储。服务端在保存与发布时校验 key 唯一、引用存在、发布版归属正确，以及对象类型、字段、关系和动作均属于对应发布版。界面命令引用 binding key，参数 schema 固定在定义中。</p>
           <h3>一次订单查询</h3>
           <ol>
             <li>iframe 内代码调用模板 SDK，通过 <code>MessageChannel</code> 发送绑定名 <code>orders</code>、筛选条件和分页参数。Console 在当前 iframe 加载时建立专用端口，导航或切换会话时关闭旧端口，丢弃过期响应。</li>
             <li>Console 以当前用户身份请求应用接口，登录凭证保留在宿主。开发预览提交当前实际显示的成功构建 ID。使用会话由服务端从固定发布版找到修订。这样新构建失败时，旧预览仍能读取匹配的数据。</li>
-            <li>应用服务校验工作区、会话归属、应用可见性与 <code>application.read</code>。读取本体实例还需 <code>ontology.read</code>。对象类型、字段和条数上限从修订取值，筛选字段也须在允许范围内。</li>
-            <li>由本体运行时服务按正式投影查询，返回允许的字段与实例标识。详情复核实例类型，关系查询同时校验起点、关系类型、方向与终点。首期优先支持列表和详情，随后补关联分页。</li>
+            <li>应用服务校验工作区、会话归属、应用可见性与 <code>application.read</code>。读取本体实例还需 <code>ontology.read</code>。服务端由 binding key 解析唯一的修订绑定，再从该绑定确定本体发布版、对象类型、字段和分页上限。</li>
+            <li>本体运行服务按对应本体的正式投影查询，返回允许的字段与实例标识。每个 binding 独立检查其发布版与当前投影兼容性。详情复核实例类型，关系查询同时校验起点、关系类型、方向与终点。</li>
           </ol>
           <p class="principle"><strong>应用固定本体结构，订单数据随业务更新。</strong> 本体发布时会重建正式投影。应用绑定的历史结构用于核对兼容性，查询使用当前正式投影。<a href="../ontology_runtime/service.py">投影与查询逻辑</a></p>
-          <p>例如本体从 3.0 升到 3.1，只增加“物流商”字段，旧看板仍可读。若删除 <code>risk</code> 或改变其类型，受影响绑定返回 <code>409 application_ontology_incompatible</code> 和字段差异。投影暂时不可用返回 503。动作还需核对目标、参数、规则、依赖函数和效果，无法确认语义一致时要求开发者升级绑定。</p>
+          <p>例如 <code>sales</code> 从 3.0 升到 3.1，只增加未被引用的字段时，该 binding 仍可读。若删除 <code>risk</code> 或改变其类型，<code>sales</code> 对应的 binding 和 action 被标记不兼容，SDK manifest 与 Agent 工具都拒绝这些能力并说明差异。其他兼容 binding 仍可用。动作还需核对目标、参数、规则、依赖函数和效果，无法确认语义一致时要求开发者新建修订并更新该 binding。</p>
         </section>
 
         <section id="release">
@@ -237,12 +256,15 @@
           <pre tabindex="0" aria-label="发布版本关联路径"><code>applications.current_version_id → application_versions
   ├─ revision_id → application_draft_revisions
   │   ├─ definition → 页面可读数据、界面命令、业务动作
-  │   ├─ ontology_release_id → ontology_versions.ontology_id
+  │   ├─ template_release_id → application_template_releases
   │   └─ source_artifact_id → 全量源码 ZIP
+  ├─ application_revision_ontology_bindings[]
+  │   ├─ ontology_key
+  │   └─ ontology_release_id → ontology_versions → ontology_id
   └─ build_id → application_builds.output_artifact_id → 前端静态制品</code></pre>
           <h3>发布</h3>
           <ol>
-            <li>确认单展示版本号、说明、可见范围（私有或工作区）、本体发布版、修订、当前预览构建与新增数据和动作权限。模板初始化构建缺少修订，先保存首个修订并预览。</li>
+            <li>确认单展示版本号、说明、可见范围（私有或工作区）、修订绑定的全部本体 key 与发布版、当前预览构建及新增数据和动作权限。预览构建必须属于待发布修订。</li>
             <li>开发者确认后，校验 <code>application.write</code>、开发者身份、制品可读性与哈希。事务内锁定应用，复核当前草稿、预期发布指针、成功构建归属、定义兼容性和版本号。冲突返回 409 并提示重新预览。</li>
             <li>在同一事务写入版本、更新发布指针和可见范围、登记发布记录。相同请求重试返回已创建的版本。正式打开时校验访问权限，给固定版本签发短期制品地址，直接加载已有构建产物，省去沙箱、安装和重建。</li>
           </ol>
@@ -274,12 +296,13 @@
 
         <section id="contracts">
           <h2>接口与存储变动建议</h2>
-          <p>以下为拟新增接口，路径统一以 <code>/api/applications/{application_id}</code> 开头。普通响应沿用 <code>ApiResponse</code>，主 Agent 继续使用 <code>POST /api/sessions/messages</code> 和现有会话事件流。</p>
+          <p>普通响应沿用 <code>ApiResponse</code>，主 Agent 继续使用 <code>POST /api/sessions/messages</code> 和现有会话事件流。应用创建请求中的 binding 数组是修订 1 的完整绑定集合，至少包含一个本体发布版。</p>
           <div class="table">
             <table class="routes">
               <thead><tr><th scope="col">方法与相对路径</th><th scope="col">主要契约</th></tr></thead>
               <tbody>
-                <tr><td><code>POST /runtime/{session_id}/bindings/{binding_key}/read</code></td><td>开发预览传 build_id。按绑定接受 filters、page、page_size 或 instance_id。响应含经裁剪的数据与实际读取的本体发布版。</td></tr>
+                <tr><td><code>POST /api/applications</code></td><td><code>{"name":"订单看板","description":"...","ontology_bindings":[{"ontology_key":"sales","ontology_release_id":"..."}]}</code>。至少一个绑定。原子创建应用、修订 1、绑定集合和构建记录，返回 revision_id 与 build_id。</td></tr>
+                <tr><td><code>POST /runtime/{session_id}/bindings/{binding_key}/read</code></td><td>开发预览绑定当前成功构建对应的修订。按 binding 接受 filters、page、page_size 或 instance_id。响应含经裁剪的数据与实际读取的 ontology key、ontology ID 和发布版。</td></tr>
                 <tr><td><code>POST /publish</code></td><td>revision_id、build_id、version_number、release_notes、visibility、expected_current_version_id。首次发布预期值为 null。</td></tr>
                 <tr><td><code>GET /versions</code><br><code>GET /versions/{version_id}</code></td><td>版本历史、发布人、说明、绑定本体、是否当前版本及可用性。开发者可查看回滚差异。</td></tr>
                 <tr><td><code>POST /versions/{version_id}/rollback</code></td><td>expected_current_version_id、reason。返回切换结果或不兼容明细。</td></tr>
@@ -290,8 +313,10 @@
             </table>
           </div>
           <ul>
-            <li><strong>复用现有表。</strong> 修订保存运行定义，应用版本固定修订和构建，使用会话复用 <code>session_contexts</code>。本体动作沿用 <code>ontology_action_logs</code> 及其幂等索引。</li>
-            <li><strong>建议增加一个可空字段。</strong> 在 <code>session_inputs</code> 用 JSONB 保存校验后的 <code>application_context</code>，随输入认领、重试和恢复。重复发言校验覆盖绑定对象和选区。</li>
+            <li><strong>应用修订与本体绑定。</strong> 修订固定源码制品、ApplicationDefinition、template release 和父修订。新增 <code>application_revision_ontology_bindings(revision_id, ontology_key, ontology_release_id)</code>，唯一约束为 <code>(revision_id, ontology_key)</code>。不存 <code>ontology_id</code>，由 <code>ontology_release_id</code> 关联 <code>ontology_versions</code> 推导。一个发布版可被多个应用修订引用，一个修订也可绑定多个本体发布版。应用响应返回 <code>ontology_bindings[]</code>，每项包含 key、派生的 ontology ID、release ID 与版本号。开发者视图按草稿修订解析，使用者视图按当前发布版本解析。按本体筛选沿同一有效修订的绑定关系关联 <code>ontology_versions</code> 执行存在查询。</li>
+            <li><strong>模板与制品。</strong> 部署时登记不可变的 <code>application_template_releases</code>，包含模板源码制品哈希、沙箱镜像 digest、运行时 SDK 版本、工具链清单和受保护文件清单。<code>application_artifacts</code> 以制品类型和 SHA-256 哈希全局唯一，存储对象不属于单个应用，访问授权经修订或构建关系校验。修订引用完整源码归档。应用创建时事务内写入应用、修订 1、绑定行和修订构建任务，构建任务的 <code>revision_id</code> 必填。</li>
+            <li><strong>发布与会话。</strong> <code>application_versions</code> 固定修订和构建，<code>session_contexts</code> 固定开发修订或运行发布版本。运行时从修订绑定关系解析本体集合，不在应用、发布版本或会话中重复保存。</li>
+            <li><strong>输入页面上下文。</strong> 在 <code>session_inputs</code> 用 JSONB 保存校验后的 <code>application_context</code>，随输入认领、重试和恢复。对象引用包含 ontology key 与 binding key，服务端按该输入关联的修订再次校验。</li>
             <li><strong>建议增加一张发布操作表。</strong> <code>application_release_events</code> 记录发布和回滚的前后版本、可见范围、操作者、时间和原因。它能回答同一版本被多次切回的时间与原因。界面命令及回执仅需短期共享状态，首期使用 Redis。</li>
           </ul>
         </section>

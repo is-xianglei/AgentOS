@@ -8,6 +8,7 @@
 - git、ripgrep、python3（3.8+），基础镜像缺少时补装
 - Node.js、Deno 和 pnpm，以及带 React、TypeScript 和 Vite 的前端模板
 - 模板的 Deno 依赖缓存，镜像构建时预热并验证离线安装
+- 只读运行 SDK 目录 `/opt/agentos/application-runtime-sdk/<版本>/`，由 Deno 与 Vite 共同引用
 
 Docker 构建上下文通过 `Dockerfile.dockerignore` 限定为命令助手、前端模板及其脚本。
 
@@ -73,6 +74,20 @@ cubemastercli tpl create-from-image \
 得到的 `template_id` 写入 `AGENTOS_CUBE_TEMPLATE_ID`。
 开发服务器监听沙箱内的 `5173` 端口。需要经 CubeSandbox 代理访问时，注册模板时再加 `--expose-port 5173`。
 
+在部署目录的 `deploy/cube-template/manifest.json` 中核对模板版本、SDK 及工具链。
+镜像仓库提供内容摘要时，将推送结果中的 `sha256:` 和 64 位小写十六进制值一起写入顶层
+`image_digest`。仅有 Cube 模板 ID 时，平台记录 `cube:<template_id>` 作为调度引用。
+完成数据库迁移后，在后端仓库根目录执行以下命令，归档源码并登记模板。
+
+```bash
+uv run main.py register-application-template
+```
+
+首次创建应用也会执行同一登记逻辑。所有节点需要部署相同的清单、SDK 和模板源码。
+
 ## 升级
 
-修改命令助手、前端模板或工具链后，发布新镜像、注册新模板并更新 `AGENTOS_CUBE_TEMPLATE_ID`。助手输出里的协议主版本 `v` 与后端不一致时，驱动直接报模板过期，不做兼容。
+修改前端模板、SDK、保护清单或工具链后，递增清单中的 `version_number`，发布新镜像、
+注册新模板并更新 `AGENTOS_CUBE_TEMPLATE_ID`。SDK 代码有变动时使用新 SDK 版本目录，
+同步更新模板内的 Deno 和 Vite 引用。保留历史发布版所引用的 Cube 模板和 SDK 目录，
+以便基于旧版本继续开发。命令助手的协议主版本 `v` 与后端不一致时，驱动会报模板过期。

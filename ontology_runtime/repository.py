@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Select, Text, delete, func, or_, select, update
+from sqlalchemy import Numeric, Select, Text, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +25,7 @@ from ontology_runtime.models import (
     OntologySentinelPatternStateRecord,
     OntologySentinelRuntimeRecord,
 )
+from ontology_runtime.queries import Metric, RelationScope, SortField
 
 PURGE_ORDER = (
     OntologyNotificationRecord,
@@ -178,6 +179,64 @@ class OntologyRuntimeRepository:
             if options:
                 stmt = stmt.where(or_(*options))
         return stmt
+
+    async def scoped_objects(
+        self,
+        stmt: Select[tuple[OntologyObjectInstanceRecord]],
+        *,
+        sort: Sequence[SortField],
+        computed_names: set[str],
+        offset: int,
+        limit: int,
+        relation: RelationScope | None = None,
+    ) -> tuple[list[OntologyObjectInstanceRecord], int]:
+        """关系查询按对端实例去重。JSONB 原值排序保留数值顺序，主键打破同值并列。"""
+        model = OntologyObjectInstanceRecord
+        if relation is not None:
+            link = OntologyLinkInstanceRecord
+            start, end = link.source_instance_id, link.target_instance_id
+            if relation.direction == "incoming":
+                start, end = end, start
+            endpoints = select(end).where(
+                link.ontology_id == relation.ontology_id,
+                link.release_id == relation.release_id,
+                link.link_type_id == relation.link_type_id,
+                start == relation.origin_id,
+            )
+            stmt = stmt.where(model.id.in_(endpoints))
+        order = []
+        for rule in sort:
+            column = model.computed if rule.field in computed_names else model.properties
+            field = column[rule.field]
+            expression = field.desc() if rule.direction == "desc" else field.asc()
+            order.append(expression.nulls_last())
+        order.append(model.id.asc())
+        return await self.page(stmt, order, offset, limit)
+
+    async def aggregate_objects(
+        self,
+        stmt: Select[tuple[OntologyObjectInstanceRecord]],
+        metrics: Sequence[Metric],
+        computed_names: set[str],
+    ) -> list[int | float | None]:
+        """在同一个筛选范围内完成所有指标，混入的非数值不参与数值聚合。"""
+        rows = stmt.subquery()
+        aggregates = []
+        operations = {"sum": func.sum, "avg": func.avg, "min": func.min, "max": func.max}
+        for metric in metrics:
+            if metric.field is None:
+                aggregates.append(func.count())
+                continue
+            column = rows.c.computed if metric.field in computed_names else rows.c.properties
+            value = column[metric.field]
+            if metric.operation == "count":
+                aggregates.append(func.count(value.astext))
+                continue
+            numeric = case((func.jsonb_typeof(value) == "number", value.astext.cast(Numeric)))
+            aggregates.append(operations[metric.operation](numeric))
+        query = select(*aggregates).select_from(rows)
+        values = (await self.db.execute(query)).one()
+        return [float(v) if v is not None and not isinstance(v, int) else v for v in values]
 
     def link_page_query(
         self,
@@ -578,7 +637,7 @@ class OntologyRuntimeRepository:
             OntologyActionLogRecord.ontology_id == ontology_id, OntologyActionLogRecord.id == log_id
         )
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
     async def log_by_idempotency(self, ontology_id: UUID, key: str) -> OntologyActionLogRecord | None:

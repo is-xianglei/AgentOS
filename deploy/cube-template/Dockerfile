@@ -109,11 +109,12 @@ COPY harness/adapters/sandbox/helper/agentos_cmd.py /usr/local/bin/agentos-cmd
 COPY --chmod=0755 deploy/cube-template/frontend-init.sh /usr/local/bin/agentos-frontend-init
 COPY --chmod=0755 deploy/cube-template/application.py /usr/local/bin/agentos-application-prepare
 COPY deploy/cube-template/protected-files.txt /opt/agentos/protected-files.txt
+COPY deploy/cube-template/manifest.json /opt/agentos/manifest.json
+COPY deploy/cube-template/application-runtime-sdk/ /opt/agentos/application-runtime-sdk/
 COPY deploy/cube-template/frontend-template/ /opt/agentos/frontend-template/
 
 RUN set -eu; \
     ln -s agentos-application-prepare /usr/local/bin/agentos-application-pack; \
-    ln -s agentos-application-prepare /usr/local/bin/agentos-application-source; \
     install -d -o agent -g "$(id -gn agent)" /var/cache/agentos/deno
 
 # 用实际运行身份填充依赖缓存，模板目录只保留可复制的源码。

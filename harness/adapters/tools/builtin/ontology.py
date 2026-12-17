@@ -93,6 +93,56 @@ class OntologyListTool(PydanticTool):
 
 
 # ---------------------------------------------------------------------------
+def ontology_contract(data: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """主 Agent 和自建 Agent 共用的对象、关系和动作签名。"""
+    return {
+        "object_types": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "display_name": item.get("display_name"),
+                "primary_key": item.get("primary_key"),
+                "properties": [
+                    {
+                        "name": prop.get("name"),
+                        "type": prop.get("type"),
+                        "source": prop.get("source", "stored"),
+                    }
+                    for prop in item.get("properties") or []
+                ],
+            }
+            for item in data["object_types"]
+        ],
+        "link_types": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "source": item.get("source_object_type_id"),
+                "target": item.get("target_object_type_id"),
+            }
+            for item in data["link_types"]
+        ],
+        "actions": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "display_name": item.get("display_name"),
+                "object_type_id": item.get("object_type_id"),
+                "parameters": [
+                    {
+                        "name": param.get("name"),
+                        "type": param.get("type"),
+                        "required": param.get("required"),
+                    }
+                    for param in item.get("parameters") or []
+                ],
+                "requires_approval": item.get("requires_approval"),
+            }
+            for item in data["actions"]
+        ],
+    }
+
+
 class OntologyDescribeInput(BaseModel):
     ontology_id: UUID = Field(description="本体ID")
 
@@ -124,50 +174,7 @@ class OntologyDescribeTool(PydanticTool):
                 "name": ontology.name,
                 "version": version.version_number if version else None,
             },
-            "object_types": [
-                {
-                    "id": item.get("id"),
-                    "name": item.get("name"),
-                    "display_name": item.get("display_name"),
-                    "primary_key": item.get("primary_key"),
-                    "properties": [
-                        {
-                            "name": prop.get("name"),
-                            "type": prop.get("type"),
-                            "source": prop.get("source", "stored"),
-                        }
-                        for prop in item.get("properties") or []
-                    ],
-                }
-                for item in data["object_types"]
-            ],
-            "link_types": [
-                {
-                    "id": item.get("id"),
-                    "name": item.get("name"),
-                    "source": item.get("source_object_type_id"),
-                    "target": item.get("target_object_type_id"),
-                }
-                for item in data["link_types"]
-            ],
-            "actions": [
-                {
-                    "id": item.get("id"),
-                    "name": item.get("name"),
-                    "display_name": item.get("display_name"),
-                    "object_type_id": item.get("object_type_id"),
-                    "parameters": [
-                        {
-                            "name": param.get("name"),
-                            "type": param.get("type"),
-                            "required": param.get("required"),
-                        }
-                        for param in item.get("parameters") or []
-                    ],
-                    "requires_approval": item.get("requires_approval"),
-                }
-                for item in data["actions"]
-            ],
+            **ontology_contract(data),
             "functions": [
                 {"id": item.get("id"), "name": item.get("name"), "body": item.get("body")}
                 for item in data["functions"]

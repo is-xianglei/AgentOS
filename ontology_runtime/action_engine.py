@@ -12,9 +12,11 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid7
 
+from jsonschema import Draft202012Validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.expression import ExpressionError, evaluate
@@ -52,6 +54,32 @@ def notification_errors(effects: list[dict[str, Any]]) -> list[str]:
             errors.append("内部通知无法解析收件人")
         elif not str(effect.get("message") or "").strip():
             errors.append("内部通知消息不能为空")
+    return errors
+
+
+def _application_parameter_errors(
+    action: Mapping[str, Any], parameters: Mapping[str, Any]
+) -> list[str]:
+    """外部应用的动作入参按快照白名单、属性类型和枚举范围检查。"""
+    declarations = {x["name"]: x for x in action.get("parameters") or []}
+    if not declarations.keys() >= parameters.keys():
+        return ["动作请求包含未声明的参数"]
+    types = {"date": "string", "datetime": "string", "reference": "string", "decimal": "number"}
+    errors = []
+    for name, value in parameters.items():
+        declaration = declarations[name]
+        if value is None and not declaration.get("required"):
+            continue
+        kind = declaration.get("type") or "string"
+        expected = types.get(kind, kind)
+        if expected not in {"string", "number", "integer", "boolean", "array", "object"} or not (
+            Draft202012Validator.TYPE_CHECKER.is_type(value, expected)
+        ):
+            errors.append(f"参数「{name}」类型不正确")
+        choices = declaration.get("options") or []
+        values = [x.get("value") if isinstance(x, dict) else x for x in choices]
+        if values and not Draft202012Validator({"enum": values}).is_valid(value):
+            errors.append(f"参数「{name}」不在允许的选项内")
     return errors
 
 
@@ -155,17 +183,36 @@ class ActionEngine:
         if request.idempotency_key:
             existing = await self.repo.log_by_idempotency(self.ontology_id, request.idempotency_key)
             if existing is not None:
+                if request.trigger_source.startswith("application:") and (
+                    existing.target_instance_key != request.target_instance_key
+                    or snap.canonical_json(existing.parameters) != snap.canonical_json(request.parameters)
+                ):
+                    raise AgentException.message(
+                        "同一业务请求的目标或参数已变化",
+                        status_code=409,
+                        error_code="application_action_conflict",
+                    )
                 return ActionRun(existing)
         target_record = None
         if request.target_instance_key:
             target_record = await self.repo.instance(
                 self.ontology_id, request.target_instance_key, for_update=True
             )
-            if target_record is None or str(target_record.object_type_id) != str(
-                action.get("object_type_id")
+            if (
+                target_record is None
+                or target_record.release_id != self.release_id
+                or str(target_record.object_type_id) != str(action.get("object_type_id"))
             ):
                 raise ontology_error("instance_not_found", "目标实例不存在或类型不匹配")
         target = view_of(target_record) if target_record is not None else None
+        parameter_errors = []
+        if request.trigger_source.startswith("application:"):
+            parameter_errors = _application_parameter_errors(action, request.parameters)
+        if parameter_errors:
+            log = self._new_log(action, request, "failed")
+            log.validation_errors = parameter_errors
+            log.error_message = "动作参数校验未通过"
+            return await self._finish(ActionRun(log), started)
         planned = plan_effects(action, target, request.parameters, self.snapshot, self.now)
         link_errors = await self._resolve_link_recipients(planned, target_record)
         errors = [
@@ -178,7 +225,8 @@ class ActionEngine:
             log.validation_errors = errors
             log.error_message = "动作校验未通过"
             log.effects = planned
-            log.idempotency_key = None
+            if not request.trigger_source.startswith("application:"):
+                log.idempotency_key = None
             return await self._finish(ActionRun(log), started)
         if request.dry_run:
             log = self._new_log(action, request, "validated")
@@ -254,7 +302,7 @@ class ActionEngine:
         run: ActionRun,
         planned: list[dict[str, Any]],
     ) -> None:
-        """执行规则；失败时整个 SAVEPOINT 回滚，日志记 failed、清空幂等键（允许重试）。"""
+        """执行失败时回滚 SAVEPOINT，应用请求保留幂等键，以便重试返回原结果。"""
         await lock_ontology_runtime(self.db, self.ontology_id)
         writer = FactWriter(self.db, self.ontology_id, self.release_id)
         source = f"action://{run.log.id}"
@@ -311,7 +359,8 @@ class ActionEngine:
             run.log.status = "failed"
             run.log.error_message = str(exc)[:1000]
             run.log.effects = planned
-            run.log.idempotency_key = None
+            if not request.trigger_source.startswith("application:"):
+                run.log.idempotency_key = None
             run.external.clear()
             return
         run.triggers = changes.triggers()

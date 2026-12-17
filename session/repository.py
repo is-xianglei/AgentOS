@@ -624,6 +624,7 @@ class SessionRepository:
         artifact_ids: list[UUID],
         additional_context: str | None = None,
         client_input_id: str | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> SessionInputRecord:
         record = SessionInputRecord(
             session_id=session_id,
@@ -632,11 +633,27 @@ class SessionRepository:
             artifact_ids=[str(item) for item in artifact_ids],
             additional_context=additional_context,
             client_input_id=client_input_id,
+            application_context=application_context,
         )
         self.db.add(record)
         await self.db.flush()
         await self.db.refresh(record)
         return record
+
+    async def claimed_turn_inputs(
+        self, session_id: UUID, turn_id: UUID, user_id: UUID
+    ) -> list[SessionInputRecord]:
+        """同一轮次可分多批认领输入，按发言顺序保留每批的页面快照。"""
+        stmt = (
+            select(SessionInputRecord)
+            .where(
+                SessionInputRecord.session_id == session_id,
+                SessionInputRecord.consumed_turn_id == turn_id,
+                SessionInputRecord.user_id == user_id,
+            )
+            .order_by(SessionInputRecord.sequence)
+        )
+        return list(await self.db.scalars(stmt))
 
     async def get_input(self, input_id: UUID) -> SessionInputRecord | None:
         stmt = (

@@ -53,6 +53,7 @@ class PreviewArtifact:
     size_bytes: int
     content_hash: str
     entrypoint: str
+    published: bool = False
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class PreviewTicket:
     build_id: UUID
     artifact_id: UUID
     expires_at: datetime
+    published: bool = False
 
 
 def _is_relative_path(path: str) -> bool:
@@ -123,7 +125,9 @@ def _validate_preview_archive(data: bytes) -> None:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             files = _validated_member_names(archive)
             if "index.html" not in files or archive.getinfo("index.html").file_size == 0:
-                raise AgentException.message("预览 ZIP 根目录缺少有效的 index.html", status_code=422)
+                raise AgentException.message(
+                    "预览 ZIP 根目录缺少有效的 index.html", status_code=422
+                )
             if archive.testzip() is not None:
                 raise AgentException.message("预览 ZIP 内容校验失败", status_code=422)
     except (zipfile.BadZipFile, NotImplementedError, OSError, EOFError, zlib.error) as exc:
@@ -142,15 +146,23 @@ async def authorize_preview_access(
     user_id: UUID,
     application_id: UUID,
     build_id: UUID,
+    *,
+    published: bool = False,
+    reserve: bool = False,
 ) -> PreviewArtifact:
-    """仅允许应用开发者读取该应用成功构建所关联的前端制品。"""
+    """开发预览仅限开发者，正式运行只认该版本冻结的成功构建。"""
     repository = ApplicationRepository(db)
-    application = await repository.get_development_target(workspace_id, user_id, application_id)
+    if published:
+        application = await repository.get_visible(workspace_id, user_id, application_id)
+    else:
+        application = await repository.get_development_target(workspace_id, user_id, application_id)
     if application is None:
         raise AgentException.message(
             "应用不存在或无权访问", status_code=404, error_code="application_not_found"
         )
 
+    if reserve and not published:
+        await repository.retain_preview(application_id, build_id)
     build = await repository.get_build(application_id, build_id)
     if build is None:
         raise AgentException.message(
@@ -163,9 +175,11 @@ async def authorize_preview_access(
             error_code="application_preview_not_ready",
         )
 
-    artifact = await repository.get_artifact(
-        application_id, build.output_artifact_id, kind="frontend"
-    )
+    if published:
+        version = await repository.get_version(application_id, build.application_version_id)
+        if version is None or version.version_type != "release" or version.build_id != build.id:
+            raise AgentException.message("正式版本构建不存在", status_code=404)
+    artifact = await repository.get_artifact(build.output_artifact_id, kind="frontend")
     if artifact is None:
         raise AgentException.message(
             "应用预览制品不存在", status_code=404, error_code="application_preview_not_found"
@@ -174,9 +188,7 @@ async def authorize_preview_access(
         raise AgentException.message(
             "应用预览制品元数据无效", status_code=422, error_code="application_preview_invalid"
         )
-    expected_storage_key = application_preview_key(
-        workspace_id, application_id, artifact.content_hash
-    )
+    expected_storage_key = application_preview_key(artifact.content_hash)
     if artifact.storage_key != expected_storage_key or len(artifact.content_hash) != 64:
         raise AgentException.message(
             "应用预览制品元数据无效", status_code=422, error_code="application_preview_invalid"
@@ -196,6 +208,7 @@ async def authorize_preview_access(
         size_bytes=artifact.size_bytes,
         content_hash=artifact.content_hash,
         entrypoint=artifact.entrypoint,
+        published=published,
     )
 
 
@@ -212,6 +225,7 @@ def issue_preview_ticket(artifact: PreviewArtifact, user_id: UUID) -> tuple[str,
         "application_id": str(artifact.application_id),
         "build_id": str(artifact.build_id),
         "artifact_id": str(artifact.artifact_id),
+        "published": artifact.published,
         "iat": now,
         "exp": int(expires_at.timestamp()),
     }
@@ -263,11 +277,12 @@ def read_preview_ticket(ticket: str) -> PreviewTicket:
         build_id=build_id,
         artifact_id=artifact_id,
         expires_at=expires_at,
+        published=claims.get("published") is True,
     )
 
 
 async def resolve_preview_ticket(db: AsyncSession, ticket: str) -> PreviewArtifact:
-    """每次静态文件请求都重查用户、工作区成员资格和应用开发权限。"""
+    """每次静态文件请求都重查用户、工作区成员资格和对应的应用访问权限。"""
     from auth import service as auth_service
 
     claims = read_preview_ticket(ticket)
@@ -282,6 +297,7 @@ async def resolve_preview_ticket(db: AsyncSession, ticket: str) -> PreviewArtifa
             claims.user_id,
             claims.application_id,
             claims.build_id,
+            published=claims.published,
         )
     except AgentException as exc:
         raise AgentException.message(
@@ -306,7 +322,9 @@ def _read_preview_member(data: bytes, path: str, expected_hash: str) -> PreviewF
             files = _validated_member_names(archive)
             if path not in files:
                 raise AgentException.message(
-                    "预览文件不存在", status_code=404, error_code="application_preview_file_not_found"
+                    "预览文件不存在",
+                    status_code=404,
+                    error_code="application_preview_file_not_found",
                 )
             content = archive.read(path)
     except (zipfile.BadZipFile, NotImplementedError, OSError, EOFError, zlib.error) as exc:

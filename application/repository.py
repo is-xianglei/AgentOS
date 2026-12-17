@@ -7,16 +7,17 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Select
 
 from application.build_types import BuildClaim
 from application.models import (
     ApplicationArtifactRecord,
     ApplicationBuildRecord,
-    ApplicationDraftRevisionRecord,
     ApplicationRecord,
+    ApplicationReleaseEventRecord,
     ApplicationRuntimeRecord,
+    ApplicationTemplateReleaseRecord,
+    ApplicationVersionOntologyBindingRecord,
     ApplicationVersionRecord,
 )
 
@@ -29,12 +30,15 @@ class ApplicationRepository:
         self.db.add(application)
         await self.db.flush()
 
-    async def get_runtime(self, application_id: UUID) -> ApplicationRuntimeRecord | None:
-        return await self.db.scalar(
-            select(ApplicationRuntimeRecord).where(
-                ApplicationRuntimeRecord.application_id == application_id
-            )
+    async def get_runtime(
+        self, version_id: UUID, *, lock: bool = False
+    ) -> ApplicationRuntimeRecord | None:
+        stmt = select(ApplicationRuntimeRecord).where(
+            ApplicationRuntimeRecord.application_version_id == version_id
         )
+        if lock:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return await self.db.scalar(stmt)
 
     async def get_build(
         self, application_id: UUID, build_id: UUID
@@ -46,70 +50,223 @@ class ApplicationRepository:
             )
         )
 
+    async def retain_preview(self, application_id: UUID, build_id: UUID) -> None:
+        """签发开发预览票据时延长构建寿命，与回收方串行。"""
+        build = ApplicationBuildRecord
+        stmt = (
+            update(build)
+            .where(
+                build.application_id == application_id,
+                build.id == build_id,
+                build.status == "succeeded",
+                build.is_deleted.is_(False),
+            )
+            .values(updated_at=func.clock_timestamp())
+        )
+        await self.db.execute(stmt)
+
     async def get_artifact(
-        self, application_id: UUID, artifact_id: UUID, *, kind: str | None = None
+        self, artifact_id: UUID, *, kind: str, lock: bool = False
     ) -> ApplicationArtifactRecord | None:
         stmt = select(ApplicationArtifactRecord).where(
-            ApplicationArtifactRecord.application_id == application_id,
-            ApplicationArtifactRecord.id == artifact_id,
+            ApplicationArtifactRecord.id == artifact_id, ApplicationArtifactRecord.kind == kind
         )
-        if kind is not None:
-            stmt = stmt.where(ApplicationArtifactRecord.kind == kind)
+        if lock:
+            # 允许不同草稿复用同一内容，同时阻止回收方在引用提交之前取得排他锁。
+            stmt = stmt.with_for_update(read=True, key_share=True)
         return await self.db.scalar(stmt)
 
-    async def get_template_build(self, application_id: UUID) -> ApplicationBuildRecord | None:
+    async def register_artifact(
+        self, kind: str, digest: str, key: str, size: int
+    ) -> ApplicationArtifactRecord:
+        stmt = insert(ApplicationArtifactRecord).values(
+            kind=kind,
+            content_hash=digest,
+            storage_key=key,
+            size_bytes=size,
+            entrypoint="index.html" if kind == "frontend" else None,
+        )
+        # 同哈希上传先锁记录再写对象。即使复用旧制品，也要覆盖本次上传的授权窗口。
+        renew = {"updated_at": func.clock_timestamp(), "is_deleted": False, "deleted_at": None}
+        stmt = stmt.on_conflict_do_update(constraint="uq_application_artifacts_content", set_=renew)
+        stmt = stmt.returning(ApplicationArtifactRecord).execution_options(populate_existing=True)
+        return (await self.db.execute(stmt)).scalar_one()
+
+    async def recover_artifacts(self, kind: str, objects: dict[str, tuple[str, int]]) -> int:
+        """只补齐缺失元数据。已删除记录和扫描期间并发登记的记录都以数据库为准。"""
+        if not objects:
+            return 0
+        artifact = ApplicationArtifactRecord
+        known = (
+            select(artifact.content_hash)
+            .where(artifact.kind == kind, artifact.content_hash.in_(list(objects)))
+            .execution_options(include_deleted=True)
+        )
+        missing = objects.keys() - set(await self.db.scalars(known))
+        if not missing:
+            return 0
+        rows = []
+        for digest in sorted(missing):
+            key, size = objects[digest]
+            row = {
+                "kind": kind,
+                "content_hash": digest,
+                "storage_key": key,
+                "size_bytes": size,
+                "entrypoint": "index.html" if kind == "frontend" else None,
+            }
+            rows.append(row)
+        # 补录时间作为保护期起点，后续周期再独立加锁复查引用。
+        stmt = insert(artifact).values(rows)
+        stmt = stmt.on_conflict_do_nothing(constraint="uq_application_artifacts_content")
+        return len(list(await self.db.scalars(stmt.returning(artifact.id))))
+
+    async def get_template(
+        self, template_release_id: UUID
+    ) -> ApplicationTemplateReleaseRecord | None:
         return await self.db.scalar(
-            select(ApplicationBuildRecord)
-            .where(
-                ApplicationBuildRecord.application_id == application_id,
-                ApplicationBuildRecord.revision_id.is_(None),
+            select(ApplicationTemplateReleaseRecord).where(
+                ApplicationTemplateReleaseRecord.id == template_release_id
             )
-            .order_by(ApplicationBuildRecord.id)
-            .limit(1)
         )
 
-    async def get_template_source(self, application_id: UUID) -> ApplicationArtifactRecord | None:
+    async def find_template(
+        self, name: str, number: str
+    ) -> ApplicationTemplateReleaseRecord | None:
         return await self.db.scalar(
-            select(ApplicationArtifactRecord)
-            .join(
-                ApplicationBuildRecord,
-                and_(
-                    ApplicationBuildRecord.application_id == ApplicationArtifactRecord.application_id,
-                    ApplicationBuildRecord.source_artifact_id == ApplicationArtifactRecord.id,
-                ),
+            select(ApplicationTemplateReleaseRecord).where(
+                ApplicationTemplateReleaseRecord.template_name == name,
+                ApplicationTemplateReleaseRecord.version_number == number,
             )
-            .where(
-                ApplicationBuildRecord.application_id == application_id,
-                ApplicationBuildRecord.revision_id.is_(None),
-                ApplicationBuildRecord.source_artifact_id.is_not(None),
-            )
-            .order_by(ApplicationBuildRecord.id)
-            .limit(1)
         )
 
-    async def enqueue_build(
-        self,
-        application_id: UUID,
-        revision_id: UUID | None,
-        input_hash: str,
-        toolchain: dict[str, Any],
-    ) -> ApplicationBuildRecord:
-        """在调用方事务中登记构建任务与运行状态，不提交事务。"""
-        application = await self.db.scalar(
-            select(ApplicationRecord).where(ApplicationRecord.id == application_id)
+    async def register_template(self, values: dict[str, Any]) -> ApplicationTemplateReleaseRecord:
+        stmt = (
+            insert(ApplicationTemplateReleaseRecord)
+            .values(**values)
+            .on_conflict_do_nothing(constraint="uq_application_template_release")
         )
-        if application is None:
-            raise RuntimeError("排队构建时应用记录不存在")
-        runtime = await self.db.scalar(
-            select(ApplicationRuntimeRecord)
-            .where(ApplicationRuntimeRecord.application_id == application_id)
-            .with_for_update()
+        created = await self.db.scalar(stmt.returning(ApplicationTemplateReleaseRecord))
+        if created is None:
+            created = await self.find_template(values["template_name"], values["version_number"])
+        if created is None:
+            raise RuntimeError("模板发布版已停用")
+        return created
+
+    async def expire_builds(
+        self, retention: timedelta, preview_grace: timedelta, limit: int
+    ) -> int:
+        """终态构建锁定后再查一次引用，防止发布或签发预览票据时误删。"""
+        version = ApplicationVersionRecord
+        runtime = ApplicationRuntimeRecord
+        build = ApplicationBuildRecord
+        pinned = select(version.id).where(
+            version.id == build.application_version_id, version.build_id == build.id
         )
+        visible = select(runtime.application_version_id).where(
+            runtime.is_deleted.is_(False),
+            runtime.application_version_id == build.application_version_id,
+            or_(
+                runtime.latest_build_id == build.id,
+                runtime.active_build_id == build.id,
+                runtime.candidate_build_id == build.id,
+            ),
+        )
+        expired = and_(
+            build.is_deleted.is_(False),
+            build.status.in_(("succeeded", "failed")),
+            build.finished_at < func.now() - retention,
+            build.updated_at < func.now() - preview_grace,
+            ~pinned.exists(),
+            ~visible.exists(),
+        )
+        scan = (
+            select(build.id)
+            .where(expired)
+            .order_by(build.finished_at, build.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .execution_options(include_deleted=True)
+        )
+        ids = list(await self.db.scalars(scan))
+        if not ids:
+            return 0
+        stmt = (
+            update(build)
+            .where(build.id.in_(ids), expired)
+            .values(is_deleted=True, deleted_at=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        result = await self.db.execute(stmt)
+        return result.rowcount
+
+    def _unused_artifacts(self, grace: timedelta) -> Select[tuple[UUID]]:
+        artifact = ApplicationArtifactRecord
+        version = ApplicationVersionRecord
+        template = ApplicationTemplateReleaseRecord
+        build = ApplicationBuildRecord
+        # 正式版本与模板长期保留。已淘汰的开发构建不再占用源码和静态制品。
+        return (
+            select(artifact.id)
+            .where(
+                artifact.is_deleted.is_(False),
+                artifact.updated_at < func.now() - grace,
+                ~select(template.id).where(template.source_artifact_id == artifact.id).exists(),
+                ~select(version.id)
+                .where(
+                    version.source_artifact_id == artifact.id,
+                    or_(version.is_deleted.is_(False), version.version_type == "release"),
+                )
+                .exists(),
+                ~select(build.id)
+                .where(
+                    build.is_deleted.is_(False),
+                    or_(
+                        build.source_artifact_id == artifact.id,
+                        build.output_artifact_id == artifact.id,
+                    ),
+                )
+                .exists(),
+            )
+            .execution_options(include_deleted=True)
+        )
+
+    async def unused_artifact_ids(self, grace: timedelta, limit: int) -> list[UUID]:
+        artifact = ApplicationArtifactRecord
+        stmt = self._unused_artifacts(grace).order_by(artifact.updated_at, artifact.id).limit(limit)
+        return list(await self.db.scalars(stmt))
+
+    async def lock_unused_artifact(
+        self, artifact_id: UUID, grace: timedelta
+    ) -> ApplicationArtifactRecord | None:
+        artifact = ApplicationArtifactRecord
+        stmt = select(artifact).where(artifact.id == artifact_id).with_for_update(skip_locked=True)
+        locked = await self.db.scalar(stmt.execution_options(populate_existing=True))
+        if locked is None:
+            return None
+        # 加锁前刚完成的编辑可能已经提交，必须使用新的语句快照核对所有引用。
+        check = self._unused_artifacts(grace).where(artifact.id == artifact_id)
+        if await self.db.scalar(check) is None:
+            return None
+        return locked
+
+    async def enqueue_build(self, build: ApplicationBuildRecord) -> ApplicationBuildRecord:
+        """先锁住本版本的预览指针，其他草稿的任务可继续执行。"""
+        runtime = await self.get_runtime(build.application_version_id, lock=True)
+        if runtime is not None:
+            latest = await self.get_build(build.application_id, runtime.latest_build_id)
+            if (
+                latest
+                and latest.edit_sequence == build.edit_sequence
+                and latest.input_hash == build.input_hash
+                and latest.status != "failed"
+            ):
+                return latest
         now = datetime.now(UTC)
         await self.db.execute(
             update(ApplicationBuildRecord)
             .where(
-                ApplicationBuildRecord.application_id == application_id,
+                ApplicationBuildRecord.application_version_id == build.application_version_id,
                 ApplicationBuildRecord.status.in_(("queued", "running")),
                 ApplicationBuildRecord.is_deleted.is_(False),
             )
@@ -117,7 +274,7 @@ class ApplicationRepository:
                 status="failed",
                 phase=None,
                 error_code="build_superseded",
-                error_message="已有更新的应用修订，已跳过此构建",
+                error_message="草稿已更新，已跳过此构建",
                 started_at=func.coalesce(ApplicationBuildRecord.started_at, now),
                 finished_at=now,
                 lease_owner=None,
@@ -125,80 +282,19 @@ class ApplicationRepository:
                 lease_expires_at=None,
             )
         )
-        build = ApplicationBuildRecord(
-            application_id=application_id,
-            revision_id=revision_id,
-            input_hash=input_hash,
-            toolchain=toolchain,
-        )
         self.db.add(build)
         await self.db.flush()
         if runtime is None:
-            runtime = ApplicationRuntimeRecord(
-                application_id=application_id,
-                latest_build_id=build.id,
-                target_revision_id=revision_id,
-                status="queued",
-                phase=None,
-                error_code=None,
-                error_message=None,
-            )
+            runtime = ApplicationRuntimeRecord(application_version_id=build.application_version_id)
             self.db.add(runtime)
-        else:
-            runtime.latest_build_id = build.id
-            runtime.target_revision_id = revision_id
-            runtime.status = "queued"
-            runtime.phase = None
-            runtime.error_code = None
-            runtime.error_message = None
-        await self.db.flush()
-        return build
-
-    async def retry_failed_build(
-        self, application_id: UUID, build_id: UUID
-    ) -> ApplicationBuildRecord | None:
-        """复制当前失败构建的固定输入并排队重试，不提交调用方事务。"""
-        runtime = await self.db.scalar(
-            select(ApplicationRuntimeRecord)
-            .where(ApplicationRuntimeRecord.application_id == application_id)
-            .with_for_update()
-        )
-        if runtime is None or runtime.latest_build_id != build_id:
-            return None
-        original = await self.db.scalar(
-            select(ApplicationBuildRecord)
-            .where(
-                ApplicationBuildRecord.application_id == application_id,
-                ApplicationBuildRecord.id == build_id,
-                ApplicationBuildRecord.status == "failed",
-                ApplicationBuildRecord.is_deleted.is_(False),
-            )
-            .with_for_update()
-        )
-        if original is None:
-            return None
-        application = await self.db.scalar(
-            select(ApplicationRecord).where(ApplicationRecord.id == application_id)
-        )
-        if application is None:
-            raise RuntimeError("重试构建时应用记录不存在")
-        retried = ApplicationBuildRecord(
-            application_id=application_id,
-            revision_id=original.revision_id,
-            input_hash=original.input_hash,
-            toolchain=dict(original.toolchain),
-            source_artifact_id=original.source_artifact_id,
-        )
-        self.db.add(retried)
-        await self.db.flush()
-        runtime.latest_build_id = retried.id
-        runtime.target_revision_id = retried.revision_id
+        runtime.latest_build_id = build.id
+        runtime.candidate_build_id = None
         runtime.status = "queued"
         runtime.phase = None
         runtime.error_code = None
         runtime.error_message = None
         await self.db.flush()
-        return retried
+        return build
 
     async def build_retry_delay(self, build_id: UUID) -> float | None:
         """仅最新且尚未完成的构建需要等待当前租约或短时锁释放。"""
@@ -253,7 +349,14 @@ class ApplicationRepository:
         # 先锁运行状态，再锁指定构建，保持与入队和收尾相同的锁顺序。
         stmt = (
             select(ApplicationRuntimeRecord, ApplicationRecord.workspace_id)
-            .join(ApplicationRecord, ApplicationRecord.id == ApplicationRuntimeRecord.application_id)
+            .join(
+                ApplicationVersionRecord,
+                ApplicationVersionRecord.id == ApplicationRuntimeRecord.application_version_id,
+            )
+            .join(
+                ApplicationRecord, ApplicationRecord.id == ApplicationVersionRecord.application_id
+            )
+            .where(ApplicationVersionRecord.version_type == "draft")
             .where(ApplicationRuntimeRecord.latest_build_id == build_id)
             .with_for_update(of=ApplicationRuntimeRecord, skip_locked=True)
             .execution_options(populate_existing=True)
@@ -265,7 +368,7 @@ class ApplicationRepository:
         locked_build = await self.db.scalar(
             select(ApplicationBuildRecord)
             .where(
-                ApplicationBuildRecord.application_id == runtime.application_id,
+                ApplicationBuildRecord.application_version_id == runtime.application_version_id,
                 ApplicationBuildRecord.id == build_id,
                 ApplicationBuildRecord.is_deleted.is_(False),
             )
@@ -284,7 +387,8 @@ class ApplicationRepository:
         active_build = await self.db.scalar(
             select(ApplicationBuildRecord.id)
             .where(
-                ApplicationBuildRecord.application_id == locked_build.application_id,
+                ApplicationBuildRecord.application_version_id
+                == locked_build.application_version_id,
                 ApplicationBuildRecord.id != build_id,
                 ApplicationBuildRecord.status == "running",
                 ApplicationBuildRecord.lease_expires_at > claim_time,
@@ -314,18 +418,19 @@ class ApplicationRepository:
             application_id=locked_build.application_id,
             workspace_id=workspace_id,
             build_id=locked_build.id,
-            revision_id=locked_build.revision_id,
+            application_version_id=locked_build.application_version_id,
+            source_artifact_id=locked_build.source_artifact_id,
+            template_release_id=locked_build.template_release_id,
+            edit_sequence=locked_build.edit_sequence,
             token=token,
             toolchain=dict(locked_build.toolchain),
         )
 
-    async def update_build_phase(
-        self, claim: BuildClaim, phase: str, lease_seconds: int
-    ) -> bool:
+    async def update_build_phase(self, claim: BuildClaim, phase: str, lease_seconds: int) -> bool:
         now = datetime.now(UTC)
         runtime = await self.db.scalar(
             select(ApplicationRuntimeRecord)
-            .where(ApplicationRuntimeRecord.application_id == claim.application_id)
+            .where(ApplicationRuntimeRecord.application_version_id == claim.application_version_id)
             .with_for_update()
         )
         build = await self.db.scalar(
@@ -339,12 +444,16 @@ class ApplicationRepository:
             )
             .with_for_update()
         )
-        if build is None:
+        if (
+            build is None
+            or runtime is None
+            or runtime.latest_build_id != claim.build_id
+            or build.edit_sequence != claim.edit_sequence
+        ):
             return False
         build.phase = phase
         build.lease_expires_at = now + timedelta(seconds=lease_seconds)
-        if runtime is not None and runtime.latest_build_id == claim.build_id:
-            runtime.phase = phase
+        runtime.phase = phase
         await self.db.flush()
         return True
 
@@ -363,40 +472,14 @@ class ApplicationRepository:
         )
         return result.rowcount == 1
 
-    async def set_template_source(
-        self, claim: BuildClaim, digest: str, key: str, size: int
-    ) -> bool:
-        await self.db.scalar(
-            select(ApplicationRuntimeRecord.application_id)
-            .where(ApplicationRuntimeRecord.application_id == claim.application_id)
-            .with_for_update()
-        )
-        build = await self.db.scalar(
-            select(ApplicationBuildRecord)
-            .where(
-                ApplicationBuildRecord.id == claim.build_id,
-                ApplicationBuildRecord.application_id == claim.application_id,
-                ApplicationBuildRecord.revision_id.is_(None),
-                ApplicationBuildRecord.status == "running",
-                ApplicationBuildRecord.lease_token == claim.token,
-                ApplicationBuildRecord.lease_expires_at > datetime.now(UTC),
-            )
-            .with_for_update()
-        )
-        if build is None:
+    async def complete_build(self, claim: BuildClaim, output_artifact_id: UUID) -> bool:
+        output = await self.get_artifact(output_artifact_id, kind="frontend", lock=True)
+        if output is None:
             return False
-        source = await self.add_source(claim.application_id, digest, key, size)
-        build.source_artifact_id = source.id
-        await self.db.flush()
-        return True
-
-    async def complete_build(
-        self, claim: BuildClaim, digest: str, key: str, size_bytes: int
-    ) -> bool:
         now = datetime.now(UTC)
         runtime = await self.db.scalar(
             select(ApplicationRuntimeRecord)
-            .where(ApplicationRuntimeRecord.application_id == claim.application_id)
+            .where(ApplicationRuntimeRecord.application_version_id == claim.application_version_id)
             .with_for_update()
         )
         build = await self.db.scalar(
@@ -410,10 +493,14 @@ class ApplicationRepository:
             )
             .with_for_update()
         )
-        if build is None:
+        if (
+            build is None
+            or runtime is None
+            or runtime.latest_build_id != claim.build_id
+            or build.edit_sequence != claim.edit_sequence
+        ):
             return False
-        artifact = await self._add_frontend_artifact(claim.application_id, digest, key, size_bytes)
-        build.output_artifact_id = artifact.id
+        build.output_artifact_id = output_artifact_id
         build.status = "succeeded"
         build.phase = None
         build.error_code = None
@@ -422,13 +509,11 @@ class ApplicationRepository:
         build.lease_token = None
         build.lease_expires_at = None
         build.finished_at = now
-        if runtime is not None and runtime.latest_build_id == claim.build_id:
-            runtime.candidate_artifact_id = artifact.id
-            runtime.candidate_build_id = claim.build_id
-            runtime.status = "candidate_ready"
-            runtime.phase = None
-            runtime.error_code = None
-            runtime.error_message = None
+        runtime.candidate_build_id = claim.build_id
+        runtime.status = "candidate_ready"
+        runtime.phase = None
+        runtime.error_code = None
+        runtime.error_message = None
         await self.db.flush()
         return True
 
@@ -436,7 +521,7 @@ class ApplicationRepository:
         now = datetime.now(UTC)
         runtime = await self.db.scalar(
             select(ApplicationRuntimeRecord)
-            .where(ApplicationRuntimeRecord.application_id == claim.application_id)
+            .where(ApplicationRuntimeRecord.application_version_id == claim.application_version_id)
             .with_for_update()
         )
         build = await self.db.scalar(
@@ -450,7 +535,12 @@ class ApplicationRepository:
             )
             .with_for_update()
         )
-        if build is None:
+        if (
+            build is None
+            or runtime is None
+            or runtime.latest_build_id != claim.build_id
+            or build.edit_sequence != claim.edit_sequence
+        ):
             return False
         build.status = "failed"
         build.phase = None
@@ -460,19 +550,19 @@ class ApplicationRepository:
         build.lease_token = None
         build.lease_expires_at = None
         build.finished_at = now
-        if runtime is not None and runtime.latest_build_id == claim.build_id:
-            runtime.status = "failed"
-            runtime.phase = None
-            runtime.error_code = code
-            runtime.error_message = message
+        runtime.status = "failed"
+        runtime.phase = None
+        runtime.error_code = code
+        runtime.error_message = message
         await self.db.flush()
         return True
 
     async def release_worker_claims(self, owner: str) -> int:
         claimed = list(
             await self.db.execute(
-                select(ApplicationBuildRecord.id, ApplicationBuildRecord.application_id)
-                .where(
+                select(
+                    ApplicationBuildRecord.id, ApplicationBuildRecord.application_version_id
+                ).where(
                     ApplicationBuildRecord.lease_owner == owner,
                     ApplicationBuildRecord.status == "running",
                 )
@@ -481,11 +571,13 @@ class ApplicationRepository:
         if not claimed:
             return 0
         claimed_ids = [build_id for build_id, _ in claimed]
-        application_ids = sorted({application_id for _, application_id in claimed})
+        application_version_ids = sorted(
+            {application_version_id for _, application_version_id in claimed}
+        )
         locked_runtime_rows = await self.db.scalars(
-            select(ApplicationRuntimeRecord.application_id)
-            .where(ApplicationRuntimeRecord.application_id.in_(application_ids))
-            .order_by(ApplicationRuntimeRecord.application_id)
+            select(ApplicationRuntimeRecord.application_version_id)
+            .where(ApplicationRuntimeRecord.application_version_id.in_(application_version_ids))
+            .order_by(ApplicationRuntimeRecord.application_version_id)
             .with_for_update()
         )
         locked_runtime_rows.all()
@@ -517,97 +609,6 @@ class ApplicationRepository:
         )
         return len(released_build_ids)
 
-    async def _add_frontend_artifact(
-        self, application_id: UUID, digest: str, key: str, size_bytes: int
-    ) -> ApplicationArtifactRecord:
-        stmt = (
-            insert(ApplicationArtifactRecord)
-            .values(
-                application_id=application_id,
-                kind="frontend",
-                content_hash=digest,
-                storage_key=key,
-                size_bytes=size_bytes,
-                entrypoint="index.html",
-            )
-            .on_conflict_do_nothing(constraint="uq_application_artifacts_content")
-            .returning(ApplicationArtifactRecord)
-        )
-        artifact = await self.db.scalar(stmt)
-        if artifact is not None:
-            return artifact
-        existing = await self.db.scalar(
-            select(ApplicationArtifactRecord).where(
-                ApplicationArtifactRecord.application_id == application_id,
-                ApplicationArtifactRecord.kind == "frontend",
-                ApplicationArtifactRecord.content_hash == digest,
-            )
-        )
-        if existing is None:
-            raise RuntimeError("未找到已登记的应用预览制品")
-        return existing
-
-    async def add_revision(
-        self, application: ApplicationRecord, revision: ApplicationDraftRevisionRecord
-    ) -> None:
-        self.db.add(revision)
-        await self.db.flush()
-        application.draft_revision_id = revision.id
-        await self.db.flush()
-        await self.db.refresh(application, ["updated_at"])
-
-    def _visible_applications(self, workspace_id: UUID, user_id: UUID) -> Select:
-        draft = aliased(ApplicationDraftRevisionRecord)
-        published = aliased(ApplicationDraftRevisionRecord)
-        release_id = func.coalesce(
-            published.ontology_release_id,
-            draft.ontology_release_id,
-            ApplicationRecord.initial_ontology_release_id,
-        )
-        return (
-            select(ApplicationRecord, release_id.label("release_id"))
-            .outerjoin(draft, draft.id == ApplicationRecord.draft_revision_id)
-            .outerjoin(
-                ApplicationVersionRecord,
-                ApplicationVersionRecord.id == ApplicationRecord.current_version_id,
-            )
-            .outerjoin(published, published.id == ApplicationVersionRecord.revision_id)
-            .where(
-                ApplicationRecord.is_deleted.is_(False),
-                ApplicationRecord.workspace_id == workspace_id,
-                or_(
-                    ApplicationRecord.developer_user_id == user_id,
-                    and_(ApplicationRecord.visibility == "workspace", published.id.is_not(None)),
-                ),
-            )
-        )
-
-    async def list_visible(
-        self,
-        workspace_id: UUID,
-        user_id: UUID,
-        release_ids: list[UUID] | None,
-        *,
-        offset: int,
-        limit: int,
-    ) -> tuple[list[tuple[ApplicationRecord, UUID]], int]:
-        stmt = self._visible_applications(workspace_id, user_id)
-        if release_ids is not None:
-            stmt = stmt.where(stmt.selected_columns.release_id.in_(release_ids))
-        total = await self.db.scalar(select(func.count()).select_from(stmt.subquery()))
-        stmt = stmt.order_by(ApplicationRecord.updated_at.desc(), ApplicationRecord.id.desc())
-        rows = await self.db.execute(stmt.offset(offset).limit(limit))
-        return [(application, release_id) for application, release_id in rows], total or 0
-
-    async def get_visible(
-        self, workspace_id: UUID, user_id: UUID, application_id: UUID
-    ) -> tuple[ApplicationRecord, UUID] | None:
-        stmt = self._visible_applications(workspace_id, user_id)
-        row = (
-            await self.db.execute(stmt.where(ApplicationRecord.id == application_id))
-        ).one_or_none()
-        return (row[0], row[1]) if row is not None else None
-
     async def get_development_target(
         self, workspace_id: UUID, user_id: UUID, application_id: UUID, *, lock: bool = False
     ) -> ApplicationRecord | None:
@@ -620,67 +621,210 @@ class ApplicationRepository:
             stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
         return await self.db.scalar(stmt)
 
-    async def get_revision(
-        self, application_id: UUID, revision_id: UUID | None
-    ) -> ApplicationDraftRevisionRecord | None:
-        stmt = select(ApplicationDraftRevisionRecord).where(
-            ApplicationDraftRevisionRecord.application_id == application_id,
-            ApplicationDraftRevisionRecord.id == revision_id,
+    def _visible(self, workspace_id: UUID, user_id: UUID) -> Select[tuple[ApplicationRecord]]:
+        return select(ApplicationRecord).where(
+            ApplicationRecord.workspace_id == workspace_id,
+            or_(
+                ApplicationRecord.developer_user_id == user_id,
+                and_(
+                    ApplicationRecord.visibility == "workspace",
+                    ApplicationRecord.current_version_id.is_not(None),
+                ),
+            ),
         )
+
+    async def get_visible(
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID, *, lock: bool = False
+    ) -> ApplicationRecord | None:
+        stmt = self._visible(workspace_id, user_id).where(ApplicationRecord.id == application_id)
+        if lock:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return await self.db.scalar(stmt)
 
-    async def list_revisions(
-        self, application_id: UUID, *, offset: int, limit: int
-    ) -> tuple[list[ApplicationDraftRevisionRecord], int]:
-        stmt = select(ApplicationDraftRevisionRecord).where(
-            ApplicationDraftRevisionRecord.application_id == application_id,
-            ApplicationDraftRevisionRecord.is_deleted.is_(False),
+    async def list_visible(
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        release_ids: list[UUID] | None,
+        *,
+        offset: int,
+        limit: int,
+        application_id: UUID | None = None,
+    ) -> tuple[list[tuple[ApplicationRecord, ApplicationVersionRecord]], int]:
+        # 先选每个应用的一个可见版本，筛选、分页和展示绑定均使用同一版本。
+        version = ApplicationVersionRecord
+        binding = ApplicationVersionOntologyBindingRecord
+        selected = select(version.id).where(
+            version.application_id == ApplicationRecord.id,
+            version.is_deleted.is_(False),
+            or_(
+                ApplicationRecord.developer_user_id == user_id,
+                version.id == ApplicationRecord.current_version_id,
+            ),
         )
-        total = await self.db.scalar(select(func.count()).select_from(stmt.subquery()))
-        stmt = stmt.order_by(ApplicationDraftRevisionRecord.revision_number.desc())
-        records = await self.db.scalars(stmt.offset(offset).limit(limit))
-        return list(records), total or 0
-
-    async def get_source(
-        self, application_id: UUID, artifact_id: UUID
-    ) -> ApplicationArtifactRecord | None:
-        stmt = select(ApplicationArtifactRecord).where(
-            ApplicationArtifactRecord.application_id == application_id,
-            ApplicationArtifactRecord.id == artifact_id,
-            ApplicationArtifactRecord.kind == "source",
-        )
-        return await self.db.scalar(stmt)
-
-    async def find_source(
-        self, application_id: UUID, digest: str
-    ) -> ApplicationArtifactRecord | None:
-        stmt = select(ApplicationArtifactRecord).where(
-            ApplicationArtifactRecord.application_id == application_id,
-            ApplicationArtifactRecord.content_hash == digest,
-            ApplicationArtifactRecord.kind == "source",
-        )
-        return await self.db.scalar(stmt)
-
-    async def add_source(
-        self, application_id: UUID, digest: str, key: str, size: int
-    ) -> ApplicationArtifactRecord:
-        stmt = (
-            insert(ApplicationArtifactRecord)
-            .values(
-                application_id=application_id,
-                kind="source",
-                content_hash=digest,
-                storage_key=key,
-                size_bytes=size,
+        if release_ids is not None:
+            selected = selected.join(binding, binding.application_version_id == version.id).where(
+                binding.ontology_release_id.in_(release_ids), binding.is_deleted.is_(False)
             )
-            .on_conflict_do_nothing(constraint="uq_application_artifacts_content")
-            .returning(ApplicationArtifactRecord)
+        selected = selected.order_by(
+            (version.version_type == "draft").desc(),
+            (version.id == ApplicationRecord.current_version_id).desc().nulls_last(),
+            version.updated_at.desc(),
+            version.id.desc(),
         )
-        created = await self.db.scalar(stmt)
-        if created is not None:
-            return created
-        # 并行上传相同源码时，唯一约束保留先提交的制品。
-        existing = await self.find_source(application_id, digest)
-        if existing is None:
-            raise RuntimeError("未找到已登记的应用源码制品")
-        return existing
+        selected_id = selected.limit(1).correlate(ApplicationRecord).scalar_subquery()
+        stmt = (
+            self._visible(workspace_id, user_id)
+            .add_columns(version)
+            .join(version, version.id == selected_id)
+        )
+        if application_id is not None:
+            stmt = stmt.where(ApplicationRecord.id == application_id)
+        total = await self.db.scalar(select(func.count()).select_from(stmt.subquery()))
+        rows = await self.db.execute(
+            stmt.order_by(ApplicationRecord.updated_at.desc(), ApplicationRecord.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return [(application, record) for application, record in rows], total or 0
+
+    async def get_version(
+        self, application_id: UUID | None, version_id: UUID, *, lock: bool = False
+    ) -> ApplicationVersionRecord | None:
+        stmt = select(ApplicationVersionRecord).where(ApplicationVersionRecord.id == version_id)
+        if application_id is not None:
+            stmt = stmt.where(ApplicationVersionRecord.application_id == application_id)
+        if lock:
+            stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
+        return await self.db.scalar(stmt)
+
+    async def visible_version_numbers(
+        self, workspace_id: UUID, user_id: UUID, version_ids: set[UUID]
+    ) -> dict[UUID, str]:
+        """历史运行会话仍指向原发布版，草稿仅对开发者可见。"""
+        version = ApplicationVersionRecord
+        stmt = (
+            self._visible(workspace_id, user_id)
+            .join(version, version.application_id == ApplicationRecord.id)
+            .where(
+                version.id.in_(version_ids),
+                version.version_number.is_not(None),
+                or_(
+                    version.version_type == "release",
+                    ApplicationRecord.developer_user_id == user_id,
+                ),
+            )
+            .with_only_columns(version.id, version.version_number, maintain_column_froms=True)
+        )
+        return {key: number for key, number in await self.db.execute(stmt)}
+
+    async def number_in_use(self, application_id: UUID, number: str) -> bool:
+        stmt = (
+            select(ApplicationVersionRecord.id)
+            .where(
+                ApplicationVersionRecord.application_id == application_id,
+                ApplicationVersionRecord.version_type == "release",
+                ApplicationVersionRecord.version_number == number,
+            )
+            .execution_options(include_deleted=True)
+        )
+        return (await self.db.scalar(stmt)) is not None
+
+    async def list_versions(
+        self,
+        application_id: UUID,
+        *,
+        version_type: str | None,
+        visible_id: UUID | None,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[ApplicationVersionRecord], int]:
+        stmt = select(ApplicationVersionRecord).where(
+            ApplicationVersionRecord.application_id == application_id
+        )
+        if visible_id is not None:
+            stmt = stmt.where(ApplicationVersionRecord.id == visible_id)
+        if version_type:
+            stmt = stmt.where(ApplicationVersionRecord.version_type == version_type)
+        total = await self.db.scalar(select(func.count()).select_from(stmt.subquery()))
+        stmt = stmt.order_by(
+            ApplicationVersionRecord.updated_at.desc(), ApplicationVersionRecord.id.desc()
+        )
+        return list(await self.db.scalars(stmt.offset(offset).limit(limit))), total or 0
+
+    async def bindings(self, version_ids: list[UUID]) -> dict[UUID, list[UUID]]:
+        binding = ApplicationVersionOntologyBindingRecord
+        stmt = (
+            select(binding)
+            .where(binding.application_version_id.in_(version_ids))
+            .order_by(binding.ontology_release_id)
+        )
+        results: dict[UUID, list[UUID]] = {key: [] for key in version_ids}
+        for row in await self.db.scalars(stmt):
+            results[row.application_version_id].append(row.ontology_release_id)
+        return results
+
+    async def binding_ids(self, version_id: UUID) -> list[UUID]:
+        bindings = await self.bindings([version_id])
+        return bindings[version_id]
+
+    async def latest_builds(self, version_ids: list[UUID]) -> dict[UUID, UUID]:
+        stmt = select(ApplicationRuntimeRecord).where(
+            ApplicationRuntimeRecord.application_version_id.in_(version_ids)
+        )
+        return {
+            row.application_version_id: row.latest_build_id for row in await self.db.scalars(stmt)
+        }
+
+    async def save_version(
+        self, version: ApplicationVersionRecord, release_ids: list[UUID]
+    ) -> None:
+        self.db.add(version)
+        await self.db.flush()
+        binding = ApplicationVersionOntologyBindingRecord
+        stmt = (
+            select(binding)
+            .where(binding.application_version_id == version.id)
+            .execution_options(include_deleted=True)
+        )
+        existing = {row.ontology_release_id: row for row in await self.db.scalars(stmt)}
+        selected = set(release_ids)
+        for release_id, row in existing.items():
+            should_delete = release_id not in selected
+            if row.is_deleted != should_delete:
+                row.is_deleted = should_delete
+                row.deleted_at = datetime.now(UTC) if should_delete else None
+        for release_id in selected - existing.keys():
+            self.db.add(binding(application_version_id=version.id, ontology_release_id=release_id))
+        await self.db.flush()
+        await self.db.refresh(version, attribute_names=["updated_at"])
+
+    async def event_by_request(
+        self, application_id: UUID, request_id: UUID
+    ) -> ApplicationReleaseEventRecord | None:
+        event = ApplicationReleaseEventRecord
+        return await self.db.scalar(
+            select(event).where(
+                event.application_id == application_id, event.client_request_id == request_id
+            )
+        )
+
+    async def list_events(
+        self, application_id: UUID, *, offset: int, limit: int
+    ) -> tuple[list[ApplicationReleaseEventRecord], int]:
+        event = ApplicationReleaseEventRecord
+        stmt = select(event).where(event.application_id == application_id)
+        total = await self.db.scalar(select(func.count()).select_from(stmt.subquery()))
+        rows = await self.db.scalars(
+            stmt.order_by(event.created_at.desc(), event.id.desc()).offset(offset).limit(limit)
+        )
+        return list(rows), total or 0
+
+    async def switch_release(
+        self, application: ApplicationRecord, event: ApplicationReleaseEventRecord
+    ) -> None:
+        application.current_version_id = event.to_version_id
+        application.visibility = event.to_visibility
+        self.db.add(event)
+        await self.db.flush()
+        await self.db.refresh(application, attribute_names=["updated_at"])

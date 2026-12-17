@@ -14,6 +14,9 @@ class BuildClaim:
     application_id: UUID
     workspace_id: UUID
     build_id: UUID
-    revision_id: UUID | None
+    application_version_id: UUID
+    edit_sequence: int
+    template_release_id: UUID
+    source_artifact_id: UUID
     token: UUID
     toolchain: dict[str, Any]

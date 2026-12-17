@@ -132,7 +132,9 @@ async def test_follow_emits_stream_ids_and_continues_after_unreadable_entry() ->
 
     events = [
         event
-        async for event in follow_application_build_logs(store, BUILD_ID, START_CURSOR, probe_status)
+        async for event in follow_application_build_logs(
+            store, BUILD_ID, START_CURSOR, probe_status
+        )
     ]
     assert events == [
         {
@@ -161,7 +163,8 @@ async def test_follow_reports_trimmed_logs_and_resumes_from_requested_cursor() -
         return {"status": "running"}
 
     events = [
-        event async for event in follow_application_build_logs(store, BUILD_ID, "10-0", probe_status)
+        event
+        async for event in follow_application_build_logs(store, BUILD_ID, "10-0", probe_status)
     ]
     assert events[0] == {
         "type": "logs_trimmed",
@@ -185,7 +188,9 @@ async def test_terminal_status_without_entry_gets_synthetic_event() -> None:
 
     events = [
         event
-        async for event in follow_application_build_logs(store, BUILD_ID, START_CURSOR, probe_status)
+        async for event in follow_application_build_logs(
+            store, BUILD_ID, START_CURSOR, probe_status
+        )
     ]
     assert events == [
         {
@@ -210,7 +215,10 @@ async def test_worker_log_writes_are_best_effort_and_include_attempt_context(
         application_id=uuid7(),
         workspace_id=uuid7(),
         build_id=BUILD_ID,
-        revision_id=uuid7(),
+        application_version_id=uuid7(),
+        template_release_id=uuid7(),
+        source_artifact_id=uuid7(),
+        edit_sequence=0,
         token=UUID("00000000-0000-0000-0000-000000000001"),
         toolchain={},
     )

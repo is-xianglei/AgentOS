@@ -213,8 +213,8 @@ class TurnConfiguration:
         context_policies = resolved.policies
         if context_kind is not None:
             kind = get_context_kind(context_kind)
-            if kind is not None and kind.tools:
-                tools = tools.with_tools(*kind.tools)
+            if kind is not None:
+                tools = tools.without(*kind.hidden_tools).with_tools(*kind.tools)
                 context_policies = context_policies.with_tools(*kind.tools)
                 context_prompt = kind.prompt_fragment(context_state or {})
         if team_roster is not None:
