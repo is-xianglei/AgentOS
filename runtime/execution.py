@@ -24,6 +24,7 @@ from core.wake import WakeHint
 from database.engine import AsyncSessionLocal
 from database.errors import database_timeout_error
 from harness.app.agent_service import ExecutionHandle
+from harness.app.ports import ModelOutputLimitError, ModelToolArgumentsError
 from runtime.operations.admission import Admitted
 from runtime.operations.interaction import stop_waiting_turn
 from session.models import SessionTurnRecord
@@ -325,9 +326,36 @@ async def _run(
                             exc, (SQLAlchemyError, DatabaseTimeoutError)
                         ):
                             raise
+                        failure_context: dict[str, object] = {
+                            "session_id": execution.session_id,
+                            "turn_id": run_key,
+                        }
+                        if isinstance(exc, ModelToolArgumentsError):
+                            failure_context.update(
+                                {
+                                    "tool_name": exc.tool_name,
+                                    "tool_call_id": exc.tool_call_id,
+                                    "arguments_source": exc.arguments_source,
+                                    "argument_type": exc.argument_type,
+                                    "argument_length": exc.argument_length,
+                                    "error_position": exc.error_position,
+                                }
+                            )
+                        if isinstance(exc, ModelOutputLimitError):
+                            failure_context.update(
+                                {
+                                    "reason": exc.reason,
+                                    "status": exc.status,
+                                    "tool_name": exc.tool_name,
+                                    "tool_call_id": exc.tool_call_id,
+                                    "arguments_source": exc.arguments_source,
+                                    "argument_type": exc.argument_type,
+                                    "argument_length": exc.argument_length,
+                                }
+                            )
                         logger.exception(
                             "处理会话消息失败",
-                            extra={"session_id": execution.session_id, "turn_id": run_key},
+                            extra=failure_context,
                         )
                         # 业务或模型异常时尽量保留已经写入的消息和工具账本。
                         await _stage_turn_failure(db, execution, bus, failure_event(exc))

@@ -1,0 +1,563 @@
+diff --git a/src/routes/chat/Page.vue b/src/routes/chat/Page.vue
+index 4e3637a..7ee1b8c 100644
+--- a/src/routes/chat/Page.vue
++++ b/src/routes/chat/Page.vue
+@@ -247,6 +247,7 @@ function saveKeyboardWidth(event: KeyboardEvent) {
+             :session-id="state.activeSessionId"
+             :version-id="activeSession?.applicationVersionId"
+             :mode="activeSession?.applicationMode ?? 'development'"
++            :pane-visible="effectiveMode !== 'chat' && effectiveMode !== 'graph'"
+             @runtime-updated="setApplicationRuntime"
+             @version-frozen="versionFrozen = true"
+           />
+diff --git a/src/routes/chat/components/application-runtime-workbench/index.module.css b/src/routes/chat/components/application-runtime-workbench/index.module.css
+index d39c574..93363be 100644
+--- a/src/routes/chat/components/application-runtime-workbench/index.module.css
++++ b/src/routes/chat/components/application-runtime-workbench/index.module.css
+@@ -2,7 +2,7 @@
+ .statusbar, .toolbar { display: flex; align-items: center; gap: 8px; min-height: 38px; flex-wrap: wrap; padding: 4px 12px; border-bottom: 1px solid var(--border); }
+ .actions { display: flex; flex-shrink: 0; align-items: center; gap: 4px; margin-left: auto; }
+ .warning { padding: 6px 12px; background: var(--bg-panel); color: var(--status-warning); font-size: var(--fs-xs); }
+-.frame.silent { position: absolute; visibility: hidden; pointer-events: none; }
++.frame.silent { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); width: calc(100% - 20px); height: calc(100% - 20px); visibility: hidden; pointer-events: none; }
+ .frame.compact { max-width: 390px; }
+ .statusbar { background: var(--bg-panel); flex-wrap: nowrap; }
+ .statusbar strong { min-width: 0; }
+diff --git a/src/routes/chat/components/application-runtime-workbench/index.vue b/src/routes/chat/components/application-runtime-workbench/index.vue
+index 0c3e697..5be6e43 100644
+--- a/src/routes/chat/components/application-runtime-workbench/index.vue
++++ b/src/routes/chat/components/application-runtime-workbench/index.vue
+@@ -1,13 +1,15 @@
+ <script setup lang="ts">
+-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
+-import { useEventListener } from '@vueuse/core'
++import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
++import { useDocumentVisibility, useEventListener, useMediaQuery } from '@vueuse/core'
+ import { useApplicationSession } from '@/hooks/use-application-session'
+ import type { CustomWorkbenchApp } from '@/interfaces/app/model'
+ import type { ApplicationBuildLogEvent, ApplicationBuildPhase, ApplicationRuntimeResponse, ApplicationVersion } from '@/interfaces/application/model'
+ import { confirmApplicationPreview, getApplicationRuntime, getApplicationVersion, retryApplicationBuild, streamApplicationBuildLogs } from '@/http/applications'
+ import { getApplicationBootstrap } from '@/http/application-runtime'
+ import type { ApplicationBootstrap } from '@/interfaces/application/runtime'
++import { comparePreviewManifests } from '@/utils/application-preview'
+ import { ApplicationRuntimeHost } from '@/utils/application-runtime'
++import { createUuidV4 } from '@/utils/uuid'
+ import { useWorkbenchAppsStore } from '@/stores/workbench-apps'
+ import CreateAppDialog from '../create-app-dialog/index.vue'
+ import ApplicationVersionsDialog from '../application-versions-dialog/index.vue'
+@@ -20,6 +22,7 @@ const props = defineProps<{
+   sessionId: string
+   versionId?: string
+   mode: 'development' | 'production'
++  paneVisible: boolean
+ }>()
+ const emit = defineEmits<{
+   'runtime-updated': [runtime: ApplicationRuntimeResponse]
+@@ -46,6 +49,13 @@ const bindingsOpen = ref(false)
+ const publish = ref(false)
+ const launching = ref(false)
+ const compact = ref(false)
++const tabVisibility = useDocumentVisibility()
++const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
++const motionAllowed = computed(() => development.value && !frozen.value && props.paneVisible
++  && tabVisibility.value === 'visible' && !reducedMotion.value
++  && import.meta.env.VITE_APPLICATION_PREVIEW_ANIMATION !== '0')
++const preparationTimeoutMs = 150
++const completedBuilds = new Set<string>()
+ let pollTimer: ReturnType<typeof setTimeout> | undefined
+ let logTimer: ReturnType<typeof setTimeout> | undefined
+ let stopLogs: (() => void) | undefined
+@@ -60,6 +70,8 @@ interface PreviewFrame {
+   candidate: boolean
+   sdkReady: boolean
+   rendered: boolean
++  promoting?: boolean
++  animation?: { id: string; controller: AbortController }
+   element?: HTMLIFrameElement
+   host?: ApplicationRuntimeHost
+   timer?: ReturnType<typeof setTimeout>
+@@ -150,8 +162,22 @@ function subscribeLogs(buildId: string) {
+   connect()
+ }
+ 
++function cancelAnimation(frame: PreviewFrame) {
++  const animation = frame.animation
++  if (!animation) return
++  frame.animation = undefined
++  animation.controller.abort()
++  frame.host?.preview.cancel(animation.id)
++}
++
++watch([motionAllowed, compact], ([allowed, compactMode], [, previousCompact]) => {
++  if (allowed && compactMode === previousCompact) return
++  for (const frame of frames.value) cancelAnimation(frame)
++}, { flush: 'sync' })
++
+ function disposeFrame(frame: PreviewFrame) {
+   clearTimeout(frame.timer)
++  cancelAnimation(frame)
+   frame.host?.close()
+   if (applications.runtimeHost === frame.host) applications.runtimeHost = null
+ }
+@@ -164,7 +190,9 @@ function discard(frame: PreviewFrame) {
+ 
+ async function frameFailed(frame: PreviewFrame, reason: string) {
+   if (!frames.value.includes(frame)) return
++  const wasCurrent = visible.value === frame || isCurrentTarget(frame)
+   discard(frame)
++  if (!wasCurrent) return
+   error.value = reason
+   if (!frame.candidate) return
+   try {
+@@ -188,27 +216,90 @@ useEventListener(window, 'message', (event: MessageEvent) => {
+   }
+ })
+ 
++function isCurrentTarget(frame: PreviewFrame) {
++  if (disposed || !frames.value.includes(frame)) return false
++  if (!development.value) return true
++  const desired = runtime.value?.candidate_build_id ?? runtime.value?.active_build_id
++  return !frozen.value && desired === frame.bootstrap.identity.buildId
++}
++
++async function prepareAnimation(previous: PreviewFrame, frame: PreviewFrame) {
++  const from = previous.bootstrap.identity
++  const to = frame.bootstrap.identity
++  const previousHost = previous.host
++  const nextHost = frame.host
++  if (!motionAllowed.value || !previousHost?.preview.supported || !nextHost
++    || completedBuilds.has(to.buildId) || from.applicationId !== to.applicationId
++    || from.applicationVersionId !== to.applicationVersionId || from.sessionId !== to.sessionId
++    || from.editSequence >= to.editSequence) return
++  const animation = { id: createUuidV4(), controller: new AbortController() }
++  frame.animation = animation
++  const signal = AbortSignal.any([animation.controller.signal, AbortSignal.timeout(preparationTimeoutMs)])
++  let prepared = false
++  try {
++    const [before, after] = await Promise.all([
++      previousHost.preview.describe(signal),
++      nextHost.preview.describe(signal),
++    ])
++    if (!before || !after || signal.aborted || !isCurrentTarget(frame) || visible.value !== previous) return
++    const targets = comparePreviewManifests(before, after)
++    if (targets.length) {
++      prepared = await nextHost.preview.prepare(animation.id, after.view, targets, signal)
++        && !signal.aborted && isCurrentTarget(frame) && visible.value === previous
++    }
++  } finally {
++    if (!prepared && frame.animation === animation) cancelAnimation(frame)
++  }
++}
++
+ async function frameReady(frame: PreviewFrame) {
+-  if (!frame.sdkReady || !frame.rendered || !frames.value.includes(frame)) return
++  if (!frame.sdkReady || !frame.rendered || frame.promoting || !frames.value.includes(frame)) return
++  if (!isCurrentTarget(frame)) {
++    discard(frame)
++    return
++  }
++  frame.promoting = true
+   clearTimeout(frame.timer)
++  const previous = visible.value
++  if (previous && previous !== frame) {
++    try {
++      await prepareAnimation(previous, frame)
++    } catch {
++      cancelAnimation(frame)
++    }
++  }
++  if (!isCurrentTarget(frame) || visible.value !== previous) {
++    if (frames.value.includes(frame)) discard(frame)
++    return
++  }
+   if (frame.candidate) {
+     try {
+       const confirmed = await confirmApplicationPreview(props.app.applicationId, frame.bootstrap.identity.buildId, true)
+       if (confirmed.active_build_id !== frame.bootstrap.identity.buildId) throw new Error('此候选预览已失效')
+     } catch (cause) {
++      if (!frames.value.includes(frame)) return
+       discard(frame)
+       error.value = cause instanceof Error ? cause.message : '确认预览失败'
+       return
+     }
+-    if (!frames.value.includes(frame)) return
++    if (!isCurrentTarget(frame) || visible.value !== previous) {
++      if (frames.value.includes(frame)) discard(frame)
++      return
++    }
+     frame.candidate = false
+   }
+-  // 新构建完成 SDK 握手与服务端确认后，才替换上一份可用预览。
+-  const previous = visible.value
++  // 先切换可见帧，再让已准备的 iframe 启动动画。
+   if (previous && previous !== frame) discard(previous)
+   visible.value = frame
++  completedBuilds.add(frame.bootstrap.identity.buildId)
+   applications.runtimeHost = frame.host ?? null
+-  if (development.value && !frozen.value) void loadRuntime()
++  const animation = frame.animation
++  if (animation) {
++    await nextTick()
++    if (visible.value !== frame || frame.animation !== animation || !motionAllowed.value
++      || !frame.host?.preview.play(animation.id)) cancelAnimation(frame)
++  }
++  if (visible.value === frame && development.value && !frozen.value) void loadRuntime()
+ }
+ 
+ function bindFrame(element: unknown, frame: PreviewFrame) {
+@@ -233,6 +324,12 @@ function connectFrame(event: Event, frame: PreviewFrame) {
+     },
+     error: (reason) => void frameFailed(frame, reason),
+     commandError: (reason) => { error.value = reason },
++    previewFinished: (planId) => {
++      if (frame.animation?.id === planId) {
++        frame.animation.controller.abort()
++        frame.animation = undefined
++      }
++    },
+   })
+ }
+ 
+diff --git a/src/utils/application-preview.test.ts b/src/utils/application-preview.test.ts
+new file mode 100644
+index 0000000..1f9452d
+--- /dev/null
++++ b/src/utils/application-preview.test.ts
+@@ -0,0 +1,81 @@
++import { describe, expect, it, vi } from 'vitest'
++import { ApplicationPreviewChannel, comparePreviewManifests, readPreviewManifest } from './application-preview'
++import { createUuidV4 } from './uuid'
++
++const before = { view: 'orders', regions: [
++  { id: 'orders.title', revision: 1 },
++  { id: 'orders.filters', revision: 1 },
++  { id: 'orders.summary', revision: 1 },
++] }
++const after = { view: 'orders', regions: [
++  { id: 'orders.title', revision: 2 },
++  { id: 'orders.filters', revision: 1 },
++  { id: 'orders.trend', revision: 1 },
++] }
++
++describe('应用预览区域差异', () => {
++  it('按候选页面顺序安排修改和新增的区域', () => {
++    expect(comparePreviewManifests(before, after)).toEqual([
++      { id: 'orders.title', revision: 2, effect: 'highlight' },
++      { id: 'orders.trend', revision: 1, effect: 'reveal' },
++    ])
++    expect(comparePreviewManifests(before, before)).toEqual([])
++    expect(comparePreviewManifests(before, { ...after, view: 'order-detail' })).toEqual([])
++    expect(comparePreviewManifests({ view: 'orders', regions: [] }, after))
++      .toEqual(after.regions.map((region) => ({ ...region, effect: 'reveal' })))
++  })
++
++  it('接受脚手架空清单并丢弃非法清单', () => {
++    expect(readPreviewManifest({ view: 'orders', regions: [] })).toEqual({ view: 'orders', regions: [] })
++    expect(readPreviewManifest({ manifest: null })).toBeUndefined()
++    expect(readPreviewManifest({ view: 'orders', regions: [...after.regions, after.regions[0]] })).toBeUndefined()
++    expect(readPreviewManifest({ view: 'orders', regions: [{ id: 'title', revision: -1 }] })).toBeUndefined()
++    expect(readPreviewManifest({ view: 'orders script', regions: [] })).toBeUndefined()
++  })
++})
++
++describe('应用预览动画通道', () => {
++  it('在能力声明后请求清单并只接收匹配计划的回应', async () => {
++    const send = vi.fn<(data: Record<string, unknown>) => void>()
++    const finished = vi.fn()
++    const channel = new ApplicationPreviewChannel(send, finished)
++    const signal = new AbortController().signal
++    const result = channel.describe(signal)
++    expect(send).not.toHaveBeenCalled()
++    channel.receive({ kind: 'preview:hello', animationVersion: 1 })
++    await Promise.resolve()
++    const describe = send.mock.calls[0]![0]
++    expect(describe.kind).toBe('preview:describe')
++    channel.receive({ kind: 'preview:manifest', requestId: createUuidV4() })
++    channel.receive({ kind: 'preview:manifest', requestId: describe.requestId, ...after })
++    await expect(result).resolves.toEqual(after)
++    const planId = createUuidV4()
++    const targets = comparePreviewManifests(before, after)
++    const prepared = channel.prepare(planId, after.view, targets, signal)
++    expect(send).toHaveBeenLastCalledWith({ kind: 'preview:prepare', planId, view: after.view, targets })
++    channel.receive({ kind: 'preview:prepared', planId, targetIds: ['orders.trend'] })
++    await expect(prepared).resolves.toBe(true)
++    expect(channel.play(planId)).toBe(true)
++    expect(send).toHaveBeenLastCalledWith({ kind: 'preview:play', planId })
++    channel.receive({ kind: 'preview:finished', planId, status: 'completed' })
++    expect(finished).toHaveBeenCalledExactlyOnceWith(planId)
++  })
++
++  it('超时、关闭和旧模板都不会阻止应用预览', async () => {
++    const send = vi.fn<(data: Record<string, unknown>) => void>()
++    const legacyChannel = new ApplicationPreviewChannel(send)
++    const timeout = new AbortController()
++    const unavailable = legacyChannel.describe(timeout.signal)
++    timeout.abort()
++    await expect(unavailable).resolves.toBeUndefined()
++    expect(send).not.toHaveBeenCalled()
++    const channel = new ApplicationPreviewChannel(send)
++    channel.receive({ kind: 'preview:hello', animationVersion: 1 })
++    const pending = channel.describe(new AbortController().signal)
++    channel.close()
++    await expect(pending).resolves.toBeUndefined()
++    const { requestId } = send.mock.calls[0]![0]
++    channel.receive({ kind: 'preview:manifest', requestId, ...after })
++    expect(channel.play(createUuidV4())).toBe(false)
++  })
++})
+diff --git a/src/utils/application-preview.ts b/src/utils/application-preview.ts
+new file mode 100644
+index 0000000..30945e8
+--- /dev/null
++++ b/src/utils/application-preview.ts
+@@ -0,0 +1,156 @@
++import { createUuidV4, isUuid } from './uuid'
++
++export interface PreviewRegion {
++  id: string
++  revision: number
++}
++
++export interface PreviewManifest {
++  view: string
++  regions: PreviewRegion[]
++}
++
++export interface PreviewTarget extends PreviewRegion {
++  effect: 'reveal' | 'highlight'
++}
++
++export const previewMessageLimit = 16 * 1024
++const regionLimit = 64
++const playbackLimit = 4
++const identifier = /^[A-Za-z0-9._-]{1,64}$/
++
++function isIdentifier(value: unknown): value is string {
++  return typeof value === 'string' && identifier.test(value)
++}
++
++export function readPreviewManifest(value: Record<string, unknown>): PreviewManifest | undefined {
++  const { view, regions } = value
++  if (!isIdentifier(view) || !Array.isArray(regions) || regions.length > regionLimit) return
++  const ids = new Set<string>()
++  const validated: PreviewRegion[] = []
++  for (const region of regions) {
++    if (region === null || typeof region !== 'object' || Array.isArray(region)) return
++    const { id, revision } = region as Record<string, unknown>
++    if (!isIdentifier(id) || ids.has(id) || typeof revision !== 'number'
++      || !Number.isSafeInteger(revision) || revision < 1) return
++    ids.add(id)
++    validated.push({ id, revision })
++  }
++  return { view, regions: validated }
++}
++
++export function comparePreviewManifests(previous: PreviewManifest, next: PreviewManifest): PreviewTarget[] {
++  if (previous.view !== next.view) return []
++  const revisions = new Map(previous.regions.map(({ id, revision }) => [id, revision]))
++  const targets: PreviewTarget[] = []
++  for (const region of next.regions) {
++    const before = revisions.get(region.id)
++    if (before === region.revision) continue
++    targets.push({ ...region, effect: before === undefined ? 'reveal' : 'highlight' })
++  }
++  // iframe 知道目标的实际位置，收到完整差异后再选出视口内最多四个区块。
++  return targets
++}
++
++type ReplyKind = 'preview:manifest' | 'preview:prepared'
++type Reply = Record<string, unknown> | undefined
++
++/** 动画请求仅使用当前 iframe 的专用端口。超时或断开时由调用方直接展示预览。 */
++export class ApplicationPreviewChannel {
++  private readonly lifetime = new AbortController()
++  private readonly hello = new EventTarget()
++  private readonly pending = new Map<string, { kind: ReplyKind; finish: (reply?: Reply) => void }>()
++  private readonly send: (message: Record<string, unknown>) => void
++  private readonly finished?: (planId: string) => void
++  supported = false
++
++  constructor(send: (message: Record<string, unknown>) => void, finished?: (planId: string) => void) {
++    this.send = send
++    this.finished = finished
++  }
++
++  receive(data: Record<string, unknown>) {
++    if (this.lifetime.signal.aborted) return
++    if (data.kind === 'preview:hello' && data.animationVersion === 1) {
++      this.supported = true
++      this.hello.dispatchEvent(new Event('supported'))
++    } else if (data.kind === 'preview:finished' && isUuid(data.planId)
++      && (data.status === 'completed' || data.status === 'cancelled' || data.status === 'skipped')) {
++      this.finished?.(data.planId)
++    } else if (data.kind === 'preview:manifest' || data.kind === 'preview:prepared') {
++      const id = data.kind === 'preview:manifest' ? data.requestId : data.planId
++      if (!isUuid(id)) return
++      const request = this.pending.get(id)
++      if (request?.kind === data.kind) request.finish(data)
++    }
++  }
++
++  async describe(signal: AbortSignal): Promise<PreviewManifest | undefined> {
++    const requestSignal = AbortSignal.any([signal, this.lifetime.signal])
++    // SDK 在收到 runtime:init 后声明动画能力，可能晚于 Console 的握手回调。
++    if (!this.supported && !requestSignal.aborted) {
++      await new Promise<void>((resolve) => {
++        const finish = () => {
++          this.hello.removeEventListener('supported', finish)
++          requestSignal.removeEventListener('abort', finish)
++          resolve()
++        }
++        this.hello.addEventListener('supported', finish)
++        requestSignal.addEventListener('abort', finish, { once: true })
++      })
++    }
++    const requestId = createUuidV4()
++    const message = { kind: 'preview:describe', requestId }
++    const reply = await this.request('preview:manifest', requestId, message, requestSignal)
++    return reply ? readPreviewManifest(reply) : undefined
++  }
++
++  async prepare(planId: string, view: string, targets: PreviewTarget[], signal: AbortSignal): Promise<boolean> {
++    const requestSignal = AbortSignal.any([signal, this.lifetime.signal])
++    const message = { kind: 'preview:prepare', planId, view, targets }
++    const reply = await this.request('preview:prepared', planId, message, requestSignal)
++    const targetIds = reply?.targetIds
++    if (!Array.isArray(targetIds) || !targetIds.length || targetIds.length > playbackLimit) return false
++    const requestedIds = new Set(targets.map((target) => target.id))
++    return new Set(targetIds).size === targetIds.length
++      && targetIds.every((id) => typeof id === 'string' && requestedIds.has(id))
++  }
++
++  play(planId: string) {
++    return this.post({ kind: 'preview:play', planId })
++  }
++
++  cancel(planId: string) {
++    this.post({ kind: 'preview:cancel', planId })
++  }
++
++  close() {
++    this.supported = false
++    this.lifetime.abort()
++  }
++
++  private post(message: Record<string, unknown>): boolean {
++    if (!this.supported || this.lifetime.signal.aborted) return false
++    try {
++      this.send(message)
++      return true
++    } catch {
++      return false
++    }
++  }
++
++  private request(kind: ReplyKind, id: string, message: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
++    if (signal.aborted || !this.supported) return Promise.resolve(undefined)
++    return new Promise<Reply>((resolve) => {
++      const abort = () => finish()
++      const finish = (reply?: Reply) => {
++        signal.removeEventListener('abort', abort)
++        this.pending.delete(id)
++        resolve(reply)
++      }
++      this.pending.set(id, { kind, finish })
++      signal.addEventListener('abort', abort, { once: true })
++      if (!this.post(message)) finish()
++    })
++  }
++}
+diff --git a/src/utils/application-runtime.test.ts b/src/utils/application-runtime.test.ts
+index e5a7345..fc6a951 100644
+--- a/src/utils/application-runtime.test.ts
++++ b/src/utils/application-runtime.test.ts
+@@ -77,6 +77,27 @@ describe('应用页面运行协议', () => {
+     }
+   })
+ 
++  it('动画使用已握手的专用端口，未知的动画协议不影响运行', async () => {
++    const { host, port, handlers, next, send, nonce } = connect()
++    try {
++      send({ kind: 'preview:hello', animationVersion: 1 })
++      send({ kind: 'ready', nonce })
++      await next()
++      expect(host.preview.supported).toBe(false)
++      const pending = host.preview.describe(AbortSignal.timeout(1000))
++      send({ kind: 'preview:hello', protocolVersion: 2, animationVersion: 1 })
++      send({ kind: 'preview:hello', animationVersion: 1 })
++      const { kind, requestId } = await next()
++      expect(kind).toBe('preview:describe')
++      send({ kind: 'preview:manifest', requestId, view: 'main', regions: [] })
++      await expect(pending).resolves.toEqual({ view: 'main', regions: [] })
++      expect(handlers.error).not.toHaveBeenCalled()
++    } finally {
++      host.close()
++      port.close()
++    }
++  })
++
+   it('命令绑定页面实例，重放只重发回执，状态过期时拒绝执行', async () => {
+     const { host, port, next, send, nonce } = connect()
+     const fetch = vi.fn(async () => Response.json({ data: {}, error: null }))
+diff --git a/src/utils/application-runtime.ts b/src/utils/application-runtime.ts
+index b543153..aa07992 100644
+--- a/src/utils/application-runtime.ts
++++ b/src/utils/application-runtime.ts
+@@ -7,6 +7,7 @@ import type {
+   ApplicationPageContext,
+   ApplicationRuntimeIdentity,
+ } from '@/interfaces/application/runtime'
++import { ApplicationPreviewChannel, previewMessageLimit } from './application-preview'
+ import { createUuidV4, isUuid } from './uuid'
+ 
+ const protocolVersion = 1
+@@ -38,6 +39,7 @@ interface HostHandlers {
+   ready: () => void
+   error: (message: string) => void
+   commandError: (message: string) => void
++  previewFinished?: (planId: string) => void
+ }
+ 
+ type FinishCommand = (handled: boolean, error?: string) => void
+@@ -45,6 +47,7 @@ type FinishCommand = (handled: boolean, error?: string) => void
+ /** 一个页面实例独占一个端口。只有当前呈现的页面会被工作台用于发言和命令。 */
+ export class ApplicationRuntimeHost {
+   readonly identity: ApplicationRuntimeIdentity
++  readonly preview: ApplicationPreviewChannel
+   private readonly capabilities: ApplicationBootstrap['capabilities']
+   private readonly handlers: HostHandlers
+   private readonly port: MessagePort
+@@ -70,6 +73,10 @@ export class ApplicationRuntimeHost {
+     }
+     const channel = new MessageChannel()
+     this.port = channel.port1
++    this.preview = new ApplicationPreviewChannel(
++      (message) => this.port.postMessage({ protocolVersion, ...message }),
++      handlers.previewFinished,
++    )
+     this.port.onmessage = (event) => this.receive(event.data)
+     this.port.onmessageerror = () => this.handlers.error('应用运行消息格式有误')
+     // sandbox 产生不透明源。只向对应 iframe.contentWindow 移交专用端口，不在全局窗口收发业务数据。
+@@ -82,7 +89,13 @@ export class ApplicationRuntimeHost {
+   }
+ 
+   private receive(data: unknown) {
+-    if (this.controller.signal.aborted || !record(data) || !validJson(data) || !validSize(data, 4 * 1024 * 1024)) return
++    if (this.controller.signal.aborted || !record(data)) return
++    if (typeof data.kind === 'string' && data.kind.startsWith('preview:')) {
++      if (this.ready && this.identity.mode === 'development' && data.protocolVersion === protocolVersion
++        && validJson(data) && validSize(data, previewMessageLimit)) this.preview.receive(data)
++      return
++    }
++    if (!validJson(data) || !validSize(data, 4 * 1024 * 1024)) return
+     if (data.protocolVersion !== protocolVersion) {
+       this.handlers.error('应用运行协议版本不兼容')
+       return
+@@ -207,6 +220,7 @@ export class ApplicationRuntimeHost {
+   close() {
+     if (this.controller.signal.aborted) return
+     this.ready = false
++    this.preview.close()
+     this.controller.abort()
+     for (const finish of this.pending.values()) finish(false, '应用页面已关闭')
+     this.commands.clear()

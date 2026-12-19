@@ -3,12 +3,14 @@
 模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作，交回值对象；签发与校验 JWT 在动作层 auth/actions.py。
 """
 
+import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from auth.repository import RefreshSessionRepository
 from auth.schemas import LoginRequest, RegisterRequest, UserInfo
 from core.errors import AgentException
 from core.passwords import hash_password, needs_password_rehash, verify_password
@@ -230,3 +232,69 @@ async def authenticate(db: AsyncSession, user_id: UUID) -> AuthenticatedUser:
         is_platform_admin=user.is_platform_admin,
         profile=UserResponse.model_validate(user),
     )
+
+
+# ---------- Refresh Token 会话：摘要落库、轮换与撤销 ----------
+
+
+def refresh_token_hash(token: str) -> str:
+    """计算 Refresh Token 的 SHA-256 摘要，数据库不保存原始令牌。"""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+async def create_refresh_session(
+    db: AsyncSession,
+    *,
+    token: str,
+    user_id: UUID,
+    workspace_id: UUID | None,
+    expires_at: datetime,
+) -> None:
+    """为新签发的 Refresh Token 建立会话记录。"""
+    await RefreshSessionRepository(db).add(
+        user_id=user_id,
+        workspace_id=workspace_id,
+        token_hash=refresh_token_hash(token),
+        expires_at=expires_at,
+    )
+
+
+async def rotate_refresh_session(
+    db: AsyncSession,
+    *,
+    previous_token: str,
+    replacement_token: str,
+    user_id: UUID,
+    previous_workspace_id: UUID | None,
+    workspace_id: UUID | None,
+    expires_at: datetime,
+) -> None:
+    """校验并轮换 Refresh Token；旧会话在同一事务内立即失效。"""
+    repository = RefreshSessionRepository(db)
+    previous = await repository.get_by_token_hash(
+        refresh_token_hash(previous_token),
+        for_update=True,
+    )
+    if previous is None:
+        raise AgentException.message("无效的 Refresh Token", status_code=401)
+    now = datetime.now(UTC)
+    if previous.revoked_at is not None:
+        raise AgentException.message("Refresh Token 已失效", status_code=401)
+    if previous.expires_at <= now:
+        raise AgentException.message("Refresh Token 已过期", status_code=401)
+    if previous.user_id != user_id or previous.workspace_id != previous_workspace_id:
+        raise AgentException.message("无效的 Refresh Token", status_code=401)
+
+    replacement = await repository.add(
+        user_id=user_id,
+        workspace_id=workspace_id,
+        token_hash=refresh_token_hash(replacement_token),
+        expires_at=expires_at,
+    )
+    await repository.revoke(previous, replaced_by_id=replacement.id)
+
+
+async def revoke_refresh_session(db: AsyncSession, token: str) -> bool:
+    """撤销指定 Refresh Token；登出时找不到旧会话也按幂等成功处理。"""
+    token_hash = refresh_token_hash(token)
+    return await RefreshSessionRepository(db).revoke_by_token_hash(token_hash)

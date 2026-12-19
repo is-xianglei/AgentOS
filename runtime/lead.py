@@ -29,6 +29,7 @@ from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
     ModelConnectionError,
+    ModelOutputLimitError,
     ModelStatusError,
     ModelToolArgumentsError,
     ToolCallReviewer,
@@ -71,6 +72,7 @@ from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
+
 def turn_failure_info(exc: Exception) -> ErrorInfo:
     """主循环失败时推给客户端的错误信息。
 
@@ -86,6 +88,13 @@ def turn_failure_info(exc: Exception) -> ErrorInfo:
         return ErrorInfo(
             code="TURN_FAILED",
             message="模型连续返回无效的工具参数，请从当前会话继续",
+            retriable=True,
+            fatal=True,
+        )
+    if isinstance(exc, ModelOutputLimitError):
+        return ErrorInfo(
+            code="TURN_FAILED",
+            message="模型连续达到输出上限，工具未执行，请缩短任务后继续",
             retriable=True,
             fatal=True,
         )

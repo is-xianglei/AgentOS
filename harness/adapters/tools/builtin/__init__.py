@@ -36,6 +36,11 @@ from harness.adapters.tools.builtin.ontology import (
     OntologySemanticWriteTool,
     OntologySentinelTool,
 )
+from harness.adapters.tools.builtin.mapping import (
+    ApplyMappingPatchTool,
+    MappingContextTool,
+    SuggestMappingConnectionsTool,
+)
 from ontology.exploration.tools import (
     GetCanvasElementsTool,
     RaiseQuestionsTool,
@@ -72,6 +77,10 @@ __all__ = [
     "OntologyRunActionTool",
     "OntologySentinelTool",
     "OntologySemanticWriteTool",
+    # 数据映射工具（对象字段映射建议与经确认的草稿补丁）
+    "MappingContextTool",
+    "SuggestMappingConnectionsTool",
+    "ApplyMappingPatchTool",
     # 业务澄清工具（只在带 active 业务澄清上下文的会话里可见）
     "GetCanvasElementsTool",
     "UpsertElementsTool",

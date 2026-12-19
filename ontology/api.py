@@ -11,6 +11,7 @@ from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.config import settings
 from core.responses import ApiResponse, ok
 from ontology import actions as ontology_actions
+from ontology.mapping_suggestions import api as mapping_suggestions_api
 from ontology import service as ontology_scripts
 from ontology import trial as trial_scripts
 from ontology import workspace as workspace_scripts
@@ -45,6 +46,7 @@ from ontology_runtime import service as runtime_scripts
 
 router = APIRouter()
 domain_router = APIRouter()
+router.include_router(mapping_suggestions_api.router)
 
 
 class PromoteRequest(BaseModel):

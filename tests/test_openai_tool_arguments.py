@@ -8,11 +8,11 @@ from openai import AsyncOpenAI
 
 from core.errors import AgentException
 from harness.adapters.models.openai_client import OpenAIClient, _OpenAIResponsesAdapter
-from harness.app.ports import ModelEventKind, ModelToolArgumentsError
+from harness.app.ports import ModelEventKind, ModelOutputLimitError, ModelToolArgumentsError
 
 
 def _tool_item(
-    arguments: str | None,
+    arguments: Any,
     *,
     call_id: str = "call-1",
     status: str = "completed",
@@ -83,6 +83,75 @@ def test_responses_accepts_explicit_empty_arguments_for_declared_parameterless_t
 
     assert events[-1].tool is not None
     assert events[-1].tool.input == {}
+
+
+def test_responses_accepts_terminal_object_arguments_from_compatible_endpoint() -> None:
+    adapter = _OpenAIResponsesAdapter()
+    terminal = {
+        "type": "response.completed",
+        "response": {
+            "output": [
+                _tool_item(
+                    {"kind": "objects", "options": {"enabled": True}},
+                )
+            ]
+        },
+    }
+
+    events = adapter.adapt(terminal)
+
+    assert events[-1].tool is not None
+    assert events[-1].tool.input == {
+        "kind": "objects",
+        "options": {"enabled": True},
+    }
+
+
+def test_responses_copies_terminal_object_arguments() -> None:
+    arguments = {"items": [{"name": "before"}]}
+    adapter = _OpenAIResponsesAdapter()
+    terminal = {
+        "type": "response.completed",
+        "response": {"output": [_tool_item(arguments)]},
+    }
+
+    events = adapter.adapt(terminal)
+    arguments["items"][0]["name"] = "after"
+
+    assert events[-1].tool is not None
+    assert events[-1].tool.input == {"items": [{"name": "before"}]}
+
+
+@pytest.mark.parametrize("arguments", [["item"], 42, None])
+def test_responses_rejects_non_object_terminal_arguments(arguments: Any) -> None:
+    adapter = _OpenAIResponsesAdapter()
+    terminal_item = _tool_item(arguments)
+    if arguments is None:
+        terminal_item["arguments"] = None
+    terminal = {"type": "response.completed", "response": {"output": [terminal_item]}}
+
+    with pytest.raises(ModelToolArgumentsError) as captured:
+        adapter.adapt(terminal)
+
+    assert captured.value.arguments_source == "response.completed"
+    assert captured.value.argument_type == type(arguments).__name__
+
+
+@pytest.mark.parametrize("arguments", [{"value": float("nan")}, {"value": float("inf")}])
+def test_responses_rejects_non_finite_values_in_terminal_object_arguments(
+    arguments: dict[str, Any],
+) -> None:
+    adapter = _OpenAIResponsesAdapter()
+    terminal = {
+        "type": "response.completed",
+        "response": {"output": [_tool_item(arguments)]},
+    }
+
+    with pytest.raises(ModelToolArgumentsError) as captured:
+        adapter.adapt(terminal)
+
+    assert captured.value.arguments_source == "response.completed"
+    assert captured.value.argument_type == "dict"
 
 
 def test_responses_rejects_empty_arguments_for_tool_with_parameters() -> None:
@@ -267,7 +336,8 @@ def test_incomplete_responses_report_fatal_without_executing_tools(
         },
     }
 
-    with pytest.raises(AgentException, match=message):
+    expected_exception = AgentException if reason == "content_filter" else ModelOutputLimitError
+    with pytest.raises(expected_exception, match=message):
         adapter.adapt(terminal)
 
     assert adapter.finalize() == []

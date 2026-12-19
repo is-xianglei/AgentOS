@@ -111,7 +111,7 @@ class SessionRenameRequest(_StrictRequest):
 
 
 class SessionBatchDeleteRequest(_StrictRequest):
-    ids: list[UUID] = Field(min_length=1, description="待删除的会话ID列表")
+    ids: list[UUID] = Field(min_length=1, description="待删除的会话 ID，单个会话也用数组提交")
 
 
 class SessionDeleteResult(BaseModel):

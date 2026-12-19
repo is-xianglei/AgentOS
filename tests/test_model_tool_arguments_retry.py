@@ -13,7 +13,9 @@ from core.run_events import START_CURSOR, LocalRunEventStore
 from core.run_state import TurnState, restore
 from harness.app.loop import LoopExit, LoopPolicy, LoopRound, ModelRequest, StepResult, run_react_loop
 from harness.app.ports import (
+    Effort,
     ModelEventKind,
+    ModelOutputLimitError,
     ModelSettings,
     ModelStreamEvent,
     ModelToolArgumentsError,
@@ -65,6 +67,50 @@ class _Responses:
                 argument_length=20,
             )
         call = ToolCall("valid", "upsert_elements", {"kind": "objects"})
+        yield ModelStreamEvent(
+            kind=ModelEventKind.TOOL_USE,
+            block_ref=1,
+            tool=ToolInfo(id=call.id, name=call.tool_name, input=call.arguments),
+        )
+        yield ModelStreamEvent(
+            kind=ModelEventKind.TURN_RESULT,
+            result=ModelTurnResult(text=text, tool_calls=[call]),
+        )
+
+
+class _OutputLimitResponses:
+    provider = "openai"
+
+    def __init__(self) -> None:
+        self.settings: list[ModelSettings] = []
+        self.contexts: list[Context[None]] = []
+
+    async def stream(
+        self, context: Context[None], settings: ModelSettings,
+    ) -> AsyncIterator[ModelStreamEvent]:
+        self.contexts.append(context)
+        self.settings.append(settings)
+        attempt = len(self.contexts)
+        yield ModelStreamEvent(
+            kind=ModelEventKind.BLOCK_START, block_ref=0, block_type=BlockType.TEXT,
+        )
+        text = "截断输出" if attempt == 1 else "恢复输出"
+        yield ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, block_ref=0, text=text)
+        yield ModelStreamEvent(kind=ModelEventKind.BLOCK_STOP, block_ref=0)
+        yield ModelStreamEvent(
+            kind=ModelEventKind.BLOCK_START, block_ref=1, block_type=BlockType.TOOL_USE,
+        )
+        if attempt == 1:
+            raise ModelOutputLimitError(
+                reason="max_output_tokens",
+                tool_name="upsert_elements",
+                tool_call_id="truncated",
+                arguments_source="response.completed",
+                argument_length=8,
+                argument_type="str",
+                status="incomplete",
+            )
+        call = ToolCall("recovered", "upsert_elements", {"kind": "objects"})
         yield ModelStreamEvent(
             kind=ModelEventKind.TOOL_USE,
             block_ref=1,
@@ -163,6 +209,45 @@ def test_main_step_retries_and_withdraws_only_failed_output(always_invalid: bool
         for snapshot in snapshots:
             assert [block["text"] for block in snapshot["state"]["main"]["blocks"]] == ["已提交内容"]
         assert live_frames[-1]["status"] == status
+
+    asyncio.run(scenario())
+
+
+def test_main_step_retries_output_limit_with_fast_effort() -> None:
+    async def scenario() -> None:
+        session_id, turn_id = uuid4(), uuid4()
+        key = str(turn_id)
+        store = LocalRunEventStore(maxlen=256)
+        bus = RunStreamBus(store, key, _Offsets(), TurnState())
+        await bus.emit(RunEvent.run_started(key, session_id))
+        await bus.emit(StreamEvent.turn_start(MAIN, session_id))
+
+        llm = _OutputLimitResponses()
+        assembler = TurnEventAssembler(MAIN, session_id, turn_id=turn_id)
+        step = AgentStep(llm, assembler, bus.emit, retry_bus=bus, turn_id=turn_id)
+        context = Context[None](
+            instruction=(PromptBlock("业务指令", cache_breakpoint=True),),
+            messages=(UserMessage(text="原请求"),),
+        )
+        policy = _Policy(ModelRequest(context, ModelSettings(model_id="deepseek-flash")))
+
+        assert await run_react_loop(policy, step, max_rounds=1) == "执行完成"
+        assert policy.executed == ["recovered"]
+        assert len(policy.recorded) == 1
+        assert len(llm.settings) == 2
+        assert llm.settings[0].effort is None
+        assert llm.settings[1].effort is Effort.FAST
+        retried_instruction = llm.contexts[1].instruction
+        assert isinstance(retried_instruction, tuple)
+        assert "上一轮在生成工具调用前达到输出上限" in retried_instruction[-1].text
+
+        await bus.close()
+        await bus.write_terminal(RunEvent.run_end(key, "completed"))
+        capture = await store.capture(key)
+        projection = restore(capture.projection, [event for _, event in capture.entries])
+        texts = [block.text for block in projection.main.blocks if block.text]
+        assert texts == ["恢复输出"]
+        assert all(block.closed for block in projection.main.blocks)
 
     asyncio.run(scenario())
 

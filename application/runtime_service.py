@@ -15,6 +15,7 @@ from application.definition import (
     compatible_definition,
 )
 from application.repository import ApplicationRepository
+from application.runtime_versions import SUPPORTED_RUNTIME_SDK_VERSIONS
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
@@ -194,7 +195,7 @@ class ApplicationRuntimeService:
         ):
             raise _expired()
         template = await self.repo.get_template(build.template_release_id)
-        if not template or template.runtime_sdk_version != "1.0.0":
+        if not template or template.runtime_sdk_version not in SUPPORTED_RUNTIME_SDK_VERSIONS:
             raise AgentException.message(
                 "应用运行 SDK 版本不可用",
                 status_code=409,

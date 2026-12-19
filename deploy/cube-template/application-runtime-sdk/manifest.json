@@ -1,6 +1,6 @@
 {
   "name": "@agentos/application-runtime",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "protocolVersion": 1,
-  "entrypoint": "1.0.0/mod.ts"
+  "entrypoint": "1.1.0/mod.ts"
 }

@@ -247,6 +247,8 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":"019b1122-33
 - `GET /api/sessions/{session_id}/active-turn`：查询最新轮次和执行状态（含队友消息触发的自动回合）。
 - `GET /api/sessions/{session_id}/turns/{turn_id}/subscription`：断线重连。先发一帧 `run_snapshot`，再接着推送后续事件。
 - `POST /api/sessions/{session_id}/turns/{turn_id}/cancel`：取消执行中或排队待执行的轮次；已排队的发言不受影响，由后继轮次处理。
+- `POST /api/sessions/batch-delete` 删除一个或多个会话。请求体为 `{"ids":["会话 UUID"]}`，批量删除时在数组中传入多个 ID。
+  重复 ID 只处理一次，任一会话无写权限则整批失败。成功时 `data.deleted` 返回实际删除数量。
 - `POST /api/interactions/sessions/{session_id}/requests/{request_id}/resolve`：提交人工交互的决定。决定记下即返回，
   请求里不执行工具；本进程接着执行，流从新的 `run_started` 跟随到它的 `run_end`。
   同一决定重复提交只生效一次（返回现状），不同决定 409；已决定、还没执行的轮次可以用取消接口停止。

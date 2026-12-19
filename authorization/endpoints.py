@@ -201,6 +201,11 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "promote",
         },
     },
+    "ontology.mapping_suggestions.api": {
+        Permission.ONTOLOGY_READ: {
+            "mapping_suggestions",
+        },
+    },
     "ontology.exploration.api": {
         Permission.ONTOLOGY_WRITE: {
             "create_exploration_session", "create_exploration_document",
@@ -244,7 +249,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
         },
         Permission.SESSION_WRITE: {
             "send_message", "compact_session", "cancel_turn_execution", "batch_delete_sessions",
-            "archive_session", "rename_session", "delete_session", "share_session",
+            "archive_session", "rename_session", "share_session",
         },
     },
     "skill.api": {

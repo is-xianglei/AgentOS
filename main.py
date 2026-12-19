@@ -140,6 +140,7 @@ def create_app() -> FastAPI:
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        allow_credentials=True,
     )
     app.middleware("http")(request_context_middleware)
     app.add_exception_handler(AgentException, agent_error_handler)

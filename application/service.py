@@ -22,6 +22,7 @@ from application.models import (
     ApplicationVersionRecord,
 )
 from application.repository import ApplicationRepository
+from application.runtime_versions import SUPPORTED_RUNTIME_SDK_VERSIONS
 from application.schemas import (
     ApplicationBuildResponse,
     ApplicationCreateRequest,
@@ -724,7 +725,7 @@ class ApplicationService:
         build = await self.repo.get_build(version.application_id, build_id)
         ids = await self.repo.binding_ids(version.id)
         template = await self._template(version.template_release_id)
-        if template.runtime_sdk_version != "1.0.0":
+        if template.runtime_sdk_version not in SUPPORTED_RUNTIME_SDK_VERSIONS:
             raise AgentException.message("当前平台无法加载此 SDK 版本", status_code=409)
         source = await self._source(version.source_artifact_id)
         inputs = _build_inputs(version, template, source, ids)

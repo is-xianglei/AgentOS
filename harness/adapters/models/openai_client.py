@@ -39,6 +39,7 @@ from harness.app.ports import (
     ModelClient,
     ModelConnectionError,
     ModelEventKind,
+    ModelOutputLimitError,
     ModelSettings,
     ModelStatusError,
     ModelStreamEvent,
@@ -137,6 +138,26 @@ def _parse_tool_json_number(number: str) -> float:
     if not isfinite(value):
         raise ValueError("工具参数中的 JSON 数值超出有效范围")
     return value
+
+
+def _normalize_tool_argument_value(value: Any) -> Any:
+    """校验兼容层直接返回的对象，并复制为中立 JSON 值。"""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError("工具参数中的 JSON 数值超出有效范围")
+        return value
+    if isinstance(value, list):
+        return [_normalize_tool_argument_value(item) for item in value]
+    if isinstance(value, dict):
+        normalized: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("工具参数对象的键必须是字符串")
+            normalized[key] = _normalize_tool_argument_value(item)
+        return normalized
+    raise TypeError(f"工具参数包含不支持的 JSON 类型: {type(value).__name__}")
 
 
 @dataclass
@@ -544,9 +565,17 @@ class _OpenAIResponsesAdapter:
             except ModelToolArgumentsError as exc:
                 if not incomplete:
                     raise
-                message = "模型响应未完整生成，工具调用未执行"
                 if reason == "max_output_tokens":
-                    message = "模型输出达到长度上限，工具调用未执行"
+                    raise ModelOutputLimitError(
+                        reason=reason,
+                        tool_name=pending.tool_name,
+                        tool_call_id=pending.tool_id,
+                        arguments_source=exc.arguments_source,
+                        argument_length=exc.argument_length,
+                        argument_type=exc.argument_type,
+                        status=pending.status,
+                    ) from exc
+                message = "模型响应未完整生成，工具调用未执行"
                 raise AgentException.message(message) from exc
             call = ToolCall(id=pending.tool_id, tool_name=pending.tool_name, arguments=tool_input)
             tool_calls.append((pending, call))
@@ -651,7 +680,7 @@ class _OpenAIResponsesAdapter:
             complete_item = pending.status == "completed"
         else:
             complete_item = pending.status not in {"in_progress", "incomplete"}
-        parse_error: ValueError | RecursionError | None = None
+        parse_error: TypeError | ValueError | RecursionError | None = None
         if complete_item and isinstance(arguments, str):
             # 兼容无参数工具的空串，仍要求明确完成且各事件都没有参数内容。
             if (
@@ -676,14 +705,28 @@ class _OpenAIResponsesAdapter:
             else:
                 if isinstance(value, dict):
                     return value
+        elif complete_item and isinstance(arguments, dict):
+            try:
+                value = _normalize_tool_argument_value(arguments)
+            except (TypeError, ValueError, RecursionError) as exc:
+                parse_error = exc
+            else:
+                if isinstance(value, dict):
+                    return value
 
         error_position = parse_error.pos if isinstance(parse_error, json.JSONDecodeError) else None
+        argument_type = (
+            "missing"
+            if arguments is _MISSING_TOOL_ARGUMENTS
+            else type(arguments).__name__
+        )
         raise ModelToolArgumentsError(
             tool_name=pending.tool_name,
             tool_call_id=pending.tool_id,
             arguments_source=source,
             error_position=error_position,
             argument_length=len(arguments) if isinstance(arguments, str) else 0,
+            argument_type=argument_type,
         ) from parse_error
 
 

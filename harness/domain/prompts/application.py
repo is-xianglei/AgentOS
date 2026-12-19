@@ -38,6 +38,15 @@ _DEVELOPMENT_SDK = (
     "组件卸载时调用注册返回的注销函数，异步回调检查组件仍已挂载。"
 )
 
+_DEVELOPMENT_PREVIEW = (
+    "为每个视图根节点声明稳定的 data-agentos-preview-view，单页应用沿用模板的 main。"
+    "为标题、筛选、图表、表格等独立显示区域声明 data-agentos-preview-id 和"
+    " data-agentos-preview-revision。选用稳定的业务 ID，同一视图内唯一，区域之间不要嵌套。"
+    "新增区域从版本 1 开始。调整区域文案、结构、样式或组件行为时保留 ID，并递增该区域的版本。"
+    "共用样式变化时只递增实际受影响的区域。保持其他区域版本不变。"
+    "列表数据、筛选结果和加载状态变化时不要更新版本。异步区域在首屏保留带标记的容器。"
+)
+
 
 def render_application_runtime(state: Mapping[str, Any]) -> str:
     """页面状态属于每条发言，由工具按源输入 ID 读取。"""
@@ -69,6 +78,6 @@ def render_application_development(state: Mapping[str, Any]) -> str:
         "最多尝试自动修复 3 次。遇到基础设施故障或相同诊断重复出现时说明原因。"
         "构建成功后说明检查和打包已通过，预览由工作台连接。"
         "发布由用户操作。"
-        f"\n{_DEVELOPMENT_SDK}\n"
+        f"\n{_DEVELOPMENT_SDK}\n{_DEVELOPMENT_PREVIEW}\n"
         f"预览仅支持读取业务数据和发送页面命令。用户要求操作当前预览时，{_PAGE_OPERATIONS}"
     )

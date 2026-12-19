@@ -19,23 +19,16 @@ class LoginRequest(BaseModel):
 
 
 class TokenResponse(BaseModel):
-    """Token 响应"""
+    """Access Token 响应；Refresh Token 仅通过 HttpOnly Cookie 传递。"""
     access_token: str = Field(description="访问令牌")
-    refresh_token: str = Field(description="刷新令牌")
     token_type: str = Field(default="bearer", description="令牌类型")
 
 
-class RefreshTokenRequest(BaseModel):
-    """刷新 Token 请求"""
-    refresh_token: str = Field(description="刷新令牌")
-
-
 class AuthResponse(BaseModel):
-    """认证响应（包含用户信息和 Token）"""
+    """认证响应；Refresh Token 仅通过 HttpOnly Cookie 传递。"""
     user: "UserInfo"
     workspace_id: UUID | None = Field(default=None, description="当前工作区ID")
     access_token: str = Field(description="访问令牌")
-    refresh_token: str = Field(description="刷新令牌")
     token_type: str = Field(default="bearer", description="令牌类型")
 
 

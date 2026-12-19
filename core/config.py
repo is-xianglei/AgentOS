@@ -1,6 +1,7 @@
 """全局配置:Settings 从 .env 与环境变量加载 AGENTOS_ 前缀的配置,导入时即完成校验。"""
 
 from pathlib import Path
+from typing import Literal
 
 from minio.helpers import check_bucket_name
 from pydantic import EmailStr, Field, field_validator, model_validator
@@ -308,6 +309,14 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 15
     jwt_refresh_token_expire_days: int = 7
+    jwt_refresh_cookie_name: str = Field(
+        default="agentos_refresh_token",
+        min_length=1,
+        max_length=128,
+    )
+    jwt_refresh_cookie_secure: bool = True
+    jwt_refresh_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    jwt_refresh_cookie_path: str = "/api/auth"
 
     @field_validator("jwt_secret_key")
     @classmethod
@@ -316,6 +325,18 @@ class Settings(BaseSettings):
         if len(value.encode("utf-8")) < 32:
             raise ValueError("JWT 密钥至少需要 32 字节，请使用安全随机值")
         return value
+
+    @model_validator(mode="after")
+    def _check_refresh_cookie(self) -> "Settings":
+        """Refresh Token Cookie 使用跨站模式时必须启用 Secure，并限制作用路径。"""
+        if self.jwt_refresh_cookie_samesite == "none" and not self.jwt_refresh_cookie_secure:
+            raise ValueError(
+                "AGENTOS_JWT_REFRESH_COOKIE_SAMESITE=none 时必须启用 "
+                "AGENTOS_JWT_REFRESH_COOKIE_SECURE=true"
+            )
+        if not self.jwt_refresh_cookie_path.startswith("/"):
+            raise ValueError("AGENTOS_JWT_REFRESH_COOKIE_PATH 必须以 / 开头")
+        return self
 
     @field_validator("anthropic_timeout_seconds", "openai_timeout_seconds", mode="before")
     @classmethod

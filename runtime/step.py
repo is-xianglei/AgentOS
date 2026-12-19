@@ -10,10 +10,16 @@ from uuid import UUID
 from core.context_usage import ContextCapacity, ContextWindow
 from core.event_bus import RunBus
 from harness.app.loop import StepResult
-from harness.app.ports import ModelClient, ModelSettings, ModelToolArgumentsError
+from harness.app.ports import (
+    Effort,
+    ModelClient,
+    ModelOutputLimitError,
+    ModelSettings,
+    ModelToolArgumentsError,
+)
 from harness.domain.context import Context, PromptBlock, estimate_context_input
 from harness.domain.messages import AssistantMessage
-from harness.domain.prompts.model_retry import INVALID_TOOL_ARGUMENTS
+from harness.domain.prompts.model_retry import INVALID_TOOL_ARGUMENTS, OUTPUT_LIMIT_RETRY
 from runtime.stream_assembler import TurnEventAssembler
 
 logger = logging.getLogger(__name__)
@@ -49,6 +55,38 @@ class AgentStep:
         while True:
             try:
                 return await self._generate(context, settings)
+            except ModelOutputLimitError as exc:
+                logger.warning(
+                    "模型输出达到上限，准备重新生成工具调用",
+                    extra={
+                        "turn_id": self._turn_id,
+                        "provider": self._llm.provider,
+                        "model": settings.model_id,
+                        "tool_name": exc.tool_name,
+                        "tool_call_id": exc.tool_call_id,
+                        "arguments_source": exc.arguments_source,
+                        "argument_type": exc.argument_type,
+                        "argument_length": exc.argument_length,
+                        "status": exc.status,
+                        "reason": exc.reason,
+                        "attempt": attempt,
+                    },
+                )
+                if bus is None or watermark is None:
+                    raise
+                await bus.discard_model_attempt(watermark)
+                if attempt == 2:
+                    raise
+                instruction = context.instruction
+                if isinstance(instruction, tuple):
+                    instruction = (*instruction, PromptBlock(OUTPUT_LIMIT_RETRY))
+                elif instruction:
+                    instruction = f"{instruction}\n\n{OUTPUT_LIMIT_RETRY}"
+                else:
+                    instruction = OUTPUT_LIMIT_RETRY
+                context = replace(context, instruction=instruction)
+                settings = replace(settings, effort=Effort.FAST)
+                attempt += 1
             except ModelToolArgumentsError as exc:
                 logger.warning(
                     "模型返回的工具参数无法解析",
@@ -60,6 +98,7 @@ class AgentStep:
                         "tool_call_id": exc.tool_call_id,
                         "arguments_source": exc.arguments_source,
                         "argument_length": exc.argument_length,
+                        "argument_type": exc.argument_type,
                         "error_position": exc.error_position,
                         "attempt": attempt,
                     },

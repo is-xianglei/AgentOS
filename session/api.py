@@ -226,7 +226,7 @@ async def cancel_turn_execution(
 
 @router.post(
     "/batch-delete",
-    summary="批量删除会话",
+    summary="删除一个或多个会话",
     response_model=ApiResponse[SessionDeleteResult],
 )
 async def batch_delete_sessions(
@@ -234,8 +234,9 @@ async def batch_delete_sessions(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    *, db: DatabaseSession,
-):
+    *,
+    db: DatabaseSession,
+) -> dict[str, Any]:
     deleted = await session_scripts.delete_sessions(
         db, payload.ids, current_user.id, workspace_id
     )
@@ -329,18 +330,6 @@ async def rename_session(
         payload.model_dump(exclude_unset=True),
     )
     return ok(session, request)
-
-
-@router.delete("/{session_id}", summary="删除会话", response_model=ApiResponse[SessionDeleteResult])
-async def delete_session(
-    session_id: UUID,
-    request: Request,
-    current_user: CurrentUser,
-    workspace_id: CurrentWorkspaceId,
-    *, db: DatabaseSession,
-):
-    await session_scripts.delete_session(db, session_id, current_user.id, workspace_id)
-    return ok(SessionDeleteResult(deleted=1), request)
 
 
 @router.post(

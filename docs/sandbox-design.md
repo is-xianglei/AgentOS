@@ -543,7 +543,7 @@ class SessionSandbox(Protocol):
 ```text
 harness/adapters/sandbox/
 ├── helper/
-│   ├── agentos_cmd.py   命令助手本体：标准库 Python 单文件，构建模板时复制成 /usr/local/bin/agentos-cmd
+│   ├── agentos_cmd.py   host 驱动使用的命令助手协议实现，标准库 Python 单文件
 │   └── codec.py         助手的 argv 组装与 JSON 结果解析，cube 与 host 驱动共用
 ├── cube/
 │   ├── driver.py        CubeSandboxDriver
@@ -665,7 +665,7 @@ exit.json   {"state": "exited|killed|timed_out", "exit_code": n, "reason": …, 
 
 - 建用户 `agent`（1000）和 `agent-ro`（1001）。
 - 建目录：`/workspace` 归 agent、权限 0755；`/var/lib/agentos/cmd` 与 `/opt/agentos/skills` 归 root、权限 0755。
-- 安装 `/usr/local/bin/agentos-cmd`，内容复制自 `helper/agentos_cmd.py`。
+- 安装 `/usr/local/bin/agentos-cmd`，内容来自独立交付目录 `deploy/cube-template/agentos_cmd.py`。
 - 确认 git、ripgrep、python3、node 在镜像里（Glob / Grep 依赖 ripgrep）。
 - 不放任何密钥，也不放 AgentOS 的其他代码。
 

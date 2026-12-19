@@ -1064,24 +1064,13 @@ class SessionService:
         """供子代理读取所属会话冻结的模型策略。"""
         return await self.get_required(session_id)
 
-    async def delete(
-        self,
-        session_id: UUID,
-        actor_user_id: UUID,
-        workspace_id: UUID,
-    ) -> None:
-        """软删除单个会话（级联标记消息、快照、任务等子表），释放会话沙箱，提交后派发销毁任务。"""
-        session = await self.require_write_access(session_id, actor_user_id, workspace_id)
-        await self.repo.delete(session)
-        await SandboxService(self.db).release_session(session_id)
-
     async def delete_many(
         self,
         ids: list[UUID],
         actor_user_id: UUID,
         workspace_id: UUID,
     ) -> int:
-        """批量软删除会话，返回实际标记数量。级联同上。"""
+        """释放沙箱并级联软删除会话，返回实际删除数量。沙箱销毁任务在提交后派发。"""
         normalized_ids = list(dict.fromkeys(ids))
         # 先逐个校验写权限，任一无权限即整批失败，不会出现只删掉一部分的情况。
         for session_id in normalized_ids:
@@ -2648,14 +2637,13 @@ async def update_session(
     return await service.response(session, user_id, workspace_id)
 
 
-async def delete_session(db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
-    await SessionService(db).delete(session_id, user_id, workspace_id)
-
-
-# 批量删除的会话个数不设上限，级联软删各子表的 UPDATE 随所选会话的数据量增长；
-# 单个会话的删除（delete_session）复用同一条路径。
-async def delete_sessions(db: AsyncSession, ids: list[UUID], user_id: UUID, workspace_id: UUID) -> int:
-    """批量软删除，任一无写权限即整批失败；返回实际标记数量。"""
+async def delete_sessions(
+    db: AsyncSession,
+    ids: list[UUID],
+    user_id: UUID,
+    workspace_id: UUID,
+) -> int:
+    """删除一个或多个会话，任一会话无写权限则整批失败。"""
     return await SessionService(db).delete_many(ids, user_id, workspace_id)
 
 

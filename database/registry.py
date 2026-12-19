@@ -4,6 +4,8 @@ Alembic autogenerate 与字符串式 relationship() 都依赖此处的副作用�
 遗漏任一模块会导致自动迁移误判为删表，因此新增实体必须同步登记到这里。
 """
 
+from auth.models import RefreshSessionRecord  # noqa: F401
+
 from agent.models import (  # noqa: F401
     AgentMcpServerRecord,
     AgentRecord,
@@ -77,6 +79,7 @@ from ontology.models import (  # noqa: F401
     OntologyTrialRunRecord,
     OntologyVersionRecord,
 )
+from ontology.mapping_suggestions.models import MappingKnowledgeEntryRecord  # noqa: F401
 from ontology.exploration.models import (  # noqa: F401
     OntologyExplorationDocumentRecord,
     OntologyExplorationDraftRecord,

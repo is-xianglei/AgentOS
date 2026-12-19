@@ -26,6 +26,8 @@ from harness.adapters.tools.builtin import (
     GlobTool,
     GrepTool,
     ListMessagesTool,
+    ApplyMappingPatchTool,
+    MappingContextTool,
     OntologyDescribeTool,
     OntologyListTool,
     OntologyQueryTool,
@@ -38,6 +40,7 @@ from harness.adapters.tools.builtin import (
     SkillResourceTool,
     SkillRunTool,
     SkillTool,
+    SuggestMappingConnectionsTool,
     TaskCreateTool,
     TaskGetTool,
     TaskListTool,
@@ -101,6 +104,10 @@ class BuiltinToolProvider(ToolProvider):
             OntologyRunActionTool(),
             OntologySentinelTool(),
             OntologySemanticWriteTool(),
+            # 数据映射工具。建议只读，补丁写入需要审批并校验草稿 revision。
+            MappingContextTool(),
+            SuggestMappingConnectionsTool(),
+            ApplyMappingPatchTool(),
             # 普通主 Agent 可创建应用或选择草稿，源码和运行工具按会话上下文注入。
             ApplicationCatalogTool(),
             ApplicationOntologyReleasesTool(),

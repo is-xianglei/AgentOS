@@ -126,6 +126,7 @@ class ModelToolArgumentsError(ModelCallError):
         arguments_source: str,
         error_position: int | None,
         argument_length: int,
+        argument_type: str = "unknown",
     ) -> None:
         super().__init__(
             "模型返回的工具参数不是有效的 JSON 对象",
@@ -136,6 +137,34 @@ class ModelToolArgumentsError(ModelCallError):
         self.arguments_source = arguments_source
         self.error_position = error_position
         self.argument_length = argument_length
+        self.argument_type = argument_type
+
+
+class ModelOutputLimitError(ModelCallError):
+    """模型达到输出上限且工具调用未形成可执行参数。"""
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        tool_name: str | None,
+        tool_call_id: str | None,
+        arguments_source: str,
+        argument_length: int,
+        argument_type: str,
+        status: str | None = None,
+    ) -> None:
+        super().__init__(
+            "模型输出达到长度上限，工具调用未执行",
+            sdk_error_type="OutputLimit",
+        )
+        self.reason = reason
+        self.tool_name = tool_name
+        self.tool_call_id = tool_call_id
+        self.arguments_source = arguments_source
+        self.argument_length = argument_length
+        self.argument_type = argument_type
+        self.status = status
 
 
 def error_type_name(exc: BaseException) -> str:
