@@ -16,6 +16,7 @@ from agent.schemas import (
 )
 from agent.service import AgentMcpBindingInput, AgentUpdateFields
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.pagination import PageOffset
 from core.responses import ApiResponse, ok
 
 router = APIRouter()
@@ -33,9 +34,15 @@ async def create_agent(
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
-    agent = await agent_scripts.create_agent(
-        db, workspace_id, current_user.id, payload.model_dump()
-    )
+    fields = payload.model_dump()
+    fields["mcp_servers"] = [
+        AgentMcpBindingInput(
+            server_id=item.server_id,
+            tool_names=None if item.tool_names is None else tuple(item.tool_names),
+        )
+        for item in payload.mcp_servers
+    ]
+    agent = await agent_scripts.create_agent(db, workspace_id, current_user.id, fields)
     return ok(agent, request)
 
 
@@ -50,8 +57,9 @@ async def list_agents(
     workspace_id: CurrentWorkspaceId,
     keyword: str | None = Query(default=None, max_length=128),
     is_enabled: bool | None = Query(default=None),
+    model_name: str | None = Query(default=None, max_length=128),
     limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: PageOffset = 0,
     *, db: DatabaseSession,
 ):
     page = await agent_scripts.list_agents(
@@ -62,6 +70,7 @@ async def list_agents(
         is_enabled,
         limit,
         offset,
+        model_name,
     )
     return ok(page, request)
 
@@ -95,7 +104,16 @@ async def update_agent(
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
-    updates = cast(AgentUpdateFields, payload.model_dump(exclude_unset=True))
+    raw_updates = payload.model_dump(exclude_unset=True)
+    if "mcp_servers" in raw_updates:
+        raw_updates["mcp_servers"] = [
+            AgentMcpBindingInput(
+                server_id=item.server_id,
+                tool_names=None if item.tool_names is None else tuple(item.tool_names),
+            )
+            for item in payload.mcp_servers or []
+        ]
+    updates = cast(AgentUpdateFields, raw_updates)
     agent = await agent_scripts.update_agent(
         db, workspace_id, agent_id, current_user.id, updates
     )

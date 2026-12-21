@@ -186,7 +186,9 @@ class McpServerRegistry(Protocol):
     不区分原因。
     """
 
-    async def list_servers(self, workspace_id: UUID, actor_user_id: UUID) -> list[McpServerView]:
+    async def list_servers(
+        self, workspace_id: UUID, actor_user_id: UUID, *, limit: int, offset: int
+    ) -> tuple[tuple[McpServerView, ...], int]:
         """管理员看全部共享 server，成员只看已启用的，另加本人的私有 server；不读凭证。"""
         ...
 

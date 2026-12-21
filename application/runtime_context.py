@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.errors import AgentException
 from harness.domain.prompts.application import render_application_runtime
 from session.contexts import ContextKind, register_context_kind
-from session.models import SessionContextRecord
+from session.models import (
+    APPLICATION_RUNTIME_KIND,
+    APPLICATION_TARGET_KIND,
+    SessionContextRecord,
+)
 from session.schemas import SessionResponse
 from session.service import SessionService
 
@@ -19,8 +23,6 @@ if TYPE_CHECKING:
     from application.runtime_service import RuntimeAccess
 
 
-APPLICATION_RUNTIME_KIND = "application_runtime"
-APPLICATION_TARGET_KIND = "application_version"
 APPLICATION_PREVIEW_TOOLS = (
     "application_runtime_get_page_context",
     "application_runtime_read",

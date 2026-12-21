@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 
 from minio.helpers import check_bucket_name
-from pydantic import EmailStr, Field, field_validator, model_validator
+from pydantic import EmailStr, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -128,8 +128,17 @@ class Settings(BaseSettings):
 
     # --- 对外地址 ------------------------------------------------------------
     # 前端的对外访问地址(如 https://agentos.example.com),用来拼 MCP OAuth 回跳地址
-    # {public_base_url}/mcp/oauth/callback 与 CIMD 的 client_id;用到 OAuth 时必填,缺失时抛中文错误。
+    # {public_base_url}/mcp/oauth/callback、CIMD 的 client_id 和注册邀请邮件中的链接。
     public_base_url: str | None = None
+
+    # --- 注册邀请邮件 --------------------------------------------------------
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from_email: EmailStr | None = None
+    smtp_security: Literal["starttls", "tls"] = "starttls"
+    smtp_timeout_seconds: int = Field(default=10, gt=0)
 
     # --- 数据库 --------------------------------------------------------------
     database_url: str | None = None
@@ -394,11 +403,15 @@ class Settings(BaseSettings):
         "cube_template_id",
         "cube_proxy_node_ip",
         "sandbox_allow_internet",
+        "smtp_host",
+        "smtp_username",
+        "smtp_password",
+        "smtp_from_email",
         mode="before",
     )
     @classmethod
     def _empty_to_none(cls, value: object) -> object:
-        """.env 留空的可选键读成空串,归一成 None(用到时按驱动报缺失)。"""
+        """将留空的可选配置归一为 None，由使用方检查所需配置。"""
         if isinstance(value, str) and not value.strip():
             return None
         return value

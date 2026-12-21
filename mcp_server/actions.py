@@ -197,8 +197,12 @@ class McpServerGatewayRegistry:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def list_servers(self, workspace_id: UUID, actor_user_id: UUID) -> list[McpServerView]:
-        return await mcp_scripts.list_visible_servers(self._db, workspace_id, actor_user_id)
+    async def list_servers(
+        self, workspace_id: UUID, actor_user_id: UUID, *, limit: int, offset: int
+    ) -> tuple[tuple[McpServerView, ...], int]:
+        return await mcp_scripts.list_visible_servers(
+            self._db, workspace_id, actor_user_id, limit=limit, offset=offset
+        )
 
     async def get_server(
         self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID

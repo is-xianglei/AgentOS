@@ -14,7 +14,7 @@ from user.schemas import (
     UserUpdateRequest,
 )
 from workspace import service as workspace_scripts
-from workspace.schemas import WorkspaceResponse
+from workspace.schemas import WorkspaceJoinRequestSelfResponse, WorkspaceResponse
 
 router = APIRouter()
 
@@ -41,6 +41,20 @@ async def get_current_user_workspaces(
     """获取当前用户加入的所有工作区列表，额外带上当前用户在该工作区中的角色。"""
     workspaces = await workspace_scripts.list_my_workspaces(db, current_user.id)
     return ok(workspaces, request)
+
+
+@router.get(
+    "/me/workspace-join-requests",
+    summary="查询当前用户的工作区加入申请",
+    response_model=ApiResponse[list[WorkspaceJoinRequestSelfResponse]],
+)
+async def get_current_user_workspace_join_requests(
+    request: Request,
+    current_user: CurrentUser,
+    *, db: DatabaseSession,
+):
+    requests = await workspace_scripts.list_my_join_requests(db, current_user.id)
+    return ok(requests, request)
 
 
 @router.patch("/me", summary="更新当前用户信息", response_model=ApiResponse[UserResponse])

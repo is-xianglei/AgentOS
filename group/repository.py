@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import Select, and_, or_, select, update
+from sqlalchemy import Select, and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from group.models import GroupMemberRecord, GroupRecord
@@ -12,12 +12,15 @@ def _visible_groups(
     user_id: UUID,
     *,
     include_private: bool,
+    include_inactive: bool,
 ) -> Select[tuple[GroupRecord]]:
     """群组列表与成员筛选共用可见范围。"""
     stmt = select(GroupRecord).where(
         GroupRecord.workspace_id == workspace_id,
-        GroupRecord.is_active.is_(True),
+        GroupRecord.is_deleted.is_(False),
     )
+    if not include_inactive:
+        stmt = stmt.where(GroupRecord.is_active.is_(True))
     if include_private:
         return stmt
 
@@ -74,17 +77,34 @@ class GroupRepository:
         user_id: UUID,
         *,
         include_private: bool,
+        include_inactive: bool = False,
         group_type: str | None = None,
         search: str | None = None,
-    ) -> list[GroupRecord]:
-        """列出启用的群组；不含私有群组时，只保留非私有群组和用户已加入的私有群组。"""
-        stmt = _visible_groups(workspace_id, user_id, include_private=include_private)
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[GroupRecord], int]:
+        """按相同的可见范围和条件统计总数并分页。"""
+        stmt = _visible_groups(
+            workspace_id,
+            user_id,
+            include_private=include_private,
+            include_inactive=include_inactive,
+        )
         if group_type is not None:
             stmt = stmt.where(GroupRecord.group_type == group_type)
         if search:
             stmt = stmt.where(GroupRecord.name.ilike(f"%{search}%"))
-        stmt = stmt.distinct().order_by(GroupRecord.name, GroupRecord.id)
-        return list(await self.db.scalars(stmt))
+        if created_from is not None:
+            stmt = stmt.where(GroupRecord.created_at >= created_from)
+        if created_to is not None:
+            stmt = stmt.where(GroupRecord.created_at < created_to)
+        count_stmt = stmt.with_only_columns(func.count(func.distinct(GroupRecord.id)))
+        total = await self.db.scalar(count_stmt) or 0
+        page_stmt = stmt.distinct().order_by(GroupRecord.name, GroupRecord.id)
+        rows = await self.db.scalars(page_stmt.limit(limit).offset(offset))
+        return list(rows), total
 
     async def update(self, group: GroupRecord) -> GroupRecord:
         await self.db.flush()
@@ -119,13 +139,21 @@ class GroupMemberRepository:
         role: str,
         invited_by: UUID | None,
         joined_at: datetime | None,
-    ) -> GroupMemberRecord:
-        """新建成员记录；该用户已有记录（含软删除的旧记录）时复用该行并覆盖字段。
-
-        调用方负责先确认不存在有效记录，这里不再区分。
-        """
-        existing = await self.get(group_id, user_id, include_deleted=True)
+    ) -> GroupMemberRecord | None:
+        """新建成员或恢复软删除记录。现有成员或申请保留原状。"""
+        stmt = (
+            select(GroupMemberRecord)
+            .where(GroupMemberRecord.group_id == group_id, GroupMemberRecord.user_id == user_id)
+            .order_by(GroupMemberRecord.is_deleted, GroupMemberRecord.id.desc())
+            .limit(1)
+            .with_for_update()
+            .execution_options(include_deleted=True, populate_existing=True)
+        )
+        # 并发恢复同一行时，后到的邀请看到已恢复的状态，不能再覆盖角色和邀请人。
+        existing = (await self.db.scalars(stmt)).first()
         if existing is not None:
+            if not existing.is_deleted:
+                return None
             existing.role = role
             existing.invited_by = invited_by
             existing.joined_at = joined_at
@@ -180,15 +208,116 @@ class GroupMemberRepository:
         *,
         include_private: bool,
     ) -> list[UUID]:
-        visible_group = _visible_groups(workspace_id, actor_user_id, include_private=include_private)
+        visible_group = _visible_groups(
+            workspace_id,
+            actor_user_id,
+            include_private=include_private,
+            include_inactive=False,
+        )
         visible_group_id = visible_group.with_only_columns(GroupRecord.id).where(
             GroupRecord.id == group_id
         )
         stmt = select(GroupMemberRecord.user_id).where(
             GroupMemberRecord.group_id.in_(visible_group_id),
             GroupMemberRecord.joined_at.is_not(None),
+            GroupMemberRecord.user.has(is_deleted=False),
         )
         return list(await self.db.scalars(stmt))
+
+    async def joined_member_counts(self, group_ids: list[UUID]) -> dict[UUID, int]:
+        """批量统计已加入成员数，不包含待审批申请。"""
+        if not group_ids:
+            return {}
+        stmt = (
+            select(GroupMemberRecord.group_id, func.count(GroupMemberRecord.id))
+            .where(
+                GroupMemberRecord.group_id.in_(group_ids),
+                GroupMemberRecord.joined_at.is_not(None),
+                GroupMemberRecord.user.has(is_deleted=False),
+            )
+            .group_by(GroupMemberRecord.group_id)
+        )
+        rows = await self.db.execute(stmt)
+        return {group_id: int(count) for group_id, count in rows}
+
+    async def list_joined_members_for_groups(
+        self,
+        group_ids: list[UUID],
+    ) -> list[GroupMemberRecord]:
+        """批量读取群组已加入成员，调用方按群组截取预览数量。"""
+        if not group_ids:
+            return []
+        stmt = (
+            select(GroupMemberRecord)
+            .where(
+                GroupMemberRecord.group_id.in_(group_ids),
+                GroupMemberRecord.joined_at.is_not(None),
+                GroupMemberRecord.user.has(is_deleted=False),
+            )
+            .order_by(GroupMemberRecord.group_id, GroupMemberRecord.id)
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def list_members_for_user_groups(
+        self,
+        group_ids: list[UUID],
+        user_id: UUID,
+    ) -> list[GroupMemberRecord]:
+        """批量读取当前用户在各群组中的成员关系，包含待审批申请。"""
+        if not group_ids:
+            return []
+        stmt = select(GroupMemberRecord).where(
+            GroupMemberRecord.group_id.in_(group_ids),
+            GroupMemberRecord.user_id == user_id,
+            GroupMemberRecord.is_deleted.is_(False),
+            GroupMemberRecord.user.has(is_deleted=False),
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def list_member_user_ids(
+        self,
+        workspace_id: UUID,
+        group_id: UUID,
+    ) -> list[UUID]:
+        """返回工作区指定群组中已经加入的用户 ID。"""
+        stmt = (
+            select(GroupMemberRecord.user_id)
+            .join(GroupRecord, GroupRecord.id == GroupMemberRecord.group_id)
+            .where(
+                GroupRecord.workspace_id == workspace_id,
+                GroupRecord.id == group_id,
+                GroupRecord.is_active.is_(True),
+                GroupRecord.is_deleted.is_(False),
+                GroupMemberRecord.is_deleted.is_(False),
+                GroupMemberRecord.joined_at.is_not(None),
+                GroupMemberRecord.user.has(is_deleted=False),
+            )
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def list_group_summaries_for_users(
+        self,
+        workspace_id: UUID,
+        user_ids: list[UUID],
+    ) -> list[tuple[UUID, UUID, str]]:
+        """批量读取成员所属的启用群组摘要，避免按成员逐个查询。"""
+        if not user_ids:
+            return []
+        stmt = (
+            select(GroupMemberRecord.user_id, GroupRecord.id, GroupRecord.name)
+            .join(GroupRecord, GroupRecord.id == GroupMemberRecord.group_id)
+            .where(
+                GroupRecord.workspace_id == workspace_id,
+                GroupRecord.is_active.is_(True),
+                GroupRecord.is_deleted.is_(False),
+                GroupMemberRecord.user_id.in_(user_ids),
+                GroupMemberRecord.is_deleted.is_(False),
+                GroupMemberRecord.joined_at.is_not(None),
+            )
+            .order_by(GroupMemberRecord.user_id, GroupRecord.name, GroupRecord.id)
+        )
+        rows = await self.db.execute(stmt)
+        return [(user_id, group_id, name) for user_id, group_id, name in rows]
 
     async def list_groups_for_user(
         self,

@@ -87,10 +87,7 @@ async def load_model_artifacts(
         data = await actions.read_artifact_bytes(view)
         if len(data) > MAX_MODEL_IMAGE_BYTES:
             details = {"artifact_id": view.id, "max_bytes": MAX_MODEL_IMAGE_BYTES}
-            raise AgentException.message(
-                "图片超过模型单张图片大小上限，请压缩后重新上传",
-                details,
-            )
+            raise AgentException.message("图片超过模型单张图片大小上限，请压缩后重新上传",details)
         artifacts_by_id[view.id] = replace(reference, content_type=image_content_type, data=data)
 
     resolved_messages: list[Message] = []

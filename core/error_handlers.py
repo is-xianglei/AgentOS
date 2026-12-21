@@ -27,7 +27,12 @@ async def database_timeout_handler(request: Request, exc: DatabaseTimeoutError) 
     """数据库时限或锁冲突：事务已回滚，返回 503 与可展示的中文消息，详情只有原因。"""
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_payload(request, exc.message, exc.details),
+        content=error_payload(
+            request,
+            exc.message,
+            exc.details,
+            error_code="DATABASE_TIMEOUT",
+        ),
     )
 
 
@@ -45,6 +50,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
             request,
             "参数校验失败",
             {"errors": safe_errors},
+            error_code="REQUEST_VALIDATION_FAILED",
         ),
     )
 

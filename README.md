@@ -176,8 +176,11 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 ### SSE 事件
 
+完整的 SSE 接口、事件字段、快照结构、续订方式和页面状态处理规则见
+[前端对接契约](docs/sse-frontend-contract.md)。下表是 Agent 轮次核心事件的概览，团队通知、应用页面事件和构建日志事件也收录在完整契约中。
+
 每帧是一行 `data: <JSON>`，事件类型放在 `type` 字段；长时间没有事件时会发 `: heartbeat` 注释行保活。
-事件定义在 `core/events.py`，产出者归属规则见 `docs/stream-attribution-design.md`：
+事件类型和产出者归属规则以完整对接契约及 `core/events.py` 为准。
 
 | 类别 | type | 说明 |
 |---|---|---|
@@ -261,6 +264,10 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":"019b1122-33
   （写操作要求工作区 owner/admin），与 `/api/teams` 下按会话的运行时团队接口不是一回事。
 
 客户端断开只会停止推送，后台执行不受影响。
+
+## 工作区资源管理接口
+
+列表分页、群组创建时间筛选、群组批量邀请和部门批量启停见[接口对接说明](docs/workspace-resource-list-api.md)。
 
 ## 测试
 

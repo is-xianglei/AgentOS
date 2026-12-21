@@ -13,7 +13,7 @@ class DepartmentCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128, description="部门名称")
     code: str | None = Field(default=None, max_length=32, description="部门编码")
     description: str | None = Field(default=None, description="部门描述")
-    manager_id: UUID | None = Field(default=None, description="负责人用户ID")
+    manager_id: UUID | None = Field(default=None, description="负责人用户ID，未指定时为创建人")
     sort_order: int = Field(default=0, description="排序顺序")
     is_active: bool = Field(default=True, description="是否启用")
 
@@ -57,6 +57,9 @@ class DepartmentResponse(BaseModel):
     code: str | None = Field(default=None, description="部门编码")
     description: str | None = Field(default=None, description="部门描述")
     manager_id: UUID | None = Field(default=None, description="负责人用户ID")
+    manager: UserBrief | None = Field(default=None, description="负责人摘要")
+    member_count: int = Field(default=0, description="直属成员数")
+    total_member_count: int = Field(default=0, description="含下级部门的成员数")
     sort_order: int = Field(description="排序顺序")
     is_active: bool = Field(description="是否启用")
     created_at: datetime = Field(description="创建时间")
@@ -96,3 +99,19 @@ class DepartmentAssignmentResponse(BaseModel):
 
 class DepartmentDeleteResult(BaseModel):
     deleted: bool = Field(description="是否已删除")
+
+
+class DepartmentBatchStatusRequest(BaseModel):
+    ids: list[UUID] = Field(min_length=1, max_length=500, description="部门ID列表")
+    is_active: bool = Field(description="目标启用状态")
+
+
+class DepartmentBatchStatusResponse(BaseModel):
+    updated_count: int = Field(ge=0, description="实际更新的部门数量")
+
+
+class UserBrief(BaseModel):
+    id: UUID
+    name: str
+    email: str
+    avatar_url: str | None = None

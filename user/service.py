@@ -10,7 +10,13 @@ from core.passwords import hash_password, needs_password_rehash, verify_password
 from database.integrity import unique_conflicts
 from user.models import UserRecord
 from user.repository import UserRepository
-from user.schemas import UserChangePasswordRequest, UserCreateRequest, UserListRequest, UserResponse
+from user.schemas import (
+    UserBrief,
+    UserChangePasswordRequest,
+    UserCreateRequest,
+    UserListRequest,
+    UserResponse,
+)
 
 
 class _Unset:
@@ -92,7 +98,11 @@ class UserService:
         """获取用户详情"""
         user = await self.repo.get_by_id(user_id)
         if not user or user.is_deleted:
-            raise AgentException.message("用户不存在")
+            raise AgentException.message(
+                "用户不存在",
+                status_code=404,
+                error_code="USER_NOT_FOUND",
+            )
         return user
 
     async def get_user_by_email(self, email: str) -> UserRecord | None:
@@ -148,6 +158,26 @@ class UserService:
         """批量获取有效用户，供跨域编排使用。"""
         return await self.repo.list_by_ids(user_ids)
 
+    async def list_user_briefs_by_ids(self, user_ids: list[UUID]) -> list[UserBrief]:
+        """批量获取用户摘要，供其他业务域组装响应。"""
+        users = await self.repo.list_by_ids(user_ids)
+        return [
+            UserBrief(
+                id=user.id,
+                name=user.full_name or user.username,
+                email=user.email,
+                avatar_url=user.avatar_url,
+            )
+            for user in users
+        ]
+
+    async def list_user_ids_by_keyword(self, keyword: str) -> list[UUID]:
+        """按姓名、用户名或邮箱返回匹配用户 ID，供组织成员分页筛选。"""
+        normalized = keyword.strip()
+        if not normalized:
+            return []
+        return await self.repo.list_ids_by_keyword(normalized)
+
     async def update_user(
         self,
         user_id: UUID,
@@ -179,7 +209,11 @@ class UserService:
         user = await self.get_user(user_id)
 
         if not self._verify_password(old_password, user.password):
-            raise AgentException.message("旧密码错误")
+            raise AgentException.message(
+                "旧密码错误",
+                status_code=400,
+                error_code="USER_OLD_PASSWORD_INVALID",
+            )
 
         user.password = self._hash_password(new_password)
         await self.repo.update(user)
@@ -205,7 +239,11 @@ class UserService:
             return None
 
         if user.suspended:
-            raise AgentException.message("用户已被禁用")
+            raise AgentException.message(
+                "用户已被禁用",
+                status_code=403,
+                error_code="USER_SUSPENDED",
+            )
 
         if needs_password_rehash(user.password):
             user.password = self._hash_password(password)
@@ -221,10 +259,16 @@ async def create_user(db: AsyncSession, payload: UserCreateRequest) -> UserRespo
     """管理员建用户；用户名或邮箱已被占用（含并发建同一用户名或邮箱）返回 409。"""
     conflicts = {
         USERNAME_INDEX: AgentException.message(
-            "用户名已被占用，请换一个用户名", {"username": payload.username}, status_code=409
+            "用户名已被占用，请换一个用户名",
+            {"field": "username"},
+            status_code=409,
+            error_code="USER_USERNAME_CONFLICT",
         ),
         EMAIL_INDEX: AgentException.message(
-            "邮箱已被注册，请换一个邮箱", {"email": payload.email}, status_code=409
+            "邮箱已被注册，请换一个邮箱",
+            {"field": "email"},
+            status_code=409,
+            error_code="USER_EMAIL_CONFLICT",
         ),
     }
     with unique_conflicts(conflicts):

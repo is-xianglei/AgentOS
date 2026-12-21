@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -33,6 +33,7 @@ from harness.domain.tool import ToolCaller
 from sandbox.schemas import CommandNotice
 from sandbox.service import LEAD_RECIPIENT, SandboxService
 from session.models import (
+    APPLICATION_RUNTIME_KIND,
     CLIENT_INPUT_INDEX,
     TURN_ACTIVE_STATUSES,
     SessionContextRecord,
@@ -354,12 +355,13 @@ class RoundInputs:
 
 @dataclass(frozen=True)
 class TurnSummary:
-    """会话里的一个回合（含历史回合）：状态原样暴露（P4），带账本里结果未知的调用（P2 提示卡）。"""
+    """会话里的一个回合（含历史回合）：状态原样暴露（P4），带耗时和未知调用。"""
 
     turn_id: UUID
     status: str
     started_message_id: UUID
     created_at: datetime
+    duration_ms: int | None
     unknown_calls: tuple[UnknownCall, ...]
 
 
@@ -568,7 +570,56 @@ class SessionService:
         user_id: UUID,
         workspace_id: UUID,
     ) -> list[tuple[SessionRecord, str]]:
-        """查询当前工作区内由所有权、可见性或共享范围授予读取权的会话，连同派生的运行态。"""
+        """查询当前工作区可读的普通会话，连同派生的运行态。"""
+        department_scope_ids, group_ids = await self._sharing_scope(user_id, workspace_id)
+        rows = await self.repo.list_accessible(
+            user_id,
+            workspace_id,
+            department_scope_ids=department_scope_ids,
+            group_ids=group_ids,
+        )
+        return [
+            (session, derive_session_status(session.lifecycle, turn_status, end_reason))
+            for session, turn_status, end_reason in rows
+        ]
+
+    async def list_application_sessions(
+        self,
+        user_id: UUID,
+        workspace_id: UUID,
+        *,
+        target_ids: Collection[UUID],
+        context_kind: str | None = None,
+    ) -> list[SessionResponse]:
+        """在调用方已授权的应用版本内，按会话读权限查询应用会话。"""
+        if not target_ids:
+            return []
+        department_scope_ids, group_ids = await self._sharing_scope(user_id, workspace_id)
+        rows = await self.repo.list_application_sessions(
+            user_id,
+            workspace_id,
+            application_version_ids=target_ids,
+            context_kind=context_kind,
+            department_scope_ids=department_scope_ids,
+            group_ids=group_ids,
+        )
+        responses: list[SessionResponse] = []
+        for session, turn_status, end_reason, version_id, kind in rows:
+            status = derive_session_status(session.lifecycle, turn_status, end_reason)
+            response = SessionResponse.of(session, status)
+            response.metadata["application_version_id"] = str(version_id)
+            mode = "production" if kind == APPLICATION_RUNTIME_KIND else "development"
+            response.metadata["mode"] = mode
+            responses.append(response)
+        await self.populate_application_versions(responses, user_id, workspace_id)
+        return responses
+
+    async def _sharing_scope(
+        self,
+        user_id: UUID,
+        workspace_id: UUID,
+    ) -> tuple[list[UUID], list[UUID]]:
+        """解析会话共享使用的部门和群组范围，并校验当前工作区成员资格。"""
         membership = await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             user_id,
@@ -582,16 +633,7 @@ class SessionService:
             workspace_id,
             user_id,
         )
-        rows = await self.repo.list_accessible(
-            user_id,
-            workspace_id,
-            department_scope_ids=department_scope_ids,
-            group_ids=[group.id for group in groups],
-        )
-        return [
-            (session, derive_session_status(session.lifecycle, turn_status, end_reason))
-            for session, turn_status, end_reason in rows
-        ]
+        return department_scope_ids, [group.id for group in groups]
 
     async def check_access(
         self,
@@ -1690,6 +1732,11 @@ class SessionService:
                 status=turn.status,
                 started_message_id=turn.started_message_id,
                 created_at=turn.created_at,
+                duration_ms=(
+                    round((turn.completed_at - turn.started_at).total_seconds() * 1000)
+                    if turn.completed_at is not None
+                    else None
+                ),
                 unknown_calls=tuple(unknown.get(turn.id, ())),
             )
             for turn in turns
@@ -2486,12 +2533,10 @@ async def check_message_target(db: AsyncSession, request: MessageRequest) -> UUI
 
 
 async def list_sessions(db: AsyncSession, user_id: UUID, workspace_id: UUID) -> list[SessionResponse]:
-    """当前工作区内由所有权、可见性或共享范围授予读取权的会话。"""
+    """当前工作区内由所有权、可见性或共享范围授予读取权的普通会话。"""
     service = SessionService(db)
     sessions = await service.list_accessible(user_id, workspace_id)
-    responses = [SessionResponse.of(session, status) for session, status in sessions]
-    await service.populate_application_versions(responses, user_id, workspace_id)
-    return responses
+    return [SessionResponse.of(session, status) for session, status in sessions]
 
 
 async def check_read_access(db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
@@ -2565,6 +2610,7 @@ async def list_session_turns(
             status=turn.status,
             started_message_id=turn.started_message_id,
             created_at=turn.created_at,
+            duration_ms=turn.duration_ms,
             unknown_tool_calls=[
                 UnknownToolCallResponse(
                     tool_use_id=call.tool_use_id,

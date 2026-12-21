@@ -9,6 +9,7 @@ class Permission(StrEnum):
     WORKSPACE_DELETE = "workspace.delete"
     MEMBER_READ = "member.read"
     MEMBER_INVITE = "member.invite"
+    MEMBER_REVIEW = "member.review"
     MEMBER_REMOVE = "member.remove"
     ROLE_MANAGE = "role.manage"
     DEPARTMENT_READ = "department.read"
@@ -64,6 +65,7 @@ PERMISSION_CATALOG: tuple[tuple[Permission, str, str, bool], ...] = (
     (Permission.WORKSPACE_DELETE, "工作区", "删除工作区", False),
     (Permission.MEMBER_READ, "成员", "查看成员", True),
     (Permission.MEMBER_INVITE, "成员", "邀请成员", True),
+    (Permission.MEMBER_REVIEW, "成员", "审核工作区加入申请", True),
     (Permission.MEMBER_REMOVE, "成员", "移除成员", True),
     (Permission.ROLE_MANAGE, "成员", "管理角色及分配", False),
     (Permission.DEPARTMENT_READ, "部门", "查看部门", True),

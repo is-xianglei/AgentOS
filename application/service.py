@@ -39,9 +39,15 @@ from application.schemas import (
     SourceResponse,
     VersionType,
 )
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.errors import AgentException
 from database.tasks import defer_task
 from ontology.service import OntologyService
+from session.models import APPLICATION_RUNTIME_KIND
+from session.schemas import SessionResponse
+from user.schemas import UserBrief
+from user.service import UserService
 
 
 @dataclass(frozen=True)
@@ -259,8 +265,12 @@ class ApplicationService:
         )
         await self.repo.save_version(version, ids)
         await self._queue(version, ids)
+        developer_users = await UserService(self.db).list_user_briefs_by_ids([user_id])
         return _application_view(
-            application, (await self._versions(workspace_id, [version]))[0], user_id
+            application,
+            (await self._versions(workspace_id, [version]))[0],
+            user_id,
+            developer_users[0] if developer_users else None,
         )
 
     async def list_applications(
@@ -279,8 +289,18 @@ class ApplicationService:
             workspace_id, user_id, ids, offset=(page - 1) * page_size, limit=page_size
         )
         versions = await self._versions(workspace_id, [record for _, record in rows])
+        developer_user_ids = list(dict.fromkeys(row.developer_user_id for row, _ in rows))
+        developer_users = await UserService(self.db).list_user_briefs_by_ids(
+            developer_user_ids
+        )
+        developer_users_by_id = {developer.id: developer for developer in developer_users}
         items = [
-            _application_view(row[0], version, user_id)
+            _application_view(
+                row[0],
+                version,
+                user_id,
+                developer_users_by_id.get(row[0].developer_user_id),
+            )
             for row, version in zip(rows, versions, strict=True)
         ]
         return Page[ApplicationResponse](items=items, total=total, page=page, page_size=page_size)
@@ -294,8 +314,14 @@ class ApplicationService:
         if not rows:
             raise AgentException.message("应用不存在", status_code=404)
         application, record = rows[0]
+        developer_users = await UserService(self.db).list_user_briefs_by_ids(
+            [application.developer_user_id]
+        )
         return _application_view(
-            application, (await self._versions(workspace_id, [record]))[0], user_id
+            application,
+            (await self._versions(workspace_id, [record]))[0],
+            user_id,
+            developer_users[0] if developer_users else None,
         )
 
     async def session_version_numbers(
@@ -303,6 +329,33 @@ class ApplicationService:
     ) -> dict[UUID, str]:
         """批量解析会话关联的版本号，省略尚未设置版本号的草稿。"""
         return await self.repo.visible_version_numbers(workspace_id, user_id, version_ids)
+
+    async def list_sessions(
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID
+    ) -> list[SessionResponse]:
+        """按应用读取会话历史，开发对话只对应用开发者可见。"""
+        from session.service import SessionService
+
+        await AuthorizationService(self.db).require(workspace_id, user_id, Permission.SESSION_READ)
+        application = await self.repo.get_visible(workspace_id, user_id, application_id)
+        if application is None:
+            raise AgentException.message("应用不存在", status_code=404)
+        is_developer = application.developer_user_id == user_id
+        version_types = await self.repo.session_version_types(
+            application_id, published_only=not is_developer
+        )
+        responses = await SessionService(self.db).list_application_sessions(
+            user_id,
+            workspace_id,
+            target_ids=version_types.keys(),
+            context_kind=None if is_developer else APPLICATION_RUNTIME_KIND,
+        )
+        version_types_by_key = {str(key): value for key, value in version_types.items()}
+        for response in responses:
+            response.metadata["application_id"] = str(application_id)
+            version_id = response.metadata["application_version_id"]
+            response.metadata["application_version_type"] = version_types_by_key[version_id]
+        return responses
 
     async def list_versions(
         self,
@@ -764,7 +817,10 @@ class ApplicationService:
 
 
 def _application_view(
-    application: ApplicationRecord, version: ApplicationVersionResponse, user_id: UUID
+    application: ApplicationRecord,
+    version: ApplicationVersionResponse,
+    user_id: UUID,
+    developer_user: UserBrief | None,
 ) -> ApplicationResponse:
     return ApplicationResponse(
         id=application.id,
@@ -772,11 +828,14 @@ def _application_view(
         description=application.description,
         workspace_id=application.workspace_id,
         developer_user_id=application.developer_user_id,
+        developer_user=developer_user,
         visibility=application.visibility,
         current_version_id=application.current_version_id,
+        created_at=application.created_at,
         updated_at=max(application.updated_at, version.updated_at),
         can_develop=application.developer_user_id == user_id,
         application_version_id=version.id,
+        version_number=version.version_number,
         version_type=version.version_type,
         edit_sequence=version.edit_sequence,
         build_id=version.build_id,

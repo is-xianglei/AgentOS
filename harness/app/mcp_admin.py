@@ -60,8 +60,12 @@ class McpAdminService:
         self._workspace_id = workspace_id
         self._user_id = user_id
 
-    async def list_servers(self) -> list[McpServerView]:
-        return await self._registry.list_servers(self._workspace_id, self._user_id)
+    async def list_servers(
+        self, *, limit: int, offset: int
+    ) -> tuple[tuple[McpServerView, ...], int]:
+        return await self._registry.list_servers(
+            self._workspace_id, self._user_id, limit=limit, offset=offset
+        )
 
     async def get_server(self, server_id: UUID) -> McpServerView:
         return await self._registry.get_server(self._workspace_id, self._user_id, server_id)

@@ -246,6 +246,10 @@ class TurnSummaryResponse(BaseModel):
     )
     started_message_id: UUID = Field(description="回合起始用户消息ID")
     created_at: datetime = Field(description="创建时间")
+    duration_ms: int | None = Field(
+        default=None,
+        description="回合耗时毫秒，按 started_at 到 completed_at 的墙上时钟计算；未完成回合为空",
+    )
     unknown_tool_calls: list[UnknownToolCallResponse] = Field(
         default_factory=list, description="账本里结果未知的工具调用（含其下子代理、Workflow 成员的），按开始先后"
     )

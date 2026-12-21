@@ -8,12 +8,23 @@ SCOPED_ENDPOINTS: dict[str, set[str]] = {
     "workspace.api": {"get_workspace", "update_workspace", "delete_workspace", "list_members",
                       "invite_member", "remove_member"},
     "authorization.api": {"list_permissions", "list_roles", "create_role", "update_role",
-                          "delete_role", "set_member_roles"},
+                          "delete_role", "set_member_roles", "list_role_members",
+                          "replace_role_members"},
     "user.api": {"list_users", "get_user"},
     "permission.api": {"list_rules", "upsert_rule", "delete_rule"},
 }
 
 ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
+    "workspace.api": {
+        Permission.MEMBER_READ: {"list_join_requests"},
+        Permission.MEMBER_INVITE: {
+            "send_registration_invitation",
+            "create_invitation_link",
+            "list_invitation_links",
+            "delete_invitation_link",
+        },
+        Permission.MEMBER_REVIEW: {"approve_join_request", "reject_join_request"},
+    },
     "agent.api": {
         Permission.AGENT_WRITE: {
             "create_agent", "update_agent", "delete_agent", "replace_agent_tools",
@@ -30,7 +41,8 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "save_draft", "develop", "publish", "rollback", "confirm_build",
         },
         Permission.APPLICATION_READ: {
-            "list_applications", "get_application", "get_application_runtime",
+            "list_applications", "get_application", "list_application_sessions",
+            "get_application_runtime",
             "get_application_build", "subscribe_application_build_logs", "get_draft",
             "list_versions", "get_version", "release_events",
         },
@@ -116,7 +128,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
     },
     "department.api": {
         Permission.DEPARTMENT_MANAGE: {
-            "create_department", "delete_department",
+            "create_department", "delete_department", "batch_update_department_status",
         },
         Permission.DEPARTMENT_READ: {
             "list_departments", "get_department_tree", "get_department",

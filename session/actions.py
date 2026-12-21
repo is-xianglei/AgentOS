@@ -51,7 +51,6 @@ async def compact_session(
 
     async def prepare_context(context: Context[None]) -> Context[None]:
         messages = await load_model_artifacts(
-            db,
             context.messages,
             workspace_id=workspace_id,
             user_id=user_id,

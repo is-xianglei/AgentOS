@@ -115,6 +115,22 @@ async def get_application(
     return ok(data, request)
 
 
+@router.get(
+    "/{application_id}/sessions",
+    summary="查询应用会话列表",
+    response_model=ApiResponse[list[SessionResponse]],
+)
+async def list_application_sessions(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+) -> dict[str, object]:
+    data = await ApplicationService(db).list_sessions(workspace_id, current_user.id, application_id)
+    return ok(data, request)
+
+
 @router.post(
     VERSION_PATH + "/development-sessions",
     summary="创建应用开发会话",

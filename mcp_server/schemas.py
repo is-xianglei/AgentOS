@@ -4,9 +4,10 @@
 更新时提交掩码表示沿用原值。错误与响应都不带请求头的值。
 """
 
+import re
 from datetime import datetime
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -29,8 +30,16 @@ AuthType = Literal["none", "static_headers", "oauth"]
 class McpServerCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    visibility: Visibility = Field(description="workspace 工作区共享 / private 仅本人可见")
-    server_key: str = Field(min_length=1, max_length=24, description="工作区内唯一的短标识")
+    visibility: Visibility = Field(
+        default="workspace",
+        description="workspace 工作区共享 / private 仅本人可见",
+    )
+    server_key: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=24,
+        description="工作区内唯一的短标识，不填时由后端自动生成",
+    )
     name: str = Field(min_length=1, max_length=120, description="展示名称")
     description: str | None = Field(default=None, description="描述")
     url: str = Field(min_length=1, max_length=2048, description="server 地址，只支持 https")
@@ -47,8 +56,9 @@ class McpServerCreateRequest(BaseModel):
 
     def to_draft(self) -> McpServerDraft:
         """转成领域输入；规范化与业务校验（key、地址、请求头、过滤名单）在构造时完成。"""
+        server_key = self.server_key or _default_server_key(self.name)
         return McpServerDraft.create(
-            server_key=self.server_key,
+            server_key=server_key,
             name=self.name,
             description=self.description,
             url=self.url,
@@ -61,6 +71,14 @@ class McpServerCreateRequest(BaseModel):
             call_timeout_seconds=self.call_timeout_seconds,
             is_enabled=self.is_enabled,
         )
+
+
+def _default_server_key(name: str) -> str:
+    """从展示名称生成合法的 MCP server_key。"""
+    normalized = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
+    if not normalized:
+        normalized = "mcp"
+    return f"{normalized[:15].rstrip('_')}_{uuid4().hex[:8]}"
 
 
 class McpServerUpdateRequest(BaseModel):

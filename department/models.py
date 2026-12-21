@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base, UUIDPrimaryKey
@@ -23,6 +23,28 @@ class DepartmentRecord(Base):
             name="ck_departments_parent_not_self",
         ),
         Index("ix_departments_workspace_parent", "workspace_id", "parent_id"),
+        Index(
+            "uq_departments_workspace_code",
+            "workspace_id",
+            "code",
+            unique=True,
+            postgresql_where=text("NOT is_deleted AND code IS NOT NULL"),
+        ),
+        Index(
+            "uq_departments_workspace_root_name",
+            "workspace_id",
+            "name",
+            unique=True,
+            postgresql_where=text("NOT is_deleted AND parent_id IS NULL"),
+        ),
+        Index(
+            "uq_departments_workspace_parent_name",
+            "workspace_id",
+            "parent_id",
+            "name",
+            unique=True,
+            postgresql_where=text("NOT is_deleted AND parent_id IS NOT NULL"),
+        ),
         {"schema": "organization", "comment": "部门表（支持层级结构）"},
     )
 

@@ -6,17 +6,20 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.pagination import Pagination
 from authorization.schemas import (
     MemberRolesUpdateRequest,
     PermissionResponse,
     RoleCreateRequest,
+    RoleMemberResponse,
+    RoleMembersUpdateRequest,
     RoleResponse,
     RoleSummary,
     RoleUpdateRequest,
 )
 from authorization.service import AuthorizationService
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from workspace.service import WorkspaceService
 
 router = APIRouter(prefix="/workspaces/{workspace_id}")
@@ -38,11 +41,18 @@ async def list_permissions(
     return ok(await AuthorizationService(db).list_permissions(scope, user.id), request)
 
 
-@router.get("/roles", response_model=ApiResponse[list[RoleResponse]])
+@router.get("/roles", response_model=ApiResponse[PageResponse[RoleResponse]])
 async def list_roles(
-    request: Request, scope: Workspace, user: CurrentUser, db: DatabaseSession
+    request: Request,
+    scope: Workspace,
+    user: CurrentUser,
+    db: DatabaseSession,
+    pagination: Pagination,
 ) -> dict[str, Any]:
-    return ok(await AuthorizationService(db).list_roles(scope, user.id), request)
+    page = await AuthorizationService(db).list_roles(
+        scope, user.id, limit=pagination.limit, offset=pagination.offset
+    )
+    return ok(page, request)
 
 
 @router.post("/roles", response_model=ApiResponse[RoleResponse])
@@ -77,3 +87,33 @@ async def set_member_roles(
 ) -> dict[str, Any]:
     roles = await WorkspaceService(db).set_member_roles(scope, user_id, user.id, payload.role_ids)
     return ok(roles, request)
+
+
+@router.get("/roles/{role_id}/members", response_model=ApiResponse[list[RoleMemberResponse]])
+async def list_role_members(
+    role_id: UUID,
+    request: Request,
+    scope: Workspace,
+    user: CurrentUser,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    members = await AuthorizationService(db).list_role_members(scope, user.id, role_id)
+    return ok(members, request)
+
+
+@router.put("/roles/{role_id}/members", response_model=ApiResponse[list[RoleMemberResponse]])
+async def replace_role_members(
+    role_id: UUID,
+    payload: RoleMembersUpdateRequest,
+    request: Request,
+    scope: Workspace,
+    user: CurrentUser,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    members = await AuthorizationService(db).replace_role_members(
+        scope,
+        user.id,
+        role_id,
+        payload.user_ids,
+    )
+    return ok(members, request)

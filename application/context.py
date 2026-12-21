@@ -8,11 +8,15 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from application.runtime_context import APPLICATION_PREVIEW_TOOLS, APPLICATION_TARGET_KIND
+from application.runtime_context import APPLICATION_PREVIEW_TOOLS
 from core.errors import AgentException
 from harness.domain.prompts.application import render_application_development
 from session.contexts import ContextKind, register_context_kind
-from session.models import SessionContextRecord
+from session.models import (
+    APPLICATION_DEVELOPMENT_KIND,
+    APPLICATION_TARGET_KIND,
+    SessionContextRecord,
+)
 from session.schemas import SessionResponse
 from session.service import SessionContextView, SessionService
 
@@ -20,7 +24,6 @@ if TYPE_CHECKING:
     from application.service import ApplicationDevelopmentContext
     from harness.domain.tool import ToolContext
 
-APPLICATION_DEVELOPMENT_KIND = "application_development"
 APPLICATION_DEVELOPMENT_TOOLS = (
     "application_describe_draft",
     "application_list_files",

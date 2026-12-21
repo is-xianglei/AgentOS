@@ -24,6 +24,11 @@ from ontology.snapshot import canonical_json, find_element, sha256_text
 from ontology_runtime.governance import ActionOutcome, GovernanceService
 from ontology_runtime.queries import AggregateQuery, ObjectQuery, RelatedQuery
 from ontology_runtime.service import OntologyRuntimeService
+from session.models import (
+    APPLICATION_DEVELOPMENT_KIND,
+    APPLICATION_RUNTIME_KIND,
+    APPLICATION_TARGET_KIND,
+)
 from session.schemas import ApplicationPageContext
 from session.service import SessionService
 
@@ -146,9 +151,9 @@ class ApplicationRuntimeService:
         context = await SessionService(self.db).require_active_context(
             session_id, user_id, workspace_id
         )
-        if context.target_kind != "application_version" or context.kind not in {
-            "application_runtime",
-            "application_development",
+        if context.target_kind != APPLICATION_TARGET_KIND or context.kind not in {
+            APPLICATION_RUNTIME_KIND,
+            APPLICATION_DEVELOPMENT_KIND,
         }:
             raise _expired()
         version = await self.repo.get_version(application_id, context.target_id)
@@ -160,7 +165,7 @@ class ApplicationRuntimeService:
         if application is None:
             raise AgentException.message("应用不存在或无权查看", status_code=404)
         mode: RuntimeMode
-        if context.kind == "application_development":
+        if context.kind == APPLICATION_DEVELOPMENT_KIND:
             mode = "development"
             if for_write:
                 raise AgentException.message("开发预览仅允许读取数据", status_code=403)

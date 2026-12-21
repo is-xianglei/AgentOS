@@ -399,19 +399,35 @@ async def prepare_script(
     """
     if not settings.skill_exec_enabled:
         raise AgentException.message(
-            "skill 脚本执行已被禁用(AGENTOS_SKILL_EXEC_ENABLED=false)"
+            "skill 脚本执行已被禁用(AGENTOS_SKILL_EXEC_ENABLED=false)",
+            status_code=403,
+            error_code="SKILL_SCRIPT_EXECUTION_DISABLED",
         )
     rel = normalize_relative_path(relative_path)
     if not rel.startswith("scripts/"):
-        raise AgentException.message(f"脚本路径必须位于 scripts/ 下: {relative_path!r}")
+        raise AgentException.message(
+            f"脚本路径必须位于 scripts/ 下: {relative_path!r}",
+            {"field": "relative_path"},
+            status_code=400,
+            error_code="SKILL_SCRIPT_PATH_INVALID",
+        )
     _, ext = os.path.splitext(rel)
     interpreter = SKILL_EXEC_INTERPRETERS.get(ext)
     if not interpreter:
-        raise AgentException.message(f"脚本扩展名 {ext!r} 不在解释器白名单内,拒绝执行")
+        raise AgentException.message(
+            f"脚本扩展名 {ext!r} 不在解释器白名单内,拒绝执行",
+            {"field": "relative_path"},
+            status_code=400,
+            error_code="SKILL_SCRIPT_INTERPRETER_UNSUPPORTED",
+        )
     source = await read_script_source(db, workspace_id, name, rel)
     skill_name = normalize_relative_path(source.name)
     if "/" in skill_name:
-        raise AgentException.message(f"skill 名称非法: {source.name!r}")
+        raise AgentException.message(
+            f"skill 名称非法: {source.name!r}",
+            status_code=400,
+            error_code="SKILL_NAME_INVALID",
+        )
     files: dict[str, bytes] = {SKILL_MD: source.content.encode("utf-8")}
     for path, entry in source.extra_files.items():
         files[normalize_relative_path(path)] = decode_file(entry)

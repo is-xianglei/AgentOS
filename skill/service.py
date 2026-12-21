@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
+from core.responses import PageResponse
 from skill.bundle import (
     ENCODING_UTF8,
     SKILL_MD,
@@ -20,7 +21,12 @@ from skill.bundle import (
 )
 from skill.models import SkillRecord
 from skill.repository import SkillRepository
-from skill.schemas import SkillDetailResponse, SkillResourceItem, SkillResponse
+from skill.schemas import (
+    SkillDetailResponse,
+    SkillOwnerResponse,
+    SkillResourceItem,
+    SkillResponse,
+)
 
 
 @dataclass(frozen=True)
@@ -273,9 +279,29 @@ class SkillService:
             return "(当前没有可用的 skill)"
         return "\n".join(f"- {r.name}: {r.description}" for r in records)
 
-    async def list_skills(self, workspace_id: UUID) -> list[SkillRecord]:
-        """列表接口:全部未软删 skill(含禁用),按创建时间倒序。"""
-        return await self.repo.list_all(workspace_id)
+    async def list_skills(
+        self,
+        workspace_id: UUID,
+        *,
+        keyword: str | None,
+        is_enabled: bool | None,
+        limit: int,
+        offset: int,
+    ) -> PageResponse[SkillResponse]:
+        """按关键词和启用状态查询管理列表。"""
+        records, total = await self.repo.list_and_count(
+            workspace_id,
+            keyword=keyword,
+            is_enabled=is_enabled,
+            limit=limit,
+            offset=offset,
+        )
+        return PageResponse[SkillResponse](
+            items=[skill_response(record) for record in records],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
 
     async def get_source(self, workspace_id: UUID, skill_id: UUID) -> SkillSource:
         """取 skill 原文供动作层解析与导出；禁用的 skill 同样可取。"""
@@ -306,6 +332,7 @@ class SkillService:
             version=record.version,
             scope=record.scope,
             is_enabled=record.is_enabled,
+            owner=_skill_owner(record),
             created_at=record.created_at,
             updated_at=record.updated_at,
             frontmatter=record.frontmatter or {},
@@ -449,8 +476,9 @@ class SkillService:
         if decision.action == "conflict":
             raise AgentException.message(
                 f"skill 名称已存在且内容不同: {bundle.name}",
-                {"name": bundle.name},
+                {"field": "name"},
                 status_code=409,
+                error_code="SKILL_NAME_CONFLICT",
             )
         if decision.action == "reuse":
             return decision
@@ -505,7 +533,11 @@ class SkillService:
         await self.require_write_access(workspace_id, actor_user_id)
         record = await self.repo.get_by_id(workspace_id, skill_id)
         if record is None:
-            return False
+            raise AgentException.message(
+                "Skill 不存在",
+                status_code=404,
+                error_code="SKILL_NOT_FOUND",
+            )
         # 先请市场清除指向这个 Skill 的安装关联：同名新建会原地复活这一行并沿用原 ID，
         # 关联留着的话，复活后的 Skill 会被误认成从市场装来的。
         # 必须放在软删除之前：市场安装、升级是先锁安装记录、再锁 Skill 行，这里保持同样的顺序，
@@ -568,8 +600,9 @@ def _merge_optional_fields(
 def _name_conflict(name: str) -> AgentException:
     return AgentException.message(
         f"skill 名称已存在: {name}",
-        {"name": name},
+        {"field": "name"},
         status_code=409,
+        error_code="SKILL_NAME_CONFLICT",
     )
 
 
@@ -606,6 +639,23 @@ def _resource_files(extra_files: dict[str, dict[str, str]]) -> list[SkillResourc
         )
         for rel, entry in sorted(extra_files.items())
     ]
+
+
+def _skill_owner(record: SkillRecord) -> SkillOwnerResponse | None:
+    user = record.created_by_user
+    if user is None:
+        return None
+    return SkillOwnerResponse(
+        id=user.id,
+        name=user.full_name or user.username,
+        email=user.email,
+        avatar_url=user.avatar_url,
+    )
+
+
+def skill_response(record: SkillRecord) -> SkillResponse:
+    """将 Skill ORM 记录转换为包含负责人摘要的接口响应。"""
+    return SkillResponse.model_validate(record).model_copy(update={"owner": _skill_owner(record)})
 
 
 # ---------- 读取操作：Skill 系列工具经 ToolContext.read 执行 ----------
@@ -683,7 +733,7 @@ async def create_skill(
     db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, bundle: SkillBundle
 ) -> SkillResponse:
     record = await SkillService(db).create_bundle(workspace_id, actor_user_id, bundle)
-    return SkillResponse.model_validate(record)
+    return skill_response(record)
 
 
 async def update_skill(
@@ -698,7 +748,7 @@ async def update_skill(
     record = await SkillService(db).update_bundle(
         workspace_id, skill_id, actor_user_id, bundle, base_hash=base_hash
     )
-    return SkillResponse.model_validate(record)
+    return skill_response(record)
 
 
 async def replace_skill(
@@ -708,7 +758,7 @@ async def replace_skill(
     record = await SkillService(db).update_bundle(
         workspace_id, skill_id, actor_user_id, bundle, base_hash=ANY_CONTENT
     )
-    return SkillResponse.model_validate(record)
+    return skill_response(record)
 
 
 async def read_skill_source(db: AsyncSession, workspace_id: UUID, skill_id: UUID) -> SkillSource:
@@ -725,16 +775,29 @@ async def read_skill_detail(
     return await SkillService(db).get_detail(workspace_id, skill_id, parses, mimes)
 
 
-async def list_skills(db: AsyncSession, workspace_id: UUID) -> list[SkillResponse]:
-    records = await SkillService(db).list_skills(workspace_id)
-    return [SkillResponse.model_validate(record) for record in records]
+async def list_skills(
+    db: AsyncSession,
+    workspace_id: UUID,
+    *,
+    keyword: str | None,
+    is_enabled: bool | None,
+    limit: int,
+    offset: int,
+) -> PageResponse[SkillResponse]:
+    return await SkillService(db).list_skills(
+        workspace_id,
+        keyword=keyword,
+        is_enabled=is_enabled,
+        limit=limit,
+        offset=offset,
+    )
 
 
 async def set_skill_enabled(
     db: AsyncSession, workspace_id: UUID, skill_id: UUID, actor_user_id: UUID, enabled: bool
 ) -> SkillResponse:
     record = await SkillService(db).set_enabled(workspace_id, skill_id, actor_user_id, enabled)
-    return SkillResponse.model_validate(record)
+    return skill_response(record)
 
 
 async def delete_skill(

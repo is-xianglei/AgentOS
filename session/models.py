@@ -47,6 +47,9 @@ TURN_ACTIVE_STATUSES = ("queued", "running", "awaiting_interaction")
 SESSION_LIFECYCLES = ("active", "archived")
 # 会话上下文的生命周期：同一会话同一时间只有一个 active，其余挂起或关闭。
 CONTEXT_STATUSES = ("active", "suspended", "closed")
+APPLICATION_TARGET_KIND = "application_version"
+APPLICATION_DEVELOPMENT_KIND = "application_development"
+APPLICATION_RUNTIME_KIND = "application_runtime"
 
 
 class SessionRecord(Base):

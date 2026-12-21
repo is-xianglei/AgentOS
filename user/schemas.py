@@ -16,6 +16,13 @@ class UserListRequest(BaseModel):
     phone: str | None = Field(default=None, min_length=1, max_length=32, description="完整手机号")
 
 
+class UserBrief(BaseModel):
+    id: UUID = Field(description="用户ID")
+    name: str = Field(description="显示名称")
+    email: str = Field(description="邮箱")
+    avatar_url: str | None = Field(default=None, description="头像URL")
+
+
 class UserCreateRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64, description="用户名")
     email: EmailStr = Field(description="邮箱")

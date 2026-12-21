@@ -153,4 +153,4 @@ class GroupMemberRecord(Base):
     @property
     def status(self) -> str:
         """根据加入时间呈现审批状态，避免维护重复状态字段。"""
-        return "active" if self.joined_at is not None else "pending"
+        return "joined" if self.joined_at is not None else "pending"

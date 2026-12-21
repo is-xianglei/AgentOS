@@ -5,6 +5,7 @@ from application import api as application_api
 from artifact import api as artifact_api
 from auth import api as auth_api
 from authorization import api as authorization_api
+from core.responses import ApiResponse
 from dataset import api as dataset_api
 from dataset.assets import api as asset_api
 from dataset.pipeline import api as pipeline_api
@@ -31,7 +32,20 @@ from user import api as user_api
 from workflow import api as workflow_api
 from workspace import api as workspace_api
 
-api_router = APIRouter(prefix="/api")
+# 业务异常和参数校验都由全局处理器包装成同一响应外壳。把这些状态码放在
+# 顶层路由上，所有子路由的 OpenAPI 都会声明真实的错误结构。
+_ERROR_RESPONSES = {
+    400: {"model": ApiResponse[None], "description": "请求参数或业务规则错误"},
+    401: {"model": ApiResponse[None], "description": "未认证"},
+    403: {"model": ApiResponse[None], "description": "无权执行此操作"},
+    404: {"model": ApiResponse[None], "description": "资源不存在"},
+    409: {"model": ApiResponse[None], "description": "资源冲突"},
+    422: {"model": ApiResponse[None], "description": "参数校验失败"},
+    500: {"model": ApiResponse[None], "description": "内部错误"},
+    503: {"model": ApiResponse[None], "description": "服务暂不可用"},
+}
+
+api_router = APIRouter(prefix="/api", responses=_ERROR_RESPONSES)
 api_router.include_router(authorization_api.router, tags=["authorization"])
 api_router.include_router(model_service_api.router, prefix="/models", tags=["models"])
 api_router.include_router(agent_api.router, prefix="/agents", tags=["agents"])
@@ -63,6 +77,7 @@ api_router.include_router(skill_api.router, prefix="/skills", tags=["skills"])
 api_router.include_router(user_api.router, prefix="/users", tags=["users"])
 api_router.include_router(workflow_api.router, prefix="/workflows", tags=["workflows"])
 api_router.include_router(workspace_api.router, prefix="/workspaces", tags=["workspaces"])
+api_router.include_router(workspace_api.public_router, tags=["workspace invitations"])
 api_router.include_router(ontology_api.router, prefix="/ontologies", tags=["ontologies"])
 api_router.include_router(
     exploration_api.router, prefix="/ontologies", tags=["ontology-exploration"]

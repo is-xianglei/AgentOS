@@ -1,11 +1,14 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import Boolean, ForeignKey, String, Text, UniqueConstraint, true
 from sqlalchemy.ext.mutable import MutableDict
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base, UUIDPrimaryKey, json_type
+
+if TYPE_CHECKING:
+    from user.models import UserRecord
 
 
 class SkillRecord(Base):
@@ -76,4 +79,7 @@ class SkillRecord(Base):
         nullable=True,
         index=True,
         comment="创建者用户ID（关联 users.id 主键），改用 PostgreSQL 存储前的历史记录为空",
+    )
+    created_by_user: Mapped[UserRecord | None] = relationship(
+        foreign_keys=[created_by_user_id]
     )

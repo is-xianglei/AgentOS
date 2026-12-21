@@ -8,11 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from application.build_diagnostics import ApplicationBuildDiagnostic
 from application.definition import ApplicationDefinition
+from user.schemas import UserBrief
 
 ApplicationVisibility = Literal["private", "workspace"]
 ApplicationName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)
 ]
+ApplicationDescription = Annotated[str, StringConstraints(max_length=100)]
 
 
 VersionNumber = Annotated[
@@ -28,7 +30,7 @@ VersionType = Literal["draft", "release"]
 class ApplicationCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: ApplicationName
-    description: str = ""
+    description: ApplicationDescription = ""
     ontology_release_ids: ReleaseIds
 
 
@@ -44,13 +46,16 @@ class ApplicationResponse(BaseModel):
     id: UUID
     workspace_id: UUID
     developer_user_id: UUID
+    developer_user: UserBrief | None
     name: str
     description: str
     visibility: ApplicationVisibility
     current_version_id: UUID | None
+    created_at: datetime
     updated_at: datetime
     can_develop: bool
     application_version_id: UUID
+    version_number: str | None
     edit_sequence: int
     version_type: VersionType
     build_id: UUID

@@ -4,11 +4,14 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.pagination import Pagination
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from department import service as department_scripts
 from department.schemas import (
     DepartmentAssignmentResponse,
+    DepartmentBatchStatusRequest,
+    DepartmentBatchStatusResponse,
     DepartmentCreateRequest,
     DepartmentDeleteResult,
     DepartmentMemberResponse,
@@ -51,20 +54,25 @@ async def create_department(
 @router.get(
     "/{workspace_id}/departments",
     summary="查询部门列表",
-    response_model=ApiResponse[list[DepartmentResponse]],
+    response_model=ApiResponse[PageResponse[DepartmentResponse]],
 )
 async def list_departments(
     workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    pagination: Pagination,
     *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await department_scripts.list_departments(
-        db, workspace_id, current_user.id
+    page = await department_scripts.list_departments(
+        db,
+        workspace_id,
+        current_user.id,
+        limit=pagination.limit,
+        offset=pagination.offset,
     )
-    return ok(departments, request)
+    return ok(page, request)
 
 
 @router.get(
@@ -82,6 +90,31 @@ async def get_department_tree(
     _require_current_workspace(workspace_id, current_workspace_id)
     tree = await department_scripts.read_department_tree(db, workspace_id, current_user.id)
     return ok(tree, request)
+
+
+@router.post(
+    "/{workspace_id}/departments/batch-status",
+    summary="批量启停部门",
+    description="仅更新选中的部门，不级联修改子部门。部门不存在时整批不更新。",
+    response_model=ApiResponse[DepartmentBatchStatusResponse],
+)
+async def batch_update_department_status(
+    workspace_id: UUID,
+    payload: DepartmentBatchStatusRequest,
+    request: Request,
+    current_user: CurrentUser,
+    current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
+):
+    _require_current_workspace(workspace_id, current_workspace_id)
+    updated_count = await department_scripts.batch_update_status(
+        db,
+        workspace_id,
+        current_user.id,
+        payload.ids,
+        payload.is_active,
+    )
+    return ok(DepartmentBatchStatusResponse(updated_count=updated_count), request)
 
 
 @router.get(

@@ -9,7 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.models import AgentRecord
 from agent.repository import AgentRepository, McpBindingRow
-from agent.schemas import AgentListResponse, AgentMcpBindingResponse, AgentResponse
+from agent.schemas import (
+    AgentListResponse,
+    AgentMcpBindingResponse,
+    AgentOwnerResponse,
+    AgentResponse,
+)
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
@@ -27,6 +32,8 @@ class AgentUpdateFields(TypedDict, total=False):
     system_prompt: str
     model_name: str | None
     is_enabled: bool
+    skill_ids: list[UUID]
+    mcp_servers: list[AgentMcpBindingInput]
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,7 @@ class AgentDefinitionService:
         is_enabled: bool,
         tool_ids: list[UUID],
         skill_ids: list[UUID],
+        mcp_servers: list[AgentMcpBindingInput] | None = None,
     ) -> AgentRecord:
         await self._require_write_access(workspace_id, actor_user_id)
         await self._require_name_available(workspace_id, name)
@@ -120,6 +128,14 @@ class AgentDefinitionService:
             workspace_id,
             skill_ids,
         )
+        normalized_mcp_rows: list[McpBindingRow] = []
+        if mcp_servers:
+            normalized_mcp_rows = self._normalize_mcp_bindings(mcp_servers)
+            await self.mcp_server_service.require_usable(
+                workspace_id,
+                [row.server_id for row in normalized_mcp_rows],
+                actor_user_id=actor_user_id,
+            )
         # 名称预检查无法阻止并发创建同名 Agent，由唯一索引兜底并转成 409。
         try:
             agent = await self.repo.create(
@@ -132,10 +148,16 @@ class AgentDefinitionService:
                 created_by_user_id=actor_user_id,
             )
         except IntegrityError as exc:
-            raise AgentException.message("Agent名称已存在", status_code=409) from exc
+            raise AgentException.message(
+                "Agent名称已存在",
+                {"field": "name"},
+                status_code=409,
+                error_code="AGENT_NAME_CONFLICT",
+            ) from exc
 
         await self.repo.replace_tool_bindings(agent.id, normalized_tool_ids)
         await self.repo.replace_skill_bindings(agent.id, normalized_skill_ids)
+        await self.repo.replace_mcp_bindings(agent.id, normalized_mcp_rows)
         return await self._get_required(workspace_id, agent.id)
 
     async def list_agents(
@@ -147,6 +169,7 @@ class AgentDefinitionService:
         is_enabled: bool | None = None,
         limit: int,
         offset: int,
+        model_name: str | None = None,
     ) -> AgentPage:
         await WorkspaceService(self.db).require_active_membership(
             workspace_id,
@@ -156,6 +179,7 @@ class AgentDefinitionService:
             workspace_id,
             keyword=keyword,
             is_enabled=is_enabled,
+            model_name=model_name,
             limit=limit,
             offset=offset,
         )
@@ -189,14 +213,43 @@ class AgentDefinitionService:
                 exclude_agent_id=agent.id,
             )
 
+        # 绑定字段与基本字段在同一个请求事务内校验和写入，避免前端分三次保存时产生半成品。
+        skill_ids = updates.get("skill_ids")
+        mcp_servers = updates.get("mcp_servers")
+        normalized_skill_ids: list[UUID] | None = None
+        normalized_mcp_rows: list[McpBindingRow] | None = None
+        if skill_ids is not None:
+            normalized_skill_ids = await self.skill_service.require_bindable_skill_ids(
+                workspace_id,
+                skill_ids,
+            )
+        if mcp_servers is not None:
+            normalized_mcp_rows = self._normalize_mcp_bindings(mcp_servers)
+            await self.mcp_server_service.require_usable(
+                workspace_id,
+                [row.server_id for row in normalized_mcp_rows],
+                actor_user_id=actor_user_id,
+            )
+
         # updates 只包含客户端显式提交的字段，字段名与 AgentRecord 列名一致。
         for field_name, value in updates.items():
+            if field_name in {"skill_ids", "mcp_servers"}:
+                continue
             setattr(agent, field_name, value)
         # 预检查之后仍可能有并发请求抢先占用同名，由唯一索引兜底并转成 409。
         try:
             await self.repo.update(agent)
         except IntegrityError as exc:
-            raise AgentException.message("Agent名称已存在", status_code=409) from exc
+            raise AgentException.message(
+                "Agent名称已存在",
+                {"field": "name"},
+                status_code=409,
+                error_code="AGENT_NAME_CONFLICT",
+            ) from exc
+        if normalized_skill_ids is not None:
+            await self.repo.replace_skill_bindings(agent.id, normalized_skill_ids)
+        if normalized_mcp_rows is not None:
+            await self.repo.replace_mcp_bindings(agent.id, normalized_mcp_rows)
         return await self._get_required(workspace_id, agent.id)
 
     async def delete_agent(
@@ -533,7 +586,12 @@ class AgentDefinitionService:
             exclude_agent_id=exclude_agent_id,
         )
         if existing is not None:
-            raise AgentException.message("Agent名称已存在", status_code=409)
+            raise AgentException.message(
+                "Agent名称已存在",
+                {"field": "name"},
+                status_code=409,
+                error_code="AGENT_NAME_CONFLICT",
+            )
 
 
 # ---------- 读取操作：经 AsyncSession 的 read 执行 ----------
@@ -563,16 +621,44 @@ def agent_response(record: AgentRecord) -> AgentResponse:
         )
         for binding in sorted(record.mcp_bindings, key=lambda item: item.server_id)
     ]
+    owner = None
+    if record.created_by_user is not None:
+        owner = AgentOwnerResponse(
+            id=record.created_by_user.id,
+            name=record.created_by_user.full_name or record.created_by_user.username,
+            email=record.created_by_user.email,
+            avatar_url=record.created_by_user.avatar_url,
+        )
     return response.model_copy(
-        update={"tool_ids": tool_ids, "skill_ids": skill_ids, "mcp_servers": mcp_servers}
+        update={
+            "owner": owner,
+            "tool_ids": tool_ids,
+            "skill_ids": skill_ids,
+            "mcp_servers": mcp_servers,
+        }
     )
 
 
 async def create_agent(
     db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, fields: dict[str, Any]
 ) -> AgentResponse:
+    raw_mcp_servers = fields.pop("mcp_servers", [])
+    mcp_servers = [
+        item
+        if isinstance(item, AgentMcpBindingInput)
+        else AgentMcpBindingInput(
+            server_id=item["server_id"],
+            tool_names=None
+            if item.get("tool_names") is None
+            else tuple(item["tool_names"]),
+        )
+        for item in raw_mcp_servers
+    ]
     record = await AgentDefinitionService(db).create_agent(
-        workspace_id=workspace_id, actor_user_id=actor_user_id, **fields
+        workspace_id=workspace_id,
+        actor_user_id=actor_user_id,
+        mcp_servers=mcp_servers,
+        **fields,
     )
     return agent_response(record)
 
@@ -585,12 +671,14 @@ async def list_agents(
     is_enabled: bool | None,
     limit: int,
     offset: int,
+    model_name: str | None = None,
 ) -> AgentListResponse:
     page = await AgentDefinitionService(db).list_agents(
         workspace_id,
         actor_user_id,
         keyword=keyword,
         is_enabled=is_enabled,
+        model_name=model_name,
         limit=limit,
         offset=offset,
     )
@@ -620,6 +708,19 @@ async def update_agent(
     updates: AgentUpdateFields,
 ) -> AgentResponse:
     """部分更新；updates 只含客户端显式提交的字段。"""
+    raw_mcp_servers = updates.get("mcp_servers")
+    if raw_mcp_servers is not None:
+        updates["mcp_servers"] = [
+            item
+            if isinstance(item, AgentMcpBindingInput)
+            else AgentMcpBindingInput(
+                server_id=item["server_id"],
+                tool_names=None
+                if item.get("tool_names") is None
+                else tuple(item["tool_names"]),
+            )
+            for item in raw_mcp_servers
+        ]
     record = await AgentDefinitionService(db).update_agent(workspace_id, agent_id, actor_user_id, updates)
     return agent_response(record)
 

@@ -12,23 +12,37 @@ from authorization.repository import AuthorizationRepository
 from authorization.schemas import (
     PermissionResponse,
     RoleCreateRequest,
+    RoleMemberPreview,
+    RoleMemberResponse,
     RoleResponse,
     RoleSummary,
     RoleUpdateRequest,
 )
 from core.errors import AgentException
+from core.responses import PageResponse
 from database.integrity import unique_conflicts
+from user.service import UserService
 
 _ROLE_NAME_INDEX = "uq_roles_workspace_active_name"
 
 
-def _role_response(role: RoleRecord, codes: Collection[str]) -> RoleResponse:
+def _role_response(
+    role: RoleRecord,
+    codes: Collection[str],
+    *,
+    member_count: int = 0,
+    member_preview: list[RoleMemberPreview] | None = None,
+) -> RoleResponse:
     summary = RoleSummary.model_validate(role)
     return RoleResponse(
         **summary.model_dump(),
         workspace_id=role.workspace_id,
         description=role.description,
         permission_codes=tuple(sorted(codes)),
+        member_count=member_count,
+        member_preview=member_preview or [],
+        created_at=role.created_at,
+        updated_at=role.updated_at,
     )
 
 
@@ -79,7 +93,11 @@ class AuthorizationService:
         permissions = await self.repo.permissions()
         permission_ids = {row.id for row in permissions if row.code in Permission}
         if len(permission_ids) != len(Permission):
-            raise AgentException.message("工作区权限目录不完整，请先执行数据库迁移")
+            raise AgentException.message(
+                "工作区权限目录不完整，请先执行数据库迁移",
+                status_code=500,
+                error_code="PERMISSION_CATALOG_INCOMPLETE",
+            )
         role = RoleRecord(
             workspace_id=workspace_id,
             code=ADMIN_ROLE_CODE,
@@ -103,21 +121,122 @@ class AuthorizationService:
             PermissionResponse.model_validate(row) for row in rows if row.code in Permission
         ]
 
-    async def list_roles(self, workspace_id: UUID, actor_id: UUID) -> list[RoleResponse]:
+    async def list_roles(
+        self,
+        workspace_id: UUID,
+        actor_id: UUID,
+        *,
+        limit: int,
+        offset: int,
+    ) -> PageResponse[RoleResponse]:
         await self.require(workspace_id, actor_id, Permission.ROLE_MANAGE)
-        roles = await self.repo.roles(workspace_id)
-        by_role = await self.repo.role_codes({role.id for role in roles})
-        return [
-            _role_response(role, by_role.get(role.id, ()))
-            for role in roles
-        ]
+        total = await self.repo.count_roles(workspace_id)
+        roles = await self.repo.roles(workspace_id, limit=limit, offset=offset)
+        role_ids = {role.id for role in roles}
+        by_role = await self.repo.role_codes(role_ids)
+        counts = await self.repo.role_member_counts(role_ids)
+        preview_ids: list[UUID] = []
+        role_preview_ids = await self.repo.role_member_previews(
+            workspace_id,
+            role_ids,
+            limit=3,
+        )
+        for role in roles:
+            ids = role_preview_ids.get(role.id, [])
+            preview_ids.extend(ids)
+        users = await UserService(self.db).list_users_by_ids(list(dict.fromkeys(preview_ids)))
+        user_map = {user.id: user for user in users}
+        responses: list[RoleResponse] = []
+        for role in roles:
+            preview: list[RoleMemberPreview] = []
+            for user_id in role_preview_ids.get(role.id, []):
+                user = user_map.get(user_id)
+                if user is None:
+                    continue
+                preview.append(
+                    RoleMemberPreview(
+                        id=user.id,
+                        name=user.full_name or user.username,
+                        avatar_url=user.avatar_url,
+                    )
+                )
+            responses.append(
+                _role_response(
+                    role,
+                    by_role.get(role.id, ()),
+                    member_count=counts.get(role.id, 0),
+                    member_preview=preview,
+                )
+            )
+        return PageResponse[RoleResponse](items=responses, total=total, limit=limit, offset=offset)
+
+    async def list_role_members(
+        self,
+        workspace_id: UUID,
+        actor_id: UUID,
+        role_id: UUID,
+    ) -> list[RoleMemberResponse]:
+        await self.require(workspace_id, actor_id, Permission.ROLE_MANAGE)
+        role = await self.repo.role(workspace_id, role_id)
+        if role is None:
+            raise AgentException.message("角色不存在", status_code=404)
+        user_ids = await self.repo.role_member_user_ids(workspace_id, role_id)
+        users = await UserService(self.db).list_users_by_ids(user_ids)
+        user_map = {user.id: user for user in users}
+        result: list[RoleMemberResponse] = []
+        for user_id in user_ids:
+            user = user_map.get(user_id)
+            if user is None:
+                continue
+            result.append(
+                RoleMemberResponse(
+                    id=user.id,
+                    name=user.full_name or user.username,
+                    email=user.email,
+                    avatar_url=user.avatar_url,
+                )
+            )
+        return result
+
+    async def replace_role_members(
+        self,
+        workspace_id: UUID,
+        actor_id: UUID,
+        role_id: UUID,
+        user_ids: Collection[UUID],
+    ) -> list[RoleMemberResponse]:
+        await self._lock_role_management(workspace_id, actor_id)
+        role = await self.repo.role(workspace_id, role_id)
+        if role is None:
+            raise AgentException.message("角色不存在", status_code=404)
+        from workspace.service import WorkspaceService
+
+        normalized_user_ids = list(dict.fromkeys(user_ids))
+        members = await WorkspaceService(self.db).require_active_user_ids(
+            workspace_id,
+            normalized_user_ids,
+        )
+        if role.is_system and not members:
+            raise AgentException.message("工作区必须保留至少一位管理员", status_code=409)
+        await self.repo.replace_role_members(
+            workspace_id,
+            role.id,
+            {member.id for member in members},
+            actor_id,
+        )
+        return await self.list_role_members(workspace_id, actor_id, role_id)
 
     async def create_role(
         self, workspace_id: UUID, actor_id: UUID, payload: RoleCreateRequest
     ) -> RoleResponse:
         await self._lock_role_management(workspace_id, actor_id)
         if payload.name.casefold() == ADMIN_ROLE_CODE:
-            raise AgentException.message("Admin 为系统保留角色名", status_code=409)
+            raise AgentException.message(
+                "Admin 为系统保留角色名",
+                {"field": "name"},
+                status_code=409,
+                error_code="ROLE_NAME_RESERVED",
+            )
         permission_ids = await self._delegable_ids(payload.permission_codes)
         role = RoleRecord(
             workspace_id=workspace_id,
@@ -128,7 +247,12 @@ class AuthorizationService:
             created_by_user_id=actor_id,
         )
         conflicts = {
-            _ROLE_NAME_INDEX: AgentException.message("工作区已存在同名角色", status_code=409)
+            _ROLE_NAME_INDEX: AgentException.message(
+                "工作区已存在同名角色",
+                {"field": "name"},
+                status_code=409,
+                error_code="ROLE_NAME_CONFLICT",
+            )
         }
         with unique_conflicts(conflicts):
             await self.repo.create_role(role)
@@ -141,10 +265,20 @@ class AuthorizationService:
         await self._lock_role_management(workspace_id, actor_id)
         role = await self._editable_role(workspace_id, role_id)
         if payload.name.casefold() == ADMIN_ROLE_CODE:
-            raise AgentException.message("Admin 为系统保留角色名", status_code=409)
+            raise AgentException.message(
+                "Admin 为系统保留角色名",
+                {"field": "name"},
+                status_code=409,
+                error_code="ROLE_NAME_RESERVED",
+            )
         permission_ids = await self._delegable_ids(payload.permission_codes)
         conflicts = {
-            _ROLE_NAME_INDEX: AgentException.message("工作区已存在同名角色", status_code=409)
+            _ROLE_NAME_INDEX: AgentException.message(
+                "工作区已存在同名角色",
+                {"field": "name"},
+                status_code=409,
+                error_code="ROLE_NAME_CONFLICT",
+            )
         }
         with unique_conflicts(conflicts):
             role.name = payload.name

@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import all_, func, literal, select
+from sqlalchemy import all_, func, literal, select, update
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -86,13 +86,27 @@ class DepartmentRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_by_workspace(self, workspace_id: UUID) -> list[DepartmentRecord]:
+    async def list_by_workspace(
+        self,
+        workspace_id: UUID,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[DepartmentRecord]:
         stmt = (
             select(DepartmentRecord)
             .where(DepartmentRecord.workspace_id == workspace_id)
             .order_by(DepartmentRecord.sort_order, DepartmentRecord.name, DepartmentRecord.id)
         )
+        if limit is not None:
+            stmt = stmt.limit(limit).offset(offset)
         return list(await self.db.scalars(stmt))
+
+    async def count_by_workspace(self, workspace_id: UUID) -> int:
+        stmt = select(func.count(DepartmentRecord.id)).where(
+            DepartmentRecord.workspace_id == workspace_id
+        )
+        return await self.db.scalar(stmt) or 0
 
     async def list_ancestors(
         self,
@@ -211,3 +225,16 @@ class DepartmentRepository:
         department.is_deleted = True
         department.deleted_at = datetime.now(UTC)
         await self.db.flush()
+
+    async def clear_manager_assignments(self, workspace_id: UUID, user_id: UUID) -> None:
+        """清除工作区内有效部门对指定用户的负责人引用。"""
+        stmt = (
+            update(DepartmentRecord)
+            .where(
+                DepartmentRecord.workspace_id == workspace_id,
+                DepartmentRecord.manager_id == user_id,
+                DepartmentRecord.is_deleted.is_(False),
+            )
+            .values(manager_id=None, updated_at=func.now())
+        )
+        await self.db.execute(stmt)

@@ -74,8 +74,9 @@ def _key_taken(server_key: str) -> AgentException:
     # 不透露 key 被谁占用：可能是别人的私有 server。
     return AgentException.message(
         "server_key 已被占用",
-        {"server_key": server_key},
+        {"field": "server_key"},
         status_code=409,
+        error_code="MCP_SERVER_KEY_CONFLICT",
     )
 
 
@@ -265,23 +266,28 @@ class McpServerService:
 
     # ---------- 读：列表与详情不读凭证表 ----------
 
-    async def list_servers(self, workspace_id: UUID, actor_user_id: UUID) -> list[McpServerView]:
+    async def list_servers(
+        self, workspace_id: UUID, actor_user_id: UUID, *, limit: int, offset: int
+    ) -> tuple[tuple[McpServerView, ...], int]:
         """管理员看全部共享 server，成员只看已启用的，另加本人的私有 server；共享在前。"""
         is_admin = await self._is_admin(workspace_id, actor_user_id)
-        records = await self.repo.list_visible(
+        records, total = await self.repo.list_visible(
             workspace_id,
             actor_user_id,
             include_disabled_shared=is_admin,
+            limit=limit,
+            offset=offset,
         )
         authorizations = await self._oauth_authorizations(records, actor_user_id)
-        return [
+        views = tuple(
             _view(
                 record,
                 writable=self._writable(record, actor_user_id, is_admin=is_admin),
                 oauth=authorizations.get(record.id),
             )
             for record in records
-        ]
+        )
+        return views, total
 
     async def get_server(
         self,
@@ -994,8 +1000,13 @@ async def list_visible_servers(
     db: AsyncSession,
     workspace_id: UUID,
     actor_user_id: UUID,
-) -> list[McpServerView]:
-    return await McpServerService(db).list_servers(workspace_id, actor_user_id)
+    *,
+    limit: int,
+    offset: int,
+) -> tuple[tuple[McpServerView, ...], int]:
+    return await McpServerService(db).list_servers(
+        workspace_id, actor_user_id, limit=limit, offset=offset
+    )
 
 
 async def read_server(

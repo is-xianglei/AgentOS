@@ -5,6 +5,17 @@
 
 from typing import TYPE_CHECKING, Any
 
+_DEFAULT_ERROR_CODES = {
+    400: "BAD_REQUEST",
+    401: "UNAUTHORIZED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    409: "CONFLICT",
+    422: "VALIDATION_ERROR",
+    500: "INTERNAL_ERROR",
+    503: "SERVICE_UNAVAILABLE",
+}
+
 if TYPE_CHECKING:
     # 仅作类型标注：加载期不导入 FastAPI。
     from fastapi import Request
@@ -26,8 +37,8 @@ class AgentException(Exception):
         self.message = message
         self.details = details or {}
         self.status_code = status_code or type(self).status_code
-        # 错误码只在调用方显式给出时写进响应外壳，前端按它分支；没有错误码的已有接口外壳不变。
-        self.error_code = error_code
+        # 未细分的旧错误仍返回稳定的通用码，具体业务分支应提供更精确的错误码。
+        self.error_code = error_code or _DEFAULT_ERROR_CODES.get(self.status_code, "HTTP_ERROR")
         super().__init__(message)
 
     @classmethod
@@ -69,11 +80,13 @@ def error_payload(
 ) -> dict[str, Any]:
     """构造错误响应外壳;request_id 由请求上下文中间件写入 request.state。
 
-    error_code 为空时不写这个键，没有错误码的接口外壳与原来一致。
+    所有错误响应都包含稳定错误码；具体业务错误可以传入更精确的码。
     """
-    error: dict[str, Any] = {"message": message, "details": details or {}}
-    if error_code is not None:
-        error = {"error_code": error_code, **error}
+    error: dict[str, Any] = {
+        "error_code": error_code or "INTERNAL_ERROR",
+        "message": message,
+        "details": details or {},
+    }
     return {
         "data": None,
         "error": error,

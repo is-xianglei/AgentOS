@@ -48,17 +48,24 @@ class McpServerRepository:
         user_id: UUID,
         *,
         include_disabled_shared: bool,
-    ) -> list[McpServerRecord]:
+        limit: int,
+        offset: int,
+    ) -> tuple[list[McpServerRecord], int]:
         """共享 server（按需排除停用的）加上 user_id 本人的私有 server，私有在后、各自按 key 排序。"""
         shared = McpServerRecord.owner_user_id.is_(None)
         if not include_disabled_shared:
             shared = shared & McpServerRecord.is_enabled.is_(True)
-        stmt = (
-            self._in_workspace(workspace_id)
-            .where(or_(shared, McpServerRecord.owner_user_id == user_id))
-            .order_by(McpServerRecord.owner_user_id.is_not(None), McpServerRecord.server_key)
+        stmt = self._in_workspace(workspace_id).where(
+            McpServerRecord.is_deleted.is_(False),
+            or_(shared, McpServerRecord.owner_user_id == user_id),
         )
-        return list(await self.db.scalars(stmt))
+        total = await self.db.scalar(stmt.with_only_columns(func.count(McpServerRecord.id)))
+        page = stmt.order_by(
+            McpServerRecord.owner_user_id.is_not(None),
+            McpServerRecord.server_key,
+            McpServerRecord.id,
+        ).limit(limit).offset(offset)
+        return list(await self.db.scalars(page)), int(total or 0)
 
     async def list_enabled_usable(self, workspace_id: UUID, user_id: UUID) -> list[McpServerRecord]:
         """回合可用的 server：已启用的共享 server，加上 user_id 本人已启用的私有 server。"""

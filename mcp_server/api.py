@@ -15,9 +15,10 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from api.deps import get_mcp_admin_service
+from api.pagination import PageLimit, PageOffset
 from core.config import settings
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from harness.app.mcp_admin import McpAdminService
 from harness.domain.mcp_oauth import oauth_client_metadata_document
 from mcp_server.schemas import (
@@ -38,10 +39,17 @@ router = APIRouter()
 AdminService = Annotated[McpAdminService, Depends(get_mcp_admin_service)]
 
 
-@router.get("/servers", response_model=ApiResponse[list[McpServerResponse]])
-async def list_servers(request: Request, service: AdminService):
-    servers = await service.list_servers()
-    return ok([McpServerResponse.from_view(server) for server in servers], request)
+@router.get("/servers", response_model=ApiResponse[PageResponse[McpServerResponse]])
+async def list_servers(
+    request: Request,
+    service: AdminService,
+    limit: PageLimit = 50,
+    offset: PageOffset = 0,
+):
+    servers, total = await service.list_servers(limit=limit, offset=offset)
+    items = [McpServerResponse.from_view(server) for server in servers]
+    page = PageResponse[McpServerResponse](items=items, total=total, limit=limit, offset=offset)
+    return ok(page, request)
 
 
 @router.post("/servers", response_model=ApiResponse[McpServerCreateResponse])

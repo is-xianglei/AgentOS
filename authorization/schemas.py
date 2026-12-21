@@ -1,5 +1,6 @@
 """供角色管理页面和工作区成员接口使用的契约。"""
 
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -26,10 +27,24 @@ class RoleSummary(BaseModel):
     is_system: bool
 
 
+class RoleMemberPreview(BaseModel):
+    id: UUID
+    name: str
+    avatar_url: str | None = None
+
+
+class RoleMemberResponse(RoleMemberPreview):
+    email: str
+
+
 class RoleResponse(RoleSummary):
     workspace_id: UUID
     description: str
     permission_codes: tuple[str, ...]
+    member_count: int = 0
+    member_preview: list["RoleMemberPreview"] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
 
 
 class RoleCreateRequest(BaseModel):
@@ -51,4 +66,14 @@ class MemberRolesUpdateRequest(BaseModel):
 
     role_ids: list[UUID] = Field(
         max_length=200, description="覆盖成员角色列表，空数组撤销全部角色"
+    )
+
+
+class RoleMembersUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_ids: list[UUID] = Field(
+        default_factory=list,
+        max_length=5000,
+        description="覆盖该角色的工作区成员用户ID集合",
     )

@@ -10,6 +10,12 @@ class RegisterRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64, description="用户名")
     password: str = Field(min_length=6, max_length=128, description="密码")
     full_name: str | None = Field(default=None, max_length=128, description="全名")
+    invitation_token: str | None = Field(
+        default=None,
+        min_length=32,
+        max_length=256,
+        description="工作区邀请注册链接 token，首位平台管理员初始化时可省略",
+    )
 
 
 class LoginRequest(BaseModel):

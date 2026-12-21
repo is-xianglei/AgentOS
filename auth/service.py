@@ -20,7 +20,8 @@ from user.repository import UserRepository
 from user.schemas import UserResponse
 from user.service import EMAIL_INDEX, USERNAME_INDEX, UserService
 from workspace.models import WorkspaceRecord
-from workspace.service import WORKSPACE_IDENTIFIER_INDEXES, WorkspaceService
+from workspace import service as workspace_scripts
+from workspace.service import JOIN_REQUEST_PENDING_INDEX, WORKSPACE_IDENTIFIER_INDEXES, WorkspaceService
 
 
 def _pick_default_workspace(workspaces: list[WorkspaceRecord]) -> WorkspaceRecord | None:
@@ -65,11 +66,23 @@ class AuthService:
         username: str,
         password: str,
         full_name: str | None = None,
+        invitation_token: str | None = None,
     ) -> SignInAccount:
-        """仅首个平台注册用户初始化工作区，其余账号等候邀请和授权。"""
+        """首位用户初始化平台，其他注册用户通过有效注册链接创建待审核申请。"""
         # 平台首个注册用户自动成为平台管理员。判定规则属于 user 域，
         # 方法内会加咨询锁，必须在插入用户之前调用。
         is_first_user = await UserService(self.db).lock_and_check_first_user()
+        invitation_target = None
+        if not is_first_user:
+            if invitation_token is None:
+                raise AgentException.message(
+                    "注册需要有效的工作区邀请链接",
+                    status_code=400,
+                    error_code="INVITATION_TOKEN_REQUIRED",
+                )
+            invitation_target = await WorkspaceService(self.db).resolve_invitation_token(
+                invitation_token
+            )
 
         hashed_password = self._hash_password(password)
         user = await self.repo.create(
@@ -80,6 +93,7 @@ class AuthService:
             is_platform_admin=is_first_user,
         )
         if not is_first_user:
+            await workspace_scripts.create_join_request(self.db, invitation_target, user.id)
             return SignInAccount(user=user, workspace_id=None)
         workspaces = WorkspaceService(self.db)
         workspace = await workspaces.create_personal_workspace(user.id, username, full_name)
@@ -186,6 +200,7 @@ async def register_account(db: AsyncSession, payload: RegisterRequest) -> Signed
             username=payload.username,
             password=payload.password,
             full_name=payload.full_name,
+            invitation_token=payload.invitation_token,
         )
     return _signed_in(account)
 
@@ -204,6 +219,11 @@ def _registration_conflicts(payload: RegisterRequest) -> dict[str, AgentExceptio
             "用户名已被占用，请换一个用户名重新注册", username, status_code=409
         ),
         **dict.fromkeys(WORKSPACE_IDENTIFIER_INDEXES, workspace_taken),
+        JOIN_REQUEST_PENDING_INDEX: AgentException.message(
+            "已有一条待审核的工作区申请",
+            status_code=409,
+            error_code="WORKSPACE_JOIN_REQUEST_PENDING",
+        ),
     }
 
 

@@ -33,6 +33,7 @@ class AgentRepository:
     ) -> Select[tuple[AgentRecord]]:
         """预加载工具、Skill 与 MCP server 绑定，避免异步会话中访问关系时触发懒加载。"""
         return stmt.options(
+            selectinload(AgentRecord.created_by_user),
             selectinload(AgentRecord.tool_bindings),
             selectinload(AgentRecord.skill_bindings),
             selectinload(AgentRecord.mcp_bindings),
@@ -137,6 +138,7 @@ class AgentRepository:
         *,
         keyword: str | None = None,
         is_enabled: bool | None = None,
+        model_name: str | None = None,
         limit: int,
         offset: int,
     ) -> tuple[list[AgentRecord], int]:
@@ -151,6 +153,8 @@ class AgentRepository:
             )
         if is_enabled is not None:
             filters.append(AgentRecord.is_enabled.is_(is_enabled))
+        if model_name:
+            filters.append(AgentRecord.model_name == model_name.strip())
         total = await self.db.scalar(select(func.count(AgentRecord.id)).where(*filters))
         stmt = self._with_bindings(
             select(AgentRecord)

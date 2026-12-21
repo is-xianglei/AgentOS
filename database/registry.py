@@ -129,4 +129,9 @@ from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRec
 from tools.models import ToolCallRecord, ToolRecord  # noqa: F401
 from user.models import UserRecord  # noqa: F401
 from workflow.models import WorkflowAgentRecord, WorkflowRecord, WorkflowTurnRecord  # noqa: F401
-from workspace.models import WorkspaceMemberRecord, WorkspaceRecord  # noqa: F401
+from workspace.models import (  # noqa: F401
+    WorkspaceInvitationLinkRecord,
+    WorkspaceJoinRequestRecord,
+    WorkspaceMemberRecord,
+    WorkspaceRecord,
+)

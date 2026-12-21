@@ -1,8 +1,10 @@
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import desc, func, or_, select, true, update
+from sqlalchemy import Select, case, cast, desc, func, or_, select, true, update
+from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import ScalarSelect
 
@@ -11,6 +13,9 @@ from memory.models import TurnMemoryContextRecord
 from permission.models import PermissionRuleRecord
 from plan.models import SessionPlanRecord
 from session.models import (
+    APPLICATION_DEVELOPMENT_KIND,
+    APPLICATION_RUNTIME_KIND,
+    APPLICATION_TARGET_KIND,
     TURN_ACTIVE_STATUSES,
     SessionContextRecord,
     SessionInputRecord,
@@ -50,6 +55,34 @@ _SESSION_CHILD_MODELS = (
     InteractionRequestRecord,
     SessionPlanRecord,
 )
+_UUID_PATTERN = (
+    "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    "[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _legacy_application_fields() -> tuple[Any, Any]:
+    """解析旧会话 metadata 中的应用版本和模式，仅接受完整 UUID。"""
+    version_text = SessionRecord.extra["application_version_id"].as_string()
+    version_id = case(
+        (
+            version_text.op("~")(_UUID_PATTERN),
+            cast(version_text, PostgreSQLUUID(as_uuid=True)),
+        ),
+        else_=None,
+    )
+    mode = case(
+        (
+            SessionRecord.extra["mode"].as_string() == "development",
+            APPLICATION_DEVELOPMENT_KIND,
+        ),
+        (
+            SessionRecord.extra["mode"].as_string() == "production",
+            APPLICATION_RUNTIME_KIND,
+        ),
+        else_=None,
+    )
+    return version_id, mode
 
 
 class SessionRepository:
@@ -123,10 +156,95 @@ class SessionRepository:
         department_scope_ids: list[UUID],
         group_ids: list[UUID],
     ) -> list[tuple[SessionRecord, str | None, str | None]]:
-        """按调用方已解析的组织范围查询当前用户可读会话，连同各自最近一轮的状态与终态原因（没有轮次为 None）。
+        """查询可读的普通会话，应用上下文挂起后仍归入应用会话。"""
+        application_context = (
+            select(SessionContextRecord.id)
+            .where(
+                SessionContextRecord.session_id == SessionRecord.id,
+                SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
+                SessionContextRecord.is_deleted.is_(False),
+            )
+            .exists()
+        )
+        legacy_version_id, legacy_kind = _legacy_application_fields()
+        legacy_application = legacy_version_id.is_not(None) & legacy_kind.is_not(None)
+        stmt = self._accessible_query(
+            user_id,
+            workspace_id,
+            department_scope_ids,
+            group_ids,
+        ).where(~application_context, ~legacy_application)
+        return [(row[0], row[1], row[2]) for row in await self.db.execute(stmt)]
 
-        最近一轮经 LATERAL 按 (session_id, sequence) 索引倒序取一条，派生会话运行态（§6.1）。
-        """
+    async def list_application_sessions(
+        self,
+        user_id: UUID,
+        workspace_id: UUID,
+        *,
+        application_version_ids: Collection[UUID],
+        context_kind: str | None = None,
+        department_scope_ids: list[UUID],
+        group_ids: list[UUID],
+    ) -> list[tuple[SessionRecord, str | None, str | None, UUID, str]]:
+        """按当前或最后关联的应用上下文查询可读会话。"""
+        # 按最近的应用绑定确定归属，切换后会话只显示在最近关联的应用下。
+        context_target_id = (
+            select(SessionContextRecord.target_id)
+            .where(
+                SessionContextRecord.session_id == SessionRecord.id,
+                SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
+                SessionContextRecord.is_deleted.is_(False),
+            )
+            .order_by(
+                (SessionContextRecord.status == "active").desc(),
+                SessionContextRecord.updated_at.desc(),
+                SessionContextRecord.id.desc(),
+            )
+            .limit(1)
+            .scalar_subquery()
+        )
+        context_kind_value = (
+            select(SessionContextRecord.kind)
+            .where(
+                SessionContextRecord.session_id == SessionRecord.id,
+                SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
+                SessionContextRecord.is_deleted.is_(False),
+            )
+            .order_by(
+                (SessionContextRecord.status == "active").desc(),
+                SessionContextRecord.updated_at.desc(),
+                SessionContextRecord.id.desc(),
+            )
+            .limit(1)
+            .scalar_subquery()
+        )
+        legacy_version_id, legacy_kind = _legacy_application_fields()
+        app_version_id = func.coalesce(context_target_id, legacy_version_id).label(
+            "application_version_id"
+        )
+        app_kind = func.coalesce(context_kind_value, legacy_kind).label(
+            "application_context_kind"
+        )
+        stmt = (
+            self._accessible_query(user_id, workspace_id, department_scope_ids, group_ids)
+            .add_columns(app_version_id, app_kind)
+            .where(
+                app_version_id.in_(application_version_ids),
+                app_kind.in_((APPLICATION_DEVELOPMENT_KIND, APPLICATION_RUNTIME_KIND)),
+            )
+        )
+        if context_kind is not None:
+            stmt = stmt.where(app_kind == context_kind)
+        return [(row[0], row[1], row[2], row[3], row[4]) for row in await self.db.execute(stmt)]
+
+    def _accessible_query(
+        self,
+        user_id: UUID,
+        workspace_id: UUID,
+        department_scope_ids: list[UUID],
+        group_ids: list[UUID],
+    ) -> Select[tuple[SessionRecord, str | None, str | None]]:
+        """复用会话读权限和最近轮次查询，由调用方附加会话归属条件。"""
         # 满足任一条件即可读：本人创建、工作区/公开可见、直接共享给本人、
         # 共享给本人直属部门或其有效祖先部门、共享给本人所在的任一群组。
         access_conditions = [
@@ -149,9 +267,9 @@ class SessionRepository:
             .limit(1)
             .lateral("latest_turn")
         )
-        stmt = (
+        return (
             select(SessionRecord, latest.c.status, latest.c.end_reason)
-            .outerjoin(latest, true())
+            .outerjoin_from(SessionRecord, latest, true())
             .where(
                 SessionRecord.workspace_id == workspace_id,
                 SessionRecord.user_id.is_not(None),
@@ -159,7 +277,6 @@ class SessionRepository:
             )
             .order_by(desc(SessionRecord.last_active_at), desc(SessionRecord.id))
         )
-        return [(row[0], row[1], row[2]) for row in await self.db.execute(stmt)]
 
     async def latest_turn_state(self, session_id: UUID) -> tuple[str, str | None] | None:
         """会话最近一轮的状态与终态原因（按轮次序号倒序），没有轮次时为 None；派生会话运行态用（§6.1）。"""

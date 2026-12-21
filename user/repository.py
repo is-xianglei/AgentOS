@@ -1,7 +1,7 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import any_, func, literal, select
+from sqlalchemy import any_, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -97,6 +97,19 @@ class UserRepository:
         if not user_ids:
             return []
         stmt = select(UserRecord).where(UserRecord.id.in_(user_ids)).order_by(UserRecord.id)
+        return list(await self.db.scalars(stmt))
+
+    async def list_ids_by_keyword(self, keyword: str) -> list[UUID]:
+        """按姓名、用户名或邮箱匹配用户 ID，供组织域组合分页筛选。"""
+        pattern = f"%{keyword.strip()}%"
+        stmt = select(UserRecord.id).where(
+            UserRecord.is_deleted.is_(False),
+            or_(
+                UserRecord.full_name.ilike(pattern),
+                UserRecord.username.ilike(pattern),
+                UserRecord.email.ilike(pattern),
+            ),
+        )
         return list(await self.db.scalars(stmt))
 
     async def update(self, user: UserRecord) -> UserRecord:

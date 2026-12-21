@@ -43,7 +43,7 @@ router = APIRouter()
 AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
 
 
-@router.get("", summary="查询会话列表", response_model=ApiResponse[list[SessionResponse]])
+@router.get("", summary="查询普通会话列表", response_model=ApiResponse[list[SessionResponse]])
 async def list_sessions(
     request: Request,
     current_user: CurrentUser,

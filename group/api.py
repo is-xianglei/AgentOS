@@ -3,12 +3,16 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.pagination import PageLimit, PageOffset
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from group import service as group_scripts
 from group.schemas import (
     GroupCreateRequest,
+    GroupCreatedAt,
     GroupJoinResponse,
+    GroupMemberBatchInviteRequest,
+    GroupMemberBatchInviteResponse,
     GroupMemberInviteRequest,
     GroupMemberResponse,
     GroupMemberRoleUpdateRequest,
@@ -48,7 +52,7 @@ async def create_group(
 @router.get(
     "/workspaces/{workspace_id}/groups",
     summary="查询群组列表",
-    response_model=ApiResponse[list[GroupResponse]],
+    response_model=ApiResponse[PageResponse[GroupResponse]],
 )
 async def list_groups(
     workspace_id: UUID,
@@ -57,11 +61,29 @@ async def list_groups(
     current_workspace_id: CurrentWorkspaceId,
     group_type: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=128),
+    include_inactive: bool = Query(default=True),
+    created_from: GroupCreatedAt | None = Query(
+        default=None, description="创建时间起点（含），须传带时区的 ISO 8601 时间"
+    ),
+    created_to: GroupCreatedAt | None = Query(
+        default=None, description="创建时间终点（不含），须传带时区的 ISO 8601 时间"
+    ),
+    limit: PageLimit = 50,
+    offset: PageOffset = 0,
     *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
     groups = await group_scripts.list_groups(
-        db, workspace_id, current_user.id, group_type, search
+        db,
+        workspace_id,
+        current_user.id,
+        group_type,
+        search,
+        include_inactive,
+        created_from=created_from,
+        created_to=created_to,
+        limit=limit,
+        offset=offset,
     )
     return ok(groups, request)
 
@@ -155,18 +177,28 @@ async def list_group_members(
 @router.post(
     "/workspaces/{workspace_id}/groups/{group_id}/members/invite",
     summary="邀请群组成员",
-    response_model=ApiResponse[GroupJoinResponse],
+    response_model=ApiResponse[GroupJoinResponse | GroupMemberBatchInviteResponse],
 )
 async def invite_group_member(
     workspace_id: UUID,
     group_id: UUID,
-    payload: GroupMemberInviteRequest,
+    payload: GroupMemberInviteRequest | GroupMemberBatchInviteRequest,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
+    if isinstance(payload, GroupMemberBatchInviteRequest):
+        result = await group_scripts.invite_members(
+            db,
+            workspace_id,
+            group_id,
+            current_user.id,
+            payload.user_ids,
+            payload.role,
+        )
+        return ok(result, request)
     member = await group_scripts.invite_member(
         db,
         workspace_id,

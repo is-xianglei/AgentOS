@@ -731,6 +731,19 @@ class ApplicationRepository:
             stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
         return await self.db.scalar(stmt)
 
+    async def session_version_types(
+        self, application_id: UUID, *, published_only: bool
+    ) -> dict[UUID, str]:
+        """历史会话仍可关联此前发布的版本。"""
+        version = ApplicationVersionRecord
+        stmt = select(version.id, version.version_type).where(
+            version.application_id == application_id
+        )
+        if published_only:
+            stmt = stmt.where(version.version_type == "release")
+        rows = await self.db.execute(stmt)
+        return {version_id: version_type for version_id, version_type in rows}
+
     async def visible_version_numbers(
         self, workspace_id: UUID, user_id: UUID, version_ids: set[UUID]
     ) -> dict[UUID, str]:
