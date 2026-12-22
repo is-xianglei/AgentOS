@@ -74,7 +74,8 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
     "dataset.api": {
         Permission.DATASET_READ: {
             "list_datasets", "get_import", "list_migrations", "get_migration", "get_schema",
-            "list_versions", "preview", "list_curated", "get_curated", "review_diff",
+            "list_versions", "preview", "list_curated", "get_curated", "get_curated_quality",
+            "review_diff",
         },
         Permission.DATASET_WRITE: {
             "start_import", "commit_import", "submit_migration", "create_table",

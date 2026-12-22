@@ -3,6 +3,7 @@
 固定段路由（runs/{run_id}）排在 /{pipeline_id} 之前注册。
 """
 
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -193,9 +194,10 @@ async def dry_run_rows(
     output_index: int = Query(default=0, ge=0),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=500),
+    view: Literal["mapped", "raw"] = Query(default="mapped", description="读取入湖映射或原始输出"),
 ):
     data = await pipeline_actions.dry_run_rows(
-        db, workspace_id, pipeline_id, dry_run_id, output_index, page, page_size
+        db, workspace_id, pipeline_id, dry_run_id, output_index, page, page_size, view=view
     )
     return ok(data, request)
 

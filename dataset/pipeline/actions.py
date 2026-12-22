@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -77,6 +77,20 @@ import os
 import traceback
 
 
+def result_format_error(result):
+    # JSON 的 default=str 会抹去二进制值的类型，必须在沙箱内、序列化之前检查。
+    rows = result if isinstance(result, list) else [result]
+    for index, row in enumerate(rows, start=1):
+        cells = row.items() if isinstance(row, dict) else (("value", row),)
+        for key, value in cells:
+            if isinstance(value, (bytes, bytearray)) and str(key) != "content":
+                return (
+                    f"第 {index} 行的列「{key}」是二进制值（{len(value)} bytes），"
+                    "无法作为行数据入湖。请先在脚本中转码。"
+                )
+    return None
+
+
 def main():
     with open("script.py", encoding="utf-8") as handle:
         source = handle.read()
@@ -97,6 +111,7 @@ def main():
         if hasattr(result, "to_dict"):
             result = result.to_dict(orient="records")
         payload["result"] = result
+        payload["format_error"] = result_format_error(result)
     except BaseException as exc:
         frames = exc.__traceback__.tb_next if exc.__traceback__ is not None else None
         payload = {
@@ -125,6 +140,8 @@ class ScriptRun:
     error: str | None
     traceback: str
     duration_ms: int
+    format_error: str | None = None
+    row_count: int | None = None
 
 
 @dataclass
@@ -230,20 +247,36 @@ async def run_python(
             traceback=str(payload.get("traceback") or ""),
             duration_ms=duration,
         )
+    result = payload.get("result")
+    format_error = str(payload["format_error"]) if payload.get("format_error") else None
+    row_count = None
     try:
-        rows = contract.normalize_rows(payload.get("result"), ROW_LIMIT)
+        rows = contract.normalize_rows(result, ROW_LIMIT)
     except contract.PipelineContractError as exc:
-        return ScriptRun(rows=[], stdout=stdout, error=str(exc), traceback="", duration_ms=duration)
-    return ScriptRun(rows=rows, stdout=stdout, error=None, traceback="", duration_ms=duration)
+        if not isinstance(result, list):
+            raise
+        format_error = str(exc)
+        row_count = len(result)
+        rows = contract.normalize_rows(result[:SAMPLE_ROWS], SAMPLE_ROWS)
+    return ScriptRun(
+        rows=rows,
+        stdout=stdout,
+        error=None,
+        traceback="",
+        duration_ms=duration,
+        format_error=format_error,
+        row_count=row_count,
+    )
 
 
 def execution_view(run: ScriptRun) -> ScriptExecution:
     ok = run.error is None
+    row_count = run.row_count if run.row_count is not None else len(run.rows)
     return ScriptExecution(
         ok=ok,
-        format_valid=ok,
-        format_error=None,
-        row_count=len(run.rows) if ok else 0,
+        format_valid=ok and run.format_error is None,
+        format_error=run.format_error,
+        row_count=row_count if ok else 0,
         columns=contract.output_columns(run.rows, SAMPLE_ROWS),
         sample=run.rows[:SAMPLE_ROWS],
         stdout=run.stdout,
@@ -316,6 +349,8 @@ async def save_script(db: AsyncSession,
     run = await _run_script(script)
     if run.error is not None:
         raise dataset_error("validation_failed", f"保存前校验执行失败，脚本未保存：{run.error}")
+    if run.format_error is not None:
+        raise dataset_error("validation_failed", f"保存前格式校验未通过，脚本未保存：{run.format_error}")
     execution = execution_view(run)
     pipeline = await pipeline_scripts.save_pipeline_script(
         db,
@@ -375,6 +410,7 @@ def _gate(context: PipelineContext, rows: list[dict[str, Any]], max_rows: int) -
         dataset_exists=context.target_exists,
         rows_out=len(rows),
         columns=columns,
+        raw_columns=contract.output_columns(rows, STAGE_LIMIT),
         sample=gated[:max_rows],
         gate_error=gate_error,
         pk=pk,
@@ -458,6 +494,8 @@ async def dry_run(db: AsyncSession,
             raise dataset_error("validation_failed", f"试运行失败：{exc}") from exc
         if run.error is not None:
             raise dataset_error("validation_failed", f"试运行失败：{run.error}")
+        if run.format_error is not None:
+            raise dataset_error("validation_failed", f"试运行输出格式不合格：{run.format_error}")
         rows = run.rows
         engine_meta = {"duration_ms": run.duration_ms, "stdout_tail": run.stdout[-500:]}
     outputs = [
@@ -530,6 +568,8 @@ async def dry_run_rows(db: AsyncSession,
     output_index: int,
     page: int,
     page_size: int,
+    *,
+    view: Literal["mapped", "raw"] = "mapped",
 ) -> DryRunRows:
     context = await pipeline_scripts.read_pipeline_context(
         db, workspace_id, None, pipeline_id
@@ -538,18 +578,19 @@ async def dry_run_rows(db: AsyncSession,
     outputs = list(payload.get("outputs") or [])
     if output_index >= len(outputs):
         raise dataset_error("dry_run_not_found", "产物序号超出范围")
-    rows = list(outputs[output_index].get("rows") or [])
-    if len(outputs) == 1 and context.definitions:
+    raw_rows = list(outputs[output_index].get("rows") or [])
+    rows = raw_rows
+    if view == "mapped" and len(outputs) == 1 and context.definitions:
         try:
             rows = contract.apply_contract(context.target_name, context.definitions, rows)
         except contract.PipelineContractError:
-            rows = list(outputs[output_index].get("rows") or [])
+            rows = raw_rows
     start = (page - 1) * page_size
     return DryRunRows(
         total=len(rows),
         page=page,
         page_size=page_size,
-        columns=contract.output_columns(rows, 200),
+        columns=contract.output_columns(rows, len(rows) if view == "raw" else 200),
         rows=rows[start : start + page_size],
     )
 

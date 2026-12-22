@@ -26,6 +26,7 @@ from dataset.models import (
     DatasetVersionRecord,
     DatasetWriteLockRecord,
 )
+from dataset.quality import QUALITY_SAMPLE_LIMIT, build_quality_report
 from dataset.repository import DatasetRepository
 from dataset.rows import (
     Row,
@@ -39,6 +40,7 @@ from dataset.schemas import (
     DatasetDeleteResult,
     DatasetOverviewItem,
     DatasetOverviewPage,
+    DatasetQualityReport,
     DatasetVersionItem,
     RowEditResult,
     UploadVersionResult,
@@ -521,8 +523,36 @@ class DatasetService:
         return result
 
     async def version_items(self, workspace_id: UUID, dataset_id: UUID) -> list[DatasetVersionItem]:
+        # 任务域入湖依赖数据集服务，运行溯源在调用时导入以避免加载期循环。
+        from dataset.tasks.service import TaskService
+
         dataset = await self.get(workspace_id, dataset_id)
-        return [version_item(item) for item in await self.repo.versions(dataset.id)]
+        versions = await self.repo.versions(dataset.id)
+        if dataset.kind != "curated":
+            return [version_item(item) for item in versions]
+        producer_runs = await TaskService(self.db).producer_runs_by_version(
+            workspace_id, [item.id for item in versions]
+        )
+        return [version_item(item, producer_runs.get(item.id)) for item in versions]
+
+    async def quality_report(
+        self, workspace_id: UUID, dataset_id: UUID, sample_size: int = QUALITY_SAMPLE_LIMIT
+    ) -> DatasetQualityReport:
+        """按最新版本抽样。湖表已包含该版本批准的行级修正。"""
+        dataset = await self.get(workspace_id, dataset_id)
+        if dataset.kind != "curated":
+            raise dataset_error("validation_failed", "只有成品数据集支持质量报告")
+        sample_size = min(sample_size, QUALITY_SAMPLE_LIMIT)
+        content = await self.read_content(dataset, offset=0, limit=sample_size)
+        return build_quality_report(
+            dataset.id,
+            content.rows or (),
+            total_rows=content.total_rows,
+            sample_size=sample_size,
+            primary_key=content.primary_key,
+            version_no=content.version_no,
+            review_status=content.review_status,
+        )
 
     # -------------------------------------------------------------- 人工数据集（D1）
 
@@ -696,7 +726,10 @@ class DatasetService:
         dataset.deleted_at = utc_now()
 
 
-def version_item(version: DatasetVersionRecord) -> DatasetVersionItem:
+def version_item(
+    version: DatasetVersionRecord,
+    producer: tuple[UUID | None, UUID] | None = None,
+) -> DatasetVersionItem:
     return DatasetVersionItem(
         id=version.id,
         version_no=version.version_no,
@@ -706,6 +739,8 @@ def version_item(version: DatasetVersionRecord) -> DatasetVersionItem:
         review_status=version.review_status,
         checksum=version.checksum,
         created_at=version.created_at,
+        producer_task_id=producer[0] if producer is not None else None,
+        producer_run_id=producer[1] if producer is not None else None,
     )
 
 
@@ -747,6 +782,12 @@ async def list_overview(
 
 async def list_versions(db: AsyncSession, workspace_id: UUID, dataset_id: UUID) -> list[DatasetVersionItem]:
     return await DatasetService(db).version_items(workspace_id, dataset_id)
+
+
+async def read_quality_report(
+    db: AsyncSession, workspace_id: UUID, dataset_id: UUID, sample_size: int
+) -> DatasetQualityReport:
+    return await DatasetService(db).quality_report(workspace_id, dataset_id, sample_size)
 
 
 async def read_dataset_content(

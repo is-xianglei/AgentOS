@@ -76,6 +76,42 @@ class DatasetVersionItem(BaseModel):
     review_status: str
     checksum: str
     created_at: datetime
+    producer_task_id: UUID | None = None
+    producer_run_id: UUID | None = None
+
+
+class DatasetQualityColumn(BaseModel):
+    """质量报告中的逐列统计。"""
+
+    name: str
+    null_pct: float
+    distinct_count: int
+    inferred_type: str
+    sample_values: list[str]
+
+
+class DatasetQualityReport(BaseModel):
+    """成品数据集质量报告，分数基于最新版本的有序抽样。"""
+
+    dataset_id: UUID
+    row_count: int = Field(description="实际参与计算的样本行数")
+    column_count: int
+    completeness_score: float
+    uniqueness_score: float
+    validity_score: float
+    overall_score: float
+    duplicate_count: int
+    issues: list[str]
+    columns: list[DatasetQualityColumn]
+    sampled: bool = Field(description="数据集总行数是否超过实际样本行数")
+    sample_size: int = Field(description="最多取样的行数")
+    sampled_rows: int = Field(description="实际取样的行数，与 row_count 一致")
+    total_rows: int = Field(description="所评估版本的总行数")
+    sampling_method: Literal["first_rows_by_primary_key", "first_rows_by_all_columns"] = Field(
+        description="先排序后取前 N 行，有主键按主键排序，无主键按整行排序"
+    )
+    version_no: int
+    review_status: str
 
 
 class DatasetPreview(BaseModel):
