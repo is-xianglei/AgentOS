@@ -23,6 +23,7 @@ class PipelineItem(BaseModel):
     task_count: int
     created_at: datetime | None
     updated_at: datetime | None
+    last_run_id: UUID | None = None
     last_run_status: str | None = None
     last_run_at: datetime | None = None
     last_run_error: str | None = None
@@ -32,6 +33,7 @@ class TrendDay(BaseModel):
     date: str
     runs: int
     errors: int
+    success: int = 0
 
 
 class PipelineOverview(BaseModel):
@@ -93,6 +95,7 @@ class DryRunOutput(BaseModel):
     dataset_exists: bool
     rows_out: int
     columns: list[str]
+    raw_columns: list[str] = Field(description="应用字段契约前的原始输出列")
     sample: list[dict[str, Any]]
     gate_error: str | None
     pk: str

@@ -181,12 +181,11 @@ def value_type_ok(value: Any, field_type: str) -> bool:
 
 def output_columns(rows: Rows, limit: int = 50) -> list[str]:
     """前 limit 行出现过的列，按出现顺序去重。"""
-    columns: list[str] = []
+    columns: dict[str, None] = {}
     for row in rows[:limit]:
         for key in row:
-            if key not in columns:
-                columns.append(str(key))
-    return columns
+            columns.setdefault(str(key), None)
+    return list(columns)
 
 
 # ------------------------------------------------------------------ 全量校验（validate-definitions）

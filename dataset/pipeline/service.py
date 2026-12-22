@@ -102,8 +102,10 @@ class PipelineService:
         ids = [item.id for item in records]
         targets = await self.dataset_repo.curated_by_pipeline(ids)
         counts = await task_counts(self.db, ids)
+        latest_runs = await self.repo.latest_runs(ids)
         return [
-            await self.view(item, targets.get(item.id, []), counts.get(item.id, 0)) for item in records
+            await self.view(item, targets.get(item.id, []), counts.get(item.id, 0), latest_runs)
+            for item in records
         ]
 
     async def view(
@@ -111,11 +113,15 @@ class PipelineService:
         record: PipelineRecord,
         targets: Sequence[UUID] | None = None,
         task_count: int | None = None,
+        latest_runs: Mapping[UUID, PipelineRunRecord] | None = None,
     ) -> PipelineItem:
         if targets is None:
             targets = (await self.dataset_repo.curated_by_pipeline([record.id])).get(record.id, [])
         if task_count is None:
             task_count = (await task_counts(self.db, [record.id])).get(record.id, 0)
+        if latest_runs is None:
+            latest_runs = await self.repo.latest_runs([record.id])
+        latest = latest_runs.get(record.id)
         return PipelineItem(
             id=record.id,
             name=record.name,
@@ -132,9 +138,10 @@ class PipelineService:
             task_count=task_count,
             created_at=record.created_at,
             updated_at=record.updated_at,
-            last_run_status=record.last_run_status,
-            last_run_at=record.last_run_at,
-            last_run_error=record.last_run_error,
+            last_run_id=latest.id if latest is not None else None,
+            last_run_status=latest.status if latest is not None else record.last_run_status,
+            last_run_at=(latest.started_at or latest.created_at) if latest else record.last_run_at,
+            last_run_error=latest.error_log if latest is not None else record.last_run_error,
         )
 
     # -------------------------------------------------------------- 列表
@@ -182,22 +189,34 @@ class PipelineService:
     async def overview(self, workspace_id: UUID) -> PipelineOverview:
         """全量口径，不受筛选影响；「今日」按上海时区（同参考）。"""
         active = await self.repo.active(workspace_id)
+        ids = [item.id for item in active]
+        latest_runs = await self.repo.latest_runs(ids)
         today = utc_now().astimezone(_SHANGHAI).date()
         start = datetime.combine(today - timedelta(days=6), datetime.min.time(), tzinfo=_SHANGHAI)
-        days = {(today - timedelta(days=offset)).isoformat(): [0, 0] for offset in range(6, -1, -1)}
-        for created_at, status in await self.repo.run_days([item.id for item in active], start):
-            key = created_at.astimezone(_SHANGHAI).date().isoformat()
-            if key in days:
-                days[key][0] += 1
-                days[key][1] += 1 if status == "failed" else 0
+        days: dict[str, TrendDay] = {}
+        for offset in range(6, -1, -1):
+            day = (today - timedelta(days=offset)).isoformat()
+            days[day] = TrendDay(date=day, runs=0, errors=0, success=0)
+        for created_at, status in await self.repo.run_days(ids, start):
+            day = days.get(created_at.astimezone(_SHANGHAI).date().isoformat())
+            if day is None:
+                continue
+            day.runs += 1
+            if status == "success":
+                day.success += 1
+            elif status == "failed":
+                day.errors += 1
+        latest_failed = 0
+        for item in active:
+            latest = latest_runs.get(item.id)
+            if (latest.status if latest is not None else item.last_run_status) == "failed":
+                latest_failed += 1
         return PipelineOverview(
             total=len(active),
             published=sum(1 for item in active if item.status == "published"),
             enabled=sum(1 for item in active if item.enabled),
-            latest_failed=sum(1 for item in active if item.last_run_status == "failed"),
-            trend_7d=[
-                TrendDay(date=key, runs=value[0], errors=value[1]) for key, value in days.items()
-            ],
+            latest_failed=latest_failed,
+            trend_7d=list(days.values()),
         )
 
     async def status_counts(self, workspace_id: UUID) -> dict[str, int]:

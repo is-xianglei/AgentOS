@@ -17,6 +17,7 @@ from dataset import migrations as migration_scripts
 from dataset import service as dataset_scripts
 from dataset import sharing as share_scripts
 from dataset.imports import read_import_job
+from dataset.quality import QUALITY_SAMPLE_LIMIT
 from dataset.schemas import (
     ContractRequest,
     ContractResult,
@@ -32,6 +33,7 @@ from dataset.schemas import (
     DatasetOverviewItem,
     DatasetOverviewPage,
     DatasetPreview,
+    DatasetQualityReport,
     DatasetSchema,
     DatasetVersionItem,
     MigrationRequest,
@@ -549,6 +551,27 @@ async def get_curated(
     *, db: DatabaseSession,
 ):
     return ok(await curated_scripts.read_curated(db, workspace_id, dataset_id), request)
+
+
+@curated_router.get(
+    "/{dataset_id}/quality",
+    summary="成品数据集质量报告",
+    response_model=ApiResponse[DatasetQualityReport],
+)
+async def get_curated_quality(
+    dataset_id: UUID,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    sample_size: int = Query(
+        default=QUALITY_SAMPLE_LIMIT,
+        ge=1,
+        le=QUALITY_SAMPLE_LIMIT,
+        description="最新版本的最大取样行数",
+    ),
+    *, db: DatabaseSession,
+):
+    data = await dataset_scripts.read_quality_report(db, workspace_id, dataset_id, sample_size)
+    return ok(data, request)
 
 
 @curated_router.get(

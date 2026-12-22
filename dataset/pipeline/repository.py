@@ -7,6 +7,7 @@ from uuid import UUID
 
 from sqlalchemy import String, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from dataset.models import (
     PipelineRecord,
@@ -100,6 +101,33 @@ class PipelineRepository:
         return (await self.db.scalars(stmt)).first() is not None
 
     # -------------------------------------------------------------- 运行记录
+
+    async def latest_runs(self, pipeline_ids: Sequence[UUID]) -> dict[UUID, PipelineRunRecord]:
+        """每条流水线只读最新的一条运行摘要；不加载产物样本等大字段。"""
+        if not pipeline_ids:
+            return {}
+        stmt = (
+            select(PipelineRunRecord)
+            .options(
+                load_only(
+                    PipelineRunRecord.id,
+                    PipelineRunRecord.pipeline_id,
+                    PipelineRunRecord.status,
+                    PipelineRunRecord.started_at,
+                    PipelineRunRecord.created_at,
+                    PipelineRunRecord.error_log,
+                )
+            )
+            .where(PipelineRunRecord.pipeline_id.in_(set(pipeline_ids)))
+            .distinct(PipelineRunRecord.pipeline_id)
+            .order_by(
+                PipelineRunRecord.pipeline_id,
+                PipelineRunRecord.created_at.desc(),
+                PipelineRunRecord.id.desc(),
+            )
+        )
+        runs = await self.db.scalars(stmt)
+        return {run.pipeline_id: run for run in runs}
 
     async def runs(self, pipeline_id: UUID, limit: int) -> list[PipelineRunRecord]:
         stmt = (

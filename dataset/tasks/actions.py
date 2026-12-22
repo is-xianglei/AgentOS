@@ -360,6 +360,8 @@ async def _run_python(ticket: RunTicket) -> tuple[list[dict[str, Any]], dict[str
     )
     if run.error is not None:
         raise PipelineRunError(run.error)
+    if run.format_error is not None:
+        raise PipelineRunError(f"脚本输出格式不合格：{run.format_error}")
     return run.rows, {"duration_ms": run.duration_ms, "stdout_tail": run.stdout[-500:]}
 
 

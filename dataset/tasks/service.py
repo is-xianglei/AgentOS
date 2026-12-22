@@ -167,6 +167,12 @@ class TaskService:
         self.repo = TaskRepository(db)
         self.datasets = DatasetRepository(db)
 
+    async def producer_runs_by_version(
+        self, workspace_id: UUID, version_ids: Sequence[UUID]
+    ) -> dict[UUID, tuple[UUID | None, UUID]]:
+        """由任务域提供版本生产者溯源，避免数据集域直接查询运行表。"""
+        return await self.repo.producer_runs_by_version(workspace_id, version_ids)
+
     # -------------------------------------------------------------- 查找与视图
 
     async def get(

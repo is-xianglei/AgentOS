@@ -187,6 +187,41 @@ class TaskRepository:
         )
         return {item.task_id: item for item in await self.db.scalars(stmt) if item.task_id}
 
+    async def producer_runs_by_version(
+        self, workspace_id: UUID, version_ids: Sequence[UUID]
+    ) -> dict[UUID, tuple[UUID | None, UUID]]:
+        """返回工作区内成功产出版本的最近运行，历史版本无可关联运行时留空。"""
+        if not version_ids:
+            return {}
+        ranked = (
+            select(
+                PipelineRunRecord.dataset_version_id.label("dataset_version_id"),
+                PipelineRunRecord.task_id.label("task_id"),
+                PipelineRunRecord.id.label("run_id"),
+                func.row_number()
+                .over(
+                    partition_by=PipelineRunRecord.dataset_version_id,
+                    order_by=(
+                        PipelineRunRecord.created_at.desc(),
+                        PipelineRunRecord.id.desc(),
+                    ),
+                )
+                .label("rank"),
+            )
+            .join(PipelineRecord, PipelineRecord.id == PipelineRunRecord.pipeline_id)
+            .where(
+                PipelineRecord.workspace_id == workspace_id,
+                PipelineRunRecord.dataset_version_id.in_(set(version_ids)),
+                PipelineRunRecord.status == "success",
+            )
+            .subquery()
+        )
+        stmt = select(ranked).where(ranked.c.rank == 1)
+        return {
+            row.dataset_version_id: (row.task_id, row.run_id)
+            for row in await self.db.execute(stmt)
+        }
+
     def task_runs(
         self, workspace_id: UUID
     ) -> Select[tuple[PipelineRunRecord, PipelineTaskRecord, PipelineRecord]]:
