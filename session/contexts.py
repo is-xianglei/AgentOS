@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -27,6 +28,7 @@ class ContextKind:
 
     - state_model：state 的结构模型，拒绝未知字段；state_version 用于结构迁移；
     - tool_pack：该上下文启用的领域工具名；AskUserQuestion、Task、Skill 等全局工具始终可用；
+    - hidden_tools：当前领域内不能使用的平台工具，回合装配时从模型和执行网关同时移除；
     - prompt_fragment：把 state 渲染成系统提示片段；切换上下文是换世界观，不是换 Agent；
     - resolve_target / can_write：创建、激活与工具执行前重新校验目标与权限，返回领域对象或布尔结论。
     """
@@ -36,10 +38,11 @@ class ContextKind:
     state_model: type[BaseModel]
     tool_pack: tuple[str, ...]
     prompt_fragment: Callable[[Mapping[str, Any]], str]
-    resolve_target: Callable[[AsyncSession, SessionContextRecord, int, int], Awaitable[Any]]
-    can_write: Callable[[AsyncSession, SessionContextRecord, int, int], Awaitable[bool]]
+    resolve_target: Callable[[AsyncSession, SessionContextRecord, UUID, UUID], Awaitable[Any]]
+    can_write: Callable[[AsyncSession, SessionContextRecord, UUID, UUID], Awaitable[bool]]
     # 上下文激活时真正注入回合的工具实例；tool_pack 是它们的名字，供无上下文时从可见集剔除。
     tools: tuple[Tool, ...] = ()
+    hidden_tools: tuple[str, ...] = ()
 
 
 _REGISTRY: dict[str, ContextKind] = {}
@@ -76,7 +79,7 @@ def context_only_tool_names() -> frozenset[str]:
     return frozenset(name for kind in _REGISTRY.values() for name in kind.tool_pack)
 
 
-async def active_context(db: AsyncSession, session_id: int) -> SessionContextRecord | None:
+async def active_context(db: AsyncSession, session_id: UUID) -> SessionContextRecord | None:
     """读取会话当前的 active 上下文；没有时返回 None。
 
     非 SQLAlchemy 会话（测试里的内存替身）没有查询接口，也没有上下文，直接返回 None。
@@ -90,7 +93,6 @@ async def active_context(db: AsyncSession, session_id: int) -> SessionContextRec
             SessionContextRecord.status == "active",
             SessionContextRecord.is_deleted.is_(False),
         )
-        .order_by(SessionContextRecord.id.desc())
     )
     return (await db.scalars(stmt)).first()
 

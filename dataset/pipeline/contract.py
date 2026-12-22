@@ -10,6 +10,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
+from uuid import UUID
 
 FIELD_TYPES = ("string", "integer", "float", "boolean", "timestamp", "json")
 TYPE_ALIASES = {
@@ -89,7 +90,7 @@ def definitions_hash(definitions: Sequence[Any] | None) -> str:
     return canonical_json_hash(normalize_definitions(definitions))
 
 
-def execution_hash(definition: Mapping[str, Any] | None, source_dataset_id: int | None) -> str:
+def execution_hash(definition: Mapping[str, Any] | None, source_dataset_id: UUID | None) -> str:
     """执行内容哈希：参考还含 route、spec 两个遗留列，AgentOS 没有（P3）。"""
     return canonical_json_hash(
         {"definition": dict(definition or {}), "source_dataset_id": source_dataset_id}

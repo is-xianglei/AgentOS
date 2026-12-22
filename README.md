@@ -22,15 +22,57 @@ api/               路由汇总（router.py）与依赖注入（deps.py）
 database/          ORM 基类与实体登记（registry.py）；迁移在 alembic/
 ```
 
+## 数据库 Schema
+
+固定业务表按职责划分到以下 schema。
+
+| Schema | 范围 |
+|---|---|
+| `organization` | 用户、工作区、成员、部门和群组 |
+| `permission` | 角色、授权关系和工具权限规则 |
+| `agent` | Agent、团队与工作流定义，模型、工具、技能和 MCP 配置 |
+| `runtime` | 会话、消息、轮次、记忆快照、事件序号、团队运行、任务、附件、交互和沙箱 |
+| `memory` | 跨会话记忆空间、条目、修订、来源和后台任务 |
+| `dataset` | 数据集元数据、版本、变更、审核、分享和导入迁移任务 |
+| `pipeline` | 流水线、发布、脚本、文件资产、数据任务与运行记录 |
+| `ontology` | 本体建模、探索、实例、动作、哨兵和通知 |
+| `application` | 应用、草稿、构建、制品、版本和运行状态 |
+| `market` | 市场条目、版本与安装记录 |
+
+迁移表保留在 `public`，动态数据集物理表保留在 `lake`。ORM 的 `__table_args__` 声明
+`schema`，外键和原生 SQL 写全限定名，例如 `runtime.sessions` 引用 `organization.users.id`。
+Alembic 仅自动比对受管业务 schema。运行事件序号表和迁移历史表的空库定义见
+`database/system_tables.py`，已建库的变更仍通过迁移维护。
+
+使用 PostgreSQL 15 或更高版本。独立实体使用
+`Mapped[UUIDPrimaryKey]`，由 Python 3.14 的 `uuid7()` 在插入时生成主键。
+共享主键的子表直接引用父记录的 UUID。数据库使用原生 `uuid`，Python 内部使用 `UUID`，
+API、事件及 JSON 中使用带连字符的 UUID 字符串。数据集物理表名为 `lake.ds_{dataset_id.hex}`。
+消息回放、事件消费等有顺序要求的场景使用独立序号，UUID 只标识记录。
+
+迁移历史已重置。仍记录旧版本的数据库没有直接升级路径，请切换到空库并重新初始化。
+数据集版本、本体评估和沙箱回收任务由 JetStream 投递。
+
 ## 启动
 
-依赖用 uv 管理。首次启动前把 `.env.example` 复制为 `.env` 并填写，再执行迁移：
+首次启动前准备一个已存在的 PostgreSQL 空库，在 `.env` 中配置 `AGENTOS_DATABASE_URL` 等连接信息。
+可从 `.env.example` 复制配置模板，然后在项目根目录启动服务。
 
 ```bash
 uv sync
-uv run alembic upgrade head
-uv run uvicorn main:app --reload
+uv run uvicorn main:app --reload --no-access-log
 ```
+
+API 和独立流水线执行进程启动时都会检查数据库。空库会在同一事务内创建业务 schema 和
+`lake`、启用 `pg_trgm`、按各模块 `models.py` 和 `database/system_tables.py` 建表并写入内置权限。
+首次启动的数据库角色需要相应的创建权限。PostgreSQL 事务锁协调并发启动。
+
+- `alembic/versions` 为空或目录不存在时，首次启动无需执行任何迁移命令。
+  此时数据库处于 Alembic 的 `base` 状态，没有版本号。重启会检查固定表是否齐全，
+  发现缺表或旧版本记录时停止启动，不自动补表或清库。
+- 后续首份增量迁移以当前模型建好的库为起点，`down_revision = None`。
+  已有库升级前暂停 API 和后台进程，核对目标库和迁移要求，再执行 `uv run alembic upgrade head`。
+  有迁移脚本后，新空库依然按最新模型建表，建表完成后直接标记当前 `head`。
 
 `.env` 里的关键配置项：
 
@@ -42,9 +84,13 @@ uv run uvicorn main:app --reload
 - `AGENTOS_STORAGE_NAMESPACE`：同一部署的 API 和后台进程共用；不同部署使用不同名称。
 - `AGENTOS_REDIS_URL`：运行与团队事件、MCP 临时授权、记忆清理协调和本体缓存。启动时自检。
   `AGENTOS_DISABLE_REDIS_EVENTS=true` 时前三者改用进程内后端，本体缓存关闭，仅用于单进程调试。
+- `AGENTOS_NATS_URL` 指向启用 JetStream 的 NATS 服务。同一部署的 API 和执行进程共用
+  `AGENTOS_NATS_STREAM` 和 `AGENTOS_NATS_SUBJECT_PREFIX`，不同部署应分别设置独立的流和主题前缀。
 - `AGENTOS_MINIO_BUCKET`：每套部署共用一个桶，默认 `agentos-<namespace>-objects`，
   保存附件、导入原件、试运行结果和流水线文件。
-- `AGENTOS_JWT_SECRET_KEY`：签发访问令牌的密钥。
+- `AGENTOS_JWT_SECRET_KEY` 用于 JWT 签名，至少需要 32 字节。可用
+  `python -c 'import secrets; print(secrets.token_hex(32))'` 生成随机值；更换后已有令牌失效，
+  由该密钥派生的分享令牌密文也无法再回显。
 - `AGENTOS_LLM_PROVIDER`（anthropic / openai），以及对应的 `AGENTOS_ANTHROPIC_BASE_URL`、
   `AGENTOS_ANTHROPIC_API_KEY`、`AGENTOS_ANTHROPIC_MODEL` 或 `AGENTOS_OPENAI_BASE_URL`、
   `AGENTOS_OPENAI_API_KEY`、`AGENTOS_OPENAI_MODEL`。工作区里配置了模型时优先用工作区的，这组配置只作回退。
@@ -61,15 +107,37 @@ lead 空闲时会被这条消息触发一个自动回合。设计见 `docs/team-
 也可以在工作区里预先定义 Team（`/api/team-definitions`，成员是带成员名和角色的自建 Agent），新建会话时选用：
 会话的主 Agent 担任 lead，名单成员预先就位，lead 用 SendMessage 给它们分派任务。设计见 `docs/team-definition-design.md`。
 
-记忆的抽取、整理（dream）与保留清理由 Memory Worker 执行，它随 API 进程的 lifespan 启动，不需要单独起进程。
-多进程或多实例部署时每个进程各跑一个：Job 用 `SKIP LOCKED` 加租约认领，不会重复执行；
-保留清理执行前先抢 Redis 周期锁，每个周期全集群只跑一次。
 接口文档在 `/docs`。
+
+## 后台任务
+
+项目使用 [NATS 官方 Python SDK](https://nats-io.github.io/nats.py/) 的 JetStream 工作队列。
+API 进程启动时统一注册持久拉取消费者，多个实例共享消费进度。下表省略部署前缀。
+
+| 主题 | 处理方式 |
+|---|---|
+| `dataset.import`、`dataset.migrate` | 提交导入或迁移记录后派发，按任务 ID 和阶段执行 |
+| `dataset.version_changed` | 根据版本发布或审核通过事件自动灌入，跳过旧版本和已完成的映射 |
+| `ontology.evaluate` | 评估本体变更、发布、哨兵启用和到期计划 |
+| `memory.extract`、`memory.dream` | 认领指定记忆任务。启用同步抽取时，首次就地执行，重试交给队列 |
+| `application.build` | 认领构建记录并生成预览 |
+| `sandbox.watch`、`sandbox.release` | 看护后台命令、销毁沙箱或删除快照 |
+| `pipeline.task.execute` | 由独立的 `uv run python main.py pipeline-executor` 进程消费 |
+
+至少一个 API 实例需启用 `AGENTOS_ONTOLOGY_WORKERS_ENABLED` 才能执行自动灌入和哨兵评估。
+新建工作队列默认保留消息 7 天，按 `Nats-Msg-Id` 在 10 分钟窗口内去重。消费者处理成功后确认，
+临时失败时请求延迟重投，长任务定期续期。业务侧仍须通过任务状态、租约或版本校验处理重复投递。
+
+**故障恢复**　数据库提交和消息发布是两个步骤。提交后等待 JetStream 确认，进程在两步之间退出仍可能漏发。
+记忆、应用构建、沙箱看护按 `AGENTOS_TASK_RECOVERY_INTERVAL_SECONDS`（默认 300 秒）补发逾期或失租任务。
+沙箱驱动支持清单时还会核对孤儿沙箱。遇到其他任务派发未确认的错误，先核对业务状态，
+再按需重试导入、手动灌入或评估、检查快照清理结果，避免重复提交业务操作。
+定时哨兵、记忆保留清理、流水线计划与文件清理继续按时间运行，记忆清理仍用 Redis 周期锁协调多实例。
 
 ## 发送消息
 
-接口需要 Bearer 令牌，令牌里带着当前工作区。先注册（`POST /api/auth/register`，字段 email、username、
-password），再登录取令牌：
+接口需要 Bearer 令牌，令牌里带着当前工作区。首次使用空库启动时，服务会创建管理员和「示例工作区」，
+并在启动日志中一次性输出随机初始密码。登录后应立即修改密码。使用日志中的账号密码登录取令牌：
 
 ```bash
 TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/auth/login \
@@ -86,13 +154,13 @@ curl -N -X POST http://127.0.0.1:8000/api/sessions/messages \
   -d '{"content":"你好"}'
 ```
 
-继续已有会话时，在请求体里带上 `session_id`：
+继续已有会话时，将示例中的 `session_id` 换成首轮返回的会话 ID。
 
 ```bash
 curl -N -X POST http://127.0.0.1:8000/api/sessions/messages \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"session_id":1,"content":"继续刚才的话题"}'
+  -d '{"session_id":"019b1122-3344-7556-8abc-123456789abc","content":"继续刚才的话题"}'
 ```
 
 请求体还支持 `agent_id`、`workflow_id` 或 `team_definition_id`（三选一，会话建立后不能切换）、
@@ -108,8 +176,11 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 
 ### SSE 事件
 
+完整的 SSE 接口、事件字段、快照结构、续订方式和页面状态处理规则见
+[前端对接契约](docs/sse-frontend-contract.md)。下表是 Agent 轮次核心事件的概览，团队通知、应用页面事件和构建日志事件也收录在完整契约中。
+
 每帧是一行 `data: <JSON>`，事件类型放在 `type` 字段；长时间没有事件时会发 `: heartbeat` 注释行保活。
-事件定义在 `core/events.py`，产出者归属规则见 `docs/stream-attribution-design.md`：
+事件类型和产出者归属规则以完整对接契约及 `core/events.py` 为准。
 
 | 类别 | type | 说明 |
 |---|---|---|
@@ -118,8 +189,8 @@ Schema 见 `session/schemas.py` 的 `SessionSendMessageRequest`。
 | 产出者事件（StreamEvent，`EventType`） | `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result`、`interaction_request`、`error`、`workflow_progress`、`context_usage` | 带 `session_id`、`sequence`；主线帧（主 Agent、Workflow 编排者、队友激活流）不带归属，子运行帧（子代理、Workflow 成员）的 `type` 为 `subagent_event`，原事件名放在 `sub_type` |
 
 ```text
-data: {"type":"text_delta","session_id":1,"sequence":5,"block":{"index":0},"text":"你好"}
-data: {"type":"subagent_event","sub_type":"text_delta","session_id":1,"sequence":9,"parent_id":"toolu_01A","sub_run_id":"run-31","agent_id":null,"agent_name":"Explore","block":{"index":0},"text":"共 12 处"}
+data: {"type":"text_delta","session_id":"019b1122-3344-7556-8abc-123456789abc","sequence":5,"block":{"index":0},"text":"你好"}
+data: {"type":"subagent_event","sub_type":"text_delta","session_id":"019b1122-3344-7556-8abc-123456789abc","sequence":9,"parent_id":"toolu_01A","sub_run_id":"run-019b1122-3345-7667-babc-123456789abc","agent_id":null,"agent_name":"Explore","block":{"index":0},"text":"共 12 处"}
 ```
 
 - 子运行帧在 `sequence` 之后带 `parent_id`（Agent 子代理为父调用 `tool_use` 的 `tool.id`，Workflow 成员为 `member:{agent_id}`）、
@@ -139,7 +210,7 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":1,"sequence"
 ```json
 {
   "type": "context_usage",
-  "session_id": 13661,
+  "session_id": "019b1122-3344-7556-8abc-123456789abc",
   "sequence": 17,
   "context_window": {
     "model_id": "example-model",
@@ -179,6 +250,8 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":1,"sequence"
 - `GET /api/sessions/{session_id}/active-turn`：查询最新轮次和执行状态（含队友消息触发的自动回合）。
 - `GET /api/sessions/{session_id}/turns/{turn_id}/subscription`：断线重连。先发一帧 `run_snapshot`，再接着推送后续事件。
 - `POST /api/sessions/{session_id}/turns/{turn_id}/cancel`：取消执行中或排队待执行的轮次；已排队的发言不受影响，由后继轮次处理。
+- `POST /api/sessions/batch-delete` 删除一个或多个会话。请求体为 `{"ids":["会话 UUID"]}`，批量删除时在数组中传入多个 ID。
+  重复 ID 只处理一次，任一会话无写权限则整批失败。成功时 `data.deleted` 返回实际删除数量。
 - `POST /api/interactions/sessions/{session_id}/requests/{request_id}/resolve`：提交人工交互的决定。决定记下即返回，
   请求里不执行工具；本进程接着执行，流从新的 `run_started` 跟随到它的 `run_end`。
   同一决定重复提交只生效一次（返回现状），不同决定 409；已决定、还没执行的轮次可以用取消接口停止。
@@ -192,16 +265,49 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":1,"sequence"
 
 客户端断开只会停止推送，后台执行不受影响。
 
+## 工作区资源管理接口
+
+列表分页、群组创建时间筛选、群组批量邀请和部门批量启停见[接口对接说明](docs/workspace-resource-list-api.md)。
+
 ## 测试
 
 ```bash
 uv run pytest
 ```
 
-测试只连 `AGENTOS_TEST_DATABASE_URL` 指向的专用库：`tests/conftest.py` 在任何模块建引擎之前把数据库连接换成它，
-测试会话开始时迁移到 head；没配置或与开发库是同一个库时拒绝启动。调度器会认领库里排队与租约过期的运行，
-测试与开着的开发后端共用一个库时，后端会去跑测试建的会话。PostgreSQL、Redis 集成测试（`tests/test_*_pg.py` 等）
-连不上时自动跳过。
+PostgreSQL 集成测试使用 `AGENTOS_TEST_DATABASE_URL` 指向的专用库，库名必须与开发库不同。
+`tests/conftest.py` 为每个数据库用例开启事务并回滚。未配置专用库时会跳过相关用例。
+首次运行前准备独立的空测试库，使用与应用启动相同的初始化入口建表。
+下面的命令只连接专用测试库，不改写配置。
+
+```bash
+uv run python - <<'PY'
+import asyncio
+
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from core.config import settings
+from database.bootstrap import initialize_database
+from database.engine import connect_args
+
+async def main() -> None:
+    if not settings.test_database_url:
+        raise RuntimeError("请配置 AGENTOS_TEST_DATABASE_URL")
+    url = make_url(settings.test_database_url)
+    if url.get_backend_name() != "postgresql" or not url.database:
+        raise RuntimeError("请配置专用的 PostgreSQL 测试库")
+    if url.database == make_url(settings.database_url).database:
+        raise RuntimeError("测试库必须与开发库使用不同的数据库名")
+    engine = create_async_engine(url, connect_args=connect_args(settings))
+    try:
+        await initialize_database(engine)
+    finally:
+        await engine.dispose()
+
+asyncio.run(main())
+PY
+```
 
 - 黄金测试：八份 `tests/test_*_golden.py` 用 `tests/fixtures/*_golden.py` 里的期望字面量逐项比对对外行为
   （含字典键序），字面量取自重构前代码的实际产出。分别固化发给模型的请求（model_request）、

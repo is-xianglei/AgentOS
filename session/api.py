@@ -43,7 +43,7 @@ router = APIRouter()
 AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
 
 
-@router.get("", summary="查询会话列表", response_model=ApiResponse[list[SessionResponse]])
+@router.get("", summary="查询普通会话列表", response_model=ApiResponse[list[SessionResponse]])
 async def list_sessions(
     request: Request,
     current_user: CurrentUser,
@@ -101,6 +101,12 @@ async def send_message(
     if submitted_option_fields:
         model_options = payload.model_dump(include=submitted_option_fields)
 
+    application_context = None
+    if payload.application_context is not None:
+        if effective_workflow_id is not None:
+            raise AgentException.message("工作流会话不能接收应用页面快照")
+        application_context = payload.application_context.model_dump(mode="json")
+
     # 发言准入在返回 SSE 前完成；后台执行由本进程启动，与本次连接解耦，客户端断开只停止跟随，不取消执行。
     # Agent / Workflow 由 AgentService 分发;新建 Team 会话的定义校验与名单预建也在准入里。
     handle = await agent_service.chat(
@@ -113,6 +119,7 @@ async def send_message(
         team_definition_id=payload.team_definition_id,
         model_options=model_options,
         client_input_id=payload.client_input_id,
+        application_context=application_context,
     )
     return sse_response(follow_execution(handle))
 
@@ -123,7 +130,7 @@ async def send_message(
     response_model=ApiResponse[SessionCompactResponse],
 )
 async def compact_session(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -149,7 +156,7 @@ async def compact_session(
     response_model=ApiResponse[ActiveTurnResponse | None],
 )
 async def get_active_turn(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -173,7 +180,7 @@ async def get_active_turn(
 
 @router.get("/{session_id}/turns/{turn_id}/subscription", summary="订阅轮次事件流(快照续播)")
 async def subscribe_turn_events(
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -196,7 +203,7 @@ async def subscribe_turn_events(
     response_model=ApiResponse[TurnCancelResponse],
 )
 async def cancel_turn_execution(
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     request: Request,
     current_user: CurrentUser,
@@ -219,7 +226,7 @@ async def cancel_turn_execution(
 
 @router.post(
     "/batch-delete",
-    summary="批量删除会话",
+    summary="删除一个或多个会话",
     response_model=ApiResponse[SessionDeleteResult],
 )
 async def batch_delete_sessions(
@@ -227,8 +234,9 @@ async def batch_delete_sessions(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    *, db: DatabaseSession,
-):
+    *,
+    db: DatabaseSession,
+) -> dict[str, Any]:
     deleted = await session_scripts.delete_sessions(
         db, payload.ids, current_user.id, workspace_id
     )
@@ -241,7 +249,7 @@ async def batch_delete_sessions(
     response_model=ApiResponse[list[SessionMessageResponse]],
 )
 async def list_messages(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -259,7 +267,7 @@ async def list_messages(
     response_model=ApiResponse[list[TurnSummaryResponse]],
 )
 async def list_session_turns(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -277,7 +285,7 @@ async def list_session_turns(
     response_model=ApiResponse[list[PendingInputResponse]],
 )
 async def list_pending_inputs(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -293,7 +301,7 @@ async def list_pending_inputs(
     "/{session_id}/archive", summary="归档会话", response_model=ApiResponse[SessionResponse]
 )
 async def archive_session(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -307,7 +315,7 @@ async def archive_session(
 
 @router.patch("/{session_id}", summary="重命名会话", response_model=ApiResponse[SessionResponse])
 async def rename_session(
-    session_id: int,
+    session_id: UUID,
     payload: SessionRenameRequest,
     request: Request,
     current_user: CurrentUser,
@@ -324,25 +332,13 @@ async def rename_session(
     return ok(session, request)
 
 
-@router.delete("/{session_id}", summary="删除会话", response_model=ApiResponse[SessionDeleteResult])
-async def delete_session(
-    session_id: int,
-    request: Request,
-    current_user: CurrentUser,
-    workspace_id: CurrentWorkspaceId,
-    *, db: DatabaseSession,
-):
-    await session_scripts.delete_session(db, session_id, current_user.id, workspace_id)
-    return ok(SessionDeleteResult(deleted=1), request)
-
-
 @router.post(
     "/{session_id}/share",
     summary="覆盖会话共享范围",
     response_model=ApiResponse[SessionShareResponse],
 )
 async def share_session(
-    session_id: int,
+    session_id: UUID,
     payload: SessionShareRequest,
     request: Request,
     current_user: CurrentUser,

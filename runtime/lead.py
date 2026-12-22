@@ -24,11 +24,14 @@ from core.events import (
     RuntimeEvent,
     StreamEvent,
 )
+from database.engine import AsyncSessionLocal
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
     ModelConnectionError,
+    ModelOutputLimitError,
     ModelStatusError,
+    ModelToolArgumentsError,
     ToolCallReviewer,
 )
 from harness.domain.budget import ToolCallBudget
@@ -37,7 +40,7 @@ from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
 from harness.domain.tool import ToolContext, ToolOutput
 from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.calls import RunCalls, resolve_dangling
-from runtime.execution import defer_after_commit
+from runtime.execution import commit_tool_batch, defer_after_commit
 from runtime.lead_loop import TurnLoopResult, run_lead_turn
 from runtime.operations.interaction import (
     ROUTES_KEY,
@@ -69,6 +72,7 @@ from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
 
+
 def turn_failure_info(exc: Exception) -> ErrorInfo:
     """主循环失败时推给客户端的错误信息。
 
@@ -80,6 +84,20 @@ def turn_failure_info(exc: Exception) -> ErrorInfo:
         return ErrorInfo(code="TURN_FAILED", message=exc.message, fatal=True)
     if isinstance(exc, DatabaseTimeoutError):
         return ErrorInfo(code="TURN_FAILED", message=exc.message, retriable=True, fatal=True)
+    if isinstance(exc, ModelToolArgumentsError):
+        return ErrorInfo(
+            code="TURN_FAILED",
+            message="模型连续返回无效的工具参数，请从当前会话继续",
+            retriable=True,
+            fatal=True,
+        )
+    if isinstance(exc, ModelOutputLimitError):
+        return ErrorInfo(
+            code="TURN_FAILED",
+            message="模型连续达到输出上限，工具未执行，请缩短任务后继续",
+            retriable=True,
+            fatal=True,
+        )
     transient = isinstance(exc, ModelConnectionError) or (
         isinstance(exc, ModelStatusError) and (exc.status_code == 429 or exc.status_code >= 500)
     )
@@ -97,10 +115,10 @@ def turn_failure_info(exc: Exception) -> ErrorInfo:
 class LeadRun:
     """lead 一次执行的身份：会话、轮次与可信的用户、工作区。"""
 
-    session_id: int
+    session_id: UUID
     turn_id: UUID
-    user_id: int
-    workspace_id: int
+    user_id: UUID
+    workspace_id: UUID
 
     def memory_turn(self) -> TurnRef:
         return TurnRef(
@@ -199,6 +217,7 @@ class LeadExecution:
             self.run.turn_id,
             batch.suspension_id,
         )
+        await commit_tool_batch(self.db)
         result = await run_lead_turn(self, start.session, start.turn, budget)
         await self._finish(start, result)
 
@@ -206,7 +225,7 @@ class LeadExecution:
 
     async def run_tool_calls(
         self,
-        assistant_message_id: int,
+        assistant_message_id: UUID,
         tool_calls: list[ToolCall],
         done_ids: list[str],
         budget: ToolCallBudget,
@@ -239,7 +258,7 @@ class LeadExecution:
 
     async def _suspend(
         self,
-        assistant_message_id: int,
+        assistant_message_id: UUID,
         approval: ToolApprovalRequired,
         done_ids: list[str],
         budget: ToolCallBudget,
@@ -253,7 +272,7 @@ class LeadExecution:
         remaining = approval.remaining
         target = remaining[0]
         continuation: dict[str, Any] = {
-            "assistant_message_id": assistant_message_id,
+            "assistant_message_id": str(assistant_message_id),
             "pending": [
                 {
                     "tool_use_id": call.id,
@@ -376,6 +395,11 @@ class LeadExecution:
             )
             await self.calls.settle_awaiting(call, entry, ToolOutput.error(ROUTE_CHANGED_MESSAGE))
             return
+        # 暂停期间可能更新领域工具边界。过期审批不能执行或写入长期授权。
+        if call.tool_name not in self.configuration.gateway.registry.names:
+            unavailable = ToolOutput.error("当前会话已禁用该工具，请改用当前可用的工具。")
+            await self.calls.settle_awaiting(call, entry, unavailable)
+            return
         if approved.always_allow_scope is not None:
             await grant_always_allow(
                 self.db,
@@ -402,7 +426,7 @@ class LeadExecution:
             self.configuration.policies.source_of(target.tool_name),
         )
 
-    async def _resolve_first(self, message_id: int, first: ToolCall, done_ids: list[str]) -> None:
+    async def _resolve_first(self, message_id: UUID, first: ToolCall, done_ids: list[str]) -> None:
         """第一个缺结果的调用按账本处理：补上结果或沿用记录再执行一次的记入 done_ids；结果未知且不可重放的
         转需要人工处理（抛 _Abandoned）；账本里没有意图的什么都不做，交给后面照常审核执行。"""
         tools = self.configuration.tools
@@ -446,7 +470,8 @@ class LeadExecution:
         """会话级控制事件与首帧任务基线：前端据此建立 UI；断线重连后同样据此重建，无需额外轮询。"""
         session = start.session
         await self.bus.emit(RuntimeEvent.session_ready(session.id, session.title, session.status))
-        snapshot = await read_task_snapshot(self.db, session.id, "baseline")
+        async with AsyncSessionLocal() as db:
+            snapshot = await read_task_snapshot(db, session.id, "baseline")
         await self.bus.emit(snapshot)
 
     async def _finish(self, start: TurnStart, result: TurnLoopResult) -> None:
@@ -512,7 +537,7 @@ class LeadExecution:
         raise _Abandoned
 
 
-def _final_message_id(start: TurnStart) -> int | None:
+def _final_message_id(start: TurnStart) -> UUID | None:
     """本回合以不带工具调用的 assistant 消息结尾时返回它的 ID（finalizing 阶段的最终答复），否则 None。"""
     if not start.messages:
         return None
@@ -522,7 +547,7 @@ def _final_message_id(start: TurnStart) -> int | None:
     return last.id
 
 
-def _results_after(start: TurnStart, assistant_message_id: int) -> list[ToolResult]:
+def _results_after(start: TurnStart, assistant_message_id: UUID) -> list[ToolResult]:
     """这条 assistant 消息之后已有的结果行。"""
     results: list[ToolResult] = []
     after = False
@@ -535,13 +560,13 @@ def _results_after(start: TurnStart, assistant_message_id: int) -> list[ToolResu
     return results
 
 
-def _answered_ids(start: TurnStart, assistant_message_id: int) -> set[str]:
+def _answered_ids(start: TurnStart, assistant_message_id: UUID) -> set[str]:
     """这条 assistant 消息之后已经有结果行的调用。"""
     return {result.tool_call_id for result in _results_after(start, assistant_message_id)}
 
 
 async def apply_stop_hooks(
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     actor: Actor,
     messages: list[dict[str, Any]] | None = None,

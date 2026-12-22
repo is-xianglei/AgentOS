@@ -6,6 +6,7 @@ datasets.lake_columns。每列 TEXT NOT NULL，缺失值存空串；主键契约
 """
 
 from collections.abc import Mapping, Sequence
+from uuid import UUID
 
 from sqlalchemy import (
     Column,
@@ -30,15 +31,16 @@ LAKE_SCHEMA = "lake"
 _BATCH = 1000
 
 
-def lake_table_name(dataset_id: int) -> str:
-    return f"ds_{int(dataset_id)}"
+def lake_table_name(dataset_id: UUID) -> str:
+    # UUID 只用于生成受控的物理标识符，去掉连字符后长度为 35 个字符。
+    return f"ds_{dataset_id.hex}"
 
 
 def physical_columns(names: Sequence[str]) -> dict[str, str]:
     return {name: f"c{index}" for index, name in enumerate(names)}
 
 
-def _table(dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]) -> Table:
+def _table(dataset_id: UUID, lake_columns: Mapping[str, str], primary_key: Sequence[str]) -> Table:
     metadata = MetaData(schema=LAKE_SCHEMA)
     columns = [Column(physical, Text, nullable=False) for physical in lake_columns.values()]
     keys = [lake_columns[name] for name in primary_key if name in lake_columns]
@@ -48,14 +50,14 @@ def _table(dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequen
 
 
 async def create_table(
-    db: AsyncSession, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+    db: AsyncSession, dataset_id: UUID, lake_columns: Mapping[str, str], primary_key: Sequence[str]
 ) -> str:
     table = _table(dataset_id, lake_columns, primary_key)
     await db.execute(CreateTable(table))
     return f"{LAKE_SCHEMA}.{table.name}"
 
 
-async def add_columns(db: AsyncSession, dataset_id: int, physical: Sequence[str]) -> None:
+async def add_columns(db: AsyncSession, dataset_id: UUID, physical: Sequence[str]) -> None:
     """增量入湖时补新列：TEXT NOT NULL DEFAULT ''，物理列名由序号生成。"""
     for name in physical:
         if not name.startswith("c") or not name[1:].isdigit():
@@ -75,7 +77,7 @@ def next_physical(lake_columns: Mapping[str, str], names: Sequence[str]) -> dict
     return {name: f"c{start + index}" for index, name in enumerate(names)}
 
 
-async def drop_table(db: AsyncSession, dataset_id: int) -> None:
+async def drop_table(db: AsyncSession, dataset_id: UUID) -> None:
     await db.execute(text(f'DROP TABLE IF EXISTS {LAKE_SCHEMA}."{lake_table_name(dataset_id)}"'))
 
 
@@ -89,7 +91,7 @@ def _to_logical(values: Mapping[str, str], lake_columns: Mapping[str, str]) -> R
 
 async def upsert_rows(
     db: AsyncSession,
-    dataset_id: int,
+    dataset_id: UUID,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
     rows: Sequence[Row],
@@ -114,7 +116,7 @@ async def upsert_rows(
 
 async def insert_rows(
     db: AsyncSession,
-    dataset_id: int,
+    dataset_id: UUID,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
     rows: Sequence[Row],
@@ -128,14 +130,14 @@ async def insert_rows(
 
 
 async def clear_rows(
-    db: AsyncSession, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+    db: AsyncSession, dataset_id: UUID, lake_columns: Mapping[str, str], primary_key: Sequence[str]
 ) -> None:
     await db.execute(delete(_table(dataset_id, lake_columns, primary_key)))
 
 
 async def delete_rows(
     db: AsyncSession,
-    dataset_id: int,
+    dataset_id: UUID,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
     rows: Sequence[Row],
@@ -150,7 +152,7 @@ async def delete_rows(
 
 async def read_rows(
     db: AsyncSession,
-    dataset_id: int,
+    dataset_id: UUID,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
     *,
@@ -166,7 +168,7 @@ async def read_rows(
 
 
 async def count_rows(
-    db: AsyncSession, dataset_id: int, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+    db: AsyncSession, dataset_id: UUID, lake_columns: Mapping[str, str], primary_key: Sequence[str]
 ) -> int:
     table = _table(dataset_id, lake_columns, primary_key)
     return int(await db.scalar(select(func.count()).select_from(table)) or 0)
@@ -174,7 +176,7 @@ async def count_rows(
 
 async def rows_by_keys(
     db: AsyncSession,
-    dataset_id: int,
+    dataset_id: UUID,
     lake_columns: Mapping[str, str],
     primary_key: Sequence[str],
     keys: Sequence[Row],

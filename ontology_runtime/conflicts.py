@@ -11,6 +11,7 @@ release://<id>、灌入写的 pipeline），就是正常的数据更新；如果
 import re
 from collections.abc import Iterable, Sequence
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,7 +99,7 @@ def empty_report() -> dict[str, Any]:
 
 async def _latest_facts(
     db: AsyncSession,
-    ontology_id: int,
+    ontology_id: UUID,
     kind: str,
     coordinates: Sequence[tuple[str, str]],
 ) -> dict[tuple[str, str], OntologyFactRecord]:
@@ -131,7 +132,7 @@ async def _latest_facts(
 
 
 async def _existence(
-    db: AsyncSession, ontology_id: int, kind: str, keys: Iterable[str]
+    db: AsyncSession, ontology_id: UUID, kind: str, keys: Iterable[str]
 ) -> dict[str, OntologyFactRecord]:
     facts = await _latest_facts(db, ontology_id, kind, [(key, "exists") for key in sorted(set(keys))])
     return {key: fact for (key, _), fact in facts.items()}
@@ -143,8 +144,8 @@ def _object_state(object_type_id: str, properties: dict[str, Any]) -> dict[str, 
 
 async def runtime_state_conflicts(
     db: AsyncSession,
-    ontology_id: int,
-    release_id: int,
+    ontology_id: UUID,
+    release_id: UUID,
     trial_objects: Sequence[OntologyTrialObjectRecord],
     trial_links: Sequence[OntologyTrialLinkRecord],
 ) -> dict[str, Any]:

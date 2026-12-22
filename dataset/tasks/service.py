@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from typing import Any
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_
@@ -57,8 +58,8 @@ SUPERSEDED_ERROR = "执行租约已被接管或任务已删除，本次结果未
 
 @dataclass(frozen=True)
 class ScheduleSpec:
-    task_id: int
-    workspace_id: int
+    task_id: UUID
+    workspace_id: UUID
     schedule_type: str
     cron_expression: str
     interval_seconds: int
@@ -66,8 +67,8 @@ class ScheduleSpec:
 
 @dataclass(frozen=True)
 class TaskClaim:
-    workspace_id: int
-    task_id: int
+    workspace_id: UUID
+    task_id: UUID
     token: str
 
 
@@ -77,18 +78,18 @@ class RunPrecheck:
 
     status: str
     error: str
-    run_id: int | None = None
+    run_id: UUID | None = None
 
 
 @dataclass(frozen=True)
 class RunTicket:
     """执行进程跑引擎、入湖所需的全部快照。"""
 
-    workspace_id: int
-    task_id: int
+    workspace_id: UUID
+    task_id: UUID
     token: str
-    run_id: int
-    pipeline_id: int
+    run_id: UUID
+    pipeline_id: UUID
     pipeline_name: str
     engine: str
     definition: dict[str, Any]
@@ -101,7 +102,7 @@ class RunTicket:
     run_params: dict[str, Any]
     definitions: tuple[dict[str, Any], ...]
     engine_columns: tuple[str, ...]
-    owner_user_id: int | None
+    owner_user_id: UUID | None
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,7 @@ def _names(tasks: Sequence[PipelineTaskRecord]) -> str:
     return names + ("…" if len(tasks) > 3 else "")
 
 
-async def pipeline_task_refs(db: AsyncSession, pipeline_id: int) -> list[PipelineTaskRecord]:
+async def pipeline_task_refs(db: AsyncSession, pipeline_id: UUID) -> list[PipelineTaskRecord]:
     """引用该流水线的任务（不区分是否启用），流水线归档、启停前检查用。"""
     return await TaskRepository(db).by_pipeline(pipeline_id)
 
@@ -156,7 +157,7 @@ def enable_blocked_message(name: str, tasks: Sequence[PipelineTaskRecord]) -> st
     )
 
 
-async def task_counts(db: AsyncSession, pipeline_ids: Sequence[int]) -> dict[int, int]:
+async def task_counts(db: AsyncSession, pipeline_ids: Sequence[UUID]) -> dict[UUID, int]:
     return await TaskRepository(db).counts_by_pipeline(pipeline_ids)
 
 
@@ -169,7 +170,7 @@ class TaskService:
     # -------------------------------------------------------------- 查找与视图
 
     async def get(
-        self, workspace_id: int, task_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, task_id: UUID, *, for_update: bool = False
     ) -> PipelineTaskRecord:
         task = await self.repo.get(workspace_id, task_id, for_update=for_update)
         if task is None:
@@ -219,17 +220,17 @@ class TaskService:
             last_impact=_impact_summary(last_run.stats) if last_run is not None else None,
         )
 
-    async def item(self, workspace_id: int, task_id: int) -> PipelineTaskItem:
+    async def item(self, workspace_id: UUID, task_id: UUID) -> PipelineTaskItem:
         return (await self._items([await self.get(workspace_id, task_id)]))[0]
 
     async def page(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         search: str,
         status: str,
         enabled: bool | None,
-        pipeline_id: int | None,
+        pipeline_id: UUID | None,
         page: int,
         page_size: int,
     ) -> PipelineTaskPage:
@@ -248,7 +249,7 @@ class TaskService:
 
     # -------------------------------------------------------------- 统计与候选
 
-    async def stats(self, workspace_id: int) -> TaskStats:
+    async def stats(self, workspace_id: UUID) -> TaskStats:
         """任务按状态计数；运行只统计任务触发的，「今天」按上海时区自然日（同参考）。"""
         tasks = await self.repo.all_in_workspace(workspace_id)
         counts = {name: 0 for name in ("running", "success", "idle", "failed")}
@@ -301,8 +302,8 @@ class TaskService:
             recent_runs=recent,
         )
 
-    async def pipeline_options(self, workspace_id: int) -> PipelineOptions:
-        counts: dict[int, int] = {}
+    async def pipeline_options(self, workspace_id: UUID) -> PipelineOptions:
+        counts: dict[UUID, int] = {}
         for task in await self.repo.all_in_workspace(workspace_id):
             counts[task.pipeline_id] = counts.get(task.pipeline_id, 0) + 1
         pipelines = await self.repo.pipelines(list(counts))
@@ -317,7 +318,7 @@ class TaskService:
         items.sort(key=lambda item: (item.name, item.id))
         return PipelineOptions(items=items)
 
-    async def selectable(self, workspace_id: int) -> SelectablePipelines:
+    async def selectable(self, workspace_id: UUID) -> SelectablePipelines:
         """已发布且启用的流水线；既没有契约也没有产出数据的跳过（同参考 selection_service）。"""
         items: list[SelectablePipeline] = []
         for pipeline in await self.repo.selectable_pipelines(workspace_id):
@@ -386,7 +387,7 @@ class TaskService:
 
     async def _validate(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         values: Mapping[str, Any],
         *,
         existing: PipelineTaskRecord | None,
@@ -400,7 +401,7 @@ class TaskService:
         pipeline_id = values.get("pipeline_id")
         if not pipeline_id:
             raise fail("必须选择要调度的流水线")
-        pipeline = await self.repo.pipeline(workspace_id, int(pipeline_id))
+        pipeline = await self.repo.pipeline(workspace_id, pipeline_id)
         if pipeline is None:
             raise fail("所选流水线不存在")
         if (pipeline.status or "draft") != "published":
@@ -442,7 +443,7 @@ class TaskService:
                 raise fail("固定间隔调度的间隔必须 ≥ 10 秒")
         return pipeline, keys
 
-    async def create(self, workspace_id: int, user_id: int, body: PipelineTaskCreate) -> PipelineTaskItem:
+    async def create(self, workspace_id: UUID, user_id: UUID, body: PipelineTaskCreate) -> PipelineTaskItem:
         values = body.model_dump()
         pipeline, keys = await self._validate(workspace_id, values, existing=None, check_primary_key=True)
         task = await self.repo.add(
@@ -467,7 +468,7 @@ class TaskService:
         )
         return (await self._items([task]))[0]
 
-    async def update(self, workspace_id: int, task_id: int, body: PipelineTaskUpdate) -> PipelineTaskItem:
+    async def update(self, workspace_id: UUID, task_id: UUID, body: PipelineTaskUpdate) -> PipelineTaskItem:
         task = await self.get(workspace_id, task_id, for_update=True)
         fields = {name for name in body.model_fields_set if getattr(body, name) is not None}
         current = {
@@ -496,7 +497,7 @@ class TaskService:
         await self.db.flush()
         return (await self._items([task]))[0]
 
-    async def delete(self, workspace_id: int, task_id: int) -> TaskDeleteResult:
+    async def delete(self, workspace_id: UUID, task_id: UUID) -> TaskDeleteResult:
         """软删任务并把它的运行记录与任务解绑（同参考外键 SET NULL），流水线与已入湖数据不受影响。"""
         task = await self.get(workspace_id, task_id, for_update=True)
         await self.repo.detach_runs(task.id)
@@ -508,7 +509,7 @@ class TaskService:
         await self.db.flush()
         return TaskDeleteResult(status="ok")
 
-    async def toggle(self, workspace_id: int, task_id: int, enabled: bool) -> PipelineTaskItem:
+    async def toggle(self, workspace_id: UUID, task_id: UUID, enabled: bool) -> PipelineTaskItem:
         task = await self.get(workspace_id, task_id, for_update=True)
         if enabled:
             pipeline = await self.repo.pipeline(workspace_id, task.pipeline_id)
@@ -519,7 +520,7 @@ class TaskService:
         await self.db.flush()
         return (await self._items([task]))[0]
 
-    async def check_trigger(self, workspace_id: int, task_id: int) -> None:
+    async def check_trigger(self, workspace_id: UUID, task_id: UUID) -> None:
         task = await self.get(workspace_id, task_id)
         if task.status == "running" and (
             task.lease_expires_at is None or task.lease_expires_at > utc_now()
@@ -541,7 +542,7 @@ class TaskService:
     async def schedulable(self) -> list[ScheduleSpec]:
         return [self._spec(task) for task in await self.repo.schedulable()]
 
-    async def schedule_spec(self, task_id: int) -> ScheduleSpec | None:
+    async def schedule_spec(self, task_id: UUID) -> ScheduleSpec | None:
         """单个任务当前的调度配置；已删除、停用或手动触发时为 None（调度器据此移除 job）。"""
         task = await self.repo.get(None, task_id)
         if task is None or not task.enabled or task.schedule_type not in ("CRON", "INTERVAL"):
@@ -550,7 +551,7 @@ class TaskService:
 
     # -------------------------------------------------------------- 执行（执行进程调用）
 
-    async def claim(self, workspace_id: int, task_id: int) -> TaskClaim | None:
+    async def claim(self, workspace_id: UUID, task_id: UUID) -> TaskClaim | None:
         """领取 6 小时执行租约；已有未过期租约或任务已删除时返回 None。"""
         task = await self.repo.get(workspace_id, task_id, for_update=True)
         if task is None:
@@ -587,12 +588,12 @@ class TaskService:
             task.last_cursor_value = cursor
         task.updated_at = now
 
-    async def _held(self, workspace_id: int, task_id: int, token: str) -> PipelineTaskRecord | None:
+    async def _held(self, workspace_id: UUID, task_id: UUID, token: str) -> PipelineTaskRecord | None:
         task = await self.repo.get(workspace_id, task_id, for_update=True)
         return task if task is not None and task.execution_token == token else None
 
     async def begin_run(
-        self, workspace_id: int, task_id: int, token: str, trigger_type: str, full_refresh: bool
+        self, workspace_id: UUID, task_id: UUID, token: str, trigger_type: str, full_refresh: bool
     ) -> RunTicket | RunPrecheck:
         """前置检查（照参考 engine）→ 建运行记录 → 核对发布快照。"""
         task = await self._held(workspace_id, task_id, token)
@@ -636,7 +637,7 @@ class TaskService:
             "trigger_type": trigger_type,
             "config_snapshot": {
                 "task_name": task.name,
-                "pipeline_id": pipeline.id,
+                "pipeline_id": str(pipeline.id),
                 "pipeline_name": pipeline.name,
                 "pipeline_version": version,
                 "write_mode": task.write_mode,
@@ -722,7 +723,7 @@ class TaskService:
         ticket: RunTicket,
         rows: Sequence[dict[str, Any]],
         engine_meta: Mapping[str, Any],
-        file_ids: Sequence[str],
+        file_ids: Sequence[UUID],
         invocation_id: str | None,
     ) -> RunCompletion:
         """入湖、提交文件、写运行成功、释放租约、推进水位、回写流水线，同一事务；开头核对租约。"""
@@ -789,6 +790,7 @@ class TaskService:
         outcome: IngestOutcome,
     ) -> dict[str, Any]:
         output = outcome.output
+        dataset_id = str(outcome.curated_dataset_id) if outcome.curated_dataset_id else None
         result = {
             **dict(stats),
             "engine": ticket.engine,
@@ -799,10 +801,8 @@ class TaskService:
             "write_mode": ticket.write_mode,
             "gate_warnings": list(outcome.warnings) or None,
             "skipped_outputs": [output] if outcome.skipped else None,
-            "curated_dataset_id": outcome.curated_dataset_id,
-            "curated_dataset_ids": [outcome.curated_dataset_id]
-            if outcome.curated_dataset_id
-            else [],
+            "curated_dataset_id": dataset_id,
+            "curated_dataset_ids": [dataset_id] if dataset_id else [],
             "lake_impact": outcome.impact_summary,
             "meta": {"outputs": [output]},
         }
@@ -914,8 +914,8 @@ class TaskService:
 
     async def histories(
         self,
-        workspace_id: int,
-        task_id: int | None,
+        workspace_id: UUID,
+        task_id: UUID | None,
         *,
         page: int,
         page_size: int,
@@ -924,7 +924,7 @@ class TaskService:
         created_from: datetime | None,
         created_to: datetime | None,
         search: str = "",
-        pipeline_id: int | None = None,
+        pipeline_id: UUID | None = None,
     ) -> TaskRunPage:
         stmt = self._filtered(
             self.repo.task_runs(workspace_id),
@@ -957,7 +957,7 @@ class TaskService:
             page_size=page_size,
         )
 
-    async def audit(self, workspace_id: int, task_id: int, run_id: int) -> RunAudit:
+    async def audit(self, workspace_id: UUID, task_id: UUID, run_id: UUID) -> RunAudit:
         task = await self.repo.get(workspace_id, task_id)
         run = await self.repo.run(run_id)
         if task is None or run is None or run.task_id != task.id:
@@ -967,7 +967,7 @@ class TaskService:
         names = await self.datasets.by_ids(
             workspace_id,
             [
-                int(item["curated_dataset_id"])
+                UUID(item["curated_dataset_id"])
                 for item in (stats.get("meta") or {}).get("outputs") or []
                 if isinstance(item, Mapping) and item.get("curated_dataset_id")
             ],
@@ -976,16 +976,14 @@ class TaskService:
         for item in (stats.get("meta") or {}).get("outputs") or []:
             if not isinstance(item, Mapping):
                 continue
-            dataset_id = item.get("curated_dataset_id")
+            raw_id = item.get("curated_dataset_id")
+            dataset_id = UUID(raw_id) if raw_id else None
+            dataset = names.get(dataset_id) if dataset_id is not None else None
             outputs.append(
                 RunAuditOutput(
                     curated_dataset_id=dataset_id,
                     curated_dataset_name=item.get("curated_dataset_name")
-                    or (
-                        names[int(dataset_id)].name
-                        if dataset_id and int(dataset_id) in names
-                        else None
-                    ),
+                    or (dataset.name if dataset is not None else None),
                     version_no=item.get("version_no"),
                     dataset_version_id=item.get("dataset_version_id"),
                     table_name=item.get("table_name"),
@@ -1032,11 +1030,11 @@ class TaskService:
 
 async def list_tasks(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     search: str,
     status: str,
     enabled: bool | None,
-    pipeline_id: int | None,
+    pipeline_id: UUID | None,
     page: int,
     page_size: int,
 ) -> PipelineTaskPage:
@@ -1051,43 +1049,43 @@ async def list_tasks(
     )
 
 
-async def read_task(db: AsyncSession, workspace_id: int, task_id: int) -> PipelineTaskItem:
+async def read_task(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> PipelineTaskItem:
     return await TaskService(db).item(workspace_id, task_id)
 
 
-async def read_task_stats(db: AsyncSession, workspace_id: int) -> TaskStats:
+async def read_task_stats(db: AsyncSession, workspace_id: UUID) -> TaskStats:
     return await TaskService(db).stats(workspace_id)
 
 
-async def read_pipeline_options(db: AsyncSession, workspace_id: int) -> PipelineOptions:
+async def read_pipeline_options(db: AsyncSession, workspace_id: UUID) -> PipelineOptions:
     return await TaskService(db).pipeline_options(workspace_id)
 
 
-async def read_selectable_pipelines(db: AsyncSession, workspace_id: int) -> SelectablePipelines:
+async def read_selectable_pipelines(db: AsyncSession, workspace_id: UUID) -> SelectablePipelines:
     return await TaskService(db).selectable(workspace_id)
 
 
 async def create_task(
-    db: AsyncSession, workspace_id: int, user_id: int, body: PipelineTaskCreate
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, body: PipelineTaskCreate
 ) -> PipelineTaskItem:
     return await TaskService(db).create(workspace_id, user_id, body)
 
 
 async def update_task(
-    db: AsyncSession, workspace_id: int, task_id: int, body: PipelineTaskUpdate
+    db: AsyncSession, workspace_id: UUID, task_id: UUID, body: PipelineTaskUpdate
 ) -> PipelineTaskItem:
     return await TaskService(db).update(workspace_id, task_id, body)
 
 
-async def delete_task(db: AsyncSession, workspace_id: int, task_id: int) -> TaskDeleteResult:
+async def delete_task(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> TaskDeleteResult:
     return await TaskService(db).delete(workspace_id, task_id)
 
 
-async def toggle_task(db: AsyncSession, workspace_id: int, task_id: int, enabled: bool) -> PipelineTaskItem:
+async def toggle_task(db: AsyncSession, workspace_id: UUID, task_id: UUID, enabled: bool) -> PipelineTaskItem:
     return await TaskService(db).toggle(workspace_id, task_id, enabled)
 
 
-async def check_task_trigger(db: AsyncSession, workspace_id: int, task_id: int) -> None:
+async def check_task_trigger(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> None:
     await TaskService(db).check_trigger(workspace_id, task_id)
 
 
@@ -1095,16 +1093,16 @@ async def list_schedulable_tasks(db: AsyncSession) -> list[ScheduleSpec]:
     return await TaskService(db).schedulable()
 
 
-async def read_schedule_spec(db: AsyncSession, task_id: int) -> ScheduleSpec | None:
+async def read_schedule_spec(db: AsyncSession, task_id: UUID) -> ScheduleSpec | None:
     return await TaskService(db).schedule_spec(task_id)
 
 
-async def claim_task(db: AsyncSession, workspace_id: int, task_id: int) -> TaskClaim | None:
+async def claim_task(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> TaskClaim | None:
     return await TaskService(db).claim(workspace_id, task_id)
 
 
 async def begin_task_run(
-    db: AsyncSession, workspace_id: int, task_id: int, token: str, trigger_type: str, full_refresh: bool
+    db: AsyncSession, workspace_id: UUID, task_id: UUID, token: str, trigger_type: str, full_refresh: bool
 ) -> RunTicket | RunPrecheck:
     return await TaskService(db).begin_run(workspace_id, task_id, token, trigger_type, full_refresh)
 
@@ -1114,7 +1112,7 @@ async def complete_task_run(
     ticket: RunTicket,
     rows: list[dict[str, Any]],
     engine_meta: dict[str, Any],
-    file_ids: list[str],
+    file_ids: list[UUID],
     invocation_id: str | None,
 ) -> RunCompletion:
     return await TaskService(db).complete_run(ticket, rows, engine_meta, file_ids, invocation_id)
@@ -1134,8 +1132,8 @@ async def reconcile_tasks(db: AsyncSession) -> tuple[int, int]:
 
 async def list_task_histories(
     db: AsyncSession,
-    workspace_id: int,
-    task_id: int | None,
+    workspace_id: UUID,
+    task_id: UUID | None,
     page: int,
     page_size: int,
     status: str | None,
@@ -1143,7 +1141,7 @@ async def list_task_histories(
     created_from: datetime | None,
     created_to: datetime | None,
     search: str,
-    pipeline_id: int | None,
+    pipeline_id: UUID | None,
 ) -> TaskRunPage:
     return await TaskService(db).histories(
         workspace_id,
@@ -1159,5 +1157,5 @@ async def list_task_histories(
     )
 
 
-async def read_run_audit(db: AsyncSession, workspace_id: int, task_id: int, run_id: int) -> RunAudit:
+async def read_run_audit(db: AsyncSession, workspace_id: UUID, task_id: UUID, run_id: UUID) -> RunAudit:
     return await TaskService(db).audit(workspace_id, task_id, run_id)

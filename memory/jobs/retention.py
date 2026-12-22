@@ -1,8 +1,9 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from memory.repository import MemoryPhysicalDeleteCounts, MemoryRepository
@@ -18,13 +19,13 @@ class MemoryRetentionResult:
 
     spaces_scanned: int
     counts: MemoryPhysicalDeleteCounts
-    next_space_id: int = 0
+    next_space_id: UUID | None = None
 
 
 class MemoryRetentionService:
     """按 Space 设置或全局默认值批量执行 Memory 保留策略。"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.repo = MemoryRepository(db)
 
     async def cleanup_batch(
@@ -32,8 +33,8 @@ class MemoryRetentionService:
         *,
         now: datetime | None = None,
         batch_size: int | None = None,
-        space_id: int | None = None,
-        after_space_id: int = 0,
+        space_id: UUID | None = None,
+        after_space_id: UUID | None = None,
     ) -> MemoryRetentionResult:
         """分别限制 Item 和 Job 删除批量，并扫描所有 Space 防止饥饿。"""
         effective_now = now or datetime.now(UTC)
@@ -93,7 +94,7 @@ class MemoryRetentionService:
                     # 额度用完时记住扫描位置，下一批从后面的 Space 继续，
                     # 避免排在前面的 Space 每次都占满额度；只扫单个 Space 时无需续扫。
                     if space_id is not None:
-                        next_space_id = 0
+                        next_space_id = None
                     else:
                         next_space_id = current_space_id
                     return MemoryRetentionResult(
@@ -108,7 +109,7 @@ class MemoryRetentionService:
         return MemoryRetentionResult(
             spaces_scanned=spaces_scanned,
             counts=counts,
-            next_space_id=0,
+            next_space_id=None,
         )
 
     @staticmethod

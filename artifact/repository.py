@@ -1,4 +1,5 @@
 import hashlib
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,19 +17,19 @@ class ArtifactRepository:
         await self.db.refresh(record)
         return record
 
-    async def get(self, artifact_id: str) -> ArtifactRecord | None:
+    async def get(self, artifact_id: UUID) -> ArtifactRecord | None:
         stmt = select(ArtifactRecord).where(ArtifactRecord.id == artifact_id)
         return (await self.db.scalars(stmt)).first()
 
     async def find_by_content(
         self,
         *,
-        workspace_id: int,
-        owner_user_id: int,
+        workspace_id: UUID,
+        owner_user_id: UUID,
         sha256: str,
         size: int,
     ) -> ArtifactRecord | None:
-        # 历史附件可能有重复记录，按固定顺序选取，保留旧消息中的引用。
+        # 对同一内容按固定顺序取回一条记录。
         stmt = (
             select(ArtifactRecord)
             .where(
@@ -45,8 +46,8 @@ class ArtifactRepository:
     async def lock_upload(
         self,
         *,
-        workspace_id: int,
-        owner_user_id: int,
+        workspace_id: UUID,
+        owner_user_id: UUID,
         sha256: str,
         size: int,
     ) -> None:
@@ -56,7 +57,7 @@ class ArtifactRepository:
         lock_key = int.from_bytes(digest[:8], "big", signed=True)
         await self.db.execute(select(func.pg_advisory_xact_lock(lock_key)))
 
-    async def get_many(self, artifact_ids: list[str]) -> dict[str, ArtifactRecord]:
+    async def get_many(self, artifact_ids: list[UUID]) -> dict[UUID, ArtifactRecord]:
         if not artifact_ids:
             return {}
         stmt = select(ArtifactRecord).where(ArtifactRecord.id.in_(artifact_ids))

@@ -16,16 +16,16 @@ class SubAgentRunRepository:
 
     async def create(
         self,
-        session_id: int,
+        session_id: UUID,
         member_name: str,
         prompt: str,
         *,
-        agent_id: int | None,
+        agent_id: UUID | None,
         agent_name: str,
         run_id: UUID,
         caller_key: str,
         tool_use_id: str,
-    ) -> int:
+    ) -> UUID:
         """建一条 running 的运行记录并返回 ID；run_id、caller_key、tool_use_id 指回父调用，agent_name 是显示名。"""
         run = SubAgentRunRecord(
             session_id=session_id,
@@ -44,7 +44,7 @@ class SubAgentRunRepository:
 
     async def finish(
         self,
-        run_id: int,
+        run_id: UUID,
         *,
         status: str,
         report: str | None,
@@ -67,14 +67,14 @@ class SubAgentRunRepository:
         result = await self.db.execute(stmt)
         return (result.rowcount or 0) > 0
 
-    async def stream_watermarks(self, root_run_id: UUID) -> dict[str, int]:
+    async def stream_watermarks(self, root_run_id: UUID) -> dict[UUID, int]:
         """根运行各子运行独立的已持久化事件水位。"""
         stmt = select(SubAgentRunRecord.id, SubAgentRunRecord.stream_offset).where(
             SubAgentRunRecord.run_id == root_run_id,
             SubAgentRunRecord.stream_offset.is_not(None),
         )
         return {
-            str(run_id): offset
+            run_id: offset
             for run_id, offset in await self.db.execute(stmt)
             if offset is not None
         }
@@ -85,7 +85,7 @@ class SubAgentRunRepository:
         *,
         caller_key: str | None = None,
         tool_use_id: str | None = None,
-    ) -> list[int]:
+    ) -> list[UUID]:
         """把根运行（可再限定到一次父调用）名下仍在 running 的记录改 interrupted，返回它们的 ID。"""
         conditions = [SubAgentRunRecord.run_id == run_id, SubAgentRunRecord.status == "running"]
         if caller_key is not None:
@@ -113,12 +113,12 @@ class SubAgentRunRepository:
         )
         if tool_use_ids is not None:
             stmt = stmt.where(SubAgentRunRecord.tool_use_id.in_(list(tool_use_ids)))
-        return list(await self.db.scalars(stmt.order_by(SubAgentRunRecord.id)))
+        return list(await self.db.scalars(stmt.order_by(SubAgentRunRecord.sequence)))
 
-    async def list_by_session(self, session_id: int) -> list[SubAgentRunRecord]:
+    async def list_by_session(self, session_id: UUID) -> list[SubAgentRunRecord]:
         stmt = (
             select(SubAgentRunRecord)
             .where(SubAgentRunRecord.session_id == session_id)
-            .order_by(SubAgentRunRecord.id)
+            .order_by(SubAgentRunRecord.sequence)
         )
         return list(await self.db.scalars(stmt))

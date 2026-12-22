@@ -5,10 +5,11 @@
 """
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, PlatformAdmin, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, PlatformAdmin
 from core.responses import ApiResponse, ok
 from market import actions as market_actions
 from market import service as market_scripts
@@ -17,8 +18,8 @@ from market.schemas import (
     MarketApproveRequest,
     MarketBrowsePage,
     MarketCategoryResponse,
-    MarketInstallResult,
     MarketInstalledTargetResponse,
+    MarketInstallResult,
     MarketListingDetailResponse,
     MarketListingResponse,
     MarketMyListingItem,
@@ -72,7 +73,7 @@ async def submit(
     response_model=ApiResponse[MarketVersionResponse],
 )
 async def withdraw_version(
-    version_id: int,
+    version_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -90,7 +91,7 @@ async def withdraw_version(
     response_model=ApiResponse[MarketListingResponse],
 )
 async def delist_listing(
-    listing_id: int,
+    listing_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -108,7 +109,7 @@ async def delist_listing(
     response_model=ApiResponse[MarketListingResponse],
 )
 async def relist_listing(
-    listing_id: int,
+    listing_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -145,7 +146,7 @@ async def get_my_listing_by_source(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     kind: Annotated[ListingKind, Query()],
-    source_id: Annotated[int, Query(gt=0)],
+    source_id: UUID,
     *, db: DatabaseSession,
 ):
     # 没有条目是正常情况（前端据此显示「申请上架」），data 返回 null，不报 404。
@@ -182,7 +183,7 @@ async def list_versions_for_review(
 )
 async def approve_version(
     db: DatabaseSession,
-    version_id: int,
+    version_id: UUID,
     request: Request,
     admin_user: PlatformAdmin,
     payload: MarketApproveRequest | None = None,
@@ -201,7 +202,7 @@ async def approve_version(
     response_model=ApiResponse[MarketVersionResponse],
 )
 async def reject_version(
-    version_id: int,
+    version_id: UUID,
     payload: MarketReasonRequest,
     request: Request,
     admin_user: PlatformAdmin,
@@ -219,7 +220,7 @@ async def reject_version(
     response_model=ApiResponse[MarketListingResponse],
 )
 async def remove_listing(
-    listing_id: int,
+    listing_id: UUID,
     payload: MarketReasonRequest,
     request: Request,
     admin_user: PlatformAdmin,
@@ -278,13 +279,13 @@ async def list_listings(
 )
 async def get_listing_detail(
     db: DatabaseSession,
-    listing_id: int,
+    listing_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     detail = await market_actions.get_listing_detail(
-        db, read,
+        db,
         workspace_id,
         current_user.id,
         listing_id,
@@ -306,7 +307,7 @@ async def get_install_by_target(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     kind: Annotated[ListingKind, Query()],
-    target_id: Annotated[int, Query(gt=0)],
+    target_id: UUID,
     *, db: DatabaseSession,
 ):
     # 不是从市场装来的是正常情况（前端据此显示「申请上架」），data 返回 null，不报 404。
@@ -323,7 +324,7 @@ async def get_install_by_target(
 )
 async def install_listing(
     db: DatabaseSession,
-    listing_id: int,
+    listing_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -339,7 +340,7 @@ async def install_listing(
 )
 async def upgrade_listing(
     db: DatabaseSession,
-    listing_id: int,
+    listing_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

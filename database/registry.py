@@ -4,6 +4,8 @@ Alembic autogenerate 与字符串式 relationship() 都依赖此处的副作用�
 遗漏任一模块会导致自动迁移误判为删表，因此新增实体必须同步登记到这里。
 """
 
+from auth.models import RefreshSessionRecord  # noqa: F401
+
 from agent.models import (  # noqa: F401
     AgentMcpServerRecord,
     AgentRecord,
@@ -13,9 +15,11 @@ from agent.models import (  # noqa: F401
 from application.models import (  # noqa: F401
     ApplicationArtifactRecord,
     ApplicationBuildRecord,
-    ApplicationDraftRevisionRecord,
     ApplicationRecord,
+    ApplicationReleaseEventRecord,
     ApplicationRuntimeRecord,
+    ApplicationTemplateReleaseRecord,
+    ApplicationVersionOntologyBindingRecord,
     ApplicationVersionRecord,
 )
 from artifact.models import ArtifactRecord  # noqa: F401
@@ -34,7 +38,6 @@ from dataset.models import (  # noqa: F401
     DatasetReviewEditRecord,
     DatasetShareChangeRecord,
     DatasetShareRecord,
-    DatasetVersionEventRecord,
     DatasetVersionRecord,
 
     DatasetWriteLockRecord,
@@ -76,6 +79,7 @@ from ontology.models import (  # noqa: F401
     OntologyTrialRunRecord,
     OntologyVersionRecord,
 )
+from ontology.mapping_suggestions.models import MappingKnowledgeEntryRecord  # noqa: F401
 from ontology.exploration.models import (  # noqa: F401
     OntologyExplorationDocumentRecord,
     OntologyExplorationDraftRecord,
@@ -84,7 +88,6 @@ from ontology.exploration.models import (  # noqa: F401
 from ontology_runtime.models import (  # noqa: F401
     OntologyActionLogRecord,
     OntologyActionRuntimeRecord,
-    OntologyCdcOutboxRecord,
     OntologyDynamicSentinelRecord,
     OntologyFactRecord,
     OntologyLinkInstanceRecord,
@@ -103,7 +106,6 @@ from plan.models import SessionPlanRecord  # noqa: F401
 from sandbox.models import (  # noqa: F401
     SandboxCommandRecord,
     SandboxRecord,
-    SandboxReleaseRecord,
 )
 from session.models import (  # noqa: F401
     SessionInputRecord,
@@ -127,8 +129,9 @@ from team_definition.models import TeamDefinitionMemberRecord, TeamDefinitionRec
 from tools.models import ToolCallRecord, ToolRecord  # noqa: F401
 from user.models import UserRecord  # noqa: F401
 from workflow.models import WorkflowAgentRecord, WorkflowRecord, WorkflowTurnRecord  # noqa: F401
-from workspace.models import WorkspaceMemberRecord, WorkspaceRecord  # noqa: F401
-
-# 本体实例与关系的变更捕获监听（before_flush 写 CDC outbox，docs/ontology-design.html D8）：
-# 与映射一起在这里登记，保证「能拿到会话就一定已挂上监听」。
-import ontology_runtime.capture  # noqa: E402,F401
+from workspace.models import (  # noqa: F401
+    WorkspaceInvitationLinkRecord,
+    WorkspaceJoinRequestRecord,
+    WorkspaceMemberRecord,
+    WorkspaceRecord,
+)

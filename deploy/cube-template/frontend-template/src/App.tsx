@@ -5,7 +5,7 @@ import './App.css'
 
 function App() {
   return (
-    <main className="application-shell">
+    <main className="application-shell" data-agentos-preview-view="main">
       <section className="welcome">
         <div className="hero">
           <img src={heroImg} className="base" width="170" height="179" alt="" />

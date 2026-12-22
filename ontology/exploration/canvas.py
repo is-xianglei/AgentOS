@@ -9,19 +9,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
 
+from core.errors import AgentException
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.semantic import CANVAS_KINDS
 
-CARDINALITIES = ("one-to-one", "one-to-many", "many-to-one", "many-to-many")
+type Cardinality = Literal["one-to-one", "one-to-many", "many-to-one", "many-to-many"]
 MAX_PROJECT_LIMIT = 200
+_MAX_VALIDATION_ERRORS = 20
 
 
-def _invalid(message: str, details: dict[str, Any] | None = None):
+def _invalid(message: str, details: dict[str, Any] | None = None) -> AgentException:
     return ontology_error("exploration_canvas_invalid", message, details)
 
 
@@ -34,7 +36,7 @@ def _conflict(expected: int, current: int):
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
 class Attribute(_Strict):
@@ -66,14 +68,9 @@ class Relation(_Strict):
     target: str = Field(min_length=1, max_length=120)
     name: str | None = Field(default=None, max_length=120)
     display_name: str | None = Field(default=None, max_length=200)
-    cardinality: str | None = None
-
-    @field_validator("cardinality")
-    @classmethod
-    def _check_cardinality(cls, value: str | None) -> str | None:
-        if value is not None and value not in CARDINALITIES:
-            raise ValueError(f"基数必须是 {' / '.join(CARDINALITIES)}")
-        return value
+    cardinality: Cardinality | None = Field(
+        default=None, description="关系基数，使用连字符拼写，例如 many-to-many"
+    )
 
 
 class ObjectElement(_Strict):
@@ -151,6 +148,8 @@ class ScenarioElement(_Strict):
 
 
 class ProcessStep(_Strict):
+    """流程步骤。步骤名称放在 name，流程的显示名和描述仍属于流程。"""
+
     id: int | None = Field(default=None, ge=1)
     seq: int | None = Field(default=None, ge=1)
     name: str = Field(min_length=1, max_length=120)
@@ -205,6 +204,121 @@ _SUBITEMS: dict[str, tuple[str, ...]] = {
 }
 
 _FIELD_LISTS = {"objects": "attributes", "actors": "attributes", "behaviors": "inputs"}
+
+
+def _patch_model(
+    model: type[_Strict],
+    subitems: tuple[str, ...] = (),
+    *,
+    deletable: bool = False,
+) -> type[_Strict]:
+    """沿用画布字段和校验，只使字段可省略。完整性在合并后检查。"""
+    fields: dict[str, Any] = {}
+    for name, field in model.model_fields.items():
+        attributes = field.asdict()["attributes"]
+        attributes.pop("default")
+        attributes.pop("default_factory")
+        annotation = field.annotation
+        if name in subitems:
+            (subitem_model,) = get_args(annotation)
+            annotation = list[_patch_model(subitem_model, deletable=True)]
+        # 只给未提供的字段默认值，显式 null 仍按原字段的类型校验。
+        fields[name] = (
+            Annotated[annotation, *field.metadata, Field(**attributes)],
+            Field(default_factory=lambda: None),
+        )
+    if deletable:
+        fields["delete_subitem"] = (
+            bool,
+            Field(
+                default=False,
+                alias="_delete",
+                strict=True,
+                description="按子项 ID 或自然键匹配并删除",
+            ),
+        )
+    return create_model(f"{model.__name__}Patch", __base__=model, **fields)
+
+
+_PATCH_MODELS = {
+    kind: _patch_model(model, _SUBITEMS.get(kind, ())) for kind, model in _MODELS.items()
+}
+
+
+def element_patch_schema() -> dict[str, Any]:
+    """生成 upsert 的 kind 分支。根级仍使用普通对象，便于多个模型供应商接收。"""
+    definitions: dict[str, Any] = {}
+    branches: list[dict[str, Any]] = []
+    for kind, model in _PATCH_MODELS.items():
+        schema = model.model_json_schema(by_alias=True)
+        definitions.update(schema.pop("$defs", {}))
+        definitions[model.__name__] = schema
+        properties = {
+            "kind": {"const": kind},
+            "elements": {"items": {"$ref": f"#/$defs/{model.__name__}"}},
+        }
+        branches.append({"properties": properties})
+    return {"$defs": definitions, "oneOf": branches}
+
+
+def _patch_errors(
+    model: type[_Strict],
+    index: int,
+    exc: ValidationError,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """提供输入路径和修复提示，避免把原始输入或依赖库上下文回传。"""
+    result: list[dict[str, Any]] = []
+    errors = exc.errors(include_input=False, include_url=False, include_context=False)
+    for error in errors[:limit]:
+        location = error["loc"]
+        path = f"elements[{index}]"
+        for part in location:
+            path += f"[{part}]" if isinstance(part, int) else f".{part[:80]}"
+        feedback: dict[str, Any] = {
+            "path": path,
+            "message": error["msg"],
+            "code": error["type"],
+        }
+        if error["type"] == "extra_forbidden":
+            field_model = model
+            field = model.model_fields.get(str(location[0]))
+            if len(location) > 1 and field is not None and get_origin(field.annotation) is list:
+                (field_model,) = get_args(field.annotation)
+            feedback["message"] = "不支持此字段"
+            feedback["allowed_fields"] = [
+                field.alias or name for name, field in field_model.model_fields.items()
+            ]
+        result.append(feedback)
+    return result
+
+
+def validate_element_patches(
+    kind: str,
+    elements: Sequence[Mapping[str, Any]],
+) -> None:
+    """写入前汇总补丁的结构问题，保留原始补丁供合并匹配 ID 和自然键。"""
+    model = _PATCH_MODELS[kind]
+    errors: list[dict[str, Any]] = []
+    error_count = 0
+    first_error: ValidationError | None = None
+    for index, element in enumerate(elements):
+        try:
+            model.model_validate(element)
+        except ValidationError as exc:
+            if first_error is None:
+                first_error = exc
+            error_count += exc.error_count()
+            remaining = _MAX_VALIDATION_ERRORS - len(errors)
+            if remaining:
+                errors.extend(_patch_errors(model, index, exc, remaining))
+    if first_error is not None:
+        details = {
+            "kind": kind,
+            "errors": errors,
+            "error_count": error_count,
+        }
+        raise _invalid("画布写入参数不合法，请按字段修正后重试", details) from first_error
 
 
 def empty_canvas() -> dict[str, Any]:
@@ -529,7 +643,6 @@ def project_elements(
             for sub in item.get(nested_field) or []:
                 rows.append(
                     {
-                        "kind": kind,
                         "element_id": item.get("id"),
                         "element_name": item.get("name"),
                         **dict(sub),
@@ -549,7 +662,8 @@ def project_elements(
             row = dict(item)
             if fields is not None:
                 row = {key: row.get(key) for key in fields}
-            row["kind"] = current_kind
+            if kind is None:
+                row["canvas_kind"] = current_kind
             items.append(row)
     return {
         "canvas_version": data["revision"],

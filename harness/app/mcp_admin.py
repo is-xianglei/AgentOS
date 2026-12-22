@@ -11,6 +11,7 @@ token 经 registry 写入（授权期间 config_rev 变了拒绝）。客户端�
 
 import logging
 from dataclasses import dataclass
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,8 +51,8 @@ class McpAdminService:
         db: AsyncSession,
         registry: McpServerRegistry,
         connector: McpServerConnector,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> None:
         self._db = db
         self._registry = registry
@@ -59,13 +60,17 @@ class McpAdminService:
         self._workspace_id = workspace_id
         self._user_id = user_id
 
-    async def list_servers(self) -> list[McpServerView]:
-        return await self._registry.list_servers(self._workspace_id, self._user_id)
+    async def list_servers(
+        self, *, limit: int, offset: int
+    ) -> tuple[tuple[McpServerView, ...], int]:
+        return await self._registry.list_servers(
+            self._workspace_id, self._user_id, limit=limit, offset=offset
+        )
 
-    async def get_server(self, server_id: int) -> McpServerView:
+    async def get_server(self, server_id: UUID) -> McpServerView:
         return await self._registry.get_server(self._workspace_id, self._user_id, server_id)
 
-    async def list_tools(self, server_id: int) -> list[McpToolListing]:
+    async def list_tools(self, server_id: UUID) -> list[McpToolListing]:
         """读工具快照，按回合同一套规则附上模型名、过滤结果和推导出的审批要求；不连 server。"""
         server = await self.get_server(server_id)
         return list_server_tools(server.config, server.tools)
@@ -84,7 +89,7 @@ class McpAdminService:
             probe,
         )
 
-    async def update_server(self, server_id: int, changes: McpServerChanges) -> McpServerView:
+    async def update_server(self, server_id: UUID, changes: McpServerChanges) -> McpServerView:
         """地址或认证变化时重新探测，探测成功才写库；配置版本变化后让本进程的旧连接失效。"""
         current = await self._registry.load_for_write(self._workspace_id, self._user_id, server_id)
         update = plan_update(current, changes)
@@ -103,12 +108,12 @@ class McpAdminService:
             await self._connector.invalidate(server_id)
         return server
 
-    async def delete_server(self, server_id: int) -> None:
+    async def delete_server(self, server_id: UUID) -> None:
         """软删 server 与凭证，再让本进程的连接失效；其他实例从下一回合起读不到它。"""
         await self._registry.delete_server(self._workspace_id, self._user_id, server_id)
         await self._connector.invalidate(server_id)
 
-    async def refresh_tools(self, server_id: int) -> McpRefreshResult:
+    async def refresh_tools(self, server_id: UUID) -> McpRefreshResult:
         """强制重新探测并拉取完整工具清单，返回与上次快照的差异（新增、删除、schema 变化）。
 
         探测失败不抛错：记下失败时间与错误、保留旧快照，结果里带中文错误。探测期间配置被别人改过时报 409，
@@ -134,7 +139,7 @@ class McpAdminService:
 
     # ---------- OAuth ----------
 
-    async def begin_oauth(self, server_id: int) -> str:
+    async def begin_oauth(self, server_id: UUID) -> str:
         """授权前半程：核对当前用户能授权这个 server，返回授权地址（带 resource、PKCE 与 state）。"""
         config = await self._registry.require_oauth_server(
             self._workspace_id,
@@ -164,7 +169,7 @@ class McpAdminService:
         )
         return server
 
-    async def revoke_oauth(self, server_id: int) -> bool:
+    async def revoke_oauth(self, server_id: UUID) -> bool:
         """撤销自己的授权：软删自己的 token，本进程里这个用户的连接与 token 缓存随之作废。"""
         revoked = await self._registry.revoke_oauth_token(
             self._workspace_id,
@@ -174,7 +179,7 @@ class McpAdminService:
         await self._connector.forget_user(server_id, self._user_id)
         return revoked
 
-    async def _oauth_config(self, server_id: int) -> McpServerConfig:
+    async def _oauth_config(self, server_id: UUID) -> McpServerConfig:
         return await self._registry.require_oauth_server(
             self._workspace_id,
             self._user_id,

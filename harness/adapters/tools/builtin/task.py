@@ -3,8 +3,8 @@
 写入之后把全量任务快照经 ctx.bus 推给前端。
 """
 
-import json
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -24,18 +24,6 @@ from task.service import TaskService
 _STATUS_MARKERS = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
 
 
-def _render_tasks(tasks: list[TaskRecord]) -> str:
-    """把任务列表渲染成带状态标记的多行文本。"""
-    if not tasks:
-        return "(no tasks)"
-    lines: list[str] = []
-    for task in tasks:
-        marker = _STATUS_MARKERS.get(task.status, "[?]")
-        blocked = f" (blocked by: {list(task.blocked_by)})" if task.blocked_by else ""
-        lines.append(f"{marker} #{task.id}: {task.subject}{blocked}")
-    return "\n".join(lines)
-
-
 # ---------------------------------------------------------------------------
 # TaskCreate:创建任务
 # ---------------------------------------------------------------------------
@@ -46,7 +34,7 @@ class TaskCreateInput(BaseModel):
         default=None,
         description="兼容字段,系统使用当前运行身份作为负责人,忽略调用方提交的值",
     )
-    blocked_by: list[int] | None = Field(
+    blocked_by: list[UUID] | None = Field(
         default=None,
         description="阻塞当前任务的任务ID列表",
     )
@@ -74,15 +62,14 @@ class TaskCreateTool(PydanticTool):
         )
         if ctx.bus is not None:
             await ctx.bus.emit(change.snapshot)
-        data = TaskResponse.model_validate(change.task).model_dump(mode="json")
-        return json.dumps(data, ensure_ascii=False)
+        return change.task.model_dump_json()
 
 
 # ---------------------------------------------------------------------------
 # TaskGet:按 id 查询单个任务详情
 # ---------------------------------------------------------------------------
 class TaskGetInput(BaseModel):
-    id: int = Field(description="要查询的任务ID(必填)")
+    id: UUID = Field(description="要查询的任务ID(必填)")
 
 
 class TaskGetTool(PydanticTool):
@@ -101,16 +88,14 @@ class TaskGetTool(PydanticTool):
         task = await TaskService(ctx.require_db()).get(ctx.session_id, args.id)
         if task is None:
             return f"任务不存在: #{args.id}"
-        return json.dumps(
-            TaskResponse.model_validate(task).model_dump(mode="json"), ensure_ascii=False
-        )
+        return TaskResponse.model_validate(task).model_dump_json()
 
 
 # ---------------------------------------------------------------------------
 # TaskUpdate:更新任务字段/状态/阻塞关系
 # ---------------------------------------------------------------------------
 class TaskUpdateInput(BaseModel):
-    id: int = Field(description="要更新的任务ID(必填)")
+    id: UUID = Field(description="要更新的任务ID(必填)")
     subject: str | None = Field(default=None, description="任务主题")
     description: str | None = Field(default=None, description="任务描述")
     status: Literal["pending", "in_progress", "completed"] | None = Field(
@@ -120,15 +105,15 @@ class TaskUpdateInput(BaseModel):
         default=None,
         description="兼容字段,系统使用当前运行身份,忽略调用方提交的负责人名称",
     )
-    blocked_by: list[int] | None = Field(
+    blocked_by: list[UUID] | None = Field(
         default=None,
         description="阻塞任务列表(整体替换),与 add_blocked_by/remove_blocked_by 互斥",
     )
-    add_blocked_by: list[int] | None = Field(
+    add_blocked_by: list[UUID] | None = Field(
         default=None,
         description="追加到阻塞任务列表的任务ID",
     )
-    remove_blocked_by: list[int] | None = Field(
+    remove_blocked_by: list[UUID] | None = Field(
         default=None,
         description="从阻塞任务列表移除的任务ID",
     )
@@ -170,8 +155,7 @@ class TaskUpdateTool(PydanticTool):
         )
         if ctx.bus is not None:
             await ctx.bus.emit(change.snapshot)
-        data = TaskResponse.model_validate(change.task).model_dump(mode="json")
-        return json.dumps(data, ensure_ascii=False)
+        return change.task.model_dump_json()
 
 
 # ---------------------------------------------------------------------------
@@ -194,4 +178,13 @@ class TaskListTool(PydanticTool):
     )
 
     async def run(self, args: TaskListInput, ctx: ToolContext) -> str:
-        return _render_tasks(await TaskService(ctx.require_db()).list_by_session(ctx.session_id))
+        """把任务列表渲染成带状态标记的多行文本。"""
+        tasks:list[TaskRecord] = await TaskService(ctx.require_db()).list_by_session(ctx.session_id)
+        if not tasks:
+            return "(no tasks)"
+        lines: list[str] = []
+        for task in tasks:
+            marker = _STATUS_MARKERS.get(task.status, "[?]")
+            blocked = f" (blocked by: {list(task.blocked_by)})" if task.blocked_by else ""
+            lines.append(f"{marker} #{task.id}: {task.subject}{blocked}")
+        return "\n".join(lines)

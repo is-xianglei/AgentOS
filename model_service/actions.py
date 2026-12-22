@@ -4,7 +4,6 @@
 保存与手动测试的形状是「读取操作 → 事务外探测 → 条件写回」：探测期间不持有事务，写回时库里的配置已不是读到的那份即报 409。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import io
 import logging
@@ -15,14 +14,17 @@ from contextlib import aclosing
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
 from harness.app.ports import Effort, ResolvedModel, error_type_name
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
+from model_service import service as model_scripts
 from model_service.policy import REASONING_KEYS, reasoning_capabilities, validate_reasoning_config
 from model_service.schemas import (
     ModelProbeRequest,
@@ -31,7 +33,6 @@ from model_service.schemas import (
     ModelProviderUpdate,
     ModelTestResponse,
 )
-from model_service import service as model_scripts
 from model_service.service import ProviderEndpoint, provider_schemas
 
 logger = logging.getLogger(__name__)
@@ -228,9 +229,9 @@ async def _probe_http(record: ProviderEndpoint) -> None:
 
 
 async def save_provider(db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     payload: ModelProviderInput | ModelProviderUpdate,
-    provider_id: str | None = None,
+    provider_id: UUID | None = None,
 ) -> ModelProviderResponse:
     """新建或更新供应商；连接参数变化时先做连通性测试，测试失败不落库。
 
@@ -252,8 +253,8 @@ async def save_provider(db: AsyncSession,
 
 
 async def test_provider(db: AsyncSession,
-    workspace_id: int,
-    provider_id: str,
+    workspace_id: UUID,
+    provider_id: UUID,
 ) -> ModelTestResponse:
     """手动测试已保存的供应商，并按测试时的连接参数条件记下本次测试时间与结果。"""
     endpoint = await model_scripts.read_provider_endpoint(db, workspace_id, provider_id)
@@ -263,7 +264,7 @@ async def test_provider(db: AsyncSession,
 
 
 async def probe_metadata(db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """读取上游 /models 中目标模型的元数据，找不到时返回空字典。"""
@@ -327,7 +328,7 @@ async def probe_metadata(db: AsyncSession,
 
 
 async def detect_context(
-    workspace_id: int,
+    workspace_id: UUID,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """从模型元数据中识别上下文窗口；各家字段名不同，按顺序取第一个有效值。"""
@@ -352,7 +353,7 @@ async def detect_context(
 
 
 async def detect_reasoning(
-    workspace_id: int,
+    workspace_id: UUID,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """从模型元数据中识别支持的思考档位，只保留系统认识的档位名。"""

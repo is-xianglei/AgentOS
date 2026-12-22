@@ -1,17 +1,10 @@
-"""Memory Job 的动作层：模型调用与 Memory Worker。
+"""记忆任务的执行、恢复和保留清理。
 
-- MemoryJobRunner 按「认领 → 读取 → 模型调用 → 落库」执行 Job，每一段是 memory/jobs/service.py 末尾的一个数据库操作，
-  各自使用异步会话提交；模型端点的解析与模型调用都在脚本之外，不持有数据库会话；
-- prepare_extraction / prepare_dream：读取操作取来源 → 事务外按 Job 冻结的模型解析端点（ModelResolver，由组装根注入）
-  → Dream 再一次写冻结快照；
-- MemoryRetentionRunner 一次一个写入操作执行保留清理；
-- Memory Worker 随 API 进程的 lifespan 启动和关闭（main.py），每个进程各跑一份：
-  - Job 消费：每个进程都认领，memory_jobs 的 SKIP LOCKED 与租约保证同一个 Job 只由一个进程执行；
-  - 保留清理：每个进程到点都去抢周期锁，抢到的才执行，全集群每个周期只清理一次；
-  - 关闭：停止认领，限时等待在途 Job，超时就取消，再把本进程认领的 Job 交还队列，其他进程可立即接手。
+提取和整理按消息 ID 认领，认领、读取、写入各自使用独立事务，模型调用期间不占用数据库会话。
+Worker 低频检查逾期或失租记录并补发消息，按 Redis 周期锁执行保留清理。
+停机时先由 JetStream 等待在途任务结束，再由 Worker 停止维护、交还租约。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import json
@@ -20,7 +13,8 @@ import os
 import socket
 import time
 from dataclasses import replace
-from typing import Protocol
+from functools import partial
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -29,6 +23,8 @@ from core.config import settings
 from core.errors import AgentException
 from core.redis_client import RedisClients, build_redis_clients
 from core.storage_names import memory_retention_keys
+from core.task_queue import ConsumerSpec, RetryTask
+from database.engine import AsyncSessionLocal
 from harness.adapters.models.factory import create_model_client, resolve_scenario_model
 from harness.app.ports import (
     ModelClient,
@@ -55,7 +51,9 @@ from memory.jobs.extraction import (
 )
 from memory.jobs.retention import MemoryRetentionResult
 from memory.jobs.service import (
-    claim_jobs,
+    DREAM_TOPIC,
+    EXTRACT_TOPIC,
+    MemoryJobService,
     cleanup_retention,
     finish_dream,
     finish_extraction,
@@ -65,7 +63,6 @@ from memory.jobs.service import (
     record_job_failure,
     release_worker_leases,
 )
-from database.engine import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -301,7 +298,7 @@ class MemoryJobRunner:
         models: ModelResolver,
         llm: ModelClient | None = None,
         worker_id: str | None = None,
-        claim_scope: tuple[int, int] | None = None,
+        claim_scope: tuple[UUID, UUID] | None = None,
     ) -> None:
         """models 是组装根注入的模型解析器（按 Job 冻结的模型选端点）。"""
         self.models = models
@@ -312,12 +309,17 @@ class MemoryJobRunner:
         # (workspace_id, user_id)：就地执行时限定只认领当前用户的 Job；Memory Worker 不限定。
         self.claim_scope = claim_scope
 
-    async def run_once(self, *, job_id: UUID | None = None) -> int:
-        """认领一批 Job 并逐个执行，返回本轮认领数量。"""
-        claimed_jobs = await self._claim(job_id=job_id)
-        for claimed_job_id, job_type in claimed_jobs:
-            await self._execute_claimed(claimed_job_id, job_type)
-        return len(claimed_jobs)
+    async def run_job(self, job_id: UUID, job_type: str) -> float | None:
+        """只处理指定任务；若任务需要重试或被其他执行占用，返回延迟秒数。"""
+        async with AsyncSessionLocal() as db:
+            claimed = await MemoryJobService(db).claim(
+                job_id, job_type, self.worker_id, self.claim_scope
+            )
+            await db.commit()
+        if claimed and await self._execute_claimed(job_id, job_type):
+            return None
+        async with AsyncSessionLocal() as db:
+            return await MemoryJobService(db).retry_delay(job_id, job_type, self.claim_scope)
 
     async def release_leases(self) -> int:
         """把本 Runner 认领中的 Job 交还队列；只在执行任务已经停止后调用，返回交还数量。"""
@@ -325,63 +327,6 @@ class MemoryJobRunner:
             released = await release_worker_leases(db, self.worker_id)
             await db.commit()
         return released
-
-    async def _claim(self, *, job_id: UUID | None) -> tuple[tuple[UUID, str], ...]:
-        """优先认领提取任务；队列为空时每次只认领少量 Dream。"""
-        async with AsyncSessionLocal() as db:
-            if job_id is not None:
-                claimed_jobs = await self._claim_type(
-                    db,
-                    job_type="extract",
-                    lease_seconds=settings.memory_job_lease_seconds,
-                    limit=1,
-                    job_id=job_id,
-                    payload_mode=None,
-                )
-            else:
-                claimed_jobs = ()
-                if settings.memory_extraction_enabled:
-                    claimed_jobs = await self._claim_type(
-                        db,
-                        job_type="extract",
-                        lease_seconds=settings.memory_job_lease_seconds,
-                        limit=settings.memory_job_claim_batch_size,
-                        job_id=None,
-                        payload_mode=None,
-                    )
-                if not claimed_jobs and settings.memory_dream_enabled:
-                    claimed_jobs = await self._claim_type(
-                        db,
-                        job_type="dream",
-                        lease_seconds=settings.memory_dream_lease_seconds,
-                        limit=1,
-                        job_id=None,
-                        payload_mode=None,
-                    )
-            await db.commit()
-        return claimed_jobs
-
-    async def _claim_type(self, db: AsyncSession,
-        *,
-        job_type: str,
-        lease_seconds: float,
-        limit: int,
-        job_id: UUID | None,
-        payload_mode: str | None = None,
-    ) -> tuple[tuple[UUID, str], ...]:
-        """一次写认领，提交后才允许进入读取和模型调用阶段。"""
-        workspace_id, user_id = self.claim_scope or (None, None)
-        return await claim_jobs(
-            db,
-            worker_id=self.worker_id,
-            lease_seconds=lease_seconds,
-            limit=limit,
-            job_id=job_id,
-            job_type=job_type,
-            payload_mode=payload_mode,
-            workspace_id=workspace_id,
-            user_id=user_id,
-        )
 
     async def _execute_claimed(self, job_id: UUID, job_type: str) -> bool:
         """按「读取 → 模型调用 → 落库」三段执行；普通异常记录到 Job 后返回 False，不向上抛出。"""
@@ -567,7 +512,7 @@ class MemoryRetentionRunner:
     扫描游标由调用方保存：多个进程轮流执行清理，游标要跨进程共享（见下方 RetentionCoordinator）。
     """
 
-    async def run_once(self, *, after_space_id: int) -> MemoryRetentionResult:
+    async def run_once(self, *, after_space_id: UUID | None) -> MemoryRetentionResult:
         """从 after_space_id 之后的 Space 清理一批并提交；返回值带下一批的起点。"""
         async with AsyncSessionLocal() as db:
             result = await cleanup_retention(db, after_space_id)
@@ -595,11 +540,11 @@ class RetentionCoordinator(Protocol):
         """抢本周期的执行权；锁在 ttl_seconds 后过期，期间其他进程都抢不到。"""
         ...
 
-    async def load_cursor(self) -> int:
-        """读上一批清理停下的 Space ID；没有记录时从 0 开始。"""
+    async def load_cursor(self) -> UUID | None:
+        """读上一批清理停下的 Space ID；没有记录时从头开始。"""
         ...
 
-    async def save_cursor(self, after_space_id: int) -> None:
+    async def save_cursor(self, after_space_id: UUID | None) -> None:
         """记下本批清理停下的 Space ID，下一批从这里继续。"""
         ...
 
@@ -617,17 +562,20 @@ class RedisRetentionCoordinator:
     async def try_acquire(self, ttl_seconds: int) -> bool:
         return bool(await self._redis.set(self._lock_key, "1", nx=True, ex=ttl_seconds))
 
-    async def load_cursor(self) -> int:
+    async def load_cursor(self) -> UUID | None:
         raw = await self._redis.get(self._cursor_key)
         if raw is None:
-            return 0
+            return None
         try:
-            return max(int(raw), 0)
+            return UUID(raw)
         except ValueError:
             # 游标只影响扫描起点，读到脏值时从头扫描即可。
-            return 0
+            return None
 
-    async def save_cursor(self, after_space_id: int) -> None:
+    async def save_cursor(self, after_space_id: UUID | None) -> None:
+        if after_space_id is None:
+            await self._redis.delete(self._cursor_key)
+            return
         await self._redis.set(self._cursor_key, str(after_space_id))
 
     async def aclose(self) -> None:
@@ -639,7 +587,7 @@ class LocalRetentionCoordinator:
 
     def __init__(self) -> None:
         self._locked_until = 0.0
-        self._cursor = 0
+        self._cursor: UUID | None = None
 
     async def try_acquire(self, ttl_seconds: int) -> bool:
         now = time.monotonic()
@@ -648,10 +596,10 @@ class LocalRetentionCoordinator:
         self._locked_until = now + ttl_seconds
         return True
 
-    async def load_cursor(self) -> int:
+    async def load_cursor(self) -> UUID | None:
         return self._cursor
 
-    async def save_cursor(self, after_space_id: int) -> None:
+    async def save_cursor(self, after_space_id: UUID | None) -> None:
         self._cursor = after_space_id
 
     async def aclose(self) -> None:
@@ -672,12 +620,12 @@ def build_retention_coordinator() -> RetentionCoordinator:
 
 # ---------- Memory Worker ----------
 
-# 关闭时等待在途 Job 的上限，与 runtime/execution.py 停止本进程执行的等待时长一致。
+# 关闭时等待恢复和保留清理结束的上限。
 STOP_GRACE_SECONDS = 5.0
 
 
 class MemoryWorker:
-    """持续认领并处理 memory_jobs，按周期执行保留清理。"""
+    """消费提取与整理消息，按各自周期执行恢复和保留清理。"""
 
     def __init__(
         self,
@@ -691,7 +639,6 @@ class MemoryWorker:
         self.coordinator = coordinator
         self._next_retention_at = 0.0
         self._stop_event = asyncio.Event()
-        self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -699,18 +646,23 @@ class MemoryWorker:
             raise RuntimeError("Memory Worker已经启动")
         self._task = asyncio.create_task(self._run(), name="memory-worker")
 
-    def wake(self) -> None:
-        """有新 Job 入队时立即开始下一轮认领，不等轮询间隔。"""
-        self._wake_event.set()
+    async def handle(self, job_type: str, payload: dict[str, Any]) -> None:
+        try:
+            job_id = UUID(payload["job_id"])
+        except (KeyError, TypeError, AttributeError, ValueError):
+            logger.error("记忆任务消息缺少有效的 job_id，已丢弃，类型=%s", job_type)
+            return
+        delay = await self.runner.run_job(job_id, job_type)
+        if delay is not None:
+            raise RetryTask(delay)
 
     async def stop(self, grace_seconds: float = STOP_GRACE_SECONDS) -> None:
-        """停止认领并限时等待在途 Job；超时就取消，再交还本 Worker 认领的 Job，最后关闭 Redis 连接。"""
+        """消费停止后，限时等待维护任务退出，交还本进程的租约并关闭 Redis 连接。"""
         try:
             task = self._task
             if task is None:
                 return
             self._stop_event.set()
-            self._wake_event.set()
             done, _ = await asyncio.wait({task}, timeout=grace_seconds)
             if not done:
                 task.cancel()
@@ -740,21 +692,23 @@ class MemoryWorker:
     async def _run(self) -> None:
         worker_id = self.runner.worker_id
         logger.info("Memory Worker已启动", extra={"worker_id": worker_id})
+        interval = settings.task_recovery_interval_seconds
+        next_recovery = 0.0
         while not self._stop_event.is_set():
-            # 保留清理不受提取/Dream 开关影响，两者都关闭时仍按周期执行。
             await self._run_retention_if_due()
-            if not (settings.memory_extraction_enabled or settings.memory_dream_enabled):
-                await self._wait_for_next_poll()
-                continue
-            try:
-                claimed = await self.runner.run_once()
-            except Exception:
-                logger.exception("Memory Worker认领任务失败", extra={"worker_id": worker_id})
-                await self._wait_for_next_poll()
-                continue
-            # 本轮认领到任务时立即进入下一轮，队列空闲才等待。
-            if claimed == 0:
-                await self._wait_for_next_poll()
+            if time.monotonic() >= next_recovery:
+                try:
+                    async with AsyncSessionLocal() as db:
+                        await MemoryJobService(db).recover_jobs(interval)
+                        await db.commit()
+                except Exception:
+                    logger.exception("恢复记忆任务失败", extra={"worker_id": worker_id})
+                next_recovery = time.monotonic() + interval
+            deadline = next_recovery
+            if settings.memory_retention_enabled:
+                deadline = min(deadline, self._next_retention_at)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=deadline - time.monotonic())
         logger.info("Memory Worker已停止", extra={"worker_id": worker_id})
 
     async def _run_retention_if_due(self) -> None:
@@ -791,15 +745,6 @@ class MemoryWorker:
             },
         )
 
-    async def _wait_for_next_poll(self) -> None:
-        """等待一个轮询间隔；期间被唤醒或收到停止请求会立即返回。"""
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                self._wake_event.wait(),
-                timeout=settings.memory_worker_poll_seconds,
-            )
-        self._wake_event.clear()
-
 
 _worker: MemoryWorker | None = None
 
@@ -826,7 +771,23 @@ async def stop_memory_worker() -> None:
         await worker.stop()
 
 
-def wake_memory_worker() -> None:
-    """唤醒本进程的 Memory Worker；没有运行中的 Worker 时什么也不做（如测试、脚本）。"""
-    if _worker is not None:
-        _worker.wake()
+def memory_consumers() -> list[ConsumerSpec]:
+    """按启用的场景注册消费者；关闭的场景不从 JetStream 取消息。"""
+    if _worker is None:
+        raise RuntimeError("记忆任务消费者需要先启动 Memory Worker")
+    specs: list[ConsumerSpec] = []
+    if settings.memory_extraction_enabled:
+        extract = ConsumerSpec(
+            name=EXTRACT_TOPIC,
+            durable="agentos-memory-extract",
+            handler=partial(_worker.handle, "extract"),
+        )
+        specs.append(extract)
+    if settings.memory_dream_enabled:
+        dream = ConsumerSpec(
+            name=DREAM_TOPIC,
+            durable="agentos-memory-dream",
+            handler=partial(_worker.handle, "dream"),
+        )
+        specs.append(dream)
+    return specs

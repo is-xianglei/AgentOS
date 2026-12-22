@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
@@ -18,11 +18,10 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base
+from database.base import Base, UUIDPrimaryKey
 
 
 class MemorySpaceRecord(Base):
@@ -40,17 +39,17 @@ class MemorySpaceRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "用户在工作区内的私有Memory空间"},
+        {"schema": "memory", "comment": "用户在工作区内的私有Memory空间"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="Memory空间ID")
-    workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="Memory空间ID")
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="工作区ID（关联 workspaces.id 主键）",
     )
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="私有所有者用户ID（关联 users.id 主键）",
     )
@@ -121,12 +120,12 @@ class MemoryItemRecord(Base):
             text("updated_at DESC"),
             "id",
         ),
-        {"comment": "Memory稳定逻辑记录"},
+        {"schema": "memory", "comment": "Memory稳定逻辑记录"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="Memory ID")
-    space_id: Mapped[int] = mapped_column(
-        ForeignKey("memory_spaces.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="Memory ID")
+    space_id: Mapped[UUID] = mapped_column(
+        ForeignKey("memory.memory_spaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属Memory空间ID（关联 memory_spaces.id 主键）",
     )
@@ -149,8 +148,8 @@ class MemoryItemRecord(Base):
         comment="状态: active/superseded/archived",
     )
     version: Mapped[int] = mapped_column(Integer, default=1, comment="乐观锁版本")
-    superseded_by_id: Mapped[int | None] = mapped_column(
-        ForeignKey("memory_items.id", ondelete="SET NULL"),
+    superseded_by_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("memory.memory_items.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="替代当前旧Memory的新Memory ID（关联 memory_items.id 主键）",
@@ -200,12 +199,12 @@ class MemoryRevisionRecord(Base):
             "revision",
             name="uq_memory_revisions_memory_revision",
         ),
-        {"comment": "Memory不可变修订快照"},
+        {"schema": "memory", "comment": "Memory不可变修订快照"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="修订ID")
-    memory_id: Mapped[int] = mapped_column(
-        ForeignKey("memory_items.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="修订ID")
+    memory_id: Mapped[UUID] = mapped_column(
+        ForeignKey("memory.memory_items.id", ondelete="CASCADE"),
         index=True,
         comment="Memory ID（关联 memory_items.id 主键）",
     )
@@ -224,7 +223,6 @@ class MemoryRevisionRecord(Base):
         comment="写入者标识（记录用户 ID 时关联 users.id 主键）",
     )
     run_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
         nullable=True,
         index=True,
         comment="关联后台任务 ID（关联 memory_jobs.id 主键）",
@@ -260,41 +258,40 @@ class MemorySourceRecord(Base):
             "source_kind",
             name="uq_memory_sources_provenance",
         ),
-        {"comment": "Memory来源证据"},
+        {"schema": "memory", "comment": "Memory来源证据"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="来源ID")
-    memory_id: Mapped[int] = mapped_column(
-        ForeignKey("memory_items.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="来源ID")
+    memory_id: Mapped[UUID] = mapped_column(
+        ForeignKey("memory.memory_items.id", ondelete="CASCADE"),
         index=True,
         comment="Memory ID（关联 memory_items.id 主键）",
     )
-    revision_id: Mapped[int] = mapped_column(
-        ForeignKey("memory_revisions.id", ondelete="CASCADE"),
+    revision_id: Mapped[UUID] = mapped_column(
+        ForeignKey("memory.memory_revisions.id", ondelete="CASCADE"),
         index=True,
         comment="修订ID（关联 memory_revisions.id 主键）",
     )
-    session_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sessions.id", ondelete="SET NULL"),
+    session_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("runtime.sessions.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="来源会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("session_turns.id", ondelete="SET NULL"),
+        ForeignKey("runtime.session_turns.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="来源交互轮次ID（关联 session_turns.id 主键）",
     )
-    from_message_id: Mapped[int | None] = mapped_column(
-        ForeignKey("session_messages.id", ondelete="SET NULL"),
+    from_message_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("runtime.session_messages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="来源消息起点ID（关联 session_messages.id 主键）",
     )
-    to_message_id: Mapped[int | None] = mapped_column(
-        ForeignKey("session_messages.id", ondelete="SET NULL"),
+    to_message_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("runtime.session_messages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="来源消息终点ID（关联 session_messages.id 主键）",
@@ -326,17 +323,16 @@ class TurnMemoryContextRecord(Base):
             name="ck_turn_memory_contexts_selector_status",
         ),
         CheckConstraint("byte_count >= 0", name="ck_turn_memory_contexts_byte_count"),
-        {"comment": "交互轮次冻结的Memory请求上下文"},
+        {"schema": "runtime", "comment": "交互轮次冻结的Memory请求上下文"},
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="Memory上下文ID")
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="Memory上下文ID")
     turn_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("session_turns.id", ondelete="CASCADE"),
+        ForeignKey("runtime.session_turns.id", ondelete="CASCADE"),
         comment="所属交互轮次ID（关联 session_turns.id 主键）",
     )
-    space_id: Mapped[int | None] = mapped_column(
-        ForeignKey("memory_spaces.id", ondelete="SET NULL"),
+    space_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("memory.memory_spaces.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="读取时的 Memory 空间ID（关联 memory_spaces.id 主键），无空间时为空",
@@ -346,7 +342,7 @@ class TurnMemoryContextRecord(Base):
         default=0,
         comment="冻结时的Catalog版本",
     )
-    selected_revision_ids: Mapped[list[int]] = mapped_column(
+    selected_revision_ids: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(JSONB()),
         default=list,
         comment="按注入顺序保存的修订ID列表（关联 memory_revisions.id 主键）",
@@ -408,8 +404,7 @@ class MemoryJobRecord(Base):
             "available_at",
             "lease_until",
             "id",
-            # 与迁移 0015 保持一致：认领 SQL 还有接管 lease 过期 running Job 的
-            # OR 分支，部分索引必须覆盖三种状态，否则退化为全表扫描。
+            # 认领时还会接管租约已过期的运行中任务，部分索引需要覆盖三种状态。
             postgresql_where=text(
                 "is_deleted = false AND status IN ('pending', 'retry', 'running')"
             ),
@@ -420,33 +415,27 @@ class MemoryJobRecord(Base):
             "job_type",
             "status",
         ),
-        {"comment": "Memory持久后台任务"},
+        {"schema": "memory", "comment": "Memory持久后台任务"},
     )
 
-    id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        primary_key=True,
-        default=uuid4,
-        comment="任务ID",
-    )
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="任务ID")
     job_type: Mapped[str] = mapped_column(
         String(16),
         comment="任务类型: extract/dream",
     )
-    space_id: Mapped[int] = mapped_column(
-        ForeignKey("memory_spaces.id", ondelete="CASCADE"),
+    space_id: Mapped[UUID] = mapped_column(
+        ForeignKey("memory.memory_spaces.id", ondelete="CASCADE"),
         index=True,
         comment="目标Memory空间ID（关联 memory_spaces.id 主键）",
     )
-    session_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sessions.id", ondelete="SET NULL"),
+    session_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("runtime.sessions.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="来源会话ID（关联 sessions.id 主键）",
     )
     turn_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("session_turns.id", ondelete="SET NULL"),
+        ForeignKey("runtime.session_turns.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="来源交互轮次ID（关联 session_turns.id 主键）",
@@ -524,5 +513,8 @@ class MemoryJobRecord(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(JSONB()),
         default=dict,
-        comment="不含正文和原始对话的任务扩展参数",
+        comment=(
+            "任务扩展参数，model_provider_id 关联 model_providers.provider_id 主键，"
+            "不含正文和原始对话"
+        ),
     )

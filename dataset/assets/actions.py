@@ -4,7 +4,6 @@
 密文（密钥与人工数据集分享相同）。文件按流水线和调用批次存入 MinIO。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import hashlib
@@ -15,18 +14,20 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePath
 from typing import Any
+from uuid import UUID
 
 import jwt
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import object_storage
 from core.config import settings
 from core.object_storage import ObjectStorageUnavailable
 from core.storage_names import pipeline_file_asset_key
+from database.engine import AsyncSessionLocal
 from dataset.actions import share_cipher, token_hash
 from dataset.assets import service as asset_scripts
 from dataset.assets.service import AssetView, UploadScope
 from dataset.service import dataset_error
-from database.engine import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +50,12 @@ def issue_upload_token(scope: UploadScope) -> str:
     now = datetime.now(UTC)
     claims = {
         "typ": _TOKEN_TYPE,
-        "workspace_id": scope.workspace_id,
-        "pipeline_id": scope.pipeline_id,
+        "workspace_id": str(scope.workspace_id),
+        "pipeline_id": str(scope.pipeline_id),
         "workflow_id": scope.workflow_id,
         "invocation_id": scope.invocation_id,
         "purpose": scope.purpose,
-        "owner_id": scope.owner_user_id,
+        "owner_id": str(scope.owner_user_id) if scope.owner_user_id else None,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=TOKEN_MINUTES)).timestamp()),
         "jti": uuid.uuid4().hex,
@@ -74,14 +75,18 @@ def verify_upload_token(token: str) -> UploadScope:
     for key in _CLAIMS:
         if claims.get(key) in (None, ""):
             raise dataset_error("validation_failed", f"文件上传令牌字段 {key} 无效")
-    return UploadScope(
-        workspace_id=int(claims["workspace_id"]),
-        pipeline_id=int(claims["pipeline_id"]),
-        workflow_id=str(claims["workflow_id"]),
-        invocation_id=str(claims["invocation_id"]),
-        purpose=str(claims["purpose"]),
-        owner_user_id=int(claims["owner_id"]) if claims.get("owner_id") is not None else None,
-    )
+    try:
+        owner_id = claims.get("owner_id")
+        return UploadScope(
+            workspace_id=UUID(claims["workspace_id"]),
+            pipeline_id=UUID(claims["pipeline_id"]),
+            workflow_id=str(claims["workflow_id"]),
+            invocation_id=str(claims["invocation_id"]),
+            purpose=str(claims["purpose"]),
+            owner_user_id=UUID(owner_id) if owner_id is not None else None,
+        )
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise dataset_error("validation_failed", "文件上传令牌包含无效 ID") from exc
 
 
 def file_gateway(scope: UploadScope) -> dict[str, Any] | None:
@@ -114,7 +119,7 @@ def file_ref(view: AssetView, share_token: str | None = None) -> dict[str, Any]:
     token = share_token if share_token is not None else _reveal(view)
     return {
         "$type": FILE_REF_TYPE,
-        "id": view.id,
+        "id": str(view.id),
         "name": view.name,
         "size": view.size,
         "content_type": view.content_type,
@@ -128,7 +133,7 @@ def file_ref(view: AssetView, share_token: str | None = None) -> dict[str, Any]:
 def share_view(view: AssetView) -> dict[str, Any]:
     token = _reveal(view)
     return {
-        "asset_id": view.id,
+        "asset_id": str(view.id),
         "enabled": view.share_active,
         "recoverable": token is not None,
         "token": token,
@@ -186,7 +191,7 @@ async def upload(db: AsyncSession,
     existing = await asset_scripts.find_existing_upload(db, scope, key, digest)
     if existing is not None:
         return file_ref(existing, share_token="")
-    asset_id = str(uuid.uuid4())
+    asset_id = uuid.uuid7()
     object_key = pipeline_file_asset_key(
         scope.pipeline_id,
         scope.purpose,
@@ -228,7 +233,7 @@ async def _read_bytes(view: AssetView) -> bytes:
 
 
 async def download(db: AsyncSession,
-    workspace_id: int, asset_id: str
+    workspace_id: UUID, asset_id: UUID
 ) -> tuple[bytes, AssetView]:
     view = await asset_scripts.read_file_asset(db, workspace_id, asset_id)
     return await _read_bytes(view), view
@@ -243,7 +248,7 @@ async def public_download(db: AsyncSession, token: str) -> tuple[bytes, AssetVie
 
 
 async def share(db: AsyncSession,
-    workspace_id: int, user_id: int, asset_id: str, regenerate: bool
+    workspace_id: UUID, user_id: UUID, asset_id: UUID, regenerate: bool
 ) -> dict[str, Any]:
     _, hashed, encrypted = _new_share()
     view = await asset_scripts.share_file_asset(
@@ -261,10 +266,13 @@ async def share(db: AsyncSession,
 # ------------------------------------------------------------------ 执行结果里的 file_ref
 
 
-def collect_ref_ids(value: Any, found: set[str]) -> None:
+def collect_ref_ids(value: Any, found: set[UUID]) -> None:
     if isinstance(value, dict):
         if value.get("$type") == FILE_REF_TYPE and value.get("id"):
-            found.add(str(value["id"]))
+            try:
+                found.add(UUID(str(value["id"])))
+            except ValueError as exc:
+                raise dataset_error("validation_failed", "file_ref 的 ID 必须是 UUID") from exc
             return
         for child in value.values():
             collect_ref_ids(child, found)
@@ -273,10 +281,12 @@ def collect_ref_ids(value: Any, found: set[str]) -> None:
             collect_ref_ids(child, found)
 
 
-def _replace_refs(value: Any, refs: dict[str, dict[str, Any]]) -> Any:
+def _replace_refs(value: Any, refs: dict[UUID, dict[str, Any]]) -> Any:
     if isinstance(value, dict):
-        if value.get("$type") == FILE_REF_TYPE and str(value.get("id")) in refs:
-            return refs[str(value["id"])]
+        if value.get("$type") == FILE_REF_TYPE and value.get("id"):
+            replacement = refs.get(UUID(str(value["id"])))
+            if replacement is not None:
+                return replacement
         return {key: _replace_refs(child, refs) for key, child in value.items()}
     if isinstance(value, list):
         return [_replace_refs(child, refs) for child in value]
@@ -292,13 +302,13 @@ async def _delete_objects(keys: Sequence[str]) -> None:
 
 
 async def keep_preview_refs(db: AsyncSession,
-    workspace_id: int,
-    pipeline_id: int,
+    workspace_id: UUID,
+    pipeline_id: UUID,
     invocation_id: str,
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """预览成功：核对输出引用的文件、签发匿名分享并替换为规范 file_ref，没被引用的上传删除。"""
-    ids: set[str] = set()
+    ids: set[UUID] = set()
     collect_ref_ids(rows, ids)
     views = (
         await asset_scripts.check_file_refs(
@@ -307,8 +317,8 @@ async def keep_preview_refs(db: AsyncSession,
         if ids
         else []
     )
-    tokens: dict[str, str] = {}
-    shares: dict[str, tuple[str, str]] = {}
+    tokens: dict[UUID, str] = {}
+    shares: dict[UUID, tuple[str, str]] = {}
     for view in views:
         token, hashed, encrypted = _new_share()
         tokens[view.id] = token
@@ -320,13 +330,13 @@ async def keep_preview_refs(db: AsyncSession,
 
 
 async def resolve_run_refs(db: AsyncSession,
-    workspace_id: int,
-    pipeline_id: int,
+    workspace_id: UUID,
+    pipeline_id: UUID,
     invocation_id: str,
     rows: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[UUID]]:
     """正式运行：核对输出引用的文件并换成规范 file_ref（不签发匿名分享），入湖成功时再提交。"""
-    ids: set[str] = set()
+    ids: set[UUID] = set()
     collect_ref_ids(rows, ids)
     if not ids:
         return rows, []
@@ -341,7 +351,7 @@ async def delete_objects(keys: Sequence[str]) -> None:
     await _delete_objects(keys)
 
 
-async def abandon_refs(db: AsyncSession, pipeline_id: int, invocation_id: str) -> None:
+async def abandon_refs(db: AsyncSession, pipeline_id: UUID, invocation_id: str) -> None:
     keys = await asset_scripts.abandon_files(db, pipeline_id, invocation_id)
     await _delete_objects(keys)
 

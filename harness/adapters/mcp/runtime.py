@@ -7,12 +7,14 @@ ttlMs 超过 tools_cache_seconds 时由 _CappedTtlStore 截断。target_id 不�
 OAuth server 的连接挂 McpTokenAuth，token 缓存与刷新归 McpOAuth（oauth.py），由组装根注入。
 """
 
+
 import hashlib
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
+from uuid import UUID
 
 import httpx2
 from mcp import Client
@@ -124,7 +126,7 @@ class McpRuntime:
         # 每个 (server_id, config_rev, 授权分区) 最近一次成功的工具清单，刷新失败时沿用。
         self._last_good: dict[PoolKey, tuple[SdkTool, ...]] = {}
         # 每个 server 用过的缓存 target_id（按 config_rev 不同各一个），按 server 清缓存时据此找条目。
-        self._cache_targets: dict[int, set[str]] = {}
+        self._cache_targets: dict[UUID, set[str]] = {}
 
     @property
     def pool(self) -> ConnectionPool[Client]:
@@ -224,7 +226,7 @@ class McpRuntime:
     def last_good_tools(self, key: PoolKey) -> tuple[SdkTool, ...] | None:
         return self._last_good.get(key)
 
-    async def drop_cached_tools(self, server_id: int) -> int:
+    async def drop_cached_tools(self, server_id: UUID) -> int:
         """清掉本进程里这个 server 的工具清单缓存：SDK 响应缓存条目（全部授权分区）与最近成功清单。
 
         管理员手动刷新探测成功后调用，下一回合解析时重新拉取，不用等 TTL 过期；连接与 config_rev 不动。
@@ -242,7 +244,7 @@ class McpRuntime:
         )
         return removed
 
-    def forget_oauth_user(self, server_id: int, user_id: int) -> None:
+    def forget_oauth_user(self, server_id: UUID, user_id: UUID) -> None:
         """撤销授权后：这个用户在这个 server 上的 token 缓存、连接与最近成功清单作废，别的用户不受影响。"""
         if self._oauth is not None:
             self._oauth.forget_user(server_id, user_id)
@@ -252,7 +254,7 @@ class McpRuntime:
             del self._last_good[key]
         self._pool.invalidate(server_id, partition=partition)
 
-    def invalidate(self, server_id: int) -> None:
+    def invalidate(self, server_id: UUID) -> None:
         """本进程内这个 server 的连接与旧清单全部失效；SDK 缓存条目随 config_rev 变化不再被读到。"""
         for key in [k for k in self._last_good if k.server_id == server_id]:
             del self._last_good[key]

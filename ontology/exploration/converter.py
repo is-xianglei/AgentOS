@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
+from uuid import UUID
 
 from ontology.exploration import canvas as canvas_ops
 
@@ -97,8 +98,8 @@ def convert(
     canvas: Mapping[str, Any],
     *,
     used_ids: dict[str, str] | None = None,
-    document_id: int | None = None,
-    session_id: int | None = None,
+    document_id: UUID | None = None,
+    session_id: UUID | None = None,
 ) -> dict[str, Any]:
     """把画布确定性转换成快照元素。
 
@@ -141,9 +142,9 @@ def convert(
 
     source_meta: dict[str, Any] = {}
     if document_id:
-        source_meta["document_id"] = document_id
+        source_meta["document_id"] = str(document_id)
     if session_id:
-        source_meta["session_id"] = session_id
+        source_meta["session_id"] = str(session_id)
 
     # ---- 1. objects → object_types
     for obj in data["objects"]:

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 if TYPE_CHECKING:
     from user.models import UserRecord
@@ -39,12 +40,12 @@ class GroupRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "群组表（扁平结构，用于灵活协作）"},
+        {"schema": "organization", "comment": "群组表（扁平结构，用于灵活协作）"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="群组ID")
-    workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="群组ID")
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
@@ -65,12 +66,12 @@ class GroupRecord(Base):
         default="team",
         comment="群组类型: team/community/region/custom",
     )
-    created_by: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+    created_by: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="创建者用户ID（关联 users.id 主键）",
     )
-    owner_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+    owner_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         comment="负责人用户ID（关联 users.id 主键）",
     )
     visibility: Mapped[str] = mapped_column(
@@ -115,17 +116,17 @@ class GroupMemberRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "群组成员关系表"},
+        {"schema": "organization", "comment": "群组成员关系表"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="群组成员记录ID")
-    group_id: Mapped[int] = mapped_column(
-        ForeignKey("groups.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="群组成员记录ID")
+    group_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.groups.id", ondelete="CASCADE"),
         index=True,
         comment="群组ID（关联 groups.id 主键）",
     )
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="CASCADE"),
         index=True,
         comment="用户ID（关联 users.id 主键）",
     )
@@ -134,8 +135,8 @@ class GroupMemberRecord(Base):
         default="member",
         comment="群组内角色: owner/admin/member",
     )
-    invited_by: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+    invited_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         comment="邀请人用户ID（关联 users.id 主键）",
     )
@@ -152,4 +153,4 @@ class GroupMemberRecord(Base):
     @property
     def status(self) -> str:
         """根据加入时间呈现审批状态，避免维护重复状态字段。"""
-        return "active" if self.joined_at is not None else "pending"
+        return "joined" if self.joined_at is not None else "pending"

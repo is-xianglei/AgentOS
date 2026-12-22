@@ -1,10 +1,14 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint, true
+from sqlalchemy import Boolean, ForeignKey, String, Text, UniqueConstraint, true
 from sqlalchemy.ext.mutable import MutableDict
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
+
+if TYPE_CHECKING:
+    from user.models import UserRecord
 
 
 class SkillRecord(Base):
@@ -17,12 +21,12 @@ class SkillRecord(Base):
             "name",
             name="uq_skills_workspace_name",
         ),
-        {"comment": "工作区上传的Skill"},
+        {"schema": "agent", "comment": "工作区上传的Skill"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="skillID")
-    workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="skillID")
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
@@ -70,9 +74,12 @@ class SkillRecord(Base):
         index=True,
         comment="是否启用,禁用后不进catalog且Skill工具不可访问",
     )
-    created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
         comment="创建者用户ID（关联 users.id 主键），改用 PostgreSQL 存储前的历史记录为空",
+    )
+    created_by_user: Mapped[UserRecord | None] = relationship(
+        foreign_keys=[created_by_user_id]
     )

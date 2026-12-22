@@ -5,16 +5,19 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from pydantic import BaseModel, Field
+
 from harness.domain.sandbox import CommandState, CommandView, OutputCursor, SandboxRef
+from harness.domain.tool import ToolCallKey
 
 
 @dataclass(frozen=True)
 class SandboxBinding:
     """会话沙箱行的现状；clock 是读到这行时的数据库时钟，creating 行据此判断期限是否已过。"""
 
-    row_id: int
-    session_id: int
-    workspace_id: int
+    row_id: UUID
+    session_id: UUID
+    workspace_id: UUID
     state: str
     driver: str
     external_id: str | None
@@ -50,15 +53,12 @@ class SandboxClaim:
 
 @dataclass(frozen=True)
 class CommandOpen:
-    """登记一条命令所需的值：账本键三者同有同无；recipient 是完成通知的接收方。"""
+    """登记一条命令所需的值。工具发起的命令携带完整账本键，recipient 是通知接收方。"""
 
-    command_id: UUID
-    sandbox_row_id: int
-    session_id: int
-    user_id: int | None
-    run_id: UUID | None
-    caller_key: str | None
-    tool_use_id: str | None
+    sandbox_row_id: UUID
+    session_id: UUID
+    user_id: UUID | None
+    call: ToolCallKey | None
     command: str
     cwd: str
     run_as: str
@@ -88,8 +88,8 @@ class CommandRow:
     """命令账本的一行；created 表示本次脚本新插入（不是取回已有行）。"""
 
     command_id: UUID
-    sandbox_row_id: int
-    session_id: int
+    sandbox_row_id: UUID
+    session_id: UUID
     command: str
     cwd: str
     run_as: str
@@ -142,22 +142,29 @@ class CommandNotice:
 
 
 @dataclass(frozen=True)
-class SandboxRelease:
-    """outbox 里待执行的一项。"""
-
-    release_id: int
-    kind: str
-    driver: str
-    external_id: str
-    attempts: int
-
-
-@dataclass(frozen=True)
 class LiveSandbox:
     """对账用：一台存活沙箱的驱动侧 ID 与状态。"""
 
-    row_id: int
+    row_id: UUID
     state: str
     external_id: str | None
     creation_deadline: datetime | None
     clock: datetime
+
+
+type CleanupKind = Literal["destroy_sandbox", "delete_snapshot"]
+
+
+class SandboxCleanup(BaseModel):
+    """待销毁的驱动资源。只随消息传递标识，不携带访问凭据。"""
+
+    model_config = {"frozen": True, "extra": "forbid"}
+
+    kind: CleanupKind
+    driver: str = Field(min_length=1, max_length=32)
+    external_id: str = Field(min_length=1, max_length=128)
+
+    @property
+    def message_id(self) -> str:
+        """正常释放和孤儿对账对同一个驱动资源共用去重键。"""
+        return f"sandbox.release:{self.driver}:{self.kind}:{self.external_id}"

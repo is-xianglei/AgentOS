@@ -12,11 +12,11 @@
 | 打开会话或刷新页面 | `GET /api/sessions/{session_id}/active-turn` | 从 `data.turn_id` 取得最近一轮的 ID。`data` 为 `null` 时表示会话还没有轮次。即使 `executing` 为 `false`，也可订阅该轮次读取尚未过期的快照。 |
 | 订阅或断线重连 | `GET /api/sessions/{session_id}/turns/{turn_id}/subscription` | 用 `run_snapshot.state.context_usage` 初始化面板，再处理后续 `context_usage`。 |
 
-以下使用 `13661` 作为示例会话 ID。联调时设置实际的 `SESSION_ID` 和 `TOKEN`。订阅命令里的 `TURN_ID` 取自 `active-turn` 响应的 `data.turn_id`。
+以下使用 UUID 字符串作为示例会话 ID。联调时设置实际的 `SESSION_ID` 和 `TOKEN`。订阅命令里的 `TURN_ID` 取自 `active-turn` 响应的 `data.turn_id`。
 
 ```bash
 BASE_URL=http://127.0.0.1:8000
-SESSION_ID=13661
+SESSION_ID=019b1122-3344-7556-8abc-123456789abc
 
 curl -fsS -N "$BASE_URL/api/sessions/messages" \
   -H "Authorization: Bearer $TOKEN" \
@@ -39,7 +39,7 @@ curl -fsS -N "$BASE_URL/api/sessions/$SESSION_ID/turns/$TURN_ID/subscription" \
 ```json
 {
   "type": "context_usage",
-  "session_id": 13661,
+  "session_id": "019b1122-3344-7556-8abc-123456789abc",
   "sequence": 17,
   "context_window": {
     "model_id": "example-model",
@@ -63,7 +63,7 @@ curl -fsS -N "$BASE_URL/api/sessions/$SESSION_ID/turns/$TURN_ID/subscription" \
 }
 ```
 
-`session_id` 是数字会话 ID，`sequence` 是该轮次内的整数事件序号。`context_usage` 自身的轮次由所在的流确定。
+`session_id` 是 UUID 字符串，`sequence` 是该轮次内的整数事件序号。`context_usage` 自身的轮次由所在的流确定。
 
 | `context_window` 字段 | 类型 | 取值 |
 | --- | --- | --- |

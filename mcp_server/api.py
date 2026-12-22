@@ -9,14 +9,16 @@ CIMD 文档接口不鉴权（授权服务器来取），内容只有公开的客
 """
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from api.deps import get_mcp_admin_service
+from api.pagination import PageLimit, PageOffset
 from core.config import settings
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from harness.app.mcp_admin import McpAdminService
 from harness.domain.mcp_oauth import oauth_client_metadata_document
 from mcp_server.schemas import (
@@ -37,10 +39,17 @@ router = APIRouter()
 AdminService = Annotated[McpAdminService, Depends(get_mcp_admin_service)]
 
 
-@router.get("/servers", response_model=ApiResponse[list[McpServerResponse]])
-async def list_servers(request: Request, service: AdminService):
-    servers = await service.list_servers()
-    return ok([McpServerResponse.from_view(server) for server in servers], request)
+@router.get("/servers", response_model=ApiResponse[PageResponse[McpServerResponse]])
+async def list_servers(
+    request: Request,
+    service: AdminService,
+    limit: PageLimit = 50,
+    offset: PageOffset = 0,
+):
+    servers, total = await service.list_servers(limit=limit, offset=offset)
+    items = [McpServerResponse.from_view(server) for server in servers]
+    page = PageResponse[McpServerResponse](items=items, total=total, limit=limit, offset=offset)
+    return ok(page, request)
 
 
 @router.post("/servers", response_model=ApiResponse[McpServerCreateResponse])
@@ -54,13 +63,13 @@ async def create_server(payload: McpServerCreateRequest, request: Request, servi
 
 
 @router.get("/servers/{server_id}", response_model=ApiResponse[McpServerResponse])
-async def get_server(server_id: int, request: Request, service: AdminService):
+async def get_server(server_id: UUID, request: Request, service: AdminService):
     return ok(McpServerResponse.from_view(await service.get_server(server_id)), request)
 
 
 @router.put("/servers/{server_id}", response_model=ApiResponse[McpServerResponse])
 async def update_server(
-    server_id: int,
+    server_id: UUID,
     payload: McpServerUpdateRequest,
     request: Request,
     service: AdminService,
@@ -70,13 +79,13 @@ async def update_server(
 
 
 @router.delete("/servers/{server_id}", response_model=ApiResponse[dict[str, bool]])
-async def delete_server(server_id: int, request: Request, service: AdminService):
+async def delete_server(server_id: UUID, request: Request, service: AdminService):
     await service.delete_server(server_id)
     return ok({"deleted": True}, request)
 
 
 @router.post("/servers/{server_id}/probe", response_model=ApiResponse[McpProbeResponse])
-async def probe_server(server_id: int, request: Request, service: AdminService):
+async def probe_server(server_id: UUID, request: Request, service: AdminService):
     result = await service.refresh_tools(server_id)
     response = McpProbeResponse(
         ok=result.error is None,
@@ -88,7 +97,7 @@ async def probe_server(server_id: int, request: Request, service: AdminService):
 
 
 @router.get("/servers/{server_id}/tools", response_model=ApiResponse[list[McpToolResponse]])
-async def list_tools(server_id: int, request: Request, service: AdminService):
+async def list_tools(server_id: UUID, request: Request, service: AdminService):
     listings = await service.list_tools(server_id)
     return ok([McpToolResponse.from_listing(listing) for listing in listings], request)
 
@@ -100,7 +109,7 @@ async def list_tools(server_id: int, request: Request, service: AdminService):
     "/servers/{server_id}/oauth/authorize",
     response_model=ApiResponse[McpOAuthAuthorizeResponse],
 )
-async def authorize_oauth(server_id: int, request: Request, service: AdminService):
+async def authorize_oauth(server_id: UUID, request: Request, service: AdminService):
     """授权前半程：返回授权地址；私有 server 只有 owner 本人能授权，别人 404。"""
     url = await service.begin_oauth(server_id)
     return ok(McpOAuthAuthorizeResponse(authorization_url=url), request)
@@ -118,7 +127,7 @@ async def complete_oauth(
 
 
 @router.delete("/servers/{server_id}/oauth", response_model=ApiResponse[McpOAuthRevokeResponse])
-async def revoke_oauth(server_id: int, request: Request, service: AdminService):
+async def revoke_oauth(server_id: UUID, request: Request, service: AdminService):
     """撤销自己的授权（软删自己的 token），之后可以重新授权。"""
     revoked = await service.revoke_oauth(server_id)
     return ok(McpOAuthRevokeResponse(revoked=revoked), request)

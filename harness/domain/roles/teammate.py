@@ -8,6 +8,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from harness.domain.context import Context, ToolSpec
 from harness.domain.messages import Message
@@ -34,7 +35,7 @@ class Teammate:
     """队友角色：规格、团队身份与父回合继承的记忆正文。"""
 
     spec: SubAgentSpec
-    session_id: int
+    session_id: UUID
     name: str
     role: str
     memory_prefix: str | None = None

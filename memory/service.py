@@ -7,6 +7,7 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,7 +82,7 @@ class MemoryDetail:
 class MemoryDeleteResult:
     """Memory 软删除结果。"""
 
-    memory_id: int
+    memory_id: UUID
     version: int
     catalog_version: int
 
@@ -118,8 +119,8 @@ class MemoryService:
 
     async def list_memories(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         status: str | None,
         memory_type: str | None,
@@ -139,8 +140,8 @@ class MemoryService:
 
     async def search_memories(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         query: str,
         memory_type: str | None,
@@ -158,9 +159,9 @@ class MemoryService:
 
     async def get_memory(
         self,
-        workspace_id: int,
-        user_id: int,
-        memory_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        memory_id: UUID,
     ) -> MemoryDetail:
         """读取 Memory 正文、修订和来源。"""
         item = await self.repo.get_item(workspace_id, user_id, memory_id)
@@ -170,8 +171,8 @@ class MemoryService:
 
     async def create_memory(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         memory_key: str,
         memory_type: str,
@@ -232,9 +233,9 @@ class MemoryService:
 
     async def update_memory(
         self,
-        workspace_id: int,
-        user_id: int,
-        memory_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        memory_id: UUID,
         *,
         expected_version: int,
         memory_type: str | None = None,
@@ -304,9 +305,9 @@ class MemoryService:
 
     async def delete_memory(
         self,
-        workspace_id: int,
-        user_id: int,
-        memory_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        memory_id: UUID,
         *,
         expected_version: int,
     ) -> MemoryDeleteResult:
@@ -340,8 +341,8 @@ class MemoryService:
 
     async def get_rendered_catalog(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> RenderedMemoryCatalog:
         """读取并确定性渲染 Catalog。"""
         snapshot = await self.repo.get_catalog_snapshot(
@@ -355,8 +356,8 @@ class MemoryService:
 
     async def export_memories(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> MemoryExportResult:
         """导出由多条查询拼成：调用方须在 REPEATABLE READ 快照里执行（经网关的读取操作 export_memories），
         各查询读到同一时点的一致状态，不会拼出跨 Catalog 版本的视图。"""
@@ -370,8 +371,8 @@ class MemoryService:
 
     async def issue_purge_confirmation(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> MemoryPurgeConfirmation:
         """签发不可跨用户、工作区、Space 或 Catalog 使用的删除确认。"""
         space = await self.repo.get_space(workspace_id, user_id)
@@ -380,9 +381,9 @@ class MemoryService:
         expires_at = datetime.now(UTC) + timedelta(seconds=_PURGE_CONFIRMATION_TTL_SECONDS)
         claims = {
             "v": _PURGE_TOKEN_VERSION,
-            "workspace_id": workspace_id,
-            "user_id": user_id,
-            "space_id": space.id,
+            "workspace_id": str(workspace_id),
+            "user_id": str(user_id),
+            "space_id": str(space.id),
             "catalog_version": space.catalog_version,
             "expires_at": int(expires_at.timestamp()),
         }
@@ -394,8 +395,8 @@ class MemoryService:
 
     async def purge_memories(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         *,
         confirmation_token: str,
         expected_catalog_version: int,
@@ -417,9 +418,9 @@ class MemoryService:
         # 令牌必须是为当前租户、当前 Space 和当前 Catalog 版本签发的。
         expected_claims = {
             "v": _PURGE_TOKEN_VERSION,
-            "workspace_id": workspace_id,
-            "user_id": user_id,
-            "space_id": space.id,
+            "workspace_id": str(workspace_id),
+            "user_id": str(user_id),
+            "space_id": str(space.id),
             "catalog_version": expected_catalog_version,
         }
         if any(claims.get(key) != value for key, value in expected_claims.items()):
@@ -428,9 +429,9 @@ class MemoryService:
 
     async def _get_locked_space_and_item(
         self,
-        workspace_id: int,
-        user_id: int,
-        memory_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        memory_id: UUID,
     ) -> tuple[MemorySpaceRecord, MemoryItemRecord]:
         """统一锁顺序，降低不同写操作之间的死锁风险。"""
         space = await self.repo.get_space(workspace_id, user_id, for_update=True)
@@ -448,8 +449,8 @@ class MemoryService:
 
     async def _build_detail(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         item: MemoryItemRecord,
         *,
         space: MemorySpaceRecord | None = None,
@@ -460,7 +461,7 @@ class MemoryService:
         catalog_version = current_space.catalog_version if current_space is not None else 0
         return MemoryDetail(item, catalog_version, tuple(revisions), tuple(sources))
 
-    async def _validate_current_catalog(self, workspace_id: int, user_id: int) -> None:
+    async def _validate_current_catalog(self, workspace_id: UUID, user_id: UUID) -> None:
         snapshot = await self.repo.get_catalog_snapshot(
             workspace_id,
             user_id,
@@ -543,7 +544,7 @@ class MemoryService:
             )
 
     @staticmethod
-    def _sign_purge_claims(claims: dict[str, int]) -> str:
+    def _sign_purge_claims(claims: dict[str, int | str]) -> str:
         """生成 `base64url(声明 JSON).base64url(HMAC-SHA256)` 形式的令牌，去掉 = 填充。"""
         payload = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
         encoded_payload = base64.urlsafe_b64encode(payload).rstrip(b"=")
@@ -556,7 +557,7 @@ class MemoryService:
         return f"{encoded_payload.decode('ascii')}.{encoded_signature.decode('ascii')}"
 
     @staticmethod
-    def _verify_purge_token(token: str) -> dict[str, int]:
+    def _verify_purge_token(token: str) -> dict[str, int | str]:
         """先验签再解析声明；任何格式或签名问题都统一报令牌无效，不暴露失败细节。"""
         try:
             encoded_payload, encoded_signature = token.split(".", 1)
@@ -571,17 +572,14 @@ class MemoryService:
                 raise ValueError("签名不匹配")
             decoded = MemoryService._decode_urlsafe_base64(encoded_payload)
             claims = json.loads(decoded.decode("utf-8"))
-            required = {
-                "v",
-                "workspace_id",
-                "user_id",
-                "space_id",
-                "catalog_version",
-                "expires_at",
-            }
+            integer_keys = {"v", "catalog_version", "expires_at"}
+            entity_keys = {"workspace_id", "user_id", "space_id"}
+            required = integer_keys | entity_keys
             if not isinstance(claims, dict) or set(claims) != required:
                 raise ValueError("声明字段不完整")
-            if any(not isinstance(claims[key], int) for key in required):
+            if any(type(claims[key]) is not int for key in integer_keys):
+                raise ValueError("声明类型无效")
+            if any(not isinstance(claims[key], str) for key in entity_keys):
                 raise ValueError("声明类型无效")
             if claims["expires_at"] < int(datetime.now(UTC).timestamp()):
                 raise ValueError("确认令牌已过期")
@@ -612,8 +610,8 @@ def _detail_response(detail: MemoryDetail) -> MemoryDetailResponse:
 
 async def list_memories(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     status: str | None,
     memory_type: str | None,
     limit: int,
@@ -636,7 +634,7 @@ async def list_memories(
 
 
 async def create_memory(
-    db: AsyncSession, workspace_id: int, user_id: int, payload: MemoryCreateRequest
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, payload: MemoryCreateRequest
 ) -> MemoryDetailResponse:
     detail = await MemoryService(db).create_memory(
         workspace_id,
@@ -651,7 +649,7 @@ async def create_memory(
 
 
 async def search_memories(
-    db: AsyncSession, workspace_id: int, user_id: int, payload: MemorySearchRequest
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, payload: MemorySearchRequest
 ) -> MemorySearchResponse:
     items = await MemoryService(db).search_memories(
         workspace_id,
@@ -666,17 +664,21 @@ async def search_memories(
     )
 
 
-async def export_memories(db: AsyncSession, workspace_id: int, user_id: int) -> MemoryExportResponse:
+async def export_memories(
+    db: AsyncSession,
+    workspace_id: UUID,
+    user_id: UUID,
+) -> MemoryExportResponse:
     """完整导出：读取操作的 REPEATABLE READ 快照保证多查询一致；先校验仍是工作区有效成员。"""
     await WorkspaceService(db).require_active_member(workspace_id, user_id)
     export_result = await MemoryService(db).export_memories(workspace_id, user_id)
     bundle = export_result.bundle
-    revisions_by_item: dict[int, list[MemoryExportRevisionResponse]] = {}
+    revisions_by_item: dict[UUID, list[MemoryExportRevisionResponse]] = {}
     for revision in bundle.revisions:
         revisions_by_item.setdefault(revision.memory_id, []).append(
             MemoryExportRevisionResponse.model_validate(revision)
         )
-    sources_by_item: dict[int, list[MemoryExportSourceResponse]] = {}
+    sources_by_item: dict[UUID, list[MemoryExportSourceResponse]] = {}
     for source in bundle.sources:
         sources_by_item.setdefault(source.memory_id, []).append(
             MemoryExportSourceResponse.model_validate(source)
@@ -726,7 +728,7 @@ async def export_memories(db: AsyncSession, workspace_id: int, user_id: int) -> 
 
 
 async def issue_purge_confirmation(
-    db: AsyncSession, workspace_id: int, user_id: int
+    db: AsyncSession, workspace_id: UUID, user_id: UUID
 ) -> MemoryPurgeConfirmationResponse:
     """签发彻底删除确认：只读，令牌绑定租户、Space 与 Catalog 版本。"""
     confirmation = await MemoryService(db).issue_purge_confirmation(workspace_id, user_id)
@@ -741,8 +743,8 @@ async def issue_purge_confirmation(
 # 耗时随用户的数据量增长，不受单次请求参数约束。
 async def purge_memories(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     confirmation_token: str,
     expected_catalog_version: int,
 ) -> MemoryPurgeResponse:
@@ -763,13 +765,17 @@ async def purge_memories(
 
 
 async def read_memory(
-    db: AsyncSession, workspace_id: int, user_id: int, memory_id: int
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, memory_id: UUID
 ) -> MemoryDetailResponse:
     return _detail_response(await MemoryService(db).get_memory(workspace_id, user_id, memory_id))
 
 
 async def update_memory(
-    db: AsyncSession, workspace_id: int, user_id: int, memory_id: int, payload: MemoryUpdateRequest
+    db: AsyncSession,
+    workspace_id: UUID,
+    user_id: UUID,
+    memory_id: UUID,
+    payload: MemoryUpdateRequest,
 ) -> MemoryDetailResponse:
     """按版本更新：版本与库里不符时报冲突，不覆盖。"""
     detail = await MemoryService(db).update_memory(
@@ -786,7 +792,7 @@ async def update_memory(
 
 
 async def delete_memory(
-    db: AsyncSession, workspace_id: int, user_id: int, memory_id: int, expected_version: int
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, memory_id: UUID, expected_version: int
 ) -> MemoryDeleteResponse:
     result = await MemoryService(db).delete_memory(
         workspace_id, user_id, memory_id, expected_version=expected_version

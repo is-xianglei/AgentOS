@@ -4,6 +4,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,9 +26,9 @@ _CONTEXT_PREVIEW_TIMEOUT = 3.0
 
 async def compact_session(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
     models: ModelResolver,
     estimate_context: ContextWindowEstimator,
 ) -> SessionCompactResponse:
@@ -50,7 +51,6 @@ async def compact_session(
 
     async def prepare_context(context: Context[None]) -> Context[None]:
         messages = await load_model_artifacts(
-            db,
             context.messages,
             workspace_id=workspace_id,
             user_id=user_id,

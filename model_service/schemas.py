@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -60,7 +61,7 @@ class ModelProviderUpdate(BaseModel):
 
 class ModelProviderResponse(BaseModel):
     model_config = {"from_attributes": True}
-    provider_id: str
+    provider_id: UUID
     display_name: str
     provider_type: ProviderType
     provider: str
@@ -80,7 +81,7 @@ class ModelProbeRequest(BaseModel):
     base_url: str = ""
     api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     model_name: str
-    provider_id: str | None = None
+    provider_id: UUID | None = None
 
 
 class ModelTestResponse(BaseModel):
@@ -90,16 +91,16 @@ class ModelTestResponse(BaseModel):
 
 
 class ModelRoleRequest(BaseModel):
-    provider_id: str
+    provider_id: UUID
 
 
 class ModelRoleResponse(BaseModel):
     role_key: str
     label: str
     required_type: ProviderType = "chat"
-    provider_id: str | None = None
+    provider_id: UUID | None = None
     provider_name: str | None = None
 
 
 class ModelPreferencesRequest(BaseModel):
-    default_model_provider_id: str | None = None
+    default_model_provider_id: UUID | None = None

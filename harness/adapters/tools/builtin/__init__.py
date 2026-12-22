@@ -1,8 +1,21 @@
 from harness.adapters.tools.builtin.agent import AgentTool
 from harness.adapters.tools.builtin.application_development import (
     ApplicationApplyFileChangesTool,
+    ApplicationDescribeDraftTool,
     ApplicationListFilesTool,
     ApplicationReadFileTool,
+)
+from harness.adapters.tools.builtin.application_runtime import (
+    ApplicationRuntimeGetPageContextTool,
+    ApplicationRuntimeReadTool,
+    ApplicationRuntimeRunActionTool,
+    ApplicationUICommandTool,
+)
+from harness.adapters.tools.builtin.application_workspace import (
+    ApplicationCatalogTool,
+    ApplicationCreateTool,
+    ApplicationDevelopTool,
+    ApplicationOntologyReleasesTool,
 )
 from harness.adapters.tools.builtin.ask_user_question import AskUserQuestionTool
 from harness.adapters.tools.builtin.bash import (
@@ -22,6 +35,11 @@ from harness.adapters.tools.builtin.ontology import (
     OntologyRunActionTool,
     OntologySemanticWriteTool,
     OntologySentinelTool,
+)
+from harness.adapters.tools.builtin.mapping import (
+    ApplyMappingPatchTool,
+    MappingContextTool,
+    SuggestMappingConnectionsTool,
 )
 from ontology.exploration.tools import (
     GetCanvasElementsTool,
@@ -59,6 +77,10 @@ __all__ = [
     "OntologyRunActionTool",
     "OntologySentinelTool",
     "OntologySemanticWriteTool",
+    # 数据映射工具（对象字段映射建议与经确认的草稿补丁）
+    "MappingContextTool",
+    "SuggestMappingConnectionsTool",
+    "ApplyMappingPatchTool",
     # 业务澄清工具（只在带 active 业务澄清上下文的会话里可见）
     "GetCanvasElementsTool",
     "UpsertElementsTool",
@@ -66,9 +88,18 @@ __all__ = [
     "RaiseQuestionsTool",
     "ResolveQuestionsTool",
     "AgentTool",
+    "ApplicationCatalogTool",
+    "ApplicationCreateTool",
+    "ApplicationDevelopTool",
+    "ApplicationOntologyReleasesTool",
+    "ApplicationDescribeDraftTool",
     "ApplicationListFilesTool",
     "ApplicationReadFileTool",
     "ApplicationApplyFileChangesTool",
+    "ApplicationRuntimeGetPageContextTool",
+    "ApplicationRuntimeReadTool",
+    "ApplicationRuntimeRunActionTool",
+    "ApplicationUICommandTool",
     "AskUserQuestionTool",
     "BashTool",
     "BashOutputTool",

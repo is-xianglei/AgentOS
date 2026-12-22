@@ -29,9 +29,9 @@ from harness.domain.messages import (
     dangling_tool_calls,
     tool_use_ids,
 )
-from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.teammate import Teammate, is_identity_block
-from harness.domain.tool import ToolCaller, ToolContext, ToolOutput
+from harness.domain.sandbox import SANDBOX_TMP_ROOT
+from harness.domain.tool import ToolCaller, ToolContext, ToolOutput, WakeSink
 from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls, resolve_dangling
 from runtime.operations.activation import (
@@ -76,8 +76,8 @@ _CYCLE_ENDS = {
 class ActivationRef:
     """一次激活执行的身份：会话、成员与激活。"""
 
-    session_id: int
-    member_id: int
+    session_id: UUID
+    member_id: UUID
     activation_id: UUID
 
     def caller(self, member_name: str) -> ToolCaller:
@@ -146,7 +146,6 @@ class TeammateLoopPolicy(LoopPolicy[str]):
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         work = self._work
         messages = await load_model_artifacts(
-            self._runner.db,
             messages_from_rows(work.messages),
             workspace_id=work.run.workspace_id,
             user_id=work.run.user_id,
@@ -219,7 +218,7 @@ class TeammateRunner:
         db: AsyncSession,
         reviewer: ToolCallReviewer,
         sandboxes: SandboxAccess,
-        wake: Callable[[tuple[Any, ...]], None],
+        wake: WakeSink,
     ) -> None:
         self._bus = bus
         self.db = db
@@ -282,9 +281,8 @@ class TeammateRunner:
 
     async def _fail(self, ref: ActivationRef, exc: Exception) -> None:
         try:
-            await fail_activation(
-                self.db, ref.member_id, ref.activation_id, str(exc)
-            )
+            wakes = await fail_activation(self.db, ref.member_id, ref.activation_id, str(exc))
+            self._wake(wakes)
         except Exception:
             logger.exception(
                 "记录队友激活失败状态失败",
@@ -394,30 +392,34 @@ class TeammateRunner:
             )
             if status == "shutdown":
                 report = "已同意关停，结束工作。"
+        # 已从历史恢复答复或在工具阶段关停时，本周期没有新的模型用量。
+        stop_reason = None
+        usage = None
         if report is None:
             policy = TeammateLoopPolicy(self, work)
             report = await run_react_loop(policy, work.step, max_rounds=TEAMMATE_MAX_ROUNDS)
-        outcome = await end_activation_cycle(
+            result = work.assembler.last_result
+            stop_reason = result.stop_reason
+            usage = result.usage
+        end = await end_activation_cycle(
             self.db,
             ref.member_id,
             ref.activation_id,
             report,
             last_cycle,
         )
-        result = work.assembler.last_result
-        await self._bus.emit(
-            StreamEvent.turn_end(MAIN, ref.session_id, result.stop_reason, result.usage)
-        )
+        self._wake(end.wake)
+        await self._bus.emit(StreamEvent.turn_end(MAIN, ref.session_id, stop_reason, usage))
         logger.info(
             "队友工作周期结束",
             extra={
                 "session_id": ref.session_id,
                 "activation_id": str(ref.activation_id),
                 "member_name": work.member.name,
-                "outcome": outcome.value,
+                "outcome": end.outcome.value,
             },
         )
-        return outcome
+        return end.outcome
 
     async def execute(
         self,
@@ -490,13 +492,14 @@ class TeammateRunner:
             tool_call.tool_name,
             extra={"session_id": ref.session_id, "activation_id": str(ref.activation_id)},
         )
-        await abandon_activation(
+        wakes = await abandon_activation(
             self.db,
             ref.member_id,
             ref.activation_id,
             tool_call.id,
             tool_call.tool_name,
         )
+        self._wake(wakes)
         await self._bus.emit(
             StreamEvent.error_event(
                 MAIN,

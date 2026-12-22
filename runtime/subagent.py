@@ -54,9 +54,9 @@ from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, UserMessage
 from harness.domain.review import SOURCE_BUDGET, ReviewRequest
-from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.roles.subagent import SubAgent, SubAgentSpec
-from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolProfile
+from harness.domain.sandbox import SANDBOX_TMP_ROOT
+from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolProfile, WakeSink
 from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls
 from runtime.operations.subagent import (
@@ -106,8 +106,8 @@ class TeammateLaunch:
     """
 
     spec: SubAgentSpec
-    user_id: int
-    workspace_id: int
+    user_id: UUID
+    workspace_id: UUID
     parent_turn_id: UUID | None
     parent_allowed_tool_names: frozenset[str]
     allowed_skill_names: frozenset[str] | None
@@ -177,7 +177,7 @@ class SubAgentLoopRun:
     actor 交给工具网关与 Hook；origin 是发出事件的归属（子代理为 SubRun，队友在自己的激活流里是 MAIN）。
     """
 
-    session_id: int
+    session_id: UUID
     actor: Actor
     origin: Attribution
     spec: SubAgentSpec
@@ -187,8 +187,8 @@ class SubAgentLoopRun:
     model_settings: ModelSettings
     budget: ToolCallBudget
     parent_turn_id: UUID | None
-    user_id: int | None
-    workspace_id: int | None
+    user_id: UUID | None
+    workspace_id: UUID | None
     allowed_skill_names: frozenset[str] | None
 
 
@@ -218,7 +218,6 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         messages = await load_model_artifacts(
-            self._runner.db,
             messages_from_rows(self.messages),
             workspace_id=self._run.workspace_id,
             user_id=self._run.user_id,
@@ -310,11 +309,11 @@ class ReviewedCalls:
     policies: ToolSet
     gateway: ToolGateway
     spec: SubAgentSpec
-    session_id: int
+    session_id: UUID
     actor: Actor
     parent_turn_id: UUID | None
-    user_id: int | None
-    workspace_id: int | None
+    user_id: UUID | None
+    workspace_id: UUID | None
     allowed_skill_names: frozenset[str] | None
 
 
@@ -440,7 +439,7 @@ async def execute_reviewed_tool_calls(
 async def emit_tool_result(
     emit: Callable[[StreamEvent], Awaitable[None]],
     origin: Attribution,
-    session_id: int,
+    session_id: UUID,
     tool_call: ToolCall,
     output: str,
     *,
@@ -538,10 +537,10 @@ class SubAgentRunner:
 
     async def _configure_model(
         self,
-        session_id: int,
+        session_id: UUID,
         spec: SubAgentSpec,
-        workspace_id: int | None,
-        user_id: int | None,
+        workspace_id: UUID | None,
+        user_id: UUID | None,
     ) -> ModelSettings:
         """按会话模型选项解析客户端，返回子代理每轮调用的参数。
 
@@ -581,13 +580,13 @@ class SubAgentRunner:
 
     async def run(
         self,
-        session_id: int,
+        session_id: UUID,
         prompt: str | UserMessage,
         spec: SubAgentSpec,
         *,
         parent: ToolCallKey,
-        user_id: int | None = None,
-        workspace_id: int | None = None,
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
         parent_allowed_tool_names: frozenset[str] | None = None,
         allowed_skill_names: frozenset[str] | None = None,
         scoped: ScopedGrant | None = None,
@@ -759,9 +758,9 @@ class SubAgentRunner:
         self,
         origin: SubRun,
         member_name: str,
-        session_id: int,
+        session_id: UUID,
         parent_turn_id: UUID,
-        run_id: int,
+        run_id: UUID,
         exc: Exception,
         started_at: float,
     ) -> None:
@@ -797,7 +796,7 @@ class SubAgentRunner:
         event.sequence = stream_offset
         await self._emit_event(event)
 
-    async def prepare_activation(self, session_id: int, launch: TeammateLaunch) -> TeammatePlan:
+    async def prepare_activation(self, session_id: UUID, launch: TeammateLaunch) -> TeammatePlan:
         """队友激活的准备（阶段 preparing）：继承记忆、工具边界与模型；读库都是读取操作，模型解析在独立短会话里，
         不持有事务，之后的工作周期同样不在任何事务里。
         """
@@ -832,10 +831,10 @@ class SubAgentRunner:
     async def _load_frozen_memories(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         parent_turn_id: UUID | None,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
     ) -> str | None:
         """只读继承父 Turn 已冻结正文，缺失可信作用域时不注入。"""
         if parent_turn_id is None or user_id is None or workspace_id is None:
@@ -864,15 +863,15 @@ class SubAgentRunner:
 
     async def _execute_tool_calls(
         self,
-        session_id: int,
+        session_id: UUID,
         actor: Actor,
         tool_calls: list[Any],
         messages: list[dict[str, Any]],
         tool_gateway: ToolGateway,
         spec: SubAgentSpec,
         parent_turn_id: UUID | None,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
         *,
         origin: Attribution,
         allowed_skill_names: frozenset[str] | None = None,
@@ -906,7 +905,7 @@ class SubAgentRunner:
 
     async def _run_react_loop(
         self,
-        session_id: int,
+        session_id: UUID,
         actor: Actor,
         assembler: TurnEventAssembler,
         prompt: UserMessage,
@@ -915,8 +914,8 @@ class SubAgentRunner:
         tool_gateway: ToolGateway,
         spec: SubAgentSpec,
         parent_turn_id: UUID | None,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
         *,
         origin: SubRun,
         allowed_skill_names: frozenset[str] | None = None,

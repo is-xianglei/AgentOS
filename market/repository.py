@@ -5,10 +5,11 @@
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import Row, func, or_, select
-from sqlalchemy.orm import defer
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from database.base import Base
 from market.models import MarketInstallRecord, MarketListingRecord, MarketVersionRecord
@@ -39,10 +40,10 @@ class MarketRepository:
         status: str,
         is_official: bool,
         official_key: str | None,
-        publisher_workspace_id: int | None,
-        source_agent_id: int | None,
-        source_skill_id: int | None,
-        created_by_user_id: int | None,
+        publisher_workspace_id: UUID | None,
+        source_agent_id: UUID | None,
+        source_skill_id: UUID | None,
+        created_by_user_id: UUID | None,
     ) -> MarketListingRecord:
         record = MarketListingRecord(
             kind=kind,
@@ -59,11 +60,11 @@ class MarketRepository:
         await self.db.refresh(record)
         return record
 
-    async def get_listing(self, listing_id: int) -> MarketListingRecord | None:
+    async def get_listing(self, listing_id: UUID) -> MarketListingRecord | None:
         stmt = select(MarketListingRecord).where(MarketListingRecord.id == listing_id)
         return (await self.db.scalars(stmt)).first()
 
-    async def get_listing_for_update(self, listing_id: int) -> MarketListingRecord | None:
+    async def get_listing_for_update(self, listing_id: UUID) -> MarketListingRecord | None:
         """加行锁读取条目；populate_existing 保证等到锁之后读到的是库里的最新状态。"""
         stmt = (
             select(MarketListingRecord)
@@ -76,7 +77,7 @@ class MarketRepository:
     async def get_listing_by_source_for_update(
         self,
         kind: str,
-        source_id: int,
+        source_id: UUID,
     ) -> MarketListingRecord | None:
         """按源 Agent 或源 Skill 加行锁读取条目；条目还不存在时锁不住任何行。"""
         if kind == "agent":
@@ -123,13 +124,13 @@ class MarketRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_listings_by_ids(self, listing_ids: list[int]) -> list[MarketListingRecord]:
+    async def list_listings_by_ids(self, listing_ids: list[UUID]) -> list[MarketListingRecord]:
         if not listing_ids:
             return []
         stmt = select(MarketListingRecord).where(MarketListingRecord.id.in_(listing_ids))
         return list(await self.db.scalars(stmt))
 
-    async def list_listings_by_publisher(self, workspace_id: int) -> list[MarketListingRecord]:
+    async def list_listings_by_publisher(self, workspace_id: UUID) -> list[MarketListingRecord]:
         """列出工作区发布的全部条目，新建的在前。"""
         stmt = (
             select(MarketListingRecord)
@@ -140,9 +141,9 @@ class MarketRepository:
 
     async def get_listing_by_publisher_and_source(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         kind: str,
-        source_id: int,
+        source_id: UUID,
     ) -> MarketListingRecord | None:
         """按发布工作区和源 Agent 或源 Skill 取条目；源对象的部分唯一索引保证最多一行。"""
         if kind == "agent":
@@ -163,9 +164,9 @@ class MarketRepository:
         keyword: str | None,
         is_official: bool | None,
         installed: bool | None,
-        installed_listing_ids: list[int],
+        installed_listing_ids: list[UUID],
         has_update: bool | None,
-        updatable_listing_ids: list[int],
+        updatable_listing_ids: list[UUID],
         limit: int,
         offset: int,
     ) -> tuple[list[MarketListingRecord], int]:
@@ -223,15 +224,15 @@ class MarketRepository:
     async def create_version(
         self,
         *,
-        listing_id: int,
+        listing_id: UUID,
         version_number: int,
         status: str,
         category: str,
         release_note: str | None,
         snapshot: dict[str, Any],
         snapshot_hash: str,
-        submitted_by_user_id: int | None,
-        reviewed_by_user_id: int | None,
+        submitted_by_user_id: UUID | None,
+        reviewed_by_user_id: UUID | None,
         reviewed_at: datetime | None,
     ) -> MarketVersionRecord:
         record = MarketVersionRecord(
@@ -251,7 +252,7 @@ class MarketRepository:
         await self.db.refresh(record)
         return record
 
-    async def get_version(self, version_id: int) -> MarketVersionRecord | None:
+    async def get_version(self, version_id: UUID) -> MarketVersionRecord | None:
         # populate_existing：审核和撤回在锁住条目之后会再读一次版本，要读到库里的最新状态。
         stmt = (
             select(MarketVersionRecord)
@@ -262,7 +263,7 @@ class MarketRepository:
 
     async def get_version_by_number(
         self,
-        listing_id: int,
+        listing_id: UUID,
         version_number: int,
     ) -> MarketVersionRecord | None:
         stmt = select(MarketVersionRecord).where(
@@ -271,7 +272,7 @@ class MarketRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def get_snapshot_hash(self, listing_id: int, version_number: int) -> str | None:
+    async def get_snapshot_hash(self, listing_id: UUID, version_number: int) -> str | None:
         """只取版本的快照哈希，不加载可能很大的快照本身。"""
         stmt = select(MarketVersionRecord.snapshot_hash).where(
             MarketVersionRecord.listing_id == listing_id,
@@ -280,7 +281,7 @@ class MarketRepository:
         )
         return await self.db.scalar(stmt)
 
-    async def has_pending_version(self, listing_id: int) -> bool:
+    async def has_pending_version(self, listing_id: UUID) -> bool:
         stmt = select(MarketVersionRecord.id).where(
             MarketVersionRecord.listing_id == listing_id,
             MarketVersionRecord.status == "pending",
@@ -289,7 +290,7 @@ class MarketRepository:
         pending_id = await self.db.scalar(stmt.limit(1))
         return pending_id is not None
 
-    async def get_max_version_number(self, listing_id: int) -> int:
+    async def get_max_version_number(self, listing_id: UUID) -> int:
         """条目现有的最大版本号，没有版本时为 0。
 
         软删除的版本也算：(listing_id, version_number) 的唯一约束不区分是否删除。
@@ -306,7 +307,7 @@ class MarketRepository:
 
     async def list_versions_by_listing_ids(
         self,
-        listing_ids: list[int],
+        listing_ids: list[UUID],
     ) -> list[MarketVersionRecord]:
         """列出这些条目的全部版本，版本号大的在前；不加载快照，快照可能很大。"""
         if not listing_ids:
@@ -346,13 +347,13 @@ class MarketRepository:
     async def create_install(
         self,
         *,
-        listing_id: int,
-        workspace_id: int,
+        listing_id: UUID,
+        workspace_id: UUID,
         installed_version_number: int,
-        target_agent_id: int | None,
-        target_skill_id: int | None,
-        managed_skill_ids: list[int],
-        installed_by_user_id: int,
+        target_agent_id: UUID | None,
+        target_skill_id: UUID | None,
+        managed_skill_ids: list[UUID],
+        installed_by_user_id: UUID,
     ) -> MarketInstallRecord:
         record = MarketInstallRecord(
             listing_id=listing_id,
@@ -360,7 +361,7 @@ class MarketRepository:
             installed_version_number=installed_version_number,
             target_agent_id=target_agent_id,
             target_skill_id=target_skill_id,
-            managed_skill_ids=managed_skill_ids,
+            managed_skill_ids=[str(skill_id) for skill_id in managed_skill_ids],
             installed_by_user_id=installed_by_user_id,
         )
         self.db.add(record)
@@ -368,7 +369,7 @@ class MarketRepository:
         await self.db.refresh(record)
         return record
 
-    async def get_install(self, listing_id: int, workspace_id: int) -> MarketInstallRecord | None:
+    async def get_install(self, listing_id: UUID, workspace_id: UUID) -> MarketInstallRecord | None:
         """取工作区在这个条目上的安装记录；部分唯一索引保证未删除的最多一行。"""
         stmt = select(MarketInstallRecord).where(
             MarketInstallRecord.listing_id == listing_id,
@@ -378,8 +379,8 @@ class MarketRepository:
 
     async def get_install_for_update(
         self,
-        listing_id: int,
-        workspace_id: int,
+        listing_id: UUID,
+        workspace_id: UUID,
     ) -> MarketInstallRecord | None:
         stmt = (
             select(MarketInstallRecord)
@@ -394,8 +395,8 @@ class MarketRepository:
 
     async def list_installs_linked_to_skill_for_update(
         self,
-        workspace_id: int,
-        skill_id: int,
+        workspace_id: UUID,
+        skill_id: UUID,
     ) -> list[MarketInstallRecord]:
         """加行锁读取工作区里指向这个 Skill 的全部安装记录，已软删除的也算。
 
@@ -409,7 +410,7 @@ class MarketRepository:
                 MarketInstallRecord.workspace_id == workspace_id,
                 or_(
                     MarketInstallRecord.target_skill_id == skill_id,
-                    MarketInstallRecord.managed_skill_ids.contains([skill_id]),
+                    MarketInstallRecord.managed_skill_ids.contains([str(skill_id)]),
                 ),
             )
             .order_by(MarketInstallRecord.id)
@@ -420,8 +421,8 @@ class MarketRepository:
 
     async def list_installs_of_workspace(
         self,
-        workspace_id: int,
-        listing_ids: list[int],
+        workspace_id: UUID,
+        listing_ids: list[UUID],
     ) -> list[MarketInstallRecord]:
         if not listing_ids:
             return []
@@ -431,7 +432,7 @@ class MarketRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_all_installs_of_workspace(self, workspace_id: int) -> list[MarketInstallRecord]:
+    async def list_all_installs_of_workspace(self, workspace_id: UUID) -> list[MarketInstallRecord]:
         """列出工作区的全部安装记录，按 ID 排序；每个条目最多一条，数量不大。"""
         stmt = (
             select(MarketInstallRecord)
@@ -442,8 +443,8 @@ class MarketRepository:
 
     async def list_install_targets_by_listing_ids(
         self,
-        listing_ids: list[int],
-    ) -> list[Row[tuple[int, int, int | None, int | None]]]:
+        listing_ids: list[UUID],
+    ) -> list[Row[tuple[UUID, UUID, UUID | None, UUID | None]]]:
         """列出这些条目在所有工作区的未软删除安装记录，供统计有效安装数。
 
         只取 listing_id、workspace_id、target_agent_id、target_skill_id 四列，

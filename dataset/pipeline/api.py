@@ -3,6 +3,8 @@
 固定段路由（runs/{run_id}）排在 /{pipeline_id} 之前注册。
 """
 
+from uuid import UUID
+
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
@@ -77,7 +79,7 @@ async def create_pipeline(
 
 @router.get("/runs/{run_id}", summary="单次运行记录", response_model=ApiResponse[PipelineRunView])
 async def get_run(
-    run_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    run_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await pipeline_scripts.read_pipeline_run(db, workspace_id, run_id), request)
@@ -85,7 +87,7 @@ async def get_run(
 
 @router.get("/{pipeline_id}", summary="流水线详情", response_model=ApiResponse[PipelineItem])
 async def get_pipeline(
-    pipeline_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    pipeline_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await pipeline_scripts.read_pipeline(db, workspace_id, pipeline_id), request)
@@ -93,7 +95,7 @@ async def get_pipeline(
 
 @router.put("/{pipeline_id}", summary="修改流水线", response_model=ApiResponse[PipelineItem])
 async def update_pipeline(
-    pipeline_id: int,
+    pipeline_id: UUID,
     payload: PipelineUpdate,
     request: Request,
     current_user: CurrentUser,
@@ -109,7 +111,7 @@ async def update_pipeline(
 @router.delete("/{pipeline_id}", summary="归档流水线", response_model=ApiResponse[ArchiveResult])
 async def archive_pipeline(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -121,7 +123,7 @@ async def archive_pipeline(
 @router.post("/{pipeline_id}/clone", summary="克隆为草稿", response_model=ApiResponse[PipelineItem])
 async def clone_pipeline(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -133,7 +135,7 @@ async def clone_pipeline(
 @router.post("/{pipeline_id}/publish", summary="发布", response_model=ApiResponse[PublishResult])
 async def publish_pipeline(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -150,7 +152,7 @@ async def publish_pipeline(
 )
 async def set_enabled(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     payload: EnabledBody,
     request: Request,
     current_user: CurrentUser,
@@ -167,7 +169,7 @@ async def set_enabled(
 )
 async def dry_run(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -184,7 +186,7 @@ async def dry_run(
 )
 async def dry_run_rows(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     dry_run_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -205,7 +207,7 @@ async def dry_run_rows(
 )
 async def validate_definitions(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     payload: ValidateBody,
     request: Request,
     current_user: CurrentUser,
@@ -222,7 +224,7 @@ async def validate_definitions(
     "/{pipeline_id}/runs", summary="运行记录", response_model=ApiResponse[list[PipelineRunView]]
 )
 async def list_runs(
-    pipeline_id: int,
+    pipeline_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=50, ge=1, le=200),
@@ -236,14 +238,15 @@ async def list_runs(
     "/{pipeline_id}/script/execute", summary="执行脚本", response_model=ApiResponse[ScriptExecution]
 )
 async def execute_script(
-    pipeline_id: int,
+    db: DatabaseSession,
+    pipeline_id: UUID,
     payload: ScriptBody,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await pipeline_actions.execute_script(
-        workspace_id, current_user.id, pipeline_id, payload.script
+        db, workspace_id, current_user.id, pipeline_id, payload.script
     )
     return ok(data, request)
 
@@ -254,7 +257,7 @@ async def execute_script(
     response_model=ApiResponse[ScriptCancelResult],
 )
 async def cancel_script(
-    pipeline_id: int, request: Request, current_user: CurrentUser, workspace_id: CurrentWorkspaceId,
+    pipeline_id: UUID, request: Request, current_user: CurrentUser, workspace_id: CurrentWorkspaceId,
 ):
     return ok(pipeline_actions.cancel_script(current_user.id, pipeline_id), request)
 
@@ -264,7 +267,7 @@ async def cancel_script(
 )
 async def save_script(
     db: DatabaseSession,
-    pipeline_id: int,
+    pipeline_id: UUID,
     payload: ScriptBody,
     request: Request,
     current_user: CurrentUser,
@@ -282,7 +285,7 @@ async def save_script(
     response_model=ApiResponse[ScriptVersionList],
 )
 async def script_versions(
-    pipeline_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    pipeline_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     data = await pipeline_scripts.list_script_versions(db, workspace_id, pipeline_id)

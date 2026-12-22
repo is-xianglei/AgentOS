@@ -3,8 +3,8 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from interaction.models import (
     InteractionRequestRecord,
@@ -18,7 +18,7 @@ class InteractionRepository:
 
     async def create_suspension(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         continuation_payload: dict[str, Any],
         resolution_policy: dict[str, Any],
@@ -41,7 +41,7 @@ class InteractionRepository:
         *,
         kind: str,
         request_payload: dict[str, Any],
-        tool_call_id: int | None,
+        tool_call_id: UUID | None,
         tool_use_id: str | None,
         schema_version: int,
         sequence: int,
@@ -84,7 +84,7 @@ class InteractionRepository:
         return (await self.db.scalars(stmt)).first()
 
     async def get_active_suspension_for_update(
-        self, session_id: int
+        self, session_id: UUID
     ) -> RuntimeSuspensionRecord | None:
         """加锁读取会话最近一个未结束（pending 或 resuming）的暂停点。"""
         stmt = (
@@ -100,7 +100,7 @@ class InteractionRepository:
         return (await self.db.scalars(stmt)).first()
 
     async def get_pending_by_session(
-        self, session_id: int
+        self, session_id: UUID
     ) -> RuntimeSuspensionRecord | None:
         stmt = (
             select(RuntimeSuspensionRecord)
@@ -138,7 +138,7 @@ class InteractionRepository:
         self,
         request_id: UUID,
         response_payload: dict[str, Any],
-        responded_by: int | None,
+        responded_by: UUID | None,
     ) -> bool:
         """决定的 CAS（§11.2）：只在请求仍是 pending 时写入响应，返回是否命中；0 行即已被决定或已失效。"""
         stmt = (
@@ -224,7 +224,7 @@ class InteractionRepository:
     async def cancel_request(
         self,
         request: InteractionRequestRecord,
-        responded_by: int | None,
+        responded_by: UUID | None,
     ) -> InteractionRequestRecord:
         request.status = "cancelled"
         request.responded_by = responded_by

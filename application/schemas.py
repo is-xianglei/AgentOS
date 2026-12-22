@@ -1,119 +1,145 @@
-"""应用接口的请求、响应与保存到修订的运行定义。"""
+"""应用接口的请求、响应与版本发布契约。"""
 
 from datetime import datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, PlainSerializer, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-DatabaseId = Annotated[int, Field(gt=0, le=2**63 - 1)]
-ApplicationId = Annotated[DatabaseId, PlainSerializer(str, return_type=str, when_used="json")]
+from application.build_diagnostics import ApplicationBuildDiagnostic
+from application.definition import ApplicationDefinition
+from user.schemas import UserBrief
+
 ApplicationVisibility = Literal["private", "workspace"]
 ApplicationName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)
 ]
+ApplicationDescription = Annotated[str, StringConstraints(max_length=100)]
 
 
-class StaticBinding(BaseModel):
-    kind: Literal["static"]
-    data: JsonValue
-
-
-class ObjectListBinding(BaseModel):
-    kind: Literal["object_list"]
-    object_type_id: str
-    fields: list[str]
-    limit: int = Field(gt=0)
-
-
-class ObjectDetailBinding(BaseModel):
-    kind: Literal["object_detail"]
-    object_type_id: str
-    fields: list[str]
-
-
-class RelatedObjectsBinding(BaseModel):
-    kind: Literal["related_objects"]
-    object_type_id: str
-    link_type_id: str
-    direction: Literal["outgoing", "incoming"]
-    fields: list[str]
-    limit: int = Field(gt=0)
-
-
-ApplicationBinding = Annotated[
-    StaticBinding | ObjectListBinding | ObjectDetailBinding | RelatedObjectsBinding,
-    Field(discriminator="kind"),
+VersionNumber = Annotated[
+    str,
+    StringConstraints(
+        max_length=32, pattern=r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+    ),
 ]
-
-
-class ApplicationActionDefinition(BaseModel):
-    ontology_action_id: str
-
-
-class ApplicationDefinition(BaseModel):
-    schema_version: Literal[1] = 1
-    bindings: dict[str, ApplicationBinding] = Field(default_factory=dict)
-    actions: dict[str, ApplicationActionDefinition] = Field(default_factory=dict)
+ReleaseIds = Annotated[list[UUID], Field(min_length=1)]
+VersionType = Literal["draft", "release"]
 
 
 class ApplicationCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
     name: ApplicationName
-    description: str = ""
-    ontology_release_id: DatabaseId
+    description: ApplicationDescription = ""
+    ontology_release_ids: ReleaseIds
+
+
+class ApplicationOntologyBinding(BaseModel):
+    ontology_id: UUID
+    ontology_name: str
+    ontology_release_id: UUID
+    version_number: str
 
 
 class ApplicationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
-    id: ApplicationId
-    workspace_id: int
-    developer_user_id: int
+    id: UUID
+    workspace_id: UUID
+    developer_user_id: UUID
+    developer_user: UserBrief | None
     name: str
     description: str
     visibility: ApplicationVisibility
-    ontology_id: int
-    ontology_release_id: ApplicationId
-    ontology_release_version: str
-    draft_revision_id: ApplicationId | None = None
-    current_version_id: ApplicationId | None
+    current_version_id: UUID | None
+    created_at: datetime
     updated_at: datetime
+    can_develop: bool
+    application_version_id: UUID
+    version_number: str | None
+    edit_sequence: int
+    version_type: VersionType
+    build_id: UUID
+    ontology_bindings: list[ApplicationOntologyBinding]
 
 
 class SourceResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
-    id: ApplicationId
+    id: UUID
     content_hash: str
     size_bytes: int
 
 
+class ApplicationDevelopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version_number: VersionNumber | None = None
+
+
 class ApplicationDraftSaveRequest(BaseModel):
-    base_revision_id: DatabaseId | None = Field(description="基准草稿修订 ID，首次保存时为 null")
-    source_artifact_id: DatabaseId
-    ontology_release_id: DatabaseId | None = None
+    model_config = ConfigDict(extra="forbid")
+    expected_edit_sequence: int = Field(ge=0)
+    source_artifact_id: UUID
+    template_release_id: UUID
+    ontology_release_ids: ReleaseIds
     definition: ApplicationDefinition
-    summary: str = ""
 
 
-class ApplicationDraftRestoreRequest(BaseModel):
-    base_revision_id: DatabaseId
-
-
-class ApplicationDraftResponse(BaseModel):
+class ApplicationVersionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
-    id: ApplicationId
-    application_id: ApplicationId
-    revision_number: int
-    parent_revision_id: ApplicationId | None
-    ontology_release_id: int
-    source_artifact_id: ApplicationId
+    id: UUID
+    application_id: UUID
+    version_type: VersionType
+    version_number: str | None
+    base_version_id: UUID | None
+    edit_sequence: int
+    template_release_id: UUID
+    source_artifact_id: UUID
     definition: ApplicationDefinition
-    summary: str
-    created_by_user_id: int
+    build_id: UUID | None
+    ontology_bindings: list[ApplicationOntologyBinding] = Field(default_factory=list)
+    release_notes: str | None
+    published_by_user_id: UUID | None
+    published_at: datetime | None
     created_at: datetime
+    updated_at: datetime
+
+
+class ApplicationPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    application_version_id: UUID
+    expected_edit_sequence: int = Field(ge=0)
+    build_id: UUID
+    version_number: VersionNumber
+    release_notes: str = ""
+    visibility: ApplicationVisibility
+    expected_current_version_id: UUID | None
+    client_request_id: UUID
+
+
+class ApplicationRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_current_version_id: UUID
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    client_request_id: UUID
+
+
+class ApplicationReleaseEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    application_id: UUID
+    event_type: Literal["publish", "rollback"]
+    from_version_id: UUID | None
+    to_version_id: UUID
+    from_visibility: ApplicationVisibility
+    to_visibility: ApplicationVisibility
+    operator_user_id: UUID
+    reason: str
+    client_request_id: UUID
+    created_at: datetime
+
+
+class ApplicationConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    success: bool = Field(strict=True)
 
 
 class ApplicationBuildResponse(BaseModel):
@@ -121,13 +147,15 @@ class ApplicationBuildResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: ApplicationId
-    revision_id: ApplicationId | None
+    id: UUID
+    application_version_id: UUID
+    edit_sequence: int
     input_hash: str
     status: str
     phase: str | None
     error_code: str | None
     error_message: str | None
+    diagnostics: list[ApplicationBuildDiagnostic] = Field(default_factory=list)
     started_at: datetime | None
     finished_at: datetime | None
 
@@ -135,13 +163,13 @@ class ApplicationBuildResponse(BaseModel):
 class ApplicationRuntimeResponse(BaseModel):
     """应用最近构建状态、源码就绪状态及当前可预览版本指针。"""
 
-    application_id: ApplicationId
-    latest_build_id: ApplicationId | None
-    target_revision_id: ApplicationId | None
+    application_id: UUID
+    latest_build_id: UUID | None
+    application_version_id: UUID
     status: str
     phase: str | None
-    active_build_id: ApplicationId | None
-    candidate_build_id: ApplicationId | None
+    active_build_id: UUID | None
+    candidate_build_id: UUID | None
     error_code: str | None
     error_message: str | None
     source_ready: bool
@@ -151,7 +179,7 @@ class ApplicationRuntimeResponse(BaseModel):
 class ApplicationDevelopmentContextRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    session_id: DatabaseId
+    session_id: UUID
 
 
 class Page[T](BaseModel):

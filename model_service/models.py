@@ -2,24 +2,22 @@
 
 from datetime import datetime
 from typing import Any
-from uuid import uuid4
+from uuid import UUID
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 
 class ModelProviderRecord(Base):
     __tablename__ = "model_providers"
-    __table_args__ = ({"comment": "工作区模型服务供应商"},)
+    __table_args__ = ({"schema": "agent", "comment": "工作区模型服务供应商"},)
 
-    provider_id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=lambda: str(uuid4()), comment="供应商ID"
-    )
-    workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    provider_id: Mapped[UUIDPrimaryKey] = mapped_column(comment="供应商ID")
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
@@ -45,18 +43,18 @@ class ModelRoleRecord(Base):
     __tablename__ = "model_roles"
     __table_args__ = (
         UniqueConstraint("workspace_id", "role_key", name="uq_model_roles_workspace_role"),
-        {"comment": "模型场景角色指派"},
+        {"schema": "agent", "comment": "模型场景角色指派"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="指派ID")
-    workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="指派ID")
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     role_key: Mapped[str] = mapped_column(String(40), comment="场景角色")
-    provider_id: Mapped[str] = mapped_column(
-        ForeignKey("model_providers.provider_id", ondelete="RESTRICT"),
+    provider_id: Mapped[UUID] = mapped_column(
+        ForeignKey("agent.model_providers.provider_id", ondelete="RESTRICT"),
         index=True,
         comment="供应商ID（关联 model_providers.provider_id 主键）",
     )

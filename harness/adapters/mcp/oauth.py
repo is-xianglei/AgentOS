@@ -12,6 +12,7 @@ follow_redirects=False，3xx 当作「此处没有」或失败；响应体读取
 授权服务器返回的错误只取 RFC 6749 的 error 码（白名单字符），不回显响应体。
 """
 
+
 import asyncio
 import contextvars
 import logging
@@ -24,9 +25,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import quote, urlencode, urlsplit
+from uuid import UUID
 
 import httpx2
-from sqlalchemy.ext.asyncio import AsyncSession
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError, OAuthTokenError
 from mcp.client.auth.oauth2 import PKCEParameters, check_registration_usable
 from mcp.client.auth.utils import (
@@ -60,6 +61,7 @@ from mcp.shared.auth_utils import check_resource_allowed, resource_url_from_serv
 from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp_types import LATEST_PROTOCOL_VERSION
 from pydantic import AnyUrl, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from harness.adapters.mcp.http import McpAddressError, McpHttpFactory, validate_server_url
@@ -351,7 +353,7 @@ async def ensure_client(
     db: AsyncSession,
     http: httpx2.AsyncClient,
     store: McpOAuthStore,
-    server_id: int,
+    server_id: UUID,
     discovery: OAuthDiscovery,
     base_url: str,
 ) -> OAuthClientInformationFull:
@@ -419,8 +421,8 @@ async def ensure_client(
 class McpOAuth:
     """OAuth 流程的进程级服务：两个半程、持租约刷新与失效，供 McpConnector、McpToolProvider 与 McpTokenAuth 共用。
 
-    store 的数据库操作使用每次调用传入的会话；state 存储惰性创建。本进程另持有三份缓存：按
-    (server, config_rev, 用户) 的 TokenCell、发现结果与快照摘要。
+    后台数据库操作使用独立的短事务，池连接不携带会话。state 存储惰性创建。本进程另持有三份缓存：
+    按 (server, config_rev, 用户) 的 TokenCell、发现结果与快照摘要。
     """
 
     def __init__(
@@ -437,10 +439,10 @@ class McpOAuth:
         self._states = states
         self._settings = settings
         self._clock = clock
-        self._cells: dict[tuple[int, int, int], TokenCell] = {}
-        self._discoveries: dict[tuple[int, int], tuple[float, OAuthDiscovery]] = {}
+        self._cells: dict[tuple[UUID, int, UUID], TokenCell] = {}
+        self._discoveries: dict[tuple[UUID, int], tuple[float, OAuthDiscovery]] = {}
         # 每个 (server_id, config_rev) 最近一次回写或核对过的快照摘要，相同就不再碰数据库。
-        self._snapshots: dict[tuple[int, int], tuple[str, ...]] = {}
+        self._snapshots: dict[tuple[UUID, int], tuple[str, ...]] = {}
 
     @property
     def store(self) -> McpOAuthStore:
@@ -453,7 +455,7 @@ class McpOAuth:
     def now(self) -> datetime:
         return datetime.fromtimestamp(self._clock(), tz=UTC)
 
-    def cell(self, config: McpServerConfig, user_id: int) -> TokenCell:
+    def cell(self, config: McpServerConfig, user_id: UUID) -> TokenCell:
         """这个身份在这个 server（这一配置版本）上的 token 缓存；同一进程内的连接共用。"""
         key = (config.require_id(), config.config_rev, user_id)
         cell = self._cells.get(key)
@@ -464,7 +466,7 @@ class McpOAuth:
                 del self._cells[next(iter(self._cells))]
         return cell
 
-    def forget_user(self, server_id: int, user_id: int) -> None:
+    def forget_user(self, server_id: UUID, user_id: UUID) -> None:
         """撤销或重新授权后：这个用户在这个 server 上的 token 缓存作废，下次从库里重新读。
 
         cell 留在原处：池里已建的连接仍引用它，作废后下一个请求就会重新读库。
@@ -472,7 +474,7 @@ class McpOAuth:
         for key in [k for k in self._cells if k[0] == server_id and k[2] == user_id]:
             self._cells[key].forget()
 
-    def forget_server(self, server_id: int) -> None:
+    def forget_server(self, server_id: UUID) -> None:
         """配置变更或删除后：这个 server 的 token 缓存、发现结果与快照摘要全部作废。"""
         for key in [k for k in self._cells if k[0] == server_id]:
             self._cells.pop(key).forget()
@@ -502,7 +504,7 @@ class McpOAuth:
 
     async def record_snapshot(
         self,
-        db: AsyncSession,
+        db: AsyncSession | None,
         config: McpServerConfig,
         tools: tuple[McpToolSummary, ...],
     ) -> bool:
@@ -532,8 +534,8 @@ class McpOAuth:
         db: AsyncSession,
         config: McpServerConfig,
         *,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
     ) -> str:
         """前半程：发现 → 注册 → PKCE 与 state → 写 state 存储 → 返回授权地址（带 resource）。"""
         base_url = self._settings.require_base_url()
@@ -591,9 +593,9 @@ class McpOAuth:
         db: AsyncSession,
         callback: OAuthCallback,
         *,
-        workspace_id: int,
-        user_id: int,
-        config_for: Callable[[int], Awaitable[McpServerConfig]],
+        workspace_id: UUID,
+        user_id: UUID,
+        config_for: Callable[[UUID], Awaitable[McpServerConfig]],
     ) -> McpOAuthGrant:
         """后半程：GETDEL 取出 state → 核对发起人 → 校验 iss → 带 code_verifier 与 resource 换 token。
 
@@ -656,9 +658,8 @@ class McpOAuth:
 
     async def refresh(
         self,
-        db: AsyncSession,
         config: McpServerConfig,
-        user_id: int,
+        user_id: UUID,
         stale: McpOAuthToken,
     ) -> McpOAuthToken:
         """持刷新租约刷新：库里的 token 已不是手里这份（别的实例刷新过）就直接用；否则向授权服务器刷新。
@@ -670,7 +671,7 @@ class McpOAuth:
         server_id = config.require_id()
         context = {"mcp_server_id": server_id, "user_id": user_id}
         try:
-            stored = await self._store.get_client(db, server_id)
+            stored = await self._store.get_client(None, server_id)
             async with self._http.oauth_client(config) as http:
                 discovery = await self._discover(http, config)
 
@@ -684,7 +685,6 @@ class McpOAuth:
                     return await self._refresh_request(http, discovery, stored, current, context)
 
                 fresh = await self._store.refresh_token_leased(
-                    db,
                     server_id,
                     user_id,
                     stale.access_token,
@@ -745,15 +745,14 @@ class McpOAuth:
 
     async def invalidate(
         self,
-        db: AsyncSession,
         config: McpServerConfig,
-        user_id: int,
+        user_id: UUID,
         token: McpOAuthToken,
     ) -> None:
         """调用中 401 且刷新失败：把这份 token 标记为失效；库里已是别的 token 时不动。失败只记日志。"""
         server_id = config.require_id()
         try:
-            await self._store.invalidate_token(db, server_id, user_id, token.access_token)
+            await self._store.invalidate_token(server_id, user_id, token.access_token)
         except Exception as exc:  # noqa: BLE001  标记失效失败不影响给模型的错误文本
             logger.warning(
                 "MCP OAuth token 标记失效失败，server_id=%s，错误类型=%s",
@@ -812,7 +811,7 @@ class TokenCell:
     连接池里同一身份可能有多条连接（config_rev 变化前后），它们共用一个 cell，刷新只做一次。
     """
 
-    def __init__(self, oauth: McpOAuth, config: McpServerConfig, user_id: int) -> None:
+    def __init__(self, oauth: McpOAuth, config: McpServerConfig, user_id: UUID) -> None:
         self._oauth = oauth
         self._config = config
         self._user_id = user_id
@@ -841,12 +840,11 @@ class TokenCell:
         self._token = token
         self._loaded = True
 
-    async def current(self, db: AsyncSession) -> McpOAuthToken | None:
+    async def current(self) -> McpOAuthToken | None:
         """当前 token：缓存里没有才读库；过期先刷新。失败抛 McpAuthRequired。"""
         async with self._lock:
             if not self._loaded:
                 self._token = await self._oauth.store.get_token(
-                    db,
                     self._config.require_id(),
                     self._user_id,
                 )
@@ -855,18 +853,16 @@ class TokenCell:
             if token is None:
                 raise McpAuthRequired("没有授权")
             if token.is_expired(self._oauth.now()):
-                token = await self._refresh_locked(db, token)
+                token = await self._refresh_locked(token)
             return token
 
-    async def after_unauthorized(
-        self, db: AsyncSession, rejected: McpOAuthToken
-    ) -> McpOAuthToken:
+    async def after_unauthorized(self, rejected: McpOAuthToken) -> McpOAuthToken:
         """收到 401：先重新读库（别的实例可能已刷新），库里还是被拒的那份就自己刷新一次。失败抛 McpAuthRequired。"""
         async with self._lock:
             if self._token is not None and self._token.access_token != rejected.access_token:
                 return self._token
             stored = await self._oauth.store.get_token(
-                db, self._config.require_id(), self._user_id
+                self._config.require_id(), self._user_id
             )
             self._token = stored
             self._loaded = True
@@ -874,13 +870,11 @@ class TokenCell:
                 raise McpAuthRequired("授权已失效")
             if stored.access_token != rejected.access_token:
                 return stored
-            return await self._refresh_locked(db, stored)
+            return await self._refresh_locked(stored)
 
-    async def refresh_if_expiring(
-        self, db: AsyncSession, skew_seconds: float
-    ) -> McpOAuthToken:
+    async def refresh_if_expiring(self, skew_seconds: float) -> McpOAuthToken:
         """回合解析时调用：离过期不到 skew_seconds 秒就主动刷新。失败抛 McpAuthRequired。"""
-        token = await self.current(db)
+        token = await self.current()
         if not token.expires_within(self._oauth.now(), skew_seconds):
             return token
         async with self._lock:
@@ -889,11 +883,11 @@ class TokenCell:
                 raise McpAuthRequired("授权已失效")
             if current.access_token != token.access_token:
                 return current
-            return await self._refresh_locked(db, current)
+            return await self._refresh_locked(current)
 
-    async def _refresh_locked(self, db: AsyncSession, token: McpOAuthToken) -> McpOAuthToken:
+    async def _refresh_locked(self, token: McpOAuthToken) -> McpOAuthToken:
         try:
-            fresh = await self._oauth.refresh(db, self._config, self._user_id, token)
+            fresh = await self._oauth.refresh(self._config, self._user_id, token)
         except McpAuthRequired:
             self._token = None
             self._loaded = False
@@ -921,12 +915,10 @@ class GrantedToken:
     def config(self) -> McpServerConfig:
         return self._config
 
-    async def current(self, db: AsyncSession) -> McpOAuthToken:
+    async def current(self) -> McpOAuthToken:
         return self._token
 
-    async def after_unauthorized(
-        self, db: AsyncSession, rejected: McpOAuthToken
-    ) -> McpOAuthToken:
+    async def after_unauthorized(self, rejected: McpOAuthToken) -> McpOAuthToken:
         raise McpAuthRequired("新授权的 token 被拒绝")
 
 
@@ -936,11 +928,9 @@ class TokenSource(Protocol):
     @property
     def config(self) -> McpServerConfig: ...
 
-    async def current(self, db: AsyncSession) -> McpOAuthToken | None: ...
+    async def current(self) -> McpOAuthToken | None: ...
 
-    async def after_unauthorized(
-        self, db: AsyncSession, rejected: McpOAuthToken
-    ) -> McpOAuthToken: ...
+    async def after_unauthorized(self, rejected: McpOAuthToken) -> McpOAuthToken: ...
 
 
 class McpTokenAuth(httpx2.Auth):
@@ -954,15 +944,14 @@ class McpTokenAuth(httpx2.Auth):
 
     requires_response_body = False
 
-    def __init__(self, source: TokenSource, db: AsyncSession) -> None:
+    def __init__(self, source: TokenSource) -> None:
         self._source = source
-        self._db = db
 
     async def async_auth_flow(
         self,
         request: httpx2.Request,
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        token = await self._token_or_none(self._source.current(self._db))
+        token = await self._token_or_none(self._source.current())
         if token is not None:
             request.headers["Authorization"] = f"Bearer {token.access_token}"
         response = yield request
@@ -974,7 +963,7 @@ class McpTokenAuth(httpx2.Auth):
         if token is None:
             _report(None)
             return
-        retry = await self._token_or_none(self._source.after_unauthorized(self._db, token))
+        retry = await self._token_or_none(self._source.after_unauthorized(token))
         if retry is None:
             _report(token)
             return

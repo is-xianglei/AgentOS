@@ -105,6 +105,12 @@ class SkillTool(PydanticTool):
             for r in resources
         ]
         resource_block = "\n".join(lines) if lines else "(无附属资源)"
+        script_hint = ""
+        if ctx.allowed_tool_names is None or "SkillRun" in ctx.allowed_tool_names:
+            script_hint = (
+                "脚本(scripts/)可读取查看;如需运行,使用 SkillRun 工具"
+                "(在会话沙箱里执行,受执行期限与输出上限约束)。\n"
+            )
         return (
             f'<skill name="{args.name}">\n'
             f"{body}\n"
@@ -113,8 +119,7 @@ class SkillTool(PydanticTool):
             f"此 skill 的相对路径以 {args.name}/ 为基准。"
             f"以下资源可用 SkillResource 工具按 relative_path 读取:\n"
             f"{resource_block}\n"
-            f"脚本(scripts/)可读取查看;如需运行,使用 SkillRun 工具"
-            f"(在会话沙箱里执行,受执行期限与输出上限约束)。\n"
+            f"{script_hint}"
             f"</skill_resources>"
         )
 

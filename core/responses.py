@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 
 class ErrorBody(BaseModel):
-    error_code: str | None = Field(default=None, description="业务错误码，没有时不出现")
+    error_code: str = Field(description="稳定的机器可读错误码")
     message: str = Field(description="错误信息")
     details: dict[str, Any] = Field(default_factory=dict, description="错误详情")
 
@@ -19,6 +19,15 @@ class ApiResponse[T](BaseModel):
     data: T | None = Field(default=None, description="响应数据")
     error: ErrorBody | None = Field(default=None, description="错误信息")
     request_id: str | None = Field(default=None, description="请求ID")
+
+
+class PageResponse[T](BaseModel):
+    """工作区资源列表的偏移分页响应。"""
+
+    items: list[T] = Field(description="当前页条目")
+    total: int = Field(ge=0, description="符合筛选条件且当前用户可见的总数")
+    limit: int = Field(ge=1, description="本次分页大小")
+    offset: int = Field(ge=0, description="本次分页偏移")
 
 
 def ok(data: Any, request: Request) -> dict[str, Any]:

@@ -1,6 +1,8 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, get_current_active_user, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, get_current_active_user
 from core.responses import ApiResponse, ok
 from workflow import service as workflow_scripts
 from workflow.schemas import (
@@ -82,7 +84,7 @@ async def list_workflow_modes(request: Request, workspace_id: CurrentWorkspaceId
     response_model=ApiResponse[WorkflowResponse],
 )
 async def get_workflow(
-    workflow_id: int,
+    workflow_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -100,7 +102,7 @@ async def get_workflow(
     response_model=ApiResponse[WorkflowResponse],
 )
 async def update_workflow(
-    workflow_id: int,
+    workflow_id: UUID,
     payload: WorkflowUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -119,7 +121,7 @@ async def update_workflow(
     response_model=ApiResponse[WorkflowDeleteResult],
 )
 async def delete_workflow(
-    workflow_id: int,
+    workflow_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

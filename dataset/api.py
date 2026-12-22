@@ -4,6 +4,7 @@
 
 from typing import Annotated, Literal
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import APIRouter, File, Form, Query, Request, Response, UploadFile
 
@@ -112,7 +113,7 @@ async def start_import(
     "/imports/{job_id}", summary="导入任务进度", response_model=ApiResponse[DatasetImportJob]
 )
 async def get_import(
-    job_id: str,
+    job_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -129,7 +130,7 @@ async def get_import(
 )
 async def commit_import(
     db: DatabaseSession,
-    job_id: str,
+    job_id: UUID,
     payload: CreateTableRequest,
     request: Request,
     current_user: CurrentUser,
@@ -173,7 +174,7 @@ async def list_migrations(
     "/migrations/{job_id}", summary="迁移任务", response_model=ApiResponse[DatasetMigrationJob]
 )
 async def get_migration(
-    job_id: str,
+    job_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -225,7 +226,7 @@ async def upload_dataset(
 @router.get("/{dataset_id}/schema", summary="数据集字段", response_model=ApiResponse[DatasetSchema])
 async def get_schema(
     db: DatabaseSession,
-    dataset_id: int, request: Request, workspace_id: CurrentWorkspaceId
+    dataset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId
 ):
     return ok(await dataset_actions.dataset_schema(db, workspace_id, dataset_id), request)
 
@@ -236,7 +237,7 @@ async def get_schema(
     response_model=ApiResponse[list[DatasetVersionItem]],
 )
 async def list_versions(
-    dataset_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    dataset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await dataset_scripts.list_versions(db, workspace_id, dataset_id), request)
@@ -245,7 +246,7 @@ async def list_versions(
 @router.get("/{dataset_id}/preview", summary="数据预览", response_model=ApiResponse[DatasetPreview])
 async def preview(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=20, ge=1, le=1000),
@@ -262,7 +263,7 @@ async def preview(
 )
 async def upload_manual_version(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     file: DatasetFile,
@@ -281,7 +282,7 @@ async def upload_manual_version(
 )
 async def declare_primary_key(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     payload: ContractRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -297,7 +298,7 @@ async def declare_primary_key(
 )
 async def edit_rows(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     payload: RowEditsRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -309,7 +310,7 @@ async def edit_rows(
 @router.get("/{dataset_id}/export", summary="导出人工数据集", response_class=Response)
 async def export_dataset(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     workspace_id: CurrentWorkspaceId,
     format: Literal["csv", "xlsx"] = Query(default="csv"),
 ):
@@ -329,7 +330,7 @@ async def export_dataset(
     response_model=ApiResponse[DatasetDeleteResult],
 )
 async def delete_dataset(
-    dataset_id: int,
+    dataset_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -349,7 +350,7 @@ async def delete_dataset(
 )
 async def create_share(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     payload: CreateShareRequest,
     request: Request,
     current_user: CurrentUser,
@@ -366,7 +367,7 @@ async def create_share(
 )
 async def list_shares(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -379,7 +380,7 @@ async def list_shares(
     "/shares/{share_id}", summary="停用分享链接", response_model=ApiResponse[ShareRevoked]
 )
 async def revoke_share(
-    share_id: int,
+    share_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -393,7 +394,7 @@ async def revoke_share(
 async def list_changes(
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    dataset_id: int | None = Query(default=None),
+    dataset_id: UUID | None = Query(default=None),
     status: str | None = Query(default=None),
     search: str = Query(default="", max_length=200),
     page: int = Query(default=1, ge=1),
@@ -417,7 +418,7 @@ async def list_changes(
 )
 async def review_change(
     db: DatabaseSession,
-    change_id: int,
+    change_id: UUID,
     payload: ReviewChangeRequest,
     request: Request,
     current_user: CurrentUser,
@@ -468,7 +469,7 @@ async def list_curated(
     workspace_id: CurrentWorkspaceId,
     paginated: bool = Query(default=False),
     pipeline: str = Query(default="", max_length=200),
-    task_id: str = Query(default="", max_length=20),
+    task_id: UUID | None = Query(default=None),
     status: str = Query(default="", max_length=32),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -482,7 +483,7 @@ async def list_curated(
         page,
         page_size,
         paginated,
-        int(task_id) if task_id.strip().isdigit() else (-1 if task_id.strip() else None),
+        task_id,
     )
     return ok(data, request)
 
@@ -491,7 +492,7 @@ async def list_curated(
     "/reviews/{review_id}/edits", summary="保存行级修正", response_model=ApiResponse[ReviewEditsResult]
 )
 async def save_review_edits(
-    review_id: int,
+    review_id: UUID,
     payload: ReviewEditsRequest,
     request: Request,
     current_user: CurrentUser,
@@ -510,7 +511,7 @@ async def save_review_edits(
     response_model=ApiResponse[ReviewDecision],
 )
 async def approve_review(
-    review_id: int,
+    review_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -529,7 +530,7 @@ async def approve_review(
     response_model=ApiResponse[ReviewDecision],
 )
 async def reject_review(
-    review_id: int,
+    review_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -544,7 +545,7 @@ async def reject_review(
 
 @curated_router.get("/{dataset_id}", summary="成品数据集详情", response_model=ApiResponse[CuratedDataset])
 async def get_curated(
-    dataset_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    dataset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await curated_scripts.read_curated(db, workspace_id, dataset_id), request)
@@ -554,12 +555,12 @@ async def get_curated(
     "/{dataset_id}/review-diff", summary="审核视图数据", response_model=ApiResponse[CuratedReviewDiff]
 )
 async def review_diff(
-    dataset_id: int,
+    dataset_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
-    review_id: int | None = Query(default=None),
+    review_id: UUID | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     data = await curated_scripts.read_review_diff(
@@ -572,7 +573,7 @@ async def review_diff(
     "/{dataset_id}/reviews", summary="发起审核", response_model=ApiResponse[ReviewStarted]
 )
 async def start_review(
-    dataset_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    dataset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await curated_scripts.start_review(db, workspace_id, dataset_id), request)
@@ -581,7 +582,7 @@ async def start_review(
 @curated_router.get("/{dataset_id}/export", summary="导出成品数据集", response_class=Response)
 async def export_curated(
     db: DatabaseSession,
-    dataset_id: int,
+    dataset_id: UUID,
     workspace_id: CurrentWorkspaceId,
     format: Literal["csv", "xlsx"] = Query(default="csv"),
 ):
@@ -599,7 +600,7 @@ async def export_curated(
     "/{dataset_id}", summary="删除成品数据集（工作区管理员）", response_model=ApiResponse[DatasetDeleteResult]
 )
 async def delete_curated(
-    dataset_id: int,
+    dataset_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

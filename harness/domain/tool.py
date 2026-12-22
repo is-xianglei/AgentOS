@@ -199,16 +199,16 @@ class ToolCaller:
         return cls(turn_id, "lead")
 
     @classmethod
-    def subagent(cls, root_run_id: UUID, subagent_run_id: int) -> ToolCaller:
+    def subagent(cls, root_run_id: UUID, subagent_run_id: UUID) -> ToolCaller:
         """一次性子代理或 Workflow 成员，root_run_id 是根运行（父回合）。"""
         return cls(root_run_id, f"{_SUBAGENT_PREFIX}{subagent_run_id}")
 
     @staticmethod
-    def subagent_run_of(caller_key: str | None) -> int | None:
+    def subagent_run_of(caller_key: str | None) -> UUID | None:
         """发起方是子代理或 Workflow 成员时取它的子运行 ID（subagent_runs.id），其余发起方为 None。"""
         if caller_key is None or not caller_key.startswith(_SUBAGENT_PREFIX):
             return None
-        return int(caller_key.removeprefix(_SUBAGENT_PREFIX))
+        return UUID(caller_key.removeprefix(_SUBAGENT_PREFIX))
 
     @classmethod
     def teammate(cls, activation_id: UUID, member_name: str) -> ToolCaller:
@@ -255,14 +255,14 @@ class ToolContext:
     工具通过 ``db`` 与服务共用本次请求或后台执行的异步数据库会话。
     """
 
-    session_id: int
+    session_id: UUID
     # 本次工具执行所在的数据库会话，由执行器传入；缺失时报错而不回落。
     db: AsyncSession | None = None
     # 本执行的事件出口；子代理沿用它（事件发到父执行的事件流，根运行失租时经它停止写入）。
     bus: RunBus | None = None
     turn_id: UUID | None = None
-    user_id: int | None = None
-    workspace_id: int | None = None
+    user_id: UUID | None = None
+    workspace_id: UUID | None = None
     # 工具调用方的可信身份,由 ToolExecutor 根据 actor 注入,不接受模型入参覆盖。
     principal_name: str | None = None
     # 能力档位由运行时显式注入,不从模型输入或显示名称推断。
@@ -410,7 +410,7 @@ class PydanticTool(Tool):
                 "工具参数校验失败",
                 {"tool_name": self.name, "errors": exc.errors(include_url=False)},
             ) from exc
-        return value.model_dump(by_alias=True, exclude_none=True)
+        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
 
     def parse_arguments(self, arguments: dict[str, Any]) -> BaseModel | str:
         """校验入参；不合法时返回回给模型的错误文本，让它修正参数后重试，不抛异常。"""
@@ -438,8 +438,8 @@ class PydanticTool(Tool):
 class ToolScope:
     """解析作用域工具所需的身份，由运行时从可信的回合身份构造。"""
 
-    workspace_id: int
-    user_id: int
+    workspace_id: UUID
+    user_id: UUID
 
 
 @dataclass(frozen=True)

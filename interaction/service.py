@@ -35,7 +35,7 @@ class InteractionService:
 
     async def create_suspension_with_requests(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         continuation_payload: dict[str, Any],
         resolution_policy: dict[str, Any],
@@ -56,7 +56,7 @@ class InteractionService:
 
     async def create_suspension_with_request(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         continuation_payload: dict[str, Any],
         resolution_policy: dict[str, Any],
@@ -93,7 +93,7 @@ class InteractionService:
         return suspension, request_record
 
     async def get_pending(
-        self, session_id: int
+        self, session_id: UUID
     ) -> tuple[RuntimeSuspensionRecord, list[InteractionRequestRecord]] | None:
         """查询会话当前可响应的暂停点和待处理请求。"""
         await SessionService(self.db).get_required(session_id)
@@ -107,7 +107,7 @@ class InteractionService:
             requests = list(suspension.requests)
         return suspension, requests
 
-    async def get_pending_response(self, session_id: int) -> PendingInteractionResponse | None:
+    async def get_pending_response(self, session_id: UUID) -> PendingInteractionResponse | None:
         """get_pending 的响应 Schema 版本，没有进行中的暂停点时返回 None。"""
         pending = await self.get_pending(session_id)
         if pending is None:
@@ -122,7 +122,7 @@ class InteractionService:
         self,
         request_id: UUID,
         *,
-        session_id: int | None = None,
+        session_id: UUID | None = None,
     ) -> InteractionRequestRecord:
         """查询交互请求；指定 session_id 时，不属于该会话的请求按不存在处理。"""
         request = await self.repo.get_request(request_id)
@@ -134,7 +134,7 @@ class InteractionService:
         self,
         suspension_id: UUID,
         *,
-        session_id: int | None = None,
+        session_id: UUID | None = None,
     ) -> RuntimeSuspensionRecord:
         """查询暂停点；指定 session_id 时，不属于该会话的暂停点按不存在处理。"""
         suspension = await self.repo.get_suspension(suspension_id)
@@ -148,7 +148,7 @@ class InteractionService:
         self,
         suspension_id: UUID,
         *,
-        session_id: int | None = None,
+        session_id: UUID | None = None,
     ) -> RuntimeSuspensionRecord:
         """锁定并刷新暂停点，保证同一 continuation 只有一个恢复者应用。"""
         suspension = await self.repo.get_suspension_for_update(suspension_id)
@@ -200,7 +200,7 @@ class InteractionService:
         request: InteractionRequestRecord,
         suspension: RuntimeSuspensionRecord,
         response_payload: dict[str, Any],
-        responded_by: int | None,
+        responded_by: UUID | None,
     ) -> bool:
         """记录用户的决定，首个有效决定生效。
 
@@ -259,9 +259,9 @@ class InteractionService:
     async def cancel_suspension(
         self,
         suspension_id: UUID,
-        responded_by: int | None = None,
+        responded_by: UUID | None = None,
         *,
-        session_id: int | None = None,
+        session_id: UUID | None = None,
     ) -> tuple[RuntimeSuspensionRecord, list[InteractionRequestRecord]]:
         """取消暂停点，并把其中尚未回答的请求一并取消。"""
         suspension = await self.repo.get_suspension_for_update(suspension_id)
@@ -360,9 +360,9 @@ class InteractionService:
 
 async def check_session_access(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
     *,
     write: bool = False,
 ) -> None:
@@ -381,9 +381,9 @@ async def check_session_access(
 
 async def read_pending_interaction(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> PendingInteractionResponse | None:
     """可读会话里进行中的暂停点与请求；没有时为 None。"""
     await check_session_access(db, session_id, user_id, workspace_id)

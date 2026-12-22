@@ -289,7 +289,7 @@ details.api[open] > summary { background: var(--sunken); }
         </div>
         <h3>本期不做</h3>
         <ul class="plain prose">
-          <li>数据通道的连接同步和流水线执行引擎，包括参考项目用 NATS 派发流水线任务的部分。数据集只提供上传、新版本和审核三个补充接口。</li>
+          <li>数据通道的连接同步和流水线执行引擎由数据集域维护，详见 <code>docs/data-integration-design.html</code>。本节聚焦版本变更触发的自动灌入。</li>
           <li>非结构化文件数据集（参考项目存在 MinIO）、API Hub。</li>
           <li>推演服务（world_model_impact）、映射智能建议、旧 v1 扁平模型、回滚到历史发布。</li>
           <li>TypeScript 函数执行。第一版只支持 expression 函数。</li>
@@ -328,14 +328,14 @@ details.api[open] > summary { background: var(--sunken); }
             <p>沿用参考项目。总览、运行汇总、自治等级按发布实时聚合，不建汇总表。列表、详情、版本树、总览、运行汇总、待审批、实例计数、网络总览的结果放进 Redis，TTL 15～60 秒。失效方式是递增全局版本键：写操作提交后递增，旧键随 TTL 过期。Redis 出错时直接查库。数据层不能做 Redis I/O，所以缓存的读写和失效都放在动作层。</p>
           </div></div>
           <div class="decision"><div class="id">D8</div><div>
-            <h4>事件走 CDC outbox <span class="pill ok">已定</span></h4>
-            <p>沿用参考项目。写实例和关系时，<code>before_flush</code> 监听在同一事务里写 <code>ontology_cdc_outbox</code> 和 <code>ontology_sentinel_events</code>。提交后把 outbox 行放进进程内队列，加快分发；库里的 outbox 才是权威，这对应 AgentOS「提交后发出唤醒提示」的做法。两个 Worker 随 API 进程的 lifespan 启动：</p>
+            <h4>通过 NATS JetStream 派发评估与自动灌入任务 <span class="pill ok">已定</span></h4>
+            <p>实例和关系的写入入口显式记录变化。对象属性历史写入 <code>ontology_sentinel_events</code>，供模式匹配按序读取。需要异步处理的任务在事务期间暂存于内存，回滚时丢弃，提交后由官方 <code>nats-py</code> 客户端发布并等待确认。启用本体后台处理时，API 进程为本体任务注册两个持久拉取消费者。以下主题省略部署前缀。</p>
             <ul class="opts">
-              <li>CDC Worker：用 <code>SKIP LOCKED</code> 加 <code>claim_token</code> 认领 outbox 行。900 秒未完成可被接管，最多尝试 4 次，级联深度不超过 8。</li>
-              <li>扫描 Worker：每 15 秒把到期的定时扫描写成 <code>scheduled_scan</code> 事件。</li>
+              <li><code>ontology.evaluate</code> 处理发布激活、哨兵启用、定时检查以及动作产生的变更。评估前锁定本体行，复核当前发布与已处理的事件 ID。一次自动评估的级联在同一事务中逐层执行，深度上限为 8。</li>
+              <li><code>dataset.version_changed</code> 处理版本发布和审核通过，按当前映射的自动灌入开关筛选目标，跳过过期版本和已灌入的版本。灌入直接评估对应的变更，调用方同步拿到评估汇总。</li>
             </ul>
-            <p>灌入产生的 outbox 行先置为 <code>held</code>，映射完成后才释放，请求同步等待哨兵评估完成。数据集出新版本、审核通过的事件写进 <code>dataset_version_events</code>，同样由 Worker 认领，触发自动灌入。参考项目的 NATS 只用来派发流水线任务，随流水线执行引擎一起做，本期不做。</p>
-            <p>运行锁要做一处适配。参考项目用会话级 advisory 锁，由独立连接持有；AgentOS 的数据层不能另取连接，改为每个写脚本拿事务级 advisory 锁加本体行锁。发布、灌入这类跨多个事务的流程，靠 <code>projection_status</code> 围栏挡住并发写入。</p>
+            <p>调度循环默认每 15 秒检查定时哨兵与模式匹配哨兵，向到期的哨兵发送 <code>scheduled_scan</code>。消费者复核启用代次和上次扫描时间，避免重复推进。</p>
+            <p>消费成功才确认消息，处理失败时请求延迟重投。数据库提交与消息发布不保证原子性。两者之间若进程退出，变更或版本任务可能漏发，需要核对映射状态、手动灌入或重新评估。</p>
           </div></div>
           <div class="decision"><div class="id">D9</div><div>
             <h4>错误码进入响应外壳 <span class="pill pending">前置改动</span></h4>
@@ -362,7 +362,7 @@ details.api[open] > summary { background: var(--sunken); }
           <div class="decision"><div class="id">D14</div><div>
             <h4>数据集行：成品物理表 + Parquet <span class="pill ok">已定</span></h4>
             <p>沿用参考项目。每个成品数据集一张物理表 <code>lake.ds_{id}</code>，列全为 <code>TEXT NOT NULL</code>，主键契约建成主键。出新版本时持写锁，用临时表算出差异，写变更集，再 upsert 进物理表。上传和人工数据集的版本内容转成 Parquet，存在 <code>dataset_versions.data_blob</code>。</p>
-            <p>物理表是运行时建的，和 AgentOS「表结构只由 Alembic 迁移建立」的规则冲突，已作为唯一例外登记在 CLAUDE.md 和 AGENTS.md 的「架构与职责」第 7 条：只有 dataset 域的数据层脚本可以建表和删表，表只能放在 <code>lake</code> schema 下，其余场景仍不得在运行时执行 DDL。物理表放进单独的 <code>lake</code> schema，schema 本身由迁移创建；Alembic autogenerate 默认只比对 public，不会把这些表误判成要删除。Parquet 用 pyarrow 解析，数据层不能导入它，只能放在动作层。</p>
+            <p>只有 dataset 域的数据层可以在运行时创建和删除成品物理表。物理表统一放在 <code>lake</code> schema，空库启动时创建该 schema。Alembic autogenerate 仅比对受管业务 schema，跳过 <code>lake</code>。Parquet 用 pyarrow 解析，数据层不能导入它，只能放在动作层。</p>
           </div></div>
         </div>
       </section>
@@ -404,7 +404,7 @@ details.api[open] > summary { background: var(--sunken); }
               <tr><td>Neo4j</td><td>图投影与 <code>/graph</code> 接口，Python 驱动 <code>neo4j</code></td><td><code>AGENTOS_NEO4J_URI</code>、<code>AGENTOS_NEO4J_USER</code>、<code>AGENTOS_NEO4J_PASSWORD</code></td></tr>
               <tr><td>Redis（已有）</td><td>统计缓存</td><td>复用 <code>AGENTOS_REDIS_URL</code>；新增 <code>AGENTOS_ONTOLOGY_CACHE_ENABLED</code> 和各项 TTL</td></tr>
               <tr><td>pyarrow</td><td>读写上传和人工数据集的 Parquet</td><td>—</td></tr>
-              <tr><td>NATS JetStream</td><td>流水线任务派发，本期不做</td><td><code>AGENTOS_NATS_URL</code></td></tr>
+              <tr><td>NATS JetStream</td><td>哨兵评估、自动灌入与流水线任务共用工作队列流</td><td><code>AGENTOS_NATS_URL</code>、<code>AGENTOS_NATS_STREAM</code>、<code>AGENTOS_NATS_SUBJECT_PREFIX</code></td></tr>
             </tbody>
           </table>
         </div>
@@ -431,7 +431,7 @@ details.api[open] > summary { background: var(--sunken); }
           <div class="sep" aria-hidden="true">→</div>
           <div class="node"><b>正式实例与事实</b><span>instances · facts</span></div>
           <div class="sep" aria-hidden="true">→</div>
-          <div class="node"><b>哨兵</b><span>cdc_outbox · firings</span></div>
+          <div class="node"><b>哨兵</b><span>JetStream · firings</span></div>
           <div class="sep" aria-hidden="true">→</div>
           <div class="node"><b>动作与审批</b><span>action_logs</span></div>
         </div>
@@ -510,28 +510,27 @@ details.api[open] > summary { background: var(--sunken); }
               <li>拿本体运行锁，依次锁本体行和草稿行，核对门禁：版本为 <code>trial_ready</code>；试跑的 revision、hash 与草稿一致；请求、重算、试跑三方的 <code>impact_hash</code> 相同；base 是当前发布；没有阻断项和运行态冲突；钉住的数据版本仍是最新，且 checksum 未变；两张试跑表的行数与试跑计数一致；<code>projection_status</code> 为 <code>ready</code>。</li>
               <li>把 <code>projection_status</code> 置为 <code>projecting</code> 并提交，作为持久围栏。</li>
               <li>长写事务：删除本体全部正式实例和关系（含历史未归属）；从试跑表按同一批 <code>instance_key</code> 写入正式表，打上新发布 ID；补写存在、属性、墓碑事实；重算派生属性，要求与试跑冻结的值一致。</li>
-              <li>同一事务：新建发布行，编号 v{max+1}，快照复制自草稿；按快照生成 <code>mapping_sources</code>、<code>sentinel_runtimes</code>、<code>action_runtimes</code>，审批闸门沿用旧发布的设置，草稿里改过的除外；清空内置哨兵的命中和模式状态；<code>current_release_id</code> 指向新发布，草稿和旧发布置为 <code>superseded</code>；停用动态哨兵；写一条 <code>release_activation</code> 事件。</li>
+              <li>同一事务：新建发布行，编号 v{max+1}，快照复制自草稿；按快照生成 <code>mapping_sources</code>、<code>sentinel_runtimes</code>、<code>action_runtimes</code>，审批闸门沿用旧发布的设置，草稿里改过的除外；清空内置哨兵的命中和模式状态；<code>current_release_id</code> 指向新发布，草稿和旧发布置为 <code>superseded</code>；停用动态哨兵；登记 <code>release_activation</code> 消息，提交后派发。</li>
               <li>提交后全量重建 Neo4j，成功置 <code>ready</code>，失败置 <code>failed</code>；递增缓存版本键。</li>
             </ol>
           </div>
           <div class="flow">
             <h3>从数据集灌入</h3>
             <ol class="steps">
-              <li>拿本体运行锁并锁本体行，把线上的 <code>mapping_sources</code> 和当前发布快照逐项比对，不一致返回 <code>mapping_not_in_current_release</code>。</li>
-              <li>读数据集最新版本，成品数据集必须已审核通过。按 <code>instance_key</code> upsert 正式实例，写属性事实并带上来源数据版本，重算派生属性。源数据里已经没有的 pipeline 实例，先写墓碑事实再删除，关系同理。这一步产生的 outbox 行置为 <code>held</code>，并记下映射 ID。</li>
-              <li>再确认读取的仍是最新版本；<code>mapping_sources</code> 置为 <code>applying</code>，<code>projection_status</code> 置为 <code>projecting</code>，提交。</li>
-              <li>全量重建 Neo4j：成功则映射置 <code>applied</code>、投影置 <code>ready</code>；失败则两者都置 <code>failed</code>。</li>
-              <li>释放 <code>held</code> 的 outbox 行，按 <code>chain_id</code> 同步等待哨兵评估完成，返回实例数、关系数和评估结果。</li>
+              <li>锁定本体行，核对当前发布与映射来源。将映射置为 <code>applying</code>，配置了 Neo4j 时将投影状态置为 <code>projecting</code>。</li>
+              <li>读取最新版本，成品数据集必须已审核通过。计算投影后复核发布和数据版本，再更新正式实例、关系和事实，删除前写墓碑事实。按对象类型、关系类型分别汇总变更。</li>
+              <li>按需重建 Neo4j 并更新投影状态。灌入成功的映射置为 <code>applied</code>，记录使用的数据集版本。</li>
+              <li>直接评估本次变更，返回实例数、关系数和 <code>sentinel_dispatch</code> 汇总。自动灌入处理成功后确认版本消息，失败时由 JetStream 延迟重投。</li>
             </ol>
           </div>
           <div class="flow">
             <h3>哨兵评估</h3>
             <ol class="steps">
-              <li>CDC Worker 认领一条 outbox 事件，检查它所属的发布仍是当前发布，不是就置为 <code>superseded</code>。</li>
-              <li>从发布快照读哨兵定义，叠加运行开关，再加上已启用的动态哨兵；只评估绑定了变化类型的哨兵。</li>
+              <li>消费者收到 <code>ontology.evaluate</code> 后锁定本体行。已过期的发布或已处理过的事件直接跳过。首条触发记录使用事件 ID，在同一事务中持久化评估结果，避免消息重投时重复执行。</li>
+              <li>从发布快照读哨兵定义，叠加运行开关，再加上已启用的动态哨兵；对象和关系变更只评估相关类型的哨兵，激活与定时扫描按各自范围筛选。</li>
               <li>计算命中集，和 <code>sentinel_matches</code> 比较，得出 entered 和 left。<code>on_pattern</code> 哨兵从 <code>sentinel_events</code> 按游标消费事件，推进模式状态。</li>
-              <li>写 firing。静默的哨兵只记录不执行；其余按 <code>action_parameters</code> 生成动作调用：需要审批的写 <code>pending</code> 日志，其余直接执行，幂等键为 <code>sentinel:&lt;sha256&gt;</code>。动作引起的实例变化再写进 outbox，级联深度超过 8 就停止。</li>
-              <li>手动触发不经 outbox：在一个写事务里按同样的规则评估所有启用的哨兵，触发来源记为 <code>manual</code>。启停与静默见接口 <code>operational-state</code>；重新启用产生的 <code>builtin_activation</code> 事件只评估这一个哨兵。</li>
+              <li>写 firing。静默的哨兵只记录不执行；其余按 <code>action_parameters</code> 生成动作调用：需要审批的写 <code>pending</code> 日志，其余直接执行，幂等键为 <code>sentinel:&lt;sha256&gt;</code>。自动评估中动作产生的新变更进入下一层，同层按变更类型合并，级联深度上限为 8。</li>
+              <li>手动触发时同步评估所有启用的哨兵，触发来源记为 <code>manual</code>，动作产生的后续变更在提交后通过 JetStream 派发。启停与静默见接口 <code>operational-state</code>；重新启用产生的 <code>builtin_activation</code> 事件只评估这一个哨兵。</li>
             </ol>
           </div>
           <div class="flow">
@@ -539,7 +538,7 @@ details.api[open] > summary { background: var(--sunken); }
             <ol class="steps">
               <li>校验参数和 validation 函数，失败写 <code>failed</code> 日志；<code>dry_run</code> 写 <code>validated</code> 日志，不改数据。</li>
               <li>审批闸门生效值为 true 时写 <code>pending</code> 日志，等待裁决。</li>
-              <li>执行：在同一个写脚本里改实例、写事实、写 <code>success</code> 日志，实例变化经监听写进 outbox。站内通知在同一事务里写进 <code>ontology_notifications</code>，效果记为 <code>delivered</code>；webhook 在提交后由动作层发出，结果回写到 <code>effects</code>。通知规则的通道不是站内（internal / in_app）、收件人或正文为空时，校验阶段就判失败（同参考，不伪造送达），模拟执行也一样。</li>
+              <li>执行：在同一个写脚本里改实例、写事实、写 <code>success</code> 日志，按实例和关系变化登记评估消息，提交后发送。站内通知在同一事务里写进 <code>ontology_notifications</code>，效果记为 <code>delivered</code>；webhook 由动作层发出，结果回写到 <code>effects</code>。通知规则的通道不是站内（internal / in_app）、收件人或正文为空时，校验阶段就判失败（同参考，不伪造送达），模拟执行也一样。</li>
               <li>裁决：先校验调用者是工作区 <code>owner</code> 或 <code>admin</code>，否则返回 <code>ontology_permission_denied</code>。再锁住 pending 日志。已裁决过返回 <code>decision_already_made</code>；日志所属发布不是当前发布返回 <code>release_context_changed</code>。然后写决策事实；批准时执行动作并新增一条执行日志，两条日志用 <code>related_log_id</code> 互相指向。</li>
             </ol>
           </div>
@@ -666,17 +665,17 @@ details.api[open] > summary { background: var(--sunken); }
           <div class="phase"><div class="id">P1</div><div><h4>建模</h4><p>领域、本体 CRUD、版本树、草稿创建与删除、工作区读写、布局、导入导出、语义层读取、Redis 缓存。验收：列表、详情的结构页、全屏图谱编辑、历史版本弹窗（不含试跑）可用。</p></div></div>
           <div class="phase"><div class="id">P2</div><div><h4>数据资产</h4><p>数据集、版本、Parquet 存储、成品物理表与变更集、写锁、版本事件、流水线登记，上传与审核接口，保存映射时的校验。验收：映射工作台能选数据集并预览数据。</p></div></div>
           <div class="phase"><div class="id">P3</div><div><h4>试跑与发布</h4><p>试跑、影响分析、发布、实例投影、映射数据源、Neo4j 投影与围栏、实例浏览、总览、从数据集灌入。验收：一个本体能从草稿走到发布，实例数据页有数据。</p></div></div>
-          <div class="phase"><div class="id">P4</div><div><h4>治理运行</h4><p>CDC outbox、CDC Worker 与扫描 Worker、哨兵评估（含 CEP 模式）、动作执行、审批、自治等级、事实流、运行汇总、自动灌入。验收：治理推演页的全部面板有真实数据。</p></div></div>
+          <div class="phase"><div class="id">P4</div><div><h4>治理运行</h4><p>JetStream 消费者、定时检查、哨兵评估（含 CEP 模式）、动作执行、审批、自治等级、事实流、运行汇总、自动灌入。验收：治理推演页的全部面板有真实数据。</p></div></div>
           <div class="phase"><div class="id">P5</div><div><h4>本体网络与图查询</h4><p>本体网络的五个接口，以及 <code>/graph</code> 系列接口。</p></div></div>
           <div class="phase"><div class="id">P6</div><div><h4>Agent 衔接</h4><p>助手创建动态哨兵；业务探索会话把文档和画布写进草稿的语义层；给 Agent 提供本体查询和动作执行工具，动作审批接入 AgentOS 已有的工具审批。</p></div></div>
         </div>
         <h3>实施说明</h3>
-        <p class="prose">P0～P6 已在 <code>feat/ontology</code> 分支实现，代码在 <code>ontology/</code>、<code>ontology_runtime/</code>、<code>dataset/</code>，迁移 <code>0046_ontology_tables</code>、<code>0047_ontology_notifications</code>；端到端测试见 <code>tests/test_ontology_flow_pg.py</code>。与上文不同或需要知道的地方：</p>
+        <p class="prose">P0～P6 已在 <code>feat/ontology</code> 分支实现，代码在 <code>ontology/</code>、<code>ontology_runtime/</code>、<code>dataset/</code>；端到端测试见 <code>tests/test_ontology_flow_pg.py</code>。与上文不同或需要知道的地方：</p>
         <ul class="plain prose">
           <li><b>成品数据集出新版本</b>：差异在内存里按主键比对，不建临时表。这样运行时 DDL 只剩 <code>lake.ds_{id}</code> 的建表和删表，不超出 D14 登记的例外。行数上限由 <code>AGENTOS_ONTOLOGY_MAX_ROWS_PER_DATASET</code> 控制。</li>
           <li><b>Neo4j 未配置时</b>：<code>AGENTOS_NEO4J_*</code> 三项都配齐才启用投影。没配时发布和灌入不置 <code>projecting</code>，<code>projection_status</code> 保持 <code>ready</code>；<code>/graph</code> 系列接口返回 503 <code>neo4j_unavailable</code>。PostgreSQL 上的本体网络接口不受影响。</li>
           <li><b>版本编号</b>：同参考项目，本体出生即有不可变的 <code>v0</code> 发布（新建是空结构，导入是导入包的结构），并成为当前发布；改结构要从 <code>v0</code> 分出草稿 <code>v0.1</code>，之后的首个发布是 <code>v1</code>，再往后取所有发布的最大主版本号加 1。<code>v0</code> 没有实例、哨兵和映射，不激活运行态。</li>
-          <li><b>CEP 模式</b>：关联键取实例 key，各阶段要命中同一个实例。缺席模式在截止时间到期后完成，由扫描 Worker 定期补一次 <code>scheduled_scan</code> 推进。</li>
+          <li><b>CEP 模式</b>：关联键取实例 key，各阶段要命中同一个实例。缺席模式在截止时间到期后完成，由定时检查发出的 <code>scheduled_scan</code> 推进。</li>
           <li><b>灌入时的关系</b>：灌入只写本数据集产出的对象，但端点数据集的对象映射也参与投影，用来定位关系两端的实例。</li>
           <li><b>Agent 工具（P6）</b>：<code>OntologyList</code>、<code>OntologyDescribe</code>、<code>OntologyQuery</code>、<code>OntologyRunAction</code>、<code>OntologySentinel</code>、<code>OntologySemanticWrite</code> 六个事务型工具，只能绑定到自建 Agent、Workflow 节点和被委派的 Agent，不进 lead 的默认工具集。<code>OntologyRunAction</code> 声明需要审批，接入 AgentOS 已有的工具审批；动作自身的 L1 闸门照常生效。事务型工具不能在提交后做外部 I/O，所以经工具执行的动作里，webhook 只记为待发送，不会发出；站内通知在事务里写入，照常送达。</li>
           <li><b>领域</b>：在独立的领域管理页（console <code>/ontology/domains</code>）增删改，权限和本体一样是工作区成员；新建、编辑本体的领域下拉也能直接输入新名称。</li>
@@ -687,10 +686,10 @@ details.api[open] > summary { background: var(--sunken); }
           <li><b>只存不执行的字段</b>：函数的 <code>cache_strategy</code> / <code>cache_ttl</code>、属性的 <code>validation</code>（min / max / pattern / enum）。参考项目同样只保存和展示，写实例时只检查必填和类型。</li>
           <li><b>映射目标</b>：同参考项目 query_service 与 formal_projection 的三级顺序：映射绑定的对象类型还在就用它；没绑定或绑定的类型已删掉时，按 entity_class 先匹配对象名、再匹配显示名；都没有为 auto_create。<code>binding_mode</code> 只有绑定到现存类型才是 bound。灌入、试跑门禁、总览计数共用这套规则（<code>ontology/gates.py resolve_mapping_target</code>）。读工作区时对象映射叠加 <code>binding_mode</code> 和 <code>resolved_object_type</code>，保存时剥掉，不进快照和哈希；前端照参考用「本地绑定 → 后端解析结果」，不再自己按名称匹配。</li>
           <li><b>运行态冲突</b>：同参考项目，发布会用试跑候选整批重写正式投影，所以影响分析和发布前都要比对当前正式实例与试跑候选：属性值、对象存在性、关系（存在性、端点、属性）。要改掉的值，最新事实来自数据湖（<code>release://</code>、<code>pipeline</code>）就放行；来自动作或其他写入方，或者找不到能对上当前值的事实，就列为冲突并阻断发布，系统不替用户选择保留或覆盖。候选新加的属性、对象或关系没有历史，不算冲突。明细里的值按参考打码：敏感字段整值隐藏，令牌和内联口令替换，过长、过深的内容折叠。和参考的差别：没有回滚激活，事实链的 seq 跨发布连续，直接取整条链的最新一条，不按发布分层。发布时先锁本体行，再拿运行锁，最后重算冲突；动作执行和哨兵评估的加锁顺序相同。</li>
-          <li><b>审批没有「恢复执行」</b>：参考把裁决拆成三个事务，即提交批准并标 <code>executing</code>、执行动作、关联结果，进程中途退出后靠再次批准来恢复。这里批准、执行和两条日志在同一个写事务里，失败就整体回滚，日志仍是 <code>pending</code>，所以不产生 <code>executing</code>，也不需要恢复入口。webhook 和通知在提交后发出，进程如果在这之间退出就不会补发，第一版接受这个缺口。</li>
+          <li><b>审批没有「恢复执行」</b>：参考把裁决拆成三个事务，即提交批准并标 <code>executing</code>、执行动作、关联结果，进程中途退出后靠再次批准来恢复。这里批准、执行和两条日志在同一个写事务里，失败就整体回滚，日志仍是 <code>pending</code>，所以不产生 <code>executing</code>，也不需要恢复入口。站内通知与动作一同写入，webhook 投递需要单独记录结果。</li>
           <li><b>权限</b>：同参考项目的 <code>require_admin</code>，审批裁决、认领历史实例、发布只给工作区 <code>owner</code> 和 <code>admin</code>；<code>member</code> 返回 403 <code>ontology_permission_denied</code>。校验在事务脚本最前面，先于读本体和加锁。其余读写是工作区成员都能做。参考的只读角色（viewer）在 AgentOS 没有对应，暂不做。</li>
           <li><b>错误码</b>：业务错误都带 <code>error.code</code>（D9）。FastAPI 的请求参数校验失败仍是 422、没有 code，前端按状态码处理。</li>
-          <li><b>新增配置</b>：<code>AGENTOS_NEO4J_URI</code>、<code>_USER</code>、<code>_PASSWORD</code>、<code>_TIMEOUT_SECONDS</code>；<code>AGENTOS_ONTOLOGY_CACHE_ENABLED</code> 与三项 TTL；<code>AGENTOS_ONTOLOGY_WORKERS_ENABLED</code>、<code>_CDC_POLL_SECONDS</code>、<code>_SCAN_INTERVAL_SECONDS</code>；<code>AGENTOS_ONTOLOGY_MAX_ROWS_PER_DATASET</code>；<code>AGENTOS_DATASET_UPLOAD_MAX_BYTES</code>。新增依赖 <code>neo4j</code>、<code>pyarrow</code>、<code>openpyxl</code>。</li>
+          <li><b>新增配置</b>：<code>AGENTOS_NEO4J_URI</code>、<code>_USER</code>、<code>_PASSWORD</code>、<code>_TIMEOUT_SECONDS</code>；<code>AGENTOS_ONTOLOGY_CACHE_ENABLED</code> 与三项 TTL；<code>AGENTOS_ONTOLOGY_WORKERS_ENABLED</code>、<code>AGENTOS_ONTOLOGY_SCAN_INTERVAL_SECONDS</code>、<code>AGENTOS_NATS_URL</code>、<code>AGENTOS_NATS_STREAM</code>、<code>AGENTOS_NATS_SUBJECT_PREFIX</code>；<code>AGENTOS_ONTOLOGY_MAX_ROWS_PER_DATASET</code>；<code>AGENTOS_DATASET_UPLOAD_MAX_BYTES</code>。新增依赖 <code>neo4j</code>、<code>pyarrow</code>、<code>openpyxl</code>。</li>
         </ul>
       </section>
 
@@ -698,7 +697,6 @@ details.api[open] > summary { background: var(--sunken); }
         <h2>待讨论</h2>
         <ol class="steps">
           <li>Neo4j 的部署和连接信息由你提供；按 AgentOS 的规范，不在本地自建服务。</li>
-          <li>流水线执行引擎和它的 NATS 派发要不要纳入范围。另外，非结构化文件数据集需要对象存储，AgentOS 目前没有。</li>
           <li>实例关键词搜索要用 <code>pg_trgm</code> 扩展建 GIN 索引，需要数据库权限。不开的话只能 ILIKE 全表扫描。</li>
           <li>事实表要不要按月分区，保留多久。</li>
           <li>要不要做「激活历史发布」（回滚）。前端目前只能从历史版本分出草稿再发布。</li>
@@ -727,11 +725,11 @@ const MODULES = [
     pkg: 'ontology',
     duty: '本体、领域、版本树、草稿工作区、试跑及其投影、影响分析、发布、语义层、导入导出，以及列表、详情、版本树的缓存。',
     prefix: '/api/ontologies（结构、版本、语义、导入导出）、/api/ontology-domains',
-    cross: '发布时调用 ontology_runtime 重写正式投影、写 release_activation 事件、重建 Neo4j；试跑投影写在本域的两张试跑表里。',
+    cross: '发布时调用 ontology_runtime 重写正式投影、登记 release_activation 消息、重建 Neo4j；试跑投影写在本域的两张试跑表里。',
   },
   {
     pkg: 'ontology_runtime',
-    duty: '实例、关系、事实、映射数据源、哨兵与动作的运行开关、CDC outbox 与两个 Worker、哨兵评估（含 CEP 模式）、动作执行与审批、Neo4j 投影、本体网络与图查询。',
+    duty: '实例、关系、事实、映射数据源、哨兵与动作的运行开关、JetStream 消费者与定时检查、哨兵评估（含 CEP 模式）、动作执行与审批、Neo4j 投影、本体网络与图查询。',
     prefix: '/api/ontologies/{id} 下的 overview、instances、mappings、graph、治理与运行接口；/api/ontology-network',
     cross: '读结构经 ontology Service 取发布快照；读数据经 dataset 取物理表的行或 Parquet 内容（解析在动作层）。',
   },
@@ -739,7 +737,7 @@ const MODULES = [
     pkg: 'dataset',
     duty: '数据集、不可变版本、Parquet 内容、成品数据集物理表与变更集、写锁、版本事件、审核、流水线登记。',
     prefix: '/api/datasets、/api/pipelines',
-    cross: '出新版本或审核通过时写 dataset_version_events，由 ontology_runtime 的 Worker 为开启了自动灌入的映射执行灌入。',
+    cross: '出新版本或审核通过后发布 dataset.version_changed，由消费者为开启自动灌入的映射执行灌入。',
   },
 ];
 
@@ -914,7 +912,7 @@ const TABLES = [
     ],
     notes: [
       '发布时整批删除再从试跑表重写（D5）；灌入和动作按 instance_key upsert。',
-      '删除走物理删除，删除前先写墓碑事实（D6）。增删改由 before_flush 监听写入 CDC outbox 和变更事件（D8）。',
+      '删除走物理删除，删除前先写墓碑事实（D6）。写入入口显式记录属性变化，汇总本次需要评估的范围（D8）。',
       '关键词搜索可以再加 GIN (properties::text gin_trgm_ops)，需要 pg_trgm 扩展，见「待讨论」。',
     ],
   },
@@ -1009,7 +1007,7 @@ const TABLES = [
       ['last_scanned_at', 'TIMESTAMPTZ', 'NULL', '最近一次成功扫描的时间'],
     ],
     idx: ['UNIQUE (release_id, sentinel_id)'],
-    notes: ['扫描 Worker 每 15 秒检查开启了定时扫描的哨兵：last_scanned_at 加上扫描间隔已到期，就写一条 scheduled_scan 事件。去重键包含上次成功扫描的时间，多个进程并发扫描也只落一行。'],
+    notes: ['调度循环默认每 15 秒检查定时哨兵和模式匹配哨兵。到期后发送 scheduled_scan，去重键包含启用代次与上次扫描时间，消费时再次校验。'],
   },
   {
     name: 'ontology_action_runtimes', pkg: 'ontology_runtime', title: '动作审批闸门',
@@ -1073,9 +1071,9 @@ const TABLES = [
     name: 'ontology_sentinel_firings', pkg: 'ontology_runtime', title: '哨兵触发记录',
     desc: '每次评估写一行。',
     cols: [
-      ['id', 'BIGINT', 'PK', '触发 ID'],
-      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
-      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '所属发布'],
+      ['id', 'UUID', 'PK', '触发 ID'],
+      ['ontology_id', 'UUID', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'UUID', 'FK → ontology_versions · SET NULL · NULL', '所属发布'],
       ['sentinel_id', 'UUID', 'NOT NULL', '哨兵 ID'],
       ['sentinel_name', 'VARCHAR(200)', 'NOT NULL', '哨兵名称快照'],
       ['trigger_source', 'VARCHAR(32)', 'NOT NULL', 'on_change / schedule / manual / approval'],
@@ -1134,7 +1132,7 @@ const TABLES = [
   },
   {
     name: 'ontology_notifications', pkg: 'ontology_runtime', title: '站内通知',
-    desc: '同参考项目 Notification：动作的通知规则在执行事务里写入，只有 internal 通道。迁移 0047_ontology_notifications。',
+    desc: '同参考项目 Notification：动作的通知规则在执行事务里写入，只有 internal 通道。',
     cols: [
       ['id', 'BIGINT', 'PK', '通知 ID'],
       ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
@@ -1153,47 +1151,13 @@ const TABLES = [
     notes: [],
   },
   {
-    name: 'ontology_cdc_outbox', pkg: 'ontology_runtime', title: 'CDC outbox',
-    desc: '哨兵的事件源。实例和关系的变更由 before_flush 监听在业务事务内写入；发布、定时扫描、启用哨兵时写控制事件。',
-    cols: [
-      ['id', 'BIGINT', 'PK', '事件 ID'],
-      ['chain_id', 'UUID', 'NOT NULL', '因果链 ID；灌入时按它同步等待评估完成'],
-      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
-      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '捕获时的发布；确定不了就不写事件'],
-      ['event_kind', 'VARCHAR(24)', 'CHECK object_change / link_change / release_activation / scheduled_scan / dynamic_activation / builtin_activation', '事件类型'],
-      ['type_id', 'UUID', 'NULL', '变化的对象类型或关系类型'],
-      ['sentinel_id', 'UUID', 'NULL', '控制事件指向的哨兵'],
-      ['changed_keys', 'JSONB', "NOT NULL DEFAULT '[]'", '变化的属性键并集'],
-      ['mapping_ids', 'JSONB', "NOT NULL DEFAULT '[]'", 'held 事件要等待的映射'],
-      ['cascade_depth', 'INTEGER', 'NOT NULL DEFAULT 0', '动作引起的级联深度，上限 8'],
-      ['dedupe_key', 'VARCHAR(100)', 'NULL', '控制事件去重：<kind>:<sha256>'],
-      ['status', 'VARCHAR(16)', 'CHECK held / pending / processing / retry / completed / superseded / dead', '状态'],
-      ['attempts', 'INTEGER', 'NOT NULL DEFAULT 0', '已尝试次数，上限 4'],
-      ['available_at', 'TIMESTAMPTZ', 'NOT NULL DEFAULT now()', '允许认领的时间'],
-      ['claimed_at', 'TIMESTAMPTZ', 'NULL', '认领时间，900 秒后可被接管'],
-      ['claim_token', 'VARCHAR(36)', 'NULL', '认领令牌，写结果时校验'],
-      ['last_error', 'TEXT', 'NULL', '最近一次错误'],
-      ['result', 'JSONB', 'NULL', '评估结果'],
-      ['processed_at', 'TIMESTAMPTZ', 'NULL', '完成时间'],
-    ],
-    idx: [
-      "INDEX (status, available_at, created_at) WHERE status IN ('pending', 'retry', 'processing')",
-      'INDEX (chain_id)',
-      'INDEX (ontology_id, release_id, status, created_at)',
-      'UNIQUE (dedupe_key) WHERE dedupe_key IS NOT NULL',
-    ],
-    notes: [
-      '同一事务内，同一 (本体, 发布, 类型, 是否关系) 的变更合并成一行。发布用批量语句重写投影，不经过监听，改由一条 release_activation 事件触发全量评估。',
-      '事件所属的发布已不是当前发布时置为 superseded。completed 行保留 168 小时，最多 1 万行，由 Worker 定期清理。',
-    ],
-  },
-  {
     name: 'ontology_sentinel_events', pkg: 'ontology_runtime', title: '实例变更事件',
-    desc: '「实例 × 属性键」粒度的时间事实，和 outbox 在同一个 flush 点写入，供 on_pattern 哨兵（CEP）按顺序消费。',
+    desc: '实例属性变化的时间事实，与实例变更在同一事务内显式写入，供 on_pattern 哨兵（CEP）按 sequence 顺序读取。',
     cols: [
-      ['id', 'BIGINT', 'PK', '自增 ID，消费顺序以它为准'],
-      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
-      ['release_id', 'BIGINT', 'FK → ontology_versions · SET NULL · NULL', '所属发布'],
+      ['id', 'UUID', 'PK', '事件 ID'],
+      ['sequence', 'BIGINT', 'IDENTITY UNIQUE', '模式匹配的消费顺序'],
+      ['ontology_id', 'UUID', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'UUID', 'FK → ontology_versions · SET NULL · NULL', '所属发布'],
       ['object_type_id', 'UUID', 'NOT NULL', '对象类型'],
       ['instance_key', 'VARCHAR(64)', 'NOT NULL', '实例'],
       ['change_kind', 'VARCHAR(8)', 'CHECK created / updated / deleted', '变化类型'],
@@ -1206,9 +1170,9 @@ const TABLES = [
       ['occurred_at', 'TIMESTAMPTZ', 'NOT NULL DEFAULT now()', '发生时间'],
     ],
     idx: [
-      'INDEX (ontology_id, object_type_id, instance_key, id)',
-      'INDEX (instance_key, property_key, id)',
-      'INDEX (occurred_at, id)',
+      'INDEX (ontology_id, object_type_id, instance_key, sequence)',
+      'INDEX (instance_key, property_key, sequence)',
+      'INDEX (occurred_at, sequence)',
     ],
     notes: ['保留 7 天，最多 100 万行。'],
   },
@@ -1216,11 +1180,11 @@ const TABLES = [
     name: 'ontology_sentinel_pattern_cursors', pkg: 'ontology_runtime', title: '模式消费游标',
     desc: '每个 on_pattern 哨兵一行，记录已经消费到哪个事件。',
     cols: [
-      ['id', 'BIGINT', 'PK', 'ID'],
-      ['ontology_id', 'BIGINT', 'FK → ontologies · CASCADE', '所属本体'],
-      ['release_id', 'BIGINT', 'FK → ontology_versions · CASCADE', '所属发布'],
+      ['id', 'UUID', 'PK', 'ID'],
+      ['ontology_id', 'UUID', 'FK → ontologies · CASCADE', '所属本体'],
+      ['release_id', 'UUID', 'FK → ontology_versions · CASCADE', '所属发布'],
       ['sentinel_id', 'UUID', 'NOT NULL', '哨兵 ID'],
-      ['event_id', 'BIGINT', 'NOT NULL DEFAULT 0', '已消费到的 ontology_sentinel_events.id'],
+      ['event_sequence', 'BIGINT', 'NOT NULL DEFAULT 0', '已消费到的 ontology_sentinel_events.sequence'],
     ],
     idx: ['UNIQUE (release_id, sentinel_id)'],
     notes: [],
@@ -1352,27 +1316,21 @@ const TABLES = [
     notes: ['超过 1800 秒未释放视为过期，可以被接管。释放就是物理删除这一行。'],
   },
   {
-    name: 'dataset_version_events', pkg: 'dataset', title: '数据集版本事件',
-    desc: '和版本、审核结果在同一事务写入。Worker 认领后，为开启了自动灌入的映射执行灌入。',
+    name: 'dataset_review_edits', pkg: 'dataset', title: '成品数据集审核修正',
+    desc: '审核期间逐次追加修正。批准时按写入顺序应用修正，审核事务提交后派发版本消息。',
     cols: [
-      ['id', 'BIGINT', 'PK', '事件 ID'],
-      ['dataset_id', 'BIGINT', 'FK → datasets · CASCADE', '数据集'],
-      ['dataset_version_id', 'BIGINT', 'FK → dataset_versions · CASCADE', '版本'],
-      ['event_type', 'VARCHAR(24)', 'CHECK version_published / review_approved', '事件类型'],
-      ['status', 'VARCHAR(16)', 'CHECK pending / processing / retry / completed', '状态'],
-      ['attempts', 'INTEGER', 'NOT NULL DEFAULT 0', '已尝试次数'],
-      ['available_at', 'TIMESTAMPTZ', 'NOT NULL DEFAULT now()', '允许认领的时间'],
-      ['claim_token', 'VARCHAR(36)', 'NULL', '认领令牌'],
-      ['claimed_at', 'TIMESTAMPTZ', 'NULL', '认领时间'],
-      ['last_error', 'TEXT', 'NULL', '最近一次错误'],
-      ['result', 'JSONB', 'NULL', '灌入结果'],
-      ['processed_at', 'TIMESTAMPTZ', 'NULL', '完成时间'],
+      ['id', 'UUID', 'PK', '修正 ID'],
+      ['sequence', 'BIGINT', 'IDENTITY', '同一单元格保留最后一条修正的值'],
+      ['dataset_id', 'UUID', 'FK → datasets · CASCADE', '所属数据集'],
+      ['dataset_version_id', 'UUID', 'FK → dataset_versions · CASCADE', '审核版本'],
+      ['row_pk', 'TEXT', 'NOT NULL', '行主键'],
+      ['field_name', 'VARCHAR(200)', 'NOT NULL', '字段标识'],
+      ['old_value', 'TEXT', 'NULL', '原值'],
+      ['new_value', 'TEXT', 'NULL', '新值'],
+      ['edited_by_user_id', 'UUID', 'FK → users · SET NULL · NULL', '修改人'],
     ],
-    idx: [
-      'UNIQUE (dataset_version_id, event_type)',
-      "INDEX (status, available_at) WHERE status IN ('pending', 'retry', 'processing')",
-    ],
-    notes: ['哨兵评估成功后才标记 completed；失败按指数退避重试，没有 dead 状态。'],
+    idx: ['INDEX (dataset_version_id, sequence)'],
+    notes: [],
   },
   {
     name: 'pipelines', pkg: 'dataset', title: '流水线',
@@ -1461,7 +1419,7 @@ const APIS = [
     req: 'PromotePayload', res: 'VersionNode',
     err: ['ontology_permission_denied', 'promotion_requires_draft', 'trial_ready_required', 'trial_run_mismatch', 'impact_hash_mismatch', 'draft_base_outdated', 'runtime_state_conflict', 'release_blocked', 'ontology_projection_not_ready'],
     note: '步骤见「主流程 · 发布」。',
-    t: ['ontologies', 'ontology_versions', 'ontology_trial_runs', 'ontology_trial_objects', 'ontology_trial_links', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_mapping_sources', 'ontology_sentinel_runtimes', 'ontology_action_runtimes', 'ontology_dynamic_sentinels', 'ontology_sentinel_matches', 'ontology_sentinel_pattern_cursors', 'ontology_sentinel_pattern_states', 'ontology_cdc_outbox'] },
+    t: ['ontologies', 'ontology_versions', 'ontology_trial_runs', 'ontology_trial_objects', 'ontology_trial_links', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_mapping_sources', 'ontology_sentinel_runtimes', 'ontology_action_runtimes', 'ontology_dynamic_sentinels', 'ontology_sentinel_matches', 'ontology_sentinel_pattern_cursors', 'ontology_sentinel_pattern_states'] },
 
   // 工作区与结构
   { g: '工作区与结构', m: 'GET', p: '/api/ontologies/{id}/current-release/workspace', s: '当前发布的工作区', fe: 'workspace.getCurrentReleaseWorkspace',
@@ -1527,7 +1485,7 @@ const APIS = [
     res: 'MappingApplyResult',
     err: ['mapping_not_found', 'mapping_target_unbound', 'mapping_not_in_current_release', 'dataset_review_pending', 'dataset_rejected', 'current_release_missing', 'ontology_projection_not_ready'],
     note: '同步执行，返回前等待哨兵评估完成，sentinel_dispatch 就是评估结果。步骤见「主流程 · 从数据集灌入」。',
-    t: ['ontology_mapping_sources', 'datasets', 'dataset_versions', 'lake.ds_{id}', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_cdc_outbox', 'ontology_sentinel_events'] },
+    t: ['ontology_mapping_sources', 'datasets', 'dataset_versions', 'lake.ds_{id}', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_sentinel_events'] },
 
   // 治理推演
   { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/pending-actions', s: '待审批动作', fe: 'governance.listPendingActions',
@@ -1542,31 +1500,28 @@ const APIS = [
     note: 'action_results 每项同参考项目：action_id、log_id、status、target_instance_id、edge（enter / leave）、match_key、effects、error_message、validation_errors，评估时从动作日志抄下。webhook 与通知在提交后才发，发送结果只回写动作日志。快照里找不到的动作记一条 failed，validation_errors 为 missing_action。', t: ['ontology_sentinel_firings'] },
   { g: '治理推演', m: 'PATCH', p: '/api/ontologies/{id}/sentinels/{sentinel_id}/operational-state', s: '哨兵启停与静默', fe: 'governance.updateSentinelState',
     req: '{ enabled?, muted?, expected_release_id, expected_generation }', res: 'Sentinel', err: ['release_context_changed', 'sentinel_not_found', 'sentinel_state_conflict'],
-    note: '同参考项目：只改当前发布的内置哨兵，按发布 ID 和 enable_generation 做乐观锁。停用时清掉命中、模式状态和事件游标；从停用到启用、或启用中解除静默时 enable_generation 加 1，on_change 的哨兵另写一条 builtin_activation 事件。', t: ['ontology_sentinel_runtimes', 'ontology_sentinel_matches', 'ontology_sentinel_pattern_states', 'ontology_sentinel_pattern_cursors', 'ontology_cdc_outbox'] },
+    note: '同参考项目：只改当前发布的内置哨兵，按发布 ID 和 enable_generation 做乐观锁。停用时清掉命中、模式状态和事件游标；从停用到启用、或启用中解除静默时 enable_generation 加 1，on_change 的哨兵提交后另发一条 builtin_activation 消息。', t: ['ontology_sentinel_runtimes', 'ontology_sentinel_matches', 'ontology_sentinel_pattern_states', 'ontology_sentinel_pattern_cursors'] },
   { g: '实例浏览', m: 'GET', p: '/api/ontologies/{id}/object-types/{object_type_id}/aggregates', s: '集合指标', fe: 'instances.getObjectSetAggregates',
     res: 'ObjectSetAggregate[]', err: ['current_release_missing'],
     note: '同参考项目 compute_object_set_aggregates：当前发布快照里、目标为该类型且启用的对象集函数，在当前发布该类型的全部实例上求值（objects 作用域）。参考把 TypeScript 函数交前端引擎计算（client_side=true）；这里不做前端沙箱，TypeScript 函数返回 success=false 和不支持的原因，client_side 恒为 false。', t: ['ontology_versions', 'ontology_object_instances'] },
   { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/sentinels/notifications', s: '站内通知', fe: 'governance.listNotifications',
     req: 'query：release_id、include_history = false、limit = 50', res: 'SentinelNotification[]',
     note: '同参考项目：默认只看当前发布，include_history 时看本体全部；时间倒序。', t: ['ontology_notifications', 'ontology_versions'] },
-  { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/sentinels/cdc-status', s: '变化执行链（CDC）状态', fe: 'governance.getSentinelCdcStatus',
-    req: 'query：release_id、include_history = false', res: 'SentinelCdcStatus', err: ['version_not_found'],
-    note: '同参考项目：默认只统计当前发布的 outbox，旧发布的死信不影响当前健康判断；include_history 时取本体全部事件并附最近 100 条。durable 是各状态条数，last_errors 是最近 20 条带错误的事件。dead 和 retry 都为 0、且开启 Worker 时本进程 Worker 在跑才算 healthy；held、pending、processing、retry 都为 0 才算 quiescent。worker_alive 和 last_error 只反映处理本次请求的进程。', t: ['ontology_cdc_outbox'] },
   { g: '治理推演', m: 'POST', p: '/api/ontologies/{id}/sentinels/run', s: '手动触发哨兵', fe: 'governance.runSentinels',
     res: 'SentinelRunResult', err: ['current_release_missing'],
-    note: '同参考项目：当场评估当前发布里所有启用的哨兵，触发来源记为 manual，返回 evaluated、fired、errors、no_change、no_match、pending、muted 计数和本次的触发记录。仍是边沿语义；动作引起的变化由 CDC Worker 级联评估。', t: ['ontology_sentinel_firings', 'ontology_sentinel_matches', 'ontology_action_logs', 'ontology_cdc_outbox'] },
+    note: '同参考项目：当场评估当前发布里所有启用的哨兵，触发来源记为 manual，返回 evaluated、fired、errors、no_change、no_match、pending、muted 计数和本次的触发记录。仍是边沿语义；提交后，动作引起的变化由 ontology.evaluate 消费者级联评估。', t: ['ontology_sentinel_firings', 'ontology_sentinel_matches', 'ontology_action_logs'] },
   { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/facts/recent', s: '本体事实流', fe: 'governance.listRecentFacts',
     req: 'query：limit = 30、kind、release_id', res: 'RecentFact[]', t: ['ontology_facts', 'ontology_object_instances'] },
   { g: '治理推演', m: 'GET', p: '/api/ontologies/{id}/action-logs', s: '动作执行日志', fe: 'governance.listExecutionLogs',
     req: 'query：limit = 200', res: 'ActionExecutionLog[]', t: ['ontology_action_logs'] },
   { g: '治理推演', m: 'POST', p: '/api/ontologies/{id}/action-logs/{log_id}/decision', s: '审批裁决（工作区管理员）', fe: 'governance.decide',
     req: 'DecidePayload', res: 'DecideResult', err: ['ontology_permission_denied', 'action_log_not_found', 'decision_already_made', 'release_context_changed'],
-    note: '步骤见「主流程 · 动作执行与审批」。', t: ['ontology_action_logs', 'ontology_facts', 'ontology_object_instances', 'ontology_sentinel_matches', 'ontology_cdc_outbox'] },
+    note: '步骤见「主流程 · 动作执行与审批」。', t: ['ontology_action_logs', 'ontology_facts', 'ontology_object_instances', 'ontology_sentinel_matches'] },
 
   // 图谱运行
   { g: '图谱运行', m: 'POST', p: '/api/ontologies/{id}/actions/{action_id}/run', s: '执行动作', fe: 'editor.runAction',
     req: 'RunActionPayload', res: 'ActionExecutionLog', err: ['current_release_missing', 'action_not_found', 'instance_not_found'],
-    t: ['ontology_action_logs', 'ontology_action_runtimes', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts', 'ontology_cdc_outbox'] },
+    t: ['ontology_action_logs', 'ontology_action_runtimes', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts'] },
   { g: '图谱运行', m: 'POST', p: '/api/ontologies/{id}/functions/{function_id}/test', s: '测试函数', fe: 'editor.testFunction',
     req: 'TestFunctionPayload', res: 'FunctionExecutionResult', err: ['function_not_found'],
     note: '在当前发布上求值，未发布时用最新草稿。只支持 expression；TypeScript 函数返回 success = false。', t: ['ontology_versions', 'ontology_object_instances'] },
@@ -1628,11 +1583,11 @@ const APIS = [
     res: 'Pipeline[]', t: ['pipelines', 'datasets'] },
   { g: '数据资产', m: 'POST', p: '/api/datasets', s: '上传文件建数据集', fe: '—', isNew: true,
     req: 'multipart：file（csv / xlsx / json）、name、kind（只收 raw）、primary_key', res: 'DatasetOverviewItem', err: ['validation_failed'],
-    note: '解析文件并推断列类型，内容转成 Parquet 写进 data_blob，同一事务写 version_published 事件。成品数据集只由数据任务入湖产生，见 docs/data-integration-design.html 的 D4。',
-    t: ['datasets', 'dataset_versions', 'dataset_version_events'] },
+    note: '解析文件并推断列类型，内容转成 Parquet 写进 data_blob，提交后通过 dataset.version_changed 派发 version_published 事件。成品数据集只由数据任务入湖产生，见 docs/data-integration-design.html 的 D4。',
+    t: ['datasets', 'dataset_versions'] },
   { g: '数据资产', m: 'POST', p: '/api/curated/reviews/{review_id}/approve', s: '批准成品数据集版本', fe: '—', isNew: true,
     res: 'ReviewDecision', err: ['review_not_found', 'review_already_decided', 'review_version_stale'],
-    note: 'review_id 即版本 ID。审核通过时，同一事务写入行级修正与 review_approved 事件，由 Worker 为开启了 auto_apply_on_review 的映射执行灌入。完整审核流程见 docs/data-integration-design.html 的 D2。', t: ['dataset_versions', 'dataset_review_edits', 'dataset_version_events'] },
+    note: 'review_id 即版本 ID。审核通过时写入行级修正，提交后通过 dataset.version_changed 派发 review_approved 事件。消费者为开启了 auto_apply_on_review 的映射执行灌入。完整审核流程见 docs/data-integration-design.html 的 D2。', t: ['dataset_versions', 'dataset_review_edits'] },
 ];
 
 const ERRORS = [

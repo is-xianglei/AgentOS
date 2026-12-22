@@ -8,6 +8,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -78,7 +79,7 @@ class CuratedService:
     # -------------------------------------------------------------- 查找
 
     async def require(
-        self, workspace_id: int, dataset_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, dataset_id: UUID, *, for_update: bool = False
     ) -> DatasetRecord:
         dataset = await self.repo.get(workspace_id, dataset_id, for_update=for_update)
         if dataset is None or dataset.kind != "curated":
@@ -86,13 +87,15 @@ class CuratedService:
         return dataset
 
     async def items(
-        self, workspace_id: int, *, pipeline: str = "", status: str = "", task_id: int | None = None
+        self, workspace_id: UUID, *, pipeline: str = "", status: str = "", task_id: UUID | None = None
     ) -> list[CuratedDataset]:
         """task_id 优先于 pipeline：按任务挂接的流水线筛选，任务不存在时结果为空（同参考）。"""
         items = await self.datasets.curated(workspace_id)
         if task_id is not None:
             task = await TaskRepository(self.db).get(workspace_id, task_id)
-            target_id = task.pipeline_id if task is not None else -1
+            if task is None:
+                return []
+            target_id = task.pipeline_id
             items = [item for item in items if item.producer_pipeline_id == target_id]
         elif pipeline:
             pipelines = await self.repo.pipelines(workspace_id)
@@ -104,10 +107,9 @@ class CuratedService:
                 ),
                 None,
             )
-            target = (
-                match.id if match is not None else (int(pipeline) if pipeline.isdigit() else -1)
-            )
-            items = [item for item in items if item.producer_pipeline_id == target]
+            if match is None:
+                return []
+            items = [item for item in items if item.producer_pipeline_id == match.id]
         if status == "pending_review":
             items = [item for item in items if item.status == "pending_review"]
         elif status == "reviewed":
@@ -116,13 +118,13 @@ class CuratedService:
             items = [item for item in items if item.status == status]
         return items
 
-    async def item(self, workspace_id: int, dataset_id: int) -> CuratedDataset:
+    async def item(self, workspace_id: UUID, dataset_id: UUID) -> CuratedDataset:
         await self.require(workspace_id, dataset_id)
         items = await self.datasets.curated(workspace_id)
         return next(item for item in items if item.id == dataset_id)
 
     async def _review(
-        self, workspace_id: int, review_id: int, *, for_update: bool
+        self, workspace_id: UUID, review_id: UUID, *, for_update: bool
     ) -> tuple[DatasetRecord, DatasetVersionRecord]:
         """加锁顺序：先数据集行，再版本行（同参考）。"""
         version = await self.repo.version_by_id(review_id)
@@ -160,7 +162,7 @@ class CuratedService:
             },
         )
 
-    async def _require_manager(self, workspace_id: int, user_id: int, message: str) -> None:
+    async def _require_manager(self, workspace_id: UUID, user_id: UUID, message: str) -> None:
         if not await self.datasets.is_manager(workspace_id, user_id):
             raise dataset_error("dataset_permission_denied", message)
 
@@ -211,7 +213,7 @@ class CuratedService:
             return {primary_key[0]: key}
         return dict(zip(primary_key, json.loads(key), strict=True))
 
-    async def _edits(self, version_id: int) -> EditMap:
+    async def _edits(self, version_id: UUID) -> EditMap:
         """同一单元格多次保存以最后一条为准。"""
         merged: EditMap = {}
         for record in await self.repo.review_edits(version_id):
@@ -220,7 +222,7 @@ class CuratedService:
 
     # -------------------------------------------------------------- 审核
 
-    async def start_review(self, workspace_id: int, dataset_id: int) -> ReviewStarted:
+    async def start_review(self, workspace_id: UUID, dataset_id: UUID) -> ReviewStarted:
         dataset = await self.require(workspace_id, dataset_id, for_update=True)
         latest = await self.datasets.latest_version(dataset)
         if latest is None:
@@ -241,7 +243,7 @@ class CuratedService:
         return ReviewStarted(review_id=latest.id, status="pending", dataset_version_id=latest.id)
 
     async def review_diff(
-        self, workspace_id: int, dataset_id: int, review_id: int | None, offset: int, limit: int
+        self, workspace_id: UUID, dataset_id: UUID, review_id: UUID | None, offset: int, limit: int
     ) -> CuratedReviewDiff:
         dataset = await self.require(workspace_id, dataset_id)
         _, primary_key = self._context(dataset)
@@ -459,7 +461,7 @@ class CuratedService:
         return row
 
     async def save_edits(
-        self, workspace_id: int, user_id: int, review_id: int, items: Sequence[ReviewEditItem]
+        self, workspace_id: UUID, user_id: UUID, review_id: UUID, items: Sequence[ReviewEditItem]
     ) -> ReviewEditsResult:
         dataset, version = await self._review(workspace_id, review_id, for_update=True)
         self._ensure_pending(version)
@@ -587,7 +589,7 @@ class CuratedService:
         )
 
     async def approve(
-        self, workspace_id: int, user_id: int, review_id: int, notes: str
+        self, workspace_id: UUID, user_id: UUID, review_id: UUID, notes: str
     ) -> ReviewDecision:
         await self._require_manager(workspace_id, user_id, "批准成品数据集需要工作区管理员权限")
         dataset, version = await self._review(workspace_id, review_id, for_update=True)
@@ -600,18 +602,17 @@ class CuratedService:
         version.reviewed_by_user_id = user_id
         version.reviewed_at = utc_now()
         version.review_note = notes.strip() or None
-        # 同一事务写 review_approved 事件，由本体 Worker 为开了审核自动灌入的映射执行灌入。
-        event = await self.datasets._version_event(dataset.id, version.id, "review_approved")
+        event_id = self.datasets.defer_version_event(dataset.id, version.id, "review_approved")
         await self.db.flush()
         return ReviewDecision(
             review_id=version.id,
             status="approved",
             mapping_dispatch=MappingDispatch(
-                status="queued", event_id=event.id, event_status=event.status, durable=True
+                status="queued", event_id=event_id, event_status="pending", durable=True
             ),
         )
 
-    async def reject(self, workspace_id: int, user_id: int, review_id: int, notes: str) -> ReviewDecision:
+    async def reject(self, workspace_id: UUID, user_id: UUID, review_id: UUID, notes: str) -> ReviewDecision:
         await self._require_manager(workspace_id, user_id, "驳回成品数据集需要工作区管理员权限")
         dataset, version = await self._review(workspace_id, review_id, for_update=True)
         self._ensure_pending(version)
@@ -625,7 +626,7 @@ class CuratedService:
 
     # -------------------------------------------------------------- 导出与删除
 
-    async def export_rows(self, workspace_id: int, dataset_id: int) -> tuple[str, list[str], list[Row]]:
+    async def export_rows(self, workspace_id: UUID, dataset_id: UUID) -> tuple[str, list[str], list[Row]]:
         """导出要求最新版本已批准（同参考 require_approved_version）。"""
         dataset = await self.require(workspace_id, dataset_id)
         latest = await self.datasets.latest_version(dataset)
@@ -650,7 +651,7 @@ class CuratedService:
         rows = await lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
         return dataset.name, list(lake_columns), rows
 
-    async def delete(self, workspace_id: int, user_id: int, dataset_id: int) -> DatasetDeleteResult:
+    async def delete(self, workspace_id: UUID, user_id: UUID, dataset_id: UUID) -> DatasetDeleteResult:
         await self._require_manager(workspace_id, user_id, "删除数据集需要管理员权限")
         dataset = await self.require(workspace_id, dataset_id, for_update=True)
         pipelines = [
@@ -675,13 +676,13 @@ class CuratedService:
 
 async def list_curated_page(
     db: AsyncSession,
-    workspace_id: int,
+    workspace_id: UUID,
     pipeline: str,
     status: str,
     page: int,
     page_size: int,
     paginated: bool,
-    task_id: int | None = None,
+    task_id: UUID | None = None,
 ) -> CuratedPage | list[CuratedDataset]:
     items = await CuratedService(db).items(
         workspace_id, pipeline=pipeline, status=status, task_id=task_id
@@ -694,19 +695,19 @@ async def list_curated_page(
     )
 
 
-async def read_curated(db: AsyncSession, workspace_id: int, dataset_id: int) -> CuratedDataset:
+async def read_curated(db: AsyncSession, workspace_id: UUID, dataset_id: UUID) -> CuratedDataset:
     return await CuratedService(db).item(workspace_id, dataset_id)
 
 
-async def start_review(db: AsyncSession, workspace_id: int, dataset_id: int) -> ReviewStarted:
+async def start_review(db: AsyncSession, workspace_id: UUID, dataset_id: UUID) -> ReviewStarted:
     return await CuratedService(db).start_review(workspace_id, dataset_id)
 
 
 async def read_review_diff(
     db: AsyncSession,
-    workspace_id: int,
-    dataset_id: int,
-    review_id: int | None,
+    workspace_id: UUID,
+    dataset_id: UUID,
+    review_id: UUID | None,
     offset: int,
     limit: int,
 ) -> CuratedReviewDiff:
@@ -714,30 +715,30 @@ async def read_review_diff(
 
 
 async def save_review_edits(
-    db: AsyncSession, workspace_id: int, user_id: int, review_id: int, items: list[ReviewEditItem]
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, review_id: UUID, items: list[ReviewEditItem]
 ) -> ReviewEditsResult:
     return await CuratedService(db).save_edits(workspace_id, user_id, review_id, items)
 
 
 async def approve_review(
-    db: AsyncSession, workspace_id: int, user_id: int, review_id: int, notes: str
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, review_id: UUID, notes: str
 ) -> ReviewDecision:
     return await CuratedService(db).approve(workspace_id, user_id, review_id, notes)
 
 
 async def reject_review(
-    db: AsyncSession, workspace_id: int, user_id: int, review_id: int, notes: str
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, review_id: UUID, notes: str
 ) -> ReviewDecision:
     return await CuratedService(db).reject(workspace_id, user_id, review_id, notes)
 
 
 async def read_curated_export(
-    db: AsyncSession, workspace_id: int, dataset_id: int
+    db: AsyncSession, workspace_id: UUID, dataset_id: UUID
 ) -> tuple[str, list[str], list[Row]]:
     return await CuratedService(db).export_rows(workspace_id, dataset_id)
 
 
 async def delete_curated(
-    db: AsyncSession, workspace_id: int, user_id: int, dataset_id: int
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, dataset_id: UUID
 ) -> DatasetDeleteResult:
     return await CuratedService(db).delete(workspace_id, user_id, dataset_id)

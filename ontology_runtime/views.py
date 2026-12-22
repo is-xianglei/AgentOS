@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from ontology_runtime.models import (
     OntologyActionLogRecord,
@@ -63,8 +64,8 @@ def link_row(
 def log_view(
     record: OntologyActionLogRecord,
     *,
-    names: Mapping[int, str],
-    release_numbers: Mapping[int, str],
+    names: Mapping[UUID, str],
+    release_numbers: Mapping[UUID, str],
     type_names: Mapping[str, str] | None = None,
     labels: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -83,14 +84,16 @@ def log_view(
         "duration_ms": record.duration_ms,
         "dry_run": record.dry_run,
         "trigger_source": record.trigger_source,
-        "actor_id": names.get(record.actor_user_id or 0) if record.actor_user_id else None,
-        "decided_by": names.get(record.decided_by_user_id or 0)
+        "actor_id": names.get(record.actor_user_id) if record.actor_user_id else None,
+        "decided_by": names.get(record.decided_by_user_id)
         if record.decided_by_user_id
         else None,
         "decided_at": iso(record.decided_at),
         "decision_reason": record.decision_reason,
         "related_log_id": record.related_log_id,
-        "ontology_version": release_numbers.get(record.release_id or 0),
+        "ontology_version": release_numbers.get(record.release_id)
+        if record.release_id is not None
+        else None,
         "ontology_release_id": record.release_id,
         "pending_approval": record.status == "pending",
         "object_type_name": (type_names or {}).get(str(record.object_type_id)),
@@ -100,7 +103,7 @@ def log_view(
 
 
 def firing_view(
-    record: OntologySentinelFiringRecord, release_numbers: Mapping[int, str]
+    record: OntologySentinelFiringRecord, release_numbers: Mapping[UUID, str]
 ) -> dict[str, Any]:
     return {
         "id": record.id,
@@ -115,14 +118,16 @@ def firing_view(
         "action_results": list(record.action_results or []),
         "error": record.error,
         "duration_ms": record.duration_ms,
-        "ontology_version": release_numbers.get(record.release_id or 0),
+        "ontology_version": release_numbers.get(record.release_id)
+        if record.release_id is not None
+        else None,
         "ontology_release_id": record.release_id,
         "created_at": iso(record.created_at),
     }
 
 
 def notification_view(
-    record: OntologyNotificationRecord, release_numbers: Mapping[int, str]
+    record: OntologyNotificationRecord, release_numbers: Mapping[UUID, str]
 ) -> dict[str, Any]:
     return {
         "id": record.id,
@@ -134,7 +139,9 @@ def notification_view(
         "action_id": str(record.action_id),
         "status": record.status,
         "ontology_release_id": record.release_id,
-        "ontology_version": release_numbers.get(record.release_id or 0),
+        "ontology_version": release_numbers.get(record.release_id)
+        if record.release_id is not None
+        else None,
         "sentinel_id": str(record.sentinel_id) if record.sentinel_id else None,
         "action_log_id": record.action_log_id,
         "created_at": iso(record.created_at),
@@ -143,8 +150,8 @@ def notification_view(
 
 def fact_view(
     record: OntologyFactRecord,
-    names: Mapping[int, str],
-    dataset_versions: Mapping[int, str] | None = None,
+    names: Mapping[UUID, str],
+    dataset_versions: Mapping[UUID, str] | None = None,
 ) -> dict[str, Any]:
     """dataset_versions：来源数据版本 ID → 「数据集名 vN」，查不到（数据集已删）时为 None。"""
     version_id = record.source_dataset_version_id
@@ -157,7 +164,7 @@ def fact_view(
         "present": record.present,
         "kind": record.kind,
         "source": record.source,
-        "actor_id": names.get(record.actor_user_id or 0) if record.actor_user_id else None,
+        "actor_id": names.get(record.actor_user_id) if record.actor_user_id else None,
         "caused_by": record.caused_by,
         "supersedes_id": record.supersedes_id,
         "derived_from": list(record.derived_from or []),

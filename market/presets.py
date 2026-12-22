@@ -9,6 +9,7 @@
 import logging
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,7 +46,7 @@ class PresetSyncOutcome:
 
     kind: str
     official_key: str | None
-    listing_id: int
+    listing_id: UUID
     version_number: int | None
     action: str
 

@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 from fastapi import Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -15,9 +16,10 @@ from core.errors import AgentException, DatabaseTimeoutError, error_payload
 
 
 async def agent_error_handler(request: Request, exc: AgentException) -> JSONResponse:
+    payload = error_payload(request, exc.message, exc.details, exc.error_code)
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_payload(request, exc.message, exc.details, exc.error_code),
+        content=jsonable_encoder(payload),
     )
 
 
@@ -25,7 +27,12 @@ async def database_timeout_handler(request: Request, exc: DatabaseTimeoutError) 
     """数据库时限或锁冲突：事务已回滚，返回 503 与可展示的中文消息，详情只有原因。"""
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_payload(request, exc.message, exc.details),
+        content=error_payload(
+            request,
+            exc.message,
+            exc.details,
+            error_code="DATABASE_TIMEOUT",
+        ),
     )
 
 
@@ -43,6 +50,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
             request,
             "参数校验失败",
             {"errors": safe_errors},
+            error_code="REQUEST_VALIDATION_FAILED",
         ),
     )
 

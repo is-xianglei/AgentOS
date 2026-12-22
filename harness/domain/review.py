@@ -6,6 +6,7 @@
 
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, get_args
+from uuid import UUID
 
 from core.errors import AgentException
 from harness.domain.budget import ToolCallBudget
@@ -169,11 +170,11 @@ class ReviewRequest:
     policies 是本回合按名查策略的策略全集（不按可见集裁剪）；为 None 时审核员用构造时注入的平台工具集。
     """
 
-    session_id: int
+    session_id: UUID
     profile: ToolProfile
     agent_type: str
     budget: ToolCallBudget
-    workspace_id: int | None = None
+    workspace_id: UUID | None = None
     allowed_skill_names: frozenset[str] | None = None
     plan_content: str | None = None
     tools: ToolInputValidator | None = None

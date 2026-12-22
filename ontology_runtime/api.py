@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, date, datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
@@ -26,7 +27,7 @@ Direction = Literal["both", "outgoing", "incoming"]
 
 
 class AdoptLegacyRequest(BaseModel):
-    expected_release_id: int
+    expected_release_id: UUID
     expected_object_instances: int = Field(ge=0)
     expected_link_instances: int = Field(ge=0)
 
@@ -34,7 +35,7 @@ class AdoptLegacyRequest(BaseModel):
 class DecideRequest(BaseModel):
     decision: Literal["approved", "rejected"]
     reason: str | None = Field(default=None, max_length=2000)
-    release_id: int | None = None
+    release_id: UUID | None = None
 
 
 class RunActionRequest(BaseModel):
@@ -56,7 +57,7 @@ class AutonomyRequest(BaseModel):
 class SentinelStateRequest(BaseModel):
     enabled: bool | None = None
     muted: bool | None = None
-    expected_release_id: int
+    expected_release_id: UUID
     expected_generation: int = Field(ge=0)
 
 
@@ -66,7 +67,7 @@ class PathRequest(BaseModel):
     direction: Direction = "both"
     max_depth: int = Field(default=5, ge=1, le=6)
     max_paths: int = Field(default=3, ge=1, le=5)
-    release_id: int | None = None
+    release_id: UUID | None = None
 
 
 class ImpactRequest(BaseModel):
@@ -75,7 +76,7 @@ class ImpactRequest(BaseModel):
     proposed_value: Any = None
     direction: Direction = "both"
     max_depth: int = Field(default=3, ge=1, le=6)
-    release_id: int | None = None
+    release_id: UUID | None = None
 
 
 class AskRequest(BaseModel):
@@ -105,7 +106,7 @@ def _filters(raw: str | None) -> dict[str, list[Any]]:
 
 @router.get("/{ontology_id}/overview", summary="当前发布总览", response_model=ApiResponse[Json])
 async def overview(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -121,7 +122,7 @@ async def overview(
 
 @router.get("/{ontology_id}/runtime-summary", summary="运行汇总", response_model=ApiResponse[Json])
 async def runtime_summary(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     start: date = Query(),
@@ -144,7 +145,7 @@ async def runtime_summary(
     "/{ontology_id}/instances/catalog", summary="实例目录", response_model=ApiResponse[Json]
 )
 async def catalog(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -162,7 +163,7 @@ async def catalog(
     "/{ontology_id}/instances/objects", summary="对象实例分页", response_model=ApiResponse[Json]
 )
 async def list_objects(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     object_type_id: str = Query(max_length=64),
@@ -191,7 +192,7 @@ async def list_objects(
     "/{ontology_id}/instances/links", summary="关系实例分页", response_model=ApiResponse[Json]
 )
 async def list_links(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     link_type_id: str = Query(max_length=64),
@@ -218,7 +219,7 @@ async def list_links(
     "/{ontology_id}/instances/stats", summary="类型数据画像", response_model=ApiResponse[Json]
 )
 async def instance_stats(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     object_type_id: str | None = Query(default=None, max_length=64),
@@ -237,7 +238,7 @@ async def instance_stats(
     response_model=ApiResponse[list[Json]],
 )
 async def instance_facts(
-    ontology_id: int,
+    ontology_id: UUID,
     instance_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -264,7 +265,7 @@ async def instance_facts(
     response_model=ApiResponse[Json],
 )
 async def instance_as_of(
-    ontology_id: int,
+    ontology_id: UUID,
     instance_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -284,7 +285,7 @@ async def instance_as_of(
     response_model=ApiResponse[Json],
 )
 async def adopt_legacy(
-    ontology_id: int,
+    ontology_id: UUID,
     payload: AdoptLegacyRequest,
     request: Request,
     current_user: CurrentUser,
@@ -314,7 +315,7 @@ async def adopt_legacy(
 )
 async def apply_mapping(
     db: DatabaseSession,
-    ontology_id: int,
+    ontology_id: UUID,
     mapping_id: str,
     request: Request,
     current_user: CurrentUser,
@@ -333,10 +334,10 @@ async def apply_mapping(
     "/{ontology_id}/pending-actions", summary="待审批动作", response_model=ApiResponse[list[Json]]
 )
 async def pending_actions(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None),
+    release_id: UUID | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     data = await cached(
@@ -352,10 +353,10 @@ async def pending_actions(
     "/{ontology_id}/autonomy", summary="自治等级与建议", response_model=ApiResponse[list[Json]]
 )
 async def autonomy(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None),
+    release_id: UUID | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     return ok(
@@ -368,10 +369,10 @@ async def autonomy(
     "/{ontology_id}/sentinels", summary="当前发布的哨兵", response_model=ApiResponse[list[Json]]
 )
 async def sentinels(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None),
+    release_id: UUID | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     return ok(
@@ -386,7 +387,7 @@ async def sentinels(
     response_model=ApiResponse[list[Json]],
 )
 async def object_set_aggregates(
-    ontology_id: int,
+    ontology_id: UUID,
     object_type_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -406,10 +407,10 @@ async def object_set_aggregates(
     response_model=ApiResponse[list[Json]],
 )
 async def sentinel_notifications(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None),
+    release_id: UUID | None = Query(default=None),
     include_history: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=500),
     *, db: DatabaseSession,
@@ -427,31 +428,12 @@ async def sentinel_notifications(
     )
 
 
-@router.get(
-    "/{ontology_id}/sentinels/cdc-status",
-    summary="变化执行链（CDC）状态",
-    response_model=ApiResponse[Json],
-)
-async def sentinel_cdc_status(
-    db: DatabaseSession,
-    ontology_id: int,
-    request: Request,
-    workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None),
-    include_history: bool = Query(default=False),
-):
-    data = await runtime_actions.cdc_status(
-        db, workspace_id, ontology_id, release_id, include_history
-    )
-    return ok(data, request)
-
-
 @router.post(
     "/{ontology_id}/sentinels/run", summary="手动触发哨兵", response_model=ApiResponse[Json]
 )
 async def run_sentinels(
     db: DatabaseSession,
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
 ):
@@ -465,7 +447,7 @@ async def run_sentinels(
 )
 async def set_sentinel_state(
     db: DatabaseSession,
-    ontology_id: int,
+    ontology_id: UUID,
     sentinel_id: str,
     payload: SentinelStateRequest,
     request: Request,
@@ -489,10 +471,10 @@ async def set_sentinel_state(
     response_model=ApiResponse[list[Json]],
 )
 async def sentinel_firings(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None),
+    release_id: UUID | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     *, db: DatabaseSession,
 ):
@@ -508,12 +490,12 @@ async def sentinel_firings(
     "/{ontology_id}/facts/recent", summary="本体事实流", response_model=ApiResponse[list[Json]]
 )
 async def recent_facts(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=30, ge=1, le=200),
     kind: str | None = Query(default=None, max_length=16),
-    release_id: int | None = Query(default=None),
+    release_id: UUID | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     data = await governance_scripts.read_recent_facts(
@@ -526,7 +508,7 @@ async def recent_facts(
     "/{ontology_id}/action-logs", summary="动作执行日志", response_model=ApiResponse[list[Json]]
 )
 async def action_logs(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=500),
@@ -545,8 +527,8 @@ async def action_logs(
 )
 async def decide(
     db: DatabaseSession,
-    ontology_id: int,
-    log_id: int,
+    ontology_id: UUID,
+    log_id: UUID,
     payload: DecideRequest,
     request: Request,
     current_user: CurrentUser,
@@ -572,7 +554,7 @@ async def decide(
 )
 async def run_action(
     db: DatabaseSession,
-    ontology_id: int,
+    ontology_id: UUID,
     action_id: str,
     payload: RunActionRequest,
     request: Request,
@@ -597,7 +579,7 @@ async def run_action(
     response_model=ApiResponse[Json],
 )
 async def test_function(
-    ontology_id: int,
+    ontology_id: UUID,
     function_id: str,
     payload: TestFunctionRequest,
     request: Request,
@@ -622,7 +604,7 @@ async def test_function(
     response_model=ApiResponse[Json],
 )
 async def set_autonomy(
-    ontology_id: int,
+    ontology_id: UUID,
     action_id: str,
     payload: AutonomyRequest,
     request: Request,
@@ -647,14 +629,15 @@ async def set_autonomy(
 
 @router.get("/{ontology_id}/graph", summary="本体图", response_model=ApiResponse[Json])
 async def graph(
-    ontology_id: int,
+    db: DatabaseSession,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=2000),
     label_filter: str | None = Query(default=None, max_length=200),
 ):
     return ok(
-        await graph_actions.graph(workspace_id, ontology_id, limit, label_filter), request
+        await graph_actions.graph(db, workspace_id, ontology_id, limit, label_filter), request
     )
 
 
@@ -662,56 +645,60 @@ async def graph(
     "/{ontology_id}/graph/neighbors/{node_id}", summary="节点邻居", response_model=ApiResponse[Json]
 )
 async def graph_neighbors(
-    ontology_id: int,
+    db: DatabaseSession,
+    ontology_id: UUID,
     node_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     depth: int = Query(default=1, ge=1, le=5),
 ):
     return ok(
-        await graph_actions.neighbors(workspace_id, ontology_id, node_id, depth), request
+        await graph_actions.neighbors(db, workspace_id, ontology_id, node_id, depth), request
     )
 
 
 @router.get("/{ontology_id}/graph/path", summary="两节点最短路径", response_model=ApiResponse[Json])
 async def graph_path(
-    ontology_id: int,
+    db: DatabaseSession,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     src: str = Query(max_length=200),
     tgt: str = Query(max_length=200),
 ):
-    return ok(await graph_actions.shortest_path(workspace_id, ontology_id, src, tgt), request)
+    return ok(await graph_actions.shortest_path(db, workspace_id, ontology_id, src, tgt), request)
 
 
 @router.get(
     "/{ontology_id}/graph/degree/{node_id}", summary="节点度数", response_model=ApiResponse[Json]
 )
 async def graph_degree(
-    ontology_id: int,
+    db: DatabaseSession,
+    ontology_id: UUID,
     node_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await graph_actions.degree(workspace_id, ontology_id, node_id), request)
+    return ok(await graph_actions.degree(db, workspace_id, ontology_id, node_id), request)
 
 
 @router.get(
     "/{ontology_id}/graph/top-nodes", summary="连接最多的节点", response_model=ApiResponse[Json]
 )
 async def graph_top_nodes(
-    ontology_id: int,
+    db: DatabaseSession,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=10, ge=1, le=100),
 ):
-    return ok(await graph_actions.top_nodes(workspace_id, ontology_id, limit), request)
+    return ok(await graph_actions.top_nodes(db, workspace_id, ontology_id, limit), request)
 
 
 @router.post("/{ontology_id}/graph/ask", summary="自然语言查询", response_model=ApiResponse[Json])
 async def graph_ask(
     db: DatabaseSession,
-    ontology_id: int,
+    ontology_id: UUID,
     payload: AskRequest,
     request: Request,
     current_user: CurrentUser,
@@ -729,14 +716,15 @@ async def graph_ask(
     response_model=ApiResponse[Json],
 )
 async def graph_cypher(
-    ontology_id: int,
+    db: DatabaseSession,
+    ontology_id: UUID,
     payload: CypherRequest,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
     data = await graph_actions.cypher(
-        workspace_id, ontology_id, current_user.id, payload.query, payload.params
+        db, workspace_id, ontology_id, current_user.id, payload.query, payload.params
     )
     return ok(data, request)
 
@@ -748,7 +736,7 @@ async def graph_cypher(
 )
 async def graph_sync(
     db: DatabaseSession,
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -794,9 +782,9 @@ async def network_graph(
     *, db: DatabaseSession,
 ):
     try:
-        ids = [int(item) for item in ontology_ids.split(",") if item.strip()]
+        ids = [UUID(item.strip()) for item in ontology_ids.split(",") if item.strip()]
     except ValueError as exc:
-        raise ontology_error("validation_failed", "ontology_ids 必须是逗号分隔的整数") from exc
+        raise ontology_error("validation_failed", "ontology_ids 必须是逗号分隔的 UUID") from exc
     data = await network_scripts.read_network_graph(
         db,
         workspace_id,
@@ -813,11 +801,11 @@ async def network_graph(
     "/{ontology_id}/instances/{instance_id}", summary="实例详情", response_model=ApiResponse[Json]
 )
 async def network_instance(
-    ontology_id: int,
+    ontology_id: UUID,
     instance_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None, description="建图时所用发布；不是当前发布时 409"),
+    release_id: UUID | None = Query(default=None, description="建图时所用发布；不是当前发布时 409"),
     *, db: DatabaseSession,
 ):
     return ok(
@@ -834,7 +822,7 @@ async def network_instance(
 
 @network_router.post("/{ontology_id}/paths", summary="路径查找", response_model=ApiResponse[Json])
 async def network_paths(
-    ontology_id: int,
+    ontology_id: UUID,
     payload: PathRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -858,7 +846,7 @@ async def network_paths(
     "/{ontology_id}/impact", summary="变更影响分析", response_model=ApiResponse[Json]
 )
 async def network_impact(
-    ontology_id: int,
+    ontology_id: UUID,
     payload: ImpactRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,

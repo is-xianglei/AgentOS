@@ -12,6 +12,7 @@ content 形状（字符串、块数组、字典），经各类型的 ``to_conten
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
 from core.errors import AgentException
 
@@ -165,7 +166,7 @@ def _parse_block(raw: Any) -> AssistantBlock:
 class ArtifactReference:
     """用户消息引用的附件；data 只在调用模型时临时填充，不会落库。"""
 
-    artifact_id: str
+    artifact_id: UUID
     filename: str
     content_type: str
     data: bytes | None = field(default=None, repr=False, compare=False)
@@ -174,7 +175,7 @@ class ArtifactReference:
         """序列化附件引用，不序列化从对象存储临时读取的二进制内容。"""
         return {
             "kind": "artifact",
-            "artifact_id": self.artifact_id,
+            "artifact_id": str(self.artifact_id),
             "filename": self.filename,
             "content_type": self.content_type,
         }
@@ -183,7 +184,7 @@ class ArtifactReference:
     def from_dict(cls, raw: dict[str, Any]) -> ArtifactReference:
         """从中立附件块还原引用。"""
         return cls(
-            artifact_id=raw["artifact_id"],
+            artifact_id=UUID(raw["artifact_id"]),
             filename=raw["filename"],
             content_type=raw["content_type"],
         )
@@ -237,6 +238,8 @@ class UserMessage:
                     raise AgentException.message(
                         "user 附件块缺少必需字段", {"field": str(exc.args[0])}
                     ) from exc
+                except (AttributeError, TypeError, ValueError) as exc:
+                    raise AgentException.message("user 附件块的附件ID无效") from exc
             else:
                 raise AgentException.message(
                     "user 消息块的 kind 未知或缺失", {"kind": kind}

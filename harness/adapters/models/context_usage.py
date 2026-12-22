@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 from typing import Any
+from weakref import WeakValueDictionary
 
 from core.context_usage import ContextCategory, ContextMeasurement
 from harness.app.ports import ModelEventKind, ModelStreamEvent
@@ -21,6 +22,10 @@ _MEASUREMENT_TIMEOUT = 2.0
 _CACHE_TTL = 600.0
 _CACHE_SIZE = 512
 _counts: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
+_count_support: OrderedDict[bytes, tuple[float, bool]] = OrderedDict()
+_count_probes: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, bytes], asyncio.Lock] = (
+    WeakValueDictionary()
+)
 
 
 type RequestBody = dict[str, Any]
@@ -29,9 +34,67 @@ type EncodeInput = Callable[[Context[None]], RequestBody]
 type MeasureContext = Callable[[], Awaitable[ContextMeasurement | None]]
 
 
+class CountEndpointUnsupported(Exception):
+    """供应商明确拒绝精确计数端点。"""
+
+
 def _count_key(endpoint: tuple[str, str | None], request: RequestBody) -> bytes:
     encoded = json.dumps((endpoint, request), separators=(",", ":")).encode()
     return hashlib.sha256(encoded).digest()
+
+
+def _cached_count_support(key: bytes) -> bool | None:
+    cached = _count_support.get(key)
+    if cached is None or cached[0] <= time.monotonic():
+        return None
+    _count_support.move_to_end(key)
+    return cached[1]
+
+
+async def count_with_capability_cache(
+    endpoint: tuple[str, str | None],
+    model_id: str,
+    request: RequestBody,
+    count: CountTokens,
+) -> int | None:
+    """短期记录明确的端点能力，其他计数失败交给调用方降级。"""
+    key = _count_key(endpoint, {"model": model_id})
+
+    async def query() -> int | None:
+        try:
+            tokens = await count(request)
+        except CountEndpointUnsupported:
+            supported = False
+            tokens = None
+        else:
+            if type(tokens) is not int or tokens < 0:
+                return None
+            supported = True
+        _count_support[key] = time.monotonic() + _CACHE_TTL, supported
+        _count_support.move_to_end(key)
+        if len(_count_support) > _CACHE_SIZE:
+            _count_support.popitem(last=False)
+        return tokens
+
+    supported = _cached_count_support(key)
+    if supported is False:
+        return None
+    if supported is True:
+        return await query()
+
+    # 总量与基线可并行计算，首次只发一个请求确认端点支持计数。
+    probe_key = (asyncio.get_running_loop(), key)
+    lock = _count_probes.get(probe_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _count_probes[probe_key] = lock
+    async with lock:
+        supported = _cached_count_support(key)
+        if supported is False:
+            return None
+        if supported is None:
+            return await query()
+    return await query()
 
 
 def _read_cached_count(key: bytes) -> int | None:

@@ -1,11 +1,13 @@
 """本体建模域的持久化：领域、本体、版本节点、试跑及试跑投影。"""
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import Integer, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import aliased, load_only
 
 from ontology.models import (
     OntologyDomainRecord,
@@ -47,7 +49,7 @@ class OntologyRepository:
     # -------------------------------------------------------------- 领域
 
     async def find_domain(
-        self, workspace_id: int, name: str, *, for_share: bool = False
+        self, workspace_id: UUID, name: str, *, for_share: bool = False
     ) -> OntologyDomainRecord | None:
         """按名称找领域。for_share 加共享锁：引用它的本体提交前，删除领域要等着（见 delete_domain）。"""
         stmt = select(OntologyDomainRecord).where(
@@ -59,7 +61,7 @@ class OntologyRepository:
         return (await self.db.scalars(stmt)).first()
 
     async def get_domain(
-        self, workspace_id: int, domain_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, domain_id: UUID, *, for_update: bool = False
     ) -> OntologyDomainRecord | None:
         stmt = select(OntologyDomainRecord).where(
             OntologyDomainRecord.workspace_id == workspace_id,
@@ -70,7 +72,7 @@ class OntologyRepository:
         return (await self.db.scalars(stmt)).first()
 
     async def create_domain(
-        self, workspace_id: int, name: str, actor_user_id: int | None, description: str = ""
+        self, workspace_id: UUID, name: str, actor_user_id: UUID | None, description: str = ""
     ) -> OntologyDomainRecord:
         record = OntologyDomainRecord(
             workspace_id=workspace_id,
@@ -82,7 +84,7 @@ class OntologyRepository:
         await self.db.flush()
         return record
 
-    async def list_domains(self, workspace_id: int, search: str | None) -> list[OntologyDomainRecord]:
+    async def list_domains(self, workspace_id: UUID, search: str | None) -> list[OntologyDomainRecord]:
         stmt = select(OntologyDomainRecord).where(OntologyDomainRecord.workspace_id == workspace_id)
         if search:
             pattern = f"%{search}%"
@@ -92,7 +94,7 @@ class OntologyRepository:
             )
         return list(await self.db.scalars(stmt.order_by(OntologyDomainRecord.name)))
 
-    async def domain_names(self, domain_ids: Sequence[int]) -> dict[int, str]:
+    async def domain_names(self, domain_ids: Sequence[UUID]) -> dict[UUID, str]:
         if not domain_ids:
             return {}
         stmt = (
@@ -105,23 +107,23 @@ class OntologyRepository:
     # -------------------------------------------------------------- 本体
 
     async def get(
-        self, workspace_id: int, ontology_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, ontology_id: UUID, *, for_update: bool = False
     ) -> OntologyRecord | None:
         stmt = select(OntologyRecord).where(
             OntologyRecord.id == ontology_id, OntologyRecord.workspace_id == workspace_id
         )
         if for_update:
             # 只改普通列：对行取 FOR NO KEY UPDATE，不挡子表的外键检查。
-            stmt = stmt.with_for_update(key_share=True)
+            stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def get_by_id(self, ontology_id: int, *, for_update: bool = False) -> OntologyRecord | None:
+    async def get_by_id(self, ontology_id: UUID, *, for_update: bool = False) -> OntologyRecord | None:
         stmt = select(OntologyRecord).where(OntologyRecord.id == ontology_id)
         if for_update:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def name_taken(self, workspace_id: int, name: str, except_id: int | None = None) -> bool:
+    async def name_taken(self, workspace_id: UUID, name: str, except_id: UUID | None = None) -> bool:
         stmt = select(OntologyRecord.id).where(
             OntologyRecord.workspace_id == workspace_id, OntologyRecord.name == name
         )
@@ -131,10 +133,10 @@ class OntologyRepository:
 
     async def list_page(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         name: str | None,
-        domain_id: int | None,
+        domain_id: UUID | None,
         offset: int,
         limit: int,
     ) -> tuple[list[OntologyRecord], int]:
@@ -152,17 +154,17 @@ class OntologyRepository:
         )
         return list(rows), int(total)
 
-    async def list_all(self, workspace_id: int) -> list[OntologyRecord]:
+    async def list_all(self, workspace_id: UUID) -> list[OntologyRecord]:
         stmt = select(OntologyRecord).where(OntologyRecord.workspace_id == workspace_id)
         return list(await self.db.scalars(stmt.order_by(OntologyRecord.id)))
 
-    async def list_by_ids(self, ontology_ids: Sequence[int] | set[int]) -> list[OntologyRecord]:
+    async def list_by_ids(self, ontology_ids: Sequence[UUID] | set[UUID]) -> list[OntologyRecord]:
         if not ontology_ids:
             return []
         stmt = select(OntologyRecord).where(OntologyRecord.id.in_(set(ontology_ids)))
         return list(await self.db.scalars(stmt))
 
-    async def count_by_domains(self, domain_ids: Sequence[int]) -> dict[int, int]:
+    async def count_by_domains(self, domain_ids: Sequence[UUID]) -> dict[UUID, int]:
         """各领域下未删除的本体数。"""
         if not domain_ids:
             return {}
@@ -173,7 +175,7 @@ class OntologyRepository:
         )
         return {row[0]: int(row[1]) for row in await self.db.execute(stmt)}
 
-    async def touch(self, ontology_id: int) -> None:
+    async def touch(self, ontology_id: UUID) -> None:
         await self.db.execute(
             update(OntologyRecord)
             .where(OntologyRecord.id == ontology_id)
@@ -183,7 +185,7 @@ class OntologyRepository:
     # -------------------------------------------------------------- 版本
 
     async def get_version(
-        self, ontology_id: int, version_id: int, *, for_update: bool = False
+        self, ontology_id: UUID, version_id: UUID, *, for_update: bool = False
     ) -> OntologyVersionRecord | None:
         stmt = select(OntologyVersionRecord).where(
             OntologyVersionRecord.id == version_id,
@@ -195,12 +197,12 @@ class OntologyRepository:
 
     async def release_owners(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
-        release_ids: Sequence[int] | None,
-        ontology_id: int | None,
+        release_ids: Sequence[UUID] | None,
+        ontology_id: UUID | None,
         include_deleted: bool,
-    ) -> dict[int, int]:
+    ) -> dict[UUID, UUID]:
         """按工作区查询发布版 ID 和所属本体 ID，避免读取完整快照。"""
         stmt = (
             select(OntologyVersionRecord.id, OntologyVersionRecord.ontology_id)
@@ -219,18 +221,20 @@ class OntologyRepository:
 
     async def release_details(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
-        release_ids: Sequence[int] | None,
-        ontology_id: int | None,
+        release_ids: Sequence[UUID] | None,
+        ontology_id: UUID | None,
         include_deleted: bool,
-    ) -> dict[int, tuple[int, str]]:
-        """按工作区返回发布版所属本体和版本号，避免读取完整快照。"""
+    ) -> dict[UUID, tuple[UUID, str, str, datetime | None]]:
+        """批量读取发布清单，避免为应用列表加载完整快照。"""
         stmt = (
             select(
                 OntologyVersionRecord.id,
                 OntologyVersionRecord.ontology_id,
                 OntologyVersionRecord.version_number,
+                OntologyRecord.name,
+                OntologyVersionRecord.published_at,
             )
             .join(OntologyRecord, OntologyRecord.id == OntologyVersionRecord.ontology_id)
             .where(
@@ -244,11 +248,44 @@ class OntologyRepository:
         if ontology_id is not None:
             stmt = stmt.where(OntologyVersionRecord.ontology_id == ontology_id)
         return {
-            row.id: (row.ontology_id, row.version_number)
+            row.id: (row.ontology_id, row.version_number, row.name, row.published_at)
             for row in await self.db.execute(stmt)
         }
 
-    async def list_versions_light(self, ontology_id: int) -> list[OntologyVersionRecord]:
+    async def release_contracts(
+        self, workspace_id: UUID, release_ids: Sequence[UUID], *, lock: bool
+    ) -> list[tuple[OntologyVersionRecord, OntologyVersionRecord | None]]:
+        """一次读取固定版与当前可查询的正式投影。发布应用时按本体 ID 顺序锁定指针。"""
+        pinned = OntologyVersionRecord
+        owner = OntologyRecord
+        current = aliased(OntologyVersionRecord)
+        stmt = (
+            select(pinned, current)
+            .options(
+                load_only(pinned.id, pinned.ontology_id, pinned.version_number, pinned.snapshot),
+                load_only(current.id, current.snapshot),
+            )
+            .join(owner, owner.id == pinned.ontology_id)
+            .outerjoin(
+                current,
+                (current.id == owner.current_release_id)
+                & (current.ontology_id == owner.id)
+                & (current.node_kind == "release")
+                & (owner.status == "published")
+                & (owner.projection_status == "ready"),
+            )
+            .where(
+                owner.workspace_id == workspace_id,
+                pinned.node_kind == "release",
+                pinned.id.in_(release_ids),
+            )
+            .order_by(owner.id)
+        )
+        if lock:
+            stmt = stmt.with_for_update(read=True, of=owner)
+        return [(fixed, active) for fixed, active in await self.db.execute(stmt)]
+
+    async def list_versions_light(self, ontology_id: UUID) -> list[OntologyVersionRecord]:
         stmt = (
             select(OntologyVersionRecord)
             .options(load_only(*_LIGHT_VERSION_COLUMNS))
@@ -257,7 +294,7 @@ class OntologyRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def semantic_meta(self, version_ids: Sequence[int]) -> dict[int, tuple[bool, int]]:
+    async def semantic_meta(self, version_ids: Sequence[UUID]) -> dict[UUID, tuple[bool, int]]:
         """每个版本是否有语义层及其修订号，不读整列。"""
         if not version_ids:
             return {}
@@ -272,8 +309,8 @@ class OntologyRepository:
         return {row[0]: (bool(row[1]), int(row[2])) for row in await self.db.execute(stmt)}
 
     async def effective_versions_light(
-        self, ontology_ids: Sequence[int]
-    ) -> dict[int, OntologyVersionRecord]:
+        self, ontology_ids: Sequence[UUID]
+    ) -> dict[UUID, OntologyVersionRecord]:
         """每个本体的「生效版本」：有当前发布取当前发布，否则取最新的草稿。"""
         if not ontology_ids:
             return {}
@@ -282,7 +319,7 @@ class OntologyRepository:
         )
         pointers = {row.id: row.current_release_id for row in await self.db.execute(current)}
         release_ids = [value for value in pointers.values() if value is not None]
-        result: dict[int, OntologyVersionRecord] = {}
+        result: dict[UUID, OntologyVersionRecord] = {}
         if release_ids:
             stmt = (
                 select(OntologyVersionRecord)
@@ -323,7 +360,7 @@ class OntologyRepository:
                 result[record.ontology_id] = record
         return result
 
-    async def version_semantics(self, ontology_id: int) -> list[tuple[int, dict[str, Any]]]:
+    async def version_semantics(self, ontology_id: UUID) -> list[tuple[UUID, dict[str, Any]]]:
         """各版本的语义层（只取 ID 和 semantic，不加载快照），新版本在前。"""
         model = OntologyVersionRecord
         stmt = (
@@ -331,9 +368,9 @@ class OntologyRepository:
             .where(model.ontology_id == ontology_id, model.semantic.is_not(None))
             .order_by(model.id.desc())
         )
-        return [(int(row.id), dict(row.semantic)) for row in await self.db.execute(stmt) if row.semantic]
+        return [(row.id, dict(row.semantic)) for row in await self.db.execute(stmt) if row.semantic]
 
-    async def binding_snapshots(self, workspace_id: int) -> list[tuple[int, str, dict[str, Any]]]:
+    async def binding_snapshots(self, workspace_id: UUID) -> list[tuple[UUID, str, dict[str, Any]]]:
         """工作区内各本体可编辑草稿与当前发布的快照：(本体ID, 本体名, 快照)。"""
         version = OntologyVersionRecord
         ontology = OntologyRecord
@@ -350,10 +387,10 @@ class OntologyRepository:
             .order_by(ontology.id, version.id)
         )
         return [
-            (int(row.id), str(row.name), dict(row.snapshot or {})) for row in await self.db.execute(stmt)
+            (row.id, str(row.name), dict(row.snapshot or {})) for row in await self.db.execute(stmt)
         ]
 
-    async def latest_draft(self, ontology_id: int) -> OntologyVersionRecord | None:
+    async def latest_draft(self, ontology_id: UUID) -> OntologyVersionRecord | None:
         stmt = (
             select(OntologyVersionRecord)
             .where(
@@ -364,7 +401,7 @@ class OntologyRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def used_version_numbers(self, ontology_id: int) -> list[str]:
+    async def used_version_numbers(self, ontology_id: UUID) -> list[str]:
         """含软删除的版本：删掉的草稿编号不复用。"""
         stmt = (
             select(OntologyVersionRecord.version_number)
@@ -373,7 +410,7 @@ class OntologyRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def has_children(self, version_id: int) -> bool:
+    async def has_children(self, version_id: UUID) -> bool:
         stmt = select(OntologyVersionRecord.id).where(
             OntologyVersionRecord.parent_version_id == version_id,
             OntologyVersionRecord.node_kind == "draft",
@@ -386,13 +423,13 @@ class OntologyRepository:
         await self.db.flush()
         return record
 
-    async def all_versions(self, ontology_id: int) -> list[OntologyVersionRecord]:
+    async def all_versions(self, ontology_id: UUID) -> list[OntologyVersionRecord]:
         stmt = select(OntologyVersionRecord).where(OntologyVersionRecord.ontology_id == ontology_id)
         return list(await self.db.scalars(stmt))
 
     # -------------------------------------------------------------- 试跑
 
-    async def latest_trials(self, version_ids: Sequence[int]) -> dict[int, OntologyTrialRunRecord]:
+    async def latest_trials(self, version_ids: Sequence[UUID]) -> dict[UUID, OntologyTrialRunRecord]:
         if not version_ids:
             return {}
         ranked = (
@@ -422,7 +459,7 @@ class OntologyRepository:
         return {record.version_id: record for record in await self.db.scalars(stmt)}
 
     async def get_trial(
-        self, version_id: int, trial_id: int, *, for_update: bool = False
+        self, version_id: UUID, trial_id: UUID, *, for_update: bool = False
     ) -> OntologyTrialRunRecord | None:
         stmt = select(OntologyTrialRunRecord).where(
             OntologyTrialRunRecord.id == trial_id, OntologyTrialRunRecord.version_id == version_id
@@ -431,7 +468,7 @@ class OntologyRepository:
             stmt = stmt.with_for_update()
         return (await self.db.scalars(stmt)).first()
 
-    async def running_trial(self, version_id: int) -> OntologyTrialRunRecord | None:
+    async def running_trial(self, version_id: UUID) -> OntologyTrialRunRecord | None:
         stmt = (
             select(OntologyTrialRunRecord)
             .where(
@@ -448,7 +485,7 @@ class OntologyRepository:
         await self.db.flush()
         return record
 
-    async def delete_trial_projection(self, version_id: int, *, keep_trial_id: int | None = None) -> None:
+    async def delete_trial_projection(self, version_id: UUID, *, keep_trial_id: UUID | None = None) -> None:
         """删除某草稿所有试跑的投影行（只保留 keep_trial_id 的）。"""
         trial_ids = select(OntologyTrialRunRecord.id).where(
             OntologyTrialRunRecord.version_id == version_id
@@ -476,7 +513,7 @@ class OntologyRepository:
             await self.db.execute(OntologyTrialLinkRecord.__table__.insert(), list(rows))
 
     async def trial_objects(
-        self, trial_id: int, *, limit: int | None = None
+        self, trial_id: UUID, *, limit: int | None = None
     ) -> list[OntologyTrialObjectRecord]:
         stmt = (
             select(OntologyTrialObjectRecord)
@@ -488,7 +525,7 @@ class OntologyRepository:
         return list(await self.db.scalars(stmt))
 
     async def trial_links(
-        self, trial_id: int, *, limit: int | None = None
+        self, trial_id: UUID, *, limit: int | None = None
     ) -> list[OntologyTrialLinkRecord]:
         stmt = (
             select(OntologyTrialLinkRecord)
@@ -499,7 +536,7 @@ class OntologyRepository:
             stmt = stmt.limit(limit)
         return list(await self.db.scalars(stmt))
 
-    async def trial_counts(self, trial_id: int) -> tuple[int, int]:
+    async def trial_counts(self, trial_id: UUID) -> tuple[int, int]:
         objects = await self.db.scalar(
             select(func.count()).where(OntologyTrialObjectRecord.trial_run_id == trial_id)
         )
@@ -508,7 +545,7 @@ class OntologyRepository:
         )
         return int(objects or 0), int(links or 0)
 
-    async def trial_objects_sample(self, trial_id: int, per_type: int) -> list[OntologyTrialObjectRecord]:
+    async def trial_objects_sample(self, trial_id: UUID, per_type: int) -> list[OntologyTrialObjectRecord]:
         ranked = (
             select(
                 OntologyTrialObjectRecord.id,
@@ -530,7 +567,7 @@ class OntologyRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def trial_links_sample(self, trial_id: int, per_type: int) -> list[OntologyTrialLinkRecord]:
+    async def trial_links_sample(self, trial_id: UUID, per_type: int) -> list[OntologyTrialLinkRecord]:
         ranked = (
             select(
                 OntologyTrialLinkRecord.id,

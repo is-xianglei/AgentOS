@@ -9,6 +9,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from harness.domain.context import Context
 from harness.domain.messages import ArtifactReference, UserMessage
@@ -72,7 +73,7 @@ class Compactor:
         """L2：让模型总结整段历史，并附上历史中引用过的图片供模型识别。"""
         history = json.dumps(list(messages), ensure_ascii=False, default=str)
         artifacts: list[ArtifactReference] = []
-        seen_ids: set[str] = set()
+        seen_ids: set[UUID] = set()
         for message in messages:
             if message.get("role") != "user":
                 continue
@@ -95,7 +96,7 @@ class Compactor:
     ) -> list[dict[str, Any]]:
         """摘要替换历史后保留附件引用，避免压缩后附件失去读取入口。"""
         artifacts = []
-        seen_ids: set[str] = set()
+        seen_ids: set[UUID] = set()
         for message in messages:
             if message.get("role") != "user":
                 continue

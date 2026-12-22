@@ -1,11 +1,13 @@
 """在独立的 Cube 开发沙箱中准备应用，生成与 HMR 隔离的候选预览。"""
 
 import asyncio
+import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from uuid import UUID, uuid4
+from uuid import UUID, uuid7
 
+from application import actions
 from harness.app.sandbox import SandboxConfig
 from harness.app.sandbox_port import SandboxDriver
 from harness.domain.sandbox import (
@@ -27,6 +29,7 @@ MAX_PREVIEW_BYTES = 32 * 1024 * 1024
 type Progress = Callable[[str, SandboxRef | None, UUID | None], Awaitable[None]]
 type LogOutput = Callable[[str, UUID, CommandProgress], Awaitable[None]]
 _LOG_POLL_BYTES = 64 * 1024
+_DIAGNOSTIC_OUTPUT_CHARS = 32_000
 
 # 从沙箱内直连，不向浏览器暴露数据面凭据。镜像已有 python3，探活不依赖项目依赖。
 _PROBE = """\
@@ -46,29 +49,43 @@ finally:
 
 
 class DevelopmentError(Exception):
-    """可向开发者展示的阶段错误，命令输出仅保留在沙箱的命令日志。"""
+    """可向开发者展示的阶段错误及有界命令输出。"""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        phase: str | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.phase = phase
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 async def prepare_development(
     driver: SandboxDriver,
     config: SandboxConfig,
     *,
-    application_id: int,
-    workspace_id: int,
+    application_id: UUID,
+    workspace_id: UUID,
     token: UUID,
     ref: SandboxRef | None,
     command_id: UUID | None,
     source: bytes | None,
     progress: Progress,
+    version_id: UUID,
+    sdk_version: str,
+    sdk_hash: str,
     offline: bool | None = None,
     log_output: LogOutput | None = None,
 ) -> bytes:
-    """优先复用当前修订的沙箱。仅在确认丢失时重建，连接超时不能视为丢失。"""
+    """优先复用当前版本的沙箱。仅在确认丢失时重建，连接超时不能视为丢失。"""
     capabilities = driver.capabilities
     if driver.name != "cube" or not capabilities.isolated or not capabilities.user_switch:
         raise DevelopmentError("sandbox_unsupported", "应用开发需要支持用户隔离的 Cube 沙箱")
@@ -93,6 +110,7 @@ async def prepare_development(
     labels = {
         "agentos-application-deployment": config.deployment_tag,
         "agentos-application": str(application_id),
+        "agentos-application-version": str(version_id),
         "agentos-workspace": str(workspace_id),
         "agentos-creation-token": str(token),
     }
@@ -107,19 +125,40 @@ async def prepare_development(
             logger.exception("释放未登记的开发沙箱失败，应用 ID=%s", application_id)
         raise
 
+    sdk = await asyncio.to_thread(actions.sdk_archive, sdk_version)
+    if hashlib.sha256(sdk).hexdigest() != sdk_hash:
+        raise DevelopmentError("sdk_mismatch", "运行 SDK 与模板发布版不匹配")
+    files = [
+        FileWrite(
+            "/workspace/application.py", (actions.TEMPLATE_ROOT / "application.py").read_bytes()
+        ),
+        FileWrite("/workspace/runtime-sdk.zip", sdk),
+    ]
     if source is not None:
-        files = [FileWrite("/workspace/source.zip", source)]
-        await driver.write_files(ref, files, run_as=None)
+        files.append(FileWrite("/workspace/source.zip", source))
+    await driver.write_files(ref, files, run_as=None)
     # 管理身份只在全新镜像上初始化目录和权限，后续所有项目命令均降权。
     result = await driver.exec(
         ref,
-        ["/usr/local/bin/agentos-application-prepare"],
+        [
+            "python3",
+            "-I",
+            "/workspace/application.py",
+            "prepare",
+            str(application_id),
+            str(version_id),
+            sdk_version,
+        ],
         run_as=None,
         cwd="/workspace",
         deadline_seconds=config.exec_timeout_seconds,
     )
     if result.exit_code != 0:
-        raise DevelopmentError("initialization_failed", "应用源码初始化失败，请检查模板与受保护文件")
+        raise DevelopmentError(
+            "initialization_failed",
+            "应用源码初始化失败，请检查模板与受保护文件",
+            phase="initializing",
+        )
     return await _build_preview(
         driver,
         config,
@@ -143,7 +182,7 @@ async def _run_step(
 ) -> None:
     """用命令助手限制构建时长和日志大小，避免把项目的任意输出完整载入后端。"""
     spec = CommandSpec(
-        command_id=uuid4(),
+        command_id=uuid7(),
         script=script,
         cwd=APPLICATION_DIRECTORY,
         run_as=SandboxUser.AGENT,
@@ -153,24 +192,39 @@ async def _run_step(
     deadline = time.monotonic() + spec.timeout_seconds + config.exec_timeout_seconds
     interval = 0.2
     status: CommandProgress | None = None
+    stdout = ""
+    stderr = ""
     while time.monotonic() < deadline:
+        # 终态也可能有一整页未读输出。只补取一次尾部，由游标统计跳过的字节。
+        fetch_tail = status is not None and status.state.terminal
         status = await driver.poll_command(
             ref,
             spec.command_id,
             status.cursor if status is not None else OutputCursor(),
             max_bytes=_LOG_POLL_BYTES,
-            tail=False,
+            tail=fetch_tail,
         )
-        if log_output is not None and (status.stdout or status.stderr):
+        if log_output is not None and (status.stdout or status.stderr or status.omitted_bytes):
             await log_output(phase, spec.command_id, status)
+        separator = "\n" if status.omitted_bytes else ""
+        stdout = (stdout + separator + status.stdout)[-_DIAGNOSTIC_OUTPUT_CHARS:]
+        stderr = (stderr + separator + status.stderr)[-_DIAGNOSTIC_OUTPUT_CHARS:]
         if status.state.terminal:
-            break
+            if fetch_tail or not status.remaining_bytes:
+                break
+            continue
         await asyncio.sleep(interval)
         interval = min(interval * 2, 2.0)
     if status and status.state == CommandState.EXITED and status.exit_code == 0:
         return
     logger.warning("应用开发命令失败，阶段错误码=%s，命令 ID=%s", error_code, spec.command_id)
-    raise DevelopmentError(error_code, message)
+    raise DevelopmentError(
+        error_code,
+        message,
+        phase=phase,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 async def _vite_ready(
@@ -218,16 +272,14 @@ async def _ensure_vite(
 ) -> UUID:
     if command_id is not None:
         await progress("starting_dev_server", ref, command_id)
-        if await _vite_ready(
-            driver, ref, command_id, config.exec_timeout_seconds, log_output
-        ):
+        if await _vite_ready(driver, ref, command_id, config.exec_timeout_seconds, log_output):
             return command_id
         status = await driver.inspect_command(ref, command_id)
         if status is not None and not status.state.terminal:
             await driver.stop_command(ref, command_id, reason="requested")
 
     spec = CommandSpec(
-        command_id=uuid4(),
+        command_id=uuid7(),
         script="deno task dev",
         cwd=APPLICATION_DIRECTORY,
         run_as=SandboxUser.AGENT,
@@ -239,7 +291,22 @@ async def _ensure_vite(
     if status.state.terminal or not await _vite_ready(
         driver, ref, spec.command_id, config.exec_timeout_seconds, log_output
     ):
-        raise DevelopmentError("dev_server_failed", "Vite 开发服务器启动失败")
+        output = await driver.poll_command(
+            ref,
+            spec.command_id,
+            OutputCursor(),
+            max_bytes=_LOG_POLL_BYTES,
+            tail=True,
+        )
+        if status.state.terminal and log_output is not None:
+            await log_output("starting_dev_server", spec.command_id, output)
+        raise DevelopmentError(
+            "dev_server_failed",
+            "Vite 开发服务器启动失败",
+            phase="starting_dev_server",
+            stdout=output.stdout[-_DIAGNOSTIC_OUTPUT_CHARS:],
+            stderr=output.stderr[-_DIAGNOSTIC_OUTPUT_CHARS:],
+        )
     return spec.command_id
 
 
@@ -288,7 +355,7 @@ async def _build_preview(
         deadline_seconds=config.exec_timeout_seconds,
     )
     if cleanup.exit_code != 0:
-        raise DevelopmentError("build_failed", "清理旧构建产物失败")
+        raise DevelopmentError("build_failed", "清理旧构建产物失败", phase="building_frontend")
     await _run_step(
         driver,
         ref,
@@ -304,7 +371,7 @@ async def _build_preview(
         driver,
         ref,
         config,
-        "/usr/local/bin/agentos-application-pack",
+        "python3 -I /workspace/application.py pack",
         "packaging_failed",
         "应用预览打包失败",
         "packaging",

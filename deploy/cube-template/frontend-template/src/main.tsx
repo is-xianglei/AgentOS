@@ -1,3 +1,5 @@
+// 在首屏挂载前接收宿主端口，按需调用 SDK 的页面也能完成握手。
+import { markApplicationPreviewRendered } from '@agentos/application-runtime'
 import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
@@ -28,6 +30,7 @@ function Application() {
 
     // 首屏提交后再通知宿主。挂载异常或 StrictMode 重挂载时取消旧通知。
     const notification = window.setTimeout(() => {
+      markApplicationPreviewRendered()
       reportPreview('agentos:preview-ready')
     }, 0)
     return () => window.clearTimeout(notification)

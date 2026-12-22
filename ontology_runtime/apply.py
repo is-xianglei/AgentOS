@@ -1,13 +1,14 @@
 """从数据集灌入的数据层（docs/ontology-design.html「主流程 · 从数据集灌入」）。
 
 begin_apply 校验并把映射数据源置为 applying（配置了 Neo4j 时把投影置为 projecting 作围栏）→ 动作层读数据、
-算投影 → write_apply 按 instance_key upsert 并补事实，outbox 置 held → 动作层重建 Neo4j → finish_apply
-置 applied / failed、恢复投影状态并释放 held 事件。
+算投影 → write_apply 按 instance_key upsert 并补事实 → 动作层重建 Neo4j → finish_apply
+置 applied / failed、恢复投影状态后评估哨兵。
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,31 +19,67 @@ from ontology.gates import resolve_mapping_target
 from ontology.projection import datasets_for_mappings, link_ids_for_dataset
 from ontology.release import neo4j_configured
 from ontology.service import OntologyService
+from ontology_runtime.models import OntologyMappingSourceRecord
 from ontology_runtime.repository import OntologyRuntimeRepository
 from ontology_runtime.service import ApplyOutcome, OntologyRuntimeService, utc_now
 
 
 @dataclass(frozen=True)
 class ApplyTicket:
-    workspace_id: int
-    ontology_id: int
-    release_id: int
+    workspace_id: UUID
+    ontology_id: UUID
+    release_id: UUID
     mapping_id: str
-    dataset_id: int
-    dataset_version_id: int | None
+    dataset_id: UUID
+    dataset_version_id: UUID | None
     mapping_ids: tuple[str, ...]
-    dataset_ids: tuple[int, ...]
+    dataset_ids: tuple[UUID, ...]
     snapshot: dict[str, Any]
     object_type_ids: tuple[str, ...]
     link_type_ids: tuple[str, ...]
     fenced: bool
 
 
-async def begin_apply(db: AsyncSession, workspace_id: int, ontology_id: int, mapping_id: str) -> ApplyTicket:
+@dataclass(frozen=True)
+class AutoApplyTarget:
+    workspace_id: UUID
+    ontology_id: UUID
+    mapping_id: str
+    release_id: UUID
+    dataset_id: UUID
+    version_id: UUID
+
+
+def _needs_apply(source: OntologyMappingSourceRecord, version_id: UUID, curated: bool) -> bool:
+    if source.mapping_kind != "object":
+        return False
+    if source.status == "applied" and source.applied_dataset_version_id == version_id:
+        return False
+    return source.auto_apply_on_review if curated else source.auto_apply_on_version
+
+
+async def begin_apply(
+    db: AsyncSession,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    mapping_id: str,
+    *,
+    expected: AutoApplyTarget | None = None,
+) -> ApplyTicket | None:
     ontologies = OntologyService(db)
     runtime = OntologyRuntimeRepository(db)
     datasets = DatasetService(db)
-    ontology = await ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+    if expected is None:
+        ontology = await ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+    else:
+        # 发现目标与执行时分属不同事务，等待本体锁期间发布和已灌入版本都可能变化。
+        ontology = await ontologies.find_ontology_by_id(ontology_id, for_update=True)
+        if (
+            ontology is None
+            or ontology.workspace_id != workspace_id
+            or ontology.current_release_id != expected.release_id
+        ):
+            return None
     release = await ontologies.require_release(ontology)
     if ontology.projection_status != "ready":
         raise ontology_error("ontology_projection_not_ready")
@@ -56,14 +93,27 @@ async def begin_apply(db: AsyncSession, workspace_id: int, ontology_id: int, map
     if target is None:
         raise ontology_error("mapping_target_unbound", "映射尚未绑定对象实体，不能灌入")
     sources = await runtime.mapping_sources_for(release.id, mapping_id, for_update=True)
-    dataset_id = mapping.get("curated_dataset_id")
+    dataset_id = snap.parse_snapshot_uuid(mapping.get("curated_dataset_id"))
     if (
         not sources
-        or not isinstance(dataset_id, int)
+        or dataset_id is None
         or not any(item.dataset_id == dataset_id for item in sources)
     ):
         raise ontology_error("mapping_not_in_current_release")
-    dataset = await datasets.get(workspace_id, dataset_id)
+    if expected is not None:
+        if dataset_id != expected.dataset_id:
+            return None
+        dataset = await datasets.get(workspace_id, dataset_id, for_update=True)
+        if dataset.latest_version_id != expected.version_id:
+            return None
+        if not any(
+            source.dataset_id == dataset_id
+            and _needs_apply(source, expected.version_id, dataset.kind == "curated")
+            for source in sources
+        ):
+            return None
+    else:
+        dataset = await datasets.get(workspace_id, dataset_id)
     await datasets.require_reviewed(dataset)
     latest = await datasets.latest_version(dataset)
     link_ids = link_ids_for_dataset(data, dataset_id)
@@ -72,7 +122,7 @@ async def begin_apply(db: AsyncSession, workspace_id: int, ontology_id: int, map
     helpers = {
         str(item.get("id"))
         for item in data["mappings"]
-        if item.get("curated_dataset_id") in endpoint_datasets
+        if snap.parse_snapshot_uuid(item.get("curated_dataset_id")) in endpoint_datasets
     }
     mapping_ids = (mapping_id, *sorted((link_ids | helpers) - {mapping_id}))
     for source in sources:
@@ -117,8 +167,7 @@ async def write_apply(
     ticket: ApplyTicket,
     objects: Sequence[dict[str, Any]],
     links: Sequence[dict[str, Any]],
-    chain_id: str,
-    actor_user_id: int | None,
+    actor_user_id: UUID | None,
 ) -> ApplyOutcome:
     ontologies = OntologyService(db)
     ontology = await ontologies.get_ontology_by_id(ticket.ontology_id, for_update=True)
@@ -138,7 +187,6 @@ async def write_apply(
         links,
         ticket.object_type_ids,
         ticket.link_type_ids,
-        chain_id,
         actor_user_id,
     )
     await _record_link_versions(db, ticket)
@@ -151,7 +199,9 @@ async def _record_link_versions(db: AsyncSession, ticket: ApplyTicket) -> None:
     runtime = OntologyRuntimeRepository(db)
     now = utc_now()
     for link_id in sorted(link_ids_for_dataset(ticket.snapshot, ticket.dataset_id)):
-        for source in await runtime.mapping_sources_for(ticket.release_id, link_id, for_update=True):
+        for source in await runtime.mapping_sources_for(
+            ticket.release_id, link_id, for_update=True
+        ):
             if source.dataset_id != ticket.dataset_id:
                 continue
             source.status = "applied"
@@ -163,7 +213,7 @@ async def _record_link_versions(db: AsyncSession, ticket: ApplyTicket) -> None:
 async def finish_apply(
     db: AsyncSession, ticket: ApplyTicket, error: str | None, projection_error: str | None
 ) -> None:
-    """收尾：映射数据源置 applied / failed，投影围栏恢复；失败时 held 事件也释放，由 Worker 评估已写入的部分。"""
+    """收尾：映射数据源置 applied / failed，投影围栏恢复。"""
     ontologies = OntologyService(db)
     runtime = OntologyRuntimeRepository(db)
     ontology = await ontologies.get_ontology_by_id(ticket.ontology_id, for_update=True)
@@ -180,28 +230,35 @@ async def finish_apply(
             source.status = "applied"
 
 
-async def auto_apply_targets(db: AsyncSession, dataset_id: int, event_type: str) -> list[tuple[int, int, str]]:
-    """数据集版本事件对应的自动灌入目标：(工作区, 本体, 映射)；只看当前发布。"""
+async def auto_apply_targets(
+    db: AsyncSession, dataset_id: UUID, version_id: UUID, event_type: str
+) -> list[AutoApplyTarget]:
+    """发现当前发布下可能需要自动灌入的映射，不持有本体锁。"""
     ontologies = OntologyService(db)
-    dataset = await DatasetService(db).get(None, dataset_id)
-    targets: list[tuple[int, int, str]] = []
-    seen: set[tuple[int, str]] = set()
+    datasets = DatasetService(db)
+    dataset = await datasets.find(None, dataset_id)
+    # 旧消息和重投不能触发新版本的灌入，已删除的数据集也不用重试。
+    if dataset is None or dataset.latest_version_id != version_id:
+        return []
+    curated = dataset.kind == "curated"
+    if curated != (event_type == "review_approved"):
+        return []
+    if curated and await datasets.review_status(dataset) != "approved":
+        return []
+    targets: list[AutoApplyTarget] = []
     for source in await OntologyRuntimeRepository(db).mapping_sources_by_dataset([dataset_id]):
-        if source.mapping_kind != "object":
-            continue
-        wanted = (
-            source.auto_apply_on_review
-            if event_type == "review_approved"
-            else (source.auto_apply_on_version and dataset.kind != "curated")
-        )
-        if not wanted:
+        if not _needs_apply(source, version_id, curated):
             continue
         ontology = await ontologies.find_ontology_by_id(source.ontology_id)
         if ontology is None or ontology.current_release_id != source.release_id:
             continue
-        key = (ontology.id, str(source.mapping_id))
-        if key in seen:
-            continue
-        seen.add(key)
-        targets.append((ontology.workspace_id, ontology.id, str(source.mapping_id)))
+        target = AutoApplyTarget(
+            workspace_id=ontology.workspace_id,
+            ontology_id=ontology.id,
+            mapping_id=str(source.mapping_id),
+            release_id=source.release_id,
+            dataset_id=dataset_id,
+            version_id=version_id,
+        )
+        targets.append(target)
     return targets

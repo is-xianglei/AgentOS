@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
-from core.events import RunEvent
+from core.events import MODEL_ATTEMPT_DISCARDED, RunEvent
 from core.run_events import (
     START_CURSOR,
     STREAM_BLOCK_MS,
@@ -143,6 +143,11 @@ async def _tail(
                 # 跟随决定之后的下一次运行:挂起那次执行的 run_end 晚于决定写出,不是本次跟随的结尾
                 # 决定对应的下一次运行，其 run_end 不代表本次跟随结束。
                 continue
+            if event.get("type") == MODEL_ATTEMPT_DISCARDED:
+                snapshot = event.get("snapshot")
+                if isinstance(snapshot, dict):
+                    yield snapshot
+                continue
             yield event
             if event.get("type") == "run_end":
                 return
@@ -164,9 +169,9 @@ async def follow_execution(
     if handle.input_id is not None:
         yield {
             "type": "input_queued",
-            "session_id": handle.session_id,
+            "session_id": str(handle.session_id),
             "turn_id": str(handle.turn_id),
-            "input_id": handle.input_id,
+            "input_id": str(handle.input_id),
             "client_input_id": handle.client_input_id,
         }
         async for event in _follow_input(
@@ -187,9 +192,9 @@ async def follow_execution(
 
 
 async def _follow_input(
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
-    input_id: int,
+    input_id: UUID,
     client_input_id: str | None,
 ) -> AsyncIterator[dict[str, Any]]:
     """按订阅语义跟随负责这条输入的回合(快照、之后的事件、run_end),直到认领它的回合结束。
@@ -215,9 +220,9 @@ async def _follow_input(
             return
         yield {
             "type": "run_switched",
-            "session_id": session_id,
+            "session_id": str(session_id),
             "turn_id": str(target),
-            "input_id": input_id,
+            "input_id": str(input_id),
             "client_input_id": client_input_id,
             "previous_turn_id": str(current),
         }
@@ -237,7 +242,7 @@ async def subscribe_activation(activation_id: UUID) -> AsyncIterator[dict[str, A
 
 
 async def follow_team_notifications(
-    session_id: int,
+    session_id: UUID,
     after: str | None,
 ) -> AsyncIterator[dict[str, Any]]:
     """跟随会话团队流:从 after 游标之后(缺省从流里现存的第一条)持续推送,每帧带 cursor 供续订。"""

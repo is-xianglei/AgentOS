@@ -76,7 +76,7 @@ class TurnEventAssembler:
     def __init__(
         self,
         origin: Attribution,
-        session_id: int,
+        session_id: UUID,
         *,
         turn_id: UUID | None,
         source_of: Callable[[str], str | None] | None = None,

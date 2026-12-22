@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,20 +20,20 @@ class FileAssetRepository:
         await self.db.flush()
         return record
 
-    async def get(self, asset_id: str, *, for_update: bool = False) -> PipelineFileAssetRecord | None:
+    async def get(self, asset_id: UUID, *, for_update: bool = False) -> PipelineFileAssetRecord | None:
         stmt = select(PipelineFileAssetRecord).where(PipelineFileAssetRecord.id == asset_id)
         if for_update:
             stmt = stmt.with_for_update()
         return (await self.db.scalars(stmt)).first()
 
-    async def by_ids(self, ids: Sequence[str]) -> list[PipelineFileAssetRecord]:
+    async def by_ids(self, ids: Sequence[UUID]) -> list[PipelineFileAssetRecord]:
         if not ids:
             return []
         stmt = select(PipelineFileAssetRecord).where(PipelineFileAssetRecord.id.in_(set(ids)))
         return list(await self.db.scalars(stmt.with_for_update()))
 
     async def by_key(
-        self, pipeline_id: int, invocation_id: str, idempotency_key: str
+        self, pipeline_id: UUID, invocation_id: str, idempotency_key: str
     ) -> PipelineFileAssetRecord | None:
         stmt = select(PipelineFileAssetRecord).where(
             PipelineFileAssetRecord.pipeline_id == pipeline_id,
@@ -48,7 +49,7 @@ class FileAssetRepository:
         return (await self.db.scalars(stmt)).first()
 
     async def ready_in_invocation(
-        self, pipeline_id: int, invocation_id: str
+        self, pipeline_id: UUID, invocation_id: str
     ) -> list[PipelineFileAssetRecord]:
         stmt = select(PipelineFileAssetRecord).where(
             PipelineFileAssetRecord.pipeline_id == pipeline_id,

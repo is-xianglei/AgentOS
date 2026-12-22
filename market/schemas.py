@@ -1,11 +1,11 @@
 """market 域的请求与响应 Schema。"""
 
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
-PositiveId = Annotated[int, Field(gt=0)]
 ListingKind = Literal["agent", "skill"]
 VersionStatus = Literal["pending", "approved", "rejected", "withdrawn"]
 ToolDropReason = Literal["not_found", "disabled", "not_bindable"]
@@ -32,7 +32,7 @@ class MarketCategoryResponse(BaseModel):
 
 class MarketSubmitRequest(BaseModel):
     kind: ListingKind = Field(description="条目类型: agent/skill")
-    source_id: PositiveId = Field(description="要上架的 Agent 或 Skill 的 ID，必须属于当前工作区")
+    source_id: UUID = Field(description="要上架的 Agent 或 Skill 的 ID，必须属于当前工作区")
     category: str = Field(min_length=1, max_length=32, description="分类标识，取值见分类接口")
     release_note: str | None = Field(default=None, description="版本说明")
 
@@ -72,20 +72,20 @@ class MarketReasonRequest(BaseModel):
 
 
 class MarketListingResponse(BaseModel):
-    id: int = Field(description="市场条目ID")
+    id: UUID = Field(description="市场条目ID")
     kind: str = Field(description="条目类型: agent/skill")
     is_official: bool = Field(description="是否官方预置")
     official_key: str | None = Field(default=None, description="官方预置的目录名，社区条目为空")
-    publisher_workspace_id: int | None = Field(default=None, description="发布工作区ID")
-    source_agent_id: int | None = Field(default=None, description="源Agent ID")
-    source_skill_id: int | None = Field(default=None, description="源Skill ID")
+    publisher_workspace_id: UUID | None = Field(default=None, description="发布工作区ID")
+    source_agent_id: UUID | None = Field(default=None, description="源Agent ID")
+    source_skill_id: UUID | None = Field(default=None, description="源Skill ID")
     status: str = Field(description="条目状态: unlisted/listed/delisted/removed")
     status_reason: str | None = Field(default=None, description="下架原因")
     current_version_number: int | None = Field(default=None, description="当前版本号")
     name: str | None = Field(default=None, description="当前版本名称，首次审核通过前为空")
     summary: str | None = Field(default=None, description="当前版本简介")
     category: str | None = Field(default=None, description="当前版本分类")
-    created_by_user_id: int | None = Field(default=None, description="创建条目的用户ID")
+    created_by_user_id: UUID | None = Field(default=None, description="创建条目的用户ID")
     created_at: datetime = Field(description="创建时间")
     updated_at: datetime = Field(description="更新时间")
 
@@ -95,8 +95,8 @@ class MarketListingResponse(BaseModel):
 class MarketVersionResponse(BaseModel):
     """版本元数据，不含快照全文。"""
 
-    id: int = Field(description="版本ID")
-    listing_id: int = Field(description="所属市场条目ID")
+    id: UUID = Field(description="版本ID")
+    listing_id: UUID = Field(description="所属市场条目ID")
     version_number: int = Field(description="版本号")
     name: str = Field(
         description="该版本快照里的名称；条目的 name 在首次审核通过前为空，可用最新版本的名称展示"
@@ -105,8 +105,8 @@ class MarketVersionResponse(BaseModel):
     category: str = Field(description="提交时选择的分类")
     release_note: str | None = Field(default=None, description="版本说明")
     snapshot_hash: str = Field(description="快照哈希")
-    submitted_by_user_id: int | None = Field(default=None, description="提交人用户ID")
-    reviewed_by_user_id: int | None = Field(default=None, description="审核人用户ID")
+    submitted_by_user_id: UUID | None = Field(default=None, description="提交人用户ID")
+    reviewed_by_user_id: UUID | None = Field(default=None, description="审核人用户ID")
     reviewed_at: datetime | None = Field(default=None, description="审核时间")
     review_comment: str | None = Field(default=None, description="审核意见，驳回时为驳回理由")
     created_at: datetime = Field(description="提交时间")
@@ -138,7 +138,7 @@ class MarketReviewPage(BaseModel):
 
 
 class MarketBrowseItem(BaseModel):
-    id: int = Field(description="市场条目ID")
+    id: UUID = Field(description="市场条目ID")
     kind: str = Field(description="条目类型: agent/skill")
     name: str | None = Field(default=None, description="名称")
     summary: str | None = Field(default=None, description="简介")
@@ -175,7 +175,7 @@ class MarketDroppedTool(BaseModel):
 class MarketSkillOutcome(BaseModel):
     name: str = Field(description="Skill 名称")
     action: SkillOutcomeAction = Field(description="处理结果")
-    skill_id: int | None = Field(
+    skill_id: UUID | None = Field(
         default=None, description="对应的 Skill ID，预览时要新建的还没有ID"
     )
 
@@ -216,14 +216,14 @@ class MarketListingDetailResponse(BaseModel):
 
 
 class MarketInstallResponse(BaseModel):
-    id: int = Field(description="安装记录ID")
-    listing_id: int = Field(description="市场条目ID")
-    workspace_id: int = Field(description="安装到的工作区ID")
+    id: UUID = Field(description="安装记录ID")
+    listing_id: UUID = Field(description="市场条目ID")
+    workspace_id: UUID = Field(description="安装到的工作区ID")
     installed_version_number: int = Field(description="已安装的版本号")
-    target_agent_id: int | None = Field(default=None, description="安装出来的Agent ID")
-    target_skill_id: int | None = Field(default=None, description="安装出来的Skill ID")
-    managed_skill_ids: list[int] = Field(description="安装Agent时新建或恢复的Skill ID")
-    installed_by_user_id: int = Field(description="安装人用户ID")
+    target_agent_id: UUID | None = Field(default=None, description="安装出来的Agent ID")
+    target_skill_id: UUID | None = Field(default=None, description="安装出来的Skill ID")
+    managed_skill_ids: list[UUID] = Field(description="安装Agent时新建或恢复的Skill ID")
+    installed_by_user_id: UUID = Field(description="安装人用户ID")
     created_at: datetime = Field(description="创建时间")
     updated_at: datetime = Field(description="更新时间")
 
@@ -233,7 +233,7 @@ class MarketInstallResponse(BaseModel):
 class MarketInstalledTargetResponse(BaseModel):
     """当前工作区里的 Agent 或 Skill 是从哪个市场条目装来的。"""
 
-    listing_id: int = Field(description="市场条目ID")
+    listing_id: UUID = Field(description="市场条目ID")
     listing_name: str | None = Field(
         default=None,
         description="条目当前的名称；装过的条目都审核通过过，实际总有值",

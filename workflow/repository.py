@@ -2,8 +2,8 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import Select, func, or_, select, update
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from workflow.models import WorkflowAgentRecord, WorkflowRecord, WorkflowTurnRecord
 
@@ -26,12 +26,12 @@ class WorkflowRepository:
     async def create(
         self,
         *,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         description: str | None,
         mode: str,
         is_enabled: bool,
-        created_by_user_id: int,
+        created_by_user_id: UUID,
     ) -> WorkflowRecord:
         record = WorkflowRecord(
             workspace_id=workspace_id,
@@ -46,7 +46,7 @@ class WorkflowRepository:
         await self.db.refresh(record)
         return record
 
-    async def get(self, workspace_id: int, workflow_id: int) -> WorkflowRecord | None:
+    async def get(self, workspace_id: UUID, workflow_id: UUID) -> WorkflowRecord | None:
         # populate_existing 让同一会话里刚替换过的成员重新加载，不复用身份映射里的旧集合。
         stmt = self._with_members(
             select(WorkflowRecord).where(
@@ -58,8 +58,8 @@ class WorkflowRepository:
 
     async def get_for_update(
         self,
-        workspace_id: int,
-        workflow_id: int,
+        workspace_id: UUID,
+        workflow_id: UUID,
     ) -> WorkflowRecord | None:
         stmt = self._with_members(
             select(WorkflowRecord)
@@ -74,10 +74,10 @@ class WorkflowRepository:
 
     async def get_by_name(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         *,
-        exclude_workflow_id: int | None = None,
+        exclude_workflow_id: UUID | None = None,
     ) -> WorkflowRecord | None:
         stmt = select(WorkflowRecord).where(
             WorkflowRecord.workspace_id == workspace_id,
@@ -89,7 +89,7 @@ class WorkflowRepository:
 
     async def list_and_count(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         keyword: str | None = None,
         is_enabled: bool | None = None,
@@ -139,8 +139,8 @@ class WorkflowRepository:
 
     async def replace_members(
         self,
-        workflow_id: int,
-        members: dict[int, int],
+        workflow_id: UUID,
+        members: dict[UUID, int],
     ) -> None:
         """整体替换成员集；members 为 {agent_id: sort_order}。
 

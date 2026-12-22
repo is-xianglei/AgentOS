@@ -1,21 +1,28 @@
-"""Agent 单步执行原语。
+"""生成一次助手消息所需的模型调用与流式事件整理。"""
 
-AgentStep 只负责一次模型调用：把角色组装好的 Context 交给 LLM，消费
-TurnEventAssembler 产出的对外事件，并把终局结果转换成可持久化的中立
-assistant blocks。ReAct 是否继续、工具如何执行、数据库如何提交由上层负责。
-"""
-
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import Any
+from uuid import UUID
 
 from core.context_usage import ContextCapacity, ContextWindow
+from core.event_bus import RunBus
 from harness.app.loop import StepResult
-from harness.app.ports import ModelClient, ModelSettings
-from harness.domain.context import Context, estimate_context_input
+from harness.app.ports import (
+    Effort,
+    ModelClient,
+    ModelOutputLimitError,
+    ModelSettings,
+    ModelToolArgumentsError,
+)
+from harness.domain.context import Context, PromptBlock, estimate_context_input
 from harness.domain.messages import AssistantMessage
+from harness.domain.prompts.model_retry import INVALID_TOOL_ARGUMENTS, OUTPUT_LIMIT_RETRY
 from runtime.stream_assembler import TurnEventAssembler
+
+logger = logging.getLogger(__name__)
 
 
 class AgentStep:
@@ -29,19 +36,89 @@ class AgentStep:
         *,
         report_context_usage: bool = False,
         context_length: int | None = None,
+        retry_bus: RunBus | None = None,
+        turn_id: UUID | None = None,
     ) -> None:
         self._llm = llm
         self._assembler = assembler
         self._emit = emit
         self._report_context_usage = report_context_usage
         self._context_length = context_length
+        self._retry_bus = retry_bus
+        self._turn_id = turn_id
 
     async def run(self, context: Context[None], settings: ModelSettings) -> StepResult:
-        """执行一次 LLM 流并返回终局结果。
+        """主 Agent 能撤回失败的模型输出，并对无效工具参数重新生成一次。"""
+        bus = self._retry_bus
+        watermark = await bus.model_attempt_watermark() if bus is not None else None
+        attempt = 1
+        while True:
+            try:
+                return await self._generate(context, settings)
+            except ModelOutputLimitError as exc:
+                logger.warning(
+                    "模型输出达到上限，准备重新生成工具调用",
+                    extra={
+                        "turn_id": self._turn_id,
+                        "provider": self._llm.provider,
+                        "model": settings.model_id,
+                        "tool_name": exc.tool_name,
+                        "tool_call_id": exc.tool_call_id,
+                        "arguments_source": exc.arguments_source,
+                        "argument_type": exc.argument_type,
+                        "argument_length": exc.argument_length,
+                        "status": exc.status,
+                        "reason": exc.reason,
+                        "attempt": attempt,
+                    },
+                )
+                if bus is None or watermark is None:
+                    raise
+                await bus.discard_model_attempt(watermark)
+                if attempt == 2:
+                    raise
+                instruction = context.instruction
+                if isinstance(instruction, tuple):
+                    instruction = (*instruction, PromptBlock(OUTPUT_LIMIT_RETRY))
+                elif instruction:
+                    instruction = f"{instruction}\n\n{OUTPUT_LIMIT_RETRY}"
+                else:
+                    instruction = OUTPUT_LIMIT_RETRY
+                context = replace(context, instruction=instruction)
+                settings = replace(settings, effort=Effort.FAST)
+                attempt += 1
+            except ModelToolArgumentsError as exc:
+                logger.warning(
+                    "模型返回的工具参数无法解析",
+                    extra={
+                        "turn_id": self._turn_id,
+                        "provider": self._llm.provider,
+                        "model": settings.model_id,
+                        "tool_name": exc.tool_name,
+                        "tool_call_id": exc.tool_call_id,
+                        "arguments_source": exc.arguments_source,
+                        "argument_length": exc.argument_length,
+                        "argument_type": exc.argument_type,
+                        "error_position": exc.error_position,
+                        "attempt": attempt,
+                    },
+                )
+                if bus is None or watermark is None:
+                    raise
+                await bus.discard_model_attempt(watermark)
+                if attempt == 2:
+                    raise
+                instruction = context.instruction
+                if isinstance(instruction, tuple):
+                    instruction = (*instruction, PromptBlock(INVALID_TOOL_ARGUMENTS))
+                elif instruction:
+                    instruction = f"{instruction}\n\n{INVALID_TOOL_ARGUMENTS}"
+                else:
+                    instruction = INVALID_TOOL_ARGUMENTS
+                context = replace(context, instruction=instruction)
+                attempt += 1
 
-        ``emit`` 由调用方提供，因此 AgentStep 不依赖具体的 StreamBus；主 Agent、
-        子代理和 Workflow 可以共享同一实现，同时保留各自的事件归属和生命周期。
-        """
+    async def _generate(self, context: Context[None], settings: ModelSettings) -> StepResult:
         window = None
         if self._report_context_usage and settings.model_id:
             capacity = None

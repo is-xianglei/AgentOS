@@ -1,15 +1,22 @@
 """用户域的数据层；模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作。"""
 
-import hashlib
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
+from core.passwords import hash_password, needs_password_rehash, verify_password
 from database.integrity import unique_conflicts
 from user.models import UserRecord
 from user.repository import UserRepository
-from user.schemas import UserChangePasswordRequest, UserCreateRequest, UserListRequest, UserResponse
+from user.schemas import (
+    UserBrief,
+    UserChangePasswordRequest,
+    UserCreateRequest,
+    UserListRequest,
+    UserResponse,
+)
 
 
 class _Unset:
@@ -28,12 +35,32 @@ class UserService:
         self.repo = UserRepository(db)
 
     def _hash_password(self, password: str) -> str:
-        """密码哈希（MD5）"""
-        return hashlib.md5(password.encode("utf-8")).hexdigest()
+        """使用当前安全哈希格式保存密码。"""
+        return hash_password(password)
 
     def _verify_password(self, password: str, hashed_password: str) -> bool:
         """验证密码"""
-        return self._hash_password(password) == hashed_password
+        return verify_password(password, hashed_password)
+
+    async def ensure_initial_platform_admin(
+        self,
+        *,
+        username: str,
+        email: str,
+        password: str,
+    ) -> UUID | None:
+        """仅在用户表为空时创建平台管理员，锁与插入必须处于同一事务。"""
+        if not await self.lock_and_check_first_user():
+            return None
+
+        user = await self.repo.create(
+            username=username,
+            email=str(email),
+            password=self._hash_password(password),
+            full_name="系统管理员",
+            is_platform_admin=True,
+        )
+        return user.id
 
     async def create_user(
         self,
@@ -67,11 +94,15 @@ class UserService:
         has_user = await self.repo.has_any_user()
         return not has_user
 
-    async def get_user(self, user_id: int) -> UserRecord:
+    async def get_user(self, user_id: UUID) -> UserRecord:
         """获取用户详情"""
         user = await self.repo.get_by_id(user_id)
         if not user or user.is_deleted:
-            raise AgentException.message("用户不存在")
+            raise AgentException.message(
+                "用户不存在",
+                status_code=404,
+                error_code="USER_NOT_FOUND",
+            )
         return user
 
     async def get_user_by_email(self, email: str) -> UserRecord | None:
@@ -85,8 +116,8 @@ class UserService:
         self,
         query: UserListRequest,
         *,
-        workspace_id: int,
-        actor_user_id: int,
+        workspace_id: UUID,
+        actor_user_id: UUID,
         include_platform_directory: bool,
     ) -> list[UserRecord]:
         """按当前工作区的组织关系与用户资料筛选，再按用户 ID 倒序分页。"""
@@ -123,17 +154,37 @@ class UserService:
             user_ids=user_ids,
         )
 
-    async def list_users_by_ids(self, user_ids: list[int]) -> list[UserRecord]:
+    async def list_users_by_ids(self, user_ids: list[UUID]) -> list[UserRecord]:
         """批量获取有效用户，供跨域编排使用。"""
         return await self.repo.list_by_ids(user_ids)
 
+    async def list_user_briefs_by_ids(self, user_ids: list[UUID]) -> list[UserBrief]:
+        """批量获取用户摘要，供其他业务域组装响应。"""
+        users = await self.repo.list_by_ids(user_ids)
+        return [
+            UserBrief(
+                id=user.id,
+                name=user.full_name or user.username,
+                email=user.email,
+                avatar_url=user.avatar_url,
+            )
+            for user in users
+        ]
+
+    async def list_user_ids_by_keyword(self, keyword: str) -> list[UUID]:
+        """按姓名、用户名或邮箱返回匹配用户 ID，供组织成员分页筛选。"""
+        normalized = keyword.strip()
+        if not normalized:
+            return []
+        return await self.repo.list_ids_by_keyword(normalized)
+
     async def update_user(
         self,
-        user_id: int,
+        user_id: UUID,
         full_name: str | None | _Unset = UNSET,
         avatar_url: str | None | _Unset = UNSET,
         phone: str | None | _Unset = UNSET,
-        preferences: dict | None | _Unset = UNSET,
+        preferences: dict[str, Any] | None | _Unset = UNSET,
     ) -> UserRecord:
         """更新用户资料：未传的字段保持不变，显式传 None 表示清空。"""
         user = await self.get_user(user_id)
@@ -152,19 +203,23 @@ class UserService:
         return user
 
     async def change_password(
-        self, user_id: int, old_password: str, new_password: str
+        self, user_id: UUID, old_password: str, new_password: str
     ) -> UserRecord:
         """修改密码，必须先校验旧密码；管理员代改他人密码时同样要求旧密码。"""
         user = await self.get_user(user_id)
 
         if not self._verify_password(old_password, user.password):
-            raise AgentException.message("旧密码错误")
+            raise AgentException.message(
+                "旧密码错误",
+                status_code=400,
+                error_code="USER_OLD_PASSWORD_INVALID",
+            )
 
         user.password = self._hash_password(new_password)
         await self.repo.update(user)
         return user
 
-    async def delete_user(self, user_id: int) -> None:
+    async def delete_user(self, user_id: UUID) -> None:
         """删除用户（软删除）"""
         user = await self.get_user(user_id)
         from workspace.service import WorkspaceService
@@ -184,7 +239,15 @@ class UserService:
             return None
 
         if user.suspended:
-            raise AgentException.message("用户已被禁用")
+            raise AgentException.message(
+                "用户已被禁用",
+                status_code=403,
+                error_code="USER_SUSPENDED",
+            )
+
+        if needs_password_rehash(user.password):
+            user.password = self._hash_password(password)
+            await self.repo.update(user)
 
         return user
 
@@ -196,10 +259,16 @@ async def create_user(db: AsyncSession, payload: UserCreateRequest) -> UserRespo
     """管理员建用户；用户名或邮箱已被占用（含并发建同一用户名或邮箱）返回 409。"""
     conflicts = {
         USERNAME_INDEX: AgentException.message(
-            "用户名已被占用，请换一个用户名", {"username": payload.username}, status_code=409
+            "用户名已被占用，请换一个用户名",
+            {"field": "username"},
+            status_code=409,
+            error_code="USER_USERNAME_CONFLICT",
         ),
         EMAIL_INDEX: AgentException.message(
-            "邮箱已被注册，请换一个邮箱", {"email": payload.email}, status_code=409
+            "邮箱已被注册，请换一个邮箱",
+            {"field": "email"},
+            status_code=409,
+            error_code="USER_EMAIL_CONFLICT",
         ),
     }
     with unique_conflicts(conflicts):
@@ -216,8 +285,8 @@ async def list_users(
     db: AsyncSession,
     query: UserListRequest,
     *,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     include_platform_directory: bool,
 ) -> list[UserResponse]:
     users = await UserService(db).list_users(
@@ -230,7 +299,7 @@ async def list_users(
 
 
 async def read_user(
-    db: AsyncSession, user_id: int, *, workspace_id: int | None
+    db: AsyncSession, user_id: UUID, *, workspace_id: UUID | None
 ) -> UserResponse:
     if workspace_id is not None:
         from workspace.service import WorkspaceService
@@ -241,14 +310,14 @@ async def read_user(
     return UserResponse.model_validate(await UserService(db).get_user(user_id))
 
 
-async def update_user(db: AsyncSession, user_id: int, changes: dict[str, Any]) -> UserResponse:
+async def update_user(db: AsyncSession, user_id: UUID, changes: dict[str, Any]) -> UserResponse:
     """部分更新用户资料；changes 只含客户端显式提交的字段。"""
     return UserResponse.model_validate(await UserService(db).update_user(user_id=user_id, **changes))
 
 
 async def change_password(
     db: AsyncSession,
-    user_id: int,
+    user_id: UUID,
     payload: UserChangePasswordRequest,
 ) -> UserResponse:
     user = await UserService(db).change_password(
@@ -259,5 +328,5 @@ async def change_password(
     return UserResponse.model_validate(user)
 
 
-async def delete_user(db: AsyncSession, user_id: int) -> None:
+async def delete_user(db: AsyncSession, user_id: UUID) -> None:
     await UserService(db).delete_user(user_id)

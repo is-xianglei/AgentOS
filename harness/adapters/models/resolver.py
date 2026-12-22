@@ -6,7 +6,9 @@
 .env 路径不再改客户端属性，思考强度只放进返回的 ModelSettings，由客户端按调用翻译成各家参数。
 """
 
+
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,11 +35,11 @@ class DatabaseModelResolver:
     async def resolve(
         self,
         db: AsyncSession,
-        workspace_id: int | None,
-        user_id: int | None,
+        workspace_id: UUID | None,
+        user_id: UUID | None,
         scenario: str,
         *,
-        provider_id: str | None = None,
+        provider_id: UUID | None = None,
         effort: Effort | None = None,
     ) -> ResolvedModel:
         """优先用工作区的模型服务配置；没有可用配置时回落到 .env 的全局 provider。
@@ -79,12 +81,12 @@ class DatabaseModelResolver:
     async def for_frozen_job(
         self,
         db: AsyncSession,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         scenario: str,
         *,
         model: str | None,
-        provider_id: str | None,
+        provider_id: UUID | None,
     ) -> ResolvedModel:
         """按后台任务入队时冻结的模型解析。
 

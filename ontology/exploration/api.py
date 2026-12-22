@@ -4,6 +4,8 @@ REST 只读画布与账本；画布的所有修改走 Agent 工具。创建会�
 ``/api/sessions/messages`` 与 SSE，不在这里重复一套聊天接口。
 """
 
+from uuid import UUID
+
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
@@ -35,7 +37,7 @@ router = APIRouter()
     response_model=ApiResponse[ExplorationSessionDetail],
 )
 async def create_exploration_session(
-    ontology_id: int,
+    ontology_id: UUID,
     payload: ExplorationSessionCreateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -59,11 +61,11 @@ async def create_exploration_session(
     response_model=ApiResponse[list[ExplorationSessionItem]],
 )
 async def list_exploration_sessions(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    draft_version_id: int | None = Query(default=None, gt=0),
+    draft_version_id: UUID | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     data = await exploration_scripts.list_sessions(
@@ -82,8 +84,8 @@ async def list_exploration_sessions(
     response_model=ApiResponse[ExplorationSessionDetail],
 )
 async def get_exploration_session(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -105,8 +107,8 @@ async def get_exploration_session(
     response_model=ApiResponse[CanvasResponse],
 )
 async def get_exploration_canvas(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -128,8 +130,8 @@ async def get_exploration_canvas(
     response_model=ApiResponse[list[QuestionItem]],
 )
 async def list_exploration_questions(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -151,8 +153,8 @@ async def list_exploration_questions(
     response_model=ApiResponse[GateSummary],
 )
 async def get_exploration_readiness(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -174,8 +176,8 @@ async def get_exploration_readiness(
     response_model=ApiResponse[ExplorationDocumentItem],
 )
 async def create_exploration_document(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     payload: ExplorationDocumentCreateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -200,8 +202,8 @@ async def create_exploration_document(
     response_model=ApiResponse[list[ExplorationDocumentSummary]],
 )
 async def list_exploration_documents(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -223,9 +225,9 @@ async def list_exploration_documents(
     response_model=ApiResponse[ExplorationDocumentItem],
 )
 async def get_exploration_document(
-    ontology_id: int,
-    session_id: int,
-    document_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
+    document_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -248,8 +250,8 @@ async def get_exploration_document(
     response_model=ApiResponse[ExplorationDraftItem],
 )
 async def create_exploration_draft(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     payload: ExplorationDraftCreateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -273,8 +275,8 @@ async def create_exploration_draft(
     response_model=ApiResponse[list[ExplorationDraftSummary]],
 )
 async def list_exploration_drafts(
-    ontology_id: int,
-    session_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -296,9 +298,9 @@ async def list_exploration_drafts(
     response_model=ApiResponse[ExplorationDraftItem],
 )
 async def get_exploration_draft(
-    ontology_id: int,
-    session_id: int,
-    draft_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
+    draft_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -321,9 +323,9 @@ async def get_exploration_draft(
     response_model=ApiResponse[ExplorationDraftItem],
 )
 async def apply_exploration_draft(
-    ontology_id: int,
-    session_id: int,
-    draft_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
+    draft_id: UUID,
     payload: ExplorationDraftApplyRequest,
     request: Request,
     current_user: CurrentUser,
@@ -351,9 +353,9 @@ async def apply_exploration_draft(
     response_model=ApiResponse[ExplorationSessionDetail],
 )
 async def activate_exploration_context(
-    ontology_id: int,
-    session_id: int,
-    context_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
+    context_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -376,9 +378,9 @@ async def activate_exploration_context(
     response_model=ApiResponse[QuestionItem],
 )
 async def resolve_exploration_question(
-    ontology_id: int,
-    session_id: int,
-    question_id: int,
+    ontology_id: UUID,
+    session_id: UUID,
+    question_id: UUID,
     payload: ResolveQuestionRequest,
     request: Request,
     current_user: CurrentUser,

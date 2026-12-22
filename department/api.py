@@ -1,13 +1,17 @@
 from typing import cast
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.pagination import Pagination
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from department import service as department_scripts
 from department.schemas import (
     DepartmentAssignmentResponse,
+    DepartmentBatchStatusRequest,
+    DepartmentBatchStatusResponse,
     DepartmentCreateRequest,
     DepartmentDeleteResult,
     DepartmentMemberResponse,
@@ -21,7 +25,7 @@ from department.service import DepartmentUpdateFields
 router = APIRouter()
 
 
-def _require_current_workspace(workspace_id: int, current_workspace_id: int) -> None:
+def _require_current_workspace(workspace_id: UUID, current_workspace_id: UUID) -> None:
     """路径中的工作区必须与 Token 中的可信工作区一致，防止越权访问其他工作区。"""
     if workspace_id != current_workspace_id:
         raise AgentException.message("路径工作区与当前工作区不一致", status_code=403)
@@ -33,7 +37,7 @@ def _require_current_workspace(workspace_id: int, current_workspace_id: int) -> 
     response_model=ApiResponse[DepartmentResponse],
 )
 async def create_department(
-    workspace_id: int,
+    workspace_id: UUID,
     payload: DepartmentCreateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -50,20 +54,25 @@ async def create_department(
 @router.get(
     "/{workspace_id}/departments",
     summary="查询部门列表",
-    response_model=ApiResponse[list[DepartmentResponse]],
+    response_model=ApiResponse[PageResponse[DepartmentResponse]],
 )
 async def list_departments(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
+    pagination: Pagination,
     *, db: DatabaseSession,
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
-    departments = await department_scripts.list_departments(
-        db, workspace_id, current_user.id
+    page = await department_scripts.list_departments(
+        db,
+        workspace_id,
+        current_user.id,
+        limit=pagination.limit,
+        offset=pagination.offset,
     )
-    return ok(departments, request)
+    return ok(page, request)
 
 
 @router.get(
@@ -72,7 +81,7 @@ async def list_departments(
     response_model=ApiResponse[list[DepartmentTreeResponse]],
 )
 async def get_department_tree(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -83,14 +92,39 @@ async def get_department_tree(
     return ok(tree, request)
 
 
+@router.post(
+    "/{workspace_id}/departments/batch-status",
+    summary="批量启停部门",
+    description="仅更新选中的部门，不级联修改子部门。部门不存在时整批不更新。",
+    response_model=ApiResponse[DepartmentBatchStatusResponse],
+)
+async def batch_update_department_status(
+    workspace_id: UUID,
+    payload: DepartmentBatchStatusRequest,
+    request: Request,
+    current_user: CurrentUser,
+    current_workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
+):
+    _require_current_workspace(workspace_id, current_workspace_id)
+    updated_count = await department_scripts.batch_update_status(
+        db,
+        workspace_id,
+        current_user.id,
+        payload.ids,
+        payload.is_active,
+    )
+    return ok(DepartmentBatchStatusResponse(updated_count=updated_count), request)
+
+
 @router.get(
     "/{workspace_id}/departments/{department_id}",
     summary="查询部门详情",
     response_model=ApiResponse[DepartmentResponse],
 )
 async def get_department(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -109,8 +143,8 @@ async def get_department(
     response_model=ApiResponse[DepartmentResponse],
 )
 async def update_department(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     payload: DepartmentUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -139,8 +173,8 @@ async def update_department(
     response_model=ApiResponse[DepartmentDeleteResult],
 )
 async def delete_department(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -159,8 +193,8 @@ async def delete_department(
     response_model=ApiResponse[list[DepartmentResponse]],
 )
 async def list_department_ancestors(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -179,8 +213,8 @@ async def list_department_ancestors(
     response_model=ApiResponse[list[DepartmentResponse]],
 )
 async def list_department_descendants(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -199,8 +233,8 @@ async def list_department_descendants(
     response_model=ApiResponse[list[DepartmentMemberResponse]],
 )
 async def list_department_members(
-    workspace_id: int,
-    department_id: int,
+    workspace_id: UUID,
+    department_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -224,8 +258,8 @@ async def list_department_members(
     response_model=ApiResponse[DepartmentAssignmentResponse],
 )
 async def set_member_department(
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     payload: DepartmentSetMemberRequest,
     request: Request,
     current_user: CurrentUser,

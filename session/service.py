@@ -1,9 +1,9 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,17 +33,19 @@ from harness.domain.tool import ToolCaller
 from sandbox.schemas import CommandNotice
 from sandbox.service import LEAD_RECIPIENT, SandboxService
 from session.models import (
+    APPLICATION_RUNTIME_KIND,
     CLIENT_INPUT_INDEX,
     TURN_ACTIVE_STATUSES,
+    SessionContextRecord,
     SessionInputRecord,
     SessionMessage,
     SessionRecord,
     SessionSnapshot,
-    SessionContextRecord,
     SessionTurnRecord,
 )
 from session.repository import SessionRepository
 from session.schemas import (
+    ApplicationPageContext,
     PendingInputResponse,
     SessionMessageResponse,
     SessionResponse,
@@ -62,7 +64,6 @@ if TYPE_CHECKING:
 INPUT_CLAIM_LIMIT = 20
 INPUT_CLAIM_MAX_CHARS = 20_000
 # 后继回合的确定性 ID 命名空间：终态操作重跑或被接手者再收尾时收敛到同一行（§8.3）。
-TURN_SUCCESSOR_NAMESPACE = UUID("3b0f6c1e-7d52-4a8e-9c14-5e2a8f61d907")
 # 写者槽（每会话至多一个活跃轮次）的部分唯一索引名，入队撞它时回到握手第 2 步。
 _WRITER_SLOT_INDEX = "uq_session_turns_active_session"
 # 入队握手至多重试几次：每次落空都说明别人刚建了回合，下一次一定锁得到它。
@@ -97,7 +98,7 @@ class TurnExecutionState:
     """轮次的业务状态与进程内执行状态。"""
 
     turn_id: UUID
-    session_id: int
+    session_id: UUID
     status: str
     executing: bool
     last_event_offset: int = 0
@@ -117,7 +118,7 @@ class TurnTermination:
     之前按序补写的事件(等人的回合被中断时的会话快照与 turn_end)。"""
 
     turn_id: UUID
-    session_id: int
+    session_id: UUID
     status: str
     session_status: str
     successor_turn_id: UUID | None = None
@@ -131,11 +132,6 @@ class TurnTermination:
         return tuple(hints)
 
 
-def successor_turn_id(turn_id: UUID) -> UUID:
-    """回合的后继回合 ID：由当前回合确定性派生。"""
-    return uuid5(TURN_SUCCESSOR_NAMESPACE, f"{turn_id}:next")
-
-
 def successor_wake(successor: UUID | None) -> tuple[WakeHint, ...]:
     """终态操作建出后继回合时交给运行时的启动提示；没有后继时为空。"""
     return () if successor is None else (WakeHint("turn", successor),)
@@ -145,16 +141,16 @@ def successor_wake(successor: UUID | None) -> tuple[WakeHint, ...]:
 class SessionView:
     """执行体与准入读到的会话（值对象）：回合配置与模型解析只认这些字段（满足 SessionModelOptions）。"""
 
-    id: int
+    id: UUID
     title: str
     status: str
-    user_id: int
-    workspace_id: int
-    agent_id: int | None
-    team_definition_id: int | None
-    workflow_id: int | None
+    user_id: UUID
+    workspace_id: UUID
+    agent_id: UUID | None
+    team_definition_id: UUID | None
+    workflow_id: UUID | None
     model_name: str | None
-    model_provider_id: str | None
+    model_provider_id: UUID | None
     thinking_effort: str
     extra: dict[str, Any] | None
     system_prompt: str | None
@@ -164,31 +160,57 @@ class SessionView:
 class SessionContextView:
     """会话上下文的不可变视图，供上下文领域服务协作。"""
 
-    id: int
-    session_id: int
+    id: UUID
+    session_id: UUID
     kind: str
     target_kind: str
-    target_id: int
+    target_id: UUID
     state: dict[str, Any]
     state_version: int
     status: str
+
+    @classmethod
+    def of(cls, context: SessionContextRecord) -> SessionContextView:
+        if context.target_id is None:
+            raise AgentException.message("会话上下文缺少关联目标", status_code=409)
+        return cls(
+            id=context.id,
+            session_id=context.session_id,
+            kind=context.kind,
+            target_kind=context.target_kind,
+            target_id=context.target_id,
+            state=dict(context.state or {}),
+            state_version=context.state_version,
+            status=context.status,
+        )
+
+
+@dataclass(frozen=True)
+class ApplicationInputView:
+    """本轮已认领的单条用户输入，使用客户端发言 ID 定位页面命令。"""
+
+    input_id: UUID
+    source_input_id: str
+    content: str
+    page: ApplicationPageContext | None
 
 
 @dataclass(frozen=True)
 class ModelOptionsView:
     """会话冻结的模型选项（值对象）：子代理与队友据此解析自己的模型，满足 SessionModelOptions。"""
 
-    workspace_id: int
-    user_id: int
+    workspace_id: UUID
+    user_id: UUID
     thinking_effort: str
-    model_provider_id: str | None
+    model_provider_id: UUID | None
     extra: dict[str, Any]
 
     @classmethod
     def of(cls, session: SessionRecord) -> ModelOptionsView:
+        user_id, workspace_id = require_session_owner(session)
         return cls(
-            workspace_id=session.workspace_id,
-            user_id=session.user_id,
+            workspace_id=workspace_id,
+            user_id=user_id,
             thinking_effort=session.thinking_effort,
             model_provider_id=session.model_provider_id,
             extra=dict(session.extra or {}),
@@ -199,7 +221,7 @@ class ModelOptionsView:
 class ModelOptionValues:
     """一次模型选项校验通过后要写入会话的值；provider_override 为 None 表示请求没提交 model_provider_id，extra 不变。"""
 
-    model_provider_id: str | None
+    model_provider_id: UUID | None
     thinking_effort: str
     provider_override: bool | None
 
@@ -217,19 +239,19 @@ class TurnView:
     """执行体读到的轮次（值对象）。"""
 
     id: UUID
-    session_id: int
-    user_id: int
-    workspace_id: int
+    session_id: UUID
+    user_id: UUID
+    workspace_id: UUID
     status: str
     origin: str
-    started_message_id: int
+    started_message_id: UUID
 
 
 @dataclass(frozen=True)
 class TurnMessage:
     """本回合已落库的一条消息。"""
 
-    id: int
+    id: UUID
     role: str
     content: Any
 
@@ -253,8 +275,8 @@ class TurnContext:
 
     history: list[dict[str, Any]]
     current: list[dict[str, Any]]
-    through_message_id: int | None
-    snapshot_id: int | None
+    through_message_id: UUID | None
+    snapshot_id: UUID | None
 
 
 @dataclass(frozen=True)
@@ -262,8 +284,8 @@ class SessionCompactionSource:
     """手动压缩时读到的历史与快照基线，水位为空表示已有快照覆盖全部历史。"""
 
     history: list[dict[str, Any]]
-    snapshot_id: int | None
-    through_message_id: int | None
+    snapshot_id: UUID | None
+    through_message_id: UUID | None
 
 
 @dataclass(frozen=True)
@@ -271,13 +293,13 @@ class TurnLaunch:
     """已提交并由当前进程启动的回合。"""
 
     turn_id: UUID
-    session_id: int
-    user_id: int
-    workspace_id: int
+    session_id: UUID
+    user_id: UUID
+    workspace_id: UUID
     fresh: bool
     interaction: bool
     origin: str = "user"
-    workflow_id: int | None = None
+    workflow_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -299,7 +321,7 @@ class Admission:
 
     session: SessionRecord
     turn_id: UUID
-    input_id: int | None
+    input_id: UUID | None
     wake: tuple[WakeHint, ...]
 
 
@@ -326,19 +348,20 @@ class RoundInputs:
 
     user_inputs: int
     team_mails: int
-    message_id: int | None = None
-    input_ids: tuple[int, ...] = ()
+    message_id: UUID | None = None
+    input_ids: tuple[UUID, ...] = ()
     client_input_ids: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True)
 class TurnSummary:
-    """会话里的一个回合（含历史回合）：状态原样暴露（P4），带账本里结果未知的调用（P2 提示卡）。"""
+    """会话里的一个回合（含历史回合）：状态原样暴露（P4），带耗时和未知调用。"""
 
     turn_id: UUID
     status: str
-    started_message_id: int
+    started_message_id: UUID
     created_at: datetime
+    duration_ms: int | None
     unknown_calls: tuple[UnknownCall, ...]
 
 
@@ -346,12 +369,12 @@ class TurnSummary:
 class PendingInput:
     """排队中、还没被认领的用户发言；turn_id 是负责它的回合（会话的活跃回合，它或它的后继必然认领，I6）。"""
 
-    input_id: int
+    input_id: UUID
     client_input_id: str | None
-    session_id: int
+    session_id: UUID
     turn_id: UUID | None
     content: str
-    artifact_ids: tuple[str, ...]
+    artifact_ids: tuple[UUID, ...]
     created_at: datetime
 
 
@@ -361,9 +384,9 @@ class ClientInputReplay:
     是认领它的回合，还没认领的是会话的活跃回合）；started 表示它是该回合的起始消息（按订阅语义跟随这个回合），
     否则与注入时同形（先告知排队、再按这条输入跟随）。"""
 
-    input_id: int
+    input_id: UUID
     client_input_id: str
-    session_id: int
+    session_id: UUID
     turn_id: UUID
     started: bool
 
@@ -395,14 +418,22 @@ def _render_inputs(items: Sequence["SessionInputRecord | LeadMail | CommandNotic
     return "\n\n".join(segments)
 
 
+def require_session_owner(session: SessionRecord) -> tuple[UUID, UUID]:
+    """后台回合只能使用会话自身的用户和工作区归属。"""
+    if session.user_id is None or session.workspace_id is None:
+        raise AgentException.message("会话缺少用户或工作区归属", status_code=409)
+    return session.user_id, session.workspace_id
+
+
 def session_view(session: SessionRecord, status: str) -> SessionView:
     """status 是派生的运行态（SessionService.status_of），会话表上没有这一列。"""
+    user_id, workspace_id = require_session_owner(session)
     return SessionView(
         id=session.id,
         title=session.title,
         status=status,
-        user_id=session.user_id,
-        workspace_id=session.workspace_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
         agent_id=session.agent_id,
         team_definition_id=session.team_definition_id,
         workflow_id=session.workflow_id,
@@ -438,9 +469,9 @@ class SessionService:
         model_name: str | None = None,
         system_prompt: str | None = None,
         metadata: dict[str, Any] | None = None,
-        user_id: int | None = None,
-        workspace_id: int | None = None,
-        agent_id: int | None = None,
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
+        agent_id: UUID | None = None,
     ) -> SessionRecord:
         """创建会话，由调用方提交当前异步会话。"""
         return await self.repo.create(
@@ -456,11 +487,11 @@ class SessionService:
     async def create_from_first_message(
         self,
         content: str,
-        user_id: int | None = None,
-        workspace_id: int | None = None,
-        agent_id: int | None = None,
-        workflow_id: int | None = None,
-        team_definition_id: int | None = None,
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
+        agent_id: UUID | None = None,
+        workflow_id: UUID | None = None,
+        team_definition_id: UUID | None = None,
     ) -> SessionRecord:
         """根据首条用户消息创建会话。"""
         title = self._summarize_title(content)
@@ -480,14 +511,14 @@ class SessionService:
         """查询全部会话列表。"""
         return await self.repo.list()
 
-    async def list_by_user(self, user_id: int) -> list[SessionRecord]:
+    async def list_by_user(self, user_id: UUID) -> list[SessionRecord]:
         """查询指定用户的会话列表。"""
         return await self.repo.list_by_user(user_id)
 
     async def list_by_user_and_workspace(
         self,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> list[SessionRecord]:
         """查询当前工作区内的用户会话。"""
         return await self.repo.list_by_user_and_workspace(user_id, workspace_id)
@@ -502,12 +533,93 @@ class SessionService:
         """执行体与准入读到的会话值对象，带派生的运行态。"""
         return session_view(session, await self.status_of(session))
 
+    async def response(
+        self, session: SessionRecord, user_id: UUID, workspace_id: UUID
+    ) -> SessionResponse:
+        response = SessionResponse.of(session, await self.status_of(session))
+        await self.populate_application_versions([response], user_id, workspace_id)
+        return response
+
+    async def populate_application_versions(
+        self, responses: list[SessionResponse], user_id: UUID, workspace_id: UUID
+    ) -> None:
+        """版本号在发布时才确定，展示时批量补全，避免会话存储过期的版本号。"""
+        from application.service import ApplicationService
+
+        targets: dict[UUID, list[SessionResponse]] = {}
+        for response in responses:
+            value = response.metadata.get("application_version_id")
+            if not isinstance(value, str):
+                continue
+            try:
+                version_id = UUID(value)
+            except ValueError:
+                continue
+            targets.setdefault(version_id, []).append(response)
+        if not targets:
+            return
+        numbers = await ApplicationService(self.db).session_version_numbers(
+            workspace_id, user_id, set(targets)
+        )
+        for version_id, number in numbers.items():
+            for response in targets[version_id]:
+                response.metadata["application_version_number"] = number
+
     async def list_accessible(
         self,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> list[tuple[SessionRecord, str]]:
-        """查询当前工作区内由所有权、可见性或共享范围授予读取权的会话，连同派生的运行态。"""
+        """查询当前工作区可读的普通会话，连同派生的运行态。"""
+        department_scope_ids, group_ids = await self._sharing_scope(user_id, workspace_id)
+        rows = await self.repo.list_accessible(
+            user_id,
+            workspace_id,
+            department_scope_ids=department_scope_ids,
+            group_ids=group_ids,
+        )
+        return [
+            (session, derive_session_status(session.lifecycle, turn_status, end_reason))
+            for session, turn_status, end_reason in rows
+        ]
+
+    async def list_application_sessions(
+        self,
+        user_id: UUID,
+        workspace_id: UUID,
+        *,
+        target_ids: Collection[UUID],
+        context_kind: str | None = None,
+    ) -> list[SessionResponse]:
+        """在调用方已授权的应用版本内，按会话读权限查询应用会话。"""
+        if not target_ids:
+            return []
+        department_scope_ids, group_ids = await self._sharing_scope(user_id, workspace_id)
+        rows = await self.repo.list_application_sessions(
+            user_id,
+            workspace_id,
+            application_version_ids=target_ids,
+            context_kind=context_kind,
+            department_scope_ids=department_scope_ids,
+            group_ids=group_ids,
+        )
+        responses: list[SessionResponse] = []
+        for session, turn_status, end_reason, version_id, kind in rows:
+            status = derive_session_status(session.lifecycle, turn_status, end_reason)
+            response = SessionResponse.of(session, status)
+            response.metadata["application_version_id"] = str(version_id)
+            mode = "production" if kind == APPLICATION_RUNTIME_KIND else "development"
+            response.metadata["mode"] = mode
+            responses.append(response)
+        await self.populate_application_versions(responses, user_id, workspace_id)
+        return responses
+
+    async def _sharing_scope(
+        self,
+        user_id: UUID,
+        workspace_id: UUID,
+    ) -> tuple[list[UUID], list[UUID]]:
+        """解析会话共享使用的部门和群组范围，并校验当前工作区成员资格。"""
         membership = await WorkspaceService(self.db).require_active_membership(
             workspace_id,
             user_id,
@@ -521,22 +633,13 @@ class SessionService:
             workspace_id,
             user_id,
         )
-        rows = await self.repo.list_accessible(
-            user_id,
-            workspace_id,
-            department_scope_ids=department_scope_ids,
-            group_ids=[group.id for group in groups],
-        )
-        return [
-            (session, derive_session_status(session.lifecycle, turn_status, end_reason))
-            for session, turn_status, end_reason in rows
-        ]
+        return department_scope_ids, [group.id for group in groups]
 
     async def check_access(
         self,
         session: SessionRecord,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> bool:
         """检查用户是否有权读取某个会话。
 
@@ -562,7 +665,7 @@ class SessionService:
 
         if session.user_id == user_id:
             return True
-        if user_id in session.shared_with:
+        if str(user_id) in session.shared_with:
             return True
         if session.visibility == "public":
             return True
@@ -574,7 +677,7 @@ class SessionService:
             in_shared_department = await DepartmentService(self.db).is_department_in_shared_departments(
                 workspace_id,
                 membership.department_id,
-                session.shared_with_departments,
+                [UUID(item) for item in session.shared_with_departments],
             )
             if in_shared_department:
                 return True
@@ -584,14 +687,14 @@ class SessionService:
         return await GroupService(self.db).is_user_in_groups(
             workspace_id,
             user_id,
-            session.shared_with_groups,
+            [UUID(item) for item in session.shared_with_groups],
         )
 
     async def check_write_access(
         self,
         session: SessionRecord,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> bool:
         """共享仅授予读取权；写入、删除和恢复运行只允许会话创建者。"""
         if session.workspace_id != workspace_id or session.user_id != user_id:
@@ -600,9 +703,9 @@ class SessionService:
 
     async def require_read_access(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> SessionRecord:
         """返回当前用户可读的会话，否则拒绝访问。"""
         session = await self.get_required(session_id)
@@ -612,9 +715,9 @@ class SessionService:
 
     async def require_write_access(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> SessionRecord:
         """返回当前用户拥有的会话，共享读取者不能修改。"""
         session = await self.get_required(session_id)
@@ -622,17 +725,63 @@ class SessionService:
             raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
         return session
 
+    async def require_active_context(
+        self, session_id: UUID, user_id: UUID, workspace_id: UUID
+    ) -> SessionContextView:
+        """会话所有者可在当前工作区使用活跃的领域上下文。"""
+        from session.contexts import active_context
+
+        session = await self.require_write_access(session_id, user_id, workspace_id)
+        if session.lifecycle == "archived":
+            raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
+        context = await active_context(self.db, session_id)
+        if context is None:
+            raise AgentException.message("会话未绑定活跃上下文", status_code=409)
+        return SessionContextView.of(context)
+
+    async def application_inputs(
+        self, session_id: UUID, turn_id: UUID, user_id: UUID, workspace_id: UUID
+    ) -> list[ApplicationInputView]:
+        """限定本轮草稿或正式版本，防止工具从其他页面、其他轮次取到发言。"""
+        context = await self.require_active_context(session_id, user_id, workspace_id)
+        turn = await self.get_turn_required(turn_id)
+        if (
+            context.kind not in {"application_runtime", "application_development"}
+            or turn.context_id != context.id
+            or turn.session_id != session_id
+            or turn.user_id != user_id
+            or turn.workspace_id != workspace_id
+            or turn.status not in TURN_ACTIVE_STATUSES
+        ):
+            raise AgentException.message("当前轮次的应用上下文已失效", status_code=409)
+        inputs = await self.repo.claimed_turn_inputs(session_id, turn_id, user_id)
+        result = []
+        for item in inputs:
+            page = None
+            if item.application_context is not None:
+                page = ApplicationPageContext.model_validate(item.application_context)
+            result.append(
+                ApplicationInputView(
+                    input_id=item.id,
+                    source_input_id=item.client_input_id or str(item.id),
+                    content=item.content,
+                    page=page,
+                )
+            )
+        return result
+
     async def bind_context(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
         *,
         kind: str,
         target_kind: str,
-        target_id: int,
+        target_id: UUID,
         state: dict[str, Any],
         state_version: int = 1,
+        metadata: dict[str, Any] | None = None,
     ) -> SessionContextView:
         """复用或创建目标上下文，并在同一事务内挂起旧上下文、激活目标。"""
         await self.require_write_access(session_id, user_id, workspace_id)
@@ -681,30 +830,30 @@ class SessionService:
             context.state = state
             context.state_version = state_version
             context.status = "active"
+        if metadata:
+            session.extra = {**session.extra, **metadata}
         await self.db.flush()
-        return SessionContextView(
-            id=context.id,
-            session_id=context.session_id,
-            kind=context.kind,
-            target_kind=context.target_kind,
-            target_id=context.target_id,
-            state=dict(context.state or {}),
-            state_version=context.state_version,
-            status=context.status,
-        )
+        if metadata:
+            await self.db.refresh(session, attribute_names=["updated_at"])
+        return SessionContextView.of(context)
 
     async def _require_turn_context_record(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
         context_kind: str,
-        expected_context_id: int | None = None,
+        expected_context_id: UUID | None = None,
+        *,
+        lock: bool = True,
     ) -> SessionContextRecord:
-        """校验本轮冻结的上下文仍是会话当前上下文，并锁住两行供同事务读写。"""
+        """校验本轮冻结的上下文仍为当前上下文，写入时锁定轮次和上下文。"""
         session = await self.require_write_access(session_id, user_id, workspace_id)
-        turn = await self.repo.get_turn_for_update(turn_id, key_share=True)
+        if lock:
+            turn = await self.repo.get_turn_for_update(turn_id, key_share=True)
+        else:
+            turn = await self.repo.get_turn(turn_id)
         if (
             turn is None
             or turn.session_id != session_id
@@ -724,9 +873,14 @@ class SessionService:
                 status_code=409,
                 error_code="application_context_stale",
             )
-        contexts = await self.repo.list_active_contexts_for_update(session_id)
-        context = next((item for item in contexts if item.id == turn.context_id), None)
-        if context is None or context.kind != context_kind:
+        if lock:
+            contexts = await self.repo.list_active_contexts_for_update(session_id)
+            context = next((item for item in contexts if item.id == turn.context_id), None)
+        else:
+            from session.contexts import active_context
+
+            context = await active_context(self.db, session_id)
+        if context is None or context.id != turn.context_id or context.kind != context_kind:
             raise AgentException.message(
                 "当前应用上下文已暂停，请在新轮次中继续",
                 status_code=409,
@@ -738,34 +892,27 @@ class SessionService:
 
     async def require_turn_context(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
         context_kind: str,
+        *,
+        lock: bool = True,
     ) -> SessionContextView:
         """取得本轮开始时绑定的活跃上下文，并验证其仍可用于本次调用。"""
         context = await self._require_turn_context_record(
-            session_id, turn_id, user_id, workspace_id, context_kind
+            session_id, turn_id, user_id, workspace_id, context_kind, lock=lock
         )
-        return SessionContextView(
-            id=context.id,
-            session_id=context.session_id,
-            kind=context.kind,
-            target_kind=context.target_kind,
-            target_id=context.target_id,
-            state=dict(context.state or {}),
-            state_version=context.state_version,
-            status=context.status,
-        )
+        return SessionContextView.of(context)
 
     async def update_turn_context_state(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
-        user_id: int,
-        workspace_id: int,
-        context_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
+        context_id: UUID,
         context_kind: str,
         state: dict[str, Any],
     ) -> SessionContextView:
@@ -780,27 +927,18 @@ class SessionService:
         )
         context.state = state
         await self.db.flush()
-        return SessionContextView(
-            id=context.id,
-            session_id=context.session_id,
-            kind=context.kind,
-            target_kind=context.target_kind,
-            target_id=context.target_id,
-            state=dict(context.state or {}),
-            state_version=context.state_version,
-            status=context.status,
-        )
+        return SessionContextView.of(context)
 
     async def share(
         self,
-        session_id: int,
-        actor_user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        actor_user_id: UUID,
+        workspace_id: UUID,
         *,
         visibility: str,
-        user_ids: list[int],
-        department_ids: list[int],
-        group_ids: list[int],
+        user_ids: list[UUID],
+        department_ids: list[UUID],
+        group_ids: list[UUID],
     ) -> SessionRecord:
         """校验并覆盖会话共享范围，部门范围在读取时动态包含子部门。"""
         session = await self.require_write_access(session_id, actor_user_id, workspace_id)
@@ -826,11 +964,11 @@ class SessionService:
             group_ids=groups,
         )
 
-    async def get(self, session_id: int) -> SessionRecord | None:
+    async def get(self, session_id: UUID) -> SessionRecord | None:
         """查询会话，不存在时返回 None；需要报错时用 get_required。"""
         return await self.repo.get(session_id)
 
-    async def get_required(self, session_id: int) -> SessionRecord:
+    async def get_required(self, session_id: UUID) -> SessionRecord:
         """查询会话，不存在时抛出业务错误。"""
         session = await self.repo.get(session_id)
         if session is None:
@@ -839,9 +977,9 @@ class SessionService:
 
     async def archive(
         self,
-        session_id: int,
-        actor_user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        actor_user_id: UUID,
+        workspace_id: UUID,
     ) -> SessionRecord:
         """归档指定会话，由调用方提交当前异步会话。"""
         session = await self.require_write_access(session_id, actor_user_id, workspace_id)
@@ -851,10 +989,10 @@ class SessionService:
 
     async def rename(
         self,
-        session_id: int,
+        session_id: UUID,
         title: str,
-        actor_user_id: int,
-        workspace_id: int,
+        actor_user_id: UUID,
+        workspace_id: UUID,
     ) -> SessionRecord:
         """重命名会话标题，由调用方提交当前异步会话。"""
         session = await self.require_write_access(session_id, actor_user_id, workspace_id)
@@ -865,9 +1003,9 @@ class SessionService:
 
     async def update_options(
         self,
-        session_id: int,
-        actor_user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        actor_user_id: UUID,
+        workspace_id: UUID,
         changes: dict[str, Any],
     ) -> SessionRecord:
         """PATCH 会话：标题随时可改，模型选项只能在会话空闲时修改。"""
@@ -891,11 +1029,11 @@ class SessionService:
     async def model_option_values(
         self,
         session: SessionRecord | None,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
         options: dict[str, Any],
         *,
-        workflow_id: int | None = None,
+        workflow_id: UUID | None = None,
     ) -> ModelOptionValues:
         """校验模型选项并算出要写入会话的值，不改会话。
 
@@ -931,7 +1069,7 @@ class SessionService:
         if "model_provider_id" in options:
             override = provider_id is not None
         if provider is not None:
-            resolved_provider: str | None = provider.provider_id
+            resolved_provider: UUID | None = provider.provider_id
             provider_config = provider.extra_config
         else:
             resolved_provider = None
@@ -945,8 +1083,8 @@ class SessionService:
     async def apply_model_options(
         self,
         session: SessionRecord,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
         options: dict[str, Any],
     ) -> None:
         """校验并写入会话的模型供应商和思考强度。
@@ -964,28 +1102,17 @@ class SessionService:
         session.thinking_effort = values.thinking_effort
         await self.db.flush()
 
-    async def runtime_model_options(self, session_id: int) -> SessionRecord:
+    async def runtime_model_options(self, session_id: UUID) -> SessionRecord:
         """供子代理读取所属会话冻结的模型策略。"""
         return await self.get_required(session_id)
 
-    async def delete(
-        self,
-        session_id: int,
-        actor_user_id: int,
-        workspace_id: int,
-    ) -> None:
-        """软删除单个会话（级联标记消息、快照、任务等子表），会话沙箱转释放并写销毁 outbox。"""
-        session = await self.require_write_access(session_id, actor_user_id, workspace_id)
-        await self.repo.delete(session)
-        await SandboxService(self.db).release_session(session_id)
-
     async def delete_many(
         self,
-        ids: list[int],
-        actor_user_id: int,
-        workspace_id: int,
+        ids: list[UUID],
+        actor_user_id: UUID,
+        workspace_id: UUID,
     ) -> int:
-        """批量软删除会话，返回实际标记数量。级联同上。"""
+        """释放沙箱并级联软删除会话，返回实际删除数量。沙箱销毁任务在提交后派发。"""
         normalized_ids = list(dict.fromkeys(ids))
         # 先逐个校验写权限，任一无权限即整批失败，不会出现只删掉一部分的情况。
         for session_id in normalized_ids:
@@ -998,9 +1125,9 @@ class SessionService:
     async def lock_interaction_turn(
         self,
         turn_id: UUID,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
         *,
         terminal: bool,
         cancel: bool = False,
@@ -1033,7 +1160,7 @@ class SessionService:
             await self.repo.touch(session)
         return (WakeHint("turn", turn.id),)
 
-    async def latest_turn_id(self, session_id: int) -> UUID | None:
+    async def latest_turn_id(self, session_id: UUID) -> UUID | None:
         """会话最新一轮 lead 回合;尚无轮次时返回 None。"""
         turn = await self.repo.get_latest_turn(session_id)
         return None if turn is None else turn.id
@@ -1042,20 +1169,21 @@ class SessionService:
 
     async def admit_message(
         self,
-        session_id: int | None,
+        session_id: UUID | None,
         content: str,
-        user_id: int,
-        workspace_id: int,
-        agent_id: int | None = None,
-        workflow_id: int | None = None,
+        user_id: UUID,
+        workspace_id: UUID,
+        agent_id: UUID | None = None,
+        workflow_id: UUID | None = None,
         model_options: dict[str, Any] | None = None,
-        team_definition_id: int | None = None,
+        team_definition_id: UUID | None = None,
         additional_context: str | None = None,
         *,
         client_input_id: str | None = None,
-        artifact_ids: list[str] | None = None,
+        artifact_ids: list[UUID] | None = None,
         artifact_references: tuple[ArtifactView, ...] | None = None,
         new_session: bool = False,
+        application_context: dict[str, Any] | None = None,
     ) -> Admission | ClientInputReplay:
         """发消息的准入：取或建会话并校验，用户发言入队，按入队握手（§8.3）落到活跃回合或新建的 queued 回合。
 
@@ -1095,7 +1223,15 @@ class SessionService:
                     referenced_artifact_ids,
                     additional_context,
                     client_input_id,
+                    application_context=application_context,
                 )
+                if application_context is not None:
+                    from application.runtime_service import ApplicationRuntimeService
+
+                    page = ApplicationPageContext.model_validate(application_context)
+                    await ApplicationRuntimeService(self.db).validate_application_context(
+                        workspace_id, user_id, session.id, page
+                    )
         except IntegrityError as exc:
             if client_input_id is None or violated_constraint(exc) != CLIENT_INPUT_INDEX:
                 raise
@@ -1107,6 +1243,7 @@ class SessionService:
                 content,
                 referenced_artifact_ids,
                 new_session=new_session,
+                application_context=application_context,
             )
         turn_id, wake = await self._ensure_lead_turn(session)
         if turn_id is None:
@@ -1127,14 +1264,15 @@ class SessionService:
 
     async def _duplicate_client_input(
         self,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
         client_input_id: str,
-        session_id: int | None,
+        session_id: UUID | None,
         content: str,
-        artifact_ids: list[str],
+        artifact_ids: list[UUID],
         *,
         new_session: bool,
+        application_context: dict[str, Any] | None = None,
     ) -> ClientInputReplay:
         """并发的重复提交在插入时撞上客户端发言ID的唯一索引：先到的那条已经提交，按它返回。本次请求先建的新会话
         还没有输入与回合、也没有交给客户端，软删除它。"""
@@ -1150,6 +1288,7 @@ class SessionService:
             requested,
             content,
             artifact_ids,
+            application_context=application_context,
         )
         if replay is None:
             raise AgentException.message(
@@ -1157,7 +1296,7 @@ class SessionService:
             )
         return replay
 
-    async def _discard_opened_session(self, session_id: int) -> None:
+    async def _discard_opened_session(self, session_id: UUID) -> None:
         """撤销本次请求先建的空会话（与删除会话同一写法，级联软删预建的团队名单）；已有回合或输入的不动。"""
         session = await self.get_required(session_id)
         if await self.latest_turn_id(session_id) is None and not await self.repo.has_pending_input(session_id):
@@ -1165,12 +1304,13 @@ class SessionService:
 
     async def client_input_replay(
         self,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
         client_input_id: str,
-        session_id: int | None,
+        session_id: UUID | None,
         content: str,
-        artifact_ids: list[str] | None = None,
+        artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ClientInputReplay | None:
         """同一发起用户的这个客户端发言ID已经入队时，核对是同一条发言并交回负责它的回合；还没有时为 None。
 
@@ -1188,7 +1328,8 @@ class SessionService:
             session.workspace_id == workspace_id
             and (session_id is None or session_id == record.session_id)
             and record.content == UserMessage(text=content).text
-            and record.artifact_ids == list(artifact_ids or [])
+            and record.artifact_ids == [str(item) for item in artifact_ids or ()]
+            and record.application_context == application_context
         )
         if not same:
             raise AgentException.message(
@@ -1215,11 +1356,11 @@ class SessionService:
     async def open_for_message(
         self,
         content: str,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
         *,
-        agent_id: int | None = None,
-        team_definition_id: int | None = None,
+        agent_id: UUID | None = None,
+        team_definition_id: UUID | None = None,
     ) -> SessionRecord:
         """新会话的首条发言之前先建会话（还没有输入与回合）：按准入同样的规则校验目标，标题取自发言。"""
         return await self._session_for_message(
@@ -1228,12 +1369,12 @@ class SessionService:
 
     async def preview_message(
         self,
-        session_id: int | None,
-        user_id: int,
-        workspace_id: int,
-        agent_id: int | None = None,
-        workflow_id: int | None = None,
-        team_definition_id: int | None = None,
+        session_id: UUID | None,
+        user_id: UUID,
+        workspace_id: UUID,
+        agent_id: UUID | None = None,
+        workflow_id: UUID | None = None,
+        team_definition_id: UUID | None = None,
         model_options: dict[str, Any] | None = None,
     ) -> MessagePreview:
         """发言提交前的读（§8.1）：按准入同样的规则校验目标会话与模型选项，算出本次发言生效的模型选项，不写库。
@@ -1276,13 +1417,13 @@ class SessionService:
 
     async def _session_for_message(
         self,
-        session_id: int | None,
+        session_id: UUID | None,
         content: str,
-        user_id: int,
-        workspace_id: int,
-        agent_id: int | None,
-        workflow_id: int | None,
-        team_definition_id: int | None,
+        user_id: UUID,
+        workspace_id: UUID,
+        agent_id: UUID | None,
+        workflow_id: UUID | None,
+        team_definition_id: UUID | None,
     ) -> SessionRecord:
         """取或建本次消息所属会话并校验，不加会话行锁、不改状态。"""
         session = await self._message_target(
@@ -1301,12 +1442,12 @@ class SessionService:
 
     async def _message_target(
         self,
-        session_id: int | None,
-        user_id: int,
-        workspace_id: int,
-        agent_id: int | None,
-        workflow_id: int | None,
-        team_definition_id: int | None,
+        session_id: UUID | None,
+        user_id: UUID,
+        workspace_id: UUID,
+        agent_id: UUID | None,
+        workflow_id: UUID | None,
+        team_definition_id: UUID | None,
     ) -> SessionRecord | None:
         """校验本次消息的目标：已有会话返回它，新会话（session_id 为空）返回 None。
 
@@ -1358,7 +1499,7 @@ class SessionService:
             await WorkflowService(self.db).require_runnable(session.workflow_id, workspace_id)
         return session
 
-    async def ensure_lead_turn(self, session_id: int) -> tuple[WakeHint, ...]:
+    async def ensure_lead_turn(self, session_id: UUID) -> tuple[WakeHint, ...]:
         """发给 lead 的队友消息（含空闲通知、关停回应）已写入：按入队握手交给活跃回合，或建 queued 回合（§8.3）。
 
         团队域在写入消息的同一事务里调用；返回新建回合的唤醒提示，由调用方随回执交回。
@@ -1376,7 +1517,7 @@ class SessionService:
                 return active, ()
             try:
                 async with self.db.begin_nested():
-                    opened = await self._open_turn(session, uuid4())
+                    opened = await self._open_turn(session)
             except IntegrityError as exc:
                 if not _writer_slot_taken(exc):
                     raise
@@ -1388,7 +1529,9 @@ class SessionService:
             "会话回合准入冲突，请稍后重试", {"session_id": session.id}, status_code=409
         )
 
-    async def _open_turn(self, session: SessionRecord, turn_id: UUID) -> UUID | None:
+    async def _open_turn(
+        self, session: SessionRecord, *, predecessor_id: UUID | None = None
+    ) -> UUID | None:
         """认领未消费输入作起始消息，建 queued 回合（会话随之派生为 running）；没有可认领的输入时返回 None。
 
         纯队友输入在会话不收队友消息（Workflow）、已归档或自动回合数到上限时停放（§8.4），
@@ -1409,13 +1552,15 @@ class SessionService:
             return None
         user_message = UserMessage(text=claimed.text, artifacts=claimed.artifacts)
         message = await self.add_message(session.id, "user", user_message.to_content())
-        turn = await self.repo.insert_queued_turn(turn_id, session, message.id, claimed.origin)
+        turn = await self.repo.insert_queued_turn(
+            session, message.id, claimed.origin, predecessor_id=predecessor_id
+        )
         await self.repo.bind_message_to_turn(message, turn.id)
         await self._consume(claimed, turn.id, message.id)
         await self.repo.touch(session)
         return turn.id
 
-    async def input_turn(self, input_id: int) -> UUID | None:
+    async def input_turn(self, input_id: UUID) -> UUID | None:
         """负责这条输入的回合（发言接口的流按它跟随）：已认领的是认领它的回合；还没认领的是会话的活跃回合，
         它或它的后继必然认领这条输入（I6）；没有活跃回合（会话已归档，或输入不存在）时为 None。"""
         record = await self.repo.get_input(input_id)
@@ -1426,16 +1571,16 @@ class SessionService:
         return await self.repo.active_turn_id(record.session_id)
 
     async def _open_successor(self, session: SessionRecord, turn_id: UUID) -> UUID | None:
-        """终态操作的后半段（§8.3）：同一事务认领未消费输入，有则建后继回合（确定性 ID），返回它；没建时为 None。
+        """持有前驱行锁时复用已有后继，或认领未消费输入并建立后继。
 
-        重跑的终态收敛到同一个后继；写者槽已被占（另有活跃回合，它会认领这些输入）时不建。
+        写者槽已被其他活跃回合占用时，由该回合认领输入。
         """
-        successor = successor_turn_id(turn_id)
-        if await self.repo.get_turn(successor) is not None:
-            return None
+        successor = await self.repo.get_successor_turn_id(turn_id)
+        if successor is not None:
+            return successor
         try:
             async with self.db.begin_nested():
-                return await self._open_turn(session, successor)
+                return await self._open_turn(session, predecessor_id=turn_id)
         except IntegrityError as exc:
             if not _writer_slot_taken(exc):
                 raise
@@ -1443,10 +1588,10 @@ class SessionService:
 
     async def _claim_inputs(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         team: bool,
-        workspace_id: int | None,
+        workspace_id: UUID | None,
     ) -> ClaimedInputs | None:
         """按到达先后合并两类未消费输入（用户发言、发给 lead 的队友消息），FOR UPDATE SKIP LOCKED 取前
         INPUT_CLAIM_LIMIT 条，按正文累计 INPUT_CLAIM_MAX_CHARS 字截断（首条总取）。
@@ -1454,30 +1599,23 @@ class SessionService:
         # 局部导入：team.service 顶层导入了本模块，改顶层会成环。
         from team.service import TeamService
 
-        pending: list[tuple[Any, int, Any, SessionInputRecord | LeadMail | CommandNotice]] = [
-            (item.created_at, 0, item.id, item)
-            for item in await self.repo.lock_pending_inputs(session_id, INPUT_CLAIM_LIMIT)
-        ]
+        pending: list[SessionInputRecord | LeadMail | CommandNotice] = []
+        pending.extend(await self.repo.lock_pending_inputs(session_id, INPUT_CLAIM_LIMIT))
         if team:
             lead_mail = await TeamService(self.db).lock_lead_mail(
                 session_id, INPUT_CLAIM_LIMIT
             )
-            pending.extend(
-                (mail.created_at, 1, mail.id, mail)
-                for mail in lead_mail
-            )
+            pending.extend(lead_mail)
             # 后台命令的完成通知是第三种输入（docs/sandbox-design.md 9.2 节），与队友消息同受自动回合上限约束。
             notices = await SandboxService(self.db).lock_notices(
                 session_id, LEAD_RECIPIENT, INPUT_CLAIM_LIMIT
             )
-            pending.extend(
-                (notice.created_at, 2, notice.command_id, notice)
-                for notice in notices
-            )
-        pending.sort(key=lambda entry: entry[:3])
+            pending.extend(notices)
+        # 同一时间的输入保留来源优先级及各自的数据库顺序，UUID 不参与排序。
+        pending.sort(key=lambda item: item.created_at)
         chosen: list[SessionInputRecord | LeadMail | CommandNotice] = []
         total = 0
-        for *_, item in pending[:INPUT_CLAIM_LIMIT]:
+        for item in pending[:INPUT_CLAIM_LIMIT]:
             total += len(item.content)
             if chosen and total > INPUT_CLAIM_MAX_CHARS:
                 break
@@ -1496,7 +1634,7 @@ class SessionService:
             if workspace_id is None:
                 raise AgentException.message("附件发言缺少工作区上下文")
             references = await ArtifactService(self.db).require_message_references(
-                item.artifact_ids,
+                [UUID(artifact_id) for artifact_id in item.artifact_ids],
                 workspace_id,
                 item.user_id,
             )
@@ -1518,7 +1656,7 @@ class SessionService:
             notices=tuple(item for item in chosen if isinstance(item, CommandNotice)),
         )
 
-    async def _consume(self, claimed: ClaimedInputs, turn_id: UUID, message_id: int) -> None:
+    async def _consume(self, claimed: ClaimedInputs, turn_id: UUID, message_id: UUID) -> None:
         """认领即入史：输入记下入史的轮次与消息，队友消息标已读，与入史的消息同一次提交。"""
         from team.service import TeamService
 
@@ -1533,7 +1671,7 @@ class SessionService:
 
     async def claim_round_inputs(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         stream_offset: int | None = None,
     ) -> RoundInputs:
@@ -1565,7 +1703,7 @@ class SessionService:
             client_input_ids=tuple(item.client_input_id for item in claimed.inputs),
         )
 
-    async def pending_inputs(self, session_id: int) -> list[PendingInput]:
+    async def pending_inputs(self, session_id: UUID) -> list[PendingInput]:
         """排队中、还没被认领的用户发言（P3 的「排队中」），按到达先后；带负责它们的回合。"""
         records = await self.repo.list_pending_inputs(session_id)
         if not records:
@@ -1578,13 +1716,13 @@ class SessionService:
                 session_id=record.session_id,
                 turn_id=turn_id,
                 content=record.content,
-                artifact_ids=tuple(record.artifact_ids),
+                artifact_ids=tuple(UUID(item) for item in record.artifact_ids),
                 created_at=record.created_at,
             )
             for record in records
         ]
 
-    async def turn_summaries(self, session_id: int) -> list[TurnSummary]:
+    async def turn_summaries(self, session_id: UUID) -> list[TurnSummary]:
         """会话的回合按起始消息先后，带各自账本里结果未知的调用（含其下子代理、Workflow 成员的，P2）。"""
         turns = await self.repo.list_session_turns(session_id)
         unknown = await ToolService(self.db).unknown_calls([turn.id for turn in turns])
@@ -1594,20 +1732,25 @@ class SessionService:
                 status=turn.status,
                 started_message_id=turn.started_message_id,
                 created_at=turn.created_at,
+                duration_ms=(
+                    round((turn.completed_at - turn.started_at).total_seconds() * 1000)
+                    if turn.completed_at is not None
+                    else None
+                ),
                 unknown_calls=tuple(unknown.get(turn.id, ())),
             )
             for turn in turns
         ]
 
-    async def message_inputs(self, message_ids: list[int]) -> dict[int, list[tuple[int, str | None]]]:
+    async def message_inputs(self, message_ids: list[UUID]) -> dict[UUID, list[tuple[UUID, str | None]]]:
         """这些消息认领入史的用户发言：消息 ID → (输入 ID, 客户端发言ID)（按到达先后）；没有认领输入的消息不在其中。"""
         return await self.repo.inputs_by_message(message_ids)
 
     @staticmethod
     def resolve_effective_workflow_id(
-        requested_workflow_id: int | None,
+        requested_workflow_id: UUID | None,
         session: SessionRecord | None,
-    ) -> int | None:
+    ) -> UUID | None:
         """本次消息实际生效的 Workflow：请求体的 workflow_id 或会话已锁定的 workflow_id。
 
         会话锁定 Workflow 后前端不再带 workflow_id，只看请求体会让第二轮静默退回普通 Agent
@@ -1652,8 +1795,8 @@ class SessionService:
         return TurnLaunch(
             turn_id=turn.id,
             session_id=session.id,
-            user_id=session.user_id,
-            workspace_id=session.workspace_id,
+            user_id=turn.user_id,
+            workspace_id=turn.workspace_id,
             fresh=not interaction,
             interaction=interaction,
             origin=turn.origin,
@@ -1662,7 +1805,7 @@ class SessionService:
 
     async def add_message(
         self,
-        session_id: int,
+        session_id: UUID,
         role: str,
         content: Any,
         turn_id: UUID | None = None,
@@ -1687,12 +1830,12 @@ class SessionService:
             stream_offset=stream_offset,
         )
 
-    async def list_messages(self, session_id: int) -> list[SessionMessage]:
+    async def list_messages(self, session_id: UUID) -> list[SessionMessage]:
         """查询指定会话的消息历史。"""
         await self.get_required(session_id)
         return await self.repo.list_messages(session_id)
 
-    async def list_messages_in_flight(self, session_id: int) -> list[tuple[SessionMessage, bool]]:
+    async def list_messages_in_flight(self, session_id: UUID) -> list[tuple[SessionMessage, bool]]:
         """会话消息历史，每条带上是否属于执行中的运行（§13.4、P3）。
 
         执行中状态按所属轮次的当前状态判断；终结后的消息作为会话历史读取。
@@ -1701,17 +1844,19 @@ class SessionService:
         states = await self.repo.turn_states(
             {message.turn_id for message in messages if message.turn_id is not None}
         )
-        return [
-            (message, message.turn_id in states and states[message.turn_id][1])
-            for message in messages
-        ]
+        result = []
+        for message in messages:
+            turn_id = message.turn_id
+            in_flight = turn_id is not None and turn_id in states and states[turn_id][1]
+            result.append((message, in_flight))
+        return result
 
     async def list_messages_for_extraction(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
-        through_message_id: int,
-        required_message_ids: tuple[int, int],
+        through_message_id: UUID,
+        required_message_ids: tuple[UUID, UUID],
         limit: int,
     ) -> list[SessionMessage]:
         """读取记忆提取窗口：水位之前最近的消息，固定保留本轮起止消息。
@@ -1725,12 +1870,12 @@ class SessionService:
             limit=limit,
         )
 
-    async def load_context(self, session_id: int) -> list[dict[str, Any]]:
+    async def load_context(self, session_id: UUID) -> list[dict[str, Any]]:
         """按“有效快照 + 水位后消息”加载可恢复的会话上下文。"""
         await self.get_required(session_id)
         snapshot = await self.repo.latest_snapshot(session_id)
         context: list[dict[str, Any]] = []
-        snapshot_through_id: int | None = None
+        snapshot_through_id: UUID | None = None
         if snapshot is not None:
             context.extend(deepcopy(snapshot.messages))
             snapshot_through_id = snapshot.through_message_id
@@ -1748,14 +1893,14 @@ class SessionService:
         turn: SessionTurnRecord,
         snapshot: SessionSnapshot | None,
         rendered_memories: str | None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], UUID | None]:
         """分别加载可压缩历史和必须原样保留的本轮上下文，返回 (history, current, through_message_id)。
 
         through_message_id 是 history 覆盖到的最后一条消息 ID，供压缩写快照作水位；既无快照也无历史消息时为 None。
         """
         # 1. 历史 = 最新有效快照 + 快照水位之后、本轮起始消息之前的消息。
         history: list[dict[str, Any]] = []
-        snapshot_through_id: int | None = None
+        snapshot_through_id: UUID | None = None
         if snapshot is not None:
             history = deepcopy(snapshot.messages)
             snapshot_through_id = snapshot.through_message_id
@@ -1814,10 +1959,10 @@ class SessionService:
 
     async def save_compact_snapshot(
         self,
-        session_id: int,
+        session_id: UUID,
         messages: list[dict[str, Any]],
         summary: str,
-        through_message_id: int,
+        through_message_id: UUID,
     ) -> SessionSnapshot:
         """写入一份压缩快照：此后加载上下文时以它替换 through_message_id 及之前的消息。
 
@@ -1834,8 +1979,8 @@ class SessionService:
         self,
         messages: list[SessionMessage],
         *,
-        additional_contexts: Mapping[int, list[str]] | None = None,
-        rendered_memories_message_id: int | None = None,
+        additional_contexts: Mapping[UUID, list[str]] | None = None,
+        rendered_memories_message_id: UUID | None = None,
         rendered_memories: str | None = None,
     ) -> list[dict[str, Any]]:
         """把持久化消息转换为中立上下文，可对指定消息创建临时请求副本。
@@ -1881,7 +2026,7 @@ class SessionService:
 
     async def lock_turn_for_cancel(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
     ) -> tuple[SessionRecord, SessionTurnRecord]:
         """用户取消的前半段:锁住轮次行(FOR UPDATE)并校验可取消,返回会话与锁住的轮次。
@@ -1933,7 +2078,7 @@ class SessionService:
 
     async def complete_workflow_turn(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         final: AssistantReply,
         *,
@@ -1958,7 +2103,7 @@ class SessionService:
         )
 
     async def end_workflow_turn(
-        self, session_id: int, turn_id: UUID, end_reason: str
+        self, session_id: UUID, turn_id: UUID, end_reason: str
     ) -> tuple[WakeHint, ...]:
         """Workflow 回合失败（failed）或成员结果未知、需要人工处理（needs_attention）：终态操作，调用方带 terminal
         围栏。Workflow 回合的历史里没有 tool_use，成员子运行账本里仍在执行中的意图改 unknown（§6.3）。"""
@@ -2006,7 +2151,7 @@ class SessionService:
         turn: SessionTurnRecord,
         status: str,
         end_reason: str,
-        completed_message_id: int | None = None,
+        completed_message_id: UUID | None = None,
     ) -> UUID | None:
         """轮次走到终态的唯一写法：先锁轮次行（FOR UPDATE，与入队握手的 KEY SHARE 冲突，§8.3），写终态（会话的
         运行态随之派生）、刷新会话的最后活跃时间，再在同一事务里认领未消费输入建后继回合，返回它（没建时为 None）。
@@ -2031,7 +2176,7 @@ class SessionService:
 
     # ---- lead 回合的执行状态与消息 ----
 
-    async def turn_start(self, session_id: int, turn_id: UUID) -> TurnStart:
+    async def turn_start(self, session_id: UUID, turn_id: UUID) -> TurnStart:
         """执行体开始或续跑时的现场；轮次不属于该会话时按不存在处理。"""
         session = await self.get_required(session_id)
         turn = await self.get_turn_required(turn_id)
@@ -2051,7 +2196,7 @@ class SessionService:
 
     async def append_turn_message(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         role: str,
         content: Any,
@@ -2060,7 +2205,7 @@ class SessionService:
         provider: str | None = None,
         model: str | None = None,
         stream_offset: int | None = None,
-    ) -> int:
+    ) -> UUID:
         """往本回合追加一条消息，phase 非空时同一次写推进阶段，返回消息 ID。"""
         message = await self.add_message(
             session_id,
@@ -2118,7 +2263,7 @@ class SessionService:
         )
 
     async def prepare_manual_compaction(
-        self, session_id: int, user_id: int, workspace_id: int,
+        self, session_id: UUID, user_id: UUID, workspace_id: UUID,
     ) -> SessionCompactionSource:
         """短事务内读取历史，模型调用前由调用方释放会话锁。"""
         await self._lock_session_for_compaction(session_id, user_id, workspace_id)
@@ -2135,12 +2280,12 @@ class SessionService:
 
     async def finish_manual_compaction(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
         *,
-        base_snapshot_id: int | None,
-        through_message_id: int,
+        base_snapshot_id: UUID | None,
+        through_message_id: UUID,
         messages: list[dict[str, Any]],
         summary: str,
     ) -> SessionView:
@@ -2158,7 +2303,7 @@ class SessionService:
         )
 
     async def _lock_session_for_compaction(
-        self, session_id: int, user_id: int, workspace_id: int,
+        self, session_id: UUID, user_id: UUID, workspace_id: UUID,
     ) -> SessionRecord:
         """与开启轮次时刷新会话的事务串行，活跃轮次检查只读其状态。"""
         session = await self.repo.get_for_update(session_id)
@@ -2186,11 +2331,11 @@ class SessionService:
 
     async def save_compact_snapshot_if_current(
         self,
-        session_id: int,
-        base_snapshot_id: int | None,
+        session_id: UUID,
+        base_snapshot_id: UUID | None,
         messages: list[dict[str, Any]],
         summary: str,
-        through_message_id: int,
+        through_message_id: UUID,
     ) -> bool:
         """条件写回压缩快照：会话最新快照仍是读上下文时的基线才写，否则丢弃本次结果（另一处已压缩过）。"""
         latest = await self.repo.latest_snapshot(session_id)
@@ -2200,7 +2345,7 @@ class SessionService:
         await self.save_compact_snapshot(session_id, messages, summary, through_message_id)
         return True
 
-    async def suspend_turn(self, session_id: int, turn_id: UUID) -> SessionRecord:
+    async def suspend_turn(self, session_id: UUID, turn_id: UUID) -> SessionRecord:
         """挂起等人：轮次进入 awaiting_interaction（会话随之派生为同值），阶段同值；返回会话。
         """
         session = await self.get_required(session_id)
@@ -2218,9 +2363,9 @@ class SessionService:
 
     async def complete_turn(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
-        completed_message_id: int,
+        completed_message_id: UUID,
     ) -> tuple[WakeHint, ...]:
         """回合完成：轮次 completed（带最终助手消息）、终态原因 completed，会话回到 idle；
         越过最后一个轮次边界才到的输入由后继回合认领（§8.3），返回它的唤醒提示。"""
@@ -2231,7 +2376,7 @@ class SessionService:
             )
         )
 
-    async def fail_turn(self, session_id: int, turn_id: UUID) -> tuple[WakeHint, ...] | None:
+    async def fail_turn(self, session_id: UUID, turn_id: UUID) -> tuple[WakeHint, ...] | None:
         """失败时补齐悬空工具结果并建后继。停止等其他路径已收尾时返回 None。"""
         turn = await self._lock_turn(turn_id)
         if turn.session_id != session_id or turn.status != "running":
@@ -2242,7 +2387,7 @@ class SessionService:
         )
 
     async def abandon_turn(
-        self, session_id: int, turn_id: UUID, uncertain_tool_use_id: str
+        self, session_id: UUID, turn_id: UUID, uncertain_tool_use_id: str
     ) -> tuple[WakeHint, ...]:
         """续跑遇到结果未知且不可重放的调用：转需要人工处理（§6.3、P2）。
 
@@ -2315,7 +2460,7 @@ class SessionService:
 
     async def get_session_turn_execution(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
     ) -> TurnExecutionState:
         """读取属于指定会话的轮次执行状态,不属于时按不存在处理。"""
@@ -2324,7 +2469,7 @@ class SessionService:
             raise AgentException.message("交互轮次不存在", status_code=404)
         return state
 
-    async def get_active_turn(self, session_id: int) -> TurnExecutionState | None:
+    async def get_active_turn(self, session_id: UUID) -> TurnExecutionState | None:
         """会话最新一轮的状态与是否有执行中的任务;尚无轮次时返回 None。"""
         turn = await self.repo.get_latest_turn(session_id)
         if turn is None:
@@ -2349,15 +2494,15 @@ class SessionService:
 class MessageRequest:
     """发言接口的前置校验输入：session_id 为空表示新会话。"""
 
-    session_id: int | None
-    user_id: int
-    workspace_id: int
-    agent_id: int | None
-    workflow_id: int | None
-    team_definition_id: int | None
+    session_id: UUID | None
+    user_id: UUID
+    workspace_id: UUID
+    agent_id: UUID | None
+    workflow_id: UUID | None
+    team_definition_id: UUID | None
 
 
-async def check_message_target(db: AsyncSession, request: MessageRequest) -> int | None:
+async def check_message_target(db: AsyncSession, request: MessageRequest) -> UUID | None:
     """发言准入之前的读校验，返回本次实际生效的 Workflow（分发判据）。
 
     已有会话：只有创建者能继续发消息，且不能借本次请求切换已绑定的 Agent / Workflow / Team。新会话带 Workflow：
@@ -2387,25 +2532,26 @@ async def check_message_target(db: AsyncSession, request: MessageRequest) -> int
     return SessionService.resolve_effective_workflow_id(request.workflow_id, session)
 
 
-async def list_sessions(db: AsyncSession, user_id: int, workspace_id: int) -> list[SessionResponse]:
-    """当前工作区内由所有权、可见性或共享范围授予读取权的会话。"""
-    sessions = await SessionService(db).list_accessible(user_id, workspace_id)
+async def list_sessions(db: AsyncSession, user_id: UUID, workspace_id: UUID) -> list[SessionResponse]:
+    """当前工作区内由所有权、可见性或共享范围授予读取权的普通会话。"""
+    service = SessionService(db)
+    sessions = await service.list_accessible(user_id, workspace_id)
     return [SessionResponse.of(session, status) for session, status in sessions]
 
 
-async def check_read_access(db: AsyncSession, session_id: int, user_id: int, workspace_id: int) -> None:
+async def check_read_access(db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
     await SessionService(db).require_read_access(session_id, user_id, workspace_id)
 
 
-async def check_write_access(db: AsyncSession, session_id: int, user_id: int, workspace_id: int) -> None:
+async def check_write_access(db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
     await SessionService(db).require_write_access(session_id, user_id, workspace_id)
 
 
 async def read_active_turn(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> TurnExecutionState | None:
     """可读会话最新一轮的状态与是否有执行中的任务；尚无轮次时为 None。"""
     service = SessionService(db)
@@ -2415,10 +2561,10 @@ async def read_active_turn(
 
 async def check_turn_subscription(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
-    user_id: int,
-    workspace_id: int,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> None:
     """订阅轮次事件流之前：会话可读，轮次属于该会话。"""
     service = SessionService(db)
@@ -2428,9 +2574,9 @@ async def check_turn_subscription(
 
 async def list_session_messages(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> list[SessionMessageResponse]:
     """可读会话的消息历史，每条带上是否属于执行中的回合。"""
     service = SessionService(db)
@@ -2451,9 +2597,9 @@ async def list_session_messages(
 
 async def list_session_turns(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> list[TurnSummaryResponse]:
     """可读会话的回合（含历史回合）与各自结果未知的工具调用（P2 提示卡）；子运行的调用带它在事件里的 sub_run_id。"""
     service = SessionService(db)
@@ -2464,6 +2610,7 @@ async def list_session_turns(
             status=turn.status,
             started_message_id=turn.started_message_id,
             created_at=turn.created_at,
+            duration_ms=turn.duration_ms,
             unknown_tool_calls=[
                 UnknownToolCallResponse(
                     tool_use_id=call.tool_use_id,
@@ -2491,9 +2638,9 @@ def _sub_run_id(caller_key: str | None) -> str | None:
 
 async def list_pending_inputs(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> list[PendingInputResponse]:
     """可读会话里排队中、还没被认领的用户发言（P3），认领之后不再列出、改由消息列表的 input_ids 对应。"""
     service = SessionService(db)
@@ -2514,44 +2661,43 @@ async def list_pending_inputs(
 
 async def archive_session(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> SessionResponse:
     service = SessionService(db)
     session = await service.archive(session_id, user_id, workspace_id)
-    return SessionResponse.of(session, await service.status_of(session))
+    return await service.response(session, user_id, workspace_id)
 
 
 async def update_session(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
     changes: dict[str, Any],
 ) -> SessionResponse:
     """改标题或模型选项；changes 只含客户端显式提交的字段。"""
     service = SessionService(db)
     session = await service.update_options(session_id, user_id, workspace_id, changes)
-    return SessionResponse.of(session, await service.status_of(session))
+    return await service.response(session, user_id, workspace_id)
 
 
-async def delete_session(db: AsyncSession, session_id: int, user_id: int, workspace_id: int) -> None:
-    await SessionService(db).delete(session_id, user_id, workspace_id)
-
-
-# 批量删除的会话个数不设上限，级联软删各子表的 UPDATE 随所选会话的数据量增长；
-# 单个会话的删除（delete_session）复用同一条路径。
-async def delete_sessions(db: AsyncSession, ids: list[int], user_id: int, workspace_id: int) -> int:
-    """批量软删除，任一无写权限即整批失败；返回实际标记数量。"""
+async def delete_sessions(
+    db: AsyncSession,
+    ids: list[UUID],
+    user_id: UUID,
+    workspace_id: UUID,
+) -> int:
+    """删除一个或多个会话，任一会话无写权限则整批失败。"""
     return await SessionService(db).delete_many(ids, user_id, workspace_id)
 
 
 async def share_session(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
     request: SessionShareRequest,
 ) -> SessionShareResponse:
     """覆盖会话的完整共享范围。"""
@@ -2567,7 +2713,7 @@ async def share_session(
     return SessionShareResponse(
         session_id=session.id,
         visibility=session.visibility,
-        users=session.shared_with,
-        departments=session.shared_with_departments,
-        groups=session.shared_with_groups,
+        users=[UUID(item) for item in session.shared_with],
+        departments=[UUID(item) for item in session.shared_with_departments],
+        groups=[UUID(item) for item in session.shared_with_groups],
     )

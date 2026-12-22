@@ -17,15 +17,14 @@ from team.service import (
     TeamService,
 )
 
-
 # ---------- 激活的读取操作 ----------
 
 
-async def load_activation(db: AsyncSession, activation_id: UUID, member_id: int) -> ActivationState:
+async def load_activation(db: AsyncSession, activation_id: UUID, member_id: UUID) -> ActivationState:
     return await TeamService(db).load_activation(activation_id, member_id)
 
 
-async def read_member_status(db: AsyncSession, session_id: int, name: str) -> str | None:
+async def read_member_status(db: AsyncSession, session_id: UUID, name: str) -> str | None:
     return await TeamService(db).member_status(session_id, name)
 
 
@@ -34,7 +33,7 @@ async def read_member_status(db: AsyncSession, session_id: int, name: str) -> st
 
 async def begin_activation_round(
     db: AsyncSession,
-    member_id: int,
+    member_id: UUID,
     activation_id: UUID,
     identity: str,
 ) -> RoundStart:
@@ -43,7 +42,7 @@ async def begin_activation_round(
 
 async def append_activation_step(
     db: AsyncSession,
-    member_id: int,
+    member_id: UUID,
     activation_id: UUID,
     rows: Sequence[tuple[str, Any]],
     phase: str | None,
@@ -64,7 +63,7 @@ async def append_activation_step(
 
 async def end_activation_cycle(
     db: AsyncSession,
-    member_id: int,
+    member_id: UUID,
     activation_id: UUID,
     report: str,
     last_cycle: bool,
@@ -76,7 +75,7 @@ async def end_activation_cycle(
 
 async def fail_activation(
     db: AsyncSession,
-    member_id: int,
+    member_id: UUID,
     activation_id: UUID,
     error: str,
 ) -> tuple[WakeHint, ...]:
@@ -85,7 +84,7 @@ async def fail_activation(
 
 async def abandon_activation(
     db: AsyncSession,
-    member_id: int,
+    member_id: UUID,
     activation_id: UUID,
     uncertain_tool_use_id: str,
     tool_name: str,
@@ -108,13 +107,13 @@ class TeammateSource:
     agent: AgentRuntimeConfig | None
 
 
-async def read_session_owner(db: AsyncSession, session_id: int) -> tuple[int, int]:
+async def read_session_owner(db: AsyncSession, session_id: UUID) -> tuple[UUID, UUID]:
     """读取操作：会话所有者的用户与工作区（队友激活与 lead 自动回合以会话所有者的身份运行）。"""
     return await TeamService(db).session_owner(session_id)
 
 
 async def read_teammate_source(
-    db: AsyncSession, session_id: int, workspace_id: int, agent_id: int | None
+    db: AsyncSession, session_id: UUID, workspace_id: UUID, agent_id: UUID | None
 ) -> TeammateSource:
     """读取操作：一个快照里读完队友激活的运行边界来源；自建 Agent 不可运行时抛中文业务异常（按激活失败收尾）。"""
     sessions = SessionService(db)

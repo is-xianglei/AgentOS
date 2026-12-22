@@ -1,7 +1,9 @@
+
 import json
 import logging
 from dataclasses import asdict, dataclass
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
@@ -59,7 +61,7 @@ class AgentToolInput(BaseModel):
             "委派自建 Agent 时不传,改传 agent_id"
         ),
     )
-    agent_id: int | None = Field(
+    agent_id: UUID | None = Field(
         default=None,
         description=(
             "委派目标:用户自建 Agent 的 agent_id,取自系统提示里的「可委派 Agent 目录」;"
@@ -181,7 +183,7 @@ class AgentTool(PydanticTool, Reconcilable):
         )
         return json.dumps(asdict(result), ensure_ascii=False)
 
-    async def _delegate(self, agent_id: int, prompt: str, ctx: ToolContext) -> str:
+    async def _delegate(self, agent_id: UUID, prompt: str, ctx: ToolContext) -> str:
         """把任务委派给当前工作区的自建 Agent:先走 agent 域的运行配置校验,再转成 SubAgentSpec 执行。
 
         目标不可用(不存在、跨工作区、已停用、工具绑定失效)时,把中文原因作为结果交回模型,
@@ -243,7 +245,7 @@ class AgentTool(PydanticTool, Reconcilable):
         return ctx.allowed_tool_names
 
     @staticmethod
-    def _delegate_error(agent_id: int, message: str) -> str:
+    def _delegate_error(agent_id: UUID, message: str) -> str:
         """委派目标不可用时的结果:沿用 SubAgentRunReport 形状,error 写中文原因。"""
         result = SubAgentRunReport(
             agent=f"agent:{agent_id}",

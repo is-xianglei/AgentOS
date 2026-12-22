@@ -4,6 +4,9 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints, model_validator
 
+# 模型适配器和 JSONB 提供的是 UUID 文本，仅让 ID 字段在严格校验中接受这种表示。
+MemoryReference = Annotated[UUID, Field(strict=False)]
+
 MemoryType = Literal["user", "feedback", "project", "reference"]
 MemoryStatus = Literal["active", "superseded", "archived"]
 MemorySourceKind = Literal["explicit", "extracted", "dream", "manual"]
@@ -108,14 +111,14 @@ class MemorySearchRequest(BaseModel):
 class MemoryItemSummaryResponse(BaseModel):
     """Memory 列表和搜索结果的精简视图。"""
 
-    id: int = Field(description="Memory ID")
+    id: UUID = Field(description="Memory ID")
     memory_key: str = Field(description="稳定业务标识")
     memory_type: MemoryType = Field(description="Memory 类型")
     name: str = Field(description="人类可读标题")
     description: str = Field(description="供选择器使用的摘要")
     status: MemoryStatus = Field(description="Memory 状态")
     version: int = Field(description="乐观锁版本")
-    superseded_by_id: int | None = Field(description="替代当前记忆的新 Memory ID")
+    superseded_by_id: UUID | None = Field(description="替代当前记忆的新 Memory ID")
     source_kind: MemorySourceKind = Field(description="初始来源类型")
     last_used_at: datetime | None = Field(description="最近 Recall 时间")
     use_count: int = Field(description="Recall 次数")
@@ -128,7 +131,7 @@ class MemoryItemSummaryResponse(BaseModel):
 class MemoryRevisionResponse(BaseModel):
     """不可变 Memory 修订。"""
 
-    id: int = Field(description="修订 ID")
+    id: UUID = Field(description="修订 ID")
     revision: int = Field(description="修订序号")
     memory_type: MemoryType = Field(description="该修订的 Memory 类型")
     name: str = Field(description="该修订的标题")
@@ -144,12 +147,12 @@ class MemoryRevisionResponse(BaseModel):
 class MemorySourceResponse(BaseModel):
     """Memory 来源证据。"""
 
-    id: int = Field(description="来源 ID")
-    revision_id: int = Field(description="关联修订 ID")
-    session_id: int | None = Field(description="来源会话 ID")
+    id: UUID = Field(description="来源 ID")
+    revision_id: UUID = Field(description="关联修订 ID")
+    session_id: UUID | None = Field(description="来源会话 ID")
     turn_id: UUID | None = Field(description="来源轮次 ID")
-    from_message_id: int | None = Field(description="来源消息起点 ID")
-    to_message_id: int | None = Field(description="来源消息终点 ID")
+    from_message_id: UUID | None = Field(description="来源消息起点 ID")
+    to_message_id: UUID | None = Field(description="来源消息终点 ID")
     source_kind: MemorySourceKind = Field(description="来源类型")
     source_excerpt: str | None = Field(description="短来源证据")
     created_at: datetime = Field(description="创建时间")
@@ -185,7 +188,7 @@ class MemorySearchResponse(BaseModel):
 class MemoryDeleteResponse(BaseModel):
     """Memory 软删除结果。"""
 
-    id: int = Field(description="已删除的 Memory ID")
+    id: UUID = Field(description="已删除的 Memory ID")
     deleted: bool = Field(description="是否已删除")
     version: int = Field(description="删除后的版本")
     catalog_version: int = Field(description="删除后的 Catalog 版本")
@@ -204,7 +207,7 @@ class MemoryDreamRollbackResponse(BaseModel):
     """Dream 回滚结果摘要。"""
 
     dream_job_id: UUID = Field(description="被回滚的 Dream 任务 ID")
-    restored_item_ids: list[int] = Field(description="按 Dream 前 Revision 恢复的 Memory ID 列表")
+    restored_item_ids: list[UUID] = Field(description="按 Dream 前 Revision 恢复的 Memory ID 列表")
     rolled_back_catalog_version: int = Field(description="被回滚的 Dream 后 Catalog 版本")
     catalog_version: int = Field(description="回滚完成后的 Catalog 版本")
 
@@ -212,8 +215,8 @@ class MemoryDreamRollbackResponse(BaseModel):
 class MemoryExportRevisionResponse(BaseModel):
     """数据导出中的不可变 Memory 修订。"""
 
-    id: int
-    memory_id: int
+    id: UUID
+    memory_id: UUID
     revision: int
     memory_type: MemoryType
     name: str
@@ -233,13 +236,13 @@ class MemoryExportRevisionResponse(BaseModel):
 class MemoryExportSourceResponse(BaseModel):
     """数据导出中的来源证据。"""
 
-    id: int
-    memory_id: int
-    revision_id: int
-    session_id: int | None
+    id: UUID
+    memory_id: UUID
+    revision_id: UUID
+    session_id: UUID | None
     turn_id: UUID | None
-    from_message_id: int | None
-    to_message_id: int | None
+    from_message_id: UUID | None
+    to_message_id: UUID | None
     source_kind: MemorySourceKind
     source_excerpt: str | None
     created_at: datetime
@@ -253,8 +256,8 @@ class MemoryExportSourceResponse(BaseModel):
 class MemoryExportItemResponse(BaseModel):
     """包含全部正文和审计链的 Memory 导出项。"""
 
-    id: int
-    space_id: int
+    id: UUID
+    space_id: UUID
     memory_key: str
     memory_type: MemoryType
     name: str
@@ -262,7 +265,7 @@ class MemoryExportItemResponse(BaseModel):
     body: str
     status: MemoryStatus
     version: int
-    superseded_by_id: int | None
+    superseded_by_id: UUID | None
     source_kind: MemorySourceKind
     last_used_at: datetime | None
     use_count: int
@@ -278,9 +281,9 @@ class MemoryExportJobResponse(BaseModel):
     """数据导出中的 Memory 后台任务。"""
 
     id: UUID
-    space_id: int
+    space_id: UUID
     job_type: Literal["extract", "dream"]
-    session_id: int | None
+    session_id: UUID | None
     turn_id: UUID | None
     idempotency_key: str
     status: Literal["pending", "running", "retry", "succeeded", "dead"]
@@ -308,11 +311,11 @@ class MemoryExportJobResponse(BaseModel):
 class MemoryExportContextResponse(BaseModel):
     """数据导出中的轮次冻结 Memory 上下文。"""
 
-    id: int
+    id: UUID
     turn_id: UUID
-    space_id: int | None
+    space_id: UUID | None
     catalog_version: int
-    selected_revision_ids: list[int]
+    selected_revision_ids: list[UUID]
     rendered_catalog: str
     rendered_memories: str
     selector_status: Literal["selected", "empty", "degraded"]
@@ -329,9 +332,9 @@ class MemoryExportContextResponse(BaseModel):
 class MemoryExportSpaceResponse(BaseModel):
     """数据导出中的 Space 元数据。"""
 
-    id: int
-    workspace_id: int
-    user_id: int
+    id: UUID
+    workspace_id: UUID
+    user_id: UUID
     catalog_version: int
     last_dream_at: datetime | None
     last_scan_at: datetime | None
@@ -350,8 +353,8 @@ class MemoryExportResponse(BaseModel):
 
     schema_version: Literal["1.0"] = "1.0"
     exported_at: datetime
-    workspace_id: int
-    user_id: int
+    workspace_id: UUID
+    user_id: UUID
     space: MemoryExportSpaceResponse | None
     items: list[MemoryExportItemResponse]
     jobs: list[MemoryExportJobResponse]

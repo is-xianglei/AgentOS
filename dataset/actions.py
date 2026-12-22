@@ -4,7 +4,6 @@
 pyarrow、openpyxl、cryptography 只能在动作层用（数据层 R1 只许 sqlalchemy 与 pydantic）。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import base64
 import csv
@@ -19,9 +18,11 @@ import uuid
 from collections.abc import Sequence
 from pathlib import PurePath
 from typing import Any
+from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import object_storage, task_queue
 from core.config import settings
@@ -29,6 +30,7 @@ from core.errors import AgentException
 from core.object_storage import ObjectStorageUnavailable
 from core.storage_names import IMPORT_SOURCE
 from core.task_queue import ConsumerSpec, TaskQueueUnavailable
+from database.engine import AsyncSessionLocal
 from dataset import curated as curated_scripts
 from dataset import imports as import_scripts
 from dataset import migrations as migration_scripts
@@ -93,7 +95,6 @@ from dataset.service import (
     dataset_error,
 )
 from dataset.sharing import ShareSecretRow
-from database.engine import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -260,8 +261,8 @@ def _spec(
 
 
 async def upload_dataset(db: AsyncSession,
-    workspace_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    actor_user_id: UUID,
     *,
     filename: str,
     data: bytes,
@@ -283,7 +284,7 @@ async def upload_dataset(db: AsyncSession,
 
 
 async def preview_dataset(db: AsyncSession,
-    workspace_id: int, dataset_id: int, offset: int, limit: int
+    workspace_id: UUID, dataset_id: UUID, offset: int, limit: int
 ) -> DatasetPreview:
     content = await dataset_scripts.read_dataset_content(
         db, workspace_id, dataset_id, True, offset, limit
@@ -302,7 +303,7 @@ async def preview_dataset(db: AsyncSession,
 
 
 async def dataset_schema(db: AsyncSession,
-    workspace_id: int, dataset_id: int
+    workspace_id: UUID, dataset_id: UUID
 ) -> DatasetSchema:
     content = await dataset_scripts.read_dataset_content(
         db, workspace_id, dataset_id, False, 0, 5
@@ -363,35 +364,39 @@ def _manual_spec(snapshot: ManualSnapshot, rows: Sequence[Row]) -> NewDatasetSpe
     )
 
 
-async def _release(db: AsyncSession, dataset_id: int, owner: str) -> None:
+async def _release(db: AsyncSession, dataset_id: UUID, owner: str) -> None:
     await dataset_scripts.release_write_lock(db, dataset_id, owner)
 
 
 # ------------------------------------------------------------------ 导入
 
 
-async def _dispatch_import(db: AsyncSession, job_id: str, kind: str) -> None:
+async def _dispatch_import(
+    db: AsyncSession, job_id: UUID, kind: str, *, attempt: str = "initial"
+) -> None:
     """提交之后派发；派发失败把任务置为失败并返回 503（同参考）。"""
+    await db.commit()
     try:
         await task_queue.publish(
             _IMPORT_TOPIC,
-            {"job_id": job_id, "kind": kind},
-            task_queue.message_id(_IMPORT_TOPIC, f"{job_id}:{kind}"),
+            {"job_id": str(job_id), "kind": kind},
+            f"{_IMPORT_TOPIC}:{job_id}:{kind}:{attempt}",
         )
     except TaskQueueUnavailable as exc:
         await import_scripts.mark_import_dispatch_failed(db, job_id)
+        await db.commit()
         raise dataset_error(
             "task_queue_unavailable", "后台任务通道不可用，数据集导入任务未投递"
         ) from exc
 
 
 async def start_import(db: AsyncSession,
-    workspace_id: int, user_id: int, *, filename: str, data: bytes
+    workspace_id: UUID, user_id: UUID, *, filename: str, data: bytes
 ) -> DatasetImportJob:
     extension = _extension(filename)
     if extension not in IMPORT_EXTENSIONS:
         raise dataset_error("validation_failed", "在线新建表格仅支持 CSV、XLSX 或 XLS 文件")
-    job_id = str(uuid.uuid4())
+    job_id = uuid.uuid7()
     key = IMPORT_SOURCE.pattern.format(job_id=job_id, extension=extension)
     try:
         await object_storage.put_object(key, data)
@@ -414,15 +419,16 @@ async def start_import(db: AsyncSession,
 
 
 async def commit_import(db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    job_id: str,
+    workspace_id: UUID,
+    user_id: UUID,
+    job_id: UUID,
     request: CreateTableRequest,
 ) -> DatasetImportJob:
     job = await import_scripts.queue_import_commit(
         db, workspace_id, user_id, job_id, request
     )
-    await _dispatch_import(db, job_id, "commit")
+    # 允许用户修改字段后重新提交，每次合法提交都有独立的去重键。
+    await _dispatch_import(db, job_id, "commit", attempt=str(uuid.uuid7()))
     return job
 
 
@@ -522,7 +528,11 @@ async def _commit(db: AsyncSession, ticket: ImportTicket) -> None:
 
 async def handle_import_message(db: AsyncSession, payload: dict[str, Any]) -> None:
     """消费 dataset.import：先认领阶段（状态不对说明已处理或被重投，直接确认），再解析或建数据集。"""
-    job_id = str(payload.get("job_id") or "")
+    try:
+        job_id = UUID(payload["job_id"])
+    except (KeyError, ValueError, AttributeError, TypeError):
+        logger.error("数据集任务消息中的 job_id 无效，已丢弃")
+        return
     kind = str(payload.get("kind") or "")
     if kind not in {"inspect", "commit"}:
         logger.error("未知的数据集导入任务类型，已丢弃：%r", kind)
@@ -543,8 +553,8 @@ async def handle_import_message(db: AsyncSession, payload: dict[str, Any]) -> No
         )
 
 
-def start_dataset_workers() -> None:
-    """lifespan 启动时调用：配置了 NATS 才起导入与迁移消费者。"""
+def dataset_consumers() -> list[ConsumerSpec]:
+    """组装导入与迁移消费者，提交完成才允许确认消息。"""
 
     async def on_import(payload: dict[str, Any]) -> None:
         async with AsyncSessionLocal() as db:
@@ -564,23 +574,17 @@ def start_dataset_workers() -> None:
                 await db.rollback()
                 raise
 
-    task_queue.start_consumers(
-        [
-            ConsumerSpec(name=_IMPORT_TOPIC, durable="agentos-dataset-import", handler=on_import),
-            ConsumerSpec(name=_MIGRATE_TOPIC, durable="agentos-dataset-migrate", handler=on_migrate),
-        ]
-    )
-
-
-async def stop_dataset_workers() -> None:
-    await task_queue.stop_consumers()
+    return [
+        ConsumerSpec(name=_IMPORT_TOPIC, durable="agentos-dataset-import", handler=on_import),
+        ConsumerSpec(name=_MIGRATE_TOPIC, durable="agentos-dataset-migrate", handler=on_migrate),
+    ]
 
 
 # ------------------------------------------------------------------ 维护
 
 
 async def create_table(db: AsyncSession,
-    workspace_id: int, user_id: int, request: CreateTableRequest
+    workspace_id: UUID, user_id: UUID, request: CreateTableRequest
 ) -> CreatedTable:
     try:
         name, columns, primary_key = build_columns(
@@ -616,7 +620,7 @@ async def create_table(db: AsyncSession,
 
 
 async def upload_manual_version(db: AsyncSession,
-    workspace_id: int, dataset_id: int, *, filename: str, data: bytes
+    workspace_id: UUID, dataset_id: UUID, *, filename: str, data: bytes
 ) -> UploadVersionResult:
     """持写锁出新版本：表头须与原始表头或字段标识一致，按字段契约校验后写 Parquet。"""
     owner = _owner()
@@ -687,7 +691,7 @@ async def _edited_version(
 
 
 async def edit_rows(db: AsyncSession,
-    workspace_id: int, dataset_id: int, request: RowEditsRequest
+    workspace_id: UUID, dataset_id: UUID, request: RowEditsRequest
 ) -> RowEditResult:
     edits = request.model_dump()
     if edit_count(edits) == 0:
@@ -723,7 +727,7 @@ async def edit_rows(db: AsyncSession,
 
 
 async def declare_primary_key(db: AsyncSession,
-    workspace_id: int, dataset_id: int, primary_key: str
+    workspace_id: UUID, dataset_id: UUID, primary_key: str
 ) -> ContractResult:
     keys = tuple(parse_primary_key(primary_key))
     if not keys:
@@ -757,7 +761,7 @@ async def declare_primary_key(db: AsyncSession,
 
 
 async def export_dataset(db: AsyncSession,
-    workspace_id: int, dataset_id: int, fmt: str
+    workspace_id: UUID, dataset_id: UUID, fmt: str
 ) -> tuple[bytes, str, str]:
     """导出最新版本：返回 (内容, 文件名, media type)。"""
     snapshot = await dataset_scripts.read_manual_snapshot(
@@ -803,9 +807,9 @@ def _reveal(cipher: Any, row: ShareSecretRow) -> str | None:
 
 
 async def create_share(db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    dataset_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    dataset_id: UUID,
     request: CreateShareRequest,
 ) -> ShareCreated:
     token = secrets.token_urlsafe(32)
@@ -829,7 +833,7 @@ async def create_share(db: AsyncSession,
 
 
 async def list_shares(db: AsyncSession,
-    workspace_id: int, user_id: int, dataset_id: int
+    workspace_id: UUID, user_id: UUID, dataset_id: UUID
 ) -> list[ShareItem]:
     rows = await share_scripts.read_share_secrets(db, workspace_id, user_id, dataset_id)
     cipher = share_cipher()
@@ -848,9 +852,9 @@ async def list_shares(db: AsyncSession,
 
 
 async def review_change(db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    change_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    change_id: UUID,
     request: ReviewChangeRequest,
 ) -> ShareChange:
     decision = request.decision.strip().lower()
@@ -986,7 +990,7 @@ async def public_submit(db: AsyncSession,
 
 
 async def export_curated(db: AsyncSession,
-    workspace_id: int, dataset_id: int, fmt: str
+    workspace_id: UUID, dataset_id: UUID, fmt: str
 ) -> tuple[bytes, str, str]:
     """导出最新已批准版本：返回 (内容, 文件名, media type)。"""
     name, columns, rows = await curated_scripts.read_curated_export(db, workspace_id, dataset_id)
@@ -1002,18 +1006,20 @@ async def export_curated(db: AsyncSession,
 
 
 async def submit_migration(db: AsyncSession,
-    workspace_id: int, user_id: int, dataset_id: int
+    workspace_id: UUID, user_id: UUID, dataset_id: UUID
 ) -> DatasetMigrationJob:
     """提交之后派发；派发失败把任务置为失败并返回 503（同参考）。"""
     job = await migration_scripts.submit_migration(db, workspace_id, user_id, dataset_id)
+    await db.commit()
     try:
         await task_queue.publish(
             _MIGRATE_TOPIC,
-            {"job_id": job.job_id},
-            task_queue.message_id(_MIGRATE_TOPIC, job.job_id),
+            {"job_id": str(job.job_id)},
+            f"{_MIGRATE_TOPIC}:{job.job_id}",
         )
     except TaskQueueUnavailable as exc:
         await migration_scripts.mark_migration_dispatch_failed(db, job.job_id)
+        await db.commit()
         raise dataset_error(
             "task_queue_unavailable", "后台任务通道不可用，迁移任务未投递"
         ) from exc
@@ -1046,7 +1052,11 @@ async def _migrate(db: AsyncSession, ticket: MigrationTicket) -> None:
 
 async def handle_migration_message(db: AsyncSession, payload: dict[str, Any]) -> None:
     """消费 dataset.migrate：认领后读最新已批准版本、建副本；失败写进任务，不重投。"""
-    job_id = str(payload.get("job_id") or "")
+    try:
+        job_id = UUID(payload["job_id"])
+    except (KeyError, ValueError, AttributeError, TypeError):
+        logger.error("数据集任务消息中的 job_id 无效，已丢弃")
+        return
     ticket = await migration_scripts.claim_migration(db, job_id)
     if ticket is None:
         return

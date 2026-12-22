@@ -1,15 +1,13 @@
 from datetime import datetime
-from typing import Annotated
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from team_definition.models import RESERVED_MEMBER_NAMES
 
-PositiveId = Annotated[int, Field(gt=0)]
-
 
 class TeamDefinitionMemberItem(BaseModel):
-    agent_id: PositiveId = Field(description="成员对应的自建Agent ID")
+    agent_id: UUID = Field(description="成员对应的自建Agent ID")
     name: str = Field(min_length=1, max_length=120, description="成员名，Team内唯一")
     role: str = Field(min_length=1, max_length=120, description="成员角色说明")
     sort_order: int = Field(default=0, ge=0, description="展示与预建顺序，越小越靠前")
@@ -118,7 +116,7 @@ class TeamDefinitionUpdateRequest(BaseModel):
 
 
 class TeamDefinitionMemberResponse(BaseModel):
-    agent_id: int = Field(description="成员对应的自建Agent ID")
+    agent_id: UUID = Field(description="成员对应的自建Agent ID")
     agent_name: str | None = Field(default=None, description="成员Agent名称，Agent被删除后为空")
     name: str = Field(description="成员名")
     role: str = Field(description="成员角色说明")
@@ -128,12 +126,12 @@ class TeamDefinitionMemberResponse(BaseModel):
 
 
 class TeamDefinitionResponse(BaseModel):
-    id: int = Field(description="Team定义ID")
-    workspace_id: int = Field(description="所属工作区ID")
+    id: UUID = Field(description="Team定义ID")
+    workspace_id: UUID = Field(description="所属工作区ID")
     name: str = Field(description="Team名称")
     description: str | None = Field(default=None, description="Team用途说明")
     is_enabled: bool = Field(description="是否启用")
-    created_by_user_id: int = Field(description="创建者用户ID")
+    created_by_user_id: UUID = Field(description="创建者用户ID")
     members: list[TeamDefinitionMemberResponse] = Field(
         default_factory=list,
         description="成员名单，按 sort_order 升序，相同时按添加先后",

@@ -1,6 +1,7 @@
 """模型服务接口，供应商与场景配置要求模型管理权限。"""
 
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Request
 
@@ -50,7 +51,7 @@ async def create_provider(
 @router.put("/providers/{provider_id}", response_model=ApiResponse[ModelProviderResponse])
 async def update_provider(
     db: DatabaseSession,
-    provider_id: str,
+    provider_id: UUID,
     payload: ModelProviderUpdate,
     request: Request,
     user: CurrentUser,
@@ -61,7 +62,7 @@ async def update_provider(
 
 @router.delete("/providers/{provider_id}", response_model=ApiResponse[dict[str, bool]])
 async def delete_provider(
-    provider_id: str,
+    provider_id: UUID,
     request: Request,
     user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -74,7 +75,7 @@ async def delete_provider(
 @router.post("/providers/{provider_id}/test", response_model=ApiResponse[ModelTestResponse])
 async def test_provider(
     db: DatabaseSession,
-    provider_id: str,
+    provider_id: UUID,
     request: Request,
     user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

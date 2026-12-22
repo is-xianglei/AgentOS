@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -20,8 +20,8 @@ class MemoryJobRepository:
     async def enqueue_extract(
         self,
         *,
-        space_id: int,
-        session_id: int,
+        space_id: UUID,
+        session_id: UUID,
         turn_id: UUID,
         idempotency_key: str,
         max_attempts: int,
@@ -36,11 +36,9 @@ class MemoryJobRepository:
         available_at 未显式传入时使用 DB 时钟，与认领条件的 func.now() 同源，
         避免应用时钟偏快导致刚入队的 Job 无法被就地认领。
         """
-        job_id = uuid4()
         stmt = (
             insert(MemoryJobRecord)
             .values(
-                id=job_id,
                 job_type="extract",
                 space_id=space_id,
                 session_id=session_id,
@@ -75,7 +73,7 @@ class MemoryJobRepository:
     async def enqueue_dream(
         self,
         *,
-        space_id: int,
+        space_id: UUID,
         idempotency_key: str,
         max_attempts: int,
         model: str | None,
@@ -88,7 +86,6 @@ class MemoryJobRepository:
         stmt = (
             insert(MemoryJobRecord)
             .values(
-                id=uuid4(),
                 job_type="dream",
                 space_id=space_id,
                 session_id=None,
@@ -121,7 +118,7 @@ class MemoryJobRepository:
             raise RuntimeError("幂等创建Dream Job后无法重新读取")
         return existing
 
-    async def has_live_dream(self, space_id: int) -> bool:
+    async def has_live_dream(self, space_id: UUID) -> bool:
         """判断 Space 是否已有仍可执行或正在执行的 Dream Job。"""
         stmt = (
             select(MemoryJobRecord.id)
@@ -138,8 +135,8 @@ class MemoryJobRepository:
 
     async def has_succeeded_extract_for_session_since(
         self,
-        space_id: int,
-        session_id: int,
+        space_id: UUID,
+        session_id: UUID,
         since: datetime,
     ) -> bool:
         """判断 Session 在指定时间后是否已有成功提取。"""
@@ -163,13 +160,16 @@ class MemoryJobRepository:
         job: MemoryJobRecord,
         *,
         base_catalog_version: int,
-        revision_ids: list[int],
+        revision_ids: list[UUID],
     ) -> MemoryJobRecord:
         """保存 Dream 读取时的 Catalog 版本和 Revision ID 集合。"""
         if job.job_type != "dream":
             raise RuntimeError("只有Dream Job可以保存Dream快照")
         job.base_catalog_version = base_catalog_version
-        job.payload = {**(job.payload or {}), "revision_ids": list(revision_ids)}
+        job.payload = {
+            **(job.payload or {}),
+            "revision_ids": [str(revision_id) for revision_id in revision_ids],
+        }
         await self.db.flush()
         await self.db.refresh(job)
         return job
@@ -202,8 +202,8 @@ class MemoryJobRepository:
 
     async def get_by_id_for_scope(
         self,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         job_id: UUID,
         *,
         for_update: bool = False,
@@ -224,117 +224,85 @@ class MemoryJobRepository:
             stmt = stmt.with_for_update(of=MemoryJobRecord)
         return (await self.db.scalars(stmt)).first()
 
-    async def claim_available(
-        self,
-        *,
-        worker_id: str,
-        lease_seconds: float,
-        limit: int,
-        job_id: UUID | None = None,
-        job_type: str | None = None,
-        payload_mode: str | None = None,
-        workspace_id: int | None = None,
-        user_id: int | None = None,
-        now: datetime | None = None,
-    ) -> list[MemoryJobRecord]:
-        """使用 SKIP LOCKED 认领当前可执行 Job。
-
-        调用方须在调用 LLM 前提交认领会话，避免持有行锁等待外部 I/O。
-        now 未显式传入时使用 DB 时钟，与 available_at 的写入时间源保持一致。
-        """
-        if (workspace_id is None) != (user_id is None):
-            raise ValueError("workspace_id 和 user_id 必须同时提供")
-
-        claimed_at: datetime | ColumnElement[datetime]
-        if now is not None:
-            claimed_at = now
-        else:
-            claimed_at = func.now()
-
-        # 以下过滤条件同时用于「清理耗尽的 Job」和「认领」两条语句。
-        scope_conditions: list[ColumnElement[bool]] = []
-        if job_id is not None:
-            scope_conditions.append(MemoryJobRecord.id == job_id)
-        if job_type is not None:
-            scope_conditions.append(MemoryJobRecord.job_type == job_type)
-        if payload_mode is not None:
-            scope_conditions.append(MemoryJobRecord.payload["mode"].as_string() == payload_mode)
-        if workspace_id is not None and user_id is not None:
-            scoped_space_ids = select(MemorySpaceRecord.id).where(
-                MemorySpaceRecord.workspace_id == workspace_id,
-                MemorySpaceRecord.user_id == user_id,
-                MemorySpaceRecord.is_deleted.is_(False),
-            )
-            scope_conditions.append(MemoryJobRecord.space_id.in_(scoped_space_ids))
-
-        # 租约已过期且尝试次数已用完的 running Job 不会再被认领，先转为 dead，
-        # 否则它会永远停在 running。
-        await self.db.execute(
-            update(MemoryJobRecord)
-            .where(
-                MemoryJobRecord.status == "running",
-                MemoryJobRecord.lease_until.is_not(None),
-                MemoryJobRecord.lease_until <= func.now(),
-                MemoryJobRecord.attempts >= MemoryJobRecord.max_attempts,
-                MemoryJobRecord.is_deleted.is_(False),
-                *scope_conditions,
-            )
-            .values(
-                status="dead",
-                finished_at=func.now(),
-                worker_id=None,
-                lease_until=None,
-                last_error_code="attempts_exhausted",
-                last_error_message="Lease到期且已达到最大尝试次数",
-            )
-        )
-
-        # 可认领的 Job：到期的 pending/retry，或租约已过期的 running（原 Worker 视为已失联）。
-        available_condition = and_(
+    @staticmethod
+    def _due_condition(min_age: timedelta) -> ColumnElement[bool]:
+        """使用数据库时钟判断可认领时间。恢复时给正常消息留出处理时间。"""
+        waiting = and_(
             MemoryJobRecord.status.in_(("pending", "retry")),
-            MemoryJobRecord.available_at <= func.now(),
+            MemoryJobRecord.available_at <= func.now() - min_age,
             or_(
                 MemoryJobRecord.lease_until.is_(None),
                 MemoryJobRecord.lease_until <= func.now(),
             ),
         )
-        expired_running_condition = and_(
+        expired = and_(
             MemoryJobRecord.status == "running",
-            MemoryJobRecord.lease_until.is_not(None),
             MemoryJobRecord.lease_until <= func.now(),
         )
-        conditions = [
-            or_(available_condition, expired_running_condition),
-            MemoryJobRecord.attempts < MemoryJobRecord.max_attempts,
-            MemoryJobRecord.is_deleted.is_(False),
-            *scope_conditions,
-        ]
+        return or_(waiting, expired)
 
+    async def due_job_ids(self, job_type: str, min_age: timedelta, limit: int) -> list[UUID]:
+        """只读待补发的任务 ID，认领和过期处理都由消息消费者完成。"""
         stmt = (
-            select(MemoryJobRecord)
-            .where(*conditions)
+            select(MemoryJobRecord.id)
+            .where(
+                MemoryJobRecord.job_type == job_type,
+                MemoryJobRecord.is_deleted.is_(False),
+                self._due_condition(min_age),
+            )
             .order_by(MemoryJobRecord.available_at, MemoryJobRecord.id)
             .limit(limit)
-            .with_for_update(of=MemoryJobRecord, skip_locked=True)
         )
-        jobs = list(await self.db.scalars(stmt))
-        lease_until = claimed_at + timedelta(seconds=lease_seconds)
-        for job in jobs:
-            job.status = "running"
-            job.worker_id = worker_id
-            job.lease_until = lease_until
-            job.attempts += 1
-            if job.started_at is None:
-                job.started_at = claimed_at
-            job.finished_at = None
-            job.last_error_code = None
-            job.last_error_message = None
+        return list(await self.db.scalars(stmt))
 
+    async def claim_job(
+        self,
+        job_id: UUID,
+        job_type: str,
+        *,
+        worker_id: str,
+        lease_seconds: float,
+        scope: tuple[UUID, UUID] | None,
+    ) -> bool:
+        """仅认领消息指定的任务。就地提取时还要校验可信的工作区和用户。"""
+        stmt = select(MemoryJobRecord).where(
+            MemoryJobRecord.id == job_id,
+            MemoryJobRecord.job_type == job_type,
+            MemoryJobRecord.is_deleted.is_(False),
+            self._due_condition(timedelta(0)),
+        )
+        if scope is not None:
+            workspace_id, user_id = scope
+            stmt = stmt.join(MemorySpaceRecord, MemoryJobRecord.space_id == MemorySpaceRecord.id)
+            stmt = stmt.where(
+                MemorySpaceRecord.workspace_id == workspace_id,
+                MemorySpaceRecord.user_id == user_id,
+                MemorySpaceRecord.is_deleted.is_(False),
+            )
+        job = await self.db.scalar(stmt.with_for_update(of=MemoryJobRecord, skip_locked=True))
+        if job is None:
+            return False
+        # 已到上限的任务可能在最后一次尝试时失租，不能一直停在 running。
+        if job.attempts >= job.max_attempts:
+            job.status = "dead"
+            job.finished_at = func.now()
+            job.worker_id = None
+            job.lease_until = None
+            job.last_error_code = "attempts_exhausted"
+            job.last_error_message = "Lease到期且已达到最大尝试次数"
+            await self.db.flush()
+            return False
+        job.status = "running"
+        job.worker_id = worker_id
+        job.lease_until = func.now() + timedelta(seconds=lease_seconds)
+        job.attempts += 1
+        if job.started_at is None:
+            job.started_at = func.now()
+        job.finished_at = None
+        job.last_error_code = None
+        job.last_error_message = None
         await self.db.flush()
-        # DB 时钟表达式在 flush 后过期，refresh 读回真实时间戳供进程内后续判断。
-        for job in jobs:
-            await self.db.refresh(job)
-        return jobs
+        return True
 
     async def release_worker_leases(self, worker_id: str) -> int:
         """把指定 Worker 认领中的 Job 交还队列，返回交还数量。

@@ -12,7 +12,7 @@ import posixpath
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +35,6 @@ from harness.domain.sandbox import (
     SandboxUnavailable,
     SandboxUnsupported,
     SandboxUser,
-    command_id_for,
     notice_recipient,
     resolve_path,
     tail_text,
@@ -53,6 +52,7 @@ from sandbox.service import (
     list_session_commands,
     mark_sandbox_lost,
     open_command,
+    read_call_command,
     read_command_sandbox,
     read_session_command,
     read_session_sandbox,
@@ -107,7 +107,7 @@ class SandboxConfig:
 class BoundSandbox:
     """获取到的会话沙箱：行 ID、驱动句柄与布局；reset_notice 非空表示这次调用发现沙箱丢失并重建了。"""
 
-    row_id: int
+    row_id: UUID
     ref: SandboxRef
     layout: SandboxLayout
     reset_notice: str | None = None
@@ -146,9 +146,9 @@ class SessionSandboxes:
     async def acquire(
         self,
         db: AsyncSession,
-        session_id: int,
-        workspace_id: int,
-        user_id: int | None,
+        session_id: UUID,
+        workspace_id: UUID,
+        user_id: UUID | None,
     ) -> BoundSandbox:
         """取会话的沙箱：已有就恢复，没有就认领后新建，归档的从快照恢复（5.2 节）。"""
         driver = self.driver()
@@ -352,11 +352,6 @@ class CallSandbox:
         if result.exit_code != 0:
             raise SandboxUnavailable(f"准备临时目录失败: {result.stderr.strip()[:200]}")
 
-    def _command_id(self) -> UUID:
-        call = self._scope.call
-        # 没有根运行（只在测试与直接调用里出现）时随机生成：没有账本键，也就谈不上重放。
-        return command_id_for(call) if call is not None else uuid4()
-
     # ---- 命令 ----
 
     async def run_command(
@@ -373,20 +368,16 @@ class CallSandbox:
         driver = self._sandboxes.driver()
         bound = await self._acquire()
         scope = self._scope
-        command_id = self._command_id()
         timeout = config.timeout_for(timeout_seconds)
         workdir = resolve_path(cwd or bound.layout.workspace, bound.layout.workspace)
         call = scope.call
         row = await open_command(
             scope.db,
             CommandOpen(
-                command_id=command_id,
                 sandbox_row_id=bound.row_id,
                 session_id=scope.session_id,
                 user_id=scope.user_id,
-                run_id=call.run_id if call else None,
-                caller_key=call.caller_key if call else None,
-                tool_use_id=call.tool_use_id if call else None,
+                call=call,
                 command=script,
                 cwd=workdir,
                 run_as=self._run_as.value,
@@ -397,6 +388,7 @@ class CallSandbox:
                 max_running=config.max_running_commands,
             ),
         )
+        command_id = row.command_id
         if row.state.terminal:
             # 重放：同一次调用的命令已经结束，直接交回账本里的结果。
             return self._with_notice(self._row_view(row, bound))
@@ -473,7 +465,6 @@ class CallSandbox:
     async def _finish(
         self, driver: SandboxDriver, bound: BoundSandbox, row: CommandRow
     ) -> CommandView:
-        scope = self._scope
         _, outcome = await self._tail(driver, bound, row.command_id)
         finished = await finish_command(self._scope.db, row.command_id, outcome)
         assert finished is not None
@@ -580,12 +571,10 @@ class CallSandbox:
         call = self._scope.call
         if call is None:
             return None
-        command_id = command_id_for(call)
-        row = await read_session_command(
-            self._scope.db, self._scope.session_id, command_id
-        )
+        row = await read_call_command(self._scope.db, self._scope.session_id, call)
         if row is None:
             return None
+        command_id = row.command_id
         if row.state.terminal:
             return row.view()
         binding = await self._binding_of(command_id)

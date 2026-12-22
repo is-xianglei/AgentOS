@@ -9,13 +9,11 @@ Workflow 节点各自拼接执行参数。
 import json
 import logging
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
-from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
@@ -28,11 +26,11 @@ from harness.domain.review import check_capability
 from harness.domain.tool import (
     ScopedGrant,
     ShellAccess,
-    WakeSink,
     ToolCallKey,
     ToolContext,
     ToolOutput,
     ToolProfile,
+    WakeSink,
 )
 from hooks import HookContext, HookEvent, get_hook_registry
 from tools.service import LedgerEntry
@@ -69,13 +67,13 @@ class CallSite:
     assistant 消息、账本里已有的记录（审批后执行、safe 重放时非空）、归属的 Agent、工具来源，
     以及提交后发事件用的事件总线（没有时事件丢弃）。"""
 
-    session_id: int
+    session_id: UUID
     tool_name: str
     tool_use_id: str | None
     arguments: dict[str, Any]
-    message_id: int | None
+    message_id: UUID | None
     existing: LedgerEntry | None
-    agent_id: int | None
+    agent_id: UUID | None
     source: str | None
     bus: RunBus | None
 
@@ -102,9 +100,9 @@ class CallBinding(Protocol):
     def sandbox(
         self,
         *,
-        session_id: int,
-        workspace_id: int | None,
-        user_id: int | None,
+        session_id: UUID,
+        workspace_id: UUID | None,
+        user_id: UUID | None,
         profile: ToolProfile,
         access: ShellAccess,
         tmp_root: Path | None,
@@ -124,7 +122,7 @@ class ToolExecutionContext:
 
     profile: ToolProfile
     principal_name: str
-    agent_id: int | None = None
+    agent_id: UUID | None = None
     allowed_skill_names: frozenset[str] | None = None
     shell_access: ShellAccess = ShellAccess.FULL
     shell_tmp_root: Path | None = None
@@ -182,7 +180,7 @@ class ToolExecutor:
     async def run(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         tool_name: str,
         input_args: dict[str, Any],
         *,
@@ -191,8 +189,8 @@ class ToolExecutor:
         bus: RunBus | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
-        user_id: int | None = None,
-        workspace_id: int | None = None,
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
         shell_access: ShellAccess = ShellAccess.FULL,
         shell_tmp_root: Path | None = None,
         allowed_skill_names: frozenset[str] | None = None,
@@ -418,7 +416,7 @@ class ToolGateway:
     profile: ToolProfile
     principal_name: str
     policies: ToolSet
-    agent_id: int | None = None
+    agent_id: UUID | None = None
     allowed_skill_names: frozenset[str] | None = None
     shell_access: ShellAccess = ShellAccess.FULL
     shell_tmp_root: Path | None = None
@@ -481,7 +479,7 @@ class ToolGateway:
         policies: ToolSet,
         requested_names: list[str] | tuple[str, ...] | frozenset[str] | None = None,
         strict: bool = True,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         allowed_skill_names: frozenset[str] | None = None,
         shell_access: ShellAccess = ShellAccess.FULL,
         shell_tmp_root: Path | None = None,
@@ -534,7 +532,7 @@ class ToolGateway:
         principal_name: str,
         policies: ToolSet,
         strict: bool = True,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         allowed_skill_names: frozenset[str] | None = None,
         shell_access: ShellAccess = ShellAccess.FULL,
         shell_tmp_root: Path | None = None,
@@ -582,21 +580,21 @@ class ToolGateway:
 
     async def run(
         self,
-        session_id: int,
+        session_id: UUID,
         tool_name: str,
         input_args: dict[str, Any],
         *,
         tool_use_id: str | None = None,
-        message_id: int | None = None,
+        message_id: UUID | None = None,
         existing: LedgerEntry | None = None,
         bus: RunBus | None = None,
         actor: Actor | None = None,
         turn_id: UUID | None = None,
-        user_id: int | None = None,
-        workspace_id: int | None = None,
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
         shell_access: ShellAccess | None = None,
         shell_tmp_root: Path | None = None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         allowed_skill_names: frozenset[str] | None = None,
         round_tool_names: frozenset[str] | None = None,
     ) -> ToolOutput:

@@ -1,3 +1,6 @@
+
+from uuid import UUID
+
 from fastapi import APIRouter, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
@@ -14,7 +17,7 @@ router = APIRouter()
     response_model=ApiResponse[SessionPlanResponse | None],
 )
 async def get_session_plan(
-    session_id: int,
+    session_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,8 +47,8 @@ SAMPLE_LIMIT = 5
 
 @dataclass(frozen=True)
 class DatasetPin:
-    dataset_id: int
-    version_id: int | None
+    dataset_id: UUID
+    version_id: UUID | None
     version_no: int
     checksum: str
     row_count: int
@@ -55,10 +56,10 @@ class DatasetPin:
 
 @dataclass(frozen=True)
 class TrialTicket:
-    trial_id: int
+    trial_id: UUID
     claim_token: str
-    ontology_id: int
-    version_id: int
+    ontology_id: UUID
+    version_id: UUID
     snapshot: dict[str, Any]
     pins: tuple[DatasetPin, ...]
     datasets: tuple[DatasetInfo, ...]
@@ -76,9 +77,9 @@ class TrialOutcome:
 
 
 async def dataset_infos(
-    service: DatasetService, workspace_id: int, ids: Sequence[int]
-) -> dict[int, DatasetInfo]:
-    infos: dict[int, DatasetInfo] = {}
+    service: DatasetService, workspace_id: UUID, ids: Sequence[UUID]
+) -> dict[UUID, DatasetInfo]:
+    infos: dict[UUID, DatasetInfo] = {}
     for dataset_id, record in (await service.by_ids(workspace_id, ids)).items():
         approved = await service.has_approved_version(record.id)
         infos[dataset_id] = DatasetInfo(
@@ -114,7 +115,7 @@ class TrialService:
             if item["code"] == "semantic_business_missing"
         ]
 
-    async def preflight(self, workspace_id: int, ontology_id: int, version_id: int) -> dict[str, Any]:
+    async def preflight(self, workspace_id: UUID, ontology_id: UUID, version_id: UUID) -> dict[str, Any]:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         version = await self.ontologies.get_version(ontology, version_id)
         editable = version.node_kind == "draft" and version.lifecycle_status == "editing"
@@ -195,7 +196,7 @@ class TrialService:
         }
 
     async def start(
-        self, workspace_id: int, ontology_id: int, version_id: int, actor_user_id: int
+        self, workspace_id: UUID, ontology_id: UUID, version_id: UUID, actor_user_id: UUID
     ) -> TrialTicket:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
         version = await self.ontologies.get_version(ontology, version_id, for_update=True)
@@ -238,8 +239,8 @@ class TrialService:
             status="running",
             dataset_versions=[
                 {
-                    "dataset_id": pin.dataset_id,
-                    "version_id": pin.version_id,
+                    "dataset_id": str(pin.dataset_id),
+                    "version_id": str(pin.version_id) if pin.version_id else None,
                     "version_no": pin.version_no,
                     "checksum": pin.checksum,
                     "row_count": pin.row_count,
@@ -262,7 +263,7 @@ class TrialService:
             semantic_errors=tuple(await self._semantic_errors(ontology, version)),
         )
 
-    async def read_datasets(self, workspace_id: int, pins: Sequence[DatasetPin]) -> list[DatasetContent]:
+    async def read_datasets(self, workspace_id: UUID, pins: Sequence[DatasetPin]) -> list[DatasetContent]:
         contents: list[DatasetContent] = []
         records = await self.datasets.by_ids(workspace_id, [pin.dataset_id for pin in pins])
         for pin in pins:
@@ -273,7 +274,7 @@ class TrialService:
         return contents
 
     async def _trial(
-        self, trial_id: int, token: str
+        self, trial_id: UUID, token: str
     ) -> tuple[OntologyTrialRunRecord, OntologyVersionRecord, OntologyRecord]:
         trial = await self.db.get(OntologyTrialRunRecord, trial_id, with_for_update=True)
         if trial is None or trial.status != "running" or trial.claim_token != token:
@@ -282,7 +283,7 @@ class TrialService:
         version = await self.ontologies.get_version(ontology, trial.version_id, for_update=True)
         return trial, version, ontology
 
-    async def finish(self, trial_id: int, token: str, outcome: TrialOutcome) -> OntologyTrialRunRecord:
+    async def finish(self, trial_id: UUID, token: str, outcome: TrialOutcome) -> OntologyTrialRunRecord:
         trial, version, ontology = await self._trial(trial_id, token)
         now = utc_now()
         trial.claim_token = None
@@ -365,7 +366,7 @@ class TrialService:
         await self.db.flush()
         return trial
 
-    async def fail(self, trial_id: int, token: str, message: str) -> None:
+    async def fail(self, trial_id: UUID, token: str, message: str) -> None:
         trial = await self.db.get(OntologyTrialRunRecord, trial_id, with_for_update=True)
         if trial is None or trial.status != "running" or trial.claim_token != token:
             return
@@ -393,7 +394,7 @@ class TrialService:
             "side_effects": "blocked",
         }
 
-    async def impact(self, workspace_id: int, ontology_id: int, version_id: int) -> dict[str, Any]:
+    async def impact(self, workspace_id: UUID, ontology_id: UUID, version_id: UUID) -> dict[str, Any]:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         version = await self.ontologies.get_version(ontology, version_id)
         if version.node_kind != "draft":
@@ -518,7 +519,7 @@ async def impact_report(
 
 def compute_trial(
     ticket: TrialTicket,
-    datasets: Mapping[int, ProjectionDataset],
+    datasets: Mapping[UUID, ProjectionDataset],
     now: datetime,
 ) -> TrialOutcome:
     """门禁 → 投影 → 哨兵预览（只计划、不执行，side_effects 恒为 blocked）。"""
@@ -689,36 +690,36 @@ async def trial_item(service: TrialService, trial: OntologyTrialRunRecord) -> Tr
 
 
 async def read_preflight(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID
 ) -> dict[str, Any]:
     return await TrialService(db).preflight(workspace_id, ontology_id, version_id)
 
 
 async def begin_trial(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int, actor_user_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID, actor_user_id: UUID
 ) -> TrialTicket:
     return await TrialService(db).start(workspace_id, ontology_id, version_id, actor_user_id)
 
 
 async def read_trial_datasets(
-    db: AsyncSession, workspace_id: int, pins: tuple[DatasetPin, ...]
+    db: AsyncSession, workspace_id: UUID, pins: tuple[DatasetPin, ...]
 ) -> list[DatasetContent]:
     return await TrialService(db).read_datasets(workspace_id, pins)
 
 
 async def finish_trial(
-    db: AsyncSession, trial_id: int, claim_token: str, outcome: TrialOutcome
+    db: AsyncSession, trial_id: UUID, claim_token: str, outcome: TrialOutcome
 ) -> TrialRunItem:
     service = TrialService(db)
     return await trial_item(service, await service.finish(trial_id, claim_token, outcome))
 
 
-async def fail_trial(db: AsyncSession, trial_id: int, claim_token: str, message: str) -> None:
+async def fail_trial(db: AsyncSession, trial_id: UUID, claim_token: str, message: str) -> None:
     await TrialService(db).fail(trial_id, claim_token, message)
 
 
 async def read_trial(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int, trial_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID, trial_id: UUID
 ) -> TrialRunItem:
     service = TrialService(db)
     ontology = await service.ontologies.get_ontology(workspace_id, ontology_id)
@@ -730,6 +731,6 @@ async def read_trial(
 
 
 async def read_impact(
-    db: AsyncSession, workspace_id: int, ontology_id: int, version_id: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, version_id: UUID
 ) -> dict[str, Any]:
     return await TrialService(db).impact(workspace_id, ontology_id, version_id)

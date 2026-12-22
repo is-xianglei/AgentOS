@@ -1,8 +1,10 @@
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
+from core.responses import ErrorBody
 from skill.bundle import COMPATIBILITY_MAX_LENGTH, DESCRIPTION_MAX_LENGTH, VERSION_MAX_LENGTH
 
 
@@ -15,16 +17,24 @@ class SkillResourceItem(BaseModel):
     encoding: str = Field(description="存储编码:utf-8 为文本,base64 为二进制")
 
 
+class SkillOwnerResponse(BaseModel):
+    id: UUID
+    name: str
+    email: str
+    avatar_url: str | None = None
+
+
 class SkillResponse(BaseModel):
     """列表精简视图:仅元数据,无正文、无资源清单。"""
 
-    id: int = Field(description="skillID")
-    workspace_id: int = Field(description="所属工作区ID")
+    id: UUID = Field(description="skillID")
+    workspace_id: UUID = Field(description="所属工作区ID")
     name: str = Field(description="skill 名称(kebab-case)")
     description: str = Field(description="skill 描述")
     version: str | None = Field(default=None, description="版本号")
     scope: str = Field(description="作用域，MVP恒为workspace")
     is_enabled: bool = Field(description="是否启用,禁用后不进catalog且Skill工具不可访问")
+    owner: SkillOwnerResponse | None = Field(default=None, description="Skill负责人摘要")
     created_at: datetime = Field(description="创建时间")
     updated_at: datetime = Field(description="更新时间")
 
@@ -46,6 +56,14 @@ class SkillValidateResult(BaseModel):
     name: str | None = Field(default=None, description="解析出的 skill 名称(通过时)")
     description: str | None = Field(default=None, description="解析出的描述(通过时)")
     errors: list[str] = Field(default_factory=list, description="校验错误信息列表")
+
+
+class SkillUploadResult(BaseModel):
+    """批量上传的单个文件结果，单项失败不影响同批其它文件。"""
+
+    filename: str = Field(description="上传时的原始文件名")
+    skill: SkillResponse | None = Field(default=None, description="成功创建的 Skill")
+    error: ErrorBody | None = Field(default=None, description="该文件的业务错误")
 
 
 class _SkillContentFields(BaseModel):
@@ -86,6 +104,10 @@ class SkillUpdateRequest(_SkillContentFields):
     name: str | None = Field(
         default=None,
         description="可选,须与记录的 name 一致,不一致返回 400;name 创建后不可修改",
+    )
+    is_enabled: bool | None = Field(
+        default=None,
+        description="可选，和内容更新在同一请求事务内保存",
     )
 
 

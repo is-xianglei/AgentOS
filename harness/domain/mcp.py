@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from core.errors import AgentException
 from harness.domain.mcp_oauth import McpOAuthToken
@@ -69,7 +70,7 @@ class McpToolAnnotations:
 class McpToolRef:
     """模型可见名到远程工具的路由键。调用时用 remote_name，不反解 model_name。"""
 
-    server_id: int
+    server_id: UUID
     server_key: str
     config_rev: int
     remote_name: str
@@ -79,7 +80,7 @@ class McpToolRef:
     def to_dict(self) -> dict[str, Any]:
         """挂起时写进 continuation.mcp_refs 的形状，恢复时按字典整体比对。"""
         return {
-            "server_id": self.server_id,
+            "server_id": str(self.server_id),
             "server_key": self.server_key,
             "config_rev": self.config_rev,
             "remote_name": self.remote_name,
@@ -244,9 +245,9 @@ class McpServerConfig:
     否则是该用户的私有 server。config_rev 在地址、认证、过滤、超时、启用状态变更时加一。
     """
 
-    server_id: int | None
-    workspace_id: int
-    owner_user_id: int | None
+    server_id: UUID | None
+    workspace_id: UUID
+    owner_user_id: UUID | None
     server_key: str
     url: str
     auth_type: McpAuthType = McpAuthType.NONE
@@ -265,7 +266,7 @@ class McpServerConfig:
     def source(self) -> str:
         return mcp_source(self.server_key)
 
-    def require_id(self) -> int:
+    def require_id(self) -> UUID:
         """取已落库 server 的 id；运行时只处理已落库的配置，缺 id 属编码错误。"""
         if self.server_id is None:
             raise AgentException.message("MCP server 配置缺少 id", {"server_key": self.server_key})
@@ -385,15 +386,15 @@ class McpProbeResult:
 # ---------- 授权分区：凭证归谁，连接池与 SDK 响应缓存都按它隔离 ----------
 
 
-def workspace_partition(workspace_id: int) -> str:
+def workspace_partition(workspace_id: UUID) -> str:
     return f"ws:{workspace_id}"
 
 
-def user_partition(user_id: int) -> str:
+def user_partition(user_id: UUID) -> str:
     return f"user:{user_id}"
 
 
-def auth_partition(config: McpServerConfig, *, workspace_id: int, user_id: int) -> str:
+def auth_partition(config: McpServerConfig, *, workspace_id: UUID, user_id: UUID) -> str:
     """按可信的回合身份算授权分区。
 
     - 私有 server：归 owner 本人，只有 owner 的身份能用；

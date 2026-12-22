@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
@@ -17,7 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import Mapped, column_property, mapped_column
 
-from database.base import Base, json_type
+from database.base import Base, UUIDPrimaryKey, json_type
 
 
 class MarketListingRecord(Base):
@@ -51,10 +52,10 @@ class MarketListingRecord(Base):
             unique=True,
             postgresql_where=text("source_skill_id IS NOT NULL"),
         ),
-        {"comment": "市场条目"},
+        {"schema": "market", "comment": "市场条目"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="市场条目ID")
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="市场条目ID")
     kind: Mapped[str] = mapped_column(String(16), comment="条目类型: agent/skill")
     is_official: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否官方预置")
     official_key: Mapped[str | None] = mapped_column(
@@ -62,19 +63,19 @@ class MarketListingRecord(Base):
         nullable=True,
         comment="官方预置的目录名，社区条目为空",
     )
-    publisher_workspace_id: Mapped[int | None] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    publisher_workspace_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
         comment="发布条目的工作区ID（关联 workspaces.id 主键），官方条目为空",
     )
-    source_agent_id: Mapped[int | None] = mapped_column(
-        ForeignKey("agents.id", ondelete="SET NULL"),
+    source_agent_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("agent.agents.id", ondelete="SET NULL"),
         nullable=True,
         comment="源 Agent ID（关联 agents.id 主键），仅 agent 条目有值",
     )
-    source_skill_id: Mapped[int | None] = mapped_column(
-        ForeignKey("skills.id", ondelete="SET NULL"),
+    source_skill_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("agent.skills.id", ondelete="SET NULL"),
         nullable=True,
         comment="源 Skill ID（关联 skills.id 主键），仅 skill 条目有值",
     )
@@ -98,8 +99,8 @@ class MarketListingRecord(Base):
         nullable=True,
         comment="当前版本分类",
     )
-    created_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
         comment="创建条目的用户ID（关联 users.id 主键），官方条目为空",
@@ -127,12 +128,12 @@ class MarketVersionRecord(Base):
             unique=True,
             postgresql_where=text("status = 'pending'"),
         ),
-        {"comment": "市场条目版本"},
+        {"schema": "market", "comment": "市场条目版本"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="版本ID")
-    listing_id: Mapped[int] = mapped_column(
-        ForeignKey("market_listings.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="版本ID")
+    listing_id: Mapped[UUID] = mapped_column(
+        ForeignKey("market.market_listings.id", ondelete="CASCADE"),
         index=True,
         comment="所属市场条目ID（关联 market_listings.id 主键）",
     )
@@ -158,14 +159,14 @@ class MarketVersionRecord(Base):
         )
     )
     snapshot_hash: Mapped[str] = mapped_column(String(64), comment="规范化快照JSON的sha256")
-    submitted_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+    submitted_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
         comment="提交人用户ID（关联 users.id 主键），官方条目为空",
     )
-    reviewed_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+    reviewed_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="审核人用户ID（关联 users.id 主键），官方条目为空",
@@ -198,40 +199,40 @@ class MarketInstallRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
-        {"comment": "市场安装记录"},
+        {"schema": "market", "comment": "市场安装记录"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="安装记录ID")
-    listing_id: Mapped[int] = mapped_column(
-        ForeignKey("market_listings.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="安装记录ID")
+    listing_id: Mapped[UUID] = mapped_column(
+        ForeignKey("market.market_listings.id", ondelete="CASCADE"),
         index=True,
         comment="市场条目ID（关联 market_listings.id 主键）",
     )
-    workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="安装到的工作区ID（关联 workspaces.id 主键）",
     )
     installed_version_number: Mapped[int] = mapped_column(Integer, comment="已安装的版本号")
-    target_agent_id: Mapped[int | None] = mapped_column(
-        ForeignKey("agents.id", ondelete="SET NULL"),
+    target_agent_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("agent.agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="安装出来的Agent ID（关联 agents.id 主键）",
     )
-    target_skill_id: Mapped[int | None] = mapped_column(
-        ForeignKey("skills.id", ondelete="SET NULL"),
+    target_skill_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("agent.skills.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="安装出来的Skill ID（关联 skills.id 主键）",
     )
-    managed_skill_ids: Mapped[list[int]] = mapped_column(
+    managed_skill_ids: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="安装 Agent 时新建或恢复的 Skill ID 列表（关联 skills.id 主键），升级时只覆盖这些 Skill",
     )
-    installed_by_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"),
+    installed_by_user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="RESTRICT"),
         index=True,
         comment="安装人用户ID（关联 users.id 主键）",
     )

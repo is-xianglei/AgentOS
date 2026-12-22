@@ -15,15 +15,15 @@ class PlanService:
         self.db = db
         self.repo = PlanRepository(db)
 
-    async def get_active(self, session_id: int) -> SessionPlanRecord | None:
+    async def get_active(self, session_id: UUID) -> SessionPlanRecord | None:
         return await self.repo.get_active(session_id)
 
-    async def get_latest(self, session_id: int) -> SessionPlanRecord | None:
+    async def get_latest(self, session_id: UUID) -> SessionPlanRecord | None:
         return await self.repo.get_latest(session_id)
 
     async def get_active_required(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         for_update: bool = False,
     ) -> SessionPlanRecord:
@@ -35,7 +35,7 @@ class PlanService:
 
     async def enter(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
         previous_mode: str = "default",
     ) -> SessionPlanRecord:
@@ -48,7 +48,7 @@ class PlanService:
             raise AgentException.message("当前会话已经处于Plan Mode")
         return await self.repo.create(session_id, turn_id, previous_mode)
 
-    async def write(self, session_id: int, content: str) -> SessionPlanRecord:
+    async def write(self, session_id: UUID, content: str) -> SessionPlanRecord:
         """整体替换计划正文，每次写入版本号加一。"""
         content = content.strip()
         if not content:
@@ -60,7 +60,7 @@ class PlanService:
 
     async def reject_exit(
         self,
-        session_id: int,
+        session_id: UUID,
         feedback: str | None,
         edited_plan: str | None,
     ) -> SessionPlanRecord:
@@ -70,9 +70,9 @@ class PlanService:
 
     async def approve_exit(
         self,
-        session_id: int,
+        session_id: UUID,
         turn_id: UUID,
-        user_id: int,
+        user_id: UUID,
         allowed_prompts: list[dict[str, str]],
         feedback: str | None,
         edited_plan: str | None,
@@ -98,9 +98,9 @@ class PlanService:
 
 async def read_latest_plan(
     db: AsyncSession,
-    session_id: int,
-    user_id: int,
-    workspace_id: int,
+    session_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
 ) -> SessionPlanResponse | None:
     """可读会话当前或最近的计划；从未进入过 Plan Mode 时为 None。"""
     # 局部导入：session.service 经 tools.service 与内置工具回到本模块，模块级导入成环。

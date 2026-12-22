@@ -3,7 +3,6 @@
 写操作提交后递增缓存失效计数，之前的结果随 TTL 过期；Redis 出错时直接查库，不影响结果。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import io
 import json
@@ -12,8 +11,10 @@ import zipfile
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
@@ -114,10 +115,10 @@ async def close_cache() -> None:
 
 
 async def run_trial(db: AsyncSession,
-    workspace_id: int,
-    ontology_id: int,
-    version_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    version_id: UUID,
+    actor_user_id: UUID,
 ) -> TrialRunItem:
     """在请求内同步执行试跑并返回终态；任一步失败都把试跑置为 failed，不留 running。"""
     ticket = await trial_scripts.begin_trial(
@@ -125,7 +126,7 @@ async def run_trial(db: AsyncSession,
     )
     try:
         contents = await trial_scripts.read_trial_datasets(db, workspace_id, ticket.pins)
-        datasets: dict[int, ProjectionDataset] = {}
+        datasets: dict[UUID, ProjectionDataset] = {}
         for content in contents:
             rows = content.rows if content.rows is not None else tuple(decode_parquet(content.blob))
             if len(rows) > settings.ontology_max_rows_per_dataset:
@@ -169,26 +170,24 @@ async def run_trial(db: AsyncSession,
 
 
 async def promote(db: AsyncSession,
-    workspace_id: int,
-    ontology_id: int,
-    version_id: int,
-    actor_user_id: int,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    version_id: UUID,
+    actor_user_id: UUID,
     values: PromoteRequestValues,
 ) -> VersionNodeItem:
     outcome: PromoteOutcome = await promote_version(
         db, workspace_id, ontology_id, version_id, actor_user_id, values
     )
     await invalidate()
-    from ontology_runtime.actions import after_runtime_change
     from ontology_runtime.graph.actions import rebuild_projection
 
     if outcome.needs_projection:
-        await rebuild_projection(outcome.ontology_id)
-    after_runtime_change()
+        await rebuild_projection(db, outcome.ontology_id)
     return outcome.node
 
 
-async def remove_ontology(db: AsyncSession, workspace_id: int, ontology_id: int) -> None:
+async def remove_ontology(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> None:
     from ontology_runtime.graph.actions import drop_projection
 
     await delete_ontology(db, workspace_id, ontology_id)
@@ -250,7 +249,7 @@ def _skill_markdown(data: dict[str, Any]) -> str:
 
 
 async def export_sentinel_skill(db: AsyncSession,
-    workspace_id: int, ontology_id: int, sentinel_id: str
+    workspace_id: UUID, ontology_id: UUID, sentinel_id: str
 ) -> tuple[str, bytes]:
     data = await read_sentinel_export(db, workspace_id, ontology_id, sentinel_id)
     name = str(data["sentinel"].get("name") or "sentinel")

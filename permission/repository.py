@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,8 +27,8 @@ class PermissionRepository:
     async def list(
         self,
         scope: str | None = None,
-        session_id: int | None = None,
-        workspace_id: int | None = None,
+        session_id: UUID | None = None,
+        workspace_id: UUID | None = None,
     ) -> list[PermissionRuleRecord]:
         """按可选 scope / session_id 过滤列出规则。"""
         stmt = select(PermissionRuleRecord)
@@ -41,15 +42,15 @@ class PermissionRepository:
         stmt = stmt.order_by(PermissionRuleRecord.id)
         return list(await self.db.scalars(stmt))
 
-    async def get(self, rule_id: int) -> PermissionRuleRecord | None:
+    async def get(self, rule_id: UUID) -> PermissionRuleRecord | None:
         return await self.db.get(PermissionRuleRecord, rule_id)
 
     async def find_candidates(
         self,
         scope: str,
-        session_id: int | None,
+        session_id: UUID | None,
         tool_name: str,
-        workspace_id: int | None = None,
+        workspace_id: UUID | None = None,
     ) -> list[PermissionRuleRecord]:
         """列出作用域内针对某工具的全部规则,按 id 倒序(最新优先)。
 
@@ -83,10 +84,10 @@ class PermissionRepository:
     async def find_match(
         self,
         scope: str,
-        session_id: int | None,
+        session_id: UUID | None,
         tool_name: str,
         agent_type: str | None = None,
-        workspace_id: int | None = None,
+        workspace_id: UUID | None = None,
     ) -> PermissionRuleRecord | None:
         """按 agent_type 优先级取一条规则:定向规则 > 未限定 agent_type 的通用规则。
 
@@ -112,10 +113,10 @@ class PermissionRepository:
     async def find_exact(
         self,
         scope: str,
-        session_id: int | None,
+        session_id: UUID | None,
         tool_name: str,
         agent_type: str | None = None,
-        workspace_id: int | None = None,
+        workspace_id: UUID | None = None,
     ) -> PermissionRuleRecord | None:
         """精确匹配同一 agent_type 维度的规则,供 upsert 判定是否为同一条。"""
         candidates = await self.find_candidates(
@@ -132,12 +133,12 @@ class PermissionRepository:
     async def upsert(
         self,
         scope: str,
-        session_id: int | None,
+        session_id: UUID | None,
         tool_name: str,
         behavior: str,
         source: str = "user",
         matcher: dict[str, Any] | None = None,
-        workspace_id: int | None = None,
+        workspace_id: UUID | None = None,
     ) -> PermissionRuleRecord:
         """新增或更新一条规则。
 
@@ -172,7 +173,7 @@ class PermissionRepository:
         await self.db.refresh(record)
         return record
 
-    async def delete(self, rule_id: int) -> int:
+    async def delete(self, rule_id: UUID) -> int:
         """软删除一条规则:标记 is_deleted / deleted_at,返回实际标记行数。
 
         全局读过滤会自动排除已删除规则,故 find_match/list 无需改动。

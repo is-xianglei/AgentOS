@@ -6,18 +6,22 @@
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from auth.repository import RefreshSessionRepository
 from auth.schemas import LoginRequest, RegisterRequest, UserInfo
 from core.errors import AgentException
+from core.passwords import hash_password, needs_password_rehash, verify_password
 from database.integrity import unique_conflicts
 from user.models import UserRecord
 from user.repository import UserRepository
 from user.schemas import UserResponse
 from user.service import EMAIL_INDEX, USERNAME_INDEX, UserService
 from workspace.models import WorkspaceRecord
-from workspace.service import WORKSPACE_IDENTIFIER_INDEXES, WorkspaceService
+from workspace import service as workspace_scripts
+from workspace.service import JOIN_REQUEST_PENDING_INDEX, WORKSPACE_IDENTIFIER_INDEXES, WorkspaceService
 
 
 def _pick_default_workspace(workspaces: list[WorkspaceRecord]) -> WorkspaceRecord | None:
@@ -35,7 +39,7 @@ class SignInAccount:
     """签发 Token 所需的数据：用户与 Token 绑定的工作区（None 表示签发不带工作区的 Token）。"""
 
     user: UserRecord
-    workspace_id: int | None
+    workspace_id: UUID | None
 
 
 class AuthService:
@@ -49,12 +53,12 @@ class AuthService:
         self.repo = UserRepository(db)
 
     def _hash_password(self, password: str) -> str:
-        """密码哈希（MD5）"""
-        return hashlib.md5(password.encode("utf-8")).hexdigest()
+        """使用当前安全哈希格式保存密码。"""
+        return hash_password(password)
 
     def _verify_password(self, password: str, hashed_password: str) -> bool:
         """验证密码"""
-        return self._hash_password(password) == hashed_password
+        return verify_password(password, hashed_password)
 
     async def register(
         self,
@@ -62,11 +66,23 @@ class AuthService:
         username: str,
         password: str,
         full_name: str | None = None,
+        invitation_token: str | None = None,
     ) -> SignInAccount:
-        """仅首个平台注册用户初始化工作区，其余账号等候邀请和授权。"""
+        """首位用户初始化平台，其他注册用户通过有效注册链接创建待审核申请。"""
         # 平台首个注册用户自动成为平台管理员。判定规则属于 user 域，
         # 方法内会加咨询锁，必须在插入用户之前调用。
         is_first_user = await UserService(self.db).lock_and_check_first_user()
+        invitation_target = None
+        if not is_first_user:
+            if invitation_token is None:
+                raise AgentException.message(
+                    "注册需要有效的工作区邀请链接",
+                    status_code=400,
+                    error_code="INVITATION_TOKEN_REQUIRED",
+                )
+            invitation_target = await WorkspaceService(self.db).resolve_invitation_token(
+                invitation_token
+            )
 
         hashed_password = self._hash_password(password)
         user = await self.repo.create(
@@ -77,6 +93,7 @@ class AuthService:
             is_platform_admin=is_first_user,
         )
         if not is_first_user:
+            await workspace_scripts.create_join_request(self.db, invitation_target, user.id)
             return SignInAccount(user=user, workspace_id=None)
         workspaces = WorkspaceService(self.db)
         workspace = await workspaces.create_personal_workspace(user.id, username, full_name)
@@ -94,6 +111,9 @@ class AuthService:
         if user.suspended:
             raise AgentException.message("账号已被禁用")
 
+        if needs_password_rehash(user.password):
+            user.password = self._hash_password(password)
+
         # 只改实体字段，随登录脚本（login_account）的事务提交。
         user.last_login_at = datetime.now(UTC)
 
@@ -105,14 +125,14 @@ class AuthService:
             workspace_id = default_workspace.id
         return SignInAccount(user=user, workspace_id=workspace_id)
 
-    async def require_active_user(self, user_id: int) -> UserRecord:
+    async def require_active_user(self, user_id: UUID) -> UserRecord:
         """Token 验签后查用户：不存在、已删除或已停用一律拒绝。"""
         user = await self.repo.get_by_id(user_id)
         if not user or user.is_deleted or user.suspended:
             raise AgentException.message("用户不存在或已被禁用")
         return user
 
-    async def refresh_account(self, user_id: int, workspace_id: int | None) -> SignInAccount:
+    async def refresh_account(self, user_id: UUID, workspace_id: UUID | None) -> SignInAccount:
         """Refresh Token 换发前的校验：workspace_id 是 Refresh Token 里的工作区 claim。"""
         user = await self.require_active_user(user_id)
         if workspace_id is not None:
@@ -127,7 +147,7 @@ class AuthService:
             workspace_id=selected.id if selected is not None else None,
         )
 
-    async def switch_workspace(self, user_id: int, workspace_id: int) -> SignInAccount:
+    async def switch_workspace(self, user_id: UUID, workspace_id: UUID) -> SignInAccount:
         """切换工作区前的校验。
 
         Token 的 workspace_id 是后续请求的可信作用域来源，签发前必须确认成员身份，
@@ -147,14 +167,14 @@ class SignedInUser:
     """签发 Token 所需的值对象：用户信息与 Token 绑定的工作区（None 表示签发不带工作区的 Token）。"""
 
     user: UserInfo
-    workspace_id: int | None
+    workspace_id: UUID | None
 
 
 @dataclass(frozen=True)
 class AuthenticatedUser:
     """鉴权读取操作交回的当前用户：请求后续按 id 与平台管理员标记鉴权，/users/me 直接返回 profile。"""
 
-    id: int
+    id: UUID
     is_deleted: bool
     suspended: bool
     is_platform_admin: bool
@@ -180,6 +200,7 @@ async def register_account(db: AsyncSession, payload: RegisterRequest) -> Signed
             username=payload.username,
             password=payload.password,
             full_name=payload.full_name,
+            invitation_token=payload.invitation_token,
         )
     return _signed_in(account)
 
@@ -198,6 +219,11 @@ def _registration_conflicts(payload: RegisterRequest) -> dict[str, AgentExceptio
             "用户名已被占用，请换一个用户名重新注册", username, status_code=409
         ),
         **dict.fromkeys(WORKSPACE_IDENTIFIER_INDEXES, workspace_taken),
+        JOIN_REQUEST_PENDING_INDEX: AgentException.message(
+            "已有一条待审核的工作区申请",
+            status_code=409,
+            error_code="WORKSPACE_JOIN_REQUEST_PENDING",
+        ),
     }
 
 
@@ -206,17 +232,17 @@ async def login_account(db: AsyncSession, payload: LoginRequest) -> SignedInUser
     return _signed_in(await AuthService(db).login(email=payload.email, password=payload.password))
 
 
-async def refresh_account(db: AsyncSession, user_id: int, workspace_id: int | None) -> SignedInUser:
+async def refresh_account(db: AsyncSession, user_id: UUID, workspace_id: UUID | None) -> SignedInUser:
     """换发前的读校验：用户仍可用，Refresh Token 里的工作区仍是有效成员关系。"""
     return _signed_in(await AuthService(db).refresh_account(user_id, workspace_id))
 
 
-async def switch_account_workspace(db: AsyncSession, user_id: int, workspace_id: int) -> SignedInUser:
+async def switch_account_workspace(db: AsyncSession, user_id: UUID, workspace_id: UUID) -> SignedInUser:
     """切换工作区前的读校验：签发前确认成员身份。"""
     return _signed_in(await AuthService(db).switch_workspace(user_id, workspace_id))
 
 
-async def authenticate(db: AsyncSession, user_id: int) -> AuthenticatedUser:
+async def authenticate(db: AsyncSession, user_id: UUID) -> AuthenticatedUser:
     """鉴权读取操作：Access Token 验签之后查用户，不存在、已删除或已停用一律拒绝。"""
     user = await AuthService(db).require_active_user(user_id)
     return AuthenticatedUser(
@@ -226,3 +252,69 @@ async def authenticate(db: AsyncSession, user_id: int) -> AuthenticatedUser:
         is_platform_admin=user.is_platform_admin,
         profile=UserResponse.model_validate(user),
     )
+
+
+# ---------- Refresh Token 会话：摘要落库、轮换与撤销 ----------
+
+
+def refresh_token_hash(token: str) -> str:
+    """计算 Refresh Token 的 SHA-256 摘要，数据库不保存原始令牌。"""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+async def create_refresh_session(
+    db: AsyncSession,
+    *,
+    token: str,
+    user_id: UUID,
+    workspace_id: UUID | None,
+    expires_at: datetime,
+) -> None:
+    """为新签发的 Refresh Token 建立会话记录。"""
+    await RefreshSessionRepository(db).add(
+        user_id=user_id,
+        workspace_id=workspace_id,
+        token_hash=refresh_token_hash(token),
+        expires_at=expires_at,
+    )
+
+
+async def rotate_refresh_session(
+    db: AsyncSession,
+    *,
+    previous_token: str,
+    replacement_token: str,
+    user_id: UUID,
+    previous_workspace_id: UUID | None,
+    workspace_id: UUID | None,
+    expires_at: datetime,
+) -> None:
+    """校验并轮换 Refresh Token；旧会话在同一事务内立即失效。"""
+    repository = RefreshSessionRepository(db)
+    previous = await repository.get_by_token_hash(
+        refresh_token_hash(previous_token),
+        for_update=True,
+    )
+    if previous is None:
+        raise AgentException.message("无效的 Refresh Token", status_code=401)
+    now = datetime.now(UTC)
+    if previous.revoked_at is not None:
+        raise AgentException.message("Refresh Token 已失效", status_code=401)
+    if previous.expires_at <= now:
+        raise AgentException.message("Refresh Token 已过期", status_code=401)
+    if previous.user_id != user_id or previous.workspace_id != previous_workspace_id:
+        raise AgentException.message("无效的 Refresh Token", status_code=401)
+
+    replacement = await repository.add(
+        user_id=user_id,
+        workspace_id=workspace_id,
+        token_hash=refresh_token_hash(replacement_token),
+        expires_at=expires_at,
+    )
+    await repository.revoke(previous, replaced_by_id=replacement.id)
+
+
+async def revoke_refresh_session(db: AsyncSession, token: str) -> bool:
+    """撤销指定 Refresh Token；登出时找不到旧会话也按幂等成功处理。"""
+    token_hash = refresh_token_hash(token)
+    return await RefreshSessionRepository(db).revoke_by_token_hash(token_hash)

@@ -1,12 +1,18 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.pagination import PageLimit, PageOffset
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from group import service as group_scripts
 from group.schemas import (
     GroupCreateRequest,
+    GroupCreatedAt,
     GroupJoinResponse,
+    GroupMemberBatchInviteRequest,
+    GroupMemberBatchInviteResponse,
     GroupMemberInviteRequest,
     GroupMemberResponse,
     GroupMemberRoleUpdateRequest,
@@ -18,7 +24,7 @@ from group.schemas import (
 router = APIRouter()
 
 
-def _require_path_workspace(workspace_id: int, current_workspace_id: int) -> None:
+def _require_path_workspace(workspace_id: UUID, current_workspace_id: UUID) -> None:
     if workspace_id != current_workspace_id:
         raise AgentException.message("路径工作区与当前工作区不一致", status_code=403)
 
@@ -29,7 +35,7 @@ def _require_path_workspace(workspace_id: int, current_workspace_id: int) -> Non
     response_model=ApiResponse[GroupResponse],
 )
 async def create_group(
-    workspace_id: int,
+    workspace_id: UUID,
     payload: GroupCreateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -46,20 +52,38 @@ async def create_group(
 @router.get(
     "/workspaces/{workspace_id}/groups",
     summary="查询群组列表",
-    response_model=ApiResponse[list[GroupResponse]],
+    response_model=ApiResponse[PageResponse[GroupResponse]],
 )
 async def list_groups(
-    workspace_id: int,
+    workspace_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
     group_type: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=128),
+    include_inactive: bool = Query(default=True),
+    created_from: GroupCreatedAt | None = Query(
+        default=None, description="创建时间起点（含），须传带时区的 ISO 8601 时间"
+    ),
+    created_to: GroupCreatedAt | None = Query(
+        default=None, description="创建时间终点（不含），须传带时区的 ISO 8601 时间"
+    ),
+    limit: PageLimit = 50,
+    offset: PageOffset = 0,
     *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
     groups = await group_scripts.list_groups(
-        db, workspace_id, current_user.id, group_type, search
+        db,
+        workspace_id,
+        current_user.id,
+        group_type,
+        search,
+        include_inactive,
+        created_from=created_from,
+        created_to=created_to,
+        limit=limit,
+        offset=offset,
     )
     return ok(groups, request)
 
@@ -70,8 +94,8 @@ async def list_groups(
     response_model=ApiResponse[GroupResponse],
 )
 async def get_group(
-    workspace_id: int,
-    group_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -88,8 +112,8 @@ async def get_group(
     response_model=ApiResponse[GroupResponse],
 )
 async def update_group(
-    workspace_id: int,
-    group_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
     payload: GroupUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -113,8 +137,8 @@ async def update_group(
     response_model=ApiResponse[dict],
 )
 async def delete_group(
-    workspace_id: int,
-    group_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -131,8 +155,8 @@ async def delete_group(
     response_model=ApiResponse[list[GroupMemberResponse]],
 )
 async def list_group_members(
-    workspace_id: int,
-    group_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -153,18 +177,28 @@ async def list_group_members(
 @router.post(
     "/workspaces/{workspace_id}/groups/{group_id}/members/invite",
     summary="邀请群组成员",
-    response_model=ApiResponse[GroupJoinResponse],
+    response_model=ApiResponse[GroupJoinResponse | GroupMemberBatchInviteResponse],
 )
 async def invite_group_member(
-    workspace_id: int,
-    group_id: int,
-    payload: GroupMemberInviteRequest,
+    workspace_id: UUID,
+    group_id: UUID,
+    payload: GroupMemberInviteRequest | GroupMemberBatchInviteRequest,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
+    if isinstance(payload, GroupMemberBatchInviteRequest):
+        result = await group_scripts.invite_members(
+            db,
+            workspace_id,
+            group_id,
+            current_user.id,
+            payload.user_ids,
+            payload.role,
+        )
+        return ok(result, request)
     member = await group_scripts.invite_member(
         db,
         workspace_id,
@@ -182,8 +216,8 @@ async def invite_group_member(
     response_model=ApiResponse[GroupJoinResponse],
 )
 async def join_group(
-    workspace_id: int,
-    group_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -200,8 +234,8 @@ async def join_group(
     response_model=ApiResponse[dict],
 )
 async def leave_group(
-    workspace_id: int,
-    group_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -220,9 +254,9 @@ async def leave_group(
     response_model=ApiResponse[GroupJoinResponse],
 )
 async def approve_group_member(
-    workspace_id: int,
-    group_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    user_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -241,9 +275,9 @@ async def approve_group_member(
     response_model=ApiResponse[dict],
 )
 async def reject_group_member(
-    workspace_id: int,
-    group_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    user_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -262,9 +296,9 @@ async def reject_group_member(
     response_model=ApiResponse[GroupJoinResponse],
 )
 async def update_group_member_role(
-    workspace_id: int,
-    group_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    user_id: UUID,
     payload: GroupMemberRoleUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -289,9 +323,9 @@ async def update_group_member_role(
     response_model=ApiResponse[dict],
 )
 async def remove_group_member(
-    workspace_id: int,
-    group_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
+    user_id: UUID,
     request: Request,
     current_user: CurrentUser,
     current_workspace_id: CurrentWorkspaceId,
@@ -310,8 +344,8 @@ async def remove_group_member(
     response_model=ApiResponse[GroupResponse],
 )
 async def transfer_group_owner(
-    workspace_id: int,
-    group_id: int,
+    workspace_id: UUID,
+    group_id: UUID,
     payload: GroupOwnerTransferRequest,
     request: Request,
     current_user: CurrentUser,

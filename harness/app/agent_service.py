@@ -26,9 +26,9 @@ class ExecutionHandle:
     """
 
     turn_id: UUID
-    session_id: int
+    session_id: UUID
     start_cursor: str
-    input_id: int | None = None
+    input_id: UUID | None = None
     client_input_id: str | None = None
     follow: Literal["start", "subscribe", "next_run"] = "start"
 
@@ -40,7 +40,7 @@ class CancelledSuspension(Protocol):
     def id(self) -> UUID: ...
 
     @property
-    def session_id(self) -> int: ...
+    def session_id(self) -> UUID: ...
 
     @property
     def turn_id(self) -> UUID: ...
@@ -87,20 +87,21 @@ class AgentRunner(Protocol):
     async def start(
         self,
         db: AsyncSession,
-        session_id: int | None,
+        session_id: UUID | None,
         user_content: str,
         *,
-        agent_id: int | None = None,
-        team_definition_id: int | None = None,
+        agent_id: UUID | None = None,
+        team_definition_id: UUID | None = None,
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
-        artifact_ids: list[str] | None = None,
+        artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ExecutionHandle: ...
 
     async def start_resume(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         request_id: UUID,
         kind: str,
         response_payload: dict[str, Any],
@@ -109,7 +110,7 @@ class AgentRunner(Protocol):
     async def cancel_interaction(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         suspension_id: UUID,
     ) -> CancelledInteraction: ...
 
@@ -120,20 +121,20 @@ class WorkflowRunner(Protocol):
     async def start(
         self,
         db: AsyncSession,
-        session_id: int | None,
+        session_id: UUID | None,
         user_content: str,
         *,
-        workflow_id: int,
+        workflow_id: UUID,
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
-        artifact_ids: list[str] | None = None,
+        artifact_ids: list[UUID] | None = None,
     ) -> ExecutionHandle: ...
 
 
 # 运行时绑定请求作用域的数据库会话，每次调用现建一个实例，所以注入的是工厂而不是实例。
 type AgentRunnerFactory = Callable[[], AgentRunner]
 type WorkflowRunnerFactory = Callable[[], WorkflowRunner]
-type TurnCanceller = Callable[[AsyncSession, int, UUID], Awaitable[CancelledTurn]]
+type TurnCanceller = Callable[[AsyncSession, UUID, UUID], Awaitable[CancelledTurn]]
 
 
 class AgentService:
@@ -157,15 +158,16 @@ class AgentService:
     async def chat(
         self,
         db: AsyncSession,
-        session_id: int | None,
+        session_id: UUID | None,
         content: str,
         *,
-        agent_id: int | None = None,
-        workflow_id: int | None = None,
-        team_definition_id: int | None = None,
+        agent_id: UUID | None = None,
+        workflow_id: UUID | None = None,
+        team_definition_id: UUID | None = None,
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
-        artifact_ids: list[str] | None = None,
+        artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
         """发一条用户消息：指定了 Workflow 走 Workflow 运行时，否则走主 Agent 运行时（含 Team 会话）。
         client_input_id（客户端发言ID）只在请求带了时传给运行时，没带时运行时入参与之前相同。"""
@@ -194,12 +196,14 @@ class AgentService:
             agent_kwargs["client_input_id"] = client_input_id
         if artifact_ids:
             agent_kwargs["artifact_ids"] = artifact_ids
+        if application_context is not None:
+            agent_kwargs["application_context"] = application_context
         return await self._agent_runner().start(db, session_id, content, **agent_kwargs)
 
     async def resume(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         request_id: UUID,
         kind: str,
         response_payload: dict[str, Any],
@@ -216,14 +220,14 @@ class AgentService:
     async def cancel_interaction(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         suspension_id: UUID,
     ) -> CancelledInteraction:
         """取消运行暂停点，关联的轮次随之中断。"""
         return await self._agent_runner().cancel_interaction(db, session_id, suspension_id)
 
     async def cancel_turn(
-        self, db: AsyncSession, session_id: int, turn_id: UUID
+        self, db: AsyncSession, session_id: UUID, turn_id: UUID
     ) -> CancelledTurn:
         """停止按钮：停止任何未终结的轮次（待认领、执行中、执行中断待续跑、等人）。"""
         return await self._cancel_turn(db, session_id, turn_id)

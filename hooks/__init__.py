@@ -50,7 +50,7 @@ class HookContext:
     """
 
     event: HookEvent
-    session_id: int
+    session_id: UUID
     actor: Actor
     turn_id: UUID | None = None
     user_content: str | None = None

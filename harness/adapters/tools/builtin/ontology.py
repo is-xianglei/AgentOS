@@ -6,8 +6,10 @@
 工具直接拿执行器开的会话调用各域 Service；业务错误以 AgentException 抛出，执行器记为失败并把错误文本回给模型。
 """
 
+
 import json
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -31,7 +33,7 @@ _PROFILES: frozenset[ToolProfile] = frozenset({"user_agent", "workflow_node", "d
 _MAX_ROWS = 50
 
 
-async def _authorize_workspace(ctx: ToolContext, permission: Permission) -> int:
+async def _authorize_workspace(ctx: ToolContext, permission: Permission) -> UUID:
     if ctx.workspace_id is None or ctx.user_id is None:
         raise AgentException.message("本体工具需要可信用户与工作区")
     await AuthorizationService(ctx.require_db()).require(ctx.workspace_id, ctx.user_id, permission)
@@ -91,8 +93,58 @@ class OntologyListTool(PydanticTool):
 
 
 # ---------------------------------------------------------------------------
+def ontology_contract(data: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """主 Agent 和自建 Agent 共用的对象、关系和动作签名。"""
+    return {
+        "object_types": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "display_name": item.get("display_name"),
+                "primary_key": item.get("primary_key"),
+                "properties": [
+                    {
+                        "name": prop.get("name"),
+                        "type": prop.get("type"),
+                        "source": prop.get("source", "stored"),
+                    }
+                    for prop in item.get("properties") or []
+                ],
+            }
+            for item in data["object_types"]
+        ],
+        "link_types": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "source": item.get("source_object_type_id"),
+                "target": item.get("target_object_type_id"),
+            }
+            for item in data["link_types"]
+        ],
+        "actions": [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "display_name": item.get("display_name"),
+                "object_type_id": item.get("object_type_id"),
+                "parameters": [
+                    {
+                        "name": param.get("name"),
+                        "type": param.get("type"),
+                        "required": param.get("required"),
+                    }
+                    for param in item.get("parameters") or []
+                ],
+                "requires_approval": item.get("requires_approval"),
+            }
+            for item in data["actions"]
+        ],
+    }
+
+
 class OntologyDescribeInput(BaseModel):
-    ontology_id: int = Field(description="本体ID")
+    ontology_id: UUID = Field(description="本体ID")
 
 
 class OntologyDescribeTool(PydanticTool):
@@ -122,50 +174,7 @@ class OntologyDescribeTool(PydanticTool):
                 "name": ontology.name,
                 "version": version.version_number if version else None,
             },
-            "object_types": [
-                {
-                    "id": item.get("id"),
-                    "name": item.get("name"),
-                    "display_name": item.get("display_name"),
-                    "primary_key": item.get("primary_key"),
-                    "properties": [
-                        {
-                            "name": prop.get("name"),
-                            "type": prop.get("type"),
-                            "source": prop.get("source", "stored"),
-                        }
-                        for prop in item.get("properties") or []
-                    ],
-                }
-                for item in data["object_types"]
-            ],
-            "link_types": [
-                {
-                    "id": item.get("id"),
-                    "name": item.get("name"),
-                    "source": item.get("source_object_type_id"),
-                    "target": item.get("target_object_type_id"),
-                }
-                for item in data["link_types"]
-            ],
-            "actions": [
-                {
-                    "id": item.get("id"),
-                    "name": item.get("name"),
-                    "display_name": item.get("display_name"),
-                    "object_type_id": item.get("object_type_id"),
-                    "parameters": [
-                        {
-                            "name": param.get("name"),
-                            "type": param.get("type"),
-                            "required": param.get("required"),
-                        }
-                        for param in item.get("parameters") or []
-                    ],
-                    "requires_approval": item.get("requires_approval"),
-                }
-                for item in data["actions"]
-            ],
+            **ontology_contract(data),
             "functions": [
                 {"id": item.get("id"), "name": item.get("name"), "body": item.get("body")}
                 for item in data["functions"]
@@ -180,7 +189,7 @@ class OntologyDescribeTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class OntologyQueryInput(BaseModel):
-    ontology_id: int = Field(description="本体ID")
+    ontology_id: UUID = Field(description="本体ID")
     object_type: str | None = Field(
         default=None, description="对象类型的 ID 或名称；查单个实例时可省略"
     )
@@ -242,7 +251,7 @@ class OntologyQueryTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class OntologyRunActionInput(BaseModel):
-    ontology_id: int = Field(description="本体ID")
+    ontology_id: UUID = Field(description="本体ID")
     action: str = Field(description="动作的 ID 或名称")
     target_instance_id: str | None = Field(default=None, description="目标实例ID（instance_key）")
     parameters: dict[str, Any] = Field(default_factory=dict, description="动作参数")
@@ -297,7 +306,7 @@ class OntologyRunActionTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class OntologySentinelInput(BaseModel):
-    ontology_id: int = Field(description="本体ID")
+    ontology_id: UUID = Field(description="本体ID")
     operation: Literal["list", "save", "trial", "enable", "disable"] = Field(
         description="list 列出动态哨兵；save 新建或修改（需要 definition）；trial 在当前发布上试跑；enable / disable 启停"
     )
@@ -374,8 +383,8 @@ class OntologySentinelTool(PydanticTool):
 
 # ---------------------------------------------------------------------------
 class OntologySemanticWriteInput(BaseModel):
-    ontology_id: int = Field(description="本体ID")
-    version_id: int | None = Field(default=None, description="草稿版本ID；省略时写最新草稿")
+    ontology_id: UUID = Field(description="本体ID")
+    version_id: UUID | None = Field(default=None, description="草稿版本ID；省略时写最新草稿")
     document_title: str = Field(max_length=200, description="业务文档标题")
     document_md: str = Field(max_length=200_000, description="业务文档 Markdown")
     canvas: dict[str, Any] | None = Field(

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import UUID
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database.base import Base
+from database.base import Base, UUIDPrimaryKey
 
 if TYPE_CHECKING:
     from user.models import UserRecord
@@ -22,17 +23,39 @@ class DepartmentRecord(Base):
             name="ck_departments_parent_not_self",
         ),
         Index("ix_departments_workspace_parent", "workspace_id", "parent_id"),
-        {"comment": "部门表（支持层级结构）"},
+        Index(
+            "uq_departments_workspace_code",
+            "workspace_id",
+            "code",
+            unique=True,
+            postgresql_where=text("NOT is_deleted AND code IS NOT NULL"),
+        ),
+        Index(
+            "uq_departments_workspace_root_name",
+            "workspace_id",
+            "name",
+            unique=True,
+            postgresql_where=text("NOT is_deleted AND parent_id IS NULL"),
+        ),
+        Index(
+            "uq_departments_workspace_parent_name",
+            "workspace_id",
+            "parent_id",
+            "name",
+            unique=True,
+            postgresql_where=text("NOT is_deleted AND parent_id IS NOT NULL"),
+        ),
+        {"schema": "organization", "comment": "部门表（支持层级结构）"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, comment="部门ID")
-    workspace_id: Mapped[int] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="部门ID")
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
-    parent_id: Mapped[int | None] = mapped_column(
-        ForeignKey("departments.id", ondelete="SET NULL"),
+    parent_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.departments.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="父部门ID（关联 departments.id 主键），空表示顶级部门",
@@ -48,8 +71,8 @@ class DepartmentRecord(Base):
         nullable=True,
         comment="部门描述",
     )
-    manager_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"),
+    manager_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("organization.users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
         comment="部门负责人用户ID（关联 users.id 主键）",

@@ -6,13 +6,13 @@ from collections.abc import Sequence
 from dataclasses import replace
 from mimetypes import guess_type
 from pathlib import PurePath
-
-from sqlalchemy.ext.asyncio import AsyncSession
+from uuid import UUID
 
 from artifact import actions
 from artifact.constants import MAX_MODEL_IMAGE_BYTES
 from artifact.service import ArtifactService
 from core.errors import AgentException
+from database.engine import AsyncSessionLocal
 from harness.domain.messages import ArtifactReference, Message, UserMessage
 
 _SUPPORTED_IMAGE_TYPES = frozenset({"image/gif", "image/jpeg", "image/png", "image/webp"})
@@ -41,18 +41,17 @@ def _image_content_type(artifact: ArtifactReference) -> str | None:
 
 
 async def load_model_artifacts(
-    db: AsyncSession,
     messages: Sequence[Message],
     *,
-    workspace_id: int | None,
-    user_id: int | None,
+    workspace_id: UUID | None,
+    user_id: UUID | None,
 ) -> tuple[Message, ...]:
-    """校验附件归属并只为图片引用临时读取字节。
+    """在短会话内校验附件归属，结束会话后才读取图片字节。
 
     文档附件仍通过 read_artifact 按需读取。
     """
-    artifact_ids: list[str] = []
-    seen_artifact_ids: set[str] = set()
+    artifact_ids: list[UUID] = []
+    seen_artifact_ids: set[UUID] = set()
 
     for message in messages:
         if not isinstance(message, UserMessage):
@@ -68,12 +67,13 @@ async def load_model_artifacts(
     if workspace_id is None or user_id is None:
         raise AgentException.message("附件消息缺少可信用户或工作区上下文")
 
-    artifact_references = await ArtifactService(db).require_message_references(
-        artifact_ids,
-        workspace_id,
-        user_id,
-    )
-    artifacts_by_id: dict[str, ArtifactReference] = {}
+    async with AsyncSessionLocal() as db:
+        artifact_references = await ArtifactService(db).require_message_references(
+            artifact_ids,
+            workspace_id,
+            user_id,
+        )
+    artifacts_by_id: dict[UUID, ArtifactReference] = {}
     for view in artifact_references:
         reference = ArtifactReference(
             artifact_id=view.id,
@@ -87,10 +87,7 @@ async def load_model_artifacts(
         data = await actions.read_artifact_bytes(view)
         if len(data) > MAX_MODEL_IMAGE_BYTES:
             details = {"artifact_id": view.id, "max_bytes": MAX_MODEL_IMAGE_BYTES}
-            raise AgentException.message(
-                "图片超过模型单张图片大小上限，请压缩后重新上传",
-                details,
-            )
+            raise AgentException.message("图片超过模型单张图片大小上限，请压缩后重新上传",details)
         artifacts_by_id[view.id] = replace(reference, content_type=image_content_type, data=data)
 
     resolved_messages: list[Message] = []

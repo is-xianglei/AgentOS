@@ -18,13 +18,13 @@ class NewSession:
     """新会话的首条发言：标题取自发言，agent_id、team_definition_id 是新会话锁定的 Agent 或 Team（互斥）。"""
 
     content: str
-    user_id: int
-    workspace_id: int
-    agent_id: int | None
-    team_definition_id: int | None
+    user_id: UUID
+    workspace_id: UUID
+    agent_id: UUID | None
+    team_definition_id: UUID | None
 
 
-async def open_session(db: AsyncSession, request: NewSession) -> int:
+async def open_session(db: AsyncSession, request: NewSession) -> UUID:
     """建会话并返回会话 ID：先取 Team 名单（不可用时报错、不建会话），再按准入同样的规则校验目标并建会话，
     Team 会话同一事务把名单快照进运行时团队（idle 成员），之后改定义不影响本会话。"""
     roster = None
@@ -55,20 +55,21 @@ class MessageTarget:
     open_session 先建好，new_session 为 True）；agent_id、workflow_id、team_definition_id 是请求带的绑定（互斥），
     model_options 只含客户端显式提交的模型选项；client_input_id 是客户端发言ID（幂等键，§8.5）。"""
 
-    session_id: int | None
-    user_id: int
-    workspace_id: int
-    agent_id: int | None = None
-    workflow_id: int | None = None
-    team_definition_id: int | None = None
+    session_id: UUID | None
+    user_id: UUID
+    workspace_id: UUID
+    agent_id: UUID | None = None
+    workflow_id: UUID | None = None
+    team_definition_id: UUID | None = None
     model_options: dict[str, Any] | None = None
     client_input_id: str | None = None
-    artifact_ids: list[str] | None = None
+    artifact_ids: list[UUID] | None = None
     artifact_references: tuple[ArtifactView, ...] | None = None
     new_session: bool = False
+    application_context: dict[str, Any] | None = None
 
     @property
-    def requested_session_id(self) -> int | None:
+    def requested_session_id(self) -> UUID | None:
         """请求里的会话：本次请求先建的新会话不算（重复提交按它核对是不是同一条发言）。"""
         return None if self.new_session else self.session_id
 
@@ -78,9 +79,9 @@ class Admitted:
     """一次准入的结果（值对象）：负责这条发言的回合、会话，input_id 非空表示注入了活跃回合；
     client_input_id 是请求带的客户端发言ID（回显）；wake 是提交后交给调度器的唤醒提示。"""
 
-    session_id: int
+    session_id: UUID
     turn_id: UUID
-    input_id: int | None
+    input_id: UUID | None
     client_input_id: str | None = None
     wake: tuple[WakeHint, ...] = ()
 
@@ -111,6 +112,7 @@ async def replay_client_input(
         target.requested_session_id,
         content,
         target.artifact_ids,
+        application_context=target.application_context,
     )
 
 
@@ -134,6 +136,7 @@ async def admit_message(
         artifact_ids=target.artifact_ids,
         artifact_references=target.artifact_references,
         new_session=target.new_session,
+        application_context=target.application_context,
     )
     if isinstance(admission, ClientInputReplay):
         return admission

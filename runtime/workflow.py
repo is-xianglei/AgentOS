@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentRuntimeConfig, read_runtime_config
 from core.errors import AgentException, DatabaseTimeoutError
@@ -20,7 +20,6 @@ from core.events import (
     ORCHESTRATOR_ACTOR,
     BlockType,
     ErrorInfo,
-    RunEvent,
     RuntimeEvent,
     StreamEvent,
     WorkflowPhase,
@@ -36,8 +35,7 @@ from harness.domain.context import Context
 from harness.domain.messages import AssistantMessage, UserMessage
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolScope, select_scoped
 from runtime.artifact_context import load_model_artifacts
-from runtime.execution import admitted_handle, dispatch_wakes, launch_turn_execution
-from runtime.orchestrator import OrchestrationContext, Orchestrator
+from runtime.execution import admitted_handle, commit_admission, launch_turn_execution
 from runtime.operations.admission import (
     MessageTarget,
     admit_message,
@@ -54,6 +52,7 @@ from runtime.operations.workflow import (
     record_workflow_merge,
     record_workflow_route,
 )
+from runtime.orchestrator import OrchestrationContext, Orchestrator
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.subagent import SubAgentRunnerFactory
@@ -113,7 +112,7 @@ def build_member_display_name(agent_name: str) -> str:
     return f"{MEMBER_DISPLAY_NAME_PREFIX}{agent_name}"[:MEMBER_DISPLAY_NAME_MAX_LENGTH]
 
 
-def member_call(turn_id: UUID, agent_id: int) -> ToolCallKey:
+def member_call(turn_id: UUID, agent_id: UUID) -> ToolCallKey:
     """成员步骤的父调用键:根运行是本回合,发起方是本回合的编排。"""
     return ToolCaller.workflow(turn_id).key(f"{MEMBER_CALL_PREFIX}{agent_id}")
 
@@ -129,7 +128,7 @@ class WorkflowNeedsAttention(Exception):
 class _RoutingChoice(BaseModel):
     """路由决策的受约束输出:只允许返回一个候选成员的 agent_id。"""
 
-    agent_id: int = Field(description="被选中成员的 agent_id，必须来自候选列表")
+    agent_id: UUID = Field(description="被选中成员的 agent_id，必须来自候选列表")
 
 
 @dataclass(frozen=True)
@@ -159,11 +158,11 @@ class BaseOrchestrator(Orchestrator):
         *,
         db: AsyncSession,
         bus: RunBus,
-        user_id: int,
-        workspace_id: int,
-        session_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
+        session_id: UUID,
         turn_id: UUID,
-        workflow_id: int,
+        workflow_id: UUID,
         plan: WorkflowPlan,
         runners: SubAgentRunnerFactory,
         progress: Mapping[str, ParentCallState] | None = None,
@@ -227,7 +226,7 @@ class BaseOrchestrator(Orchestrator):
             raise WorkflowNeedsAttention(member)
         return None
 
-    async def _load_member_config(self, agent_id: int) -> AgentRuntimeConfig:
+    async def _load_member_config(self, agent_id: UUID) -> AgentRuntimeConfig:
         """经 agent 域的读取操作取成员运行配置;内部已 require_runnable,停用/软删成员在此抛错(AC7)。
 
         三个编排器都经此加载配置,故配置期失败的 member/failed 统一在这里发:此时没有
@@ -314,7 +313,7 @@ class BaseOrchestrator(Orchestrator):
 
     async def run_member(
         self,
-        agent_id: int,
+        agent_id: UUID,
         prompt: UserMessage,
         *,
         ordinal: int | None = None,
@@ -337,7 +336,7 @@ class BaseOrchestrator(Orchestrator):
         status: WorkflowProgressStatus,
         *,
         config: AgentRuntimeConfig | None = None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         ordinal: int | None = None,
         total: int | None = None,
     ) -> None:
@@ -407,7 +406,7 @@ class BaseOrchestrator(Orchestrator):
             output = await self._execute_member(config, prompt)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception:
             await self._emit_progress(_MEMBER, _FAILED, config=config, ordinal=ordinal, total=total)
             raise
         await self._emit_progress(_MEMBER, _DONE, config=config, ordinal=ordinal, total=total)
@@ -558,7 +557,7 @@ class ParallelOrchestrator(BaseOrchestrator):
         user_content: UserMessage,
     ) -> list[tuple[WorkflowPlanMember, str]]:
         """派发还没跑完的成员,连同已完成的按计划顺序返回成功的 (成员, 输出);全败时整体失败。"""
-        outputs: dict[int, str] = {}
+        outputs: dict[UUID, str] = {}
         pending: list[WorkflowPlanMember] = []
         for member in self.members:
             try:
@@ -616,7 +615,7 @@ class ParallelOrchestrator(BaseOrchestrator):
             output = await self._execute_member(config, prompt)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception:
             # 运行期部分失败不中止其余成员;异常详情只进日志,不拼进汇总提示词、不透出响应。
             logger.exception(
                 "并行编排成员执行失败，已隔离该成员并继续汇总其余结果",
@@ -652,7 +651,6 @@ class ParallelOrchestrator(BaseOrchestrator):
         assembler = TurnEventAssembler(MAIN, self.session_id, turn_id=self.turn_id)
         step = AgentStep(self.llm, assembler, self.bus.emit)
         messages = await load_model_artifacts(
-            self.db,
             (UserMessage(text=prompt, artifacts=user_content.artifacts),),
             workspace_id=self.workspace_id,
             user_id=self.user_id,
@@ -753,7 +751,6 @@ class LlmRoutingOrchestrator(BaseOrchestrator):
             # 超时不在此处单独设置:客户端构造时已带 SDK 层超时
             # ({provider}_timeout_seconds,留空则由 SDK 自动计算),此处再叠一层需新增配置项,超出本次范围。
             messages = await load_model_artifacts(
-                self.db,
                 (UserMessage(text=prompt, artifacts=user_content.artifacts),),
                 workspace_id=self.workspace_id,
                 user_id=self.user_id,
@@ -807,11 +804,11 @@ ORCHESTRATOR_CLASSES: dict[WorkflowMode, type[BaseOrchestrator]] = {
 class WorkflowRun:
     """Workflow 一次执行的身份：会话、轮次、可信的用户与工作区，以及会话锁定的 Workflow。"""
 
-    session_id: int
+    session_id: UUID
     turn_id: UUID
-    user_id: int
-    workspace_id: int
-    workflow_id: int
+    user_id: UUID
+    workspace_id: UUID
+    workflow_id: UUID
 
 
 class WorkflowRuntime:
@@ -819,8 +816,8 @@ class WorkflowRuntime:
 
     def __init__(
         self,
-        user_id: int | None = None,
-        workspace_id: int | None = None,
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
         llm: ModelClient | None = None,
         *,
         models: ModelResolver,
@@ -857,13 +854,13 @@ class WorkflowRuntime:
     async def start(
         self,
         db: AsyncSession,
-        session_id: int | None,
+        session_id: UUID | None,
         user_content: str,
         *,
-        workflow_id: int,
+        workflow_id: UUID,
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
-        artifact_ids: list[str] | None = None,
+        artifact_ids: list[UUID] | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入：校验目标与模型选项、校验模型配置，再创建或更新会话并入队用户发言。
         请求提交后把唤醒提示交给本地执行器。
@@ -893,9 +890,7 @@ class WorkflowRuntime:
             # 准入只验证配置，不将工作区客户端当作测试注入冻结给后台任务。
             await self.models.for_session(db, preview.options, "workflow")
         admitted = await admit_message(db, target, user_content, None)
-        await db.commit()
-        await dispatch_wakes(admitted.wake)
-        return admitted_handle(admitted)
+        return await commit_admission(db, admitted)
 
     async def launch_turn(self, launch: TurnLaunch) -> ExecutionHandle:
         """启动已转为运行状态的 Workflow 回合。"""
@@ -940,7 +935,7 @@ class WorkflowRuntime:
                 RuntimeEvent.session_ready(session.id, session.title, session.status)
             )
             # 每回合解析一次作用域工具，全部成员共用；成员各按自己的 server 绑定选可见集。
-            resolved = await self._resolve_scope(db)
+            resolved = await self._resolve_scope()
             await self._configure_model(session)
             plan = start.plan
             if plan is None:
@@ -1054,12 +1049,12 @@ class WorkflowRuntime:
             )
         )
 
-    async def _resolve_scope(self, db: AsyncSession) -> ResolvedScope:
+    async def _resolve_scope(self) -> ResolvedScope:
         """按运行时可信的用户与工作区解析本回合的作用域工具；请求路径（start）不调用。"""
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         scope = ToolScope(workspace_id=self.workspace_id, user_id=self.user_id)
-        return await self.tool_resolver.resolve(db, scope)
+        return await self.tool_resolver.resolve(scope)
 
     def _build_orchestrator(
         self,

@@ -1,27 +1,33 @@
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, File, Request, Response, UploadFile
+from fastapi import APIRouter, File, Query, Request, Response, UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.pagination import PageLimit, PageOffset
 from core.errors import AgentException
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, ErrorBody, PageResponse, ok
+from skill import actions as skill_actions
+from skill import service as skill_scripts
 from skill.schemas import (
     SkillCreateRequest,
     SkillDetailResponse,
     SkillEnabledRequest,
     SkillResponse,
+    SkillUploadResult,
     SkillUpdateRequest,
     SkillValidateResult,
 )
-from skill import actions as skill_actions
-from skill import service as skill_scripts
 
 router = APIRouter()
 SkillZipFile = Annotated[UploadFile, File(description="skill 的 zip 打包文件")]
+SkillZipFiles = Annotated[list[UploadFile] | None, File(description="skill 的 zip 打包文件")]
 ValidateZipFile = Annotated[UploadFile, File(description="待预检的 skill zip 打包文件")]
 
 # 上传 zip 大小上限(字节):8MB,对齐官方 Agent Skills 规范。
 _MAX_BUNDLE_BYTES = 8 * 1024 * 1024
+_MAX_BATCH_UPLOAD_FILES = 100
 
 
 def _check_bundle_size(data: bytes) -> bytes:
@@ -34,21 +40,68 @@ def _check_bundle_size(data: bytes) -> bytes:
     return data
 
 
+def _upload_error(exc: AgentException) -> ErrorBody:
+    return ErrorBody(
+        error_code=exc.error_code,
+        message=exc.message,
+        details=exc.details,
+    )
+
+
+async def _upload_skill_batch(
+    db: AsyncSession,
+    workspace_id: UUID,
+    actor_user_id: UUID,
+    files: list[UploadFile],
+) -> list[SkillUploadResult]:
+    """逐文件上传 Skill；每项在独立 savepoint 内写入，业务失败不污染其它文件。"""
+    results: list[SkillUploadResult] = []
+    for file in files:
+        filename = file.filename or ""
+        try:
+            data = _check_bundle_size(await file.read(_MAX_BUNDLE_BYTES + 1))
+            async with db.begin_nested():
+                skill = await skill_actions.create_from_zip(
+                    db,
+                    workspace_id,
+                    actor_user_id,
+                    data,
+                )
+        except AgentException as exc:
+            results.append(SkillUploadResult(filename=filename, error=_upload_error(exc)))
+        else:
+            results.append(SkillUploadResult(filename=filename, skill=skill))
+    return results
+
+
 @router.post(
     "/upload",
-    summary="上传 zip 新建 skill(同名有效 skill 返回 409)",
-    response_model=ApiResponse[SkillResponse],
+    summary="批量上传 zip 新建 skill(逐文件返回结果)",
+    response_model=ApiResponse[list[SkillUploadResult]],
 )
 async def upload_skill(
     db: DatabaseSession,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    file: SkillZipFile,
+    files: SkillZipFiles = None,
+    file: SkillZipFile | None = None,
 ):
-    data = _check_bundle_size(await file.read())
-    skill = await skill_actions.create_from_zip(db, workspace_id, current_user.id, data)
-    return ok(skill, request)
+    """兼容旧的 ``file`` 字段，同时接受新的 ``files`` 多值字段。"""
+    upload_files = list(files or [])
+    if file is not None:
+        upload_files.append(file)
+    if not upload_files:
+        raise AgentException.message("至少上传一个 skill zip 文件", status_code=422)
+    if len(upload_files) > _MAX_BATCH_UPLOAD_FILES:
+        raise AgentException.message(
+            f"一次最多上传 {_MAX_BATCH_UPLOAD_FILES} 个 skill zip 文件",
+            status_code=422,
+        )
+    # 整批先校验写权限。权限失败属于请求级错误，不应被包装成某个文件的失败项。
+    await skill_scripts.check_write_access(db, workspace_id, current_user.id)
+    data = await _upload_skill_batch(db, workspace_id, current_user.id, upload_files)
+    return ok(data, request)
 
 
 @router.post(
@@ -88,16 +141,27 @@ async def create_skill(
 
 @router.get(
     "",
-    summary="列出全部 skill(精简元数据,含禁用)",
-    response_model=ApiResponse[list[SkillResponse]],
+    summary="分页查询 Skill 列表",
+    response_model=ApiResponse[PageResponse[SkillResponse]],
 )
 async def list_skills(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    keyword: str | None = Query(default=None, max_length=128),
+    is_enabled: bool | None = Query(default=None),
+    limit: PageLimit = 50,
+    offset: PageOffset = 0,
     *, db: DatabaseSession,
 ):
-    skills = await skill_scripts.list_skills(db, workspace_id)
+    skills = await skill_scripts.list_skills(
+        db,
+        workspace_id,
+        keyword=keyword,
+        is_enabled=is_enabled,
+        limit=limit,
+        offset=offset,
+    )
     return ok(skills, request)
 
 
@@ -108,7 +172,7 @@ async def list_skills(
 )
 async def get_skill(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -124,18 +188,29 @@ async def get_skill(
 )
 async def update_skill(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     payload: SkillUpdateRequest,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
+    if "is_enabled" in payload.model_fields_set and payload.is_enabled is None:
+        raise AgentException.message("is_enabled 不能设置为空", status_code=400)
+    fields = payload.model_dump(exclude={"is_enabled"})
     skill = await skill_actions.update_from_fields(
         db, workspace_id,
         skill_id,
         current_user.id,
-        **payload.model_dump(),
+        **fields,
     )
+    if "is_enabled" in payload.model_fields_set:
+        skill = await skill_scripts.set_skill_enabled(
+            db,
+            workspace_id,
+            skill_id,
+            current_user.id,
+            payload.is_enabled,
+        )
     return ok(skill, request)
 
 
@@ -146,7 +221,7 @@ async def update_skill(
 )
 async def replace_skill_bundle(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -168,7 +243,7 @@ async def replace_skill_bundle(
     response_model=ApiResponse[SkillResponse],
 )
 async def set_skill_enabled(
-    skill_id: int,
+    skill_id: UUID,
     payload: SkillEnabledRequest,
     request: Request,
     current_user: CurrentUser,
@@ -189,7 +264,7 @@ async def set_skill_enabled(
 )
 async def export_skill(
     db: DatabaseSession,
-    skill_id: int,
+    skill_id: UUID,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ) -> Response:
@@ -208,7 +283,7 @@ async def export_skill(
     response_model=ApiResponse[dict],
 )
 async def delete_skill(
-    skill_id: int,
+    skill_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

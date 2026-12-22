@@ -2,6 +2,7 @@
 
 from typing import Any
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import APIRouter, Body, Query, Request, Response
 from pydantic import BaseModel, Field
@@ -10,6 +11,7 @@ from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.config import settings
 from core.responses import ApiResponse, ok
 from ontology import actions as ontology_actions
+from ontology.mapping_suggestions import api as mapping_suggestions_api
 from ontology import service as ontology_scripts
 from ontology import trial as trial_scripts
 from ontology import workspace as workspace_scripts
@@ -44,10 +46,11 @@ from ontology_runtime import service as runtime_scripts
 
 router = APIRouter()
 domain_router = APIRouter()
+router.include_router(mapping_suggestions_api.router)
 
 
 class PromoteRequest(BaseModel):
-    trial_run_id: int = Field(gt=0)
+    trial_run_id: UUID
     impact_hash: str = Field(min_length=1, max_length=100)
     version_label: str | None = Field(default=None, max_length=100)
 
@@ -105,7 +108,7 @@ async def import_ontology(
 
 @router.get("/{ontology_id}", summary="本体详情", response_model=ApiResponse[OntologyListItem])
 async def get_ontology(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -122,7 +125,7 @@ async def get_ontology(
 
 @router.put("/{ontology_id}", summary="更新基本信息", response_model=ApiResponse[OntologyListItem])
 async def update_ontology(
-    ontology_id: int,
+    ontology_id: UUID,
     payload: OntologyUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -141,7 +144,7 @@ async def update_ontology(
 )
 async def delete_ontology(
     db: DatabaseSession,
-    ontology_id: int, request: Request, workspace_id: CurrentWorkspaceId
+    ontology_id: UUID, request: Request, workspace_id: CurrentWorkspaceId
 ):
     await ontology_actions.remove_ontology(db, workspace_id, ontology_id)
     return ok(OntologyDeleteResult(deleted=True), request)
@@ -151,7 +154,7 @@ async def delete_ontology(
     "/{ontology_id}/export", summary="导出结构", response_model=ApiResponse[OntologyExportPackage]
 )
 async def export_ontology(
-    ontology_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    ontology_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(await ontology_scripts.export_ontology(db, workspace_id, ontology_id), request)
@@ -183,7 +186,7 @@ async def create_domain(
     "/{domain_id}", summary="修改领域", response_model=ApiResponse[OntologyDomainItem]
 )
 async def update_domain(
-    domain_id: int,
+    domain_id: UUID,
     payload: OntologyDomainUpdateRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -199,7 +202,7 @@ async def update_domain(
     "/{domain_id}", summary="删除领域", response_model=ApiResponse[DomainDeleteResult]
 )
 async def delete_domain(
-    domain_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    domain_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     data = await ontology_scripts.delete_domain(db, workspace_id, domain_id)
@@ -213,7 +216,7 @@ async def delete_domain(
     "/{ontology_id}/version-tree", summary="版本树", response_model=ApiResponse[VersionTree]
 )
 async def version_tree(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -234,8 +237,8 @@ async def version_tree(
     response_model=ApiResponse[VersionNodeItem],
 )
 async def create_draft(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -260,8 +263,8 @@ async def create_draft(
     response_model=ApiResponse[VersionDeleteResult],
 )
 async def delete_draft(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -277,8 +280,8 @@ async def delete_draft(
     response_model=ApiResponse[dict[str, Any]],
 )
 async def trial_preflight(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -295,8 +298,8 @@ async def trial_preflight(
 )
 async def run_trial(
     db: DatabaseSession,
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -313,9 +316,9 @@ async def run_trial(
     response_model=ApiResponse[TrialRunItem],
 )
 async def get_trial(
-    ontology_id: int,
-    version_id: int,
-    run_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
+    run_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -332,8 +335,8 @@ async def get_trial(
     response_model=ApiResponse[dict[str, Any]],
 )
 async def impact(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -350,8 +353,8 @@ async def impact(
 )
 async def promote(
     db: DatabaseSession,
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     payload: PromoteRequest,
     request: Request,
     current_user: CurrentUser,
@@ -373,7 +376,7 @@ async def promote(
     response_model=ApiResponse[OntologyWorkspace],
 )
 async def current_workspace(
-    ontology_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    ontology_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(
@@ -387,8 +390,8 @@ async def current_workspace(
     response_model=ApiResponse[OntologyWorkspace],
 )
 async def version_workspace(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -407,8 +410,8 @@ async def version_workspace(
     response_model=ApiResponse[OntologyWorkspace],
 )
 async def save_workspace(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     payload: WorkspaceSaveRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -427,8 +430,8 @@ async def save_workspace(
     response_model=ApiResponse[MappingWorkspace],
 )
 async def save_mappings(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     payload: MappingSaveRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -447,7 +450,7 @@ async def save_mappings(
     response_model=ApiResponse[CanvasLayoutSaveResult],
 )
 async def save_layout(
-    ontology_id: int,
+    ontology_id: UUID,
     payload: CanvasLayoutSaveRequest,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -464,8 +467,8 @@ async def save_layout(
     response_model=ApiResponse[VersionSemantic],
 )
 async def version_semantic(
-    ontology_id: int,
-    version_id: int,
+    ontology_id: UUID,
+    version_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
@@ -484,7 +487,7 @@ async def version_semantic(
     response_model=ApiResponse[BusinessModelSnapshot | None],
 )
 async def business_model(
-    ontology_id: int, request: Request, workspace_id: CurrentWorkspaceId,
+    ontology_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
     return ok(
@@ -498,10 +501,10 @@ async def business_model(
     response_model=ApiResponse[list[dict[str, Any]]],
 )
 async def dynamic_sentinels(
-    ontology_id: int,
+    ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: int | None = Query(default=None),
+    release_id: UUID | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     return ok(
@@ -515,7 +518,7 @@ async def dynamic_sentinels(
 @router.get("/{ontology_id}/sentinels/{sentinel_id}/skill", summary="导出哨兵 Skill（zip）")
 async def export_sentinel_skill(
     db: DatabaseSession,
-    ontology_id: int, sentinel_id: str, workspace_id: CurrentWorkspaceId
+    ontology_id: UUID, sentinel_id: str, workspace_id: CurrentWorkspaceId
 ) -> Response:
     filename, content = await ontology_actions.export_sentinel_skill(
         db, workspace_id, ontology_id, sentinel_id

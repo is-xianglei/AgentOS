@@ -5,15 +5,17 @@ RunCalls 既是工具网关的 CallBinding，也是执行体的结果收尾（�
 工具状态写入当前 AsyncSession，结果事件随后发出；没有结果行的子代理由执行体直接发出事件。
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from core.event_bus import RunBus
+from core.events import BusEvent
 from harness.app.sandbox_port import SandboxAccess, SandboxCallScope, SessionSandbox
 from harness.app.tool_set import ToolSet
 from harness.domain.messages import ToolCall
@@ -57,12 +59,12 @@ class RunCalls:
     def __init__(
         self,
         *,
-        session_id: int,
+        session_id: UUID,
         caller: ToolCaller | None,
         target: ResultTarget | None,
         db: AsyncSession,
         bus: RunBus,
-        agent_id: int | None,
+        agent_id: UUID | None,
         policies: ToolSet,
         sandboxes: SandboxAccess,
         wake: WakeSink,
@@ -92,9 +94,9 @@ class RunCalls:
     def sandbox(
         self,
         *,
-        session_id: int,
-        workspace_id: int | None,
-        user_id: int | None,
+        session_id: UUID,
+        workspace_id: UUID | None,
+        user_id: UUID | None,
         profile: ToolProfile,
         access: ShellAccess,
         tmp_root: Path | None,
@@ -118,8 +120,8 @@ class RunCalls:
         self,
         tool_call: ToolCall,
         *,
-        message_id: int | None = None,
-        agent_id: int | None = None,
+        message_id: UUID | None = None,
+        agent_id: UUID | None = None,
     ) -> RunCall:
         """调用的落库身份：重放策略按记意图当时的声明快照（§7.1）；agent_id 缺省取本执行的归属。"""
         key = None
@@ -148,7 +150,7 @@ class RunCalls:
 
     async def _write[T](
         self,
-        script: Callable[..., T],
+        script: Callable[..., Awaitable[T]],
         /,
         *args: Any,
         **kwargs: Any,
@@ -157,7 +159,7 @@ class RunCalls:
         return await script(self.db, *args, **kwargs)
 
     async def _write_result(
-        self, script: Callable[..., tuple[Any, ...]], /, *args: Any
+        self, script: Callable[..., Awaitable[tuple[BusEvent, ...]]], /, *args: Any
     ) -> None:
         """写入结果行后发出操作返回的 tool_result。"""
         stream_offset = await self._bus.reserve() if self._target is not None else None
@@ -174,7 +176,7 @@ class RunCalls:
             await self._bus.emit(event)
 
     async def write_events(
-        self, script: Callable[..., tuple[Any, ...]], /, *args: Any
+        self, script: Callable[..., Awaitable[tuple[BusEvent, ...]]], /, *args: Any
     ) -> None:
         """写入操作后发出它返回的事件（补发决定写下的结果等）。"""
         await self._write_result(script, *args)

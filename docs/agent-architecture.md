@@ -62,4 +62,4 @@ HTTP 入口通过 `api/deps.py` 获取应用服务。`harness.app.agent_service.
 - 各业务域的 `service.py` 与 `repository.py` 负责本域数据库规则和持久化。
 - `database/engine.py` 创建引擎、会话工厂并提供请求级会话依赖。
 
-Alembic 文件记录已应用结构的迁移历史。后续 schema 变化通过新增迁移实现。
+`database/bootstrap.py` 按 ORM 和系统表定义初始化空库。已有库的结构变更通过 Alembic 增量迁移实现。

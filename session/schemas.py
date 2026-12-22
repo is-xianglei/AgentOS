@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from artifact.constants import MAX_MESSAGE_ARTIFACTS
 from core.context_usage import ContextCapacitySource, ContextCategory, ContextPhase
@@ -15,22 +15,50 @@ class _StrictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ApplicationSelection(_StrictRequest):
+    ontology_id: UUID
+    object_type_id: UUID
+    instance_id: str = Field(min_length=1, max_length=512)
+
+
+class ApplicationPageContext(_StrictRequest):
+    """绑定到单条发言的页面状态，限于定位对象和交互，业务数据另行鉴权读取。"""
+
+    application_version_id: UUID
+    build_id: UUID
+    page_instance_id: UUID
+    state_version: int = Field(ge=0, le=2**53 - 1, strict=True)
+    route: str = Field(min_length=1, max_length=2048)
+    selected: list[ApplicationSelection] = Field(default_factory=list, max_length=100)
+    filters: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_size(self) -> ApplicationPageContext:
+        encoded = self.model_dump_json().encode()
+        if len(encoded) > 32 * 1024 or b"\\u0000" in encoded:
+            raise ValueError("页面快照不能超过 32 KiB 或包含空字符")
+        return self
+
+
 class SessionSendMessageRequest(_StrictRequest):
-    session_id: int | None = Field(default=None, description="会话ID，不传则自动创建新会话")
-    agent_id: int | None = Field(
+    session_id: UUID | None = Field(default=None, description="会话ID，不传则自动创建新会话")
+    agent_id: UUID | None = Field(
         default=None,
         description="新会话使用的Agent ID，空表示使用默认Agent",
     )
-    workflow_id: int | None = Field(
+    workflow_id: UUID | None = Field(
         default=None,
         description="使用的Workflow ID，与agent_id互斥",
     )
-    team_definition_id: int | None = Field(
+    team_definition_id: UUID | None = Field(
         default=None,
         description="新会话选用的Team ID，与agent_id、workflow_id互斥，会话建立后不能切换",
     )
     content: str = Field(description="用户消息")
-    artifact_ids: list[str] = Field(
+    application_context: ApplicationPageContext | None = Field(
+        default=None, description="发言时绑定的应用页面快照"
+    )
+    artifact_ids: list[UUID] = Field(
         default_factory=list,
         max_length=MAX_MESSAGE_ARTIFACTS,
         description="随本条消息发送的已上传附件ID",
@@ -43,11 +71,17 @@ class SessionSendMessageRequest(_StrictRequest):
         description="客户端生成的发言ID（建议UUID），回显在 input_queued、input_claimed、排队发言与消息上；"
         "同时是幂等键：同一用户重复提交同一ID不重复入队，返回跟随原发言的流，内容不同则409",
     )
-    model_provider_id: str | None = Field(
+    model_provider_id: UUID | None = Field(
         default=None,
         description="指定模型供应商；新会话可显式传 null 使用默认",
     )
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] = "fast"
+
+    @model_validator(mode="after")
+    def require_application_session(self) -> SessionSendMessageRequest:
+        if self.application_context and (self.session_id is None or self.workflow_id is not None):
+            raise ValueError("应用页面快照需要已绑定应用的主 Agent 会话")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -62,7 +96,7 @@ class SessionSendMessageRequest(_StrictRequest):
 
 class SessionRenameRequest(_StrictRequest):
     title: str | None = Field(default=None, min_length=1, max_length=200, description="会话新标题")
-    model_provider_id: str | None = None
+    model_provider_id: UUID | None = None
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] | None = None
 
     @model_validator(mode="after")
@@ -77,7 +111,7 @@ class SessionRenameRequest(_StrictRequest):
 
 
 class SessionBatchDeleteRequest(_StrictRequest):
-    ids: list[int] = Field(min_length=1, description="待删除的会话ID列表")
+    ids: list[UUID] = Field(min_length=1, description="待删除的会话 ID，单个会话也用数组提交")
 
 
 class SessionDeleteResult(BaseModel):
@@ -85,31 +119,31 @@ class SessionDeleteResult(BaseModel):
 
 
 class SessionResponse(BaseModel):
-    id: int = Field(description="会话ID")
+    id: UUID = Field(description="会话ID")
     title: str = Field(description="会话标题")
     status: str = Field(description="会话状态")
     model_name: str | None = Field(default=None, description="模型名称")
-    model_provider_id: str | None = None
+    model_provider_id: UUID | None = None
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] = "fast"
     system_prompt: str | None = Field(default=None, description="系统提示词")
-    user_id: int | None = Field(default=None, description="创建用户ID")
-    workspace_id: int | None = Field(default=None, description="所属工作区ID")
-    agent_id: int | None = Field(default=None, description="绑定的Agent ID")
-    workflow_id: int | None = Field(
+    user_id: UUID | None = Field(default=None, description="创建用户ID")
+    workspace_id: UUID | None = Field(default=None, description="所属工作区ID")
+    agent_id: UUID | None = Field(default=None, description="绑定的Agent ID")
+    workflow_id: UUID | None = Field(
         default=None,
         description="锁定的Workflow ID，空表示普通Agent会话",
     )
-    team_definition_id: int | None = Field(
+    team_definition_id: UUID | None = Field(
         default=None,
         description="选用的Team ID，空表示未绑定Team",
     )
     visibility: str = Field(description="可见性")
-    shared_with: list[int] = Field(default_factory=list, description="共享用户ID列表")
-    shared_with_departments: list[int] = Field(
+    shared_with: list[UUID] = Field(default_factory=list, description="共享用户ID列表")
+    shared_with_departments: list[UUID] = Field(
         default_factory=list,
         description="共享部门ID列表",
     )
-    shared_with_groups: list[int] = Field(
+    shared_with_groups: list[UUID] = Field(
         default_factory=list,
         description="共享群组ID列表",
     )
@@ -138,9 +172,9 @@ class SessionResponse(BaseModel):
 
 
 class SessionShareTargetsRequest(_StrictRequest):
-    users: list[int] = Field(default_factory=list, description="共享用户ID列表")
-    departments: list[int] = Field(default_factory=list, description="共享部门ID列表")
-    groups: list[int] = Field(default_factory=list, description="共享群组ID列表")
+    users: list[UUID] = Field(default_factory=list, description="共享用户ID列表")
+    departments: list[UUID] = Field(default_factory=list, description="共享部门ID列表")
+    groups: list[UUID] = Field(default_factory=list, description="共享群组ID列表")
 
 
 class SessionShareRequest(_StrictRequest):
@@ -151,16 +185,16 @@ class SessionShareRequest(_StrictRequest):
 
 
 class SessionShareResponse(BaseModel):
-    session_id: int = Field(description="会话ID")
+    session_id: UUID = Field(description="会话ID")
     visibility: str = Field(description="可见性")
-    users: list[int] = Field(default_factory=list, description="共享用户ID列表")
-    departments: list[int] = Field(default_factory=list, description="共享部门ID列表")
-    groups: list[int] = Field(default_factory=list, description="共享群组ID列表")
+    users: list[UUID] = Field(default_factory=list, description="共享用户ID列表")
+    departments: list[UUID] = Field(default_factory=list, description="共享部门ID列表")
+    groups: list[UUID] = Field(default_factory=list, description="共享群组ID列表")
 
 
 class SessionMessageResponse(BaseModel):
-    id: int = Field(description="消息ID")
-    session_id: int = Field(description="所属会话ID")
+    id: UUID = Field(description="消息ID")
+    session_id: UUID = Field(description="所属会话ID")
     turn_id: UUID | None = Field(default=None, description="所属交互轮次ID")
     role: Literal["user", "assistant", "tool"] | str = Field(description="消息角色")
     content: Any = Field(description="消息内容")
@@ -173,7 +207,7 @@ class SessionMessageResponse(BaseModel):
     in_flight: bool = Field(
         default=False, description="是否属于当前仍在执行的运行；执行中的运行以订阅快照为准"
     )
-    input_ids: list[int] = Field(
+    input_ids: list[UUID] = Field(
         default_factory=list,
         description="这条 user 消息认领入史的用户发言ID（排队发言接口与 input_queued 的 input_id），按到达先后；"
         "一条消息可合并多条发言，其余消息为空",
@@ -210,8 +244,12 @@ class TurnSummaryResponse(BaseModel):
     status: str = Field(
         description="轮次状态：queued / running / awaiting_interaction / completed / failed / interrupted / needs_attention"
     )
-    started_message_id: int = Field(description="回合起始用户消息ID")
+    started_message_id: UUID = Field(description="回合起始用户消息ID")
     created_at: datetime = Field(description="创建时间")
+    duration_ms: int | None = Field(
+        default=None,
+        description="回合耗时毫秒，按 started_at 到 completed_at 的墙上时钟计算；未完成回合为空",
+    )
     unknown_tool_calls: list[UnknownToolCallResponse] = Field(
         default_factory=list, description="账本里结果未知的工具调用（含其下子代理、Workflow 成员的），按开始先后"
     )
@@ -220,21 +258,21 @@ class TurnSummaryResponse(BaseModel):
 class PendingInputResponse(BaseModel):
     """排队中、还没被认领的用户发言；认领之后不再列出，改由消息列表 user 消息的 input_ids 对应。"""
 
-    input_id: int = Field(description="发言ID，与 input_queued 的 input_id 一致")
+    input_id: UUID = Field(description="发言ID，与 input_queued 的 input_id 一致")
     client_input_id: str | None = Field(
         default=None, description="客户端发言ID，客户端没有提供时为空"
     )
-    session_id: int = Field(description="所属会话ID")
+    session_id: UUID = Field(description="所属会话ID")
     turn_id: UUID | None = Field(
         default=None, description="负责认领它的回合（会话的活跃回合），会话已归档时为空"
     )
     content: str = Field(description="发言原文")
-    artifact_ids: list[str] = Field(default_factory=list, description="随发言提交的附件ID")
+    artifact_ids: list[UUID] = Field(default_factory=list, description="随发言提交的附件ID")
     created_at: datetime = Field(description="发言提交时间")
 
 
 class SendMessageAccepted(BaseModel):
-    session_id: int = Field(description="会话ID")
+    session_id: UUID = Field(description="会话ID")
     stream: bool = Field(description="是否返回流")
 
 

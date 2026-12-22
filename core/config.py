@@ -1,9 +1,10 @@
 """全局配置:Settings 从 .env 与环境变量加载 AGENTOS_ 前缀的配置,导入时即完成校验。"""
 
 from pathlib import Path
+from typing import Literal
 
 from minio.helpers import check_bucket_name
-from pydantic import Field, field_validator, model_validator
+from pydantic import EmailStr, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -28,6 +29,11 @@ class Settings(BaseSettings):
     # 根日志级别,仅支持 DEBUG/INFO/WARNING/ERROR/CRITICAL(大小写不敏感);
     # 非法取值由 core/logging.py 的 setup_logging() 抛中文 AgentException,不静默回落。
     log_level: str = "INFO"
+
+    # --- 首次安装 ------------------------------------------------------------
+    # 仅在 organization.users 为空时使用；初始密码由安装编排生成一次性随机值。
+    bootstrap_admin_email: EmailStr = "admin@example.com"
+    bootstrap_admin_username: str = Field(default="admin", min_length=3, max_length=64)
 
     # --- LLM Provider 全局开关 -----------------------------------------------
     # 工作区数据库没有可用模型时才使用环境配置；启动不要求声明环境模型。
@@ -122,8 +128,17 @@ class Settings(BaseSettings):
 
     # --- 对外地址 ------------------------------------------------------------
     # 前端的对外访问地址(如 https://agentos.example.com),用来拼 MCP OAuth 回跳地址
-    # {public_base_url}/mcp/oauth/callback 与 CIMD 的 client_id;用到 OAuth 时必填,缺失时抛中文错误。
+    # {public_base_url}/mcp/oauth/callback、CIMD 的 client_id 和注册邀请邮件中的链接。
     public_base_url: str | None = None
+
+    # --- 注册邀请邮件 --------------------------------------------------------
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from_email: EmailStr | None = None
+    smtp_security: Literal["starttls", "tls"] = "starttls"
+    smtp_timeout_seconds: int = Field(default=10, gt=0)
 
     # --- 数据库 --------------------------------------------------------------
     database_url: str | None = None
@@ -221,21 +236,22 @@ class Settings(BaseSettings):
     ontology_cache_ttl_seconds: int = Field(default=60, ge=1)  # 列表、详情、实例计数、网络总览
     ontology_cache_overview_ttl_seconds: int = Field(default=20, ge=1)  # 总览、运行汇总
     ontology_cache_short_ttl_seconds: int = Field(default=15, ge=1)  # 版本树、待审批
-    # CDC Worker 与扫描 Worker 随 API 进程启动;多进程部署时可只在部分进程打开。
+    # 哨兵评估和数据集自动灌入消费者、定时扫描可只在部分进程开启。
     ontology_workers_enabled: bool = True
-    ontology_cdc_poll_seconds: float = Field(default=1, gt=0)  # 队列空闲时回库扫 outbox 的间隔
     ontology_scan_interval_seconds: int = Field(default=15, ge=1)  # 定时扫描哨兵的检查间隔
     # 单次试跑、灌入读取的数据行上限;超出时门禁报错而不是截断。
     ontology_max_rows_per_dataset: int = Field(default=200_000, ge=1)
     # 数据集上传文件的大小上限(字节),同参考项目 200 MB。
     dataset_upload_max_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
 
-    # --- 数据集成 -----------------------
-    # NATS JetStream:导入、迁移等异步任务经它派发;未配置时用到它的接口返回 503。
-    # 本机 NATS 可能与其他项目共用,stream 名与主题前缀各自独立,避免互相抢消息。
+    # --- 后台任务 -----------------------
+    # 共用 NATS JetStream 时，每套部署的流名和主题前缀必须独立。
+    task_recovery_interval_seconds: int = Field(default=300, ge=1)  # 超时任务和失效租约补偿周期
     nats_url: str | None = None
     nats_stream: str = "AGENTOS_DATA"
     nats_subject_prefix: str = "agentos"
+
+    # --- 数据集成 -----------------------
     # MinIO 每套部署使用一个桶，默认按命名空间生成桶名。
     minio_endpoint: str | None = None
     minio_access_key: str | None = None
@@ -277,7 +293,6 @@ class Settings(BaseSettings):
     memory_job_max_attempts: int = 5
     memory_job_lease_seconds: int = 300
     memory_job_claim_batch_size: int = 10
-    memory_worker_poll_seconds: float = 1.0
     memory_dream_enabled: bool = True
     memory_dream_timeout_seconds: float = 60.0
     memory_dream_prompt_version: str = "v1"
@@ -299,10 +314,38 @@ class Settings(BaseSettings):
     memory_extraction_shadow_enabled: bool = True
 
     # --- JWT 认证 -----------------------
-    jwt_secret_key: str = "change-this-secret-key-in-production"
+    jwt_secret_key: str
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 15
     jwt_refresh_token_expire_days: int = 7
+    jwt_refresh_cookie_name: str = Field(
+        default="agentos_refresh_token",
+        min_length=1,
+        max_length=128,
+    )
+    jwt_refresh_cookie_secure: bool = True
+    jwt_refresh_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    jwt_refresh_cookie_path: str = "/api/auth"
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def _check_jwt_secret_key(cls, value: str) -> str:
+        """HS256 密钥至少需要 32 字节，避免弱密钥继续运行。"""
+        if len(value.encode("utf-8")) < 32:
+            raise ValueError("JWT 密钥至少需要 32 字节，请使用安全随机值")
+        return value
+
+    @model_validator(mode="after")
+    def _check_refresh_cookie(self) -> "Settings":
+        """Refresh Token Cookie 使用跨站模式时必须启用 Secure，并限制作用路径。"""
+        if self.jwt_refresh_cookie_samesite == "none" and not self.jwt_refresh_cookie_secure:
+            raise ValueError(
+                "AGENTOS_JWT_REFRESH_COOKIE_SAMESITE=none 时必须启用 "
+                "AGENTOS_JWT_REFRESH_COOKIE_SECURE=true"
+            )
+        if not self.jwt_refresh_cookie_path.startswith("/"):
+            raise ValueError("AGENTOS_JWT_REFRESH_COOKIE_PATH 必须以 / 开头")
+        return self
 
     @field_validator("anthropic_timeout_seconds", "openai_timeout_seconds", mode="before")
     @classmethod
@@ -360,11 +403,15 @@ class Settings(BaseSettings):
         "cube_template_id",
         "cube_proxy_node_ip",
         "sandbox_allow_internet",
+        "smtp_host",
+        "smtp_username",
+        "smtp_password",
+        "smtp_from_email",
         mode="before",
     )
     @classmethod
     def _empty_to_none(cls, value: object) -> object:
-        """.env 留空的可选键读成空串,归一成 None(用到时按驱动报缺失)。"""
+        """将留空的可选配置归一为 None，由使用方检查所需配置。"""
         if isinstance(value, str) and not value.strip():
             return None
         return value

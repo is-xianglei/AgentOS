@@ -14,19 +14,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
-from core.events import BusEvent
+from core.events import BusEvent, subagent_run_key
 from core.wake import WakeHint
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT
 from harness.domain.prompts.team import render_mail
 from harness.domain.tool import ToolCaller, ToolCallKey
 from sandbox.service import TEAMMATE_RECIPIENT_PREFIX, SandboxService
-from session.service import SessionService, TurnExecutionState
+from session.service import SessionService, TurnExecutionState, require_session_owner
 from task.service import TaskService
 from team.models import (
     ACTIVATION_ACTIVE_STATUSES,
@@ -63,8 +63,6 @@ SENDABLE_TYPES = frozenset(
 # 每个轮次边界至多认领的收件条数与正文字数（§8.2）：保护性上限，超出的留给下一个边界。
 INBOX_CLAIM_LIMIT = 20
 INBOX_CLAIM_MAX_CHARS = 20_000
-# 后继激活的确定性 ID 命名空间：终态操作重跑时收敛到同一行（§8.3）。
-ACTIVATION_SUCCESSOR_NAMESPACE = UUID("6f1d3c2a-9b47-4e0e-8a51-2f6d7c9e4b13")
 # 终态补齐悬空 tool_use 的配对结果（I8、§6.3）：可能执行到一半的那一个结果未知，其后的确定没有执行
 # （队友逐个顺序执行工具）。
 # 激活结束时还没轮到执行的调用（与 lead 的「本轮已结束」区分）。
@@ -79,11 +77,6 @@ def derive_member_status(lifecycle: str, latest_activation_status: str | None) -
     if latest_activation_status in ACTIVATION_ACTIVE_STATUSES:
         return "working"
     return "idle"
-
-
-def successor_activation_id(activation_id: UUID) -> UUID:
-    """激活交接的后继激活 ID：由当前激活确定性派生。"""
-    return uuid5(ACTIVATION_SUCCESSOR_NAMESPACE, f"{activation_id}:next")
 
 
 @dataclass(frozen=True)
@@ -127,7 +120,7 @@ class RosterEntry(Protocol):
     def role(self) -> str: ...
 
     @property
-    def agent_id(self) -> int: ...
+    def agent_id(self) -> UUID: ...
 
 
 @dataclass(frozen=True)
@@ -135,11 +128,11 @@ class ActivationLaunch:
     """已提交并由当前进程启动的一次队友激活。"""
 
     activation_id: UUID
-    session_id: int
-    member_id: int
+    session_id: UUID
+    member_id: UUID
     member_name: str
     agent_type: str | None
-    agent_id: int | None = None
+    agent_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -147,7 +140,7 @@ class ActivationTermination:
     """激活执行收尾的结果；status 是激活的终态。"""
 
     activation_id: UUID
-    session_id: int
+    session_id: UUID
     status: str
     # 激活的收尾不建 lead 回合（给 lead 的通知在激活终态操作里已入队）。
     wake: tuple[WakeHint, ...] = ()
@@ -165,7 +158,7 @@ class Delivery:
 class LeadMail:
     """发给 lead 的一条未读消息（值对象）：到达时间、正文（按它计限额）与渲染后注入上下文的文本。"""
 
-    id: int
+    id: UUID
     created_at: datetime
     content: str
     text: str
@@ -175,8 +168,8 @@ class LeadMail:
 class MemberView:
     """执行体用的成员快照（值对象，不随会话关闭失效）。"""
 
-    id: int
-    session_id: int
+    id: UUID
+    session_id: UUID
     name: str
     role: str
 
@@ -236,15 +229,15 @@ class TeamService:
 
     # ----- 只读查询 -----
 
-    async def list_members(self, session_id: int) -> list[TeamMemberRecord]:
+    async def list_members(self, session_id: UUID) -> list[TeamMemberRecord]:
         await SessionService(self.db).get_required(session_id)
         return await self.repo.list_members(session_id)
 
     async def list_members_for_user(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> list[TeamMemberResponse]:
         """可读会话的团队成员（接口形状）。"""
         await SessionService(self.db).require_read_access(
@@ -269,15 +262,15 @@ class TeamService:
             )
         return responses
 
-    async def list_messages(self, session_id: int) -> list[TeamMessageRecord]:
+    async def list_messages(self, session_id: UUID) -> list[TeamMessageRecord]:
         await SessionService(self.db).get_required(session_id)
         return await self.repo.list_messages(session_id)
 
     async def list_messages_for_user(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> list[TeamMessageRecord]:
         await SessionService(self.db).require_read_access(
             session_id,
@@ -286,7 +279,7 @@ class TeamService:
         )
         return await self.repo.list_messages(session_id)
 
-    async def require_read_access(self, session_id: int, user_id: int, workspace_id: int) -> None:
+    async def require_read_access(self, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
         """会话读取权限，团队通知流订阅前校验。"""
         await SessionService(self.db).require_read_access(
             session_id,
@@ -296,9 +289,9 @@ class TeamService:
 
     async def list_activations_for_user(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
         *,
         limit: int,
     ) -> list[TeamActivationRecord]:
@@ -312,10 +305,10 @@ class TeamService:
 
     async def require_activation_access(
         self,
-        session_id: int,
+        session_id: UUID,
         activation_id: UUID,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> TurnExecutionState:
         """校验会话读取权限与激活归属，返回激活的执行状态；不属于该会话时按不存在处理。"""
         await SessionService(self.db).require_read_access(
@@ -343,16 +336,16 @@ class TeamService:
             last_event_offset=activation.last_event_offset,
         )
 
-    async def session_owner(self, session_id: int) -> tuple[int, int]:
+    async def session_owner(self, session_id: UUID) -> tuple[UUID, UUID]:
         """会话所有者的用户与工作区：队友激活与 lead 自动回合以会话所有者的身份运行。"""
         session = await SessionService(self.db).get_required(session_id)
-        return session.user_id, session.workspace_id
+        return require_session_owner(session)
 
     # ----- 团队与成员 -----
 
     async def get_or_create_team(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         team_name: str,
         creator_type: str,
@@ -366,7 +359,7 @@ class TeamService:
 
     async def spawn_member(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         name: str,
         role: str,
@@ -429,7 +422,7 @@ class TeamService:
 
     async def seed_roster(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         team_name: str,
         members: Sequence[RosterEntry],
@@ -456,7 +449,7 @@ class TeamService:
             )
         return team
 
-    async def list_roster(self, session_id: int) -> list[TeamMemberRecord]:
+    async def list_roster(self, session_id: UUID) -> list[TeamMemberRecord]:
         """Team 会话的名单成员（按预建顺序），供 lead 系统提示渲染；会话存在性由调用方保证。"""
         members = await self.repo.list_members(session_id)
         return [member for member in members if member.agent_id is not None]
@@ -479,12 +472,10 @@ class TeamService:
         """
         if member.lifecycle == "shutdown" or await self.repo.get_active_activation(member.id) is not None:
             return ()
-        activation_id = uuid4()
-        await self.repo.insert_queued_activation(member, activation_id)
-        await self.db.flush()
+        activation_id = await self.repo.insert_queued_activation(member)
         return (WakeHint("activation", activation_id),)
 
-    async def wake_member_for_notice(self, session_id: int, name: str) -> tuple[WakeHint, ...]:
+    async def wake_member_for_notice(self, session_id: UUID, name: str) -> tuple[WakeHint, ...]:
         """后台命令的完成通知已写给该队友（docs/sandbox-design.md 9.2 节）：按收到队友消息的同一规则唤醒。
 
         锁成员行后判断，与激活终态在同一把锁上串行；已关停或自主周期用尽的成员不唤醒，通知留到它下次工作时认领。
@@ -498,7 +489,7 @@ class TeamService:
 
     async def send(
         self,
-        session_id: int,
+        session_id: UUID,
         *,
         sender: str,
         recipient: str,
@@ -537,7 +528,7 @@ class TeamService:
         )
         return Delivery(messages=(message,), wake=wake)
 
-    async def notify_lead(self, session_id: int, sender: str, content: str) -> tuple[WakeHint, ...]:
+    async def notify_lead(self, session_id: UUID, sender: str, content: str) -> tuple[WakeHint, ...]:
         """队友转空闲或失败时系统给 lead 发通知并入队（§8.3）；返回建出的 lead 回合的唤醒提示。"""
         await self.repo.add_message(
             session_id,
@@ -550,7 +541,7 @@ class TeamService:
 
     async def _deliver(
         self,
-        session_id: int,
+        session_id: UUID,
         sender: str,
         recipient: str,
         content: str,
@@ -601,7 +592,7 @@ class TeamService:
             wake = await SessionService(self.db).ensure_lead_turn(session_id)
         return message, wake
 
-    async def _broadcast(self, session_id: int, sender: str, content: str) -> Delivery:
+    async def _broadcast(self, session_id: UUID, sender: str, content: str) -> Delivery:
         """发给除发送方与已关停成员外的全体队友。"""
         delivered: list[TeamMessageRecord] = []
         wake: list[WakeHint] = []
@@ -615,7 +606,7 @@ class TeamService:
 
     async def _request_shutdown(
         self,
-        session_id: int,
+        session_id: UUID,
         sender: str,
         recipient: str,
         reason: str,
@@ -647,7 +638,7 @@ class TeamService:
 
     async def _respond_shutdown(
         self,
-        session_id: int,
+        session_id: UUID,
         sender: str,
         recipient: str,
         content: str,
@@ -684,14 +675,14 @@ class TeamService:
         )
         return Delivery(messages=(message,), wake=wake)
 
-    async def _ensure_sender(self, session_id: int, sender: str) -> None:
+    async def _ensure_sender(self, session_id: UUID, sender: str) -> None:
         if sender == LEAD_NAME:
             return
         member = await self.repo.get_member(session_id, sender)
         if member is None:
             raise AgentException.message("发送方不存在", {"sender": sender})
 
-    async def lock_lead_mail(self, session_id: int, limit: int) -> list[LeadMail]:
+    async def lock_lead_mail(self, session_id: UUID, limit: int) -> list[LeadMail]:
         """会话域认领 lead 的输入时用（§8.2）：按到达顺序锁住至多 limit 条未读（FOR UPDATE SKIP LOCKED），
         不标已读；认领的那些由 mark_lead_mail_read 在同一事务里标已读。"""
         return [
@@ -704,7 +695,7 @@ class TeamService:
             for mail in await self.repo.lock_unread(session_id, LEAD_NAME, limit)
         ]
 
-    async def mark_lead_mail_read(self, mail_ids: Sequence[int]) -> None:
+    async def mark_lead_mail_read(self, mail_ids: Sequence[UUID]) -> None:
         """认领即入史：被认领的 lead 收件标已读，与入史的消息同一次提交。"""
         await self.repo.mark_read_ids(mail_ids)
 
@@ -737,7 +728,7 @@ class TeamService:
 
     # ----- 激活：执行中的数据库操作 -----
 
-    async def load_activation(self, activation_id: UUID, member_id: int) -> ActivationState:
+    async def load_activation(self, activation_id: UUID, member_id: UUID) -> ActivationState:
         """激活开始时的现场：成员快照与它的全部历史。"""
         member = await self.repo.get_member_by_id(member_id)
         activation = await self.repo.get_activation(activation_id)
@@ -749,7 +740,7 @@ class TeamService:
             phase=activation.phase,
         )
 
-    async def member_status(self, session_id: int, name: str) -> str | None:
+    async def member_status(self, session_id: UUID, name: str) -> str | None:
         """成员当前状态（派生，读已提交的值），队友每轮工具执行后据此判断是否已同意关停；成员不存在时为 None。"""
         state = await self.repo.get_member_state(session_id, name)
         if state is None:
@@ -758,7 +749,7 @@ class TeamService:
 
     async def begin_round(
         self,
-        member_id: int,
+        member_id: UUID,
         activation_id: UUID,
         *,
         identity: str,
@@ -810,7 +801,7 @@ class TeamService:
 
     async def append_history(
         self,
-        member_id: int,
+        member_id: UUID,
         activation_id: UUID,
         rows: Sequence[tuple[str, Any]],
         *,
@@ -841,11 +832,12 @@ class TeamService:
 
     async def sub_run_stream_watermarks(self, root_run_id: UUID) -> dict[str, int]:
         """根运行各子运行独立的已持久化事件水位。"""
-        return await self.run_repo.stream_watermarks(root_run_id)
+        offsets = await self.run_repo.stream_watermarks(root_run_id)
+        return {subagent_run_key(run_id): offset for run_id, offset in offsets.items()}
 
     async def end_cycle(
         self,
-        member_id: int,
+        member_id: UUID,
         activation_id: UUID,
         *,
         report: str,
@@ -854,13 +846,16 @@ class TeamService:
         """一个工作周期的收尾：锁成员行后自主周期计数加一，再判断去向。
 
         已关停 → 激活结束；还有该处理的未读（lead 的总要处理，别人的在自主周期没用尽时处理）→
-        同一激活继续，本激活周期数用尽时交给后继激活（确定性 ID，成员仍有活跃激活、保持工作中）；否则激活结束
+        同一激活继续，本激活周期数用尽时交给后继激活（成员仍有活跃激活、保持工作中）；否则激活结束
         （成员随之派生为空闲）并给 lead 发带最终答复的空闲通知。投递持同一把锁，锁后再看未读，不会出现「消息已到、
         成员却停在空闲」。
         """
         member = await self.repo.lock_member_by_id(member_id)
         if member is None:
             raise AgentException.message("团队成员不存在", {"member_id": member_id})
+        successor = await self.repo.get_successor_activation_id(activation_id)
+        if successor is not None:
+            return CycleEnd(CycleOutcome.HANDOVER, (WakeHint("activation", successor),))
         member.autonomous_cycles += 1
         if member.lifecycle == "shutdown":
             await self._finish(activation_id, "completed", "completed")
@@ -882,9 +877,9 @@ class TeamService:
             return CycleEnd(CycleOutcome.CONTINUE)
         if pending:
             await self._finish(activation_id, "completed", "completed")
-            successor = successor_activation_id(activation_id)
-            await self.repo.insert_queued_activation(member, successor)
-            await self.db.flush()
+            successor = await self.repo.insert_queued_activation(
+                member, predecessor_id=activation_id
+            )
             return CycleEnd(CycleOutcome.HANDOVER, (WakeHint("activation", successor),))
         await self._finish(activation_id, "completed", "completed")
         notice = report.strip() or "(没有文字答复)"
@@ -896,7 +891,7 @@ class TeamService:
         return CycleEnd(CycleOutcome.IDLE, await self.notify_lead(member.session_id, member.name, notice))
 
     async def fail_activation(
-        self, member_id: int, activation_id: UUID, error: str
+        self, member_id: UUID, activation_id: UUID, error: str
     ) -> tuple[WakeHint, ...]:
         """激活出错：激活记失败（成员随之派生为空闲，不自动重试），悬空的工具调用补「未执行」，并通知 lead。
 
@@ -917,7 +912,7 @@ class TeamService:
 
     async def abandon_activation(
         self,
-        member_id: int,
+        member_id: UUID,
         activation_id: UUID,
         uncertain_tool_use_id: str,
         tool_name: str,
@@ -1017,9 +1012,9 @@ class TeamService:
 
     async def list_subagent_runs_for_user(
         self,
-        session_id: int,
-        user_id: int,
-        workspace_id: int,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> list[SubAgentRunRecord]:
         await SessionService(self.db).require_read_access(
             session_id,
@@ -1030,14 +1025,14 @@ class TeamService:
 
     async def open_subagent_run(
         self,
-        session_id: int,
+        session_id: UUID,
         member_name: str,
         prompt: str,
         *,
-        agent_id: int | None,
+        agent_id: UUID | None,
         agent_name: str,
         parent: ToolCallKey,
-    ) -> int:
+    ) -> UUID:
         """建一条 running 的子代理运行记录（指回父调用）并返回 ID；agent_id 只有数据库 Agent 构造的规格才传入，
         agent_name 是显示名（数据库 Agent 为 agents.name 原文，内置子代理为 agent_type 值）。
 
@@ -1062,7 +1057,7 @@ class TeamService:
 
     async def finish_subagent_run(
         self,
-        run_id: int,
+        run_id: UUID,
         *,
         report: str | None = None,
         error: str | None = None,
@@ -1124,27 +1119,27 @@ class TeamService:
 
 
 async def list_team_members(
-    db: AsyncSession, session_id: int, user_id: int, workspace_id: int
+    db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID
 ) -> list[TeamMemberResponse]:
     return await TeamService(db).list_members_for_user(session_id, user_id, workspace_id)
 
 
 async def list_team_messages(
-    db: AsyncSession, session_id: int, user_id: int, workspace_id: int
+    db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID
 ) -> list[TeamMessageResponse]:
     messages = await TeamService(db).list_messages_for_user(session_id, user_id, workspace_id)
     return [TeamMessageResponse.model_validate(item) for item in messages]
 
 
 async def list_subagent_runs(
-    db: AsyncSession, session_id: int, user_id: int, workspace_id: int
+    db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID
 ) -> list[SubAgentRunResponse]:
     runs = await TeamService(db).list_subagent_runs_for_user(session_id, user_id, workspace_id)
     return [SubAgentRunResponse.model_validate(item) for item in runs]
 
 
 async def list_activations(
-    db: AsyncSession, session_id: int, user_id: int, workspace_id: int, limit: int
+    db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID, limit: int
 ) -> list[TeamActivationResponse]:
     """最近的激活在前。"""
     activations = await TeamService(db).list_activations_for_user(
@@ -1154,12 +1149,12 @@ async def list_activations(
 
 
 async def check_activation_access(
-    db: AsyncSession, session_id: int, activation_id: UUID, user_id: int, workspace_id: int
+    db: AsyncSession, session_id: UUID, activation_id: UUID, user_id: UUID, workspace_id: UUID
 ) -> None:
     """订阅激活事件流之前：会话可读，激活属于该会话。"""
     await TeamService(db).require_activation_access(session_id, activation_id, user_id, workspace_id)
 
 
-async def check_read_access(db: AsyncSession, session_id: int, user_id: int, workspace_id: int) -> None:
+async def check_read_access(db: AsyncSession, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
     """订阅会话团队流之前：会话可读。"""
     await TeamService(db).require_read_access(session_id, user_id, workspace_id)

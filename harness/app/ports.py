@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,7 +25,6 @@ from harness.domain.tool import ScopedGrant, Tool, ToolCallKey, ToolScope
 
 if TYPE_CHECKING:
     # 仅作类型标注：事件总线的实现依赖 Redis 客户端，端口模块加载期不引入。
-    from sqlalchemy.orm import Session
 
     from core.event_bus import RunBus
 
@@ -113,6 +113,58 @@ class ModelStatusError(ModelCallError):
 
     def __init__(self, message: str, *, sdk_error_type: str, status_code: int) -> None:
         super().__init__(message, sdk_error_type=sdk_error_type, status_code=status_code)
+
+
+class ModelToolArgumentsError(ModelCallError):
+    """已完成的模型响应包含无法执行的工具参数，尚未向运行时交付任何调用。"""
+
+    def __init__(
+        self,
+        *,
+        tool_name: str,
+        tool_call_id: str,
+        arguments_source: str,
+        error_position: int | None,
+        argument_length: int,
+        argument_type: str = "unknown",
+    ) -> None:
+        super().__init__(
+            "模型返回的工具参数不是有效的 JSON 对象",
+            sdk_error_type="InvalidToolArguments",
+        )
+        self.tool_name = tool_name
+        self.tool_call_id = tool_call_id
+        self.arguments_source = arguments_source
+        self.error_position = error_position
+        self.argument_length = argument_length
+        self.argument_type = argument_type
+
+
+class ModelOutputLimitError(ModelCallError):
+    """模型达到输出上限且工具调用未形成可执行参数。"""
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        tool_name: str | None,
+        tool_call_id: str | None,
+        arguments_source: str,
+        argument_length: int,
+        argument_type: str,
+        status: str | None = None,
+    ) -> None:
+        super().__init__(
+            "模型输出达到长度上限，工具调用未执行",
+            sdk_error_type="OutputLimit",
+        )
+        self.reason = reason
+        self.tool_name = tool_name
+        self.tool_call_id = tool_call_id
+        self.arguments_source = arguments_source
+        self.argument_length = argument_length
+        self.argument_type = argument_type
+        self.status = status
 
 
 def error_type_name(exc: BaseException) -> str:
@@ -230,7 +282,7 @@ class ResolvedModel:
 
     client: ModelClient
     settings: ModelSettings
-    provider_record_id: str | None = None
+    provider_record_id: UUID | None = None
     context_length: int | None = None
     cached_capacity: Callable[[str], ContextCapacity | None] | None = None
     count_input: Callable[[Context[None], ModelSettings], Awaitable[int | None]] | None = None
@@ -258,13 +310,13 @@ class SessionModelOptions(Protocol):
     """会话上与模型选择相关的只读字段（SessionRecord 天然满足）。"""
 
     @property
-    def workspace_id(self) -> int | None: ...
+    def workspace_id(self) -> UUID | None: ...
 
     @property
-    def user_id(self) -> int | None: ...
+    def user_id(self) -> UUID | None: ...
 
     @property
-    def model_provider_id(self) -> str | None: ...
+    def model_provider_id(self) -> UUID | None: ...
 
     @property
     def extra(self) -> dict[str, Any] | None: ...
@@ -282,11 +334,11 @@ class ModelResolver(Protocol):
     async def resolve(
         self,
         db: AsyncSession,
-        workspace_id: int | None,
-        user_id: int | None,
+        workspace_id: UUID | None,
+        user_id: UUID | None,
         scenario: str,
         *,
-        provider_id: str | None = None,
+        provider_id: UUID | None = None,
         effort: Effort | None = None,
     ) -> ResolvedModel:
         """显式指定 provider 与思考强度解析；workspace_id 为 None 时直接走 .env。"""
@@ -301,12 +353,12 @@ class ModelResolver(Protocol):
     async def for_frozen_job(
         self,
         db: AsyncSession,
-        workspace_id: int,
-        user_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
         scenario: str,
         *,
         model: str | None,
-        provider_id: str | None,
+        provider_id: UUID | None,
     ) -> ResolvedModel:
         """按后台任务入队时冻结的模型解析：旧任务只存了 .env 模型名，不迁往后来新增的数据库端点。"""
         ...
@@ -330,7 +382,7 @@ class ToolSourceFault:
 
     source: str
     # 前端据此发起授权或跳到管理页；来源整体失败、对不上具体 server 时为 None。
-    server_id: int | None
+    server_id: UUID | None
     kind: Literal["unavailable", "auth_required", "timeout", "invalid"]
     message: str
 
@@ -338,7 +390,7 @@ class ToolSourceFault:
         """tool_sources 事件里的一项故障；不含授权地址、请求头和异常细节。"""
         return {
             "source": self.source,
-            "server_id": self.server_id,
+            "server_id": str(self.server_id) if self.server_id is not None else None,
             "kind": self.kind,
             "message": self.message,
         }
@@ -364,8 +416,8 @@ class ScopedToolProvider(ABC):
         """来源标识（如 "mcp"）；整个来源失败或超时时，解析器记进故障的 source。"""
 
     @abstractmethod
-    async def list_tools(self, db: AsyncSession, scope: ToolScope) -> ScopedTools:
-        """列出 scope 身份可用的全部作用域工具；整体失败时可以直接抛异常，由解析器记为故障。"""
+    async def list_tools(self, scope: ToolScope) -> ScopedTools:
+        """列出身份可用的作用域工具。实现自管数据库操作，整体失败由解析器记为故障。"""
 
 
 class ToolCallReviewer(ABC):
@@ -390,14 +442,14 @@ class SubAgentLauncher(Protocol):
     async def run(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         prompt: str,
         spec: SubAgentSpec,
         *,
         bus: RunBus,
         parent: ToolCallKey,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
         parent_allowed_tool_names: frozenset[str] | None,
         allowed_skill_names: frozenset[str] | None,
         scoped: ScopedGrant | None = None,

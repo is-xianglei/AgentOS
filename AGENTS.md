@@ -42,9 +42,12 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
 - 成品数据集的物理表 `lake.ds_{id}` 是唯一例外。
   dataset 域的数据层函数在建数据集时建表，数据任务入湖时重建表或加列，
   删数据集时删表。这些表不建 ORM、不登记 registry。
-  物理表只能放在 `lake` schema 下，`lake` schema 本身由迁移创建。
-  autogenerate 只比对默认 schema，不会把这些表误判为删除对象。
-- 除上述物理表外，不得在运行时执行 DDL。
+  物理表只能放在 `lake` schema 下，`lake` schema 本身由空库初始化或迁移创建。
+  autogenerate 只比对 `database/migration_history.py` 中列出的业务 schema，
+  跳过 `lake`、`public` 和 `runtime.run_event_offsets`。
+- 固定业务表按 README 的数据库 Schema 划分，ORM 在 `__table_args__` 中显式声明
+  `schema`，外键和原生 SQL 使用带 schema 的限定名。
+- 除启动阶段的空库初始化和上述物理表外，不得在运行时执行 DDL。
 
 ### 跨域 Service 协作
 
@@ -92,7 +95,7 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
 4. docstring、业务错误、Field 描述和关键注释优先使用简体中文。
 5. 注释解释契约、原因、事务、并发、兼容性和恢复语义，不逐行复述代码。
 6. 编写 Markdown 文档时尽可能使用简体中文。
-7. 不要把只有一行的表达式封装成函数，调用处直接写这一行，即使它在多处重复出现。只有函数体包含多步逻辑，或者函数名能说明调用处看不出的业务含义时，才抽成函数。
+7. 不要把只有一行的代码封装成函数，调用处直接写这一行，即使它在多处重复出现。只有函数体包含多步逻辑，或者函数名能说明调用处看不出的业务含义时，才抽成函数。
 8. 函数调用的参数里不要直接写多行的 dict 或 list 字面量。先把它赋给一个有含义的局部变量，再把变量名传进调用，让调用本身保持一行。一行内能写完的小字面量可以直接内联。
 
 ## 代码可读性
@@ -178,8 +181,10 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
     API 错误响应、测试快照或提交到版本库。
 11. 执行注册、登录或连接外部服务后，应如实报告操作结果；错误日志可记录异常类型、
     堆栈和非敏感上下文。
-12. 表结构只由 Alembic 迁移建立(`uv run alembic upgrade head`)，新增或修改 ORM 必须带迁移；
-    启动不建表，没有建表开关。成品数据集物理表例外见「架构与职责」中的「ORM 注册与表结构」小节。
+12. 启动时仅空库由 `database/bootstrap.py` 按 ORM 模型建表。有迁移时标记当前 Alembic
+    版本，无迁移时保持 `base` 状态，重启核对固定表是否齐全。
+    已有库不自动升级，新增或修改 ORM 仍须提供显式迁移。非 ORM 系统表的空库定义在
+    `database/system_tables.py`，内置权限目录在 `authorization/catalog.py`，变更时与迁移同步。
 13. 数据库时限与连接池由 `AGENTOS_DB_*`(core/config.py 的 Settings「数据库」组)配置，
     database/engine.py 经建连参数对每条连接生效；取值必须为正
     (0 在 PostgreSQL 里表示不限)。不得用 `ALTER ROLE / ALTER DATABASE … SET` 或在应用代码里

@@ -5,13 +5,14 @@ OntologyInstance，关系类型固定为 ONTOLOGY_LINK（类型名放属性里�
 未配置 Neo4j 时投影跳过，/graph 接口返回 503 neo4j_unavailable。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import json
 import logging
 import re
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from ontology.errors import ontology_error
@@ -73,20 +74,20 @@ async def _run(query: str, params: dict[str, Any], *, write: bool = False) -> li
         raise ontology_error("validation_failed", f"图查询失败：{exc.code}") from exc
 
 
-async def drop_projection(ontology_id: int) -> None:
+async def drop_projection(ontology_id: UUID) -> None:
     if not configured():
         return
     try:
         await _run(
             "MATCH (n:OntologyInstance {ontology_id: $ontology_id}) DETACH DELETE n",
-            {"ontology_id": ontology_id},
+            {"ontology_id": str(ontology_id)},
             write=True,
         )
     except Exception:  # noqa: BLE001  删除本体时 Neo4j 不可达不阻断，下一次重建会覆盖
         logger.warning("删除 Neo4j 投影失败，本体ID=%s", ontology_id, exc_info=True)
 
 
-async def rebuild_projection(db: AsyncSession, ontology_id: int) -> str:
+async def rebuild_projection(db: AsyncSession, ontology_id: UUID) -> str:
     """全量重建一个本体的投影，成功置 ready，失败置 failed；返回最终状态。"""
     if not configured():
         await graph_scripts.set_projection_status(db, ontology_id, "ready", None)
@@ -95,7 +96,7 @@ async def rebuild_projection(db: AsyncSession, ontology_id: int) -> str:
         rows = await graph_scripts.read_projection_rows(db, ontology_id)
         await _run(
             "MATCH (n:OntologyInstance {ontology_id: $ontology_id}) DETACH DELETE n",
-            {"ontology_id": ontology_id},
+            {"ontology_id": str(ontology_id)},
             write=True,
         )
         nodes = list(rows.nodes)
@@ -105,7 +106,7 @@ async def rebuild_projection(db: AsyncSession, ontology_id: int) -> str:
                 "MERGE (n:OntologyInstance {key: row.key}) "
                 "SET n.ontology_id = $ontology_id, n.instance_key = row.instance_key, n.type_id = row.type_id, "
                 "n.type_name = row.type_name, n.label = row.label, n.properties = row.properties",
-                {"rows": nodes[start : start + _BATCH], "ontology_id": ontology_id},
+                {"rows": nodes[start : start + _BATCH], "ontology_id": str(ontology_id)},
                 write=True,
             )
         edges = list(rows.edges)
@@ -115,7 +116,7 @@ async def rebuild_projection(db: AsyncSession, ontology_id: int) -> str:
                 "MATCH (a:OntologyInstance {key: row.source}), (b:OntologyInstance {key: row.target}) "
                 "MERGE (a)-[r:ONTOLOGY_LINK {link_key: row.link_key}]->(b) "
                 "SET r.type_id = row.type_id, r.type_name = row.type_name, r.ontology_id = $ontology_id",
-                {"rows": edges[start : start + _BATCH], "ontology_id": ontology_id},
+                {"rows": edges[start : start + _BATCH], "ontology_id": str(ontology_id)},
                 write=True,
             )
     except Exception as exc:  # noqa: BLE001  失败写进投影状态，由重建接口修复
@@ -174,8 +175,8 @@ def _graph(records: list[dict[str, Any]]) -> dict[str, Any]:
 _EDGE = "{link_key: r.link_key, type_id: r.type_id, type_name: r.type_name, source: startNode(r).key, target: endNode(r).key}"
 
 
-async def _ready(db: AsyncSession,
-    workspace_id: int, ontology_id: int, admin: int | None = None
+async def _ready(
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, admin: UUID | None = None
 ) -> None:
     if not configured():
         raise ontology_error("neo4j_unavailable", "没有配置 Neo4j（AGENTOS_NEO4J_URI 等）")
@@ -183,42 +184,43 @@ async def _ready(db: AsyncSession,
 
 
 async def graph(
-    workspace_id: int,
-    ontology_id: int,
+    db: AsyncSession,
+    workspace_id: UUID,
+    ontology_id: UUID,
     limit: int,
     label_filter: str | None,
 ) -> dict[str, Any]:
-    await _ready(workspace_id, ontology_id)
+    await _ready(db, workspace_id, ontology_id)
     records = await _run(
         "MATCH (n:OntologyInstance {ontology_id: $ontology_id}) "
         "WHERE $label IS NULL OR n.type_name = $label OR n.type_id = $label "
         "WITH n LIMIT $limit "
         "OPTIONAL MATCH (n)-[r:ONTOLOGY_LINK]-(m:OntologyInstance {ontology_id: $ontology_id}) "
         f"RETURN collect(DISTINCT n {{.*}}) + collect(DISTINCT m {{.*}}) AS nodes, collect(DISTINCT {_EDGE}) AS edges",
-        {"ontology_id": ontology_id, "limit": limit, "label": label_filter},
+        {"ontology_id": str(ontology_id), "limit": limit, "label": label_filter},
     )
     return _graph(records)
 
 
 async def neighbors(
-    workspace_id: int, ontology_id: int, node_id: str, depth: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, node_id: str, depth: int
 ) -> dict[str, Any]:
-    await _ready(workspace_id, ontology_id)
+    await _ready(db, workspace_id, ontology_id)
     key = node_id if "::" in node_id else f"{ontology_id}::{node_id}"
     records = await _run(
         f"MATCH p = (n:OntologyInstance {{key: $key}})-[:ONTOLOGY_LINK*1..{depth}]-(m:OntologyInstance) "
         "WHERE m.ontology_id = $ontology_id WITH p LIMIT 500 "
         "UNWIND relationships(p) AS r "
         f"RETURN collect(DISTINCT startNode(r) {{.*}}) + collect(DISTINCT endNode(r) {{.*}}) AS nodes, collect(DISTINCT {_EDGE}) AS edges",
-        {"key": key, "ontology_id": ontology_id},
+        {"key": key, "ontology_id": str(ontology_id)},
     )
     return _graph(records)
 
 
 async def shortest_path(
-    workspace_id: int, ontology_id: int, src: str, tgt: str
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, src: str, tgt: str
 ) -> dict[str, Any]:
-    await _ready(workspace_id, ontology_id)
+    await _ready(db, workspace_id, ontology_id)
     records = await _run(
         "MATCH (a:OntologyInstance {key: $src}), (b:OntologyInstance {key: $tgt}) "
         "MATCH p = shortestPath((a)-[:ONTOLOGY_LINK*..15]-(b)) "
@@ -233,9 +235,9 @@ async def shortest_path(
 
 
 async def degree(
-    workspace_id: int, ontology_id: int, node_id: str
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, node_id: str
 ) -> dict[str, int]:
-    await _ready(workspace_id, ontology_id)
+    await _ready(db, workspace_id, ontology_id)
     records = await _run(
         "MATCH (n:OntologyInstance {key: $key}) "
         "RETURN COUNT { (n)<-[:ONTOLOGY_LINK]-() } AS in_degree, COUNT { (n)-[:ONTOLOGY_LINK]->() } AS out_degree",
@@ -248,14 +250,14 @@ async def degree(
 
 
 async def top_nodes(
-    workspace_id: int, ontology_id: int, limit: int
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, limit: int
 ) -> dict[str, Any]:
-    await _ready(workspace_id, ontology_id)
+    await _ready(db, workspace_id, ontology_id)
     records = await _run(
         "MATCH (n:OntologyInstance {ontology_id: $ontology_id}) "
         "WITH n, COUNT { (n)-[:ONTOLOGY_LINK]-() } AS degree ORDER BY degree DESC LIMIT $limit "
         "RETURN n {.*} AS node, degree",
-        {"ontology_id": ontology_id, "limit": limit},
+        {"ontology_id": str(ontology_id), "limit": limit},
     )
     return {"nodes": [{**_node(item["node"]), "degree": item["degree"]} for item in records]}
 
@@ -268,15 +270,16 @@ def validate_read_only(query: str) -> None:
 
 
 async def cypher(
-    workspace_id: int,
-    ontology_id: int,
-    user_id: int,
+    db: AsyncSession,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    user_id: UUID,
     query: str,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    await _ready(workspace_id, ontology_id, admin=user_id)
+    await _ready(db, workspace_id, ontology_id, admin=user_id)
     validate_read_only(query)
-    records = await _run(query, {**params, "ontology_id": ontology_id})
+    records = await _run(query, {**params, "ontology_id": str(ontology_id)})
     return {"records": json.loads(json.dumps(records[:1000], default=str))}
 
 
@@ -288,9 +291,9 @@ class CypherDraft(BaseModel):
 
 async def ask(
     db: AsyncSession,
-    workspace_id: int,
-    ontology_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    user_id: UUID,
     question: str,
     schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -299,7 +302,7 @@ async def ask(
     from harness.domain.context import Context
     from harness.domain.messages import UserMessage
 
-    await _ready(workspace_id, ontology_id)
+    await _ready(db, workspace_id, ontology_id)
     resolved = await default_harness().model_resolver().resolve(
         db, workspace_id, user_id, "subagent_fast"
     )
@@ -317,7 +320,7 @@ async def ask(
         resolved.settings,
     )
     validate_read_only(draft.cypher)
-    records = await _run(draft.cypher, {"ontology_id": ontology_id})
+    records = await _run(draft.cypher, {"ontology_id": str(ontology_id)})
     nodes = [
         _node(value)
         for record in records
@@ -332,8 +335,8 @@ async def ask(
     }
 
 
-async def resync(db: AsyncSession,
-    workspace_id: int, ontology_id: int, user_id: int
+async def resync(
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, user_id: UUID
 ) -> dict[str, str]:
     if not configured():
         raise ontology_error("neo4j_unavailable", "没有配置 Neo4j（AGENTOS_NEO4J_URI 等）")

@@ -18,6 +18,7 @@ from core.storage_names import (
     redis_prefix,
 )
 
+_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _FIELDS = {
     "year": r"\d{4}",
     "month": r"\d{2}",
@@ -26,10 +27,20 @@ _FIELDS = {
     "generation": r"\d+",
     "purpose": r"preview|run",
     "kind": r"[a-z_]+",
-    "workspace_id": r"\d+",
-    "session_id": r"\d+",
-    "pipeline_id": r"\d+",
-    "build_id": r"\d+",
+    "workspace_id": _UUID,
+    "session_id": _UUID,
+    "command_id": _UUID,
+    "input_id": _UUID,
+    "pipeline_id": _UUID,
+    "build_id": _UUID,
+    "application_id": _UUID,
+    "version_id": _UUID,
+    "user_id": _UUID,
+    "shard": r"[0-9a-f]{2}",
+    "artifact_id": _UUID,
+    "job_id": _UUID,
+    "asset_id": _UUID,
+    "run_id": _UUID,
 }
 _ONTOLOGY_QUERIES = {
     "list": "本体分页列表",

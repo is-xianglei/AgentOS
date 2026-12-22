@@ -5,7 +5,6 @@ Python 脚本在会话沙箱驱动里执行（P1）：每次起一台带 agentos
 n8n 在本期只做配置与探活（D3b 接入引擎）。
 """
 
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import contextlib
 import dataclasses
@@ -16,8 +15,10 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import object_storage
 from core.config import settings
@@ -172,7 +173,7 @@ async def run_python(
         if params is not None:
             files.append(FileWrite(f"{workdir}/params.json", json.dumps(params).encode("utf-8")))
         await driver.write_files(ref, files, run_as=SandboxUser.AGENT)
-        command_id = uuid.uuid4()
+        command_id = uuid.uuid7()
         await driver.start_command(
             ref,
             CommandSpec(
@@ -256,8 +257,8 @@ def execution_view(run: ScriptRun) -> ScriptExecution:
 # ------------------------------------------------------------------ 脚本页
 
 
-async def _python_context(db: AsyncSession,
-    workspace_id: int, user_id: int, pipeline_id: int
+async def _python_context(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID
 ) -> PipelineContext:
     context = await pipeline_scripts.read_pipeline_context(
         db, workspace_id, user_id, pipeline_id
@@ -277,9 +278,9 @@ async def _run_script(script: str, cancel: asyncio.Event | None = None) -> Scrip
 
 
 async def execute_script(
-    workspace_id: int, user_id: int, pipeline_id: int, script: str
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID, script: str
 ) -> ScriptExecution:
-    await _python_context(workspace_id, user_id, pipeline_id)
+    await _python_context(db, workspace_id, user_id, pipeline_id)
     if not script.strip():
         raise dataset_error("validation_failed", "脚本内容为空，无法执行。")
     key = f"{pipeline_id}:{user_id}"
@@ -293,7 +294,7 @@ async def execute_script(
         _IN_FLIGHT.pop(key, None)
 
 
-def cancel_script(user_id: int, pipeline_id: int) -> ScriptCancelResult:
+def cancel_script(user_id: UUID, pipeline_id: UUID) -> ScriptCancelResult:
     flight = _IN_FLIGHT.get(f"{pipeline_id}:{user_id}")
     if flight is None:
         return ScriptCancelResult(cancelled=False)
@@ -302,7 +303,7 @@ def cancel_script(user_id: int, pipeline_id: int) -> ScriptCancelResult:
 
 
 async def save_script(db: AsyncSession,
-    workspace_id: int, user_id: int, pipeline_id: int, script: str
+    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, script: str
 ) -> ScriptSaveResult:
     """照参考：服务端重新执行并复验，通过才保存。"""
     context = await _python_context(db, workspace_id, user_id, pipeline_id)
@@ -332,7 +333,7 @@ async def save_script(db: AsyncSession,
 # ------------------------------------------------------------------ 试运行
 
 
-async def _read_dry_run(pipeline_id: int, dry_run_id: str) -> dict[str, Any]:
+async def _read_dry_run(pipeline_id: UUID, dry_run_id: str) -> dict[str, Any]:
     """预览、校验与发布共用同一份暂存结果。"""
     key = DRY_RUN.pattern.format(pipeline_id=pipeline_id, dry_run_id=dry_run_id)
     data = await object_storage.get_object(key)
@@ -392,8 +393,8 @@ def _lock_seconds() -> int:
 
 
 async def _n8n_preview(db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
     context: PipelineContext,
     dry_run_id: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -440,7 +441,7 @@ async def _n8n_preview(db: AsyncSession,
 
 
 async def dry_run(db: AsyncSession,
-    workspace_id: int, user_id: int, pipeline_id: int, max_rows: int
+    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, max_rows: int
 ) -> DryRunResult:
     """同步执行一次，不建运行记录、不入湖；结果暂存 MinIO，每条流水线只留最近一次（P2）。"""
     context = await pipeline_scripts.read_pipeline_context(
@@ -477,7 +478,7 @@ async def dry_run(db: AsyncSession,
         }
     ]
     payload = {
-        "pipeline_id": pipeline_id,
+        "pipeline_id": str(pipeline_id),
         "dry_run_id": dry_run_id,
         "created_at": utc_now().isoformat(),
         "engine_meta": engine_meta,
@@ -508,7 +509,7 @@ async def dry_run(db: AsyncSession,
     )
 
 
-async def _load_dry_run(pipeline_id: int, dry_run_id: str, missing: str) -> dict[str, Any]:
+async def _load_dry_run(pipeline_id: UUID, dry_run_id: str, missing: str) -> dict[str, Any]:
     try:
         uuid.UUID(dry_run_id)
     except ValueError as exc:
@@ -517,14 +518,14 @@ async def _load_dry_run(pipeline_id: int, dry_run_id: str, missing: str) -> dict
         payload = await _read_dry_run(pipeline_id, dry_run_id)
     except (ObjectStorageUnavailable, ValueError) as exc:
         raise dataset_error("dry_run_not_found", missing) from exc
-    if payload.get("pipeline_id") != pipeline_id:
+    if payload.get("pipeline_id") != str(pipeline_id):
         raise dataset_error("validation_failed", "试运行结果与流水线不匹配")
     return payload
 
 
 async def dry_run_rows(db: AsyncSession,
-    workspace_id: int,
-    pipeline_id: int,
+    workspace_id: UUID,
+    pipeline_id: UUID,
     dry_run_id: str,
     output_index: int,
     page: int,
@@ -557,9 +558,9 @@ async def dry_run_rows(db: AsyncSession,
 
 
 async def validate_definitions(db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    pipeline_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    pipeline_id: UUID,
     dry_run_id: str,
     definitions: list[dict[str, Any]],
 ) -> ValidationResult:
@@ -648,7 +649,7 @@ async def validate_definitions(db: AsyncSession,
 
 
 async def publish(db: AsyncSession,
-    workspace_id: int, user_id: int, pipeline_id: int, enable: bool
+    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, enable: bool
 ) -> PublishResult:
     """照参考 require_publish_attestation：凭证任一项对不上就作废并拒绝发布。"""
     context = await pipeline_scripts.read_pipeline_context(
@@ -685,7 +686,7 @@ async def publish(db: AsyncSession,
         ) from exc
     outputs = list(payload.get("outputs") or [])
     if (
-        payload.get("pipeline_id") != pipeline_id
+        payload.get("pipeline_id") != str(pipeline_id)
         or payload.get("dry_run_id") != attestation["dry_run_id"]
         or payload.get("truncated")
         or payload.get("output_checksum") != attestation["output_checksum"]
@@ -738,7 +739,7 @@ async def publish(db: AsyncSession,
 
 
 async def set_enabled(db: AsyncSession,
-    workspace_id: int, user_id: int, pipeline_id: int, enabled: bool
+    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, enabled: bool
 ) -> PipelineItem:
     current = await pipeline_scripts.read_pipeline(db, workspace_id, pipeline_id)
     if current.engine != "n8n" or current.status != "published" or current.enabled == enabled:
@@ -771,7 +772,7 @@ async def set_enabled(db: AsyncSession,
 
 
 async def archive(db: AsyncSession,
-    workspace_id: int, user_id: int, pipeline_id: int
+    workspace_id: UUID, user_id: UUID, pipeline_id: UUID
 ) -> ArchiveResult:
     context = await pipeline_scripts.read_pipeline_context(
         db, workspace_id, user_id, pipeline_id
@@ -798,7 +799,7 @@ def _n8n_definition(created: n8n_actions.CreatedWorkflow) -> dict[str, Any]:
 
 
 async def clone(db: AsyncSession,
-    workspace_id: int, user_id: int, pipeline_id: int
+    workspace_id: UUID, user_id: UUID, pipeline_id: UUID
 ) -> PipelineItem:
     context = await pipeline_scripts.read_pipeline_context(
         db, workspace_id, user_id, pipeline_id
@@ -828,7 +829,7 @@ async def clone(db: AsyncSession,
 
 
 async def bootstrap(db: AsyncSession,
-    workspace_id: int, user_id: int, name: str, description: str
+    workspace_id: UUID, user_id: UUID, name: str, description: str
 ) -> dict[str, Any]:
     """新建 n8n 流水线：在 n8n 建骨架工作流（不激活），同时建草稿流水线（照参考 bootstrap）。"""
     title = name.strip()
@@ -902,7 +903,7 @@ async def _probe_n8n(base: str, key: str) -> tuple[bool, str | None]:
     return reachable, error
 
 
-async def steward_status(db: AsyncSession, workspace_id: int) -> StewardStatus:
+async def steward_status(db: AsyncSession, workspace_id: UUID) -> StewardStatus:
     url = (settings.n8n_api_url or "").strip()
     key = (settings.n8n_api_key or "").strip()
     configured = bool(url and key)

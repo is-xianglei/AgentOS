@@ -5,6 +5,7 @@
 
 from datetime import datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
@@ -62,7 +63,7 @@ async def all_histories(
     db: DatabaseSession, page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
     search: str = Query(default="", max_length=200),
-    pipeline_id: int | None = Query(default=None),
+    pipeline_id: UUID | None = Query(default=None),
     status: Annotated[RunStatus | None, Query()] = None,
     trigger_type: Annotated[TriggerType | None, Query()] = None,
     created_from: Annotated[datetime | None, Query()] = None,
@@ -92,7 +93,7 @@ async def list_tasks(
     search: str = Query(default="", max_length=200),
     status: str = Query(default="", max_length=16),
     enabled: bool | None = Query(default=None),
-    pipeline_id: int | None = Query(default=None),
+    pipeline_id: UUID | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
 ):
@@ -123,7 +124,7 @@ async def create_task(
 @router.get("/{task_id}", summary="任务详情", response_model=ApiResponse[PipelineTaskItem])
 async def get_task(
     db: DatabaseSession,
-    task_id: int, request: Request, workspace_id: CurrentWorkspaceId
+    task_id: UUID, request: Request, workspace_id: CurrentWorkspaceId
 ):
     return ok(await task_actions.read_task(db, workspace_id, task_id), request)
 
@@ -131,7 +132,7 @@ async def get_task(
 @router.put("/{task_id}", summary="编辑任务", response_model=ApiResponse[PipelineTaskItem])
 async def update_task(
     db: DatabaseSession,
-    task_id: int,
+    task_id: UUID,
     payload: PipelineTaskUpdate,
     request: Request,
     workspace_id: CurrentWorkspaceId,
@@ -142,7 +143,7 @@ async def update_task(
 @router.delete("/{task_id}", summary="删除任务", response_model=ApiResponse[TaskDeleteResult])
 async def delete_task(
     db: DatabaseSession,
-    task_id: int, request: Request, workspace_id: CurrentWorkspaceId
+    task_id: UUID, request: Request, workspace_id: CurrentWorkspaceId
 ):
     return ok(await task_actions.delete_task(db, workspace_id, task_id), request)
 
@@ -150,7 +151,7 @@ async def delete_task(
 @router.post("/{task_id}/toggle", summary="启停任务", response_model=ApiResponse[PipelineTaskItem])
 async def toggle_task(
     db: DatabaseSession,
-    task_id: int,
+    task_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     enabled: bool = Query(),
@@ -161,7 +162,7 @@ async def toggle_task(
 @router.post("/{task_id}/trigger", summary="立即执行", response_model=ApiResponse[TriggerResult])
 async def trigger_task(
     db: DatabaseSession,
-    task_id: int,
+    task_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     full_refresh: bool = Query(default=False),
@@ -171,7 +172,7 @@ async def trigger_task(
 
 @router.get("/{task_id}/histories", summary="任务执行记录", response_model=ApiResponse[TaskRunPage])
 async def task_histories(
-    task_id: int,
+    task_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     db: DatabaseSession, page: int = Query(default=1, ge=1),
@@ -201,8 +202,8 @@ async def task_histories(
     "/{task_id}/runs/{run_id}/audit", summary="单次执行审计", response_model=ApiResponse[RunAudit]
 )
 async def run_audit(
-    task_id: int,
-    run_id: int,
+    task_id: UUID,
+    run_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId, db: DatabaseSession,
 ):

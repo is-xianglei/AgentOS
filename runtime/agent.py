@@ -15,6 +15,7 @@ from core.context_usage import ContextWindow
 from core.errors import AgentException
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
 from core.events import MAIN, ORCHESTRATOR_ACTOR, StreamEvent
+from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
 from harness.app.compaction import ContextCompaction
 from harness.app.memory_port import MemoryProvider
@@ -25,9 +26,9 @@ from harness.app.ports import (
     SubAgentLauncher,
     ToolCallReviewer,
 )
+from harness.app.sandbox_port import SandboxAccess
 from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
-from harness.app.sandbox_port import SandboxAccess
 from harness.app.tool_set import ToolSet
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
@@ -39,6 +40,7 @@ from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls
 from runtime.execution import (
     admitted_handle,
+    commit_admission,
     dispatch_wakes,
     launch_turn_execution,
     stream_cursor,
@@ -46,16 +48,7 @@ from runtime.execution import (
 )
 from runtime.lead import LeadExecution, LeadRun, turn_failure_info
 from runtime.lead_context import estimate_context_window, lead_role
-from runtime.operations.interaction import (
-    CancelledInteraction,
-    Decided,
-    DecisionInput,
-    cancel_interaction,
-    decide_interaction,
-    interaction_turn,
-)
 from runtime.operations.activation import read_teammate_source
-from runtime.operations.config import read_context_kind
 from runtime.operations.admission import (
     MessageTarget,
     NewSession,
@@ -65,6 +58,15 @@ from runtime.operations.admission import (
     replay_client_input,
 )
 from runtime.operations.calls import TurnResults
+from runtime.operations.config import read_context_kind
+from runtime.operations.interaction import (
+    CancelledInteraction,
+    Decided,
+    DecisionInput,
+    cancel_interaction,
+    decide_interaction,
+    interaction_turn,
+)
 from runtime.operations.turn import load_turn_start, read_active_plan, read_skill_catalog
 from runtime.subagent import TeammateLaunch
 from runtime.turn_config import TurnConfiguration, configure_turn
@@ -79,8 +81,8 @@ class AgentRuntime:
 
     def __init__(
         self,
-        user_id: int | None = None,
-        workspace_id: int | None = None,
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
         llm: ModelClient | None = None,
         *,
         reviewer_for: Callable[[AsyncSession], ToolCallReviewer],
@@ -130,7 +132,7 @@ class AgentRuntime:
         """把运行时绑定到一次后台执行的事件流。"""
         self.bus = bus
 
-    def _lead_run(self, session_id: int, turn_id: UUID) -> LeadRun:
+    def _lead_run(self, session_id: UUID, turn_id: UUID) -> LeadRun:
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         return LeadRun(
@@ -171,7 +173,7 @@ class AgentRuntime:
             self.compact_service.threshold = configuration.compact_threshold
         self.configuration = configuration
 
-    async def _resolve_scope(self, db: AsyncSession) -> ResolvedScope:
+    async def _resolve_scope(self) -> ResolvedScope:
         """后台执行每回合解析一次作用域工具，身份取运行时可信的用户与工作区。
 
         请求路径（start、保存人工响应）不调用：解析远程工具可能要几秒，不能拖慢准入。
@@ -179,13 +181,13 @@ class AgentRuntime:
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         scope = ToolScope(workspace_id=self.workspace_id, user_id=self.user_id)
-        return await self.tool_resolver.resolve(db, scope)
+        return await self.tool_resolver.resolve(scope)
 
     async def estimate_compacted_context(
         self, db: AsyncSession, session: SessionView, history: list[dict[str, Any]],
     ) -> ContextWindow | None:
         """预览压缩后的主 Agent 输入，记忆采用最近一轮已经冻结的召回。"""
-        resolved = await self._resolve_scope(db)
+        resolved = await self._resolve_scope()
         configuration = await configure_turn(
             db,
             session,
@@ -214,12 +216,10 @@ class AgentRuntime:
         await db.commit()
 
         messages = await load_model_artifacts(
-            db,
             messages_from_rows(history),
             workspace_id=session.workspace_id,
             user_id=session.user_id,
         )
-        await db.commit()
         if memory is not None and memory.message_prefix:
             messages += (UserMessage(text=memory.message_prefix),)
         role = lead_role(
@@ -236,14 +236,15 @@ class AgentRuntime:
     async def start(
         self,
         db: AsyncSession,
-        session_id: int | None,
+        session_id: UUID | None,
         user_content: str,
         *,
-        agent_id: int | None = None,
-        team_definition_id: int | None = None,
+        agent_id: UUID | None = None,
+        team_definition_id: UUID | None = None,
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
-        artifact_ids: list[str] | None = None,
+        artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入：新会话先建会话 → 读取目标与模型选项 → 校验模型配置、执行 UserPromptSubmit →
         写入操作让用户发言连同附加上下文入队（注入活跃回合或建 queued 回合）并写入模型选项。
@@ -268,6 +269,7 @@ class AgentRuntime:
             team_definition_id=team_definition_id,
             model_options=model_options or None,
             client_input_id=client_input_id,
+            application_context=application_context,
             artifact_ids=artifact_ids or None,
         )
         if client_input_id is not None:
@@ -303,17 +305,15 @@ class AgentRuntime:
             target.session_id, UserMessage(text=user_content).text
         )
         admitted = await admit_message(db, target, user_content, additional_context)
-        await db.commit()
-        await dispatch_wakes(admitted.wake)
-        return admitted_handle(admitted)
+        return await commit_admission(db, admitted)
 
     async def teammate_launch(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         agent_type: AgentType | None,
         *,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
     ) -> TeammateLaunch:
         """队友一次激活的运行边界：按会话当前的 lead 配置解析，与 lead 回合继承给队友的规则一致。
 
@@ -325,7 +325,7 @@ class AgentRuntime:
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         # 先解析作用域工具（MCP 走网络），再读库：网络往返不落在读事务里。
-        resolved = await self._resolve_scope(db)
+        resolved = await self._resolve_scope()
         source = await read_teammate_source(db, session_id, self.workspace_id, agent_id)
         await self._configure_agent(db, source.session, resolved)
         parent_names = self.configuration.tools.names
@@ -356,7 +356,7 @@ class AgentRuntime:
     async def start_resume(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         request_id: UUID,
         kind: str,
         response_payload: dict[str, Any],
@@ -404,7 +404,7 @@ class AgentRuntime:
     async def decide(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         request_id: UUID,
         kind: str,
         response_payload: dict[str, Any],
@@ -441,7 +441,7 @@ class AgentRuntime:
     async def cancel_interaction(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         suspension_id: UUID,
     ) -> CancelledInteraction:
         """取消等人的暂停点（§11.3）：一个写入操作中断回合，提交后按序补写会话快照、turn_end 与 run_end(interrupted,
@@ -498,14 +498,15 @@ class AgentRuntime:
     ) -> LeadExecution:
         """准备阶段（§6.2 preparing）：按会话解析回合配置，配置与模型各是一次读取操作；作用域工具已在读之外解析好。"""
         calls = self.turn_calls(db, run, start.session.agent_id, resolved.policies)
-        await self._configure_agent(db, start.session, resolved, calls=calls)
+        async with AsyncSessionLocal() as config_db:
+            await self._configure_agent(config_db, start.session, resolved, calls=calls)
         return self.lead_execution(run, calls, db)
 
     def turn_calls(
         self,
         db: AsyncSession,
         run: LeadRun,
-        agent_id: int | None,
+        agent_id: UUID | None,
         policies: ToolSet,
     ) -> RunCalls:
         """本回合工具调用的落库方式：账本记在本回合名下，结果行写进本回合的会话消息，写带本回合的执行权检查。"""
@@ -536,28 +537,29 @@ class AgentRuntime:
         )
 
     async def _begin(
-        self, db: AsyncSession, session_id: int, turn_id: UUID
+        self, db: AsyncSession, session_id: UUID, turn_id: UUID
     ) -> tuple[TurnStart, LeadExecution]:
         """读现场、解析作用域工具并准备执行体。"""
         run = self._lead_run(session_id, turn_id)
-        start = await load_turn_start(db, session_id, turn_id)
-        resolved = await self._resolve_scope(db)
+        async with AsyncSessionLocal() as read_db:
+            start = await load_turn_start(read_db, session_id, turn_id)
+        resolved = await self._resolve_scope()
         execution = await self._prepare_execution(db, start, resolved, run)
         return start, execution
 
-    async def _produce(self, db: AsyncSession, session_id: int, turn_id: UUID) -> None:
+    async def _produce(self, db: AsyncSession, session_id: UUID, turn_id: UUID) -> None:
         """准备执行体并运行完整回合；收尾由执行包装层负责。"""
         start, execution = await self._begin(db, session_id, turn_id)
         await execution.run_turn(start)
 
     async def _produce_interaction(
-        self, db: AsyncSession, session_id: int, turn_id: UUID
+        self, db: AsyncSession, session_id: UUID, turn_id: UUID
     ) -> None:
         """人工交互已决定的回合：接着执行挂起时那一批工具，再回到主循环（§11.3）。"""
         start, execution = await self._begin(db, session_id, turn_id)
         await execution.continue_interaction(start)
 
-async def apply_user_prompt_hooks(session_id: int, user_content: str) -> str | None:
+async def apply_user_prompt_hooks(session_id: UUID, user_content: str) -> str | None:
     """触发 UserPromptSubmit Hook，返回要随输入落库的附加上下文（多个 hook 的结果段间空一行）。
 
     新会话已在准入之前建好，session_id 总是真实会话；这条输入由哪个回合认领要到轮次边界才确定，不带 turn_id。

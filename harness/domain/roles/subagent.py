@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Protocol, Self
+from uuid import UUID
 
 from core.errors import AgentException
 from harness.domain.context import Context, ToolSpec
@@ -85,7 +86,7 @@ class SubAgentSpec:
     display_name: str = ""
     # 数据库 Agent 主键；动态 spec（workflow 成员、被委派的自建 Agent）传入，供事件与运行记录
     # 归到具体 Agent。内置 spec 留空，事件形状与运行记录保持原样。
-    agent_id: int | None = None
+    agent_id: UUID | None = None
     # 数据库 Agent 的 agents.name 原文（不带前缀、不截断），与 agent_id 同有同无；内置 spec 留空。
     agent_name: str = ""
     # 工具裁决档位：数据库 Agent 构造的 spec 显式声明 workflow_node 或 delegate。

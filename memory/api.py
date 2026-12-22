@@ -176,7 +176,7 @@ async def rollback_dream(
     response_model=ApiResponse[MemoryDetailResponse],
 )
 async def get_memory(
-    memory_id: int,
+    memory_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -192,7 +192,7 @@ async def get_memory(
     response_model=ApiResponse[MemoryDetailResponse],
 )
 async def update_memory(
-    memory_id: int,
+    memory_id: UUID,
     payload: MemoryUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -211,7 +211,7 @@ async def update_memory(
     response_model=ApiResponse[MemoryDeleteResponse],
 )
 async def delete_memory(
-    memory_id: int,
+    memory_id: UUID,
     payload: MemoryDeleteRequest,
     request: Request,
     current_user: CurrentUser,

@@ -8,6 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from ontology.expression import ExpressionError, evaluate
 from ontology.gates import resolve_mapping_target
@@ -17,6 +18,7 @@ from ontology.snapshot import (
     is_hidden_mapping_key,
     link_key,
     normalize_snapshot,
+    parse_snapshot_uuid,
     primary_key_identity,
     primary_key_value,
 )
@@ -24,9 +26,9 @@ from ontology.snapshot import (
 
 @dataclass(frozen=True)
 class ProjectionDataset:
-    id: int
+    id: UUID
     kind: str
-    version_id: int | None
+    version_id: UUID | None
     rows: tuple[dict[str, Any], ...]
     primary_key: tuple[str, ...] = ()
 
@@ -93,9 +95,9 @@ def compute_derived(
 
 
 def project(
-    ontology_id: int,
+    ontology_id: UUID,
     snapshot: Mapping[str, Any],
-    datasets: Mapping[int, ProjectionDataset],
+    datasets: Mapping[UUID, ProjectionDataset],
     *,
     mapping_ids: Collection[str] | None = None,
     now: datetime | None = None,
@@ -108,13 +110,13 @@ def project(
     # 对象类型 → {主键原值: instance_key}，关系两端按主键原值找实例。
     index: dict[str, dict[str, str]] = {}
     # (数据集, 对象类型) → 主键列：关系映射用源数据集的行定位源端实例。
-    pk_columns: dict[tuple[int, str], dict[str, str]] = {}
+    pk_columns: dict[tuple[UUID, str], dict[str, str]] = {}
     for mapping in data["mappings"]:
         if mapping_ids is not None and str(mapping.get("id")) not in mapping_ids:
             continue
         object_type = resolve_mapping_target(mapping, object_types)
-        dataset_id = mapping.get("curated_dataset_id")
-        dataset = datasets.get(dataset_id) if isinstance(dataset_id, int) else None
+        dataset_id = parse_snapshot_uuid(mapping.get("curated_dataset_id"))
+        dataset = datasets.get(dataset_id) if dataset_id is not None else None
         if object_type is None or dataset is None:
             continue
         type_id = str(object_type.get("id"))
@@ -177,11 +179,11 @@ def project(
 
 
 def _project_links(
-    ontology_id: int,
+    ontology_id: UUID,
     data: Mapping[str, list[dict[str, Any]]],
-    datasets: Mapping[int, ProjectionDataset],
+    datasets: Mapping[UUID, ProjectionDataset],
     index: Mapping[str, Mapping[str, str]],
-    pk_columns: Mapping[tuple[int, str], Mapping[str, str]],
+    pk_columns: Mapping[tuple[UUID, str], Mapping[str, str]],
     result: ProjectionResult,
     mapping_ids: Collection[str] | None,
 ) -> None:
@@ -209,12 +211,9 @@ def _project_links(
         columns = _string_columns(mapping)
         src_key_col = str(mapping.get("src_key") or "")
         tgt_key_col = str(mapping.get("tgt_key") or "")
-        pairs: list[tuple[str, str, dict[str, Any], str, int | None]] = []
-        edge = (
-            datasets.get(mapping.get("edge_dataset_id"))
-            if isinstance(mapping.get("edge_dataset_id"), int)
-            else None
-        )
+        pairs: list[tuple[str, str, dict[str, Any], str, UUID | None]] = []
+        edge_id = parse_snapshot_uuid(mapping.get("edge_dataset_id"))
+        edge = datasets.get(edge_id) if edge_id is not None else None
         if edge is not None:
             for row in edge.rows:
                 source_value, target_value = row.get(src_key_col), row.get(tgt_key_col)
@@ -229,16 +228,10 @@ def _project_links(
                     (str(source_value), str(target_value), row, edge_identity, edge.version_id)
                 )
         else:
-            src = (
-                datasets.get(mapping.get("src_dataset_id"))
-                if isinstance(mapping.get("src_dataset_id"), int)
-                else None
-            )
-            tgt = (
-                datasets.get(mapping.get("tgt_dataset_id"))
-                if isinstance(mapping.get("tgt_dataset_id"), int)
-                else None
-            )
+            src_id = parse_snapshot_uuid(mapping.get("src_dataset_id"))
+            tgt_id = parse_snapshot_uuid(mapping.get("tgt_dataset_id"))
+            src = datasets.get(src_id) if src_id is not None else None
+            tgt = datasets.get(tgt_id) if tgt_id is not None else None
             if src is None or tgt is None:
                 continue
             src_pk = pk_columns.get((src.id, source_type))
@@ -298,31 +291,30 @@ def object_label(
     return str(value) if value not in (None, "") else key
 
 
-def link_ids_for_dataset(snapshot: Mapping[str, Any], dataset_id: int) -> set[str]:
+def link_ids_for_dataset(snapshot: Mapping[str, Any], dataset_id: UUID) -> set[str]:
     return {
         str(item.get("id"))
         for item in normalize_snapshot(snapshot)["link_mappings"]
-        if dataset_id
-        in {item.get("src_dataset_id"), item.get("tgt_dataset_id"), item.get("edge_dataset_id")}
+        if any(
+            parse_snapshot_uuid(item.get(key)) == dataset_id
+            for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id")
+        )
     }
 
 
-def datasets_for_mappings(snapshot: Mapping[str, Any], mapping_ids: Sequence[str]) -> set[int]:
+def datasets_for_mappings(snapshot: Mapping[str, Any], mapping_ids: Sequence[str]) -> set[UUID]:
     data = normalize_snapshot(snapshot)
     wanted = set(mapping_ids)
-    ids: set[int] = set()
+    ids: set[UUID] = set()
     for item in data["mappings"]:
-        if str(item.get("id")) in wanted and isinstance(item.get("curated_dataset_id"), int):
-            ids.add(item["curated_dataset_id"])
+        if str(item.get("id")) in wanted:
+            dataset_id = parse_snapshot_uuid(item.get("curated_dataset_id"))
+            if dataset_id is not None:
+                ids.add(dataset_id)
     for item in data["link_mappings"]:
         if str(item.get("id")) in wanted:
-            ids.update(
-                value
-                for value in (
-                    item.get("src_dataset_id"),
-                    item.get("tgt_dataset_id"),
-                    item.get("edge_dataset_id"),
-                )
-                if isinstance(value, int)
-            )
+            for key in ("src_dataset_id", "tgt_dataset_id", "edge_dataset_id"):
+                dataset_id = parse_snapshot_uuid(item.get(key))
+                if dataset_id is not None:
+                    ids.add(dataset_id)
     return ids

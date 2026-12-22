@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, text, update
@@ -26,15 +24,11 @@ from core.wake import WakeHint
 from database.engine import AsyncSessionLocal
 from database.errors import database_timeout_error
 from harness.app.agent_service import ExecutionHandle
+from harness.app.ports import ModelOutputLimitError, ModelToolArgumentsError
 from runtime.operations.admission import Admitted
 from runtime.operations.interaction import stop_waiting_turn
-from session.service import (
-    ClientInputReplay,
-    SessionService,
-    TurnLaunch,
-    TurnTermination,
-)
 from session.models import SessionTurnRecord
+from session.service import ClientInputReplay, SessionService, TurnLaunch, TurnTermination
 from team.models import TeamActivationRecord
 
 logger = logging.getLogger(__name__)
@@ -64,7 +58,7 @@ class _DatabaseOffsetSource(OffsetSource):
             async with AsyncSessionLocal() as db:
                 last_offset = await db.scalar(
                     text(
-                        "INSERT INTO run_event_offsets (run_type, run_id, last_offset) "
+                        "INSERT INTO runtime.run_event_offsets (run_type, run_id, last_offset) "
                         "VALUES (:run_type, :run_id, :reservation) "
                         "ON CONFLICT (run_type, run_id) DO UPDATE "
                         "SET last_offset = run_event_offsets.last_offset + :reservation "
@@ -91,7 +85,7 @@ class _DatabaseOffsetSource(OffsetSource):
 @dataclass
 class _Execution:
     run_id: UUID
-    session_id: int
+    session_id: UUID
     start_cursor: str
     offset_model: type[SessionTurnRecord] | type[TeamActivationRecord]
     failure_event: TurnFailureEvent | None = None
@@ -105,6 +99,7 @@ _executions: dict[UUID, _Execution] = {}
 _shutting_down = False
 _execution_slots = asyncio.Semaphore(settings.run_max_local_executions)
 _pending_wakes: ContextVar[list[WakeHint] | None] = ContextVar("pending_wakes", default=None)
+_committed_wakes: ContextVar[list[WakeHint] | None] = ContextVar("committed_wakes", default=None)
 _pending_after_commit: ContextVar[list[Callable[[], Awaitable[None]]] | None] = ContextVar(
     "pending_after_commit",
     default=None,
@@ -114,7 +109,7 @@ _pending_after_commit: ContextVar[list[Callable[[], Awaitable[None]]] | None] = 
 async def launch_turn_execution(
     *,
     turn_id: UUID,
-    session_id: int,
+    session_id: UUID,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
     failure_event: TurnFailureEvent | None = None,
 ) -> ExecutionHandle:
@@ -125,7 +120,7 @@ async def launch_turn_execution(
 async def launch_activation_execution(
     *,
     activation_id: UUID,
-    session_id: int,
+    session_id: UUID,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
 ) -> ExecutionHandle:
     """在本进程启动一次队友激活。"""
@@ -152,6 +147,22 @@ def defer_after_commit(action: Callable[[], Awaitable[None]]) -> None:
     actions.append(action)
 
 
+async def commit_tool_batch(db: AsyncSession) -> None:
+    """提交已完成的主线工具批次，保留其唤醒提示直到回合收尾。"""
+    try:
+        await db.commit()
+    except AgentException as exc:
+        if exc.error_code != "task_queue_unavailable":
+            raise
+        logger.exception("工具批次已提交，后台任务派发未确认")
+
+    pending = _pending_wakes.get()
+    committed = _committed_wakes.get()
+    if pending is not None and committed is not None:
+        committed.extend(pending)
+        pending.clear()
+
+
 async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
     """把已提交的待启动回合或队友激活转为本进程后台执行。"""
     from harness.bootstrap import default_harness
@@ -169,7 +180,7 @@ async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
                 await db.commit()
             if launch is None:
                 continue
-            if hint.kind == "turn":
+            if isinstance(launch, TurnLaunch):
                 await starter.launch_turn(launch)
             else:
                 await starter.launch_activation(launch)
@@ -182,7 +193,7 @@ async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
 
 async def _launch(
     run_id: UUID,
-    session_id: int,
+    session_id: UUID,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
     offset_model: type[SessionTurnRecord] | type[TeamActivationRecord],
     failure_event: TurnFailureEvent | None = None,
@@ -212,6 +223,14 @@ async def stream_cursor(run_id: UUID) -> str:
     except Exception:
         logger.exception("读取 Run 事件流尾部游标失败，从头跟随", extra={"run_id": str(run_id)})
         return START_CURSOR
+
+
+async def commit_admission(db: AsyncSession, admitted: Admitted | ClientInputReplay) -> ExecutionHandle:
+    """提交准入事务。并发重复发言只跟随已有回合，由首次提交方负责唤醒。"""
+    await db.commit()
+    if isinstance(admitted, Admitted) and admitted.wake:
+        await dispatch_wakes(admitted.wake)
+    return admitted_handle(admitted)
 
 
 def admitted_handle(admitted: Admitted | ClientInputReplay) -> ExecutionHandle:
@@ -276,6 +295,8 @@ async def _run(
     cancelled = False
     pending_wakes: list[WakeHint] = []
     wake_token = _pending_wakes.set(pending_wakes)
+    committed_wakes: list[WakeHint] = []
+    committed_wake_token = _committed_wakes.set(committed_wakes)
     pending_after_commit: list[Callable[[], Awaitable[None]]] = []
     after_commit_token = _pending_after_commit.set(pending_after_commit)
     committed = False
@@ -285,7 +306,10 @@ async def _run(
                 async with AsyncSessionLocal() as db:
                     await bus.emit(RunEvent.run_started(run_key, execution.session_id))
                     if state.attempt > 0 or state.last_offset > 0:
-                        watermark, sub_run_watermarks = await _resume_watermarks(db, execution)
+                        async with AsyncSessionLocal() as read_db:
+                            watermark, sub_run_watermarks = await _resume_watermarks(
+                                read_db, execution
+                            )
                         await bus.emit(
                             RunEvent.run_resumed(
                                 run_key,
@@ -302,14 +326,47 @@ async def _run(
                             exc, (SQLAlchemyError, DatabaseTimeoutError)
                         ):
                             raise
+                        failure_context: dict[str, object] = {
+                            "session_id": execution.session_id,
+                            "turn_id": run_key,
+                        }
+                        if isinstance(exc, ModelToolArgumentsError):
+                            failure_context.update(
+                                {
+                                    "tool_name": exc.tool_name,
+                                    "tool_call_id": exc.tool_call_id,
+                                    "arguments_source": exc.arguments_source,
+                                    "argument_type": exc.argument_type,
+                                    "argument_length": exc.argument_length,
+                                    "error_position": exc.error_position,
+                                }
+                            )
+                        if isinstance(exc, ModelOutputLimitError):
+                            failure_context.update(
+                                {
+                                    "reason": exc.reason,
+                                    "status": exc.status,
+                                    "tool_name": exc.tool_name,
+                                    "tool_call_id": exc.tool_call_id,
+                                    "arguments_source": exc.arguments_source,
+                                    "argument_type": exc.argument_type,
+                                    "argument_length": exc.argument_length,
+                                }
+                            )
                         logger.exception(
                             "处理会话消息失败",
-                            extra={"session_id": execution.session_id, "turn_id": run_key},
+                            extra=failure_context,
                         )
                         # 业务或模型异常时尽量保留已经写入的消息和工具账本。
                         await _stage_turn_failure(db, execution, bus, failure_event(exc))
                     execution.finishing = True
-                    await db.commit()
+                    try:
+                        await db.commit()
+                    except AgentException as exc:
+                        if exc.error_code != "task_queue_unavailable":
+                            raise
+                        # 事务已经提交，不能再写失败终态或丢掉本回合登记的后继唤醒。
+                        logger.exception("回合已提交，后台任务派发未确认，运行 ID=%s", run_key)
                     committed = True
                     status = await _run_status(db, execution.run_id)
             except Exception as exc:
@@ -350,6 +407,7 @@ async def _run(
         execution.finishing = True
         _pending_after_commit.reset(after_commit_token)
         _pending_wakes.reset(wake_token)
+        _committed_wakes.reset(committed_wake_token)
         await bus.close()
         if status is not None and not cancelled and not execution.cancel_requested:
             event = RunEvent.run_end(run_key, run_end_status(status))
@@ -366,8 +424,8 @@ async def _run(
             )
         except Exception:
             logger.exception("持久化事件序号上界失败", extra={"run_id": run_key})
-        if pending_wakes:
-            await dispatch_wakes(pending_wakes)
+        if committed_wakes or pending_wakes:
+            await dispatch_wakes(committed_wakes + pending_wakes)
         execution.bus = None
         logger.info(
             "后台执行已结束",
@@ -485,7 +543,7 @@ async def _persist_last_event_offset(
 
 async def cancel_turn(
     db: AsyncSession,
-    session_id: int,
+    session_id: UUID,
     turn_id: UUID,
     wake: Callable[[Iterable[WakeHint]], None],
 ) -> TurnTermination:

@@ -8,12 +8,23 @@ SCOPED_ENDPOINTS: dict[str, set[str]] = {
     "workspace.api": {"get_workspace", "update_workspace", "delete_workspace", "list_members",
                       "invite_member", "remove_member"},
     "authorization.api": {"list_permissions", "list_roles", "create_role", "update_role",
-                          "delete_role", "set_member_roles"},
+                          "delete_role", "set_member_roles", "list_role_members",
+                          "replace_role_members"},
     "user.api": {"list_users", "get_user"},
     "permission.api": {"list_rules", "upsert_rule", "delete_rule"},
 }
 
 ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
+    "workspace.api": {
+        Permission.MEMBER_READ: {"list_join_requests"},
+        Permission.MEMBER_INVITE: {
+            "send_registration_invitation",
+            "create_invitation_link",
+            "list_invitation_links",
+            "delete_invitation_link",
+        },
+        Permission.MEMBER_REVIEW: {"approve_join_request", "reject_join_request"},
+    },
     "agent.api": {
         Permission.AGENT_WRITE: {
             "create_agent", "update_agent", "delete_agent", "replace_agent_tools",
@@ -27,13 +38,23 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
         Permission.APPLICATION_WRITE: {
             "create_application", "create_application_development_session",
             "bind_application_development_context", "retry_application_build", "upload_source",
-            "save_draft", "restore_draft",
+            "save_draft", "develop", "publish", "rollback", "confirm_build",
         },
         Permission.APPLICATION_READ: {
-            "list_applications", "get_application", "get_application_runtime",
+            "list_applications", "get_application", "list_application_sessions",
+            "get_application_runtime",
             "get_application_build", "subscribe_application_build_logs", "get_draft",
-            "list_draft_revisions", "get_draft_revision",
+            "list_versions", "get_version", "release_events",
         },
+    },
+    "application.runtime_api": {
+        Permission.APPLICATION_READ: {
+            "create_runtime_session", "bootstrap", "object_list", "object_detail", "object_aggregate",
+            "related_objects", "run_action", "action_status",
+        },
+    },
+    "application.commands": {
+        Permission.APPLICATION_READ: {"submit_command_result"},
     },
     "application.preview_api": {
         Permission.APPLICATION_READ: {
@@ -107,7 +128,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
     },
     "department.api": {
         Permission.DEPARTMENT_MANAGE: {
-            "create_department", "delete_department",
+            "create_department", "delete_department", "batch_update_department_status",
         },
         Permission.DEPARTMENT_READ: {
             "list_departments", "get_department_tree", "get_department",
@@ -192,6 +213,11 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "promote",
         },
     },
+    "ontology.mapping_suggestions.api": {
+        Permission.ONTOLOGY_READ: {
+            "mapping_suggestions",
+        },
+    },
     "ontology.exploration.api": {
         Permission.ONTOLOGY_WRITE: {
             "create_exploration_session", "create_exploration_document",
@@ -210,7 +236,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "overview", "runtime_summary", "catalog", "list_objects", "list_links",
             "instance_stats", "instance_facts", "instance_as_of", "pending_actions", "autonomy",
             "sentinels", "object_set_aggregates", "sentinel_notifications",
-            "sentinel_cdc_status", "sentinel_firings", "recent_facts", "action_logs", "graph",
+            "sentinel_firings", "recent_facts", "action_logs", "graph",
             "graph_neighbors", "graph_path", "graph_degree", "graph_top_nodes", "graph_ask",
             "network_overview", "network_graph", "network_instance", "network_paths",
             "network_impact",
@@ -235,7 +261,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
         },
         Permission.SESSION_WRITE: {
             "send_message", "compact_session", "cancel_turn_execution", "batch_delete_sessions",
-            "archive_session", "rename_session", "delete_session", "share_session",
+            "archive_session", "rename_session", "share_session",
         },
     },
     "skill.api": {

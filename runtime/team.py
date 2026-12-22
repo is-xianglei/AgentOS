@@ -10,6 +10,7 @@ import json
 import logging
 from collections.abc import Callable
 from typing import Any, Protocol
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,15 +42,15 @@ class LeadRuntime(TurnLauncher, Protocol):
     async def teammate_launch(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         agent_type: AgentType | None,
         *,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
     ) -> TeammateLaunch: ...
 
 
-type LeadRuntimeFactory = Callable[[int, int], LeadRuntime]
-type WorkflowRuntimeFactory = Callable[[int, int], TurnLauncher]
+type LeadRuntimeFactory = Callable[[UUID, UUID], LeadRuntime]
+type WorkflowRuntimeFactory = Callable[[UUID, UUID], TurnLauncher]
 type TeammateRunnerFactory = Callable[[RunBus, AsyncSession], TeammateRunner]
 
 
@@ -85,14 +86,12 @@ class TeamRuntime:
             return
         if not (launch.fresh and launch.origin == "team"):
             return
-        await self._notify(
-            launch.session_id,
-            {
-                "type": "team_lead_turn",
-                "session_id": launch.session_id,
-                "turn_id": str(handle.turn_id),
-            },
-        )
+        event = {
+            "type": "team_lead_turn",
+            "session_id": str(launch.session_id),
+            "turn_id": str(handle.turn_id),
+        }
+        await self._notify(launch.session_id, event)
 
     async def launch_activation(self, launch: ActivationLaunch) -> None:
         """启动队友激活的后台执行并通知会话团队流。"""
@@ -112,15 +111,13 @@ class TeamRuntime:
                 extra={"session_id": launch.session_id, "activation_id": str(launch.activation_id)},
             )
             return
-        await self._notify(
-            launch.session_id,
-            {
-                "type": "team_activation",
-                "session_id": launch.session_id,
-                "member": launch.member_name,
-                "activation_id": str(launch.activation_id),
-            },
-        )
+        event = {
+            "type": "team_activation",
+            "session_id": str(launch.session_id),
+            "member": launch.member_name,
+            "activation_id": str(launch.activation_id),
+        }
+        await self._notify(launch.session_id, event)
 
     async def _run_activation(
         self, activation: ActivationLaunch, bus: RunStreamBus, db: AsyncSession
@@ -164,7 +161,7 @@ class TeamRuntime:
             activation.session_id, teammate_launch
         )
 
-    async def _notify(self, session_id: int, event: dict[str, Any]) -> None:
+    async def _notify(self, session_id: UUID, event: dict[str, Any]) -> None:
         """写会话团队流；失败只影响实时通知。"""
         key = team_stream_key(session_id)
         store = get_run_event_store()

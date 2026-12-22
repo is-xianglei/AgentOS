@@ -1,6 +1,7 @@
-"""本体驱动应用和草稿修订接口。"""
+"""本体驱动应用和版本生命周期接口。"""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, File, Header, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -14,20 +15,26 @@ from application.build_logs import (
     get_application_build_log_store,
     validate_build_log_cursor,
 )
+from application.commands import router as command_router
 from application.context import bind_development_context, create_development_session
 from application.preview_api import router as preview_router
+from application.runtime_api import router as runtime_router
 from application.schemas import (
-    ApplicationCreateRequest,
-    ApplicationDraftResponse,
-    ApplicationDraftRestoreRequest,
-    ApplicationDraftSaveRequest,
     ApplicationBuildResponse,
-    ApplicationRuntimeResponse,
+    ApplicationConfirmRequest,
+    ApplicationCreateRequest,
     ApplicationDevelopmentContextRequest,
+    ApplicationDevelopRequest,
+    ApplicationDraftSaveRequest,
+    ApplicationPublishRequest,
+    ApplicationReleaseEventResponse,
     ApplicationResponse,
-    DatabaseId,
+    ApplicationRollbackRequest,
+    ApplicationRuntimeResponse,
+    ApplicationVersionResponse,
     Page,
     SourceResponse,
+    VersionType,
 )
 from application.service import ApplicationService
 from core.errors import AgentException
@@ -38,6 +45,11 @@ from session.schemas import SessionResponse
 
 router = APIRouter()
 router.include_router(preview_router)
+router.include_router(command_router)
+router.include_router(runtime_router)
+VERSION_PATH = "/{application_id}/versions/{version_id}"
+PageNumber = Annotated[int, Query(ge=1, le=2**31 - 1)]
+PageSize = Annotated[int, Query(ge=1, le=100)]
 SourceFile = Annotated[UploadFile, File(description="完整的应用工程 ZIP")]
 
 
@@ -70,9 +82,9 @@ async def list_applications(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    ontology_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
-    page: Annotated[int, Query(ge=1, le=2**31 - 1)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    ontology_id: UUID | None = None,
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
 ) -> dict[str, object]:
     data = await ApplicationService(db).list_applications(
         workspace_id,
@@ -95,7 +107,7 @@ async def get_application(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_application(
         workspace_id, current_user.id, application_id
@@ -103,8 +115,24 @@ async def get_application(
     return ok(data, request)
 
 
+@router.get(
+    "/{application_id}/sessions",
+    summary="查询应用会话列表",
+    response_model=ApiResponse[list[SessionResponse]],
+)
+async def list_application_sessions(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+) -> dict[str, object]:
+    data = await ApplicationService(db).list_sessions(workspace_id, current_user.id, application_id)
+    return ok(data, request)
+
+
 @router.post(
-    "/{application_id}/development-sessions",
+    VERSION_PATH + "/development-sessions",
     summary="创建应用开发会话",
     status_code=status.HTTP_201_CREATED,
     response_model=ApiResponse[SessionResponse],
@@ -114,19 +142,21 @@ async def create_application_development_session(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
+    version_id: UUID,
 ) -> dict[str, object]:
     data = await create_development_session(
         db,
         current_user.id,
         workspace_id,
         application_id,
+        version_id,
     )
     return ok(data, request)
 
 
 @router.post(
-    "/{application_id}/development-contexts",
+    VERSION_PATH + "/development-contexts",
     summary="在主 Agent 会话中打开应用开发上下文",
     response_model=ApiResponse[dict[str, object]],
 )
@@ -135,7 +165,8 @@ async def bind_application_development_context(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
+    version_id: UUID,
     payload: ApplicationDevelopmentContextRequest,
 ) -> dict[str, object]:
     context = await bind_development_context(
@@ -144,12 +175,14 @@ async def bind_application_development_context(
         current_user.id,
         workspace_id,
         application_id,
+        version_id,
     )
     return ok(
         {
             "id": str(context.id),
             "session_id": str(context.session_id),
-            "application_id": str(context.target_id),
+            "application_id": str(application_id),
+            "application_version_id": str(context.target_id),
             "status": context.status,
         },
         request,
@@ -157,7 +190,7 @@ async def bind_application_development_context(
 
 
 @router.get(
-    "/{application_id}/runtime",
+    VERSION_PATH + "/runtime",
     summary="读取应用构建及预览运行状态",
     response_model=ApiResponse[ApplicationRuntimeResponse],
 )
@@ -166,10 +199,11 @@ async def get_application_runtime(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
+    version_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_runtime(
-        workspace_id, current_user.id, application_id
+        workspace_id, current_user.id, application_id, version_id
     )
     return ok(data, request)
 
@@ -184,8 +218,8 @@ async def get_application_build(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    build_id: DatabaseId,
+    application_id: UUID,
+    build_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).get_build(
         workspace_id, current_user.id, application_id, build_id
@@ -201,8 +235,8 @@ async def subscribe_application_build_logs(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    build_id: DatabaseId,
+    application_id: UUID,
+    build_id: UUID,
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
 ) -> StreamingResponse:
     service = ApplicationService(db)
@@ -254,8 +288,8 @@ async def retry_application_build(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    build_id: DatabaseId,
+    application_id: UUID,
+    build_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).retry_build(
         workspace_id, current_user.id, application_id, build_id
@@ -264,7 +298,7 @@ async def retry_application_build(
 
 
 @router.post(
-    "/{application_id}/sources",
+    VERSION_PATH + "/sources",
     summary="上传应用全量源码 ZIP",
     status_code=status.HTTP_201_CREATED,
     response_model=ApiResponse[SourceResponse],
@@ -274,50 +308,76 @@ async def upload_source(
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
+    version_id: UUID,
     file: SourceFile,
 ) -> dict[str, object]:
     contents = await file.read(MAX_SOURCE_BYTES + 1)
     data = await ApplicationService(db).upload_source(
-        workspace_id, current_user.id, application_id, contents
+        workspace_id, current_user.id, application_id, version_id, contents
     )
     return ok(data, request)
 
 
 @router.get(
-    "/{application_id}/draft",
+    VERSION_PATH + "/draft",
     summary="读取当前应用草稿",
-    response_model=ApiResponse[ApplicationDraftResponse],
+    response_model=ApiResponse[ApplicationVersionResponse],
 )
 async def get_draft(
     request: Request,
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
+    application_id: UUID,
+    version_id: UUID,
 ) -> dict[str, object]:
-    data = await ApplicationService(db).get_draft(workspace_id, current_user.id, application_id)
+    data = await ApplicationService(db).get_version(
+        workspace_id, current_user.id, application_id, version_id, draft=True
+    )
     return ok(data, request)
 
 
-@router.get(
-    "/{application_id}/draft/revisions",
-    summary="查看应用草稿修订历史",
-    response_model=ApiResponse[Page[ApplicationDraftResponse]],
+@router.put(
+    VERSION_PATH + "/draft",
+    summary="保存应用草稿",
+    response_model=ApiResponse[ApplicationVersionResponse],
 )
-async def list_draft_revisions(
+async def save_draft(
     request: Request,
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    page: Annotated[int, Query(ge=1, le=2**31 - 1)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    application_id: UUID,
+    version_id: UUID,
+    payload: ApplicationDraftSaveRequest,
 ) -> dict[str, object]:
-    data = await ApplicationService(db).list_draft_revisions(
+    data = await ApplicationService(db).save_draft(
+        workspace_id, current_user.id, application_id, version_id, payload
+    )
+    return ok(data, request)
+
+
+@router.get(
+    "/{application_id}/versions",
+    summary="查询可见应用版本",
+    response_model=ApiResponse[Page[ApplicationVersionResponse]],
+)
+async def list_versions(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    version_type: VersionType | None = None,
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+) -> dict[str, object]:
+    data = await ApplicationService(db).list_versions(
         workspace_id,
         current_user.id,
         application_id,
+        version_type=version_type,
         page=page,
         page_size=page_size,
     )
@@ -325,63 +385,117 @@ async def list_draft_revisions(
 
 
 @router.get(
-    "/{application_id}/draft/revisions/{revision_id}",
-    summary="读取应用草稿历史修订",
-    response_model=ApiResponse[ApplicationDraftResponse],
+    VERSION_PATH, summary="查看应用版本", response_model=ApiResponse[ApplicationVersionResponse]
 )
-async def get_draft_revision(
+async def get_version(
     request: Request,
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    revision_id: DatabaseId,
+    application_id: UUID,
+    version_id: UUID,
 ) -> dict[str, object]:
-    data = await ApplicationService(db).get_draft_revision(
-        workspace_id, current_user.id, application_id, revision_id
-    )
-    return ok(data, request)
-
-
-@router.put(
-    "/{application_id}/draft",
-    summary="保存应用草稿",
-    response_model=ApiResponse[ApplicationDraftResponse],
-)
-async def save_draft(
-    request: Request,
-    workspace_id: CurrentWorkspaceId,
-    current_user: CurrentUser,
-    db: DatabaseSession,
-    application_id: DatabaseId,
-    payload: ApplicationDraftSaveRequest,
-) -> dict[str, object]:
-    data = await ApplicationService(db).save_draft(
-        workspace_id, current_user.id, application_id, payload
+    data = await ApplicationService(db).get_version(
+        workspace_id, current_user.id, application_id, version_id
     )
     return ok(data, request)
 
 
 @router.post(
-    "/{application_id}/draft/revisions/{revision_id}/restore",
-    summary="恢复应用草稿修订",
+    VERSION_PATH + "/develop",
+    summary="从正式版派生独立草稿",
+    response_model=ApiResponse[ApplicationVersionResponse],
     status_code=status.HTTP_201_CREATED,
-    response_model=ApiResponse[ApplicationDraftResponse],
 )
-async def restore_draft(
+async def develop(
     request: Request,
     workspace_id: CurrentWorkspaceId,
     current_user: CurrentUser,
     db: DatabaseSession,
-    application_id: DatabaseId,
-    revision_id: DatabaseId,
-    payload: ApplicationDraftRestoreRequest,
+    application_id: UUID,
+    version_id: UUID,
+    payload: ApplicationDevelopRequest,
 ) -> dict[str, object]:
-    data = await ApplicationService(db).restore_draft(
-        workspace_id,
-        current_user.id,
-        application_id,
-        revision_id,
-        payload.base_revision_id,
+    data = await ApplicationService(db).develop(
+        workspace_id, current_user.id, application_id, version_id, payload
+    )
+    return ok(data, request)
+
+
+@router.post(
+    "/{application_id}/builds/{build_id}/confirm",
+    summary="确认候选预览加载结果",
+    response_model=ApiResponse[ApplicationRuntimeResponse],
+)
+async def confirm_build(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    build_id: UUID,
+    payload: ApplicationConfirmRequest,
+) -> dict[str, object]:
+    data = await ApplicationService(db).confirm_build(
+        workspace_id, current_user.id, application_id, build_id, payload.success
+    )
+    return ok(data, request)
+
+
+@router.post(
+    "/{application_id}/publish",
+    summary="冻结草稿并发布",
+    response_model=ApiResponse[ApplicationReleaseEventResponse],
+)
+async def publish(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    payload: ApplicationPublishRequest,
+) -> dict[str, object]:
+    data = await ApplicationService(db).release(
+        workspace_id, current_user.id, application_id, payload.application_version_id, payload
+    )
+    return ok(data, request)
+
+
+@router.post(
+    VERSION_PATH + "/rollback",
+    summary="切换到历史正式版",
+    response_model=ApiResponse[ApplicationReleaseEventResponse],
+)
+async def rollback(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    version_id: UUID,
+    payload: ApplicationRollbackRequest,
+) -> dict[str, object]:
+    data = await ApplicationService(db).release(
+        workspace_id, current_user.id, application_id, version_id, payload
+    )
+    return ok(data, request)
+
+
+@router.get(
+    "/{application_id}/release-events",
+    summary="查询发布与回滚记录",
+    response_model=ApiResponse[Page[ApplicationReleaseEventResponse]],
+)
+async def release_events(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+) -> dict[str, object]:
+    data = await ApplicationService(db).release_events(
+        workspace_id, current_user.id, application_id, page=page, page_size=page_size
     )
     return ok(data, request)

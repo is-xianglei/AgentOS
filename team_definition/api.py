@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
@@ -65,7 +67,7 @@ async def list_team_definitions(
     response_model=ApiResponse[TeamDefinitionResponse],
 )
 async def get_team_definition(
-    definition_id: int,
+    definition_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
@@ -83,7 +85,7 @@ async def get_team_definition(
     response_model=ApiResponse[TeamDefinitionResponse],
 )
 async def update_team_definition(
-    definition_id: int,
+    definition_id: UUID,
     payload: TeamDefinitionUpdateRequest,
     request: Request,
     current_user: CurrentUser,
@@ -106,7 +108,7 @@ async def update_team_definition(
     response_model=ApiResponse[TeamDefinitionDeleteResult],
 )
 async def delete_team_definition(
-    definition_id: int,
+    definition_id: UUID,
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

@@ -1,9 +1,10 @@
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.orm import defer
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer, selectinload
 
 from skill.models import SkillRecord
 
@@ -13,24 +14,28 @@ def _metadata_only() -> tuple[Any, ...]:
 
     须在调用时构造:模块级 defer() 会在导入期触发 mapper 配置,早于 registry 登记全部实体。
     """
-    return (defer(SkillRecord.content), defer(SkillRecord.extra_files))
+    return (
+        defer(SkillRecord.content),
+        defer(SkillRecord.extra_files),
+        selectinload(SkillRecord.created_by_user),
+    )
 
 
 class SkillRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def get_by_id(self, workspace_id: int, skill_id: int) -> SkillRecord | None:
+    async def get_by_id(self, workspace_id: UUID, skill_id: UUID) -> SkillRecord | None:
         """按 ID 取未软删整行;带工作区条件,别的工作区的 ID 与不存在同样返回 None。"""
-        stmt = select(SkillRecord).where(
+        stmt = select(SkillRecord).options(selectinload(SkillRecord.created_by_user)).where(
             SkillRecord.workspace_id == workspace_id,
             SkillRecord.id == skill_id,
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def get_by_name(self, workspace_id: int, name: str) -> SkillRecord | None:
+    async def get_by_name(self, workspace_id: UUID, name: str) -> SkillRecord | None:
         """按 name 取未软删整行(含正文与附属文件),供运行时按名访问。"""
-        stmt = select(SkillRecord).where(
+        stmt = select(SkillRecord).options(selectinload(SkillRecord.created_by_user)).where(
             SkillRecord.workspace_id == workspace_id,
             SkillRecord.name == name,
         )
@@ -38,7 +43,7 @@ class SkillRepository:
 
     async def get_by_name_including_deleted(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
     ) -> SkillRecord | None:
         """按 name 读取元数据，含已软删行，不加锁；供只读的安装预览判定。"""
@@ -50,7 +55,7 @@ class SkillRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def lock_by_name(self, workspace_id: int, name: str) -> SkillRecord | None:
+    async def lock_by_name(self, workspace_id: UUID, name: str) -> SkillRecord | None:
         """按 name 加行锁读取,含已软删行;供新建前判重与复活。
 
         行锁让并发复活同一软删行串行化,后到者读到已复活的行而判为冲突;
@@ -68,8 +73,8 @@ class SkillRepository:
 
     async def list_enabled(
         self,
-        workspace_id: int,
-        skill_ids: list[int] | None = None,
+        workspace_id: UUID,
+        skill_ids: list[UUID] | None = None,
     ) -> list[SkillRecord]:
         """列出已启用的 skill 元数据,按创建时间倒序,供 catalog 发现用。"""
         stmt = (
@@ -82,17 +87,36 @@ class SkillRepository:
         stmt = stmt.order_by(SkillRecord.created_at.desc())
         return list(await self.db.scalars(stmt))
 
-    async def list_all(self, workspace_id: int) -> list[SkillRecord]:
-        """列出全部未软删 skill 元数据(含禁用),按创建时间倒序,供列表接口用。"""
+    async def list_and_count(
+        self,
+        workspace_id: UUID,
+        *,
+        keyword: str | None,
+        is_enabled: bool | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[SkillRecord], int]:
+        """统计匹配的 Skill 并读取当前页元数据。"""
+        filters = [SkillRecord.workspace_id == workspace_id]
+        if keyword and keyword.strip():
+            pattern = f"%{keyword.strip()}%"
+            filters.append(
+                or_(SkillRecord.name.ilike(pattern), SkillRecord.description.ilike(pattern))
+            )
+        if is_enabled is not None:
+            filters.append(SkillRecord.is_enabled.is_(is_enabled))
+        total = await self.db.scalar(select(func.count(SkillRecord.id)).where(*filters))
         stmt = (
             select(SkillRecord)
             .options(*_metadata_only())
-            .where(SkillRecord.workspace_id == workspace_id)
-            .order_by(SkillRecord.created_at.desc())
+            .where(*filters)
+            .order_by(SkillRecord.created_at.desc(), SkillRecord.id.desc())
+            .limit(limit)
+            .offset(offset)
         )
-        return list(await self.db.scalars(stmt))
+        return list(await self.db.scalars(stmt)), int(total or 0)
 
-    async def list_by_ids(self, workspace_id: int, skill_ids: list[int]) -> list[SkillRecord]:
+    async def list_by_ids(self, workspace_id: UUID, skill_ids: list[UUID]) -> list[SkillRecord]:
         """按 ID 取未软删 skill 元数据(含禁用)。"""
         if not skill_ids:
             return []
@@ -103,7 +127,7 @@ class SkillRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_existing_ids(self, skill_ids: list[int]) -> list[int]:
+    async def list_existing_ids(self, skill_ids: list[UUID]) -> list[UUID]:
         """不限工作区，返回其中未软删除的 Skill ID；只查 ID 列，不加载整行。"""
         if not skill_ids:
             return []
@@ -117,7 +141,7 @@ class SkillRepository:
         self,
         record: SkillRecord | None,
         *,
-        workspace_id: int,
+        workspace_id: UUID,
         name: str,
         description: str,
         frontmatter: dict[str, Any],
@@ -125,7 +149,7 @@ class SkillRepository:
         skill_hash: str,
         content: str,
         extra_files: dict[str, dict[str, str]],
-        actor_user_id: int,
+        actor_user_id: UUID,
     ) -> SkillRecord:
         """写入 skill 内容；只 flush/refresh，由调用方提交。
 
@@ -155,7 +179,8 @@ class SkillRepository:
         record.extra_files = extra_files
         await self.db.flush()
         await self.db.refresh(record)
-        return record
+        refreshed = await self.get_by_id(workspace_id, record.id)
+        return refreshed or record
 
     async def set_enabled(self, record: SkillRecord, enabled: bool) -> SkillRecord:
         record.is_enabled = enabled

@@ -30,15 +30,15 @@
 - 每个会话一台 Cube MicroVM，会话 ID 是隔离键。Bash、文件工具、SkillRun 都在这台 VM 里执行，
   同一会话的所有执行者看到同一个 `/workspace`。
 - 沿用 HugAgentOS 的分层思路（工具 → 命令账本 → 会话路由 → 进程管理 → provider），按 AgentOS 的六边形分层落位：
-  - 领域层 `harness/domain/sandbox.py`：沙箱规格、命令规格、出口策略、命令 ID 推导、错误类型，都是纯值和纯函数。
+  - 领域层 `harness/domain/sandbox.py`：沙箱规格、命令规格、出口策略、错误类型，都是纯值和纯函数。
   - 应用层：`harness/app/sandbox_port.py` 定义被驱动端口 `SandboxDriver`，用语言中立的词汇描述建、恢复、暂停、销毁、
     快照、命令、文件和出口策略。`harness/app/sandbox.py` 负责编排，包括 `SandboxSessions`（会话到沙箱的绑定）、
     `SessionCommands`（启动、等待、增量输出、停止）和交给工具的门面 `SessionSandbox`。
   - 适配层：`harness/adapters/sandbox/cube/` 是全仓唯一导入 `cubesandbox` SDK 的地方。
     命令助手及其编解码放在 `helper/`，cube 与 host 两个驱动共用。
-  - 业务域新增 feature 包 `sandbox/`，包含 `sandboxes`、`sandbox_commands`、`sandbox_releases` 三张表。
-    绑定、配额、命令账本、完成通知和销毁 outbox 都写成事务脚本。
-  - 编排层新增 `runtime/command_watch.py` 的 `CommandWatcher`：认领后台命令、轮询、写终态，再把完成通知交给 lead 或队友。
+  - 业务域 `sandbox/` 在 `sandboxes` 和 `sandbox_commands` 两张表中维护会话绑定、配额、命令账本与完成通知。
+  - 编排层 `runtime/command_watch.py` 的 `SandboxMaintenance` 消费 JetStream 看护与回收消息，
+    按命令 ID 认领并跟踪驱动状态，写入终态后将完成通知交给 lead 或队友。
   - 组装根按 `AGENTOS_SANDBOX_DRIVER` 实例化驱动，`Harness` 新增 `sandbox_driver` 字段。
 - HugAgentOS 为 OpenSandbox 自建的几套重机制，在 Cube 上改用原生能力，AgentOS 不再自建：
   - 预热池（`pool.py`、`user_pool.py`）不需要：Cube 从模板快照启动 VM 在 50ms 内（quickstart 第 1 节，待实测 V11）。
@@ -49,7 +49,7 @@
   - 绑定分三段：认领创建，事务外建 VM，再按令牌条件写。
   - 配额在认领脚本里按行数核对。
 - 命令状态以沙箱里的记录为准。命令助手按命令 ID 建状态目录，`mkdir` 是原子操作，因此天然幂等；日志与退出码都落盘。
-  命令 ID 由工具账本的键推导（uuid5），由此得到两点：
+  登记命令时生成 UUIDv7。唯一约束保证同一次工具调用重放时，按账本键找到同一个命令 ID。
   - 后端重启、换进程接手时，都能按 ID 找回命令，不依赖内存里的句柄。
   - Bash、SkillRun 的重放策略可以从 never 改为 reconcile：按 ID 查一次沙箱，就能判断这次调用是否已经执行。
 - Bash 先在等待窗口内同步等结果，超时转后台。后台命令完成后作为 lead 的第三种输入：
@@ -100,7 +100,7 @@ HugAgentOS 的沙箱分八层：工具、权限、命令账本、协议与路由
 |---|---|---|---|
 | ① 工具 | `core/llm/tools/sandbox_tool.py` | `harness/adapters/tools/builtin/` 的 Bash 等 | 工具只认 `ctx.sandbox` 门面，不导入运行时与驱动 |
 | ② 权限 | `core/sandbox/permissions/`、`core/llm/tool_permissions/` | 审核链（`ToolCallReviewer`）、`shell_policy.py`、VM 内用户身份 | 不需要「执行票据」：审核结论由工具执行器在调用前给出，Bash 也不再自己构造 OS 级启动方式 |
-| ③ 命令账本 | `core/sandbox/commands/` | `sandbox/` 的 `sandbox_commands` 与脚本、`runtime/command_watch.py` | 命令 ID 由工具账本键推导；完成通知并入输入队列（第 9 节） |
+| ③ 命令账本 | `core/sandbox/commands/` | `sandbox/` 的 `sandbox_commands` 与脚本、`runtime/command_watch.py` | 按工具账本键复用命令 ID，完成通知并入输入队列（第 9 节） |
 | ④ 协议与路由 | `protocol.py`、`factory.py`、`sessions/router.py` | `harness/app/sandbox_port.py`、组装根 | 不按会话 ID 前缀路由；评测这类专用沙箱以后作为另一个驱动实例接入 |
 | ⑤ 进程管理 | `core/sandbox/processes/` | `harness/app/sandbox.py` 的 `SessionCommands`、命令助手 | 进程注册表不在后端内存里，在 VM 里（命令助手的状态目录） |
 | ⑥ provider | `providers/opensandbox/`（约 5000 行） | `harness/adapters/sandbox/cube/` | 池、快照雪藏、准入名额、跨 worker 认领都去掉，或改由 PG 承担（见下表） |
@@ -137,7 +137,7 @@ flowchart TB
         direction LR
         LOOP["run_react_loop<br/>lead · 子代理 · 队友 · Workflow"]
         CALLS["RunCalls<br/>意图 → 执行 → 结果"]
-        WATCH["CommandWatcher"]
+        WATCH["SandboxMaintenance"]
     end
 
     subgraph TOOLS["harness/adapters/tools/builtin"]
@@ -178,7 +178,8 @@ flowchart TB
     FACADE --> CMDS
     SESS --> DRIVER
     CMDS --> DRIVER
-    WATCH --> CMDS
+    WATCH --> SVC
+    WATCH --> DRIVER
     LIFE --> WATCH
     API --> SVC
     SESS --> SVC
@@ -201,7 +202,7 @@ flowchart TB
 flowchart LR
     subgraph AOS["AgentOS 后端（每个进程）"]
         RUN["运行时 + 工具"]
-        W["CommandWatcher"]
+        W["SandboxMaintenance"]
         DRV["CubeSandboxDriver<br/>专用线程池"]
     end
     PG[("PostgreSQL")]
@@ -224,6 +225,9 @@ flowchart LR
     W --> DRV
     RUN --> PG
     W --> PG
+    RUN -->|业务提交后| JS[("NATS JetStream")]
+    JS -->|sandbox.watch · sandbox.release| W
+    W -->|补发与对账| JS
     DRV -->|建 · 恢复 · 暂停 · 快照 · 销毁| CAPI --> CM --> VM
     DRV -->|commands.run · files| CPX --> ENVD
     ENVD --> HELP --> PROC --> FS
@@ -237,7 +241,7 @@ flowchart LR
 
 | 角色 | 位置 | 内容 |
 |---|---|---|
-| 领域层 | `harness/domain/sandbox.py`（新） | `SandboxSpec`、`EgressPolicy`、`CommandSpec`、`CommandProgress`、`SandboxUser`、`DriverCapabilities`，命令 ID 推导，路径规范化，给模型的输出渲染，错误类型 |
+| 领域层 | `harness/domain/sandbox.py`（新） | `SandboxSpec`、`EgressPolicy`、`CommandSpec`、`CommandProgress`、`SandboxUser`、`DriverCapabilities`，路径规范化，给模型的输出渲染，错误类型 |
 | 应用层：被驱动端口 | `harness/app/sandbox_port.py`（新） | `SandboxDriver` |
 | 应用层：编排 | `harness/app/sandbox.py`（新） | `SandboxSessions`、`SessionCommands`、`SessionSandbox` |
 | 应用层：驱动端口 | `harness/app/sandbox_admin.py`（新，S4） | `SandboxAdminService`：管理视图、重置、停止命令 |
@@ -287,7 +291,7 @@ sequenceDiagram
     else 已有沙箱
         S->>D: resume(ref)（暂停中则恢复）
     end
-    S->>DB: open_command（id = uuid5(账本键)，带围栏）
+    S->>DB: open_command（按账本键取回或登记命令，带围栏）
     S->>D: start_command(id)
     D->>V: start（mkdir 占位，分离启动）
     loop 等待窗口内
@@ -307,7 +311,7 @@ sequenceDiagram
 
 ## 4. 领域层：`harness/domain/sandbox.py`
 
-全部是 frozen dataclass 与纯函数，不读进程状态（uuid5 是确定性函数，不在纯度检查的禁止名单里）。
+全部是 frozen dataclass 与纯函数，不读进程状态。
 
 ```python
 class SandboxUser(StrEnum):
@@ -389,9 +393,6 @@ class CommandProgress:
     omitted_bytes: int                 # 超出单次上限、没返回的字节数
     stop_reason: str | None = None     # output_limit / timeout / requested
 
-
-def command_id_for(call: ToolCallKey) -> UUID:
-    """uuid5(命名空间, "{run_id}|{caller_key}|{tool_use_id}")：同一次工具调用无论重放几次都得到同一个命令 ID。"""
 ```
 
 错误类型继承一个 `SandboxError(Exception)`，消息用中文：
@@ -491,8 +492,8 @@ class SandboxDriver(Protocol):
 
 ```text
 1. 写（本执行的网关，带围栏）open_command：
-   INSERT sandbox_commands(id = command_id_for(ctx.call), state = launching, recipient = …)
-   主键冲突就返回已有的行，不重复插入；锁该会话的 sandboxes 行，核对本会话运行中的命令数上限
+   锁定会话的 sandboxes 行，已有同一账本键的命令则返回原行。新命令需要先核对配额。
+   新命令以 UUIDv7 为主键写入 sandbox_commands，初始状态为 launching。
 2. 事务外 driver.start_command(ref, spec)        VM 内 mkdir 占位，分离启动
 3. 写 record_command_started：launching → running（CAS）
 4. 在等待窗口内轮询 driver.poll_command，间隔从 200ms 退避到 2s
@@ -519,7 +520,7 @@ class SessionSandbox(Protocol):
                              wait_seconds: int) -> CommandView: ...
     async def stop_command(self, command_id: UUID) -> CommandView: ...
     async def list_commands(self) -> list[CommandView]: ...
-    async def inspect_call(self, call: ToolCallKey) -> CommandView | None: ...   # 对账用，只读
+    async def inspect_call(self) -> CommandView | None: ...   # 对账用，只读
     async def read_file(self, path: str, *, max_bytes: int) -> bytes: ...
     async def write_file(self, path: str, data: bytes) -> None: ...
     async def glob(self, pattern: str, base: str | None) -> list[str]: ...
@@ -542,7 +543,7 @@ class SessionSandbox(Protocol):
 ```text
 harness/adapters/sandbox/
 ├── helper/
-│   ├── agentos_cmd.py   命令助手本体：标准库 Python 单文件，构建模板时复制成 /usr/local/bin/agentos-cmd
+│   ├── agentos_cmd.py   host 驱动使用的命令助手协议实现，标准库 Python 单文件
 │   └── codec.py         助手的 argv 组装与 JSON 结果解析，cube 与 host 驱动共用
 ├── cube/
 │   ├── driver.py        CubeSandboxDriver
@@ -664,7 +665,7 @@ exit.json   {"state": "exited|killed|timed_out", "exit_code": n, "reason": …, 
 
 - 建用户 `agent`（1000）和 `agent-ro`（1001）。
 - 建目录：`/workspace` 归 agent、权限 0755；`/var/lib/agentos/cmd` 与 `/opt/agentos/skills` 归 root、权限 0755。
-- 安装 `/usr/local/bin/agentos-cmd`，内容复制自 `helper/agentos_cmd.py`。
+- 安装 `/usr/local/bin/agentos-cmd`，内容来自独立交付目录 `deploy/cube-template/agentos_cmd.py`。
 - 确认 git、ripgrep、python3、node 在镜像里（Glob / Grep 依赖 ripgrep）。
 - 不放任何密钥，也不放 AgentOS 的其他代码。
 
@@ -695,7 +696,7 @@ cubemastercli tpl create-from-image \
 
 | 列 | 类型 | 说明 |
 |---|---|---|
-| `id` | BIGINT PK | |
+| `id` | UUID PK | 登记沙箱时生成 UUIDv7 |
 | `session_id` | FK sessions.id，RESTRICT | 所属会话 |
 | `workspace_id` | FK workspaces.id，RESTRICT | 配额按工作区统计 |
 | `user_id` | FK users.id，SET NULL | 触发创建的用户 |
@@ -719,11 +720,11 @@ cubemastercli tpl create-from-image \
 
 | 列 | 类型 | 说明 |
 |---|---|---|
-| `id` | UUID PK | 命令 ID：工具调用发起的由账本键推导，其他来源随机生成（在运行时生成，不在领域层） |
+| `id` | UUID PK | 登记命令时生成 UUIDv7 |
 | `sandbox_id` | FK sandboxes.id，RESTRICT | |
 | `session_id` | FK sessions.id，RESTRICT | |
 | `user_id` | FK users.id，SET NULL | |
-| `run_id`、`caller_key`、`tool_use_id` | 可空 | 发起调用的账本键；CHECK 要求三者同有同无 |
+| `run_id`、`caller_key`、`tool_use_id` | 可空 | 发起调用的账本键，三列联合唯一，CHECK 要求三者同有同无 |
 | `command` | TEXT | 命令文本（审计） |
 | `cwd`、`run_as`、`timeout_seconds` | | |
 | `state` | VARCHAR(16) | launching / running / exited / killed / timed_out / lost |
@@ -744,34 +745,33 @@ cubemastercli tpl create-from-image \
 - `(watch_until) WHERE state IN ('launching','running')`
 - `(session_id, recipient) WHERE notice_state = 'pending'`
 
-**`sandbox_releases`**：销毁 outbox。
+**JetStream 消息**随业务事务在内存中登记，提交后按顺序发送，回滚时丢弃。表中不保存回收任务。
 
-| 列 | 说明 |
-|---|---|
-| `id`、`kind` | kind 取 destroy_sandbox / delete_snapshot |
-| `driver`、`external_id` | |
-| `attempts`、`next_attempt_at`、`last_error`、`done_at` | 退避重试，直到驱动确认成功（不存在也算成功） |
+| 主题（省略部署前缀） | 内容 | 去重依据 |
+|---|---|---|
+| `sandbox.watch` | `command_id` | 命令 ID 和触发原因，恢复补发带周期编号 |
+| `sandbox.release` | `kind`、`driver`、`external_id` | 驱动、操作和外部资源 ID，释放与对账共用 |
 
 ### 7.2 脚本
 
-都放在 `sandbox/service.py` 末尾，是模块级函数，首参是同步 Session，返回值对象（R8）。
+`sandbox/service.py` 的服务方法与模块级脚本使用调用方传入的 `AsyncSession`。
 
 | 脚本 | 网关 | 作用 |
 |---|---|---|
 | `read_session_sandbox` | 读 | 会话的存活行 |
 | `claim_sandbox_creation` | 不属于执行 | 对工作区行加 `FOR NO KEY UPDATE`，串行化同一工作区的配额核对；再锁或插入会话的存活行。返回四选一：已有（active 的 ref）/ 等待（别人在建、期限）/ 新建（row_id、令牌、期限）/ 恢复（另带 snapshot_ref）。超配额抛 `SandboxCapacityExceeded` |
-| `bind_created_sandbox` | 不属于执行 | 按 `state='creating' AND creation_token=?` CAS 写入 external_id、转 active；恢复成功时把旧快照写进 outbox |
+| `bind_created_sandbox` | 不属于执行 | 按 `state='creating' AND creation_token=?` CAS 写入 external_id、转 active；恢复成功后派发旧快照清理消息 |
 | `fail_sandbox_creation` | 不属于执行 | 按令牌 CAS 转 failed |
 | `mark_sandbox_lost` | 不属于执行 | 按 external_id CAS 转 lost；该沙箱运行中的命令全部转 lost，有接收方的置 pending 通知 |
 | `touch_sandbox` | 不属于执行 | 写 last_used_at |
 | `open_command` | 本执行（带围栏） | 插入或取回命令行，核对会话运行中命令数 |
 | `record_command_started`、`detach_command`、`finish_command` | 本执行（带围栏） | 前台路径的状态推进 |
-| `claim_command_watch` | 不属于执行 | `FOR UPDATE SKIP LOCKED` 认领一批：已转后台的，或前台超过等待窗口加宽限、租约过期的 |
+| `claim_command_watch` | 不属于执行 | 按消息中的命令 ID 加行锁，校验接管时间和现有租约，返回待看护命令、重试延迟或空值 |
 | `record_command_progress` | 不属于执行 | 写尾部、游标，续租 |
-| `finish_watched_command` | 运行时操作 | 按 `state='running' AND watch_owner=?` CAS 写终态；有接收方的置 pending，交回 WakeHint（9.2 节） |
+| `finish_watched_command` | 运行时操作 | 校验运行状态和 `watch_owner` 后写终态；有接收方的置 pending，交回 WakeHint（9.2 节） |
 | `claim_command_notices` | 由 `runtime/operations` 的认领脚本组合调用 | `SandboxService` 的公开方法：把本轮认领的通知标 consumed、记 notice_turn_id，返回渲染所需的值 |
-| `release_session_sandboxes` | 由 session 域的删除脚本组合调用 | 存活行转 released，写 outbox |
-| `claim_releases`、`complete_release` | 不属于执行 | outbox 的认领与完成 |
+| `SandboxService.release_session` | 由 session 域的删除脚本组合调用 | 存活行转 released，提交后派发销毁与快照删除消息 |
+| `SandboxService.recover_watches` | 低频恢复 | 对已到接管时间且没有有效租约的命令补发看护消息 |
 | `select_archive_candidates`、`begin_archive`、`complete_archive`、`abort_archive` | 不属于执行 | 归档（S4） |
 
 ### 7.3 锁顺序
@@ -800,8 +800,7 @@ cubemastercli tpl create-from-image \
 - **对账**（`reconcile(arguments, ctx)`，只读）：
 
 ```text
-id = command_id_for(ctx.call)
-row = 读脚本 read_command(id)
+row = 按会话和工具调用账本键读取命令（read_call_command）
 无行                       → not_applied   （open_command 没提交，命令一定没启动）
 终态                       → applied(按行渲染)
 launching / running：
@@ -865,40 +864,48 @@ launching / running：
 
 ## 9. 后台命令与完成通知
 
-### 9.1 `CommandWatcher`（`runtime/command_watch.py`）
+### 9.1 `SandboxMaintenance`（`runtime/command_watch.py`）
 
-随 lifespan 在每个进程启动，做法与调度器相同。每隔 `AGENTOS_SANDBOX_WATCH_POLL_SECONDS` 执行一轮：
+每个 API 进程在 lifespan 启动时注册持久消费者。新建命令提交后发送 `sandbox.watch`，
+前台提前转后台时再发一条，避免等到原定的接管时间。
 
-1. **认领：** `claim_command_watch(owner, until = now + lease, limit)`，覆盖两类命令：
-   - 已转后台的命令；
-   - 前台超过等待窗口加宽限、仍是 launching / running 且租约过期的命令，即发起它的执行已经不在了。
-2. **轮询：** 按沙箱分组、限制并发，对每条命令调 `poll_command` 或 `inspect_command`。
-   - launching 的命令在 VM 里不存在时，判定启动前已崩溃，转 lost。
-   - 轮询本身是数据面请求，可以防止 Cube 把正在跑命令的沙箱暂停（V9）。
-3. **仍在运行：** `record_command_progress`，写尾部与游标并续租。
-4. **已结束：** `finish_watched_command`，经唤醒型网关提交，提交后交出 WakeHint。
-5. **沙箱已不存在：** `mark_sandbox_lost`，命令转 lost，模型会收到通知。
+1. 消费者按 `command_id` 调用 `claim_command_watch`。已结束或不存在的命令直接确认。
+   尚未到 `watch_after` 或已有有效租约时，按剩余等待时间请求 JetStream 延迟重投。
+2. 认领成功后提交租约，随后在事务外恢复沙箱，按 `AGENTOS_SANDBOX_WATCH_POLL_SECONDS`
+   间隔向驱动查询这一条命令。长任务通过 `in_progress` 续期消息。
+3. 命令仍在运行时，`record_command_progress` 写入输出尾部、游标并续租。若命令不存在，按 lost 收尾。
+4. `finish_watched_command` 校验 `watch_owner` 和命令状态，提交终态与待通知记录后派发唤醒提示。
+   如果恢复时确认沙箱已丢失，`mark_sandbox_lost` 将其运行中的命令转为 lost，并通知接收方。
 
-租约保证同一条命令同一时刻只有一个看护者；终态写按 `watch_owner` CAS，失租者的写入会被拒绝。
+启动时和每隔 `AGENTOS_TASK_RECOVERY_INTERVAL_SECONDS`，维护循环最多补发 128 条到期且无人看护的命令。
+低频检查覆盖提交后进程退出、派发失败和消费者失租。重投时仍按命令 ID、状态和租约校验。
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as CommandWatcher
-    participant DB as PostgreSQL（经网关）
+    participant JS as NATS JetStream
+    participant W as SandboxMaintenance
+    participant DB as PostgreSQL
     participant D as SandboxDriver
     participant SCH as 调度器
     participant LEAD as lead 回合
 
-    W->>DB: claim_command_watch（SKIP LOCKED，租约）
-    W->>D: poll_command
-    alt 仍在运行
-        W->>DB: record_command_progress（尾部、游标、续租）
-    else 已结束
-        W->>DB: finish_watched_command（入队握手，通知置 pending）
-        DB-->>SCH: 提交后交出 WakeHint
+    JS->>W: sandbox.watch（命令 ID）
+    W->>DB: claim_command_watch（按 ID 认领）
+    alt 尚未到接管时间或租约未过期
+        W-->>JS: 延迟重投
+    else 已认领
+        loop 命令仍在运行
+            W->>D: inspect_command / poll_command
+            W->>DB: record_command_progress（尾部、游标、续租）
+        end
+        W->>DB: finish_watched_command（通知置 pending）
+        W-->>SCH: 提交后交出 WakeHint
+        W-->>JS: 确认消息
         SCH->>LEAD: 认领或起自动回合（计入上限）
         LEAD->>DB: 轮次边界认领通知并入史
+    else 已结束或不存在
+        W-->>JS: 确认消息
     end
 ```
 
@@ -924,7 +931,7 @@ sequenceDiagram
 
 - **回合取消**（停止按钮）：取消提交之后，动作层停止该运行发起的、尚未转后台的命令（stop_reason=turn_cancelled，D9）。
   已转后台的命令继续运行，用户可以用 BashStop 或管理接口停止。
-- **会话删除：** `release_session_sandboxes` 把存活的沙箱转 released 并写 outbox，VM 销毁后命令全部转 lost，不再通知。
+- 删除会话时，`SandboxService.release_session` 在同一事务内将存活的沙箱转为 released、运行中的命令转为 lost，提交后派发回收消息，不再通知。
 
 ## 10. 生命周期
 
@@ -974,17 +981,20 @@ stateDiagram-v2
   且没有运行中命令的行。
 - **流程：** `begin_archive`（转 archiving，写令牌）→ `driver.snapshot_fs` → `driver.destroy` → `complete_archive`（转 archived，记 snapshot_ref）。
   快照失败时 `abort_archive` 转回 active，按退避时间再试。
-- **恢复：** `acquire` 遇到 archived 时，从快照建新 VM；`bind` 成功后把旧快照写进 outbox 删除。
-  HugAgentOS 的教训是快照刚被引用时立即删除会冲突，所以交给 outbox 退避重试。
+- 从归档快照恢复并成功绑定新 VM 后，发送 `sandbox.release` 删除旧快照。若快照仍被引用，消费者请求延迟重投。
 - **跳过条件：** 如果 V1 证明暂停的沙箱可以低成本地无限期保留，这一层推迟实现。
 
 ### 10.5 释放与孤儿对账
 
-- **释放：** 会话删除或重置时写 outbox。释放循环销毁 VM、删除快照，按退避重试直到驱动确认，「不存在」也算确认。
-- **对账：** 定期调用 `driver.inventory({"agentos-deployment": 部署标签})`，与库里的存活行比对：
-  - VM 的 `agentos-sandbox-row` 不在存活行里，且令牌不是当前令牌、已过创建期限：销毁。
-  - 存活行的 VM 在清单里明确不存在：转 lost。
-  - 清单查询失败：本轮什么都不做。只有「明确不存在」才算证据，不确定时一律保留（HugAgentOS 同样的规则）。
+会话删除、重置或快照恢复成功后，`sandbox.release` 消费者按 `kind` 销毁 VM（`destroy_sandbox`）
+或删除快照（`delete_snapshot`）。驱动确认资源不存在也算完成。可重试的驱动错误从 30 秒开始指数退避，
+单次最多等待一小时，重投受 JetStream 消息保留期限制。
+
+支持清单查询的驱动每 300 秒按部署标签执行一次对账。
+
+- 若 VM 未关联存活记录，且标签没有指向尚在创建期限内的记录，重新派发销毁消息。
+- 若存活记录对应的 VM 未列出，先尝试恢复。只有驱动确认资源丢失时才转为 lost。
+- 若清单查询失败，本轮跳过。驱动清单只覆盖 VM，无法补发数据库提交后、消息发出前进程退出所遗漏的快照清理。
 
 ### 10.6 模板升级
 
@@ -1085,7 +1095,8 @@ MicroVM 有独立的内核、文件系统和网络。一台 VM 只属于一个�
 | `AGENTOS_SANDBOX_OUTPUT_LIMIT_CHARS` | 30000 | 单次交给模型的输出上限 |
 | `AGENTOS_SANDBOX_COMMAND_LOG_MAX_BYTES` | 67108864 | 单个日志文件上限，超出即停止命令 |
 | `AGENTOS_SANDBOX_FILE_MAX_BYTES` | 104857600 | Read 与取回文件的上限 |
-| `AGENTOS_SANDBOX_WATCH_POLL_SECONDS` | 2 | 看护轮询间隔 |
+| `AGENTOS_SANDBOX_WATCH_POLL_SECONDS` | 2 | 已认领命令的驱动轮询间隔（秒） |
+| `AGENTOS_TASK_RECOVERY_INTERVAL_SECONDS` | 300 | 到期且无人看护的命令补发周期（秒） |
 | `AGENTOS_SANDBOX_WATCH_LEASE_SECONDS` | 30 | 看护租约 |
 | `AGENTOS_SANDBOX_EXEC_TIMEOUT_SECONDS` | 60 | Glob、Grep 这类短调用的期限（实现时新增） |
 | `AGENTOS_CUBE_ALLOW_INSECURE_HTTP` | false | 是否允许 http 的 CubeAPI 地址（实现时新增，取代「生产环境」的判断） |
@@ -1131,7 +1142,7 @@ Settings 的校验：按驱动检查必填项，错误信息点名配置键；`D
 - `open_command` 主键冲突返回已有行；失租的运行写不进命令行。
 - 看护租约互斥；失租者写终态被拒。
 - 完成通知与回合结束并发：要么入史，要么起自动回合，不丢失。
-- outbox 重试，「不存在」算成功。
+- 验证回收消息只在提交后派发，驱动暂时失败触发延迟重投，资源不存在时确认消息。
 
 ### 14.5 Cube 端到端
 
@@ -1151,10 +1162,10 @@ Settings 的校验：按驱动检查必填项，错误信息点名配置键；`D
 | 阶段 | 内容 | 完成标志 |
 |---|---|---|
 | S0 | 在 Cube 集群上实测 V1～V12，结论回写本文；确认第 16 节的拍板项 | 本文去掉「待实测」中已证实的标注 |
-| S1 | 骨架：领域值类型、端口、`sandbox/` 三张表与迁移、命令助手及其测试、替身驱动、导入规则、Settings | 全量测试通过，行为不变（工具尚未切换） |
+| S1 | 骨架：领域值类型、端口、`sandbox/` 两张表与迁移、命令助手及其测试、替身驱动、导入规则、Settings | 全量测试通过，行为不变（工具尚未切换） |
 | S2 | cube 驱动、`SandboxSessions`、`SessionCommands`；工具一起切换：Bash 与三个新工具、文件工具、SkillRun；模板；删除 `core/executor.py`；重新生成黄金测试 | 端到端：会话里 Bash 跑在 VM，Write 写的文件 Bash 看得见；Bash 超窗转后台，可用 BashOutput 查看 |
-| S3 | `CommandWatcher`、完成通知、自动回合 | 后台命令完成后，lead 空闲时被唤醒，运行中时在轮次边界入史 |
-| S4 | 释放 outbox 接入会话删除、孤儿对账、归档层（看 V1）、`SandboxAdminService` 与管理 API | 删除会话后 VM 被销毁；对账能清掉孤儿 |
+| S3 | `SandboxMaintenance`、完成通知、自动回合 | 后台命令完成后，lead 空闲时被唤醒，运行中时在轮次边界入史 |
+| S4 | 会话删除接入 JetStream 回收消息、孤儿对账、归档层（看 V1）、`SandboxAdminService` 与管理 API | 删除会话后 VM 被销毁；对账能清掉孤儿 |
 | S5 | 按工作区配置出口策略、L7 凭据注入、Volume | 另出设计 |
 
 S2 必须一次切换全部碰文件的工具（8.3 节的不变量），不保留「Bash 在 VM、Read 在本机」的中间状态。
@@ -1198,8 +1209,8 @@ S2 必须一次切换全部碰文件的工具（8.3 节的不变量），不保�
 | 端口 | `harness/app/sandbox_port.py`：`SandboxDriver`、`SessionSandbox`、`SandboxAccess`、`SandboxCallScope` |
 | 编排 | `harness/app/sandbox.py`：`SessionSandboxes`（获取、丢失、句柄）、`CallSandbox`（门面）、`SandboxConfig` |
 | 驱动 | `harness/adapters/sandbox/cube/`、`host/`；命令助手 `helper/agentos_cmd.py` 与编解码 `helper/codec.py` |
-| 业务域 | `sandbox/`（三张表、脚本），迁移 `0045_session_sandboxes` |
-| 维护循环 | `runtime/command_watch.py` 的 `SandboxMaintenance`：看护后台命令、执行销毁 outbox、孤儿对账，lifespan 启停 |
+| 业务域 | `sandbox/`（两张表、服务与脚本），表定义见 `sandbox/models.py` |
+| 维护循环 | `runtime/command_watch.py` 的 `SandboxMaintenance`：消费看护与回收消息、补发到期命令、孤儿对账，lifespan 启停 |
 | 工具 | `bash.py`（Bash、BashOutput、BashStop、BashList）、Read、Write、Edit、Glob、Grep、SkillRun |
 | 模板 | `deploy/cube-template/`（Dockerfile 与注册说明） |
 | 测试 | `test_sandbox_helper.py`、`test_sandbox_host_driver.py`、`test_sandbox_pg.py`，替身 `tests/fixtures/fake_sandbox_driver.py`、`local_sandbox.py` |
@@ -1222,8 +1233,7 @@ S2 必须一次切换全部碰文件的工具（8.3 节的不变量），不保�
 - **完成通知：** lead 侧作为第三种输入并进会话域的 `_claim_inputs`（与用户发言、队友消息按到达先后排序，同受自动回合上限）；
   队友侧在 `begin_round` 认领、`end_cycle` 判断未读时一并计入，唤醒规则与收到非 lead 的队友消息相同。通知不写进团队消息表，
   免得出现在团队消息列表里。
-- **看护认领：** 本进程自己持有租约的命令每个周期也取回轮询，续租只是防止别的进程抢走（实现时测出：只取「租约为空或已过期」的，
-  同一进程每条命令约 30 秒才轮询一次）。
+- 消费者取得租约后持续看护该命令，驱动轮询间隔与租约时长独立。任务完成或失去租约后结束本次处理。
 - **错误：** 沙箱基础设施错误（不可用、容量满、丢失）在工具里以 `error:` 文本返回，回合继续；文件不存在、偏移越界仍按原来
   抛业务异常。工具抛出的异常会让整个回合失败，这是现有行为，没有改。
 - **BashStop** 自己写终态（按命令状态 CAS），之后看护进程不会再为这条命令发完成通知。

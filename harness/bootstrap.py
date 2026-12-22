@@ -10,13 +10,13 @@
 """
 
 import ipaddress
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,7 +70,7 @@ from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import Session
+    pass
 
 
 @cache
@@ -278,7 +278,7 @@ def sandbox_driver() -> SandboxDriver:
 
 @cache
 def sandbox_maintenance() -> SandboxMaintenance:
-    """进程级沙箱维护循环（后台命令看护、销毁 outbox、孤儿对账），lifespan 启停；首次取用时校验沙箱配置。"""
+    """进程级沙箱维护循环（后台命令看护、资源释放、孤儿对账），lifespan 启停；首次取用时校验沙箱配置。"""
     harness = default_harness()
     return SandboxMaintenance(
         sandboxes=harness.sandbox_access(),
@@ -354,8 +354,8 @@ class Harness:
     def agent_runtime(
         self,
         *,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
         llm: ModelClient | None = None,
         reviewer: ToolCallReviewer | None = None,
         memory: MemoryProvider | None = None,
@@ -397,10 +397,10 @@ class Harness:
         无状态，每次现建即可。
         """
 
-        def lead(user_id: int, workspace_id: int) -> AgentRuntime:
+        def lead(user_id: UUID, workspace_id: UUID) -> AgentRuntime:
             return self.agent_runtime(user_id=user_id, workspace_id=workspace_id)
 
-        def workflow(user_id: int, workspace_id: int) -> WorkflowRuntime:
+        def workflow(user_id: UUID, workspace_id: UUID) -> WorkflowRuntime:
             return self.workflow_runtime(user_id=user_id, workspace_id=workspace_id)
 
         return TeamRuntime(
@@ -466,8 +466,8 @@ class Harness:
     def workflow_runtime(
         self,
         *,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
         llm: ModelClient | None = None,
     ) -> WorkflowRuntime:
         """装配 Workflow 运行时；llm 是显式覆盖项。"""
@@ -483,8 +483,8 @@ class Harness:
     def agent_service(
         self,
         *,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> AgentService:
         """按请求装配应用层入口：运行时绑定本次请求的可信用户、工作区，不持有数据库会话。"""
         return AgentService(
@@ -508,8 +508,8 @@ class Harness:
         self,
         *,
         db: AsyncSession,
-        user_id: int,
-        workspace_id: int,
+        user_id: UUID,
+        workspace_id: UUID,
     ) -> McpAdminService:
         """按请求装配 MCP 管理入口：server 配置读写经 McpServerGatewayRegistry，网络动作经 mcp_connector。"""
         if self.mcp_connector is None:
@@ -535,14 +535,14 @@ class IsolatedSubAgentLauncher:
     async def run(
         self,
         db: AsyncSession,
-        session_id: int,
+        session_id: UUID,
         prompt: str,
         spec: SubAgentSpec,
         *,
         bus: RunBus,
         parent: ToolCallKey,
-        user_id: int | None,
-        workspace_id: int | None,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
         parent_allowed_tool_names: frozenset[str] | None,
         allowed_skill_names: frozenset[str] | None,
         scoped: ScopedGrant | None = None,

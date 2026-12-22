@@ -8,6 +8,7 @@ anyio 要求 async with 的进入与退出在同一个 task 里，所以每条�
 所有簿记都是同步代码：asyncio 单线程，两次 await 之间不会被打断，所以不需要锁。
 """
 
+
 import asyncio
 import logging
 import math
@@ -15,6 +16,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from uuid import UUID
 
 import anyio
 
@@ -30,7 +32,7 @@ _CLOSE_GRACE_SECONDS = 3.0
 class PoolKey:
     """连接池的键：不同 config_rev 或授权分区的连接绝不共用。"""
 
-    server_id: int
+    server_id: UUID
     config_rev: int
     partition: str
 
@@ -264,7 +266,7 @@ class ConnectionPool[C]:
             connection.request_close()
         self._freed.set()
 
-    def invalidate(self, server_id: int, *, partition: str | None = None) -> int:
+    def invalidate(self, server_id: UUID, *, partition: str | None = None) -> int:
         """让某个 server 的连接失效（给了 partition 只作用于这个授权分区）：空闲的立即关闭，
         忙的摘下并在归还后关闭。返回摘下的条数。"""
         removed = [

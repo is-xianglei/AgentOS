@@ -1,4 +1,4 @@
-"""会话沙箱的数据层：会话到沙箱的绑定、命令账本、看护认领、完成通知与销毁 outbox（docs/sandbox-design.md 第 7 节）。
+"""会话沙箱的数据层：会话到沙箱的绑定、命令账本、看护认领、完成通知与资源回收（docs/sandbox-design.md 第 7 节）。
 
 只做 SQL 与业务规则，不调驱动：建沙箱、启动命令这些外部 I/O 在应用层（harness/app/sandbox.py）的事务之外进行，
 本模块的脚本把它们夹成「认领 → 事务外调用 → 按令牌条件写」。模块末尾是供动作层执行的数据库操作。
@@ -11,12 +11,14 @@ from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.wake import WakeHint
+from database.tasks import defer_task
 from harness.domain.sandbox import (
     CommandState,
     OutputCursor,
     SandboxCapacityExceeded,
     render_notice,
 )
+from harness.domain.tool import ToolCallKey
 from sandbox.models import (
     COMMAND_RUNNING_STATES,
     SandboxCommandRecord,
@@ -24,6 +26,7 @@ from sandbox.models import (
 )
 from sandbox.repository import SandboxRepository
 from sandbox.schemas import (
+    CleanupKind,
     CommandNotice,
     CommandOpen,
     CommandOutcome,
@@ -31,7 +34,7 @@ from sandbox.schemas import (
     LiveSandbox,
     SandboxBinding,
     SandboxClaim,
-    SandboxRelease,
+    SandboxCleanup,
     WatchedCommand,
 )
 from workspace.service import WorkspaceService
@@ -39,15 +42,17 @@ from workspace.service import WorkspaceService
 # 通知接收方：lead 回合，或某个队友（teammate:{成员名}）。
 LEAD_RECIPIENT = "lead"
 TEAMMATE_RECIPIENT_PREFIX = "teammate:"
+WATCH_TOPIC = "sandbox.watch"
+RELEASE_TOPIC = "sandbox.release"
 
 
 @dataclass(frozen=True)
 class CreationRequest:
     """认领创建所需的值：规格指纹与模板随新行落库，配额与期限来自配置。"""
 
-    session_id: int
-    workspace_id: int
-    user_id: int | None
+    session_id: UUID
+    workspace_id: UUID
+    user_id: UUID | None
     driver: str
     template_ref: str
     spec_hash: str
@@ -113,7 +118,7 @@ class SandboxService:
 
     # ---- 会话到沙箱的绑定 ----
 
-    async def live_binding(self, session_id: int) -> SandboxBinding | None:
+    async def live_binding(self, session_id: UUID) -> SandboxBinding | None:
         record = await self.repo.get_live(session_id)
         if record is None:
             return None
@@ -172,14 +177,14 @@ class SandboxService:
         return SandboxClaim("create", _binding(record, clock), token)
 
     async def bind_created(
-        self, row_id: int, token: UUID, external_id: str, access_token: str | None
+        self, row_id: UUID, token: UUID, external_id: str, access_token: str | None
     ) -> bool:
-        """按令牌 CAS 转 active；令牌已被接管时返回 False，调用方销毁自己建的沙箱。从快照恢复成功时旧快照进 outbox。"""
+        """按令牌 CAS 转 active；令牌已被接管时返回 False，调用方销毁自己建的沙箱。恢复成功后派发旧快照清理。"""
         record = await self.repo.get(row_id, for_update=True)
         if record is None or record.state != "creating" or record.creation_token != token:
             return False
         if record.snapshot_ref is not None:
-            await self.repo.add_release("delete_snapshot", record.driver, record.snapshot_ref, record.id)
+            self._defer_cleanup("delete_snapshot", record.driver, record.snapshot_ref)
             record.snapshot_ref = None
         record.state = "active"
         record.external_id = external_id
@@ -191,7 +196,7 @@ class SandboxService:
         await self.db.flush()
         return True
 
-    async def abandon_creation(self, row_id: int, token: UUID, error: str) -> None:
+    async def abandon_creation(self, row_id: UUID, token: UUID, error: str) -> None:
         """创建失败：有归档快照的回到 archived（快照还在，下次再恢复），否则转 failed。按令牌 CAS，被接管时什么都不做。"""
         record = await self.repo.get(row_id, for_update=True)
         if record is None or record.state != "creating" or record.creation_token != token:
@@ -202,7 +207,7 @@ class SandboxService:
         record.error = error[:2000]
         await self.db.flush()
 
-    async def mark_lost(self, row_id: int, external_id: str) -> tuple[WakeHint, ...]:
+    async def mark_lost(self, row_id: UUID, external_id: str) -> tuple[WakeHint, ...]:
         """驱动确认沙箱已不存在：按 external_id CAS 转 lost，运行中的命令全部转 lost，有接收方的置待通知。"""
         record = await self.repo.get(row_id, for_update=True)
         if record is None or record.state != "active" or record.external_id != external_id:
@@ -210,7 +215,7 @@ class SandboxService:
         record.state = "lost"
         record.error = "驱动确认沙箱已不存在"
         clock = await self.repo.now()
-        recipients: set[tuple[int, str]] = set()
+        recipients: set[tuple[UUID, str]] = set()
         for command in await self.repo.running_commands_of(row_id):
             command.state = CommandState.LOST.value
             command.stop_reason = "sandbox_lost"
@@ -223,10 +228,10 @@ class SandboxService:
         await self.db.flush()
         return await self._wake_recipients(recipients)
 
-    async def touch(self, row_id: int) -> None:
+    async def touch(self, row_id: UUID) -> None:
         await self.repo.touch(row_id)
 
-    async def update_spec_hash(self, row_id: int, spec_hash: str) -> None:
+    async def update_spec_hash(self, row_id: UUID, spec_hash: str) -> None:
         record = await self.repo.get(row_id, for_update=True)
         if record is not None and record.state == "active":
             record.spec_hash = spec_hash
@@ -235,13 +240,18 @@ class SandboxService:
     # ---- 命令账本 ----
 
     async def open_command(self, spec: CommandOpen) -> CommandRow:
-        """登记命令：主键冲突就交回已有行（重放沿用同一个 ID）；新命令先核对本会话运行中的命令数上限。"""
-        existing = await self.repo.get_command(spec.command_id)
-        if existing is not None:
-            if existing.session_id != spec.session_id:
-                raise ValueError(f"命令 {spec.command_id} 不属于会话 {spec.session_id}")
-            return _command_row(existing)
+        """按账本键复用命令，沙箱行锁串行化同一会话的登记和配额核对。"""
+        call = spec.call
         sandbox = await self.repo.get(spec.sandbox_row_id, for_update=True)
+        # 先锁后查，避免两次并发重放同时判断为未登记。已有结果不受当前运行配额限制。
+        if call is not None:
+            existing = await self.repo.get_call_command(
+                call.run_id, call.caller_key, call.tool_use_id
+            )
+            if existing is not None:
+                if existing.session_id != spec.session_id:
+                    raise ValueError("工具调用命令不属于当前会话")
+                return _command_row(existing)
         if sandbox is None or sandbox.state != "active" or sandbox.session_id != spec.session_id:
             raise ValueError(f"沙箱记录 {spec.sandbox_row_id} 不是会话 {spec.session_id} 的可用沙箱")
         if await self.repo.count_running(spec.session_id) >= spec.max_running:
@@ -251,13 +261,12 @@ class SandboxService:
         clock = await self.repo.now()
         record = await self.repo.add_command(
             SandboxCommandRecord(
-                id=spec.command_id,
                 sandbox_id=spec.sandbox_row_id,
                 session_id=spec.session_id,
                 user_id=spec.user_id,
-                run_id=spec.run_id,
-                caller_key=spec.caller_key,
-                tool_use_id=spec.tool_use_id,
+                run_id=call.run_id if call else None,
+                caller_key=call.caller_key if call else None,
+                tool_use_id=call.tool_use_id if call else None,
                 command=spec.command,
                 cwd=spec.cwd,
                 run_as=spec.run_as,
@@ -271,6 +280,8 @@ class SandboxService:
         )
         sandbox.last_used_at = clock
         await self.db.flush()
+        # 前台执行者中断时，这条消息会在等待窗口与宽限期结束后接管命令。
+        self._defer_watch(record.id, "open")
         return _command_row(record, created=True)
 
     async def record_started(self, command_id: UUID) -> None:
@@ -285,8 +296,11 @@ class SandboxService:
         record = await self.repo.get_command(command_id, for_update=True)
         if record is None or record.state not in COMMAND_RUNNING_STATES:
             return None if record is None else _command_row(record)
+        previous_deadline = record.watch_after
         record.background = True
         record.watch_after = await self.repo.now()
+        if record.watch_after < previous_deadline:
+            self._defer_watch(record.id, "detach")
         _apply_outcome(record, outcome)
         await self.db.flush()
         return _command_row(record)
@@ -312,9 +326,15 @@ class SandboxService:
         _apply_outcome(record, outcome)
         await self.db.flush()
 
-    async def command(self, session_id: int, command_id: UUID) -> CommandRow | None:
+    async def command(self, session_id: UUID, command_id: UUID) -> CommandRow | None:
         """本会话的命令；不存在与不属于本会话一样返回 None。"""
         record = await self.repo.get_command(command_id)
+        if record is None or record.session_id != session_id:
+            return None
+        return _command_row(record)
+
+    async def call_command(self, session_id: UUID, call: ToolCallKey) -> CommandRow | None:
+        record = await self.repo.get_call_command(call.run_id, call.caller_key, call.tool_use_id)
         if record is None or record.session_id != session_id:
             return None
         return _command_row(record)
@@ -323,7 +343,7 @@ class SandboxService:
         record = await self.repo.get_command(command_id)
         return None if record is None else _command_row(record)
 
-    async def list_commands(self, session_id: int, limit: int) -> list[CommandRow]:
+    async def list_commands(self, session_id: UUID, limit: int) -> list[CommandRow]:
         return [_command_row(record) for record in await self.repo.list_session_commands(session_id, limit)]
 
     async def sandbox_of_command(self, command_id: UUID) -> SandboxBinding | None:
@@ -338,13 +358,37 @@ class SandboxService:
 
     # ---- 看护 ----
 
-    async def claim_watch(self, owner: str, lease_seconds: int, limit: int) -> list[WatchedCommand]:
+    def _defer_watch(self, command_id: UUID, reason: str) -> None:
+        payload = {"command_id": str(command_id)}
+        msg_id = f"{WATCH_TOPIC}:{command_id}:{reason}"
+        defer_task(self.db, WATCH_TOPIC, payload, msg_id, recoverable=True)
+
+    async def recover_watches(self, interval_seconds: int, limit: int) -> None:
+        """补发进程退出或派发失败遗留的命令，同一轮跨进程去重。"""
         clock = await self.repo.now()
-        claimed = await self.repo.claim_watch(owner, clock, timedelta(seconds=lease_seconds), limit)
-        return [
-            WatchedCommand(_command_row(command), _binding(sandbox, clock))
-            for command, sandbox in claimed
-        ]
+        period = int(clock.timestamp()) // interval_seconds
+        for command_id in await self.repo.due_watch_ids(clock, limit):
+            self._defer_watch(command_id, f"recover:{period}")
+
+    async def claim_watch(
+        self, command_id: UUID, owner: str, lease_seconds: int
+    ) -> WatchedCommand | float | None:
+        """按 ID 认领。未到接管时间或尚有租约时返回等待秒数，终态和不存在的命令直接确认。"""
+        command = await self.repo.get_command(command_id, for_update=True)
+        if command is None or command.state not in COMMAND_RUNNING_STATES:
+            return None
+        clock = await self.repo.now()
+        if command.watch_after > clock:
+            return (command.watch_after - clock).total_seconds()
+        if command.watch_until is not None and command.watch_until > clock:
+            return (command.watch_until - clock).total_seconds()
+        sandbox = await self.repo.get(command.sandbox_id)
+        if sandbox is None:
+            return None
+        command.watch_owner = owner
+        command.watch_until = clock + timedelta(seconds=lease_seconds)
+        await self.db.flush()
+        return WatchedCommand(_command_row(command), _binding(sandbox, clock))
 
     async def record_progress(
         self, command_id: UUID, owner: str, outcome: CommandOutcome, lease_seconds: int
@@ -383,7 +427,7 @@ class SandboxService:
             wake = await self._wake_recipients({(record.session_id, record.recipient)})
         return _command_row(record), wake
 
-    async def _wake_recipients(self, recipients: set[tuple[int, str]]) -> tuple[WakeHint, ...]:
+    async def _wake_recipients(self, recipients: set[tuple[UUID, str]]) -> tuple[WakeHint, ...]:
         """待通知已写入：lead 走会话的入队握手（活跃回合认领或建回合），队友走团队域的唤醒。"""
         # 局部导入：session.service、team.service 在认领输入时反过来调本域。
         from session.service import SessionService
@@ -400,7 +444,12 @@ class SandboxService:
 
     # ---- 完成通知：由会话域、团队域的认领函数组合调用 ----
 
-    async def lock_notices(self, session_id: int, recipient: str, limit: int) -> list[CommandNotice]:
+    async def lock_notices(
+        self,
+        session_id: UUID,
+        recipient: str,
+        limit: int,
+    ) -> list[CommandNotice]:
         """锁住待认领的通知（按完成先后），交回渲染所需的值；调用方随入史调用 consume_notices。"""
         notices: list[CommandNotice] = []
         for record in await self.repo.pending_notices(session_id, recipient, limit):
@@ -409,7 +458,7 @@ class SandboxService:
             notices.append(CommandNotice(record.id, finished_at, content))
         return notices
 
-    async def has_pending_notice(self, session_id: int, recipient: str) -> bool:
+    async def has_pending_notice(self, session_id: UUID, recipient: str) -> bool:
         return await self.repo.has_pending_notice(session_id, recipient)
 
     async def consume_notices(self, command_ids: list[UUID], turn_id: UUID | None) -> None:
@@ -423,13 +472,17 @@ class SandboxService:
 
     # ---- 释放与对账 ----
 
-    async def release_session(self, session_id: int) -> None:
-        """会话删除：存活的沙箱转 released 并写 outbox，运行中的命令转 lost（不再通知）。"""
+    def _defer_cleanup(self, kind: CleanupKind, driver: str, external_id: str) -> None:
+        task = SandboxCleanup(kind=kind, driver=driver, external_id=external_id)
+        defer_task(self.db, RELEASE_TOPIC, task.model_dump(), task.message_id)
+
+    async def release_session(self, session_id: UUID) -> None:
+        """会话删除：存活的沙箱转 released，提交后派发销毁任务，运行中的命令转 lost（不再通知）。"""
         for record in await self.repo.list_live_for_session(session_id):
             await self._release(record)
 
-    async def release_one(self, row_id: int) -> bool:
-        """重置会话沙箱：把这一行转 released 并写 outbox；已不是存活状态时返回 False。"""
+    async def release_one(self, row_id: UUID) -> bool:
+        """重置会话沙箱：把这一行转 released，提交后派发销毁任务；已不是存活状态时返回 False。"""
         record = await self.repo.get(row_id, for_update=True)
         if record is None or record.state not in ("active", "archived"):
             return False
@@ -445,33 +498,13 @@ class SandboxService:
             command.watch_owner = None
             command.watch_until = None
         if record.external_id is not None:
-            await self.repo.add_release("destroy_sandbox", record.driver, record.external_id, record.id)
+            self._defer_cleanup("destroy_sandbox", record.driver, record.external_id)
         if record.snapshot_ref is not None:
-            await self.repo.add_release("delete_snapshot", record.driver, record.snapshot_ref, record.id)
+            self._defer_cleanup("delete_snapshot", record.driver, record.snapshot_ref)
         record.state = "released"
         record.creation_token = None
         record.creation_deadline = None
         await self.db.flush()
-
-    async def claim_releases(self, lease_seconds: int, limit: int) -> list[SandboxRelease]:
-        clock = await self.repo.now()
-        return [
-            SandboxRelease(item.id, item.kind, item.driver, item.external_id, item.attempts)
-            for item in await self.repo.claim_releases(clock, timedelta(seconds=lease_seconds), limit)
-        ]
-
-    async def complete_release(self, release_id: int) -> None:
-        release = await self.repo.get_release(release_id)
-        if release is not None and release.done_at is None:
-            release.done_at = await self.repo.now()
-            await self.db.flush()
-
-    async def retry_release(self, release_id: int, error: str, backoff_seconds: int) -> None:
-        release = await self.repo.get_release(release_id)
-        if release is not None and release.done_at is None:
-            release.last_error = error[:2000]
-            release.next_attempt_at = await self.repo.now() + timedelta(seconds=backoff_seconds)
-            await self.db.flush()
 
     async def live_sandboxes(self, driver: str) -> list[LiveSandbox]:
         clock = await self.repo.now()
@@ -486,16 +519,12 @@ class SandboxService:
             for record in await self.repo.list_live(driver)
         ]
 
-    async def destroy_orphan(self, driver: str, external_id: str) -> None:
-        """对账发现的孤儿沙箱：写 outbox 销毁。"""
-        await self.repo.add_release("destroy_sandbox", driver, external_id, None)
-
 
 # ---------- 异步数据库操作（供沙箱动作层调用） ----------
 # 绑定、看护与命令状态都通过调用方提供的 AsyncSession 读写；需要唤醒运行时由调用方处理返回值。
 
 
-async def read_session_sandbox(db: AsyncSession, session_id: int) -> SandboxBinding | None:
+async def read_session_sandbox(db: AsyncSession, session_id: UUID) -> SandboxBinding | None:
     return await SandboxService(db).live_binding(session_id)
 
 
@@ -504,25 +533,29 @@ async def claim_sandbox_creation(db: AsyncSession, request: CreationRequest) -> 
 
 
 async def bind_created_sandbox(
-    db: AsyncSession, row_id: int, token: UUID, external_id: str, access_token: str | None
+    db: AsyncSession, row_id: UUID, token: UUID, external_id: str, access_token: str | None
 ) -> bool:
     return await SandboxService(db).bind_created(row_id, token, external_id, access_token)
 
 
-async def abandon_sandbox_creation(db: AsyncSession, row_id: int, token: UUID, error: str) -> None:
+async def abandon_sandbox_creation(db: AsyncSession, row_id: UUID, token: UUID, error: str) -> None:
     await SandboxService(db).abandon_creation(row_id, token, error)
 
 
-async def mark_sandbox_lost(db: AsyncSession, row_id: int, external_id: str) -> tuple[WakeHint, ...]:
+async def mark_sandbox_lost(
+    db: AsyncSession,
+    row_id: UUID,
+    external_id: str,
+) -> tuple[WakeHint, ...]:
     """行转 lost 并交回待发通知的唤醒提示，由调用方在提交之后交给调度器。"""
     return await SandboxService(db).mark_lost(row_id, external_id)
 
 
-async def touch_sandbox(db: AsyncSession, row_id: int) -> None:
+async def touch_sandbox(db: AsyncSession, row_id: UUID) -> None:
     await SandboxService(db).touch(row_id)
 
 
-async def update_sandbox_spec(db: AsyncSession, row_id: int, spec_hash: str) -> None:
+async def update_sandbox_spec(db: AsyncSession, row_id: UUID, spec_hash: str) -> None:
     await SandboxService(db).update_spec_hash(row_id, spec_hash)
 
 
@@ -534,7 +567,11 @@ async def record_command_started(db: AsyncSession, command_id: UUID) -> None:
     await SandboxService(db).record_started(command_id)
 
 
-async def detach_command(db: AsyncSession, command_id: UUID, outcome: CommandOutcome) -> CommandRow | None:
+async def detach_command(
+    db: AsyncSession,
+    command_id: UUID,
+    outcome: CommandOutcome,
+) -> CommandRow | None:
     return await SandboxService(db).detach(command_id, outcome)
 
 
@@ -544,7 +581,11 @@ async def finish_command(
     return await SandboxService(db).finish(command_id, outcome)
 
 
-async def read_session_command(db: AsyncSession, session_id: int, command_id: UUID) -> CommandRow | None:
+async def read_session_command(
+    db: AsyncSession,
+    session_id: UUID,
+    command_id: UUID,
+) -> CommandRow | None:
     return await SandboxService(db).command(session_id, command_id)
 
 
@@ -552,18 +593,26 @@ async def read_command(db: AsyncSession, command_id: UUID) -> CommandRow | None:
     return await SandboxService(db).command_by_id(command_id)
 
 
+async def read_call_command(
+    db: AsyncSession,
+    session_id: UUID,
+    call: ToolCallKey,
+) -> CommandRow | None:
+    return await SandboxService(db).call_command(session_id, call)
+
+
 async def read_command_sandbox(db: AsyncSession, command_id: UUID) -> SandboxBinding | None:
     return await SandboxService(db).sandbox_of_command(command_id)
 
 
-async def list_session_commands(db: AsyncSession, session_id: int, limit: int) -> list[CommandRow]:
+async def list_session_commands(db: AsyncSession, session_id: UUID, limit: int) -> list[CommandRow]:
     return await SandboxService(db).list_commands(session_id, limit)
 
 
 async def claim_command_watch(
-    db: AsyncSession, owner: str, lease_seconds: int, limit: int
-) -> list[WatchedCommand]:
-    return await SandboxService(db).claim_watch(owner, lease_seconds, limit)
+    db: AsyncSession, command_id: UUID, owner: str, lease_seconds: int
+) -> WatchedCommand | float | None:
+    return await SandboxService(db).claim_watch(command_id, owner, lease_seconds)
 
 
 async def record_command_progress(
@@ -579,25 +628,9 @@ async def finish_watched_command(
     return await SandboxService(db).finish_watched(command_id, owner, outcome)
 
 
-async def release_sandbox(db: AsyncSession, row_id: int) -> bool:
+async def release_sandbox(db: AsyncSession, row_id: UUID) -> bool:
     return await SandboxService(db).release_one(row_id)
-
-
-async def claim_sandbox_releases(db: AsyncSession, lease_seconds: int, limit: int) -> list[SandboxRelease]:
-    return await SandboxService(db).claim_releases(lease_seconds, limit)
-
-
-async def complete_sandbox_release(db: AsyncSession, release_id: int) -> None:
-    await SandboxService(db).complete_release(release_id)
-
-
-async def retry_sandbox_release(db: AsyncSession, release_id: int, error: str, backoff_seconds: int) -> None:
-    await SandboxService(db).retry_release(release_id, error, backoff_seconds)
 
 
 async def read_live_sandboxes(db: AsyncSession, driver: str) -> list[LiveSandbox]:
     return await SandboxService(db).live_sandboxes(driver)
-
-
-async def mark_orphan_sandbox(db: AsyncSession, driver: str, external_id: str) -> None:
-    await SandboxService(db).destroy_orphan(driver, external_id)

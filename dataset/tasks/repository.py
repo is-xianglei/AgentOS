@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import Select, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +32,7 @@ class TaskRepository:
     # -------------------------------------------------------------- 任务
 
     async def get(
-        self, workspace_id: int | None, task_id: int, *, for_update: bool = False
+        self, workspace_id: UUID | None, task_id: UUID, *, for_update: bool = False
     ) -> PipelineTaskRecord | None:
         stmt = select(PipelineTaskRecord).where(PipelineTaskRecord.id == task_id)
         if workspace_id is not None:
@@ -42,12 +43,12 @@ class TaskRepository:
 
     async def page(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
         search: str,
         status: str,
         enabled: bool | None,
-        pipeline_id: int | None,
+        pipeline_id: UUID | None,
         offset: int,
         limit: int,
     ) -> tuple[list[PipelineTaskRecord], int]:
@@ -72,11 +73,11 @@ class TaskRepository:
         stmt = stmt.order_by(PipelineTaskRecord.created_at.desc(), PipelineTaskRecord.id.desc())
         return list(await self.db.scalars(stmt.offset(offset).limit(limit))), total
 
-    async def all_in_workspace(self, workspace_id: int) -> list[PipelineTaskRecord]:
+    async def all_in_workspace(self, workspace_id: UUID) -> list[PipelineTaskRecord]:
         stmt = select(PipelineTaskRecord).where(PipelineTaskRecord.workspace_id == workspace_id)
         return list(await self.db.scalars(stmt))
 
-    async def by_pipeline(self, pipeline_id: int) -> list[PipelineTaskRecord]:
+    async def by_pipeline(self, pipeline_id: UUID) -> list[PipelineTaskRecord]:
         stmt = (
             select(PipelineTaskRecord)
             .where(PipelineTaskRecord.pipeline_id == pipeline_id)
@@ -84,7 +85,7 @@ class TaskRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def counts_by_pipeline(self, pipeline_ids: Sequence[int]) -> dict[int, int]:
+    async def counts_by_pipeline(self, pipeline_ids: Sequence[UUID]) -> dict[UUID, int]:
         if not pipeline_ids:
             return {}
         stmt = (
@@ -92,7 +93,7 @@ class TaskRepository:
             .where(PipelineTaskRecord.pipeline_id.in_(set(pipeline_ids)))
             .group_by(PipelineTaskRecord.pipeline_id)
         )
-        return {int(row[0]): int(row[1]) for row in await self.db.execute(stmt)}
+        return {row[0]: int(row[1]) for row in await self.db.execute(stmt)}
 
     async def schedulable(self) -> list[PipelineTaskRecord]:
         stmt = select(PipelineTaskRecord).where(
@@ -113,7 +114,7 @@ class TaskRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def detach_runs(self, task_id: int) -> None:
+    async def detach_runs(self, task_id: UUID) -> None:
         await self.db.execute(
             update(PipelineRunRecord)
             .where(PipelineRunRecord.task_id == task_id)
@@ -124,7 +125,7 @@ class TaskRepository:
     # -------------------------------------------------------------- 流水线
 
     async def pipeline(
-        self, workspace_id: int, pipeline_id: int, *, for_update: bool = False
+        self, workspace_id: UUID, pipeline_id: UUID, *, for_update: bool = False
     ) -> PipelineRecord | None:
         stmt = select(PipelineRecord).where(
             PipelineRecord.id == pipeline_id, PipelineRecord.workspace_id == workspace_id
@@ -133,13 +134,13 @@ class TaskRepository:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def pipelines(self, ids: Sequence[int]) -> dict[int, PipelineRecord]:
+    async def pipelines(self, ids: Sequence[UUID]) -> dict[UUID, PipelineRecord]:
         if not ids:
             return {}
         stmt = select(PipelineRecord).where(PipelineRecord.id.in_(set(ids)))
         return {item.id: item for item in await self.db.scalars(stmt)}
 
-    async def selectable_pipelines(self, workspace_id: int) -> list[PipelineRecord]:
+    async def selectable_pipelines(self, workspace_id: UUID) -> list[PipelineRecord]:
         stmt = select(PipelineRecord).where(
             PipelineRecord.workspace_id == workspace_id,
             PipelineRecord.status == "published",
@@ -147,7 +148,7 @@ class TaskRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def snapshot(self, pipeline_id: int, version: int) -> PipelineVersionRecord | None:
+    async def snapshot(self, pipeline_id: UUID, version: int) -> PipelineVersionRecord | None:
         stmt = select(PipelineVersionRecord).where(
             PipelineVersionRecord.pipeline_id == pipeline_id,
             PipelineVersionRecord.version == version,
@@ -156,13 +157,13 @@ class TaskRepository:
 
     # -------------------------------------------------------------- 运行记录
 
-    async def run(self, run_id: int, *, for_update: bool = False) -> PipelineRunRecord | None:
+    async def run(self, run_id: UUID, *, for_update: bool = False) -> PipelineRunRecord | None:
         stmt = select(PipelineRunRecord).where(PipelineRunRecord.id == run_id)
         if for_update:
             stmt = stmt.with_for_update()
         return (await self.db.scalars(stmt)).first()
 
-    async def latest_runs(self, task_ids: Sequence[int]) -> dict[int, PipelineRunRecord]:
+    async def latest_runs(self, task_ids: Sequence[UUID]) -> dict[UUID, PipelineRunRecord]:
         """每个任务最近一次运行（created_at 最大）。"""
         if not task_ids:
             return {}
@@ -184,10 +185,10 @@ class TaskRepository:
             .join(ranked, ranked.c.id == PipelineRunRecord.id)
             .where(ranked.c.rank == 1)
         )
-        return {int(item.task_id): item for item in await self.db.scalars(stmt) if item.task_id}
+        return {item.task_id: item for item in await self.db.scalars(stmt) if item.task_id}
 
     def task_runs(
-        self, workspace_id: int
+        self, workspace_id: UUID
     ) -> Select[tuple[PipelineRunRecord, PipelineTaskRecord, PipelineRecord]]:
         """任务触发的运行（连同任务与流水线）；调用方继续加筛选条件。"""
         return (
@@ -208,7 +209,7 @@ class TaskRepository:
         )).all()
         return [(row[0], row[1], row[2]) for row in rows], total
 
-    async def run_counts(self, workspace_id: int, since: datetime | None) -> tuple[int, int]:
+    async def run_counts(self, workspace_id: UUID, since: datetime | None) -> tuple[int, int]:
         stmt = (
             select(
                 func.count(),
@@ -223,7 +224,7 @@ class TaskRepository:
         row = (await self.db.execute(stmt)).one()
         return int(row[0] or 0), int(row[1] or 0)
 
-    async def run_days(self, workspace_id: int, since: datetime) -> list[tuple[datetime, str]]:
+    async def run_days(self, workspace_id: UUID, since: datetime) -> list[tuple[datetime, str]]:
         stmt = (
             select(PipelineRunRecord.created_at, PipelineRunRecord.status)
             .join(PipelineTaskRecord, PipelineTaskRecord.id == PipelineRunRecord.task_id)

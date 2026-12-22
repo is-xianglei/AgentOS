@@ -1,6 +1,7 @@
 """HTTP 请求的公共依赖：数据库会话、鉴权与按请求装配的应用层入口。"""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -67,7 +68,7 @@ async def get_current_workspace_id(
     credentials: SecurityCredentials,
     current_user: CurrentUser,
     db: DatabaseSession,
-) -> int:
+) -> UUID:
     """解析当前工作区，并实时校验用户仍是有效成员。"""
     if credentials is None:
         raise AgentException.message("缺少认证凭据", status_code=401)
@@ -91,7 +92,7 @@ async def get_current_workspace_id(
     return workspace_id
 
 
-CurrentWorkspaceId = Annotated[int, Depends(get_current_workspace_id)]
+CurrentWorkspaceId = Annotated[UUID, Depends(get_current_workspace_id)]
 
 
 async def get_current_admin_user(

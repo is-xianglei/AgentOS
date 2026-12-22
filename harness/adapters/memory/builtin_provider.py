@@ -1,24 +1,22 @@
-"""内置记忆 Provider：把应用层的记忆端口接到 memory 域的召回与提取任务上。
+"""内置记忆 Provider 负责回合召回、继承与提取。
 
-召回包装 MemoryRecallRunner（按回合冻结召回结果，子代理只读继承），数据库操作一次数据库事务；
-回合写入在回合终态操作的事务里同步登记提取任务（MemoryJobService，SAVEPOINT 隔离失败），提交后就地执行
-（MemoryJobRunner，逐段提交）。memory 域内部的 Worker、Dream、保留清理与管理接口属于内置实现自己的功能，不经过这里；
-提交后只负责唤醒本进程的 Memory Worker（随 lifespan 启动），不管理它的生命周期。
+回合终态事务内用保存点登记提取任务，提交后按配置就地执行或派发给 JetStream。
+就地执行需要重试时交给同一个消费者，提取和整理任务的恢复由记忆域负责。
 """
 
-import asyncio
 import logging
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core import task_queue
 from core.config import settings
 from harness.adapters.models.factory import resolve_scenario_model
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import ModelResolver
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
-from memory.jobs.actions import MemoryJobRunner, wake_memory_worker
-from memory.jobs.service import MemoryJobService
+from memory.jobs.actions import MemoryJobRunner
+from memory.jobs.service import EXTRACT_TOPIC, MemoryJobService
 from memory.recall.actions import MemoryRecallRunner
 from memory.recall.service import FrozenMemory
 
@@ -34,20 +32,15 @@ def _recall(memory: FrozenMemory | None) -> MemoryRecall | None:
 
 
 class BuiltinMemoryProvider(MemoryProvider):
-    """内置记忆实现：召回与继承一次数据库事务，选择器端点经 models 解析；提交后就地执行的提取任务逐段提交。"""
+    """召回使用独立短事务，继承与登记提取任务复用调用方的会话。"""
 
     def __init__(self, models: ModelResolver) -> None:
         self.recall_runner = MemoryRecallRunner(models)
         self.models = models
 
-    async def recall(
-        self,
-        db: AsyncSession,
-        turn: TurnRef,
-    ) -> MemoryRecall | None:
+    async def recall(self, turn: TurnRef) -> MemoryRecall | None:
         """读取或冻结本轮的召回结果：目录进系统指令，正文进本轮用户消息前缀。"""
         memory = await self.recall_runner.get_or_create_context(
-            db,
             turn.workspace_id,
             turn.user_id,
             turn.turn_id,
@@ -98,34 +91,26 @@ class BuiltinMemoryProvider(MemoryProvider):
         return MemoryWriteTicket(turn=turn, ref=str(job.id))
 
     async def after_commit(self, ticket: MemoryWriteTicket) -> None:
-        """回合终态提交后就地执行提取；失败时由持久 Job 和 Memory Worker 接管。
-
-        无论是否就地执行都唤醒本进程的 Worker：未就地执行的提取、就地执行顺带入队的 Dream
-        都要靠它认领，唤醒后不必等轮询间隔。
-        """
+        """复用回合提交回调。优先就地提取，未启用或需重试时才派发给后台。"""
         try:
-            if settings.memory_extraction_inline:
-                await self._extract_inline(ticket)
-        finally:
-            wake_memory_worker()
-
-    async def _extract_inline(self, ticket: MemoryWriteTicket) -> None:
-        job_id = UUID(ticket.ref)
-        logger.info(
-            "开始就地执行Memory提取任务",
-            extra={"job_id": str(job_id)},
-        )
-        try:
-            # 就地执行只认领本回合所属用户的 Job；每段经不属于任何执行的事务提交。
+            job_id = UUID(ticket.ref)
+        except (AttributeError, TypeError, ValueError):
+            logger.exception("记忆提取回执无效，回合 ID=%s", ticket.turn.turn_id)
+            return
+        if settings.memory_extraction_inline:
             scope = (ticket.turn.workspace_id, ticket.turn.user_id)
             if None in scope:
-                raise RuntimeError("就地执行Memory任务缺少可信作用域")
-            runner = MemoryJobRunner(models=self.models, claim_scope=scope)
-            await runner.run_once(job_id=job_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception(
-                "就地执行Memory提取任务失败，等待Memory Worker接管",
-                extra={"job_id": str(job_id)},
-            )
+                logger.error("就地执行记忆任务缺少可信作用域，任务 ID=%s", job_id)
+                return
+            logger.info("开始就地提取记忆，任务 ID=%s", job_id)
+            try:
+                runner = MemoryJobRunner(models=self.models, claim_scope=scope)
+                if await runner.run_job(job_id, "extract") is None:
+                    return
+            except Exception:
+                logger.exception("就地提取记忆失败，交给后台接管，任务 ID=%s", job_id)
+        payload = {"job_id": str(job_id)}
+        try:
+            await task_queue.publish(EXTRACT_TOPIC, payload, f"{EXTRACT_TOPIC}:{job_id}")
+        except task_queue.TaskQueueUnavailable:
+            logger.exception("派发记忆提取失败，等待恢复，任务 ID=%s", job_id)

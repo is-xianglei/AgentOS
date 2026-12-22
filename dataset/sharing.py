@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,7 +37,7 @@ _ACTION = "分享维护"
 class ShareSecretRow:
     """列表回显用：动作层解密 token_encrypted 并用哈希核对。"""
 
-    id: int
+    id: UUID
     token_hash: str
     token_encrypted: str
     permission: str
@@ -48,7 +49,7 @@ class ShareSecretRow:
 
 @dataclass(frozen=True)
 class NewShare:
-    id: int
+    id: UUID
     permission: str
     dataset_name: str
     expires_at: datetime | None
@@ -56,9 +57,9 @@ class NewShare:
 
 @dataclass(frozen=True)
 class ReviewTicket:
-    change_id: int
-    dataset_id: int
-    workspace_id: int
+    change_id: UUID
+    dataset_id: UUID
+    workspace_id: UUID
     base_version_no: int
     edits: dict[str, Any]
 
@@ -67,7 +68,7 @@ class ReviewTicket:
 class PublicContext:
     """公开页读写所需：分享信息、数据集快照、本链接的提交记录与是否有待审批。"""
 
-    share_id: int
+    share_id: UUID
     share: PublicShareInfo
     snapshot: ManualSnapshot
     changes: tuple[ShareChange, ...]
@@ -113,9 +114,9 @@ class DatasetShareService:
 
     async def create(
         self,
-        workspace_id: int,
-        user_id: int,
-        dataset_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        dataset_id: UUID,
         request: CreateShareRequest,
         token_hash: str,
         token_encrypted: str,
@@ -146,7 +147,7 @@ class DatasetShareService:
             expires_at=record.expires_at,
         )
 
-    async def secrets(self, workspace_id: int, user_id: int, dataset_id: int) -> list[ShareSecretRow]:
+    async def secrets(self, workspace_id: UUID, user_id: UUID, dataset_id: UUID) -> list[ShareSecretRow]:
         dataset = await self.datasets.get(workspace_id, dataset_id)
         self.datasets.require_manual(dataset, _ACTION)
         created_by = None if await self.datasets.is_manager(workspace_id, user_id) else user_id
@@ -164,7 +165,7 @@ class DatasetShareService:
             for item in await self.repo.shares(dataset.id, created_by)
         ]
 
-    async def revoke(self, workspace_id: int, user_id: int, share_id: int) -> ShareRevoked:
+    async def revoke(self, workspace_id: UUID, user_id: UUID, share_id: UUID) -> ShareRevoked:
         share = await self.repo.share(share_id, for_update=True)
         dataset = await self.datasets.find(workspace_id, share.dataset_id) if share else None
         if share is None or dataset is None:
@@ -179,9 +180,9 @@ class DatasetShareService:
 
     async def changes(
         self,
-        workspace_id: int,
+        workspace_id: UUID,
         *,
-        dataset_id: int | None,
+        dataset_id: UUID | None,
         status: str | None,
         search: str,
         page: int,
@@ -214,7 +215,7 @@ class DatasetShareService:
         )
 
     async def _pending(
-        self, workspace_id: int, change_id: int, *, for_update: bool = True
+        self, workspace_id: UUID, change_id: UUID, *, for_update: bool = True
     ) -> DatasetShareChangeRecord:
         change = await self.repo.change(change_id, for_update=for_update)
         if change is None or await self.datasets.find(workspace_id, change.dataset_id) is None:
@@ -223,7 +224,7 @@ class DatasetShareService:
             raise dataset_error("conflict", f"该任务已是 {change.status} 状态，不能重复审批")
         return change
 
-    async def review_ticket(self, workspace_id: int, change_id: int) -> ReviewTicket:
+    async def review_ticket(self, workspace_id: UUID, change_id: UUID) -> ReviewTicket:
         # 读取操作走只读事务，不加锁；批准的写入操作里会再锁住复核。
         change = await self._pending(workspace_id, change_id, for_update=False)
         return ReviewTicket(
@@ -234,7 +235,7 @@ class DatasetShareService:
             edits=dict(change.edits or {}),
         )
 
-    async def reject(self, workspace_id: int, user_id: int, change_id: int, comment: str) -> ShareChange:
+    async def reject(self, workspace_id: UUID, user_id: UUID, change_id: UUID, comment: str) -> ShareChange:
         change = await self._pending(workspace_id, change_id)
         change.status = "rejected"
         change.review_comment = comment.strip()
@@ -245,9 +246,9 @@ class DatasetShareService:
 
     async def approve(
         self,
-        workspace_id: int,
-        user_id: int,
-        change_id: int,
+        workspace_id: UUID,
+        user_id: UUID,
+        change_id: UUID,
         comment: str,
         spec: NewDatasetSpec,
         owner: str,
@@ -343,9 +344,9 @@ class DatasetShareService:
 
 async def create_share(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    dataset_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    dataset_id: UUID,
     request: CreateShareRequest,
     token_hash: str,
     token_encrypted: str,
@@ -356,19 +357,19 @@ async def create_share(
 
 
 async def read_share_secrets(
-    db: AsyncSession, workspace_id: int, user_id: int, dataset_id: int
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, dataset_id: UUID
 ) -> list[ShareSecretRow]:
     return await DatasetShareService(db).secrets(workspace_id, user_id, dataset_id)
 
 
-async def revoke_share(db: AsyncSession, workspace_id: int, user_id: int, share_id: int) -> ShareRevoked:
+async def revoke_share(db: AsyncSession, workspace_id: UUID, user_id: UUID, share_id: UUID) -> ShareRevoked:
     return await DatasetShareService(db).revoke(workspace_id, user_id, share_id)
 
 
 async def list_share_changes(
     db: AsyncSession,
-    workspace_id: int,
-    dataset_id: int | None,
+    workspace_id: UUID,
+    dataset_id: UUID | None,
     status: str | None,
     search: str,
     page: int,
@@ -384,21 +385,21 @@ async def list_share_changes(
     )
 
 
-async def read_review_ticket(db: AsyncSession, workspace_id: int, change_id: int) -> ReviewTicket:
+async def read_review_ticket(db: AsyncSession, workspace_id: UUID, change_id: UUID) -> ReviewTicket:
     return await DatasetShareService(db).review_ticket(workspace_id, change_id)
 
 
 async def reject_share_change(
-    db: AsyncSession, workspace_id: int, user_id: int, change_id: int, comment: str
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, change_id: UUID, comment: str
 ) -> ShareChange:
     return await DatasetShareService(db).reject(workspace_id, user_id, change_id, comment)
 
 
 async def approve_share_change(
     db: AsyncSession,
-    workspace_id: int,
-    user_id: int,
-    change_id: int,
+    workspace_id: UUID,
+    user_id: UUID,
+    change_id: UUID,
     comment: str,
     spec: NewDatasetSpec,
     owner: str,
