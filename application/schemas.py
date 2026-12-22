@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from application.build_diagnostics import ApplicationBuildDiagnostic
 from application.definition import ApplicationDefinition
+from session.schemas import SessionResponse
 from user.schemas import UserBrief
 
 ApplicationVisibility = Literal["private", "workspace"]
@@ -34,6 +35,10 @@ class ApplicationCreateRequest(BaseModel):
     ontology_release_ids: ReleaseIds
 
 
+class ApplicationDeleteResult(BaseModel):
+    deleted: bool = Field(description="是否已删除")
+
+
 class ApplicationOntologyBinding(BaseModel):
     ontology_id: UUID
     ontology_name: str
@@ -51,6 +56,7 @@ class ApplicationResponse(BaseModel):
     description: str
     visibility: ApplicationVisibility
     current_version_id: UUID | None
+    current_version_number: str | None = Field(description="当前发布版本号，未发布时为空")
     created_at: datetime
     updated_at: datetime
     can_develop: bool
@@ -60,6 +66,14 @@ class ApplicationResponse(BaseModel):
     version_type: VersionType
     build_id: UUID
     ontology_bindings: list[ApplicationOntologyBinding]
+
+
+class ApplicationSessionGroupResponse(BaseModel):
+    """应用会话侧栏使用的非空应用分组。"""
+
+    application: ApplicationResponse
+    sessions: list[SessionResponse] = Field(min_length=1, description="全部可见的应用会话")
+    session_count: int = Field(ge=1, description="当前用户可见的应用会话数量")
 
 
 class SourceResponse(BaseModel):

@@ -1,0 +1,42 @@
+# 复用宿主机已有的服务。Docker Desktop 需开启 Host networking。
+# 新建独立开发环境时，按 README 叠加 docker-compose.infra.yml。
+name: agentos
+
+x-backend: &backend
+  image: ${COMPOSE_PROJECT_NAME}-backend:local
+  pull_policy: never
+  env_file: .env
+  environment:
+    AGENTOS_TEST_DATABASE_URL: ""
+  network_mode: host
+  init: true
+  restart: unless-stopped
+  # 消费者关停时最多等待在途任务 25 秒，另留时间关闭运行时和连接池。
+  stop_grace_period: 60s
+
+services:
+  api:
+    <<: *backend
+    build: .
+    command: ["python", "main.py"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import http.client, sys;
+          conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=3);
+          conn.request('GET', '/docs');
+          sys.exit(conn.getresponse().status != 200)
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  pipeline-executor:
+    <<: *backend
+    command: ["python", "main.py", "pipeline-executor"]
+    depends_on:
+      api:
+        condition: service_healthy

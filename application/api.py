@@ -23,6 +23,7 @@ from application.schemas import (
     ApplicationBuildResponse,
     ApplicationConfirmRequest,
     ApplicationCreateRequest,
+    ApplicationDeleteResult,
     ApplicationDevelopmentContextRequest,
     ApplicationDevelopRequest,
     ApplicationDraftSaveRequest,
@@ -31,6 +32,7 @@ from application.schemas import (
     ApplicationResponse,
     ApplicationRollbackRequest,
     ApplicationRuntimeResponse,
+    ApplicationSessionGroupResponse,
     ApplicationVersionResponse,
     Page,
     SourceResponse,
@@ -97,6 +99,21 @@ async def list_applications(
 
 
 @router.get(
+    "/session-groups",
+    summary="查询非空应用会话分组",
+    response_model=ApiResponse[list[ApplicationSessionGroupResponse]],
+)
+async def list_application_session_groups(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+) -> dict[str, object]:
+    data = await ApplicationService(db).list_session_groups(workspace_id, current_user.id)
+    return ok(data, request)
+
+
+@router.get(
     "/{application_id}",
     summary="查看应用详情",
     response_model=ApiResponse[ApplicationResponse],
@@ -113,6 +130,24 @@ async def get_application(
         workspace_id, current_user.id, application_id
     )
     return ok(data, request)
+
+
+@router.delete(
+    "/{application_id}",
+    summary="删除应用",
+    response_model=ApiResponse[ApplicationDeleteResult],
+)
+async def delete_application(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+) -> dict[str, object]:
+    await ApplicationService(db).delete_application(
+        workspace_id, current_user.id, application_id
+    )
+    return ok(ApplicationDeleteResult(deleted=True), request)
 
 
 @router.get(

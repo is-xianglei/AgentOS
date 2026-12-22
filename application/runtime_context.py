@@ -42,28 +42,27 @@ async def create_runtime_session(
     user_id: UUID,
     workspace_id: UUID,
     application_id: UUID,
+    version_id: UUID | None = None,
 ) -> SessionResponse:
     from application.runtime_service import ApplicationRuntimeService
 
-    version_id, name = await ApplicationRuntimeService(db).production_target(
-        workspace_id, user_id, application_id
+    target_version_id, _ = await ApplicationRuntimeService(db).production_target(
+        workspace_id, user_id, application_id, version_id
     )
     service = SessionService(db)
     metadata = {
         "application_id": str(application_id),
-        "application_version_id": str(version_id),
+        "application_version_id": str(target_version_id),
         "mode": "production",
     }
-    session = await service.create(
-        title=name, metadata=metadata, user_id=user_id, workspace_id=workspace_id
-    )
+    session = await service.create(metadata=metadata, user_id=user_id, workspace_id=workspace_id)
     await service.bind_context(
         session.id,
         user_id,
         workspace_id,
         kind=APPLICATION_RUNTIME_KIND,
         target_kind=APPLICATION_TARGET_KIND,
-        target_id=version_id,
+        target_id=target_version_id,
         state={},
     )
     return await service.response(session, user_id, workspace_id)

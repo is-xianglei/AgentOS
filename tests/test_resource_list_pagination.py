@@ -11,9 +11,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.schema import CreateTable
 
 from api import deps
 from api.router import api_router
+from application.models import ApplicationRecord, ApplicationVersionRecord
+from application.service import ApplicationService
 from authorization.catalog import Permission
 from authorization.models import RoleRecord
 from authorization.repository import AuthorizationRepository
@@ -74,6 +77,103 @@ def test_resource_lists_share_page_contract(
     page = schemas[data_ref.rsplit("/", 1)[-1]]
     assert set(page["required"]) == {"items", "total", "limit", "offset"}
     assert page["properties"]["items"]["type"] == "array"
+
+
+def test_application_list_keeps_current_release_separate_from_draft(
+    postgres_test_url: URL,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def verify() -> None:
+        engine = create_async_engine(postgres_test_url, connect_args=connect_args(settings))
+        try:
+            async with engine.connect() as connection:
+                await connection.execution_options(schema_translate_map={"application": "pg_temp"})
+                # 只建列表查询涉及的临时表，省略指向其他业务表的外键。
+                for table in (ApplicationRecord.__table__, ApplicationVersionRecord.__table__):
+                    await connection.execute(CreateTable(table, include_foreign_key_constraints=[]))
+                async with AsyncSession(bind=connection) as db:
+                    await check_versions(db)
+        finally:
+            await engine.dispose()
+
+    async def check_versions(db: AsyncSession) -> None:
+        workspace_id, developer_id = uuid4(), uuid4()
+        published_id, unpublished_id, release_id, historical_release_id = (
+            uuid4() for _ in range(4)
+        )
+        draft_ids = {published_id: uuid4(), unpublished_id: uuid4()}
+        for app_id, draft_id in draft_ids.items():
+            application = ApplicationRecord(
+                id=app_id,
+                workspace_id=workspace_id,
+                developer_user_id=developer_id,
+                name="测试应用",
+                visibility="workspace" if app_id == published_id else "private",
+                current_version_id=release_id if app_id == published_id else None,
+            )
+            draft = ApplicationVersionRecord(
+                id=draft_id,
+                application_id=app_id,
+                version_number="2.0.0" if app_id == published_id else None,
+                template_release_id=uuid4(),
+                source_artifact_id=uuid4(),
+            )
+            db.add_all([application, draft])
+        for version_id, number in ((release_id, "1.0.0"), (historical_release_id, "1.1.0")):
+            release = ApplicationVersionRecord(
+                id=version_id,
+                application_id=published_id,
+                version_type="release",
+                version_number=number,
+                template_release_id=uuid4(),
+                source_artifact_id=uuid4(),
+                build_id=uuid4(),
+                published_by_user_id=developer_id,
+                published_at=datetime.now(UTC),
+            )
+            db.add(release)
+        await db.flush()
+
+        service = ApplicationService(db)
+        bindings = {draft_id: [] for draft_id in draft_ids.values()}
+        builds = {draft_id: uuid4() for draft_id in draft_ids.values()}
+        monkeypatch.setattr(service.repo, "bindings", AsyncMock(return_value=bindings))
+        monkeypatch.setattr(service.repo, "latest_builds", AsyncMock(return_value=builds))
+        monkeypatch.setattr(service.ontology, "release_details", AsyncMock(return_value={}))
+        monkeypatch.setattr(UserService, "list_user_briefs_by_ids", AsyncMock(return_value=[]))
+
+        page = await service.list_applications(workspace_id, developer_id)
+        assert page.total == len(page.items) == 2
+        items = {item.id: item for item in page.items}
+        assert items[published_id].current_version_number == "1.0.0"
+        assert items[published_id].version_number == "2.0.0"
+        assert items[unpublished_id].current_version_number is None
+        assert items[unpublished_id].version_number is None
+        for item in page.items:
+            assert item.application_version_id == draft_ids[item.id]
+            assert item.version_type == "draft"
+        detail = await service.get_application(workspace_id, developer_id, published_id)
+        assert detail == items[published_id]
+
+        own_versions = await service.repo.list_visible_session_versions(workspace_id, developer_id)
+        assert {item.version_id for item in own_versions} == {
+            *draft_ids.values(), release_id, historical_release_id,
+        }
+        assert all(item.can_develop for item in own_versions)
+
+        other_versions = await service.repo.list_visible_session_versions(workspace_id, uuid4())
+        assert {item.version_id for item in other_versions} == {release_id, historical_release_id}
+        assert all(item.application_id == published_id for item in other_versions)
+        assert all(not item.can_develop for item in other_versions)
+        assert await service.repo.list_visible_session_versions(uuid4(), developer_id) == []
+
+        rows, total = await service.repo.list_visible(
+            workspace_id, developer_id, None, offset=0, limit=2, application_ids={published_id}
+        )
+        assert total == 1
+        assert [application.id for application, _, _ in rows] == [published_id]
+
+    asyncio.run(verify())
 
 
 def test_role_page_only_embellishes_current_page_and_supports_roles_without_members(

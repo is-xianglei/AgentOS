@@ -1,0 +1,94 @@
+# 仅供独立开发环境叠加使用。显式替换宿主机网络和 .env，避免沿用已有部署的凭据。
+name: agentos-dev
+
+x-backend: &backend
+  network_mode: !reset null
+  env_file: !override [./.env.compose.local]
+  environment:
+    AGENTOS_DATABASE_URL: postgresql+psycopg://agentos:${POSTGRES_PASSWORD:?请设置数据库密码}@postgres:5432/agentos
+    AGENTOS_REDIS_URL: redis://redis:6379/0
+    AGENTOS_NATS_URL: nats://nats:4222
+    AGENTOS_MINIO_ENDPOINT: minio:9000
+    AGENTOS_MINIO_SECURE: "false"
+    AGENTOS_MINIO_ACCESS_KEY: ${AGENTOS_MINIO_ACCESS_KEY:?请设置对象存储用户名}
+    AGENTOS_MINIO_SECRET_KEY: ${AGENTOS_MINIO_SECRET_KEY:?请设置对象存储密码}
+    AGENTOS_JWT_SECRET_KEY: ${AGENTOS_JWT_SECRET_KEY:?请设置 JWT 签名密钥}
+
+x-healthcheck: &healthcheck
+  interval: 5s
+  timeout: 3s
+  retries: 15
+  start_period: 10s
+
+services:
+  api:
+    <<: *backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - sandboxes:/tmp/agentos-sandboxes
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  pipeline-executor:
+    <<: *backend
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agentos
+      POSTGRES_USER: agentos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置数据库密码}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agentos", "-d", "agentos"]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "redis-cli", "ping"]
+
+  nats:
+    image: nats:2.15.3-alpine
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats:/data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+
+  minio:
+    image: ${MINIO_IMAGE:?请指定可用的 MinIO 镜像}
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${AGENTOS_MINIO_ACCESS_KEY:?请设置对象存储用户名}
+      MINIO_ROOT_PASSWORD: ${AGENTOS_MINIO_SECRET_KEY:?请设置对象存储密码}
+    volumes:
+      - minio:/data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "mc", "ready", "local"]
+
+volumes:
+  postgres:
+  redis:
+  nats:
+  minio:
+  sandboxes:

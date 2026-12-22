@@ -16,6 +16,7 @@ from session.models import (
     APPLICATION_DEVELOPMENT_KIND,
     APPLICATION_RUNTIME_KIND,
     APPLICATION_TARGET_KIND,
+    DEFAULT_SESSION_TITLE,
     TURN_ACTIVE_STATUSES,
     SessionContextRecord,
     SessionInputRecord,
@@ -35,8 +36,7 @@ from team.models import (
 )
 from tools.models import ToolCallRecord
 
-# 会话软删除时需一并标记的子表(均以 session_id 关联)。
-# 物理删除靠外键 ON DELETE CASCADE 清理,软删除只改标记,故须在此显式登记。
+# 先于会话行软删除的子表。上下文绑定先锁会话行，故会话上下文在会话行之后更新。
 _SESSION_CHILD_MODELS = (
     SessionMessage,
     SessionInputRecord,
@@ -83,6 +83,25 @@ def _legacy_application_fields() -> tuple[Any, Any]:
         else_=None,
     )
     return version_id, mode
+
+
+def _latest_application_context() -> Select[tuple[SessionContextRecord]]:
+    """按最近的应用绑定确定会话归属，当前绑定优先于历史绑定。"""
+    return (
+        select(SessionContextRecord)
+        .where(
+            SessionContextRecord.session_id == SessionRecord.id,
+            SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
+            SessionContextRecord.is_deleted.is_(False),
+        )
+        .order_by(
+            (SessionContextRecord.status == "active").desc(),
+            SessionContextRecord.updated_at.desc(),
+            SessionContextRecord.id.desc(),
+        )
+        .limit(1)
+        .correlate(SessionRecord)
+    )
 
 
 class SessionRepository:
@@ -183,41 +202,18 @@ class SessionRepository:
         *,
         application_version_ids: Collection[UUID],
         context_kind: str | None = None,
+        development_target_ids: Collection[UUID] | None = None,
         department_scope_ids: list[UUID],
         group_ids: list[UUID],
     ) -> list[tuple[SessionRecord, str | None, str | None, UUID, str]]:
         """按当前或最后关联的应用上下文查询可读会话。"""
-        # 按最近的应用绑定确定归属，切换后会话只显示在最近关联的应用下。
-        context_target_id = (
-            select(SessionContextRecord.target_id)
-            .where(
-                SessionContextRecord.session_id == SessionRecord.id,
-                SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
-                SessionContextRecord.is_deleted.is_(False),
-            )
-            .order_by(
-                (SessionContextRecord.status == "active").desc(),
-                SessionContextRecord.updated_at.desc(),
-                SessionContextRecord.id.desc(),
-            )
-            .limit(1)
-            .scalar_subquery()
-        )
-        context_kind_value = (
-            select(SessionContextRecord.kind)
-            .where(
-                SessionContextRecord.session_id == SessionRecord.id,
-                SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
-                SessionContextRecord.is_deleted.is_(False),
-            )
-            .order_by(
-                (SessionContextRecord.status == "active").desc(),
-                SessionContextRecord.updated_at.desc(),
-                SessionContextRecord.id.desc(),
-            )
-            .limit(1)
-            .scalar_subquery()
-        )
+        latest_context = _latest_application_context()
+        context_target_id = latest_context.with_only_columns(
+            SessionContextRecord.target_id
+        ).scalar_subquery()
+        context_kind_value = latest_context.with_only_columns(
+            SessionContextRecord.kind
+        ).scalar_subquery()
         legacy_version_id, legacy_kind = _legacy_application_fields()
         app_version_id = func.coalesce(context_target_id, legacy_version_id).label(
             "application_version_id"
@@ -235,7 +231,38 @@ class SessionRepository:
         )
         if context_kind is not None:
             stmt = stmt.where(app_kind == context_kind)
+        if development_target_ids is not None:
+            stmt = stmt.where(
+                or_(
+                    app_kind == APPLICATION_RUNTIME_KIND,
+                    app_version_id.in_(development_target_ids),
+                )
+            )
         return [(row[0], row[1], row[2], row[3], row[4]) for row in await self.db.execute(stmt)]
+
+    async def list_application_development_session_ids(
+        self, workspace_id: UUID, version_id: UUID
+    ) -> list[UUID]:
+        """按最近的应用绑定归属查询指定草稿的开发会话。"""
+        latest_context = _latest_application_context()
+        latest_context_id = latest_context.with_only_columns(
+            SessionContextRecord.id
+        ).scalar_subquery()
+        # 元数据供旧会话展示使用。只有真实的开发上下文绑定可以触发删除。
+        stmt = (
+            select(SessionRecord.id)
+            .join(SessionContextRecord, SessionContextRecord.session_id == SessionRecord.id)
+            .where(
+                SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
+                SessionContextRecord.target_id == version_id,
+                SessionContextRecord.kind == APPLICATION_DEVELOPMENT_KIND,
+                SessionContextRecord.is_deleted.is_(False),
+                SessionContextRecord.id == latest_context_id,
+                SessionRecord.workspace_id == workspace_id,
+                SessionRecord.is_deleted.is_(False),
+            )
+        )
+        return list(await self.db.scalars(stmt))
 
     def _accessible_query(
         self,
@@ -345,6 +372,14 @@ class SessionRepository:
         result = await self.db.execute(
             update(SessionRecord)
             .where(SessionRecord.id.in_(ids), SessionRecord.is_deleted.is_(False))
+            .values(is_deleted=True, deleted_at=now)
+        )
+        await self.db.execute(
+            update(SessionContextRecord)
+            .where(
+                SessionContextRecord.session_id.in_(ids),
+                SessionContextRecord.is_deleted.is_(False),
+            )
             .values(is_deleted=True, deleted_at=now)
         )
         await self.db.flush()
@@ -877,6 +912,46 @@ class SessionRepository:
             record.consumed_turn_id = turn_id
             record.consumed_message_id = message_id
         await self.db.flush()
+
+    async def set_first_application_title(
+        self, session_id: UUID, message_id: UUID, title: str
+    ) -> None:
+        """首批用户发言入史后更新应用会话的默认标题，保留用户并发修改的标题。"""
+        app_context = (
+            select(SessionContextRecord.id)
+            .where(
+                SessionContextRecord.session_id == session_id,
+                SessionContextRecord.target_kind == APPLICATION_TARGET_KIND,
+                SessionContextRecord.kind.in_(
+                    (APPLICATION_DEVELOPMENT_KIND, APPLICATION_RUNTIME_KIND)
+                ),
+                SessionContextRecord.is_deleted.is_(False),
+            )
+            .exists()
+        )
+        previous_input = (
+            select(SessionInputRecord.id)
+            .where(
+                SessionInputRecord.session_id == session_id,
+                SessionInputRecord.consumed_at.is_not(None),
+                SessionInputRecord.consumed_message_id.is_distinct_from(message_id),
+                SessionInputRecord.is_deleted.is_(False),
+            )
+            .exists()
+        )
+        stmt = (
+            update(SessionRecord)
+            .where(
+                SessionRecord.id == session_id,
+                SessionRecord.title == DEFAULT_SESSION_TITLE,
+                SessionRecord.is_deleted.is_(False),
+                app_context,
+                ~previous_input,
+            )
+            .values(title=title)
+            .execution_options(synchronize_session="fetch")
+        )
+        await self.db.execute(stmt)
 
     async def team_turns_since_user(self, session_id: UUID) -> int:
         """最近一次用户发言之后新建的 origin=team 轮次数（§8.4）。
