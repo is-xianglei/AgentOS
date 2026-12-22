@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
+from core.errors import AgentException
+from database.integrity import unique_conflicts, violated_constraint
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.models import (
@@ -106,6 +108,17 @@ def revision_of(version: OntologyVersionRecord) -> str:
 
 def filter_layout(layout: Mapping[str, Any] | None) -> dict[str, Any]:
     return {key: value for key, value in (layout or {}).items() if _LAYOUT_KEY.match(str(key))}
+
+
+def _domain_conflicts() -> dict[str, AgentException]:
+    return {
+        "uq_ontology_domains_active_workspace_name": ontology_error(
+            "domain_name_conflict", details={"field": "name"}
+        ),
+        "uq_ontology_domains_active_workspace_code": ontology_error(
+            "domain_code_conflict", details={"field": "code"}
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -347,11 +360,35 @@ class OntologyService:
         try:
             async with self.db.begin_nested():
                 return await self.repo.create_domain(workspace_id, name, actor_user_id)
-        except IntegrityError:
+        except IntegrityError as exc:
+            if violated_constraint(exc) != "uq_ontology_domains_active_workspace_name":
+                raise
             existing = await self.repo.find_domain(workspace_id, name, for_share=True)
             if existing is None:
                 raise
             return existing
+
+    async def resolve_domain_reference(
+        self,
+        workspace_id: UUID,
+        *,
+        domain_name: str | None,
+        domain_id: UUID | None,
+        actor_user_id: UUID | None,
+    ) -> OntologyDomainRecord:
+        """按 ID 绑定领域，按名称兼容旧客户端；ID 绑定时不自动创建。"""
+        if domain_id is not None:
+            domain = await self.repo.get_domain(workspace_id, domain_id, for_share=True)
+            if domain is None:
+                raise ontology_error("domain_not_found")
+            if domain_name is not None and domain_name.strip() != domain.name:
+                raise ontology_error(
+                    "validation_failed",
+                    "领域名称与领域 ID 指向的领域不一致",
+                    {"field": "domain_id"},
+                )
+            return domain
+        return await self.resolve_domain(workspace_id, domain_name or DEFAULT_DOMAIN, actor_user_id)
 
     async def domain_items(self, domains: Sequence[OntologyDomainRecord]) -> list[OntologyDomainItem]:
         names = await self.user_names([item.created_by_user_id for item in domains])
@@ -360,6 +397,7 @@ class OntologyService:
             OntologyDomainItem(
                 id=item.id,
                 name=item.name,
+                code=item.code,
                 description=item.description,
                 ontology_count=counts.get(item.id, 0),
                 created_by=names.get(item.created_by_user_id, "")
@@ -384,42 +422,36 @@ class OntologyService:
             raise ontology_error("domain_not_found")
         return domain
 
-    async def _flush_domain(self, name: str) -> None:
-        """同名由部分唯一索引兜底：先查重给出友好提示，并发撞名时在 SAVEPOINT 里转成同一个错误码。"""
-        try:
-            async with self.db.begin_nested():
-                await self.db.flush()
-        except IntegrityError as exc:
-            raise ontology_error("domain_name_conflict", f"领域「{name}」已存在") from exc
-
     async def create_domain(
         self, workspace_id: UUID, actor_user_id: UUID, payload: OntologyDomainCreateRequest
     ) -> OntologyDomainRecord:
-        if await self.repo.find_domain(workspace_id, payload.name) is not None:
-            raise ontology_error("domain_name_conflict", f"领域「{payload.name}」已存在")
-        record = OntologyDomainRecord(
-            workspace_id=workspace_id,
-            name=payload.name,
-            description=payload.description,
-            created_by_user_id=actor_user_id,
-        )
-        self.db.add(record)
-        await self._flush_domain(payload.name)
-        return record
+        with unique_conflicts(_domain_conflicts()):
+            async with self.db.begin_nested():
+                return await self.repo.create_domain(
+                    workspace_id,
+                    payload.name,
+                    actor_user_id,
+                    description=payload.description,
+                    code=payload.code,
+                )
 
     async def update_domain(
         self, workspace_id: UUID, domain_id: UUID, payload: OntologyDomainUpdateRequest
     ) -> OntologyDomainRecord:
         """改名只改领域这一行：本体经 domain_id 引用，列表与详情读出时自然换成新名称。"""
         record = await self._require_domain(workspace_id, domain_id, for_update=True)
-        if payload.name is not None and payload.name != record.name:
-            existing = await self.repo.find_domain(workspace_id, payload.name)
-            if existing is not None and existing.id != record.id:
-                raise ontology_error("domain_name_conflict", f"领域「{payload.name}」已存在")
-            record.name = payload.name
-        if payload.description is not None:
-            record.description = payload.description
-        await self._flush_domain(record.name)
+        with unique_conflicts(_domain_conflicts()):
+            async with self.db.begin_nested():
+                if payload.name is not None:
+                    record.name = payload.name
+                if "code" in payload.model_fields_set:
+                    record.code = payload.code
+                if payload.description is not None:
+                    record.description = payload.description
+                await self.db.flush()
+                # ``updated_at`` 由数据库的 onupdate 生成。显式刷新，避免异步会话在
+                # 组装响应时因访问过期属性触发隐式 IO。
+                await self.db.refresh(record, attribute_names=["created_at", "updated_at"])
         return record
 
     async def delete_domain(self, workspace_id: UUID, domain_id: UUID) -> None:
@@ -459,6 +491,7 @@ class OntologyService:
                 OntologyListItem(
                     id=record.id,
                     name=record.name,
+                    domain_id=record.domain_id,
                     domain=domains.get(record.domain_id, ""),
                     description=record.description,
                     icon=record.icon,
@@ -470,6 +503,7 @@ class OntologyService:
                     entity_count=int(stats.get("object_types", 0)),
                     relation_count=int(stats.get("link_types", 0)),
                     action_count=int(stats.get("actions", 0)),
+                    function_count=int(stats.get("functions", 0)),
                     sentinel_count=int(stats.get("sentinels", 0)),
                     projection_status=record.projection_status,
                     created_by=names.get(record.created_by_user_id, "")
@@ -489,16 +523,22 @@ class OntologyService:
         domain: str | None,
         page: int,
         page_size: int,
+        description: str | None = None,
+        keyword: str | None = None,
+        domain_id: UUID | None = None,
     ) -> OntologyPage:
-        domain_id: UUID | None = None
+        if domain_id is not None and await self.repo.get_domain(workspace_id, domain_id) is None:
+            return OntologyPage(items=[], total=0, page=page, page_size=page_size)
         if domain:
             found = await self.repo.find_domain(workspace_id, domain)
-            if found is None:
+            if found is None or (domain_id is not None and found.id != domain_id):
                 return OntologyPage(items=[], total=0, page=page, page_size=page_size)
             domain_id = found.id
         records, total = await self.repo.list_page(
             workspace_id,
             name=(name or "").strip() or None,
+            description=(description or "").strip() or None,
+            keyword=(keyword or "").strip() or None,
             domain_id=domain_id,
             offset=(page - 1) * page_size,
             limit=page_size,
@@ -516,14 +556,20 @@ class OntologyService:
         actor_user_id: UUID,
         *,
         name: str,
-        domain: str,
+        domain: str | None,
+        domain_id: UUID | None,
         description: str,
         icon: str | None,
         build_mode: str,
     ) -> OntologyRecord:
         if await self.repo.name_taken(workspace_id, name):
             raise ontology_error("ontology_name_conflict", f"本体名称「{name}」已存在")
-        domain_record = await self.resolve_domain(workspace_id, domain, actor_user_id)
+        domain_record = await self.resolve_domain_reference(
+            workspace_id,
+            domain_name=domain,
+            domain_id=domain_id,
+            actor_user_id=actor_user_id,
+        )
         record = OntologyRecord(
             workspace_id=workspace_id,
             domain_id=domain_record.id,
@@ -589,6 +635,7 @@ class OntologyService:
             actor_user_id,
             name=payload.name,
             domain=payload.domain,
+            domain_id=payload.domain_id,
             description=payload.description.strip(),
             icon=payload.icon,
             build_mode=payload.build_mode,
@@ -619,8 +666,13 @@ class OntologyService:
             if await self.repo.name_taken(workspace_id, name, except_id=record.id):
                 raise ontology_error("ontology_name_conflict", f"本体名称「{name}」已存在")
             record.name = name
-        if fields.get("domain"):
-            domain = await self.resolve_domain(workspace_id, fields["domain"], actor_user_id)
+        if fields.get("domain") or fields.get("domain_id") is not None:
+            domain = await self.resolve_domain_reference(
+                workspace_id,
+                domain_name=fields.get("domain"),
+                domain_id=fields.get("domain_id"),
+                actor_user_id=actor_user_id,
+            )
             record.domain_id = domain.id
         if "description" in fields and fields["description"] is not None:
             record.description = fields["description"]
@@ -638,6 +690,9 @@ class OntologyService:
         try:
             async with self.db.begin_nested():
                 await self.db.flush()
+                # 数据库生成的更新时间可能使 ORM 属性失效，显式刷新避免异步响应组装
+                # 触发隐式查询。
+                await self.db.refresh(record, attribute_names=["created_at", "updated_at"])
         except IntegrityError as exc:
             raise ontology_error("ontology_name_conflict") from exc
         return record
@@ -723,6 +778,7 @@ class OntologyService:
             actor_user_id,
             name=name,
             domain=str(meta.get("domain") or DEFAULT_DOMAIN)[:64],
+            domain_id=None,
             description=str(meta.get("description") or ""),
             icon=str(meta["icon"])[:64] if meta.get("icon") else None,
             build_mode="import",
@@ -738,9 +794,14 @@ class OntologyService:
         )
         return record, version
 
-    async def export_package(self, workspace_id: UUID, ontology_id: UUID) -> OntologyExportPackage:
+    async def export_package(
+        self, workspace_id: UUID, ontology_id: UUID, *, version_id: UUID | None = None
+    ) -> OntologyExportPackage:
         record = await self.get_ontology(workspace_id, ontology_id)
-        version = await self.effective_version(record)
+        if version_id is None:
+            version = await self.effective_version(record)
+        else:
+            version = await self.get_version(record, version_id)
         snapshot = snap.normalize_snapshot(version.snapshot if version is not None else None)
         for collection in ("object_types", "link_types"):
             for element in snapshot[collection]:
@@ -929,12 +990,22 @@ async def list_ontologies(
     db: AsyncSession,
     workspace_id: UUID,
     name: str | None,
+    description: str | None,
+    keyword: str | None,
     domain: str | None,
+    domain_id: UUID | None,
     page: int,
     page_size: int,
 ) -> OntologyPage:
     return await OntologyService(db).list_page(
-        workspace_id, name=name, domain=domain, page=page, page_size=page_size
+        workspace_id,
+        name=name,
+        description=description,
+        keyword=keyword,
+        domain=domain,
+        domain_id=domain_id,
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -1016,8 +1087,10 @@ async def import_ontology(
     )
 
 
-async def export_ontology(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> OntologyExportPackage:
-    return await OntologyService(db).export_package(workspace_id, ontology_id)
+async def export_ontology(
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, *, version_id: UUID | None = None
+) -> OntologyExportPackage:
+    return await OntologyService(db).export_package(workspace_id, ontology_id, version_id=version_id)
 
 
 async def read_version_tree(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> VersionTree:

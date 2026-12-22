@@ -65,6 +65,7 @@ async def begin_apply(
     mapping_id: str,
     *,
     expected: AutoApplyTarget | None = None,
+    expected_release_id: UUID | None = None,
 ) -> ApplyTicket | None:
     ontologies = OntologyService(db)
     runtime = OntologyRuntimeRepository(db)
@@ -80,6 +81,16 @@ async def begin_apply(
             or ontology.current_release_id != expected.release_id
         ):
             return None
+    # 从旧发布页面提交的手动灌入必须在修改映射状态前拒绝。
+    if expected_release_id is not None and ontology.current_release_id != expected_release_id:
+        raise ontology_error(
+            "release_context_changed",
+            "当前发布版本已变化，请刷新数据映射后重新灌入",
+            {
+                "expected_release_id": expected_release_id,
+                "current_release_id": ontology.current_release_id,
+            },
+        )
     release = await ontologies.require_release(ontology)
     if ontology.projection_status != "ready":
         raise ontology_error("ontology_projection_not_ready")

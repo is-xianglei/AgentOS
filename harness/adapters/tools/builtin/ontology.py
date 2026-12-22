@@ -55,7 +55,10 @@ def _resolve(items: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
 
 # ---------------------------------------------------------------------------
 class OntologyListInput(BaseModel):
-    name: str | None = Field(default=None, description="按名称模糊过滤")
+    name: str | None = Field(
+        default=None,
+        description="本体名称的全部或一部分，用于在当前工作区模糊搜索。结果按创建时间倒序，最多 100 条。",
+    )
 
 
 class OntologyListTool(PydanticTool):
@@ -218,12 +221,12 @@ class OntologyQueryTool(PydanticTool):
         runtime = OntologyRuntimeService(ctx.require_db())
         ontology = await runtime.ontologies.get_ontology(workspace_id, args.ontology_id)
         release = await runtime.ontologies.require_release(ontology)
-        data = snap.normalize_snapshot(release.snapshot)
         if args.instance_id:
-            payload = await runtime.instance_detail(ontology, args.instance_id)
+            payload = await runtime.instance_detail(ontology, release, args.instance_id)
             if payload is None:
                 raise AgentException.message(f"实例 {args.instance_id} 不存在")
             return json.dumps(payload, ensure_ascii=False, default=str)
+        data = snap.normalize_snapshot(release.snapshot)
         resolved = _resolve(data["object_types"], args.object_type or "")
         if resolved is None:
             raise AgentException.message(

@@ -74,17 +74,39 @@ class ApplicationCatalogTool(PydanticTool):
 class ApplicationOntologyReleasesInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(default=None, description="按名称查找本体")
-    ontology_id: UUID | None = Field(default=None, description="列出指定本体的发布版")
-    ontology_release_id: UUID | None = Field(default=None, description="读取指定发布版的结构")
-    page: int = Field(default=1, ge=1, le=2**31 - 1)
+    name: str | None = Field(
+        default=None,
+        description="本体名称的全部或一部分，用于模糊搜索。仅在两个 ID 都省略时生效。",
+    )
+    ontology_id: UUID | None = Field(
+        default=None,
+        description=(
+            "本体的 UUID，可从本体列表的 items[].id 获取。"
+            "单独传入时列出该本体的已发布版本；同时传入发布版 ID 时校验版本归属。"
+        ),
+    )
+    ontology_release_id: UUID | None = Field(
+        default=None,
+        description=(
+            "发布版本的 UUID，可从本体列表的 items[].current_release_id 或版本列表的 "
+            "ontology_release_id 获取。传入后读取该发布版的对象字段、关系和动作参数。"
+        ),
+    )
+    page: int = Field(
+        default=1,
+        ge=1,
+        le=2**31 - 1,
+        description="本体列表页码，从 1 开始，每页 50 条。仅在两个 ID 都省略时生效。",
+    )
 
 
 class ApplicationOntologyReleasesTool(PydanticTool):
     name = "application_ontology_releases"
     description = (
-        "创建或修改应用前查找本体及当前发布版。传 ontology_id 查看历史发布版，"
-        "传 ontology_release_id 查看对象字段、关系方向及动作参数。"
+        "创建或修改应用前查询当前工作区的本体和发布版本。"
+        "两个 ID 都省略时列出本体和当前发布版，传 name 可按名称缩小范围。"
+        "传 ontology_id 列出该本体的所有已发布版本，"
+        "传 ontology_release_id 读取指定发布版的对象字段、关系方向及动作参数。"
     )
     input_model = ApplicationOntologyReleasesInput
     policy = tool_policy(

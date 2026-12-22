@@ -237,7 +237,8 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
     "ontology_runtime.api": {
         Permission.ONTOLOGY_READ: {
             "overview", "runtime_summary", "catalog", "list_objects", "list_links",
-            "instance_stats", "instance_facts", "instance_as_of", "pending_actions", "autonomy",
+            "instance_stats", "instance_detail", "instance_facts", "instance_as_of",
+            "pending_actions", "autonomy",
             "sentinels", "object_set_aggregates", "sentinel_notifications",
             "sentinel_firings", "recent_facts", "action_logs", "graph",
             "graph_neighbors", "graph_path", "graph_degree", "graph_top_nodes", "graph_ask",

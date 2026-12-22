@@ -306,14 +306,18 @@ async def session_detail(
     records = await _questions(db, context.id)
     questions = [_question_item(item) for item in records]
     readiness = gate_ops.evaluate_gates(canvas, [item.model_dump(mode="json") for item in questions])
-    # 目标被删除或已发布时仍能读历史画布，但明确标成只读，不让后续写入。
+    # 共享读取、已归档会话和已发布版本仍可查看历史画布。
     editable = False
-    try:
-        ontology = await OntologyService(db).get_ontology(workspace_id, ontology_id)
-        version = await OntologyService(db).get_version(ontology, state.version_id)
-        editable = version.node_kind == "draft" and version.lifecycle_status == "editing"
-    except AgentException:
-        editable = False
+    if session.user_id == user_id and session.lifecycle != "archived" and context.status == "active":
+        try:
+            await _resolve_target(db, context, user_id, workspace_id)
+        except AgentException as exc:
+            if exc.error_code not in {
+                "ontology_not_found", "version_not_found", "exploration_target_not_editable",
+            }:
+                raise
+        else:
+            editable = True
     return ExplorationSessionDetail(
         session_id=session.id,
         title=session.title,
@@ -403,13 +407,11 @@ async def resolve_question(
     question_id: UUID,
     answer: str,
 ) -> QuestionItem:
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _latest_context(db, session_id)
-    if context is None or _state(context).ontology_id != ontology_id:
-        raise ontology_error(
-            "exploration_context_not_found", details={"session_id": session_id}
-        )
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
     await db.refresh(context, with_for_update={"key_share": True})
+    await _resolve_target(db, context, user_id, workspace_id)
     record = (await db.scalars(
         select(OntologyExplorationQuestionRecord).where(
             OntologyExplorationQuestionRecord.id == question_id,
@@ -944,8 +946,16 @@ async def _document_context(
     db: AsyncSession, workspace_id: UUID, user_id: UUID, ontology_id: UUID, session_id: UUID
 ) -> SessionContextRecord:
     await SessionService(db).require_read_access(session_id, user_id, workspace_id)
-    context = await _latest_context(db, session_id)
-    if context is None or context.kind != EXPLORATION_KIND:
+    return await _session_exploration_context(db, ontology_id, session_id)
+
+
+async def _session_exploration_context(
+    db: AsyncSession, ontology_id: UUID, session_id: UUID, *, active_only: bool = False
+) -> SessionContextRecord:
+    context = (
+        await active_context(db, session_id) if active_only else await _latest_context(db, session_id)
+    )
+    if context is None or context.kind != EXPLORATION_KIND or context.target_kind != TARGET_KIND:
         raise ontology_error(
             "exploration_context_not_found", details={"session_id": session_id}
         )
@@ -958,6 +968,15 @@ async def _document_context(
     return context
 
 
+async def _writable_exploration_context(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, ontology_id: UUID, session_id: UUID
+) -> SessionContextRecord:
+    session = await SessionService(db).require_write_access(session_id, user_id, workspace_id)
+    if session.lifecycle == "archived":
+        raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
+    return await _session_exploration_context(db, ontology_id, session_id, active_only=True)
+
+
 async def generate_session_document(
     db: AsyncSession,
     workspace_id: UUID,
@@ -967,8 +986,10 @@ async def generate_session_document(
     title: str | None = None,
     force: bool = False,
 ) -> ExplorationDocumentItem:
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _document_context(db, workspace_id, user_id, ontology_id, session_id)
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
+    await _resolve_target(db, context, user_id, workspace_id)
     return await generate_document(db, context, user_id, title, force)
 
 
@@ -1322,8 +1343,9 @@ async def generate_session_draft(
     session_id: UUID,
     document_id: UUID | None = None,
 ) -> "ExplorationDraftItem":
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
     return await generate_draft(db, context, user_id, document_id, workspace_id=workspace_id)
 
 
@@ -1359,8 +1381,9 @@ async def apply_session_draft(
     draft_id: UUID,
     selected_ids: list[str] | None = None,
 ) -> "ExplorationDraftItem":
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
     return await apply_draft(db, context, user_id, workspace_id, draft_id, selected_ids)
 
 

@@ -201,10 +201,16 @@ async def apply_mapping(
     actor: UUID | None,
     *,
     expected: apply_scripts.AutoApplyTarget | None = None,
+    expected_release_id: UUID | None = None,
 ) -> dict[str, Any] | None:
     """同步灌入并返回本轮评估结果。过期或已处理的自动灌入消息直接跳过。"""
     ticket = await apply_scripts.begin_apply(
-        db, workspace_id, ontology_id, mapping_id, expected=expected
+        db,
+        workspace_id,
+        ontology_id,
+        mapping_id,
+        expected=expected,
+        expected_release_id=expected_release_id,
     )
     if ticket is None:
         return None

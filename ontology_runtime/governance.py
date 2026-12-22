@@ -14,6 +14,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
+from core.responses import PageResponse
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.expression import ExpressionError, evaluate
@@ -96,7 +97,7 @@ class GovernanceService:
     # -------------------------------------------------------------- 统计
 
     async def _days(
-        self, ontology: OntologyRecord, release: OntologyVersionRecord, days: list[str]
+        self, ontology: OntologyRecord, release: OntologyVersionRecord, days: list[str], now: datetime
     ) -> list[dict[str, Any]]:
         start = datetime.fromisoformat(days[0]).replace(tzinfo=UTC)
         end = datetime.fromisoformat(days[-1]).replace(tzinfo=UTC) + timedelta(days=1)
@@ -105,6 +106,8 @@ class GovernanceService:
                 "date": day,
                 "firings": {"fired": 0, "error": 0},
                 "action_runs": {"success": 0, "failed": 0},
+                "pending_approvals": 0,
+                "decisions": {"approved": 0, "rejected": 0, "total": 0, "approval_rate": None},
             }
             for day in days
         }
@@ -124,6 +127,27 @@ class GovernanceService:
                 bucket["action_runs"]["success"] += count
             elif status == "failed":
                 bucket["action_runs"]["failed"] += count
+        approval_end = min(end, now)
+        opened: dict[str, int] = {}
+        if start < approval_end:
+            for day, event, count in await self.repo.approval_days(
+                ontology.id, release.id, start, approval_end
+            ):
+                if event == "opened":
+                    opened[day] = count
+                else:
+                    buckets[day]["decisions"][event] = count
+        pending = 0
+        today = now.date().isoformat()
+        for day, bucket in buckets.items():
+            if day > today:
+                break
+            decisions = bucket["decisions"]
+            total = decisions["approved"] + decisions["rejected"]
+            decisions["total"] = total
+            decisions["approval_rate"] = decisions["approved"] / total if total else None
+            pending += opened.get(day, 0) - total
+            bucket["pending_approvals"] = pending
         return [buckets[day] for day in days]
 
     async def runtime_summary(
@@ -140,7 +164,7 @@ class GovernanceService:
         return {
             "start": start.isoformat(),
             "end": end.isoformat(),
-            "days": await self._days(ontology, release, days),
+            "days": await self._days(ontology, release, days, utc_now()),
         }
 
     async def overview(self, workspace_id: UUID, ontology_id: UUID) -> dict[str, Any]:
@@ -163,16 +187,13 @@ class GovernanceService:
             if (item.get("field_mapping") or {}).get("__auto_apply_on_review__")
             or (item.get("field_mapping") or {}).get("__auto_apply_on_version__")
         )
-        today = utc_now().date()
+        now = utc_now()
+        today = now.date()
         days = [(today - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
-        daily = await self._days(ontology, release, days)
-        pending = len(
-            await self.repo.action_logs(
-                ontology.id, release_id=release.id, status="pending", limit=10_000
-            )
-        )
-        decided = await self.repo.decided_logs(ontology.id, release.id, 10_000)
-        recent = decided[:20]
+        daily = await self._days(ontology, release, days, now)
+        pending = daily[-1]["pending_approvals"]
+        decided = await self.repo.decision_counts(ontology.id, release.id)
+        recent = await self.repo.decided_logs(ontology.id, release.id, 20)
         approved_recent = sum(1 for item in recent if item.status == "approved")
         facts = await self.repo.fact_counts(ontology.id, release.id, release.published_at)
         fired = sum(day["firings"]["fired"] for day in daily)
@@ -336,9 +357,9 @@ class GovernanceService:
             "runtime": {
                 "pending_approvals": pending,
                 "decisions": {
-                    "total": len(decided),
-                    "approved": sum(1 for item in decided if item.status == "approved"),
-                    "rejected": sum(1 for item in decided if item.status == "rejected"),
+                    "total": sum(decided.values()),
+                    "approved": decided.get("approved", 0),
+                    "rejected": decided.get("rejected", 0),
                     "recent_approval_rate": approved_recent / len(recent) if recent else None,
                 },
                 "firings_7d": {"total": fired + errored, "fired": fired, "error": errored},
@@ -537,14 +558,43 @@ class GovernanceService:
             result.append(view)
         return result
 
-    async def logs(self, workspace_id: UUID, ontology_id: UUID, limit: int) -> list[dict[str, Any]]:
+    async def logs(
+        self,
+        workspace_id: UUID,
+        ontology_id: UUID,
+        limit: int,
+        *,
+        release_id: UUID | None = None,
+        action_id: str | None = None,
+        status: str | None = None,
+        offset: int | None = None,
+    ) -> list[dict[str, Any]] | PageResponse[dict[str, Any]]:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
-        release = await self.ontologies.current_release(ontology)
-        logs = await self.repo.action_logs(ontology.id, limit=limit)
+        if release_id is None:
+            release = await self.ontologies.current_release(ontology)
+        else:
+            release = await self.ontologies.require_release(ontology, release_id)
+        paged = any(value is not None for value in (release_id, action_id, status, offset))
+        total = 0
+        if paged:
+            logs, total = await self.repo.action_logs_page(
+                ontology.id,
+                release_id=release_id,
+                action_id=action_id,
+                status=status,
+                offset=offset or 0,
+                limit=limit,
+            )
+        else:
+            logs = await self.repo.action_logs(ontology.id, limit=limit)
         if release is None:
             names = await self.ontologies.user_names([item.actor_user_id for item in logs])
-            return [log_view(item, names=names, release_numbers={}) for item in logs]
-        return await self._log_views(ontology, release, logs)
+            items = [log_view(item, names=names, release_numbers={}) for item in logs]
+        else:
+            items = await self._log_views(ontology, release, logs)
+        if paged:
+            return PageResponse(items=items, total=total, offset=offset or 0, limit=limit)
+        return items
 
     async def pending(
         self, workspace_id: UUID, ontology_id: UUID, release_id: UUID | None
@@ -1176,9 +1226,25 @@ async def read_recent_facts(
 
 
 async def read_action_logs(
-    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, limit: int
-) -> list[dict[str, Any]]:
-    return await GovernanceService(db).logs(workspace_id, ontology_id, limit)
+    db: AsyncSession,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    limit: int,
+    *,
+    release_id: UUID | None = None,
+    action_id: str | None = None,
+    status: str | None = None,
+    offset: int | None = None,
+) -> list[dict[str, Any]] | PageResponse[dict[str, Any]]:
+    return await GovernanceService(db).logs(
+        workspace_id,
+        ontology_id,
+        limit,
+        release_id=release_id,
+        action_id=action_id,
+        status=status,
+        offset=offset,
+    )
 
 
 async def read_pending_actions(

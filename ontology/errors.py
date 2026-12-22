@@ -24,6 +24,7 @@ ERRORS: dict[str, tuple[int, str]] = {
     "ontology_permission_denied": (403, "需要工作区管理员权限"),
     "ontology_name_conflict": (409, "工作区内已有同名本体"),
     "domain_name_conflict": (409, "工作区内已有同名领域"),
+    "domain_code_conflict": (409, "工作区内已有同编码领域"),
     "domain_in_use": (409, "领域仍被本体使用"),
     "conflict": (409, "草稿已被其他人修改，请刷新后再保存"),
     "version_not_deletable": (409, "只能删除没有下级分支、也没有运行中试跑的草稿"),

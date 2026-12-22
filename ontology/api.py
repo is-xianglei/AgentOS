@@ -63,17 +63,28 @@ async def list_ontologies(
     request: Request,
     workspace_id: CurrentWorkspaceId,
     name: str | None = Query(default=None, max_length=128),
-    domain: str | None = Query(default=None, max_length=64),
+    description: str | None = Query(default=None, max_length=4000, description="按描述模糊筛选"),
+    keyword: str | None = Query(default=None, max_length=4000, description="匹配本体名称或描述"),
+    domain: str | None = Query(default=None, max_length=64, description="按领域名称筛选"),
+    domain_id: UUID | None = Query(default=None, description="按领域 ID 筛选"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=11, ge=1, le=100),
     *, db: DatabaseSession,
 ):
     data = await ontology_actions.cached(
         "list",
-        (workspace_id, name, domain, page, page_size),
+        (workspace_id, name, description, keyword, domain, domain_id, page, page_size),
         settings.ontology_cache_ttl_seconds,
         lambda: ontology_scripts.list_ontologies(
-            db, workspace_id, name, domain, page, page_size
+            db,
+            workspace_id,
+            name,
+            description,
+            keyword,
+            domain,
+            domain_id,
+            page,
+            page_size,
         ),
         OntologyPage,
     )
@@ -155,9 +166,13 @@ async def delete_ontology(
 )
 async def export_ontology(
     ontology_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
+    version_id: UUID | None = Query(default=None, description="指定结构快照版本"),
     *, db: DatabaseSession,
 ):
-    return ok(await ontology_scripts.export_ontology(db, workspace_id, ontology_id), request)
+    result = await ontology_scripts.export_ontology(
+        db, workspace_id, ontology_id, version_id=version_id
+    )
+    return ok(result, request)
 
 
 @domain_router.get("", summary="领域列表", response_model=ApiResponse[list[OntologyDomainItem]])
