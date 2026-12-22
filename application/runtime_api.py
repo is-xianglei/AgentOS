@@ -92,7 +92,7 @@ Access = Annotated[RuntimeAccess, Depends(_access)]
 
 @router.post(
     "/{application_id}/runtime-sessions",
-    summary="为当前正式版创建运行会话",
+    summary="为指定正式版创建运行会话",
     status_code=status.HTTP_201_CREATED,
     response_model=ApiResponse[SessionResponse],
 )
@@ -102,9 +102,10 @@ async def create_runtime_session(
     current_user: CurrentUser,
     db: DatabaseSession,
     application_id: UUID,
+    version_id: UUID | None = None,
 ) -> dict[str, object]:
     data = await runtime_context.create_runtime_session(
-        db, current_user.id, workspace_id, application_id
+        db, current_user.id, workspace_id, application_id, version_id
     )
     return ok(data, request)
 

@@ -78,7 +78,7 @@ async def bind_development_context(
     from application.service import ApplicationService
 
     target = await ApplicationService(db).get_development_context(
-        workspace_id, user_id, application_id, version_id
+        workspace_id, user_id, application_id, version_id, lock=True
     )
     return await _bind(SessionService(db), session_id, user_id, workspace_id, target)
 
@@ -94,10 +94,10 @@ async def create_development_session(
     from application.service import ApplicationService
 
     target = await ApplicationService(db).get_development_context(
-        workspace_id, user_id, application_id, version_id
+        workspace_id, user_id, application_id, version_id, lock=True
     )
     service = SessionService(db)
-    session = await service.create(title=target.name, user_id=user_id, workspace_id=workspace_id)
+    session = await service.create(user_id=user_id, workspace_id=workspace_id)
     await _bind(service, session.id, user_id, workspace_id, target)
     return await service.response(session, user_id, workspace_id)
 
@@ -107,6 +107,8 @@ async def _resolve_target(
     context: SessionContextRecord | SessionContextView,
     user_id: UUID,
     workspace_id: UUID,
+    *,
+    lock: bool = False,
 ) -> ApplicationDevelopmentContext:
     from application.service import ApplicationService
 
@@ -115,7 +117,7 @@ async def _resolve_target(
             "应用开发上下文目标无效", status_code=409, error_code="application_context_invalid"
         )
     return await ApplicationService(db).get_development_context(
-        workspace_id, user_id, None, context.target_id
+        workspace_id, user_id, None, context.target_id, lock=lock
     )
 
 
@@ -174,13 +176,23 @@ async def load_development_context(
         raise AgentException.message(
             "应用开发工具仅允许主 Agent 在工作区会话中调用", status_code=403
         )
-    context = await SessionService(db).require_turn_context(
+    sessions = SessionService(db)
+    context = await sessions.require_turn_context(
         ctx.session_id,
         ctx.turn_id,
         ctx.user_id,
         ctx.workspace_id,
         APPLICATION_DEVELOPMENT_KIND,
-        lock=lock,
+        lock=False,
     )
-    target = await _resolve_target(db, context, ctx.user_id, ctx.workspace_id)
+    # 发布先锁应用再清理会话。工具按相同顺序取锁，避免互相等待。
+    target = await _resolve_target(db, context, ctx.user_id, ctx.workspace_id, lock=lock)
+    if lock:
+        context = await sessions.require_turn_context(
+            ctx.session_id,
+            ctx.turn_id,
+            ctx.user_id,
+            ctx.workspace_id,
+            APPLICATION_DEVELOPMENT_KIND,
+        )
     return context, target

@@ -35,6 +35,7 @@ from sandbox.service import LEAD_RECIPIENT, SandboxService
 from session.models import (
     APPLICATION_RUNTIME_KIND,
     CLIENT_INPUT_INDEX,
+    DEFAULT_SESSION_TITLE,
     TURN_ACTIVE_STATUSES,
     SessionContextRecord,
     SessionInputRecord,
@@ -475,7 +476,7 @@ class SessionService:
     ) -> SessionRecord:
         """创建会话，由调用方提交当前异步会话。"""
         return await self.repo.create(
-            title=title or "新会话",
+            title=title or DEFAULT_SESSION_TITLE,
             model_name=model_name,
             system_prompt=system_prompt,
             metadata=metadata or {},
@@ -590,6 +591,7 @@ class SessionService:
         *,
         target_ids: Collection[UUID],
         context_kind: str | None = None,
+        development_target_ids: Collection[UUID] | None = None,
     ) -> list[SessionResponse]:
         """在调用方已授权的应用版本内，按会话读权限查询应用会话。"""
         if not target_ids:
@@ -600,6 +602,7 @@ class SessionService:
             workspace_id,
             application_version_ids=target_ids,
             context_kind=context_kind,
+            development_target_ids=development_target_ids,
             department_scope_ids=department_scope_ids,
             group_ids=group_ids,
         )
@@ -608,6 +611,7 @@ class SessionService:
             status = derive_session_status(session.lifecycle, turn_status, end_reason)
             response = SessionResponse.of(session, status)
             response.metadata["application_version_id"] = str(version_id)
+            response.metadata.pop("application_version_number", None)
             mode = "production" if kind == APPLICATION_RUNTIME_KIND else "development"
             response.metadata["mode"] = mode
             responses.append(response)
@@ -1117,10 +1121,24 @@ class SessionService:
         # 先逐个校验写权限，任一无权限即整批失败，不会出现只删掉一部分的情况。
         for session_id in normalized_ids:
             await self.require_write_access(session_id, actor_user_id, workspace_id)
+        return await self._delete_with_sandboxes(normalized_ids)
+
+    async def delete_application_development_sessions(
+        self, workspace_id: UUID, version_id: UUID
+    ) -> int:
+        """发布草稿时释放并软删除仍归属该草稿的开发会话。"""
+        session_ids = await self.repo.list_application_development_session_ids(
+            workspace_id, version_id
+        )
+        return await self._delete_with_sandboxes(session_ids)
+
+    async def _delete_with_sandboxes(self, session_ids: list[UUID]) -> int:
+        if not session_ids:
+            return 0
         sandboxes = SandboxService(self.db)
-        for session_id in normalized_ids:
+        for session_id in session_ids:
             await sandboxes.release_session(session_id)
-        return await self.repo.delete_by_ids(normalized_ids)
+        return await self.repo.delete_by_ids(session_ids)
 
     async def lock_interaction_turn(
         self,
@@ -1556,7 +1574,7 @@ class SessionService:
             session, message.id, claimed.origin, predecessor_id=predecessor_id
         )
         await self.repo.bind_message_to_turn(message, turn.id)
-        await self._consume(claimed, turn.id, message.id)
+        await self._consume(session, claimed, turn.id, message.id)
         await self.repo.touch(session)
         return turn.id
 
@@ -1656,7 +1674,9 @@ class SessionService:
             notices=tuple(item for item in chosen if isinstance(item, CommandNotice)),
         )
 
-    async def _consume(self, claimed: ClaimedInputs, turn_id: UUID, message_id: UUID) -> None:
+    async def _consume(
+        self, session: SessionRecord, claimed: ClaimedInputs, turn_id: UUID, message_id: UUID
+    ) -> None:
         """认领即入史：输入记下入史的轮次与消息，队友消息标已读，与入史的消息同一次提交。"""
         from team.service import TeamService
 
@@ -1668,6 +1688,11 @@ class SessionService:
             await SandboxService(self.db).consume_notices(
                 [notice.command_id for notice in claimed.notices], turn_id
             )
+        # 一条入史消息可能合并多条发言和通知，标题只取第一条用户发言的原文。
+        if claimed.inputs and session.title == DEFAULT_SESSION_TITLE:
+            title = self._summarize_title(claimed.inputs[0].content)
+            if title != DEFAULT_SESSION_TITLE:
+                await self.repo.set_first_application_title(session.id, message_id, title)
 
     async def claim_round_inputs(
         self,
@@ -1694,7 +1719,7 @@ class SessionService:
             phase="model",
             stream_offset=stream_offset,
         )
-        await self._consume(claimed, turn_id, message_id)
+        await self._consume(session, claimed, turn_id, message_id)
         return RoundInputs(
             user_inputs=len(claimed.inputs),
             team_mails=len(claimed.mails),
@@ -2019,7 +2044,7 @@ class SessionService:
         """从首条消息生成一个简短会话标题。"""
         normalized = " ".join(content.strip().split())
         if not normalized:
-            return "新会话"
+            return DEFAULT_SESSION_TITLE
         if len(normalized) <= 24:
             return normalized
         return f"{normalized[:24].rstrip()}..."

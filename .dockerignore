@@ -1,0 +1,26 @@
+# 仅发送后端源码、迁移和运行时读取的资源。根目录 .env 会覆盖容器环境，不能打包。
+**
+!main.py
+![a-z]*/**/*.py
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!alembic/script.py.mako
+!market/presets/**
+!workspace/templates/**
+!deploy/cube-template/manifest.json
+!deploy/cube-template/protected-files.txt
+!deploy/cube-template/application-runtime-sdk/**
+!deploy/cube-template/frontend-template/**
+
+build/**
+tests/**
+**/.env*
+**/.git/**
+**/.DS_Store
+**/.venv/**
+**/__pycache__/**
+**/node_modules/**
+**/.deno/**
+**/.vite/**
+**/dist/**

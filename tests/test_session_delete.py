@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 from uuid import uuid4
@@ -96,3 +97,27 @@ def test_delete_checks_all_permissions_before_writes(
     assert response.status_code == 403
     operations.release.assert_not_awaited()
     operations.delete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_delete_application_development_sessions(
+    monkeypatch: pytest.MonkeyPatch, operations: AsyncMock, count: int
+) -> None:
+    version_id = uuid4()
+    session_ids = [uuid4() for _ in range(count)]
+    operations.find.return_value = session_ids
+    operations.delete.return_value = count
+    monkeypatch.setattr(
+        SessionRepository, "list_application_development_session_ids", operations.find
+    )
+
+    service = SessionService(AsyncMock())
+    deleted = asyncio.run(service.delete_application_development_sessions(WORKSPACE_ID, version_id))
+
+    assert deleted == count
+    operations.check.assert_not_awaited()
+    expected = [call.find(WORKSPACE_ID, version_id)]
+    if session_ids:
+        expected.extend(call.release(session_id) for session_id in session_ids)
+        expected.append(call.delete(session_ids))
+    assert operations.mock_calls == expected

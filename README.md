@@ -63,6 +63,8 @@ uv sync
 uv run uvicorn main:app --reload --no-access-log
 ```
 
+也可以用 [Docker Compose](#docker-compose) 启动 API 和独立的流水线执行进程。
+
 API 和独立流水线执行进程启动时都会检查数据库。空库会在同一事务内创建业务 schema 和
 `lake`、启用 `pg_trgm`、按各模块 `models.py` 和 `database/system_tables.py` 建表并写入内置权限。
 首次启动的数据库角色需要相应的创建权限。PostgreSQL 事务锁协调并发启动。
@@ -84,6 +86,7 @@ API 和独立流水线执行进程启动时都会检查数据库。空库会在�
 - `AGENTOS_STORAGE_NAMESPACE`：同一部署的 API 和后台进程共用；不同部署使用不同名称。
 - `AGENTOS_REDIS_URL`：运行与团队事件、MCP 临时授权、记忆清理协调和本体缓存。启动时自检。
   `AGENTOS_DISABLE_REDIS_EVENTS=true` 时前三者改用进程内后端，本体缓存关闭，仅用于单进程调试。
+  应用构建日志仍会在 API 启动时检查 Redis，关闭运行事件后也要配置 Redis。
 - `AGENTOS_NATS_URL` 指向启用 JetStream 的 NATS 服务。同一部署的 API 和执行进程共用
   `AGENTOS_NATS_STREAM` 和 `AGENTOS_NATS_SUBJECT_PREFIX`，不同部署应分别设置独立的流和主题前缀。
 - `AGENTOS_MINIO_BUCKET`：每套部署共用一个桶，默认 `agentos-<namespace>-objects`，
@@ -108,6 +111,75 @@ lead 空闲时会被这条消息触发一个自动回合。设计见 `docs/team-
 会话的主 Agent 担任 lead，名单成员预先就位，lead 用 SendMessage 给它们分派任务。设计见 `docs/team-definition-design.md`。
 
 接口文档在 `/docs`。
+
+## Docker Compose
+
+后端有两个常驻进程，使用同一份 Python 3.14 镜像。两种部署方式都使用 8000 端口，任选一种。
+
+| 进程 | 入口 | 职责 |
+|---|---|---|
+| `api` | `python main.py` | HTTP、SSE、Agent 运行、数据集任务、本体、记忆、应用构建、沙箱维护、定时调度和清理 |
+| `pipeline-executor` | `python main.py pipeline-executor` | 消费 `pipeline.task.execute`，执行流水线并入湖。单进程并发由 `AGENTOS_PIPELINE_EXECUTOR_CONCURRENCY` 控制，默认 2 |
+
+### 复用现有服务
+
+[docker-compose.yml](docker-compose.yml) 直接读取根目录 `.env`，用宿主机网络保留回环地址，
+包括 Cube 代理。Linux 可直接使用，Docker Desktop 4.34 及以上需在 Settings → Resources →
+Network 开启 Enable host networking。API 监听 `0.0.0.0:8000`，请限制外部访问并确保端口空闲。
+
+```bash
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+```
+
+| 依赖 | 何时需要 |
+|---|---|
+| PostgreSQL 15+ | 两个进程启动时检查，空库需要建表和启用 `pg_trgm` 的权限。已有库按上面的迁移说明处理 |
+| Redis | API 启动必需，提供事件流、应用构建日志、缓存与协调 |
+| NATS JetStream | 后台任务派发和消费必需。后端自动创建或核验工作队列，执行器缺少 NATS 地址会退出 |
+| MinIO | 附件、数据集文件、流水线文件和应用制品。使用 S3 端口，首次写入会按需建桶 |
+| 沙箱驱动 | API 启动时校验。应用开发和构建需要外部 CubeSandbox 及[已注册的模板](deploy/cube-template/README.md) |
+| 模型服务 | 使用模型时先读取工作区配置，环境中的 Anthropic 或 OpenAI 配置用于回退 |
+| Neo4j、n8n、SMTP、MCP Server | 分别按需接入图投影、n8n 流水线、邮件邀请和远程工具 |
+
+### 独立开发环境
+
+使用 Compose 2.24.4 及以上版本。[配置示例](.env.compose.example) 通过 `COMPOSE_FILE` 叠加
+[基础服务配置](docker-compose.infra.yml)，在独立网络内启动 PostgreSQL、Redis、NATS JetStream
+和 MinIO。各服务使用独立数据卷，仅发布 API 到 `127.0.0.1:8000`。默认使用本机已有的 MinIO
+镜像摘要，其他机器可将 `MINIO_IMAGE` 改为可用的带 `mc` 的 MinIO 镜像。
+
+首次运行以下命令生成独立配置和三个随机密钥。已有 `.env.compose.local` 时跳过生成步骤。
+
+```bash
+python3 - <<'PY'
+import secrets
+from pathlib import Path
+
+config = Path(".env.compose.example").read_text()
+for key in ("POSTGRES_PASSWORD", "AGENTOS_MINIO_SECRET_KEY", "AGENTOS_JWT_SECRET_KEY"):
+    config = config.replace(f"{key}=\n", f"{key}={secrets.token_hex(32)}\n")
+path = Path(".env.compose.local")
+path.touch(mode=0o600, exist_ok=False)
+path.write_text(config)
+PY
+```
+
+独立环境仅使用 `.env.compose.local`。需要模型或邮件时，按 [.env.example](.env.example) 补充对应配置。
+默认 `host` 驱动在容器内以后端用户身份执行命令，缺少用户隔离，仅供可信开发使用。
+切换到 Cube 时，配置容器可达的控制面和代理地址，并为每个独立数据库分配唯一的
+`AGENTOS_SANDBOX_DEPLOYMENT_TAG`，避免看护任务误回收其他部署的沙箱。
+
+```bash
+docker compose --env-file .env.compose.local config --quiet
+docker compose --env-file .env.compose.local up -d --build
+docker compose --env-file .env.compose.local ps
+```
+
+API 完成初始化、`/docs` 返回 200 后，Compose 才启动执行器。HTTP 健康检查无法确认队列消费状态，
+排查积压时还需检查 JetStream 和两个进程的日志。`python main.py register-application-template`
+是可选的一次性登记命令，创建应用时也会自动登记。
 
 ## 后台任务
 

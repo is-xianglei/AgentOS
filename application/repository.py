@@ -1,5 +1,7 @@
 """应用域的持久化操作。"""
 
+from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -7,6 +9,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Select
 
 from application.build_types import BuildClaim
@@ -22,12 +25,91 @@ from application.models import (
 )
 
 
+@dataclass(frozen=True)
+class ApplicationSessionVersion:
+    application_id: UUID
+    version_id: UUID
+    version_type: str
+    can_develop: bool
+
+
 class ApplicationRepository:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
     async def add_application(self, application: ApplicationRecord) -> None:
         self.db.add(application)
+        await self.db.flush()
+
+    async def cancel_active_builds(
+        self, application_id: UUID, deleted_at: datetime
+    ) -> None:
+        """软删除开发数据，按版本、运行状态、构建的顺序停用预览并取消任务。"""
+        version_stmt = (
+            select(ApplicationVersionRecord)
+            .where(
+                ApplicationVersionRecord.application_id == application_id,
+                ApplicationVersionRecord.version_type == "draft",
+                ApplicationVersionRecord.is_deleted.is_(False),
+            )
+            .order_by(ApplicationVersionRecord.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        versions = list(await self.db.scalars(version_stmt))
+        version_ids = [version.id for version in versions]
+
+        runtime_stmt = (
+            select(ApplicationRuntimeRecord)
+            .where(
+                ApplicationRuntimeRecord.application_version_id.in_(version_ids),
+                ApplicationRuntimeRecord.is_deleted.is_(False),
+            )
+            .order_by(ApplicationRuntimeRecord.application_version_id)
+            .with_for_update(of=ApplicationRuntimeRecord)
+            .execution_options(populate_existing=True)
+        )
+        runtimes = list(await self.db.scalars(runtime_stmt))
+
+        build_stmt = (
+            select(ApplicationBuildRecord)
+            .where(
+                ApplicationBuildRecord.application_version_id.in_(version_ids),
+                ApplicationBuildRecord.is_deleted.is_(False),
+            )
+            .order_by(ApplicationBuildRecord.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        builds = list(await self.db.scalars(build_stmt))
+
+        for build in builds:
+            if build.status in {"queued", "running"}:
+                build.status = "failed"
+                build.phase = None
+                build.error_code = "application_deleted"
+                build.error_message = "应用已删除，构建已取消"
+                build.started_at = build.started_at or deleted_at
+                build.finished_at = deleted_at
+                build.lease_owner = None
+                build.lease_token = None
+                build.lease_expires_at = None
+            build.is_deleted = True
+            build.deleted_at = deleted_at
+
+        for runtime in runtimes:
+            runtime.status = "failed"
+            runtime.phase = None
+            runtime.candidate_build_id = None
+            runtime.error_code = "application_deleted"
+            runtime.error_message = "应用已删除，预览运行已停用"
+            runtime.is_deleted = True
+            runtime.deleted_at = deleted_at
+
+        for version in versions:
+            version.is_deleted = True
+            version.deleted_at = deleted_at
+
         await self.db.flush()
 
     async def get_runtime(
@@ -651,7 +733,7 @@ class ApplicationRepository:
             ApplicationRecord.developer_user_id == user_id,
         )
         if lock:
-            stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return await self.db.scalar(stmt)
 
     def _visible(self, workspace_id: UUID, user_id: UUID) -> Select[tuple[ApplicationRecord]]:
@@ -683,7 +765,8 @@ class ApplicationRepository:
         offset: int,
         limit: int,
         application_id: UUID | None = None,
-    ) -> tuple[list[tuple[ApplicationRecord, ApplicationVersionRecord]], int]:
+        application_ids: Collection[UUID] | None = None,
+    ) -> tuple[list[tuple[ApplicationRecord, ApplicationVersionRecord, str | None]], int]:
         # 先选每个应用的一个可见版本，筛选、分页和展示绑定均使用同一版本。
         version = ApplicationVersionRecord
         binding = ApplicationVersionOntologyBindingRecord
@@ -713,13 +796,26 @@ class ApplicationRepository:
         )
         if application_id is not None:
             stmt = stmt.where(ApplicationRecord.id == application_id)
+        if application_ids is not None:
+            stmt = stmt.where(ApplicationRecord.id.in_(application_ids))
         total = await self.db.scalar(select(func.count()).select_from(stmt.subquery()))
+        # 展示版本可能是草稿或筛选命中的历史版，当前发布版始终按应用指针读取。
+        current_release = aliased(ApplicationVersionRecord)
         rows = await self.db.execute(
-            stmt.order_by(ApplicationRecord.updated_at.desc(), ApplicationRecord.id.desc())
+            stmt.add_columns(current_release.version_number)
+            .outerjoin(
+                current_release,
+                and_(
+                    current_release.id == ApplicationRecord.current_version_id,
+                    current_release.application_id == ApplicationRecord.id,
+                    current_release.version_type == "release",
+                ),
+            )
+            .order_by(ApplicationRecord.updated_at.desc(), ApplicationRecord.id.desc())
             .offset(offset)
             .limit(limit)
         )
-        return [(application, record) for application, record in rows], total or 0
+        return [(app, record, number) for app, record, number in rows], total or 0
 
     async def get_version(
         self, application_id: UUID | None, version_id: UUID, *, lock: bool = False
@@ -743,6 +839,24 @@ class ApplicationRepository:
             stmt = stmt.where(version.version_type == "release")
         rows = await self.db.execute(stmt)
         return {version_id: version_type for version_id, version_type in rows}
+
+    async def list_visible_session_versions(
+        self, workspace_id: UUID, user_id: UUID
+    ) -> list[ApplicationSessionVersion]:
+        """批量查询应用会话可关联的版本，历史发布版仍可用于回看。"""
+        version = ApplicationVersionRecord
+        can_develop = ApplicationRecord.developer_user_id == user_id
+        stmt = (
+            self._visible(workspace_id, user_id)
+            .join(version, version.application_id == ApplicationRecord.id)
+            .where(
+                ApplicationRecord.is_deleted.is_(False),
+                version.is_deleted.is_(False),
+                or_(can_develop, version.version_type == "release"),
+            )
+            .with_only_columns(ApplicationRecord.id, version.id, version.version_type, can_develop)
+        )
+        return [ApplicationSessionVersion(*row) for row in await self.db.execute(stmt)]
 
     async def visible_version_numbers(
         self, workspace_id: UUID, user_id: UUID, version_ids: set[UUID]

@@ -50,6 +50,7 @@ CONTEXT_STATUSES = ("active", "suspended", "closed")
 APPLICATION_TARGET_KIND = "application_version"
 APPLICATION_DEVELOPMENT_KIND = "application_development"
 APPLICATION_RUNTIME_KIND = "application_runtime"
+DEFAULT_SESSION_TITLE = "新会话"
 
 
 class SessionRecord(Base):
@@ -76,7 +77,7 @@ class SessionRecord(Base):
     )
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="会话ID")
-    title: Mapped[str] = mapped_column(String(200), default="新会话", comment="会话标题")
+    title: Mapped[str] = mapped_column(String(200), default=DEFAULT_SESSION_TITLE, comment="会话标题")
     lifecycle: Mapped[str] = mapped_column(
         String(16),
         default="active",

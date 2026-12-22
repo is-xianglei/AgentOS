@@ -84,6 +84,10 @@ async def _verify_scope(db: AsyncSession) -> None:
         "已切换应用",
         "其他人的私有会话",
         "跨工作区会话",
+        "跨工作区开发会话",
+        "同版本正式会话",
+        "共享应用正式会话",
+        "仅开发元数据",
         "已删除会话",
     )
     sessions = {
@@ -98,8 +102,15 @@ async def _verify_scope(db: AsyncSession) -> None:
         "mode": "production",
     }
     sessions["任意扩展元数据"].extra = {"application_id": "not-an-application"}
+    sessions["仅开发元数据"].extra = {
+        "application_version_id": str(draft_id),
+        "mode": "development",
+    }
     sessions["其他人的私有会话"].user_id = other_user_id
+    sessions["共享应用正式会话"].user_id = other_user_id
+    sessions["共享应用正式会话"].shared_with = [str(user_id)]
     sessions["跨工作区会话"].workspace_id = other_workspace_id
+    sessions["跨工作区开发会话"].workspace_id = other_workspace_id
     sessions["已删除会话"].is_deleted = True
     db.add_all(sessions.values())
 
@@ -118,7 +129,16 @@ async def _verify_scope(db: AsyncSession) -> None:
         ),
         ("其他人的私有会话", draft_id, APPLICATION_DEVELOPMENT_KIND, "active", False),
         ("跨工作区会话", release_id, APPLICATION_RUNTIME_KIND, "active", False),
-        ("已删除会话", release_id, APPLICATION_RUNTIME_KIND, "active", False),
+        ("跨工作区开发会话", draft_id, APPLICATION_DEVELOPMENT_KIND, "active", False),
+        ("同版本正式会话", draft_id, APPLICATION_RUNTIME_KIND, "active", False),
+        (
+            "共享应用正式会话",
+            another_app_version_id,
+            APPLICATION_RUNTIME_KIND,
+            "active",
+            False,
+        ),
+        ("已删除会话", draft_id, APPLICATION_DEVELOPMENT_KIND, "active", False),
     )
     for title, version_id, kind, status, is_deleted in bindings:
         target_kind = APPLICATION_TARGET_KIND
@@ -166,6 +186,8 @@ async def _verify_scope(db: AsyncSession) -> None:
         ("正式会话", "running", release_id),
         ("开发会话", None, draft_id),
         ("元数据旧会话", None, release_id),
+        ("同版本正式会话", None, draft_id),
+        ("仅开发元数据", None, draft_id),
     }
     published = await repo.list_application_sessions(
         user_id,
@@ -175,4 +197,43 @@ async def _verify_scope(db: AsyncSession) -> None:
         department_scope_ids=[],
         group_ids=[],
     )
-    assert {session.title for session, *_ in published} == {"正式会话", "元数据旧会话"}
+    assert {session.title for session, *_ in published} == {
+        "正式会话",
+        "元数据旧会话",
+        "同版本正式会话",
+    }
+
+    grouped_versions = version_ids | {another_app_version_id}
+    grouped = await repo.list_application_sessions(
+        user_id,
+        workspace_id,
+        application_version_ids=grouped_versions,
+        development_target_ids={draft_id},
+        department_scope_ids=[],
+        group_ids=[],
+    )
+    assert {(session.title, version_id, kind) for session, _, _, version_id, kind in grouped} == {
+        ("开发会话", draft_id, APPLICATION_DEVELOPMENT_KIND),
+        ("仅开发元数据", draft_id, APPLICATION_DEVELOPMENT_KIND),
+        ("同版本正式会话", draft_id, APPLICATION_RUNTIME_KIND),
+        ("正式会话", release_id, APPLICATION_RUNTIME_KIND),
+        ("元数据旧会话", release_id, APPLICATION_RUNTIME_KIND),
+        ("共享应用正式会话", another_app_version_id, APPLICATION_RUNTIME_KIND),
+    }
+    shared_only = await repo.list_application_sessions(
+        user_id,
+        workspace_id,
+        application_version_ids=grouped_versions,
+        development_target_ids=set(),
+        department_scope_ids=[],
+        group_ids=[],
+    )
+    assert {session.title for session, *_ in shared_only} == {
+        "同版本正式会话",
+        "正式会话",
+        "元数据旧会话",
+        "共享应用正式会话",
+    }
+
+    development_ids = await repo.list_application_development_session_ids(workspace_id, draft_id)
+    assert set(development_ids) == {sessions["开发会话"].id, sessions["其他人的私有会话"].id}

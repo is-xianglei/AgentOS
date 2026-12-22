@@ -34,6 +34,7 @@ from application.schemas import (
     ApplicationResponse,
     ApplicationRollbackRequest,
     ApplicationRuntimeResponse,
+    ApplicationSessionGroupResponse,
     ApplicationVersionResponse,
     Page,
     SourceResponse,
@@ -134,7 +135,7 @@ class ApplicationService:
         expected: int | None = None,
         lock: bool = False,
     ) -> ApplicationVersionRecord:
-        await self._require_developer(workspace_id, user_id, application_id)
+        await self._require_developer(workspace_id, user_id, application_id, lock=lock)
         version = await self._require_version(application_id, version_id, lock=lock)
         _check_draft(version, expected)
         return version
@@ -271,6 +272,7 @@ class ApplicationService:
             (await self._versions(workspace_id, [version]))[0],
             user_id,
             developer_users[0] if developer_users else None,
+            current_version_number=None,
         )
 
     async def list_applications(
@@ -288,22 +290,29 @@ class ApplicationService:
         rows, total = await self.repo.list_visible(
             workspace_id, user_id, ids, offset=(page - 1) * page_size, limit=page_size
         )
-        versions = await self._versions(workspace_id, [record for _, record in rows])
-        developer_user_ids = list(dict.fromkeys(row.developer_user_id for row, _ in rows))
-        developer_users = await UserService(self.db).list_user_briefs_by_ids(
-            developer_user_ids
-        )
+        items = await self._application_views(workspace_id, user_id, rows)
+        return Page[ApplicationResponse](items=items, total=total, page=page, page_size=page_size)
+
+    async def _application_views(
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        rows: list[tuple[ApplicationRecord, ApplicationVersionRecord, str | None]],
+    ) -> list[ApplicationResponse]:
+        versions = await self._versions(workspace_id, [record for _, record, _ in rows])
+        developer_user_ids = list(dict.fromkeys(app.developer_user_id for app, _, _ in rows))
+        developer_users = await UserService(self.db).list_user_briefs_by_ids(developer_user_ids)
         developer_users_by_id = {developer.id: developer for developer in developer_users}
-        items = [
+        return [
             _application_view(
-                row[0],
+                application,
                 version,
                 user_id,
-                developer_users_by_id.get(row[0].developer_user_id),
+                developer_users_by_id.get(application.developer_user_id),
+                current_version_number=number,
             )
-            for row, version in zip(rows, versions, strict=True)
+            for (application, _, number), version in zip(rows, versions, strict=True)
         ]
-        return Page[ApplicationResponse](items=items, total=total, page=page, page_size=page_size)
 
     async def get_application(
         self, workspace_id: UUID, user_id: UUID, application_id: UUID
@@ -313,7 +322,7 @@ class ApplicationService:
         )
         if not rows:
             raise AgentException.message("应用不存在", status_code=404)
-        application, record = rows[0]
+        application, record, current_version_number = rows[0]
         developer_users = await UserService(self.db).list_user_briefs_by_ids(
             [application.developer_user_id]
         )
@@ -322,7 +331,20 @@ class ApplicationService:
             (await self._versions(workspace_id, [record]))[0],
             user_id,
             developer_users[0] if developer_users else None,
+            current_version_number=current_version_number,
         )
+
+    async def delete_application(
+        self, workspace_id: UUID, user_id: UUID, application_id: UUID
+    ) -> None:
+        """软删除应用，并在同一事务中取消构建和停用预览运行态。"""
+        application = await self._require_developer(
+            workspace_id, user_id, application_id, lock=True
+        )
+        deleted_at = datetime.now(UTC)
+        await self.repo.cancel_active_builds(application.id, deleted_at)
+        application.is_deleted = True
+        application.deleted_at = deleted_at
 
     async def session_version_numbers(
         self, workspace_id: UUID, user_id: UUID, version_ids: set[UUID]
@@ -356,6 +378,58 @@ class ApplicationService:
             version_id = response.metadata["application_version_id"]
             response.metadata["application_version_type"] = version_types_by_key[version_id]
         return responses
+
+    async def list_session_groups(
+        self, workspace_id: UUID, user_id: UUID
+    ) -> list[ApplicationSessionGroupResponse]:
+        """按应用组织当前用户的全部可见会话，只返回含会话的分组。"""
+        from session.service import SessionService
+
+        await AuthorizationService(self.db).require(workspace_id, user_id, Permission.SESSION_READ)
+        versions = await self.repo.list_visible_session_versions(workspace_id, user_id)
+        if not versions:
+            return []
+
+        versions_by_id = {str(version.version_id): version for version in versions}
+        target_ids = {version.version_id for version in versions}
+        development_target_ids = {version.version_id for version in versions if version.can_develop}
+        sessions = await SessionService(self.db).list_application_sessions(
+            user_id,
+            workspace_id,
+            target_ids=target_ids,
+            development_target_ids=development_target_ids,
+        )
+        sessions_by_application: dict[UUID, list[SessionResponse]] = {}
+        for session in sessions:
+            version = versions_by_id[session.metadata["application_version_id"]]
+            session.metadata["application_id"] = str(version.application_id)
+            session.metadata["application_version_type"] = version.version_type
+            session.metadata.setdefault("application_version_number", None)
+            sessions_by_application.setdefault(version.application_id, []).append(session)
+        if not sessions_by_application:
+            return []
+
+        application_ids = sessions_by_application.keys()
+        rows, _ = await self.repo.list_visible(
+            workspace_id,
+            user_id,
+            None,
+            offset=0,
+            limit=len(application_ids),
+            application_ids=application_ids,
+        )
+        applications = await self._application_views(workspace_id, user_id, rows)
+        groups: list[ApplicationSessionGroupResponse] = []
+        for application in applications:
+            application_sessions = sessions_by_application[application.id]
+            groups.append(
+                ApplicationSessionGroupResponse(
+                    application=application,
+                    session_count=len(application_sessions),
+                    sessions=application_sessions,
+                )
+            )
+        return groups
 
     async def list_versions(
         self,
@@ -414,8 +488,8 @@ class ApplicationService:
         version_id: UUID,
         payload: ApplicationDevelopRequest,
     ) -> ApplicationVersionResponse:
-        await self._require_developer(workspace_id, user_id, application_id)
-        base = await self._require_version(application_id, version_id)
+        await self._require_developer(workspace_id, user_id, application_id, lock=True)
+        base = await self._require_version(application_id, version_id, lock=True)
         if base.version_type != "release":
             raise AgentException.message("请从已发布的正式版本创建草稿", status_code=409)
         ids = await self.repo.binding_ids(version_id)
@@ -432,10 +506,27 @@ class ApplicationService:
         return (await self._versions(workspace_id, [version]))[0]
 
     async def get_development_context(
-        self, workspace_id: UUID, user_id: UUID, application_id: UUID | None, version_id: UUID
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID | None,
+        version_id: UUID,
+        *,
+        lock: bool = False,
     ) -> ApplicationDevelopmentContext:
-        version = await self._require_version(application_id, version_id)
-        application = await self._require_developer(workspace_id, user_id, version.application_id)
+        if lock:
+            # 与发布串行，避免发布清理后仍能绑定已冻结版本。
+            if application_id is None:
+                application_id = (await self._require_version(None, version_id)).application_id
+            application = await self._require_developer(
+                workspace_id, user_id, application_id, lock=True
+            )
+            version = await self._require_version(application.id, version_id, lock=True)
+        else:
+            version = await self._require_version(application_id, version_id)
+            application = await self._require_developer(
+                workspace_id, user_id, version.application_id
+            )
         _check_draft(version)
         template = await self._template(version.template_release_id)
         latest_builds = await self.repo.latest_builds([version.id])
@@ -644,6 +735,7 @@ class ApplicationService:
         self, workspace_id: UUID, user_id: UUID, application_id: UUID, build_id: UUID
     ) -> ApplicationBuildResponse:
         build = await self.get_build(workspace_id, user_id, application_id, build_id)
+        await self._require_developer(workspace_id, user_id, application_id, lock=True)
         version = await self._require_version(
             application_id, build.application_version_id, lock=True
         )
@@ -666,6 +758,7 @@ class ApplicationService:
         self, workspace_id: UUID, user_id: UUID, application_id: UUID, build_id: UUID, success: bool
     ) -> ApplicationRuntimeResponse:
         build = await self.get_build(workspace_id, user_id, application_id, build_id)
+        await self._require_developer(workspace_id, user_id, application_id, lock=True)
         version = await self._require_version(
             application_id, build.application_version_id, lock=True
         )
@@ -759,6 +852,8 @@ class ApplicationService:
             client_request_id=payload.client_request_id,
         )
         if publish:
+            from session.service import SessionService
+
             version.version_type = "release"
             version.version_number = payload.version_number
             version.build_id = build_id
@@ -767,6 +862,9 @@ class ApplicationService:
             version.release_notes = payload.release_notes
             runtime.is_deleted = True
             runtime.deleted_at = version.published_at
+            await SessionService(self.db).delete_application_development_sessions(
+                workspace_id, version.id
+            )
         await self.repo.switch_release(application, event)
         return ApplicationReleaseEventResponse.model_validate(event)
 
@@ -821,6 +919,7 @@ def _application_view(
     version: ApplicationVersionResponse,
     user_id: UUID,
     developer_user: UserBrief | None,
+    current_version_number: str | None,
 ) -> ApplicationResponse:
     return ApplicationResponse(
         id=application.id,
@@ -831,6 +930,7 @@ def _application_view(
         developer_user=developer_user,
         visibility=application.visibility,
         current_version_id=application.current_version_id,
+        current_version_number=current_version_number,
         created_at=application.created_at,
         updated_at=max(application.updated_at, version.updated_at),
         can_develop=application.developer_user_id == user_id,

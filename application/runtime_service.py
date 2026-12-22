@@ -100,13 +100,28 @@ class ApplicationRuntimeService:
         self.auth = AuthorizationService(db)
 
     async def production_target(
-        self, workspace_id: UUID, user_id: UUID, application_id: UUID
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID,
+        version_id: UUID | None = None,
     ) -> tuple[UUID, str]:
         await self.auth.require(workspace_id, user_id, Permission.APPLICATION_READ)
         application = await self.repo.get_visible(workspace_id, user_id, application_id, lock=True)
         if application is None or application.current_version_id is None:
             raise AgentException.message("应用尚未发布或无权查看", status_code=404)
-        return application.current_version_id, application.name
+        target_version_id = (
+            application.current_version_id if version_id is None else version_id
+        )
+        if (
+            target_version_id != application.current_version_id
+            and application.developer_user_id != user_id
+        ):
+            raise AgentException.message("应用版本不存在或无权查看", status_code=404)
+        version = await self.repo.get_version(application_id, target_version_id)
+        if version is None or version.version_type != "release":
+            raise AgentException.message("应用版本不存在", status_code=404)
+        return target_version_id, application.name
 
     async def validate_application_context(
         self,

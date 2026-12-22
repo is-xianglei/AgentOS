@@ -39,9 +39,11 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "create_application", "create_application_development_session",
             "bind_application_development_context", "retry_application_build", "upload_source",
             "save_draft", "develop", "publish", "rollback", "confirm_build",
+            "delete_application",
         },
         Permission.APPLICATION_READ: {
             "list_applications", "get_application", "list_application_sessions",
+            "list_application_session_groups",
             "get_application_runtime",
             "get_application_build", "subscribe_application_build_logs", "get_draft",
             "list_versions", "get_version", "release_events",
