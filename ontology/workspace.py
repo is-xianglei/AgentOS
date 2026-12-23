@@ -133,7 +133,7 @@ class WorkspaceService:
         current = revision_of(version)
         if base_revision is not None and base_revision != current:
             raise ontology_error(
-                "conflict", "其他会话已修改该草稿，请刷新后再保存", {"current_revision": current}
+                "conflict", "草稿结构已更新，请刷新后再保存", {"current_revision": current}
             )
 
     async def _validate_mapping_datasets(self, workspace_id: UUID, snapshot: Mapping[str, Any]) -> None:

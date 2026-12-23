@@ -357,6 +357,8 @@ class DatasetService:
         record.latest_version_id = version.id
         self.defer_version_event(record.id, version.id, "version_published")
         await self.db.flush()
+        # server_default/onupdate 字段可能在 flush 后处于过期状态；异步 ORM 禁止在响应组装时隐式懒加载。
+        await self.db.refresh(record)
         return record
 
     async def acquire_write_lock(self, workspace_id: UUID, dataset_id: UUID, owner: str) -> WriteLockGrant:
