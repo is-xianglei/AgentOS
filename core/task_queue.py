@@ -16,6 +16,7 @@ from typing import Any
 
 import nats
 from nats.aio.msg import Msg
+from nats.errors import NoRespondersError
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.api import AckPolicy, ConsumerConfig, Header, RetentionPolicy, StreamConfig
 from nats.js.client import JetStreamContext
@@ -30,12 +31,14 @@ logger = logging.getLogger(__name__)
 _STREAM_MAX_AGE_SECONDS = 7 * 24 * 3600
 _DUPLICATE_WINDOW_SECONDS = 10 * 60
 # 导入大文件时单条消息可能处理数分钟，处理中也会定期报 in_progress 续期。
-_ACK_WAIT_SECONDS = 600
-_MAX_DELIVER = 10
+ACK_WAIT_SECONDS = 600
+DEFAULT_MAX_DELIVER = 10
 _NAK_DELAY_SECONDS = 5
 _RECONNECT_BACKOFF_MAX = 30
 _HEARTBEAT_SECONDS = 20
 _DRAIN_SECONDS = 25
+_STATUS_TIMEOUT_SECONDS = 2
+_PROBE_TIMEOUT_SECONDS = 1
 
 type Handler = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -68,7 +71,20 @@ class ConsumerSpec:
     durable: str
     handler: Handler
     concurrency: int = 1
-    max_deliver: int = _MAX_DELIVER
+    max_deliver: int = DEFAULT_MAX_DELIVER
+
+
+@dataclass(frozen=True)
+class ConsumerStatus:
+    """持久消费者的全局指标。未确认消息包含等待重投的任务，不能视作正在执行数。"""
+
+    available: bool
+    worker_alive: bool
+    num_pending: int | None = None
+    num_ack_pending: int | None = None
+    num_redelivered: int | None = None
+    num_waiting: int | None = None
+    error: str | None = None
 
 
 _nc: nats.NATS | None = None
@@ -85,8 +101,8 @@ def subject(name: str) -> str:
     return f"{settings.nats_subject_prefix}.{name}"
 
 
-async def _connection() -> nats.NATS:
-    """按需建立连接和工作队列，连接中断时由 SDK 自动重连。"""
+async def _connection(*, ensure_stream: bool = True) -> nats.NATS:
+    """按需建立连接。只读监测不能创建或更新工作队列。"""
     global _nc, _stream_ready
     if not task_queue_configured():
         raise TaskQueueUnavailable("任务队列未配置（AGENTOS_NATS_URL）")
@@ -101,10 +117,62 @@ async def _connection() -> nats.NATS:
                     reconnect_time_wait=2,
                 )
             _stream_ready = False
-        if not _stream_ready:
+        if ensure_stream and not _stream_ready:
             await _ensure_stream(_nc.jetstream())
             _stream_ready = True
         return _nc
+
+
+def _probe_subject(name: str, durable: str) -> str:
+    """探活使用独立首段，避免被任务流的部署前缀通配符持久化。"""
+    return f"_AGENTOS_PROBE_{settings.nats_subject_prefix}.{settings.nats_stream}.{durable}.{name}"
+
+
+async def consumer_status(name: str, durable: str) -> ConsumerStatus:
+    """读取 JetStream 指标，并探测是否至少有一个进程正在消费该主题。"""
+    if not task_queue_configured():
+        return ConsumerStatus(False, False, error="任务队列未配置")
+    try:
+        async with asyncio.timeout(_STATUS_TIMEOUT_SECONDS):
+            nc = await _connection(ensure_stream=False)
+            if not nc.is_connected:
+                return ConsumerStatus(False, False, error="任务队列连接中断")
+            info = await nc.jetstream().consumer_info(settings.nats_stream, durable)
+    except NotFoundError:
+        return ConsumerStatus(False, False, error="未找到任务流或持久消费者")
+    except TimeoutError:
+        return ConsumerStatus(False, False, error="读取任务队列状态超时")
+    except Exception as exc:
+        logger.warning("读取消费者状态失败，主题=%s，异常=%s", name, type(exc).__name__)
+        return ConsumerStatus(False, False, error="读取任务队列状态失败")
+
+    if info.config.filter_subject != subject(name):
+        return ConsumerStatus(False, False, error="持久消费者的订阅主题不匹配")
+    # 持久消费者会在进程退出后保留；工作槽占满时也可以没有等待拉取的请求。
+    alive = False
+    error = None
+    try:
+        probe = _probe_subject(name, durable)
+        reply = await nc.request(probe, b"ping", timeout=_PROBE_TIMEOUT_SECONDS)
+        alive = reply.data == b"pong"
+        if not alive:
+            error = "任务消费者探活响应无效"
+    except NoRespondersError:
+        error = "没有运行中的任务消费者"
+    except TimeoutError:
+        error = "任务消费者探活超时"
+    except Exception as exc:
+        logger.warning("任务消费者探活失败，主题=%s，异常=%s", name, type(exc).__name__)
+        error = "任务消费者探活失败"
+    return ConsumerStatus(
+        available=nc.is_connected and not info.paused,
+        worker_alive=alive,
+        num_pending=info.num_pending,
+        num_ack_pending=info.num_ack_pending,
+        num_redelivered=info.num_redelivered,
+        num_waiting=info.num_waiting,
+        error="持久消费者已暂停" if info.paused else error,
+    )
 
 
 async def _ensure_stream(js: JetStreamContext) -> None:
@@ -177,6 +245,13 @@ async def _consume(spec: ConsumerSpec) -> None:
     backoff = 1
     limit = max(1, spec.concurrency)
     inflight: set[asyncio.Task[None]] = set()
+    ready = False
+
+    async def answer_probe(message: Msg) -> None:
+        if not ready or not nc.is_connected:
+            return
+        if message.data == b"ping" and message.reply.startswith("_INBOX."):
+            await nc.publish(message.reply, b"pong")
 
     def finished(task: asyncio.Task[None]) -> None:
         inflight.discard(task)
@@ -187,6 +262,7 @@ async def _consume(spec: ConsumerSpec) -> None:
     try:
         while True:
             sub = None
+            probe = None
             try:
                 nc = await _connection()
                 sub = await nc.jetstream().pull_subscribe(
@@ -195,10 +271,17 @@ async def _consume(spec: ConsumerSpec) -> None:
                     stream=settings.nats_stream,
                     config=ConsumerConfig(
                         ack_policy=AckPolicy.EXPLICIT,
-                        ack_wait=_ACK_WAIT_SECONDS,
+                        ack_wait=ACK_WAIT_SECONDS,
                         max_deliver=spec.max_deliver,
                     ),
                 )
+                # 拉取订阅就绪后才应答。探活权限或订阅异常不得阻塞实际消费。
+                try:
+                    monitor = _probe_subject(spec.name, spec.durable)
+                    probe = await nc.subscribe(monitor, cb=answer_probe)
+                    ready = True
+                except Exception as exc:
+                    logger.warning("订阅任务探活失败，主题=%s，异常=%s", spec.name, type(exc).__name__)
                 backoff = 1
                 while True:
                     free = limit - len(inflight)
@@ -218,6 +301,12 @@ async def _consume(spec: ConsumerSpec) -> None:
             except Exception:
                 logger.exception("任务消费者异常，%s 秒后重连，主题=%s", backoff, spec.name)
             finally:
+                ready = False
+                if probe is not None:
+                    try:
+                        await probe.unsubscribe()
+                    except Exception:
+                        logger.warning("取消任务探活订阅失败，主题=%s", spec.name, exc_info=True)
                 if sub is not None:
                     try:
                         await sub.unsubscribe()

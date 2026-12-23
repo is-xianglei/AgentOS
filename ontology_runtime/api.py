@@ -17,7 +17,9 @@ from ontology_runtime import actions as runtime_actions
 from ontology_runtime import governance as governance_scripts
 from ontology_runtime import network as network_scripts
 from ontology_runtime import service as runtime_scripts
+from ontology_runtime.cdc import CdcService
 from ontology_runtime.graph import actions as graph_actions
+from ontology_runtime.schemas import CdcReplayResponse, CdcStatusResponse, SentinelReleaseRequest
 
 router = APIRouter()
 network_router = APIRouter()
@@ -466,6 +468,41 @@ async def sentinel_notifications(
     )
 
 
+@router.get(
+    "/{ontology_id}/sentinels/cdc-status",
+    summary="当前发布的哨兵变化执行链状态",
+    response_model=ApiResponse[CdcStatusResponse],
+)
+async def sentinel_cdc_status(
+    db: DatabaseSession,
+    ontology_id: UUID,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    release_id: UUID | None = Query(default=None, description="当前页面的发布ID，已变更时返回409"),
+) -> dict[str, Any]:
+    data = await runtime_actions.cdc_status(db, workspace_id, ontology_id, release_id)
+    return ok(data, request)
+
+
+@router.post(
+    "/{ontology_id}/sentinels/cdc-dead-letters/{event_id}/replay",
+    summary="重新投递当前发布下的一条哨兵死信",
+    response_model=ApiResponse[CdcReplayResponse],
+)
+async def replay_sentinel_event(
+    db: DatabaseSession,
+    ontology_id: UUID,
+    event_id: UUID,
+    payload: SentinelReleaseRequest,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+) -> dict[str, Any]:
+    data = await CdcService(db).replay(
+        workspace_id, ontology_id, event_id, payload.expected_release_id
+    )
+    return ok(data, request)
+
+
 @router.post(
     "/{ontology_id}/sentinels/run", summary="手动触发哨兵", response_model=ApiResponse[Json]
 )
@@ -474,8 +511,10 @@ async def run_sentinels(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
+    payload: SentinelReleaseRequest | None = None,
 ):
-    return ok(await runtime_actions.run_sentinels(db, workspace_id, ontology_id), request)
+    expected = payload.expected_release_id if payload else None
+    return ok(await runtime_actions.run_sentinels(db, workspace_id, ontology_id, expected), request)
 
 
 @router.patch(

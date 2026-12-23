@@ -34,6 +34,7 @@ from ontology_runtime.models import (
     OntologyLinkInstanceRecord,
     OntologyMappingSourceRecord,
     OntologyObjectInstanceRecord,
+    OntologySentinelCdcRecord,
     OntologySentinelFiringRecord,
 )
 from ontology_runtime.service import OntologyRuntimeService
@@ -306,6 +307,7 @@ def test_projected_instances_are_visible_through_runtime_api() -> None:
             OntologyLinkInstanceRecord,
             OntologyMappingSourceRecord,
             OntologyDynamicSentinelRecord,
+            OntologySentinelCdcRecord,
             OntologyFactRecord,
             DatasetRecord,
             DatasetVersionRecord,

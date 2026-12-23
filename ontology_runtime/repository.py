@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import datetime
+from itertools import batched
 from typing import Any
 from uuid import UUID
 
@@ -30,6 +31,7 @@ from ontology_runtime.models import (
     OntologyMappingSourceRecord,
     OntologyNotificationRecord,
     OntologyObjectInstanceRecord,
+    OntologySentinelCdcRecord,
     OntologySentinelEventRecord,
     OntologySentinelFiringRecord,
     OntologySentinelMatchRecord,
@@ -40,6 +42,7 @@ from ontology_runtime.models import (
 from ontology_runtime.queries import Metric, RelationScope, SortField
 
 PURGE_ORDER = (
+    OntologySentinelCdcRecord,
     OntologyNotificationRecord,
     OntologyActionLogRecord,
     OntologySentinelFiringRecord,
@@ -60,6 +63,106 @@ PURGE_ORDER = (
 class OntologyRuntimeRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    # -------------------------------------------------------------- 哨兵变化执行链
+
+    async def insert_cdc(self, values: dict[str, Any]) -> bool:
+        model = OntologySentinelCdcRecord
+        stmt = pg_insert(model).values(**values).on_conflict_do_nothing().returning(model.id)
+        return await self.db.scalar(stmt) is not None
+
+    async def due_cdc(
+        self, now: datetime, limit: int
+    ) -> list[OntologySentinelCdcRecord]:
+        model = OntologySentinelCdcRecord
+        stmt = (
+            select(model)
+            .where(model.status.not_in(("completed", "dead")), model.available_at <= now)
+            .order_by(model.available_at, model.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def lock_cdc(
+        self,
+        event_id: UUID,
+        *,
+        statuses: tuple[str, ...] = (),
+        lease_id: UUID | None = None,
+        ontology_id: UUID | None = None,
+        release_id: UUID | None = None,
+    ) -> OntologySentinelCdcRecord | None:
+        model = OntologySentinelCdcRecord
+        stmt = select(model).where(model.id == event_id)
+        if statuses:
+            stmt = stmt.where(model.status.in_(statuses))
+        if lease_id is not None:
+            stmt = stmt.where(model.lease_id == lease_id)
+        if ontology_id is not None:
+            stmt = stmt.where(model.ontology_id == ontology_id)
+        if release_id is not None:
+            stmt = stmt.where(model.release_id == release_id)
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return await self.db.scalar(stmt)
+
+    async def cdc_counts(
+        self, ontology_id: UUID, release_id: UUID, cutoff: datetime
+    ) -> tuple[dict[str, int], int, int]:
+        model = OntologySentinelCdcRecord
+        stmt = (
+            select(
+                model.status,
+                func.count(),
+                func.count(model.last_error),
+                func.count().filter(model.available_at < cutoff),
+            )
+            .where(model.ontology_id == ontology_id, model.release_id == release_id)
+            .group_by(model.status)
+        )
+        totals: dict[str, int] = {}
+        warnings = overdue = 0
+        for status, count, errors, late in await self.db.execute(stmt):
+            totals[status] = count
+            if status == "completed":
+                warnings = errors
+            elif status != "dead":
+                overdue += late
+        return totals, warnings, overdue
+
+    async def prune_completed_cdc(self, before: datetime) -> None:
+        """只清理已完成任务。保留事件 ID 和唯一键，防止历史消息被再次当作新事件。"""
+        model = OntologySentinelCdcRecord
+        stmt = (
+            update(model)
+            .where(
+                model.is_deleted.is_(False),
+                model.status == "completed",
+                model.updated_at < before,
+            )
+            .values(is_deleted=True, deleted_at=func.now(), payload={}, last_error=None)
+            .execution_options(synchronize_session=False)
+        )
+        await self.db.execute(stmt)
+
+    async def cdc_errors(
+        self, ontology_id: UUID, release_id: UUID, *, dead_only: bool
+    ) -> list[OntologySentinelCdcRecord]:
+        model = OntologySentinelCdcRecord
+        stmt = (
+            select(model)
+            .where(
+                model.ontology_id == ontology_id,
+                model.release_id == release_id,
+                model.last_error.is_not(None),
+            )
+            .order_by(model.updated_at.desc(), model.id.desc())
+            .limit(20)
+        )
+        if dead_only:
+            stmt = stmt.where(model.status == "dead")
+        return list(await self.db.scalars(stmt))
 
     # -------------------------------------------------------------- 实例
 
@@ -589,6 +692,25 @@ class OntologyRuntimeRepository:
         if release_id is not None:
             stmt = stmt.where(OntologyDynamicSentinelRecord.bound_release_id == release_id)
         return list(await self.db.scalars(stmt.order_by(OntologyDynamicSentinelRecord.id)))
+
+    async def scheduled_dynamic_sentinels(
+        self, release_ids: Sequence[UUID]
+    ) -> list[OntologyDynamicSentinelRecord]:
+        """按当前发布批量读取待检查的动态哨兵，避免每个本体单独查询。"""
+        model = OntologyDynamicSentinelRecord
+        stmt = select(model).where(
+            model.enabled.is_(True),
+            model.retired_at.is_(None),
+            or_(
+                model.definition["on_schedule"].as_string() == "true",
+                model.definition["trigger_mode"].as_string() == "on_pattern",
+            ),
+        )
+        records = []
+        for batch in batched(release_ids, 1000):
+            query = stmt.where(model.bound_release_id.in_(batch)).order_by(model.id)
+            records.extend(await self.db.scalars(query))
+        return records
 
     async def dynamic_sentinel(
         self, ontology_id: UUID, sentinel_id: str, *, for_update: bool = False

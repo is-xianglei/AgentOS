@@ -43,6 +43,7 @@ from ontology.schemas import (
     WorkspaceSaveRequest,
 )
 from ontology_runtime import service as runtime_scripts
+from ontology_runtime import governance as governance_scripts
 
 router = APIRouter()
 domain_router = APIRouter()
@@ -53,6 +54,18 @@ class PromoteRequest(BaseModel):
     trial_run_id: UUID
     impact_hash: str = Field(min_length=1, max_length=100)
     version_label: str | None = Field(default=None, max_length=100)
+
+
+class DynamicSentinelRequest(BaseModel):
+    """助手动态哨兵的完整定义，字段形状与版本快照中的哨兵一致。"""
+
+    definition: dict[str, Any] = Field(default_factory=dict)
+    session_id: UUID | None = None
+
+
+class DynamicSentinelStateRequest(BaseModel):
+    enabled: bool
+    muted: bool = True
 
 
 # ------------------------------------------------------------------ 本体与领域
@@ -528,6 +541,115 @@ async def dynamic_sentinels(
         ),
         request,
     )
+
+
+@router.post(
+    "/{ontology_id}/dynamic-sentinels",
+    summary="创建或更新助手动态哨兵",
+    response_model=ApiResponse[dict[str, Any]],
+)
+async def upsert_dynamic_sentinel(
+    ontology_id: UUID,
+    payload: DynamicSentinelRequest,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    *, db: DatabaseSession,
+):
+    definition = dict(payload.definition)
+    data = await governance_scripts.upsert_dynamic_sentinel(
+        db,
+        workspace_id,
+        ontology_id,
+        definition,
+        current_user.id,
+        payload.session_id,
+    )
+    return ok(data, request)
+
+
+@router.put(
+    "/{ontology_id}/dynamic-sentinels/{sentinel_id}",
+    summary="更新助手动态哨兵",
+    response_model=ApiResponse[dict[str, Any]],
+)
+async def update_dynamic_sentinel(
+    ontology_id: UUID,
+    sentinel_id: str,
+    payload: DynamicSentinelRequest,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    *, db: DatabaseSession,
+):
+    definition = {**payload.definition, "id": sentinel_id}
+    data = await governance_scripts.upsert_dynamic_sentinel(
+        db,
+        workspace_id,
+        ontology_id,
+        definition,
+        current_user.id,
+        payload.session_id,
+    )
+    return ok(data, request)
+
+
+@router.post(
+    "/{ontology_id}/dynamic-sentinels/{sentinel_id}/trial",
+    summary="试跑助手动态哨兵",
+    response_model=ApiResponse[dict[str, Any]],
+)
+async def trial_dynamic_sentinel(
+    ontology_id: UUID,
+    sentinel_id: str,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
+):
+    data = await governance_scripts.trial_dynamic_sentinel(
+        db, workspace_id, ontology_id, sentinel_id
+    )
+    return ok(data, request)
+
+
+@router.patch(
+    "/{ontology_id}/dynamic-sentinels/{sentinel_id}/operational-state",
+    summary="设置助手动态哨兵启停与静默",
+    response_model=ApiResponse[dict[str, Any]],
+)
+async def set_dynamic_sentinel_state(
+    ontology_id: UUID,
+    sentinel_id: str,
+    payload: DynamicSentinelStateRequest,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
+):
+    data = await governance_scripts.set_dynamic_sentinel_state(
+        db,
+        workspace_id,
+        ontology_id,
+        sentinel_id,
+        payload.enabled,
+        payload.muted,
+    )
+    return ok(data, request)
+
+
+@router.delete(
+    "/{ontology_id}/dynamic-sentinels/{sentinel_id}",
+    summary="退役助手动态哨兵",
+    response_model=ApiResponse[None],
+)
+async def delete_dynamic_sentinel(
+    ontology_id: UUID,
+    sentinel_id: str,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
+):
+    await governance_scripts.retire_dynamic_sentinel(db, workspace_id, ontology_id, sentinel_id)
+    return ok(None, request)
 
 
 @router.get("/{ontology_id}/sentinels/{sentinel_id}/skill", summary="导出哨兵 Skill（zip）")

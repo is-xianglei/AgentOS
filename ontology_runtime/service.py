@@ -21,6 +21,7 @@ from ontology.models import OntologyRecord, OntologyVersionRecord
 from ontology.projection import object_label, object_label_fields
 from ontology.sentinels import sentinel_status
 from ontology.service import OntologyService, ReleaseContract, require_manager
+from ontology_runtime.cdc import CdcService
 from ontology_runtime.facts import FactDraft, FactWriter, lock_ontology_runtime, property_facts
 from ontology_runtime.models import (
     OntologyFactRecord,
@@ -195,6 +196,7 @@ class OntologyRuntimeService:
                     else None,
                     "definition_revision": item.definition_revision,
                     "validation_report": item.validation_report,
+                    "last_scanned_at": iso(item.last_scanned_at),
                     "last_trial_at": iso(item.last_trial_at),
                     "last_trial_report": item.last_trial_report,
                     "trial_current": trial_current,
@@ -349,15 +351,17 @@ class OntologyRuntimeService:
         for item in await self.repo.dynamic_sentinels(ontology.id):
             item.enabled = False
             item.status = "disabled"
+            item.last_scanned_at = None
             item.last_trial_at = None
             item.last_trial_release_id = None
             item.last_trial_revision = None
             item.last_trial_report = None
-        SentinelTrigger(
+        activation = SentinelTrigger(
             ontology_id=ontology.id,
             release_id=release.id,
             event_kind="release_activation",
-        ).defer(self.db)
+        )
+        await CdcService(self.db).enqueue(activation)
         await self.db.flush()
         return ActivationStats(objects=len(rows), links=len(link_rows), facts=facts)
 

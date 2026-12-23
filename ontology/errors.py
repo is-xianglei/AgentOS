@@ -15,6 +15,7 @@ ERRORS: dict[str, tuple[int, str]] = {
     "instance_not_found": (404, "实例不存在"),
     "action_not_found": (404, "动作不存在"),
     "function_not_found": (404, "函数不存在"),
+    "sentinel_event_not_found": (404, "当前发布下不存在该哨兵事件"),
     "sentinel_not_found": (404, "哨兵不存在"),
     "mapping_not_found": (404, "映射不存在"),
     "action_log_not_found": (404, "动作日志不存在"),

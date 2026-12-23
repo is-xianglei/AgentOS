@@ -22,6 +22,7 @@ from ontology.gates import mapping_binding_mode
 from ontology.models import OntologyRecord, OntologyVersionRecord
 from ontology.service import OntologyService, require_manager
 from ontology_runtime.action_engine import ActionEngine, ActionRequest, view_of
+from ontology_runtime.cdc import CdcService
 from ontology_runtime.evaluation import ExternalEffect
 from ontology_runtime.facts import FactDraft, FactWriter, lock_ontology_runtime
 from ontology_runtime.models import OntologyActionLogRecord
@@ -65,6 +66,8 @@ class GovernanceService:
         for_update: bool = False,
     ) -> tuple[OntologyRecord, OntologyVersionRecord]:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=for_update)
+        if for_update and ontology.status == "archived":
+            raise ontology_error("release_context_changed", "本体已归档，无法执行动作或修改运行状态")
         return ontology, await self.ontologies.require_release(ontology, release_id)
 
     async def _release_numbers(self, ontology: OntologyRecord) -> dict[UUID, str]:
@@ -643,7 +646,7 @@ class GovernanceService:
             )
         )
         for trigger in run.triggers:
-            trigger.defer(self.db)
+            await CdcService(self.db).enqueue(trigger)
         external = (
             (ExternalEffect(run.log.id, ontology.id, tuple(run.external)),) if run.external else ()
         )
@@ -723,6 +726,8 @@ class GovernanceService:
         if decision == "approved":
             await self._check_application_approval(workspace_id, ontology_id, log_id)
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+        if ontology.status == "archived":
+            raise ontology_error("release_context_changed", "本体已归档，无法裁决动作")
         log = await self.repo.action_log(ontology.id, log_id, for_update=True)
         if log is None:
             raise ontology_error("action_log_not_found", details={"log_id": log_id})
@@ -785,7 +790,7 @@ class GovernanceService:
                 )
             )
             for trigger in run.triggers:
-                trigger.defer(self.db)
+                await CdcService(self.db).enqueue(trigger)
             run.log.related_log_id = log.id
             log.related_log_id = run.log.id
             await self.db.flush()
@@ -956,6 +961,8 @@ class GovernanceService:
             "compatibility": "current_release",
         }
         record = await self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
+        if record is not None and record.retired_at is not None:
+            raise ontology_error("sentinel_not_found")
         if record is None:
             record = OntologyDynamicSentinelRecord(
                 ontology_id=ontology.id,
@@ -971,8 +978,12 @@ class GovernanceService:
             )
             self.db.add(record)
         else:
+            # 定义可能重新绑定到另一个发布，只清理原绑定的命中、模式状态和游标。
+            if record.bound_release_id is not None:
+                await self.repo.clear_sentinel_state(record.bound_release_id, sentinel_id)
             record.definition = definition
             record.definition_revision += 1
+            record.last_scanned_at = None
             record.bound_release_id = release.id
             record.validation_report = report
             record.enabled = False
@@ -996,7 +1007,7 @@ class GovernanceService:
 
         ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
         record = await self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
-        if record is None:
+        if record is None or record.retired_at is not None:
             raise ontology_error("sentinel_not_found")
         definition = dict(record.definition or {})
         types = sorted(bound_type_ids(definition))
@@ -1041,7 +1052,7 @@ class GovernanceService:
     ) -> dict[str, Any]:
         ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
         record = await self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
-        if record is None:
+        if record is None or record.retired_at is not None:
             raise ontology_error("sentinel_not_found")
         if enabled:
             report = record.last_trial_report or {}
@@ -1057,13 +1068,17 @@ class GovernanceService:
                 )
             if not record.enabled:
                 record.enable_generation += 1
-                SentinelTrigger(
+                activation_event = SentinelTrigger(
                     ontology_id=ontology.id,
                     release_id=release.id,
                     event_kind="dynamic_activation",
                     sentinel_id=sentinel_id,
                     enable_generation=record.enable_generation,
-                ).defer(self.db)
+                    definition_revision=record.definition_revision,
+                )
+                await CdcService(self.db).enqueue(activation_event)
+        elif record.enabled and record.bound_release_id is not None:
+            await self.repo.clear_sentinel_state(record.bound_release_id, sentinel_id)
         record.enabled = enabled
         record.muted = muted
         record.status = "disabled" if not enabled else "shadow" if muted else "online"
@@ -1072,6 +1087,22 @@ class GovernanceService:
         return next(
             item for item in sentinel_views if item["id"] == sentinel_id
         )
+
+    async def retire_dynamic_sentinel(
+        self, workspace_id: UUID, ontology_id: UUID, sentinel_id: str
+    ) -> None:
+        """退役助手创建的动态哨兵，保留记录以便审计。"""
+        ontology, _ = await self.context(workspace_id, ontology_id, for_update=True)
+        record = await self.repo.dynamic_sentinel(ontology.id, sentinel_id, for_update=True)
+        if record is None or record.retired_at is not None:
+            raise ontology_error("sentinel_not_found")
+        if record.bound_release_id is not None:
+            await self.repo.clear_sentinel_state(record.bound_release_id, sentinel_id)
+        record.retired_at = utc_now()
+        record.enabled = False
+        record.muted = True
+        record.status = "disabled"
+        await self.db.flush()
 
     async def set_sentinel_state(
         self,
@@ -1089,6 +1120,8 @@ class GovernanceService:
         enable_generation 加 1；监听变化的哨兵另写一条 builtin_activation 事件，按现有实例评估一次。
         """
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+        if ontology.status == "archived":
+            raise ontology_error("release_context_changed", "本体已归档，无法修改哨兵运行状态")
         if ontology.current_release_id != expected_release_id:
             raise ontology_error(
                 "release_context_changed",
@@ -1126,13 +1159,14 @@ class GovernanceService:
         if activation:
             runtime.enable_generation += 1
             if definition.get("on_change", True):
-                SentinelTrigger(
+                activation_event = SentinelTrigger(
                     ontology_id=ontology.id,
                     release_id=release.id,
                     event_kind="builtin_activation",
                     sentinel_id=sentinel_id,
                     enable_generation=runtime.enable_generation,
-                ).defer(self.db)
+                )
+                await CdcService(self.db).enqueue(activation_event)
         await self.db.flush()
         return (await self.runtime.sentinel_views(ontology, release, [definition]))[0]
 
@@ -1338,3 +1372,9 @@ async def set_dynamic_sentinel_state(
     return await GovernanceService(db).set_dynamic_sentinel_state(
         workspace_id, ontology_id, sentinel_id, enabled, muted
     )
+
+
+async def retire_dynamic_sentinel(
+    db: AsyncSession, workspace_id: UUID, ontology_id: UUID, sentinel_id: str
+) -> None:
+    await GovernanceService(db).retire_dynamic_sentinel(workspace_id, ontology_id, sentinel_id)

@@ -242,6 +242,23 @@ class OntologyRepository:
             stmt = stmt.where(OntologyVersionRecord.ontology_id == ontology_id)
         return {row.id: row.ontology_id for row in await self.db.execute(stmt)}
 
+    async def current_sentinel_definitions(self) -> list[tuple[UUID, UUID, list[dict[str, Any]]]]:
+        """后台扫描只读各本体当前发布的哨兵定义，归档后保留的发布指针不参与扫描。"""
+        version = OntologyVersionRecord
+        owner = OntologyRecord
+        stmt = (
+            select(owner.id, version.id, version.snapshot["sentinels"])
+            .join(version, version.id == owner.current_release_id)
+            .where(
+                owner.status == "published",
+                version.ontology_id == owner.id,
+                version.node_kind == "release",
+                version.lifecycle_status == "released",
+            )
+            .order_by(owner.id)
+        )
+        return [(oid, rid, items or []) for oid, rid, items in await self.db.execute(stmt)]
+
     async def release_details(
         self,
         workspace_id: UUID,

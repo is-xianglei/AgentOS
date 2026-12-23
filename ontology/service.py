@@ -133,6 +133,15 @@ class ReleaseRef:
 
 
 @dataclass(frozen=True)
+class SentinelRelease:
+    """供后台定时检查使用的当前正式发布。"""
+
+    ontology_id: UUID
+    release_id: UUID
+    sentinels: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
 class ReleaseContract:
     """应用固定的本体结构和当前正式投影，同一版本可共享快照。"""
 
@@ -273,6 +282,14 @@ class OntologyService:
         if ontology.current_release_id is None:
             return None
         return await self.repo.get_version(ontology.id, ontology.current_release_id)
+
+    async def current_sentinel_releases(self) -> tuple[SentinelRelease, ...]:
+        """没有内置哨兵的发布也可能绑定动态哨兵，保留其发布 ID。"""
+        releases = []
+        for ontology_id, release_id, items in await self.repo.current_sentinel_definitions():
+            definitions = tuple(item for item in items if isinstance(item, dict))
+            releases.append(SentinelRelease(ontology_id, release_id, definitions))
+        return tuple(releases)
 
     async def dataset_bindings(self, workspace_id: UUID, dataset_id: UUID) -> list[dict[str, Any]]:
         """引用该数据集的映射：工作区内可编辑草稿与当前发布的快照（docs/data-integration-design.html I8）。

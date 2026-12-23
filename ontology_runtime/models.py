@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -56,6 +57,7 @@ NOTIFICATION_STATUSES = ("delivered",)
 CHANGE_KINDS = ("created", "updated", "deleted")
 EVENT_SOURCES = ("organic", "release_activation")
 PATTERN_STATE_STATUSES = ("active", "completed")
+CDC_STATUSES = ("pending", "held", "processing", "retry", "completed", "dead")
 
 
 def _json_object(comment: str) -> Any:
@@ -439,6 +441,9 @@ class OntologyDynamicSentinelRecord(Base):
     enable_generation: Mapped[int] = mapped_column(
         Integer, default=1, server_default="1", comment="启用代数"
     )
+    last_scanned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="最近一次成功扫描的时间"
+    )
     validation_report: Mapped[dict[str, Any] | None] = mapped_column(
         MutableDict.as_mutable(json_type(none_as_null=True)),
         nullable=True,
@@ -703,6 +708,49 @@ class OntologyNotificationRecord(Base):
         String(64), nullable=True, comment="相关实例的业务键（对应 ontology_object_instances.instance_key）"
     )
     status: Mapped[str] = mapped_column(String(16), comment="状态：delivered")
+
+
+class OntologySentinelCdcRecord(Base):
+    """与业务变更同事务写入的评估任务。发布与消费分别持短租约，迟到的结果不能覆盖新租约。"""
+
+    __tablename__ = "ontology_sentinel_cdc_outbox"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_sentinel_cdc_dedupe"),
+        CheckConstraint(sql_in("status", CDC_STATUSES), name="ck_sentinel_cdc_status"),
+        Index("ix_sentinel_cdc_scope", "ontology_id", "release_id", "status", "updated_at"),
+        Index(
+            "ix_sentinel_cdc_due",
+            "available_at",
+            "id",
+            postgresql_where=text("is_deleted = false AND status NOT IN ('completed', 'dead')"),
+        ),
+        {"schema": "ontology", "comment": "哨兵变化执行链事务发件箱"},
+    )
+
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="变化事件ID，首条触发记录复用此ID")
+    ontology_id: Mapped[UUID] = _ontology_fk()
+    release_id: Mapped[UUID] = mapped_column(
+        ForeignKey("ontology.ontology_versions.id", ondelete="CASCADE"),
+        comment="所属发布ID（关联 ontology_versions.id 主键）",
+    )
+    chain_id: Mapped[UUID] = mapped_column(comment="本轮变化及其级联共用的因果链ID")
+    event_kind: Mapped[str] = mapped_column(String(32), comment="变化或控制事件类型")
+    dedupe_key: Mapped[str] = mapped_column(String(255), comment="事件或控制轮次的幂等键")
+    payload: Mapped[dict[str, Any]] = _json_object(
+        "评估范围，id 关联本表主键，ontology_id 关联 ontologies.id 主键，"
+        "release_id 关联 ontology_versions.id 主键，哨兵与类型ID来自发布快照或动态定义"
+    )
+    status: Mapped[str] = mapped_column(String(16), comment="待处理、投递中、执行中、重试、完成或死信")
+    lease_id: Mapped[UUID | None] = mapped_column(comment="当前投递或执行租约标识")
+    message_id: Mapped[UUID | None] = mapped_column(comment="同一轮待认领消息的队列去重标识")
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), comment="下次可投递时间，持有租约时为恢复时限"
+    )
+    attempts: Mapped[int] = mapped_column(default=0, server_default="0", comment="已认领执行次数")
+    publish_attempts: Mapped[int] = mapped_column(
+        default=0, server_default="0", comment="本轮被消费者认领前的投递次数"
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, comment="可对外展示的最近错误摘要")
 
 
 class OntologySentinelEventRecord(Base):

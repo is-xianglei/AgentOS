@@ -94,6 +94,7 @@ from ontology_runtime.models import (  # noqa: F401
     OntologyMappingSourceRecord,
     OntologyNotificationRecord,
     OntologyObjectInstanceRecord,
+    OntologySentinelCdcRecord,
     OntologySentinelEventRecord,
     OntologySentinelFiringRecord,
     OntologySentinelMatchRecord,

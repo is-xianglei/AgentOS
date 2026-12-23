@@ -208,12 +208,13 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "create_ontology", "import_ontology", "update_ontology", "delete_ontology",
             "create_domain", "update_domain", "delete_domain", "create_draft", "delete_draft",
             "save_workspace", "save_mappings", "save_layout",
+            "upsert_dynamic_sentinel", "update_dynamic_sentinel",
         },
         Permission.ONTOLOGY_EXECUTE: {
-            "trial_preflight", "run_trial",
+            "trial_preflight", "run_trial", "trial_dynamic_sentinel",
         },
         Permission.ONTOLOGY_MANAGE: {
-            "promote",
+            "promote", "set_dynamic_sentinel_state", "delete_dynamic_sentinel",
         },
     },
     "ontology.mapping_suggestions.api": {
@@ -239,7 +240,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "overview", "runtime_summary", "catalog", "list_objects", "list_links",
             "instance_stats", "instance_detail", "instance_facts", "instance_as_of",
             "pending_actions", "autonomy",
-            "sentinels", "object_set_aggregates", "sentinel_notifications",
+            "sentinels", "object_set_aggregates", "sentinel_notifications", "sentinel_cdc_status",
             "sentinel_firings", "recent_facts", "action_logs", "graph",
             "graph_neighbors", "graph_path", "graph_degree", "graph_top_nodes", "graph_ask",
             "network_overview", "network_graph", "network_instance", "network_paths",
@@ -250,7 +251,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "graph_cypher", "graph_sync",
         },
         Permission.ONTOLOGY_EXECUTE: {
-            "run_sentinels", "run_action", "test_function",
+            "run_sentinels", "run_action", "test_function", "replay_sentinel_event",
         },
     },
     "plan.api": {
