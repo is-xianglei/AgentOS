@@ -5,21 +5,21 @@
 datasets.lake_columns。每列 TEXT NOT NULL，缺失值存空串；主键契约建成主键。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from uuid import UUID
 
 from sqlalchemy import (
     Column,
+    ColumnElement,
     MetaData,
     PrimaryKeyConstraint,
     Table,
     Text,
-    and_,
     delete,
     func,
-    or_,
     select,
     text,
+    tuple_,
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,20 +98,21 @@ async def upsert_rows(
 ) -> None:
     table = _table(dataset_id, lake_columns, primary_key)
     keys = [lake_columns[name] for name in primary_key]
+    stmt = insert(table)
+    others = {
+        column.name: stmt.excluded[column.name]
+        for column in table.columns
+        if column.name not in keys
+    }
+    stmt = (
+        stmt.on_conflict_do_update(index_elements=keys, set_=others)
+        if others
+        else stmt.on_conflict_do_nothing(index_elements=keys)
+    )
+    # 由驱动分批绑定参数，宽表不再把整批所有列拼成一条 SQL。
     for start in range(0, len(rows), _BATCH):
         batch = [_to_physical(row, lake_columns) for row in rows[start : start + _BATCH]]
-        stmt = insert(table).values(batch)
-        others = {
-            column.name: stmt.excluded[column.name]
-            for column in table.columns
-            if column.name not in keys
-        }
-        stmt = (
-            stmt.on_conflict_do_update(index_elements=keys, set_=others)
-            if others
-            else (stmt.on_conflict_do_nothing(index_elements=keys))
-        )
-        await db.execute(stmt)
+        await db.execute(stmt, batch)
 
 
 async def insert_rows(
@@ -126,7 +127,7 @@ async def insert_rows(
     for start in range(0, len(rows), _BATCH):
         batch = [_to_physical(row, lake_columns) for row in rows[start : start + _BATCH]]
         if batch:
-            await db.execute(insert(table).values(batch))
+            await db.execute(insert(table), batch)
 
 
 async def clear_rows(
@@ -142,12 +143,9 @@ async def delete_rows(
     primary_key: Sequence[str],
     rows: Sequence[Row],
 ) -> None:
-    if not rows:
-        return
     table = _table(dataset_id, lake_columns, primary_key)
-    for row in rows:
-        conditions = [table.c[lake_columns[name]] == (row.get(name) or "") for name in primary_key]
-        await db.execute(delete(table).where(*conditions))
+    for condition in _key_batches(table, lake_columns, primary_key, rows):
+        await db.execute(delete(table).where(condition))
 
 
 async def read_rows(
@@ -167,6 +165,19 @@ async def read_rows(
     return [_to_logical(dict(row._mapping), lake_columns) for row in await db.execute(stmt)]
 
 
+async def stream_batches(
+    db: AsyncSession, dataset_id: UUID, lake_columns: Mapping[str, str], primary_key: Sequence[str]
+) -> AsyncIterator[list[Row]]:
+    """覆盖和无主键去重按批扫描旧表，避免把湖内全表加载到进程。"""
+    table = _table(dataset_id, lake_columns, primary_key)
+    result = await db.stream(select(table).execution_options(yield_per=_BATCH))
+    try:
+        async for batch in result.mappings().partitions(_BATCH):
+            yield [_to_logical(row, lake_columns) for row in batch]
+    finally:
+        await result.close()
+
+
 async def count_rows(
     db: AsyncSession, dataset_id: UUID, lake_columns: Mapping[str, str], primary_key: Sequence[str]
 ) -> int:
@@ -181,17 +192,32 @@ async def rows_by_keys(
     primary_key: Sequence[str],
     keys: Sequence[Row],
 ) -> list[Row]:
-    """按主键值取行；keys 是只含主键列的行。"""
+    """按主键值取行，忽略输入中的其他列。"""
     if not keys or not primary_key:
         return []
     table = _table(dataset_id, lake_columns, primary_key)
     found: list[Row] = []
-    for start in range(0, len(keys), _BATCH):
-        conditions = [
-            and_(*(table.c[lake_columns[name]] == (key.get(name) or "") for name in primary_key))
-            for key in keys[start : start + _BATCH]
-        ]
-        stmt = select(table).where(or_(*conditions))
-        result = await db.execute(stmt)
+    for condition in _key_batches(table, lake_columns, primary_key, keys):
+        result = await db.execute(select(table).where(condition))
         found.extend(_to_logical(dict(row._mapping), lake_columns) for row in result)
     return found
+
+
+def _key_batches(
+    table: Table,
+    lake_columns: Mapping[str, str],
+    primary_key: Sequence[str],
+    keys: Sequence[Row],
+) -> Iterator[ColumnElement[bool]]:
+    """按联合主键宽度限制绑定参数，读取和删除共用相同的键匹配规则。"""
+    if not primary_key:
+        raise ValueError("按键操作必须指定主键")
+    columns = [table.c[lake_columns[name]] for name in primary_key]
+    batch_size = min(_BATCH, 30_000 // len(columns))
+    for start in range(0, len(keys), batch_size):
+        batch = keys[start : start + batch_size]
+        if len(columns) == 1:
+            yield columns[0].in_([key.get(primary_key[0]) or "" for key in batch])
+        else:
+            values = [tuple(key.get(name) or "" for name in primary_key) for key in batch]
+            yield tuple_(*columns).in_(values)

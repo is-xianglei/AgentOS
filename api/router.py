@@ -10,6 +10,7 @@ from dataset import api as dataset_api
 from dataset.assets import api as asset_api
 from dataset.pipeline import api as pipeline_api
 from dataset.tasks import api as pipeline_task_api
+from datasource import api as datasource_api
 from department import api as department_api
 from group import api as group_api
 from interaction import api as interaction_api
@@ -105,3 +106,4 @@ api_router.include_router(
     dataset_api.public_router, prefix="/public/manual-datasets", tags=["datasets"]
 )
 api_router.include_router(dataset_api.curated_router, prefix="/curated", tags=["datasets"])
+api_router.include_router(datasource_api.router, prefix="/data-sources", tags=["data-sources"])

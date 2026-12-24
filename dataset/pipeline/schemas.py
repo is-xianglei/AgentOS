@@ -96,6 +96,9 @@ class DryRunOutput(BaseModel):
     rows_out: int
     columns: list[str]
     raw_columns: list[str] = Field(description="应用字段契约前的原始输出列")
+    raw_column_types: dict[str, str] = Field(
+        default_factory=dict, description="SQL 查询原始输出列的建议字段类型"
+    )
     sample: list[dict[str, Any]]
     gate_error: str | None
     pk: str

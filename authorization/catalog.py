@@ -50,6 +50,9 @@ class Permission(StrEnum):
     PIPELINE_READ = "pipeline.read"
     PIPELINE_WRITE = "pipeline.write"
     PIPELINE_RUN = "pipeline.run"
+    DATASOURCE_READ = "datasource.read"
+    DATASOURCE_MANAGE = "datasource.manage"
+    DATASOURCE_USE = "datasource.use"
     ONTOLOGY_READ = "ontology.read"
     ONTOLOGY_WRITE = "ontology.write"
     ONTOLOGY_MANAGE = "ontology.manage"
@@ -106,6 +109,9 @@ PERMISSION_CATALOG: tuple[tuple[Permission, str, str, bool], ...] = (
     (Permission.PIPELINE_READ, "流水线", "查看流水线及任务", True),
     (Permission.PIPELINE_WRITE, "流水线", "创建和配置流水线及任务", True),
     (Permission.PIPELINE_RUN, "流水线", "运行流水线、脚本与任务", True),
+    (Permission.DATASOURCE_READ, "数据源", "查看外部数据库数据源", True),
+    (Permission.DATASOURCE_MANAGE, "数据源", "管理外部数据库连接与授权", True),
+    (Permission.DATASOURCE_USE, "数据源", "使用已授权的外部数据库连接", True),
     (Permission.ONTOLOGY_READ, "本体", "查看本体和运行数据", True),
     (Permission.ONTOLOGY_WRITE, "本体", "编辑本体与探索材料", True),
     (Permission.ONTOLOGY_MANAGE, "本体", "发布本体与管理运行态", True),

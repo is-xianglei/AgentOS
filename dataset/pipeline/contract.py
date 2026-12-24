@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import UUID
 
+from dataset.rows import to_text
+
 FIELD_TYPES = ("string", "integer", "float", "boolean", "timestamp", "json")
 TYPE_ALIASES = {
     "int": "integer",
@@ -188,38 +190,45 @@ def output_columns(rows: Rows, limit: int = 50) -> list[str]:
     return list(columns)
 
 
-# ------------------------------------------------------------------ 全量校验（validate-definitions）
+# ------------------------------------------------------------------ 试运行结果校验（validate-definitions）
 
 
 def _issue(field_key: str, message: str, severity: str = "error") -> dict[str, str]:
     return {"field_key": field_key, "severity": severity, "message": message}
 
 
-def full_validation(
-    definitions: Sequence[Any], rows: Rows, *, truncated: bool
+def validate_preview(
+    definitions: Sequence[Any],
+    rows: Rows,
+    *,
+    truncated: bool,
+    is_sql: bool,
 ) -> list[dict[str, str]]:
-    """照参考 validate_column_definitions：结构、原始列存在、类型、主键、非空逐项检查（全量数据）。"""
+    """SQL 使用源端限量的预览样本，其他引擎要求暂存完整输出。"""
     issues: list[dict[str, str]] = []
-    if truncated:
+    if truncated and not is_sql:
         issues.append(
             _issue("", f"试运行输出超过暂存上限，本次仅有 {len(rows):,} 行，无法完成全量发布校验")
         )
     issues.extend(_issue("", message) for message in validate_contract_structure(definitions))
     normalized = normalize_definitions(definitions)
-    present = set(output_columns(rows, limit=len(rows)))
-    seen: set[str] = set()
+    columns = output_columns(rows, limit=len(rows))
+    present = set(columns)
+    # 数据库取数的任务继承发布契约，必须覆盖查询的全部输出列。
+    if is_sql:
+        if not rows:
+            issues.append(_issue("", "SQL 试运行结果为空，请调整查询并重新执行预览"))
+            return issues
+        if not normalized:
+            issues.append(_issue("", "数据库流水线发布前必须定义至少一个输出字段"))
+        else:
+            sources = {item["source_key"] for item in normalized}
+            missing = [column for column in columns if column not in sources]
+            if missing:
+                issues.append(_issue("", f"字段契约缺少查询输出列：{'、'.join(missing[:20])}"))
+    scope = "试运行样本" if is_sql and truncated else "试运行结果"
     for item in normalized:
         field, source = item["field_key"], item["source_key"]
-        if not FIELD_KEY_RE.match(field):
-            issues.append(
-                _issue(
-                    field,
-                    f"字段标识「{field}」不合法：须以字母或下划线开头，仅含字母/数字/下划线（入湖列名约束）",
-                )
-            )
-        if field in seen:
-            issues.append(_issue(field, f"字段标识「{field}」重复：多个列映射到了同一个入湖列名"))
-        seen.add(field)
         if source not in present:
             issues.append(_issue(field, f"原始列「{source}」在流水线输出中不存在"))
             continue
@@ -246,7 +255,7 @@ def full_validation(
             issues.append(
                 _issue(
                     item["field_key"],
-                    f"列「{item['field_key']}」不允许为空，但全量数据中存在 {empty} 个空值",
+                    f"列「{item['field_key']}」不允许为空，但{scope}中存在 {empty} 个空值",
                 )
             )
     return issues
@@ -261,16 +270,16 @@ def _primary_key_issues(keys: Sequence[Mapping[str, Any]], rows: Rows) -> list[d
                 return [
                     _issue(
                         str(item["field_key"]),
-                        f"主键列「{item['field_key']}」第 {index} 行为空：主键值必须全量非空",
+                        f"主键列「{item['field_key']}」第 {index} 行为空，主键值不能为空",
                     )
                 ]
-        identity = tuple(str(row.get(item["source_key"])).strip() for item in keys)
+        identity = tuple((to_text(row.get(item["source_key"])) or "").strip() for item in keys)
         if identity in seen:
             return [
                 _issue(
                     str(keys[0]["field_key"]),
                     f"主键组合「{labels}」第 {seen[identity]} 行与第 {index} 行重复"
-                    f"（全量校验，共 {len(rows)} 行）",
+                    f"（本次校验共 {len(rows)} 行）",
                 )
             ]
         seen[identity] = index
@@ -281,6 +290,17 @@ def _primary_key_issues(keys: Sequence[Mapping[str, Any]], rows: Rows) -> list[d
 
 
 def apply_contract(
+    dataset_name: str, definitions: Sequence[Mapping[str, Any]], rows: Rows
+) -> list[dict[str, Any]]:
+    """预览时校验完整契约，正式任务另按入库策略处理重复行。"""
+    result = map_contract_rows(dataset_name, definitions, rows)
+    keys = primary_keys(normalize_definitions(definitions))
+    if keys:
+        check_primary_key(dataset_name, keys, result)
+    return result
+
+
+def map_contract_rows(
     dataset_name: str, definitions: Sequence[Mapping[str, Any]], rows: Rows
 ) -> list[dict[str, Any]]:
     """照参考 apply_column_contract：按契约改名重排，非空与类型硬校验，契约外的列直接失败。"""
@@ -337,18 +357,11 @@ def apply_contract(
         raise PipelineContractError(
             f"数据集「{dataset_name}」类型校验未通过：{'；'.join(problems)}。请修正后再保存"
         )
-    keys = primary_keys(normalized)
-    if keys:
-        _check_gate_primary_key(dataset_name, keys, result)
     return result
 
 
 def check_primary_key(dataset_name: str, keys: Sequence[str], rows: Rows) -> None:
     """本次输出的主键非空、唯一（照参考 LakeGateStream.finish）。"""
-    _check_gate_primary_key(dataset_name, keys, rows)
-
-
-def _check_gate_primary_key(dataset_name: str, keys: Sequence[str], rows: Rows) -> None:
     scope = "本次输出"
     seen: dict[tuple[str, ...], int] = {}
     for index, row in enumerate(rows, start=1):
@@ -358,7 +371,7 @@ def _check_gate_primary_key(dataset_name: str, keys: Sequence[str], rows: Rows) 
                     f"数据集「{dataset_name}」{scope}第 {index} 行的主键列「{key}」为空。"
                     "主键值必须非空，否则该行无法获得稳定身份。请在流水线中过滤或补全该列。"
                 )
-        identity = tuple(str(row.get(key)).strip() for key in keys)
+        identity = tuple((to_text(row.get(key)) or "").strip() for key in keys)
         if identity in seen:
             raise PipelineContractError(
                 f"数据集「{dataset_name}」{scope}第 {seen[identity]} 行与第 {index} 行主键重复"

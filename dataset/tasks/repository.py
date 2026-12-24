@@ -38,7 +38,28 @@ class TaskRepository:
         if workspace_id is not None:
             stmt = stmt.where(PipelineTaskRecord.workspace_id == workspace_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self.db.scalars(stmt)).first()
+
+    async def claimable(
+        self, workspace_id: UUID, task_id: UUID, now: datetime
+    ) -> PipelineTaskRecord | None:
+        """收尾可能仍在写入大量数据，先由 SQL 排除有效租约，避免等待它的行锁。"""
+        task = PipelineTaskRecord
+        stmt = (
+            select(task)
+            .where(
+                task.workspace_id == workspace_id,
+                task.id == task_id,
+                or_(
+                    task.execution_token.is_(None),
+                    task.lease_expires_at.is_(None),
+                    task.lease_expires_at <= now,
+                ),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         return (await self.db.scalars(stmt)).first()
 
     async def page(
@@ -107,8 +128,11 @@ class TaskRepository:
             select(PipelineTaskRecord)
             .where(
                 PipelineTaskRecord.status == "running",
-                PipelineTaskRecord.lease_expires_at.is_not(None),
-                PipelineTaskRecord.lease_expires_at <= now,
+                or_(
+                    PipelineTaskRecord.execution_token.is_(None),
+                    PipelineTaskRecord.lease_expires_at.is_(None),
+                    PipelineTaskRecord.lease_expires_at <= now,
+                ),
             )
             .with_for_update(skip_locked=True)
         )
@@ -125,13 +149,19 @@ class TaskRepository:
     # -------------------------------------------------------------- 流水线
 
     async def pipeline(
-        self, workspace_id: UUID, pipeline_id: UUID, *, for_update: bool = False
+        self,
+        workspace_id: UUID,
+        pipeline_id: UUID,
+        *,
+        for_update: bool = False,
+        skip_locked: bool = False,
     ) -> PipelineRecord | None:
         stmt = select(PipelineRecord).where(
             PipelineRecord.id == pipeline_id, PipelineRecord.workspace_id == workspace_id
         )
         if for_update:
-            stmt = stmt.with_for_update(key_share=True)
+            stmt = stmt.with_for_update(key_share=True, skip_locked=skip_locked)
+            stmt = stmt.execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
     async def pipelines(self, ids: Sequence[UUID]) -> dict[UUID, PipelineRecord]:
@@ -160,8 +190,43 @@ class TaskRepository:
     async def run(self, run_id: UUID, *, for_update: bool = False) -> PipelineRunRecord | None:
         stmt = select(PipelineRunRecord).where(PipelineRunRecord.id == run_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
+
+    async def run_for_trigger(self, task_id: UUID, trigger_id: str) -> PipelineRunRecord | None:
+        stmt = select(PipelineRunRecord).where(
+            PipelineRunRecord.task_id == task_id,
+            PipelineRunRecord.trigger_id == trigger_id,
+        )
+        return (await self.db.scalars(stmt)).first()
+
+    async def unfinished_runs(self, task_id: UUID) -> list[PipelineRunRecord]:
+        """接管或删除前按收尾的顺序锁定旧运行，再锁任务。"""
+        stmt = (
+            select(PipelineRunRecord)
+            .where(
+                PipelineRunRecord.task_id == task_id,
+                PipelineRunRecord.status.in_(("pending", "running")),
+            )
+            .order_by(PipelineRunRecord.id)
+            .with_for_update()
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def last_watermark_stats(self, task_id: UUID, pipeline_id: UUID) -> dict[str, Any] | None:
+        """失败和空批次都不能替代上次实际推进水位的运行。"""
+        stmt = (
+            select(PipelineRunRecord.stats)
+            .where(
+                PipelineRunRecord.task_id == task_id,
+                PipelineRunRecord.pipeline_id == pipeline_id,
+                PipelineRunRecord.status == "success",
+                PipelineRunRecord.stats["watermark_after"].as_string().is_not(None),
+            )
+            .order_by(PipelineRunRecord.created_at.desc(), PipelineRunRecord.id.desc())
+            .limit(1)
+        )
+        return await self.db.scalar(stmt)
 
     async def latest_runs(self, task_ids: Sequence[UUID]) -> dict[UUID, PipelineRunRecord]:
         """每个任务最近一次运行（created_at 最大）。"""
@@ -283,6 +348,7 @@ class TaskRepository:
                 PipelineRunRecord.task_id.is_not(None),
                 or_(
                     PipelineTaskRecord.id.is_(None),
+                    PipelineTaskRecord.execution_token.is_(None),
                     PipelineTaskRecord.lease_expires_at.is_(None),
                     PipelineTaskRecord.lease_expires_at <= now,
                 ),

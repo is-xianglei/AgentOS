@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -53,7 +54,7 @@ def _is_timestamp(text: str) -> bool:
     if len(text) < 8 or not text[:4].isdigit():
         return False
     try:
-        datetime.fromisoformat(text.replace("Z", "+00:00"))
+        datetime.fromisoformat(text)
     except ValueError:
         return False
     return True
@@ -136,6 +137,18 @@ def parse_primary_key(value: str | None) -> list[str]:
     return [item.strip() for item in (value or "").split(",") if item.strip()]
 
 
+def version_primary_key(
+    columns: Sequence[Mapping[str, Any]] | None, fallback: Sequence[str]
+) -> tuple[str, ...]:
+    """按版本列顺序还原联合主键。旧版缺少标记时，只沿用该版本仍包含的完整主键。"""
+    if not columns:
+        return tuple(fallback)
+    if any("is_primary_key" in column for column in columns):
+        return tuple(str(column["name"]) for column in columns if column.get("is_primary_key"))
+    names = {column["name"] for column in columns}
+    return tuple(fallback) if names.issuperset(fallback) else ()
+
+
 def row_pk(row: Mapping[str, str | None], primary_key: Sequence[str]) -> str:
     """主键值：单主键是值本身，复合主键为紧凑 JSON 数组；没有主键时用整行内容（同参考 lake_store）。"""
     if not primary_key:
@@ -188,11 +201,43 @@ class RowChange:
 
 
 def diff_rows(
-    old_rows: Sequence[Row], new_rows: Sequence[Row], primary_key: Sequence[str], write_mode: str
+    old_rows: Sequence[Row],
+    new_rows: Sequence[Row],
+    primary_key: Sequence[str],
+    write_mode: str,
+    *,
+    previous_primary_key: Sequence[str] | None = None,
 ) -> list[RowChange]:
     """按写入方式算出相对旧版本的行差异：overwrite 会删除新数据里没有的行，其余方式不删。"""
-    old_by_pk = {row_pk(row, primary_key): row for row in old_rows}
     changes: list[RowChange] = []
+    if (
+        write_mode == "overwrite"
+        and previous_primary_key is not None
+        and tuple(previous_primary_key) != tuple(primary_key)
+    ):
+        # 换主键后即使值相同也无法判定为同一个对象，分别保留两版的行身份。
+        for row in old_rows:
+            changes.append(RowChange(row_pk(row, previous_primary_key), "deleted", dict(row), None))
+        for row in new_rows:
+            changes.append(RowChange(row_pk(row, primary_key), "added", None, dict(row)))
+        return changes
+    if write_mode == "overwrite" and not primary_key:
+        # 无主键允许重复行，按每行出现次数逐一抵消。
+        remaining: dict[str, list[Row]] = defaultdict(list)
+        for row in old_rows:
+            remaining[row_pk(row, ())].append(row)
+        for row in new_rows:
+            key = row_pk(row, ())
+            if remaining.get(key):
+                remaining[key].pop()
+            else:
+                changes.append(RowChange(key, "added", None, dict(row)))
+        for key, rows in remaining.items():
+            for row in rows:
+                changes.append(RowChange(key, "deleted", dict(row), None))
+        return changes
+
+    old_by_pk = {row_pk(row, primary_key): row for row in old_rows}
     seen: set[str] = set()
     for row in new_rows:
         key = row_pk(row, primary_key)
@@ -211,14 +256,17 @@ def diff_rows(
     return changes
 
 
+def change_bytes(change: RowChange) -> bytes:
+    """流式入湖与审核写回共用同一种变更摘要编码。"""
+    return json.dumps(
+        [change.row_pk, change.change_type, change.new_row],
+        ensure_ascii=False,
+        sort_keys=True,
+    ).encode("utf-8")
+
+
 def changes_checksum(changes: Sequence[RowChange]) -> str:
     digest = hashlib.sha256()
     for change in sorted(changes, key=lambda item: (item.row_pk, item.change_type)):
-        digest.update(
-            json.dumps(
-                [change.row_pk, change.change_type, change.new_row],
-                ensure_ascii=False,
-                sort_keys=True,
-            ).encode("utf-8")
-        )
+        digest.update(change_bytes(change))
     return digest.hexdigest()

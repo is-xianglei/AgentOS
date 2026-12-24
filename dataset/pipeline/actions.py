@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import object_storage
 from core.config import settings
-from core.errors import AgentException
+from core.errors import AgentException, DatabaseTimeoutError
 from core.object_storage import ObjectStorageUnavailable
 from core.storage_names import DRY_RUN
 from dataset.assets import actions as asset_actions
@@ -56,6 +56,9 @@ from dataset.pipeline.service import (
     require_runnable,
 )
 from dataset.service import dataset_error, utc_now
+from datasource import service as datasource_service
+from datasource.actions import read_rows
+from datasource.models import DataSourceRecord
 
 logger = logging.getLogger(__name__)
 
@@ -293,9 +296,7 @@ def execution_view(run: ScriptRun) -> ScriptExecution:
 async def _python_context(
     db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID
 ) -> PipelineContext:
-    context = await pipeline_scripts.read_pipeline_context(
-        db, workspace_id, user_id, pipeline_id
-    )
+    context = await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
     if context.engine != "python":
         raise dataset_error("validation_failed", "该流水线不是 Python 脚本流水线。")
     return context
@@ -335,8 +336,8 @@ def cancel_script(user_id: UUID, pipeline_id: UUID) -> ScriptCancelResult:
     return ScriptCancelResult(cancelled=True)
 
 
-async def save_script(db: AsyncSession,
-    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, script: str
+async def save_script(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID, script: str
 ) -> ScriptSaveResult:
     """照参考：服务端重新执行并复验，通过才保存。"""
     context = await _python_context(db, workspace_id, user_id, pipeline_id)
@@ -350,7 +351,9 @@ async def save_script(db: AsyncSession,
     if run.error is not None:
         raise dataset_error("validation_failed", f"保存前校验执行失败，脚本未保存：{run.error}")
     if run.format_error is not None:
-        raise dataset_error("validation_failed", f"保存前格式校验未通过，脚本未保存：{run.format_error}")
+        raise dataset_error(
+            "validation_failed", f"保存前格式校验未通过，脚本未保存：{run.format_error}"
+        )
     execution = execution_view(run)
     pipeline = await pipeline_scripts.save_pipeline_script(
         db,
@@ -428,7 +431,8 @@ def _lock_seconds() -> int:
     return settings.n8n_wait_seconds + 60
 
 
-async def _n8n_preview(db: AsyncSession,
+async def _n8n_preview(
+    db: AsyncSession,
     workspace_id: UUID,
     user_id: UUID,
     context: PipelineContext,
@@ -476,17 +480,62 @@ async def _n8n_preview(db: AsyncSession,
     return rows, {**result.meta, "workflow_evidence": result.evidence}
 
 
-async def dry_run(db: AsyncSession,
-    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, max_rows: int
+async def _require_sql_source(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, context: PipelineContext
+) -> DataSourceRecord:
+    """试运行、校验与发布均复核当前授权和草稿绑定的连接版本。"""
+    sql = context.definition.get("sql") or {}
+    try:
+        source_id = UUID(str(sql.get("data_source_id")))
+    except (TypeError, ValueError) as exc:
+        raise dataset_error("validation_failed", "数据库流水线的数据源 ID 无效") from exc
+    source = await datasource_service.require_use(db, workspace_id, user_id, source_id)
+    expected_version = sql.get("connection_version")
+    if expected_version is not None and int(expected_version) != source.connection_version:
+        raise dataset_error("conflict", "数据库连接配置已变更，请重新保存并试运行")
+    return source
+
+
+async def dry_run(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID, max_rows: int
 ) -> DryRunResult:
     """同步执行一次，不建运行记录、不入湖；结果暂存 MinIO，每条流水线只留最近一次（P2）。"""
-    context = await pipeline_scripts.read_pipeline_context(
-        db, workspace_id, user_id, pipeline_id
-    )
+    context = await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
     require_runnable(context, purpose="试运行")
     dry_run_id = str(uuid.uuid4())
+    sql_sample = False
+    column_types: dict[str, str] = {}
+    output_meta: dict[str, Any] = {}
     if context.engine == "n8n":
         rows, engine_meta = await _n8n_preview(db, workspace_id, user_id, context, dry_run_id)
+    elif context.engine == "sql":
+        sql = dict(context.definition.get("sql") or {})
+        source = await _require_sql_source(db, workspace_id, user_id, context)
+        started = time.monotonic()
+        try:
+            rows = await read_rows(
+                source,
+                str(sql.get("query") or ""),
+                preview_rows=max_rows + 1,
+                column_types=column_types,
+            )
+        except AgentException, DatabaseTimeoutError:
+            raise
+        except Exception as exc:
+            raise dataset_error("validation_failed", f"试运行失败：{type(exc).__name__}") from exc
+        # 源端多取一行识别截断，探测行不进入预览、分页和输出校验和。
+        sql_sample = len(rows) > max_rows
+        rows = rows[:max_rows]
+        output_meta = {"sql_sample": sql_sample, "raw_column_types": column_types}
+        engine_meta = {
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "source_type": source.source_type,
+            "data_source_id": str(source.id),
+            "connection_version": source.connection_version,
+            "execution_hash": contract.execution_hash(
+                context.definition, context.source_dataset_id
+            ),
+        }
     else:
         try:
             run = await run_python(context.script, timeout=settings.python_script_timeout_seconds)
@@ -511,7 +560,7 @@ async def dry_run(db: AsyncSession,
             "rows_in": len(rows),
             "rows_out": len(rows),
             "route": "A",
-            "meta": {},
+            "meta": output_meta,
             "multi_source": False,
         }
     ]
@@ -520,7 +569,7 @@ async def dry_run(db: AsyncSession,
         "dry_run_id": dry_run_id,
         "created_at": utc_now().isoformat(),
         "engine_meta": engine_meta,
-        "truncated": len(rows) > STAGE_LIMIT,
+        "truncated": sql_sample or len(rows) > STAGE_LIMIT,
         "outputs": outputs,
         "output_checksum": contract.canonical_json_hash(outputs),
     }
@@ -538,12 +587,18 @@ async def dry_run(db: AsyncSession,
         raise dataset_error(
             "object_storage_unavailable", "对象存储不可用，试运行结果无法暂存"
         ) from exc
+    output = _gate(context, rows, max_rows)
+    output.raw_column_types = column_types
+    if sql_sample:
+        output.warnings.append(
+            f"仅预览前 {max_rows:,} 行，字段校验只检查本次预览样本，正式同步时逐批校验实际数据。"
+        )
     return DryRunResult(
         dry_run_id=dry_run_id,
         engine=context.engine,
         rows_in=len(rows),
         rows_out=len(rows),
-        outputs=[_gate(context, rows, max_rows)],
+        outputs=[output],
     )
 
 
@@ -561,7 +616,8 @@ async def _load_dry_run(pipeline_id: UUID, dry_run_id: str, missing: str) -> dic
     return payload
 
 
-async def dry_run_rows(db: AsyncSession,
+async def dry_run_rows(
+    db: AsyncSession,
     workspace_id: UUID,
     pipeline_id: UUID,
     dry_run_id: str,
@@ -571,9 +627,7 @@ async def dry_run_rows(db: AsyncSession,
     *,
     view: Literal["mapped", "raw"] = "mapped",
 ) -> DryRunRows:
-    context = await pipeline_scripts.read_pipeline_context(
-        db, workspace_id, None, pipeline_id
-    )
+    context = await pipeline_scripts.read_pipeline_context(db, workspace_id, None, pipeline_id)
     payload = await _load_dry_run(pipeline_id, dry_run_id, "试运行结果不存在或已过期，请重新执行")
     outputs = list(payload.get("outputs") or [])
     if output_index >= len(outputs):
@@ -598,23 +652,22 @@ async def dry_run_rows(db: AsyncSession,
 # ------------------------------------------------------------------ 校验与发布
 
 
-async def validate_definitions(db: AsyncSession,
+async def validate_definitions(
+    db: AsyncSession,
     workspace_id: UUID,
     user_id: UUID,
     pipeline_id: UUID,
     dry_run_id: str,
     definitions: list[dict[str, Any]],
 ) -> ValidationResult:
-    """照参考：核对暂存结果后全量校验，通过即写发布凭证，否则清空凭证。"""
-    context = await pipeline_scripts.read_pipeline_context(
-        db, workspace_id, user_id, pipeline_id
-    )
+    """用暂存的 SQL 样本或其他引擎的完整输出校验字段，通过后记录发布凭证。"""
+    context = await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
     payload = await _load_dry_run(
         pipeline_id,
         dry_run_id,
         "试运行结果不存在或已过期，请回到「执行预览」重新执行流水线",
     )
-    if payload.get("dry_run_id") and payload["dry_run_id"] != dry_run_id:
+    if payload.get("dry_run_id") != dry_run_id:
         raise dataset_error(
             "validation_failed", "试运行结果 id 与暂存内容不匹配，平台已拒绝使用该结果"
         )
@@ -630,11 +683,30 @@ async def validate_definitions(db: AsyncSession,
             "validation_failed",
             "该流水线单次执行产出多个数据集，流水线级字段契约暂不适用（主键请在任务/资产湖粒度管理）。",
         )
-    rows = list(outputs[0].get("rows") or [])
-    issues = contract.full_validation(definitions, rows, truncated=bool(payload.get("truncated")))
-    evidence = dict((payload.get("engine_meta") or {}).get("workflow_evidence") or {})
+    meta = payload.get("engine_meta") or {}
+    evidence = dict(meta.get("workflow_evidence") or {})
     if context.engine == "n8n":
-        if not contract.normalize_definitions(definitions):
+        execution_hash = contract.canonical_json_hash(evidence)
+    else:
+        execution_hash = contract.execution_hash(context.definition, context.source_dataset_id)
+    if context.engine == "sql":
+        # 另一页可能已经替换草稿，不能用旧查询的结果为新查询签发校验凭证。
+        if meta.get("execution_hash") != execution_hash:
+            raise dataset_error("conflict", "SQL 或数据源已变更，请重新试运行并校验字段契约")
+        sample = bool((outputs[0].get("meta") or {}).get("sql_sample"))
+        if sample != bool(payload.get("truncated")):
+            raise dataset_error("validation_failed", _PUBLISH_STALE)
+        # 只复核平台侧的授权和连接版本。源库数据由正式同步逐批校验。
+        await _require_sql_source(db, workspace_id, user_id, context)
+    issues = contract.validate_preview(
+        definitions,
+        outputs[0].get("rows") or [],
+        truncated=bool(payload.get("truncated")),
+        is_sql=context.engine == "sql",
+    )
+    normalized = contract.normalize_definitions(definitions)
+    if context.engine == "n8n":
+        if not normalized:
             issues.insert(
                 0,
                 {
@@ -648,7 +720,7 @@ async def validate_definitions(db: AsyncSession,
                 "validation_failed",
                 "试运行输出校验和缺失或不匹配，暂存内容不能作为发布依据。请重新执行预览。",
             )
-    keys = ",".join(contract.primary_keys(contract.normalize_definitions(definitions)))
+    keys = ",".join(contract.primary_keys(normalized))
     declared = ",".join(context.target_primary_key)
     if context.target_exists and declared and keys and keys != declared:
         issues.append(
@@ -665,9 +737,7 @@ async def validate_definitions(db: AsyncSession,
             "version": 1,
             "engine": context.engine,
             "column_definitions_hash": contract.definitions_hash(definitions),
-            "execution_hash": contract.canonical_json_hash(evidence)
-            if context.engine == "n8n"
-            else contract.execution_hash(context.definition, context.source_dataset_id),
+            "execution_hash": execution_hash,
             "workflow_evidence": evidence or None,
             "dry_run_id": dry_run_id,
             "output_checksum": checksum,
@@ -689,18 +759,16 @@ async def validate_definitions(db: AsyncSession,
     )
 
 
-async def publish(db: AsyncSession,
-    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, enable: bool
+async def publish(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID, enable: bool
 ) -> PublishResult:
     """照参考 require_publish_attestation：凭证任一项对不上就作废并拒绝发布。"""
-    context = await pipeline_scripts.read_pipeline_context(
-        db, workspace_id, user_id, pipeline_id
-    )
+    context = await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
     publish_precheck(context)
     if not attestation_complete(context.attestation):
         raise dataset_error(
             "validation_failed",
-            "发布前必须完成最近一次执行预览与字段定义的全量校验。请通过流水线编辑向导重新执行预览并校验字段定义。",
+            "发布前请通过流水线编辑向导执行预览并校验字段定义。",
         )
     attestation = dict(context.attestation or {})
 
@@ -712,7 +780,7 @@ async def publish(db: AsyncSession,
         raise await reject(
             "字段定义在最近一次校验后发生变化，旧校验结果已失效。请重新校验字段定义。"
         )
-    # n8n 的执行内容在激活前对照远端工作流核对（N2），这里只核对 Python 的定义哈希。
+    # n8n 在激活前核对远端工作流，Python 与 SQL 直接核对已保存的执行定义。
     if context.engine != "n8n" and attestation["execution_hash"] != contract.execution_hash(
         context.definition, context.source_dataset_id
     ):
@@ -729,11 +797,19 @@ async def publish(db: AsyncSession,
     if (
         payload.get("pipeline_id") != str(pipeline_id)
         or payload.get("dry_run_id") != attestation["dry_run_id"]
-        or payload.get("truncated")
-        or payload.get("output_checksum") != attestation["output_checksum"]
+        or len(outputs) != 1
         or contract.canonical_json_hash(outputs) != payload.get("output_checksum")
+        or payload.get("output_checksum") != attestation["output_checksum"]
     ):
         raise await reject(_PUBLISH_STALE)
+    sql_sample = context.engine == "sql" and bool((outputs[0].get("meta") or {}).get("sql_sample"))
+    if sql_sample != bool(payload.get("truncated")):
+        raise await reject(_PUBLISH_STALE)
+    if context.engine == "sql":
+        meta = payload.get("engine_meta") or {}
+        if meta.get("execution_hash") != attestation["execution_hash"]:
+            raise await reject(_PUBLISH_STALE)
+        await _require_sql_source(db, workspace_id, user_id, context)
     if context.engine != "n8n":
         return await pipeline_scripts.publish_pipeline(
             db,
@@ -779,8 +855,8 @@ async def publish(db: AsyncSession,
 # ------------------------------------------------------------------ 启停、归档、克隆、新建（n8n 要同步远端）
 
 
-async def set_enabled(db: AsyncSession,
-    workspace_id: UUID, user_id: UUID, pipeline_id: UUID, enabled: bool
+async def set_enabled(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID, enabled: bool
 ) -> PipelineItem:
     current = await pipeline_scripts.read_pipeline(db, workspace_id, pipeline_id)
     if current.engine != "n8n" or current.status != "published" or current.enabled == enabled:
@@ -788,9 +864,7 @@ async def set_enabled(db: AsyncSession,
             db, workspace_id, user_id, pipeline_id, enabled
         )
     await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
-    await pipeline_scripts.check_pipeline_unreferenced(
-        db, workspace_id, pipeline_id, "enable"
-    )
+    await pipeline_scripts.check_pipeline_unreferenced(db, workspace_id, pipeline_id, "enable")
     owner = _owner()
     await pipeline_scripts.acquire_engine_lock(
         db, workspace_id, pipeline_id, owner, _lock_seconds()
@@ -812,17 +886,13 @@ async def set_enabled(db: AsyncSession,
         await pipeline_scripts.release_engine_lock(db, workspace_id, pipeline_id, owner)
 
 
-async def archive(db: AsyncSession,
-    workspace_id: UUID, user_id: UUID, pipeline_id: UUID
+async def archive(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID
 ) -> ArchiveResult:
-    context = await pipeline_scripts.read_pipeline_context(
-        db, workspace_id, user_id, pipeline_id
-    )
+    context = await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
     workflow_id = n8n_workflow_id(context.definition)
     if context.engine == "n8n" and workflow_id:
-        await pipeline_scripts.check_pipeline_unreferenced(
-            db, workspace_id, pipeline_id, "archive"
-        )
+        await pipeline_scripts.check_pipeline_unreferenced(db, workspace_id, pipeline_id, "archive")
         try:
             await n8n_actions.deactivate_for_archive(workflow_id)
         except n8n_actions.N8nEngineError as exc:
@@ -839,12 +909,10 @@ def _n8n_definition(created: n8n_actions.CreatedWorkflow) -> dict[str, Any]:
     }
 
 
-async def clone(db: AsyncSession,
-    workspace_id: UUID, user_id: UUID, pipeline_id: UUID
+async def clone(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID
 ) -> PipelineItem:
-    context = await pipeline_scripts.read_pipeline_context(
-        db, workspace_id, user_id, pipeline_id
-    )
+    context = await pipeline_scripts.read_pipeline_context(db, workspace_id, user_id, pipeline_id)
     workflow_id = n8n_workflow_id(context.definition)
     if context.engine != "n8n" or not workflow_id:
         return await pipeline_scripts.clone_pipeline(db, workspace_id, user_id, pipeline_id)
@@ -869,8 +937,8 @@ async def clone(db: AsyncSession,
         raise
 
 
-async def bootstrap(db: AsyncSession,
-    workspace_id: UUID, user_id: UUID, name: str, description: str
+async def bootstrap(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, name: str, description: str
 ) -> dict[str, Any]:
     """新建 n8n 流水线：在 n8n 建骨架工作流（不激活），同时建草稿流水线（照参考 bootstrap）。"""
     title = name.strip()

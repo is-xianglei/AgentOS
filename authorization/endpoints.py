@@ -15,6 +15,18 @@ SCOPED_ENDPOINTS: dict[str, set[str]] = {
 }
 
 ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
+    "datasource.api": {
+        Permission.DATASOURCE_READ: {"list_data_sources"},
+        Permission.DATASOURCE_MANAGE: {
+            "create_data_source",
+            "update_data_source",
+            "delete_data_source",
+            "test_data_source",
+            "list_data_source_grants",
+            "replace_data_source_grants",
+        },
+        Permission.DATASOURCE_USE: {"data_source_metadata"},
+    },
     "workspace.api": {
         Permission.MEMBER_READ: {"list_join_requests"},
         Permission.MEMBER_INVITE: {

@@ -48,6 +48,7 @@ from dataset.models import (  # noqa: F401
     PipelineTaskRecord,
     PipelineVersionRecord,
 )
+from datasource.models import DataSourceGrantRecord, DataSourceRecord  # noqa: F401
 from department.models import DepartmentRecord  # noqa: F401
 from group.models import GroupMemberRecord, GroupRecord  # noqa: F401
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord  # noqa: F401

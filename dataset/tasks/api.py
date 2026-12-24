@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Header, Query, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
@@ -63,7 +63,7 @@ async def all_histories(
     db: DatabaseSession, page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
     search: str = Query(default="", max_length=200),
-    pipeline_id: UUID | None = Query(default=None),
+    pipeline_id: Annotated[UUID | None, Query()] = None,
     status: Annotated[RunStatus | None, Query()] = None,
     trigger_type: Annotated[TriggerType | None, Query()] = None,
     created_from: Annotated[datetime | None, Query()] = None,
@@ -93,7 +93,7 @@ async def list_tasks(
     search: str = Query(default="", max_length=200),
     status: str = Query(default="", max_length=16),
     enabled: bool | None = Query(default=None),
-    pipeline_id: UUID | None = Query(default=None),
+    pipeline_id: Annotated[UUID | None, Query()] = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
 ):
@@ -165,9 +165,14 @@ async def trigger_task(
     task_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
     full_refresh: bool = Query(default=False),
+    idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return ok(await task_actions.trigger(db, workspace_id, task_id, full_refresh), request)
+    result = await task_actions.trigger(
+        db, workspace_id, task_id, full_refresh, current_user.id, idempotency_key
+    )
+    return ok(result, request)
 
 
 @router.get("/{task_id}/histories", summary="任务执行记录", response_model=ApiResponse[TaskRunPage])

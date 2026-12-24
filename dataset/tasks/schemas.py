@@ -1,13 +1,14 @@
 """数据任务池接口的 Schema（docs/data-integration-design.html「D4 数据任务池」，字段照参考）。"""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 WriteMode = Literal["overwrite", "append", "upsert", "append_dedup"]
 ScheduleType = Literal["MANUAL", "CRON", "INTERVAL"]
+RowsPerRun = Annotated[int, Field(strict=True, gt=0, le=2_147_483_647)]
 
 
 class LakeImpactSummary(BaseModel):
@@ -26,6 +27,7 @@ class PipelineTaskItem(BaseModel):
     soft_delete_column: str
     skip_empty: bool
     cursor_column: str
+    max_rows_per_run: int | None
     last_cursor_value: str
     schedule_type: str
     cron_expression: str
@@ -40,6 +42,7 @@ class PipelineTaskItem(BaseModel):
     created_at: datetime | None
     updated_at: datetime | None
     pipeline_name: str
+    pipeline_engine: str | None
     pipeline_status: str
     pipeline_enabled: bool
     pipeline_version: int | None
@@ -69,6 +72,10 @@ class PipelineTaskCreate(BaseModel):
     primary_key: str | None = Field(default="", description="已废弃：主键只来自流水线发布契约")
     soft_delete_column: str | None = ""
     cursor_column: str | None = ""
+    max_rows_per_run: RowsPerRun | None = Field(
+        default=None,
+        description="每次任务最大同步条数。有主键的 SQL 增量任务省略时默认 10000，传 null 不限。",
+    )
     skip_empty: bool = True
     schedule_type: ScheduleType = "MANUAL"
     cron_expression: str | None = ""
@@ -91,6 +98,9 @@ class PipelineTaskUpdate(BaseModel):
     primary_key: str | None = None
     soft_delete_column: str | None = None
     cursor_column: str | None = None
+    max_rows_per_run: RowsPerRun | None = Field(
+        default=None, description="每次任务最大同步条数。省略沿用原值，传 null 取消上限。"
+    )
     skip_empty: bool | None = None
     schedule_type: ScheduleType | None = None
     cron_expression: str | None = None
@@ -107,9 +117,23 @@ class TaskDeleteResult(BaseModel):
     status: Literal["ok"]
 
 
+class TaskTrigger(BaseModel, frozen=True):
+    """队列中同一次投递和重投共用触发标识，时间用于丢弃上一轮执行期间积压的调度。"""
+
+    workspace_id: UUID
+    task_id: UUID
+    trigger_id: str = Field(min_length=1, max_length=200)
+    trigger_type: Literal["manual", "scheduled"]
+    triggered_by_user_id: UUID | None = None
+    schedule_version: int = Field(gt=0)
+    full_refresh: bool = False
+    dispatched_at: AwareDatetime
+
+
 class TriggerResult(BaseModel):
     status: Literal["triggered"]
     task_id: UUID
+    trigger_id: str
 
 
 class TaskTrendDay(BaseModel):
@@ -183,6 +207,7 @@ class SelectableCurated(BaseModel):
 class SelectablePipeline(BaseModel):
     id: UUID
     name: str
+    engine: str
     version: int
     domain: str
     status: str
@@ -206,6 +231,7 @@ class TaskRunItem(BaseModel):
     finished_at: datetime | None
     rows_in: int
     rows_out: int
+    has_more: bool | None = None
     lake_rows: int | None
     write_mode: str | None
     skipped_outputs: list[dict[str, Any]] | None
@@ -260,6 +286,7 @@ class RunAudit(BaseModel):
     created_at: datetime | None
     rows_in: int
     rows_out: int
+    has_more: bool | None = None
     lake_rows: int | None
     write_mode: str | None
     lake_impact: LakeImpactSummary | None

@@ -6,7 +6,7 @@
 
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from typing import Any
 from uuid import UUID
@@ -15,13 +15,20 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from dataset.assets.service import FileAssetService
 from dataset.models import PipelineRecord, PipelineRunRecord, PipelineTaskRecord
 from dataset.pipeline import contract
 from dataset.repository import DatasetRepository
 from dataset.rows import parse_primary_key
 from dataset.service import dataset_error, public_review_status, utc_now
-from dataset.tasks.ingest import IngestOutcome, IngestRequest, LakeIngest
+from dataset.tasks.ingest import (
+    IngestBaseline,
+    IngestOutcome,
+    LakeIngest,
+    StagedIngest,
+    max_watermark,
+)
 from dataset.tasks.repository import TaskRepository, escape_like
 from dataset.tasks.schemas import (
     ContractColumn,
@@ -45,10 +52,14 @@ from dataset.tasks.schemas import (
     TaskRunPage,
     TaskStats,
     TaskTrendDay,
+    TaskTrigger,
 )
+from datasource import service as datasource_service
+from datasource.service import SourceConnection
 
 LEASE = timedelta(hours=6)
 RECENT_RUNS = 30
+DEFAULT_MAX_ROWS_PER_RUN = 10_000
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _NOT_FOUND = "数据任务不存在"
 STALE_TASK_ERROR = "执行中断（进程退出），租约过期后由对账器收口"
@@ -63,13 +74,7 @@ class ScheduleSpec:
     schedule_type: str
     cron_expression: str
     interval_seconds: int
-
-
-@dataclass(frozen=True)
-class TaskClaim:
-    workspace_id: UUID
-    task_id: UUID
-    token: str
+    schedule_version: int
 
 
 @dataclass(frozen=True)
@@ -87,7 +92,7 @@ class RunTicket:
 
     workspace_id: UUID
     task_id: UUID
-    token: str
+    token: str = field(repr=False)
     run_id: UUID
     pipeline_id: UUID
     pipeline_name: str
@@ -103,6 +108,14 @@ class RunTicket:
     definitions: tuple[dict[str, Any], ...]
     engine_columns: tuple[str, ...]
     owner_user_id: UUID | None
+    triggered_by_user_id: UUID | None
+    pipeline_version: int
+    schedule_version: int
+    baseline: IngestBaseline
+    source: SourceConnection | None = field(repr=False)
+    source_version: int | None
+    max_rows_per_run: int | None = None
+    cursor_key: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +149,45 @@ def _int(value: Any, default: int = 0) -> int:
 def _names(tasks: Sequence[PipelineTaskRecord]) -> str:
     names = "、".join(item.name for item in tasks[:3])
     return names + ("…" if len(tasks) > 3 else "")
+
+
+def _cursor_error(
+    cursor: str,
+    definitions: Sequence[Mapping[str, Any]],
+    write_mode: str,
+    engine: str,
+    *,
+    max_rows_per_run: int | None = None,
+    full_refresh: bool = False,
+) -> str | None:
+    """保存和执行共用校验，防止历史任务用增量结果覆盖已有数据。"""
+    if max_rows_per_run is not None:
+        if engine != "sql" or not cursor:
+            return "每次任务最大同步条数仅适用于已设置增量字段的 SQL 任务。"
+        if write_mode == "overwrite":
+            return "全量覆盖必须读取完整快照，请清空每次任务最大同步条数。"
+        if not contract.primary_keys(definitions):
+            return "按条数分次同步需要流水线声明主键，以便在相同水位下准确续读。"
+    if not cursor:
+        return None
+    types = {item["field_key"]: item["field_type"] for item in definitions}
+    if cursor not in types:
+        return f"增量游标列「{cursor}」不在流水线发布契约中"
+    if write_mode == "overwrite" and not full_refresh:
+        return (
+            "增量读取不能使用「全量覆盖」，否则会删除本批未返回的历史数据。"
+            "请清空增量水位字段或更换入库策略。"
+        )
+    if types[cursor] not in {"integer", "float", "timestamp", "string"}:
+        return f"增量游标列「{cursor}」必须是数值、时间或文本。"
+    if (
+        engine == "sql"
+        and write_mode == "append"
+        and types[cursor] == "timestamp"
+        and not contract.primary_keys(definitions)
+    ):
+        return "无主键的普通追加无法区分相同时间戳下的旧行和新增行，请声明主键或使用追加去重。"
+    return None
 
 
 async def pipeline_task_refs(db: AsyncSession, pipeline_id: UUID) -> list[PipelineTaskRecord]:
@@ -206,6 +258,7 @@ class TaskService:
             soft_delete_column=task.soft_delete_column or "",
             skip_empty=bool(task.skip_empty),
             cursor_column=task.cursor_column or "",
+            max_rows_per_run=task.max_rows_per_run,
             last_cursor_value=task.last_cursor_value or "",
             schedule_type=task.schedule_type,
             cron_expression=task.cron_expression or "",
@@ -220,6 +273,7 @@ class TaskService:
             created_at=task.created_at,
             updated_at=task.updated_at,
             pipeline_name=pipeline.name if pipeline is not None else "(已删除)",
+            pipeline_engine=pipeline.engine if pipeline is not None else None,
             pipeline_status=(pipeline.status or "draft") if pipeline is not None else "deleted",
             pipeline_enabled=bool(pipeline.enabled) if pipeline is not None else False,
             pipeline_version=(pipeline.version or 1) if pipeline is not None else None,
@@ -266,7 +320,9 @@ class TaskService:
         today_runs, today_errors = await self.repo.run_counts(workspace_id, start_today)
         total_runs, total_errors = await self.repo.run_counts(workspace_id, None)
         days = {(today - timedelta(days=offset)).isoformat(): [0, 0] for offset in range(6, -1, -1)}
-        for created_at, status in await self.repo.run_days(workspace_id, start_today - timedelta(days=6)):
+        for created_at, status in await self.repo.run_days(
+            workspace_id, start_today - timedelta(days=6)
+        ):
             key = created_at.astimezone(_SHANGHAI).date().isoformat()
             if key in days:
                 days[key][0] += 1
@@ -375,6 +431,7 @@ class TaskService:
                 SelectablePipeline(
                     id=pipeline.id,
                     name=pipeline.name,
+                    engine=pipeline.engine,
                     version=pipeline.version or 1,
                     domain=pipeline.domain or "通用",
                     status=pipeline.status,
@@ -434,8 +491,15 @@ class TaskService:
         if soft and soft not in fields:
             raise fail(f"软删除列「{soft}」不在流水线发布契约中")
         cursor = str(values.get("cursor_column") or "").strip()
-        if cursor and cursor not in fields:
-            raise fail(f"增量游标列「{cursor}」不在流水线发布契约中")
+        error = _cursor_error(
+            cursor,
+            definitions,
+            values["write_mode"],
+            pipeline.engine,
+            max_rows_per_run=values.get("max_rows_per_run"),
+        )
+        if error:
+            raise fail(error)
         schedule = values.get("schedule_type") or "MANUAL"
         if schedule == "CRON":
             expression = str(values.get("cron_expression") or "").strip()
@@ -449,9 +513,22 @@ class TaskService:
                 raise fail("固定间隔调度的间隔必须 ≥ 10 秒")
         return pipeline, keys
 
-    async def create(self, workspace_id: UUID, user_id: UUID, body: PipelineTaskCreate) -> PipelineTaskItem:
+    async def create(
+        self, workspace_id: UUID, user_id: UUID, body: PipelineTaskCreate
+    ) -> PipelineTaskItem:
         values = body.model_dump()
-        pipeline, keys = await self._validate(workspace_id, values, existing=None, check_primary_key=True)
+        pipeline, keys = await self._validate(
+            workspace_id, values, existing=None, check_primary_key=True
+        )
+        cursor = (body.cursor_column or "").strip()
+        limit = body.max_rows_per_run
+        if (
+            "max_rows_per_run" not in body.model_fields_set
+            and pipeline.engine == "sql"
+            and cursor
+            and keys
+        ):
+            limit = DEFAULT_MAX_ROWS_PER_RUN
         task = await self.repo.add(
             PipelineTaskRecord(
                 workspace_id=workspace_id,
@@ -462,7 +539,8 @@ class TaskService:
                 primary_key=",".join(keys),
                 soft_delete_column=(body.soft_delete_column or "").strip(),
                 skip_empty=body.skip_empty,
-                cursor_column=(body.cursor_column or "").strip(),
+                cursor_column=cursor,
+                max_rows_per_run=limit,
                 last_cursor_value="",
                 schedule_type=body.schedule_type,
                 cron_expression=(body.cron_expression or "").strip(),
@@ -474,14 +552,24 @@ class TaskService:
         )
         return (await self._items([task]))[0]
 
-    async def update(self, workspace_id: UUID, task_id: UUID, body: PipelineTaskUpdate) -> PipelineTaskItem:
+    async def update(
+        self, workspace_id: UUID, task_id: UUID, body: PipelineTaskUpdate
+    ) -> PipelineTaskItem:
         task = await self.get(workspace_id, task_id, for_update=True)
-        fields = {name for name in body.model_fields_set if getattr(body, name) is not None}
+        # 显式 null 用来取消上限，省略该字段的旧客户端不会改变此设置。
+        fields = {
+            name
+            for name in body.model_fields_set
+            if name == "max_rows_per_run" or getattr(body, name) is not None
+        }
         current = {
             "pipeline_id": task.pipeline_id,
             "write_mode": task.write_mode,
+            "enabled": task.enabled,
+            "skip_empty": task.skip_empty,
             "soft_delete_column": task.soft_delete_column,
             "cursor_column": task.cursor_column,
+            "max_rows_per_run": task.max_rows_per_run,
             "schedule_type": task.schedule_type,
             "cron_expression": task.cron_expression,
             "interval_seconds": task.interval_seconds,
@@ -490,24 +578,41 @@ class TaskService:
         pipeline, keys = await self._validate(
             workspace_id, values, existing=task, check_primary_key="primary_key" in fields
         )
-        for name in fields - {"primary_key"}:
+        # 改绑后即使游标同名，两个来源的水位也不能复用。
+        cursor = str(values.get("cursor_column") or "").strip()
+        source_changed = task.pipeline_id != pipeline.id or cursor != (task.cursor_column or "")
+        if source_changed:
+            task.last_cursor_value = ""
+        if source_changed or values["max_rows_per_run"] is None:
+            task.cursor_key = None
+        for name in fields - {"primary_key", "pipeline_id", "cursor_column"}:
             value = getattr(body, name)
-            if name in ("soft_delete_column", "cursor_column", "cron_expression"):
+            if name in ("soft_delete_column", "cron_expression"):
                 value = str(value).strip()
-            if name == "cursor_column" and value != (task.cursor_column or ""):
-                task.last_cursor_value = ""
             setattr(task, name, value)
+        task.cursor_column = cursor
         task.primary_key = ",".join(keys)
         task.pipeline_id = pipeline.id
+        # 只有实际执行配置变化才使旧消息失效，完整表单重提和修改描述不影响在途任务。
+        if any(getattr(task, name) != old for name, old in current.items()):
+            task.schedule_version += 1
         task.updated_at = utc_now()
         await self.db.flush()
         return (await self._items([task]))[0]
 
     async def delete(self, workspace_id: UUID, task_id: UUID) -> TaskDeleteResult:
         """软删任务并把它的运行记录与任务解绑（同参考外键 SET NULL），流水线与已入湖数据不受影响。"""
+        previous_token = (await self.get(workspace_id, task_id)).execution_token
+        running = await self.repo.unfinished_runs(task_id)
         task = await self.get(workspace_id, task_id, for_update=True)
-        await self.repo.detach_runs(task.id)
+        if task.execution_token and task.execution_token != previous_token:
+            raise dataset_error("conflict", "删除期间任务已开始新一轮执行，请重试")
         now = utc_now()
+        for run in running:
+            run.status = "failed"
+            run.error_log = SUPERSEDED_ERROR
+            run.finished_at = now
+        await self.repo.detach_runs(task.id)
         task.is_deleted = True
         task.deleted_at = now
         task.execution_token = None
@@ -521,17 +626,27 @@ class TaskService:
             pipeline = await self.repo.pipeline(workspace_id, task.pipeline_id)
             if pipeline is None or pipeline.status != "published" or pipeline.enabled is False:
                 raise dataset_error("conflict", "关联流水线未发布或已停用，不能启用该调度任务")
+        if task.enabled != enabled:
+            task.schedule_version += 1
         task.enabled = enabled
         task.updated_at = utc_now()
         await self.db.flush()
         return (await self._items([task]))[0]
 
-    async def check_trigger(self, workspace_id: UUID, task_id: UUID) -> None:
+    async def check_trigger(
+        self, workspace_id: UUID, task_id: UUID, trigger_id: str, full_refresh: bool
+    ) -> int | None:
+        """同一操作者重试已受理的请求时不再重复派发。"""
         task = await self.get(workspace_id, task_id)
-        if task.status == "running" and (
-            task.lease_expires_at is None or task.lease_expires_at > utc_now()
-        ):
+        existing = await self.repo.run_for_trigger(task.id, trigger_id)
+        if existing is not None:
+            snapshot = existing.stats.get("config_snapshot") or {}
+            if bool(snapshot.get("full_refresh")) != full_refresh:
+                raise dataset_error("conflict", "同一操作标识不能更改全量刷新选项")
+            return None
+        if task.execution_token and task.lease_expires_at and task.lease_expires_at > utc_now():
             raise dataset_error("conflict", "任务正在执行中，请稍后再试")
+        return task.schedule_version
 
     # -------------------------------------------------------------- 调度
 
@@ -543,6 +658,7 @@ class TaskService:
             schedule_type=task.schedule_type,
             cron_expression=task.cron_expression or "",
             interval_seconds=task.interval_seconds or 0,
+            schedule_version=task.schedule_version,
         )
 
     async def schedulable(self) -> list[ScheduleSpec]:
@@ -557,22 +673,51 @@ class TaskService:
 
     # -------------------------------------------------------------- 执行（执行进程调用）
 
-    async def claim(self, workspace_id: UUID, task_id: UUID) -> TaskClaim | None:
-        """领取 6 小时执行租约；已有未过期租约或任务已删除时返回 None。"""
-        task = await self.repo.get(workspace_id, task_id, for_update=True)
-        if task is None:
-            return None
+    async def begin_run(self, trigger: TaskTrigger) -> RunTicket | RunPrecheck:
+        """一次短事务完成去重、接管、领取租约、运行建档及快照检查。"""
+        workspace_id, task_id = trigger.workspace_id, trigger.task_id
+        current = await self.repo.get(workspace_id, task_id)
         now = utc_now()
-        if task.execution_token and task.lease_expires_at and task.lease_expires_at > now:
-            return None
-        token = str(uuid.uuid4())
+        if current is None or (
+            current.execution_token and current.lease_expires_at and current.lease_expires_at > now
+        ):
+            return RunPrecheck(status="skipped", error="任务已删除或正在执行")
+
+        # 接管与收尾都先锁运行再锁任务。等待并发认领提交后，SQL 会重新判断有效租约。
+        expired = []
+        if current.status == "running":
+            expired = await self.repo.unfinished_runs(task_id)
+        task = await self.repo.claimable(workspace_id, task_id, now)
+        if task is None:
+            return RunPrecheck(status="skipped", error="任务已删除或正在执行")
+        if trigger.schedule_version != task.schedule_version:
+            return RunPrecheck(status="skipped", error="任务派发后配置已变更")
+        if trigger.trigger_type == "scheduled" and (
+            not task.enabled or task.schedule_type not in ("CRON", "INTERVAL")
+        ):
+            return RunPrecheck(status="skipped", error="定时任务已停用")
+
+        existing = await self.repo.run_for_trigger(task_id, trigger.trigger_id)
+        if existing is not None:
+            if existing.status in ("pending", "running"):
+                self._release(task, "failed", error=STALE_TASK_ERROR)
+                existing.status = "failed"
+                existing.error_log = STALE_RUN_ERROR
+                existing.finished_at = now
+            return RunPrecheck(status="skipped", error="触发已处理", run_id=existing.id)
+        if task.last_run_at and trigger.dispatched_at <= task.last_run_at:
+            return RunPrecheck(status="skipped", error="上次执行期间积压的触发已跳过")
+
+        for run in expired:
+            run.status = "failed"
+            run.error_log = STALE_RUN_ERROR
+            run.finished_at = now
         task.status = "running"
-        task.execution_token = token
+        task.execution_token = str(uuid.uuid4())
         task.lease_expires_at = now + LEASE
         task.last_error = ""
         task.updated_at = now
-        await self.db.flush()
-        return TaskClaim(workspace_id=workspace_id, task_id=task.id, token=token)
+        return await self._prepare_run(task, trigger)
 
     @staticmethod
     def _release(
@@ -594,17 +739,13 @@ class TaskService:
             task.last_cursor_value = cursor
         task.updated_at = now
 
-    async def _held(self, workspace_id: UUID, task_id: UUID, token: str) -> PipelineTaskRecord | None:
-        task = await self.repo.get(workspace_id, task_id, for_update=True)
-        return task if task is not None and task.execution_token == token else None
-
-    async def begin_run(
-        self, workspace_id: UUID, task_id: UUID, token: str, trigger_type: str, full_refresh: bool
+    async def _prepare_run(
+        self, task: PipelineTaskRecord, trigger: TaskTrigger
     ) -> RunTicket | RunPrecheck:
-        """前置检查（照参考 engine）→ 建运行记录 → 核对发布快照。"""
-        task = await self._held(workspace_id, task_id, token)
-        if task is None:
-            return RunPrecheck(status="superseded", error="")
+        """校验发布快照和运行条件，记录本次执行读取的目标版本。"""
+        workspace_id = trigger.workspace_id
+        trigger_type = trigger.trigger_type
+        full_refresh = trigger.full_refresh
         pipeline = await self.repo.pipeline(workspace_id, task.pipeline_id)
         error: str | None = None
         skipped = False
@@ -627,20 +768,57 @@ class TaskService:
         keys = contract.primary_keys(definitions)
         if error is None and task.write_mode == "upsert" and not keys:
             error = "主键合并无法执行：关联流水线的已发布数据契约没有主键"
+        cursor = (task.cursor_column or "").strip()
+        if error is None and pipeline is not None:
+            error = _cursor_error(
+                cursor,
+                definitions,
+                task.write_mode,
+                pipeline.engine,
+                max_rows_per_run=task.max_rows_per_run,
+                full_refresh=full_refresh,
+            )
         if error is not None or pipeline is None:
             self._release(task, "idle" if skipped else "failed", error=error or "")
             await self.db.flush()
             return RunPrecheck(status="skipped" if skipped else "failed", error=error or "")
-        cursor = (task.cursor_column or "").strip()
         run_params = {
             "cursor_column": cursor,
             "cursor_since": "" if full_refresh else (task.last_cursor_value or ""),
             "full_refresh": full_refresh,
         }
+        if task.max_rows_per_run is not None:
+            run_params["max_rows_per_run"] = task.max_rows_per_run
+        if pipeline.engine == "sql" and cursor and run_params["cursor_since"]:
+            previous = await self.repo.last_watermark_stats(task.id, pipeline.id)
+            if (
+                previous
+                and (previous.get("run_params") or {}).get("cursor_column") == cursor
+                and not (previous.get("sql_execution") or {}).get("source_ordered")
+            ):
+                # 旧执行器没有下推水位，且把数值按字符串取最大。旧 LIMIT 返回的行
+                # 未必是最小的连续一段，需要核对完整来源后才能安全续读。
+                if not keys and task.write_mode == "append":
+                    error = "旧版增量水位需要重读核对，无主键的追加无法识别旧行，请改用追加去重。"
+                    self._release(task, "failed", error=error)
+                    await self.db.flush()
+                    return RunPrecheck(status="failed", error=error)
+                run_params["recover_legacy_cursor"] = True
+                run_params["cursor_since"] = ""
+            elif (
+                previous
+                and (previous.get("run_params") or {}).get("recover_legacy_cursor")
+                and (previous.get("sql_execution") or {}).get("has_more")
+            ):
+                # 旧任务的一次历史核对可能跨多轮，剩余页仍要跳过完全相同的旧行。
+                run_params["recover_legacy_cursor"] = True
         version = pipeline.version or 1
         stats: dict[str, Any] = {
             "triggered_by": f"task:{task.id}",
             "trigger_type": trigger_type,
+            "triggered_by_user_id": (
+                str(trigger.triggered_by_user_id) if trigger.triggered_by_user_id else None
+            ),
             "config_snapshot": {
                 "task_name": task.name,
                 "pipeline_id": str(pipeline.id),
@@ -652,8 +830,10 @@ class TaskService:
                 "soft_delete_column": task.soft_delete_column or "",
                 "skip_empty": bool(task.skip_empty),
                 "cursor_column": cursor,
+                "max_rows_per_run": task.max_rows_per_run,
                 "full_refresh": full_refresh,
                 "schedule_type": task.schedule_type,
+                "schedule_version": task.schedule_version,
                 "cron_expression": task.cron_expression or "",
                 "interval_seconds": task.interval_seconds or 0,
             },
@@ -668,40 +848,58 @@ class TaskService:
                 task_id=task.id,
                 status="running",
                 trigger_type=trigger_type,
+                trigger_id=trigger.trigger_id,
                 started_at=now,
                 stats=stats,
             )
         )
-        snapshot = await self.repo.snapshot(pipeline.id, version)
-        drift: str | None = None
-        if snapshot is None:
-            drift = f"Pipeline v{version} 缺少发布快照，拒绝执行"
-        elif dict(snapshot.definition or {}) != dict(pipeline.definition or {}) or list(
-            snapshot.column_definitions or []
-        ) != list(pipeline.column_definitions or []):
-            drift = "Pipeline live 配置与发布快照不一致，拒绝执行漂移版本"
-        if drift is not None:
-            run.status = "failed"
-            run.error_log = drift
-            run.finished_at = now
-            self._release(task, "failed", error=drift)
-            self._mark_pipeline(pipeline, "failed", drift)
-            await self.db.flush()
-            return RunPrecheck(status="failed", error=drift, run_id=run.id)
         definition = dict(pipeline.definition or {})
-        engine_columns = (
-            (definition.get("python") or {}).get("output_columns")
-            if pipeline.engine == "python"
-            else (definition.get("n8n") or {}).get("expected_columns")
-        )
+        source = None
+        source_version = None
+        try:
+            snapshot = await self.repo.snapshot(pipeline.id, version)
+            if snapshot is None:
+                raise dataset_error("conflict", f"Pipeline v{version} 缺少发布快照，拒绝执行")
+            if dict(snapshot.definition or {}) != definition or list(
+                snapshot.column_definitions or []
+            ) != list(pipeline.column_definitions or []):
+                raise dataset_error("conflict", "流水线与发布快照不一致，已拒绝本次执行")
+            baseline = await LakeIngest(self.db).baseline(pipeline)
+            if pipeline.engine == "sql":
+                if trigger_type == "manual" and trigger.triggered_by_user_id is None:
+                    raise dataset_error("conflict", "无法确认手动触发人，请重新触发任务")
+                sql = definition.get("sql") or {}
+                source, source_version = await datasource_service.task_source(
+                    self.db,
+                    workspace_id,
+                    task.created_by_user_id,
+                    trigger.triggered_by_user_id,
+                    sql,
+                )
+        except AgentException as exc:
+            run.status = "failed"
+            run.error_log = exc.message
+            run.finished_at = utc_now()
+            self._release(task, "failed", error=exc.message)
+            await self._mark_failed_pipeline(task, run, version, exc.message)
+            await self.db.flush()
+            return RunPrecheck(status="failed", error=exc.message, run_id=run.id)
+
+        run.stats["baseline_dataset_id"] = str(baseline.dataset_id) if baseline.dataset_id else None
+        run.stats["baseline_version_id"] = str(baseline.version_id) if baseline.version_id else None
+        config = definition.get(pipeline.engine) or {}
+        column_key = "expected_columns" if pipeline.engine == "n8n" else "output_columns"
+        engine_columns = config.get(column_key) or []
         await self.db.flush()
         return RunTicket(
             workspace_id=workspace_id,
             task_id=task.id,
-            token=token,
+            token=task.execution_token,
             run_id=run.id,
             pipeline_id=pipeline.id,
             pipeline_name=pipeline.name,
+            pipeline_version=version,
+            schedule_version=task.schedule_version,
             engine=pipeline.engine,
             definition=definition,
             trigger_type=trigger_type,
@@ -710,10 +908,18 @@ class TaskService:
             skip_empty=bool(task.skip_empty),
             soft_delete_column=task.soft_delete_column or "",
             cursor_column=cursor,
+            max_rows_per_run=task.max_rows_per_run,
+            cursor_key=(
+                tuple(task.cursor_key) if run_params["cursor_since"] and task.cursor_key else None
+            ),
             run_params=run_params,
             definitions=tuple(definitions),
-            engine_columns=tuple(str(item) for item in engine_columns or []),
+            engine_columns=tuple(str(item) for item in engine_columns),
             owner_user_id=task.created_by_user_id,
+            triggered_by_user_id=trigger.triggered_by_user_id,
+            baseline=baseline,
+            source=source,
+            source_version=source_version,
         )
 
     @staticmethod
@@ -724,40 +930,100 @@ class TaskService:
         pipeline.last_run_at = utc_now()
         pipeline.last_run_error = error
 
+    async def _mark_failed_pipeline(
+        self, task: PipelineTaskRecord, run: PipelineRunRecord, version: int, error: str
+    ) -> None:
+        """流水线摘要不能阻塞失败记录和租约释放，也不能覆盖较新运行的结果。"""
+        pipeline = await self.repo.pipeline(
+            task.workspace_id, run.pipeline_id, for_update=True, skip_locked=True
+        )
+        if pipeline is None or (pipeline.version or 1) != version:
+            return
+        if pipeline.last_run_at and (not run.started_at or pipeline.last_run_at > run.started_at):
+            return
+        self._mark_pipeline(pipeline, "failed", error)
+
+    @staticmethod
+    def _check_task_config(task: PipelineTaskRecord, ticket: RunTicket) -> None:
+        if not task.lease_expires_at or task.lease_expires_at <= utc_now():
+            raise dataset_error("conflict", "执行租约已过期，本次结果未入湖")
+        if (
+            task.status != "running"
+            or task.pipeline_id != ticket.pipeline_id
+            or task.schedule_version != ticket.schedule_version
+            or task.write_mode != ticket.write_mode
+            or task.cursor_column != ticket.cursor_column
+            or task.max_rows_per_run != ticket.max_rows_per_run
+            or task.created_by_user_id != ticket.owner_user_id
+            or (ticket.trigger_type == "scheduled" and not task.enabled)
+        ):
+            raise dataset_error("conflict", "取数期间任务配置已变更，本次结果未入湖")
+
+    async def check_sql_read(self, ticket: RunTicket) -> None:
+        """批次间只做短暂的无锁复核，失去租约或授权后停止继续读取。"""
+        task = await self.repo.get(ticket.workspace_id, ticket.task_id)
+        if task is None or task.execution_token != ticket.token:
+            raise dataset_error("conflict", SUPERSEDED_ERROR)
+        self._check_task_config(task, ticket)
+        await datasource_service.recheck_task_source(
+            self.db,
+            ticket.workspace_id,
+            ticket.owner_user_id,
+            ticket.triggered_by_user_id,
+            ticket.definition["sql"],
+            expected_version=ticket.source_version,
+        )
+
     async def complete_run(
         self,
         ticket: RunTicket,
-        rows: Sequence[dict[str, Any]],
+        staged: StagedIngest,
         engine_meta: Mapping[str, Any],
         file_ids: Sequence[UUID],
         invocation_id: str | None,
     ) -> RunCompletion:
-        """入湖、提交文件、写运行成功、释放租约、推进水位、回写流水线，同一事务；开头核对租约。"""
+        """按运行、任务、流水线和目标的顺序锁定本次结果，复核后原子入湖。"""
         run = await self.repo.run(ticket.run_id, for_update=True)
-        task = await self._held(ticket.workspace_id, ticket.task_id, ticket.token)
-        if task is None or run is None:
-            if run is not None and run.status in ("pending", "running"):
-                run.status = "failed"
-                run.error_log = SUPERSEDED_ERROR
-                run.finished_at = utc_now()
+        if run is None or run.status not in ("pending", "running"):
             return RunCompletion(status="superseded", object_keys=())
-        pipeline = await self.repo.pipeline(ticket.workspace_id, ticket.pipeline_id, for_update=True)
-        if pipeline is None:
-            raise dataset_error("pipeline_not_found", "关联的流水线不存在，可能已被删除")
-        outcome = await LakeIngest(self.db).ingest(
-            pipeline,
-            IngestRequest(
-                workspace_id=ticket.workspace_id,
-                write_mode=ticket.write_mode,
-                skip_empty=ticket.skip_empty,
-                soft_delete_column=ticket.soft_delete_column,
-                cursor_column=ticket.cursor_column,
-                definitions=ticket.definitions,
-                engine_columns=ticket.engine_columns,
-                rows=tuple(rows),
-                actor_user_id=ticket.owner_user_id,
-            ),
+        task = await self.repo.get(ticket.workspace_id, ticket.task_id, for_update=True)
+        if task is None or task.execution_token != ticket.token:
+            run.status = "failed"
+            run.error_log = SUPERSEDED_ERROR
+            run.finished_at = utc_now()
+            return RunCompletion(status="superseded", object_keys=())
+        self._check_task_config(task, ticket)
+        if run.task_id != task.id or run.pipeline_id != ticket.pipeline_id:
+            raise dataset_error("conflict", "运行记录与当前任务不一致，本次结果未入湖")
+        pipeline = await self.repo.pipeline(
+            ticket.workspace_id, ticket.pipeline_id, for_update=True
         )
+        if (
+            pipeline is None
+            or pipeline.status != "published"
+            or not pipeline.enabled
+            or (pipeline.version or 1) != ticket.pipeline_version
+            or pipeline.engine != ticket.engine
+            or pipeline.definition != ticket.definition
+            or tuple(contract.normalize_definitions(pipeline.column_definitions))
+            != ticket.definitions
+        ):
+            raise dataset_error("conflict", "取数期间流水线发布配置已变更，本次结果未入湖")
+        if ticket.engine == "sql":
+            await datasource_service.recheck_task_source(
+                self.db,
+                ticket.workspace_id,
+                ticket.owner_user_id,
+                ticket.triggered_by_user_id,
+                ticket.definition["sql"],
+                expected_version=ticket.source_version,
+                for_share=True,
+            )
+        if ticket.max_rows_per_run is not None and staged.row_count > ticket.max_rows_per_run:
+            raise dataset_error(
+                "validation_failed", "取数结果超过每次任务最大同步条数，本次未入湖。"
+            )
+        outcome = await LakeIngest(self.db).ingest(pipeline, staged)
         keys: list[str] = []
         if invocation_id is not None:
             keys = await FileAssetService(self.db).commit_run(
@@ -767,22 +1033,34 @@ class TaskService:
                 file_ids,
                 outcome.dataset_version_id,
             )
-        run.stats = self._success_stats(run.stats or {}, ticket, engine_meta, outcome)
+        cursor: str | None = None
+        if not outcome.skipped and outcome.watermark and ticket.cursor_column:
+            field_types = {item["field_key"]: item["field_type"] for item in ticket.definitions}
+            if ticket.engine == "sql" and engine_meta.get("source_ordered"):
+                # SQL 已按源列的实际类型和排序规则筛选、排序，不能再套用本地字符串顺序。
+                cursor = outcome.watermark
+            else:
+                previous = None if ticket.full_refresh else task.last_cursor_value or None
+                cursor = max_watermark(
+                    previous, outcome.watermark, field_types[ticket.cursor_column]
+                )
+        elif (
+            outcome.skipped
+            and ticket.max_rows_per_run is not None
+            and ticket.run_params.get("cursor_since")
+            and (staged.row_count or ticket.run_params.get("recover_legacy_cursor"))
+        ):
+            # 同水位整页均无变化也完成了本页核对。记录未变的水位，防止沿用旧页的恢复标记。
+            cursor = task.last_cursor_value
+        if not task.lease_expires_at or task.lease_expires_at <= utc_now():
+            raise dataset_error("conflict", "入湖期间执行租约已过期，本次写入已回滚")
+        if ticket.max_rows_per_run is not None and (not ticket.full_refresh or cursor is not None):
+            # 一页可能全是已入湖的边界行。即使无需新版本，也要续到下一页，读完后再重查边界。
+            task.cursor_key = engine_meta.get("cursor_key_after")
+        run.stats = self._success_stats(run.stats or {}, ticket, engine_meta, outcome, cursor)
         run.status = "success"
         run.finished_at = utc_now()
         run.dataset_version_id = outcome.dataset_version_id
-        cursor: str | None = None
-        if (
-            outcome.watermark
-            and ticket.cursor_column
-            and task.cursor_column == ticket.cursor_column
-        ):
-            previous = task.last_cursor_value or ""
-            cursor = (
-                outcome.watermark
-                if ticket.full_refresh or outcome.watermark > previous
-                else previous
-            )
         self._release(task, "success", rows=outcome.rows_out, cursor=cursor)
         self._mark_pipeline(pipeline, "success", None)
         await self.db.flush()
@@ -794,14 +1072,18 @@ class TaskService:
         ticket: RunTicket,
         engine_meta: Mapping[str, Any],
         outcome: IngestOutcome,
+        cursor: str | None,
     ) -> dict[str, Any]:
-        output = outcome.output
+        # 入湖只知道本批最大值，运行审计应记录实际写回任务的水位。
+        output = dict(outcome.output)
+        if "watermark_after" in output:
+            output["watermark_after"] = cursor
         dataset_id = str(outcome.curated_dataset_id) if outcome.curated_dataset_id else None
         result = {
             **dict(stats),
             "engine": ticket.engine,
             f"{ticket.engine}_execution": dict(engine_meta),
-            "rows_in": outcome.rows_out,
+            "rows_in": output.get("rows_in", outcome.rows_out),
             "rows_out": outcome.rows_out,
             "lake_rows": outcome.lake_rows or 0,
             "write_mode": ticket.write_mode,
@@ -812,40 +1094,36 @@ class TaskService:
             "lake_impact": outcome.impact_summary,
             "meta": {"outputs": [output]},
         }
-        if outcome.watermark:
-            result["watermark_after"] = outcome.watermark
+        if cursor is not None:
+            result["watermark_after"] = cursor
         return result
 
     async def fail_run(self, ticket: RunTicket, error: str) -> None:
+        """收尾冲突或提交结果不确定时，只能更新仍属于本次租约的非终态记录。"""
         run = await self.repo.run(ticket.run_id, for_update=True)
-        if run is not None and run.status in ("pending", "running"):
-            run.status = "failed"
-            run.error_log = error
-            run.finished_at = utc_now()
-        task = await self._held(ticket.workspace_id, ticket.task_id, ticket.token)
-        if task is not None:
-            self._release(task, "failed", error=error or "执行失败")
-        self._mark_pipeline(
-            await self.repo.pipeline(ticket.workspace_id, ticket.pipeline_id), "failed", error
-        )
+        if run is None or run.status not in ("pending", "running"):
+            return
+        task = await self.repo.get(ticket.workspace_id, ticket.task_id, for_update=True)
+        run.status = "failed"
+        run.finished_at = utc_now()
+        if task is None or task.execution_token != ticket.token:
+            run.error_log = SUPERSEDED_ERROR
+            return
+        run.error_log = error
+        self._release(task, "failed", error=error or "执行失败")
+        if (
+            task.pipeline_id == ticket.pipeline_id
+            and task.schedule_version == ticket.schedule_version
+        ):
+            await self._mark_failed_pipeline(task, run, ticket.pipeline_version, error)
         await self.db.flush()
 
-    async def release_claim(self, claim: TaskClaim, status: str, error: str) -> None:
-        """运行记录建立之前就失败（如引擎快照读取异常）时按 token 收口。"""
-        task = await self._held(claim.workspace_id, claim.task_id, claim.token)
-        if task is not None:
-            self._release(task, status, error=error)
-            await self.db.flush()
-
     async def reconcile(self) -> tuple[int, int]:
-        """租约过期的 running 任务置 failed；任务租约为空或过期时挂着的运行置 failed（同参考 reconciler）。"""
+        """结束租约丢失或过期的任务和运行。正在收尾的记录留给持锁方处理。"""
         now = utc_now()
         tasks = await self.repo.expired_running(now)
         for task in tasks:
-            task.status = "failed"
-            task.execution_token = None
-            task.lease_expires_at = None
-            task.last_error = STALE_TASK_ERROR
+            self._release(task, "failed", error=STALE_TASK_ERROR)
         await self.db.flush()
         runs = await self.repo.orphan_runs(now)
         for run in runs:
@@ -875,6 +1153,7 @@ class TaskService:
             finished_at=run.finished_at,
             rows_in=_int(stats.get("rows_in")),
             rows_out=_int(stats.get("rows_out")),
+            has_more=(stats.get("sql_execution") or {}).get("has_more"),
             lake_rows=stats.get("lake_rows"),
             write_mode=stats.get("write_mode"),
             skipped_outputs=stats.get("skipped_outputs") or None,
@@ -1013,6 +1292,7 @@ class TaskService:
             created_at=run.created_at,
             rows_in=_int(stats.get("rows_in")),
             rows_out=_int(stats.get("rows_out")),
+            has_more=(stats.get("sql_execution") or {}).get("has_more"),
             lake_rows=stats.get("lake_rows"),
             write_mode=stats.get("write_mode"),
             lake_impact=_impact_summary(stats),
@@ -1087,12 +1367,10 @@ async def delete_task(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> Ta
     return await TaskService(db).delete(workspace_id, task_id)
 
 
-async def toggle_task(db: AsyncSession, workspace_id: UUID, task_id: UUID, enabled: bool) -> PipelineTaskItem:
+async def toggle_task(
+    db: AsyncSession, workspace_id: UUID, task_id: UUID, enabled: bool
+) -> PipelineTaskItem:
     return await TaskService(db).toggle(workspace_id, task_id, enabled)
-
-
-async def check_task_trigger(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> None:
-    await TaskService(db).check_trigger(workspace_id, task_id)
 
 
 async def list_schedulable_tasks(db: AsyncSession) -> list[ScheduleSpec]:
@@ -1101,35 +1379,6 @@ async def list_schedulable_tasks(db: AsyncSession) -> list[ScheduleSpec]:
 
 async def read_schedule_spec(db: AsyncSession, task_id: UUID) -> ScheduleSpec | None:
     return await TaskService(db).schedule_spec(task_id)
-
-
-async def claim_task(db: AsyncSession, workspace_id: UUID, task_id: UUID) -> TaskClaim | None:
-    return await TaskService(db).claim(workspace_id, task_id)
-
-
-async def begin_task_run(
-    db: AsyncSession, workspace_id: UUID, task_id: UUID, token: str, trigger_type: str, full_refresh: bool
-) -> RunTicket | RunPrecheck:
-    return await TaskService(db).begin_run(workspace_id, task_id, token, trigger_type, full_refresh)
-
-
-async def complete_task_run(
-    db: AsyncSession,
-    ticket: RunTicket,
-    rows: list[dict[str, Any]],
-    engine_meta: dict[str, Any],
-    file_ids: list[UUID],
-    invocation_id: str | None,
-) -> RunCompletion:
-    return await TaskService(db).complete_run(ticket, rows, engine_meta, file_ids, invocation_id)
-
-
-async def fail_task_run(db: AsyncSession, ticket: RunTicket, error: str) -> None:
-    await TaskService(db).fail_run(ticket, error)
-
-
-async def release_task_claim(db: AsyncSession, claim: TaskClaim, status: str, error: str) -> None:
-    await TaskService(db).release_claim(claim, status, error)
 
 
 async def reconcile_tasks(db: AsyncSession) -> tuple[int, int]:
@@ -1163,5 +1412,7 @@ async def list_task_histories(
     )
 
 
-async def read_run_audit(db: AsyncSession, workspace_id: UUID, task_id: UUID, run_id: UUID) -> RunAudit:
+async def read_run_audit(
+    db: AsyncSession, workspace_id: UUID, task_id: UUID, run_id: UUID
+) -> RunAudit:
     return await TaskService(db).audit(workspace_id, task_id, run_id)

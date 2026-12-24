@@ -273,6 +273,10 @@ class Settings(BaseSettings):
     pipeline_file_gateway_url: str | None = None
     # 数据任务执行进程(python main.py pipeline-executor)同时执行的任务数。
     pipeline_executor_concurrency: int = Field(default=2, ge=1, le=16)
+    # 外部数据源允许连接的主机名精确白名单，逗号分隔；空值表示拒绝所有外部连接。
+    datasource_allowed_hosts: str = ""
+    # Fernet 主密钥，独立于 JWT 密钥；生产环境必须由密钥管理服务注入。
+    datasource_encryption_key: SecretStr | None = None
 
     # --- 长期 Memory -----------------------
     # Selector/Extractor/Dream 的模型配置已并入 LLM provider 组
