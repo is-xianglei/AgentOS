@@ -66,6 +66,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Protocol
 
+from core.context_usage import restore_context_window
 from core.events import MODEL_ATTEMPT_DISCARDED, SUBAGENT_EVENT_TYPE
 
 
@@ -379,7 +380,7 @@ class TurnState:
             main=MainState.from_dict(main) if main is not None else MainState(),
             sub_runs=tuple(SubRunState.from_dict(item) for item in data.get("sub_runs", ())),
             inputs=tuple(dict(item) for item in data.get("inputs", ())),
-            context_usage=data.get("context_usage"),
+            context_usage=restore_context_window(data.get("context_usage")),
             context_usage_sequence=data.get("context_usage_sequence"),
         )
 
@@ -711,10 +712,10 @@ def _on_main_turn_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
 
 
 def _on_context_usage(state: TurnState, event: Mapping[str, Any]) -> TurnState:
-    window = event.get("context_window")
-    if not isinstance(window, Mapping):
+    window = restore_context_window(event.get("context_window"))
+    if window is None:
         return state
-    return replace(state, context_usage=dict(window), context_usage_sequence=_sequence(event))
+    return replace(state, context_usage=window, context_usage_sequence=_sequence(event))
 
 
 def _on_main_error(state: TurnState, event: Mapping[str, Any]) -> TurnState:

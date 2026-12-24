@@ -288,6 +288,7 @@ class ContextWindowResponse(BaseModel):
     model_id: str
     capacity_tokens: int | None = Field(ge=1)
     capacity_source: ContextCapacitySource | None
+    compact_threshold_tokens: int = Field(ge=1, description="自动压缩的触发阈值")
     input_tokens: int | None = Field(ge=0)
     output_tokens_so_far: int | None = Field(ge=0)
     total_tokens: int | None = Field(ge=0)
@@ -314,6 +315,12 @@ class ActiveTurnResponse(BaseModel):
     status: str = Field(description="轮次业务状态")
     executing: bool = Field(description="是否有执行中的任务")
     last_event_offset: int = Field(description="已分配的最大事件序号")
+    context_window: ContextWindowResponse | None = Field(
+        default=None, description="最近一次成功调用的上下文用量或手动压缩后的预览",
+    )
+    context_compacted: bool = Field(
+        default=False, description="手动压缩已取代本轮用量，预览为空时也不再使用压缩前的快照",
+    )
 
 
 class TurnCancelResponse(BaseModel):

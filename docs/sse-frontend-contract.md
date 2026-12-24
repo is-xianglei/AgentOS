@@ -46,7 +46,7 @@ data: {"type":"text_delta","session_id":"019b1122-3344-7556-8abc-123456789abc","
 | 用途 | 接口 | 初始内容与结束条件 | 续订方式 |
 | --- | --- | --- | --- |
 | 发送消息并跟随运行 | `POST /api/sessions/messages` | 新运行从 `run_started` 开始跟随。发言排入已有运行时先发 `input_queued`，随后跟随当前运行或之后认领该发言的运行。 | 消息流本身不提供 `Last-Event-ID`。断线恢复排队发言时，按下文查询排队项和消息记录。 |
-| 查询当前轮次 | `GET /api/sessions/{session_id}/active-turn` | 普通 JSON API，`data` 可能为 `null`。非空时从 `data.turn_id` 取得轮次 ID。 | 用于打开会话或断线后确定应订阅哪个轮次。 |
+| 查询当前轮次 | `GET /api/sessions/{session_id}/active-turn` | 普通 JSON API，`data` 可能为 `null`。非空时读取 `turn_id`、`status`、`executing`、`context_window` 和 `context_compacted`。 | 打开会话或断线后确定订阅的轮次，恢复已持久化的用量。 |
 | 订阅或恢复轮次 | `GET /api/sessions/{session_id}/turns/{turn_id}/subscription` | 通常先发 `run_snapshot`，之后发送快照序号之后的事件。运行结束后以 `run_end` 收尾并关闭。 | 再次请求时服务端重新发送当前快照。若事件头部被裁剪，流中会再发一份快照。 |
 | 提交人工交互决定并跟随恢复 | `POST /api/interactions/sessions/{session_id}/requests/{request_id}/resolve` | 决定提交成功后返回 SSE，跟随决定之后的执行。请求体按 `interaction_request.interaction.kind` 选择对应 Schema。 | 断线后通过 active-turn 和轮次订阅接口恢复。重复提交同一决定具有幂等语义。 |
 | 订阅队友激活 | `GET /api/teams/activations/{activation_id}/subscription?session_id={session_id}` | 与轮次订阅相同，先发 `run_snapshot` 再推事件。此流中 `turn_id` 的值是 `activation_id`。 | 再次请求时由快照恢复。 |
@@ -149,7 +149,7 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 }
 ```
 
-`status` 取 `completed`、`awaiting_interaction`、`failed`、`interrupted` 或 `needs_attention`。`cancelled` 与 `expired` 仅在为 `true` 时出现。`expired: true` 表示事件流已不存在或已过期，服务端可能只返回带 `expired` 的 `run_end`，此时没有可恢复的快照。可调用 `GET /api/sessions/{session_id}/messages` 恢复历史内容。
+`status` 取 `completed`、`awaiting_interaction`、`failed`、`interrupted` 或 `needs_attention`。`cancelled` 与 `expired` 仅在为 `true` 时出现。`expired: true` 表示事件流已不存在或已过期，服务端可能只返回带 `expired` 的 `run_end`，此时没有可恢复的事件快照。可调用 `GET /api/sessions/{session_id}/messages` 恢复历史内容，用 `active-turn` 恢复最新轮次的持久化窗口。
 
 `awaiting_interaction` 表示轮次暂停等待人工响应。其他状态表示本次执行已结束。子运行收到 `run_end` 时会统一收口，但已展示的块、工具结果和错误仍保留。
 
@@ -433,12 +433,13 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
   "context_window": {
     "model_id": "example-model",
     "capacity_tokens": 200000,
-    "capacity_source": "endpoint_config",
+    "compact_threshold_tokens": 150000,
+    "capacity_source": "endpoint_metadata",
     "input_tokens": 175600,
     "output_tokens_so_far": 120,
     "total_tokens": 175720,
     "is_estimated": false,
-    "phase": "generating",
+    "phase": "completed",
     "categories": [
       {"key": "system_prompt", "tokens": 4200, "is_estimated": true},
       {"key": "tools", "tokens": 12800, "is_estimated": true},
@@ -458,7 +459,8 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 | --- | --- |
 | `model_id` | 模型名称字符串。 |
 | `capacity_tokens` | 整数或 `null`。未知时为 `null`。 |
-| `capacity_source` | `endpoint_config`、`endpoint_metadata`、`official_api`、`official_docs` 或 `null`。 |
+| `compact_threshold_tokens` | 完整输入超过该值时尝试压缩历史。取容量的 75% 向下取整，至少为 1，容量未知时为 50,000。 |
+| `capacity_source` | 容量来自本次实际模型的元数据，官方接口为 `official_api`，兼容端点为 `endpoint_metadata`。未取得容量时为 `null`。 |
 | `input_tokens`、`output_tokens_so_far`、`total_tokens` | 非负整数或 `null`。未知的数值为 `null`。已知输入时 `total_tokens` 是输入加已取得的输出。 |
 | `is_estimated` | 布尔值，表示当前总量是否为估算值。 |
 | `phase` | `assembling`、`generating`、`tool_running` 或 `completed`。 |
@@ -467,7 +469,9 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 
 分项 `key` 当前为 `system_prompt`、`tools`、`skills`、`mcp`、`conversation`、`memory`。如果 `categories` 为空，仍可显示已知总量和容量，分项显示为暂无数据。快照恢复时从 `state.context_usage` 读取，并记录 `state.context_usage_sequence`。用量事件以完整快照覆盖，不是 delta。更多容量来源和展示约定见 [`context-window-frontend.md`](context-window-frontend.md)。
 
-`context_window.is_estimated` 描述总量是否估算，供应商计数接口可使总量为精确值。分项目前始终是估算值，因此各项的 `is_estimated` 为 `true`。
+主 Agent 在组装完输入后发出初始窗口，生成时按至少 250 毫秒的间隔推送文本和思考的增量估算。供应商计数可单独校准输入。终局输入和输出都可靠时才标记 `is_estimated: false`，缺失的部分保留估算。分项按实际请求在本地估算，分项可用时合计等于 `total_tokens`。
+
+前端按会话、轮次、请求和序号隔离快照。执行中以当前流为准，撤销后的空快照清空临时用量。断流后最多通过 GET 重连五次，已受理的 POST 不重发。已结束轮次优先采用 `active-turn` 的 `data.context_window`。当 `data.context_compacted` 为 `true` 时，即使窗口为空也不回放手动压缩前的用量。
 
 ## 会话控制事件
 

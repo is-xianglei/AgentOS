@@ -14,7 +14,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.context_usage import ContextCapacity, ContextMeasurement
+from core.context_usage import ContextBudget, ContextCapacity, ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
 from harness.domain.context import Context
@@ -38,7 +38,7 @@ class ModelEventKind(str, Enum):
     THINKING_DELTA = "thinking_delta"  # 思考增量
     TOOL_USE = "tool_use"  # 工具调用(入参已解析完整)
     BLOCK_STOP = "block_stop"  # 内容块结束
-    CONTEXT_MEASUREMENT = "context_measurement"  # 可选的输入计数、分项或容量
+    CONTEXT_MEASUREMENT = "context_measurement"  # 可选的输入计数或容量
     TURN_RESULT = "turn_result"  # 本次调用终局(流的最后一个事件)
 
 
@@ -220,7 +220,16 @@ class ModelSettings:
     max_tokens: int | None = None
     timeout: float | None = None
     report_context_usage: bool = False
-    context_length: int | None = None
+    # 仅对已完成预算检查的这一次调用有效，输入变更后必须重新计算。
+    budget: ContextBudget | None = None
+
+    @property
+    def input_count_checked(self) -> bool:
+        return self.budget is not None and self.budget.count_attempted
+
+    @property
+    def capacity_checked(self) -> bool:
+        return self.budget is not None and self.budget.capacity_checked
 
     def require_model_id(self) -> str:
         """取本次调用的模型名；为空属编码错误，抛中文异常而不回落任何默认模型。"""
@@ -277,23 +286,14 @@ class ResolvedModel:
     """模型解析结果：可调用的客户端，加上本场景的默认调用参数。
 
     provider_record_id 为工作区模型配置 ID，走 .env 时为 None；工作区端点自带模型名，
-    调用方据此不再用 Agent 或会话上的模型名覆盖。context_length 为端点声明的上下文窗口。
+    调用方据此不再用 Agent 或会话上的模型名覆盖。容量按每次调用的实际模型名查询。
     """
 
     client: ModelClient
     settings: ModelSettings
     provider_record_id: UUID | None = None
-    context_length: int | None = None
-    cached_capacity: Callable[[str], ContextCapacity | None] | None = None
     count_input: Callable[[Context[None], ModelSettings], Awaitable[int | None]] | None = None
-
-    def context_capacity(self, model_id: str) -> ContextCapacity | None:
-        """预览复用配置或此前测得的容量。"""
-        if self.context_length is not None and self.context_length > 0:
-            return ContextCapacity(self.context_length, "endpoint_config")
-        if self.cached_capacity is not None:
-            return self.cached_capacity(model_id)
-        return None
+    fetch_capacity: Callable[[str], Awaitable[ContextCapacity | None]] | None = None
 
     @classmethod
     def from_client(cls, client: ModelClient, model_id: str | None = None) -> ResolvedModel:

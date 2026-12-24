@@ -150,7 +150,7 @@ class AgentRuntime:
         *,
         calls: RunCalls | None = None,
     ) -> None:
-        """按会话绑定刷新回合配置；解析出压缩模型与阈值时同步给上下文压缩。
+        """按会话绑定刷新回合配置；解析出压缩模型时同步给上下文压缩。
 
         配置经读取操作读、模型经模型解析器解析，各自读完事务即结束。resolved 是后台执行本回合解析出的作用域工具，
         calls 是执行体的工具调用落库方式；请求路径都不传：只用平台工具，网关只做校验、不能执行工具。
@@ -169,8 +169,6 @@ class AgentRuntime:
         )
         if configuration.compact_model is not None:
             self.compact_service.model = configuration.compact_model
-        if configuration.compact_threshold is not None:
-            self.compact_service.threshold = configuration.compact_threshold
         self.configuration = configuration
 
     async def _resolve_scope(self) -> ResolvedScope:

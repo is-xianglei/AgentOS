@@ -674,8 +674,10 @@ class SessionRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def get_latest_turn(self, session_id: UUID) -> SessionTurnRecord | None:
-        """按轮次序号读取会话的最新一轮。"""
+    async def get_latest_turn(
+        self, session_id: UUID, *, for_update: bool = False,
+    ) -> SessionTurnRecord | None:
+        """按轮次序号读取会话的最新一轮，手动压缩时先锁轮次再锁会话。"""
         stmt = (
             select(SessionTurnRecord)
             .where(SessionTurnRecord.session_id == session_id)
@@ -683,6 +685,8 @@ class SessionRepository:
             .limit(1)
             .execution_options(populate_existing=True)
         )
+        if for_update:
+            stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
     async def list_session_turns(self, session_id: UUID) -> list[SessionTurnRecord]:
@@ -696,12 +700,21 @@ class SessionRepository:
 
     # ---- lead 回合的执行状态 ----
 
-    async def set_turn_phase(self, turn_id: UUID, phase: str) -> None:
-        """推进执行阶段：只改普通列，与阶段概括的数据同一次提交。"""
+    async def set_turn_phase(
+        self, turn_id: UUID, phase: str | None, *, context_usage: dict[str, Any] | None = None,
+    ) -> None:
+        """推进执行阶段，主模型的窗口用量随助手消息一并更新。"""
+        values: dict[str, Any] = {}
+        if phase is not None:
+            values["phase"] = phase
+        if context_usage is not None:
+            values["context_usage"] = context_usage
+        if not values:
+            return
         stmt = (
             update(SessionTurnRecord)
             .where(SessionTurnRecord.id == turn_id)
-            .values(phase=phase)
+            .values(**values)
             .execution_options(synchronize_session=False)
         )
         await self.db.execute(stmt)

@@ -153,6 +153,7 @@ async def append_turn_message(
     provider: str | None,
     model: str | None,
     stream_offset: int | None = None,
+    context_window: dict[str, Any] | None = None,
 ) -> UUID:
     """本回合的一步（assistant 消息、Stop hook 要求续跑的 user 消息），同一次写推进阶段，返回消息 ID。"""
     return await SessionService(db).append_turn_message(
@@ -164,6 +165,7 @@ async def append_turn_message(
         provider=provider,
         model=model,
         stream_offset=stream_offset,
+        context_window=context_window,
     )
 
 
@@ -176,9 +178,10 @@ async def save_turn_snapshot(
     through_message_id: UUID,
 ) -> bool:
     """压缩快照的条件写回（§12）：会话最新快照仍是读上下文时的基线才写，返回是否写入。"""
-    return await SessionService(db).save_compact_snapshot_if_current(
+    snapshot_id = await SessionService(db).save_compact_snapshot_if_current(
         session_id, base_snapshot_id, messages, summary, through_message_id
     )
+    return snapshot_id is not None
 
 
 async def suspend_turn(db: AsyncSession, request: SuspendRequest) -> SuspendedInteraction:

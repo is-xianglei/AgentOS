@@ -18,13 +18,13 @@ from harness.app.ports import Effort, ModelSettings, ResolvedModel, SessionModel
 from model_service.service import select_model_endpoint
 
 
-def _env_resolved(scenario: str, effort: Effort | None) -> ResolvedModel:
+def resolve_env_model(scenario: str, effort: Effort | None) -> ResolvedModel:
     """按 .env 的全局 provider 与场景模型建客户端；模型名取工厂按场景解析出的结果。"""
     client = create_model_client(scenario=scenario)
     return ResolvedModel(
         client=client,
         settings=ModelSettings(model_id=client.model, effort=effort),
-        cached_capacity=client.cached_context_capacity,
+        fetch_capacity=client.capacity.fetch,
         count_input=client.count_context_input,
     )
 
@@ -52,7 +52,7 @@ class DatabaseModelResolver:
             )
             if endpoint is not None:
                 return build_resolved_model(endpoint, effort)
-        return _env_resolved(scenario, effort)
+        return resolve_env_model(scenario, effort)
 
     async def for_session(
         self, db: AsyncSession, session: SessionModelOptions, scenario: str
@@ -94,7 +94,7 @@ class DatabaseModelResolver:
         冻结的模型名由调用方写进 ModelSettings.model_id，这里只负责选端点。
         """
         if model and not provider_id:
-            return _env_resolved(scenario, None)
+            return resolve_env_model(scenario, None)
         return await self.resolve(
             db, workspace_id, user_id, scenario, provider_id=provider_id
         )

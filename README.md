@@ -381,8 +381,9 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":"019b1122-33
 
 主 Agent 将 `context_usage` 追加到会话现有的 SSE 流。每帧用 `session_id` 和 `sequence` 定位，
 `context_window` 是最近一次模型调用的完整快照。工具执行后的下一次调用会生成新的快照，前端按序覆盖显示。
-断线重连可从 `run_snapshot.state.context_usage` 恢复，`state.context_usage_sequence` 是该快照的原始序号。
-空闲时也可订阅最近一轮，事件流过期后等下一次模型调用再更新用量。
+轮次执行中从 `run_snapshot.state.context_usage` 恢复，`state.context_usage_sequence` 是该快照的原始序号。
+已结束的轮次优先使用 `active-turn` 的 `context_window`，事件流过期后也能恢复本轮最后一次已提交的用量。
+手动压缩生效后 `context_compacted` 为 `true`，即使预览为空也不再显示压缩前的旧值。
 
 ```json
 {
@@ -392,7 +393,8 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":"019b1122-33
   "context_window": {
     "model_id": "example-model",
     "capacity_tokens": 200000,
-    "capacity_source": "endpoint_config",
+    "compact_threshold_tokens": 150000,
+    "capacity_source": "endpoint_metadata",
     "input_tokens": 175600,
     "output_tokens_so_far": 120,
     "total_tokens": 175720,
@@ -411,20 +413,24 @@ data: {"type":"subagent_event","sub_type":"text_delta","session_id":"019b1122-33
 }
 ```
 
+- 主 Agent 按完整输入判断是否自动压缩。输入超过 `compact_threshold_tokens` 时尝试摘要当前轮之前的历史，
+  阈值取容量的 75%，容量未知时取 50,000。容量已知时，输出上限取配置值与剩余容量中的较小值。
 - `phase` 随调用从 `assembling` 进入 `generating`，随后进入 `tool_running` 或 `completed`。
-  `total_tokens` 是输入加已取得的输出量。数值未知时为 `null`，只取得输入时显示输入作为当前已知用量。
-  生成结束以模型返回的 `usage` 校准。窗口剩余量可用 `max(0, capacity_tokens - total_tokens)`，任一值未知时显示暂无数据。
-- 容量优先取模型端点配置 `extra_config.context_length`，来源为 `endpoint_config`。OpenAI 官方端点按型号文档
-  给出 `official_docs`，Anthropic 官方接口通过 Models API 的 `max_input_tokens` 给出 `official_api`。
-  兼容端点从自身模型元数据提供 `endpoint_metadata`。无法确认时容量及来源为 `null`。
+  生成中的文本和思考增量每隔至少 250 毫秒更新一次输出估算，结束时按模型返回的 `usage` 分别校准输入和输出。
+  `total_tokens` 为输入与当前输出之和，输入未知时为 `null`。窗口剩余量为 `max(0, capacity_tokens - total_tokens)`。
+- 窗口容量只读取本次实际调用模型的元数据。先查询模型详情，缺少窗口字段或不支持详情接口时，
+  再从模型列表中查找同名模型。来源为 `official_api` 或 `endpoint_metadata`。模型未声明容量或查询失败时，
+  容量及来源均为 `null`。旧手填值、型号规格表和最大输出限制均不参与容量计算。
 - `skills` 统计本次注入的 Skill 目录，`mcp` 统计本次发送的 MCP 工具名称、说明和入参定义。`tools` 统计其他工具定义，
   `memory` 统计记忆目录和召回内容。工具返回、读取进历史的 Skill 正文和附件内容计入 `conversation`。
-- 分项通过供应商计数接口比较请求片段得到，始终标记为估算，合计等于 `total_tokens`。
-  `categories: []` 表示没有可靠的分项数据，例如网关未实现计数接口。此时可展示总量和容量，分项显示暂无数据。
+- 分项按实际组装的内容在本地估算，合计对齐 `total_tokens`。无法计量内联图片时，等待供应商上报输入再显示总量和分项。
+  计算规则、恢复顺序和压缩接口见[上下文窗口前端对接](docs/context-window-frontend.md)。
+- 现有数据库部署前需执行 `uv run alembic upgrade head`。迁移 `0015_turn_context_usage` 为
+  `runtime.session_turns` 增加可空的 `context_usage` 列，旧轮次不回填供应商用量。
 
 相关接口：
 
-- `GET /api/sessions/{session_id}/active-turn`：查询最新轮次和执行状态（含队友消息触发的自动回合）。
+- `GET /api/sessions/{session_id}/active-turn` 查询最新轮次、执行状态、持久化窗口和手动压缩标记。
 - `GET /api/sessions/{session_id}/turns/{turn_id}/subscription`：断线重连。先发一帧 `run_snapshot`，再接着推送后续事件。
 - `POST /api/sessions/{session_id}/turns/{turn_id}/cancel`：取消执行中或排队待执行的轮次；已排队的发言不受影响，由后继轮次处理。
 - `POST /api/sessions/batch-delete` 删除一个或多个会话。请求体为 `{"ids":["会话 UUID"]}`，批量删除时在数组中传入多个 ID。

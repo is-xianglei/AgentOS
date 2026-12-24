@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
+from core.context_usage import restore_context_window
 from core.events import MODEL_ATTEMPT_DISCARDED, RunEvent
 from core.run_events import (
     START_CURSOR,
@@ -145,9 +146,18 @@ async def _tail(
                 continue
             if event.get("type") == MODEL_ATTEMPT_DISCARDED:
                 snapshot = event.get("snapshot")
-                if isinstance(snapshot, dict):
-                    yield snapshot
+                if not isinstance(snapshot, dict):
+                    continue
+                # 撤回帧内嵌的快照和下方的增量事件均绕过了状态折叠。
+                data = snapshot.get("state")
+                if isinstance(data, dict) and data.get("context_usage") is not None:
+                    window = restore_context_window(data["context_usage"])
+                    snapshot = {**snapshot, "state": {**data, "context_usage": window}}
+                yield snapshot
                 continue
+            if event.get("type") == "context_usage":
+                window = restore_context_window(event.get("context_window"))
+                event = {**event, "context_window": window}
             yield event
             if event.get("type") == "run_end":
                 return

@@ -12,7 +12,7 @@
 import ipaddress
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -31,8 +31,8 @@ from harness.adapters.mcp.oauth_state import LocalOAuthStateStore, RedisOAuthSta
 from harness.adapters.mcp.provider import McpProviderLimits, McpToolProvider
 from harness.adapters.mcp.runtime import McpRuntime, McpRuntimeLimits
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
-from harness.adapters.models.factory import create_model_client, resolve_subagent_model
-from harness.adapters.models.resolver import DatabaseModelResolver
+from harness.adapters.models.factory import resolve_subagent_model
+from harness.adapters.models.resolver import DatabaseModelResolver, resolve_env_model
 from harness.adapters.reviewers.policy_reviewer import PolicyReviewer
 from harness.adapters.sandbox.cube.driver import CubeSandboxDriver, CubeSettings
 from harness.adapters.sandbox.host.driver import HostSandboxDriver
@@ -295,11 +295,6 @@ async def close_sandbox_driver() -> None:
         driver = sandbox_driver()
         sandbox_driver.cache_clear()
         await driver.aclose()
-
-
-def _env_compact_model() -> ResolvedModel:
-    """会话没有解析出压缩模型时，按 .env 的 compact 场景现建客户端。"""
-    return ResolvedModel.from_client(create_model_client(scenario="compact"))
 
 
 @dataclass(frozen=True)
@@ -581,7 +576,7 @@ def builtin_harness() -> Harness:
         subagent_reviewer=lambda permissions: PolicyReviewer.for_subagent(
             permissions, policy_source=tools
         ),
-        compact_model=_env_compact_model,
+        compact_model=partial(resolve_env_model, "compact", None),
         subagent_model=resolve_subagent_model,
         subagent_launcher=IsolatedSubAgentLauncher,
         sandbox_driver=sandbox_driver,

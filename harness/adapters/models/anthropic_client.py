@@ -21,18 +21,14 @@ from anthropic.types import MessageParam, TextBlockParam, ToolChoiceToolParam, T
 from pydantic import BaseModel, ValidationError
 
 from core.config import settings as app_settings
-from core.context_usage import ContextCapacity, ContextMeasurement
+from core.context_usage import ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
-from harness.adapters.models.context_capacity import (
-    cached_model_capacity,
-    is_official_endpoint,
-    measure_model_capacity,
-)
+from harness.adapters.models.context_capacity import ModelCapacityReader
 from harness.adapters.models.context_usage import (
-    MeasureContext,
+    CountEndpointUnsupported,
     RequestBody,
-    measure_breakdown,
+    count_with_capability_cache,
     stream_with_measurements,
 )
 from harness.adapters.models.reasoning import ReasoningLevels, resolve_level
@@ -238,11 +234,12 @@ class _OpenBlock:
 def _map_usage(usage: Any) -> Usage | None:
     if not isinstance(usage, dict):
         return None
-    return Usage(
-        input_tokens=int(usage.get("input_tokens", 0) or 0),
-        output_tokens=int(usage.get("output_tokens", 0) or 0),
-        cache_creation_input_tokens=int(usage.get("cache_creation_input_tokens", 0) or 0),
-        cache_read_input_tokens=int(usage.get("cache_read_input_tokens", 0) or 0),
+    return Usage.from_counts(
+        input_tokens=usage.get("input_tokens"),
+        output_tokens=usage.get("output_tokens"),
+        cache_creation_input_tokens=usage.get("cache_creation_input_tokens"),
+        cache_read_input_tokens=usage.get("cache_read_input_tokens"),
+        input_includes_cache=False,
     )
 
 
@@ -384,6 +381,7 @@ class AnthropicClient(ModelClient):
         self.model = model
         self.api_key = api_key or app_settings.anthropic_api_key
         self.base_url = base_url or app_settings.anthropic_base_url
+        self.capacity = ModelCapacityReader("anthropic", (self.base_url, self.api_key))
         self.max_retries = max_retries
         self.timeout = timeout
         self.thinking_budget_tokens = thinking_budget_tokens
@@ -564,23 +562,34 @@ class AnthropicClient(ModelClient):
             "tools": self._encode_tools(context.tools),
         }
 
-    def cached_context_capacity(self, model_id: str) -> ContextCapacity | None:
-        endpoint = (self.base_url, self.api_key)
-        official = is_official_endpoint(endpoint[0], "api.anthropic.com")
-        return cached_model_capacity(endpoint, model_id, official_anthropic=official)
-
-    async def count_context_input(self, context: Context[None], settings: ModelSettings) -> int:
-        """独立统计完整的 Messages 输入，供非生成请求预览多模态用量。"""
+    async def count_context_input(
+        self, context: Context[None], settings: ModelSettings,
+    ) -> int | None:
+        """独立统计完整的 Messages 输入，供生成预算和多模态预览复用。"""
+        model_id = settings.require_model_id()
         max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
         thinking = self._thinking_kwargs(settings.effort, max_tokens)
         options = {key: value for key, value in thinking.items() if value is not NOT_GIVEN}
-        async with AsyncAnthropic(
-            base_url=self.base_url, api_key=self.api_key, max_retries=0,
-        ) as client:
-            result = await client.messages.count_tokens(
-                model=settings.require_model_id(), **self._encode_context(context), **options,
-            )
-            return result.input_tokens
+        request = {"model": model_id, **self._encode_context(context), **options}
+        effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
+
+        async def count(body: RequestBody) -> int | None:
+            async with AsyncAnthropic(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                max_retries=0,
+                timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
+            ) as client:
+                try:
+                    result = await client.messages.count_tokens(**body)
+                except APIStatusError as exc:
+                    if exc.status_code in {404, 405, 501}:
+                        raise CountEndpointUnsupported() from exc
+                    raise
+                return getattr(result, "input_tokens", None)
+
+        endpoint = (self.base_url, self.api_key)
+        return await count_with_capability_cache(endpoint, model_id, request, count)
 
     async def stream(
         self,
@@ -595,14 +604,7 @@ class AnthropicClient(ModelClient):
         模型名取 settings.model_id,别名与云厂商区域前缀原样透传,不做改写。
         思考参数按 settings.effort 现场计算,未指定时沿用端点默认(.env 默认关)。
         """
-        client = AsyncAnthropic(
-            base_url=self.base_url,
-            api_key=self.api_key,
-            max_retries=self.max_retries,
-            # 客户端级 timeout 显式传 None 会被 SDK 视为「禁用超时」,
-            # 此处转成 NOT_GIVEN 以保留 SDK 的默认超时计算。
-            timeout=self.timeout if self.timeout is not None else NOT_GIVEN,
-        )
+        effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
         model = settings.require_model_id()
         max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
         thinking = self._thinking_kwargs(settings.effort, max_tokens)
@@ -612,41 +614,34 @@ class AnthropicClient(ModelClient):
             **self._encode_context(context),
             **thinking,
         }
-        stream = self._stream_message(client, request, settings.report_context_usage)
-        if settings.report_context_usage:
-            count_client = client.with_options(max_retries=0)
-            endpoint = (self.base_url, self.api_key)
-            count_settings: RequestBody = {"model": model}
-            for key, value in thinking.items():
-                if value is not NOT_GIVEN:
-                    count_settings[key] = value
-
-            async def count(request: RequestBody) -> int | None:
-                result = await count_client.messages.count_tokens(**request)
-                return result.input_tokens
-
-            def encode_probe(input_context: Context[None]) -> RequestBody:
-                return {**count_settings, **self._encode_context(input_context)}
-
-            measurements: list[MeasureContext] = [
-                partial(measure_breakdown, context, endpoint, encode_probe, count),
-            ]
-            if not settings.context_length:
-                official = is_official_endpoint(endpoint[0], "api.anthropic.com")
-                measurements.append(partial(
-                    measure_model_capacity, endpoint, model, count_client.models.retrieve,
-                    official_anthropic=official,
-                ))
-            stream = stream_with_measurements(stream, measurements)
-        async with aclosing(stream):
-            async for event in stream:
-                yield event
+        async with AsyncAnthropic(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            max_retries=self.max_retries,
+            timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
+        ) as client:
+            stream = self._stream_message(client, request, settings.report_context_usage)
+            if settings.report_context_usage and not settings.capacity_checked:
+                capacity = self.capacity.cached(model)
+                if capacity is not None:
+                    yield ModelStreamEvent(
+                        kind=ModelEventKind.CONTEXT_MEASUREMENT,
+                        context_measurement=ContextMeasurement(capacity=capacity),
+                    )
+                else:
+                    count_client = client.with_options(max_retries=0)
+                    measure = partial(self.capacity.measure, model, count_client)
+                    stream = stream_with_measurements(stream, [measure])
+            async with aclosing(stream):
+                async for event in stream:
+                    yield event
 
     async def _stream_message(
         self, client: AsyncAnthropic, request: RequestBody, report_context_usage: bool
     ) -> AsyncGenerator[ModelStreamEvent]:
         # 适配器生命周期即单次调用:流开始创建,结束即弃。
         adapter = _AnthropicChunkAdapter()
+        final_output_tokens: object = None
         # 建流和迭代都可能抛 SDK 异常(含流中途的 error 事件),统一在此转成中立异常。
         try:
             async with client.messages.stream(**request) as stream:
@@ -656,20 +651,24 @@ class AnthropicClient(ModelClient):
                         chunk = event.model_dump(mode="json", warnings=False)
                     else:
                         chunk = {"type": str(event)}
-                    if report_context_usage and chunk.get("type") == "message_start":
+                    if chunk.get("type") == "message_delta":
+                        delta_usage = chunk.get("usage")
+                        if isinstance(delta_usage, dict):
+                            final_output_tokens = delta_usage.get("output_tokens")
+                    elif report_context_usage and chunk.get("type") == "message_start":
                         message = chunk.get("message") or {}
-                        usage = _map_usage(message.get("usage"))
-                        if usage is not None:
+                        start_usage = _map_usage(message.get("usage"))
+                        if start_usage is not None:
                             # message_start 已给出本次真实输入，含缓存，生成中无需重复发送完整历史。
-                            input_tokens = (
-                                usage.input_tokens + usage.cache_creation_input_tokens
-                                + usage.cache_read_input_tokens
-                            )
+                            input_tokens = start_usage.context_input_tokens(self.provider)
+                            output_tokens = None
+                            if start_usage.output_tokens_known:
+                                output_tokens = start_usage.output_tokens
                             yield ModelStreamEvent(
                                 kind=ModelEventKind.CONTEXT_MEASUREMENT,
                                 context_measurement=ContextMeasurement(
                                     input_tokens=input_tokens,
-                                    output_tokens=usage.output_tokens,
+                                    output_tokens=output_tokens,
                                     input_is_estimated=False,
                                 ),
                             )
@@ -682,6 +681,8 @@ class AnthropicClient(ModelClient):
                 usage = None
                 if hasattr(final, "usage") and final.usage is not None:
                     usage = final.usage.model_dump(mode="json", warnings=False)
+                    # 缺少 message_delta 时 SDK 会保留首帧输出数，不能把它当作终局用量。
+                    usage["output_tokens"] = final_output_tokens
                     self._log_cache_usage(usage)
                 final_content = [
                     block.model_dump(mode="json", warnings=False) for block in final.content

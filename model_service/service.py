@@ -20,6 +20,7 @@ from model_service.schemas import (
     ModelProviderInput,
     ModelProviderResponse,
     ModelProviderUpdate,
+    provider_extra_config,
 )
 from user.service import UserService
 
@@ -129,7 +130,7 @@ class ProviderEndpoint:
             base_url=record.base_url,
             api_key=record.api_key,
             model_name=record.model_name,
-            extra_config=dict(record.extra_config or {}),
+            extra_config=provider_extra_config(record.extra_config or {}),
         )
 
     def connection_params(self) -> dict[str, Any]:
@@ -150,7 +151,8 @@ class SavedProvider:
 
 def _editable_state(record: ModelProviderRecord) -> dict[str, Any]:
     state = {name: getattr(record, name) for name in _EDITABLE_FIELDS}
-    state["extra_config"] = dict(record.extra_config or {})
+    # 计划与加锁后的比较采用相同的有效配置，旧窗口值不会触发探测或冲突。
+    state["extra_config"] = provider_extra_config(record.extra_config or {})
     return state
 
 

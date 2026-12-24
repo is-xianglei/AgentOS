@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from artifact.service import ArtifactService, ArtifactView
 from core.config import settings
+from core.context_usage import restore_context_window
 from core.errors import AgentException
 from core.events import BusEvent, subagent_run_key
 from core.wake import WakeHint
@@ -47,6 +48,7 @@ from session.models import (
 from session.repository import SessionRepository
 from session.schemas import (
     ApplicationPageContext,
+    ContextWindowResponse,
     PendingInputResponse,
     SessionMessageResponse,
     SessionResponse,
@@ -103,6 +105,8 @@ class TurnExecutionState:
     status: str
     executing: bool
     last_event_offset: int = 0
+    context_window: ContextWindowResponse | None = None
+    context_compacted: bool = False
 
     @property
     def live(self) -> bool:
@@ -272,7 +276,7 @@ class TurnStart:
 
 @dataclass(frozen=True)
 class TurnContext:
-    """一轮的上下文：可压缩的历史、本轮消息、历史覆盖到的最后一条消息，以及读到的最新快照（压缩条件写回的基线）。"""
+    """本轮上下文包含已压缩及新增历史、本轮消息、新增历史的末条消息 ID 和最新快照基线。"""
 
     history: list[dict[str, Any]]
     current: list[dict[str, Any]]
@@ -287,6 +291,15 @@ class SessionCompactionSource:
     history: list[dict[str, Any]]
     snapshot_id: UUID | None
     through_message_id: UUID | None
+
+
+@dataclass(frozen=True)
+class ManualCompaction:
+    """手动压缩提交后，预览只能写回同一会话、轮次和历史快照。"""
+
+    session: SessionView
+    turn_id: UUID | None
+    snapshot_id: UUID
 
 
 @dataclass(frozen=True)
@@ -1921,7 +1934,7 @@ class SessionService:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], UUID | None]:
         """分别加载可压缩历史和必须原样保留的本轮上下文，返回 (history, current, through_message_id)。
 
-        through_message_id 是 history 覆盖到的最后一条消息 ID，供压缩写快照作水位；既无快照也无历史消息时为 None。
+        through_message_id 只标记快照之后新增的历史，空值表示本轮没有新的压缩范围。
         """
         # 1. 历史 = 最新有效快照 + 快照水位之后、本轮起始消息之前的消息。
         history: list[dict[str, Any]] = []
@@ -1951,11 +1964,8 @@ class SessionService:
             rendered_memories_message_id=turn.started_message_id,
             rendered_memories=rendered_memories,
         )
-        # 3. 历史水位：有快照后的消息取最后一条，否则沿用快照自身的水位。
-        if history_messages:
-            through_message_id = history_messages[-1].id
-        else:
-            through_message_id = snapshot_through_id
+        # 同一轮内可能多次调用模型，已被快照覆盖的历史不再重复生成摘要。
+        through_message_id = history_messages[-1].id if history_messages else None
         return history, current, through_message_id
 
     async def _history_context(self, messages: list[SessionMessage]) -> list[dict[str, Any]]:
@@ -2230,8 +2240,9 @@ class SessionService:
         provider: str | None = None,
         model: str | None = None,
         stream_offset: int | None = None,
+        context_window: dict[str, Any] | None = None,
     ) -> UUID:
-        """往本回合追加一条消息，phase 非空时同一次写推进阶段，返回消息 ID。"""
+        """追加消息并同步推进阶段，主模型成功完成的窗口与助手消息同事务提交。"""
         message = await self.add_message(
             session_id,
             role,
@@ -2241,7 +2252,10 @@ class SessionService:
             model=model,
             stream_offset=stream_offset,
         )
-        if phase is not None:
+        if role == "assistant" and context_window is not None:
+            usage = {"window": context_window, "compacted": False}
+            await self.repo.set_turn_phase(turn_id, phase, context_usage=usage)
+        elif phase is not None:
             await self.repo.set_turn_phase(turn_id, phase)
         return message.id
 
@@ -2313,19 +2327,59 @@ class SessionService:
         through_message_id: UUID,
         messages: list[dict[str, Any]],
         summary: str,
-    ) -> SessionView:
+    ) -> ManualCompaction:
         """重读历史水位和快照基线，防止覆盖生成摘要期间发生的更新。"""
+        # 与轮次收尾、会话删除保持一致，先锁轮次再锁会话。
+        turn = await self.repo.get_latest_turn(session_id, for_update=True)
         session = await self._lock_session_for_compaction(session_id, user_id, workspace_id)
+        snapshot_id = None
         if await self.repo.latest_message_id(session_id) == through_message_id:
-            if await self.save_compact_snapshot_if_current(
+            snapshot_id = await self.save_compact_snapshot_if_current(
                 session_id, base_snapshot_id, messages, summary, through_message_id,
-            ):
-                return await self.view(session)
-        raise AgentException.message(
-            "会话上下文已更新，请重试压缩",
-            status_code=409,
-            error_code="session_compaction_stale",
+            )
+        if snapshot_id is None:
+            raise AgentException.message(
+                "会话上下文已更新，请重试压缩",
+                status_code=409,
+                error_code="session_compaction_stale",
+            )
+        if turn is not None:
+            # 预览在提交后单独估算，即使估算失败也不能再展示压缩前的窗口。
+            turn.context_usage = {"window": None, "compacted": True}
+            await self.db.flush()
+        return ManualCompaction(
+            session=await self.view(session),
+            turn_id=turn.id if turn is not None else None,
+            snapshot_id=snapshot_id,
         )
+
+    async def save_compaction_preview(
+        self, result: ManualCompaction, preview: ContextWindowResponse,
+    ) -> bool:
+        """只补写仍对应最新历史的预览，期间出现新消息、轮次或快照时丢弃。"""
+        session_id = result.session.id
+        turn = None
+        if result.turn_id is not None:
+            turn = await self.repo.get_turn_for_update(result.turn_id, key_share=True)
+            if turn is None or turn.session_id != session_id or turn.status in TURN_ACTIVE_STATUSES:
+                return False
+            if turn.context_usage != {"window": None, "compacted": True}:
+                return False
+        session = await self.repo.get_for_update(session_id)
+        if session is None or session.lifecycle == "archived":
+            return False
+        if await self.latest_turn_id(session_id) != result.turn_id:
+            return False
+        snapshot = await self.repo.latest_snapshot(session_id)
+        if snapshot is None or snapshot.id != result.snapshot_id:
+            return False
+        if await self.repo.latest_message_id(session_id) != snapshot.through_message_id:
+            return False
+        # 旧会话可能只有历史消息，没有可持久化用量的轮次，此时只返回预览。
+        if turn is not None:
+            turn.context_usage = {"window": preview.model_dump(mode="json"), "compacted": True}
+            await self.db.flush()
+        return True
 
     async def _lock_session_for_compaction(
         self, session_id: UUID, user_id: UUID, workspace_id: UUID,
@@ -2361,14 +2415,16 @@ class SessionService:
         messages: list[dict[str, Any]],
         summary: str,
         through_message_id: UUID,
-    ) -> bool:
-        """条件写回压缩快照：会话最新快照仍是读上下文时的基线才写，否则丢弃本次结果（另一处已压缩过）。"""
+    ) -> UUID | None:
+        """仅在会话最新快照仍为读取基线时写入，返回新快照 ID，基线过期时返回空。"""
         latest = await self.repo.latest_snapshot(session_id)
         current_id = latest.id if latest is not None else None
         if current_id != base_snapshot_id:
-            return False
-        await self.save_compact_snapshot(session_id, messages, summary, through_message_id)
-        return True
+            return None
+        snapshot = await self.save_compact_snapshot(
+            session_id, messages, summary, through_message_id,
+        )
+        return snapshot.id
 
     async def suspend_turn(self, session_id: UUID, turn_id: UUID) -> SessionRecord:
         """挂起等人：轮次进入 awaiting_interaction（会话随之派生为同值），阶段同值；返回会话。
@@ -2499,7 +2555,15 @@ class SessionService:
         turn = await self.repo.get_latest_turn(session_id)
         if turn is None:
             return None
-        return self._execution_state(turn, turn.status == "running")
+        state = self._execution_state(turn, turn.status == "running")
+        if turn.context_usage is None:
+            return state
+        window = restore_context_window(turn.context_usage.get("window"))
+        return replace(
+            state,
+            context_window=ContextWindowResponse.model_validate(window) if window else None,
+            context_compacted=turn.context_usage.get("compacted", False),
+        )
 
     @staticmethod
     def _execution_state(turn: SessionTurnRecord, executing: bool) -> TurnExecutionState:

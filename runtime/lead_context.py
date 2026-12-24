@@ -8,8 +8,9 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.context_usage import ContextWindow
+from harness.app.context_budget import assess_context
 from harness.app.ports import ModelSettings, ResolvedModel
-from harness.domain.context import Context, estimate_context_input
+from harness.domain.context import Context
 from harness.domain.memory import MemoryRecall
 from harness.domain.roles.assistant import Assistant
 from runtime.turn_config import TurnConfiguration
@@ -54,21 +55,7 @@ async def estimate_context_window(
     context: Context[None], model: ResolvedModel, settings: ModelSettings,
 ) -> ContextWindow | None:
     """按实际组成估算文本输入。内联图片使用供应商的完整输入计数。"""
-    breakdown, has_images = estimate_context_input(context)
-    input_tokens = sum(tokens for _, tokens in breakdown)
-    if has_images:
-        if model.count_input is None:
-            return None
-        measured = await model.count_input(context, settings)
-        if type(measured) is not int or measured <= 0:
-            return None
-        input_tokens = measured
-
-    return ContextWindow(
-        model_id=settings.model_id,
-        phase="completed",
-        capacity=model.context_capacity(settings.model_id),
-        input_tokens=input_tokens,
-        output_tokens_so_far=0,
-        local_input_breakdown=breakdown,
-    )
+    budget = await assess_context(context, model, settings, preview=True)
+    if budget.has_images and budget.measured_input_tokens is None:
+        return None
+    return budget.window(settings.model_id, "completed")

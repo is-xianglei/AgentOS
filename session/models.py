@@ -465,6 +465,11 @@ class SessionTurnRecord(Base):
         server_default=text("0"),
         comment="已分配的最大事件offset，跨多次执行连续递增、不复用",
     )
+    context_usage: Mapped[dict[str, Any] | None] = mapped_column(
+        MutableDict.as_mutable(json_type(none_as_null=True)),
+        nullable=True,
+        comment="主 Agent 最近一次成功调用的窗口用量或手动压缩后的预览及压缩标记",
+    )
 
     session: Mapped[SessionRecord] = relationship(back_populates="turns")
     messages: Mapped[list[SessionMessage]] = relationship(

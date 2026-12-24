@@ -9,7 +9,7 @@
 | 场景 | 请求 | 用量数据 |
 | --- | --- | --- |
 | 发送消息 | `POST /api/sessions/messages` | 在聊天 SSE 中读取 `context_usage`。新会话提交 `content`，已有会话同时提交 `session_id`。 |
-| 打开会话或刷新页面 | `GET /api/sessions/{session_id}/active-turn` | 从 `data.turn_id` 取得最近一轮的 ID。`data` 为 `null` 时表示会话还没有轮次。即使 `executing` 为 `false`，也可订阅该轮次读取尚未过期的快照。 |
+| 打开会话或刷新页面 | `GET /api/sessions/{session_id}/active-turn` | 从 `data` 读取最新的 `turn_id`、`status`、`executing`、`context_window` 和 `context_compacted`。没有轮次时 `data` 为 `null`。 |
 | 订阅或断线重连 | `GET /api/sessions/{session_id}/turns/{turn_id}/subscription` | 用 `run_snapshot.state.context_usage` 初始化面板，再处理后续 `context_usage`。 |
 
 以下使用 UUID 字符串作为示例会话 ID。联调时设置实际的 `SESSION_ID` 和 `TOKEN`。订阅命令里的 `TURN_ID` 取自 `active-turn` 响应的 `data.turn_id`。
@@ -22,7 +22,7 @@ curl -fsS -N "$BASE_URL/api/sessions/messages" \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -H 'Accept: text/event-stream' \
-  --data "{\"session_id\":$SESSION_ID,\"content\":\"继续刚才的话题\"}"
+  --data "{\"session_id\":\"$SESSION_ID\",\"content\":\"继续刚才的话题\"}"
 
 curl -fsS "$BASE_URL/api/sessions/$SESSION_ID/active-turn" \
   -H "Authorization: Bearer $TOKEN"
@@ -34,7 +34,7 @@ curl -fsS -N "$BASE_URL/api/sessions/$SESSION_ID/turns/$TURN_ID/subscription" \
 
 ## `context_usage` 事件
 
-以下是 `data:` 帧解析后的 JSON。示例模型的容量由端点配置提供。
+以下是 `data:` 帧解析后的 JSON。示例容量来自模型服务返回的元数据。
 
 ```json
 {
@@ -44,7 +44,8 @@ curl -fsS -N "$BASE_URL/api/sessions/$SESSION_ID/turns/$TURN_ID/subscription" \
   "context_window": {
     "model_id": "example-model",
     "capacity_tokens": 200000,
-    "capacity_source": "endpoint_config",
+    "compact_threshold_tokens": 150000,
+    "capacity_source": "endpoint_metadata",
     "input_tokens": 175600,
     "output_tokens_so_far": 120,
     "total_tokens": 175720,
@@ -69,16 +70,32 @@ curl -fsS -N "$BASE_URL/api/sessions/$SESSION_ID/turns/$TURN_ID/subscription" \
 | --- | --- | --- |
 | `model_id` | 字符串 | 本次调用的模型 ID，直接用于面板的模型标签。 |
 | `capacity_tokens` | 整数或 `null` | 后端解析出的容量，未知时为 `null`。 |
-| `capacity_source` | 字符串或 `null` | `endpoint_config` 为端点配置的 `extra_config.context_length`，优先采用。`official_docs` 为后端根据 OpenAI 官方模型文档记录的容量，`official_api` 为 Anthropic 官方模型接口的 `max_input_tokens`，`endpoint_metadata` 为兼容端点提供的模型元数据。容量未知时为 `null`。 |
+| `compact_threshold_tokens` | 正整数 | 主模型自动压缩的输入阈值。容量已知时取其 75% 向下取整，最小值为 1。容量未知时取 50,000，仍然隐藏容量和百分比。 |
+| `capacity_source` | 字符串或 `null` | `official_api` 表示官方模型接口，`endpoint_metadata` 表示兼容端点的模型元数据。容量未知时为 `null`。 |
 | `input_tokens` | 整数或 `null` | 本次请求的输入 token。Anthropic 的缓存读取和写入 token 也计入。 |
-| `output_tokens_so_far` | 整数或 `null` | 当前已取得的输出 token。生成中可以为 `null`，结束后使用供应商返回的用量。 |
+| `output_tokens_so_far` | 整数或 `null` | 当前已取得的输出 token。从 0 开始，生成期间随增量更新，结束时优先采用可靠的供应商计数。 |
 | `total_tokens` | 整数或 `null` | 输入和已取得的输出之和。只有输入时等于 `input_tokens`，输入未知时为 `null`。 |
 | `is_estimated` | 布尔值 | 当前总量是否按估算口径计算。收到供应商用量后可为 `false`，即使当前调用仍在生成。 |
 | `phase` | 字符串 | `assembling`、`generating`、`tool_running`、`completed`。 |
 | `categories` | 数组 | 分项用量。每项包含 `key`、整数 `tokens`、布尔值 `is_estimated`。分项可用时合计等于 `total_tokens`。等待输入总量时返回 `[]`。 |
 | `updated_at` | ISO 8601 字符串 | 服务端生成快照的时间，带时区偏移。排序使用 `sequence`。 |
 
-`assembling` 表示调用开始准备上下文，`generating` 表示模型正在生成。模型返回工具调用时，该次快照进入 `tool_running`。模型完成且没有工具调用时为 `completed`。工具结果可能触发下一次模型调用，届时接收新的 `assembling` 快照。用 `run_end` 判断轮次的结束或挂起。
+## 容量来源
+
+主模型和压缩模型各自按本次请求的模型 ID 查询模型详情。详情接口未提供有效窗口或不支持该接口时，再从模型列表中匹配同名模型。按顺序读取 `context_length`、`context_window`、`max_model_len`、`max_context_length` 中的正整数。上游仅提供 `max_input_tokens` 时，按该输入窗口保守地预留输出空间。单次输出限制 `max_tokens` 和 `max_output_tokens` 不参与窗口计算。
+
+运行时查询详情和列表合计最多等待 1 秒。按协议、服务地址、凭据和模型 ID 隔离缓存，相同查询并发时只发起一次。已取得的容量缓存 10 分钟，未声明容量或探测失败时缓存 30 秒，过期后在下一次调用时重新查询。模型管理探测直接查询上游，不依赖已保存的容量配置。
+
+容量未知时仍展示已知用量，隐藏百分比和剩余量。50,000 只用于触发压缩。恢复历史窗口时保留用量和压缩标记，来自手填配置或静态规格表的旧容量按未知处理，后续真实调用会更新窗口。
+
+## 计算和刷新时机
+
+1. 主 Agent 对历史中的旧工具结果做微压缩，保留最近三条工具结果及 `Read`、`read_artifact` 的参考内容。将系统提示、Skill、记忆、工具定义、历史、附件和当前轮消息一起计入输入。文本以 UTF-8 字节数除以 4 估算，并计入消息格式开销。工具结果不再重复计算审计用的名称和参数。
+2. 本地估算达到压缩阈值的 80% 或含内联图片时，先尝试对完整输入计数，等待上限为 1 秒。普通短文本可随生成异步校准。图片计数不可用时，输入和总量保持 `null`，等供应商上报用量后再展示。
+3. 完整输入严格超过阈值且有新增历史时，尝试摘要当前轮之前的历史。当前轮原文和工具轨迹完整保留。对同一份历史，每次执行至多尝试一次。摘要必须正常结束且短于微压缩后的历史。重新计数后若实测无收益，或把能发送的请求变成超限请求，则保留原历史。阈值用于调用前的输入判断，面板总量还包含本次输出。
+4. 主模型和压缩模型分别按自身容量限制输出。容量已知时，`max_tokens` 取配置上限与剩余容量的较小值。输入已占满窗口时停止发起请求。容量未知时沿用配置的输出上限。
+5. `assembling` 首帧显示已组装的输入。进入 `generating` 后，文本和思考增量按至少 250 毫秒的间隔更新输出估算。模型返回工具调用时进入 `tool_running`，否则进入 `completed`。终局分别校准输入和输出，只有两项都可靠时才标为精确。输出缺失时估算还会计入工具参数。
+6. 工具执行后再次调用模型，或纠错重试改变了提示词，都会重新计算输入并整帧替换面板。数值可能下降。轮次结束或挂起以 `run_end` 为准。
 
 ## 用量分类与展示
 
@@ -91,20 +108,24 @@ curl -fsS -N "$BASE_URL/api/sessions/$SESSION_ID/turns/$TURN_ID/subscription" \
 | `conversation` | 对话 | 对话历史、工具结果、已进入模型输入的附件内容、请求格式开销和本次已取得的输出。 |
 | `memory` | 记忆 | 注入本次请求的记忆目录与召回内容。 |
 
-SSE 优先使用供应商计数接口对请求片段的估算。计数接口未返回可用分项，或分项合计超过本次输入总量时，后端按实际组装的输入在本地估算。估算超过已取得的输入总量时按比例缩小。未归类的输入、取整余量和已取得的输出都计入 `conversation`。SSE 和手动压缩响应的各分项 `is_estimated` 均为 `true`，供应商报告的总量可同时为 `is_estimated: false`。
+分项只按本次组装的输入在本地估算，无需向供应商逐项发送请求。估算合计超过输入总量时按比例缩小。未归类的输入、取整余量和输出都计入 `conversation`。分项合计等于已知的 `total_tokens`。各分项始终标记 `is_estimated: true`，总量可以同时为精确值。
 
 - 用 `total_tokens` 显示已用量，用 `capacity_tokens` 显示容量。两项都有值且容量大于零时，百分比为 `Math.round(total_tokens / capacity_tokens * 100)`，剩余量为 `Math.max(0, capacity_tokens - total_tokens)`。先用整数计算，再格式化为 K。上面的例子显示 `175.7K / 200.0K`、`88%`、剩余 `24.3K`。
-- `total_tokens` 为 `null` 时显示「正在统计」或「暂无数据」，按当前是否仍在执行区分。`capacity_tokens` 为 `null` 时可照常显示已用量，百分比和剩余量显示「暂无数据」。数值 `0` 按零展示。
+- `total_tokens` 为 `null` 时显示「正在统计」或「暂无数据」，按当前是否仍在执行区分。`capacity_tokens` 为 `null` 时可照常显示已用量，显示「容量未知」并隐藏百分比和剩余量。用量为 `0` 时按零展示。
 - `categories: []` 时保留已知的总量和容量，分项显示「暂无数据」。有总量和容量时可将占用格显示为单色。分项可用时，按 `key` 绑定名称和颜色，容量已知时，占用格按每个分项的 `tokens / capacity_tokens` 分配，格子填满后结束绘制。
 - `is_estimated: true` 时在用量旁显示「约」或「估算」。分项使用各行自己的 `is_estimated`。
+- 正数四舍五入为零时显示 `<1%`，未占满却舍入为 100 时显示 `>99%`，超限时显示 `>100%` 和超出量。面板同时显示输入、输出、阶段、更新时间、容量来源和压缩阈值。
+- 空闲时切换模型或已知的供应商后，面板显示「下次调用后更新」，等新调用产生用量再展示。
 
 ## 断线恢复与轮次切换
 
-1. 打开已有会话时查询 `active-turn`，用 `data.turn_id` 建立订阅。发送消息的流从 `run_started` 或 `input_queued` 得到当前 `turn_id`。收到 `run_switched` 就切到帧内新的 `turn_id`。面板状态按 `session_id` 和 `turn_id` 隔离，每个轮次独立比较 `sequence`。
+1. 打开已有会话时先读取 `active-turn`。最新轮次有自己的持久化窗口，新轮次初始为空。排队中、执行中和等待交互的轮次都要订阅。发送消息的流从 `run_started` 或 `input_queued` 得到当前 `turn_id`。收到 `run_switched` 后切到新轮次。面板按会话和轮次隔离，每个轮次独立比较 `sequence`。
 2. 接受当前订阅的 `run_snapshot` 时，用 `state.context_usage` 覆盖面板，其结构与事件中的 `context_window` 一致。该字段为 `null` 时清空这一轮的面板数据。外层 `sequence` 是整个快照已覆盖的序号，`state.context_usage_sequence` 是用量快照本身的原始序号，二者可能不同。
 3. 后续 `context_usage` 的 `sequence` 大于当前轮次快照覆盖的序号和已处理的用量序号时，整体替换 `context_window`。连续两帧用量的序号可以有间隔。同一轮次再次收到 `run_started` 时继续使用该轮次的序号。会话切换后仅接受当前订阅的回调。
 4. 遇到 `run_resumed` 时，取最近的 `run_started.sequence`，或从 `run_snapshot.state.execution_start_offset` 恢复该值。如果用量快照的原始序号严格位于 `watermark` 与这个起始序号之间，清空该次用量，等新的快照。
-5. 断线后重新查询 `active-turn` 并订阅最新轮次，服务端从快照尾部推送后续事件。订阅已结束的轮次时，服务端可返回快照和 `run_end` 后关闭连接。若直接收到 `run_end` 且 `expired: true`，事件流已过期，消息区可用 `GET /api/sessions/{session_id}/messages` 恢复，面板显示「暂无数据」并等下一轮用量。收到正常的 `run_end` 后保留最后有效的用量。
+5. 流中断后最多尝试五次恢复，每次通过 GET 重查 `active-turn` 并按需订阅。已受理的发言和交互决定不重发 POST。请求被新操作取代后，丢弃原请求迟到的响应和事件。连续失败时显示重连入口。
+6. 已结束轮次优先展示 `active-turn.context_window`（响应中的 `data.context_window`）。它和助手消息在同一事务中提交，失败或取消时保留同轮最后一次成功调用。持久值为空且未手动压缩时，可从该轮仍有效的事件快照补充。收到 `run_end.expired: true` 后从 `messages` 恢复正文，保留同轮持久值。旧轮次没有持久值且事件已过期时显示「暂无数据」。
+7. `data.context_compacted: true` 表示手动压缩已使旧窗口失效，优先使用该响应的 `context_window`。即使它是 `null`，也不能用压缩前的快照补回。
 
 ## 手动压缩
 
@@ -126,7 +147,8 @@ curl -fsS -X POST "$BASE_URL/api/sessions/$SESSION_ID/compact" \
     "context_window": {
       "model_id": "example-model",
       "capacity_tokens": 200000,
-      "capacity_source": "endpoint_config",
+      "compact_threshold_tokens": 150000,
+      "capacity_source": "endpoint_metadata",
       "input_tokens": 70500,
       "output_tokens_so_far": 0,
       "total_tokens": 70500,
@@ -148,12 +170,12 @@ curl -fsS -X POST "$BASE_URL/api/sessions/$SESSION_ID/compact" \
 }
 ```
 
-`history_tokens_before` 和 `history_tokens_after` 是历史上下文的估算值，可用于显示本次节省量。没有新增历史或摘要无法进一步缩短历史时，`compacted` 为 `false`，两个估算值相同。
+`history_tokens_before` 是旧工具结果经过微压缩后的历史估算，`history_tokens_after` 是替换为摘要后的历史估算。两者的差值只描述历史节省量。没有新增历史或摘要无法进一步缩短历史时，`compacted` 为 `false`，两个估算值相同。
 
-`context_window` 与 SSE 内的同名对象使用相同结构。后端按压缩后的历史、当前系统提示词、Skill 目录、工具和 MCP 定义重新组装主 Agent 输入，记忆采用最近一轮已冻结的召回。下一条发言和该轮重新召回的记忆会计入实际调用。预览使用 `phase: "completed"`，输出为 `0`。容量优先用端点配置，也可使用已知的官方规格或近期计数获得的容量。
+`context_window` 与 SSE 内的同名对象使用相同结构。后端按压缩后的历史、当前系统提示词、Skill 目录、工具和 MCP 定义重新组装主 Agent 输入，记忆采用最近一轮已冻结的召回。下一条发言和该轮重新召回的记忆会计入实际调用。预览使用 `phase: "completed"`，输出为 `0`。预览与生成共用主模型的元数据查询和缓存，压缩模型的窗口不会带入主模型预览。
 
-- 当前会话收到非 `null` 的估算时，直接替换面板用量和格子。它是 HTTP 响应中的快照，轮次的 SSE `sequence` 仍按原规则记录。
-- `context_window` 为 `null` 时保留面板。没有写入新快照、组装估算超时，或内联图片的计数接口不可用时都可能返回 `null`。用 `compacted` 判断压缩是否生效。
+- `compacted: false` 时保留原面板。压缩生效后，后端先提交新摘要并使旧用量失效，再单独估算预览。若轮次、消息或快照已经更新，丢弃过期预览。
+- `compacted: true` 时用响应里的 `context_window` 整体替换面板，SSE 的 `sequence` 不变。预览超时、不可用或失效时返回 `null`，面板清空旧值并显示「压缩后待校准」。预览失败不撤销已提交的压缩。
 - 下一轮收到带用量的 SSE `context_usage` 后整体覆盖估算。若新轮次的用量已先到，继续展示该轮的 SSE 数据。旧轮次因重连重放的快照也应保留在旧轮次中。
 
 | HTTP 状态 | 处理提示 |
@@ -161,7 +183,8 @@ curl -fsS -X POST "$BASE_URL/api/sessions/$SESSION_ID/compact" \
 | `403` | 当前用户无会话写权限。 |
 | `404` | 会话不存在。 |
 | `409` | 可以用 `error.error_code` 区分冲突。`session_busy` 表示轮次活跃（含等待人工交互），结束后可再压缩。`session_compaction_stale` 表示处理期间历史或快照已更新，可重新发起请求。`session_archived` 对应已归档会话，`session_compaction_unsupported` 对应工作流会话。 |
-| `502` | 压缩模型返回空摘要，后端保留原有历史上下文。 |
+| `422` | `compact_context_exhausted` 表示历史超出压缩模型容量，需调整压缩模型。 |
+| `502` | 压缩模型调用失败、缺失终局、摘要为空、被截断或未正常结束，后端保留原有历史。 |
 
 ## 联调验收
 
@@ -169,4 +192,4 @@ curl -fsS -X POST "$BASE_URL/api/sessions/$SESSION_ID/compact" \
 - 在生成中刷新页面，确认从 `run_snapshot` 恢复用量，后续事件继续更新。切换轮次时，即使新轮次从较小的 `sequence` 开始也能显示。
 - 在容量未知、分项为空、用量为零的情况下分别检查展示。确认 Skill 和 MCP 的用量使用后端返回的分项。
 - 手动压缩成功后，用 `data.context_window` 更新面板，接着发送新消息，确认 SSE 覆盖预览。估算为空时仍可用 `compacted` 和两项历史 token 数展示压缩结果。
-- 打开事件流已过期的历史会话，确认聊天记录可加载，用量不会沿用其他会话的数据。
+- 打开事件流已过期的会话，确认可恢复该轮持久化的用量。压缩成功但预览为空时刷新页面，确认旧快照不会重新出现。

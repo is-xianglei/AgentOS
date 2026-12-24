@@ -7,8 +7,8 @@ from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
-from core.context_usage import ContextCapacity, ContextWindow
 from core.event_bus import RunBus
+from harness.app.context_budget import assess_context, fit_output
 from harness.app.loop import StepResult
 from harness.app.ports import (
     Effort,
@@ -16,8 +16,9 @@ from harness.app.ports import (
     ModelOutputLimitError,
     ModelSettings,
     ModelToolArgumentsError,
+    ResolvedModel,
 )
-from harness.domain.context import Context, PromptBlock, estimate_context_input
+from harness.domain.context import Context, PromptBlock
 from harness.domain.messages import AssistantMessage
 from harness.domain.prompts.model_retry import INVALID_TOOL_ARGUMENTS, OUTPUT_LIMIT_RETRY
 from runtime.stream_assembler import TurnEventAssembler
@@ -30,20 +31,21 @@ class AgentStep:
 
     def __init__(
         self,
-        llm: ModelClient,
+        llm: ModelClient | ResolvedModel,
         assembler: TurnEventAssembler,
         emit: Callable[[Any], Awaitable[None]],
         *,
         report_context_usage: bool = False,
-        context_length: int | None = None,
         retry_bus: RunBus | None = None,
         turn_id: UUID | None = None,
     ) -> None:
-        self._llm = llm
+        if isinstance(llm, ResolvedModel):
+            self._model = llm
+        else:
+            self._model = ResolvedModel.from_client(llm)
         self._assembler = assembler
         self._emit = emit
         self._report_context_usage = report_context_usage
-        self._context_length = context_length
         self._retry_bus = retry_bus
         self._turn_id = turn_id
 
@@ -60,7 +62,7 @@ class AgentStep:
                     "模型输出达到上限，准备重新生成工具调用",
                     extra={
                         "turn_id": self._turn_id,
-                        "provider": self._llm.provider,
+                        "provider": self._model.client.provider,
                         "model": settings.model_id,
                         "tool_name": exc.tool_name,
                         "tool_call_id": exc.tool_call_id,
@@ -85,14 +87,14 @@ class AgentStep:
                 else:
                     instruction = OUTPUT_LIMIT_RETRY
                 context = replace(context, instruction=instruction)
-                settings = replace(settings, effort=Effort.FAST)
+                settings = replace(settings, effort=Effort.FAST, budget=None)
                 attempt += 1
             except ModelToolArgumentsError as exc:
                 logger.warning(
                     "模型返回的工具参数无法解析",
                     extra={
                         "turn_id": self._turn_id,
-                        "provider": self._llm.provider,
+                        "provider": self._model.client.provider,
                         "model": settings.model_id,
                         "tool_name": exc.tool_name,
                         "tool_call_id": exc.tool_call_id,
@@ -116,34 +118,27 @@ class AgentStep:
                 else:
                     instruction = INVALID_TOOL_ARGUMENTS
                 context = replace(context, instruction=instruction)
+                settings = replace(settings, budget=None)
                 attempt += 1
 
     async def _generate(self, context: Context[None], settings: ModelSettings) -> StepResult:
         window = None
         if self._report_context_usage and settings.model_id:
-            capacity = None
-            if self._context_length is not None and self._context_length > 0:
-                capacity = ContextCapacity(self._context_length, "endpoint_config")
-            settings = replace(
-                settings,
-                report_context_usage=True,
-                context_length=capacity.tokens if capacity is not None else None,
-            )
-            breakdown, _ = estimate_context_input(context)
-            window = ContextWindow(
-                model_id=settings.model_id,
-                phase="assembling",
-                capacity=capacity,
-                local_input_breakdown=breakdown,
-            )
-        stream = self._llm.stream(context, settings)
+            budget = settings.budget
+            if budget is None:
+                # 纠错重试修改了指令或思考档位，必须对新请求重新计数、限制输出。
+                budget = await assess_context(context, self._model, settings)
+            settings = fit_output(settings, budget)
+            settings = replace(settings, report_context_usage=True)
+            window = budget.window(settings.model_id, "assembling")
+        stream = self._model.client.stream(context, settings)
         async with AsyncExitStack() as stack:
             if isinstance(stream, AsyncGenerator):
                 stack.push_async_callback(stream.aclose)
             async for event in self._assembler.consume(
                 stream,
                 context_window=window,
-                provider=self._llm.provider if window is not None else None,
+                provider=self._model.client.provider if window is not None else None,
             ):
                 await self._emit(event)
         result = self._assembler.last_result

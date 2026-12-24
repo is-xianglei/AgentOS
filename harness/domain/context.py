@@ -12,7 +12,7 @@ from typing import Any
 
 from core.context_usage import ContextBreakdown, ContextCategory
 from core.errors import AgentException
-from harness.domain.messages import Message, UserMessage, message_from_row
+from harness.domain.messages import Message, ToolResult, UserMessage, message_from_row
 from harness.domain.prompts.artifacts import DOCUMENT_ATTACHMENT, IMAGE_ATTACHMENT
 
 
@@ -106,11 +106,17 @@ def estimate_context_input(context: Context[None]) -> tuple[ContextBreakdown, bo
                     filename=artifact.filename, artifact_id=artifact.artifact_id,
                 )
         else:
-            text = json.dumps(message.to_content(), ensure_ascii=False, separators=(",", ":"))
+            content: dict[str, Any] | list[dict[str, Any]]
+            if isinstance(message, ToolResult):
+                content = message.model_content()
+            else:
+                content = message.to_content()
+            text = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
         breakdown[ContextCategory.CONVERSATION] += (len(text.encode()) + 3) // 4 + 3
 
     if context.recalled_memory:
         tokens = (len(context.recalled_memory.encode()) + 3) // 4
+        tokens = min(tokens, breakdown[ContextCategory.CONVERSATION])
         breakdown[ContextCategory.CONVERSATION] -= tokens
         breakdown[ContextCategory.MEMORY] += tokens
 

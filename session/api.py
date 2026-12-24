@@ -174,6 +174,8 @@ async def get_active_turn(
         status=state.status,
         executing=state.executing,
         last_event_offset=state.last_event_offset,
+        context_window=state.context_window,
+        context_compacted=state.context_compacted,
     )
     return ok(data, request)
 

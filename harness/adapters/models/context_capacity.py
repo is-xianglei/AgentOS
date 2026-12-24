@@ -1,101 +1,155 @@
-"""读取官方模型规格与兼容端点声明的窗口容量。"""
+"""仅从实际调用模型的元数据读取上下文窗口，供预算、生成和模型探测共用。"""
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel
+from anthropic import APIStatusError as AnthropicStatusError
+from anthropic import AsyncAnthropic
+from openai import APIStatusError as OpenAIStatusError
+from openai import AsyncOpenAI
 
-from core.context_usage import ContextCapacity, ContextMeasurement
+from core.context_usage import ContextCapacity, ContextCapacitySource, ContextMeasurement
 from harness.adapters.models.context_usage import (
+    Endpoint,
     RequestBody,
     cached_token_count,
     read_cached_token_count,
 )
 
-_ENDPOINT_FIELDS = ("context_length", "context_window", "max_model_len", "max_context_length")
-
-# OpenAI Models API 不提供窗口上限。以下是开发者文档的 Context window 字段，
-# 按文档列出的模型 ID 和快照记录：https://developers.openai.com/api/docs/models
-_OPENAI_WINDOWS = {
-    1_050_000: (
-        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
-        "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6-cyber",
-        "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
-        "gpt-5.5", "gpt-5.5-2026-04-23", "gpt-5.5-pro", "gpt-5.5-pro-2026-04-23",
-        "gpt-5.4", "gpt-5.4-2026-03-05", "gpt-5.4-pro", "gpt-5.4-pro-2026-03-05",
-    ),
-    1_047_576: (
-        "gpt-4.1", "gpt-4.1-2025-04-14", "gpt-4.1-mini", "gpt-4.1-mini-2025-04-14",
-        "gpt-4.1-nano", "gpt-4.1-nano-2025-04-14",
-    ),
-    400_000: (
-        "gpt-5.6-cyber", "gpt-5.4-mini", "gpt-5.4-mini-2026-03-17",
-        "gpt-5.4-nano", "gpt-5.4-nano-2026-03-17", "gpt-5.3-codex",
-        "gpt-5.2", "gpt-5.2-2025-12-11", "gpt-5.2-pro", "gpt-5.2-pro-2025-12-11", "gpt-5.2-codex",
-        "gpt-5.1", "gpt-5.1-2025-11-13", "gpt-5.1-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini",
-        "gpt-5", "gpt-5-2025-08-07", "gpt-5-pro", "gpt-5-pro-2025-10-06", "gpt-5-codex",
-        "gpt-5-mini", "gpt-5-mini-2025-08-07", "gpt-5-nano", "gpt-5-nano-2025-08-07", "chat-latest",
-    ),
-    200_000: (
-        "o3", "o3-2025-04-16", "o3-mini", "o3-mini-2025-01-31", "o3-pro", "o3-pro-2025-06-10",
-        "o4-mini", "o4-mini-2025-04-16", "o1", "o1-2024-12-17", "o1-pro", "o1-pro-2025-03-19",
-    ),
-    128_000: (
-        "gpt-4o", "gpt-4o-2024-05-13", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20",
-        "gpt-4o-mini", "gpt-4o-mini-2024-07-18", "o1-mini", "o1-mini-2024-09-12",
-    ),
-}
+logger = logging.getLogger(__name__)
+_METADATA_TIMEOUT = 1.0
+_MISSING_CAPACITY_TTL = 30.0
+# 优先取总窗口。仅声明输入窗口时保守地在其中预留输出，不能用输出上限推算容量。
+_WINDOW_FIELDS = (
+    "context_length", "context_window", "max_model_len", "max_context_length", "max_input_tokens",
+)
 
 
-def is_official_endpoint(base_url: str, host: str) -> bool:
-    url = urlsplit(base_url)
-    return url.scheme == "https" and url.netloc.lower() in {host, f"{host}:443"}
-
-
-def openai_context_capacity(base_url: str, model_id: str) -> ContextCapacity | None:
-    if not is_official_endpoint(base_url, "api.openai.com"):
-        return None
-    for tokens, model_ids in _OPENAI_WINDOWS.items():
-        if model_id in model_ids:
-            return ContextCapacity(tokens, "official_docs")
+def metadata_context_length(metadata: Mapping[str, object]) -> int | None:
+    for name in _WINDOW_FIELDS:
+        tokens = metadata.get(name)
+        if type(tokens) is int and tokens > 0:
+            return tokens
     return None
 
 
-async def measure_model_capacity(
-    endpoint: tuple[str, str | None],
-    model_id: str,
-    retrieve: Callable[[str], Awaitable[BaseModel]],
-    *,
-    official_anthropic: bool = False,
-) -> ContextMeasurement | None:
-    """读取指定模型的元数据并短期缓存容量。"""
-    fields = ("max_input_tokens",) if official_anthropic else _ENDPOINT_FIELDS
+def find_model_metadata(data: object, model_id: str) -> dict[str, Any]:
+    """兼容三种列表形状，只接受服务返回的指定模型。"""
+    rows = data
+    if isinstance(rows, dict):
+        rows = rows.get("data", rows.get("models"))
+    if not isinstance(rows, list):
+        raise TypeError("模型元数据列表格式错误")
+    for row in rows:
+        if isinstance(row, dict) and (row.get("id") or row.get("name")) == model_id:
+            return row
+    return {}
 
-    async def read_capacity(request: RequestBody) -> int | None:
-        info = await retrieve(request["model"])
-        data = info.model_dump()
-        for field in fields:
-            tokens = data.get(field)
-            if type(tokens) is int and tokens > 0:
+
+async def _read_capacity(client: AsyncAnthropic | AsyncOpenAI, model_id: str) -> int | None:
+    """优先查模型详情。部分兼容服务只在模型列表中返回窗口，列表必须匹配模型名。"""
+    models = client.models.with_raw_response
+    try:
+        detail = await models.retrieve(model_id)
+    except (AnthropicStatusError, OpenAIStatusError) as exc:
+        if exc.status_code not in {404, 405, 501}:
+            raise
+    else:
+        # 直接读取 JSON，保留 SDK 标准类型之外的扩展字段和原始类型。
+        try:
+            metadata = detail.http_response.json()
+        except ValueError:
+            # 部分仅支持列表的网关会为未知路径返回 HTML。
+            metadata = None
+        if isinstance(metadata, dict):
+            tokens = metadata_context_length(metadata)
+            if tokens is not None:
                 return tokens
-        return None
 
-    probe = {"model": model_id, "capacity_fields": fields}
-    tokens = await cached_token_count(endpoint, probe, read_capacity)
-    if tokens is None:
-        return None
-    source = "official_api" if official_anthropic else "endpoint_metadata"
-    return ContextMeasurement(capacity=ContextCapacity(tokens, source))
+    listing = await models.list()
+    metadata = find_model_metadata(listing.http_response.json(), model_id)
+    return metadata_context_length(metadata)
 
 
-def cached_model_capacity(
-    endpoint: tuple[str, str | None], model_id: str, *, official_anthropic: bool = False,
-) -> ContextCapacity | None:
-    """复用流式路径已经获取的容量，预览不额外请求模型元数据。"""
-    fields = ("max_input_tokens",) if official_anthropic else _ENDPOINT_FIELDS
-    probe = {"model": model_id, "capacity_fields": fields}
-    tokens = read_cached_token_count(endpoint, probe)
-    if tokens is None:
-        return None
-    source = "official_api" if official_anthropic else "endpoint_metadata"
-    return ContextCapacity(tokens, source)
+@dataclass(frozen=True)
+class ModelCapacityReader:
+    """每个客户端持有自己的连接信息，同一端点的不同模型及协议分别缓存。"""
+
+    provider: Literal["openai", "anthropic"]
+    endpoint: Endpoint = field(repr=False)
+
+    @property
+    def source(self) -> ContextCapacitySource:
+        base_url = self.endpoint[0]
+        if not base_url:
+            return "official_api"
+        host = "api.anthropic.com" if self.provider == "anthropic" else "api.openai.com"
+        url = urlsplit(base_url)
+        if url.scheme == "https" and url.netloc.lower() in {host, f"{host}:443"}:
+            return "official_api"
+        return "endpoint_metadata"
+
+    async def probe(
+        self, model_id: str, *, timeout: float = _METADATA_TIMEOUT,
+    ) -> int | None:
+        """主动探测使用新连接，调用方决定超时和失败处理策略。"""
+        base_url, api_key = self.endpoint
+        if self.provider == "anthropic":
+            async with AsyncAnthropic(
+                base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout,
+            ) as anthropic:
+                return await _read_capacity(anthropic, model_id)
+        async with AsyncOpenAI(
+            base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout,
+        ) as openai:
+            return await _read_capacity(openai, model_id)
+
+    def cached(self, model_id: str) -> ContextCapacity | None:
+        """直接流式调用时，已缓存的容量可以在首个内容块之前发出。"""
+        probe = {"model": model_id, "capacity_provider": self.provider}
+        tokens = read_cached_token_count(self.endpoint, probe)
+        if tokens is None:
+            return None
+        return ContextCapacity(tokens, self.source)
+
+    async def fetch(
+        self, model_id: str, *, client: AsyncAnthropic | AsyncOpenAI | None = None,
+    ) -> ContextCapacity | None:
+        """详情和列表共享一次等待时限。查询失败只影响容量，短暂缓存空结果。"""
+        async def read(request: RequestBody) -> int | None:
+            try:
+                async with asyncio.timeout(_METADATA_TIMEOUT):
+                    if client is not None:
+                        return await _read_capacity(client, request["model"])
+                    return await self.probe(request["model"])
+            except Exception as exc:  # noqa: BLE001
+                # 上游异常正文可能含有凭据，仅记录模型、异常类型和状态码。
+                logger.debug(
+                    "读取上下文容量失败",
+                    extra={
+                        "model_id": model_id,
+                        "error_type": type(exc).__name__,
+                        "status_code": getattr(exc, "status_code", None),
+                    },
+                )
+                return None
+
+        probe = {"model": model_id, "capacity_provider": self.provider}
+        tokens = await cached_token_count(
+            self.endpoint, probe, read, missing_ttl=_MISSING_CAPACITY_TTL,
+        )
+        if tokens is None:
+            return None
+        return ContextCapacity(tokens, self.source)
+
+    async def measure(
+        self, model_id: str, client: AsyncAnthropic | AsyncOpenAI,
+    ) -> ContextMeasurement | None:
+        capacity = await self.fetch(model_id, client=client)
+        if capacity is None:
+            return None
+        return ContextMeasurement(capacity=capacity)

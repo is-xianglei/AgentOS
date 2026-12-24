@@ -102,9 +102,6 @@ def validate_provider(payload: ModelProviderInput, key: str) -> None:
                     "Anthropic 思考预算须至少为1024且小于最大输出限制",
                     status_code=400,
                 )
-    context = payload.extra_config.get("context_length")
-    if context is not None and (type(context) is not int or context <= 0):
-        raise AgentException.message("上下文窗口必须为正整数", status_code=400)
 
 
 def build_model(endpoint: ProviderEndpoint, effort: Effort | None) -> ResolvedModel:
@@ -263,11 +260,12 @@ async def test_provider(db: AsyncSession,
     return result
 
 
-async def probe_metadata(db: AsyncSession,
+async def _probe_key(
+    db: AsyncSession,
     workspace_id: UUID,
     payload: ModelProbeRequest,
-) -> dict[str, Any]:
-    """读取上游 /models 中目标模型的元数据，找不到时返回空字典。"""
+) -> str:
+    """补全探测凭据并验证供应商、用途和服务地址。"""
     key = payload.api_key.get_secret_value().strip()
     # 编辑已有供应商且未重新填写密钥时，沿用已保存的密钥。
     if payload.provider_id:
@@ -284,7 +282,18 @@ async def probe_metadata(db: AsyncSession,
         model_name=payload.model_name,
     )
     validate_provider(candidate, key)
+    return key
 
+
+async def probe_metadata(
+    db: AsyncSession,
+    workspace_id: UUID,
+    payload: ModelProbeRequest,
+) -> dict[str, Any]:
+    """读取上游 /models 中目标模型的元数据，找不到时返回空字典。"""
+    from harness.adapters.models.context_capacity import find_model_metadata
+
+    key = await _probe_key(db, workspace_id, payload)
     base_url = payload.base_url.rstrip("/")
     if payload.provider == "anthropic":
         headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
@@ -300,21 +309,7 @@ async def probe_metadata(db: AsyncSession,
             response = await client.get(endpoint, headers=headers)
             response.raise_for_status()
             data = response.json()
-        if not isinstance(data, (dict, list)):
-            raise ValueError("模型元数据须为对象或列表")
-        # 兼容 {"data": [...]}、{"models": [...]} 和直接返回列表三种格式。
-        if isinstance(data, dict):
-            rows = data.get("data", data.get("models", []))
-        else:
-            rows = data
-        if not isinstance(rows, list):
-            raise ValueError("模型元数据列表格式错误")
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            if (row.get("id") or row.get("name")) == payload.model_name:
-                return row
-        return {}
+        return find_model_metadata(data, payload.model_name.strip())
     except httpx.HTTPStatusError as exc:
         raise AgentException.message(
             "模型元数据探测失败",
@@ -328,36 +323,61 @@ async def probe_metadata(db: AsyncSession,
 
 
 async def detect_context(
+    db: AsyncSession,
     workspace_id: UUID,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
-    """从模型元数据中识别上下文窗口；各家字段名不同，按顺序取第一个有效值。"""
-    metadata = await probe_metadata(workspace_id, payload)
-    for key in ("context_length", "max_model_len", "context_window", "max_context_length"):
-        value = metadata.get(key)
-        if type(value) is int and value > 0:
-            return {
-                "context_length": value,
-                "source": "models_endpoint",
-                "source_label": "模型元数据",
-                "confidence": "high",
-                "notes": [],
-            }
+    """直接查询所选模型，使用与实际请求相同的元数据读取规则。"""
+    from harness.adapters.models.context_capacity import ModelCapacityReader
+
+    key = await _probe_key(db, workspace_id, payload)
+    reader = ModelCapacityReader(
+        "anthropic" if payload.provider == "anthropic" else "openai",
+        (payload.base_url.strip(), key or "no-key"),
+    )
+    try:
+        value = await reader.probe(payload.model_name.strip(), timeout=10.0)
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        logger.warning(
+            "模型容量探测失败",
+            extra={
+                "model_id": payload.model_name,
+                "error_type": type(exc).__name__,
+                "upstream_status": status,
+            },
+        )
+        if status is not None:
+            raise AgentException.message(
+                "模型元数据探测失败", {"upstream_status": status}, status_code=400,
+            ) from exc
+        raise AgentException.message(
+            "无法读取模型元数据，请检查服务地址和密钥", status_code=400,
+        ) from exc
+    if value is not None:
+        return {
+            "context_length": value,
+            "source": "models_endpoint",
+            "source_label": "模型元数据",
+            "confidence": "high",
+            "notes": [],
+        }
     return {
         "context_length": 0,
         "source": "none",
         "source_label": "未知",
         "confidence": "none",
-        "notes": ["上游未声明该模型的上下文窗口，请查阅供应商文档后手动填写。"],
+        "notes": ["模型服务未提供该模型的上下文容量，窗口大小未知。"],
     }
 
 
 async def detect_reasoning(
+    db: AsyncSession,
     workspace_id: UUID,
     payload: ModelProbeRequest,
 ) -> dict[str, Any]:
     """从模型元数据中识别支持的思考档位，只保留系统认识的档位名。"""
-    metadata = await probe_metadata(workspace_id, payload)
+    metadata = await probe_metadata(db, workspace_id, payload)
     values = metadata.get("supported_reasoning_efforts", metadata.get("reasoning_efforts"))
 
     levels: list[dict[str, str]] = []

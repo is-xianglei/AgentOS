@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from core.config import settings
 from core.events import MAIN, RuntimeEvent, StreamEvent
 from database.engine import AsyncSessionLocal
+from harness.app.context_budget import assess_context
 from harness.app.loop import (
     LoopExit,
     LoopPolicy,
@@ -30,7 +31,8 @@ from harness.domain.context import Context, messages_from_rows
 from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage, tool_use_ids
 from harness.domain.roles.assistant import Assistant
-from runtime.artifact_context import load_model_artifacts
+from harness.domain.roles.compactor import Compactor
+from runtime.artifact_context import bind_artifacts, load_model_artifacts
 from runtime.execution import commit_tool_batch
 from runtime.lead_context import lead_role
 from runtime.operations.turn import (
@@ -142,9 +144,8 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
         # 只压缩当前 Turn 之前的历史，原始请求和本轮工具轨迹始终完整保留。
-        execution = self._execution
-        self._context = await self._load_messages()
-        self._round_settings = self._configuration.round_settings(self._session)
+        request = await self._load_request()
+        self._round_settings = request.settings
         self._rounds += 1
         round_model = self._configuration.llm_attribution(self._round_settings)[1]
         self._round_started = time.perf_counter()
@@ -158,13 +159,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
                 "msg_count": len(self._context),
             },
         )
-        messages = await load_model_artifacts(
-            messages_from_rows(self._context),
-            workspace_id=execution.run.workspace_id,
-            user_id=execution.run.user_id,
-        )
-        context = self._role.context(messages, self._tools.to_specs())
-        return ModelRequest(context=context, settings=self._round_settings)
+        return request
 
     async def record_assistant(self, loop_round: LoopRound, reply: StepResult) -> None:
         logger.info(
@@ -231,53 +226,83 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._stop_reason = self._assembler.last_result.stop_reason or "max_iterations"
         return await self._finish()
 
-    async def _load_messages(self) -> list[dict[str, Any]]:
-        """加载本轮上下文：可压缩的历史在前（按需先压缩），本轮消息在后。"""
+    async def _load_request(self, *, final: bool = False) -> ModelRequest:
+        """先组装完整输入再决定是否压缩。只有历史可替换，当前轮和收尾调用共用相同预算。"""
         execution = self._execution
         async with AsyncSessionLocal() as db:
-            context = await load_turn_context(db, self._turn.id, self._rendered_memories)
-        # 本回合已落库的工具调用（恢复人工交互、续跑时含此前的）占用的 ID 不再分给模型的新调用。
-        self._assembler.tool_ids.reserve(tool_use_ids(context.current))
-        history = await execution.compaction.maybe_compact(
-            self._session_id,
-            context.history,
-            through_message_id=context.through_message_id,
-            save=self._snapshot_saver(context.snapshot_id),
-            prepare_context=self._prepare_compaction_context,
-        )
-        return history + context.current
-
-    async def _prepare_compaction_context(self, context: Context[None]) -> Context[None]:
-        """L2 摘要实际读取图片，附件字节只在压缩模型调用期间存在于内存。"""
-        execution = self._execution
+            source = await load_turn_context(db, self._turn.id, self._rendered_memories)
+        self._assembler.tool_ids.reserve(tool_use_ids(source.current))
+        history = Compactor().micro_compact(source.history)
+        self._context = history + source.current
         messages = await load_model_artifacts(
-            context.messages,
+            messages_from_rows(self._context),
             workspace_id=execution.run.workspace_id,
             user_id=execution.run.user_id,
         )
-        return Context(
-            instruction=context.instruction,
-            messages=messages,
-            tools=context.tools,
-            output_type=context.output_type,
+        if final:
+            context = self._role.final_context(messages)
+        else:
+            context = self._role.context(messages, self._tools.to_specs())
+        model = self._configuration.require_model()
+        settings = self._configuration.round_settings(self._session)
+        budget = await assess_context(context, model, settings)
+
+        async def prepare_summary(request: Context[None]) -> Context[None]:
+            artifacts = {}
+            for message in messages[:len(history)]:
+                if isinstance(message, UserMessage):
+                    for artifact in message.artifacts:
+                        artifacts[artifact.artifact_id] = artifact
+            return replace(request, messages=bind_artifacts(request.messages, artifacts))
+
+        candidate = await execution.compaction.maybe_compact(
+            self._session_id,
+            history,
+            source.through_message_id,
+            budget=budget,
+            prepare_context=prepare_summary,
         )
+        if candidate is None:
+            return ModelRequest(context, replace(settings, budget=budget))
 
-    def _snapshot_saver(self, base_snapshot_id: UUID | None) -> Any:
-        """压缩快照的条件写回：以读上下文时的最新快照为基线。"""
-        async def save(
-            messages: list[dict[str, Any]], summary: str, through_message_id: UUID
-        ) -> bool:
-            async with AsyncSessionLocal.begin() as db:
-                return await save_turn_snapshot(
-                    db,
-                    self._session_id,
-                    base_snapshot_id,
-                    messages,
-                    summary,
-                    through_message_id,
-                )
+        current = messages[len(history):]
+        compressed = replace(context, messages=(candidate.message, *current))
+        revised = await assess_context(
+            compressed, model, settings, compare_measured=budget.measured_input_tokens is not None,
+        )
+        # 重新计数可能超时并回退到估算，不能让可发送的原请求因此变成超限请求。
+        if revised.exhausted and not budget.exhausted:
+            return ModelRequest(context, replace(settings, budget=budget))
+        if (
+            budget.measured_input_tokens is not None
+            and revised.measured_input_tokens is not None
+            and revised.measured_input_tokens >= budget.measured_input_tokens
+        ):
+            return ModelRequest(context, replace(settings, budget=budget))
 
-        return save
+        # 即使本轮后续失败，仍可保留有效的历史摘要。基线已变化时仅供本次请求使用。
+        assert source.through_message_id is not None
+        rows = candidate.rows()
+        async with AsyncSessionLocal.begin() as db:
+            saved = await save_turn_snapshot(
+                db,
+                self._session_id,
+                source.snapshot_id,
+                rows,
+                candidate.message.text,
+                source.through_message_id,
+            )
+        logger.info(
+            "上下文自动压缩完成",
+            extra={
+                "session_id": self._session_id,
+                "history_tokens_before": candidate.tokens_before,
+                "history_tokens_after": candidate.tokens_after,
+                "snapshot_saved": saved,
+            },
+        )
+        self._context = rows + source.current
+        return ModelRequest(compressed, replace(settings, budget=revised))
 
     async def _add_assistant(self, reply: StepResult, round_settings: ModelSettings) -> UUID:
         """assistant 消息落库，阶段同一次写推进：带工具调用的进 tools，否则进 finalizing。"""
@@ -295,6 +320,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
                 provider,
                 effective_model,
                 stream_offset=self._execution.bus.folded_offset,
+                context_window=self._assembler.last_context_window,
             )
 
     async def _finalize_without_tools(self) -> UUID:
@@ -302,18 +328,9 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
         沿用同一装配器,使收尾这次调用的块 index 接在前面的块之后,不从 0 重来。
         """
-        round_settings = self._configuration.round_settings(self._session)
-        context = await self._load_messages()
-        messages = await load_model_artifacts(
-            messages_from_rows(context),
-            workspace_id=self._execution.run.workspace_id,
-            user_id=self._execution.run.user_id,
-        )
-        reply = await self._step.run(
-            self._role.final_context(messages),
-            round_settings,
-        )
-        return await self._add_assistant(reply, round_settings)
+        request = await self._load_request(final=True)
+        reply = await self._step.run(request.context, request.settings)
+        return await self._add_assistant(reply, request.settings)
 
     async def _finish(self) -> TurnLoopResult:
         """回合正常结束：记「回合结束」日志并发出 turn_end。"""
@@ -409,11 +426,10 @@ async def run_lead_turn(
     )
     model = configuration.require_model()
     step = AgentStep(
-        model.client,
+        model,
         assembler,
         execution.bus.emit,
         report_context_usage=True,
-        context_length=model.context_length,
         retry_bus=execution.bus,
         turn_id=turn.id,
     )

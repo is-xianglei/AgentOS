@@ -52,7 +52,7 @@ class TurnConfiguration:
       被裁掉的工具按可见集查会变成未知工具，从而跳过能力检查；
     - scoped：本回合解析出的作用域工具与故障；请求路径和未解析时为 ResolvedScope.platform_only；
     - model：主模型，注入客户端时取客户端自带的默认参数，按会话配置之前为 None；
-    - compact_model、compact_threshold：解析出的压缩模型与阈值，注入客户端时为 None，沿用压缩服务现值；
+    - compact_model：解析出的压缩模型，注入客户端时为 None，沿用压缩服务现值；
     - database_model：模型来自工作区模型配置，此时端点自带模型名，不再用 Agent 或会话上的模型名覆盖；
     - team_roster：Team 会话的成员名单（已渲染），非空时本回合工具去掉 TeamCreate、TeamSpawn，
       只有默认 Agent 的 Team 会话才有。
@@ -72,7 +72,6 @@ class TurnConfiguration:
     gateway: ToolGateway
     model: ResolvedModel | None
     compact_model: ResolvedModel | None
-    compact_threshold: int | None
     database_model: bool
     context_kind: str | None = None
     context_id: UUID | None = None
@@ -90,7 +89,6 @@ class TurnConfiguration:
         delegate_catalog: str | None = None,
         model: ResolvedModel | None = None,
         compact_model: ResolvedModel | None = None,
-        compact_threshold: int | None = None,
         database_model: bool = False,
         context_kind: str | None = None,
         context_id: UUID | None = None,
@@ -114,7 +112,6 @@ class TurnConfiguration:
             delegate_catalog=delegate_catalog,
             model=model,
             compact_model=compact_model,
-            compact_threshold=compact_threshold,
             database_model=database_model,
             context_kind=context_kind,
             context_id=context_id,
@@ -133,7 +130,6 @@ class TurnConfiguration:
         resolved: ResolvedScope | None = None,
         model: ResolvedModel | None = None,
         compact_model: ResolvedModel | None = None,
-        compact_threshold: int | None = None,
         database_model: bool = False,
         context_kind: str | None = None,
         context_id: UUID | None = None,
@@ -149,7 +145,6 @@ class TurnConfiguration:
             delegate_catalog=None,
             model=model,
             compact_model=compact_model,
-            compact_threshold=compact_threshold,
             database_model=database_model,
             context_kind=context_kind,
             context_id=context_id,
@@ -169,7 +164,6 @@ class TurnConfiguration:
         delegate_catalog: str | None,
         model: ResolvedModel | None,
         compact_model: ResolvedModel | None,
-        compact_threshold: int | None,
         database_model: bool,
         context_kind: str | None = None,
         context_id: UUID | None = None,
@@ -255,7 +249,6 @@ class TurnConfiguration:
             gateway=gateway,
             model=model,
             compact_model=compact_model,
-            compact_threshold=compact_threshold,
             database_model=database_model,
             context_kind=context_kind,
             context_id=context_id,
@@ -331,7 +324,7 @@ async def configure_turn(
     models、tools、subagents 由运行时转交组装根注入的模型解析器、平台工具集与子代理启动器；
     binding 是执行体的工具调用落库方式，请求路径为 None（网关只做校验，不能执行工具）。
     injected 是构造运行时注入的客户端：此时不解析模型，模型参数取客户端自带的默认值，
-    也不改压缩模型与阈值，但 Agent 绑定、委派目录与工具边界照常计算。
+    也不改压缩模型，但 Agent 绑定、委派目录与工具边界照常计算。
     resolved 是后台执行体本回合解析出的作用域工具；None 表示只用平台工具（请求路径不解析）。
     """
     if session.agent_id is not None and workspace_id is None:
@@ -344,7 +337,6 @@ async def configure_turn(
         session.team_definition_id,
     )
     compact_model: ResolvedModel | None = None
-    compact_threshold: int | None = None
     database_model = False
     if injected is not None:
         model = ResolvedModel.from_client(injected)
@@ -353,16 +345,12 @@ async def configure_turn(
         database_model = model.provider_record_id is not None
         if resolve_compactor:
             compact_model = await models.resolve(db, workspace_id, user_id, "compact")
-        # 端点声明了上下文长度时，压缩阈值取其 3/4。
-        if model.context_length is not None:
-            compact_threshold = max(1, model.context_length * 3 // 4)
     model_fields: dict[str, Any] = {
         "tools": tools,
         "resolved": resolved,
         "subagents": subagents,
         "model": model,
         "compact_model": compact_model,
-        "compact_threshold": compact_threshold,
         "database_model": database_model,
     }
     if source.agent is None:

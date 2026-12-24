@@ -90,6 +90,14 @@ async def load_model_artifacts(
             raise AgentException.message("图片超过模型单张图片大小上限，请压缩后重新上传",details)
         artifacts_by_id[view.id] = replace(reference, content_type=image_content_type, data=data)
 
+    return bind_artifacts(messages, artifacts_by_id)
+
+
+def bind_artifacts(
+    messages: Sequence[Message],
+    artifacts_by_id: dict[UUID, ArtifactReference],
+) -> tuple[Message, ...]:
+    """按附件 ID 复用本次请求已经校验、下载的图片，压缩与生成共用同一份字节。"""
     resolved_messages: list[Message] = []
     for message in messages:
         if isinstance(message, UserMessage) and message.artifacts:

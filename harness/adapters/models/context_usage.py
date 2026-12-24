@@ -8,29 +8,26 @@ import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import replace
 from typing import Any
 from weakref import WeakValueDictionary
 
-from core.context_usage import ContextCategory, ContextMeasurement
+from core.context_usage import ContextMeasurement
 from harness.app.ports import ModelEventKind, ModelStreamEvent
-from harness.domain.context import Context, PromptBlock
-from harness.domain.messages import UserMessage
 
 logger = logging.getLogger(__name__)
 _MEASUREMENT_TIMEOUT = 2.0
 _CACHE_TTL = 600.0
 _CACHE_SIZE = 512
-_counts: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
+_counts: OrderedDict[bytes, tuple[float, int | None]] = OrderedDict()
 _count_support: OrderedDict[bytes, tuple[float, bool]] = OrderedDict()
 _count_probes: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, bytes], asyncio.Lock] = (
     WeakValueDictionary()
 )
 
 
+type Endpoint = tuple[str | None, str | None]
 type RequestBody = dict[str, Any]
 type CountTokens = Callable[[RequestBody], Awaitable[int | None]]
-type EncodeInput = Callable[[Context[None]], RequestBody]
 type MeasureContext = Callable[[], Awaitable[ContextMeasurement | None]]
 
 
@@ -38,7 +35,7 @@ class CountEndpointUnsupported(Exception):
     """供应商明确拒绝精确计数端点。"""
 
 
-def _count_key(endpoint: tuple[str, str | None], request: RequestBody) -> bytes:
+def _count_key(endpoint: Endpoint, request: RequestBody) -> bytes:
     encoded = json.dumps((endpoint, request), separators=(",", ":")).encode()
     return hashlib.sha256(encoded).digest()
 
@@ -52,22 +49,22 @@ def _cached_count_support(key: bytes) -> bool | None:
 
 
 async def count_with_capability_cache(
-    endpoint: tuple[str, str | None],
+    endpoint: Endpoint,
     model_id: str,
     request: RequestBody,
     count: CountTokens,
 ) -> int | None:
-    """短期记录明确的端点能力，其他计数失败交给调用方降级。"""
+    """按端点和模型记住计数能力，仅对相同的完整输入复用已取得的计数。"""
     key = _count_key(endpoint, {"model": model_id})
 
-    async def query() -> int | None:
+    async def query(_: RequestBody) -> int | None:
         try:
             tokens = await count(request)
         except CountEndpointUnsupported:
             supported = False
             tokens = None
         else:
-            if type(tokens) is not int or tokens < 0:
+            if type(tokens) is not int or tokens <= 0:
                 return None
             supported = True
         _count_support[key] = time.monotonic() + _CACHE_TTL, supported
@@ -79,145 +76,76 @@ async def count_with_capability_cache(
     supported = _cached_count_support(key)
     if supported is False:
         return None
+    probe = {"model": model_id, "input_request": request}
     if supported is True:
-        return await query()
+        return await cached_token_count(endpoint, probe, query)
 
-    # 总量与基线可并行计算，首次只发一个请求确认端点支持计数。
+    # 首次只发一个请求确认端点支持计数，之后不同输入可并行。
+    async with _probe_lock(key):
+        supported = _cached_count_support(key)
+        if supported is False:
+            return None
+        if supported is None:
+            return await cached_token_count(endpoint, probe, query)
+    return await cached_token_count(endpoint, probe, query)
+
+
+def _probe_lock(key: bytes) -> asyncio.Lock:
     probe_key = (asyncio.get_running_loop(), key)
     lock = _count_probes.get(probe_key)
     if lock is None:
         lock = asyncio.Lock()
         _count_probes[probe_key] = lock
-    async with lock:
-        supported = _cached_count_support(key)
-        if supported is False:
-            return None
-        if supported is None:
-            return await query()
-    return await query()
+    return lock
 
 
-def _read_cached_count(key: bytes) -> int | None:
+def _read_cached_count(key: bytes) -> tuple[float, int | None] | None:
     cached = _counts.get(key)
     if cached is not None and cached[0] > time.monotonic():
         _counts.move_to_end(key)
-        return cached[1]
+        return cached
     return None
 
 
-def read_cached_token_count(endpoint: tuple[str, str | None], request: RequestBody) -> int | None:
-    return _read_cached_count(_count_key(endpoint, request))
+def read_cached_token_count(endpoint: Endpoint, request: RequestBody) -> int | None:
+    cached = _read_cached_count(_count_key(endpoint, request))
+    return cached[1] if cached is not None else None
 
 
 async def cached_token_count(
-    endpoint: tuple[str, str | None],
+    endpoint: Endpoint,
     request: RequestBody,
     count: CountTokens,
+    *,
+    missing_ttl: float | None = None,
 ) -> int | None:
-    """短期复用稳定输入的计数。缓存键绑定端点、密钥和实际请求，仅保留摘要。"""
+    """缓存键只保留端点、密钥和请求的联合摘要。元数据可短暂缓存未命中的结果。"""
     key = _count_key(endpoint, request)
-    cached = _read_cached_count(key)
-    if cached is not None:
-        return cached
+    async with _probe_lock(key):
+        cached = _read_cached_count(key)
+        if cached is not None:
+            return cached[1]
 
-    tokens = await count(request)
-    if type(tokens) is not int or tokens < 0:
-        return None
-    _counts[key] = time.monotonic() + _CACHE_TTL, tokens
-    _counts.move_to_end(key)
-    if len(_counts) > _CACHE_SIZE:
-        _counts.popitem(last=False)
-    return tokens
-
-
-def _without_instruction_sections(
-    instruction: str | tuple[PromptBlock, ...] | None,
-    excluded: set[ContextCategory],
-) -> str | tuple[PromptBlock, ...] | None:
-    if not isinstance(instruction, tuple):
-        return instruction
-    blocks = []
-    for block in instruction:
-        if not block.sections:
-            blocks.append(block)
-            continue
-        kept = tuple((key, text) for key, text in block.sections if key not in excluded)
-        if kept:
-            blocks.append(replace(block, text="\n\n".join(text for _, text in kept), sections=kept))
-    return tuple(blocks) or None
-
-
-async def measure_breakdown(
-    context: Context[None],
-    endpoint: tuple[str, str | None],
-    encode: EncodeInput,
-    count: CountTokens,
-) -> ContextMeasurement | None:
-    """用相同的用户占位消息计算分项的边际开销。完整历史只参与总量计数。"""
-    baseline = Context[None](instruction=None, messages=(UserMessage(text="."),))
-    base = await cached_token_count(endpoint, encode(baseline), count)
-    if base is None:
-        return None
-
-    system = _without_instruction_sections(
-        context.instruction, {ContextCategory.MEMORY, ContextCategory.SKILLS}
-    )
-    system_with_skills = _without_instruction_sections(
-        context.instruction, {ContextCategory.MEMORY}
-    )
-    memory_messages = baseline.messages
-    if context.recalled_memory:
-        memory_messages = (UserMessage(text=f"{context.recalled_memory}\n\n."),)
-    all_instructions = context.instruction or None
-    builtin_tools = tuple(
-        tool for tool in context.tools if not (tool.source or "").startswith("mcp:")
-    )
-    prompt_probes = [
-        (ContextCategory.SYSTEM_PROMPT, replace(baseline, instruction=system)),
-        (ContextCategory.SKILLS, replace(baseline, instruction=system_with_skills)),
-        (
-            ContextCategory.MEMORY,
-            replace(baseline, instruction=all_instructions, messages=memory_messages),
-        ),
-    ]
-    tool_probes = [
-        (ContextCategory.TOOLS, replace(baseline, tools=builtin_tools)),
-        (ContextCategory.MCP, replace(baseline, tools=context.tools)),
-    ]
-    probes = (prompt_probes, tool_probes)
-    # 每组保留加入新内容之前的基线。没有这一类内容时复用上一请求并得到 0。
-    raw_counts: dict[ContextCategory, asyncio.Task[int | None]] = {}
-    async with asyncio.TaskGroup() as group:
-        for chain in probes:
-            previous = baseline
-            for key, probe in chain:
-                if probe != previous:
-                    raw_counts[key] = group.create_task(
-                        cached_token_count(endpoint, encode(probe), count)
-                    )
-                previous = probe
-
-    breakdown = []
-    for chain in probes:
-        previous_tokens = base
-        for key, _ in chain:
-            task = raw_counts.get(key)
-            measured = task.result() if task is not None else previous_tokens
-            if measured is None:
+        tokens = await count(request)
+        ttl = _CACHE_TTL
+        if type(tokens) is not int or tokens <= 0:
+            if missing_ttl is None:
                 return None
-            breakdown.append((key, max(0, measured - previous_tokens)))
-            previous_tokens = measured
-    return ContextMeasurement(input_breakdown=tuple(breakdown))
+            tokens = None
+            ttl = missing_ttl
+        _counts[key] = time.monotonic() + ttl, tokens
+        _counts.move_to_end(key)
+        if len(_counts) > _CACHE_SIZE:
+            _counts.popitem(last=False)
+        return tokens
 
 
 async def _try_measure(measure: MeasureContext) -> ContextMeasurement | None:
     try:
         async with asyncio.timeout(_MEASUREMENT_TIMEOUT):
             return await measure()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         # 可选遥测不得中断主流。上游异常正文可能包含请求内容，不写入日志。
-        if isinstance(exc, ExceptionGroup):
-            exc = exc.exceptions[0]
         logger.debug(
             "未能获取模型上下文计数或容量",
             extra={
@@ -232,7 +160,7 @@ async def stream_with_measurements(
     stream: AsyncGenerator[ModelStreamEvent],
     measurements: Sequence[MeasureContext],
 ) -> AsyncGenerator[ModelStreamEvent]:
-    """在模型生成期间发送先完成的观测结果，并在终局事件前完成有时限的计数。"""
+    """生成期间合并已完成的测量，终局、取消和中断都及时回收剩余任务。"""
     pending = {asyncio.create_task(_try_measure(measure)) for measure in measurements}
     reading = None
     async with aclosing(stream):
@@ -249,8 +177,6 @@ async def stream_with_measurements(
                     reading = None
                     if event is None:
                         return
-                    if event.kind is ModelEventKind.TURN_RESULT:
-                        ready |= pending
                 for task in pending & ready:
                     measured = await task
                     pending.remove(task)
@@ -260,6 +186,12 @@ async def stream_with_measurements(
                             context_measurement=measured,
                         )
                 if event is not None:
+                    if event.kind is ModelEventKind.TURN_RESULT:
+                        # 即使消费方收到终局就停止读取，也先取消尚未完成的计数。
+                        for task in pending:
+                            task.cancel()
+                        yield event
+                        return
                     yield event
             if reading is not None:
                 event = await reading
@@ -270,9 +202,13 @@ async def stream_with_measurements(
             async for event in stream:
                 yield event
         finally:
-            unfinished = [*pending]
+            unfinished: list[
+                asyncio.Task[ContextMeasurement | None] | asyncio.Task[ModelStreamEvent | None]
+            ] = [*pending]
             if reading is not None:
                 unfinished.append(reading)
-            for task in unfinished:
-                task.cancel()
+            for remaining in unfinished:
+                # 已取消的计数可能正在异步关闭连接，重复取消会中断清理。
+                if not remaining.cancelling():
+                    remaining.cancel()
             await asyncio.gather(*unfinished, return_exceptions=True)

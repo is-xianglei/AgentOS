@@ -343,6 +343,14 @@ class ToolResult:
         object.__setattr__(self, "arguments", _scrub_json(self.arguments))
         object.__setattr__(self, "content", _scrub_text(self.content))
 
+    def model_content(self) -> dict[str, Any]:
+        """统计和摘要只包含模型可见的结果，参数已随 assistant 的调用块提供。"""
+        return {
+            "tool_use_id": self.tool_call_id,
+            "output": self.content,
+            "is_error": self.is_error,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         """序列化为落库的 content 字典。"""
         return {
