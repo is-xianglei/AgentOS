@@ -13,6 +13,7 @@ class _AgentFields(BaseModel):
     name: str = Field(min_length=1, max_length=128, description="Agent名称")
     description: str | None = Field(default=None, description="Agent描述")
     system_prompt: str = Field(min_length=1, description="系统提示词")
+    model_provider_id: UUID | None = Field(default=None, description="工作区模型ID")
     model_name: str | None = Field(default=None, max_length=128, description="模型名称")
     is_enabled: bool = Field(default=True, description="是否启用")
 
@@ -59,6 +60,7 @@ class AgentUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128, description="Agent名称")
     description: str | None = Field(default=None, description="Agent描述")
     system_prompt: str | None = Field(default=None, min_length=1, description="系统提示词")
+    model_provider_id: UUID | None = Field(default=None, description="工作区模型ID")
     model_name: str | None = Field(default=None, max_length=128, description="模型名称")
     is_enabled: bool | None = Field(default=None, description="是否启用")
     skill_ids: list[UUID] | None = Field(
@@ -143,6 +145,7 @@ class AgentResponse(BaseModel):
     name: str = Field(description="Agent名称")
     description: str | None = Field(default=None, description="Agent描述")
     system_prompt: str = Field(description="系统提示词")
+    model_provider_id: UUID | None = Field(default=None, description="工作区模型ID")
     model_name: str | None = Field(default=None, description="模型名称")
     is_enabled: bool = Field(description="是否启用")
     created_by_user_id: UUID = Field(description="创建者用户ID")

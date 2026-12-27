@@ -100,7 +100,7 @@ PERMISSION_CATALOG: tuple[tuple[Permission, str, str, bool], ...] = (
     (Permission.MCP_WRITE, "MCP", "管理私有 MCP 服务", True),
     (Permission.MCP_MANAGE, "MCP", "管理共享 MCP 服务", True),
     (Permission.MODEL_READ, "模型", "查看和设置会话模型偏好", True),
-    (Permission.MODEL_MANAGE, "模型", "管理工作区模型供应商与场景", True),
+    (Permission.MODEL_MANAGE, "模型", "管理工作区模型供应商与场景", False),
     (Permission.DATASET_READ, "数据集", "查看数据集", True),
     (Permission.DATASET_WRITE, "数据集", "创建与维护数据集", True),
     (Permission.DATASET_EXPORT, "数据集", "导出数据集", True),

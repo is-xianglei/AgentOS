@@ -1061,12 +1061,15 @@ class WorkflowRuntime:
                 )
             )
 
-    async def _configure_model(self, session: SessionView) -> None:
+    async def _configure_model(self, session: SessionView, turn_id: UUID) -> None:
         """按会话解析汇总或路由模型；注入替身时跳过模型解析。"""
         if self.llm is not None:
             return
         resolved = await self.models.for_session(self._require_db(), session, "workflow")
-        self.llm, self.model_settings = resolved.client, resolved.settings
+        self.llm = resolved.client
+        self.model_settings = resolved.settings.for_usage(
+            "workflow", session_id=session.id, turn_id=turn_id
+        )
 
     async def _end(self, run: WorkflowRun, end_reason: str) -> None:
         """保存终态并登记后继唤醒。写入失败时交给外层处理，不能向主 Agent 报告已收尾。"""
@@ -1113,7 +1116,7 @@ class WorkflowRuntime:
 
         resolved 是执行体开头解析出的作用域工具，交给编排器按成员绑定分发。
         """
-        await self._configure_model(start.session)
+        await self._configure_model(start.session, run.turn_id)
         plan = start.plan
         if plan is None:
             plan = await freeze_workflow_plan(

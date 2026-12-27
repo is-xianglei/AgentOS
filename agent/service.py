@@ -21,6 +21,7 @@ from core.errors import AgentException
 from harness.domain.mcp import bound_model_names, mcp_source
 from harness.domain.tool import ToolBinding
 from mcp_server.service import McpServerService
+from model_service.service import ModelService
 from skill.service import SkillService
 from tools.service import ToolCatalogService
 from workspace.service import WorkspaceService
@@ -31,6 +32,7 @@ class AgentUpdateFields(TypedDict, total=False):
     description: str | None
     system_prompt: str
     model_name: str | None
+    model_provider_id: UUID | None
     is_enabled: bool
     skill_ids: list[UUID]
     mcp_servers: list[AgentMcpBindingInput]
@@ -76,6 +78,7 @@ class AgentRuntimeConfig:
     description: str | None
     # 仍可用（已启用的共享 server）的 MCP 绑定，按来源排序。带默认值：黄金测试按全部旧字段构造本类型。
     mcp_bindings: tuple[AgentMcpBinding, ...] = ()
+    model_provider_id: UUID | None = None
 
     def tool_binding(self) -> ToolBinding:
         """这个 Agent 可见哪些作用域工具：只有绑定的 server，没有绑定时一个都不可见。"""
@@ -104,6 +107,13 @@ class AgentDefinitionService:
         self.skill_service = SkillService(db)
         self.mcp_server_service = McpServerService(db)
 
+    async def require_model_unused(self, workspace_id: UUID, provider_id: UUID) -> None:
+        name = await self.repo.first_model_reference(workspace_id, provider_id)
+        if name is not None:
+            raise AgentException.message(
+                f"请先解除 Agent「{name}」对该模型的绑定", status_code=409
+            )
+
     async def create_agent(
         self,
         *,
@@ -113,6 +123,7 @@ class AgentDefinitionService:
         description: str | None,
         system_prompt: str,
         model_name: str | None,
+        model_provider_id: UUID | None = None,
         is_enabled: bool,
         tool_ids: list[UUID],
         skill_ids: list[UUID],
@@ -120,6 +131,9 @@ class AgentDefinitionService:
     ) -> AgentRecord:
         await self._require_write_access(workspace_id, actor_user_id)
         await self._require_name_available(workspace_id, name)
+        if model_provider_id is not None:
+            await ModelService(self.db).require_assignable(workspace_id, model_provider_id)
+            model_name = None
         normalized_tool_ids = await ToolCatalogService(self.db).require_bindable_tool_ids(
             tool_ids,
             profile="user_agent",
@@ -144,6 +158,7 @@ class AgentDefinitionService:
                 description=description,
                 system_prompt=system_prompt,
                 model_name=model_name,
+                model_provider_id=model_provider_id,
                 is_enabled=is_enabled,
                 created_by_user_id=actor_user_id,
             )
@@ -212,6 +227,14 @@ class AgentDefinitionService:
                 updates["name"],
                 exclude_agent_id=agent.id,
             )
+
+        if "model_provider_id" in updates:
+            provider_id = updates["model_provider_id"]
+            if provider_id is not None:
+                await ModelService(self.db).require_assignable(workspace_id, provider_id)
+                updates["model_name"] = None
+        elif "model_name" in updates:
+            updates["model_provider_id"] = None
 
         # 绑定字段与基本字段在同一个请求事务内校验和写入，避免前端分三次保存时产生半成品。
         skill_ids = updates.get("skill_ids")
@@ -379,6 +402,7 @@ class AgentDefinitionService:
             agent_id=agent.id,
             system_prompt=agent.system_prompt,
             model_name=agent.model_name,
+            model_provider_id=agent.model_provider_id,
             tool_runtime_names=tool_names,
             skill_ids=tuple(skill_ids),
             skill_names=skill_names,

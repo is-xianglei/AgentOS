@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
-from harness.app.ports import ModelClient
+from harness.app.ports import ModelClient, ModelUsageContext
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryItemRecord
 from memory.repository import MemoryCatalogEntry, MemoryRepository
@@ -205,6 +205,7 @@ class PreparedMemoryExtraction:
     source: ExtractionSource
     model: str
     client: ModelClient | None = field(default=None, repr=False, compare=False)
+    usage: ModelUsageContext | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

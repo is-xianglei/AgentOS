@@ -90,14 +90,51 @@ class ModelProviderResponse(BaseModel):
     last_test_status: Literal["success", "failed"] | None = None
 
 
-class ModelProbeRequest(BaseModel):
+class ModelConnectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider: str
     provider_type: ProviderType = "chat"
     base_url: str = ""
     api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
-    model_name: str
     provider_id: UUID | None = None
+
+    @field_validator("provider", "base_url", mode="after")
+    @classmethod
+    def trim_connection(cls, value: str) -> str:
+        return value.strip().rstrip("/")
+
+
+class ModelProbeRequest(ModelConnectionRequest):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    model_name: str = Field(min_length=1, max_length=200)
+
+
+class ReasoningProbeRequest(ModelProbeRequest):
+    active: bool = False
+    thinking_protocol: Literal["openai", "deepseek", "chat_template"] | None = None
+
+
+class ModelBatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_name: str = Field(min_length=1, max_length=200)
+    display_name: str = Field(min_length=1, max_length=100)
+    extra_config: ProviderExtraConfig = Field(default_factory=dict)
+
+
+class ModelBatchRequest(ModelConnectionRequest):
+    models: list[ModelBatchItem] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def unique_model_names(self) -> "ModelBatchRequest":
+        if len({item.model_name for item in self.models}) != len(self.models):
+            raise ValueError("同一批次不能重复添加相同模型")
+        return self
+
+
+class DiscoveredModel(BaseModel):
+    model_name: str
+    context_length: int | None
+    reasoning: dict[str, Any]
 
 
 class ModelTestResponse(BaseModel):

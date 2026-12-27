@@ -23,16 +23,16 @@ _WORKSPACE_MAX_RETRIES = 1
 _WORKSPACE_TIMEOUT_SECONDS = 30.0
 
 
-def reasoning_levels(extra_config: dict[str, Any]) -> ReasoningLevels:
+def reasoning_levels(extra_config: dict[str, Any], provider: str = "") -> ReasoningLevels:
     """把端点的档位配置展开成全部 Effort 的落地方式。
 
     每个档位先按 normalize_effort 收敛到端点支持的档位（不支持时回落模型默认档位），
     再换成上游实际接收的取值；未配置档位映射的端点开启思考但不显式下发档位。
     """
-    configured = reasoning_capabilities(extra_config)["reasoning_effort_levels"]
+    configured = reasoning_capabilities(extra_config, provider)["reasoning_effort_levels"]
     levels: dict[Effort, ThinkingLevel] = {}
     for effort in Effort:
-        normalized = normalize_effort(extra_config, effort.value)
+        normalized = normalize_effort(extra_config, effort.value, provider)
         if normalized == Effort.FAST:
             levels[effort] = ThinkingLevel(enabled=False)
             continue
@@ -56,17 +56,22 @@ def build_model_client(record: ProviderEndpoint) -> AnthropicClient | OpenAIClie
             max_retries=_WORKSPACE_MAX_RETRIES,
             timeout=_WORKSPACE_TIMEOUT_SECONDS,
             thinking_budget_tokens=extra.get("thinking_budget_tokens"),
-            reasoning_levels=reasoning_levels(extra),
+            reasoning_levels=reasoning_levels(extra, record.provider),
         )
+    # 同一兼容协议可以代理不同上游，不能跨工作区端点回传推理数据。
+    source = record.provider
+    if record.provider_id is not None:
+        source = f"{record.provider}:{record.provider_id}"
     return OpenAIClient(
         model=record.model_name,
         api_key=record.api_key or "no-key",
         base_url=record.base_url,
         max_retries=_WORKSPACE_MAX_RETRIES,
         timeout=_WORKSPACE_TIMEOUT_SECONDS,
+        reasoning_source=source,
         thinking_protocol=resolve_thinking_protocol(record.provider, extra),
         fast_reasoning_effort=extra.get("fast_reasoning_effort"),
-        reasoning_levels=reasoning_levels(extra),
+        reasoning_levels=reasoning_levels(extra, record.provider),
     )
 
 

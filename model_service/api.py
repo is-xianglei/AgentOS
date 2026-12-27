@@ -10,6 +10,9 @@ from core.responses import ApiResponse, ok
 from model_service import actions
 from model_service import service as model_scripts
 from model_service.schemas import (
+    DiscoveredModel,
+    ModelBatchRequest,
+    ModelConnectionRequest,
     ModelPreferencesRequest,
     ModelProbeRequest,
     ModelProviderInput,
@@ -18,6 +21,7 @@ from model_service.schemas import (
     ModelRoleRequest,
     ModelRoleResponse,
     ModelTestResponse,
+    ReasoningProbeRequest,
 )
 from model_service.service import provider_schemas
 
@@ -46,6 +50,28 @@ async def create_provider(
     workspace_id: CurrentWorkspaceId,
 ):
     return ok(await actions.save_provider(db, workspace_id, payload), request)
+
+
+@router.post("/providers/detect-models", response_model=ApiResponse[list[DiscoveredModel]])
+async def detect_models(
+    db: DatabaseSession,
+    payload: ModelConnectionRequest,
+    request: Request,
+    user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+) -> ApiResponse[list[DiscoveredModel]]:
+    return ok(await actions.detect_models(db, workspace_id, payload), request)
+
+
+@router.post("/providers/batch", response_model=ApiResponse[list[ModelProviderResponse]])
+async def batch_create_providers(
+    db: DatabaseSession,
+    payload: ModelBatchRequest,
+    request: Request,
+    user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+) -> ApiResponse[list[ModelProviderResponse]]:
+    return ok(await actions.batch_create_providers(db, workspace_id, payload), request)
 
 
 @router.put("/providers/{provider_id}", response_model=ApiResponse[ModelProviderResponse])
@@ -97,7 +123,7 @@ async def detect_context(
 @router.post("/providers/detect-reasoning", response_model=ApiResponse[dict[str, Any]])
 async def detect_reasoning(
     db: DatabaseSession,
-    payload: ModelProbeRequest,
+    payload: ReasoningProbeRequest,
     request: Request,
     user: CurrentUser,
     workspace_id: CurrentWorkspaceId,

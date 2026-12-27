@@ -5,6 +5,11 @@ from core.errors import AgentException
 
 # 这些接口在服务或依赖中按目标成员、请求作用域鉴权。值只用于展示关联的权限点。
 SCOPED_ENDPOINTS: dict[str, dict[str, tuple[Permission, ...]]] = {
+    "model_service.api": {"capabilities": ()},
+    "model_usage.api": {
+        "get_model_usage": (),
+        "list_model_calls": (),
+    },
     "workspace.api": {
         "get_workspace": (Permission.WORKSPACE_READ,),
         "update_workspace": (Permission.WORKSPACE_UPDATE,),
@@ -223,11 +228,12 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
     "model_service.api": {
         Permission.MODEL_MANAGE: {
             "schemas", "providers", "create_provider", "update_provider", "delete_provider",
+            "detect_models", "batch_create_providers",
             "test_provider", "detect_context", "detect_reasoning", "roles", "assign_role",
             "unassign_role",
         },
         Permission.MODEL_READ: {
-            "preferences", "update_preferences", "capabilities",
+            "preferences", "update_preferences",
         },
     },
     "ontology.api": {

@@ -20,6 +20,7 @@ from market import api as market_api
 from mcp_server import api as mcp_server_api
 from memory import api as memory_api
 from model_service import api as model_service_api
+from model_usage import api as model_usage_api
 from ontology import api as ontology_api
 from ontology.exploration import api as exploration_api
 from ontology_runtime import api as ontology_runtime_api
@@ -51,6 +52,7 @@ _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
 api_router = APIRouter(prefix="/api", responses=_ERROR_RESPONSES)
 api_router.include_router(authorization_api.router, tags=["authorization"])
 api_router.include_router(model_service_api.router, prefix="/models", tags=["models"])
+api_router.include_router(model_usage_api.router, prefix="/me/model-usage", tags=["model usage"])
 api_router.include_router(agent_api.router, prefix="/agents", tags=["agents"])
 api_router.include_router(application_api.router, prefix="/applications", tags=["applications"])
 api_router.include_router(artifact_api.router, prefix="/artifacts", tags=["artifacts"])

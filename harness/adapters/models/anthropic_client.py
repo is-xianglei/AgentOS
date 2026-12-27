@@ -8,6 +8,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
+from uuid import uuid7
 
 from anthropic import (
     NOT_GIVEN,
@@ -32,6 +33,7 @@ from harness.adapters.models.context_usage import (
     stream_with_measurements,
 )
 from harness.adapters.models.reasoning import ReasoningLevels, resolve_level
+from harness.adapters.models.usage import GenerationMeter
 from harness.app.ports import (
     STRUCTURED_DEFAULT_MAX_TOKENS,
     Effort,
@@ -127,6 +129,19 @@ def _chunk_type(chunk: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _chunk_dict(event: Any) -> dict[str, Any]:
+    """普通与结构化流共用 SDK 事件的读取方式。"""
+    if isinstance(event, dict):
+        return event
+    # SDK 还会伴发含累计正文的快照。重复序列化这些快照会让长回答的开销呈平方增长。
+    kind = getattr(event, "type", None)
+    if kind in ("message_stop", "thinking", "text", "input_json", "content_block_stop"):
+        return {"type": kind, "index": getattr(event, "index", 0)}
+    if hasattr(event, "model_dump"):
+        return event.model_dump(mode="json", warnings=False)
+    return {"type": str(event)}
+
+
 def _extract_tool_calls(content: list[dict[str, Any]] | None) -> list[ToolCall]:
     """从完整消息内容中提取 tool_use 块,返回类型化的 ToolCall 列表。"""
     tool_calls: list[ToolCall] = []
@@ -154,10 +169,13 @@ def _extract_thinking(content: list[dict[str, Any]] | None) -> list[ThinkingBloc
                 ThinkingBlock(
                     text=block.get("thinking", "") or "",
                     signature=block.get("signature") or None,
+                    source="anthropic",
                 )
             )
         elif block.get("type") == "redacted_thinking":
-            segments.append(ThinkingBlock(redacted_data=block.get("data") or None))
+            segments.append(
+                ThinkingBlock(redacted_data=block.get("data") or None, source="anthropic")
+            )
     return segments
 
 
@@ -173,11 +191,11 @@ def _text_from_content(content: list[dict[str, Any]] | None) -> str:
 def _encode_assistant_block(block: AssistantBlock) -> dict[str, Any] | None:
     """把 assistant 中立块编成 Anthropic wire 块,不可回传的思考块返回 None。
 
-    无签名的思考块必须跳过:签名由 Anthropic 签发且不可伪造,回传缺签名的
-    思考块会被判为篡改。切换 provider 后库里会留下 OpenAI 侧产出的无签名思考,
-    此处丢弃即可——它们只用于展示,不参与 Anthropic 的思考完整性校验。
+    Responses 的推理项也可能有签名和加密内容，不能把它当作 Anthropic 签发的状态。
     """
     if isinstance(block, ThinkingBlock):
+        if block.source != "anthropic":
+            return None
         if block.redacted_data:
             return {"type": "redacted_thinking", "data": block.redacted_data}
         if not block.signature:
@@ -620,7 +638,7 @@ class AnthropicClient(ModelClient):
             max_retries=self.max_retries,
             timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
         ) as client:
-            stream = self._stream_message(client, request, settings.report_context_usage)
+            stream = self._stream_message(client, request, settings)
             if settings.report_context_usage and not settings.capacity_checked:
                 capacity = self.capacity.cached(model)
                 if capacity is not None:
@@ -637,25 +655,26 @@ class AnthropicClient(ModelClient):
                     yield event
 
     async def _stream_message(
-        self, client: AsyncAnthropic, request: RequestBody, report_context_usage: bool
+        self, client: AsyncAnthropic, request: RequestBody, settings: ModelSettings
     ) -> AsyncGenerator[ModelStreamEvent]:
         # 适配器生命周期即单次调用:流开始创建,结束即弃。
         adapter = _AnthropicChunkAdapter()
         final_output_tokens: object = None
         # 建流和迭代都可能抛 SDK 异常(含流中途的 error 事件),统一在此转成中立异常。
         try:
-            async with client.messages.stream(**request) as stream:
+            async with (
+                GenerationMeter(settings, self.provider, streaming=True) as meter,
+                client.messages.stream(**request) as stream,
+            ):
+                meter.request_id = getattr(stream, "request_id", None)
                 async for event in stream:
-                    # SDK 事件都是 Pydantic 模型;防御性兜底把其他对象转成只有 type 的噪声事件。
-                    if hasattr(event, "model_dump"):
-                        chunk = event.model_dump(mode="json", warnings=False)
-                    else:
-                        chunk = {"type": str(event)}
+                    chunk = _chunk_dict(event)
+                    meter.observe_anthropic(chunk)
                     if chunk.get("type") == "message_delta":
                         delta_usage = chunk.get("usage")
                         if isinstance(delta_usage, dict):
                             final_output_tokens = delta_usage.get("output_tokens")
-                    elif report_context_usage and chunk.get("type") == "message_start":
+                    elif settings.report_context_usage and chunk.get("type") == "message_start":
                         message = chunk.get("message")
                         usage = message.get("usage") if isinstance(message, dict) else None
                         start_usage = _map_usage(usage)
@@ -694,10 +713,12 @@ class AnthropicClient(ModelClient):
                     "usage": usage,
                     "content": final_content,
                 }
-                for neutral_event in adapter.adapt(message_final):
-                    yield neutral_event
+                terminal = adapter.adapt(message_final)
+                meter.confirm_stream_result(terminal[0].result)
         except AnthropicError as exc:
             raise _to_model_error(exc) from exc
+        for neutral_event in terminal:
+            yield neutral_event
 
     @staticmethod
     def _log_cache_usage(usage: dict[str, Any]) -> None:
@@ -772,6 +793,7 @@ class AnthropicClient(ModelClient):
             "不要用普通文本替代结构化结果。"
         )
         last_error: ValidationError | None = None
+        logical_id = (settings.usage and settings.usage.logical_call_id) or uuid7()
 
         # 首轮 + 一次回灌重试：把 ValidationError 原文交回模型，让它自行修正字段。
         for attempt in range(2):
@@ -786,37 +808,48 @@ class AnthropicClient(ModelClient):
                 # 显式None会禁用SDK超时，未指定时保留客户端默认值。
                 "timeout": timeout if timeout is not None else NOT_GIVEN,
             }
+            meter = GenerationMeter(
+                settings,
+                self.provider,
+                streaming=thinking_on,
+                logical_call_id=logical_id,
+                retry=attempt,
+            )
             try:
-                if thinking_on:
-                    # 大思考预算须流式传输；SDK聚合完整块，保留签名和用量供重试。
-                    async with client.messages.stream(**request) as stream:
-                        response = await stream.get_final_message()
-                else:
-                    response = await client.messages.create(**request)
+                async with meter:
+                    if thinking_on:
+                        # 每次尝试逐帧取用量，后续校验或断流均不会丢掉已收到的计数。
+                        async with client.messages.stream(**request) as stream:
+                            meter.request_id = getattr(stream, "request_id", None)
+                            if settings.usage is not None:
+                                async for event in stream:
+                                    meter.observe_anthropic(_chunk_dict(event))
+                            response = await stream.get_final_message()
+                    else:
+                        response = await client.messages.create(**request)
+                        meter.observe_response(response)
+                    meter.stop_reason = getattr(response, "stop_reason", None) or meter.stop_reason
+                    for block in response.content:
+                        if block.type == "tool_use" and block.name == _STRUCTURED_TOOL_NAME:
+                            tool_block = block
+                            break
+                    else:
+                        raise ValueError(f"结构化输出缺失，stop_reason={response.stop_reason}")
+
+                    try:
+                        return output_format.model_validate(tool_block.input)
+                    except ValidationError as exc:
+                        last_error = exc
+                        meter.error_type = type(exc).__name__
             except AnthropicError as exc:
                 raise _to_model_error(exc) from exc
-            # 取第一个调用结构化工具的 tool_use 块。
-            tool_block = None
-            for block in response.content:
-                if block.type == "tool_use" and block.name == _STRUCTURED_TOOL_NAME:
-                    tool_block = block
-                    break
-            if tool_block is None:
-                # 无 tool_use block（如被 max_tokens 截断或模型拒答），与校验失败同归 ValueError。
-                raise ValueError(f"结构化输出缺失，stop_reason={response.stop_reason}")
-
-            try:
-                # block.input 已由 SDK 反序列化为 dict，无需再次 json.loads。
-                return output_format.model_validate(tool_block.input)
-            except ValidationError as exc:
-                last_error = exc
-                if attempt == 1:
-                    break
+            if attempt == 0:
+                assert last_error is not None
                 logger.warning(
                     "结构化输出校验失败，回灌错误重试，模型=%s 目标类型=%s 错误数=%d",
                     model,
                     output_format.__name__,
-                    exc.error_count(),
+                    last_error.error_count(),
                 )
                 # 必须回放 assistant 的 tool_use 轮，再以 tool_result 承载错误，
                 # 否则会出现连续 user 消息而违反角色交替约束。
@@ -839,7 +872,7 @@ class AnthropicClient(ModelClient):
                                 "is_error": True,
                                 "content": (
                                     "参数未通过 schema 校验，请修正后重新调用该工具。"
-                                    f"错误详情：{exc}"
+                                    f"错误详情：{last_error}"
                                 ),
                             }
                         ],

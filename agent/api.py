@@ -110,6 +110,8 @@ async def update_agent(
         updates["description"] = payload.description
     if payload.system_prompt is not None:
         updates["system_prompt"] = payload.system_prompt
+    if "model_provider_id" in payload.model_fields_set:
+        updates["model_provider_id"] = payload.model_provider_id
     if "model_name" in payload.model_fields_set:
         updates["model_name"] = payload.model_name
     if payload.is_enabled is not None:

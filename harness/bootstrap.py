@@ -11,7 +11,7 @@
 
 import ipaddress
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -30,6 +30,7 @@ from harness.adapters.mcp.oauth_state import LocalOAuthStateStore, RedisOAuthSta
 from harness.adapters.mcp.provider import McpProviderLimits, McpToolProvider
 from harness.adapters.mcp.runtime import McpRuntime, McpRuntimeLimits
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
+from harness.adapters.models.builder import build_resolved_model
 from harness.adapters.models.factory import resolve_subagent_model
 from harness.adapters.models.resolver import DatabaseModelResolver, resolve_env_model
 from harness.adapters.reviewers.policy_reviewer import PolicyReviewer
@@ -42,8 +43,10 @@ from harness.app.mcp_admin import McpAdminService
 from harness.app.mcp_port import McpServerConnector, OAuthStateStore
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import (
+    Effort,
     ModelClient,
     ModelResolver,
+    ModelUsageContext,
     ResolvedModel,
     ScopedToolProvider,
     ToolCallReviewer,
@@ -52,10 +55,13 @@ from harness.app.sandbox import SandboxConfig, SessionSandboxes
 from harness.app.sandbox_port import SandboxDriver
 from harness.app.tool_resolver import TurnToolResolver
 from harness.app.tool_set import ToolSet, register_platform_tools
+from harness.domain.model_usage import ModelCallOwner
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.sandbox import EgressPolicy, SandboxSpec
 from harness.domain.tool import ScopedGrant, SubAgentLauncher, ToolCallKey, WakeSink
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerGatewayRegistry
+from model_service.service import ProviderEndpoint
+from model_usage.actions import record_model_call
 from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
 from runtime.command_watch import SandboxMaintenance
@@ -568,6 +574,20 @@ def _scoped_tool_sources() -> tuple[ScopedToolProvider, ...]:
     return (mcp_tool_provider(),)
 
 
+def probe_model(endpoint: ProviderEndpoint) -> ResolvedModel:
+    """探测固定使用待验端点，只归入工作区运维用量。"""
+    model = build_resolved_model(endpoint, Effort.FAST)
+    owner = ModelCallOwner(
+        workspace_id=endpoint.workspace_id,
+        user_id=None,
+        model_provider_id=endpoint.provider_id,
+        source="probe",
+        scenario="probe",
+    )
+    usage = ModelUsageContext(owner=owner, recorder=record_model_call)
+    return replace(model, settings=replace(model.settings, usage=usage))
+
+
 def builtin_harness() -> Harness:
     """内置实现的完整装配：内置记忆、数据库 + .env 模型解析、规则链审核员。"""
     tools = platform_tool_set()
@@ -575,7 +595,7 @@ def builtin_harness() -> Harness:
         tools=tools,
         wake=wake,
         memory=BuiltinMemoryProvider,
-        models=DatabaseModelResolver,
+        models=partial(DatabaseModelResolver, recorder=record_model_call),
         main_reviewer=lambda permissions: PolicyReviewer.for_main_agent(
             permissions, policy_source=tools
         ),

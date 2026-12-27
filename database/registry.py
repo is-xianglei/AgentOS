@@ -71,6 +71,7 @@ from memory.models import (  # noqa: F401
     TurnMemoryContextRecord,
 )
 from model_service.models import ModelProviderRecord, ModelRoleRecord  # noqa: F401
+from model_usage.models import ModelCallRecord, ModelUsageStartRecord  # noqa: F401
 from ontology.exploration.models import (  # noqa: F401
     OntologyExplorationDocumentRecord,
     OntologyExplorationDraftRecord,

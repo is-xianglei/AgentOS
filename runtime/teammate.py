@@ -341,7 +341,13 @@ class TeammateRunner:
             tool_registry=plan.tool_registry,
             tool_gateway=gateway,
             policies=plan.policies,
-            model_settings=plan.model_settings,
+            model_settings=plan.model_settings.for_usage(
+                "teammate",
+                session_id=ref.session_id,
+                turn_id=ref.turn_id or launch.parent_turn_id,
+                agent_id=spec.agent_id,
+                activation_id=ref.activation_id,
+            ),
             budget=ToolCallBudget(
                 total_limit=max(1, TEAMMATE_MAX_ROUNDS * 4),
                 per_tool_limit=max(1, TEAMMATE_MAX_ROUNDS * 2),

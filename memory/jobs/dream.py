@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException
-from harness.app.ports import ModelClient
+from harness.app.ports import ModelClient, ModelUsageContext
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import (
     MemoryItemRecord,
@@ -164,6 +164,7 @@ class PreparedDream:
     base_catalog_version: int
     entries: tuple[MemoryDreamEntry, ...]
     client: ModelClient | None = field(default=None, repr=False, compare=False)
+    usage: ModelUsageContext | None = field(default=None, repr=False, compare=False)
 
     @property
     def revision_ids(self) -> tuple[UUID, ...]:

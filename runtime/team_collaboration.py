@@ -547,10 +547,14 @@ class TeamTurn:
             output_type=TeamAcceptance,
         )
         model = self.configuration.require_model()
+        review_settings = self.configuration.round_settings(self.session).for_usage(
+            "team_review",
+            session_id=self.session.id,
+            turn_id=self.turn_id,
+            agent_id=self.session.agent_id,
+        )
         try:
-            decisions = await model.client.complete_structured(
-                request, self.configuration.round_settings(self.session)
-            )
+            decisions = await model.client.complete_structured(request, review_settings)
             state = decisions.apply(state)
         except Exception:
             logger.exception("未能核实团队采纳结果", extra={"turn_id": self.turn_id})

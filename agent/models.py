@@ -59,6 +59,15 @@ class AgentRecord(Base):
         nullable=True,
         comment="模型名称，空表示使用系统默认模型",
     )
+    model_provider_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "agent.model_providers.provider_id",
+            name="fk_agents_model_provider",
+            ondelete="RESTRICT",
+        ),
+        index=True,
+        comment="指定的工作区模型ID（关联 model_providers.provider_id 主键）",
+    )
     is_enabled: Mapped[bool] = mapped_column(
         Boolean,
         default=True,

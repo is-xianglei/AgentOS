@@ -39,6 +39,13 @@ class AgentRepository:
             selectinload(AgentRecord.mcp_bindings),
         )
 
+    async def first_model_reference(self, workspace_id: UUID, provider_id: UUID) -> str | None:
+        stmt = select(AgentRecord.name).where(
+            AgentRecord.workspace_id == workspace_id,
+            AgentRecord.model_provider_id == provider_id,
+        )
+        return await self.db.scalar(stmt.limit(1))
+
     async def create(
         self,
         *,
@@ -47,6 +54,7 @@ class AgentRepository:
         description: str | None,
         system_prompt: str,
         model_name: str | None,
+        model_provider_id: UUID | None = None,
         is_enabled: bool,
         created_by_user_id: UUID,
     ) -> AgentRecord:
@@ -56,6 +64,7 @@ class AgentRepository:
             description=description,
             system_prompt=system_prompt,
             model_name=model_name,
+            model_provider_id=model_provider_id,
             is_enabled=is_enabled,
             created_by_user_id=created_by_user_id,
         )

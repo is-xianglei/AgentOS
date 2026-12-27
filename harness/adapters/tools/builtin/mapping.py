@@ -12,7 +12,14 @@ from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
 from harness.app.ports import ModelResolver
-from harness.domain.tool import PydanticTool, ReplayPolicy, ToolContext, ToolProfile, tool_policy
+from harness.domain.tool import (
+    PydanticTool,
+    ReplayPolicy,
+    ToolCaller,
+    ToolContext,
+    ToolProfile,
+    tool_policy,
+)
 from ontology import snapshot as snap
 from ontology.mapping_suggestions.schemas import (
     MappingPatchRequest,
@@ -89,12 +96,16 @@ class SuggestMappingConnectionsTool(PydanticTool[SuggestMappingConnectionsInput]
     async def run(self, args: SuggestMappingConnectionsInput, ctx: ToolContext) -> str:
         workspace_id, user_id = await _authorize(ctx, Permission.ONTOLOGY_READ)
         service = MappingSuggestionService(ctx.require_db(), model_resolver=self._models())
+        run_id = ToolCaller.subagent_run_of(ctx.call.caller_key) if ctx.call is not None else None
         result = await service.generate(
             workspace_id,
             user_id,
             args.ontology_id,
             args.version_id,
             args.dataset_ids,
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=run_id,
         )
         return json.dumps(result.model_dump(mode="json"), ensure_ascii=False)
 

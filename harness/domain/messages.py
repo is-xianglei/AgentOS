@@ -67,6 +67,8 @@ class ThinkingBlock:
     text: str = ""
     signature: str | None = None
     redacted_data: str | None = None
+    # 兼容 OpenAI 的供应商共用客户端，思考延续状态只能交回产生它的供应商。
+    source: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "text", _scrub_text(self.text))
@@ -78,6 +80,7 @@ class ThinkingBlock:
             "text": self.text,
             "signature": self.signature,
             "redacted_data": self.redacted_data,
+            "source": self.source,
         }
 
     @classmethod
@@ -87,6 +90,7 @@ class ThinkingBlock:
             text=raw.get("text", ""),
             signature=raw.get("signature"),
             redacted_data=raw.get("redacted_data"),
+            source=raw.get("source"),
         )
 
 

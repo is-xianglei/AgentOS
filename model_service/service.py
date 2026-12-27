@@ -4,7 +4,7 @@
 这里只读写数据库，保存时的测试结果由动作层测完后交回。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -13,8 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from database.integrity import unique_conflicts
+from model_service.credentials import decrypt_key, encrypt_key
 from model_service.models import ModelProviderRecord, ModelRoleRecord
-from model_service.policy import fast_capabilities, reasoning_capabilities
+from model_service.policy import effective_reasoning_config, fast_capabilities, reasoning_capabilities
 from model_service.repository import ModelServiceRepository
 from model_service.schemas import (
     ModelProviderInput,
@@ -87,6 +88,7 @@ def public_provider(record: ModelProviderRecord) -> ModelProviderResponse:
         for key in ModelProviderResponse.model_fields
         if key != "api_key"
     }
+    data["extra_config"] = effective_reasoning_config(record.provider, record.extra_config or {})
     data["api_key"] = "********" if record.api_key else ""
     return ModelProviderResponse.model_validate(data)
 
@@ -116,7 +118,7 @@ class ProviderEndpoint:
     provider: str
     provider_type: str
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     model_name: str
     extra_config: dict[str, Any]
 
@@ -128,7 +130,7 @@ class ProviderEndpoint:
             provider=record.provider,
             provider_type=record.provider_type,
             base_url=record.base_url,
-            api_key=record.api_key,
+            api_key=decrypt_key(record.api_key),
             model_name=record.model_name,
             extra_config=provider_extra_config(record.extra_config or {}),
         )
@@ -142,7 +144,7 @@ class SavedProvider:
     """保存前读到的已有供应商：写回时库里的可编辑字段仍是 state，才说明期间没有被别人改过。"""
 
     provider_id: UUID
-    state: dict[str, Any]
+    state: dict[str, Any] = field(repr=False)
 
     @classmethod
     def of(cls, record: ModelProviderRecord) -> SavedProvider:
@@ -162,7 +164,7 @@ class ProviderSaveInput:
 
     existing: SavedProvider | None
     payload: ModelProviderInput
-    key: str
+    key: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -171,7 +173,7 @@ class ProviderSavePlan:
 
     existing: SavedProvider | None
     endpoint: ProviderEndpoint
-    values: dict[str, Any]
+    values: dict[str, Any] = field(repr=False)
     needs_test: bool
 
 
@@ -194,6 +196,12 @@ class ModelService:
         if chat and (not record.is_active or record.provider_type != "chat"):
             raise AgentException.message("请选择已启用的对话模型", status_code=400)
         return record
+
+    async def require_assignable(self, workspace_id: UUID, provider_id: UUID) -> None:
+        """指派前锁定模型，防止并发停用、删除后留下失效引用。"""
+        provider = await self._lock_provider(workspace_id, provider_id)
+        if not provider.is_active or provider.provider_type != "chat":
+            raise AgentException.message("请选择已启用的对话模型", status_code=400)
 
     async def list_providers(self, workspace_id: UUID) -> list[ModelProviderResponse]:
         return [public_provider(row) for row in await self.repo.list_providers(workspace_id)]
@@ -225,8 +233,13 @@ class ModelService:
         key = ""
         if payload.api_key:
             key = payload.api_key.get_secret_value().strip()
-        if not key and existing is not None:
-            key = existing.state["api_key"]
+        if not key and existing is not None and existing.state["api_key"]:
+            if (
+                payload.base_url.rstrip("/") != existing.state["base_url"].rstrip("/")
+                or payload.provider != existing.state["provider"]
+            ):
+                raise AgentException.message("更换服务地址或供应商时请重新填写密钥", status_code=400)
+            key = decrypt_key(existing.state["api_key"])
         return ProviderSaveInput(existing=existing, payload=payload, key=key)
 
     async def plan_save(self, workspace_id: UUID, save: ProviderSaveInput) -> ProviderSavePlan:
@@ -236,21 +249,32 @@ class ModelService:
         await self._check_role_refs(workspace_id, existing, payload.provider_type, payload.is_active)
         values = payload.model_dump(exclude={"api_key"})
         values["base_url"] = values["base_url"].rstrip("/")
-        values["api_key"] = save.key
+        values["extra_config"] = effective_reasoning_config(payload.provider, payload.extra_config)
+        # 留空密钥时复用原密文。主动替换时不依赖旧密钥仍可解密，且必须重测。
+        previous_key = existing.state["api_key"] if existing else ""
+        supplied = payload.api_key.get_secret_value().strip() if payload.api_key else ""
+        if not supplied and previous_key and previous_key != save.key:
+            values["api_key"] = previous_key
+        else:
+            values["api_key"] = encrypt_key(save.key)
         # 只有保存后处于启用状态才测试：新建、重新启用，或连接参数有变化。
         if not payload.is_active:
             needs_test = False
         elif existing is None or not existing.state["is_active"]:
             needs_test = True
         else:
-            needs_test = any(existing.state[field] != values[field] for field in CONNECTION_FIELDS)
+            needs_test = bool(supplied) or any(
+                existing.state[name] != values[name]
+                for name in CONNECTION_FIELDS
+                if name != "api_key"
+            )
         endpoint = ProviderEndpoint(
             provider_id=existing.provider_id if existing is not None else None,
             workspace_id=workspace_id,
             provider=values["provider"],
             provider_type=values["provider_type"],
             base_url=values["base_url"],
-            api_key=values["api_key"],
+            api_key=save.key,
             model_name=values["model_name"],
             extra_config=dict(values["extra_config"]),
         )
@@ -281,6 +305,10 @@ class ModelService:
                 {"roles": roles},
                 status_code=409,
             )
+
+        from agent.service import AgentDefinitionService
+
+        await AgentDefinitionService(self.db).require_model_unused(workspace_id, existing.provider_id)
 
     async def apply_save(
         self,
@@ -320,7 +348,7 @@ class ModelService:
 
     async def delete_provider(self, workspace_id: UUID, provider_id: UUID) -> None:
         """软删除供应商，仍被模型角色引用时拒绝。"""
-        record = await self.require_provider(workspace_id, provider_id)
+        record = await self._lock_provider(workspace_id, provider_id)
         role_rows = await self.repo.list_roles(workspace_id)
         roles = [row.role_key for row in role_rows if row.provider_id == provider_id]
         if roles:
@@ -329,6 +357,9 @@ class ModelService:
                 {"roles": roles},
                 status_code=409,
             )
+        from agent.service import AgentDefinitionService
+
+        await AgentDefinitionService(self.db).require_model_unused(workspace_id, provider_id)
         await self.repo.delete(record)
 
     async def record_test_result(
@@ -391,7 +422,7 @@ class ModelService:
             if row is not None:
                 await self.repo.delete(row)
             return
-        await self.require_provider(workspace_id, provider_id, chat=True)
+        await self.require_assignable(workspace_id, provider_id)
         if row is None:
             row = ModelRoleRecord(workspace_id=workspace_id, role_key=role_key)
         row.provider_id = provider_id
@@ -483,14 +514,14 @@ class ModelService:
                     "provider_id": row.provider_id,
                     "display_name": row.display_name,
                     "model_name": row.model_name,
-                    **reasoning_capabilities(row.extra_config),
+                    **reasoning_capabilities(row.extra_config, row.provider),
                     **fast_capabilities(row.provider, row.extra_config),
                 }
             )
 
         # 没有可用主模型时，不承诺思考档位，快速档位按模型默认行为提示。
         if main is not None:
-            main_reasoning = reasoning_capabilities(main.extra_config)
+            main_reasoning = reasoning_capabilities(main.extra_config, main.provider)
             main_fast = fast_capabilities(main.provider, main.extra_config)
         else:
             main_reasoning = reasoning_capabilities({})

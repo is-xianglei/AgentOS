@@ -132,6 +132,7 @@ def build_agent_spec(
         system_prompt=config.system_prompt,
         allowed_tools=config.tool_runtime_names,
         model=config.model_name,
+        model_provider_id=config.model_provider_id,
         tool_profile=tool_profile,
     )
 
@@ -164,5 +165,6 @@ def build_teammate_spec(config: AgentRuntimeConfig) -> SubAgentSpec:
         system_prompt=config.system_prompt,
         allowed_tools=allowed_tools,
         model=config.model_name,
+        model_provider_id=config.model_provider_id,
         tool_profile="teammate",
     )

@@ -381,6 +381,7 @@ async def configure_turn(
     resolved: ResolvedScope | None = None,
     resolve_compactor: bool = True,
     coordinated_team: bool = False,
+    turn_id: UUID | None = None,
 ) -> TurnConfiguration:
     """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
@@ -405,10 +406,26 @@ async def configure_turn(
     if injected is not None:
         model = ResolvedModel.from_client(injected)
     else:
-        model = await models.for_session(db, session, "agent")
+        # 临时委派只对本轮生效。成员显式指定的模型始终优先于 Agent 绑定。
+        model_session = session
+        if (
+            source.agent is not None
+            and source.agent.model_provider_id is not None
+            and not (session.extra or {}).get("model_provider_override")
+        ):
+            model_session = replace(session, model_provider_id=source.agent.model_provider_id)
+        model = await models.for_session(db, model_session, "agent")
+        attribution = model.settings.for_usage(
+            "agent", session_id=session.id, turn_id=turn_id, agent_id=session.agent_id
+        )
+        model = replace(model, settings=attribution)
         database_model = model.provider_record_id is not None
         if resolve_compactor:
             compact_model = await models.resolve(db, workspace_id, user_id, "compact")
+            compact_settings = compact_model.settings.for_usage(
+                "compact", session_id=session.id, turn_id=turn_id, agent_id=session.agent_id
+            )
+            compact_model = replace(compact_model, settings=compact_settings)
     if coordinated_team:
         # 负责人保留本轮邮箱，成员名单与正式分工由执行快照确定。
         tools = tools.without(*TEAM_SESSION_HIDDEN_TOOLS, "Agent")

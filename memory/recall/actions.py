@@ -4,7 +4,6 @@ MemoryRecallRunner 先用短会话查已冻结结果和选择器输入，再在�
 选择失败时另开短会话做词法降级，最后在独立事务里冻结召回结果。
 """
 
-import asyncio
 import json
 import logging
 import time
@@ -16,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from database.engine import AsyncSessionLocal
+from harness.app.model_timeout import model_timeout
 from harness.app.ports import ModelClient, ModelResolver, ResolvedModel, error_type_name
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
@@ -98,6 +98,8 @@ class MemoryRecallRunner:
             user_id,
             recall_input.catalog.snapshot.entries,
             recall_input.recent_texts,
+            session_id=session_id,
+            turn_id=turn_id,
         )
         async with AsyncSessionLocal() as db:
             frozen = await freeze_recall(
@@ -140,6 +142,9 @@ class MemoryRecallRunner:
         user_id: UUID,
         entries: tuple[MemoryCatalogEntry, ...],
         recent_texts: tuple[str, ...],
+        *,
+        session_id: UUID,
+        turn_id: UUID,
     ) -> MemorySelection:
         """先让选择器模型挑选；超时、出错或返回目录外 ID 时改用词法降级并记录原因。"""
         if not entries or not recent_texts:
@@ -170,7 +175,7 @@ class MemoryRecallRunner:
         degraded_reason: str
         try:
             # 超时预算同时覆盖客户端解析和模型调用。
-            async with asyncio.timeout(settings.memory_selector_timeout_seconds):
+            async with model_timeout(settings.memory_selector_timeout_seconds) as bind:
                 if self.llm is not None:
                     resolved = ResolvedModel.from_client(self.llm)
                 else:
@@ -179,17 +184,20 @@ class MemoryRecallRunner:
                             db, workspace_id, user_id, "memory_selector"
                         )
                 # 模型名取解析器按 memory_selector 场景给出的结果,输出上限与超时按本次调用传入。
+                options = replace(
+                    resolved.settings.for_usage(
+                        "memory_selector", session_id=session_id, turn_id=turn_id
+                    ),
+                    max_tokens=settings.llm_memory_selector_max_tokens,
+                    timeout=settings.memory_selector_timeout_seconds,
+                )
                 output = await resolved.client.complete_structured(
                     Context(
                         instruction=_SELECTOR_SYSTEM_PROMPT,
                         messages=(UserMessage(text=prompt),),
                         output_type=_MemorySelection,
                     ),
-                    replace(
-                        resolved.settings,
-                        max_tokens=settings.llm_memory_selector_max_tokens,
-                        timeout=settings.memory_selector_timeout_seconds,
-                    ),
+                    bind(options),
                 )
             memory_ids = deduplicate_ids(output.selected_memory_ids)
             # 只要有一个 ID 不在目录里，整份输出都不可信，改走词法降级。

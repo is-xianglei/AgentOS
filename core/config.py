@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     openai_reasoning_effort: str | None = None
 
     # --- LLM 调用通用配置 ----------------------------------------------------
+    # 各进程共享的工作区模型密钥加密配置，独立于 JWT 和上游凭据。
+    model_encryption_key: SecretStr | None = None
+    llm_probe_max_tokens: int = Field(default=128, ge=1)
     llm_default_max_tokens: int = 131072  # 流式调用的 max_tokens
     llm_memory_selector_max_tokens: int = 256
     llm_memory_extractor_max_tokens: int = 4096

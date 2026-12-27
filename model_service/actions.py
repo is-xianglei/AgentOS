@@ -21,26 +21,39 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.errors import AgentException, safe_exception_info
-from harness.app.ports import Effort, ResolvedModel, error_type_name
+from harness.app.model_timeout import model_timeout
+from harness.app.ports import Effort, ModelStatusError, error_type_name
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
 from model_service import service as model_scripts
-from model_service.policy import REASONING_KEYS, reasoning_capabilities, validate_reasoning_config
+from model_service.policy import (
+    DEEPSEEK_ALIASES,
+    DEEPSEEK_KEYS,
+    REASONING_KEYS,
+    reasoning_capabilities,
+    resolve_thinking_protocol,
+    validate_reasoning_config,
+)
 from model_service.schemas import (
+    DiscoveredModel,
+    ModelBatchRequest,
+    ModelConnectionRequest,
     ModelProbeRequest,
     ModelProviderInput,
     ModelProviderResponse,
     ModelProviderUpdate,
     ModelTestResponse,
+    ReasoningProbeRequest,
 )
 from model_service.service import ProviderEndpoint, provider_schemas
 
 logger = logging.getLogger(__name__)
-# 对话模型连通性测试的输出上限：只需要一句极短回复。
-_PROBE_MAX_TOKENS = 32
 
 
-def validate_provider(payload: ModelProviderInput, key: str) -> None:
+def validate_connection(
+    payload: ModelConnectionRequest | ModelProviderInput,
+    key: str,
+) -> None:
     """保存或探测前的统一校验；key 为最终生效的密钥（可能沿用已保存的值）。
 
     地址按 httpx 的 URL 解析校验，所以放在动作层，数据层只接收校验过的输入。
@@ -49,8 +62,6 @@ def validate_provider(payload: ModelProviderInput, key: str) -> None:
     spec = specs.get(payload.provider)
     if spec is None or payload.provider_type not in spec["supports_types"]:
         raise AgentException.message("不支持该供应商协议或用途", status_code=400)
-    if not payload.display_name or not payload.model_name:
-        raise AgentException.message("显示名称和模型名不能为空", status_code=400)
     if not payload.base_url:
         raise AgentException.message("模型服务地址不能为空", status_code=400)
 
@@ -74,14 +85,20 @@ def validate_provider(payload: ModelProviderInput, key: str) -> None:
         raise AgentException.message("请填写模型服务密钥", status_code=400)
     if key.startswith("****"):
         raise AgentException.message("密钥掩码不能用作模型服务密钥", status_code=400)
-    if payload.extra_config.get("api_protocol") not in {None, "chat_completions"}:
+
+
+def validate_provider(payload: ModelProviderInput, key: str) -> None:
+    validate_connection(payload, key)
+    if not payload.display_name or not payload.model_name:
+        raise AgentException.message("显示名称和模型名不能为空", status_code=400)
+    if payload.extra_config.get("api_protocol") not in (None, "chat_completions"):
         raise AgentException.message(
             "当前支持 Chat Completions 或 Anthropic 原生消息协议", status_code=400
         )
-    validate_reasoning_config(payload.extra_config, payload.provider_type)
-    if payload.extra_config.get("thinking_protocol") not in {
+    validate_reasoning_config(payload.extra_config, payload.provider_type, payload.provider)
+    if payload.extra_config.get("thinking_protocol") not in (
         None, "openai", "deepseek", "chat_template",
-    }:
+    ):
         raise AgentException.message("不支持该思考参数协议", status_code=400)
     if payload.provider == "anthropic":
         # Anthropic 的思考预算按 token 计，须不少于 1024 且小于单次最大输出。
@@ -102,16 +119,6 @@ def validate_provider(payload: ModelProviderInput, key: str) -> None:
                     "Anthropic 思考预算须至少为1024且小于最大输出限制",
                     status_code=400,
                 )
-
-
-def build_model(endpoint: ProviderEndpoint, effort: Effort | None) -> ResolvedModel:
-    """按端点配置构造模型客户端及其默认调用参数，effort 为请求的思考强度。
-
-    构造细节在模型适配层；局部导入：模型服务域的模块加载不依赖适配层。
-    """
-    from harness.adapters.models.builder import build_resolved_model
-
-    return build_resolved_model(endpoint, effort)
 
 
 async def ping(record: ProviderEndpoint) -> ModelTestResponse:
@@ -143,22 +150,28 @@ async def ping(record: ProviderEndpoint) -> ModelTestResponse:
         )
 
 
-async def _probe_chat(record: ProviderEndpoint) -> None:
+async def _probe_chat(record: ProviderEndpoint, effort: Effort = Effort.FAST) -> None:
     """对话模型：发一条极短消息，要求流式输出产出有效的终局结果。"""
-    resolved = build_model(record, Effort.FAST)
+    from harness.bootstrap import probe_model
+
+    resolved = probe_model(record)
     # 连通性测试只要很短的回复，输出上限按本次调用传入，不改客户端实例。
-    probe_settings = replace(resolved.settings, max_tokens=_PROBE_MAX_TOKENS)
+    probe_settings = replace(
+        resolved.settings, effort=effort, max_tokens=settings.llm_probe_max_tokens
+    )
     context: Context[None] = Context(
         instruction=None, messages=(UserMessage(text="Reply OK"),)
     )
     result = None
     async with (
-        asyncio.timeout(30),
-        aclosing(resolved.client.stream(context, probe_settings)) as stream,
+        model_timeout(30) as bind,
+        aclosing(resolved.client.stream(context, bind(probe_settings))) as stream,
     ):
         async for event in stream:
             if event.kind.value == "turn_result":
                 result = event.result
+    if effort != Effort.FAST and result is not None and result.thinking:
+        return
     if result is None or not (result.text or result.tool_calls):
         raise ValueError("模型流未产出有效终局结果")
 
@@ -226,7 +239,8 @@ async def _probe_http(record: ProviderEndpoint) -> None:
         raise ValueError("上游未返回转写结果")
 
 
-async def save_provider(db: AsyncSession,
+async def save_provider(
+    db: AsyncSession,
     workspace_id: UUID,
     payload: ModelProviderInput | ModelProviderUpdate,
     provider_id: UUID | None = None,
@@ -250,7 +264,8 @@ async def save_provider(db: AsyncSession,
     return await model_scripts.apply_provider_save(db, workspace_id, plan, tested_at)
 
 
-async def test_provider(db: AsyncSession,
+async def test_provider(
+    db: AsyncSession,
     workspace_id: UUID,
     provider_id: UUID,
 ) -> ModelTestResponse:
@@ -264,63 +279,174 @@ async def test_provider(db: AsyncSession,
 async def _probe_key(
     db: AsyncSession,
     workspace_id: UUID,
-    payload: ModelProbeRequest,
+    payload: ModelConnectionRequest,
 ) -> str:
-    """补全探测凭据并验证供应商、用途和服务地址。"""
+    """只有原来的供应商与地址能复用已有密钥，复制配置同样遵守这个约束。"""
     key = payload.api_key.get_secret_value().strip()
-    # 编辑已有供应商且未重新填写密钥时，沿用已保存的密钥。
     if payload.provider_id:
-        endpoint = await model_scripts.read_provider_endpoint(
-            db, workspace_id, payload.provider_id
-        )
-        key = key or endpoint.api_key
-    # 先校验地址再带密钥发请求，避免把已保存的密钥发往不合规的地址。
-    candidate = ModelProviderInput(
-        display_name="能力探测",
-        provider=payload.provider,
-        provider_type=payload.provider_type,
-        base_url=payload.base_url,
-        model_name=payload.model_name,
-    )
-    validate_provider(candidate, key)
+        endpoint = await model_scripts.read_provider_endpoint(db, workspace_id, payload.provider_id)
+        if not key:
+            if (
+                endpoint.provider != payload.provider
+                or endpoint.base_url.rstrip("/") != payload.base_url
+            ):
+                raise AgentException.message("更换服务地址或供应商时请重新填写密钥", status_code=400)
+            key = endpoint.api_key
+    validate_connection(payload, key)
     return key
 
 
-async def probe_metadata(
+async def batch_create_providers(
     db: AsyncSession,
     workspace_id: UUID,
-    payload: ModelProbeRequest,
-) -> dict[str, Any]:
-    """读取上游 /models 中目标模型的元数据，找不到时返回空字典。"""
-    from harness.adapters.models.context_capacity import find_model_metadata
-
+    payload: ModelBatchRequest,
+) -> list[ModelProviderResponse]:
+    """共用连接配置，全部探测成功后再在一次请求事务内写入。"""
     key = await _probe_key(db, workspace_id, payload)
-    base_url = payload.base_url.rstrip("/")
+    plans: list[model_scripts.ProviderSavePlan] = []
+    for item in payload.models:
+        candidate = ModelProviderInput(
+            provider=payload.provider,
+            provider_type=payload.provider_type,
+            base_url=payload.base_url,
+            model_name=item.model_name,
+            display_name=item.display_name,
+            extra_config=item.extra_config,
+        )
+        validate_provider(candidate, key)
+        save = model_scripts.ProviderSaveInput(None, candidate, key)
+        plans.append(await model_scripts.plan_provider_save(db, workspace_id, save))
+
+    # 只读鉴权/凭据查询已结束，不让长批次占着数据库连接等待上游。
+    await db.commit()
+    results: list[ModelProviderResponse] = []
+    for start in range(0, len(plans), 4):
+        group = plans[start:start + 4]
+        checks = await asyncio.gather(*(ping(plan.endpoint) for plan in group))
+        for plan, check in zip(group, checks, strict=True):
+            if not check.success:
+                details = {"model_name": plan.endpoint.model_name, "error": check.error}
+                raise AgentException.message("模型测试失败，本批次未保存", details, status_code=400)
+    tested_at = datetime.now(UTC)
+    for plan in plans:
+        result = await model_scripts.apply_provider_save(db, workspace_id, plan, tested_at)
+        results.append(result)
+    return results
+
+
+async def _model_metadata(
+    payload: ModelConnectionRequest,
+    key: str,
+) -> dict[str, dict[str, Any]]:
+    """按协议读取上游模型列表，只跟随游标，不使用上游返回的跳转地址。"""
     if payload.provider == "anthropic":
         headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
-        endpoint = base_url + "/v1/models"
+        url = payload.base_url + "/v1/models"
     else:
-        headers = {}
-        if key:
-            headers = {"Authorization": f"Bearer {key}"}
-        endpoint = base_url + "/models"
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        url = payload.base_url + "/models"
 
+    models: dict[str, dict[str, Any]] = {}
+    params: dict[str, str] = {}
+    cursors: set[str] = set()
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(endpoint, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-        return find_model_metadata(data, payload.model_name.strip())
-    except httpx.HTTPStatusError as exc:
+        async with asyncio.timeout(20), httpx.AsyncClient(timeout=10) as client:
+            while True:
+                response = await client.get(url, headers=headers, params=params)
+                response.raise_for_status()
+                data = response.json()
+                rows = data
+                if isinstance(data, dict):
+                    rows = data.get("data", data.get("models"))
+                if not isinstance(rows, list):
+                    raise ValueError("模型列表结构错误")
+                for row in rows:
+                    if isinstance(row, str):
+                        row = {"id": row}
+                    if not isinstance(row, dict):
+                        continue
+                    name = row.get("id") or row.get("name")
+                    if isinstance(name, str) and 0 < len(name.strip()) <= 200:
+                        models.setdefault(name.strip(), row)
+                if not isinstance(data, dict) or data.get("has_more") is not True:
+                    return models
+                cursor = data.get("last_id")
+                if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    raise ValueError("模型列表分页游标无效")
+                cursors.add(cursor)
+                param = "after_id" if payload.provider == "anthropic" else "after"
+                params = {param: cursor}
+    except (httpx.HTTPError, ValueError, TimeoutError) as exc:
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        logger.warning(
+            "模型列表探测失败，供应商=%s，异常类型=%s，状态码=%s",
+            payload.provider, type(exc).__name__, status,
+        )
+        details = {"upstream_status": status}
         raise AgentException.message(
-            "模型元数据探测失败",
-            {"upstream_status": exc.response.status_code},
-            status_code=400,
+            "无法读取模型列表，请检查地址和密钥，或手动填写模型 ID", details, status_code=400
         ) from exc
-    except (httpx.HTTPError, ValueError, TypeError) as exc:
-        raise AgentException.message(
-            "无法读取模型元数据，请检查服务地址和密钥", status_code=400
-        ) from exc
+
+
+def _reasoning_metadata(metadata: dict[str, Any], protocol: str) -> dict[str, Any]:
+    values = metadata.get("supported_reasoning_efforts", metadata.get("reasoning_efforts"))
+    preferred = metadata.get("default_reasoning_effort")
+    keys = REASONING_KEYS
+    if protocol == "deepseek":
+        keys = DEEPSEEK_KEYS
+        effort = metadata.get("effort")
+        if isinstance(effort, dict):
+            values = effort.get("supported_levels", values)
+            preferred = effort.get("default_level", preferred)
+        if isinstance(values, list):
+            values = [DEEPSEEK_ALIASES.get(v, v) for v in values if isinstance(v, str)]
+        if isinstance(preferred, str):
+            preferred = DEEPSEEK_ALIASES.get(preferred, preferred)
+        else:
+            preferred = "high"
+    levels: list[dict[str, str]] = []
+    if isinstance(values, list):
+        for key in keys:
+            if key in values:
+                levels.append({"key": key, "value": key})
+    source = "unknown"
+    default = None
+    if levels:
+        source = "model_metadata"
+        default = preferred
+        if default not in [level["key"] for level in levels]:
+            default = levels[0]["key"]
+    elif metadata.get("supports_reasoning_effort") is False:
+        source = "unsupported"
+    return {
+        "levels": levels,
+        "default": default,
+        "source": source,
+        "complete": source != "unknown",
+        "numeric_range": None,
+    }
+
+
+async def detect_models(
+    db: AsyncSession,
+    workspace_id: UUID,
+    payload: ModelConnectionRequest,
+) -> list[DiscoveredModel]:
+    """返回经过筛选的元数据，避免把上游响应中的私有字段透传给前端。"""
+    from harness.adapters.models.context_capacity import metadata_context_length
+
+    key = await _probe_key(db, workspace_id, payload)
+    rows = await _model_metadata(payload, key)
+    protocol = resolve_thinking_protocol(payload.provider, {})
+    models: list[DiscoveredModel] = []
+    for name, row in rows.items():
+        model = DiscoveredModel(
+            model_name=name,
+            context_length=metadata_context_length(row),
+            reasoning=_reasoning_metadata(row, protocol),
+        )
+        models.append(model)
+    return models
 
 
 async def detect_context(
@@ -375,33 +501,65 @@ async def detect_context(
 async def detect_reasoning(
     db: AsyncSession,
     workspace_id: UUID,
-    payload: ModelProbeRequest,
+    payload: ReasoningProbeRequest,
 ) -> dict[str, Any]:
-    """从模型元数据中识别支持的思考档位，只保留系统认识的档位名。"""
-    metadata = await probe_metadata(db, workspace_id, payload)
-    values = metadata.get("supported_reasoning_efforts", metadata.get("reasoning_efforts"))
+    """默认只读元数据。主动验证经过与实际生成相同的适配器，成功仅代表请求被接受。"""
+    key = await _probe_key(db, workspace_id, payload)
+    if payload.provider_type != "chat":
+        raise AgentException.message("只有对话模型支持思考强度探测", status_code=400)
+    protocol = payload.thinking_protocol or resolve_thinking_protocol(payload.provider, {})
+    if not payload.active:
+        rows = await _model_metadata(payload, key)
+        return _reasoning_metadata(rows.get(payload.model_name.strip(), {}), protocol)
 
-    levels: list[dict[str, str]] = []
-    if isinstance(values, list):
-        for key in REASONING_KEYS:
-            if key in values:
-                levels.append({"key": key, "value": key})
-    if not levels:
-        return {
-            "levels": [],
-            "default": None,
-            "source": "unknown",
-            "complete": False,
-            "numeric_range": None,
-        }
-
-    default = metadata.get("default_reasoning_effort")
-    if default not in {row["key"] for row in levels}:
-        default = levels[0]["key"]
+    keys = DEEPSEEK_KEYS if protocol == "deepseek" else REASONING_KEYS
+    preferred = "high" if protocol == "deepseek" else "medium"
+    levels = [{"key": name, "value": name} for name in keys]
+    extra: dict[str, Any] = {
+        "supports_reasoning_effort": True,
+        "reasoning_effort_levels": levels,
+        "default_reasoning_effort": preferred,
+    }
+    if payload.thinking_protocol:
+        extra["thinking_protocol"] = payload.thinking_protocol
+    endpoint = ProviderEndpoint(
+        provider_id=payload.provider_id,
+        workspace_id=workspace_id,
+        provider=payload.provider,
+        provider_type="chat",
+        base_url=payload.base_url,
+        api_key=key,
+        model_name=payload.model_name.strip(),
+        extra_config=extra,
+    )
+    await db.commit()
+    accepted: list[dict[str, str]] = []
+    statuses = dict.fromkeys(keys, "unknown")
+    for level in levels:
+        name = level["key"]
+        try:
+            await _probe_chat(endpoint, Effort(name))
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            logger.warning(
+                "模型思考参数验证未通过，模型=%s，档位=%s，类型=%s，状态码=%s",
+                endpoint.model_name, name, error_type_name(exc), status,
+            )
+            if isinstance(exc, ModelStatusError) and status in (400, 422):
+                statuses[name] = "rejected"
+                continue
+            # 鉴权失败、限流、网络异常等均不能推断能力，也不继续消耗额度。
+            break
+        statuses[name] = "accepted"
+        accepted.append(level)
+    default = None
+    if accepted:
+        default = preferred if statuses[preferred] == "accepted" else accepted[0]["key"]
     return {
-        "levels": levels,
+        "levels": accepted,
         "default": default,
-        "source": "model_metadata",
-        "complete": True,
+        "source": "active_probe",
+        "statuses": statuses,
+        "complete": "unknown" not in statuses.values(),
         "numeric_range": None,
     }

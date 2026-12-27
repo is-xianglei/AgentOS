@@ -100,6 +100,7 @@ class SubAgentSpec:
     # 工具裁决档位：数据库 Agent 构造的 spec 显式声明 workflow_node 或 delegate。
     # 留空时沿用旧规则：带 agent_id 视为 workflow_node，否则为 subagent，见 SubAgentRunner.run。
     tool_profile: ToolProfile | None = None
+    model_provider_id: UUID | None = None
 
     def __post_init__(self) -> None:
         if (self.agent_id is None) != (not self.agent_name):

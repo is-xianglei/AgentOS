@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid7
 
 from core.context_usage import ContextWindow
 from core.errors import AgentException
@@ -72,7 +72,13 @@ class AgentStep:
         bus = self._retry_bus
         watermark = await bus.model_attempt_watermark() if bus is not None else None
         attempt = 1
+        # 每一轮工具循环独立计量，只有本轮内的显式纠错才共享逻辑调用 ID。
+        usage = settings.usage
+        logical_call_id = uuid7() if usage is not None else None
         while True:
+            if usage is not None:
+                attempt_usage = replace(usage, logical_call_id=logical_call_id, attempt_no=attempt)
+                settings = replace(settings, usage=attempt_usage)
             try:
                 return await self._generate(context, settings)
             except ModelOutputLimitError as exc:

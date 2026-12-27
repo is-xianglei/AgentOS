@@ -48,7 +48,9 @@ async def compact_session(
         return unchanged()
 
     compaction = ContextCompaction()
-    compaction.model = await models.resolve(db, workspace_id, user_id, "compact")
+    model = await models.resolve(db, workspace_id, user_id, "compact")
+    compact_settings = model.settings.for_usage("manual_compact", session_id=session_id)
+    compaction.model = replace(model, settings=compact_settings)
     await db.commit()
 
     async def prepare_context(context: Context[None]) -> Context[None]:

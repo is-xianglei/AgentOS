@@ -56,6 +56,9 @@ class AuthorizationService:
         self, workspace_id: UUID, member_id: UUID, permission: Permission
     ) -> bool:
         """在调用方已验证有效成员身份时，直接按该成员的角色判定。"""
+        # 旧库自定义角色可能仍有历史授权，管理模型必须具有本工作区系统管理员身份。
+        if permission == Permission.MODEL_MANAGE:
+            return await self.is_admin_member(workspace_id, member_id)
         grants = await self.repo.grants(workspace_id, member_id)
         return allows(workspace_id, member_id, permission, grants)
 

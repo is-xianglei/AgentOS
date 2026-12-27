@@ -143,6 +143,7 @@ def create_model_client(scenario: str | None = None) -> AnthropicClient | OpenAI
         model=model,
         api_key=api_key,
         base_url=settings.openai_base_url,
+        reasoning_source="env:openai",
         max_retries=settings.openai_max_retries,
         timeout=settings.openai_timeout_seconds,
     )

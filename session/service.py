@@ -1051,26 +1051,28 @@ class SessionService(SessionQueueService):
         options: dict[str, Any],
         *,
         workflow_id: UUID | None = None,
+        agent_id: UUID | None = None,
     ) -> ModelOptionValues:
         """校验模型选项并算出要写入会话的值，不改会话。
 
         session 为 None 表示准入时才建的新会话：按新会话的默认值（fast、没有供应商）与请求带的
         Workflow（决定模型场景）校验。options 中未出现的项沿用会话当前值。
         """
+        from agent.service import AgentDefinitionService
         from model_service.policy import normalize_effort
         from model_service.service import ModelService
 
-        if session is None:
-            current_effort, current_provider = "fast", None
-        else:
-            current_effort = session.thinking_effort or "fast"
+        current_effort = session.thinking_effort if session else "fast"
+        effort = options.get("thinking_effort", current_effort or "fast")
+        # 只有用户显式选择的供应商才能跨轮次保留，自动选型随管理员配置更新。
+        current_provider = None
+        if session and (session.extra or {}).get("model_provider_override"):
             current_provider = session.model_provider_id
-            # 工作流编排独立选型，临时跨场景时只有用户明确指定的供应商可以沿用。
-            uses_workflow = workflow_id is not None or session.workflow_id is not None
-            if uses_workflow and not (session.extra or {}).get("model_provider_override"):
-                current_provider = None
-        effort = options.get("thinking_effort", current_effort)
-        provider_id = options.get("model_provider_id", current_provider)
+        requested_id = options.get("model_provider_id", current_provider)
+        provider_id = requested_id
+        if provider_id is None and agent_id is not None:
+            agent = await AgentDefinitionService(self.db).require_runnable(agent_id, workspace_id)
+            provider_id = agent.model_provider_id
 
         if workflow_id is not None:
             scenario = "workflow"
@@ -1087,7 +1089,7 @@ class SessionService(SessionQueueService):
         # 记录用户是否显式指定了供应商；显式传 null 表示恢复默认。没提交时不改。
         override = None
         if "model_provider_id" in options:
-            override = provider_id is not None
+            override = requested_id is not None
         if provider is not None:
             resolved_provider: UUID | None = provider.provider_id
             provider_config = provider.extra_config
@@ -1096,7 +1098,9 @@ class SessionService(SessionQueueService):
             provider_config = {}
         return ModelOptionValues(
             model_provider_id=resolved_provider,
-            thinking_effort=normalize_effort(provider_config, effort),
+            thinking_effort=normalize_effort(
+                provider_config, effort, provider.provider if provider else "",
+            ),
             provider_override=override,
         )
 
@@ -1113,7 +1117,12 @@ class SessionService(SessionQueueService):
         options 中未出现的项沿用会话当前值。
         """
         values = await self.model_option_values(
-            session, user_id, workspace_id, options, workflow_id=session.workflow_id
+            session,
+            user_id,
+            workspace_id,
+            options,
+            workflow_id=session.workflow_id,
+            agent_id=session.agent_id,
         )
         # 校验全部通过，开始写入会话。
         if values.provider_override is not None:
@@ -1491,6 +1500,7 @@ class SessionService(SessionQueueService):
             workspace_id,
             model_options or {},
             workflow_id=target.id if target and target.type == "workflow" else None,
+            agent_id=target.id if target and target.type == "agent" else None,
         )
         view = None
         extra = dict(session.extra or {}) if session else {}
@@ -1956,6 +1966,15 @@ class SessionService(SessionQueueService):
             if message.role not in {"user", "assistant", "tool"}:
                 continue
             content = deepcopy(message.content)
+            # 旧消息的 openai 标记包含多个兼容供应商，只有 Anthropic 能明确还原来源。
+            if (
+                message.role == "assistant"
+                and message.provider == "anthropic"
+                and isinstance(content, list)
+            ):
+                for block in content:
+                    if isinstance(block, dict) and block.get("kind") == "thinking":
+                        block.setdefault("source", "anthropic")
             extras = (additional_contexts or {}).get(message.id)
             memory_prefix = (
                 rendered_memories

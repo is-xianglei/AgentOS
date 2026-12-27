@@ -7,6 +7,7 @@
 """
 
 
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -14,7 +15,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from harness.adapters.models.builder import build_resolved_model
 from harness.adapters.models.factory import create_model_client
-from harness.app.ports import Effort, ModelSettings, ResolvedModel, SessionModelOptions
+from harness.app.ports import (
+    Effort,
+    ModelSettings,
+    ModelUsageContext,
+    ModelUsageRecorder,
+    ResolvedModel,
+    SessionModelOptions,
+)
+from harness.domain.model_usage import ModelCallOwner
 from model_service.service import select_model_endpoint
 
 
@@ -32,6 +41,26 @@ def resolve_env_model(scenario: str, effort: Effort | None) -> ResolvedModel:
 class DatabaseModelResolver:
     """按工作区模型配置解析模型，查询复用调用方的异步会话。"""
 
+    def __init__(self, recorder: ModelUsageRecorder) -> None:
+        self._recorder = recorder
+
+    def _with_usage(
+        self,
+        model: ResolvedModel,
+        workspace_id: UUID | None,
+        user_id: UUID | None,
+        scenario: str,
+    ) -> ResolvedModel:
+        owner = ModelCallOwner(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            model_provider_id=model.provider_record_id,
+            source=scenario,
+            scenario=scenario,
+        )
+        usage = ModelUsageContext(owner=owner, recorder=self._recorder)
+        return replace(model, settings=replace(model.settings, usage=usage))
+
     async def resolve(
         self,
         db: AsyncSession,
@@ -46,13 +75,16 @@ class DatabaseModelResolver:
 
         工作区端点未指定思考强度时按 fast 处理；.env 端点未指定时沿用 {provider}_thinking_*。
         """
+        endpoint = None
         if workspace_id is not None:
             endpoint = await select_model_endpoint(
                 db, workspace_id, user_id, provider_id, scenario
             )
-            if endpoint is not None:
-                return build_resolved_model(endpoint, effort)
-        return resolve_env_model(scenario, effort)
+        if endpoint is not None:
+            model = build_resolved_model(endpoint, effort)
+        else:
+            model = resolve_env_model(scenario, effort)
+        return self._with_usage(model, workspace_id, user_id, scenario)
 
     async def for_session(
         self, db: AsyncSession, session: SessionModelOptions, scenario: str
@@ -94,7 +126,8 @@ class DatabaseModelResolver:
         冻结的模型名由调用方写进 ModelSettings.model_id，这里只负责选端点。
         """
         if model and not provider_id:
-            return resolve_env_model(scenario, None)
+            resolved = resolve_env_model(scenario, None)
+            return self._with_usage(resolved, workspace_id, user_id, scenario)
         return await self.resolve(
             db, workspace_id, user_id, scenario, provider_id=provider_id
         )

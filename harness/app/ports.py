@@ -6,7 +6,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import Any, Literal, Protocol
 from uuid import UUID
@@ -19,6 +19,7 @@ from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
 from harness.domain.context import Context
 from harness.domain.messages import ThinkingBlock, ToolCall
+from harness.domain.model_usage import ModelCall, ModelCallOwner
 from harness.domain.review import Decision, ReviewRequest
 from harness.domain.tool import Tool, ToolScope
 
@@ -197,6 +198,20 @@ class Effort(StrEnum):
 STRUCTURED_DEFAULT_MAX_TOKENS = 256
 
 
+type ModelUsageRecorder = Callable[[ModelCall], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class ModelUsageContext:
+    """只传递计量所需的标识和记录端口，不携带数据库会话。"""
+
+    owner: ModelCallOwner
+    recorder: ModelUsageRecorder
+    logical_call_id: UUID | None = None
+    attempt_no: int = 1
+    deadline_expired: Callable[[], bool] | None = None
+
+
 @dataclass(frozen=True)
 class ModelSettings:
     """一次模型调用的参数，按调用传入，客户端实例上不保存任何可变调用状态。
@@ -214,6 +229,33 @@ class ModelSettings:
     report_context_usage: bool = False
     # 仅对已完成预算检查的这一次调用有效，输入变更后必须重新计算。
     budget: ContextBudget | None = None
+    usage: ModelUsageContext | None = field(default=None, repr=False, compare=False)
+
+    def for_usage(
+        self,
+        source: str,
+        *,
+        session_id: UUID | None = None,
+        turn_id: UUID | None = None,
+        agent_id: UUID | None = None,
+        run_id: UUID | None = None,
+        activation_id: UUID | None = None,
+        task_id: UUID | None = None,
+    ) -> ModelSettings:
+        """补全调用来源，保留解析时确定的用户、工作区和模型配置。"""
+        if self.usage is None:
+            return self
+        owner = replace(
+            self.usage.owner,
+            source=source,
+            session_id=session_id,
+            turn_id=turn_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            activation_id=activation_id,
+            task_id=task_id,
+        )
+        return replace(self, usage=replace(self.usage, owner=owner))
 
     @property
     def input_count_checked(self) -> bool:

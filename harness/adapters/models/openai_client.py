@@ -26,6 +26,7 @@ from harness.adapters.models.context_usage import (
     stream_with_measurements,
 )
 from harness.adapters.models.reasoning import ReasoningLevels, resolve_level
+from harness.adapters.models.usage import GenerationMeter
 from harness.app.ports import (
     STRUCTURED_DEFAULT_MAX_TOKENS,
     Effort,
@@ -193,7 +194,10 @@ class _OpenAIResponsesAdapter:
     事件中累积,流耗尽后统一产出 TOOL_USE 与 TURN_RESULT。
     """
 
-    def __init__(self, *, no_argument_tools: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self, *, reasoning_source: str, no_argument_tools: frozenset[str] = frozenset(),
+    ) -> None:
+        self._reasoning_source = reasoning_source
         self._no_argument_tools = no_argument_tools
         self._thinking: dict[int, _PendingThinking] = {}
         self._text_open = False
@@ -252,6 +256,7 @@ class _OpenAIResponsesAdapter:
                 text="".join(pending.parts),
                 signature=pending.item_id,
                 redacted_data=pending.encrypted_content,
+                source=self._reasoning_source,
             )
             for _, pending in sorted(self._thinking.items())
             if pending.parts or pending.item_id or pending.encrypted_content
@@ -730,6 +735,7 @@ class OpenAIClient(ModelClient):
         max_retries: int = 2,
         timeout: float | None = None,
         thinking_protocol: str = "deepseek",
+        reasoning_source: str | None = None,
         fast_reasoning_effort: str | None = None,
         reasoning_levels: ReasoningLevels | None = None,
     ) -> None:
@@ -745,11 +751,12 @@ class OpenAIClient(ModelClient):
         self.max_retries = max_retries
         self.timeout = timeout
         self.thinking_protocol = thinking_protocol
+        self.reasoning_source = reasoning_source or thinking_protocol
         self.fast_reasoning_effort = fast_reasoning_effort
         self.reasoning_levels = reasoning_levels
 
     def _thinking_kwargs(self, effort: Effort | None) -> dict[str, Any]:
-        """按本次思考强度产出流式与结构化共用的思考参数。"""
+        """按本次思考强度产出 Chat Completions 的结构化调用参数。"""
         level = resolve_level(self.reasoning_levels, effort)
         # .env 端点未指定思考强度时沿用环境配置(DeepSeek 的 extra_body.thinking 扩展)。
         if level is None:
@@ -797,15 +804,8 @@ class OpenAIClient(ModelClient):
             if not app_settings.openai_thinking_enabled:
                 return {}
             configured_effort = app_settings.openai_reasoning_effort
-            if self.thinking_protocol == "openai":
+            if self.thinking_protocol in {"openai", "deepseek"}:
                 return {"reasoning": {"effort": configured_effort or "high"}}
-            if self.thinking_protocol == "deepseek":
-                result: dict[str, Any] = {
-                    "extra_body": {"thinking": {"type": "enabled"}}
-                }
-                if configured_effort:
-                    result["reasoning_effort"] = configured_effort
-                return result
             return {
                 "extra_body": {
                     "chat_template_kwargs": {
@@ -821,26 +821,21 @@ class OpenAIClient(ModelClient):
                     return {}
                 return {"reasoning": {"effort": self.fast_reasoning_effort}}
             if self.thinking_protocol == "deepseek":
-                return {"extra_body": {"thinking": {"type": "disabled"}}}
+                return {"reasoning": {"effort": "none"}}
             return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
         if level.value is None:
             if self.thinking_protocol == "openai":
                 return {}
             if self.thinking_protocol == "deepseek":
-                return {"extra_body": {"thinking": {"type": "enabled"}}}
+                return {"reasoning": {"effort": "high"}}
             return {"extra_body": {"chat_template_kwargs": {"thinking": True}}}
-        if self.thinking_protocol == "openai":
+        if self.thinking_protocol in {"openai", "deepseek"}:
             if not isinstance(level.value, str):
                 raise AgentException.message(
                     "Responses API 的思考档位必须是字符串",
                     {"value_type": type(level.value).__name__},
                 )
             return {"reasoning": {"effort": level.value}}
-        if self.thinking_protocol == "deepseek":
-            return {
-                "extra_body": {"thinking": {"type": "enabled"}},
-                "reasoning_effort": level.value,
-            }
         return {
             "extra_body": {
                 "chat_template_kwargs": {
@@ -881,8 +876,7 @@ class OpenAIClient(ModelClient):
             for spec in tools
         ]
 
-    @staticmethod
-    def _encode_response_input(messages: Sequence[Message]) -> list[dict[str, Any]]:
+    def _encode_response_input(self, messages: Sequence[Message]) -> list[dict[str, Any]]:
         """把中立消息编成 Responses API 的 input 项。"""
         encoded: list[dict[str, Any]] = []
         for domain_message in messages:
@@ -927,7 +921,13 @@ class OpenAIClient(ModelClient):
             elif isinstance(domain_message, AssistantMessage):
                 for block in domain_message.blocks:
                     if isinstance(block, ThinkingBlock):
-                        if not (block.text or block.signature or block.redacted_data):
+                        if block.source != self.reasoning_source:
+                            continue
+                        if self.thinking_protocol == "deepseek":
+                            # DeepSeek 回放完整的 reasoning_text，无须依赖服务端存储的项 ID。
+                            if block.text:
+                                parts = [{"type": "reasoning_text", "text": block.text}]
+                                encoded.append({"type": "reasoning", "content": parts})
                             continue
                         if block.signature:
                             reasoning_item: dict[str, Any] = {
@@ -980,8 +980,7 @@ class OpenAIClient(ModelClient):
                 )
         return encoded
 
-    @staticmethod
-    def _encode_messages(messages: Sequence[Message]) -> list[ChatCompletionMessageParam]:
+    def _encode_messages(self, messages: Sequence[Message]) -> list[ChatCompletionMessageParam]:
         """把中立消息编成 OpenAI wire 形状(出站翻译,Client 私有)。
 
         三类中立角色的映射:
@@ -1046,7 +1045,10 @@ class OpenAIClient(ModelClient):
             elif isinstance(domain_message, AssistantMessage):
                 text = domain_message.text
                 tool_calls = _encode_tool_calls(domain_message.tool_calls)
-                reasoning = "".join(block.text for block in domain_message.thinking)
+                reasoning = "".join(
+                    block.text for block in domain_message.thinking
+                    if block.source == self.reasoning_source
+                )
                 # 只有工具调用、没有文本时 content 必须显式为 None。
                 if text or not tool_calls:
                     assistant_content: str | None = text
@@ -1099,24 +1101,32 @@ class OpenAIClient(ModelClient):
         else:
             sampling = {"temperature": 0}
         try:
-            response = await client.chat.completions.parse(
-                model=model,
-                # 接口层统一用 dict[str, Any] 承载动态 JSON，此处收窄为 SDK 的 TypedDict。
-                messages=cast("list[ChatCompletionMessageParam]", openai_messages),
-                response_format=output_format,
-                max_completion_tokens=max_tokens,
-                **sampling,
-                **thinking_kwargs,
-            )
+            async with GenerationMeter(settings, self.provider, streaming=False) as meter:
+                raw = await client.chat.completions.with_raw_response.parse(
+                    model=model,
+                    # 接口层统一用 dict[str, Any] 承载动态 JSON，此处收窄为 SDK 的 TypedDict。
+                    messages=cast("list[ChatCompletionMessageParam]", openai_messages),
+                    response_format=output_format,
+                    max_completion_tokens=max_tokens,
+                    **sampling,
+                    **thinking_kwargs,
+                )
+                meter.request_id = raw.request_id
+                try:
+                    response = raw.parse()
+                except (ValueError, OpenAIError):
+                    # SDK 在结构化校验期间可能丢弃已收到的用量，仅失败时读取原响应。
+                    meter.observe_chat_parse_error(raw.http_response)
+                    raise
+                meter.observe_response(response)
+                choice = response.choices[0]
+                meter.stop_reason = getattr(choice, "finish_reason", None)
+                parsed = choice.message.parsed
+                if parsed is None:
+                    raise ValueError(f"结构化输出缺失，finish_reason={choice.finish_reason}")
+                return parsed
         except OpenAIError as exc:
             raise _to_model_error(exc) from exc
-
-        parsed = response.choices[0].message.parsed
-        if parsed is None:
-            raise ValueError(
-                f"结构化输出缺失，finish_reason={response.choices[0].finish_reason}"
-            )
-        return parsed
 
     def _encode_response_context(self, context: Context[None]) -> RequestBody:
         """生成和计数共用 Responses API 的输入编码。"""
@@ -1127,18 +1137,6 @@ class OpenAIClient(ModelClient):
         if context.tools:
             request["tools"] = self._encode_response_tools(context.tools)
         return request
-
-    @staticmethod
-    def _response_count_settings(model_id: str, reasoning: RequestBody) -> RequestBody:
-        settings: RequestBody = {"model": model_id}
-        if "reasoning" in reasoning:
-            settings["reasoning"] = reasoning["reasoning"]
-        extra_body = reasoning.get("extra_body", {}).copy()
-        if "reasoning_effort" in reasoning:
-            extra_body["reasoning_effort"] = reasoning["reasoning_effort"]
-        if extra_body:
-            settings["extra_body"] = extra_body
-        return settings
 
     @staticmethod
     async def _count_response_input(client: AsyncOpenAI, body: RequestBody) -> int | None:
@@ -1157,8 +1155,7 @@ class OpenAIClient(ModelClient):
         model_id = settings.require_model_id()
         effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
         reasoning = self._responses_reasoning_kwargs(settings.effort)
-        count_settings = self._response_count_settings(model_id, reasoning)
-        request = {**count_settings, **self._encode_response_context(context)}
+        request = {"model": model_id, **reasoning, **self._encode_response_context(context)}
 
         async def count(body: RequestBody) -> int | None:
             async with AsyncOpenAI(
@@ -1199,14 +1196,13 @@ class OpenAIClient(ModelClient):
             max_retries=self.max_retries,
             timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
         ) as client:
-            stream = self._stream_response(client, request_kwargs)
+            stream = self._stream_response(client, request_kwargs, settings)
             if settings.report_context_usage:
                 measurements: list[MeasureContext] = []
                 endpoint = (self.base_url, self.api_key)
                 count_client = client.with_options(max_retries=0)
                 if not settings.input_count_checked:
-                    count_settings = self._response_count_settings(model_id, reasoning)
-                    count_request = {**count_settings, **model_input}
+                    count_request = {"model": model_id, **reasoning, **model_input}
                     count = partial(self._count_response_input, count_client)
 
                     async def measure_input() -> ContextMeasurement | None:
@@ -1233,9 +1229,8 @@ class OpenAIClient(ModelClient):
                 async for event in stream:
                     yield event
 
-    @staticmethod
     async def _stream_response(
-        client: AsyncOpenAI, request_kwargs: RequestBody
+        self, client: AsyncOpenAI, request_kwargs: RequestBody, settings: ModelSettings
     ) -> AsyncGenerator[ModelStreamEvent]:
         no_argument_tools: set[str] = set()
         for tool in request_kwargs.get("tools", ()):
@@ -1248,18 +1243,33 @@ class OpenAIClient(ModelClient):
                 and not schema.keys() & {"$ref", "allOf", "anyOf", "oneOf"}
             ):
                 no_argument_tools.add(tool["name"])
-        adapter = _OpenAIResponsesAdapter(no_argument_tools=frozenset(no_argument_tools))
+        adapter = _OpenAIResponsesAdapter(
+            reasoning_source=self.reasoning_source, no_argument_tools=frozenset(no_argument_tools),
+        )
+        terminal: list[ModelStreamEvent] = []
         try:
-            async with await client.responses.create(stream=True, **request_kwargs) as raw_stream:
-                async for event in raw_stream:
-                    event_dict = (
-                        event
-                        if isinstance(event, dict)
-                        else event.model_dump(mode="json", warnings=False, exclude_unset=True)
-                    )
-                    for neutral_event in adapter.adapt(event_dict):
-                        yield neutral_event
+            async with GenerationMeter(settings, self.provider, streaming=True) as meter:
+                raw_stream = await client.responses.create(stream=True, **request_kwargs)
+                async with raw_stream:
+                    headers = getattr(getattr(raw_stream, "response", None), "headers", {})
+                    meter.request_id = headers.get("x-request-id")
+                    async for event in raw_stream:
+                        event_dict = (
+                            event
+                            if isinstance(event, dict)
+                            else event.model_dump(mode="json", warnings=False, exclude_unset=True)
+                        )
+                        meter.observe_openai(event_dict)
+                        events = adapter.adapt(event_dict)
+                        if event_dict.get("type") in ("response.completed", "response.incomplete"):
+                            # 终局可能还会补出正文和工具事件，交给消费方前先确认解析结果。
+                            terminal = adapter.finalize()
+                            if terminal:
+                                meter.confirm_stream_result(terminal[0].result)
+                        for neutral_event in events:
+                            yield neutral_event
         except OpenAIError as exc:
             raise _to_model_error(exc) from exc
-        for neutral_event in adapter.finalize():
+        # 交付终局前结束计量，消费方随即关闭迭代器也不会被误判为取消。
+        for neutral_event in terminal:
             yield neutral_event

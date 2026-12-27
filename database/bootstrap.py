@@ -16,6 +16,7 @@ from authorization.models import PermissionRecord
 from database.base import Base
 from database.migration_history import BUSINESS_SCHEMAS
 from database.system_tables import SYSTEM_METADATA
+from model_usage.models import ModelUsageStartRecord
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ def _initialize(connection: sa.Connection) -> str | None:
         for code, category, name, delegable in PERMISSION_CATALOG
     ]
     connection.execute(sa.insert(PermissionRecord), permissions)
+    connection.execute(sa.insert(ModelUsageStartRecord).values(id=1))
     # 无迁移时保持 Alembic 的 base 状态，首份增量迁移可直接从这里升级。
     if head is not None:
         command.stamp(config, head)

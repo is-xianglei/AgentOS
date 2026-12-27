@@ -5,10 +5,14 @@ from typing import Any
 from core.errors import AgentException
 
 REASONING_KEYS = ("low", "medium", "high", "xhigh", "max")
+DEEPSEEK_KEYS = ("low", "high", "max")
+DEEPSEEK_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
 LEGACY_LEVELS = [{"key": key, "value": key} for key in ("medium", "high", "max")]
 
 
-def validate_reasoning_config(extra: dict[str, Any], provider_type: str) -> None:
+def validate_reasoning_config(
+    extra: dict[str, Any], provider_type: str, provider: str = "",
+) -> None:
     """严格保留上游映射类型，避免把数值预算改成字符串。"""
     if "fast_reasoning_effort" in extra and (
         provider_type != "chat" or extra["fast_reasoning_effort"] != "none"
@@ -47,6 +51,11 @@ def validate_reasoning_config(extra: dict[str, Any], provider_type: str) -> None
             valid_value = False
         if key not in REASONING_KEYS or key in keys or not valid_value:
             raise AgentException.message("思考档位或上游映射值无效", status_code=400)
+        if resolve_thinking_protocol(provider, extra) == "deepseek":
+            if DEEPSEEK_ALIASES.get(value, value) not in DEEPSEEK_KEYS:
+                raise AgentException.message(
+                    "DeepSeek 思考档位仅支持 low、high、max", status_code=400,
+                )
         keys.append(key)
     if default not in keys:
         raise AgentException.message("默认思考档位必须在已配置档位中", status_code=400)
@@ -80,8 +89,39 @@ def fast_capabilities(provider: str, extra: dict[str, Any]) -> dict[str, Any]:
     return {"fast_behavior": "disabled" if disabled else "model_default"}
 
 
-def reasoning_capabilities(extra: dict[str, Any]) -> dict[str, Any]:
+def effective_reasoning_config(provider: str, extra: dict[str, Any]) -> dict[str, Any]:
+    """按 DeepSeek 实际接收的档位合并别名，兼容已保存的五档配置，不修改 ORM。"""
+    if resolve_thinking_protocol(provider, extra) != "deepseek":
+        return extra
+    if not extra.get("supports_reasoning_effort"):
+        return extra
+    default_key = extra.get("default_reasoning_effort", "high")
+    default = default_key
+    enabled: set[str] = set()
+    configured = extra.get("reasoning_effort_levels")
+    if configured is None:
+        enabled.update(DEEPSEEK_KEYS)
+    else:
+        for item in configured:
+            value = item["value"]
+            key = DEEPSEEK_ALIASES.get(value, value)
+            # 旧自定义映射不应导致整个工作区的模型列表读取失败。
+            if key not in DEEPSEEK_KEYS:
+                return extra
+            enabled.add(key)
+            if item["key"] == default_key:
+                default = key
+    levels = [{"key": key, "value": key} for key in DEEPSEEK_KEYS if key in enabled]
+    return {
+        **extra,
+        "reasoning_effort_levels": levels,
+        "default_reasoning_effort": DEEPSEEK_ALIASES.get(default, default),
+    }
+
+
+def reasoning_capabilities(extra: dict[str, Any], provider: str = "") -> dict[str, Any]:
     """读取模型的思考档位能力；开启但未配置档位时沿用 medium/high/max 兼容档位。"""
+    extra = effective_reasoning_config(provider, extra)
     enabled = bool(extra.get("supports_reasoning_effort"))
     levels = extra.get("reasoning_effort_levels", LEGACY_LEVELS) if enabled else []
     default = extra.get("default_reasoning_effort", "medium")
@@ -95,11 +135,13 @@ def reasoning_capabilities(extra: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def normalize_effort(extra: dict[str, Any], effort: str) -> str:
+def normalize_effort(extra: dict[str, Any], effort: str, provider: str = "") -> str:
     """把请求的思考强度收敛到模型实际支持的档位，不支持时回落到模型默认档位。"""
     if effort == "fast":
         return "fast"
-    policy = reasoning_capabilities(extra)
+    policy = reasoning_capabilities(extra, provider)
+    if resolve_thinking_protocol(provider, extra) == "deepseek":
+        effort = DEEPSEEK_ALIASES.get(effort, effort)
     if not policy["supports_reasoning_effort"]:
         return "medium"
     keys = {level["key"] for level in policy["reasoning_effort_levels"]}

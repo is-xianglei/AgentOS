@@ -6,7 +6,7 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import UUID, uuid7
 
@@ -222,6 +222,10 @@ class MappingSuggestionService:
         ontology_id: UUID,
         version_id: UUID,
         dataset_ids: Sequence[UUID],
+        *,
+        session_id: UUID | None = None,
+        turn_id: UUID | None = None,
+        run_id: UUID | None = None,
     ) -> MappingSuggestionsResponse:
         ontology = await self.ontologies.get_ontology(workspace_id, ontology_id)
         version = await self.ontologies.get_version(ontology, version_id)
@@ -255,6 +259,12 @@ class MappingSuggestionService:
                     dataset_ids,
                 )
         model = await self._resolve_model(workspace_id, user_id)
+        if model.resolved is not None:
+            # 同一份映射建议可能分批生成，每批沿用工具的可信归属。直接 HTTP 请求没有回合。
+            settings = model.resolved.settings.for_usage(
+                "ontology_mapping", session_id=session_id, turn_id=turn_id, run_id=run_id
+            )
+            model = _ModelState(replace(model.resolved, settings=settings))
         records = await self.datasets.by_ids(workspace_id, dataset_ids)
         suggestions: list[DatasetMappingSuggestion] = []
         knowledge_hits = 0

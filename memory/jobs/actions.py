@@ -26,6 +26,7 @@ from core.storage_names import memory_retention_keys
 from core.task_queue import ConsumerSpec, RetryTask
 from database.engine import AsyncSessionLocal
 from harness.adapters.models.factory import create_model_client, resolve_scenario_model
+from harness.app.model_timeout import model_timeout
 from harness.app.ports import (
     ModelClient,
     ModelConnectionError,
@@ -125,6 +126,7 @@ async def extract_with_llm(
                 model_id=prepared.model,
                 max_tokens=settings.llm_memory_extractor_max_tokens,
                 timeout=settings.memory_extractor_timeout_seconds,
+                usage=prepared.usage,
             ),
         )
     except Exception as exc:
@@ -145,10 +147,12 @@ async def dream_with_llm(
         model_id=prepared.model,
         max_tokens=settings.llm_memory_dream_max_tokens,
         timeout=settings.memory_dream_timeout_seconds,
+        usage=prepared.usage,
     )
     operations: list[DreamOperation] = []
     try:
-        async with asyncio.timeout(settings.memory_dream_timeout_seconds):
+        async with model_timeout(settings.memory_dream_timeout_seconds) as bind:
+            options = bind(options)
             for allowed_ids, prompt in prompts:
                 remaining = settings.memory_dream_max_operations - len(operations)
                 if remaining <= 0:
@@ -221,6 +225,7 @@ async def prepare_extraction(
     # 优先沿用 Job 冻结的模型;新入队 Job 按 memory_extractor 场景解析。
     # 配置缺失属不可重试失败,转成 Job 语义错误而非让中文 AgentException 裸抛。
     client = llm
+    usage = None
     if client is None:
         try:
             async with AsyncSessionLocal() as db:
@@ -239,6 +244,12 @@ async def prepare_extraction(
                 retryable=False,
             ) from exc
         client = resolved.client
+        usage = resolved.settings.for_usage(
+            "memory_extractor",
+            session_id=source.session_id,
+            turn_id=source.turn_id,
+            task_id=job_id,
+        ).usage
     model = source.job_model or getattr(client, "model", None)
     if not model:
         try:
@@ -249,7 +260,7 @@ async def prepare_extraction(
                 exc.message,
                 retryable=False,
             ) from exc
-    return PreparedMemoryExtraction(source=source, model=model, client=client)
+    return PreparedMemoryExtraction(source=source, model=model, client=client, usage=usage)
 
 
 async def prepare_dream(
@@ -265,6 +276,7 @@ async def prepare_dream(
     # 优先沿用 Job 冻结的模型;新入队 Job 按 memory_dream 场景解析,
     # 不再继承 Extractor 的模型配置(2 层回落:场景覆盖 > provider 主模型)。
     client = llm
+    usage = None
     if client is None:
         try:
             async with AsyncSessionLocal() as db:
@@ -279,6 +291,7 @@ async def prepare_dream(
         except AgentException as exc:
             raise MemoryDreamFailure("model_missing", exc.message, retryable=False) from exc
         client = resolved.client
+        usage = resolved.settings.for_usage("memory_dream", task_id=job_id).usage
     model = ref.model or getattr(client, "model", None)
     if not model:
         try:
@@ -288,7 +301,7 @@ async def prepare_dream(
     async with AsyncSessionLocal() as db:
         prepared = await freeze_dream(db, job_id, worker_id, model)
         await db.commit()
-    return replace(prepared, client=client)
+    return replace(prepared, client=client, usage=usage)
 
 
 # ---------- Job 执行 ----------

@@ -161,6 +161,7 @@ class AgentRuntime:
         *,
         calls: RunCalls | None = None,
         coordinated_team: bool = False,
+        turn_id: UUID | None = None,
     ) -> None:
         """按会话绑定刷新回合配置；解析出压缩模型时同步给上下文压缩。
 
@@ -178,6 +179,7 @@ class AgentRuntime:
             binding=calls,
             injected=self.llm,
             coordinated_team=coordinated_team,
+            turn_id=turn_id,
             resolved=resolved,
         )
         if configuration.compact_model is not None:
@@ -522,7 +524,12 @@ class AgentRuntime:
                 start.turn.origin == "user" and start.session.team_definition_id is not None
             )
             await self._configure_agent(
-                config_db, start.session, resolved, calls=calls, coordinated_team=coordinated
+                config_db,
+                start.session,
+                resolved,
+                calls=calls,
+                coordinated_team=coordinated,
+                turn_id=run.turn_id,
             )
         return self.lead_execution(run, calls, db)
 

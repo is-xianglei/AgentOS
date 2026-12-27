@@ -318,7 +318,7 @@ async def ask(
         Context(
             instruction=instruction, messages=(UserMessage(text=payload),), output_type=CypherDraft
         ),
-        resolved.settings,
+        resolved.settings.for_usage("ontology_query"),
     )
     validate_read_only(draft.cypher)
     records = await _run(draft.cypher, {"ontology_id": str(ontology_id)})

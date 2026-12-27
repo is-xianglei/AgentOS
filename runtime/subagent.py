@@ -568,6 +568,7 @@ class SubAgentRunner:
             session = await read_session_options(self.db, session_id)
             if session.workspace_id != workspace_id or session.user_id != user_id:
                 raise AgentException.message("子智能体会话归属无效")
+            provider_id = spec.model_provider_id
             if session.extra.get("model_provider_override"):
                 provider_id = session.model_provider_id
             effort = Effort.parse(session.thinking_effort)
@@ -732,6 +733,7 @@ class SubAgentRunner:
                     user_id,
                     workspace_id,
                     origin=origin,
+                    run_id=run_id,
                     allowed_skill_names=allowed_skill_names,
                     denied_calls=denied_calls,
                     policies=policies,
@@ -988,6 +990,7 @@ class SubAgentRunner:
         workspace_id: UUID | None,
         *,
         origin: SubRun,
+        run_id: UUID,
         allowed_skill_names: frozenset[str] | None = None,
         denied_calls: list[DeniedToolCall] | None = None,
         policies: ToolSet,
@@ -999,6 +1002,13 @@ class SubAgentRunner:
         policies 是本次执行的策略全集。
         """
         model_settings = await self._configure_model(session_id, spec, workspace_id, user_id)
+        model_settings = model_settings.for_usage(
+            "subagent",
+            session_id=session_id,
+            turn_id=parent_turn_id,
+            agent_id=spec.agent_id,
+            run_id=run_id,
+        )
         if independent_member and not self._llm_injected:
             await self._commit_member_batch()
         run = SubAgentLoopRun(
