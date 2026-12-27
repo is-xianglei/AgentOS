@@ -54,6 +54,7 @@ def connection(monkeypatch: pytest.MonkeyPatch) -> ModelConnectionRequest:
 
 def test_admin_only_management(monkeypatch: pytest.MonkeyPatch) -> None:
     assert required_permission("model_service.api", "capabilities") is None
+    assert required_permission("model_service.api", "setup_status") is None
     for name in ("detect_models", "detect_reasoning", "batch_create_providers", "providers"):
         assert required_permission("model_service.api", name) == Permission.MODEL_MANAGE
     assert not next(item[-1] for item in PERMISSION_CATALOG if item[0] == Permission.MODEL_MANAGE)

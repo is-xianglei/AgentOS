@@ -33,7 +33,7 @@ from model_service.schemas import (
     ModelProviderUpdate,
     WorkspaceModelPolicyRequest,
     WorkspaceModelPolicyResponse,
-    WorkspaceModelSetupStatusResponse,
+    WorkspaceModelSetupState,
     provider_extra_config,
 )
 from user.service import UserService
@@ -219,7 +219,7 @@ class ModelService:
     async def list_providers(self, workspace_id: UUID) -> list[ModelProviderResponse]:
         return [public_provider(row) for row in await self.repo.list_providers(workspace_id)]
 
-    async def setup_status(self, workspace_id: UUID) -> WorkspaceModelSetupStatusResponse:
+    async def setup_status(self, workspace_id: UUID) -> WorkspaceModelSetupState:
         """按当前工作区模型配置推导首次使用所需状态。"""
         providers = await self.repo.list_providers(workspace_id)
         roles = await self.repo.list_roles(workspace_id)
@@ -247,9 +247,8 @@ class ModelService:
             missing.append("default_chat_model")
         elif agent_model.last_test_status != "success":
             missing.append("verified_chat_model")
-        return WorkspaceModelSetupStatusResponse(
+        return WorkspaceModelSetupState(
             ready=not missing,
-            can_manage=False,
             model_count=len(active_chat_models),
             missing=missing,
         )
@@ -691,7 +690,7 @@ async def list_providers(db: AsyncSession, workspace_id: UUID) -> list[ModelProv
 
 async def read_setup_status(
     db: AsyncSession, workspace_id: UUID,
-) -> WorkspaceModelSetupStatusResponse:
+) -> WorkspaceModelSetupState:
     return await ModelService(db).setup_status(workspace_id)
 
 

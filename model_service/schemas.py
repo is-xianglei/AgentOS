@@ -155,11 +155,14 @@ class ModelRoleResponse(BaseModel):
     provider_name: str | None = None
 
 
-class WorkspaceModelSetupStatusResponse(BaseModel):
+class WorkspaceModelSetupState(BaseModel):
     ready: bool
-    can_manage: bool
     model_count: int
     missing: list[str]
+
+
+class WorkspaceModelSetupStatusResponse(WorkspaceModelSetupState):
+    can_manage: bool
 
 
 class WorkspaceModelPolicyRequest(BaseModel):

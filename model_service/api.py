@@ -47,7 +47,11 @@ async def setup_status(
         user.id,
         Permission.MODEL_MANAGE,
     )
-    return ok(status.model_copy(update={"can_manage": can_manage}), request)
+    response = WorkspaceModelSetupStatusResponse(
+        **status.model_dump(),
+        can_manage=can_manage,
+    )
+    return ok(response, request)
 
 
 @router.get("/policy", response_model=ApiResponse[WorkspaceModelPolicyResponse])
