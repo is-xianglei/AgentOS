@@ -1,3 +1,4 @@
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -24,7 +25,7 @@ async def list_rules(
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
     scope: str | None = Query(default=None, description="按作用域过滤: global / session"),
-    session_id: UUID | None = Query(default=None, description="按会话ID过滤"),
+    session_id: Annotated[UUID | None, Query(description="按会话ID过滤")] = None,
     *, db: DatabaseSession,
 ):
     rules = await permission_scripts.list_rules(

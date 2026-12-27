@@ -847,20 +847,21 @@ def _member_response(
     member: GroupMemberRecord, user_info: dict[str, object]
 ) -> GroupMemberResponse:
     """把成员记录和用户摘要拼成响应；GroupMemberResponse 未开启 from_attributes。"""
-    return GroupMemberResponse(
-        id=member.id,
-        group_id=member.group_id,
-        user_id=member.user_id,
-        username=str(user_info["username"]),
-        email=str(user_info["email"]),
-        full_name=user_info["full_name"],
-        avatar_url=user_info["avatar_url"],
-        role=member.role,
-        status=member.status,
-        invited_by=member.invited_by,
-        joined_at=member.joined_at,
-        created_at=member.created_at,
-    )
+    member_data = {
+        "id": member.id,
+        "group_id": member.group_id,
+        "user_id": member.user_id,
+        "username": str(user_info["username"]),
+        "email": str(user_info["email"]),
+        "full_name": user_info["full_name"],
+        "avatar_url": user_info["avatar_url"],
+        "role": member.role,
+        "status": member.status,
+        "invited_by": member.invited_by,
+        "joined_at": member.joined_at,
+        "created_at": member.created_at,
+    }
+    return GroupMemberResponse.model_validate(member_data)
 
 
 async def create_group(

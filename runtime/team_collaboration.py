@@ -493,13 +493,13 @@ class TeamTurn:
                 self.state.build_id != receipt.build_id
                 or self.state.build_status != evidence.build_status
             ):
-                changes = {
+                build_changes = {
                     "build_id": receipt.build_id,
                     "build_status": evidence.build_status,
                     "edit_sequence": receipt.expected_edit_sequence,
                     "note": "已记录本轮草稿版本与构建状态",
                 }
-                await self._publish(self.state.model_copy(update=changes))
+                await self._publish(self.state.model_copy(update=build_changes))
         return await self._advance()
 
     async def finish(self, answer: str) -> None:

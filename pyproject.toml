@@ -50,3 +50,24 @@ default = true
 [tool.ruff]
 line-length = 100
 target-version = "py314"
+
+[tool.ruff.lint.per-file-ignores]
+# 已发布的迁移保持原始导入顺序。
+"alembic/versions/000[13456789]_*.py" = ["I001"]
+"alembic/versions/0010_sentinel_cdc_outbox.py" = ["I001"]
+
+[tool.mypy]
+python_executable = ".venv/bin/python"
+explicit_package_bases = true
+# 镜像脚本与业务包同名，单独执行 mypy --platform linux deploy/cube-template/*.py。
+exclude = ['^deploy/cube-template/[^/]+\.py$']
+
+[[tool.mypy.overrides]]
+module = ["casbin.*", "openpyxl.*", "xlrd.*", "jsonschema.*", "pymysql.*", "pyarrow.*",
+          "yaml.*", "cubesandbox.*", "apscheduler.*"]
+follow_untyped_imports = true
+
+# 该迁移已发布，sa.Column(Boolean()) 的局部变量无法在历史脚本中追加注解。
+[[tool.mypy.overrides]]
+module = "alembic.versions.0018_team_mailbox"
+disable_error_code = ["var-annotated"]

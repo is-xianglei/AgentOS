@@ -36,7 +36,7 @@ class OntologyCreateRequest(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
     @model_validator(mode="after")
-    def validate_domain_reference(self) -> "OntologyCreateRequest":
+    def validate_domain_reference(self) -> OntologyCreateRequest:
         if self.domain_id is None and self.domain is None:
             raise ValueError("请选择所属领域或提供领域名称")
         return self

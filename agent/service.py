@@ -496,8 +496,8 @@ class AgentDefinitionService:
         tool_keys = sorted(tool_keys_by_id.values())
 
         skills: list[dict[str, Any]] = []
-        for binding in agent.skill_bindings:
-            skill = await self.skill_service.build_snapshot(workspace_id, binding.skill_id)
+        for skill_binding in agent.skill_bindings:
+            skill = await self.skill_service.build_snapshot(workspace_id, skill_binding.skill_id)
             skills.append(skill)
         skills.sort(key=lambda skill: skill["name"])
 

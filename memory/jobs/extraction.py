@@ -482,9 +482,11 @@ class MemoryExtractionService:
                 continue
             body = candidate.body
             if action == "update":
+                assert item is not None
                 # 正文等价时只刷新目录，避免归一化比较改变原始排版或大小写。
                 body = item.body
             if action == "append":
+                assert item is not None
                 body = f"{item.body}\n\n{candidate.body}"
                 if len(body.encode("utf-8")) > MEMORY_BODY_MAX_BYTES:
                     rejected_candidates.append(
@@ -501,6 +503,7 @@ class MemoryExtractionService:
                 # 新增和替代均从版本 1 开始。UUID 的文本等长，预检占位值不参与落库。
                 memory_id, version = NIL, 1
                 if action == "update":
+                    assert item is not None
                     memory_id, version = item.id, item.version + 1
                 proposed = entries.copy()
                 proposed[scope, candidate.memory_key] = MemoryCatalogEntry(
@@ -548,6 +551,7 @@ class MemoryExtractionService:
                 # 规则 5：新事实明确推翻旧事实。active memory_key 存在部分唯一索引，
                 # 必须先把旧项暂置 archived 释放唯一键，再创建新项并回填 superseded
                 # 指向；三步同处一个数据库事务且沿用 Space→Item 锁顺序，外部不可见中间态。
+                assert item is not None
                 old_item = item
                 await self.memory_repo.update_item_state(
                     turn.workspace_id,
@@ -600,6 +604,7 @@ class MemoryExtractionService:
                 superseded_ids.append(old_item.id)
                 catalog_changed = True
             elif action == "update":
+                assert item is not None
                 item = await self.memory_repo.update_item(
                     turn.workspace_id,
                     turn.user_id,
@@ -622,17 +627,19 @@ class MemoryExtractionService:
                 updated_ids.append(item.id)
                 catalog_changed = True
             else:
-                revision = await self.memory_repo.get_current_revision(
+                assert item is not None
+                current_revision = await self.memory_repo.get_current_revision(
                     turn.workspace_id,
                     turn.user_id,
                     item,
                 )
-                if revision is None:
+                if current_revision is None:
                     raise MemoryExtractionFailure(
                         "revision_missing",
                         "Memory当前修订不存在",
                         retryable=False,
                     )
+                revision = current_revision
                 unchanged_ids.append(item.id)
 
             # 每条来源消息记一条来源证据；重复投递时幂等跳过，摘录含敏感信息时不保存。
@@ -747,6 +754,7 @@ class MemoryExtractionService:
             if len(message.text) <= required_budget:
                 selected[message.id] = message
                 continue
+            content: str | tuple[str, ...]
             if isinstance(message.content, tuple):
                 # 仅保留预算内可见的原话，不把截断标记或分隔符算作引文的一部分。
                 visible: list[str] = []

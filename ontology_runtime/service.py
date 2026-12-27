@@ -228,8 +228,8 @@ class OntologyRuntimeService:
             for item in await self.repo.instances(ontology.id, previous.id if previous else None)
         }
         legacy = await self.repo.instances(ontology.id, None) if previous is not None else []
-        for item in legacy:
-            old_objects.setdefault(item.instance_key, item)
+        for legacy_item in legacy:
+            old_objects.setdefault(legacy_item.instance_key, legacy_item)
         old_links = {
             item.link_key: item
             for item in await self.repo.links(ontology.id, previous.id if previous else None)
@@ -348,14 +348,14 @@ class OntologyRuntimeService:
         facts = await writer.flush()
         await self._materialize_mapping_sources(ontology, release, snapshot, dataset_pins)
         await self._materialize_runtimes(ontology, release, previous, snapshot, base_snapshot)
-        for item in await self.repo.dynamic_sentinels(ontology.id):
-            item.enabled = False
-            item.status = "disabled"
-            item.last_scanned_at = None
-            item.last_trial_at = None
-            item.last_trial_release_id = None
-            item.last_trial_revision = None
-            item.last_trial_report = None
+        for dynamic_sentinel in await self.repo.dynamic_sentinels(ontology.id):
+            dynamic_sentinel.enabled = False
+            dynamic_sentinel.status = "disabled"
+            dynamic_sentinel.last_scanned_at = None
+            dynamic_sentinel.last_trial_at = None
+            dynamic_sentinel.last_trial_release_id = None
+            dynamic_sentinel.last_trial_revision = None
+            dynamic_sentinel.last_trial_report = None
         activation = SentinelTrigger(
             ontology_id=ontology.id,
             release_id=release.id,
@@ -444,17 +444,17 @@ class OntologyRuntimeService:
             )
         for action in snapshot["actions"]:
             action_id = str(action.get("id"))
-            carried = previous_actions.get(action_id)
+            previous_action = previous_actions.get(action_id)
             base_action = base_actions.get(action_id)
-            if carried is None or base_action is None:
+            if previous_action is None or base_action is None:
                 continue
             if bool(base_action.get("requires_approval")) == bool(action.get("requires_approval")):
                 await self.repo.upsert_action_runtime(
                     ontology.id,
                     release.id,
                     action_id,
-                    carried.requires_approval,
-                    carried.changed_by_user_id,
+                    previous_action.requires_approval,
+                    previous_action.changed_by_user_id,
                 )
 
     # -------------------------------------------------------------- 映射灌入（写）
@@ -597,9 +597,9 @@ class OntologyRuntimeService:
             target_record = all_instances.get(item["target_instance_key"])
             if source_record is None or target_record is None:
                 continue
-            record = existing_links.get(key)
+            link_record = existing_links.get(key)
             props = dict(item.get("properties") or {})
-            if record is None:
+            if link_record is None:
                 changes.link_types.add(str(item["link_type_id"]))
                 self.db.add(
                     OntologyLinkInstanceRecord(
@@ -619,12 +619,12 @@ class OntologyRuntimeService:
                         "link", key, "link", "exists", True, source, type_id=item["link_type_id"]
                     )
                 )
-            elif dict(record.properties or {}) != props:
-                changes.link_types.add(str(record.link_type_id))
-                record.properties = props
-        for key, record in existing_links.items():
-            if key not in seen_links and record.source == "pipeline":
-                changes.link_types.add(str(record.link_type_id))
+            elif dict(link_record.properties or {}) != props:
+                changes.link_types.add(str(link_record.link_type_id))
+                link_record.properties = props
+        for key, link_record in existing_links.items():
+            if key not in seen_links and link_record.source == "pipeline":
+                changes.link_types.add(str(link_record.link_type_id))
                 writer.add(
                     FactDraft(
                         "link",
@@ -633,11 +633,11 @@ class OntologyRuntimeService:
                         "exists",
                         False,
                         source,
-                        type_id=str(record.link_type_id),
+                        type_id=str(link_record.link_type_id),
                         present=False,
                     )
                 )
-                await self.db.delete(record)
+                await self.db.delete(link_record)
         await self.db.flush()
         await writer.flush()
         now = utc_now()
@@ -1223,12 +1223,12 @@ def _field_stats(name: str, label: str, type_: Any, values: Sequence[Any]) -> di
         buckets: list[dict[str, Any]] = []
         if high > low:
             width = (high - low) / 10
-            counts = [0] * 10
+            bin_counts = [0] * 10
             for value in numbers:
-                counts[min(9, int((value - low) / width))] += 1
+                bin_counts[min(9, int((value - low) / width))] += 1
             buckets = [
                 {"from": low + width * index, "to": low + width * (index + 1), "count": count}
-                for index, count in enumerate(counts)
+                for index, count in enumerate(bin_counts)
             ]
         return {
             **base,

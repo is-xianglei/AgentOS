@@ -126,9 +126,10 @@ class UserService:
         from workspace.service import WorkspaceService
 
         department_id = query.department_id
-        if department_id is not None:
-            if not await DepartmentService(self.db).has_department(workspace_id, department_id):
-                return []
+        if department_id is not None and not await DepartmentService(self.db).has_department(
+            workspace_id, department_id
+        ):
+            return []
 
         group_user_ids = None
         if query.group_id is not None:

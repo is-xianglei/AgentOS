@@ -82,7 +82,7 @@ class GrepInput(BaseModel):
     context_lines: int = Field(default=0, description="显示匹配行前后的上下文行数")
 
 
-class GrepTool(PydanticTool):
+class GrepTool(PydanticTool[GrepInput]):
     name = "Grep"
     description = "在会话沙箱的文件中搜索匹配的内容,支持正则表达式和递归搜索。"
     input_model = GrepInput

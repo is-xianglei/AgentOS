@@ -171,7 +171,7 @@ __all__ = [
     "get_current_platform_admin",
     "get_current_user",
     "get_current_workspace_id",
+    "get_db",
     "get_mcp_admin_service",
     "get_model_resolver",
-    "get_db",
 ]

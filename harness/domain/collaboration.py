@@ -200,8 +200,8 @@ class TeamAcceptance(BaseModel):
         if pending:
             raise AgentException.message("负责人尚未逐项验收成员交付")
         split = len(state.members)
-        changes = {"members": tuple(members[:split]), "history": tuple(members[split:])}
-        return state.model_copy(update=changes)
+        assignments = {"members": tuple(members[:split]), "history": tuple(members[split:])}
+        return state.model_copy(update=assignments)
 
     def reviews_passed(self, state: Collaboration, reports: dict[str, str | None]) -> bool:
         """逐项核对本次审查原件和负责人采纳决定。卡片摘要和其他轮次的结论不能代替原件。"""

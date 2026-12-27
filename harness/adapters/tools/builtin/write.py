@@ -17,7 +17,7 @@ class WriteInput(BaseModel):
     content: str = Field(description="要写入的内容")
 
 
-class WriteTool(PydanticTool):
+class WriteTool(PydanticTool[WriteInput]):
     name = "Write"
     description = "在会话沙箱里创建或覆盖文件,写入指定内容;上级目录不存在时自动创建。"
     input_model = WriteInput

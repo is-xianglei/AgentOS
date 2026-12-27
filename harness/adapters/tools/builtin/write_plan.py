@@ -22,7 +22,7 @@ class WritePlanInput(BaseModel):
     )
 
 
-class WritePlanTool(PydanticTool):
+class WritePlanTool(PydanticTool[WritePlanInput]):
     name = "WritePlan"
     description = (
         "创建或完整替换已持久化的 Markdown 实施计划。"

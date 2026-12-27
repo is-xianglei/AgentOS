@@ -75,13 +75,17 @@ class McpTool(Tool):
         self.ref = ref
         self.name = ref.model_name
         self.description = description
-        self.parameters = parameters
+        self._parameters = parameters
         self.policy = policy
         self.source = f"mcp:{ref.server_key}"
         self._call = call
         self._call_timeout = call_timeout
         self._max_output_chars = max_output_chars
         self._validator: Validator | None = None
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return self._parameters
 
     def route_snapshot(self) -> dict[str, Any]:
         """路由键（含 config_rev 与 schema 摘要）：审批挂起时冻结，恢复时不一致就不执行。"""

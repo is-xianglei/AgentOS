@@ -51,7 +51,7 @@ class RoleResponse(RoleSummary):
     description: str
     permission_codes: tuple[str, ...]
     member_count: int = 0
-    member_preview: list["RoleMemberPreview"] = Field(default_factory=list)
+    member_preview: list[RoleMemberPreview] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

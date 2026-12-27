@@ -369,9 +369,9 @@ class _OpenAIResponsesAdapter:
         """登记工具块并在工具开始生成时开块。"""
         item = event.get("item") or {}
         if item.get("type") == "reasoning":
-            pending = self._register_thinking(event.get("output_index"), item.get("id"))
+            thinking = self._register_thinking(event.get("output_index"), item.get("id"))
             self._remember_thinking_encrypted_content(
-                pending,
+                thinking,
                 item.get("encrypted_content"),
             )
             return []
@@ -511,17 +511,13 @@ class _OpenAIResponsesAdapter:
                     item.get("encrypted_content"),
                 )
                 reasoning = self._output_reasoning(item)
-                if reasoning:
-                    if not pending_thinking.parts:
-                        events.extend(
-                            self._on_thinking_delta(
-                                {
-                                    "output_index": output_index,
-                                    "item_id": item.get("id"),
-                                    "delta": reasoning,
-                                }
-                            )
-                        )
+                if reasoning and not pending_thinking.parts:
+                    delta = {
+                        "output_index": output_index,
+                        "item_id": item.get("id"),
+                        "delta": reasoning,
+                    }
+                    events.extend(self._on_thinking_delta(delta))
             elif item.get("type") == "message" and not self._text_parts:
                 text = self._output_text(item)
                 if text:
@@ -548,7 +544,7 @@ class _OpenAIResponsesAdapter:
             self._stop_reason = {
                 "max_output_tokens": "length",
                 "content_filter": "content_filter",
-            }.get(reason, reason or "incomplete")
+            }.get(reason or "", reason or "incomplete")
         else:
             self._stop_reason = "tool_calls" if self._tool_calls else "stop"
         # 整批工具参数解析成功后再产出调用事件，失败的批次没有可执行工具。
@@ -1192,7 +1188,6 @@ class OpenAIClient(ModelClient):
             **model_input,
             **reasoning,
             "max_output_tokens": max_tokens,
-            "stream": True,
             # AgentOS 自己保存中立历史并在下一轮回放,不依赖服务端 response state。
             "store": False,
         }
@@ -1255,7 +1250,7 @@ class OpenAIClient(ModelClient):
                 no_argument_tools.add(tool["name"])
         adapter = _OpenAIResponsesAdapter(no_argument_tools=frozenset(no_argument_tools))
         try:
-            async with await client.responses.create(**request_kwargs) as raw_stream:
+            async with await client.responses.create(stream=True, **request_kwargs) as raw_stream:
                 async for event in raw_stream:
                     event_dict = (
                         event.model_dump(mode="json", warnings=False, exclude_unset=True)

@@ -1,9 +1,11 @@
+import builtins
 from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
+from typing import cast as type_cast
 from uuid import UUID
 
-from sqlalchemy import Select, case, cast, desc, func, or_, select, true, update
+from sqlalchemy import CursorResult, Select, case, cast, desc, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -137,13 +139,13 @@ class SessionRepository:
         await self.db.refresh(session)
         return session
 
-    async def list(self) -> list[SessionRecord]:
+    async def list(self) -> builtins.list[SessionRecord]:
         stmt = select(SessionRecord).order_by(
             desc(SessionRecord.last_active_at), desc(SessionRecord.id)
         )
         return list(await self.db.scalars(stmt))
 
-    async def list_by_user(self, user_id: UUID) -> list[SessionRecord]:
+    async def list_by_user(self, user_id: UUID) -> builtins.list[SessionRecord]:
         """查询指定用户的会话列表。"""
         stmt = (
             select(SessionRecord)
@@ -156,7 +158,7 @@ class SessionRepository:
         self,
         user_id: UUID,
         workspace_id: UUID,
-    ) -> list[SessionRecord]:
+    ) -> builtins.list[SessionRecord]:
         """查询当前工作区内的用户会话。"""
         stmt = (
             select(SessionRecord)
@@ -173,9 +175,9 @@ class SessionRepository:
         user_id: UUID,
         workspace_id: UUID,
         *,
-        department_scope_ids: list[UUID],
-        group_ids: list[UUID],
-    ) -> list[tuple[SessionRecord, str | None, str | None]]:
+        department_scope_ids: builtins.list[UUID],
+        group_ids: builtins.list[UUID],
+    ) -> builtins.list[tuple[SessionRecord, str | None, str | None]]:
         """查询可读的普通会话，应用上下文挂起后仍归入应用会话。"""
         application_context = (
             select(SessionContextRecord.id)
@@ -204,9 +206,9 @@ class SessionRepository:
         application_version_ids: Collection[UUID],
         context_kind: str | None = None,
         development_target_ids: Collection[UUID] | None = None,
-        department_scope_ids: list[UUID],
-        group_ids: list[UUID],
-    ) -> list[tuple[SessionRecord, str | None, str | None, UUID, str]]:
+        department_scope_ids: builtins.list[UUID],
+        group_ids: builtins.list[UUID],
+    ) -> builtins.list[tuple[SessionRecord, str | None, str | None, UUID, str]]:
         """按当前或最后关联的应用上下文查询可读会话。"""
         latest_context = _latest_application_context()
         context_target_id = latest_context.with_only_columns(
@@ -243,7 +245,7 @@ class SessionRepository:
 
     async def list_application_development_session_ids(
         self, workspace_id: UUID, version_id: UUID
-    ) -> list[UUID]:
+    ) -> builtins.list[UUID]:
         """按最近的应用绑定归属查询指定草稿的开发会话。"""
         latest_context = _latest_application_context()
         latest_context_id = latest_context.with_only_columns(
@@ -269,8 +271,8 @@ class SessionRepository:
         self,
         user_id: UUID,
         workspace_id: UUID,
-        department_scope_ids: list[UUID],
-        group_ids: list[UUID],
+        department_scope_ids: builtins.list[UUID],
+        group_ids: builtins.list[UUID],
     ) -> Select[tuple[SessionRecord, str | None, str | None]]:
         """复用会话读权限和最近轮次查询，由调用方附加会话归属条件。"""
         # 满足任一条件即可读：本人创建、工作区/公开可见、直接共享给本人、
@@ -325,9 +327,9 @@ class SessionRepository:
         session: SessionRecord,
         *,
         visibility: str,
-        user_ids: list[UUID],
-        department_ids: list[UUID],
-        group_ids: list[UUID],
+        user_ids: builtins.list[UUID],
+        department_ids: builtins.list[UUID],
+        group_ids: builtins.list[UUID],
     ) -> SessionRecord:
         """覆盖会话共享范围，由请求或运行会话提交。"""
         session.visibility = visibility
@@ -342,13 +344,13 @@ class SessionRepository:
         """软删除单个会话:标记会话本身并级联标记其所有子表记录。"""
         await self._soft_delete_ids([session.id])
 
-    async def delete_by_ids(self, ids: list[UUID]) -> int:
+    async def delete_by_ids(self, ids: builtins.list[UUID]) -> int:
         """按 id 批量软删除会话,返回实际标记的会话行数。级联同上。"""
         if not ids:
             return 0
         return await self._soft_delete_ids(ids)
 
-    async def _soft_delete_ids(self, ids: list[UUID]) -> int:
+    async def _soft_delete_ids(self, ids: builtins.list[UUID]) -> int:
         """把给定会话及其全部子表记录标记为已删除(is_deleted / deleted_at)。
 
         子表以 session_id 关联,逐表 bulk UPDATE;已删除的行跳过,避免覆盖首次删除时间。
@@ -384,7 +386,7 @@ class SessionRepository:
             .values(is_deleted=True, deleted_at=now)
         )
         await self.db.flush()
-        return result.rowcount or 0
+        return type_cast(CursorResult[Any], result).rowcount or 0
 
     async def get_for_update(self, session_id: UUID) -> SessionRecord | None:
         # PATCH 改模型选项时锁会话行，防并发修改互相覆盖。持锁方只改普通列，用 FOR NO KEY UPDATE：
@@ -438,7 +440,7 @@ class SessionRepository:
 
     async def list_active_contexts_for_update(
         self, session_id: UUID
-    ) -> list[SessionContextRecord]:
+    ) -> builtins.list[SessionContextRecord]:
         """锁定会话内当前 active 上下文，切换时统一挂起。"""
         stmt = (
             select(SessionContextRecord)
@@ -486,7 +488,7 @@ class SessionRepository:
         await self.db.refresh(message)
         return message
 
-    async def list_messages(self, session_id: UUID) -> list[SessionMessage]:
+    async def list_messages(self, session_id: UUID) -> builtins.list[SessionMessage]:
         stmt = (
             select(SessionMessage)
             .where(SessionMessage.session_id == session_id)
@@ -521,7 +523,7 @@ class SessionRepository:
         after_message_id: UUID | None = None,
         before_message_id: UUID | None = None,
         turn_id: UUID | None = None,
-    ) -> list[SessionMessage]:
+    ) -> builtins.list[SessionMessage]:
         """按消息水位或轮次查询消息，边界均为开区间。"""
         stmt = select(SessionMessage).where(SessionMessage.session_id == session_id)
         if after_message_id is not None:
@@ -543,7 +545,7 @@ class SessionRepository:
         through_message_id: UUID,
         required_message_ids: tuple[UUID, UUID],
         limit: int,
-    ) -> list[SessionMessage]:
+    ) -> builtins.list[SessionMessage]:
         """仅从相同绑定的轮次取提取窗口，起止消息也必须满足该范围。"""
         # 起止消息可能是同一条，按去重后的数量占用名额。
         required_count = len(set(required_message_ids))
@@ -692,7 +694,7 @@ class SessionRepository:
     async def add_snapshot(
         self,
         session_id: UUID,
-        messages: list[Any],
+        messages: builtins.list[Any],
         summary: str,
         through_message_id: UUID,
         snapshot_type: str = "compact",
@@ -748,7 +750,7 @@ class SessionRepository:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def list_session_turns(self, session_id: UUID) -> list[SessionTurnRecord]:
+    async def list_session_turns(self, session_id: UUID) -> builtins.list[SessionTurnRecord]:
         """按轮次序号读取会话的全部轮次。"""
         stmt = (
             select(SessionTurnRecord)
@@ -805,7 +807,7 @@ class SessionRepository:
         turn.end_reason = end_reason
         await self.db.flush()
 
-    async def list_turn_messages(self, turn_id: UUID) -> list[SessionMessage]:
+    async def list_turn_messages(self, turn_id: UUID) -> builtins.list[SessionMessage]:
         """本回合按写入顺序的消息。"""
         stmt = (
             select(SessionMessage)
@@ -866,7 +868,7 @@ class SessionRepository:
         session_id: UUID,
         user_id: UUID,
         content: str,
-        artifact_ids: list[UUID],
+        artifact_ids: builtins.list[UUID],
         additional_context: str | None = None,
         client_input_id: str | None = None,
         application_context: dict[str, Any] | None = None,
@@ -889,7 +891,7 @@ class SessionRepository:
 
     async def claimed_turn_inputs(
         self, session_id: UUID, turn_id: UUID, user_id: UUID
-    ) -> list[SessionInputRecord]:
+    ) -> builtins.list[SessionInputRecord]:
         """同一轮次可分多批认领输入，按发言顺序保留每批的页面快照。"""
         stmt = (
             select(SessionInputRecord)
@@ -922,7 +924,9 @@ class SessionRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
-    async def input_contexts(self, message_ids: list[UUID]) -> dict[UUID, list[str]]:
+    async def input_contexts(
+        self, message_ids: builtins.list[UUID]
+    ) -> dict[UUID, builtins.list[str]]:
         """这些消息认领的输入里 UserPromptSubmit 给出的附加上下文：消息 ID → 按到达先后的附加上下文。"""
         if not message_ids:
             return {}
@@ -939,7 +943,7 @@ class SessionRepository:
             contexts.setdefault(message_id, []).append(context)
         return contexts
 
-    async def list_pending_inputs(self, session_id: UUID) -> list[SessionInputRecord]:
+    async def list_pending_inputs(self, session_id: UUID) -> builtins.list[SessionInputRecord]:
         """未消费的输入（不加锁，只读），按到达顺序。"""
         stmt = (
             select(SessionInputRecord)
@@ -951,7 +955,9 @@ class SessionRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def inputs_by_message(self, message_ids: list[UUID]) -> dict[UUID, list[tuple[UUID, str | None]]]:
+    async def inputs_by_message(
+        self, message_ids: builtins.list[UUID]
+    ) -> dict[UUID, builtins.list[tuple[UUID, str | None]]]:
         """这些消息认领的输入：消息 ID → (输入 ID, 客户端发言ID)（按到达先后）。"""
         if not message_ids:
             return {}
@@ -980,7 +986,9 @@ class SessionRepository:
         )
         return bool(await self.db.scalar(stmt))
 
-    async def lock_pending_inputs(self, session_id: UUID, limit: int) -> list[SessionInputRecord]:
+    async def lock_pending_inputs(
+        self, session_id: UUID, limit: int
+    ) -> builtins.list[SessionInputRecord]:
         """按到达顺序取未消费的输入，FOR UPDATE SKIP LOCKED。"""
         stmt = (
             select(SessionInputRecord)
@@ -997,7 +1005,7 @@ class SessionRepository:
 
     async def mark_inputs_consumed(
         self,
-        inputs: list[SessionInputRecord],
+        inputs: builtins.list[SessionInputRecord],
         turn_id: UUID,
         message_id: UUID,
     ) -> None:

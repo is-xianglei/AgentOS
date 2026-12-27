@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, text
@@ -13,7 +13,7 @@ class SessionPlanRecord(Base):
     """一次会话级 Plan Mode 生命周期。"""
 
     __tablename__ = "session_plans"
-    __table_args__: ClassVar[tuple[Any, ...]] = (
+    __table_args__: tuple[Any, ...] = (
         CheckConstraint(
             "status IN ('active', 'approved', 'cancelled')",
             name="ck_session_plans_status",

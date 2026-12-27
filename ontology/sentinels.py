@@ -149,13 +149,16 @@ def match_sentinel(
     sentinel_links = [link for link in sentinel.get("links") or [] if isinstance(link, Mapping)]
     while progress:
         progress = False
-        for link in sentinel_links:
-            source_alias, target_alias = str(link.get("from")), str(link.get("to"))
+        for sentinel_link in sentinel_links:
+            source_alias, target_alias = (
+                str(sentinel_link.get("from")),
+                str(sentinel_link.get("to")),
+            )
             forward = source_alias in resolved and target_alias not in resolved
             backward = target_alias in resolved and source_alias not in resolved
             if not forward and not backward:
                 continue
-            link_type = str(link.get("link_type_id"))
+            link_type = str(sentinel_link.get("link_type_id"))
             expanded: list[dict[str, str]] = []
             for combo in combos:
                 anchor = combo[source_alias if forward else target_alias]

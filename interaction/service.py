@@ -1,7 +1,7 @@
 """人工交互域的数据层；模块末尾是 HTTP 接口经 AsyncSession 的 read 执行的读取操作。"""
 
 import json
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -16,6 +16,7 @@ from interaction.repository import InteractionRepository
 from interaction.schemas import (
     RESPONSE_PAYLOAD_MODELS,
     AskUserQuestionRequestPayload,
+    InteractionKind,
     InteractionRequestCreate,
     PendingInteractionResponse,
 )
@@ -113,10 +114,8 @@ class InteractionService:
         if pending is None:
             return None
         suspension, requests = pending
-        return PendingInteractionResponse(
-            suspension=suspension,
-            requests=requests,
-        )
+        data = {"suspension": suspension, "requests": requests}
+        return PendingInteractionResponse.model_validate(data)
 
     async def get_request_required(
         self,
@@ -310,7 +309,7 @@ class InteractionService:
         response_payload: dict[str, Any],
     ) -> dict[str, Any]:
         """按请求类型校验响应并返回规范化后的 JSON，用于落库和幂等比对。"""
-        model_type = RESPONSE_PAYLOAD_MODELS.get(request.kind)  # type: ignore[arg-type]
+        model_type = RESPONSE_PAYLOAD_MODELS.get(cast(InteractionKind, request.kind))
         if model_type is None:
             raise AgentException.message("不支持的人工交互类型")
         try:

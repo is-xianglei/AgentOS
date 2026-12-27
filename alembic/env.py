@@ -1,17 +1,17 @@
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import create_engine, pool
 from sqlalchemy.engine import Connection
 
 import database.registry  # noqa: F401  汇总所有实体，autogenerate 依赖其副作用导入
+from alembic import context
 from core.config import settings
 from database.base import Base
 from database.migration_history import include_alembic_name, record_version_apply
 
 config = context.config
 
-database_url = settings.database_url
+database_url = settings.database_url or ""
 if not database_url:
     raise RuntimeError(
         "未配置 AGENTOS_DATABASE_URL，请在 .env 中设置 PostgreSQL 连接地址"

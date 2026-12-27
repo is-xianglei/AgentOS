@@ -83,14 +83,14 @@ class WorkspaceService:
             link_samples = await self.ontologies.repo.trial_links_sample(
                 trial.id, TRIAL_SAMPLE_PER_TYPE
             )
-            for item in link_samples:
+            for link_sample in link_samples:
                 link_instances.append(
                     {
-                        "id": item.link_key,
-                        "link_type_id": str(item.link_type_id),
-                        "source_object_id": item.source_instance_key,
-                        "target_object_id": item.target_instance_key,
-                        "properties": dict(item.properties or {}),
+                        "id": link_sample.link_key,
+                        "link_type_id": str(link_sample.link_type_id),
+                        "source_object_id": link_sample.source_instance_key,
+                        "target_object_id": link_sample.target_instance_key,
+                        "properties": dict(link_sample.properties or {}),
                         "created_at": stamp,
                     }
                 )

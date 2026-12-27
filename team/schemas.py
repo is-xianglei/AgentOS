@@ -123,7 +123,6 @@ class SubAgentRunResponse(BaseModel):
     model_config = {"from_attributes": True}
 
     @computed_field(description="子运行标识，与事件流里的子运行标识同一格式")
-    @property
     def sub_run_id(self) -> str:
         """格式只在 core.events.subagent_run_key 定义一处，流与 REST 共用。"""
         return subagent_run_key(self.id)

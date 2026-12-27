@@ -65,7 +65,7 @@ def _read_block(lines: Iterator[str]) -> str:
     opening = _next_heading(lines)
     if not opening.startswith("```") or "`" in opening[3:]:
         return ""
-    content = []
+    content: list[str] = []
     for line in lines:
         if line.strip() == "```":
             return "\n".join(content)

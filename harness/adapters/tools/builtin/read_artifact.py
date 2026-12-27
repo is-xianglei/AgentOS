@@ -42,13 +42,13 @@ class ReadArtifactInput(BaseModel):
     slide: int | None = Field(default=None, ge=1, description="PPT 页码，从 1 开始")
 
     @model_validator(mode="after")
-    def validate_scope(self) -> "ReadArtifactInput":
+    def validate_scope(self) -> ReadArtifactInput:
         if self.sheet is not None and self.slide is not None:
             raise ValueError("sheet 与 slide 不能同时传入")
         return self
 
 
-class ReadArtifactTool(PydanticTool):
+class ReadArtifactTool(PydanticTool[ReadArtifactInput]):
     name = "read_artifact"
     description = (
         "按需读取已上传附件。普通文档用 offset 和 limit。"

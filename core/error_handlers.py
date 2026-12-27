@@ -15,7 +15,9 @@ from fastapi.responses import JSONResponse
 from core.errors import AgentException, DatabaseTimeoutError, error_payload
 
 
-async def agent_error_handler(request: Request, exc: AgentException) -> JSONResponse:
+async def agent_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, AgentException):
+        raise exc
     payload = error_payload(request, exc.message, exc.details, exc.error_code)
     return JSONResponse(
         status_code=exc.status_code,
@@ -23,8 +25,10 @@ async def agent_error_handler(request: Request, exc: AgentException) -> JSONResp
     )
 
 
-async def database_timeout_handler(request: Request, exc: DatabaseTimeoutError) -> JSONResponse:
+async def database_timeout_handler(request: Request, exc: Exception) -> JSONResponse:
     """数据库时限或锁冲突：事务已回滚，返回 503 与可展示的中文消息，详情只有原因。"""
+    if not isinstance(exc, DatabaseTimeoutError):
+        raise exc
     return JSONResponse(
         status_code=exc.status_code,
         content=error_payload(
@@ -36,7 +40,9 @@ async def database_timeout_handler(request: Request, exc: DatabaseTimeoutError) 
     )
 
 
-async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+async def validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, RequestValidationError):
+        raise exc
     # 模型服务等请求携带密钥；校验失败不应把原始字段或整个请求体回显给客户端，
     # 故去掉每条错误里回显原始输入的 input 字段。
     errors: list[dict[str, Any]] = []

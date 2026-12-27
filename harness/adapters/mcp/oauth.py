@@ -478,10 +478,10 @@ class McpOAuth:
         """配置变更或删除后：这个 server 的 token 缓存、发现结果与快照摘要全部作废。"""
         for key in [k for k in self._cells if k[0] == server_id]:
             self._cells.pop(key).forget()
-        for key in [k for k in self._discoveries if k[0] == server_id]:
-            del self._discoveries[key]
-        for key in [k for k in self._snapshots if k[0] == server_id]:
-            del self._snapshots[key]
+        for server_key in [k for k in self._discoveries if k[0] == server_id]:
+            del self._discoveries[server_key]
+        for server_key in [k for k in self._snapshots if k[0] == server_id]:
+            del self._snapshots[server_key]
 
     async def _discover(self, http: httpx2.AsyncClient, config: McpServerConfig) -> OAuthDiscovery:
         """发现结果按 (server_id, config_rev) 缓存 5 分钟；授权前半程总是重新发现（见 begin）。"""
@@ -840,7 +840,7 @@ class TokenCell:
         self._token = token
         self._loaded = True
 
-    async def current(self) -> McpOAuthToken | None:
+    async def current(self) -> McpOAuthToken:
         """当前 token：缓存里没有才读库；过期先刷新。失败抛 McpAuthRequired。"""
         async with self._lock:
             if not self._loaded:

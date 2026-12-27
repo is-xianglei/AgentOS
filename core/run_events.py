@@ -18,7 +18,7 @@ from typing import Any, Protocol
 
 from core.config import settings
 from core.errors import AgentException
-from core.redis_client import RedisClients, build_redis_clients
+from core.redis_client import RedisClients, build_redis_clients, stream_groups
 from core.storage_names import (
     RUN_EVENTS,
     RUN_PROJECTION,
@@ -146,7 +146,7 @@ class RedisRunEventStore:
                 maxlen=self.maxlen,
                 approximate=True,
             )
-            if key is not None:
+            if key is not None and projection is not None:
                 pipe.hset(key, mapping={"state": projection})
             results = await pipe.execute()
         return str(results[0])
@@ -177,7 +177,7 @@ class RedisRunEventStore:
             block=timeout_ms,
         )
         # 只读了一个 key,结果最多一组 [key, entries];超时返回空,循环体不执行。
-        for _key, entries in result or ():
+        for _key, entries in stream_groups(result):
             return _decode(entries)
         return []
 

@@ -2,10 +2,10 @@
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Select, Update, func, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, Select, Update, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mcp_server.models import (
@@ -52,7 +52,7 @@ class McpServerRepository:
         offset: int,
     ) -> tuple[list[McpServerRecord], int]:
         """共享 server（按需排除停用的）加上 user_id 本人的私有 server，私有在后、各自按 key 排序。"""
-        shared = McpServerRecord.owner_user_id.is_(None)
+        shared: ColumnElement[bool] = McpServerRecord.owner_user_id.is_(None)
         if not include_disabled_shared:
             shared = shared & McpServerRecord.is_enabled.is_(True)
         stmt = self._in_workspace(workspace_id).where(
@@ -334,7 +334,7 @@ class McpServerRepository:
     async def _applied(self, stmt: Update) -> bool:
         """执行单行条件更新，返回是否命中。条件里有数据库时钟，不回写会话里已加载的实例。"""
         result = await self.db.execute(stmt.execution_options(synchronize_session=False))
-        return int(result.rowcount or 0) == 1
+        return int(cast(CursorResult[Any], result).rowcount or 0) == 1
 
     async def list_oauth_tokens(
         self,
@@ -358,7 +358,7 @@ class McpServerRepository:
         if user_id is not None:
             stmt = stmt.where(McpOAuthTokenRecord.user_id == user_id)
         result = await self.db.execute(stmt.values(is_deleted=True, deleted_at=datetime.now(UTC)))
-        return int(result.rowcount or 0)
+        return int(cast(CursorResult[Any], result).rowcount or 0)
 
     async def get_by_id_for_update(
         self,

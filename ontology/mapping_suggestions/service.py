@@ -7,12 +7,12 @@ import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid7
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.errors import AgentException
+from core.errors import AgentException, safe_exception_info
 from dataset import actions as dataset_actions
 from dataset.service import DatasetService
 from harness.app.ports import ModelCallError, ModelResolver, ResolvedModel
@@ -289,7 +289,7 @@ class MappingSuggestionService:
                 )
                 knowledge_hits += hits
                 suggestions.append(suggestion)
-            except Exception as exc:
+            except Exception:
                 logger.exception(
                     "生成数据集映射建议失败，数据集 ID=%s",
                     dataset_id,
@@ -352,7 +352,12 @@ class MappingSuggestionService:
                 schema = await dataset_actions.dataset_schema(
                     self.db, workspace_id, change.dataset_id
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "读取数据集结构失败，跳过本次绑定",
+                    extra={"dataset_id": str(change.dataset_id)},
+                    exc_info=safe_exception_info(exc),
+                )
                 skipped.append(
                     {"dataset_id": str(change.dataset_id), "reason": "读取数据集 Schema 失败"}
                 )
@@ -365,17 +370,18 @@ class MappingSuggestionService:
             }
             mapping = mapping_by_dataset.get(str(change.dataset_id))
             target_changed = False
-            if mapping is not None and str(mapping.get("target_object_type_id")) != str(
-                change.object_type_id
+            if (
+                mapping is not None
+                and str(mapping.get("target_object_type_id")) != str(change.object_type_id)
+                and not payload.overwrite
             ):
-                if not payload.overwrite:
-                    conflicts.append(
-                        {
-                            "dataset_id": str(change.dataset_id),
-                            "reason": "数据集已经绑定其他对象实体",
-                        }
-                    )
-                    continue
+                conflicts.append(
+                    {
+                        "dataset_id": str(change.dataset_id),
+                        "reason": "数据集已经绑定其他对象实体",
+                    }
+                )
+                continue
 
             field_mapping = dict(mapping.get("field_mapping") or {}) if mapping else {}
             proposed_columns: set[str] = set()
@@ -523,6 +529,7 @@ class MappingSuggestionService:
         except Exception as exc:
             logger.warning(
                 "映射建议模型不可用，降级到规则匹配",
+                exc_info=safe_exception_info(exc),
                 extra={"error_type": type(exc).__name__},
             )
             return _ModelState(None)
@@ -599,7 +606,7 @@ class MappingSuggestionService:
                         ),
                         property_name=property_name,
                     )
-        except Exception as exc:
+        except Exception:
             logger.exception(
                 "回流映射知识失败，继续生成建议",
                 extra={"workspace_id": str(workspace_id)},
@@ -621,6 +628,7 @@ class MappingSuggestionService:
         except Exception as exc:
             logger.warning(
                 "读取映射知识失败，继续使用规则建议",
+                exc_info=safe_exception_info(exc),
                 extra={"error_type": type(exc).__name__},
             )
             return {str(column.get("name")): () for column in columns}
@@ -704,6 +712,8 @@ class MappingSuggestionService:
             for record in records[:2]
         ][:24]
         existing_object = _mapping_target_object(existing, objects)
+        candidate: ObjectInventory | None
+        pairing_verdict: Literal["match", "unsure"]
         if existing_object is not None:
             candidate = existing_object
             pairing_verdict = "match"
@@ -842,6 +852,7 @@ class MappingSuggestionService:
                 rule_candidates.append((column, best_property, best_score))
 
         used_properties = {item.property for item in field_mappings}
+        verdict: Literal["match", "unsure"]
         for column, property_, score in rule_candidates:
             if str(property_.get("name")) in used_properties:
                 continue

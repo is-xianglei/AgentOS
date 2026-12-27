@@ -127,14 +127,15 @@ async def send_registration_invitation(
     html_body = render_registration_invitation_html(
         invitation_url, expires_utc, greeting=greeting
     )
-    message = MessageSchema(
-        recipients=[email],
-        subject="你受邀注册 Hyperreal",
-        body=plain_body,
-        alternative_body=html_body,
-        subtype=MessageType.plain,
-        multipart_subtype=MultipartSubtypeEnum.alternative,
-    )
+    message_data = {
+        "recipients": [email],
+        "subject": "你受邀注册 Hyperreal",
+        "body": plain_body,
+        "alternative_body": html_body,
+        "subtype": MessageType.plain,
+        "multipart_subtype": MultipartSubtypeEnum.alternative,
+    }
+    message = MessageSchema.model_validate(message_data)
 
     await db.commit()
     email_status: Literal["sent", "failed"] = "sent"

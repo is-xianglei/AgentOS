@@ -737,10 +737,12 @@ class OntologyService:
         self, workspace_id: UUID, actor_user_id: UUID, package: Mapping[str, Any]
     ) -> tuple[OntologyRecord, OntologyVersionRecord]:
         errors: list[dict[str, str]] = []
-        meta = package.get("ontology") if isinstance(package.get("ontology"), Mapping) else {}
-        structure = (
-            package.get("structure") if isinstance(package.get("structure"), Mapping) else {}
-        )
+        meta = package.get("ontology")
+        if not isinstance(meta, Mapping):
+            meta = {}
+        structure = package.get("structure")
+        if not isinstance(structure, Mapping):
+            structure = {}
         if package.get("format") != "ontology-structure":
             errors.append(
                 {

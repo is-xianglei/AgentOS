@@ -15,8 +15,8 @@ from skill.schemas import (
     SkillDetailResponse,
     SkillEnabledRequest,
     SkillResponse,
-    SkillUploadResult,
     SkillUpdateRequest,
+    SkillUploadResult,
     SkillValidateResult,
 )
 
@@ -203,7 +203,7 @@ async def update_skill(
         current_user.id,
         **fields,
     )
-    if "is_enabled" in payload.model_fields_set:
+    if payload.is_enabled is not None:
         skill = await skill_scripts.set_skill_enabled(
             db,
             workspace_id,

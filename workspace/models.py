@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, text
@@ -19,10 +19,10 @@ if TYPE_CHECKING:
 
 class WorkspaceRecord(Base):
     __tablename__ = "workspaces"
-    __table_args__: ClassVar[dict[str, str]] = {
+    __table_args__ = ({
         "schema": "organization",
         "comment": "工作区表（个人/团队/企业）",
-    }
+    },)
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="工作区ID")
     name: Mapped[str] = mapped_column(

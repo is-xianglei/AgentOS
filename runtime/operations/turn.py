@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +11,11 @@ from core.events import MAIN, BusEvent, InteractionInfo, RuntimeEvent, StreamEve
 from core.wake import WakeHint
 from harness.app.memory_port import MemoryProvider
 from harness.domain.memory import MemoryWriteTicket, TurnRef
-from interaction.schemas import AskUserQuestionRequestPayload, InteractionRequestCreate
+from interaction.schemas import (
+    AskUserQuestionRequestPayload,
+    InteractionKind,
+    InteractionRequestCreate,
+)
 from interaction.service import InteractionService
 from plan.service import PlanService
 from runtime.operations.calls import RunCall
@@ -29,7 +33,7 @@ class SuspendedInteraction:
     session_id: UUID
     suspension_id: UUID
     request_id: UUID
-    kind: str
+    kind: InteractionKind
     request_payload: dict[str, Any]
     schema_version: int
     tool_use_id: str
@@ -60,7 +64,7 @@ class SuspendRequest:
     session_id: UUID
     turn_id: UUID
     call: RunCall
-    kind: str
+    kind: InteractionKind
     continuation: dict[str, Any]
     approval_reason: str
     approval_source: str | None
@@ -226,7 +230,7 @@ async def suspend_turn(db: AsyncSession, request: SuspendRequest) -> SuspendedIn
         session_id=request.session_id,
         suspension_id=suspension.id,
         request_id=created.id,
-        kind=created.kind,
+        kind=cast(InteractionKind, created.kind),
         request_payload=dict(created.request_payload),
         schema_version=created.schema_version,
         tool_use_id=target.id,

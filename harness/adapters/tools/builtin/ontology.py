@@ -62,7 +62,7 @@ class OntologyListInput(BaseModel):
     )
 
 
-class OntologyListTool(PydanticTool):
+class OntologyListTool(PydanticTool[OntologyListInput]):
     name = "OntologyList"
     description = (
         "按名称定位工作区本体，最多返回 100 个候选。核对名称、领域、ID 和 current_release_id。"
@@ -155,7 +155,7 @@ class OntologyDescribeInput(BaseModel):
     ontology_id: UUID = Field(description="本体ID")
 
 
-class OntologyDescribeTool(PydanticTool):
+class OntologyDescribeTool(PydanticTool[OntologyDescribeInput]):
     name = "OntologyDescribe"
     description = (
         "查看当前发布的结构，未发布时返回最新草稿。核对对象类型、属性、关系方向和动作签名，"
@@ -212,7 +212,7 @@ class OntologyQueryInput(BaseModel):
     limit: int = Field(default=20, ge=1, le=_MAX_ROWS, description="首批实例上限，不影响 total")
 
 
-class OntologyQueryTool(PydanticTool):
+class OntologyQueryTool(PydanticTool[OntologyQueryInput]):
     name = "OntologyQuery"
     description = (
         "查询当前发布的实例。传 instance_id 直接取详情与一跳关联，忽略列表筛选。"
@@ -278,7 +278,7 @@ class OntologyRunActionInput(BaseModel):
     )
 
 
-class OntologyRunActionTool(PydanticTool):
+class OntologyRunActionTool(PydanticTool[OntologyRunActionInput]):
     name = "OntologyRunAction"
     description = (
         "在本体当前发布上提交动作。查询时按可用工具选用 OntologyQuery 查数据或 OntologyDescribe 查定义。"
@@ -344,7 +344,7 @@ class OntologySentinelInput(BaseModel):
     muted: bool = Field(default=True, description="启用时是否先以影子模式运行（只记录不执行）")
 
 
-class OntologySentinelTool(PydanticTool):
+class OntologySentinelTool(PydanticTool[OntologySentinelInput]):
     name = "OntologySentinel"
     description = (
         "维护绑定当前发布的动态哨兵，不进版本快照。查询用 list，试跑用 trial，"
@@ -420,7 +420,7 @@ class OntologySemanticWriteInput(BaseModel):
     )
 
 
-class OntologySemanticWriteTool(PydanticTool):
+class OntologySemanticWriteTool(PydanticTool[OntologySemanticWriteInput]):
     name = "OntologySemanticWrite"
     description = (
         "仅在用户要求保存时，将业务文档和可选画布写入指定本体草稿的语义层。"

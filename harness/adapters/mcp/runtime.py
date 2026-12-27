@@ -8,6 +8,7 @@ OAuth server 的连接挂 McpTokenAuth，token 缓存与刷新归 McpOAuth（oau
 """
 
 
+import builtins
 import hashlib
 import logging
 import time
@@ -76,7 +77,7 @@ class _CappedTtlStore(InMemoryResponseCacheStore):
         await super().clear()
         self._written.clear()
 
-    async def evict_arms(self, arm_ids: set[str]) -> int:
+    async def evict_arms(self, arm_ids: builtins.set[str]) -> int:
         """删掉属于这些缓存臂（即这些 target_id）的全部条目，不分授权分区与协议版本；返回条数。"""
         doomed = [key for key in self._written if any(arm in key.partition for arm in arm_ids)]
         for key in doomed:

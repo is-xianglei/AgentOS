@@ -560,6 +560,7 @@ class SubAgentRunner:
         数据库端点有自己的模型名，不再用 spec 的 .env 模型名覆盖。
         """
         if self._llm_injected:
+            assert self.llm is not None
             return self._override_model(ResolvedModel.from_client(self.llm).settings, spec)
         provider_id = None
         effort = None
@@ -902,6 +903,8 @@ class SubAgentRunner:
 
     def _model_step(self, assembler: TurnEventAssembler) -> AgentStep:
         """每轮调模型的单步执行器：中立事件经装配器补齐归属与 index 后发到父 bus。"""
+        if self.llm is None:
+            raise AgentException.message("子代理模型尚未解析")
         return AgentStep(self.llm, assembler, self._emit_event)
 
     async def _commit_member_batch(self) -> None:

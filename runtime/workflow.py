@@ -373,7 +373,7 @@ class BaseOrchestrator(Orchestrator):
                 "phase": phase.value,
                 "status": status.value,
             }
-            event_agent_id = config.agent_id
+            event_agent_id: UUID | None = config.agent_id
             member_name = config.name
         else:
             event_agent_id = agent_id

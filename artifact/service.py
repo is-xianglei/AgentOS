@@ -170,10 +170,10 @@ class ArtifactService:
                 content_type.startswith("image/")
                 and reference.size > MAX_MODEL_IMAGE_BYTES
             ):
-                details = {"artifact_id": reference.id, "max_bytes": MAX_MODEL_IMAGE_BYTES}
+                image_details = {"artifact_id": reference.id, "max_bytes": MAX_MODEL_IMAGE_BYTES}
                 raise AgentException.message(
                     "图片超过模型单张图片大小上限，请压缩后重新上传",
-                    details,
+                    image_details,
                 )
         return resolved_references
 

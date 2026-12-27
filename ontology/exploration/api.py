@@ -6,7 +6,7 @@ REST 只读画布与账本；画布的所有修改走 Agent 工具。创建会�
 
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.responses import ApiResponse, ok
@@ -65,7 +65,7 @@ async def list_exploration_sessions(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
-    draft_version_id: UUID | None = Query(default=None),
+    draft_version_id: UUID | None = None,
     *, db: DatabaseSession,
 ):
     data = await exploration_scripts.list_sessions(

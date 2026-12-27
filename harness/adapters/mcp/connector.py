@@ -57,7 +57,10 @@ class McpConnector(McpServerConnector):
         validate_server_key(config.server_key)
         # 先做地址校验：地址不合法直接抛给调用方，不当作 server 不可用。
         await self._runtime.http.check(config)
-        context = {"mcp_server_id": config.server_id, "mcp_server_key": config.server_key}
+        context: dict[str, object] = {
+            "mcp_server_id": config.server_id,
+            "mcp_server_key": config.server_key,
+        }
         if config.auth_type is McpAuthType.OAUTH:
             return await self._probe_oauth(config, context)
         try:

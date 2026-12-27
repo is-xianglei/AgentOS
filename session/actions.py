@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import safe_exception_info
 from harness.app.compaction import ContextCompaction
 from harness.app.ports import ModelResolver
 from harness.domain.context import Context
@@ -89,6 +90,7 @@ async def compact_session(
         await db.rollback()
         logger.warning(
             "压缩已完成，上下文估算暂不可用",
+            exc_info=safe_exception_info(exc),
             extra={"session_id": session_id, "error_type": type(exc).__name__},
         )
     return SessionCompactResponse(

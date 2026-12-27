@@ -1,4 +1,3 @@
-from typing import ClassVar
 from uuid import UUID
 
 from sqlalchemy import ForeignKey, String, Text
@@ -10,7 +9,7 @@ from database.base import Base, UUIDPrimaryKey, json_type
 
 class TaskRecord(Base):
     __tablename__ = "tasks"
-    __table_args__: ClassVar[dict[str, str]] = {"schema": "runtime", "comment": "会话任务记录"}
+    __table_args__ = ({"schema": "runtime", "comment": "会话任务记录"},)
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="任务ID")
     session_id: Mapped[UUID] = mapped_column(

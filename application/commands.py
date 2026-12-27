@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field
 from redis.exceptions import RedisError, WatchError
+from redis.typing import EncodableT, FieldT
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.errors import AgentException
 from core.event_bus import RunBus
 from core.events import RuntimeEvent
-from core.redis_client import RedisClients, build_redis_clients
+from core.redis_client import RedisClients, StreamEntries, build_redis_clients, stream_groups
 from core.responses import ApiResponse, ok
 from core.storage_names import APPLICATION_UI_COMMAND, APPLICATION_UI_STATE, redis_prefix
 from session.service import ApplicationInputView, SessionService
@@ -95,7 +96,7 @@ async def send_ui_command(
                 raise AgentException.message("请等待上一条页面命令返回", status_code=409)
             expires_at = now + timedelta(milliseconds=COMMAND_TIMEOUT_MS)
             expected = int(state.get("state_version", page.state_version))
-            ticket = {
+            ticket: dict[FieldT, EncodableT] = {
                 "workspace_id": str(access.workspace_id),
                 "user_id": str(access.user_id),
                 "application_id": str(access.application_id),
@@ -139,7 +140,7 @@ async def send_ui_command(
             error_code="application_command_timeout",
             status_code=504,
         )
-    _, entries = rows[0]
+    _, entries = stream_groups(rows)[0]
     return CommandResult.model_validate_json(entries[0][1]["result"])
 
 
@@ -156,7 +157,7 @@ async def _record_result(
         while True:
             try:
                 await pipe.watch(key)
-                rows = await pipe.xrange(key, count=2)
+                rows = cast(StreamEntries, await pipe.xrange(key, count=2))
                 if not rows:
                     raise AgentException.message("页面命令不存在或已过期", status_code=404)
                 ticket = rows[0][1]

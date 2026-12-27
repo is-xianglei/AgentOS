@@ -2,7 +2,7 @@
 
 import json
 from datetime import UTC, date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -134,8 +134,8 @@ async def runtime_summary(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    start: date = Query(),
-    end: date = Query(),
+    start: date,
+    end: date,
     *, db: DatabaseSession,
 ):
     data = await cached(
@@ -303,7 +303,7 @@ async def instance_as_of(
     instance_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    t: datetime = Query(description="回放时刻，ISO 8601；不带时区按 UTC"),
+    t: Annotated[datetime, Query(description="回放时刻，ISO 8601；不带时区按 UTC")],
     *, db: DatabaseSession,
 ):
     cutoff = t if t.tzinfo is not None else t.replace(tzinfo=UTC)
@@ -377,7 +377,7 @@ async def pending_actions(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: UUID | None = Query(default=None),
+    release_id: UUID | None = None,
     *, db: DatabaseSession,
 ):
     data = await cached(
@@ -396,7 +396,7 @@ async def autonomy(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: UUID | None = Query(default=None),
+    release_id: UUID | None = None,
     *, db: DatabaseSession,
 ):
     return ok(
@@ -412,7 +412,7 @@ async def sentinels(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: UUID | None = Query(default=None),
+    release_id: UUID | None = None,
     *, db: DatabaseSession,
 ):
     return ok(
@@ -450,7 +450,7 @@ async def sentinel_notifications(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: UUID | None = Query(default=None),
+    release_id: UUID | None = None,
     include_history: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=500),
     *, db: DatabaseSession,
@@ -478,7 +478,9 @@ async def sentinel_cdc_status(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: UUID | None = Query(default=None, description="当前页面的发布ID，已变更时返回409"),
+    release_id: Annotated[
+        UUID | None, Query(description="当前页面的发布ID，已变更时返回409")
+    ] = None,
 ) -> dict[str, Any]:
     data = await runtime_actions.cdc_status(db, workspace_id, ontology_id, release_id)
     return ok(data, request)
@@ -551,7 +553,7 @@ async def sentinel_firings(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: UUID | None = Query(default=None),
+    release_id: UUID | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     *, db: DatabaseSession,
 ):
@@ -572,7 +574,7 @@ async def recent_facts(
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=30, ge=1, le=200),
     kind: str | None = Query(default=None, max_length=16),
-    release_id: UUID | None = Query(default=None),
+    release_id: UUID | None = None,
     *, db: DatabaseSession,
 ):
     data = await governance_scripts.read_recent_facts(
@@ -593,9 +595,9 @@ async def action_logs(
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=500),
     offset: int | None = Query(default=None, ge=0, le=2**63 - 1),
-    release_id: UUID | None = Query(default=None),
-    action_id: UUID | None = Query(default=None),
-    status: ActionLogStatus | None = Query(default=None),
+    release_id: UUID | None = None,
+    action_id: UUID | None = None,
+    status: ActionLogStatus | None = None,
     *, db: DatabaseSession,
 ):
     return ok(
@@ -898,8 +900,11 @@ async def network_instance(
     instance_id: str,
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    release_id: UUID | None = Query(default=None, description="建图时所用发布；不是当前发布时 409"),
-    *, db: DatabaseSession,
+    release_id: Annotated[
+        UUID | None, Query(description="建图时所用发布；不是当前发布时 409")
+    ] = None,
+    *,
+    db: DatabaseSession,
 ):
     return ok(
         await network_scripts.read_instance_detail(

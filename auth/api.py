@@ -1,9 +1,10 @@
+from typing import Any
+
 from fastapi import APIRouter, Request, Response, status
 
 from api.deps import CurrentUser, DatabaseSession
 from auth import service as auth_scripts
 from auth.actions import TokenPair, issue_tokens, read_refresh_token
-from auth.service import SignedInUser
 from auth.schemas import (
     AuthResponse,
     LoginRequest,
@@ -11,6 +12,7 @@ from auth.schemas import (
     SwitchWorkspaceRequest,
     TokenResponse,
 )
+from auth.service import SignedInUser
 from core.config import settings
 from core.errors import AgentException
 from core.responses import ApiResponse, ok
@@ -142,7 +144,7 @@ async def logout(
     response: Response,
     *,
     db: DatabaseSession,
-) -> ApiResponse[dict[str, str]]:
+) -> dict[str, Any]:
     """撤销当前 Refresh Token 会话并清除浏览器 Cookie。"""
     refresh_token = request.cookies.get(settings.jwt_refresh_cookie_name)
     if refresh_token:

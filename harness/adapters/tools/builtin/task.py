@@ -40,7 +40,7 @@ class TaskCreateInput(BaseModel):
     )
 
 
-class TaskCreateTool(PydanticTool):
+class TaskCreateTool(PydanticTool[TaskCreateInput]):
     name = "TaskCreate"
     description = "在当前会话中创建一个新任务,返回该任务的详细信息。"
     input_model = TaskCreateInput
@@ -72,7 +72,7 @@ class TaskGetInput(BaseModel):
     id: UUID = Field(description="要查询的任务ID(必填)")
 
 
-class TaskGetTool(PydanticTool):
+class TaskGetTool(PydanticTool[TaskGetInput]):
     name = "TaskGet"
     description = "按任务ID查询当前会话中某个任务的详细信息;任务不存在时返回提示。"
     input_model = TaskGetInput
@@ -127,7 +127,7 @@ class TaskUpdateInput(BaseModel):
         return self
 
 
-class TaskUpdateTool(PydanticTool):
+class TaskUpdateTool(PydanticTool[TaskUpdateInput]):
     name = "TaskUpdate"
     description = "更新当前会话中某个任务的字段、状态或阻塞关系,返回更新后的任务详情。"
     input_model = TaskUpdateInput
@@ -165,7 +165,7 @@ class TaskListInput(BaseModel):
     """TaskList 无需任何入参。"""
 
 
-class TaskListTool(PydanticTool):
+class TaskListTool(PydanticTool[TaskListInput]):
     name = "TaskList"
     description = "列出当前会话中的所有任务,以带状态标记的文本形式返回。"
     input_model = TaskListInput

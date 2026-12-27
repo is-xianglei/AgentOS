@@ -25,7 +25,7 @@ class EditInput(BaseModel):
     replace_all: bool = Field(default=False, description="是否替换所有匹配项")
 
 
-class EditTool(PydanticTool, Reconcilable):
+class EditTool(PydanticTool[EditInput], Reconcilable):
     name = "Edit"
     description = (
         "精确字符串替换编辑会话沙箱里的文件。old_string 必须在文件中完全匹配且唯一(或 replace_all=true)。"

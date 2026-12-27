@@ -384,10 +384,14 @@ class Tool(ABC):
 
     name: str
     description: str
-    parameters: dict[str, Any]
     policy: ToolPolicy
     # 工具来源：None 表示内置工具；作用域工具（如 MCP）为 "mcp:{server_key}"。
     source: str | None = None
+
+    @property
+    @abstractmethod
+    def parameters(self) -> dict[str, Any]:
+        """返回发给模型的参数 JSON Schema。"""
 
     def to_spec(self) -> ToolSpec:
         """产出中立工具描述；编码成各家 SDK 形状由对应客户端内部完成。"""
@@ -415,14 +419,14 @@ class Tool(ABC):
         """执行工具；参数不合法时把错误文本作为结果返回，让模型修正参数后重试。"""
 
 
-class PydanticTool(Tool):
+class PydanticTool[InputT: BaseModel](Tool):
     """会和外部世界打交道的内置工具，比如跑命令、读写文件、调服务。
 
     执行时不占数据库事务，等待外部操作时不会占着数据库连接。
     子类只需要实现 ``run`` 方法，参数已经校验好了再传进来。
     """
 
-    input_model: type[BaseModel]
+    input_model: type[InputT]
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -438,7 +442,7 @@ class PydanticTool(Tool):
             ) from exc
         return value.model_dump(mode="json", by_alias=True, exclude_none=True)
 
-    def parse_arguments(self, arguments: dict[str, Any]) -> BaseModel | str:
+    def parse_arguments(self, arguments: dict[str, Any]) -> InputT | str:
         """校验入参；不合法时返回回给模型的错误文本，让它修正参数后重试，不抛异常。"""
         try:
             return self.input_model.model_validate(arguments)
@@ -453,7 +457,7 @@ class PydanticTool(Tool):
         return ToolOutput.ok(await self.run(args, ctx))
 
     @abstractmethod
-    async def run(self, args: BaseModel, ctx: ToolContext) -> str:
+    async def run(self, args: InputT, ctx: ToolContext) -> str:
         pass
 
 

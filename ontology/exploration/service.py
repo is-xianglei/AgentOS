@@ -1018,8 +1018,8 @@ async def session_document(
 
 
 def _draft_summary(
-    record: "OntologyExplorationDraftRecord", stale: bool
-) -> "ExplorationDraftSummary":
+    record: OntologyExplorationDraftRecord, stale: bool
+) -> ExplorationDraftSummary:
     return ExplorationDraftSummary(
         id=record.id,
         context_id=record.context_id,
@@ -1038,8 +1038,8 @@ def _draft_summary(
 
 
 def _draft_item(
-    record: "OntologyExplorationDraftRecord", stale: bool
-) -> "ExplorationDraftItem":
+    record: OntologyExplorationDraftRecord, stale: bool
+) -> ExplorationDraftItem:
     return ExplorationDraftItem(
         **_draft_summary(record, stale).model_dump(),
         snapshot=snap.normalize_snapshot(record.snapshot),
@@ -1051,14 +1051,14 @@ def _draft_item(
 
 
 def _draft_stale(
-    record: "OntologyExplorationDraftRecord", canvas: Mapping[str, Any]
+    record: OntologyExplorationDraftRecord, canvas: Mapping[str, Any]
 ) -> bool:
     return record.canvas_fingerprint != canvas_ops.canvas_fingerprint(canvas)
 
 
 async def _require_current_document(
     db: AsyncSession, context_id: UUID, document_id: UUID | None
-) -> "OntologyExplorationDocumentRecord":
+) -> OntologyExplorationDocumentRecord:
     if document_id is not None:
         record = (await db.scalars(
             select(OntologyExplorationDocumentRecord).where(
@@ -1092,12 +1092,12 @@ async def _require_current_document(
 
 async def generate_draft(
     db: AsyncSession,
-    context: "SessionContextRecord",
+    context: SessionContextRecord,
     user_id: UUID,
     document_id: UUID | None = None,
     *,
     workspace_id: UUID,
-) -> "ExplorationDraftItem":
+) -> ExplorationDraftItem:
     """把画布转换为草稿留档；旧 pending 一律转 discarded。"""
     await db.refresh(context, with_for_update={"key_share": True})
     state = _state(context)
@@ -1182,8 +1182,8 @@ async def generate_draft(
 
 
 async def list_drafts(
-    db: AsyncSession, context: "SessionContextRecord"
-) -> list["ExplorationDraftSummary"]:
+    db: AsyncSession, context: SessionContextRecord
+) -> list[ExplorationDraftSummary]:
     state = _state(context)
     canvas = canvas_ops.normalize_canvas(state.canvas)
     stmt = (
@@ -1200,8 +1200,8 @@ async def list_drafts(
 
 
 async def draft_detail(
-    db: AsyncSession, context: "SessionContextRecord", draft_id: UUID
-) -> "ExplorationDraftItem":
+    db: AsyncSession, context: SessionContextRecord, draft_id: UUID
+) -> ExplorationDraftItem:
     record = (await db.scalars(
         select(OntologyExplorationDraftRecord).where(
             OntologyExplorationDraftRecord.id == draft_id,
@@ -1219,12 +1219,12 @@ async def draft_detail(
 
 async def apply_draft(
     db: AsyncSession,
-    context: "SessionContextRecord",
+    context: SessionContextRecord,
     user_id: UUID,
     workspace_id: UUID,
     draft_id: UUID,
     selected_ids: list[str] | None = None,
-) -> "ExplorationDraftItem":
+) -> ExplorationDraftItem:
     """复检所选草稿元素后，在同一事务保存版本结构与完整业务语义。"""
     from ontology.workspace import WorkspaceService
 
@@ -1329,7 +1329,7 @@ async def _draft_context(
     user_id: UUID,
     ontology_id: UUID,
     session_id: UUID,
-) -> "SessionContextRecord":
+) -> SessionContextRecord:
     return await _document_context(db, workspace_id, user_id, ontology_id, session_id)
 
 
@@ -1340,7 +1340,7 @@ async def generate_session_draft(
     ontology_id: UUID,
     session_id: UUID,
     document_id: UUID | None = None,
-) -> "ExplorationDraftItem":
+) -> ExplorationDraftItem:
     context = await _writable_exploration_context(
         db, workspace_id, user_id, ontology_id, session_id
     )
@@ -1353,7 +1353,7 @@ async def session_drafts(
     user_id: UUID,
     ontology_id: UUID,
     session_id: UUID,
-) -> list["ExplorationDraftSummary"]:
+) -> list[ExplorationDraftSummary]:
     context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
     return await list_drafts(db, context)
 
@@ -1365,7 +1365,7 @@ async def session_draft(
     ontology_id: UUID,
     session_id: UUID,
     draft_id: UUID,
-) -> "ExplorationDraftItem":
+) -> ExplorationDraftItem:
     context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
     return await draft_detail(db, context, draft_id)
 
@@ -1378,7 +1378,7 @@ async def apply_session_draft(
     session_id: UUID,
     draft_id: UUID,
     selected_ids: list[str] | None = None,
-) -> "ExplorationDraftItem":
+) -> ExplorationDraftItem:
     context = await _writable_exploration_context(
         db, workspace_id, user_id, ontology_id, session_id
     )

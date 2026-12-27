@@ -1,7 +1,7 @@
 """会话沙箱的 ORM：沙箱绑定与命令账本（docs/sandbox-design.md 7.1 节）。"""
 
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
@@ -35,7 +35,7 @@ class SandboxRecord(Base):
     """一行对应一台沙箱的一生；一个会话同一时刻最多一行处于存活状态（部分唯一索引）。"""
 
     __tablename__ = "sandboxes"
-    __table_args__: ClassVar[tuple[Any, ...]] = (
+    __table_args__: tuple[Any, ...] = (
         CheckConstraint(sql_in("state", SANDBOX_STATES), name="ck_sandboxes_state"),
         CheckConstraint(
             "(creation_token IS NULL) = (creation_deadline IS NULL)",
@@ -103,7 +103,7 @@ class SandboxCommandRecord(Base):
     """沙箱里的一条命令；工具调用账本键负责重放幂等。"""
 
     __tablename__ = "sandbox_commands"
-    __table_args__: ClassVar[tuple[Any, ...]] = (
+    __table_args__: tuple[Any, ...] = (
         CheckConstraint(sql_in("state", COMMAND_STATES), name="ck_sandbox_commands_state"),
         CheckConstraint(
             sql_in("notice_state", NOTICE_STATES), name="ck_sandbox_commands_notice_state"

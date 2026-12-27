@@ -31,6 +31,7 @@ from runtime.operations.interaction import stop_waiting_turn
 from session.models import SessionTurnRecord
 from session.service import ClientInputReplay, SessionService, TurnLaunch, TurnTermination
 from team.models import ACTIVATION_ACTIVE_STATUSES, TeamActivationRecord
+from team.service import ActivationLaunch
 
 logger = logging.getLogger(__name__)
 LOCAL_STOP_TIMEOUT_SECONDS = 5.0
@@ -44,7 +45,7 @@ class _DatabaseOffsetSource(OffsetSource):
 
     def __init__(
         self,
-        model: type[SessionTurnRecord] | type[TeamActivationRecord],
+        model: type[SessionTurnRecord | TeamActivationRecord],
         run_id: UUID,
     ) -> None:
         self._model = model
@@ -88,7 +89,7 @@ class _Execution:
     run_id: UUID
     session_id: UUID
     start_cursor: str
-    offset_model: type[SessionTurnRecord] | type[TeamActivationRecord]
+    offset_model: type[SessionTurnRecord | TeamActivationRecord]
     failure_event: TurnFailureEvent | None = None
     task: asyncio.Task[None] | None = None
     bus: RunStreamBus | None = None
@@ -215,6 +216,7 @@ async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
                 continue
         try:
             async with AsyncSessionLocal() as db:
+                launch: TurnLaunch | ActivationLaunch | None
                 if hint.kind == "turn":
                     launch = await SessionService(db).start_queued_turn(hint.run_id)
                 else:
@@ -237,7 +239,7 @@ async def _launch(
     run_id: UUID,
     session_id: UUID,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
-    offset_model: type[SessionTurnRecord] | type[TeamActivationRecord],
+    offset_model: type[SessionTurnRecord | TeamActivationRecord],
     failure_event: TurnFailureEvent | None = None,
 ) -> ExecutionHandle:
     if _shutting_down:
@@ -632,7 +634,7 @@ async def write_detached_run_end(
 
 
 async def _write_detached_end(
-    model: type[SessionTurnRecord] | type[TeamActivationRecord],
+    model: type[SessionTurnRecord | TeamActivationRecord],
     run_id: UUID,
     event: RunEvent,
     closing: tuple[BusEvent, ...],
@@ -652,7 +654,7 @@ async def _write_detached_end(
 
 
 async def _persist_last_event_offset(
-    model: type[SessionTurnRecord] | type[TeamActivationRecord],
+    model: type[SessionTurnRecord | TeamActivationRecord],
     run_id: UUID,
     offset: int,
 ) -> None:

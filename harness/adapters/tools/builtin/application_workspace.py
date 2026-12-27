@@ -69,7 +69,7 @@ class ApplicationCatalogInput(BaseModel):
     page_size: int = Field(default=20, ge=1, le=100)
 
 
-class ApplicationCatalogTool(PydanticTool):
+class ApplicationCatalogTool(PydanticTool[ApplicationCatalogInput]):
     name = "application_catalog"
     description = "列出当前用户可访问的应用。传入 application_id 时查看该应用的草稿和发布版。"
     input_model = ApplicationCatalogInput
@@ -140,7 +140,7 @@ class ApplicationDevelopmentOntologyReleasesInput(ApplicationOntologyReleasesInp
     )
 
 
-class ApplicationOntologyReleasesTool(PydanticTool):
+class ApplicationOntologyReleasesTool(PydanticTool[ApplicationOntologyReleasesInput]):
     name = "application_ontology_releases"
     description = (
         "创建或修改应用前查询当前工作区的本体和发布版本。"
@@ -263,7 +263,7 @@ async def _open_development(
     return json.dumps(data, ensure_ascii=False)
 
 
-class ApplicationCreateTool(PydanticTool):
+class ApplicationCreateTool(PydanticTool[ApplicationCreateRequest]):
     name = "application_create"
     description = (
         "创建应用和首份草稿，绑定一个或多个不同本体的发布版并打开独立开发会话。"
@@ -297,7 +297,7 @@ class ApplicationDevelopInput(ApplicationDevelopRequest):
     version_type: Literal["draft", "release"]
 
 
-class ApplicationDevelopTool(PydanticTool):
+class ApplicationDevelopTool(PydanticTool[ApplicationDevelopInput]):
     name = "application_develop"
     description = (
         "选择已有草稿继续开发，或从指定发布版派生独立新草稿并打开开发会话。"

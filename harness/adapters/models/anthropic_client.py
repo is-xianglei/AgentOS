@@ -537,13 +537,13 @@ class AnthropicClient(ModelClient):
                 encoded.append({"role": "user", "content": blocks})
             elif isinstance(domain_message, AssistantMessage):
                 # 原样遍历不重排:思考块的落库序即 Anthropic 要求的回传序。
-                blocks: list[dict[str, Any]] = []
+                assistant_blocks: list[dict[str, Any]] = []
                 for neutral_block in domain_message.blocks:
                     encoded_block = _encode_assistant_block(neutral_block)
                     if encoded_block is not None:
-                        blocks.append(encoded_block)
-                if blocks:
-                    encoded.append({"role": "assistant", "content": blocks})
+                        assistant_blocks.append(encoded_block)
+                if assistant_blocks:
+                    encoded.append({"role": "assistant", "content": assistant_blocks})
                 else:
                     encoded.append({"role": "assistant", "content": ""})
             else:

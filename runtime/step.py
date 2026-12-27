@@ -32,7 +32,7 @@ from runtime.stream_assembler import TurnEventAssembler
 logger = logging.getLogger(__name__)
 
 
-async def _replay(events: list[ModelStreamEvent]) -> AsyncIterator[ModelStreamEvent]:
+async def _replay(events: list[ModelStreamEvent]) -> AsyncGenerator[ModelStreamEvent]:
     for event in events:
         yield event
 

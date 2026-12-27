@@ -7,7 +7,7 @@ from interaction.schemas import AskUserQuestionRequestPayload
 AskUserQuestionInput = AskUserQuestionRequestPayload
 
 
-class AskUserQuestionTool(PydanticTool):
+class AskUserQuestionTool(PydanticTool[AskUserQuestionInput]):
     name = "AskUserQuestion"
     description = (
         "提出 1 至 4 个选择题，澄清需要用户决定的需求或取舍。用户也可自填答案。"

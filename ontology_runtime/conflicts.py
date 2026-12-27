@@ -193,7 +193,7 @@ async def runtime_state_conflicts(
         matches = fact is not None and (
             fact.present and fact.value == current_value if current_present else not fact.present
         )
-        if matches and is_lake_source(fact.source):  # type: ignore[union-attr]
+        if fact is not None and matches and is_lake_source(fact.source):
             continue
         if not current_present and candidate_present and fact is None:
             continue  # 候选新加的属性，没有历史，不是运行态漂移
@@ -218,7 +218,7 @@ async def runtime_state_conflicts(
         record = current[key]
         fact = exists.get(key)
         matches = fact is not None and fact.present
-        if matches and is_lake_source(fact.source):  # type: ignore[union-attr]
+        if fact is not None and matches and is_lake_source(fact.source):
             continue
         conflicts.append(
             {
@@ -266,16 +266,16 @@ async def runtime_state_conflicts(
 
     link_facts = await _existence(db, ontology_id, "link", current_links.keys() | candidate_links.keys())
     for key in sorted(current_links.keys() | candidate_links.keys()):
-        record = current_links.get(key)
+        link_record = current_links.get(key)
         candidate_link = candidate_links.get(key)
         current_state = (
             link_state(
-                str(record.link_type_id),
-                keys_by_id.get(record.source_instance_id),
-                keys_by_id.get(record.target_instance_id),
-                record.properties,
+                str(link_record.link_type_id),
+                keys_by_id.get(link_record.source_instance_id),
+                keys_by_id.get(link_record.target_instance_id),
+                link_record.properties,
             )
-            if record is not None
+            if link_record is not None
             else {"exists": False}
         )
         candidate_state = (
@@ -291,18 +291,17 @@ async def runtime_state_conflicts(
         if current_state == candidate_state:
             continue
         fact = link_facts.get(key)
-        if record is None and (fact is None or is_lake_source(fact.source)):
+        if link_record is None and (fact is None or is_lake_source(fact.source)):
             continue  # 第一次出现的关系，或由数据湖删除后又回来
-        matches = fact is not None and fact.present == (record is not None)
-        if matches and is_lake_source(fact.source):  # type: ignore[union-attr]
+        matches = fact is not None and fact.present == (link_record is not None)
+        if fact is not None and matches and is_lake_source(fact.source):
             continue
+        link = link_record if link_record is not None else candidate_links[key]
         conflicts.append(
             {
                 "resource_kind": "link",
                 "link_id": key,
-                "link_type_id": str(
-                    record.link_type_id if record is not None else candidate_link.link_type_id  # type: ignore[union-attr]
-                ),
+                "link_type_id": str(link.link_type_id),
                 "current": redact(current_state),
                 "candidate": redact(candidate_state),
                 **fact_fields(fact if matches else None),

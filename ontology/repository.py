@@ -2,10 +2,10 @@
 
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import Integer, delete, func, select, update
+from sqlalchemy import Integer, Table, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only
 
@@ -546,11 +546,13 @@ class OntologyRepository:
 
     async def add_trial_objects(self, rows: Sequence[dict[str, Any]]) -> None:
         if rows:
-            await self.db.execute(OntologyTrialObjectRecord.__table__.insert(), list(rows))
+            table = cast(Table, OntologyTrialObjectRecord.__table__)
+            await self.db.execute(table.insert(), list(rows))
 
     async def add_trial_links(self, rows: Sequence[dict[str, Any]]) -> None:
         if rows:
-            await self.db.execute(OntologyTrialLinkRecord.__table__.insert(), list(rows))
+            table = cast(Table, OntologyTrialLinkRecord.__table__)
+            await self.db.execute(table.insert(), list(rows))
 
     async def trial_objects(
         self, trial_id: UUID, *, limit: int | None = None

@@ -11,7 +11,7 @@ from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -102,6 +102,11 @@ class IngestOutcome:
         }
 
 
+@runtime_checkable
+class SupportsClose(Protocol):
+    async def aclose(self) -> None: ...
+
+
 def normalize_write_mode(mode: str | None) -> str:
     value = (mode or "").strip() or "overwrite"
     if value not in WRITE_MODES:
@@ -138,8 +143,15 @@ def max_watermark(previous: str | None, candidate: str | None, field_type: str) 
         return previous or None
     try:
         current = _watermark_value(candidate, field_type)
-        if previous and _watermark_value(previous, field_type) >= current:
-            return previous
+        if previous:
+            prior = _watermark_value(previous, field_type)
+            if isinstance(prior, str) and isinstance(current, str):
+                return max(previous, candidate)
+            if isinstance(prior, datetime) and isinstance(current, datetime):
+                return previous if prior >= current else candidate
+            if isinstance(prior, (int, Decimal)) and isinstance(current, (int, Decimal)):
+                return previous if prior >= current else candidate
+            raise TypeError("增量水位类型不一致")
     except (ValueError, TypeError, InvalidOperation) as exc:
         raise dataset_error(
             "validation_failed", "增量水位无法按声明类型比较，请检查游标值、字段类型和时区。"
@@ -502,10 +514,13 @@ class LakeIngest:
         """先耗尽并关闭数据源，再将可分批读取的暂存结果交给收尾事务。"""
         with SortedRows() as incoming:
             async with AsyncExitStack() as source:
-                if isinstance(request.rows, AsyncIterator) and hasattr(request.rows, "aclose"):
+                if isinstance(request.rows, AsyncIterator) and isinstance(
+                    request.rows, SupportsClose
+                ):
                     await source.enter_async_context(aclosing(request.rows))
                 mode = normalize_write_mode(request.write_mode)
                 lake_pk = parse_primary_key(baseline.primary_key)
+                first: Sequence[dict[str, Any]]
                 if isinstance(request.rows, AsyncIterator):
                     async for first in request.rows:
                         if first:
@@ -620,7 +635,7 @@ class LakeIngest:
         dataset.latest_version_id = version.id
         await self.db.flush()
         impact = changes.impact(primary_key, total_before, total_after)
-        output = {
+        output: dict[str, Any] = {
             "source_dataset_id": None,
             "source_file": pipeline.name,
             "route": "A",
@@ -798,7 +813,7 @@ class LakeIngest:
         lake_rows: int | None = None,
     ) -> IngestOutcome:
         """空输出保护：不出版本、不推进水位；首次运行就为空时不建数据集（参考会留空资产，按缺陷修）。"""
-        output = {
+        output: dict[str, Any] = {
             "source_dataset_id": None,
             "source_file": pipeline.name,
             "route": "A",

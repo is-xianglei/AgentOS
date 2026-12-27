@@ -50,7 +50,7 @@ def object_storage_configured() -> bool:
 def _ready_client(*, ensure_bucket: bool = False) -> Minio:
     """写入和替换目录时按需建桶，单个对象的读取和删除不建桶。"""
     global _client, _bucket_ready
-    if not object_storage_configured():
+    if not settings.minio_endpoint or not object_storage_configured():
         raise ObjectStorageUnavailable("对象存储未配置（AGENTOS_MINIO_*）")
     with _lock:
         if _client is None:

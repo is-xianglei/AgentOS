@@ -145,7 +145,7 @@ class GlobInput(BaseModel):
     max_results: int = Field(default=500, description="返回结果数量上限")
 
 
-class GlobTool(PydanticTool):
+class GlobTool(PydanticTool[GlobInput]):
     name = "Glob"
     description = "在会话沙箱里按 glob 模式查找文件。支持 ** 递归通配符。"
     input_model = GlobInput

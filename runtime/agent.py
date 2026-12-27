@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -350,7 +350,7 @@ class AgentRuntime:
             spec = build_teammate_spec(config)
             if coordinated:
                 spec = configure_teammate_spec(spec, source, self.configuration.context_kind)
-            allowed_skill_names = frozenset(config.skill_names)
+            allowed_skill_names: frozenset[str] | None = frozenset(config.skill_names)
             scoped: ScopedGrant | None = None
             if grant is not None and not source.read_only:
                 scoped = grant.bound(config.tool_binding()).narrowed(parent_names)
@@ -413,7 +413,7 @@ class AgentRuntime:
                 "replay": decided.replay,
             },
         )
-        follow = "next_run"
+        follow: Literal["next_run", "subscribe"] = "next_run"
         if decided.replay or decided.termination is not None:
             follow = "subscribe"
         return ExecutionHandle(

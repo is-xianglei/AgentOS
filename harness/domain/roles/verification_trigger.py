@@ -70,8 +70,8 @@ def _turn_evidence(messages: list[dict[str, Any]]) -> tuple[list[str], int, bool
     reviewed = False
     for index, row in enumerate(messages):
         if row.get("role") == "assistant":
-            for call in AssistantMessage.from_content(row["content"]).tool_calls:
-                pending[call.id] = call
+            for tool_call in AssistantMessage.from_content(row["content"]).tool_calls:
+                pending[tool_call.id] = tool_call
             continue
         if row.get("role") != "tool":
             continue

@@ -22,7 +22,7 @@ from database.base import Base, UUIDPrimaryKey, json_type
 
 class ToolRecord(Base):
     __tablename__ = "tools"
-    __table_args__ = {"schema": "agent", "comment": "内置工具目录"}
+    __table_args__ = ({"schema": "agent", "comment": "内置工具目录"},)
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="工具ID")
     tool_key: Mapped[str] = mapped_column(

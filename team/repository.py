@@ -61,7 +61,7 @@ def _member_history(member_id: UUID, turn_id: UUID | None) -> ColumnElement[bool
         TeamActivationRecord.turn_id == turn_id,
         TeamActivationRecord.is_deleted.is_(False),
     )
-    matches = TeamMemberMessageRecord.activation_id.in_(activations)
+    matches: ColumnElement[bool] = TeamMemberMessageRecord.activation_id.in_(activations)
     if turn_id is None:
         matches = or_(matches, TeamMemberMessageRecord.activation_id.is_(None))
     return and_(

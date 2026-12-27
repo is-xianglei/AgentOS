@@ -77,7 +77,7 @@ class BashInput(BaseModel):
     )
 
 
-class BashTool(PydanticTool, Reconcilable):
+class BashTool(PydanticTool[BashInput], Reconcilable):
     name = "Bash"
     description = BASH_DESCRIPTION
     input_model = BashInput
@@ -138,7 +138,7 @@ class BashOutputInput(BaseModel):
     )
 
 
-class BashOutputTool(PydanticTool):
+class BashOutputTool(PydanticTool[BashOutputInput]):
     name = "BashOutput"
     description = (
         "查看会话沙箱里某条命令的状态与输出。不带偏移时返回两个流的尾部;"
@@ -179,7 +179,7 @@ class BashStopInput(BaseModel):
     command_id: str = Field(description="要停止的命令 ID")
 
 
-class BashStopTool(PydanticTool):
+class BashStopTool(PydanticTool[BashStopInput]):
     name = "BashStop"
     description = "停止会话沙箱里正在运行的命令(先终止信号,宽限后强制结束整个进程组)。已结束的命令直接返回结果。"
     input_model = BashStopInput
@@ -218,7 +218,7 @@ def _list_line(view: CommandView) -> str:
     return f"{view.command_id} [{view.state.value}{exit_part}{background}] {command}"
 
 
-class BashListTool(PydanticTool):
+class BashListTool(PydanticTool[BashListInput]):
     name = "BashList"
     description = "列出本会话运行中与最近结束的命令(命令 ID、状态、命令摘要)。"
     input_model = BashListInput

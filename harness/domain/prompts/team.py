@@ -242,7 +242,7 @@ def render_acceptance_request(
                 lines.append(f"{member.name} 未交付（{member.status}），任务为{member.task}")
             continue
         report = reports.get(member.assignment_id) or ""
-        stage = member.stage
+        stage: str = member.stage
         if member.review_build_id:
             stage = f"review，复核构建 {member.review_build_id}"
         lines.append(

@@ -10,7 +10,7 @@ from uuid import UUID
 
 from core.config import settings
 from core.errors import AgentException
-from core.redis_client import RedisClients, build_redis_clients
+from core.redis_client import RedisClients, build_redis_clients, stream_groups
 from core.storage_names import APPLICATION_BUILD_LOGS, redis_prefix
 
 logger = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ class RedisApplicationBuildLogStore:
             count=count,
             block=timeout_ms,
         )
-        for _key, entries in result or ():
+        for _key, entries in stream_groups(result):
             return self._decode(entries)
         return []
 
@@ -159,16 +159,16 @@ async def follow_application_build_logs(
                 and cursor_key(first_cursor) > cursor_key(cursor)
                 and stream_started_event_was_trimmed
             )
-            if cursor_was_trimmed or (
+            trimmed = cursor_was_trimmed or (
                 cursor == START_CURSOR and stream_started_event_was_trimmed
-            ):
-                if first_cursor != trim_notice_cursor:
-                    trim_notice_cursor = first_cursor
-                    yield {
-                        "type": "logs_trimmed",
-                        "build_id": str(build_id),
-                        "first_available_cursor": first_cursor,
-                    }
+            )
+            if trimmed and first_cursor != trim_notice_cursor:
+                trim_notice_cursor = first_cursor
+                yield {
+                    "type": "logs_trimmed",
+                    "build_id": str(build_id),
+                    "first_available_cursor": first_cursor,
+                }
 
         entries = await store.wait(
             build_id,

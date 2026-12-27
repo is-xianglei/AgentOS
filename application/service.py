@@ -874,9 +874,12 @@ class ApplicationService:
             workspace_id, user_id, application_id, lock=True
         )
         version = await self._require_version(application_id, version_id, lock=True)
-        publish = isinstance(payload, ApplicationPublishRequest)
-        event_type = "publish" if publish else "rollback"
-        reason = payload.release_notes if publish else payload.reason
+        if isinstance(payload, ApplicationPublishRequest):
+            event_type = "publish"
+            reason = payload.release_notes
+        else:
+            event_type = "rollback"
+            reason = payload.reason
         existing = await self.repo.event_by_request(application.id, payload.client_request_id)
         if existing:
             if (
@@ -885,7 +888,7 @@ class ApplicationService:
                 or existing.from_version_id != payload.expected_current_version_id
                 or existing.reason != reason
                 or existing.operator_user_id != user_id
-                or publish
+                or isinstance(payload, ApplicationPublishRequest)
                 and (
                     version.version_number != payload.version_number
                     or version.build_id != payload.build_id
@@ -901,7 +904,8 @@ class ApplicationService:
                 status_code=409,
                 error_code="application_version_conflict",
             )
-        if publish:
+        runtime = None
+        if isinstance(payload, ApplicationPublishRequest):
             _check_draft(version, payload.expected_edit_sequence)
             runtime = await self.repo.get_runtime(version.id, lock=True)
             if (
@@ -929,12 +933,14 @@ class ApplicationService:
             from_version_id=application.current_version_id,
             to_version_id=version.id,
             from_visibility=application.visibility,
-            to_visibility=payload.visibility if publish else application.visibility,
+            to_visibility=payload.visibility
+            if isinstance(payload, ApplicationPublishRequest)
+            else application.visibility,
             operator_user_id=user_id,
             reason=reason,
             client_request_id=payload.client_request_id,
         )
-        if publish:
+        if isinstance(payload, ApplicationPublishRequest) and runtime is not None:
             from session.service import SessionService
 
             await self._retire_workspace(version.id)
@@ -1010,26 +1016,27 @@ def _application_view(
     developer_user: UserBrief | None,
     current_version_number: str | None,
 ) -> ApplicationResponse:
-    return ApplicationResponse(
-        id=application.id,
-        name=application.name,
-        description=application.description,
-        workspace_id=application.workspace_id,
-        developer_user_id=application.developer_user_id,
-        developer_user=developer_user,
-        visibility=application.visibility,
-        current_version_id=application.current_version_id,
-        current_version_number=current_version_number,
-        created_at=application.created_at,
-        updated_at=max(application.updated_at, version.updated_at),
-        can_develop=application.developer_user_id == user_id,
-        application_version_id=version.id,
-        version_number=version.version_number,
-        version_type=version.version_type,
-        edit_sequence=version.edit_sequence,
-        build_id=version.build_id,
-        ontology_bindings=version.ontology_bindings,
-    )
+    application_data = {
+        "id": application.id,
+        "name": application.name,
+        "description": application.description,
+        "workspace_id": application.workspace_id,
+        "developer_user_id": application.developer_user_id,
+        "developer_user": developer_user,
+        "visibility": application.visibility,
+        "current_version_id": application.current_version_id,
+        "current_version_number": current_version_number,
+        "created_at": application.created_at,
+        "updated_at": max(application.updated_at, version.updated_at),
+        "can_develop": application.developer_user_id == user_id,
+        "application_version_id": version.id,
+        "version_number": version.version_number,
+        "version_type": version.version_type,
+        "edit_sequence": version.edit_sequence,
+        "build_id": version.build_id,
+        "ontology_bindings": version.ontology_bindings,
+    }
+    return ApplicationResponse.model_validate(application_data)
 
 
 def _check_draft(version: ApplicationVersionRecord, expected: int | None = None) -> None:

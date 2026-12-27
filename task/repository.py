@@ -1,6 +1,7 @@
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import CursorResult, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from task.models import TaskRecord
@@ -132,6 +133,6 @@ class TaskRepository:
         )
         result = await self.db.execute(stmt)
         await self.db.flush()
-        if result.rowcount == 1:
+        if cast(CursorResult[Any], result).rowcount == 1:
             return True, "claimed"
         return False, "unavailable"

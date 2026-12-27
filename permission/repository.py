@@ -1,8 +1,9 @@
+import builtins
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import CursorResult, and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from permission.models import PermissionRuleRecord
@@ -29,7 +30,7 @@ class PermissionRepository:
         scope: str | None = None,
         session_id: UUID | None = None,
         workspace_id: UUID | None = None,
-    ) -> list[PermissionRuleRecord]:
+    ) -> builtins.list[PermissionRuleRecord]:
         """按可选 scope / session_id 过滤列出规则。"""
         stmt = select(PermissionRuleRecord)
         stmt = stmt.where(PermissionRuleRecord.is_deleted.is_(False))
@@ -51,7 +52,7 @@ class PermissionRepository:
         session_id: UUID | None,
         tool_name: str,
         workspace_id: UUID | None = None,
-    ) -> list[PermissionRuleRecord]:
+    ) -> builtins.list[PermissionRuleRecord]:
         """列出作用域内针对某工具的全部规则,按 id 倒序(最新优先)。
 
         matcher 维度的取舍在 Python 侧完成:同一 (scope, session_id, tool_name) 下
@@ -201,4 +202,4 @@ class PermissionRepository:
         )
         result = await self.db.execute(stmt)
         await self.db.flush()
-        return result.rowcount or 0
+        return cast(CursorResult[Any], result).rowcount or 0

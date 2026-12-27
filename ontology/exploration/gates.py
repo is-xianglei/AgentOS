@@ -230,7 +230,7 @@ def evaluate_gates(
     # 4 行为落位
     for behavior in behaviors:
         actor = str(behavior.get("actor") or "").strip()
-        obj = str(behavior.get("object") or "").strip()
+        object_name = str(behavior.get("object") or "").strip()
         if not actor or actor not in actor_by_name:
             blocking(
                 "behaviors",
@@ -240,13 +240,13 @@ def evaluate_gates(
                 f"行为主体「{actor or '未填'}」解析不到主体",
                 field="actor",
             )
-        if not obj or obj not in object_by_name:
+        if not object_name or object_name not in object_by_name:
             blocking(
                 "behaviors",
                 "exploration_behavior_object_missing",
                 "behaviors",
                 behavior,
-                f"行为作用对象「{obj or '未填'}」解析不到对象",
+                f"行为作用对象「{object_name or '未填'}」解析不到对象",
                 field="object",
             )
         if not str(behavior.get("trigger") or "").strip():
@@ -470,14 +470,14 @@ def evaluate_gates(
                     field="objects",
                 )
         for step in _dicts(process.get("steps")):
-            behavior = str(step.get("behavior") or "").strip()
-            if behavior and behavior not in behavior_by_name:
+            behavior_name = str(step.get("behavior") or "").strip()
+            if behavior_name and behavior_name not in behavior_by_name:
                 blocking(
                     "coverage",
                     "exploration_coverage_process_behavior_missing",
                     "processes",
                     process,
-                    f"流程步骤引用的行为「{behavior}」没有定义",
+                    f"流程步骤引用的行为「{behavior_name}」没有定义",
                     field="steps",
                 )
 

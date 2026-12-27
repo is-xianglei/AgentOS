@@ -16,6 +16,7 @@ from dataset.service import DatasetContent, DatasetService
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.gates import resolve_mapping_target
+from ontology.models import OntologyRecord
 from ontology.projection import datasets_for_mappings, link_ids_for_dataset
 from ontology.release import neo4j_configured
 from ontology.service import OntologyService
@@ -70,6 +71,7 @@ async def begin_apply(
     ontologies = OntologyService(db)
     runtime = OntologyRuntimeRepository(db)
     datasets = DatasetService(db)
+    ontology: OntologyRecord | None
     if expected is None:
         ontology = await ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
     else:

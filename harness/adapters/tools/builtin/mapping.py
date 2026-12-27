@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
@@ -23,11 +22,11 @@ from ontology.service import OntologyService
 _PROFILES: frozenset[ToolProfile] = frozenset({"user_agent", "workflow_node", "delegate"})
 
 
-async def _authorize(ctx: ToolContext, permission: Permission) -> UUID:
+async def _authorize(ctx: ToolContext, permission: Permission) -> tuple[UUID, UUID]:
     if ctx.workspace_id is None or ctx.user_id is None:
         raise AgentException.message("映射工具需要可信用户与工作区")
     await AuthorizationService(ctx.require_db()).require(ctx.workspace_id, ctx.user_id, permission)
-    return ctx.workspace_id
+    return ctx.workspace_id, ctx.user_id
 
 
 class MappingContextInput(BaseModel):
@@ -35,7 +34,7 @@ class MappingContextInput(BaseModel):
     version_id: UUID
 
 
-class MappingContextTool(PydanticTool):
+class MappingContextTool(PydanticTool[MappingContextInput]):
     name = "read_mapping_context"
     description = "读取本体草稿的映射上下文、对象属性、已有对象映射和当前 revision。"
     input_model = MappingContextInput
@@ -48,7 +47,7 @@ class MappingContextTool(PydanticTool):
     )
 
     async def run(self, args: MappingContextInput, ctx: ToolContext) -> str:
-        workspace_id = await _authorize(ctx, Permission.ONTOLOGY_READ)
+        workspace_id, _ = await _authorize(ctx, Permission.ONTOLOGY_READ)
         ontology_service = OntologyService(ctx.require_db())
         ontology = await ontology_service.get_ontology(workspace_id, args.ontology_id)
         version = await ontology_service.get_version(ontology, args.version_id)
@@ -70,7 +69,7 @@ class SuggestMappingConnectionsInput(MappingSuggestionRequest):
     version_id: UUID
 
 
-class SuggestMappingConnectionsTool(PydanticTool):
+class SuggestMappingConnectionsTool(PydanticTool[SuggestMappingConnectionsInput]):
     name = "suggest_mapping_connections"
     description = "为指定数据集生成对象实体字段映射建议，结果需要用户确认后再写入草稿。"
     input_model = SuggestMappingConnectionsInput
@@ -83,10 +82,10 @@ class SuggestMappingConnectionsTool(PydanticTool):
     )
 
     async def run(self, args: SuggestMappingConnectionsInput, ctx: ToolContext) -> str:
-        workspace_id = await _authorize(ctx, Permission.ONTOLOGY_READ)
+        workspace_id, user_id = await _authorize(ctx, Permission.ONTOLOGY_READ)
         result = await MappingSuggestionService(ctx.require_db()).generate(
             workspace_id,
-            ctx.user_id,
+            user_id,
             args.ontology_id,
             args.version_id,
             args.dataset_ids,
@@ -94,7 +93,7 @@ class SuggestMappingConnectionsTool(PydanticTool):
         return json.dumps(result.model_dump(mode="json"), ensure_ascii=False)
 
 
-class ApplyMappingPatchTool(PydanticTool):
+class ApplyMappingPatchTool(PydanticTool[MappingPatchRequest]):
     name = "apply_mapping_patch"
     description = "将经过确认的对象字段映射补丁写入编辑中的本体草稿，不触发试跑、发布或数据灌入。"
     input_model = MappingPatchRequest
@@ -108,10 +107,10 @@ class ApplyMappingPatchTool(PydanticTool):
     )
 
     async def run(self, args: MappingPatchRequest, ctx: ToolContext) -> str:
-        workspace_id = await _authorize(ctx, Permission.ONTOLOGY_WRITE)
+        workspace_id, user_id = await _authorize(ctx, Permission.ONTOLOGY_WRITE)
         result = await MappingSuggestionService(ctx.require_db()).apply_patch(
             workspace_id,
-            ctx.user_id,
+            user_id,
             args,
         )
         return json.dumps(result.model_dump(mode="json"), ensure_ascii=False)

@@ -1,8 +1,9 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from team.models import SubAgentRunRecord
@@ -65,7 +66,7 @@ class SubAgentRunRepository:
             .execution_options(synchronize_session=False)
         )
         result = await self.db.execute(stmt)
-        return (result.rowcount or 0) > 0
+        return (cast(CursorResult[Any], result).rowcount or 0) > 0
 
     async def stream_watermarks(self, root_run_id: UUID) -> dict[UUID, int]:
         """根运行各子运行独立的已持久化事件水位。"""

@@ -45,7 +45,7 @@ class TeamCreateInput(BaseModel):
     )
 
 
-class TeamCreateTool(PydanticTool):
+class TeamCreateTool(PydanticTool[TeamCreateInput]):
     name = "TeamCreate"
     description = (
         "为当前会话创建(或获取已存在的)团队。团队与会话 1:1,TeamSpawn 会自动建团队,"
@@ -98,7 +98,7 @@ class TeamSpawnInput(BaseModel):
         return value
 
 
-class TeamSpawnTool(PydanticTool):
+class TeamSpawnTool(PydanticTool[TeamSpawnInput]):
     name = "TeamSpawn"
     description = (
         "派生一个持久的队友(teammate):它在自己的循环里独立工作,不占用你的回合。"
@@ -152,7 +152,7 @@ class TeamListInput(BaseModel):
     pass
 
 
-class TeamListTool(PydanticTool):
+class TeamListTool(PydanticTool[TeamListInput]):
     name = "TeamList"
     description = (
         "查询本轮团队成员。首次分工前返回冻结名单与席位，分工后返回实际成员和状态。"
@@ -189,7 +189,7 @@ class TeamListTool(PydanticTool):
         )
 
 
-class TeamDelegateTool(PydanticTool):
+class TeamDelegateTool(PydanticTool[TeamPlan]):
     """只有当前 Team 的负责人能把分工交给本轮 Mailbox 执行。"""
 
     name = "TeamDelegate"
@@ -219,7 +219,7 @@ class TeamWaitInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class TeamWaitTool(PydanticTool):
+class TeamWaitTool(PydanticTool[TeamWaitInput]):
     """仅允许当前团队负责人等待本轮成员的邮箱回信。"""
 
     name = "TeamWait"
@@ -278,7 +278,7 @@ class SendMessageInput(BaseModel):
     )
 
 
-class SendMessageTool(PydanticTool):
+class SendMessageTool(PydanticTool[SendMessageInput]):
     name = "SendMessage"
     description = (
         "给团队成员发消息,对方收到后会被唤醒处理。一个工具聚合四种场景:\n"
@@ -329,7 +329,7 @@ class ListMessagesInput(BaseModel):
     )
 
 
-class ListMessagesTool(PydanticTool):
+class ListMessagesTool(PydanticTool[ListMessagesInput]):
     name = "ListMessages"
     description = (
         "列出当前团队可见的邮件(不区分收件人、不改读取状态),用于审视整个协作消息流;"

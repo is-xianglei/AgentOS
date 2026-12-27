@@ -254,9 +254,10 @@ async def run_workspace_command(
                 raise SandboxUnavailable("应用命令超时后仍未确认停止")
             await asyncio.sleep(interval)
             interval = min(interval * 2, 2)
-            progress = await driver.inspect_command(ref, command_id)
-            if progress is None:
+            current = await driver.inspect_command(ref, command_id)
+            if current is None:
                 raise SandboxUnavailable("无法确认应用命令状态")
+            progress = current
         # 常规命令助手允许脚本退出后留下进程，开发卷交给其他会话前必须先清场。
         result = await _run_helper(
             driver, ref, "cleanup", spec.run_as.value, timeout=_CLEANUP_TIMEOUT

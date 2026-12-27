@@ -89,7 +89,7 @@ class ApplicationDescribeDraftInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ApplicationDescribeDraftTool(PydanticTool):
+class ApplicationDescribeDraftTool(PydanticTool[ApplicationDescribeDraftInput]):
     name = "application_describe_draft"
     description = (
         "查看当前应用草稿、工程模板及登记的 SDK 版本、编辑序号、最近构建、运行定义和受保护文件。"
@@ -158,7 +158,7 @@ class ApplicationBashInput(BashInput):
     cwd: str | None = Field(default=None, description="当前应用工程中的工作目录")
 
 
-class ApplicationDiskTool(PydanticTool):
+class ApplicationDiskTool(PydanticTool[BaseModel]):
     """保留通用工具的参数和实现，仅在应用开发主线注入当前草稿的磁盘与审核策略。"""
 
     def __init__(self, tool: PydanticTool, *, write: bool = False) -> None:
@@ -210,7 +210,7 @@ def _source_changes(
     return changed, sorted(before.keys() - after.keys())
 
 
-class ApplicationSaveDraftTool(PydanticTool):
+class ApplicationSaveDraftTool(PydanticTool[ApplicationSaveDraftInput]):
     name = "application_save_draft"
     description = (
         "将当前应用工程中的源码保存为草稿并触发构建，无需传入文件内容或编辑序号。"
@@ -274,7 +274,7 @@ class ApplicationWaitForBuildInput(BaseModel):
     wait_seconds: int = Field(default=20, ge=1, le=30, description="单次等待秒数，最多 30 秒")
 
 
-class ApplicationWaitForBuildTool(PydanticTool):
+class ApplicationWaitForBuildTool(PydanticTool[ApplicationWaitForBuildInput]):
     name = "application_wait_for_build"
     description = (
         "查询当前草稿已有构建的状态与诊断，不触发新构建。单次最多等待 30 秒。"

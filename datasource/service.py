@@ -198,10 +198,10 @@ async def replace_grants(
             raise AgentException.message("存在不属于当前工作区的成员", status_code=400)
     existing = {grant.member_id: grant for grant in await repository.all_grants(source_id)}
     requested = {member_id for member_id, can_query in items if can_query}
-    for member_id, grant in existing.items():
+    for member_id, previous_grant in existing.items():
         if member_id not in requested:
-            grant.is_deleted = True
-            grant.deleted_at = datetime.now(UTC)
+            previous_grant.is_deleted = True
+            previous_grant.deleted_at = datetime.now(UTC)
     for member_id, can_query in items:
         grant = existing.get(member_id)
         if grant is None:

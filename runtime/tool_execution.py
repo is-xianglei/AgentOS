@@ -19,7 +19,12 @@ from harness.app.ports import ToolCallReviewer
 from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall
 from harness.domain.prompts.interaction import AFTER_INTERACTION_NOT_RUN
-from harness.domain.review import INTERACTION_TOOL_KINDS, SOURCE_PERMISSION, ReviewRequest
+from harness.domain.review import (
+    INTERACTION_TOOL_KINDS,
+    SOURCE_PERMISSION,
+    InteractionKind,
+    ReviewRequest,
+)
 from runtime.calls import RunCalls
 from runtime.operations.turn import read_active_plan
 from runtime.turn_config import TurnConfiguration
@@ -56,7 +61,7 @@ def default_tool_budget() -> ToolCallBudget:
 class ToolApprovalRequired:
     """审核要求人工交互：kind 是交互类型，remaining 从该调用起是本批还没完成的调用。"""
 
-    kind: str
+    kind: InteractionKind
     remaining: list[ToolCall]
 
 

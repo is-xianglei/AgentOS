@@ -1,3 +1,5 @@
+from typing import Any
+
 from fastapi import APIRouter
 
 from agent import api as agent_api
@@ -35,7 +37,7 @@ from workspace import api as workspace_api
 
 # 业务异常和参数校验都由全局处理器包装成同一响应外壳。把这些状态码放在
 # 顶层路由上，所有子路由的 OpenAPI 都会声明真实的错误结构。
-_ERROR_RESPONSES = {
+_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"model": ApiResponse[None], "description": "请求参数或业务规则错误"},
     401: {"model": ApiResponse[None], "description": "未认证"},
     403: {"model": ApiResponse[None], "description": "无权执行此操作"},

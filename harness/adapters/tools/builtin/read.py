@@ -19,7 +19,7 @@ class ReadInput(BaseModel):
     limit: int | None = Field(default=None, description="读取的行数")
 
 
-class ReadTool(PydanticTool):
+class ReadTool(PydanticTool[ReadInput]):
     name = "Read"
     description = "读取会话沙箱里的文件内容,带行号输出。支持按行偏移和限制读取行数。"
     input_model = ReadInput

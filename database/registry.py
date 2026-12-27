@@ -4,8 +4,6 @@ Alembic autogenerate 与字符串式 relationship() 都依赖此处的副作用�
 遗漏任一模块会导致自动迁移误判为删表，因此新增实体必须同步登记到这里。
 """
 
-from auth.models import RefreshSessionRecord  # noqa: F401
-
 from agent.models import (  # noqa: F401
     AgentMcpServerRecord,
     AgentRecord,
@@ -24,6 +22,7 @@ from application.models import (  # noqa: F401
     ApplicationWorkspaceRecord,
 )
 from artifact.models import ArtifactRecord  # noqa: F401
+from auth.models import RefreshSessionRecord  # noqa: F401
 from authorization.models import (  # noqa: F401
     PermissionRecord,
     RolePermissionRecord,
@@ -40,7 +39,6 @@ from dataset.models import (  # noqa: F401
     DatasetShareChangeRecord,
     DatasetShareRecord,
     DatasetVersionRecord,
-
     DatasetWriteLockRecord,
     PipelineFileAssetRecord,
     PipelineRecord,
@@ -58,6 +56,12 @@ from market.models import (  # noqa: F401
     MarketListingRecord,
     MarketVersionRecord,
 )
+from mcp_server.models import (  # noqa: F401
+    McpOAuthClientRecord,
+    McpOAuthTokenRecord,
+    McpServerRecord,
+    McpServerSecretRecord,
+)
 from memory.models import (  # noqa: F401
     MemoryItemRecord,
     MemoryJobRecord,
@@ -66,13 +70,13 @@ from memory.models import (  # noqa: F401
     MemorySpaceRecord,
     TurnMemoryContextRecord,
 )
-from mcp_server.models import (  # noqa: F401
-    McpOAuthClientRecord,
-    McpOAuthTokenRecord,
-    McpServerRecord,
-    McpServerSecretRecord,
-)
 from model_service.models import ModelProviderRecord, ModelRoleRecord  # noqa: F401
+from ontology.exploration.models import (  # noqa: F401
+    OntologyExplorationDocumentRecord,
+    OntologyExplorationDraftRecord,
+    OntologyExplorationQuestionRecord,
+)
+from ontology.mapping_suggestions.models import MappingKnowledgeEntryRecord  # noqa: F401
 from ontology.models import (  # noqa: F401
     OntologyDomainRecord,
     OntologyRecord,
@@ -80,12 +84,6 @@ from ontology.models import (  # noqa: F401
     OntologyTrialObjectRecord,
     OntologyTrialRunRecord,
     OntologyVersionRecord,
-)
-from ontology.mapping_suggestions.models import MappingKnowledgeEntryRecord  # noqa: F401
-from ontology.exploration.models import (  # noqa: F401
-    OntologyExplorationDocumentRecord,
-    OntologyExplorationDraftRecord,
-    OntologyExplorationQuestionRecord,
 )
 from ontology_runtime.models import (  # noqa: F401
     OntologyActionLogRecord,

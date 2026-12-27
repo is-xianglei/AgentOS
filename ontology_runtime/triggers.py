@@ -122,7 +122,11 @@ class InstanceChanges:
 
     def triggers(self) -> tuple[SentinelTrigger, ...]:
         events = []
-        for kind, types in (("object_change", self.object_types), ("link_change", self.link_types)):
+        changes: tuple[tuple[Literal["object_change", "link_change"], set[str]], ...] = (
+            ("object_change", self.object_types),
+            ("link_change", self.link_types),
+        )
+        for kind, types in changes:
             for type_id in sorted(types):
                 events.append(
                     SentinelTrigger(

@@ -315,13 +315,13 @@ class NetworkService:
                             OntologyObjectInstanceRecord.computed.cast(Text()).ilike(pattern),
                         )
                     )
-                for record in await self.db.scalars(stmt.limit(limit_per_type)):
-                    visible[record.id] = record.instance_key
-                    node = self._instance_node(ontology, object_type, record)
+                for instance in await self.db.scalars(stmt.limit(limit_per_type)):
+                    visible[instance.id] = instance.instance_key
+                    node = self._instance_node(ontology, object_type, instance)
                     nodes.append(node)
                     edges.append(
                         {
-                            "id": f"{ontology.id}:contains:{record.instance_key}",
+                            "id": f"{ontology.id}:contains:{instance.instance_key}",
                             "kind": "contains",
                             "source": type_node_id(ontology.id, type_id),
                             "target": node["id"],
@@ -335,16 +335,16 @@ class NetworkService:
                             if not isinstance(prop, Mapping):
                                 continue
                             name = str(prop.get("name"))
-                            property_id = f"{ontology.id}:property:{record.instance_key}:{index}"
+                            property_id = f"{ontology.id}:property:{instance.instance_key}:{index}"
                             nodes.append(
                                 {
                                     "id": property_id,
-                                    "entity_id": f"{record.instance_key}:{name}",
+                                    "entity_id": f"{instance.instance_key}:{name}",
                                     "kind": "property",
                                     "label": prop.get("display_name") or name,
                                     "secondary_label": _format(
-                                        (record.properties or {}).get(
-                                            name, (record.computed or {}).get(name)
+                                        (instance.properties or {}).get(
+                                            name, (instance.computed or {}).get(name)
                                         )
                                     ),
                                     "object_type_id": type_id,
@@ -352,24 +352,23 @@ class NetworkService:
                                     "ontology_name": ontology.name,
                                 }
                             )
-                            edges.append(
-                                {
-                                    "id": f"{ontology.id}:attribute:{record.instance_key}:{index}",
-                                    "kind": "attribute",
-                                    "source": node["id"],
-                                    "target": property_id,
-                                    "label": "属性",
-                                    "ontology_id": ontology.id,
-                                    "ontology_name": ontology.name,
-                                }
-                            )
+                            attribute_edge = {
+                                "id": f"{ontology.id}:attribute:{instance.instance_key}:{index}",
+                                "kind": "attribute",
+                                "source": node["id"],
+                                "target": property_id,
+                                "label": "属性",
+                                "ontology_id": ontology.id,
+                                "ontology_name": ontology.name,
+                            }
+                            edges.append(attribute_edge)
             if visible:
                 ids = list(visible)
-                stmt = select(OntologyLinkInstanceRecord).where(
+                link_stmt = select(OntologyLinkInstanceRecord).where(
                     OntologyLinkInstanceRecord.source_instance_id.in_(ids),
                     OntologyLinkInstanceRecord.target_instance_id.in_(ids),
                 )
-                for link in await self.db.scalars(stmt.limit(EDGE_BUDGET)):
+                for link in await self.db.scalars(link_stmt.limit(EDGE_BUDGET)):
                     edges.append(self._relation_edge(ontology, link_types, link, visible))
         groups: list[dict[str, Any]] = []
         if bridge_same_name:
@@ -627,7 +626,7 @@ class NetworkService:
         truncated = truncated or len(depth_of) > 200
         records = await self.repo.instances_by_ids([node for node, _ in entries])
         keys = {item.id: item.instance_key for item in records.values()}
-        impacts = []
+        impacts: list[dict[str, Any]] = []
         for node, depth in entries:
             record = records.get(node)
             if record is None:

@@ -81,6 +81,7 @@ def _bind_directory(source: Path, target: Path) -> None:
     result = subprocess.run(
         ["/usr/bin/mount", "--bind", str(source), str(target)],
         env={"PATH": "/usr/bin:/bin"},
+        check=False,
         stdin=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -164,6 +165,8 @@ def _drop_privileges(user: str) -> pwd.struct_passwd:
     """通过可信入口启动后，先清空附加组和管理身份，再处理任何工程路径。"""
     if os.geteuid() != ROOT_UID or user not in {"agent", "agent-ro"}:
         raise PermissionError("无效的开发沙箱身份")
+    if sys.platform != "linux":
+        raise PermissionError("开发沙箱仅支持在 Linux 上校验降权后的身份")
     account = pwd.getpwnam(user)
     if account.pw_uid == ROOT_UID or account.pw_gid == ROOT_GID:
         raise PermissionError("应用沙箱用户不能使用管理身份")
@@ -323,9 +326,11 @@ def dependency_status() -> str:
         fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             value = stream.read(len(digest) + 2)
-        if value == b"!" + digest.encode("ascii"):
-            if 0 <= time.time() - info.st_mtime < DEPENDENCY_RETRY_SECONDS:
-                return "failed"
+        if (
+            value == b"!" + digest.encode("ascii")
+            and 0 <= time.time() - info.st_mtime < DEPENDENCY_RETRY_SECONDS
+        ):
+            return "failed"
         if value == digest.encode("ascii") and stat.S_ISDIR((modules / ".deno").lstat().st_mode):
             return "ready"
     except OSError:
@@ -362,7 +367,7 @@ def install_dependencies(offline: bool) -> None:
         for name, data in files.items():
             (stage / name).write_bytes(data)
         (stage / "node_modules").symlink_to(modules, target_is_directory=True)
-        result = subprocess.run(command, cwd=stage, stdin=subprocess.DEVNULL)
+        result = subprocess.run(command, cwd=stage, stdin=subprocess.DEVNULL, check=False)
         if result.returncode:
             # 离线未命中不影响联网补齐。联网失败后，避免排查期间每条 Bash 都等待同一次下载。
             if not offline:

@@ -6,6 +6,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -165,7 +166,7 @@ class SandboxService:
             record.creation_deadline = deadline
             record.user_id = request.user_id
             await self.db.flush()
-            kind = "restore" if record.snapshot_ref else "create"
+            kind: Literal["restore", "create"] = "restore" if record.snapshot_ref else "create"
             return SandboxClaim(kind, _binding(record, clock), token)
         if await self.repo.count_live_in_workspace(request.workspace_id) >= request.max_per_workspace:
             raise SandboxCapacityExceeded(

@@ -10,7 +10,7 @@ import json
 import math
 import ssl
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -286,7 +286,7 @@ def _page_filter(
     predicate = f"{order[-1]} > %s"
     for name in reversed(order[:-1]):
         predicate = f"{name} > %s OR ({name} = %s AND ({predicate}))"
-    parameters = []
+    parameters: list[Any] = []
     for value in values[:-1]:
         parameters.extend((value, value))
     parameters.append(values[-1])
@@ -339,7 +339,7 @@ async def read_batches(
     statement: str,
     *,
     cursor: SourceCursor | None = None,
-) -> AsyncIterator[list[dict[str, Any]]]:
+) -> AsyncGenerator[list[dict[str, Any]]]:
     """一次只读查询按行数、字节数分批消费，避免翻页时跨快照重读或漏读。"""
     source_type = record.source_type
     query, parsed = _parse_read_only_sql(statement, source_type)
@@ -530,13 +530,13 @@ class SQLSourceAdapter:
     async def test(self) -> int:
         raise NotImplementedError
 
-    async def query(
+    def query(
         self,
         statement: str,
         parameters: Sequence[Any] = (),
         *,
         column_types: dict[str, str] | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any]]:
         raise NotImplementedError
 
 
@@ -591,7 +591,7 @@ class PostgreSQLAdapter(SQLSourceAdapter):
         parameters: Sequence[Any] = (),
         *,
         column_types: dict[str, str] | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any]]:
         connection = await self._connect()
         try:
             await connection.execute("BEGIN READ ONLY")
@@ -671,7 +671,7 @@ class MySQLProtocolAdapter(SQLSourceAdapter):
         return await _mysql_call(connect, on_cancel=lambda connection: connection.close())
 
     @asynccontextmanager
-    async def _cursor(self) -> AsyncIterator[SSCursor]:
+    async def _cursor(self) -> AsyncGenerator[SSCursor]:
         connection = await self._connect()
         try:
             cursor = await _mysql_call(connection.cursor, on_cancel=lambda item: item.close())
@@ -694,7 +694,7 @@ class MySQLProtocolAdapter(SQLSourceAdapter):
         parameters: Sequence[Any] = (),
         *,
         column_types: dict[str, str] | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any]]:
         async with self._cursor() as cursor:
             await _mysql_call(partial(cursor.execute, statement, parameters or None))
             columns = [item[0] for item in cursor.description]

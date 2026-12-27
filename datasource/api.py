@@ -1,6 +1,7 @@
 """数据源管理 API。"""
 
 import logging
+from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, Request
@@ -22,6 +23,7 @@ from datasource.schemas import (
     MetadataColumn,
     MetadataResponse,
     MetadataTable,
+    SourceType,
 )
 
 router = APIRouter()
@@ -94,6 +96,7 @@ async def test_data_source(
 
         raise AgentException.message("数据源不存在", status_code=404)
     await AuthorizationService(db).require(workspace_id, user.id, Permission.DATASOURCE_MANAGE)
+    source_type = cast(SourceType, record.source_type)
     try:
         latency_ms = await adapter_for(SourceConnection.from_record(record)).test()
     except Exception as exc:
@@ -107,7 +110,7 @@ async def test_data_source(
         return ok(
             DataSourceTestResponse(
                 success=False,
-                source_type=record.source_type,
+                source_type=source_type,
                 latency_ms=0,
                 error="连接测试失败，请检查地址、凭据和网络配置",
             ),
@@ -117,7 +120,7 @@ async def test_data_source(
     record.last_error = None
     await db.flush()
     return ok(
-        DataSourceTestResponse(success=True, source_type=record.source_type, latency_ms=latency_ms),
+        DataSourceTestResponse(success=True, source_type=source_type, latency_ms=latency_ms),
         request,
     )
 

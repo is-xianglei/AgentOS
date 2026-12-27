@@ -45,26 +45,25 @@ async def read_turn_config(
     没有可信工作区时默认 Agent 不读目录；绑定了 Agent 却没有可信工作区属装配错误，由调用方先拦下。
     """
     context = await active_context(db, session_id) if session_id else None
-    context_fields = {
-        "context_kind": context.kind if context is not None else None,
-        "context_id": context.id if context is not None else None,
-        "context_state": dict(context.state or {}) if context is not None else {},
-    }
+    agent = None
+    catalog: tuple[DelegateCatalogEntry, ...] = ()
+    roster = None
     if agent_id is not None:
         assert workspace_id is not None
         agent = await AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)
-        return TurnConfigSource(
-            agent=agent, delegate_catalog=(), roster=None, **context_fields
-        )
-    catalog: tuple[DelegateCatalogEntry, ...] = ()
-    if workspace_id is not None:
-        catalog = await AgentDefinitionService(db).list_delegate_catalog(workspace_id)
-    roster = None
-    if team_definition_id is not None:
-        members = await TeamService(db).list_roster(session_id)
-        roster = tuple((member.name, member.role) for member in members)
+    else:
+        if workspace_id is not None:
+            catalog = await AgentDefinitionService(db).list_delegate_catalog(workspace_id)
+        if team_definition_id is not None:
+            members = await TeamService(db).list_roster(session_id)
+            roster = tuple((member.name, member.role) for member in members)
     return TurnConfigSource(
-        agent=None, delegate_catalog=catalog, roster=roster, **context_fields
+        agent=agent,
+        delegate_catalog=catalog,
+        roster=roster,
+        context_kind=context.kind if context is not None else None,
+        context_id=context.id if context is not None else None,
+        context_state=dict(context.state or {}) if context is not None else {},
     )
 
 

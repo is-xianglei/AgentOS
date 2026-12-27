@@ -23,7 +23,7 @@ from nats.js.client import JetStreamContext
 from nats.js.errors import NotFoundError
 
 from core.config import settings
-from core.errors import AgentException
+from core.errors import AgentException, safe_exception_info
 from database.tasks import TaskRequest
 
 logger = logging.getLogger(__name__)
@@ -104,7 +104,7 @@ def subject(name: str) -> str:
 async def _connection(*, ensure_stream: bool = True) -> nats.NATS:
     """按需建立连接。只读监测不能创建或更新工作队列。"""
     global _nc, _stream_ready
-    if not task_queue_configured():
+    if not settings.nats_url:
         raise TaskQueueUnavailable("任务队列未配置（AGENTOS_NATS_URL）")
     async with _connect_lock:
         if _nc is None or _nc.is_closed:
@@ -143,7 +143,9 @@ async def consumer_status(name: str, durable: str) -> ConsumerStatus:
     except TimeoutError:
         return ConsumerStatus(False, False, error="读取任务队列状态超时")
     except Exception as exc:
-        logger.warning("读取消费者状态失败，主题=%s，异常=%s", name, type(exc).__name__)
+        logger.warning(
+            "读取消费者状态失败，主题=%s", name, exc_info=safe_exception_info(exc)
+        )
         return ConsumerStatus(False, False, error="读取任务队列状态失败")
 
     if info.config.filter_subject != subject(name):
@@ -162,7 +164,9 @@ async def consumer_status(name: str, durable: str) -> ConsumerStatus:
     except TimeoutError:
         error = "任务消费者探活超时"
     except Exception as exc:
-        logger.warning("任务消费者探活失败，主题=%s，异常=%s", name, type(exc).__name__)
+        logger.warning(
+            "任务消费者探活失败，主题=%s", name, exc_info=safe_exception_info(exc)
+        )
         error = "任务消费者探活失败"
     return ConsumerStatus(
         available=nc.is_connected and not info.paused,
@@ -224,12 +228,11 @@ async def dispatch_committed(requests: list[TaskRequest]) -> None:
         try:
             await publish(request.name, request.payload, request.msg_id)
         except TaskQueueUnavailable as exc:
-            logger.error(
+            logger.exception(
                 "业务已提交，任务派发未确认，主题=%s，消息ID=%s，允许自动恢复=%s",
                 request.name,
                 request.msg_id,
                 request.recoverable,
-                exc_info=True,
             )
             if not request.recoverable:
                 failed = exc
@@ -281,7 +284,9 @@ async def _consume(spec: ConsumerSpec) -> None:
                     probe = await nc.subscribe(monitor, cb=answer_probe)
                     ready = True
                 except Exception as exc:
-                    logger.warning("订阅任务探活失败，主题=%s，异常=%s", spec.name, type(exc).__name__)
+                    logger.warning(
+                        "订阅任务探活失败，主题=%s", spec.name, exc_info=safe_exception_info(exc)
+                    )
                 backoff = 1
                 while True:
                     free = limit - len(inflight)
@@ -327,8 +332,8 @@ async def _handle(spec: ConsumerSpec, message: Msg) -> None:
     try:
         payload = json.loads(message.data)
         if not isinstance(payload, dict):
-            raise ValueError("任务消息必须是对象")
-    except ValueError as exc:
+            raise TypeError("任务消息必须是对象")
+    except (ValueError, TypeError) as exc:
         logger.error("任务消息无效，主题=%s，异常=%s", spec.name, type(exc).__name__)
         await message.term()
         return

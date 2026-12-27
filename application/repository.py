@@ -3,10 +3,10 @@
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import CursorResult, and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -263,8 +263,10 @@ class ApplicationRepository:
         # 同哈希上传先锁记录再写对象。即使复用旧制品，也要覆盖本次上传的授权窗口。
         renew = {"updated_at": func.clock_timestamp(), "is_deleted": False, "deleted_at": None}
         stmt = stmt.on_conflict_do_update(constraint="uq_application_artifacts_content", set_=renew)
-        stmt = stmt.returning(ApplicationArtifactRecord).execution_options(populate_existing=True)
-        return (await self.db.execute(stmt)).scalar_one()
+        returning = stmt.returning(ApplicationArtifactRecord).execution_options(
+            populate_existing=True
+        )
+        return (await self.db.execute(returning)).scalar_one()
 
     async def recover_artifacts(self, kind: str, objects: dict[str, tuple[str, int]]) -> int:
         """只补齐缺失元数据。已删除记录和扫描期间并发登记的记录都以数据库为准。"""
@@ -372,7 +374,7 @@ class ApplicationRepository:
             .execution_options(synchronize_session=False)
         )
         result = await self.db.execute(stmt)
-        return result.rowcount
+        return cast(CursorResult[Any], result).rowcount
 
     def _unused_artifacts(self, grace: timedelta) -> Select[tuple[UUID]]:
         artifact = ApplicationArtifactRecord
@@ -646,7 +648,7 @@ class ApplicationRepository:
             )
             .values(lease_expires_at=now + timedelta(seconds=lease_seconds))
         )
-        return result.rowcount == 1
+        return cast(CursorResult[Any], result).rowcount == 1
 
     async def complete_build(self, claim: BuildClaim, output_artifact_id: UUID) -> bool:
         output = await self.get_artifact(output_artifact_id, kind="frontend", lock=True)

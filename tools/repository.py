@@ -1,9 +1,9 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import CursorResult, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -213,7 +213,7 @@ class ToolRepository:
             .execution_options(synchronize_session=False)
         )
         result = await self.db.execute(stmt)
-        return (result.rowcount or 0) > 0
+        return (cast(CursorResult[Any], result).rowcount or 0) > 0
 
     async def settle_ledger(
         self,
@@ -241,7 +241,7 @@ class ToolRepository:
             .execution_options(synchronize_session=False)
         )
         result = await self.db.execute(stmt)
-        return (result.rowcount or 0) > 0
+        return (cast(CursorResult[Any], result).rowcount or 0) > 0
 
     async def list_ledger(
         self,
@@ -299,7 +299,7 @@ class ToolRepository:
             .execution_options(synchronize_session=False)
         )
         result = await self.db.execute(stmt)
-        return result.rowcount or 0
+        return cast(CursorResult[Any], result).rowcount or 0
 
     async def list_by_status(self, run_ids: Sequence[UUID], status: str) -> list[ToolCallRecord]:
         """这些运行里处于 status 的记录，按开始先后。"""

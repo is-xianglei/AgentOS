@@ -1,6 +1,5 @@
 """工作区角色、权限目录及其分配关系。"""
 
-from typing import ClassVar
 from uuid import UUID
 
 from sqlalchemy import (
@@ -51,7 +50,7 @@ class RoleRecord(Base):
 
 class PermissionRecord(Base):
     __tablename__ = "permissions"
-    __table_args__: ClassVar[dict[str, str]] = {"schema": "permission", "comment": "平台业务权限目录"}
+    __table_args__ = ({"schema": "permission", "comment": "平台业务权限目录"},)
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="权限点ID")
     code: Mapped[str] = mapped_column(String(100), unique=True, comment="唯一权限编码")

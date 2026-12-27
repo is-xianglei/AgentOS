@@ -122,7 +122,7 @@ def _capabilities(access: RuntimeAccess) -> dict[str, Any]:
     return data
 
 
-class ApplicationRuntimeGetPageContextTool(PydanticTool):
+class ApplicationRuntimeGetPageContextTool(PydanticTool[PageInput]):
     name = "application_runtime_get_page_context"
     description = (
         "读取正式发布版或预览构建关联的本体、发言时的页面快照及可用字段、动作参数和页面命令。"
@@ -203,7 +203,7 @@ class ApplicationRuntimeReadInput(PageInput):
     )
 
 
-class ApplicationRuntimeReadTool(PydanticTool):
+class ApplicationRuntimeReadTool(PydanticTool[ApplicationRuntimeReadInput]):
     name = "application_runtime_read"
     description = (
         "按当前应用授权查询实例或关系。items 仅含本页，total 为匹配实例总数，"
@@ -234,7 +234,7 @@ class ApplicationRuntimeRunActionInput(PageInput, ActionInput):
     action_id: UUID = Field(description="该本体在当前应用获准的动作 ID")
 
 
-class ApplicationRuntimeRunActionTool(PydanticTool):
+class ApplicationRuntimeRunActionTool(PydanticTool[ApplicationRuntimeRunActionInput]):
     name = "application_runtime_run_action"
     description = (
         "仅在用户明确要求执行时提交当前正式应用获准的业务动作，无 dry_run。"
@@ -276,7 +276,7 @@ class ApplicationUICommandInput(PageInput):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-class ApplicationUICommandTool(PydanticTool):
+class ApplicationUICommandTool(PydanticTool[ApplicationUICommandInput]):
     name = "application_ui_command"
     description = (
         "按声明的命令名和输入结构向发言所在的页面发送一条 UI 命令。"

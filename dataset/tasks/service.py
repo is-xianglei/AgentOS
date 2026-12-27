@@ -891,6 +891,8 @@ class TaskService:
         column_key = "expected_columns" if pipeline.engine == "n8n" else "output_columns"
         engine_columns = config.get(column_key) or []
         await self.db.flush()
+        if task.execution_token is None:
+            raise AgentException.message("数据任务尚未取得执行租约")
         return RunTicket(
             workspace_id=workspace_id,
             task_id=task.id,

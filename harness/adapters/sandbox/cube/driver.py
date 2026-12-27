@@ -29,6 +29,8 @@ from cubesandbox import (
     Sandbox,
     SandboxNotFoundError,
     Volume,
+    VolumeInfo,
+    VolumeMount,
 )
 
 from harness.adapters.sandbox.cube.errors import (
@@ -234,6 +236,7 @@ class CubeSandboxDriver:
         _validate_volume_id(volume_id)
 
         def ensure() -> None:
+            volume: Volume | VolumeInfo
             try:
                 if create:
                     volume = Volume.create(volume_id, driver="juicefs", config=self._config)
@@ -255,7 +258,7 @@ class CubeSandboxDriver:
         await self._call(lambda: Volume.destroy(volume_id, config=self._config), volume=True)
 
     async def create(self, spec: SandboxSpec, *, from_snapshot: str | None = None) -> SandboxRef:
-        volume_mounts = None
+        volume_mounts: dict[str, Volume | VolumeInfo | VolumeMount | str] | None = None
         if spec.volume_id is not None:
             _validate_volume_id(spec.volume_id)
             volume_mounts = {SANDBOX_VOLUME_ROOT: spec.volume_id}

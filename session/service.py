@@ -1,3 +1,4 @@
+import builtins
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -555,11 +556,11 @@ class SessionService:
             team_definition_id=team_definition_id,
         )
 
-    async def list(self) -> list[SessionRecord]:
+    async def list(self) -> builtins.list[SessionRecord]:
         """查询全部会话列表。"""
         return await self.repo.list()
 
-    async def list_by_user(self, user_id: UUID) -> list[SessionRecord]:
+    async def list_by_user(self, user_id: UUID) -> builtins.list[SessionRecord]:
         """查询指定用户的会话列表。"""
         return await self.repo.list_by_user(user_id)
 
@@ -567,7 +568,7 @@ class SessionService:
         self,
         user_id: UUID,
         workspace_id: UUID,
-    ) -> list[SessionRecord]:
+    ) -> builtins.list[SessionRecord]:
         """查询当前工作区内的用户会话。"""
         return await self.repo.list_by_user_and_workspace(user_id, workspace_id)
 
@@ -618,7 +619,7 @@ class SessionService:
         return response
 
     async def populate_application_versions(
-        self, responses: list[SessionResponse], user_id: UUID, workspace_id: UUID
+        self, responses: builtins.list[SessionResponse], user_id: UUID, workspace_id: UUID
     ) -> None:
         """版本号在发布时才确定，展示时批量补全，避免会话存储过期的版本号。"""
         from application.service import ApplicationService
@@ -646,7 +647,7 @@ class SessionService:
         self,
         user_id: UUID,
         workspace_id: UUID,
-    ) -> list[tuple[SessionRecord, str]]:
+    ) -> builtins.list[tuple[SessionRecord, str]]:
         """查询当前工作区可读的普通会话，连同派生的运行态。"""
         department_scope_ids, group_ids = await self._sharing_scope(user_id, workspace_id)
         rows = await self.repo.list_accessible(
@@ -668,7 +669,7 @@ class SessionService:
         target_ids: Collection[UUID],
         context_kind: str | None = None,
         development_target_ids: Collection[UUID] | None = None,
-    ) -> list[SessionResponse]:
+    ) -> builtins.list[SessionResponse]:
         """在调用方已授权的应用版本内，按会话读权限查询应用会话。"""
         if not target_ids:
             return []
@@ -698,7 +699,7 @@ class SessionService:
         self,
         user_id: UUID,
         workspace_id: UUID,
-    ) -> tuple[list[UUID], list[UUID]]:
+    ) -> tuple[builtins.list[UUID], builtins.list[UUID]]:
         """解析会话共享使用的部门和群组范围，并校验当前工作区成员资格。"""
         membership = await WorkspaceService(self.db).require_active_membership(
             workspace_id,
@@ -842,7 +843,7 @@ class SessionService:
 
     async def application_inputs(
         self, session_id: UUID, turn_id: UUID, user_id: UUID, workspace_id: UUID
-    ) -> list[ApplicationInputView]:
+    ) -> builtins.list[ApplicationInputView]:
         """限定本轮草稿或正式版本，防止工具从其他页面、其他轮次取到发言。"""
         context = await self.require_active_context(session_id, user_id, workspace_id)
         turn = await self.get_turn_required(turn_id)
@@ -1085,9 +1086,9 @@ class SessionService:
         workspace_id: UUID,
         *,
         visibility: str,
-        user_ids: list[UUID],
-        department_ids: list[UUID],
-        group_ids: list[UUID],
+        user_ids: builtins.list[UUID],
+        department_ids: builtins.list[UUID],
+        group_ids: builtins.list[UUID],
     ) -> SessionRecord:
         """校验并覆盖会话共享范围，部门范围在读取时动态包含子部门。"""
         session = await self.require_write_access(session_id, actor_user_id, workspace_id)
@@ -1356,7 +1357,7 @@ class SessionService:
 
     async def delete_many(
         self,
-        ids: list[UUID],
+        ids: builtins.list[UUID],
         actor_user_id: UUID,
         workspace_id: UUID,
     ) -> int:
@@ -1376,7 +1377,7 @@ class SessionService:
         )
         return await self._delete_with_sandboxes(session_ids)
 
-    async def _delete_with_sandboxes(self, session_ids: list[UUID]) -> int:
+    async def _delete_with_sandboxes(self, session_ids: builtins.list[UUID]) -> int:
         if not session_ids:
             return 0
         sandboxes = SandboxService(self.db)
@@ -1482,7 +1483,7 @@ class SessionService:
         additional_context: str | None = None,
         *,
         client_input_id: str | None = None,
-        artifact_ids: list[UUID] | None = None,
+        artifact_ids: builtins.list[UUID] | None = None,
         artifact_references: tuple[ArtifactView, ...] | None = None,
         new_session: bool = False,
         application_context: dict[str, Any] | None = None,
@@ -1570,8 +1571,9 @@ class SessionService:
         )
         if current != routing.default:
             raise AgentException.message("会话默认执行对象已变更，请刷新后重试", status_code=409)
-        received = await self.repo.get_input(received.id)
-        assert received is not None
+        refreshed = await self.repo.get_input(received.id)
+        assert refreshed is not None
+        received = refreshed
         # 临时委派不改默认对象的模型偏好。显式提交的模型选项仍按会话设置保存。
         if not routing.temporary or model_options:
             await self.apply_model_options(session, user_id, workspace_id, model_options or {})
@@ -1589,7 +1591,7 @@ class SessionService:
         client_input_id: str,
         session_id: UUID | None,
         content: str,
-        artifact_ids: list[UUID],
+        artifact_ids: builtins.list[UUID],
         *,
         new_session: bool,
         application_context: dict[str, Any] | None = None,
@@ -1631,7 +1633,7 @@ class SessionService:
         client_input_id: str,
         session_id: UUID | None,
         content: str,
-        artifact_ids: list[UUID] | None = None,
+        artifact_ids: builtins.list[UUID] | None = None,
         application_context: dict[str, Any] | None = None,
         routing: ExecutionRouting | None = None,
     ) -> ClientInputReplay | None:
@@ -1935,8 +1937,8 @@ class SessionService:
         if not current or (current["type"] != "team" and not current.get("mentioned")):
             inputs = await self.repo.lock_pending_inputs(session_id, INPUT_CLAIM_LIMIT)
             expected = ExecutionTarget.from_dict(current)
-            for item in inputs:
-                data = item.execution_target or {}
+            for pending_input in inputs:
+                data = pending_input.execution_target or {}
                 isolated = (
                     data.get("mentioned")
                     or data.get("temporary")
@@ -1944,7 +1946,7 @@ class SessionService:
                 )
                 if isolated:
                     if active is None and not pending:
-                        pending.append(item)
+                        pending.append(pending_input)
                         team = False
                     break
                 target = ExecutionTarget.from_dict(data) if "type" in data else None
@@ -1952,7 +1954,7 @@ class SessionService:
                     expected = target
                 if target != expected:
                     break
-                pending.append(item)
+                pending.append(pending_input)
         if team:
             lead_mail = await TeamService(self.db).lock_lead_mail(
                 session_id, INPUT_CLAIM_LIMIT
@@ -2068,7 +2070,7 @@ class SessionService:
             client_input_ids=tuple(item.client_input_id for item in claimed.inputs),
         )
 
-    async def pending_inputs(self, session_id: UUID) -> list[PendingInput]:
+    async def pending_inputs(self, session_id: UUID) -> builtins.list[PendingInput]:
         """排队中、还没被认领的用户发言（P3 的「排队中」），按到达先后；带负责它们的回合。"""
         records = await self.repo.list_pending_inputs(session_id)
         if not records:
@@ -2135,7 +2137,7 @@ class SessionService:
             return None
         return progress
 
-    async def turn_summaries(self, session_id: UUID) -> list[TurnSummary]:
+    async def turn_summaries(self, session_id: UUID) -> builtins.list[TurnSummary]:
         """按轮次汇总结果未知的工具调用，包括本轮 Team 成员独立的激活账本。"""
         from team.service import TeamService
 
@@ -2166,7 +2168,9 @@ class SessionService:
             for turn in turns
         ]
 
-    async def message_inputs(self, message_ids: list[UUID]) -> dict[UUID, list[tuple[UUID, str | None]]]:
+    async def message_inputs(
+        self, message_ids: builtins.list[UUID]
+    ) -> dict[UUID, builtins.list[tuple[UUID, str | None]]]:
         """这些消息认领入史的用户发言：消息 ID → (输入 ID, 客户端发言ID)（按到达先后）；没有认领输入的消息不在其中。"""
         return await self.repo.inputs_by_message(message_ids)
 
@@ -2314,12 +2318,14 @@ class SessionService:
             stream_offset=stream_offset,
         )
 
-    async def list_messages(self, session_id: UUID) -> list[SessionMessage]:
+    async def list_messages(self, session_id: UUID) -> builtins.list[SessionMessage]:
         """查询指定会话的消息历史。"""
         await self.get_required(session_id)
         return await self.repo.list_messages(session_id)
 
-    async def list_messages_in_flight(self, session_id: UUID) -> list[tuple[SessionMessage, bool]]:
+    async def list_messages_in_flight(
+        self, session_id: UUID
+    ) -> builtins.list[tuple[SessionMessage, bool]]:
         """会话消息历史，每条带上是否属于执行中的运行（§13.4、P3）。
 
         执行中状态按所属轮次的当前状态判断；终结后的消息作为会话历史读取。
@@ -2343,7 +2349,7 @@ class SessionService:
         through_message_id: UUID,
         required_message_ids: tuple[UUID, UUID],
         limit: int,
-    ) -> list[SessionMessage]:
+    ) -> builtins.list[SessionMessage]:
         """读取同一上下文内的记忆提取窗口，固定保留本轮起止消息。
 
         供 memory 域的提取任务跨域读取；会话与轮次的存在性和归属由调用方先行确认，这里不重复查询。
@@ -2365,7 +2371,7 @@ class SessionService:
         """按提取窗口的消息 ID 返回用户发言原文，无可核对输入的消息不返回。"""
         return await self.repo.extraction_user_inputs(session_id, user_id, message_ids)
 
-    async def load_context(self, session_id: UUID) -> list[dict[str, Any]]:
+    async def load_context(self, session_id: UUID) -> builtins.list[dict[str, Any]]:
         """按“有效快照 + 水位后消息”加载可恢复的会话上下文。"""
         await self.get_required(session_id)
         snapshot = await self.repo.latest_snapshot(session_id)
@@ -2388,7 +2394,7 @@ class SessionService:
         turn: SessionTurnRecord,
         snapshot: SessionSnapshot | None,
         rendered_memories: str | None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], UUID | None]:
+    ) -> tuple[builtins.list[dict[str, Any]], builtins.list[dict[str, Any]], UUID | None]:
         """分别加载可压缩历史和必须原样保留的本轮上下文，返回 (history, current, through_message_id)。
 
         through_message_id 只标记快照之后新增的历史，空值表示本轮没有新的压缩范围。
@@ -2425,7 +2431,9 @@ class SessionService:
         through_message_id = history_messages[-1].id if history_messages else None
         return history, current, through_message_id
 
-    async def _history_context(self, messages: list[SessionMessage]) -> list[dict[str, Any]]:
+    async def _history_context(
+        self, messages: builtins.list[SessionMessage]
+    ) -> builtins.list[dict[str, Any]]:
         """历史消息转成上下文：跳过其他执行中运行的消息（写者槽保证正常不会命中，纵深防御，§13.4）；
         没有正常完成的回合在它已落库的内容之后加一句未完成标记，只进请求不落库（§13.3）。"""
         states = await self.repo.turn_states(
@@ -2452,7 +2460,7 @@ class SessionService:
     async def save_compact_snapshot(
         self,
         session_id: UUID,
-        messages: list[dict[str, Any]],
+        messages: builtins.list[dict[str, Any]],
         summary: str,
         through_message_id: UUID,
     ) -> SessionSnapshot:
@@ -2469,12 +2477,12 @@ class SessionService:
 
     def _messages_to_context(
         self,
-        messages: list[SessionMessage],
+        messages: builtins.list[SessionMessage],
         *,
-        additional_contexts: Mapping[UUID, list[str]] | None = None,
+        additional_contexts: Mapping[UUID, builtins.list[str]] | None = None,
         rendered_memories_message_id: UUID | None = None,
         rendered_memories: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> builtins.list[dict[str, Any]]:
         """把持久化消息转换为中立上下文，可对指定消息创建临时请求副本。
 
         additional_contexts 按消息 ID 给出要追加在正文之后的附加上下文（多条按到达先后，段间空一行）。
@@ -2797,7 +2805,7 @@ class SessionService:
         *,
         base_snapshot_id: UUID | None,
         through_message_id: UUID,
-        messages: list[dict[str, Any]],
+        messages: builtins.list[dict[str, Any]],
         summary: str,
     ) -> ManualCompaction:
         """重读历史水位和快照基线，防止覆盖生成摘要期间发生的更新。"""
@@ -2884,7 +2892,7 @@ class SessionService:
         self,
         session_id: UUID,
         base_snapshot_id: UUID | None,
-        messages: list[dict[str, Any]],
+        messages: builtins.list[dict[str, Any]],
         summary: str,
         through_message_id: UUID,
     ) -> UUID | None:

@@ -52,7 +52,7 @@ def _business_bucket_exists() -> bool:
     from core.config import settings
     from core.object_storage import object_storage_configured
 
-    if not object_storage_configured():
+    if not settings.minio_endpoint or not object_storage_configured():
         raise ValueError("AGENTOS_MINIO_* 配置不完整")
     # 只检查业务桶。限定探测时长，不走写入时自动创建桶的流程。
     with PoolManager(timeout=Timeout(connect=5, read=10), retries=False) as http:
@@ -67,10 +67,10 @@ def _business_bucket_exists() -> bool:
 
 
 async def _smoke_test(driver: SandboxDriver, config: SandboxConfig) -> bool:
-    from cubesandbox import Volume
+    from cubesandbox import CubeSandboxError, Volume
 
     from harness.bootstrap import _cube_settings
-    from harness.domain.sandbox import SANDBOX_VOLUME_ROOT, FileWrite, SandboxUser
+    from harness.domain.sandbox import SANDBOX_VOLUME_ROOT, FileWrite, SandboxError, SandboxUser
 
     volume_id = f"agentos-check-{uuid4().hex}"
     labels = {"agentos-juicefs-check": volume_id}
@@ -84,7 +84,7 @@ async def _smoke_test(driver: SandboxDriver, config: SandboxConfig) -> bool:
         volume = await asyncio.to_thread(
             Volume.create, volume_id, driver="juicefs", config=_cube_settings().sdk_config(),
         )
-    except Exception as exc:
+    except (CubeSandboxError, OSError, ValueError) as exc:
         _report_error("创建 JuiceFS 自检卷", exc)
         return False
     if volume.volume_id != volume_id or volume.name != volume_id:
@@ -131,12 +131,12 @@ async def _smoke_test(driver: SandboxDriver, config: SandboxConfig) -> bool:
                     stage = "销毁自检沙箱"
                     raise
         passed = True
-    except Exception as exc:
+    except (SandboxError, OSError, ValueError, RuntimeError) as exc:
         _report_error(stage, exc)
     finally:
         try:
             await driver.destroy_volume(volume_id)
-        except Exception as exc:
+        except (SandboxError, OSError) as exc:
             _report_error("清理自检卷", exc)
             sys.stderr.write("请按本次自检标识核实资源。\n")
             passed = False
@@ -146,8 +146,13 @@ async def _smoke_test(driver: SandboxDriver, config: SandboxConfig) -> bool:
 
 
 async def _run(smoke_test: bool) -> int:
+    from minio.error import MinioException
+    from urllib3.exceptions import HTTPError
+
     from core.config import settings
+    from core.errors import AgentException
     from harness.bootstrap import close_sandbox_driver, sandbox_config, sandbox_driver
+    from harness.domain.sandbox import SandboxError
 
     try:
         bucket_ready = await asyncio.to_thread(_business_bucket_exists)
@@ -155,7 +160,7 @@ async def _run(smoke_test: bool) -> int:
             sys.stdout.write("AgentOS MinIO 业务桶存在。\n")
         else:
             sys.stderr.write("AGENTOS_MINIO_BUCKET 指定的业务桶不存在。\n")
-    except Exception as exc:
+    except (MinioException, HTTPError, OSError, ValueError) as exc:
         bucket_ready = False
         _report_error("检查 AgentOS MinIO 业务桶（AGENTOS_MINIO_*）", exc)
     if settings.sandbox_driver != "cube":
@@ -169,7 +174,7 @@ async def _run(smoke_test: bool) -> int:
             labels = {"agentos-deployment": config.deployment_tag}
             await driver.inventory(labels)
             sys.stdout.write("Cube 控制面清单可读取。\n")
-        except Exception as exc:
+        except (AgentException, SandboxError, OSError, ValueError) as exc:
             _report_error("检查 Cube 控制面（AGENTOS_CUBE_*、AGENTOS_SANDBOX_*）", exc)
             return 1
         if not smoke_test:
@@ -195,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         sys.stderr.write("自检已中断。如曾开始创建资源，请核实本次自检标识。\n")
         return 130
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  命令行边界统一脱敏，禁止打印配置校验原文。
         _report_error("加载配置或执行自检", exc)
         return 1
 

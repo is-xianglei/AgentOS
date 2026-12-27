@@ -339,7 +339,7 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _check_refresh_cookie(self) -> "Settings":
+    def _check_refresh_cookie(self) -> Settings:
         """Refresh Token Cookie 使用跨站模式时必须启用 Secure，并限制作用路径。"""
         if self.jwt_refresh_cookie_samesite == "none" and not self.jwt_refresh_cookie_secure:
             raise ValueError(
@@ -469,7 +469,7 @@ class Settings(BaseSettings):
 
 
 # 全局单例:导入时即完成加载 / 解析 / 校验。
-settings = Settings()
+settings = Settings.model_validate({})
 
 
 # --- 非环境变量的代码常量 ----------------------------------------------------

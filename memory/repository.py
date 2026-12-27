@@ -2,9 +2,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import and_, delete, false, func, or_, select, text, update
+from sqlalchemy import (
+    CursorResult,
+    and_,
+    delete,
+    false,
+    func,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -943,7 +954,7 @@ class MemoryRepository:
             )
         )
         # 调用方已持有 Space 行锁，正常必删 1 行；否则按并发变更处理，整笔回滚。
-        if result.rowcount != 1:
+        if cast(CursorResult[Any], result).rowcount != 1:
             raise RuntimeError("彻底删除Memory空间时检测到并发变更")
         await self.db.flush()
         return counts
@@ -956,7 +967,7 @@ class MemoryRepository:
         space_id: UUID | None = None,
     ) -> list[MemorySpaceRecord]:
         """按稳定游标分页扫描需要执行保留策略的 Space。"""
-        conditions = [MemorySpaceRecord.is_deleted.is_(False)]
+        conditions: list[ColumnElement[bool]] = [MemorySpaceRecord.is_deleted.is_(False)]
         if after_space_id is not None:
             conditions.append(MemorySpaceRecord.id > after_space_id)
         if space_id is not None:

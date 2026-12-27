@@ -379,8 +379,8 @@ def normalize_items(items: list[Any], limit: int) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in items:
         if isinstance(item, dict):
-            value = item.get("json") if isinstance(item.get("json"), dict) else item
-            rows.append(dict(value))
+            value = item.get("json")
+            rows.append(dict(value if isinstance(value, dict) else item))
         else:
             rows.append({"value": item})
     return rows

@@ -82,7 +82,7 @@ def _parse_time(value: Any) -> datetime:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=UTC)
     try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value))
     except ValueError as exc:
         raise ExpressionError(f"不是时间：{value!r}") from exc
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)

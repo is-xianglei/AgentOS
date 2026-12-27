@@ -1,5 +1,6 @@
 """数据源数据库访问。"""
 
+import builtins
 from uuid import UUID
 
 from sqlalchemy import select
@@ -12,7 +13,7 @@ class DataSourceRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def list(self, workspace_id: UUID) -> list[DataSourceRecord]:
+    async def list(self, workspace_id: UUID) -> builtins.list[DataSourceRecord]:
         stmt = (
             select(DataSourceRecord)
             .where(
@@ -25,7 +26,7 @@ class DataSourceRepository:
 
     async def list_for_member(
         self, workspace_id: UUID, member_id: UUID
-    ) -> list[DataSourceRecord]:
+    ) -> builtins.list[DataSourceRecord]:
         stmt = (
             select(DataSourceRecord)
             .join(
@@ -82,14 +83,14 @@ class DataSourceRepository:
         await self.db.flush()
         return record
 
-    async def grants(self, source_id: UUID) -> list[DataSourceGrantRecord]:
+    async def grants(self, source_id: UUID) -> builtins.list[DataSourceGrantRecord]:
         stmt = select(DataSourceGrantRecord).where(
             DataSourceGrantRecord.data_source_id == source_id,
             DataSourceGrantRecord.is_deleted.is_(False),
         )
         return list(await self.db.scalars(stmt))
 
-    async def all_grants(self, source_id: UUID) -> list[DataSourceGrantRecord]:
+    async def all_grants(self, source_id: UUID) -> builtins.list[DataSourceGrantRecord]:
         stmt = select(DataSourceGrantRecord).where(
             DataSourceGrantRecord.data_source_id == source_id
         )

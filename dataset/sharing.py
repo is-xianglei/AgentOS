@@ -286,7 +286,7 @@ class DatasetShareService:
         snapshot = await self.datasets.manual_snapshot(
             None, share.dataset_id, _ACTION, with_bindings=True
         )
-        changes = ()
+        changes: tuple[ShareChange, ...] = ()
         if share.permission == "edit":
             share_changes = await self.repo.share_changes(share.id, _PUBLIC_CHANGES)
             changes = tuple(change_view(item) for item in share_changes)

@@ -11,7 +11,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -41,6 +41,8 @@ from market.schemas import (
     MarketSubmitRequest,
     MarketVersionDetailResponse,
     MarketVersionResponse,
+    SkillOutcomeAction,
+    ToolDropReason,
 )
 from skill.bundle import SkillMdParses
 from skill.service import SkillService
@@ -257,7 +259,7 @@ class SkillStep:
     """安装或升级时对一个 Skill 的处理。action 的取值见 schemas.SkillOutcomeAction。"""
 
     name: str
-    action: str
+    action: SkillOutcomeAction
     skill_id: UUID | None
     # 要写入的 Skill 快照；只解绑的托管 Skill 没有。
     snapshot: dict[str, Any] | None = None
@@ -267,14 +269,14 @@ class SkillStep:
 class InstallPlan:
     """安装或升级会发生什么。blockers 非空时不能执行，执行时报第一条原因。"""
 
-    mode: str
+    mode: Literal["install", "upgrade"]
     target_version_number: int
     installed_version_number: int | None = None
     blockers: list[str] = field(default_factory=list)
     agent_name_conflict: bool = False
     tool_ids: list[UUID] = field(default_factory=list)
     bound_tool_keys: list[str] = field(default_factory=list)
-    dropped_tools: dict[str, str] = field(default_factory=dict)
+    dropped_tools: dict[str, ToolDropReason] = field(default_factory=dict)
     skill_steps: list[SkillStep] = field(default_factory=list)
 
 
@@ -1016,7 +1018,7 @@ class MarketService:
             decision = await self.skill_service.preview_install_from_snapshot(
                 workspace_id, skill_snapshot, parses
             )
-            action = decision.action
+            action: SkillOutcomeAction = decision.action
             # 同名记录就是仍存在的托管 Skill（判定结果只会是复用或冲突），升级时直接覆盖。
             if decision.skill_id is not None and decision.skill_id in live_managed_ids:
                 action = "overwrite"

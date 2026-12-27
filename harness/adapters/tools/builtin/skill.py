@@ -106,7 +106,7 @@ class SkillInput(BaseModel):
     name: str = Field(description="要加载的 skill 名称(取自系统提示中的可用 skill 清单)")
 
 
-class SkillTool(PydanticTool):
+class SkillTool(PydanticTool[SkillInput]):
     name = "Skill"
     description = (
         "加载指定 skill 的完整说明并注入上下文。"
@@ -177,7 +177,7 @@ class SkillResourceInput(BaseModel):
     relative_path: str = Field(description="资源相对路径,如 references/cli.md")
 
 
-class SkillResourceTool(PydanticTool):
+class SkillResourceTool(PydanticTool[SkillResourceInput]):
     name = "SkillResource"
     description = "按 Skill 返回的资源清单和相对路径读取单个文件。"
     input_model = SkillResourceInput
@@ -218,7 +218,9 @@ def context_skill_tools(
     """将同一可信范围同时用于技能正文和附属资源。"""
     scope = _SkillReadScope(context_kind, verification_turn_id)
     readers = SkillTool(scope), SkillResourceTool(scope)
-    profiles = CONTEXT_LEADS if verification_turn_id is None else frozenset({"subagent"})
+    profiles: frozenset[ToolProfile] = (
+        CONTEXT_LEADS if verification_turn_id is None else frozenset({"subagent"})
+    )
     for tool in readers:
         tool.policy = replace(tool.policy, bindable_profiles=frozenset(), callable_profiles=profiles)
     return readers
@@ -234,7 +236,7 @@ class SkillRunInput(BaseModel):
     stdin: str | None = Field(default=None, description="写入脚本标准输入的文本")
 
 
-class SkillRunTool(PydanticTool, Reconcilable):
+class SkillRunTool(PydanticTool[SkillRunInput], Reconcilable):
     name = "SkillRun"
     description = (
         "在会话沙箱里执行指定 skill 的脚本(scripts/ 下),返回退出码与 stdout/stderr。"

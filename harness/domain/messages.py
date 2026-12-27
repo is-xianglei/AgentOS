@@ -396,7 +396,7 @@ class ToolResult:
 type Message = UserMessage | AssistantMessage | ToolResult
 
 
-def message_from_row(role: str, content: Any) -> Message:
+def message_from_row(role: str | None, content: Any) -> Message:
     """按角色把一条落库/上下文消息还原为领域消息,未知角色抛中文异常。
 
     三种 content 形状:user 为字符串或中立文本/附件块数组、assistant 为中立块数组、tool 为字典;

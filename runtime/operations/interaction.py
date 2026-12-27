@@ -91,7 +91,7 @@ class SuspensionView:
     updated_at: datetime
 
     @classmethod
-    def of(cls, record: RuntimeSuspensionRecord) -> "SuspensionView":
+    def of(cls, record: RuntimeSuspensionRecord) -> SuspensionView:
         return cls(
             id=record.id,
             session_id=record.session_id,

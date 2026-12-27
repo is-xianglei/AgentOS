@@ -13,17 +13,17 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import Session, with_loader_criteria
 
-from core.config import Settings, settings
-from core.task_queue import dispatch_committed
-from database.errors import database_timeout_error
-from database.base import Base
-from database.tasks import register_dispatcher
-
 # 实体分散到各 feature 包后，导入单个模型不再连带注册其余实体，
 # 而跨包的字符串式 relationship（如 UserRecord.sessions 指向 SessionRecord）
 # 要求映射配置时全部实体在册，否则首次查询即报 InvalidRequestError。
 # 在此副作用导入 registry，保证“能拿到 session 就一定已注册全部映射”。
-import database.registry  # noqa: F401,E402
+import database.registry  # noqa: F401
+from core.config import Settings, settings
+from core.errors import AgentException
+from core.task_queue import dispatch_committed
+from database.base import Base
+from database.errors import database_timeout_error
+from database.tasks import register_dispatcher
 
 
 def connect_args(config: Settings, *, application_name: str | None = None) -> dict[str, Any]:
@@ -60,6 +60,8 @@ def build_engine(config: Settings) -> AsyncEngine:
     连接池按并发执行数推导。常驻连接承载请求与后台 Worker，溢出按本进程可同时运行的 Agent 数量预留。
     服务端 max_connections 须不小于进程数 × (db_pool_size + run_max_local_executions) 再加管理余量。
     """
+    if not config.database_url:
+        raise AgentException.message("未配置 AGENTOS_DATABASE_URL")
     return create_async_engine(
         config.database_url,
         pool_pre_ping=True,

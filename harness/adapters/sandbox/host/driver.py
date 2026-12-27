@@ -14,6 +14,7 @@ import shutil
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 from harness.adapters.sandbox.helper import codec
@@ -163,7 +164,7 @@ class HostSandboxDriver:
 
     # ---- 命令 ----
 
-    async def _helper(self, ref: SandboxRef, args: Sequence[str]) -> dict[str, object]:
+    async def _helper(self, ref: SandboxRef, args: Sequence[str]) -> dict[str, Any]:
         root = self.layout(ref).commands
         result = await self._run(
             [sys.executable, str(_HELPER), *codec.with_root(root, args)],

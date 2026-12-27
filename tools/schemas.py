@@ -23,7 +23,6 @@ class ToolResponse(BaseModel):
     model_config = {"from_attributes": True}
 
     @computed_field(description="能力策略允许显式绑定该工具的运行身份")
-    @property
     def bindable_profiles(self) -> list[ToolProfile]:
         """目录与绑定校验共享策略源，停用状态仍由 is_enabled 单独表达。"""
         return sorted(platform_tools().policy_for(self.runtime_name).bindable_profiles)

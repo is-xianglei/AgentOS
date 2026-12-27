@@ -246,8 +246,8 @@ def compatible_definition(
             issue(link_id, "关系端点已变化或未声明两端的对象权限")
 
     for action in declaration.actions:
-        active = find_element(current, "actions", str(action.action_id))
-        if active and (message := action_rule_error(active)):
+        active_action = find_element(current, "actions", str(action.action_id))
+        if active_action and (message := action_rule_error(active_action)):
             issue(action.action_id, message, "rules")
             continue
         if _action_matches(action.action_id, pinned, current):

@@ -47,10 +47,10 @@ class MappingKnowledgeRepository:
                 "updated_at": func.now(),
             },
         )
-        stmt = stmt.returning(MappingKnowledgeEntryRecord).execution_options(
+        returning = stmt.returning(MappingKnowledgeEntryRecord).execution_options(
             populate_existing=True
         )
-        return (await self.db.execute(stmt)).scalar_one()
+        return (await self.db.execute(returning)).scalar_one()
 
     async def upsert(
         self,

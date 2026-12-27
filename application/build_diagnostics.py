@@ -77,7 +77,10 @@ def parse_build_diagnostics(
     diagnostics: list[ApplicationBuildDiagnostic] = []
     seen: set[tuple[str | None, int | None, int | None, str | None, str]] = set()
 
-    streams = (("stderr", _clean_lines(stderr)), ("stdout", _clean_lines(stdout)))
+    streams: tuple[tuple[Literal["stderr", "stdout"], list[str]], ...] = (
+        ("stderr", _clean_lines(stderr)),
+        ("stdout", _clean_lines(stdout)),
+    )
     for stream_name, lines in streams:
         for line_index, line in enumerate(lines):
             if (
@@ -242,7 +245,9 @@ def _error_message(line: str, code: str | None) -> str:
 
     message = re.sub(r"^\s*✘\s*", "", message)
     message = re.sub(r"^\s*\[(?:ERROR)\]\s*:?\s*", "", message, flags=re.IGNORECASE)
-    message = re.sub(r"^\s*(?:Internal server |[\w.]+)?error\s*:\s*", "", message, flags=re.I)
+    message = re.sub(
+        r"^\s*(?:Internal server |[\w.]+)?error\s*:\s*", "", message, flags=re.IGNORECASE
+    )
     message = re.sub(r"^\s*[-:|]+\s*", "", message)
     return message.strip()
 

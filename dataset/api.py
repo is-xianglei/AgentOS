@@ -396,7 +396,7 @@ async def revoke_share(
 async def list_changes(
     request: Request,
     workspace_id: CurrentWorkspaceId,
-    dataset_id: UUID | None = Query(default=None),
+    dataset_id: UUID | None = None,
     status: str | None = Query(default=None),
     search: str = Query(default="", max_length=200),
     page: int = Query(default=1, ge=1),
@@ -471,7 +471,7 @@ async def list_curated(
     workspace_id: CurrentWorkspaceId,
     paginated: bool = Query(default=False),
     pipeline: str = Query(default="", max_length=200),
-    task_id: UUID | None = Query(default=None),
+    task_id: UUID | None = None,
     status: str = Query(default="", max_length=32),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -583,7 +583,7 @@ async def review_diff(
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
-    review_id: UUID | None = Query(default=None),
+    review_id: UUID | None = None,
     *, db: DatabaseSession,
 ):
     data = await curated_scripts.read_review_diff(

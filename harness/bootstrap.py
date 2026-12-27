@@ -602,7 +602,7 @@ def _register_context_skills() -> None:
     """领域只声明技能名。两个读取工具共享授权，同名工作区脚本不能借用该授权。"""
     for kind in builtin_skill_contexts():
         tools = ToolSet(kind.tools).with_tools(*context_skill_tools(kind.key))
-        overrides = ()
+        overrides: tuple[SkillRunTool, ...] = ()
         if "SkillRun" not in kind.hidden_tools:
             overrides = (SkillRunTool(readonly_skills=kind.builtin_skills),)
         register_context_tools(kind.key, tools.tools, overrides=overrides)

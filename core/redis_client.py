@@ -5,6 +5,7 @@
 """
 
 from dataclasses import dataclass
+from typing import cast
 
 from redis.asyncio import ConnectionPool, Redis
 
@@ -15,6 +16,23 @@ from core.errors import AgentException
 _COMMAND_SOCKET_TIMEOUT_SECONDS = 5.0
 # 阻塞读超时在 BLOCK 时长之上留出的余量。
 _BLOCKING_TIMEOUT_MARGIN_SECONDS = 5.0
+
+
+type StreamEntries = list[tuple[str, dict[str, str]]]
+
+
+def stream_groups(response: object) -> list[tuple[str, StreamEntries]]:
+    """客户端启用字符串解码，XREAD 的 RESP2 和 RESP3 返回形状不同。"""
+    if isinstance(response, dict):
+        streams: list[tuple[str, StreamEntries]] = []
+        for key, entries in response.items():
+            # redis-py 的 RESP3 兼容格式多包一层列表，统一响应格式则直接返回条目。
+            if entries and isinstance(entries[0], list):
+                entries = entries[0]
+            if entries:
+                streams.append((key, entries))
+        return streams
+    return cast(list[tuple[str, StreamEntries]], response or [])
 
 
 @dataclass(frozen=True)

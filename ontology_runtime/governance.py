@@ -104,7 +104,7 @@ class GovernanceService:
     ) -> list[dict[str, Any]]:
         start = datetime.fromisoformat(days[0]).replace(tzinfo=UTC)
         end = datetime.fromisoformat(days[-1]).replace(tzinfo=UTC) + timedelta(days=1)
-        buckets = {
+        buckets: dict[str, dict[str, Any]] = {
             day: {
                 "date": day,
                 "firings": {"fired": 0, "error": 0},
@@ -354,7 +354,7 @@ class GovernanceService:
                         }
                         for item in snapshot["object_types"]
                     ),
-                    key=lambda item: -item["count"],
+                    key=lambda item: -counts.get(str(item["id"]), 0),
                 )[:5],
             },
             "runtime": {

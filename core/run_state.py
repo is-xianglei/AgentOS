@@ -65,7 +65,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, cast
 
 from core.context_usage import restore_context_window
 from core.events import MODEL_ATTEMPT_DISCARDED, SUBAGENT_EVENT_TYPE
@@ -127,28 +127,6 @@ def _block_fields(data: Mapping[str, Any]) -> dict[str, Any]:
         "sequence": data.get("sequence"),
         "result_sequence": data.get("result_sequence"),
     }
-
-
-class _Lane(Protocol):
-    """块处理函数的作用对象:主线或一个子运行。两者只在块定位与建块上不同。"""
-
-    @property
-    def blocks(self) -> tuple[Block, ...]: ...
-
-    def find_block(self, index: int) -> int | None: ...
-
-    def new_block(
-        self,
-        index: int,
-        kind: str,
-        *,
-        text: str = "",
-        closed: bool = False,
-        tool: dict[str, Any] | None = None,
-        result: dict[str, Any] | None = None,
-        sequence: int | None = None,
-        result_sequence: int | None = None,
-    ) -> Block: ...
 
 
 @dataclass(frozen=True)
@@ -236,10 +214,10 @@ class SubRunState:
     def first_seen(cls, event: Mapping[str, Any]) -> SubRunState:
         """按子运行帧的外层字段建项(四个字段每帧都带,构造期已保证非空)。"""
         return cls(
-            sub_run_id=event.get("sub_run_id"),
-            parent_id=event.get("parent_id"),
+            sub_run_id=event["sub_run_id"],
+            parent_id=event["parent_id"],
             agent_id=event.get("agent_id"),
-            agent_name=event.get("agent_name"),
+            agent_name=event["agent_name"],
         )
 
     def find_block(self, index: int) -> int | None:
@@ -300,6 +278,9 @@ class SubRunState:
             errors=tuple(dict(item) for item in data.get("errors", ())),
             blocks=tuple(Block.from_dict(item) for item in data.get("blocks", ())),
         )
+
+
+type _Lane = MainState | SubRunState
 
 
 @dataclass(frozen=True)
@@ -488,6 +469,13 @@ def _stale(sequence: int | None, watermark: int, start: int) -> bool:
     return sequence is not None and watermark < sequence < start
 
 
+def _replace_blocks[L: _Lane](lane: L, blocks: tuple[Block, ...]) -> L:
+    """新块由各自的 new_block 创建，主线替换时保留 MainBlock 的分段信息。"""
+    if isinstance(lane, MainState):
+        return replace(lane, blocks=cast(tuple[MainBlock, ...], blocks))
+    return replace(lane, blocks=blocks)
+
+
 def _drop_after[L: _Lane](lane: L, watermark: int, start: int) -> L:
     blocks: list[Block] = []
     for block in lane.blocks:
@@ -496,7 +484,7 @@ def _drop_after[L: _Lane](lane: L, watermark: int, start: int) -> L:
         if _stale(block.result_sequence, watermark, start):
             block = replace(block, result=None, result_sequence=None)
         blocks.append(block)
-    return replace(lane, blocks=tuple(blocks))
+    return _replace_blocks(lane, tuple(blocks))
 
 
 def _on_model_attempt_discarded(state: TurnState, event: Mapping[str, Any]) -> TurnState:
@@ -626,11 +614,11 @@ def _error_item(event: Mapping[str, Any]) -> dict[str, Any]:
 def _set_block[L: _Lane](lane: L, position: int, block: Block) -> L:
     blocks = list(lane.blocks)
     blocks[position] = block
-    return replace(lane, blocks=tuple(blocks))
+    return _replace_blocks(lane, tuple(blocks))
 
 
 def _append_block[L: _Lane](lane: L, block: Block) -> L:
-    return replace(lane, blocks=(*lane.blocks, block))
+    return _replace_blocks(lane, (*lane.blocks, block))
 
 
 def _block_index(event: Mapping[str, Any]) -> int:

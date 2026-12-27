@@ -20,7 +20,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
-from core.errors import AgentException
+from core.errors import AgentException, safe_exception_info
 from harness.app.ports import Effort, ResolvedModel, error_type_name
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
@@ -133,6 +133,7 @@ async def ping(record: ProviderEndpoint) -> ModelTestResponse:
         error = f"上游 HTTP {status}" if status else f"无法连接模型服务（{exception_type}）"
         logger.warning(
             "模型服务测试失败",
+            exc_info=safe_exception_info(exc),
             extra={"exception_type": exception_type, "upstream_status": status},
         )
         return ModelTestResponse(
@@ -196,7 +197,7 @@ async def _probe_http(record: ProviderEndpoint) -> None:
         data = response.json()
 
     if not isinstance(data, dict):
-        raise ValueError("上游响应须为对象")
+        raise TypeError("上游响应须为对象")
     if record.provider_type == "embedding":
         rows = data.get("data")
         vector = None

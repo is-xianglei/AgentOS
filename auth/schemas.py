@@ -32,7 +32,7 @@ class TokenResponse(BaseModel):
 
 class AuthResponse(BaseModel):
     """认证响应；Refresh Token 仅通过 HttpOnly Cookie 传递。"""
-    user: "UserInfo"
+    user: UserInfo
     workspace_id: UUID | None = Field(default=None, description="当前工作区ID")
     access_token: str = Field(description="访问令牌")
     token_type: str = Field(default="bearer", description="令牌类型")

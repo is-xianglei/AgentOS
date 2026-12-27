@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
@@ -40,7 +40,7 @@ SUBAGENT_RUN_STATUS_COMMENT = "运行状态: running / succeeded / failed / inte
 
 class TeamRecord(Base):
     __tablename__ = "teams"
-    __table_args__: ClassVar[dict[str, str]] = {"schema": "runtime", "comment": "会话团队"}
+    __table_args__ = ({"schema": "runtime", "comment": "会话团队"},)
 
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="团队ID")
     session_id: Mapped[UUID] = mapped_column(

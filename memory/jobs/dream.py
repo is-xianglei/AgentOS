@@ -990,19 +990,20 @@ class MemoryDreamService:
         related_item_ids: list[UUID],
     ) -> _DreamAuditChange:
         # Dream 只处理 active Item，前置状态固定为 active 且没有替代关系。
-        return _DreamAuditChange(
-            action=action,
-            item_id=item.id,
-            related_item_ids=related_item_ids,
-            before_revision_id=before.revision_id,
-            before_version=before.version,
-            before_status="active",
-            before_superseded_by_id=None,
-            after_revision_id=revision.id,
-            after_version=item.version,
-            after_status=item.status,
-            after_superseded_by_id=item.superseded_by_id,
-        )
+        audit_data = {
+            "action": action,
+            "item_id": item.id,
+            "related_item_ids": related_item_ids,
+            "before_revision_id": before.revision_id,
+            "before_version": before.version,
+            "before_status": "active",
+            "before_superseded_by_id": None,
+            "after_revision_id": revision.id,
+            "after_version": item.version,
+            "after_status": item.status,
+            "after_superseded_by_id": item.superseded_by_id,
+        }
+        return _DreamAuditChange.model_validate(audit_data)
 
     @classmethod
     def scoped_prompts(

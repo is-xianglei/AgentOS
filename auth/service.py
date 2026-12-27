@@ -19,9 +19,13 @@ from user.models import UserRecord
 from user.repository import UserRepository
 from user.schemas import UserResponse
 from user.service import EMAIL_INDEX, USERNAME_INDEX, UserService
-from workspace.models import WorkspaceRecord
 from workspace import service as workspace_scripts
-from workspace.service import JOIN_REQUEST_PENDING_INDEX, WORKSPACE_IDENTIFIER_INDEXES, WorkspaceService
+from workspace.models import WorkspaceRecord
+from workspace.service import (
+    JOIN_REQUEST_PENDING_INDEX,
+    WORKSPACE_IDENTIFIER_INDEXES,
+    WorkspaceService,
+)
 
 
 def _pick_default_workspace(workspaces: list[WorkspaceRecord]) -> WorkspaceRecord | None:
@@ -92,7 +96,7 @@ class AuthService:
             full_name=full_name,
             is_platform_admin=is_first_user,
         )
-        if not is_first_user:
+        if invitation_target is not None:
             await workspace_scripts.create_join_request(self.db, invitation_target, user.id)
             return SignInAccount(user=user, workspace_id=None)
         workspaces = WorkspaceService(self.db)

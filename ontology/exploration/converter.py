@@ -289,7 +289,7 @@ def convert(
         tech = _tech_name(behavior, "action", used_act_names)
         params = _snapshot_fields(behavior["inputs"], f"param:{canvas_id}", id_map)
         requires_approval = bool(behavior.get("needs_approval"))
-        entry: dict[str, Any] = {
+        action_entry: dict[str, Any] = {
             "id": action_id,
             "name": tech,
             "display_name": display or tech,
@@ -301,8 +301,8 @@ def convert(
             "source": {**source_meta, "canvas_kind": "behaviors", "canvas_id": canvas_id},
         }
         if behavior.get("trigger"):
-            entry["trigger_description"] = str(behavior["trigger"])
-        actions.append(entry)
+            action_entry["trigger_description"] = str(behavior["trigger"])
+        actions.append(action_entry)
         behavior_name_to_id[str(behavior.get("name"))] = action_id
         created.append(
             _result("action", "behaviors", canvas_id, display or tech, action_id, "从业务行为转换")

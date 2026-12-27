@@ -1,3 +1,4 @@
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -8,8 +9,8 @@ from core.errors import AgentException
 from core.responses import ApiResponse, PageResponse, ok
 from group import service as group_scripts
 from group.schemas import (
-    GroupCreateRequest,
     GroupCreatedAt,
+    GroupCreateRequest,
     GroupJoinResponse,
     GroupMemberBatchInviteRequest,
     GroupMemberBatchInviteResponse,
@@ -62,15 +63,16 @@ async def list_groups(
     group_type: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=128),
     include_inactive: bool = Query(default=True),
-    created_from: GroupCreatedAt | None = Query(
-        default=None, description="创建时间起点（含），须传带时区的 ISO 8601 时间"
-    ),
-    created_to: GroupCreatedAt | None = Query(
-        default=None, description="创建时间终点（不含），须传带时区的 ISO 8601 时间"
-    ),
+    created_from: Annotated[
+        GroupCreatedAt | None, Query(description="创建时间起点（含），须传带时区的 ISO 8601 时间")
+    ] = None,
+    created_to: Annotated[
+        GroupCreatedAt | None, Query(description="创建时间终点（不含），须传带时区的 ISO 8601 时间")
+    ] = None,
     limit: PageLimit = 50,
     offset: PageOffset = 0,
-    *, db: DatabaseSession,
+    *,
+    db: DatabaseSession,
 ):
     _require_path_workspace(workspace_id, current_workspace_id)
     groups = await group_scripts.list_groups(

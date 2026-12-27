@@ -368,7 +368,7 @@ def _field_gap(
     name, _, part = field.removeprefix(f"{collection}.").partition(".")
     if not PROPERTY_NAME_PATTERN.fullmatch(name) or part not in {"", "notes", "enum"}:
         return None
-    attribute = next((attr for attr in attributes if attr["name"] == name), {})
+    attribute: dict[str, Any] = next((attr for attr in attributes if attr["name"] == name), {})
     if part == "enum" or (not part and re.search(r"枚举|取值|有哪些状态|状态有哪些", question)):
         values = re.sub(r"^(?:枚举值?|取值|状态)(?:为|是|[:：])\s*", "", answer)
         expected = re.split(r"\s*[,，、/|]\s*", values)
@@ -405,7 +405,7 @@ def answered_question_issue(
     if not field or not answer:
         return None
     key, value = ("id", target_id) if target_id else ("name", name)
-    item = next((row for row in canvas[kind] if str(row[key]) == value), {})
+    item: dict[str, Any] = next((row for row in canvas[kind] if str(row[key]) == value), {})
     gap = _field_gap(canvas, kind, item, field, text, answer)
     if not gap:
         return None

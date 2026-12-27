@@ -78,7 +78,7 @@ class GetCanvasInput(BaseModel):
     limit: int = Field(default=100, ge=1, le=canvas_ops.MAX_PROJECT_LIMIT, description="每页条数")
 
 
-class GetCanvasElementsTool(PydanticTool):
+class GetCanvasElementsTool(PydanticTool[GetCanvasInput]):
     name = "get_canvas_elements"
     description = (
         "读取业务画布的权威内容。大画布请按 kind、fields 或 nested_field 投影分页读取；"
@@ -141,7 +141,7 @@ class UpsertElementsInput(BaseModel):
         return self
 
 
-class UpsertElementsTool(PydanticTool):
+class UpsertElementsTool(PydanticTool[UpsertElementsInput]):
     name = "upsert_elements"
     description = (
         "增量写入业务画布元素。新增时提供 name；更新时按 id 或已有 name 匹配，只合并提供的字段。"
@@ -218,7 +218,7 @@ class RemoveElementsInput(BaseModel):
     )
 
 
-class RemoveElementsTool(PydanticTool):
+class RemoveElementsTool(PydanticTool[RemoveElementsInput]):
     name = "remove_elements"
     description = "按 id 或 name 移除画布元素；返回新 canvas_version 与被移除的元素 id。"
     input_model = RemoveElementsInput
@@ -270,7 +270,7 @@ class GetExplorationQuestionsInput(BaseModel):
     limit: int = Field(default=10, ge=1, le=50, description="每页问题数")
 
 
-class GetExplorationQuestionsTool(PydanticTool):
+class GetExplorationQuestionsTool(PydanticTool[GetExplorationQuestionsInput]):
     name = "get_exploration_questions"
     description = (
         "只读重查当前画布的澄清账本，含原问题、目标、原序候选、答案和状态。"
@@ -328,7 +328,7 @@ class RaiseQuestionsInput(BaseModel):
     questions: list[QuestionInput] = Field(min_length=1, description="要登记的问题")
 
 
-class RaiseQuestionsTool(PydanticTool):
+class RaiseQuestionsTool(PydanticTool[RaiseQuestionsInput]):
     name = "raise_questions"
     description = (
         "登记需要追踪的新问题，按归一化问题文本、级别和目标去重。"
@@ -372,7 +372,7 @@ class ResolveQuestionsInput(BaseModel):
     answers: list[AnswerInput] = Field(min_length=1, description="要销账的问题与答案")
 
 
-class ResolveQuestionsTool(PydanticTool):
+class ResolveQuestionsTool(PydanticTool[ResolveQuestionsInput]):
     name = "resolve_questions"
     description = (
         "按原问题 ID 记录用户的明确决定，保留金额、比较符和单位。"
@@ -418,7 +418,7 @@ class GenerateDocumentInput(BaseModel):
     )
 
 
-class GenerateDocumentTool(PydanticTool):
+class GenerateDocumentTool(PydanticTool[GenerateDocumentInput]):
     name = "generate_document"
     description = (
         "把当前业务画布确定性渲染成需求文档。质量门全部通过才允许生成；"
@@ -453,7 +453,7 @@ class ShowDiagramInput(BaseModel):
     )
 
 
-class ShowDiagramTool(PydanticTool):
+class ShowDiagramTool(PydanticTool[ShowDiagramInput]):
     name = "show_diagram"
     description = (
         "从业务画布确定性渲染 Mermaid 图，用于在回复里向用户展示对象关系、流程、状态机或场景时序。"
@@ -487,7 +487,7 @@ class GenerateDraftInput(BaseModel):
     )
 
 
-class GenerateDraftTool(PydanticTool):
+class GenerateDraftTool(PydanticTool[GenerateDraftInput]):
     name = "generate_draft"
     description = (
         "把当前业务画布确定性转换为草稿留档，准备写入绑定的本体编辑中草稿版本。"
@@ -534,7 +534,7 @@ class GetDraftDetailInput(BaseModel):
     limit: int = Field(default=30, ge=1, le=100, description="每页条数")
 
 
-class GetDraftDetailTool(PydanticTool):
+class GetDraftDetailTool(PydanticTool[GetDraftDetailInput]):
     name = "get_draft_detail"
     description = (
         "分页审阅当前画布的草稿，核对状态、画布是否过期和各类计数。"
@@ -605,7 +605,7 @@ class ApplyDraftInput(BaseModel):
     )
 
 
-class ApplyDraftTool(PydanticTool):
+class ApplyDraftTool(PydanticTool[ApplyDraftInput]):
     name = "apply_draft"
     description = (
         "把指定草稿合并到绑定的本体编辑中草稿版本。此操作会修改本体模型，"

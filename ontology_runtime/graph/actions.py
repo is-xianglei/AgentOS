@@ -34,7 +34,7 @@ def configured() -> bool:
 
 def _get_driver() -> Any:
     global _driver
-    if not configured():
+    if not settings.neo4j_uri or not settings.neo4j_user or not settings.neo4j_password:
         raise ontology_error("neo4j_unavailable", "没有配置 Neo4j（AGENTOS_NEO4J_URI 等）")
     if _driver is None:
         from neo4j import AsyncGraphDatabase
@@ -83,7 +83,7 @@ async def drop_projection(ontology_id: UUID) -> None:
             {"ontology_id": str(ontology_id)},
             write=True,
         )
-    except Exception:  # noqa: BLE001  删除本体时 Neo4j 不可达不阻断，下一次重建会覆盖
+    except Exception:
         logger.warning("删除 Neo4j 投影失败，本体ID=%s", ontology_id, exc_info=True)
 
 
@@ -119,7 +119,7 @@ async def rebuild_projection(db: AsyncSession, ontology_id: UUID) -> str:
                 {"rows": edges[start : start + _BATCH], "ontology_id": str(ontology_id)},
                 write=True,
             )
-    except Exception as exc:  # noqa: BLE001  失败写进投影状态，由重建接口修复
+    except Exception as exc:
         logger.exception("重建 Neo4j 投影失败，本体ID=%s", ontology_id)
         await graph_scripts.set_projection_status(
             db,
@@ -178,7 +178,7 @@ _EDGE = "{link_key: r.link_key, type_id: r.type_id, type_name: r.type_name, sour
 async def _ready(
     db: AsyncSession, workspace_id: UUID, ontology_id: UUID, admin: UUID | None = None
 ) -> None:
-    if not configured():
+    if not settings.neo4j_uri or not settings.neo4j_user or not settings.neo4j_password:
         raise ontology_error("neo4j_unavailable", "没有配置 Neo4j（AGENTOS_NEO4J_URI 等）")
     await graph_scripts.check_projection(db, workspace_id, ontology_id, admin)
 
@@ -338,7 +338,7 @@ async def ask(
 async def resync(
     db: AsyncSession, workspace_id: UUID, ontology_id: UUID, user_id: UUID
 ) -> dict[str, str]:
-    if not configured():
+    if not settings.neo4j_uri or not settings.neo4j_user or not settings.neo4j_password:
         raise ontology_error("neo4j_unavailable", "没有配置 Neo4j（AGENTOS_NEO4J_URI 等）")
     await graph_scripts.begin_resync(db, workspace_id, ontology_id, user_id)
     return {"projection_status": await rebuild_projection(db, ontology_id)}

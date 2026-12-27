@@ -21,25 +21,25 @@ from workspace.models import (
     WorkspaceMemberRecord,
     WorkspaceRecord,
 )
+from workspace.repository import (
+    WorkspaceInvitationRepository,
+    WorkspaceMemberRepository,
+    WorkspaceRepository,
+)
 from workspace.schemas import (
     WorkspaceCreateRequest,
     WorkspaceInvitationCreatedResponse,
     WorkspaceInvitationLinkPageResponse,
     WorkspaceInvitationLinkResponse,
     WorkspaceInvitationPreviewResponse,
+    WorkspaceJoinRequestPageResponse,
+    WorkspaceJoinRequestResponse,
+    WorkspaceJoinRequestSelfResponse,
     WorkspaceMemberDetailResponse,
     WorkspaceMemberGroupSummary,
     WorkspaceMemberPageResponse,
     WorkspaceMemberResponse,
-    WorkspaceJoinRequestPageResponse,
-    WorkspaceJoinRequestResponse,
-    WorkspaceJoinRequestSelfResponse,
     WorkspaceResponse,
-)
-from workspace.repository import (
-    WorkspaceInvitationRepository,
-    WorkspaceMemberRepository,
-    WorkspaceRepository,
 )
 
 # 工作区名称与标识的唯一索引（含已软删除的工作区）：建工作区与注册按它识别冲突（flush 抛 IntegrityError），
@@ -145,7 +145,6 @@ class WorkspaceService:
         now = datetime.now(UTC)
         items: list[WorkspaceInvitationLinkResponse] = []
         for link in links:
-            status = "expired" if link.expires_at <= now else "active"
             items.append(
                 WorkspaceInvitationLinkResponse(
                     id=link.id,
@@ -153,7 +152,7 @@ class WorkspaceService:
                     created_by_user_id=link.created_by_user_id,
                     token=link.token,
                     expires_at=link.expires_at,
-                    status=status,
+                    status="expired" if link.expires_at <= now else "active",
                     applicant_count=applicant_counts.get(link.id, 0),
                     created_at=link.created_at,
                 )
@@ -389,20 +388,21 @@ class WorkspaceService:
         request: WorkspaceJoinRequestRecord,
         user: UserRecord,
     ) -> WorkspaceJoinRequestResponse:
-        return WorkspaceJoinRequestResponse(
-            id=request.id,
-            workspace_id=request.workspace_id,
-            user_id=request.user_id,
-            username=user.username,
-            email=user.email,
-            full_name=user.full_name,
-            invitation_link_id=request.invitation_link_id,
-            status=request.status,
-            created_at=request.created_at,
-            reviewed_by_user_id=request.reviewed_by_user_id,
-            reviewed_at=request.reviewed_at,
-            review_note=request.review_note,
-        )
+        request_data = {
+            "id": request.id,
+            "workspace_id": request.workspace_id,
+            "user_id": request.user_id,
+            "username": user.username,
+            "email": user.email,
+            "full_name": user.full_name,
+            "invitation_link_id": request.invitation_link_id,
+            "status": request.status,
+            "created_at": request.created_at,
+            "reviewed_by_user_id": request.reviewed_by_user_id,
+            "reviewed_at": request.reviewed_at,
+            "review_note": request.review_note,
+        }
+        return WorkspaceJoinRequestResponse.model_validate(request_data)
 
     async def create_workspace(
         self,

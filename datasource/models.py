@@ -1,6 +1,5 @@
 """外部数据库数据源持久化模型。"""
 
-from typing import ClassVar
 from uuid import UUID
 
 from sqlalchemy import (
@@ -21,7 +20,7 @@ from database.base import Base, UUIDPrimaryKey, json_type
 
 class DataSourceRecord(Base):
     __tablename__ = "data_sources"
-    __table_args__: ClassVar[tuple] = (
+    __table_args__ = (
         UniqueConstraint("workspace_id", "name", name="uq_data_sources_workspace_name"),
         CheckConstraint(
             "source_type IN ('mysql', 'postgresql', 'starrocks')", name="ck_data_sources_type"
@@ -61,7 +60,7 @@ class DataSourceRecord(Base):
 
 class DataSourceGrantRecord(Base):
     __tablename__ = "data_source_grants"
-    __table_args__: ClassVar[tuple] = (
+    __table_args__ = (
         UniqueConstraint("data_source_id", "member_id", name="uq_data_source_grants_source_member"),
         Index("ix_data_source_grants_member", "member_id"),
         {"schema": "pipeline", "comment": "数据源使用授权"},

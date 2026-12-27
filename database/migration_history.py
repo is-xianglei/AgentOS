@@ -1,5 +1,5 @@
 from collections.abc import Collection, Mapping
-from typing import Any
+from typing import Any, Literal
 
 import sqlalchemy as sa
 from alembic.runtime.migration import MigrationContext, MigrationInfo
@@ -23,7 +23,9 @@ BUSINESS_SCHEMAS = {
 def include_alembic_name(
     name: str | None,
     type_: str,
-    parent_names: dict[str, str | None],
+    parent_names: Mapping[
+        Literal["schema_name", "table_name", "schema_qualified_table_name"], str | None
+    ],
 ) -> bool:
     """仅比对业务 schema，跳过 public 迁移记录、lake 动态表和无 ORM 的运行游标表。"""
     if type_ == "schema":
@@ -35,7 +37,6 @@ def include_alembic_name(
 
 
 def record_version_apply(
-    *,
     ctx: MigrationContext,
     step: MigrationInfo,
     heads: Collection[str],
@@ -52,6 +53,7 @@ def record_version_apply(
     ):
         return
 
+    revision: str | None
     if step.is_stamp:
         operation = "stamp"
         revision_ids = step.destination_revision_ids or step.source_revision_ids

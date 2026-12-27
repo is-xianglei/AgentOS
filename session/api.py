@@ -119,7 +119,7 @@ async def compact_session(
     estimate_context: Annotated[ContextWindowEstimator, Depends(get_context_window_estimator)],
     *,
     db: DatabaseSession,
-) -> ApiResponse[SessionCompactResponse]:
+) -> dict[str, Any]:
     data = await session_actions.compact_session(
         db,
         session_id,

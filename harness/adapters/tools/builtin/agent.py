@@ -1,7 +1,7 @@
 
 import json
 import logging
-from contextlib import nullcontext
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -101,7 +101,7 @@ class AgentToolInput(BaseModel):
         return self
 
 
-class AgentTool(PydanticTool, Reconcilable):
+class AgentTool(PydanticTool[AgentToolInput], Reconcilable):
     name = "Agent"
     description = (
         "在独立上下文中委派一项任务。写明目标、依据、授权范围和验收条件。"
@@ -129,6 +129,9 @@ class AgentTool(PydanticTool, Reconcilable):
         # 作用域工具（如 MCP）按规格继承：general-purpose 继承父回合本轮可见的，Explore 等有白名单的不给。
         parent_names = ctx.allowed_tool_names
         round_names = self._round_names(ctx)
+        dispatch: AbstractAsyncContextManager[
+            tuple[SubAgentSpec, ScopedGrant | None, frozenset[str] | None]
+        ]
         if (
             agent_type is AgentType.VERIFICATION
             and parent_names is not None

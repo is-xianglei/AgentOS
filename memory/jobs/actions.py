@@ -566,7 +566,7 @@ class RedisRetentionCoordinator:
         if raw is None:
             return None
         try:
-            return UUID(raw)
+            return UUID(raw.decode() if isinstance(raw, bytes) else raw)
         except ValueError:
             # 游标只影响扫描起点，读到脏值时从头扫描即可。
             return None

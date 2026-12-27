@@ -282,7 +282,7 @@ async def _subscribe(turn_id: UUID, probe: ExecutionProbe) -> AsyncIterator[dict
     if state.run_end is not None and not executing:
         yield state.run_end
         return
-    async for event in _tail(
+    async for tail_event in _tail(
         store,
         turn_id,
         cursor,
@@ -290,4 +290,4 @@ async def _subscribe(turn_id: UUID, probe: ExecutionProbe) -> AsyncIterator[dict
         probe,
         state.run_end,
     ):
-        yield event
+        yield tail_event

@@ -1,12 +1,14 @@
 """本体运行态的持久化：实例、关系、事实、映射数据源、运行开关、哨兵、动作日志、变更事件。"""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from itertools import batched
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import (
+    ColumnElement,
+    CursorResult,
     Numeric,
     Select,
     Text,
@@ -343,8 +345,13 @@ class OntologyRuntimeRepository:
     ) -> list[int | float | None]:
         """在同一个筛选范围内完成所有指标，混入的非数值不参与数值聚合。"""
         rows = stmt.subquery()
-        aggregates = []
-        operations = {"sum": func.sum, "avg": func.avg, "min": func.min, "max": func.max}
+        aggregates: list[ColumnElement[Any]] = []
+        operations: dict[str, Callable[[ColumnElement[Any]], ColumnElement[Any]]] = {
+            "sum": func.sum,
+            "avg": func.avg,
+            "min": func.min,
+            "max": func.max,
+        }
         for metric in metrics:
             if metric.field is None:
                 aggregates.append(func.count())
@@ -385,7 +392,7 @@ class OntologyRuntimeRepository:
                 (model.target_instance_id, target_label),
             )
             for endpoint, (fields, primary) in endpoints:
-                values = [
+                values: list[ColumnElement[Any]] = [
                     case(
                         (
                             func.jsonb_typeof(instance.properties[name]) == "string",
@@ -706,7 +713,7 @@ class OntologyRuntimeRepository:
                 model.definition["trigger_mode"].as_string() == "on_pattern",
             ),
         )
-        records = []
+        records: list[OntologyDynamicSentinelRecord] = []
         for batch in batched(release_ids, 1000):
             query = stmt.where(model.bound_release_id.in_(batch)).order_by(model.id)
             records.extend(await self.db.scalars(query))
@@ -1071,4 +1078,6 @@ class OntologyRuntimeRepository:
         old = await self.db.execute(delete(model).where(model.occurred_at < before))
         surplus_ids = select(model.id).order_by(model.sequence.desc()).offset(keep)
         extra = await self.db.execute(delete(model).where(model.id.in_(surplus_ids)))
-        return int((old.rowcount or 0) + (extra.rowcount or 0))
+        old_count = cast(CursorResult[Any], old).rowcount or 0
+        extra_count = cast(CursorResult[Any], extra).rowcount or 0
+        return int(old_count + extra_count)

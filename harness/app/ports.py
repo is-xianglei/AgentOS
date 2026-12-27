@@ -5,7 +5,7 @@
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -255,7 +255,7 @@ class ModelClient(ABC):
         self,
         context: Context[None],
         settings: ModelSettings,
-    ) -> AsyncIterator[ModelStreamEvent]:
+    ) -> AsyncGenerator[ModelStreamEvent]:
         """流式调用，产出中立 ModelStreamEvent；provider 原始格式在实现内部消化，不外露。
 
         context 全部是领域类型，编码为本家 wire 形状由实现内部私有完成

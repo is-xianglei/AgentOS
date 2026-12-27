@@ -4,13 +4,13 @@ import logging
 from pathlib import Path
 
 import sqlalchemy as sa
-from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 import database.registry  # noqa: F401  建表前必须完成所有实体的登记
+from alembic import command
 from authorization.catalog import PERMISSION_CATALOG
 from authorization.models import PermissionRecord
 from database.base import Base

@@ -300,7 +300,7 @@ def render_backgrounded(view: CommandView, ctx: ToolContext | None = None) -> st
     """按命令登记时相同的规则说明通知去向。恢复时缺少工具名单就不推荐具体工具。"""
     caller_key = None
     recipient = None
-    tools = frozenset()
+    tools: frozenset[str] = frozenset()
     if ctx is not None:
         caller_key = ctx.call.caller_key if ctx.call is not None else None
         recipient = notice_recipient(caller_key, ctx.profile)

@@ -32,7 +32,7 @@ class ExitPlanModeInput(BaseModel):
     )
 
 
-class EnterPlanModeTool(PydanticTool):
+class EnterPlanModeTool(PydanticTool[EnterPlanModeInput]):
     name = "EnterPlanMode"
     description = (
         "在执行复杂或需求不明确的实现任务前，请求用户允许进入只读的计划模式。"
@@ -50,7 +50,7 @@ class EnterPlanModeTool(PydanticTool):
         raise AgentException.message("EnterPlanMode必须由主运行时的人工交互流程处理")
 
 
-class ExitPlanModeTool(PydanticTool):
+class ExitPlanModeTool(PydanticTool[ExitPlanModeInput]):
     name = "ExitPlanMode"
     description = (
         "向用户展示已持久化的计划以供审批，并请求允许退出计划模式。"

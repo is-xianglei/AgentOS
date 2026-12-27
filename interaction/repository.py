@@ -1,8 +1,8 @@
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -156,7 +156,7 @@ class InteractionRepository:
             .execution_options(synchronize_session=False)
         )
         result = await self.db.execute(stmt)
-        return (result.rowcount or 0) > 0
+        return (cast(CursorResult[Any], result).rowcount or 0) > 0
 
     async def refresh_request(self, request_id: UUID) -> InteractionRequestRecord | None:
         """按库里最新状态重读请求（条件 UPDATE 之后，会话缓存里的对象已过期）。"""
@@ -212,7 +212,7 @@ class InteractionRepository:
             )
             .execution_options(synchronize_session=False)
         )
-        return result.rowcount or 0
+        return cast(CursorResult[Any], result).rowcount or 0
 
     async def count_pending_requests(self, suspension_id: UUID) -> int:
         stmt = select(func.count()).select_from(InteractionRequestRecord).where(

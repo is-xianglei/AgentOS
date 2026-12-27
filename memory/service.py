@@ -447,7 +447,7 @@ class MemoryService:
         if space is None:
             raise AgentException.message("Memory 空间不存在", status_code=404)
         expires_at = datetime.now(UTC) + timedelta(seconds=_PURGE_CONFIRMATION_TTL_SECONDS)
-        claims = {
+        claims: dict[str, int | str] = {
             "v": _PURGE_TOKEN_VERSION,
             "workspace_id": str(workspace_id),
             "user_id": str(user_id),
@@ -727,31 +727,30 @@ async def export_memories(
 
     items: list[MemoryExportItemResponse] = []
     for item in bundle.items:
-        items.append(
-            MemoryExportItemResponse(
-                id=item.id,
-                space_id=item.space_id,
-                scope_kind=item.scope_kind,
-                scope_id=item.scope_id,
-                memory_key=item.memory_key,
-                memory_type=item.memory_type,
-                name=item.name,
-                description=item.description,
-                body=item.body,
-                status=item.status,
-                version=item.version,
-                superseded_by_id=item.superseded_by_id,
-                source_kind=item.source_kind,
-                last_used_at=item.last_used_at,
-                use_count=item.use_count,
-                created_at=item.created_at,
-                updated_at=item.updated_at,
-                is_deleted=item.is_deleted,
-                deleted_at=item.deleted_at,
-                revisions=revisions_by_item.get(item.id, []),
-                sources=sources_by_item.get(item.id, []),
-            )
-        )
+        item_data = {
+            "id": item.id,
+            "space_id": item.space_id,
+            "scope_kind": item.scope_kind,
+            "scope_id": item.scope_id,
+            "memory_key": item.memory_key,
+            "memory_type": item.memory_type,
+            "name": item.name,
+            "description": item.description,
+            "body": item.body,
+            "status": item.status,
+            "version": item.version,
+            "superseded_by_id": item.superseded_by_id,
+            "source_kind": item.source_kind,
+            "last_used_at": item.last_used_at,
+            "use_count": item.use_count,
+            "created_at": item.created_at,
+            "updated_at": item.updated_at,
+            "is_deleted": item.is_deleted,
+            "deleted_at": item.deleted_at,
+            "revisions": revisions_by_item.get(item.id, []),
+            "sources": sources_by_item.get(item.id, []),
+        }
+        items.append(MemoryExportItemResponse.model_validate(item_data))
 
     space = None
     if bundle.space is not None:

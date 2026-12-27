@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from types import GenericAlias
 from typing import Annotated, Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
@@ -218,10 +219,10 @@ def _patch_model(
         attributes = field.asdict()["attributes"]
         attributes.pop("default")
         attributes.pop("default_factory")
-        annotation = field.annotation
+        annotation: object = field.annotation
         if name in subitems:
             (subitem_model,) = get_args(annotation)
-            annotation = list[_patch_model(subitem_model, deletable=True)]
+            annotation = GenericAlias(list, _patch_model(subitem_model, deletable=True))
         # 只给未提供的字段默认值，显式 null 仍按原字段的类型校验。
         fields[name] = (
             Annotated[annotation, *field.metadata, Field(**attributes)],
@@ -636,8 +637,6 @@ def project_elements(
             raise _invalid("读取子项时必须指定 kind")
         if nested_field not in _SUBITEMS.get(kind, ()):
             raise _invalid(f"{kind} 没有可分页的子项 {nested_field}")
-
-    if nested_field is not None:
         rows: list[dict[str, Any]] = []
         for item in data[kind]:
             for sub in item.get(nested_field) or []:

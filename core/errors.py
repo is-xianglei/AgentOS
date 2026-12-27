@@ -3,7 +3,8 @@
 本模块被领域层、应用层广泛导入，加载期不依赖 FastAPI；HTTP 异常处理器在 core/error_handlers.py。
 """
 
-from typing import TYPE_CHECKING, Any
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, overload
 
 _DEFAULT_ERROR_CODES = {
     400: "BAD_REQUEST",
@@ -21,37 +22,51 @@ if TYPE_CHECKING:
     from fastapi import Request
 
 
+def safe_exception_info(
+    exc: Exception,
+) -> tuple[type[RuntimeError], RuntimeError, TracebackType | None]:
+    """保留异常类型名和调用栈，去掉可能包含密钥、请求体或连接串的第三方异常原文和异常链。"""
+    safe_error = RuntimeError(f"{type(exc).__name__}（上游详细信息已隐藏）")
+    return RuntimeError, safe_error, exc.__traceback__
+
+
+class _ExceptionMessage:
+    """类上保留异常构造入口，实例上返回已校验的业务消息。"""
+
+    @overload
+    def __get__(self, instance: None, owner: type[AgentException]) -> type[AgentException]: ...
+
+    @overload
+    def __get__(self, instance: AgentException, owner: type[AgentException]) -> str: ...
+
+    def __get__(
+        self, instance: AgentException | None, owner: type[AgentException]
+    ) -> type[AgentException] | str:
+        if instance is None:
+            return owner
+        return instance._message
+
+
 class AgentException(Exception):
     """业务异常，携带可读消息、可选详情、HTTP 状态码和可选的机器可读错误码。"""
 
+    message = _ExceptionMessage()
     status_code = 500
 
     def __init__(
         self,
         message: str,
         details: dict[str, Any] | None = None,
+        *,
         status_code: int | None = None,
         error_code: str | None = None,
     ) -> None:
-        # 实例属性 message 会遮蔽同名类方法:实例上取到的是消息文本,类上仍是构造入口。
-        self.message = message
+        self._message = message
         self.details = details or {}
         self.status_code = status_code or type(self).status_code
         # 未细分的旧错误仍返回稳定的通用码，具体业务分支应提供更精确的错误码。
         self.error_code = error_code or _DEFAULT_ERROR_CODES.get(self.status_code, "HTTP_ERROR")
         super().__init__(message)
-
-    @classmethod
-    def message(
-        cls,
-        message: str,
-        details: dict[str, Any] | None = None,
-        *,
-        status_code: int | None = None,
-        error_code: str | None = None,
-    ) -> AgentException:
-        """业务异常唯一入口。"""
-        return cls(message, details, status_code, error_code)
 
 
 class DatabaseTimeoutError(Exception):

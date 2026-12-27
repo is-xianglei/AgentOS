@@ -20,7 +20,7 @@ from uuid import UUID
 
 import anyio
 
-from core.errors import AgentException
+from core.errors import AgentException, safe_exception_info
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +138,7 @@ class _Connection[C]:
                     self.key.server_id,
                     failure.user_message,
                     type(root_cause(exc)).__name__,
+                    exc_info=safe_exception_info(exc),
                     extra=context,
                 )
                 self._ready.set_exception(failure)
@@ -146,6 +147,7 @@ class _Connection[C]:
                     "MCP 连接在后台断开，server_id=%s，错误类型=%s",
                     self.key.server_id,
                     type(root_cause(exc)).__name__,
+                    exc_info=safe_exception_info(exc),
                     extra=context,
                 )
             else:

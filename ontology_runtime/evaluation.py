@@ -34,9 +34,11 @@ from ontology.service import OntologyService
 from ontology_runtime.action_engine import ActionEngine, ActionRequest, view_of
 from ontology_runtime.cdc import CdcService
 from ontology_runtime.models import (
+    OntologyDynamicSentinelRecord,
     OntologySentinelFiringRecord,
     OntologySentinelMatchRecord,
     OntologySentinelPatternStateRecord,
+    OntologySentinelRuntimeRecord,
 )
 from ontology_runtime.repository import OntologyRuntimeRepository
 from ontology_runtime.triggers import MAX_CASCADE_DEPTH, SentinelTrigger
@@ -203,6 +205,7 @@ class SentinelEvaluator:
             return EvaluationOutcome(0, 0)
         release = await self.ontologies.get_version(ontology, event.release_id)
         if event.event_kind == "scheduled_scan":
+            runtime: OntologySentinelRuntimeRecord | OntologyDynamicSentinelRecord | None
             if event.definition_revision is None:
                 runtime = await self.repo.sentinel_runtime(
                     release.id, str(event.sentinel_id), for_update=True

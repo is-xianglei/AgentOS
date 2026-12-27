@@ -5,7 +5,7 @@
 datasets.lake_columns。每列 TEXT NOT NULL，缺失值存空串；主键契约建成主键。
 """
 
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from uuid import UUID
 
 from sqlalchemy import (
@@ -22,6 +22,7 @@ from sqlalchemy import (
     tuple_,
 )
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.schema import CreateTable
 
@@ -85,7 +86,9 @@ def _to_physical(row: Row, lake_columns: Mapping[str, str]) -> dict[str, str]:
     return {physical: row.get(name) or "" for name, physical in lake_columns.items()}
 
 
-def _to_logical(values: Mapping[str, str], lake_columns: Mapping[str, str]) -> Row:
+def _to_logical(
+    values: Mapping[str, str] | RowMapping, lake_columns: Mapping[str, str]
+) -> Row:
     return {name: (values.get(physical) or None) for name, physical in lake_columns.items()}
 
 
@@ -167,7 +170,7 @@ async def read_rows(
 
 async def stream_batches(
     db: AsyncSession, dataset_id: UUID, lake_columns: Mapping[str, str], primary_key: Sequence[str]
-) -> AsyncIterator[list[Row]]:
+) -> AsyncGenerator[list[Row]]:
     """覆盖和无主键去重按批扫描旧表，避免把湖内全表加载到进程。"""
     table = _table(dataset_id, lake_columns, primary_key)
     result = await db.stream(select(table).execution_options(yield_per=_BATCH))

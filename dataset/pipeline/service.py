@@ -201,8 +201,8 @@ class PipelineService:
         start = datetime.combine(today - timedelta(days=6), datetime.min.time(), tzinfo=_SHANGHAI)
         days: dict[str, TrendDay] = {}
         for offset in range(6, -1, -1):
-            day = (today - timedelta(days=offset)).isoformat()
-            days[day] = TrendDay(date=day, runs=0, errors=0, success=0)
+            day_key = (today - timedelta(days=offset)).isoformat()
+            days[day_key] = TrendDay(date=day_key, runs=0, errors=0, success=0)
         for created_at, status in await self.repo.run_days(ids, start):
             day = days.get(created_at.astimezone(_SHANGHAI).date().isoformat())
             if day is None:
@@ -319,7 +319,7 @@ class PipelineService:
         return await self.view(record)
 
     async def _validate_sql_definition(
-        self, workspace_id: UUID, user_id: UUID, definition: Mapping[str, Any]
+        self, workspace_id: UUID, user_id: UUID, definition: dict[str, Any]
     ) -> None:
         sql = dict(definition.get("sql") or {})
         try:
@@ -749,7 +749,9 @@ def n8n_workflow_id(definition: Mapping[str, Any]) -> str:
 
 
 def attestation_complete(attestation: Mapping[str, Any] | None) -> bool:
-    return bool(attestation) and all(attestation.get(key) for key in _ATTESTATION_KEYS)
+    if not attestation:
+        return False
+    return all(attestation.get(key) for key in _ATTESTATION_KEYS)
 
 
 # ====================================================================== 脚本

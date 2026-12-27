@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Request, UploadFile
 
@@ -21,7 +21,7 @@ async def lookup(
     workspace_id: CurrentWorkspaceId,
     *,
     db: DatabaseSession,
-) -> ApiResponse[ArtifactResponse]:
+) -> dict[str, Any]:
     view = await ArtifactService(db).find_by_content(
         workspace_id=workspace_id,
         owner_user_id=current_user.id,
@@ -41,7 +41,7 @@ async def upload(
     file: ArtifactFile,
     *,
     db: DatabaseSession,
-) -> ApiResponse[ArtifactResponse]:
+) -> dict[str, Any]:
     data = await file.read(MAX_ARTIFACT_BYTES + 1)
     view = await actions.upload_artifact(
         db,

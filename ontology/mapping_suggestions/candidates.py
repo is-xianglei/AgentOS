@@ -78,9 +78,7 @@ def types_compatible(source_type: Any, target_type: Any) -> bool:
         return True
     if source == "enum" and target == "string":
         return True
-    if source == "string" and target == "enum":
-        return True
-    return False
+    return source == "string" and target == "enum"
 
 
 def _name_score(left: Any, right: Any) -> float:

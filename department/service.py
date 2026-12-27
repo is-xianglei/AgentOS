@@ -199,9 +199,10 @@ class DepartmentService:
         responses: list[DepartmentResponse] = []
         for department in departments:
             member_count = member_counts.get(department.id, 0)
+            manager = user_map.get(department.manager_id) if department.manager_id else None
             response = _department_response(
                 department,
-                manager=self._user_brief(user_map.get(department.manager_id)),
+                manager=self._user_brief(manager),
                 member_count=member_count,
                 total_member_count=member_count,
             )
@@ -633,10 +634,11 @@ class DepartmentService:
             total = direct_counts.get(node.department.id, 0) + sum(
                 child.total_member_count for child in children
             )
+            manager_id = node.department.manager_id
             return DepartmentTreeNode(
                 department=node.department,
                 children=children,
-                manager=self._user_brief(user_map.get(node.department.manager_id)),
+                manager=self._user_brief(user_map.get(manager_id) if manager_id else None),
                 member_count=direct_counts.get(node.department.id, 0),
                 total_member_count=total,
             )

@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +21,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.errors import AgentException
 from core.events import BusEvent, subagent_run_key
 from core.wake import WakeHint
-from harness.domain.collaboration import Assignment, Collaboration, MailboxEntry, report_excerpt
+from harness.domain.collaboration import (
+    Assignment,
+    AssignmentStatus,
+    Collaboration,
+    MailboxEntry,
+    report_excerpt,
+)
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT
 from harness.domain.prompts.team import render_mail
@@ -668,6 +674,7 @@ class TeamService:
         scope_id = turn_id if temporary else None
         if activation is None:
             return MailboxScope(turn_id, scope_id, progress)
+        assert member is not None
         scope = MailboxScope(
             turn_id, scope_id, progress, member.id, activation.id, activation.assignment_id,
         )
@@ -814,13 +821,13 @@ class TeamService:
             attempts_by_task.setdefault(key, []).append(run)
             report = None
             status = run.status
-            mail = by_activation.get(run.id)
+            reply = by_activation.get(run.id)
             if (
-                mail is not None and status == "completed" and formal[run.id].read_at is not None
-                and mail.session_id == run.session_id and mail.sender_member_id == run.member_id
-                and mail.assignment_id == run.assignment_id
+                reply is not None and status == "completed" and formal[run.id].read_at is not None
+                and reply.session_id == run.session_id and reply.sender_member_id == run.member_id
+                and reply.assignment_id == run.assignment_id
             ):
-                body = (mail.private_payload or {}).get("content")
+                body = (reply.private_payload or {}).get("content")
                 if isinstance(body, str) and body.strip():
                     report = body
             if status not in ACTIVATION_ACTIVE_STATUSES:
@@ -1583,7 +1590,7 @@ class TeamService:
                 agent_id=row.agent_id,
                 name=row.agent_name,
                 role="工作流成员",
-                status=row.status,
+                status=cast(AssignmentStatus, row.status),
                 report=report_excerpt(row.report),
                 attempts=previous.attempts + 1 if previous else 1,
             )
