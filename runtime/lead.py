@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -35,14 +34,13 @@ from harness.app.ports import (
     ToolCallReviewer,
 )
 from harness.domain.budget import ToolCallBudget
-from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
 from harness.domain.review import check_plan_arguments
 from harness.domain.tool import ToolContext, ToolOutput
 from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.calls import RunCalls, resolve_dangling
 from runtime.execution import commit_tool_batch, defer_after_commit
-from runtime.lead_loop import TurnLoopResult, run_lead_turn
+from runtime.lead_loop import LeadRun, TurnLoopResult, run_lead_turn
 from runtime.operations.interaction import (
     ROUTES_KEY,
     ApprovedCall,
@@ -112,24 +110,6 @@ def turn_failure_info(exc: Exception) -> ErrorInfo:
             fatal=True,
         )
     return ErrorInfo(code="TURN_FAILED", message="本轮处理失败，请稍后重试", fatal=True)
-
-
-@dataclass(frozen=True)
-class LeadRun:
-    """lead 一次执行的身份：会话、轮次与可信的用户、工作区。"""
-
-    session_id: UUID
-    turn_id: UUID
-    user_id: UUID
-    workspace_id: UUID
-
-    def memory_turn(self) -> TurnRef:
-        return TurnRef(
-            workspace_id=self.workspace_id,
-            user_id=self.user_id,
-            session_id=self.session_id,
-            turn_id=self.turn_id,
-        )
 
 
 class _Abandoned(Exception):

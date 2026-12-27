@@ -208,16 +208,11 @@ class MappingSuggestionService:
         self,
         db: AsyncSession,
         *,
-        model_resolver: ModelResolver | None = None,
+        model_resolver: ModelResolver,
     ) -> None:
         self.db = db
         self.ontologies = OntologyService(db)
         self.datasets = DatasetService(db)
-        if model_resolver is None:
-            # 延迟导入组装根，避免内置映射工具在注册阶段形成循环依赖。
-            from harness.bootstrap import default_harness
-
-            model_resolver = default_harness().model_resolver()
         self.model_resolver = model_resolver
 
     async def generate(
@@ -972,6 +967,7 @@ class MappingSuggestionService:
 
 
 async def generate_mapping_suggestions(
+    models: ModelResolver,
     db: AsyncSession,
     workspace_id: UUID,
     user_id: UUID,
@@ -979,7 +975,7 @@ async def generate_mapping_suggestions(
     version_id: UUID,
     dataset_ids: Sequence[UUID],
 ) -> MappingSuggestionsResponse:
-    return await MappingSuggestionService(db).generate(
+    return await MappingSuggestionService(db, model_resolver=models).generate(
         workspace_id,
         user_id,
         ontology_id,

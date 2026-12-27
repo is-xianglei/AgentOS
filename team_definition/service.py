@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, TypedDict, cast
+from typing import Any, TypedDict
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -404,10 +404,13 @@ async def update_definition(
     payload: TeamDefinitionUpdateRequest,
 ) -> TeamDefinitionResponse:
     """普通字段只改客户端显式提交的；名单单独传，未提交 members 时不调整名单。"""
-    updates = cast(
-        TeamDefinitionUpdateFields,
-        payload.model_dump(exclude_unset=True, exclude={"members"}),
-    )
+    updates: TeamDefinitionUpdateFields = {}
+    if payload.name is not None:
+        updates["name"] = payload.name
+    if "description" in payload.model_fields_set:
+        updates["description"] = payload.description
+    if payload.is_enabled is not None:
+        updates["is_enabled"] = payload.is_enabled
     members = None
     if payload.members is not None:
         members = _member_inputs(payload.members)

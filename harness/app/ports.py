@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -20,13 +20,7 @@ from core.events import BlockType, ToolInfo, Usage
 from harness.domain.context import Context
 from harness.domain.messages import ThinkingBlock, ToolCall
 from harness.domain.review import Decision, ReviewRequest
-from harness.domain.roles.subagent import SubAgentSpec
-from harness.domain.tool import ScopedGrant, Tool, ToolCallKey, ToolScope
-
-if TYPE_CHECKING:
-    # 仅作类型标注：事件总线的实现依赖 Redis 客户端，端口模块加载期不引入。
-
-    from core.event_bus import RunBus
+from harness.domain.tool import Tool, ToolScope
 
 
 class ModelEventKind(str, Enum):
@@ -172,8 +166,6 @@ def error_type_name(exc: BaseException) -> str:
     if isinstance(exc, ModelCallError):
         return exc.sdk_error_type
     return type(exc).__name__
-
-
 
 
 class Effort(StrEnum):
@@ -430,30 +422,3 @@ class ToolCallReviewer(ABC):
     @abstractmethod
     async def review(self, call: ToolCall, request: ReviewRequest) -> Decision:
         """审核一个工具调用。可能扣减 request.budget 的额度；放行时按 Decision.arguments 执行。"""
-
-
-class SubAgentLauncher(Protocol):
-    """子代理启动器：Agent 工具经它启动一次性子代理，拿回子代理的最终报告。
-
-    工具只认这个端口，不认运行时；实现由组装根提供（经组装根构造子代理运行器，不开数据库会话），
-    事件经调用方传入的 bus 发到父回合的事件流。
-    """
-
-    async def run(
-        self,
-        db: AsyncSession,
-        session_id: UUID,
-        prompt: str,
-        spec: SubAgentSpec,
-        *,
-        bus: RunBus,
-        parent: ToolCallKey,
-        user_id: UUID | None,
-        workspace_id: UUID | None,
-        parent_allowed_tool_names: frozenset[str] | None,
-        allowed_skill_names: frozenset[str] | None,
-        scoped: ScopedGrant | None = None,
-    ) -> str:
-        """按 spec 运行一次子代理并返回报告；parent 是发起它的父调用（在根运行账本里的键，子运行记录据此指回）；
-        scoped 是交给子代理的作用域工具，None 表示不给。子代理运行失败时原样上抛。"""
-        ...

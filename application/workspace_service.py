@@ -4,20 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from application.draft import ApplicationDevelopmentContext, check_draft
 from application.models import ApplicationWorkspaceRecord
 from application.repository import ApplicationRepository
 from core.errors import AgentException
 from harness.domain.sandbox import SandboxRef
 from session.models import TURN_ACTIVE_STATUSES
 from session.service import SessionService
-
-if TYPE_CHECKING:
-    from application.service import ApplicationDevelopmentContext
 
 WORKSPACE_LEASE = timedelta(seconds=90)
 
@@ -80,8 +77,6 @@ class WorkspaceService:
         write: bool,
     ) -> WorkspaceLease:
         """与发布、验收共用草稿行锁。先认领卷标识并提交，断点恢复始终使用同一个标识。"""
-        from application.service import _check_draft
-
         application = await self.repo.get_development_target(
             workspace_id, user_id, target.application_id
         )
@@ -92,7 +87,7 @@ class WorkspaceService:
         )
         if version is None:
             raise AgentException.message("应用草稿不存在", status_code=404)
-        _check_draft(version, target.edit_sequence)
+        check_draft(version, target.edit_sequence)
         row = await self.repo.get_workspace(version.id, lock=True)
         if row is None:
             row = await self.repo.add_workspace(version.id, version.edit_sequence)
@@ -122,11 +117,12 @@ class WorkspaceService:
                         error_code="application_workspace_owned",
                     )
         interrupted = row.operation_id is not None
-        row.operation_id = uuid4()
+        operation_id = uuid4()
+        row.operation_id = operation_id
         row.operation_deadline = now + WORKSPACE_LEASE
         return WorkspaceLease(
             id=row.id,
-            operation_id=row.operation_id,
+            operation_id=operation_id,
             ref=_sandbox_ref(row),
             initialized=row.initialized,
             dirty=row.owner_session_id is not None,
@@ -211,9 +207,10 @@ class WorkspaceService:
         row = await self.repo.next_workspace_cleanup()
         if row is None:
             return None
-        row.operation_id = uuid4()
+        operation_id = uuid4()
+        row.operation_id = operation_id
         row.operation_deadline = await self.repo.workspace_clock() + WORKSPACE_LEASE
-        return WorkspaceCleanup(row.id, row.operation_id, _sandbox_ref(row))
+        return WorkspaceCleanup(row.id, operation_id, _sandbox_ref(row))
 
     async def cleaned(self, cleanup: WorkspaceCleanup) -> None:
         row = await self.repo.lock_workspace_operation(

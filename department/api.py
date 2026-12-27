@@ -1,4 +1,3 @@
-from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -153,10 +152,21 @@ async def update_department(
 ):
     _require_current_workspace(workspace_id, current_workspace_id)
     # 只传客户端显式提交的字段，显式提交 null 的可空字段会被清空。
-    updates = cast(
-        DepartmentUpdateFields,
-        payload.model_dump(exclude_unset=True),
-    )
+    updates: DepartmentUpdateFields = {}
+    if "parent_id" in payload.model_fields_set:
+        updates["parent_id"] = payload.parent_id
+    if payload.name is not None:
+        updates["name"] = payload.name
+    if "code" in payload.model_fields_set:
+        updates["code"] = payload.code
+    if "description" in payload.model_fields_set:
+        updates["description"] = payload.description
+    if "manager_id" in payload.model_fields_set:
+        updates["manager_id"] = payload.manager_id
+    if payload.sort_order is not None:
+        updates["sort_order"] = payload.sort_order
+    if payload.is_active is not None:
+        updates["is_active"] = payload.is_active
     department = await department_scripts.update_department(
         db,
         workspace_id,

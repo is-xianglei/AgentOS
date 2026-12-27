@@ -1,4 +1,3 @@
-from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -104,16 +103,27 @@ async def update_agent(
     workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
-    raw_updates = payload.model_dump(exclude_unset=True)
-    if "mcp_servers" in raw_updates:
-        raw_updates["mcp_servers"] = [
+    updates: AgentUpdateFields = {}
+    if payload.name is not None:
+        updates["name"] = payload.name
+    if "description" in payload.model_fields_set:
+        updates["description"] = payload.description
+    if payload.system_prompt is not None:
+        updates["system_prompt"] = payload.system_prompt
+    if "model_name" in payload.model_fields_set:
+        updates["model_name"] = payload.model_name
+    if payload.is_enabled is not None:
+        updates["is_enabled"] = payload.is_enabled
+    if payload.skill_ids is not None:
+        updates["skill_ids"] = payload.skill_ids
+    if payload.mcp_servers is not None:
+        updates["mcp_servers"] = [
             AgentMcpBindingInput(
                 server_id=item.server_id,
                 tool_names=None if item.tool_names is None else tuple(item.tool_names),
             )
-            for item in payload.mcp_servers or []
+            for item in payload.mcp_servers
         ]
-    updates = cast(AgentUpdateFields, raw_updates)
     agent = await agent_scripts.update_agent(
         db, workspace_id, agent_id, current_user.id, updates
     )

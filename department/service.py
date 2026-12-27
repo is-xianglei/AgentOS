@@ -21,9 +21,9 @@ from department.schemas import (
     DepartmentTreeResponse,
     UserBrief,
 )
-from user.service import UserService
+from user.directory_service import UserDirectoryService
+from workspace.membership_service import MembershipService
 from workspace.models import WorkspaceMemberRecord
-from workspace.service import WorkspaceService
 
 if TYPE_CHECKING:
     from user.models import UserRecord
@@ -58,7 +58,7 @@ class DepartmentService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.repo = DepartmentRepository(db)
-        self.workspace_service = WorkspaceService(db)
+        self.workspace_service = MembershipService(db)
 
     async def create_department(
         self,
@@ -194,7 +194,7 @@ class DepartmentService:
             if member.department_id is not None:
                 member_counts[member.department_id] = member_counts.get(member.department_id, 0) + 1
         manager_ids = [department.manager_id for department in departments if department.manager_id]
-        users = await UserService(self.db).list_users_by_ids(manager_ids)
+        users = await UserDirectoryService(self.db).list_users_by_ids(manager_ids)
         user_map = {user.id: user for user in users}
         responses: list[DepartmentResponse] = []
         for department in departments:
@@ -626,7 +626,7 @@ class DepartmentService:
             if member.department_id is not None:
                 direct_counts[member.department_id] = direct_counts.get(member.department_id, 0) + 1
         manager_ids = [department.manager_id for department in departments if department.manager_id]
-        users = await UserService(self.db).list_users_by_ids(manager_ids)
+        users = await UserDirectoryService(self.db).list_users_by_ids(manager_ids)
         user_map = {user.id: user for user in users}
 
         def enrich(node: DepartmentTreeNode) -> DepartmentTreeNode:

@@ -127,13 +127,14 @@ class CdcService:
                 _finish(row, "dead", row.last_error or "哨兵事件多次超时")
                 continue
             row.status = "held"
-            row.lease_id = uuid7()
+            lease_id = uuid7()
+            row.lease_id = lease_id
             # 每次投递独立持租约，认领前重发复用消息键，由 JetStream 在窗口内去重。
             if row.message_id is None:
                 row.message_id = uuid7()
             row.publish_attempts += 1
             row.available_at = now + _PUBLISH_LEASE
-            batch.append(CdcDispatch(row.id, row.lease_id, row.message_id))
+            batch.append(CdcDispatch(row.id, lease_id, row.message_id))
         await self.db.flush()
         return tuple(batch)
 
@@ -185,10 +186,11 @@ class CdcService:
         row.attempts += 1
         row.publish_attempts = 0
         row.message_id = None
-        row.lease_id = uuid7()
+        lease_id = uuid7()
+        row.lease_id = lease_id
         row.available_at = datetime.now(UTC) + _PROCESS_LEASE
         await self.db.flush()
-        return CdcClaim(event, row.lease_id)
+        return CdcClaim(event, lease_id)
 
     async def complete(self, claim: CdcClaim, *, errors: int = 0) -> bool:
         """调用方在评估事务提交前检查租约，失租必须连同本轮产生的动作一起回滚。"""

@@ -20,14 +20,7 @@ from harness.domain.context import Context, ToolSpec
 from harness.domain.messages import Message, UserMessage
 from harness.domain.prompts.memory import MEMORY_TRUST_RULES
 from harness.domain.prompts.teammate import IDENTITY_BLOCK_PREFIX
-from harness.domain.tool import (
-    ScopedGrant,
-    ShellAccess,
-    ToolCaller,
-    ToolCallKey,
-    ToolContext,
-    ToolProfile,
-)
+from harness.domain.tool_identity import ShellAccess, ToolProfile
 
 
 class AgentType(str, Enum):
@@ -38,21 +31,6 @@ class AgentType(str, Enum):
     EXPLORE = "Explore"
     PLAN = "Plan"
     VERIFICATION = "verification"
-
-
-def require_verification_call(ctx: ToolContext, turn_id: UUID) -> ToolCallKey:
-    """验收副本与技能授权共用调用方检查，禁止其他子运行或轮次借用。"""
-    if (
-        ctx.profile != "subagent"
-        or ctx.principal_name != AgentType.VERIFICATION.value
-        or ctx.shell_access != ShellAccess.TMP_WRITABLE
-        or ctx.turn_id != turn_id
-        or ctx.call is None
-        or ctx.call.run_id != turn_id
-        or ToolCaller.subagent_run_of(ctx.call.caller_key) is None
-    ):
-        raise AgentException.message("仅本轮独立验收可使用此工具", status_code=403)
-    return ctx.call
 
 
 # 全局子代理禁用规则：任何子代理都不得再派生子代理或组建团队，
@@ -68,6 +46,12 @@ GLOBAL_SUBAGENT_DENIED_TOOLS: tuple[str, ...] = (
     "ExitPlanMode",
     "WritePlan",
 )
+
+
+class ScopedSelection(Protocol):
+    """子代理只能在父执行已授予的工具范围内收窄权限。"""
+
+    def narrowed(self, names: Iterable[str]) -> Self: ...
 
 
 class ToolSelection(Protocol):
@@ -156,11 +140,11 @@ class SubAgentSpec:
             return registry.only(*allowed)
         return registry.without(*denied)
 
-    def inherit_scoped(
+    def inherit_scoped[T: ScopedSelection](
         self,
-        grant: ScopedGrant | None,
+        grant: T | None,
         parent_names: Iterable[str] | None,
-    ) -> ScopedGrant | None:
+    ) -> T | None:
         """子代理、队友从父执行继承作用域工具（如 MCP）：没有工具白名单（general-purpose）时
         继承父执行可见的，有白名单（Explore、Plan、verification）时一个都不可见。
 

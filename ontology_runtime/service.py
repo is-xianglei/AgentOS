@@ -929,7 +929,7 @@ class OntologyRuntimeService:
         link_type = snap.find_element(release.snapshot, "link_types", link_type_id)
         if link_type is None:
             raise ontology_error("link_type_not_found", details={"link_type_id": link_type_id})
-        object_types = {
+        object_types: dict[str, Mapping[str, Any]] = {
             str(item.get("id")): item
             for item in release.snapshot.get("object_types") or []
             if isinstance(item, Mapping)
@@ -1015,7 +1015,8 @@ class OntologyRuntimeService:
             values = [
                 (
                     dict(item.computed or {})
-                    if prop.get("source") == "computed" and hasattr(item, "computed")
+                    if prop.get("source") == "computed"
+                    and isinstance(item, OntologyObjectInstanceRecord)
                     else dict(item.properties or {})
                 ).get(name)
                 for item in records

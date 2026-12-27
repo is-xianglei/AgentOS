@@ -46,7 +46,6 @@ from harness.app.ports import (
     ModelResolver,
     ResolvedModel,
     ScopedToolProvider,
-    SubAgentLauncher,
     ToolCallReviewer,
 )
 from harness.app.sandbox import SandboxConfig, SessionSandboxes
@@ -55,13 +54,14 @@ from harness.app.tool_resolver import TurnToolResolver
 from harness.app.tool_set import ToolSet, register_platform_tools
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.sandbox import EgressPolicy, SandboxSpec
-from harness.domain.tool import ScopedGrant, ToolCallKey, WakeSink
+from harness.domain.tool import ScopedGrant, SubAgentLauncher, ToolCallKey, WakeSink
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerGatewayRegistry
 from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
 from runtime.command_watch import SandboxMaintenance
 from runtime.execution import (
     cancel_turn,
+    register_wake_launcher,
     wake,
 )
 from runtime.subagent import SubAgentRunner
@@ -74,7 +74,7 @@ from session.contexts import builtin_skill_contexts, register_context_tools
 @cache
 def platform_tool_set() -> ToolSet:
     """进程级工具集：只放进程级工具（目前是内置工具）；作用域来源见 Harness.scoped_tools。"""
-    return builtin_tool_set()
+    return builtin_tool_set(lambda: default_harness().model_resolver())
 
 
 def _mcp_http() -> McpHttpFactory:
@@ -609,5 +609,6 @@ def _register_context_skills() -> None:
 
 
 # 导入即登记进程级工具集：拿得到组装根，就一定能按名查到工具策略（同 database.engine 导入 registry）。
+register_wake_launcher(lambda: default_harness().team_runtime())
 register_platform_tools(platform_tool_set())
 _register_context_skills()

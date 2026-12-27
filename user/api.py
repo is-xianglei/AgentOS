@@ -84,7 +84,7 @@ async def change_current_user_password(
     return ok(user, request)
 
 
-@router.delete("/me", summary="删除当前用户", response_model=ApiResponse[dict])
+@router.delete("/me", summary="删除当前用户", response_model=ApiResponse[dict[str, Any]])
 async def delete_current_user(
     request: Request,
     current_user: CurrentUser,
@@ -172,7 +172,7 @@ async def change_password(
     return ok(user, request)
 
 
-@router.delete("/{user_id}", summary="删除用户", response_model=ApiResponse[dict])
+@router.delete("/{user_id}", summary="删除用户", response_model=ApiResponse[dict[str, Any]])
 async def delete_user(
     user_id: UUID,
     request: Request,

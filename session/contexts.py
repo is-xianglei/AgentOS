@@ -11,18 +11,45 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from harness.domain.tool import Tool
 from session.models import SessionContextRecord
 
-if TYPE_CHECKING:
-    from session.service import SessionContextView
+
+@dataclass(frozen=True)
+class SessionContextView:
+    """会话上下文的不可变视图，供上下文领域服务协作。"""
+
+    id: UUID
+    session_id: UUID
+    kind: str
+    target_kind: str
+    target_id: UUID
+    state: dict[str, Any]
+    state_version: int
+    status: str
+
+    @classmethod
+    def of(cls, context: SessionContextRecord) -> SessionContextView:
+        if context.target_id is None:
+            raise AgentException.message("会话上下文缺少关联目标", status_code=409)
+        return cls(
+            id=context.id,
+            session_id=context.session_id,
+            kind=context.kind,
+            target_kind=context.target_kind,
+            target_id=context.target_id,
+            state=dict(context.state or {}),
+            state_version=context.state_version,
+            status=context.status,
+        )
 
 
 @dataclass(frozen=True)

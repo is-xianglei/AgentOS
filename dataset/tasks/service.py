@@ -16,6 +16,7 @@ from sqlalchemy import or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
+from core.json_types import is_json_object
 from dataset.assets.service import FileAssetService
 from dataset.models import PipelineRecord, PipelineRunRecord, PipelineTaskRecord
 from dataset.pipeline import contract
@@ -127,7 +128,7 @@ class RunCompletion:
 
 def _impact_summary(stats: Mapping[str, Any] | None) -> LakeImpactSummary | None:
     impact = (stats or {}).get("lake_impact")
-    if not isinstance(impact, Mapping):
+    if not is_json_object(impact):
         return None
     try:
         return LakeImpactSummary(
@@ -782,7 +783,7 @@ class TaskService:
             self._release(task, "idle" if skipped else "failed", error=error or "")
             await self.db.flush()
             return RunPrecheck(status="skipped" if skipped else "failed", error=error or "")
-        run_params = {
+        run_params: dict[str, Any] = {
             "cursor_column": cursor,
             "cursor_since": "" if full_refresh else (task.last_cursor_value or ""),
             "full_refresh": full_refresh,
@@ -1256,12 +1257,12 @@ class TaskService:
             [
                 UUID(item["curated_dataset_id"])
                 for item in (stats.get("meta") or {}).get("outputs") or []
-                if isinstance(item, Mapping) and item.get("curated_dataset_id")
+                if is_json_object(item) and item.get("curated_dataset_id")
             ],
         )
         outputs = []
         for item in (stats.get("meta") or {}).get("outputs") or []:
-            if not isinstance(item, Mapping):
+            if not is_json_object(item):
                 continue
             raw_id = item.get("curated_dataset_id")
             dataset_id = UUID(raw_id) if raw_id else None

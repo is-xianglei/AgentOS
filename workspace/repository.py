@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import any_, func, literal, select
@@ -30,8 +31,8 @@ class WorkspaceRepository:
         company_size: str | None = None,
         billing_email: str | None = None,
         plan: str = "free",
-        quotas: dict | None = None,
-        settings: dict | None = None,
+        quotas: dict[str, Any] | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> WorkspaceRecord:
         workspace = WorkspaceRecord(
             name=name,

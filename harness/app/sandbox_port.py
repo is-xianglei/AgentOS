@@ -23,12 +23,33 @@ from harness.domain.sandbox import (
     SandboxSpec,
     SandboxUser,
 )
-from harness.domain.tool import ShellAccess, ToolCallKey
+from harness.domain.tool_identity import ShellAccess, ToolCallKey
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from harness.app.sandbox import SandboxConfig
+
+@dataclass(frozen=True)
+class SandboxConfig:
+    """组装根由 Settings 构造的沙箱配置：基础规格（模板、空闲暂停、出口策略）与各项上限。"""
+
+    spec: SandboxSpec
+    deployment_tag: str
+    create_deadline_seconds: int
+    max_per_workspace: int
+    max_running_commands: int
+    bash_yield_seconds: int
+    default_timeout_seconds: int
+    max_timeout_seconds: int
+    output_limit_chars: int
+    file_max_bytes: int
+    exec_timeout_seconds: int
+
+    def timeout_for(self, requested: int | None) -> int:
+        """执行期限：省略取默认值，超过上限按上限。"""
+        if requested is None:
+            return self.default_timeout_seconds
+        return max(1, min(requested, self.max_timeout_seconds))
 
 
 @dataclass(frozen=True)

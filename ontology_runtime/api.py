@@ -5,12 +5,13 @@ from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
-from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, get_model_resolver
 from core.config import settings
 from core.responses import ApiResponse, PageResponse, ok
+from harness.app.ports import ModelResolver
 from ontology.actions import cached, invalidate
 from ontology.errors import ontology_error
 from ontology_runtime import actions as runtime_actions
@@ -792,6 +793,7 @@ async def graph_top_nodes(
 
 @router.post("/{ontology_id}/graph/ask", summary="自然语言查询", response_model=ApiResponse[Json])
 async def graph_ask(
+    models: Annotated[ModelResolver, Depends(get_model_resolver)],
     db: DatabaseSession,
     ontology_id: UUID,
     payload: AskRequest,
@@ -800,7 +802,7 @@ async def graph_ask(
     workspace_id: CurrentWorkspaceId,
 ):
     data = await graph_actions.ask(
-        db, workspace_id, ontology_id, current_user.id, payload.question, payload.schema_
+        db, workspace_id, ontology_id, current_user.id, payload.question, payload.schema_, models
     )
     return ok(data, request)
 

@@ -14,6 +14,7 @@ from harness.domain.tool import ToolPolicy
 from permission.models import PermissionRuleRecord
 from permission.repository import PermissionRepository
 from permission.schemas import PermissionRuleCreateRequest, PermissionRuleResponse
+from session.access_service import SessionAccessService
 
 Scope = Literal["global", "session"]
 
@@ -233,7 +234,7 @@ async def evaluate_permission(
 
 
 # ---------- 数据库操作：HTTP 接口经 AsyncSession 直接执行，交回值对象 ----------
-# 鉴权跨 workspace、session、mcp_server 三个域，按发起域放在这里；各域的 Service 局部导入，免得与它们成环。
+# 鉴权跨 workspace、session、mcp_server 三个域，按发起域放在这里。
 
 
 async def validate_tool_name(db: AsyncSession, tool_name: str, workspace_id: UUID) -> None:
@@ -268,10 +269,8 @@ async def _require_session_owner(
     workspace_id: UUID,
 ) -> None:
     """会话级规则只允许会话创建者维护，避免共享读取者修改审批策略。"""
-    from session.service import SessionService
-
     await AuthorizationService(db).require(workspace_id, user_id, Permission.TOOL_RULE_SESSION)
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
+    await SessionAccessService(db).require_write_access(session_id, user_id, workspace_id)
 
 
 async def _authorize_scope(

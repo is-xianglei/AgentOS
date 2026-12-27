@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeIs
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -33,6 +33,7 @@ from ontology.exploration.models import (
     OntologyExplorationDocumentRecord,
     OntologyExplorationDraftRecord,
     OntologyExplorationQuestionRecord,
+    QuestionKind,
 )
 from ontology.exploration.schemas import (
     CanvasResponse,
@@ -79,7 +80,7 @@ def _require_editable(version: OntologyVersionRecord) -> None:
 def _question_item(record: OntologyExplorationQuestionRecord) -> QuestionItem:
     return QuestionItem(
         id=record.id,
-        kind=record.kind,  # type: ignore[arg-type]
+        kind=record.kind,
         question=record.question,
         target=dict(record.target or {}),
         options=[str(item) for item in record.options or []],
@@ -443,6 +444,11 @@ def _normalized(text: str) -> str:
     return " ".join(text.split()).strip()
 
 
+def _is_question_kind(value: str) -> TypeIs[QuestionKind]:
+    """按账本约束收窄工具提交的问题级别。"""
+    return value in QUESTION_KINDS
+
+
 async def raise_questions(
     db: AsyncSession, context: SessionContextRecord, questions: Sequence[Mapping[str, Any]]
 ) -> list[OntologyExplorationQuestionRecord]:
@@ -454,7 +460,7 @@ async def raise_questions(
         if not question:
             raise ontology_error("validation_failed", "问题的 question 不能为空")
         kind = str(item.get("kind") or "advisory")
-        if kind not in QUESTION_KINDS:
+        if not _is_question_kind(kind):
             raise ontology_error(
                 "validation_failed", f"问题级别必须是 {' / '.join(QUESTION_KINDS)}"
             )

@@ -20,13 +20,15 @@ from pydantic import BaseModel, Field
 
 from core.config import settings
 from core.errors import AgentException
-from harness.adapters.tools.builtin.bash import reconcile_command, sandbox_error_text
-from harness.domain.roles.subagent import require_verification_call
+from harness.adapters.tools.builtin.bash import (
+    reconcile_command,
+    render_backgrounded,
+    sandbox_error_text,
+)
 from harness.domain.sandbox import (
     CommandState,
     CommandView,
     SandboxError,
-    render_backgrounded,
     render_status,
 )
 from harness.domain.tool import (
@@ -38,6 +40,7 @@ from harness.domain.tool import (
     ReplayPolicy,
     ToolContext,
     ToolProfile,
+    require_verification_call,
     tool_policy,
 )
 from session.contexts import require_context_kind

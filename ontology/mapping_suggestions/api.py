@@ -1,11 +1,13 @@
 """对象字段映射建议接口。"""
 
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, get_model_resolver
 from core.responses import ApiResponse, ok
+from harness.app.ports import ModelResolver
 from ontology.mapping_suggestions.schemas import (
     MappingSuggestionRequest,
     MappingSuggestionsResponse,
@@ -21,6 +23,7 @@ router = APIRouter()
     response_model=ApiResponse[MappingSuggestionsResponse],
 )
 async def mapping_suggestions(
+    models: Annotated[ModelResolver, Depends(get_model_resolver)],
     ontology_id: UUID,
     version_id: UUID,
     payload: MappingSuggestionRequest,
@@ -31,6 +34,7 @@ async def mapping_suggestions(
     db: DatabaseSession,
 ):
     data = await generate_mapping_suggestions(
+        models,
         db,
         workspace_id,
         current_user.id,

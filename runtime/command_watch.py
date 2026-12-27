@@ -27,11 +27,10 @@ from sandbox.service import (
     WATCH_TOPIC,
     SandboxService,
     claim_command_watch,
-    finish_watched_command,
-    mark_sandbox_lost,
     read_live_sandboxes,
     record_command_progress,
 )
+from sandbox.watch_service import finish_watched_command, mark_sandbox_lost
 from session.models import TURN_ACTIVE_STATUSES
 from session.service import SessionService
 
@@ -140,7 +139,7 @@ class SandboxMaintenance:
             await db.commit()
         if item is None:
             return
-        if isinstance(item, float):
+        if isinstance(item, (int, float)):
             raise task_queue.RetryTask(delay=item)
         binding = item.binding
         if binding.state != "active":

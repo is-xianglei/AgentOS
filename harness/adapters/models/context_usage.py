@@ -202,9 +202,9 @@ async def stream_with_measurements(
             async for event in stream:
                 yield event
         finally:
-            unfinished: list[
-                asyncio.Task[ContextMeasurement | None] | asyncio.Task[ModelStreamEvent | None]
-            ] = [*pending]
+            unfinished: list[asyncio.Task[ContextMeasurement | ModelStreamEvent | None]] = [
+                *pending
+            ]
             if reading is not None:
                 unfinished.append(reading)
             for remaining in unfinished:

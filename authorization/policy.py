@@ -49,4 +49,4 @@ def allows(
     enforcer.add_policies(policies)
     groups = [[subject, f"role:{role_id}", domain] for role_id in role_ids]
     enforcer.add_grouping_policies(groups)
-    return enforcer.enforce(subject, domain, resource, action)
+    return enforcer.enforce(subject, domain, resource, action) is True

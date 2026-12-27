@@ -178,10 +178,10 @@ class SessionRecord(Base):
 
     # 归属对象的 relationship，外键列见上方
     user: Mapped[UserRecord | None] = relationship(
-        "UserRecord", foreign_keys=[user_id], back_populates="sessions"
+        "UserRecord", foreign_keys=[user_id], backref="sessions"
     )
     workspace: Mapped[WorkspaceRecord | None] = relationship(
-        "WorkspaceRecord", foreign_keys=[workspace_id], back_populates="sessions"
+        "WorkspaceRecord", foreign_keys=[workspace_id], backref="sessions"
     )
     agent: Mapped[AgentRecord | None] = relationship(
         "AgentRecord",

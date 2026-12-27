@@ -9,7 +9,6 @@ from uuid import UUID
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from core.errors import AgentException
-from harness.app.ports import SubAgentLauncher
 from harness.app.subagent_catalog import build_agent_spec, get_subagent_spec, routing_catalog
 from harness.domain.roles.reports import VerificationReceipt, validate_verification_execution
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
@@ -20,6 +19,7 @@ from harness.domain.tool import (
     Reconciliation,
     ReplayPolicy,
     ScopedGrant,
+    SubAgentLauncher,
     ToolCaller,
     ToolContext,
     ToolOutput,

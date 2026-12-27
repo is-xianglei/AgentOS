@@ -7,25 +7,21 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Request
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field
 from redis.exceptions import RedisError, WatchError
 from redis.typing import EncodableT, FieldT
 
-from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.errors import AgentException
 from core.event_bus import RunBus
 from core.events import RuntimeEvent
 from core.redis_client import RedisClients, StreamEntries, build_redis_clients, stream_groups
-from core.responses import ApiResponse, ok
 from core.storage_names import APPLICATION_UI_COMMAND, APPLICATION_UI_STATE, redis_prefix
-from session.service import ApplicationInputView, SessionService
+from session.service import ApplicationInputView
 
 if TYPE_CHECKING:
     from application.runtime_service import RuntimeAccess
 
-router = APIRouter()
 logger = logging.getLogger(__name__)
 COMMAND_TIMEOUT_MS = 15_000
 COMMAND_TTL = 300
@@ -144,7 +140,7 @@ async def send_ui_command(
     return CommandResult.model_validate_json(entries[0][1]["result"])
 
 
-async def _record_result(
+async def record_result(
     session_id: UUID,
     command_id: UUID,
     identity: dict[str, str],
@@ -182,38 +178,3 @@ async def _record_result(
             except WatchError:
                 # 另一个节点刚刚写入回执，重读并复用其结果。
                 continue
-
-
-@router.post(
-    "/{application_id}/runtime/{session_id}/commands/{command_id}/result",
-    summary="提交主 Agent 页面命令回执",
-    response_model=ApiResponse[CommandResult],
-)
-async def submit_command_result(
-    request: Request,
-    workspace_id: CurrentWorkspaceId,
-    current_user: CurrentUser,
-    db: DatabaseSession,
-    application_id: UUID,
-    session_id: UUID,
-    command_id: UUID,
-    payload: CommandResult,
-) -> dict[str, object]:
-    context = await SessionService(db).require_active_context(
-        session_id, current_user.id, workspace_id
-    )
-    if context.kind not in {"application_runtime", "application_development"}:
-        raise AgentException.message("该会话没有应用页面", status_code=409)
-    identity = {
-        "workspace_id": str(workspace_id),
-        "user_id": str(current_user.id),
-        "application_id": str(application_id),
-        "application_version_id": str(context.target_id),
-        "page_instance_id": str(payload.page_instance_id),
-    }
-    try:
-        result = await _record_result(session_id, command_id, identity, payload)
-    except RedisError as exc:
-        logger.exception("记录应用页面命令回执失败，命令 ID=%s", command_id)
-        raise AgentException.message("页面命令服务暂不可用", status_code=503) from exc
-    return ok(result, request)

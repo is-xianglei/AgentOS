@@ -20,7 +20,7 @@ from interaction.schemas import (
     InteractionRequestCreate,
     PendingInteractionResponse,
 )
-from session.service import SessionService
+from session.access_service import SessionAccessService
 
 # 决定到达时请求已被收掉（停止按钮、交互取消或回合终结先提交）：各状态给用户的 409 文案。
 _CLOSED_REQUEST_MESSAGES = {
@@ -64,8 +64,8 @@ class InteractionService:
         request: InteractionRequestCreate,
     ) -> tuple[RuntimeSuspensionRecord, InteractionRequestRecord]:
         """原子创建暂停点及单个交互请求，提交由调用方事务边界负责。"""
-        session = await SessionService(self.db).get_required(session_id)
-        turn = await SessionService(self.db).get_turn_required(turn_id)
+        session = await SessionAccessService(self.db).get_required(session_id)
+        turn = await SessionAccessService(self.db).get_turn_required(turn_id)
         if turn.session_id != session.id:
             raise AgentException.message("交互轮次不属于指定会话")
 
@@ -97,7 +97,7 @@ class InteractionService:
         self, session_id: UUID
     ) -> tuple[RuntimeSuspensionRecord, list[InteractionRequestRecord]] | None:
         """查询会话当前可响应的暂停点和待处理请求。"""
-        await SessionService(self.db).get_required(session_id)
+        await SessionAccessService(self.db).get_required(session_id)
         suspension = await self.repo.get_pending_by_session(session_id)
         if suspension is None:
             return None
@@ -366,7 +366,7 @@ async def check_session_access(
     write: bool = False,
 ) -> None:
     """校验当前用户对会话的读或写权限，无权限时 403；人工交互接口的文案与会话接口不同，在这里单写。"""
-    sessions = SessionService(db)
+    sessions = SessionAccessService(db)
     session = await sessions.get_required(session_id)
     if write:
         allowed = await sessions.check_write_access(session, user_id, workspace_id)

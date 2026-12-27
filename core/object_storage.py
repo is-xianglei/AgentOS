@@ -115,6 +115,8 @@ def _remove_prefix(prefix: str) -> None:
     client = _ready_client(ensure_bucket=True)
     bucket = settings.minio_bucket
     for item in client.list_objects(bucket, prefix=prefix, recursive=True):
+        if not item.object_name:
+            raise ObjectStorageUnavailable("对象存储返回了空对象键")
         client.remove_object(bucket, item.object_name)
 
 

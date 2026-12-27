@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -136,7 +136,7 @@ async def update_group(
 @router.delete(
     "/workspaces/{workspace_id}/groups/{group_id}",
     summary="删除群组",
-    response_model=ApiResponse[dict],
+    response_model=ApiResponse[dict[str, Any]],
 )
 async def delete_group(
     workspace_id: UUID,
@@ -233,7 +233,7 @@ async def join_group(
 @router.post(
     "/workspaces/{workspace_id}/groups/{group_id}/members/leave",
     summary="退出群组",
-    response_model=ApiResponse[dict],
+    response_model=ApiResponse[dict[str, Any]],
 )
 async def leave_group(
     workspace_id: UUID,
@@ -274,7 +274,7 @@ async def approve_group_member(
 @router.delete(
     "/workspaces/{workspace_id}/groups/{group_id}/members/{user_id}/request",
     summary="拒绝群组加入申请",
-    response_model=ApiResponse[dict],
+    response_model=ApiResponse[dict[str, Any]],
 )
 async def reject_group_member(
     workspace_id: UUID,
@@ -322,7 +322,7 @@ async def update_group_member_role(
 @router.delete(
     "/workspaces/{workspace_id}/groups/{group_id}/members/{user_id}",
     summary="移除群组成员",
-    response_model=ApiResponse[dict],
+    response_model=ApiResponse[dict[str, Any]],
 )
 async def remove_group_member(
     workspace_id: UUID,

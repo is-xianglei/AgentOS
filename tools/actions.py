@@ -21,7 +21,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.errors import AgentException
 from core.event_bus import RunBus
 from core.events import ORCHESTRATOR_ACTOR, Actor
-from harness.app.ports import SubAgentLauncher
 from harness.app.sandbox_port import SessionSandbox
 from harness.app.tool_set import ToolSet
 from harness.domain.collaboration import Collaboration, TeamPlan
@@ -29,6 +28,7 @@ from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS, check_capability, che
 from harness.domain.tool import (
     ScopedGrant,
     ShellAccess,
+    SubAgentLauncher,
     ToolCallKey,
     ToolContext,
     ToolOutput,

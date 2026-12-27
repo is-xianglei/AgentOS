@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -13,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from application import actions
 from application.build_types import BUILD_TOPIC, BuildClaim, VerificationSnapshot
 from application.definition import ApplicationDefinition, validate_definition
+from application.draft import ApplicationDevelopmentContext, check_draft
 from application.models import (
     ApplicationArtifactRecord,
     ApplicationBuildRecord,
@@ -50,23 +50,6 @@ from session.models import APPLICATION_RUNTIME_KIND
 from session.schemas import SessionResponse
 from user.schemas import UserBrief
 from user.service import UserService
-
-
-@dataclass(frozen=True)
-class ApplicationDevelopmentContext:
-    """主 Agent 可编辑应用的最小上下文。"""
-
-    application_id: UUID
-    name: str
-    description: str
-    application_version_id: UUID
-    template_version: str
-    runtime_sdk_version: str
-    edit_sequence: int
-    latest_build_id: UUID | None
-    ontology_release_ids: tuple[UUID, ...]
-    definition: ApplicationDefinition
-    protected_files: tuple[str, ...]
 
 
 class ApplicationService:
@@ -142,7 +125,7 @@ class ApplicationService:
     ) -> ApplicationVersionRecord:
         await self._require_developer(workspace_id, user_id, application_id, lock=lock)
         version = await self._require_version(application_id, version_id, lock=lock)
-        _check_draft(version, expected)
+        check_draft(version, expected)
         return version
 
     async def _template(self, template_id: UUID) -> ApplicationTemplateReleaseRecord:
@@ -361,24 +344,6 @@ class ApplicationService:
         application.is_deleted = True
         application.deleted_at = deleted_at
 
-    async def session_version_numbers(
-        self, workspace_id: UUID, user_id: UUID, version_ids: set[UUID]
-    ) -> dict[UUID, str]:
-        """批量解析会话关联的版本号，省略尚未设置版本号的草稿。"""
-        return await self.repo.visible_version_numbers(workspace_id, user_id, version_ids)
-
-    async def application_id_for_session_version(
-        self, workspace_id: UUID, user_id: UUID, version_id: UUID, *, development: bool
-    ) -> UUID | None:
-        """按会话可见性解析应用，开发绑定只认开发者的草稿，运行绑定只认发布版。"""
-        versions = await self.repo.list_visible_session_versions(
-            workspace_id, user_id, version_id=version_id
-        )
-        expected_type = "draft" if development else "release"
-        if not versions or versions[0].version_type != expected_type:
-            return None
-        return versions[0].application_id
-
     async def list_sessions(
         self, workspace_id: UUID, user_id: UUID, application_id: UUID
     ) -> list[SessionResponse]:
@@ -504,7 +469,7 @@ class ApplicationService:
             raise AgentException.message("应用版本不存在", status_code=404)
         version = await self._require_version(application_id, version_id)
         if draft:
-            _check_draft(version)
+            check_draft(version)
         return (await self._versions(workspace_id, [version]))[0]
 
     async def develop(
@@ -554,7 +519,7 @@ class ApplicationService:
             application = await self._require_developer(
                 workspace_id, user_id, version.application_id
             )
-        _check_draft(version)
+        check_draft(version)
         template = await self._template(version.template_release_id)
         latest_builds = await self.repo.latest_builds([version.id])
         return ApplicationDevelopmentContext(
@@ -803,7 +768,7 @@ class ApplicationService:
         if result is None:
             return None
         build, version, latest_build_id = result
-        _check_draft(version)
+        check_draft(version)
         if latest_build_id != build.id or version.edit_sequence != build.edit_sequence:
             details = {"current_edit_sequence": version.edit_sequence}
             raise AgentException.message(
@@ -822,7 +787,7 @@ class ApplicationService:
         version = await self._require_version(
             application_id, build.application_version_id, lock=True
         )
-        _check_draft(version, build.edit_sequence)
+        check_draft(version, build.edit_sequence)
         runtime = await self.repo.get_runtime(version.id, lock=True)
         if not runtime or runtime.status != "failed" or runtime.latest_build_id != build_id:
             raise AgentException.message("只有当前草稿最近的失败构建可以重试", status_code=409)
@@ -845,7 +810,7 @@ class ApplicationService:
         version = await self._require_version(
             application_id, build.application_version_id, lock=True
         )
-        _check_draft(version, build.edit_sequence)
+        check_draft(version, build.edit_sequence)
         runtime = await self.repo.get_runtime(version.id, lock=True)
         if not runtime or runtime.latest_build_id != build_id or build.status != "succeeded":
             raise AgentException.message("候选预览已失效", status_code=409)
@@ -906,7 +871,7 @@ class ApplicationService:
             )
         runtime = None
         if isinstance(payload, ApplicationPublishRequest):
-            _check_draft(version, payload.expected_edit_sequence)
+            check_draft(version, payload.expected_edit_sequence)
             runtime = await self.repo.get_runtime(version.id, lock=True)
             if (
                 not runtime
@@ -1037,23 +1002,6 @@ def _application_view(
         "ontology_bindings": version.ontology_bindings,
     }
     return ApplicationResponse.model_validate(application_data)
-
-
-def _check_draft(version: ApplicationVersionRecord, expected: int | None = None) -> None:
-    if version.version_type != "draft":
-        raise AgentException.message(
-            "正式版本已冻结，请基于该版本创建草稿",
-            status_code=409,
-            error_code="application_version_frozen",
-        )
-    if expected is not None and version.edit_sequence != expected:
-        details = {"current_edit_sequence": version.edit_sequence}
-        raise AgentException.message(
-            "草稿已被其他会话修改，请重新读取",
-            details,
-            status_code=409,
-            error_code="application_edit_conflict",
-        )
 
 
 def _build_inputs(

@@ -18,7 +18,6 @@ from harness.app.ports import (
     ModelResolver,
     ModelSettings,
     ResolvedModel,
-    SubAgentLauncher,
 )
 from harness.app.tool_resolver import ResolvedScope
 from harness.app.tool_set import ToolSet
@@ -31,6 +30,7 @@ from harness.domain.review import (
 from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import (
     ScopedGrant,
+    SubAgentLauncher,
     ToolBinding,
     ToolProfile,
     select_scoped,

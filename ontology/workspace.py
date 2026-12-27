@@ -104,7 +104,7 @@ class WorkspaceService:
             version=version.version_number,
             version_id=version.id,
             revision=revision_of(version),
-            workspace_mode=mode,  # type: ignore[arg-type]
+            workspace_mode=mode,
             editable=mode == "draft",
             is_current_release=ontology.current_release_id == version.id,
             node_kind=version.node_kind,
@@ -259,7 +259,7 @@ class WorkspaceService:
             revision=revision_of(version),
             version_id=version.id,
             version_number=version.version_number,
-            workspace_mode=workspace_mode(version),  # type: ignore[arg-type]
+            workspace_mode=workspace_mode(version),
             editable=True,
             is_current_release=False,
         )

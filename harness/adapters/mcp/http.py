@@ -360,6 +360,6 @@ class McpHttpFactory:
 
 def sanitize_headers(headers: Iterable[tuple[str, str]] | dict[str, str]) -> dict[str, str]:
     """校验并复制请求头：名称合法、不覆盖受保护的头，值不含 CR、LF。"""
-    items = dict(headers.items() if isinstance(headers, dict) else headers)
+    items = dict[str, str](headers)
     validate_static_headers(items)
     return items

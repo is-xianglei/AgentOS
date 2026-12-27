@@ -14,6 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent.binding_service import AgentBindingService
 from core.errors import AgentException
 from harness.app.tool_set import ToolSet, platform_tools
 from harness.domain.messages import ToolResult
@@ -66,10 +67,9 @@ class ToolCatalogService:
         removed = await self.repo.mark_missing_deleted(set(active_tool_set.names))
         if removed:
             # Agent 域也依赖工具目录。下架时在同一事务解绑，避免旧绑定阻断 Agent 加载。
-            from agent.service import AgentDefinitionService
             from permission.service import PermissionService
 
-            await AgentDefinitionService(self.db).remove_tool_bindings(tuple(removed))
+            await AgentBindingService(self.db).remove_tool_bindings(tuple(removed))
             await PermissionService(self.db).remove_tool_rules(tuple(removed.values()))
         await self.db.flush()
 

@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidateAs
 
 from application.actions import read_editable_source
 from application.context import (
@@ -154,14 +154,17 @@ class ApplicationDescribeDraftTool(PydanticTool[ApplicationDescribeDraftInput]):
 class ApplicationBashInput(BashInput):
     model_config = ConfigDict(extra="forbid")
 
-    run_in_background: Literal[False] = Field(default=False, description="应用命令仅支持前台执行")
+    # 可写字段与 BashInput 保持同型，输入校验和工具 Schema 仍只允许 false。
+    run_in_background: Annotated[bool, ValidateAs(Literal[False], bool)] = Field(
+        default=False, description="应用命令仅支持前台执行"
+    )
     cwd: str | None = Field(default=None, description="当前应用工程中的工作目录")
 
 
 class ApplicationDiskTool(PydanticTool[BaseModel]):
     """保留通用工具的参数和实现，仅在应用开发主线注入当前草稿的磁盘与审核策略。"""
 
-    def __init__(self, tool: PydanticTool, *, write: bool = False) -> None:
+    def __init__(self, tool: PydanticTool[Any], *, write: bool = False) -> None:
         self.tool = tool
         self.write = write
         self.name = tool.name

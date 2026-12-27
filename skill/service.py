@@ -5,10 +5,12 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent.binding_service import AgentBindingService
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
 from core.responses import PageResponse
+from market.install_service import MarketInstallService
 from skill.bundle import (
     ENCODING_UTF8,
     SKILL_MD,
@@ -550,15 +552,9 @@ class SkillService:
         # 关联留着的话，复活后的 Skill 会被误认成从市场装来的。
         # 必须放在软删除之前：市场安装、升级是先锁安装记录、再锁 Skill 行，这里保持同样的顺序，
         # 两边并发时只会排队，不会互相等待形成死锁。
-        # 局部导入：market.service 顶层导入了 skill.service，改顶层会成环。
-        from market.service import MarketService
-
-        await MarketService(self.db).forget_deleted_skill(workspace_id, record.id)
+        await MarketInstallService(self.db).forget_deleted_skill(workspace_id, record.id)
         await self.repo.soft_delete(record)
-        # 局部导入：真实双向 Service 依赖，改顶层仍成环 agent.service -> skill.service，待依赖倒置任务处理。
-        from agent.service import AgentDefinitionService
-
-        await AgentDefinitionService(self.db).remove_skill_bindings(workspace_id, record.id)
+        await AgentBindingService(self.db).remove_skill_bindings(workspace_id, record.id)
         return True
 
     async def _require_records_by_ids(

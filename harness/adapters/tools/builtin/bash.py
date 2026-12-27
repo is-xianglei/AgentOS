@@ -8,20 +8,26 @@
 """
 
 import logging
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 from harness.adapters.tools.builtin.shell_policy import check_shell_command
-from harness.domain.prompts.sandbox import BASH_BACKGROUND_OPTION, BASH_DESCRIPTION
+from harness.domain.prompts.sandbox import (
+    BACKGROUND_COMMAND_HEADER,
+    BASH_BACKGROUND_OPTION,
+    BASH_DESCRIPTION,
+    background_guidance,
+)
 from harness.domain.sandbox import (
     CommandNotFound,
     CommandState,
     CommandView,
     OutputCursor,
     SandboxError,
-    render_command,
+    notice_recipient,
     render_output,
 )
 from harness.domain.tool import (
@@ -41,7 +47,35 @@ logger = logging.getLogger(__name__)
 SHELL_BINDABLE_PROFILES: frozenset[ToolProfile] = frozenset(
     {"lead", "orchestrator", "workflow_node", "subagent", "teammate"}
 )
-SHELL_CALLABLE_PROFILES: frozenset[ToolProfile] = SHELL_BINDABLE_PROFILES | {"delegate"}
+SHELL_CALLABLE_PROFILES: frozenset[ToolProfile] = frozenset({*SHELL_BINDABLE_PROFILES, "delegate"})
+
+
+def render_backgrounded(view: CommandView, ctx: ToolContext | None = None) -> str:
+    """按命令登记时相同的规则说明通知去向。恢复时缺少工具名单就不推荐具体工具。"""
+    caller_key = None
+    recipient = None
+    tools: frozenset[str] = frozenset()
+    if ctx is not None:
+        caller_key = ctx.call.caller_key if ctx.call is not None else None
+        recipient = notice_recipient(caller_key, ctx.profile)
+        tools = ctx.allowed_tool_names or frozenset()
+        if ctx.round_tool_names is not None:
+            tools = tools.intersection(ctx.round_tool_names)
+    lines = [] if view.notice is None else [view.notice]
+    lines += [
+        BACKGROUND_COMMAND_HEADER.format(command_id=view.command_id),
+        background_guidance(recipient, caller_key, tools),
+    ]
+    if view.stdout or view.stderr:
+        lines.append(render_output(replace(view, notice=None)))
+    return "\n".join(lines)
+
+
+def render_command(view: CommandView, ctx: ToolContext | None = None) -> str:
+    """Bash 的结果：已结束给输出，仍在运行给后台说明。"""
+    if view.state.terminal:
+        return render_output(view)
+    return render_backgrounded(view, ctx)
 
 
 def sandbox_error_text(exc: SandboxError, ctx: ToolContext | None = None) -> str:

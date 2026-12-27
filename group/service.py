@@ -24,9 +24,9 @@ from group.schemas import (
     GroupResponse,
     UserBrief,
 )
-from user.service import UserService
+from user.directory_service import UserDirectoryService
+from workspace.membership_service import MembershipService
 from workspace.models import WorkspaceMemberRecord
-from workspace.service import WorkspaceService
 
 # 工作区内群组标识与群组成员关系的部分唯一索引（只约束未删除的行）：写入操作按它识别冲突（含并发），不靠先查后插。
 SLUG_INDEX = "uq_groups_active_workspace_slug"
@@ -39,8 +39,8 @@ class GroupService:
         self.authz = AuthorizationService(db)
         self.repo = GroupRepository(db)
         self.member_repo = GroupMemberRepository(db)
-        self.workspace_service = WorkspaceService(db)
-        self.user_service = UserService(db)
+        self.workspace_service = MembershipService(db)
+        self.user_service = UserDirectoryService(db)
 
     async def create_group(
         self,

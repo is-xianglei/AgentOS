@@ -118,15 +118,31 @@ class McpServerUpdateRequest(BaseModel):
 
     def to_changes(self) -> McpServerChanges:
         """只取客户端显式提交的字段。"""
-        submitted = self.model_dump(exclude_unset=True)
         changes: McpServerChanges = {}
-        if "visibility" in submitted:
-            changes["private"] = submitted.pop("visibility") == "private"
-        if "auth_type" in submitted:
-            changes["auth_type"] = McpAuthType(submitted.pop("auth_type"))
-        if "approval_mode" in submitted:
-            changes["approval_mode"] = ApprovalMode(submitted.pop("approval_mode"))
-        changes.update(submitted)  # type: ignore[typeddict-item]
+        if self.server_key is not None:
+            changes["server_key"] = self.server_key
+        if self.name is not None:
+            changes["name"] = self.name
+        if "description" in self.model_fields_set:
+            changes["description"] = self.description
+        if self.url is not None:
+            changes["url"] = self.url
+        if self.headers is not None:
+            changes["headers"] = self.headers
+        if self.tool_allowlist is not None:
+            changes["tool_allowlist"] = self.tool_allowlist
+        if self.tool_denylist is not None:
+            changes["tool_denylist"] = self.tool_denylist
+        if "call_timeout_seconds" in self.model_fields_set:
+            changes["call_timeout_seconds"] = self.call_timeout_seconds
+        if self.is_enabled is not None:
+            changes["is_enabled"] = self.is_enabled
+        if self.visibility is not None:
+            changes["private"] = self.visibility == "private"
+        if self.auth_type is not None:
+            changes["auth_type"] = McpAuthType(self.auth_type)
+        if self.approval_mode is not None:
+            changes["approval_mode"] = ApprovalMode(self.approval_mode)
         return changes
 
 

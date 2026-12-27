@@ -1,10 +1,12 @@
 """本体驱动应用和版本生命周期接口。"""
 
+import logging
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, File, Header, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
+from redis.exceptions import RedisError
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from application.actions import MAX_SOURCE_BYTES
@@ -15,7 +17,7 @@ from application.build_logs import (
     get_application_build_log_store,
     validate_build_log_cursor,
 )
-from application.commands import router as command_router
+from application.commands import CommandResult, record_result
 from application.context import bind_development_context, create_development_session
 from application.preview_api import router as preview_router
 from application.runtime_api import router as runtime_router
@@ -44,10 +46,48 @@ from core.responses import ApiResponse, ok
 from core.sse import sse_response
 from database.engine import AsyncSessionLocal
 from session.schemas import SessionResponse
+from session.service import SessionService
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 router.include_router(preview_router)
-router.include_router(command_router)
+
+
+@router.post(
+    "/{application_id}/runtime/{session_id}/commands/{command_id}/result",
+    summary="提交主 Agent 页面命令回执",
+    response_model=ApiResponse[CommandResult],
+)
+async def submit_command_result(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    session_id: UUID,
+    command_id: UUID,
+    payload: CommandResult,
+) -> dict[str, object]:
+    context = await SessionService(db).require_active_context(
+        session_id, current_user.id, workspace_id
+    )
+    if context.kind not in {"application_runtime", "application_development"}:
+        raise AgentException.message("该会话没有应用页面", status_code=409)
+    identity = {
+        "workspace_id": str(workspace_id),
+        "user_id": str(current_user.id),
+        "application_id": str(application_id),
+        "application_version_id": str(context.target_id),
+        "page_instance_id": str(payload.page_instance_id),
+    }
+    try:
+        result = await record_result(session_id, command_id, identity, payload)
+    except RedisError as exc:
+        logger.exception("记录应用页面命令回执失败，命令 ID=%s", command_id)
+        raise AgentException.message("页面命令服务暂不可用", status_code=503) from exc
+    return ok(result, request)
+
+
 router.include_router(runtime_router)
 VERSION_PATH = "/{application_id}/versions/{version_id}"
 PageNumber = Annotated[int, Query(ge=1, le=2**31 - 1)]

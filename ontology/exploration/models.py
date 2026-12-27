@@ -5,6 +5,7 @@
 """
 
 from datetime import datetime
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import (
@@ -23,7 +24,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from database.base import Base, UUIDPrimaryKey, json_type, sql_in
 
-QUESTION_KINDS = ("blocking", "advisory")
+type QuestionKind = Literal["blocking", "advisory"]
+QUESTION_KINDS: tuple[QuestionKind, ...] = ("blocking", "advisory")
 QUESTION_STATUSES = ("open", "resolved", "dismissed")
 DOCUMENT_STATUSES = ("current", "superseded")
 DRAFT_STATUSES = ("pending", "applied", "discarded")
@@ -55,18 +57,20 @@ class OntologyExplorationQuestionRecord(Base):
         index=True,
         comment="所属会话上下文ID（关联 session_contexts.id 主键）",
     )
-    kind: Mapped[str] = mapped_column(String(16), comment="级别: blocking 阻塞 / advisory 建议")
+    kind: Mapped[QuestionKind] = mapped_column(
+        String(16), comment="级别: blocking 阻塞 / advisory 建议"
+    )
     question: Mapped[str] = mapped_column(Text, comment="问题原文")
     fingerprint: Mapped[str] = mapped_column(
         String(64), comment="归一化问题文本的指纹，用于同题去重"
     )
-    target: Mapped[dict] = mapped_column(
+    target: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
         MutableDict.as_mutable(json_type()),
         default=dict,
         comment="问题指向的画布元素：kind / id / name",
     )
-    options: Mapped[list] = mapped_column(
+    options: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="候选答案，前端直接点选",
@@ -132,7 +136,7 @@ class OntologyExplorationDocumentRecord(Base):
         server_default=text("false"),
         comment="门禁未过时强制生成",
     )
-    failed_gates: Mapped[list] = mapped_column(
+    failed_gates: Mapped[list[dict[str, Any]]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="强制生成时未过门的快照",
@@ -183,32 +187,32 @@ class OntologyExplorationDraftRecord(Base):
     document_fingerprint: Mapped[str] = mapped_column(
         String(64), comment="生成时的需求文档指纹"
     )
-    snapshot: Mapped[dict] = mapped_column(
+    snapshot: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()),
         default=dict,
         comment="转换得到的快照元素（object_types / link_types / actions / functions / sentinels）",
     )
-    id_map: Mapped[dict] = mapped_column(
+    id_map: Mapped[dict[str, str]] = mapped_column(
         MutableDict.as_mutable(json_type()),
         default=dict,
         comment="画布元素 seed → UUID 映射，用于重复运行时保持 ID 稳定",
     )
-    created_items: Mapped[list] = mapped_column(
+    created_items: Mapped[list[dict[str, Any]]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="已生成的元素列表（带来源说明）",
     )
-    skipped_items: Mapped[list] = mapped_column(
+    skipped_items: Mapped[list[dict[str, Any]]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="跳过的元素列表（带跳过原因）",
     )
-    warnings: Mapped[list] = mapped_column(
+    warnings: Mapped[list[str]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="警告信息（类型退回 / 自动修复）",
     )
-    conflicts: Mapped[list] = mapped_column(
+    conflicts: Mapped[list[dict[str, Any]]] = mapped_column(
         MutableList.as_mutable(json_type()),
         default=list,
         comment="冲突项（同名元素跳过说明）",

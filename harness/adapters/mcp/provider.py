@@ -67,7 +67,7 @@ class McpListError(Exception):
 
     def __init__(self, kind: FaultKind, message: str) -> None:
         super().__init__(message)
-        self.kind = kind
+        self.kind: FaultKind = kind
         self.message = message
 
 
@@ -321,6 +321,7 @@ class McpToolProvider(ScopedToolProvider):
     ) -> ToolSourceFault:
         """把列工具的异常换成 fault；异常类型只进服务端日志，fault 文本不带地址和凭证。"""
         cause = root_cause(exc)
+        kind: FaultKind
         if isinstance(cause, McpListError):
             kind, message = cause.kind, cause.message
         elif isinstance(cause, TimeoutError):

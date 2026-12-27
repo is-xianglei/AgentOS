@@ -12,7 +12,6 @@ from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
-from core.wake import WakeHint
 from database.tasks import defer_task
 from harness.domain.sandbox import (
     CommandState,
@@ -84,7 +83,7 @@ def _binding(record: SandboxRecord, clock: datetime) -> SandboxBinding:
     )
 
 
-def _command_row(record: SandboxCommandRecord, *, created: bool = False) -> CommandRow:
+def command_row(record: SandboxCommandRecord, *, created: bool = False) -> CommandRow:
     return CommandRow(
         command_id=record.id,
         sandbox_row_id=record.sandbox_id,
@@ -111,7 +110,7 @@ def _command_row(record: SandboxCommandRecord, *, created: bool = False) -> Comm
 
 def _command_notice(record: SandboxCommandRecord) -> CommandNotice:
     finished_at = record.finished_at or record.started_at
-    content = render_notice(_command_row(record).view())
+    content = render_notice(command_row(record).view())
     return CommandNotice(record.id, finished_at, content)
 
 
@@ -219,27 +218,6 @@ class SandboxService:
         record.error = error[:2000]
         await self.db.flush()
 
-    async def mark_lost(self, row_id: UUID, external_id: str) -> tuple[WakeHint, ...]:
-        """驱动确认沙箱已不存在：按 external_id CAS 转 lost，运行中的命令全部转 lost，有接收方的置待通知。"""
-        record = await self.repo.get(row_id, for_update=True)
-        if record is None or record.state != "active" or record.external_id != external_id:
-            return ()
-        record.state = "lost"
-        record.error = "驱动确认沙箱已不存在"
-        clock = await self.repo.now()
-        recipients: set[tuple[UUID, str]] = set()
-        for command in await self.repo.running_commands_of(row_id):
-            command.state = CommandState.LOST.value
-            command.stop_reason = "sandbox_lost"
-            command.finished_at = clock
-            command.watch_owner = None
-            command.watch_until = None
-            if command.recipient is not None:
-                command.notice_state = "pending"
-                recipients.add((command.session_id, command.recipient))
-        await self.db.flush()
-        return await self._wake_recipients(recipients)
-
     async def touch(self, row_id: UUID) -> None:
         await self.repo.touch(row_id)
 
@@ -316,7 +294,7 @@ class SandboxService:
             if existing is not None:
                 if existing.session_id != spec.session_id:
                     raise ValueError("工具调用命令不属于当前会话")
-                return _command_row(existing)
+                return command_row(existing)
         if sandbox is None or sandbox.state != "active" or sandbox.session_id != spec.session_id:
             raise ValueError(f"沙箱记录 {spec.sandbox_row_id} 不是会话 {spec.session_id} 的可用沙箱")
         if await self.repo.count_running(spec.session_id) >= spec.max_running:
@@ -347,7 +325,7 @@ class SandboxService:
         await self.db.flush()
         # 前台执行者中断时，这条消息会在等待窗口与宽限期结束后接管命令。
         self._defer_watch(record.id, "open")
-        return _command_row(record, created=True)
+        return command_row(record, created=True)
 
     async def record_started(self, command_id: UUID) -> None:
         """launching → running（CAS）；已是别的状态时不动。"""
@@ -360,7 +338,7 @@ class SandboxService:
         """前台等待窗口到期，转后台：看护进程即刻可以接手；记下到目前为止的输出。"""
         record = await self.repo.get_command(command_id, for_update=True)
         if record is None or record.state not in COMMAND_RUNNING_STATES:
-            return None if record is None else _command_row(record)
+            return None if record is None else command_row(record)
         previous_deadline = record.watch_after
         record.background = True
         record.watch_after = await self.repo.now()
@@ -368,7 +346,7 @@ class SandboxService:
             self._defer_watch(record.id, "detach")
         _apply_outcome(record, outcome)
         await self.db.flush()
-        return _command_row(record)
+        return command_row(record)
 
     async def finish(self, command_id: UUID, outcome: CommandOutcome) -> CommandRow | None:
         """前台路径写终态（CAS：只从 launching / running 写）；结果直接交给工具，不发通知。"""
@@ -377,7 +355,7 @@ class SandboxService:
             return None
         if record.state in COMMAND_RUNNING_STATES:
             await self._write_terminal(record, outcome)
-        return _command_row(record)
+        return command_row(record)
 
     async def _write_terminal(self, record: SandboxCommandRecord, outcome: CommandOutcome) -> None:
         if not outcome.state.terminal:
@@ -396,13 +374,13 @@ class SandboxService:
         record = await self.repo.get_command(command_id)
         if record is None or record.session_id != session_id:
             return None
-        return _command_row(record)
+        return command_row(record)
 
     async def call_command(self, session_id: UUID, call: ToolCallKey) -> CommandRow | None:
         record = await self.repo.get_call_command(call.run_id, call.caller_key, call.tool_use_id)
         if record is None or record.session_id != session_id:
             return None
-        return _command_row(record)
+        return command_row(record)
 
     async def call_commands(
         self, session_id: UUID, caller: ToolCaller, tool_use_ids: tuple[str, ...],
@@ -416,15 +394,16 @@ class SandboxService:
         commands = {}
         for record in records:
             assert record.tool_use_id is not None
-            commands[record.tool_use_id] = _command_row(record)
+            commands[record.tool_use_id] = command_row(record)
         return commands
 
     async def command_by_id(self, command_id: UUID) -> CommandRow | None:
         record = await self.repo.get_command(command_id)
-        return None if record is None else _command_row(record)
+        return None if record is None else command_row(record)
 
     async def list_commands(self, session_id: UUID, limit: int) -> list[CommandRow]:
-        return [_command_row(record) for record in await self.repo.list_session_commands(session_id, limit)]
+        records = await self.repo.list_session_commands(session_id, limit)
+        return [command_row(record) for record in records]
 
     async def sandbox_of_command(self, command_id: UUID) -> SandboxBinding | None:
         """命令所在的沙箱行（对账、BashOutput 用；行可能已不是存活状态）。"""
@@ -468,7 +447,7 @@ class SandboxService:
         command.watch_owner = owner
         command.watch_until = clock + timedelta(seconds=lease_seconds)
         await self.db.flush()
-        return WatchedCommand(_command_row(command), _binding(sandbox, clock))
+        return WatchedCommand(command_row(command), _binding(sandbox, clock))
 
     async def record_progress(
         self, command_id: UUID, owner: str, outcome: CommandOutcome, lease_seconds: int
@@ -487,40 +466,6 @@ class SandboxService:
         _apply_outcome(record, outcome)
         await self.db.flush()
         return True
-
-    async def finish_watched(
-        self, command_id: UUID, owner: str, outcome: CommandOutcome
-    ) -> tuple[CommandRow | None, tuple[WakeHint, ...]]:
-        """看护进程写终态：按 watch_owner CAS；有接收方的置待通知，并按入队握手交给活跃回合或建回合。"""
-        record = await self.repo.get_command(command_id, for_update=True)
-        if (
-            record is None
-            or record.state not in COMMAND_RUNNING_STATES
-            or record.watch_owner != owner
-        ):
-            return None, ()
-        await self._write_terminal(record, outcome)
-        wake: tuple[WakeHint, ...] = ()
-        if record.recipient is not None:
-            record.notice_state = "pending"
-            await self.db.flush()
-            wake = await self._wake_recipients({(record.session_id, record.recipient)})
-        return _command_row(record), wake
-
-    async def _wake_recipients(self, recipients: set[tuple[UUID, str]]) -> tuple[WakeHint, ...]:
-        """待通知已写入：lead 走会话的入队握手（活跃回合认领或建回合），队友走团队域的唤醒。"""
-        # 局部导入：session.service、team.service 在认领输入时反过来调本域。
-        from session.service import SessionService
-        from team.service import TeamService
-
-        wake: list[WakeHint] = []
-        for session_id, recipient in sorted(recipients):
-            if recipient == LEAD_RECIPIENT:
-                wake.extend(await SessionService(self.db).ensure_lead_turn(session_id))
-            elif recipient.startswith(TEAMMATE_RECIPIENT_PREFIX):
-                member = recipient.removeprefix(TEAMMATE_RECIPIENT_PREFIX)
-                wake.extend(await TeamService(self.db).wake_member_for_notice(session_id, member))
-        return tuple(wake)
 
     # ---- 完成通知：由会话域、团队域的认领函数组合调用 ----
 
@@ -657,15 +602,6 @@ async def abandon_sandbox_creation(db: AsyncSession, row_id: UUID, token: UUID, 
     await SandboxService(db).abandon_creation(row_id, token, error)
 
 
-async def mark_sandbox_lost(
-    db: AsyncSession,
-    row_id: UUID,
-    external_id: str,
-) -> tuple[WakeHint, ...]:
-    """行转 lost 并交回待发通知的唤醒提示，由调用方在提交之后交给调度器。"""
-    return await SandboxService(db).mark_lost(row_id, external_id)
-
-
 async def touch_sandbox(db: AsyncSession, row_id: UUID) -> None:
     await SandboxService(db).touch(row_id)
 
@@ -734,13 +670,6 @@ async def record_command_progress(
     db: AsyncSession, command_id: UUID, owner: str, outcome: CommandOutcome, lease_seconds: int
 ) -> bool:
     return await SandboxService(db).record_progress(command_id, owner, outcome, lease_seconds)
-
-
-async def finish_watched_command(
-    db: AsyncSession, command_id: UUID, owner: str, outcome: CommandOutcome
-) -> tuple[CommandRow | None, tuple[WakeHint, ...]]:
-    """看护写终态；交回的行与唤醒提示由调用方在提交之后分别处理。"""
-    return await SandboxService(db).finish_watched(command_id, owner, outcome)
 
 
 async def release_sandbox(db: AsyncSession, row_id: UUID) -> bool:

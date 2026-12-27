@@ -656,8 +656,9 @@ class AnthropicClient(ModelClient):
                         if isinstance(delta_usage, dict):
                             final_output_tokens = delta_usage.get("output_tokens")
                     elif report_context_usage and chunk.get("type") == "message_start":
-                        message = chunk.get("message") or {}
-                        start_usage = _map_usage(message.get("usage"))
+                        message = chunk.get("message")
+                        usage = message.get("usage") if isinstance(message, dict) else None
+                        start_usage = _map_usage(usage)
                         if start_usage is not None:
                             # message_start 已给出本次真实输入，含缓存，生成中无需重复发送完整历史。
                             input_tokens = start_usage.context_input_tokens(self.provider)
@@ -846,4 +847,5 @@ class AnthropicClient(ModelClient):
                 ]
 
         # 重试后仍不合法，抛出最后一次 ValidationError 以保留字段级错误信息。
-        raise last_error  # type: ignore[misc]
+        assert last_error is not None
+        raise last_error

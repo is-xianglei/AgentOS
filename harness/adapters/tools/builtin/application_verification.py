@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -27,9 +28,9 @@ from harness.domain.prompts.subagents import (
     APPLICATION_VERIFICATION_RESOURCE_HINT,
     APPLICATION_VERIFICATION_SKILL_HINT,
 )
-from harness.domain.roles.subagent import AgentType, SubAgentSpec, require_verification_call
+from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.sandbox import SandboxError
-from harness.domain.tool import PydanticTool, ScopedGrant, ToolContext
+from harness.domain.tool import PydanticTool, ScopedGrant, ToolContext, require_verification_call
 from sandbox.service import SandboxService
 
 
@@ -37,7 +38,7 @@ class ApplicationVerificationTool(ApplicationDiskTool):
     """沿用开发工具参数和前台约束，但不能打开开发卷或会话沙箱。"""
 
     def __init__(
-        self, tool: PydanticTool, sandbox: VerificationSandbox, turn_id: UUID,
+        self, tool: PydanticTool[Any], sandbox: VerificationSandbox, turn_id: UUID,
     ) -> None:
         super().__init__(tool, write=isinstance(tool, BashTool))
         self.sandbox = sandbox

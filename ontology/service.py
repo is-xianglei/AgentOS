@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import update
@@ -34,7 +34,6 @@ from ontology.schemas import (
     ExportOntologyInfo,
     ImportedVersion,
     OntologyCreateRequest,
-    OntologyDeleteResult,
     OntologyDomainCreateRequest,
     OntologyDomainItem,
     OntologyDomainUpdateRequest,
@@ -42,11 +41,13 @@ from ontology.schemas import (
     OntologyImportResult,
     OntologyListItem,
     OntologyPage,
+    OntologyStatus,
     OntologyUpdateRequest,
     TrialRunItem,
     VersionDeleteResult,
     VersionNodeItem,
     VersionTree,
+    WorkspaceMode,
 )
 from user.service import UserService
 from workspace.service import WorkspaceService
@@ -55,7 +56,6 @@ DEFAULT_ICON = "i-lucide-network"
 DEFAULT_DOMAIN = "其他"
 _LAYOUT_KEY = re.compile(r"^l[12]:")
 _VERSION_MAJOR = re.compile(r"^v(\d+)$")
-
 
 
 def utc_now() -> datetime:
@@ -92,7 +92,7 @@ def next_release_number(used: Sequence[str]) -> str:
     return f"v{max(majors, default=0) + 1}"
 
 
-def workspace_mode(version: OntologyVersionRecord) -> str:
+def workspace_mode(version: OntologyVersionRecord) -> WorkspaceMode:
     if version.node_kind == "release":
         return "release"
     if version.lifecycle_status == "trial_ready":
@@ -512,7 +512,7 @@ class OntologyService:
                     domain=domains.get(record.domain_id, ""),
                     description=record.description,
                     icon=record.icon,
-                    status=record.status,  # type: ignore[arg-type]
+                    status=cast(OntologyStatus, record.status),
                     version=version.version_number if version is not None else "v0",
                     current_release_id=record.current_release_id,
                     current_release_version=release_number,
@@ -750,7 +750,8 @@ class OntologyService:
                     "message": "不是本体结构导出文件（format 应为 ontology-structure）",
                 }
             )
-        if not isinstance(meta.get("name"), str) or not meta["name"].strip():
+        name = meta.get("name")
+        if not isinstance(name, str) or not name.strip():
             errors.append({"code": "name_required", "message": "导出包缺少本体名称"})
 
         def collection(key: str) -> list[Any]:
@@ -1050,15 +1051,6 @@ async def update_ontology(
     service = OntologyService(db)
     record = await service.update(workspace_id, ontology_id, actor_user_id, payload)
     return (await service.list_items([record]))[0]
-
-
-async def delete_ontology(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> OntologyDeleteResult:
-    """本体和版本软删除；运行态数据物理删除（长写事务）。Neo4j 投影由动作层在提交后删除。"""
-    from ontology_runtime.service import OntologyRuntimeService
-
-    record = await OntologyService(db).soft_delete(workspace_id, ontology_id)
-    await OntologyRuntimeService(db).purge_ontology(record.id)
-    return OntologyDeleteResult(deleted=True)
 
 
 async def list_domains(db: AsyncSession, workspace_id: UUID, search: str | None) -> list[OntologyDomainItem]:

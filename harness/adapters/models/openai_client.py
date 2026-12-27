@@ -1253,9 +1253,9 @@ class OpenAIClient(ModelClient):
             async with await client.responses.create(stream=True, **request_kwargs) as raw_stream:
                 async for event in raw_stream:
                     event_dict = (
-                        event.model_dump(mode="json", warnings=False, exclude_unset=True)
-                        if hasattr(event, "model_dump")
-                        else cast("dict[str, Any]", event)
+                        event
+                        if isinstance(event, dict)
+                        else event.model_dump(mode="json", warnings=False, exclude_unset=True)
                     )
                     for neutral_event in adapter.adapt(event_dict):
                         yield neutral_event

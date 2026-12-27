@@ -1,15 +1,11 @@
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from sqlalchemy import Boolean, DateTime, Index, String, false
 from sqlalchemy.ext.mutable import MutableDict
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 
 from database.base import Base, UUIDPrimaryKey, json_type
-
-if TYPE_CHECKING:
-    from session.models import SessionRecord
-    from workspace.models import WorkspaceMemberRecord
 
 
 class UserRecord(Base):
@@ -74,16 +70,4 @@ class UserRecord(Base):
     # 时间戳（created_at, updated_at, is_deleted, deleted_at 继承自 Base）
     last_login_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="最后登录时间"
-    )
-
-    # 关联关系
-    workspace_memberships: Mapped[list[WorkspaceMemberRecord]] = relationship(
-        "WorkspaceMemberRecord",
-        foreign_keys="WorkspaceMemberRecord.user_id",
-        back_populates="user"
-    )
-    sessions: Mapped[list[SessionRecord]] = relationship(
-        "SessionRecord",
-        foreign_keys="SessionRecord.user_id",
-        back_populates="user"
     )

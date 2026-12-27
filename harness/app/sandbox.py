@@ -17,7 +17,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
-from harness.app.sandbox_port import SandboxCallScope, SandboxDriver, SessionSandbox
+from harness.app.sandbox_port import SandboxCallScope, SandboxConfig, SandboxDriver, SessionSandbox
 from harness.domain.prompts.sandbox import SANDBOX_RESET_NOTICE
 from harness.domain.sandbox import (
     CommandNotFound,
@@ -33,7 +33,6 @@ from harness.domain.sandbox import (
     SandboxLayout,
     SandboxMisconfigured,
     SandboxRef,
-    SandboxSpec,
     SandboxUnavailable,
     SandboxUnsupported,
     SandboxUser,
@@ -52,7 +51,6 @@ from sandbox.service import (
     detach_command,
     finish_command,
     list_session_commands,
-    mark_sandbox_lost,
     open_command,
     read_call_command,
     read_command_sandbox,
@@ -62,6 +60,7 @@ from sandbox.service import (
     touch_sandbox,
     update_sandbox_spec,
 )
+from sandbox.watch_service import mark_sandbox_lost
 
 logger = logging.getLogger(__name__)
 
@@ -78,29 +77,6 @@ _TOUCH_INTERVAL_SECONDS = 60
 _LIST_LIMIT = 20
 # 给模型的字符上限折算成从沙箱取的字节数：UTF-8 一个字符最多 4 字节。
 _BYTES_PER_CHAR = 4
-
-
-@dataclass(frozen=True)
-class SandboxConfig:
-    """组装根由 Settings 构造的沙箱配置：基础规格（模板、空闲暂停、出口策略）与各项上限。"""
-
-    spec: SandboxSpec
-    deployment_tag: str
-    create_deadline_seconds: int
-    max_per_workspace: int
-    max_running_commands: int
-    bash_yield_seconds: int
-    default_timeout_seconds: int
-    max_timeout_seconds: int
-    output_limit_chars: int
-    file_max_bytes: int
-    exec_timeout_seconds: int
-
-    def timeout_for(self, requested: int | None) -> int:
-        """执行期限：省略取默认值，超过上限按上限。"""
-        if requested is None:
-            return self.default_timeout_seconds
-        return max(1, min(requested, self.max_timeout_seconds))
 
 
 @dataclass(frozen=True)

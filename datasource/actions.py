@@ -26,7 +26,7 @@ from datasource.service import SourceConnection
 if TYPE_CHECKING:
     from psycopg import Column
     from pymysql.connections import Connection as MySQLConnection
-    from pymysql.cursors import SSCursor
+    from pymysql.cursors import Cursor
     from sqlglot import exp
 
 SOURCE_CONNECT_TIMEOUT_SECONDS = 10
@@ -197,7 +197,7 @@ class _CursorColumn:
             cast = "BOOLEAN" if source_type == "postgresql" else "SIGNED"
         else:
             raise AgentException.message("增量续页不支持该主键类型，请检查契约。", status_code=400)
-        labels = {
+        labels: dict[type[object], str] = {
             str: "文本",
             bool: "布尔值",
             int: "整数",
@@ -671,7 +671,7 @@ class MySQLProtocolAdapter(SQLSourceAdapter):
         return await _mysql_call(connect, on_cancel=lambda connection: connection.close())
 
     @asynccontextmanager
-    async def _cursor(self) -> AsyncGenerator[SSCursor]:
+    async def _cursor(self) -> AsyncGenerator[Cursor]:
         connection = await self._connect()
         try:
             cursor = await _mysql_call(connection.cursor, on_cancel=lambda item: item.close())

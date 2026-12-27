@@ -3,7 +3,7 @@
 固定段路由（runs/{run_id}）排在 /{pipeline_id} 之前注册。
 """
 
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -296,7 +296,7 @@ async def script_versions(
 
 
 @steward_router.post(
-    "/pipelines/bootstrap", summary="新建 n8n 流水线", response_model=ApiResponse[dict]
+    "/pipelines/bootstrap", summary="新建 n8n 流水线", response_model=ApiResponse[dict[str, Any]]
 )
 async def bootstrap_pipeline(
     db: DatabaseSession,

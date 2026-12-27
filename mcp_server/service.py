@@ -21,6 +21,7 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent.binding_service import AgentBindingService
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.config import settings
@@ -487,15 +488,12 @@ class McpServerService:
 
     async def delete_server(self, workspace_id: UUID, actor_user_id: UUID, server_id: UUID) -> None:
         """软删 server 与它的凭证（含 OAuth 注册与全部用户的 token），并经 agent 域解除全部 Agent 绑定，同一事务。"""
-        # 局部导入打破导入环：agent.service 在模块级导入本模块（绑定时校验 server）。
-        from agent.service import AgentDefinitionService
-
         record = await self._require_writable(workspace_id, actor_user_id, server_id, lock=True)
         await self.repo.soft_delete_secrets(record.id)
         await self.repo.soft_delete_oauth_tokens(record.id)
         await self.repo.soft_delete_oauth_clients(record.id)
         await self.repo.soft_delete(record)
-        await AgentDefinitionService(self.db).unbind_mcp_server(record.id)
+        await AgentBindingService(self.db).unbind_mcp_server(record.id)
         logger.info(
             "MCP server 已删除，server_key=%s",
             record.server_key,

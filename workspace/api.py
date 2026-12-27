@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -102,7 +102,7 @@ async def update_workspace(
     return ok(workspace, request)
 
 
-@router.delete("/{workspace_id}", summary="删除工作区", response_model=ApiResponse[dict])
+@router.delete("/{workspace_id}", summary="删除工作区", response_model=ApiResponse[dict[str, Any]])
 async def delete_workspace(
     workspace_id: UUID,
     request: Request,
@@ -191,7 +191,7 @@ async def accept_invite(
 @router.delete(
     "/{workspace_id}/members/{user_id}",
     summary="移除工作区成员",
-    response_model=ApiResponse[dict],
+    response_model=ApiResponse[dict[str, Any]],
 )
 async def remove_member(
     workspace_id: UUID,

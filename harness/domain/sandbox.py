@@ -12,8 +12,7 @@ from enum import StrEnum
 from pathlib import Path
 from uuid import UUID
 
-from harness.domain.prompts.sandbox import BACKGROUND_COMMAND_HEADER, background_guidance
-from harness.domain.tool import ShellAccess, ToolContext
+from harness.domain.tool_identity import ShellAccess
 
 # 沙箱内的约定路径：cube 模板按这几个路径建目录（deploy/cube-template）；host 驱动按自己的布局换算。
 WORKSPACE_ROOT = "/workspace"
@@ -294,34 +293,6 @@ def render_output(view: CommandView) -> str:
     if not view.stdout and not view.stderr:
         parts.append("(无输出)")
     return "\n".join(parts)
-
-
-def render_backgrounded(view: CommandView, ctx: ToolContext | None = None) -> str:
-    """按命令登记时相同的规则说明通知去向。恢复时缺少工具名单就不推荐具体工具。"""
-    caller_key = None
-    recipient = None
-    tools: frozenset[str] = frozenset()
-    if ctx is not None:
-        caller_key = ctx.call.caller_key if ctx.call is not None else None
-        recipient = notice_recipient(caller_key, ctx.profile)
-        tools = ctx.allowed_tool_names or frozenset()
-        if ctx.round_tool_names is not None:
-            tools = tools.intersection(ctx.round_tool_names)
-    lines = [] if view.notice is None else [view.notice]
-    lines += [
-        BACKGROUND_COMMAND_HEADER.format(command_id=view.command_id),
-        background_guidance(recipient, caller_key, tools),
-    ]
-    if view.stdout or view.stderr:
-        lines.append(render_output(replace(view, notice=None)))
-    return "\n".join(lines)
-
-
-def render_command(view: CommandView, ctx: ToolContext | None = None) -> str:
-    """Bash 的结果：已结束给输出，仍在运行给后台说明。"""
-    if view.state.terminal:
-        return render_output(view)
-    return render_backgrounded(view, ctx)
 
 
 def render_notice(view: CommandView) -> str:

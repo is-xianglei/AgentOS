@@ -92,7 +92,7 @@ class GroupRecord(Base):
     )
     is_active: Mapped[bool] = mapped_column(default=True, comment="是否启用")
 
-    workspace: Mapped[WorkspaceRecord] = relationship(back_populates="groups")
+    workspace: Mapped[WorkspaceRecord] = relationship(backref="groups")
     members: Mapped[list[GroupMemberRecord]] = relationship(
         back_populates="group",
     )

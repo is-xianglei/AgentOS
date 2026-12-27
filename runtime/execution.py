@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy import func, text, update
@@ -38,6 +39,23 @@ LOCAL_STOP_TIMEOUT_SECONDS = 5.0
 OFFSET_RESERVATION = 32
 
 type TurnFailureEvent = Callable[[Exception], StreamEvent]
+
+
+class WakeLauncher(Protocol):
+    """已提交的唤醒由组装根提供的团队运行时接手。"""
+
+    async def launch_turn(self, launch: TurnLaunch) -> None: ...
+
+    async def launch_activation(self, launch: ActivationLaunch) -> None: ...
+
+
+_wake_launcher: Callable[[], WakeLauncher] | None = None
+
+
+def register_wake_launcher(factory: Callable[[], WakeLauncher]) -> None:
+    """延迟取得运行时，避免工具注册阶段就创建默认装配。"""
+    global _wake_launcher
+    _wake_launcher = factory
 
 
 class _DatabaseOffsetSource(OffsetSource):
@@ -201,11 +219,11 @@ async def commit_tool_batch(db: AsyncSession) -> None:
 
 async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
     """把已提交的待启动回合或队友激活转为本进程后台执行。"""
-    from harness.bootstrap import default_harness
     from team.service import TeamService
 
-    harness = default_harness()
-    starter = harness.team_runtime()
+    if _wake_launcher is None:
+        raise RuntimeError("尚未登记后台运行唤醒入口")
+    starter = _wake_launcher()
     for hint in wakes:
         if hint.kind == "turn":
             previous = _executions.get(hint.run_id)

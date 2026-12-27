@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
+from harness.app.ports import ModelResolver
 from ontology.errors import ontology_error
 from ontology_runtime.graph import service as graph_scripts
 
@@ -296,14 +297,14 @@ async def ask(
     user_id: UUID,
     question: str,
     schema: dict[str, Any] | None,
+    models: ModelResolver,
 ) -> dict[str, Any]:
     """动作层经 ModelResolver 调模型把问题翻成 Cypher，校验只读后执行。"""
-    from harness.bootstrap import default_harness
     from harness.domain.context import Context
     from harness.domain.messages import UserMessage
 
     await _ready(db, workspace_id, ontology_id)
-    resolved = await default_harness().model_resolver().resolve(
+    resolved = await models.resolve(
         db, workspace_id, user_id, "subagent_fast"
     )
     instruction = (

@@ -5,7 +5,8 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from application.runtime_service import ApplicationRuntimeService, RuntimeAccess
+from application.action_service import ApplicationActionService
+from application.runtime_service import RuntimeAccess
 from ontology.actions import invalidate
 from ontology_runtime.actions import deliver_external
 
@@ -17,7 +18,7 @@ async def run_action(
     action_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    runtime = ApplicationRuntimeService(db)
+    runtime = ApplicationActionService(db)
     outcome = await runtime.run_action(access, ontology_id, action_id, payload)
     await db.commit()
     if outcome.external:

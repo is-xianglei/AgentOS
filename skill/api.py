@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, File, Query, Request, Response, UploadFile
@@ -280,7 +280,7 @@ async def export_skill(
 @router.delete(
     "/{skill_id}",
     summary="软删除 skill(同时清除 agent 绑定和市场安装关联)",
-    response_model=ApiResponse[dict],
+    response_model=ApiResponse[dict[str, Any]],
 )
 async def delete_skill(
     skill_id: UUID,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -10,6 +11,7 @@ from pydantic import BaseModel
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
+from harness.app.ports import ModelResolver
 from harness.domain.tool import PydanticTool, ReplayPolicy, ToolContext, ToolProfile, tool_policy
 from ontology import snapshot as snap
 from ontology.mapping_suggestions.schemas import (
@@ -81,9 +83,13 @@ class SuggestMappingConnectionsTool(PydanticTool[SuggestMappingConnectionsInput]
         replay=ReplayPolicy.SAFE,
     )
 
+    def __init__(self, models: Callable[[], ModelResolver]) -> None:
+        self._models = models
+
     async def run(self, args: SuggestMappingConnectionsInput, ctx: ToolContext) -> str:
         workspace_id, user_id = await _authorize(ctx, Permission.ONTOLOGY_READ)
-        result = await MappingSuggestionService(ctx.require_db()).generate(
+        service = MappingSuggestionService(ctx.require_db(), model_resolver=self._models())
+        result = await service.generate(
             workspace_id,
             user_id,
             args.ontology_id,
@@ -106,9 +112,13 @@ class ApplyMappingPatchTool(PydanticTool[MappingPatchRequest]):
         replay=ReplayPolicy.NEVER,
     )
 
+    def __init__(self, models: Callable[[], ModelResolver]) -> None:
+        self._models = models
+
     async def run(self, args: MappingPatchRequest, ctx: ToolContext) -> str:
         workspace_id, user_id = await _authorize(ctx, Permission.ONTOLOGY_WRITE)
-        result = await MappingSuggestionService(ctx.require_db()).apply_patch(
+        service = MappingSuggestionService(ctx.require_db(), model_resolver=self._models())
+        result = await service.apply_patch(
             workspace_id,
             user_id,
             args,

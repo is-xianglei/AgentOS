@@ -5,6 +5,7 @@
 - /api/public/file-assets/{token}/download：免登录下载。
 """
 
+from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
@@ -58,7 +59,7 @@ async def upload_file(
     return ok({"file_ref": ref}, request)
 
 
-@asset_router.get("/{asset_id}", summary="附件信息", response_model=ApiResponse[dict])
+@asset_router.get("/{asset_id}", summary="附件信息", response_model=ApiResponse[dict[str, Any]])
 async def get_asset(
     asset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ):
@@ -72,7 +73,9 @@ async def download_asset(db: DatabaseSession, asset_id: UUID, workspace_id: Curr
     return _file_response(content, view)
 
 
-@asset_router.get("/{asset_id}/share", summary="匿名分享状态", response_model=ApiResponse[dict])
+@asset_router.get(
+    "/{asset_id}/share", summary="匿名分享状态", response_model=ApiResponse[dict[str, Any]]
+)
 async def get_share(
     asset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId, db: DatabaseSession
 ):
@@ -80,7 +83,9 @@ async def get_share(
     return ok(asset_actions.share_view(view), request)
 
 
-@asset_router.post("/{asset_id}/share", summary="生成匿名分享", response_model=ApiResponse[dict])
+@asset_router.post(
+    "/{asset_id}/share", summary="生成匿名分享", response_model=ApiResponse[dict[str, Any]]
+)
 async def create_share(
     db: DatabaseSession,
     asset_id: UUID,
@@ -93,7 +98,9 @@ async def create_share(
     return ok(data, request)
 
 
-@asset_router.delete("/{asset_id}/share", summary="吊销匿名分享", response_model=ApiResponse[dict])
+@asset_router.delete(
+    "/{asset_id}/share", summary="吊销匿名分享", response_model=ApiResponse[dict[str, Any]]
+)
 async def revoke_share(
     asset_id: UUID,
     request: Request,

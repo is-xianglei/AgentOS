@@ -226,6 +226,7 @@ class ApplicationBuildWorker:
                 {"type": "build_finished", "status": "succeeded"},
             )
 
+        build_task: asyncio.Task[None] | None = None
         try:
             await self._append_log(
                 claim,
@@ -247,7 +248,7 @@ class ApplicationBuildWorker:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if "build_task" in locals() and not build_task.done():
+            if build_task is not None and not build_task.done():
                 build_task.cancel()
                 await asyncio.gather(build_task, return_exceptions=True)
             code = exc.code if isinstance(exc, DevelopmentError) else "build_failed"
@@ -281,7 +282,7 @@ class ApplicationBuildWorker:
         finally:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
-            if "build_task" in locals() and not build_task.done():
+            if build_task is not None and not build_task.done():
                 build_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await build_task

@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TypedDict, cast
+from typing import TypedDict
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -493,10 +493,15 @@ async def update_workflow(
     payload: WorkflowUpdateRequest,
 ) -> WorkflowResponse:
     """普通字段只改客户端显式提交的；成员单独传，未提交 agents 时不调整成员。"""
-    updates = cast(
-        WorkflowUpdateFields,
-        payload.model_dump(exclude_unset=True, exclude={"agents"}),
-    )
+    updates: WorkflowUpdateFields = {}
+    if payload.name is not None:
+        updates["name"] = payload.name
+    if "description" in payload.model_fields_set:
+        updates["description"] = payload.description
+    if payload.mode is not None:
+        updates["mode"] = payload.mode
+    if payload.is_enabled is not None:
+        updates["is_enabled"] = payload.is_enabled
     members = None
     if payload.agents is not None:
         members = _member_inputs(payload.agents)

@@ -25,7 +25,6 @@ from harness.app.ports import (
     ModelClient,
     ModelResolver,
     ResolvedModel,
-    SubAgentLauncher,
     ToolCallReviewer,
 )
 from harness.app.sandbox_port import SandboxAccess
@@ -38,7 +37,7 @@ from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage
 from harness.domain.prompts.runs import render_execution_report
 from harness.domain.roles.subagent import AgentType
-from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope, WakeSink
+from harness.domain.tool import ScopedGrant, SubAgentLauncher, ToolCaller, ToolScope, WakeSink
 from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls

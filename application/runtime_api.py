@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from application import preview, runtime_actions, runtime_context
+from application.action_service import ApplicationActionService
 from application.definition import RuntimeCapabilities
 from application.runtime_service import (
     ActionInput,
@@ -278,7 +279,7 @@ async def action_status(
     action_id: UUID,
     log_id: UUID,
 ) -> dict[str, object]:
-    data = await ApplicationRuntimeService(db).action_status(
+    data = await ApplicationActionService(db).action_status(
         access, ontology_id, str(action_id), log_id
     )
     return ok(data, request)

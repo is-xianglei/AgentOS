@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -119,7 +119,7 @@ class ApprovedCall:
     （session / global），执行体核对路由快照之后才写权限规则。"""
 
     call: ToolCall
-    always_allow_scope: str | None
+    always_allow_scope: Literal["session", "global"] | None
 
 
 @dataclass(frozen=True)
@@ -314,11 +314,11 @@ async def grant_always_allow(
     session_id: UUID,
     workspace_id: UUID,
     tool_name: str,
-    scope: str,
+    scope: Literal["session", "global"],
 ) -> None:
     """用户批准时选了「始终允许」：执行体核对路由快照没变之后、执行这次调用之前写权限规则（会话级或工作区全局）。"""
     await PermissionService(db).add_always_allow(
-        session_id, tool_name, scope, workspace_id=workspace_id  # type: ignore[arg-type]
+        session_id, tool_name, scope, workspace_id=workspace_id
     )
 
 

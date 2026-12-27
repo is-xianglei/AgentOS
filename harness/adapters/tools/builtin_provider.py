@@ -1,5 +1,7 @@
 """内置工具来源：取代原 build_tool_registry()，按固定顺序产出全部内置工具。"""
 
+from collections.abc import Callable
+
 from harness.adapters.tools.builtin import (
     AgentTool,
     ApplicationCatalogTool,
@@ -50,13 +52,16 @@ from harness.adapters.tools.builtin import (
     WritePlanTool,
     WriteTool,
 )
-from harness.app.ports import ToolProvider
+from harness.app.ports import ModelResolver, ToolProvider
 from harness.app.tool_set import ToolSet
 from harness.domain.tool import Tool
 
 
 class BuiltinToolProvider(ToolProvider):
     """内置工具来源。列表顺序就是发给模型的工具顺序，提示缓存依赖它，不要随意调整。"""
+
+    def __init__(self, models: Callable[[], ModelResolver]) -> None:
+        self._models = models
 
     def list_tools(self) -> list[Tool]:
         return [
@@ -104,8 +109,8 @@ class BuiltinToolProvider(ToolProvider):
             OntologySemanticWriteTool(),
             # 数据映射工具。建议只读，补丁写入需要审批并校验草稿 revision。
             MappingContextTool(),
-            SuggestMappingConnectionsTool(),
-            ApplyMappingPatchTool(),
+            SuggestMappingConnectionsTool(self._models),
+            ApplyMappingPatchTool(self._models),
             # 普通主 Agent 可创建应用或选择草稿，源码和运行工具按会话上下文注入。
             ApplicationCatalogTool(),
             ApplicationOntologyReleasesTool(),
@@ -120,6 +125,6 @@ class BuiltinToolProvider(ToolProvider):
         ]
 
 
-def builtin_tool_set() -> ToolSet:
+def builtin_tool_set(models: Callable[[], ModelResolver]) -> ToolSet:
     """只含内置工具的工具集；目前全部调用方都只用内置工具，阶段 7 改由组装根装配。"""
-    return ToolSet.from_providers(BuiltinToolProvider())
+    return ToolSet.from_providers(BuiltinToolProvider(models))

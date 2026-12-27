@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from core.events import RuntimeEvent
-from session.service import SessionService
+from session.access_service import SessionAccessService
 from task.models import TaskRecord
 from task.repository import TaskRepository
 from task.schemas import TaskResponse
@@ -51,7 +51,7 @@ class TaskService:
 
     async def list_by_session(self, session_id: UUID) -> list[TaskRecord]:
         """查询指定会话下的任务列表。"""
-        await SessionService(self.db).get_required(session_id)
+        await SessionAccessService(self.db).get_required(session_id)
         return await self.repo.list_by_session(session_id)
 
     async def get(self, session_id: UUID, task_id: UUID) -> TaskRecord | None:
@@ -60,7 +60,7 @@ class TaskService:
         任务工具和其他跨域调用统一通过本 Service 访问任务表，避免绕过会话校验
         直接触碰 ``TaskRepository``。
         """
-        await SessionService(self.db).get_required(session_id)
+        await SessionAccessService(self.db).get_required(session_id)
         return await self.repo.get(session_id, task_id)
 
     async def list_by_session_for_user(
@@ -70,7 +70,7 @@ class TaskService:
         workspace_id: UUID,
     ) -> list[TaskRecord]:
         """按会话读取权限查询任务，供 HTTP API 使用。"""
-        await SessionService(self.db).require_read_access(
+        await SessionAccessService(self.db).require_read_access(
             session_id,
             user_id,
             workspace_id,
@@ -86,7 +86,7 @@ class TaskService:
         blocked_by: list[UUID] | None = None,
     ) -> TaskChange:
         """创建任务，初始状态固定为 pending；连同创建后的全量快照事件一起交回。"""
-        await SessionService(self.db).get_required(session_id)
+        await SessionAccessService(self.db).get_required(session_id)
         self._validate_status("pending")
         normalized_blocked_by: list[UUID] = await self._validate_blocked_by(
             session_id, blocked_by or []
@@ -117,7 +117,7 @@ class TaskService:
 
         连同更新后的全量快照事件一起交回。
         """
-        await SessionService(self.db).get_required(session_id)
+        await SessionAccessService(self.db).get_required(session_id)
         task = await self.repo.get(session_id, task_id)
         if task is None:
             raise AgentException.message("任务不存在")
@@ -154,7 +154,7 @@ class TaskService:
 
     async def list_claimable_tasks(self, session_id: UUID) -> list[TaskRecord]:
         """查本会话可认领的任务: 待处理、无负责人、无阻塞。"""
-        await SessionService(self.db).get_required(session_id)
+        await SessionAccessService(self.db).get_required(session_id)
         return await self.repo.list_claimable_tasks(session_id)
 
     async def claim_task(self, session_id: UUID, task_id: UUID, owner: str) -> TaskClaim:
@@ -164,7 +164,7 @@ class TaskService:
         由调用方跳过即可,不视为错误。
         认领成功会把状态推进到 in_progress,故与 update() 一致交回一帧快照事件;失败不改数据,不带快照。
         """
-        await SessionService(self.db).get_required(session_id)
+        await SessionAccessService(self.db).get_required(session_id)
         claimed, reason = await self.repo.claim_task(session_id, task_id, owner)
         if not claimed:
             return TaskClaim(claimed, reason)

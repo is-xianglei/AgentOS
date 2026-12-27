@@ -12,6 +12,7 @@ from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.config import settings
 from core.responses import ApiResponse, ok
 from dataset import actions as dataset_actions
+from dataset import catalog_service
 from dataset import curated as curated_scripts
 from dataset import migrations as migration_scripts
 from dataset import service as dataset_scripts
@@ -86,7 +87,7 @@ async def list_datasets(
     sort_by: Literal["created_at", "updated_at"] = Query(default="updated_at"),
     *, db: DatabaseSession,
 ):
-    data = await dataset_scripts.list_overview(
+    data = await catalog_service.list_overview(
         db, workspace_id, page, page_size, source, search, sort_by
     )
     return ok(data, request)
@@ -242,7 +243,7 @@ async def list_versions(
     dataset_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     *, db: DatabaseSession,
 ):
-    return ok(await dataset_scripts.list_versions(db, workspace_id, dataset_id), request)
+    return ok(await catalog_service.list_versions(db, workspace_id, dataset_id), request)
 
 
 @router.get("/{dataset_id}/preview", summary="数据预览", response_model=ApiResponse[DatasetPreview])

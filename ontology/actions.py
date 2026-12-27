@@ -25,8 +25,9 @@ from ontology import trial as trial_scripts
 from ontology.projection import ProjectionDataset
 from ontology.release import PromoteOutcome, PromoteRequestValues, promote_version
 from ontology.schemas import TrialRunItem, VersionNodeItem
-from ontology.service import delete_ontology
+from ontology.service import OntologyService
 from ontology.workspace import read_sentinel_export
+from ontology_runtime.service import OntologyRuntimeService
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ async def cached[T](
     params: tuple[Any, ...],
     ttl: int,
     load: Callable[[], Awaitable[T]],
-    model: type[BaseModel] | None = None,
+    model: type[T] | None = None,
 ) -> T:
     """读缓存，未命中时 load 并写回；Redis 不可用时直接 load。"""
     global _redis_failed_at
@@ -75,8 +76,8 @@ async def cached[T](
         raw = await client.get(key)
         if raw is not None:
             data = json.loads(raw)
-            if model is not None:
-                return model.model_validate(data)  # type: ignore[return-value]
+            if model is not None and issubclass(model, BaseModel):
+                return model.model_validate(data)
             return data  # type: ignore[no-any-return]
     except Exception as exc:  # noqa: BLE001  缓存只是加速，Redis 故障时退回直接查库
         _redis_failed_at = loop.time()
@@ -190,7 +191,8 @@ async def promote(db: AsyncSession,
 async def remove_ontology(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> None:
     from ontology_runtime.graph.actions import drop_projection
 
-    await delete_ontology(db, workspace_id, ontology_id)
+    record = await OntologyService(db).soft_delete(workspace_id, ontology_id)
+    await OntologyRuntimeService(db).purge_ontology(record.id)
     await invalidate()
     await drop_projection(ontology_id)
 

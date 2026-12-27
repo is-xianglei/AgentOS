@@ -21,7 +21,8 @@ from authorization.schemas import (
 from core.errors import AgentException
 from core.responses import PageResponse
 from database.integrity import unique_conflicts
-from user.service import UserService
+from user.directory_service import UserDirectoryService
+from workspace.membership_service import MembershipService
 
 _ROLE_NAME_INDEX = "uq_roles_workspace_active_name"
 
@@ -60,9 +61,7 @@ class AuthorizationService:
 
     async def allowed(self, workspace_id: UUID, user_id: UUID, permission: Permission) -> bool:
         """成员状态由所属域校验，合法成员没有匹配的权限时返回 False。"""
-        from workspace.service import WorkspaceService
-
-        member = await WorkspaceService(self.db).require_active_membership(workspace_id, user_id)
+        member = await MembershipService(self.db).require_active_membership(workspace_id, user_id)
         return await self.allows_member(workspace_id, member.id, permission)
 
     async def require(self, workspace_id: UUID, user_id: UUID, permission: Permission) -> None:
@@ -155,7 +154,7 @@ class AuthorizationService:
         user_ids: set[UUID] = set()
         for ids in by_role.values():
             user_ids.update(ids)
-        users = await UserService(self.db).list_user_briefs_by_ids(list(user_ids))
+        users = await UserDirectoryService(self.db).list_user_briefs_by_ids(list(user_ids))
         previews = {
             user.id: RoleMemberPreview(id=user.id, name=user.name, avatar_url=user.avatar_url)
             for user in users
@@ -176,7 +175,7 @@ class AuthorizationService:
         if role is None:
             raise AgentException.message("角色不存在", status_code=404)
         user_ids = await self.repo.role_member_user_ids(workspace_id, role_id)
-        users = await UserService(self.db).list_users_by_ids(user_ids)
+        users = await UserDirectoryService(self.db).list_users_by_ids(user_ids)
         user_map = {user.id: user for user in users}
         result: list[RoleMemberResponse] = []
         for user_id in user_ids:
@@ -214,11 +213,9 @@ class AuthorizationService:
         self, workspace_id: UUID, user_ids: Collection[UUID]
     ) -> set[UUID]:
         """持有工作区锁时，将用户 ID 校验并转换为本工作区的成员 ID。"""
-        from workspace.service import WorkspaceService
-
         if not user_ids:
             return set()
-        members = await WorkspaceService(self.db).require_active_user_ids(
+        members = await MembershipService(self.db).require_active_user_ids(
             workspace_id, list(user_ids)
         )
         return {member.id for member in members}
@@ -317,13 +314,11 @@ class AuthorizationService:
 
     async def ensure_other_admin(self, workspace_id: UUID, member_id: UUID) -> None:
         """调用方持有工作区锁。撤销 Admin 时须有另一位已加入且账号有效的管理员。"""
-        from workspace.service import WorkspaceService
-
         ids = await self.repo.admin_member_ids(workspace_id)
         if member_id not in ids:
             return
         other_ids = [row_id for row_id in ids if row_id != member_id]
-        if not await WorkspaceService(self.db).has_active_members(workspace_id, other_ids):
+        if not await MembershipService(self.db).has_active_members(workspace_id, other_ids):
             raise AgentException.message("工作区必须保留至少一位有效管理员", status_code=409)
 
     async def clear_member_roles(self, workspace_id: UUID, member_id: UUID, actor_id: UUID) -> None:
@@ -331,11 +326,9 @@ class AuthorizationService:
         await self.repo.replace_member_roles(workspace_id, member_id, set(), actor_id)
 
     async def _lock_role_management(self, workspace_id: UUID, actor_id: UUID) -> None:
-        from workspace.service import WorkspaceService
-
         # 先验证同租户权限，再取锁并重新判定，避免角色并发撤销后继续写入。
         await self.require(workspace_id, actor_id, Permission.ROLE_MANAGE)
-        await WorkspaceService(self.db).lock_for_authorization(workspace_id)
+        await MembershipService(self.db).lock_for_authorization(workspace_id)
         await self.require(workspace_id, actor_id, Permission.ROLE_MANAGE)
 
     async def _editable_role(self, workspace_id: UUID, role_id: UUID) -> RoleRecord:

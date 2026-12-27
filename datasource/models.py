@@ -1,5 +1,6 @@
 """外部数据库数据源持久化模型。"""
 
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
@@ -47,10 +48,10 @@ class DataSourceRecord(Base):
     database_name: Mapped[str] = mapped_column(String(255), comment="数据库名称")
     username: Mapped[str] = mapped_column(String(255), comment="只读连接账号")
     password: Mapped[str] = mapped_column(Text, comment="连接密码，仅服务端使用")
-    ssl_config: Mapped[dict] = mapped_column(
+    ssl_config: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()), default=dict, comment="TLS 配置，不含私密密钥"
     )
-    extra_config: Mapped[dict] = mapped_column(
+    extra_config: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()), default=dict, comment="数据源扩展配置"
     )
     connection_version: Mapped[int] = mapped_column(Integer, default=1, comment="连接配置版本")

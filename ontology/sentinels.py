@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from core.json_types import is_json_object
 from ontology.expression import ExpressionError, evaluate, evaluate_bool
 from ontology.snapshot import display_name
 
@@ -101,8 +102,10 @@ def _row_condition(row: Mapping[str, Any], scope: Mapping[str, Any]) -> bool:
             left is not None and right is not None and str(left) == str(right)
         )
         return equal if op == "==" else not equal
+    if left is None or right is None:
+        return False
     try:
-        lv, rv = float(left), float(right)  # type: ignore[arg-type]
+        lv, rv = float(left), float(right)
     except TypeError, ValueError:
         return False
     return {">": lv > rv, ">=": lv >= rv, "<": lv < rv, "<=": lv <= rv}.get(str(op), False)
@@ -129,7 +132,7 @@ def match_sentinel(
     only_keys: set[str] | None = None,
 ) -> SentinelMatchResult:
     """以主别名为起点，沿哨兵 links 展开其余别名，过滤后求判定条件。only_keys 限定主别名的候选。"""
-    bindings = [b for b in sentinel.get("bindings") or [] if isinstance(b, Mapping)]
+    bindings = [b for b in sentinel.get("bindings") or [] if is_json_object(b)]
     alias = primary_alias(sentinel)
     primary = next((b for b in bindings if b.get("alias") == alias), None)
     if primary is None:
@@ -359,7 +362,7 @@ def validate_action(
             except ExpressionError as exc:
                 errors.append(f"校验函数「{display_name(fn)}」执行失败：{exc}")
             else:
-                if isinstance(verdict, Mapping):
+                if is_json_object(verdict):
                     if verdict.get("valid") is False:
                         errors.extend(str(item) for item in verdict.get("errors") or ["校验未通过"])
                 elif verdict is False:
@@ -436,13 +439,13 @@ def plan_effects(
         (
             rule
             for rule in action.get("rules") or []
-            if isinstance(rule, Mapping) and rule.get("enabled", True)
+            if is_json_object(rule) and rule.get("enabled", True)
         ),
         key=lambda rule: rule.get("order", 0),
     )
     for rule in rules:
         config = rule.get("config")
-        if not isinstance(config, Mapping):
+        if not is_json_object(config):
             continue
         kind = config.get("type")
         if kind == "update_property":
@@ -480,7 +483,7 @@ def plan_effects(
                     now,
                 )
                 for item in config.get("property_mappings") or []
-                if isinstance(item, Mapping)
+                if is_json_object(item)
             }
             effects.append(
                 {

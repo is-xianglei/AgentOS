@@ -177,7 +177,10 @@ def clone_payload(source: Mapping[str, Any], name: str) -> dict[str, Any]:
 def find_webhook_path(workflow: Mapping[str, Any]) -> str | None:
     for node in workflow.get("nodes") or []:
         if isinstance(node, Mapping) and node.get("type") == WEBHOOK_TYPE:
-            path = (node.get("parameters") or {}).get("path")
+            params = node.get("parameters")
+            if not isinstance(params, Mapping):
+                continue
+            path = params.get("path")
             if path:
                 return str(path)
     return None

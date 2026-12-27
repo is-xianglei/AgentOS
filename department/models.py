@@ -80,7 +80,7 @@ class DepartmentRecord(Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0, comment="排序顺序")
     is_active: Mapped[bool] = mapped_column(default=True, comment="是否启用")
 
-    workspace: Mapped[WorkspaceRecord] = relationship(back_populates="departments")
+    workspace: Mapped[WorkspaceRecord] = relationship(backref="departments")
     parent: Mapped[DepartmentRecord | None] = relationship(
         remote_side=[id],
         back_populates="children",
@@ -91,6 +91,6 @@ class DepartmentRecord(Base):
         foreign_keys=[parent_id],
     )
     members: Mapped[list[WorkspaceMemberRecord]] = relationship(
-        back_populates="department",
+        backref="department",
     )
     manager: Mapped[UserRecord | None] = relationship(foreign_keys=[manager_id])

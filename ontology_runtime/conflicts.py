@@ -255,7 +255,9 @@ async def runtime_state_conflicts(
     }
     candidate_links = {item.link_key: item for item in trial_links}
 
-    def link_state(type_id: str, source: str | None, target: str | None, props: Any) -> dict:
+    def link_state(
+        type_id: str, source: str | None, target: str | None, props: Any
+    ) -> dict[str, Any]:
         return {
             "exists": True,
             "link_type_id": type_id,

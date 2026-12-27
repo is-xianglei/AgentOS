@@ -16,6 +16,7 @@ from uuid import UUID, uuid7
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.json_types import is_json_object
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.expression import ExpressionError, evaluate, evaluate_bool
@@ -653,7 +654,7 @@ class SentinelEvaluator:
             )
 
         aggregate = pattern.get("aggregate")
-        if isinstance(aggregate, Mapping) and aggregate.get("property"):
+        if is_json_object(aggregate) and aggregate.get("property"):
             # 窗口聚合（同参考 _process_aggregate）：只看第一阶段，指标上穿阈值时完成一次，回落后才能再触发
             stage = stages[0]
             alias = str(stage.get("alias") or "s0")

@@ -20,17 +20,16 @@ from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
 from ontology.service import OntologyService, ReleaseContract
-from ontology.snapshot import canonical_json, find_element, sha256_text
-from ontology_runtime.governance import ActionOutcome, GovernanceService
+from ontology.snapshot import find_element
 from ontology_runtime.queries import AggregateQuery, ObjectQuery, RelatedQuery
 from ontology_runtime.service import OntologyRuntimeService
+from session.access_service import SessionAccessService
 from session.models import (
     APPLICATION_DEVELOPMENT_KIND,
     APPLICATION_RUNTIME_KIND,
     APPLICATION_TARGET_KIND,
 )
 from session.schemas import ApplicationPageContext
-from session.service import SessionService
 
 RuntimeMode = Literal["development", "production"]
 
@@ -76,7 +75,9 @@ def _expired() -> AgentException:
     )
 
 
-def _denied(access: RuntimeAccess, ontology_id: UUID, element_id: str, code: str) -> AgentException:
+def access_denied(
+    access: RuntimeAccess, ontology_id: UUID, element_id: str, code: str
+) -> AgentException:
     issues = [
         issue.model_dump(mode="json")
         for issue in access.capabilities.issues
@@ -165,7 +166,7 @@ class ApplicationRuntimeService:
         for_write: bool = False,
     ) -> RuntimeAccess:
         await self.auth.require(workspace_id, user_id, Permission.APPLICATION_READ)
-        context = await SessionService(self.db).require_active_context(
+        context = await SessionAccessService(self.db).require_active_context(
             session_id, user_id, workspace_id
         )
         if context.target_kind != APPLICATION_TARGET_KIND or context.kind not in {
@@ -307,7 +308,7 @@ class ApplicationRuntimeService:
         for scope in access.capabilities.ontologies:
             if scope.ontology_id == ontology_id:
                 return scope
-        raise _denied(access, ontology_id, "", "ontology_not_allowed")
+        raise access_denied(access, ontology_id, "", "ontology_not_allowed")
 
     async def read(
         self,
@@ -332,7 +333,7 @@ class ApplicationRuntimeService:
                 link_id = element_id
                 link = next((x for x in scope.links if str(x.link_type_id) == link_id), None)
                 if not link or parsed.direction not in link.directions:
-                    raise _denied(access, ontology_id, element_id, "link_type_not_allowed")
+                    raise access_denied(access, ontology_id, element_id, "link_type_not_allowed")
                 info = find_element(contract.current_snapshot or {}, "link_types", link_id)
                 if not info:
                     raise _expired()
@@ -353,21 +354,21 @@ class ApplicationRuntimeService:
 
         obj = next((x for x in scope.objects if str(x.object_type_id) == type_id), None)
         if not obj:
-            raise _denied(access, ontology_id, type_id, "object_type_not_allowed")
+            raise access_denied(access, ontology_id, type_id, "object_type_not_allowed")
         if not set(parsed.filters).issubset(obj.filter_fields):
-            raise _denied(access, ontology_id, type_id, "filter_not_allowed")
+            raise access_denied(access, ontology_id, type_id, "filter_not_allowed")
         if isinstance(parsed, AggregateQuery):
             fields = [x.field for x in parsed.metrics if x.field]
         else:
             fields = parsed.fields or obj.fields
             if any(item.field not in obj.sort_fields for item in parsed.sort):
-                raise _denied(access, ontology_id, type_id, "sort_not_allowed")
+                raise access_denied(access, ontology_id, type_id, "sort_not_allowed")
             if not parsed.page_size:
                 parsed.page_size = min(20, obj.max_page_size)
             if parsed.page_size > obj.max_page_size:
                 raise AgentException.message("超过应用声明的分页上限", status_code=422)
         if not set(fields).issubset(obj.fields):
-            raise _denied(access, ontology_id, type_id, "field_not_allowed")
+            raise access_denied(access, ontology_id, type_id, "field_not_allowed")
         return await OntologyRuntimeService(self.db).query_objects(
             contract, type_id, fields, parsed, instance_id=instance_id, link_type_id=link_id
         )
@@ -377,54 +378,5 @@ class ApplicationRuntimeService:
     ) -> ReleaseContract:
         scope = self._scope(access, ontology_id)
         if not access.for_write or not any(str(x.action_id) == action_id for x in scope.actions):
-            raise _denied(access, ontology_id, action_id, "action_not_allowed")
+            raise access_denied(access, ontology_id, action_id, "action_not_allowed")
         return access.contracts[ontology_id]
-
-    async def run_action(
-        self,
-        access: RuntimeAccess,
-        ontology_id: UUID,
-        action_id: str,
-        payload: dict[str, Any],
-    ) -> ActionOutcome:
-        action_id = str(action_id)
-        contract = self.require_action(access, ontology_id, action_id)
-        try:
-            request = ActionInput.model_validate(payload)
-        except ValidationError as exc:
-            raise AgentException.message("动作请求参数不正确", status_code=422) from exc
-        scope = [
-            access.application_version_id,
-            access.session_id,
-            ontology_id,
-            action_id,
-            request.client_request_id,
-        ]
-        return await GovernanceService(self.db).run_action(
-            access.workspace_id,
-            ontology_id,
-            action_id,
-            request.target_instance_id,
-            request.parameters,
-            False,
-            access.user_id,
-            trigger_source=f"application:{access.application_version_id}",
-            session_id=access.session_id,
-            expected_release_id=contract.current_release_id,
-            idempotency_key="application:" + sha256_text(canonical_json(scope)),
-        )
-
-    async def action_status(
-        self, access: RuntimeAccess, ontology_id: UUID, action_id: str, log_id: UUID
-    ) -> dict[str, Any]:
-        # 旧版本可以读取原发起结果，即使当前版本已禁止再次执行该动作。
-        if ontology_id not in access.contracts or access.mode != "production":
-            raise _denied(access, ontology_id, action_id, "action_not_allowed")
-        return await GovernanceService(self.db).application_status(
-            ontology_id,
-            str(action_id),
-            log_id,
-            access.application_version_id,
-            access.session_id,
-            access.user_id,
-        )

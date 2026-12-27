@@ -9,13 +9,15 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 from uuid import UUID
 
 from core.config import settings
 from core.errors import AgentException
+from core.event_bus import RunBus
 from core.events import MAIN, StreamEvent
 from database.engine import AsyncSessionLocal
+from harness.app.compaction import ContextCompaction
 from harness.app.context_budget import assess_context
 from harness.app.loop import (
     LoopExit,
@@ -25,14 +27,16 @@ from harness.app.loop import (
     StepResult,
     run_react_loop,
 )
+from harness.app.memory_port import MemoryProvider
 from harness.app.ports import ModelSettings
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import Context, messages_from_rows
 from harness.domain.memory import TurnRef
-from harness.domain.messages import UserMessage, tool_use_ids
+from harness.domain.messages import ToolCall, UserMessage, tool_use_ids
 from harness.domain.roles.assistant import Assistant
 from harness.domain.roles.compactor import Compactor
 from runtime.artifact_context import bind_artifacts, load_model_artifacts
+from runtime.calls import RunCalls
 from runtime.execution import commit_tool_batch
 from runtime.lead_context import lead_role
 from runtime.operations.config import read_context_material
@@ -47,13 +51,52 @@ from runtime.operations.turn import (
 )
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
+from runtime.team_collaboration import TeamTurn
 from runtime.tool_execution import default_tool_budget
+from runtime.turn_config import TurnConfiguration
 from session.service import SessionView, TurnContext, TurnView
 
-if TYPE_CHECKING:
-    from runtime.lead import LeadExecution
-
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LeadRun:
+    """lead 一次执行的身份：会话、轮次与可信的用户、工作区。"""
+
+    session_id: UUID
+    turn_id: UUID
+    user_id: UUID
+    workspace_id: UUID
+
+    def memory_turn(self) -> TurnRef:
+        return TurnRef(
+            workspace_id=self.workspace_id,
+            user_id=self.user_id,
+            session_id=self.session_id,
+            turn_id=self.turn_id,
+        )
+
+
+class LeadLoopExecution(Protocol):
+    """回合循环依赖的执行状态和工具调用入口。"""
+
+    run: LeadRun
+    team: TeamTurn | None
+    bus: RunBus
+    configuration: TurnConfiguration
+    calls: RunCalls
+    memory: MemoryProvider
+    compaction: ContextCompaction
+
+    async def stop_hooks(self, messages: list[dict[str, Any]]) -> str | None: ...
+
+    async def run_tool_calls(
+        self,
+        assistant_message_id: UUID,
+        tool_calls: list[ToolCall],
+        done_ids: list[str],
+        budget: ToolCallBudget,
+    ) -> SuspendedInteraction | None: ...
 
 
 @dataclass(frozen=True)
@@ -75,7 +118,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
     def __init__(
         self,
-        execution: LeadExecution,
+        execution: LeadLoopExecution,
         *,
         session: SessionView,
         turn: TurnView,
@@ -413,7 +456,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
 
 
 async def run_lead_turn(
-    execution: LeadExecution,
+    execution: LeadLoopExecution,
     session: SessionView,
     turn: TurnView,
     budget: ToolCallBudget | None = None,

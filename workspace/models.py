@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, text
@@ -11,9 +11,6 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database.base import Base, UUIDPrimaryKey, json_type
 
 if TYPE_CHECKING:
-    from department.models import DepartmentRecord
-    from group.models import GroupRecord
-    from session.models import SessionRecord
     from user.models import UserRecord
 
 
@@ -56,33 +53,20 @@ class WorkspaceRecord(Base):
     plan: Mapped[str] = mapped_column(
         String(32), default="free", comment="订阅计划: free/pro/enterprise"
     )
-    quotas: Mapped[dict] = mapped_column(
+    quotas: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()),
         default=dict,
         comment="配额配置 {sessions_per_month: 100}",
     )
 
     # 设置
-    settings: Mapped[dict] = mapped_column(
+    settings: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()), default=dict, comment="工作区设置"
     )
 
     # 关联关系
     members: Mapped[list[WorkspaceMemberRecord]] = relationship(
         back_populates="workspace", cascade="all, delete-orphan"
-    )
-    sessions: Mapped[list[SessionRecord]] = relationship(
-        "SessionRecord",
-        foreign_keys="SessionRecord.workspace_id",
-        back_populates="workspace",
-    )
-    departments: Mapped[list[DepartmentRecord]] = relationship(
-        "DepartmentRecord",
-        back_populates="workspace",
-    )
-    groups: Mapped[list[GroupRecord]] = relationship(
-        "GroupRecord",
-        back_populates="workspace",
     )
 
 
@@ -131,14 +115,9 @@ class WorkspaceMemberRecord(Base):
     user: Mapped[UserRecord] = relationship(
         "UserRecord",
         foreign_keys=[user_id],
-        back_populates="workspace_memberships",
+        backref="workspace_memberships",
     )
     inviter: Mapped[UserRecord | None] = relationship("UserRecord", foreign_keys=[invited_by])
-    department: Mapped[DepartmentRecord | None] = relationship(
-        "DepartmentRecord",
-        foreign_keys=[department_id],
-        back_populates="members",
-    )
 
 
 class WorkspaceInvitationLinkRecord(Base):

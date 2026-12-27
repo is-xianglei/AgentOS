@@ -32,15 +32,17 @@ PydanticTool: 内置工具，如跑命令、读写文件、建任务、发消息
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from enum import Enum, StrEnum
+from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
 
 from core.errors import AgentException
 from harness.domain.context import ToolSpec
+from harness.domain.roles.subagent import AgentType, SubAgentSpec
+from harness.domain.tool_identity import ShellAccess, ToolCallKey, ToolProfile
 
 if TYPE_CHECKING:
     # 仅作类型标注：领域层加载期不依赖 SQLAlchemy、事件总线实现与应用层端口。
@@ -48,20 +50,8 @@ if TYPE_CHECKING:
 
     from core.event_bus import RunBus
     from core.wake import WakeHint
-    from harness.app.ports import SubAgentLauncher
     from harness.app.sandbox_port import DiskSandbox, SessionSandbox
     from harness.domain.collaboration import Collaboration, TeamPlan
-
-ToolProfile = Literal[
-    "lead",
-    "user_agent",
-    "workflow_node",
-    "subagent",
-    "teammate",
-    "orchestrator",
-    # 默认 Agent 委派给用户自建 Agent 时，被委派方使用的档位。
-    "delegate",
-]
 
 # 主 Agent 使用工作区级 Skill 目录；其余运行身份必须携带由父运行时裁剪后的
 # Skill 白名单。这样即使某个子运行器忘记传入 allowed_skill_names，也不会默认
@@ -74,14 +64,6 @@ _SKILL_ALLOWLIST_PROFILES: frozenset[ToolProfile] = frozenset(
 def requires_skill_allowlist(profile: ToolProfile) -> bool:
     """判断当前运行身份是否必须显式携带 Skill 白名单。"""
     return profile in _SKILL_ALLOWLIST_PROFILES
-
-
-class ShellAccess(str, Enum):
-    """shell 访问级别。值用于落库与日志,保持稳定。"""
-
-    FULL = "full"
-    READ_ONLY = "read_only"
-    TMP_WRITABLE = "tmp_writable"
 
 
 class ReplayPolicy(StrEnum):
@@ -134,7 +116,7 @@ ALL_PROFILES: frozenset[ToolProfile] = frozenset(
 )
 # 默认档位再加上 delegate。delegate 的初始可调范围逐个工具对齐 workflow_node：
 # workflow_node 能调用的工具，都改用这个集合声明 callable_profiles。
-ALL_PROFILES_AND_DELEGATE: frozenset[ToolProfile] = ALL_PROFILES | {"delegate"}
+ALL_PROFILES_AND_DELEGATE: frozenset[ToolProfile] = frozenset({*ALL_PROFILES, "delegate"})
 LEAD_ONLY: frozenset[ToolProfile] = frozenset({"lead", "orchestrator"})
 CONTEXT_LEADS: frozenset[ToolProfile] = frozenset({"lead", "user_agent"})
 LEAD_AND_TEAM: frozenset[ToolProfile] = frozenset({"lead", "orchestrator", "teammate"})
@@ -170,15 +152,6 @@ def unknown_tool_policy(name: str) -> ToolPolicy:
         bindable_profiles=frozenset(),
         callable_profiles=frozenset(),
     )
-
-
-@dataclass(frozen=True)
-class ToolCallKey:
-    """工具效果账本的幂等键：同一键至多一条调用记录。"""
-
-    run_id: UUID
-    caller_key: str
-    tool_use_id: str
 
 
 # 子代理、Workflow 成员在账本里的发起方前缀：subagent:{子运行ID}。
@@ -328,6 +301,21 @@ class ToolContext:
         return self.require_sandbox()
 
 
+def require_verification_call(ctx: ToolContext, turn_id: UUID) -> ToolCallKey:
+    """验收副本与技能授权共用调用方检查，禁止其他子运行或轮次借用。"""
+    if (
+        ctx.profile != "subagent"
+        or ctx.principal_name != AgentType.VERIFICATION.value
+        or ctx.shell_access != ShellAccess.TMP_WRITABLE
+        or ctx.turn_id != turn_id
+        or ctx.call is None
+        or ctx.call.run_id != turn_id
+        or ToolCaller.subagent_run_of(ctx.call.caller_key) is None
+    ):
+        raise AgentException.message("仅本轮独立验收可使用此工具", status_code=403)
+    return ctx.call
+
+
 class ReconcileVerdict(StrEnum):
     """对账结论。"""
 
@@ -419,7 +407,7 @@ class Tool(ABC):
         """执行工具；参数不合法时把错误文本作为结果返回，让模型修正参数后重试。"""
 
 
-class PydanticTool[InputT: BaseModel](Tool):
+class PydanticTool[InputT: BaseModel](Tool, ABC):
     """会和外部世界打交道的内置工具，比如跑命令、读写文件、调服务。
 
     执行时不占数据库事务，等待外部操作时不会占着数据库连接。
@@ -536,3 +524,30 @@ def select_scoped(tools: Iterable[Tool], binding: ToolBinding) -> tuple[Tool, ..
         if names is None or tool.name in names:
             selected.append(tool)
     return tuple(selected)
+
+
+class SubAgentLauncher(Protocol):
+    """子代理启动器：Agent 工具经它启动一次性子代理，拿回子代理的最终报告。
+
+    工具只认这个端口，不认运行时；实现由组装根提供（经组装根构造子代理运行器，不开数据库会话），
+    事件经调用方传入的 bus 发到父回合的事件流。
+    """
+
+    async def run(
+        self,
+        db: AsyncSession,
+        session_id: UUID,
+        prompt: str,
+        spec: SubAgentSpec,
+        *,
+        bus: RunBus,
+        parent: ToolCallKey,
+        user_id: UUID | None,
+        workspace_id: UUID | None,
+        parent_allowed_tool_names: frozenset[str] | None,
+        allowed_skill_names: frozenset[str] | None,
+        scoped: ScopedGrant | None = None,
+    ) -> str:
+        """按 spec 运行一次子代理并返回报告；parent 是发起它的父调用（在根运行账本里的键，子运行记录据此指回）；
+        scoped 是交给子代理的作用域工具，None 表示不给。子代理运行失败时原样上抛。"""
+        ...
