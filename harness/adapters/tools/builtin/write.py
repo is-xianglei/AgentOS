@@ -32,11 +32,11 @@ class WriteTool(PydanticTool):
     )
 
     async def run(self, args: WriteInput, ctx: ToolContext) -> str:
-        sandbox = ctx.require_sandbox()
+        sandbox = ctx.require_disk()
         try:
             target = await sandbox.write_file(args.file_path, args.content.encode("utf-8"))
         except SandboxError as exc:
-            return sandbox_error_text(exc)
+            return sandbox_error_text(exc, ctx)
         text = f"已写入文件: {target} ({len(args.content)} 字符)"
         notice = sandbox.reset_notice()
         return text if notice is None else f"{notice}\n{text}"

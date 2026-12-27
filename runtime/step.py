@@ -1,21 +1,27 @@
 """生成一次助手消息所需的模型调用与流式事件整理。"""
 
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
+from core.context_usage import ContextWindow
+from core.errors import AgentException
 from core.event_bus import RunBus
+from core.events import BlockType
 from harness.app.context_budget import assess_context, fit_output
 from harness.app.loop import StepResult
 from harness.app.ports import (
     Effort,
     ModelClient,
+    ModelEventKind,
     ModelOutputLimitError,
     ModelSettings,
+    ModelStreamEvent,
     ModelToolArgumentsError,
+    ModelTurnResult,
     ResolvedModel,
 )
 from harness.domain.context import Context, PromptBlock
@@ -26,8 +32,18 @@ from runtime.stream_assembler import TurnEventAssembler
 logger = logging.getLogger(__name__)
 
 
+async def _replay(events: list[ModelStreamEvent]) -> AsyncIterator[ModelStreamEvent]:
+    for event in events:
+        yield event
+
+
+def _step_result(result: ModelTurnResult) -> StepResult:
+    message = AssistantMessage.from_turn(result.text, result.tool_calls, result.thinking)
+    return StepResult(llm_result=result, assistant_blocks=message.to_content())
+
+
 class AgentStep:
-    """跨主 Agent、SubAgent、teammate、Workflow 节点复用的单步执行器，满足循环骨架的 ModelStep 端口。"""
+    """主 Agent、子代理、队友和 Workflow 共用的单步执行器，实现 ModelStep 端口。"""
 
     def __init__(
         self,
@@ -48,6 +64,8 @@ class AgentStep:
         self._report_context_usage = report_context_usage
         self._retry_bus = retry_bus
         self._turn_id = turn_id
+        self.defer_answer: bool = False
+        self._pending_answer: tuple[list[ModelStreamEvent], ContextWindow | None] | None = None
 
     async def run(self, context: Context[None], settings: ModelSettings) -> StepResult:
         """主 Agent 能撤回失败的模型输出，并对无效工具参数重新生成一次。"""
@@ -76,7 +94,8 @@ class AgentStep:
                 )
                 if bus is None or watermark is None:
                     raise
-                await bus.discard_model_attempt(watermark)
+                if not self.defer_answer:
+                    await bus.discard_model_attempt(watermark)
                 if attempt == 2:
                     raise
                 instruction = context.instruction
@@ -107,7 +126,8 @@ class AgentStep:
                 )
                 if bus is None or watermark is None:
                     raise
-                await bus.discard_model_attempt(watermark)
+                if not self.defer_answer:
+                    await bus.discard_model_attempt(watermark)
                 if attempt == 2:
                     raise
                 instruction = context.instruction
@@ -135,18 +155,60 @@ class AgentStep:
         async with AsyncExitStack() as stack:
             if isinstance(stream, AsyncGenerator):
                 stack.push_async_callback(stream.aclose)
-            async for event in self._assembler.consume(
-                stream,
-                context_window=window,
-                provider=self._model.client.provider if window is not None else None,
-            ):
-                await self._emit(event)
-        result = self._assembler.last_result
-        return StepResult(
-            llm_result=result,
-            assistant_blocks=AssistantMessage.from_turn(
-                result.text,
-                result.tool_calls,
-                result.thinking,
-            ).to_content(),
-        )
+            if self.defer_answer:
+                # 只有终局才知道是否带工具。装配前暂存，过期候选和失败重试均不消耗块编号或水位。
+                events = [event async for event in stream]
+                if not events or events[-1].kind is not ModelEventKind.TURN_RESULT:
+                    raise AgentException.message("LLM 流未产出终局结果")
+                result = events[-1].result
+                if result is None:
+                    raise AgentException.message("LLM 流的 TURN_RESULT 事件缺少终局结果")
+                if not context.tools and (
+                    result.tool_calls or any(e.kind is ModelEventKind.TOOL_USE for e in events)
+                ):
+                    raise AgentException.message("禁用工具的收尾请求返回了工具调用，已停止发布")
+                if not result.tool_calls:
+                    self._pending_answer = events, window
+                    return _step_result(result)
+                stream = _replay(events)
+            await self._publish(stream, window)
+        return _step_result(self._assembler.last_result)
+
+    def discard_answer(self) -> None:
+        """收到新材料或需要续跑时，候选不进入事件流和会话历史。"""
+        assert self._pending_answer is not None
+        self._pending_answer = None
+
+    async def publish_answer(self, *, replacement: str | None = None) -> StepResult:
+        """仅发布已核实的答复，返回同一份内容供落库。保留原调用用量和停止原因。"""
+        assert self._pending_answer is not None
+        events, window = self._pending_answer
+        self._pending_answer = None
+        result = events[-1].result
+        assert result is not None
+        streamed = "".join(e.text for e in events if e.kind is ModelEventKind.TEXT_DELTA)
+        if replacement is not None or streamed != result.text:
+            # 阻塞时连同原推理一起丢弃。仅在终局返回正文的端点也要让 SSE 和历史一致。
+            if replacement is not None:
+                result = replace(result, text=replacement, thinking=[])
+            events = [e for e in events if e.kind is ModelEventKind.CONTEXT_MEASUREMENT]
+            events += [
+                ModelStreamEvent(
+                    ModelEventKind.BLOCK_START, block_ref=0, block_type=BlockType.TEXT,
+                ),
+                ModelStreamEvent(ModelEventKind.TEXT_DELTA, block_ref=0, text=result.text),
+                ModelStreamEvent(ModelEventKind.BLOCK_STOP, block_ref=0),
+                ModelStreamEvent(ModelEventKind.TURN_RESULT, result=result),
+            ]
+        await self._publish(_replay(events), window)
+        return _step_result(self._assembler.last_result)
+
+    async def _publish(
+        self, stream: AsyncIterator[ModelStreamEvent], window: ContextWindow | None,
+    ) -> None:
+        async for event in self._assembler.consume(
+            stream,
+            context_window=window,
+            provider=self._model.client.provider if window is not None else None,
+        ):
+            await self._emit(event)

@@ -6,7 +6,7 @@
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
 from harness.app.tool_set import ToolSet, platform_tools
-from harness.domain.tool import ReplayPolicy, ToolCallKey, ToolOutput, ToolProfile
+from harness.domain.messages import ToolResult
+from harness.domain.tool import ReplayPolicy, ToolCaller, ToolCallKey, ToolOutput, ToolProfile
 from tools.models import ToolCallRecord, ToolRecord
 from tools.repository import ToolCatalogRepository, ToolRepository
 from tools.schemas import ToolDetailResponse, ToolListResponse, ToolResponse
@@ -62,7 +63,14 @@ class ToolCatalogService:
                 runtime_name=tool.name,
                 input_schema=tool.parameters,
             )
-        await self.repo.mark_missing_deleted(set(active_tool_set.names))
+        removed = await self.repo.mark_missing_deleted(set(active_tool_set.names))
+        if removed:
+            # Agent 域也依赖工具目录。下架时在同一事务解绑，避免旧绑定阻断 Agent 加载。
+            from agent.service import AgentDefinitionService
+            from permission.service import PermissionService
+
+            await AgentDefinitionService(self.db).remove_tool_bindings(tuple(removed))
+            await PermissionService(self.db).remove_tool_rules(tuple(removed.values()))
         await self.db.flush()
 
     async def list_tools(
@@ -473,6 +481,29 @@ class ToolService:
             )
         return entries
 
+    async def builtin_results(
+        self, session_id: UUID, caller: ToolCaller, tool_name: str,
+    ) -> tuple[ToolResult, ...]:
+        """按账本取实际执行的入参和结果。未执行或未成功的记录不能作成功回执。"""
+        records = await self.tool_repo.list_builtin_calls(
+            session_id, caller.run_id, caller.caller_key, tool_name,
+        )
+        results = []
+        for record in records:
+            assert record.tool_use_id is not None
+            output = record.output_data
+            if isinstance(output, (dict, list)):
+                output = json.dumps(output, ensure_ascii=False)
+            result = ToolResult(
+                tool_call_id=record.tool_use_id,
+                tool_name=record.tool_name,
+                arguments=dict(record.input_args or {}),
+                content=output if isinstance(output, str) else "",
+                is_error=record.status != "succeeded" or record.attempt < 1,
+            )
+            results.append(result)
+        return tuple(results)
+
     async def close_run(self, run_id: UUID, message: str) -> None:
         """运行走到终态：它名下（含子代理）仍在执行中的记录改 unknown（结果未知、未自动重试），
         等待审批的改 rejected；终态操作先补齐历史里的配对结果再调它（§6.3、I8）。"""
@@ -489,12 +520,16 @@ class ToolService:
             run_id, from_status="running", status="unknown", message=message, caller_key=caller_key
         )
 
-    async def unknown_calls(self, run_ids: Sequence[UUID]) -> dict[UUID, list[UnknownCall]]:
-        """这些运行（含其下子代理、Workflow 成员）账本里结果未知的调用，按运行分组、按开始先后（P2 提示卡）。"""
+    async def unknown_calls(
+        self, run_ids: Sequence[UUID], *, activation_turns: Mapping[UUID, UUID] | None = None,
+    ) -> dict[UUID, list[UnknownCall]]:
+        """按开始时间合并轮次与关联激活的未知调用，保留各自真实的账本 ID。"""
+        parents = activation_turns or {}
         found: dict[UUID, list[UnknownCall]] = {}
-        for record in await self.tool_repo.list_by_status(run_ids, "unknown"):
+        for record in await self.tool_repo.list_by_status([*run_ids, *parents], "unknown"):
             assert record.run_id is not None
-            found.setdefault(record.run_id, []).append(
+            group_id = parents.get(record.run_id, record.run_id)
+            found.setdefault(group_id, []).append(
                 UnknownCall(
                     run_id=record.run_id,
                     caller_key=record.caller_key,

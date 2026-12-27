@@ -2,11 +2,14 @@
 **
 !main.py
 ![a-z]*/**/*.py
+!application/preview_scroll.js
+!application/preview_selection.js
 !pyproject.toml
 !uv.lock
 !alembic.ini
 !alembic/script.py.mako
 !market/presets/**
+!skill/builtin/**
 !workspace/templates/**
 !deploy/cube-template/manifest.json
 !deploy/cube-template/protected-files.txt

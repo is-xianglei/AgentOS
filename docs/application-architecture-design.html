@@ -302,10 +302,10 @@ footer { margin-top: 44px; padding-top: 17px; border-top: 1px solid var(--rule);
 │   ├── Runtime SDK 版本
 │   ├── Deno 版本
 │   ├── Vite 版本
-│   ├── Sandbox 镜像
 │   └── 受保护文件清单
 │
 └── 构建记录
+    ├── 认领时的 Cube 模板标识
     └── 前端静态制品</code></pre></div>
 <h3 id="overview"><a href="#overview">1.2 整体系统架构</a></h3>
 <figure id="figure-1">
@@ -867,7 +867,7 @@ COMMENT <span class="hljs-keyword">ON</span> <span class="hljs-keyword">COLUMN</
 </table></div>
 <p>每个版本至少绑定一个本体发布版，同一本体在该版本中只能选择一个发布版。联合主键负责同一发布版去重。保存时，<code>OntologyService.release_details()</code> 批量校验工作区、正式发布节点和归属，应用服务按解析出的 <code>ontology_id</code> 检查重复，再写入完整集合。草稿重新选中曾移除的发布版时，恢复对应关联行。</p>
 <h3 id="application_template_releases"><a href="#application_template_releases">3.4 application_template_releases</a></h3>
-<p><strong>前端模板发布表。</strong> 部署时登记一份不可变模板，固定标准源码、Sandbox 镜像和 SDK 环境。</p>
+<p><strong>前端模板发布表。</strong> 部署时登记一份不可变模板，固定标准源码、保护清单、工具链声明和 SDK 包。</p>
 <div class="table-wrap"><table class="fields">
 <thead>
 <tr>
@@ -894,13 +894,13 @@ COMMENT <span class="hljs-keyword">ON</span> <span class="hljs-keyword">COLUMN</
 </tr>
 <tr>
 <td><code>sandbox_template_id</code></td>
-<td>VARCHAR(128)</td>
-<td>Sandbox 平台模板标识</td>
+<td>VARCHAR(128) NULL</td>
+<td>历史部署登记的 Cube 模板标识</td>
 </tr>
 <tr>
 <td><code>image_digest</code></td>
-<td>VARCHAR(128)</td>
-<td>沙箱镜像内容摘要</td>
+<td>VARCHAR(128) NULL</td>
+<td>历史部署登记的镜像摘要或引用</td>
 </tr>
 <tr>
 <td><code>source_artifact_id</code></td>
@@ -929,7 +929,7 @@ COMMENT <span class="hljs-keyword">ON</span> <span class="hljs-keyword">COLUMN</
 </tr>
 </tbody>
 </table></div>
-<p>唯一约束为 <code>UNIQUE (template_name, version_number)</code>。<code>toolchain</code> 从模板构建环境读取实际版本。</p>
+<p>唯一约束为 <code>UNIQUE (template_name, version_number)</code>。<code>toolchain</code> 记录工程清单声明的工具版本及源码和 SDK 的摘要。</p>
 <div class="snippet"><header><span>JSON</span><button type="button" class="copy-code" aria-label="复制JSON"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2"/></svg><span>复制</span></button></header>
 <pre class="json"><code><span class="hljs-punctuation">{</span>
   <span class="hljs-attr">&quot;deno&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-string">&quot;固定版本号&quot;</span><span class="hljs-punctuation">,</span>
@@ -945,35 +945,11 @@ COMMENT <span class="hljs-keyword">ON</span> <span class="hljs-keyword">COLUMN</
   <span class="hljs-string">&quot;vite.config.ts&quot;</span><span class="hljs-punctuation">,</span>
   <span class="hljs-string">&quot;src/platform/runtime.ts&quot;</span>
 <span class="hljs-punctuation">]</span></code></pre></div>
-<h4 id="topic-4"><a href="#topic-4">Sandbox 镜像里已有模板，为什么还需要这张表</a></h4>
-<div class="table-wrap"><table class="data">
-<thead>
-<tr>
-<th>模板版本</th>
-<th>Sandbox 镜像</th>
-<th>SDK 版本</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>1.0.0</td>
-<td>Image A</td>
-<td>1.0.0</td>
-</tr>
-<tr>
-<td>1.1.0</td>
-<td>Image B</td>
-<td>1.1.0</td>
-</tr>
-<tr>
-<td>2.0.0</td>
-<td>Image C</td>
-<td>2.0.0</td>
-</tr>
-</tbody>
-</table></div>
-<p>应用 A 创建时使用模板 1.0.0。系统升级到 2.0.0 后，从应用 A 的历史正式版本派生时，仍能找到 Image A、SDK 1.0.0、构建工具链和受保护文件清单。开发者可以在选定草稿中显式升级模板并重新验证。</p>
-<p>新应用引用部署配置选定的模板。部署流程将标准模板源码同步归档到 MinIO，创建应用的事务可以直接引用这份制品，沙箱在提交后异步启动。</p>
+<h4 id="topic-4"><a href="#topic-4">工程模板与运行镜像分开升级</a></h4>
+<p>应用沿用创建时的工程版本。后端从 MinIO 读取完整源码，按模板记录校验 SDK 包及保护清单。
+工程模板 1.0.0、1.0.1 和 1.1.0 可以共用兼容的 Cube 镜像。1.0.1 的 SDK 包包含内嵌动画依赖，其安装路径和握手版本为 1.1.0。</p>
+<p>新建开发沙箱和构建沙箱时使用 <code>AGENTOS_CUBE_TEMPLATE_ID</code>。更换镜像不改写工程、锁文件或历史构建指纹。
+新应用在创建时登记当前工程模板，也可以在部署时提前登记。</p>
 <h3 id="application_artifacts"><a href="#application_artifacts">3.5 application_artifacts</a></h3>
 <p><strong>源码和静态制品表。</strong> 制品按内容寻址，归属与访问权限由版本、模板或构建的引用关系确定。</p>
 <div class="table-wrap"><table class="fields">
@@ -1097,7 +1073,12 @@ COMMENT <span class="hljs-keyword">ON</span> <span class="hljs-keyword">COLUMN</
 <tr>
 <td><code>toolchain</code></td>
 <td>JSONB</td>
-<td>实际构建工具链及其版本</td>
+<td>工程工具链声明、运行 SDK 包版本和保护清单快照。旧构建另含历史镜像信息</td>
+</tr>
+<tr>
+<td><code>runtime_template_ref</code></td>
+<td>VARCHAR(128) NULL</td>
+<td>Worker 最近一次认领时选用的 Cube 模板标识，不参与新构建的输入指纹</td>
 </tr>
 <tr>
 <td><code>status</code></td>
@@ -2495,7 +2476,7 @@ runtime.<span class="hljs-title function_">close</span>();</code></pre></div>
 <li>治理服务在持锁后核对预期本体发布版，审批和实际执行分别记录结果，保留动作日志和事实。</li>
 </ul>
 <h3 id="section-12-3"><a href="#section-12-3">12.3 SDK 的能力边界</a></h3>
-<p>平台凭证由 Console Host 持有。iframe 使用 <code>sandbox=&quot;allow-scripts&quot;</code>，独立的 MessagePort 只提供已声明的运行时方法，静态制品访问凭据限于指定资源和有效期。页面上下文只传必要 ID、路由和筛选项，Agent 通过授权工具读取实际数据。</p>
+<p>平台凭证由 Console Host 持有。iframe 和响应 CSP 均使用 <code>sandbox allow-scripts allow-forms</code>，允许页面处理表单事件。响应 CSP 同时使用 <code>form-action 'none'</code> 禁止原生表单提交。独立的 MessagePort 只提供已声明的运行时方法，静态制品访问凭据限于指定资源和有效期。页面上下文只传必要 ID、路由和筛选项，Agent 通过授权工具读取实际数据。</p>
 <div class="table-wrap"><table class="data">
 <thead>
 <tr>
@@ -2530,32 +2511,18 @@ runtime.<span class="hljs-title function_">close</span>();</code></pre></div>
 </tr>
 </tbody>
 </table></div>
-<h2 id="sandbox"><a href="#sandbox">十三、SDK 如何放进 Sandbox 镜像</a></h2>
+<h2 id="sandbox"><a href="#sandbox">十三、沙箱如何加载工程对应的 SDK</a></h2>
 <h3 id="section-13-1"><a href="#section-13-1">13.1 模板与 SDK 目录</a></h3>
 <div class="snippet"><header><span>Text</span><button type="button" class="copy-code" aria-label="复制Text"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2"/></svg><span>复制</span></button></header>
 <pre class="text"><code>/opt/agentos/
-│
-├── frontend-template/
-│   ├── deno.json
-│   ├── deno.lock
-│   ├── package.json
-│   ├── vite.config.ts
-│   ├── index.html
-│   └── src/
-│
+├── application.py
+├── development_workspace.py          # 仅开发实例
+├── protected-files.txt
+├── runtime-sdk.zip
 └── application-runtime-sdk/
-    ├── 1.0.0/
-    │   ├── mod.ts
-    │   ├── runtime.ts
-    │   ├── transport.ts
-    │   ├── data.ts
-    │   ├── actions.ts
-    │   ├── context.ts
-    │   ├── ui.ts
-    │   ├── errors.ts
-    │   └── types.ts
-    └── manifest.json</code></pre></div>
-<p>这里是镜像中预置的只读模板和 SDK。沙箱中的实际开发目录按 <code>{application_id}/{application_version_id}</code> 隔离，具体层次见第 1.4 节。</p>
+    └── 1.0.0/                         # 示例运行版本
+        └── mod.ts</code></pre></div>
+<p>后端在新实例中下发受信脚本、保护清单和 SDK。开发入口 <code>/workspace/application</code> 指向草稿独占持久卷的 <code>/mnt/agentos/draft/project</code>。构建实例从已保存的源码包独立解压工程。</p>
 <h3 id="section-13-2"><a href="#section-13-2">13.2 Deno 和 Vite 指向同一 SDK</a></h3>
 <p><code>deno.json</code> 中固定导入映射。</p>
 <div class="snippet"><header><span>JSON</span><button type="button" class="copy-code" aria-label="复制JSON"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2"/></svg><span>复制</span></button></header>
@@ -2577,7 +2544,7 @@ runtime.<span class="hljs-title function_">close</span>();</code></pre></div>
 <p>应用源码使用统一导入。</p>
 <div class="snippet"><header><span>TypeScript</span><button type="button" class="copy-code" aria-label="复制TypeScript"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2"/></svg><span>复制</span></button></header>
 <pre class="typescript"><code><span class="hljs-keyword">import</span> { connectApplicationRuntime } <span class="hljs-keyword">from</span> <span class="hljs-string">&quot;@agentos/application-runtime&quot;</span>;</code></pre></div>
-<p>镜像预置 SDK 和模板依赖缓存，<code>deno.lock</code> 固定依赖图。缓存完整时可离线安装，Vite 将 SDK 编译进静态产物。正式运行直接读取已发布的静态制品。历史版本重新构建时按其模板引用选择匹配的镜像，保留仍需使用的镜像和 SDK。</p>
+<p>镜像可以预热依赖缓存。构建按工程的 <code>deno.lock</code> 安装依赖，Vite 将 SDK 编译进静态产物。正式运行直接读取已发布的静态制品。历史工程重建时需要保留原 SDK 包和源码制品，运行镜像需满足工具链和依赖兼容要求。</p>
 <p>平台保护 SDK 目录、导入映射和构建接入文件。Agent 文件工具、源码保存和 Worker 构建分别按模板保护清单检查路径及内容。</p>
 <h2 id="lifecycle"><a href="#lifecycle">十四、完整应用生命周期</a></h2>
 <figure id="figure-13">
@@ -2719,7 +2686,7 @@ runtime.<span class="hljs-title function_">close</span>();</code></pre></div>
 <a href="#api" title="十、后端 API 最终设计">十、后端 API 最终设计</a>
 <a href="#compatibility" title="十一、本体版本升级后应用怎么办">十一、本体版本升级</a>
 <a href="#access" title="十二、权限与安全设计">十二、权限与安全设计</a>
-<a href="#sandbox" title="十三、SDK 如何放进 Sandbox 镜像">十三、Sandbox 镜像与 SDK</a>
+<a href="#sandbox" title="十三、沙箱如何加载工程对应的 SDK">十三、Sandbox 镜像与 SDK</a>
 <a href="#lifecycle" title="十四、完整应用生命周期">十四、完整应用生命周期</a>
 <a href="#delivery" title="十五、最终开发任务顺序">十五、最终开发任务顺序</a></nav></aside>
 </div>

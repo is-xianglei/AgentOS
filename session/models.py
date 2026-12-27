@@ -67,7 +67,7 @@ class SessionRecord(Base):
             "shared_with_groups",
             postgresql_using="gin",
         ),
-        # Team 会话的 lead 是默认主 Agent，不能同时绑定自建 Agent 或锁定 Workflow。
+        # 默认 Team 由系统主 Agent 带队，三个默认对象字段互斥。
         CheckConstraint(
             "team_definition_id IS NULL OR (agent_id IS NULL AND workflow_id IS NULL)",
             name="ck_sessions_team_definition_exclusive",
@@ -104,7 +104,7 @@ class SessionRecord(Base):
         comment="最后活跃时间",
     )
 
-    # 归属：创建者、工作区，以及会话绑定的 Agent、锁定的 Workflow 或选用的 Team
+    # 会话归属及当前默认执行对象。三个对象字段都为空时使用系统默认 Agent。
     user_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("organization.users.id", ondelete="CASCADE"),
         nullable=True,
@@ -121,13 +121,13 @@ class SessionRecord(Base):
         ForeignKey("agent.agents.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="会话绑定的 Agent ID（关联 agents.id 主键），空表示使用默认 Agent",
+        comment="会话默认自建 Agent ID（关联 agents.id 主键）",
     )
     workflow_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent.workflows.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
-        comment="会话锁定的 Workflow ID（关联 workflows.id 主键），空表示普通 Agent 会话",
+        comment="会话默认 Workflow ID（关联 workflows.id 主键）",
     )
     team_definition_id: Mapped[UUID | None] = mapped_column(
         ForeignKey(
@@ -137,7 +137,7 @@ class SessionRecord(Base):
         ),
         nullable=True,
         index=True,
-        comment="新建会话选用的 Team 定义ID（关联 team_definitions.id 主键），空表示未绑定 Team，名单已做快照",
+        comment="会话默认 Team 定义ID（关联 team_definitions.id 主键），选用时保存成员名单快照",
     )
 
     # 共享范围：只授予读取权，写操作仍只允许创建者
@@ -388,6 +388,23 @@ class SessionTurnRecord(Base):
         index=True,
         comment="运行时的会话上下文ID（关联 session_contexts.id 主键），历史回合在切换后仍指向旧上下文",
     )
+    execution_target: Mapped[dict[str, Any] | None] = mapped_column(
+        MutableDict.as_mutable(json_type(none_as_null=True)),
+        nullable=True,
+        comment=(
+            "回合执行快照，空为系统默认。id 按 type 关联 agent 的 agents.id、"
+            "team 的 team_definitions.id 或 workflow 的 workflows.id，"
+            "团队 members 中的 agent_id 关联 agents.id"
+        ),
+    )
+    collaboration: Mapped[dict[str, Any] | None] = mapped_column(
+        MutableDict.as_mutable(json_type(none_as_null=True)),
+        nullable=True,
+        comment=(
+            "本轮协作计划与交付回执，members.agent_id 关联 agents.id，"
+            "members.assignment_id 为本轮任务标识，build_id 关联 application_builds.id"
+        ),
+    )
     status: Mapped[str] = mapped_column(
         String(32),
         default="running",
@@ -555,6 +572,15 @@ class SessionInputRecord(Base):
         comment="发言用户ID（关联 users.id 主键）",
     )
     content: Mapped[str] = mapped_column(Text, comment="发言原文")
+    execution_target: Mapped[dict[str, Any] | None] = mapped_column(
+        MutableDict.as_mutable(json_type(none_as_null=True)),
+        nullable=True,
+        comment=(
+            "发言执行快照，空为系统默认。id 和 default.id 按 type 关联 agent 的 agents.id、"
+            "team 的 team_definitions.id 或 workflow 的 workflows.id，"
+            "团队 members 中的 agent_id 关联 agents.id"
+        ),
+    )
     application_context: Mapped[dict[str, Any] | None] = mapped_column(
         MutableDict.as_mutable(json_type(none_as_null=True)),
         nullable=True,

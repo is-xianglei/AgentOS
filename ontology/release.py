@@ -122,6 +122,7 @@ async def promote_version(
     draft.lifecycle_status = "superseded"
     if previous is not None:
         previous.lifecycle_status = "superseded"
+    retained = set((trial.result or {}).get("retained_action_keys", []))
     objects = [
         {
             "object_type_id": str(item.object_type_id),
@@ -131,7 +132,7 @@ async def promote_version(
             "computed": dict(item.computed or {}),
             "external_id": item.external_id,
             "source_dataset_version_id": item.source_dataset_version_id,
-            "source": "pipeline",
+            "source": "action" if item.instance_key in retained else "pipeline",
         }
         for item in await ontologies.repo.trial_objects(trial.id)
     ]

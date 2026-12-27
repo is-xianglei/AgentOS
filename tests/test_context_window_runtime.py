@@ -24,8 +24,8 @@ from harness.app.ports import (
     ModelTurnResult,
     ResolvedModel,
 )
-from harness.app.tool_set import ToolSet
-from harness.domain.context import Context, ToolSpec
+from harness.bootstrap import builtin_harness
+from harness.domain.context import Context
 from harness.domain.messages import ArtifactReference, ToolCall, UserMessage
 from harness.domain.roles.assistant import Assistant
 from runtime import lead_loop, stream_assembler
@@ -188,6 +188,7 @@ def test_lead_compacts_only_history_and_rechecks_full_request(
     save, append = AsyncMock(return_value=True), AsyncMock(return_value=uuid4())
     monkeypatch.setattr(lead_loop, "AsyncSessionLocal", MagicMock())
     monkeypatch.setattr(lead_loop, "load_turn_context", AsyncMock(return_value=source))
+    monkeypatch.setattr(lead_loop, "read_active_plan", AsyncMock(return_value=None))
     monkeypatch.setattr(lead_loop, "load_model_artifacts", load)
     monkeypatch.setattr(lead_loop, "save_turn_snapshot", save)
     monkeypatch.setattr(lead_loop, "append_turn_message", append)
@@ -218,22 +219,20 @@ def test_lead_compacts_only_history_and_rechecks_full_request(
             fetch_capacity=AsyncMock(return_value=measured), count_input=count,
         )
         configuration = TurnConfiguration.for_lead(
-            None, tools=ToolSet(), subagents=None, model=model,
+            None, tools=builtin_harness().tools.only("Read"), subagents=None, model=model,
         )
         compaction = ContextCompaction(Mock(model="compact", stream=summarize))
         session = Mock(id=session_id, model_name="actual")
         bus = SimpleNamespace(flush=AsyncMock(), folded_offset=35, emit=AsyncMock())
         execution = Mock(
-            configuration=configuration, compaction=compaction,
+            configuration=configuration, compaction=compaction, team=None,
             run=SimpleNamespace(workspace_id=uuid4(), user_id=uuid4()), bus=bus,
         )
-        tools = Mock()
-        tools.to_specs.return_value = [ToolSpec("Read", "读文件")]
         assembler = TurnEventAssembler(MAIN, session_id, turn_id=turn_id)
         step = AgentStep(model, assembler, bus.emit, report_context_usage=True)
         policy = LeadLoopPolicy(
             execution, session=session, turn=Mock(id=turn_id), rendered_memories=None,
-            role=Assistant(cwd=".", today=date(2026, 1, 1)), tools=tools, budget=Mock(),
+            role=Assistant(today=date(2026, 1, 1)), budget=Mock(),
             assembler=assembler, step=step,
         )
         if final:

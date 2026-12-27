@@ -12,6 +12,17 @@ from harness.domain.tool import ToolCallKey
 
 
 @dataclass(frozen=True)
+class VerificationCommand:
+    """独立验收副本中的一条已结束命令，保留调用键供执行回执交叉核对。"""
+
+    call: ToolCallKey
+    cwd: str
+    view: CommandView
+    started_at: datetime
+    finished_at: datetime
+
+
+@dataclass(frozen=True)
 class SandboxBinding:
     """会话沙箱行的现状；clock 是读到这行时的数据库时钟，creating 行据此判断期限是否已过。"""
 

@@ -1,11 +1,6 @@
 # 只把模板构建所需的自包含文件送入 Docker，运维拿到此目录即可独立构建。
 **
 !agentos_cmd.py
-!scripts/frontend-command.sh
-!scripts/frontend-init.sh
-!application.py
-!protected-files.txt
-!manifest.json
 !python-requirements.txt
 !application-runtime-sdk/
 !application-runtime-sdk/**
@@ -15,6 +10,9 @@
 !scripts/**
 **/node_modules
 **/dist
+**/.deno
+**/.vite
+**/.DS_Store
 **/.git
 **/.env*
 **/.npmrc

@@ -21,6 +21,7 @@ from application.models import (  # noqa: F401
     ApplicationTemplateReleaseRecord,
     ApplicationVersionOntologyBindingRecord,
     ApplicationVersionRecord,
+    ApplicationWorkspaceRecord,
 )
 from artifact.models import ArtifactRecord  # noqa: F401
 from authorization.models import (  # noqa: F401

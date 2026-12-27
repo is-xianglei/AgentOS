@@ -4,9 +4,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, false, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from memory.models import (
@@ -17,6 +18,7 @@ from memory.models import (
     MemorySpaceRecord,
     TurnMemoryContextRecord,
 )
+from memory.scope import USER_SCOPE, MemoryScope
 from session.models import SessionTurnRecord
 
 
@@ -30,6 +32,7 @@ class MemoryCatalogEntry:
     memory_type: str
     name: str
     description: str
+    scope: MemoryScope
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,7 @@ class MemoryDreamEntry:
     source_kind: str
     last_used_at: datetime | None
     use_count: int
+    scope: MemoryScope
 
 
 @dataclass(frozen=True)
@@ -254,21 +258,89 @@ class MemoryRepository:
         user_id: UUID,
         memory_key: str,
         *,
+        scope: MemoryScope,
         for_update: bool = False,
     ) -> MemoryItemRecord | None:
-        """按 active memory_key 查询同一 Space 内的记录。"""
+        """相同主题可以在不同应用或会话中独立演进。"""
         stmt = (
             select(MemoryItemRecord)
             .join(MemorySpaceRecord, MemoryItemRecord.space_id == MemorySpaceRecord.id)
             .where(
                 *self._scope_conditions(workspace_id, user_id),
+                MemoryItemRecord.scope_kind == scope.kind,
+                MemoryItemRecord.scope_id == scope.target_id,
                 MemoryItemRecord.memory_key == memory_key,
                 MemoryItemRecord.status == "active",
             )
         )
         if for_update:
             stmt = stmt.with_for_update(of=MemoryItemRecord)
+            stmt = stmt.execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
+
+    async def newer_extraction_targets(
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        job: MemoryJobRecord,
+        keys: set[str],
+    ) -> set[tuple[MemoryScope, str]]:
+        """查出入队后已有更新决定的同名主题，包含已删除条目，避免迟到的任务将其恢复。"""
+        if not keys:
+            return set()
+        targets = (
+            select(
+                MemoryItemRecord.scope_kind, MemoryItemRecord.scope_id, MemoryItemRecord.memory_key,
+            )
+            .select_from(MemoryItemRecord)
+            .join(MemorySpaceRecord, MemorySpaceRecord.id == MemoryItemRecord.space_id)
+            .where(
+                MemorySpaceRecord.id == job.space_id,
+                MemorySpaceRecord.workspace_id == workspace_id,
+                MemorySpaceRecord.user_id == user_id,
+                MemorySpaceRecord.is_deleted.is_(False),
+                MemoryItemRecord.memory_key.in_(keys),
+            )
+        )
+        # 提取按来源任务的入队时间比较，手动修改和整理按修订时间比较，避免颠倒任务顺序。
+        extraction = and_(
+            MemoryJobRecord.space_id == job.space_id,
+            MemoryJobRecord.job_type == "extract",
+        )
+        decided_at = func.coalesce(MemoryJobRecord.created_at, MemoryRevisionRecord.created_at)
+        # 管理界面把全局偏好改为非个人类型后，条目已移入未归属范围，仍要保护原偏好。
+        previous = aliased(MemoryRevisionRecord)
+        prior_revision = and_(
+            previous.memory_id == MemoryRevisionRecord.memory_id,
+            previous.revision == MemoryRevisionRecord.revision - 1,
+        )
+        source_job = and_(extraction, MemoryJobRecord.id == MemoryRevisionRecord.run_id)
+        changed = (
+            targets.add_columns(previous.memory_type == "user")
+            .join(MemoryRevisionRecord, MemoryRevisionRecord.memory_id == MemoryItemRecord.id)
+            .outerjoin(previous, prior_revision)
+            .outerjoin(MemoryJobRecord, source_job)
+            .where(decided_at > job.created_at)
+        )
+        # 再次确认不会新增修订，按来源轮次查对应的提取任务，与修订一起批量读取。
+        confirmed = (
+            targets.add_columns(false())
+            .join(MemorySourceRecord, MemorySourceRecord.memory_id == MemoryItemRecord.id)
+            .join(MemoryJobRecord, MemoryJobRecord.turn_id == MemorySourceRecord.turn_id)
+            .where(
+                extraction,
+                MemoryJobRecord.session_id == MemorySourceRecord.session_id,
+                MemorySourceRecord.source_kind == "extracted",
+                MemoryJobRecord.created_at > job.created_at,
+            )
+        )
+        stmt = changed.union(confirmed).execution_options(include_deleted=True)
+        result: set[tuple[MemoryScope, str]] = set()
+        for kind, target, key, was_user in await self.db.execute(stmt):
+            result.add((MemoryScope(kind, target), key))
+            if was_user:
+                result.add((USER_SCOPE, key))
+        return result
 
     async def get_current_revision(
         self,
@@ -294,8 +366,10 @@ class MemoryRepository:
         workspace_id: UUID,
         user_id: UUID,
         space_id: UUID,
+        *,
+        for_dream: bool = False,
     ) -> int:
-        """按可信租户边界统计锁定 Space 内的 active Memory 数量。"""
+        """空间总预算包括未归属条目，Dream 门控仅统计可整理的条目。"""
         stmt = (
             select(func.count(MemoryItemRecord.id))
             .join(MemorySpaceRecord, MemoryItemRecord.space_id == MemorySpaceRecord.id)
@@ -305,6 +379,8 @@ class MemoryRepository:
                 MemoryItemRecord.status == "active",
             )
         )
+        if for_dream:
+            stmt = stmt.where(MemoryItemRecord.scope_kind != "unassigned")
         return int(await self.db.scalar(stmt) or 0)
 
     async def list_active_dream_entries(
@@ -313,7 +389,7 @@ class MemoryRepository:
         user_id: UUID,
         space_id: UUID,
     ) -> list[MemoryDreamEntry]:
-        """确定性读取 Dream 所需 active Item 及其当前 Revision。"""
+        """未归属条目可能来自不同应用或会话，不能放在一起整理。"""
         stmt = (
             select(
                 MemoryItemRecord.id,
@@ -327,6 +403,8 @@ class MemoryRepository:
                 MemoryItemRecord.source_kind,
                 MemoryItemRecord.last_used_at,
                 MemoryItemRecord.use_count,
+                MemoryItemRecord.scope_kind,
+                MemoryItemRecord.scope_id,
             )
             .select_from(MemoryItemRecord)
             .join(MemorySpaceRecord, MemoryItemRecord.space_id == MemorySpaceRecord.id)
@@ -343,6 +421,7 @@ class MemoryRepository:
                 MemorySpaceRecord.id == space_id,
                 MemorySpaceRecord.is_deleted.is_(False),
                 MemoryItemRecord.status == "active",
+                MemoryItemRecord.scope_kind != "unassigned",
                 MemoryItemRecord.is_deleted.is_(False),
                 MemoryRevisionRecord.is_deleted.is_(False),
             )
@@ -362,6 +441,7 @@ class MemoryRepository:
                 source_kind=row[8],
                 last_used_at=row[9],
                 use_count=row[10],
+                scope=MemoryScope(row[11], row[12]),
             )
             for row in rows
         ]
@@ -373,7 +453,7 @@ class MemoryRepository:
         space_id: UUID,
         item_ids: list[UUID],
     ) -> list[MemoryItemRecord]:
-        """按固定顺序锁定同一租户 Space 内的 active Item。"""
+        """按固定顺序锁定同一租户空间中允许 Dream 修改的条目。"""
         if not item_ids:
             return []
         stmt = (
@@ -386,6 +466,7 @@ class MemoryRepository:
                 MemorySpaceRecord.is_deleted.is_(False),
                 MemoryItemRecord.id.in_(set(item_ids)),
                 MemoryItemRecord.status == "active",
+                MemoryItemRecord.scope_kind != "unassigned",
                 MemoryItemRecord.is_deleted.is_(False),
             )
             .order_by(MemoryItemRecord.id.asc())
@@ -423,6 +504,7 @@ class MemoryRepository:
         user_id: UUID,
         *,
         space: MemorySpaceRecord,
+        scope: MemoryScope,
         memory_key: str,
         memory_type: str,
         name: str,
@@ -434,6 +516,8 @@ class MemoryRepository:
         self._assert_space_scope(space, workspace_id, user_id)
         item = MemoryItemRecord(
             space_id=space.id,
+            scope_kind=scope.kind,
+            scope_id=scope.target_id,
             memory_key=memory_key,
             memory_type=memory_type,
             name=name,
@@ -1095,13 +1179,29 @@ class MemoryRepository:
         user_id: UUID,
         *,
         limit: int,
+        local_scope: MemoryScope | None,
     ) -> MemoryCatalogSnapshot:
-        """用一个 SQL 一致性读取 Catalog 版本和 active 条目。"""
+        """模型候选先按范围过滤再限量。仅空间总预算预检读取未过滤的目录。"""
         join_condition = and_(
             MemoryItemRecord.space_id == MemorySpaceRecord.id,
             MemoryItemRecord.status == "active",
             MemoryItemRecord.is_deleted.is_(False),
         )
+        if local_scope is not None:
+            preferences = and_(
+                MemoryItemRecord.scope_kind == "user",
+                MemoryItemRecord.memory_type == "user",
+            )
+            if local_scope.kind == "user":
+                join_condition = and_(join_condition, preferences)
+            elif local_scope.kind in ("application", "session"):
+                local = and_(
+                    MemoryItemRecord.scope_kind == local_scope.kind,
+                    MemoryItemRecord.scope_id == local_scope.target_id,
+                )
+                join_condition = and_(join_condition, or_(preferences, local))
+            else:
+                raise ValueError("未归属记忆不能用于自动召回")
         stmt = (
             select(
                 MemorySpaceRecord.id,
@@ -1112,6 +1212,8 @@ class MemoryRepository:
                 MemoryItemRecord.memory_type,
                 MemoryItemRecord.name,
                 MemoryItemRecord.description,
+                MemoryItemRecord.scope_kind,
+                MemoryItemRecord.scope_id,
             )
             .select_from(MemorySpaceRecord)
             .outerjoin(MemoryItemRecord, join_condition)
@@ -1142,6 +1244,7 @@ class MemoryRepository:
                     memory_type=row[5],
                     name=row[6],
                     description=row[7],
+                    scope=MemoryScope(row[8], row[9]),
                 )
             )
         space_id, catalog_version = rows[0][0], rows[0][1]

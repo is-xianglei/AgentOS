@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -37,6 +37,7 @@ from harness.app.ports import (
 from harness.domain.budget import ToolCallBudget
 from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult
+from harness.domain.review import check_plan_arguments
 from harness.domain.tool import ToolContext, ToolOutput
 from hooks import HookContext, HookEvent, get_hook_registry
 from runtime.calls import RunCalls, resolve_dangling
@@ -59,6 +60,7 @@ from runtime.operations.turn import (
     resume_turn_running,
     suspend_turn,
 )
+from runtime.team_collaboration import TeamTurn
 from runtime.tool_execution import (
     ROUTE_CHANGED_MESSAGE,
     LeadToolExecutor,
@@ -68,6 +70,7 @@ from runtime.tool_execution import (
 )
 from runtime.turn_config import TurnConfiguration
 from session.service import TurnStart
+from tools.actions import TEAM_TOOL_BLOCKED
 from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
@@ -133,7 +136,6 @@ class _Abandoned(Exception):
     """续跑时遇到结果未知、不可重放的工具调用，回合已转需要人工处理。"""
 
 
-
 class LeadExecution:
     """lead 回合的执行体，通过 RunCalls 使用本次运行的数据库会话和事件出口。"""
 
@@ -149,21 +151,29 @@ class LeadExecution:
         compaction: ContextCompaction,
     ) -> None:
         self.run = run
+        self.team: TeamTurn | None = None
         self.bus = bus
         self.configuration = configuration
         self.calls = calls
         self.db = calls.db
         self.memory = memory
         self.compaction = compaction
+        self._reviewer = reviewer
+        self.executor: LeadToolExecutor
+
+    async def _prepare_tools(self) -> None:
+        """装配本轮工具，审批续跑使用相同的名单和权限边界。"""
+        if self.team is not None:
+            self.configuration = await self.team.lead_configuration()
         self.executor = LeadToolExecutor(
-            configuration=configuration,
-            reviewer=reviewer,
-            calls=calls,
-            bus=bus,
-            session_id=run.session_id,
-            turn_id=run.turn_id,
-            user_id=run.user_id,
-            workspace_id=run.workspace_id,
+            configuration=self.configuration,
+            reviewer=self._reviewer,
+            calls=self.calls,
+            bus=self.bus,
+            session_id=self.run.session_id,
+            turn_id=self.run.turn_id,
+            user_id=self.run.user_id,
+            workspace_id=self.run.workspace_id,
         )
 
     async def stop_hooks(self, messages: list[dict[str, Any]]) -> str | None:
@@ -173,20 +183,39 @@ class LeadExecution:
 
     # ---- 入口 ----
 
-    async def run_turn(self, start: TurnStart) -> None:
-        """启动新回合。"""
-        await self._guard(self._run_turn(start))
+    async def run_turn(
+        self, start: TurnStart, run_workflow: Callable[[], Awaitable[bool]] | None = None
+    ) -> None:
+        """Team 和 Agent 直接进入主循环，Workflow 先运行已选择的流程。"""
+        await self._guard(self._run_turn(start, run_workflow))
 
-    async def _run_turn(self, start: TurnStart) -> None:
+    async def _run_turn(
+        self, start: TurnStart, run_workflow: Callable[[], Awaitable[bool]] | None
+    ) -> None:
         await self._open(start)
+        await self._start_segment()
+        if run_workflow is not None and not await run_workflow():
+            return
+        await self._prepare_tools()
         result = await run_lead_turn(self, start.session, start.turn)
         await self._finish(start, result)
+
+    async def _start_segment(self) -> None:
+        """在成员进度和主线回复之前只发送一次开场事件。"""
+        session_id = self.run.session_id
+        await self.bus.emit(StreamEvent.turn_start(MAIN, session_id))
+        faults = self.configuration.scoped.faults
+        if faults:
+            await self.bus.emit(
+                RuntimeEvent.tool_sources(session_id, [fault.to_dict() for fault in faults])
+            )
 
     async def continue_interaction(self, start: TurnStart) -> None:
         """人工交互已决定的回合：从挂起时那一批工具接着执行，处理完回到主循环（§11.3）。"""
         await self._guard(self._continue_interaction(start))
 
     async def _continue_interaction(self, start: TurnStart) -> None:
+        await self._prepare_tools()
         batch = await load_interaction_batch(self.db, self.run.turn_id)
         if batch is None:
             raise AgentException.message(
@@ -208,6 +237,12 @@ class LeadExecution:
             },
         )
         await self._open(start)
+        # 委派工具在返回前就会发布协作进度。即使分工经过人工审批，也先开始这一段。
+        resuming_delegation = self.team is not None and any(
+            call.tool_name in ("TeamDelegate", "TeamWait") for call in batch.tool_calls
+        )
+        if resuming_delegation:
+            await self._start_segment()
         interaction = await self._resume_batch(start, batch, budget)
         if interaction is not None:
             return
@@ -218,6 +253,8 @@ class LeadExecution:
             batch.suspension_id,
         )
         await commit_tool_batch(self.db)
+        if not resuming_delegation:
+            await self._start_segment()
         result = await run_lead_turn(self, start.session, start.turn, budget)
         await self._finish(start, result)
 
@@ -246,7 +283,14 @@ class LeadExecution:
             expected_routes=expected_routes,
         )
         if approval is None:
+            if self.team and self.team.state.phase == "blocked":
+                # 网关已将委派失败写入账本，保留真实错误，不能让下一次回复覆盖失败终态。
+                await commit_tool_batch(self.db)
+                raise AgentException.message(self.team.state.note)
             return None
+        if self.team:
+            # 人工交互期间轮次不再运行，先处理在途邮件，恢复后直接读取已提交的交付。
+            await self.team.settle()
         return await self._suspend(
             assistant_message_id,
             approval,
@@ -395,10 +439,16 @@ class LeadExecution:
             )
             await self.calls.settle_awaiting(call, entry, ToolOutput.error(ROUTE_CHANGED_MESSAGE))
             return
-        # 暂停期间可能更新领域工具边界。过期审批不能执行或写入长期授权。
-        if call.tool_name not in self.configuration.gateway.registry.names:
-            unavailable = ToolOutput.error("当前会话已禁用该工具，请改用当前可用的工具。")
+        # 暂停期间可能更新领域工具或进入规划模式。过期审批不能执行或写入长期授权。
+        scope = await self._resume_tool_scope(call)
+        if scope is None:
+            unavailable = ToolOutput.error("当前会话不允许该工具或参数，请按当前可用能力重新请求。")
             await self.calls.settle_awaiting(call, entry, unavailable)
+            return
+        round_tool_names, plan_mode = scope
+        if self.team and not self.team.tool_allowed(call.tool_name):
+            denied = ToolOutput.error(TEAM_TOOL_BLOCKED)
+            await self.calls.settle_awaiting(call, entry, denied)
             return
         if approved.always_allow_scope is not None:
             await grant_always_allow(
@@ -413,7 +463,8 @@ class LeadExecution:
             batch.assistant_message_id,
             call,
             existing=entry,
-            round_tool_names=await self._round_tool_names(),
+            round_tool_names=round_tool_names,
+            plan_mode=plan_mode,
         )
 
     async def _publish_answer(self, target: ToolCall) -> None:
@@ -438,19 +489,40 @@ class LeadExecution:
             # 结果行与 tool_result 已在补结果操作中写入并发出。
             done_ids.append(first.id)
         elif resolution.existing is not None:
+            # 允许重放只说明副作用安全，不能恢复当前模式已撤销的权限。
+            scope = await self._resume_tool_scope(first)
+            if scope is None:
+                await self._abandon(first)
+                return
+            round_tool_names, plan_mode = scope
             await self.executor.execute_one(
                 ORCHESTRATOR_ACTOR,
                 message_id,
                 first,
                 existing=resolution.existing,
-                round_tool_names=await self._round_tool_names(),
+                round_tool_names=round_tool_names,
+                plan_mode=plan_mode,
             )
             done_ids.append(first.id)
 
-    async def _round_tool_names(self) -> frozenset[str]:
-        """本轮实际生效的工具名单（按此刻的 Plan 状态），委派自建 Agent 时据此裁剪被委派方的工具。"""
-        plan = await self.executor.active_plan()
-        return self.configuration.tools_for_mode(plan is not None).names
+    async def _resume_tool_scope(self, call: ToolCall) -> tuple[frozenset[str], bool] | None:
+        """恢复不重复扣预算或审批，但须在授予权限前核对本次生效的工具和参数。"""
+        plan_mode = await self.executor.active_plan() is not None
+        names = self.configuration.tools_for_mode(plan_mode).names
+        if (
+            call.tool_name not in names
+            or call.tool_name not in self.configuration.gateway.registry.names
+        ):
+            return None
+        if plan_mode and check_plan_arguments(call.tool_name, call.arguments) is not None:
+            return None
+        # 等待审批期间平台可能新增同名只读技能，不能把旧脚本的批准写成长期授权。
+        if (
+            call.tool_name == "SkillRun"
+            and call.arguments.get("skill_name") in self.configuration.builtin_skill_names
+        ):
+            return None
+        return names, plan_mode
 
     def _reconcile_context(self) -> ToolContext:
         configuration = self.configuration
@@ -573,7 +645,7 @@ async def apply_stop_hooks(
 ) -> str | None:
     """触发 Stop hook,返回首个非空 continuation(强制续跑),无则 None。
 
-    messages 为本回合送进 LLM 的完整上下文:Stop hook 需要据此判断这一轮
+    messages 仅包含本轮原始输入和工具轨迹，排除历史与临时材料。Stop hook 需要据此判断这一轮
     实际做了什么(如改了哪些文件、是否已走过验收),不能只凭会话 ID 猜。
     """
     outcomes = await get_hook_registry().trigger(

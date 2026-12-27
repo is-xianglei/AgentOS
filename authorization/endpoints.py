@@ -3,15 +3,35 @@
 from authorization.catalog import Permission
 from core.errors import AgentException
 
-# 工作区、用户、角色和工具规则按目标成员或请求作用域在各自的服务中鉴权。
-SCOPED_ENDPOINTS: dict[str, set[str]] = {
-    "workspace.api": {"get_workspace", "update_workspace", "delete_workspace", "list_members",
-                      "invite_member", "remove_member"},
-    "authorization.api": {"list_permissions", "list_roles", "create_role", "update_role",
-                          "delete_role", "set_member_roles", "list_role_members",
-                          "replace_role_members"},
-    "user.api": {"list_users", "get_user"},
-    "permission.api": {"list_rules", "upsert_rule", "delete_rule"},
+# 这些接口在服务或依赖中按目标成员、请求作用域鉴权。值只用于展示关联的权限点。
+SCOPED_ENDPOINTS: dict[str, dict[str, tuple[Permission, ...]]] = {
+    "workspace.api": {
+        "get_workspace": (Permission.WORKSPACE_READ,),
+        "update_workspace": (Permission.WORKSPACE_UPDATE,),
+        "delete_workspace": (Permission.WORKSPACE_DELETE,),
+        "list_members": (Permission.MEMBER_READ,),
+        "invite_member": (Permission.MEMBER_INVITE,),
+        "remove_member": (Permission.MEMBER_REMOVE,),
+    },
+    "authorization.api": {
+        "list_permissions": (Permission.ROLE_MANAGE,),
+        "list_roles": (Permission.ROLE_MANAGE,),
+        "create_role": (Permission.ROLE_MANAGE,),
+        "update_role": (Permission.ROLE_MANAGE,),
+        "delete_role": (Permission.ROLE_MANAGE,),
+        "set_member_roles": (Permission.ROLE_MANAGE,),
+        "list_role_members": (Permission.ROLE_MANAGE,),
+        "replace_role_members": (Permission.ROLE_MANAGE,),
+    },
+    "user.api": {
+        "list_users": (Permission.ROLE_MANAGE,),
+        "get_user": (Permission.ROLE_MANAGE,),
+    },
+    "permission.api": {
+        "list_rules": (Permission.TOOL_RULE_SESSION, Permission.TOOL_RULE_MANAGE),
+        "upsert_rule": (Permission.TOOL_RULE_SESSION, Permission.TOOL_RULE_MANAGE),
+        "delete_rule": (Permission.TOOL_RULE_SESSION, Permission.TOOL_RULE_MANAGE),
+    },
 }
 
 ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
@@ -273,8 +293,8 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
     },
     "session.api": {
         Permission.SESSION_READ: {
-            "list_sessions", "get_active_turn", "subscribe_turn_events", "list_messages",
-            "list_session_turns", "list_pending_inputs",
+            "list_sessions", "get_session", "get_active_turn", "subscribe_turn_events",
+            "list_messages", "list_session_turns", "list_pending_inputs",
         },
         Permission.SESSION_WRITE: {
             "send_message", "compact_session", "cancel_turn_execution", "batch_delete_sessions",

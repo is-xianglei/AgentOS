@@ -315,7 +315,6 @@ class Settings(BaseSettings):
     memory_rollout_salt: str = "agentos-memory-v1"
     memory_recall_rollout_percent: int = Field(default=0, ge=0, le=100)
     memory_dream_rollout_percent: int = Field(default=0, ge=0, le=100)
-    memory_extraction_shadow_enabled: bool = True
 
     # --- JWT 认证 -----------------------
     jwt_secret_key: str

@@ -185,6 +185,10 @@ class PermissionService:
             workspace_id=workspace_id,
         )
 
+    async def remove_tool_rules(self, tool_names: tuple[str, ...]) -> None:
+        """供工具目录同步时移除已下架工具的权限规则。"""
+        await self.repo.soft_delete_tool_rules(tool_names)
+
     async def delete_rule(self, rule_id: UUID) -> int:
         """删除一条规则;规则不存在时抛 AgentException。提交由 由调用方提交事务。"""
         deleted = await self.repo.delete(rule_id)

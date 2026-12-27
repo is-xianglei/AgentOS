@@ -100,9 +100,11 @@ class SkillService:
     SkillBundle，需要解析库里原文的（详情正文、按快照安装）收动作层算好的 SkillMdParses。
     """
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, *, builtin_skills: tuple[SkillBundle, ...] = ()) -> None:
         self.db = db
         self.repo = SkillRepository(db)
+        # 平台技能只参与本次运行的发现和只读查询，不进入管理、绑定、导出或脚本执行。
+        self.builtin_skills = {skill.name: skill for skill in builtin_skills}
 
     async def require_write_access(self, workspace_id: UUID, actor_user_id: UUID) -> None:
         """写操作要求技能维护权限；上传在解析 zip 之前先过这一关。"""
@@ -273,11 +275,14 @@ class SkillService:
         workspace_id: UUID,
         skill_ids: list[UUID] | None = None,
     ) -> str:
-        """渲染供发现用的 catalog 文本,只列已启用 skill;每行 `- {name}: {description}`。"""
-        records = await self.repo.list_enabled(workspace_id, skill_ids)
-        if not records:
-            return "(当前没有可用的 skill)"
-        return "\n".join(f"- {r.name}: {r.description}" for r in records)
+        """平台技能在授权范围内优先，目录和读取对同一名称始终选取同一来源。"""
+        lines = [f"- {s.name}: {s.description}" for s in self.builtin_skills.values()]
+        if skill_ids is None or skill_ids:
+            records = await self.repo.list_enabled(workspace_id, skill_ids)
+            for record in records:
+                if record.name not in self.builtin_skills:
+                    lines.append(f"- {record.name}: {record.description}")
+        return "\n".join(lines) if lines else "(当前没有可用的 skill)"
 
     async def list_skills(
         self,
@@ -348,15 +353,18 @@ class SkillService:
             body=parses.parse(record.content).body,
         )
 
-    async def get_enabled_content(self, workspace_id: UUID, name: str) -> str:
-        """取已启用 skill 的 SKILL.md 原文；正文由动作层解析剥离 frontmatter。"""
-        skill = await self._require_enabled_skill(workspace_id, name)
-        return skill.content
+    async def _readable_skill(self, workspace_id: UUID, name: str) -> SkillBundle | SkillRecord:
+        builtin = self.builtin_skills.get(name)
+        if builtin is not None:
+            return builtin
+        return await self._require_enabled_skill(workspace_id, name)
 
-    async def list_resources(self, workspace_id: UUID, name: str) -> list[SkillResourceFile]:
-        """运行时列出已启用 skill 的附属文件清单，不含 SKILL.md 本身。"""
-        record = await self._require_enabled_skill(workspace_id, name)
-        return _resource_files(record.extra_files)
+    async def read_instructions(
+        self, workspace_id: UUID, name: str,
+    ) -> tuple[str, list[SkillResourceFile]]:
+        """一次取回入口原文和同版本资源清单，正文由动作层剥离 frontmatter。"""
+        skill = await self._readable_skill(workspace_id, name)
+        return skill.content, _resource_files(skill.extra_files)
 
     async def read_resource(
         self,
@@ -366,7 +374,7 @@ class SkillService:
     ) -> SkillResource:
         """读取单个资源;SKILL.md 返回原文,base64 存储的资源只返回描述。"""
         rel = normalize_relative_path(relative_path)
-        record = await self._require_enabled_skill(workspace_id, name)
+        record = await self._readable_skill(workspace_id, name)
         # SKILL.md 不存放在 extra_files 中，单独返回含 frontmatter 的原文。
         if rel == SKILL_MD:
             text = record.content
@@ -656,30 +664,6 @@ def _skill_owner(record: SkillRecord) -> SkillOwnerResponse | None:
 def skill_response(record: SkillRecord) -> SkillResponse:
     """将 Skill ORM 记录转换为包含负责人摘要的接口响应。"""
     return SkillResponse.model_validate(record).model_copy(update={"owner": _skill_owner(record)})
-
-
-# ---------- 读取操作：Skill 系列工具经 ToolContext.read 执行 ----------
-
-
-async def read_enabled_skill_content(db: AsyncSession, workspace_id: UUID, name: str) -> str:
-    return await SkillService(db).get_enabled_content(workspace_id, name)
-
-
-async def read_skill_resources(
-    db: AsyncSession,
-    workspace_id: UUID,
-    name: str,
-) -> list[SkillResourceFile]:
-    return await SkillService(db).list_resources(workspace_id, name)
-
-
-async def read_skill_resource(
-    db: AsyncSession,
-    workspace_id: UUID,
-    name: str,
-    relative_path: str,
-) -> SkillResource:
-    return await SkillService(db).read_resource(workspace_id, name, relative_path)
 
 
 async def read_script_source(

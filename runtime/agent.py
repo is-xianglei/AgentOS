@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from artifact.service import ArtifactService
 from core.context_usage import ContextWindow
-from core.errors import AgentException
+from core.errors import AgentException, DatabaseTimeoutError
 from core.event_bus import NullStreamBus, RunBus, RunStreamBus
-from core.events import MAIN, ORCHESTRATOR_ACTOR, StreamEvent
+from core.events import MAIN, ORCHESTRATOR_ACTOR, ErrorInfo, StreamEvent
 from database.engine import AsyncSessionLocal
 from harness.app.agent_service import ExecutionHandle
 from harness.app.compaction import ContextCompaction
@@ -31,8 +33,10 @@ from harness.app.subagent_catalog import build_teammate_spec, get_subagent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.app.tool_set import ToolSet
 from harness.domain.context import messages_from_rows
+from harness.domain.execution import ExecutionRouting
 from harness.domain.memory import TurnRef
 from harness.domain.messages import UserMessage
+from harness.domain.prompts.runs import render_execution_report
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolScope, WakeSink
 from hooks import HookContext, HookEvent, get_hook_registry
@@ -41,6 +45,7 @@ from runtime.calls import RunCalls
 from runtime.execution import (
     admitted_handle,
     commit_admission,
+    commit_tool_batch,
     dispatch_wakes,
     launch_turn_execution,
     stream_cursor,
@@ -51,14 +56,12 @@ from runtime.lead_context import estimate_context_window, lead_role
 from runtime.operations.activation import read_teammate_source
 from runtime.operations.admission import (
     MessageTarget,
-    NewSession,
     admit_message,
-    open_session,
     preview_message,
     replay_client_input,
 )
 from runtime.operations.calls import TurnResults
-from runtime.operations.config import read_context_kind
+from runtime.operations.config import read_context_kind, read_context_material
 from runtime.operations.interaction import (
     CancelledInteraction,
     Decided,
@@ -69,9 +72,14 @@ from runtime.operations.interaction import (
 )
 from runtime.operations.turn import load_turn_start, read_active_plan, read_skill_catalog
 from runtime.subagent import TeammateLaunch
-from runtime.turn_config import TurnConfiguration, configure_turn
+from runtime.team import TeamRuntime
+from runtime.team_collaboration import TeamTurn
+from runtime.team_delegation import TeamNeedsAttention, stop_pending
+from runtime.turn_config import TurnConfiguration, configure_teammate_spec, configure_turn
+from runtime.workflow import WorkflowRuntime
 from session.contexts import get_context_kind
 from session.service import SessionService, SessionView, TurnLaunch, TurnStart
+from team.service import ActivationLaunch
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +100,8 @@ class AgentRuntime:
         tool_resolver: TurnToolResolver,
         compact_model: Callable[[], ResolvedModel],
         subagents: SubAgentLauncher,
+        team_for: Callable[[], TeamRuntime],
+        workflow_for: Callable[[], WorkflowRuntime],
         sandboxes: SandboxAccess,
         wake: WakeSink,
     ):
@@ -116,6 +126,8 @@ class AgentRuntime:
         self.tools = tools
         self.tool_resolver = tool_resolver
         self.subagents = subagents
+        self.team_for = team_for
+        self.workflow_for = workflow_for
         self.sandboxes = sandboxes
         self._wake = wake
         # 按会话配置之前的回合配置：默认 Agent；注入客户端时模型取客户端自带的默认参数。
@@ -149,6 +161,7 @@ class AgentRuntime:
         resolved: ResolvedScope | None = None,
         *,
         calls: RunCalls | None = None,
+        coordinated_team: bool = False,
     ) -> None:
         """按会话绑定刷新回合配置；解析出压缩模型时同步给上下文压缩。
 
@@ -165,10 +178,14 @@ class AgentRuntime:
             subagents=self.subagents,
             binding=calls,
             injected=self.llm,
+            coordinated_team=coordinated_team,
             resolved=resolved,
         )
         if configuration.compact_model is not None:
             self.compact_service.model = configuration.compact_model
+        if calls is not None:
+            # 上下文可覆盖同名平台工具。意图和恢复必须沿用网关最终选定的策略。
+            calls.policies = configuration.policies
         self.configuration = configuration
 
     async def _resolve_scope(self) -> ResolvedScope:
@@ -204,8 +221,13 @@ class AgentRuntime:
         if not settings.model_id:
             return None
 
-        catalog = await read_skill_catalog(db, session.workspace_id, configuration.skill_ids)
+        catalog = await read_skill_catalog(
+            db, session.workspace_id, configuration.skill_ids, configuration.builtin_skill_names
+        )
         plan = await read_active_plan(db, session.id)
+        material = await read_context_material(
+            db, session, configuration.context_kind, configuration.context_id, turn_id=None,
+        )
         latest_turn = await SessionService(db).latest_turn_id(session.id)
         memory = None
         if latest_turn is not None:
@@ -226,6 +248,7 @@ class AgentRuntime:
             skills_catalog=catalog,
             memory=memory,
             active_plan=plan,
+            context_material=material,
         )
         tools = configuration.tools_for_mode(plan is not None)
         context = role.context(messages, tools.to_specs())
@@ -243,19 +266,12 @@ class AgentRuntime:
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
         application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> ExecutionHandle:
-        """请求阶段准入：新会话先建会话 → 读取目标与模型选项 → 校验模型配置、执行 UserPromptSubmit →
-        写入操作让用户发言连同附加上下文入队（注入活跃回合或建 queued 回合）并写入模型选项。
+        """校验本次执行对象及模型，执行 UserPromptSubmit，将原文、附加上下文和执行快照入队。
 
-        请求在准入完成后提交会话；准入失败直接以 HTTP 错误返回。成功后把新建回合的唤醒提示交给本地执行器。
-        会话有活跃回合（执行中、等待审批
-        或待认领）时发言注入它（P1），句柄带 input_id。
-        新会话（session_id 为空）先由一个写入操作建会话并提交：Team 会话先取名单（不可用时报错，不建会话、不执行 hook），
-        同一事务预建运行时团队与 idle 成员。hook 因此总带着真实会话；之后任何一步失败，会话已建、没有输入，
-        与「会话已建、首回合失败」同类，可见、可在该会话里重发。
-        带客户端发言ID（幂等键，§8.5）时最先读一次：这条发言已经入队就不建会话、不执行 hook、不再入队，按已入队的那条
-        返回（会话或正文不一致 409）；两个相同请求并发、都在对方入队之前读过时各自执行一次 hook，入队撞唯一索引的一方
-        丢弃自己的结果、撤回自己先建的新会话，同样按先入队的那条返回。
+        新会话先分配真实 ID 供 Hook 使用，准入成功后统一提交并唤醒后台执行。
+        已入队的客户端发言 ID 直接跟随原任务。并发重复请求以唯一索引先写入的一方为准。
         """
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
@@ -264,6 +280,7 @@ class AgentRuntime:
             user_id=self.user_id,
             workspace_id=self.workspace_id,
             agent_id=agent_id,
+            routing=routing,
             team_definition_id=team_definition_id,
             model_options=model_options or None,
             client_input_id=client_input_id,
@@ -282,20 +299,18 @@ class AgentRuntime:
             )
             target = replace(target, artifact_references=artifact_references)
         if session_id is None:
-            opened = await open_session(
-                db,
-                NewSession(
-                    content=user_content,
-                    user_id=self.user_id,
-                    workspace_id=self.workspace_id,
-                    agent_id=agent_id,
-                    team_definition_id=team_definition_id,
-                ),
+            opened = await SessionService(db).open_for_message(
+                user_content,
+                self.user_id,
+                self.workspace_id,
+                agent_id=agent_id,
+                team_definition_id=team_definition_id,
+                routing=routing,
             )
-            target = replace(target, session_id=opened, new_session=True)
+            target = replace(target, session_id=opened.id, new_session=True)
         preview = await preview_message(db, target)
         assert target.session_id is not None and preview.session is not None
-        # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。读完即结束，不夹在写里。
+        # 准入前解析实际模型，缺配置通过普通 JSON 错误返回；注入客户端时不解析。
         if self.llm is None:
             await self._configure_agent(db, preview.session)
         # Hook 可能调用外部服务，完成后再写入用户发言。
@@ -312,34 +327,43 @@ class AgentRuntime:
         agent_type: AgentType | None,
         *,
         agent_id: UUID | None = None,
+        activation: ActivationLaunch,
     ) -> TeammateLaunch:
-        """队友一次激活的运行边界：按会话当前的 lead 配置解析，与 lead 回合继承给队友的规则一致。
-
-        工具名单取 lead 本回合的工具集（不按 Plan Mode 裁剪），作用域工具按成员规格继承。
-        agent_id 非空表示 Team 名单里的自建 Agent：规格由 Agent 运行配置构造（每次激活现读，
-        Agent 修改后下次激活生效，停用或删除时按激活失败收尾），
-        Skill 白名单取 Agent 绑定，作用域工具取 Agent 绑定再收窄到 lead 名单，与委派自建 Agent 一致。
-        """
+        """普通队友继承会话配置，单轮协作按实际轮次、成员绑定和只读范围准备。"""
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
         # 先解析作用域工具（MCP 走网络），再读库：网络往返不落在读事务里。
         resolved = await self._resolve_scope()
-        source = await read_teammate_source(db, session_id, self.workspace_id, agent_id)
-        await self._configure_agent(db, source.session, resolved)
+        source = await read_teammate_source(
+            db, session_id, self.workspace_id, agent_id, activation=activation,
+        )
+        if source.session.user_id != self.user_id:
+            raise AgentException.message("队友激活与会话用户不匹配", status_code=403)
+        coordinated = source.assignment is not None
+        await self._configure_agent(db, source.session, resolved, coordinated_team=coordinated)
+        if coordinated and self.configuration.context_id != source.context_id:
+            raise AgentException.message("成员所属业务上下文已变更", status_code=409)
         parent_names = self.configuration.tools.names
         grant = self.configuration.gateway.scoped
         if source.agent is not None:
             config = source.agent
             spec = build_teammate_spec(config)
+            if coordinated:
+                spec = configure_teammate_spec(spec, source, self.configuration.context_kind)
             allowed_skill_names = frozenset(config.skill_names)
             scoped: ScopedGrant | None = None
-            if grant is not None:
+            if grant is not None and not source.read_only:
                 scoped = grant.bound(config.tool_binding()).narrowed(parent_names)
         else:
             if agent_type is None:
                 raise AgentException.message("团队成员缺少子代理类型")
             spec = get_subagent_spec(agent_type)
             allowed_skill_names = self.configuration.allowed_skill_names
+            # 内置队友使用普通工作区工具，不能把主线的额外授权解释成同名工作区技能。
+            if allowed_skill_names is not None:
+                allowed_skill_names = allowed_skill_names.difference(
+                    self.configuration.builtin_skill_names
+                )
             scoped = spec.inherit_scoped(grant, parent_names)
         return TeammateLaunch(
             spec=spec,
@@ -422,8 +446,9 @@ class AgentRuntime:
             context_kind = await read_context_kind(db, session_id)
             if context_kind is not None:
                 context = get_context_kind(context_kind)
-                if context is not None and context.tools:
-                    decision_tools = decision_tools.with_tools(*context.tools)
+                if context is not None:
+                    scoped = context.tools_for(decision_tools.names)
+                    decision_tools = decision_tools.with_tools(*scoped)
         decision = DecisionInput(
             session_id=session_id,
             request_id=request_id,
@@ -473,10 +498,7 @@ class AgentRuntime:
 
         async def body(bus: RunStreamBus, db: AsyncSession) -> None:
             self.bind_execution(bus)
-            if launch.interaction:
-                await self._produce_interaction(db, launch.session_id, launch.turn_id)
-            else:
-                await self._produce(db, launch.session_id, launch.turn_id)
+            await self._produce(db, launch, bus)
 
         return await launch_turn_execution(
             turn_id=launch.turn_id,
@@ -497,7 +519,12 @@ class AgentRuntime:
         """准备阶段（§6.2 preparing）：按会话解析回合配置，配置与模型各是一次读取操作；作用域工具已在读之外解析好。"""
         calls = self.turn_calls(db, run, start.session.agent_id, resolved.policies)
         async with AsyncSessionLocal() as config_db:
-            await self._configure_agent(config_db, start.session, resolved, calls=calls)
+            coordinated = (
+                start.turn.origin == "user" and start.session.team_definition_id is not None
+            )
+            await self._configure_agent(
+                config_db, start.session, resolved, calls=calls, coordinated_team=coordinated
+            )
         return self.lead_execution(run, calls, db)
 
     def turn_calls(
@@ -545,17 +572,76 @@ class AgentRuntime:
         execution = await self._prepare_execution(db, start, resolved, run)
         return start, execution
 
-    async def _produce(self, db: AsyncSession, session_id: UUID, turn_id: UUID) -> None:
-        """准备执行体并运行完整回合；收尾由执行包装层负责。"""
-        start, execution = await self._begin(db, session_id, turn_id)
-        await execution.run_turn(start)
-
-    async def _produce_interaction(
-        self, db: AsyncSession, session_id: UUID, turn_id: UUID
+    async def _produce(
+        self, db: AsyncSession, launch: TurnLaunch, bus: RunStreamBus
     ) -> None:
-        """人工交互已决定的回合：接着执行挂起时那一批工具，再回到主循环（§11.3）。"""
-        start, execution = await self._begin(db, session_id, turn_id)
-        await execution.continue_interaction(start)
+        """按回合快照执行，业务工具和审批始终由当前上下文授权的主线处理。"""
+        start, execution = await self._begin(db, launch.session_id, launch.turn_id)
+        if self.configuration.context_id != launch.context_id:
+            raise AgentException.message("本轮业务上下文已变更，请重新发言", status_code=409)
+        if start.turn.origin == "user" and start.session.team_definition_id is not None:
+            roster = launch.delegated_team
+            if roster is None or roster.definition_id != start.session.team_definition_id:
+                raise AgentException.message("本轮团队名单快照无效", status_code=409)
+            # 首次委派前也可能挂起，恢复时始终按本轮冻结名单装配相同的工具边界。
+            execution.team = TeamTurn(
+                db,
+                start=start,
+                roster=roster,
+                configuration=self.configuration,
+                runtime=self.team_for(),
+                bus=bus,
+            )
+
+        async def run_workflow() -> bool:
+            report = await self.workflow_for().run_in_context(
+                db,
+                bus,
+                launch,
+                self.configuration.scoped,
+                context_kind=self.configuration.context_kind,
+            )
+            if report is None:
+                return False
+            await SessionService(db).attach_execution_report(
+                launch.turn_id, render_execution_report(report)
+            )
+            await commit_tool_batch(db)
+            return True
+
+        try:
+            if launch.interaction:
+                await execution.continue_interaction(start)
+            elif launch.workflow_id is not None:
+                await execution.run_turn(start, run_workflow)
+            else:
+                await execution.run_turn(start)
+        except TeamNeedsAttention as exc:
+            try:
+                await commit_tool_batch(db)
+            finally:
+                await stop_pending(db, launch.turn_id)
+            successor = await SessionService(db).abandon_turn(
+                launch.session_id, launch.turn_id, exc.parent_id
+            )
+            self._wake(successor)
+            error = ErrorInfo(
+                code="TURN_NEEDS_ATTENTION",
+                message=f"团队成员「{exc.member.name}」执行中断，结果未知，未自动重试",
+                fatal=True,
+            )
+            await bus.emit(StreamEvent.error_event(MAIN, launch.session_id, error))
+        except (asyncio.CancelledError, Exception) as exc:
+            if execution.team and execution.team.state.phase not in ("lead_only", "completed"):
+                # 业务失败保留已执行的工具账本。取消和数据库错误沿用执行包装层的回滚语义。
+                try:
+                    rollback = (asyncio.CancelledError, SQLAlchemyError, DatabaseTimeoutError)
+                    if not isinstance(exc, rollback):
+                        await commit_tool_batch(db)
+                finally:
+                    await stop_pending(db, launch.turn_id)
+            raise
+
 
 async def apply_user_prompt_hooks(session_id: UUID, user_content: str) -> str | None:
     """触发 UserPromptSubmit Hook，返回要随输入落库的附加上下文（多个 hook 的结果段间空一行）。

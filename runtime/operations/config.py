@@ -7,7 +7,9 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentDefinitionService, AgentRuntimeConfig, DelegateCatalogEntry
-from session.contexts import active_context
+from core.errors import AgentException
+from session.contexts import active_context, require_context_kind
+from session.service import SessionService, SessionView
 from team.service import TeamService
 
 
@@ -70,3 +72,31 @@ async def read_context_kind(db: AsyncSession, session_id: UUID) -> str | None:
     """读取会话当前激活的上下文类型，供请求路径校验上下文工具入参。"""
     context = await active_context(db, session_id) if session_id else None
     return context.kind if context is not None else None
+
+
+async def read_context_material(
+    db: AsyncSession,
+    session: SessionView,
+    kind_key: str | None,
+    context_id: UUID | None,
+    *,
+    turn_id: UUID | None,
+) -> str | None:
+    """实际请求校验本轮绑定。压缩预览没有进行中的轮次，按会话当前绑定读取。"""
+    if kind_key is None:
+        return None
+    kind = require_context_kind(kind_key)
+    if kind.prompt_material is None:
+        return None
+    service = SessionService(db)
+    if turn_id is None:
+        context = await service.require_active_context(
+            session.id, session.user_id, session.workspace_id,
+        )
+    else:
+        context = await service.require_turn_context(
+            session.id, turn_id, session.user_id, session.workspace_id, kind_key, lock=False,
+        )
+    if context.id != context_id or context.kind != kind_key:
+        raise AgentException.message("本轮会话上下文已变化，请重新发起请求", status_code=409)
+    return await kind.prompt_material(db, context, session.user_id, session.workspace_id)

@@ -18,6 +18,7 @@ from dataset.service import DatasetService
 from harness.app.ports import ModelCallError, ModelResolver, ResolvedModel
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
+from harness.domain.prompts.mapping_suggestions import FIELD_MAPPING_PROMPT, OBJECT_PAIRING_PROMPT
 from ontology import snapshot as snap
 from ontology.mapping_suggestions.candidates import (
     choose_primary_key_column,
@@ -753,13 +754,12 @@ class MappingSuggestionService:
                 model.resolved,
                 knowledge_examples,
             )
-            candidate = (
-                object_by_id.get(str(llm_output.pairing.object_type_id))
-                if llm_output.pairing
-                else None
-            )
-            if candidate is not None:
-                pairing_reason = llm_output.pairing.reason or "由模型从对象清单中选择"
+            pairing = llm_output.pairing
+            # skip 优先于矛盾的对象 ID。模型选中的有效候选仍需用户确认。
+            if pairing and pairing.verdict != "skip" and pairing.object_type_id is not None:
+                candidate = object_by_id.get(str(pairing.object_type_id))
+                if candidate is not None:
+                    pairing_reason = pairing.reason or "由模型从对象清单中选择"
 
         if candidate is None:
             return (
@@ -934,8 +934,7 @@ class MappingSuggestionService:
             return await resolved.client.complete_structured(
                 Context(
                     instruction=(
-                        "你负责把数据集字段映射到给定对象实体。只能返回输入清单中的对象 ID、字段名和属性名。"
-                        "字段类型不兼容时返回 skip。不要创建新的对象或属性。"
+                        OBJECT_PAIRING_PROMPT if candidate is None else FIELD_MAPPING_PROMPT
                     ),
                     messages=(
                         UserMessage(

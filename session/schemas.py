@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from artifact.constants import MAX_MESSAGE_ARTIFACTS
 from core.context_usage import ContextCapacitySource, ContextCategory, ContextPhase
+from harness.domain.collaboration import Collaboration
+from harness.domain.execution import ExecutionKind, ExecutionTarget
 from session.models import CLIENT_INPUT_ID_MAX_LENGTH
 
 
@@ -21,6 +23,16 @@ class ApplicationSelection(_StrictRequest):
     instance_id: str = Field(min_length=1, max_length=512)
 
 
+class ApplicationPreviewElement(_StrictRequest):
+    """开发预览中点选的页面元素，仅供定位源码。"""
+
+    model_config = ConfigDict(str_strip_whitespace=True, strict=True)
+
+    tag: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=120)
+    selector: str = Field(min_length=1, max_length=1024)
+
+
 class ApplicationPageContext(_StrictRequest):
     """绑定到单条发言的页面状态，限于定位对象和交互，业务数据另行鉴权读取。"""
 
@@ -31,6 +43,10 @@ class ApplicationPageContext(_StrictRequest):
     route: str = Field(min_length=1, max_length=2048)
     selected: list[ApplicationSelection] = Field(default_factory=list, max_length=100)
     filters: dict[str, JsonValue] = Field(default_factory=dict)
+    # 未选元素时保持原快照形状，重试历史发言仍能通过幂等校验。
+    preview_element: ApplicationPreviewElement | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def validate_size(self) -> ApplicationPageContext:
@@ -40,7 +56,20 @@ class ApplicationPageContext(_StrictRequest):
         return self
 
 
+class ExecutionTargetRequest(_StrictRequest):
+    """以类型和资源主键选择执行对象，名称只用于界面展示。"""
+
+    type: ExecutionKind
+    id: UUID
+
+
 class SessionSendMessageRequest(_StrictRequest):
+    execution_target: ExecutionTargetRequest | None = Field(
+        default=None, description="本次 @ 选择，仅对当前发言生效，不改变会话默认执行对象",
+    )
+    default_execution_target: ExecutionTargetRequest | None = Field(
+        default=None, description="创建会话时显式选择的默认对象，null 表示系统默认 Agent",
+    )
     session_id: UUID | None = Field(default=None, description="会话ID，不传则自动创建新会话")
     agent_id: UUID | None = Field(
         default=None,
@@ -52,7 +81,7 @@ class SessionSendMessageRequest(_StrictRequest):
     )
     team_definition_id: UUID | None = Field(
         default=None,
-        description="新会话选用的Team ID，与agent_id、workflow_id互斥，会话建立后不能切换",
+        description="新会话默认 Team ID，与 agent_id、workflow_id 互斥",
     )
     content: str = Field(description="用户消息")
     application_context: ApplicationPageContext | None = Field(
@@ -78,9 +107,15 @@ class SessionSendMessageRequest(_StrictRequest):
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] = "fast"
 
     @model_validator(mode="after")
-    def require_application_session(self) -> SessionSendMessageRequest:
-        if self.application_context and (self.session_id is None or self.workflow_id is not None):
-            raise ValueError("应用页面快照需要已绑定应用的主 Agent 会话")
+    def validate_send_options(self) -> SessionSendMessageRequest:
+        if self.application_context and self.session_id is None:
+            raise ValueError("应用页面快照需要已绑定应用的会话")
+        has_default = "default_execution_target" in self.model_fields_set
+        if has_default and self.session_id is not None:
+            raise ValueError("请通过会话设置修改已有会话的默认执行对象")
+        legacy = (self.agent_id, self.team_definition_id, self.workflow_id)
+        if (has_default or self.execution_target is not None) and any(legacy):
+            raise ValueError("执行对象不能与会话绑定 ID 同时提交")
         return self
 
     @model_validator(mode="before")
@@ -95,18 +130,21 @@ class SessionSendMessageRequest(_StrictRequest):
 
 
 class SessionRenameRequest(_StrictRequest):
+    default_execution_target: ExecutionTargetRequest | None = Field(
+        default=None, description="默认执行对象，显式传 null 切回系统默认 Agent",
+    )
     title: str | None = Field(default=None, min_length=1, max_length=200, description="会话新标题")
     model_provider_id: UUID | None = None
     thinking_effort: Literal["fast", "low", "medium", "high", "xhigh", "max"] | None = None
 
     @model_validator(mode="after")
     def validate_patch(self) -> SessionRenameRequest:
-        """PATCH 至少要改一项；model_provider_id 显式传 null 表示恢复默认，其余字段不接受 null。"""
+        """至少改一项。模型供应商和执行对象显式传 null 表示恢复默认。"""
         if not self.model_fields_set:
-            raise ValueError("请提供有效的会话标题或模型选项")
+            raise ValueError("请提供有效的会话设置")
         for name in ("title", "thinking_effort"):
             if name in self.model_fields_set and getattr(self, name) is None:
-                raise ValueError("请提供有效的会话标题或模型选项")
+                raise ValueError("请提供有效的会话设置")
         return self
 
 
@@ -128,14 +166,14 @@ class SessionResponse(BaseModel):
     system_prompt: str | None = Field(default=None, description="系统提示词")
     user_id: UUID | None = Field(default=None, description="创建用户ID")
     workspace_id: UUID | None = Field(default=None, description="所属工作区ID")
-    agent_id: UUID | None = Field(default=None, description="绑定的Agent ID")
+    agent_id: UUID | None = Field(default=None, description="会话默认自建 Agent ID")
     workflow_id: UUID | None = Field(
         default=None,
-        description="锁定的Workflow ID，空表示普通Agent会话",
+        description="会话默认 Workflow ID",
     )
     team_definition_id: UUID | None = Field(
         default=None,
-        description="选用的Team ID，空表示未绑定Team",
+        description="会话默认 Team ID",
     )
     visibility: str = Field(description="可见性")
     shared_with: list[UUID] = Field(default_factory=list, description="共享用户ID列表")
@@ -235,6 +273,9 @@ class UnknownToolCallResponse(BaseModel):
         default=None,
         description="子代理或Workflow成员发起的调用为它在事件里的 sub_run_id（run-{子运行ID}），lead 自己的调用为空",
     )
+    activation_id: UUID | None = Field(
+        default=None, description="Team 成员的激活 ID，其他调用为空",
+    )
 
 
 class TurnSummaryResponse(BaseModel):
@@ -245,13 +286,17 @@ class TurnSummaryResponse(BaseModel):
         description="轮次状态：queued / running / awaiting_interaction / completed / failed / interrupted / needs_attention"
     )
     started_message_id: UUID = Field(description="回合起始用户消息ID")
+    collaboration: Collaboration | None = Field(default=None, description="本轮协作与验收记录")
+    execution_target: ExecutionTarget | None = Field(
+        default=None, description="本回合实际执行对象，null 表示系统默认 Agent",
+    )
     created_at: datetime = Field(description="创建时间")
     duration_ms: int | None = Field(
         default=None,
         description="回合耗时毫秒，按 started_at 到 completed_at 的墙上时钟计算；未完成回合为空",
     )
     unknown_tool_calls: list[UnknownToolCallResponse] = Field(
-        default_factory=list, description="账本里结果未知的工具调用（含其下子代理、Workflow 成员的），按开始先后"
+        default_factory=list, description="结果未知的工具调用，含子代理、Workflow 和 Team 成员，按开始先后排列"
     )
 
 

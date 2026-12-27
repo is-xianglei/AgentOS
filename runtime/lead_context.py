@@ -2,7 +2,6 @@
 
 from collections.abc import Awaitable, Callable
 from datetime import date
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +13,7 @@ from harness.domain.context import Context
 from harness.domain.memory import MemoryRecall
 from harness.domain.roles.assistant import Assistant
 from runtime.turn_config import TurnConfiguration
+from session.contexts import get_context_kind
 from session.service import SessionView
 
 type ContextWindowEstimator = Callable[
@@ -27,25 +27,23 @@ def lead_role(
     *,
     skills_catalog: str,
     memory: MemoryRecall | None,
-    active_plan: str | None,
+    active_plan: str | None = None,
+    context_material: str | None = None,
 ) -> Assistant:
     """按会话绑定选择指令，再追加当前会话上下文的提示片段。"""
     session_prompt = session.system_prompt
     if configuration.agent_id is not None:
         session_prompt = configuration.agent_prompt
-    if configuration.context_prompt:
-        session_prompt = (
-            f"{session_prompt}\n\n{configuration.context_prompt}"
-            if session_prompt
-            else configuration.context_prompt
-        )
+    kind = get_context_kind(configuration.context_kind) if configuration.context_kind else None
     return Assistant(
-        cwd=str(Path.cwd()),
         today=date.today(),
         skills_catalog=skills_catalog,
         delegate_catalog=configuration.delegate_catalog,
         team_roster=configuration.team_roster,
         session_prompt=session_prompt,
+        context_prompt=configuration.context_prompt,
+        context_limits=kind.prompt_limits if kind else None,
+        context_material=context_material,
         memory=memory,
         plan_content=active_plan,
     )

@@ -12,13 +12,16 @@ skill.service 的读取操作与 skill.actions 的解析辅助(正文要按 YAML
 
 import posixpath
 import shlex
+from dataclasses import dataclass, replace
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 from core.config import settings
 from core.errors import AgentException
 from harness.adapters.tools.builtin.bash import reconcile_command, sandbox_error_text
+from harness.domain.roles.subagent import require_verification_call
 from harness.domain.sandbox import (
     CommandState,
     CommandView,
@@ -28,6 +31,7 @@ from harness.domain.sandbox import (
 )
 from harness.domain.tool import (
     ALL_PROFILES_AND_DELEGATE,
+    CONTEXT_LEADS,
     PydanticTool,
     Reconcilable,
     Reconciliation,
@@ -36,8 +40,10 @@ from harness.domain.tool import (
     ToolProfile,
     tool_policy,
 )
-from skill.actions import guess_mime, load_body, prepare_script
-from skill.service import read_skill_resource, read_skill_resources
+from session.contexts import require_context_kind
+from session.service import SessionService
+from skill.actions import guess_mime, load_builtin_skills, parse_skill_md, prepare_script
+from skill.service import SkillService
 
 # Skill 工具由已绑定 Skill 自动注入；不允许普通 Agent 伪造基础工具绑定。
 _SKILL_BINDABLE_PROFILES: frozenset[ToolProfile] = frozenset(
@@ -66,6 +72,33 @@ def _can_access_skill(name: str, ctx: ToolContext) -> bool:
     return ctx.allowed_skill_names is not None and name in ctx.allowed_skill_names
 
 
+@dataclass(frozen=True)
+class _SkillReadScope:
+    """由服务端装配，普通工具只查工作区。验收授权只读本轮平台包。"""
+
+    context_kind: str | None = None
+    verification_turn_id: UUID | None = None
+
+    async def reader(self, name: str, ctx: ToolContext) -> SkillService:
+        db = ctx.require_db()
+        if self.context_kind is None:
+            return SkillService(db)
+        names = require_context_kind(self.context_kind).builtin_skills
+        if self.verification_turn_id is None:
+            permitted = ctx.is_context_lead
+        else:
+            require_verification_call(ctx, self.verification_turn_id)
+            permitted = name in names
+        if not permitted or ctx.turn_id is None or ctx.user_id is None or ctx.workspace_id is None:
+            raise AgentException.message("当前身份无权使用本轮技能工具", status_code=403)
+        if name not in names:
+            return SkillService(db)
+        await SessionService(db).require_turn_context(
+            ctx.session_id, ctx.turn_id, ctx.user_id, ctx.workspace_id, self.context_kind, lock=False
+        )
+        return SkillService(db, builtin_skills=load_builtin_skills(names))
+
+
 # ---------------------------------------------------------------------------
 # SkillTool:加载正文
 # ---------------------------------------------------------------------------
@@ -89,35 +122,47 @@ class SkillTool(PydanticTool):
         replay=ReplayPolicy.SAFE,
     )
 
+    def __init__(self, scope: _SkillReadScope = _SkillReadScope()) -> None:
+        self.scope = scope
+
     async def run(self, args: SkillInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.name, ctx):
             return f"错误:skill '{args.name}' 不存在或已禁用。"
+        reader = await self.scope.reader(args.name, ctx)
         try:
-            db = ctx.require_db()
-            body = await load_body(db, ctx.workspace_id, args.name)
-            resources = await read_skill_resources(db, ctx.workspace_id, args.name)
+            content, resources = await reader.read_instructions(ctx.workspace_id, args.name)
+            body = parse_skill_md(content).body
         except AgentException as exc:
             # skill 不存在、已禁用等领域错误统一转可读文本(不抛)。
             return f"错误:{exc.message}"
 
+        entry = f'<skill name="{args.name}">\n{body}\n</skill>'
+        visible = ctx.allowed_tool_names
+        if ctx.round_tool_names is not None:
+            visible = ctx.round_tool_names if visible is None else visible & ctx.round_tool_names
+        can_read = visible is None or "SkillResource" in visible
+        can_run = args.name not in reader.builtin_skills and (
+            visible is None or "SkillRun" in visible
+        )
+        if not can_read and not can_run:
+            return entry
         lines = [
             f"- {r.relative_path} ({guess_mime(r.relative_path)}, {_human_size(r.size)})"
             for r in resources
         ]
         resource_block = "\n".join(lines) if lines else "(无附属资源)"
+        resource_hint = "以下资源可用 SkillResource 工具按 relative_path 读取:\n" if can_read else "\n"
         script_hint = ""
-        if ctx.allowed_tool_names is None or "SkillRun" in ctx.allowed_tool_names:
+        if can_run:
             script_hint = (
-                "脚本(scripts/)可读取查看;如需运行,使用 SkillRun 工具"
+                "如需运行 scripts/ 下的脚本，使用 SkillRun 工具"
                 "(在会话沙箱里执行,受执行期限与输出上限约束)。\n"
             )
         return (
-            f'<skill name="{args.name}">\n'
-            f"{body}\n"
-            f"</skill>\n"
+            f"{entry}\n"
             f'<skill_resources base="{args.name}">\n'
             f"此 skill 的相对路径以 {args.name}/ 为基准。"
-            f"以下资源可用 SkillResource 工具按 relative_path 读取:\n"
+            f"{resource_hint}"
             f"{resource_block}\n"
             f"{script_hint}"
             f"</skill_resources>"
@@ -134,7 +179,7 @@ class SkillResourceInput(BaseModel):
 
 class SkillResourceTool(PydanticTool):
     name = "SkillResource"
-    description = "读取指定 skill 的某个资源文件(references/scripts/assets),返回其内容。"
+    description = "按 Skill 返回的资源清单和相对路径读取单个文件。"
     input_model = SkillResourceInput
     policy = tool_policy(
         "SkillResource",
@@ -145,15 +190,16 @@ class SkillResourceTool(PydanticTool):
         replay=ReplayPolicy.SAFE,
     )
 
+    def __init__(self, scope: _SkillReadScope = _SkillReadScope()) -> None:
+        self.scope = scope
+
     async def run(self, args: SkillResourceInput, ctx: ToolContext) -> str:
         if ctx.workspace_id is None or not _can_access_skill(args.skill_name, ctx):
             return f"错误:skill '{args.skill_name}' 不存在或已禁用。"
+        reader = await self.scope.reader(args.skill_name, ctx)
         try:
-            resource = await read_skill_resource(
-                ctx.require_db(),
-                ctx.workspace_id,
-                args.skill_name,
-                args.relative_path,
+            resource = await reader.read_resource(
+                ctx.workspace_id, args.skill_name, args.relative_path
             )
         except AgentException as exc:
             return f"错误:{exc.message}"
@@ -164,6 +210,18 @@ class SkillResourceTool(PydanticTool):
             f"[二进制资源 {resource.relative_path},{guess_mime(resource.relative_path)},"
             f"{resource.size} 字节,暂不支持内联展示]"
         )
+
+
+def context_skill_tools(
+    context_kind: str, *, verification_turn_id: UUID | None = None,
+) -> tuple[SkillTool, SkillResourceTool]:
+    """将同一可信范围同时用于技能正文和附属资源。"""
+    scope = _SkillReadScope(context_kind, verification_turn_id)
+    readers = SkillTool(scope), SkillResourceTool(scope)
+    profiles = CONTEXT_LEADS if verification_turn_id is None else frozenset({"subagent"})
+    for tool in readers:
+        tool.policy = replace(tool.policy, bindable_profiles=frozenset(), callable_profiles=profiles)
+    return readers
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +254,21 @@ class SkillRunTool(PydanticTool, Reconcilable):
         replay=ReplayPolicy.RECONCILE,
     )
 
+    def __init__(self, *, readonly_skills: tuple[str, ...] = ()) -> None:
+        self.readonly_skills = readonly_skills
+
+    def _require_runnable(self, name: str) -> None:
+        if name in self.readonly_skills:
+            raise AgentException.message("平台内置技能只读，不能运行同名工作区脚本", status_code=403)
+
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        normalized = super().normalize_arguments(arguments)
+        self._require_runnable(normalized["skill_name"])
+        return normalized
+
     async def run(self, args: SkillRunInput, ctx: ToolContext) -> str:
+        # 恢复调用和 Hook 改写后，也要按最终名称核对脚本来源。
+        self._require_runnable(args.skill_name)
         if ctx.workspace_id is None or not _can_access_skill(args.skill_name, ctx):
             return f"错误:skill '{args.skill_name}' 不存在或已禁用。"
         try:
@@ -220,16 +292,16 @@ class SkillRunTool(PydanticTool, Reconcilable):
             )
         except SandboxError as exc:
             return sandbox_error_text(exc)
-        return render_skill_result(view)
+        return render_skill_result(view, ctx)
 
     async def reconcile(self, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
         return await reconcile_command(ctx)
 
 
-def render_skill_result(view: CommandView) -> str:
+def render_skill_result(view: CommandView, ctx: ToolContext | None = None) -> str:
     """脚本结果：执行状态、省略说明与两个流；超窗转后台时给后台说明。"""
     if not view.state.terminal:
-        return render_backgrounded(view)
+        return render_backgrounded(view, ctx)
     if view.state is CommandState.TIMED_OUT:
         status = "超时被终止"
     elif view.state is CommandState.EXITED:

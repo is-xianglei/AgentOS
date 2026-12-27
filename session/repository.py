@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import Select, case, cast, desc, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.selectable import ScalarSelect
 
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord
@@ -416,8 +417,23 @@ class SessionRepository:
             )
             .order_by(SessionContextRecord.created_at.desc(), SessionContextRecord.id.desc())
             .limit(1)
-            .with_for_update()
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
         )
+        return (await self.db.scalars(stmt)).first()
+
+    async def get_context_by_id(
+        self, session_id: UUID, context_id: UUID, *, lock: bool
+    ) -> SessionContextRecord | None:
+        """按会话和 ID 读取未关闭的上下文，恢复画布时另加行锁。"""
+        stmt = select(SessionContextRecord).where(
+            SessionContextRecord.session_id == session_id,
+            SessionContextRecord.id == context_id,
+            SessionContextRecord.is_deleted.is_(False),
+            SessionContextRecord.status != "closed",
+        )
+        if lock:
+            stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
     async def list_active_contexts_for_update(
@@ -431,7 +447,9 @@ class SessionRepository:
                 SessionContextRecord.status == "active",
                 SessionContextRecord.is_deleted.is_(False),
             )
-            .with_for_update()
+            # 只改状态与工作态。NO KEY UPDATE 不阻塞轮次写入 context_id 时的外键检查。
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
         )
         return list(await self.db.scalars(stmt))
 
@@ -521,11 +539,12 @@ class SessionRepository:
         self,
         session_id: UUID,
         *,
+        context_id: UUID | None,
         through_message_id: UUID,
         required_message_ids: tuple[UUID, UUID],
         limit: int,
     ) -> list[SessionMessage]:
-        """读取提取窗口，并固定保留当前 Turn 的起止消息。"""
+        """仅从相同绑定的轮次取提取窗口，起止消息也必须满足该范围。"""
         # 起止消息可能是同一条，按去重后的数量占用名额。
         required_count = len(set(required_message_ids))
         if limit < required_count:
@@ -534,27 +553,65 @@ class SessionRepository:
         # 必选消息之外的名额留给水位之前最近的消息。
         remaining = limit - required_count
         through_sequence = self._message_sequence(session_id, through_message_id)
-        recent_stmt = (
+        # 历史消息可能没有轮次，无法证明其归属时不用于提取。
+        window = (
             select(SessionMessage)
+            .join(SessionTurnRecord, SessionTurnRecord.id == SessionMessage.turn_id)
             .where(
                 SessionMessage.session_id == session_id,
                 SessionMessage.sequence <= through_sequence,
-                SessionMessage.id.not_in(required_message_ids),
+                SessionTurnRecord.session_id == session_id,
+                SessionTurnRecord.context_id == context_id,
             )
+        )
+        recent_stmt = (
+            window.where(SessionMessage.id.not_in(required_message_ids))
             .order_by(SessionMessage.sequence.desc())
             .limit(remaining)
         )
-        required_stmt = select(SessionMessage).where(
-            SessionMessage.session_id == session_id,
-            SessionMessage.id.in_(required_message_ids),
-            SessionMessage.sequence <= through_sequence,
-        )
+        required_stmt = window.where(SessionMessage.id.in_(required_message_ids))
         recent: list[SessionMessage] = []
         if remaining > 0:
             recent = list(await self.db.scalars(recent_stmt))
         required = list(await self.db.scalars(required_stmt))
 
         return sorted(recent + required, key=lambda message: message.sequence)
+
+    async def extraction_user_inputs(
+        self,
+        session_id: UUID,
+        user_id: UUID,
+        message_ids: tuple[UUID, ...],
+    ) -> dict[UUID, tuple[str, ...]]:
+        """仅投影与提取窗口内消息、轮次及会话归属一致的已消费发言。"""
+        if not message_ids:
+            return {}
+        # 一条 user 消息可能合并多条发言和通知，按输入序号保留原文及每条发言的边界。
+        stmt = (
+            select(SessionMessage.id, SessionInputRecord.content)
+            .select_from(SessionInputRecord)
+            .join(SessionMessage, SessionMessage.id == SessionInputRecord.consumed_message_id)
+            .join(SessionTurnRecord, SessionTurnRecord.id == SessionMessage.turn_id)
+            .join(SessionRecord, SessionRecord.id == SessionTurnRecord.session_id)
+            .where(
+                SessionInputRecord.consumed_message_id.in_(message_ids),
+                SessionInputRecord.consumed_turn_id == SessionTurnRecord.id,
+                SessionInputRecord.consumed_at.is_not(None),
+                SessionInputRecord.session_id == session_id,
+                SessionInputRecord.user_id == user_id,
+                SessionMessage.session_id == session_id,
+                SessionMessage.role == "user",
+                SessionTurnRecord.user_id == user_id,
+                SessionTurnRecord.workspace_id == SessionRecord.workspace_id,
+                SessionRecord.id == session_id,
+                SessionRecord.user_id == user_id,
+            )
+            .order_by(SessionInputRecord.sequence)
+        )
+        grouped: dict[UUID, list[str]] = {}
+        for message_id, content in await self.db.execute(stmt):
+            grouped.setdefault(message_id, []).append(content)
+        return {message_id: tuple(texts) for message_id, texts in grouped.items()}
 
     async def bind_message_to_turn(
         self,
@@ -574,6 +631,7 @@ class SessionRepository:
         origin: str,
         *,
         predecessor_id: UUID | None = None,
+        execution_target: dict[str, Any] | None = None,
     ) -> SessionTurnRecord:
         """建待认领的轮次（queued，阶段 queued）；同会话已有活跃轮次时撞写者槽索引，flush 时抛 IntegrityError。"""
         # 回合归属执行时的 active 上下文；切换上下文后历史回合仍指向旧上下文。
@@ -582,6 +640,7 @@ class SessionRepository:
         context = await active_context(self.db, session.id)
         turn = SessionTurnRecord(
             predecessor_id=predecessor_id,
+            execution_target=execution_target,
             session_id=session.id,
             user_id=session.user_id,
             workspace_id=session.workspace_id,
@@ -698,6 +757,27 @@ class SessionRepository:
         )
         return list(await self.db.scalars(stmt))
 
+    async def previous_user_task(
+        self, session_id: UUID, turn_id: UUID,
+    ) -> SessionTurnRecord | None:
+        """只跳过自动轮次和进度问答，普通 Agent 任务也界定了上次任务的边界。"""
+        current = aliased(SessionTurnRecord)
+        stmt = (
+            select(SessionTurnRecord)
+            .join(current, current.session_id == SessionTurnRecord.session_id)
+            .where(
+                current.id == turn_id,
+                current.session_id == session_id,
+                SessionTurnRecord.sequence < current.sequence,
+                SessionTurnRecord.context_id.is_not_distinct_from(current.context_id),
+                SessionTurnRecord.origin == "user",
+                SessionTurnRecord.collaboration["phase"].as_string().is_distinct_from("lead_only"),
+            )
+            .order_by(SessionTurnRecord.sequence.desc())
+            .limit(1)
+        )
+        return await self.db.scalar(stmt)
+
     # ---- lead 回合的执行状态 ----
 
     async def set_turn_phase(
@@ -790,6 +870,7 @@ class SessionRepository:
         additional_context: str | None = None,
         client_input_id: str | None = None,
         application_context: dict[str, Any] | None = None,
+        execution_target: dict[str, Any] | None = None,
     ) -> SessionInputRecord:
         record = SessionInputRecord(
             session_id=session_id,
@@ -799,6 +880,7 @@ class SessionRepository:
             additional_context=additional_context,
             client_input_id=client_input_id,
             application_context=application_context,
+            execution_target=execution_target,
         )
         self.db.add(record)
         await self.db.flush()

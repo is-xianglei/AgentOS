@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from core.errors import AgentException
 from harness.adapters.tools.builtin.bash import sandbox_error_text
+from harness.adapters.tools.builtin.glob import WORKSPACE_SEARCH
 from harness.domain.sandbox import SandboxError
 from harness.domain.tool import (
     ALL_PROFILES,
@@ -20,30 +21,33 @@ from harness.domain.tool import (
 )
 
 # 沙箱里执行的搜索程序：参数是一个 JSON（路径、模式、选项）；输出一行 JSON。须兼容 Python 3.8。
-GREP_PROGRAM = """
-import json, re, sys
-from pathlib import Path
+GREP_PROGRAM = WORKSPACE_SEARCH + """
 args = json.loads(sys.argv[1])
 def done(payload):
-    print(json.dumps(payload))
+    sys.stdout.write(json.dumps(payload))
     sys.exit(0)
-base = Path(args["path"]).resolve()
-if not base.exists():
-    done({"error": "路径不存在: %s" % base})
 flags = 0 if args["case_sensitive"] else re.IGNORECASE
 try:
     pattern = re.compile(args["pattern"], flags)
 except re.error as exc:
     done({"error": "无效的正则表达式: %s" % exc})
-if base.is_file():
-    files = [base]
+if len(sys.argv) == 3:
+    files = workspace_files(sys.argv[2], args["path"], args["glob_pattern"], True)
 else:
-    files = [p for p in base.glob(args["glob_pattern"]) if p.is_file()]
+    base = Path(args["path"]).resolve()
+    if not base.exists():
+        done({"error": "路径不存在: %s" % base})
+    if base.is_file():
+        files = [(base, None)]
+    else:
+        files = ((p, None) for p in base.glob(args["glob_pattern"]) if p.is_file())
 limit, context_lines = args["max_results"], args["context_lines"]
 results = []
-for file_path in files:
+for file_path, data in files:
     try:
-        lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if data is None:
+            data = file_path.read_bytes()
+        lines = data.decode("utf-8", errors="ignore").splitlines()
     except OSError:
         continue
     for index, line in enumerate(lines):
@@ -100,11 +104,11 @@ class GrepTool(PydanticTool):
             "context_lines": args.context_lines,
         }
         try:
-            result = await ctx.require_sandbox().run_short(
+            result = await ctx.require_disk().run_short(
                 ["python3", "-c", GREP_PROGRAM, json.dumps(request)]
             )
         except SandboxError as exc:
-            return sandbox_error_text(exc)
+            return sandbox_error_text(exc, ctx)
         if result.exit_code != 0:
             raise AgentException.message(f"Grep 搜索失败: {result.stderr.strip()[:500]}")
         payload = json.loads(result.stdout.strip().splitlines()[-1])

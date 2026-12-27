@@ -72,7 +72,7 @@ class MemoryRecallRunner:
         冻结时锁定轮次并复用已冻结结果，提交之后子代理可在自己的会话里继承。
         """
         async with AsyncSessionLocal() as db:
-            existing = await read_frozen_memory(db, workspace_id, user_id, turn_id, None)
+            existing = await read_frozen_memory(db, workspace_id, user_id, turn_id, session_id)
             if existing is not None:
                 return existing
             if not MemoryRolloutService.recall_enabled(user_id):
@@ -122,7 +122,9 @@ class MemoryRecallRunner:
         )
         return frozen.memory
 
-    async def get_frozen_context(self, db: AsyncSession,
+    async def get_frozen_context(
+        self,
+        db: AsyncSession,
         workspace_id: UUID,
         user_id: UUID,
         turn_id: UUID,

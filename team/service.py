@@ -5,7 +5,7 @@
 不会互相错过：投递在成员没有活跃激活时建 queued 激活，终态在锁内检查未读决定是否建后继激活（§8.3）。
 加锁顺序固定为「激活行（围栏）→ 成员行」；投递只锁成员行、不锁激活行，与之不成环。
 本服务使用调用方提供的 AsyncSession，不提交；任务快照与唤醒提示随返回值交回。
-发给 lead 的消息经会话域的入队握手：有活跃回合由它处理，没有则建 queued 回合。
+普通邮件发给 lead 时经会话域入队。协作邮件只交给所属回合，不另建自动回合。
 """
 
 import logging
@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.errors import AgentException
 from core.events import BusEvent, subagent_run_key
 from core.wake import WakeHint
+from harness.domain.collaboration import Assignment, Collaboration, MailboxEntry, report_excerpt
 from harness.domain.messages import ToolResult, UserMessage, dangling_tool_calls
 from harness.domain.prompts.runs import INTERRUPTED_TOOL_RESULT
 from harness.domain.prompts.team import render_mail
@@ -46,6 +47,9 @@ from team.schemas import (
 )
 from team.subagent_run_repository import SubAgentRunRepository
 from tools.service import ToolService
+
+if TYPE_CHECKING:
+    from team_definition.service import TeamLaunchRoster
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +95,8 @@ class ParentCallState:
     report: str | None
     member_name: str
     unsafe_effects: bool
+    # 只核对最近一次运行的工具回执，不能沿用同一父调用早先尝试的证据。
+    subagent_run_id: UUID | None = None
 
 
 async def read_parent_call(db: AsyncSession, key: ToolCallKey) -> ParentCallState | None:
@@ -108,6 +114,7 @@ class CycleOutcome(StrEnum):
     IDLE = "idle"
     SHUTDOWN = "shutdown"
     HANDOVER = "handover"
+    FAILED = "failed"
 
 
 class RosterEntry(Protocol):
@@ -133,6 +140,46 @@ class ActivationLaunch:
     member_name: str
     agent_type: str | None
     agent_id: UUID | None = None
+    turn_id: UUID | None = None
+    assignment_id: UUID | None = None
+    read_only: bool = False
+
+
+@dataclass(frozen=True)
+class MailboxScope:
+    """从负责人轮次或成员激活解析的投递范围，工具参数不能指定。"""
+
+    turn_id: UUID
+    scope_turn_id: UUID | None
+    progress: Collaboration
+    sender_id: UUID | None = None
+    activation_id: UUID | None = None
+    assignment_id: UUID | None = None
+
+    def assignment(self, name: str) -> Assignment:
+        for item in self.progress.members:
+            if item.name == name and item.task and item.status != "idle":
+                return item
+        raise AgentException.message("收发成员不在本轮分工中", status_code=409)
+
+
+@dataclass(frozen=True)
+class MailboxRun:
+    """负责人只根据激活状态监督执行，交付正文须另行收信。"""
+
+    activation_id: UUID
+    assignment_id: str
+    status: str
+
+
+@dataclass(frozen=True)
+class AssignmentReceipt:
+    """按分工和实际激活核对的邮箱回执。"""
+
+    status: str
+    report: str | None
+    attempts: int
+    unsafe_effects: bool
 
 
 @dataclass(frozen=True)
@@ -221,6 +268,28 @@ def render_team_mail(mail: TeamMessageRecord) -> str:
     return render_mail(mail.sender, mail.message_type, mail.content, request_id)
 
 
+def _formal_activations(
+    messages: Sequence[TeamMessageRecord], runs: Sequence[TeamActivationRecord],
+) -> dict[UUID, TeamMessageRecord]:
+    """沿周期交接追溯最初的分工信。追加询问没有分工信，不能替代验收材料。"""
+    assignments = {
+        mail.activation_id: mail for mail in messages
+        if mail.message_type == "assignment" and mail.sender == LEAD_NAME and mail.activation_id
+    }
+    formal: dict[UUID, TeamMessageRecord] = {}
+    for run in runs:
+        mail = assignments.get(run.id)
+        if run.predecessor_id is not None:
+            mail = formal.get(run.predecessor_id)
+        if (
+            mail is not None and mail.assignment_id == run.assignment_id
+            and mail.recipient_member_id == run.member_id and mail.session_id == run.session_id
+            and mail.turn_id == run.turn_id
+        ):
+            formal[run.id] = mail
+    return formal
+
+
 class TeamService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -229,9 +298,13 @@ class TeamService:
 
     # ----- 只读查询 -----
 
-    async def list_members(self, session_id: UUID) -> list[TeamMemberRecord]:
-        await SessionService(self.db).get_required(session_id)
-        return await self.repo.list_members(session_id)
+    async def list_members(
+        self, session_id: UUID, *, call: ToolCallKey | None = None,
+    ) -> list[TeamMemberRecord]:
+        scope = await self._mailbox_scope(session_id, call)
+        return await self.repo.list_members(
+            session_id, scope_turn_id=scope.scope_turn_id if scope else None,
+        )
 
     async def list_members_for_user(
         self,
@@ -262,9 +335,24 @@ class TeamService:
             )
         return responses
 
-    async def list_messages(self, session_id: UUID) -> list[TeamMessageRecord]:
-        await SessionService(self.db).get_required(session_id)
-        return await self.repo.list_messages(session_id)
+    async def list_messages(
+        self, session_id: UUID, *, call: ToolCallKey | None = None,
+    ) -> list[TeamMessageRecord]:
+        scope = await self._mailbox_scope(session_id, call)
+        return await self.repo.list_messages(session_id, turn_id=scope.turn_id if scope else None)
+
+    async def previous_collaboration(
+        self, session_id: UUID, turn_id: UUID,
+    ) -> Collaboration | None:
+        """负责人可以在首次分工前查阅前次实绩，不能据此进入常驻收件箱。"""
+        sessions = SessionService(self.db)
+        turn = await sessions.get_turn_required(turn_id)
+        if (
+            turn.session_id != session_id or turn.origin != "user" or turn.status != "running"
+            or (turn.execution_target or {}).get("type") != "team"
+        ):
+            raise AgentException.message("仅当前团队的负责人可以查看上次分工", status_code=403)
+        return await sessions.previous_collaboration(session_id, turn_id)
 
     async def list_messages_for_user(
         self,
@@ -277,7 +365,8 @@ class TeamService:
             user_id,
             workspace_id,
         )
-        return await self.repo.list_messages(session_id)
+        # 用户可回看本会话历次协作的消息。按名字收件及成员使用的工具只看当前名单。
+        return await self.repo.list_messages(session_id, include_archived=True)
 
     async def require_read_access(self, session_id: UUID, user_id: UUID, workspace_id: UUID) -> None:
         """会话读取权限，团队通知流订阅前校验。"""
@@ -420,6 +509,39 @@ class TeamService:
         )
         return member, Delivery(messages=(message,), wake=await self._wake_member(member))
 
+    async def require_idle_for_switch(self, session_id: UUID) -> None:
+        """切换会话默认执行者前锁定空闲成员，直至会话变更提交。"""
+        if not await self.repo.lock_idle_roster(session_id):
+            raise AgentException.message(
+                "团队成员正在工作或等待执行，请稍后再切换",
+                status_code=409,
+                error_code="team_busy",
+            )
+
+    async def replace_roster(
+        self, session_id: UUID, roster: TeamLaunchRoster | None, creator_id: str,
+    ) -> None:
+        """调用方已锁定空闲会话。切换名单时重新分配成员 ID，保留会话任务和历次协作记录。"""
+        await self.require_idle_for_switch(session_id)
+        if await self.repo.get_team(session_id) is not None:
+            sandboxes = SandboxService(self.db)
+            pending = await sandboxes.notices_for_team_switch(session_id)
+            for name, notices in pending.items():
+                member = await self.repo.get_member(session_id, name)
+                if member is None:
+                    raise AgentException.message("后台命令的原团队成员不存在", status_code=409)
+                rows = [_user_row(notice.content) for notice in notices]
+                await self.repo.add_member_messages(member, None, rows)
+                await sandboxes.consume_notices([notice.command_id for notice in notices], None)
+            await self.repo.archive_roster(session_id)
+        if roster is not None:
+            await self.seed_roster(
+                session_id,
+                team_name=roster.name,
+                members=roster.members,
+                creator_id=creator_id,
+            )
+
     async def seed_roster(
         self,
         session_id: UUID,
@@ -428,10 +550,10 @@ class TeamService:
         members: Sequence[RosterEntry],
         creator_id: str | None,
     ) -> TeamRecord:
-        """新建 Team 会话时预建运行时团队与名单成员，与建会话同一事务，提交由调用方负责。
+        """新建或切换 Team 时预建运行时团队与名单成员，提交由调用方负责。
 
-        成员带 agent_id、没有子代理类型与初始任务，也没有激活（派生为 idle）；lead 用 SendMessage 分派后才激活。
-        会话刚由同一事务建出，不再复查存在性。
+        名单用于冻结后续用户轮次的分工，本身不会产生邮箱激活或向成员发送任务。
+        调用方已创建或锁住会话，不再复查存在性。
         """
         # teams.team_name 是 String(120)，Team 定义名最长 128，超出部分截掉，只作展示。
         team = await self.repo.create_team(
@@ -454,6 +576,24 @@ class TeamService:
         members = await self.repo.list_members(session_id)
         return [member for member in members if member.agent_id is not None]
 
+    async def roster_snapshot(
+        self, session_id: UUID, definition_id: UUID,
+    ) -> TeamLaunchRoster | None:
+        """只读会话预建的名单，成员关联失效时整份作废，不能静默减员或换成新定义。"""
+        from team_definition.service import TeamLaunchRoster, TeamRosterMember
+
+        team = await self.repo.get_team(session_id)
+        if team is None:
+            return None
+        snapshot: list[TeamRosterMember] = []
+        for member in await self.repo.list_members(session_id):
+            if member.agent_id is None or member.team_id != team.id:
+                return None
+            snapshot.append(TeamRosterMember(member.name, member.role, member.agent_id))
+        if not snapshot:
+            return None
+        return TeamLaunchRoster(definition_id, team.team_name, tuple(snapshot))
+
     def _validate_member_input(self, name: str, role: str, prompt: str) -> None:
         if not name.strip():
             raise AgentException.message("成员名称不能为空")
@@ -464,7 +604,14 @@ class TeamService:
         if not prompt.strip():
             raise AgentException.message("成员初始任务不能为空")
 
-    async def _wake_member(self, member: TeamMemberRecord) -> tuple[WakeHint, ...]:
+    async def _wake_member(
+        self,
+        member: TeamMemberRecord,
+        *,
+        turn_id: UUID | None = None,
+        assignment_id: UUID | None = None,
+        read_only: bool = False,
+    ) -> tuple[WakeHint, ...]:
         """未关停且没有活跃激活的成员建 queued 激活（随之派生为 working），返回它的唤醒提示；调用方持成员行锁。
 
         与激活终态在同一把成员行锁上串行：终态先提交时这里看得到激活已结束、自己建；
@@ -472,7 +619,9 @@ class TeamService:
         """
         if member.lifecycle == "shutdown" or await self.repo.get_active_activation(member.id) is not None:
             return ()
-        activation_id = await self.repo.insert_queued_activation(member)
+        activation_id = await self.repo.insert_queued_activation(
+            member, turn_id=turn_id, assignment_id=assignment_id, read_only=read_only,
+        )
         return (WakeHint("activation", activation_id),)
 
     async def wake_member_for_notice(self, session_id: UUID, name: str) -> tuple[WakeHint, ...]:
@@ -487,6 +636,232 @@ class TeamService:
 
     # ----- 投递 -----
 
+    async def _mailbox_scope(
+        self, session_id: UUID, call: ToolCallKey | None, *, lock: bool = False,
+    ) -> MailboxScope | None:
+        """工具只信任网关注入的执行身份。普通激活不能读取单轮邮箱，反之亦然。"""
+        sessions = SessionService(self.db)
+        if call is None:
+            await sessions.get_required(session_id)
+            return None
+        turn_id = call.run_id
+        activation = None
+        if call.caller_key != LEAD_NAME:
+            activation = await self.repo.get_activation(call.run_id)
+            if (
+                activation is None or activation.session_id != session_id
+                or activation.status != "running"
+            ):
+                raise AgentException.message("团队通信的激活已失效", status_code=409)
+            member = await self.repo.get_member_by_id(activation.member_id)
+            if member is None or call.caller_key != ToolCaller.teammate(call.run_id, member.name).caller_key:
+                raise AgentException.message("无权使用该成员的邮箱", status_code=403)
+            if activation.turn_id is None:
+                return None
+            turn_id = activation.turn_id
+        context = await sessions.mailbox_context(session_id, turn_id, lock=lock)
+        if context is None:
+            if activation is not None:
+                raise AgentException.message("本轮分工已失效", status_code=409)
+            return None
+        progress, temporary = context
+        scope_id = turn_id if temporary else None
+        if activation is None:
+            return MailboxScope(turn_id, scope_id, progress)
+        scope = MailboxScope(
+            turn_id, scope_id, progress, member.id, activation.id, activation.assignment_id,
+        )
+        item = scope.assignment(member.name)
+        if (
+            member.scope_turn_id != scope_id or member.agent_id != item.agent_id
+            or member.role != item.role or str(activation.assignment_id) != item.assignment_id
+        ):
+            raise AgentException.message("激活与本轮团队分工不匹配", status_code=409)
+        return scope
+
+    async def require_activation_scope(self, launch: ActivationLaunch) -> MailboxScope | None:
+        """启动参数仅用于定位，执行前按数据库中的激活、成员和本轮分工复核。"""
+        active = await self.repo.get_activation(launch.activation_id)
+        if (
+            active is None or active.status != "running"
+            or active.session_id != launch.session_id or active.member_id != launch.member_id
+            or active.turn_id != launch.turn_id or active.assignment_id != launch.assignment_id
+            or active.read_only != launch.read_only
+        ):
+            raise AgentException.message("团队成员激活与启动参数不匹配", status_code=409)
+        member = await self.repo.get_member_by_id(launch.member_id)
+        if (
+            member is None or member.session_id != launch.session_id
+            or member.name != launch.member_name or member.agent_id != launch.agent_id
+            or member.lifecycle != "active"
+        ):
+            raise AgentException.message("团队成员身份已变化", status_code=409)
+        if active.turn_id is None:
+            return None
+        actor = ToolCaller.teammate(launch.activation_id, member.name)
+        return await self._mailbox_scope(launch.session_id, actor.key("activation"))
+
+    async def assign_members(
+        self,
+        session_id: UUID,
+        turn_id: UUID,
+        assignments: Sequence[tuple[Assignment, UserMessage]],
+        *,
+        read_only: bool,
+        retry_failed: bool = False,
+    ) -> None:
+        """同一轮次锁内核对名单和任务，整批投递。任一收件人忙碌时不留下部分分工。"""
+        sessions = SessionService(self.db)
+        context = await sessions.mailbox_context(session_id, turn_id, lock=True)
+        if context is None:
+            raise AgentException.message("该轮次未选择团队", status_code=409)
+        progress, temporary = context
+        scope = MailboxScope(turn_id, turn_id if temporary else None, progress)
+        receipts = await self.assignment_receipts(turn_id)
+        seen = set()
+        for task, _ in assignments:
+            current = scope.assignment(task.name)
+            if (
+                current.assignment_id != task.assignment_id or current.agent_id != task.agent_id
+                or current.role != task.role or current.stage != task.stage
+                or current.task != task.task or current.acceptance != task.acceptance
+                or current.status not in ("pending", "failed", "running")
+                or (task.stage == "review" and progress.phase != "reviewing")
+                or (task.stage == "work" and progress.phase != "working")
+            ):
+                raise AgentException.message("团队分工已变化，无法投递", status_code=409)
+            prior = receipts.get(task.assignment_id)
+            if task.assignment_id in seen or (prior and (
+                not retry_failed or prior.status != "failed" or prior.attempts >= 2
+                or prior.unsafe_effects
+            )):
+                raise AgentException.message("该分工已投递，不能重复派发", status_code=409)
+            seen.add(task.assignment_id)
+        async with self.db.begin_nested():
+            members = await self.repo.list_members(session_id, scope_turn_id=scope.scope_turn_id)
+            if temporary and not members:
+                for item in progress.members:
+                    member = await self.repo.create_member(
+                        session_id, None, name=item.name, role=item.role, agent_type=None,
+                        agent_id=item.agent_id, prompt=None, scope_turn_id=turn_id,
+                    )
+                    members.append(member)
+            roster = {(m.name, m.role, m.agent_id) for m in members}
+            expected = {(m.name, m.role, m.agent_id) for m in progress.members}
+            if roster != expected or len(members) != len(expected):
+                raise AgentException.message("邮箱成员与本轮冻结的团队名单不匹配", status_code=409)
+            for task, question in assignments:
+                await self._deliver(
+                    session_id, LEAD_NAME, task.name, task.task, "assignment",
+                    team_session=True, scope=scope, question=question,
+                    read_only=read_only or task.stage == "review",
+                )
+
+    async def mailbox_progress(self, turn_id: UUID) -> tuple[MailboxEntry, ...]:
+        """进度卡和历史只用投递元数据，不把正文带到 SSE。"""
+        messages = await self.repo.list_turn_mail(turn_id, include_payload=False)
+        if not messages:
+            return ()
+        formal = _formal_activations(messages, await self.repo.list_turn_activations(turn_id))
+        return tuple(
+            MailboxEntry(
+                id=mail.id, sender=mail.sender, recipient=mail.recipient,
+                message_type=mail.message_type, read=mail.read_at is not None,
+                assignment_id=mail.assignment_id, activation_id=mail.activation_id,
+                follow_up=(
+                    mail.message_type in ("idle_notification", "assignment_failed")
+                    and mail.activation_id not in formal
+                ),
+            )
+            for mail in messages
+        )
+
+    async def activation_turn_ids(
+        self, session_id: UUID, turn_ids: Sequence[UUID],
+    ) -> dict[UUID, UUID]:
+        """将协作激活的独立工具账本关联回所属轮次，含交接、重试和追问。"""
+        if not turn_ids:
+            return {}
+        return await self.repo.activation_turn_ids(session_id, turn_ids)
+
+    async def active_mailbox_runs(self, turn_id: UUID) -> tuple[MailboxRun, ...]:
+        """包括队友相互投递及周期交接产生的后继激活。"""
+        runs = await self.repo.list_turn_activations(turn_id, active_only=True)
+        return tuple(MailboxRun(run.id, str(run.assignment_id), run.status) for run in runs)
+
+    async def assignment_receipts(self, turn_id: UUID) -> dict[str, AssignmentReceipt]:
+        """只认正式分工及其后继激活的回信。追问、普通消息或空答复不能替代交付。"""
+        runs = await self.repo.list_turn_activations(turn_id)
+        if not runs:
+            return {}
+        attempts: dict[str, int] = {}
+        messages = await self.repo.list_turn_mail(turn_id, include_payload=False)
+        formal = _formal_activations(messages, runs)
+        for mail in messages:
+            if mail.message_type == "assignment" and mail.activation_id:
+                key = str(mail.assignment_id)
+                attempts[key] = attempts.get(key, 0) + 1
+        replies = await self.repo.list_turn_mail(turn_id, recipient=LEAD_NAME)
+        by_activation = {
+            mail.activation_id: mail for mail in replies if mail.message_type == "idle_notification"
+        }
+        receipts: dict[str, AssignmentReceipt] = {}
+        attempts_by_task: dict[str, list[TeamActivationRecord]] = {}
+        for run in runs:
+            if run.id not in formal:
+                continue
+            key = str(run.assignment_id)
+            attempts_by_task.setdefault(key, []).append(run)
+            report = None
+            status = run.status
+            mail = by_activation.get(run.id)
+            if (
+                mail is not None and status == "completed" and formal[run.id].read_at is not None
+                and mail.session_id == run.session_id and mail.sender_member_id == run.member_id
+                and mail.assignment_id == run.assignment_id
+            ):
+                body = (mail.private_payload or {}).get("content")
+                if isinstance(body, str) and body.strip():
+                    report = body
+            if status not in ACTIVATION_ACTIVE_STATUSES:
+                status = "succeeded" if report else "failed"
+            receipts[key] = AssignmentReceipt(status, report, attempts[key], False)
+
+        # 后继激活可能在前驱已写入业务数据后失败，重试前需核实整个分工的工具账本。
+        tools = ToolService(self.db)
+        for key, receipt in receipts.items():
+            if receipt.status != "failed":
+                continue
+            for run in attempts_by_task[key]:
+                member = await self.repo.get_member_by_id(run.member_id)
+                if member is None or run.status == "needs_attention":
+                    unsafe = True
+                else:
+                    caller = ToolCaller.teammate(run.id, member.name)
+                    unsafe = bool(await tools.callers_with_unsafe_effects(run.id, [caller.caller_key]))
+                if unsafe:
+                    receipts[key] = AssignmentReceipt("failed", None, receipt.attempts, True)
+                    break
+        return receipts
+
+    async def claim_turn_replies(self, turn_id: UUID) -> tuple[tuple[str, str], ...]:
+        """正式回信与交付摘要同时确认。追问和成员留言单列，不能改变原补丁或审查结论。"""
+        routes = await self.repo.list_turn_mail(turn_id, include_payload=False)
+        formal = _formal_activations(routes, await self.repo.list_turn_activations(turn_id))
+        messages = await self.repo.list_turn_mail(turn_id, recipient=LEAD_NAME, unread_only=True)
+        notes = []
+        for mail in messages:
+            if mail.message_type in ("message", "plan_approval_response") or (
+                mail.message_type == "idle_notification" and mail.activation_id not in formal
+            ):
+                body = (mail.private_payload or {}).get("content")
+                if isinstance(body, str):
+                    notes.append((mail.sender, body))
+            elif mail.message_type == "assignment_failed" and mail.activation_id not in formal:
+                notes.append((mail.sender, "本次追问未能取得有效回复"))
+        await self.repo.mark_read(messages)
+        return tuple(notes)
+
     async def send(
         self,
         session_id: UUID,
@@ -497,6 +872,7 @@ class TeamService:
         message_type: str,
         request_id: UUID | None = None,
         approve: bool | None = None,
+        call: ToolCallKey | None = None,
     ) -> Delivery:
         """团队工具的统一发送入口：普通消息、广播、计划批复、关停请求与关停回应。"""
         session = await SessionService(self.db).get_required(session_id)
@@ -505,14 +881,25 @@ class TeamService:
             raise AgentException.message("消息类型无效", {"message_type": message_type})
         if not content.strip():
             raise AgentException.message("消息内容不能为空")
-        await self._ensure_sender(session_id, sender)
+        scope = None
+        if call is not None:
+            scope = await self._mailbox_scope(session_id, call, lock=True)
+            expected = LEAD_NAME if sender == LEAD_NAME else ToolCaller.teammate(
+                call.run_id, sender,
+            ).caller_key
+            if call.caller_key != expected:
+                raise AgentException.message("团队消息发送方身份不匹配", status_code=403)
+        if scope is None:
+            await self._ensure_sender(session_id, sender)
+        elif message_type in ("shutdown_request", "shutdown_response"):
+            raise AgentException.message("单轮分工不能更改常驻队友的关停状态")
         if recipient == BROADCAST_RECIPIENT:
             if message_type != "message":
                 raise AgentException.message(
                     "广播只支持普通消息，握手类消息请发给单个成员",
                     {"message_type": message_type},
                 )
-            return await self._broadcast(session_id, sender, content)
+            return await self._broadcast(session_id, sender, content, scope=scope)
         if recipient == sender:
             raise AgentException.message("不能给自己发消息")
         if message_type == "shutdown_request":
@@ -524,17 +911,34 @@ class TeamService:
                 session_id, sender, recipient, content, request_id, approve
             )
         message, wake = await self._deliver(
-            session_id, sender, recipient, content, message_type, team_session=team_session
+            session_id, sender, recipient, content, message_type, team_session=team_session,
+            scope=scope,
         )
         return Delivery(messages=(message,), wake=wake)
 
-    async def notify_lead(self, session_id: UUID, sender: str, content: str) -> tuple[WakeHint, ...]:
-        """队友转空闲或失败时系统给 lead 发通知并入队（§8.3）；返回建出的 lead 回合的唤醒提示。"""
+    async def notify_lead(
+        self,
+        session_id: UUID,
+        sender: str,
+        content: str,
+        *,
+        activation: TeamActivationRecord | None = None,
+    ) -> tuple[WakeHint, ...]:
+        """单轮回信交给正在等候的负责人，普通队友仍走自动回合入队握手。"""
+        if activation is not None and activation.turn_id is not None:
+            success = activation.status == "completed" and bool(content.strip())
+            payload = {"content": UserMessage(content).text} if success else None
+            await self.repo.add_message(
+                session_id, sender=sender, recipient=LEAD_NAME,
+                content="已提交本轮交付" if success else "本次任务未能交付",
+                message_type="idle_notification" if success else "assignment_failed",
+                turn_id=activation.turn_id, sender_member_id=activation.member_id,
+                assignment_id=activation.assignment_id, activation_id=activation.id,
+                private_payload=payload,
+            )
+            return ()
         await self.repo.add_message(
-            session_id,
-            sender=sender,
-            recipient=LEAD_NAME,
-            content=content,
+            session_id, sender=sender, recipient=LEAD_NAME, content=content,
             message_type="idle_notification",
         )
         return await SessionService(self.db).ensure_lead_turn(session_id)
@@ -549,57 +953,100 @@ class TeamService:
         request_id: UUID | None = None,
         *,
         team_session: bool = False,
+        scope: MailboxScope | None = None,
+        question: UserMessage | None = None,
+        read_only: bool = True,
     ) -> tuple[TeamMessageRecord, tuple[WakeHint, ...]]:
-        """锁收件人成员行后写入，收件人空闲且可唤醒时建待认领的激活；与激活终态互斥，不会错过唤醒。
-
-        已关停的收件人拒收；Team 会话没有 TeamSpawn，lead 发普通消息即让名单成员复活（回到 active 并激活）。
-        收件人是 lead 时写入后走入队握手（§8.3）：lead 有活跃回合由它认领，没有则建 queued 回合。
-        """
+        """锁住收件成员后建激活和邮件。单轮邮件由本轮负责人在提交后唤醒，不能开启新回合。"""
         wake: tuple[WakeHint, ...] = ()
+        turn_id = scope.turn_id if scope else None
+        activation_id = scope.activation_id if scope else None
+        assignment_id = scope.assignment_id if scope else None
+        member = None
         if recipient != LEAD_NAME:
-            member = await self.repo.lock_member(session_id, recipient)
+            member = await self.repo.lock_member(
+                session_id, recipient, scope_turn_id=scope.scope_turn_id if scope else None,
+            )
             if member is None:
                 raise AgentException.message("接收方不存在", {"recipient": recipient})
             if member.lifecycle == "shutdown":
                 if not team_session:
-                    raise AgentException.message(
-                        "接收方已关停，如需继续请用 TeamSpawn 重新派生",
-                        {"recipient": recipient},
-                    )
-                if sender != LEAD_NAME or message_type != "message":
-                    raise AgentException.message(
-                        "接收方已关停，只有 lead 发普通消息才能让它重新开工",
-                        {"recipient": recipient},
-                    )
+                    raise AgentException.message("接收方已关停，请由负责人重新分派任务")
+                if sender != LEAD_NAME or message_type not in ("message", "assignment"):
+                    raise AgentException.message("只有负责人发消息才能让已关停的成员重新开工")
                 member.lifecycle = "active"
                 member.autonomous_cycles = 0
-            # 自主周期用尽的队友只被 lead 唤醒，队友之间的消息留在收件箱里等它下次工作时处理；
-            # 正在工作的收件人由当前激活在轮次边界或周期收尾时认领这条消息。
-            wakeable = (
-                sender == LEAD_NAME or member.autonomous_cycles < TEAMMATE_MAX_AUTONOMOUS_CYCLES
-            )
-            if wakeable:
+            wakeable = sender == LEAD_NAME or member.autonomous_cycles < TEAMMATE_MAX_AUTONOMOUS_CYCLES
+            if scope is not None:
+                item = scope.assignment(recipient)
+                assignment_id = UUID(item.assignment_id)
+                if item.role != member.role or item.agent_id != member.agent_id:
+                    raise AgentException.message("收件成员与本轮分工不匹配", status_code=409)
+                active = await self.repo.get_active_activation(member.id)
+                if active is not None:
+                    if active.turn_id != turn_id or active.assignment_id != assignment_id:
+                        raise AgentException.message("成员正在处理其他邮件，请稍后重试", status_code=409)
+                    if message_type == "assignment":
+                        raise AgentException.message("该分工已投递", status_code=409)
+                    activation_id = active.id
+                else:
+                    # 追加询问只允许已交付成员只读答复，不能提前唤醒审查员或重放失败任务。
+                    if message_type != "assignment":
+                        delivered = await self.assignment_receipts(scope.turn_id)
+                        receipt = delivered.get(item.assignment_id)
+                        if not wakeable or receipt is None or receipt.status != "succeeded":
+                            raise AgentException.message("该成员当前不能接收追加询问", status_code=409)
+                    hints = await self._wake_member(
+                        member, turn_id=turn_id, assignment_id=assignment_id, read_only=read_only,
+                    )
+                    if not hints:
+                        raise AgentException.message("协作成员当前无法唤醒", status_code=409)
+                    activation_id = hints[0].run_id
+            elif wakeable:
                 wake = await self._wake_member(member)
+        private_payload = None
+        if scope is not None:
+            if question is not None:
+                private_payload = {"content": question.to_content()}
+            else:
+                private_payload = {"content": UserMessage(content).text}
+                content = "本轮协作留言"
         message = await self.repo.add_message(
-            session_id,
-            sender=sender,
-            recipient=recipient,
-            content=content,
-            message_type=message_type,
-            request_id=request_id,
+            session_id, sender=sender, recipient=recipient, content=content,
+            message_type=message_type, request_id=request_id, turn_id=turn_id,
+            sender_member_id=scope.sender_id if scope else None,
+            recipient_member_id=member.id if member else None,
+            activation_id=activation_id, assignment_id=assignment_id,
+            private_payload=private_payload,
         )
-        if recipient == LEAD_NAME:
+        if recipient == LEAD_NAME and scope is None:
             wake = await SessionService(self.db).ensure_lead_turn(session_id)
         return message, wake
 
-    async def _broadcast(self, session_id: UUID, sender: str, content: str) -> Delivery:
-        """发给除发送方与已关停成员外的全体队友。"""
+    async def _broadcast(
+        self, session_id: UUID, sender: str, content: str, *, scope: MailboxScope | None = None,
+    ) -> Delivery:
+        """本轮广播只发给已经派发的成员，独立审查员在收到正式分工前不会提前启动。"""
         delivered: list[TeamMessageRecord] = []
         wake: list[WakeHint] = []
-        for member in await self.repo.list_members(session_id):
+        recipients = await self.repo.list_members(
+            session_id, scope_turn_id=scope.scope_turn_id if scope else None,
+        )
+        eligible = set()
+        if scope:
+            receipts = await self.assignment_receipts(scope.turn_id)
+            for item in scope.progress.members:
+                receipt = receipts.get(item.assignment_id)
+                if receipt and receipt.status in ("running", "queued", "succeeded"):
+                    eligible.add(item.name)
+        for member in recipients:
             if member.name == sender or member.lifecycle == "shutdown":
                 continue
-            message, woken = await self._deliver(session_id, sender, member.name, content, "broadcast")
+            if scope and member.name not in eligible:
+                continue
+            message, woken = await self._deliver(
+                session_id, sender, member.name, content, "broadcast", scope=scope,
+            )
             delivered.append(message)
             wake.extend(woken)
         return Delivery(messages=tuple(delivered), wake=tuple(wake))
@@ -711,6 +1158,8 @@ class TeamService:
             raise AgentException.message(
                 "激活所属的团队成员不存在", {"activation_id": str(activation.id)}
             )
+        if activation.turn_id is not None and member.agent_id is None:
+            raise AgentException.message("团队成员绑定的 Agent 已不可用", status_code=409)
         activation.status = "running"
         activation.phase = "preparing"
         await self.db.flush()
@@ -724,6 +1173,9 @@ class TeamService:
             member_name=member.name,
             agent_type=agent_type,
             agent_id=member.agent_id,
+            turn_id=activation.turn_id,
+            assignment_id=activation.assignment_id,
+            read_only=activation.read_only,
         )
 
     # ----- 激活：执行中的数据库操作 -----
@@ -734,9 +1186,10 @@ class TeamService:
         activation = await self.repo.get_activation(activation_id)
         if member is None or activation is None or activation.member_id != member_id:
             raise AgentException.message("要激活的团队成员不存在", {"member_id": member_id})
+        history = await self.repo.list_member_message_bodies(member_id, turn_id=activation.turn_id)
         return ActivationState(
             member=_member_view(member),
-            history=tuple(await self.repo.list_member_message_bodies(member_id)),
+            history=tuple(history),
             phase=activation.phase,
         )
 
@@ -746,6 +1199,24 @@ class TeamService:
         if state is None:
             return None
         return derive_member_status(*state)
+
+    async def _inbox_activations(self, activation: TeamActivationRecord) -> tuple[UUID, ...] | None:
+        """只有周期交接可以接续前驱未读。重试和追问各自从新激活收件。"""
+        if activation.turn_id is None:
+            return None
+        ids = [activation.id]
+        predecessor_id = activation.predecessor_id
+        while predecessor_id:
+            previous = await self.repo.get_activation(predecessor_id)
+            if (
+                not previous or previous.id in ids or previous.turn_id != activation.turn_id
+                or previous.member_id != activation.member_id
+                or previous.assignment_id != activation.assignment_id
+            ):
+                raise AgentException.message("团队成员激活的前驱记录无效", status_code=409)
+            ids.append(previous.id)
+            predecessor_id = previous.predecessor_id
+        return tuple(ids)
 
     async def begin_round(
         self,
@@ -760,23 +1231,53 @@ class TeamService:
         INBOX_CLAIM_LIMIT 条、INBOX_CLAIM_MAX_CHARS 字，超出的留给下一个边界；一经认领即在历史里，
         失败、取消、崩溃都不重投递。收到 lead 的消息时自主周期计数清零。认领任务的行锁只持续这一次写（F3）。
         """
+        activation = await self.repo.get_activation_for_update(activation_id)
+        if not activation or activation.member_id != member_id or activation.status != "running":
+            raise AgentException.message("该成员激活已失效", status_code=409)
         member = await self.repo.lock_member_by_id(member_id)
         if member is None:
             raise AgentException.message("团队成员不存在", {"member_id": member_id})
+        turn_id = activation.turn_id
         rows: list[tuple[str, Any]] = []
-        if not await self.repo.has_member_messages(member.id):
+        first = not await self.repo.has_member_messages(member.id, turn_id=turn_id)
+        if first:
             rows.append(_user_row(identity))
-            if (member.prompt or "").strip():
+            if turn_id is None and (member.prompt or "").strip():
                 rows.append(_user_row(member.prompt or ""))
         mails = await self.repo.claim_unread(
             member.session_id,
             member.name,
             limit=INBOX_CLAIM_LIMIT,
             max_chars=INBOX_CLAIM_MAX_CHARS,
+            turn_id=turn_id,
+            recipient_member_id=member.id if turn_id else None,
+            assignment_id=activation.assignment_id,
+            activation_ids=await self._inbox_activations(activation),
         )
+        if turn_id and first and not any(mail.message_type == "assignment" for mail in mails):
+            raise AgentException.message("未找到本轮分工邮件，不能启动成员", status_code=409)
         if any(mail.sender == LEAD_NAME for mail in mails):
             member.autonomous_cycles = 0
-        rows.extend(_user_row(render_team_mail(mail)) for mail in mails)
+        for mail in mails:
+            if turn_id is None:
+                rows.append(_user_row(render_team_mail(mail)))
+                continue
+            payload = (mail.private_payload or {}).get("content")
+            body = UserMessage.from_content(payload)
+            text = render_mail(mail.sender, mail.message_type, body.text, None)
+            rows.append(("user", UserMessage(text, body.artifacts).to_content()))
+        events: list[BusEvent] = []
+        if turn_id is None:
+            # 单轮任务只接收本分工的邮件，不代领常驻成员的任务和后台通知。
+            events = await self._collect_resident_work(member, rows)
+        await self.repo.add_member_messages(member, activation_id, rows)
+        await self.repo.set_activation_phase(activation_id, "model")
+        await self.db.flush()
+        return RoundStart(rows=tuple(rows), task_events=tuple(events))
+
+    async def _collect_resident_work(
+        self, member: TeamMemberRecord, rows: list[tuple[str, Any]],
+    ) -> list[BusEvent]:
         # 该队友发起的后台命令的完成通知，与收件一起入史（docs/sandbox-design.md 9.2 节）。
         sandboxes = SandboxService(self.db)
         notices = await sandboxes.lock_notices(
@@ -794,10 +1295,7 @@ class TeamService:
                 rows.append(
                     _user_row(f"[认领任务 #{task.id}] {task.subject}\n{task.description or ''}")
                 )
-        await self.repo.add_member_messages(member, activation_id, rows)
-        await self.repo.set_activation_phase(activation_id, "model")
-        await self.db.flush()
-        return RoundStart(rows=tuple(rows), task_events=tuple(events))
+        return events
 
     async def append_history(
         self,
@@ -811,6 +1309,9 @@ class TeamService:
         stream_offset: int | None = None,
     ) -> None:
         """往成员历史追加一步（assistant 消息或工具结果），phase 非空时同一次写推进阶段。"""
+        activation = await self.repo.get_activation_for_update(activation_id)
+        if not activation or activation.member_id != member_id or activation.status != "running":
+            raise AgentException.message("该成员激活已失效", status_code=409)
         member = await self.repo.get_member_by_id(member_id)
         if member is None:
             raise AgentException.message("团队成员不存在", {"member_id": member_id})
@@ -850,26 +1351,33 @@ class TeamService:
         （成员随之派生为空闲）并给 lead 发带最终答复的空闲通知。投递持同一把锁，锁后再看未读，不会出现「消息已到、
         成员却停在空闲」。
         """
+        activation = await self.repo.get_activation_for_update(activation_id)
+        if activation is None or activation.member_id != member_id:
+            raise AgentException.message("激活与团队成员不匹配", status_code=409)
         member = await self.repo.lock_member_by_id(member_id)
         if member is None:
             raise AgentException.message("团队成员不存在", {"member_id": member_id})
         successor = await self.repo.get_successor_activation_id(activation_id)
         if successor is not None:
-            return CycleEnd(CycleOutcome.HANDOVER, (WakeHint("activation", successor),))
+            hints = () if activation.turn_id else (WakeHint("activation", successor),)
+            return CycleEnd(CycleOutcome.HANDOVER, hints)
+        if activation.status != "running":
+            raise AgentException.message("该成员激活已结束", status_code=409)
         member.autonomous_cycles += 1
         if member.lifecycle == "shutdown":
             await self._finish(activation_id, "completed", "completed")
             return CycleEnd(CycleOutcome.SHUTDOWN)
         exhausted = member.autonomous_cycles >= TEAMMATE_MAX_AUTONOMOUS_CYCLES
-        pending = await self.repo.has_unread(member.session_id, member.name, sender=LEAD_NAME) or (
-            not exhausted
-            and (
-                await self.repo.has_unread(member.session_id, member.name)
-                or await SandboxService(self.db).has_pending_notice(
-                    member.session_id, f"{TEAMMATE_RECIPIENT_PREFIX}{member.name}"
-                )
-            )
+        pending = await self.repo.has_unread(
+            member.session_id, member.name, sender=LEAD_NAME if exhausted else None,
+            turn_id=activation.turn_id, assignment_id=activation.assignment_id,
+            recipient_member_id=member.id if activation.turn_id else None,
+            activation_ids=await self._inbox_activations(activation),
         )
+        if not pending and not exhausted and activation.turn_id is None:
+            pending = await SandboxService(self.db).has_pending_notice(
+                member.session_id, f"{TEAMMATE_RECIPIENT_PREFIX}{member.name}"
+            )
         if pending and not last_cycle:
             # 阶段回到周期边界：在下一个轮次边界之前续跑，从新周期开始，不再重复本周期的收尾。
             await self.repo.set_activation_phase(activation_id, "preparing")
@@ -878,10 +1386,19 @@ class TeamService:
         if pending:
             await self._finish(activation_id, "completed", "completed")
             successor = await self.repo.insert_queued_activation(
-                member, predecessor_id=activation_id
+                member, predecessor_id=activation_id, turn_id=activation.turn_id,
+                assignment_id=activation.assignment_id, read_only=activation.read_only,
             )
-            return CycleEnd(CycleOutcome.HANDOVER, (WakeHint("activation", successor),))
-        await self._finish(activation_id, "completed", "completed")
+            hints = () if activation.turn_id else (WakeHint("activation", successor),)
+            return CycleEnd(CycleOutcome.HANDOVER, hints)
+        if activation.turn_id and not report.strip():
+            await self._finish(activation_id, "failed", "failed", error="成员未返回有效交付")
+        else:
+            await self._finish(activation_id, "completed", "completed")
+        if activation.turn_id:
+            await self.notify_lead(member.session_id, member.name, report, activation=activation)
+            outcome = CycleOutcome.IDLE if activation.status == "completed" else CycleOutcome.FAILED
+            return CycleEnd(outcome)
         notice = report.strip() or "(没有文字答复)"
         if exhausted:
             notice = (
@@ -889,6 +1406,28 @@ class TeamService:
                 "队友之间的消息不再唤醒它，等待 lead 指示。"
             )
         return CycleEnd(CycleOutcome.IDLE, await self.notify_lead(member.session_id, member.name, notice))
+
+    async def stop_activation(
+        self, activation_id: UUID, *, cancelled: bool,
+    ) -> tuple[WakeHint, ...]:
+        """回收未启动、执行异常或取消的激活。重复收尾不产生第二封回信。"""
+        activation = await self.repo.get_activation_for_update(activation_id)
+        if activation is None or activation.status not in ACTIVATION_ACTIVE_STATUSES:
+            return ()
+        member = await self.repo.lock_member_by_id(activation.member_id)
+        if member is None:
+            await self._finish(activation_id, "failed", "failed", error="团队成员已失效")
+            return ()
+        notice = "团队成员执行已停止" if cancelled else "团队成员未能完成本次执行"
+        return await self._fail(
+            member, activation_id, status="interrupted" if cancelled else "failed",
+            end_reason="user_cancelled" if cancelled else "failed", error=notice, notice=notice,
+        )
+
+    async def interrupt_turn_activations(self, turn_id: UUID) -> None:
+        """回合终结时一并回收尚未派发的协作激活，不更改普通队友和别轮的状态。"""
+        for run in await self.active_mailbox_runs(turn_id):
+            await self.stop_activation(run.activation_id, cancelled=True)
 
     async def fail_activation(
         self, member_id: UUID, activation_id: UUID, error: str
@@ -898,6 +1437,11 @@ class TeamService:
         已认领的收件与任务不回滚（认领即入史），下次激活接着历史。抛错的工具调用已由执行体写了
         失败结果，其后的调用确定没有执行。
         """
+        activation = await self.repo.get_activation_for_update(activation_id)
+        if activation is None or activation.status not in ACTIVATION_ACTIVE_STATUSES:
+            return ()
+        if activation.member_id != member_id:
+            raise AgentException.message("激活与团队成员不匹配", status_code=409)
         member = await self.repo.lock_member_by_id(member_id)
         if member is None:
             raise AgentException.message("团队成员不存在", {"member_id": member_id})
@@ -921,6 +1465,11 @@ class TeamService:
 
         这个调用配对「结果未知」，同一条 assistant 消息里其后的调用配对「未执行」。
         """
+        activation = await self.repo.get_activation_for_update(activation_id)
+        if activation is None or activation.status not in ACTIVATION_ACTIVE_STATUSES:
+            return ()
+        if activation.member_id != member_id:
+            raise AgentException.message("激活与团队成员不匹配", status_code=409)
         member = await self.repo.lock_member_by_id(member_id)
         if member is None:
             raise AgentException.message("团队成员不存在", {"member_id": member_id})
@@ -948,19 +1497,28 @@ class TeamService:
         notice: str,
         uncertain_tool_use_id: str | None = None,
     ) -> tuple[WakeHint, ...]:
-        await self._pair_dangling_calls(member, activation_id, uncertain_tool_use_id)
+        activation = await self.repo.get_activation(activation_id)
+        if activation is None or activation.status not in ACTIVATION_ACTIVE_STATUSES:
+            return ()
+        if activation.status == "running":
+            await self._pair_dangling_calls(member, activation, uncertain_tool_use_id)
+        if activation.turn_id is not None:
+            error = "本轮成员执行未完成"
         await self._finish(activation_id, status, end_reason, error=error)
-        return await self.notify_lead(member.session_id, member.name, notice)
+        return await self.notify_lead(
+            member.session_id, member.name, notice, activation=activation,
+        )
 
     async def _pair_dangling_calls(
         self,
         member: TeamMemberRecord,
-        activation_id: UUID,
+        activation: TeamActivationRecord,
         uncertain_tool_use_id: str | None,
     ) -> None:
         """终态补齐历史末尾悬空的 tool_use（I8）：结果未知的（uncertain 那个、账本里仍在执行中的）记「结果未知」，
         还没轮到执行的记「未执行」；本次激活账本里执行中的记录改 unknown（结果未知、未自动重试）。"""
-        history = await self.repo.list_member_message_bodies(member.id)
+        activation_id = activation.id
+        history = await self.repo.list_member_message_bodies(member.id, turn_id=activation.turn_id)
         rows = [{"role": role, "content": content} for role, content in history]
         _, dangling = dangling_tool_calls(rows)
         caller = ToolCaller.teammate(activation_id, member.name)
@@ -1009,6 +1567,27 @@ class TeamService:
         await self.db.flush()
 
     # ----- 子代理运行记录 -----
+
+    async def workflow_member_history(
+        self, session_id: UUID, turn_ids: Sequence[UUID],
+    ) -> dict[UUID, tuple[Assignment, ...]]:
+        """按 Workflow 成员步骤归并历次尝试，只展示最后一次结果。"""
+        grouped: dict[UUID, dict[str, Assignment]] = {}
+        for row in await self.run_repo.list_workflow_runs(session_id, turn_ids):
+            if not row.run_id or not row.tool_use_id or not row.agent_id:
+                continue
+            items = grouped.setdefault(row.run_id, {})
+            previous = items.get(row.tool_use_id)
+            items[row.tool_use_id] = Assignment(
+                assignment_id=row.tool_use_id,
+                agent_id=row.agent_id,
+                name=row.agent_name,
+                role="工作流成员",
+                status=row.status,
+                report=report_excerpt(row.report),
+                attempts=previous.attempts + 1 if previous else 1,
+            )
+        return {key: tuple(value.values()) for key, value in grouped.items()}
 
     async def list_subagent_runs_for_user(
         self,
@@ -1111,6 +1690,7 @@ class TeamService:
                 report=run.report if run.status == "succeeded" else None,
                 member_name=run.member_name,
                 unsafe_effects=any(key in unsafe for key in callers[tool_use_id]),
+                subagent_run_id=run.id,
             )
         return states
 

@@ -1,4 +1,4 @@
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -9,14 +9,18 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from artifact.service import ArtifactService, ArtifactView
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.config import settings
 from core.context_usage import restore_context_window
 from core.errors import AgentException
-from core.events import BusEvent, subagent_run_key
+from core.events import BusEvent, RuntimeEvent, subagent_run_key
 from core.wake import WakeHint
 from database.integrity import violated_constraint
 from department.service import DepartmentService
 from group.service import GroupService
+from harness.domain.collaboration import Collaboration
+from harness.domain.execution import ExecutionRouting, ExecutionTarget
 from harness.domain.messages import (
     ArtifactReference,
     ToolResult,
@@ -34,7 +38,9 @@ from harness.domain.tool import ToolCaller
 from sandbox.schemas import CommandNotice
 from sandbox.service import LEAD_RECIPIENT, SandboxService
 from session.models import (
+    APPLICATION_DEVELOPMENT_KIND,
     APPLICATION_RUNTIME_KIND,
+    APPLICATION_TARGET_KIND,
     CLIENT_INPUT_INDEX,
     DEFAULT_SESSION_TITLE,
     TURN_ACTIVE_STATUSES,
@@ -52,6 +58,7 @@ from session.schemas import (
     PendingInputResponse,
     SessionMessageResponse,
     SessionResponse,
+    SessionSendMessageRequest,
     SessionShareRequest,
     SessionShareResponse,
     TurnSummaryResponse,
@@ -62,6 +69,7 @@ from workspace.service import WorkspaceService
 
 if TYPE_CHECKING:
     from team.service import LeadMail
+    from team_definition.service import TeamLaunchRoster
 
 # 每个轮次边界（或建回合时）至多认领的输入条数与正文字数（§8.2）：保护性上限，超出的留给下一个边界。
 INPUT_CLAIM_LIMIT = 20
@@ -159,6 +167,22 @@ class SessionView:
     thinking_effort: str
     extra: dict[str, Any] | None
     system_prompt: str | None
+    temporary: bool = False
+
+    def with_execution(self, target: ExecutionTarget | None, *, temporary: bool) -> SessionView:
+        """切换本轮执行身份，沿用会话的业务上下文和显式选择的模型。"""
+        provider_id = self.model_provider_id
+        # Workflow 的自动选型只适用于编排，不能替代临时 Agent 或业务主线的模型。
+        if self.workflow_id is not None and not (self.extra or {}).get("model_provider_override"):
+            provider_id = None
+        return replace(
+            self,
+            agent_id=target.id if target and target.type == "agent" else None,
+            workflow_id=target.id if target and target.type == "workflow" else None,
+            team_definition_id=target.id if target and target.type == "team" else None,
+            model_provider_id=provider_id,
+            temporary=temporary,
+        )
 
 
 @dataclass(frozen=True)
@@ -198,6 +222,8 @@ class ApplicationInputView:
     source_input_id: str
     content: str
     page: ApplicationPageContext | None
+    # 仅正式会话固定发布版，缺少页面时仍可按本轮绑定核对本体清单。
+    production_version_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -250,6 +276,7 @@ class TurnView:
     status: str
     origin: str
     started_message_id: UUID
+    collaboration: Collaboration | None = None
 
 
 @dataclass(frozen=True)
@@ -314,6 +341,8 @@ class TurnLaunch:
     interaction: bool
     origin: str = "user"
     workflow_id: UUID | None = None
+    context_id: UUID | None = None
+    delegated_team: TeamLaunchRoster | None = None
 
 
 @dataclass(frozen=True)
@@ -344,7 +373,7 @@ class ClaimedInputs:
     """一次认领到的输入：用户发言、发给 lead 的队友消息、后台命令的完成通知，与渲染好的 user 消息正文。"""
 
     inputs: tuple[SessionInputRecord, ...]
-    mails: tuple["LeadMail", ...]
+    mails: tuple[LeadMail, ...]
     text: str
     artifacts: tuple[ArtifactReference, ...] = ()
     notices: tuple[CommandNotice, ...] = ()
@@ -377,6 +406,8 @@ class TurnSummary:
     created_at: datetime
     duration_ms: int | None
     unknown_calls: tuple[UnknownCall, ...]
+    execution_target: ExecutionTarget | None = None
+    collaboration: Collaboration | None = None
 
 
 @dataclass(frozen=True)
@@ -415,7 +446,7 @@ def _accepts_team_mail(session: SessionRecord) -> bool:
     return session.workflow_id is None
 
 
-def _render_inputs(items: Sequence["SessionInputRecord | LeadMail | CommandNotice"]) -> str:
+def _render_inputs(items: Sequence[SessionInputRecord | LeadMail | CommandNotice]) -> str:
     """按到达先后渲染：用户发言原文，完成通知是自带标签的一段，相邻的队友消息合成一个 <team-inbox> 块，段间空一行。"""
     segments: list[str] = []
     mails: list[str] = []
@@ -468,6 +499,9 @@ def turn_view(turn: SessionTurnRecord) -> TurnView:
         status=turn.status,
         origin=turn.origin,
         started_message_id=turn.started_message_id,
+        collaboration=(
+            Collaboration.model_validate(turn.collaboration) if turn.collaboration else None
+        ),
     )
 
 
@@ -546,6 +580,35 @@ class SessionService:
     async def view(self, session: SessionRecord) -> SessionView:
         """执行体与准入读到的会话值对象，带派生的运行态。"""
         return session_view(session, await self.status_of(session))
+
+    async def turn_session_view(
+        self, session: SessionRecord, turn: SessionTurnRecord
+    ) -> SessionView:
+        """执行和恢复都按快照重新校验权限，避免使用后来修改的会话默认值。"""
+        target = await self._require_turn_execution(session, turn)
+        view = await self.view(session)
+        temporary = bool((turn.execution_target or {}).get("temporary"))
+        return view.with_execution(target, temporary=temporary)
+
+    async def _require_turn_execution(
+        self, session: SessionRecord, turn: SessionTurnRecord
+    ) -> ExecutionTarget | None:
+        """所有执行对象都需要有效的工作区成员身份和会话写权限，包括系统默认 Agent。"""
+        user_id, workspace_id = require_session_owner(session)
+        await AuthorizationService(self.db).require(workspace_id, user_id, Permission.SESSION_WRITE)
+        target = ExecutionTarget.from_dict(turn.execution_target)
+        if target is not None:
+            data = turn.execution_target or {}
+            # 用户发起的 Team 任务一律使用本轮名单。自动收件仍由会话的负责人处理。
+            delegated = target.type == "team" and turn.origin == "user"
+            await self._require_target(
+                target,
+                workspace_id,
+                user_id,
+                session,
+                delegated_team=data if delegated else None,
+            )
+        return target
 
     async def response(
         self, session: SessionRecord, user_id: UUID, workspace_id: UUID
@@ -756,6 +819,27 @@ class SessionService:
             raise AgentException.message("会话未绑定活跃上下文", status_code=409)
         return SessionContextView.of(context)
 
+    async def application_id_for_turn(self, turn: SessionTurnRecord) -> UUID | None:
+        """仅认轮次冻结的绑定，延迟提取时允许原绑定已挂起，不跟随会话切换。"""
+        from application.service import ApplicationService
+
+        if turn.context_id is None:
+            return None
+        context = await self.repo.get_context_by_id(turn.session_id, turn.context_id, lock=False)
+        if (
+            context is None
+            or context.kind not in {APPLICATION_DEVELOPMENT_KIND, APPLICATION_RUNTIME_KIND}
+            or context.target_kind != APPLICATION_TARGET_KIND
+            or context.target_id is None
+        ):
+            return None
+        return await ApplicationService(self.db).application_id_for_session_version(
+            turn.workspace_id,
+            turn.user_id,
+            context.target_id,
+            development=context.kind == APPLICATION_DEVELOPMENT_KIND,
+        )
+
     async def application_inputs(
         self, session_id: UUID, turn_id: UUID, user_id: UUID, workspace_id: UUID
     ) -> list[ApplicationInputView]:
@@ -763,7 +847,8 @@ class SessionService:
         context = await self.require_active_context(session_id, user_id, workspace_id)
         turn = await self.get_turn_required(turn_id)
         if (
-            context.kind not in {"application_runtime", "application_development"}
+            context.kind not in {APPLICATION_RUNTIME_KIND, APPLICATION_DEVELOPMENT_KIND}
+            or context.target_kind != APPLICATION_TARGET_KIND
             or turn.context_id != context.id
             or turn.session_id != session_id
             or turn.user_id != user_id
@@ -772,6 +857,9 @@ class SessionService:
         ):
             raise AgentException.message("当前轮次的应用上下文已失效", status_code=409)
         inputs = await self.repo.claimed_turn_inputs(session_id, turn_id, user_id)
+        production_version_id = None
+        if context.kind == APPLICATION_RUNTIME_KIND:
+            production_version_id = context.target_id
         result = []
         for item in inputs:
             page = None
@@ -783,9 +871,63 @@ class SessionService:
                     source_input_id=item.client_input_id or str(item.id),
                     content=item.content,
                     page=page,
+                    production_version_id=production_version_id,
                 )
             )
         return result
+
+    async def _lock_context_switch(
+        self, session_id: UUID, user_id: UUID, workspace_id: UUID
+    ) -> SessionRecord:
+        """切换上下文只锁会话，不反向等待持有轮次锁的终态事务。"""
+        session = await self.repo.get_for_update(session_id)
+        if session is None:
+            raise AgentException.message("会话不存在", status_code=404)
+        if not await self.check_write_access(session, user_id, workspace_id):
+            raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
+        if session.lifecycle == "archived":
+            raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
+        if (
+            await self.repo.active_turn_id(session_id) is not None
+            or await self.repo.has_pending_input(session_id)
+        ):
+            raise AgentException.message(
+                "请等待当前轮次和排队发言处理完成后再切换上下文",
+                status_code=409,
+                error_code="session_busy",
+            )
+        return session
+
+    async def _suspend_other_contexts(
+        self, session_id: UUID, context: SessionContextRecord | None
+    ) -> None:
+        """先释放每个会话唯一的活跃位置，再激活指定上下文。"""
+        active_contexts = await self.repo.list_active_contexts_for_update(session_id)
+        for active in active_contexts:
+            if context is not None and active.id == context.id:
+                continue
+            active.status = "suspended"
+        await self.db.flush()
+
+    async def activate_context(
+        self,
+        session_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
+        context_id: UUID,
+        *,
+        validate_target: Callable[[SessionContextRecord], Awaitable[None]],
+    ) -> bool:
+        """由领域在锁内复核目标，再恢复已有上下文，保留其工作态、版本和修订号。"""
+        await self._lock_context_switch(session_id, user_id, workspace_id)
+        context = await self.repo.get_context_by_id(session_id, context_id, lock=True)
+        if context is None:
+            return False
+        await validate_target(context)
+        await self._suspend_other_contexts(session_id, context)
+        context.status = "active"
+        await self.db.flush()
+        return True
 
     async def bind_context(
         self,
@@ -801,36 +943,11 @@ class SessionService:
         metadata: dict[str, Any] | None = None,
     ) -> SessionContextView:
         """复用或创建目标上下文，并在同一事务内挂起旧上下文、激活目标。"""
-        await self.require_write_access(session_id, user_id, workspace_id)
-        session = await self.repo.get_for_update(session_id)
-        if session is None:
-            raise AgentException.message("会话不存在", status_code=404)
-        if not await self.check_write_access(session, user_id, workspace_id):
-            raise AgentException.message("只有会话创建者可以执行该操作", status_code=403)
-        if session.lifecycle == "archived":
-            raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
-        if session.agent_id is not None or session.workflow_id is not None or session.team_definition_id is not None:
-            raise AgentException.message(
-                "该会话已绑定 Agent、Workflow 或 Team，不能切换到领域上下文",
-                status_code=409,
-                error_code="session_context_binding_conflict",
-            )
-        if await self.repo.lock_active_turn(session_id) is not None:
-            raise AgentException.message(
-                "请等待当前轮次结束后再切换应用上下文",
-                status_code=409,
-                error_code="session_busy",
-            )
+        session = await self._lock_context_switch(session_id, user_id, workspace_id)
         context = await self.repo.get_context_for_update(
             session_id, kind, target_kind, target_id
         )
-        active_contexts = await self.repo.list_active_contexts_for_update(session_id)
-        for active in active_contexts:
-            if context is not None and active.id == context.id:
-                continue
-            active.status = "suspended"
-        await self.db.flush()
-
+        await self._suspend_other_contexts(session_id, context)
         if context is None:
             context = SessionContextRecord(
                 session_id=session_id,
@@ -854,19 +971,16 @@ class SessionService:
             await self.db.refresh(session, attribute_names=["updated_at"])
         return SessionContextView.of(context)
 
-    async def _require_turn_context_record(
+    async def require_turn_context_id(
         self,
         session_id: UUID,
         turn_id: UUID,
         user_id: UUID,
         workspace_id: UUID,
-        context_kind: str,
-        expected_context_id: UUID | None = None,
         *,
-        lock: bool = True,
-    ) -> SessionContextRecord:
-        """校验本轮冻结的上下文仍为当前上下文，写入时锁定轮次和上下文。"""
-        session = await self.require_write_access(session_id, user_id, workspace_id)
+        lock: bool = False,
+    ) -> UUID:
+        """校验轮次归属并返回冻结的上下文 ID，领域工具另行检查业务权限。"""
         if lock:
             turn = await self.repo.get_turn_for_update(turn_id, key_share=True)
         else:
@@ -880,11 +994,29 @@ class SessionService:
             or turn.context_id is None
         ):
             raise AgentException.message(
-                "应用开发工具只能在绑定应用上下文的活跃轮次中调用",
+                "当前工具只能在绑定业务上下文的活跃轮次中调用",
                 status_code=409,
                 error_code="application_context_stale",
             )
-        if expected_context_id is not None and turn.context_id != expected_context_id:
+        return turn.context_id
+
+    async def _require_turn_context_record(
+        self,
+        session_id: UUID,
+        turn_id: UUID,
+        user_id: UUID,
+        workspace_id: UUID,
+        context_kind: str,
+        expected_context_id: UUID | None = None,
+        *,
+        lock: bool = True,
+    ) -> SessionContextRecord:
+        """校验本轮冻结的上下文仍为当前上下文，写入时锁定轮次和上下文。"""
+        session = await self.require_write_access(session_id, user_id, workspace_id)
+        context_id = await self.require_turn_context_id(
+            session_id, turn_id, user_id, workspace_id, lock=lock
+        )
+        if expected_context_id is not None and context_id != expected_context_id:
             raise AgentException.message(
                 "当前轮次的应用上下文已变化，请在新轮次中继续",
                 status_code=409,
@@ -892,12 +1024,12 @@ class SessionService:
             )
         if lock:
             contexts = await self.repo.list_active_contexts_for_update(session_id)
-            context = next((item for item in contexts if item.id == turn.context_id), None)
+            context = next((item for item in contexts if item.id == context_id), None)
         else:
             from session.contexts import active_context
 
             context = await active_context(self.db, session_id)
-        if context is None or context.id != turn.context_id or context.kind != context_kind:
+        if context is None or context.id != context_id or context.kind != context_kind:
             raise AgentException.message(
                 "当前应用上下文已暂停，请在新轮次中继续",
                 status_code=409,
@@ -1025,15 +1157,28 @@ class SessionService:
         workspace_id: UUID,
         changes: dict[str, Any],
     ) -> SessionRecord:
-        """PATCH 会话：标题随时可改，模型选项只能在会话空闲时修改。"""
+        """标题随时可改，模型和默认执行对象只能在空闲时修改。"""
         await self.require_write_access(session_id, actor_user_id, workspace_id)
         # 加行锁后再判断状态，避免与并发的模型选项修改互相覆盖；只锁会话行，不碰轮次。
         session = await self.repo.get_for_update(session_id)
         if session is None:
             raise AgentException.message("会话不存在")
-        options = {key: value for key, value in changes.items() if key != "title"}
-        if options and await self.status_of(session) not in {"idle", "failed"}:
-            raise AgentException.message("会话执行或等待交互期间不能修改模型选项", status_code=409)
+        options = {
+            key: value
+            for key, value in changes.items()
+            if key in {"model_provider_id", "thinking_effort"}
+        }
+        switch = "default_execution_target" in changes
+        if (switch or options) and await self.status_of(session) not in {"idle", "failed"}:
+            raise AgentException.message("请等待当前任务或审批结束后再修改会话设置", status_code=409)
+        if switch:
+            if await self.repo.has_pending_input(session.id):
+                raise AgentException.message("请等待排队发言处理完成后再切换", status_code=409)
+            target = ExecutionTarget.from_dict(changes["default_execution_target"])
+            roster = None
+            if target is not None:
+                roster = await self._require_target(target, workspace_id, actor_user_id, session)
+            await self._set_default_target(session, target, actor_user_id, roster=roster)
 
         if "title" in changes:
             session.title = changes["title"]
@@ -1042,6 +1187,87 @@ class SessionService:
         await self.db.flush()
         await self.db.refresh(session)
         return session
+
+    async def _set_default_target(
+        self,
+        session: SessionRecord,
+        target: ExecutionTarget | None,
+        user_id: UUID,
+        *,
+        roster: TeamLaunchRoster | None,
+    ) -> None:
+        """持会话行锁切换已校验的对象和名单，保留原会话、上下文和历史。"""
+        from team.service import TeamService
+
+        current = ExecutionTarget.from_ids(
+            session.agent_id, session.workflow_id, session.team_definition_id
+        )
+        if current != target:
+            # 已完成但尚未触发自动回合的通知只归入历史，不能交给新对象当作新任务。
+            sandbox = SandboxService(self.db)
+            notices = await sandbox.notices_for_lead_switch(session.id)
+            if notices:
+                for notice in notices:
+                    await self.add_message(session.id, "user", notice.content)
+                await sandbox.consume_notices([notice.command_id for notice in notices], None)
+        team_id = target.id if target and target.type == "team" else None
+        teams = TeamService(self.db)
+        if session.team_definition_id != team_id:
+            await teams.replace_roster(session.id, roster, str(user_id))
+        else:
+            await teams.require_idle_for_switch(session.id)
+        workflow_id = target.id if target and target.type == "workflow" else None
+        workflow_changed = (session.workflow_id is None) != (workflow_id is None)
+        if workflow_changed and not (session.extra or {}).get("model_provider_override"):
+            session.model_provider_id = None
+        session.team_definition_id = team_id
+        session.agent_id = target.id if target and target.type == "agent" else None
+        session.workflow_id = workflow_id
+
+    async def _require_target(
+        self,
+        target: ExecutionTarget,
+        workspace_id: UUID,
+        user_id: UUID,
+        session: SessionRecord | None = None,
+        *,
+        delegated_team: dict[str, Any] | None = None,
+    ) -> TeamLaunchRoster | None:
+        """只通过资源所属域按工作区与唯一 ID 解析，错误直接返回调用方。"""
+        from agent.service import AgentDefinitionService
+        from team.service import TeamService
+        from team_definition.service import TeamDefinitionService, TeamLaunchRoster
+        from workflow.service import WorkflowService
+
+        permissions = {
+            "agent": Permission.AGENT_READ,
+            "team": Permission.TEAM_DEFINITION_READ,
+            "workflow": Permission.WORKFLOW_READ,
+        }
+        await AuthorizationService(self.db).require(workspace_id, user_id, permissions[target.type])
+        if target.type == "team":
+            snapshot = None
+            if delegated_team is not None:
+                frozen = TeamLaunchRoster.read_snapshot(target.id, delegated_team)
+                if frozen is None:
+                    raise AgentException.message("本轮团队名单快照无效", status_code=409)
+                snapshot = frozen.members
+            elif session is not None and target.id == session.team_definition_id:
+                resident = await TeamService(self.db).roster_snapshot(session.id, target.id)
+                if resident is None:
+                    raise AgentException.message("会话团队名单为空或成员关联已失效", status_code=409)
+                snapshot = resident.members
+            roster = await TeamDefinitionService(self.db).require_launch_roster(
+                target.id, workspace_id, snapshot=snapshot
+            )
+            if not roster.members:
+                raise AgentException.message("所选团队没有可执行的成员", status_code=409)
+            return roster
+        if target.type == "agent":
+            await AgentDefinitionService(self.db).require_runnable(target.id, workspace_id)
+        else:
+            await WorkflowService(self.db).require_runnable(target.id, workspace_id)
+        return None
 
     async def model_option_values(
         self,
@@ -1063,9 +1289,12 @@ class SessionService:
         if session is None:
             current_effort, current_provider = "fast", None
         else:
-            current_effort = getattr(session, "thinking_effort", None) or "fast"
-            current_provider = getattr(session, "model_provider_id", None)
-            workflow_id = session.workflow_id
+            current_effort = session.thinking_effort or "fast"
+            current_provider = session.model_provider_id
+            # 工作流编排独立选型，临时跨场景时只有用户明确指定的供应商可以沿用。
+            uses_workflow = workflow_id is not None or session.workflow_id is not None
+            if uses_workflow and not (session.extra or {}).get("model_provider_override"):
+                current_provider = None
         effort = options.get("thinking_effort", current_effort)
         provider_id = options.get("model_provider_id", current_provider)
 
@@ -1109,7 +1338,9 @@ class SessionService:
         所有校验都在改写 session 之前完成，任一校验失败时会话保持原样。
         options 中未出现的项沿用会话当前值。
         """
-        values = await self.model_option_values(session, user_id, workspace_id, options)
+        values = await self.model_option_values(
+            session, user_id, workspace_id, options, workflow_id=session.workflow_id
+        )
         # 校验全部通过，开始写入会话。
         if values.provider_override is not None:
             extra = dict(session.extra or {})
@@ -1198,6 +1429,46 @@ class SessionService:
 
     # ---- 发消息的准入与运行输入队列 ----
 
+    async def resolve_message_routing(
+        self,
+        payload: SessionSendMessageRequest,
+        user_id: UUID,
+        workspace_id: UUID,
+    ) -> ExecutionRouting:
+        """按唯一 ID 分发。发言入队时再校验会话默认值，避免切换期间执行错误对象。"""
+        legacy = ExecutionTarget.from_ids(
+            payload.agent_id, payload.workflow_id, payload.team_definition_id
+        )
+        selected = None
+        if payload.execution_target is not None:
+            selected = ExecutionTarget(payload.execution_target.type, payload.execution_target.id)
+        explicit = "default_execution_target" in payload.model_fields_set
+        if payload.session_id is None:
+            default = legacy
+            if explicit:
+                chosen = payload.default_execution_target
+                default = ExecutionTarget(chosen.type, chosen.id) if chosen else None
+            return ExecutionRouting(
+                default=default,
+                target=selected or default,
+                explicit_default=explicit,
+                mentioned=selected is not None,
+                legacy=legacy is not None,
+            )
+
+        session = await self.require_write_access(payload.session_id, user_id, workspace_id)
+        default = ExecutionTarget.from_ids(
+            session.agent_id, session.workflow_id, session.team_definition_id
+        )
+        if legacy is not None and legacy != default:
+            raise AgentException.message("请使用会话设置切换默认对象，或用 @ 临时委派", status_code=409)
+        return ExecutionRouting(
+            default=default,
+            target=selected or default,
+            mentioned=selected is not None,
+            legacy=legacy is not None,
+        )
+
     async def admit_message(
         self,
         session_id: UUID | None,
@@ -1215,17 +1486,18 @@ class SessionService:
         artifact_references: tuple[ArtifactView, ...] | None = None,
         new_session: bool = False,
         application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> Admission | ClientInputReplay:
         """发消息的准入：取或建会话并校验，用户发言入队，按入队握手（§8.3）落到活跃回合或新建的 queued 回合。
 
-        会话有活跃回合（执行中、等待审批或 queued）时发言注入它：在下一个轮次边界认领入史，越过最后一个边界的
-        由后继回合认领（P1）；没有时建 queued 回合并在提交后启动。模型选项在握手之后才写：会话行一律在
+        会话有活跃回合时，同 Agent 的普通发言可在轮次边界认领。显式委派、Team、Workflow 和错过边界的发言
+        由后继回合认领。没有活跃回合时建 queued 回合并在提交后启动。模型选项在握手之后才写：会话行一律在
         轮次行之后加锁，与终态操作的加锁顺序一致；运行中改的选项只影响之后的回合。
         additional_context 是动作层在入队之前执行 UserPromptSubmit 得到的附加上下文，作为这条输入的数据落库（§8.1）。
         附件引用由调用方在外部 Hook 前校验并随值对象传入；直接调用本方法时由附件域完成校验。
         client_input_id 是客户端发言ID（幂等键，§8.5）：同一发起用户的同一 ID 已经入队（并发的重复提交在插入时撞唯一
         索引，等先到的一方提交后才报出）时不建第二条输入，取或建的会话随 SAVEPOINT 撤回，交回 ClientInputReplay；
-        new_session 表示 session_id 是本次请求先建的新会话（open_session 已提交），重复时一并软删除，不留下空会话。
+        new_session 表示 session_id 是本次请求为 Hook 先建的会话，重复时一并撤回。
         """
         text = UserMessage(text=content).text
         referenced_artifact_ids = list(artifact_ids or [])
@@ -1238,7 +1510,7 @@ class SessionService:
             )
         try:
             async with self.db.begin_nested():
-                session = await self._session_for_message(
+                session, routing, roster = await self._session_for_message(
                     session_id,
                     content,
                     user_id,
@@ -1246,7 +1518,12 @@ class SessionService:
                     agent_id,
                     workflow_id,
                     team_definition_id,
+                    routing,
                 )
+                snapshot = routing.snapshot()
+                if roster is not None:
+                    assert snapshot is not None
+                    snapshot.update(roster.to_snapshot())
                 received = await self.repo.add_input(
                     session.id,
                     user_id,
@@ -1255,6 +1532,7 @@ class SessionService:
                     additional_context,
                     client_input_id,
                     application_context=application_context,
+                    execution_target=snapshot,
                 )
                 if application_context is not None:
                     from application.runtime_service import ApplicationRuntimeService
@@ -1274,6 +1552,7 @@ class SessionService:
                 content,
                 referenced_artifact_ids,
                 new_session=new_session,
+                routing=routing,
                 application_context=application_context,
             )
         turn_id, wake = await self._ensure_lead_turn(session)
@@ -1281,11 +1560,21 @@ class SessionService:
             raise AgentException.message(
                 "会话当前不可执行", {"status": await self.status_of(session)}, status_code=409
             )
-        # 没提交的选项沿用会话当前值，照旧每次按工作区重新解析供应商并校验（与入队之前的准入一致）。
-        await self.apply_model_options(session, user_id, workspace_id, model_options or {})
-        # 新建的回合把这条发言认领成了起始消息；否则它排在负责的回合里（注入），等轮次边界或后继回合认领。
+        # 顺序固定为轮次、会话。重新读取默认值，防止 Hook 执行期间的切换被旧请求覆盖。
+        locked = await self.repo.get_for_update(session.id)
+        if locked is None or locked.lifecycle == "archived":
+            raise AgentException.message("会话当前不可执行", status_code=409)
+        session = locked
+        current = ExecutionTarget.from_ids(
+            session.agent_id, session.workflow_id, session.team_definition_id
+        )
+        if current != routing.default:
+            raise AgentException.message("会话默认执行对象已变更，请刷新后重试", status_code=409)
         received = await self.repo.get_input(received.id)
         assert received is not None
+        # 临时委派不改默认对象的模型偏好。显式提交的模型选项仍按会话设置保存。
+        if not routing.temporary or model_options:
+            await self.apply_model_options(session, user_id, workspace_id, model_options or {})
         return Admission(
             session=session,
             turn_id=turn_id,
@@ -1304,6 +1593,7 @@ class SessionService:
         *,
         new_session: bool,
         application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> ClientInputReplay:
         """并发的重复提交在插入时撞上客户端发言ID的唯一索引：先到的那条已经提交，按它返回。本次请求先建的新会话
         还没有输入与回合、也没有交给客户端，软删除它。"""
@@ -1320,6 +1610,7 @@ class SessionService:
             content,
             artifact_ids,
             application_context=application_context,
+            routing=routing,
         )
         if replay is None:
             raise AgentException.message(
@@ -1342,6 +1633,7 @@ class SessionService:
         content: str,
         artifact_ids: list[UUID] | None = None,
         application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> ClientInputReplay | None:
         """同一发起用户的这个客户端发言ID已经入队时，核对是同一条发言并交回负责它的回合；还没有时为 None。
 
@@ -1361,6 +1653,7 @@ class SessionService:
             and record.content == UserMessage(text=content).text
             and record.artifact_ids == [str(item) for item in artifact_ids or ()]
             and record.application_context == application_context
+            and (routing is None or routing.matches_input(record.execution_target))
         )
         if not same:
             raise AgentException.message(
@@ -1392,11 +1685,13 @@ class SessionService:
         *,
         agent_id: UUID | None = None,
         team_definition_id: UUID | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> SessionRecord:
-        """新会话的首条发言之前先建会话（还没有输入与回合）：按准入同样的规则校验目标，标题取自发言。"""
-        return await self._session_for_message(
-            None, content, user_id, workspace_id, agent_id, None, team_definition_id
+        """首条发言前按默认执行对象建会话，Hook 始终使用真实的会话 ID。"""
+        session, _, _ = await self._session_for_message(
+            None, content, user_id, workspace_id, agent_id, None, team_definition_id, routing
         )
+        return session
 
     async def preview_message(
         self,
@@ -1407,32 +1702,29 @@ class SessionService:
         workflow_id: UUID | None = None,
         team_definition_id: UUID | None = None,
         model_options: dict[str, Any] | None = None,
+        *,
+        routing: ExecutionRouting | None = None,
     ) -> MessagePreview:
-        """发言提交前的读（§8.1）：按准入同样的规则校验目标会话与模型选项，算出本次发言生效的模型选项，不写库。
-
-        动作层据此在事务之外校验模型配置、执行 UserPromptSubmit；随后的准入写按同样的规则复检并写入。session_id 为空表示准入时才建的新会话（Workflow）；Agent 与 Team 的新会话已由
-        open_for_message 先建好。
-        """
-        session = await self._message_target(
-            session_id, user_id, workspace_id, agent_id, workflow_id, team_definition_id
+        """用实际执行对象校验模型及运行配置，不改会话的默认对象。"""
+        session, routing, _ = await self._message_target(
+            session_id, user_id, workspace_id, agent_id, workflow_id, team_definition_id, routing
         )
+        target = routing.target
         values = await self.model_option_values(
             session,
             user_id,
             workspace_id,
             model_options or {},
-            workflow_id=workflow_id,
+            workflow_id=target.id if target and target.type == "workflow" else None,
         )
         view = None
-        extra: dict[str, Any] = {}
-        if session is not None:
-            view = await self.view(session)
-            extra = dict(view.extra or {})
+        extra = dict(session.extra or {}) if session else {}
         if values.provider_override is not None:
             extra["model_provider_override"] = values.provider_override
-        if view is not None:
+        if session is not None:
+            current = await self.view(session)
             view = replace(
-                view,
+                current.with_execution(target, temporary=routing.temporary),
                 thinking_effort=values.thinking_effort,
                 model_provider_id=values.model_provider_id,
                 extra=extra,
@@ -1455,21 +1747,37 @@ class SessionService:
         agent_id: UUID | None,
         workflow_id: UUID | None,
         team_definition_id: UUID | None,
-    ) -> SessionRecord:
-        """取或建本次消息所属会话并校验，不加会话行锁、不改状态。"""
-        session = await self._message_target(
-            session_id, user_id, workspace_id, agent_id, workflow_id, team_definition_id
+        routing: ExecutionRouting | None,
+    ) -> tuple[SessionRecord, ExecutionRouting, TeamLaunchRoster | None]:
+        """在同一事务中新建会话和常驻名单。首条临时委派只影响本轮。"""
+        from team.service import TeamService
+
+        session, routing, roster = await self._message_target(
+            session_id, user_id, workspace_id, agent_id, workflow_id, team_definition_id, routing
         )
         if session is not None:
-            return session
-        return await self.create_from_first_message(
+            return session, routing, roster
+        default = routing.default
+        permanent = roster
+        if default is not None and default != routing.target:
+            permanent = await self._require_target(default, workspace_id, user_id)
+        session = await self.create_from_first_message(
             content,
             user_id,
             workspace_id,
-            agent_id,
-            workflow_id,
-            team_definition_id,
+            agent_id=default.id if default and default.type == "agent" else None,
+            workflow_id=default.id if default and default.type == "workflow" else None,
+            team_definition_id=default.id if default and default.type == "team" else None,
         )
+        if default and default.type == "team":
+            assert permanent is not None
+            await TeamService(self.db).seed_roster(
+                session.id,
+                team_name=permanent.name,
+                members=permanent.members,
+                creator_id=str(user_id),
+            )
+        return session, routing, roster
 
     async def _message_target(
         self,
@@ -1479,56 +1787,31 @@ class SessionService:
         agent_id: UUID | None,
         workflow_id: UUID | None,
         team_definition_id: UUID | None,
-    ) -> SessionRecord | None:
-        """校验本次消息的目标：已有会话返回它，新会话（session_id 为空）返回 None。
-
-        workflow_id 与 agent_id 语义互斥；会话一旦锁定 Workflow，后续每轮都复检其可运行性，
-        且不允许切换（与 Agent 的锁定规则同构）。team_definition_id 与另两者互斥，新会话只写入该列，
-        不能切换：Team 名单的校验与预建由运行时在同一事务里完成（这里引用 team_definition 域会成环）。
-        已归档的会话不能再发消息。
-        """
-        # 局部导入：真实双向 Service 依赖，改顶层仍成环
-        # agent.service -> tools.service -> harness.adapters.tools.builtin_provider
-        # -> harness.adapters.tools.builtin.task
-        # -> task.service -> session.service（workflow.service 经 agent.service 同样成环），
-        # 待依赖倒置任务处理。
-        from agent.service import AgentDefinitionService
-        from workflow.service import WorkflowService
-
-        if agent_id is not None and workflow_id is not None:
-            raise AgentException.message("同一次请求不能同时指定Agent和Workflow", status_code=400)
-        if team_definition_id is not None and (agent_id is not None or workflow_id is not None):
-            raise AgentException.message(
-                "同一次请求不能同时指定Team和Agent或Workflow",
-                status_code=400,
+        routing: ExecutionRouting | None,
+    ) -> tuple[SessionRecord | None, ExecutionRouting, TeamLaunchRoster | None]:
+        """校验工作区、归属和实际选定的资源。旧接口的 ID 只允许沿用会话默认值。"""
+        requested = ExecutionTarget.from_ids(agent_id, workflow_id, team_definition_id)
+        session = None
+        default = requested
+        if session_id is not None:
+            session = await self.require_write_access(session_id, user_id, workspace_id)
+            if session.lifecycle == "archived":
+                raise AgentException.message("会话当前不可执行", status_code=409)
+            default = ExecutionTarget.from_ids(
+                session.agent_id, session.workflow_id, session.team_definition_id
             )
-        if session_id is None:
-            if agent_id is not None:
-                await AgentDefinitionService(self.db).require_runnable(agent_id, workspace_id)
-            if workflow_id is not None:
-                await WorkflowService(self.db).require_runnable(workflow_id, workspace_id)
-            return None
-        session = await self.get_required(session_id)
-        if session.user_id != user_id or session.workspace_id != workspace_id:
-            raise AgentException.message("会话不属于当前用户或工作区")
-        if session.lifecycle == "archived":
-            # 准入在推流前完成,冲突需以 HTTP 409 返回给客户端。
-            raise AgentException.message(
-                "会话当前不可执行",
-                {"status": "archived"},
-                status_code=409,
-            )
-        if agent_id is not None and agent_id != session.agent_id:
-            raise AgentException.message("已有会话不能切换Agent", status_code=409)
-        if workflow_id is not None and workflow_id != session.workflow_id:
-            raise AgentException.message("已有会话不能切换Workflow", status_code=409)
-        if team_definition_id is not None and team_definition_id != session.team_definition_id:
-            raise AgentException.message("已有会话不能切换Team", status_code=409)
-        if session.agent_id is not None:
-            await AgentDefinitionService(self.db).require_runnable(session.agent_id, workspace_id)
-        if session.workflow_id is not None:
-            await WorkflowService(self.db).require_runnable(session.workflow_id, workspace_id)
-        return session
+            if routing is not None and routing.default != default:
+                raise AgentException.message("会话默认执行对象已变更，请刷新后重试", status_code=409)
+        if routing is None:
+            if requested is not None and requested != default:
+                raise AgentException.message("请通过会话设置切换默认对象", status_code=409)
+            routing = ExecutionRouting(default, default, legacy=requested is not None)
+        elif requested is not None and requested != routing.target:
+            raise AgentException.message("发言执行对象不一致", status_code=409)
+        roster = None
+        if routing.target is not None:
+            roster = await self._require_target(routing.target, workspace_id, user_id, session)
+        return session, routing, roster
 
     async def ensure_lead_turn(self, session_id: UUID) -> tuple[WakeHint, ...]:
         """发给 lead 的队友消息（含空闲通知、关停回应）已写入：按入队握手交给活跃回合，或建 queued 回合（§8.3）。
@@ -1583,8 +1866,21 @@ class SessionService:
             return None
         user_message = UserMessage(text=claimed.text, artifacts=claimed.artifacts)
         message = await self.add_message(session.id, "user", user_message.to_content())
+        if claimed.inputs:
+            snapshot = dict(claimed.inputs[0].execution_target or {})
+            snapshot.pop("default", None)
+            snapshot.pop("legacy", None)
+        else:
+            default = ExecutionTarget.from_ids(
+                session.agent_id, session.workflow_id, session.team_definition_id
+            )
+            snapshot = default.to_dict() if default else {}
         turn = await self.repo.insert_queued_turn(
-            session, message.id, claimed.origin, predecessor_id=predecessor_id
+            session,
+            message.id,
+            claimed.origin,
+            predecessor_id=predecessor_id,
+            execution_target=snapshot or None,
         )
         await self.repo.bind_message_to_turn(message, turn.id)
         await self._consume(session, claimed, turn.id, message.id)
@@ -1623,6 +1919,7 @@ class SessionService:
         *,
         team: bool,
         workspace_id: UUID | None,
+        active: SessionTurnRecord | None = None,
     ) -> ClaimedInputs | None:
         """按到达先后合并两类未消费输入（用户发言、发给 lead 的队友消息），FOR UPDATE SKIP LOCKED 取前
         INPUT_CLAIM_LIMIT 条，按正文累计 INPUT_CLAIM_MAX_CHARS 字截断（首条总取）。
@@ -1631,7 +1928,31 @@ class SessionService:
         from team.service import TeamService
 
         pending: list[SessionInputRecord | LeadMail | CommandNotice] = []
-        pending.extend(await self.repo.lock_pending_inputs(session_id, INPUT_CLAIM_LIMIT))
+        # Team 每条发言单独交给负责人判断。默认团队仍能收取常驻邮箱和后台通知。
+        current = active.execution_target if active else None
+        if current and (current.get("temporary") or current["type"] == "workflow"):
+            return None
+        if not current or (current["type"] != "team" and not current.get("mentioned")):
+            inputs = await self.repo.lock_pending_inputs(session_id, INPUT_CLAIM_LIMIT)
+            expected = ExecutionTarget.from_dict(current)
+            for item in inputs:
+                data = item.execution_target or {}
+                isolated = (
+                    data.get("mentioned")
+                    or data.get("temporary")
+                    or data.get("type") in {"team", "workflow"}
+                )
+                if isolated:
+                    if active is None and not pending:
+                        pending.append(item)
+                        team = False
+                    break
+                target = ExecutionTarget.from_dict(data) if "type" in data else None
+                if active is None and not pending:
+                    expected = target
+                if target != expected:
+                    break
+                pending.append(item)
         if team:
             lead_mail = await TeamService(self.db).lock_lead_mail(
                 session_id, INPUT_CLAIM_LIMIT
@@ -1716,14 +2037,20 @@ class SessionService:
         """轮次边界（§8.2）：认领未消费输入合并成一条 user 消息入史，阶段 → model，同一次提交；
         超出限额的留给下一个边界或终态操作。"""
         session = await self.get_required(session_id)
+        turn = await self.get_turn_required(turn_id)
+        if turn.session_id != session_id:
+            raise AgentException.message("交互轮次不存在", status_code=404)
         claimed = await self._claim_inputs(
             session_id,
-            team=True,
+            team=_accepts_team_mail(session),
             workspace_id=session.workspace_id,
+            active=turn,
         )
         if claimed is None:
             await self.repo.set_turn_phase(turn_id, "model")
             return RoundInputs(user_inputs=0, team_mails=0)
+        # 本轮启动后也可能撤权。新认领的输入在写入历史和交给模型之前复查。
+        await self._require_turn_execution(session, turn)
         message_id = await self.append_turn_message(
             session_id,
             turn_id,
@@ -1760,10 +2087,67 @@ class SessionService:
             for record in records
         ]
 
+    async def _turn_collaborations(
+        self, session_id: UUID, turns: Sequence[SessionTurnRecord],
+    ) -> dict[UUID, Collaboration]:
+        """Team 只读本轮协作快照。缺少快照的 Workflow 按成员步骤还原。"""
+        from team.service import TeamService
+
+        collaborations: dict[UUID, Collaboration] = {}
+        workflows: dict[UUID, SessionTurnRecord] = {}
+        for turn in turns:
+            target = turn.execution_target or {}
+            if target.get("type") not in ("team", "workflow"):
+                continue
+            if turn.collaboration and turn.collaboration.get("phase") != "lead_only":
+                collaborations[turn.id] = Collaboration.model_validate(turn.collaboration)
+            elif target.get("type") == "workflow":
+                workflows[turn.id] = turn
+        if not workflows:
+            return collaborations
+        history = await TeamService(self.db).workflow_member_history(session_id, list(workflows))
+        for turn_id, members in history.items():
+            turn = workflows[turn_id]
+            target = turn.execution_target or {}
+            item = Collaboration(
+                team_name=target.get("name") or "Workflow",
+                phase="completed" if turn.status == "completed" else "working",
+                note="根据本轮成员运行记录还原",
+                members=members,
+            )
+            if turn.status in _FAILED_TURN_STATUSES or turn.status == "interrupted":
+                item = item.interrupted("本轮未正常完成")
+            collaborations[turn_id] = item
+        return collaborations
+
+    async def previous_collaboration(
+        self, session_id: UUID, turn_id: UUID,
+    ) -> Collaboration | None:
+        """查询同一上下文最近任务的协作实绩，未实际派发时不沿用更早的结果。"""
+        previous = await self.repo.previous_user_task(session_id, turn_id)
+        if previous is None:
+            return None
+        records = await self._turn_collaborations(session_id, (previous,))
+        progress = records.get(previous.id)
+        if progress is None:
+            return None
+        if not any(member.attempts for member in (*progress.members, *progress.history)):
+            return None
+        return progress
+
     async def turn_summaries(self, session_id: UUID) -> list[TurnSummary]:
-        """会话的回合按起始消息先后，带各自账本里结果未知的调用（含其下子代理、Workflow 成员的，P2）。"""
+        """按轮次汇总结果未知的工具调用，包括本轮 Team 成员独立的激活账本。"""
+        from team.service import TeamService
+
         turns = await self.repo.list_session_turns(session_id)
-        unknown = await ToolService(self.db).unknown_calls([turn.id for turn in turns])
+        team_turns = [
+            turn.id for turn in turns if (turn.execution_target or {}).get("type") == "team"
+        ]
+        parents = await TeamService(self.db).activation_turn_ids(session_id, team_turns)
+        unknown = await ToolService(self.db).unknown_calls(
+            [turn.id for turn in turns], activation_turns=parents,
+        )
+        collaborations = await self._turn_collaborations(session_id, turns)
         return [
             TurnSummary(
                 turn_id=turn.id,
@@ -1776,6 +2160,8 @@ class SessionService:
                     else None
                 ),
                 unknown_calls=tuple(unknown.get(turn.id, ())),
+                execution_target=ExecutionTarget.from_dict(turn.execution_target),
+                collaboration=collaborations.get(turn.id),
             )
             for turn in turns
         ]
@@ -1783,22 +2169,6 @@ class SessionService:
     async def message_inputs(self, message_ids: list[UUID]) -> dict[UUID, list[tuple[UUID, str | None]]]:
         """这些消息认领入史的用户发言：消息 ID → (输入 ID, 客户端发言ID)（按到达先后）；没有认领输入的消息不在其中。"""
         return await self.repo.inputs_by_message(message_ids)
-
-    @staticmethod
-    def resolve_effective_workflow_id(
-        requested_workflow_id: UUID | None,
-        session: SessionRecord | None,
-    ) -> UUID | None:
-        """本次消息实际生效的 Workflow：请求体的 workflow_id 或会话已锁定的 workflow_id。
-
-        会话锁定 Workflow 后前端不再带 workflow_id，只看请求体会让第二轮静默退回普通 Agent
-        路径且不报错；发消息入口必须以本方法的结果作为分发判据。
-        """
-        if requested_workflow_id is not None:
-            return requested_workflow_id
-        if session is None:
-            return None
-        return session.workflow_id
 
     async def get_turn(self, turn_id: UUID) -> SessionTurnRecord | None:
         """查询交互轮次，不存在时返回 None；需要报错时用 get_turn_required。"""
@@ -1828,18 +2198,94 @@ class SessionService:
         turn.status = "running"
         if not interaction:
             turn.phase = "preparing"
+        target = ExecutionTarget.from_dict(turn.execution_target)
+        delegated_team = None
+        data = turn.execution_target or {}
+        if target and target.type == "team" and turn.origin == "user":
+            from team.service import TeamService
+            from team_definition.service import TeamLaunchRoster
+
+            # 旧默认 Team 轮次只保存了 ID。持轮次锁时补齐原会话名单，不能借用新定义或其他团队。
+            if not data.get("temporary") and "members" not in data and "name" not in data:
+                session = await self.repo.get(turn.session_id)
+                if session is not None and session.team_definition_id == target.id:
+                    delegated_team = await TeamService(self.db).roster_snapshot(
+                        session.id, target.id
+                    )
+                    if delegated_team is not None:
+                        turn.execution_target = {**data, **delegated_team.to_snapshot()}
+            else:
+                delegated_team = TeamLaunchRoster.read_snapshot(target.id, data)
         await self.db.flush()
-        session = await self.get_required(turn.session_id)
         return TurnLaunch(
             turn_id=turn.id,
-            session_id=session.id,
+            session_id=turn.session_id,
             user_id=turn.user_id,
             workspace_id=turn.workspace_id,
             fresh=not interaction,
             interaction=interaction,
             origin=turn.origin,
-            workflow_id=session.workflow_id,
+            workflow_id=target.id if target and target.type == "workflow" else None,
+            context_id=turn.context_id,
+            delegated_team=delegated_team,
         )
+
+    async def mailbox_context(
+        self, session_id: UUID, turn_id: UUID, *, lock: bool = False,
+    ) -> tuple[Collaboration, bool] | None:
+        """按真实运行定位团队分工。普通会话和自动收件继续使用常驻邮箱。"""
+        turn = await self._lock_turn(turn_id) if lock else await self.get_turn_required(turn_id)
+        if turn.session_id != session_id or turn.status != "running":
+            raise AgentException.message("团队通信所属轮次已失效", status_code=409)
+        target = turn.execution_target or {}
+        if turn.origin != "user" or target.get("type") != "team":
+            return None
+        if not turn.collaboration:
+            raise AgentException.message("本轮没有团队分工", status_code=409)
+        state = Collaboration.model_validate(turn.collaboration)
+        if state.phase not in ("working", "reviewing", "integrating"):
+            raise AgentException.message("本轮不接受新的团队消息", status_code=409)
+        return state, bool(target.get("temporary"))
+
+    async def record_lead_reply(self, turn_id: UUID, team_name: str) -> None:
+        """独答随轮次终态提交，仅用于查询上一次实际任务，不生成协作事件。"""
+        turn = await self._lock_turn(turn_id)
+        if (
+            turn.status != "running" or turn.origin != "user"
+            or (turn.execution_target or {}).get("type") != "team" or turn.collaboration
+        ):
+            raise AgentException.message("当前轮次不能标记为负责人独答", status_code=409)
+        reply = Collaboration(
+            team_name=team_name, phase="lead_only", note="负责人独立答复", members=(),
+        )
+        turn.collaboration = reply.model_dump(mode="json")
+        await self.db.flush()
+
+    async def save_collaboration(
+        self, turn_id: UUID, progress: Collaboration,
+    ) -> RuntimeEvent:
+        """同一回合先提交分工和验收记录，再向前端发出全量进度。"""
+        turn = await self._lock_turn(turn_id)
+        if turn.status != "running" or (turn.execution_target or {}).get("type") != "team":
+            raise AgentException.message("本轮团队协作已停止", status_code=409)
+        data = progress.model_dump(mode="json")
+        turn.collaboration = data
+        await self.db.flush()
+        return RuntimeEvent(type="collaboration_progress", data=data)
+
+    async def attach_execution_report(self, turn_id: UUID, report: str) -> None:
+        """报告随起始输入只进入本轮模型上下文，审批恢复可重读，原始消息和后续历史不变。"""
+        turn = await self._lock_turn(turn_id)
+        if turn.status != "running":
+            raise AgentException.message("当前轮次已停止，无法接收协作结果", status_code=409)
+        records = await self.repo.claimed_turn_inputs(turn.session_id, turn_id, turn.user_id)
+        if not records or records[0].consumed_message_id != turn.started_message_id:
+            raise AgentException.message("轮次缺少起始发言", status_code=409)
+        record = records[0]
+        if record.additional_context:
+            report = record.additional_context + "\n\n" + report
+        record.additional_context = report
+        await self.db.flush()
 
     async def add_message(
         self,
@@ -1893,20 +2339,31 @@ class SessionService:
         self,
         session_id: UUID,
         *,
+        context_id: UUID | None,
         through_message_id: UUID,
         required_message_ids: tuple[UUID, UUID],
         limit: int,
     ) -> list[SessionMessage]:
-        """读取记忆提取窗口：水位之前最近的消息，固定保留本轮起止消息。
+        """读取同一上下文内的记忆提取窗口，固定保留本轮起止消息。
 
         供 memory 域的提取任务跨域读取；会话与轮次的存在性和归属由调用方先行确认，这里不重复查询。
         """
         return await self.repo.list_messages_for_extraction(
             session_id,
+            context_id=context_id,
             through_message_id=through_message_id,
             required_message_ids=required_message_ids,
             limit=limit,
         )
+
+    async def extraction_user_inputs(
+        self,
+        session_id: UUID,
+        user_id: UUID,
+        message_ids: tuple[UUID, ...],
+    ) -> dict[UUID, tuple[str, ...]]:
+        """按提取窗口的消息 ID 返回用户发言原文，无可核对输入的消息不返回。"""
+        return await self.repo.extraction_user_inputs(session_id, user_id, message_ids)
 
     async def load_context(self, session_id: UUID) -> list[dict[str, Any]]:
         """按“有效快照 + 水位后消息”加载可恢复的会话上下文。"""
@@ -2103,12 +2560,8 @@ class SessionService:
         successor: UUID | None = None
         if turn.status in {"running", "queued"}:
             successor = await self._close_turn(session, turn, "interrupted", "user_cancelled")
-        return TurnTermination(
-            turn.id,
-            session.id,
-            turn.status,
-            await self.status_of(session),
-            successor_turn_id=successor,
+        return await self.release_turn_for_detached_end(
+            session, turn, successor_turn_id=successor,
         )
 
     async def complete_workflow_turn(
@@ -2171,6 +2624,9 @@ class SessionService:
         closing: tuple[BusEvent, ...] = (),
     ) -> TurnTermination:
         """封装请求路径已经写好的轮次终态与待补发事件。"""
+        if turn.collaboration:
+            progress = RuntimeEvent(type="collaboration_progress", data=dict(turn.collaboration))
+            closing = (progress, *closing)
         return TurnTermination(
             turn.id,
             session.id,
@@ -2201,10 +2657,26 @@ class SessionService:
             turn.end_reason = end_reason
         else:
             await self.repo.end_turn(turn, status, end_reason)
+            if turn.collaboration:
+                progress = Collaboration.model_validate(turn.collaboration)
+                if progress.phase != "blocked":
+                    note = "已停止协作" if status == "interrupted" else "本轮未正常完成"
+                    turn.collaboration = progress.interrupted(note).model_dump(mode="json")
         # 已决定、还没执行完的暂停点随轮次终结（失败、需要人工处理、被停止），续跑状态不会再被执行。
         await InteractionService(self.db).end_turn_suspensions(turn.id)
         # 其下还在 running 的子运行（一次性子代理、Workflow 成员）随根运行终结（§13.1）。
-        await TeamService(self.db).interrupt_subagent_runs(turn.id)
+        team = TeamService(self.db)
+        await team.interrupt_subagent_runs(turn.id)
+        if (
+            turn.collaboration and turn.collaboration.get("phase") != "lead_only"
+            and (turn.execution_target or {}).get("type") == "team"
+        ):
+            await team.interrupt_turn_activations(turn.id)
+            mailbox = await team.mailbox_progress(turn.id)
+            turn.collaboration = {
+                **turn.collaboration,
+                "mailbox": [mail.model_dump(mode="json") for mail in mailbox],
+            }
         if session.lifecycle != "archived":
             await self.repo.touch(session)
         return await self._open_successor(session, turn.id)
@@ -2223,7 +2695,7 @@ class SessionService:
             for message in turn_messages
         )
         return TurnStart(
-            session=await self.view(session),
+            session=await self.turn_session_view(session, turn),
             turn=turn_view(turn),
             phase=turn.phase,
             messages=messages,
@@ -2579,48 +3051,6 @@ class SessionService:
 # ---------- HTTP 与运行时调用的异步数据库操作 ----------
 
 
-@dataclass(frozen=True)
-class MessageRequest:
-    """发言接口的前置校验输入：session_id 为空表示新会话。"""
-
-    session_id: UUID | None
-    user_id: UUID
-    workspace_id: UUID
-    agent_id: UUID | None
-    workflow_id: UUID | None
-    team_definition_id: UUID | None
-
-
-async def check_message_target(db: AsyncSession, request: MessageRequest) -> UUID | None:
-    """发言准入之前的读校验，返回本次实际生效的 Workflow（分发判据）。
-
-    已有会话：只有创建者能继续发消息，且不能借本次请求切换已绑定的 Agent / Workflow / Team。新会话带 Workflow：
-    前置校验它可运行，让 404 / 409 走普通 JSON 错误响应，而不是进入流式生产者后只留日志；准入里还会再校验一次。
-    """
-    session = None
-    if request.session_id:
-        session = await SessionService(db).require_write_access(
-            request.session_id, request.user_id, request.workspace_id
-        )
-        if request.agent_id is not None and request.agent_id != session.agent_id:
-            raise AgentException.message("已有会话不能切换Agent", status_code=409)
-        # 与 Agent 的规则同构；会话已锁定 Agent 时再带 workflow_id 同样视为切换。
-        if request.workflow_id is not None and request.workflow_id != session.workflow_id:
-            raise AgentException.message("已有会话不能切换Workflow", status_code=409)
-        # 只在请求带了 Team 时才读会话上的 Team：会话建立后不能再绑定或切换 Team。
-        if (
-            request.team_definition_id is not None
-            and request.team_definition_id != session.team_definition_id
-        ):
-            raise AgentException.message("已有会话不能切换Team", status_code=409)
-    elif request.workflow_id is not None:
-        # 局部导入：workflow.service 经 agent.service 回到本模块，模块级导入成环。
-        from workflow.service import WorkflowService
-
-        await WorkflowService(db).require_runnable(request.workflow_id, request.workspace_id)
-    return SessionService.resolve_effective_workflow_id(request.workflow_id, session)
-
-
 async def list_sessions(db: AsyncSession, user_id: UUID, workspace_id: UUID) -> list[SessionResponse]:
     """当前工作区内由所有权、可见性或共享范围授予读取权的普通会话。"""
     service = SessionService(db)
@@ -2700,15 +3130,21 @@ async def list_session_turns(
             started_message_id=turn.started_message_id,
             created_at=turn.created_at,
             duration_ms=turn.duration_ms,
+            execution_target=turn.execution_target,
+            collaboration=turn.collaboration,
             unknown_tool_calls=[
                 UnknownToolCallResponse(
                     tool_use_id=call.tool_use_id,
                     tool_name=call.tool_name,
                     source=call.source,
                     status="unknown",
-                    input_summary=summarize_input(call.input_args),
+                    input_summary=(
+                        "团队邮件正文已隐藏" if call.tool_name == "SendMessage"
+                        else summarize_input(call.input_args)
+                    ),
                     started_at=call.started_at,
                     sub_run_id=_sub_run_id(call.caller_key),
+                    activation_id=call.run_id if call.run_id != turn.turn_id else None,
                 )
                 for call in turn.unknown_calls
             ],
@@ -2766,7 +3202,7 @@ async def update_session(
     workspace_id: UUID,
     changes: dict[str, Any],
 ) -> SessionResponse:
-    """改标题或模型选项；changes 只含客户端显式提交的字段。"""
+    """只更新显式提交的标题、模型选项和默认执行对象。"""
     service = SessionService(db)
     session = await service.update_options(session_id, user_id, workspace_id, changes)
     return await service.response(session, user_id, workspace_id)

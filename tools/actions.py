@@ -9,6 +9,8 @@ Workflow 节点各自拼接执行参数。
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -22,7 +24,8 @@ from core.events import ORCHESTRATOR_ACTOR, Actor
 from harness.app.ports import SubAgentLauncher
 from harness.app.sandbox_port import SessionSandbox
 from harness.app.tool_set import ToolSet
-from harness.domain.review import check_capability
+from harness.domain.collaboration import Collaboration, TeamPlan
+from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS, check_capability, check_plan_arguments
 from harness.domain.tool import (
     ScopedGrant,
     ShellAccess,
@@ -36,6 +39,8 @@ from hooks import HookContext, HookEvent, get_hook_registry
 from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
+
+TEAM_TOOL_BLOCKED = "当前团队状态不允许该操作，请确认分工或澄清需求"
 
 
 class CallLedger(Protocol):
@@ -198,10 +203,16 @@ class ToolExecutor:
         principal_name: str | None = None,
         execution_context: ToolExecutionContext | None = None,
         round_tool_names: frozenset[str] | None = None,
+        plan_mode: bool = False,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
         call: ToolCallKey | None = None,
         sandbox: SessionSandbox | None = None,
+        team_delegate: Callable[[TeamPlan], Awaitable[str]] | None = None,
+        team_wait: Callable[[], Awaitable[str]] | None = None,
+        team_snapshot: Callable[[], Collaboration] | None = None,
+        team_tool_allowed: Callable[[str], bool] | None = None,
+        resuming: bool = False,
     ) -> ToolOutput:
         """执行工具并记录调用状态。
 
@@ -266,6 +277,17 @@ class ToolExecutor:
 
         # PreToolUse:可拦截(block)或改写入参(updated_input)。permission 已在
         # 更高层(orchestrator _execute_tool_calls)裁决过,此处 hook 只能更严,不能提权。
+        # 正式分工和已获审批的调用必须保持原参数，避免 Hook 改写嵌套内容后扩大授权。
+        if tool_name != "TeamDelegate":
+            team_delegate = None
+        if tool_name != "TeamWait":
+            team_wait = None
+        if tool_name not in ("TeamList", "ListMessages"):
+            team_snapshot = None
+        approved = None
+        if team_delegate is not None or (resuming and team_tool_allowed is not None):
+            approved = input_args
+            input_args = deepcopy(approved)
         pre_outcomes = await hooks.trigger(
             HookContext(
                 event=HookEvent.PRE_TOOL_USE,
@@ -284,7 +306,39 @@ class ToolExecutor:
             if blocked is None and outcome.block is not None:
                 blocked = outcome.block
 
+        if approved is not None:
+            if input_args != approved:
+                blocked = "团队工具参数在审核后发生变化，未执行操作"
+            input_args = approved
+        plan_denied = False
+        if plan_mode and blocked is None:
+            # Hook 可能改写参数。规划模式的委派和契约查询限制须对最终实际入参生效。
+            if (
+                round_tool_names is None
+                or tool_name not in round_tool_names
+                or tool_name not in PLAN_MODE_ALLOWED_TOOLS
+            ):
+                blocked = "规划期间该工具不可用。"
+            else:
+                blocked = check_plan_arguments(tool_name, input_args)
+            plan_denied = blocked is not None
+        if team_tool_allowed is not None and blocked is None:
+            if tool_name not in self.registry.names:
+                blocked = "当前团队没有可用的该项工具"
+            elif not team_tool_allowed(tool_name):
+                blocked = TEAM_TOOL_BLOCKED
         if blocked is not None:
+            if (
+                plan_denied
+                or team_tool_allowed is not None
+                or team_delegate is not None
+                or team_wait is not None
+            ):
+                # 审批恢复时已有账本行，沿用原票据收尾，模型与工具历史都收到错误结果。
+                ticket = await ledger.start(tool_name, input_args)
+                output = ToolOutput.error(blocked)
+                await ledger.finish(ticket, output)
+                return output
             # 被 PreToolUse hook 拦截:不执行工具,留一条失败记录,把拦截理由作为结果回给模型。
             await ledger.reject(tool_name, input_args, blocked)
             return ToolOutput.ok(blocked)
@@ -317,6 +371,7 @@ class ToolExecutor:
                     profile=resolved_profile,
                     allowed_tool_names=self.registry.names,
                     round_tool_names=round_tool_names,
+                    plan_mode=plan_mode,
                     allowed_skill_names=allowed_skill_names,
                     shell_access=shell_access,
                     shell_tmp_root=shell_tmp_root,
@@ -325,6 +380,9 @@ class ToolExecutor:
                     wake=wake,
                     call=call,
                     sandbox=sandbox,
+                    team_delegate=team_delegate,
+                    team_wait=team_wait,
+                    team_snapshot=team_snapshot,
                 )
                 output = await tool.execute(input_args, ctx)
             except AgentException as exc:
@@ -422,6 +480,10 @@ class ToolGateway:
     shell_tmp_root: Path | None = None
     subagents: SubAgentLauncher | None = None
     scoped: ScopedGrant | None = None
+    team_delegate: Callable[[TeamPlan], Awaitable[str]] | None = None
+    team_wait: Callable[[], Awaitable[str]] | None = None
+    team_snapshot: Callable[[], Collaboration] | None = None
+    team_tool_allowed: Callable[[str], bool] | None = None
     context: ToolExecutionContext = field(init=False)
     executor: ToolExecutor = field(init=False)
 
@@ -485,6 +547,8 @@ class ToolGateway:
         shell_tmp_root: Path | None = None,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
+        team_delegate: Callable[[TeamPlan], Awaitable[str]] | None = None,
+        team_wait: Callable[[], Awaitable[str]] | None = None,
     ) -> ToolGateway:
         """创建网关并在构造期裁剪工具集合。
 
@@ -520,6 +584,8 @@ class ToolGateway:
             shell_tmp_root=shell_tmp_root,
             subagents=subagents,
             scoped=scoped,
+            team_delegate=team_delegate,
+            team_wait=team_wait,
         )
 
     @classmethod
@@ -538,6 +604,8 @@ class ToolGateway:
         shell_tmp_root: Path | None = None,
         subagents: SubAgentLauncher | None = None,
         scoped: ScopedGrant | None = None,
+        team_delegate: Callable[[TeamPlan], Awaitable[str]] | None = None,
+        team_wait: Callable[[], Awaitable[str]] | None = None,
     ) -> ToolGateway:
         """从已有注册表构造网关，并严格校验其能力边界。
 
@@ -568,6 +636,8 @@ class ToolGateway:
             shell_tmp_root=shell_tmp_root,
             subagents=subagents,
             scoped=scoped,
+            team_delegate=team_delegate,
+            team_wait=team_wait,
         )
 
     def validate_input(self, name: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -597,13 +667,14 @@ class ToolGateway:
         agent_id: UUID | None = None,
         allowed_skill_names: frozenset[str] | None = None,
         round_tool_names: frozenset[str] | None = None,
+        plan_mode: bool = False,
     ) -> ToolOutput:
         """执行工具，profile、身份和资源边界只能来自网关自身。
 
         参数中的 ``allowed_skill_names``、``shell_access``、``shell_tmp_root``
         和 ``agent_id`` 仅为迁移期兼容保留，不能用来扩大网关创建时的能力。
         否则持有一个受限网关的内部调用方可以在执行时临时换成更宽权限。
-        ``round_tool_names`` 只会进一步收窄委派出去的子 Agent 的工具，不扩大本网关的能力。
+        主线按当前规划状态传入 ``plan_mode`` 和 ``round_tool_names``，只可收窄本网关的能力。
         tool_use_id 是账本键里的模型侧调用 ID；message_id 是发起它的 assistant 消息（lead 才有）；
         existing 是账本里已有的记录（审批后执行、safe 重放），None 表示新调用。
         """
@@ -643,8 +714,14 @@ class ToolGateway:
             shell_tmp_root=self.context.shell_tmp_root,
             execution_context=self.context,
             round_tool_names=round_tool_names,
+            plan_mode=plan_mode,
             subagents=self.subagents,
             scoped=self.scoped,
+            team_delegate=self.team_delegate,
+            team_wait=self.team_wait,
+            team_snapshot=self.team_snapshot,
+            team_tool_allowed=self.team_tool_allowed,
+            resuming=existing is not None,
             call=call,
             sandbox=binding.sandbox(
                 session_id=session_id,

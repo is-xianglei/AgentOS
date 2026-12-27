@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import io
 import json
-import re
 import stat
 import zipfile
 import zlib
@@ -17,8 +16,8 @@ from uuid import UUID
 from redis.exceptions import RedisError
 
 from application.models import ApplicationArtifactRecord
+from application.runtime_versions import SUPPORTED_RUNTIME_SDK_VERSIONS
 from core import object_storage
-from core.config import settings
 from core.errors import AgentException
 from core.redis_client import build_redis_clients
 from core.storage_names import APPLICATION_SOURCE, APPLICATION_SOURCE_GRANT, redis_prefix
@@ -27,6 +26,7 @@ TEMPLATE_ROOT = Path(__file__).resolve().parents[1] / "deploy/cube-template"
 
 
 MAX_SOURCE_BYTES = 32 * 1024 * 1024
+MAX_EDITABLE_FILE_BYTES = 2 * 1024 * 1024
 _MAX_EXPANDED_BYTES = 128 * 1024 * 1024
 _MAX_FILES = 10_000
 
@@ -82,6 +82,29 @@ def _validate_zip(data: bytes) -> str:
     except (zipfile.BadZipFile, NotImplementedError, OSError, EOFError, zlib.error) as exc:
         raise AgentException.message("无法读取源码 ZIP", status_code=422) from exc
     return hashlib.sha256(data).hexdigest()
+
+
+def paths_overlap(first: str, second: str) -> bool:
+    return first == second or first.startswith(f"{second}/") or second.startswith(f"{first}/")
+
+
+def read_editable_source(data: bytes, protected_files: tuple[str, ...]) -> dict[str, bytes]:
+    """主线工具和成员材料共用同一解包边界，保护文件不交给模型。"""
+    _validate_zip(data)
+    files: dict[str, bytes] = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for item in archive.infolist():
+            if item.is_dir():
+                continue
+            path = item.orig_filename
+            if item.file_size > MAX_EDITABLE_FILE_BYTES:
+                raise AgentException.message(
+                    "应用文件超过 2 MiB", {"path": path}, status_code=413
+                )
+            if any(paths_overlap(path, protected) for protected in protected_files):
+                continue
+            files[path] = archive.read(item)
+    return files
 
 
 async def validate_source(data: bytes) -> SourceArchive:
@@ -202,17 +225,17 @@ async def read_source(artifact: ApplicationArtifactRecord) -> bytes:
 
 @lru_cache(maxsize=1)
 def template_manifest() -> dict[str, Any]:
-    """按部署清单固定沙箱模板、源码及 SDK 摘要。"""
-    manifest = json.loads((TEMPLATE_ROOT / "manifest.json").read_text(encoding="utf-8"))
-    template_ref = settings.cube_template_id
-    if not template_ref:
-        raise AgentException.message("请先配置应用构建沙箱模板", status_code=503)
-    manifest["sandbox_template_id"] = template_ref
+    """登记工程源码及 SDK，不把部署节点选择的沙箱镜像写进工程版本。"""
+    descriptor = json.loads((TEMPLATE_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    keys = ("template_name", "version_number", "runtime_sdk_version", "toolchain")
+    manifest = {key: descriptor[key] for key in keys}
     manifest["protected_files"] = [
         line.strip()
         for line in (TEMPLATE_ROOT / "protected-files.txt").read_text().splitlines()
         if line.strip()
     ]
+    if manifest["runtime_sdk_version"] not in SUPPORTED_RUNTIME_SDK_VERSIONS:
+        raise AgentException.message("发布模板使用了不支持的 SDK 版本", status_code=503)
     sdk = TEMPLATE_ROOT / "application-runtime-sdk" / manifest["runtime_sdk_version"]
     if not (sdk / "mod.ts").is_file():
         raise AgentException.message("发布模板缺少 SDK 入口", status_code=503)
@@ -221,11 +244,6 @@ def template_manifest() -> dict[str, Any]:
     toolchain["sdk_sha256"] = hashlib.sha256(
         sdk_archive(manifest["runtime_sdk_version"])
     ).hexdigest()
-    # 自建 Cube 可能只提供模板 ID，使用独立前缀区分平台引用与仓库摘要。
-    if "image_digest" not in manifest:
-        manifest["image_digest"] = f"cube:{template_ref}"
-    elif not re.fullmatch(r"sha256:[0-9a-f]{64}", str(manifest["image_digest"])):
-        raise AgentException.message("模板清单的镜像摘要格式错误", status_code=503)
     return manifest
 
 

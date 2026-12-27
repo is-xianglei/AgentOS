@@ -2,7 +2,7 @@
 
 运行时在 runtime 包里，依赖 session、tools 等 feature 域，应用层不导入它，只认这里声明的端口：
 AgentRunner、WorkflowRunner 描述运行时要提供的能力，runtime 的 AgentRuntime、WorkflowRuntime 天然满足。
-具体类由装配方以工厂形式注入，目前是 api/deps.py 的 get_agent_service，阶段 7 改由组装根装配。
+两种运行时由组装根以工厂形式注入。
 """
 
 from collections.abc import Awaitable, Callable
@@ -11,6 +11,8 @@ from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from harness.domain.execution import ExecutionRouting
 
 
 @dataclass(frozen=True)
@@ -80,8 +82,7 @@ class AgentRunner(Protocol):
     """主 Agent 运行时：准入（发言入队后启动后台执行）、提交人工交互的决定（接着运行同一轮次）、
     取消运行暂停点。
 
-    team_definition_id 只在新建 Team 会话或已有会话请求里带了 Team 时传入，否则不传；client_input_id 同样只在请求
-    带了时传入。
+    team_definition_id 表示当前发言选用的 Team。routing 区分本次选择与会话默认值。
     """
 
     async def start(
@@ -96,6 +97,7 @@ class AgentRunner(Protocol):
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
         application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> ExecutionHandle: ...
 
     async def start_resume(
@@ -128,10 +130,12 @@ class WorkflowRunner(Protocol):
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> ExecutionHandle: ...
 
 
-# 运行时绑定请求作用域的数据库会话，每次调用现建一个实例，所以注入的是工厂而不是实例。
+# 每次调用创建独立的运行时，准入使用请求会话，后台执行另开会话。
 type AgentRunnerFactory = Callable[[], AgentRunner]
 type WorkflowRunnerFactory = Callable[[], WorkflowRunner]
 type TurnCanceller = Callable[[AsyncSession, UUID, UUID], Awaitable[CancelledTurn]]
@@ -140,8 +144,7 @@ type TurnCanceller = Callable[[AsyncSession, UUID, UUID], Awaitable[CancelledTur
 class AgentService:
     """对外的 Agent 入口：只做分发与运行时编排。
 
-    鉴权、会话写权限与「已有会话不能切换 Agent / Workflow / Team」等会话级校验仍在 HTTP 层完成，
-    这里收到的参数都已可信。
+    上游解析当前发言的执行对象，准入时由会话服务核对默认值并保存本轮选择。
     """
 
     def __init__(
@@ -168,6 +171,7 @@ class AgentService:
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
         application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> ExecutionHandle:
         """发一条用户消息：指定了 Workflow 走 Workflow 运行时，否则走主 Agent 运行时（含 Team 会话）。
         client_input_id（客户端发言ID）只在请求带了时传给运行时，没带时运行时入参与之前相同。"""
@@ -175,30 +179,27 @@ class AgentService:
             raise ValueError("同一次请求不能同时指定Agent和Workflow")
         if team_definition_id is not None and (agent_id is not None or workflow_id is not None):
             raise ValueError("同一次请求不能同时指定Team和Agent或Workflow")
-        if workflow_id is not None:
-            # 没有模型选项时不传该参数，让运行时使用自己的默认值。
-            workflow_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
-            if model_options:
-                workflow_kwargs["model_options"] = model_options
-            if client_input_id is not None:
-                workflow_kwargs["client_input_id"] = client_input_id
-            if artifact_ids:
-                workflow_kwargs["artifact_ids"] = artifact_ids
-            return await self._workflow_runner().start(db, session_id, content, **workflow_kwargs)
-
-        agent_kwargs: dict[str, Any] = {"agent_id": agent_id}
-        # 不带 Team 时不传该参数，普通会话的运行时入参保持原样。
-        if team_definition_id is not None:
-            agent_kwargs["team_definition_id"] = team_definition_id
+        # 两条准入路径使用同一份输入信息，缺省项留给运行时沿用会话设置。
+        options: dict[str, Any] = {}
         if model_options:
-            agent_kwargs["model_options"] = model_options
+            options["model_options"] = model_options
         if client_input_id is not None:
-            agent_kwargs["client_input_id"] = client_input_id
+            options["client_input_id"] = client_input_id
         if artifact_ids:
-            agent_kwargs["artifact_ids"] = artifact_ids
+            options["artifact_ids"] = artifact_ids
         if application_context is not None:
-            agent_kwargs["application_context"] = application_context
-        return await self._agent_runner().start(db, session_id, content, **agent_kwargs)
+            options["application_context"] = application_context
+        if routing is not None:
+            options["routing"] = routing
+        if workflow_id is not None:
+            return await self._workflow_runner().start(
+                db, session_id, content, workflow_id=workflow_id, **options
+            )
+        if team_definition_id is not None:
+            options["team_definition_id"] = team_definition_id
+        return await self._agent_runner().start(
+            db, session_id, content, agent_id=agent_id, **options
+        )
 
     async def resume(
         self,

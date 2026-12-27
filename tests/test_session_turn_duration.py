@@ -20,6 +20,7 @@ def test_turn_summaries_expose_wall_clock_duration_and_null_for_incomplete(
         created_at=started_at,
         started_at=started_at,
         completed_at=completed_at,
+        execution_target=None,
     )
     running = SimpleNamespace(
         id=uuid4(),
@@ -28,6 +29,7 @@ def test_turn_summaries_expose_wall_clock_duration_and_null_for_incomplete(
         created_at=started_at,
         started_at=started_at,
         completed_at=None,
+        execution_target=None,
     )
 
     service = SessionService(object())

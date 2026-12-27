@@ -3,6 +3,6 @@ set -eu
 
 project=$(mktemp -d)
 trap 'rm -rf "$project"' EXIT
-agentos-frontend-init "$project/application"
+cp -R /tmp/build-project "$project/application"
 cd "$project/application"
 deno install --frozen

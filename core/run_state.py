@@ -18,6 +18,7 @@ run_snapshot 帧的 state 即 TurnState.to_dict(),是给前端的契约(字段�
                               接口或停止按钮补写的 run_end(interrupted, cancelled=true))或执行以
                               awaiting_interaction 之外的状态结束后为 null,不保留「已取消」的交互
     workflow                  workflow_progress 节点列表,member 按 member_id、其余按 phase 去重保序
+    collaboration             最近一次团队协作进度，包含分工、交付、验收和构建版本
     errors                    [{error, sequence}],只放主线的 error,按出现顺序累积
     context_usage             最近一次主 Agent 模型调用的 context_window 快照，未收到时为 null
     context_usage_sequence    该快照的事件序号，续跑时与已落库的水位比较
@@ -320,6 +321,7 @@ class TurnState:
     tasks: list[dict[str, Any]] | None = None
     interaction: dict[str, Any] | None = None
     workflow: tuple[dict[str, Any], ...] = ()
+    collaboration: dict[str, Any] | None = None
     errors: tuple[dict[str, Any], ...] = ()
     main: MainState = field(default_factory=MainState)
     sub_runs: tuple[SubRunState, ...] = ()
@@ -349,6 +351,7 @@ class TurnState:
             "tasks": self.tasks,
             "interaction": self.interaction,
             "workflow": list(self.workflow),
+            "collaboration": self.collaboration,
             "errors": list(self.errors),
             "main": self.main.to_dict(),
             "sub_runs": [run.to_dict() for run in self.sub_runs],
@@ -376,6 +379,7 @@ class TurnState:
             tasks=data.get("tasks"),
             interaction=data.get("interaction"),
             workflow=tuple(dict(item) for item in data.get("workflow", ())),
+            collaboration=data.get("collaboration"),
             errors=tuple(dict(item) for item in data.get("errors", ())),
             main=MainState.from_dict(main) if main is not None else MainState(),
             sub_runs=tuple(SubRunState.from_dict(item) for item in data.get("sub_runs", ())),
@@ -520,6 +524,18 @@ def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         interaction = state.interaction
     else:
         interaction = None
+    collaboration = state.collaboration
+    if (
+        collaboration and collaboration.get("phase") != "blocked"
+        and status in ("interrupted", "failed", "needs_attention")
+    ):
+        members = []
+        for member in collaboration.get("members", ()):
+            if member.get("status") in ("running", "pending"):
+                member = {**member, "status": "interrupted"}
+            members.append(member)
+        note = "已停止协作" if status == "interrupted" else "本轮未正常完成"
+        collaboration = {**collaboration, "phase": "blocked", "note": note, "members": members}
     # 取消、失租、进程中断时子运行不发终止帧,执行结束即收口;主线不动。
     return replace(
         state,
@@ -527,6 +543,7 @@ def _on_run_end(state: TurnState, event: Mapping[str, Any]) -> TurnState:
         status=status,
         cancelled=bool(event.get("cancelled")),
         run_end=dict(event),
+        collaboration=collaboration,
         application_ui_command=None,
         interaction=interaction,
         sub_runs=tuple(_close(run) for run in state.sub_runs),
@@ -577,6 +594,13 @@ def _progress_key(progress: Mapping[str, Any]) -> tuple[Any, ...]:
     if progress.get("phase") == "member":
         return ("member", progress.get("member_id"))
     return (progress.get("phase"),)
+
+
+def _on_collaboration(state: TurnState, event: Mapping[str, Any]) -> TurnState:
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return state
+    return replace(state, collaboration=dict(data))
 
 
 def _on_workflow_progress(state: TurnState, event: Mapping[str, Any]) -> TurnState:
@@ -793,6 +817,7 @@ _HANDLERS: dict[str, Callable[[TurnState, Mapping[str, Any]], TurnState]] = {
     "input_claimed": _on_input_claimed,
     "interaction_request": _on_interaction,
     "workflow_progress": _on_workflow_progress,
+    "collaboration_progress": _on_collaboration,
     "turn_start": _on_main_turn_start,
     "turn_end": _on_main_turn_end,
     "context_usage": _on_context_usage,

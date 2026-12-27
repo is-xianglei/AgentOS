@@ -22,14 +22,21 @@ from harness.app.ports import (
 )
 from harness.app.tool_resolver import ResolvedScope
 from harness.app.tool_set import ToolSet
-from harness.domain.prompts.team import render_team_roster
-from harness.domain.review import PLAN_MODE_ALLOWED_TOOLS
+from harness.domain.prompts.team import render_team_assignment, render_team_roster
+from harness.domain.review import (
+    APPLICATION_WORKSPACE_TOOLS,
+    PLAN_MODE_CONTEXT_READ_TOOLS,
+    PLAN_MODE_DEFAULT_TOOLS,
+)
+from harness.domain.roles.subagent import SubAgentSpec
 from harness.domain.tool import (
     ScopedGrant,
     ToolBinding,
     ToolProfile,
     select_scoped,
 )
+from runtime.consultation import CONSULTATION_READ_TOOLS
+from runtime.operations.activation import TeammateSource
 from runtime.operations.config import read_turn_config
 from session.contexts import context_only_tool_names, get_context_kind
 from session.service import SessionView
@@ -37,6 +44,32 @@ from tools.actions import CallBinding, ToolGateway
 
 # Team 会话的成员由名单固定：本回合可见工具去掉建团队与派生队友，按名查策略的全集不裁。
 TEAM_SESSION_HIDDEN_TOOLS: tuple[str, ...] = ("TeamCreate", "TeamSpawn")
+TEAM_MAILBOX_TOOLS = frozenset({"TeamList", "SendMessage", "ListMessages"})
+_SESSION_TASK_TOOLS = frozenset({"TaskCreate", "TaskGet", "TaskUpdate", "TaskList"})
+
+
+def configure_teammate_spec(
+    spec: SubAgentSpec,
+    source: TeammateSource,
+    context_kind: str | None,
+) -> SubAgentSpec:
+    """单轮队友只处理邮箱分工，不能跨到会话任务或主线业务工具。"""
+    assignment = source.assignment
+    if assignment is None or not source.team_name or spec.agent_id != assignment.agent_id:
+        raise AgentException.message("团队成员与本轮分工不匹配", status_code=409)
+    excluded = context_only_tool_names() | _SESSION_TASK_TOOLS
+    if context_kind is not None:
+        kind = get_context_kind(context_kind)
+        if kind is None:
+            raise AgentException.message("成员所属业务上下文已失效", status_code=409)
+        excluded = excluded.union(kind.hidden_tools)
+    allowed = tuple(name for name in spec.allowed_tools or () if name not in excluded)
+    read_only = source.read_only or context_kind is not None or assignment.stage == "review"
+    if read_only:
+        permitted = CONSULTATION_READ_TOOLS | TEAM_MAILBOX_TOOLS
+        allowed = tuple(name for name in allowed if name in permitted)
+    reminder = render_team_assignment(source.team_name, assignment, read_only=read_only)
+    return replace(spec, allowed_tools=allowed, critical_reminder=reminder)
 
 
 @dataclass(frozen=True)
@@ -48,7 +81,7 @@ class TurnConfiguration:
     - delegate_catalog：可委派 Agent 目录，只有默认 Agent 才有；
     - tools、gateway：本回合可见的工具集（平台工具在前，作用域工具按名字排序在后），以及冻结了
       身份与边界的执行网关；网关带着子代理启动器与本回合的作用域工具，Agent 工具经它启动子代理；
-    - policies：本回合按名查策略的策略全集，即 scoped.policies，不按可见集裁剪：
+    - policies：本回合按名查策略的全集，包含上下文对同名工具的覆盖，不按可见集裁剪：
       被裁掉的工具按可见集查会变成未知工具，从而跳过能力检查；
     - scoped：本回合解析出的作用域工具与故障；请求路径和未解析时为 ResolvedScope.platform_only；
     - model：主模型，注入客户端时取客户端自带的默认参数，按会话配置之前为 None；
@@ -76,7 +109,9 @@ class TurnConfiguration:
     context_kind: str | None = None
     context_id: UUID | None = None
     context_prompt: str | None = None
+    builtin_skill_names: tuple[str, ...] = ()
     team_roster: str | None = None
+    plan_context_reads: frozenset[str] = frozenset()
 
     @classmethod
     def for_lead(
@@ -202,15 +237,41 @@ class TurnConfiguration:
             tools = base_tools.only(*runtime_names)
         # 上下文专用工具：先统一剔除，再把当前上下文的工具实例注入回合与策略全集。
         context_prompt: str | None = None
-        context_tools = context_only_tool_names()
-        tools = tools.without(*context_tools)
+        builtin_skill_names: tuple[str, ...] = ()
+        plan_context_reads: frozenset[str] = frozenset()
+        excluded = context_only_tool_names()
+        if context_kind is not None:
+            # 业务会话只接受当前上下文显式注入的应用工具，模型和执行网关共用此范围。
+            excluded = excluded | APPLICATION_WORKSPACE_TOOLS
+        # 只有运行中的 Team 负责人持有分工与等待回调，稍后按冻结名单单独加入工具。
+        tools = tools.without(*excluded, "TeamDelegate", "TeamWait")
         context_policies = resolved.policies
         if context_kind is not None:
             kind = get_context_kind(context_kind)
             if kind is not None:
-                tools = tools.without(*kind.hidden_tools).with_tools(*kind.tools)
-                context_policies = context_policies.with_tools(*kind.tools)
+                tools = tools.without(*kind.hidden_tools)
+                context_tools = kind.tools_for(tools.names)
+                if kind.builtin_skills:
+                    # 未经组装根装配时，不能把平台名称授权给普通工作区工具。
+                    required = {"Skill", "SkillResource"}
+                    if "SkillRun" in tools.names:
+                        required.add("SkillRun")
+                    if not required.issubset(tool.name for tool in context_tools):
+                        raise AgentException.message("当前业务上下文的内置技能工具未完整装配")
+                tools = tools.with_tools(*context_tools)
+                context_policies = context_policies.with_tools(*kind.tools, *kind.tool_overrides)
                 context_prompt = kind.prompt_fragment(context_state or {})
+                # 规划权限只取本轮已绑定上下文注入的读取工具。
+                if context_id is not None:
+                    builtin_skill_names = kind.builtin_skills
+                    if allowed_skill_names is not None:
+                        allowed_skill_names = allowed_skill_names.union(builtin_skill_names)
+                    plan_context_reads = frozenset(
+                        tool.name for tool in kind.tools
+                        if tool.name in PLAN_MODE_CONTEXT_READ_TOOLS
+                        and tool.source is None
+                        and tool.policy.category == "read"
+                    )
         if team_roster is not None:
             tools = tools.without(*TEAM_SESSION_HIDDEN_TOOLS)
         # 作用域工具接在平台工具裁剪结果之后；Plan Mode 的逐轮裁剪仍由 tools_for_mode 负责。
@@ -253,7 +314,9 @@ class TurnConfiguration:
             context_kind=context_kind,
             context_id=context_id,
             context_prompt=context_prompt,
+            builtin_skill_names=builtin_skill_names,
             team_roster=team_roster,
+            plan_context_reads=plan_context_reads,
         )
 
     @property
@@ -272,7 +335,7 @@ class TurnConfiguration:
     def tools_for_mode(self, plan_mode: bool) -> ToolSet:
         """本轮实际生效的工具集：Plan Mode 只留只读白名单，否则去掉两个 Plan 工具。"""
         if plan_mode:
-            return self.tools.only(*PLAN_MODE_ALLOWED_TOOLS)
+            return self.tools.only(*PLAN_MODE_DEFAULT_TOOLS, *self.plan_context_reads)
         return self.tools.without("ExitPlanMode", "WritePlan")
 
     def model_override(self, session: SessionView) -> str | None:
@@ -317,6 +380,7 @@ async def configure_turn(
     injected: ModelClient | None = None,
     resolved: ResolvedScope | None = None,
     resolve_compactor: bool = True,
+    coordinated_team: bool = False,
 ) -> TurnConfiguration:
     """按会话绑定解析本次运行的提示词、模型、Tool 与 Skill 边界。
 
@@ -334,7 +398,7 @@ async def configure_turn(
         session.id,
         workspace_id,
         session.agent_id,
-        session.team_definition_id,
+        None if session.temporary or coordinated_team else session.team_definition_id,
     )
     compact_model: ResolvedModel | None = None
     database_model = False
@@ -345,6 +409,12 @@ async def configure_turn(
         database_model = model.provider_record_id is not None
         if resolve_compactor:
             compact_model = await models.resolve(db, workspace_id, user_id, "compact")
+    if coordinated_team:
+        # 负责人保留本轮邮箱，成员名单与正式分工由执行快照确定。
+        tools = tools.without(*TEAM_SESSION_HIDDEN_TOOLS, "Agent")
+    elif session.temporary or session.workflow_id is not None:
+        # 临时委派和工作流不能接管常驻名单和信箱。
+        tools = tools.without(*TEAM_SESSION_HIDDEN_TOOLS, *TEAM_MAILBOX_TOOLS)
     model_fields: dict[str, Any] = {
         "tools": tools,
         "resolved": resolved,
@@ -357,10 +427,15 @@ async def configure_turn(
         # 只有默认 Agent 能委派,可委派目录只在这个分支加载;Team 会话的 lead 也是默认 Agent。
         team_roster = None
         if source.roster is not None:
+            # 本轮临时名单由执行快照提供，使用常驻名单时必须能找到实际成员。
+            if binding is not None and not source.roster:
+                raise AgentException.message("当前团队没有可执行的成员", status_code=409)
             team_roster = render_team_roster(source.roster)
         return TurnConfiguration.for_lead(
             binding,
-            delegate_catalog=render_delegate_catalog(source.delegate_catalog),
+            delegate_catalog=(
+                None if coordinated_team else render_delegate_catalog(source.delegate_catalog)
+            ),
             team_roster=team_roster,
             context_kind=source.context_kind,
             context_id=source.context_id,

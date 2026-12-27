@@ -16,7 +16,9 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from harness.app.sandbox_port import SandboxCallScope, SandboxDriver, SessionSandbox
+from harness.domain.prompts.sandbox import SANDBOX_RESET_NOTICE
 from harness.domain.sandbox import (
     CommandNotFound,
     CommandProgress,
@@ -40,7 +42,7 @@ from harness.domain.sandbox import (
     tail_text,
     user_for,
 )
-from harness.domain.tool import ShellAccess, WakeSink
+from harness.domain.tool import CONTEXT_LEADS, ShellAccess, WakeSink
 from sandbox.schemas import CommandOpen, CommandOutcome, CommandRow, SandboxBinding
 from sandbox.service import (
     CreationRequest,
@@ -76,8 +78,6 @@ _TOUCH_INTERVAL_SECONDS = 60
 _LIST_LIMIT = 20
 # 给模型的字符上限折算成从沙箱取的字节数：UTF-8 一个字符最多 4 字节。
 _BYTES_PER_CHAR = 4
-
-_RESET_NOTICE = "[注意] 会话沙箱已丢失并重建，工作区里的文件与运行中的命令都已不在。"
 
 
 @dataclass(frozen=True)
@@ -161,7 +161,7 @@ class SessionSandboxes:
                     ref = await driver.resume(binding.ref())
                 except SandboxGone:
                     await self.mark_lost(db, binding)
-                    reset_notice = _RESET_NOTICE
+                    reset_notice = SANDBOX_RESET_NOTICE
                     continue
                 await self._reconcile_spec(db, driver, config, binding, ref)
                 await self._touch(db, binding)
@@ -323,6 +323,20 @@ class CallSandbox:
         self._scope = scope
         self._run_as = user_for(scope.access)
         self._bound: BoundSandbox | None = None
+
+    async def development_resources(self) -> tuple[SandboxDriver, SandboxConfig]:
+        """开发工具先持久化调用意图，释放业务事务后再操作独立的草稿卷。"""
+        scope = self._scope
+        if (
+            scope.profile not in CONTEXT_LEADS
+            or scope.call is None
+            or scope.call.caller_key != "lead"
+            or scope.workspace_id is None
+            or scope.user_id is None
+        ):
+            raise AgentException.message("仅应用开发主线可取得开发沙箱资源", status_code=403)
+        await scope.commit_tool_batch(scope.db)
+        return self._sandboxes.driver(), self._sandboxes.config()
 
     async def _acquire(self) -> BoundSandbox:
         if self._bound is None:

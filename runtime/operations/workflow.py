@@ -9,6 +9,7 @@ from core.errors import AgentException
 from core.wake import WakeHint
 from harness.domain.messages import UserMessage
 from harness.domain.tool import ToolCaller
+from runtime.collaboration_context import load_collaboration_context
 from session.service import AssistantReply, SessionService, SessionView
 from team.service import ParentCallState, TeamService
 from workflow.service import WorkflowPlan, WorkflowService
@@ -23,23 +24,31 @@ class WorkflowTurnStart:
     question: UserMessage
     plan: WorkflowPlan | None
     members: dict[str, ParentCallState]
+    task_summary: str = ""
 
 
-async def load_workflow_turn(db: AsyncSession, session_id: UUID, turn_id: UUID) -> WorkflowTurnStart:
+async def load_workflow_turn(
+    db: AsyncSession, session_id: UUID, turn_id: UUID, *, context_kind: str | None = None
+) -> WorkflowTurnStart:
     """读取操作：执行体的现场。轮次不属于该会话时按不存在处理。"""
     sessions = SessionService(db)
     session = await sessions.get_required(session_id)
     turn = await sessions.get_turn_required(turn_id)
     if turn.session_id != session.id:
         raise AgentException.message("交互轮次不存在", status_code=404)
+    view = await sessions.turn_session_view(session, turn)
+    context = await load_collaboration_context(
+        db, session=view, turn_id=turn_id, context_kind=context_kind
+    )
     plan = await WorkflowService(db).turn_plan(turn_id)
     caller = ToolCaller.workflow(turn_id)
     members = await TeamService(db).parent_call_states(caller.run_id, caller.caller_key)
     return WorkflowTurnStart(
-        session=await sessions.view(session),
-        question=await sessions.started_message(turn_id),
+        session=view,
+        question=context.for_member(),
         plan=plan,
         members=members,
+        task_summary=context.question.text[:512],
     )
 
 

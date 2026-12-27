@@ -63,7 +63,65 @@ data: {"type":"text_delta","session_id":"019b1122-3344-7556-8abc-123456789abc","
 }
 ```
 
-`client_input_id` 是可选字符串，用于将客户端的排队发言和后端事件、消息记录对应起来。为了在收到 `input_queued` 前断线后仍能找回这条发言，前端应在发送前生成并持久化唯一值，再随请求提交。UUID 是推荐格式而非字段类型要求。该值也作为幂等键。相同 ID 和内容的重复提交不会重复入队，并返回原发言对应的跟随流；相同 ID 搭配不同内容会返回 `409`。若没有提交 `client_input_id`，且断线前没有收到后端 `input_id`，就无法仅凭 active-turn 确认具体是哪条发言。交互决定请求体和运行时校验由 `interaction/schemas.py` 定义。
+### 执行对象与会话设置
+
+普通聊天、应用开发、正式应用运行和本体在线配置使用相同的请求字段。
+在输入框中通过 `@` 选择执行对象，使用 `type` 和资源 `id` 标识。类型为 `agent`、`team` 或 `workflow`，
+ID 为相应资源的 UUID，Team 使用团队定义 ID。显示名称只在界面展示，服务端不会从正文解析选择。
+
+以下 `POST /api/sessions/messages` 请求只把首条消息交给指定团队。下一条未指定对象的消息
+由系统默认 Agent 处理。使用已预建的空会话时，需带上 `session_id`，已有的默认设置保持不变。
+
+```json
+{
+  "content": "帮我开发订单页面",
+  "execution_target": {
+    "type": "team",
+    "id": "019b1122-3344-7556-8abc-123456789abc"
+  }
+}
+```
+
+| 操作 | 请求与效果 |
+| --- | --- |
+| 通过 `@` 指定本条执行对象 | 发送 `execution_target`，仅本条使用所选对象。新会话和预建空会话的首条发言也遵循这一规则。 |
+| 未指定本条执行对象 | 使用会话默认对象。未设置时使用系统默认 Agent。 |
+| 新建会话时点击“设为会话默认” | 在不带 `session_id` 的发言中传 `default_execution_target`。若同时传入 `execution_target`，本次优先按它执行，保留指定的默认值。 |
+| 已有会话点击“设为会话默认” | 使用 `PATCH /api/sessions/{session_id}` 修改 `default_execution_target`，包括预建的空会话。省略字段保留原设置。 |
+| 点击默认对象标签上的 `×` | 将 `default_execution_target` 设为 `null`，恢复系统默认 Agent。 |
+
+以下 PATCH 请求体将同一会话从开发团队切回系统默认 Agent。
+
+```json
+{
+  "default_execution_target": null
+}
+```
+
+读取 `GET /api/sessions/{session_id}` 时，`data.agent_id`、`data.team_definition_id` 和
+`data.workflow_id` 至多一个非空，全部为空表示系统默认 Agent。客户端根据这三个字段
+回显会话默认对象，不能从最近一次发言的 `execution_target` 推断默认值。
+历史通过 `GET /api/sessions/{session_id}/turns` 获取，按 `turn_id` 关联
+`data[].execution_target`，其中 `null` 表示当时使用了系统默认 Agent。切换默认对象不会重写历史。
+
+活跃轮次、等待审批、排队输入、正在工作的团队成员或相关后台命令会阻止切换，接口返回 `409`。
+发言时资源不存在、不可用或无权访问会返回错误。服务端在实际执行和审批恢复时复核权限。
+客户端遇到明确拒绝时保留草稿、附件和选择，提示用户处理错误。
+旧字段 `agent_id`、`team_definition_id`、`workflow_id` 仍可三选一创建会话，
+已有会话只能沿用原默认对象。请勿将旧字段与新选择字段混用。
+
+### 发言重试与排队
+
+`client_input_id` 是可选的字符串幂等键。建议发送前生成并持久化唯一值，例如 UUID。
+同一用户以原请求重试时，服务端返回原发言的跟随流。复用同一 ID 时更改正文、附件、页面快照、
+显式执行对象或手动默认选择会返回 `409`。原请求未指定对象时，即使默认值已修改，重试仍跟随原任务。
+若未提交 `client_input_id` 且断线前未收到 `input_id`，仅凭 active-turn 无法确认具体发言。
+
+排队按提交时的执行对象处理。相同对象的普通发言可在下一次模型调用前合并。
+显式 `@`（即使与当前默认相同）、Team 和 Workflow 任务各自使用独立轮次，后面的普通发言不会越过它们合并。
+`input_queued.turn_id` 表示当前跟随的轮次，最终归属以认领记录为准。
+若遇到 `awaiting_interaction`，提交决定后需继续核对队列中的独立任务。
+交互决定请求体和运行时校验由 `interaction/schemas.py` 定义。
 
 消息流断开后，先请求 `GET /api/sessions/{session_id}/pending-inputs`，在 `data` 数组中按 `client_input_id` 找仍排队的发言并读取其 `turn_id`。若发言已被认领，则请求 `GET /api/sessions/{session_id}/messages`，在用户消息的 `input_ids` 或 `client_input_ids` 中定位对应项，再用该消息的 `turn_id` 订阅轮次。若请求时没有提供 `client_input_id`，或发言事件已收到，则用后端 `input_id` 对账。`GET /api/sessions/{session_id}/active-turn` 只提供当前最新轮次，适合恢复通用页面订阅，不能单独确定某条排队发言归属的轮次。
 
@@ -96,11 +154,11 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 
 | 字段 | 含义 |
 | --- | --- |
-| `parent_id` | 父级关联键。Agent 子代理对应父工具调用的 `tool.id`。Workflow 成员对应 `member:{agent_id}`。 |
+| `parent_id` | 父级关联键。Agent 子代理对应父工具调用的 `tool.id`，Workflow 成员对应 `member:{agent_id}`。 |
 | `sub_run_id` | 子运行记录 ID 的 `run-{UUID}` 形式。 |
 | `agent_id` | 自建 Agent 的 UUID。内置子代理为显式 `null`。 |
 | `agent_name` | 子代理或成员显示名。 |
-| `task` | 仅子运行的 `sub_type: "turn_start"` 携带，内容为该子运行收到的完整任务文本。 |
+| `task` | 仅子运行的 `sub_type: "turn_start"` 携带。Workflow 为用户原文前 512 字，不附加业务材料、历史或上一步报告。普通 Agent 工具仍传原任务。 |
 
 子运行的 `sub_type` 当前为 `turn_start`、`turn_end`、`block_start`、`block_stop`、`thinking_delta`、`text_delta`、`tool_use`、`tool_result` 或 `error`。子运行不发送 `interaction_request`、`workflow_progress` 或 `context_usage`。
 
@@ -182,6 +240,7 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
     "tasks": [],
     "interaction": null,
     "workflow": [],
+    "collaboration": null,
     "errors": [],
     "main": {
       "segment": 1,
@@ -216,6 +275,7 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 | `tasks` | 最新任务数组，或尚无任务快照时的 `null`。 |
 | `interaction` | 待处理交互对象，或 `null`。只有 `awaiting_interaction` 的 `run_end` 会保留它。 |
 | `workflow` | 当前 Workflow 进度节点数组。 |
+| `collaboration` | 本轮最近一次团队协作进度，未收到时为 `null`。 |
 | `errors` | 主线错误数组，每项为 `{error, sequence}`。 |
 | `main` | 主线块状态，见下方。 |
 | `sub_runs` | 子运行状态数组，按首次出现顺序排列。 |
@@ -402,6 +462,99 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 
 前端应使用 `kind` 和 `schema_version` 选择交互视图。未知类型不应阻塞事件流，可显示无法识别的交互提示。响应字段及校验规则见 `interaction/schemas.py`。交互决定通过 resolve 接口提交，恢复后新执行会先发新的 `run_started`。`run_end.status` 为 `awaiting_interaction` 时，快照继续保留 `interaction`。
 
+### 团队协作进度
+
+协作进度属于会话控制事件。帧包含 `type: "collaboration_progress"`、`sequence` 和 `data`。
+`data` 是服务端提交后发送的完整记录。按当前订阅的会话和轮次归属，只接受更新的 `sequence`，
+整体替换协作记录，包括 `members`、`history` 和 `mailbox`，不向上一帧的数组追加。
+事件本身不另带 `session_id` 或 `turn_id`。
+断线后从 `run_snapshot.state.collaboration` 恢复，轮次结束或事件流过期后按 `turn_id`
+读取 `GET /api/sessions/{session_id}/turns` 返回的 `data[].collaboration`。
+
+选择 Team 时保留执行对象名称。负责人先处理本轮请求，可直接答复、澄清、使用获授权的工具或按需委派。
+实时、断线恢复和历史回放都按以下规则展示 Team 协作。
+
+- `lead_only` 是负责人独自处理的内部标记。此时保留正常对话和工具记录，隐藏协作卡。
+- 仅当 `mailbox[]` 中有 `message_type = "assignment"` 的邮件，或 `members`、`history` 中
+  至少一项分工的 `attempts > 0` 时展示协作卡。`TeamDelegate`、`TeamWait` 工具调用、
+  分工计划或待执行名单均不能单独证明邮件已投递。
+  未实际派发时不显示“等待分派”或空协作卡。
+- 合并当前和此前分工，筛选 `attempts > 0` 且状态不为 `idle`、`pending` 的记录，
+  按本轮 `agent_id` 和 `name` 的组合去重统计参与席位，分母为 `members.length`。
+  同一席位多次接单只计一次，同一 Agent 担任多个席位分别计数。已投递但尚未执行时可显示零人参与。
+  Workflow 沿用原有进度展示规则。
+
+| 字段 | 含义 |
+| --- | --- |
+| `team_name`、`phase`、`note` | 团队名、阶段和说明。阶段包括 `preparing`、`working`、`integrating`、`reviewing`、`completed`、`blocked`、`lead_only`。 |
+| `members[]` | 按冻结名单排列的席位，每个席位保留当前或最近的分工，含 `assignment_id`、`agent_id`、`name`、`role`、`stage`、`task`、`acceptance`、`paths`。执行阶段为 `work` 或 `review`。 |
+| `history[]` | 同轮已被后续分工替换的旧任务，元素与 `members[]` 同结构，保留原分工 ID、尝试次数、交付和采纳记录。缺省按空数组处理。 |
+| `members[].status`、`attempts` | 空闲、待执行、运行、成功、失败、中断分别为 `idle`、`pending`、`running`、`succeeded`、`failed`、`interrupted`。尝试次数按正式分工投递统计，周期交接和追问不增加次数。 |
+| `members[].report`、`decision`、`reason` | 成果摘要、采纳决定和依据。决定为 `accepted`、`partial` 或 `rejected`，未确认时为 `null`。 |
+| `members[].review_build_id`、`history[].review_build_id` | 审查实际关联的构建 UUID。无关联时为 `null`，旧快照可能缺省。 |
+| `mailbox[]` | 本轮真实邮件的投递记录，按写入顺序排列。旧数据可能缺少此字段。 |
+| `clarification_id` | 已处理的澄清标识，尚无澄清时可为空。 |
+| `requires_changes`、`edit_sequence`、`build_id`、`build_status`、`review_round` | 草稿变更要求、编辑序号、对应构建和累计审查次数。构建成功不表示功能测试已执行。 |
+
+负责人可多次调用 `TeamDelegate`，投递后继续工作。用 `assignment_id` 区分每项任务，
+重试保留分工 ID 并创建新的激活。按各席位的 `stage` 和 `status` 展示并行的工作和审查。
+`TeamWait` 等候下一次回信或在途激活全部结束，返回时仍可能有其他任务在执行。
+挂起前收齐在途回执，保留尚未满足投递条件的审查。收到用户澄清后由负责人判断下一步，
+不自动重派原任务。失败和取消会结束未交付的任务。
+
+独立审查按需安排。再次保存不会自动创建复审。仅在非空的 `review_build_id` 与 `build_id`
+完整匹配时将审查关联到当前构建。可显示 UUID 末八位帮助用户区分版本。缺少关联时不推断版本。
+负责人采纳审查意见不等于审查通过。前端不从摘要措辞或 `review_round` 推断通过结论。
+`requires_changes` 只表示草稿变更要求，不授予写入权限。
+已派发的轮次先发出 `completed` 或 `blocked` 的 `collaboration_progress`，再发送最终答复块。
+验收期间可以暂时没有正文增量。进入 `blocked` 时保留已完成的交付，最终答复只说明受阻原因。
+实时事件、重连快照与历史使用同一份最终正文，不展示被丢弃的候选。`turn_end` 表示本轮生成结束，
+业务验收结果以协作状态和对应回执为准。负责人独答不产生协作进度。
+
+#### 团队邮箱
+
+以下是 `data.mailbox` 中的一条正式回信。同一结构也用于快照和历史。
+
+```json
+{
+  "id": "019b1122-3362-7777-8abc-123456789abc",
+  "sender": "前端开发",
+  "recipient": "lead",
+  "message_type": "idle_notification",
+  "read": true,
+  "assignment_id": "019b1122-3359-7777-8abc-123456789abc",
+  "activation_id": "019b1122-3360-7777-8abc-123456789abc",
+  "follow_up": false
+}
+```
+
+| 字段 | 显示与关联规则 |
+| --- | --- |
+| `id` | 邮件 UUID，作为列表项键。顺序沿用数组顺序，不能按 UUID 排序或拼接前一帧。 |
+| `sender`、`recipient` | 收发双方的名称，`lead` 显示为负责人。广播按实际收件人分别投递。 |
+| `message_type` | `assignment` 表示派发，`message` 表示留言，`broadcast` 表示广播，`idle_notification` 和 `assignment_failed` 结合 `follow_up` 判断结果。未知类型可显示为消息。 |
+| `read` | 对方是否已认领该信。已读仅反映收件状态，采纳结果看对应分工的 `decision`。 |
+| `assignment_id`、`activation_id` | 可空。寄给成员时关联收件方分工和激活，寄给负责人时关联发件方分工和激活。同一分工可能有多次激活。 |
+| `follow_up` | 可选，缺省为 `false`。为 `true` 时，成功与失败回信分别显示为追问回复、追问未获回复。其余分工回信分别表示正式交付和任务失败。 |
+
+成员名单以 `members` 为准。用邮件的 `assignment_id` 在 `members` 和 `history` 中查找对应任务，
+避免将同一成员的旧回信关联到新任务。追问不覆盖正式交付或采纳结果。只在有邮件时显示邮箱，
+可默认折叠。邮箱条目没有正文和 `private_payload`，不从工具输入或成员流拼接内部指令、源码或完整报告。
+协作卡使用负责人的轮次流，无需轮询邮箱或等待 `subagent_event`。
+
+历史接口的 `data[].unknown_tool_calls` 按开始时间汇总结果未知的工具调用。Team 成员的调用
+归入所属轮次，`activation_id` 指向实际激活。其他调用的 `activation_id` 为空，
+子代理和 Workflow 成员仍使用 `sub_run_id`。`SendMessage` 的 `input_summary` 固定显示
+“团队邮件正文已隐藏”。
+
+#### 历史协作记录
+
+Team 只读取已保存的协作快照。缺少快照时 `collaboration` 为 `null`，不展示协作卡。
+快照缺少 `mailbox` 或数组为空时，按当前和此前分工的尝试次数判断是否已派发，保留实际执行和验收记录，
+不推测邮件和已读状态。即使历史快照含 `lead_only`，也不展示协作卡。
+Workflow 缺少快照时，可根据该轮真实的 Workflow 子运行还原成员、尝试次数和交付摘要。
+此时 `assignment_id` 是 `member:{agent_id}` 形式的父调用键。没有成员记录时返回 `null`。
+
 ### Workflow 进度事件
 
 ```json
@@ -476,6 +629,7 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 ## 会话控制事件
 
 会话控制事件的业务字段放在 `data` 对象内。事件本身还带有运行流的 `sequence`。
+`collaboration_progress` 的字段、邮件读取状态和旧数据兼容规则见[团队协作进度](#团队协作进度)。
 
 ### `session_ready`
 
@@ -610,16 +764,22 @@ UUID 在线路上均为字符串。可选字段的省略规则依具体事件而
 {
   "type": "team_activation",
   "session_id": "019b1122-3344-7556-8abc-123456789abc",
-  "member": "Researcher",
+  "member": "前端开发",
   "activation_id": "019b1122-3360-7777-8abc-123456789abc",
+  "turn_id": "019b1122-3358-7777-8abc-123456789abc",
+  "assignment_id": "019b1122-3359-7777-8abc-123456789abc",
   "cursor": "1733972400000-0"
 }
 ```
 
 | `type` | 字段 | 前端处理 |
 | --- | --- | --- |
-| `team_activation` | `session_id`, `member`, `activation_id`, `cursor` | 创建或更新队友激活入口，然后订阅 activation 的事件流。 |
-| `team_lead_turn` | `session_id`, `turn_id`, `cursor` | 队友消息触发 lead 自动回合时，订阅该 `turn_id` 的轮次流。 |
+| `team_activation` | `session_id`、`member`、`activation_id`、`cursor`。协作激活还带 `turn_id`、`assignment_id` | 需要成员详情时按 `activation_id` 订阅独立激活流。 |
+| `team_lead_turn` | `session_id`、`turn_id`、`cursor` | 普通队友邮件触发负责人的自动回合时，订阅该轮次流。 |
+
+上例的 `turn_id` 是负责人的协作轮次 ID。进入激活订阅后，运行边界和快照的 `turn_id` 取值为
+`activation_id`，事件序号也独立计算。请分别保存两种 ID。普通激活通知省略 `turn_id` 和
+`assignment_id`。协作回信由原轮次领取，不为每份回信另开 `team_lead_turn`。
 
 团队流不包含事件正文。可用 `after` 从指定游标后续读。前端应持久化最新处理的 `cursor`，每个会话的通知状态独立维护。若游标所指通知已被裁剪，服务端不会发送裁剪提示或快照，流会从现存游标继续，缺失通知无法由该流补回。恢复现状时可查询 `GET /api/teams/activations?session_id={session_id}`、会话的 active-turn 和 turns，再订阅仍需展示的激活或轮次。
 
@@ -675,7 +835,8 @@ data: {"type":"command_output","build_id":"019b1122-3357-7777-8abc-123456789abc"
 
 ### 团队页面归并
 
-团队通知只负责发现激活和自动回合。通知流到达 `team_activation` 或 `team_lead_turn` 时，分别使用 activation 订阅或轮次订阅获取正文、工具和运行状态。不得把通知帧当作 Agent 正文事件。每个 `cursor` 只用于团队通知流的续订。
+团队通知只负责发现激活和自动回合。需要详情时分别订阅激活流或轮次流。每个 `cursor` 只用于
+团队通知流的续订。按 `activation_id` 关联成员详情，避免将队友输出合并到负责人的答复中。
 
 ### 构建日志页面归并
 
@@ -695,6 +856,7 @@ data: {"type":"command_output","build_id":"019b1122-3357-7777-8abc-123456789abc"
 | `subagent_event` | 按 `sub_type` 分发，并按 `sub_run_id` 维护子运行。 |
 | `interaction_request` | 显示由 `kind` 和 `schema_version` 决定的等待交互。 |
 | `error` | 展示事件内的业务错误。 |
+| `collaboration_progress` | 整体替换本轮当前及此前分工、成员进度、邮箱和验收记录。 |
 | `workflow_progress` | 更新 Workflow 路由阶段和成员节点。 |
 | `context_usage` | 整体更新主 Agent 上下文用量面板。 |
 | `session_ready`, `task_snapshot`, `tool_sources` | 更新会话信息、任务全量列表和作用域工具可用性提示。 |
@@ -715,4 +877,5 @@ data: {"type":"command_output","build_id":"019b1122-3357-7777-8abc-123456789abc"
 - 会话与轮次路由在 [`session/api.py`](../session/api.py)
 - 交互路由与 Schema 在 [`interaction/api.py`](../interaction/api.py) 和 [`interaction/schemas.py`](../interaction/schemas.py)
 - 团队事件生成和路由在 [`runtime/team.py`](../runtime/team.py) 与 [`team/api.py`](../team/api.py)
+- 团队协作快照与邮箱投递见 [`harness/domain/collaboration.py`](../harness/domain/collaboration.py)、[`team/service.py`](../team/service.py) 和[团队邮箱设计](team-mailbox-design.md)
 - 构建日志生成、续读和路由在 [`application/worker.py`](../application/worker.py)、[`application/build_logs.py`](../application/build_logs.py) 和 [`application/api.py`](../application/api.py)

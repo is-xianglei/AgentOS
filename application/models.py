@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -105,13 +106,17 @@ class ApplicationTemplateReleaseRecord(Base):
         CheckConstraint(
             "jsonb_typeof(toolchain) = 'object'", name="ck_application_template_toolchain"
         ),
-        {"schema": "application", "comment": "固定镜像、模板源码和运行 SDK 的模板发布版"},
+        {"schema": "application", "comment": "固定工程源码和运行 SDK 的模板发布版"},
     )
     id: Mapped[UUIDPrimaryKey] = mapped_column(comment="模板发布版 ID")
     template_name: Mapped[str] = mapped_column(String(80), comment="模板名称")
     version_number: Mapped[str] = mapped_column(String(32), comment="模板版本号")
-    sandbox_template_id: Mapped[str] = mapped_column(String(128), comment="沙箱平台模板标识")
-    image_digest: Mapped[str] = mapped_column(String(128), comment="沙箱镜像内容摘要")
+    sandbox_template_id: Mapped[str | None] = mapped_column(
+        String(128), comment="历史模板登记时的沙箱平台模板标识"
+    )
+    image_digest: Mapped[str | None] = mapped_column(
+        String(128), comment="历史模板登记时的沙箱镜像摘要或引用"
+    )
     source_artifact_id: Mapped[UUID] = mapped_column(
         ForeignKey("application.application_artifacts.id", ondelete="RESTRICT"),
         comment="模板完整源码 ID（关联 application_artifacts.id 主键）",
@@ -221,6 +226,52 @@ class ApplicationVersionRecord(Base):
     )
     published_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), comment="正式发布时间"
+    )
+
+
+class ApplicationWorkspaceRecord(Base):
+    """草稿的持久卷与可替换的计算实例。软删除提交后，回收任务才能释放资源。"""
+
+    __tablename__ = "application_workspaces"
+    __table_args__ = (
+        CheckConstraint(
+            "(operation_id IS NULL) = (operation_deadline IS NULL) AND edit_sequence >= 0",
+            name="ck_application_workspaces_operation",
+        ),
+        Index(
+            "uq_application_workspaces_active",
+            "application_version_id",
+            unique=True,
+            postgresql_where=text("is_deleted = false"),
+        ),
+        Index(
+            "ix_application_workspaces_cleanup",
+            "operation_deadline",
+            postgresql_where=text("is_deleted AND cleaned_at IS NULL"),
+        ),
+        {"schema": "application", "comment": "应用草稿的独立开发卷和沙箱"},
+    )
+
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="开发工作区 ID，也是持久卷名称的唯一后缀")
+    application_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("application.application_versions.id", ondelete="RESTRICT"),
+        comment="所属应用草稿 ID（关联 application_versions.id 主键）",
+    )
+    edit_sequence: Mapped[int] = mapped_column(BigInteger, comment="卷内源码最近保存的编辑序号")
+    owner_session_id: Mapped[UUID | None] = mapped_column(
+        comment="未保存改动的归属会话 ID（关联 sessions.id 主键，删除会话后仍保留改动）",
+    )
+    initialized: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), comment="是否已经完成首次源码恢复"
+    )
+    sandbox_id: Mapped[str | None] = mapped_column(Text, comment="当前 Cube 沙箱外部标识")
+    access_token: Mapped[str | None] = mapped_column(Text, comment="沙箱数据面访问凭据")
+    operation_id: Mapped[UUID | None] = mapped_column(comment="当前工具操作或回收任务的租约标识")
+    operation_deadline: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), comment="操作租约到期时间"
+    )
+    cleaned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), comment="沙箱与持久卷全部回收成功的时间"
     )
 
 
@@ -354,6 +405,9 @@ class ApplicationBuildRecord(Base):
         comment="本体发布版 ID 列表（关联 ontology_versions.id 主键）",
     )
     input_hash: Mapped[str] = mapped_column(String(64), comment="构建输入指纹")
+    runtime_template_ref: Mapped[str | None] = mapped_column(
+        String(128), comment="最近一次认领构建时选用的沙箱模板标识"
+    )
     toolchain: Mapped[dict[str, Any]] = mapped_column(
         MutableDict.as_mutable(json_type()), default=dict, comment="构建工具链及版本信息"
     )

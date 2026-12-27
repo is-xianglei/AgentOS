@@ -18,7 +18,7 @@ from harness.app.ports import (
 )
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
-from harness.domain.prompts.compaction import COMPRESSED_PREFIX
+from harness.domain.prompts.compaction import COMPRESSED_MARKER, COMPRESSED_PREFIX
 from harness.domain.roles.compactor import Compactor
 
 type ContextPreparer = Callable[[Context[None]], Awaitable[Context[None]]]
@@ -133,8 +133,9 @@ class ContextCompaction:
         elif result.tool_calls or result.stop_reason not in {"stop", "end_turn"}:
             reason = "摘要被截断或模型未正常结束"
         else:
-            # 模型可能仅复述去掉末尾换行的历史摘要标记。
+            # 旧快照只有英文标记。模型复述新旧标记时都不能把标记本身当成有效摘要。
             summary = result.text.strip().removeprefix(COMPRESSED_PREFIX.rstrip()).strip()
+            summary = summary.removeprefix(COMPRESSED_MARKER).strip()
             if not summary:
                 reason = "模型返回空摘要"
         if reason is not None:

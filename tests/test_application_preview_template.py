@@ -8,6 +8,7 @@ import zipfile
 from application.actions import TEMPLATE_ROOT, sdk_archive
 from application.runtime_versions import SUPPORTED_RUNTIME_SDK_VERSIONS
 from harness.domain.prompts.application import render_application_development
+from skill.actions import load_builtin_skills
 
 
 def test_deployment_template_references_supported_preview_sdk() -> None:
@@ -34,6 +35,7 @@ def test_deployment_template_references_supported_preview_sdk() -> None:
 
     with zipfile.ZipFile(io.BytesIO(sdk_archive(version))) as archive:
         assert "preview-animation.ts" in archive.namelist()
+        assert f'identity.sdkVersion !== "{version}"' in archive.read("transport.ts").decode()
         assert not any(name.startswith("cursorcrew-") for name in archive.namelist())
         assert all(re.fullmatch(r"[A-Za-z0-9_-]+[.]ts", name) for name in archive.namelist())
     with zipfile.ZipFile(io.BytesIO(sdk_archive("1.0.0"))) as archive:
@@ -42,11 +44,15 @@ def test_deployment_template_references_supported_preview_sdk() -> None:
         assert "preview-animation.ts" not in archive.namelist()
 
 
-def test_application_development_prompt_teaches_incremental_region_contract() -> None:
+def test_application_development_skill_teaches_incremental_region_contract() -> None:
     prompt = render_application_development({})
-
-    assert "data-agentos-preview-view" in prompt
-    assert "data-agentos-preview-id" in prompt
-    assert "data-agentos-preview-revision" in prompt
-    assert "保留 ID" in prompt
-    assert "保持其他区域版本不变" in prompt
+    assert "application-development" in prompt and "data-agentos-preview-" not in prompt
+    skill, = load_builtin_skills(("application-development",))
+    preview = skill.extra_files["rules/preview.md"]["content"]
+    assert "data-agentos-preview-view" in preview
+    assert "data-agentos-preview-id" in preview
+    assert "data-agentos-preview-revision" in preview
+    assert "保留 ID" in preview and "只递增受影响区域的版本" in preview
+    assert "数据刷新保持版本不变" in preview
+    for version in SUPPORTED_RUNTIME_SDK_VERSIONS:
+        assert version in preview

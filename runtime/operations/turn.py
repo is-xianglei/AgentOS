@@ -16,6 +16,7 @@ from interaction.service import InteractionService
 from plan.service import PlanService
 from runtime.operations.calls import RunCall
 from session.service import RoundInputs, SessionService, TurnContext, TurnStart
+from skill.actions import load_builtin_skills
 from skill.service import SkillService
 from task.service import TaskService
 from tools.service import ToolService
@@ -99,9 +100,15 @@ async def read_task_snapshot(db: AsyncSession, session_id: UUID, reason: str) ->
     return await TaskService(db).snapshot_event(session_id, reason)
 
 
-async def read_skill_catalog(db: AsyncSession, workspace_id: UUID, skill_ids: tuple[UUID, ...] | None) -> str:
+async def read_skill_catalog(
+    db: AsyncSession,
+    workspace_id: UUID,
+    skill_ids: tuple[UUID, ...] | None,
+    builtin_skill_names: tuple[str, ...] = (),
+) -> str:
     ids = list(skill_ids) if skill_ids is not None else None
-    return await SkillService(db).get_catalog(workspace_id, ids)
+    service = SkillService(db, builtin_skills=load_builtin_skills(builtin_skill_names))
+    return await service.get_catalog(workspace_id, ids)
 
 
 async def read_active_plan(db: AsyncSession, session_id: UUID) -> str | None:

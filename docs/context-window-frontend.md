@@ -106,7 +106,7 @@ curl -fsS -N "$BASE_URL/api/sessions/$SESSION_ID/turns/$TURN_ID/subscription" \
 | `skills` | Skill | 注入本次请求的 Skill 列表及说明。读取到消息里的 Skill 正文归入对话。 |
 | `mcp` | MCP | 随本次请求发送的 MCP 工具名称、说明和入参定义。MCP 调用的结果进入历史时归入对话。 |
 | `conversation` | 对话 | 对话历史、工具结果、已进入模型输入的附件内容、请求格式开销和本次已取得的输出。 |
-| `memory` | 记忆 | 注入本次请求的记忆目录与召回内容。 |
+| `memory` | 记忆 | 仅统计本次实际注入的记忆正文，未命中为 0。选择器读取的候选摘要不计入主模型用量。 |
 
 分项只按本次组装的输入在本地估算，无需向供应商逐项发送请求。估算合计超过输入总量时按比例缩小。未归类的输入、取整余量和输出都计入 `conversation`。分项合计等于已知的 `total_tokens`。各分项始终标记 `is_estimated: true`，总量可以同时为精确值。
 

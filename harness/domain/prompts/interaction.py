@@ -5,6 +5,10 @@
 
 from typing import Any
 
+AFTER_INTERACTION_NOT_RUN = (
+    "本次调用未执行。它在提问或模式切换后预先生成，请根据实际答复和当前模式重新判断下一步。"
+)
+
 
 def format_question_answers(
     request_payload: dict[str, Any],

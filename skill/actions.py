@@ -16,6 +16,8 @@ import zipfile
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -26,6 +28,7 @@ from core.config import SKILL_EXEC_INTERPRETERS, settings
 from core.errors import AgentException
 from skill import service as skill_scripts
 from skill.bundle import (
+    ENCODING_UTF8,
     SKILL_MD,
     ParsedSkill,
     SkillBundle,
@@ -37,15 +40,13 @@ from skill.bundle import (
     normalize_relative_path,
 )
 from skill.schemas import SkillDetailResponse, SkillResponse, SkillValidateResult
-from skill.service import (
-    read_enabled_skill_content,
-    read_script_source,
-)
+from skill.service import read_script_source
 
 # 解压上限按实际读出的字节累计,防 zip 炸弹伪造 header 中的 file_size。
 MAX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_BUNDLE_FILES = 500
 _READ_CHUNK_BYTES = 64 * 1024
+_BUILTIN_ROOT = Path(__file__).with_name("builtin")
 
 # 打包工具噪声:任一路径段命中即忽略整个成员。
 _IGNORED_SEGMENTS = frozenset({"__MACOSX", "__pycache__", ".git"})
@@ -108,6 +109,50 @@ def parse_skill_bundle(
 ) -> SkillBundle:
     """解析并校验 SKILL.md，构造 SkillBundle；校验规则与数据层对快照的校验是同一个 from_content。"""
     return SkillBundle.from_content(content, extra_files, parse_skill_mds([content]))
+
+
+@cache
+def load_builtin_skills(names: tuple[str, ...]) -> tuple[SkillBundle, ...]:
+    """仅按上下文注册表声明的目录装载。模型传入的名称和路径只用于查询已解析的包。"""
+    bundles: list[SkillBundle] = []
+    for name in names:
+        if normalize_relative_path(name) != name or "/" in name:
+            raise invalid_bundle("平台技能目录名不合法")
+        root = _BUILTIN_ROOT / name
+        if _BUILTIN_ROOT.is_symlink() or root.is_symlink() or not root.is_dir():
+            raise invalid_bundle(f"平台技能目录不可用: {name}")
+        extras: dict[str, dict[str, str]] = {}
+        content = None
+        try:
+            for path in root.rglob("*"):
+                if path.is_symlink():
+                    raise invalid_bundle(f"平台技能不允许符号链接: {name}")
+                if path.is_dir() or path.name == ".DS_Store":
+                    continue
+                relative = path.relative_to(root).as_posix()
+                if not path.is_file() or normalize_relative_path(relative) != relative:
+                    raise invalid_bundle(f"平台技能文件路径不合法: {name}")
+                if relative == SKILL_MD:
+                    content = path.read_text(encoding="utf-8")
+                    continue
+                if not (
+                    (relative.startswith(("rules/", "references/")) and path.suffix == ".md")
+                    or (relative.startswith("examples/") and path.suffix in {".ts", ".tsx"})
+                ):
+                    raise invalid_bundle(f"平台技能只能包含只读规则和示例: {name}")
+                entry = encode_file(path.read_bytes())
+                if entry["encoding"] != ENCODING_UTF8:
+                    raise invalid_bundle(f"平台技能资源必须为 UTF-8 文本: {name}")
+                extras[relative] = entry
+        except (OSError, UnicodeError) as exc:
+            raise AgentException.message(f"平台技能读取失败: {name}") from exc
+        if content is None:
+            raise invalid_bundle(f"平台技能缺少 SKILL.md: {name}")
+        bundle = parse_skill_bundle(content, extras)
+        if bundle.name != name:
+            raise invalid_bundle(f"平台技能名称与目录不一致: {name}")
+        bundles.append(bundle)
+    return tuple(bundles)
 
 
 def build_skill_md(frontmatter: dict[str, Any], body: str) -> str:
@@ -363,15 +408,6 @@ async def export_zip(db: AsyncSession, workspace_id: UUID, skill_id: UUID) -> Sk
     source = await skill_scripts.read_skill_source(db, workspace_id, skill_id)
     bundle = parse_skill_bundle(source.content, source.extra_files)
     return SkillArchive(name=source.name, data=build_skill_zip(bundle))
-
-
-async def load_body(db: AsyncSession, workspace_id: UUID, name: str) -> str:
-    """取已启用 skill 的 SKILL.md 正文,剥离 frontmatter(避免把 YAML 头喂给模型)。
-
-    读写在同一事务里执行：db 是调用方（工具执行器）打开的会话。
-    """
-    content = await read_enabled_skill_content(db, workspace_id, name)
-    return parse_skill_md(content).body
 
 
 # ---------- 脚本执行 ----------

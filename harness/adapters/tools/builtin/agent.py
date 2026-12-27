@@ -1,8 +1,9 @@
 
 import json
 import logging
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
@@ -10,7 +11,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from core.errors import AgentException
 from harness.app.ports import SubAgentLauncher
 from harness.app.subagent_catalog import build_agent_spec, get_subagent_spec, routing_catalog
-from harness.domain.roles.reports import validate_verification_report
+from harness.domain.roles.reports import VerificationReceipt, validate_verification_execution
 from harness.domain.roles.subagent import AgentType, SubAgentSpec
 from harness.domain.tool import (
     LEAD_ONLY,
@@ -19,10 +20,14 @@ from harness.domain.tool import (
     Reconciliation,
     ReplayPolicy,
     ScopedGrant,
+    ToolCaller,
     ToolContext,
     ToolOutput,
     tool_policy,
 )
+
+if TYPE_CHECKING:
+    from team.service import ParentCallState
 
 logger = logging.getLogger(__name__)
 
@@ -99,13 +104,11 @@ class AgentToolInput(BaseModel):
 class AgentTool(PydanticTool, Reconcilable):
     name = "Agent"
     description = (
-        "启动一个子代理(SubAgent)处理聚焦的多步任务。"
-        "子代理在隔离上下文中运行,完成后返回一份报告;中间过程不污染主会话。"
-        "子代理无法再派生子代理,也无审批通道,需要用户确认的操作应留在主代理。\n"
-        "可选类型及适用场景:\n" + routing_catalog() + "\n"
-        "委派自建 Agent:若系统提示中有「可委派 Agent 目录」,可只传其中的 agent_id(不传 agent_type),"
-        "把任务交给用户自建的 Agent,它按自己的提示词、工具与 Skill 运行;"
-        "被拒绝的工具调用会附在报告末尾,确需执行时由你在主会话中重新调用。"
+        "在独立上下文中委派一项任务。写明目标、依据、授权范围和验收条件。"
+        "子代理不能继续委派或请求审批。报告供核对，不能替代操作回执。\n"
+        + routing_catalog() + "\n"
+        "有可委派 Agent 目录时，可只传目录中的 agent_id 并省略 agent_type。"
+        "区分没有审批通道和权限明确拒绝。不能通过委派或换用主会话绕过拒绝。"
     )
     input_model = AgentToolInput
     # 控制平面能力，只属于主 Agent/Orchestrator。
@@ -124,15 +127,32 @@ class AgentTool(PydanticTool, Reconcilable):
         agent_type = self._agent_type(args)
         spec = get_subagent_spec(agent_type)
         # 作用域工具（如 MCP）按规格继承：general-purpose 继承父回合本轮可见的，Explore 等有白名单的不给。
-        report = await self._dispatch(
-            ctx,
-            self._compose_prompt(args),
-            spec,
-            ctx.allowed_tool_names,
-            ctx.allowed_skill_names,
-            scoped=spec.inherit_scoped(ctx.scoped, self._round_names(ctx)),
-        )
-        return self._builtin_result(agent_type, report)
+        parent_names = ctx.allowed_tool_names
+        round_names = self._round_names(ctx)
+        if (
+            agent_type is AgentType.VERIFICATION
+            and parent_names is not None
+            and "application_describe_draft" in parent_names
+        ):
+            from harness.adapters.tools.builtin.application_verification import verification_scope
+
+            dispatch = verification_scope(ctx, spec)
+        else:
+            inherited = spec.inherit_scoped(ctx.scoped, round_names)
+            dispatch = nullcontext((spec, inherited, ctx.allowed_skill_names))
+        async with dispatch as (spec, scoped, skill_names):
+            report = await self._dispatch(
+                ctx, self._compose_prompt(args), spec, parent_names, skill_names,
+                scoped=scoped,
+            )
+        receipts: tuple[VerificationReceipt, ...] = ()
+        if agent_type is AgentType.VERIFICATION and ctx.call is not None:
+            from team.service import read_parent_call
+
+            state = await read_parent_call(ctx.require_db(), ctx.call)
+            if state is not None and state.report == report:
+                receipts = await self._verification_receipts(ctx, state)
+        return self._builtin_result(agent_type, report, receipts)
 
     async def reconcile(self, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
         """续跑时对账（§7.2 Agent 行）：这次调用的子运行已 succeeded → 取回报告补结果；否则历次子运行的账本里
@@ -154,7 +174,11 @@ class AgentTool(PydanticTool, Reconcilable):
                 result = SubAgentRunReport(agent=state.member_name, report=state.report)
                 text = json.dumps(asdict(result), ensure_ascii=False)
             else:
-                text = self._builtin_result(self._agent_type(args), state.report)
+                agent_type = self._agent_type(args)
+                receipts: tuple[VerificationReceipt, ...] = ()
+                if agent_type is AgentType.VERIFICATION:
+                    receipts = await self._verification_receipts(ctx, state)
+                text = self._builtin_result(agent_type, state.report, receipts)
             return Reconciliation.applied(ToolOutput.ok(text))
         if state.unsafe_effects:
             return Reconciliation.unknown()
@@ -167,14 +191,43 @@ class AgentTool(PydanticTool, Reconcilable):
         return args.agent_type
 
     @staticmethod
-    def _builtin_result(agent_type: AgentType, report: str) -> str:
-        """内置子代理的结果：报告原文，verification 另带机器可读的判定（对账补结果时同样按报告重算）。"""
+    async def _verification_receipts(
+        ctx: ToolContext, state: ParentCallState,
+    ) -> tuple[VerificationReceipt, ...]:
+        """从父调用所属的最近一次子运行取证，禁止按报告里的命令或 ID 搜索会话历史。"""
+        from sandbox.service import SandboxService
+        from tools.service import ToolService
+
+        if (
+            ctx.call is None
+            or state.status != "succeeded"
+            or state.subagent_run_id is None
+            or state.member_name != AgentType.VERIFICATION.value
+        ):
+            return ()
+        db = ctx.require_db()
+        caller = ToolCaller.subagent(ctx.call.run_id, state.subagent_run_id)
+        results = await ToolService(db).builtin_results(ctx.session_id, caller, "Bash")
+        ids = tuple(result.tool_call_id for result in results)
+        commands = await SandboxService(db).call_commands(ctx.session_id, caller, ids)
+        receipts = []
+        for result in results:
+            row = commands.get(result.tool_call_id)
+            if row is None:
+                receipts.append(VerificationReceipt(result, None))
+            else:
+                receipts.append(VerificationReceipt(result, row.view(), row.cwd))
+        return tuple(receipts)
+
+    @staticmethod
+    def _builtin_result(
+        agent_type: AgentType, report: str, receipts: tuple[VerificationReceipt, ...] = (),
+    ) -> str:
+        """保留报告原文。内置验收的机器判定必须同时核实执行回执，对账时同样检查。"""
         verdict: str | None = None
         verdict_note: str | None = None
         if agent_type is AgentType.VERIFICATION:
-            # 在返回边界做校验:无证据的 PASS 或缺失 VERDICT 一律降级,
-            # 不让"看起来通过"的报告直接进主代理的判断链。
-            verdict, verdict_note = validate_verification_report(report)
+            verdict, verdict_note = validate_verification_execution(report, receipts)
         result = SubAgentRunReport(
             agent=agent_type.value,
             report=report,

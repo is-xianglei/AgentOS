@@ -1,8 +1,8 @@
 """队友角色：子代理规格之上叠加身份头，把一次推进的历史组装成 Context。
 
 队友的历史逐条落库（team_member_messages），身份块是历史首条 user 消息，由首个轮次边界写入，
-缺身份块的旧历史由运行时在读出时补上；记忆正文只拼进请求副本，跳过身份块，不污染落库的历史。与一次性子代理不同，
-队友的系统提示不追加 critical_reminder（保持现状）。
+缺身份块的旧历史由运行时在读出时补上。记忆正文只拼进请求副本，跳过身份块。
+单轮协作的身份与权限提示仅在模型请求中追加，避免污染后续激活。
 """
 
 from collections.abc import Sequence
@@ -39,21 +39,31 @@ class Teammate:
     name: str
     role: str
     memory_prefix: str | None = None
+    coordinated: bool = False
 
     def identity_block(self) -> str:
         """历史首条的身份块文本。"""
         return render_identity_block(self.session_id, self.name, self.role)
 
-    def instruction(self) -> str:
+    def instruction(self, tools: Sequence[ToolSpec] | None = None) -> str:
         """系统提示：身份头 + 规格提示词，继承记忆时追加 Memory 规则。"""
-        header = render_teammate_header(self.session_id, self.name, self.role)
+        if tools is None:
+            names = set(self.spec.allowed_tools or ()).difference(self.spec.disallowed_tools)
+        else:
+            names = {tool.name for tool in tools}
+        header = render_teammate_header(
+            self.session_id, self.name, self.role, coordinated=self.coordinated, tool_names=names,
+        )
         prompt = header + (self.spec.system_prompt or "")
-        return with_memory_rules(prompt, self.memory_prefix)
+        prompt = with_memory_rules(prompt, self.memory_prefix)
+        if self.coordinated and self.spec.critical_reminder:
+            prompt = f"{prompt}\n\n{self.spec.critical_reminder}"
+        return prompt
 
     def context(self, messages: Sequence[Message], tools: Sequence[ToolSpec]) -> Context[None]:
         """本轮调用的 Context：记忆正文拼到身份块之后的第一条用户消息前。"""
         return Context(
-            instruction=self.instruction(),
+            instruction=self.instruction(tools),
             messages=prepend_memory_prefix(messages, self.memory_prefix),
             tools=tuple(tools),
         )

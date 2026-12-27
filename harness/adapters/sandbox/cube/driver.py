@@ -10,6 +10,7 @@ SDK 的事实与处理：
 
 import asyncio
 import logging
+import re
 import shlex
 import threading
 import time
@@ -17,13 +18,27 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlencode
 from uuid import UUID
 
-from cubesandbox import Config, FilesystemNotFoundError, Sandbox, SandboxNotFoundError
+import requests
+from cubesandbox import (
+    ApiError,
+    Config,
+    FilesystemNotFoundError,
+    Sandbox,
+    SandboxNotFoundError,
+    Volume,
+)
 
-from harness.adapters.sandbox.cube.errors import translate
+from harness.adapters.sandbox.cube.errors import (
+    is_terminal_connect_error,
+    translate,
+    translate_volume,
+)
 from harness.adapters.sandbox.helper import codec
 from harness.domain.sandbox import (
+    SANDBOX_VOLUME_ROOT,
     CommandNotFound,
     CommandProgress,
     CommandSpec,
@@ -39,6 +54,7 @@ from harness.domain.sandbox import (
     SandboxGone,
     SandboxInventoryItem,
     SandboxLayout,
+    SandboxMisconfigured,
     SandboxRef,
     SandboxSpec,
     SandboxUnavailable,
@@ -56,6 +72,12 @@ _LAYOUT = SandboxLayout(
 )
 # 句柄在这段时间内确认过存在就直接用，不再 connect；暂停中的数据面请求会被平台自动恢复。
 _HANDLE_FRESH_SECONDS = 30
+
+
+def _validate_volume_id(volume_id: str) -> None:
+    """空名称会让 Cube 自动分配随机卷，无法按原标识恢复或清理。"""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", volume_id):
+        raise SandboxMisconfigured("持久卷标识无效")
 
 
 @dataclass(frozen=True)
@@ -124,7 +146,7 @@ class CubeSandboxDriver:
     def layout(self, ref: SandboxRef) -> SandboxLayout:
         return _LAYOUT
 
-    async def _call[T](self, fn: Callable[[], T]) -> T:
+    async def _call[T](self, fn: Callable[[], T], *, volume: bool = False) -> T:
         """在专用线程池里执行一次 SDK 调用，异常翻成领域错误。"""
         loop = asyncio.get_running_loop()
         try:
@@ -132,6 +154,9 @@ class CubeSandboxDriver:
         except SandboxError:
             raise
         except Exception as exc:
+            if volume:
+                # 卷插件可能回传存储连接信息，不能随异常链写入日志。
+                raise translate_volume(exc) from None
             raise translate(exc) from exc
 
     # ---- 句柄 ----
@@ -154,13 +179,31 @@ class CubeSandboxDriver:
         with self._handles_lock:
             self._handles.pop(external_id, None)
 
-    async def _connect(self, ref: SandboxRef) -> _Handle:
+    async def _connect(self, ref: SandboxRef, *, workspace: bool = False) -> _Handle:
         """connect 会恢复暂停中的沙箱并重置空闲计时；不存在抛 SandboxGone。"""
-        sandbox = await self._call(
-            lambda: Sandbox.connect(
-                ref.external_id, timeout=self._idle_pause_seconds, config=self._config
-            )
-        )
+
+        def connect() -> Sandbox | None:
+            try:
+                return Sandbox.connect(
+                    ref.external_id, timeout=self._idle_pause_seconds, config=self._config
+                )
+            except SandboxNotFoundError:
+                if workspace:
+                    raise SandboxGone("应用开发沙箱已不存在") from None
+                raise
+            except ApiError as exc:
+                if workspace and is_terminal_connect_error(exc, ref.external_id):
+                    return None
+                raise
+
+        sandbox = await self._call(connect, volume=workspace)
+        if sandbox is None:
+            # 已退出实例仍可能占用卷，销毁失败时不能放行新的写者。
+            try:
+                await self.destroy(ref)
+            except (SandboxGone, SandboxUnavailable):
+                raise SandboxUnavailable("无法确认已退出的开发沙箱是否已销毁") from None
+            raise SandboxGone("应用开发沙箱已退出并销毁")
         return self._remember(sandbox, ref.access_token)
 
     async def _handle(self, ref: SandboxRef) -> _Handle:
@@ -186,7 +229,36 @@ class CubeSandboxDriver:
 
     # ---- 生命周期 ----
 
+    async def ensure_volume(self, volume_id: str, *, create: bool) -> None:
+        """只在首次分配时指定 JuiceFS 创建卷，恢复时只查验原卷。"""
+        _validate_volume_id(volume_id)
+
+        def ensure() -> None:
+            try:
+                if create:
+                    volume = Volume.create(volume_id, driver="juicefs", config=self._config)
+                else:
+                    volume = Volume.get_info(volume_id, config=self._config)
+            except ApiError as exc:
+                if not create or exc.status_code != 409:
+                    raise
+                # 前一次开通可能已成功但回执丢失，须核对预分配的名称和 ID。
+                volume = Volume.get_info(volume_id, config=self._config)
+            if volume.volume_id != volume_id or volume.name != volume_id:
+                raise SandboxUnavailable("Cube 返回的持久卷与预分配标识不一致")
+
+        await self._call(ensure, volume=True)
+
+    async def destroy_volume(self, volume_id: str) -> None:
+        _validate_volume_id(volume_id)
+        # SDK 在卷不存在时返回 False，仍被挂载时抛 409，由回收任务稍后重试。
+        await self._call(lambda: Volume.destroy(volume_id, config=self._config), volume=True)
+
     async def create(self, spec: SandboxSpec, *, from_snapshot: str | None = None) -> SandboxRef:
+        volume_mounts = None
+        if spec.volume_id is not None:
+            _validate_volume_id(spec.volume_id)
+            volume_mounts = {SANDBOX_VOLUME_ROOT: spec.volume_id}
         network: dict[str, Any] = {"allow_public_traffic": False}
         if spec.egress.allow_out:
             network["allow_out"] = list(spec.egress.allow_out)
@@ -201,14 +273,22 @@ class CubeSandboxDriver:
                 network=network,
                 metadata=spec.label_map(),
                 envs={},
+                volume_mounts=volume_mounts,
                 config=self._config,
-            )
+            ),
+            volume=volume_mounts is not None,
         )
         self._remember(sandbox, None)
         return SandboxRef(DRIVER_NAME, sandbox.sandbox_id, sandbox.traffic_access_token)
 
     async def resume(self, ref: SandboxRef) -> SandboxRef:
         await self._handle(ref)
+        return ref
+
+    async def resume_workspace(self, ref: SandboxRef) -> SandboxRef:
+        """每次取得草稿租约后向控制面核实，避免复用已被平台回收的缓存句柄。"""
+        self._forget(ref.external_id)
+        await self._connect(ref, workspace=True)
         return ref
 
     async def destroy(self, ref: SandboxRef) -> None:
@@ -253,8 +333,53 @@ class CubeSandboxDriver:
 
         await self._call(update)
 
-    async def inventory(self, labels: Mapping[str, str]) -> list[SandboxInventoryItem]:
-        listed = await self._call(lambda: Sandbox.list_v2(config=self._config))
+    def _list_including_unknown(self, labels: Mapping[str, str]) -> list[dict[str, Any]]:
+        """SDK 0.8.0 的 list_v2 不能传 state，默认会漏掉创建中及已退出的实例。"""
+        config = self._config
+        headers = {"X-API-Key": config.api_key} if config.api_key else {}
+        params = {"state": "running,paused,unknown", "metadata": urlencode(labels)}
+        entries: list[dict[str, Any]] = []
+        seen_tokens: set[str] = set()
+        with requests.Session() as session:
+            while True:
+                response = session.get(
+                    f"{config.api_url}/v2/sandboxes",
+                    headers=headers,
+                    params=params,
+                    timeout=config.request_timeout,
+                    allow_redirects=False,
+                )
+                if response.status_code in (401, 403):
+                    raise SandboxMisconfigured("无权查询沙箱清单")
+                if response.status_code != 200:
+                    raise SandboxUnavailable(f"查询沙箱清单失败（HTTP {response.status_code}）")
+                page = response.json()
+                if not isinstance(page, list):
+                    raise SandboxUnavailable("沙箱清单格式无效")
+                for item in page:
+                    if not isinstance(item, dict):
+                        raise SandboxUnavailable("沙箱清单条目格式无效")
+                    sandbox_id = item.get("sandboxID")
+                    if not isinstance(sandbox_id, str) or not sandbox_id:
+                        raise SandboxUnavailable("沙箱清单缺少实例标识")
+                    if item.get("metadata") is not None and not isinstance(item["metadata"], dict):
+                        raise SandboxUnavailable("沙箱清单标签格式无效")
+                    entries.append(item)
+                cursor = response.headers.get("x-next-token")
+                if not cursor:
+                    return entries
+                if cursor in seen_tokens:
+                    raise SandboxUnavailable("沙箱清单分页游标重复")
+                seen_tokens.add(cursor)
+                params = {**params, "nextToken": cursor}
+
+    async def inventory(
+        self, labels: Mapping[str, str], *, include_unknown: bool = False
+    ) -> list[SandboxInventoryItem]:
+        if include_unknown:
+            listed = await self._call(lambda: self._list_including_unknown(labels), volume=True)
+        else:
+            listed = await self._call(lambda: Sandbox.list_v2(config=self._config))
         items: list[SandboxInventoryItem] = []
         for entry in listed:
             metadata = entry.get("metadata") or {}

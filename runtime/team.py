@@ -1,26 +1,29 @@
 """团队运行时：启动 lead、Workflow 回合与队友激活，并准备队友执行环境。
 
-唤醒只依赖数据库：给队友的投递在成员没有活跃激活时建 queued 激活，给 lead 的消息与用户发言一样走入队握手。
-提交后直接启动待执行项。会话团队流只做通知，正文通过各自的运行事件流传递。
+普通邮件在提交后唤醒收件人。协作邮件由所属回合启动成员激活并领取回执，不另开负责人回合。
+会话团队流只做通知，正文通过各自的运行事件流传递。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
 from typing import Any, Protocol
 from uuid import UUID
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
+from core.errors import DatabaseTimeoutError
 from core.event_bus import RunBus, RunStreamBus
 from core.run_events import get_run_event_store
 from core.storage_names import team_stream_key
 from harness.app.agent_service import ExecutionHandle
 from harness.domain.roles.subagent import AgentType
-from runtime.execution import launch_activation_execution
+from runtime.execution import launch_activation_execution, stop_activation_execution
 from runtime.operations.activation import read_session_owner
 from runtime.subagent import SubAgentRunnerFactory, TeammateLaunch, TeammatePlan
 from runtime.teammate import ActivationRef, TeammateRunner
@@ -46,6 +49,7 @@ class LeadRuntime(TurnLauncher, Protocol):
         agent_type: AgentType | None,
         *,
         agent_id: UUID | None = None,
+        activation: ActivationLaunch,
     ) -> TeammateLaunch: ...
 
 
@@ -73,7 +77,7 @@ class TeamRuntime:
     async def launch_turn(self, launch: TurnLaunch) -> None:
         """以会话所有者身份启动回合，并通知队友消息触发的 lead 自动回合。"""
         try:
-            if launch.workflow_id is not None:
+            if launch.workflow_id is not None and launch.context_id is None:
                 runner = self._workflow(launch.user_id, launch.workspace_id)
             else:
                 runner = self._lead(launch.user_id, launch.workspace_id)
@@ -105,7 +109,14 @@ class TeamRuntime:
                 session_id=launch.session_id,
                 body=body,
             )
-        except Exception:
+        except (asyncio.CancelledError, Exception) as exc:
+            if launch.turn_id is not None:
+                # 本轮协调者按任务处理启动失败，不能静默返回后一直等回信。
+                raise
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            await stop_activation_execution(launch.activation_id, cancelled=cancelled)
+            if cancelled:
+                raise
             logger.exception(
                 "启动队友激活失败",
                 extra={"session_id": launch.session_id, "activation_id": str(launch.activation_id)},
@@ -117,6 +128,10 @@ class TeamRuntime:
             "member": launch.member_name,
             "activation_id": str(launch.activation_id),
         }
+        if launch.turn_id is not None:
+            event["turn_id"] = str(launch.turn_id)
+        if launch.assignment_id is not None:
+            event["assignment_id"] = str(launch.assignment_id)
         await self._notify(launch.session_id, event)
 
     async def _run_activation(
@@ -127,16 +142,22 @@ class TeamRuntime:
             session_id=activation.session_id,
             member_id=activation.member_id,
             activation_id=activation.activation_id,
+            turn_id=activation.turn_id,
         )
         teammate = self._teammates(bus, db)
         try:
             plan = await self._prepare(activation, bus, db)
-        except Exception as exc:
+        except (SQLAlchemyError, DatabaseTimeoutError):
+            raise
+        except Exception:
             logger.exception(
                 "队友激活的运行边界解析失败",
-                extra={"session_id": activation.session_id, "activation_id": str(activation.activation_id)},
+                extra={
+                    "session_id": activation.session_id,
+                    "activation_id": str(activation.activation_id),
+                },
             )
-            await teammate.fail_before_start(ref, exc)
+            await teammate.fail(ref)
             return
         await teammate.run(ref, plan)
 
@@ -156,6 +177,7 @@ class TeamRuntime:
             activation.session_id,
             agent_type,
             agent_id=activation.agent_id,
+            activation=activation,
         )
         return await self._runners(bus=bus, db=db).prepare_activation(
             activation.session_id, teammate_launch
@@ -164,8 +186,8 @@ class TeamRuntime:
     async def _notify(self, session_id: UUID, event: dict[str, Any]) -> None:
         """写会话团队流；失败只影响实时通知。"""
         key = team_stream_key(session_id)
-        store = get_run_event_store()
         try:
+            store = get_run_event_store()
             await store.append(key, json.dumps(event, ensure_ascii=False))
             await store.expire(key, settings.run_stream_ttl_seconds)
         except Exception:

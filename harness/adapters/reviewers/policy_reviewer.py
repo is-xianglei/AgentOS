@@ -25,12 +25,10 @@ from harness.domain.review import (
     ReviewRequest,
     ToolPolicyLookup,
     check_capability,
+    check_plan_arguments,
 )
 from harness.domain.tool import ToolPolicy
 from permission.actions import PermissionEvaluator
-
-# Plan 模式下 Agent 工具只能派发的只读子代理类型。
-PLAN_MODE_AGENT_TYPES = frozenset({"Explore", "Plan"})
 
 
 class PolicyReviewer(ToolCallReviewer):
@@ -52,7 +50,7 @@ class PolicyReviewer(ToolCallReviewer):
         *,
         policy_source: ToolPolicyLookup,
     ) -> PolicyReviewer:
-        """主 Agent 的规则链：预算 → Plan 白名单 → 入参规范化 → 能力 → Plan 下的 Agent 类型
+        """主 Agent 的规则链：预算 → Plan 白名单 → 入参规范化 → 能力 → Plan 下的参数限制
         → 交互工具 → 权限规则。权限规则要求审批时挂起为 tool_approval。
 
         policy_source 是组装根注入的平台工具集，请求没带本回合的策略全集时按它查能力策略。
@@ -63,7 +61,7 @@ class PolicyReviewer(ToolCallReviewer):
                 PlanModeToolsRule(),
                 ArgumentsRule(),
                 CapabilityRule(policy_source),
-                PlanModeAgentRule(),
+                PlanModeArgumentsRule(),
                 InteractionToolRule(),
                 PermissionRule(permission_rules, policy_source),
             ]
@@ -186,21 +184,16 @@ class CapabilityRule(ToolCallReviewer):
         return Decision.allow(call.arguments, source=SOURCE_CAPABILITY)
 
 
-class PlanModeAgentRule(ToolCallReviewer):
-    """Plan 模式下 Agent 工具只能派发 Explore 或 Plan 只读子代理，委派自建 Agent 也被拒绝。"""
+class PlanModeArgumentsRule(ToolCallReviewer):
+    """在权限审批之前核对只读委派和草稿契约查询的参数范围。"""
 
     async def review(self, call: ToolCall, request: ReviewRequest) -> Decision:
-        if (
-            request.plan_content is not None
-            and call.tool_name == "Agent"
-            and call.arguments.get("agent_type") not in PLAN_MODE_AGENT_TYPES
-        ):
-            return Decision.deny(
-                "Plan Mode只能派发Explore或Plan只读子代理。",
-                arguments=call.arguments,
-                source=SOURCE_PLAN_MODE_AGENT,
-            )
-        return Decision.allow(call.arguments, source=SOURCE_PLAN_MODE_AGENT)
+        source = SOURCE_PLAN_MODE_AGENT if call.tool_name == "Agent" else SOURCE_PLAN_MODE_TOOLS
+        if request.plan_content is not None:
+            denied = check_plan_arguments(call.tool_name, call.arguments)
+            if denied is not None:
+                return Decision.deny(denied, arguments=call.arguments, source=source)
+        return Decision.allow(call.arguments, source=source)
 
 
 class InteractionToolRule(ToolCallReviewer):
@@ -272,7 +265,7 @@ class PermissionRule(ToolCallReviewer):
 class NoApprovalChannelRule(ToolCallReviewer):
     """给没有审批通道的调用方（子代理）包一组规则：内层的挂起合并为拒绝，拒绝文本换成子代理文案。
 
-    内层规则给出的内部原因原样保留，用于日志和被拒摘要；needs_approval 标出由挂起合并而来的拒绝。
+    内部原因原样保留。被拒摘要通过 needs_approval 区分缺少审批通道和明确拒绝。
     """
 
     def __init__(self, *rules: ToolCallReviewer) -> None:

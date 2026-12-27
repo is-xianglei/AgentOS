@@ -33,7 +33,7 @@ class ActorRole(str, Enum):
 
     ORCHESTRATOR = "orchestrator"  # 会话主循环与 Workflow 编排者
     SUBAGENT = "subagent"  # Agent 工具派的一次性子代理与 Workflow 成员
-    TEAMMATE = "teammate"  # TeamSpawn 派的持久成员
+    TEAMMATE = "teammate"  # 经邮箱激活的常驻或临时团队成员
 
 
 class EventType(str, Enum):

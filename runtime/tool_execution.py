@@ -18,10 +18,12 @@ from core.events import Actor
 from harness.app.ports import ToolCallReviewer
 from harness.domain.budget import ToolCallBudget
 from harness.domain.messages import ToolCall
-from harness.domain.review import SOURCE_PERMISSION, ReviewRequest
+from harness.domain.prompts.interaction import AFTER_INTERACTION_NOT_RUN
+from harness.domain.review import INTERACTION_TOOL_KINDS, SOURCE_PERMISSION, ReviewRequest
 from runtime.calls import RunCalls
 from runtime.operations.turn import read_active_plan
 from runtime.turn_config import TurnConfiguration
+from tools.actions import TEAM_TOOL_BLOCKED
 from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
@@ -106,8 +108,16 @@ class LeadToolExecutor:
             budget = default_tool_budget()
         configuration = self._configuration
         session_id = self._session_id
+        after_interaction = False
         for idx, tool_call in enumerate(tool_calls):
-            # 恢复人工交互时，挂起前已完成的工具不再重复执行。
+            # 交互之后的参数生成时尚无决定。恢复时为每个未执行调用配对回执，交给下一轮重新生成。
+            # 普通工具审批只针对被审批的调用，不改变同批其他工具的审核和执行方式。
+            if after_interaction:
+                if tool_call.id not in done_ids:
+                    await self.record_response(tool_call, AFTER_INTERACTION_NOT_RUN, is_error=True)
+                    done_ids.append(tool_call.id)
+                continue
+            after_interaction = tool_call.tool_name in INTERACTION_TOOL_KINDS
             if tool_call.id in done_ids:
                 continue
             if expected_routes and route_changed(configuration, tool_call, expected_routes):
@@ -123,9 +133,10 @@ class LeadToolExecutor:
                 done_ids.append(tool_call.id)
                 continue
 
-            # 每个工具前重新读取 Plan 状态：同一批工具中前面的 Enter/ExitPlanMode
-            # 经人工确认恢复后可能已改变它。
+            # 审核时仍按已提交的计划状态独立核对可用工具。
             plan_content = await self.active_plan()
+            plan_mode = plan_content is not None
+            round_tools = configuration.tools_for_mode(plan_mode)
             decision = await self._reviewer.review(
                 tool_call,
                 ReviewRequest(
@@ -136,7 +147,7 @@ class LeadToolExecutor:
                     workspace_id=self._workspace_id,
                     allowed_skill_names=configuration.allowed_skill_names,
                     plan_content=plan_content,
-                    tools=configuration.tools,
+                    tools=round_tools if plan_mode else configuration.tools,
                     policies=configuration.policies,
                 ),
             )
@@ -161,6 +172,11 @@ class LeadToolExecutor:
                 continue
 
             if decision.behavior == "ask":
+                allowed = configuration.gateway.team_tool_allowed
+                if allowed is not None and not allowed(tool_call.tool_name):
+                    await self.record_response(tool_call, TEAM_TOOL_BLOCKED, is_error=True)
+                    done_ids.append(tool_call.id)
+                    continue
                 interaction = decision.require_interaction()
                 if decision.source == SOURCE_PERMISSION:
                     logger.info(
@@ -175,14 +191,13 @@ class LeadToolExecutor:
                 remaining = [item for item in tool_calls[idx:] if item.id not in done_ids]
                 return ToolApprovalRequired(kind=interaction, remaining=remaining)
 
-            # 本轮实际生效的工具名单按刚读到的 Plan 状态计算;委派自建 Agent 时,
-            # 被委派方的工具不能超出它,否则 Plan Mode 下可借子 Agent 绕过只读限制。
-            round_tool_names = configuration.tools_for_mode(plan_content is not None).names
+            # 审核、应用工具的只读限制与委派裁剪共用本次读取的模式。
             await self.execute_one(
                 actor,
                 assistant_message_id,
                 tool_call,
-                round_tool_names=round_tool_names,
+                round_tool_names=round_tools.names,
+                plan_mode=plan_mode,
             )
             done_ids.append(tool_call.id)
         return None
@@ -193,14 +208,14 @@ class LeadToolExecutor:
         assistant_message_id: UUID,
         tool_call: ToolCall,
         *,
+        round_tool_names: frozenset[str],
+        plan_mode: bool,
         existing: LedgerEntry | None = None,
-        round_tool_names: frozenset[str] | None = None,
     ) -> str:
         """执行单个工具：经工具网关运行，写入账本与结果行后发出 tool_result。
 
         existing 非空时沿用账本里那条记录再执行一次（审批通过后的 awaiting 记录、续跑时 safe 重放的
-        running 记录），不新记意图。round_tool_names 是本轮实际生效的工具名单，透传给工具上下文，
-        供 Agent 工具委派自建 Agent 时裁剪工具。
+        running 记录），不新记意图。规划状态和本轮生效名单一同传给工具，限制业务读取与委派。
         """
         configuration = self._configuration
         result = await configuration.gateway.run(
@@ -218,6 +233,7 @@ class LeadToolExecutor:
             agent_id=configuration.agent_id,
             allowed_skill_names=configuration.allowed_skill_names,
             round_tool_names=round_tool_names,
+            plan_mode=plan_mode,
         )
         # 结果行与 tool_result 已在工具网关流程中处理：这里只清掉「已写过」的标记，不再写第二遍。
         await self._calls.settle(tool_call, result.text, result.is_error)

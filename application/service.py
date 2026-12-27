@@ -11,7 +11,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application import actions
-from application.build_types import BUILD_TOPIC, BuildClaim
+from application.build_types import BUILD_TOPIC, BuildClaim, VerificationSnapshot
 from application.definition import ApplicationDefinition, validate_definition
 from application.models import (
     ApplicationArtifactRecord,
@@ -40,6 +40,7 @@ from application.schemas import (
     SourceResponse,
     VersionType,
 )
+from application.workspace_service import WorkspaceService
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
@@ -59,6 +60,8 @@ class ApplicationDevelopmentContext:
     name: str
     description: str
     application_version_id: UUID
+    template_version: str
+    runtime_sdk_version: str
     edit_sequence: int
     latest_build_id: UUID | None
     ontology_release_ids: tuple[UUID, ...]
@@ -88,10 +91,12 @@ class ApplicationService:
             self._dispatch_build(build_id, recovery_period=period)
 
     async def claim_build(
-        self, owner: str, lease_seconds: int, build_id: UUID
+        self, owner: str, lease_seconds: int, build_id: UUID, *, runtime_template_ref: str
     ) -> tuple[BuildClaim | None, float | None]:
         """消息只允许认领指定构建 ID。"""
-        claim = await self.repo.claim_build(owner, lease_seconds, build_id)
+        claim = await self.repo.claim_build(
+            owner, lease_seconds, build_id, runtime_template_ref=runtime_template_ref
+        )
         if claim is not None:
             return claim, None
         # 跳过锁定行或租约仍有效时需要延后重投。过期草稿、终态和删除记录可以直接确认。
@@ -181,9 +186,7 @@ class ApplicationService:
             }
             template = await self.repo.register_template(values)
         if (
-            template.sandbox_template_id != manifest["sandbox_template_id"]
-            or template.image_digest != manifest["image_digest"]
-            or template.toolchain != manifest["toolchain"]
+            template.toolchain != manifest["toolchain"]
             or template.runtime_sdk_version != manifest["runtime_sdk_version"]
             or template.protected_files != manifest["protected_files"]
         ):
@@ -214,6 +217,30 @@ class ApplicationService:
             self._dispatch_build(queued.id)
         return queued
 
+    async def ontology_bindings(
+        self, workspace_id: UUID, release_ids: list[UUID]
+    ) -> list[ApplicationOntologyBinding]:
+        """按已授权的版本绑定顺序补齐名称和版本号，保留历史绑定，不读取本体结构。"""
+        if not release_ids:
+            return []
+        details = await self.ontology.release_details(
+            workspace_id, release_ids=release_ids, include_deleted=True
+        )
+        result = []
+        for release_id in release_ids:
+            detail = details.get(release_id)
+            if detail is None:
+                raise AgentException.message("应用绑定的本体发布版缺失", status_code=409)
+            result.append(
+                ApplicationOntologyBinding(
+                    ontology_id=detail.ontology_id,
+                    ontology_name=detail.ontology_name,
+                    ontology_release_id=detail.release_id,
+                    version_number=detail.version_number,
+                )
+            )
+        return result
+
     async def _versions(
         self, workspace_id: UUID, records: list[ApplicationVersionRecord]
     ) -> list[ApplicationVersionResponse]:
@@ -221,27 +248,15 @@ class ApplicationService:
             return []
         bindings = await self.repo.bindings([record.id for record in records])
         release_ids = {key for items in bindings.values() for key in items}
-        details = await self.ontology.release_details(
-            workspace_id, release_ids=list(release_ids), include_deleted=True
-        )
+        details = await self.ontology_bindings(workspace_id, list(release_ids))
+        by_release = {item.ontology_release_id: item for item in details}
         drafts = [record.id for record in records if record.version_type == "draft"]
         latest = await self.repo.latest_builds(drafts) if drafts else {}
         result = []
         for record in records:
             view = ApplicationVersionResponse.model_validate(record)
             view.build_id = record.build_id or latest.get(record.id)
-            for release_id in bindings[record.id]:
-                detail = details.get(release_id)
-                if detail is None:
-                    raise AgentException.message("应用绑定的本体发布版缺失", status_code=409)
-                view.ontology_bindings.append(
-                    ApplicationOntologyBinding(
-                        ontology_id=detail.ontology_id,
-                        ontology_name=detail.ontology_name,
-                        ontology_release_id=detail.release_id,
-                        version_number=detail.version_number,
-                    )
-                )
+            view.ontology_bindings = [by_release[key] for key in bindings[record.id]]
             result.append(view)
         return result
 
@@ -351,6 +366,18 @@ class ApplicationService:
     ) -> dict[UUID, str]:
         """批量解析会话关联的版本号，省略尚未设置版本号的草稿。"""
         return await self.repo.visible_version_numbers(workspace_id, user_id, version_ids)
+
+    async def application_id_for_session_version(
+        self, workspace_id: UUID, user_id: UUID, version_id: UUID, *, development: bool
+    ) -> UUID | None:
+        """按会话可见性解析应用，开发绑定只认开发者的草稿，运行绑定只认发布版。"""
+        versions = await self.repo.list_visible_session_versions(
+            workspace_id, user_id, version_id=version_id
+        )
+        expected_type = "draft" if development else "release"
+        if not versions or versions[0].version_type != expected_type:
+            return None
+        return versions[0].application_id
 
     async def list_sessions(
         self, workspace_id: UUID, user_id: UUID, application_id: UUID
@@ -535,12 +562,42 @@ class ApplicationService:
             name=application.name,
             description=application.description,
             application_version_id=version.id,
+            template_version=template.version_number,
+            runtime_sdk_version=template.runtime_sdk_version,
             edit_sequence=version.edit_sequence,
             latest_build_id=latest_builds.get(version.id),
             protected_files=tuple(template.protected_files),
             ontology_release_ids=tuple(await self.repo.binding_ids(version.id)),
             definition=ApplicationDefinition.model_validate(version.definition),
         )
+
+    async def workspace_dirty(self, version_id: UUID) -> bool:
+        """调用方锁住版本后再核对，避免在团队验收与回执提交之间启动写入。"""
+        workspace = await self.repo.get_workspace(version_id)
+        return workspace is not None and workspace.owner_session_id is not None
+
+    async def _retire_workspace(self, version_id: UUID) -> None:
+        """发布或外部覆盖前保护卷内未保存内容，回收任务只会看见已提交的退役记录。"""
+        workspace = await self.repo.get_workspace(version_id, lock=True)
+        if workspace is None:
+            return
+        if workspace.owner_session_id is not None:
+            raise AgentException.message(
+                "应用工程有未保存的改动，请先在开发会话保存草稿",
+                status_code=409,
+                error_code="application_workspace_dirty",
+            )
+        if (
+            workspace.operation_deadline
+            and workspace.operation_deadline > await self.repo.workspace_clock()
+        ):
+            raise AgentException.message(
+                "应用开发工具正在执行，请稍后重试",
+                status_code=409,
+                error_code="application_workspace_busy",
+            )
+        workspace.is_deleted = True
+        workspace.deleted_at = datetime.now(UTC)
 
     async def get_development_source(
         self,
@@ -554,6 +611,31 @@ class ApplicationService:
             workspace_id, user_id, application_id, version_id, expected=expected_edit_sequence
         )
         return await actions.read_source(await self._source(version.source_artifact_id))
+
+    async def verification_snapshot(
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        target: ApplicationDevelopmentContext,
+    ) -> VerificationSnapshot:
+        """固定同一草稿的源码、SDK 与保护清单，不访问开发卷内的临时文件。"""
+        version = await self._draft(
+            workspace_id,
+            user_id,
+            target.application_id,
+            target.application_version_id,
+            expected=target.edit_sequence,
+        )
+        template = await WorkspaceService(self.db).template(version.template_release_id)
+        source = await actions.read_source(await self._source(version.source_artifact_id))
+        return VerificationSnapshot(
+            application_id=version.application_id,
+            version_id=version.id,
+            source=source,
+            sdk_version=template.sdk_version,
+            sdk_hash=template.sdk_hash,
+            protected_files=template.protected_files,
+        )
 
     async def _normalize(self, data: bytes, template_id: UUID, *, upgrade: bool = False) -> bytes:
         template = await self._template(template_id)
@@ -632,6 +714,7 @@ class ApplicationService:
             expected=payload.expected_edit_sequence,
             lock=True,
         )
+        await self._retire_workspace(version.id)
         source_id = payload.source_artifact_id
         if source_id != version.source_artifact_id and not await actions.source_grant(
             version_id, user_id, source_id
@@ -854,6 +937,7 @@ class ApplicationService:
         if publish:
             from session.service import SessionService
 
+            await self._retire_workspace(version.id)
             version.version_type = "release"
             version.version_number = payload.version_number
             version.build_id = build_id
@@ -880,10 +964,15 @@ class ApplicationService:
             raise AgentException.message("当前平台无法加载此 SDK 版本", status_code=409)
         source = await self._source(version.source_artifact_id)
         inputs = _build_inputs(version, template, source, ids)
+        # 旧构建的指纹涵盖当时的镜像。按构建快照复核，不受当前部署和镜像下线影响。
+        if build and "template_ref" in build.toolchain:
+            inputs["toolchain"]["template_ref"] = build.toolchain["template_ref"]
+            inputs["toolchain"]["image_digest"] = build.toolchain.get("image_digest")
         if (
             not build
             or build.application_version_id != version.id
             or build.edit_sequence != version.edit_sequence
+            or build.toolchain != inputs["toolchain"]
             or build.input_hash != _fingerprint(inputs)
             or build.definition_snapshot != version.definition
             or build.ontology_release_ids != inputs["ontology_release_ids"]
@@ -968,8 +1057,6 @@ def _build_inputs(
 ) -> dict[str, Any]:
     toolchain = {
         **template.toolchain,
-        "template_ref": template.sandbox_template_id,
-        "image_digest": template.image_digest,
         "runtime_sdk_version": template.runtime_sdk_version,
         "protected_files": list(template.protected_files),
     }

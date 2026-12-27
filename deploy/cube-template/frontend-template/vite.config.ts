@@ -1,3 +1,4 @@
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
@@ -10,12 +11,13 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      "@agentos/application-runtime": "/opt/agentos/application-runtime-sdk/1.1.0/mod.ts",
+      "@": new URL("./src", import.meta.url).pathname,
+      "@agentos/application-runtime": "/opt/agentos/application-runtime-sdk/1.2.0/mod.ts",
       "@bokijonovm/cursorcrew": new URL(
         "./node_modules/@bokijonovm/cursorcrew/dist/index.js",
         import.meta.url,
       ).pathname,
     },
   },
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
 });

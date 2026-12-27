@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from core.config import settings
-from core.events import MAIN, RuntimeEvent, StreamEvent
+from core.errors import AgentException
+from core.events import MAIN, StreamEvent
 from database.engine import AsyncSessionLocal
 from harness.app.context_budget import assess_context
 from harness.app.loop import (
@@ -25,7 +26,6 @@ from harness.app.loop import (
     run_react_loop,
 )
 from harness.app.ports import ModelSettings
-from harness.app.tool_set import ToolSet
 from harness.domain.budget import ToolCallBudget
 from harness.domain.context import Context, messages_from_rows
 from harness.domain.memory import TurnRef
@@ -35,6 +35,7 @@ from harness.domain.roles.compactor import Compactor
 from runtime.artifact_context import bind_artifacts, load_model_artifacts
 from runtime.execution import commit_tool_batch
 from runtime.lead_context import lead_role
+from runtime.operations.config import read_context_material
 from runtime.operations.turn import (
     SuspendedInteraction,
     append_turn_message,
@@ -47,7 +48,7 @@ from runtime.operations.turn import (
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.tool_execution import default_tool_budget
-from session.service import SessionView, TurnView
+from session.service import SessionView, TurnContext, TurnView
 
 if TYPE_CHECKING:
     from runtime.lead import LeadExecution
@@ -80,7 +81,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         turn: TurnView,
         rendered_memories: str | None,
         role: Assistant,
-        tools: ToolSet,
         budget: ToolCallBudget,
         assembler: TurnEventAssembler,
         step: AgentStep,
@@ -92,7 +92,6 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._session_id = session.id
         self._rendered_memories = rendered_memories
         self._role = role
-        self._tools = tools
         self._budget = budget
         self._assembler = assembler
         self._step = step
@@ -101,12 +100,13 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._rounds = 0
         self._round_started = 0.0
         self._round_settings: ModelSettings | None = None
-        self._context: list[dict[str, Any]] = []
+        self._current: list[dict[str, Any]] = []
         self._assistant_message_id: UUID | None = None
         self._stop_reason: str | None = None
+        self._answer = ""
 
     async def before_round(self, loop_round: LoopRound) -> None:
-        # 轮次边界：认领运行中追加的用户发言与 lead 收件（合计至多 20 条、2 万字）合并成一条用户消息入史，
+        # 运行中追加的用户发言和 lead 收件（合计至多 20 条、2 万字）合并成一条用户消息入史。
         # 阶段推进到 model；认领事件在提交后发出。
         execution = self._execution
         stream_offset = await execution.bus.reserve()
@@ -156,7 +156,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
                 "turn_id": str(self._turn.id),
                 "round": self._rounds,
                 "model": round_model,
-                "msg_count": len(self._context),
+                "msg_count": len(request.context.messages),
             },
         )
         return request
@@ -172,6 +172,10 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
             },
         )
         self._stop_reason = reply.llm_result.stop_reason
+        if self._step.defer_answer and not reply.tool_calls:
+            # 已委派的最终答复先等新交付、Stop hook 和验收，不能提前成为历史消息。
+            self._assistant_message_id = None
+            return
         # 落库中立块:库中不存任何 provider wire 形状,出站翻译由各 Client 现编。
         assert self._round_settings is not None
         self._assistant_message_id = await self._add_assistant(reply, self._round_settings)
@@ -181,11 +185,21 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         loop_round: LoopRound,
         reply: StepResult,
     ) -> LoopExit[TurnLoopResult] | None:
+        team = self._execution.team
+        if team and self._step.defer_answer and await team.settle():
+            # 即使发起请求时已收齐正式交付，迟到的补充邮件也会使候选失效。
+            self._step.discard_answer()
+            return None
         # Stop:回合即将结束时触发。hook 可返回 continuation 强制续跑
         # (作为一条 user 消息注入),否则正常结束本回合。
-        continuation = await self._execution.stop_hooks(self._context)
+        continuation = await self._execution.stop_hooks(self._current)
         if continuation is None:
+            if self._step.defer_answer:
+                assert self._round_settings is not None
+                self._assistant_message_id = await self._add_assistant(reply, self._round_settings)
             return LoopExit(await self._finish())
+        if self._step.defer_answer:
+            self._step.discard_answer()
         # 续跑的 user 消息落库时阶段回到 model：此后中断从已落库的历史重新发起本轮调用。
         async with AsyncSessionLocal.begin() as db:
             await append_turn_message(
@@ -226,23 +240,46 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         self._stop_reason = self._assembler.last_result.stop_reason or "max_iterations"
         return await self._finish()
 
+    async def _read_request_state(self) -> tuple[TurnContext, str | None, str | None]:
+        """一并读取消息、计划和业务材料，等待团队回信时不占用数据库连接。"""
+        async with AsyncSessionLocal() as db:
+            source = await load_turn_context(db, self._turn.id, self._rendered_memories)
+            plan = await read_active_plan(db, self._session_id)
+            material = await read_context_material(
+                db, self._session, self._configuration.context_kind, self._configuration.context_id,
+                turn_id=self._turn.id,
+            )
+        return source, plan, material
+
     async def _load_request(self, *, final: bool = False) -> ModelRequest:
         """先组装完整输入再决定是否压缩。只有历史可替换，当前轮和收尾调用共用相同预算。"""
         execution = self._execution
-        async with AsyncSessionLocal() as db:
-            source = await load_turn_context(db, self._turn.id, self._rendered_memories)
+        source, plan, material = await self._read_request_state()
+        team = execution.team
+        received = False
+        if team:
+            received = await team.before_request(source.current)
+            if final:
+                # 最后一批工具可能刚交回构建回执，先启动已指定的审查，再等齐回信。
+                received = await team.settle() or received
+        self._step.defer_answer = team is not None and team.state.phase != "lead_only"
+        if received:
+            # 等待期间计划和画布都可能变化，不能将新交付与旧状态拼在一起。
+            source, plan, material = await self._read_request_state()
         self._assembler.tool_ids.reserve(tool_use_ids(source.current))
         history = Compactor().micro_compact(source.history)
-        self._context = history + source.current
+        self._current = source.current
         messages = await load_model_artifacts(
-            messages_from_rows(self._context),
+            messages_from_rows(history + source.current),
             workspace_id=execution.run.workspace_id,
             user_id=execution.run.user_id,
         )
+        role = replace(self._role, plan_content=plan, context_material=material)
         if final:
-            context = self._role.final_context(messages)
+            context = role.final_context(messages)
         else:
-            context = self._role.context(messages, self._tools.to_specs())
+            tools = self._configuration.tools_for_mode(plan is not None)
+            context = role.context(messages, tools.to_specs())
         model = self._configuration.require_model()
         settings = self._configuration.round_settings(self._session)
         budget = await assess_context(context, model, settings)
@@ -265,7 +302,7 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
         if candidate is None:
             return ModelRequest(context, replace(settings, budget=budget))
 
-        current = messages[len(history):]
+        current = context.messages[len(history):]
         compressed = replace(context, messages=(candidate.message, *current))
         revised = await assess_context(
             compressed, model, settings, compare_measured=budget.measured_input_tokens is not None,
@@ -301,11 +338,21 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
                 "snapshot_saved": saved,
             },
         )
-        self._context = rows + source.current
         return ModelRequest(compressed, replace(settings, budget=revised))
 
     async def _add_assistant(self, reply: StepResult, round_settings: ModelSettings) -> UUID:
         """assistant 消息落库，阶段同一次写推进：带工具调用的进 tools，否则进 finalizing。"""
+        if self._step.defer_answer and not reply.tool_calls:
+            team = self._execution.team
+            assert team is not None
+            await team.finish(reply.text)
+            replacement = None
+            if team.state.phase == "blocked":
+                replacement = f"本轮团队验收未通过。{team.state.note}。"
+            elif team.state.phase != "completed":
+                raise AgentException.message("团队验收尚未结束，已停止发布答复")
+            reply = await self._step.publish_answer(replacement=replacement)
+        self._answer = reply.text
         provider, effective_model = self._configuration.llm_attribution(round_settings)
         phase = "tools" if reply.tool_calls else "finalizing"
         await self._execution.bus.flush()
@@ -335,6 +382,9 @@ class LeadLoopPolicy(LoopPolicy[TurnLoopResult]):
     async def _finish(self) -> TurnLoopResult:
         """回合正常结束：记「回合结束」日志并发出 turn_end。"""
         assert self._assistant_message_id is not None
+        # 独答标记持有轮次锁，随 complete_turn 提交，须晚于独立事务写入最终消息。
+        if self._execution.team and self._execution.team.state.phase == "lead_only":
+            await self._execution.team.finish(self._answer)
         usage = self._assembler.last_result.usage
         logger.info(
             "回合结束",
@@ -383,22 +433,14 @@ async def run_lead_turn(
         source_of=configuration.policies.source_of,
     )
 
-    # 回合开始:主线 turn_start,主线的 segment 加 1,本次执行的块 index 从 0 编。
-    await execution.bus.emit(StreamEvent.turn_start(MAIN, session_id))
-    # 本回合有作用域工具来源不可用(如 MCP server 连不上)时紧随其后通知前端;没有故障不发,
-    # 现有事件序列不变。故障文本可直接展示,不带地址与凭证,授权地址由前端凭 server_id 自己请求。
-    faults = configuration.scoped.faults
-    if faults:
-        await execution.bus.emit(
-            RuntimeEvent.tool_sources(session_id, [fault.to_dict() for fault in faults])
-        )
-
     workspace_id = execution.run.workspace_id
 
     # skill catalog 每次 run 取一次缓存复用(仅主代理注入,§15.2):进 for 循环前取一次,
     # 循环内各轮共用,避免每轮 loop 都打 DB。
     async with AsyncSessionLocal() as db:
-        skills_catalog = await read_skill_catalog(db, workspace_id, configuration.skill_ids)
+        skills_catalog = await read_skill_catalog(
+            db, workspace_id, configuration.skill_ids, configuration.builtin_skill_names
+        )
     # 召回内部在事务外调用选择器模型，并单独写入冻结结果。
     memory_recall = await execution.memory.recall(
         TurnRef(
@@ -408,22 +450,11 @@ async def run_lead_turn(
             turn_id=turn.id,
         ),
     )
-    rendered_memories = None
-    if memory_recall is not None:
-        # 正文由会话加载拼到本轮起始的用户消息前面，目录由角色放进系统提示末段。
-        rendered_memories = memory_recall.message_prefix
+    # 会话加载时将选中正文拼到本轮起始消息的请求副本，角色只据此统计用量。
+    rendered_memories = memory_recall.message_prefix if memory_recall else None
 
-    async with AsyncSessionLocal() as db:
-        active_plan = await read_active_plan(db, session_id)
-    active_tools = configuration.tools_for_mode(active_plan is not None)
-    # 系统指令按回合冻结，完整指令供本回合内多轮工具迭代复用。
-    role = lead_role(
-        session,
-        configuration,
-        skills_catalog=skills_catalog,
-        memory=memory_recall,
-        active_plan=active_plan,
-    )
+    # 技能目录与召回正文按回合复用，计划、业务材料和可用工具按请求组装。
+    role = lead_role(session, configuration, skills_catalog=skills_catalog, memory=memory_recall)
     model = configuration.require_model()
     step = AgentStep(
         model,
@@ -444,7 +475,6 @@ async def run_lead_turn(
         turn=turn,
         rendered_memories=rendered_memories,
         role=role,
-        tools=active_tools,
         budget=budget,
         assembler=assembler,
         step=step,

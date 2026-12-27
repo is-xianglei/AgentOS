@@ -135,40 +135,35 @@ class AuthorizationService:
         role_ids = {role.id for role in roles}
         by_role = await self.repo.role_codes(role_ids)
         counts = await self.repo.role_member_counts(role_ids)
-        preview_ids: list[UUID] = []
-        role_preview_ids = await self.repo.role_member_previews(
-            workspace_id,
-            role_ids,
-            limit=3,
-        )
-        for role in roles:
-            ids = role_preview_ids.get(role.id, [])
-            preview_ids.extend(ids)
-        users = await UserService(self.db).list_users_by_ids(list(dict.fromkeys(preview_ids)))
-        user_map = {user.id: user for user in users}
+        previews = await self._role_member_previews(workspace_id, role_ids)
         responses: list[RoleResponse] = []
         for role in roles:
-            preview: list[RoleMemberPreview] = []
-            for user_id in role_preview_ids.get(role.id, []):
-                user = user_map.get(user_id)
-                if user is None:
-                    continue
-                preview.append(
-                    RoleMemberPreview(
-                        id=user.id,
-                        name=user.full_name or user.username,
-                        avatar_url=user.avatar_url,
-                    )
-                )
             responses.append(
                 _role_response(
                     role,
                     by_role.get(role.id, ()),
                     member_count=counts.get(role.id, 0),
-                    member_preview=preview,
+                    member_preview=previews.get(role.id),
                 )
             )
         return PageResponse[RoleResponse](items=responses, total=total, limit=limit, offset=offset)
+
+    async def _role_member_previews(
+        self, workspace_id: UUID, role_ids: set[UUID]
+    ) -> dict[UUID, list[RoleMemberPreview]]:
+        by_role = await self.repo.role_member_previews(workspace_id, role_ids, limit=3)
+        user_ids: set[UUID] = set()
+        for ids in by_role.values():
+            user_ids.update(ids)
+        users = await UserService(self.db).list_user_briefs_by_ids(list(user_ids))
+        previews = {
+            user.id: RoleMemberPreview(id=user.id, name=user.name, avatar_url=user.avatar_url)
+            for user in users
+        }
+        result: dict[UUID, list[RoleMemberPreview]] = {}
+        for role_id, ids in by_role.items():
+            result[role_id] = [previews[uid] for uid in ids if uid in previews]
+        return result
 
     async def list_role_members(
         self,
@@ -209,22 +204,24 @@ class AuthorizationService:
         role = await self.repo.role(workspace_id, role_id)
         if role is None:
             raise AgentException.message("角色不存在", status_code=404)
+        member_ids = await self._role_member_ids(workspace_id, user_ids)
+        if role.is_system and not member_ids:
+            raise AgentException.message("工作区必须保留至少一位管理员", status_code=409)
+        await self.repo.replace_role_members(workspace_id, role.id, member_ids, actor_id)
+        return await self.list_role_members(workspace_id, actor_id, role_id)
+
+    async def _role_member_ids(
+        self, workspace_id: UUID, user_ids: Collection[UUID]
+    ) -> set[UUID]:
+        """持有工作区锁时，将用户 ID 校验并转换为本工作区的成员 ID。"""
         from workspace.service import WorkspaceService
 
-        normalized_user_ids = list(dict.fromkeys(user_ids))
+        if not user_ids:
+            return set()
         members = await WorkspaceService(self.db).require_active_user_ids(
-            workspace_id,
-            normalized_user_ids,
+            workspace_id, list(user_ids)
         )
-        if role.is_system and not members:
-            raise AgentException.message("工作区必须保留至少一位管理员", status_code=409)
-        await self.repo.replace_role_members(
-            workspace_id,
-            role.id,
-            {member.id for member in members},
-            actor_id,
-        )
-        return await self.list_role_members(workspace_id, actor_id, role_id)
+        return {member.id for member in members}
 
     async def create_role(
         self, workspace_id: UUID, actor_id: UUID, payload: RoleCreateRequest
@@ -238,6 +235,7 @@ class AuthorizationService:
                 error_code="ROLE_NAME_RESERVED",
             )
         permission_ids = await self._delegable_ids(payload.permission_codes)
+        member_ids = await self._role_member_ids(workspace_id, payload.user_ids)
         role = RoleRecord(
             workspace_id=workspace_id,
             code=f"custom_{uuid4().hex}",
@@ -257,7 +255,17 @@ class AuthorizationService:
         with unique_conflicts(conflicts):
             await self.repo.create_role(role)
             await self.repo.replace_role_permissions(role.id, permission_ids)
-        return _role_response(role, set(payload.permission_codes))
+        if not member_ids:
+            return _role_response(role, set(payload.permission_codes))
+
+        await self.repo.replace_role_members(workspace_id, role.id, member_ids, actor_id)
+        previews = await self._role_member_previews(workspace_id, {role.id})
+        return _role_response(
+            role,
+            set(payload.permission_codes),
+            member_count=len(member_ids),
+            member_preview=previews.get(role.id),
+        )
 
     async def update_role(
         self, workspace_id: UUID, actor_id: UUID, role_id: UUID, payload: RoleUpdateRequest

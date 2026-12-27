@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentRuntimeConfig, read_runtime_config
@@ -32,10 +33,25 @@ from harness.app.ports import ModelClient, ModelResolver, ModelSettings, Resolve
 from harness.app.subagent_catalog import build_agent_spec
 from harness.app.tool_resolver import ResolvedScope, TurnToolResolver
 from harness.domain.context import Context
+from harness.domain.execution import ExecutionRouting
 from harness.domain.messages import AssistantMessage, UserMessage
+from harness.domain.prompts.workflow import (
+    PARALLEL_MERGE_SYSTEM_PROMPT,
+    SEQUENTIAL_HANDOFF_PROMPT_TEMPLATE,
+    WORKFLOW_ADVICE_MERGE,
+    render_workflow_advice,
+    render_workflow_merge,
+)
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolScope, select_scoped
 from runtime.artifact_context import load_model_artifacts
-from runtime.execution import admitted_handle, commit_admission, launch_turn_execution
+from runtime.consultation import CONSULTATION_READ_TOOLS
+from runtime.execution import (
+    admitted_handle,
+    commit_admission,
+    commit_tool_batch,
+    launch_turn_execution,
+    wake,
+)
 from runtime.operations.admission import (
     MessageTarget,
     admit_message,
@@ -56,31 +72,13 @@ from runtime.orchestrator import OrchestrationContext, Orchestrator
 from runtime.step import AgentStep
 from runtime.stream_assembler import TurnEventAssembler
 from runtime.subagent import SubAgentRunnerFactory
+from session.contexts import get_context_kind
 from session.service import AssistantReply, SessionView, TurnLaunch
 from team.service import ParentCallState
 from workflow.models import WorkflowMode
 from workflow.service import WorkflowPlan, WorkflowPlanMember
 
 logger = logging.getLogger(__name__)
-
-# 顺序模式第 N(N>=2)个成员的输入模板(D4):原始提问 + 上一步输出,不累积更早的输出,
-# 上下文开销恒定;第 1 个成员只收到原始提问,是同一规则的自然边界。
-SEQUENTIAL_HANDOFF_PROMPT_TEMPLATE = (
-    "【用户原始提问】\n{user_content}\n\n"
-    "【上一步成员「{previous_member}」的输出】\n{previous_output}\n\n"
-    "请在上一步输出的基础上继续完成用户的原始提问。"
-)
-
-# 并行模式的汇总提示词(D3):由编排层内部调 LLM 合并,而非文本拼接。
-PARALLEL_MERGE_SYSTEM_PROMPT = (
-    "你是多智能体协作的汇总者。多个成员已针对同一提问各自独立给出结果,"
-    "请把它们整合成一份面向用户的最终回答:合并一致的结论,标出彼此矛盾之处并给出判断,"
-    "去除重复内容,不要罗列成员名称,不要提及汇总过程。"
-)
-PARALLEL_MERGE_PROMPT_TEMPLATE = (
-    "【用户原始提问】\n{user_content}\n\n【各成员输出】\n{member_outputs}"
-)
-PARALLEL_MEMBER_OUTPUT_TEMPLATE = "--- 成员「{member_name}」---\n{output}"
 
 # 智能路由的决策提示词(D3):以成员 description 为依据,输出受约束的结构化选择。
 LLM_ROUTING_SYSTEM_PROMPT = (
@@ -107,6 +105,8 @@ MEMBER_DISPLAY_NAME_PREFIX = "wf-"
 MEMBER_DISPLAY_NAME_MAX_LENGTH = 120
 # 成员步骤在 subagent_runs 里的父调用 ID 前缀:member:{agent_id}(同一 Workflow 的成员 Agent 不重复)。
 MEMBER_CALL_PREFIX = "member:"
+
+
 def build_member_display_name(agent_name: str) -> str:
     """构造成员运行标识 wf-<name>,并截断到运行记录表列宽以内。"""
     return f"{MEMBER_DISPLAY_NAME_PREFIX}{agent_name}"[:MEMBER_DISPLAY_NAME_MAX_LENGTH]
@@ -144,6 +144,21 @@ class OrchestrationResult:
     model: str | None = None
 
 
+@dataclass(frozen=True)
+class WorkflowConsultation:
+    """业务会话中由主 Agent 执行实际操作，成员只用原有授权中的只读工具提供建议。"""
+
+    reminder: str
+    allowed_tools: frozenset[str]
+
+    @classmethod
+    def for_context(cls, context_kind: str | None) -> WorkflowConsultation:
+        kind = get_context_kind(context_kind) if context_kind else None
+        hidden = kind.hidden_tools if kind else ()
+        allowed = CONSULTATION_READ_TOOLS.difference(hidden)
+        return cls(render_workflow_advice(context_kind), allowed)
+
+
 class BaseOrchestrator(Orchestrator):
     """三种编排器的公共骨架:成员配置加载、成员执行(或取回已落库的结果)与最终文本推送。
 
@@ -168,10 +183,18 @@ class BaseOrchestrator(Orchestrator):
         progress: Mapping[str, ParentCallState] | None = None,
         context: OrchestrationContext | None = None,
         resolved: ResolvedScope | None = None,
+        consultation: WorkflowConsultation | None = None,
+        task_summary: str = "",
     ) -> None:
         self.db = db
         self.resolved = resolved
+        self.task_summary = task_summary
         self.bus = bus
+        self.consultation = consultation
+        # 只隐藏中间报告，子运行和编排进度始终使用原事件流。
+        self.answer_bus = NullStreamBus() if consultation is not None else bus
+        self._progress_lock = asyncio.Lock()
+        self._progress_failed = False
         self.runners = runners
         self.user_id = user_id
         self.workspace_id = workspace_id
@@ -262,44 +285,38 @@ class BaseOrchestrator(Orchestrator):
             display_name=build_member_display_name(config.name),
             tool_profile="workflow_node",
         )
+        scoped = self._member_scoped(config)
+        if self.consultation is not None:
+            allowed = self.consultation.allowed_tools
+            spec = replace(
+                spec,
+                critical_reminder=self.consultation.reminder,
+                allowed_tools=tuple(name for name in config.tool_runtime_names if name in allowed),
+            )
+            if scoped is not None:
+                scoped = scoped.narrowed(allowed)
         async with AsyncSessionLocal() as member_db:
             try:
-                report = await self.runners(bus=self.bus, db=member_db).run(
+                # 子运行器提交运行记录后才发出对应事件，外层不重试提交失败的事务。
+                return await self.runners(bus=self.bus, db=member_db).run(
                     self.session_id,
                     prompt,
                     spec,
                     parent=member_call(self.turn_id, config.agent_id),
                     user_id=self.user_id,
                     workspace_id=self.workspace_id,
+                    task_summary=self.task_summary or config.name,
                     allowed_skill_names=frozenset(config.skill_names),
-                    scoped=self._member_scoped(config),
+                    scoped=scoped,
                 )
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, SQLAlchemyError, DatabaseTimeoutError):
                 await member_db.rollback()
                 raise
             except Exception as exc:
-                try:
-                    await member_db.commit()
-                except Exception:
-                    await member_db.rollback()
-                    logger.exception(
-                        "提交失败的 Workflow 成员现场失败",
-                        extra={
-                            "workflow_id": self.workflow_id,
-                            "turn_id": str(self.turn_id),
-                            "agent_id": config.agent_id,
-                        },
-                    )
                 raise AgentException.message(
                     "Workflow成员执行失败",
                     {"workflow_id": self.workflow_id, "member_name": config.name},
                 ) from exc
-            try:
-                await member_db.commit()
-            except Exception:
-                await member_db.rollback()
-                raise
-        return report
 
     def _member_scoped(self, config: AgentRuntimeConfig) -> ScopedGrant | None:
         """成员可见的作用域工具只按它自己的 server 绑定选；全部作用域工具仍随之下传，供按名查策略。"""
@@ -356,9 +373,6 @@ class BaseOrchestrator(Orchestrator):
                 "phase": phase.value,
                 "status": status.value,
             }
-        self.context.update(cursor=cursor, state_updates=state_updates)
-
-        if config is not None:
             event_agent_id = config.agent_id
             member_name = config.name
         else:
@@ -367,12 +381,24 @@ class BaseOrchestrator(Orchestrator):
         member_id = None
         if phase is _MEMBER and event_agent_id is not None:
             member_id = member_call(self.turn_id, event_agent_id).tool_use_id
-        stream_offset = await self.bus.reserve()
-        try:
-            await checkpoint_workflow(self.db, self.turn_id, stream_offset)
-        except BaseException:
-            await self.bus.release(stream_offset)
-            raise
+        # 并行成员会同时汇报完成。按事件顺序串行写水位，避免并发使用同一个 AsyncSession。
+        async with self._progress_lock:
+            if self._progress_failed:
+                # 首个失败会由 gather 上抛，其他成员不能继续推进同一水位。
+                return
+            stream_offset = await self.bus.reserve()
+            try:
+                await checkpoint_workflow(self.db, self.turn_id, stream_offset)
+                # 路由、汇总输入与水位一起提交，等待成员或模型期间不持有事务。
+                await commit_tool_batch(self.db)
+            except BaseException:
+                self._progress_failed = True
+                try:
+                    await self.db.rollback()
+                finally:
+                    await self.bus.release(stream_offset)
+                raise
+            self.context.update(cursor=cursor, state_updates=state_updates)
         event = StreamEvent.workflow_progress(
             MAIN,
             self.session_id,
@@ -414,7 +440,7 @@ class BaseOrchestrator(Orchestrator):
 
     async def _emit_final_text(self, text: str) -> None:
         """把最终文本作为编排者的一个文本块推给前端;成员过程事件已由 SubAgentRunner 自发。"""
-        await self.bus.emit(
+        await self.answer_bus.emit(
             StreamEvent.block_start(
                 MAIN,
                 self.session_id,
@@ -422,7 +448,7 @@ class BaseOrchestrator(Orchestrator):
                 BlockType.TEXT,
             )
         )
-        await self.bus.emit(
+        await self.answer_bus.emit(
             StreamEvent.text_delta(
                 MAIN,
                 self.session_id,
@@ -430,7 +456,9 @@ class BaseOrchestrator(Orchestrator):
                 text,
             )
         )
-        await self.bus.emit(StreamEvent.block_stop(MAIN, self.session_id, _FINAL_TEXT_BLOCK_INDEX))
+        await self.answer_bus.emit(
+            StreamEvent.block_stop(MAIN, self.session_id, _FINAL_TEXT_BLOCK_INDEX)
+        )
 
 
 class SequentialOrchestrator(BaseOrchestrator):
@@ -531,9 +559,7 @@ class ParallelOrchestrator(BaseOrchestrator):
             ]
         await self._emit_progress(_MERGING, _RUNNING)
         try:
-            result = await self._merge(
-                user_message, [(member.name, output) for member, output in succeeded]
-            )
+            result = await self._merge(user_message, succeeded)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -584,12 +610,11 @@ class ParallelOrchestrator(BaseOrchestrator):
             return_exceptions=True,
         )
         for config, outcome in zip(configs, results, strict=True):
-            if isinstance(outcome, asyncio.CancelledError):
-                raise outcome
             if isinstance(outcome, BaseException):
-                # 失败成员已在 _run_member_isolated 记录服务端日志并发 failed 进度,这里只统计不再上抛。
-                continue
-            outputs[config.agent_id] = outcome
+                # 只有成员业务失败可跳过。进度提交失败、成员持久化异常与取消必须中止汇总。
+                raise outcome
+            if outcome is not None:
+                outputs[config.agent_id] = outcome
         succeeded = [
             (member, outputs[member.agent_id])
             for member in self.members
@@ -607,15 +632,13 @@ class ParallelOrchestrator(BaseOrchestrator):
         self,
         config: AgentRuntimeConfig,
         prompt: UserMessage,
-    ) -> str:
+    ) -> str | None:
         """执行单个已加载配置的成员,返回输出;每个成员是自己的子运行、各走自己的写,只共享 self.bus,
         让各成员增量流到同一条 SSE。running 进度已由 run() 在派发前统一发出,这里只负责终态 done / failed。
         """
         try:
             output = await self._execute_member(config, prompt)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+        except AgentException:
             # 运行期部分失败不中止其余成员;异常详情只进日志,不拼进汇总提示词、不透出响应。
             logger.exception(
                 "并行编排成员执行失败，已隔离该成员并继续汇总其余结果",
@@ -628,28 +651,25 @@ class ParallelOrchestrator(BaseOrchestrator):
                 },
             )
             await self._emit_progress(_MEMBER, _FAILED, config=config)
-            raise
+            return None
         await self._emit_progress(_MEMBER, _DONE, config=config)
         return output
 
     async def _merge(
         self,
         user_content: UserMessage,
-        succeeded: Sequence[tuple[str, str]],
+        succeeded: Sequence[tuple[WorkflowPlanMember, str]],
     ) -> OrchestrationResult:
         """调 LLM 把各成功成员的输出合并成单一回答,并以编排者身份流式推送到前端。"""
-        member_outputs = "\n\n".join(
-            PARALLEL_MEMBER_OUTPUT_TEMPLATE.format(member_name=name, output=output)
-            for name, output in succeeded
-        )
-        prompt = PARALLEL_MERGE_PROMPT_TEMPLATE.format(
-            user_content=user_content.text,
-            member_outputs=member_outputs,
-        )
-        # 汇总文本就是本轮最终回答,统一经 AgentStep 走既有 block/text_delta 事件，
-        # 让 Workflow 汇总与主 Agent/SubAgent 使用同一个单步 LLM 原语。
+        # 用冻结计划和成功成员 ID 还原覆盖范围，首次汇总与续跑不依赖成员当前配置。
+        reports = {member.agent_id: output for member, output in succeeded}
+        members = [(member.name, reports.get(member.agent_id)) for member in self.members]
+        prompt = render_workflow_merge(user_content.text, members)
+        instruction = PARALLEL_MERGE_SYSTEM_PROMPT
+        if self.consultation is not None:
+            instruction = WORKFLOW_ADVICE_MERGE
         assembler = TurnEventAssembler(MAIN, self.session_id, turn_id=self.turn_id)
-        step = AgentStep(self.llm, assembler, self.bus.emit)
+        step = AgentStep(self.llm, assembler, self.answer_bus.emit)
         messages = await load_model_artifacts(
             (UserMessage(text=prompt, artifacts=user_content.artifacts),),
             workspace_id=self.workspace_id,
@@ -657,7 +677,7 @@ class ParallelOrchestrator(BaseOrchestrator):
         )
         step_result = await step.run(
             Context(
-                instruction=PARALLEL_MERGE_SYSTEM_PROMPT,
+                instruction=instruction,
                 messages=messages,
             ),
             self.model_settings,
@@ -802,7 +822,7 @@ ORCHESTRATOR_CLASSES: dict[WorkflowMode, type[BaseOrchestrator]] = {
 
 @dataclass(frozen=True)
 class WorkflowRun:
-    """Workflow 一次执行的身份：会话、轮次、可信的用户与工作区，以及会话锁定的 Workflow。"""
+    """Workflow 一次执行的身份，包括可信的用户、工作区和本轮选定的 Workflow。"""
 
     session_id: UUID
     turn_id: UUID
@@ -861,6 +881,8 @@ class WorkflowRuntime:
         model_options: dict[str, Any] | None = None,
         client_input_id: str | None = None,
         artifact_ids: list[UUID] | None = None,
+        application_context: dict[str, Any] | None = None,
+        routing: ExecutionRouting | None = None,
     ) -> ExecutionHandle:
         """请求阶段准入：校验目标与模型选项、校验模型配置，再创建或更新会话并入队用户发言。
         请求提交后把唤醒提示交给本地执行器。
@@ -879,6 +901,8 @@ class WorkflowRuntime:
             model_options=model_options or None,
             client_input_id=client_input_id,
             artifact_ids=artifact_ids or None,
+            application_context=application_context,
+            routing=routing,
         )
         self.db = db
         if client_input_id is not None:
@@ -915,7 +939,8 @@ class WorkflowRuntime:
     def _workflow_run(self, launch: TurnLaunch) -> WorkflowRun:
         if self.user_id is None or self.workspace_id is None:
             raise AgentException.message("缺少可信用户或工作区上下文")
-        assert launch.workflow_id is not None
+        if launch.workflow_id is None:
+            raise AgentException.message("当前轮次未选用工作流", status_code=409)
         return WorkflowRun(
             session_id=launch.session_id,
             turn_id=launch.turn_id,
@@ -924,11 +949,42 @@ class WorkflowRuntime:
             workflow_id=launch.workflow_id,
         )
 
+    async def run_in_context(
+        self,
+        db: AsyncSession,
+        bus: RunStreamBus,
+        launch: TurnLaunch,
+        resolved: ResolvedScope,
+        *,
+        context_kind: str | None = None,
+    ) -> str | None:
+        """在主 Agent 的回合中完成编排。交接报告由主 Agent 消费，执行失败交给外层收尾。"""
+        run = self._workflow_run(launch)
+        self.bind_execution(bus)
+        self.db = db
+        start = await load_workflow_turn(
+            db, run.session_id, run.turn_id, context_kind=context_kind
+        )
+        consultation = WorkflowConsultation.for_context(context_kind)
+        orchestrator = await self._prepare_orchestrator(
+            run, start, resolved, consultation=consultation
+        )
+        try:
+            result = await orchestrator.run(start.question)
+        except WorkflowNeedsAttention as exc:
+            await self._abandon(run, exc.member)
+            return None
+        if not result.text.strip():
+            raise AgentException.message("工作流未返回可供主 Agent 使用的报告")
+        return result.text
+
     async def _produce(self, db: AsyncSession, launch: TurnLaunch) -> None:
         """读取现场、冻结计划、执行编排并保存最终回复。"""
         run = self._workflow_run(launch)
         try:
             start = await load_workflow_turn(db, run.session_id, run.turn_id)
+            # 远程工具发现可能等待多个来源，先结束现场读取事务。
+            await commit_tool_batch(db)
             session = start.session
             # 会话级控制事件:前端据此拿 session 元信息建立 UI。
             await self.bus.emit(
@@ -936,17 +992,7 @@ class WorkflowRuntime:
             )
             # 每回合解析一次作用域工具，全部成员共用；成员各按自己的 server 绑定选可见集。
             resolved = await self._resolve_scope()
-            await self._configure_model(session)
-            plan = start.plan
-            if plan is None:
-                plan = await freeze_workflow_plan(
-                    db,
-                    run.session_id,
-                    run.turn_id,
-                    run.workflow_id,
-                    run.workspace_id,
-                )
-            orchestrator = self._build_orchestrator(run, plan, start, resolved)
+            orchestrator = await self._prepare_orchestrator(run, start, resolved)
             await self.bus.emit(StreamEvent.turn_start(MAIN, session.id))
             # 与主 Agent 回合一致：有来源不可用时紧随 turn_start 通知前端，没有故障不发。
             if resolved.faults:
@@ -964,15 +1010,16 @@ class WorkflowRuntime:
                 provider=result.provider,
                 model=result.model,
             )
-            await complete_workflow_turn(
+            successor = await complete_workflow_turn(
                 db,
                 run.session_id,
                 run.turn_id,
                 final,
                 stream_offset=self.bus.folded_offset,
             )
+            wake(successor)
             logger.debug(
-                "Workflow回合完成状态已提交",
+                "Workflow回合完成状态已写入当前事务",
                 extra={"session_id": str(run.session_id), "turn_id": str(run.turn_id)},
             )
         except WorkflowNeedsAttention as exc:
@@ -998,6 +1045,9 @@ class WorkflowRuntime:
                     "workflow_id": run.workflow_id,
                 },
             )
+            # 失败终态由外层提交，不能连带提交未确认的计划、路由或最终回复。
+            if db.in_transaction():
+                await db.rollback()
             await self._end(run, "failed")
             if isinstance(exc, (AgentException, DatabaseTimeoutError)):
                 message = exc.message
@@ -1019,15 +1069,10 @@ class WorkflowRuntime:
         self.llm, self.model_settings = resolved.client, resolved.settings
 
     async def _end(self, run: WorkflowRun, end_reason: str) -> None:
-        """保存 Workflow 失败或需要人工处理的终态。"""
-        try:
-            db = self._require_db()
-            await end_workflow_turn(db, run.session_id, run.turn_id, end_reason)
-        except Exception:
-            logger.exception(
-                "持久化Workflow轮次终态失败",
-                extra={"session_id": run.session_id, "turn_id": str(run.turn_id)},
-            )
+        """保存终态并登记后继唤醒。写入失败时交给外层处理，不能向主 Agent 报告已收尾。"""
+        db = self._require_db()
+        successor = await end_workflow_turn(db, run.session_id, run.turn_id, end_reason)
+        wake(successor)
 
     async def _abandon(self, run: WorkflowRun, member: WorkflowPlanMember) -> None:
         """成员执行结果未知时转为需要人工处理，并补发错误事件。"""
@@ -1056,23 +1101,36 @@ class WorkflowRuntime:
         scope = ToolScope(workspace_id=self.workspace_id, user_id=self.user_id)
         return await self.tool_resolver.resolve(scope)
 
-    def _build_orchestrator(
+    async def _prepare_orchestrator(
         self,
         run: WorkflowRun,
-        plan: WorkflowPlan,
         start: WorkflowTurnStart,
         resolved: ResolvedScope,
+        *,
+        consultation: WorkflowConsultation | None = None,
     ) -> BaseOrchestrator:
         """按冻结计划的模式装配编排器;成员序列与已落库的决策来自计划,各成员的子运行现状来自现场。
 
         resolved 是执行体开头解析出的作用域工具，交给编排器按成员绑定分发。
         """
+        await self._configure_model(start.session)
+        plan = start.plan
+        if plan is None:
+            plan = await freeze_workflow_plan(
+                self._require_db(),
+                run.session_id,
+                run.turn_id,
+                run.workflow_id,
+                run.workspace_id,
+            )
         orchestrator_cls = ORCHESTRATOR_CLASSES.get(plan.mode)
         if orchestrator_cls is None:
             raise AgentException.message(
                 "Workflow编排模式尚未实现",
                 {"workflow_id": run.workflow_id, "mode": plan.mode.value},
             )
+        # 冻结计划会推进回合阶段。先释放回合行锁，再通知前端并启动独立会话中的成员。
+        await commit_tool_batch(self._require_db())
         dependencies: dict[str, Any] = {
             "db": self._require_db(),
             "bus": self.bus,
@@ -1085,6 +1143,8 @@ class WorkflowRuntime:
             "progress": start.members,
             "runners": self._runners,
             "resolved": resolved,
+            "consultation": consultation,
+            "task_summary": start.task_summary,
         }
         # 只有并行汇总和智能路由要调 LLM，顺序编排不接收客户端。
         if issubclass(orchestrator_cls, ParallelOrchestrator | LlmRoutingOrchestrator):

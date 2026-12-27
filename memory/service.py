@@ -3,9 +3,10 @@ import binascii
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -20,7 +21,6 @@ from memory.models import (
     MemorySpaceRecord,
 )
 from memory.repository import (
-    MemoryCatalogEntry,
     MemoryCatalogSnapshot,
     MemoryExportBundle,
     MemoryPhysicalDeleteCounts,
@@ -47,7 +47,10 @@ from memory.schemas import (
     MemorySourceResponse,
     MemoryUpdateRequest,
 )
+from memory.scope import UNASSIGNED_SCOPE, USER_SCOPE, MemoryScope
 from workspace.service import WorkspaceService
+
+logger = logging.getLogger(__name__)
 
 MEMORY_BODY_MAX_BYTES = 16 * 1024
 MEMORY_CATALOG_MAX_BYTES = 25 * 1024
@@ -94,6 +97,25 @@ class RenderedMemoryCatalog:
     snapshot: MemoryCatalogSnapshot
     content: str
     byte_count: int
+
+    @classmethod
+    def render(cls, snapshot: MemoryCatalogSnapshot) -> RenderedMemoryCatalog:
+        """写入预检和召回共用相同的目录格式，版本号和行间换行都计入字节数。"""
+        lines: list[str] = []
+        for entry in snapshot.entries:
+            description = entry.description.replace("\r", " ").replace("\n", " ")
+            lines.append(
+                f"- [{entry.memory_key}](memory:{entry.id}@{entry.version}) - {description}"
+            )
+        content = "\n".join(lines)
+        return cls(snapshot, content, len(content.encode("utf-8")))
+
+    @property
+    def over_budget(self) -> bool:
+        return (
+            len(self.snapshot.entries) > MEMORY_CATALOG_MAX_ITEMS
+            or self.byte_count > MEMORY_CATALOG_MAX_BYTES
+        )
 
 
 @dataclass(frozen=True)
@@ -185,7 +207,11 @@ class MemoryService:
 
         # 先锁住 Space，后面的 key 查重和数量检查才不会被并发创建绕过。
         space = await self.repo.get_or_create_space_for_update(workspace_id, user_id)
-        existing = await self.repo.get_active_item_by_key(workspace_id, user_id, memory_key)
+        # 管理接口没有轮次绑定，只有明确的个人偏好可跨会话使用。
+        scope = USER_SCOPE if memory_type == "user" else UNASSIGNED_SCOPE
+        existing = await self.repo.get_active_item_by_key(
+            workspace_id, user_id, memory_key, scope=scope,
+        )
         if existing is not None:
             raise AgentException.message(
                 "memory_key 已存在",
@@ -203,6 +229,7 @@ class MemoryService:
             workspace_id,
             user_id,
             space=space,
+            scope=scope,
             memory_key=memory_key,
             memory_type=memory_type,
             name=name,
@@ -271,6 +298,16 @@ class MemoryService:
         ):
             return await self._build_detail(workspace_id, user_id, item, space=space)
 
+        # 只有用户在管理接口显式改分类才会改变共享边界，后台整理不得提升范围。
+        if (item.memory_type == "user") != (next_memory_type == "user"):
+            scope = USER_SCOPE if next_memory_type == "user" else UNASSIGNED_SCOPE
+            existing = await self.repo.get_active_item_by_key(
+                workspace_id, user_id, item.memory_key, scope=scope,
+            )
+            if existing is not None and existing.id != item.id:
+                raise AgentException.message("目标范围已有同名记忆", status_code=409)
+            item.scope_kind = scope.kind
+            item.scope_id = scope.target_id
         item = await self.repo.update_item(
             workspace_id,
             user_id,
@@ -335,7 +372,7 @@ class MemoryService:
             revision=revision,
             source_kind="explicit",
         )
-        await self._validate_current_catalog(workspace_id, user_id)
+        # 删除只会缩小目录，允许分批清理已超限的历史数据。
         catalog_version = await self.repo.increment_catalog_version(workspace_id, user_id, space)
         return MemoryDeleteResult(item.id, item.version, catalog_version)
 
@@ -343,16 +380,47 @@ class MemoryService:
         self,
         workspace_id: UUID,
         user_id: UUID,
+        *,
+        local_scope: MemoryScope,
     ) -> RenderedMemoryCatalog:
-        """读取并确定性渲染 Catalog。"""
+        """仅供召回读取本轮可见的目录，历史超限时按完整条目裁剪。"""
+        if local_scope is None:
+            raise ValueError("记忆召回必须指定范围")
+        snapshot = await self.repo.get_catalog_snapshot(
+            workspace_id, user_id, limit=MEMORY_CATALOG_MAX_ITEMS + 1, local_scope=local_scope,
+        )
+        catalog = RenderedMemoryCatalog.render(snapshot)
+        if not catalog.over_budget:
+            return catalog
+
+        used_bytes = 0
+        count = 0
+        for line in catalog.content.split("\n"):
+            size = len(line.encode("utf-8")) + (1 if count else 0)
+            if count >= MEMORY_CATALOG_MAX_ITEMS or used_bytes + size > MEMORY_CATALOG_MAX_BYTES:
+                break
+            used_bytes += size
+            count += 1
+        logger.warning(
+            "历史记忆目录超限，本轮仅召回预算内的完整条目",
+            extra={
+                "space_id": str(snapshot.space_id),
+                "catalog_version": snapshot.catalog_version,
+                "catalog_bytes": catalog.byte_count,
+                "included_count": count,
+            },
+        )
+        return RenderedMemoryCatalog.render(replace(snapshot, entries=snapshot.entries[:count]))
+
+    async def read_full_catalog(self, workspace_id: UUID, user_id: UUID) -> RenderedMemoryCatalog:
+        """读取写入校验用的目录，多读一条以识别数量超限。"""
         snapshot = await self.repo.get_catalog_snapshot(
             workspace_id,
             user_id,
             limit=MEMORY_CATALOG_MAX_ITEMS + 1,
+            local_scope=None,
         )
-        content = self._render_catalog(snapshot.entries)
-        self._validate_catalog_budget(snapshot.entries, content)
-        return RenderedMemoryCatalog(snapshot, content, len(content.encode("utf-8")))
+        return RenderedMemoryCatalog.render(snapshot)
 
     async def export_memories(
         self,
@@ -462,43 +530,16 @@ class MemoryService:
         return MemoryDetail(item, catalog_version, tuple(revisions), tuple(sources))
 
     async def _validate_current_catalog(self, workspace_id: UUID, user_id: UUID) -> None:
-        snapshot = await self.repo.get_catalog_snapshot(
-            workspace_id,
-            user_id,
-            limit=MEMORY_CATALOG_MAX_ITEMS + 1,
-        )
-        content = self._render_catalog(snapshot.entries)
-        self._validate_catalog_budget(snapshot.entries, content)
-
-    @staticmethod
-    def _render_catalog(entries: tuple[MemoryCatalogEntry, ...]) -> str:
-        """按 memory_key、ID 的查询顺序生成一行一条的数据库版 MEMORY.md。
-        标签使用 memory_key（受正则约束，仅含小写字母、数字、连字符和下划线），无需转义。
-        """
-        lines: list[str] = []
-        for entry in entries:
-            # 摘要中的换行替换为空格，保证一条记忆只占一行。
-            description = entry.description.replace("\r", " ").replace("\n", " ")
-            lines.append(
-                f"- [{entry.memory_key}](memory:{entry.id}@{entry.version}) - {description}"
-            )
-        return "\n".join(lines)
-
-    @staticmethod
-    def _validate_catalog_budget(
-        entries: tuple[MemoryCatalogEntry, ...],
-        content: str,
-    ) -> None:
-        if len(entries) > MEMORY_CATALOG_MAX_ITEMS:
+        catalog = await self.read_full_catalog(workspace_id, user_id)
+        if len(catalog.snapshot.entries) > MEMORY_CATALOG_MAX_ITEMS:
             raise AgentException.message(
                 f"active Memory 数量不能超过 {MEMORY_CATALOG_MAX_ITEMS} 条",
                 status_code=409,
             )
-        byte_count = len(content.encode("utf-8"))
-        if byte_count > MEMORY_CATALOG_MAX_BYTES:
+        if catalog.byte_count > MEMORY_CATALOG_MAX_BYTES:
             raise AgentException.message(
                 f"Memory Catalog 不能超过 {MEMORY_CATALOG_MAX_BYTES} 字节",
-                {"byte_count": byte_count},
+                {"byte_count": catalog.byte_count},
                 status_code=409,
             )
 
@@ -690,6 +731,8 @@ async def export_memories(
             MemoryExportItemResponse(
                 id=item.id,
                 space_id=item.space_id,
+                scope_kind=item.scope_kind,
+                scope_id=item.scope_id,
                 memory_key=item.memory_key,
                 memory_type=item.memory_type,
                 name=item.name,

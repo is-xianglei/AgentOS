@@ -115,6 +115,7 @@ def test_cancel_active_application_builds_clears_leases_and_soft_deletes_runtime
             lease_expires_at=datetime.now(UTC),
         )
         db = SimpleNamespace(
+            execute=AsyncMock(),
             scalars=AsyncMock(side_effect=[[version], [runtime], [queued_build, running_build]]),
             flush=AsyncMock(),
         )
@@ -145,6 +146,7 @@ def test_cancel_active_application_builds_clears_leases_and_soft_deletes_runtime
         assert runtime.deleted_at == deleted_at
         assert version.is_deleted is True
         assert version.deleted_at == deleted_at
+        db.execute.assert_awaited_once()
         assert db.scalars.await_count == 3
         db.flush.assert_awaited_once()
 

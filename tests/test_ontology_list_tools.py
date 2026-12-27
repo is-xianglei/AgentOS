@@ -11,7 +11,7 @@ from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from harness.adapters.tools.builtin.application_workspace import ApplicationOntologyReleasesTool
 from harness.adapters.tools.builtin.ontology import OntologyListTool
-from harness.domain.tool import PydanticTool, ToolContext, ToolProfile
+from harness.domain.tool import PydanticTool, ToolCaller, ToolContext, ToolProfile
 from ontology.repository import OntologyRepository
 from ontology.service import OntologyService
 from session.service import SessionService
@@ -70,6 +70,7 @@ def test_ontology_list_tools_accept_existing_inputs(
                 user_id=user_id,
                 workspace_id=workspace_id,
                 profile=profile,
+                call=ToolCaller.lead(turn_id).key("查询本体"),
             )
             result = await tool.execute(arguments, context)
         assert not result.is_error

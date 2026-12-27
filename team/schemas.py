@@ -23,6 +23,7 @@ class TeamMemberResponse(BaseModel):
     id: UUID = Field(description="成员ID")
     session_id: UUID = Field(description="所属会话ID")
     team_id: UUID | None = Field(default=None, description="所属团队ID")
+    scope_turn_id: UUID | None = Field(default=None, description="临时成员所属回合ID")
     name: str = Field(description="成员名称")
     role: str = Field(description="成员角色")
     status: str = Field(description="成员状态: working / idle / shutdown")
@@ -49,6 +50,14 @@ class TeamMemberResponse(BaseModel):
 class TeamMessageResponse(BaseModel):
     id: UUID = Field(description="消息ID")
     session_id: UUID = Field(description="所属会话ID")
+    turn_id: UUID | None = Field(default=None, description="协作回合ID")
+    assignment_id: UUID | None = Field(default=None, description="本轮分工ID")
+    sender_member_id: UUID | None = Field(default=None, description="发送成员ID")
+    recipient_member_id: UUID | None = Field(default=None, description="接收成员ID")
+    activation_id: UUID | None = Field(
+        default=None,
+        description="收件激活ID，发给负责人时为发件激活ID",
+    )
     sender: str = Field(description="发送方")
     recipient: str = Field(description="接收方")
     message_type: str = Field(description="消息类型")
@@ -64,6 +73,9 @@ class TeamActivationResponse(BaseModel):
     id: UUID = Field(description="激活ID,即该激活事件流的订阅键")
     session_id: UUID = Field(description="所属会话ID")
     member_id: UUID = Field(description="被激活的成员ID")
+    turn_id: UUID | None = Field(default=None, description="协作回合ID")
+    assignment_id: UUID | None = Field(default=None, description="本轮分工ID")
+    read_only: bool = Field(default=False, description="本次激活是否仅允许只读工具")
     status: str = Field(
         description=(
             "激活状态: queued / running / completed / failed / interrupted / needs_attention"

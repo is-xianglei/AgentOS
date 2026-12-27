@@ -8,6 +8,8 @@ EXPLORATION_KIND = "ontology_exploration"
 TARGET_KIND = "ontology_draft_version"
 EXPLORATION_TOOLS = (
     "get_canvas_elements",
+    "get_exploration_questions",
+    "get_draft_detail",
     "upsert_elements",
     "remove_elements",
     "raise_questions",
